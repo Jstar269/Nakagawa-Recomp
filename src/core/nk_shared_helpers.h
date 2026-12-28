@@ -15,6 +15,14 @@
 /* Shared file-open primitive also declared by nk_platform.h for platform callers. */
 FILE *nk_fopen_utf8(const char *path, const char *mode);
 
+/* POSIX file metadata (mtime/ctime in nanoseconds, size, device, inode). Lives in
+ * nk_shared_helpers.c so callers avoid Darwin st_mtimespec vs POSIX st_mtim branches.
+ * On Windows, returns false (Win32 callers use GetFileAttributesExW / Handle APIs). */
+bool nk_shared_posix_stat_times_ns(const char *path, bool require_regular,
+                                   uint64_t *out_size, uint64_t *out_mtime_ns,
+                                   uint64_t *out_ctime_ns, uint64_t *out_dev,
+                                   uint64_t *out_ino);
+
 /* Whether `path` names a Windows device rather than a file or folder: the rule
  * nk_platform_path_is_device documents in nk_platform.h, which calls this on Win32. It lives
  * here so the readers linked without a platform layer (the disc reader in nk_iso.c, which the
@@ -134,8 +142,68 @@ static inline void nk_guest_log(const char *format, ...) {
     if (text != local) free(text);
 }
 
-/* Writes the same formatted line to stderr_stream and, when path is nonempty, to an
- * append-binary event file. The caller supplies one timestamp for both records. */
+/* The bounded-output launch capability (#3750), version 1. A launcher that reads the game's
+ * stdout and stderr through a pipe and keeps the file itself sets SR_OUTPUT_RELAY to this
+ * value; a runtime that knows the capability then writes every boot event to stderr only, so
+ * each one reaches the launcher in order with the rest of its output, and never appends to
+ * SR_BOOT_EVENT_FILE itself. The launcher asks a package's executable whether it holds this
+ * text (nk_launch_runtime_relays_output) and lets one that does not write the file itself. A later,
+ * incompatible version of the hand-off gets a new value. */
+#define NK_OUTPUT_RELAY_ENV "SR_OUTPUT_RELAY"
+#define NK_OUTPUT_RELAY_VERSION "nakagawa-output-relay-1"
+
+/* True when the launcher relays this process's output (SR_OUTPUT_RELAY holds this version). */
+bool nk_shared_output_relayed(void);
+
+/* Called first in the runtime's main, before it starts a thread. When the output is relayed,
+ * a POSIX host ignores SIGPIPE from then on, for the rest of the process's life; nothing
+ * restores it. The game then outlives its launcher as it did when it wrote the file itself
+ * (#2744): a write to the pipe after the launcher has stopped reading it (the launcher ended,
+ * or its final read gave up on a process that still holds the pipe) fails with EPIPE, which
+ * the stream records, and that output, which has no reader, is lost. A program the runtime
+ * starts with exec inherits the ignored disposition (the recorder's encoder, whose stderr is
+ * the same pipe, goes on the same way); the nk_platform spawns reset it to the default for
+ * their children. Nothing on Windows, where such a write fails with ERROR_NO_DATA and no
+ * signal exists, nor when the output is not relayed. */
+void nk_shared_output_relay_prepare(void);
+
+/* Before a boot event written to a relayed stream (#3750): a line end, so the event starts a
+   line of its own even after output that did not end one (a game's text with no newline, or
+   another stream's partial flush). The launcher's reader takes only a line that starts with
+   BOOT_EVENT as an event, and a line too long for it as no line at all, so without this an
+   event after such output would be lost. The empty line it may leave is part of the log. */
+static inline void nk_shared_relayed_event_begin(FILE *stream) {
+    (void)fputc('\n', stream);
+}
+/* The same test for the runtime's own named-stop writers (recomp.c, hle.c,
+ * hle_kernel_module.c, sched.c), which some selftests link without this file's definitions:
+ * relayed, each writes its stop line to stderr instead of appending it to the file. */
+static inline bool nk_shared_output_relayed_env(void) {
+    const char *value = getenv(NK_OUTPUT_RELAY_ENV);
+    return value && strcmp(value, NK_OUTPUT_RELAY_VERSION) == 0;
+}
+
+/* The longest event line, its line end not counted, and the buffer that holds one: a line end
+ * before it, the text, its line end and a terminator. */
+#define NK_EVENT_LINE_MAX 1023u
+#define NK_EVENT_LINE_BUFFER_BYTES (NK_EVENT_LINE_MAX + 3u)
+/* How much of a refused event's text its replacement line quotes. */
+#define NK_EVENT_LINE_HEAD_BYTES 96u
+
+/* One whole event line in out, ready for one write (#4253): with fresh_line a line end first, so
+ * the event starts a line of its own after output that did not end one; then the text, " t_ns="
+ * and the timestamp when it is not 0, and the line end. Returns its length, or 0 when out is
+ * smaller than NK_EVENT_LINE_BUFFER_BYTES. An event over NK_EVENT_LINE_MAX is never cut in
+ * silence: the line is then
+ *   BOOT_EVENT phase=event_not_written reason=too_long bytes=<n> limit=1023 event=<its start>
+ * (reason=format when the text cannot be formatted at all). */
+size_t nk_shared_event_line_format(char *out, size_t out_capacity, bool fresh_line,
+                                   uint64_t timestamp_ns, const char *format, va_list args);
+
+/* Writes the formatted line to stderr_stream and, when SR_BOOT_EVENT_FILE names a file and the
+ * output is not relayed, also appends it to that file, each in one write, so no other thread's
+ * output can land inside it. Relayed, the stderr line is the record (the launcher writes the
+ * file). The caller supplies one timestamp for both records. */
 void nk_shared_boot_event_vwrite(FILE *stderr_stream, uint64_t timestamp_ns,
                                  const char *format,
                                  va_list args);
@@ -243,6 +311,19 @@ typedef enum {
 const char *nk_twin_refusal_event(NkTwinRefusal reason);
 NkTwinRefusal nk_twin_refusal_event_parse(const char *line);
 
+/* An optional display part the session asked for: whether this display and graphics driver can do
+ * it. The runtime writes one line per part it was asked for, once the window is up:
+ *   BOOT_EVENT phase=display_option option=<name> state=on|unavailable
+ * and the player keeps the answer for the part's row until a later session gives another. */
+typedef enum NkDisplayOption {
+    NK_DISPLAY_OPTION_LOW_LATENCY = 0,   /* SR_LOW_LATENCY (#2299) */
+    NK_DISPLAY_OPTION_HDR,               /* SR_HDR (#2298) */
+    NK_DISPLAY_OPTION_COUNT
+} NkDisplayOption;
+const char *nk_display_option_event(NkDisplayOption option, bool available);
+/* 1 for "on", 0 for "unavailable", with the part in *option; -1 for any other line. */
+int nk_display_option_event_parse(const char *line, NkDisplayOption *option);
+
 /* A save directory the runtime's save recovery refused (#4584): it kept every file but cannot
  * use the directory, so every later load and save of it fails until it is repaired. The runtime
  * writes one line when a directory is first refused in a run, and one when a later recovery of
@@ -315,6 +396,7 @@ typedef enum NkRenderEffect {
     NK_RENDER_EFFECT_MIPS,         /* mipmap levels no Vulkan texture holds */
     NK_RENDER_EFFECT_LINE,         /* lines the GPU path does not draw */
     NK_RENDER_EFFECT_POINT,        /* points the GPU path does not draw */
+    NK_RENDER_EFFECT_TEXTURE,      /* texture reads the GPU path does not make */
     NK_RENDER_EFFECT_COUNT
 } NkRenderEffect;
 
@@ -573,13 +655,16 @@ static inline void nk_sha256_update(NkSha256 *ctx, const uint8_t *data, size_t l
 
 static inline void nk_sha256_finish(NkSha256 *ctx, uint8_t digest[32]) {
     uint64_t bits = ctx->bit_count;
-    ctx->block[ctx->block_len++] = 0x80;
-    if (ctx->block_len > 56) {
-        memset(ctx->block + ctx->block_len, 0, sizeof(ctx->block) - ctx->block_len);
+    /* nk_sha256_update leaves less than a whole block here. GCC 14 can't see that at -O3 and warns
+     * of a write past the block (-Warray-bounds), so the limit is written out. */
+    size_t used = ctx->block_len % sizeof(ctx->block);
+    ctx->block[used++] = 0x80;
+    if (used > 56) {
+        memset(ctx->block + used, 0, sizeof(ctx->block) - used);
         nk_sha256_transform(ctx, ctx->block);
-        ctx->block_len = 0;
+        used = 0;
     }
-    memset(ctx->block + ctx->block_len, 0, 56 - ctx->block_len);
+    memset(ctx->block + used, 0, 56 - used);
     for (size_t i = 0; i < 8; i++) {
         ctx->block[63 - i] = (uint8_t)(bits >> (i * 8));
     }

@@ -1298,6 +1298,11 @@ static void accept_data(NkLanHost *h, uint64_t now) {
         d->state_ms = now;
         d->owner = -1;
         d->partner = -1;
+        /* Its address is at the bound, but what it opened now is still unread: after a pause a
+         * joined player's sockets all wait here at once (#5798). The rest stay in the listener's
+         * queue until the next pump, when those that said whose they are no longer count. An
+         * address that stays silent is then refused above, and those behind it get their turn. */
+        if (unbound_from(h, addr) >= NK_LAN_HOST_MAX_UNBOUND_PER_ADDR) return;
     }
 }
 
@@ -1573,7 +1578,19 @@ void nk_lan_host_work_for_test(const NkLanHost *h, NkLanHostWorkForTest *out) {
     out->rx_bytes_moved = h->rx_moved;
     out->ptp_bytes_queued = h->ptp_bytes_queued;
     out->frames_last_pump = h->frames_last_pump;
+    out->clock_ms = h->clock_ms;
     out->limits = h->lim;
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
+        out->data_tx_waiting += h->data[i].link.tx_len;
+        if (data_bound(&h->data[i])) out->data_bound++;
+    }
+}
+
+/* An accepted connection takes the listener's buffer size, and one set by hand no longer grows. */
+bool nk_lan_host_fix_send_buffers_for_test(NkLanHost *h, int bytes) {
+    return h &&
+           setsockopt(h->lobby_fd, SOL_SOCKET, SO_SNDBUF, (const char *)&bytes, sizeof bytes) == 0 &&
+           setsockopt(h->data_fd, SOL_SOCKET, SO_SNDBUF, (const char *)&bytes, sizeof bytes) == 0;
 }
 
 bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed) {

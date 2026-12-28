@@ -115,6 +115,9 @@
     IMPORT_FUNC "ThreadManForUser", 0x616403BA, sceKernelTerminateThread
     IMPORT_FUNC "ThreadManForUser", 0x034A921F, sceKernelGetVTimerTime
     IMPORT_FUNC "ThreadManForUser", 0xB3A59970, sceKernelGetVTimerBase
+    IMPORT_FUNC "ThreadManForUser", 0x68DA9E36, sceKernelDelayThreadCB
+    IMPORT_FUNC "ThreadManForUser", 0xBD123D9E, sceKernelDelaySysClockThread
+    IMPORT_FUNC "ThreadManForUser", 0x1181E963, sceKernelDelaySysClockThreadCB
     IMPORT_FUNC "ThreadManForUser", 0xD8B299AE, sceKernelSetVTimerHandler
     IMPORT_FUNC "ThreadManForUser", 0x627E6F3A, sceKernelReferSystemStatus
     IMPORT_FUNC "ThreadManForUser", 0x64D4540E, sceKernelReferThreadProfiler

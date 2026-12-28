@@ -11,13 +11,17 @@
  * PPSSPP's sceNpDrmEdataSetupKey opens it with no key), read through the
  * caller's reader from a disc member or a Memory Stick file; every size and
  * offset is bounded to the stored file in 64-bit arithmetic.
+ * 2026-12-23 (#5928): a disc member's PGD can start at the offset the game
+ * sets with sceIoIoctl 0x04100002, as in PPSSPP's __IoIoctl.
  * PPSSPP-derived, not PSP-measured. See src/core/PROVENANCE.md.
  */
 
 #include "pgd_api.h"
+#include "nk_platform.h"
 #include "nk_psp_amctrl.h"
 #include "nk_psp_builtin_keys.h"
 #include "nk_psp_keystore.h"
+#include "nk_types.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -25,8 +29,10 @@
 struct SrPgd {
     NkKeystore *keys;            /* the built-in tables, or NULL when the caller lent its own */
     NkPspCtx ctx;
+    int cipher_type;
     uint8_t dkey[16], vkey[16];
-    /* base: where the PGD header starts in the stored file (0 on a disc, 0x90 in an EDAT). */
+    /* base: where the PGD header starts in the stored file (on a disc 0, or the start the game
+     * set; 0x90 in an EDAT). */
     uint32_t member_size, size, block_size, data_offset, base;
     uint8_t *block;
 };
@@ -55,10 +61,31 @@ int sr_pgd_keys_available(void) {
 
 const char *sr_pgd_keys_path(void) { return "built-in disc PGD"; }
 
-static int pgd_crypt(NkPspCtx *ctx, const uint8_t *key, const uint8_t *version,
+/* Only the runtime needs this path. Never look in the working directory or package. */
+static int pgd_load_console(NkKeystore *keys) {
+#ifdef __3DS__
+    /* Lite has no private user data root. */
+    (void)keys;
+    return 0;
+#else
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH + sizeof(NK_CONSOLE_FILE_DIR)];
+    char path[sizeof(dir) + sizeof(NK_CONSOLE_FILE_NAME)];
+    char sep = nk_platform_path_separator();
+    uint64_t size;
+    if (nk_platform_env_utf8("SR_USER_DATA_ROOT", root, sizeof(root)) != 1 ||
+        !nk_platform_path_is_absolute(root)) return 0;
+    snprintf(dir, sizeof(dir), "%s%c%s", root, sep, NK_CONSOLE_FILE_DIR);
+    if (nk_platform_inspect_entry(dir, &size) != NK_ENTRY_DIRECTORY) return 0;
+    snprintf(path, sizeof(path), "%s%c%s", dir, sep, NK_CONSOLE_FILE_NAME);
+    return nk_platform_inspect_entry(path, &size) == NK_ENTRY_FILE &&
+           nk_keystore_load_console_file(keys, path, NULL, 0) == NK_PSP_OK;
+#endif
+}
+
+static int pgd_crypt(NkPspCtx *ctx, int type, const uint8_t *key, const uint8_t *version,
                      uint32_t counter, uint8_t *data, int size) {
     CIPHER_KEY cipher;
-    int rc = sceDrmBBCipherInit(ctx, &cipher, 1, 2, key, version, counter);
+    int rc = sceDrmBBCipherInit(ctx, &cipher, type, 2, key, version, counter);
     if (!rc) rc = sceDrmBBCipherUpdate(ctx, &cipher, data, size);
     sceDrmBBCipherFinal(&cipher);
     return rc;
@@ -96,11 +123,12 @@ static SrPgd *pgd_open_at(const uint8_t h[0x90], const uint8_t *vkey, uint32_t b
         *error = SR_PGD_TRUNCATED;
         return NULL;
     }
-    if (pgd_le32(h + 8) != 1) {
+    uint32_t drm = pgd_le32(h + 8);
+    if (drm != 1 && drm != 2) {
         *error = SR_PGD_CONTEXT_REQUIRED;
         return NULL;
     }
-    int type = pgd_le32(h + 4) > 1 ? 3 : 1;
+    int type = drm == 2 ? 2 : (pgd_le32(h + 4) > 1 ? 3 : 1);
     *error = SR_PGD_SETUP_UNAVAILABLE;
     SrPgd *p = calloc(1, sizeof(*p));
     if (!p) return NULL;
@@ -109,6 +137,12 @@ static SrPgd *pgd_open_at(const uint8_t h[0x90], const uint8_t *vkey, uint32_t b
         if (!p->keys || nk_keystore_load_builtin(p->keys, NULL, 0)) goto fail;
         keys = p->keys;
     }
+    if (drm == 2 && ((p->keys && !pgd_load_console(p->keys)) ||
+                     nk_keystore_get(keys, NK_PSP_CONSOLE_FUSE_ID, NULL, NULL))) {
+        *error = SR_PGD_CONTEXT_REQUIRED;
+        goto fail;
+    }
+    p->cipher_type = (int)drm;
     nk_psp_ctx_init(&p->ctx, keys);
     if (nk_psp_need(&p->ctx, NK_PSP_PGD_DNAS_KEY, &fixed, &len) || len != 16) goto fail;
 
@@ -134,7 +168,7 @@ static SrPgd *pgd_open_at(const uint8_t h[0x90], const uint8_t *vkey, uint32_t b
         if (rc) goto fail;
     }
     memcpy(desc, h + 0x30, sizeof(desc));
-    if (pgd_crypt(&p->ctx, h + 0x10, p->vkey, 0, desc, sizeof(desc))) goto fail;
+    if (pgd_crypt(&p->ctx, p->cipher_type, h + 0x10, p->vkey, 0, desc, sizeof(desc))) goto fail;
     p->member_size = member_size;
     p->base = base;
     p->size = pgd_le32(desc + 0x14);
@@ -162,11 +196,11 @@ fail:
     return NULL;
 }
 
-SrPgd *sr_pgd_open(const uint8_t h[0x90], const uint8_t vkey[16],
+SrPgd *sr_pgd_open(const uint8_t h[0x90], const uint8_t vkey[16], uint32_t start,
                    uint32_t member_size, SrPgdError *error) {
     *error = SR_PGD_HEADER_INVALID;
     if (!vkey) return NULL;
-    return pgd_open_at(h, vkey, 0, member_size, NULL, error);
+    return pgd_open_at(h, vkey, start, member_size, NULL, error);
 }
 
 int sr_pgd_is_edata(const uint8_t *head, size_t len) {
@@ -213,7 +247,7 @@ const uint8_t *sr_pgd_block(SrPgd *p, SrPgdReadAt read, void *source, uint32_t i
     uint64_t at = (uint64_t)p->base + p->data_offset + offset;
     if (at + bytes > p->member_size) return NULL;
     if (read(source, (uint32_t)at, p->block, bytes) != (int)bytes ||
-        pgd_crypt(&p->ctx, p->dkey, p->vkey, offset >> 4, p->block, (int)bytes))
+        pgd_crypt(&p->ctx, p->cipher_type, p->dkey, p->vkey, offset >> 4, p->block, (int)bytes))
         return NULL;
     return p->block;
 }
@@ -224,8 +258,8 @@ int sr_pgd_selftest(void) {
     uint8_t data[16] = {1}, original[16] = {1}, key[16] = {0};
     nk_psp_ctx_init(&ctx, keys);
     int ok = keys && !nk_keystore_load_builtin(keys, NULL, 0) && sr_pgd_keys_available() &&
-             !pgd_crypt(&ctx, key, key, 0, data, sizeof(data)) && memcmp(data, original, 16) &&
-             !pgd_crypt(&ctx, key, key, 0, data, sizeof(data)) && !memcmp(data, original, 16);
+             !pgd_crypt(&ctx, 1, key, key, 0, data, sizeof(data)) && memcmp(data, original, 16) &&
+             !pgd_crypt(&ctx, 1, key, key, 0, data, sizeof(data)) && !memcmp(data, original, 16);
     nk_keystore_free(keys);
     return ok;
 }

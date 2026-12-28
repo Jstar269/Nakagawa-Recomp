@@ -13,6 +13,7 @@
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
 #include <ctype.h>
+#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <stdarg.h>
@@ -464,13 +465,30 @@ static bool is_guest_device_path(const char *s) {
     return false;
 }
 
-static bool is_load_address_evidence(const char *s) {
-    static const char * const classes[] = {
-        "measured-hw", "measured-ppsspp", "provisional", "documented-psp-default", NULL
-    };
-    for (int i = 0; classes[i]; i++) {
-        if (strcmp(s, classes[i]) == 0) return true;
+/* How a load address was established, as in assets/title_manifest.schema.json. The last class names
+   the default load address of a main executable, so a module allows only the ones before it. */
+static const char * const k_load_address_evidence[] = {
+    "measured-hw", "measured-ppsspp", "provisional", "documented-psp-default"
+};
+#define EXECUTABLE_EVIDENCE_COUNT (sizeof(k_load_address_evidence) / sizeof(k_load_address_evidence[0]))
+#define MODULE_EVIDENCE_COUNT (EXECUTABLE_EVIDENCE_COUNT - 1u)
+
+/* `node` is one of the first `count` classes; if not, the error names `object`'s field and them. */
+static bool check_load_address_evidence(const JsonNode *node, const char *object, size_t count,
+                                        char *error_buf, size_t error_buf_len) {
+    if (node && node->type == JSON_STRING) {
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(node->u.str_val, k_load_address_evidence[i]) == 0) return true;
+        }
     }
+    char allowed[128] = "";
+    for (size_t i = 0; i < count; i++) {
+        size_t used = strlen(allowed);
+        snprintf(allowed + used, sizeof(allowed) - used, "%s%s", i ? ", " : "", k_load_address_evidence[i]);
+    }
+    if (error_buf) snprintf(error_buf, error_buf_len,
+                            "%s.load_address_evidence: unsupported evidence class; allowed: %s",
+                            object, allowed);
     return false;
 }
 
@@ -793,10 +811,8 @@ static bool manifest_parse_executable(ManifestParse *mp) {
                                     "$.executable.base: must match load_address when a main executable load binding is declared");
             return false;
         }
-        if (!load_address_evidence_node || load_address_evidence_node->type != JSON_STRING ||
-            !is_load_address_evidence(load_address_evidence_node->u.str_val)) {
-            if (error_buf) snprintf(error_buf, error_buf_len,
-                                    "$.executable.load_address_evidence: unsupported evidence class");
+        if (!check_load_address_evidence(load_address_evidence_node, "$.executable",
+                                         EXECUTABLE_EVIDENCE_COUNT, error_buf, error_buf_len)) {
             return false;
         }
     } else if (load_address_evidence_node) {
@@ -972,11 +988,9 @@ static bool manifest_parse_modules(ManifestParse *mp) {
             }
         }
         JsonNode *evidence_node = obj_get(m, "load_address_evidence");
-        if (evidence_node) {
-            if (evidence_node->type != JSON_STRING || !is_load_address_evidence(evidence_node->u.str_val)) {
-                if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].load_address_evidence: unsupported evidence class", i);
-                return false;
-            }
+        if (evidence_node && !check_load_address_evidence(evidence_node, mod_path, MODULE_EVIDENCE_COUNT,
+                                                          error_buf, error_buf_len)) {
+            return false;
         }
     }
     return true;
@@ -3217,7 +3231,6 @@ static void media_memo_unlock(void) { (void)pthread_mutex_unlock(&s_media_memo_l
    epoch == digest epoch) is not observable, because the epoch field alone
    already makes a mixed entry unservable. */
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
-typedef void (*NkPackageValidationCheckpointFn)(void *ctx);
 static NkPackageValidationCheckpointFn s_package_validation_checkpoint = NULL;
 static void *s_package_validation_checkpoint_ctx = NULL;
 
@@ -3301,15 +3314,10 @@ static bool package_file_identity(const char *path, PackageFileIdentity *identit
     identity->now = ((uint64_t)clock_now.dwHighDateTime << 32) | clock_now.dwLowDateTime;
     identity->units_per_second = 10000000ull;
 #else
-    struct stat data;
-    if (stat(path, &data) != 0 || !S_ISREG(data.st_mode)) return false;
-    identity->size = (uint64_t)data.st_size;
-    identity->modified = (uint64_t)data.st_mtime * 1000000000ull +
-                         (uint64_t)data.st_mtim.tv_nsec;
-    identity->changed = (uint64_t)data.st_ctim.tv_sec * 1000000000ull +
-                        (uint64_t)data.st_ctim.tv_nsec;
-    identity->volume = (uint64_t)data.st_dev;
-    identity->file = (uint64_t)data.st_ino;
+    if (!nk_shared_posix_stat_times_ns(path, true, &identity->size, &identity->modified,
+                                       &identity->changed, &identity->volume, &identity->file)) {
+        return false;
+    }
     identity->units_per_second = 1000000000ull;
     struct timespec clock_now;
     if (clock_gettime(CLOCK_REALTIME, &clock_now) == 0 && clock_now.tv_sec >= 0) {
@@ -3330,6 +3338,9 @@ typedef PackageFileIdentity MediaFileId;
    this many seconds old: a write within the file system's timestamp granularity (2 s on FAT)
    can leave the times as they were. */
 #define MEDIA_SETTLED_SECONDS 3u
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+unsigned nk_title_manifest_test_media_age_seconds;
+#endif
 
 /* The image's identity (package_file_identity), and in `settled` whether its times are old
    enough to store a digest under. False when any field cannot be read: such an image is never
@@ -3338,6 +3349,9 @@ static bool media_file_id(const char *path, MediaFileId *id, bool *settled) {
     if (!path || !*path || !id || !settled) return false;
     *settled = false;
     if (!package_file_identity(path, id) || !id->complete) return false;
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    id->now += (uint64_t)nk_title_manifest_test_media_age_seconds * id->units_per_second;
+#endif
     uint64_t margin = (uint64_t)MEDIA_SETTLED_SECONDS * id->units_per_second;
     *settled = id->now >= margin && id->modified <= id->now - margin &&
                id->changed <= id->now - margin;
@@ -6454,65 +6468,145 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     return NK_RUNTIME_PACKAGE_OK;
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+bool (*nk_title_manifest_test_available_bytes)(const char *path, uint64_t *available);
+int nk_title_manifest_test_import_write_error;
+static bool package_import_available(const char *path, uint64_t *available) {
+    return nk_title_manifest_test_available_bytes
+        ? nk_title_manifest_test_available_bytes(path, available)
+        : nk_platform_available_disk_bytes(path, available);
+}
+static bool package_import_write_fails(void) {
+    if (nk_title_manifest_test_import_write_error == 0) return false;
+    errno = nk_title_manifest_test_import_write_error;
+    return true;
+}
+#else
+static bool package_import_available(const char *path, uint64_t *available) {
+    return nk_platform_available_disk_bytes(path, available);
+}
+static bool package_import_write_fails(void) { return false; }
+#endif
+
+/* Whether errno says that a write failed because the volume, or the user's share of it, is full. */
+static bool package_import_volume_full(void) {
+#if defined(EDQUOT)
+    if (errno == EDQUOT) return true;
+#endif
+    return errno == ENOSPC;
+}
+
 /* Copy into a new, private staging tree. The package validator hashes the
- * copied bytes, so a concurrent edit to the inbox cannot change what Play uses. */
-static bool package_import_copy(const char *from, const char *to, const char *relative) {
+ * copied bytes, so a concurrent edit to the inbox cannot change what Play uses.
+ * On false `unreadable` holds `relative` when the file to copy is the problem; it is
+ * empty when the copy could not be written, and errno then says why. */
+static bool package_import_copy(const char *from, const char *to, const char *relative,
+                                char unreadable[NK_MAX_PATH]) {
     char source[NK_MAX_PATH * 2], destination[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
-    if (!package_direct_file(from, relative, source, sizeof(source)) ||
-        !package_join_path(destination, sizeof(destination), to, relative)) return false;
-    const char *slash = strrchr(relative, '/');
-    if (slash) {
-        char subdir[NK_MAX_PATH];
-        size_t length = (size_t)(slash - relative);
-        if (length >= sizeof(subdir)) return false;
-        memcpy(subdir, relative, length);
-        subdir[length] = '\0';
-        if (!package_join_path(parent, sizeof(parent), to, subdir) ||
-            !nk_platform_mkdir_p_private(parent)) return false;
-    } else {
-        snprintf(parent, sizeof(parent), "%s", to);
-    }
+    snprintf(unreadable, NK_MAX_PATH, "%s", relative);
+    if (!package_direct_file(from, relative, source, sizeof(source))) return false;
     int64_t size = nk_platform_get_file_size(source);
     if (size < 0) return false;
     FILE *input = nk_platform_open_regular_file(source);
     if (!input) return false;
-    FILE *output = nk_platform_fopen_private(destination, "wbx");
-    bool ok = output != NULL;
+    const char *slash = strrchr(relative, '/');
+    int written = slash ? snprintf(parent, sizeof(parent), "%s/%.*s", to, (int)(slash - relative), relative)
+                        : snprintf(parent, sizeof(parent), "%s", to);
+    errno = 0;
+    FILE *output = written > 0 && (size_t)written < sizeof(parent) &&
+                           package_join_path(destination, sizeof(destination), to, relative) &&
+                           (!slash || nk_platform_mkdir_p_private(parent))
+                       ? nk_platform_fopen_private(destination, "wbx") : NULL;
+    bool read = true, wrote = output != NULL;
     uint8_t buffer[32768];
-    while (ok && size > 0) {
+    while (read && wrote && size > 0) {
         size_t count = size < (int64_t)sizeof(buffer) ? (size_t)size : sizeof(buffer);
-        ok = !manifest_cancelled() && fread(buffer, 1, count, input) == count &&
-             fwrite(buffer, 1, count, output) == count;
+        read = !manifest_cancelled() && fread(buffer, 1, count, input) == count;
+        wrote = read && !package_import_write_fails() && fwrite(buffer, 1, count, output) == count;
         size -= (int64_t)count;
     }
-    if (ok) ok = fgetc(input) == EOF && !ferror(input) && nk_platform_sync_file(output);
-    if (output && fclose(output) != 0) ok = false;
+    if (read && wrote) read = fgetc(input) == EOF && !ferror(input);
+    if (read && wrote) wrote = nk_platform_sync_file(output);
+    int cause = errno;
+    if (output && fclose(output) != 0 && read && wrote) {
+        cause = errno;
+        wrote = false;
+    }
     fclose(input);
-    return ok && nk_platform_sync_dir(parent);
+    if (read && wrote && !nk_platform_sync_dir(parent)) {
+        cause = errno;
+        wrote = false;
+    }
+    if (read) unreadable[0] = '\0';
+    errno = cause;
+    return read && wrote;
 }
 
-static bool package_import_artifacts(const char *source, const char *destination) {
+/* The parsed completion record of the package in `package`, or NULL. The caller frees it. */
+static JsonNode *package_import_completion(const char *package) {
     char path[NK_MAX_PATH * 2], error[128];
     char *text = NULL;
     size_t length = 0;
-    if (!nk_platform_mkdir_p_private(destination) ||
-        !package_import_copy(source, destination, NK_AOT_COMPLETION_MANIFEST) ||
-        !package_direct_file(destination, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
-        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error))) {
-        return false;
-    }
+    /* No reason is asked for: nothing here shows one, and the callers name the record. */
+    if (!package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
+        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, NULL, 0))
+        return NULL;
     JsonNode *manifest = json_parse(text, length, error, sizeof(error));
     free(text);
-    if (!manifest) return false;
-    const JsonNode *artifacts = obj_get(manifest, "artifacts");
+    return manifest;
+}
+
+static bool package_import_artifacts(const char *source, const char *destination,
+                                     char unreadable[NK_MAX_PATH]) {
+    unreadable[0] = '\0';
+    if (!nk_platform_mkdir_p_private(destination) ||
+        !package_import_copy(source, destination, NK_AOT_COMPLETION_MANIFEST, unreadable))
+        return false;
+    JsonNode *manifest = package_import_completion(destination);
+    const JsonNode *artifacts = manifest ? obj_get(manifest, "artifacts") : NULL;
     bool ok = artifacts && artifacts->type == JSON_ARRAY && artifacts->u.arr.count != 0;
+    if (!ok) snprintf(unreadable, NK_MAX_PATH, "%s", NK_AOT_COMPLETION_MANIFEST);
     for (size_t i = 0; ok && i < artifacts->u.arr.count; i++) {
         const char *relative = NULL;
         ok = package_string(obj_get(artifacts->u.arr.items[i], "path"), &relative) &&
-             package_import_copy(source, destination, relative);
+             is_valid_artifact_path(relative);
+        /* A list with a name no package may use is itself what cannot be read. */
+        if (!ok) snprintf(unreadable, NK_MAX_PATH, "%s", NK_AOT_COMPLETION_MANIFEST);
+        else ok = package_import_copy(source, destination, relative, unreadable);
     }
-    json_free(manifest);
+    const int cause = errno;
+    if (manifest) json_free(manifest);
+    errno = cause;
     return ok && nk_platform_sync_dir(destination);
+}
+
+static void package_import_add_size(const char *root, const char *relative, uint64_t *total) {
+    char path[NK_MAX_PATH * 2];
+    if (!package_direct_file(root, relative, path, sizeof(path))) return;
+    int64_t size = nk_platform_get_file_size(path);
+    if (size > 0) *total = (uint64_t)size > UINT64_MAX - *total ? UINT64_MAX : *total + (uint64_t)size;
+}
+
+/* False only when the volume of `user_data_root` is known to have less room than the files
+ * Import copies: the package's listed files, its records and, for an experimental game, the
+ * profile. A file that is missing counts nothing, because the copy names it; free space that
+ * cannot be read decides nothing, because a full volume then fails the copy itself. */
+static bool package_import_fits(const char *source, const char *inbox, const char *identity,
+                                const char *user_data_root, const char *profile) {
+    uint64_t needed = 0u, available = 0u;
+    if (!package_import_available(user_data_root, &available)) return true;
+    package_import_add_size(source, NK_AOT_COMPLETION_MANIFEST, &needed);
+    package_import_add_size(inbox, identity, &needed);
+    if (profile) package_import_add_size(user_data_root, profile, &needed);
+    JsonNode *manifest = package_import_completion(source);
+    const JsonNode *artifacts = manifest ? obj_get(manifest, "artifacts") : NULL;
+    for (size_t i = 0; artifacts && artifacts->type == JSON_ARRAY && i < artifacts->u.arr.count; i++) {
+        const char *relative = NULL;
+        if (package_string(obj_get(artifacts->u.arr.items[i], "path"), &relative))
+            package_import_add_size(source, relative, &needed);
+    }
+    if (manifest) json_free(manifest);
+    return needed <= available;
 }
 
 static bool package_import_is_arm64_library(const char *path) {
@@ -7252,7 +7346,8 @@ static bool bundle_component_ok(const char *text, size_t length) {
 
 /* packages/<DISC>/<rel> or title-input-identities/<DISC>/<rel>; <rel> is 1 to 8 components of
  * 1 to 64 characters from A-Za-z0-9._+=-, none starting with a dot. The writer
- * (tools/nk_cli.py, _is_valid_android_file_entry_name) applies the same rule. */
+ * (tools/nk_cli.py, _is_valid_android_file_entry_name) applies the same rule. A module name may
+ * be longer (is_valid_filename); the build then says that it makes no exported file. */
 static bool bundle_name_ok(const char *name, size_t length, const char *disc) {
     static const char *const folders[] = {"packages/", "title-input-identities/"};
     if (length == 0u || length > BUNDLE_MAX_NAME || memchr(name, '\0', length) != NULL) return false;
@@ -7581,6 +7676,9 @@ static bool android_package_install(
     char leaf[40];
     bool created = false;
     bool keep_staging = false; /* it holds the only copy of the old build */
+    bool placed = false; /* both of Replace's moves are done */
+    char unreadable[NK_MAX_PATH] = ""; /* the file to copy that is missing or cannot be read */
+    char profile[48] = "";
     if (!inbox || !*inbox || !iso_path || !*iso_path ||
         !nk_manifest_normalize_disc_id(disc_id, disc)) goto done;
     snprintf(package_relative, sizeof(package_relative), "packages/%s", disc);
@@ -7596,26 +7694,26 @@ static bool android_package_install(
         (replace ? !nk_platform_dir_exists(target) || package_path_is_symlink(target) ||
                        !package_path_is_within(user_data_root, target)
                  : !nk_platform_path_missing(target))) goto done;
-    failure = "Could not create private staging for the Android package.";
+    if (is_experimental) snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
+    failure = NK_UI_STR(ADAPTER_IMPORT_NO_SPACE);
+    if (!package_import_fits(source, inbox, identity_relative, user_data_root,
+                             is_experimental ? profile : NULL)) goto done;
+    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
+    errno = 0; /* from here a full volume is named only by the step it stopped */
     if (!nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
     snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
              (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
              (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
-    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
     if (!package_join_path(staging, sizeof(staging), user_data_root, leaf) ||
         !nk_platform_path_missing(staging) || !nk_platform_mkdir_p_private(staging)) goto done;
     created = true;
     failure = NK_UI_STR(ADAPTER_IMPORT_COPY);
     if (!package_join_path(staged_package, sizeof(staged_package), staging, package_relative) ||
         !package_join_path(staged_identity, sizeof(staged_identity), staging, identity_relative) ||
-        !package_import_artifacts(source, staged_package) ||
-        !package_import_copy(inbox, staging, identity_relative)) goto done;
-    if (is_experimental) {
-        char profile[48];
-        snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
-        failure = NK_UI_STR(ADAPTER_IMPORT_PROFILE);
-        if (!package_import_copy(user_data_root, staging, profile)) goto done;
-    }
+        !package_import_artifacts(source, staged_package, unreadable) ||
+        !package_import_copy(inbox, staging, identity_relative, unreadable) ||
+        (is_experimental && !package_import_copy(user_data_root, staging, profile, unreadable)))
+        goto done;
     NkRuntimePackageInfo info;
     char check_reason[1024];
     /* The title page's notice runs this same check on the inbox (#4498). */
@@ -7631,6 +7729,7 @@ static bool android_package_install(
         goto done;
     }
     failure = NK_UI_STR(ADAPTER_IMPORT_IDENTITY);
+    errno = 0;
     if (!package_join_path(target_identity, sizeof(target_identity), user_data_root, identity_relative) ||
         !package_join_path(identity_parent, sizeof(identity_parent), user_data_root, identity_parent_relative) ||
         !package_import_install_identity(user_data_root, disc, staged_identity,
@@ -7671,6 +7770,7 @@ static bool android_package_install(
         }
         /* Both moves are done: from here the new build is in place, and a failure says so. */
         failure = NK_UI_STR(ADAPTER_REPLACE_UNCONFIRMED);
+        placed = true;
         if (android_replace_step_fails(ANDROID_REPLACE_SYNC) || !nk_platform_sync_dir(packages))
             goto done;
     } else if (nk_rename_noreplace_utf8(staged_package, target) != 0 ||
@@ -7687,9 +7787,14 @@ static bool android_package_install(
     return true;
 
 done:
+    if (failure && !unreadable[0] && !placed && package_import_volume_full())
+        failure = NK_UI_STR(ADAPTER_IMPORT_NO_SPACE);
     if (created && !keep_staging && !nk_platform_remove_tree(staging, NULL))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
-    if (failure && reason && reason_size) snprintf(reason, reason_size, "%s", failure);
+    if (failure && reason && reason_size) {
+        if (unreadable[0]) snprintf(reason, reason_size, NK_UI_STR(ADAPTER_IMPORT_FILE_FORMAT), unreadable);
+        else snprintf(reason, reason_size, "%s", failure);
+    }
     return false;
 }
 
@@ -7889,6 +7994,56 @@ static int package_source_compare(const void *left, const void *right) {
     return strcmp(*(const char * const *)left, *(const char * const *)right);
 }
 
+/* The digest below reads the files one after another, in order. Defender scans each file it holds
+ * no verdict for as it is opened (nk_platform_file_open_threads), which is seconds for the hundreds
+ * of files here after an update or new definitions. So where that applies every file is opened once
+ * first, side by side, and the digest then finds the verdicts made (#4820). Nothing depends on these
+ * opens: a file that cannot be opened fails in the digest. Eight threads, not more: this runs while
+ * the launcher starts. */
+#define PACKAGE_SOURCE_OPEN_THREADS 8u
+
+typedef struct {
+    const char *source_root;
+    char *const *paths;
+} PackageSourceOpenAhead;
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+static size_t s_test_source_open_threads;
+static void (*s_test_source_open_hook)(bool entering);
+
+void nk_title_manifest_test_source_opens(size_t threads, void (*hook)(bool entering)) {
+    s_test_source_open_threads = threads;
+    s_test_source_open_hook = hook;
+}
+#endif
+
+static void package_source_open_one(void *ctx, size_t slot) {
+    const PackageSourceOpenAhead *job = (const PackageSourceOpenAhead *)ctx;
+    char absolute[NK_MAX_PATH * 2];
+    if (manifest_cancelled() ||
+        !package_source_absolute(job->source_root, job->paths[slot], absolute, sizeof(absolute))) {
+        return;
+    }
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    if (s_test_source_open_hook) s_test_source_open_hook(true);
+#endif
+    FILE *file = nk_fopen_utf8(absolute, "rb");
+    if (file) fclose(file);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    if (s_test_source_open_hook) s_test_source_open_hook(false);
+#endif
+}
+
+static void package_source_open_ahead(const char *source_root, const PackageSourceList *list) {
+    size_t threads = nk_platform_file_open_threads(list->count, PACKAGE_SOURCE_OPEN_THREADS);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    if (s_test_source_open_threads) threads = s_test_source_open_threads;
+#endif
+    if (threads < 2u) return;
+    PackageSourceOpenAhead job = {source_root, list->paths};
+    (void)nk_platform_run_slots(list->count, threads, package_source_open_one, &job);
+}
+
 /* source_tree_digest in tools/nk_core/package_cache.py, byte for byte: the
  * sorted relative paths (code point order, which is UTF-8 byte order), each
  * followed by NUL, the file's bytes and NUL. */
@@ -7918,6 +8073,7 @@ static bool package_runtime_source_digest(const char *source_root, char out_hex[
     if (ok && list.count > 1) {
         qsort(list.paths, list.count, sizeof(char *), package_source_compare);
     }
+    if (ok) package_source_open_ahead(source_root, &list);
     NkSha256 ctx;
     nk_sha256_init(&ctx);
     uint8_t *buffer = ok ? (uint8_t *)malloc(65536u) : NULL;
@@ -7951,30 +8107,37 @@ static bool package_runtime_source_digest(const char *source_root, char out_hex[
     return true;
 }
 
-/* analyzer_sha256 covers analyze.py and the module split out of it, the way
- * package_cache.analyzer_sources_sha256 does: SHA-256 over each source's name, NUL, the
- * lowercase hex SHA-256 of its bytes, NUL, in the order of package_cache.ANALYZER_SOURCES. */
-static bool package_analyzer_sources_digest(const char *source_root,
-                                            const char analyze_hex[65],
-                                            char out_hex[65]) {
-    char absolute[NK_MAX_PATH * 2];
-    char cfg_hex[65];
+/* Repository paths in package_cache.ANALYZER_SOURCES order, checked by test_title_manifest_parity. */
+static const char * const PACKAGE_ANALYZER_SOURCES[] = {
+    "tools/analyze.py", "tools/analyze_cfg.py", "tools/build_profile.py", "tools/code_capture.py",
+    "tools/codegen_hst_stubs.py", "tools/compat_overrides.py", "tools/elf_bounds.py",
+    "tools/enhancement_package.py", "tools/entry_frame_balance.py", "tools/gen_nidnames.py",
+    "tools/host_stubs.py", "tools/imports.py", "tools/lowering_plan.py", "tools/miss_seeds.py",
+    "tools/nid_name_proof.py", "tools/prx_reloc_model.py", "tools/prxload.py",
+    "tools/psp_import_table.py", "tools/timing_package.py", "tools/title_manifest.py",
+    "tools/nid_corpus.json", "src/rt/hle_evidence.h",
+};
+
+/* The digest package_cache.analyzer_sources_sha256 gives: SHA-256 over each source's name, NUL,
+ * the lowercase hex SHA-256 of its bytes, NUL. False when a file is missing or unreadable. */
+static bool package_analyzer_sources_digest(const char *source_root, char out_hex[65]) {
     static const uint8_t nul = 0;
-    if (!package_source_absolute(source_root, "tools/analyze_cfg.py", absolute,
-                                 sizeof(absolute)) ||
-        !nk_platform_file_exists(absolute) || !package_hash_file(absolute, cfg_hex)) {
-        return false;
-    }
     NkSha256 ctx;
     nk_sha256_init(&ctx);
-    nk_sha256_update(&ctx, (const uint8_t *)"analyze.py", 10u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)analyze_hex, 64u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)"analyze_cfg.py", 14u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)cfg_hex, 64u);
-    nk_sha256_update(&ctx, &nul, 1u);
+    for (size_t i = 0;
+         i < sizeof(PACKAGE_ANALYZER_SOURCES) / sizeof(PACKAGE_ANALYZER_SOURCES[0]); i++) {
+        const char *name = PACKAGE_ANALYZER_SOURCES[i];
+        char absolute[NK_MAX_PATH * 2];
+        char file_hex[65];
+        if (!package_source_absolute(source_root, name, absolute, sizeof(absolute)) ||
+            !nk_platform_file_exists(absolute) || !package_hash_file(absolute, file_hex)) {
+            return false;
+        }
+        nk_sha256_update(&ctx, (const uint8_t *)name, strlen(name));
+        nk_sha256_update(&ctx, &nul, 1u);
+        nk_sha256_update(&ctx, (const uint8_t *)file_hex, 64u);
+        nk_sha256_update(&ctx, &nul, 1u);
+    }
     package_identity_finish(&ctx, out_hex);
     return true;
 }
@@ -7982,15 +8145,13 @@ static bool package_analyzer_sources_digest(const char *source_root,
 bool nk_title_manifest_source_build_identity(const char *source_root,
                                              NkPackageBuildIdentity *out) {
     static const char * const tools[] = {
-        "tools/analyze.py", "tools/codegen.py", "tools/title_codegen_plan.py"
+        "tools/codegen.py", "tools/title_codegen_plan.py"
     };
     char absolute[NK_MAX_PATH * 2];
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!source_root || !*source_root || !nk_platform_dir_exists(source_root)) return false;
-    char *const targets[] = {
-        out->analyzer_sha256, out->codegen_sha256, out->planner_sha256
-    };
+    char *const targets[] = {out->codegen_sha256, out->planner_sha256};
     for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
         if (!package_source_absolute(source_root, tools[i], absolute, sizeof(absolute)) ||
             !nk_platform_file_exists(absolute) || !package_hash_file(absolute, targets[i])) {
@@ -7998,9 +8159,7 @@ bool nk_title_manifest_source_build_identity(const char *source_root,
             return false;
         }
     }
-    char analyze_hex[65];
-    memcpy(analyze_hex, out->analyzer_sha256, sizeof(analyze_hex));
-    if (!package_analyzer_sources_digest(source_root, analyze_hex, out->analyzer_sha256) ||
+    if (!package_analyzer_sources_digest(source_root, out->analyzer_sha256) ||
         !package_runtime_source_digest(source_root, out->runtime_source_digest)) {
         memset(out, 0, sizeof(*out));
         return false;
@@ -8008,10 +8167,9 @@ bool nk_title_manifest_source_build_identity(const char *source_root,
     return true;
 }
 
-bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
-                                                  const char *disc_id,
-                                                  const char *enhancement_package_id,
-                                                  NkPackageBuildIdentity *out) {
+/* The package.json of one package of a game, parsed; NULL when there is none to read. */
+static JsonNode *package_read_package_json(const char *user_data_root, const char *disc_id,
+                                           const char *enhancement_package_id) {
     char package_relative[NK_MAX_DISC_ID_LEN + NK_MAX_ENHANCEMENT_PACKAGE_ID + 32];
     char package_root[NK_MAX_PATH * 2];
     char resolved_root[NK_MAX_PATH * 2];
@@ -8019,11 +8177,9 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
     char *text = NULL;
     size_t length = 0;
     char error[160] = "";
-    if (!out) return false;
-    memset(out, 0, sizeof(*out));
     if (!user_data_root || !*user_data_root ||
         !package_variant_relative(disc_id, enhancement_package_id, package_relative,
-                                  sizeof(package_relative))) return false;
+                                  sizeof(package_relative))) return NULL;
     if (!package_join_path(package_root, sizeof(package_root), user_data_root,
                            package_relative) ||
         !nk_platform_dir_exists(package_root) ||
@@ -8032,9 +8188,40 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
         !package_direct_file(resolved_root, "package.json", package_path,
                              sizeof(package_path)) ||
         !package_read_json(package_path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length,
-                           error, sizeof(error))) return false;
+                           error, sizeof(error))) return NULL;
     JsonNode *package = json_parse(text, length, error, sizeof(error));
     free(text);
+    return package;
+}
+
+bool nk_title_manifest_aot_package_source_disc(const char *user_data_root, const char *disc_id,
+                                               const char *enhancement_package_id,
+                                               const char *iso_path, bool *matches) {
+    char error[320] = "";
+    if (!matches) return false;
+    *matches = false;
+    if (!iso_path || !*iso_path) return false;
+    JsonNode *package = package_read_package_json(user_data_root, disc_id, enhancement_package_id);
+    if (!package) return false;
+    const JsonNode *identity = obj_get(package, "title_input_identity");
+    const JsonNode *media = obj_get(identity, "source_media");
+    bool recorded = package_validate_title_input_identity(identity, error, sizeof(error)) &&
+                    media && media->type == JSON_OBJECT;
+    if (recorded) {
+        *matches = package_validate_live_source_media(iso_path, identity, NK_SOURCE_MEDIA_FULL,
+                                                      error, sizeof(error));
+    }
+    json_free(package);
+    return recorded;
+}
+
+bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
+                                                  const char *disc_id,
+                                                  const char *enhancement_package_id,
+                                                  NkPackageBuildIdentity *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    JsonNode *package = package_read_package_json(user_data_root, disc_id, enhancement_package_id);
     if (!package) return false;
     const JsonNode *cache = obj_get(package, "cache");
     const JsonNode *key = obj_get(cache, "key");

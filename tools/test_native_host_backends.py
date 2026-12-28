@@ -92,9 +92,10 @@ def _compile_object(
     out = owner._object_dir / object_name
     compile_cmd = [
         "gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-        # As the make and CMake builds of test_player_state set it, for every object it links: without
-        # it the test cannot hide this machine's own MSYS2 from the build tools' search (#5236).
-        "-DNK_PLAYER_STATE_TEST_SEAMS",
+        *(("-D_DARWIN_C_SOURCE",) if sys.platform == "darwin" else ()),
+        # As the make and CMake builds of test_player_state set them, for every object it links:
+        # without all three the test leaves cases out and reports a skip (#5236, #5852).
+        "-DNK_TITLE_MANIFEST_TEST_SEAMS", "-DNK_SAVES_TEST_SEAMS", "-DNK_PLAYER_STATE_TEST_SEAMS",
         "-Isrc/core", "-Isrc/core/generated", "-Isrc/rt", *extra_flags,
         "-c", source, "-o", str(out),
     ]
@@ -189,7 +190,9 @@ def _run_harness(
     so a test that drives this with a real command covers the delegation that carries the
     contract to the real harnesses.
     """
-    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    # The limit ends a hang only: test_player_state, with every saves case, took 397 s on a busy
+    # Windows 11 PC (2026-12-27).
+    run = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, timeout=1200)
     return _finish_harness_run(test_case, run, argv, env, label, profile, extra_runs,
                                passed_marker)
 
@@ -256,6 +259,46 @@ def _function_body(source: str, head: str) -> str:
         raise AssertionError(f"expected exactly one definition: {head}")
     start = source.index(head)
     return source[start:source.index("\n}\n", start) + 3]
+
+
+#: gui.c's GDI window functions, run hidden and read back (test_gdi_window_shows_the_whole_title).
+_GDI_CAPTION_HARNESS = r'''
+#include "recomp.h"
+#include <windows.h>
+#include <wchar.h>
+static void gui_render_notice_dismiss(void) {}
+@FUNCTIONS@
+static int check(const char *title, const wchar_t *want) {
+    wchar_t got[256] = L"";
+    HWND window = gdi_window_create(title, WS_OVERLAPPEDWINDOW, 0, 0, 200, 100);
+    if (!window) {
+        printf("no window: Win32 error %lu\n", (unsigned long)GetLastError());
+        return 1;
+    }
+    GetWindowTextW(window, got, 256);
+    int failed = !IsWindowUnicode(window) || wcscmp(got, want) != 0;
+    if (failed) {
+        printf("unicode %d, caption in UTF-16:", IsWindowUnicode(window) != 0);
+        for (const wchar_t *p = got; *p; p++) printf(" %04x", (unsigned)*p);
+        printf("\n");
+    }
+    DestroyWindow(window);
+    return failed;
+}
+int main(void) {
+    DWORD error = gdi_window_class_register();
+    if (error) {
+        printf("no class: Win32 error %lu\n", (unsigned long)error);
+        return 1;
+    }
+    int failed = gdi_window_class_register() != 0;   /* a second gui_init finds the class there */
+    failed += check("Ast\xc3\xa9rix", L"Ast\x00e9" L"rix");
+    failed += check("\xe3\x83\xa2\xe3\x83\xb3 3rd", L"\x30e2\x30f3 3rd");
+    failed += check(NULL, L"Nakagawa Recomp");
+    failed += check("Ast\xe9rix", L"Nakagawa Recomp");
+    return failed != 0;
+}
+'''
 
 
 class HarnessExitContractTests(unittest.TestCase):
@@ -432,6 +475,13 @@ class NativeHostBackendTests(unittest.TestCase):
         cls._objects["src/player/setup_staging.c"] = _compile_object(
             cls, "src/player/setup_staging.c", "setup_staging.o", ("-Isrc/player",)
         )
+        # The cheat database: test_player_state opens a Cheats panel on a file that is held.
+        cls._objects["src/player/cheat_db.c"] = _compile_object(
+            cls, "src/player/cheat_db.c", "cheat_db.o", ("-Isrc/player",)
+        )
+        cls._objects["src/core/nk_cheats.c"] = _compile_object(
+            cls, "src/core/nk_cheats.c", "nk_cheats.o"
+        )
         # Local play's LAN host (#4085): the player lists this device's home-network
         # addresses with it for the Local play card.
         cls._objects["src/core/nk_adhoc_lan_host.c"] = _compile_object(
@@ -441,6 +491,9 @@ class NativeHostBackendTests(unittest.TestCase):
         # (player_texture_pack_inspect), so player_state.c links against it.
         cls._objects["src/rt/texrepl.c"] = _compile_object(
             cls, "src/rt/texrepl.c", "texrepl.o"
+        )
+        cls._objects["src/rt/texrepl_dds.c"] = _compile_object(
+            cls, "src/rt/texrepl_dds.c", "texrepl_dds.o"
         )
         harnesses = {
             "tests/native/test_launch_resolution.c": (),
@@ -480,6 +533,17 @@ class NativeHostBackendTests(unittest.TestCase):
         disc = Path(runtime_root) / "fonts.iso"
         archive, _ = synthetic_psar(psar_font_entries(psar_pgfs()), seal=psar_sealer(type1=True))
         disc.write_bytes(build_disc_image({PSAR_DISC_MEMBER: wrap_psar(archive)}))
+        # Its scratch files go in a folder of the run's own, which a run that passes or skips
+        # removes, so runs at once in one checkout share nothing. Below build/ and relative, as
+        # the make target's.
+        (ROOT / "build").mkdir(exist_ok=True)
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="nk_backend_state_", dir=ROOT / "build")))
+        self.enterContext(mock.patch.dict(
+            os.environ, {"NK_TEST_SCRATCH_DIR": scratch.relative_to(ROOT).as_posix()}))
+        self.addCleanup(lambda: self.assertEqual(
+            sorted(path.name for path in scratch.iterdir()), [],
+            "test_player_state left files in its scratch folder"))
         stdout = _build_and_run(
             self, "tests/native/test_player_state.c", "test_player_state",
             extra_sources=(
@@ -490,8 +554,11 @@ class NativeHostBackendTests(unittest.TestCase):
                 "src/player/iso_reader.c",
                 "src/player/package_builder.c",
                 "src/player/setup_staging.c",
+                "src/player/cheat_db.c",
+                "src/core/nk_cheats.c",
                 "src/core/nk_adhoc_lan_host.c",
                 "src/rt/texrepl.c",
+                "src/rt/texrepl_dds.c",
             ),
             extra_runs=(
                 ("--fonts-disc-action", str(disc)),
@@ -899,17 +966,52 @@ class NativeHostExitSourceTests(unittest.TestCase):
         display-smoke-quit checks the visibility of the window a real run made."""
         gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
         init = _function_body(gui, "void gui_init(const char *title) {")
-        gdi = init[init.index("#ifdef _WIN32\n    WNDCLASSA wc = {0};"):init.index("if (!s_hwnd) {")]
+        gdi = init[init.index("const DWORD class_error = gdi_window_class_register();"):init.index("if (!s_hwnd) {")]
         sdl = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
         rule = 'hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0'
         self.assertIn(f"s_window_hidden = {rule};", sdl, "the SDL3/Vulkan presenter's reading moved")
         self.assertIn('const char *hidden_env = getenv("SR_WINDOW_HIDDEN");', gdi)
         self.assertIn(f"const bool window_hidden = {rule};", gdi)
-        create = gdi[gdi.index("s_hwnd = CreateWindowA("):]
+        create = gdi[gdi.index("s_hwnd = gdi_window_create(title,"):]
         self.assertIn("WS_OVERLAPPEDWINDOW | (window_hidden ? 0 : WS_VISIBLE)", create)
         self.assertNotIn("WS_OVERLAPPEDWINDOW | WS_VISIBLE", gui, "a GDI window is always shown")
         for call in ("ShowWindow(", "SetWindowPos(", "AnimateWindow("):
             self.assertNotIn(call, gui, f"{call} could show a window made hidden")
+
+    def test_gdi_window_uses_no_ansi_window_function(self) -> None:
+        """#5636: gui_init's title is UTF-8. One ANSI call among the class, the window, its default
+        procedure and the message pump makes Windows read it in the PC's code page, so the GDI
+        window shows other letters for an accented or Japanese title."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        ansi = re.compile(r"\b(?:RegisterClass(?:Ex)?|CreateWindow(?:Ex)?|DefWindowProc|SetWindowText|"
+                          r"PeekMessage|GetMessage|DispatchMessage)A?\s*\(|\bWNDCLASS(?:EX)?A?\b")
+        self.assertEqual(ansi.findall(gui), [])
+        for call in ("RegisterClassW(", "CreateWindowW(", "DefWindowProcW(", "PeekMessageW(",
+                     "DispatchMessageW("):
+            self.assertEqual(gui.count(call), 1, call)
+
+    @unittest.skipUnless(_WINDOWS, "WINDOWS_ONLY: the GDI window is a Win32 one")
+    def test_gdi_window_shows_the_whole_title(self) -> None:
+        """#5636: gui.c's own class, procedure and creation make a hidden window whose caption is
+        read back as UTF-16: accented and Japanese letters whole on any code page, and the plain
+        name for no title or one that is not UTF-8."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        functions = "\n".join(_function_body(gui, head) for head in (
+            "static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {",
+            "static DWORD gdi_window_class_register(void) {",
+            "static HWND gdi_window_create(const char *title, DWORD style, int x, int y, int w, int h) {"))
+        tmp = self.enterContext(scratch_dir.TemporaryDirectory(prefix="nk_backend_gdi_caption_"))
+        source, exe = Path(tmp) / "gdi_caption.c", Path(tmp) / "gdi_caption.exe"
+        source.write_text(_GDI_CAPTION_HARNESS.replace("@FUNCTIONS@", functions), encoding="utf-8")
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if cc is None:
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler")
+        build = subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src" / "rt"),
+                                str(source), "-o", str(exe), "-luser32", "-lgdi32"],
+                               capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_a_launch_that_needs_a_window_stops_when_none_opens(self) -> None:
         """#5083: gui_init is outside every native harness, so its wiring is pinned here (the
@@ -947,7 +1049,7 @@ class NativeHostExitSourceTests(unittest.TestCase):
     def test_presenter_claims_and_choices_match_what_happened(self) -> None:
         """Three presenter paths no native harness reaches (gui.c's gui_init, pause overlay and
         release are outside gui-present-selftest), pinned in the source (audit 2026-11-17).
-        A GDI window that CreateWindowA could not make is refused, not reported ready: s_on stays
+        A GDI window that CreateWindowW could not make is refused, not reported ready: s_on stays
         0 and the boot event is window_unavailable, as on a host without GDI. A choice the overlay
         host made on a frame it then could not draw is still carried out (overlay_host.h: *action
         is the person's choice this frame), so Resume or Quit is never lost. The presenter's
@@ -955,14 +1057,17 @@ class NativeHostExitSourceTests(unittest.TestCase):
         shuts down."""
         gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
         init = _function_body(gui, "void gui_init(const char *title) {")
-        gdi = init[init.index("s_hwnd = CreateWindowA("):]
+        gdi = init[init.index("s_hwnd = gdi_window_create(title,"):]
         refusal = gdi.index("if (!s_hwnd) {")
         self.assertLess(refusal, gdi.index("s_on = 1;"),
                         "a GDI window that was never made is claimed (s_on = 1)")
         block = gdi[refusal:gdi.index("return;", refusal)]
         self.assertIn("s_on = 0;", block)
         self.assertIn('sr_gui_boot_event("BOOT_EVENT phase=window_unavailable backend=gdi");', block)
-        self.assertNotIn("    RegisterClassA(&wc);\n", init, "the window class result is ignored")
+        register = _function_body(gui, "static DWORD gdi_window_class_register(void) {")
+        self.assertIn("DWORD error = RegisterClassW(&wc) ? 0u : GetLastError();", register,
+                      "the window class result is ignored")
+        self.assertIn("const DWORD class_error = gdi_window_class_register();", init)
 
         compose = _function_body(gui, "static int gui_pause_compose(int w, int h, int rgba) {")
         draw = compose.index("nk_overlay_host_draw(")
@@ -1089,14 +1194,116 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertIn("SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;\n            return 1;", notice,
                       "notice failure fallback does not clear the menu layer to transparent and go on")
 
-        enter = _function_body(gui, "void gui_pause_enter(void) {")
-        create = enter.index("nk_overlay_host_create(")
-        self.assertIn("s_pause_host_error, sizeof(s_pause_host_error)", enter[create:enter.index(";", create)])
+        # Both menus load the pages in one place: the pause, and the menu over a running game (#5853).
+        load = _function_body(gui, "static void gui_pause_pages_load(void) {")
+        create = load.index("nk_overlay_host_create(")
+        self.assertIn("s_pause_host_error, sizeof(s_pause_host_error)", load[create:load.index(";", create)])
+        self.assertIn("gui_pause_pages_load();", _function_body(gui, "void gui_pause_enter(void) {"))
+        self.assertEqual(gui.count("    gui_pause_pages_load();\n"), 2)
 
         route = _function_body(gui, "static void gui_pause_input(const void *event, void *user) {")
         opened = route.index("if (nk_overlay_host_is_open(s_pause_host)) {")
         after_host = route.index("        return;\n    }\n", opened)
-        self.assertIn("if (pause_bare_key_resumes(ev)) s_pause_resume = 1;", route[after_host:])
+        self.assertIn("if (pause_bare_key_resumes(ev, nk_overlay_confirm_east())) s_pause_resume = 1;",
+                      route[after_host:])
+
+    def test_both_pause_menus_show_every_row_of_the_page_model(self) -> None:
+        """The pause and the menu over a running game (#5853) show what gui_pause_model gives them.
+
+        No self-test builds that function, and a row whose lines a merge of gui.c drops is gone from
+        both menus without an error. So every field of NkOverlayModel is set there, once, but for those
+        the page host sets itself, and both menus take the model from there.
+        MUTANT: drop one model.render_scale line -- the first check names the field.
+        """
+        rt = ROOT / "src" / "rt"
+
+        def code(*parts: str) -> str:
+            text = rt.joinpath(*parts).read_text(encoding="utf-8")
+            return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+
+        header, host, gui = code("overlay", "nk_overlay.h"), code("overlay", "overlay_host.c"), code("gui.c")
+        end = header.index("} NkOverlayModel;")
+        members = header[header.rindex("typedef struct", 0, end):end].partition("{")[2]
+        fields = re.findall(r"(\w+)\s*(?:\[[^\]]*\]\s*)?;", members)
+        self.assertIn("render_scale", fields)
+        self.assertEqual(len(fields), members.count(";"), "a field of NkOverlayModel is not read here")
+
+        model = _function_body(gui, "static NkOverlayModel gui_pause_model(void) {")
+        for field in fields:
+            if re.search(rf"\bmodel->{field} = ", host):
+                continue   # the page host's own: the layout's size, and whether a pad is connected
+            with self.subTest(field=field):
+                given = re.findall(rf"\bmodel\.{field} = |&model\.{field}\b", model)
+                self.assertEqual(len(given), 1, f"gui_pause_model must set {field} once")
+        # What says that the game runs on (#5853), and the Render scale row (#3391): the scale in force, a
+        # refused change's note, and who keeps it.
+        for line in ("model.running = s_running_menu != 0;",
+                     "model.render_scale = gegpu_render_scale_row();",
+                     "model.render_scale_note = s_pause_render_scale_note;",
+                     "model.render_scale_saved = gui_pause_render_scale_saved();"):
+            self.assertIn(line, model)
+
+        for menu, head, show in (
+            ("the pause", "static int gui_pause_compose(int w, int h, int rgba) {", "nk_overlay_host_draw("),
+            ("the menu over a running game", "static const NkUiDrawList *gui_running_pages_build(float *density) {",
+             "nk_overlay_host_build("),
+        ):
+            with self.subTest(menu=menu):
+                pages = gui[gui.index(head):]
+                pages = pages[:pages.index("\n}\n")]
+                shown = pages.index(show)
+                self.assertIn("model = gui_pause_model();", pages[:shown])
+                self.assertIn("&model", pages[shown:pages.index(";", shown)])
+
+
+class VulkanPortabilitySourceTests(unittest.TestCase):
+    """#3390: only macOS may ask the Vulkan loader for portability drivers (MoltenVK). On another
+    system the loader could list a translation driver next to the real one. The lifecycle selftest
+    checks the presenter's own instance; the standalone Vulkan tests make instances nothing reads
+    back, so every request in the C sources is pinned to an __APPLE__ branch here."""
+
+    _REQUEST = re.compile(r'"VK_KHR_portability_enumeration"|\(VkInstanceCreateFlags\)\s*0x0*1u?\b|'
+                          r"VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME|"
+                          r"VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR")
+
+    @classmethod
+    def _requests(cls, source: str) -> list[tuple[int, bool]]:
+        """Each line that names the extension or its flag, and whether only Apple compiles it."""
+        found: list[tuple[int, bool]] = []
+        branches: list[bool] = []
+        for number, line in enumerate(source.splitlines(), 1):
+            directive = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b\s*(.*)", line)
+            if directive is None:
+                if cls._REQUEST.search(line):
+                    found.append((number, any(branches)))
+                continue
+            word, condition = directive.group(1), directive.group(2).split("/*")[0].strip()
+            if word in ("elif", "else", "endif"):
+                branches.pop()
+            if word != "endif":
+                branches.append(condition == "defined(__APPLE__)" or
+                                (word == "ifdef" and condition == "__APPLE__"))
+        return found
+
+    def test_the_scan_tells_an_apple_branch_from_the_others(self) -> None:
+        use = 'ext = "VK_KHR_portability_enumeration";'
+        source = "\n".join((use, "#if defined(__APPLE__)", "#if 1", use, "#endif", "#else", use,
+                            "#endif", "#ifndef __APPLE__", use, "#elif defined(__APPLE__)", use, "#endif", use))
+        self.assertEqual([apple for _, apple in self._requests(source)],
+                         [False, True, False, False, True, False])
+
+    def test_only_apple_builds_ask_for_portability_drivers(self) -> None:
+        asking: set[str] = set()
+        for folder in ("src", "tests/native"):
+            for path in sorted((ROOT / folder).rglob("*")):
+                if path.suffix not in (".c", ".h", ".inc", ".m", ".mm", ".cpp"):
+                    continue
+                name = path.relative_to(ROOT).as_posix()
+                for number, apple in self._requests(path.read_text(encoding="utf-8", errors="replace")):
+                    asking.add(name)
+                    self.assertTrue(apple, f"{name}:{number} asks for portability drivers outside __APPLE__")
+        self.assertIn("src/rt/gpu_sdl3vk/sdl3vk.c", asking, "the presenter no longer asks on macOS (MoltenVK)")
+        self.assertIn("tests/native/test_nk_ui_vk.c", asking, "the UI Vulkan test no longer asks on macOS")
 
 
 class NativeHostSetupGuardTests(unittest.TestCase):

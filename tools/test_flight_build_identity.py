@@ -424,6 +424,59 @@ class RecorderBundleTests(unittest.TestCase):
         self.assertEqual(exit_bundle["refusals"]["count"], 1)
         flight_diff.validate_bundle(exit_bundle)
 
+    def test_an_enhanced_line_keeps_its_fixed_shape_and_passes_the_checker(self):
+        """#5913: wideshape=21:9 was stored as 21?9, which the bundle's own checker refuses.
+
+        The line is the longest one ace.c's key table can format, so every key and character the
+        runtime writes goes through the recorder. A character outside them never reaches the file."""
+        ace_c = (SRC_RT / "ace.c").read_text(encoding="utf-8")
+        table = re.search(r"\} k_ace_keys\[\] = \{(.*?)\n\};", ace_c, re.S)
+        assert table is not None
+        rows = re.findall(r'\{"([a-z0-9]+)", ACE_KEY_\w+, [01], "([^"]+)"\}', table.group(1))
+        self.assertIn(("wideshape", "21:9"), rows)
+        line = "v1" + "".join(f";{name}={value}" for name, value in rows)
+
+        def dump(tmp: str, name: str, text: str) -> tuple[dict, str]:
+            source = (
+                '#include "flight_recorder.h"\n'
+                "int main(void) {\n"
+                "    sr_flight_init();\n"
+                f"    sr_flight_set_enhancements({json.dumps(text)});\n"
+                "    sr_flight_exit(0u);\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            bundle, raw, _ = self._build_and_dump(
+                Path(tmp), name, [f'-DSR_BUILD_ID="{FAKE_COMMIT}"'], source=source)
+            return bundle, raw
+
+        with scratch_dir.TemporaryDirectory() as tmp:
+            bundle, _ = dump(tmp, "shape", line)
+            odd, raw = dump(tmp, "odd", 'v1;wideshape=2"1\t9\n')
+        self.assertEqual(bundle["runtime"]["enhancements"], {"ace": line})
+        flight_diff.validate_bundle(bundle)
+        self.assertEqual(odd["runtime"]["enhancements"], {"ace": "v1;wideshape=2?1?9?"})
+        self.assertNotIn("\\", raw)
+
+    def test_the_first_fatal_record_stays_the_reason(self):
+        """#5913: a stop that is recorded again on its way out keeps its first record."""
+        source = (
+            '#include "flight_recorder.h"\n'
+            "int main(void) {\n"
+            "    sr_flight_init();\n"
+            "    sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, 0x08900100u, 0x08a00500u, 0x08900108u);\n"
+            "    sr_flight_fatal(SR_FLIGHT_KIND_FATAL_HOST, 0x08900200u, 0x08900208u, 0u);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        with scratch_dir.TemporaryDirectory() as tmp:
+            bundle, _, _ = self._build_and_dump(
+                Path(tmp), "first_fatal", [f'-DSR_BUILD_ID="{FAKE_COMMIT}"'], source=source,
+                classes="fatal", limit=8)
+        self.assertEqual([event["arg1"] for event in bundle["events"]], [0x08A00500])
+        self.assertEqual((bundle["terminal"]["kind"], bundle["terminal"]["arg0"]), (13, 0x08A00500))
+        flight_diff.validate_bundle(bundle)
+
     def test_source_date_epoch_and_build_id_are_recorded(self):
         with scratch_dir.TemporaryDirectory() as tmp:
             bundle, raw, _ = self._build_and_dump(
@@ -877,6 +930,12 @@ int main(int argc, char **argv) {
         draw(0x08900000u, 5u);
         sr_flight_record(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_PRESENT_SET_FRAMEBUF,
                          0x04000000u, 3u, 512u, 1u);
+    } else if (strcmp(scenario, "repoint") == 0) {
+        /* While the watch class records, the watch stays where it was. */
+        int moved = sr_watch_repoint(0x08a00100u, 8u);
+        watch(0x08800100u, 0x08a00000u, 0x11u, 1u, 0u, 1);
+        watch(0x08800104u, 0x08a00100u, 0x22u, 1u, 0u, 1);
+        printf("moved=%d\n", moved);
     } else if (strcmp(scenario, "watch") == 0) {
         watch(0x08800100u, 0x08a00000u, 0x11223344u, 4u, 0u, 1); /* first write */
         watch(0x08800104u, 0x08a00000u, 0x11223344u, 4u, 0x11223344u, 1); /* same bytes: nothing */
@@ -939,7 +998,7 @@ class RecorderTriggerModeTests(unittest.TestCase):
         cls._scratch.cleanup()
 
     def _run(self, scenario, flight, trigger=None, watch=None, *, name="baseline",
-             tag=None):
+             tag=None, output=None):
         bundle_path = self.tmp / f"{tag or scenario}-{name}.json"
         if bundle_path.exists():
             bundle_path.unlink()
@@ -953,6 +1012,8 @@ class RecorderTriggerModeTests(unittest.TestCase):
         result = subprocess.run([str(self.executables[name]), scenario], cwd=self.tmp, env=env,
                                 capture_output=True, text=True, timeout=RUN_TIMEOUT_S, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        if output is not None:
+            self.assertEqual(result.stdout, output)
         bundle = (json.loads(bundle_path.read_text(encoding="utf-8"))
                   if bundle_path.exists() else None)
         return bundle, bundle_path, result.stderr
@@ -1015,6 +1076,14 @@ class RecorderTriggerModeTests(unittest.TestCase):
         self.assertEqual(lines[3],
                          "SR_WATCH: pc=0x08800110 addr=0x08a00006 val=0xaabbccdd width=4 vblank=0"
                          " ra=none sp=none thread=0x00000000 old=0x00000000")
+
+    def test_a_recorded_watch_does_not_move(self):
+        """A bundle names one range for all its watch events (#2809)."""
+        bundle, _, _ = self._run("repoint", "watch;16", watch="0x08a00000:8", output="moved=-2\n")
+        flight_diff.validate_bundle(bundle)
+        self.assertEqual(bundle["recorder"]["watch_range"], {"address": 0x08A00000, "length": 8})
+        self.assertEqual([event["arg0"] for event in bundle["events"]], [0x08800100])
+        self._run("repoint", "hle;16", watch="0x08a00000:8", output="moved=1\n")
 
     def test_watch_mode_fires_at_the_first_change_and_checkpoint_at_a_later_one(self):
         first, _, _ = self._run("watch", "watch;16", "watch", "0x08a00000:8", tag="watch-first")

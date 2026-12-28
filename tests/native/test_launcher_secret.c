@@ -595,6 +595,166 @@ static void test_scroll_bar_thumb_contrast(void) {
     }
 }
 
+/* The box round every piece of `id`'s borders in one colour, in device px (a border is drawn as
+   its sides and corners). Returns the place in the list of the outermost border's straight run
+   along the top, whose height is that border's width; -1 for none. */
+static int border_box(const NkUiDrawList *draw, NkUiId id, uint32_t rgba, int box[4]) {
+    int top = -1;
+    bool any = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_BORDER || cmd->element_id != id || cmd->rgba_pm != rgba) continue;
+        if ((!any || cmd->bounds[1] < box[1]) &&
+            cmd->bounds[2] - cmd->bounds[0] > 2 * (cmd->bounds[3] - cmd->bounds[1])) {
+            top = (int)i;
+        }
+        for (int side = 0; side < 4; ++side) {
+            if (!any || (side < 2 ? cmd->bounds[side] < box[side] : cmd->bounds[side] > box[side])) {
+                box[side] = cmd->bounds[side];
+            }
+        }
+        any = true;
+    }
+    return top;
+}
+
+/* `width` logical px as a whole number of device px, at least one. */
+static int ring_px(float width, float density) {
+    const int px = (int)floorf(width * density + 0.5f);
+    return px > 1 ? px : 1;
+}
+
+/* The focus ring in one window, the standard one or the one for high contrast: its bright band
+   (the accent, or white) and the dark band under it (the surface, or black), in device px, around
+   a primary button, whose fill is the accent's own colour, placed off the pixel grid. */
+static void check_ring_bands(const char *theme, const NkUiTheme *colors, bool high_contrast,
+                             int pixel_w, int pixel_h, float display_scale) {
+    const uint32_t dark_rgba = high_contrast ? 0x000000FFu : colors->surface;
+    const uint32_t bright_rgba = high_contrast ? 0xFFFFFFFFu : colors->focus;
+    const float bright_logical = high_contrast ? NK_UI_FOCUS_HC_RING_WIDTH : NK_UI_FOCUS_RING_WIDTH;
+    const float edge_logical = high_contrast ? NK_UI_FOCUS_HC_KEYLINE : NK_UI_FOCUS_RING_EDGE;
+    NkUiPrefs prefs;
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    const NkUiId button = 0x61u;
+    const NkUiDrawList *draw = NULL;
+    NkUiConfig config;
+    NkUiViewport viewport;
+    NkUiLayout layout;
+    NkUiRect rect;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    config.theme = colors;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL);
+    if (ui == NULL) return;
+    memset(&viewport, 0, sizeof(viewport));
+    viewport.pixel_w = pixel_w;
+    viewport.pixel_h = pixel_h;
+    viewport.display_scale = display_scale;
+    viewport.text_size_pct = 100;
+    viewport.min_logical_w = 1280.0f;
+    viewport.min_logical_h = 720.0f;
+    nk_ui_set_viewport(ui, &viewport);
+    memset(&prefs, 0, sizeof(prefs));
+    prefs.high_contrast_focus = high_contrast;
+    nk_ui_set_prefs(ui, &prefs);
+    memset(&layout, 0, sizeof(layout));
+    layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
+    layout.height = (NkUiSizing){NK_UI_SIZE_FIT, 0.0f, 0.0f, 0.0f};
+    layout.direction = NK_UI_LAYOUT_COLUMN;
+    for (int step = 0; step < 8; ++step) {
+        const float density = nk_ui_scale_for_viewport(&viewport).density;
+        layout.padding_left = 40.0f + (float)step * 0.25f;
+        layout.padding_top = 40.0f + (float)step * 0.25f;
+        nk_ui_focus(ui, button);
+        for (int frame = 0; frame < 3; ++frame) {
+            nk_ui_begin(ui, 10.0 * step + frame);
+            if (nk_ui_begin_container(ui, 0x60u, &layout, NULL)) {
+                (void)nk_ui_button(ui, button, "Row", NK_UI_BUTTON_PRIMARY);
+                nk_ui_end_container(ui);
+            }
+            draw = nk_ui_end(ui);
+        }
+        int dark[4] = {0, 0, 0, 0};
+        int accent[4] = {0, 0, 0, 0};
+        const int dark_at = border_box(draw, button, dark_rgba, dark);
+        const int accent_at = border_box(draw, button, bright_rgba, accent);
+        CHECK(dark_at >= 0 && accent_at > dark_at);
+        CHECK(nk_ui_element_rect(ui, button, &rect));
+        if (dark_at < 0 || accent_at < 0) break;
+        const int dark_width = draw->cmd[dark_at].bounds[3] - draw->cmd[dark_at].bounds[1];
+        const int accent_width = draw->cmd[accent_at].bounds[3] - draw->cmd[accent_at].bounds[1];
+        const NkUiPixelRect at = nk_ui_round_rect(rect, density);
+        const int control[4] = {at.x0, at.y0, at.x1, at.y1};
+        for (int side = 0; side < 4; ++side) {
+            const int out = side < 2 ? -1 : 1;
+            const int edge = (dark[side] - accent[side]) * out;
+            const int reach = (dark[side] - control[side]) * out;
+            const int gap = (accent[side] - control[side]) * out - accent_width;
+            /* The dark edge has its own width and the bright band its own; between that and the
+               control it is dark for a whole px at least. The dark band ends exactly where the
+               control begins: it never covers it and leaves no strip of the page. All of it is
+               within the outset, rounded down: a px more is cut off at a list's edge. */
+            if (edge != ring_px(edge_logical, density) || gap < 1 ||
+                accent_width < (int)(bright_logical * density) || dark_width != reach ||
+                reach > (int)floorf(NK_UI_FOCUS_RING_OUTSET * density + 0.01f)) {
+                fprintf(stderr, "FAIL %s %sring at %dx%d, %.2fx, side %d: dark %d (%d wide), bright "
+                        "%d (%d wide), control %d\n",
+                        theme, high_contrast ? "high contrast " : "", pixel_w, pixel_h, (double)density,
+                        side, dark[side], dark_width, accent[side], accent_width, control[side]);
+                ++g_failures;
+            }
+        }
+    }
+    nk_ui_destroy(ui);
+}
+
+/* #4573, #6033: the standard ring keeps 4.5:1 on any ground, in every shipped theme. The accent
+   touches only its dark edge, on both sides and at every window size, so that pair counts
+   wherever the ring is; on a light picture the edge has to stand out from the picture too,
+   and on a black one or a panel, where the edge disappears, the accent does. */
+static void test_focus_ring_contrast(void) {
+    static const int windows[][2] = {{1280, 720}, {960, 540}, {640, 360}, {1600, 900},
+                                     {1920, 1080}, {640, 480}, {700, 480}, {800, 600}};
+    for (size_t index = 0u; index < launcher_theme_count(); ++index) {
+        const LauncherTheme *theme = launcher_theme_at(index);
+        NkUiTheme colors;
+        launcher_theme_colors(theme, &colors);
+        CHECK((colors.focus & 0xFFu) == 0xFFu && (colors.surface & 0xFFu) == 0xFFu);
+        check_contrast("focus ring on its dark edge", colors.focus, colors.surface, 4.5);
+        check_contrast("focus ring's edge on a white picture", colors.surface, 0xFFFFFFFFu, 4.5);
+        check_contrast("focus ring on a black picture", colors.focus, 0x000000FFu, 4.5);
+        check_contrast("focus ring on a panel", colors.focus, colors.surface_raised, 4.5);
+        check_contrast("focus ring on a control", colors.focus, colors.surface_high, 4.5);
+        printf("focus ring, %s: %.2f:1 on its edge, whatever is under it; the edge %.2f:1 on a "
+               "white picture; the accent %.2f:1 on black and %.2f:1 against the brightest wave "
+               "past the edge\n", theme->id,
+               launcher_theme_contrast(colors.focus, colors.surface),
+               launcher_theme_contrast(colors.surface, 0xFFFFFFFFu),
+               launcher_theme_contrast(colors.focus, 0x000000FFu),
+               (srgb_relative_luminance(colors.focus) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05));
+        /* The high contrast ring has the same colours in every theme. */
+        for (int contrast = 0; contrast < (index == 0u ? 2 : 1); ++contrast) {
+            for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
+                check_ring_bands(theme->id, &colors, contrast != 0, windows[w][0], windows[w][1], 1.0f);
+            }
+            /* Every width from the launcher's smallest window to its full layout. */
+            for (int w = 640; index == 0u && w < 1280; ++w) {
+                check_ring_bands(theme->id, &colors, contrast != 0, w, 720, 1.0f);
+            }
+            /* Every display scale from 100 to 400 %. At 125 % the standard ring's gap, and at 110 %
+               the high contrast ring's black line, went over the last px of the button's own edge,
+               which then had no bottom line; at 130 % a strip of the page showed there (#6033). */
+            for (int pct = 100; index == 0u && pct <= 400; ++pct) {
+                check_ring_bands(theme->id, &colors, contrast != 0, 1280 * pct / 100, 720 * pct / 100,
+                                 (float)pct / 100.0f);
+            }
+        }
+    }
+}
+
 static void test_card_text_contrast(void) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
     const char *keys[4] = {NULL, NULL, NULL, NULL};
@@ -716,6 +876,7 @@ int main(void) {
     test_theme_colors();
     test_card_text_contrast();
     test_scroll_bar_thumb_contrast();
+    test_focus_ring_contrast();
     test_credits_table();
     if (g_failures != 0) {
         fprintf(stderr, "test_launcher_secret: %d failure(s)\n", g_failures);

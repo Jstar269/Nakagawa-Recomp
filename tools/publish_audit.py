@@ -2398,6 +2398,7 @@ SPDX_GENERATED_EMBEDDING_SOURCES = {
     "src/rt/gpu_sdl3vk/anime4k_cnn_x2_m_6_comp.inc": "src/rt/gpu_sdl3vk/shaders/anime4k_cnn_x2_m_6.comp",
     "src/rt/gpu_sdl3vk/anime4k_cnn_x2_m_7_comp.inc": "src/rt/gpu_sdl3vk/shaders/anime4k_cnn_x2_m_7.comp",
     "src/rt/gpu_sdl3vk/anime4k_cnn_x2_m_8_comp.inc": "src/rt/gpu_sdl3vk/shaders/anime4k_cnn_x2_m_8.comp",
+    "src/rt/gpu_sdl3vk/hdr10_comp.inc": "src/rt/gpu_sdl3vk/shaders/hdr10.comp",
 }
 
 
@@ -3051,10 +3052,18 @@ def check_enhancement_packages(content_map: dict[str, tuple[bytes | None, str | 
         if not in_dir and not any(marker in data for marker in _PACKAGE_MARKERS):
             continue
         try:
-            document = json.loads(data.decode("utf-8"))
+            text = data.decode("utf-8")
+            # Before decoding, which recurses once per level (#4277).
+            enhancement_package._check_json_nesting(text, "the file")
+            document = json.loads(text)
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             if in_dir:
                 findings.append(Finding("ENHANCEMENT_PACKAGE_UNREADABLE", path, f"not JSON: {error}"))
+            continue
+        except ValueError as error:
+            # Nested too deep, or an integer longer than Python converts (#5473). The text may still
+            # be a package, so it is a finding wherever the file is, never passed over.
+            findings.append(Finding("ENHANCEMENT_PACKAGE_UNREADABLE", path, f"cannot be judged: {error}"))
             continue
         if not in_dir:
             if isinstance(document, dict) and "schema_version" in document and (

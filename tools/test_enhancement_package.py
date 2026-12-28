@@ -16,6 +16,7 @@ Tests fail-closed boundaries:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import decimal
 import difflib
@@ -1112,9 +1113,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
              "rng_policy: Unknown properties forbidden in rng_policy: ['extra']"),
             ({"reason": "r"}, "rng_policy: Missing required property 'mode' in rng_policy"),
             ({"mode": "subtick_30hz"}, "rng_policy: Missing required property 'reason' in rng_policy"),
-            ({"mode": 7, "reason": "r"},
-             "rng_policy.mode: Unknown rng_policy mode: 7; must be one of "
-             "['rescale_probability', 'subtick_30hz', 'unmodified']"),
+            ({"mode": 7, "reason": "r"}, "rng_policy.mode: rng_policy mode must be a string, got int"),
             ({"mode": "sometimes", "reason": "r"},
              "rng_policy.mode: Unknown rng_policy mode: 'sometimes'; must be one of "
              "['rescale_probability', 'subtick_30hz', 'unmodified']"),
@@ -1183,7 +1182,8 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                 pkg["sites"][0]["id"] = bad_id
                 with self.assertRaisesRegex(
                         EnhancementPackageError,
-                        re.escape(f"sites[0].id: site id '{bad_id}' does not match required pattern "
+                        re.escape(f"sites[0].id: site id {enhancement_package.quoted(bad_id)} does not match "
+                                  "required pattern "
                                   f"{site_id_pattern}")):
                     validate_package(pkg)
         pkg = self._timing_pkg_b()
@@ -1372,8 +1372,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                     enhancement_package._validate_data_sites([site])
         cases = (
             ({"bogus": 1}, "data_sites[0]: Unknown properties forbidden in data site: ['bogus']"),
-            ({"type": 7}, "data_sites[0].type: Unknown data type 7; must be one of "
-                          "['f32', 's16', 's32', 's8', 'u16', 'u32', 'u8']"),
+            ({"type": 7}, "data_sites[0].type: type must be a string, got int"),
             ({"type": "f64"}, "data_sites[0].type: Unknown data type 'f64'; must be one of "
                               "['f32', 's16', 's32', 's8', 'u16', 'u32', 'u8']"),
             ({"offset": -4}, "data_sites[0].offset: must be an integer in [0, 1048576], got -4"),
@@ -1388,10 +1387,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
              "data_sites[0].stock_digest: stock_digest must be a 64-character lowercase hex SHA-256 digest"),
             ({"stock_digest": 7},
              "data_sites[0].stock_digest: stock_digest must be a 64-character lowercase hex SHA-256 digest"),
-            ({"transform": 7},
-             "data_sites[0].transform: Transform 7 has no data rescale; must be one of "
-             "['accel_x0.25', 'count_x2', 'decay_k_to_1-sqrt(1-k)', 'f32_x3', "
-             "'probability_per_update_x0.5', 'retention_m_to_sqrt(m)', 'step_x0.5']"),
+            ({"transform": 7}, "data_sites[0].transform: transform must be a string, got int"),
             ({"transform": "f32_x3"},
              "data_sites[0].type: f32_x3 requires type 'f32'"),
             ({"symbol": None}, "data_sites[0].symbol: data site symbol must be a string, got NoneType"),
@@ -1430,9 +1426,10 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                     _validate_data_files(value)
         long_path = "a/" + "b" * 260
         cases: tuple[tuple[dict[str, Any], str], ...] = (
-            ({"path": 7}, "data_files[0].path: path 7 must be a relative disc path of plain names separated by '/'"),
+            ({"path": 7}, "data_files[0].path: path must be a string, got int"),
             ({"path": long_path},
-             f"data_files[0].path: path '{long_path}' must be a relative disc path of plain names separated by '/'"),
+             f"data_files[0].path: path {enhancement_package.quoted(long_path)} must be a relative disc path of "
+             "plain names separated by '/'"),
             ({"path": "../x.csv"},
              "data_files[0].path: path '../x.csv' must be a relative disc path of plain names separated by '/'"),
             ({"path": "a//b.csv"},
@@ -1462,15 +1459,12 @@ class TestEnhancementPackageSchema(unittest.TestCase):
             ({"cells": [{"column": "V", "transform": "count_x2", "bogus": 1}]},
              "data_files[0].cells[0]: Unknown properties forbidden in csv cell: ['bogus']"),
             ({"cells": [{"column": 7, "transform": "count_x2"}]},
-             "data_files[0].cells[0].column: column 7 must be an ASCII header name matching "
-             "^[A-Za-z_][A-Za-z0-9_]{0,63}\\Z"),
+             "data_files[0].cells[0].column: column must be a string, got int"),
             ({"cells": [{"column": "9Bad", "transform": "count_x2"}]},
              "data_files[0].cells[0].column: column '9Bad' must be an ASCII header name matching "
              "^[A-Za-z_][A-Za-z0-9_]{0,63}\\Z"),
             ({"cells": [{"column": "V", "transform": 7}]},
-             "data_files[0].cells[0].transform: Transform 7 has no data rescale; must be one of "
-             "['accel_x0.25', 'count_x2', 'decay_k_to_1-sqrt(1-k)', 'probability_per_update_x0.5', "
-             "'retention_m_to_sqrt(m)', 'step_x0.5']"),
+             "data_files[0].cells[0].transform: transform must be a string, got int"),
             ({"cells": [{"column": "V", "transform": "count_x2", "rows": []}]},
              "data_files[0].cells[0].rows: rows must be a non-empty array of data-row indexes"),
             ({"cells": [{"column": "V", "transform": "count_x2", "rows": 0}]},
@@ -3495,6 +3489,301 @@ class TestJsonNestingBound(unittest.TestCase):
         self.assertEqual(sorted(load_package(self._write(text))), ["v", "w"])
 
 
+# A list and a string too long to echo: a refusal that copied either would run to thousands of characters.
+_LONG_LIST = [7] * 5000
+_LONG_STRING = "x" * 5000
+
+
+def _field_paths(node: Any) -> list[tuple[Any, ...]]:
+    """The path of every field of a JSON value, once per shape: list indices are folded, so a shipped
+    package's hundreds of sites are walked as the few site shapes they have."""
+    paths: list[tuple[Any, ...]] = []
+    shapes: set[tuple[Any, ...]] = set()
+
+    def walk(value: Any, path: tuple[Any, ...]) -> None:
+        shape = tuple("*" if isinstance(key, int) else key for key in path)
+        if path and shape not in shapes:
+            shapes.add(shape)
+            paths.append(path)
+        items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+        for key, child in items:
+            walk(child, path + (key,))
+
+    walk(node, ())
+    return paths
+
+
+def _assert_refusals_do_not_echo(test: unittest.TestCase, pkg: dict[str, Any]) -> int:
+    """#3718: every field of the valid ``pkg`` set to a 5000-element list, and every string field set to a
+    5000-character string, is refused with an EnhancementPackageError that copies neither: a value not yet
+    known to be a string is named by its type, and a string is quoted only in part. A list is never
+    accepted; a long string only as free text. Returns how many refusals were checked."""
+    validate_package(copy.deepcopy(pkg))
+    checked = 0
+    for path in _field_paths(pkg):
+        holder: Any = pkg
+        for key in path[:-1]:
+            holder = holder[key]
+        values: list[Any] = [_LONG_LIST]
+        if isinstance(holder[path[-1]], str):
+            values.append(_LONG_STRING)
+        for value in values:
+            bad = copy.deepcopy(pkg)
+            target: Any = bad
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = copy.copy(value)
+            with test.subTest(path=path, value=type(value).__name__):
+                try:
+                    validate_package(bad)
+                except EnhancementPackageError as exc:
+                    message = str(exc)
+                    test.assertNotIn("7, 7, 7", message)
+                    test.assertNotIn("x" * (enhancement_package.QUOTED_VALUE_MAX + 1), message)
+                    checked += 1
+                else:
+                    test.assertIsInstance(value, str, "a list was accepted")
+    return checked
+
+
+def _assert_long_keys_are_not_echoed(test: unittest.TestCase, pkg: dict[str, Any]) -> int:
+    """Each object of ``pkg`` in turn, once per shape, gets a 5000-character key, then 5000 short keys: a
+    refusal quotes a key only in part and lists few of them. Returns how many refusals were checked."""
+    paths: list[tuple[Any, ...]] = [(), *_field_paths(pkg)]
+    checked = 0
+    for path in paths:
+        for keys in ([_LONG_STRING], [f"zz_{n}" for n in range(5000)]):
+            bad = copy.deepcopy(pkg)
+            target: Any = bad
+            for key in path:
+                target = target[key]
+            if not isinstance(target, dict):
+                continue
+            value = copy.deepcopy(next(iter(target.values()), "x"))
+            target.update({key: copy.deepcopy(value) for key in keys})
+            with test.subTest(path=path, keys=len(keys)):
+                try:
+                    validate_package(bad)
+                except EnhancementPackageError as exc:
+                    test.assertNotIn("x" * (enhancement_package.QUOTED_VALUE_MAX + 1), str(exc))
+                    test.assertLess(str(exc).count("zz_"), enhancement_package.KEYS_SHOWN_MAX + 1)
+                    checked += 1
+                else:  # An unpublished package's own site map may name symbols that no site uses.
+                    test.assertEqual((path, len(keys)), (("site_map",), 5000))
+    return checked
+
+
+class TestRefusalsDoNotEchoUncheckedValues(unittest.TestCase):
+    """#3718: a malformed package gets a named refusal, never another exception, and the refusal stays
+    short: no parser error escapes the loaders, and no refusal copies a long list or string."""
+
+    def _write(self, data: bytes) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "doc.json"
+        path.write_bytes(data)
+        return path
+
+    def test_an_integer_literal_past_the_digit_limit_is_a_named_parse_refusal(self) -> None:
+        """An integer literal longer than the package's limit produces a named parse refusal."""
+        digits = b"1" * 5000
+        package = self._write(b'{"id": ' + digits + b"}")
+        for load in (load_package, enhancement_package.load_and_validate_package):
+            with self.subTest(load=load.__name__), self.assertRaises(EnhancementPackageError) as ctx:
+                load(package)
+            self.assertTrue(str(ctx.exception).startswith(f"Failed to parse JSON in {package}: "), ctx.exception)
+            self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL + len(str(package)))
+        symbols = self._write(b'{"symbols": {"f": ' + digits + b"}}")
+        for load in (enhancement_package.load_symbol_map, enhancement_package.load_symbol_map_with_digest):
+            with self.subTest(load=load.__name__), self.assertRaises(EnhancementPackageError) as ctx:
+                load(symbols)
+            self.assertTrue(str(ctx.exception).startswith(f"Failed to parse symbol map JSON {symbols}: "),
+                            ctx.exception)
+            self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL + len(str(symbols)))
+
+    def test_a_duplicate_key_is_still_refused_as_a_duplicate(self) -> None:
+        """The parse refusal does not swallow the loader's own refusals raised inside the decoder."""
+        path = self._write(b'{"id": "a", "id": "b"}')
+        with self.assertRaisesRegex(EnhancementPackageError, r"^Duplicate declaration key: 'id'\Z"):
+            load_package(path, reject_duplicate_keys=True)
+
+    def test_json_integer_boundary_does_not_depend_on_the_interpreter_limit(self) -> None:
+        # 4300 decimal digits is the package's limit, regardless of the Python setting.
+        boundary = b"1" + b"0" * 4298 + b"7"
+        previous_limit = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, previous_limit)
+        for limit in (0, sys.int_info.str_digits_check_threshold):
+            sys.set_int_max_str_digits(limit)
+            for sign in (b"", b"-"):
+                expected = (10 ** 4299 + 7) * (-1 if sign else 1)
+                valid = self._write(b'{"f": ' + sign + boundary + b"}")
+                invalid = self._write(b'{"f": ' + sign + boundary + b"0}")
+                for load, value in ((load_package, expected),
+                                    (enhancement_package.load_symbol_map, expected & 0xFFFFFFFF),
+                                    (lambda path: enhancement_package.load_symbol_map_with_digest(path)[0],
+                                     expected & 0xFFFFFFFF)):
+                    with self.subTest(limit=limit, sign=sign, load=load.__name__):
+                        self.assertTrue(load(valid)["f"] == value)
+                        with self.assertRaisesRegex(EnhancementPackageError, r"4300"):
+                            load(invalid)
+
+    def test_a_boundary_integer_gets_a_bounded_schema_refusal(self) -> None:
+        previous_limit = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, previous_limit)
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+        digits = b"9" * 4300
+        width = enhancement_package.QUOTED_VALUE_MAX
+        for sign in (b"", b"-"):
+            with self.subTest(sign=sign):
+                literal = sign + digits
+                path = self._write(b'{"schema_version": ' + literal + b"}")
+                display = literal[:width].decode("ascii")
+                omitted = len(literal) - width
+                expected = f"schema_version {display}... ({omitted} more characters omitted) is not known"
+                with self.assertRaises(EnhancementPackageError) as ctx:
+                    enhancement_package.load_and_validate_package(path)
+                self.assertIn(expected, str(ctx.exception))
+                self.assertLess(len(str(ctx.exception)), 2 * _SHORT_REFUSAL)
+                self.assertEqual(sys.get_int_max_str_digits(), sys.int_info.str_digits_check_threshold)
+
+    def test_a_long_invalid_hook_symbol_has_a_bounded_refusal(self) -> None:
+        package = self._version_1_package()
+        package["hooks"] = [{"symbol": "synth_hook", "type": "pre_call"}]
+        load = enhancement_package.load_and_validate_package
+        load(self._write(json.dumps(package).encode("utf-8")))
+        package["hooks"][0]["symbol"] = "-" + _LONG_STRING
+        path = self._write(json.dumps(package).encode("utf-8"))
+        with self.assertRaisesRegex(EnhancementPackageError, r"hooks\[0\]\.symbol: hook symbol") as ctx:
+            load(path)
+        self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL)
+
+    def test_a_long_unknown_hook_type_has_a_bounded_refusal(self) -> None:
+        package = self._version_1_package()
+        package["hooks"] = [{"symbol": "synth_hook", "type": _MIB_STRING}]
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(package)
+        self.assertEqual(str(ctx.exception), _long_refusal(
+            "hooks[0].type: Unknown hook type: ", f"; must be one of {sorted(enhancement_package.HOOK_TYPES)}"))
+
+    def test_a_long_duplicate_key_has_a_bounded_refusal(self) -> None:
+        path = self._write(f'{{"{_LONG_STRING}": 1, "{_LONG_STRING}": 2}}'.encode())
+        with self.assertRaisesRegex(EnhancementPackageError, r"^Duplicate declaration key: 'x+'\.\.\. \(4936 more"):
+            load_package(path, reject_duplicate_keys=True)
+
+    def test_a_long_symbol_map_name_has_a_bounded_refusal(self) -> None:
+        name = "0x" + "1" * 5000
+        path = self._write(json.dumps({"symbols": {name: "0x08804000"}}).encode("utf-8"))
+        for load in (enhancement_package.load_symbol_map, enhancement_package.load_symbol_map_with_digest):
+            with self.subTest(load=load.__name__), self.assertRaises(EnhancementPackageError) as ctx:
+                load(path)
+            self.assertEqual(
+                str(ctx.exception),
+                f"symbols.{name[:64]}... (4938 more characters omitted): Address-literal symbol name rejected: "
+                f"symbolic name required, found address literal or decompiler symbol {name[:64]!r}... "
+                "(4938 more characters omitted)")
+
+    def test_a_required_site_that_is_not_there_is_quoted_in_part(self) -> None:
+        package = self._version_1_package()
+        package["sites"][0]["requires"] = [_LONG_STRING]
+        with self.assertRaisesRegex(EnhancementPackageError, r"^sites\[0\]\.requires") as ctx:
+            validate_package(package)
+        self.assertLess(len(str(ctx.exception)), 2 * _SHORT_REFUSAL)
+
+    def test_a_long_key_in_any_object_of_a_version_1_package_is_not_echoed(self) -> None:
+        self.assertGreater(_assert_long_keys_are_not_echoed(self, self._version_1_package()), 8)
+
+    def test_keys_are_listed_as_before_until_they_are_many_or_long(self) -> None:
+        keys_shown = enhancement_package.keys_shown
+        few = [f"k{n}" for n in range(enhancement_package.KEYS_SHOWN_MAX)]
+        self.assertEqual(keys_shown(few), repr(few))
+        self.assertEqual(keys_shown(few + ["l", "m"]), repr(few)[:-1] + ", ... (2 more omitted)]")
+        self.assertEqual(enhancement_package.key_in_path("x" * 64), "x" * 64)
+
+    def test_a_long_invalid_symbol_map_address_has_a_bounded_refusal(self) -> None:
+        for invalid in (_LONG_LIST, _LONG_STRING, "0x" + _LONG_STRING):
+            path = self._write(json.dumps({"symbols": {"synth": invalid}}).encode("utf-8"))
+            for load in (enhancement_package.load_symbol_map, enhancement_package.load_symbol_map_with_digest):
+                with self.subTest(value=type(invalid).__name__, load=load.__name__):
+                    with self.assertRaisesRegex(EnhancementPackageError, "Invalid address") as ctx:
+                        load(path)
+                    self.assertLess(len(str(ctx.exception)), _SHORT_REFUSAL + len(str(path)))
+
+    def test_a_non_utf8_symbol_map_has_a_named_refusal(self) -> None:
+        path = self._write(b'{"symbols": {"\xff": 1}}')
+        for load in (enhancement_package.load_symbol_map, enhancement_package.load_symbol_map_with_digest):
+            with self.subTest(load=load.__name__), self.assertRaisesRegex(
+                    EnhancementPackageError, r"^Symbol map JSON is not valid UTF-8 in "):
+                load(path)
+
+    def _version_1_package(self) -> dict[str, Any]:
+        csv = b"V\n5\n"
+        stock = struct.pack("<2i", 15, 45)
+        return {
+            "schema_version": 1, "id": "synth.data", "display_name": "Synthetic data", "version": "1.0.0",
+            "category": "timing_frame_presentation", "target_title_id": "synthetic-allegrex-v1",
+            "game_version": "1.00", "executable_sha256": "a" * 64, "capabilities": ["count_x2"],
+            "rng_policy": {"mode": "subtick_30hz", "reason": "Every roll stays on alternate updates."},
+            "sites": [{"id": "S1", "function": "f", "insn_offset": 0, "stock_digest": "b" * 64,
+                       "transform": "count_x2"}],
+            "data_sites": [{"id": "D1", "symbol": "table", "offset": 4, "type": "s32", "count": 2,
+                            "stock_digest": hashlib.sha256(stock).hexdigest(), "transform": "count_x2"}],
+            "data_files": [{"id": "F1", "path": "data/p/t.csv", "sha256": hashlib.sha256(csv).hexdigest(),
+                            "format": "csv", "header_row": 0, "first_data_row": 1,
+                            "cells": [{"column": "V", "type": "u16", "transform": "count_x2"}]}],
+        }
+
+    def test_a_long_list_or_string_in_any_field_of_a_version_1_package_is_not_echoed(self) -> None:
+        self.assertGreater(_assert_refusals_do_not_echo(self, self._version_1_package()), 40)
+
+    def test_a_long_list_or_string_in_any_field_of_a_shipped_package_is_not_echoed(self) -> None:
+        """The shipped packages are published packages, so this walks the published format's fields."""
+        shipped = sorted((ROOT / "assets" / "enhancements").glob("*.json"))
+        self.assertTrue(shipped)
+        for path in shipped:
+            with self.subTest(package=path.name):
+                pkg = json.loads(path.read_text(encoding="utf-8"))
+                self.assertGreater(_assert_refusals_do_not_echo(self, pkg), 20)
+                self.assertGreater(_assert_long_keys_are_not_echoed(self, pkg), 4)
+                long_version = dict(pkg, version="1.0.0-" + _LONG_STRING)
+                with self.assertRaisesRegex(EnhancementPackageError, "^version: ") as ctx:
+                    validate_package(long_version)
+                self.assertLess(len(str(ctx.exception)), 2 * _SHORT_REFUSAL)
+
+    def test_a_long_list_as_a_site_transform_is_refused_by_its_type_name(self) -> None:
+        """The case the issue measured: a 5000-element list through load_and_validate_package() gave a
+        refusal of about 29 KB."""
+        for raw_name, raw in _RAW_LISTS.items():
+            with self.subTest(transform=raw_name):
+                bad = self._version_1_package()
+                bad["sites"][0]["transform"] = _RAW_VALUE
+                message = _refusal_of_raw_value(self, bad, raw)
+                self.assertEqual(message, "sites[0].transform: transform must be a string, got list")
+        bad = self._version_1_package()
+        bad["sites"][0]["transform"] = _MIB_STRING
+        with self.assertRaises(EnhancementPackageError) as ctx:
+            validate_package(bad)
+        self.assertEqual(str(ctx.exception), _long_refusal(
+            "sites[0].transform: Unknown site transform: ",
+            f"; must be one of {sorted(enhancement_package.SITE_TRANSFORMS)}"))
+
+    def test_shown_names_containers_by_type_and_cuts_long_scalars(self) -> None:
+        limit = enhancement_package.QUOTED_VALUE_MAX
+        shown = enhancement_package.shown
+        self.assertEqual(shown("abc"), "'abc'")
+        self.assertEqual(shown(_MIB_STRING), enhancement_package.quoted(_MIB_STRING))
+        for value, text in ((7, "7"), (1.5, "1.5"), (True, "True"), (None, "None"), (_LONG_LIST, "list"),
+                            ({"k": 1}, "dict")):
+            with self.subTest(value=text):
+                self.assertEqual(shown(value), text)
+        big = 10 ** 4000 - 1
+        previous_limit = sys.get_int_max_str_digits()
+        self.addCleanup(sys.set_int_max_str_digits, previous_limit)
+        sys.set_int_max_str_digits(sys.int_info.str_digits_check_threshold)
+        self.assertEqual(shown(big), f"{'9' * limit}... ({4000 - limit} more characters omitted)")
+        # Zeros inside the number: each decimal chunk keeps its leading zeros, so none is lost from the count.
+        self.assertEqual(shown(10 ** 4299 + 7), f"1{'0' * (limit - 1)}... ({4300 - limit} more characters omitted)")
+
+
 class TestEnhancementDataTransforms(unittest.TestCase):
     """Data values and CSV cells rescale exactly or refuse."""
 
@@ -4537,6 +4826,13 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "has no sites"):
             self._select_hook(path)
+        # A package of file patches (section 9.6.1) has none either, and is no less a package.
+        patches = self._hook_pkg("patches.json", id="synth.story.text", capabilities=["disc_file_patch"],
+                                 sites=[], data_files=[{
+                                     "id": "story", "path": "PSP_GAME/USRDIR/story.bin", "format": "byte_ranges",
+                                     "stock_size": 16, "sha256": "0" * 64, "patched_sha256": "1" * 64,
+                                     "ranges": [{"offset": 3, "bytes_hex": "4f574e"}]}])
+        self.assertEqual(self._select_hook(patches), patches.resolve())
 
     def test_a_code_hook_package_is_checked_like_the_enhancement_package(self) -> None:
         cases = {
@@ -6300,7 +6596,8 @@ class TestClipXWiden(unittest.TestCase):
             "sites": [entry],
         }
 
-    def _build(self, tmp: Path, pkg: dict[str, Any] | None, name: str) -> tuple[int, str, str]:
+    def _build(self, tmp: Path, pkg: dict[str, Any] | None, name: str,
+               *arguments: str) -> tuple[int, str, str]:
         elf_path = tmp / "synth.elf"
         if not elf_path.exists():
             self.elf_bytes = _write_synthetic_mips_elf(elf_path, self.words, self.ENTRY)
@@ -6310,7 +6607,7 @@ class TestClipXWiden(unittest.TestCase):
         if pkg is not None:
             (tmp / f"{name}.json").write_text(json.dumps(pkg), encoding="utf-8")
             (tmp / f"{name}.symbols.json").write_text(json.dumps(self.symbols), encoding="utf-8")
-            extra = [f"--enhancement-package={tmp / (name + '.json')}"]
+            extra = [f"--enhancement-package={tmp / (name + '.json')}", *arguments]
         rc, out, files = TestEnhancementAotCodegenAndCache._run_codegen(elf_path, out_dir / "out.c", extra)
         return rc, out, b"\n".join(files.values()).decode("utf-8")
 
@@ -6330,6 +6627,180 @@ class TestClipXWiden(unittest.TestCase):
             self.assertLess(call, widened.index("sr_enhancement_widen_clip_x(s->r["))
             # It is not the 60 Hz toggle: no gate, no logic-update counter.
             self.assertNotIn("nk_enhancement_gate_30hz()) {", widened)
+
+    # Every value here is synthetic: a "stock" file made of a counter, and text written for this test.
+    PATCH_PATH = "PSP_GAME/USRDIR/text/story.bin"
+
+    def _file_patch_package(self, tmp: Path, edits: dict[int, bytes] | None = None) -> dict[str, Any]:
+        """A file-patch package drafted from a synthetic stock file and its edited copy under tmp/disc."""
+        stock = b"".join(struct.pack("<I", 0x01020304 + i * 0x01000193 & 0xFFFFFFFF) for i in range(1024))
+        edited = bytearray(stock)
+        for offset, data in (edits or {0: b"A new first line", 2040: b"across the middle", 4095: b"!"}).items():
+            edited[offset:offset + len(data)] = data
+        self.stock, self.edited = stock, bytes(edited)
+        disc = tmp / "disc" / Path(self.PATCH_PATH).parent
+        disc.mkdir(parents=True, exist_ok=True)
+        (disc / "STORY.BIN").write_bytes(stock)
+        (tmp / "edited.bin").write_bytes(edited)
+        with contextlib.redirect_stdout(StringIO()) as printed:
+            self.assertEqual(enhancement_package.main([
+                "--file-patch", str(disc / "STORY.BIN"), str(tmp / "edited.bin"),
+                "--disc-path", self.PATCH_PATH, "--id", "story_text"]), 0)
+        pkg = self._package(getattr(self, "elf_bytes", b""))
+        pkg.update(id="synth.story.text", capabilities=["disc_file_patch"], sites=[],
+                   data_files=[json.loads(printed.getvalue())])
+        return pkg
+
+    def test_a_file_patch_package_is_checked_whole(self) -> None:
+        """Contract section 9.6.1: a file patch is the package's only content, its ranges are ordered,
+        inside the file and within budget, and nothing about it is guessed."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            good = self._file_patch_package(Path(tmp_dir))
+        validate_package(copy.deepcopy(good))
+        self.assertTrue(enhancement_package.is_file_patch_package(good))
+
+        def entry(**change: Any) -> Any:
+            return lambda pkg: pkg["data_files"][0].update(change)
+
+        def ranges(*items: tuple[Any, Any]) -> Any:
+            return entry(ranges=[{"offset": o, "bytes_hex": b} for o, b in items])
+
+        many = [(i * 2, "aa") for i in range(enhancement_package.FILE_PATCH_RANGES_MAX + 1)]
+        big = "ab" * (enhancement_package.FILE_PATCH_RANGE_BYTES_MAX + 1)
+        for why, change in {
+            r"sites: a package of file patches holds nothing else":
+                lambda pkg: pkg.update(sites=self._package(b"")["sites"]),
+            r"hooks: a package of file patches holds nothing else":
+                lambda pkg: pkg.update(hooks=[{"symbol": "synth_scene_cache", "type": "pre_call"}]),
+            r"capabilities: .*'disc_file_patch'": lambda pkg: pkg.update(capabilities=["widen_visibility"]),
+            r"category: Fields \['data_sites'\]": lambda pkg: pkg.update(data_sites=[]),
+            r"\[0\]\.format: format must be 'byte_ranges'": entry(format="csv"),
+            r"Unknown properties forbidden in file patch: \['cells'\]": entry(cells=[]),
+            r"under PSP_GAME/USRDIR/": entry(path="PSP_GAME/SYSDIR/EBOOT.BIN"),
+            r"story.bin' must be the file's whole path": entry(path="text/story.bin"),
+            r"path 'PSP_GAME/USRDIR/\.\./": entry(path="PSP_GAME/USRDIR/../SYSDIR/EBOOT.BIN"),
+            r"is patched twice": lambda pkg: pkg["data_files"].append(
+                dict(pkg["data_files"][0], id="again", path=self.PATCH_PATH.upper())),
+            r"\.patched_sha256: ": entry(patched_sha256="A" * 64),
+            r"\.stock_size: must be an integer": entry(stock_size=True),
+            r"ranges: ranges must be a non-empty array": ranges(),
+            r"ranges\[1\]: offset 7 overlaps the range before it": ranges((4, "aabbccdd"), (7, "ee")),
+            r"ranges\[1\]: offset 4 overlaps the range before it, or comes before it": ranges((9, "aa"), (4, "bb")),
+            r"2 bytes at 4095 reach past the end of a 4096-byte file": ranges((4095, "aabb")),
+            r"1 bytes at 4096 reach past the end": ranges((4096, "aa")),
+            r"\.offset: must be an integer": ranges((-1, "aa")),
+            r"\.bytes_hex: bytes_hex must be a non-empty string": ranges((0, "abc")),
+            r"\.bytes_hex: bytes_hex must be lowercase hex": ranges((0, "AB")),
+            r"\.bytes_hex: a range holds at most 1048576 bytes": ranges((0, big)),
+            r"\.ranges: a package holds at most 4096 ranges": lambda pkg: (
+                entry(stock_size=1 << 20)(pkg), ranges(*many)(pkg)),
+        }.items():
+            pkg = copy.deepcopy(good)
+            change(pkg)
+            with self.subTest(why), self.assertRaisesRegex(EnhancementPackageError, why):
+                validate_package(pkg)
+        # Neighbours that touch are two ranges, not an overlap.
+        touching = copy.deepcopy(good)
+        ranges((4, "aabb"), (6, "cc"))(touching)
+        validate_package(touching)
+        # A timing package keeps its CSV form only, and nothing publishes a file patch yet.
+        timing = {k: v for k, v in good.items() if k != "sites"} | {
+            "category": "timing_frame_presentation", "rng_policy": {"mode": "unmodified", "reason": "none"},
+            "sites": [], "data_sites": [{"id": "a", "symbol": "b", "offset": 0, "type": "u8",
+                                         "stock_digest": "0" * 64, "transform": "count_x2"}]}
+        with self.assertRaisesRegex(EnhancementPackageError, "forbidden in data file"):
+            validate_package(timing)
+        with self.assertRaisesRegex(EnhancementPackageError, "no published form yet"):
+            enhancement_package.publish_package(good, {}, executable=b"", disc_id="UCUS12345", disc_version="1.00",
+                                                read_words_fn=lambda _a, _n: None)
+
+    def test_a_file_patch_never_carries_the_games_own_bytes(self) -> None:
+        """The payload is compared with the user's own copy of the file: bytes the file already has
+        there, and a copy of any other part of it, refuse the package. So does a wrong file."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            entry = self._file_patch_package(tmp)["data_files"][0]
+            self.assertEqual(b"".join(d for _o, d in enhancement_package.verify_file_patch(entry, tmp / "disc")),
+                             b"".join(bytes.fromhex(r["bytes_hex"]) for r in entry["ranges"]))
+            stock = self.stock
+
+            def refused(why: str, changed: dict[str, Any]) -> None:
+                with self.subTest(why), self.assertRaisesRegex(EnhancementPackageError, why):
+                    enhancement_package.verify_file_patch(dict(entry, **changed), tmp / "disc")
+
+            def over(offset: int, data: bytes) -> dict[str, Any]:
+                result = stock[:offset] + data + stock[offset + len(data):]
+                return {"ranges": [{"offset": offset, "bytes_hex": data.hex()}],
+                        "patched_sha256": hashlib.sha256(result).hexdigest()}
+
+            own = b"written for this"
+            flip = bytes(b ^ 0x55 for b in stock[64:80])
+            refused("bytes the game's file already has there", over(64, stock[64:65] + own))
+            refused("bytes the game's file already has there", over(64, own + stock[80:81]))
+            refused("bytes the game's file already has there", over(64, flip + stock[80:88] + bytes(b ^ 0x55 for b in stock[88:92])))
+            refused(r"hold a copy of .*story\.bin at offset", over(64, own + stock[1001:1032] + own))
+            # Seven equal bytes happen by chance, and a run of one filler byte is nobody's data.
+            chance = flip + stock[80:87] + bytes([stock[87] ^ 1])
+            for data in (chance, own + bytes(64) + own):
+                enhancement_package.verify_file_patch(dict(entry, **over(64, data)), tmp / "disc")
+            refused("does not match its sha256", {"sha256": "0" * 64})
+            refused("does not match patched_sha256", {"patched_sha256": "0" * 64})
+            refused("is 4096 bytes, not the 4097", {"stock_size": 4097})
+            refused("is not under the title's data", {"path": "PSP_GAME/USRDIR/other.bin"})
+            refused("is not under the title's data", {"path": "PSP_GAME/USRDIR/story.bin"})
+            # Two edits closer than eight equal bytes are drafted as one range, others apart.
+            edited = bytearray(stock)
+            for at in (100, 108, 117):
+                edited[at] ^= 0xFF
+            (tmp / "edited.bin").write_bytes(edited)
+            drafted = enhancement_package.draft_file_patch(
+                tmp / "disc" / self.PATCH_PATH.replace("story.bin", "STORY.BIN"), tmp / "edited.bin",
+                disc_path=self.PATCH_PATH, entry_id="near")
+            self.assertEqual([(r["offset"], len(r["bytes_hex"]) // 2) for r in drafted["ranges"]],
+                             [(100, 9), (117, 1)])
+            enhancement_package.verify_file_patch(drafted, tmp / "disc")
+
+    def test_a_file_patch_builds_into_tables_the_launch_line_turns_on(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            self._build(tmp, None, "authentic")
+            pkg = self._file_patch_package(tmp)
+            rc, out, _ = self._build(tmp, pkg, "no_root")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("need --enhancement-data-root", out)
+            rc, out, text = self._build(tmp, pkg, "patched", f"--enhancement-data-root={tmp / 'disc'}")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(text.count("    if (!sr_file_patch_register(&nk_file_patch_0)) exit(1);"), 1)
+            self.assertNotIn("sr_timing_package_activate", text)
+            # The generated tables are C, and hold exactly the ranges.
+            compiler = shutil.which(os.environ.get("CC", "gcc"))
+            if compiler is None:
+                self.skipTest("no C compiler for the generated tables")
+            begin = text.index("static const uint8_t nk_file_patch_bytes_0[]")
+            tables = text[begin:text.index("};", text.index("static const SrFilePatch nk_file_patch_0")) + 2]
+            header = (ROOT / "src/rt/recomp.h").read_text(encoding="utf-8")
+            types = header[header.index("typedef struct {\n    uint32_t offset, size;"):
+                           header.index("} SrFilePatch;") + len("} SrFilePatch;")]
+            (tmp / "tables.c").write_text(
+                "#include <stdint.h>\n#include <stdio.h>\n" + types + "\n" + tables + """
+int main(void) {
+    const SrFilePatch *p = &nk_file_patch_0;
+    printf("%s %s %s %u\\n", p->package_id, p->file_id, p->disc_path, (unsigned)p->stock_size);
+    for (uint32_t i = 0; i < p->range_count; i++) {
+        printf("%u ", (unsigned)p->ranges[i].offset);
+        for (uint32_t k = 0; k < p->ranges[i].size; k++) printf("%02x", p->ranges[i].bytes[k]);
+        printf("\\n");
+    }
+    return 0;
+}
+""", encoding="utf-8")
+            exe = tmp / ("tables.exe" if os.name == "nt" else "tables")
+            subprocess.run([compiler, "-std=c11", "-Wall", "-Werror", str(tmp / "tables.c"), "-o", str(exe)],
+                           check=True, timeout=60)
+            printed = subprocess.run([str(exe)], check=True, capture_output=True, text=True, timeout=60).stdout
+            self.assertEqual(printed.splitlines(), [
+                f"synth.story.text story_text {self.PATCH_PATH} 4096",
+                *(f"{r['offset']} {r['bytes_hex']}" for r in pkg["data_files"][0]["ranges"])])
 
     def test_a_code_hook_package_does_not_activate_a_timing_package(self) -> None:
         """#3946 review: only a timing package rewrites game logic, so only it tells the runtime a
@@ -7586,7 +8057,8 @@ class TestPublishedPackages(_SynthTimingElfFixture):
             "extra address": (broken(site_map=dict(site_map, synth_other="0x00004000")), "no site uses"),
             "address-literal name": (broken(site_map=dict(site_map, sub_00001200="0x00001200")), "Address-literal"),
             "misaligned address": (broken(site_map=dict(site_map, synth_timer_duration="0x00001202")), "aligned"),
-            "decimal address": (broken(site_map=dict(site_map, synth_timer_duration=4608)), "hex string"),
+            "decimal address": (broken(site_map=dict(site_map, synth_timer_duration=4608)),
+                                "address must be a string, got int"),
             "digest scheme": (broken(digest_scheme="sha256"), "digest_scheme"),
             "disc id": (broken(disc_id="ulus99999"), "disc_id"),
             "disc version": (broken(disc_version="1"), "disc_version"),
@@ -7658,6 +8130,36 @@ class TestPublishedPackages(_SynthTimingElfFixture):
         # The package schema is not a package.
         schema = {"assets/enhancement_package.schema.json": (SCHEMA_PATH.read_bytes(), None)}
         self.assertEqual(publish_audit.check_enhancement_packages(schema), [])
+
+    def test_publication_gate_names_a_package_it_cannot_decode(self) -> None:
+        """Nesting past the decoder's stack (#4277) and an integer past Python's digit limit (#5473) are a
+        finding on the file, not a traceback, also outside the folder, where the file may still be a package."""
+        import publish_audit
+
+        def package_with(value: str) -> bytes:
+            return ('{"schema_version": 1, "sites": ' + value + "}\n").encode("utf-8")
+
+        def nested(depth: int) -> str:
+            return "[" * depth + "]" * depth
+
+        limit = enhancement_package.MAX_JSON_NESTING
+        in_folder = "assets/enhancements/ulus99999-60hz.json"
+        texts = {
+            "nested 200000 deep": (nested(200000), "deeper than 64 levels"),
+            # The root object is level 1.
+            "nested one past the bound": (nested(limit), "deeper than 64 levels"),
+            "integer of 5000 digits": ("9" * 5000, "integer string conversion"),
+        }
+        for label, (value, reason) in texts.items():
+            for path in (in_folder, "docs/synth-60hz.json"):
+                with self.subTest(label, path=path):
+                    findings = publish_audit.check_enhancement_packages({path: (package_with(value), None)})
+                    self.assertEqual([(f.code, f.path) for f in findings], [("ENHANCEMENT_PACKAGE_UNREADABLE", path)])
+                    self.assertIn(reason, findings[0].detail)
+        # At the bound the file is decoded and judged as before.
+        at_bound = {"docs/synth-60hz.json": (package_with(nested(limit - 1)), None)}
+        self.assertEqual([f.code for f in publish_audit.check_enhancement_packages(at_bound)],
+                         ["ENHANCEMENT_PACKAGE_OUTSIDE_DIR"])
 
     def test_publication_gate_checks_every_string_and_every_file_in_the_folder(self) -> None:
         import publish_audit
@@ -7851,11 +8353,12 @@ class TestTwoUpdateTransforms(unittest.TestCase):
     CAPABILITIES = ("two_update_motion", "launch_velocity_write")
 
     def _world(self) -> list[int]:
-        return [_lui(V0, 0), _lvs(self.G_VREG, self.DATA, V0), _lui(V0, 0), _lwc1(self.F0, self.DATA + 4, V0),
+        hi = self.DATA >> 16
+        return [_lui(V0, hi), _lvs(self.G_VREG, self.DATA, V0), _lui(V0, hi), _lwc1(self.F0, self.DATA + 4, V0),
                 JR_RA, NOP]
 
     def _integrate(self) -> list[int]:
-        return [_lui(V0, 0), _lwc1(self.F13, self.DATA + 0xC, V0), _lvq(self.GRAVITY_VREG, 0x40, A0),
+        return [_lui(V0, self.DATA >> 16), _lwc1(self.F13, self.DATA + 0xC, V0), _lvq(self.GRAVITY_VREG, 0x40, A0),
                 _lwc1(self.F2, 0x50, A0), _lwc1(self.F4, self.DATA + 8, V0), _fpu_s(0x02, self.F2, self.F2, self.F4),
                 _lwc1(self.F0, self.DATA + 0x10, V0), _fpu_s(0x01, self.F3, self.F0, self.F2), JR_RA, NOP]
 
@@ -8645,6 +9148,38 @@ class TestTwoUpdateTransforms(unittest.TestCase):
                     self.assertIn("enhancement package refused (fail-closed)", output)
                     self.assertIn(why, output)
                     self.assertEqual(text, "")
+
+    def test_a_reference_resolves_in_a_program_loaded_at_the_usual_address(self) -> None:
+        """analyze.Elf moves the sections of a relocatable program to its load address, so the constant
+        reader takes them as they are (#5704): the same references resolve at 0 and at 0x08804000."""
+        from analyze import Elf
+
+        expected = {name: self._resolve()[name] for name in ("GRAVITY", "LAUNCH", "BOOST")}
+        for base in (0, 0x08804000):
+            with self.subTest(base=hex(base)), tempfile.TemporaryDirectory() as tmp_dir:
+                loaded = type(self)()   # the same guest, its words as the loader leaves them at base
+                for name in ("ENTRY", "WORLD", "INTEGRATE", "STATE", "IMPULSE", "LAUNCH", "TUNE", "SURGE",
+                             "END", "DATA"):
+                    setattr(loaded, name, getattr(self, name) + base)
+                words = loaded._words()
+                image = {addr - base: word for addr, word in words.items()}
+                image.update({self.DATA + 4 * i: w for i, w in enumerate(struct.unpack("<5I", self._data()))})
+                elf_bytes = _write_synthetic_mips_elf(
+                    Path(tmp_dir) / "loaded.prx", image, self.ENTRY,
+                    sections=((".text", self.ENTRY, self.END - self.ENTRY, 6), (".rodata", self.DATA, 20, 2)),
+                    elf_type=0xFFA0)
+                elf = Elf(elf_bytes, base=base)
+                read_const = enhancement_package.elf_constant_reader(elf)
+                self.assertEqual(read_const(loaded.DATA, 20), self._data())
+                self.assertIsNone(read_const(loaded.DATA + 20, 4))       # past the section
+                self.assertIsNone(read_const(loaded.ENTRY, 4))           # code is no constant
+                sha256 = hashlib.sha256(elf_bytes).hexdigest()
+                resolved = verify_and_resolve_sites(
+                    loaded._package(words, sha256), executable_sha256=sha256, symbol_to_addr=loaded._symbols(),
+                    read_words_fn=enhancement_package.elf_readers(elf)[0], read_const_fn=read_const,
+                    known_functions=loaded._known())
+                rewrites = {entry["id"]: entry["rewrite"] for entry in resolved.values()}
+                self.assertEqual({name: rewrites[name] for name in expected}, expected)
 
     def test_phase_follows_the_states_float32_time_for_hours(self) -> None:
         """The phase is the parity of the number of updates since the state's time was zero, read
@@ -9605,6 +10140,24 @@ class TestAcePartsLoad(_AcePartsFixture):
     """ace_parts.load and its vblank_wait_skip transform (ENHANCEMENT_CONTRACT.md sections 9.8 and
     11.3.10)."""
 
+    def test_verified_ace_load_wait_stays_in_c(self) -> None:
+        address = f"0x{self.loader:08x}"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            for ace in (False, True):
+                with self.subTest(ace=ace):
+                    rc, output, files = self._codegen(
+                        tmp, f"ace-{ace}", self.package(ace=ace), self.symbols(),
+                        extra=("--backend=llvm",))
+                    self.assertEqual(rc, 0, output)
+                    manifest = json.loads(files["out_llvm.json"])
+                    if ace:
+                        self.assertIn({"address": address, "reason": "enhancement-package ace_parts site"},
+                                      manifest["fallbacks"])
+                        self.assertNotIn(address, manifest["lowered"])
+                    else:
+                        self.assertIn(address, manifest["lowered"])
+
     def test_llvm_keeps_update_boundary_function_in_c(self) -> None:
         pkg = self.package()
         # Keep the other executable rewrite outside the boundary function so that the
@@ -10216,6 +10769,7 @@ class TestVblankWaitTestFirst(_AcePartsFixture):
                 "}\n"
                 f"static void {callee.group(1)}(CpuState *s) {{ s->r[2] = 7u; waits++; advance(next_vblank); }}\n"
                 "int sched_wait_permitted(void) { return wait_permitted; }\n"
+                "int sched_is_intr_context(void) { return 0; }\n"
                 "/* Late pad sampling's wait hook; this harness runs no pad plan. */\n"
                 "void sr_enhancement_update_waits(void) {}\n"
                 "void sched_delay_current_dispatching(uint64_t usec) {\n"
@@ -10362,7 +10916,7 @@ SrGuestLaneHold sr_guest_lane_hold;
 SrTailTransfer sr_tail_transfer;
 int nk_enhancement_on(void) { return 1; }
 uint32_t nk_enhancement_updates;
-static uint32_t s_pad_update_uid, s_pad_update_speed, counter, s_vcount;
+static uint32_t s_pad_update_uid, s_pad_update_speed, s_pad_update_epoch, counter, s_vcount;
 static uint64_t s_pad_update_pauses, now, next_vblank = PERIOD_NS, last_hold;
 static unsigned calls, blocks, skips;
 static int s_dispatch_enabled = 1, s_interrupts_enabled = 1;
@@ -10371,19 +10925,23 @@ static uint32_t guest_word(uint32_t a) { if (a != COUNTER_ADDR) abort(); return 
 static int ge_log_on(void) { return 0; }
 uint32_t sched_current_uid(void) { return 0x101u; }
 int sched_is_intr_context(void) { return 0; }
+int sched_servicing_interrupts(void) { return 0; }
 int sched_pause_pending(void) { return 0; }
 uint64_t sched_pause_count(void) { return 0; }
 int sched_fast_forward_on(void) { return 0; }
 uint32_t sched_fast_forward_speed(void) { return 1; }
+uint32_t sched_fast_forward_epoch(void) { return 0; }
 uint64_t sched_host_now_ns(void) { return now; }
 uint64_t sched_vblank_deadline_ns(void) { return next_vblank; }
 uint64_t sched_vblank_period_ns(void) { return PERIOD_NS; }
 static int pad_refresh_possible(void) { return 1; }
 static int pad_refresh_live(void) { return 1; }
 static void vtime_refresh(void) {}
+static void sched_vblank_wait_ended(void) {}  /* only the multi-period wait reads its record */
 static uint64_t s_vblank_episodes_served;
 int sr_perf_enabled;
-void sr_perf_vblank_wait(uint32_t owed_episodes) { (void)owed_episodes; }
+void sr_perf_vblank_wait(uint32_t uid, uint32_t owed) { (void)uid; (void)owed; }
+void sr_perf_update_begin(uint32_t uid) { (void)uid; }
 static void scheduler_service_pending(void) {
     while (next_vblank <= now) { counter++; s_vblank_episodes_served++; next_vblank += PERIOD_NS; }
 }
@@ -10404,6 +10962,7 @@ void sched_delay_current_dispatching(uint64_t us) {
             f"{wait_source}\n"
             f"{hle_sources.function_text('void sr_enhancement_update_begin(void)')}\n"
             f"{hle_sources.function_text('void sr_enhancement_update_waits(void)')}\n"
+            f"{hle_sources.function_text('uint32_t hle_wait_refused(void)')}\n"
             f"{hle_sources.function_text('static uint32_t h_DisplayWaitVblankStart(')}\n"
             f"{self._skip_helper_source()}\n"
             f"{hle_sources.function_text('int nk_ace_load_skip_wait(')}\n"
@@ -10589,6 +11148,21 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
         self.assertEqual(enhancement_package.soft_shadow_textures(validate_package(self.package())), [])
         validate_package(self.shadow_package([self._texture(i) for i in range(256)]))
 
+    def test_a_long_list_or_string_in_any_field_is_not_echoed(self) -> None:
+        """#3718: every field of a package with both ace parts: the load part's sites and the soft shadow
+        textures, beside the version 1 fields."""
+        self.assertGreater(_assert_refusals_do_not_echo(self, self.shadow_package()), 40)
+
+    def test_a_long_list_as_an_ace_part_transform_is_refused_by_its_type_name(self) -> None:
+        for raw_name, raw in _RAW_LISTS.items():
+            for part, path in (("load", ("load", "sites")), ("soft_shadows", ("soft_shadows", "textures"))):
+                with self.subTest(part=part, value=raw_name):
+                    bad = self.shadow_package()
+                    bad["ace_parts"][path[0]][path[1]][0]["transform"] = _RAW_VALUE
+                    self.assertEqual(_refusal_of_raw_value(self, bad, raw),
+                                     f"ace_parts.{path[0]}.{path[1]}[0].transform: transform must be a string, "
+                                     "got list")
+
     def test_validator_refusals(self) -> None:
         def tex(pkg: dict[str, Any]) -> dict[str, Any]:
             texture: dict[str, Any] = pkg["ace_parts"]["soft_shadows"]["textures"][0]
@@ -10623,11 +11197,14 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
         for name, digest in (("uppercase", _synthetic_texture_digest("0").upper()),
                              ("63 digits", _synthetic_texture_digest("0")[:63]),
                              ("65 digits", _synthetic_texture_digest("0") + "0"),
-                             ("not hex", "g" * 64),
-                             ("a number", 7)):
+                             ("not hex", "g" * 64)):
             @case(f"a digest: {name}", "texture_digest must be 64 lowercase hex digits")
             def _(p, digest=digest):
                 tex(p)["texture_digest"] = digest
+
+        @case("a digest: a number", "texture_digest must be a string, got int")
+        def _(p):
+            tex(p)["texture_digest"] = 7
 
         for edge in (0, 5, -1, True, 2.0, "2"):
             @case(f"edge_texels {edge!r}", "edge_texels must be an integer from 1 to 4")
@@ -11478,6 +12055,26 @@ class TestFormatVersion2(unittest.TestCase):
                 self.assertEqual(message, "data_files[0].format: format must be a string, got list")
                 self.assertLess(len(message), _SHORT_REFUSAL)
 
+    def test_a_long_list_or_string_in_any_field_is_not_echoed(self) -> None:
+        """#3718: every field of the design examples and the interval fragments, through the version 2
+        validator."""
+        for name in ("_towers", "_racer", "_selector", "_two_loops"):
+            with self.subTest(package=name):
+                self.assertGreater(_assert_refusals_do_not_echo(self, getattr(self, name)()), 30)
+
+    def test_a_long_key_in_any_object_is_not_echoed(self) -> None:
+        for name in ("_towers", "_racer", "_selector", "_two_loops"):
+            with self.subTest(package=name):
+                self.assertGreater(_assert_long_keys_are_not_echoed(self, getattr(self, name)()), 10)
+
+    def test_a_long_list_as_timing_model_or_tier_is_refused_by_its_type_name(self) -> None:
+        for key in ("timing_model", "tier"):
+            for raw_name, raw in _RAW_LISTS.items():
+                with self.subTest(key=key, value=raw_name):
+                    bad = self._towers()
+                    bad[key] = _RAW_VALUE
+                    self.assertEqual(_refusal_of_raw_value(self, bad, raw), f"{key}: {key} must be a string, got list")
+
     def test_a_one_mebibyte_version_2_data_file_format_or_cell_type_is_quoted_in_part(self) -> None:
         pkg = self._towers()
         pkg["data_files"] = [
@@ -11593,9 +12190,10 @@ class TestFormatVersion2(unittest.TestCase):
             "tier": ("_towers", lambda p: p.update(tier="full"), r"tier must be one of \['scaffold'\]"),
             # A value of another JSON type is a named refusal, not a failed set lookup.
             "timing_model list": ("_towers", lambda p: p.update(timing_model=["frame_counted"]),
-                                  "timing_model must be one of"),
-            "tier list": ("_towers", lambda p: p.update(tier=["scaffold"]), r"tier must be one of \['scaffold'\]"),
-            "tier object": ("_towers", lambda p: p.update(tier={}), r"tier must be one of \['scaffold'\]"),
+                                  "timing_model must be a string, got list"),
+            "tier list": ("_towers", lambda p: p.update(tier=["scaffold"]),
+                          r"^tier: tier must be a string, got list\Z"),
+            "tier object": ("_towers", lambda p: p.update(tier={}), r"^tier: tier must be a string, got dict\Z"),
             "long description": ("_towers", lambda p: p.update(description="d" * 1025),
                                  "description must be plain text of 1 to 1024 characters"),
             "description with a line break": ("_towers", lambda p: p.update(description="one\ntwo"),
@@ -12398,7 +12996,7 @@ class TestFormatVersion2(unittest.TestCase):
         self.assertEqual(set(csv_cell["properties"]), enhancement_package.CSV_CELL_KEYS | {"bound"})
         self.assertEqual(csv_cell["properties"]["transform"]["enum"], list(ep.V2_CELL_TRANSFORMS))
         # Apart from the cell's transform names and its bound, a csv file is version 1's, word for word.
-        v1_file = copy.deepcopy(schema_aid(1)["properties"]["data_files"]["items"])
+        v1_file = copy.deepcopy(schema_aid(1)["properties"]["data_files"]["items"]["else"])
         for file_schema in (csv_file, v1_file):
             file_schema.pop("description", None)
             cell_schema = file_schema["properties"]["cells"]["items"]
@@ -12544,9 +13142,37 @@ class TestFormatVersion2(unittest.TestCase):
                     validate_package(copy.deepcopy(doc))
                 self.assertNotEqual(errors(doc), [])
 
-    # -- building is a later change -----------------------------------------------------------
+    def test_a_gate_keeps_the_button_press_options(self) -> None:
+        """runs_on_press, press_flag_offset and follows_gate (#5720) in version 2 words, under the
+        version 1 rules for them."""
+        def gated(transform: str, **fields: Any) -> dict[str, Any]:
+            pkg = self._towers()
+            site = next(s for s in pkg["sites"] if s["id"] == "A1")
+            site.update(transform=transform, **fields)
+            return pkg
 
-    def test_a_build_refuses_a_version_2_package_by_name(self) -> None:
+        keys = ("runs_on_press", "press_flag_offset", "follows_gate")
+        for options in ({"runs_on_press": True}, {"runs_on_press": True, "press_flag_offset": 12},
+                        {"follows_gate": True, "runs_on_press": True}):
+            pkg = (gated("gate_alt", alternates=["syn_unit_move"], **options) if "follows_gate" in options
+                   else gated("gate", **options))
+            validate_package(copy.deepcopy(pkg))
+            published = self._publish(pkg)
+            resolved, _ = enhancement_package.resolve_published_package(
+                published, executable=self.EXECUTABLE, read_words_fn=self._read_words, read_data_fn=self._read_data)
+            site = next(s for s in resolved["sites"] if s["id"] == "A1")
+            self.assertEqual({key: site[key] for key in keys if key in site}, options)
+        for pkg, message in (
+            (gated("gate_hold", runs_on_press=True), r"runs_on_press belongs only to gate, gate_alt"),
+            (gated("gate", follows_gate=True), r"follows_gate belongs only to gate_alt"),
+            (gated("gate", press_flag_offset=4), r"press_flag_offset belongs only to a site with runs_on_press"),
+            (gated("gate", runs_on_press=False), r"leave it out for a plain gate"),
+        ):
+            self._refused(pkg, message)
+
+    # -- the version 1 resolvers never read it -----------------------------------------------
+
+    def test_a_version_1_resolver_refuses_a_version_2_package_by_name(self) -> None:
         private = self._towers()
         published = self._publish(private)
         resolved, symbols = enhancement_package.resolve_published_package(
@@ -12579,26 +13205,29 @@ class TestPackageRefusalStatus(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
 
-    def _refusal(self, output: str) -> Any:
-        """Run the package compile step with a planner that refused at status 2."""
+    def _compile(self, output: str, stream: str = "stdout") -> tuple[Any, Any]:
+        """Run the package compile step with a planner that ended with status 2."""
         from types import SimpleNamespace
 
+        reporter = mock.Mock(log_file=None)
         st = SimpleNamespace(
             aot_stage_dir=None,
             args=SimpleNamespace(no_shared_libraries=True, target="windows"),
             build_environment={},
             command=["planner"],
-            log_command=lambda _command: None,
-            reporter=self.nk_cli._BuildProgressReporter(None),
+            reporter=reporter,
             reuse_source=None,
             reuse_cache_stage=False,
             stage_observer=None,
             user_root=Path(self._tmp.name),
         )
-        completed = subprocess.CompletedProcess(["planner"], 2, stdout=output, stderr="")
+        completed = subprocess.CompletedProcess(["planner"], 2, **{"stdout": "", "stderr": "", stream: output})
         with mock.patch.object(self.nk_cli.subprocess, "run", return_value=completed):
-            with self.assertRaises(self.nk_cli.PackageBuildError) as caught:
-                self.nk_cli._package_compile(st)
+            return self.nk_cli._package_compile(st), reporter
+
+    def _refusal(self, output: str) -> Any:
+        with self.assertRaises(self.nk_cli.PackageBuildError) as caught:
+            self._compile(output)
         return caught.exception
 
     def test_a_refused_path_keeps_the_planners_status(self) -> None:
@@ -12608,6 +13237,26 @@ class TestPackageRefusalStatus(unittest.TestCase):
     def test_a_missing_private_backend_keeps_the_planners_status(self) -> None:
         exc = self._refusal("PUBLIC_SAFE=0 requires the private PGF and PGD backends\n")
         self.assertEqual(getattr(exc, "status", None), 2)
+
+    def test_output_that_quotes_a_refusal_is_an_ordinary_build_failure(self) -> None:
+        """#4571: only a line that starts with the marker is that refusal."""
+        for marker in ("PACKAGE_UNSUPPORTED_PATH: C:/a b",
+                       "PUBLIC_SAFE=0 requires the private PGF and PGD backends"):
+            for stream in ("stdout", "stderr"):
+                with self.subTest(marker=marker, stream=stream):
+                    status, reporter = self._compile(
+                        f'part0.c:12:5: error: unknown name in "{marker}"\n   12 | "{marker}"\n', stream)
+                    self.assertEqual(status, 2)
+                    stage, state, message = reporter.report.call_args.args
+                    self.assertEqual((stage, state), ("compile", "FAIL"))
+                    self.assertRegex(message, r"^PACKAGE_BUILD_FAILED: part0\.c:12:5: error: ")
+
+    def test_a_refusal_after_other_output_keeps_its_own_reason(self) -> None:
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream), self.assertRaisesRegex(
+                    self.nk_cli.PackageBuildError, r"^output-dir 'C:/a b' is not usable$"):
+                self._compile("note: planning\nPACKAGE_UNSUPPORTED_PATH: output-dir 'C:/a b' is not usable\n",
+                              stream)
 
     def test_the_build_wrapper_returns_the_refusal_status(self) -> None:
         from types import SimpleNamespace

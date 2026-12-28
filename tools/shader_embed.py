@@ -43,6 +43,7 @@ SHADERS = (
     ("comp", Path("shaders/anime4k_cnn_x2_m_6.comp"), Path("anime4k_cnn_x2_m_6_comp.inc")),
     ("comp", Path("shaders/anime4k_cnn_x2_m_7.comp"), Path("anime4k_cnn_x2_m_7_comp.inc")),
     ("comp", Path("shaders/anime4k_cnn_x2_m_8.comp"), Path("anime4k_cnn_x2_m_8_comp.inc")),
+    ("comp", Path("shaders/hdr10.comp"), Path("hdr10_comp.inc")),
 )
 UI_SHADERS = (
     ("vert", Path("shaders/ui.vert"), Path("shaders/ui_vert.inc")),
@@ -95,6 +96,70 @@ def compile_shader(
         timeout=120,
     )
     return output.read_bytes()
+
+
+# The GE shaders as OpenGL source (#3493). OpenGL ES 3.0 takes no SPIR-V, so an OpenGL renderer
+# compiles GLSL text at run time. psp.vert and psp.frag need six kinds of rewrite, each applied to
+# whole declarations or one expression, for GLSL 3.30 core and GLSL ES 3.00 alike:
+#  - the version line, and GLSL ES's default precisions (it has none for a fragment float, and
+#    mediump ints there may hold 16 bits, too few for the packed state words);
+#  - varyings match by name, without a location, and without `noperspective`, which GLSL ES 3.00
+#    lacks: psp.vert writes w = 1, for which it changes nothing;
+#  - descriptor sets become plain samplers, and the push constants a std140 uniform block of the
+#    same 128 bytes (every member is a 16-byte vector);
+#  - clip-space depth runs from -1 to 1, and `precise` goes: neither language has it, and the
+#    vertex route it keeps in step with (psp_tnl.vert) is the Vulkan renderer's;
+#  - dFdxFine and dFdyFine become dFdx and dFdy, whose precision the driver chooses;
+#  - bitfieldExtract, which neither language has, becomes GL_BITS_AT below.
+# A `flat` varying comes from a triangle's first vertex on Vulkan and from its last on OpenGL, so an
+# OpenGL renderer submits B, C, A: psp.frag reads v_vtxa as vertex A.
+# Each rewrite must apply exactly as often as it says, so an edit that adds or removes a match is
+# refused here by name, not by a driver. A construct no pattern matches (a sampler2DArray binding,
+# fwidthFine) passes here; tools/test_shader_embed.py checks the checked-in shaders for those.
+GL_PREAMBLES = {
+    "gl-3.3": "#version 330 core\n",
+    "gles-3.0": "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+                "precision highp sampler2D;\n",
+}
+# GLSL 4.50's bitfieldExtract, signed and unsigned: `bits` bits of `value` from bit `offset`, the
+# signed form extended with the field's own top bit, and 0 for no bits. Like the built-in it is
+# undefined where offset + bits passes 32.
+GL_BITS_AT = "".join(
+    f"{kind} bits_at({kind} value, int offset, int bits) {{\n"
+    f"    return bits == 0 ? {zero} : (value << (32 - offset - bits)) >> (32 - bits);\n}}\n"
+    for kind, zero in (("int", "0"), ("uint", "0u")))
+GL_REWRITES: dict[str, tuple[tuple[str, str, int], ...]] = {
+    "vert": (
+        (r"^#version 450\n", "", 1),
+        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?out ", r"\1out ", 6),
+        (r"^precise gl_Position;\n", "", 1),
+        (r"in_pos\.z \* \(1\.0 / 65535\.0\)", "in_pos.z * (2.0 / 65535.0) - 1.0", 1),
+    ),
+    "frag": (
+        (r"^#version 450\n", GL_BITS_AT, 1),
+        (r"^layout\(location = \d+\) (?:noperspective )?(flat )?in ", r"\1in ", 6),
+        (r"^layout\(set = \d+, binding = \d+\) uniform sampler2D ", "uniform sampler2D ", 3),
+        (r"^layout\(push_constant\) uniform ", "layout(std140) uniform ", 1),
+        (r"\bdFd([xy])Fine\(", r"dFd\1(", 4),
+        (r"\bbitfieldExtract\(", "bits_at(", 6),
+    ),
+}
+
+
+def gl_shader_source(stage: str, api: str, source: str | None = None) -> str:
+    """psp.vert or psp.frag (`stage`) as GLSL for `api`, a GL_PREAMBLES key.
+
+    The interlock variant's `#ifdef SR_DST_INTERLOCK` blocks stay in the text, undefined.
+    """
+    text = source
+    if text is None:
+        text = (GPU_DIR / "shaders" / f"psp.{stage}").read_text(encoding="utf-8")
+    for pattern, replacement, expected in GL_REWRITES[stage]:
+        text, applied = re.subn(pattern, replacement, text, flags=re.MULTILINE)
+        if applied != expected:
+            raise ValueError(f"psp.{stage}: the OpenGL rewrite of {pattern!r} applied {applied} "
+                             f"time(s), not {expected}")
+    return GL_PREAMBLES[api] + text
 
 
 def regenerate(

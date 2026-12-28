@@ -31,7 +31,8 @@ typedef enum {
     PLAYER_HOST_PICK_TEXPACK,   /* a title's texture pack: its folder, a folder picker */
     PLAYER_HOST_PICK_CHEAT_DB,  /* one CWCheat database */
     PLAYER_HOST_PICK_APK,       /* Build for Android (#3956): the Nakagawa APK; one file */
-    PLAYER_HOST_PICK_ANDROID_FILE /* an Android game's exported file (#4212); one file */
+    PLAYER_HOST_PICK_ANDROID_FILE, /* an Android game's exported file (#4212); one file */
+    PLAYER_HOST_PICK_TEXPACK_ZIP /* a title's texture pack as a .zip (#4081); one file */
 } PlayerHostPick;
 
 /* Show the host's open-file picker for `what` (the folder picker for a save),
@@ -51,6 +52,8 @@ typedef enum {
     PLAYER_SAVE_PENDING, PLAYER_SAVE_PREPARED, PLAYER_SAVE_CANCELLED,
     PLAYER_SAVE_UNAVAILABLE, PLAYER_SAVE_UNREADABLE
 } PlayerSaveSelection;
+/* path gets the copy's folder with PREPARED, and with UNREADABLE the word for the check that
+ * refused it, "" when the host named none (player_app_save_copy_failed). */
 PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperation operation,
                                              char *path, size_t capacity);
 

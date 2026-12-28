@@ -202,7 +202,8 @@ has the steps. Neither way has been tried with an Elite in Nakagawa yet.
 In the launcher, the arrow keys or the D-pad move, **Enter** or the controller's bottom face button selects, and
 **Esc** or the right face button goes back. In the library, where there is no page to go back to, it asks instead:
 **Cancel** (or going back again) stays, **Leave fullscreen** returns to a window, and **Quit** closes the
-launcher. In a window and on Android, only **Cancel** and **Quit** are offered.
+launcher. In a window and on Android, only **Cancel** and **Quit** are offered. **Menu select** in
+**Controller and keyboard** swaps the two face buttons here and in the pause menu, but not in games.
 
 During normal play, press **Esc**, **F1** or a controller's **Guide** button (**PS** on a PlayStation-style pad,
 **Home** on a Switch-style pad) to pause. If the in-game keyboard has the input, finish or close it first. The
@@ -321,8 +322,8 @@ the new player. If **Bring in** appears, check the name and the proposed result,
 again only if it is the save you want. It looks in this player's own save folders, not an external backup.
 If it is missing, do not overwrite the active save to make it appear.
 
-If **Kept copies from the Memory Stick move** appears, it lists this game's surviving
-first-copy entries. They are not the active saves. Leave `saves\Kept copies` in place until you have
+If **Kept copies** appears, it lists this game's surviving first-copy entries and any save you
+[set aside](SETUP.md#your-saves-the-shared-memory-stick). They are not the active saves. Leave `saves\Kept copies` in place until you have
 checked your separate backup. It can also hold later **Bring in** copies that the heading does not list.
 
 **Going back?** Progress made on the shared stick stays there. Follow [the rollback steps](SETUP.md#your-saves-the-shared-memory-stick)

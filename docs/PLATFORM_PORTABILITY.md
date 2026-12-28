@@ -8,7 +8,7 @@ builds exist for development (below), but a successful object compile is not the
 | Area | Current state | Porting consequence |
 | --- | --- | --- |
 | Recompiler and guest memory | Mostly ISO C; guest arena is a 192 MiB host allocation | Compile on 64-bit targets, then validate address arithmetic, alignment, and memory budgets per device. |
-| Thread coroutines | Win32 fibers on Windows; `ucontext` plus `mmap` on glibc/musl POSIX; on Android (bionic has no `swapcontext`) and macOS (where it is deprecated) a stack-switch routine for x86-64 System V and AArch64, also selectable elsewhere with `SR_CORO_BACKEND_ASM` (`make coro-selftest-asm`); it is spelled for ELF and Mach-O, and `tools/test_native_host_backends.py` cross-assembles it for both | macOS still needs a stack-bounds query in place of `pthread_getattr_np`, and `_DARWIN_C_SOURCE` for the `mmap` flags, before the backend builds there (#329). Consoles need a supported platform backend behind `sr_coro`. |
+| Thread coroutines | Win32 fibers on Windows; `ucontext` plus `mmap` on glibc/musl POSIX; on Android (bionic has no `swapcontext`) and macOS (where it is deprecated) a stack-switch routine for x86-64 System V and AArch64, also selectable elsewhere with `SR_CORO_BACKEND_ASM` (`make coro-selftest-asm`); it is spelled for ELF and Mach-O, and `tools/test_native_host_backends.py` cross-assembles it for both | On macOS the main thread's stack bounds come from `pthread_get_stackaddr_np` and `pthread_get_stacksize_np`. Consoles need a supported platform backend behind `sr_coro`. |
 | Window, input, and presentation | The SDL3/Vulkan presenter is host-neutral and is the only presenter on a host without Win32/GDI; GDI, Win32 input and the message pump are `_WIN32`-only behind the same `gui_*` API | Keep the SDL path portable and the GDI path in the Windows backend. |
 | Audio | SDL3 audio stream | Portable in principle; validate device lifecycle, latency, and suspend/resume on each platform. |
 | Video decode | The common project-authored PSMF producer owns stream demux and AU boundaries; Windows uses Media Foundation; elsewhere the pinned, vendored FFmpeg n4.4 H.264 decoder subset (`src/rt/h264_ffmpeg_sub/`, LGPL-2.1-or-later, generic C, statically linked, no system FFmpeg) is the default `sr_h264` backend, and `H264_FFMPEG=0` keeps the fail-closed null backend | Android already builds the same subset for its ABI inside each title runtime (`nk_add_title_runtime` in `CMakeLists.txt`); validate decode speed on target devices (the C-only DSP paths are slower than SIMD). |
@@ -69,14 +69,15 @@ own `SteamDeck=1` on any desktop system; on Android `NK_ANDROID_DEVICE_FORM` fro
 or tablet. Nothing is sent anywhere. The rule is `nk_device_form_from`, inline in `nk_platform.h`, so it compiles and
 is tested on every host (`shared-helpers-selftest`). Unknown keeps today's behaviour.
 
-Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`). The plan,
-one small change at a time:
+Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`), picks the
+launcher's words ("this PC" on a desktop, "this device" elsewhere: `nk_device_is_pc`), and lets a handheld's own
+buttons lead the launcher's prompts until a key is pressed. What the host can do, such as build a game, never goes by
+the form. The plan, one small change at a time:
 
 1. the Android launcher sets `NK_ANDROID_DEVICE_FORM=tv` from `UiModeManager` (leanback devices);
 2. Windows handhelds from their SMBIOS strings, read by the Windows backend;
-3. defaults by form: UI scale, whether touch controls show, and whether controller or keyboard hints lead;
-4. wording: "this PC" on a desktop and "this device" elsewhere, from the form instead of one string pair per system;
-5. the updater's choice of release file, where a form needs its own.
+3. defaults by form: UI scale and whether touch controls show;
+4. the updater's choice of release file, where a form needs its own.
 
 ## Port steps and status
 
@@ -148,10 +149,11 @@ build/lite-memory-pc/ci/hle_thread_selftest.exe --compact-partition-bounds
 The display case uses the HLE harness's in-memory presenter. For the Vulkan VRAM viewer
 identity check, the following runs on Mesa's software Vulkan driver with an Xvfb display.
 Set the driver path to the location of the installed Lavapipe manifest on your system.
+`-noreset` keeps Xvfb from resetting when one program leaves, which can turn the next one away.
 
 ```bash
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json SDL_VIDEODRIVER=x11 SR_WINDOW_HIDDEN=1 \
-    xvfb-run -a make -j4 "${compact[@]}" vram-view-identity-selftest
+    xvfb-run -a -s "-screen 0 1280x800x24 -noreset" make -j4 "${compact[@]}" vram-view-identity-selftest
 ```
 
 A driver built with this option accepts a standalone ELF or a relocated flat image.
@@ -227,9 +229,51 @@ its host tests check. No disc title has booted from this route on a New 3DS or i
 emulator yet. The Old 3DS stop was seen only in an emulator, with the cube build; that is
 not a console measurement.
 
-The same target builds one disc the PC has already compiled. It reuses that disc's
-generated C and its flat image, and runs the title from the SD card. Pass the disc's
-validated title manifest (it must have a `disc` block) and its existing build directory:
+**From a game in Nakagawa.** One command builds a disc that Nakagawa already has and writes
+the files for the SD card:
+
+```sh
+python tools/nk_cli.py build-package <DISC_ID> --target n3ds --n3ds-sdl3 <folder>
+```
+
+It needs the tools of a PC build ([setup](SETUP.md)) and two things more, and downloads neither:
+
+- devkitPro with its **3DS Development** package. It is looked for in the folder `DEVKITPRO`
+  names, then where the installer puts it (`C:\devkitPro` on Windows, `/opt/devkitpro`
+  elsewhere). On Windows the installer sets `DEVKITPRO` to `/opt/devkitpro`, which is no
+  Windows folder; that value is skipped. devkitPro need not be on the search path, which stays
+  as it is: only the build's own processes get devkitPro's shell. Elsewhere the system's own
+  `awk`, `sha256sum` and the other shell tools are used.
+- SDL3 built for the 3DS as a static library: a folder with `include/SDL3/` and
+  `lib/libSDL3.a`, named by `--n3ds-sdl3` or `NK_N3DS_SDL3`. devkitPro has no such package.
+
+Make cannot carry a space in the name of either folder; such a folder is refused by name
+(`PACKAGE_UNSUPPORTED_PATH`).
+
+The game's generated C is shared with the PC build, whose own package stays as it is
+(`tools/nk_core/n3ds_export.py`). The build folder is kept in
+`<user data>/cache/n3ds/<DISC_ID>/`, so a stopped build goes on where it was and a second one
+compiles only what changed. A new Nakagawa, SDL3 or devkitPro compiles everything again: their
+content is compared, not their file dates. The result is
+`<user data>/exports/n3ds/<DISC_ID>/sd/`: copy the `3ds` folder in it to the top of the SD
+card. The folder holds the disc image, the fonts and everything in the table below except the
+saves and the log, which the console writes. It is replaced as a whole, and only when the
+build has passed every check. Files you put in it yourself, such as saves copied back from the
+console, are taken along to the new one; `nakagawa-export.json` beside `sd` lists what the
+build wrote. If the computer went off while the folder was being replaced, the next build puts the
+last one back. If you have made the folder anew by then, the last one stays beside it as
+`.<DISC_ID>.previous-<number>`: the build log names it, and no build deletes it.
+Refusals have names ([failure codes](FAILURE_CODES.md)): a missing tool, a game that asks for the 64 MB of a
+later PSP, and a game whose program is too big are all refused before a file is written for
+the card. An enhanced or Ace build is refused too (`N3DS_EXPORT_STOCK_ONLY`).
+
+To compare two builds, compare the loaded sections of the ELF files, not a hash of the
+`.3dsx`: the packing order of its files differs between Windows and Linux.
+
+**From a build directory.** The same makefile target builds one disc the PC has already
+compiled. It reuses that disc's generated C and its flat image, and runs the title from the
+SD card. Pass the disc's validated title manifest (it must have a `disc` block) and its
+existing build directory:
 
 ```sh
 make -j4 -f mk/lite_3ds.mk LITE_TITLE=1 GAME_NAME=<game> BUILD_DIR=build/<game> \
@@ -243,8 +287,11 @@ stops by name before compiling when an input is wrong: `LITE_TITLE_MANIFEST_REQU
 `LITE_TITLE_GENERATED_INPUT_MISSING`, `LITE_TITLE_IMAGE_MISSING`,
 `LITE_TITLE_DISC_REQUIRED`, `LITE_TITLE_REVISIONS_UNSUPPORTED` (the build accepts one disc
 ID, so a manifest that lists compatible revisions is refused),
-`LITE_TITLE_IMAGE_BASE_UNSUPPORTED` or `LITE_TITLE_IMAGE_LAYOUT_INVALID`. `lite-3ds-image` then checks the memory budget with the
-title's own image, a 4 MiB linear heap and the VFPU tables (`LITE_MEMORY_BUDGET_EXCEEDED`).
+`LITE_TITLE_IMAGE_BASE_UNSUPPORTED` or `LITE_TITLE_IMAGE_LAYOUT_INVALID`. `lite-3ds-image` then checks two sizes.
+The linked program (code, data and bss) must fit between `0x00100000`, where the 3DS maps it,
+and `0x04000000`, where the heap starts: 66,060,288 bytes (`LITE_CODE_WINDOW_EXCEEDED`). The
+memory budget must hold with the title's own image, a 4 MiB linear heap and the VFPU tables
+(`LITE_MEMORY_BUDGET_EXCEEDED`).
 RomFS carries only the build record and the project's VFPU tables. The game's data stays
 on the SD card, in one folder per disc:
 
@@ -300,7 +347,9 @@ build is Experimental and slow; speed is not a gate.
 `NK_GE_RENDERER_SEAM` for CMake; [#3532](https://github.com/Jstar269/nakagawa-recomp/pull/3532)),
 and the OpenGL presenter of stage 1 exists as a unit with its own tests but no caller
 (`src/rt/gpu_gl/gl_present.c`, [#3600](https://github.com/Jstar269/nakagawa-recomp/pull/3600)).
-R1, R2 and the later OpenGL stages are design.** This section describes the Vulkan
+The Vulkan renderer's GE shader also draws the software GE's pixels on OpenGL in a test
+([OpenGL stages](#opengl-and-fixed-function-stages)). R1, R2 and the later OpenGL stages are
+design.** This section describes the Vulkan
 implementation as it stood when the plan was written, and the sequence for adding a second
 renderer. Its code citations name functions, not line numbers, so they stay findable as the
 files change. The Vulkan route is the compatibility reference for
@@ -468,13 +517,19 @@ affect admission for each draw.
 ### OpenGL and fixed-function stages
 
 Use one project-authored desktop GL 3.3 core and ES 3.0 implementation, with version-specific
-shader preambles and runtime-loaded GL declarations. The first local route is Windows core
-GL, then Linux with Mesa software GL and a separately requested ES context. Require explicit
+shader preambles and runtime-loaded GL declarations. Windows and Linux desktops are the
+first targets together: a stage is finished when its cells pass on both, on Windows in a core GL
+context and on Linux in a core GL and a separately requested ES context. Require explicit
 renderer selection until parity is measured. No bundled ANGLE or PPSSPP imports are needed
 for these stages. Android and applicable boards need their own EGL/device results. Switch
-and web need separate host work. Vita is outside this GLES route. The New 3DS fixed-function
-renderer follows separately, after the neutral seam. Its software SDL presentation and
-emulated software cube exercise a different rendering path.
+and web need separate host work. PS Vita stays a candidate for this route, not yet a target. The GE
+shader needs 32-bit integers, `texelFetch`, `textureGrad`, screen derivatives, flat varyings and a
+uniform block, and the renderer an RGBA8 target with 16-bit depth. The public pages of the two Vita
+graphics libraries that the design draft on [#3493](https://github.com/Jstar269/nakagawa-recomp/issues/3493)
+read describe less than OpenGL ES 3.0; no device has been tried. Until one of them is shown to offer
+those features, or a plan covers the missing ones, the Vita port starts on the software GE. The
+New 3DS fixed-function renderer follows separately, after the neutral seam. Its software SDL
+presentation and emulated software cube exercise a different rendering path.
 
 | Order | Scope and gating dependency |
 | --- | --- |
@@ -507,6 +562,41 @@ That adds a pass on the synchronization path. A synchronous transfer is sufficie
 first proof. A later asynchronous transfer must preserve the same generations. See
 [OpenGL ES 3.0.6, sections 2.12, 4.1.9 and 4.3][es-spec] and
 [GLSL ES 3.00, section 4.5][glsl-spec].
+
+**Measured: the GE shader needs no OpenGL version of its own.** `gl_shader_source` in
+`tools/shader_embed.py` rewrites the declarations of the Vulkan renderer's `psp.vert` and `psp.frag`
+into GLSL 3.30 core and GLSL ES 3.00, and gives both a `bitfieldExtract`, which they lack; no line of
+the GE's arithmetic changes. `GeShaderOnGlTests` in `tools/test_gl_present.py` runs 57 display-list cells
+on each API, through the software GE and through `GeGpuHooks` into OpenGL, and compares every colour and
+depth pixel. On Mesa llvmpipe:
+
+- 47 cells match exactly: coverage on the 1/16 grid, culling, all 968 factor and
+  equation states, ordered overlap, the sixteen logic operations, the stencil tests and operations,
+  dither, alpha test, nearest textures and clear mode, in all four pixel formats. In 8888 only: a
+  cell of exact edge ties, the color test, the depth test, fog, and the replace and add texture functions,
+  and the automatic level of detail that a transformed triangle picks per span of 4 pixels.
+- The other 10 cells are 8888 too. Interpolated colours and depths and linearly filtered textures differ
+  by up to one code, as does the slope mode's blend of two mip levels, a modulate, decal or blend texture
+  function by up to two, and a perspective-correct nearest texture takes the neighbouring texel at 12 of 41,169 pixels.
+- All 65,536 depth values pass OpenGL's -1 to 1 clip space into a D16 image and back, and OpenGL ES 3.0
+  reads them through a pass that packs them into RGBA8. `EXT_clip_control` is not needed for them.
+
+A triangle that leaves the target may be clipped by the driver, and the moved edge can then miss or
+take a pixel centre that lies on or beside it. The coverage cells leave that case out; the automatic
+level-of-detail cell has such triangles on purpose and may differ at 8 pixels (on llvmpipe none does).
+The cells also leave out fixed-function blending, constant mip levels, a level of detail in through mode,
+render targets as textures, partial write masks, lines, points and render scales above 1.
+
+On OpenGL a `flat` varying comes from a triangle's last vertex, on Vulkan from its first. The shader reads
+the position of vertex A from one, so an OpenGL renderer submits a triangle as B, C, A.
+
+One graphics card has run them, before the two level-of-detail cells were added and the shader took that
+level per span: on Windows, an NVIDIA RTX 3080 with driver 621.47 passed the other 55 cells
+within the same bounds and all 65,536 depths on each API, with the perspective texture off at 11 pixels.
+No AMD, Intel or mobile driver has. No hosted job runs OpenGL on Windows, so that half is a run on a
+Windows PC: `python -m unittest tools.test_gl_present.GeShaderOnGlTests`, with a C compiler and a
+`pkg-config` that finds SDL3. It opens a hidden window through SDL's normal video driver there. The
+presenter's own test still asks for SDL's offscreen driver and skips on Windows; a skip is not a pass.
 
 ### Collision and admission boundaries
 
@@ -699,9 +789,9 @@ building for Android uses. No make link line names the raw option; `tools/test_b
 also clear `OS`, or the target stays Windows. For example,
 `mingw32-make -n OS= HOST_KIND=Darwin profiler-selftest` shows `-Wl,-dead_strip`.
 
-`src/rt/sr_coro.c` does not build on macOS yet: it reads the main thread's stack with
-`pthread_getattr_np`, which macOS lacks, and needs `_DARWIN_C_SOURCE` for `MAP_ANONYMOUS` and
-`MAP_NORESERVE`.
+On macOS a source file that defines `_POSIX_C_SOURCE` or `_XOPEN_SOURCE` also needs
+`_DARWIN_C_SOURCE`, which gives back `MAP_ANONYMOUS`, `pthread_get_stackaddr_np` and the other
+Darwin declarations those two hide. CMake defines it for every file of an Apple build.
 
 ## Definition of support
 

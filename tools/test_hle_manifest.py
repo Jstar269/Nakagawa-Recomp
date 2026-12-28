@@ -565,7 +565,7 @@ class PowerRegistrationOwnershipTests(unittest.TestCase):
 
     POWER_NIDS = frozenset({
         0x34F9C463, 0xFDB5BFE9, 0x478FE6F5, 0x737486F2, 0xEBD177D6, 0xD3075926,  # clock and low battery
-        0xEADB1BD7, 0x3AEE7261, 0x090CCB3F,                                      # sceKernelPower Lock/Unlock/Tick
+        0xEADB1BD7, 0x3AEE7261, 0x090CCB3F, 0xEFD3C963,                          # sceKernelPower Lock/Unlock/Tick, scePowerTick
         0x04B7766E,                                                              # scePowerRegisterCallback
         0xDFA8BAF8,                                                              # scePowerUnregisterCallback
         0x2085D15D, 0x1E490401, 0x0AFD0D8B, 0x87440F5E,                          # battery and power online
@@ -929,11 +929,10 @@ class LiveManifestTests(unittest.TestCase):
         self.assertRegex(source, r"(?m)^#define MUTEX_INTR_ILLEGAL_CONTEXT[ \t]+0x80020064u$")
         self.assertRegex(source, r"(?m)^#define MUTEX_INTR_TRIALS[ \t]+20$")
         # sceKernelDeleteMutex is in the record's API list only as probe teardown: the probe
-        # discards every DeleteMutex result and no case deletes a mutex with a waiter, so it
-        # stays unreviewed.
-        self.assertNotIn("h_DeleteMutex", meta.HANDLER_METADATA)
+        # discards every DeleteMutex result and no case deletes a mutex with a waiter, so its
+        # status may not cite this record.
         self.assertEqual(self.regs[0xF8170FBE]["handler"], "h_DeleteMutex")
-        self.assertEqual(self.regs[0xF8170FBE]["status"], "unreviewed")
+        self.assertFalse(any("PSP-MUTEX-001" in item for item in meta.HANDLER_EVIDENCE["h_DeleteMutex"]))
 
     def test_measured_single_imports_are_partial_on_their_cells(self) -> None:
         """#2807: four single handlers are reviewed on the cells a MEASURED record publishes a result for."""
@@ -1109,16 +1108,11 @@ class LiveManifestTests(unittest.TestCase):
         ):
             self.assertIn(needle, tls)
 
-        # Listed by a MEASURED record but left unreviewed: the HARDWARE_ORACLE.md rows of
-        # PSP-DISPLAY-004 publish no sceDisplayGetCurrentHcount word.
-        for nid, handler, name, record_id in (
-            (0x773DD3A3, "h_DisplayGetCurrentHcount", "sceDisplayGetCurrentHcount", "PSP-DISPLAY-004"),
-        ):
-            with self.subTest(left=handler):
-                self.assertIn(name, records[record_id]["apis"])
-                self.assertEqual(self.regs[nid]["handler"], handler)
-                self.assertEqual(self.regs[nid]["status"], "unreviewed")
-                self.assertNotIn(handler, meta.HANDLER_METADATA)
+        # The HARDWARE_ORACLE.md rows of PSP-DISPLAY-004 publish no sceDisplayGetCurrentHcount word,
+        # so its status rests on the PSPAutotests recording alone and says so.
+        self.assertIn("sceDisplayGetCurrentHcount", records["PSP-DISPLAY-004"]["apis"])
+        self.assertFalse(any("PSP-DISPLAY-004" in e for e in meta.HANDLER_EVIDENCE["h_DisplayGetCurrentHcount"]))
+        self.assertIn("publishes no line value", meta.HANDLER_LIMITATIONS["h_DisplayGetCurrentHcount"])
 
     def test_sce_atrac_get_channel_uses_the_canonical_nid(self) -> None:
         """Regression for the 0x31668bba -> 0x31668baa transcription fix."""
@@ -1135,11 +1129,11 @@ class LiveManifestTests(unittest.TestCase):
             0x33D4AB37: "h_SasRevType",
             0x42778A9F: "h_SasInit",
             0x440CA7D8: "h_SasSetVolume",
-            0x4AA9EAD6: "h_SasUnsupportedVoice",
+            0x4AA9EAD6: "h_SasSetVoiceATRAC3",
             0x50A14DFC: "h_SasCoreWithMix",
             0x5F9529F6: "h_SasSetSL",
             0x68A46B95: "h_SasGetEndFlag",
-            0x7497EA85: "h_SasUnsupportedVoice",
+            0x7497EA85: "h_SasConcatenateATRAC3",
             0x74AE582A: "h_SasGetEnvelopeHeight",
             0x76F01ACA: "h_SasSetKeyOn",
             0x787D04D5: "h_SasSetPause",
@@ -1158,7 +1152,7 @@ class LiveManifestTests(unittest.TestCase):
             0xE175EF66: "h_SasGetOutputmode",
             0xE1CD9561: "h_SasSetVoicePCM",
             0xE855BF76: "h_SasSetOutputmode",
-            0xF6107F00: "h_SasUnsupportedVoice",
+            0xF6107F00: "h_SasUnsetATRAC3",
             0xF983B186: "h_SasRevVON",
         }
         sas = {
@@ -1182,7 +1176,7 @@ class LiveManifestTests(unittest.TestCase):
             0x9EC3676A: (
                 "__sceSasSetADSRmode", "h_SasSetADSRmode", "NID_SAS_ADSR_SET_MODE", "sas_adsr_set_mode",
                 ("0x80420013", "top bit", "baseline's heights", "mask 1", "release-only mask",
-                 "0x00a76d9d", "0x00bf40cd", "224", "key-on delay"),
+                 "0x00a76d9d", "224", "key-on delay"),
             ),
             0x019B25EB: (
                 "__sceSasSetADSR", "h_SasSetADSR", "NID_SAS_ADSR_SET_RATES", "sas_adsr_set_rates",
@@ -1192,7 +1186,7 @@ class LiveManifestTests(unittest.TestCase):
             0x5F9529F6: (
                 "__sceSasSetSL", "h_SasSetSL", "NID_SAS_ADSR_SET_SL", "sas_adsr_set_level",
                 ("0x20000000", "0x30000000", "0x30080000", "a linear decay ends at the first step at or below the level",
-                 "the exponential and DIRECT decays keep PPSSPP's rule", "0x2ff00000"),
+                 "the DIRECT decay keeps PPSSPP's rule", "0x2ff00000"),
             ),
         }
         record = next(
@@ -1255,21 +1249,20 @@ class LiveManifestTests(unittest.TestCase):
                       re.MULTILINE | re.DOTALL)
         ).group(0))
         self.assertRegex(source, r"(?m)^#define SAS_ADSR_BOUND_HEIGHT[ \t]+0x30000000u$")
-        # The record also names these handlers. They stay unreviewed: pair p1's end flag and the
-        # exponent attack's height at grain 0 differ from the record, and the probe records no
-        # __sceSasCore result. The selftest prints the two differences as named deviations.
+        # The probe reads heights and flags. The Core return comes from sas-mix.
         for nid, name, handler in (
             (0xCBCD4F79, "__sceSasSetSimpleADSR", "h_SasSetSimpleADSR"),
             (0x74AE582A, "__sceSasGetEnvelopeHeight", "h_SasGetEnvelopeHeight"),
             (0xA3589D81, "__sceSasCore", "h_SasCore"),
         ):
-            with self.subTest(left_unreviewed=handler):
+            with self.subTest(handler=handler):
                 self.assertIn(name, record["apis"])
-                self.assertNotIn(handler, meta.HANDLER_METADATA)
+                self.assertIn("PSP-SAS-003" if handler == "h_SasCore" else "PSP-SAS-002",
+                              " ".join(meta.HANDLER_EVIDENCE[handler]))
                 self.assertEqual(self.regs[nid]["handler"], handler)
-                self.assertEqual(self.regs[nid]["status"], "unreviewed")
-        self.assertIn("KNOWN DEVIATION SimpleADSR p%u", source)
-        self.assertIn("KNOWN DEVIATION expatk height at grain 0", source)
+                self.assertEqual(self.regs[nid]["status"], "partial")
+        self.assertIn("expect(r->calls[9] == k_sas_adsr_simple_pairs[pair].end_flag, what);", source)
+        self.assertIn("expect(runs[0].heights[0] == SAS_ADSR_EXPATK_GRAIN0,", source)
         self.assertRegex(source, r"(?m)^#define SAS_ADSR_EXPATK_GRAIN0[ \t]+0x00a76d9du$")
 
     def test_sas_mix_group_is_partial_on_its_psp_sas_003_cells(self) -> None:
@@ -1295,7 +1288,7 @@ class LiveManifestTests(unittest.TestCase):
                 "__sceSasSetVolume", "h_SasSetVolume", "NID_SAS_MIX_SET_VOLUME", "sas_mix_set_volume",
                 "test_sas_mix_psp_sas_003_volume_cells",
                 ("0x06fe", "0x037f", "0x80420018", "keep the previous volume", "a second init of the core",
-                 "inverted value is not claimed", "0xf901", "0xf902"),
+                 "the inverted value is 0xf901"),
             ),
         }
         record = next(
@@ -1442,26 +1435,22 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertIn(f"if (!{flag}) {{", handler_body)
                 self.assertIn(note, source)
         self.assertRegex(source, r"(?m)^    test_sas_core_with_mix_reports_each_refusal_once\(\);$")
-        # The record also names these handlers, or the probe calls them. They stay unreviewed: the mixer's
-        # values differ from the record (no key-on delay, no in-between sample, the rounding of a negative
-        # volume) and the document publishes no SetVoice, SetVoicePCM or SetPitch answer. The selftest
-        # prints each difference as a named deviation.
-        for nid, name, handler in (
-            (0x99944089, "__sceSasSetVoice", "h_SasSetVoice"),
-            (0xAD84D37F, "__sceSasSetPitch", "h_SasSetPitch"),
-            (0xA3589D81, "__sceSasCore", "h_SasCore"),
-            (0xE1CD9561, "__sceSasSetVoicePCM", "h_SasSetVoicePCM"),
+        for nid, name, handler, status in (
+            (0x99944089, "__sceSasSetVoice", "h_SasSetVoice", "partial"),
+            (0xAD84D37F, "__sceSasSetPitch", "h_SasSetPitch", "partial"),
+            (0xA3589D81, "__sceSasCore", "h_SasCore", "partial"),
+            (0xE1CD9561, "__sceSasSetVoicePCM", "h_SasSetVoicePCM", "unreviewed"),
         ):
-            with self.subTest(left_unreviewed=handler):
-                self.assertNotIn(handler, meta.HANDLER_METADATA)
+            with self.subTest(handler=handler):
+                self.assertEqual(handler in meta.HANDLER_METADATA, status == "partial")
                 self.assertEqual(self.regs[nid]["name"], name)
                 self.assertEqual(self.regs[nid]["handler"], handler)
-                self.assertEqual(self.regs[nid]["status"], "unreviewed")
-        for deviation in (
-            "KNOWN DEVIATION -0x1000 volume", "KNOWN DEVIATION %s starts with %u zero samples",
-            "KNOWN DEVIATION %s plays no in-between sample",
+                self.assertEqual(self.regs[nid]["status"], status)
+        for asserted in (
+            'expect((uint16_t)at64 == SAS_MIX_INVERTED, what);', 'expect(zeros == SAS_MIX_PSP_ZEROS, what);',
+            'expect(in_between > 0u, "sas-mix-p-vag-1800-g*', 'expect(on_line, what);',
         ):
-            self.assertIn(deviation, source)
+            self.assertIn(asserted, source)
         # A PCM voice's pitch below 0x1000 is no deviation since #5633: the selftest asserts the cell.
         self.assertIn('expect(per_sample == 4, "sas-mix-p-pcm-0800-g*', source)
         self.assertRegex(source, r"(?m)^#define SAS_MIX_INVERTED[ \t]+0xf901u")
@@ -1759,6 +1748,9 @@ class LiveManifestTests(unittest.TestCase):
                 [
                     "tests/native/hle_thread_selftest.c:test_umd_io_console_model",
                     "docs/HARDWARE_ORACLE.md (PSP-UMDIO-001: io-dopen-0000..0005)",
+                    "PSPAutotests tests/io/directory/directory.expected (recorded on a PSP): a missing folder, named "
+                    "relative to the current one, answers 0x80010002",
+                    "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
                 ],
             ),
             0x27EB27B8: (
@@ -1800,15 +1792,28 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertEqual(meta.HANDLER_EVIDENCE[handler], evidence)
                 self.assertIn("measur", meta.HANDLER_LIMITATIONS[handler].lower())
 
-        # PSP-IO-001's current source matrix has no Ioctl or Rename call. Rename stays
-        # unreviewed until a direct hardware cell covers it; Ioctl is reviewed on the
-        # PSP-HLE-IO-SEEK-001 cells instead (test_measured_single_imports_are_partial_on_their_cells).
-        for nid, handler in ((0x779103A0, "h_IoRename"),):
-            with self.subTest(nid=f"0x{nid:08x}"):
+    def test_tennis_import_reviews_name_their_sources_and_limits(self) -> None:
+        for nid, handler, source in (
+            (0x779103A0, "h_IoRename", "rename.expected"),
+            (0x874624D6, "h_MpegFinish", "mpeg_finish"),
+            (0x7DB31251, "h_AtracAddStreamData", "addstreamdata.expected"),
+            (0x6A8C3CD5, "h_AtracDecodeData", "decode.expected"),
+            (0x36FAABFB, "h_AtracGetNextSample", "atractest.expected"),
+            (0x68A46B95, "h_SasGetEndFlag", "sas-init"),
+            (0x74AE582A, "h_SasGetEnvelopeHeight", "getheight.expected"),
+            (0x76F01ACA, "h_SasSetKeyOn", "keyon.expected"),
+            (0x99944089, "h_SasSetVoice", "vag.expected"),
+            (0xA3589D81, "h_SasCore", "delays.expected"),
+            (0xAD84D37F, "h_SasSetPitch", "pitch.expected"),
+            (0xCBCD4F79, "h_SasSetSimpleADSR", "setadsr.expected"),
+        ):
+            with self.subTest(handler=handler):
                 self.assertEqual(self.regs[nid]["handler"], handler)
                 self.assertEqual(self.regs[nid]["classification"], "dedicated")
-                self.assertEqual(self.regs[nid]["status"], "unreviewed")
-                self.assertNotIn(handler, meta.HANDLER_METADATA)
+                self.assertEqual(self.regs[nid]["status"], "partial")
+                self.assertNotIn(handler, meta.UNREVIEWED_REASONS)
+                self.assertIn(source, " ".join(meta.HANDLER_EVIDENCE[handler]))
+                self.assertTrue(meta.HANDLER_LIMITATIONS[handler])
 
     def test_route_a_io_batch_nine_has_measured_cells_and_named_limits(self) -> None:
         expected = {
@@ -2171,7 +2176,7 @@ class LiveManifestTests(unittest.TestCase):
             self.assertIn(needle, limitation)
         self.assertNotIn(nid, meta.PROFILE_ZERO_UNREVIEWED_IMPORTS)
 
-    def test_profile_zero_self_stop_cites_only_the_two_reproduced_forms(self) -> None:
+    def test_profile_zero_self_stop_cites_only_the_reproduced_forms(self) -> None:
         nid = 0xD675EBB8
         handler = "h_SelfStopUnloadModule"
         registration = self.regs[nid]
@@ -2181,26 +2186,235 @@ class LiveManifestTests(unittest.TestCase):
         evidence = meta.HANDLER_EVIDENCE[handler]
         self.assertIn("docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)", evidence)
         self.assertIn("tests/native/hle_thread_selftest.c:test_self_stop_unload_measured_forms", evidence)
-        self.assertFalse(any("self-stop-argp-past-ram" in reference for reference in evidence))
+        self.assertTrue(any("hle-module-self-live" in reference for reference in evidence))
         self._assert_cited_cells_are_manifest_cells(evidence)
         self.assertIn(nid, hle_manifest.selftest_dispatched_nids(hle_manifest.SELFTEST_C.read_text(encoding="utf-8")))
         limitation = meta.HANDLER_LIMITATIONS[handler]
-        for term in ("(0, 0, NULL)", "(1, 0, NULL)", "0x80000103", "past RAM", "module_start thread",
-                     "nonzero module_stop return", "unmeasured"):
+        self.assertTrue(any("selfunload.expected" in reference for reference in evidence))
+        self.assertNotIn("0x80000103", limitation)
+        for term in ("(0, 0, NULL)", "(1, 0, NULL)", "zero", "past RAM", "module_start thread",
+                     "negative module_stop result", "unmeasured"):
             self.assertIn(term, limitation)
         self.assertNotIn(nid, meta.PROFILE_ZERO_UNREVIEWED_IMPORTS)
 
     def test_route_a_batches_eleven_and_twelve_leave_uncovered_contracts_unreviewed(self) -> None:
-        # The WritebackInvalidate range variant is not measured. It may not ride along with the
+        # The instruction-cache range call is not measured. It may not ride along with the
         # batches above.
         # AllocPartitionMemory left this list in the later #341 batch: its partition and type
         # refusals now follow partition.expected, and the NULL-name and placement divergences
         # are named in its partial limitation instead of keeping it unreviewed.
-        for nid, handler in ((0x34B9FA9E, "h_DcacheWritebackInvalidateRange"),):
+        for nid, handler in ((0xC2DF770E, "h_CacheInvalidateRangeOther"),):
             with self.subTest(handler=handler):
                 self.assertEqual(self.regs[nid]["handler"], handler)
                 self.assertEqual(self.regs[nid]["status"], "unreviewed")
                 self.assertNotIn(handler, meta.HANDLER_METADATA)
+
+    def test_every_unreviewed_handler_names_what_its_review_needs(self) -> None:
+        """#2807: a dedicated handler has a reviewed status, or a named reason it has none."""
+        handlers = {registration["handler"] for registration in self.regs.values()}
+        unreviewed = {
+            registration["handler"]
+            for registration in self.regs.values()
+            if registration["classification"] == "dedicated" and registration["status"] == "unreviewed"
+        }
+        self.assertEqual(unreviewed - set(meta.UNREVIEWED_REASONS), set())
+        self.assertEqual(set(meta.UNREVIEWED_REASONS) - handlers, set())
+        for handler, reason in meta.UNREVIEWED_REASONS.items():
+            with self.subTest(handler=handler):
+                self.assertGreater(len(reason.split()), 5)
+
+    def test_public_abi_evidence_is_never_passed_off_as_a_psp_result(self) -> None:
+        """#2807: a partial status with no PSP recording behind it says so in its limitation."""
+        sources = ("PSPAutotests", "docs/HARDWARE_ORACLE.md", "PSP-3000", "uOFW")
+        for handler, evidence in meta.HANDLER_EVIDENCE.items():
+            if meta.HANDLER_METADATA[handler]["status"] != "partial" or not any(
+                item.startswith("public ABI (PSPSDK") for item in evidence
+            ) or any(source in item for item in evidence for source in sources):
+                continue
+            with self.subTest(handler=handler):
+                self.assertRegex(
+                    meta.HANDLER_LIMITATIONS[handler],
+                    r"no PSP measurement|no recorded cell|nothing here is measured|not PSP-measured|[Uu]nmeasured|not (hardware[- ])?measured",
+                )
+
+    def test_unload_returns_uid(self) -> None:
+        """PSP-HLE-MODULE-NOSTART-001 and PSP-HLE-MODULE-CALLS-002 both record the UID."""
+        limitation = meta.HANDLER_LIMITATIONS["h_UnloadModule_Trace"]
+        self.assertIn("a successful unload returns the module's UID", limitation)
+        self.assertIn("last handle", limitation)
+
+    def test_recorded_differences_stay_named(self) -> None:
+        """#2807: where a PSP recording and the handler differ, the limitation gives both answers."""
+        differences = {
+            "h_StopModule_Trace": "0x80020136",
+            "h_MpegRingbufferDestruct": "where the PSP recorded them unchanged",
+            "h_DcacheWritebackInvalidateRange": "where the PSP recorded 0x80000104",
+        }
+        for handler, needle in differences.items():
+            with self.subTest(handler=handler):
+                self.assertIn(needle, meta.HANDLER_LIMITATIONS[handler])
+
+    def test_negative_pipe_size_matches_recording(self) -> None:
+        """PSPAutotests tests/intr/waits.expected, bad size before context."""
+        codes_in = self._handler_result_codes()
+        for handler in ("h_ReceiveMsgPipeCB", "h_SendMsgPipeCB"):
+            with self.subTest(handler=handler):
+                self.assertIn(0x800200D3, codes_in(handler))
+                self.assertNotIn("0x80000103", meta.HANDLER_LIMITATIONS[handler])
+
+    # Words an evidence line quotes that the handler itself does not return, each with where it
+    # comes from. An entry the check below no longer needs fails it.
+    EVIDENCE_WORDS_FROM_ELSEWHERE: ClassVar[dict[tuple[str, int], str]] = {
+        ("h_Mp3TermResource", 0x80671201): "a later sceMp3ReserveMp3Handle answers it",
+        ("h_MpegDelete", 0x80618009): "a later sceMpegRingbufferAvailableSize answers it",
+        ("h_SasSetPause", 0x80000000): "a pause value the recording passes in",
+        ("h_GetThreadIdSched", 0x800201A4): "sceKernelStartThread answers it for the returned id",
+        ("h_SleepThreadCB", 0x800201AA): "sceKernelReleaseWaitThread hands it to the sleeper",
+        ("h_WaitEventFlagCB", 0x800201A9): "sceKernelCancelEventFlag hands it to the waiter",
+        ("h_WaitSemaCB", 0x800201A9): "sceKernelCancelSema hands it to the waiter",
+        ("h_UmdWaitDriveStat", 0x800201A9): "sceUmdCancelWaitDriveStat hands it to the waiter",
+        ("h_UmdWaitDriveStatCB", 0x800201A9): "sceUmdCancelWaitDriveStat hands it to the waiter",
+    }
+
+    RESULT_CODE: ClassVar[re.Pattern[str]] = re.compile(r"0x8[0-9A-Fa-f]{7}(?![0-9A-Fa-f])")
+
+    @classmethod
+    def _handler_result_codes(cls) -> Callable[[str], set[int]]:
+        """A function from a handler's name to the codes in it.
+
+        "In it" is its body and the functions it calls, two calls deep, with constants resolved.
+        """
+        code = cls.RESULT_CODE
+        constants: dict[str, list[str]] = {}
+        bodies: dict[str, list[str]] = {}
+        sources = [text for _, text in hle_manifest.runtime_hle_sources()]
+        # What the handlers call or name outside their own files. A code that moves elsewhere fails here.
+        sources += [
+            (ROOT / "src" / "rt" / name).read_text(encoding="utf-8")
+            for name in ("evf.h", "hle_internal.h", "sce_kernel_errors.h", "mpeg.c", "sched.c")
+        ]
+        for text in map(hle_manifest._strip_comments, sources):
+            for found in re.finditer(
+                r"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)(?:\([^)]*\))?[ \t]+((?:.*\\\n)*.*)$", text
+            ):
+                constants.setdefault(found[1], []).append(found[2])
+            for found in re.finditer(r"\b([A-Z][A-Z0-9_]+)\s*=\s*(0x[0-9A-Fa-f]+)", text):
+                constants.setdefault(found[1], []).append(found[2])
+            # A definition starts in column 0; its body ends on its own line or at a "}" in column 0.
+            for found in re.finditer(
+                r"(?m)^[A-Za-z_][\w \t*]*?\b(\w+)[ \t]*\([^;{}]*\)[ \t\n]*"
+                r"\{((?:[^\n]*\}[ \t]*$)|(?:[^\n]*\n(?:(?!\}).*\n)*))",
+                text,
+            ):
+                bodies.setdefault(found[1], []).append(found[2])
+
+        def codes_in(handler: str) -> set[int]:
+            codes: set[int] = set()
+            seen = {handler}
+            level = {handler}
+            for _ in range(3):
+                pending = [body for name in level for body in bodies.get(name, [])]
+                level = set()
+                resolved: set[str] = set()
+                while pending:
+                    text = pending.pop()
+                    codes |= {int(word, 16) for word in code.findall(text)}
+                    level |= {name for name in re.findall(r"\b(\w+)\s*\(", text) if name in bodies}
+                    for name in set(re.findall(r"\b[A-Z]\w+\b", text)) & constants.keys() - resolved:
+                        resolved.add(name)
+                        pending += constants[name]
+                level -= seen
+                seen |= level
+            return codes
+
+        return codes_in
+
+    def test_evidence_result_codes_are_answered_or_named_as_a_difference(self) -> None:
+        """#2807: a code quoted as evidence is in the handler, or its limitation names it.
+
+        That is a tripwire for a hidden difference, not a proof of when a code is returned.
+        """
+        code, codes_in = self.RESULT_CODE, self._handler_result_codes()
+        unexplained = set()
+        for handler, evidence in meta.HANDLER_EVIDENCE.items():
+            quoted = {int(word, 16) for item in evidence for word in code.findall(item)}
+            quoted -= {int(word, 16) for word in code.findall(meta.HANDLER_LIMITATIONS.get(handler, ""))}
+            if quoted:
+                unexplained |= {(handler, word) for word in quoted - codes_in(handler)}
+        self.assertEqual(
+            {(handler, hex(word)) for handler, word in unexplained},
+            {(handler, hex(word)) for handler, word in self.EVIDENCE_WORDS_FROM_ELSEWHERE},
+        )
+
+    # Recorded codes a limitation calls missing although the handler does answer them, each with when.
+    # An entry the check below no longer needs fails it.
+    ANSWERED_ELSEWHERE_IN_THE_HANDLER: ClassVar[dict[tuple[str, int], str]] = {
+        ("h_AtracGetSoundSample", 0x80630010): "for a context with no data, not for an unused id",
+    }
+
+    def test_a_named_difference_is_still_in_the_handler(self) -> None:
+        """#2807: a difference that was fixed leaves the limitation too.
+
+        Two shapes are read: "X here where the PSP recorded Y" and "Y ... not produced here". X must
+        still be in the handler and Y must not. A difference told in other words is not checked.
+        """
+        code, codes_in = self.RESULT_CODE, self._handler_result_codes()
+        read: set[str] = set()
+        gone: set[tuple[str, str]] = set()
+        answered: set[tuple[str, int]] = set()
+        for handler, limitation in meta.HANDLER_LIMITATIONS.items():
+            for clause in limitation.split(";"):
+                recorded = ""
+                difference = re.search(r"^(.*?)\bhere where the PSP \w+ ([^,]*)", clause)
+                if difference:
+                    recorded = difference[2]
+                    gone |= {(handler, word) for word in code.findall(difference[1])
+                             if int(word, 16) not in codes_in(handler)}
+                missing = re.search(r"\bthe recorded codes? (.*)\bnot produced here", clause)
+                if missing:
+                    recorded += " " + missing[1]
+                if difference or missing:
+                    read.add(handler)
+                answered |= {(handler, int(word, 16)) for word in code.findall(recorded)
+                             if int(word, 16) in codes_in(handler)}
+        self.assertLessEqual({"h_AtracGetSoundSample", "h_DcacheWritebackInvalidateRange", "h_AtracGetRemainFrame"}, read)
+        with self.subTest("a code the handler no longer answers"):
+            self.assertEqual(gone, set())
+        with self.subTest("a recorded code the handler answers now"):
+            self.assertEqual({(handler, hex(word)) for handler, word in answered},
+                             {(handler, hex(word)) for handler, word in self.ANSWERED_ELSEWHERE_IN_THE_HANDLER})
+
+    # Recorded handlers that log one refusal or answer of their own that no recording covers. The
+    # limitation of each names it too. Only this sentence may say so, not the rest of the handler.
+    UNMEASURED_REFUSAL_LINES = {
+        "h_AudioOneshotOutput": "sceAudioOneshotOutput refused a buffer that cannot be read, "
+                                "0x%08x (0x%08x, not PSP-measured)",
+        "h_KernelUtilsMt19937Init": "sceKernelUtilsMt19937Init refused a context that cannot be written, "
+                                    "0x%08x (0x%08x, not PSP-measured)",
+        "h_RtcGetDosTime": "PPSSPP-derived, not PSP-measured: sceRtcGetDosTime's output for a year outside 1980-2107",
+        "h_RtcParseDateTime": "PPSSPP-derived, not PSP-measured: sceRtcParseDateTime with a fraction, an RFC 2822 "
+                              "time zone or a first word that is no weekday",
+        "h_HtmlViewerInit": "PPSSPP-derived, not PSP-measured: what sceUtilityHtmlViewer answers from a valid "
+                            "InitStart on",
+        "h_ExtendThreadStack": "PPSSPP-derived, not PSP-measured: the first stack pointer of "
+                               "sceKernelExtendThreadStack's function, and the first stack coming back after it",
+    }
+
+    def test_a_recorded_handler_does_not_report_itself_as_unmeasured(self) -> None:
+        """#2807: a handler reviewed on a PSP recording does not log "not PSP-measured"."""
+        bodies: dict[str, str] = {}
+        for _, source in hle_manifest.runtime_hle_sources():
+            bodies.update(hle_manifest._handler_bodies(hle_manifest.active_source(source)))
+        self.assertIn("h_LockLwMutexCB", bodies)
+        for handler, evidence in meta.HANDLER_EVIDENCE.items():
+            if any("recorded on a PSP" in item for item in evidence):
+                with self.subTest(handler=handler):
+                    body = re.sub(r'"\s*"', "", bodies.get(handler, ""))
+                    refusal = self.UNMEASURED_REFUSAL_LINES.get(handler)
+                    if refusal:
+                        self.assertEqual(body.count(refusal), 1)
+                        body = body.replace(refusal, "")
+                    self.assertNotIn("not PSP-measured", body)
 
     def _assert_cited_cells_are_manifest_cells(self, evidence: list[str]) -> None:
         """Every `(PSP-ID: cell, cell, prefixN..prefixM)` citation names cells of that oracle record."""
@@ -2523,14 +2737,10 @@ static uint32_t h_SynthReal(CpuState *s) {
         self.assertEqual(
             unsupported,
             {
-                "0x0282a3bd": ("sceHttpGetContentLength", "0x80010086"),
-                "0x03d9526f": ("sceHttpSetResolveRetry", "0x80010086"),
                 "0x0c116e1b": ("sceAtracLowLevelDecode", "0x80630004"),
                 "0x1575d64b": ("sceAtracLowLevelInitDecoder", "0x80630004"),
-                "0x1f0fc3e3": ("sceHttpSetRecvTimeOut", "0x80010086"),
                 "0x2255551e": ("sceHttpGetNetworkPspError", "0x80010086"),
-                # The net stack's thread and pool bookkeeping and adhoc discovery stop (offline).
-                "0x50647530": ("sceNetFreeThreadinfo", "0x80010086"),
+                # The net stack's pool bookkeeping and adhoc discovery stop (offline).
                 "0xcc393e48": ("sceNetGetMallocStat", "0x80010086"),
                 "0x941b3877": ("sceNetAdhocDiscoverInitStart", "0x80010086"),
                 "0x52de1b97": ("sceNetAdhocDiscoverUpdate", "0x80010086"),
@@ -2539,18 +2749,13 @@ static uint32_t h_SynthReal(CpuState *s) {
                 "0xf7d13214": ("sceNetAdhocDiscoverStop", "0x80010086"),
                 "0xa2246614": ("sceNetAdhocDiscoverTerm", "0x80010086"),
                 "0x011f03c1": ("sceRtcGetAccumulativeTime", "0x80020002"),
-                "0x191cdeff": ("sceSslEnd", "0x80010086"),
                 # sceNetApctlDelHandler left this list once the offline Apctl handlers were
                 # modelled from PSPAutotests net/inet/offline (#4317).
-                "0xf9d8eb63": ("sceHttpsEnd", "0x80010086"),
-                "0x3eaba285": ("sceHttpAddExtraHeader", "0x80010086"),
                 "0x438a385a": ("sceGeSaveContext", "0x80020002"),
                 "0x0bf608fb": ("sceGeRestoreContext", "0x80020002"),
                 "0xf9275d98": ("sceKernelLoadModuleBufferUsbWlan", "0x80020002"),
                 "0x72189c48": ("sceImposeSetUMDPopup", "0x80010086"),
                 "0x8c943191": ("sceImposeGetBatteryIconStatus", "0x80010086"),
-                "0xab1abe07": ("sceHttpInit", "0x80010086"),
-                "0xd1c8945e": ("sceHttpEnd", "0x80010086"),
                 "0xd1f59fdb": ("sceAtracStartEntry", "0x80630004"),
                 # sceMp3 entry points whose contracts are not established are refused by name.
                 "0x8ab81558": ("sceMp3StartEntry", "0x80010086"),
@@ -3321,43 +3526,53 @@ class EvidenceTierTests(unittest.TestCase):
         self.assertEqual(
             sorted(t["id"] for t in document["tests"] if t.get("hardware_evidence") == "MEASURED"),
             [
-                "PSP-ALARM-001", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-EDGES-001",
+                "PSP-ALARM-001", "PSP-AT3-004", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-COSTS-001",
+                "PSP-CPU-EDGES-001",
                 "PSP-CPU-TIMING-001",
                 "PSP-DISPLAY-001",
                 "PSP-DISPLAY-002", "PSP-DISPLAY-003", "PSP-DISPLAY-004", "PSP-DMAC-001",
-                "PSP-DMAC-002",
+                "PSP-DMAC-002", "PSP-DMAC-003",
                 "PSP-EXCEPTION-001", "PSP-FPU-001", "PSP-FPU-CC-001", "PSP-GE-001",
-                "PSP-GE-CONTROL-001", "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
+                "PSP-GE-CONTROL-001", "PSP-GE-EXACT-001", "PSP-GE-EXACT-002", "PSP-GE-EXACT-006",
+                "PSP-GE-EXACT-008", "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
                 "PSP-GE-OVERLAP-001", "PSP-GE-RASTER-001", "PSP-GE-RASTER-002",
                 "PSP-GE-RASTER-003", "PSP-GE-RASTER-004", "PSP-GE-RTT-001",
                 "PSP-GE-SAMPLE-001",
-                "PSP-GE-SYNC-001", "PSP-GE-THROUGHZ-001", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",
+                "PSP-GE-SYNC-001", "PSP-GE-TEXCACHE-001", "PSP-GE-TEXCACHE-002", "PSP-GE-THROUGHZ-001", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",
                 "PSP-GE-XFER-MIRROR-001",
-                "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-SRC-001",
+                "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-ASYNC-POOLS-001", "PSP-HLE-AUDIO-CHAN-001",
+                "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-REST-002", "PSP-HLE-AUDIO-SRC-001",
                 "PSP-HLE-CTRL-LATCH-001",
                 "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-HPRM-002", "PSP-HLE-INTR-001",
-                "PSP-HLE-IO-OPEN-001",
+                "PSP-HLE-INTR-002",
+                "PSP-HLE-IO-NAMES-001", "PSP-HLE-IO-OPEN-001",
                 "PSP-HLE-IO-SEEK-001", "PSP-HLE-IO-SEEK-002", "PSP-HLE-IO-TRUNC-001", "PSP-HLE-ISSUES-001",
-                "PSP-HLE-KERNEL-STATUS-001", "PSP-HLE-KERNEL-STATUS-002", "PSP-HLE-MODULE-NOSTART-001",
+                "PSP-HLE-KERNEL-STATUS-001", "PSP-HLE-KERNEL-STATUS-002", "PSP-HLE-LIBC-PTR-001",
+                "PSP-HLE-MODULE-CALLS-001", "PSP-HLE-MODULE-CALLS-002", "PSP-HLE-MODULE-CALLS-003",
+                "PSP-HLE-MODULE-NOSTART-001", "PSP-HLE-MODULE-SELF-001",
                 "PSP-HLE-NICKNAME-001",
-                "PSP-HLE-POWER-001", "PSP-HLE-POWER-002", "PSP-HLE-SAVEDATA-GETSIZE-001",
+                "PSP-HLE-POWER-001", "PSP-HLE-POWER-002", "PSP-HLE-RTC-CALLBACK-001", "PSP-HLE-SAVEDATA-GETSIZE-001",
                 "PSP-HLE-SELFSTOP-001", "PSP-HLE-STDIO-001", "PSP-HLE-SYSPARAM-001",
-                "PSP-HLE-TIMER-ORDER-001", "PSP-HLE-UTILITY-NONE-001", "PSP-HLE-VTIMER-001", "PSP-HLE-VTIMER-002",
+                "PSP-HLE-THREAD-TIME-001", "PSP-HLE-THREAD-TIME-002",
+                "PSP-HLE-TIMER-ORDER-001", "PSP-HLE-UNLOAD-ARMED-001", "PSP-HLE-USER-MISC-001",
+                "PSP-HLE-UTILITY-NONE-001", "PSP-HLE-VTIMER-001", "PSP-HLE-VTIMER-002",
                 "PSP-HLE-VTIMER-003", "PSP-INTR-CAUSE-001", "PSP-IO-001", "PSP-IO-EOF-001", "PSP-IO-EOF-002", "PSP-KERNEL-001",
                 "PSP-KERNEL-002", "PSP-KERNEL-MISC-001", "PSP-KERNEL-PARTITION-001",
                 "PSP-KERNEL-PARTITION-002", "PSP-KERNEL-PARTITION-003", "PSP-KERNEL-SEM-001",
                 "PSP-KERNEL-STATUS-001",
                 "PSP-LLSC-001",
-                "PSP-MODULE-START-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
-                "PSP-SAS-005", "PSP-SAS-006",
+                "PSP-MODULE-START-001", "PSP-MPEG-YCBCR-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
+                "PSP-SAS-005", "PSP-SAS-006", "PSP-SAS-007", "PSP-SAS-008", "PSP-SAS-009", "PSP-SAS-010",
+                "PSP-SAS-012",
                 "PSP-SMOKE-001", "PSP-SYSTEM-001",
                 "PSP-THREAD-003", "PSP-THREAD-EXIT-001", "PSP-TRACE-001", "PSP-TRANSPORT-001",
                 "PSP-UMDIO-001", "PSP-VFPU-BASICARITH-001", "PSP-VFPU-CCCMOV-001", "PSP-VFPU-CMP-001",
                 "PSP-VFPU-CONSTANTS-001", "PSP-VFPU-CONVERT-001", "PSP-VFPU-FORMS-001",
                 "PSP-VFPU-FORMS2-001", "PSP-VFPU-FUNNEL-001", "PSP-VFPU-MFVMTV-001", "PSP-VFPU-PREFIX-001",
+                "PSP-VFPU-PREFIX-002",
                 "PSP-VFPU-QUADWB-001", "PSP-VFPU-RESERVED-001", "PSP-VFPU-ROUNDSEP-001", "PSP-VFPU-SORT-001",
                 "PSP-VFPU-TRANSCENDENTAL-001", "PSP-VFPU-UNMODELED-001", "PSP-VFPU-VUS2I-001", "PSP-VFPU-WIDEDOT-001",
-                "PSP-VFPU-WIDEROPS-001", "PSP-VRAM-MIRROR-001", "PSP-WAIT-001",
+                "PSP-VFPU-WIDEROPS-001", "PSP-VRAM-MIRROR-001", "PSP-WAIT-001", "PSP-WAIT-KINDS-001",
             ],
         )
         self.assertIn("sceDmacTryMemcpy", promoted)
@@ -3635,6 +3850,33 @@ class ProfileZeroImportGateTests(unittest.TestCase):
         self.assertEqual(entry["imported"], {"source": "psp module import table"})
 
 
+class PpssppGapTests(unittest.TestCase):
+    """#5680: the comparison with a PPSSPP checkout, on a synthetic one."""
+
+    TABLES = """
+const HLEFunction sceSynth[] = {
+    {0X00000010, &WrapI_I<sceSynthHandled>, "sceSynthHandled", 'i', "i"},
+    {0x0000ABCD, &WrapI_IU<sceSynthMissing>, "sceSynthMissing", 'i', "ix", HLE_NOT_IN_INTERRUPT},
+    {0x00000020, nullptr, "sceSynthNobodyHas", '?', ""},
+    // {0x00000030, &WrapI_V<sceSynthOld>, "sceSynthOld", 'i', ""},
+};
+"""
+
+    def test_lists_only_what_ppsspp_implements_and_the_runtime_lacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "Core" / "HLE"
+            folder.mkdir(parents=True)
+            (folder / "sceSynth.cpp").write_text(self.TABLES, encoding="utf-8")
+            self.assertEqual(
+                hle_manifest.ppsspp_gaps(Path(tmp), {0x10}),
+                [{"nid": "0x0000abcd", "name": "sceSynthMissing", "source": "sceSynth.cpp"}],
+            )
+
+    def test_a_folder_without_the_tables_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ManifestError, "not a PPSSPP checkout"):
+            hle_manifest.ppsspp_gaps(Path(tmp), set())
+
+
 class ModuleBucketTests(unittest.TestCase):
     def test_sce_prefix_becomes_the_module_bucket(self) -> None:
         self.assertEqual(hle_manifest.derive_module("sceKernelWaitSema"), "sceKernel")
@@ -3646,7 +3888,8 @@ class ModuleBucketTests(unittest.TestCase):
         self.assertEqual(hle_manifest.derive_module("_sceAtracGetContextAddress"), "sceAtrac")
 
     def test_newlib_and_unknown_shapes_are_named_not_guessed(self) -> None:
-        self.assertEqual(hle_manifest.derive_module("newlibModuleStreamWrite"), "newlib")
+        self.assertEqual(hle_manifest.derive_module("newlibSomeCall"), "newlib")
+        self.assertEqual(hle_manifest.derive_module("moduleLogPrint"), "other")
         self.assertEqual(hle_manifest.derive_module("SomethingElse"), "other")
         # sceMpegBase* calls belong to the sceMpegbase library, not sceMpeg (#286).
         self.assertEqual(hle_manifest.derive_module("sceMpegBaseCscAvc"), "sceMpegbase")
@@ -4011,9 +4254,9 @@ class CensusTests(unittest.TestCase):
             self.assertIn("has no named limitation", str(ctx.exception))
 
     def test_new_partial_without_evidence_is_rejected(self) -> None:
-        self.assertNotIn("h_AllocateFplCB", meta.HANDLER_EVIDENCE)
-        with mock.patch.dict(meta.HANDLER_STATUS, {"h_AllocateFplCB": "partial"}), \
-                mock.patch.dict(meta.HANDLER_LIMITATIONS, {"h_AllocateFplCB": "a limit (#341)"}):
+        self.assertNotIn("h_CreateNotifyCallback", meta.HANDLER_EVIDENCE)
+        with mock.patch.dict(meta.HANDLER_STATUS, {"h_CreateNotifyCallback": "partial"}), \
+                mock.patch.dict(meta.HANDLER_LIMITATIONS, {"h_CreateNotifyCallback": "a limit (#341)"}):
             with self.assertRaises(ManifestError) as ctx:
                 hle_manifest.validate_meta(self.raw_regs)
         self.assertIn("cites no evidence", str(ctx.exception))

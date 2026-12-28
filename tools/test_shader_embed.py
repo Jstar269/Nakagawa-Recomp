@@ -140,6 +140,50 @@ class ShaderEmbedTests(unittest.TestCase):
                 shader_embed.format_embedding(bytes.fromhex("03022307")),
             )
 
+    def test_gl_source_leaves_no_vulkan_declaration(self) -> None:
+        """Outside the interlock variant's blocks, nothing GLSL 3.30 and ES 3.00 lack remains."""
+        for stage in shader_embed.GL_REWRITES:
+            for api, preamble in shader_embed.GL_PREAMBLES.items():
+                with self.subTest(stage=stage, api=api):
+                    text = shader_embed.gl_shader_source(stage, api)
+                    self.assertTrue(text.startswith(preamble))
+                    self.assertEqual(text.count("#version"), 1)
+                    code = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
+                    kept, depth = [], [True]   # is the innermost block compiled?
+                    for line in code.splitlines():
+                        word = line.strip()
+                        if word.startswith("#ifdef SR_DST_INTERLOCK"):
+                            depth.append(False)
+                        elif word.startswith("#ifndef SR_DST_INTERLOCK"):
+                            depth.append(True)
+                        elif word.startswith("#if"):
+                            self.fail(f"a conditional this test does not follow: {word}")
+                        elif word.startswith("#else"):
+                            depth[-1] = not depth[-1]
+                        elif word.startswith("#endif"):
+                            depth.pop()
+                        elif all(depth):
+                            kept.append(line)
+                    active = "\n".join(kept)
+                    self.assertIn("void main()", active)
+                    for word in ("noperspective", "push_constant", "set =", "constant_id", "precise",
+                                 "Interlock", "image2D", "#extension", "Fine(", "bitfieldExtract"):
+                        self.assertNotIn(word, active)
+
+    def test_gl_source_refuses_a_shader_its_rewrites_no_longer_fit(self) -> None:
+        frag = (shader_embed.GPU_DIR / "shaders" / "psp.frag").read_text(encoding="utf-8")
+        vert = (shader_embed.GPU_DIR / "shaders" / "psp.vert").read_text(encoding="utf-8")
+        edits = (
+            ("frag", frag.replace("void main()", "layout(set = 4, binding = 0) uniform sampler2D u_more;\n"
+                                  "void main()", 1), "sampler2D"),
+            ("frag", frag + "\nfloat more(float v) { return dFdxFine(v); }\n", "Fine"),
+            ("frag", frag + "\nint more(int v) { return bitfieldExtract(v, 0, 3); }\n", "bitfieldExtract"),
+            ("vert", vert.replace("in_pos.z * (1.0 / 65535.0)", "in_pos.z / 65535.0", 1), "65535"),
+        )
+        for stage, text, named in edits:
+            with self.subTest(named=named), self.assertRaisesRegex(ValueError, f"psp.{stage}: .*{named}"):
+                shader_embed.gl_shader_source(stage, "gles-3.0", text)
+
     def test_ui_shader_sources_and_embeddings_match_manifest(self) -> None:
         self.assertEqual(
             shader_embed.verify(
@@ -1009,13 +1053,14 @@ class DstReadVariantTests(unittest.TestCase):
 
     # The default module, psp.frag built without SR_DST_INTERLOCK: a change meant for the variant
     # alone (an #ifdef) must not change it. A deliberate change to the default fragment stage
-    # updates this hash; the last one is the color test's texture function and filter computed
-    # in integers as ge.c's are (#3283, flag bit 20, the clamp bits in pc.cfg.y bits 24-25),
-    # before it the GE logic operation applied after the blend and the dither (#3285, pc.bl.x
-    # bits 24-28), and before that the palette lookup of an 8888 render target read as CLUT32
+    # updates this hash; the last one is a triangle's mip level taken once per 4-pixel span
+    # (#5779, v_uvbox as raw bits and v_vtxa), before it the color test's texture function and
+    # filter computed in integers as ge.c's are (#3283, flag bit 20, the clamp bits in pc.cfg.y
+    # bits 24-25), before that the GE logic operation applied after the blend and the dither (#3285, pc.bl.x
+    # bits 24-28), and first the palette lookup of an 8888 render target read as CLUT32
     # (#3216, u_pal in set 3); the module is the same with and without the variant's #ifdef
     # blocks in the source.
-    DEFAULT_FRAG_SPIRV_SHA256 = "d0a64386d5f9288503645b4f30fdc7b531f7b8d5cb0175d9acddb7c49feba0bd"
+    DEFAULT_FRAG_SPIRV_SHA256 = "536818d8bdc6d02d7756b673de7dd5029384061a76b6605fb78c7455cf94c37d"
 
     def manifest_entry(self, embedded: str) -> dict:
         manifest = shader_embed.load_manifest(shader_embed.MANIFEST)

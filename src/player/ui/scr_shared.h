@@ -97,6 +97,9 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_TITLE FLOW_ID(0x000023u)
 #define FLOW_ID_LEAD FLOW_ID(0x000024u)
 #define FLOW_ID_BUILD_CONTENT FLOW_ID(0x000025u)
+#define FLOW_ID_FRAME FLOW_ID(0x000026u)  /* the card around FLOW_ID_CARD and its foot */
+#define FLOW_ID_FOOT FLOW_ID(0x000027u)
+#define FLOW_ID_FIT FLOW_ID(0x000028u)
 #define FLOW_ID_STAGES FLOW_ID(0x000030u)
 #define FLOW_ID_STAGES_SPAN 0x10u
 #define FLOW_ID_STAGE_LABELS FLOW_ID(0x000130u)
@@ -117,6 +120,8 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_ROWS_MORE FLOW_ID(0x000150u)       /* "and 3 more" under the rows */
 #define FLOW_ID_ITEMS FLOW_ID(0x000200u)           /* Remove: + 0x10 * part + item */
 #define FLOW_ID_ITEMS_SPAN 0x50u                   /* parts 0-3: a row; part 4: an imported disc */
+#define FLOW_ID_ASIDE FLOW_ID(0x000260u)           /* Saves: the refused saves (#4850) */
+#define FLOW_ID_ASIDE_SPAN 0x20u
 #define FLOW_ID_TOTAL FLOW_ID(0x000070u)
 #define FLOW_ID_ACTIONS FLOW_ID(0x000080u)
 #define FLOW_ID_DETAILS FLOW_ID(0x000090u)
@@ -128,6 +133,7 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_NICKNAME_FIELD FLOW_ID(0x000300u)  /* the nickname editor's box (#2197) */
 #define FLOW_ID_NICKNAME_TEXT FLOW_ID(0x000301u)
 #define FLOW_ID_NICKNAME_NOTE FLOW_ID(0x000302u)   /* why Done was refused */
+#define FLOW_ID_NICKNAME_ENTRY FLOW_ID(0x000304u)  /* the box, its count and that note */
 #define FLOW_ID_NICKNAME_COUNT FLOW_ID(0x000303u)  /* "12 / 32 bytes" */
 #define FLOW_ID_NICKNAME_KEYS FLOW_ID(0x000310u)   /* its keyboard's rows (ui_keyboard.h) */
 #define FLOW_ID_NICKNAME_KEYS_SPAN 0x10u           /* UI_KEYBOARD_PART_COUNT */
@@ -200,8 +206,14 @@ typedef struct {
 /* Frame and box helpers (scr_flow.c). */
 PlayerUiAction scr_cancel_job(NkUi *ui, float width, float height, bool download);
 float scr_flow_begin(NkUi *ui, float width, float height, float card_width);
+float scr_flow_begin_footed(NkUi *ui, float width, float height, float card_width);
+bool scr_flow_foot(NkUi *ui);
+float scr_flow_room(float height);
+bool scr_flow_fit_begin(NkUi *ui, NkUiId text, float height);
+float scr_flow_text_max(NkUi *ui, NkUiId text, float height, NkUiTypeRole role);
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba);
+void scr_flow_title(NkUi *ui, const char *text, float inner);
 NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill);
 void scr_flow_bytes(char *out, size_t cap, unsigned long long bytes);
 bool scr_input_guide_present(const PlayerUiInputGuide *guide);

@@ -680,6 +680,37 @@ def _expanded(text: str, variables: dict[str, list[str]], seen: frozenset[str] =
     return " ".join([text, *words]) if words else text
 
 
+def _compiled_lines(source: str, defined: frozenset[str]) -> list[str]:
+    """The lines of a C *source* that a build with these macros *defined* compiles. A condition that
+    asks more than whether macros are defined is not decided: both its sides are kept."""
+    def holds(kind: str, condition: str) -> bool | None:
+        if kind in ("ifdef", "ifndef"):
+            return (condition.split()[0] in defined) == (kind == "ifdef")
+        text = re.sub(r"defined\s*(?:\(\s*(\w+)\s*\)|(\w+))",
+                      lambda match: str((match[1] or match[2]) in defined), condition)
+        if re.sub(r"True|False|&&|\|\||!|[()\s]", "", text):
+            return None
+        return bool(eval(text.replace("&&", " and ").replace("||", " or ").replace("!", " not ").strip()))
+
+    kept: list[str] = []
+    # Per open conditional: whether this branch is compiled, and whether an earlier one surely was.
+    stack: list[tuple[bool, bool]] = []
+    for line in re.sub(r"\\\r?\n", " ", source).splitlines():
+        directive = re.match(r"\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", line)
+        if directive is None:
+            if all(compiled for compiled, _ in stack):
+                kept.append(line)
+            continue
+        kind, condition = directive[1], re.sub(r"/\*.*?(?:\*/|$)", "", directive[2])
+        if kind == "endif":
+            stack.pop()
+            continue
+        taken = stack.pop()[1] if kind in ("elif", "else") else False
+        now = True if kind == "else" else holds(kind, condition)
+        stack.append((not taken and now is not False, taken or now is True))
+    return kept
+
+
 class Sdl3vkLinkDependencyTests(unittest.TestCase):
     """sdl3vk.c calls into fbcap_policy.c and the presenter-neutral capture
     service fbcap.c, so every recipe that compiles the backend must also supply
@@ -727,6 +758,31 @@ class Sdl3vkLinkDependencyTests(unittest.TestCase):
         pass_source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "anime4k_pass.c").read_text(encoding="utf-8")
         for name in called:
             self.assertRegex(pass_source, rf"(?m)^\w[\w \t*]*\b{name}\s*\(", name)
+
+    def test_the_dialog_renderer_selftest_has_every_renderer_call(self) -> None:
+        """#6118: gui.c came to call gegpu_set_render_scale in a part the dialog renderer selftest
+        compiles. That test links no ge_gpu.c, and only the present selftest had a stand-in, so it
+        linked only where --gc-sections drops the caller (Linux) and failed on Windows."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        built = "\n".join(_compiled_lines(gui, frozenset({
+            "SR_GUI_PRESENT_SELFTEST", "SR_GUI_DIALOG_RENDER_SELFTEST", "SR_SDL3VK", "_WIN32"})))
+        built = re.sub(r"/\*.*?\*/", "", built, flags=re.S)
+        called = sorted(set(re.findall(r"\b(gegpu_\w+)\s*\(", built)))
+        self.assertIn("gegpu_set_render_scale", called)
+        harness = (ROOT / "tests" / "native" / "hle_thread_selftest.c").read_text(encoding="utf-8")
+        header = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu.h").read_text(encoding="utf-8")
+        linked = f"{built}\n{harness}\n{header}"
+        missing = [name for name in called
+                   if not re.search(rf"^\w[\w \t*]*\b{name}\s*\([^;{{]*\{{", linked, re.MULTILINE)]
+        self.assertEqual(missing, [], "gui.c calls these in the dialog renderer selftest's build, which has no body for them")
+
+    def test_compiled_lines_follow_the_conditionals(self) -> None:
+        text = ("#ifdef A\na\n#elif defined(B)\nb\n#else\nc\n#endif\n"
+                "#if defined(A) && \\\n    !defined(B) /* note */\nd\n#endif\n#ifndef A\n#ifdef B\ne\n#endif\n#endif\n"
+                "#if VERSION > 3\nf\n#else\ng\n#endif\n")
+        for names, want in (({"A"}, "adfg"), ({"B"}, "befg"), (set(), "cfg"), ({"A", "B"}, "afg")):
+            with self.subTest(names=names):
+                self.assertEqual("".join(_compiled_lines(text, frozenset(names))), want)
 
     def test_sdl3vk_srcs_bundles_the_backend_with_its_policy(self) -> None:
         definitions = [
@@ -1286,6 +1342,7 @@ class PortableCoreSourceSetTests(unittest.TestCase):
         "$(PGF_BACKEND_SRC)",
         "src/rt/savedata.c",
         "src/rt/ge.c",
+        "src/rt/ge_thread.c",
         "src/rt/h264_null.c",
         "src/rt/sr_coro.c",
         "src/rt/sched.c",
@@ -3974,7 +4031,6 @@ class MachinePortabilityTests(unittest.TestCase):
         # These name the bare file on purpose: a file-name comparison, a scratch file in a
         # temporary folder, and the assertions that the root path has no rule left.
         allowed = frozenset({
-            "tools/portability_inventory.py",
             "tools/test_progress_evidence.py",
             "tools/test_publish_audit.py",
             "tools/test_build_truth.py",
@@ -4204,6 +4260,86 @@ class StrbufSafetyTests(unittest.TestCase):
         makefile_text = read_makefile(ROOT)
         self.assertIn("strbuf-selftest", makefile_text)
         self.assertIn("strbuf_selftest.c", makefile_text)
+
+
+class SharedBuildFileTests(unittest.TestCase):
+    """Files two builds share are put in place whole (#5697)."""
+
+    def setUp(self) -> None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import build_profile
+        self.build_profile = build_profile
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.shared = Path(temporary.name) / "shared" / "font.pgf"
+
+    def test_a_reader_never_finds_a_part_of_the_file(self) -> None:
+        self.build_profile.put_in_place(self.shared, b"old")
+        replace = os.replace
+
+        def look_then_replace(source, target):
+            self.assertEqual(self.shared.read_bytes(), b"old")
+            self.assertEqual(Path(source).read_bytes(), b"new font")
+            replace(source, target)
+
+        with mock.patch.object(self.build_profile.os, "replace", side_effect=look_then_replace) as moved:
+            self.build_profile.put_in_place(self.shared, b"new font")
+        self.assertEqual(moved.call_count, 1)
+        self.assertEqual(self.shared.read_bytes(), b"new font")
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_a_file_another_build_reads_is_kept_when_it_is_the_same(self) -> None:
+        """Windows refuses the rename then. Make must still see a fresh file, or it runs again."""
+        self.build_profile.put_in_place(self.shared, b"font")
+        os.utime(self.shared, (1, 1))
+        with mock.patch.object(self.build_profile.os, "replace", side_effect=PermissionError):
+            self.build_profile.put_in_place(self.shared, b"font")
+        self.assertGreater(self.shared.stat().st_mtime, 1)
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_a_held_file_with_other_bytes_is_tried_again_and_then_refused(self) -> None:
+        self.build_profile.put_in_place(self.shared, b"old")
+        replace = os.replace
+        with mock.patch.object(self.build_profile.time, "sleep"):
+            with mock.patch.object(self.build_profile.os, "replace",
+                                   side_effect=[PermissionError, mock.DEFAULT], wraps=replace):
+                self.build_profile.put_in_place(self.shared, b"new")
+            self.assertEqual(self.shared.read_bytes(), b"new")
+            with mock.patch.object(self.build_profile.os, "replace", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    self.build_profile.put_in_place(self.shared, b"newer")
+        self.assertEqual(self.shared.read_bytes(), b"new")
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_a_held_file_that_cannot_be_read_either_is_tried_again(self) -> None:
+        self.build_profile.put_in_place(self.shared, b"font")
+        with mock.patch.object(self.build_profile.time, "sleep"), \
+                mock.patch.object(self.build_profile.os, "replace",
+                                  side_effect=[PermissionError, mock.DEFAULT], wraps=os.replace), \
+                mock.patch.object(Path, "read_bytes", side_effect=PermissionError) as read:
+            self.build_profile.put_in_place(self.shared, b"font")
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(self.shared.read_bytes(), b"font")
+        self.assertEqual(list(self.shared.parent.iterdir()), [self.shared])
+
+    def test_the_sdl3_lookup_and_the_font_files_are_put_in_place(self) -> None:
+        import nk_doctor_checks as ndc
+        with mock.patch.object(ndc, "sdl3_make_fragment", return_value="A := 1\n"), \
+                mock.patch.object(ndc, "put_in_place") as put:
+            ndc.write_sdl3_make_fragment(str(self.shared))
+            ndc.write_build_discovery_make_fragment(str(self.shared), explicit_vulkan="sdk")
+        self.assertEqual(put.call_count, 2)
+        # Make takes a font as done once its PGF is there: the licence text and the manifest
+        # another build copies with it must be there first.
+        rules = (ROOT / "mk" / "housekeeping.mk").read_text(encoding="utf-8").splitlines()
+        converters = [index for index, line in enumerate(rules) if "tools/ttf2pgf.py \"$" in line]
+        self.assertEqual(len(converters), 3)
+        for index in converters:
+            self.assertIn("put_in_place('$(PROJECT_FONT_GENERATED_DIR_PY)/", rules[index - 1])
+            self.assertIn("-OFL.txt'", rules[index - 1])
+        converter = (ROOT / "tools" / "ttf2pgf.py").read_text(encoding="utf-8")
+        self.assertLess(converter.index("put_in_place(args.manifest, manifest)"),
+                        converter.index("put_in_place(args.output, conversion.image)"))
 
 
 class Sdl3MakeFragmentTests(unittest.TestCase):

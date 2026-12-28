@@ -10,9 +10,10 @@ run the synthetic smoke and cosimulation corpus at least three times, then run
 the existing #282 runtime workload matrix once with the same compiler/linker
 settings. Callers must run this program through their machine RAM lock; it does
 not acquire one. Compiler defaults remain untouched. lld is an independently
-selected factor. Runtime workload rows run sequentially, with a per-row
-BUILD_ROOT for targets that honor it. The platform-ladder workloads use fixed
-trees under build/platform-ladder and remain shared across toolchain rows.
+selected factor. Runtime workload rows run sequentially, each under a BUILD_ROOT
+of its own.
+Every row compiles at the direct Make levels, or with ``--optimization package``
+at the levels a package build uses.
 """
 
 from __future__ import annotations
@@ -39,7 +40,10 @@ import time
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-SCHEMA = "nakagawa-compiler-compare-v2"
+sys.path.insert(0, str(ROOT / "tools"))
+from nk_core.package_cache import PACKAGE_RECOMP_OPT, PACKAGE_RUNTIME_OPT  # noqa: E402
+
+SCHEMA = "nakagawa-compiler-compare-v3"
 PERF_SCHEMA = "nakagawa-perf-benchmark-v1"
 ISSUE = 317
 DEFAULT_COMPILERS = ("gcc", "clang")
@@ -47,12 +51,15 @@ DEFAULT_LINKERS = ("default", "lld")
 MIN_REPEATS = 3
 CONTROL_FLAGS = ("-fno-fast-math", "-fno-associative-math", "-ffp-contract=off")
 GCC_ONLY_TRACKING_FLAG = "-ftrack-macro-expansion=0"
+#: (runtime, generated code) optimization levels: direct Make's, and those of a package build.
+OPTIMIZATION_LEVELS = {
+    "direct": ("-O0", "-O0"),
+    "package": (PACKAGE_RUNTIME_OPT, PACKAGE_RECOMP_OPT),
+}
 MEASUREMENT_TARGETS = ("production-smoke", "production-smoke-gap", "display-smoke-run", "cosim-selftest")
 MEASUREMENT_NAMES = ("generated_c_compile_wall_seconds", "link_wall_seconds",
                      "peak_working_set_bytes", "object_bytes", "executable_bytes")
 _PINNED_ASSIGNMENT_VALUES = {
-    "RUNTIME_OPT": "-O0",
-    "RECOMP_OPT": "-O0",
     "TRACE": "0",
     "PERF_AOT_INSTRUCTIONS": "0",
     "CODEGEN_BACKEND": "c",
@@ -79,7 +86,7 @@ _PINNED_ASSIGNMENT_VALUES = {
     "CODEGEN_TOOL": "tools/codegen.py",
 }
 _PINNED_ASSIGNMENT_GROUPS = {
-    "runtime": ("RUNTIME_OPT", "RECOMP_OPT", "TRACE"),
+    "runtime": ("TRACE",),
     "base_codegen": ("PERF_AOT_INSTRUCTIONS", "CODEGEN_BACKEND", "CODEGEN_USER_ARGS",
                      "COSIM_CODEGEN_ARGS", "PUBLIC_SAFE"),
     "measurement_codegen": ("CODEGEN_BACKEND", "CODEGEN_USER_ARGS", "PERF_AOT_INSTRUCTIONS",
@@ -107,6 +114,15 @@ MEASURED_STATUSES = (STATUS_MEASURED, STATUS_MEASURED_HASH_UNSTABLE)
 GATE_PASS = "PASS"
 GATE_FAIL = "FAIL"
 GATE_SKIP = "SKIP"
+#: Calls into the verify gate's module, each run in a process of its own with the checker off:
+#: verify_harness's COUNT and A0, both sized to run for a good part of a second.
+RUNTIME_CALLS = {
+    "drive": ("1", "0x2000000"),   # a loop of direct calls
+    "spin": ("1", "0x8000000"),    # a loop with a yield point on its back edge
+    "alu": ("8000000",),           # host entries into short straight-line bodies
+    "ldst": ("8000000",),
+    "fpu": ("8000000",),
+}
 OUTPUT_TAIL = 8000
 OUTPUT_HEAD = 4000
 SAMPLE_INTERVAL_SECONDS = 0.02
@@ -311,15 +327,17 @@ def _check_ucrt_paths(compiler_path: str, linker_path: str, settings: dict[str, 
 
 
 def _build_settings(make: str, compiler_path: str, linker: str, build_root: Path, *,
-                    env: dict[str, str]) -> dict[str, str]:
+                    env: dict[str, str], optimization: str = "direct") -> dict[str, str]:
     """Read and freeze the effective Make flags used by veto and measurement builds."""
+    runtime_opt, recomp_opt = OPTIMIZATION_LEVELS[optimization]
+    levels = [f"RUNTIME_OPT={runtime_opt}", f"RECOMP_OPT={recomp_opt}"]
     info_root = _make_build_path(build_root / "info")
     info_build_dir = _make_build_path(build_root / "info" / "compiler_compare")
     info_log_dir = _make_build_path(build_root / "info" / "logs")
     base_command = [
         make, "--no-print-directory", "--silent", f"CC={_make_path(compiler_path)}",
         f"BUILD_ROOT={info_root}", f"BUILD_DIR={info_build_dir}", f"LOG_DIR={info_log_dir}",
-        *_pinned_assignments("runtime", "base_codegen", "title", "base_tail", "codegen_tool"),
+        *levels, *_pinned_assignments("runtime", "base_codegen", "title", "base_tail", "codegen_tool"),
         "compiler-info",
     ]
     base = _run(base_command, env=env)
@@ -332,13 +350,13 @@ def _build_settings(make: str, compiler_path: str, linker: str, build_root: Path
 
     cflags = shlex.join([
         *shlex.split(_set_optimization_level(
-            _make_owned_flags(settings["CFLAGS"], remove_perf=True), "-O0",
+            _make_owned_flags(settings["CFLAGS"], remove_perf=True), runtime_opt,
         ), posix=True),
         *CONTROL_FLAGS,
     ])
     recomp_flags = shlex.join([
         *shlex.split(_set_optimization_level(
-            _comparison_recomp_flags(settings.get("RECOMP_FLAGS", "")), "-O0",
+            _comparison_recomp_flags(settings.get("RECOMP_FLAGS", "")), recomp_opt,
         ), posix=True),
         *CONTROL_FLAGS,
     ])
@@ -352,7 +370,7 @@ def _build_settings(make: str, compiler_path: str, linker: str, build_root: Path
     controlled = [
         make, "--no-print-directory", "--silent", f"CC={_make_path(compiler_path)}",
         f"BUILD_ROOT={info_root}", f"BUILD_DIR={info_build_dir}", f"LOG_DIR={info_log_dir}",
-        *_pinned_assignments("runtime", "base_codegen", "title", "base_tail", "codegen_tool"),
+        *levels, *_pinned_assignments("runtime", "base_codegen", "title", "base_tail", "codegen_tool"),
         f"CFLAGS={cflags}", f"RECOMP_FLAGS={recomp_flags}",
         f"GE_CFLAGS={ge_cflags}", f"LDFLAGS={ldflags}", "compiler-info",
     ]
@@ -361,6 +379,10 @@ def _build_settings(make: str, compiler_path: str, linker: str, build_root: Path
         raise CompareError(f"controlled compiler-info failed for {compiler_path}/{linker}: "
                            f"{_diagnostic_excerpt(outcome.output)}")
     settings = _parse_settings(outcome.output)
+    settings["OPTIMIZATION"] = optimization
+    # The project fonts come from Python, not from the compared compiler. One copy per row, made
+    # by the first veto gate, spares every trial minutes of work that no measurement reads.
+    settings["PROJECT_FONT_GENERATED_DIR"] = _make_build_path(build_root / "project-font")
     settings["LINKER_SELECTION"] = linker
     settings["CONTROL_FLAGS"] = " ".join(CONTROL_FLAGS)
     settings["MEASUREMENT_TARGETS"] = ",".join(MEASUREMENT_TARGETS)
@@ -391,6 +413,12 @@ def _build_settings(make: str, compiler_path: str, linker: str, build_root: Path
     return settings
 
 
+def _row_assignments(settings: dict[str, str]) -> list[str]:
+    """What the row's frozen settings decide for every build of it: its levels and its fonts."""
+    return [f"{name}={settings[name]}"
+            for name in ("RUNTIME_OPT", "RECOMP_OPT", "PROJECT_FONT_GENERATED_DIR") if name in settings]
+
+
 def _make_assignments(compiler: str, settings: dict[str, str], build_root: Path,
                       *, log_root: Path) -> list[str]:
     assignments = [
@@ -399,6 +427,7 @@ def _make_assignments(compiler: str, settings: dict[str, str], build_root: Path,
         f"BUILD_DIR={_make_build_path(build_root / 'compiler_compare')}",
         f"LOG_DIR={_make_build_path(log_root)}",
         f"SDL3_DIR={settings.get('SDL3_DIR', '')}",
+        *_row_assignments(settings),
         *_pinned_assignments("runtime"),
         f"CFLAGS={_make_owned_flags(settings['CFLAGS'], remove_perf=True)}",
         f"GE_CFLAGS={settings.get('GE_CFLAGS', '')}",
@@ -423,23 +452,30 @@ GATE_CHAIN: tuple[tuple[str, str], ...] = (
     ("fp-convert-selftest", "fp-convert-selftest"),
     ("cpu-lle-selftest", "cpu-lle-selftest"),
     ("stale-code-selftest", "stale-code-selftest"),
+    ("dispatch-selftest", "dispatch-selftest"),
+    # Every scalar form, and then whole calls, against the reference interpreter in src/ref.
+    ("form-sweep-selftest", "form-sweep-selftest"),
+    ("verify-selftest", "verify-selftest"),
 )
 GATE_ORDER = tuple(name for name, _ in GATE_CHAIN)
 
 
 def _gate_command(make: str, compiler: str, settings: dict[str, str], target: str,
-                  build_root: Path) -> list[str]:
+                  build_root: Path, *, jobs: int = 1) -> list[str]:
     assignments = _make_assignments(compiler, settings, build_root, log_root=build_root / "logs")
-    return [make, "--no-print-directory", "--silent", "-j1", *assignments, target]
+    return [make, "--no-print-directory", "--silent", f"-j{jobs}", *assignments, target]
 
 
 def _run_veto(make: str, compiler: str, settings: dict[str, str], build_root: Path, *,
-              env: dict[str, str]) -> tuple[list[dict[str, Any]], str | None]:
+              env: dict[str, str], jobs: int = 1) -> tuple[list[dict[str, Any]], str | None]:
     gates: list[dict[str, Any]] = []
     for name, target in GATE_CHAIN:
-        command = _gate_command(make, compiler, settings, target, build_root / "veto")
+        command = _gate_command(make, compiler, settings, target, build_root / "veto", jobs=jobs)
         outcome = _run(command, env=env)
         passed = outcome.returncode == 0
+        # A row runs for an hour or more: say which gate it is at. No time, so none leaks past a veto.
+        print(f"{Path(compiler).name}/{settings['LINKER_SELECTION']} {name}: "
+              f"{GATE_PASS if passed else GATE_FAIL}", file=sys.stderr, flush=True)
         gates.append({
             "name": name,
             "target": target,
@@ -510,6 +546,12 @@ _GUEST_VFS_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _HOST_KEYED_PTR_RE = re.compile(r"\b(host_?(?:addr|ptr)=)(?:0x)?[0-9a-fA-F]+\b", re.IGNORECASE)
+# The runtime prints "0x%p", and glibc's %p brings a second 0x.
+_SR_HOST_RE = re.compile(r"SR_HOST=(?:0x)+[0-9a-fA-F]+")
+# build_profile.py's digests cover the compiler, its flags and the build folder, not the guest.
+_BUILD_PROFILE_RE = re.compile(r"^((?:codegen|generated|runtime) profile: )[0-9a-f]+$", re.MULTILINE)
+# How many frames the host presented in each of two paced runs; set_framebuf is the guest's count.
+_HOST_PRESENT_RE = re.compile(r"\bhost_present=\d+(?:,\d+)*")
 _CALL_ADDR_RE = re.compile(r"((?:-> calling|<- returned from) fn )(?:0x)?[0-9a-fA-F]{8,16}")
 _WIDE_HEX_PTR_RE = re.compile(r"(?<![A-Za-z0-9_])0x[0-9a-fA-F]{9,16}\b")
 _WIN_BARE_PTR_RE = re.compile(r"(?<![A-Za-z0-9_])0000(?=[0-9a-fA-F]{12}\b)(?!0{11})[0-9a-fA-F]{12}\b")
@@ -599,7 +641,7 @@ def _redact_host_details(text: str, *, preserve_guest_wide_fields: bool = False)
     result = _WIN_DRIVE_PATH_RE.sub("<HOST_PATH>", result)
     result = _POSIX_NAMED_ROOT_RE.sub("<HOST_PATH>", result)
     result = _POSIX_MULTI_SEGMENT_RE.sub("<HOST_PATH>", result)
-    result = re.sub(r"SR_HOST=0x[0-9a-fA-F]+", "SR_HOST=<HOST_ADDR>", result)
+    result = _SR_HOST_RE.sub("SR_HOST=<HOST_ADDR>", result)
     result = _HOST_KEYED_PTR_RE.sub(r"\1<HOST_ADDR>", result)
     result = _CALL_ADDR_RE.sub(r"\1<HOST_ADDR>", result)
     def redact_wide(match: re.Match[str]) -> str:
@@ -647,10 +689,15 @@ def _normalise_semantic_output(text: str, build_root: Path) -> str:
             result = result.replace(variant, "<BUILD_ROOT>")
     for variant in _path_variants(ROOT):
         result = result.replace(variant, "<REPO_ROOT>")
-    result = re.sub(r"SR_HOST=0x[0-9a-fA-F]+", "SR_HOST=<HOST_ADDR>", result)
+    result = _SR_HOST_RE.sub("SR_HOST=<HOST_ADDR>", result)
     result = _CALL_ADDR_RE.sub(r"\1<HOST_ADDR>", result)
     result = _TIMING_FIELD_RE.sub(r"\1=<HOST_TIME>", result)
-    return result.replace("\r\n", "\n").replace("\r", "\n")
+    result = _HOST_PRESENT_RE.sub("host_present=<HOST_TIME>", result)
+    result = result.replace("\r\n", "\n").replace("\r", "\n")
+    result = _BUILD_PROFILE_RE.sub(r"\1<BUILD_PROFILE>", result)
+    # The Makefile's compiler probe quotes $(CC), which the wrapper's command line does not survive;
+    # the shell's complaint names the compiler and says nothing about the guest.
+    return "".join(line for line in result.splitlines(keepends=True) if "--_compiler-wrapper" not in line)
 
 
 def _digest_normalised_outputs(records: list[dict[str, str]]) -> str:
@@ -969,6 +1016,18 @@ def _byte_total(root: Path, suffix: str) -> int:
     return sum(path.stat().st_size for path in root.rglob(f"*{suffix}") if path.is_file())
 
 
+def _executables(root: Path, links: list[dict[str, Any]]) -> set[Path]:
+    """The trial's programs: every .exe, and what its links wrote, which has no suffix on Linux."""
+    found = {path.resolve() for path in root.rglob("*.exe") if path.is_file()}
+    for event in links:
+        arguments = event.get("argv", [])
+        if "-o" in arguments[:-1]:
+            output = (ROOT / arguments[arguments.index("-o") + 1]).resolve()
+            if output.is_file() and output.is_relative_to(root.resolve()):
+                found.add(output)
+    return found
+
+
 def _trial_summary(events: list[dict[str, Any]], trial_root: Path,
                    semantic_outputs: list[tuple[str, str]], linker: str = "default") -> dict[str, Any]:
     generated = [event for event in events
@@ -1003,7 +1062,7 @@ def _trial_summary(events: list[dict[str, Any]], trial_root: Path,
         for event in links
     })
     object_bytes = _byte_total(trial_root, ".o")
-    executable_bytes = _byte_total(trial_root, ".exe")
+    executable_bytes = sum(path.stat().st_size for path in _executables(trial_root, links))
     if executable_bytes <= 0:
         raise CompareError(f"measurement targets produced no executable in {trial_root}")
     persisted_outputs = _persist_semantic_outputs(trial_root, semantic_outputs)
@@ -1068,6 +1127,7 @@ def _measurement_trials(compiler_path: str, make: str, python: str, settings: di
         measured_env = env.copy()
         measured_env["NK_COMPILER_COMPARE_EVENTS"] = str(events_path)
         measured_env["NK_COMPILER_COMPARE_BUILD_ROOT"] = str(trial_root.resolve())
+        measured_env["NK_COMPILER_COMPARE_LINKER"] = settings.get("LINKER_SELECTION", "default")
         compiler = _wrapper_cc(python, compiler_path)
         outputs: list[tuple[str, str]] = []
         commands: list[list[str]] = []
@@ -1090,6 +1150,40 @@ def _measurement_trials(compiler_path: str, make: str, python: str, settings: di
         record["commands"] = commands
         trials.append(record)
     return trials
+
+
+def _child_cpu_seconds() -> float | None:
+    """CPU time of the finished child processes, or None where Python cannot read it (Windows)."""
+    if sys.platform == "win32":
+        return None
+    times = os.times()
+    return times.children_user + times.children_system
+
+
+def _generated_runtime(veto_root: Path, repeats: int, *, env: dict[str, str]) -> dict[str, Any]:
+    """Time generated code itself, in the executable the verify gate has just checked."""
+    build = veto_root / "verify"
+    try:
+        cases = json.loads((build / "fixture" / "cases.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CompareError(f"the verify gate left no readable cases: {exc}") from exc
+    seconds: dict[str, list[int | float]] = {name: [] for name in RUNTIME_CALLS}
+    # One pass over every call per repeat, so a change in host load does not fall on one call.
+    for _repeat in range(repeats):
+        for name, call in RUNTIME_CALLS.items():
+            spec = ":".join((f"{cases['functions'][name]:x}", *call))
+            before = _child_cpu_seconds()
+            outcome = _run([str(build / "verify_harness.exe"), "--call", spec,
+                            str(build / "verify_image.bin"), f"{cases['base']:x}"], env=env)
+            if outcome.returncode != 0:
+                raise CompareError(f"generated-code timing of {name} failed: "
+                                   f"{_diagnostic_excerpt(outcome.output)}")
+            after = _child_cpu_seconds()
+            seconds[name].append(outcome.duration_s if before is None or after is None else after - before)
+    return {
+        "clock": "wall" if _child_cpu_seconds() is None else "cpu",
+        "seconds": {name: _min_median(values) for name, values in seconds.items()},
+    }
 
 
 def _min_median(values: list[int | float]) -> dict[str, int | float]:
@@ -1147,9 +1241,7 @@ def _workload_measurements(compiler_path: str, make: str, python: str, settings:
     """Run the existing public #282 runtime matrix after the semantic veto.
 
     Every compiler/linker pair gets a disjoint make-relative BUILD_DIR prefix
-    and a row-specific BUILD_ROOT for workloads that honor it. The platform
-    ladder uses fixed trees under build/platform-ladder; its workloads run
-    sequentially. The runner inherits this pair's compiler and frozen flags so
+    and BUILD_ROOT, so no row reuses another's binaries. The runner inherits this pair's compiler and frozen flags so
     runtime results do not silently fall back to the host default compiler or linker.
     """
     perf_dir.mkdir(parents=True, exist_ok=True)
@@ -1164,6 +1256,7 @@ def _workload_measurements(compiler_path: str, make: str, python: str, settings:
     make_assignments = [
         f"CC={_make_path(compiler_path)}",
         f"SDL3_DIR={settings.get('SDL3_DIR', '')}",
+        *_row_assignments(settings),
         *_pinned_assignments("runtime"),
         f"CFLAGS={_make_owned_flags(settings['CFLAGS'], remove_perf=True)}",
         f"GE_CFLAGS={settings.get('GE_CFLAGS', '')}",
@@ -1229,16 +1322,18 @@ def _workload_measurements(compiler_path: str, make: str, python: str, settings:
 
 def _measure_pair(name: str, compiler_name: str, compiler_path: str, linker: str,
                   linker_path: str, linker_version: str, make: str, python: str,
-                  build_root: Path, repeats: int, *, env: dict[str, str]) -> dict[str, Any]:
+                  build_root: Path, repeats: int, *, env: dict[str, str],
+                  optimization: str = "direct", veto_jobs: int = 1) -> dict[str, Any]:
     diff_path = build_root / "measurements" / "semantic_diff.txt"
     diff_path.unlink(missing_ok=True)
-    settings = _build_settings(make, compiler_path, linker, build_root, env=env)
+    settings = _build_settings(make, compiler_path, linker, build_root, env=env,
+                               optimization=optimization)
     _check_ucrt_paths(compiler_path, linker_path, settings)
     compiler_version = _full_version([compiler_path, "--version"], env=env)
     compiler_target = _full_version([compiler_path, "-dumpmachine"], env=env)
     if compiler_version is None:
         raise CompareError(f"compiler did not report a version: {compiler_path}")
-    gates, failed_gate = _run_veto(make, compiler_path, settings, build_root, env=env)
+    gates, failed_gate = _run_veto(make, compiler_path, settings, build_root, env=env, jobs=veto_jobs)
     record: dict[str, Any] = {
         "name": name,
         "compiler": compiler_name,
@@ -1273,6 +1368,7 @@ def _measure_pair(name: str, compiler_name: str, compiler_path: str, linker: str
             )
         else:
             diff_path.unlink(missing_ok=True)
+        generated_runtime = _generated_runtime(build_root / "veto", repeats, env=env)
         workloads = _workload_measurements(
             compiler_path, make, python, settings,
             build_root / "perf", build_root / "perf-build", env=env,
@@ -1283,6 +1379,7 @@ def _measure_pair(name: str, compiler_name: str, compiler_path: str, linker: str
         return record
     record["measurements"] = {
         "repeats": repeats, "trials": trials, "summary": summary,
+        "generated_runtime": generated_runtime,
         "workloads_status": workloads["status"],
         "workloads_detail": workloads["detail"],
         "workloads": workloads["workloads"],
@@ -1431,8 +1528,12 @@ def _format_markdown_line(line: str, *, absent: bool = False) -> str:
 
 def render_markdown(report: dict[str, Any]) -> str:
     validate_report(report)
+    optimization = report.get("optimization", "direct")
+    runtime_opt, recomp_opt = OPTIMIZATION_LEVELS[optimization]
     lines = [
         "# Compiler comparison summary",
+        "",
+        f"Optimization: {optimization} (runtime {runtime_opt}, generated code {recomp_opt}).",
         "",
         f"Schema: {SCHEMA}. Measurements require {MIN_REPEATS} or more repeats and follow the source-owned veto.",
         "",
@@ -1469,6 +1570,19 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {_format_range(summary['executable_bytes'])} "
             f"| {semantic} |"
         )
+    timed = [entry for entry in report["toolchains"]
+             if (entry.get("measurements") or {}).get("generated_runtime")]
+    if timed:
+        lines.extend([
+            "",
+            "| Generated code, min/median/max (s) | Clock | " + " | ".join(RUNTIME_CALLS) + " |",
+            "| --- | --- |" + " ---: |" * len(RUNTIME_CALLS),
+        ])
+        for entry in timed:
+            runtime = entry["measurements"]["generated_runtime"]
+            cells = (runtime["seconds"][name] for name in RUNTIME_CALLS)
+            lines.append(f"| {entry['name']} | {runtime['clock']} | " + " | ".join(
+                f"{cell['min']:.2f}/{cell['median']:.2f}/{cell['max']:.2f}" for cell in cells) + " |")
     comparison = report.get("semantic_hash_comparison", {})
     lines.extend([
         "",
@@ -1519,7 +1633,8 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 
 def compare(compilers: list[str], linkers: list[str], *, make: str, python: str,
-            output: Path, repeats: int = MIN_REPEATS) -> dict[str, Any]:
+            output: Path, repeats: int = MIN_REPEATS,
+            optimization: str = "direct", veto_jobs: int = 1) -> dict[str, Any]:
     if repeats < MIN_REPEATS:
         raise CompareError(f"--repeats must be at least {MIN_REPEATS}")
     make_path = shutil.which(make)
@@ -1548,7 +1663,8 @@ def compare(compilers: list[str], linkers: list[str], *, make: str, python: str,
             try:
                 record = _measure_pair(
                     name, compiler_name, compiler_path, linker, linker_path, linker_version,
-                    make_path, python, build_root, repeats, env=env,
+                    make_path, python, build_root, repeats, env=env, optimization=optimization,
+                    veto_jobs=veto_jobs,
                 )
             except CompareError as exc:
                 raise CompareError(f"{name}: {exc}") from exc
@@ -1558,6 +1674,8 @@ def compare(compilers: list[str], linkers: list[str], *, make: str, python: str,
         "issue": ISSUE,
         "public_source_owned": True,
         "repeats_requested": repeats,
+        "optimization": optimization,
+        "veto_jobs": veto_jobs,
         "host_tools": {
             "make_path": make_path,
             "make_version": _full_version([make_path, "--version"], env=os.environ.copy()),
@@ -1568,7 +1686,8 @@ def compare(compilers: list[str], linkers: list[str], *, make: str, python: str,
             "compile_wall_time": "sum of serial compiler-driver wall times for generated C sources under each isolated trial root",
             "peak_memory": f"sampled aggregate process-tree working set; {int(SAMPLE_INTERVAL_SECONDS * 1000)} ms interval",
             "link_wall_time": "sum of serial compiler-driver wall times for link invocations under each isolated trial root",
-            "runtime_workloads": "existing #282 run_perf_benchmarks matrix after the complete veto, with a row-specific BUILD_ROOT where honored, sequential fixed-tree platform-ladder workloads, and the row's compiler/linker flags",
+            "generated_runtime": "process time of calls into the verify gate's module: CPU time, or wall time on Windows",
+            "runtime_workloads": "existing #282 run_perf_benchmarks matrix after the complete veto, with a row-specific BUILD_ROOT and the row's compiler/linker flags",
             "semantic_hash": "SHA-256 of combined stdout/stderr from repeated fixture targets after normalizing build roots, host addresses and host timing fields",
             "inputs": "clears ambient game, title, codegen, SR and NK overrides; uses only pinned source-owned fixtures and toolchain paths",
         },
@@ -1629,9 +1748,47 @@ def _process_apis() -> tuple[Any, Any]:
     return _PROCESS_APIS
 
 
+def _descendants(root_pid: int, parents: dict[int, int]) -> set[int]:
+    """root_pid and every process below it, from a pid-to-parent map."""
+    children: dict[int, list[int]] = {}
+    for pid, parent in parents.items():
+        children.setdefault(parent, []).append(pid)
+    descendants = {root_pid}
+    pending = deque((root_pid,))
+    while pending:
+        for child in children.get(pending.popleft(), ()):
+            if child not in descendants:
+                descendants.add(child)
+                pending.append(child)
+    return descendants
+
+
+def _procfs_process_tree_working_set(root_pid: int, proc: Path = Path("/proc")) -> int:
+    """The resident set of root_pid and its descendants, from Linux's /proc/<pid>/stat."""
+    parents: dict[int, int] = {}
+    resident: dict[int, int] = {}
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue  # the process ended after the directory was listed
+        # The command name is in parentheses and may hold spaces and parentheses itself.
+        fields = stat.rpartition(")")[2].split()
+        parents[int(entry.name)] = int(fields[1])
+        resident[int(entry.name)] = int(fields[21])
+    total = sum(resident.get(pid, 0) for pid in _descendants(root_pid, parents))
+    if total <= 0:
+        raise OSError("no readable resident-set data for the compiler process tree")
+    return total * os.sysconf("SC_PAGE_SIZE")
+
+
 def _process_tree_working_set(root_pid: int) -> int:
+    if sys.platform.startswith("linux"):
+        return _procfs_process_tree_working_set(root_pid)
     if sys.platform != "win32":
-        raise OSError("process-tree working-set sampling is currently implemented for Windows")
+        raise OSError("process-tree working-set sampling is implemented for Windows and Linux")
     kernel, psapi = _process_apis()
     snapshot = kernel.CreateToolhelp32Snapshot(2, 0)
     if snapshot == wintypes.HANDLE(-1).value:
@@ -1646,19 +1803,8 @@ def _process_tree_working_set(root_pid: int) -> int:
             ok = kernel.Process32NextW(snapshot, ctypes.byref(entry))
     finally:
         kernel.CloseHandle(snapshot)
-    children: dict[int, list[int]] = {}
-    for pid, parent in parents.items():
-        children.setdefault(parent, []).append(pid)
-    descendants = {root_pid}
-    pending = deque((root_pid,))
-    while pending:
-        parent = pending.popleft()
-        for child in children.get(parent, ()):
-            if child not in descendants:
-                descendants.add(child)
-                pending.append(child)
     total = 0
-    for pid in descendants:
+    for pid in _descendants(root_pid, parents):
         process = kernel.OpenProcess(0x0410, False, pid)
         if not process:
             continue
@@ -1700,8 +1846,8 @@ def _append_event(path: Path, event: dict[str, Any]) -> None:
 def _classify_compiler_args(arguments: list[str], build_root: Path) -> tuple[str, bool]:
     if "-c" in arguments:
         category = "compile"
-    elif "-o" in arguments and any(Path(arg).suffix.lower() in (".o", ".a", ".c", ".obj", ".exe")
-                                   for arg in arguments):
+    elif "-o" in arguments and not {"-E", "-S", "-fsyntax-only"} & set(arguments):
+        # A Linux program has no suffix, and its objects may come in a response file.
         category = "link"
     else:
         return "other", False
@@ -1735,9 +1881,19 @@ def _compiler_wrapper(argv: list[str]) -> int:
     if not parsed._compiler_wrapper:
         raise CompareError("compiler wrapper was invoked without its internal mode flag")
     compiler_path = parsed.compiler
+    build_root = Path(os.environ.get("NK_COMPILER_COMPARE_BUILD_ROOT", ROOT / "build")).resolve()
+    category, generated = _classify_compiler_args(command_args, build_root)
+    if (category == "link" and os.environ.get("NK_COMPILER_COMPARE_LINKER") == "lld"
+            and "-fuse-ld=lld" not in command_args):
+        # A fixture's helper program is linked without LDFLAGS; the row's linker is every link's.
+        command_args = [*command_args, "-fuse-ld=lld"]
     command = [compiler_path, *command_args]
+    event_path = os.environ.get("NK_COMPILER_COMPARE_EVENTS")
+    # Warnings are the compiler's words, not the guest's: in the fixture output they would make every
+    # two compilers' semantic hashes differ. They go beside the event log, and stay visible on failure.
+    diagnostics = tempfile.TemporaryFile() if event_path and category != "other" else None
     started = time.perf_counter()
-    process = subprocess.Popen(command)
+    process = subprocess.Popen(command, stderr=diagnostics)
     samples: list[int] = []
     stop = threading.Event()
     sampler = threading.Thread(target=_sample_process_tree, args=(process.pid, stop, samples), daemon=True)
@@ -1747,9 +1903,16 @@ def _compiler_wrapper(argv: list[str]) -> int:
     stop.set()
     sampler.join()
     duration = finished - started
-    build_root = Path(os.environ.get("NK_COMPILER_COMPARE_BUILD_ROOT", ROOT / "build")).resolve()
-    category, generated = _classify_compiler_args(command_args, build_root)
-    event_path = os.environ.get("NK_COMPILER_COMPARE_EVENTS")
+    if diagnostics is not None:
+        with diagnostics:
+            diagnostics.seek(0)
+            text = diagnostics.read()
+        if returncode != 0:
+            sys.stderr.buffer.write(text)
+            sys.stderr.flush()
+        elif text:
+            with Path(str(event_path)).with_name("compiler_diagnostics.txt").open("ab") as log:
+                log.write(text)
     if event_path:
         event = {
             "compiler": compiler_path,
@@ -1778,6 +1941,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--repeats", type=int, default=MIN_REPEATS,
                         help=f"measurement repetitions; minimum {MIN_REPEATS}")
+    parser.add_argument("--optimization", choices=sorted(OPTIMIZATION_LEVELS), default="direct",
+                        help="direct: Make's own -O0 levels; package: the levels a package build uses")
+    parser.add_argument("--veto-jobs", type=int, default=1,
+                        help="Make jobs for the veto gates; measured builds always run one job")
     parser.add_argument("--output", type=Path, default=ROOT / "build" / "compiler-compare")
     args = parser.parse_args(args_list)
     compilers = [item.strip() for item in args.compilers.split(",") if item.strip()]
@@ -1788,11 +1955,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--linkers must name at least one linker")
     if args.repeats < MIN_REPEATS:
         parser.error(f"--repeats must be at least {MIN_REPEATS}")
+    if args.veto_jobs < 1:
+        parser.error("--veto-jobs must be positive")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     try:
         report = compare(compilers, linkers, make=args.make, python=args.python,
-                         output=output, repeats=args.repeats)
+                         output=output, repeats=args.repeats, optimization=args.optimization,
+                         veto_jobs=args.veto_jobs)
     except CompareError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

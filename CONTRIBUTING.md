@@ -45,7 +45,8 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    stages nothing, because an edit changes no claim. Never hand-edit the three provenance controls:
    `PUBLIC_EXPORT.json`, `assets/public_provenance_ledger.json` and `assets/public_source_profile.json`. A new test file the [test-file class rule](#new-test-files) covers,
    or a deleted one the ledger lists under that rule, needs nothing more: the tool publishes it (or drops it) and
-   stages the profile and the ledger. Adding or removing any other file is a new public path: the tool refuses it,
+   stages the profile and the ledger. So does a new page the [documentation class rule](#new-documentation-pages)
+   covers. Adding or removing any other file is a new public path: the tool refuses it,
    so say so in the pull request and a maintainer admits it. The table below lists each refusal.
 7. **Disclose AI help.** End each commit an AI tool helped produce with one `Assisted-by:` line per tool
    ([how](docs/AI_USAGE.md#disclosing-ai-help-in-commits)), and say so in the pull request. If you work
@@ -86,7 +87,7 @@ note), credited in `CREDITS.md`, and admitted.
 Run `make contrib-refresh`, or leave this to a maintainer. Never edit the three provenance controls by hand. Two of
 them, `PUBLIC_EXPORT.json` and `assets/public_provenance_ledger.json`, are generated from a private trusted ledger
 that contributors don't have; the third, `assets/public_source_profile.json`, changes only through an admission or the
-[test-file class rule](#new-test-files). For each published file, the
+[test-file](#new-test-files) and [documentation](#new-documentation-pages) class rules. For each published file, the
 ledger records where it came from and the evidence for that (its classification and evidence). It
 carries no content hash: the maintainer's **Trusted provenance attestation** regenerates every file's
 SHA-256 from the private authority at landing and compares the committed claims with it, so editing an
@@ -102,13 +103,14 @@ make contrib-refresh          # Linux
 mingw32-make contrib-refresh  # Windows (MSYS2 UCRT64 on PATH)
 ```
 
-`contrib-refresh` runs `tools/contrib_refresh.py` with `CONTRIB_BASE` as its base ref, which defaults to
-`origin/main`. The base must be an ancestor of HEAD. The script's own default, when run without
-`--base`, is the merge base of HEAD and `origin/main`. On a successful refresh it reports retained claims,
-regenerates the ledger and export, and stages the three controls. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
+`contrib-refresh` measures file changes from the common ancestor of HEAD and `origin/main`. Set
+`CONTRIB_BASE` to use another tip. A branch behind main needs no merge first. The tool stages the
+three controls on success. Add `CONTRIB_REFRESH_CHECK=--check` to preview changes.
 
-The refresh uses the repository's public controls. **Trusted provenance attestation** uses private
-authority records to verify the public provenance controls for the exact candidate.
+For an existing path, the refresh keeps a class or evidence change on your branch and picks up a
+change made only on main. If both sides changed the same claim differently, `CLAIM_CONFLICT` names
+the path. Ask the maintainer to regenerate the claim. Only **Trusted provenance attestation** checks
+the candidate against the maintainer's private records.
 
 ### New test files
 
@@ -157,15 +159,42 @@ rule is part of the trusted attestation, which runs the default branch's copy of
 change the rule it is judged by. It is a screen, not a proof, and review still applies
 ([what it cannot see](docs/PUBLICATION_READINESS.md#the-test-file-class-rule)).
 
+### New documentation pages
+
+A new documentation page needs no maintainer step when the trusted **documentation class rule** covers it. It
+covers a page that is all of these:
+
+- `docs/<name>.md`, or `docs/decisions/<name>.md` or `docs/research/<name>.md` (letters and digits, words joined by
+  single `_` or `-`), not named `PROVENANCE`, `CREDITS`, `NOTICE`, `LICENSE`, `COPYING` or `AUTHORS`, with no font,
+  binary-format, PGF/PGD, key, secret, token or oracle word in the name, and no other path that differs from it only
+  in letter case;
+- listed in the status table of [`docs/README.md`](docs/README.md), as `python tools/lint_docs.py` asks of every
+  page;
+- UTF-8 text, at most 1 MiB, with no CR, NUL or other control character besides tab and newline, no byte-order
+  mark, bidi override, zero-width, no-break or other invisible character;
+- carrying no licence or copyright notice, licence text or licence name, no `author:` line, and no wording that
+  says the text came from elsewhere ("ported from", "adapted from", "quoted from", "based on", a project name such
+  as PPSSPP after "from", and the like); pages carry no header;
+- holding no quoted block (a `>` block that does not open with a bold label such as `> **Status:**` or a GitHub
+  alert such as `> [!NOTE]`), no inlined data (a `data:` URI), no script, style, frame or form element, and no
+  encoded data (the test-file rule's limits).
+
+For such a page, stage it and run `make contrib-refresh`: it adds the path to `assets/public_source_profile.json`,
+writes its ledger entry (class `reviewed_documentation`) and stages both. You do not need an admission or a policy
+delta. The page still has to pass `python tools/lint_docs.py` and the publication audit, like any page. The rule covers new pages only: deleting or renaming a page is a removed
+public path, which a maintainer admits. A page the rule refuses (one that discusses licences or where code came
+from, for example) keeps the per-path route, and `contrib-refresh` names the reason. The
+[full rule](docs/PUBLICATION_READINESS.md#the-documentation-class-rule) lists each condition exactly.
+
 **If the tool refuses, say so in the pull request.** It exits non-zero, prints a code, and writes
 nothing. A maintainer then admits, withdraws or resolves the path; you never need to work around the
 refusal.
 
 | Refusal | What it means | What to put in the pull request |
 | --- | --- | --- |
-| `NEW_PUBLIC_PATH` | Your change adds a path with no public entry that the [test-file class rule](#new-test-files) does not cover; the message says why. | Where the file came from: written by you, or derived from which project, at which revision, and under which license. |
+| `NEW_PUBLIC_PATH` | Your change adds a path with no public entry that neither the [test-file class rule](#new-test-files) nor the [documentation class rule](#new-documentation-pages) covers; the message says why. | Where the file came from: written by you, or derived from which project, at which revision, and under which license. |
 | `REMOVED_PUBLIC_PATH` | Your change deletes a path that has a public entry other than a test the ledger lists under the rule (one with no record of its own). | That the path is gone and why; a maintainer withdraws the record. |
-| `POLICY_CHANGED` | The source policy profile itself changed (`assets/public_source_profile.json`) beyond the tests the rule covers. | That you changed the profile and why; profile edits are a maintainer decision. |
+| `POLICY_CHANGED` | The source policy profile itself changed (`assets/public_source_profile.json`) beyond the tests and pages the rules cover. | That you changed the profile and why; profile edits are a maintainer decision. |
 | `UNRESOLVED_ENTRY` | A changed path's public entry still carries no resolved claim. | Which path it is; a maintainer resolves the record. |
 | `CHANGED_PATH_NOT_PUBLIC` | A changed path has no committed public entry in either direction. | Which path it is and where its content came from. |
 
@@ -206,7 +235,7 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Check | What it verifies | If it fails |
 | --- | --- | --- |
 | Classify change | Which areas your change touches, so only relevant jobs run | Rarely fails; ask a maintainer |
-| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; the tracked-tree reference ratchet (`tools/tree_lint.py --check`), the core runtime purity gate (`tools/purity_gate.py`), a Betterleaks scan of the commits the pull request adds, and the Betterleaks canaries; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the ratchet or purity step, `python tools/tree_lint.py --check` or `python tools/purity_gate.py`; for the Markdown step, `npx --yes markdownlint-cli2@0.25.0 <file>` |
+| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; the tracked-tree reference ratchet (`tools/tree_lint.py --check`), the core runtime purity gate (`tools/purity_gate.py`), a Betterleaks scan of the commits the pull request adds, and the Betterleaks canaries; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the ratchet or purity step, `python tools/tree_lint.py --check` or `python tools/purity_gate.py`; for the Markdown step, `make contrib-check`, or the [documentation check](#the-full-gates) with `--no-globs <file>` |
 | Python tooling gates (0–5) | The `tools/` unit tests, split into six shards (five for a recipe-only `Makefile` edit) | Run the failing test module with `python -m unittest tools.<module>` |
 | Native and translation gates | Strict C builds (`-std=c99`/`c11 -Werror`) and runtime selftests on Linux | Compile the changed C file with the flags shown in the log |
 | Linux GCC 16 canary, Linux arm64 canary | When the native gates run: the native core suite and the display smoke built with GCC 16 in a pinned Fedora container, and the native core suite, the FPU conversion and media selftests and the display smoke on an arm64 runner. Neither is required, so a red canary does not block a merge | Read the failing step; [GCC 16 canary](docs/CI.md#gcc-16-canary) and [Linux arm64 canary](docs/CI.md#linux-arm64-canary) say what each runs |
@@ -356,9 +385,9 @@ line. It finishes in minutes, and a documentation
 change usually takes seconds. It is a *subset*: `make check` and `make readiness` remain the
 authoritative gates, and CI still runs the hosted matrix.
 
-For Markdown, `contrib-check` runs the version of `markdownlint-cli2` pinned in the hosted workflow.
-It uses `npx` offline and installs nothing. If npm reports `ENOTCACHED`, run the
-[documentation check](#the-full-gates) once with network access to cache that version, then retry.
+For Markdown, `contrib-check` runs the version of `markdownlint-cli2` that hosted CI runs. It installs
+nothing: without that version it fails and names the `npm ci` line of the
+[documentation check](#the-full-gates). Run that line once with network access, then retry.
 
 Each Python test module runs in a `unittest` process of its own, in parallel lanes (two by default;
 see below). Its time limit is six times its measured seconds in `tools/ci_test_weights.json`, never
@@ -382,6 +411,12 @@ lane). The modules that change tracked files (that file's `separate` groups) the
 one at a time. Parallel lanes share your checkout and memory: set `CONTRIB_TEST_JOBS=1` to run the
 modules one after another, or a larger number when nothing else is running.
 
+A changed tool that has no test module of its own name (`tools/codegen.py`) runs the test modules
+that import it or run it, up to `TOOL_READER_SECONDS` measured seconds in all, those named after the
+tool first and then the quickest. The summary names the ones left out. Any changed file that no test module
+was chosen for and no other gate checks, such as a file under `mk/`, a PowerShell script or a workflow, is
+`NOT_RUN` with its name. `OK` covers neither; hosted CI may check them.
+
 Narrowing is opt-in, module by module. Each entry in `NARROWABLE_MODULES` in
 `tools/contrib_check.py` records a review of the module's test classes. When a module on
 that list is selected only because it names a changed file under `src/` or `tests/native/`, a
@@ -393,6 +428,22 @@ data file, a call into another tool) no longer match what the review recorded.
 `TestNarrowableModuleReviews` fails in the last two cases until the review is brought up to date. A
 class that starts make still runs when the change touches a file a parse of the Makefile reads
 (`MAKE_PARSE_SOURCES`).
+
+A changed file under `src/` or `tests/native/` selects the test modules whose text names it, their own or a
+`tools/` helper's they import. A few modules are not selected whole (`SOURCE_TEST_EXCLUSIONS` in
+`tools/contrib_check.py`), because their paths are samples or because they take long. Of these, each class
+that names the file still runs, unless `SAMPLE_PATH_CLASSES` lists it. A name outside a class selects nothing.
+Such a module, and one left out for its time, is printed as not run whole here.
+
+Two kinds of quick test run for a file they do not name: one that lists its folder (`TREE_READER_TESTS`), and,
+for a file that another source includes, one that names that source and starts a compiler, if it is measured
+at `INCLUDE_READER_SECONDS` or less. Any other test that opens a file without naming it is not selected.
+
+`tools.test_contrib_check.TestTreeReadersAreDeclared` keeps that list whole, and runs when a changed `tools/`
+module lists folders. It follows a `glob` or `rglob` whose folder is written out (`ROOT / "src" / "rt"`, a name for
+it, a loop over a written tuple of folders) and names every other one whose pattern fits a source file. For one it
+names, write the folder where it is listed, or enter in `TREE_READER_DECLARED_SCANS` what it lists: `()` when that
+is no source tree.
 
 A change to prose documents is narrowed the same way, by a separate list in the review
 (`document_drop`). The prose documents are `AGENTS.md`, `CONTRIBUTING.md` and `README.md` at the top
@@ -536,8 +587,14 @@ changes first) but silently skips anything you have edited and not staged.
 For documentation changes:
 
 ```powershell
-npx --yes markdownlint-cli2@0.25.0
+npm ci --prefix .github/markdownlint --ignore-scripts
+node .github/markdownlint/node_modules/markdownlint-cli2/markdownlint-cli2-bin.mjs
 ```
+
+The first line installs markdownlint and is needed once, and again when its version changes. The version is
+in `.github/markdownlint/package.json` only. The lock file beside it holds the hash of every package, and npm
+refuses one that differs. After changing the version, run
+`npm install --package-lock-only --ignore-scripts --prefix .github/markdownlint` and commit both files.
 
 The repository also provides shared pre-commit hooks:
 
@@ -568,7 +625,8 @@ a pass.
 ### What admission means for your pull request
 
 A new file is a new public path, and only the maintainer can admit one: the provenance record that covers it is
-private. The exception is a test the [test-file class rule](#new-test-files) covers, which needs no admission. In your pull request, say who wrote each new file (and with which AI tool, if any) or, for code from
+private. The exceptions are a test the [test-file class rule](#new-test-files) covers and a page the
+[documentation class rule](#new-documentation-pages) covers, which need no admission. In your pull request, say who wrote each new file (and with which AI tool, if any) or, for code from
 another project, the project, exact revision and licence. List the new files in the pull request; do not edit `PUBLIC_EXPORT.json` or the ledger to make the check pass. The maintainer admits each new
 file's origin: its class and, for imported code, the upstream project, revision and licence. Your later edits to
 a file you wrote need no new admission, as long as that claim still holds. The exception is a file imported
@@ -619,7 +677,8 @@ is no longer used.
 - **Obtaining.** Python packages come from the hash-pinned
   [`tools/requirements-lock.txt`](tools/requirements-lock.txt) (`pip install --require-hashes`); the PSP
   toolchain from the release and SHA-256 pinned in
-  [`assets/upstream/pspdev.lock.json`](assets/upstream/pspdev.lock.json); GitHub Actions by full commit SHA.
+  [`assets/upstream/pspdev.lock.json`](assets/upstream/pspdev.lock.json); the Markdown linter from the hashes in
+  [`package-lock.json`](.github/markdownlint/package-lock.json) (`npm ci`); GitHub Actions by full commit SHA.
 - **Tracking.** Dependabot, GitHub dependency review and OSV-Scanner flag outdated or vulnerable
   dependencies on every change, and `tools/generate_sbom.py` produces the software bill of materials.
 

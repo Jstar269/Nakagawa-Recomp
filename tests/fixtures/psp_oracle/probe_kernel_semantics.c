@@ -33,6 +33,18 @@
 //     partition-frag could not make: it reads the user partition's free layout first and sizes
 //     every block from it, so a higher and a smaller lower free range both hold each request.
 //     Every block is the probe's and is freed.
+//   CASE=hle-thread-time-calls (PSP-HLE-THREAD-TIME-001, 240), hle-module-calls
+//     (PSP-HLE-MODULE-CALLS-001, 241) and hle-module-calls-edge (PSP-HLE-MODULE-CALLS-002, 243):
+//     #6094's calls a tennis game makes and no PSP had answered for: thread priority, the wait for a
+//     thread's end with callbacks, the exit callback, the data cache, the libc clocks, and the module
+//     manager on a module of our own (case 242, probe_hle_nostart_helper.c). The cases 244 and 245
+//     (hle-thread-time-calls-sdk6, hle-module-calls-sdk6) are 240 and 241 after declaring SDK 6.06.
+//   CASE=hle-module-self-live (PSP-HLE-MODULE-SELF-001, 292): #5656, the helper module ends itself while
+//     a second thread of its own is alive, and what sceKernelSelfStopUnloadModule does with its arguments.
+//   CASE=hle-unload-armed (PSP-HLE-UNLOAD-ARMED-001, 246): #5333, the helper module is unloaded while an alarm, a
+//     timer or a VBLANK handler that it set is still to come, with the handler in the probe's code or in its own.
+//   CASE=hle-rtc-callback (PSP-HLE-RTC-CALLBACK-001, 247): #5334, sceRtcRegisterCallback and
+//     sceRtcUnregisterCallback: twice, for four callbacks, for another thread's, and with a notification waiting.
 //
 // These cells live apart from probe_hle_issues.c because they do what that file may not:
 // they write and remove a Memory Stick file and directory, allocate partition memory, and
@@ -59,6 +71,10 @@
 #if PSP_ORACLE_CASE == 141
 #include <psprtc.h>
 #endif
+#if PSP_ORACLE_CASE == 240 || PSP_ORACLE_CASE == 244
+#include <psprtc.h>
+#include <psputils.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -78,6 +94,23 @@ PSP_HEAP_SIZE_KB(64);
 #define KS_CASE_PARTITION_PLACE 200
 #define KS_CASE_PARTITION_FRAG 202
 #define KS_CASE_PARTITION_HIGH_FRAG 203
+#define KS_CASE_THREAD_TIME 240
+#define KS_CASE_MODULE_CALLS 241   /* its helper module is case 242 */
+#define KS_CASE_MODULE_CALLS_EDGE 243
+/* 240 and 241 again, by a program that declares SDK 6.06 first: several answers depend on it. */
+#define KS_CASE_THREAD_TIME_SDK6 244
+#define KS_CASE_MODULE_CALLS_SDK6 245
+#define KS_CASE_MODULE_SELF_LIVE 292
+#define KS_CASE_UNLOAD_ARMED 246
+#define KS_CASE_RTC_CALLBACK 247
+#define KS_THREAD_TIME (PSP_ORACLE_CASE == KS_CASE_THREAD_TIME || PSP_ORACLE_CASE == KS_CASE_THREAD_TIME_SDK6)
+#define KS_MODULE_CALLS (PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_SDK6)
+#define KS_SDK6 (PSP_ORACLE_CASE == KS_CASE_THREAD_TIME_SDK6 || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_SDK6)
+/* The cases that load the helper module of case 242. */
+#define KS_MODULE_HELPER (KS_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE || \
+                          PSP_ORACLE_CASE == KS_CASE_MODULE_SELF_LIVE || PSP_ORACLE_CASE == KS_CASE_UNLOAD_ARMED)
+/* The cases that collect a record's words one by one. */
+#define KS_WORD_BY_WORD (KS_THREAD_TIME || KS_MODULE_HELPER || PSP_ORACLE_CASE == KS_CASE_RTC_CALLBACK)
 #if PSP_ORACLE_CASE == KS_CASE_KERNEL_SEM
 #define HLE_CAMPAIGN_ID "kernel-semantics"
 #define HLE_TEST_ID "PSP-KERNEL-SEM-001"
@@ -106,10 +139,45 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "partition-high-frag"
 #define HLE_TEST_ID "PSP-KERNEL-PARTITION-003"
 #define HLE_LOG "host0:/partition_high_frag_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_THREAD_TIME
+#define HLE_CAMPAIGN_ID "hle-thread-time-calls"
+#define HLE_TEST_ID "PSP-HLE-THREAD-TIME-001"
+#define HLE_LOG "host0:/hle_thread_time_calls_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS
+#define HLE_CAMPAIGN_ID "hle-module-calls"
+#define HLE_TEST_ID "PSP-HLE-MODULE-CALLS-001"
+#define HLE_LOG "host0:/hle_module_calls_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
+#define HLE_CAMPAIGN_ID "hle-module-calls-edge"
+#define HLE_TEST_ID "PSP-HLE-MODULE-CALLS-002"
+#define HLE_LOG "host0:/hle_module_calls_edge_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_THREAD_TIME_SDK6
+#define HLE_CAMPAIGN_ID "hle-thread-time-calls-sdk6"
+#define HLE_TEST_ID "PSP-HLE-THREAD-TIME-002"
+#define HLE_LOG "host0:/hle_thread_time_calls_sdk6_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_SDK6
+#define HLE_CAMPAIGN_ID "hle-module-calls-sdk6"
+#define HLE_TEST_ID "PSP-HLE-MODULE-CALLS-003"
+#define HLE_LOG "host0:/hle_module_calls_sdk6_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_MODULE_SELF_LIVE
+#define HLE_CAMPAIGN_ID "hle-module-self-live"
+#define HLE_TEST_ID "PSP-HLE-MODULE-SELF-001"
+#define HLE_LOG "host0:/hle_module_self_live_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_UNLOAD_ARMED
+#define HLE_CAMPAIGN_ID "hle-unload-armed"
+#define HLE_TEST_ID "PSP-HLE-UNLOAD-ARMED-001"
+#define HLE_LOG "host0:/hle_unload_armed_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_RTC_CALLBACK
+#define HLE_CAMPAIGN_ID "hle-rtc-callback"
+#define HLE_TEST_ID "PSP-HLE-RTC-CALLBACK-001"
+#define HLE_LOG "host0:/hle_rtc_callback_log.txt"
 #else
 #error probe_kernel_semantics.c has no case for this PSP_ORACLE_CASE
 #endif
 #define HLE_DONE_ID HLE_CAMPAIGN_ID "-done"
+#if KS_MODULE_HELPER
+#define NK_PROBE_MODULE_CALLS
+#endif
 
 #define HLE_SENTINEL 0xA5A5A5A5u
 /* The same value as text, for the assembly wrappers (IC_V0_WRAPPER). */
@@ -2243,9 +2311,2211 @@ static void pf3_run(void)
 }
 #endif /* KS_CASE_PARTITION_HIGH_FRAG */
 
+/* ------------------------------------------------------------------------- */
+#if KS_WORD_BY_WORD
+
+/* #6094: calls a tennis game makes and no PSP has answered for. The three cases collect a record's
+   words one by one. Every record is PASS with raw words, or SKIP when the thread, callback or module
+   it needs was not made, and has a fixed number of words: a word nobody wrote is 0xa5a5a5a5. A step
+   line is written before every group of calls, every wait has a timeout and no output pointer is
+   NULL or outside the probe's own memory. */
+#define TC_OUT 40u
+
+static uint32_t s_out[TC_OUT];
+static unsigned s_n;
+
+static void put(uint32_t value)
+{
+    if (s_n < TC_OUT) {
+        s_out[s_n] = value;
+    }
+    s_n++;
+}
+
+static void emit_as(const char *case_id, const char *status, unsigned words, uint32_t result)
+{
+    const int fits = s_n <= words && words <= TC_OUT;
+    while (s_n < words) {
+        put(HLE_SENTINEL);
+    }
+    hle_record(case_id, fits ? status : "FAIL", result, s_out, words);
+    s_n = 0;
+}
+
+static void emit(const char *case_id, unsigned words, uint32_t result)
+{
+    emit_as(case_id, "PASS", words, result);
+}
+
+/* The object the cell needs was not made: result is the refusal. */
+static void skip(const char *case_id, unsigned words, uint32_t result)
+{
+    s_n = 0;
+    emit_as(case_id, "SKIP", words, result);
+}
+
+static inline uint32_t now_us(void)
+{
+    return (uint32_t)sceKernelGetSystemTimeLow();
+}
+
+#if KS_SDK6
+/* What a late game does first. The version belongs to the running program and ends with it. PSPSDK has
+   no stub for the 6.06 call, so the whole SysMemUserForUser block stands here (see the harness's). */
+__asm__(
+#ifndef NK_PROBE_MODULE_CALLS   /* there the harness's block has defined the macros */
+    ".include \"pspimport.s\"\n"
+#endif
+    "IMPORT_START \"SysMemUserForUser\", 0x40000000\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x237DBD4F, sceKernelAllocPartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xB6D61D02, sceKernelFreePartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x9D9A5BA1, sceKernelGetBlockHeadAddr\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xA291F107, sceKernelMaxFreeMemSize\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xFC114573, sceKernelGetCompiledSdkVersion\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x358CA1BB, sceKernelSetCompiledSdkVersion606\n"
+    ".text\n");
+extern int sceKernelSetCompiledSdkVersion606(int version);
+
+static void sdk6_declare(void)
+{
+    hle_step("sdk6-declare");
+    put((uint32_t)sceKernelGetCompiledSdkVersion());
+    const int rc = sceKernelSetCompiledSdkVersion606(0x06060010);
+    put((uint32_t)sceKernelGetCompiledSdkVersion());
+    emit("sdk6-declare", 2, (uint32_t)rc);
+}
+#endif /* KS_SDK6 */
+
+#endif /* #6094 */
+
+#if KS_THREAD_TIME
+
+/* #6094, hle-thread-time-calls (240): sceKernelGetThreadCurrentPriority; sceKernelWaitThreadEndCB (who
+   is woken, with what, what is left of the timeout, when callbacks run);
+   sceKernelRegisterExitCallback (uids and errors; HOME is never pressed);
+   sceKernelDcacheWritebackInvalidateAll; sceKernelGetGPI; sceKernelLibcClock, LibcTime and
+   LibcGettimeofday. The calls from an interrupt handler, with dispatch off and with interrupts off
+   come last. */
+#define TT_LONG_US 300000u
+
+/* PSPSDK's psputils.h does not declare it. */
+extern unsigned int sceKernelGetGPI(void);
+
+static SceUID thread(int (*entry)(SceSize, void *), int priority)
+{
+    return sceKernelCreateThread("tt", entry, priority, 0x2000, PSP_THREAD_ATTR_USER, NULL);
+}
+
+static void end_thread(SceUID uid)
+{
+    if (uid >= 0) {
+        sceKernelTerminateDeleteThread(uid);
+    }
+}
+
+/* ---- sceKernelGetThreadCurrentPriority ---------------------------------- */
+
+static volatile uint32_t s_seen[4];
+
+static int priority_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    s_seen[0] = (uint32_t)sceKernelGetThreadCurrentPriority();
+    s_seen[1] = (uint32_t)sceKernelChangeThreadPriority(0, 0x40);
+    s_seen[2] = (uint32_t)sceKernelGetThreadCurrentPriority();
+    return 0;
+}
+
+static uint32_t refer_priority(SceUID uid, int current)
+{
+    SceKernelThreadInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    const int rc = sceKernelReferThreadStatus(uid, &info);
+    return rc < 0 ? (uint32_t)rc : (uint32_t)(current ? info.currentPriority : info.initPriority);
+}
+
+static void priorities(void)
+{
+    const SceUID self = sceKernelGetThreadId();
+    hle_step("tt-priority-main");
+    const int first = sceKernelGetThreadCurrentPriority();
+    put(refer_priority(self, 1));
+    put(refer_priority(self, 0));
+    static const int values[] = {0x10, 0x11, 0x33, 0x6E, 0x6F, 0x0F, 0x70, 0x77};
+    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        put((uint32_t)sceKernelChangeThreadPriority(self, values[i]));
+        put((uint32_t)sceKernelGetThreadCurrentPriority());
+        put(refer_priority(self, 0));
+    }
+    put((uint32_t)sceKernelChangeThreadPriority(self, first));
+    put((uint32_t)sceKernelGetThreadCurrentPriority());
+    emit("tt-priority-main", 28, (uint32_t)first);
+
+    hle_step("tt-priority-thread");
+    s_seen[0] = s_seen[1] = s_seen[2] = HLE_SENTINEL;
+    const SceUID uid = thread(priority_thread, 0x18);
+    if (uid < 0) {
+        skip("tt-priority-thread", 6, (uint32_t)uid);
+        return;
+    }
+    SceUInt timeout = TT_LONG_US;
+    put((uint32_t)sceKernelStartThread(uid, 0, NULL));
+    put((uint32_t)sceKernelWaitThreadEnd(uid, &timeout));
+    put(s_seen[1]);
+    put(s_seen[2]);
+    put(refer_priority(uid, 1));
+    put(refer_priority(uid, 0));
+    end_thread(uid);
+    emit("tt-priority-thread", 6, s_seen[0]);
+}
+
+/* ---- sceKernelWaitThreadEndCB ------------------------------------------- */
+
+typedef struct {
+    uint32_t delay_us;     /* before it ends */
+    int status;
+    int delete_too;        /* sceKernelExitDeleteThread */
+} TtTarget;
+
+static volatile TtTarget s_target;
+
+static int target_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    const TtTarget plan = {s_target.delay_us, s_target.status, s_target.delete_too};
+    if (plan.delay_us != 0u) {
+        sceKernelDelayThread(plan.delay_us);
+    }
+    if (plan.delete_too) {
+        return sceKernelExitDeleteThread(plan.status);
+    }
+    return sceKernelExitThread(plan.status);
+}
+
+static SceUID target(uint32_t delay_us, int status, int delete_too, int priority)
+{
+    s_target.delay_us = delay_us;
+    s_target.status = status;
+    s_target.delete_too = delete_too;
+    const SceUID uid = thread(target_thread, priority);
+    if (uid >= 0) {
+        sceKernelStartThread(uid, 0, NULL);
+    }
+    return uid;
+}
+
+/* out: what is left of the timeout, and how long the call took. Returns the call's result. */
+static uint32_t wait_cb(SceUID uid, uint32_t timeout_us)
+{
+    SceUInt timeout = timeout_us;
+    const uint32_t before = now_us();
+    const int rc = sceKernelWaitThreadEndCB(uid, &timeout);
+    const uint32_t took = now_us() - before;
+    put((uint32_t)timeout);
+    put(took);
+    return (uint32_t)rc;
+}
+
+static void wait_simple(void)
+{
+    hle_step("tt-wait-never-started");
+    SceUID uid = thread(target_thread, 0x18);
+    uint32_t rc = wait_cb(uid, 20000);
+    end_thread(uid);
+    emit("tt-wait-never-started", 2, rc);
+
+    static const struct { const char *id; int status; } ended[] = {
+        {"tt-wait-ended-0x77", 0x77}, {"tt-wait-ended-minus-17", -17}, {"tt-wait-ended-0", 0},
+    };
+    for (unsigned i = 0; i < sizeof(ended) / sizeof(ended[0]); i++) {
+        hle_step(ended[i].id);
+        uid = target(0, ended[i].status, 0, 0x18);
+        sceKernelDelayThread(5000);
+        rc = wait_cb(uid, 20000);
+        put(wait_cb(uid, 20000));   /* a second time */
+        end_thread(uid);
+        emit(ended[i].id, 5, rc);
+    }
+
+    hle_step("tt-wait-gone");
+    uid = target(0, 0x77, 1, 0x18);
+    sceKernelDelayThread(5000);
+    rc = wait_cb(uid, 20000);
+    emit("tt-wait-gone", 2, rc);
+
+    hle_step("tt-wait-self");
+    rc = wait_cb(sceKernelGetThreadId(), 20000);
+    emit("tt-wait-self", 2, rc);
+    hle_step("tt-wait-uid-0");
+    rc = wait_cb(0, 20000);
+    emit("tt-wait-uid-0", 2, rc);
+    hle_step("tt-wait-uid-minus-1");
+    rc = wait_cb(-1, 20000);
+    emit("tt-wait-uid-minus-1", 2, rc);
+    hle_step("tt-wait-uid-sema");
+    const SceUID sema = sceKernelCreateSema("tt", 0, 0, 1, NULL);
+    rc = wait_cb(sema, 20000);
+    if (sema >= 0) {
+        sceKernelDeleteSema(sema);
+    }
+    emit("tt-wait-uid-sema", 2, rc);
+
+    hle_step("tt-wait-running");
+    uid = target(20000, 0x55, 0, 0x18);
+    rc = wait_cb(uid, TT_LONG_US);
+    end_thread(uid);
+    emit("tt-wait-running", 2, rc);
+    hle_step("tt-wait-running-negative");
+    uid = target(20000, -17, 0, 0x18);
+    rc = wait_cb(uid, TT_LONG_US);
+    end_thread(uid);
+    emit("tt-wait-running-negative", 2, rc);
+    hle_step("tt-wait-exit-delete");
+    uid = target(20000, 0x56, 1, 0x18);
+    rc = wait_cb(uid, TT_LONG_US);
+    emit("tt-wait-exit-delete", 2, rc);
+
+    static const struct { const char *id; uint32_t timeout; } late[] = {
+        {"tt-wait-timeout-10ms", 10000}, {"tt-wait-timeout-0", 0}, {"tt-wait-timeout-1", 1},
+        {"tt-wait-timeout-200", 200},
+    };
+    for (unsigned i = 0; i < sizeof(late) / sizeof(late[0]); i++) {
+        hle_step(late[i].id);
+        uid = target(60000, 0x57, 0, 0x18);
+        rc = wait_cb(uid, late[i].timeout);
+        end_thread(uid);
+        emit(late[i].id, 2, rc);
+    }
+}
+
+/* A second thread that waits, so that this one can disturb its wait. */
+typedef struct {
+    SceUID target;
+    int plain;             /* sceKernelWaitThreadEnd, no callbacks */
+    volatile uint32_t result, left, took, order, resumed;
+} TtWaiter;
+
+static TtWaiter s_waiters[3];
+static volatile uint32_t s_order;
+
+static int waiter_thread(SceSize args, void *argp)
+{
+    TtWaiter *w = &s_waiters[args == 4u ? *(uint32_t *)argp : 0u];
+    SceUInt timeout = TT_LONG_US;
+    const uint32_t before = now_us();
+    const int rc = w->plain ? sceKernelWaitThreadEnd(w->target, &timeout)
+                            : sceKernelWaitThreadEndCB(w->target, &timeout);
+    w->order = ++s_order;
+    w->resumed = now_us();
+    w->took = w->resumed - before;
+    w->result = (uint32_t)rc;
+    w->left = (uint32_t)timeout;
+    return 0;
+}
+
+static SceUID waiter(uint32_t index, SceUID target_uid, int plain, int priority)
+{
+    TtWaiter *w = &s_waiters[index];
+    w->target = target_uid;
+    w->plain = plain;
+    w->result = w->left = w->took = w->order = w->resumed = HLE_SENTINEL;
+    const SceUID uid = thread(waiter_thread, priority);
+    if (uid >= 0) {
+        sceKernelStartThread(uid, sizeof(index), &index);
+    }
+    return uid;
+}
+
+static void put_waiter(uint32_t index)
+{
+    put(s_waiters[index].left);
+    put(s_waiters[index].took);
+    put(s_waiters[index].order);
+}
+
+static void put_refer(SceUID uid)
+{
+    SceKernelThreadInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    put((uint32_t)sceKernelReferThreadStatus(uid, &info));
+    put((uint32_t)info.status);
+    put((uint32_t)info.waitType);
+    put((uint32_t)info.waitId);
+    put((uint32_t)info.wakeupCount);
+    put((uint32_t)info.exitStatus);
+}
+
+enum { DISTURB_WAKEUP, DISTURB_RELEASE, DISTURB_TERMINATE, DISTURB_TERMINATE_DELETE,
+       DISTURB_SUSPEND, DISTURB_DELETE };
+
+/* out: refer of the waiter while it waits (6), the target's uid, the disturbing call's result, what
+   the waiter had 10 ms later (result, left, took, order), then refer again (6). */
+static void disturbed(const char *case_id, int how)
+{
+    const unsigned words = how == DISTURB_SUSPEND ? 30u : 22u;
+    hle_step(case_id);
+    s_order = 0;
+    const SceUID uid = target(80000, 0x58, 0, 0x18);
+    const SceUID w = waiter(0, uid, 0, 0x19);
+    if (uid < 0 || w < 0) {
+        end_thread(w);
+        end_thread(uid);
+        skip(case_id, words, (uint32_t)uid);
+        return;
+    }
+    sceKernelDelayThread(10000);
+    put_refer(w);
+    put((uint32_t)uid);
+    int rc = -1;
+    switch (how) {
+    case DISTURB_WAKEUP: rc = sceKernelWakeupThread(w); break;
+    case DISTURB_RELEASE: rc = sceKernelReleaseWaitThread(w); break;
+    case DISTURB_TERMINATE: rc = sceKernelTerminateThread(uid); break;
+    case DISTURB_TERMINATE_DELETE: rc = sceKernelTerminateDeleteThread(uid); break;
+    case DISTURB_SUSPEND: rc = sceKernelSuspendThread(w); break;
+    case DISTURB_DELETE: rc = sceKernelDeleteThread(uid); break;
+    default: break;
+    }
+    put((uint32_t)rc);
+    sceKernelDelayThread(10000);
+    put(s_waiters[0].result);
+    put_waiter(0);
+    put_refer(w);
+    if (how == DISTURB_SUSPEND) {   /* its target ends while it is suspended */
+        sceKernelDelayThread(90000);
+        put(s_waiters[0].result);
+        put_refer(w);
+        put((uint32_t)sceKernelResumeThread(w));
+    }
+    SceUInt timeout = TT_LONG_US;
+    put((uint32_t)sceKernelWaitThreadEnd(w, &timeout));
+    const uint32_t result = s_waiters[0].result;
+    put_waiter(0);
+    end_thread(w);
+    if (how != DISTURB_TERMINATE_DELETE) {
+        end_thread(uid);
+    }
+    emit(case_id, words, result);
+}
+
+/* Three threads wait for one: the CB form at 0x1a, the plain form at 0x19, the CB form at 0x1b.
+   out: per waiter result, left, took, order. */
+static void several_waiters(void)
+{
+    hle_step("tt-wait-three-waiters");
+    s_order = 0;
+    const SceUID uid = target(30000, 0x59, 0, 0x18);
+    const SceUID a = waiter(0, uid, 0, 0x1A);
+    const SceUID b = waiter(1, uid, 1, 0x19);
+    const SceUID c = waiter(2, uid, 0, 0x1B);
+    sceKernelDelayThread(60000);
+    for (uint32_t i = 0; i < 3u; i++) {
+        put(s_waiters[i].result);
+        put_waiter(i);
+    }
+    put(s_waiters[0].resumed - s_waiters[1].resumed);
+    put(s_waiters[2].resumed - s_waiters[0].resumed);
+    end_thread(a);
+    end_thread(b);
+    end_thread(c);
+    end_thread(uid);
+    emit("tt-wait-three-waiters", 14, s_order);
+}
+
+/* ---- callbacks during the wait ------------------------------------------ */
+
+static volatile uint32_t s_cb_runs, s_cb_count, s_cb_arg, s_cb_common, s_cb_thread, s_cb_first, s_cb_end;
+static volatile uint32_t s_cb_takes_us;
+static volatile int s_cb_result;
+static volatile SceUID s_cb;
+
+static int callback(int arg1, int arg2, void *common)
+{
+    if (s_cb_runs == 0u) {
+        s_cb_first = now_us();
+    }
+    s_cb_runs++;
+    s_cb_count = (uint32_t)arg1;
+    s_cb_arg = (uint32_t)arg2;
+    s_cb_common = (uint32_t)(uintptr_t)common;
+    s_cb_thread = (uint32_t)sceKernelGetThreadId();
+    if (s_cb_takes_us != 0u) {
+        sceKernelDelayThread(s_cb_takes_us);
+    }
+    s_cb_end = now_us();
+    return s_cb_result;
+}
+
+static volatile uint32_t s_notify_times, s_notify_gap_us, s_notify_rc;
+
+static int notifier_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    for (uint32_t i = 0; i < s_notify_times; i++) {
+        sceKernelDelayThread(s_notify_gap_us);
+        s_notify_rc = (uint32_t)sceKernelNotifyCallback(s_cb, (int)(0x100u + i));
+    }
+    return 0;
+}
+
+typedef struct {
+    const char *id;
+    uint32_t pending;        /* notified before the wait */
+    uint32_t times, gap_us;  /* notified by another thread during it */
+    uint32_t target_us;      /* when the target ends; 0: it has ended already */
+    uint32_t timeout_us;
+    uint32_t takes_us;       /* how long the callback takes */
+    int result;              /* what it returns; not 0 deletes it */
+    int plain;               /* sceKernelWaitThreadEnd */
+    int bad_uid;
+} TtCallbackCase;
+
+/* out: left, took, runs, count, arg, common right, thread right, first run after, last run's end
+   after, then CheckCallback's result, runs after it, GetCallbackCount, ReferCallback rc,
+   notifyCount, notifyArg, the notifier's last result. */
+static void during_wait(const TtCallbackCase *c)
+{
+    hle_step(c->id);
+    s_cb = sceKernelCreateCallback("tt", callback, (void *)(uintptr_t)0x5E1F0040u);
+    if (s_cb < 0) {
+        skip(c->id, 17, (uint32_t)s_cb);
+        return;
+    }
+    s_cb_runs = 0;
+    s_cb_count = s_cb_arg = s_cb_common = s_cb_thread = HLE_SENTINEL;
+    s_cb_takes_us = c->takes_us;
+    s_cb_result = c->result;
+    s_notify_times = c->times;
+    s_notify_gap_us = c->gap_us;
+    s_notify_rc = HLE_SENTINEL;
+    const SceUID uid = target(c->target_us, 0x5A, 0, 0x18);
+    if (c->target_us == 0u) {
+        sceKernelDelayThread(5000);
+    }
+    for (uint32_t i = 0; i < c->pending; i++) {
+        sceKernelNotifyCallback(s_cb, (int)(0x200u + i));
+    }
+    const SceUID notifier = c->times != 0u ? thread(notifier_thread, 0x17) : -1;
+    if (notifier >= 0) {
+        sceKernelStartThread(notifier, 0, NULL);
+    }
+    SceUInt timeout = c->timeout_us;
+    const SceUID wait_for = c->bad_uid ? -1 : uid;
+    const uint32_t before = now_us();
+    s_cb_first = s_cb_end = before - 1u;
+    const int rc = c->plain ? sceKernelWaitThreadEnd(wait_for, &timeout)
+                            : sceKernelWaitThreadEndCB(wait_for, &timeout);
+    const uint32_t took = now_us() - before;
+    put((uint32_t)timeout);
+    put(took);
+    put(s_cb_runs);
+    put(s_cb_count);
+    put(s_cb_arg);
+    put(s_cb_common);
+    put(s_cb_thread == (uint32_t)sceKernelGetThreadId());
+    put(s_cb_first - before);
+    put(s_cb_end - before);
+    s_cb_takes_us = 0;
+    put((uint32_t)sceKernelCheckCallback());
+    put(s_cb_runs);
+    put((uint32_t)sceKernelGetCallbackCount(s_cb));
+    SceKernelCallbackInfo info;
+    memset(&info, 0xA5, sizeof(info));
+    info.size = sizeof(info);
+    put((uint32_t)sceKernelReferCallbackStatus(s_cb, &info));
+    put((uint32_t)info.notifyCount);
+    put((uint32_t)info.notifyArg);
+    end_thread(notifier);
+    put(s_notify_rc);
+    end_thread(uid);
+    put((uint32_t)sceKernelDeleteCallback(s_cb));
+    emit(c->id, 17, (uint32_t)rc);
+}
+
+static void callbacks(void)
+{
+    static const TtCallbackCase cases[] = {
+        {.id = "tt-cb-one", .times = 1, .gap_us = 10000, .target_us = 40000, .timeout_us = TT_LONG_US},
+        {.id = "tt-cb-two", .times = 2, .gap_us = 10000, .target_us = 40000, .timeout_us = TT_LONG_US},
+        {.id = "tt-cb-plain-wait", .times = 2, .gap_us = 10000, .target_us = 40000,
+         .timeout_us = TT_LONG_US, .plain = 1},
+        {.id = "tt-cb-pending", .pending = 3, .target_us = 20000, .timeout_us = TT_LONG_US},
+        {.id = "tt-cb-pending-ended", .pending = 1, .timeout_us = TT_LONG_US},
+        {.id = "tt-cb-pending-bad-uid", .pending = 1, .timeout_us = TT_LONG_US, .bad_uid = 1},
+        {.id = "tt-cb-returns-1", .times = 2, .gap_us = 10000, .target_us = 40000,
+         .timeout_us = TT_LONG_US, .result = 1},
+        {.id = "tt-cb-target-ends-inside", .times = 1, .gap_us = 10000, .target_us = 20000,
+         .timeout_us = TT_LONG_US, .takes_us = 30000},
+        {.id = "tt-cb-timeout-inside", .times = 1, .gap_us = 5000, .target_us = 90000,
+         .timeout_us = 15000, .takes_us = 30000},
+        {.id = "tt-cb-timeout-after", .times = 1, .gap_us = 5000, .target_us = 90000,
+         .timeout_us = 40000, .takes_us = 10000},
+        {.id = "tt-cb-timeout-0", .pending = 1, .target_us = 40000, .timeout_us = 0},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        during_wait(&cases[i]);
+    }
+}
+
+/* ---- sceKernelRegisterExitCallback --------------------------------------- */
+
+static volatile uint32_t s_exit_other[2];
+
+static int exit_other_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    const SceUID own = sceKernelCreateCallback("tt_other", callback, NULL);
+    s_exit_other[0] = (uint32_t)own;
+    s_exit_other[1] = (uint32_t)sceKernelRegisterExitCallback(own);
+    return 0;
+}
+
+static void exit_callback(void)
+{
+    s_cb_runs = 0;
+    s_cb_takes_us = 0;
+    s_cb_result = 0;
+    const SceUID a = sceKernelCreateCallback("tt_exit_a", callback, NULL);
+    const SceUID b = sceKernelCreateCallback("tt_exit_b", callback, NULL);
+    const SceUID gone = sceKernelCreateCallback("tt_exit_gone", callback, NULL);
+    if (a < 0 || b < 0 || gone < 0) {
+        static const char *const ids[] = {"tt-exit-uid-minus-1", "tt-exit-uid-thread",
+            "tt-exit-uid-deleted", "tt-exit-first", "tt-exit-same-again", "tt-exit-second",
+            "tt-exit-bad-after-good", "tt-exit-uid-0", "tt-exit-first-again",
+            "tt-exit-other-thread", "tt-exit-delete-registered"};
+        for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+            skip(ids[i], 4, (uint32_t)a);
+        }
+        return;
+    }
+    sceKernelDeleteCallback(gone);
+    const struct { const char *id; SceUID uid; } cells[] = {
+        {"tt-exit-uid-minus-1", -1}, {"tt-exit-uid-thread", sceKernelGetThreadId()},
+        {"tt-exit-uid-deleted", gone}, {"tt-exit-first", a}, {"tt-exit-same-again", a},
+        {"tt-exit-second", b}, {"tt-exit-bad-after-good", -1}, {"tt-exit-uid-0", 0},
+        {"tt-exit-first-again", a},
+    };
+    for (unsigned i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {
+        hle_step(cells[i].id);
+        const int rc = sceKernelRegisterExitCallback(cells[i].uid);
+        put((uint32_t)sceKernelGetCallbackCount(a));
+        put((uint32_t)sceKernelGetCallbackCount(b));
+        put((uint32_t)sceKernelCheckCallback());
+        put(s_cb_runs);
+        emit(cells[i].id, 4, (uint32_t)rc);
+    }
+
+    hle_step("tt-exit-other-thread");   /* that callback goes with its thread */
+    s_exit_other[0] = s_exit_other[1] = HLE_SENTINEL;
+    const SceUID other = thread(exit_other_thread, 0x18);
+    SceUInt timeout = TT_LONG_US;
+    put((uint32_t)sceKernelStartThread(other, 0, NULL));
+    put((uint32_t)sceKernelWaitThreadEnd(other, &timeout));
+    put(s_exit_other[0]);
+    end_thread(other);
+    put((uint32_t)sceKernelGetCallbackCount((SceUID)s_exit_other[0]));
+    emit("tt-exit-other-thread", 4, s_exit_other[1]);
+
+    hle_step("tt-exit-delete-registered");
+    put((uint32_t)sceKernelRegisterExitCallback(a));
+    const int deleted = sceKernelDeleteCallback(a);
+    put((uint32_t)sceKernelRegisterExitCallback(a));
+    put((uint32_t)sceKernelRegisterExitCallback(b));   /* a live one stays registered */
+    put(s_cb_runs);
+    emit("tt-exit-delete-registered", 4, (uint32_t)deleted);
+}
+
+/* ---- sceKernelDcacheWritebackInvalidateAll -------------------------------- */
+
+static volatile uint32_t s_line[64] __attribute__((aligned(64)));
+
+static void data_cache(void)
+{
+    /* The function is declared without a result; $v0 after it is recorded all the same. */
+    int (*volatile write_back_invalidate)(void) = (int (*)(void))(uintptr_t)&sceKernelDcacheWritebackInvalidateAll;
+    volatile uint32_t *const memory = (volatile uint32_t *)((uintptr_t)s_line | 0x40000000u);
+
+    hle_step("tt-cache-writes-back");
+    s_line[0] = 0x11111111u;
+    s_line[48] = 0x22222222u;
+    sceKernelDcacheWritebackInvalidateAll();
+    s_line[0] = 0x33333333u;
+    s_line[48] = 0x44444444u;
+    const uint32_t before[2] = {memory[0], memory[48]};
+    const int rc = write_back_invalidate();
+    const uint32_t after[2] = {memory[0], memory[48]};
+    put(before[0]);
+    put(before[1]);
+    put(after[0]);
+    put(after[1]);
+    emit("tt-cache-writes-back", 4, (uint32_t)rc);
+
+    /* A clean line in the cache, then the memory behind it changes. */
+    static const char *const ids[] = {"tt-cache-invalidates", "tt-cache-writeback-all-contrast"};
+    for (unsigned i = 0; i < 2u; i++) {
+        hle_step(ids[i]);
+        s_line[0] = 0x55555555u;
+        sceKernelDcacheWritebackInvalidateAll();
+        put(s_line[0]);
+        memory[0] = 0x66666666u;
+        put(s_line[0]);
+        if (i == 0u) {
+            sceKernelDcacheWritebackInvalidateAll();
+        } else {
+            sceKernelDcacheWritebackAll();
+        }
+        const uint32_t read = s_line[0];
+        put(memory[0]);
+        emit(ids[i], 3, read);
+        sceKernelDcacheWritebackInvalidateAll();
+    }
+
+    hle_step("tt-cache-time");
+    static uint8_t big[32768] __attribute__((aligned(64)));
+    for (unsigned i = 0; i < 4u; i++) {
+        uint32_t began = now_us();
+        sceKernelDcacheWritebackInvalidateAll();
+        put(now_us() - began);
+        memset(big, (int)i, sizeof(big));
+        began = now_us();
+        sceKernelDcacheWritebackInvalidateAll();
+        put(now_us() - began);
+    }
+    emit("tt-cache-time", 8, s_out[0]);
+}
+
+/* ---- GetGPI and the libc clocks ------------------------------------------ */
+
+static void clocks(void)
+{
+    hle_step("tt-gpi");
+    const uint32_t gpi = (uint32_t)sceKernelGetGPI();
+    put((uint32_t)sceKernelGetGPI());
+    sceKernelDelayThread(20000);
+    put((uint32_t)sceKernelGetGPI());
+    emit("tt-gpi", 2, gpi);
+
+    /* Clock against system time, 0, 100 and 300 ms apart. */
+    hle_step("tt-libc-clock");
+    const uint32_t first = (uint32_t)sceKernelLibcClock();
+    put(now_us());
+    put((uint32_t)sceKernelLibcClock());
+    sceKernelDelayThread(100000);
+    put(now_us());
+    put((uint32_t)sceKernelLibcClock());
+    const uint32_t spin = now_us();
+    while (now_us() - spin < 100000u) {
+    }
+    put(now_us());
+    put((uint32_t)sceKernelLibcClock());
+    emit("tt-libc-clock", 6, first);
+
+    /* Four words round each output, to see how much is written. */
+    uint32_t time_words[4] = {HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL};
+    uint32_t tv[4] = {HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL};
+    uint32_t tz[4] = {HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL};
+    uint64_t ticks[2] = {0, 0};
+    int (*volatile get_time)(uint32_t *) = (int (*)(uint32_t *))(uintptr_t)&sceKernelLibcTime;
+    int (*volatile get_day)(uint32_t *, uint32_t *) =
+        (int (*)(uint32_t *, uint32_t *))(uintptr_t)&sceKernelLibcGettimeofday;
+
+    hle_step("tt-libc-time");
+    const int time_result = get_time(time_words);
+    const int day_result = get_day(tv, tz);
+    const int tick_result = sceRtcGetCurrentTick(&ticks[0]);
+    ScePspDateTime local;
+    memset(&local, 0, sizeof(local));
+    const int local_result = sceRtcGetCurrentClockLocalTime(&local);
+    ticks[1] = 0;
+    const int local_tick = sceRtcGetTick(&local, &ticks[1]);
+    for (unsigned i = 0; i < 4u; i++) {
+        put(time_words[i]);
+    }
+    put((uint32_t)day_result);
+    for (unsigned i = 0; i < 4u; i++) {
+        put(tv[i]);
+    }
+    for (unsigned i = 0; i < 4u; i++) {
+        put(tz[i]);
+    }
+    put((uint32_t)tick_result);
+    put((uint32_t)ticks[0]);
+    put((uint32_t)(ticks[0] >> 32));
+    put((uint32_t)local_result);
+    put((uint32_t)local_tick);
+    put((uint32_t)ticks[1]);
+    put((uint32_t)(ticks[1] >> 32));
+    emit("tt-libc-time", 20, (uint32_t)time_result);
+
+    /* Do the two and the RTC change second together, and how fine is gettimeofday? */
+    hle_step("tt-libc-second");
+    const uint32_t began = now_us();
+    get_day(tv, tz);
+    const uint32_t old_second = tv[0];
+    uint32_t old_time = (uint32_t)get_time(time_words);
+    uint32_t day_at = 0, time_at = 0, day_usec = HLE_SENTINEL, time_usec = HLE_SENTINEL;
+    uint32_t smallest = 0xFFFFFFFFu, last_usec = tv[1], back = 0, calls = 0;
+    while ((day_at == 0u || time_at == 0u) && now_us() - began < 1500000u) {
+        get_day(tv, tz);
+        calls++;
+        if (tv[0] == old_second) {
+            const uint32_t step = tv[1] - last_usec;
+            if ((int32_t)step < 0) {
+                back++;
+            } else if (step != 0u && step < smallest) {
+                smallest = step;
+            }
+            last_usec = tv[1];
+        } else if (day_at == 0u) {
+            day_at = now_us() - began;
+            day_usec = tv[1];
+        }
+        const uint32_t second = (uint32_t)get_time(time_words);
+        if (second != old_time && time_at == 0u) {
+            time_at = now_us() - began;
+            get_day(tv, tz);
+            time_usec = tv[1];
+        }
+    }
+    put(old_second);
+    put(old_time);
+    put(day_at);
+    put(day_usec);
+    put(time_at);
+    put(time_usec);
+    put(smallest);
+    put(back);
+    put(calls);
+    emit("tt-libc-second", 9, calls);
+}
+
+/* ---- last: an interrupt handler, dispatch off, interrupts off -------------- */
+
+static volatile uint32_t s_irq[6];
+static volatile SceUID s_irq_target;
+
+static SceUInt alarm_handler(void *common)
+{
+    (void)common;
+    SceUInt timeout = 1000;
+    s_irq[0] = (uint32_t)sceKernelGetThreadCurrentPriority();
+    s_irq[1] = (uint32_t)sceKernelWaitThreadEndCB(s_irq_target, &timeout);
+    s_irq[2] = (uint32_t)timeout;
+    s_irq[3] = (uint32_t)sceKernelLibcClock();
+    s_irq[4] = now_us();
+    s_irq[5] = 1u;
+    return 0;
+}
+
+static void odd_contexts(void)
+{
+    const SceUID ended = target(0, 0x5B, 0, 0x18);
+    sceKernelDelayThread(5000);
+    const SceUID running = target(200000, 0x5C, 0, 0x18);
+
+    hle_step("tt-dispatch-off");
+    SceUInt timeout = 1000;
+    SceUInt timeout_running = 1000;
+    const int state = sceKernelSuspendDispatchThread();
+    const int priority = sceKernelGetThreadCurrentPriority();
+    const int rc_ended = sceKernelWaitThreadEndCB(ended, &timeout);
+    const int rc_running = sceKernelWaitThreadEndCB(running, &timeout_running);
+    const int resumed = sceKernelResumeDispatchThread(state);
+    put((uint32_t)rc_ended);
+    put((uint32_t)timeout);
+    put((uint32_t)rc_running);
+    put((uint32_t)timeout_running);
+    put((uint32_t)state);
+    put((uint32_t)resumed);
+    emit("tt-dispatch-off", 6, (uint32_t)priority);
+
+    hle_step("tt-alarm-handler");
+    s_irq_target = running;
+    for (unsigned i = 0; i < 6u; i++) {
+        s_irq[i] = HLE_SENTINEL;
+    }
+    s_irq[5] = 0;
+    const SceUID alarm = sceKernelSetAlarm(2000, alarm_handler, NULL);
+    sceKernelDelayThread(20000);
+    if (alarm >= 0 && s_irq[5] == 0u) {
+        sceKernelCancelAlarm(alarm);
+    }
+    put((uint32_t)alarm);
+    for (unsigned i = 1; i < 6u; i++) {
+        put(s_irq[i]);
+    }
+    emit("tt-alarm-handler", 6, s_irq[0]);
+
+    hle_step("tt-interrupts-off");
+    timeout = 1000;
+    timeout_running = 1000;
+    const unsigned int intr = sceKernelCpuSuspendIntr();
+    const int priority_off = sceKernelGetThreadCurrentPriority();
+    const int ended_off = sceKernelWaitThreadEndCB(ended, &timeout);
+    const int running_off = sceKernelWaitThreadEndCB(running, &timeout_running);
+    sceKernelCpuResumeIntr(intr);
+    put((uint32_t)ended_off);
+    put((uint32_t)timeout);
+    put((uint32_t)running_off);
+    put((uint32_t)timeout_running);
+    emit("tt-interrupts-off", 4, (uint32_t)priority_off);
+    end_thread(ended);
+    end_thread(running);
+}
+
+static int tt_run(void)
+{
+    priorities();
+    wait_simple();
+    disturbed("tt-wait-wakeup", DISTURB_WAKEUP);
+    disturbed("tt-wait-release", DISTURB_RELEASE);
+    disturbed("tt-wait-terminate", DISTURB_TERMINATE);
+    disturbed("tt-wait-terminate-delete", DISTURB_TERMINATE_DELETE);
+    disturbed("tt-wait-suspend", DISTURB_SUSPEND);
+    disturbed("tt-wait-delete-refused", DISTURB_DELETE);
+    several_waiters();
+    callbacks();
+    clocks();
+    data_cache();
+    exit_callback();
+    odd_contexts();
+    return 1;
+}
+
+#endif /* KS_CASE_THREAD_TIME */
+
+/* ------------------------------------------------------------------------- */
+#if KS_MODULE_HELPER
+
+/* #6094: the module manager calls a game makes, on a small module of our own with a module_start and
+   a module_stop (probe_hle_nostart_helper.c, case 242, host0:/hle_module_calls_helper.prx). Modules
+   with no module_start and sceKernelSelfStopUnloadModule have their answers already
+   (PSP-HLE-MODULE-NOSTART-001, PSP-HLE-SELFSTOP-001).
+   - hle-module-calls (241): sceKernelGetModuleId and GetModuleIdByAddress, then LoadModule,
+     StartModule, StopModule and UnloadModule: results, options, wrong uids and wrong states, what
+     module_start and module_stop are given, their threads, and what their return values lead to.
+   - hle-module-calls-edge (243): the same calls while another thread is inside module_start or
+     module_stop, a cut-off module file, input pointers a user program may not use, the probe's own
+     module, an unload while the module's thread lives, and last of all
+     sceKernelStopUnloadSelfModuleWithStatus from the helper's own thread.
+   - hle-module-self-live (292, #5656, #2397): the helper ends itself in both ways while a second thread
+     of its own sleeps, and what sceKernelSelfStopUnloadModule does with a status, with arguments and
+     when module_stop refuses.
+   - hle-unload-armed (246, #5333): the helper is unloaded while something it armed is still to come.
+   Files: three small made-up ones on host0, removed again. */
+#define MC_HELPER "host0:/hle_module_calls_helper.prx"
+#define MC_PAST_RAM 0x0C000000u      /* behind the 64 MB of a PSP-3000 */
+
+static volatile uint32_t s_words[MC_WORDS] __attribute__((aligned(64)));
+static McBlock s_block;
+static SceKernelModuleInfo s_info __attribute__((aligned(16)));
+
+static uint32_t by_address(uint32_t address)
+{
+    return (uint32_t)sceKernelGetModuleIdByAddress((const void *)(uintptr_t)address);
+}
+
+/* A fresh set of words, and the default block: module_start returns 0 and makes no thread. */
+static void fresh(void)
+{
+    for (unsigned i = 0; i < MC_WORDS; i++) {
+        s_words[i] = MC_SENTINEL;
+    }
+    s_words[MC_W_START_COUNT] = 0;
+    s_words[MC_W_STOP_COUNT] = 0;
+    s_words[MC_W_SET_STOP_RESULT] = 0;
+    s_words[MC_W_SET_STOP_DELAY] = 0;
+    memset(&s_block, 0, sizeof(s_block));
+    s_block.magic = MC_MAGIC;
+    s_block.words = (uint32_t *)(uintptr_t)s_words;
+}
+
+static SceUID load(const char *step)
+{
+    hle_step(step);
+    return sceKernelLoadModule(MC_HELPER, 0, NULL);
+}
+
+static uint32_t start(SceUID uid, uint32_t *status_out, SceKernelSMOption *option)
+{
+    int status = (int)MC_SENTINEL;
+    const int rc = sceKernelStartModule(uid, sizeof(s_block), &s_block, &status, option);
+    *status_out = (uint32_t)status;
+    return (uint32_t)rc;
+}
+
+static uint32_t stop(SceUID uid, uint32_t *status_out)
+{
+    int status = (int)MC_SENTINEL;
+    const int rc = sceKernelStopModule(uid, 0, NULL, &status, NULL);
+    *status_out = (uint32_t)status;
+    return (uint32_t)rc;
+}
+
+static uint32_t query(SceUID uid)
+{
+    memset(&s_info, 0xA5, sizeof(s_info));
+    s_info.size = sizeof(s_info);
+    return (uint32_t)sceKernelQueryModuleInfo(uid, &s_info);
+}
+
+/* out: stop and unload of an instance whatever state it is in: stop rc, status, unload rc. */
+static inline void put_end(SceUID uid)
+{
+    uint32_t status;
+    s_words[MC_W_SET_STOP_RESULT] = 0;
+    s_words[MC_W_SET_STOP_DELAY] = 0;
+    put(stop(uid, &status));
+    put(status);
+    put((uint32_t)sceKernelUnloadModule(uid));
+}
+
+static inline void put_words(unsigned first, unsigned count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        put(s_words[first + i]);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+#if KS_MODULE_CALLS
+
+#define MC_GARBAGE "host0:/nk_mc_garbage.prx"
+#define MC_EMPTY "host0:/nk_mc_empty.prx"
+
+static uint32_t s_probe_data = 1u;
+static volatile uint32_t s_thread_answer[2];
+
+static int id_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    s_thread_answer[0] = (uint32_t)sceKernelGetModuleId();
+    s_thread_answer[1] = by_address((uint32_t)(uintptr_t)&id_thread);
+    return 0;
+}
+
+/* GetModuleId and GetModuleIdByAddress for the probe itself and for addresses no module owns. */
+static void own_ids(void)
+{
+    uint32_t local = 0;
+    hle_step("mc-id-own");
+    put(by_address((uint32_t)(uintptr_t)&own_ids));
+    put(by_address((uint32_t)(uintptr_t)&s_probe_data));
+    put(by_address((uint32_t)(uintptr_t)s_words));
+    put(by_address((uint32_t)(uintptr_t)&local));
+    put(by_address((uint32_t)(uintptr_t)&sceKernelGetModuleId));
+    put((uint32_t)(uintptr_t)&own_ids);
+    emit("mc-id-own", 6, (uint32_t)sceKernelGetModuleId());
+
+    hle_step("mc-id-own-thread");
+    s_thread_answer[0] = s_thread_answer[1] = MC_SENTINEL;
+    const SceUID tid = sceKernelCreateThread("mc_id", id_thread, 0x18, 0x1000, PSP_THREAD_ATTR_USER, NULL);
+    if (tid >= 0) {
+        SceUInt timeout = 500000;
+        put((uint32_t)sceKernelStartThread(tid, 0, NULL));
+        put((uint32_t)sceKernelWaitThreadEnd(tid, &timeout));
+        put(s_thread_answer[1]);
+        sceKernelTerminateDeleteThread(tid);
+    }
+    emit("mc-id-own-thread", 3, s_thread_answer[0]);
+
+    /* The addresses are only compared, never read. */
+    static const uint32_t addresses[] = {0u, 4u, 0x08000000u, 0x04000000u, 0x0C000000u,
+                                         0x88000000u, 0xFFFFFFFCu};
+    hle_step("mc-id-no-module");
+    for (unsigned i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
+        put(by_address(addresses[i]));
+    }
+    emit("mc-id-no-module", 7, s_out[0]);
+}
+
+static void make_file(const char *path, unsigned size)
+{
+    uint8_t bytes[64];
+    memset(bytes, 0x4E, sizeof(bytes));
+    const SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd >= 0) {
+        if (size != 0u) {
+            sceIoWrite(fd, bytes, size);
+        }
+        sceIoClose(fd);
+    }
+}
+
+/* out: the load's rc; if it loaded, the unload's rc. */
+static void load_path(const char *case_id, const char *path)
+{
+    hle_step(case_id);
+    const SceUID uid = sceKernelLoadModule(path, 0, NULL);
+    if (uid >= 0) {
+        put((uint32_t)sceKernelUnloadModule(uid));
+    }
+    emit(case_id, 1, (uint32_t)uid);
+}
+
+static void load_option(const char *case_id, int flags, SceSize size, SceUID partition, char position)
+{
+    SceKernelLMOption option;
+    memset(&option, 0, sizeof(option));
+    option.size = size;
+    option.mpidtext = partition;
+    option.mpiddata = partition;
+    option.position = position;
+    option.access = 1;
+    hle_step(case_id);
+    const SceUID uid = sceKernelLoadModule(MC_HELPER, flags, &option);
+    if (uid >= 0) {
+        put(query(uid));
+        put(s_info.text_addr);
+        put((uint32_t)sceKernelUnloadModule(uid));
+    }
+    emit(case_id, 3, (uint32_t)uid);
+}
+
+static void loads(void)
+{
+    hle_step("mc-load");
+    const SceUID uid = sceKernelLoadModule(MC_HELPER, 0, NULL);
+    if (uid < 0) {
+        skip("mc-load", 10, (uint32_t)uid);
+        skip("mc-id-by-address", 10, MC_SENTINEL);
+        skip("mc-stop-loaded", 1, MC_SENTINEL);
+        skip("mc-unload-loaded", 2, MC_SENTINEL);
+    } else {
+        put(query(uid));
+        const uint32_t text = s_info.text_addr;
+        const uint32_t text_size = s_info.text_size;
+        const uint32_t whole = text_size + s_info.data_size + s_info.bss_size;
+        put(s_info.entry_addr);
+        put(text);
+        put(text_size);
+        put(s_info.data_size);
+        put(s_info.bss_size);
+        put(s_info.attribute);
+        put((uint32_t)(uint8_t)s_info.nsegment);
+        put((uint32_t)s_info.segmentaddr[0]);
+        put((uint32_t)s_info.segmentsize[0]);
+        emit("mc-load", 10, (uint32_t)uid);
+
+        /* The addresses are only compared, never read. */
+        hle_step("mc-id-by-address");
+        put(by_address(text));
+        put(by_address(text + 1u));
+        put(by_address(text + text_size - 1u));
+        put(by_address(text + text_size));
+        put(by_address(text + whole - 4u));
+        put(by_address(text + whole));
+        put(by_address(text + whole + 0x100u));
+        put(by_address(text - 4u));
+        put(by_address(text | 0x40000000u));
+        put(by_address(text | 0x80000000u));
+        emit("mc-id-by-address", 10, s_out[0]);
+
+        uint32_t status;
+        hle_step("mc-stop-loaded");
+        const uint32_t rc = stop(uid, &status);
+        put(status);
+        emit("mc-stop-loaded", 1, rc);
+
+        hle_step("mc-unload-loaded");
+        const uint32_t unload = (uint32_t)sceKernelUnloadModule(uid);
+        put(by_address(text));
+        put(query(uid));
+        emit("mc-unload-loaded", 2, unload);
+    }
+
+    load_path("mc-load-missing", "host0:/nk_mc_no_such_file.prx");
+    load_path("mc-load-missing-ms0", "ms0:/nk_mc_no_such_file.prx");
+    load_path("mc-load-missing-folder", "host0:/nk_mc_no_such_folder/a.prx");
+    load_path("mc-load-empty-path", "");
+    load_path("mc-load-folder", "host0:/");
+    load_path("mc-load-no-device", "nk_mc_nodev:/a.prx");
+    load_path("mc-load-no-colon", "nk_mc_no_such_file.prx");
+    make_file(MC_GARBAGE, 64);
+    load_path("mc-load-garbage", MC_GARBAGE);
+    sceIoRemove(MC_GARBAGE);
+    make_file(MC_EMPTY, 0);
+    load_path("mc-load-empty-file", MC_EMPTY);
+    sceIoRemove(MC_EMPTY);
+
+    load_option("mc-load-opt-low", 0, sizeof(SceKernelLMOption), 2, 0);
+    load_option("mc-load-opt-high", 0, sizeof(SceKernelLMOption), 2, 1);
+    load_option("mc-load-opt-flags-1", 1, sizeof(SceKernelLMOption), 2, 0);
+    load_option("mc-load-opt-position-9", 0, sizeof(SceKernelLMOption), 2, 9);
+    load_option("mc-load-opt-partition-9", 0, sizeof(SceKernelLMOption), 9, 0);
+    load_option("mc-load-opt-size-0", 0, 0, 2, 0);
+    load_option("mc-load-opt-size-16", 0, 16, 2, 0);
+}
+
+/* One instance through its whole life, each step twice where a second time means something. */
+static void whole_life(void)
+{
+    uint32_t status;
+    fresh();
+    const SceUID uid = load("mc-life-load");
+    if (uid < 0) {
+        static const struct { const char *id; unsigned words; } rows[] = {
+            {"mc-start", 14}, {"mc-start-where", 5}, {"mc-start-again", 2}, {"mc-unload-started", 2},
+            {"mc-stop", 13}, {"mc-stop-again", 2}, {"mc-restart", 5}, {"mc-unload", 2},
+            {"mc-unload-again", 0}, {"mc-start-unloaded", 1}, {"mc-stop-unloaded", 1}};
+        for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+            skip(rows[i].id, rows[i].words, (uint32_t)uid);
+        }
+        return;
+    }
+    hle_step("mc-start");
+    uint32_t rc = start(uid, &status, NULL);
+    put((uint32_t)uid);
+    put(status);
+    put(sizeof(s_block));
+    put((uint32_t)(uintptr_t)&s_block);
+    put_words(MC_W_START, MC_W_STOP);   /* every start word */
+    emit("mc-start", 14, rc);
+
+    hle_step("mc-start-where");
+    put(by_address(s_words[MC_W_ANCHOR]));
+    put(by_address(s_words[MC_W_DATA]));
+    put((uint32_t)sceKernelGetThreadCurrentPriority());
+    SceKernelThreadInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    put((uint32_t)sceKernelReferThreadStatus((SceUID)s_words[MC_W_START_TID], &info));
+    put((uint32_t)sceKernelGetThreadId());
+    emit("mc-start-where", 5, s_words[MC_W_START_MODID]);
+
+    hle_step("mc-start-again");
+    rc = start(uid, &status, NULL);
+    put(status);
+    put(s_words[MC_W_START_COUNT]);
+    emit("mc-start-again", 2, rc);
+
+    hle_step("mc-unload-started");
+    rc = (uint32_t)sceKernelUnloadModule(uid);
+    put(s_words[MC_W_STOP_COUNT]);
+    put(by_address(s_words[MC_W_ANCHOR]));
+    emit("mc-unload-started", 2, rc);
+
+    /* module_stop gets eight bytes and returns 0x55. */
+    static uint32_t stop_args[2] = {0x5E1F0055u, 0x5E1F0056u};
+    int stop_status = (int)MC_SENTINEL;
+    s_words[MC_W_SET_STOP_RESULT] = 0x55;
+    hle_step("mc-stop");
+    rc = (uint32_t)sceKernelStopModule(uid, sizeof(stop_args), stop_args, &stop_status, NULL);
+    put((uint32_t)stop_status);
+    put((uint32_t)(uintptr_t)stop_args);
+    put_words(MC_W_STOP, MC_W_ANCHOR - MC_W_STOP);
+    put(by_address(s_words[MC_W_ANCHOR]));
+    emit("mc-stop", 13, rc);
+
+    hle_step("mc-stop-again");
+    rc = stop(uid, &status);
+    put(status);
+    put(s_words[MC_W_STOP_COUNT]);
+    emit("mc-stop-again", 2, rc);
+
+    s_words[MC_W_SET_STOP_RESULT] = 0;
+    hle_step("mc-restart");
+    rc = start(uid, &status, NULL);
+    put(status);
+    put(s_words[MC_W_START_COUNT]);
+    put(stop(uid, &status));
+    put(status);
+    put(s_words[MC_W_STOP_COUNT]);
+    emit("mc-restart", 5, rc);
+
+    hle_step("mc-unload");
+    rc = (uint32_t)sceKernelUnloadModule(uid);
+    put(by_address(s_words[MC_W_ANCHOR]));
+    put(query(uid));
+    emit("mc-unload", 2, rc);
+    hle_step("mc-unload-again");
+    emit("mc-unload-again", 0, (uint32_t)sceKernelUnloadModule(uid));
+    hle_step("mc-start-unloaded");
+    rc = start(uid, &status, NULL);
+    put(status);
+    emit("mc-start-unloaded", 1, rc);
+    hle_step("mc-stop-unloaded");
+    rc = stop(uid, &status);
+    put(status);
+    emit("mc-stop-unloaded", 1, rc);
+}
+
+/* What a module_start result leads to: is the module still there, does it stop, does it unload? */
+static void start_result(const char *case_id, uint32_t result)
+{
+    uint32_t status;
+    fresh();
+    s_block.start_result = result;
+    const SceUID uid = load(case_id);
+    if (uid < 0) {
+        skip(case_id, 9, (uint32_t)uid);
+        return;
+    }
+    const uint32_t rc = start(uid, &status, NULL);
+    put((uint32_t)uid);
+    put(status);
+    put(s_words[MC_W_START_COUNT]);
+    put(by_address(s_words[MC_W_ANCHOR]));
+    put(query(uid));
+    put_end(uid);
+    put(s_words[MC_W_STOP_COUNT]);
+    emit(case_id, 9, rc);
+}
+
+/* What a module_stop result leads to: does the module unload, and can it be stopped again? */
+static void stop_result(const char *case_id, uint32_t result)
+{
+    uint32_t status;
+    fresh();
+    const SceUID uid = load(case_id);
+    if (uid < 0) {
+        skip(case_id, 8, (uint32_t)uid);
+        return;
+    }
+    put(start(uid, &status, NULL));
+    s_words[MC_W_SET_STOP_RESULT] = result;
+    const uint32_t rc = stop(uid, &status);
+    put(status);
+    put(s_words[MC_W_STOP_COUNT]);
+    const uint32_t unload = (uint32_t)sceKernelUnloadModule(uid);
+    put(unload);
+    if ((int)unload < 0) {
+        put_end(uid);
+        put(s_words[MC_W_STOP_COUNT]);
+    }
+    emit(case_id, 8, rc);
+}
+
+/* StartModule's options: what module_start's thread got; after a refusal, a plain start. */
+static void start_option(const char *case_id, SceSize size, SceUID partition, SceSize stack, int priority)
+{
+    uint32_t status;
+    SceKernelSMOption option;
+    memset(&option, 0, sizeof(option));
+    option.size = size;
+    option.mpidstack = partition;
+    option.stacksize = stack;
+    option.priority = priority;
+    fresh();
+    const SceUID uid = load(case_id);
+    if (uid < 0) {
+        skip(case_id, 11, (uint32_t)uid);
+        return;
+    }
+    const uint32_t rc = start(uid, &status, &option);
+    put(status);
+    put(s_words[MC_W_START_COUNT]);
+    put_words(MC_W_START_PRIO, 3);
+    if ((int)rc < 0) {
+        put(start(uid, &status, NULL));
+        put(status);
+        put(s_words[MC_W_START_COUNT]);
+    } else {
+        put(MC_SENTINEL);
+        put(MC_SENTINEL);
+        put(MC_SENTINEL);
+    }
+    put_end(uid);
+    emit(case_id, 11, rc);
+}
+
+static void stop_option(void)
+{
+    uint32_t status;
+    SceKernelSMOption option;
+    memset(&option, 0, sizeof(option));
+    option.size = sizeof(option);
+    option.mpidstack = 2;
+    option.stacksize = 0x2000;
+    option.priority = 0x35;
+    fresh();
+    const SceUID uid = load("mc-stop-option");
+    if (uid < 0) {
+        skip("mc-stop-option", 11, (uint32_t)uid);
+        return;
+    }
+    put(start(uid, &status, NULL));
+    int stop_status = (int)MC_SENTINEL;
+    const int rc = sceKernelStopModule(uid, 0, NULL, &stop_status, &option);
+    put((uint32_t)stop_status);
+    put_words(MC_W_STOP_ARGS, MC_W_ANCHOR - MC_W_STOP_ARGS);
+    put((uint32_t)sceKernelUnloadModule(uid));
+    emit("mc-stop-option", 11, (uint32_t)rc);
+}
+
+/* Do StartModule and StopModule wait for the entry they run? Both entries take 30 ms. */
+static void entry_waits(void)
+{
+    uint32_t status;
+    fresh();
+    s_block.start_delay_us = 30000;
+    s_words[MC_W_SET_STOP_DELAY] = 30000;
+    const SceUID uid = load("mc-entry-waits");
+    if (uid < 0) {
+        skip("mc-entry-waits", 6, (uint32_t)uid);
+        return;
+    }
+    uint32_t before = now_us();
+    const uint32_t rc = start(uid, &status, NULL);
+    put(now_us() - before);
+    put(status);
+    before = now_us();
+    put(stop(uid, &status));
+    put(now_us() - before);
+    put(status);
+    put((uint32_t)sceKernelUnloadModule(uid));
+    emit("mc-entry-waits", 6, rc);
+}
+
+/* Uids that name no module: start, stop and unload, with the two status words. */
+static void wrong_uid(const char *case_id, SceUID uid)
+{
+    uint32_t status;
+    fresh();
+    hle_step(case_id);
+    const uint32_t rc = start(uid, &status, NULL);
+    put(status);
+    put(stop(uid, &status));
+    put(status);
+    put((uint32_t)sceKernelUnloadModule(uid));
+    put(query(uid));
+    emit(case_id, 5, rc);
+}
+
+static int mc_run(void)
+{
+    own_ids();
+    loads();
+    whole_life();
+    start_result("mc-start-result-1", 1u);
+    start_result("mc-start-result-2", 2u);
+    start_result("mc-start-result-0x1234", 0x1234u);
+    start_result("mc-start-result-minus-1", 0xFFFFFFFFu);
+    start_result("mc-start-result-0x80020001", 0x80020001u);
+    stop_result("mc-stop-result-1", 1u);
+    stop_result("mc-stop-result-2", 2u);
+    stop_result("mc-stop-result-minus-1", 0xFFFFFFFFu);
+    start_option("mc-start-opt-plain", sizeof(SceKernelSMOption), 2, 0x3000, 0x31);
+    start_option("mc-start-opt-zeros", sizeof(SceKernelSMOption), 0, 0, 0);
+    start_option("mc-start-opt-size-0", 0, 2, 0x3000, 0x31);
+    start_option("mc-start-opt-size-16", 16, 2, 0x3000, 0x31);
+    start_option("mc-start-opt-stack-0x10", sizeof(SceKernelSMOption), 2, 0x10, 0x31);
+    start_option("mc-start-opt-priority-5", sizeof(SceKernelSMOption), 2, 0x3000, 5);
+    start_option("mc-start-opt-priority-0x7f", sizeof(SceKernelSMOption), 2, 0x3000, 0x7F);
+    start_option("mc-start-opt-partition-9", sizeof(SceKernelSMOption), 9, 0x3000, 0x31);
+    stop_option();
+    entry_waits();
+    wrong_uid("mc-wrong-uid-minus-1", -1);
+    wrong_uid("mc-wrong-uid-0x7fffffff", 0x7FFFFFFF);
+    wrong_uid("mc-wrong-uid-thread", sceKernelGetThreadId());
+    wrong_uid("mc-wrong-uid-0", 0);   /* last: 0 could mean the caller's own module */
+    return 1;
+}
+
+#endif /* KS_CASE_MODULE_CALLS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
+
+#define MC_CUT "host0:/nk_mc_cut.prx"
+
+/* Another thread starts (or stops) the module, whose entry then takes 60 ms. */
+static volatile SceUID s_busy_uid;
+static volatile int s_busy_stop;
+static volatile uint32_t s_busy[3];
+
+static int busy_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t status = MC_SENTINEL;
+    s_busy[0] = s_busy_stop ? stop(s_busy_uid, &status) : start(s_busy_uid, &status, NULL);
+    s_busy[1] = status;
+    s_busy[2] = now_us();
+    return 0;
+}
+
+/* The five calls while module_start (or module_stop) is running on the other thread. A call that
+   waits instead of refusing returns once that entry has ended. */
+static void busy(const char *case_id, int while_stopping)
+{
+    uint32_t status;
+    fresh();
+    const SceUID uid = load(case_id);
+    if (uid < 0) {
+        skip(case_id, 20, (uint32_t)uid);
+        return;
+    }
+    if (while_stopping) {
+        start(uid, &status, NULL);
+        s_words[MC_W_SET_STOP_DELAY] = 60000;
+    } else {
+        s_block.start_delay_us = 60000;
+    }
+    s_busy_uid = uid;
+    s_busy_stop = while_stopping;
+    s_busy[0] = s_busy[1] = s_busy[2] = MC_SENTINEL;
+    const SceUID tid = sceKernelCreateThread("mc_busy", busy_thread, 0x18, 0x2000, PSP_THREAD_ATTR_USER, NULL);
+    if (tid < 0) {
+        sceKernelUnloadModule(uid);
+        skip(case_id, 20, (uint32_t)tid);
+        return;
+    }
+    const uint32_t began = now_us();
+    sceKernelStartThread(tid, 0, NULL);
+    sceKernelDelayThread(10000);
+    put(s_words[while_stopping ? MC_W_STOP : MC_W_START]);
+    const uint32_t rc = (uint32_t)sceKernelUnloadModule(uid);
+    put(now_us() - began);
+    put(stop(uid, &status));
+    put(status);
+    put(now_us() - began);
+    put(start(uid, &status, NULL));
+    put(status);
+    put(now_us() - began);
+    put(by_address(s_words[MC_W_ANCHOR]));
+    const SceUID second = sceKernelLoadModule(MC_HELPER, 0, NULL);
+    put((uint32_t)second);
+    put(now_us() - began);
+    SceUInt timeout = 1000000;
+    put((uint32_t)sceKernelWaitThreadEnd(tid, &timeout));
+    put(s_busy[0]);
+    put(s_busy[1]);
+    put(s_busy[2] - began);
+    put(s_words[MC_W_START_COUNT]);
+    put(s_words[MC_W_STOP_COUNT]);
+    sceKernelTerminateDeleteThread(tid);
+    if (second >= 0) {
+        sceKernelUnloadModule(second);
+    }
+    put_end(uid);
+    emit(case_id, 20, rc);
+}
+
+/* The first bytes of the helper's own file, as a file of their own. */
+static void cut_file(const char *case_id, unsigned size)
+{
+    static uint8_t bytes[1024];
+    hle_step(case_id);
+    memset(bytes, 0, sizeof(bytes));
+    SceUID fd = sceIoOpen(MC_HELPER, PSP_O_RDONLY, 0);
+    const int got = fd >= 0 ? sceIoRead(fd, bytes, size) : fd;
+    if (fd >= 0) {
+        sceIoClose(fd);
+    }
+    fd = sceIoOpen(MC_CUT, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (got != (int)size || fd < 0) {
+        if (fd >= 0) {
+            sceIoClose(fd);
+        }
+        skip(case_id, 1, (uint32_t)got);
+        return;
+    }
+    sceIoWrite(fd, bytes, size);
+    sceIoClose(fd);
+    const SceUID uid = sceKernelLoadModule(MC_CUT, 0, NULL);
+    if (uid >= 0) {
+        put((uint32_t)sceKernelUnloadModule(uid));
+    }
+    sceIoRemove(MC_CUT);
+    emit(case_id, 1, (uint32_t)uid);
+}
+
+/* Input pointers only: a path, a load option and an argument block a user program may not read. */
+static void bad_pointers(void)
+{
+    const char *const kernel_path = (const char *)(uintptr_t)0x88000000u;
+    void *const kernel_block = (void *)(uintptr_t)0x88000000u;
+    int status = (int)MC_SENTINEL;
+
+    hle_step("me-path-kernel");
+    emit("me-path-kernel", 0, (uint32_t)sceKernelLoadModule(kernel_path, 0, NULL));
+    hle_step("me-option-kernel");
+    SceUID uid = sceKernelLoadModule(MC_HELPER, 0, (SceKernelLMOption *)kernel_block);
+    if (uid >= 0) {
+        put((uint32_t)sceKernelUnloadModule(uid));
+    }
+    emit("me-option-kernel", 1, (uint32_t)uid);
+
+    fresh();
+    uid = load("me-args-load");
+    if (uid < 0) {
+        skip("me-args-kernel", 4, (uint32_t)uid);
+    } else {
+        hle_step("me-args-kernel");
+        const int rc = sceKernelStartModule(uid, 8, kernel_block, &status, NULL);
+        put((uint32_t)status);
+        put_end(uid);
+        emit("me-args-kernel", 4, (uint32_t)rc);
+    }
+}
+
+/* The probe's own module, which is started: neither call may do anything to it. Its module_stop
+   is not at risk, because StopModule is never called on it. */
+static void own_module(void)
+{
+    uint32_t status;
+    const SceUID own = (SceUID)by_address((uint32_t)(uintptr_t)&own_module);
+    if (own < 0) {
+        skip("me-start-own", 1, (uint32_t)own);
+        skip("me-unload-own", 0, (uint32_t)own);
+        return;
+    }
+    fresh();
+    hle_step("me-start-own");
+    const uint32_t rc = start(own, &status, NULL);
+    put(status);
+    emit("me-start-own", 1, rc);
+    hle_step("me-unload-own");
+    emit("me-unload-own", 0, (uint32_t)sceKernelUnloadModule(own));
+}
+
+/* Stop and unload while the module's own thread sleeps. Nothing wakes that thread; it is ended here. */
+static void live_thread(void)
+{
+    uint32_t status;
+    fresh();
+    s_block.thread = MC_THREAD_SLEEPS;
+    const SceUID uid = load("me-live-thread-load");
+    if (uid < 0) {
+        skip("me-live-thread", 14, (uint32_t)uid);
+        return;
+    }
+    hle_step("me-live-thread-start");
+    put(start(uid, &status, NULL));
+    sceKernelDelayThread(20000);
+    const SceUID tid = (SceUID)s_words[MC_W_THREAD];
+    put((uint32_t)tid);
+    put(s_words[MC_W_THREAD_MARK]);
+    put(s_words[MC_W_THREAD_MODID]);
+    hle_step("me-live-thread-stop");
+    put(stop(uid, &status));
+    put(status);
+    SceKernelThreadInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    put((uint32_t)sceKernelReferThreadStatus(tid, &info));
+    put((uint32_t)info.status);
+    hle_step("me-live-thread-unload");
+    const uint32_t rc = (uint32_t)sceKernelUnloadModule(uid);
+    put(by_address(s_words[MC_W_ANCHOR]));
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    put((uint32_t)sceKernelReferThreadStatus(tid, &info));
+    put((uint32_t)info.status);
+    hle_step("me-live-thread-end");
+    put(tid >= 0 ? (uint32_t)sceKernelTerminateDeleteThread(tid) : MC_SENTINEL);
+    if ((int)rc < 0) {
+        put((uint32_t)sceKernelUnloadModule(uid));
+        put(by_address(s_words[MC_W_ANCHOR]));
+    }
+    emit("me-live-thread", 14, rc);
+}
+
+/* sceKernelStopUnloadSelfModuleWithStatus on the helper's own thread, while this thread waits for
+   that thread's end. result: what the call returned to its caller; the sentinel when it did not. */
+static void stops_itself(const char *case_id, uint32_t exit_status, int with_args, uint32_t stop_result)
+{
+    static uint32_t self_args[2] = {0x5E1F0077u, 0x5E1F0078u};
+    static int self_status;
+    uint32_t status;
+    fresh();
+    self_status = (int)MC_SENTINEL;
+    s_words[MC_W_SET_STOP_RESULT] = stop_result;
+    s_block.thread = MC_THREAD_STOPS_ITSELF;
+    s_block.self_exit = exit_status;
+    s_block.self_args = with_args ? sizeof(self_args) : 0u;
+    s_block.self_argp = with_args ? self_args : NULL;
+    s_block.self_status = &self_status;
+    const SceUID uid = load(case_id);
+    if (uid < 0) {
+        skip(case_id, 23, (uint32_t)uid);
+        return;
+    }
+    hle_step("me-self-start");
+    put((uint32_t)uid);
+    put(start(uid, &status, NULL));
+    put(s_words[MC_W_THREAD]);
+    hle_step("me-self-call");   /* the helper's thread makes the call 50 ms after its start */
+    SceUInt timeout = 1000000;
+    const uint32_t before = now_us();
+    put((int)s_words[MC_W_THREAD] >= 0
+            ? (uint32_t)sceKernelWaitThreadEnd((SceUID)s_words[MC_W_THREAD], &timeout) : MC_SENTINEL);
+    put(now_us() - before);
+    sceKernelDelayThread(100000);
+    hle_step("me-self-after");
+    put((uint32_t)self_status);
+    put(s_words[MC_W_SELF_AFTER]);
+    put((uint32_t)(uintptr_t)self_args);
+    put_words(MC_W_STOP, MC_W_ANCHOR - MC_W_STOP);
+    const uint32_t left = by_address(s_words[MC_W_ANCHOR]);
+    put(left);
+    put(query(uid));
+    if ((int)left >= 0) {   /* still there: stop it the usual way */
+        hle_step("me-self-end");
+        put_end(uid);
+    }
+    emit(case_id, 23, s_words[MC_W_SELF_RETURN]);
+}
+
+static int me_run(void)
+{
+    busy("me-busy-start", 0);
+    busy("me-busy-stop", 1);
+    cut_file("me-load-cut-52", 52);
+    cut_file("me-load-cut-512", 512);
+    bad_pointers();
+    own_module();
+    live_thread();
+    stops_itself("me-self-stop", 0x11u, 0, 0u);
+    stops_itself("me-self-stop-args", 0xFFFFFFEFu, 1, 0x44u);
+    stops_itself("me-self-stop-refused", 0x11u, 0, 1u);
+    return 1;
+}
+
+#endif /* KS_CASE_MODULE_CALLS_EDGE */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == KS_CASE_MODULE_SELF_LIVE
+
+/* The helper's thread ends its own module, while this thread waits for that thread's end. Every row has 27
+   words: the uid, StartModule's return, the caller's thread, the second thread; the caller's thread's end
+   (its exit status), the status word of sceKernelStopUnloadSelfModuleWithStatus, the word behind the call, 1 when
+   the module's first word of code is still in memory; module_stop's ten words; the module by its address, and by its
+   uid; the second thread: sceKernelReferThreadStatus, its status, its wait type, sceKernelTerminateDeleteThread;
+   stop, its status and unload when the module is still there. result: what the call returned to its caller,
+   the sentinel when it did not come back. */
+static void ends_itself(const char *case_id, uint32_t thread, uint32_t exit_status, uint32_t arg_bytes, void *argp,
+                        uint32_t stop_result)
+{
+    static int self_status;
+    uint32_t status;
+    fresh();
+    self_status = (int)MC_SENTINEL;
+    s_words[MC_W_SET_STOP_RESULT] = stop_result;
+    s_block.thread = thread;
+    s_block.self_exit = exit_status;
+    s_block.self_args = arg_bytes;
+    s_block.self_argp = argp;
+    s_block.self_status = &self_status;
+    const SceUID uid = load(case_id);
+    if (uid < 0) {
+        skip(case_id, 27, (uint32_t)uid);
+        return;
+    }
+    hle_step(case_id);
+    put((uint32_t)uid);
+    put(start(uid, &status, NULL));     /* the helper's thread makes the call 50 ms after this */
+    put(s_words[MC_W_THREAD]);
+    put(s_words[MC_W_BESIDE]);
+    const uint32_t anchor = s_words[MC_W_ANCHOR];
+    const uint32_t code = anchor != MC_SENTINEL ? *(const volatile uint32_t *)(uintptr_t)anchor : 0u;
+    SceUInt timeout = 1000000;
+    put((int)s_words[MC_W_THREAD] >= 0
+            ? (uint32_t)sceKernelWaitThreadEnd((SceUID)s_words[MC_W_THREAD], &timeout) : MC_SENTINEL);
+    sceKernelDelayThread(100000);
+    put((uint32_t)self_status);
+    put(s_words[MC_W_SELF_AFTER]);
+    put(anchor != MC_SENTINEL && *(const volatile uint32_t *)(uintptr_t)anchor == code ? 1u : 0u);
+    put_words(MC_W_STOP, MC_W_ANCHOR - MC_W_STOP);
+    const uint32_t left = by_address(anchor);
+    put(left);
+    put(query(uid));
+    const SceUID beside = (SceUID)s_words[MC_W_BESIDE];
+    if ((thread & MC_THREAD_BESIDE) != 0u && beside >= 0) {
+        SceKernelThreadInfo info;
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        put((uint32_t)sceKernelReferThreadStatus(beside, &info));
+        put((uint32_t)info.status);
+        put((uint32_t)info.waitType);
+        put((uint32_t)sceKernelTerminateDeleteThread(beside));
+    } else {
+        for (unsigned i = 0; i < 4u; i++) {
+            put(MC_SENTINEL);
+        }
+    }
+    if ((int)left >= 0) {   /* still there: stop it the usual way */
+        put_end(uid);
+    }
+    emit(case_id, 27, s_words[MC_W_SELF_RETURN]);
+}
+
+static int ml_run(void)
+{
+    static uint32_t args[2] = {0x5E1F0077u, 0x5E1F0078u};
+    ends_itself("ml-status-beside", MC_THREAD_STOPS_ITSELF | MC_THREAD_BESIDE, 0x11u, 0u, NULL, 0u);
+    ends_itself("ml-self-0x12", MC_THREAD_SELF_STOPS, 0x12u, 0u, NULL, 0u);
+    ends_itself("ml-self-minus-17", MC_THREAD_SELF_STOPS, 0xFFFFFFEFu, 0u, NULL, 0u);
+    ends_itself("ml-self-args", MC_THREAD_SELF_STOPS, 0u, sizeof(args), args, 0u);
+    ends_itself("ml-self-refused", MC_THREAD_SELF_STOPS, 0u, 0u, NULL, 1u);
+    ends_itself("ml-self-result-0x44", MC_THREAD_SELF_STOPS, 0u, 0u, NULL, 0x44u);
+    ends_itself("ml-self-beside", MC_THREAD_SELF_STOPS | MC_THREAD_BESIDE, 0u, 0u, NULL, 0u);
+    /* The form boot 165 took without a fault (PSP-HLE-SELFSTOP-001): what does module_stop get? Last. */
+    ends_itself("ml-self-argp-past-ram", MC_THREAD_SELF_STOPS, 0u, 4u, (void *)MC_PAST_RAM, 0u);
+    return 1;
+}
+
+#endif /* KS_CASE_MODULE_SELF_LIVE */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == KS_CASE_UNLOAD_ARMED
+
+/* The helper's module_start arms one alarm, timer or VBLANK handler; then the module is stopped and unloaded
+   before the handler is due. In the -own rows the handler lies in the module's code. There the probe takes the
+   freed memory at once and lets the handler run only while its words are still what they were (a VBLANK handler
+   stays disabled until then); a row whose module took too long to go in the rows before is SKIP. No file call
+   stands between the start and the handler's end.
+   result: how often the handler ran, 250 ms after the unload. out: StartModule's return and its status word;
+   what arming returned (alarm: SetAlarm; timer: CreateVTimer, SetVTimerHandler, StartVTimer; VBLANK: Register,
+   Enable), the object; us from arming to the stop; stop, its status word, unload; us from arming until the
+   module was gone; the module by its code's address; the block that holds the freed memory, 1 when the code is
+   unchanged there; the count at that moment; the object then (three words: Refer's return, the alarm's time
+   after arming or whether the timer runs, handler | argument << 1 when they are the ones given); Enable after
+   the unload; us from arming to the first run (the probe's handler only); Refer's return 250 ms later;
+   CancelAlarm, or StopVTimer and DeleteVTimer, or Disable and Release; the count 50 ms after that. */
+#define UA_WORDS 25u
+#define UA_DUE_US 150000u
+#define UA_GONE_US 60000u
+
+static McArm s_arm;
+static volatile uint32_t s_ua_count, s_ua_first;
+static uint32_t s_ua_slowest;
+
+static void ua_hit(void *common)
+{
+    volatile uint32_t *count = (volatile uint32_t *)common;
+    if (*count == 0u) {
+        s_ua_first = now_us();
+    }
+    *count = *count + 1u;
+}
+
+static SceUInt ua_alarm(void *common)
+{
+    ua_hit(common);
+    return 0;
+}
+
+static SceUInt ua_vtimer(SceUID uid, SceKernelSysClock *base, SceKernelSysClock *current, void *common)
+{
+    (void)uid;
+    (void)base;
+    (void)current;
+    ua_hit(common);
+    return 0;
+}
+
+static int ua_vblank(int no, void *common)
+{
+    (void)no;
+    ua_hit(common);
+    return -1;
+}
+
+static void ua_refer(uint32_t kind, const void *handler)
+{
+    if (kind == MC_ARM_ALARM) {
+        SceKernelAlarmInfo info;
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        put((uint32_t)sceKernelReferAlarmStatus((SceUID)s_arm.object, &info));
+        put(info.schedule.low - s_arm.armed_at);
+        put(((const void *)info.handler == handler ? 1u : 0u) | (info.common == s_arm.count ? 2u : 0u));
+    } else if (kind == MC_ARM_VTIMER) {
+        SceKernelVTimerInfo info;
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        put((uint32_t)sceKernelReferVTimerStatus((SceUID)s_arm.object, &info));
+        put((uint32_t)info.active);
+        put(((const void *)info.handler == handler ? 1u : 0u) | (info.common == s_arm.count ? 2u : 0u));
+    } else {
+        for (unsigned i = 0; i < 3u; i++) {
+            put(MC_SENTINEL);
+        }
+    }
+}
+
+/* End whatever is armed. */
+static void ua_end(uint32_t kind, uint32_t rc[2])
+{
+    const SceUID object = (SceUID)s_arm.object;
+    rc[0] = rc[1] = MC_SENTINEL;
+    if (kind == MC_ARM_ALARM) {
+        rc[0] = (uint32_t)sceKernelCancelAlarm(object);
+    } else if (kind == MC_ARM_VTIMER) {
+        rc[0] = (uint32_t)sceKernelStopVTimer(object);
+        rc[1] = (uint32_t)sceKernelDeleteVTimer(object);
+    } else if (s_arm.object < MC_VBLANK_SUBS) {
+        rc[0] = (uint32_t)sceKernelDisableSubIntr(PSP_VBLANK_INT, object);
+        rc[1] = (uint32_t)sceKernelReleaseSubIntrHandler(PSP_VBLANK_INT, object);
+    }
+}
+
+static void armed(const char *case_id, uint32_t kind, int own, uint32_t start_result)
+{
+    static uint32_t code[32];
+    uint32_t status, ended[2], ended_early = 0u;
+    if (own && s_ua_slowest > UA_GONE_US) {
+        skip(case_id, UA_WORDS, s_ua_slowest);
+        return;
+    }
+    fresh();
+    memset(&s_arm, 0, sizeof(s_arm));
+    s_ua_count = 0u;
+    s_ua_first = 0u;
+    s_arm.due_us = UA_DUE_US;
+    s_arm.handler = own ? NULL : kind == MC_ARM_ALARM ? (void *)&ua_alarm
+                                : kind == MC_ARM_VTIMER ? (void *)&ua_vtimer : (void *)&ua_vblank;
+    s_arm.count = (uint32_t *)(uintptr_t)&s_ua_count;
+    s_arm.object = s_arm.rc[0] = s_arm.rc[1] = s_arm.rc[2] = MC_SENTINEL;
+    s_block.thread = kind;
+    s_block.self_argp = &s_arm;
+    s_block.start_result = start_result;
+    const SceUID uid = load(case_id);
+    if (uid < 0 || query(uid) != 0u) {
+        if (uid >= 0) {
+            sceKernelUnloadModule(uid);
+        }
+        skip(case_id, UA_WORDS, (uint32_t)uid);
+        return;
+    }
+    const uint32_t base = s_info.text_addr;
+    const uint32_t size = (s_info.text_size + s_info.data_size + s_info.bss_size + 255u) & ~255u;
+    hle_step(case_id);
+
+    put(start(uid, &status, NULL));
+    put(status);
+    put(s_arm.rc[0]);
+    put(s_arm.rc[1]);
+    put(s_arm.rc[2]);
+    put(s_arm.object);
+    const uint32_t *const words = (const uint32_t *)(uintptr_t)s_arm.code;
+    const unsigned count = s_arm.code_words <= sizeof(code) / sizeof(code[0]) ? s_arm.code_words : 0u;
+    const void *handler = own ? (const void *)(words + (kind == MC_ARM_ALARM ? 0u : kind == MC_ARM_VTIMER ? 6u : 12u))
+                              : (const void *)s_arm.handler;
+    if (own) {
+        memcpy(code, words, count * sizeof(code[0]));
+        if (kind == MC_ARM_VBLANK && s_arm.object < MC_VBLANK_SUBS) {
+            sceKernelDisableSubIntr(PSP_VBLANK_INT, (int)s_arm.object);
+            s_ua_count = 0u;
+        }
+    }
+    put(now_us() - s_arm.armed_at);
+    put(stop(uid, &status));
+    put(status);
+    put((uint32_t)sceKernelUnloadModule(uid));
+    SceUID hold = (SceUID)MC_SENTINEL;
+    uint32_t intact = MC_SENTINEL;
+    if (own) {
+        hold = sceKernelAllocPartitionMemory(PSP_MEMORY_PARTITION_USER, "nk_ua_hold", PSP_SMEM_Addr, size,
+                                             (void *)(uintptr_t)base);
+        intact = hold >= 0 && count != 0u && memcmp(code, words, count * sizeof(code[0])) == 0 ? 1u : 0u;
+        if (intact == 0u) {
+            ua_end(kind, ended);
+            ended_early = 1u;
+        }
+    }
+    const uint32_t count_gone = s_ua_count;
+    const uint32_t gone = now_us() - s_arm.armed_at;
+    if (gone > s_ua_slowest) {
+        s_ua_slowest = gone;
+    }
+    put(gone);
+    put(by_address(s_words[MC_W_ANCHOR]));
+    put((uint32_t)hold);
+    put(intact);
+    put(count_gone);
+    ua_refer(kind, handler);
+    put(own && kind == MC_ARM_VBLANK && intact == 1u && s_arm.object < MC_VBLANK_SUBS
+            ? (uint32_t)sceKernelEnableSubIntr(PSP_VBLANK_INT, (int)s_arm.object) : MC_SENTINEL);
+    sceKernelDelayThread(250000);
+    const uint32_t ran = s_ua_count;
+    put(s_ua_first != 0u ? s_ua_first - s_arm.armed_at : MC_SENTINEL);
+    const unsigned at = s_n;
+    ua_refer(kind, handler);
+    s_n = at + 1u;      /* only what Refer returned */
+    if (ended_early == 0u) {
+        ua_end(kind, ended);
+    }
+    put(ended[0]);
+    put(ended[1]);
+    sceKernelDelayThread(50000);
+    put(s_ua_count);
+    if (own && hold >= 0) {
+        sceKernelFreePartitionMemory(hold);
+    }
+    emit(case_id, UA_WORDS, ran);
+}
+
+static int ua_run(void)
+{
+    armed("ua-alarm", MC_ARM_ALARM, 0, 0u);
+    armed("ua-timer", MC_ARM_VTIMER, 0, 0u);
+    armed("ua-vblank", MC_ARM_VBLANK, 0, 0u);
+    armed("ua-alarm-start-refused", MC_ARM_ALARM, 0, 1u);   /* module_start returns 1: the module goes by itself */
+    armed("ua-alarm-own", MC_ARM_ALARM, 1, 0u);
+    armed("ua-timer-own", MC_ARM_VTIMER, 1, 0u);
+    armed("ua-vblank-own", MC_ARM_VBLANK, 1, 0u);
+    return 1;
+}
+
+#endif /* KS_CASE_UNLOAD_ARMED */
+
+#endif /* KS_MODULE_HELPER */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == KS_CASE_RTC_CALLBACK
+
+/* #5334, hle-rtc-callback (247): sceRtcRegisterCallback and sceRtcUnregisterCallback with callbacks of our own.
+   Only the calls and the state of the callback are looked at: no alarm is set, the clock is not changed, and every
+   notification here is the probe's own sceKernelNotifyCallback. Every callback is taken out again and deleted.
+   PSPSDK has no stub for these four, so the block stands here. */
+__asm__(
+    ".include \"pspimport.s\"\n"
+    "IMPORT_START \"sceRtc\", 0x40010000\n"
+    "IMPORT_FUNC \"sceRtc\", 0xFB3B18CD, sceRtcRegisterCallback\n"
+    "IMPORT_FUNC \"sceRtc\", 0x6A676D2D, sceRtcUnregisterCallback\n"
+    "IMPORT_FUNC \"sceRtc\", 0x81FCDA34, sceRtcIsAlarmed\n"
+    "IMPORT_FUNC \"sceRtc\", 0xC2DDBEB5, sceRtcGetAlarmTick\n"
+    ".text\n");
+/* A second argument, always given, in case the calls take one as scePowerRegisterCallback does. */
+extern int sceRtcRegisterCallback(int first, int second);
+extern int sceRtcUnregisterCallback(int first, int second);
+extern int sceRtcIsAlarmed(void);
+extern int sceRtcGetAlarmTick(uint64_t *tick);
+
+static volatile uint32_t s_rc_seen[4];
+
+static int rc_function(int count, int arg, void *common)
+{
+    s_rc_seen[0] = s_rc_seen[0] + 1u;
+    s_rc_seen[1] = (uint32_t)count;
+    s_rc_seen[2] = (uint32_t)arg;
+    s_rc_seen[3] = (uint32_t)(uintptr_t)common;
+    return 0;
+}
+
+static SceUID rc_make(void)
+{
+    return sceKernelCreateCallback("nk_rc", rc_function, (void *)0x5E1F0031);
+}
+
+static uint32_t rc_in(int uid)
+{
+    return (uint32_t)sceRtcRegisterCallback(uid, 0);
+}
+
+static uint32_t rc_out(int uid)
+{
+    return (uint32_t)sceRtcUnregisterCallback(uid, 0);
+}
+
+/* Four words: Refer's return, 1 when the callback is this thread's, the count and the last argument. */
+static void rc_refer(SceUID uid)
+{
+    SceKernelCallbackInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    put((uint32_t)sceKernelReferCallbackStatus(uid, &info));
+    put(info.threadId == sceKernelGetThreadId() ? 1u : 0u);
+    put((uint32_t)info.notifyCount);
+    put((uint32_t)info.notifyArg);
+}
+
+/* Five words: sceKernelCheckCallback's return, how often the function ran, and what it was given last. */
+static void rc_check(void)
+{
+    for (unsigned i = 0; i < 4u; i++) {
+        s_rc_seen[i] = i == 0u ? 0u : HLE_SENTINEL;
+    }
+    put((uint32_t)sceKernelCheckCallback());
+    for (unsigned i = 0; i < 4u; i++) {
+        put(s_rc_seen[i]);
+    }
+}
+
+static volatile SceUID s_rc_other;
+
+static int rc_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    s_rc_other = rc_make();
+    sceKernelDelayThread(150000);
+    return sceKernelExitDeleteThread(0);
+}
+
+static int rc_run(void)
+{
+    /* An import nobody answers has another second word than the clock's other calls. */
+    hle_step("rc-stubs");
+    static const void *const stubs[] = {(const void *)&sceRtcRegisterCallback, (const void *)&sceRtcUnregisterCallback,
+                                        (const void *)&sceRtcIsAlarmed, (const void *)&sceRtcGetAlarmTick};
+    for (unsigned i = 0; i < 4u; i++) {
+        put(((const volatile uint32_t *)stubs[i])[0]);
+        put(((const volatile uint32_t *)stubs[i])[1]);
+    }
+    emit("rc-stubs", 8, 4u);
+
+    hle_step("rc-alarm-state");
+    static uint64_t tick __attribute__((aligned(16)));
+    tick = 0xA5A5A5A5A5A5A5A5ull;
+    put((uint32_t)sceRtcGetAlarmTick(&tick));
+    put(tick == 0u ? 0u : tick == 0xA5A5A5A5A5A5A5A5ull ? HLE_SENTINEL : 1u);   /* none, not written, a time */
+    emit("rc-alarm-state", 2, (uint32_t)sceRtcIsAlarmed());
+
+    SceUID cb[4];
+    for (unsigned i = 0; i < 4u; i++) {
+        cb[i] = rc_make();
+    }
+    if (cb[0] < 0 || cb[1] < 0 || cb[2] < 0 || cb[3] < 0) {
+        skip("rc-register", 14, (uint32_t)cb[0]);
+        return 0;
+    }
+
+    hle_step("rc-unregister-unknown");
+    emit("rc-unregister-unknown", 0, rc_out(cb[0]));
+
+    /* In, in again, out, out again, in, out. */
+    hle_step("rc-register");
+    const uint32_t first = rc_in(cb[0]);
+    rc_refer(cb[0]);
+    put(rc_in(cb[0]));
+    put(rc_out(cb[0]));
+    put(rc_out(cb[0]));
+    put(rc_in(cb[0]));
+    put(rc_out(cb[0]));
+    put(rc_out(cb[0]));
+    rc_refer(cb[0]);
+    emit("rc-register", 14, first);
+
+    /* In case the callback is the second argument. */
+    hle_step("rc-slot-form");
+    const uint32_t slot = (uint32_t)sceRtcRegisterCallback(0, cb[0]);
+    put((uint32_t)sceRtcUnregisterCallback(0, cb[0]));
+    put((uint32_t)sceRtcRegisterCallback(-1, cb[0]));
+    put((uint32_t)sceRtcUnregisterCallback(-1, cb[0]));
+    put((uint32_t)sceRtcRegisterCallback(1, cb[0]));
+    put((uint32_t)sceRtcUnregisterCallback(1, cb[0]));
+    emit("rc-slot-form", 5, slot);
+
+    hle_step("rc-four");
+    const uint32_t zero = rc_in(cb[0]);
+    put(rc_in(cb[1]));
+    put(rc_in(cb[2]));
+    put(rc_in(cb[3]));
+    put(rc_out(cb[1]));
+    put(rc_out(cb[0]));
+    put(rc_out(cb[3]));
+    put(rc_out(cb[2]));
+    put(rc_out(cb[0]));
+    emit("rc-four", 8, zero);
+
+    /* A notification that waits: does taking the callback out drop it? */
+    hle_step("rc-pending");
+    put(rc_in(cb[0]));
+    put((uint32_t)sceKernelNotifyCallback(cb[0], 0x5150));
+    put((uint32_t)sceKernelGetCallbackCount(cb[0]));
+    const uint32_t out = rc_out(cb[0]);
+    put((uint32_t)sceKernelGetCallbackCount(cb[0]));
+    rc_refer(cb[0]);
+    rc_check();
+    put((uint32_t)sceKernelGetCallbackCount(cb[0]));
+    emit("rc-pending", 14, out);
+
+    hle_step("rc-pending-twice");
+    put(rc_in(cb[0]));
+    put((uint32_t)sceKernelNotifyCallback(cb[0], 0x5151));
+    put(rc_out(cb[0]));
+    put(rc_in(cb[0]));
+    put((uint32_t)sceKernelGetCallbackCount(cb[0]));
+    put((uint32_t)sceKernelNotifyCallback(cb[0], 0x5152));
+    const uint32_t again = rc_out(cb[0]);
+    rc_check();
+    emit("rc-pending-twice", 11, again);
+
+    hle_step("rc-wrong-object");
+    const SceUID sema = sceKernelCreateSema("nk_rc", 0, 1, 1, NULL);
+    const uint32_t wrong = rc_in(sema);
+    put(rc_out(sema));
+    put(rc_in(sceKernelGetThreadId()));
+    put(rc_out(sceKernelGetThreadId()));
+    put(rc_in(0));
+    put(rc_out(0));
+    put(rc_in(-1));
+    put(rc_out(-1));
+    sceKernelDeleteSema(sema);
+    emit("rc-wrong-object", 7, wrong);
+
+    /* Another thread's callback, while the thread waits and after it is gone. */
+    hle_step("rc-other-thread");
+    s_rc_other = -1;
+    const SceUID tid = sceKernelCreateThread("nk_rc", rc_thread, 0x18, 0x1000, PSP_THREAD_ATTR_USER, NULL);
+    uint32_t other = HLE_SENTINEL;
+    if (tid >= 0 && sceKernelStartThread(tid, 0, NULL) >= 0) {
+        sceKernelDelayThread(20000);
+        const SceUID theirs = s_rc_other;
+        other = rc_in(theirs);
+        rc_refer(theirs);
+        put(rc_out(theirs));
+        put(rc_in(theirs));
+        SceUInt timeout = 500000;
+        put((uint32_t)sceKernelWaitThreadEnd(tid, &timeout));
+        sceKernelDelayThread(20000);
+        rc_refer(theirs);
+        put(rc_out(theirs));
+        put(rc_in(theirs));
+        put(rc_out(theirs));
+        put(rc_in(cb[1]));
+        put(rc_out(cb[1]));
+    }
+    emit("rc-other-thread", 16, other);
+
+    /* A callback that is deleted while it is registered. */
+    hle_step("rc-deleted");
+    const uint32_t in = rc_in(cb[2]);
+    put((uint32_t)sceKernelDeleteCallback(cb[2]));
+    put(rc_in(cb[2]));
+    put(rc_out(cb[2]));
+    put(rc_out(cb[2]));
+    put(rc_in(cb[3]));
+    put(rc_out(cb[3]));
+    emit("rc-deleted", 6, in);
+
+    sceKernelDeleteCallback(cb[0]);
+    sceKernelDeleteCallback(cb[1]);
+    sceKernelDeleteCallback(cb[3]);
+    return 1;
+}
+
+#endif /* KS_CASE_RTC_CALLBACK */
+
 static int hle_run(void)
 {
-#if PSP_ORACLE_CASE == KS_CASE_IO_EOF
+#if KS_SDK6
+    sdk6_declare();
+#endif
+#if KS_THREAD_TIME
+    return tt_run();
+#elif KS_MODULE_CALLS
+    return mc_run();
+#elif PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
+    return me_run();
+#elif PSP_ORACLE_CASE == KS_CASE_MODULE_SELF_LIVE
+    return ml_run();
+#elif PSP_ORACLE_CASE == KS_CASE_UNLOAD_ARMED
+    return ua_run();
+#elif PSP_ORACLE_CASE == KS_CASE_RTC_CALLBACK
+    return rc_run();
+#elif PSP_ORACLE_CASE == KS_CASE_IO_EOF
     ke_io();
     return 1;
 #elif PSP_ORACLE_CASE == KS_CASE_IO_UMD_EOF

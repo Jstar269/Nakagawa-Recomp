@@ -15,6 +15,13 @@ else()
     add_compile_options(-Wall -Wextra -Werror)
 endif()
 
+if(APPLE)
+    # Files define _POSIX_C_SOURCE / _XOPEN_SOURCE for Linux; on macOS those macros
+    # hide BSD/Darwin declarations (flock, O_NOFOLLOW, st_mtimespec, MAP_ANONYMOUS,
+    # pthread_get_stackaddr_np, etc.) unless _DARWIN_C_SOURCE is also defined.
+    add_compile_definitions(_DARWIN_C_SOURCE)
+endif()
+
 # Application identity (#3395; docs/FORKING.md, "Give your build its own name"), as in the
 # Makefile: APP_NAME (the display name) and APP_ID (the application ID, such as Example.Port)
 # rename the build, so it installs and runs beside a Nakagawa Recomp install. With neither set
@@ -68,6 +75,7 @@ set(CORE_SOURCES
     src/core/nk_pgf_host.c
     src/rt/pgf_public.c
     src/rt/texrepl.c
+    src/rt/texrepl_dds.c
     src/core/nk_iso.c
     src/core/nk_library.c
     src/core/nk_launch.c
@@ -353,6 +361,7 @@ add_executable(test_player_state
     tests/native/test_player_state.c
     tests/native/native_test_isolation.c
     src/player/player_state.c
+    src/player/cheat_db.c
     src/player/discord_presence.c
     src/player/cover_art.c
     src/player/input_settings.c
@@ -890,6 +899,7 @@ add_executable(test_cover_art
     tests/native/native_test_isolation.c
     src/player/package_builder.c
     src/player/cover_art.c
+    src/player/steam_art.c
     src/ui/nk_ui_image.c
 )
 target_include_directories(test_cover_art PRIVATE
@@ -1037,20 +1047,16 @@ endif()
 # runs them on its target too: on Android the coroutine test exercises the stack-switch backend
 # bionic needs and the FP test the AArch64 FPCR window, on the device's own CPU.
 set(NK_RUNTIME_SELFTEST_C_OPTIONS $<$<NOT:$<C_COMPILER_ID:MSVC>>:-fno-strict-aliasing>)
-# src/rt/sr_coro.c builds on Windows (fibers), Linux (ucontext) and Android (stack switch), not
-# on macOS: its stack-switch assembly is ELF-only, and its ucontext route lacks the
-# _XOPEN_SOURCE that Apple's <ucontext.h> requires. The macOS port is #329.
-if(NOT APPLE)
-    add_executable(test_sr_coro tests/native/sr_coro_selftest.c src/rt/sr_coro.c)
-    target_include_directories(test_sr_coro PRIVATE src/rt src/core)
-    target_compile_options(test_sr_coro PRIVATE ${NK_RUNTIME_SELFTEST_C_OPTIONS})
-    if(WIN32)
-        target_link_libraries(test_sr_coro PRIVATE psapi)
-    else()
-        target_link_libraries(test_sr_coro PRIVATE m)
-    endif()
-    add_test(NAME sr_coro_test COMMAND test_sr_coro)
+# src/rt/sr_coro.c builds on Windows (fibers), Linux (ucontext), Android and macOS (stack switch).
+add_executable(test_sr_coro tests/native/sr_coro_selftest.c src/rt/sr_coro.c)
+target_include_directories(test_sr_coro PRIVATE src/rt src/core)
+target_compile_options(test_sr_coro PRIVATE ${NK_RUNTIME_SELFTEST_C_OPTIONS})
+if(WIN32)
+    target_link_libraries(test_sr_coro PRIVATE psapi)
+else()
+    target_link_libraries(test_sr_coro PRIVATE m)
 endif()
+add_test(NAME sr_coro_test COMMAND test_sr_coro)
 if(NOT WIN32 AND NOT ANDROID AND NOT APPLE
         AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
     # x86-64 and AArch64 System V (ELF) hosts, as in mk/selftests.mk. Android builds the
@@ -1153,6 +1159,7 @@ if(BUILD_PLAYER)
         src/core/nk_achievements.c
         ${NK_RCHEEVOS_PLAYER_SOURCES}
         src/player/cover_art.c
+        src/player/steam_art.c
         src/player/adhoc_servers.c
         src/core/nk_adhoc_lan_host.c
         src/player/cheat_db.c
@@ -1414,6 +1421,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/cheats.c
     src/core/nk_cheats.c
     src/rt/ge_capture.c
+    src/rt/ge_thread.c
     src/rt/vfpu_interp.c
     src/rt/hle.c
     src/rt/hle_audio.c
@@ -1456,6 +1464,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/sr_coro.c
     src/rt/iso_public.c
     src/rt/iso_dir_walk.c
+    src/rt/iso_mods.c
     src/rt/pgd.c
     src/core/nk_psp_crypto.c
     src/core/nk_psp_keystore.c
@@ -1486,6 +1495,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/gpu_sdl3vk/tex_scale.c
     src/rt/gpu_sdl3vk/glyph_recon.c
     src/rt/texrepl.c
+    src/rt/texrepl_dds.c
     src/core/nk_zip.c
     src/core/nk_psp_inflate.c
     third_party/xbrz/xbrz.c
@@ -1493,6 +1503,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/gpu_sdl3vk/ace_smooth.c
     src/rt/gpu_sdl3vk/ace_hud.c
     src/rt/gpu_sdl3vk/fsr1_pass.c
+    src/rt/gpu_sdl3vk/hdr_pass.c
     src/rt/gpu_sdl3vk/anime4k_pass.c
     src/core/nk_input_profile.c
     src/core/nk_font.c
@@ -1690,7 +1701,16 @@ function(nk_add_title_runtime target package_dir title_id)
     set(elf_visibility "")
     if(NOT WIN32 AND NOT APPLE)
         set(elf_visibility -fvisibility=hidden)
+        # Every object takes this list, and so the Makefile's third Android flag: atomic operations
+        # inline instead of a helper call each (#4665). An x86-64 Clang has no such option.
+        if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+            list(APPEND elf_visibility -mno-outline-atomics)
+        endif()
     endif()
+
+    # The Makefile's FP_CONTRACT_FLAG, for every object of the title (#5863): arm64 has a joined
+    # multiply-add, and it rounds once where x86-64 rounds twice.
+    set(fp_contract -ffp-contract=off)
 
     # The runtime proper: the Makefile's CFLAGS, with RT_NK_UI_FLAGS and HLE_INCLUDES, which add
     # only include paths and the NK_UI_WITH_* switches the UI files read. The top-level -Werror
@@ -1703,7 +1723,7 @@ function(nk_add_title_runtime target package_dir title_id)
         "${root}/third_party/clay" "${root}/src/rt/atrac3p" "${root}/src/rt/atrac3p/libavcodec"
         "${root}/src/rt/atrac3p/libavutil" "${package_dir}")
     target_compile_options(${target}_rt PRIVATE ${runtime_opt} -fno-strict-aliasing -Wno-error
-        ${elf_visibility})
+        ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_rt PRIVATE ${rt_defs} NK_UI_WITH_SDL NK_UI_WITH_SDL3
         NK_UI_WITH_SDL_TTF NK_UI_WITH_VULKAN)
     target_link_libraries(${target}_rt PRIVATE SDL3::SDL3)
@@ -1715,7 +1735,8 @@ function(nk_add_title_runtime target package_dir title_id)
     # RT_GE_O: GE_CFLAGS.
     add_library(${target}_ge OBJECT "${root}/${NK_RUNTIME_GE_SOURCE}")
     target_include_directories(${target}_ge PRIVATE "${root}/src/rt")
-    target_compile_options(${target}_ge PRIVATE -O2 -fno-math-errno -Wno-error ${elf_visibility})
+    target_compile_options(${target}_ge PRIVATE -O2 -fno-math-errno -Wno-error ${fp_contract}
+        ${elf_visibility})
     target_compile_definitions(${target}_ge PRIVATE SR_SDL3VK SR_FLIGHT_RECORDER_LINKED)
 
     # The ATRAC3+ import and its bridge: CFLAGS plus the import's include paths.
@@ -1724,7 +1745,7 @@ function(nk_add_title_runtime target package_dir title_id)
         "${root}/src/rt/atrac3p" "${root}/src/rt/atrac3p/libavcodec"
         "${root}/src/rt/atrac3p/libavutil")
     target_compile_options(${target}_atrac PRIVATE ${runtime_opt} -fno-strict-aliasing -Wno-error
-        ${elf_visibility})
+        ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_atrac PRIVATE ${rt_defs})
     target_link_libraries(${target}_atrac PRIVATE SDL3::SDL3)
 
@@ -1741,20 +1762,21 @@ function(nk_add_title_runtime target package_dir title_id)
     target_include_directories(${target}_h264 PRIVATE "${root}/src/rt/h264_ffmpeg_sub"
         "${root}/src/rt")
     target_compile_options(${target}_h264 PRIVATE ${runtime_opt} -fno-strict-aliasing -w -std=c11
-        ${h264_symbols} ${elf_visibility})
+        ${h264_symbols} ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_h264 PRIVATE ${h264_defs})
     add_library(${target}_h264_api OBJECT ${h264api})
     target_include_directories(${target}_h264_api PRIVATE "${root}/src/rt/h264_ffmpeg_sub"
         "${root}/src/rt")
     target_compile_options(${target}_h264_api PRIVATE ${runtime_opt} -fno-strict-aliasing -Wall
-        -Wextra -Wno-error -std=c11 ${h264_symbols} ${elf_visibility})
+        -Wextra -Wno-error -std=c11 ${h264_symbols} ${fp_contract} ${elf_visibility})
     target_compile_definitions(${target}_h264_api PRIVATE ${h264_defs})
 
     # Generated C: PACKAGE_RECOMP_OPT with RECOMP_FLAGS, and the package directory on the include
     # path. A unit codegen gave a lower level takes it last, so it wins, as RECOMP_UNIT_OPT does.
     add_library(${target}_gen OBJECT ${generated})
     target_include_directories(${target}_gen PRIVATE "${package_dir}" "${root}/src/rt")
-    target_compile_options(${target}_gen PRIVATE ${recomp_opt} ${recomp_flags} ${elf_visibility})
+    target_compile_options(${target}_gen PRIVATE ${recomp_opt} ${recomp_flags} ${fp_contract}
+        ${elf_visibility})
     target_compile_definitions(${target}_gen PRIVATE SR_SDL3VK SR_FLIGHT_RECORDER_LINKED)
     foreach(pair IN LISTS unit_fallbacks)
         string(REGEX MATCH "^(.*)=(-O[0-3sgz]?)$" _ "${pair}")
@@ -1765,6 +1787,8 @@ function(nk_add_title_runtime target package_dir title_id)
         $<TARGET_OBJECTS:${target}_rt> $<TARGET_OBJECTS:${target}_ge>
         $<TARGET_OBJECTS:${target}_atrac> $<TARGET_OBJECTS:${target}_h264>
         $<TARGET_OBJECTS:${target}_h264_api> $<TARGET_OBJECTS:${target}_gen>)
+    # The caller's own sources (android/app adds nk_android_title.c) take the same rule.
+    target_compile_options(${target} PRIVATE ${fp_contract})
     target_link_libraries(${target} PRIVATE SDL3::SDL3 vulkan m)
     if(elf_visibility)
         # The caller's own sources (android/app adds nk_android_title.c) take the same visibility.

@@ -27,7 +27,7 @@ native-core-objects-player:
 define PLAYER_STATE_TEST_BIN_CMD
 $(CC) -std=c99 -Wall -Wextra -DNK_TITLE_MANIFEST_TEST_SEAMS -DNK_SAVES_TEST_SEAMS -DNK_PLAYER_STATE_TEST_SEAMS -DPYTHON_VERSION_PROBE_TIMEOUT_MS=120000 -Isrc/core -Isrc/core/generated -Isrc/rt -Isrc/player -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 	$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/player/input_settings.c src/player/player_state.c src/player/discord_presence.c src/player/cover_art.c src/player/iso_reader.c src/player/package_builder.c src/player/setup_staging.c \
-	src/core/nk_adhoc_lan_host.c tests/native/native_test_isolation.c tests/native/test_player_state.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_player_state$(EXE_EXT)
+	src/core/nk_adhoc_lan_host.c src/player/cheat_db.c tests/native/native_test_isolation.c tests/native/test_player_state.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_player_state$(EXE_EXT)
 endef
 
 define INPUT_SETTINGS_TEST_BIN_CMD
@@ -66,7 +66,7 @@ LOOPBACK_TEST_LIBS := $(if $(filter windows,$(NK_TARGET_OS)),-lws2_32,)
 # The cover art route test decodes the cover it installed with the library page's own PNG
 # decoder (src/ui/nk_ui_image.c, #4776).
 define COVER_ART_TEST_BIN_CMD
-$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/cover_art.c -Isrc/ui src/ui/nk_ui_image.c \
+$(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/cover_art.c src/player/steam_art.c -Isrc/ui src/ui/nk_ui_image.c \
 	tests/native/native_test_isolation.c tests/native/test_cover_art.c $(PLAYER_EXTRA_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_cover_art$(EXE_EXT)
 endef
 

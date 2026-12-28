@@ -491,7 +491,8 @@ bool nk_title_manifest_aot_package_cache_identity(
  *   runtime_source_digest  cache.key.native.components: the runtime, core and
  *                          player C sources, the Makefile and assets/vfpu
  *                          (tools/nk_core/package_cache.py source_tree_digest)
- *   analyzer_sha256        cache.key.aot.components: tools/analyze.py and tools/analyze_cfg.py
+ *   analyzer_sha256        cache.key.aot.components: tools/analyze.py and the other project files
+ *                          that decide the generated code (package_cache.ANALYZER_SOURCES)
  *   codegen_sha256         cache.key.aot.components: tools/codegen.py
  *   planner_sha256         cache.codegen_options: tools/title_codegen_plan.py
  *
@@ -529,6 +530,13 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
                                                   const char *enhancement_package_id,
                                                   NkPackageBuildIdentity *out);
 
+/* Whether one package of a game (as above) was built from the disc image at iso_path: *matches
+ * is true when the image holds the executable and modules the package records. False when there
+ * is no package or it records no source media. Read the image afresh before rebuilding. */
+bool nk_title_manifest_aot_package_source_disc(const char *user_data_root, const char *disc_id,
+                                               const char *enhancement_package_id,
+                                               const char *iso_path, bool *matches);
+
 bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
                                      const NkPackageBuildIdentity *b);
 
@@ -552,12 +560,21 @@ extern bool (*nk_title_manifest_test_folder_usable)(const char *path);
    installed package's move aside, 2 the new one's move into place, 4 the old one's move back
    after that fails, 8 the packages folder's sync after both moves (0 turns it off). */
 void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
+/* Stands in for the free space Import reads before it copies (NULL: the real one). */
+extern bool (*nk_title_manifest_test_available_bytes)(const char *path, uint64_t *available);
+/* Fail the writes of Import's staging copy with this errno (0 turns it off). */
+extern int nk_title_manifest_test_import_write_error;
+/* Advance only the display memo's clock, leaving the file identity intact. */
+extern unsigned nk_title_manifest_test_media_age_seconds;
 /* Runs where the inbox comparison has its result and is about to read every input's
    stamp again before giving it. */
 void nk_title_manifest_test_set_android_inbox_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
 /* How many files package_hash_file has hashed in this process. */
 size_t nk_title_manifest_test_hashed_files(void);
+/* The opens ahead of the source digest (#4820): the threads to open on (0: as many as it chooses,
+   1: no opens ahead), and what runs just before and after each open, on the opening thread. */
+void nk_title_manifest_test_source_opens(size_t threads, void (*hook)(bool entering));
 bool nk_title_manifest_test_package_cache_entry(uint64_t *out_catalog_epoch,
                                                 char out_status_identity[65]);
 bool nk_title_manifest_test_source_iso_path_valid(const char *path);

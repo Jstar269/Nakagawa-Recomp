@@ -20,23 +20,30 @@ Derived work below uses the `derived-translated` classification
 
 The following sources refer to PPSSPP revision `22ceb12c0afa96a801a48feb4f9f69bcbb986d19`.
 The updater reader and both adapted tables are `derived-translated`, conveyed under GPL-3.0-or-later.
-Codex wrote the C implementation and its project-specific interface, staging and tests.
+Codex wrote the C implementation and its project-specific interface, staging and tests. Claude Code added the
+file lists of newer updaters ([#5341](https://github.com/Jstar269/nakagawa-recomp/issues/5341)); for them the sources are
+PPSSPP `v2.0` (`30ac244e064748164c2ea4a135a597761aa1ab63`), where the first and third file below are unchanged.
 
 - `nk_psp_psar_fonts.c` is derived-translated from the archive descriptions in `docs/PsarFileFormat.md`,
   `Core/ELF/PBPReader.h` and `Core/Util/PSARUnpack.cpp` (PPSSPP Project, GPL-2.0-or-later).
   `nk_psp_psar_fonts.h` is the project's own interface.
-  The reader uses bounded unbuffered reads, refuses indirect names and never reads past a record for
-  decryption. Only the 18 named fonts go through zlib and the project's PGF and slot checks.
-- `nk_psp_builtin_keys.c` and `.h` expose two isolated arrays via accessors. `psar_updater_key` serializes
+  The reader uses bounded unbuffered reads and never reads past a record for decryption. A file number counts only
+  when a file list the reader opened gives it to one of the 18 fonts. It opens the lists of the common group and the
+  first PSP model, by their fixed names, and unlike PPSSPP never tries a payload to see whether it is a list. Only the
+  lists and the 18 named fonts go through zlib, and the fonts through the project's PGF and slot checks. Its DES is
+  written from FIPS 46-3 and checked against OpenSSL; the constants are the standard's.
+- `nk_psp_builtin_keys.c` and `.h` expose three isolated arrays via accessors. `psar_updater_key` serializes
   the raw words of `g_keyUPDATER_PSAR` from `Core/ELF/PrxDecrypter.cpp` (PPSSPP Project, GPL-2.0-or-later)
   in little-endian order. The reader expands this block recipe using the existing KIRK row 0x51.
   `psar_demangle_key` is the outer AES-CBC header key from row 0x55 of `ext/libkirk/kirk_engine.c`
   (KIRK-ENGINE by Draan and contributors, GPL-3.0-or-later), selected by `Core/Util/PSARUnpack.cpp`.
-  Neither array is in the game recipes, key-file schema or flat KeyStore values.
+  `psar_list_keys` serializes the first five sets of `kTableKeys` from `Core/Util/PSARUnpack.cpp` (PPSSPP Project,
+  GPL-2.0-or-later): each DES key big-endian, high word first, then its initial vector. No version selects the sixth
+  set, so it was left out. None of these arrays is in the game recipes, key-file schema or flat KeyStore values.
 - `nk_psp_prx.c` and `.h` expose the existing authenticated type 0/1 operation for one bounded block.
   `nk_psp_container.c` and `.h` expose only the fixed disc updater's extent to this reader.
-  The game route still refuses updater paths, tags and forms. No version-1 recipe, name-list tables,
-  console values or firmware bytes were added.
+  The game route still refuses updater paths, tags and forms. No version-1 recipe, console values or firmware
+  bytes were added. The lists use the block recipe above; the code has no recipe for a list with another tag.
 
 ## Built-in key tables (`LOCAL DELTA`)
 
@@ -161,7 +168,8 @@ it; the phase-1 disc route then runs unchanged.
   allocation in `pgd_open`. The DNAS table, `sceDrmBBMacFinal2`, `bbmac_getkey` and block decryption
   are unchanged from the pin above. LOCAL DELTA: require the game's key, check both header MACs before
   parsing the descriptor, bound padded ciphertext to the ISO member and read one block at a time.
-  Console-bound types return `CONTEXT_REQUIRED`. The ioctl reports every setup failure, a failed MAC
+  For DRM type 2, disc PGD and PSP-EDAT use the type-2 MAC and cipher above with the user's own
+  Fuse ID (#5126). Without it they return `CONTEXT_REQUIRED`. The ioctl reports every setup failure, a failed MAC
   included, as `0x80510204`; the named boundary line keeps the cause. This mapping is
   PPSSPP-derived, not PSP-measured.
 - PSP-EDAT data ([#5124](https://github.com/Jstar269/nakagawa-recomp/issues/5124)), 2026-12-19,
@@ -178,7 +186,9 @@ it; the phase-1 disc route then runs unchanged.
   already ported in `nk_psp_amctrl.c`. The format notes in `docs/pkg_notes.md` (SHA-256
   `1046ebeeab5d340590ba8d1aa4e9129ba8727326d5656c2db331e64ad9a762b8`) were read for the layout. No line
   was copied, and no key value was added: the reader uses `dnas_key1A90` and the keyvault rows and
-  amctrl constants listed above. LOCAL DELTA: an EDAT that wraps no PGD stops as `EDATA_NOT_DATA`
+  amctrl constants listed above. The start that `0x04100002` sets for a disc member's PGD, by pointer
+  or as the value itself, follows `__IoIoctl` at PPSSPP `3bc60270eae3069f13dfbfdb7292a7e1375de6f6`
+  (#5928; no line copied). LOCAL DELTA: an EDAT that wraps no PGD stops as `EDATA_NOT_DATA`
   where PPSSPP reads it as plain bytes; only the game's own disc member or a Memory Stick file opened
   read-only is decrypted; the PGD's base offset, data offset and padded size are bounded to the stored
   file in 64-bit arithmetic; and each failure is named once (`EDATA_*`). PPSSPP-derived, not
@@ -199,6 +209,34 @@ it; the phase-1 disc route then runs unchanged.
   temporary file and renamed into place with progress and cancel. Project-authored in the same file: the PBP
   identification, the PSOne Classic (`PSONE_CLASSIC_UNSUPPORTED`) and firmware refusals before any key lookup, and the
   ISO9660/`PARAM.SFO` check of the result (ECMA-119 and the PBP/SFO layouts).
+
+## Encrypted saves (`nk_psp_savecrypt.*`, `LOCAL DELTA`, [#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577))
+
+Reading a save that a PSP encrypted: the modes 1, 3 and 5 of a data file, its hash in PARAM.SFO's `SAVEDATA_FILE_LIST`
+and the hashes in `SAVEDATA_PARAMS`. `derived-translated`; nothing calls it yet, and the six mask entries it names have
+no built-in value.
+
+- Upstream: Yakumo, `https://github.com/TeamGDB/Yakumo`, revision `0a506b81af44f4c70a3a197e81795891f5567968`,
+  `profiles/mhp3rd/host/save_data/savedata_crypto.cpp` (SHA-256
+  `48a3d9ed1e427e45ab5f53a55e7b93cb095ffda6a00dfc8b512ac68d1d3e469b`, blob
+  `f26a4abc57df9fabf995705e00bbb95e3e7e6ba4`) and `savedata_crypto.hpp` (SHA-256
+  `32bf165b4ca6175cce324824847ec5dfcd14d759931b0b8174968498f923bef0`, blob
+  `5054146b5b3c8f2d25573b886de2e6cd3b3aedc1`).
+- Notice: neither file has one of its own. The revision's `LICENSE` (blob `4169d16e1543d7e1d4a5df1840eb7f38d6968494`)
+  is the MIT License, Copyright (c) 2026 PSPRecomp contributors and Copyright (c) 2026 Yakumo contributors.
+  `nk_psp_savecrypt.c` carries its text and both lines; the translated files are conveyed as GPL-3.0-or-later.
+- What was translated: the key slots and masks of each mode (`parameters`), `mode_hash`, `cmac`, `apply_stream`,
+  `decrypt_data`, `data_file_hash`, `mode_from_flags`, `verify_param_sfo` and the layout constants of the header.
+- Key values: none was taken. The upstream file holds fifteen as text; they were masked before the file was read, and
+  the unit names KeyStore entries instead (`kirk.keyvault.N` and `savedata.mask_2` to `savedata.mask_7`, whose numbers
+  are the upstream's).
+- LOCAL DELTA: C over this project's `kirk4` and `kirk7`; only the reading direction (`encrypt_data` and
+  `sign_param_sfo` are not ported); a file that is not a header and whole blocks, one over 64 MiB, and modes 3 and 5
+  without a game key are refused; the key stream and the hash run in parts of 2 KiB; hashes are compared in full; a
+  missing key fails by name; a PARAM.SFO that is not whole blocks is refused; and the unit wipes its own copies of what
+  is derived from keys.
+- Evidence: Yakumo-derived, not PSP-measured. `tests/native/savecrypt_selftest.c` uses keys made up in the test;
+  its encrypting side, which exists only there, follows the upstream's `encrypt_data` and `sign_param_sfo`.
 
 ## Restoration source
 
@@ -284,7 +322,8 @@ expect of each code form follows PPSSPP's reading of it.
 - LOCAL DELTA: The runtime follows the sector-local record walk in `ISOFileSystem::ReadDirectory`
   and the physical starting sector in `GetFileInfo` and `GetDirListing`. It retains the project's
   strict raw-extent spelling check (`parseLBN` is the behavior reference). It checks byte spans
-  and refuses malformed directories. No upstream code was copied verbatim.
+  and refuses a directory with a wrong record length; another damaged record costs only its own
+  file. No upstream code was copied verbatim.
 - The pin has no Joliet, Rock Ridge or multi-extent implementation. The extension decoders and
   section mapping follow ECMA-119 (volume descriptors, directory records and file sections),
   the Joliet supplementary volume descriptor and IEEE P1281/P1282 (SUSP and RRIP).

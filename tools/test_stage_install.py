@@ -10,8 +10,10 @@ import contextlib
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import struct
@@ -22,6 +24,7 @@ import tempfile
 from unittest import mock
 import unittest
 import zipfile
+import zlib
 
 TOOLS = Path(__file__).resolve().parent
 if str(TOOLS) not in sys.path:
@@ -100,6 +103,30 @@ def _nested_stager(target: Path) -> list[str]:
     return sorted(_fake_stager(target) + nested)
 
 
+@contextlib.contextmanager
+def _failing_moves(blocked):
+    """Every rename or replace for which ``blocked(source, target)`` is true fails, as when another program
+    holds a file."""
+    real_rename, real_replace = Path.rename, os.replace
+
+    def rename(source, target):
+        if blocked(source, Path(target)):
+            raise PermissionError(13, "held by another program")
+        return real_rename(source, target)
+
+    def replace(source, target, **options):
+        if blocked(Path(source), Path(target)):
+            raise PermissionError(13, "held by another program")
+        return real_replace(source, target, **options)
+
+    with mock.patch.object(Path, "rename", rename), mock.patch.object(os, "replace", replace):
+        yield
+
+
+def _staged(path: Path) -> bool:
+    return path.parent.name.startswith(".staging-")
+
+
 class FixtureRepoTests(unittest.TestCase):
     def test_fixture_repo_ignores_an_inherited_git_dir_and_index(self):
         """A suite run from a Git hook inherits GIT_DIR and GIT_INDEX_FILE; the fixture commit must still land
@@ -159,27 +186,178 @@ class InstallTests(unittest.TestCase):
         self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player v2")
         self.assertFalse((dest / "bin.old").exists())
 
+    def test_a_failed_marker_replacement_removes_an_icon_that_was_absent(self):
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        icon = dest / "nakagawa.ico"
+        icon.unlink()
+        with _failing_moves(lambda source, target: _staged(source) and target.name == stage_install.MARKER), \
+                self.assertRaisesRegex(stage_install.InstallError, "INSTALL_IN_USE"):
+            stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertFalse(icon.exists())
+
+    def test_a_blocked_icon_restore_keeps_the_previous_icon_for_retry(self):
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        icon = dest / "nakagawa.ico"
+        icon.write_bytes(b"previous icon")
+        old = dest / "nakagawa.ico.old"
+
+        def blocked(source, target):
+            return target.name == stage_install.MARKER or source == old
+
+        with _failing_moves(blocked), self.assertRaisesRegex(stage_install.InstallError, "INSTALL_OLD_COPY_MOVED"):
+            stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertEqual(old.read_bytes(), b"previous icon")
+        with _failing_moves(lambda source, target: target.name == stage_install.MARKER), \
+                self.assertRaisesRegex(stage_install.InstallError, "INSTALL_IN_USE"):
+            stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertEqual(icon.read_bytes(), b"previous icon")
+        self.assertFalse(old.exists())
+
     def test_a_first_install_interrupted_between_its_swaps_stays_owned(self):
         """A fresh folder that got its new bin/ but not source/ can still be staged again or uninstalled."""
         dest = self.root / "install"
-        real = stage_install._replace_owned
-        calls = []
 
-        def second_swap_fails(staged, final, carry=()):
-            calls.append(final.name)
-            if len(calls) == 2:
-                raise stage_install.InstallError("INSTALL_IN_USE: injected for the test")
-            real(staged, final, carry)
+        def blocked(source, target):
+            # source/ cannot take its place and bin/ cannot go back, which is also what a stopped run leaves.
+            return (source.name, target.name) == ("source", "source") or (source.name == "bin" and _staged(target))
 
-        with mock.patch.object(stage_install, "_replace_owned", second_swap_fails), \
-                self.assertRaisesRegex(stage_install.InstallError, "INSTALL_IN_USE"):
+        with _failing_moves(blocked), self.assertRaisesRegex(stage_install.InstallError, "INSTALL_OLD_COPY_MOVED"):
             stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
-        self.assertEqual(calls, ["bin", "source"])
         self.assertTrue((dest / "bin" / "nakagawa_player.exe").is_file())
         self.assertFalse((dest / "source").exists())
         self.assertIn(dest.resolve() / "bin", stage_install.plan_uninstall(dest)["remove"])
         stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
         self.assertTrue((dest / "source" / "tools" / "nk_cli.py").is_file())
+
+    def _update_with_failing_renames(self, dest: Path, *broken: str) -> str:
+        """Stage v2 over ``dest`` while every rename whose source folder is named in ``broken`` and whose
+        new name is ``bin`` fails, as when a virus scanner holds a file; return the refusal."""
+        self.player.write_bytes(b"player v2")
+        real = Path.rename
+
+        def rename(source, target):
+            if Path(target).name == "bin" and source.name in broken:
+                raise PermissionError(13, "held by another program")
+            return real(source, target)
+
+        with mock.patch.object(Path, "rename", rename), \
+                self.assertRaises(stage_install.InstallError) as refused:
+            stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertEqual([path.name for path in dest.iterdir() if path.name.startswith(".staging")], [])
+        return str(refused.exception)
+
+    def test_an_update_whose_second_rename_fails_puts_the_old_copy_back(self):
+        """#5962: bin/ was gone until the next try."""
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self._make_portable(dest / "bin")
+        message = self._update_with_failing_renames(dest, "bin")
+        self.assertIn("INSTALL_IN_USE", message)
+        self.assertIn("The old one is still there", message)
+        self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player")
+        self.assertTrue((dest / "bin" / "data" / "saves" / "UCUS00000.sav").is_file())
+        self.assertFalse((dest / "bin.old").exists())
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self._assert_portable_kept(dest)
+
+    def test_an_update_that_cannot_put_the_old_copy_back_says_where_it_is_and_never_deletes_it(self):
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        old = dest.resolve() / "bin.old"
+        message = self._update_with_failing_renames(dest, "bin", "bin.old")
+        self.assertIn("INSTALL_OLD_COPY_MOVED", message)
+        self.assertIn(f"The old one is in {old}.", message)
+        self.assertEqual((old / "nakagawa_player.exe").read_bytes(), b"player")
+        # The next try found no bin/ and deleted the leftover, the only copy, before its own renames.
+        self.assertIn(str(old), self._update_with_failing_renames(dest, "bin", "bin.old"))
+        self.assertEqual((old / "nakagawa_player.exe").read_bytes(), b"player")
+        # A try that can rename the leftover back but not the new folder ends with the old copy in place.
+        self.assertIn("The old one is still there", self._update_with_failing_renames(dest, "bin"))
+        self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player")
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player v2")
+        self.assertFalse(old.exists())
+
+    def test_a_first_install_that_fails_leaves_no_half_copy(self):
+        dest = self.root / "install"
+        with _failing_moves(lambda source, target: _staged(source) and target.name == "source"), \
+                self.assertRaises(stage_install.InstallError) as refused:
+            stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertIn("INSTALL_IN_USE: the new source folder", str(refused.exception))
+        self.assertNotIn("old one", str(refused.exception))
+        self.assertEqual([path.name for path in dest.iterdir()], [stage_install.MARKER])
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertTrue((dest / "source" / "tools" / "nk_cli.py").is_file())
+
+    def test_a_new_bin_that_cannot_go_back_is_named_and_the_users_data_is_never_deleted(self):
+        """The undo fails too. The data already in the new bin/ must not follow it into the staging folder,
+        which is deleted."""
+        for stuck in ("data", "bin"):
+            with self.subTest(stuck=stuck):
+                dest = self.root / f"install-{stuck}"
+                self.player.write_bytes(b"player")
+                stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+                self._make_portable(dest / "bin")
+                self.player.write_bytes(b"player v2")
+
+                def blocked(source, target, stuck=stuck):
+                    if source.name == "portable.txt":
+                        return target.parent.name == "bin"
+                    if stuck == "data":
+                        return source.name == "data" and target.parent.name == "bin.old"
+                    return source.name == "bin" and _staged(target)
+
+                with _failing_moves(blocked), self.assertRaises(stage_install.InstallError) as refused:
+                    stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+                message = str(refused.exception)
+                self.assertIn("INSTALL_OLD_COPY_MOVED: portable.txt could not be moved into the new bin folder", message)
+                self.assertIn(f"The old one is in {dest.resolve() / 'bin.old'}.", message)
+                self.assertNotIn("rename that folder", message)  # a new bin/ is in the way
+                self.assertEqual((dest / "bin.old" / "nakagawa_player.exe").read_bytes(), b"player")
+                holder = dest / ("bin" if stuck == "data" else "bin.old")
+                self.assertEqual((holder / "data" / "saves" / "UCUS00000.sav").read_bytes(), b"save")
+                self.assertFalse((dest / "source.old").exists())
+                stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+                self._assert_portable_kept(dest)
+
+    def test_an_old_folder_that_cannot_be_deleted_is_no_failed_update(self):
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.player.write_bytes(b"player v2")
+        real = shutil.rmtree
+
+        def rmtree(path, *args, **kwargs):
+            if Path(path).name == "bin.old":
+                raise PermissionError(13, "held by another program")
+            return real(path, *args, **kwargs)
+
+        err = io.StringIO()
+        with mock.patch.object(shutil, "rmtree", rmtree):
+            with contextlib.redirect_stderr(err):
+                stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+            self.assertIn(f"WARNING: {dest.resolve() / 'bin.old'} could not be removed", err.getvalue())
+            self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player v2")
+            # Still held at the next try: refused by name, with the copy untouched.
+            with self.assertRaisesRegex(stage_install.InstallError, "INSTALL_IN_USE: .* could not be removed"):
+                stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player v2")
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertFalse((dest / "bin.old").exists())
+
+    def test_a_staged_folder_that_cannot_be_removed_does_not_hide_the_error(self):
+        dest = self.root / "install"
+        real = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if os.path.basename(path) == "SDL3.dll":
+                raise PermissionError(13, "held by another program")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(stage_install, "_replace_owned", side_effect=stage_install.InstallError("INJECTED")), \
+                mock.patch.object(os, "unlink", unlink), self.assertRaisesRegex(stage_install.InstallError, "INJECTED"):
+            stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
 
     @staticmethod
     def _make_portable(bin_dir: Path) -> None:
@@ -313,6 +491,43 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIs(calls[0].get("runtime_manifest"), True)
 
+    def test_a_shortcut_starts_the_player_by_its_own_file_name(self):
+        """#5962: the shortcut named nakagawa_player.exe whatever the staged file was called."""
+        values = stage_install.shortcut_values(self.root / "Nak.lnk", self.root / "install", "--x", "my player.exe")
+        self.assertEqual(Path(values["NK_TARGET"]), self.root / "install" / "bin" / "my player.exe")
+        self.assertEqual(Path(values["NK_WORKDIR"]), self.root / "install" / "bin")
+        self.assertEqual(values["NK_ARGS"], "--x")
+
+    def test_the_written_shortcut_starts_the_player_it_is_given(self):
+        """The writer hands the name on to PowerShell; a stand-in for it runs on every host."""
+        link = self.root / "Nak.lnk"
+        seen = []
+
+        def run(command, *, env, **_options):
+            seen.append(env)
+            link.write_bytes(b"synthetic shortcut")
+            return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+
+        with mock.patch.object(stage_install, "IS_WINDOWS", True), \
+                mock.patch.object(stage_install.subprocess, "run", run):
+            stage_install.write_shortcut(link, self.root / "install", "--x", "my player.exe")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(Path(seen[0]["NK_TARGET"]), (self.root / "install" / "bin" / "my player.exe").resolve())
+        self.assertEqual(seen[0]["NK_ARGS"], "--x")
+
+    def test_a_program_of_this_bin_is_known_by_another_spelling_of_its_folder(self):
+        """Windows gives a shortcut's target with other letter case or a short name; a link stands in for that."""
+        real = self.root / "Install"
+        (real / "bin").mkdir(parents=True)
+        with mock.patch.object(os.path, "normcase", str.lower):
+            self.assertTrue(stage_install._in_this_bin(self.root / "INSTALL" / "BIN" / "player.exe", real))
+            self.assertFalse(stage_install._in_this_bin(self.root / "other" / "bin" / "player.exe", real))
+        try:
+            os.symlink(real, self.root / "alias", target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"this host cannot make a symbolic link: {exc}")
+        self.assertTrue(stage_install._in_this_bin(self.root / "alias" / "bin" / "player.exe", real))
+        self.assertTrue(stage_install._in_this_bin(real / "bin" / "player.exe", self.root / "alias"))
 
     @unittest.skipUnless(os.name == "nt", "Windows shortcuts")
     def test_shortcut_targets_the_installed_player(self):
@@ -433,6 +648,49 @@ class ShortcutRefusalThroughMainTests(unittest.TestCase):
         recorder.assert_not_called()
         self.assertFalse((self.root / "install").exists())
 
+    def test_a_shortcut_that_cannot_be_read_is_refused_before_staging(self):
+        """#5962: it may be the user's own, and it was replaced."""
+        (self.root / "Desktop").mkdir()
+        shortcut = self.root / "Desktop" / stage_install.SHORTCUT_NAME
+        shortcut.write_bytes(b"lnk")
+        with mock.patch.object(self, "_target", return_value=""):
+            status, err, staging, writer, _recorder = self._run("--desktop-shortcut")
+        self.assertEqual(status, 1)
+        self.assertIn(f"INSTALL_SHORTCUT_UNREADABLE: could not read what {shortcut} starts.", err)
+        staging.assert_not_called()
+        writer.assert_not_called()
+
+    def test_this_copys_shortcut_is_replaced_and_starts_the_player_by_its_name(self):
+        bin_dir = self.root / "install" / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "nakagawa_player.exe").write_bytes(b"MZ")  # the player before it was renamed
+        (self.root / "Desktop").mkdir()
+        (self.root / "Desktop" / stage_install.SHORTCUT_NAME).write_bytes(b"lnk")
+        with mock.patch.object(self, "_target", return_value=str(bin_dir / "nakagawa_player.exe")):
+            status, err, _staging, writer, _recorder = self._run("--desktop-shortcut")
+        self.assertEqual((status, err), (0, ""))
+        self.assertEqual(writer.call_args.args[3], "player.exe")
+
+    def test_a_restage_with_another_player_name_does_not_leave_a_dead_shortcut(self):
+        """The Windows half of #3921, which matters once a shortcut names the player's real file."""
+        install = self.root / "install"
+        (install / "bin").mkdir(parents=True)
+        (install / "bin" / "old name.exe").write_bytes(b"MZ")
+        shortcut = self.root / "Start" / stage_install.SHORTCUT_NAME
+        shortcut.parent.mkdir()
+        shortcut.write_bytes(b"lnk")
+        (install / stage_install.MARKER).write_text(json.dumps({"integration": [str(shortcut)]}), encoding="utf-8")
+        with mock.patch.object(self, "_target", return_value=str(install / "bin" / "old name.exe")):
+            for flags in ((), ("--desktop-shortcut",)):
+                with self.subTest(flags=flags):
+                    status, err, staging, _writer, _recorder = self._run(*flags)
+                    self.assertEqual(status, 1)
+                    self.assertIn(f"INSTALL_SHORTCUT_STALE: {shortcut} starts ", err)
+                    staging.assert_not_called()
+            status, err, _staging, writer, _recorder = self._run("--start-menu-shortcut")
+        self.assertEqual((status, err), (0, ""))
+        self.assertEqual(writer.call_args.args[0], shortcut)
+
     def test_a_relative_custom_shortcut_is_recorded_as_an_absolute_path(self):
         """--uninstall accepts only an absolute recorded path, so a relative --shortcut is recorded absolute."""
         with contextlib.chdir(self.root):
@@ -464,7 +722,7 @@ class ShortcutFlagTests(unittest.TestCase):
         self.written: list[Path] = []
         self.recorded: list[list[Path]] = []
 
-        def fake_write(shortcut, dest, arguments=stage_install.DEFAULT_ARGUMENTS):
+        def fake_write(shortcut, dest, arguments, player_name):
             self.written.append(Path(shortcut))
 
         def fake_record(dest, paths):
@@ -1276,6 +1534,180 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(self._run_main("--dest", str(moved), "--add-desktop-entry")[0], 0)
         self.assertEqual(stage_install.desktop_entry_player(self._entry()),
                          (moved / "bin" / "nakagawa_player").resolve())
+
+    def _stage_main(self, dest: Path, *flags: str) -> tuple[int, str, str]:
+        """``--dest <dest>`` through main() from the fixture repository."""
+        real_stage = stage_install.stage_install
+
+        def stage_with_fixture(target, source, **kwargs):
+            return real_stage(target, source, repo=self.repo, **kwargs)
+
+        with mock.patch.object(stage_install, "stage_install", side_effect=stage_with_fixture):
+            return self._run_main("--dest", str(dest), "--player", str(self.player), *flags)
+
+    def test_uninstalling_one_copy_leaves_the_entry_of_another(self):
+        """#5962: A, then B, whose install writes the same entry name; A's uninstall took B's entry."""
+        first, second = self.root / "A", self.root / "B"
+        self.assertEqual(self._stage_main(first, "--desktop-shortcut")[0], 0)
+        original = self._entry().read_bytes()
+        # While A is there and has the entry, B doesn't take it, and is not staged either.
+        status, _out, err = self._stage_main(second, "--desktop-shortcut")
+        self.assertEqual(status, 1)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_OTHER_COPY", err)
+        self.assertEqual(self._entry().read_bytes(), original)
+        self.assertFalse(second.exists())
+        # The user deletes A's entry by hand, or an earlier version let B take it: A's marker still lists it.
+        self._entry().unlink()
+        self.assertEqual(self._stage_main(second, "--desktop-shortcut")[0], 0)
+        entry, icon = self._entry().read_bytes(), self._icon().read_bytes()
+        summary = stage_install.uninstall(first)
+        self.assertFalse(first.exists())
+        self.assertEqual(self._entry().read_bytes(), entry)
+        self.assertEqual(self._icon().read_bytes(), icon)
+        self.assertEqual(summary["removed_integration"], [])
+        self.assertEqual(summary["skipped_integration"], [str(self._entry()), str(self._icon())])
+        # B's own uninstall still removes both.
+        summary = stage_install.uninstall(second)
+        self.assertEqual(summary["removed_integration"], [str(self._entry()), str(self._icon())])
+        self.assertFalse(self._entry().exists() or self._icon().exists())
+
+    def test_uninstalling_a_renamed_program_removes_its_entry(self):
+        """#5962: a build with its own name writes an entry of that name, which an uninstall run with the
+        default name skipped. The player's file name doesn't matter either."""
+        dest = self.root / "install"
+        self.player = self.player.rename(self.root / "example-player")
+        with mock.patch.object(stage_install, "DESKTOP_ENTRY_NAME", "example-fork.desktop"), \
+                mock.patch.object(stage_install, "DESKTOP_ICON_NAME", "example-fork.png"):
+            self.assertEqual(self._stage_main(dest, "--desktop-shortcut")[0], 0)
+        entry = self._entry().with_name("example-fork.desktop")
+        icon = self._icon().with_name("example-fork.png")
+        self.assertEqual(stage_install.desktop_entry_player(entry), dest.resolve() / "bin" / "example-player")
+        self.assertTrue(icon.is_file())
+        summary = stage_install.uninstall(dest)
+        self.assertEqual(summary["removed_integration"], [str(entry), str(icon)])
+        self.assertFalse(entry.exists() or icon.exists())
+
+    def test_an_install_of_v0_0_4_uninstalls_with_its_entry_and_icon(self):
+        """v0.0.4 recorded the same paths and wrote nakagawa_player in the entry whatever the player's name."""
+        dest = self.root / "install"
+        self.player = self.player.rename(self.root / "example-player")
+        self.assertEqual(self._stage_main(dest)[0], 0)
+        bin_dir = dest.resolve() / "bin"
+        escape = stage_install._entry_string  # changes nothing in a Linux path like this one
+        for path in (self._entry(), self._icon()):
+            path.parent.mkdir(parents=True)
+        self._entry().write_text(
+            "[Desktop Entry]\nType=Application\nName=Nakagawa Recomp\nComment=Nakagawa Recomp player\n"
+            f'Exec="{bin_dir}/nakagawa_player"\nTryExec={escape(str(bin_dir / "nakagawa_player"))}\nPath={escape(str(bin_dir))}\n'
+            f"Icon={self._icon()}\nStartupWMClass=nakagawa-recomp\nTerminal=false\nCategories=Game;\n",
+            encoding="utf-8")
+        self._icon().write_bytes(b"icon")
+        stage_install.record_integration(dest, [self._entry(), self._icon()])
+        summary = stage_install.uninstall(dest)
+        self.assertEqual(summary["removed_integration"], [str(self._entry()), str(self._icon())])
+        self.assertEqual(summary["skipped_integration"], [])
+        self.assertFalse(dest.exists() or self._entry().exists() or self._icon().exists())
+
+    def test_an_icon_goes_when_its_entry_was_deleted_by_hand_and_an_edited_marker_deletes_no_picture(self):
+        dest = self.root / "install"
+        self.assertEqual(self._stage_main(dest, "--desktop-shortcut")[0], 0)
+        self._entry().unlink()
+        pictures = [self._icon().with_name("another-program.png"), self.root / stage_install.DESKTOP_ICON_NAME]
+        for picture in pictures:
+            picture.write_bytes(b"picture")
+        stage_install.record_integration(dest, pictures)
+        summary = stage_install.uninstall(dest)
+        self.assertEqual(summary["removed_integration"], [str(self._icon())])
+        self.assertEqual(summary["skipped_integration"], [str(picture) for picture in pictures])
+        self.assertTrue(all(picture.is_file() for picture in pictures))
+
+    def test_a_users_own_entry_stops_an_install_before_it_changes_anything(self):
+        """#5962: --desktop-shortcut replaced any entry of the name, and --add-desktop-entry one that names
+        its program without a folder."""
+        dest = self.root / "install"
+        self.assertEqual(self._stage_main(dest)[0], 0)
+        before = self._tree(dest)
+        self._entry().parent.mkdir(parents=True)
+        tool = self.root / "mine" / "bin" / "tool"  # still there, but no copy of this program
+        tool.parent.mkdir(parents=True)
+        tool.write_bytes(b"tool")
+        head = "[Desktop Entry]\nType=Application\nName=Mine\nExec=nakagawa_player --fullscreen\n"
+        for name, tail in {"no TryExec": "", "no folder": "TryExec=nakagawa_player\n",
+                           "a relative folder": f"TryExec={Path('bin', 'nakagawa_player')}\nPath=bin\n",
+                           "a program of another folder": f"TryExec={tool}\n",
+                           "a program that is gone": f"TryExec={self.root / 'gone' / 'nakagawa_player'}\n"}.items():
+            for flag in ("--desktop-shortcut", "--start-menu-shortcut", "--add-desktop-entry"):
+                with self.subTest(entry=name, flag=flag):
+                    self._entry().write_text(head + tail, encoding="utf-8")
+                    status, _out, err = self._stage_main(dest, flag)
+                    self.assertEqual(status, 1)
+                    self.assertIn(f"INSTALL_DESKTOP_ENTRY_NOT_OURS: {self._entry()} ", err)
+                    self.assertEqual(self._entry().read_text(encoding="utf-8"), head + tail)
+                    self.assertFalse(self._icon().exists())
+                    self.assertEqual(self._tree(dest), before)
+
+    def test_an_update_that_fails_at_any_step_leaves_the_old_copy_whole(self):
+        """#5962: bin/ was final before source/ was tried, so the new player stayed beside the old source, and
+        after a renamed player the menu entry started a file that was gone."""
+        dest = self.root / "install"
+        self.assertEqual(self._stage_main(dest, "--desktop-shortcut")[0], 0)
+        old_player = dest.resolve() / "bin" / self.player.name
+        (dest / "bin" / "data").mkdir()
+        (dest / "bin" / "data" / "save.sav").write_bytes(b"save")
+        (dest / "bin" / "portable.txt").write_bytes(b"")
+        (dest / "nakagawa.ico").write_bytes(b"previous icon")
+        before, entry = self._tree(dest), self._entry().read_bytes()
+        self.player = self.player.rename(self.root / "example-player")
+        player_v2 = self.player.read_bytes() + b"v2"
+        self.player.write_bytes(player_v2)
+        (self.repo / "tools" / "nk_cli.py").write_text("print('v2')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-a", "-m", "v2"], check=True,
+                       env=_fixture_git_env(), capture_output=True)
+        steps = {
+            "bin to bin.old": lambda source, target: (source.name, target.name) == ("bin", "bin.old"),
+            "new bin": lambda source, target: _staged(source) and target.name == "bin",
+            "source to source.old": lambda source, target: (source.name, target.name) == ("source", "source.old"),
+            "new source": lambda source, target: _staged(source) and target.name == "source",
+            "data": lambda source, target: source.name == "data" and target.parent.name == "bin",
+            "portable.txt": lambda source, target: source.name == "portable.txt" and target.parent.name == "bin",
+            "icon": lambda source, target: _staged(source) and target.name == "nakagawa.ico",
+            "marker": lambda source, target: _staged(source) and target.name == stage_install.MARKER,
+            "icon to backup": lambda source, target: target.name == "nakagawa.ico.old",
+        }
+        for name, blocked in steps.items():
+            with self.subTest(step=name):
+                with _failing_moves(blocked):
+                    status, _out, err = self._stage_main(dest, "--desktop-shortcut")
+                self.assertEqual(status, 1)
+                self.assertIn("INSTALL_IN_USE", err)
+                self.assertIn("The old one is still there.", err)
+                after = self._tree(dest)  # megabytes: name what differs, never print it
+                self.assertEqual([path for path in sorted(before.keys() | after.keys())
+                                  if before.get(path) != after.get(path)], [])
+                self.assertEqual(self._entry().read_bytes(), entry)
+                self.assertEqual(stage_install.desktop_entry_player(self._entry()), old_player)
+                self.assertEqual([path.name for path in dest.iterdir() if path.name.startswith(".staging")
+                                  or path.name.endswith(".old")], [])
+        self.assertEqual(self._stage_main(dest, "--desktop-shortcut")[0], 0)
+        self.assertEqual((dest / "bin" / "example-player").read_bytes(), player_v2)
+        self.assertEqual((dest / "nakagawa.ico").read_bytes(), stage_install.app_icon())
+        self.assertFalse((dest / "nakagawa.ico.old").exists())
+        self.assertEqual((dest / "source" / "tools" / "nk_cli.py").read_text(encoding="utf-8"), "print('v2')\n")
+        self.assertEqual((dest / "bin" / "data" / "save.sav").read_bytes(), b"save")
+        self.assertFalse((dest / "bin.old").exists() or (dest / "source.old").exists())
+
+    def test_a_percent_sign_is_refused_before_the_old_copy_is_touched(self):
+        """#5962: the refusal came from the entry writer, after bin/ and source/ were replaced."""
+        dest = self.root / "100% games"
+        status, _out, err = self._stage_main(dest, "--desktop-shortcut")
+        self.assertEqual(status, 1)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_PERCENT", err)
+        self.assertFalse(dest.exists())
+        # Without an entry the folder is fine, and a refused update leaves that copy as it was.
+        self.assertEqual(self._stage_main(dest)[0], 0)
+        before = self._tree(dest)
+        self.assertIn("INSTALL_DESKTOP_ENTRY_PERCENT", self._stage_main(dest, "--desktop-shortcut")[2])
+        self.assertEqual(self._tree(dest), before)
 
     def test_remove_desktop_entry_removes_only_this_folders_entry(self):
         first = self._unpacked_archive("first")
@@ -2367,6 +2799,662 @@ def _reference_pins(fixture: Path, pins: Path) -> Path:
     return pins
 
 
+class OriginalBytesTests(unittest.TestCase):
+    """A finished package that holds a run of a game's own bytes is refused by file name (#3907).
+
+    The "disc", the "module" and the package are synthetic: seeded random bytes, no game data."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        rng = random.Random(3907)
+        self.disc_bytes = rng.randbytes(9000)
+        self.module_bytes = rng.randbytes(5000)
+        self.own = rng.randbytes(4000)
+        self.disc = self.root / "private" / "disc.iso"
+        self.modules = self.root / "private" / "decrypted"
+        self.modules.mkdir(parents=True)
+        self.disc.write_bytes(self.disc_bytes)
+        (self.modules / "module.prx").write_bytes(self.module_bytes)
+
+    def _package(self, content: bytes) -> Path:
+        package = Path(tempfile.mkdtemp(dir=self.root))
+        (package / "docs").mkdir()
+        (package / "docs" / "clean.bin").write_bytes(self.own)
+        (package / "docs" / "notes.dat").write_bytes(content)
+        return package
+
+    def _scan(self, package: Path, *inputs: Path) -> int:
+        files: int = stage_install.scan_original_bytes(package, stage_install.original_input_files(inputs))
+        return files
+
+    def _assert_found(self, package: Path, *inputs: Path) -> str:
+        with self.assertRaises(stage_install.InstallError) as caught:
+            self._scan(package, *inputs)
+        message = str(caught.exception)
+        self.assertIn("ORIGINAL_BYTES_FOUND: 1 package file(s)", message)
+        return message
+
+    def test_a_planted_run_is_found_and_the_same_package_without_it_passes(self):
+        clean = self._package(self.own[:777] + self.own[777:2000])
+        self.assertEqual(self._scan(clean, self.disc, self.modules), 2)
+        for label, run, number in (("disc", self.disc_bytes[4321:4385], 1), ("module", self.module_bytes[1:65], 2)):
+            with self.subTest(label):
+                message = self._assert_found(self._package(self.own[:777] + run + self.own[777:2000]),
+                                             self.disc, self.modules)
+                self.assertIn(f"'docs/notes.dat' at offset 777, 64 bytes (original input {number})", message)
+                # Public-safe: no path or name of an input, and no bytes.
+                for private in ("private", "disc.iso", "module.prx", run.hex()[:16]):
+                    self.assertNotIn(private, message)
+
+    def test_a_run_of_64_is_found_at_every_alignment_and_one_of_63_is_not(self):
+        # The run's place in the original minus its place in the package takes every value modulo 32.
+        self.assertEqual(len({(1000 + 8 * shift - 200 - shift) % 32 for shift in range(33)}), 32)
+        for shift in range(33):
+            start = 1000 + 8 * shift
+            before, after = self.own[:200 + shift], self.own[1000:1300]
+            # The bytes beside the run must differ, or the run would be longer than planted.
+            self.assertNotEqual(before[-1], self.disc_bytes[start - 1])
+            self.assertNotEqual(after[0], self.disc_bytes[start + 64])
+            with self.subTest(shift):
+                run = self.disc_bytes[start:start + 64]
+                self.assertIn(f"at offset {200 + shift}, 64 bytes ",
+                              self._assert_found(self._package(before + run + after), self.disc))
+                short = run[:63] + bytes([run[63] ^ 1])
+                self.assertEqual(self._scan(self._package(before + short + after), self.disc), 2)
+
+    def test_a_run_at_either_end_of_a_file_and_across_a_step_or_batch_is_found(self):
+        cases = {
+            "both starts": (self.disc_bytes[:64] + self.own[:100]),
+            "both ends": (self.own[:100] + self.disc_bytes[-64:]),
+            "whole file": self.disc_bytes[300:364],
+        }
+        with mock.patch.object(stage_install, "_ORIGINAL_STEP_BYTES", 128), \
+                mock.patch.object(stage_install, "_ORIGINAL_BATCH_BYTES", 100):
+            for label, content in cases.items():
+                with self.subTest(label):
+                    self._assert_found(self._package(content), self.disc)
+            for start in range(96, 160, 9):
+                with self.subTest(across_a_step=start):
+                    self._assert_found(self._package(self.own[:50] + self.disc_bytes[start:start + 64]), self.disc)
+
+    def test_a_block_shared_first_without_a_run_does_not_hide_the_run_after_it(self):
+        block = self.disc_bytes[320:352]
+        content = self.own[:32] + block + self.own[64:128] + self.disc_bytes[288:352] + self.own[200:240]
+        self.assertIn("at offset 128, ", self._assert_found(self._package(content), self.disc))
+
+    def test_a_block_the_original_holds_twice_is_followed_at_both_places(self):
+        block = self.disc_bytes[320:352]
+        self.disc.write_bytes(self.module_bytes[:100] + block + self.disc_bytes)
+        # At offset 108 the run holds one whole block at a multiple of 32: ``block``.
+        self._assert_found(self._package(self.own[:108] + self.disc_bytes[300:364] + self.own[108:200]), self.disc)
+
+    def test_a_hit_in_any_batch_or_group_is_kept_and_a_long_list_ends_with_a_note(self):
+        runs = [self.disc_bytes[at:at + 64] for at in (100, 1100, 2100)]
+        package = self._package(b"")
+        for number, run in enumerate(runs):
+            (package / "docs" / f"leak{number}.bin").write_bytes(run + self.own[:64])
+        (package / "docs" / "zz.bin").write_bytes(self.own)  # the last batch holds no run
+        with mock.patch.object(stage_install, "_ORIGINAL_BATCH_BYTES", 100), \
+                self.assertRaisesRegex(stage_install.InstallError, r"ORIGINAL_BYTES_FOUND: 3 ") as caught:
+            self._scan(package, self.disc)
+        self.assertNotIn("The list ends here", str(caught.exception))
+        with mock.patch.object(stage_install, "_ORIGINAL_GROUP_BLOCKS", 2), \
+                self.assertRaisesRegex(stage_install.InstallError, r"leak0\.bin'(?s:.*)The list ends here"):
+            self._scan(package, self.disc)
+
+    def test_every_run_of_a_file_is_listed_with_its_length(self):
+        content = (self.own[:100] + self.disc_bytes[500:600] + self.own[100:200] + self.module_bytes[900:1201]
+                   + self.own[200:300])
+        with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_FOUND: 1 ") as caught:
+            self._scan(self._package(content), self.disc, self.modules)
+        self.assertEqual(str(caught.exception).splitlines()[1:], [
+            "  'docs/notes.dat' at offset 100, 100 bytes (original input 1)",
+            "  'docs/notes.dat' at offset 300, 301 bytes (original input 2)",
+        ])
+
+    def test_a_run_among_many_copies_of_one_block_is_found(self):
+        # Every copy has other bytes beside it. Comparing each copy with each took two minutes at this size.
+        block, rng = self.disc_bytes[:32], random.Random(5)
+        original, content = (b"".join(block + rng.randbytes(32 + odd) for _ in range(count))
+                             for odd, count in ((1, 20000), (0, 3000)))
+        self.disc.write_bytes(original + self.disc_bytes)
+        self.assertEqual(self._scan(self._package(content), self.disc), 2)
+        self.assertIn(f"at offset {len(content)}, 64 bytes ",
+                      self._assert_found(self._package(content + self.disc_bytes[:64]), self.disc))
+
+    def test_public_tables_and_constant_steps_are_not_a_games_own_bytes(self):
+        common = {
+            "16-bit ramp": struct.pack("<400H", *range(400)),
+            "big-endian 32-bit steps": struct.pack(">64I", *(0x01020304 + 0x10203 * at for at in range(64))),
+            "64-bit steps": struct.pack("<32Q", *(0x0102030405060708 + 0x1122334455 * at for at in range(32))),
+            "mostly zeros": b"".join(bytes(24) + self.own[at:at + 8] for at in range(0, 80, 8)),
+            **stage_install._public_tables(),
+        }
+        for label, table in common.items():
+            for lead in (0, 3):
+                with self.subTest(label, lead=lead):
+                    self.disc.write_bytes(self.disc_bytes[:501] + table + self.disc_bytes[501:])
+                    self.assertEqual(self._scan(self._package(self.own[:300 + lead] + table + self.own[303:]),
+                                                self.disc), 2)
+                    # The game's own bytes beside the table are still found (a stretch of mostly zeros or of
+                    # one step may take up to 8 of them).
+                    for own in (table + self.disc_bytes[501:573], self.disc_bytes[429:501] + table):
+                        self._assert_found(self._package(self.own[:300 + lead] + own), self.disc)
+
+    def test_the_public_tables_match_their_sources(self):
+        # First and last words as the named sources print them.
+        words = {
+            "dtoa.c, tens": ("<d", 1.0, 1e22),
+            "MD5": ("<I", 0xD76AA478, 0xEB86D391),
+            "two_over_pi": ("<I", 0xA2F983, 0xC08C6B),
+            "ef_rem_pio2.c": ("<I", 0x3FC90F00, 0x42490F00),
+            "e_rem_pio2.c, npio2_hw": ("<I", 0x3FF921FB, 0x404921FB),
+            "PIo2": ("<d", 1.57079625129699707031e+00, 2.16741683877804819444e-51),
+        }
+        tables = stage_install._public_tables()
+        for label, (word, first, last) in words.items():
+            with self.subTest(label):
+                table, = (table for name, table in tables.items() if label in name)
+                self.assertEqual((table[:struct.calcsize(word)], table[-struct.calcsize(word):]),
+                                 (struct.pack(word, first), struct.pack(word, last)))
+        crc = [zlib.crc32(bytes([value]), 0xFFFFFFFF) ^ 0xFFFFFFFF for value in range(256)]
+        self.assertIn(struct.pack("<256I", *crc), tables.values())
+
+    def test_filler_both_sides_share_is_not_a_run(self):
+        fillers = {
+            "zeros": bytes(256),
+            "one byte": b"\xff" * 256,
+            "four bytes": b"\x12\x34\x56\x78" * 64,
+            "sixteen bytes": bytes(range(65, 81)) * 16,
+            "a ramp": bytes(range(256)),
+            "small integers": b"".join(struct.pack("<I", value % 5) for value in range(64)),
+        }
+        for label, filler in fillers.items():
+            with self.subTest(label):
+                self.disc.write_bytes(self.disc_bytes[:500] + filler + self.disc_bytes[500:])
+                package = self._package(self.own[:300] + filler + self.own[300:])
+                self.assertEqual(self._scan(package, self.disc), 2)
+                # Filler beside a planted run does not hide it.
+                self._assert_found(self._package(filler + self.disc_bytes[600:664] + filler), self.disc)
+
+    @staticmethod
+    def _picture(rng: random.Random, size: int) -> bytes:
+        """An 8-bit picture with 7 palette entries: spans of one colour, each 1 to 12 pixels long."""
+        picture = bytearray()
+        while len(picture) < size:
+            picture += bytes([rng.randrange(7)]) * rng.randint(1, 12)
+        return bytes(picture[:size])
+
+    def _assert_long_run_found(self, data: bytes) -> None:
+        """``data`` is found whole and as any 1 KiB of it, at even and odd places, with its extent."""
+        self.disc.write_bytes(self.disc_bytes[:501] + data + self.disc_bytes[501:])
+        for lead, piece in ((300, data), (307, data), (0, data[777:777 + 1024]), (331, data[5001:5001 + 1024])):
+            with self.subTest(lead=lead, size=len(piece)):
+                message = self._assert_found(self._package(self.own[:lead] + piece + self.own[400:500]), self.disc)
+                (offset, length), = re.findall(r"at offset (\d+), (\d+) bytes", message)
+                # Up to 31 bytes at an end may stay unlisted, and a chance match beside it may be listed.
+                self.assertLessEqual(abs(int(offset) - lead), 40)
+                self.assertLessEqual(abs(int(offset) + int(length) - lead - len(piece)), 40)
+        copy = self._package(b"")
+        shutil.copy(self.disc, copy / "docs" / "copy.bin")
+        self._assert_found(copy, self.disc)
+
+    def test_a_long_picture_of_seven_palette_entries_is_found(self):
+        self._assert_long_run_found(self._picture(random.Random(1), 1 << 15))
+
+    def test_a_long_mask_of_two_values_is_found_also_in_a_copy_of_the_input(self):
+        mask = bytes(random.Random(2).choices((0, 255), k=1 << 15))
+        self._assert_long_run_found(mask)
+        self.disc.write_bytes(mask)
+        self._assert_found(self._package(mask), self.disc)
+
+    def test_a_long_table_of_small_32_bit_numbers_is_found(self):
+        rng = random.Random(3)
+        self._assert_long_run_found(struct.pack("<8192I", *(rng.randrange(256) for _ in range(8192))))
+
+    def test_a_long_run_with_flat_parts_or_across_a_step_or_group_is_found(self):
+        rng = random.Random(4)
+        flat = b"".join(bytes(rng.choices((0, 255), k=200)) + bytes(448) for _ in range(6))
+        self.disc.write_bytes(self.disc_bytes[:77] + flat + self.disc_bytes[77:])
+        package = self._package(self.own[:45] + flat + self.own[45:])
+        self._assert_found(package, self.disc)
+        with mock.patch.object(stage_install, "_ORIGINAL_STEP_BYTES", 256):
+            self._assert_found(package, self.disc)
+        with mock.patch.object(stage_install, "_ORIGINAL_GROUP_BLOCKS", 40):
+            self._assert_found(package, self.disc)
+
+    def test_the_shortest_long_run_is_found_with_its_flat_part_in_the_middle(self):
+        # Neither half says enough alone, so the run is found only when both sides of the flat part join.
+        rng = random.Random(8)
+        run = bytes(rng.choices((1, 2, 3), k=288)) + bytes(448) + bytes(rng.choices((1, 2, 3), k=288))
+        self.assertEqual(len(run), 1024)
+        self.disc.write_bytes(self.disc_bytes[:501] + run + self.disc_bytes[501:])
+        for lead in (320, 333, 351):
+            with self.subTest(lead):
+                self._assert_found(self._package(self.own[:lead] + run + self.own[400:]), self.disc)
+
+    def _assert_simple_data_found(self, data: bytes) -> None:
+        """``data`` is found whole, with its blocks at multiples of 32 of the package file and beside them."""
+        self.disc.write_bytes(self.disc_bytes[:501] + data + self.disc_bytes[501:])
+        for lead in (64, 77):
+            with self.subTest(lead):
+                self._assert_found(self._package(self.own[:lead] + data + self.own[400:500]), self.disc)
+
+    @staticmethod
+    def _rows(width: int, rows: list[list[tuple[int, int, bytes]]]) -> bytes:
+        """An RGBA picture, transparent but for each row's areas (first pixel, end, colour)."""
+        picture = bytearray(4 * width * len(rows))
+        for y, areas in enumerate(rows):
+            for first, end, colour in areas:
+                picture[4 * (y * width + first):4 * (y * width + end)] = colour * (end - first)
+        return bytes(picture)
+
+    def test_a_white_shape_in_wide_empty_margins_is_found(self):
+        half = [math.isqrt(max(0, 90 ** 2 - (y - 256) ** 2)) for y in range(512)]
+        self._assert_simple_data_found(self._rows(512, [[(256 - w, 256 + w, b"\xff" * 4)] for w in half]))
+
+    def test_a_picture_of_flat_shapes_is_found(self):
+        rng = random.Random(21)
+        rows: list[list[tuple[int, int, bytes]]] = [[] for _ in range(256)]
+        for _ in range(12):
+            left, top, size = rng.randrange(200), rng.randrange(200), rng.randint(20, 56)
+            slope, colour = rng.randint(1, 3), rng.choice([rng.randbytes(3) + b"\xff" for _ in range(6)])
+            for y in range(size):
+                rows[top + y].append((left, left + max(1, size - y // slope), colour))
+        self._assert_simple_data_found(self._rows(256, rows))
+
+    def _spans(self, seed: int, values: int, shortest: int, longest: int, size: int) -> bytes:
+        rng, data = random.Random(seed), bytearray()
+        while len(data) < size:
+            data += bytes([rng.randrange(values)]) * rng.randint(shortest, longest)
+        return bytes(data)
+
+    def test_a_map_of_wide_spans_is_found(self):
+        self._assert_simple_data_found(self._spans(22, 2, 32, 90, 60000))
+
+    def test_an_8_bit_picture_of_one_colour_spans_is_found(self):
+        self._assert_simple_data_found(self._spans(23, 9, 32, 64, 30000))
+
+    def test_short_gradients_are_found_from_4096_bytes(self):
+        rng = random.Random(24)
+        gradients = b"".join(bytes((start + step * at) & 0xFF for at in range(32))
+                             for start, step in ((rng.randrange(256), rng.randrange(1, 256)) for _ in range(400)))
+        self._assert_simple_data_found(gradients)
+        self._assert_simple_data_found(gradients[:4224])
+        self.disc.write_bytes(self.disc_bytes[:501] + gradients[:3968] + self.disc_bytes[501:])
+        self.assertEqual(self._scan(self._package(self.own[:64] + gradients[:3968] + self.own[400:]), self.disc), 2)
+
+    def test_enlarged_pixel_art_in_whole_blocks_is_found(self):
+        # Every 32-byte block at a multiple of 32 is one colour here, so only the edges between blocks tell.
+        rng = random.Random(25)
+        colours = [rng.randbytes(3) + b"\xff" for _ in range(4)]
+        rows = [b"".join(rng.choice(colours) * 8 for _ in range(16)) * 8 for _ in range(16)]
+        self._assert_simple_data_found(b"".join(rows))
+
+    def test_small_simple_pictures_count_together(self):
+        icons = [self._spans(30 + number, 5, 33, 70, 1000) for number in range(12)]
+        self.disc.write_bytes(b"".join(self.disc_bytes[at * 70:at * 70 + 70] + icon for at, icon in enumerate(icons)))
+        package = self._package(b"".join(self.own[at * 70:at * 70 + 70] + icon for at, icon in enumerate(icons)))
+        with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_FOUND: 1 ") as caught:
+            self._scan(package, self.disc)
+        self.assertEqual(len(str(caught.exception).splitlines()) - 1, len(icons))
+        # One of them, however often the package holds it, says too little.
+        rng = random.Random(29)
+        self.assertEqual(self._scan(self._package(b"".join(rng.randbytes(70) + icons[0] for _ in range(150))),
+                                    self.disc), 2)
+
+    def test_short_pieces_between_flat_parts_all_count(self):
+        rng = random.Random(26)
+        self._assert_simple_data_found(b"".join(bytes(rng.choices(range(1, 6), k=20)) + bytes(40) for _ in range(25)))
+
+    def test_a_long_run_is_listed_whole_when_other_bytes_lie_near_its_end(self):
+        rng = random.Random(27)
+        run = bytes(rng.choices((1, 2, 3), k=900)) + self.module_bytes[:32] + bytes(rng.choices((1, 2, 3), k=92))
+        self.disc.write_bytes(self.disc_bytes[:501] + run + self.disc_bytes[501:])
+        message = self._assert_found(self._package(self.own[:320] + run + self.own[400:]), self.disc)
+        self.assertIn("at offset 320, 1024 bytes ", message)
+
+    def test_a_mixed_run_counts_from_512_bytes(self):
+        for pieces, found in ((7, False), (9, True)):
+            run = b"".join(self.module_bytes[at * 40:at * 40 + 40] + bytes(24) for at in range(pieces))
+            self.disc.write_bytes(self.disc_bytes[:501] + run + self.disc_bytes[501:])
+            package = self._package(self.own[:320] + run + self.own[400:])
+            with self.subTest(size=len(run)):
+                if found:
+                    self._assert_found(package, self.disc)
+                else:
+                    self.assertEqual(self._scan(package, self.disc), 2)
+
+    def test_long_filler_and_other_pictures_of_the_same_colours_are_not_a_run(self):
+        distance_codes = [0, 1, 2, 3] + [code for code in range(4, 16) for _ in range(1 << (code // 2 - 1))]
+        fillers = {
+            "zeros": bytes(5000),
+            "one pattern of 16": bytes((0, 0, 0, 255) * 3 + (255, 255, 0, 9)) * 300,
+            "a pattern of 24": (bytes(12) + b"\xff" * 12) * 200,
+            "a checkerboard": (b"\xff" * 32 + b"\xc0" * 32) * 80,
+            "zeros around single bytes": b"".join(bytes(600) + bytes([value]) for value in range(1, 9)),
+            "powers of two": bytes(900) + struct.pack("<64Q", *(1 << bit for bit in range(64))) + bytes(900),
+            "floats 0 to 255": struct.pack("<256f", *range(256)),
+            "DEFLATE distance codes (RFC 1951)": bytes(900) + bytes(distance_codes) + bytes(900),
+            "public tables": b"".join(stage_install._public_tables().values()),
+            "number ramps": b"".join(struct.pack("<600H", *range(at * 997, at * 997 + 600)) + bytes(40)
+                                     for at in range(9)),
+            "32-bit steps": struct.pack("<2000I", *range(0, 18000, 9)),
+        }
+        for label, filler in fillers.items():
+            with self.subTest(label):
+                self.disc.write_bytes(self.disc_bytes[:501] + filler + self.disc_bytes[501:])
+                self.assertEqual(self._scan(self._package(self.own[:300] + filler + self.own[300:]), self.disc), 2)
+        self.disc.write_bytes(self._picture(random.Random(5), 1 << 16))
+        self.assertEqual(self._scan(self._package(self._picture(random.Random(6), 1 << 16)), self.disc), 2)
+
+    def test_bytes_of_a_zip_outside_its_entries_are_scanned(self):
+        leak = self.disc_bytes[1000:2000]
+        plain = io.BytesIO()
+        with zipfile.ZipFile(plain, "w") as archive:
+            archive.writestr("assets/", b"")
+            archive.writestr("assets/own.bin", self.own)
+        packed = plain.getvalue()
+        commented, folder = io.BytesIO(packed), io.BytesIO()
+        with zipfile.ZipFile(commented, "a") as archive:
+            archive.comment = leak
+        with zipfile.ZipFile(folder, "w") as archive:
+            archive.writestr("own.bin", self.own)
+            archive.writestr(zipfile.ZipInfo("assets/"), leak)
+        directory = packed.index(b"PK\x01\x02")
+        end = bytearray(packed[directory:])
+        struct.pack_into("<I", end, len(end) - 6, directory + len(leak))  # where the central directory starts
+        package = self.root / "app.apk"
+        for label, content in {"clean": packed, "before the first entry": leak + packed,
+                               "signing block": packed[:directory] + leak + bytes(end),
+                               "comment": commented.getvalue(), "folder entry": folder.getvalue()}.items():
+            with self.subTest(label):
+                package.write_bytes(content)
+                if label == "clean":
+                    self.assertEqual(self._scan(package, self.disc), 1)
+                else:
+                    self.assertIn("(archive bytes outside the entries, from ", self._assert_found(package, self.disc))
+
+    def test_a_link_or_device_in_a_tar_is_refused_not_left_out(self):
+        package = self.root / "out.tar.gz"
+        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE, tarfile.FIFOTYPE):
+            with self.subTest(kind):
+                with tarfile.open(package, "w:gz") as tar:
+                    own = tarfile.TarInfo("own.bin")
+                    own.size = len(self.own)
+                    tar.addfile(own, io.BytesIO(self.own))
+                    entry = tarfile.TarInfo("docs/entry")
+                    entry.type, entry.linkname = kind, "own.bin"
+                    tar.addfile(entry)
+                with self.assertRaisesRegex(stage_install.InstallError,
+                                            "ORIGINAL_BYTES_PACKAGE_UNREADABLE: 'docs/entry' is not a regular file"):
+                    self._scan(package, self.disc)
+
+    @staticmethod
+    def _encrypted(name: bytes, decrypted: bytes, payload: bytes, *, outer: bool = False) -> bytes:
+        """A synthetic encrypted module: a ``~PSP`` header for ``decrypted`` in front of random bytes."""
+        header = bytearray(0x150)
+        header[:4], header[0x0A:0x0A + len(name)] = b"~PSP", name
+        struct.pack_into("<I", header, 0x28, len(decrypted))
+        return (b"~SCE" + struct.pack("<I", 0x40) + bytes(0x38) if outer else b"") + bytes(header) + payload
+
+    def test_every_encrypted_module_needs_its_decrypted_one(self):
+        first = b"\x7fELF" + self.module_bytes[:900] + b"sceFirst\0"
+        second = b"\x7fELF" + self.module_bytes[900:2000] + b"sceSecond\0"
+        third = b"\x7fELF" + self.module_bytes[2000:2900] + b"sceThird\0"  # as long as the first one
+        self.assertEqual(len(first), len(third))
+        inputs = {
+            "a.prx": self._encrypted(b"sceFirst", first, self.disc_bytes[:500]),
+            "b.prx": self._encrypted(b"sceSecond", second, self.disc_bytes[500:900], outer=True),
+        }
+        cases: dict[str, tuple[dict[str, bytes], str | None]] = {
+            "both": ({"1.elf": first, "2.elf": second}, None),
+            "an unrelated one": ({"3.elf": third}, "2 .*number 1, 2 of its 2 "),
+            "the first": ({"1.elf": first, "3.elf": third}, "1 .*number 2 of its 2 "),
+            "the ~SCE one": ({"2.elf": second, "3.elf": third}, "1 .*number 1 of its 2 "),
+            "another version": ({"1.elf": first + bytes(4), "2.elf": second}, "1 .*number 1 of its 2 "),
+            "none": ({}, "2 .*number 1, 2 of its 2 "),
+            "a header without a name": ({"1.elf": first, "2.elf": second,
+                                         "c.prx": self._encrypted(b"", first, b"")}, "1 .*number 3 of its 3 "),
+        }
+        for label, (decrypted, refusal) in cases.items():
+            with self.subTest(label):
+                folder = Path(tempfile.mkdtemp(dir=self.root))
+                for name, content in {**inputs, **decrypted}.items():
+                    (folder / name).write_bytes(content)
+                if refusal is None:
+                    self.assertEqual(len(stage_install.original_input_files([folder])), 4)
+                    continue
+                with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original "
+                                            f"input 1 holds {refusal}") as caught:
+                    stage_install.original_input_files([folder])
+                for private in ("a.prx", "b.prx", "sceFirst", "sceSecond", str(folder)):
+                    self.assertNotIn(private, str(caught.exception))
+
+    def test_an_input_that_would_prove_nothing_is_refused(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        compressed = self.root / "game.cso"
+        compressed.write_bytes(b"CISO" + self.disc_bytes)
+        zipped = self.root / "game.zip"
+        zipped.write_bytes(b"PK\x03\x04" + self.disc_bytes)
+        encrypted = self.root / "module.prx"
+        encrypted.write_bytes(b"~PSP" + self.module_bytes)
+        only_encrypted, only_records = self.root / "encrypted", self.root / "records"
+        only_encrypted.mkdir()
+        shutil.copy(encrypted, only_encrypted)
+        only_records.mkdir()
+        (only_records / "manifest.json").write_text(json.dumps({"schema_version": 1, "id": "x" * 64}), encoding="utf-8")
+        outer, cut = self.root / "outer.prx", self.root / "cut.prx"
+        outer.write_bytes(self._encrypted(b"sceOne", b"", self.module_bytes, outer=True))
+        cut.write_bytes(b"~SCE")
+        only_outer = self.root / "outer"
+        only_outer.mkdir()
+        shutil.copy(outer, only_outer)
+        cases = {
+            "~SCE module": (outer, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original input 2"),
+            "folder of ~SCE modules": (only_outer, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original input 2"),
+            "a cut ~SCE module": (cut, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original input 2"),
+            "encrypted module": (encrypted, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original input 2"),
+            "folder of encrypted modules": (only_encrypted, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original input 2"),
+            "folder of the project's records": (only_records, "ORIGINAL_BYTES_INPUT_EMPTY: original input 2"),
+            "missing": (self.root / "missing.iso", "ORIGINAL_BYTES_INPUT_UNREADABLE: original input 2"),
+            "empty folder": (empty, "ORIGINAL_BYTES_INPUT_EMPTY: original input 2"),
+            "compressed disc": (compressed, "ORIGINAL_BYTES_INPUT_COMPRESSED: original input 2"),
+            "zip": (zipped, "ORIGINAL_BYTES_INPUT_COMPRESSED: original input 2"),
+        }
+        for label, (given, refusal) in cases.items():
+            with self.subTest(label), self.assertRaisesRegex(stage_install.InstallError, refusal) as caught:
+                stage_install.original_input_files([self.disc, given])
+            self.assertNotIn(str(given), str(caught.exception))
+        shutil.copy(compressed, self.modules)
+        with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_INPUT_COMPRESSED: original input 1"):
+            stage_install.original_input_files([self.modules])
+        with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_INPUT_EMPTY"):
+            stage_install.scan_original_bytes(self._package(b""), [])
+
+    def test_a_folder_that_cannot_be_listed_is_refused_not_left_out(self):
+        (self.modules / "more").mkdir()
+        real = os.scandir
+
+        def scandir(path):
+            if Path(path).name == "more":
+                raise PermissionError(13, "denied", str(path))
+            return real(path)
+        with mock.patch.object(os, "scandir", scandir), \
+                self.assertRaisesRegex(stage_install.InstallError,
+                                       r"ORIGINAL_BYTES_INPUT_UNREADABLE: original input 1 \(PermissionError\)$"):
+            stage_install.original_input_files([self.modules])
+
+    def test_a_titles_folder_may_keep_the_encrypted_module_and_the_projects_records(self):
+        record = json.dumps({"schema_version": 1, "modules": [self.own[:40].hex()]})
+        (self.modules / "manifest.json").write_text(record, encoding="utf-8")
+        (self.modules / "data.json").write_text(json.dumps([self.own[40:80].hex()]), encoding="utf-8")
+        module = b"\x7fELF" + self.module_bytes + b"sceOne\0"
+        (self.modules / "encrypted.prx").write_bytes(self._encrypted(b"sceOne", module, self.disc_bytes[:500]))
+        (self.modules / "module.prx").write_bytes(module)
+        self.assertEqual(self._scan(self._package(record.encode()), self.modules), 2)
+        for content in (self.own[40:80].hex().encode(), self.disc_bytes[100:200], self.module_bytes[:64]):
+            self._assert_found(self._package(content), self.modules)
+
+    def test_the_checksum_note_beside_a_decrypted_copy_is_left_out_and_nothing_else_named_so(self):
+        """#5583: a decrypted copy's note holds the copy's SHA-256, and so does the enhancement
+        declaration that every release carries. That is 64 shared bytes, and none is the game's."""
+        copy, disc = (hashlib.sha256(data).hexdigest() for data in (self.module_bytes, self.disc_bytes))
+        note = f"sha256:{disc} sha256:{copy}\n".encode("ascii")
+        self.assertEqual(len(note), stage_install._DECRYPTED_COPY_NOTE_BYTES)
+        declaration = self._package(json.dumps({"executable_sha256": copy}).encode("ascii"))
+        written = self.modules / "module.prx.source"
+        written.write_bytes(note)
+        self.assertEqual(self._scan(declaration, self.disc, self.modules), 2)
+        # Anything beside the two checksums, or another file's checksum, and the file counts.
+        game = self.disc_bytes[:100]
+        for content in (note + game, game + note, note + note, note + b"\n", note + b" " * 5000, note.strip(),
+                        note.upper(), note.replace(b"\n", b"\r\n"), note.replace(b"sha256", b"sha512"),
+                        f"sha256:{copy} sha256:{disc}\n".encode("ascii"), copy.encode("ascii"), game):
+            with self.subTest(content=content[:20], length=len(content)):
+                written.write_bytes(content)
+                self.assertIn(written, self._inputs())
+        written.write_bytes(note + game)
+        self._assert_found(declaration, self.modules)
+
+    def test_a_note_without_its_own_copy_counts_as_an_input(self):
+        """A game's own file could be named and look like a note. Without the copy that it names nothing
+        tells it apart, so it is compared."""
+        copy, disc = (hashlib.sha256(data).hexdigest() for data in (self.module_bytes, self.disc_bytes))
+        note = f"sha256:{disc} sha256:{copy}\n".encode("ascii")
+        for name in ("x.source", "other.prx.source", "module.prx.SOURCE", "module.source", "module.prx.source.source"):
+            with self.subTest(name):
+                stray = self.modules / name
+                stray.write_bytes(note)
+                self.assertIn(stray, self._inputs())
+                self._assert_found(self._package(copy.encode("ascii")), self.disc, self.modules)
+                stray.unlink()
+        # Given by itself, as a file, a note is an input like any other.
+        written = self.modules / "module.prx.source"
+        written.write_bytes(note)
+        self.assertEqual([path for _number, path in stage_install.original_input_files([written])], [written])
+
+    def test_a_linked_note_counts_as_an_input(self):
+        copy = hashlib.sha256(self.module_bytes).hexdigest()
+        note = self.root / "note"
+        note.write_bytes(f"sha256:{copy} sha256:{copy}\n".encode("ascii"))
+        link = self.modules / "module.prx.source"
+        try:
+            link.symlink_to(note)
+        except OSError:
+            self.skipTest("this host cannot create a symbolic link")
+        self.assertIn(link, self._inputs())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "this host has no named pipes")
+    def test_a_pipe_is_no_note(self):
+        pipe = self.modules / "module.prx.source"
+        os.mkfifo(pipe)  # opening it would wait for a writer
+        self.assertFalse(stage_install._is_project_record(pipe))
+
+    def _inputs(self) -> list[Path]:
+        return [path for _number, path in stage_install.original_input_files([self.modules])]
+
+    def test_a_linked_folder_in_an_input_is_refused_not_left_out(self):
+        try:
+            (self.modules / "more").symlink_to(self.root / "private", target_is_directory=True)
+        except OSError:
+            self.skipTest("this host cannot create a symbolic link")
+        with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_INPUT_LINK: original input 1"):
+            stage_install.original_input_files([self.modules])
+
+    def _stage(self, leak: bytes) -> tuple[Path, Path]:
+        """A stage and its reference that agree on every file, so only the scan can see the leak."""
+        side = Path(tempfile.mkdtemp(dir=self.root))
+        stage = _make_stage(side / "stage", reverse=False, mtime=1_700_000_000)
+        (stage / "docs").mkdir(exist_ok=True)
+        (stage / "docs" / "notes.dat").write_bytes(self.own[:777] + leak + self.own[777:])
+        return stage, _reference_pins(stage, side / "pins.json")
+
+    def test_both_archive_writers_scan_the_closed_archive_and_do_not_finish_on_a_hit(self):
+        for kind, name in (("zip", "out.zip"), ("tar", _TAR_NAME)):
+            for leak in (b"", self.module_bytes[100:164]):
+                with self.subTest(kind, leak=bool(leak)):
+                    stage, pins = self._stage(leak)
+                    out = pins.parent / "out" / name
+                    options: dict = {"source_date_epoch": _EPOCH, "verify_runtime": _no_runtime_check,
+                                     "artifact_reference": pins, "original_bytes": [self.disc, self.modules]}
+                    if kind == "tar":
+                        options["executable"] = _programs_by_name(stage)
+                    writer = stage_install.write_portable_tar if kind == "tar" else stage_install.write_portable_zip
+                    if leak:
+                        with self.assertRaisesRegex(stage_install.InstallError,
+                                                    r"ORIGINAL_BYTES_FOUND: 1 (?s:.*)docs/notes\.dat' at offset 777, "):
+                            writer(stage, out, **options)
+                        self.assertEqual(list(out.parent.iterdir()), [])
+                    else:
+                        writer(stage, out, **options)
+                        self.assertTrue(out.is_file())
+                        self.assertGreater(self._scan(out, self.disc, self.modules), 2)
+
+    def test_both_release_recipes_stop_without_an_original_input_unless_the_skip_is_set(self):
+        recipe = (stage_install.ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        for writer, given, steps in (
+            ("--portable-zip $Zip", "@OriginalInputs",
+             ("$OriginalInputs = @()\n", "$SkipOriginalBytesScan = $false\n",
+              "if ($OriginalInputs.Count -eq 0 -and -not $SkipOriginalBytesScan) {\n    throw ")),
+            ('--portable-tar "$OUT', '"${ORIGINAL_INPUTS[@]}"',
+             ("ORIGINAL_INPUTS=()\n", "SKIP_ORIGINAL_BYTES_SCAN=0\n",
+              'if [ "${#ORIGINAL_INPUTS[@]}" -eq 0 ] && [ "$SKIP_ORIGINAL_BYTES_SCAN" != 1 ]; then\n', "\nelse\n")),
+        ):
+            with self.subTest(writer):
+                block, = (part for part in recipe.split("\n```") if f"python tools/stage_install.py {writer}" in part
+                          or f"python3 tools/stage_install.py {writer}" in part)
+                before, command = block.split(writer)
+                places = [before.find(step) for step in steps]
+                self.assertNotIn(-1, places)
+                self.assertEqual(places, sorted(places))
+                self.assertIn(given, command)
+
+    def _main(self, *arguments: str) -> tuple[int, str]:
+        output = io.StringIO()
+        with mock.patch.object(stage_install.stage_runtime_dlls, "verify_runtime_manifest", _no_runtime_check), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            status = stage_install.main(list(arguments))
+        return status, output.getvalue()
+
+    def test_the_command_reports_pass_not_run_and_fail(self):
+        head = stage_install.resolve_commit("HEAD")
+        original = ("--original-bytes", str(self.disc), "--original-bytes", str(self.modules))
+        leak = self.disc_bytes[70:134]
+        for given, content, status, line in (
+            (original, b"", 0, '"original_bytes_scan": "PASS"'),
+            ((), b"", 0, '"original_bytes_scan": "NOT_RUN"'),
+            (original, leak, 1, "FAIL: ORIGINAL_BYTES_FOUND"),
+        ):
+            with self.subTest(line):
+                stage, pins = self._stage(content)
+                (stage / "toolchain.json").write_text(json.dumps({"candidate": {"commit": head}}), encoding="utf-8")
+                _reference_pins(stage, pins)
+                out, record = pins.parent / "out.zip", pins.parent / "record.json"
+                got, output = self._main(
+                    "--portable-zip", str(out), "--zip-stage", str(stage), "--source-date-epoch", str(_EPOCH),
+                    "--record", str(record), "--artifact-reference", str(pins), *given)
+                self.assertEqual(got, status, output)
+                self.assertIn(line, output)
+                self.assertEqual((out.exists(), record.exists()), (status == 0, status == 0))
+                if status == 0:
+                    self.assertNotIn("original_bytes", record.read_text(encoding="utf-8"))
+                self.assertNotIn(str(self.disc), output)
+        for content, status, line in ((b"", 0, "original bytes scan: PASS (2 package files)"),
+                                      (leak, 1, "FAIL: ORIGINAL_BYTES_FOUND")):
+            with self.subTest(line, mode="--scan-package"):
+                got, output = self._main("--scan-package", str(self._package(content)), *original)
+                self.assertEqual(got, status, output)
+                self.assertIn(line, output)
+        for arguments in (("--scan-package", str(self.root)), ("--dest", str(self.root / "x"), *original),
+                          ("--scan-package", str(self.root), "--dry-run", *original)):
+            with self.subTest(arguments[0]), self.assertRaises(SystemExit):
+                self._main(*arguments)
+
+
 class PortableTarTests(unittest.TestCase):
     """--portable-tar: the Linux archive is the portable ZIP's byte-reproducible counterpart (#306)."""
 
@@ -2668,7 +3756,15 @@ class UninstallTests(unittest.TestCase):
         self.shortcuts = self.root / "Programs"
         self.shortcuts.mkdir()
         self.lnk = self.shortcuts / stage_install.SHORTCUT_NAME
-        self.lnk.write_bytes(b"lnk")
+        # Only Windows writes and reads a real .lnk; here each one holds the path of what it starts.
+        self.lnk.write_text(str(self.dest / "bin" / "nakagawa_player.exe"), encoding="utf-8")
+        for patcher in (
+            mock.patch.object(stage_install, "IS_WINDOWS", True),
+            mock.patch.object(stage_install, "read_shortcut_target",
+                              side_effect=lambda shortcut: shortcut.read_text(encoding="utf-8")),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         stage_install.record_integration(self.dest, [self.lnk])
 
     def _user_files(self):
@@ -2681,6 +3777,26 @@ class UninstallTests(unittest.TestCase):
         self.assertFalse(self.lnk.exists())
         self.assertEqual(summary["removed_integration"], [str(self.lnk)])
         self.assertEqual(summary["left_in_folder"], [])
+
+    def test_a_shortcut_that_starts_another_copy_or_cannot_be_read_stays(self):
+        """#5962: another copy installed later writes the same shortcut name."""
+        for name, target in (("another copy", str(self.root / "B" / "bin" / "nakagawa_player.exe")),
+                             ("unreadable", "")):
+            with self.subTest(target=name):
+                self.lnk.write_text(target, encoding="utf-8")
+                summary = stage_install.uninstall(self.dest, dry_run=True)
+                self.assertEqual(summary["removed_integration"], [])
+                self.assertEqual(summary["skipped_integration"], [str(self.lnk)])
+        stage_install.uninstall(self.dest)
+        self.assertFalse(self.dest.exists())
+        self.assertTrue(self.lnk.is_file())
+
+    def test_a_v0_0_4_shortcut_of_a_renamed_player_is_removed(self):
+        """v0.0.4 wrote nakagawa_player.exe as the target even when the player had another name."""
+        self._rewrite_marker(lambda record: record.update(player="bin/example.exe"))
+        (self.dest / "bin" / "nakagawa_player.exe").rename(self.dest / "bin" / "example.exe")
+        self.assertEqual(stage_install.uninstall(self.dest)["removed_integration"], [str(self.lnk)])
+        self.assertFalse(self.lnk.exists())
 
     def test_never_touches_the_per_user_folders(self):
         before = self._user_files()
@@ -2877,8 +3993,9 @@ class UninstallTests(unittest.TestCase):
             summary = stage_install.uninstall(self.dest)
         self.assertTrue(custom.is_file())
         self.assertTrue(notes.is_file())
-        self.assertCountEqual(summary["skipped_integration"], [str(custom), str(notes)])
-        reader.assert_called_once_with(custom)  # never asked what a file that is no .lnk starts
+        self.assertCountEqual(summary["skipped_integration"], [str(self.lnk), str(custom), str(notes)])
+        # Never asked what a file that is no .lnk starts.
+        self.assertEqual([call.args[0] for call in reader.call_args_list], [self.lnk, custom])
 
     def _rewrite_marker(self, change):
         marker = self.dest / stage_install.MARKER

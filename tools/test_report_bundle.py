@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import ast
+import ctypes
 import datetime as dt
 import json
 import os
 import re
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -45,6 +47,7 @@ def no_gpu() -> list[str]:
 
 
 def build(inputs: rb.ReportInputs, **kwargs: object) -> rb.BundlePlan:
+    kwargs = {"power": lambda: "plugged in", "refresh": lambda: ["60 Hz"], **kwargs}
     return rb.build_plan(inputs, IDENTITY, ROOT, now=NOW, doctor=no_doctor, gpu=no_gpu,
                          memory=lambda: 16 * 1024 ** 3, **kwargs)  # type: ignore[arg-type]
 
@@ -214,6 +217,42 @@ class RedactionTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=False):
             identity = rb.Identity.from_environment()
         self.assertIn(f"Z:\\{USERS}\\DriveUser", identity.home_dirs)
+
+    def test_a_home_behind_a_link_is_hidden_in_both_spellings(self) -> None:
+        """Some Linux systems link /home to /var/home: HOME says one spelling, a resolved path in a
+        log another. The account name differs from the folder's, so only the folder rule can hide it."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            real = base / "behind" / "quillfern"
+            real.mkdir(parents=True)
+            try:
+                (base / "people").symlink_to(base / "behind", target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"this host does not let a test make a link: {exc}")
+            home = base / "people" / "quillfern"
+            env = {"HOME": str(home), "USERPROFILE": str(home)}
+            with mock.patch.dict(os.environ, env):
+                identity = rb.Identity.from_environment()
+            for spelling in (home, real):
+                with self.subTest(spelling=spelling.parent.name):
+                    text = f"opened {spelling}{os.sep}x.log"
+                    self.assertEqual(rb.redact_text(text, identity), f"opened ~{os.sep}x.log")
+                    shown = json.dumps(rb._redact_json({"data": str(spelling / "data")}, identity))
+                    self.assertNotIn("quillfern", shown)
+                    # A neighbour whose name is longer is another folder: it never becomes "~anne".
+                    self.assertNotIn("~anne", rb.redact_text(f"{spelling}anne{os.sep}x", identity))
+
+    @unittest.skipIf(os.name == "nt", "a POSIX root as the home folder")
+    def test_no_home_or_a_root_home_leaves_other_paths_readable(self) -> None:
+        text = "opened /srv/games/x.log"
+        for home in (None, "", "/", "//", ".", "/srv/synthetic-missing-home"):
+            with self.subTest(home=home), mock.patch.dict(os.environ):
+                os.environ.pop("USERPROFILE", None)
+                os.environ.pop("HOME", None)
+                if home is not None:
+                    os.environ["HOME"] = home
+                homes = rb.Identity.from_environment().home_dirs
+                self.assertEqual(rb.redact_text(text, rb.Identity(home_dirs=homes)), text)
 
     def test_short_home_dir_is_not_redacted_and_windows_drive_is_case_insensitive(self) -> None:
         """Too-short paths must not corrupt logs, while custom Windows drives must match any case."""
@@ -968,6 +1007,105 @@ class BundleTests(unittest.TestCase):
         self.assertIn("Secondary GPU | driver 2.0", about)
         self.assertIn("Package state: no title chosen", about)
 
+    def test_about_names_the_power_state_and_the_refresh_rates(self) -> None:
+        """#2809: a laptop on its battery and a mixed-rate desktop explain many speed reports."""
+        power_probe, refresh_probe = mock.Mock(return_value="plugged in"), mock.Mock(return_value=[])
+        plan = build(self.fx.inputs(), power=power_probe, refresh=refresh_probe)
+        text = next(e.data for e in plan.entries if e.arcname == "about.txt")
+        power_probe.assert_not_called()
+        refresh_probe.assert_not_called()
+        self.assertNotIn(b"Display refresh rate:", text)
+        self.assertNotIn(b"Power:", text)
+
+        def about(power: str, rates: list[str]) -> str:
+            plan = build(self.fx.inputs(include_power_and_refresh=True), power=lambda: power, refresh=lambda: rates)
+            return str(next(e for e in plan.entries if e.arcname == "about.txt").data, "utf-8")
+
+        text = about("on battery, 54% charged", ["144 Hz", "60 Hz"])
+        self.assertEqual(text.count("\nDisplay refresh rate:"), 1)
+        self.assertEqual(text.count("\nPower:"), 1)
+        self.assertIn("\nDisplay refresh rate: 144 Hz, 60 Hz\nPower: on battery, 54% charged\n", text)
+        self.assertIn("\nDisplay refresh rate: unknown\nPower: unknown\n", about("unknown", []))
+
+    def test_windows_power_status_fields(self) -> None:
+        def read(ac: int, flag: int, percent: int, answered: int = 1) -> str:
+            def fill(pointer: object) -> int:
+                ctypes.memmove(pointer, bytes([ac, flag, percent, 0]) + bytes(8), 12)  # type: ignore[arg-type]
+                return answered
+            return str(rb._windows_power(mock.Mock(GetSystemPowerStatus=fill)))
+
+        self.assertEqual(read(1, 8, 80), "plugged in, 80% charged")
+        self.assertEqual(read(0, 1, 54), "on battery, 54% charged")
+        self.assertEqual(read(1, 128, 255), "plugged in")       # a desktop has no battery
+        self.assertEqual(read(1, 128, 0), "plugged in")         # and its percentage says nothing
+        self.assertEqual(read(0, 255, 255), "on battery")
+        self.assertEqual(read(255, 255, 255), "unknown")
+        self.assertEqual(read(1, 8, 80, answered=0), "unknown")
+
+    def test_linux_power_supplies(self) -> None:
+        def read(**supplies: dict[str, str]) -> str:
+            with tempfile.TemporaryDirectory() as folder:
+                for name, values in supplies.items():
+                    (Path(folder) / name).mkdir()
+                    for key, value in values.items():
+                        (Path(folder) / name / key).write_text(value + "\n", encoding="ascii")
+                return str(rb._linux_power(Path(folder)))
+
+        battery = {"type": "Battery", "status": "Discharging", "capacity": "54"}
+        self.assertEqual(read(AC={"type": "Mains", "online": "0"}, BAT0=battery), "on battery, 54% charged")
+        self.assertEqual(read(AC={"type": "Mains", "online": "1"},
+                              BAT0={**battery, "status": "Charging"}), "plugged in, 54% charged")
+        self.assertEqual(read(BAT0=battery), "on battery, 54% charged")
+        self.assertEqual(read(mouse={**battery, "scope": "Device"}), "unknown")
+        # A desktop's empty USB-C port is an offline supply, and that proves no battery.
+        port = {"type": "USB", "online": "0"}
+        self.assertEqual(read(ucsi=port), "unknown")
+        self.assertEqual(read(ucsi=port, mouse={**battery, "scope": "Device"}), "unknown")
+        self.assertEqual(read(ucsi=port, BAT0={**battery, "status": "Full"}), "unknown")
+        self.assertEqual(read(ucsi=port, BAT0={**battery, "status": "Charging"}), "plugged in, 54% charged")
+        self.assertEqual(read(AC={"type": "Mains", "online": "1"}, ucsi=port, BAT0=battery),
+                         "plugged in, 54% charged")
+        self.assertEqual(read(BAT0={**battery, "status": "Full"}), "plugged in, 54% charged")
+        self.assertEqual(read(BAT0={**battery, "status": "Unknown"}), "unknown")
+        # Two batteries, used one after the other.
+        self.assertEqual(read(BAT0={**battery, "status": "Not charging"}, BAT1=battery),
+                         "on battery, 54% charged")
+        self.assertEqual(read(), "unknown")
+
+    def test_windows_refresh_rates_read_the_documented_structures(self) -> None:
+        """The fake writes at the byte offsets of DISPLAY_DEVICEW and DEVMODEW."""
+        displays = [(1, 60), (0, 75), (1 | 4, 144), (1, 1)]   # state (attached 1, primary 4), rate
+
+        def devices(_adapter: None, index: int, pointer: object, _flags: int) -> int:
+            if index >= len(displays):
+                return 0
+            raw = ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint8 * 840)).contents  # type: ignore[arg-type]
+            self.assertEqual(struct.unpack_from("<I", raw, 0)[0], 840)
+            struct.pack_into("<H", raw, 4, index + 1)
+            struct.pack_into("<I", raw, 324, displays[index][0])
+            return 1
+
+        def settings(name: object, which: int, pointer: object) -> int:
+            self.assertEqual(which, 0xFFFFFFFF)
+            raw = ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint8 * 220)).contents  # type: ignore[arg-type]
+            self.assertEqual(struct.unpack_from("<H", raw, 68)[0], 220)
+            struct.pack_into("<I", raw, 184, displays[name[0] - 1][1])  # type: ignore[index]
+            return 1
+
+        user32 = mock.Mock(EnumDisplayDevicesW=devices, EnumDisplaySettingsW=settings)
+        self.assertEqual(rb._windows_refresh_rates(user32), ["144 Hz", "60 Hz"])
+
+    def test_xrandr_refresh_rates(self) -> None:
+        text = ("Screen 0: minimum 16 x 16, current 4480 x 1440, maximum 32767 x 32767\n"
+                "HDMI-1 connected 1920x1080+2560+0 (normal left inverted) 520mm x 290mm\n"
+                "   1920x1080     60.00*+  50.00\n"
+                "   1280x720      59.94\n"
+                "DP-1 connected primary 2560x1440+0+0 (normal left inverted) 600mm x 340mm\n"
+                "   2560x1440    143.97 +  119.88*\n"
+                "DP-2 disconnected (normal left inverted)\n")
+        self.assertEqual(rb._xrandr_refresh_rates(text), ["119.88 Hz", "60.00 Hz"])
+        self.assertEqual(rb._xrandr_refresh_rates(""), [])
+
     def test_doctor_and_about_outputs_are_redacted(self) -> None:
         """Identity strings in nk_doctor.txt and about.txt must be redacted before entering the bundle."""
         plan = rb.build_plan(
@@ -1149,11 +1287,56 @@ class InstalledCopyGapTests(unittest.TestCase):
         self.assertNotIn(private_path, doctor)
         self.assertEqual(doctor, "nk_doctor printed nothing (exit 1).\n")
 
+    def gpu_report(self, stdout: bytes | None, platform: str = "win32") -> tuple[str, list[str]]:
+        """about.txt of a report whose video adapter query answered ``stdout``, and the command."""
+        answer = subprocess.CompletedProcess(["query"], 0, stdout, b"")
+        with (mock.patch.object(rb.sys, "platform", platform),
+              mock.patch.object(rb, "powershell_exe", return_value="powershell"),
+              mock.patch.object(rb, "powershell_env", return_value={}),
+              mock.patch.object(rb.subprocess, "run", return_value=answer) as launch):
+            adapters = rb._gpu_lines()
+        launch.assert_called_once()
+        # Bytes: a decoding inside subprocess leaves stdout None on Windows.
+        for keyword in ("text", "encoding", "errors", "universal_newlines"):
+            self.assertNotIn(keyword, launch.call_args.kwargs)
+        plan = rb.build_plan(self.fx.inputs(build_commit="0123abc"), IDENTITY, self.staged, now=NOW,
+                             doctor=no_doctor, gpu=lambda: adapters, memory=lambda: None)
+        with zipfile.ZipFile(rb.write_bundle(plan, self.base / "reports", now=NOW)) as archive:
+            return archive.read("about.txt").decode("utf-8"), launch.call_args.args[0]
+
+    def test_a_graphics_card_name_with_an_accent_reaches_the_report(self) -> None:
+        """#5714: PowerShell is told to write UTF-8, and the name is shown as it is."""
+        names = ("Carte vid\u00e9o de base Microsoft", "Adaptador de pantalla b\u00e1sico de Microsoft")
+        answer = "".join(f"{name} | driver 10.0\r\n" for name in names).encode("utf-8")
+        about, command = self.gpu_report(answer)
+        self.assertIn(f"GPU and driver: {names[0]} | driver 10.0\n", about)
+        self.assertIn(f"                {names[1]} | driver 10.0\n", about)
+        self.assertTrue(command[-1].startswith("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "))
+
+    def test_a_graphics_card_name_in_a_code_page_still_makes_a_report(self) -> None:
+        """#5714: a console that keeps its code page costs the letter, never the report."""
+        for platform, suffix in (("win32", ""), ("linux", " VGA")):
+            for encoding in ("cp850", "cp1252"):
+                with self.subTest(platform=platform, encoding=encoding):
+                    about, _ = self.gpu_report(f"Carte vid\u00e9o{suffix}\r\n".encode(encoding), platform)
+                    self.assertIn(f"GPU and driver: Carte vid\ufffdo{suffix}\n", about)
+
+    def test_no_graphics_card_answer_is_left_out_of_the_report(self) -> None:
+        for answer in (None, b"", b" \r\n\r\n"):
+            with self.subTest(answer=answer):
+                self.assertIn("GPU and driver: unknown\n", self.gpu_report(answer)[0])
+
+    def test_a_control_character_in_a_graphics_card_name_stays_out(self) -> None:
+        about, _ = self.gpu_report("Test\x1b\x00\x85\u202eGPU\x07 | driver 1.0\r\n".encode("utf-8"))
+        self.assertIn("GPU and driver: Test    GPU  | driver 1.0\n", about)
+        self.assertEqual([ch for ch in about if not ch.isprintable() and ch != "\n"], [])
+
     def bundled_doctor_failure(self, error: Exception) -> str:
         (self.staged / "tools" / "nk_doctor.py").touch()
         with mock.patch.object(rb.subprocess, "run", side_effect=error) as launch:
             plan = rb.build_plan(self.fx.inputs(build_commit="0123abc"), IDENTITY, self.staged, now=NOW,
-                                 gpu=no_gpu, memory=lambda: None)
+                                 gpu=no_gpu, memory=lambda: None, power=lambda: "unknown",
+                                 refresh=lambda: [])
         launch.assert_called_once()
         written = rb.write_bundle(plan, self.base / "reports", now=NOW)
         with zipfile.ZipFile(written) as archive:
@@ -1228,6 +1411,15 @@ class CliTests(unittest.TestCase):
                     for marker in FORBIDDEN_MARKERS:
                         self.assertNotIn(marker, data)
                     self.assertNotIn(USER.lower().encode(), data.lower())
+
+    def test_report_power_and_refresh_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            done = self.run_cli(Path(tmp), "--include-power-and-refresh", fx=fx)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            with zipfile.ZipFile(json.loads(done.stdout)["path"]) as archive:
+                self.assertIn(b"\nDisplay refresh rate:", archive.read("about.txt"))
+                self.assertIn(b"\nPower:", archive.read("about.txt"))
 
     def test_bad_title_id_exits_with_a_message(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

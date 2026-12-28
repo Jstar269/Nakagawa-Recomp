@@ -589,7 +589,7 @@ static void sr_audio_release_device(void) {
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
-static void sr_audio_cleanup(void) {
+void sr_audio_cleanup(void) {
     if (s_audio_state == AUDIO_STATE_ACTIVE) {
         sr_audio_dump_stop(s_device_id);
         sr_audio_release_device();
@@ -3271,6 +3271,26 @@ static void test_pause_stash_failure_is_visible(void) {
     printf("test_pause_stash_failure_is_visible: PASS\n");
 }
 
+/* The 3DS immediate exit calls the same close as a normal exit, without an atexit pass. */
+static void test_cleanup_closes_active_device(void) {
+    test_reset();
+    SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
+    assert(SDL_InitSubSystem(SDL_INIT_AUDIO));   /* keep SDL alive to check the device itself */
+    assert(sr_audio_init() == 0 && sr_audio_is_active());
+    const SDL_AudioDeviceID device = s_device_id;
+    SDL_AudioSpec spec;
+    assert(device && SDL_GetAudioDeviceFormat(device, &spec, NULL));
+    sr_audio_cleanup();
+    assert(!sr_audio_is_active() && !s_device_id);
+    assert(!SDL_GetAudioDeviceFormat(device, &spec, NULL));
+    for (int i = 0; i < SR_AUDIO_CHANNELS; i++) assert(!s_streams[i]);
+    sr_audio_cleanup();
+    assert(SDL_WasInit(SDL_INIT_AUDIO));
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    assert(!SDL_WasInit(SDL_INIT_AUDIO));
+    printf("test_cleanup_closes_active_device: PASS\n");
+}
+
 /* A stream that cannot be created or bound after the device opened: the open gives back the
  * streams, the device and its subsystem reference, and the state stays UNAVAILABLE, so no later
  * audio call opens again.
@@ -3465,6 +3485,7 @@ int main(int argc, char **argv) {
     test_no_device_path();
     test_null_backend_env();
     test_start_up_open_is_the_only_open();
+    test_cleanup_closes_active_device();
     test_stream_failure_releases_the_open();
     test_peak_limiter_needs_host_output();
     test_pause_leave_failure_restores_every_channel();

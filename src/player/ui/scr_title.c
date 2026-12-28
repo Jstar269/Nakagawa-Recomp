@@ -14,6 +14,7 @@
 #include "nk_ui_draw.h"
 #endif
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -42,6 +43,9 @@
 #define TITLE_ID_DISC TITLE_ID(0x000004u)
 #define TITLE_ID_CHIPS TITLE_ID(0x000027u)
 #define TITLE_ID_CHIP_STATUS TITLE_ID(0x000028u)
+#define TITLE_ID_OLDER_SAVE TITLE_ID(0x0000D8u)
+#define TITLE_ID_OLDER_SAVE_PILL TITLE_ID(0x0000D9u)
+#define TITLE_ID_OLDER_SAVE_DETAIL TITLE_ID(0x0000DAu)
 #define TITLE_ID_CHIP_BADGE TITLE_ID(0x000029u)
 #define TITLE_ID_ACTIONS TITLE_ID(0x00002Au)
 #define TITLE_ID_BUILD_PREFLIGHT TITLE_ID(0x000030u)
@@ -106,6 +110,7 @@
 #define TITLE_ID_COMPAT_ISSUES TITLE_ID(0x00002Eu)
 #define TITLE_ID_COMPAT_CATEGORY TITLE_ID(0x00002Du)
 #define TITLE_ID_COMPAT_UNKNOWN TITLE_ID(0x00002Bu) /* no test results: one line by PLAY */
+#define TITLE_ID_NO_VULKAN TITLE_ID(0x0000DBu)      /* the device has no Vulkan 1.1: one line by PLAY */
 #define TITLE_ID_REMOVE_ROW TITLE_ID(0x00002Fu)
 #define TITLE_ID_ENH_CARD TITLE_ID(0x000060u)
 #define TITLE_ID_ENH_HEAD TITLE_ID(0x000061u)
@@ -209,8 +214,8 @@ void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePac
 static const char *package_state_text(const PlayerUiTitleModel *model) {
     switch (model->title->package_state) {
         case PLAYER_UI_PACKAGE_READY:
-            return player_ui_host_is_pc(model->host) ? NK_UI_STR(TITLE_PACKAGE_READY)
-                                                     : NK_UI_STR(TITLE_PACKAGE_READY_DEVICE);
+            return nk_device_is_pc(model->host, model->form) ? NK_UI_STR(TITLE_PACKAGE_READY)
+                                                             : NK_UI_STR(TITLE_PACKAGE_READY_DEVICE);
         case PLAYER_UI_PACKAGE_CHECKING: return NK_UI_STR(TITLE_PACKAGE_CHECKING);
         case PLAYER_UI_PACKAGE_BUILDING: return NK_UI_STR(TITLE_PACKAGE_BUILDING);
         case PLAYER_UI_PACKAGE_CHECK_FAILED: return NK_UI_STR(TITLE_PACKAGE_CHECK_FAILED);
@@ -219,6 +224,8 @@ static const char *package_state_text(const PlayerUiTitleModel *model) {
         case PLAYER_UI_PACKAGE_RUNNING:
             return model->build_unavailable ? NK_UI_STR(TITLE_PACKAGE_RUNNING_DEVICE)
                                             : NK_UI_STR(TITLE_PACKAGE_RUNNING);
+        case PLAYER_UI_PACKAGE_STOPPING:
+            return NK_UI_STR(TITLE_PACKAGE_STOPPING);
         case PLAYER_UI_PACKAGE_MISSING:
         default:
             return model->title->primary_action == PLAYER_UI_PRIMARY_PLAY || !model->build_unavailable
@@ -462,7 +469,7 @@ static void title_achievements_notice(NkUi *ui, const char *reason, float inner)
    RetroAchievements formerly called Softcore), the set's progress (how
    many are unlocked, the points earned of the total, and a bar), the notice when nothing is
    earned now, the status line while no set is listed, then every achievement the player
-   keeps, unlocked first. */
+   keeps, unlocked first. The rows are one focus stop: Up and Down read through them (#5916). */
 static void title_achievements_card(NkUi *ui, const PlayerUiTitleModel *model, float inner) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     if (!nk_ui_card_begin(ui, TITLE_ID_ACHIEVEMENTS, sizing_grow(), sizing_fit(),
@@ -517,6 +524,10 @@ static void title_achievements_card(NkUi *ui, const PlayerUiTitleModel *model, f
         if (nk_ui_begin_container(ui, TITLE_ID_ACHIEVEMENTS_LIST, &list, NULL)) {
             for (size_t i = 0; i < model->achievement_count && i < TITLE_ACH_ROWS_MAX; i++)
                 title_achievement_row(ui, i, &model->achievement_rows[i], inner);
+            nk_ui_register_button(ui, TITLE_ID_ACHIEVEMENTS_LIST, NK_UI_BUTTON_READS);
+            /* The rows' words are their own, so the list says what it is (#5749). */
+            nk_ui_access_set(ui, TITLE_ID_ACHIEVEMENTS_LIST, NK_UI_STR(SETTINGS_ACHIEVEMENTS));
+            nk_ui_focus_ring(ui, TITLE_ID_ACHIEVEMENTS_LIST, NK_UI_RADIUS_CONTROL);
             nk_ui_end_container(ui);
         }
     }
@@ -675,17 +686,58 @@ bool player_ui_title_offer_seen(const NkUi *ui, const NkUiDrawList *list, bool w
     return drawn;
 }
 
+/* How wide the play mode's button can get, in any mode: what decides its row. */
+static float title_mode_widest(NkUi *ui, const PlayerUiTitle *title, uint32_t flags) {
+    const char *authentic = title->with_cheats ? NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_CHEATS)
+                                               : NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_AUTHENTIC);
+    return fmaxf(nk_ui_button_width(ui, authentic, flags),
+                 nk_ui_button_width(ui, NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_ENHANCED), flags));
+}
+
+/* The play mode's button always names the mode in effect. Where the longest of its labels does
+   not fit beside the buttons before it, it starts a row of its own, whichever mode is on, so a
+   press that changes the mode leaves it under the pointer. A label wider than a row leaves out
+   that the mode is the library's default, then the words "Play mode". With cheats or mods on,
+   Authentic goes by no width under that name (#6091): the shortest label is "Play mode" then. */
 static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *title,
-                              uint32_t size) {
+                              uint32_t size, NkUiId up) {
     const char *label = safe_text(title->ace_label, NK_UI_STR(TITLE_PLAY_MODE));
+    const bool altered = title->play_badge == NULL && (title->with_cheats || title->with_mods);
+    const char *mode = altered ? NK_UI_STR(TITLE_PLAY_MODE)
+                               : safe_text(title->play_badge, NK_UI_STR(ADAPTER_MODE_AUTHENTIC));
+    char named[96];
     uint32_t flags = size | NK_UI_BUTTON_NOT_DEFAULT |
         (title->ace_in_effect ? NK_UI_BUTTON_PRIMARY : 0u) |
         (title->ace_enabled ? 0u : NK_UI_BUTTON_DISABLED);
-    float room = flow->width;
-    if (flow->used >= 0.0f) room -= flow->used + flow->layout.gap;
-    if (nk_ui_button_width(ui, label, flags) > room) label = NK_UI_STR(TITLE_PLAY_MODE);
-    nk_ui_flow_item(ui, flow, nk_ui_button_width(ui, label, flags));
-    return nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE, label, flags);
+    if (nk_ui_button_width(ui, label, flags) > flow->width) {
+        (void)snprintf(named, sizeof(named), NK_UI_STR(FORM_NAME_VALUE_FORMAT),
+                       NK_UI_STR(TITLE_PLAY_MODE), mode);
+        label = !altered ? named : title->with_cheats ? NK_UI_STR(ADAPTER_TITLE_MODE_CHEATS) : mode;
+        if (nk_ui_button_width(ui, label, flags) > flow->width) label = mode;
+    }
+    {
+        const float drawn = nk_ui_button_width(ui, label, flags);
+        const float widest = fmaxf(drawn, title_mode_widest(ui, title, flags));
+        nk_ui_flow_item(ui, flow, widest);
+        flow->used -= widest - drawn; /* the next button follows the label drawn */
+    }
+    return nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_ACE, label, flags, up, 0u);
+}
+
+/* Page Up and Page Down (the pad's triggers) scroll the page a view less one line, as on the
+   cards. The focused control stays focused. */
+static void title_page_scroll(NkUi *ui) {
+    const NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY, 0u);
+    const float line = nk_ui_line_height(ui, &text);
+    NkUiScrollState state;
+    NkUiNavDir page;
+    const bool known = nk_ui_scroll_state(ui, TITLE_ID_BODY, &state);
+    while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
+        if (!known) continue;
+        state.offset += (page == NK_UI_DIR_RIGHT ? 1.0f : -1.0f) *
+                        (state.viewport > 2.0f * line ? state.viewport - line : line);
+        nk_ui_scroll_to(ui, TITLE_ID_BODY, state.offset);
+    }
 }
 
 PlayerUiAction player_ui_screen_title(NkUi *ui,
@@ -733,6 +785,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
        scroll pushed the prompt bar out of the window. A page that fits does not move. */
     layout.scroll = SCR_PAGE_BODY_SCROLLS;
     layout.scroll_bar = SCR_PAGE_BODY_SCROLLS;
+    title_page_scroll(ui);
     if (nk_ui_begin_container(ui, TITLE_ID_BODY, &layout, NULL)) {
         /* Left column: the art and what the package needs. */
         layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(aside), sizing_grow(),
@@ -759,8 +812,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 if (nk_ui_begin_container(ui, TITLE_ID_STATUS_HEAD, &head, NULL)) {
                     nk_ui_eyebrow(ui, TITLE_ID_STATUS_EYEBROW, NK_UI_STR(TITLE_PACKAGE_HEADING));
                     if (title->package_state == PLAYER_UI_PACKAGE_STARTING ||
-                        title->package_state == PLAYER_UI_PACKAGE_RUNNING) {
-                        /* The header badge says Starting or Running once; the
+                        title->package_state == PLAYER_UI_PACKAGE_RUNNING ||
+                        title->package_state == PLAYER_UI_PACKAGE_STOPPING) {
+                        /* The header badge says Starting, Running or Ending once; the
                            package card describes the package. */
                         nk_ui_status_pill(ui, TITLE_ID_STATUS_PILL, "\xE2\x97\x8F", NK_UI_STR(TITLE_READY),
                                           theme->ready);
@@ -777,7 +831,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     /* A starting or running game says so; otherwise the host's
                        reason, or the package state's own sentence. */
                     bool live = title->package_state == PLAYER_UI_PACKAGE_STARTING ||
-                                title->package_state == PLAYER_UI_PACKAGE_RUNNING;
+                                title->package_state == PLAYER_UI_PACKAGE_RUNNING ||
+                                title->package_state == PLAYER_UI_PACKAGE_STOPPING;
                     const char *state_text = package_state_text(model);
                     nk_ui_text_role(ui, TITLE_ID_STATUS_DETAIL,
                                     live ? state_text
@@ -816,8 +871,15 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
         if (nk_ui_begin_container(ui, TITLE_ID_MAIN, &layout, NULL)) {
             NkUiLayout row;
             nk_ui_eyebrow(ui, TITLE_ID_CRUMB, NK_UI_STR(TITLE_BREADCRUMB));
-            nk_ui_text_role(ui, TITLE_ID_NAME, safe_text(title->title, NK_UI_STR(TITLE_UNTITLED_GAME)),
-                            NK_UI_TYPE_TITLE_XL, theme->paper);
+            {
+                /* The one place that shows the whole name, so it takes the lines it needs. */
+                const NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_TITLE_XL, theme->paper);
+                nk_ui_text(ui, TITLE_ID_NAME,
+                           nk_ui_text_break(ui, safe_text(title->title,
+                                                          NK_UI_STR(TITLE_UNTITLED_GAME)),
+                                            &name, width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside),
+                           &name);
+            }
             if (title->disc_id != NULL && title->disc_id[0] != '\0') {
                 nk_ui_text_role(ui, TITLE_ID_DISC, title->disc_id, NK_UI_TYPE_DATA,
                                 theme->muted);
@@ -832,6 +894,19 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                           safe_text(title->badge, title->art_kind != NK_UI_ART_NONE
                                                       ? NK_UI_STR(TITLE_SHOWCASE_BADGE) : NK_UI_STR(TITLE_YOUR_DISC)));
                 nk_ui_end_container(ui);
+            }
+            /* An older Nakagawa's save waits: its heading and its sentence in a block of their
+               own, beside what the page says of the game's build (#5919). */
+            if (title->older_save_detail != NULL && title->older_save_detail[0] != '\0') {
+                NkUiLayout save = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                              NK_UI_SPACE_2);
+                if (nk_ui_begin_container(ui, TITLE_ID_OLDER_SAVE, &save, NULL)) {
+                    nk_ui_status_pill(ui, TITLE_ID_OLDER_SAVE_PILL, "\xE2\x96\xB2",
+                                      NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE), theme->warning);
+                    nk_ui_text_role(ui, TITLE_ID_OLDER_SAVE_DETAIL, title->older_save_detail,
+                                    NK_UI_TYPE_BODY_S, theme->paper);
+                    nk_ui_end_container(ui);
+                }
             }
             /* Disc verification: what the badge's Verified retail, Unlisted
                copy or Unknown dump means for this image. */
@@ -961,7 +1036,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                 NK_UI_TYPE_BODY_S, theme->warning);
             }
             /* One action row on the column's left edge, every button the same
-               52 px height; the focus ring may spill into the column gap. */
+               52 px height but the quieter Build for Android; the focus ring may spill into the column gap. */
             row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
             row.align_y = NK_UI_ALIGN_CENTER;
             row.padding_top = NK_UI_SPACE_2;
@@ -982,18 +1057,32 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     uint32_t save_flags = NK_UI_BUTTON_LARGE |
                         (title->save_folder_enabled ? 0u : NK_UI_BUTTON_DISABLED);
                     /* An empty label means there is no action on this host. */
-                    if (!stop_in_stall_card &&
-                        (title->primary_action_label == NULL || title->primary_action_label[0])) {
+                    const bool has_primary = !stop_in_stall_card &&
+                        (title->primary_action_label == NULL || title->primary_action_label[0]);
+                    const bool has_mode = title->ace_shown && model->mode_by_play;
+                    /* Play mode on a row of its own under the first button: a wide button's
+                       middle is far from its neighbours', so by position Up and Down would pass
+                       it by. They are named instead. */
+                    const bool mode_under = has_primary && has_mode &&
+                        nk_ui_button_width(ui, primary, primary_flags) + row.gap +
+                                title_mode_widest(ui, title, NK_UI_BUTTON_LARGE) > flow.width;
+                    uint32_t mode_row = 0u;
+                    if (has_primary) {
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, primary, primary_flags));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_PRIMARY, primary, primary_flags)) {
+                        if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_PRIMARY, primary,
+                                                 primary_flags, 0u,
+                                                 mode_under ? PLAYER_UI_ID_TITLE_ACE : 0u)) {
                             result = action(PLAYER_UI_ACTION_PRIMARY, model->title_index,
                                             title->primary_action);
                         }
                     }
-                    if (title->ace_shown && model->mode_by_play &&
-                        title_mode_button(ui, &flow, title, NK_UI_BUTTON_LARGE)) {
-                        result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
-                                        PLAYER_UI_PRIMARY_NONE);
+                    if (has_mode) {
+                        if (title_mode_button(ui, &flow, title, NK_UI_BUTTON_LARGE,
+                                              mode_under ? PLAYER_UI_ID_TITLE_PRIMARY : 0u)) {
+                            result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                        mode_row = flow.rows;
                     }
                     /* An older Nakagawa built the package: PLAY stays first,
                        and the package card says why Rebuild appears. */
@@ -1037,7 +1126,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     }
                     /* Saves (#1883): back up, restore, add a save, open the folder. */
                     nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_SAVES), save_flags));
-                    if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_SAVES, NK_UI_STR(TITLE_SAVES), save_flags)) {
+                    if (nk_ui_button_between(ui, PLAYER_UI_ID_TITLE_SAVES, NK_UI_STR(TITLE_SAVES),
+                                             save_flags,
+                                             mode_under && flow.rows == mode_row + 1u
+                                                 ? PLAYER_UI_ID_TITLE_ACE : 0u, 0u)) {
                         result = action(PLAYER_UI_ACTION_OPEN_SAVES, model->title_index,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
@@ -1057,12 +1149,32 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         result = action(PLAYER_UI_ACTION_BACK, model->title_index,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
+                    /* Build for Android (#3956), which opens its own dialog: the other build this
+                       page offers, so it stands with the first, last in the row and smaller, where
+                       it shows without scrolling (#4915). */
+                    if (title->can_build_for_android) {
+                        const char *android = NK_UI_STR(TITLE_BUILD_FOR_ANDROID);
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, android,
+                                                                      NK_UI_BUTTON_NOT_DEFAULT));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID, android,
+                                         NK_UI_BUTTON_NOT_DEFAULT)) {
+                            result = action(PLAYER_UI_ACTION_BUILD_FOR_ANDROID, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                    }
                     nk_ui_flow_end(ui, &flow);
                 }
             }
+            /* Android has no Vulkan 1.1 (#4872): said before a start that can't work. PLAY stays,
+               and a start that fails names it too. */
+            if (model->vulkan_missing) {
+                nk_ui_text_role(ui, TITLE_ID_NO_VULKAN, NK_UI_STR(ERROR_NO_VULKAN),
+                                NK_UI_TYPE_BODY_S, theme->warning);
+            }
             /* Nothing is known about this game (#4320): no What to expect card, and one plain
                line under PLAY says so, unless the game is running. */
-            if (!compat_known && title->package_state != PLAYER_UI_PACKAGE_RUNNING) {
+            if (!compat_known && title->package_state != PLAYER_UI_PACKAGE_RUNNING &&
+                title->package_state != PLAYER_UI_PACKAGE_STOPPING) {
                 nk_ui_text_role(ui, TITLE_ID_COMPAT_UNKNOWN, NK_UI_STR(TITLE_COMPATIBILITY_NO_RESULTS),
                                 NK_UI_TYPE_BODY_S, theme->muted);
             }
@@ -1323,7 +1435,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
                     if (nk_ui_flow_begin(ui, &buttons, TITLE_ID_ACE_ROW, &row, inner)) {
                         if (title->ace_shown && !model->mode_by_play &&
-                            title_mode_button(ui, &buttons, title, 0u)) {
+                            title_mode_button(ui, &buttons, title, 0u, 0u)) {
                             result = action(PLAYER_UI_ACTION_CYCLE_PLAY_MODE, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
@@ -1410,8 +1522,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 }
                 nk_ui_end_container(ui);
             }
-            /* Add to Steam (#2152) and Build for Android (#3956), which open their own
-               dialogs; Report a
+            /* Add to Steam (#2152), which opens its own dialog; Report a
                problem, a link the user's browser opens; and Remove from library
                (#1304), apart from the play actions: it deletes what Nakagawa
                built, so it asks first. A larger text size wraps the row. Add to Steam
@@ -1419,7 +1530,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                where its dialog could only say it is unavailable. */
             bool can_report = title->disc_id != NULL && title->disc_id[0] != '\0';
             bool offer_steam = title->can_add_to_steam && nk_steam_host_supported(model->host);
-            if (can_report || title->can_remove || offer_steam || title->can_build_for_android) {
+            if (can_report || title->can_remove || offer_steam) {
                 NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                              NK_UI_SPACE_3);
                 NkUiFlowRow flow;
@@ -1429,16 +1540,6 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_STEAM, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u)) {
                             result = action(PLAYER_UI_ACTION_ADD_TO_STEAM, model->title_index,
-                                            PLAYER_UI_PRIMARY_NONE);
-                        }
-                    }
-                    if (title->can_build_for_android) {
-                        /* Build for Android (#3956), which opens its own dialog. */
-                        nk_ui_flow_item(ui, &flow,
-                                        nk_ui_button_width(ui, NK_UI_STR(TITLE_BUILD_FOR_ANDROID), 0u));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID,
-                                         NK_UI_STR(TITLE_BUILD_FOR_ANDROID), 0u)) {
-                            result = action(PLAYER_UI_ACTION_BUILD_FOR_ANDROID, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
                     }

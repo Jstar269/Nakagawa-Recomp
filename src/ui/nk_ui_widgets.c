@@ -137,11 +137,19 @@ bool nk_ui_button_between(NkUi *ui, NkUiId id, const char *label, uint32_t flags
     const NkUiTheme *theme;
     bool focused;
     bool activated;
+    bool busy;
     if (ui == NULL || label == NULL) {
         return false;
     }
     theme = nk_ui_theme(ui);
+    busy = (flags & NK_UI_BUTTON_BUSY) != 0u;
+    if (busy) flags |= NK_UI_BUTTON_NOT_DEFAULT;
     nk_ui_register_button_between(ui, id, flags, up, down);
+    if (busy) {
+        /* Taken and dropped: the press belongs to no other control. */
+        (void)nk_ui_take_activation(ui, id);
+        flags |= NK_UI_BUTTON_DISABLED;
+    }
     nk_ui_button_configuration(ui, flags, &layout, &style);
     focused = nk_ui_button_focused(ui, id);
     if ((flags & NK_UI_BUTTON_DISABLED) == 0u) {
@@ -203,6 +211,7 @@ bool nk_ui_toggle_between(NkUi *ui, NkUiId id, const char *label, bool on, uint3
     box.align_x = NK_UI_ALIGN_END;
     box.padding_right = NK_UI_SPACE_1;
     nk_ui_register_button_between(ui, id, flags, up, down);
+    nk_ui_focus_changes(ui, id);
     if (!nk_ui_begin_container(ui, id, &box, &style)) return false;
     if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
     nk_ui_toggle_content(ui, id, label, on, disabled);
@@ -330,6 +339,14 @@ void nk_ui_tag(NkUi *ui, NkUiId id, const char *text) {
     }
 }
 
+/* A badge's side padding, and its width around `text` at the current text size. */
+#define NK_UI_BADGE_PAD 7.0f
+
+static float nk_ui_badge_width(NkUi *ui, const char *text) {
+    const NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_MICRO, 0u);
+    return ceilf(nk_ui_text_width(ui, nk_ui_caps(ui, text), &style)) + 2.0f * NK_UI_BADGE_PAD;
+}
+
 void nk_ui_badge(NkUi *ui, NkUiId id, const char *text) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout layout = nk_ui_row(nk_ui_fit(),
@@ -337,7 +354,7 @@ void nk_ui_badge(NkUi *ui, NkUiId id, const char *text) {
                                                                 NK_UI_TYPE_MICRO)),
                                   0.0f);
     NkUiStyle style = nk_ui_fill(theme->art_scrim, 0u, NK_UI_RADIUS_CHIP);
-    nk_ui_pad(&layout, 0.0f, 7.0f, 0.0f, 7.0f);
+    nk_ui_pad(&layout, 0.0f, NK_UI_BADGE_PAD, 0.0f, NK_UI_BADGE_PAD);
     if (nk_ui_begin_container(ui, id, &layout, &style)) {
         nk_ui_text_role(ui, nk_ui_child_id(id, 1u), nk_ui_caps(ui, text), NK_UI_TYPE_MICRO,
                         theme->paper);
@@ -684,13 +701,27 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
                                ? spec->badge : NK_UI_STR(SHARED_DISC_TILE_BADGE);
         bool has_right = spec->badge_right != NULL && spec->badge_right[0] != '\0';
         bool has_note = spec->note_badge != NULL && spec->note_badge[0] != '\0';
+        const float room = spec->width - 2.0f * NK_UI_SPACE_2;
+        const NkUiTextStyle micro = nk_ui_type(NK_UI_TYPE_MICRO, 0u);
+        const float note_w = has_note ? nk_ui_badge_width(ui, spec->note_badge) : 0.0f;
+        /* The first badge and the note, with the gap element's own two gaps between them. */
+        const float both_w = nk_ui_badge_width(ui, badge) +
+                             (has_note ? 2.0f * NK_UI_SPACE_2 + note_w : 0.0f);
+        /* A row too narrow for every badge gives up the play mode first: the player chose it
+           and the game's page names it, while the note is news. Then it gives up what the
+           disc is, which the page shows too. */
+        if (has_right && both_w + (has_note ? 1.0f : 2.0f) * NK_UI_SPACE_2 +
+                                 nk_ui_badge_width(ui, spec->badge_right) > room) {
+            has_right = false;
+        }
+        const bool has_first = !has_note || both_w <= room;
         if (has_right || has_note) {
             /* The other badges sit at the top right, on the row of the first, as tall as
                it, so the art panel and the card keep their size. */
             NkUiLayout badges = nk_ui_row(nk_ui_grow(), nk_ui_fit(), NK_UI_SPACE_2);
             if (nk_ui_begin_container(ui, nk_ui_child_id(id, 11u), &badges, NULL)) {
                 NkUiLayout gap = nk_ui_row(nk_ui_grow(), nk_ui_fixed(1.0f), 0.0f);
-                nk_ui_badge(ui, nk_ui_child_id(id, 2u), badge);
+                if (has_first) nk_ui_badge(ui, nk_ui_child_id(id, 2u), badge);
                 if (nk_ui_begin_container(ui, nk_ui_child_id(id, 12u), &gap, NULL)) {
                     nk_ui_end_container(ui);
                 }
@@ -699,7 +730,9 @@ bool nk_ui_tile(NkUi *ui, NkUiId id, const NkUiTileSpec *spec) {
                 nk_ui_end_container(ui);
             }
         } else {
-            nk_ui_badge(ui, nk_ui_child_id(id, 2u), badge);
+            nk_ui_badge(ui, nk_ui_child_id(id, 2u),
+                        nk_ui_text_clamp(ui, nk_ui_caps(ui, badge), &micro,
+                                         room - 2.0f * NK_UI_BADGE_PAD, 1));
         }
         nk_ui_art_content(ui, nk_ui_child_id(id, 3u), spec->art, spec->icon, NULL,
                           art_h - NK_UI_SPACE_2 * 2.0f -
@@ -1083,17 +1116,60 @@ bool nk_ui_dialog_begin(NkUi *ui, NkUiId id, float width) {
     return nk_ui_dialog_begin_scroll(ui, id, width, 0.0f);
 }
 
+NkUiDialogSpace nk_ui_dialog_space(float max_height) {
+    static const NkUiDialogSpace usual = {NK_UI_DIALOG_PAD_TOP, NK_UI_DIALOG_PAD_BOTTOM,
+                                          NK_UI_DIALOG_GAP};
+    static const NkUiDialogSpace tight = {14.0f, 12.0f, NK_UI_FOCUS_RING_OUTSET};
+    return max_height > 0.0f && max_height < NK_UI_DIALOG_TIGHT_BELOW ? tight : usual;
+}
+
 bool nk_ui_dialog_begin_scroll(NkUi *ui, NkUiId id, float width, float max_height) {
     const NkUiTheme *theme = nk_ui_theme(ui);
-    NkUiLayout layout = nk_ui_column(nk_ui_fixed(width), nk_ui_fit(), NK_UI_DIALOG_GAP);
+    const NkUiDialogSpace space = nk_ui_dialog_space(max_height);
+    NkUiLayout layout = nk_ui_column(nk_ui_fixed(width), nk_ui_fit(), space.gap);
     NkUiStyle style = nk_ui_fill(theme->surface_raised, theme->line_strong, NK_UI_RADIUS_DIALOG);
-    nk_ui_pad(&layout, NK_UI_DIALOG_PAD_TOP, NK_UI_DIALOG_PAD_RIGHT, NK_UI_DIALOG_PAD_BOTTOM,
-              NK_UI_DIALOG_PAD_LEFT);
+    nk_ui_pad(&layout, space.top, NK_UI_DIALOG_PAD_RIGHT, space.bottom, NK_UI_DIALOG_PAD_LEFT);
     if (max_height > 0.0f) {
         layout.height.max = max_height;
         layout.scroll = true;
+        layout.scroll_bar = true;
     }
     return nk_ui_begin_modal(ui, id, &layout, &style);
+}
+
+/* The part of the gap between a card's text and its foot that scrolls with the text: room for
+   the ring of a control that ends it. The rest is the foot's, so text the edge cuts keeps off
+   the buttons. */
+#define DIALOG_FOOT_GAP_IN NK_UI_FOCUS_RING_OUTSET
+
+bool nk_ui_dialog_begin_footed(NkUi *ui, NkUiId id, NkUiId body, float width, float max_height) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiLayout card = nk_ui_column(nk_ui_fixed(width), nk_ui_fit(), 0.0f);
+    const NkUiDialogSpace space = nk_ui_dialog_space(max_height);
+    NkUiLayout layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), space.gap);
+    NkUiStyle style = nk_ui_fill(theme->surface_raised, theme->line_strong, NK_UI_RADIUS_DIALOG);
+    card.height.max = max_height;
+    if (!nk_ui_begin_modal(ui, id, &card, &style)) {
+        return false;
+    }
+    nk_ui_pad(&layout, space.top, NK_UI_DIALOG_PAD_RIGHT, DIALOG_FOOT_GAP_IN,
+              NK_UI_DIALOG_PAD_LEFT);
+    layout.scroll = true;
+    layout.scroll_bar = true;
+    if (!nk_ui_begin_container(ui, body, &layout, NULL)) {
+        nk_ui_end_container(ui);
+        return false;
+    }
+    return true;
+}
+
+bool nk_ui_dialog_foot(NkUi *ui, NkUiId id, float max_height) {
+    const NkUiDialogSpace space = nk_ui_dialog_space(max_height);
+    NkUiLayout layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), space.gap);
+    nk_ui_end_container(ui); /* the body */
+    nk_ui_pad(&layout, space.gap - DIALOG_FOOT_GAP_IN, NK_UI_DIALOG_PAD_RIGHT, space.bottom,
+              NK_UI_DIALOG_PAD_LEFT);
+    return nk_ui_begin_container(ui, id, &layout, NULL);
 }
 
 float nk_ui_progress_sweep_offset(float travel, double phase_s) {

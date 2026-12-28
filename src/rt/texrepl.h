@@ -7,8 +7,8 @@
  * downloads one): a textures.ini (optional in a folder) and images, each named for the texture it
  * replaces. This module reads a pack and answers "what replaces this guest texture?". It never
  * touches the GPU, guest memory or the network: the renderer (ge_gpu.c) hashes a texture it has
- * just decoded, asks here, and uploads whatever comes back through its scaled-copy path
- * (tex_scale.h).
+ * just decoded, asks here, and uploads whatever comes back, at any size and with its mip levels,
+ * through its scaled-copy path (tex_scale.h).
  *
  * Where a pack is read from (docs/ENHANCEMENT_CONTRACT.md section 10.12 has the full rules):
  *   - a folder: its textures.ini and files; a textures.zip in it is read instead, as in PPSSPP;
@@ -26,8 +26,10 @@
  *   [reducehashranges] w,h = fraction          (with reduceHash)
  *   and hash-named files in the root (24 characters, or 26-27 with "_<level>"; .png, .dds, .ktx2,
  *   .zim), which need no ini line. Only the first section of each name is read, as in PPSSPP.
+ * An image is a PNG or a DDS (texrepl_dds.h), told apart by its bytes. A DDS that holds mip levels is
+ * its texture's whole chain; files listed for the other levels are then not read.
  * What is not applied is reported, never silently ignored: [filtering], [games], saveIndexed,
- * DDS/KTX2/ZIM images (listed, so they match, but not decoded), a texture [indexed] marks (its
+ * KTX2/ZIM images (listed, so they match, but not decoded), a texture [indexed] marks (its
  * image holds palette indices, so it is not replaced), and any key or section this module does not
  * know each add a line to nk_texrepl_diag.
  *
@@ -35,7 +37,7 @@
  * cannot be read or is malformed: a line that is no comment, section or key = value, an unfinished
  * or indented section header, a line before any section, no hash type or an unknown one, a
  * textures.ini over 4 MiB, a damaged ZIP or one with an unsafe name. One image that cannot be used
- * (missing, not a regular file, outside the pack folder, over 64 MiB, a bad PNG, the wrong size for
+ * (missing, not a regular file, outside the pack folder, over 64 MiB, a bad PNG or DDS, the wrong size for
  * its level, over the budget) is skipped: its texture is drawn as the game draws it, a line goes to
  * nk_texrepl_diag and stats.skipped counts it.
  *
@@ -108,11 +110,25 @@ typedef struct NkTexRepl NkTexRepl;
 NkTexRepl *nk_texrepl_open(const char *path, uint64_t budget_bytes, char *err, size_t err_cap);
 void nk_texrepl_close(NkTexRepl *pack);
 
+/* The pack in a folder a person chose, which may be the pack itself or a folder it lies in (#2580):
+ *   1. the folder, when it holds a textures.ini, a textures.zip or an image named for a texture;
+ *   2. the game's own folder where PSP emulators keep packs: PSP/TEXTURES/<disc ID> under a memory
+ *      stick's root (or under a memstick folder in it), TEXTURES/<disc ID>, or <disc ID>, the letters'
+ *      case and the ID's '-' or '_' ignored;
+ *   3. the folder's only subfolder, as when a pack was unpacked with its own folder, looked at the same
+ *      way, twice at most, and never one named for another game.
+ * Writes the pack's folder to `out` and returns 1; or, when nothing in those places is a pack, `folder`
+ * as given and 0. `disc_id` may be NULL. It lists folders and reads no file; links are not followed. */
+int nk_texrepl_find_pack(const char *folder, const char *disc_id, char *out, size_t cap);
+
 /* 1 when the pack is read from a ZIP (a .zip path, or a folder's textures.zip). */
 int nk_texrepl_is_zip(const NkTexRepl *pack);
 NkTexReplHash nk_texrepl_hash_kind(const NkTexRepl *pack);
 /* How many textures the pack lists (replacements and "leave alone" lines alike). */
 size_t nk_texrepl_entry_count(const NkTexRepl *pack);
+/* How many of the images the pack names are not in it. Each counts once, however many textures name it;
+ * the game draws those textures itself. One look-up an image, and no image is read. */
+size_t nk_texrepl_missing_count(const NkTexRepl *pack);
 /* What was read but not applied, one line each; the last line says how many more were dropped. */
 size_t nk_texrepl_diag_count(const NkTexRepl *pack);
 const char *nk_texrepl_diag(const NkTexRepl *pack, size_t index);
@@ -159,22 +175,38 @@ typedef struct NkTexReplHit {
 
 /* The replacement for a texture, or none. Returns 1 and fills `out` (the image stays in memory
  * until nk_texrepl_unpin), or 0: no entry, a "leave alone" entry, an unsupported or unreadable file,
- * or an image the budget cannot hold. The first lookup of an entry decodes its PNG on the calling
+ * or an image the budget cannot hold. The first lookup of an entry decodes its file on the calling
  * thread. The same as nk_texrepl_lookup_level with level 0. */
 int nk_texrepl_lookup(NkTexRepl *pack, const NkTexReplId *id, NkTexReplHit *out);
 /* How many mip levels the pack lists for the texture (0 to NK_TEXREPL_MAX_LEVELS; 0 when it lists
  * none or leaves the texture alone). Listed is not usable: see nk_texrepl_lookup_level. */
 int nk_texrepl_level_count(const NkTexRepl *pack, const NkTexReplId *id);
-/* Mip level `level` of the texture's replacement, as PPSSPP loads a chain: it counts only when
- * every level from 0 up to it is a readable PNG and level n is level 0's size halved n times (at
- * least 1), so a chain stops at its first unusable level. Returns 1 and fills `out` as
- * nk_texrepl_lookup does, or 0. The renderer does not draw levels above 0 yet. */
+/* Mip level `level` of the texture's replacement, as PPSSPP loads a chain. When level 0's file is a DDS
+ * with mip levels of its own, they are the chain. Otherwise a level counts only when every level from
+ * 0 up to it is a readable image and level n is level 0's size halved n times (at least 1), so a
+ * chain stops at its first unusable level. Returns 1 and fills `out` as
+ * nk_texrepl_lookup does, or 0. */
 int nk_texrepl_lookup_level(NkTexRepl *pack, const NkTexReplId *id, int level, NkTexReplHit *out);
 /* The cache key a file of this pack names texture `id` by first: nk_texrepl_cache_key, with the
  * address dropped (the high 32 bits zero) when the pack's textures.ini sets ignoreAddress. The
  * texture dump names its files with it, so they are the ones nk_texrepl_lookup reads. */
 uint64_t nk_texrepl_file_key(const NkTexRepl *pack, const NkTexReplId *id);
 void nk_texrepl_unpin(NkTexRepl *pack, NkTexReplHit *hit);
+
+/* A texture's replacement with its mip levels, every one pinned. */
+typedef struct NkTexReplChain {
+    int levels;                              /* usable levels from 0 up, at least 1 */
+    NkTexReplHit level[NK_TEXREPL_MAX_LEVELS];
+    /* The part of the texture the image stands for, from its top left corner: the whole texture, or
+     * the area a [hashranges] line gives it, which the image is drawn over as in PPSSPP. */
+    int cover_w, cover_h;
+} NkTexReplChain;
+/* Level 0 as nk_texrepl_lookup finds it, and the levels that follow it (nk_texrepl_lookup_level), at
+ * most `most` in all and none below the image's 1x1 one, so the count is always one a mip chain of
+ * level 0's size can have; files listed past it are not read. Returns 1 and fills `out` (give it back
+ * with nk_texrepl_unpin_chain), or 0. */
+int nk_texrepl_lookup_chain(NkTexRepl *pack, const NkTexReplId *id, int most, NkTexReplChain *out);
+void nk_texrepl_unpin_chain(NkTexRepl *pack, NkTexReplChain *chain);
 /* Decodes PNG bytes as a pack image is decoded: refused, with a reason in `why`, unless the bytes
  * are a whole PNG (signature, IHDR first, every chunk's CRC right, an IDAT, IEND), 1 to
  * NK_TEXREPL_MAX_DIM texels a side and, when `max_bytes` is not 0, at most that many bytes of
@@ -186,9 +218,12 @@ void nk_texrepl_unpin(NkTexRepl *pack, NkTexReplHit *hit);
  * free) and 1 is returned. */
 int nk_texrepl_decode_png(const void *data, size_t size, uint64_t max_bytes, uint32_t **rgba, int *w, int *h,
                           char *why, size_t why_cap);
-/* The whole-number factor a hit is larger than a w x h texture by, the same on both axes, or 0
- * when it is not one (the renderer draws such a texture unreplaced and counts it). */
-int nk_texrepl_factor(const NkTexReplHit *hit, int w, int h);
+/* The steps a texel of a w x h texture is sampled in, on both axes, when an image_w x image_h image
+ * stands for it (1 to NK_TEXREPL_LATTICE_MAX; 0 for an empty size): the fewest that put a whole number
+ * of steps on every texel of the image, so nearest filtering shows each of them where it lies (3 for an
+ * image 3 times the size, 5 for 2.5 times, 1 for one half the size), else the most there are. */
+#define NK_TEXREPL_LATTICE_MAX 8
+int nk_texrepl_lattice(int image_w, int image_h, int w, int h);
 
 typedef struct NkTexReplStats {
     uint64_t lookups, hits, misses;
@@ -197,7 +232,6 @@ typedef struct NkTexReplStats {
     uint64_t load_failed;     /* files missing, unsupported or not decodable */
     uint64_t over_budget;     /* images the budget could not hold */
     uint64_t evicted;
-    uint64_t bad_factor;      /* counted by the renderer through nk_texrepl_note_bad_factor */
     uint64_t cache_bytes, cache_peak;
     uint64_t decode_ns;       /* reading and decoding images: elapsed wall time, as open_ns and list_ns are */
     uint64_t open_ns;         /* nk_texrepl_open: elapsed wall time on the host's monotonic clock */
@@ -214,7 +248,6 @@ typedef struct NkTexReplStats {
                                  (an image evicted and needed again is decoded less often each time) */
 } NkTexReplStats;
 void nk_texrepl_stats(const NkTexRepl *pack, NkTexReplStats *out);
-void nk_texrepl_note_bad_factor(NkTexRepl *pack);
 
 #ifdef __cplusplus
 }

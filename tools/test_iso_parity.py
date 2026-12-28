@@ -11,6 +11,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import struct
@@ -26,7 +27,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import hle_manifest
-from import_fixtures import BASE_VADDR, SYSLIB_EXPORT, build_module_elf
+from analyze import Elf
+from import_fixtures import (BASE_VADDR, SYSLIB_EXPORT, SYSLIB_MODULE_INFO_NID, SYSLIB_MODULE_START_NID,
+                             build_module_elf)
 from nk_core import iso_inspect, package_cache
 from nk_core.iso_inspect import (
     _classify_decrypted_elf_file,
@@ -59,6 +62,8 @@ def _is_compiler_target_query(command) -> bool:
     return bool(command) and any(
         isinstance(arg, str) and (
             arg in ("-dumpmachine", "-dumpfullversion") or arg.startswith("-print-prog-name=")
+            # The cache key also asks whether SDL3_ttf is installed (package_cache.sdl3_ttf_available).
+            or arg == "sdl3-ttf" or "SDL3_ttf/SDL_ttf.h" in arg
         )
         for arg in command
     )
@@ -690,6 +695,7 @@ class IsoParityTests(unittest.TestCase):
 #include <assert.h>
 #include "nk_iso.h"
 #include "../rt/prx_loader.h"
+#include "../rt/asset_index.h"
 #include "nk_library.h"
 #include "nk_title_manifest.h"
 #include "nk_launch.h"
@@ -723,6 +729,36 @@ static bool harness_file_read(void *context, uint64_t offset, void *dst, uint32_
 int main(int argc, char **argv) {
     if (argc < 2) return 1;
     const char *mode = argv[1];
+
+    if (strcmp(mode, "stage_names") == 0) {
+        /* stage_names, one disc name in hex on each line of standard input: its stored name, and
+         * the stored name turned back, in hex. */
+        char line[1024];
+        while (fgets(line, sizeof(line), stdin)) {
+            char name[512], host[SR_VFS_HOST_NAME_CAP], back[SR_VFS_HOST_NAME_CAP];
+            size_t length = 0;
+            unsigned value = 0;
+            while (sscanf(line + 2 * length, "%2x", &value) == 1) name[length++] = (char)value;
+            name[length] = '\\0';
+            if (!sr_vfs_host_name_from_disc(name, host)) {
+                printf("TOO_LONG\\n");
+                continue;
+            }
+            printf("%s:", host);
+            for (const char *c = sr_vfs_disc_name_from_host(host, back); *c; c++)
+                printf("%02x", (unsigned)(unsigned char)*c);
+            printf("\\n");
+        }
+        return 0;
+    }
+
+    if (strcmp(mode, "stage") == 0) {
+        /* stage <iso> <folder>: the player's own extraction of USRDIR/DATA. */
+        if (argc < 4) return 1;
+        const char *roots[] = { "DATA" };
+        printf("STAGE:%d\\n", (int)nk_iso_extract_game(argv[2], argv[3], roots, 1, NULL, NULL));
+        return 0;
+    }
 
     if (strcmp(mode, "elf_layout") == 0) {
         /* elf_layout <file> <module 0|1>: the shared PSP ELF32/MIPS layout rule. */
@@ -3931,6 +3967,7 @@ int main(int argc, char **argv) {
         decrypted_modules: dict[str, bytes] | None = None,
         extra_args: dict[str, object] | None = None,
         planner_environments: list[dict[str, str]] | None = None,
+        installed_package: str | None = None,
     ) -> tuple[int, Path, list[str], str]:
         """Press BUILD PACKAGE for an uncatalogued disc whose USRDIR ships modules.
 
@@ -3944,6 +3981,8 @@ int main(int argc, char **argv) {
         iso_file = self.temp_dir / f"{disc_id}-experimental-modules.iso"
         user_root = self.temp_dir / f"{disc_id}-user-data"
         user_root.mkdir()
+        if installed_package:
+            (user_root / "packages" / installed_package).mkdir(parents=True)
         create_test_iso_with_modules(
             iso_file, build_plain_mips_elf(e_type=2, memsz=0x40000),
             sysdir_modules={}, usrdir_modules=usrdir_modules, disc_id=disc_id,
@@ -4032,6 +4071,58 @@ int main(int argc, char **argv) {
                         )
                     self.assertEqual(environments[0].get(speed_env), speed or "balanced")
 
+    def test_idle_player_first_build_jobs(self) -> None:
+        # #4265: use the real planner with the environment the player build gives it.
+        import title_codegen_plan as planner
+
+        for disc, speed, installed, override, expected in (
+            ("TEST00081", "balanced", None, "", "fastest"),
+            ("TEST00082", "balanced", "TEST00082", "", "balanced"),
+            ("TEST00083", "balanced", "TEST00083-enhanced-demo", "", "balanced"),
+            ("TEST00084", "background", None, "", "background"),
+            ("TEST00085", "balanced", None, "3", "balanced"),
+        ):
+            with self.subTest(disc=disc), patch.dict(os.environ, NK_PACKAGE_JOBS=override):
+                log = self.temp_dir / f"{disc}.log"
+                environments: list[dict[str, str]] = []
+                _, _, _, stderr = self._experimental_module_build(
+                    disc, {}, installed_package=installed, planner_environments=environments,
+                    extra_args={"build_speed": speed, "idle_player": True, "log_file": log},
+                )
+                self.assertIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
+                self.assertEqual(environments[0]["NK_PACKAGE_BUILD_SPEED"], expected)
+                self.assertEqual("first build with the player idle" in log.read_text(encoding="utf-8"),
+                                 expected == "fastest")
+                if expected == "fastest":
+                    with patch.dict(os.environ, environments[0], clear=True), \
+                         patch.object(os, "process_cpu_count", return_value=24), \
+                         patch.object(planner, "available_physical_memory", return_value=12 * 1024**3):
+                        plan = planner._host_package_build_plan("4000000")
+                        self.assertEqual((plan.jobs, plan.limit), (13, "memory"))
+                        self.assertEqual(planner._host_package_build_plan("4000000", 8000000).jobs, 5)
+
+    def test_build_package_shares_its_build_files_in_the_data_folder(self) -> None:
+        # #5697: Make's BUILD_ROOT defaulted to build/ in the program's own folder, so a
+        # program in a folder the user can't write to could build no game.
+        with patch.dict(os.environ):
+            for disc_id, staged, named in (("TEST00101", False, None), ("TEST00102", True, None),
+                                           ("TEST00103", False, "a-callers-own-root")):
+                with self.subTest(codegen_stage=staged, named=named):
+                    os.environ.pop("BUILD_ROOT", None)
+                    if named is not None:
+                        os.environ["BUILD_ROOT"] = named
+                    extra: dict[str, object] = (
+                        {"aot_stage_dir": self.temp_dir / f"{disc_id}-aot-stage"} if staged else {})
+                    environments: list[dict[str, str]] = []
+                    _result, user_root, _command, stderr = self._experimental_module_build(
+                        disc_id, {}, extra_args=extra, planner_environments=environments,
+                    )
+                    self.assertIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
+                    self.assertEqual(len(environments), 1)
+                    shared = str(nk_cli.package_cache.shared_build_root(user_root, nk_cli.ROOT))
+                    self.assertEqual(environments[0].get("BUILD_ROOT"), named or shared)
+                    self.assertTrue(Path(shared).is_relative_to(user_root.resolve()))
+
     def test_experimental_build_declares_usrdir_prx_as_runtime_placed_module(self) -> None:
         # The player's build route (#308): a PRX the game ships in USRDIR is declared as a
         # runtime-placed guest module, so it is translated and its module_start runs when
@@ -4062,6 +4153,30 @@ int main(int argc, char **argv) {
         self.assertEqual(
             list((user_root / "experimental" / disc_id).glob("module-stage-*")), []
         )
+
+    def test_experimental_build_goes_on_without_a_program_it_cannot_translate(self) -> None:
+        """#5769: the same disc with a program over the main executable that translates, and with one
+        that doesn't. Both builds go on; the second leaves it out and says so by name. Its own
+        import table can't be read, which stopped the whole build before."""
+        starter = build_module_elf([SYSLIB_EXPORT], imports=[("LoadExecForUser", [self.LOAD_EXEC])])
+        refused = bytearray(build_module_elf(
+            [SYSLIB_EXPORT], imports=[("LoadExecForUser", [self.EXIT_GAME])],
+            e_type=2, base_vaddr=0x08804000))
+        refused[refused.index(struct.pack("<HHBBH", 0x0101, 0x0009, 5, 0, 1)) + 4] = 1
+        for disc_id, program, names in (
+            ("TEST00072", self.disc_program(), ["GAME2.PRX", "starter.prx"]),
+            ("TEST00073", bytes(refused), ["starter.prx"]),
+        ):
+            with self.subTest(disc_id):
+                result, user_root, _command, stderr = self._experimental_module_build(
+                    disc_id, {"GAME2.PRX": program, "starter.prx": starter})
+                self.assertEqual(result, 1)
+                self.assertIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
+                manifest = json.loads((user_root / "cache" / "packages" / disc_id / "manifest.json")
+                                      .read_text(encoding="utf-8"))
+                self.assertEqual([module["name"] for module in manifest["modules"]], names)
+                self.assertEqual(f"DEFERRED_MODULE GAME2.PRX: {self.OVER_MAIN}not translated: " in stderr,
+                                 "GAME2.PRX" not in names)
 
     def test_experimental_build_uses_the_disc_checks_decrypted_module(self) -> None:
         # An encrypted disc module resolves to the plain copy the player's disc check
@@ -4554,6 +4669,247 @@ int main(int argc, char **argv) {
             "name": "over-main.prx",
             "reason": "separate executable on the main image base, not pre-placed",
         }])
+
+    def plan_overlapping_program(
+        self, main_imports: list[int], program_bytes: bytes, *, main_base: int = 0x08804000,
+        module_imports: list[int] | None = None, more_main_imports: list[tuple[str, list[int]]] | None = None,
+        kernel_exports: list[int] | None = None,
+    ) -> tuple[list[str], list[dict]]:
+        """The names declared and what is left out, for a disc with GAME2.PRX on the main image."""
+        main_elf = self.temp_dir / "launcher.elf"
+        main_elf.write_bytes(build_module_elf(
+            [SYSLIB_EXPORT], imports=[("LoadExecForUser", main_imports), *(more_main_imports or [])],
+            e_type=2, base_vaddr=main_base))
+        files = {"GAME2.PRX": program_bytes}
+        if module_imports is not None:
+            files["helper.prx"] = build_module_elf(
+                [SYSLIB_EXPORT], imports=[("LoadExecForUser", module_imports)])
+        if kernel_exports is not None:
+            files["kernel.prx"] = build_module_elf(
+                [SYSLIB_EXPORT, ("SynthKernelLib", 0x4001, kernel_exports, [])], module_attributes=0x1000)
+        inputs = []
+        for name, data in files.items():
+            path = self.temp_dir / name
+            path.write_bytes(data)
+            inputs.append((name, path, f"disc0:/PSP_GAME/USRDIR/{name}"))
+        declared, deferred = plan_guest_module_layout(main_elf, inputs)
+        for module in declared:
+            self.assertEqual(
+                (module["required"], module["placement"], module["guest_path"]),
+                (True, "runtime", f"disc0:/PSP_GAME/USRDIR/{module['name']}"))
+        return [module["name"] for module in declared], deferred
+
+    OVER_MAIN = "separate executable on the main image base, "
+    LOAD_EXEC, EXIT_GAME = 0xBD2F1094, 0x05572A5F
+
+    @staticmethod
+    def disc_program(base: int = 0x08804000, exports: list | None = None, code_first: bool = True) -> bytes:
+        """A fixed-address program as a disc has it: without sections, its code first, and its first
+        program header names the module info."""
+        program: bytes = build_module_elf(
+            exports or [SYSLIB_EXPORT], e_type=2, base_vaddr=base, sectionless=True, code_first=code_first)
+        return program
+
+    def test_a_program_over_the_main_image_is_declared_for_a_title_that_starts_programs(self) -> None:
+        """#5769: sceKernelLoadExec puts the program it names in the main program's place, so an
+        executable linked there can run. Failing before: it was always left out, and a game that
+        starts one stopped at the call."""
+        program = self.disc_program()
+        self.assertEqual(self.plan_overlapping_program([self.LOAD_EXEC, self.EXIT_GAME], program),
+                         (["GAME2.PRX"], []))
+        # Another module of the game makes the call.
+        self.assertEqual(
+            self.plan_overlapping_program([self.EXIT_GAME], program, module_imports=[self.LOAD_EXEC]),
+            (["GAME2.PRX", "helper.prx"], []))
+        # Nobody does: as before, and nothing more is translated for the title.
+        with patch.object(iso_inspect, "_program_refusal") as tried:
+            self.assertEqual(
+                self.plan_overlapping_program([self.EXIT_GAME], program, module_imports=[self.EXIT_GAME]),
+                (["helper.prx"], [{"name": "GAME2.PRX", "reason": self.OVER_MAIN + "not pre-placed"}]))
+        tried.assert_not_called()
+
+    def test_a_program_over_the_main_image_must_fit_in_user_memory(self) -> None:
+        """Below the lower and past the upper end no load could place it: named, not a stop."""
+        outside = [{"name": "GAME2.PRX", "reason": self.OVER_MAIN + "outside user memory"}]
+        below = self.disc_program(0x087FFFF0)
+        self.assertEqual(
+            self.plan_overlapping_program([self.LOAD_EXEC], below, main_base=0x08800000), ([], outside))
+        # The last place a program of this size fits, and one 16 bytes higher. It is larger than
+        # the main image, which itself must end inside user memory.
+        exports: list = [SYSLIB_EXPORT, ("SynthLib", 0x4001, [0x51000000 + nid for nid in range(64)], [])]
+        top, probe = 0x0A000000, self.temp_dir / "probe.prx"
+        probe.write_bytes(self.disc_program(0x08804000, exports))
+        _type, low, high = iso_inspect._elf32_load_span(probe)
+        last = (top - (high - low)) & ~0xF
+        for base, expected in ((last, (["GAME2.PRX"], [])), (last + 0x10, ([], outside))):
+            with self.subTest(base=hex(base)):
+                program = self.disc_program(base, exports)
+                self.assertEqual(self.plan_overlapping_program(
+                    [self.LOAD_EXEC], program, main_base=last), expected)
+
+    def test_a_program_over_the_main_image_that_cannot_be_translated_is_left_out(self) -> None:
+        """A declared module must translate or the whole build stops, so a game that builds today
+        would no longer. Its import table, the translator's stop and its named refusal each leave
+        the program out by name."""
+        program = self.disc_program()
+        broken = bytearray(build_module_elf(
+            [SYSLIB_EXPORT], imports=[("LoadExecForUser", [self.EXIT_GAME])],
+            e_type=2, base_vaddr=0x08804000))
+        entry = broken.index(struct.pack("<HHBBH", 0x0101, 0x0009, 5, 0, 1))
+        broken[entry + 4] = 1  # one word long: shorter than an import entry
+        for imports in ([self.LOAD_EXEC], [self.EXIT_GAME]):
+            with self.subTest(imports=imports):
+                declared, deferred = self.plan_overlapping_program(imports, bytes(broken))
+                self.assertEqual(declared, [])
+                self.assertEqual([item["name"] for item in deferred], ["GAME2.PRX"])
+                self.assertRegex(deferred[0]["reason"], self.OVER_MAIN + "not translated: .*ANALYZER_IMPORT_TABLE")
+
+        # A plain toolchain executable has its load address where the runtime's loader looks for
+        # the module info, so it would be refused at the call.
+        plain = build_module_elf([SYSLIB_EXPORT], e_type=2, base_vaddr=0x08804000)
+        # Newer toolchains put a header first that loads nothing; what it says does not count.
+        tagged = bytearray(plain)
+        phoff = struct.unpack_from("<I", plain, 28)[0]
+        load = plain[phoff:phoff + 32]
+        info = struct.unpack_from("<6I", program, struct.unpack_from("<I", program, 28)[0])[3]
+        struct.pack_into("<I", tagged, 28, len(tagged))
+        struct.pack_into("<H", tagged, 44, 2)
+        tagged += struct.pack("<8I", 0x70000003, *struct.unpack_from("<2I", load, 4), info, 0x18, 0x18, 4, 8)
+        tagged += load
+        for executable in (plain, bytes(tagged)):
+            self.assertEqual(self.plan_overlapping_program([self.LOAD_EXEC], executable), ([], [{
+                "name": "GAME2.PRX",
+                "reason": self.OVER_MAIN + "not translated: its first segment does not name the module info",
+            }]))
+
+        def stops(*_args: object, **_kwargs: object) -> int:
+            print("Processing runtime-placed module: GAME2.PRX\ncodegen: ANALYZER_X: it stops", file=sys.stderr)
+            return 1
+
+        import codegen
+        whole = self.temp_dir / "whole.prx"
+        whole.write_bytes(program)
+        refused = codegen.translate_runtime_module(0, str(whole))
+        assert not isinstance(refused, int)
+        refused.unsupported_reason = "relocations cannot be translated: synthetic"
+        for label, answer, reason in (
+            ("a stop", stops, "codegen: ANALYZER_X: it stops"),
+            ("a named refusal", None, "relocations cannot be translated: synthetic"),
+            ("no memory left", MemoryError(), "translating it took more memory than this computer has"),
+        ):
+            with self.subTest(label), contextlib.redirect_stderr(io.StringIO()) as log:
+                with patch.object(codegen, "translate_runtime_module",
+                                  side_effect=answer, return_value=refused):
+                    self.assertEqual(
+                        self.plan_overlapping_program([self.LOAD_EXEC], program),
+                        ([], [{"name": "GAME2.PRX", "reason": self.OVER_MAIN + f"not translated: {reason}"}]))
+                # It can take long, so the log names the program before.
+                self.assertEqual(log.getvalue(), "MODULE_TRIAL GAME2.PRX: trying to translate a program "
+                                 "linked over the main executable\n")
+
+    def test_a_program_over_the_main_image_names_its_module_info_as_the_loader_reads_it(self) -> None:
+        """src/rt/prx_loader.c: the first loadable segment's p_paddr without its three address-space
+        bits is a file offset in that segment, and the section, when there is one, agrees."""
+        path = self.temp_dir / "named.prx"
+
+        def named(data: bytes, *loads: tuple[int, int, int, int]) -> bool:
+            """Whether it does, with the program headers replaced by these (offset, address, p_paddr, size)."""
+            image = bytearray(data)
+            struct.pack_into("<I", image, 28, len(image))
+            struct.pack_into("<H", image, 44, len(loads))
+            for offset, vaddr, paddr, size in loads:
+                image += struct.pack("<8I", 1, offset, vaddr, paddr, size, size, 7, 4)
+            path.write_bytes(bytes(image))
+            return bool(iso_inspect._names_its_module_info(path))
+
+        base = 0x08804000
+        stripped = self.disc_program()
+        offset, _vaddr, info, size = struct.unpack_from("<4I", stripped, struct.unpack_from("<I", stripped, 28)[0] + 4)
+        self.assertEqual(info, offset + 8, "the code is eight bytes long")
+        with_sections = build_module_elf([SYSLIB_EXPORT], e_type=2, base_vaddr=base, code_first=True)
+        for data in (stripped, with_sections):
+            with self.subTest(sections=data is with_sections):
+                self.assertTrue(named(data, (offset, base, info, size)))
+                for bits in (0x20000000, 0x40000000, 0x80000000):
+                    self.assertTrue(named(data, (offset, base, info | bits, size)), hex(bits))
+        self.assertFalse(named(with_sections, (offset, base, info + 4, size)))
+        # The record lies in the file, but before or behind the first loadable segment.
+        head, tail = (offset, base, info, 8), (offset + 8, base + 8, info, size - 8)
+        self.assertFalse(named(stripped, head, tail))
+        self.assertTrue(named(stripped, tail, head))
+        behind = offset + 8 + 52
+        self.assertFalse(named(stripped, (behind, base + 60, info, size - 60), (offset, base, info, 60)))
+        # The whole record has to be in it.
+        self.assertTrue(named(stripped, (offset, base, info, 60)))
+        self.assertFalse(named(stripped, (offset, base, info, 59)))
+
+    def test_a_program_next_to_the_main_image_is_an_ordinary_module(self) -> None:
+        """It ends where the main image starts, or starts where that one ends: both have room."""
+        probe = self.temp_dir / "probe.prx"
+        main_base = 0x08900000
+        probe.write_bytes(self.disc_program())
+        _type, low, high = iso_inspect._elf32_load_span(probe)
+        before = main_base - (high - low)
+        probe.write_bytes(build_module_elf(
+            [SYSLIB_EXPORT], imports=[("LoadExecForUser", [self.EXIT_GAME])], e_type=2, base_vaddr=main_base))
+        _type, _low, after = iso_inspect._elf32_load_span(probe)
+        left_out = [{"name": "GAME2.PRX", "reason": self.OVER_MAIN + "not pre-placed"}]
+        for base, expected in ((before, (["GAME2.PRX"], [])), (before + 4, ([], left_out)),
+                               (after - 4, ([], left_out)), (after, (["GAME2.PRX"], []))):
+            with self.subTest(hex(base)):
+                self.assertEqual(self.plan_overlapping_program(
+                    [self.EXIT_GAME], self.disc_program(base), main_base=main_base), expected)
+
+    def test_a_program_over_the_main_image_without_a_translated_start_is_left_out(self) -> None:
+        """The runtime refuses such a program at the call, when the first program's memory is gone."""
+        whole = self.disc_program()
+        # A stripped image's text ends at its module info, so here nothing is code.
+        no_code = self.disc_program(code_first=False)
+        # The code is fine, but module_start names the module info: that is no function.
+        syslib = struct.pack("<2I", SYSLIB_MODULE_START_NID, SYSLIB_MODULE_INFO_NID)
+        astray = bytearray(whole)
+        struct.pack_into("<I", astray, whole.index(syslib) + 8, 0x08804008)
+        # The first instruction is one the translator has no translation for.
+        unknown = whole.replace(struct.pack("<2I", 0x03E00008, 0), struct.pack("<2I", 0x74000000, 0x03E00008), 1)
+        # Without an export that starts it, it starts at the ELF entry, which is its code.
+        at_entry = self.disc_program(exports=[(None, 0x8000, [], [SYSLIB_MODULE_INFO_NID])])
+        for program in (whole, at_entry):
+            self.assertEqual(self.plan_overlapping_program([self.LOAD_EXEC], program), (["GAME2.PRX"], []))
+        entry_astray = bytearray(at_entry)
+        struct.pack_into("<I", entry_astray, 24, 0x08804008)
+        # module_start names an import stub: a function in the translation, but none of its own code.
+        stub = bytearray(build_module_elf(
+            [SYSLIB_EXPORT], imports=[("LoadExecForUser", [self.EXIT_GAME])],
+            e_type=2, base_vaddr=0x08804000, code_first=True))
+        header = struct.unpack_from("<I", stub, 28)[0]
+        struct.pack_into("<I", stub, header + 12, struct.unpack_from("<I", stub, header + 4)[0] + 8)
+        stubs = Elf(bytes(stub)).sec(".sceStub.text")
+        assert stubs is not None
+        struct.pack_into("<I", stub, stub.index(syslib) + 8, stubs["addr"])
+        for program, reason in (
+            (no_code, "no code was found in it"),
+            (bytes(astray), "no code was found at its start routine 0x08804008"),
+            (bytes(entry_astray), "no code was found in it"),  # nothing else leads to it
+            (bytes(stub), f"no code was found at its start routine 0x{stubs['addr']:08x}"),
+            (unknown, "its start routine at 0x08804000 cannot be translated: "),
+        ):
+            with self.subTest(reason):
+                declared, deferred = self.plan_overlapping_program([self.LOAD_EXEC], program)
+                self.assertEqual((declared, [item["name"] for item in deferred]), ([], ["GAME2.PRX"]))
+                self.assertTrue(deferred[0]["reason"].startswith(f"{self.OVER_MAIN}not translated: {reason}"),
+                                deferred[0]["reason"])
+
+    def test_a_program_over_the_main_image_provides_nothing_to_the_main_program(self) -> None:
+        """The main program is gone when the other runs, so an export of the program does not stand
+        in for a kernel module's function the main one imports."""
+        nid = 0x0DDC0FFE
+        program = self.disc_program(
+            exports=[SYSLIB_EXPORT, ("SynthKernelLib", 0x4001, [nid], [])])
+        with self.assertRaisesRegex(IsoInspectionError, "0x0ddc0ffe") as ctx:
+            self.plan_overlapping_program(
+                [self.LOAD_EXEC], program, more_main_imports=[("SynthKernelLib", [nid])],
+                kernel_exports=[nid])
+        self.assertEqual(ctx.exception.boundary_code, "GUEST_MODULE_FORMAT_UNSUPPORTED")
 
     def test_guest_module_planning_with_a_main_image_that_leaves_little_memory(self) -> None:
         # A relocatable main image ending at 0x09EF4000 left no room for the former
@@ -5433,6 +5789,107 @@ int main(int argc, char **argv) {
             else:
                 self.assertEqual(fields[1], "-1", name)
 
+    # Disc names and the names they are stored under (#3572). The runtime's own test,
+    # test_loose_names_outside_ascii in hle_thread_selftest.c, opens the same stored names.
+    STAGE_NAMES: ClassVar[dict[bytes, str]] = {
+        b"PLAIN.DAT": "PLAIN.DAT",
+        b"100%.DAT": "100%.DAT",
+        b"A%41.BIN": "A%41.BIN",
+        b"100%25.DAT": "100%25.DAT",
+        b"\xc3\x89.DAT": "%C3%89.DAT",      # E acute, NFC
+        b"\xc3\xa9.DAT": "%C3%A9.DAT",      # its small letter: one high byte differs
+        b"E\xcc\x81.DAT": "E%CC%81.DAT",    # E acute, NFD
+        b"\x83\x41.DAT": "%83%41.DAT",      # Shift-JIS katakana: the trail is a letter
+        b"\x83\x61.DAT": "%83%61.DAT",
+        b"\x95\x5c.DAT": "%95%5C.DAT",      # and here a backslash
+        b"%C3%89.DAT": "%25C3%2589.DAT",
+        b"%c3%a9.dat": "%25c3%25a9.dat",
+        b"%25C3%2589.DAT": "%2525C3%252589.DAT",
+        b"\xc3%41.DAT": "%C3%2541.DAT",
+    }
+
+    def _native_stage_names(self, names: list[bytes]) -> list[tuple[str, bytes] | None]:
+        """What the C rule stores each name under and turns that back into; None: too long."""
+        res = subprocess.run(
+            [str(self.exe_path), "stage_names"], input="".join(n.hex() + "\n" for n in names),
+            capture_output=True, text=True, encoding="ascii", errors="strict",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertEqual(len(lines), len(names))
+        found: list[tuple[str, bytes] | None] = []
+        for line in lines:
+            stored, _, back = line.rpartition(":")
+            found.append((stored, bytes.fromhex(back)) if line != "TOO_LONG" else None)
+        return found
+
+    def test_stored_names_are_the_same_in_python_and_c(self) -> None:
+        native = self._native_stage_names(list(self.STAGE_NAMES))
+        for (name, stored), answer in zip(self.STAGE_NAMES.items(), native, strict=True):
+            with self.subTest(name=name):
+                self.assertEqual(iso_inspect.stage_host_name(name), stored)
+                self.assertEqual(iso_inspect.disc_name_from_stage(stored), name)
+                self.assertEqual(answer, (stored, name))
+
+        # Random names from the bytes the rule turns on, then the length limit on both sides.
+        rng = random.Random(3572)
+        alphabet = b"%%%22558348cCaA41\x83\x95\xc3\x41\x5c."
+        names = [bytes(rng.choices(alphabet, k=rng.randint(1, 12))) for _ in range(20000)]
+        names += [b"A" * 255, b"A" * 256, b"\xb1" * 85, b"\xb1" * 86, b"\xb1" * 84 + b"AAAA"]
+        for name, answer in zip(names, self._native_stage_names(names), strict=True):
+            stored = iso_inspect.stage_host_name(name)
+            if stored is None:
+                self.assertIsNone(answer, name)
+                continue
+            self.assertEqual(answer, (stored, name), name)
+            self.assertEqual(iso_inspect.disc_name_from_stage(stored), name)
+        self.assertEqual([iso_inspect.stage_host_name(name) is None for name in names[-5:]],
+                         [False, True, False, True, True])
+
+    def test_disc_with_names_outside_ascii_is_staged_under_the_stored_names(self) -> None:
+        def image(names: list[bytes]) -> Path:
+            """A disc whose USRDIR/DATA holds each name, the file's content its own name."""
+            def folder(own: int, parent: int, *records: bytes) -> list[bytes]:
+                return [_dir_record(b"\0", own, 2048, True), _dir_record(b"\1", parent, 2048, True),
+                        *records]
+            path = self.temp_dir / "names.iso"
+            _write_directory_image(path, 24 + len(names), {
+                17: folder(17, 17, _dir_record(b"PSP_GAME", 18, 2048, True)),
+                18: folder(18, 17, _dir_record(b"SYSDIR", 19, 2048, True),
+                           _dir_record(b"USRDIR", 21, 2048, True)),
+                19: folder(19, 18, _dir_record(b"EBOOT.BIN;1", 20, 5, False)),
+                21: folder(21, 18, _dir_record(b"DATA", 22, 2048, True)),
+                22: folder(22, 21, *(_dir_record(name + b";1", 23 + i, len(name), False)
+                                     for i, name in enumerate(names))),
+            })
+            with path.open("r+b") as stream:
+                stream.seek(16 * 2048)
+                pvd = bytearray(2048)
+                pvd[:7] = b"\x01CD001\x01"
+                pvd[156:190] = _dir_record(b"\0", 17, 2048, True)
+                stream.write(pvd)
+                for i, content in enumerate([b"EBOOT", *names]):
+                    stream.seek((20 if i == 0 else 22 + i) * 2048)
+                    stream.write(content)
+            return path
+
+        def stage(iso_path: Path, folder: Path) -> tuple[str, str]:
+            res = subprocess.run([str(self.exe_path), "stage", str(iso_path), str(folder)],
+                                 capture_output=True, text=True, encoding="utf-8", errors="strict")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout.strip(), res.stderr
+
+        target = self.temp_dir / "staged"
+        self.assertEqual(stage(image(list(self.STAGE_NAMES)), target), ("STAGE:0", ""))
+        found = {path.name: path.read_bytes() for path in (target / "DATA").iterdir()}
+        self.assertEqual(found, {stored: name for name, stored in self.STAGE_NAMES.items()})
+
+        long_target = self.temp_dir / "too_long"
+        status, error = stage(image([b"PLAIN.DAT", b"\xb1" * 86]), long_target)
+        self.assertNotEqual(status, "STAGE:0")
+        self.assertIn("[STAGE_NAME_TOO_LONG] DATA/" + "\\xB1" * 86 + ": ", error)
+        self.assertFalse(long_target.exists())
+
     def test_reader_invalid_iso_fails_open(self) -> None:
         bad_iso = self.temp_dir / "bad.iso"
         bad_iso.write_bytes(b"garbage data not an iso" * 100)
@@ -5810,6 +6267,60 @@ class PackageBuildFailureMessageTests(unittest.TestCase):
             "TEST00113", planner, with_log=False, linux_host=True)
         self.assertEqual(rc, 2)
         self.assertEqual((events[-1]["stage"], events[-1]["status"]), ("compile", "FAIL"))
+
+    def test_a_planner_without_room_for_the_build_keeps_its_code(self) -> None:
+        """#5707: the player shows "Not enough disk space" only for the event's typed code."""
+        said = ("PACKAGE_DISK_FULL: Building this game needs about 1.5 GB of free space on D:, "
+                "and 100 MB is free.")
+        quoted = "a.c:1:2: error: #error PACKAGE_DISK_FULL: quoted\nmake: Error 2\n"
+        for number, (codegen_stage, stderr, code) in enumerate((
+                (False, f"note\n{said}\n", "PACKAGE_DISK_FULL"), (True, f"{said}\n", "PACKAGE_DISK_FULL"),
+                (False, quoted, None), (False, f"{said}\n{quoted}", None))):
+            with self.subTest(codegen_stage=codegen_stage, stderr=stderr):
+                disc_id = f"TEST0012{number}"
+                commands: list[list[str]] = []
+                extra = {"aot_stage_dir": self.temp_dir / f"{disc_id}-stage"} if codegen_stage else {}
+                rc, events, _log = self._build_with_a_planner(
+                    disc_id, self._recording_planner(commands, stderr=stderr), with_log=False,
+                    extra_args=extra)
+                self.assertEqual(rc, 2)
+                self.assertEqual(events[-1].get("code"), code)
+                if code:
+                    self.assertEqual(events[-1]["message"], said)
+                # Where the planner may put its folder, and where it notes it.
+                command = commands[0]
+                self.assertEqual(Path(command[command.index("--data-root") + 1]).name, f"user-{disc_id}")
+
+    @unittest.skipIf(os.name == "nt", "SKIP: Windows ends a stopped build without a signal")
+    def test_a_stopped_build_removes_the_planners_work_folder(self) -> None:
+        """#5707: Cancel sends SIGTERM, which ends the planner before it can clean up."""
+        import signal
+
+        from nk_core import plain_names
+
+        code = ("import os, sys, pathlib; sys.path.insert(0, sys.argv[1]); from nk_core import plain_names as p; "
+                "print(p.WORK_FOLDERS.new(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])), flush=True); "
+                "os._exit(9)")
+        folders: list[Path] = []
+
+        def planner(command, **kwargs):
+            if _is_compiler_target_query(command):
+                return _REAL_SUBPROCESS_RUN(command, **kwargs)
+            made = _REAL_SUBPROCESS_RUN(
+                [sys.executable, "-c", code, str(Path(plain_names.__file__).parents[1]), str(self.temp_dir),
+                 command[command.index("--data-root") + 1]],
+                capture_output=True, text=True, check=False)
+            folders.append(Path(made.stdout.strip()))
+            self.assertTrue(folders[0].is_dir(), made.stderr)
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("the signal did not stop the build")
+
+        before = signal.getsignal(signal.SIGTERM)
+        with self.assertRaises(SystemExit) as stopped:
+            self._build_with_a_planner("TEST00130", planner, with_log=False)
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertFalse(folders[0].exists())
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
 
     @contextlib.contextmanager
     def _a_linux_pc_with_only_the_installs_sdl3(self, library: bytes):

@@ -6,8 +6,10 @@
  * Experimental, explicit font import only. Format and block transformations
  * derived from PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19
  * (docs/PsarFileFormat.md, Core/Util/PSARUnpack.cpp, Core/ELF/PBPReader.h
- * and Core/ELF/PrxDecrypter.cpp, GPL-2.0-or-later). Modified for bounded
- * direct-name records and staged font installation. See PROVENANCE.md.
+ * and Core/ELF/PrxDecrypter.cpp, GPL-2.0-or-later; the first two are the
+ * same bytes in v2.0). Modified for bounded records, file lists read only for
+ * the fonts and staged font installation. DES is written from FIPS 46-3.
+ * See PROVENANCE.md.
  */
 #include "nk_psp_psar_fonts.h"
 
@@ -26,7 +28,14 @@
 #include "nk_shared_helpers.h"
 #include "nk_types.h"
 
-enum { DESCRIPTION = 0x110, OVERHEAD = 0x150 };
+enum { DESCRIPTION = 0x110, OVERHEAD = 0x150, LIST_MAX_BYTES = 1024 * 1024 };
+
+/* The file lists the reader opens. A newer updater numbers its files, in groups
+ * ("com:00004") or flat ("00004"), and names them in a list. Every model has the
+ * same fonts, so the common group and the first model's lists are enough. */
+enum { LIST_COMMON, LIST_FIRST_MODEL, LIST_FLAT, LIST_COUNT, DIRECT_PATHS = LIST_COUNT, GROUP_COUNT };
+
+#define NO_NUMBER 0xffffffffu
 
 static const char *const font_names[NK_FONT_PSP_FONT_COUNT] = {
     "jpn0.pgf", "kr0.pgf", "ltn0.pgf", "ltn1.pgf", "ltn2.pgf", "ltn3.pgf",
@@ -42,11 +51,16 @@ typedef struct {
 typedef struct {
     FILE *file;
     uint64_t pos, end;
+    uint64_t limit; /* where the archive's file ends; `end` is where its records do */
     bool disc; /* the input is a disc image, not a loose updater file */
     bool encrypted;
     NkPspCtx ctx;
     NkKeystore *keys;
     uint8_t expanded[144];
+    int list_key;                                      /* the version's file-list key */
+    bool listed[LIST_COUNT];
+    uint32_t number[LIST_COUNT][NK_FONT_PSP_FONT_COUNT]; /* a font's file number, or NO_NUMBER */
+    bool taken[GROUP_COUNT][NK_FONT_PSP_FONT_COUNT];     /* the font was read from that group */
     NkPsarFontResult *result;
 } Archive;
 
@@ -90,12 +104,19 @@ static bool decode_failed(Archive *a) {
     return refuse(a->result, "PSAR_FONT_DECODE", "Could not decode the updater's font records");
 }
 
+static bool read_failed(Archive *a) {
+    return refuse(a->result, "PSAR_FONT_READ_FAILED", "Could not read the disc or updater");
+}
+
 static int read_at(void *file, uint64_t offset, void *buf, size_t len) {
 #ifdef NK_PSAR_FONT_TEST
     const char *range = getenv("NK_PSAR_FORBID_READ");
     unsigned long long begin, end;
     if (range && sscanf(range, "%llu:%llu", &begin, &end) == 2 &&
         offset < end && offset + len > begin) _Exit(85);
+    range = getenv("NK_PSAR_FAIL_READ");
+    if (range && sscanf(range, "%llu:%llu", &begin, &end) == 2 &&
+        offset < end && offset + len > begin) return -1;
 #endif
     return nk_fseek64(file, (int64_t)offset, SEEK_SET) == 0 &&
            fread(buf, 1, len, file) == len ? 0 : -1;
@@ -104,7 +125,7 @@ static int read_at(void *file, uint64_t offset, void *buf, size_t len) {
 /* NULL means skip. In particular no fread, prefetch, copy or CBC lookahead. */
 static bool take(Archive *a, void *out, size_t length) {
     if (a->pos > a->end || length > a->end - a->pos) return malformed(a);
-    if (out && read_at(a->file, a->pos, out, length) != 0) return malformed(a);
+    if (out && read_at(a->file, a->pos, out, length) != 0) return read_failed(a);
     a->pos += length;
     return true;
 }
@@ -114,10 +135,12 @@ static bool locate(Archive *a, bool disc) {
     if (disc) {
         NkPsarSource image = {read_at, a->file, a->end};
         uint32_t size;
-        int rc = nk_disc_updater_extent(&a->ctx, &image, &a->pos, &size);
-        if (rc == NK_PSP_ERR_INPUT)
-            return refuse(a->result, "PSAR_FONT_NO_UPDATER", "No readable updater on this disc");
+        int found = 0;
+        int rc = nk_disc_updater_extent(&a->ctx, &image, &found, &a->pos, &size);
+        if (rc == NK_PSP_ERR_INPUT) return read_failed(a);
         if (rc != NK_PSP_OK) return malformed(a);
+        if (!found)
+            return refuse(a->result, "PSAR_FONT_NO_UPDATER", "No readable updater on this disc");
         a->end = a->pos + size;
     }
     uint64_t start = a->pos;
@@ -126,8 +149,8 @@ static bool locate(Archive *a, bool disc) {
         a->pos = start;
         return true;
     }
-    if (memcmp(pbp, "\0PBP", 4) || !take(a, pbp + 4, sizeof(pbp) - 4))
-        return malformed(a);
+    if (memcmp(pbp, "\0PBP", 4)) return malformed(a);
+    if (!take(a, pbp + 4, sizeof(pbp) - 4)) return false;
     if (nk_read_le32(pbp + 4) != 0x00010001u)
         return refuse(a->result, "PSAR_FONT_VERSION", "Unsupported updater package version");
     uint32_t previous = sizeof(pbp);
@@ -159,7 +182,8 @@ static bool block(Archive *a, uint32_t extent, uint16_t index_size,
         if (!size || size > NK_FONT_PGF_MAX_BYTES || nk_read_le32(header + 0xb4) != 0x80)
             return malformed(a);
         uint32_t wire = OVERHEAD + ((size + 15u) & ~15u);
-        if (extent ? wire != extent : (size != 100 && size != 144 && size != index_size))
+        if (extent ? wire != extent :
+            (size != 100 && size != 144 && ((size + 15u) & ~15u) != ((index_size + 15u) & ~15u)))
             return malformed(a);
         extent = wire;
     }
@@ -192,33 +216,37 @@ static bool description(Archive *a, uint8_t desc[DESCRIPTION]) {
     return size == DESCRIPTION || malformed(a);
 }
 
-/* The direct-name era in the reference format is the outer limit. The
- * actual descriptions must still be direct even inside that range. */
+static bool load_keys(Archive *a) {
+    NkKeystore *ks = nk_keystore_create();
+    char err[128];
+    if (!ks || nk_keystore_load_builtin(ks, err, sizeof(err)) != NK_PSP_OK) {
+        nk_keystore_free(ks);
+        return decode_failed(a);
+    }
+    a->keys = ks;
+    nk_psp_ctx_init(&a->ctx, ks);
+    if (kirk7(&a->ctx, a->expanded, nk_psar_updater_key(), sizeof(a->expanded), 0x51))
+        return decode_failed(a);
+    return true;
+}
+
+/* How an archive names its files follows from the names themselves, not from the
+ * version. The version only selects the file lists' key. */
 static bool read_index(Archive *a, char version[5]) {
     uint8_t header[16], marker[4], first[DESCRIPTION];
     uint64_t start = a->pos;
-    if (!take(a, header, sizeof(header)) || memcmp(header, "PSAR", 4)) return malformed(a);
+    if (!take(a, header, sizeof(header))) return false;
+    if (memcmp(header, "PSAR", 4)) return malformed(a);
     if (header[4] != 2 && header[4] != 3)
         return refuse_version(a, NULL);
     uint32_t total = nk_read_le32(header + 8);
     if (total < sizeof(header) + DESCRIPTION || total > a->end - start) return malformed(a);
-    uint64_t padding = a->end - start - total;
-    if (padding != 0 && padding != 16 && padding != 32) return malformed(a);
+    /* What follows the declared length is not read and says nothing about the records. */
+    a->limit = a->end;
     a->end = start + total;
-    if (read_at(a->file, a->pos + 16, marker, sizeof(marker))) return malformed(a);
+    if (read_at(a->file, a->pos + 16, marker, sizeof(marker))) return read_failed(a);
     a->encrypted = memcmp(marker, "333,", 4) != 0;
-    if (a->encrypted) {
-        NkKeystore *ks = nk_keystore_create();
-        char err[128];
-        if (!ks || nk_keystore_load_builtin(ks, err, sizeof(err)) != NK_PSP_OK) {
-            nk_keystore_free(ks);
-            return decode_failed(a);
-        }
-        a->keys = ks;
-        nk_psp_ctx_init(&a->ctx, ks);
-        if (kirk7(&a->ctx, a->expanded, nk_psar_updater_key(), sizeof(a->expanded), 0x51))
-            return decode_failed(a);
-    }
+    if (a->encrypted && !load_keys(a)) return false;
     if (!description(a, first)) return false;
     const char *text = (const char *)first + 0x10;
     const char *end = memchr(text, 0, 0x80);
@@ -229,6 +257,7 @@ static bool read_index(Archive *a, char version[5]) {
         return refuse_version(a, NULL);
     if (strcmp(v, NK_PSAR_FONT_LAST_VERSION) > 0) return refuse_version(a, v);
     memcpy(version, v, 5);
+    a->list_key = v[0] >= '4' ? v[0] - '2' : v[0] == '3' && v[2] >= '8' ? 1 : 0;
     uint32_t size = nk_read_le32(first + 0x90);
     if (!a->encrypted) {
         if (size == 0 || size > UINT16_MAX) return malformed(a);
@@ -242,7 +271,7 @@ static bool read_index(Archive *a, char version[5]) {
 
 /* Require exactly one complete RFC 1950 stream. The general inflater also
  * accepts raw DEFLATE and trailing data, which aren't PSAR font encodings. */
-static bool inflate_font(const uint8_t *src, size_t n, size_t expected, FontData *font) {
+static bool inflate_record(const uint8_t *src, size_t n, size_t expected, FontData *font) {
     if (n < 6 || src[0] != 0x78 || (src[1] & 0x20) ||
         (src[0] * 256u + src[1]) % 31u) return false;
     font->bytes = malloc(expected);
@@ -264,17 +293,199 @@ static bool bad_name(Archive *a) {
     return refuse(a->result, "PSAR_FONT_NAME", "Invalid or duplicate updater font name");
 }
 
-static bool identify(Archive *a, const uint8_t *desc, int *index) {
+/* DES as FIPS 46-3 defines it; bit 1 is the most significant. Only the file lists use it. */
+static uint64_t des_load(const uint8_t *p) {
+    uint64_t value = 0;
+    for (int i = 0; i < 8; ++i) value = value << 8 | p[i];
+    return value;
+}
+
+static uint64_t des_pick(uint64_t value, unsigned width, const uint8_t *from, unsigned count) {
+    uint64_t out = 0;
+    for (unsigned i = 0; i < count; ++i) out = out << 1 | ((value >> (width - from[i])) & 1);
+    return out;
+}
+
+static void des_subkeys(const uint8_t key[8], uint64_t subkey[16]) {
+    static const uint8_t pc1[56] = {
+        57, 49, 41, 33, 25, 17, 9,  1,  58, 50, 42, 34, 26, 18, 10, 2,  59, 51, 43,
+        35, 27, 19, 11, 3,  60, 52, 44, 36, 63, 55, 47, 39, 31, 23, 15, 7,  62, 54,
+        46, 38, 30, 22, 14, 6,  61, 53, 45, 37, 29, 21, 13, 5,  28, 20, 12, 4};
+    static const uint8_t pc2[48] = {
+        14, 17, 11, 24, 1,  5,  3,  28, 15, 6,  21, 10, 23, 19, 12, 4,
+        26, 8,  16, 7,  27, 20, 13, 2,  41, 52, 31, 37, 47, 55, 30, 40,
+        51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32};
+    uint64_t both = des_pick(des_load(key), 64, pc1, 56);
+    for (int round = 0; round < 16; ++round) {
+        /* Each 28-bit half turns left by one in rounds 1, 2, 9 and 16, else by two. */
+        int turns = round < 2 || round == 8 || round == 15 ? 1 : 2;
+        while (turns--)
+            both = (both << 1 & 0xffffffefffffffull) | (both >> 27 & 0x10000001u);
+        subkey[round] = des_pick(both, 56, pc2, 48);
+    }
+}
+
+static uint32_t des_mix(uint32_t half, uint64_t subkey) {
+    static const char sbox[8][65] = {
+        "E4D12FB83A6C59070F74E2D1A6CB953841E8D62BFC973A50FC8249175B3EA06D",
+        "F18E6B34972DC05A3D47F28EC01A69B50E7BA4D158C6932FD8A13F42B67C05E9",
+        "A09E63F51DC7B428D709346A285ECBF1D6498F30B12C5AE71AD069874FE3B52C",
+        "7DE3069A1285BC4FD8B56F03472C1AE9A690CB7DF13E52843F06A1D8945BC72E",
+        "2C417AB6853FD0E9EB2C47D150FA3986421BAD78F9C5630EB8C71E2D6F09A453",
+        "C1AF92680D34E75BAF427C9561DE0B389EF528C3704A1DB6432C95FABE17608D",
+        "4B2EF08D3C975A61D0B7491AE35C2F8614BDC37EAF6805926BD814A7950FE23C",
+        "D2846FB1A93E50C71FD8A374C56B0E927B419CE206ADF35821E74A8DFC90356B"};
+    static const uint8_t p[32] = {16, 7, 20, 21, 29, 12, 28, 17, 1,  15, 23, 26, 5,  18, 31, 10,
+                                  2,  8, 24, 14, 32, 27, 3,  9,  19, 13, 30, 6,  22, 11, 4,  25};
+    /* Turned by one bit, each box's six bits are consecutive. */
+    uint32_t turned = half >> 1 | half << 31;
+    uint64_t twice = (uint64_t)turned << 32 | turned;
+    uint32_t out = 0;
+    for (int box = 0; box < 8; ++box) {
+        unsigned six = (unsigned)((twice >> (58 - 4 * box)) ^ (subkey >> (42 - 6 * box))) & 63u;
+        char c = sbox[box][(((six >> 4) & 2u) | (six & 1u)) * 16u + ((six >> 1) & 15u)];
+        out = out << 4 | (uint32_t)(c <= '9' ? c - '0' : c - 'A' + 10);
+    }
+    return (uint32_t)des_pick(out, 32, p, 32);
+}
+
+/* Undo the DES-CBC layer of a file list. `key` is the key, then the first block's IV. */
+static void des_cbc_decrypt(const uint8_t key[16], uint8_t *data, size_t size) {
+    uint64_t subkey[16], previous = des_load(key + 8);
+    uint8_t initial[64];
+    des_subkeys(key, subkey);
+    for (int i = 0; i < 64; ++i)
+        initial[i] = (uint8_t)((i < 32 ? 58 : 49) + 2 * (i / 8) - 8 * (i % 8));
+    for (size_t at = 0; size - at >= 8; at += 8) {
+        uint64_t cipher = des_load(data + at), plain = 0;
+        uint64_t mixed = des_pick(cipher, 64, initial, 64);
+        uint32_t left = (uint32_t)(mixed >> 32), right = (uint32_t)mixed;
+        for (int round = 15; round >= 0; --round) {
+            uint32_t next = left ^ des_mix(right, subkey[round]);
+            left = right;
+            right = next;
+        }
+        mixed = (uint64_t)right << 32 | left;
+        for (int i = 0; i < 64; ++i) plain |= ((mixed >> (63 - i)) & 1) << (64 - initial[i]);
+        plain ^= previous;
+        for (int i = 0; i < 8; ++i) data[at + i] = (uint8_t)(plain >> (56 - 8 * i));
+        previous = cipher;
+    }
+}
+
+/* A list line is "<5 digits><separator><path>". Keep the numbers of the 18 fonts and no other
+ * name. A font with two numbers, or a font's number that also names another file, is refused:
+ * the number alone decides which payload is opened. */
+static bool parse_list(Archive *a, int list, const char *text, size_t size) {
+    uint32_t *number = a->number[list];
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t at = 0;
+        while (at < size) {
+            const char *line = text + at;
+            size_t n = 0;
+            while (n < size - at && line[n] && line[n] != '\r' && line[n] != '\n') ++n;
+            at += n + 1;
+            uint32_t value = 0;
+            size_t digits = 0;
+            while (digits < n && digits < 6 && line[digits] >= '0' && line[digits] <= '9')
+                value = value * 10 + (uint32_t)(line[digits++] - '0');
+            if (digits != 5 || n < 7 || (line[5] != ',' && line[5] != '|')) continue;
+            const char *path = line + 6;
+            size_t length = n - 6;
+            size_t folder = length > 7 && path[6] == ':' ? 7 : 6;
+            int font = -1;
+            if (length > folder + 6 && !memcmp(path, "flash0", 6) &&
+                !memcmp(path + folder, "/font/", 6)) {
+                const char *leaf = path + folder + 6;
+                size_t leaf_length = length - folder - 6;
+                for (int i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i)
+                    if (strlen(font_names[i]) == leaf_length && !memcmp(leaf, font_names[i], leaf_length))
+                        font = i;
+            }
+            if (pass == 0) {
+                if (font < 0) continue;
+                if (number[font] != NO_NUMBER) return bad_name(a);
+                number[font] = value;
+                continue;
+            }
+            for (int i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i)
+                if (number[i] == value && i != font) return bad_name(a);
+        }
+    }
+    a->listed[list] = true;
+    return true;
+}
+
+/* A file list has a DES layer and another encrypted block under its compression. Only the block
+ * recipe the updater itself uses is carried: any other tag stops here, by its number. */
+static bool open_list(Archive *a, int list, FontData *data) {
+    const uint8_t *key = nk_psar_list_key((size_t)a->list_key);
+    if (!key || data->size < OVERHEAD || data->size > INT32_MAX) return decode_failed(a);
+    des_cbc_decrypt(key, data->bytes, data->size);
+    uint32_t tag = nk_read_le32(data->bytes + 0xd0);
+    if (tag != 0x0e000000u) {
+        char text[sizeof(a->result->message)];
+        snprintf(text, sizeof(text), "Could not read this updater's file list (tag 0x%08X)", (unsigned)tag);
+        return refuse(a->result, "PSAR_FONT_DECODE", text);
+    }
+    if (!a->keys && !load_keys(a)) return false;
+    int size = nk_prx_decode_block(&a->ctx, data->bytes, (uint32_t)data->size, a->expanded, 0x51);
+    if (size <= 0 || (size_t)size > data->size) return decode_failed(a);
+    return parse_list(a, list, (const char *)data->bytes, (size_t)size);
+}
+
+/* "com:00004", "01g:00004" or "00004". *list is -1 for another model's group. */
+static bool short_name(const char *name, int *list, uint32_t *number) {
+    *list = LIST_FLAT;
+    if (strlen(name) == 9 && name[3] == ':') {
+        if (!strncmp(name, "com", 3)) *list = LIST_COMMON;
+        else if (name[0] < '0' || name[0] > '9' || name[1] < '0' || name[1] > '9' || name[2] != 'g')
+            return false;
+        else *list = !strncmp(name, "01", 2) ? LIST_FIRST_MODEL : -1;
+        name += 4;
+    }
+    *number = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (name[i] < '0' || name[i] > '9') return false;
+        *number = *number * 10 + (uint32_t)(name[i] - '0');
+    }
+    return !name[5];
+}
+
+/* What a record holds, from its name and size alone: *index is a font of *group, *list a file
+ * list to open. Neither means the payload is skipped unread. */
+static bool identify(Archive *a, const uint8_t *desc, uint32_t expanded, int *index, int *group,
+                     int *list) {
     const char *name = (const char *)desc + 4;
     const char *end = memchr(name, 0, 0xfc);
-    *index = -1;
+    *index = *list = -1;
+    *group = DIRECT_PATHS;
     if (!end || end == name || strchr(name, '\\') || strstr(name, "..") ||
         strstr(name, "//") || strstr(name, "/./")) return bad_name(a);
     for (const char *p = end; p < name + 0xfc; ++p)
         if (*p) return bad_name(a);
 
-    /* The index must identify each payload without probing a candidate file
-     * list. Never use an archive name, even an accepted one, as a host path. */
+    /* Never open a payload to find out what it is. A list has a fixed name: number 0 of its
+     * group, or 1 in the flat form, where that is the first model's list. Every other number,
+     * a further list's or the boot loader's, is skipped unless an opened list gave it to a font. */
+    uint32_t number;
+    int short_group;
+    if (short_name(name, &short_group, &number)) {
+        *group = short_group;
+        if (*group < 0 || !expanded) return true; /* another model's file, or a directory */
+        if (number == (*group == LIST_FLAT ? 1u : 0u)) {
+            if (a->listed[*group]) return bad_name(a);
+            *list = *group;
+            return true;
+        }
+        if (!a->listed[*group])
+            return refuse(a->result, "PSAR_FONT_LAYOUT", "This updater does not list files by path");
+        for (int i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i)
+            if (a->number[*group][i] == number) *index = i;
+        return true;
+    }
+
+    /* Never use an archive name, even an accepted one, as a host path. */
     static const char prefix[] = "flash0:/font/";
     if (!strncmp(name, prefix, sizeof(prefix) - 1)) {
         const char *leaf = name + sizeof(prefix) - 1;
@@ -294,37 +505,73 @@ static bool identify(Archive *a, const uint8_t *desc, int *index) {
     }
     if (strstr(lower, ".pgf") && (strstr(lower, "ltn") || strstr(lower, "jpn0") ||
         strstr(lower, "kr0"))) return bad_name(a);
-    if (strncmp(name, "flash0:/", 8) && strncmp(name, "flash1:/", 8) &&
+    if (expanded && strncmp(name, "flash0:/", 8) && strncmp(name, "flash1:/", 8) &&
         strncmp(name, "ipl:/", 5))
         return refuse(a->result, "PSAR_FONT_LAYOUT", "This updater does not list files by path");
     return true;
 }
 
+/* The font `index` of `group`, which becomes the holder's. The common group and the first model's
+ * may each have one of that name: then the later one in the archive counts, as when both are
+ * unpacked to one place. Twice in one group, or by two forms of name, is refused. */
+static bool keep_font(Archive *a, FontData *font, FontData *held, int group, int index) {
+    for (int other = 0; other < GROUP_COUNT; ++other)
+        if (a->taken[other][index] && (other == group || other > LIST_FIRST_MODEL || group > LIST_FIRST_MODEL)) {
+            free(font->bytes);
+            return bad_name(a);
+        }
+    if (held->bytes && (held->size != font->size || memcmp(held->bytes, font->bytes, font->size)))
+        fprintf(stderr, "[FONTS] %s is in two groups of the updater with different contents; "
+                        "the later one is used\n", font_names[index]);
+    free(held->bytes);
+    *held = *font;
+    a->taken[group][index] = true;
+    return true;
+}
+
 static bool walk(Archive *a, FontData fonts[NK_FONT_PSP_FONT_COUNT]) {
+    memset(a->number, 0xff, sizeof(a->number));
     while (a->pos < a->end) {
         uint8_t desc[DESCRIPTION];
-        int index;
+        int index, group, list;
+        /* The declared length can leave out the archive's own 16 header bytes. The last record then
+         * runs past the declared end by that much: its payload or, when it is an empty entry, its
+         * description. A record that starts before that end is read whole, never past the file. */
+        const uint32_t record = DESCRIPTION + (a->encrypted ? OVERHEAD : 0);
+        if (record > a->end - a->pos && record <= a->limit - a->pos) a->end = a->pos + record;
         if (!description(a, desc)) return false;
         if (nk_read_le32(desc + 0x100)) return malformed(a);
-        if (!identify(a, desc, &index)) return false;
         uint32_t extent = nk_read_le32(desc + 0x104);
-        if (index < 0) {
+        uint32_t expanded = nk_read_le32(desc + 0x108);
+        if (!identify(a, desc, expanded, &index, &group, &list)) return false;
+        /* So with a payload that starts before the end. */
+        if (a->pos < a->end && extent > a->end - a->pos && extent <= a->limit - a->pos) a->end = a->pos + extent;
+        if (index < 0 && list < 0) {
             if (!take(a, NULL, extent)) return false;
             continue;
         }
-        if (fonts[index].bytes) return bad_name(a);
-        uint32_t expanded = nk_read_le32(desc + 0x108);
         /* The decoded payload cap excludes the encrypted header and padding. */
-        uint32_t max_extent = a->encrypted ? OVERHEAD + ((NK_FONT_PGF_MAX_BYTES + 15u) & ~15u)
-                                           : NK_FONT_PGF_MAX_BYTES;
+        uint32_t cap = list < 0 ? NK_FONT_PGF_MAX_BYTES : LIST_MAX_BYTES;
+        uint32_t max_extent = a->encrypted ? OVERHEAD + ((cap + 15u) & ~15u) : cap;
         if (!extent || !expanded || extent > max_extent ||
-            expanded > NK_FONT_PGF_MAX_BYTES || extent > a->end - a->pos) return malformed(a);
+            expanded > cap || extent > a->end - a->pos) return malformed(a);
         uint8_t *compressed;
         uint32_t size;
         if (!block(a, extent, 0, &compressed, &size)) return false;
-        bool ok = inflate_font(compressed, size, expanded, &fonts[index]);
+        FontData out = {0};
+        bool inflated = inflate_record(compressed, size, expanded, &out);
         free(compressed);
-        if (!ok) return decode_failed(a);
+        if (!inflated) {
+            free(out.bytes);
+            return decode_failed(a);
+        }
+        if (list < 0) {
+            if (!keep_font(a, &out, &fonts[index], group, index)) return false;
+            continue;
+        }
+        bool listed = open_list(a, list, &out);
+        free(out.bytes);
+        if (!listed) return false;
     }
     return true;
 }
@@ -377,46 +624,6 @@ static bool install_same_font(const char *path, const FontData *data) {
     return ok;
 }
 
-/* Copy only the cache's known files, with the same size bounds as the reader. */
-static bool install_copy_cache_file(const char *live, const char *staged,
-                                    const char *name, uint64_t limit) {
-    char from[NK_MAX_PATH], to[NK_MAX_PATH];
-    uint64_t left = 0;
-    if (!install_path(from, live, name) || !install_path(to, staged, name)) return false;
-    NkEntryKind kind = nk_platform_inspect_entry(from, &left);
-    if (kind == NK_ENTRY_MISSING) return true;
-    if (kind != NK_ENTRY_FILE || left == 0 || left > limit) return false;
-    FILE *in = nk_platform_open_regular_file(from);
-    if (!in) return false;
-    FILE *out = nk_platform_fopen_private(to, "wbx");
-    bool ok = out != NULL;
-    uint8_t buf[8192];
-    while (ok && left != 0) {
-        size_t n = left < sizeof(buf) ? (size_t)left : sizeof(buf);
-        ok = fread(buf, 1, n, in) == n && fwrite(buf, 1, n, out) == n;
-        left -= n;
-    }
-    if (ok) ok = fgetc(in) == EOF && !ferror(in);
-    fclose(in);
-    if (out && fclose(out) != 0) ok = false;
-    return ok;
-}
-
-static const char *install_cache_name(size_t index) {
-    if (index == 0) return NK_FONT_SLOT_JAPANESE_FILE;
-    if (index == 1) return NK_FONT_SLOT_KOREAN_FILE;
-    return nk_font_latin_index_filename((int)index - 2);
-}
-
-static bool install_clone_cache(const char *live, const char *staged) {
-    if (!install_copy_cache_file(live, staged, NK_FONT_MANIFEST_NAME, 1024u * 1024u) ||
-        !install_copy_cache_file(live, staged, NK_FONT_SLOT_LATIN_FILE, NK_FONT_PGF_MAX_BYTES)) return false;
-    for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
-        if (!install_copy_cache_file(live, staged, install_cache_name(i), NK_FONT_PGF_MAX_BYTES)) return false;
-    }
-    return true;
-}
-
 #ifdef NK_PSAR_FONT_TEST
 static bool install_fault(const char *point) {
     const char *fail = getenv("NK_PSAR_FAIL");
@@ -429,6 +636,54 @@ static bool install_fault(const char *point) {
 #else
 #define install_fault(point) false
 #endif
+
+/* What stopped a copy of the live cache. UNREADABLE: a file is there and could not be read now.
+ * INVALID: a name is no font cache file (a folder, a link, empty or too large). */
+typedef enum {
+    INSTALL_COPY_OK, INSTALL_COPY_UNREADABLE, INSTALL_COPY_INVALID, INSTALL_COPY_WRITE_FAILED
+} InstallCopy;
+
+/* Copy only the cache's known files, with the same size bounds as the reader. */
+static InstallCopy install_copy_cache_file(const char *live, const char *staged,
+                                           const char *name, uint64_t limit) {
+    char from[NK_MAX_PATH], to[NK_MAX_PATH];
+    uint64_t left = 0;
+    if (!install_path(from, live, name) || !install_path(to, staged, name)) return INSTALL_COPY_WRITE_FAILED;
+    NkEntryKind kind = nk_platform_inspect_entry(from, &left);
+    if (kind == NK_ENTRY_MISSING) return INSTALL_COPY_OK;
+    if (kind == NK_ENTRY_UNKNOWN) return INSTALL_COPY_UNREADABLE;
+    if (kind != NK_ENTRY_FILE || left == 0 || left > limit) return INSTALL_COPY_INVALID;
+    FILE *in = install_fault("cache-open") ? NULL : nk_platform_open_regular_file(from);
+    if (!in) return INSTALL_COPY_UNREADABLE;
+    FILE *out = install_fault("cache-copy") ? NULL : nk_platform_fopen_private(to, "wbx");
+    InstallCopy copy = out ? INSTALL_COPY_OK : INSTALL_COPY_WRITE_FAILED;
+    uint8_t buf[8192];
+    while (copy == INSTALL_COPY_OK && left != 0) {
+        size_t n = left < sizeof(buf) ? (size_t)left : sizeof(buf);
+        if (install_fault("cache-read") || fread(buf, 1, n, in) != n) copy = INSTALL_COPY_UNREADABLE;
+        else if (fwrite(buf, 1, n, out) != n) copy = INSTALL_COPY_WRITE_FAILED;
+        left -= n;
+    }
+    if (copy == INSTALL_COPY_OK && (fgetc(in) != EOF || ferror(in))) copy = INSTALL_COPY_UNREADABLE;
+    fclose(in);
+    if (out && fclose(out) != 0 && copy == INSTALL_COPY_OK) copy = INSTALL_COPY_WRITE_FAILED;
+    return copy;
+}
+
+static const char *install_cache_name(size_t index) {
+    if (index == 0) return NK_FONT_SLOT_JAPANESE_FILE;
+    if (index == 1) return NK_FONT_SLOT_KOREAN_FILE;
+    return nk_font_latin_index_filename((int)index - 2);
+}
+
+static InstallCopy install_clone_cache(const char *live, const char *staged) {
+    InstallCopy copy = install_copy_cache_file(live, staged, NK_FONT_MANIFEST_NAME, 1024u * 1024u);
+    if (copy == INSTALL_COPY_OK)
+        copy = install_copy_cache_file(live, staged, NK_FONT_SLOT_LATIN_FILE, NK_FONT_PGF_MAX_BYTES);
+    for (size_t i = 0; copy == INSTALL_COPY_OK && i < NK_FONT_PSP_FONT_COUNT; ++i)
+        copy = install_copy_cache_file(live, staged, install_cache_name(i), NK_FONT_PGF_MAX_BYTES);
+    return copy;
+}
 
 static bool install_directory_or_missing(const char *path) {
     NkEntryKind kind = install_entry(path);
@@ -493,16 +748,41 @@ static bool install_recover(const char *root, const char *cache, const char *pen
     return nk_platform_sync_dir(cache) && !nk_remove_utf8(pending);
 }
 
+/* Clone the live cache into the stage and check it there. A refusal sets its own status and
+ * message: a cache that can't be read now, or is damaged, is not one that differs from the
+ * disc's fonts. */
 static bool install_preflight(const char *cache, const char *stage, const char *stage_cache,
-                              const bool *accepted, const FontData *fonts) {
-    if (!install_clone_cache(cache, stage_cache) ||
-        nk_font_check_cache(stage, NULL, 0) == NK_FONT_STATUS_INVALID) return false;
+                              const bool *accepted, const FontData *fonts,
+                              const char **status, const char **message) {
+    InstallCopy copy = install_clone_cache(cache, stage_cache);
+    if (copy == INSTALL_COPY_UNREADABLE) {
+        *status = "PSAR_FONT_CACHE_UNREADABLE";
+        *message = "Could not read your imported fonts";
+        return false;
+    }
+    if (copy == INSTALL_COPY_WRITE_FAILED) {
+        *message = "Could not stage your imported fonts";
+        return false;
+    }
+    const char *const write_status = *status;
+    const char *const write_message = *message;
+    if (copy == INSTALL_COPY_INVALID ||
+        nk_font_check_cache(stage, NULL, 0) == NK_FONT_STATUS_INVALID) {
+        *status = "PSAR_FONT_CACHE_DAMAGED";
+        *message = "Your imported fonts or their list are damaged";
+        return false;
+    }
+    *status = "PSAR_FONT_CACHE_CONFLICT";
+    *message = "Check your imported fonts before getting fonts from a disc";
     for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
         char path[NK_MAX_PATH];
         if (!accepted[i]) continue;
-        if (!install_path(path, cache, install_cache_name(i)) ||
+        /* The staged copy holds the live bytes, so nothing live is read a second time here. */
+        if (!install_path(path, stage_cache, install_cache_name(i)) ||
             (install_entry(path) != NK_ENTRY_MISSING && !install_same_font(path, &fonts[i]))) return false;
     }
+    *status = write_status;
+    *message = write_message;
     return true;
 }
 
@@ -707,11 +987,7 @@ static bool publish_fonts(const char *root, const char *version, FontData fonts[
         /* No writer lock yet. Check for conflicts without creating it, then
          * take a fresh snapshot under the lock in case another writer won. */
         if (install_entry(pending) != NK_ENTRY_MISSING) goto done;
-        if (!install_preflight(cache, stage, stage_cache, accepted, fonts)) {
-            status = "PSAR_FONT_CACHE_CONFLICT";
-            message = "Check your imported fonts before getting fonts from a disc";
-            goto done;
-        }
+        if (!install_preflight(cache, stage, stage_cache, accepted, fonts, &status, &message)) goto done;
         if (!nk_platform_remove_tree(stage_cache, NULL) || !install_directory(stage_cache)) goto done;
         new_parent = install_entry(cache_parent) == NK_ENTRY_MISSING;
         new_cache = install_entry(cache) == NK_ENTRY_MISSING;
@@ -730,11 +1006,7 @@ static bool publish_fonts(const char *root, const char *version, FontData fonts[
         message = "Could not finish recovering an interrupted font import";
         goto done;
     }
-    if (!install_preflight(cache, stage, stage_cache, accepted, fonts)) {
-        status = "PSAR_FONT_CACHE_CONFLICT";
-        message = "Check your imported fonts before getting fonts from a disc";
-        goto done;
-    }
+    if (!install_preflight(cache, stage, stage_cache, accepted, fonts, &status, &message)) goto done;
     imported = calloc(1, sizeof(*imported));
     if (!imported || !nk_font_import_folder(stage, source, NULL, imported, import_error, sizeof(import_error)) ||
         imported->imported_count != (int)count || nk_font_check_cache(stage, NULL, 0) != NK_FONT_STATUS_OK) {
@@ -843,7 +1115,7 @@ bool nk_psp_import_fonts(const char *input_path, bool disc, const char *data_roo
         size = nk_ftell64(archive.file);
     bool ok;
     if (size < 0) {
-        ok = refuse(result, "PSAR_FONT_READ_FAILED", "Could not read the disc or updater");
+        ok = read_failed(&archive);
     } else {
         archive.end = (uint64_t)size;
         ok = locate(&archive, disc) && read_index(&archive, version) && walk(&archive, fonts);

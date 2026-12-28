@@ -220,6 +220,9 @@ __attribute__((visibility("default"))) int nk_android_title_main(int argc, char 
        back to the runtime's software default. It fills in only a value neither the process nor the
        import set: any explicit value, 0 or empty (both the software GE) included, is kept. */
     set_env_default("SR_GPU_GE", NK_PLAY_GPU_GE);
+    /* The launcher always sends on or off here. A title started without it eases, since the
+       runtime may not ask Java from a guest's stack (#5951). */
+    set_env_default("SR_REDUCE_MOTION", "off");
     set_project_font_default();
     (void)nk_platform_host_startup("nakagawa-title");
     set_perf_counters_default();

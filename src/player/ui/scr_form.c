@@ -234,6 +234,11 @@ bool player_ui_ra_username_accepts(uint32_t codepoint, void *user) {
     return codepoint > 0x20u && codepoint < 0x7Fu;
 }
 
+bool player_ui_steam_key_accepts(uint32_t codepoint, void *user) {
+    (void)user;
+    return codepoint > 0x20u && codepoint < 0x7Fu;
+}
+
 bool player_ui_ra_password_accepts(uint32_t codepoint, void *user) {
     (void)user;
     return codepoint >= 0x20u && codepoint != 0x7Fu && !(codepoint >= 0x80u && codepoint < 0xA0u);
@@ -310,16 +315,22 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     const char *typed;
     float inner;
     if (ui == NULL || model == NULL) return result;
+    /* A password or a key is drawn as stars only. */
+    const bool secret = model->ra_password_mode || model->steam_key_mode;
     keyboard = model->keyboard;
     if (keyboard == NULL || keyboard->text == NULL) {
         /* Nothing to type into: the keys show, and what they type is dropped. */
         scratch[0] = '\0';
         ui_keyboard_init(&empty, scratch,
                          model->ra_password_mode ? PLAYER_UI_RA_PASSWORD_MAX
+                         : model->steam_key_mode ? NK_STEAM_ART_KEY_MAX
+                         : model->steam_text_mode ? NK_STEAM_ART_TEXT_MAX - 1u
                          : model->ra_username_mode ? PLAYER_UI_RA_USERNAME_MAX
                          : model->port_mode ? 5u
                          : model->server_mode ? NK_ADHOC_SERVER_MAX_LEN : NK_NICKNAME_MAX_BYTES,
-                         model->ra_password_mode ? player_ui_ra_password_accepts
+                         model->ra_password_mode || model->steam_text_mode
+                             ? player_ui_ra_password_accepts
+                         : model->steam_key_mode ? player_ui_steam_key_accepts
                          : model->ra_username_mode ? player_ui_ra_username_accepts
                          : model->port_mode ? player_ui_port_accepts
                          : model->server_mode ? player_ui_server_accepts
@@ -329,18 +340,23 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     }
     theme = nk_ui_theme(ui);
     typed = keyboard->text;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
-                           model->logical_height > 80.0f ? model->logical_height : 800.0f,
-                           640.0f);
+    /* As wide as its text is large: a reason or help takes no more lines then, and the keys below
+       it keep their room. */
+    inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+                                  model->logical_height > 80.0f ? model->logical_height : 800.0f,
+                                  640.0f * nk_ui_text_scale(ui));
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
                      model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
+                     : model->steam_key_mode || model->steam_text_mode ? NK_UI_STR(STEAM_ART_TITLE)
                      : model->local_play_mode ? NK_UI_STR(FORM_LOCAL_PLAY)
                      : model->server_mode || model->port_mode ? NK_UI_STR(FORM_ONLINE_PLAY) : NK_UI_STR(FORM_NICKNAME),
                      theme->info);
     nk_ui_text_role(ui, FLOW_ID_TITLE,
                     model->ra_username_mode ? NK_UI_STR(FORM_USERNAME)
                     : model->ra_password_mode ? NK_UI_STR(FORM_PASSWORD)
+                    : model->steam_key_mode ? NK_UI_STR(SETTINGS_STEAM_ART_KEY)
+                    : model->steam_text_mode ? NK_UI_STR(STEAM_ART_TEXT)
                     : model->port_mode ? NK_UI_STR(FORM_PORT_OFFSET)
                     : model->local_play_mode ? NK_UI_STR(FORM_HOST_ADDRESS)
                     : model->server_mode
@@ -353,6 +369,8 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                         ? NK_UI_STR(FORM_USERNAME_HELP)
                     : model->ra_password_mode
                         ? NK_UI_STR(FORM_PASSWORD_HELP)
+                    : model->steam_key_mode ? NK_UI_STR(FORM_STEAM_KEY_HELP)
+                    : model->steam_text_mode ? NK_UI_STR(FORM_STEAM_TEXT_HELP)
                     : model->port_mode
                         ? NK_UI_STR(FORM_PORT_OFFSET_HELP)
                         : model->local_play_mode
@@ -363,6 +381,12 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                         ? NK_UI_STR(FORM_NICKNAME_FIRST_LAUNCH_HELP)
                         : NK_UI_STR(FORM_NICKNAME_EDIT_HELP),
                     NK_UI_TYPE_BODY_S, theme->muted);
+    /* What is typed, why Done was refused and the keys stay together in view; the help above them
+       scrolls. */
+    const bool foot = scr_flow_foot(ui);
+    const NkUiLayout entry = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                         NK_UI_SPACE_1);
+    const bool entry_open = nk_ui_begin_container(ui, FLOW_ID_NICKNAME_ENTRY, &entry, NULL);
     {
         NkUiLayout field = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(),
                                        sizing_fixed(NK_UI_CONTROL_HEIGHT), 0.0f);
@@ -380,8 +404,8 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
             NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY,
                                             typed[0] != '\0' ? theme->paper : theme->muted);
             text.wrap = false;
-            if (typed[0] != '\0' && model->ra_password_mode) {
-                /* One star for each character; the password itself is never drawn. */
+            if (typed[0] != '\0' && secret) {
+                /* One star for each character; the secret itself is never drawn. */
                 size_t stars = 0u;
                 for (size_t i = 0u; typed[i] != '\0' && stars + 2u < sizeof(shown); ++i) {
                     if (((unsigned char)typed[i] & 0xC0u) != 0x80u) shown[stars++] = '*';
@@ -395,6 +419,8 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                                safe_text(model->current,
                                          model->ra_password_mode ? NK_UI_STR(FORM_TYPE_YOUR_PASSWORD)
                                          : model->ra_username_mode ? NK_UI_STR(FORM_TYPE_YOUR_USERNAME)
+                                         : model->steam_key_mode ? NK_UI_STR(FORM_STEAM_KEY_TYPE)
+                                         : model->steam_text_mode ? NK_UI_STR(FORM_STEAM_TEXT_TYPE)
                                          : model->port_mode ? "10000"
                                          : model->local_play_mode ? "192.168.1.20"
                                          : model->server_mode ? NK_ADHOC_DEFAULT_SERVER
@@ -406,9 +432,10 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
             nk_ui_end_container(ui);
         }
     }
-    if (!model->ra_password_mode) {
+    if (!secret && !(model->refused && (model->server_mode || model->port_mode))) {
         /* The count, in the warning colour once the text is full. A password has none: its
-           stars already show how long it is. */
+           stars already show how long it is. Nor has a refused address or port, whose length is not
+           why: at larger text the reason needs the room. */
         char count[32];
         bool full = strlen(typed) >= keyboard->cap;
         (void)ui_keyboard_count_text(keyboard, count, sizeof(count));
@@ -444,6 +471,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                             : NK_UI_STR(SHARED_KEYBOARD_PASTE_NOTHING),
                         NK_UI_TYPE_BODY_S, theme->warning);
     }
+    if (entry_open) nk_ui_end_container(ui);
     memset(&view, 0, sizeof(view));
     view.key_base = PLAYER_UI_ID_NICKNAME_KEY_BASE;
     view.part_base = FLOW_ID_NICKNAME_KEYS;
@@ -472,6 +500,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     default:
         break;
     }
+    if (foot) nk_ui_end_container(ui);
     scr_flow_end(ui, "", model->first_launch ? prompts_first : prompts_settings,
                  sizeof(prompts_first) / sizeof(prompts_first[0]));
     return result;

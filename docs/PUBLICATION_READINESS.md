@@ -230,6 +230,7 @@ new human approval for every implementation edit.
 | `reviewed_documentation`, `reviewed_configuration`, `public_factual_metadata`, `reviewed_other` | no, deterministic | no |
 | `synthetic_fixture` (non-executable data under `tests/fixtures/`, synthetic tests that are pure data) | no, deterministic | no |
 | `synthetic_fixture` for a project test the [test-file class rule](#the-test-file-class-rule) admits | no; the rule reads the bytes at every head | no, while the rule still admits them |
+| `reviewed_documentation` for a new page the [documentation class rule](#the-documentation-class-rule) admits | no, deterministic; the rule only saves the policy delta | no |
 | `unresolved` | cannot be published | — |
 
 Deterministic classes describe what a file *is* by its path shape, so they can
@@ -316,6 +317,18 @@ change neither file changes. Stage your own changes first: it refuses unstaged e
 (`CANDIDATE_INDEX_STALE`), and it stages the controls it writes, so commit what it stages.
 `make contrib-refresh` (`mingw32-make contrib-refresh` on Windows) runs it. `contrib_refresh.py` is a contributor
 convenience, not provenance authorization; external trusted attestation still decides acceptance.
+
+For an existing path, the refresh compares the staged class and evidence and the base tip's claim
+with their common ancestor. It keeps a branch change, takes a change made only on the base, and
+stops with `CLAIM_CONFLICT` if both changed the claim differently. During `regen_all.py --resolve-merge`,
+the branch side of a ledger conflict is HEAD. A maintainer resolves competing claims with
+`tools/provenance_refresh.py --trusted-ledger`. A successful refresh or `regen_all.py --check` gives
+no approval. The hosted attestation rejects any claim the trusted records do not support.
+
+For a change of class, open the pull request carrying the regenerated claim first. Publish the
+maintainer's record when that pull request is ready for attestation, then rerun the check before
+landing. Alternatively, publish both together and refresh every open head at the same time.
+Once the record changes, heads with the old claim fail attestation until refreshed.
 
 The lower-level exact-path API remains available for narrowly scoped refresh
 operations and is useful for testing the underlying path checks. It is a legacy
@@ -681,6 +694,70 @@ existing file, that a file written to look project-authored is. It does not stop
 
 Review, hosted CI and the publication audit, which reads every byte of the candidate tree, still apply.
 
+## The documentation class rule
+
+A new project-authored documentation page needs no admission and no policy delta when the trusted documentation
+class rule admits it (#3275), as a test does under the [test-file class rule](#the-test-file-class-rule). A page
+needs no exact record in any case (documentation is a deterministic class), so before the rule only the policy delta
+was missing, and **Trusted provenance attestation** stayed red until the maintainer filed it.
+
+**What it admits.** `provenance_ledger.rule_refusal_for_doc_file` returns no reason for a path and its bytes when
+all of these hold:
+
+* the path is `docs/<name>.md`, or `docs/<area>/<name>.md` for an allow-listed area (`decisions`, `research`),
+  where `<name>` is letters and digits in words joined by single `_` or `-`. The areas `provenance`, `archive` and
+  `cleanroom`, media and images, deeper folders and every path outside `docs/` (`third_party/` and the provenance
+  controls among them) keep the per-path route;
+* the name is not `PROVENANCE`, `CREDITS`, `NOTICE`, `LICENSE`, `LICENCE`, `COPYING` or `AUTHORS` (any letter case),
+  and matches none of the patterns `tools/policy_sync.py --apply` never adds on its own (font, binary format,
+  PGF/PGD, key, secret, token, oracle and private-input words);
+* no other path of the tree equals it under case and Unicode folding;
+* the tree's `docs/README.md` has a row for it in its document status table (a table line whose first cell is
+  the path below `docs/` in backticks), the row `tools/lint_docs.py` asks every page for. The row is the
+  candidate's own text, so it can only withhold the rule, never widen it;
+* the file is UTF-8, at most 1 MiB, and holds no control character other than tab and newline (so no CR or NUL),
+  no format character (a byte-order mark, a bidi override, a zero-width space), no space other than U+0020, and no
+  private-use, surrogate or unassigned code point;
+* it carries no licence identifier, copyright, licence wording, licence name, author line or origin wording, the
+  test-file rule's list word for word, and no quotation wording ("quoted", "excerpted", "reproduced", "reprinted"
+  or "verbatim" before "from"). Pages carry no header (owner decision 2026-11-30), so nothing is exempt;
+* it holds no quoted block outside fenced code: a run of `>` lines must open with a bold label (`> **Status:**`) or
+  a GitHub alert (`> [!NOTE]` and its siblings), the project's two note forms;
+* it inlines nothing and runs nothing: no data URI, no `script`, `style`, `iframe`, `object`, `embed`, `applet`,
+  `svg`, `math` or `form` element, no `link`, `meta`, `base`, `frame` or `input` element with an attribute, and no
+  event-handler attribute on an image or link;
+* it passes the test-file rule's encoded-data screen unchanged.
+
+On the tree it was written against it admits 36 of the 63 pages of its shape. Of the rest, 23 discuss licences or
+where code came from in the words the screen reads ("translated from", "from PPSSPP", "GPL-3"), three open a quoted
+block, and the index itself has no row of its own; each keeps the per-path route.
+
+Such a page takes the class `reviewed_documentation` with the evidence every page has; the rule adds no record and
+no evidence of its own, because a page needed no record before it either.
+
+**Where it takes effect.** The rule is code in the trusted checkout, beside the test-file rule, and every condition
+can only withhold it: `provenance_ledger.split_rule_test_files` takes an added page out of the profile change
+under exactly the conditions it applies to a test (new to the base tree, unclassified by the base profile, included
+by the candidate profile, admitted by a rule), so the residual name, the lookup, `contrib_refresh.py`,
+`provenance_refresh.py` and `admit_paths.py` (`ADMISSION_NOT_NEEDED`, `COMPOSE_V4_NOT_NEEDED`) treat a covered page as
+they treat a covered test. Unlike a test, a page is never dropped by the rule: removing a published page, or
+renaming one (the old path is a removal), still needs the maintainer's admission, and so does a byte-identical
+import.
+
+**What it relies on.** The rule reads a page's own bytes, the paths beside it and the index row. What a page says
+is checked where every edit of an existing page is checked: review, `python tools/lint_docs.py` (a broken link)
+and both publication-audit legs (a local path, a private input, a secret), which run on every head. It is a screen,
+not a proof, and it does not stop:
+
+* text copied from another project with its notice and origin wording stripped, as pasting it into an existing page
+  is not stopped;
+* a quotation set as plain paragraphs, or a quoted block that opens with a bold label;
+* a notice written so the screen does not match it (a homoglyph, spaced-out letters, another language), and
+  encoded data under the screen's limits;
+* an image or other file the page links to: that file is a public path of its own, on the per-path route.
+
+Review, hosted CI and the publication audit still apply.
+
 ## Trusted admission of a genuinely new public path
 
 `refresh-reviewed` can only re-attest bytes on a path a trusted baseline
@@ -753,7 +830,8 @@ the class; the entry carries no record id. Executable tests/tools, source and
 script files, CI workflows/actions, build/packaging fragments, and pre-commit
 hook/config surfaces can never use a deterministic class even when their path
 resembles one (`ADMISSION_CLASS_ESCAPE`); a test the
-[test-file class rule](#the-test-file-class-rule) admits needs no admission at all. An implementation/source path
+[test-file class rule](#the-test-file-class-rule) admits, or a page the
+[documentation class rule](#the-documentation-class-rule) admits, needs no admission at all. An implementation/source path
 additionally requires an exact `records` entry in the external trusted detailed
 ledger, plus an authority statement declaring `origin_kind`
 (`authored_from_scratch`, `derived_adapted`, or `third_party`), an origin
@@ -794,8 +872,9 @@ gates.
 
 The sections above define each command. This is the order that works for an ordinary pull request that adds or
 removes a public file, with the failure each skipped step produces. A test the
-[test-file class rule](#the-test-file-class-rule) covers skips every step: `make contrib-refresh` publishes it, and
-the steps below concern only the pull request's other new paths. The maintainer runs these steps. A
+[test-file class rule](#the-test-file-class-rule) covers, and a new page the
+[documentation class rule](#the-documentation-class-rule) covers, skips every step: `make contrib-refresh` publishes
+it, and the steps below concern only the pull request's other new paths. The maintainer runs these steps. A
 contributor's pull request only says where each new file came from
 ([`AGENTS.md`](../AGENTS.md#new-files-what-to-put-in-the-pull-request)) and leaves the rest to the maintainer.
 
@@ -992,14 +1071,20 @@ if the batch later fails; it grants nothing a component did not already grant.
 
 A branch that adds a public path can be committed and pushed before the maintainer admits the path, so its pull
 request can open first. This is the maintainer's decision of 2026-12-01. The commit and push hooks run
-`tools/policy_sync.py` and `tools/publish_audit.py` with `--admission-pending-base origin/main`. A path is new when
+`tools/policy_sync.py`, `tools/publish_audit.py` and `tools/provenance_record_gap.py --check` with
+`--admission-pending-base origin/main`. A path is new when
 `merge-base(HEAD, origin/main)` does not carry it. For a new path, the findings that only say it is not admitted
 yet print as an `ADMISSION_PENDING` warning that names the path, and the hook passes. pre-commit shows a passing
-hook's output only when the hook sets `verbose: true`, so both hooks set it: the warning, and each hook's OK line,
+hook's output only when the hook sets `verbose: true`, so all three set it: the warning, and each hook's OK line,
 print on every `git commit`, `git push` and `python -m pre_commit run`. Those findings are:
 
 * `POLICY_UNCLASSIFIED`, and the `UNRESOLVED_PUBLIC` it causes: the profile does not list the path yet;
-* `PROVENANCE_MISSING`: step 1 added the path to the profile, and the ledger has no entry for it yet.
+* `PROVENANCE_MISSING`: step 1 added the path to the profile, and the ledger has no entry for it yet;
+* a production path without a disposition in `docs/INDEPENDENCE_CAMPAIGN.md`, while no ledger entry speaks for it. A
+  path that the ledger calls upstream-derived needs one before the push, new or not. So does a renamed or copied
+  one, also when only capitals changed: the hook compares the branch with `merge-base(HEAD, origin/main)` as
+  `git diff --find-renames --find-copies-harder` does, fails for such a path and names both. Git calls two files
+  alike when at least half of their content is the same; a file changed more than that prints as a new one.
 
 Everything else still fails the hook:
 
@@ -1073,8 +1158,8 @@ Its name depends on the two profiles alone. It is the SHA-256 of the canonical s
 (sorted keys, two-space JSON, one final LF). The name therefore does not move when a claim-bound file is edited.
 Both attestation workflows derive it from the trusted checkout with
 `python tools/provenance_attest_verify.py --policy-delta-key-v4 --base <base> --candidate <head>` and fetch it at
-the pinned authority revision. When the [test-file class rule](#the-test-file-class-rule) took tests out of the
-change, an HTTP 404 there is followed by a lookup under the name of what is left, which a step holding no token
+the pinned authority revision. When the [test-file class rule](#the-test-file-class-rule) or the
+[documentation class rule](#the-documentation-class-rule) took files out of the change, an HTTP 404 there is followed by a lookup under the name of what is left, which a step holding no token
 derives first with `--policy-delta-key-v4-residual`.
 Only an HTTP 404 falls back to the V3 name and then to the V1/V2 layouts; any other fetch error fails the job.
 
@@ -1093,7 +1178,8 @@ the fetched bytes to equal the derived document exactly. Beyond the V3 refusals 
 What it still protects:
 
 * An added or removed path still needs a delta on the private `main`, except a test the trusted
-  [test-file class rule](#the-test-file-class-rule) admits, or drops when the ledger lists it under the rule. The candidate cannot supply it, and the verifier
+  [test-file class rule](#the-test-file-class-rule) admits, or drops when the ledger lists it under the rule, and a
+  new page the [documentation class rule](#the-documentation-class-rule) admits. The candidate cannot supply it, and the verifier
   refuses any profile change the delta does not record.
 * A claim cannot change silently. Editing the trusted record, or moving a path to a class the gate derives
   differently, breaks the exact comparison. Because the record decides the claim, a contributor cannot edit their

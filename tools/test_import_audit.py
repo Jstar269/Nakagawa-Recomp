@@ -37,7 +37,10 @@ from import_fixtures import (
 )
 import psp_import_table
 from psp_import_table import (
+    ExportTable,
+    ExportedLibrary,
     ImportTableError,
+    NID_MODULE_BOOTSTART,
     UNATTRIBUTED_LIBRARY,
     parse_export_table,
     parse_import_table,
@@ -227,6 +230,38 @@ class ExportTableTests(unittest.TestCase):
         assert sectioned is not None
         assert sectionless is not None
         self.assertEqual(sectioned, sectionless)
+
+    def test_the_start_routine_is_the_one_the_loader_takes(self) -> None:
+        """The rule of sr_prx_start_entry_from_table in src/rt/prx_loader.h."""
+        start, boot, other = SYSLIB_MODULE_START_NID, NID_MODULE_BOOTSTART, 0x51000001
+
+        def library(name: str | None, *functions: tuple[int, int]) -> ExportedLibrary:
+            return ExportedLibrary(name, 0x8000 if name is None else 0x4001,
+                                   tuple(nid for nid, _address in functions), (SYSLIB_MODULE_INFO_NID,),
+                                   tuple(address for _nid, address in functions))
+
+        for label, libraries, expected in (
+            ("module_bootstart when there is no module_start",
+             [library(None, (other, 0x10), (boot, 0x20))], 0x20),
+            ("module_start before module_bootstart",
+             [library(None, (start, 0x30), (boot, 0x20))], 0x30),
+            ("in either order", [library(None, (boot, 0x20), (start, 0x30))], 0x30),
+            ("the last of two", [library(None, (start, 0x30), (start, 0x40))], 0x40),
+            ("not a named library's, and past an entry without functions",
+             [library("Synth", (start, 0x50)), library(None), library(None, (start, 0x30))], 0x30),
+            ("only the first nameless entry that has functions",
+             [library(None, (other, 0x10)), library(None, (start, 0x30))], None),
+            ("none", [library("Synth", (start, 0x50))], None),
+        ):
+            with self.subTest(label):
+                self.assertEqual(ExportTable(0, tuple(libraries)).start_routine(), expected)
+        # And as it is read from a file: the address of its own NID.
+        image = bytearray(build_module_elf([(None, 0x8000, [other, start], [SYSLIB_MODULE_INFO_NID])]))
+        table = image.index(struct.pack("<3I", other, start, SYSLIB_MODULE_INFO_NID))
+        struct.pack_into("<3I", image, table + 12, 0x10, 0x30, 0x60)
+        read = parse_export_table(bytes(image))
+        assert read is not None
+        self.assertEqual(read.start_routine(), 0x30)
 
     def test_image_without_module_info_declares_no_export_table(self) -> None:
         blob = bytearray(build_module_elf(self.KERNEL_EXPORTS, sectionless=True))

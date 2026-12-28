@@ -11,6 +11,7 @@
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
 #include "../package_builder.h"
 #include "../news.h"
+#include "../steam_art.h"            /* the Find artwork page's stages and lists */
 #include "ui_keyboard.h"             /* its on-screen keyboard */
 
 #include <stdbool.h>
@@ -52,7 +53,8 @@ typedef enum {
     PLAYER_UI_ROUTE_ANDROID = 13,  /* a title's Build for Android (#3956, Experimental) */
     PLAYER_UI_ROUTE_LEAVE = 14,    /* Back at the library: leave full screen or quit (#5343) */
     PLAYER_UI_ROUTE_ADD_BUILD = 15, /* "Add this game build?" before a build from the inbox */
-    PLAYER_UI_ROUTE_UPDATE_QUESTION = 16 /* "Tell me when a newer version is out?" (#5840) */
+    PLAYER_UI_ROUTE_UPDATE_QUESTION = 16, /* "Tell me when a newer version is out?" (#5840) */
+    PLAYER_UI_ROUTE_STEAM_ART = 17 /* Add to Steam's Find artwork (#2810) */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -82,7 +84,8 @@ typedef enum {
     PLAYER_UI_PACKAGE_BUILDING,
     PLAYER_UI_PACKAGE_CHECK_FAILED,
     PLAYER_UI_PACKAGE_STARTING,    /* PLAY was pressed; the game window is not up yet */
-    PLAYER_UI_PACKAGE_RUNNING      /* this title is the game that runs now */
+    PLAYER_UI_PACKAGE_RUNNING,     /* this title is the game that runs now */
+    PLAYER_UI_PACKAGE_STOPPING     /* it was stopped, and its program has not ended yet */
 } PlayerUiPackageState;
 
 /* The player tier on the title page's compatibility chip (#1297): the words
@@ -135,6 +138,7 @@ typedef enum {
     PLAYER_UI_ACTION_REMOVE_TOGGLE_DISC_COPY, /* its decrypted files and disc copy box */
     /* remove it; .primary holds PLAYER_UI_REMOVE_ALSO_* for what goes with it */
     PLAYER_UI_ACTION_REMOVE_CONFIRM,
+    PLAYER_UI_ACTION_REMOVE_NO_BACKUP_BACK,   /* back to the dialog: nothing is removed (#5807) */
     PLAYER_UI_ACTION_STALL_KEEP_WAITING,
     PLAYER_UI_ACTION_STALL_STOP_GAME,
     PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER, /* fix a package-build preflight blocker */
@@ -174,6 +178,8 @@ typedef enum {
     PLAYER_UI_ACTION_ADD_TO_STEAM,      /* the title page's Add to Steam (#2152) */
     PLAYER_UI_ACTION_STEAM,             /* an Add to Steam dialog control; .primary carries
                                            the op (PlayerUiSteamOp) */
+    PLAYER_UI_ACTION_STEAM_ART,         /* a Find artwork control; .primary carries the op
+                                           (PlayerUiSteamArtOp) */
     PLAYER_UI_ACTION_NICKNAME,          /* a nickname editor control; .primary carries the
                                            op (PlayerUiNicknameOp) */
     PLAYER_UI_ACTION_HIDE_RENDER_NOTICE, /* the title page's render notice: Hide (#2151) */
@@ -231,8 +237,28 @@ typedef enum {
 typedef enum {
     PLAYER_UI_STEAM_NONE = 0,
     PLAYER_UI_STEAM_ADD,                 /* Add to Steam: write the shortcut */
+    PLAYER_UI_STEAM_FIND_ART,            /* Find artwork: open its page (#2810) */
     PLAYER_UI_STEAM_ACCOUNT_BASE = 0x100 /* + the account's row: choose that account */
 } PlayerUiSteamOp;
+
+/* What a Find artwork control asks for (PLAYER_UI_ACTION_STEAM_ART, #2810). Back and Cancel
+   are PLAYER_UI_ACTION_BACK. */
+typedef enum {
+    PLAYER_UI_STEAM_ART_NONE = 0,
+    PLAYER_UI_STEAM_ART_EDIT_TEXT,       /* the editor for the text Search sends */
+    PLAYER_UI_STEAM_ART_USE_TITLE,
+    PLAYER_UI_STEAM_ART_USE_DISC_ID,
+    PLAYER_UI_STEAM_ART_SEARCH,
+    PLAYER_UI_STEAM_ART_USE_PICTURE,     /* write it, unless a picture is there: then ask */
+    PLAYER_UI_STEAM_ART_REPLACE,         /* the question's yes */
+    PLAYER_UI_STEAM_ART_KEEP,            /* its no */
+    PLAYER_UI_STEAM_ART_KIND_BASE = 0x100,    /* + the kind's place in the row */
+    PLAYER_UI_STEAM_ART_GAME_BASE = 0x200,    /* + the game's row */
+    PLAYER_UI_STEAM_ART_PICTURE_BASE = 0x300  /* + the picture's row */
+} PlayerUiSteamArtOp;
+#define PLAYER_UI_STEAM_ART_KINDS 5u
+/* The kind at a place in the row: cover, wide cover, background, logo, icon. */
+NkSteamGridSlot player_ui_steam_art_kind(size_t place);
 
 /* What a Build for Android dialog control asks for (PLAYER_UI_ACTION_ANDROID, #3956). Back
    is PLAYER_UI_ACTION_BACK. */
@@ -242,7 +268,8 @@ typedef enum {
     PLAYER_UI_ANDROID_OP_BUILD,          /* build for the APK chosen (also Build again) */
     PLAYER_UI_ANDROID_OP_STOP,           /* stop the build for Android */
     PLAYER_UI_ANDROID_OP_OPEN_FOLDER,    /* show the export's folder */
-    PLAYER_UI_ANDROID_OP_CHECK_AGAIN     /* the NDK screen: look for the NDK and build again */
+    PLAYER_UI_ANDROID_OP_CHECK_AGAIN,    /* the NDK screen: look for the NDK and build again */
+    PLAYER_UI_ANDROID_OP_MORE            /* the result card: show or hide the export's folder */
 } PlayerUiAndroidOp;
 
 /* What a nickname editor control asks for (PLAYER_UI_ACTION_NICKNAME, #2197). */
@@ -264,6 +291,8 @@ typedef struct {
     bool ra_username_mode;  /* RetroAchievements' sign-in form: the username (#1316) */
     bool ra_password_mode;  /* its password: shown as one '*' per character, no count */
     bool local_play_mode;   /* with server_mode: Local play's host address (#4085) */
+    bool steam_key_mode;    /* the SteamGridDB API key (#2810): shown as stars, no count */
+    bool steam_text_mode;   /* the text Find artwork searches for */
     UiKeyboard *keyboard;   /* what is typed, its cap and filter, and the letter case */
     const char *current;    /* the nickname or server in use, shown while nothing is typed */
     bool refused;           /* the last Done was refused */
@@ -285,7 +314,8 @@ typedef enum {
     PLAYER_UI_SAVES_OLDER,           /* the list's next, older backups */
     PLAYER_UI_SAVES_NEWER,           /* the list's newer backups */
     PLAYER_UI_SAVES_BRING_IN,        /* bring in the offered legacy save */
-    PLAYER_UI_SAVES_RESTORE_BASE = 0x100 /* + the backup's row: Restore asks first */
+    PLAYER_UI_SAVES_RESTORE_BASE = 0x100, /* + the backup's row: Restore asks first */
+    PLAYER_UI_SAVES_ASIDE_BASE = 0x200    /* + the refused save's row: Set aside asks first */
 } PlayerUiSavesOp;
 
 /* What the library's disc check line asks for (PLAYER_UI_ACTION_DISC_VERIFY). */
@@ -459,9 +489,18 @@ typedef struct {
        a PC. Last, so positional fixture lists stay valid. */
     bool can_build_for_android;
     /* The ENHANCEMENTS card's line about package files for this game that are not used
-       (player_app_title_package_notice); NULL or "" for none. Last, so positional fixture
-       lists stay valid. */
+       (player_app_title_package_notice); NULL or "" for none. After the fields before it, so
+       positional fixture lists stay valid. */
     const char *package_notice;
+    /* An older Nakagawa saved to the game's old folder after the move: when, and the way to
+       bring the save in (#5919). NULL or empty for none. The library card then shows it as its
+       status; the title's page shows it beside library_status, which stays the game's own.
+       Last, as above. */
+    const char *older_save_detail;
+    /* Cheats, or mods, are on, so a start in Authentic is not called that (#6091): the Play mode
+       button doesn't say it at any width. Last, as above. */
+    bool with_cheats;
+    bool with_mods;
 } PlayerUiTitle;
 
 /* The adapter and state share this decision. When the on-device builder
@@ -528,9 +567,12 @@ typedef struct {
        nothing. */
     const char *verify_notice;
     bool verify_offers_cancel;
-    /* The host (nk_platform_host_kind): its words for the machine, and whether a file
-       can be dropped onto the window (player_ui_host_is_pc). */
+    /* The host (nk_platform_host_kind): whether a file can be dropped onto the window
+       (player_ui_host_is_pc). With the device's form (nk_platform_device_form) it picks the
+       words for the machine (nk_device_is_pc, #5109). */
     NkHostKind host;
+    NkDeviceForm form;
+    bool build_unavailable;     /* no games are built here (title_page_can_build_here) */
     /* For each title index, when another card has its disc ID (#4415): the end of its
        image's path that tells the two apart (player_app_image_labels), which its card shows
        in place of the disc ID; else NULL. A NULL array shows every disc ID. */
@@ -556,7 +598,7 @@ typedef enum {
     PLAYER_UI_WIZARD_ACCEPT_FONTS,       /* confirm the fonts step and continue */
     PLAYER_UI_WIZARD_CYCLE_RESOLUTION,
     PLAYER_UI_WIZARD_IMPORT_FONTS,       /* open the font folder picker */
-    PLAYER_UI_WIZARD_REMOVE_FONTS,
+    PLAYER_UI_WIZARD_REMOVE_FONTS,       /* ask, as Settings > PSP fonts does */
     PLAYER_UI_WIZARD_FINISH,             /* save to the library, and launch when ready */
     PLAYER_UI_WIZARD_GO_TO_LIBRARY,
     PLAYER_UI_WIZARD_TOGGLE_DEVELOPER,
@@ -633,6 +675,7 @@ typedef struct {
     const char *font_message;
     PlayerUiNoteKind font_message_kind;
     const char *font_summary;       /* how many of the PSP fonts are the user's own */
+    bool font_imports_present;      /* there is an imported font to remove */
     bool fonts_all_own;
     /* Ready */
     bool runtime_ready;
@@ -645,6 +688,7 @@ typedef struct {
        offers Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;                /* as PlayerUiLibraryModel.host */
+    NkDeviceForm form;
     bool build_unavailable;         /* independent of the device wording */
 } PlayerUiWizardModel;
 
@@ -721,15 +765,20 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS,
     PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE,
     PLAYER_UI_SETTINGS_PAGE_FONTS,
+    PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS, /* the question, over PSP fonts or the wizard (#5592) */
     PLAYER_UI_SETTINGS_PAGE_UPDATES,      /* VIEW_UPDATES: check for updates */
     PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET, /* VIEW_CONFIRM_FACTORY_RESET */
     PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY, /* VIEW_ACCESSIBILITY_SETTINGS */
+    PLAYER_UI_SETTINGS_PAGE_PERFORMANCE,   /* VIEW_SETTINGS with PlayerApp.performance_page */
     PLAYER_UI_SETTINGS_PAGE_ACE,           /* VIEW_ACE_SETTINGS */
     PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT, /* VIEW_PROBLEM_REPORT */
     PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD,   /* VIEW_ONLINE_PLAY_CARD: the consent card */
     PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_SERVERS, /* VIEW_ONLINE_PLAY_SERVERS: the server picker */
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD,   /* VIEW_ACHIEVEMENTS_CARD: the consent card */
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN, /* VIEW_ACHIEVEMENTS_SIGN_IN */
+    PLAYER_UI_SETTINGS_PAGE_STEAM_ART,  /* SteamGridDB's consent, key and switch (#2810): a page
+                                           of VIEW_ONLINE_SETTINGS, not a view of its own */
+    PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_OUT, /* VIEW_ONLINE_SETTINGS while Sign out asks */
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB,
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM,
     PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC
@@ -777,7 +826,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_IMPORT_FONTS,       /* the folder picker, then the import */
     PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS,  /* read the selected added disc's updater */
     PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS,
-    PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* remove the imported fonts */
+    PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* ask whether to remove the imported fonts (#5592) */
+    PLAYER_UI_SETTINGS_KEEP_FONTS,         /* that question's Cancel */
+    PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS, /* its Remove fonts */
     PLAYER_UI_SETTINGS_CHECK_UPDATES,      /* open Updates and ask GitHub now */
     PLAYER_UI_SETTINGS_OPEN_UPDATES,       /* open Updates as it is (the library notice) */
     PLAYER_UI_SETTINGS_TOGGLE_UPDATE_AT_START,
@@ -790,6 +841,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_FACTORY_RESET,      /* move the user data aside and start afresh */
     PLAYER_UI_SETTINGS_PSP_FONTS,          /* find a connected PSP's fonts and import them */
     PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY,
+    PLAYER_UI_SETTINGS_OPEN_PERFORMANCE,     /* Settings > Performance mode (#5339) */
+    PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE,
     PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, /* Automatic, 100, 125, 150, 200% */
     PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST,  /* Automatic, On, Off */
     PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE,      /* Standard, Large, Larger (100, 125, 150%) */
@@ -809,6 +862,7 @@ typedef enum {
                                                 on a title's page */
     PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT,  /* Settings > Problem report: lists the files */
     PLAYER_UI_SETTINGS_CREATE_REPORT,        /* write the bundle on this PC */
+    PLAYER_UI_SETTINGS_NEXT_REPORT,          /* the game whose report waited for this one */
     PLAYER_UI_SETTINGS_OPEN_REPORT_FOLDER,
     PLAYER_UI_SETTINGS_OPEN_DATA_FOLDER,     /* the folder holding the library, games and settings */
     PLAYER_UI_SETTINGS_OPEN_LOGS,            /* the folder holding the logs */
@@ -817,13 +871,21 @@ typedef enum {
     PLAYER_UI_SETTINGS_REMOVE_TEXPACK,       /* a title's Enhanced page: forget its pack */
     PLAYER_UI_SETTINGS_STEP_RENDER_SCALE,    /* a title's Enhanced page: its render scale, by choice_index
                                                 (1 on, -1 back) */
+    PLAYER_UI_SETTINGS_ADD_TEXPACK_ZIP,      /* a title's Enhanced page: pick a pack's .zip (#4081) */
+    PLAYER_UI_SETTINGS_CANCEL_TEXPACK_ZIP,   /* and stop adding it */
     PLAYER_UI_SETTINGS_EDIT_NICKNAME,        /* the nickname editor (#2197) */
     PLAYER_UI_SETTINGS_TOGGLE_DISCORD,       /* Settings > Online and developer (#2259) */
     PLAYER_UI_SETTINGS_TOGGLE_ACHIEVEMENTS,  /* RetroAchievements opt-in (#1316) */
     PLAYER_UI_SETTINGS_SIGN_IN_ACHIEVEMENTS,
-    PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS,
+    PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS, /* asks first while unlocks are not sent yet */
     PLAYER_UI_SETTINGS_TOGGLE_COVER_ART,     /* Settings > Online and developer (#2632) */
     PLAYER_UI_SETTINGS_REFRESH_COVER_ART,    /* Settings > Build tools and cache (#2632) */
+    PLAYER_UI_SETTINGS_OPEN_STEAM_ART,       /* Steam artwork's page (#2810) */
+    PLAYER_UI_SETTINGS_EDIT_STEAM_ART_KEY,   /* its API key: the editor, masked */
+    PLAYER_UI_SETTINGS_TAKE_STEAM_ART_KEY,   /* the editor's Done: the player takes the key */
+    PLAYER_UI_SETTINGS_STEAM_ART_TURN_ON,
+    PLAYER_UI_SETTINGS_STEAM_ART_TURN_OFF,
+    PLAYER_UI_SETTINGS_STEAM_ART_REMOVE_KEY,
     PLAYER_UI_SETTINGS_TOGGLE_CHEATS,        /* Settings > Online and developer (#2639) */
     PLAYER_UI_SETTINGS_OPEN_CHEAT_DB,
     PLAYER_UI_SETTINGS_FETCH_CHEAT_DB_SOURCES,
@@ -834,6 +896,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP,
     PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
     PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP,
+    PLAYER_UI_SETTINGS_TOGGLE_PAUSE_IN_BACKGROUND, /* a game pauses in another window (#5865) */
     PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC, /* the open game page's SND0.AT3 clip */
     PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY,         /* opens Settings > Online play (#1139) */
     PLAYER_UI_SETTINGS_TOGGLE_ONLINE_PLAY,       /* Off: opens the card; On: turns it off */
@@ -852,6 +915,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_PASSWORD, /* its Password: the editor, masked */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT,      /* its SIGN IN: the password is sent once */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM, /* the question's SIGN OUT */
+    PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY,        /* its STAY SIGNED IN (and Back) */
     PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY,        /* Local play (#4085): Off opens its card */
     PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE,     /* its card's HOST HERE: the next own address */
     PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN,          /* its card's JOIN ANOTHER DEVICE: the editor */
@@ -865,7 +930,7 @@ typedef enum {
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
    single row-to-group table used by the page and its native screen fixture. Its length is checked
    against PLAYER_PART_COUNT in both translation units that build it. */
-#define PLAYER_UI_ENHANCED_ROWS 23
+#define PLAYER_UI_ENHANCED_ROWS 27
 typedef enum {
     PLAYER_UI_ENHANCED_GROUP_PICTURE = 0,
     PLAYER_UI_ENHANCED_GROUP_MOTION,
@@ -890,7 +955,9 @@ const char *player_ui_enhanced_group_label(PlayerUiEnhancedGroup group);
     X(PLAYER_PART_SMART2D, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_DEPTH, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_TEXT, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
+    X(PLAYER_PART_HDR, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_SMOOTH, PLAYER_UI_ENHANCED_GROUP_MOTION) \
+    X(PLAYER_PART_LATENCY, PLAYER_UI_ENHANCED_GROUP_MOTION) \
     X(PLAYER_PART_SAS, PLAYER_UI_ENHANCED_GROUP_SOUND) \
     X(PLAYER_PART_PEAK, PLAYER_UI_ENHANCED_GROUP_SOUND) \
     X(PLAYER_PART_STICK, PLAYER_UI_ENHANCED_GROUP_CONTROLS) \
@@ -900,7 +967,9 @@ const char *player_ui_enhanced_group_label(PlayerUiEnhancedGroup group);
     X(PLAYER_PART_CULL, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
     X(PLAYER_PART_LOAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
     X(PLAYER_PART_PAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
-    X(PLAYER_PART_SHADOW, PLAYER_UI_ENHANCED_GROUP_ADVANCED)
+    X(PLAYER_PART_SHADOW, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
+    X(PLAYER_PART_FF_SPEED, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
+    X(PLAYER_PART_LINES, PLAYER_UI_ENHANCED_GROUP_ADVANCED)
 typedef struct {
     int part;                   /* PlayerEnhancedPart; rows are in visual, not enum, order */
     PlayerUiEnhancedGroup group;
@@ -964,6 +1033,7 @@ typedef struct {
     const char *scaling;            /* "Sharp" */
     const char *preset;             /* "Medium", or "Custom" (#2150) */
     bool vsync;
+    bool pause_in_background;       /* the row is not shown on Android */
     bool fullscreen;
     int volume;                     /* 0-100 */
     bool ui_sounds;
@@ -975,6 +1045,13 @@ typedef struct {
     int save_backup_keep;
     bool game_music;          /* Game page music: the open page's own clip */
     bool launcher_fullscreen;
+    /* Performance mode (#5339): whether it is on, so a row whose choice it holds says so, and
+       what its page lists: the names of the Enhanced parts it turns off, by what that saves. */
+    bool performance_mode;
+    bool resolution_native;   /* Resolution is 1x: Performance mode holds nothing there */
+    const char *performance_gpu;
+    const char *performance_gpu_memory;
+    const char *performance_cpu;
     /* Accessibility (VIEW_ACCESSIBILITY_SETTINGS): each setting's word, whether it
        is in effect, and what Automatic follows now */
     const char *interface_size;         /* "Automatic" or "125%" */
@@ -1015,8 +1092,15 @@ typedef struct {
     bool texpack_chosen;
     const char *texpack_value;      /* "HD pack · 1,204 textures", "None" */
     const char *texpack_sentence;
-    /* A title's page only: its Render scale row's value ("Library (2x)", "3x"), or NULL for no row. */
+    /* The row after it, Add a texture pack (.zip) (#4081). */
+    bool texpack_from_zip;          /* the title's pack was added from a .zip: this row shows it */
+    bool texpack_zip_busy;          /* one is being added: the row's button is Cancel */
+    const char *texpack_zip_value;  /* "1520 textures", "Copying: 42%", "None" */
+    const char *texpack_zip_sentence;
+    /* A title's page only: its Render scale row's value ("Library (2x)", "3x", "3x (held)"), or NULL for
+       no row, and why it is held, or NULL. */
     const char *render_scale_value;
+    const char *render_scale_note;
     const char *controller_line;    /* "Keyboard ready" or the pad's name */
     const char *saves_folder;
     const char *notice;             /* a settings notice (a failed save), or NULL */
@@ -1049,9 +1133,18 @@ typedef struct {
     const char *achievements_username;
     size_t achievements_password_chars;
     bool achievements_sign_in_pending;
+    size_t achievements_unsent;     /* the sign-out question: how many unlocks are not sent yet */
     /* Opt-in cover art (#2632): off by default, plus formatted cache size shown
        under Settings > Build tools and cache. */
     bool download_cover_art;
+    /* Covers can be downloaded here (#5663); without it the row shows only while stored On, so it
+       can be turned off, as Show news does. */
+    bool cover_art_available;
+    /* Steam artwork from SteamGridDB (#2810): the row shows where Add to Steam can work. */
+    bool steam_art;
+    bool steam_art_available;
+    size_t steam_art_key_chars;      /* the key's length only, never the key; 0: none */
+    const char *steam_art_key_note;  /* where the key is kept, or what went wrong with it */
     const char *shared_cache_size;
     const char *tools_size;
     const char *cover_art_cache_size;
@@ -1095,6 +1188,8 @@ typedef struct {
     bool update_distrusted;   /* this release was refused (player_update_release_refused): no release page */
     /* Problem report (VIEW_PROBLEM_REPORT): the files it would hold, then where it went */
     PlayerUiReportStep report_step;
+    const char *report_game;        /* the game this report is about; NULL for none */
+    const char *report_next_game;   /* the game whose report comes after it; NULL for none */
     const char *report_lines[PLAYER_UI_REPORT_LINES];   /* "name  (size)" */
     size_t report_line_count;
     size_t report_file_total;       /* every file the ZIP holds; report_lines has the first */
@@ -1148,6 +1243,7 @@ typedef struct {
     /* Bundled project licence documents present on disk (LICENSE, NOTICE.md, CREDITS.md),
        and the open document's lines when page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642). */
     bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    bool notices_from_about;    /* Back leaves the notices for About, not Settings */
     PlayerUiLicenseDoc license_doc_kind;
     const char *const *license_doc_lines;
     size_t license_doc_line_count;
@@ -1160,7 +1256,13 @@ typedef struct {
     /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside */
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
+    /* Reset was pressed and waits for the player's own work to end: its button waits too. */
+    bool reset_waiting;
+    /* What a cancelled build that is still ending makes the player wait for, or NULL: Reset and
+       Clear shared library cache are off while it is set (#5921). */
+    const char *build_stopping;
     int font_own_count;
+    bool font_imports_present;      /* there is an imported font to remove */
     const char *font_disc_title;    /* the selected added disc, or NULL */
     bool font_details;
     /* The display the launcher is on, in Hz; 0 when unknown (no advisory then) */
@@ -1170,6 +1272,7 @@ typedef struct {
     /* As PlayerUiLibraryModel.host: PSP fonts tells a device to copy the files to itself,
        and offers Get fonts from my PSP only on a PC (#4031). */
     NkHostKind host;
+    NkDeviceForm form;
     bool build_unavailable;
 } PlayerUiSettingsModel;
 
@@ -1199,7 +1302,9 @@ typedef enum {
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_REST,      /* step 1: leave the stick alone */
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_EXTREMES,  /* step 2: move it to its limits */
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_RESULT,    /* step 3: accept or cancel */
-    PLAYER_UI_CONTROLLER_PAGE_AIM                  /* the mouse aiming settings (#1791) */
+    PLAYER_UI_CONTROLLER_PAGE_AIM,                 /* the mouse aiming settings (#1791) */
+    PLAYER_UI_CONTROLLER_PAGE_SECOND_STICK,        /* the second stick's buttons (#1791) */
+    PLAYER_UI_CONTROLLER_PAGE_SETUP                /* a controller SDL has no layout for (#2576) */
 } PlayerUiControllerPage;
 
 /* What a controller settings control asks for (PLAYER_UI_ACTION_CONTROLLER).
@@ -1233,7 +1338,23 @@ typedef enum {
     PLAYER_UI_CONTROLLER_AIM_SMOOTHING_UP,
     PLAYER_UI_CONTROLLER_AIM_INVERT_X,       /* left and right swap */
     PLAYER_UI_CONTROLLER_AIM_INVERT_Y,       /* up and down swap */
-    PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD
+    PLAYER_UI_CONTROLLER_AIM_TARGET,         /* the mouse moves the stick, or presses buttons */
+    /* The second stick's buttons (#1791): opened with the controller buttons shown, beside Back,
+       and from the mouse aiming settings, where Done returns to. */
+    PLAYER_UI_CONTROLLER_SECOND_OPEN,
+    PLAYER_UI_CONTROLLER_SECOND_DONE,
+    PLAYER_UI_CONTROLLER_SECOND_PREVIOUS,    /* the direction .title_index's previous button */
+    PLAYER_UI_CONTROLLER_SECOND_NEXT,
+    PLAYER_UI_CONTROLLER_SECOND_DEADZONE_DOWN,
+    PLAYER_UI_CONTROLLER_SECOND_DEADZONE_UP,
+    PLAYER_UI_CONTROLLER_SECOND_PRESS_DOWN,
+    PLAYER_UI_CONTROLLER_SECOND_PRESS_UP,
+    PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD,
+    PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM,     /* the pad button that selects in the menus (#2576) */
+    /* Setting up a controller SDL has no layout for (#2576) */
+    PLAYER_UI_CONTROLLER_SETUP_START,
+    PLAYER_UI_CONTROLLER_SETUP_SKIP,         /* it has no such button */
+    PLAYER_UI_CONTROLLER_SETUP_CANCEL
 } PlayerUiControllerOp;
 
 #define PLAYER_UI_CONTROLLER_BUTTONS 14u   /* INPUT_CONTROL_DIGITAL_COUNT */
@@ -1275,6 +1396,18 @@ typedef struct {
     bool offer_scope;               /* a game is selected, so the choice is offered */
     bool offer_touch_pad;           /* the host has an on-screen pad */
     bool touch_pad_on;
+    bool confirm_east;              /* the pad's east button selects in Nakagawa's menus */
+    /* A controller SDL has no layout for (#2576): what the mapping page offers, and on the setup
+       page the step it is on. */
+    const char *setup_offer;        /* the button's label, or NULL */
+    const char *setup_step;         /* "Set up a controller, 3 of 21" */
+    const char *setup_title;        /* "Press the bottom button" */
+    const char *setup_lead;
+    const char *setup_note;         /* why the last press was not taken, or "Now let go", or NULL */
+    bool setup_note_error;
+    const char *setup_how_to_stop;  /* what skips and cancels on this step */
+    bool setup_can_skip;
+    float setup_fraction;           /* 0-1 of the steps */
     const char *status;             /* a binding's note, a load or save problem, or the pad */
     bool status_error;              /* status is something to fix */
     const char *deadzone;           /* "Dead zone 9%" */
@@ -1287,6 +1420,16 @@ typedef struct {
     const char *aim_smoothing;      /* "Smoothing 0%" */
     bool aim_invert_x;              /* left and right are swapped */
     bool aim_invert_y;              /* up and down are swapped */
+    bool aim_buttons;               /* the mouse presses the second stick's buttons instead */
+    bool aim_no_buttons;            /* and none is chosen yet: the mouse does nothing */
+    /* The second stick (#1791): the controller buttons' button that opens its page, and on the
+       page each direction's button, up, down, left and right, and its two points */
+    const char *second_stick;       /* "Second stick: Off" */
+    bool second_stick_left;         /* the second stick is the controller's left one */
+    bool second_stick_for_mouse;    /* opened from the mouse aiming settings */
+    const char *second_buttons[PLAYER_UI_CONTROLLER_STICK_KEYS]; /* "Up: Triangle" */
+    const char *second_deadzone;    /* "Dead zone 30%" */
+    const char *second_press;       /* "Presses at 50%" */
     /* The live input, and on a calibration page its numbers */
     const char *live[PLAYER_UI_CONTROLLER_LIVE_LINES];
     size_t live_count;
@@ -1482,10 +1625,12 @@ typedef struct {
        and Open folder (#308); file_count 0 when it waits for none. */
     PlayerUiInputGuide input_guide;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
+    NkDeviceForm form;
     bool build_unavailable;
     /* The game has a compatibility record and its rating is Won't boot. An unrecorded game
        can show that tier from its status alone, which nobody has tried (#5355). */
     bool recorded_no_start;
+    bool vulkan_missing;    /* PlayerApp.vulkan_missing: the page says no game runs here yet */
 } PlayerUiTitleModel;
 
 typedef struct {
@@ -1558,6 +1703,8 @@ enum {
     PLAYER_UI_ID_REMOVE_CONFIRM = 0x4402u,
     PLAYER_UI_ID_REMOVE_SAVES = 0x4403u,
     PLAYER_UI_ID_REMOVE_DISC_COPY = 0x4404u,
+    PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK = 0x4405u,    /* the question when the saves could not be */
+    PLAYER_UI_ID_REMOVE_NO_BACKUP_DELETE = 0x4406u,  /* backed up (#5807) */
     PLAYER_UI_ID_STOP_KEEP = 0x4411u,
     PLAYER_UI_ID_STOP_CONFIRM = 0x4412u,
     PLAYER_UI_ID_LEAVE_CANCEL = 0x4413u,
@@ -1577,9 +1724,21 @@ enum {
     PLAYER_UI_ID_SAVES_NEWER = 0x4428u,
     PLAYER_UI_ID_SAVES_BRING_IN = 0x4429u,
     PLAYER_UI_ID_SAVES_RESTORE_BASE = 0x4430u,      /* + the backup's row */
+    PLAYER_UI_ID_SAVES_ASIDE_BASE = 0x4438u,        /* + the refused save's row */
     PLAYER_UI_ID_STEAM_ADD = 0x4441u,
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
+    PLAYER_UI_ID_STEAM_FIND_ART = 0x4443u,
+    PLAYER_UI_ID_STEAM_ART_BACK = 0x4490u,          /* Find artwork (#2810): Back or Cancel */
+    PLAYER_UI_ID_STEAM_ART_TEXT = 0x4491u,
+    PLAYER_UI_ID_STEAM_ART_USE_TITLE = 0x4492u,
+    PLAYER_UI_ID_STEAM_ART_USE_DISC_ID = 0x4493u,
+    PLAYER_UI_ID_STEAM_ART_SEARCH = 0x4494u,
+    PLAYER_UI_ID_STEAM_ART_USE_PICTURE = 0x4495u,
+    PLAYER_UI_ID_STEAM_ART_REPLACE = 0x4496u,
+    PLAYER_UI_ID_STEAM_ART_KEEP = 0x4497u,
+    PLAYER_UI_ID_STEAM_ART_KIND_BASE = 0x4498u,     /* + the kind's place, 5 */
+    PLAYER_UI_ID_STEAM_ART_ROW_BASE = 0x44A0u,      /* + a game's or a picture's row */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
     PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
@@ -1589,6 +1748,7 @@ enum {
     PLAYER_UI_ID_ANDROID_STOP = 0x4484u,
     PLAYER_UI_ID_ANDROID_OPEN_FOLDER = 0x4485u,
     PLAYER_UI_ID_ANDROID_CHECK_AGAIN = 0x4486u,
+    PLAYER_UI_ID_ANDROID_MORE = 0x4487u,            /* Show more: the export's folder */
     PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
     PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
     PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
@@ -1633,7 +1793,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG = 0x4516u,
     PLAYER_UI_ID_SETTINGS_BACK = 0x4517u,
     PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS = 0x4518u,
-    PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE = 0x4519u,
+    PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE = 0x4519u,  /* the build tools' and the fonts' */
     PLAYER_UI_ID_SETTINGS_BUILD_CACHE = 0x451Au,
     PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES = 0x451Bu,
     PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES = 0x451Cu,
@@ -1685,6 +1845,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT = 0x4550u,   /* Settings: opens the Problem report page */
     PLAYER_UI_ID_REPORT_CREATE = 0x4551u,
     PLAYER_UI_ID_REPORT_FOLDER = 0x4552u,
+    PLAYER_UI_ID_REPORT_NEXT = 0x45E0u,               /* Problem report: the next game's report */
     PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER = 0x4553u, /* Settings: shows the data folder */
     PLAYER_UI_ID_SETTINGS_OPEN_LOGS = 0x4554u,        /* Settings: shows the logs folder */
     PLAYER_UI_ID_SETTINGS_BUILD_SPEED = 0x4555u,      /* Build tools and cache: Build speed */
@@ -1696,6 +1857,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE = 0x455Au,   /* a title's Enhanced page: Texture pack folder */
     PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE = 0x455Bu,   /* a title's Enhanced page: Remove texture pack */
     PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE = 0x4535u, /* a title's Enhanced page: Render scale */
+    PLAYER_UI_ID_SETTINGS_TEXPACK_ZIP = 0x4713u, /* a title's Enhanced page: Add a texture pack (.zip) */
     PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS = 0x455Cu,    /* Settings > Online: RA opt-in */
     PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT = 0x455Du,
     PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW = 0x455Fu,      /* RA's card: NOT NOW */
@@ -1705,6 +1867,13 @@ enum {
     PLAYER_UI_ID_SETTINGS_COVER_ART = 0x4563u,        /* Settings > Online: Download cover art */
     PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART = 0x4564u,/* Settings > Build cache: Refresh cover art */
     PLAYER_UI_ID_SETTINGS_CHEATS = 0x4565u,           /* Settings > Online: Cheats */
+    PLAYER_UI_ID_SETTINGS_STEAM_ART = 0x45D0u,        /* Settings > Online: Steam artwork */
+    PLAYER_UI_ID_STEAM_ART_KEY = 0x45D1u,             /* its page: API key */
+    PLAYER_UI_ID_STEAM_ART_TURN_ON = 0x45D2u,
+    PLAYER_UI_ID_STEAM_ART_NOT_NOW = 0x45D3u,         /* Not now, or Back once it is on */
+    PLAYER_UI_ID_STEAM_ART_TURN_OFF = 0x45D4u,
+    PLAYER_UI_ID_STEAM_ART_REMOVE_KEY = 0x45D5u,
+    PLAYER_UI_ID_STEAM_ART_CONSENT_TEXT = 0x45D6u,    /* its scrolling text */
     PLAYER_UI_ID_SETTINGS_CONSOLE_ID = 0x4566u,       /* Online play: New console ID */
     PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT = 0x4567u, /* Online play: Port offset (advanced) */
     PLAYER_UI_ID_ONLINE_PLAY_TURN_ON = 0x4568u,       /* the Online play card's TURN ON */
@@ -1727,13 +1896,19 @@ enum {
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
     PLAYER_UI_ID_CHEAT_DB_IMPORT = 0x45B8u,
     PLAYER_UI_ID_CHEAT_DB_CONFIRM = 0x45B9u,
+    PLAYER_UI_ID_SETTINGS_HELP = 0x45C8u,             /* the row's sentence above the prompts; not focusable */
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x45BAu,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
+    PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND = 0x45C9u,
     PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS = 0x45BCu,
     PLAYER_UI_ID_SETTINGS_FONT_DETAILS = 0x45BDu,
     PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
     PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
     PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
+    PLAYER_UI_ID_ACHIEVEMENTS_STAY = 0x45C5u,         /* RA's sign-out question: STAY SIGNED IN */
+    PLAYER_UI_ID_ACHIEVEMENTS_SIGN_OUT = 0x45C6u,     /* its SIGN OUT */
+    PLAYER_UI_ID_SETTINGS_PERFORMANCE = 0x45E2u,      /* Settings: opens Performance mode */
+    PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE = 0x45E3u, /* that page's switch */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
@@ -1758,7 +1933,20 @@ enum {
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_Y = 0x4635u,
     PLAYER_UI_ID_CONTROLLER_AIM_DONE = 0x4636u,
     PLAYER_UI_ID_CONTROLLER_TOUCH_PAD = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x34u),
+    PLAYER_UI_ID_CONTROLLER_CONFIRM = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Au),
+    PLAYER_UI_ID_CONTROLLER_SETUP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Bu),
+    PLAYER_UI_ID_CONTROLLER_SETUP_SKIP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Cu),
+    PLAYER_UI_ID_CONTROLLER_SETUP_CANCEL = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Du),
     PLAYER_UI_ID_CONTROLLER_GLYPH_BASE = 0x4640u,    /* + the control, 0-18; not focusable */
+    PLAYER_UI_ID_CONTROLLER_SECOND_OPEN = 0x4660u,   /* the controller buttons' SECOND STICK (#1791) */
+    PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS = 0x4661u, /* + a direction * 2, + 0 previous, 1 next */
+    PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_DOWN = 0x4669u,
+    PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_UP = 0x466Au,
+    PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_DOWN = 0x466Bu,
+    PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_UP = 0x466Cu,
+    PLAYER_UI_ID_CONTROLLER_SECOND_DONE = 0x466Du,
+    PLAYER_UI_ID_CONTROLLER_AIM_TARGET = 0x466Eu,    /* the aiming page's last row: what the mouse does */
+    PLAYER_UI_ID_CONTROLLER_AIM_BUTTONS = 0x466Fu,   /* and, for buttons, which */
     PLAYER_UI_ID_DEVELOPER_LOG_COPY = 0x4701u,
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,
     PLAYER_UI_ID_DEVELOPER_LOG_CLOSE = 0x4703u,
@@ -1770,9 +1958,20 @@ enum {
 };
 
 /* The shared id families (nk_ui.h's id scheme): each holds every id made from it. */
+#define PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE_SPAN 0x40u  /* UI_KEYBOARD_KEY_COUNT */
+#define PLAYER_UI_ID_SAVES_RESTORE_BASE_SPAN 0x08u     /* a page of backups */
+#define PLAYER_UI_ID_SAVES_ASIDE_BASE_SPAN 0x04u       /* PLAYER_UI_SAVES_UNIT_CAP */
+#define PLAYER_UI_ID_STEAM_ACCOUNT_BASE_SPAN 0x10u     /* NK_STEAM_ACCOUNT_CAP */
+#define PLAYER_UI_ID_STEAM_ART_KIND_BASE_SPAN 0x08u    /* PLAYER_UI_STEAM_ART_KINDS */
+#define PLAYER_UI_ID_STEAM_ART_ROW_BASE_SPAN 0x10u     /* NK_STEAM_ART_PICTURES_MAX */
+#define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x10u        /* a page of cheats */
+#define PLAYER_UI_ID_QUEUE_UP_BASE_SPAN 0x10u          /* a page of the build queue */
+#define PLAYER_UI_ID_QUEUE_DOWN_BASE_SPAN 0x10u
+#define PLAYER_UI_ID_QUEUE_REMOVE_BASE_SPAN 0x10u
 #define PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE_SPAN 3u /* visible news items */
 #define PLAYER_UI_ID_CONTROLLER_BUTTON_BASE_SPAN 0x20u  /* PLAYER_UI_CONTROLLER_CONTROLS */
 #define PLAYER_UI_ID_CONTROLLER_GLYPH_BASE_SPAN 0x20u
+#define PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS_SPAN 0x08u  /* two arrows for each direction */
 #define PLAYER_UI_ID_LIBRARY_ITEM_BASE_SPAN 0x1000u    /* NK_MAX_GAMES */
 #define PLAYER_UI_ID_DISC_VERIFY_BASE_SPAN 0x100u      /* progress, cancel, results */
 #define PLAYER_UI_ID_NICKNAME_KEY_BASE_SPAN 0x40u     /* UI_KEYBOARD_KEY_COUNT */
@@ -1797,6 +1996,8 @@ enum {
    range, the rest in the second (player_ui_nk.c checks that both hold every row). */
 #define PLAYER_UI_ENHANCED_FIRST_IDS 13u
 #define PLAYER_UI_ENHANCED_MORE_IDS 32u
+#define PLAYER_UI_ID_SETTINGS_ENHANCED_PART_SPAN PLAYER_UI_ENHANCED_FIRST_IDS
+#define PLAYER_UI_ID_SETTINGS_ENHANCED_PART_MORE_SPAN PLAYER_UI_ENHANCED_MORE_IDS
 #define PLAYER_UI_ID_ENHANCED_PART(part)                                                     \
     ((NkUiId)((uint32_t)(part) < PLAYER_UI_ENHANCED_FIRST_IDS                                  \
                   ? PLAYER_UI_ID_SETTINGS_ENHANCED_PART + (uint32_t)(part)                     \
@@ -1812,13 +2013,19 @@ NkUiRouter *nk_ui_router_create(void);
 void nk_ui_router_destroy(NkUiRouter *router);
 bool nk_ui_router_replace(NkUiRouter *router, PlayerUiRoute route);
 bool nk_ui_router_push(NkUiRouter *router, PlayerUiRoute route);
+/* As push, for a page that the launcher opens by itself: neither opening it nor going back from
+   it is the player's move (nk_ui_router_generation). */
+bool nk_ui_router_push_by_launcher(NkUiRouter *router, PlayerUiRoute route);
 bool nk_ui_router_pop(NkUiRouter *router);
 bool nk_ui_router_handle_event(NkUiRouter *router, const NkUiEvent *event);
 PlayerUiRoute nk_ui_router_current(const NkUiRouter *router);
 size_t nk_ui_router_depth(const NkUiRouter *router);
-/* Moves whenever the current route changes (replace to another route, push, pop): a reply to a
-   file picker is used only if it has not moved since the picker was asked for. */
+/* Moves when the player goes to another page (replace to another route, push, pop): a reply to a
+   file picker is used only if it has not moved since the picker was asked for (#5909). A question
+   (nk_ui_route_is_question) and a page the launcher opened do not move it, in or out. */
 unsigned nk_ui_router_generation(const NkUiRouter *router);
+/* A question that lies over the page it is asked on, such as "Rebuild your games?". */
+bool nk_ui_route_is_question(PlayerUiRoute route);
 void nk_ui_router_set_focus(NkUiRouter *router, NkUiId id);
 NkUiId nk_ui_router_take_focus_restore(NkUiRouter *router);
 
@@ -1859,6 +2066,8 @@ bool player_ui_library_right_edge(const NkUi *ui, float *right);
 void player_ui_library_status(PlayerUiTitle *title, const NkUiTheme *theme, bool package_ready,
                               bool unrecorded, bool seen_boot);
 
+/* The library's find box, for a tap on it. */
+NkUiId player_ui_library_find_box(void);
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
 PlayerUiAction player_ui_screen_title(NkUi *ui,
@@ -1888,6 +2097,7 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
 /* What a confirmed removal also deletes, in PLAYER_UI_ACTION_REMOVE_CONFIRM's .primary. */
 #define PLAYER_UI_REMOVE_ALSO_SAVES 1u
 #define PLAYER_UI_REMOVE_ALSO_DISC_COPY 2u
+#define PLAYER_UI_REMOVE_WITHOUT_BACKUP 4u   /* only from the question about it (#5807) */
 typedef struct {
     const char *label;          /* "Built package" */
     uint64_t bytes;
@@ -1906,12 +2116,23 @@ typedef struct {
     bool has_disc_copy;
     uint64_t disc_copy_bytes;
     bool delete_disc_copy;      /* that box; off until the user ticks it */
+    /* A worker still adds up the sizes: "Measuring" stands in for each (#5531). */
+    bool measuring;
+    bool sizes_unknown; /* the worker could not start */
+    /* The removal runs: the card says so, with what it does now, and nothing on it works. */
+    bool removing;
+    const char *progress;
     /* Another image in the library has this disc ID and uses its folders and
        saves: only the record goes, and the dialog says so. */
     bool files_shared;
     const char *imported_discs[2];
     /* Which image leaves when another has its disc ID (#4415), else NULL. */
     const char *image_label;
+    /* What Remove waits for, or NULL: the button is off while it is set. */
+    const char *wait;
+    /* Why the saves could not be backed up: the screen is then the question whether to delete
+       them anyway (#5807). NULL: the dialog itself. */
+    const char *no_backup;
     float logical_width;
     float logical_height;
 } PlayerUiRemoveModel;
@@ -1976,7 +2197,9 @@ typedef enum {
     PLAYER_UI_SAVES_ASK_RESTORE,    /* Restore the backup in row ask_row? */
     PLAYER_UI_SAVES_ASK_REPLACE,    /* Replace the save named ask_name? */
     PLAYER_UI_SAVES_ASK_BRING_IN,   /* Bring in the older player's save? */
-    PLAYER_UI_SAVES_ASK_OTHER_NAME  /* Add the save ask_name, whose name is not this game's? */
+    PLAYER_UI_SAVES_ASK_OTHER_NAME, /* Add the save ask_name, whose name is not this game's? */
+    PLAYER_UI_SAVES_ASK_ASIDE,      /* Set the refused save ask_name aside? (#4850) */
+    PLAYER_UI_SAVES_COPYING     /* no question: a worker copies saves now, with Cancel */
 } PlayerUiSavesAsk;
 
 /* On a READY shared stick the card lists the game's saves there, a few at a time. */
@@ -1987,7 +2210,9 @@ typedef struct {
     size_t title_index;
     NkHostKind host;
     bool has_saves;             /* false: Back up saves is off */
+    bool saves_unsure;          /* without saves: some there may be this game's all the same */
     uint64_t saves_bytes;
+    bool saves_part_unread;     /* some saves could not be read: no size and no "no saves" */
     const PlayerUiSavesRow *rows;   /* this page of backups, newest first */
     size_t row_count;           /* up to PLAYER_UI_SAVES_ROW_CAP */
     size_t first_row;           /* the page's first backup, from 0 (the newest) */
@@ -1996,24 +2221,38 @@ typedef struct {
                                    0 lists all of total */
     PlayerUiSavesAsk ask;
     size_t ask_row;             /* the row Restore asks about, on this page */
-    const char *ask_name;       /* the save Add a save would replace */
+    const char *ask_name;       /* the save Add a save would replace, or Set aside would move */
     const char *bring_in_name;  /* the next legacy save offered, or NULL */
     const char *bring_in_question; /* the question with the save's date (#4585), or NULL */
     const char *bring_in_note;  /* where the offered save will go */
     const char *bring_in_problem; /* why an older save could not be inspected */
+    bool reading;               /* the list is not read yet: nothing is said of the saves */
+    const char *copy_name;      /* COPYING: the save or the backup's date, or empty */
+    int copy_percent;           /* COPYING: how much of the copy is done, or -1 before it begins */
+    bool copy_stopping;         /* COPYING: Cancel was chosen */
+    double now_s;               /* drives the copy's bar (0 holds it still) */
     const char *const *units;   /* on a READY shared stick, the game's saves there, one line
                                    each ("PSP/SAVEDATA/ULUS10001DATA00 · 120 KB"), or NULL */
     size_t unit_count;          /* lines in units, up to PLAYER_UI_SAVES_UNIT_CAP */
     size_t units_more;          /* the game's saves there not listed */
-    const char *units_note;     /* how many saves there belong to no game, or NULL */
-    const char *const *kept;    /* the game's kept copies from the first move, relative to the
+    const char *units_note;     /* how many saves there belong to no known game, and what was
+                                   left out, or NULL */
+    const char *const *refused; /* the saves the last run could not use (#4850), by folder name,
+                                   each with Set this save aside, or NULL */
+    size_t refused_count;       /* names in refused, up to PLAYER_UI_SAVES_UNIT_CAP */
+    size_t refused_more;        /* the refused saves not listed */
+    const char *const *kept;    /* the game's kept copies, relative to the
                                    saves folder ("Kept copies/ULUS10001/PSP/SAVEDATA/X"), or NULL */
     size_t kept_count;          /* lines in kept, up to PLAYER_UI_SAVES_UNIT_CAP */
     size_t kept_more;           /* the game's kept copies not listed */
+    const char *stick_usage;    /* how much of the shared stick is used (#5716), or NULL */
+    const char *stick_low;      /* that little room is left, with the largest folders, or NULL */
     const char *units_problem;  /* why the game's saves there could not be told, or NULL */
     const char *status;         /* what the last action did, or NULL */
     PlayerUiNoteKind status_kind;
     const char *blocked;        /* why the saves can't change now, or NULL */
+    bool unusable;              /* the saves can't be used at all, and units_problem says why:
+                                   every button that reads or changes them is off */
     float logical_width;
     float logical_height;
 } PlayerUiSavesModel;
@@ -2034,6 +2273,7 @@ typedef struct {
     size_t chosen;              /* the account Add to Steam writes to */
     const char *command;        /* what the shortcut starts: "nakagawa_player.exe --launch-title=..." */
     bool portable;              /* the shortcut breaks if this folder moves */
+    bool achievements;          /* the game can have achievements here, with Play (#5660) */
     const char *blocked;        /* why nothing can be added, or NULL */
     const char *status;         /* what the last Add to Steam did, or NULL */
     PlayerUiNoteKind status_kind;
@@ -2043,10 +2283,29 @@ typedef struct {
 
 PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model);
 
+/* Find artwork (#2810), Add to Steam's page for one picture from SteamGridDB: the text Search
+   sends and the kind of picture; the games found; that game's pictures, by size and author (none
+   is loaded until it is picked); the picked one, with Use this picture. When Steam already has a
+   picture there, ask_replace shows the question instead, with Keep it focused first. */
+typedef struct {
+    const char *title;          /* the game */
+    size_t title_index;
+    const NkSteamArtPage *page;
+    bool ask_replace;
+    const char *note;           /* what the last step came to, or NULL */
+    PlayerUiNoteKind note_kind;
+    float logical_width;
+    float logical_height;
+} PlayerUiSteamArtModel;
+
+PlayerUiAction player_ui_screen_steam_art(NkUi *ui, const PlayerUiSteamArtModel *model);
+/* The control a stage opens on. */
+NkUiId player_ui_steam_art_focus(const NkSteamArtPage *page, bool ask_replace);
+
 /* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the
    Nakagawa APK chosen (Choose APK), Build and Back; while it builds, what it is doing and
-   Stop build; once built, the export's folder, how to get it onto the phone and Open
-   folder; a failure in words, with the build's log. Without the NDK the dialog is one
+   Stop build; once built, Open folder, the three steps onto the phone and, behind Show
+   more, the export's folder; a failure in words, with the build's log. Without the NDK the dialog is one
    screen saying how to install it, with Check again and Back. */
 typedef enum {
     PLAYER_UI_ANDROID_CHOOSE = 0,   /* nothing built yet: choose the APK, then Build */
@@ -2065,6 +2324,7 @@ typedef struct {
     unsigned parts_done;        /* BUILDING: compile parts, when parts_total is not 0 */
     unsigned parts_total;
     const char *folder;         /* READY: the export's folder */
+    bool more;                  /* READY: the folder shows (Show more) */
     const char *problem;        /* FAILED: what the build said */
     const char *log_path;       /* FAILED: the build's log, or NULL */
     const char *blocked;        /* why Build can't start now, or NULL */
@@ -2150,6 +2410,8 @@ typedef struct {
     bool tools_cancelled;       /* the first game's build tools request was cancelled */
     bool held;                  /* the person paused it: Resume goes on */
     bool building;              /* a game builds now (it finishes while paused) */
+    NkHostKind host;            /* as PlayerUiLibraryModel.host */
+    NkDeviceForm form;
     float logical_width;
     float logical_height;
 } PlayerUiQueueModel;
@@ -2187,6 +2449,8 @@ bool player_ui_port_accepts(uint32_t codepoint, void *user);
 #define PLAYER_UI_RA_PASSWORD_MAX 255u
 bool player_ui_ra_username_accepts(uint32_t codepoint, void *user);
 bool player_ui_ra_password_accepts(uint32_t codepoint, void *user);
+/* The SteamGridDB key's filter: visible ASCII, what one header can carry (#2810). */
+bool player_ui_steam_key_accepts(uint32_t codepoint, void *user);
 typedef struct {
     char username[PLAYER_UI_RA_USERNAME_MAX + 1u];
     char password[PLAYER_UI_RA_PASSWORD_MAX + 1u];
@@ -2219,6 +2483,7 @@ typedef struct {
     int interface_size_pct;    /* NkUiViewport.ui_scale_pct: 0 follows the display */
     int text_size_pct;         /* NkUiViewport.text_size_pct: 100, 125 or 150 (0 is 100) */
     bool touch;                /* NkUiPrefs.touch: the last press was a touch */
+    bool confirm_east;         /* NkUiPrefs.confirm_east: a pad's east button confirms */
 } PlayerUiDisplay;
 
 /* Gives the design system the launcher's display settings and the prompt
@@ -2230,8 +2495,9 @@ typedef struct {
 void player_ui_apply_display(NkUi *ui, NkUiViewport *viewport, const PlayerUiDisplay *display,
                              NkUiPromptStyle prompt_style);
 
-/* The launcher runs on a PC: its copy says "this PC" and its window takes dropped disc
-   images. Android is a phone, tablet, headset or handheld, whose window takes none. */
+/* The launcher runs on a PC's system: its window takes dropped disc images and it can look
+   for a PSP connected by USB. Android does neither. Its words go by the device's form too
+   (nk_device_is_pc). */
 bool player_ui_host_is_pc(NkHostKind host);
 
 /* Where the launcher draws its UI, in output pixels (x0, y0 inclusive; x1, y1 exclusive):
@@ -2272,10 +2538,16 @@ PlayerUiNk *player_ui_nk_create(struct SDL_Renderer *renderer,
    support player_ui_nk_create needs, so it can never succeed here. */
 bool player_ui_nk_built_with_launcher(void);
 void player_ui_nk_destroy(PlayerUiNk *player);
-/* Clear decoded cached box art thumbnails when Refresh cover art empties the cache. */
+/* Clear decoded box art thumbnails after a refresh replaced one of the cached covers. */
 void player_ui_nk_invalidate_cover_art(PlayerUiNk *player);
 /* True while the disc-art worker may still hold a cached cover file open. */
+/* Whether a worker of the launcher's screens (a game's pictures, its music clip, the package
+   inbox) reads files now, which can be in the user data. */
+bool player_ui_nk_reading_files(const PlayerUiNk *player);
 bool player_ui_nk_cover_art_reading(const PlayerUiNk *player);
+/* Copies out the SteamGridDB key the editor's Done left, and wipes it here, so the UI holds it
+   for one frame at most (#2810). False, with "" copied, when there is none. */
+bool player_ui_nk_take_steam_art_key(PlayerUiNk *player, char *key, size_t cap);
 bool player_ui_nk_view_active(const PlayerUiNk *player, const PlayerApp *app);
 /* How long the host's loop may wait for input, at most idle_ms, before it
    draws the next frame (nk_ui_wait_s): one 60 Hz frame while something on
@@ -2291,15 +2563,22 @@ void player_ui_nk_hold_clock(PlayerUiNk *player, double now_s);
 /* True when the launcher draws this view. Every PlayerView is drawn by it: the
    shipped player has no other launcher. */
 bool player_ui_nk_draws_view(int view);
-/* True while the library's find box is open on the library: what the keyboard
-   types goes into it, so the host's letter shortcuts and Backspace-as-Back wait. */
+/* True while the library's find box is open and on the screen: what the keyboard types
+   goes into it, so the host's letter shortcuts and Backspace-as-Back wait. Under Settings
+   or a card it keeps its text and takes nothing. */
 bool player_ui_nk_find_open(const PlayerUiNk *player);
-/* A pick belongs to the Saves card that opened it, through both Add questions. */
+/* A pick belongs to the Saves card that opened it, through both Add questions and the copy. */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
+/* The launcher's own card (an error, the build tools question) lies over that Saves card: the
+   pick waits until it is closed (#5909). */
+bool player_ui_nk_save_pick_waits(const PlayerUiNk *player, const PlayerApp *app);
 void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
 /* Where the player is in its screens, for a file picker's request to remember (0 with no
-   launcher): it moves on every change of route. See player_app_pick_begin. */
+   launcher): it moves when the player goes to another page. See player_app_pick_begin. */
 unsigned player_ui_nk_nav_serial(const PlayerUiNk *player);
+/* A question is open over the page, opens on the next frame, or has an answer that is not noted
+   yet: a picked or waiting disc comes after its answer. */
+bool player_ui_nk_question_open(const PlayerUiNk *player, const PlayerApp *app);
 /* RetroAchievements' SIGN IN (#1316): hands the sign-in form's username and password to the one
    sign-in request (player_ui_sign_in_take: the form's password is wiped whatever the result). */
 bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t username_cap,
@@ -2369,9 +2648,14 @@ bool player_ui_nk_test_library_notice_fit(const PlayerUiNk *player, float *right
 /* Test only: the next UI's last frame was laid out (nk_ui_laid_out), so the
    next frame takes a move at once; false without a next UI. */
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player);
+/* Whether a disc's icon, picture or cover is still to be read. */
+bool player_ui_nk_test_art_busy(const PlayerUiNk *player);
 /* Test only: how many SDL render device resets the next UI's backend has taken
    (NkUiSdlrStats.device_resets), -1 without a backend. */
 int player_ui_nk_test_device_resets(const PlayerUiNk *player);
+/* Test only: the prompt glyph set the launcher draws now (an NkUiPromptStyle), -1 without a
+   next UI. */
+int player_ui_nk_test_prompt_style(const PlayerUiNk *player);
 /* Test only: the game whose picture is behind the library (the art rest), -1 for
    none; *shown tells it fading in or whole from fading out. */
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown);
@@ -2387,13 +2671,22 @@ void player_ui_nk_test_fail_presents(unsigned count);
 #endif
 bool player_ui_nk_handle_event(PlayerUiNk *player,
                                const union SDL_Event *event);
+/* While `hold` is true the sticks move nothing in the launcher (nk_ui_input_hold_sticks): the
+   Controls page reads them. NULL player is a no-op. */
+void player_ui_nk_hold_sticks(PlayerUiNk *player, bool hold);
 /* A pad button pressed while the Controls page is open, where a pad's buttons are tried: as
    player_ui_nk_handle_event, but it changes no section, opens no Settings and goes nowhere back. */
 bool player_ui_nk_try_pad_button(PlayerUiNk *player, const union SDL_Event *event);
+/* The button whose job a pad button event's button does (nk_ui_sdl_input_face): East goes back
+   and South confirms, whichever of the two the player chose to confirm with (#2576). */
+int player_ui_nk_pad_face(const PlayerUiNk *player, const union SDL_Event *event);
 /* A pad was opened (connected) or went away: the prompt glyphs and the top
    bar's input chip follow it. `which` is the SDL joystick id. NULL player is a
    no-op. */
 void player_ui_nk_note_gamepad(PlayerUiNk *player, uint32_t which, bool connected);
+/* Lets go of everything the launcher holds as pressed, for a host that keeps the releases from it
+   (the controller setup, #2576): the next press of the same button counts. */
+void player_ui_nk_let_go(PlayerUiNk *player);
 /* A key or pad press the player answers itself, before this UI sees it (a shortcut, or
    Esc or B leaving a page): it ends touch input as any press does, so the focus ring shows
    again (#4629). The system's Back keeps touch. NULL player is a no-op. */
@@ -2405,6 +2698,27 @@ void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused);
    whether a game is starting or running, and the window's focus (#2207). */
 void player_ui_nk_update_music(PlayerUiNk *player, PlayerApp *app);
 void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app);
+/* Once per loop: looks for saves an older Nakagawa wrote after the move on a worker, once the
+   window has shown a frame, and keeps what it found (#5919). The worker only reads. */
+void player_ui_nk_update_older_saves(PlayerUiNk *player, PlayerApp *app);
+/* Stops that worker, and the Saves page's look, and waits for them, one file block at most: called before anything that
+   writes or moves saves, starts a game, or closes. A later loop looks again from the start.
+   NULL player is a no-op. */
+void player_ui_nk_stop_older_saves(PlayerUiNk *player);
+/* Once per loop: what the Saves page reads, its list (#6100) and then a save to bring in (#6085),
+   starts when the page has no answer yet, is stopped when the page was left, and is shown when it
+   is there. */
+void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app);
+/* Once per loop: a Bring in, Back up, Restore or Add a save that ended on its worker is shown on the
+   Saves page, or in the library's notice when that page was left. */
+void player_ui_nk_update_saves_job(PlayerUiNk *player, PlayerApp *app);
+/* Closing stops it at its next block and waits for it, at most wait_ms. It leaves the whole save
+   or nothing. False when a slow drive kept it longer: it then ends with the process, and a part of
+   the copy can stay, never at a save's place. NULL player is a no-op. */
+bool player_ui_nk_close_saves_job(PlayerUiNk *player, PlayerApp *app, uint32_t wait_ms);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+bool player_ui_nk_saves_job_runs(const PlayerUiNk *player);
+#endif
 /* True when neither the launcher music, an open game page's clip nor the UI sounds
    hold an audio stream and no worker is decoding a track or clip: a game may start.
    True for a NULL player. */
@@ -2424,6 +2738,9 @@ void player_ui_nk_request_present(PlayerUiNk *player);
 /* Whether the player can see the window the next frames are drawn in (not minimised, hidden
    or covered), for what counts as seen (player_ui_title_offer_seen). Seen until set. */
 void player_ui_nk_set_window_seen(PlayerUiNk *player, bool seen);
+/* A confirmed Remove from library is over, done or refused (#5531): its card and the title page
+   close, and the library focuses the tile at the game's place. */
+void player_ui_nk_removal_ended(PlayerUiNk *player);
 /* Whether the last frame player_ui_nk_render finished was presented; false when it showed
    the same as the frame already in the window and was not drawn again. */
 bool player_ui_nk_last_presented(const PlayerUiNk *player);

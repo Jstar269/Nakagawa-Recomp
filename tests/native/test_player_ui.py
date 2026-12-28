@@ -11,6 +11,7 @@ import os
 import platform
 import hashlib
 import hmac
+import io
 import itertools
 import json
 import math
@@ -26,6 +27,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from typing import Callable, Iterator, Sequence
 from urllib.parse import parse_qs, quote, urlsplit
 import zipfile
@@ -193,10 +195,52 @@ def select_shard(tests: unittest.TestSuite, spec: str) -> unittest.TestSuite:
     return unittest.TestSuite(selected)
 
 
+class ShardTestResult(unittest.TextTestResult):
+    """Each test's result in one piece once the test is over, on a line of its own with the shard and
+    the test's name, and the failures at the end in one piece too. unittest writes the name first and
+    "ok" or "FAIL" after the test, so with several shards in one log another shard's result could
+    stand behind a test's name."""
+
+    shard = ""
+    kept: io.StringIO | None = None
+
+    def getDescription(self, test: unittest.TestCase) -> str:
+        return super().getDescription(test) if self.kept is None else " ".join(str(test.id()).split())
+
+    def startTest(self, test: unittest.TestCase) -> None:
+        if self.showAll:
+            self.shared, self.kept = self.stream, io.StringIO()
+            self.stream = type(self.stream)(self.kept)
+        super().startTest(test)
+
+    def stopTest(self, test: unittest.TestCase) -> None:
+        super().stopTest(test)
+        if self.kept is None:
+            return
+        first, *parts = self.kept.getvalue().splitlines() or [""]
+        self.stream, self.kept = self.shared, None
+        if first.endswith("... "):   # only its subtests have a result, each on a line of its own
+            first += "FAIL" if any(part.endswith(("FAIL", "ERROR")) for part in parts) else "ok"
+        self.stream.write("".join(f"[{self.shard}] {line.strip()}\n" for line in [first, *parts] if line.strip()))
+        self.stream.flush()
+
+    def printErrors(self) -> None:
+        shared, kept = self.stream, io.StringIO()
+        self.stream = type(shared)(kept)
+        super().printErrors()
+        self.stream = shared
+        self.stream.write(kept.getvalue())
+        self.stream.flush()
+
+
 def load_tests(loader: unittest.TestLoader, standard_tests: unittest.TestSuite,
                pattern: str | None) -> unittest.TestSuite:
     spec = os.environ.get(PLAYER_UI_SHARD_ENV, "").strip()
-    return select_shard(standard_tests, spec) if spec else standard_tests
+    if not spec:
+        return standard_tests
+    ShardTestResult.shard = spec
+    unittest.TextTestRunner.resultclass = ShardTestResult
+    return select_shard(standard_tests, spec)
 
 
 # The player accepts a package only for the CpuState ABI it was compiled with, so a
@@ -364,11 +408,13 @@ def write_large_library(scratch: Path, data: Path, count: int,
                         first_title_name: str | None = None,
                         first_disc_id: str | None = None,
                         missing_sources: tuple[int, ...] = (),
-                        first_fields: dict[str, object] | None = None) -> None:
+                        first_fields: dict[str, object] | None = None,
+                        verified_sha1s: tuple[str, ...] = ()) -> None:
     """A saved library of `count` experimental titles, each on its own synthetic
     disc with its own one-pixel ICON0.PNG, in the player's data folder `data`.
     The first title can have a specific name and disc ID for compatibility checks, and other
-    saved fields (`first_fields`), such as the status a launch leaves."""
+    saved fields (`first_fields`), such as the status a launch leaves. `verified_sha1s` are the
+    SHA-1s the first titles were verified with against the disc list."""
     discs = scratch / "large-library"
     discs.mkdir()
     games = []
@@ -387,10 +433,12 @@ def write_large_library(scratch: Path, data: Path, count: int,
             "iso_path": str(iso), "title_id": f"experimental-{disc_id.lower()}",
             "is_experimental": True, "selected_executable": "EBOOT.BIN",
             **((first_fields or {}) if index == 0 else {}),
+            **({"content_sha1": verified_sha1s[index], "content_crc32": f"{index:08x}",
+                "disc_verification": "VERIFIED_RETAIL"} if index < len(verified_sha1s) else {}),
         })
     if first_fields:
         games[0].update(first_fields)
-    data.mkdir(parents=True)
+    data.mkdir(parents=True, exist_ok=True)
     (data / "library.json").write_text(
         json.dumps({"schema_version": 1, "games": games}), encoding="utf-8")
 
@@ -479,7 +527,7 @@ def current_build_identity() -> dict[str, str]:
     (NkPackageBuildIdentity in src/core/nk_title_manifest.h)."""
     return {
         "runtime_source_digest": package_cache.source_tree_digest(ROOT),
-        "analyzer_sha256": package_cache.analyzer_sources_sha256(ROOT / "tools"),
+        "analyzer_sha256": package_cache.analyzer_sources_sha256(ROOT),
         "codegen_sha256": package_cache.sha256_file(ROOT / "tools" / "codegen.py"),
         "planner_sha256": package_cache.sha256_file(ROOT / "tools" / "title_codegen_plan.py"),
     }
@@ -493,6 +541,7 @@ def synthetic_ready_package(
     disc_id: str = "TEST00006",
     title_id: str = "display-smoke-v1",
     built_by: str | None = None,
+    supports_output_relay: bool = False,
     ace: bool = False,
 ) -> None:
     """Write a source-owned package accepted by the real native validator.
@@ -507,6 +556,8 @@ def synthetic_ready_package(
     executable_name = f"{title_id}.exe"
     image_name = f"{title_id}_image.bin"
     executable_bytes = b"synthetic ready package executable\n"
+    if supports_output_relay:
+        executable_bytes += b"nakagawa-output-relay-1\n"
     input_executable_hash = hashlib.sha256(source_executable).hexdigest()
     executable_hash = hashlib.sha256(executable_bytes).hexdigest()
     zero_hash = "0" * 64
@@ -821,7 +872,11 @@ def compute_effective_timeout(
     """Compute adaptive subprocess timeout based on scripted UI test events.
 
     Scripted wait events parse as:
-      - WAIT_MS=<duration_ms>: waits for explicit millisecond duration.
+      - WAIT_MS=<duration_ms>: waits at least that long, and until a build check, a player
+        count or a folder's size that is on its way has come. Use it before a key or a look at
+        the page that needs their result.
+      - WAIT_ONLY_MS=<duration_ms>: waits that long and no longer. Use it for a step that must
+        come while such work runs, or before something that time ends (a hold, an animation).
       - WAIT_VIEW=<view_mask>,<timeout_ms>: waits up to timeout_ms for view match.
       - WAIT_PACKAGE_STATUS=<status>,<timeout_ms>: waits for package validation.
       - WAIT_UPDATE=<phase>,<timeout_ms>: waits until the update phase is <phase>, by its
@@ -848,7 +903,7 @@ def compute_effective_timeout(
         return explicit_timeout
     effective = DEFAULT_BASE_TIMEOUT_SECONDS
     for ev in event_script:
-        if ev.startswith("WAIT_MS="):
+        if ev.startswith(("WAIT_MS=", "WAIT_ONLY_MS=")):
             try:
                 effective += int(ev.split("=", 1)[1]) / 1000.0
             except ValueError:
@@ -876,6 +931,31 @@ def compute_effective_timeout(
 SCRIPT_STEP_RE = re.compile(r"^\[PLAYER_UI_TEST\] frame=\S+ .*\bscript_step=(\d+)")
 
 
+def run_story(args: Sequence[str], stdout: str, stderr: str) -> str:
+    """A run in a few lines, for a failure's message: when each step of the script came, each change
+    of page and focus with its frame and time, how the waits ended, and the last errors."""
+    script = next((arg.split("=", 1)[1].split(";") for arg in args if arg.startswith("--ui-test-events=")), [])
+    told: list[str] = []
+    seen, taken, last = ("", "", ""), 0, ""
+    for line in stdout.splitlines():
+        if not line.startswith("[PLAYER_UI_TEST] frame="):
+            if re.search(r"\] (wait_\w+|assert_\w+|screenshot).*result=(?!PASS)|\] screenshot=(?!PASS)", line):
+                told.append("  " + line)
+            continue
+        fields = dict(re.findall(r"([a-z_]+)=(\S+)", line))
+        step = int(fields.get("script_step", "0"))
+        shown = (fields.get("view", "?"), fields.get("next_route", "?"), fields.get("next_focus", "?"))
+        last = f"  frame {fields.get('frame')} at {fields.get('ticks_ms')} ms"
+        if step != taken or shown != seen:
+            names = ", ".join(script[taken:step]) or "no step"
+            told.append(f"{last}: {names}; view {shown[0]}, page {shown[1]}, focus {shown[2]}")
+            seen, taken = shown, step
+    left = "all steps taken" if taken >= len(script) else f"next step {script[taken]}"
+    told.append(f"{last or '  no frame was drawn'}, the last one: {taken} of {len(script)} steps, {left}")
+    errors = [f"  stderr: {line}" for line in stderr.splitlines()[-5:]]
+    return "\n".join(["", "What the run did:", *told[-60:], *errors])
+
+
 class PlayerScriptStalled(subprocess.TimeoutExpired):
     """The player took no new step of its script for `timeout` seconds: a hang, which a
     slow runner is not."""
@@ -889,7 +969,7 @@ class PlayerScriptStalled(subprocess.TimeoutExpired):
         where = ("before its first frame" if self.step is None
                  else f"after script step {self.step}")
         return (f"the player made no progress for {self.timeout:.1f} s {where}: "
-                f"{self.cmd!r}")
+                f"{self.cmd!r}" + run_story(self.cmd, str(self.output or ""), str(self.stderr or "")))
 
 
 class PlayerOutputHeldOpen(PlayerScriptStalled):
@@ -1021,6 +1101,46 @@ def run_scripted_player(
     raise PlayerScriptStalled(command, stall_timeout, stdout, stderr, step)
 
 
+class ShardTestResultTests(unittest.TestCase):
+    def test_each_result_is_one_line_written_in_one_piece(self) -> None:
+        """Four shards wrote into one log, and another test's FAIL stood behind the name of a
+        test that had passed. So each write is whole lines, and each result has its test's name."""
+        class Sample(unittest.TestCase):
+            def test_a(self) -> None:
+                """A first line that unittest would print under the name."""
+
+            def test_b(self) -> None:
+                self.fail("no")
+
+            def test_c(self) -> None:
+                for part in range(2):
+                    with self.subTest(part=part):
+                        self.assertEqual(part, 0)
+
+            def test_d(self) -> None:
+                with self.subTest(part=0):
+                    self.skipTest("later")
+
+            def test_e(self) -> None:
+                self.skipTest("not here")
+
+        class Log(io.StringIO):
+            def write(self, text: str) -> int:
+                writes.append(text)
+                return len(text)
+
+        writes: list[str] = []
+        result = type("Result", (ShardTestResult,), {"shard": "1/4"})
+        unittest.TextTestRunner(Log(), verbosity=2, resultclass=result).run(
+            unittest.defaultTestLoader.loadTestsFromTestCase(Sample))
+        name = f"[1/4] {Sample.__module__}.{Sample.__qualname__}.test_"
+        self.assertEqual(writes[:5], [
+            f"{name}a ... ok\n", f"{name}b ... FAIL\n", f"{name}c ... FAIL\n{name}c (part=1) ... FAIL\n",
+            f"{name}d ... ok\n{name}d (part=0) ... skipped 'later'\n", f"{name}e ... skipped 'not here'\n"])
+        details = [text for text in writes if "AssertionError" in text]
+        self.assertEqual([text.count("FAIL: test_") for text in details], [2], "the failures are one piece")
+
+
 class PlayerRunGuardTests(unittest.TestCase):
     """run_scripted_player on a stand-in player (this Python, printing frame records), with
     no SDL: what it lets finish and what it stops, whatever the runner's pace (#3735)."""
@@ -1067,9 +1187,30 @@ class PlayerRunGuardTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 20.0)
         self.assertEqual(raised.exception.step, 1)
         self.assertIn("after script step 1", str(raised.exception))
+        self.assertIn("frame 1 at 1 ms", str(raised.exception), "the message says what the run did")
         output = raised.exception.output
         assert isinstance(output, str)
         self.assertIn("script_step=1", output, "the output so far is kept")
+
+    def test_a_failure_tells_what_the_run_did(self) -> None:
+        """A failed assertion names two values and nothing of the run before it. The story names each
+        step, its frame and its time, where the focus went, a wait that ran out, and the step the
+        run never came to."""
+        def frame(number: int, step: int, focus: int) -> str:
+            return (f"[PLAYER_UI_TEST] frame={number} ticks_ms={number * 50} view=library next_route=1 "
+                    f"next_focus={focus} script_step={step}\n")
+        story = run_story(["player", "--ui-test-events=KEY_DOWN;WAIT_MS=100;KEY_RETURN;WAIT_VIEW=error,50"],
+                          frame(0, 0, 7) + frame(1, 1, 7) + frame(2, 2, 8) + frame(3, 2, 8) + frame(4, 3, 8),
+                          "[PLAYER_UI_TEST] wait_view result=FAIL actual=library\n")
+        self.assertEqual(story.splitlines(), [
+            "", "What the run did:",
+            "  frame 0 at 0 ms: no step; view library, page 1, focus 7",
+            "  frame 1 at 50 ms: KEY_DOWN; view library, page 1, focus 7",
+            "  frame 2 at 100 ms: WAIT_MS=100; view library, page 1, focus 8",
+            "  frame 4 at 200 ms: KEY_RETURN; view library, page 1, focus 8",
+            "  frame 4 at 200 ms, the last one: 3 of 4 steps, next step WAIT_VIEW=error,50",
+            "  stderr: [PLAYER_UI_TEST] wait_view result=FAIL actual=library"])
+        self.assertIn("no frame was drawn", run_story(["player"], "", ""))
 
     def test_a_silent_player_is_stopped(self) -> None:
         """No frame at all: the limit runs from the start, on the real clock."""
@@ -1153,23 +1294,56 @@ class PlayerUiIdSourceTests(unittest.TestCase):
     """Two controls with one PLAYER_UI_ID value share a layout element, and the second
     one's screen lays out empty (the title page's Report a problem and Rebuild once did)."""
 
+    @staticmethod
+    def scripted_steps(header: str) -> list[tuple[str, int]]:
+        """The UI test script's steps with their numbers, counted as C does: a name without a
+        number is one more than the name before it."""
+        lists = re.findall(r"enum \{([^}]*\bPLAYER_UI_TEST_ACTION_[^}]*)\}", header)
+        if len(lists) != 1:
+            raise AssertionError(f"{len(lists)} lists of steps in player_ui_test.h, not one")
+        steps: list[tuple[str, int]] = []
+        for entry in re.sub(r"/\*.*?\*/", "", lists[0], flags=re.S).split(","):
+            if not entry.strip():
+                continue
+            found = re.fullmatch(r"\s*(PLAYER_UI_TEST_ACTION_\w+)(?:\s*=\s*(-?\d+))?\s*", entry)
+            if found is None:
+                raise AssertionError(f"this test cannot read the step {entry.strip()}")
+            number = int(found[2]) if found[2] else steps[-1][1] + 1 if steps else 0
+            steps.append((found[1], number))
+        return steps
+
+    def test_no_scripted_step_picks_a_number(self) -> None:
+        """Only the first step has a number and the rest count on, so two branches that each add a
+        step cannot take the same one. Failing before: every step had a number, and six branches
+        chose -20261230."""
+        header = (ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
+        first = self.scripted_steps(header)[0]
+        self.assertLess(first[1], -1000000, "the steps stay far below the player's own event codes")
+        picked = re.findall(r"^\s*(PLAYER_UI_TEST_ACTION_\w+)\s*=", header, re.M)
+        self.assertEqual(picked, [first[0]], "leave the number of a new step out: it counts on")
+
+    @staticmethod
+    def shared_step_numbers(steps: list[tuple[str, int]]) -> list[str]:
+        first: dict[int, str] = {}
+        return [f"{name} and {first[number]} are both {number}" for name, number in steps
+                if first.setdefault(number, name) != name]
+
     def test_every_scripted_step_has_a_number_of_its_own(self) -> None:
         """Two steps of the UI test script with one number run the first one's action for both.
         Failing before: "Add this game build?" and "Build already running" shared one."""
         header = (ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
-        steps = re.findall(r"(PLAYER_UI_TEST_ACTION_\w+)\s*=\s*(-?\d+)", header)
-        self.assertGreater(len(steps), 10)
-        numbers = [number for _, number in steps]
-        self.assertEqual([step for step in steps if numbers.count(step[1]) > 1], [])
+        steps = self.scripted_steps(header)
+        self.assertGreater(len(steps), 30)
+        self.assertEqual(self.shared_step_numbers(steps), [])
 
-    def test_every_player_ui_id_value_is_unique(self) -> None:
-        header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
-        seen: dict[int, str] = {}
-        for name, value in re.findall(r"\b(PLAYER_UI_ID_\w+)\s*=\s*(0x[0-9A-Fa-f]+)u", header):
-            number = int(value, 16)
-            self.assertNotIn(number, seen, f"{name} reuses {value} from {seen.get(number)}")
-            seen[number] = name
-        self.assertGreater(len(seen), 50)
+    def test_a_step_number_used_twice_is_named_with_the_step_it_hits(self) -> None:
+        for planted in ("A = -5, PLAYER_UI_TEST_ACTION_B = -3, PLAYER_UI_TEST_ACTION_C = -5",
+                        "A = -5, /* one more, */ PLAYER_UI_TEST_ACTION_B, PLAYER_UI_TEST_ACTION_C = -5",
+                        "A = -5, PLAYER_UI_TEST_ACTION_B = -6, PLAYER_UI_TEST_ACTION_C"):
+            with self.subTest(planted=planted):
+                steps = self.scripted_steps(f"enum {{\n    PLAYER_UI_TEST_ACTION_{planted},\n}};\n")
+                self.assertEqual(self.shared_step_numbers(steps),
+                                 ["PLAYER_UI_TEST_ACTION_C and PLAYER_UI_TEST_ACTION_A are both -5"])
 
     # nk_ui.h's id scheme: the files that allocate element ids, each through its
     # screen's macro.
@@ -1196,12 +1370,65 @@ class PlayerUiIdSourceTests(unittest.TestCase):
                     problems.append(f"{owner}: {name} ({value:#x}) is inside family {family}")
         return problems
 
+    # player_ui_nk.h's ids, in the forms it writes them: `NAME = 0x4501u` and `NAME = NK_UI_ID(...)`
+    # in its enum, and `#define NAME NK_UI_ID(...)`, `#define NAME ((NkUiId)(BASE + 0x01u))`.
+    SHARED_ID = re.compile(
+        r"\b(PLAYER_UI_ID_\w+)(?:\s*=\s*|\s+)(?:(0x[0-9A-Fa-f]+)u"
+        r"|NK_UI_ID\(NK_UI_ID_SCREEN_(\w+), (0x[0-9A-Fa-f]+)u\)"
+        r"|\(\(NkUiId\)\((PLAYER_UI_ID_\w+) \+ (0x[0-9A-Fa-f]+)u\)\))")
+
+    @classmethod
+    def add_shared_ids(cls, header: str, table: dict[str, int], ids: dict[str, dict[str, int]],
+                       spans: dict[str, dict[str, int]]) -> list[str]:
+        """Puts player_ui_nk.h's ids beside the screens' own, each under the screen its number
+        belongs to, and gives the problems with its families: a name ending in _BASE, or one the
+        header adds to, that declares no _SPAN; an id made from a family that is past its end or
+        that another one made from it has already. An enum name in a form this cannot read is one
+        too, so no id goes unchecked."""
+        problems = []
+        shared: dict[str, int] = {}
+        made: dict[str, dict[int, str]] = {}
+        for name, value, screen, offset, base, step in cls.SHARED_ID.findall(header):
+            if name.endswith("_SPAN"):
+                continue
+            if value:
+                shared[name] = int(value, 16)
+            elif screen:
+                ids.setdefault(screen, {})[name] = (table[screen] << 24) + int(offset, 16)
+            else:
+                taken = made.setdefault(base, {}).setdefault(int(step, 16), name)
+                if taken != name:
+                    problems.append(f"shared: {name} and {taken} are both {base} + {step}")
+        read = {found[0] for found in cls.SHARED_ID.findall(header)}
+        for name in re.findall(r"^\s+(PLAYER_UI_ID_\w+)\s*(?:=|,|$)", header, re.M):
+            if name not in read:
+                problems.append(f"shared: the number of {name} is in a form this test cannot read")
+        numbers = dict(re.findall(r"^#define (\w+) (0x[0-9A-Fa-f]+|\d+)u\b", header, re.M))
+        shared_spans: dict[str, int] = {}
+        for name, span in re.findall(r"^#define (PLAYER_UI_ID_\w+)_SPAN (\w+)\b", header, re.M):
+            shared_spans[name] = int(numbers.get(span, span).rstrip("u"), 0)
+            if name not in shared:
+                problems.append(f"shared: {name}_SPAN has no id {name}")
+        added = set(re.findall(r"\b(PLAYER_UI_ID_\w+)\s*\+", header))
+        for name in sorted(shared):
+            if (name.endswith("_BASE") or name in added) and name not in shared_spans:
+                problems.append(f"shared: ids are made by adding to {name}, which declares no "
+                                f"{name}_SPAN")
+        for base, steps in made.items():
+            for step, name in steps.items():
+                if step >= shared_spans.get(base, step + 1):
+                    problems.append(f"shared: {name} is past the span of {base}")
+        ids["shared"] = shared
+        spans["shared"] = shared_spans
+        return problems
+
     def test_every_screen_id_comes_from_the_central_table(self) -> None:
         """One allocation scheme for every element id (nk_ui.h): a screen's ids are
         NK_UI_ID(screen, offset) through one macro per screen, with the screen's
         byte from the table; each id family made by adding to a base declares a
         _SPAN that holds every id made from it, literal offsets included; no id
-        falls inside another's family, and no screen uses one value twice."""
+        falls inside another's family, and no screen uses one value twice. The ids
+        player_ui_nk.h names, screen 0x00's and the screens', are held to the same."""
         header = (ROOT / "src" / "ui" / "nk_ui.h").read_text(encoding="utf-8")
         table = {name: int(value, 16) for name, value in
                  re.findall(r"^#define NK_UI_ID_SCREEN_(\w+) (0x[0-9A-Fa-f]+)u", header, re.M)}
@@ -1241,6 +1468,11 @@ class PlayerUiIdSourceTests(unittest.TestCase):
                     self.assertIsNotNone(owner, f"{where}: {name}_SPAN has no id {name}")
                     spans.setdefault(str(owner), {})[name] = int(span, 0)
         self.assertGreater(sum(len(named) for named in ids.values()), 200)
+        shared_header = ROOT / "src" / "player" / "ui" / "player_ui_nk.h"
+        problems += self.add_shared_ids(shared_header.read_text(encoding="utf-8"), table, ids, spans)
+        self.assertGreater(len(ids["shared"]), 200)
+        self.assertTrue(all(value < 0x01000000 for value in ids["shared"].values()),
+                        "the shared ids are screen 0x00's")
         every = {name: screen for screen, named in ids.items() for name in named}
         for path, text in sources:
             where = path.relative_to(ROOT).as_posix()
@@ -1255,17 +1487,47 @@ class PlayerUiIdSourceTests(unittest.TestCase):
                     problems.append(f"{where}: {name} + {literal} is past its span {span:#x}")
         for screen, named in ids.items():
             problems += self.check_families(screen, named, spans.get(screen, {}))
-
-        shared_header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
-        shared = {name: int(value, 16) for name, value in
-                  re.findall(r"\b(PLAYER_UI_ID_\w+)\s*=\s*(0x[0-9A-Fa-f]+)u", shared_header)}
-        shared_spans = {name: int(span, 0) for name, span in
-                        re.findall(r"^#define (PLAYER_UI_ID_\w+)_SPAN (0x[0-9A-Fa-f]+)u",
-                                   shared_header, re.M)}
-        self.assertTrue(all(value < 0x01000000 for value in shared.values()),
-                        "the shared ids are screen 0x00's")
-        problems += self.check_families("shared", shared, shared_spans)
         self.assertEqual(problems, [])
+
+    def test_an_id_used_twice_is_named_with_the_one_it_hits(self) -> None:
+        """Two branches that take the same free number merge without a conflict. Each planted
+        double must name both ids. Failing before: only the first two were seen."""
+        header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
+        table = {"CONTROLS": 0x64, "SETTINGS": 0x63}
+        last = "    PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE = 0x4B00u "
+        span = "#define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x10u"
+        self.assertEqual((header.count(last), header.count(span)), (1, 1))
+
+        def problems(changed: str) -> list[str]:
+            ids: dict[str, dict[str, int]] = {"CONTROLS": {"PAD_ID_DEVICE": 0x64000032}}
+            spans: dict[str, dict[str, int]] = {}
+            found = self.add_shared_ids(changed, table, ids, spans)
+            for screen, named in ids.items():
+                found += self.check_families(screen, named, spans.get(screen, {}))
+            return found
+
+        self.assertEqual(problems(header), [])
+        for planted, hit in (
+                ("PLAYER_UI_ID_PLANTED = 0x45C1u,", "PLAYER_UI_ID_SETTINGS_DOC_CREDITS"),
+                ("PLAYER_UI_ID_PLANTED = 0x4B05u,", "PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE"),
+                ("PLAYER_UI_ID_PLANTED = 0x4475u,", "PLAYER_UI_ID_CHEATS_ROW_BASE"),
+                ("PLAYER_UI_ID_PLANTED = 0x3007u,", "PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE"),
+                ("PLAYER_UI_ID_PLANTED = 0x4690u,", "PLAYER_UI_ID_SETTINGS_ENHANCED_PART_MORE"),
+                ("PLAYER_UI_ID_PLANTED = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x32u),",
+                 "PAD_ID_DEVICE")):
+            with self.subTest(planted=planted):
+                found = problems(header.replace(last, f"    {planted}\n{last}"))
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("PLAYER_UI_ID_PLANTED", found[0])
+                self.assertIn(hit, found[0])
+        verify = "#define PLAYER_UI_ID_PLANTED ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x02u))\n"
+        (problem,) = problems(header.replace(span, verify + span))
+        self.assertIn("PLAYER_UI_ID_PLANTED", problem)
+        self.assertIn("PLAYER_UI_ID_DISC_VERIFY_HIDE", problem)
+        (problem,) = problems(header.replace(last, "    PLAYER_UI_ID_PLANTED,\n" + last))
+        self.assertIn("PLAYER_UI_ID_PLANTED", problem)
+        (problem,) = problems(header.replace(span, ""))
+        self.assertIn("PLAYER_UI_ID_CHEATS_ROW_BASE", problem)
 
     def test_segmented_rows_declare_the_span_their_options_use(self) -> None:
         """overlay_quick.c's segmented_row makes one id per option by adding to the id
@@ -1357,6 +1619,23 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         if re.search(pattern, body) is None:
             self.fail(message)
 
+    def test_the_launcher_keeps_the_pc_awake_only_for_a_build(self) -> None:
+        """#5855: the rule is tested in test_player_state.c (test_build_keeps_the_pc_awake)."""
+        main = _c_code("src/player/main.c")
+        self.assert_has(_c_function_body(main, "player_frame_requests"),
+                        r"player_app_rebuild_queue_step\(app\);\s*"
+                        r"player_app_update_build_awake\(app\);",
+                        "the launcher's loop no longer follows the build after the queue's step")
+        self.assert_has(_c_function_body(main, "player_shutdown"),
+                        r"player_app_end_build_awake\(app\);",
+                        "closing the player no longer lets the PC sleep again")
+        self.assert_has(_c_function_body(main, "player_prepare_build_package"),
+                        r"player_app_update_build_awake\(app\);",
+                        "an unattended set-up's build no longer keeps the PC awake")
+        self.assert_has(_c_function_body(main, "player_prepare_build"),
+                        r"player_app_end_build_awake\(app\);",
+                        "an unattended set-up no longer lets the PC sleep again")
+
     def test_the_launcher_loop_waits_and_draws_by_its_pace(self) -> None:
         main = _c_code("src/player/main.c")
         loop = _c_function_body(main, "main")
@@ -1386,8 +1665,10 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         enter = _c_function_body(gui, "gui_pause_enter")
         self.assert_has(enter, r"s_pause_open = 1;\s*sdl3vk_set_play_paused\(1\);",
                         "opening the pause menu no longer lets the display sleep")
-        # The setter only runs if the entry guard lets a closed menu through.
+        # The setter only runs if the entry guard lets a closed menu through. Only the wait for the GE thread's
+        # list stands between them.
         self.assert_has(enter, r"if \(!s_sdl3 \|\| s_pause_open\) return;\s*"
+                               r"#ifndef SR_GUI_PRESENT_SELFTEST\s*ge_thread_gate\(GE_THREAD_WAIT_PRESENT\);\s*#endif\s*"
                                r"s_pause_open = 1;\s*sdl3vk_set_play_paused\(1\);",
                         "opening a closed pause menu no longer reaches the play-paused setter")
         leave = _c_function_body(gui, "gui_pause_leave")
@@ -1407,75 +1688,22 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
                          "gui.c sets the play-paused state outside enter and leave")
 
 
-class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
-    """#4287 with #4481: the launcher chooses a controller over a remote and labels the pad it
-    chose with its recognised name. No harness attaches SDL devices to the launcher, so these
-    pins read src/player/main.c. The rules are tested elsewhere: nk_pad_should_select in
-    test_input_profile.c and input_settings_controller_name in test_input_settings.c."""
+class RemovalPackageCheckWiringSourceTests(unittest.TestCase):
+    """main.c holds a package check's result while a game is removed (review of #5531)."""
 
-    def assert_has(self, body: str, pattern: str, message: str) -> None:
-        if re.search(pattern, body) is None:
-            self.fail(message)
-
-    def test_the_chosen_pad_carries_the_recognised_name(self) -> None:
-        main = _c_code("src/player/main.c")
-        named = _c_function_body(main, "player_controller_connected")
-        self.assert_has(named, r"input_settings_controller_name\(SDL_GetGamepadName\(gamepad\),\s*"
-                               r"SDL_GetGamepadVendor\(gamepad\),\s*SDL_GetGamepadProduct\(gamepad\)\)",
-                        "the launcher no longer names a pad from its name, vendor and product")
-        publish = _c_function_body(main, "player_pad_publish")
-        self.assert_has(publish, r"player_controller_connected\(settings, run->gamepad\);",
-                        "the chosen pad is not published with its recognised name (#4481)")
-        self.assertNotIn("SDL_GetGamepadName(", publish,
-                         "the chosen pad is labelled with SDL's raw name, not the recognised one")
-        self.assert_has(publish, r"if \(!run->gamepad\) \{\s*settings->controller_connected = false;"
-                                 r"\s*settings->controller_name\[0\] = '\\0';\s*return;",
-                        "losing every pad no longer clears the controller badge and name")
-        self.assertEqual(main.count("player_controller_connected("), 2,
-                         "a pad is named outside the one publication of the final choice")
-
-    def test_every_pad_change_goes_through_the_controller_choice(self) -> None:
-        main = _c_code("src/player/main.c")
-        events = _c_function_body(main, "player_frame_events")
-        self.assert_has(events, r"if \(event\.type == SDL_EVENT_GAMEPAD_ADDED \|\| "
-                                r"event\.type == SDL_EVENT_GAMEPAD_REMOVED\)\s*"
-                                r"player_pad_event\(run, &event\);",
-                        "the launcher's events no longer reach the controller choice")
-        start = _c_function_body(main, "player_loop_start")
-        self.assert_has(start, r"player_pad_rescan\(run, 0\);",
-                        "the launcher no longer chooses among the pads present at start")
-        for name, body in (("player_frame_events", events), ("player_loop_start", start)):
-            self.assertNotIn("SDL_OpenGamepad(", body,
-                             f"{name} opens a pad itself, so a remote can hold a controller off")
-        added = _c_function_body(main, "player_pad_event")
-        self.assert_has(added, r"player_pad_consider\(run, id\);",
-                        "a pad that connects while a remote is open is not considered")
-        self.assert_has(added, r"player_pad_rescan\(run, id\);",
-                        "losing the chosen pad no longer chooses among the pads left")
-
-    def test_a_press_queued_by_the_replaced_device_is_dropped(self) -> None:
-        """#4517: nk_pad_event_is_stale (test_input_profile.c) is the rule; the launcher must
-        apply it to every pad button event before the event reaches the UI."""
-        main = _c_code("src/player/main.c")
-        stale = _c_function_body(main, "player_pad_button_is_stale")
-        self.assert_has(stale, r"SDL_EVENT_GAMEPAD_BUTTON_DOWN\s*&&\s*event->type\s*!=\s*"
-                               r"SDL_EVENT_GAMEPAD_BUTTON_UP\)\s*return false;",
-                        "the stale check no longer covers both the press and the release")
-        self.assert_has(stale, r"nk_pad_event_is_stale\(run->gamepad \? SDL_GetGamepadID\(run->gamepad\) "
-                               r": 0,\s*event->gbutton\.which\)",
-                        "the stale check no longer compares the event's device with the selected pad")
-        events = _c_function_body(main, "player_frame_events")
-        self.assert_has(events, r"if \(!player_pad_button_is_stale\(run, &event\) &&\s*"
-                                r"!player_dispatch_ui_event\(",
-                        "a button event from the replaced device still reaches the launcher")
-        self.assertEqual(main.count("player_dispatch_ui_event("), 2,
-                         "the launcher dispatches events somewhere the stale check does not guard")
+    def test_a_factory_reset_does_not_wait_for_a_removal_or_a_declined_copy(self) -> None:
+        """Both can take minutes, so a pressed Reset gives the card at once (#5921 and #5531
+        joined). Failing-before: neither branch alone knew the other's jobs."""
+        source = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        busy = source.split("static bool player_factory_reset_busy(", 1)[1].split("\n}", 1)[0]
+        for job in ("run->removal_job", "s_import_discard"):
+            self.assertIn(job, busy)
 
 
 class ControlsPadWordsWiringSourceTests(unittest.TestCase):
-    """#4987: the Controls page names pad inputs in the words of the pad its glyphs show. No
-    harness attaches a pad of a known family to the launcher, so this pin reads the adapter. The
-    words are tested in test_input_settings.c (test_binding_words_follow_the_pad)."""
+    """#4987: the Controls page names pad inputs in the words of the pad its glyphs show. The
+    harness does not report the page's binding words, so this pin reads the adapter. The words
+    are tested in test_input_settings.c (test_binding_words_follow_the_pad)."""
 
     def test_the_page_names_inputs_in_the_pads_words(self) -> None:
         adapter = _c_code("src/player/ui/player_ui_nk.c")
@@ -1554,7 +1782,7 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
     DEFINE_SOURCES = ("src/ui/nk_ui_theme.h", "src/ui/nk_ui_waves.h")
     # WCAG large text is 24 px, or 18.66 px (14 pt) bold; these slots count as bold.
     BOLD_FONTS = {"NK_UI_FONT_BODY_SEMIBOLD", "NK_UI_FONT_DISPLAY_BOLD"}
-    TARGETS = {"text": 4.5, "large_text": 3.0, "focus": 3.0, "edge": 3.0}
+    TARGETS = {"text": 4.5, "large_text": 3.0, "focus": 4.5, "edge": 3.0}
     # Pairs drawn today below their target. The owner decides what changes; until then each
     # is pinned at its measured ratio, so a better or a worse colour fails here.
     KNOWN_SHORTFALLS = {
@@ -1762,6 +1990,29 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
             self.assertEqual(round(measured[key][0], 2), ratio,
                              f"{key} ({reason}) measures {measured[key][0]:.2f}:1, recorded {ratio}:1")
 
+    def test_the_game_dialogs_cursor_meets_the_focus_target(self) -> None:
+        """#4573: the game's own dialogs, save list and keyboard draw their cursor as an edge in
+        the focus colour round an accent fill, on their own panel. It meets the ring's 4.5:1 on
+        each panel, the keyboard's see-through one over a white game picture included."""
+        theme = self.theme_values()
+        source = _c_code("src/rt/gpu_sdl3vk/ace_ui.c")
+        edges = re.findall(r"border_rgba = high_contrast \? theme->paper : theme->(\w+);", source)
+        self.assertEqual(sorted(edges), ["focus"] * 3 + ["line_strong"] * 3,
+                         "three cursors (key, button, row) and the edges round three panels")
+        focus = wcag_luminance(self.rgba(theme["focus"])[:3])
+        dialog = re.search(r"style\.fill_rgba = theme->(\w+);", _c_function_body(source, "dialog_panel_begin"))
+        keyboard = re.search(r"panel_style\.fill_rgba = faded\(theme->(\w+), ([0-9.]+)f\);",
+                             _c_function_body(source, "keyboard_layout"))
+        self.assertIsNotNone(dialog, "the dialogs' panel fill")
+        self.assertIsNotNone(keyboard, "the keyboard's panel fill")
+        assert dialog and keyboard
+        alpha = float(keyboard.group(2))
+        over_white = [c * alpha + 255.0 * (1.0 - alpha) for c in self.rgba(theme[keyboard.group(1)])[:3]]
+        for what, ground in (("a dialog's panel", self.rgba(theme[dialog.group(1)])[:3]),
+                             ("the keyboard's panel over a white picture", over_white),
+                             ("a key beside it", self.rgba(theme["surface_high"])[:3])):
+            self.assertGreaterEqual(wcag_contrast(focus, wcag_luminance(ground)), self.TARGETS["focus"], what)
+
     def test_disc_id_art_caption_and_overlay_footnotes_meet_the_text_target(self) -> None:
         """#4543: a game card's disc ID, the art placeholder's caption and the in-game overlay's
         footnotes are text a player needs, so each meets 4.5:1 on every fill the source draws
@@ -1794,9 +2045,11 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
                                _c_function_body(widgets, "nk_ui_art_tint") +
                                _c_function_body(widgets, "nk_ui_art_fill"))
         self.assertEqual(len(art_fills), 6, "the four art tints and the two showcase fills")
-        self.assertIn("nk_ui_dialog_begin_scroll(",
-                      _c_function_body(_c_code("src/rt/overlay/nk_overlay.c"), "nk_overlay_page_begin"),
-                      "the overlay's pages sit on the dialog card")
+        for begin in ("nk_ui_dialog_begin_scroll", "nk_ui_dialog_begin_footed"):
+            self.assertIn(f"{begin}(", _c_function_body(_c_code("src/rt/overlay/nk_overlay.c"), "page_begin"),
+                          "the overlay's pages sit on the dialog card")
+            self.assertIn(f"nk_ui_fill(theme->{dialog.group(1)},", _c_function_body(widgets, begin),
+                          "a card with a foot has the same fill")
         sites = [(f"a game card's disc ID (theme->{disc.group(1)})", disc.group(1),
                   [(name, theme[name]) for name in card_fills]),
                  (f"the art placeholder's caption (theme->{caption.group(1)})", caption.group(1),
@@ -2434,6 +2687,12 @@ class NativePlayerUiTests(unittest.TestCase):
     # (package_builder_cli_candidate_paths). A test that needs the CLI (the problem
     # report, a package rebuild) names the checkout as the install root with this.
     CLI_INSTALL_ROOT = {"NK_INSTALL_ROOT": str(ROOT)}
+    last_story = ""
+
+    def _formatMessage(self, msg: object, standardMsg: str) -> str:
+        """Each failed assertion ends with what the test's last run did, so that a failure seen once
+        on a busy computer can be explained from its message."""
+        return super()._formatMessage(msg, standardMsg) + self.last_story
 
     def run_player(
         self,
@@ -2444,6 +2703,7 @@ class NativePlayerUiTests(unittest.TestCase):
         runtime_ready: bool = False,
         invalid_profile: bool = False,
         invalid_font_cache: bool = False,
+        imported_font: bool = False,
         drop_invalid_iso: bool = False,
         drop_pbp_iso: bool = False,
         drop_bytes: tuple[str, bytes] | None = None,
@@ -2474,6 +2734,7 @@ class NativePlayerUiTests(unittest.TestCase):
         library_first_disc_id: str | None = None,
         library_missing_sources: tuple[int, ...] = (),
         library_first_fields: dict[str, object] | None = None,
+        library_verified_sha1s: tuple[str, ...] = (),
         dedicated_data_root: bool = False,
         settings: dict[str, object] | None = None,
         package_built_by: str | None = None,
@@ -2485,10 +2746,15 @@ class NativePlayerUiTests(unittest.TestCase):
         cover_cache: dict[str, bytes] | None = None,
         save_backups: dict[str, tuple[str, ...]] | None = None,
         save_fixture: dict[str, bytes] | None = None,
+        save_pipe: str | None = None,
+        save_times: dict[str, int] | None = None,
         hold_stick_lock: bool = False,
+        hold_save_file: str | None = None,
         expect_failure: bool = False,
         runtime_root_arg: str | None = None,
         library_unwritable: bool = False,
+        library_damaged: bool = False,
+        settings_unwritable: bool = False,
         config_files: dict[str, str] | None = None,
         cheat_db_seed: bytes | None = None,
         shared_library_cache: bool = False,
@@ -2541,6 +2807,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 manifest = data_folder / "fonts" / "v2" / "manifest.json"
                 manifest.parent.mkdir(parents=True)
                 manifest.write_text("not a font manifest", encoding="utf-8")
+            if imported_font:
+                font_file = data_folder / "fonts" / "v2" / "nkjpn.pgf"
+                font_file.parent.mkdir(parents=True, exist_ok=True)
+                font_file.write_bytes(b"synthetic PGF stand-in, not a font")
             if cheat_db_seed is not None:
                 cheat_db.parent.mkdir(parents=True)
                 cheat_db.write_bytes(cheat_db_seed)
@@ -2549,6 +2819,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 # file's name is taken by a folder that is not empty (nk_library_save).
                 (data_folder / "library.json.tmp").mkdir(parents=True)
                 (data_folder / "library.json.tmp" / "keep").write_text("x", encoding="utf-8")
+            if library_damaged:
+                # A library.json with no schema_version, which nk_library_load refuses.
+                data_folder.mkdir(parents=True, exist_ok=True)
+                (data_folder / "library.json").write_text('{"games": []}', encoding="utf-8")
             if disc_list is not None:
                 (data_folder / "verification").mkdir(parents=True, exist_ok=True)
                 (data_folder / "verification" / "redump.dat").write_text(disc_list,
@@ -2780,6 +3054,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     library_first_disc_id,
                     library_missing_sources,
                     library_first_fields,
+                    library_verified_sha1s,
                 )
             unlock_queue_file = data_folder / "achievements" / "unlock-queue.bin"
             if saved_unlocks is not None:
@@ -2787,11 +3062,19 @@ class NativePlayerUiTests(unittest.TestCase):
                 unlock_queue_file.write_bytes(saved_unlocks)
             if settings is not None:
                 # A settings.json saved before this run, where the player reads it.
-                config = (localappdata / "Nakagawa" / "config" if os.name == "nt"
+                config = (scratch / "dedicated-data-root" / "config" if dedicated_data_root
+                          else localappdata / "Nakagawa" / "config" if os.name == "nt"
                           else userprofile / "data" / "Nakagawa" / "config")
                 config.mkdir(parents=True, exist_ok=True)
                 (config / "settings.json").write_text(
                     json.dumps({"schema_version": 2, **settings}), encoding="utf-8")
+            if settings_unwritable:
+                # settings.json is never written: as with library_unwritable, its temporary
+                # file's name is taken by a folder that is not empty.
+                blocker = (localappdata if os.name == "nt" else userprofile / "data")
+                blocker = blocker / "Nakagawa" / "config" / "settings.json.tmp"
+                blocker.mkdir(parents=True)
+                (blocker / "keep").write_text("x", encoding="utf-8")
             if config_files:
                 # Other files in the player's settings folder (the report tool lists every
                 # *.json there), written beside settings.json.
@@ -2799,7 +3082,8 @@ class NativePlayerUiTests(unittest.TestCase):
                           else userprofile / "data" / "Nakagawa" / "config")
                 config.mkdir(parents=True, exist_ok=True)
                 for name, text in config_files.items():
-                    (config / name).write_text(text, encoding="utf-8")
+                    (config / name).parent.mkdir(parents=True, exist_ok=True)
+                    (config / name).write_text(text, encoding="utf-8", newline="\n")
             if stale_package:
                 synthetic_stale_package(runtime_root)
             if incompatible_package:
@@ -2894,6 +3178,10 @@ class NativePlayerUiTests(unittest.TestCase):
                     path = saves / name
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(data)
+                    if save_times and name in save_times:
+                        os.utime(path, (save_times[name], save_times[name]))
+                if save_pipe is not None:
+                    os.mkfifo(saves / save_pipe)
 
             # Arguments a shortcut, "Open with" or a dragged file put on the command line.
             args.extend(extra_args)
@@ -2920,13 +3208,17 @@ class NativePlayerUiTests(unittest.TestCase):
             if mover is not None:
                 mover.start()
             try:
-                with hold_test_stick_lock(saves / ".nakagawa-stick.lock") if hold_stick_lock else nullcontext():
+                # hold_save_file: a save file another program has open, so that on Windows its
+                # folder cannot be moved.
+                with hold_test_stick_lock(saves / ".nakagawa-stick.lock") if hold_stick_lock else nullcontext(), \
+                        (saves / hold_save_file).open("rb") if hold_save_file else nullcontext():
                     completed = run_scripted_player(args, cwd=ROOT, env=env,
                                                     stall_timeout=effective_timeout)
             finally:
                 marker_stop.set()
                 if mover is not None:
                     mover.join(5.0)
+            self.last_story = run_story(args, completed.stdout, completed.stderr)
             wall_seconds = time.perf_counter() - started
             if os.environ.get(PLAYER_UI_ECHO_ENV) == "1":
                 sys.stderr.write(completed.stdout)
@@ -2992,6 +3284,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 "scratch": str(scratch),
                 "portable_marker_moved": marker_moved.is_set(),
                 "profile_exists": profile.is_file(),
+                "pad_mappings": next((path.read_text(encoding="utf-8")
+                                      for path in scratch.rglob("gamecontrollerdb.txt")), None),
                 "profile_text": profile.read_text(encoding="utf-8") if profile.is_file() else "",
                 "stdout": completed.stdout,
                 "wall_seconds": wall_seconds,
@@ -3003,6 +3297,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 "library": persisted_library,
                 "default_profile_files": default_profile_files(),
                 "data_folder_files": files_under(data_folder),
+                "cover_files": {path.name: path.read_bytes()
+                                for path in (data_folder / "cache" / "cover-art").glob("*")},
                 "unlock_queue": (unlock_queue_file.read_bytes() if unlock_queue_file.is_file()
                                  else None),
                 "cheat_db_bytes": cheat_db.read_bytes() if cheat_db.is_file() else None,
@@ -3562,7 +3858,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn(("0", "1"), [(game, shown) for _, game, shown in frames],
                       "after resting on the first card, its picture is behind the library")
 
-        browse = self.run_player("ready", ("WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=1500"),
+        browse = self.run_player("ready", ("WAIT_ONLY_MS=300", "KEY_RIGHT", "WAIT_MS=1500"),
                                  art_iso="available", settings=motion,
                                  env_extra=keep)
         self.assertNotIn("0", [game for _, game, _ in self.backdrops(browse)],
@@ -3600,8 +3896,11 @@ class NativePlayerUiTests(unittest.TestCase):
         check (a full check reads the disc, and every title was checked in turn);
         Page Down turns pages, focus keeps its place, and the page shown gets its
         disc icons (the art cache was filled by the first 64 titles)."""
-        events = (("WAIT_MS=4000", "KEY_RIGHT", "WAIT_MS=300")
-                  + ("KEY_PAGEDOWN", "WAIT_MS=100") * 9 + ("WAIT_MS=3000",))
+        # Checks on a full page can overlap the next round. Wait for the selected title.
+        events = (("WAIT_ONLY_MS=4000", "WAIT_PACKAGE_STATUS=MISSING,30000",
+                   "KEY_RIGHT", "WAIT_ONLY_MS=300")
+                  + ("KEY_PAGEDOWN", "WAIT_ONLY_MS=100") * 9
+                  + ("WAIT_ONLY_MS=3000", "WAIT_PACKAGE_STATUS=MISSING,30000"))
         run = self.run_player("library", events, library_titles=300, timeout=180.0)
         stdout = run["stdout"]
         assert isinstance(stdout, str)
@@ -3736,6 +4035,7 @@ class NativePlayerUiTests(unittest.TestCase):
     FIND = str(0x1007)
     FIND_DONE = str(0x1008)
     FIND_KEY_Q = str(0x1080 + 10)
+    TAB_SETTINGS = str(0x0F03)
 
     def test_next_ui_find_from_the_keyboard(self) -> None:
         """'/' opens the find box on DONE; typing filters the library (D is typed,
@@ -3776,6 +4076,36 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual((frames[-1]["next_route"], frames[-1]["selected"]), ("2", "1"),
                          "Enter, Enter opens the first match")
+
+    def test_next_ui_space_opens_the_find_box_every_time(self) -> None:
+        """#5916: Space opens the box each time it is pressed. Failing before: the open box took
+        the key's release, so the launcher held Space down and passed over its next press."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=1000",) + ("KEY_SPACE_HOLD", "WAIT_MS=60", "KEY_SPACE_UP",
+                                            "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=60") * 3,
+            library_titles=4)
+        trail = self.focus_trail(run)
+        self.assertEqual(trail.count(self.FIND_KEY_Q), 3, trail)
+        self.assertEqual(trail[-1], self.FIND)
+
+    def test_next_ui_a_held_key_types_nothing_into_the_find_box_it_opened(self) -> None:
+        """#5916: a key held since before the box had the keyboard types and deletes nothing in
+        it: Space, which opened it, and Backspace, which left the game's page for it. A key
+        pressed in the box repeats as before."""
+        space = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "KEY_SPACE_HOLD", "WAIT_MS=60", "KEY_SPACE_REPEAT",
+                        "TEXT= ", "KEY_SPACE_UP", "KEY_X", "TEXT=x", "WAIT_MS=60"),
+            library_titles=4)
+        self.assertEqual(self.find_states(space), ["", "x"])
+        back = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "KEY_SLASH", "TEXT=title", "WAIT_MS=60", "KEY_RETURN",
+                        "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200", "KEY_BACKSPACE_HOLD",
+                        "WAIT_MS=100", "KEY_BACKSPACE_REPEAT", "KEY_BACKSPACE_REPEAT",
+                        "KEY_BACKSPACE_UP", "WAIT_MS=60", "KEY_BACKSPACE_HOLD",
+                        "KEY_BACKSPACE_REPEAT", "KEY_BACKSPACE_UP", "WAIT_MS=60"),
+            library_titles=4)
+        self.assertEqual([route for _, route in self.screens(back)], ["1", "2", "1"])
+        self.assertEqual(self.find_states(back), ["", "title", "titl", "tit"])
 
     def test_next_ui_find_with_a_controller_and_esc_clears_it(self) -> None:
         """The pad's west button opens the box on the on-screen keyboard's Q, and the
@@ -3868,6 +4198,65 @@ class NativePlayerUiTests(unittest.TestCase):
             assert isinstance(frames, list)
             self.assertEqual(frames[-1]["next_route"], "2", "the game's page is open")
             self.assertTrue(all(frame["picker"] == "0" for frame in frames))
+
+    @staticmethod
+    def text_input_states(run: dict[str, object]) -> list[str]:
+        """Whether SDL's text input was on, each time it changed."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] text_input frame=\d+ active=([01])\r?$",
+                          str(run["stdout"]), re.M)
+
+    def test_next_ui_find_under_settings_takes_no_keys(self) -> None:
+        """#5916: Settings opened over the find box takes the keys: a letter does not reach the
+        box, SDL's text input stops, and one Esc (or Backspace) closes Settings. The box then
+        shows its text again. Failing before: the letter went into the hidden box, and Esc
+        closed the box and left Settings open."""
+        for back in ("KEY_ESCAPE", "KEY_BACKSPACE"):
+            with self.subTest(back=back):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=1000", "KEY_SLASH", "WAIT_MS=100", "TEXT=title", "WAIT_MS=100",
+                     f"MOUSE_ON={self.TAB_SETTINGS}", "MOUSE_DOWN", "MOUSE_UP",
+                     "WAIT_VIEW=settings,5000", "WAIT_MS=100", "KEY_X", "TEXT=x", back,
+                     "WAIT_MS=200"), library_titles=4)
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["library", "settings", "library"])
+                self.assertEqual(self.find_states(run), ["", "title"], "the box kept its text")
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertRegex(str(run["stdout"]).split("view=settings")[-1],
+                                 r"find_box frame=\d+ text_hex=" + b"title".hex(),
+                                 "the box is there again after Settings")
+                self.assertEqual(self.text_input_states(run), ["0", "1", "0", "1"])
+
+    def test_next_ui_android_keyboard_waits_for_a_tap_on_the_text_box(self) -> None:
+        """The nickname page and the find box draw keys of their own. On Android the system's
+        keyboard waits for a tap on the text box: a letter from a plugged-in keyboard, a tap on one
+        of the page's keys and a press that leaves the box don't bring it, and it goes with the
+        page. Failing before: SDL opened it by itself, on top of Skip and Done."""
+        states = re.compile(r"^\[PLAYER_UI_TEST\] system_keyboard frame=\d+ shown=(\w+)\r?$", re.M)
+        box = str(0x60000300)  # FLOW_ID_NICKNAME_FIELD
+        find = str(0x10000191)  # LIBRARY_ID_FIND_BOX
+        laid_out = "WAIT_LAID_OUT=10000"
+        open_find = ("KEY_SLASH", laid_out, f"MOUSE_ON={find}")
+        tap = ("TOUCH_DOWN", "WAIT_ONLY_MS=50", "TOUCH_UP", "WAIT_ONLY_MS=100")
+        away = ("KEY_X", "TEXT=x", "WAIT_ONLY_MS=50", f"MOUSE_ON={self.NICKNAME_KEY_Q}", *tap,
+                f"MOUSE_ON={box}", "TOUCH_DOWN", "WAIT_ONLY_MS=50", f"MOUSE_ON={self.NICKNAME_KEY_Q}",
+                "TOUCH_UP", "WAIT_ONLY_MS=100")
+        android = {"NK_UI_TEST_ANDROID_HOST": "1"}
+        for name, view, events, env, expected in (
+            ("page", "nickname-prompt", away, android, ["0"]),
+            ("box", "nickname-prompt", (f"MOUSE_ON={box}", *tap), android, ["0", "1"]),
+            ("find", "library", (*open_find, *tap, "KEY_ESCAPE", laid_out), android, ["0", "1", "auto"]),
+            ("reopened", "library", (*open_find, "TOUCH_DOWN", "WAIT_ONLY_MS=50", "KEY_ESCAPE",
+                                     laid_out, *open_find, "TOUCH_UP", "WAIT_ONLY_MS=100"),
+             android, ["0", "auto", "0"]),
+            ("computer", "nickname-prompt", (f"MOUSE_ON={box}", *tap), {}, []),
+        ):
+            with self.subTest(name):
+                run = self.next_ui_run(view, (laid_out, *events), env_extra=env, library_titles=4)
+                self.assertEqual(states.findall(str(run["stdout"])), expected)
+                self.assertEqual(str(run["stdout"]).count("[PLAYER_UI_TEST] screen_keyboard_start"),
+                                 expected.count("1"))
 
     def test_next_ui_find_stops_at_its_cap(self) -> None:
         """#2206: what a hardware keyboard types into the find box goes through the shared
@@ -4276,6 +4665,37 @@ class NativePlayerUiTests(unittest.TestCase):
                       str(run["stderr"]))
         self.assertIsNone(run["library"], "the dragged image is not imported")
 
+    def test_start_says_when_the_library_could_not_be_read(self) -> None:
+        """#5584: a library.json that does not load showed an empty library without a word.
+        The library's notice line says so from the first frame, and the file stays as it is."""
+        run = self.run_player("empty", library_damaged=True)
+        self.assert_next_ui_active(run["stdout"])
+        self.assertEqual(
+            self.library_notices(run["stdout"]),
+            ["Your library couldn't be read, so your games aren't shown. Start Nakagawa again. "
+             "If this message comes back, the library file may be damaged: add your games again."],
+            run["stdout"])
+        self.assertEqual(run["library"], {"games": []})
+
+    def test_library_that_could_not_be_read_offers_no_queue_screen(self) -> None:
+        """#5584: the queue screen lists only games in the library, so while library.json is not
+        read it would say that nothing waits. The library's line then has no Queue button."""
+        queue = json.dumps({
+            "format": "nakagawa-rebuild-queue", "schema_version": 3,
+            "titles": [{"disc_id": disc_id, "kind": "build", "state": "pending"}
+                       for disc_id in ("SCAL00000", "SCAL00001")]})
+        # More steps than the page has controls. 0x4A01 is PLAYER_UI_ID_LIBRARY_QUEUE.
+        events = ("WAIT_LAID_OUT=5000",) + ("KEY_TAB", "WAIT_MS=40") * 30
+        run = self.next_ui_run("library", events, library_damaged=True,
+                               config_files={"rebuild-queue.json": queue})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["rebuild_queue"], frames[-1]["rebuild_queue_active"],
+                          frames[-1]["rebuild_banner"]), ("2", "1", "1"), run["stdout"])
+        trail = self.focus_trail(run)
+        self.assertLess(len(set(trail)), len(trail), "Tab went around the whole page")
+        self.assertNotIn(str(0x4A01), trail)
+
     def test_interactive_start_ignores_an_unknown_option(self) -> None:
         """An old or wrong option in a shortcut, in a start that opens the launcher: named in
         the library's notice line by its name only (never its value) and in the log, then
@@ -4315,6 +4735,34 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(fits, run["stdout"])
         for right, width in fits:
             self.assertLessEqual(float(right), float(width) + 0.5, fits)
+
+    def test_next_ui_says_what_became_of_a_stopped_removals_saves(self) -> None:
+        """#6038: a removal was stopped while it deleted saves. The next start deletes the rest and the
+        library says so, also at 150 % text; with their backup gone it deletes nothing and names the
+        folder. Failing before: the folder stayed and nothing said so."""
+        head = "TEST00005-remove-20261225-120000"
+        rest = f"saves/.{head}/PSP/SAVEDATA/SAVE00/DATA.BIN"
+        gone = "backup 100 TEST00005-saves-20261225-120000-before-remove.zip"
+        for backup, says in (("no backup", "Its saves are now deleted, and there is no backup."),
+                             (gone, "Some of its saves were not deleted. They are in ")):
+            with self.subTest(backup=backup):
+                run = self.next_ui_run(
+                    "library", ("WAIT_MS=300",), wait_background=True, settings={"text_size": 150},
+                    width=960, height=540,
+                    config_files={f"../{rest}": "left",
+                                  "../saves/.nakagawa-save-delete": f"{head}\nfolder .{head}\n{backup}\n"})
+                notice = self.library_notices(run["stdout"])[-1]
+                self.assertIn("Nakagawa closed while it was removing ", notice)
+                self.assertIn(says, notice)
+                files = run["default_profile_files"]
+                assert isinstance(files, list)
+                self.assertEqual(any(name.endswith(rest) for name in files), backup == gone, files)
+                self.assertFalse(any(name.endswith("/.nakagawa-save-delete") for name in files), files)
+                fits = re.findall(r"^\[PLAYER_UI_TEST\] library_notice_fit frame=\d+ right=([0-9.]+) "
+                                  r"width=([0-9.]+)$", str(run["stdout"]), re.M)
+                self.assertTrue(fits, run["stdout"])
+                for right, width in fits:
+                    self.assertLessEqual(float(right), float(width) + 0.5, notice)
 
     def test_prepare_refuses_a_command_line_it_cannot_finish(self) -> None:
         """--prepare is a launcher's headless setup step (RecompLauncher's prepare): it needs a
@@ -4446,6 +4894,69 @@ class NativePlayerUiTests(unittest.TestCase):
         back = self.run_player("psp-fonts", ("WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"))
         self.assertEqual(self.screens(back)[-1][0], "settings", "Esc goes back to Settings")
 
+    def test_remove_imported_fonts_asks_first(self) -> None:
+        """#5592: Remove imported fonts asks on Settings > PSP fonts and in the setup wizard, with
+        Cancel focused. Enter there, Esc and the pad's B all keep the fonts and go back to the
+        same page or step, on the button. Only Remove fonts deletes them.
+        Failing before: the first press deleted every imported font."""
+        cancel, confirm = self.SETTINGS_FOCUS["back"], str(0x4519)
+        font = "fonts/v2/nkjpn.pgf"
+        for view, shown, button in (("psp-fonts", "psp_fonts", str(0x451F)),
+                                    ("wizard4", "wizard", str(0x4306))):
+            ask = ("WAIT_LAID_OUT=5000", f"MOUSE_ON={button}", "WAIT_MS=50", "MOUSE_DOWN",
+                   "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200")
+            for name, answer in (("Enter", "KEY_RETURN"), ("Esc", "KEY_ESCAPE"), ("B", "PAD_EAST")):
+                with self.subTest(view=view, answer=name):
+                    kept = self.next_ui_run(view, (*ask, answer, "WAIT_MS=200"),
+                                            imported_font=True)
+                    self.assertIn(font, kept["data_folder_files"], kept["stdout"])
+                    self.assertEqual({page for page, _ in self.screens(kept)}, {shown})
+                    trail = self.focus_trail(kept)
+                    self.assertEqual(trail[-3:], [button, cancel, button], trail)
+                    frames = kept["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["wizard_step"], frames[0]["wizard_step"])
+            with self.subTest(view=view, answer="Remove fonts"):
+                gone = self.next_ui_run(
+                    view, (*ask, "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN", "WAIT_MS=200"),
+                    imported_font=True)
+                self.assertNotIn(font, gone["data_folder_files"], gone["stdout"])
+                self.assertIn(confirm, self.focus_trail(gone))
+                self.assertEqual({page for page, _ in self.screens(gone)}, {shown})
+                self.assertNotIn(self.focus_trail(gone)[-1], (button, cancel, confirm),
+                                 "the button has nothing left to remove, so focus is elsewhere")
+
+    def test_canceling_remove_imported_fonts_shows_its_button(self) -> None:
+        """#5592, #4817: at a larger text size the button that asked is further down than the page
+        shows, and the page scrolls to it when the question is canceled.
+        Failing before: focus was back on the button, but the page had opened at its top."""
+        cancel = self.SETTINGS_FOCUS["back"]
+        for view, button, tabs, width, height in (("psp-fonts", str(0x451F), 2, 800, 480),
+                                                  ("wizard4", str(0x4306), 6, 960, 540)):
+            for name, answer in (("Cancel", "KEY_RETURN"), ("Esc", "KEY_ESCAPE"), ("B", "PAD_EAST")):
+                with self.subTest(view=view, answer=name):
+                    run = self.next_ui_run(
+                        view, ("WAIT_LAID_OUT=5000", *("KEY_TAB", "WAIT_MS=60") * tabs, "KEY_RETURN",
+                               "WAIT_MS=200", answer, "WAIT_MS=300"),
+                        imported_font=True, settings={"text_size": 150}, width=width, height=height)
+                    self.assertEqual(self.focus_trail(run)[-3:], [button, cancel, button])
+                    self.assertEqual(self.focus_rests(run, "1")[-1], (button, "1"))
+
+    def test_remove_imported_fonts_clears_a_record_without_fonts(self) -> None:
+        """#5592: an unreadable record of the imports with no font file stops Get fonts from a
+        game disc, which names Remove imported fonts, so that button works on both pages.
+        Failing before: the button was off, because it looked for font files only."""
+        record = "fonts/v2/manifest.json"
+        for view, button in (("psp-fonts", str(0x451F)), ("wizard4", str(0x4306))):
+            with self.subTest(view=view):
+                run = self.next_ui_run(
+                    view, ("WAIT_LAID_OUT=5000", f"MOUSE_ON={button}", "WAIT_MS=50", "MOUSE_DOWN",
+                           "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=50",
+                           "KEY_RETURN", "WAIT_MS=200"),
+                    invalid_font_cache=True)
+                self.assertIn(str(0x4519), self.focus_trail(run), "the question was asked")
+                self.assertNotIn(record, run["data_folder_files"], run["stdout"])
+
     @unittest.skipUnless(sys.platform == "win32", "the Windows shell's Open folder (player_host.c)")
     def test_open_folder_reports_a_folder_the_shell_could_not_open(self) -> None:
         """Audit 2026-11-17: Open folder handed the UTF-8 path to ShellExecuteA, which reads
@@ -4545,6 +5056,36 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("DISC_PICKER_FAILED: the file picker could not open: No portal is available",
                       str(run["stderr"]))
 
+    def test_back_on_an_error_card_returns_where_its_button_does(self) -> None:
+        """#5556: Esc and the controller's B leave an error card for the screen it came from, as
+        its own button does, and don't run the button's action.
+        Failing before: both opened the library from a card raised in Settings or on PSP fonts."""
+        for press in ("KEY_ESCAPE", "PAD_EAST", "KEY_RETURN"):
+            with self.subTest(card="PSP fonts", press=press):
+                run = self.next_ui_run("psp-fonts", ("WAIT_MS=100", press, "WAIT_MS=100"),
+                                       error_code="FOLDER_OPEN_FAILED")
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["error", "psp_fonts"], run["stdout"])
+            with self.subTest(card="Settings", press=press):
+                run = self.next_ui_run(
+                    "factory-reset", ("WAIT_MS=100", press, "WAIT_MS=100"),
+                    dedicated_data_root=True)
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["error", "settings"], run["stdout"])
+        for press in ("KEY_ESCAPE", "PAD_EAST"):
+            with self.subTest(card="picks again", press=press):
+                run = self.next_ui_run("error", ("WAIT_MS=100", press, "WAIT_MS=100"))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual((frames[-1]["view"], frames[-1]["picker"]), ("library", "0"),
+                                 "the way back does not open the file picker")
+            with self.subTest(card="a game's page", press=press):
+                steps = self.game_exit_steps(3, leave=press)
+                card = next(i for i, step in enumerate(steps) if step[3] == "error")
+                left = next(step for step in steps[card:] if step[3] != "error")
+                self.assertEqual((left[0], left[3]), (steps[card][0], "library"),
+                                 f"the card went back to the game's page: {steps}")
+
     def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
         """#4031: Android's picker answers Choose font files with several content://
         documents, and the launcher imported only the first. The regression build answers
@@ -4611,12 +5152,69 @@ class NativePlayerUiTests(unittest.TestCase):
                          "the token is deleted once, from the run's own store, where the PC "
                          "has a credential store")
 
+    def test_factory_reset_waits_for_the_players_own_workers(self) -> None:
+        """#5921: a pressed Reset waits for the launcher's own short jobs, with no card.
+
+        A package check that takes 1.5 s runs: Reset waits for it and then goes ahead by itself.
+        The Settings page's folder-size measurement would run for 20 s: Reset ends it and does
+        not move the folders before it has ended (Windows can't move a folder being listed).
+
+        Failing before: the check gave the FACTORY_RESET_BUSY card, and the measurement still
+        ran when the folders moved."""
+        checked = self.run_player(
+            "factory-reset", ("WAIT_ONLY_MS=100", "KEY_RIGHT", "WAIT_ONLY_MS=50", "KEY_RETURN",
+                              "WAIT_MS=4000"),
+            runtime_ready=True,
+            env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"},
+        )
+        frames = checked["frames"]
+        assert isinstance(frames, list)
+        self.assertGreaterEqual(int(frames[-1]["package_status_thread_attempts"]), 1)
+        self.assertEqual([view for view, _ in self.screens(checked)], ["confirm_factory_reset"],
+                         "no card on the way")
+        self.assertGreater(int(frames[-1]["ticks_ms"]) - int(frames[0]["ticks_ms"]), 1000,
+                           "the reset waited for the check")
+        self.assertIn("[PLAYER] Factory reset: moved ", str(checked["stdout"]))
+
+        measured = self.run_player(
+            "build-cache",
+            ("WAIT_ONLY_MS=200", "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+             "KEY_DOWN", "WAIT_MS=50", "KEY_RETURN",
+             "WAIT_VIEW=confirm_factory_reset,5000", "WAIT_LAID_OUT=5000", "KEY_RIGHT",
+             "WAIT_MS=50", "KEY_RETURN", "WAIT_MS=5000"),
+            env_extra={"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": "20000"},
+        )
+        stdout = str(measured["stdout"])
+        self.assertEqual([view for view, _ in self.screens(measured)],
+                         ["build_cache", "settings", "confirm_factory_reset"], "no card on the way")
+        ended = stdout.find("[PLAYER_UI_TEST] storage_measure ended cancelled=1")
+        moved = stdout.find("[PLAYER] Factory reset: moved ")
+        self.assertGreaterEqual(ended, 0, stdout)
+        self.assertGreater(moved, ended, "the measurement ended before the folders moved")
+
+    def test_clear_shared_library_cache_ends_the_measurement_first(self) -> None:
+        """#5921: the page measures the folder that Clear shared library cache deletes.
+
+        Failing before: the measurement still ran when the folder was deleted, which Windows
+        refuses for a folder being listed."""
+        run = self.run_player(
+            "build-cache", ("WAIT_ONLY_MS=200", "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB",
+                            "KEY_RETURN", "WAIT_ONLY_MS=300"),
+            env_extra={"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": "20000"},
+        )
+        stdout = str(run["stdout"])
+        ended = stdout.find("[PLAYER_UI_TEST] storage_measure ended cancelled=1")
+        cleared = stdout.find("Shared library cache cleared.")
+        self.assertGreaterEqual(ended, 0, stdout)
+        self.assertGreater(cleared, ended, stdout)
+
     def test_factory_reset_view_refuses_an_explicit_data_root(self) -> None:
         refused = self.run_player("factory-reset", dedicated_data_root=True)
         frames = refused["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["view"], "error")
         self.assertEqual(frames[0]["error"], "FACTORY_RESET_UNVERIFIED_ROOT")
+        self.assertEqual(frames[0]["error_retry"], "Open_data_folder")
         self.assertNotIn("Factory reset: moved", refused["stdout"])
 
     def test_next_ui_mouse_and_keyboard_reach_the_add_card(self) -> None:
@@ -4697,6 +5295,29 @@ class NativePlayerUiTests(unittest.TestCase):
         )
         self.assertEqual(self.screens(from_title), [library, title, about, title, library],
                          "Back from About returns to the title page it was opened from")
+
+    def test_next_ui_notices_opened_from_about_go_back_to_about(self) -> None:
+        """#5920: Esc, the pad's B and the page's own Back leave the third-party notices for
+        About when About opened them. Failing before: each went to Settings."""
+        open_notices = (*self.news_click(0x0F02), *self.news_click(0x3001),
+                        "WAIT_VIEW=prereq_about,5000", "WAIT_LAID_OUT=5000")
+        for back in ("KEY_ESCAPE", "PAD_EAST", "KEY_RETURN"):  # Back has the page's focus
+            with self.subTest(back=back):
+                run = self.next_ui_run(
+                    "library", (*open_notices, back, "WAIT_MS=200"),
+                    env_extra={**self.CLI_INSTALL_ROOT, "NK_UI_TEST_PAGE_TEXT": "1"})
+                self.assertNotIn("BACK TO SETTINGS", str(run["stdout"]))
+                self.assertEqual(self.screens(run)[-2:], [("prereq_about", "3"), ("library", "3")])
+                self.assertEqual(self.focus_trail(run)[-1], str(0x3001),
+                                 "the button that opened the notices has the focus again")
+        # With no CLI to read the build tools with, About says so, as Settings does: the page
+        # never opens on tools that were not read.
+        unread = self.next_ui_run(
+            "library", (*open_notices[:-2], "WAIT_VIEW=error,5000", "WAIT_LAID_OUT=5000",
+                        "KEY_ESCAPE", "WAIT_MS=200"), env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        self.assertIn("BACK TO ABOUT", str(unread["stdout"]))
+        self.assertEqual([view for view, _ in self.screens(unread)][-2:], ["error", "library"])
+        self.assertEqual(self.screens(unread)[-1], ("library", "3"))
 
     NEWS_GET = ("url=https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json "
                 "allow=raw.githubusercontent.com user_agent=NakagawaRecomp/News")
@@ -4922,6 +5543,99 @@ class NativePlayerUiTests(unittest.TestCase):
                 path = shown[len(before):-len(after)].replace("\\", "/")
                 self.assertTrue(path.endswith("/dedicated-data-root/saves/" + "".join(record.split())), path)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "this host has no named pipes")
+    def test_next_ui_saves_that_cannot_be_read_are_not_missing(self) -> None:
+        """#5948: a save folder that can't be read whole is not shown as "no saves": the card says
+        so and opens on Back up saves, which names the save it can't read. The named pipe stands
+        for any entry the folder's listing cannot size."""
+        prefix = "[PLAYER_UI_TEST] page_text "
+        unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
+        run = self.next_ui_run(
+            "library",
+            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+             "KEY_RETURN", "WAIT_MS=300"),
+            dedicated_data_root=True, save_fixture={f"{unit}/EMPTY.BIN": b""},
+            save_pipe=f"{unit}/PIPE.BIN", env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        shown = [" ".join(line[len(prefix):].split()) for line in str(run["stdout"]).splitlines()
+                 if line.startswith(prefix)]
+        self.assertTrue(any("Couldn't read all of this game's saves." in page for page in shown), shown)
+        self.assertFalse(any("No current saves found here." in page for page in shown), shown)
+        self.assertIn("The saves could not be backed up.", shown[-1])
+        self.assertIn("TEST00005_SLOT", shown[-1])
+
+    UNREAD_SAVES, NO_SAVES = "Couldn't read all of this game's saves.", "No current saves found here."
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "this host has no named pipes")
+    def test_next_ui_saves_on_the_stick_that_cannot_be_read_are_not_missing(self) -> None:
+        """#5971: the same on a ready shared stick. Mutant: the stick's answer not passed to the page."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_SAVES, "WAIT_MS=300"), dedicated_data_root=True,
+            save_fixture={"nakagawa-saves.json": self.ready_stick_bring_in_fixture()["nakagawa-saves.json"],
+                          "Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/EMPTY.BIN": b""},
+            save_pipe="Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/PIPE.BIN",
+            env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        texts = self.page_texts(run, "8")
+        self.assertIn(self.UNREAD_SAVES, texts[-1])
+        self.assertNotIn(self.NO_SAVES, " ".join(texts))
+
+    def test_next_ui_a_refused_saves_folder_is_not_empty(self) -> None:
+        """#5971: with the saves folder refused, the page doesn't know that there are none. Mutant: the
+        refusal not passed to the page."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_SAVES, "WAIT_MS=300"), dedicated_data_root=True,
+            save_fixture={".nakagawa-save-swap": b"TEST00005-backup-20261217-120000\n"},
+            env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        texts = self.page_texts(run, "8")
+        self.assertIn(self.UNREAD_SAVES, texts[-1])
+        self.assertIn("Couldn't recover your save", texts[-1])
+        self.assertNotIn(self.NO_SAVES, " ".join(texts))
+
+    def test_next_ui_saves_say_when_the_stick_has_no_record(self) -> None:
+        """#5943: with a shared stick but no nakagawa-saves.json, the Saves page names the folder
+        the file goes in and does not say that there are no saves. Enter on the control it
+        opens on (Back) changes nothing."""
+        fixture = {
+            "Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"on the stick",
+            "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"older",
+        }
+        run = self.next_ui_run(
+            "library",
+            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN",
+             "WAIT_MS=200"),
+            dedicated_data_root=True, save_fixture=dict(fixture),
+            env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        self.assertIn("BACK UP SAVES", stdout)
+        self.assertNotIn("No current saves found here.", stdout)
+        prefix = "[PLAYER_UI_TEST] saves_problem text="
+        drawn = {"".join(line[len(prefix):].split()) for line in stdout.splitlines()
+                 if line.startswith(prefix)}
+        self.assertEqual(len(drawn), 1, stdout)
+        shown = drawn.pop().replace("\\", "/")
+        self.assertTrue(shown.startswith("Thefilenakagawa-saves.jsonismissingfromyoursaves."), shown)
+        self.assertTrue(shown.endswith("/dedicated-data-root/saves"), shown)
+        self.assertEqual(run["save_fixture"], fixture)
+
+    def test_next_ui_saves_reads_again_when_the_game_ends(self) -> None:
+        """#5918: Saves opened while a game runs is read again when that game ends, and a record
+        it cannot read is a sentence on the page, its code only in the log. The damaged record
+        makes each reading leave one line. Failing before: one line, and the code on the page."""
+        run = self.next_ui_run(
+            "library",
+            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN",
+             "WAIT_MS=900", "GAME_EXIT=0", "WAIT_MS=300"),
+            dedicated_data_root=True, save_fixture={"nakagawa-saves.json": b"not a record"},
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"})
+        self.assertIn("game_exit code=0 result=PASS", run["stdout"])
+        stdout, stderr = str(run["stdout"]), str(run["stderr"])
+        self.assertEqual(stderr.count("The Saves page could not list the saves: SAVES_LAYOUT_DAMAGED: "),
+                         2, stderr)
+        prefix = "[PLAYER_UI_TEST] saves_problem text="
+        drawn = {" ".join(line[len(prefix):].split()) for line in stdout.splitlines()
+                 if line.startswith(prefix)}
+        self.assertEqual(drawn, {"The record of the shared Memory Stick (nakagawa-saves.json) is damaged."})
+
     @staticmethod
     def save_sfo(mode: int = 0) -> bytes:
         """A save's PARAM.SFO holding only SAVEDATA_PARAMS, whose first byte is the encryption mode."""
@@ -4982,6 +5696,30 @@ class NativePlayerUiTests(unittest.TestCase):
                         self.assertIn((8, 0x4426), [(int(f["next_route"]), int(f["next_focus"]))
                                                    for f in frames], "Cancel must have first focus")
 
+    def test_next_ui_add_save_answer_waits_under_a_card(self) -> None:
+        """#5909: a card opens over the Saves page while Add a save's folder window is open. The chosen
+        folder is used once the card is closed. Failing before: the answer was thrown away and the
+        page waited for ever."""
+        name = "TEST00005_SLOT"
+        with tempfile.TemporaryDirectory(prefix="picked-save-") as folder:
+            picked = Path(folder) / name
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(self.save_sfo())
+            # ASK_ADD_BUILD=card-over opens a synthetic error card over whatever shows.
+            for close in ("KEY_ESCAPE", "KEY_RETURN", "KEY_AC_BACK"):
+                with self.subTest(close=close):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                         "KEY_RETURN", "WAIT_MS=100", "ASK_ADD_BUILD=card-over", "WAIT_MS=200",
+                         f"PICK_FILE={picked}", "WAIT_MS=200", close, "WAIT_MS=300"),
+                        dedicated_data_root=True, save_fixture={},
+                    )
+                    self.assertIn(("error", "8"), self.screens(run))
+                    self.assertEqual(self.screens(run)[-1], ("library", "8"))
+                    self.assertEqual(run["save_fixture"], {
+                        ".nakagawa-stick.lock": b"", f"TEST00005/PSP/SAVEDATA/{name}/PARAM.SFO": self.save_sfo()})
+
     def test_next_ui_save_pick_completion_respects_same_frame_input(self) -> None:
         """Back wins even if the first complete copy arrives on that input frame."""
         with tempfile.TemporaryDirectory(prefix="save-input-") as folder:
@@ -5008,6 +5746,79 @@ class NativePlayerUiTests(unittest.TestCase):
                         self.assertEqual(run["save_fixture"], {})
                         self.assertEqual(self.screens(run)[-1], ("library", "2"))
 
+    # From the library: a game's page, Saves, then Add a save, which has the focus with no saves.
+    ADD_SAVE = ("KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000")
+
+    def test_of_two_open_save_pickers_only_the_newer_answer_is_used(self) -> None:
+        """#4824: Add a save is asked on one game's Saves page, the page is left with the picker
+        still open, and another game's Add a save opens a second one. Each game gets only its own
+        answer: the first is reported and adds nothing, in every order.
+        Failing before: both answers went into one slot, and the first one's folder was added to
+        the second game."""
+        with tempfile.TemporaryDirectory(prefix="two-save-picks-") as folder:
+            older, newer = Path(folder) / "OLDERSAVE", Path(folder) / "NEWERSAVE"
+            for picked in (older, newer):
+                picked.mkdir()
+                (picked / "PARAM.SFO").write_bytes(self.save_sfo())
+            for order, answers in self.PICK_ORDERS.items():
+                with self.subTest(order=order):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_LAID_OUT=60000", *self.ADD_SAVE, "KEY_ESCAPE", "WAIT_LAID_OUT=60000",
+                         "KEY_ESCAPE", "WAIT_LAID_OUT=60000", "KEY_RIGHT", "WAIT_LAID_OUT=60000",
+                         *self.ADD_SAVE, answers.format(older, newer), "WAIT_LAID_OUT=60000"),
+                        dedicated_data_root=True, save_fixture={})
+                    self.assertIn("pick_held request=1 answered", str(run["stdout"]))
+                    self.assertEqual(run["save_fixture"], {
+                        ".nakagawa-stick.lock": b"",
+                        "TEST00006/PSP/SAVEDATA/NEWERSAVE/PARAM.SFO": self.save_sfo()})
+                    self.assertEqual(self.picks_dropped(run, "save"), 1, run["stderr"])
+
+    def test_a_late_save_picker_answer_adds_nothing_to_another_games_page(self) -> None:
+        """#4651: Add a save is asked for one game and answered when another game's Saves page is
+        showing, with no request of its own. Nothing is added to either."""
+        with tempfile.TemporaryDirectory(prefix="late-save-pick-") as folder:
+            picked = Path(folder) / "LATESAVE"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(b"late")
+            run = self.next_ui_run(
+                "library",
+                ("WAIT_LAID_OUT=60000", *self.ADD_SAVE, "KEY_ESCAPE", "WAIT_LAID_OUT=60000",
+                 "KEY_ESCAPE", "WAIT_LAID_OUT=60000", "KEY_RIGHT", "WAIT_LAID_OUT=60000",
+                 "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                 f"PICK_HELD=0:{picked}", "WAIT_LAID_OUT=60000"),
+                dedicated_data_root=True, save_fixture={})
+        self.assertIn("pick_held request=0 answered", str(run["stdout"]))
+        self.assertIn("PICK_DROPPED: a late save picker reply was not used", str(run["stderr"]))
+        self.assertEqual(run["save_fixture"], {})
+        self.assertEqual(self.screens(run)[-1], ("library", "8"), "the Saves page stays open")
+
+    def test_a_save_picked_under_the_developer_log_leaves_the_page_usable(self) -> None:
+        """#4651: the picker answers while F12's developer log covers the Saves page. The answer
+        is not used, and Add a save works when the log is closed again.
+        Failing before: the page still waited for that answer and took no press but Back."""
+        with tempfile.TemporaryDirectory(prefix="covered-save-pick-") as folder:
+            picked = Path(folder) / "TEST00005_SLOT"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(self.save_sfo())
+            for answer in ("", str(picked)):
+                with self.subTest(answer="picked" if answer else "cancelled"):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_LAID_OUT=60000", *self.ADD_SAVE, "KEY_F12",
+                         "WAIT_VIEW=developer_log,60000", f"PICK_HELD=0:{answer}",
+                         "WAIT_LAID_OUT=60000", "ASSERT_VIEW=developer_log", "KEY_F12",
+                         "WAIT_VIEW=library,60000", "WAIT_LAID_OUT=60000",
+                         "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                         f"PICK_HELD=1:{picked}", "WAIT_LAID_OUT=60000"),
+                        dedicated_data_root=True, save_fixture={}, settings={"developer_mode": True})
+                    self.assertIn("PICK_DROPPED: a late save picker reply was not used",
+                                  str(run["stderr"]))
+                    self.assertEqual(run["save_fixture"], {
+                        ".nakagawa-stick.lock": b"",
+                        "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": self.save_sfo()})
+
     @staticmethod
     def ready_stick_bring_in_fixture() -> dict[str, bytes]:
         unit = "PSP/SAVEDATA/TEST00005_SLOT"
@@ -5022,6 +5833,151 @@ class NativePlayerUiTests(unittest.TestCase):
             f"Memory Stick/{unit}/PARAM.SFO": b"shared metadata",
             f"Kept copies/TEST00005/{unit}/DATA.BIN": b"earlier kept",
         }
+
+    def test_next_ui_saves_page_says_how_full_the_stick_is(self) -> None:
+        """#5716: the real Saves page reads the stick's room when it opens and draws it, and with
+        little left the sentence for what limits it and the largest folder."""
+        unit = "PSP/SAVEDATA/TEST00005_SLOT"
+        fixture = self.ready_stick_bring_in_fixture()
+        mb, gb = 1 << 20, 1 << 30
+        largest = f"The largest folders on the stick: {unit} (64 KB)."
+        # Its two files take one 32 KB cluster each.
+        cases = {
+            "room": (2 * gb, 9 * gb, "2.0 GB", None),
+            "stick": (100 * mb, 9 * gb, "100.0 MB",
+                      "Only 99.9 MB is free on the shared Memory Stick. Games can't save when it is "
+                      "full. Delete folders on it that you no longer need."),
+            "drive": (2 * gb, 200 * mb, "2.0 GB",
+                      "Only 200.0 MB is free on the drive that holds the shared Memory Stick. Games "
+                      "can't save when it is full. Free up space on that drive."),
+        }
+        for name, (size, free, holds, low) in cases.items():
+            with self.subTest(name=name):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300"),
+                    dedicated_data_root=True, save_fixture=fixture,
+                    env_extra={"NK_UI_TEST_PAGE_TEXT": "1",
+                               "NK_UI_TEST_STICK_ROOM": f"{size},{free}"})
+                stdout = run["stdout"]
+                assert isinstance(stdout, str)
+                # Compared without spaces: a line can wrap inside a path.
+                page = "".join([line for line in stdout.splitlines()
+                                if line.startswith("[PLAYER_UI_TEST] page_text ")][-1].split())
+                usage = f"The shared Memory Stick holds 64 KB of {holds}, for all games together."
+                self.assertIn("".join(usage.split()), page)
+                if low is None:
+                    self.assertNotIn("isfreeon", page)
+                else:
+                    self.assertIn("".join(f"{low} {largest}".split()), page)
+
+    def test_the_saves_page_never_waits_for_the_sticks_room(self) -> None:
+        """#5716 with #6100: the walk of the whole stick is the last thing the page's worker does. The list and
+        Bring in are there meanwhile, the line comes when the walk ends, and leaving stops the walk.
+        Mutant: the room read when the page opens, on the window's own thread."""
+        def room(hold_ms: int, *events: str) -> tuple[list[str], dict[str, object]]:
+            run = self.next_ui_run(
+                "library", (*self.OPEN_SAVES, *events), dedicated_data_root=True,
+                save_fixture=self.ready_stick_bring_in_fixture(),
+                env_extra={"NK_UI_TEST_SAVES_ROOM_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1",
+                           "NK_UI_TEST_STICK_ROOM": f"{2 << 30},{9 << 30}"})
+            return self.page_texts(run, "8"), run
+        line = "The shared Memory Stick holds 64 KB of 2.0 GB, for all games together."
+        texts, _ = room(1500, "WAIT_MS=900", "WAIT_MS=1200")
+        waiting = [text for text in texts if "BRING IN" in text and line not in text]
+        self.assertGreaterEqual(len(waiting), 2, "the page and Bring in are there during the walk")
+        self.assertNotIn(self.READING_SAVES, waiting[-1])
+        self.assertIn(line, texts[-1])
+
+        started = time.monotonic()
+        texts, run = room(60000, "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300")
+        self.assertLess(time.monotonic() - started, 40.0)
+        self.assertNotIn(line, " ".join(texts))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertNotEqual(int(frames[-1]["next_route"]), 8)
+
+    def ready_stick_restore_fixture(self, units: dict[str, bytes],
+                                    stick: dict[str, bytes]) -> dict[str, bytes]:
+        """The ready shared stick of moved_stick_fixture holding `stick` (paths below
+        PSP/SAVEDATA), and one backup of TEST00005 that holds `units`, written as the player
+        writes it: stored entries only."""
+        import io
+
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w", zipfile.ZIP_STORED) as backup:
+            for name, data in units.items():
+                backup.writestr(zipfile.ZipInfo(f"PSP/SAVEDATA/{name}", (2026, 11, 4, 14, 5, 2)), data)
+        fixture = self.moved_stick_fixture()
+        # Beside the saves folder, in the data root: player_app_save_backup_folder.
+        fixture["../titles/TEST00005/save-backups/TEST00005-saves-20261104-140501.zip"] = \
+            packed.getvalue()
+        fixture.update({f"Memory Stick/PSP/SAVEDATA/{name}": data for name, data in stick.items()})
+        return fixture
+
+    # The game's page, its Saves card, the first backup's Restore, and Confirm.
+    RESTORE_THE_BACKUP = (
+        "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+        f"KEY_DOWN_TO={0x4430},12", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+        "KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "WAIT_MS=300")
+
+    def test_restore_without_memory_reports_failure_and_keeps_the_save(self) -> None:
+        slot = "TEST00005_SLOT/DATA.BIN"
+        fixture = self.ready_stick_restore_fixture({slot: b"from backup"}, {slot: b"original"})
+        run = self.next_ui_run("library", self.RESTORE_THE_BACKUP, dedicated_data_root=True,
+                               save_fixture=fixture, env_extra={"NK_UI_TEST_SAVES_NO_MEMORY": "1"})
+        saves, frames = run["save_fixture"], run["frames"]
+        assert isinstance(saves, dict) and isinstance(frames, list)
+        self.assertEqual(saves[f"Memory Stick/PSP/SAVEDATA/{slot}"], b"original")
+        self.assertEqual(frames[-1]["error"], "SAVES_RESTORE_FAILED")
+        self.assertEqual(frames[-1]["error_title"], "Your_saves_were_not_restored")
+
+    def test_next_ui_restore_shows_its_whole_warning(self) -> None:
+        """Review of the joined tree, finding 5: a restore that leaves six saves alone and puts
+        back six that the page will not list says both lists whole. Failing before: the status
+        held 711 bytes, so the second list lost its end."""
+        left = [f"TEST00006{'L' * 34}{i:02d}" for i in range(6)]
+        put_back = [f"TEST00006{'P' * 34}{i:02d}" for i in range(6)]
+        fixture = self.ready_stick_restore_fixture(
+            {f"{name}/DATA.BIN": b"from the backup" for name in left + put_back},
+            {f"{name}/DATA.BIN": b"on the stick" for name in left})
+        run = self.next_ui_run("library", self.RESTORE_THE_BACKUP, dedicated_data_root=True,
+                               save_fixture=fixture, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        prefix = "[PLAYER_UI_TEST] page_text "
+        shown = [" ".join(line[len(prefix):].split()) for line in str(run["stdout"]).splitlines()
+                 if line.startswith(prefix)]
+        saves = run["save_fixture"]
+        assert isinstance(saves, dict)
+        for name in put_back:
+            self.assertEqual(saves[f"Memory Stick/PSP/SAVEDATA/{name}/DATA.BIN"], b"from the backup")
+        for name in left:
+            self.assertEqual(saves[f"Memory Stick/PSP/SAVEDATA/{name}/DATA.BIN"], b"on the stick")
+        self.assertIn("Not restored, because another game uses them or they are shared: " +
+                      ", ".join(f"PSP/SAVEDATA/{name}" for name in left) + ".", shown[-1])
+        self.assertIn("Restored, but this page does not list them, because another game in your "
+                      "library uses their names: " + ", ".join(put_back) + ".", shown[-1])
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to move a folder with an open file")
+    def test_next_ui_restore_that_stopped_part_way_says_how_many_it_restored(self) -> None:
+        """Review of the joined tree, finding 5: a restore that put back one save of two and then
+        stopped is not titled "Your saves were not restored". Another program has the second
+        save's file open, so its folder cannot go to Kept copies."""
+        fixture = self.ready_stick_restore_fixture(
+            {"TEST00005_NEW/DATA.BIN": b"new from the backup",
+             "TEST00005_SLOT/DATA.BIN": b"slot from the backup"},
+            {"TEST00005_SLOT/DATA.BIN": b"slot on the stick"})
+        run = self.next_ui_run(
+            "library", self.RESTORE_THE_BACKUP, dedicated_data_root=True, save_fixture=fixture,
+            hold_save_file="Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN")
+        saves = run["save_fixture"]
+        assert isinstance(saves, dict)
+        self.assertEqual(saves["Memory Stick/PSP/SAVEDATA/TEST00005_NEW/DATA.BIN"], b"new from the backup")
+        self.assertEqual(saves["Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN"], b"slot on the stick")
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["view"], "error", run["stdout"])
+        self.assertEqual(frames[-1]["error"], "SAVES_RESTORE_FAILED")
+        self.assertEqual(frames[-1]["error_title"], "Saves_restored:_1_of_2.")
 
     def test_next_ui_bring_in_cancel_preserves_ready_stick(self) -> None:
         """The real Saves route offers Bring In and defaults its question to Cancel."""
@@ -5043,6 +5999,70 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn((saves, cancel), states, run["stdout"])
                 self.assertEqual(states[-1], (saves, bring_in), run["stdout"])
                 self.assertEqual(run["save_fixture"], fixture)
+
+    @staticmethod
+    def moved_stick_fixture() -> dict[str, bytes]:
+        """A ready shared stick with no saves, as the first move leaves it for TEST00005's empty
+        old folder: the journal tells whose saves are on it, so Add a save can ask about a name."""
+        plan = (b'{"schema_version":2,"complete_legacy_scope":true,"includes_stock_discovery":false,'
+                b'"sources":[["TEST00005",0]],"units":[]}\n')
+        digest = hashlib.sha256(plan).hexdigest()
+        done = f'{{"schema_version":1,"plan_sha256":"{digest}","next_unit":0}}\n'.encode()
+        journal = ".nakagawa-migration/psp-savedata"
+        record = ".nakagawa-migration/TEST00005.json"
+        return {
+            "nakagawa-saves.json": json.dumps({
+                "schema_version": 1, "layout": "shared-memory-stick", "stick": "Memory Stick",
+                "state": "ready", "written_by": "test",
+                "sources": [{"slot": "TEST00005", "status": "moved", "record": record}],
+            }).encode("utf-8"),
+            record: f'{{"schema_version":1,"slot":"TEST00005","plan_sha256":"{digest}"}}\n'.encode(),
+            f"{journal}/plan.json": plan,
+            f"{journal}/progress.json": done,
+            f"{journal}/promotion.json": done,
+            "Memory Stick/PSP/SYSTEM/README.TXT": b"synthetic",
+        }
+
+    def test_f12_over_a_saves_question_neither_answers_nor_loses_it(self) -> None:
+        """#4651: F12's developer log over Bring In, Replace and Other Name takes the keys while it
+        is open: Right and Enter close the log, where on the question they would confirm it. The
+        question is still there after it with Cancel focused, and no save changed."""
+        with tempfile.TemporaryDirectory(prefix="f12-question-") as folder:
+            for name in ("TEST00005_SLOT", "OTHERNAME"):
+                (Path(folder) / name).mkdir()
+                (Path(folder) / name / "PARAM.SFO").write_bytes(self.save_sfo())
+            pick = f"PICK_FILE={folder}{os.sep}"
+            questions = {
+                "Bring In": (self.ready_stick_bring_in_fixture(), ("KEY_RETURN",)),
+                "Replace": ({"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"kept"},
+                            ("KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN",
+                             "WAIT_LAID_OUT=60000", f"{pick}TEST00005_SLOT")),
+                "Other Name": (self.moved_stick_fixture(),
+                               ("KEY_RETURN", "WAIT_LAID_OUT=60000", f"{pick}OTHERNAME")),
+            }
+            for name, (fixture, ask) in questions.items():
+                with self.subTest(question=name):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN",
+                         "WAIT_LAID_OUT=60000", *ask, "WAIT_LAID_OUT=60000", "WAIT_LAID_OUT=60000",
+                         "KEY_F12", "WAIT_VIEW=developer_log,60000", "WAIT_LAID_OUT=60000",
+                         "KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_VIEW=library,60000",
+                         "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000"),
+                        dedicated_data_root=True, save_fixture=fixture,
+                        settings={"developer_mode": True})
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    cancel = str(0x4426)
+                    log = [i for i, frame in enumerate(frames) if frame["view"] == "developer_log"]
+                    self.assertEqual(frames[log[0] - 1]["next_focus"], cancel, "the question asked")
+                    after = [frame["next_focus"] for frame in frames[log[-1] + 1:]]
+                    self.assertIn(cancel, after, "the question is still there")
+                    self.assertNotEqual(after[-1], cancel, "Enter on Cancel closed it")
+                    saves = run["save_fixture"]
+                    assert isinstance(saves, dict)
+                    saves.pop(".nakagawa-stick.lock", None)
+                    self.assertEqual(saves, fixture)
 
     def test_next_ui_bring_in_confirm_keeps_legacy_whole_and_refuses_busy_stick(self) -> None:
         """Confirm is the write boundary and the real interprocess lock applies there."""
@@ -5079,6 +6099,518 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(observed[f"{retained}/PARAM.SFO"], b"old metadata")
                 self.assertEqual(set(observed) - set(fixture),
                                  {intent, receipts[0], f"{retained}/DATA.BIN", f"{retained}/PARAM.SFO"})
+
+    OLDER_SAVE_SENTENCE = catalog_text("ADAPTER_LIBRARY_OLDER_SAVE_DETAIL").replace(
+        "%s", "December 15, 2025")
+
+    @staticmethod
+    def older_save_fixture(*discs: str) -> dict[str, dict]:
+        """A ready shared stick whose first move ended on 2025-12-06, and in each game's old
+        folder a save an older Nakagawa wrote there on 2025-12-15 (#5919)."""
+        moved, saved = 1765000000, 1765800000
+        slots = sorted(discs)
+        plan = ('{"schema_version":2,"complete_legacy_scope":true,"includes_stock_discovery":false,'
+                '"sources":[' + ",".join(f'["{slot}",0]' for slot in slots) + '],"units":[]}\n')
+        journal = ".nakagawa-migration/psp-savedata"
+        files = {"nakagawa-saves.json": json.dumps({
+            "schema_version": 1, "layout": "shared-memory-stick", "stick": "Memory Stick",
+            "state": "ready", "written_by": "0.1.0-dev",
+            "sources": [{"slot": slot, "status": "moved", "record": f"{journal}/plan.json"}
+                        for slot in slots],
+        }).encode("utf-8"), f"{journal}/plan.json": plan.encode("utf-8"),
+            "Memory Stick/PSP/SAVEDATA/OTHER00001/DATA.BIN": b"on the stick"}
+        times = {f"{journal}/plan.json": moved}
+        for slot in slots:
+            name = f"{slot}/PSP/SAVEDATA/{slot}_SLOT/DATA.BIN"
+            files[name] = b"older player's progress"
+            times[name] = saved
+        return {"save_fixture": files, "save_times": times}
+
+    @staticmethod
+    def page_texts(run: dict[str, object], route: str) -> list[str]:
+        """What each frame of a route drew (NK_UI_TEST_PAGE_TEXT), without its line breaks."""
+        texts, page = [], ""
+        for line in str(run["stdout"]).splitlines():
+            if line.startswith("[PLAYER_UI_TEST] page_text "):
+                page = " ".join(line[len("[PLAYER_UI_TEST] page_text "):].split())
+            elif line.startswith("[PLAYER_UI_TEST] frame=") and f" next_route={route} " in line:
+                texts.append(page)
+        return texts
+
+    def test_next_ui_older_save_shows_beside_the_state_of_the_games_build(self) -> None:
+        """#5919: a save an older Nakagawa wrote after the move is on the library card, and on the
+        game's page beside what the page says of the build, each heading with its own sentence.
+        Failing-before: with an older build the save was named nowhere, and with a build that
+        cannot be used its heading stood above the sentence about the build."""
+        hint = catalog_text("ADAPTER_LIBRARY_OLDER_SAVE")
+        builds = (
+            ("older build", {"post_build_ready": True, "package_built_by": "v0.0.1",
+                             "env": self.CLI_INSTALL_ROOT, "outdated": True},
+             "Older build", self.OUTDATED_LABEL.replace("_", " ")),
+            ("unusable build", {"incompatible_package": True, "env": {}, "outdated": False},
+             "Needs setup", None),
+        )
+        for name, options, word, sentence in builds:
+            with self.subTest(build=name):
+                options = dict(options)
+                env = {"NK_UI_TEST_PAGE_TEXT": "1", **options.pop("env")}
+                outdated = options.pop("outdated")
+                first = ((f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "KEY_ESCAPE")
+                         if outdated else ())
+                run = self.next_ui_run(
+                    "ready", (*first, "WAIT_MS=600", "KEY_RETURN", "WAIT_MS=600"),
+                    wait_background=True, dedicated_data_root=True, env_extra=env,
+                    **self.older_save_fixture("TEST00005", "TEST00006", "TEST00007", "TEST00008",
+                                              "TEST00009"), **options)
+                library = self.page_texts(run, "1")[-1]
+                page = self.page_texts(run, "2")[-1]
+                self.assertIn(hint.upper(), library.upper())
+                self.assertIn(f"{hint} {self.OLDER_SAVE_SENTENCE}".upper(), page.upper())
+                self.assertIn(word.upper(), page.upper())
+                if sentence:
+                    self.assertIn(sentence, page)
+
+    # The check for older saves stays at its first folder until the player stops it.
+    HOLD_OLDER_SAVES = {"NK_UI_TEST_HOLD_OLDER_SAVES": "1", "NK_UI_TEST_PAGE_TEXT": "1"}
+
+    def test_next_ui_window_shows_before_the_old_save_folders_are_read(self) -> None:
+        """#5919: the first folder is read after the window's first frame, the hint comes when the
+        check is done, and closing during it does not wait for the rest. Failing-before: the
+        folders were read before there was a window."""
+        fixture = self.older_save_fixture("TEST00005", "TEST00006")
+        hint = catalog_text("ADAPTER_LIBRARY_OLDER_SAVE").upper()
+        read = self.next_ui_run("library", ("WAIT_MS=500",), wait_background=True,
+                                dedicated_data_root=True,
+                                env_extra={"NK_UI_TEST_PAGE_TEXT": "1"}, **fixture)
+        stdout = str(read["stdout"])
+        started = re.findall(r"older_saves reading frames=(\d+)", stdout)
+        self.assertEqual(len(started), 1, stdout)
+        self.assertGreaterEqual(int(started[0]), 1)
+        self.assertLess(stdout.index("page_text "), stdout.index("older_saves reading"))
+        self.assertIn("older_saves found=2", stdout)
+        self.assertEqual(self.page_texts(read, "1")[-1].upper().count(hint), 2)
+        self.assertIn(b"changed-after-move", read["save_fixture"]["nakagawa-saves.json"])
+
+        held = self.next_ui_run("library", ("WAIT_MS=500",), dedicated_data_root=True,
+                                env_extra=self.HOLD_OLDER_SAVES, **fixture)
+        stdout = str(held["stdout"])
+        self.assertIn("older_saves reading", stdout)
+        self.assertIn("older_saves stopped", stdout)
+        self.assertNotIn("older_saves found", stdout)
+        self.assertNotIn(hint, " ".join(self.page_texts(held, "1")).upper())
+        self.assertEqual(held["save_fixture"], fixture["save_fixture"], "a stopped check wrote")
+
+    def test_next_ui_play_before_the_older_save_check_ends_asks_first(self) -> None:
+        """#5919: PLAY while the folders are still read looks in this game's folder first. A newer
+        save there stops the start with a card, and Play anyway starts the game."""
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=600", "KEY_RETURN", "WAIT_MS=400", "KEY_RETURN", "WAIT_MS=1000",
+                      "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1500"),
+            post_build_ready=True, dedicated_data_root=True, env_extra=self.HOLD_OLDER_SAVES,
+            **self.older_save_fixture("TEST00005", "TEST00006"))
+        stdout = str(run["stdout"])
+        self.assertIn("older_saves stopped", stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        errors = [frame["error"] for frame in frames]
+        self.assertIn("OLDER_SAVE_FOUND", errors, stdout)
+        card = errors.index("OLDER_SAVE_FOUND")
+        self.assertIn("1", [frame["launch_pending"] for frame in frames[:card]])
+        self.assertIn("December 15, 2025", stdout)
+        self.assertIn("1", [frame["launch_pending"] for frame in frames[card + 1:]],
+                      "Play anyway starts the game")
+        # The synthetic package has no real program: the start ends on the launch's own card.
+        self.assertNotIn(errors[-1], ("NONE", "OLDER_SAVE_FOUND"))
+
+    CONFIRM_BRING_IN = ("WAIT_MS=500", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+                        "KEY_RETURN", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN")
+
+    def bring_in_run(self, hold_ms: int, *events: str) -> dict[str, object]:
+        """Bring in on a drive that holds the copy for hold_ms at its first block."""
+        run = self.next_ui_run(
+            "library", (*self.CONFIRM_BRING_IN, *events), dedicated_data_root=True,
+            env_extra={"NK_UI_TEST_SAVES_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1"},
+            **self.older_save_fixture("TEST00005"))
+        self.assertIn("[PLAYER_UI_TEST] saves copying percent=", str(run["stdout"]))
+        return run
+
+    def assert_nothing_brought_in(self, run: dict[str, object]) -> None:
+        saves = run["save_fixture"]
+        assert isinstance(saves, dict)
+        before = self.older_save_fixture("TEST00005")["save_fixture"]
+        # The check for older saves notes what it found in the record, before the copy and after.
+        del before["nakagawa-saves.json"]
+        self.assertEqual({name: data for name, data in saves.items() if name in before}, before)
+        self.assertLessEqual(set(saves) - set(before), {"nakagawa-saves.json", ".nakagawa-stick.lock"})
+
+    def test_the_window_answers_while_an_older_save_is_copied(self) -> None:
+        """Bring in copied on the window's own thread: nothing was drawn and no key was taken until
+        it was done. Failing before: no frame came between the confirmation and the end."""
+        run = self.bring_in_run(1200, "WAIT_MS=1000", "WAIT_MS=900")
+        stdout, stderr = str(run["stdout"]), str(run["stderr"])
+        copying, _, after = stdout.partition("[PLAYER_UI_TEST] saves copying")
+        self.assertIn("Copying your saves", after, "the card says what happens")
+        self.assertIn("SAVES_BRING_IN BRING_IN_OK: Brought in TEST00005_SLOT.", stderr)
+        self.assertIn("Brought in TEST00005_SLOT.", after)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        drawn = [frame for frame in frames
+                 if (int(frame["next_route"]), int(frame["next_focus"])) == (8, 0x4426)]
+        # Three prove it; a busy machine draws no more.
+        self.assertGreaterEqual(len(drawn), 3, "frames are drawn during the copy, with Cancel in focus")
+        self.assertEqual(
+            run["save_fixture"]["Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN"],  # type: ignore[index]
+            b"older player's progress")
+
+    def test_cancel_and_back_stop_the_copy_of_an_older_save(self) -> None:
+        """Cancel, and Back, end a copy that would hold for a minute, and nothing of it stays."""
+        for key in ("KEY_RETURN", "KEY_ESCAPE", "PAD_EAST"):
+            with self.subTest(key=key):
+                started = time.monotonic()
+                run = self.bring_in_run(60000, "WAIT_MS=300", key, "WAIT_MS=600")
+                self.assertLess(time.monotonic() - started, 40.0)
+                self.assertIn("SAVES_BRING_IN BRING_IN_STOPPED: Canceled. Nothing was changed.",
+                              str(run["stderr"]))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual((int(frames[-1]["next_route"]), int(frames[-1]["next_focus"])),
+                                 (8, 0x4429), "the page is back, with Bring in in focus")
+                self.assert_nothing_brought_in(run)
+
+    def test_closing_during_the_copy_of_an_older_save_leaves_nothing_of_it(self) -> None:
+        """Closing stops the copy at its next block instead of waiting for its end."""
+        started = time.monotonic()
+        run = self.bring_in_run(60000, "WAIT_MS=300")
+        self.assertLess(time.monotonic() - started, 40.0)
+        self.assertIn("SAVES_BRING_IN BRING_IN_STOPPED", str(run["stderr"]))
+        self.assertNotIn("Closing without waiting for the copy", str(run["stderr"]))
+        self.assert_nothing_brought_in(run)
+
+    OPEN_SAVES = ("WAIT_MS=500", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN")
+
+    READING_SAVES = "Reading the save folder. Choose Back to cancel."
+
+    def saves_list_run(self, hold_ms: int, *events: str,
+                       list_wait_ms: int | None = None) -> tuple[str, list[str], dict[str, object]]:
+        """The Saves page of a game with a save and a backup, on a drive that takes hold_ms to list them."""
+        unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
+        backup = io.BytesIO()
+        with zipfile.ZipFile(backup, "w") as archive:
+            archive.writestr("PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN", b"backed up save")
+        run = self.next_ui_run(
+            "library", (*self.OPEN_SAVES, *events), dedicated_data_root=True,
+            save_fixture={f"{unit}/DATA.BIN": b"working save",
+                          "../titles/TEST00005/save-backups/TEST00005-saves-20261224-101112.zip":
+                          backup.getvalue()},
+            env_extra={"NK_UI_TEST_SAVES_LIST_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1",
+                       **({} if list_wait_ms is None
+                          else {"NK_UI_TEST_SAVES_LIST_WAIT_MS": str(list_wait_ms)})})
+        return str(run["stdout"]), self.page_texts(run, "8"), run
+
+    def test_the_saves_page_is_there_while_its_list_is_read(self) -> None:
+        """#6100: the page listed the saves and backups before it was drawn. Failing before: nothing said
+        that the list was still being read, and no frame came until it was."""
+        stdout, texts, run = self.saves_list_run(1200, "WAIT_MS=800", "WAIT_MS=900")
+        reading, _, _ = stdout.partition("[PLAYER_UI_TEST] saves_list read")
+        self.assertIn(self.READING_SAVES, reading)
+        waiting = [text for text in texts if self.READING_SAVES in text]
+        self.assertGreaterEqual(len(waiting), 3, "the page is drawn meanwhile")
+        for text in waiting:
+            self.assertIn("BACK UP SAVES", text)
+            for unknown in ("No saves yet", "NO BACKUPS YET", "Saves and game data use"):
+                self.assertNotIn(unknown, text, "nothing is said that is not known yet")
+        self.assertIn("Saves and game data use 12 bytes", texts[-1])
+        self.assertIn("2026-12-24 10:11:12", texts[-1])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        focus = [int(frame["next_focus"]) for frame in frames if int(frame["next_route"]) == 8]
+        self.assertIn(0x4424, focus, "Back has the focus while there is nothing else to do")
+        self.assertEqual(focus[-1], 0x4421, "then the page gives it to Back up saves")
+
+    def test_a_fast_drive_shows_no_reading_line(self) -> None:
+        """The page waits a moment for its list. With a long wait and a list that takes 0.3 s the first
+        frame has it, however busy the machine is."""
+        _, texts, _ = self.saves_list_run(300, "WAIT_MS=700", list_wait_ms=20000)
+        self.assertNotIn(self.READING_SAVES, " ".join(texts))
+        page = [text for text in texts if "BACK UP SAVES" in text]
+        self.assertIn("2026-12-24 10:11:12", page[0])
+
+    def test_nothing_says_that_the_list_has_a_backup_before_it_does(self) -> None:
+        """After Back up, on a slow drive, the page still shows the old list for a moment. What else there
+        is to say is said at once."""
+        stdout, texts, _ = self.saves_list_run(700, "WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500",
+                                               "WAIT_MS=1000")
+        first = next(text for text in texts if "Backed up. " in text + " ")
+        self.assertIn("BACKUPS 1-1 OF 1", first)
+        self.assertNotIn("It is the newest", first)
+        self.assertEqual(stdout.count("saves_list read"), 2)
+        said = [text for text in texts if "It is the newest backup in the list." in text]
+        self.assertTrue(said)
+        for text in said:
+            self.assertIn("BACKUPS 1-2 OF 2", text)
+
+    def test_the_result_of_a_restore_is_never_lost(self) -> None:
+        """On a slow drive the result is on the page at once, without what it says of the list, and a
+        player who leaves before the list is there finds the whole line in the library."""
+        unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
+        backup = io.BytesIO()
+        with zipfile.ZipFile(backup, "w") as archive:
+            archive.writestr("PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN", b"backed up save")
+        run = self.next_ui_run(
+            "library", (*self.OPEN_SAVES, "WAIT_MS=2600", "KEY_DOWN", "WAIT_MS=200", "KEY_RETURN",
+                        "WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=800",
+                        "KEY_ESCAPE", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=500"),
+            dedicated_data_root=True,
+            save_fixture={f"{unit}/DATA.BIN": b"working save",
+                          "../titles/TEST00005/save-backups/TEST00005-saves-20261224-101112.zip":
+                          backup.getvalue()},
+            env_extra={"NK_UI_TEST_SAVES_LIST_HOLD_MS": "2000", "NK_UI_TEST_PAGE_TEXT": "1"})
+        said, waits = "Restored the backup from 2026-12-24 10:11:12.", "Your saves from before are the newest backup"
+        page = [text for text in self.page_texts(run, "8") if said in text]
+        self.assertTrue(page, "the page says it before the list is there")
+        for text in page:
+            self.assertNotIn(waits, text)
+        self.assertEqual(str(run["stdout"]).count("saves_list read"), 1, "the page was left before the second list")
+        library = [text for text in self.page_texts(run, "1") if said in text]
+        self.assertTrue(library, run["stdout"])
+        self.assertIn(waits, library[-1])
+
+    def test_a_restore_says_at_once_what_it_did_not_restore(self) -> None:
+        """The warning isn't about the list, so it doesn't wait for one."""
+        stick = self.older_save_fixture("TEST00005")
+        fixture = stick["save_fixture"]
+        for files in stick.values():
+            files.pop("TEST00005/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN")  # nothing to bring in
+        fixture["Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN"] = b"working save"
+        fixture["Memory Stick/PSP/SAVEDATA/TEST00006DATA/DATA.BIN"] = b"the other game's"
+        backup = io.BytesIO()
+        with zipfile.ZipFile(backup, "w") as archive:
+            archive.writestr("PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN", b"backed up save")
+            archive.writestr("PSP/SAVEDATA/TEST00006DATA/DATA.BIN", b"an old one")
+        fixture["../titles/TEST00005/save-backups/TEST00005-saves-20261224-101112.zip"] = backup.getvalue()
+        run = self.next_ui_run(
+            "library", (*self.OPEN_SAVES, "WAIT_MS=1500", "KEY_DOWN", "WAIT_MS=200", "KEY_RETURN",
+                        "WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=700"),
+            dedicated_data_root=True, **stick,
+            env_extra={"NK_UI_TEST_SAVES_LIST_HOLD_MS": "1000", "NK_UI_TEST_PAGE_TEXT": "1"})
+        self.assertEqual(str(run["stdout"]).count("saves_list read"), 1, "the second list isn't there yet")
+        last = self.page_texts(run, "8")[-1]
+        self.assertIn("Not restored, because another game uses them or they are shared: PSP/SAVEDATA/TEST00006DATA.", last)
+        self.assertIn("The saves it replaced are in Kept copies.", last)
+
+    def test_a_second_backup_stops_the_reading_of_the_list(self) -> None:
+        stdout, texts, _ = self.saves_list_run(700, "WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
+                                               "KEY_RETURN", "WAIT_MS=1500")
+        self.assertIn("[PLAYER_UI_TEST] saves_look stopped", stdout)
+        self.assertEqual(stdout.count("saves_list read"), 2, "the first list, and the last")
+        self.assertIn("BACKUPS 1-3 OF 3", texts[-1])
+
+    def test_leaving_the_saves_page_or_closing_ends_the_reading_of_its_list(self) -> None:
+        for events in (("WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=400"), ("WAIT_MS=300",)):
+            with self.subTest(events=events):
+                started = time.monotonic()
+                stdout, _, _ = self.saves_list_run(60000, *events)
+                self.assertLess(time.monotonic() - started, 40.0)
+                self.assertNotIn("saves_list read", stdout)
+
+    def test_a_list_that_comes_during_a_question_waits_for_the_answer(self) -> None:
+        """After a backup the list is read again. A question about a row stays about that backup."""
+        stdout, texts, _ = self.saves_list_run(
+            700, "WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
+            "WAIT_MS=1200", "KEY_ESCAPE", "WAIT_MS=300")
+        asked = [text for text in texts if "Restore the backup from" in text]
+        self.assertGreaterEqual(len(asked), 2, stdout)
+        for text in asked:
+            self.assertIn("Restore the backup from 2026-12-24 10:11:12", text)
+        self.assertEqual(stdout.count("saves_list read"), 2)
+        self.assertIn("BACKUPS 1-2 OF 2", texts[-1])
+
+    def saves_look_run(self, hold_ms: int, *events: str) -> tuple[str, dict[str, object]]:
+        """The Saves page of a game with an older save, on a drive that takes hold_ms to read it."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_SAVES, *events), dedicated_data_root=True,
+            env_extra={"NK_UI_TEST_SAVES_LOOK_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1"},
+            **self.older_save_fixture("TEST00005"))
+        stdout = str(run["stdout"])
+        self.assertIn("[PLAYER_UI_TEST] saves_look reading", stdout)
+        return stdout, run
+
+    def test_the_saves_page_opens_while_the_older_folder_is_read(self) -> None:
+        """#6085: the page read the whole older folder before it was drawn. Now it shows its rows at
+        once and answers, and the offer comes when the look has it. Failing before: there was no look
+        beside the page."""
+        stdout, run = self.saves_look_run(1500, "WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=200", "KEY_RIGHT",
+                                          "WAIT_MS=1800")
+        reading, _, after = stdout.partition("[PLAYER_UI_TEST] saves_look found=TEST00005_SLOT")
+        self.assertIn(" next_route=8 ", reading)
+        meanwhile = reading.partition("[PLAYER_UI_TEST] saves_look reading")[2]
+        self.assertIn("BACK UP SAVES", meanwhile)
+        self.assertNotIn("BRING IN", meanwhile, "nothing is offered before it is known")
+        self.assertIn("BRING IN", after)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        focus = [int(frame["next_focus"]) for frame in frames if int(frame["next_route"]) == 8]
+        self.assertGreater(len(set(focus)), 1, "the page took the keys meanwhile")
+        self.assertNotIn(0x4429, focus, "the offer takes no focus that was moved")
+
+    def test_an_untouched_saves_page_gives_the_offer_the_focus(self) -> None:
+        stdout, run = self.saves_look_run(300, "WAIT_MS=900")
+        self.assertIn("saves_look found=TEST00005_SLOT", stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((int(frames[-1]["next_route"]), int(frames[-1]["next_focus"])), (8, 0x4429))
+
+    def test_leaving_the_saves_page_or_closing_ends_the_look_in_the_older_folder(self) -> None:
+        for ends, events in (("left", ("WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=400")),
+                             ("stopped", ("WAIT_MS=300",))):
+            with self.subTest(ends=ends):
+                started = time.monotonic()
+                stdout, _ = self.saves_look_run(60000, *events)
+                self.assertLess(time.monotonic() - started, 40.0)
+                self.assertNotIn("saves_look found", stdout)
+                self.assertIn(f"[PLAYER_UI_TEST] saves_look {ends}", stdout)
+
+    def saves_work_run(self, kind: str, hold_ms: int, *events: str) -> dict[str, object]:
+        """Back up, Restore or Add a save on a drive that holds the copy at its first block."""
+        unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
+        initial = {f"{unit}/PARAM.SFO": self.save_sfo(), f"{unit}/DATA.BIN": b"working save"}
+        # Beside the saves folder.
+        zip_name = "../titles/TEST00005/save-backups/TEST00005-saves-20261224-101112.zip"
+        backup = io.BytesIO()
+        with zipfile.ZipFile(backup, "w") as archive:
+            for folder in ("PSP/", "PSP/SAVEDATA/", "PSP/SAVEDATA/TEST00005_SLOT/"):
+                archive.writestr(folder, b"")
+            archive.writestr("PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN", b"backed up save")
+        with tempfile.TemporaryDirectory(prefix="saves-work-") as folder:
+            picked = Path(folder) / "TEST00005_NEW"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(self.save_sfo())
+            (picked / "DATA.BIN").write_bytes(b"picked save")
+            keys = {
+                "back up": ("KEY_RETURN",),
+                "restore": ("KEY_DOWN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300", "KEY_RIGHT",
+                            "WAIT_MS=200", "KEY_RETURN"),
+                "add": ("KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", f"PICK_FILE={picked}"),
+            }[kind]
+            run = self.next_ui_run(
+                "library", (*self.OPEN_SAVES, "WAIT_MS=600", *keys, *events), dedicated_data_root=True,
+                save_fixture={**initial, **({zip_name: backup.getvalue()} if kind == "restore" else {})},
+                env_extra={"NK_UI_TEST_SAVES_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1"})
+        self.assertIn("[PLAYER_UI_TEST] saves copying percent=", str(run["stdout"]))
+        run["initial"] = initial
+        run["backups"] = [Path(name).name for name in run["dedicated_files"]  # type: ignore[attr-defined]
+                          if "save-backups" in str(name)]
+        return run
+
+    def test_the_window_answers_while_saves_are_backed_up_restored_or_added(self) -> None:
+        """#6086: the three copied on the window's own thread. Failing before: no frame came between
+        the button and the end."""
+        for kind, says, name in (("back up", "Backed up. It is the newest backup in the list.", ""),
+                                 ("restore", "2026-12-24 10:11:12", "2026-12-24 10:11:12"),
+                                 ("add", "TEST00005_NEW", "TEST00005_NEW")):
+            with self.subTest(kind=kind):
+                run = self.saves_work_run(kind, 900, "WAIT_MS=900", "WAIT_MS=700")
+                after = str(run["stdout"]).partition("[PLAYER_UI_TEST] saves copying")[2]
+                self.assertIn("Copying your saves", after)
+                self.assertIn(name, after)
+                # Android deletes its copy of the picked folder once nobody holds the pick.
+                self.assertIn(f" pick_held={int(kind == 'add')}", after.splitlines()[0])
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertGreaterEqual(
+                    sum((int(f["next_route"]), int(f["next_focus"])) == (8, 0x4426) for f in frames), 3,
+                    "frames are drawn during the copy, with Cancel in focus")
+                self.assertIn(says, self.page_texts(run, "8")[-1])
+                self.assertNotIn("Copying your saves", self.page_texts(run, "8")[-1])
+                saves = run["save_fixture"]
+                assert isinstance(saves, dict)
+                folder = "TEST00005/PSP/SAVEDATA/"
+                self.assertEqual(saves[folder + "TEST00005_SLOT/DATA.BIN"],
+                                 b"backed up save" if kind == "restore" else b"working save")
+                self.assertEqual(saves.get(folder + "TEST00005_NEW/DATA.BIN"),
+                                 b"picked save" if kind == "add" else None)
+
+    def test_cancel_back_and_closing_stop_the_work_on_the_saves(self) -> None:
+        for kind in ("back up", "restore", "add"):
+            for events in (("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=600"),
+                           ("WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=600"), ("WAIT_MS=300",)):
+                with self.subTest(kind=kind, events=events):
+                    started = time.monotonic()
+                    run = self.saves_work_run(kind, 60000, *events)
+                    self.assertLess(time.monotonic() - started, 40.0)
+                    if len(events) > 1:
+                        self.assertIn("Canceled. Nothing was changed.", self.page_texts(run, "8")[-1])
+                    self.assertNotIn("Closing without waiting", str(run["stderr"]))
+                    saves = run["save_fixture"]
+                    assert isinstance(saves, dict)
+                    saves.pop(".nakagawa-stick.lock", None)
+                    self.assertEqual(saves, run["initial"])
+                    self.assertEqual(run["backups"], ["TEST00005-saves-20261224-101112.zip"]
+                                     if kind == "restore" else [])
+
+    def test_closing_lets_go_of_the_picked_folder_after_the_copy_has_ended(self) -> None:
+        """Android deletes its copy of the picked folder once the launcher lets go of it. Failing before:
+        a quit let go first and told the copy to stop afterwards, which could add what was left."""
+        stdout = str(self.saves_work_run("add", 60000, "WAIT_MS=300", "QUIT")["stdout"])
+        copying = stdout.partition("[PLAYER_UI_TEST] saves copying")[2]
+        self.assertIn("[PLAYER_UI_TEST] save_folder released copying=0", copying)
+        self.assertNotIn("save_folder released copying=1", copying)
+
+    def test_next_ui_bring_in_stops_the_older_save_check_and_drops_the_hint(self) -> None:
+        """#5919: Bring in during the check stops it and is never refused as busy; the brought-in
+        save's hint is gone at once, and the check starts again."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+                        "KEY_RETURN", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN",
+                        "WAIT_MS=500"),
+            dedicated_data_root=True, env_extra=self.HOLD_OLDER_SAVES,
+            **self.older_save_fixture("TEST00005"))
+        self.assertIn("SAVES_BRING_IN BRING_IN_OK", str(run["stderr"]))
+        stdout = str(run["stdout"])
+        self.assertGreaterEqual(stdout.count("older_saves reading"), 2, stdout)
+        self.assertGreaterEqual(stdout.count("older_saves stopped"), 2, stdout)
+        self.assertEqual(run["save_fixture"]["Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN"],
+                         b"older player's progress")
+
+    def test_next_ui_sets_a_refused_save_aside(self) -> None:
+        """#4850: the Saves page offers Set this save aside for the save the last run could not
+        use. It asks first with Cancel focused, and confirmed it moves the whole folder, bytes
+        unchanged, to a kept folder beside the game's own; without a refused save the same keys
+        change nothing."""
+        unit = "PSP/SAVEDATA/TEST00005_SLOT"
+        files = {"PARAM.SFO": b"broken metadata", "DATA.BIN": b"data", ".nakagawa-prev-DATA.BIN": b"old"}
+        fixture = {f"TEST00005/{unit}/{name}": data for name, data in files.items()}
+        saves, aside, cancel, confirm = 8, 0x4438, 0x4426, 0x4425
+        for refused, answer in ((True, "confirm"), (True, "cancel"), (False, "confirm")):
+            with self.subTest(refused=refused, answer=answer):
+                keys = (("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN") if answer == "confirm"
+                        else ("KEY_ESCAPE",))
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                     "KEY_DOWN", "WAIT_MS=100",
+                     *(("KEY_RETURN", "WAIT_MS=200", *keys) if refused else ()), "WAIT_MS=200"),
+                    dedicated_data_root=True, save_fixture=fixture,
+                    env_extra={"NK_UI_TEST_REFUSED_SAVE": "TEST00005_SLOT"} if refused else None)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                shown = [(int(frame["next_route"]), int(frame["next_focus"])) for frame in frames]
+                self.assertEqual((saves, aside) in shown, refused, run["stdout"])
+                self.assertEqual((saves, cancel) in shown, refused, run["stdout"])
+                observed = run["save_fixture"]
+                assert isinstance(observed, dict)
+                observed.pop(".nakagawa-stick.lock", None)
+                if not refused or answer == "cancel":
+                    self.assertEqual(observed, fixture)
+                    continue
+                self.assertIn((saves, confirm), shown, run["stdout"])
+                roots = {name.split("/", 1)[0] for name in observed}
+                self.assertEqual(len(roots), 1, observed)
+                root = roots.pop()
+                self.assertRegex(root, r"^TEST00005-aside-\d{8}-\d{6}$")
+                self.assertEqual(observed, {f"{root}/{unit}/{name}": data
+                                            for name, data in files.items()})
+                self.assertNotEqual(shown[-1], (saves, aside), "the button goes with the save")
 
     def test_next_ui_settings_tab_opens_by_mouse_keyboard_and_controller(self) -> None:
         """#1281: Settings has a visible SETTINGS tab, and the menu prompt opens it."""
@@ -5330,8 +6862,8 @@ class NativePlayerUiTests(unittest.TestCase):
         record keeps the hashes and the tier. With no import it is compared with the bundled
         list (assets/redump), where a synthetic disc is not listed: UNKNOWN, never a pass. A
         test build without the bundled list staged beside it leaves the disc unchecked. The
-        worker is held for a moment: the library draws frames meanwhile, with the check
-        running."""
+        worker is held until the library has drawn two frames with the check running: after a
+        fixed 700 ms a busy computer had drawn one."""
         with tempfile.TemporaryDirectory(prefix=".disc-check-", dir=ROOT) as tmp:
             iso_path = Path(tmp) / "synthetic.iso"
             create_test_iso_with_executables(
@@ -5346,14 +6878,14 @@ class NativePlayerUiTests(unittest.TestCase):
                      f"<rom name=\"synthetic.iso\" size=\"{len(iso)}\" crc=\"{crc}\" "
                      f"sha1=\"{sha1}\"/></game>\n</datafile>\n")
         events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
-                  "KEY_RETURN", "WAIT_MS=2000")
+                  "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_DISC_CHECK=30000")
         bundled = (PLAYER_EXE.parent / "assets" / "redump" / "redump-psp.zip").is_file()
         unlisted = ("UNKNOWN", "bundled") if bundled else ("NOT_CHECKED", "none")
         for listed, (tier, source) in ((True, ("VERIFIED_RETAIL", "imported")), (False, unlisted)):
             with self.subTest(listed=listed):
                 run = self.next_ui_run("library", events, drop_bytes=("source-owned.iso", iso),
                                        disc_list=disc_list if listed else None,
-                                       env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "700"})
+                                       env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "shown"})
                 frames = run["frames"]
                 stdout = run["stdout"]
                 assert isinstance(frames, list) and isinstance(stdout, str)
@@ -5400,14 +6932,16 @@ class NativePlayerUiTests(unittest.TestCase):
         "enhanced_on_screen": str((0x63 << 24) + 0x510),
         "enhanced_advanced": str((0x63 << 24) + 0x514),
         "pacing": str(0x4502), "texpack_choose": str(0x455A), "title_render_scale": str(0x4535),
-        "texpack_remove": str(0x455B),
+        "texpack_remove": str(0x455B), "texpack_zip": str(0x4713),
         "launcher_music": str(0x4557), "music_volume_down": str(0x4558),
         "music_volume_up": str(0x4559),
         "save_backups_down": str(0x45BA), "save_backups_up": str(0x45BB),
+        "performance": str(0x45E2), "performance_toggle": str(0x45E3),
+        "pause_in_background": str(0x45C9),
     }
-    # From Resolution, Down passes VSync, fullscreen, scaling, Play mode and Auto save backups
-    # before entering the button row at Third-party notices.
-    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 6
+    # From Resolution, Down passes VSync, fullscreen, scaling, Play mode, Auto save backups, Performance
+    # mode and Pause in background before entering the button row at Third-party notices.
+    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 8
 
     def focus_trail(self, run: dict[str, object]) -> list[str]:
         """The controls the next UI focused, with repeats collapsed."""
@@ -5422,6 +6956,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # The nickname editor's Save and Skip (or Cancel), and Settings > Nickname (#2197).
     NICKNAME_SAVE = str(0x4560)
     NICKNAME_SKIP = str(0x4561)
+    NICKNAME_KEY_Q = str(0x457A)  # PLAYER_UI_ID_NICKNAME_KEY_BASE and the q's place
     SETTINGS_NICKNAME = str(0x4562)
     # A Windows build (#4896) has a Discord status row between Developer mode and Nickname on
     # Settings > Online and developer: one more Down to pass it, and one more control in a
@@ -5429,6 +6964,10 @@ class NativePlayerUiTests(unittest.TestCase):
     SETTINGS_DISCORD = str(0x4556)
     DISCORD_ROW_DOWNS = ("KEY_DOWN", "WAIT_MS=50") if sys.platform == "win32" else ()
     DISCORD_ROW_FOCUS = (str(0x4556),) if sys.platform == "win32" else ()
+    # The Steam artwork row (#2810), only where Add to Steam can work.
+    STEAM_ART_HOST = sys.platform == "win32" or sys.platform.startswith("linux")
+    STEAM_ART_ROW_DOWNS = ("KEY_DOWN", "WAIT_MS=50") if STEAM_ART_HOST else ()
+    STEAM_ART_ROW_FOCUS = (str(0x45D0),) if STEAM_ART_HOST else ()
 
     def test_next_ui_first_launch_nickname_prompt(self) -> None:
         """#2197: the first launch asks for a nickname once. Skip (Esc) keeps the neutral
@@ -5490,6 +7029,66 @@ class NativePlayerUiTests(unittest.TestCase):
         saved = capped["settings"]
         assert isinstance(saved, dict)
         self.assertEqual(saved.get("nickname"), "x" * 32, "the editor keeps the first 32 bytes")
+
+    def test_next_ui_other_actions_wait_for_the_nickname_question(self) -> None:
+        """#4650: while the first-launch nickname prompt or the editor in Settings is open, F12 and
+        Select + R do not open the developer log and a dropped file does not open under it. The
+        dropped file opens as soon as the question is answered, and F12 works again.
+        Failing before: the log or the file's card replaced the page behind the question."""
+        editor = ("WAIT_MS=100", *self.DISCORD_ROW_DOWNS, "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100")
+        openings: tuple[tuple[str, tuple[str, ...], dict[str, object], str], ...] = (
+            ("nickname-prompt", ("WAIT_MS=300",), {"developer_mode": True}, "library"),
+            ("online-settings", editor, {"developer_mode": True, "nickname_asked": True},
+             "online_settings"),
+        )
+        disc, folder = "DROP_FILE=Z:/dropped/missing.iso", "DROP_FILE=Z:/dropped/folder"
+        long_path = "DROP_FILE=Z:/" + "folder/" * 80 + "missing.iso"
+        batch = ("DROP_BEGIN", disc, "DROP_FILE=Z:/dropped/second.iso", "DROP_COMPLETE")
+        log = "developer_log"
+        cases: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
+            # name, the action, then what shows once the question is closed, its error, what waits
+            ("F12", ("KEY_F12",), "", "NONE", "0"),
+            ("Select + R", ("PAD_BACK_HOLD", "PAD_RIGHT_SHOULDER", "PAD_BACK_UP"), "", "NONE", "0"),
+            ("disc", (disc,), "error", "SOURCE_NOT_FOUND", "1"),
+            ("folder", (folder,), "error", "SOURCE_NOT_FOUND", "1"),
+            ("long path", (long_path,), "error", "DISC_PATH_TOO_LONG", "0"),
+            ("two discs", batch, "error", "SOURCE_NOT_FOUND", "2"),
+        )
+        for view, opening, settings, page in openings:
+            for name, action, after, error, waiting in cases:
+                with self.subTest(view=view, action=name):
+                    asked = (*opening, *action, "WAIT_MS=100")
+                    run = self.next_ui_run(view, (*asked, "KEY_ESCAPE", "WAIT_MS=200"),
+                                           settings=settings)
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    during = [f for f in frames if int(f["script_step"]) <= len(asked)]
+                    self.assertEqual({f["view"] for f in during}, {page}, run["stdout"])
+                    self.assertEqual(during[-1]["drop_pending"], waiting)
+                    self.assertEqual(frames[-1]["view"], after or page)
+                    self.assertEqual(frames[-1]["error"], error)
+                    # Only the first of several opens; the others wait for the library, as always.
+                    self.assertEqual(frames[-1]["drop_pending"], "1" if waiting == "2" else "0")
+            with self.subTest(view=view, action="F12 after the answer"):
+                run = self.next_ui_run(
+                    view, (*opening, "KEY_ESCAPE", "WAIT_MS=200", "KEY_F12", "WAIT_MS=100"),
+                    settings=settings)
+                self.assertEqual([shown for shown, _ in self.screens(run)], [page, log])
+
+    def test_next_ui_a_late_disc_reply_leaves_the_nickname_editor_alone(self) -> None:
+        """#4650: a disc picker asked for on the library that answers only while Settings' nickname
+        editor is open changes nothing, then or after the editor closes."""
+        run = self.next_ui_run(
+            "library",
+            ("KEY_O", "WAIT_MS=100", "KEY_S", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+             *self.TO_SETTINGS_BUTTONS, "KEY_LEFT", "KEY_RETURN", "WAIT_MS=100",
+             *self.DISCORD_ROW_DOWNS, "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",
+             "PICK_FILE=Z:/picked/missing.iso", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=200"))
+        self.assertIn("pick_file answered", str(run["stdout"]))
+        self.assertIn(self.NICKNAME_KEY_Q, self.focus_trail(run))
+        self.assertEqual([view for view, _ in self.screens(run)],
+                         ["library", "settings", "online_settings"])
+        self.assertIn("PICK_DROPPED", str(run["stderr"]))
 
     # What the owner's report (#4758) is about: nothing that goes online, deletes or records is on
     # unless the player turned it on.
@@ -5589,6 +7188,44 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual([view for view, _ in self.screens(run)],
                                  ["settings", "online_settings"])
                 self.assert_nothing_on(run)
+
+    @staticmethod
+    def settings_sentences(run: dict[str, object]) -> list[str]:
+        """What the line above the main Settings page's prompt bar said, each time it changed,
+        without the empty line of the first frame, before anything has focus."""
+        said = re.findall(r"^\[PLAYER_UI_TEST\] settings_help text=(.*?)\r?$", str(run["stdout"]), re.M)
+        return said[1:] if said and not said[0] else said
+
+    def test_next_ui_settings_says_what_the_row_does(self) -> None:
+        """#4546: the main Settings page says in one sentence what the row the player is at does.
+        It follows the arrow keys, a controller and the mouse, a key takes over from a mouse that
+        rests on a row, and the page's buttons, which are no settings, say nothing. Under touch,
+        which shows no focus, it is empty until a row is touched and then stays with it."""
+        catalog = (ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        rows = dict(re.findall(r'^#define NK_UI_EN_SETTINGS_HELP_(\w+) "(.*)"$', catalog, re.M))
+        self.assertGreaterEqual(len(rows), 15)
+        # Play mode uses the current mode's description. The library starts in Authentic.
+        rows["PLAY_MODE"] = "The original game, as close to a real PSP as possible."
+        self.assertEqual(len(set(rows.values())), len(rows), "no two rows share a sentence")
+        focus = self.SETTINGS_FOCUS
+        run = self.next_ui_run("settings", (
+            "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_MS=60", "PAD_DPAD_DOWN", "WAIT_MS=60",
+            f"MOUSE_ON={focus['launcher_music']}", "WAIT_MS=60", "KEY_DOWN", "WAIT_MS=60",
+            f"MOUSE_ON={focus['save_backups_up']}", "WAIT_MS=60") + self.TO_SETTINGS_BUTTONS +
+            ("WAIT_MS=200",))
+        self.assertEqual(self.settings_sentences(run)[:7], [
+            rows["RESOLUTION"], rows["VSYNC"], rows["GAME_FULLSCREEN"], rows["LAUNCHER_MUSIC"],
+            rows["SCALING"], rows["SAVE_BACKUPS"], rows["PLAY_MODE"]])
+        self.assertEqual(self.settings_sentences(run)[-1], "", "a page button says nothing")
+        # The tap at the prompt bar's empty left end makes touch the active input.
+        touched = self.next_ui_run("settings", (
+            "WAIT_LAID_OUT=5000", "MOUSE_MOVE=100,692", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200",
+            f"MOUSE_ON={focus['vsync']}", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200",
+            f"MOUSE_ON={focus['music_volume_up']}", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200"))
+        said = self.settings_sentences(touched)
+        self.assertEqual(said[0], rows["RESOLUTION"], "before the first touch, focus names the row")
+        self.assertEqual([said[1], said[-1]], ["", rows["MUSIC_VOLUME"]])
+        self.assertIn(rows["VSYNC"], said)
 
     def press_then_change_page(self, start_view: str, press: int, change: tuple[str, ...],
                                release: int, *, env: dict[str, str] | None = None,
@@ -5690,7 +7327,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(run["frames"][-1][name], "1")  # type: ignore[index]
 
     def test_mouse_on_refuses_a_control_outside_the_window(self) -> None:
-        """#4832: MOUSE_ON refuses a laid-out control below the window until it is scrolled in."""
+        """#4832: MOUSE_ON refuses a laid-out control below the window, or behind the page's
+        foot, until it is scrolled in."""
         settings = {"text_size": 150, "reduce_motion": True}
         compact = {"width": 800, "height": 480}
         laid_out = ("WAIT_LAID_OUT=5000",)
@@ -5702,7 +7340,19 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn(f"MOUSE_ON control={cheat_db} outside window", str(run["stderr"]))
         self.assertIn("Invalid synthetic event script", str(run["stderr"]), run["stdout"])
 
-        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        rows_below = ((8 if os.name == "nt" else 7) +
+                      len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))
+        # Inside the window, but behind the page's foot: a click there would land on the foot, as
+        # it did in the Windows runs of the Cancel test below. With both the Discord and the Steam
+        # artwork row Cheats is below the window, and Show news, the row before it, is there.
+        behind = (self.SETTINGS_NEWS if self.DISCORD_ROW_FOCUS and self.STEAM_ART_ROW_FOCUS
+                  else self.SETTINGS_CHEATS)
+        hidden = self.next_ui_run("online-settings", laid_out + (f"MOUSE_ON={behind}",),
+                                  settings={"reduce_motion": True}, expect_failure=True, timeout=60,
+                                  width=1280, height=720)
+        self.assertIn(f"MOUSE_ON control={behind} scrolled out of sight",
+                      str(hidden["stderr"]))
+
         scroll = ("KEY_DOWN", "WAIT_MS=40") * rows_below + laid_out
         visible = self.next_ui_run("online-settings", laid_out + scroll + aim,
                                     settings=settings, **compact)
@@ -5976,19 +7626,20 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(stale_frames[0]["online_play"], "0")
 
         # Focus moves Developer -> (Discord status, on Windows) -> Nickname -> Online play ->
-        # Local play -> Download cover art -> News -> Cheats.
+        # Local play -> Download cover art -> (Steam artwork, on Windows and Linux) -> News -> Cheats.
         order = self.next_ui_run(
             "online-settings",
             ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
             ("KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50",
-             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=100"),
+             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50") + self.STEAM_ART_ROW_DOWNS +
+            ("KEY_DOWN", "WAIT_MS=100"),
             settings={"nickname": "Player", "nickname_asked": True},
         )
         self.assertEqual(
             self.focus_trail(order),
             [focus["developer"], *self.DISCORD_ROW_FOCUS, self.SETTINGS_NICKNAME,
              focus["online_play"], focus["local_play_toggle"], focus["cover_art"],
-             self.SETTINGS_NEWS, self.SETTINGS_CHEATS],
+             *self.STEAM_ART_ROW_FOCUS, self.SETTINGS_NEWS, self.SETTINGS_CHEATS],
         )
 
     # The nickname editor's on-screen keyboard (#2197): its first letter, q, is where it opens.
@@ -6043,6 +7694,35 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual("adhoc_list_request=" in str(picker["stdout"]), transport,
                                  picker["stdout"])
                 self.assertEqual(reason in drawn(picker), not transport, drawn(picker))
+
+    def test_next_ui_online_pages_say_what_their_choices_do(self) -> None:
+        """#5920: the Online play card says that TURN ON ends Local play, only while that is on;
+        the server list says that TURN ON saves the choice; and where achievements can't run the
+        page points to its own rows, not to Settings. Failing before: none of it was said."""
+        ends = catalog_text("SETTINGS_ONLINE_CONSENT_LOCAL_PLAY_ENDS")
+        off = {"nickname": "Player", "nickname_asked": True}
+        local = {**off, "local_play": True, "local_play_address": "192.168.1.20",
+                 "local_play_consent": "192.168.1.20"}
+        env = {"NK_UI_TEST_PAGE_TEXT": "1"}
+
+        def drawn(run: dict[str, object]) -> str:
+            return [line for line in str(run["stdout"]).splitlines()
+                    if line.startswith("[PLAYER_UI_TEST] page_text ")][-1]
+
+        for settings, said in ((local, True), (off, False)):
+            with self.subTest(local_play=said):
+                card = self.next_ui_run("online-play-settings",
+                                        ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"),
+                                        settings=settings, env_extra=env)
+                self.assertEqual(self.screens(card)[-1][0], "online_play_card")
+                self.assertEqual(ends in drawn(card), said, drawn(card))
+        servers = self.next_ui_run("online-play-servers", ("WAIT_MS=200",), settings=off,
+                                   env_extra=env)
+        self.assertIn("TURN ON saves it. A game connects when it goes online.", drawn(servers))
+        page = self.next_ui_run("online-settings", ("WAIT_MS=200",), settings=off, env_extra=env)
+        self.assertNotIn("in Settings", drawn(page))
+        if os.name != "nt":
+            self.assertIn(catalog_text("SETTINGS_ONLINE_FEATURES_BELOW"), drawn(page))
 
     def test_next_ui_player_counts(self) -> None:
         """#5842: with Online play on, by a card that said so, the selected server alone is asked
@@ -6139,7 +7819,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
             # Read to its end, this file takes 6 steps of 1 s; PLAY comes in the first.
             run = self.next_ui_run(
-                "ready", (*self.PLAY_READY_TITLE, "KEY_RETURN", "WAIT_MS=7000"),
+                "ready", ("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_PACKAGE_STATUS=OK,30000",
+                          "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=7000"),
                 post_build_ready=True, wait_background=True, settings=on,
                 env_extra={**env, "NK_UI_TEST_ADHOC_STATUS_READ_MS": "1000",
                            "NK_UI_TEST_SLOW_START_MS": "6500"})
@@ -6545,7 +8226,7 @@ class NativePlayerUiTests(unittest.TestCase):
         medium = lines[-1]
         self.assertEqual(medium["note"],
                          "Medium is used in Enhanced and Ace, with crisp text and FSR 1 on. "
-                         "Authentic uses your settings.")
+                         "Authentic always draws at 1x.")
         settings = run["settings"]
         assert isinstance(settings, dict)
         self.assertEqual(settings.get("graphics_preset"), "medium", "two steps: Low, then Medium")
@@ -6581,7 +8262,7 @@ class NativePlayerUiTests(unittest.TestCase):
         ultra = lines[4]
         self.assertIn("Ultra is used in Enhanced and Ace", ultra["note"])
         self.assertIn("with crisp text, FSR 1 and full 32-bit color on", ultra["note"])
-        self.assertIn("Authentic uses your settings", ultra["note"])
+        self.assertIn("Authentic always draws at 1x", ultra["note"])
         self.assertIn("with crisp text on and FSR 1 off", lines[3]["note"])
         self.assertEqual((lines[-1]["note"],), ("",),
                          "an edited row makes the preset Custom and its note goes")
@@ -6607,6 +8288,56 @@ class NativePlayerUiTests(unittest.TestCase):
                 settings = run["settings"]
                 assert isinstance(settings, dict)
                 self.assertEqual(settings.get("save_backup_keep"), expected)
+
+    def test_next_ui_settings_pause_in_background_is_saved(self) -> None:
+        """#5865: the row under Performance mode turns the saved setting on and off again, and
+        shows the value it has."""
+        for initial, expected in ((False, True), (True, False)):
+            with self.subTest(initial=initial):
+                run = self.next_ui_run(
+                    "settings",
+                    ("WAIT_MS=100",) + ("KEY_DOWN",) * 7 + ("KEY_RETURN", "WAIT_MS=100"),
+                    settings={"pause_in_background": initial},
+                )
+                self.assertEqual(self.focus_trail(run)[-1],
+                                 self.SETTINGS_FOCUS["pause_in_background"])
+                settings = run["settings"]
+                assert isinstance(settings, dict)
+                self.assertIs(settings.get("pause_in_background"), expected)
+        still = {"reduce_motion_choice": "on", "nickname_asked": True}
+        off, _ = self.bare_screenshot("settings", {**still, "pause_in_background": False})
+        same, _ = self.bare_screenshot("settings", {**still, "pause_in_background": False})
+        on, _ = self.bare_screenshot("settings", {**still, "pause_in_background": True})
+        self.assertTrue(off == same, "two pictures of the same settings differ")
+        self.assertTrue(off != on, "the row draws the same switch for off and on")
+
+    def test_next_ui_settings_say_when_they_could_not_be_saved(self) -> None:
+        """#5585: a change that could not be saved looked saved. Settings says so once the
+        change fails, and after Done the library does too."""
+        warning = ("Your settings couldn't be saved, so your changes will be lost when Nakagawa "
+                   "closes. Free up some space, then choose Done in Settings to try again.")
+        run = self.next_ui_run(
+            "settings",
+            ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100") + self.TO_SETTINGS_BUTTONS
+            + ("KEY_LEFT", "KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_MS=100"),
+            settings_unwritable=True,
+        )
+        self.assertIn(f"[PLAYER_UI_TEST] next_ui_settings_notice {warning}", str(run["stdout"]))
+        self.assertEqual(self.library_notices(run["stdout"]), [warning], run["stdout"])
+
+    def test_next_ui_settings_done_saves_what_could_not_be_saved(self) -> None:
+        """#5585: the notice says to choose Done once the settings can be saved. Done saves them,
+        and the library it goes to has no notice left."""
+        run = self.next_ui_run(
+            "settings",
+            ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "SETTINGS_WRITABLE")
+            + self.TO_SETTINGS_BUTTONS
+            + ("KEY_LEFT", "KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_MS=100"),
+            settings_unwritable=True,
+        )
+        self.assertIn("[PLAYER_UI_TEST] next_ui_settings_notice Your settings couldn't be saved",
+                      str(run["stdout"]))
+        self.assertEqual(self.library_notices(run["stdout"]), [], run["stdout"])
 
     def test_next_ui_settings_changes_are_saved_and_done_returns(self) -> None:
         """#1302: Settings in the next UI runs the same handlers and saves each change."""
@@ -6658,6 +8389,7 @@ class NativePlayerUiTests(unittest.TestCase):
     SETTINGS_NEWS = str(0x4513)
     SETTINGS_CHEATS = str(0x4565)
     SETTINGS_ACHIEVEMENTS = str(0x455C)
+    SETTINGS_ACHIEVEMENTS_ACCOUNT = str(0x455D)
 
     ACHIEVEMENTS_AGREE = str(0x45B5)
     ACHIEVEMENTS_NOT_NOW = str(0x455F)
@@ -6665,6 +8397,9 @@ class NativePlayerUiTests(unittest.TestCase):
     ACHIEVEMENTS_PASSWORD = str(0x45B1)
     ACHIEVEMENTS_SIGN_IN = str(0x45B2)
     ACHIEVEMENTS_SIGN_IN_CANCEL = str(0x45B3)
+    ACHIEVEMENTS_ACCOUNT = str(0x455D)
+    ACHIEVEMENTS_STAY = str(0x45C5)
+    ACHIEVEMENTS_SIGN_OUT = str(0x45C6)
 
     def achievements_said(self, run: dict[str, object]) -> list[str]:
         """The RetroAchievements status lines a run showed. Nothing turns it on in the run, nor
@@ -6692,7 +8427,7 @@ class NativePlayerUiTests(unittest.TestCase):
         focus = self.SETTINGS_FOCUS
         to_switch = (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                      ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                     ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                     ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS)) +
                      ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         not_now = self.next_ui_run("settings", to_switch + ("KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(not_now)
@@ -6705,9 +8440,10 @@ class NativePlayerUiTests(unittest.TestCase):
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
         self.assertEqual(
-            trail[at - 7 - len(self.DISCORD_ROW_FOCUS):at + 2],
+            trail[at - 7 - len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS):at + 2],
             [focus["developer"], *self.DISCORD_ROW_FOCUS, self.SETTINGS_NICKNAME,
              focus["online_play"], focus["local_play_toggle"], self.SETTINGS_COVER_ART,
+             *self.STEAM_ART_ROW_FOCUS,
              self.SETTINGS_NEWS, self.SETTINGS_CHEATS, self.SETTINGS_ACHIEVEMENTS,
              self.ACHIEVEMENTS_NOT_NOW],
             "the keyboard reaches the Achievements switch, and the card opens on NOT NOW")
@@ -6811,11 +8547,13 @@ class NativePlayerUiTests(unittest.TestCase):
             "achievements-sign-in",
             ("WAIT_MS=100", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100",
              "KEY_ESCAPE", "WAIT_MS=100", "FOCUS_LOST", "WAIT_MS=100", "FOCUS_GAINED",
-             "WAIT_MS=100", *(("KEY_DOWN", "WAIT_MS=100") * 2), "KEY_RETURN", "WAIT_MS=200"))
+             "WAIT_MS=100", *(("KEY_DOWN", "WAIT_MS=100") * 2),
+             "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(run)
         self.assertEqual(said, ["Sign in to connect."],
                          "nothing is sent, and no sign-in is even attempted")
         trail = self.focus_trail(run)
+        self.assertIn(self.ACHIEVEMENTS_USERNAME, trail)
         at = trail.index(self.ACHIEVEMENTS_USERNAME)
         self.assertEqual(trail[at + 2:at + 5],
                          [self.ACHIEVEMENTS_USERNAME, self.ACHIEVEMENTS_PASSWORD,
@@ -6848,13 +8586,18 @@ class NativePlayerUiTests(unittest.TestCase):
         """Settings, then Online and developer, then a press on the Achievements switch."""
         return (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                 ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS)) +
                 ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
 
     def achievements_sign_in_from_files(self, answer: bytes | None,
-                                        final_url: str | None = None) -> dict[str, object]:
+                                        final_url: str | None = None,
+                                        then: tuple[str, ...] = (),
+                                        unlock_queue: bytes | None = None,
+                                        award: bytes | None = None) -> dict[str, object]:
         """One run (#4760): the Achievements switch, AGREE, then the sign-in form filled in and
-        sent. The sign-in's answer is the file login2.json holding answer (no file when None);
+        sent, and the steps in then, if any, with unlock_queue as the unlocks saved before it and
+        award as the server's answer to each (none: it does not answer).
+        The sign-in's answer is the file login2.json holding answer (no file when None);
         final_url, when given, is where the transport says the answer came from. The run sends
         one request, prints neither the password nor the token, and finds no token stored."""
         steps = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
@@ -6862,17 +8605,21 @@ class NativePlayerUiTests(unittest.TestCase):
                              "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
                              "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
                              "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200",
-                             "KEY_RETURN", "WAIT_MS=2000")
+                             "KEY_RETURN", "WAIT_MS=2000") + then
         with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
             folder = Path(tmp)
             if answer is not None:
                 (folder / "login2.json").write_bytes(answer)
+            if award is not None:
+                (folder / "awardachievement.json").write_bytes(award)
             env = {"NK_UI_TEST_ACH_DIR": str(folder)}
             if final_url is not None:
                 env["NK_UI_TEST_ACH_FINAL_URL"] = final_url
-            run = self.next_ui_run("settings", steps, env_extra=env)
+            run = self.next_ui_run("settings", steps, env_extra=env, saved_unlocks=unlock_queue)
         stdout = str(run["stdout"])
         requests = re.findall(r"\[PLAYER_UI_TEST\] ach_request (.*)", stdout)
+        if unlock_queue is not None:
+            requests = [line for line in requests if self.ACH_SIGN_IN_REQUEST.fullmatch(line)]
         self.assertEqual(len(requests), 1, f"one sign-in sends one request: {requests}")
         self.assertRegex(requests[0], r"\A" + self.ACH_SIGN_IN_REQUEST.pattern + r"\Z",
                          "the sign-in's POST to the API host, only that host allowed, with the "
@@ -6949,6 +8696,145 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("[PLAYER_UI_TEST] ach_", str(refused_run["stdout"]),
                          "and nothing is sent or stored")
 
+    @staticmethod
+    def saved_unlock_queue(player: str, achievements: tuple[int, ...]) -> bytes:
+        """unlock-queue.bin (nk_achievements.c ach_queue_encode) with these unlocks of player."""
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\n" + player.encode(),
+                            usedforsecurity=False).hexdigest()
+        return (b"NKRAQ001" + struct.pack("<II", 2, len(achievements)) + owner.encode() +
+                b"".join(b"0123456789abcdef" * 2 + struct.pack("<IQ", number, 1_780_000_000)
+                         for number in achievements))
+
+    def test_next_ui_achievements_sign_out_asks_while_unlocks_wait(self) -> None:
+        """#5595: with unlocks not sent yet, Sign out asks first. Its focus starts on STAY SIGNED
+        IN; that and Esc keep the account and the unlocks, and only the question's SIGN OUT
+        discards them. With nothing waiting, one press signs out.
+
+        Failing before: one press signed out and discarded them."""
+        # The sign-in form goes back to the account's row (#5914).
+        to_account = ("WAIT_MS=100",)
+        press = ("KEY_RETURN", "WAIT_MS=200")
+        signed_in = ["Sign in to connect.", "Signing in.", "Signed in."]
+        run = self.achievements_sign_in_from_files(
+            self.ACH_LOGIN_OK, unlock_queue=self.saved_unlock_queue("player_one", (11, 12)),
+            then=(*to_account, *press, *press, *press, "KEY_ESCAPE", "WAIT_MS=200",
+                  *press, "KEY_RIGHT", "WAIT_MS=100", *press))
+        trail = self.focus_trail(run)
+        at = trail.index(self.ACHIEVEMENTS_STAY) - 1
+        self.assertEqual(
+            trail[at:],
+            [self.ACHIEVEMENTS_ACCOUNT, self.ACHIEVEMENTS_STAY,
+             self.ACHIEVEMENTS_ACCOUNT, self.ACHIEVEMENTS_STAY,
+             self.ACHIEVEMENTS_ACCOUNT, self.ACHIEVEMENTS_STAY, self.ACHIEVEMENTS_SIGN_OUT,
+             self.ACHIEVEMENTS_ACCOUNT],
+            "STAY SIGNED IN, then Esc, go back to the account's row; the third time SIGN OUT")
+        self.assertEqual(self.achievements_statuses(run),
+                         [*signed_in, "Signed out. 2 unsent unlocks were discarded."])
+
+        plain = self.achievements_sign_in_from_files(self.ACH_LOGIN_OK, then=(*to_account, *press))
+        self.assertNotIn(self.ACHIEVEMENTS_STAY, self.focus_trail(plain))
+        self.assertEqual(self.achievements_statuses(plain), [*signed_in, "Signed out."])
+
+    def test_next_ui_achievements_cancel_ends_only_the_forms_own_sign_in(self) -> None:
+        """#5920: leaving the sign-in form while the automatic sign-in with the stored token is
+        on its way leaves that one alone; leaving it after its own SIGN IN ends that one, and
+        its token is not kept. Failing before: Cancel ended the automatic one too ("Sign-in
+        canceled."), and games earned nothing until the player signed in again."""
+        agree = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN")
+        fill = ("WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN", "WAIT_MS=100", "KEY_DOWN",
+                "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN",
+                "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200")
+        leave = ("KEY_ESCAPE", "WAIT_VIEW=online_settings,5000", "WAIT_MS=1000")
+        # The page opens at its top (#4817), and with Windows' Discord row the Achievements row is
+        # then partly behind the foot: the wheel brings it into view, as a player's would.
+        to_foot = ("WAIT_LAID_OUT=5000", "MOUSE_MOVE=640,300", "MOUSE_WHEEL=-8", "WAIT_MS=200")
+        with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+            (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+            env = {"NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_ACH_HOLD_FOR_FORM": "1"}
+            stored = self.next_ui_run(
+                "settings",
+                (*agree, "WAIT_VIEW=online_settings,5000", "WAIT_LAID_OUT=5000",
+                 # AGREE goes back to the Achievements row (#5914); the account row is under it.
+                 "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
+                 "WAIT_VIEW=achievements_sign_in,5000", "WAIT_MS=200", *leave),
+                env_extra={**env, "NK_UI_TEST_ACH_STORED_TOKEN": self.ACH_TOKEN}, **self.TALL)
+            own = self.next_ui_run("settings", (*agree, *fill, *leave), env_extra=env, **self.TALL)
+            # The form signs in; Off and AGREE then sign in with the token it stored, and the
+            # form, opened and left while that is on its way, did not start this one either.
+            again = self.next_ui_run(
+                "settings",
+                (*agree, *fill, "WAIT_VIEW=online_settings,5000", "WAIT_MS=500",
+                 *to_foot, *self.news_click(self.SETTINGS_ACHIEVEMENTS), "WAIT_MS=200",
+                 *to_foot, *self.news_click(self.SETTINGS_ACHIEVEMENTS), "WAIT_MS=200",
+                 "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=online_settings,5000",
+                 "WAIT_MS=200", *to_foot, *self.news_click(self.SETTINGS_ACHIEVEMENTS_ACCOUNT),
+                 "WAIT_VIEW=achievements_sign_in,5000", "WAIT_MS=200", *leave),
+                env_extra={**env, "NK_UI_TEST_ACH_HOLD_FOR_FORM": "2"}, **self.TALL)
+        self.assertEqual(self.achievements_statuses(stored),
+                         ["Sign in to connect.", "Signing in.", "Signed in."])
+        self.assertEqual(self.achievements_statuses(own),
+                         ["Sign in to connect.", "Signing in.", "Sign-in canceled."])
+        self.assertNotIn("ach_credential write", str(own["stdout"]))
+        self.assertEqual(self.achievements_statuses(again),
+                         ["Sign in to connect.", "Signing in.", "Signed in.",
+                          "RetroAchievements is off.", "Signing in.", "Signed in."])
+
+    def test_next_ui_unsent_unlocks_survive_every_way_out_but_sign_out(self) -> None:
+        """#5595: what the saved queue holds after each way out of Sign out's question, and after
+        the other way to stop, the Achievements switch. Only the question's SIGN OUT empties it.
+
+        Failing before: the press on the account's row had emptied it already, whatever came next.
+        The switch kept the unlocks before, too."""
+        def press(control: int | str) -> tuple[str, ...]:
+            return (f"MOUSE_ON={control}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
+                    "WAIT_MS=300")
+
+        # The sign-in form goes back to the account's row (#5914); the switch is over it.
+        asked = ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200")
+        waiting = self.saved_unlock_queue("player_one", (11, 12))
+        for way, steps, kept in (
+                ("Stay signed in", (*asked, *press(self.ACHIEVEMENTS_STAY)), True),
+                ("Escape", (*asked, "KEY_ESCAPE", "WAIT_MS=200"), True),
+                ("the mouse's Back button", (*asked, "MOUSE_X1_DOWN", "MOUSE_X1_UP", "WAIT_MS=200"),
+                 True),
+                ("the controller's B", (*asked, "PAD_EAST", "WAIT_MS=200"), True),
+                ("closing Nakagawa", asked, True),
+                ("the Achievements switch", ("WAIT_MS=100", "KEY_UP", "WAIT_MS=100", "KEY_RETURN",
+                                             "WAIT_MS=200"), True),
+                ("Sign out", (*asked, *press(self.ACHIEVEMENTS_SIGN_OUT)), False)):
+            with self.subTest(way=way):
+                run = self.achievements_sign_in_from_files(self.ACH_LOGIN_OK, then=steps,
+                                                           unlock_queue=waiting)
+                self.assertEqual(self.ACHIEVEMENTS_STAY in self.focus_trail(run),
+                                 way != "the Achievements switch", "the question came first")
+                said = self.achievements_statuses(run)[-1]
+                if kept:
+                    self.assertEqual(run["unlock_queue"], waiting)
+                    self.assertNotIn("Signed out", said)
+                else:
+                    self.assertEqual(run["unlock_queue"],
+                                     b"NKRAQ001" + struct.pack("<II", 2, 0) + b"0" * 32)
+                    self.assertEqual(said, "Signed out. 2 unsent unlocks were discarded.")
+
+    def test_next_ui_sign_out_question_follows_the_unlocks_that_are_sent(self) -> None:
+        """#5595: unlocks go on being sent while Sign out's question is open, and it says how many are
+        left, not how many there were when it opened. The unlocks are of one number in many games, so
+        that the one answer the test's server has is right for each, and they are sent one by one."""
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\nplayer_one").hexdigest()
+        count = 256
+        waiting = (b"NKRAQ001" + struct.pack("<II", 2, count) + owner.encode() +
+                   b"".join(hashlib.md5(b"synthetic game %d" % game).hexdigest().encode() +
+                            struct.pack("<IQ", 5501, 1_780_000_000) for game in range(count)))
+        run = self.achievements_sign_in_from_files(
+            self.ACH_LOGIN_OK, unlock_queue=waiting,
+            award=json.dumps({"Success": True, "AchievementID": 5501, "Score": 0, "SoftcoreScore": 5,
+                              "AchievementsRemaining": 1}).encode(),
+            then=("KEY_RETURN", "WAIT_MS=1000", "KEY_ESCAPE", "WAIT_MS=100"))
+        said = [int(left) for left in re.findall(r"sign_out_question unsent=(\d+)", str(run["stdout"]))]
+        self.assertGreater(len(said), 1, "the question's number changed while it was open")
+        self.assertEqual(said, sorted(said, reverse=True), "and only went down")
+
     # #1316: why a title earns nothing (player_state.c achievements_block_reason).
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.
     ACHIEVEMENTS_CHEATS_REASON = "Cheats are on, and a changed game earns nothing."
@@ -6956,19 +8842,22 @@ class NativePlayerUiTests(unittest.TestCase):
     ACHIEVEMENTS_MOVED_REASON = "Achievements don't work in this game yet."
     # Settings > Online and developer. Tab goes by the order the hub declares its controls in,
     # whatever the window and text size (the arrows go by position, which Larger text moves):
-    # nineteen stops from Resolution to Online and developer.
-    TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 19), "KEY_RETURN",
+    # twenty-one stops from Resolution to Online and developer.
+    TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 21), "KEY_RETURN",
                       "WAIT_MS=100", "WAIT_LAID_OUT=5000")
     OPEN_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
     # Tab follows declaration order at every text size. Before an Ace package is found,
-    # SAVES, CHEATS and BACK precede Play mode. With Ace, those three come between Play
-    # mode and Enhanced options on a ready title.
+    # SAVES, CHEATS and BACK precede Play mode: four Tabs from PLAY. With Ace, those three and
+    # Build for Android (#4915) come between Play mode and Enhanced options on a ready title.
+    # The FONTS card, which a game in Authentic shows while PSP fonts are missing, adds two stops
+    # after BACK: Get fonts and Hide.
     TITLE_TO_PLAY_MODE = ("KEY_TAB", "WAIT_MS=80") * 4
-    ACE_TO_OPTIONS = ("KEY_TAB", "WAIT_MS=80") * 4
+    ACE_TO_OPTIONS = ("KEY_TAB", "WAIT_MS=80") * 5
     # The packaged TEST00006's page with Ace chosen on it, so its 60 FPS game-logic package is
     # what it would launch: Play mode steps Authentic, Enhanced, Ace (as the Enhanced walks do).
     # Authentic shows Get fonts and Hide between the actions and Play mode.
-    OPEN_TITLE_ACE = (*OPEN_TITLE, *TITLE_TO_PLAY_MODE, *(("KEY_TAB", "WAIT_MS=80") * 2),
+    # Build for Android stands between BACK and those (#4915).
+    OPEN_TITLE_ACE = (*OPEN_TITLE, *TITLE_TO_PLAY_MODE, *(("KEY_TAB", "WAIT_MS=80") * 3),
                       *(("KEY_RETURN", "WAIT_MS=120") * 3), "WAIT_MS=200")
 
     @staticmethod
@@ -7011,6 +8900,71 @@ class NativePlayerUiTests(unittest.TestCase):
                                   settings={"achievements_enabled": True, "cheats": True})
         said = self.achievements_lines(online, "settings")
         self.assertTrue(said and said[-1] == self.ACHIEVEMENTS_CHEATS_REASON, said)
+
+    def test_next_ui_achievements_reason_of_one_start_goes_with_it(self) -> None:
+        """#5729: signed in, a game that earns nothing with cheats on or with its 60 FPS game logic
+        is started and never comes up. Its reason is said meanwhile, and the account's line is back
+        after it. Failing before: the reason stayed on the row in Settings with no game running.
+        The reason of a game loaded elsewhere takes the same way (test_player_state.c)."""
+        steps = ("WAIT_MS=300", "KEY_F1", "WAIT_VIEW=settings,5000",
+                 *self.achievements_switch_steps(), "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
+                 "WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                 "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN", "WAIT_MS=100", "KEY_DOWN",
+                 "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN",
+                 "WAIT_MS=200", "KEY_RETURN", "WAIT_VIEW=online_settings,10000",
+                 "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_ESCAPE", "WAIT_VIEW=library,5000",
+                 "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",  # TEST00006's page
+                 "KEY_RETURN", "WAIT_VIEW=error,10000", "WAIT_MS=200",
+                 "KEY_ESCAPE", "WAIT_VIEW=library,5000", "KEY_F1", "WAIT_VIEW=settings,5000",
+                 *self.TO_ONLINE_PAGE, "WAIT_VIEW=online_settings,5000", "WAIT_MS=200")
+        cases: dict[str, dict[str, object]] = {
+            self.ACHIEVEMENTS_CHEATS_REASON: {"settings": {"cheats": True}},
+            self.ACHIEVEMENTS_TIMING_REASON: {
+                "ace_ready": True, "settings": {"title_play": {"TEST00006": {"mode": "ace"}}},
+                "enhancement_packages": {"TEST00006": "display-smoke-v1"}},
+        }
+        for reason, options in cases.items():
+            with self.subTest(reason=reason), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                run = self.next_ui_run("ready", steps, post_build_ready=True, wait_background=True,
+                                       env_extra={"NK_UI_TEST_ACH_DIR": tmp}, **options)
+                self.assertEqual(self.achievements_statuses(run),
+                                 ["Sign in to connect.", "Signing in.", "Signed in.", reason, "Signed in."])
+                row = self.achievements_lines(run, "settings")
+                # Settings says that cheats are on for as long as they are.
+                cheats = reason == self.ACHIEVEMENTS_CHEATS_REASON
+                self.assertEqual(row[-1], reason if cheats else "Signed in.", row)
+                if not cheats:
+                    self.assertNotIn(reason, row)
+
+    def test_next_ui_achievements_settings_after_game_exit(self) -> None:
+        """#5729: the signed-in account row outlives each game's reason for earning nothing."""
+        for reason in (self.ACHIEVEMENTS_MOVED_REASON, self.ACHIEVEMENTS_TIMING_REASON,
+                       self.ACHIEVEMENTS_CHEATS_REASON):
+            with self.subTest(reason=reason):
+                moved = reason == self.ACHIEVEMENTS_MOVED_REASON
+                cheats = reason == self.ACHIEVEMENTS_CHEATS_REASON
+                disc = "UCUS98701" if moved else "TEST00006"
+                settings: dict[str, object] = {"achievements_enabled": True, "cheats": cheats}
+                options: dict[str, object] = {}
+                if moved:
+                    options.update(library_titles=1, library_first_disc_id=disc)
+                elif not cheats:
+                    settings["title_play"] = {disc: {"mode": "ace"}}
+                    options.update(ace_ready=True, enhancement_packages={disc: "display-smoke-v1"})
+                # Cheats also have a global reason until the switch is turned off.
+                switch_off = (f"KEY_DOWN_TO={self.SETTINGS_CHEATS},12", "KEY_RETURN") if cheats else ()
+                run = self.next_ui_run(
+                    "library" if moved else "ready",
+                    ("ASSERT_GAME_RUNNING", "KEY_F1", "WAIT_VIEW=settings,5000", *self.TO_ONLINE_PAGE,
+                     "WAIT_VIEW=online_settings,5000", "GAME_EXIT=0", *switch_off, "WAIT_LAID_OUT=5000"),
+                    settings=settings, wait_background=True, post_build_ready=not moved,
+                    env_extra={"NK_UI_TEST_ACHIEVEMENTS": "signed-in", "NK_UI_TEST_GAME_RUNNING": disc},
+                    **options)
+                self.assertIn("game_exit code=0 result=PASS", str(run["stdout"]))
+                self.assertEqual(self.achievements_statuses(run), [reason, "Signed in."])
+                self.assertEqual(self.achievements_lines(run, "settings"), [reason, "Signed in."])
 
     def test_next_ui_achievements_say_they_do_not_work_in_hot_shots_tennis_yet(self) -> None:
         """#5659: its title file loads the game at address 0, where a RetroAchievements condition
@@ -7087,6 +9041,72 @@ class NativePlayerUiTests(unittest.TestCase):
                 else:
                     self.assertEqual(dropped, [], run["stderr"])
                     self.assertEqual(run["unlock_queue"], saved)
+
+    # The sign-in form filled in and sent, from the Achievements switch's card.
+    ACHIEVEMENTS_SIGN_IN_STEPS = (
+        "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=achievements_sign_in,5000",
+        "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
+        "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+        "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN",
+        "WAIT_VIEW=online_settings,10000", "WAIT_MS=300")
+
+    def test_next_ui_sign_in_during_a_game_promises_tracking_only_where_it_comes(self) -> None:
+        """#6031: the sign-in names a restart only for a running game that would track achievements
+        after it. Failing before: it did so for every running game, also for one where achievements
+        don't work yet, with cheats on, and for a game that is not in the library."""
+        restart, plain = "Signed in. Restart this game to start tracking.", "Signed in."
+        for running, cheats, expected in (("TEST00005", False, restart), ("UCUS98701", False, plain),
+                                          ("TEST00005", True, plain), ("TEST00099", False, plain)):
+            with self.subTest(running=running, cheats=cheats), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                run = self.next_ui_run(
+                    "settings", (*self.achievements_switch_steps(), *self.ACHIEVEMENTS_SIGN_IN_STEPS,
+                                 "WAIT_MS=1000", "GAME_EXIT=0", "WAIT_MS=300"),
+                    library_titles=1, settings={"cheats": cheats},
+                    library_first_disc_id="UCUS98701" if running == "UCUS98701" else "TEST00005",
+                    env_extra={"NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_GAME_RUNNING": running})
+                self.assertIn("game_exit code=0 result=PASS", str(run["stdout"]))
+                statuses = self.achievements_statuses(run)
+                self.assertEqual(statuses[:3], ["Sign in to connect.", "Signing in.", expected])
+                self.assertEqual(restart in statuses, expected == restart, statuses)
+
+    def test_next_ui_a_new_sign_in_looks_for_unsupported_unlocks_at_once(self) -> None:
+        """#6031: a disc image that took more than a second to fail puts off the next look for
+        saved unlocks of a game that achievements don't work in (#5811). A new sign-in does not
+        wait for it, since it sends at once: with the drive back the unlock is dropped, and with
+        the drive still away the wait starts small again.
+
+        Failing before: nothing. Without the first of the two resets at the sign-in's end the
+        second sign-in looks at nothing; without the other its wait is twice as long."""
+        sfo, eboot = b"synthetic PARAM.SFO", b"synthetic EBOOT.BIN"
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\nplayer_one").hexdigest()
+        saved = (b"NKRAQ001" + struct.pack("<II", 2, 1) + owner.encode() +
+                 hashlib.md5(sfo + eboot).hexdigest().encode() + struct.pack("<IQ", 7001, 1_700_000_000))
+        # With the keys: on Windows the page is a row longer, and the switch can be scrolled out of sight.
+        switch = ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000")
+        for slow, waits in ((1, ["30000", "0"]), (2, ["30000", "30000"])):
+            with self.subTest(slow=slow), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                folder = Path(tmp)
+                (folder / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                disc = folder / "tennis.iso"
+                synthetic_art_iso(disc, include_picture=False, source_executable=eboot, param_sfo=sfo)
+                run = self.next_ui_run(
+                    "settings", (*self.achievements_switch_steps(), *self.ACHIEVEMENTS_SIGN_IN_STEPS,
+                                 # The form goes back to the account's row (#5914), under the switch.
+                                 "WAIT_MS=1500", "KEY_UP", "WAIT_MS=100",
+                                 *switch,   # off
+                                 *switch, "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",   # on again
+                                 "WAIT_VIEW=online_settings,10000", "WAIT_MS=2500"),
+                    library_titles=1, library_first_disc_id="UCUS98701",
+                    library_first_fields={"iso_path": str(disc)}, saved_unlocks=saved,
+                    env_extra={"NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_ACH_SLOW_DISCS": str(slow)}, **self.TALL)
+                self.assertEqual(self.achievements_statuses(run).count("RetroAchievements is off."), 1,
+                                 run["stdout"])
+                self.assertEqual(re.findall(r"unsupported_look wait_ms=(\d+)", str(run["stdout"])), waits)
+                self.assertEqual("1 saved unlock of UCUS98701 dropped, not sent" in str(run["stderr"]),
+                                 slow == 1, run["stderr"])
 
     # The smallest window at the largest text size, and the common window at design size.
     ACHIEVEMENTS_WHOLE_WINDOWS = ((960, 540, 150), (1280, 720, 100))
@@ -7315,12 +9335,12 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_motion_tab_changes_frame_pacing(self) -> None:
         """Frame pacing keeps its fps_cap values under Enhanced > Motion: E moves from Picture
-        to the Motion tab, Down from the tab is Smooth motion and then Frame pacing, and the
-        select button, Right or Left switches it between PSP timing and no extra cap."""
+        to the Motion tab, Down from the tab is Smooth motion, Low latency and then Frame pacing,
+        and the select button, Right or Left switches it between PSP timing and no extra cap."""
         focus = self.SETTINGS_FOCUS
         to_pacing = (("WAIT_MS=100",) + ("KEY_DOWN",) * 4 +
                      ("KEY_RETURN", "WAIT_MS=120", "KEY_E", "WAIT_MS=100") +
-                     ("KEY_DOWN", "WAIT_MS=50") * 2)
+                     ("KEY_DOWN", "WAIT_MS=50") * 3)
         for name, keys, saved_cap in (("select", ("KEY_RETURN",), 0), ("right", ("KEY_RIGHT",), 0),
                                       ("left twice", ("KEY_LEFT", "WAIT_MS=80", "KEY_LEFT"), -1)):
             with self.subTest(keys=name):
@@ -7328,9 +9348,10 @@ class NativePlayerUiTests(unittest.TestCase):
                     "settings", to_pacing + keys + ("WAIT_MS=120", "KEY_ESCAPE", "WAIT_MS=120"),
                     settings={"fps_cap": -1, "enhanced": {"default": "enhanced"}},
                 )
-                self.assertEqual(self.focus_trail(run)[-5:],
+                self.assertEqual(self.focus_trail(run)[-6:],
                                  [focus["preset"], focus["enhanced_motion"],
-                                  self.enhanced_row_focus(5), focus["pacing"], focus["ace_open"]],
+                                  self.enhanced_row_focus(5), self.enhanced_row_focus(23),
+                                  focus["pacing"], focus["ace_open"]],
                                  "the shoulder key focuses Motion; its rows are under it")
                 settings = run["settings"]
                 assert isinstance(settings, dict)
@@ -7837,18 +9858,19 @@ class NativePlayerUiTests(unittest.TestCase):
     # Settings > Enhanced as the page shows it: each tab's name on the strip and the parts on
     # it from the top (PlayerEnhancedPart numbers), with each part's settings key.
     ENHANCED_GROUPS = (
-        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1)),
-        ("Motion", (5,)),
+        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1, 24)),
+        ("Motion", (5, 23)),
         ("Sound", (6, 18)),
         ("Controls", (10,)),
         ("On-screen", (2, 3)),
-        ("Advanced", (7, 8, 11, 16, 17)),
+        ("Advanced", (7, 8, 11, 16, 17, 25, 26)),
     )
     ENHANCED_TABS = ("enhanced_picture", "enhanced_motion", "enhanced_sound",
                      "enhanced_controls", "enhanced_on_screen", "enhanced_advanced")
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
-                          "pad", "shadow", "peak", "texscale", "smart2d", "depth")
+                          "pad", "shadow", "peak", "texscale", "smart2d", "depth", "wideshape",
+                          "latency", "hdr", "ffspeed", "lines")
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
 
     def test_next_ui_enhanced_preset_edit_uses_the_displayed_value(self) -> None:
@@ -7898,6 +9920,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(same["settings_json"], untouched["settings_json"],
                          "and writes nothing")
 
+    def test_next_ui_enhanced_rows_say_when_a_session_found_no_support(self) -> None:
+        """#2298, #2299: once a session reported that this display or driver cannot do HDR output or
+        Low latency, that part's row on the page says that it has no effect, and the other
+        part's row keeps its own sentence."""
+        own = {"latency": "Less delay between your button press and the picture. Needs VSync.",
+               "hdr": "Shows the game on an HDR display. The number sets how bright white is."}
+        no_effect = {"latency": "Has no effect with this graphics driver.",
+                     "hdr": "Has no effect: HDR is off or your display doesn't have it."}
+        for option, part in (("low_latency", "latency"), ("hdr", "hdr")):
+            for state in ("unavailable", "on"):
+                with self.subTest(option=option, state=state):
+                    run = self.next_ui_run(
+                        "settings", self.OPEN_ENHANCED, settings={"enhanced": {"default": "enhanced"}},
+                        env_extra={"NK_UI_TEST_SESSION_EVENT":
+                                   f"BOOT_EVENT phase=display_option option={option} state={state}"})
+                    page = self.enhanced_pages(run)[-1]
+                    other = "hdr" if part == "latency" else "latency"
+                    self.assertEqual(page[f"{other}_sentence"], own[other])
+                    if state == "on":
+                        self.assertEqual(page[f"{part}_sentence"], own[part])
+                    else:
+                        self.assertEqual(page[f"{part}_sentence"], no_effect[part])
+
     def test_next_ui_enhanced_options_group_every_part_in_visual_order(self) -> None:
         """Every part is on one of the six tabs, once. ENHANCED_GROUPS is the order as a person
         sees it, written out here by hand: the page reports the name each tab draws on the strip
@@ -7914,12 +9959,12 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(
             layouts[-1]["groups"].split(";"),
             [
-                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text",
-                "Motion:smooth",
+                "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text,hdr",
+                "Motion:smooth,latency",
                 "Sound:sas,peak",
                 "Controls:stick",
                 "On-screen:readout,notice",
-                "Advanced:tess,cull,load,pad,shadow",
+                "Advanced:tess,cull,load,pad,shadow,ffspeed,lines",
             ],
             "every part is under the tab that names it on the strip, in the order shown",
         )
@@ -7930,8 +9975,12 @@ class NativePlayerUiTests(unittest.TestCase):
             "the table the walks use is that order")
         flattened = [part for _, parts in self.ENHANCED_GROUPS for part in parts]
         self.assertEqual(len(flattened), len(set(flattened)), "a part is assigned once")
-        self.assertEqual(set(flattened), set(range(len(self.ENHANCED_PART_KEYS))),
+        # Picture shape is a row only while Widescreen is on (its own test, below).
+        self.assertEqual(set(flattened), set(range(len(self.ENHANCED_PART_KEYS))) -
+                         {self.ENHANCED_PART_KEYS.index("wideshape")},
                          "the table covers every part")
+        self.assertEqual(set(flattened) | {self.ENHANCED_PART_KEYS.index("wideshape")},
+                         set(range(len(self.ENHANCED_PART_KEYS))), "the table covers every part")
         pages = self.enhanced_pages(run)
         self.assertTrue(pages, run["stdout"])
         self.assertEqual([key for key in pages[-1] if key in self.ENHANCED_PART_KEYS],
@@ -8023,10 +10072,10 @@ class NativePlayerUiTests(unittest.TestCase):
             "enhanced": {
                 "default": "enhanced", "af": "16", "wide": "off", "wideshape": "adaptive", "upscale": "off",
                 "texpack": "off", "twin": "off", "ssaa": "off", "mips": "off",
-                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off",
-                "smooth": "off",
+                "texscale": "off", "smart2d": "off", "depth": "off", "text": "off", "hdr": "off",
+                "smooth": "off", "latency": "off",
                 "sas": "off", "peak": "off", "stick": "off", "tess": "off",
-                "cull": "off", "load": "off", "pad": "off", "shadow": "off",
+                "cull": "off", "load": "off", "pad": "off", "shadow": "off", "ffspeed": "3", "lines": "off",
                 "readout": "off", "notice": "off",
             },
         }
@@ -8287,6 +10336,53 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(enhanced, dict), settings
         self.assertEqual(enhanced.get("ssaa"), "4-anyway", "the confirmation is saved for the library")
 
+    def test_next_ui_performance_mode_holds_a_games_own_render_scale(self) -> None:
+        """#5339 with #3391: a game's Enhanced options show its own render scale, or the library's, as
+        held while Performance mode is on, and stepping the row still changes the saved choice. The
+        panel says why it is held, in words of its own: the Graphics preset row above it has
+        others, which speak of "this preset's extras"."""
+        held_row = "Performance mode is on. Games stay at 1x, and the extras it holds stay off."
+        held_preset = ("Performance mode is on. It keeps games at 1x and turns off this preset's extras "
+                       "that cost speed.")
+
+        def panel_says(run: dict[str, object], name: str) -> list[tuple[bool, bool]]:
+            """For each panel of the row `name`: whether it has the row's sentence, and the preset's.
+            A line the panel wraps loses the space it broke at, so spaces don't count."""
+            texts = ["".join(panel["text"].replace("^", "").split()) for panel in self.enhanced_panels(run)]
+            return [("".join(held_row.split()) in text, "".join(held_preset.split()) in text)
+                    for text in texts if "FOCUSEDOPTION" + "".join(name.split()) in text]
+
+        # Down from Play mode: the Picture tab, its parts, then Render scale.
+        to_row = ("KEY_DOWN", "WAIT_MS=50") * (len(self.enhanced_tab_rows(0, False)) + 3)
+        cases: tuple[tuple[str, dict[str, object], str, str, int], ...] = (
+            ("its own", {"mode": "enhanced", "render_scale": 3}, "3x (held)", "4x (held)", 4),
+            ("the library's", {"mode": "enhanced"}, "Library (2x) (held)", "1x", 1),
+        )
+        for name, play, held, after, stored in cases:
+            with self.subTest(name):
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
+                                "KEY_RETURN", "WAIT_MS=250", *to_row, "KEY_RIGHT", "WAIT_MS=150"),
+                    wait_background=True,
+                    settings={"performance_mode": True, "resolution_scale": 2, "authentic_draws_at_1x": True,
+                              "title_play": {"TEST00005": play}})
+                shown = [page["render_scale"] for page in self.enhanced_pages(run) if "render_scale" in page]
+                self.assertEqual((shown[0], shown[-1]), (held, after), self.focus_trail(run)[-3:])
+                settings = run["settings"]
+                assert isinstance(settings, dict)
+                title_play = settings["title_play"]
+                assert isinstance(title_play, dict)
+                self.assertEqual(title_play["TEST00005"]["render_scale"], stored)
+                said = panel_says(run, "Render scale")
+                self.assertEqual((said[0], said[-1]), ((True, False), (after.endswith("(held)"), False)))
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80", "KEY_RETURN",
+                        "WAIT_MS=250", "KEY_UP", "WAIT_MS=150"),
+            wait_background=True,
+            settings={"performance_mode": True, "graphics_preset": "ultra",
+                      "title_play": {"TEST00005": {"mode": "enhanced", "render_scale": 3}}})
+        self.assertEqual(panel_says(run, "Graphics preset")[-1], (False, True), self.focus_trail(run)[-3:])
+
     @staticmethod
     def enhanced_panels(run: dict[str, object]) -> list[dict[str, str]]:
         """Each Settings > Enhanced detail panel the run drew, as player_ui_nk.c reports it:
@@ -8304,23 +10400,34 @@ class NativePlayerUiTests(unittest.TestCase):
         (no space to wrap at) is shown whole in the detail panel when the d-pad reaches the
         Texture pack folder row, broken across lines inside the panel: no run of its text is
         drawn past the panel's edge. At 1280x720 and at Larger text in a 960x540 window.
+        At 1280x720 the panel also says how many of the pack's images are missing, one or
+        more (#2580).
         Failing before: the name was one run, drawn far past the panel's right edge."""
         name = ("ULUS10000_Remastered_HD_Texture_Pack_v2.1_final_with_widescreen_HUD_"
                 "and_supersampled_fonts")
         title_open = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
                       "KEY_RETURN", "WAIT_MS=250")
         rows = self.enhanced_tab_rows(0, own_page=True)
+        rows = rows[:rows.index(self.SETTINGS_FOCUS["texpack_choose"]) + 1]
         # Down from Graphics preset: Play mode, the Picture tab, then its rows to the pack's.
         walk = ("PAD_DPAD_DOWN", "WAIT_MS=50") * (2 + len(rows)) + ("WAIT_MS=150",)
         with tempfile.TemporaryDirectory(prefix=".player-ui-pack-", dir=ROOT) as tmp:
             pack = Path(tmp) / name
             pack.mkdir()
-            (pack / "textures.ini").write_text(
-                "[options]\nversion = 1\nhash = quick\n[hashes]\n"
-                "0880000004040000deadbeef = a.png\n0880100004040000cafef00d =\n",
-                encoding="utf-8")
-            for width, height, text_size in ((1280, 720, 100), (960, 540, 150)):
-                with self.subTest(window=f"{width}x{height}", text=text_size):
+            for width, height, text_size, missing, sentence in (
+                    (1280, 720, 100, 1, "1 image is missing from this pack, so you'll see the "
+                                        "game's own texture there."),
+                    (1280, 720, 100, 12, "12 images are missing from this pack, so you'll see the "
+                                         "game's own textures there."),
+                    # The name alone fills the panel here.
+                    (960, 540, 150, 1, "")):
+                (pack / "textures.ini").write_text(
+                    "[options]\nversion = 1\nhash = quick\n[hashes]\n"
+                    + "".join(f"0880000004040000dead{image:04x} = {image}.png\n"
+                              for image in range(missing))
+                    + "0880100004040000cafef00d =\n",
+                    encoding="utf-8")
+                with self.subTest(window=f"{width}x{height}", text=text_size, missing=missing):
                     settings: dict[str, object] = {
                         **self.LIBRARY_ENHANCED,
                         "title_play": {"TEST00005": {"mode": "enhanced"}},
@@ -8341,6 +10448,77 @@ class NativePlayerUiTests(unittest.TestCase):
                                      f"no run of the panel's text is drawn past it: {shown[-1]}")
                     self.assertIn(name, shown[-1]["text"].replace("^", ""),
                                   f"the folder's name is shown whole: {shown[-1]}")
+                    words = re.sub(r"[\s^]", "", shown[-1]["text"])
+                    self.assertIn(re.sub(r"\s", "", sentence), words,
+                                  f"the panel says how many images are missing: {shown[-1]}")
+                    self.assertNotIn("Usedwhile", words,
+                                     f"the missing images' sentence stands alone: {shown[-1]}")
+
+    def test_next_ui_adds_and_removes_a_texture_pack_zip(self) -> None:
+        """#4081: on a game's Enhanced page, Add a texture pack (.zip) opens the file picker, and
+        the picked file is copied into Nakagawa's data folder, chosen and turned on. Remove then
+        deletes that copy and not the picked file. A file that isn't a pack is refused on a card.
+        The controls are reached with the d-pad at 1280x720, and at Larger text in a 960x540
+        window. Failing before: there was no such row."""
+        title_open = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
+                      "KEY_RETURN", "WAIT_MS=250")
+        rows = self.enhanced_tab_rows(0, own_page=True)
+        walk = ("PAD_DPAD_DOWN", "WAIT_MS=50") * (2 + len(rows)) + ("WAIT_MS=150",)
+        with tempfile.TemporaryDirectory(prefix=".player-ui-pack-zip-", dir=ROOT) as tmp:
+            pack = Path(tmp) / "HD pack.zip"
+            with zipfile.ZipFile(pack, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("HD pack/textures.ini",
+                                 "[options]\nversion = 1\nhash = quick\n[hashes]\n"
+                                 "0880000004040000deadbeef = a.png\n")
+                archive.writestr("HD pack/a.png", b"not decoded here")
+            other = Path(tmp) / "photos.zip"
+            with zipfile.ZipFile(other, "w") as archive:
+                archive.writestr("photo.png", b"a photo")
+            settings: dict[str, object] = {
+                **self.LIBRARY_ENHANCED, "title_play": {"TEST00005": {"mode": "enhanced"}}}
+            stored = "texture-packs/TEST00005/textures.zip"
+            add = (*title_open, *walk, "PAD_SOUTH", "WAIT_MS=200", f"PICK_FILE={pack}",
+                   "WAIT_MS=1500")
+            for width, height, text_size in ((1280, 720, 100), (960, 540, 150)):
+                with self.subTest(window=f"{width}x{height}", text=text_size):
+                    run = self.next_ui_run("library", add, width=width, height=height,
+                                           settings={**settings, "text_size": text_size},
+                                           wait_background=True, dedicated_data_root=True)
+                    after = run["settings"]
+                    assert isinstance(after, dict)
+                    self.assertIn("[PLAYER] Texture pack added from a .zip.", run["stdout"])
+                    self.assertTrue(after["texture_packs"]["TEST00005"].replace("\\", "/")
+                                    .endswith(stored), after["texture_packs"])
+                    self.assertEqual(after["title_play"]["TEST00005"]["texpack"], "on")
+                    files = run["dedicated_files"]
+                    assert isinstance(files, list)
+                    self.assertEqual([name for name in files if "pack" in name.lower() and
+                                      name.endswith((".zip", ".tmp"))], [stored])
+                    shown = [panel for panel in self.enhanced_panels(run)
+                             if panel["focus"] == self.SETTINGS_FOCUS["texpack_zip"]]
+                    self.assertTrue(shown, run["stdout"])
+                    self.assertEqual({panel["outside"] for panel in shown}, {"0"}, shown)
+                    self.assertIn("1 texture", " ".join(shown[-1]["text"].split("^")))
+            with self.subTest("remove"):
+                run = self.next_ui_run(
+                    "library", (*add, "PAD_DPAD_DOWN", "WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=200"),
+                    settings=settings, wait_background=True, dedicated_data_root=True)
+                after = run["settings"]
+                assert isinstance(after, dict)
+                self.assertIn("[PLAYER] Texture pack added from a .zip.", run["stdout"])
+                self.assertIn(self.SETTINGS_FOCUS["texpack_remove"], self.focus_trail(run))
+                self.assertEqual(after["texture_packs"], {})
+                self.assertNotIn(stored, run["dedicated_files"])
+                self.assertTrue(pack.is_file())
+            with self.subTest("not a pack"):
+                run = self.next_ui_run(
+                    "library", (*title_open, *walk, "PAD_SOUTH", "WAIT_MS=200",
+                                f"PICK_FILE={other}", "WAIT_VIEW=error,5000", "WAIT_MS=100"),
+                    settings=settings, wait_background=True, dedicated_data_root=True)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["error"], "TEXTURE_PACK_REFUSED")
+                self.assertIn("This .zip isn't a texture pack.", run["stderr"])
 
     def test_a_dedicated_data_root_keeps_everything_out_of_the_default_profile(self) -> None:
         """--user-data-root=<folder> opens the player on a second profile, for example a
@@ -8383,6 +10561,73 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(settings.get("reduce_motion_choice"), "off", "On steps to Off")
         self.assertIs(settings.get("reduce_motion"), False,
                       "older players read Off as reduce_motion false")
+
+    def test_next_ui_performance_mode_is_saved_and_holds_the_launcher_extras(self) -> None:
+        """#5339: Settings > Performance mode opens on its switch, which is saved without
+        touching a choice it holds. Back focuses the row that opened the page, and the Enhanced
+        page's preset note then says what the mode does."""
+        focus = self.SETTINGS_FOCUS
+        choices = {"resolution_scale": 4, "ui_sounds": True, "graphics_preset": "ultra",
+                   "launcher_game_music": True, "download_cover_art": True,
+                   "enhanced": {"default": "enhanced", "ssaa": "4"}}
+        run = self.next_ui_run(
+            "settings",
+            ("WAIT_MS=100",) + ("KEY_DOWN",) * 6 +
+            ("KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100") +
+            ("KEY_UP",) * 2 + ("KEY_RETURN", "WAIT_MS=100"),
+            settings=choices,
+        )
+        trail = self.focus_trail(run)
+        opened = trail.index(focus["performance_toggle"])
+        self.assertEqual(trail[opened - 1:opened + 2],
+                         [focus["performance"], focus["performance_toggle"], focus["performance"]],
+                         "the page opens on its switch and Back focuses its row")
+        settings = run["settings"]
+        assert isinstance(settings, dict)
+        self.assertIs(settings.get("performance_mode"), True)
+        saved_enhanced = settings["enhanced"]
+        assert isinstance(saved_enhanced, dict)
+        self.assertEqual(saved_enhanced["ssaa"], "4")
+        self.assertEqual({key: settings.get(key) for key in choices if key != "enhanced"},
+                         {key: choice for key, choice in choices.items() if key != "enhanced"},
+                         "every choice it holds is kept as the player made it")
+        page = [line for line in str(run["stdout"]).splitlines()
+                if line.startswith("[PLAYER_UI_TEST] next_ui_enhanced_page ")][-1]
+        self.assertIn("|ssaa=4x|", page, "the row keeps the player's choice")
+        self.assertIn("|ssaa_sentence=Performance mode keeps this off.", page)
+        self.assertEqual(self.preset_lines(run)[-1],
+                         {"value": "Ultra", "note": "Performance mode is on. It keeps games at 1x and "
+                                                    "turns off this preset's extras that cost speed."})
+
+    def test_next_ui_a_page_over_performance_mode_goes_back_to_it(self) -> None:
+        """#5339: Back from the developer log, opened from Settings > Performance mode, goes back to
+        that page, and the next Back to Settings, on the row that opens it. A file's error card leaves
+        for the library, and Settings then opens as itself.
+        Failing before: Back from the log skipped the page and went to Settings."""
+        focus = self.SETTINGS_FOCUS
+        page = ("WAIT_MS=100", *("KEY_DOWN",) * 6, "KEY_RETURN", "WAIT_MS=150")
+        back = {"Esc": "KEY_ESCAPE", "B": "PAD_EAST"}
+        for name, key in back.items():
+            with self.subTest("developer log", back=name):
+                run = self.next_ui_run(
+                    "settings", (*page, "KEY_F12", "WAIT_VIEW=developer_log,5000", "WAIT_MS=100", key,
+                                 "WAIT_MS=200", key, "WAIT_MS=200"),
+                    settings={"developer_mode": True})
+                views = [view for view, _ in self.screens(run)]
+                self.assertIn("developer_log", views)
+                self.assertEqual(views[-1], "settings")
+                after = self.focus_trail(run)
+                last = len(after) - 1 - after[::-1].index(focus["performance_toggle"])
+                self.assertGreater(after.count(focus["performance_toggle"]), 1, after)
+                self.assertEqual(after[last + 1:], [focus["performance"]], after)
+            with self.subTest("error card", back=name):
+                run = self.next_ui_run(
+                    "settings", (*page, "DROP_FILE=Z:/dropped/missing.iso", "WAIT_VIEW=error,5000",
+                                 "WAIT_MS=100", key, "WAIT_MS=300", "KEY_S", "WAIT_MS=200"))
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["settings", "error", "library", "settings"])
+                self.assertEqual(self.focus_trail(run).count(focus["performance_toggle"]), 1,
+                                 "Settings opens as itself, not on the Performance mode page")
 
     def test_next_ui_text_size_steps_and_is_saved(self) -> None:
         """Settings > Accessibility's Text size, under Interface size, steps Standard
@@ -8552,6 +10797,154 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("=unknown", stdout)
         self.assertIn("next_ui_build_cache shared=0 KB|tools=1 KB|covers=0 KB", stdout)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "the run's own Steam folder is found through $HOME, on Linux")
+    def test_next_ui_steam_artwork_from_the_key_to_steams_folder(self) -> None:
+        """#2810: with no key and the setting off, Find artwork's Search sends nothing. The page in
+        Settings takes the key, shown as stars, and turns the setting on; then each press sends one
+        request, the key goes to the API host only, and the picked picture is written to the
+        portrait slot, where the person's own picture stays until Replace. The key is in no output
+        and no file of the run."""
+        key = "synthetic-steamgriddb-key"
+        picture = png_pixel(10, 20, 30)
+        with tempfile.TemporaryDirectory(prefix=".steam-art-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            answers = scratch / "steamgriddb"
+            answers.mkdir()
+            (answers / "search.json").write_text(json.dumps(
+                {"success": True, "data": [{"id": 77, "name": "Synthetic Game"}]}), encoding="utf-8")
+            (answers / "grids.json").write_text(json.dumps(
+                {"success": True, "data": [{"id": 1, "width": 1, "height": 1, "author": {"name": "A"},
+                                            "url": "https://cdn2.steamgriddb.com/grid/one.png"}]}),
+                encoding="utf-8")
+            (answers / "one.png").write_bytes(picture)
+            home = scratch / "home"
+            grid = home / ".local/share/Steam/userdata/20002/config/grid"
+            grid.mkdir(parents=True)
+            env = {"NK_UI_TEST_STEAM_ART_DIR": str(answers), "HOME": str(home)}
+            wait = ("WAIT_MS=150",)
+            def press(*keys: str) -> tuple[str, ...]:
+                return tuple(event for name in keys for event in (name, "WAIT_MS=150"))
+            # From the library: the game's page, Add to Steam (left of Report this game), Find
+            # artwork (right of Add to Steam), and its Search, which has the focus.
+            to_find = (("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", f"KEY_DOWN_TO={0x2020},12") +
+                       press("KEY_LEFT", "KEY_RETURN", "KEY_RIGHT", "KEY_RETURN"))
+            off = self.run_player("library", to_find + press("KEY_RETURN"), wait_background=True,
+                                  library_titles=1, env_extra=env, timeout=120.0)
+            off_frames = off["frames"]
+            assert isinstance(off_frames, list)
+            self.assertEqual((off_frames[-1]["next_route"], off_frames[-1]["next_focus"]),
+                             ("17", str(0x4494)), "Find artwork is open on Search")
+            self.assertNotIn("steam_art_request", str(off["stdout"]))
+
+            turn_on = (wait + ("KEY_DOWN", "WAIT_MS=50") * 5 +
+                       press("KEY_RETURN", "KEY_UP", "KEY_RETURN", f"TEXT={key}", "KEY_RETURN",
+                             "KEY_RETURN", "KEY_ESCAPE", "KEY_ESCAPE", "KEY_ESCAPE"))
+            use = press("KEY_RETURN", "KEY_RETURN", "KEY_RETURN", "KEY_RETURN")
+            run = self.run_player("online-settings", turn_on + to_find + use, wait_background=True,
+                                  library_titles=1, env_extra=env, timeout=120.0)
+            stdout = str(run["stdout"])
+            requests = re.findall(r"steam_art_request=(\S+) allow=(\S+) key=(\d)", stdout)
+            api = "https://www.steamgriddb.com/api/v2/"
+            self.assertEqual([(host, sent) for _, host, sent in requests],
+                             [("www.steamgriddb.com", "1"), ("www.steamgriddb.com", "1"),
+                              ("cdn2.steamgriddb.com", "0")], stdout[-3000:])
+            self.assertTrue(requests[0][0].startswith(api + "search/autocomplete/"))
+            self.assertTrue(requests[1][0].startswith(api + "grids/game/77?"))
+            self.assertEqual(requests[2][0], "https://cdn2.steamgriddb.com/grid/one.png")
+            saved = list(grid.iterdir())
+            self.assertEqual([path.name.endswith("p.png") for path in saved], [True], saved)
+            self.assertEqual(saved[0].read_bytes(), picture)
+            settings = run["settings"]
+            assert isinstance(settings, dict)
+            self.assertIs(settings.get("steam_artwork"), True)
+            for text in (stdout, str(run.get("stderr", "")), json.dumps(settings)):
+                self.assertNotIn(key, text)
+
+            # The person's own picture there: asked, and kept by Enter (Keep it has the focus).
+            saved[0].write_bytes(b"the person's own picture")
+            self.run_player("online-settings", turn_on + to_find + use + press("KEY_RETURN"),
+                            wait_background=True, library_titles=1, env_extra=env, timeout=120.0)
+            self.assertEqual(saved[0].read_bytes(), b"the person's own picture")
+            self.run_player("online-settings",
+                            turn_on + to_find + use + press("KEY_RIGHT", "KEY_RETURN"),
+                            wait_background=True, library_titles=1, env_extra=env, timeout=120.0)
+            self.assertEqual([path.read_bytes() for path in grid.iterdir()], [picture])
+
+    @unittest.skipUnless(STEAM_ART_HOST, "the Steam artwork row is there only where Add to Steam can work")
+    def test_next_ui_steam_artwork_says_the_key_is_kept_only_when_it_is(self) -> None:
+        """#2810: the page says that the key is in the store only when the store gives it back. The
+        store is a file of the run's own, so that each run after the first is a restart.
+        Failing before: with the setting off, a key that was typed and saved nowhere "is kept", and
+        after a restart it was gone, or the one before it was back."""
+        first, second, third = "synthetic-key-a", "synthetic-key-b2", "synthetic-key-c"
+        kept = "Your key is kept in Windows Credential Manager."
+        refused = "Windows couldn't save your key, so it's kept only until you close Nakagawa."
+        prefix = "[PLAYER_UI_TEST] page_text "
+
+        def press(*keys: str) -> tuple[str, ...]:
+            return tuple(event for name in keys for event in (name, "WAIT_MS=150"))
+        open_page = ("WAIT_MS=150", *self.DISCORD_ROW_DOWNS, *(("KEY_DOWN", "WAIT_MS=50") * 5),
+                     *press("KEY_RETURN"))
+        # The page opens on Not now, or Back; the key's row is above it.
+        def typed(key: str) -> tuple[str, ...]:
+            return press("KEY_UP", "KEY_RETURN", f"TEXT={key}", "KEY_RETURN")
+        with tempfile.TemporaryDirectory(prefix=".steam-art-", dir=ROOT) as tmp:
+            store = Path(tmp) / "store"
+
+            def page(*events: str, on: bool = False, refuses: bool = False) -> str:
+                run = self.run_player(
+                    "online-settings", open_page + events, wait_background=True, timeout=120.0,
+                    settings={"nickname": "Player", "nickname_asked": True, "steam_artwork": on},
+                    env_extra={"NK_UI_TEST_STEAM_ART_STORE": str(store), "NK_UI_TEST_PAGE_TEXT": "1",
+                               "NK_UI_TEST_STEAM_ART_STORE_REFUSES": "1" if refuses else "0"})
+                for text in (str(run["stdout"]), str(run.get("stderr", "")), json.dumps(run["settings"])):
+                    for key in (first, second, third):
+                        self.assertNotIn(key, text)
+                shown = [line for line in str(run["stdout"]).splitlines() if line.startswith(prefix)][-1]
+                self.assertIn("API KEY:", shown)
+                return shown
+
+            # Off, nothing saved yet: the key is the page's, and nothing says otherwise.
+            shown = page(*typed(first))
+            self.assertIn("API KEY: ***", shown)
+            self.assertIn("TURN ON", shown)
+            self.assertNotIn(kept, shown)
+            self.assertNotIn(refused, shown)
+            self.assertFalse(store.exists())
+            # A restart: it is gone, as the page never said otherwise.
+            self.assertIn("API KEY: ENTER", page())
+            # Turn on (it has the focus after the key) saves it, and the page says so.
+            shown = page(*typed(first), *press("KEY_RETURN"))
+            self.assertIn("TURN OFF", shown)
+            self.assertIn(kept, shown)
+            self.assertEqual(store.read_text(encoding="utf-8"), first)
+            # A restart, still on: the store gives it back.
+            self.assertIn(kept, page(on=True))
+            # Turned off, another key is typed: it takes the first one's place in the store, and
+            # after a restart, with the setting still off, it is the one that is there.
+            shown = page(*press("KEY_RIGHT", "KEY_RETURN"), *typed(second), on=True)
+            self.assertIn("TURN ON", shown)
+            self.assertIn(kept, shown)
+            self.assertEqual(store.read_text(encoding="utf-8"), second)
+            shown = page()
+            self.assertIn("API KEY: " + "*" * len(second), shown)
+            self.assertIn(kept, shown)
+            # A store that keeps its old key and takes no new one: never "kept", on or off, and
+            # not when the page is opened again either.
+            again = (*press("KEY_ESCAPE", "KEY_RETURN"),)
+            for on in (False, True):
+                for more in ((), again):
+                    with self.subTest(on=on, opened_again=bool(more)):
+                        shown = page(*typed(third), *more, on=on, refuses=True)
+                        self.assertIn(refused, shown)
+                        self.assertNotIn(kept, shown)
+            self.assertEqual(store.read_text(encoding="utf-8"), second)
+            # Remove key empties the store.
+            shown = page(*press("KEY_RIGHT", "KEY_RETURN"))
+            self.assertIn("API KEY: ENTER", shown)
+            self.assertFalse(store.exists())
+
     def test_next_ui_cover_art_opt_in_and_refresh(self) -> None:
         """#2632: cover art download is off by default, opt-in via Settings > Online and
         developer (naming thumbnails.libretro.com), matched by exact Redump name with
@@ -8615,10 +11008,13 @@ class NativePlayerUiTests(unittest.TestCase):
             )
 
             # 1. Off by default: toggling nothing keeps download_cover_art == False and fetches nothing.
+            # Every step waits until the covers have settled (#6028): after a fixed pause a slow
+            # worker's cover was missing, and one that must not be fetched was not looked for.
             add_events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000",
-                          "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1500")
+                          "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_COVER_ART=15000")
             off_run = self.next_ui_run(
-                "library", add_events, drop_bytes=("source-owned.iso", iso),
+                # The second more catches a request that starts later by itself.
+                "library", add_events + ("WAIT_MS=1000",), drop_bytes=("source-owned.iso", iso),
                 disc_list=disc_list, env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
             )
             off_settings = off_run["settings"]
@@ -8648,7 +11044,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
             # 3. With opt-in ON, verified disc requests sanitized libretro PNG, caches & renders it.
             on_run = self.next_ui_run(
-                "library", add_events + ("KEY_RETURN", "WAIT_MS=800"),
+                "library", add_events + ("KEY_RETURN", "WAIT_COVER_ART=15000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
                 settings={"download_cover_art": True},
                 env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
@@ -8670,7 +11066,7 @@ class NativePlayerUiTests(unittest.TestCase):
             )
 
             # 4. Cached cover art loads from disk without a second download, and Build tools
-            #    and cache shows non-zero size + Refresh cover art clears it.
+            #    and cache shows its size; Refresh cover art puts a newer one in its place.
             offline_hit = self.next_ui_run(
                 "library", add_events, drop_bytes=("source-owned.iso", iso),
                 disc_list=disc_list, settings={"download_cover_art": True},
@@ -8681,36 +11077,58 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIn("[PLAYER_UI_TEST] next_ui_cover_art index=2 width=2 height=2",
                           str(offline_hit["stdout"]))
 
-            clear_run = self.next_ui_run(
-                "build-cache",
-                ("WAIT_MS=100", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
-                 "WAIT_MS=200"),
-                settings={"download_cover_art": True},
-                cover_cache={f"{sha1}.png": cover_png},
-            )
-            clear_stdout = str(clear_run["stdout"])
-            self.assertIn(
-                "[PLAYER_UI_TEST] next_ui_cover_cache size=0 KB|notice=Cover art cache cleared. Covers for every verified disc download again now.",
-                clear_stdout,
-            )
-            self.assertFalse(any(p.startswith("cache/cover-art/")
-                                 for p in clear_run["data_folder_files"]))
+            # #5663: On in a build with no transport, or on Linux with no libcurl to use, nothing is
+            # requested: a disc with no cached cover settles on its icon, one with a cached cover
+            # still shows it.
+            for missing, cached in itertools.product(("TRANSPORT", "CLIENT"), (False, True)):
+                with self.subTest(missing=missing, cached=cached):
+                    no_transport = self.next_ui_run(
+                        "library", add_events, drop_bytes=("source-owned.iso", iso),
+                        disc_list=disc_list, settings={"download_cover_art": True},
+                        cover_cache={f"{sha1}.png": cover_png} if cached else None,
+                        env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir),
+                                   f"NK_UI_TEST_COVER_ART_NO_{missing}": "1"},
+                    )
+                    out = str(no_transport["stdout"])
+                    self.assertNotIn("cover_art_request=", out)
+                    self.assertIn("[PLAYER_UI_TEST] next_ui_disc_icon index=2 width=1 height=1", out)
+                    self.assertEqual("next_ui_cover_art index=2" in out, cached, out)
 
-            # Stay on Build tools and cache while the verified cover downloads again.
+            # Performance mode (#5339) downloads nothing and still shows a cover already here.
+            for cache in ({}, {f"{sha1}.png": cover_png}):
+                with self.subTest(cached=bool(cache)):
+                    held = self.next_ui_run(
+                        "library", add_events, drop_bytes=("source-owned.iso", iso),
+                        disc_list=disc_list,
+                        settings={"download_cover_art": True, "performance_mode": True},
+                        cover_cache=cache, env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
+                    )
+                    held_stdout = str(held["stdout"])
+                    self.assertNotIn("cover_art_request=", held_stdout)
+                    self.assertEqual("next_ui_cover_art index=2" in held_stdout, bool(cache))
+
+            # Refresh on Build tools and cache: the old cover is shown until the new one is there,
+            # and the library then shows the new one.
+            old_png = png_pixel(1, 2, 3)
             refill = self.next_ui_run(
                 "library", (*add_events, "KEY_S",
                             "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
                             *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
                             "WAIT_VIEW=build_cache,5000", "WAIT_MS=400",
                             "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
-                            "WAIT_MS=1000"),
+                            "WAIT_COVER_ART=15000", "KEY_ESCAPE", "WAIT_VIEW=settings,5000",
+                            "WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000",
+                            "WAIT_COVER_ART=15000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
-                settings={"download_cover_art": True}, cover_cache={f"{sha1}.png": cover_png},
+                settings={"download_cover_art": True},
+                cover_cache={f"{sha1}.png": old_png, f"{sha1}.png.sha256":
+                             hashlib.sha256(old_png).hexdigest().encode("ascii")},
                 env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)})
-            sizes = re.findall(r"next_ui_cover_cache size=([^|]+)", str(refill["stdout"]))
-            self.assertIn("0 KB", sizes, self.screens(refill))
-            self.assertIn("1 KB", sizes[sizes.index("0 KB") + 1:])
-            self.assertEqual(self.screens(refill)[-1][0], "build_cache")
+            self.assertIn("cover_art_request=", str(refill["stdout"]))
+            self.assertIn("|notice=1 cover updated.|", str(refill["stdout"]))
+            self.assertNotIn("next_ui_cover_cache size=0 KB", str(refill["stdout"]))
+            shown = re.findall(r"next_ui_cover_art index=2 width=(\d)", str(refill["stdout"]))
+            self.assertEqual((shown[0], shown[-1]), ("1", "2"), shown)
 
             # 5. Unmatched / unverified disc keeps ICON0 even with Download cover art on.
             other_iso = iso[:-1] + bytes([iso[-1] ^ 1])
@@ -8724,6 +11142,163 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertNotIn("next_ui_cover_art ", unmatched_out)
             self.assertIn("next_ui_disc_icon index=2 width=1 height=1", unmatched_out)
 
+    def test_next_ui_demo_page_shows_no_removed_games_cover(self) -> None:
+        """#5911: a removed game's place in the list goes to the first demo, whose page asks for
+        no disc art of its own. Failing before: it showed the removed game's box art."""
+        with tempfile.TemporaryDirectory(prefix=".cover-demo-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            iso_path = scratch / "cover.iso"
+            create_test_iso_with_executables(
+                iso_path, build_plain_mips_elf(), disc_id="TEST00043", title="Synthetic Cover Disc")
+            iso = iso_path.read_bytes()
+            sha1 = hashlib.sha1(iso).hexdigest()
+            disc_list = (
+                "<?xml version=\"1.0\"?>\n<datafile>\n"
+                "<header><name>Synthetic</name><version>1</version></header>\n"
+                "<game name=\"Synthetic Cover (USA)\">\n<serial>TEST-00043</serial>\n"
+                f"<rom name=\"cover.iso\" size=\"{len(iso)}\" crc=\"{zlib.crc32(iso):08x}\" "
+                f"sha1=\"{sha1}\"/>\n</game>\n</datafile>\n"
+            )
+            # Demos are found beside the executable, so this run has its own copy of it.
+            exe = scratch / PLAYER_EXE.name
+            shutil.copy2(PLAYER_EXE, exe)
+            for dll in PLAYER_EXE.parent.glob("*.dll"):
+                shutil.copy2(dll, scratch / dll.name)
+            demos = scratch / "demos"
+            (demos / "images").mkdir(parents=True)
+            source = b"synthetic demo executable"
+            for disc_id, title_id in (("TEST00007", "showcase-scene-v1"),
+                                      ("TEST00008", "showcase-breakout-v1")):
+                synthetic_art_iso(demos / "images" / f"{disc_id}.iso", source_executable=source)
+                synthetic_ready_package(demos, source, disc_id=disc_id, title_id=title_id)
+            with mock.patch.object(sys.modules[__name__], "PLAYER_EXE", exe):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
+                     "KEY_RETURN", "WAIT_MS=1500", "KEY_RETURN", "WAIT_MS=800",
+                     *("KEY_DOWN", "WAIT_MS=80") * 4, "KEY_RIGHT", "WAIT_MS=80", "KEY_RETURN", "WAIT_MS=200",
+                     "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400",
+                     "KEY_DOWN", "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400"),
+                    drop_bytes=("cover.iso", iso), disc_list=disc_list,
+                    settings={"download_cover_art": True}, cover_cache={f"{sha1}.png": png_pixel(9, 9, 9)},
+                )
+            pages = re.findall(r"next_ui_title_page disc=(\S+) cover=(\d) index=(\d+)",
+                               str(run["stdout"]))
+            shown = [page for page in pages if page[0] == "TEST00043" and page[1] == "1"]
+            self.assertTrue(shown, run["stdout"])
+            demo = [page for page in pages if page[2] == shown[-1][2] and page[0] != "TEST00043"]
+            self.assertTrue(demo, f"no demo opened in the removed game's place: {pages}")
+            self.assertEqual({page[1] for page in demo}, {"0"}, pages)
+
+    def test_next_ui_cover_art_refresh_keeps_what_it_cannot_replace(self) -> None:
+        """Refresh cover art with no connection, with one failing of three, with damaged answers
+        and with a picture of the person's own: no cover is lost, and the page says how it went.
+        Failing before: the press deleted every picture first, and the page never said that
+        nothing came back."""
+        sha1s = tuple(character * 40 for character in "abc")
+        names = tuple(f"{sha1}.png" for sha1 in sha1s)
+        old = {name: png_pixel(index, 1, 1) for index, name in enumerate(names)}
+        new = {name: png_pixel(index, 2, 2) for index, name in enumerate(names)}
+        records = {f"{name}.sha256": hashlib.sha256(data).hexdigest().encode("ascii")
+                   for name, data in old.items()}
+        disc_list = ("<?xml version=\"1.0\"?>\n<datafile>\n"
+                     "<header><name>Synthetic</name><version>1</version></header>\n" + "".join(
+                         f"<game name=\"Cover {index}\"><rom name=\"{index}.iso\" size=\"2048\" "
+                         f"crc=\"{index:08x}\" sha1=\"{sha1}\"/></game>\n"
+                         for index, sha1 in enumerate(sha1s)) + "</datafile>\n")
+        own = png_pixel(200, 100, 50)
+        refresh = ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                   "WAIT_MS=1200")
+
+        def run(server: Path | None, covers: dict[str, bytes]) -> tuple[dict[str, bytes], str]:
+            env = {"NK_UI_TEST_COVER_ART_DIR": str(server)} if server else {}
+            result = self.next_ui_run(
+                "build-cache", refresh, library_titles=3, library_verified_sha1s=sha1s,
+                disc_list=disc_list, settings={"download_cover_art": True}, env_extra=env,
+                cover_cache={**records, **covers})
+            stdout = str(result["stdout"])
+            self.assertEqual(stdout.count("cover_art_request="), 3, stdout)
+            files = result["cover_files"]
+            assert isinstance(files, dict)
+            return {name: files.get(name, b"") for name in names}, stdout
+
+        def server(folder: str, answers: dict[int, bytes | None]) -> Path:
+            """None: the connection fails for that one; a disc left out is a 404."""
+            path = Path(tmp) / folder
+            path.mkdir()
+            for index, answer in answers.items():
+                name = f"Cover {index}.png"
+                (path / (name if answer is not None else f"{name}.down")).write_bytes(answer or b"")
+            return path
+
+        first, second, third = (new[name] for name in names)
+        with tempfile.TemporaryDirectory(prefix=".cover-refresh-", dir=ROOT) as tmp:
+            damaged = first[:45] + bytes([first[45] ^ 1]) + first[46:]
+            cases: tuple[tuple[str, Path | None, dict[str, bytes], dict[str, bytes], str], ...] = (
+                ("no connection", None, old, old,
+                 "Couldn't download covers. Nothing was removed. Check your internet "
+                 "connection, then try again."),
+                ("one of three fails", server("one", {0: first, 1: None, 2: third}), old,
+                 {**new, names[1]: old[names[1]]},
+                 "2 covers updated. 1 couldn't be downloaded. Try again later."),
+                ("the source has none any more", server("gone", {0: first}), old,
+                 {**old, names[0]: first}, "1 cover updated."),
+                ("damaged answers", server("damaged", {
+                    0: b"<html>Too many requests</html>", 1: second[:40], 2: damaged}), old, old,
+                 "Couldn't download covers. Nothing was removed. Try again later."),
+                ("the person's own picture", server("own", {0: first, 1: second, 2: third}),
+                 {**old, names[2]: own}, {**new, names[2]: own}, "2 covers updated."),
+            )
+            for name, folder, before, after, notice in cases:
+                with self.subTest(name):
+                    kept, stdout = run(folder, before)
+                    self.assertEqual(kept, after)
+                    self.assertIn(f"|notice={notice}|", stdout)
+
+    def test_next_ui_cover_art_refresh_asks_for_nothing_in_performance_mode(self) -> None:
+        """Performance mode (#5339) downloads no covers, so Refresh cover art asks for none, keeps
+        the cover that is there and says what to turn off. Failing before, with Refresh and
+        Performance mode only joined: the press asked for nothing and said "No new covers
+        found."."""
+        sha1 = "a" * 40
+        old = png_pixel(0, 1, 1)
+        disc_list = ("<?xml version=\"1.0\"?>\n<datafile>\n"
+                     "<header><name>Synthetic</name><version>1</version></header>\n"
+                     "<game name=\"Cover 0\"><rom name=\"0.iso\" size=\"2048\" "
+                     f"crc=\"00000000\" sha1=\"{sha1}\"/></game>\n</datafile>\n")
+        with tempfile.TemporaryDirectory(prefix=".cover-held-", dir=ROOT) as tmp:
+            (Path(tmp) / "Cover 0.png").write_bytes(png_pixel(0, 2, 2))
+            result = self.next_ui_run(
+                "build-cache",
+                ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                 "WAIT_MS=1200"),
+                library_titles=3, library_verified_sha1s=(sha1,), disc_list=disc_list,
+                settings={"download_cover_art": True, "performance_mode": True},
+                env_extra={"NK_UI_TEST_COVER_ART_DIR": tmp},
+                cover_cache={f"{sha1}.png": old, f"{sha1}.png.sha256":
+                             hashlib.sha256(old).hexdigest().encode("ascii")})
+        stdout = str(result["stdout"])
+        self.assertNotIn("cover_art_request=", stdout)
+        self.assertIn("|notice=Performance mode keeps this off. Your choice comes back when you turn it off.|", stdout)
+        files = result["cover_files"]
+        assert isinstance(files, dict)
+        self.assertEqual(files.get(f"{sha1}.png"), old)
+
+    def test_next_ui_cover_art_switch_asks_whether_covers_can_download(self) -> None:
+        """#5663: Linux always has a transport, so only libcurl says whether covers can download.
+        Without one the page doesn't offer Download cover art; stored On, the row stays so it can
+        be turned off. Failing before: the row was offered and nothing ever downloaded."""
+        for missing in (None, "TRANSPORT", "CLIENT"):
+            env = {f"NK_UI_TEST_COVER_ART_NO_{missing}": "1"} if missing else {}
+            for stored in (False, True):
+                with self.subTest(missing=missing, stored=stored):
+                    page = self.next_ui_run(
+                        "online-settings", ("WAIT_MS=200",),
+                        settings={"download_cover_art": stored}, env_extra=env)
+                    names = self.wizard_rows(page)
+                    self.assertIn("Local play", names)
+                    self.assertEqual("Download cover art" in names, stored or not missing, names)
+
     def test_next_ui_cheats_switch_is_off_until_turned_on(self) -> None:
         """The Cheats switch (#2639) on Settings > Online and developer options: a run that
         does not touch it leaves "cheats" false, and turning it on saves true."""
@@ -8733,10 +11308,10 @@ class NativePlayerUiTests(unittest.TestCase):
         if isinstance(untouched["settings"], dict):
             self.assertIsNot(untouched["settings"].get("cheats"), True)
         # Developer -> Discord status (Windows) -> Nickname -> Online play -> Local play
-        # -> Download cover art -> News -> Cheats.
+        # -> Download cover art -> Steam artwork (Windows and Linux) -> News -> Cheats.
         turned_on = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + ("KEY_DOWN",) * 6
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + self.STEAM_ART_ROW_DOWNS + ("KEY_DOWN",) * 6
             + ("KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
         )
         saved = turned_on["settings"]
@@ -8758,7 +11333,8 @@ class NativePlayerUiTests(unittest.TestCase):
                       "WAIT_MS=500")
         # The rows under Developer mode; the switch for Achievements is disabled off Windows, and
         # a Windows build has the Discord status row (#4896).
-        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        rows_below = ((8 if os.name == "nt" else 7) +
+                      len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))
         to_last_row = ("KEY_DOWN", "WAIT_MS=40") * rows_below
         for text_size in (100, 150):
             settings = {"text_size": text_size} if text_size != 100 else None
@@ -8820,7 +11396,8 @@ class NativePlayerUiTests(unittest.TestCase):
             # database.
             open_page = (
                 ("WAIT_LAID_OUT=5000",)
-                + ("KEY_DOWN",) * ((8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS))
+                + ("KEY_DOWN",) * ((8 if os.name == "nt" else 7) +
+                                    len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))
                 + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
             )
             first_click = ("KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000")
@@ -8917,7 +11494,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         open_page = (
             ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (8 if os.name == "nt" else 7)
-            + self.DISCORD_ROW_DOWNS
+            + self.DISCORD_ROW_DOWNS + self.STEAM_ART_ROW_DOWNS
             + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         )
         confirm_download = (
@@ -8970,6 +11547,158 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIsNone(none["cheat_db_bytes"])
             self.assertIn("ok=0 installed= status=That file isn't a cheat database.", page_lines(none)[-1])
 
+    CHEAT_DB_HOST = "raw.githubusercontent.com"
+    CHEAT_DB_CONTENTS = b"_S TEST-00005\n_G Synthetic\n_C0 Off\n_L 0x20001000 0x00000001\n"
+    CHEAT_DB_NEVER_ASKED = "ok=0 installed= status= detail="
+
+    def cheat_db_env(self, folder: Path, contents: bytes) -> dict[str, str]:
+        """The test transport's list of one source and its database, written to folder."""
+        commit = "3" * 40
+        url = f"https://{self.CHEAT_DB_HOST}/test/fixture/{commit}/cheat.db"
+        (folder / "sources.json").write_text(json.dumps({
+            "format": "nakagawa-cheat-db-sources", "schema_version": 1, "sources": [{
+                "id": "fixture", "name": "Fixture database", "maintainer": "Fixture maintainer",
+                "licence": "No licence stated", "homepage": "https://example.invalid/fixture",
+                "commit": commit, "url": url, "size": len(contents),
+                "sha256": hashlib.sha256(contents).hexdigest()}]}), encoding="utf-8")
+        (folder / "database.db").write_bytes(contents)
+        return {"NK_UI_TEST_CHEAT_DB_LIST": str(folder / "sources.json"),
+                "NK_UI_TEST_CHEAT_DB_FILE": str(folder / "database.db"),
+                "NK_UI_TEST_CHEAT_DB_URL": url}
+
+    @staticmethod
+    def cheat_db_lines(run: dict[str, object]) -> list[str]:
+        """What the Cheat database page had to say, each time it changed."""
+        return re.findall(r"next_ui_cheat_db (ok=.*)", str(run["stdout"]))
+
+    def cheat_db_from_settings(self) -> tuple[str, ...]:
+        """The SETTINGS tab, Online and developer, then Cheat database."""
+        return (*self.news_click(0x0F03), "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+                *self.TO_SETTINGS_BUTTONS, "KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=online_settings,5000",
+                *self.news_click(0x45B6))
+
+    def test_next_ui_cheat_database_cancel_clears_an_earlier_error(self) -> None:
+        """#5920: after a refused download, choosing a file and then Cancel leaves neither the
+        refusal nor its code on the page. Failing before: the code and reason stayed."""
+        with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            env = self.cheat_db_env(folder, b"nothing here is a cheat\n")
+            run = self.next_ui_run(
+                "online-settings",
+                (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000",
+                 *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
+                 *self.news_click(0x45B9), "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200",
+                 *self.news_click(0x45B8), f"PICK_FILE={folder / 'database.db'}",
+                 "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000", "KEY_ESCAPE",
+                 "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200"),
+                env_extra=env, **self.TALL)
+        lines = self.cheat_db_lines(run)
+        self.assertIn("detail=CHEAT_DB_NOT_A_DATABASE: ", "\n".join(lines[:-1]))
+        self.assertEqual(lines[-1], self.CHEAT_DB_NEVER_ASKED, lines)
+
+    def test_next_ui_cheat_database_answer_waits_for_its_page(self) -> None:
+        """#5920: the list of sources that arrives while the developer log covers the page is not
+        lost: the page asks about the database, or says why there is none, when it shows again.
+        So does a file chosen meanwhile. An answer that arrives after the page is back is taken
+        as ever. Failing before: the answer or the file was dropped, and the page that came back
+        had a Download and a Use my own file that did nothing."""
+        log = {"developer_mode": True}
+        start = (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", *self.news_click(0x45B7),
+                 "WAIT_VIEW=cheat_db_busy,5000", "KEY_F12", "WAIT_VIEW=developer_log,5000",
+                 "WAIT_ONLY_MS=300", "KEY_F12")
+        with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            env = self.cheat_db_env(folder, self.CHEAT_DB_CONTENTS)
+            for wait in ("left", "back"):
+                with self.subTest(answer_after=wait):
+                    run = self.next_ui_run(
+                        "online-settings", (*start, "WAIT_VIEW=cheat_db_confirm,5000"),
+                        settings=log, env_extra={**env, "NK_UI_TEST_CHEAT_DB_LIST_WAIT": wait},
+                        **self.TALL)
+                    self.assertEqual(str(run["stdout"]).count("cheat_db_get "), 1)
+                    self.assertIsNone(run["cheat_db_bytes"], "nothing is installed unasked")
+            with self.subTest(answer="a file chosen"):
+                run = self.next_ui_run(
+                    "online-settings",
+                    (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000",
+                     *self.news_click(0x45B8), "WAIT_MS=100", "KEY_F12",
+                     "WAIT_VIEW=developer_log,5000", f"PICK_FILE={folder / 'database.db'}",
+                     "WAIT_MS=200", "KEY_F12", "WAIT_VIEW=cheat_db_confirm,5000"),
+                    settings=log, env_extra=env, **self.TALL)
+                self.assertNotIn("cheat_db_get ", str(run["stdout"]))
+            (folder / "sources.json").write_text("not a list", encoding="utf-8")
+            with self.subTest(answer="not a list"):
+                failed = self.next_ui_run(
+                    "online-settings", (*start, "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200"),
+                    settings=log, env_extra={**env, "NK_UI_TEST_CHEAT_DB_LIST_WAIT": "left"},
+                    **self.TALL)
+                self.assertRegex(self.cheat_db_lines(failed)[-1], r"status=\S.* detail=CHEAT_DB_")
+
+    def test_next_ui_cheat_database_download_that_ends_elsewhere_is_shown_once(self) -> None:
+        """#5920: a confirmed download goes on when Back leaves the page. Opened again while it
+        runs, the page shows that; opened after it ended, the page shows its result, and a later
+        visit does not repeat it."""
+        added = catalog_text("SETTINGS_CHEAT_DB_ADDED_ONE")
+
+        def visits(run: dict[str, object]) -> list[bool]:
+            """Whether the pages drawn, one after another, said the result, repeats collapsed."""
+            pages = [line for line in str(run["stdout"]).splitlines()
+                     if line.startswith("[PLAYER_UI_TEST] page_text ")]
+            shown = [added.upper() in line.upper() for line in pages]
+            return [said for said, _ in itertools.groupby(shown)]
+
+        page = self.news_click(0x45B6)
+        start = (*page, "WAIT_VIEW=cheat_db,5000", *self.news_click(0x45B7),
+                 "WAIT_VIEW=cheat_db_confirm,5000", *self.news_click(0x45B9),
+                 "WAIT_VIEW=cheat_db_busy,5000", "WAIT_LAID_OUT=5000", "KEY_ESCAPE",
+                 "WAIT_VIEW=online_settings,5000")
+        with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+            env = {**self.cheat_db_env(Path(tmp), self.CHEAT_DB_CONTENTS),
+                   "NK_UI_TEST_PAGE_TEXT": "1"}
+            running = self.next_ui_run(
+                "online-settings", (*start, *page, "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200"),
+                env_extra={**env, "NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK": "2"}, **self.TALL)
+            ended = self.next_ui_run(
+                "online-settings",
+                (*start, "WAIT_MS=1000", *page, "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200",
+                 "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000", *page,
+                 "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200"),
+                env_extra={**env, "NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK": "1"}, **self.TALL)
+        self.assertEqual([view for view, _ in self.screens(running)][-3:],
+                         ["online_settings", "cheat_db_busy", "cheat_db"])
+        self.assertEqual(visits(running), [False, True], "the result is on the page")
+        self.assertEqual([view for view, _ in self.screens(ended)][-4:],
+                         ["online_settings", "cheat_db", "online_settings", "cheat_db"])
+        self.assertEqual(visits(ended), [False, True, False], "on the first visit only")
+
+    def test_next_ui_game_page_counts_cheats_again_after_a_new_database(self) -> None:
+        """#5920: the seeded database has one cheat on; the downloaded one replaces it with every
+        cheat off, and the game's page says so without its panel being opened. Failing before:
+        the button kept "Cheats (1 on)"."""
+        seed = self.CHEAT_DB_CONTENTS.replace(b"_C0", b"_C1")
+        with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+            env = self.cheat_db_env(Path(tmp), self.CHEAT_DB_CONTENTS)
+            run = self.next_ui_run(
+                "library",
+                (*self.OPEN_TITLE, *self.cheat_db_from_settings(), "WAIT_VIEW=cheat_db,5000",
+                 *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
+                 *self.news_click(0x45B9), "WAIT_VIEW=cheat_db,5000",
+                 "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000", "KEY_ESCAPE",
+                 "WAIT_VIEW=settings,5000", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "WAIT_MS=300"),
+                settings={"cheats": True}, cheat_db_seed=seed,
+                env_extra={**env, "NK_UI_TEST_PAGE_TEXT": "1"}, **self.TALL)
+        self.assertEqual(run["cheat_db_bytes"], self.CHEAT_DB_CONTENTS)
+        shown = [line for line in str(run["stdout"]).splitlines()
+                 if line.startswith("[PLAYER_UI_TEST] page_text ")]
+        self.assertTrue(any("CHEATS (1 ON)" in line for line in shown), "the seeded cheat is counted")
+        self.assertEqual(self.screens(run)[-1], ("library", "2"))
+        # The Play mode button says it too while cheats are on (#6091); the count is the other button's.
+        play_mode = "PLAY MODE: WITH CHEATS (LIBRARY DEFAULT)"
+        self.assertIn(play_mode, shown[-1])
+        page = shown[-1].replace(play_mode, "")
+        self.assertIn("CHEATS", page)
+        self.assertNotIn("CHEATS (", page)
+
     # The next UI's controller page (player_ui_nk.h), as the frame line prints it.
     CONTROLLER_FOCUS = {
         "select": str(0x4600), "start": str(0x4601), "rtrigger": str(0x4607),
@@ -8980,6 +11709,8 @@ class NativePlayerUiTests(unittest.TestCase):
     # from it Calibrate stick.
     TO_STICK = ("KEY_RIGHT", "KEY_RIGHT")
     TO_CALIBRATE = TO_STICK + ("KEY_DOWN", "KEY_DOWN", "KEY_DOWN")
+    # Calibration and pad setup sample one second of rest, at most 100 ms per frame (main.c).
+    PAD_REST = ("WAIT_MS=100",) * 10
 
     @staticmethod
     def saved_profile(run: dict[str, object]) -> dict[str, object]:
@@ -9053,8 +11784,8 @@ class NativePlayerUiTests(unittest.TestCase):
                          [focus["calibrate"], focus["calibration_cancel"], focus["calibrate"]],
                          "the rest step opens on Cancel and Esc returns to Calibrate stick")
 
-        # Down from Calibrate stick reaches Back, at the right end of the button
-        # row; the mapping choice is next to it and Reset to defaults is first.
+        # Down from Calibrate stick reaches Second stick, beside Back at the right end of the
+        # button row; the mapping choice is next to it and Reset to defaults is first.
         scope = self.next_ui_run(
             "controller",
             ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_LEFT", "KEY_RETURN",
@@ -9063,7 +11794,7 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = scope["frames"]
         assert isinstance(frames, list)
         self.assertEqual(self.focus_trail(scope)[-3:],
-                         [focus["calibrate"], focus["back"], focus["scope"]])
+                         [focus["calibrate"], self.SECOND_FOCUS["open"], focus["scope"]])
         self.assertEqual(frames[0]["input_scope"], "global")
         self.assertEqual(frames[-1]["input_scope"], "TEST00005")
         self.assertEqual(frames[-1]["input_titles"], "1")
@@ -9085,9 +11816,10 @@ class NativePlayerUiTests(unittest.TestCase):
             kept = {"NK_INPUT_PROFILE": str(Path(tmp) / "input_profile.json")}
             to_row = ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN",)
             self.next_ui_run("controller", to_row + ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100",
-                                                     "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"),
+                                                     "KEY_RIGHT", "KEY_RIGHT", "KEY_RETURN",
+                                                     "WAIT_MS=100"),
                              env_extra=kept)
-            opened = self.next_ui_run("controller", to_row + ("KEY_RETURN", "WAIT_MS=100",
+            opened = self.next_ui_run("controller", to_row + ("KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100",
                                                               "KEY_RETURN", "WAIT_MS=100"),
                                       env_extra=kept)
         frames = opened["frames"]
@@ -9105,7 +11837,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         back = self.next_ui_run(
             "controller",
-            ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_RETURN", "WAIT_MS=100"),
+            ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"),
         )
         self.assertEqual([view for view, _ in self.screens(back)], ["controller", "settings"])
         self.assertEqual(self.focus_trail(back)[-1], self.SETTINGS_FOCUS["controller"],
@@ -9116,7 +11848,8 @@ class NativePlayerUiTests(unittest.TestCase):
         # leaves without saving.
         unwritable = {"NK_INPUT_PROFILE": str(PLAYER_EXE / "input_profile.json")}
         rebind_and_back = (("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "PAD_SOUTH", "WAIT_MS=100",
-                            "KEY_UP") + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_RETURN", "WAIT_MS=100"))
+                            "KEY_UP") + self.TO_CALIBRATE +
+                           ("KEY_DOWN", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"))
         stay = self.next_ui_run("controller", rebind_and_back, env_extra=unwritable)
         frames = stay["frames"]
         assert isinstance(frames, list)
@@ -9126,6 +11859,154 @@ class NativePlayerUiTests(unittest.TestCase):
                                  env_extra=unwritable)
         self.assertEqual([view for view, _ in self.screens(leave)], ["controller", "settings"],
                          "Back again leaves without saving")
+
+    def test_next_ui_controls_stick_let_go_during_a_wait_leaves_the_focus(self) -> None:
+        """#5915: a stick or d-pad held when A starts a wait, or pushed or unplugged during it,
+        never moves the focus off the control that waits. Failing before: the stick's way back
+        was lost, and the focus walked on to Reset to defaults."""
+        focus = self.CONTROLLER_FOCUS
+        connect = ("VIRTUAL_PAD=1", "WAIT_MS=200")
+        waits = {
+            "held, then let go": ("PAD_LEFT_Y=100", "PAD_SOUTH", "WAIT_MS=900", "PAD_LEFT_Y=0",
+                                  "WAIT_MS=100", "PAD_NORTH", "WAIT_MS=900"),
+            "held through": ("PAD_LEFT_Y=100", "PAD_SOUTH", "WAIT_MS=900", "PAD_LEFT_Y=90",
+                             "PAD_NORTH", "WAIT_MS=900"),
+            "pushed during it": ("PAD_SOUTH", "WAIT_MS=100", "PAD_LEFT_Y=100", "WAIT_MS=900",
+                                 "PAD_LEFT_Y=0", "PAD_EAST", "WAIT_MS=900"),
+            "d-pad": ("PAD_DPAD_DOWN_HOLD", "PAD_SOUTH", "WAIT_MS=900", "PAD_DPAD_DOWN_UP",
+                      "PAD_NORTH", "WAIT_MS=900"),
+            "unplugged": ("PAD_LEFT_Y=100", "PAD_SOUTH", "WAIT_MS=100", "VIRTUAL_PAD=0",
+                          "WAIT_MS=900", "KEY_ESCAPE", "WAIT_MS=900"),
+            "a trigger is the binding": ("PAD_LEFT_Y=100", "PAD_SOUTH", "WAIT_MS=100",
+                                         "PAD_LEFT_TRIGGER=100", "PAD_LEFT_TRIGGER=0",
+                                         "WAIT_MS=900"),
+        }
+        for name, steps in waits.items():
+            with self.subTest(name):
+                run = self.next_ui_run("controller", ("WAIT_MS=100", *connect, *steps))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                waiting = [i for i, frame in enumerate(frames)
+                           if frame["controller_capturing"] == "1"]
+                self.assertTrue(waiting, "A started no wait")
+                after = {frame["next_focus"] for frame in frames[waiting[0]:]}
+                self.assertEqual(len(after), 1, f"the focus moved: {self.focus_trail(run)}")
+                self.assertIn(after.pop(), (focus["select"], focus["start"]))
+                self.assertEqual(frames[-1]["controller_capturing"], "0")
+                self.assertEqual(frames[-1]["view"], "controller")
+
+        # Let go and pushed again after the wait, the stick moves the focus as always.
+        again = self.next_ui_run(
+            "controller", ("WAIT_MS=100", *connect, "PAD_SOUTH", "WAIT_MS=100", "PAD_LEFT_Y=100",
+                           "WAIT_MS=100", "PAD_NORTH", "WAIT_MS=100", "PAD_LEFT_Y=0",
+                           "WAIT_MS=50", "PAD_LEFT_Y=100", "WAIT_MS=50", "PAD_LEFT_Y=0",
+                           "WAIT_MS=100"))
+        self.assertEqual(self.focus_trail(again), [focus["select"], focus["start"]])
+
+    def test_next_ui_calibration_reads_the_chosen_stick_and_keeps_the_focus(self) -> None:
+        """#5915: turning a stick in the calibration moves no focus, the d-pad and the keyboard
+        still do, and the page's numbers are the chosen stick's. Failing before: the focus went
+        to Cancel, and with the right stick chosen the numbers were the left one's."""
+        focus = self.CONTROLLER_FOCUS
+        finish = str(0x462A)
+        turn = ("=100", "=0", "=-100", "=0")
+        text = {"NK_UI_TEST_PAGE_TEXT": "1"}
+        prefix = "[PLAYER_UI_TEST] page_text "
+
+        def drawn(run: dict[str, object]) -> str:
+            return "\n".join(" ".join(line[len(prefix):].split())
+                             for line in str(run["stdout"]).splitlines()
+                             if line.startswith(prefix))
+
+        for side in ("LEFT", "RIGHT"):
+            with self.subTest(side):
+                # RETURN on the stick choice makes the right stick the PSP's.
+                choose = self.TO_STICK + (("KEY_RETURN",) if side == "RIGHT" else ())
+                circle = tuple(step for value in turn
+                               for step in (f"PAD_{side}_X{value}", "WAIT_MS=40",
+                                            f"PAD_{side}_Y{value}", "WAIT_MS=40"))
+                start = ("WAIT_MS=100", "VIRTUAL_PAD=1", "WAIT_MS=200", *choose, "WAIT_MS=50")
+                calibrate = start + ("KEY_DOWN",) * 3 + ("KEY_RETURN", *self.PAD_REST)
+                live = self.next_ui_run(
+                    "controller", (*start, f"PAD_{side}_X=50", f"PAD_{side}_Y=-25",
+                                   "WAIT_MS=100"), env_extra=text)
+                self.assertIn("Stick 16383, -8191", drawn(live))
+                run = self.next_ui_run("controller", (*calibrate, *circle, "WAIT_MS=100"),
+                                       env_extra=text)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["calib_stage"], "2")
+                self.assertEqual({frame["next_focus"] for frame in frames
+                                  if frame["calib_stage"] == "2"}, {finish})
+                for axis in "XY":
+                    self.assertIn(f"Stick {axis} -32767 to 32767 now 0", drawn(run))
+                moved = self.next_ui_run(
+                    "controller", (*calibrate, "PAD_DPAD_RIGHT", "WAIT_MS=50", "KEY_LEFT",
+                                   "WAIT_MS=50"))
+                self.assertEqual(self.focus_trail(moved)[-3:],
+                                 [finish, focus["calibration_cancel"], finish])
+
+    def test_next_ui_controls_every_way_out_says_a_failed_write_once(self) -> None:
+        """#5915: Esc, B held, a dropped file and closing the window keep the Controls page once
+        when its change can't be written, as its Back button does, and the next one leaves.
+        Failing before: each left without a word."""
+        unwritable = {"NK_INPUT_PROFILE": str(PLAYER_EXE / "input_profile.json")}
+        change = ("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "PAD_SOUTH", "WAIT_MS=100")
+        hint = "Not saved. Back again leaves without saving. BUTTONS"
+        b_held = ("PAD_EAST_HOLD", "WAIT_MS=1100", "PAD_EAST_UP", "WAIT_MS=50")
+        ways = {"Esc": ("KEY_ESCAPE", "WAIT_MS=100"), "B": b_held,
+                "a tab": ("KEY_Q", "WAIT_MS=100"),
+                "a dropped file": (f"DROP_FILE={ROOT / 'pyproject.toml'}", "WAIT_MS=100"),
+                "the window": ("CLOSE", "WAIT_MS=100")}
+        for name, leave in ways.items():
+            with self.subTest(name):
+                env = {**unwritable, "NK_UI_TEST_PAGE_TEXT": "1"}
+                once = self.next_ui_run("controller", change + leave + ("WAIT_MS=300",),
+                                        env_extra=env)
+                self.assertEqual({view for view, _ in self.screens(once)}, {"controller"})
+                self.assertEqual(once["frames"][-1]["profile_save_notice"], "1")  # type: ignore[index]
+                self.assertIn(hint, str(once["stdout"]))
+                if name == "the window":
+                    # Closed by then, or the Esc after it would open Settings.
+                    twice = self.next_ui_run("controller", change + leave + leave + ways["Esc"],
+                                             env_extra=env)
+                    self.assertEqual([view for view, _ in self.screens(twice)], ["controller"])
+                else:
+                    twice = self.next_ui_run("controller", change + leave + leave, env_extra=env)
+                    self.assertNotEqual(twice["frames"][-1]["view"], "controller")  # type: ignore[index]
+        # Written, the change holds no one up.
+        saved = self.next_ui_run("controller", change + ("KEY_ESCAPE", "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(saved)], ["controller", "settings"])
+        self.saved_profile(saved)
+
+    def test_next_ui_controls_a_dropped_file_kept_back_opens_later(self) -> None:
+        """#5915 with #5909: the page keeps the first dropped file back once, to say that a change
+        wasn't saved. That file is not lost: it opens when the library shows again, or before a
+        second file that is dropped. When none of them is a disc image the library says so."""
+        env = {"NK_INPUT_PROFILE": str(PLAYER_EXE / "input_profile.json")}
+        change = ("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "PAD_SOUTH", "WAIT_MS=100")
+        to_library = ("KEY_ESCAPE", "WAIT_MS=150", "KEY_ESCAPE", "WAIT_MS=250")
+        again = "DROP_FILE=Z:/dropped/"
+        for first, then, view, pending, notice, opens in (
+            ("a.iso", to_library, "error", "0", "none", ["a.iso"]),
+            ("a.iso", (f"{again}b.iso", "WAIT_MS=200"), "error", "1", "summary", ["a.iso"]),
+            ("a.txt", (f"{again}b.iso", "WAIT_MS=200"), "error", "0", "summary", ["b.iso"]),
+            ("a.txt", (f"{again}b.txt", "WAIT_MS=200"), "library", "0", "summary", []),
+        ):
+            with self.subTest(first=first, then=then[0]):
+                run = self.next_ui_run(
+                    "controller", (*change, f"{again}{first}", "WAIT_MS=100", *then), env_extra=env)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                kept = [frame for frame in frames if frame["drop_pending"] != "0"]
+                self.assertTrue(kept, "the first file was dropped, not kept back")
+                self.assertEqual(kept[0]["view"], "controller", "the page kept the first file back")
+                self.assertEqual(kept[0]["drop_pending"], "1")
+                last = frames[-1]
+                self.assertEqual((last["view"], last["drop_pending"], last["drop_notice"]),
+                                 (view, pending, notice))
+                self.assertEqual(
+                    re.findall(r"ISO Selected: Z:/dropped/(\S+)", str(run["stdout"])), opens)
 
     def test_next_ui_controls_page_stays_while_pad_buttons_are_tried(self) -> None:
         """No button of a controller leaves the Controls page while its buttons are tried.
@@ -9171,6 +12052,236 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.screens(out), self.screens(direct),
                          "the library behind Settings asks nothing")
 
+    # A made-up controller SDL has no layout for, one step of its setup after another: buttons 1,
+    # 2, 0 and 3, the hat, the shoulders, two triggers that rest at an end, Select and Start, two
+    # sticks (the left one upside down), then no stick clicks and no Home button.
+    @staticmethod
+    def joy_press(button: int) -> tuple[str, ...]:
+        return (f"JOY_DOWN={button}", f"JOY_UP={button}", "WAIT_MS=260")
+
+    @staticmethod
+    def joy_push(axis: int, value: int, rest: int = 0) -> tuple[str, ...]:
+        return (f"JOY_AXIS={axis}:{value}", f"JOY_AXIS={axis}:{rest}", "WAIT_MS=260")
+
+    # From the Controls page's first button up to the offer beside CONTROLLER and KEYBOARD.
+    TO_PAD_SETUP = ("WAIT_MS=100", "KEY_UP", "KEY_RIGHT", "KEY_RIGHT", "WAIT_MS=60")
+
+    @staticmethod
+    def pad_setup_states(run: dict[str, object]) -> list[str]:
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        return [state for state, _ in itertools.groupby(frame["pad_setup"] for frame in frames)]
+
+    def test_next_ui_sets_up_a_controller_sdl_does_not_know(self) -> None:
+        """#2576: a controller with no known layout does nothing, and the Controls page offers to
+        set it up: its presses answer the steps, the keyboard skips what it lacks, the layout is
+        saved, and the controller then works at once. Failing before: nothing said why it was
+        dead."""
+        steps = self.joy_press(1) + self.joy_press(2) + self.joy_press(0) + self.joy_press(3)
+        for bit in (1, 4, 8, 2):
+            steps += (f"JOY_HAT={bit}", "JOY_HAT=0", "WAIT_MS=260")
+        steps += self.joy_press(4) + self.joy_press(5)
+        steps += self.joy_push(2, 32767, -32768) + self.joy_push(5, 32767, -32768)
+        steps += self.joy_press(8) + self.joy_press(9)
+        steps += self.joy_push(0, 32767) + self.joy_push(1, -32768)
+        steps += self.joy_push(3, 32767) + self.joy_push(4, 32767)
+        run = self.next_ui_run(
+            "controller", ("JOY_PLUG=1", "JOY_AXIS=2:-32768", "JOY_AXIS=5:-32768") +
+            self.TO_PAD_SETUP + ("KEY_RETURN", *self.PAD_REST) + steps +
+            ("KEY_RIGHT", "KEY_RETURN", "WAIT_MS=60", "KEY_RETURN", "WAIT_MS=60", "KEY_RETURN",
+             "WAIT_MS=200",
+             # It is a controller now: its hat moves the focus, and its right button, held, goes back.
+             "JOY_HAT=4", "JOY_HAT=0", "JOY_DOWN=2", "WAIT_MS=1300", "JOY_UP=2", "WAIT_MS=100"),
+            timeout=60)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        stdout = str(run["stdout"])
+        self.assertIn("A controller with no known layout is connected", stdout)
+        offers = [offer for offer, _ in itertools.groupby(f["pad_setup_offer"] for f in frames)]
+        self.assertEqual(offers[-2:], ["1", "2"], "then it can be set up again")
+        self.assertEqual([f["pad_connected"] for f in frames if f["pad_setup"] == "2:0"][0], "0")
+        states = self.pad_setup_states(run)
+        self.assertEqual([state for state in states if state.startswith("2:")],
+                         [f"2:{step}" for step in range(21)], "each input answered one step")
+        self.assertIn("A controller's layout is saved in gamecontrollerdb.txt", stdout)
+        self.assertEqual(frames[-1]["pad_connected"], "1")
+        self.assertEqual([view for view, _ in self.screens(run)], ["controller", "settings"])
+        lines = str(run["pad_mappings"]).splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"^[0-9a-f]{32},Player UI test joystick,"
+                         r"a:b1,b:b2,x:b0,y:b3,dpup:h0\.1,dpdown:h0\.4,dpleft:h0\.8,dpright:h0\.2,"
+                         r"leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,"
+                         r"back:b8,start:b9,leftx:a0,lefty:a1~,rightx:a3,righty:a4,platform:\w+,$")
+
+        # The next start reads the file, with a comment and a broken line a person left in it.
+        again = self.next_ui_run(
+            "controller", ("JOY_PLUG=1", "WAIT_MS=100", "JOY_HAT=4", "JOY_HAT=0", "WAIT_MS=100"),
+            config_files={"gamecontrollerdb.txt": f"# mine\nnot a mapping\n{lines[0]}\n"})
+        frames = again["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("1 controller layout(s) from gamecontrollerdb.txt", str(again["stdout"]))
+        self.assertIn("gamecontrollerdb.txt line 2 is not used", str(again["stderr"]))
+        self.assertEqual((frames[-1]["pad_connected"], frames[-1]["pad_setup_offer"]), ("1", "2"))
+        self.assertEqual(len(self.focus_trail(again)), 2, "its D-pad moved the focus")
+
+    @staticmethod
+    def setup_stop_lines(run: dict[str, object]) -> list[str]:
+        """What the setup page said skips and cancels, each time it changed."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] next_ui_pad_setup_stop (.*?)\r?$", str(run["stdout"]), re.M)
+
+    def known_pad(self) -> dict[str, str]:
+        """gamecontrollerdb.txt with a layout for the made-up controller, whose GUID SDL makes."""
+        begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", *self.PAD_REST)
+        run = self.next_ui_run("controller", begin + self.joy_press(1) + self.joy_press(2) +
+                               ("KEY_RIGHT",) + ("KEY_RETURN", "WAIT_MS=40") * 19 + ("WAIT_MS=100",))
+        fields = str(run["pad_mappings"]).strip().split(",")
+        self.assertEqual(fields[2:4], ["a:b1", "b:b2"], fields)
+        self.assertEqual(self.setup_stop_lines(run), [
+            "This controller doesn't work here yet. To cancel, use the keyboard, mouse or touch, or wait a minute.",
+            "Hold the bottom button to skip, or the right one to cancel."])
+        buttons = "a:b1,b:b2,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2"
+        return {"gamecontrollerdb.txt": f"{fields[0]},{fields[1]},{buttons},{fields[-2]},\n"}
+
+    # The same way as TO_PAD_SETUP, and the press on "Set up again", with the controller alone.
+    JOY_SET_UP_AGAIN = ("JOY_PLUG=1", "WAIT_MS=100", "JOY_HAT=1", "JOY_HAT=0", "JOY_HAT=2", "JOY_HAT=0",
+                        "JOY_HAT=2", "JOY_HAT=0", "WAIT_MS=60", "JOY_DOWN=1", "JOY_UP=1",
+                        *PAD_REST)
+    # From wherever the focus is to the first binding, which the bottom button then waits for.
+    JOY_BIND_FIRST = ("WAIT_MS=200", "JOY_HAT=4", "JOY_HAT=0", "WAIT_MS=60", "JOY_DOWN=1", "JOY_UP=1",
+                      "WAIT_MS=100")
+
+    def test_next_ui_pad_setup_with_the_controller_alone(self) -> None:
+        """#2576: "Set up again" pressed with the controller itself. It cancels with its right
+        button held, and finishes with its bottom one held for the Home button it lacks; Esc ends it
+        too. After each the first press counts. Failing before: that press was lost, because the
+        launcher never saw the one that started the setup let go, and without a keyboard a
+        controller that lacks a button could not finish."""
+        known = self.known_pad()
+        begin = self.JOY_SET_UP_AGAIN
+        two = self.joy_press(1) + self.joy_press(2)
+        answers = two + self.joy_press(0) + self.joy_press(3)
+        for bit in (1, 4, 8, 2):
+            answers += (f"JOY_HAT={bit}", "JOY_HAT=0", "WAIT_MS=260")
+        for button in range(4, 10):
+            answers += self.joy_press(button)
+        for axis in (0, 1, 3, 4):
+            answers += self.joy_push(axis, 32767)
+        answers += self.joy_press(10) + self.joy_press(11)
+        for name, events, last in (
+                ("Esc", ("KEY_ESCAPE",), "2:0"),
+                # Held on after it cancelled, the button goes nowhere back.
+                ("cancel", two + ("JOY_DOWN=2", "WAIT_MS=2600", "JOY_UP=2"), "3:2"),
+                ("skip", answers + ("JOY_DOWN=1", "WAIT_MS=1300", "JOY_UP=1", "WAIT_MS=260"), "3:21")):
+            with self.subTest(end=name):
+                run = self.next_ui_run("controller", begin + events + self.JOY_BIND_FIRST,
+                                       config_files=known, timeout=60)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                states = self.pad_setup_states(run)
+                self.assertEqual(states[-2:], [last, "0:0"], states)
+                self.assertEqual(self.setup_stop_lines(run)[0],
+                                 "To cancel, use the keyboard, mouse or touch, or wait a minute.",
+                                 "it did work here until now")
+                self.assertEqual([view for view, _ in self.screens(run)], ["controller"])
+                self.assertEqual(frames[-1]["controller_capturing"], "1",
+                                 "the first press after the setup counts")
+                line = str(run["pad_mappings"]).strip()
+                if name == "skip":
+                    self.assertIn("leftstick:b10,rightstick:b11,platform:", line)
+                else:
+                    self.assertEqual(line, known["gamecontrollerdb.txt"].strip(), "nothing is written")
+
+    def test_next_ui_pad_setup_stops_and_leaves_no_file(self) -> None:
+        """#2576: Esc, a click on another page and unplugging the controller each end the setup,
+        and nothing is written. Without such a controller there is no offer, and without a file
+        nothing about one in the log."""
+        begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", *self.PAD_REST)
+        begin += self.joy_press(1)
+        for end, view in ((("KEY_ESCAPE",), "controller"), (("JOY_PLUG=0",), "controller"),
+                          (("KEY_Q",), "about"), (("KEY_RETURN",), "controller")):
+            with self.subTest(end=end):
+                run = self.next_ui_run("controller", begin + end + ("WAIT_MS=150",))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("2:1", self.pad_setup_states(run))
+                self.assertEqual(frames[-1]["pad_setup"], "0:0")
+                if view == "controller":
+                    self.assertEqual(frames[-1]["view"], view)
+                self.assertIsNone(run["pad_mappings"])
+        none = self.next_ui_run("controller", ("WAIT_MS=100",))
+        frames = none["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual({f["pad_setup_offer"] for f in frames}, {"0"})
+        self.assertNotIn("gamecontrollerdb", str(none["stdout"]) + str(none["stderr"]))
+
+    def test_next_ui_pad_setup_is_offered_for_the_controller_in_use(self) -> None:
+        """#2576 with #4982: "Set up again" is for the controller in use, when its layout came
+        from the page. A press on another controller takes the offer away, and a press on this
+        one brings it back. Failing before: the offer stayed what it was as the last controller
+        connected."""
+        hat = ("JOY_HAT=4", "JOY_HAT=0", "WAIT_MS=60")
+        run = self.next_ui_run(
+            "controller",
+            ("JOY_PLUG=1", "WAIT_MS=100", "VPAD_ATTACH=1:xbox", "WAIT_MS=100") + hat +
+            self.vpad_press(1, "dpup") + ("WAIT_MS=60",) + hat,
+            config_files=self.known_pad())
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        offers = [offer for offer, _ in itertools.groupby(f["pad_setup_offer"] for f in frames)]
+        self.assertEqual(offers[-3:], ["2", "0", "2"], offers)
+
+    # From the Controls page's first button to the one that names the menus' select button.
+    TO_CONFIRM_BUTTON = ("PAD_DPAD_DOWN",) * 7 + ("WAIT_MS=100",)
+
+    def test_next_ui_confirm_button_is_chosen_with_the_controller_alone(self) -> None:
+        """#2576: on the Controls page the controller chooses which of its buttons selects. The
+        press that changes it counts once, its long hold and release go nowhere, and from then
+        on the right button selects and the bottom one goes back, saved for the next start.
+        Failing before: there was no such button, and the bottom one always selected."""
+        changed = self.next_ui_run(
+            "controller", ("WAIT_MS=100",) + self.TO_CONFIRM_BUTTON +
+            ("PAD_SOUTH_HOLD", "WAIT_MS=1400", "PAD_SOUTH_UP", "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(changed)], ["controller"],
+                         "the bottom button held through the change is no held Back")
+        settings = changed["settings"]
+        assert isinstance(settings, dict)
+        self.assertEqual(settings.get("confirm_button"), "east", "changed once, and saved")
+        round_trip = self.next_ui_run(
+            "controller", ("WAIT_MS=100",) + self.TO_CONFIRM_BUTTON +
+            ("PAD_SOUTH_HOLD", "WAIT_MS=50", "PAD_SOUTH_UP", "WAIT_MS=50",
+             # The bottom button goes back when held, as the right one did.
+             "PAD_SOUTH_HOLD", "WAIT_MS=1400", "PAD_SOUTH_UP", "WAIT_MS=100",
+             # The right one selects: Settings' Controls row opens the page again, and changes
+             # the choice back.
+             "PAD_EAST", "WAIT_MS=100") + self.TO_CONFIRM_BUTTON +
+            ("PAD_EAST_HOLD", "WAIT_MS=1400", "PAD_EAST_UP", "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(round_trip)],
+                         ["controller", "settings", "controller"])
+        settings = round_trip["settings"]
+        assert isinstance(settings, dict)
+        self.assertEqual(settings.get("confirm_button"), "south")
+
+    def test_next_ui_confirm_button_from_the_saved_settings(self) -> None:
+        """#2576: a start with the right button chosen: it selects and the bottom one goes back
+        from the first page on, Start still opens Settings, and the keyboard is as it was."""
+        east: dict[str, object] = {"confirm_button": "east"}
+        pad = self.next_ui_run(
+            "library", ("WAIT_MS=600", "PAD_EAST", "WAIT_MS=300", "PAD_SOUTH", "WAIT_MS=300",
+                        "PAD_START", "WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=100"),
+            library_titles=1, settings=east)
+        keys = self.next_ui_run(
+            "library", ("WAIT_MS=600", "KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300",
+                        "KEY_S", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
+            library_titles=1, settings=east)
+        self.assertEqual(self.screens(pad), self.screens(keys))
+        self.assertGreater(len(self.screens(pad)), 4, self.screens(pad))
+        # The first run's setup, before anyone could choose: the bottom button goes on.
+        wizard = self.next_ui_run("wizard", ("WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=150"))
+        enter = self.next_ui_run("wizard", ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=150"))
+        self.assertEqual(self.screens(wizard), self.screens(enter))
+        self.assertEqual(wizard["frames"][-1]["wizard_step"],  # type: ignore[index]
+                         enter["frames"][-1]["wizard_step"])  # type: ignore[index]
+
     def test_next_ui_controls_page_goes_back_when_b_is_held(self) -> None:
         """B held for a second is the pad's way out of the Controls page. Held for less, or
         pressed to end a calibration or as the button a control waits for, it stays."""
@@ -9181,11 +12292,11 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.focus_trail(held)[-1], self.SETTINGS_FOCUS["controller"],
                          "it returns to Settings on Controls, as Back does")
         short = self.next_ui_run(
-            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_MS=300", "PAD_EAST_UP",
+            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_ONLY_MS=300", "PAD_EAST_UP",
                            "WAIT_MS=1200"))
         self.assertEqual([view for view, _ in self.screens(short)], ["controller"])
         away = self.next_ui_run(
-            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_MS=300", "FOCUS_LOST",
+            "controller", ("WAIT_MS=100", "PAD_EAST_HOLD", "WAIT_ONLY_MS=300", "FOCUS_LOST",
                            "WAIT_MS=1400", "FOCUS_GAINED", "WAIT_MS=100"))
         self.assertEqual([view for view, _ in self.screens(away)], ["controller"],
                          "the hold ends when the window loses the focus")
@@ -9241,6 +12352,301 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertLess(int(back[-1]["calib_elapsed"]), 1000, back[-1])
         self.assertGreater(int(back[-1]["calib_samples"]), int(back[0]["calib_samples"]),
                            "it keeps sampling on the frames after the return")
+
+    # SDL virtual gamepads (player_ui_test.c): NK_UI_TEST_VPADS attaches pads before the
+    # launcher chooses one, and VPAD_ steps attach, press, move and unplug them.
+    @staticmethod
+    def vpads(kinds: str) -> dict[str, str]:
+        return {"NK_UI_TEST_VPADS": kinds}
+
+    @staticmethod
+    def vpad_press(slot: int, button: str) -> tuple[str, str]:
+        """A press and its release: each is seen at SDL's next event pump, a step apart."""
+        return (f"VPAD_DOWN={slot}:{button}", f"VPAD_UP={slot}:{button}")
+
+    @staticmethod
+    def pad_lines(run: dict[str, object]) -> list[dict[str, str]]:
+        """Each change of the pads the launcher has: the test slots it has open, the controller
+        Settings names and the prompts it draws (player_ui_test_report_pads)."""
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        return [dict(item.split("=", 1) for item in line.split()[2:])
+                for line in stdout.splitlines() if line.startswith("[PLAYER_UI_TEST] pads ")]
+
+    @staticmethod
+    def pad_log(run: dict[str, object]) -> list[str]:
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        return [line for line in stdout.splitlines() if line.startswith("[PLAYER] Gamepad ")]
+
+    def assert_pads(self, line: dict[str, str], open_slots: str, controller: str,
+                    prompts: str, run: dict[str, object]) -> None:
+        self.assertEqual((line["open"], line["controller"], line["prompts"]),
+                         (open_slots, controller, prompts), "\n".join(self.pad_log(run)))
+
+    def test_next_ui_two_controllers_both_work_and_the_last_one_pressed_is_in_use(self) -> None:
+        """#4982 with #4981: with two controllers connected, the launcher opens both. The one
+        pressed last is in use: Settings names it and the prompts are its own, from the first
+        frame. Unplugging the other changes nothing.
+
+        Failing before: the launcher opened the first controller only, so the second one's
+        press was never heard and Settings named only the first."""
+        focus = self.CONTROLLER_FOCUS
+        run = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100",) + self.vpad_press(2, "dpdown") +
+            ("WAIT_MS=50", "VPAD_DETACH=1", "WAIT_MS=50") + self.vpad_press(2, "dpup") +
+            ("WAIT_MS=50",),
+            env_extra=self.vpads("dualsense,xbox"),
+        )
+        self.assertEqual(self.focus_trail(run), [focus["select"], focus["start"], focus["select"]],
+                         "both of the second controller's presses move the focus")
+        pads = self.pad_lines(run)
+        self.assertEqual(pads[0]["frame"], "0", pads)
+        self.assert_pads(pads[0], "12", "Nakagawa_test_DualSense", "shapes", run)
+        self.assertEqual(pads[0]["connected"], "1")
+        self.assert_pads(pads[1], "12", "Nakagawa_test_Xbox_pad", "letters_a_south", run)
+        self.assert_pads(pads[-1], "2", "Nakagawa_test_Xbox_pad", "letters_a_south", run)
+        self.assertEqual(len(pads), 3, pads)
+        self.assertEqual(self.pad_log(run), [
+            "[PLAYER] Gamepad connected: Nakagawa test DualSense",
+            "[PLAYER] Gamepad connected: Nakagawa test Xbox pad",
+            "[PLAYER] Gamepad in use: Nakagawa test DualSense",
+            "[PLAYER] Gamepad in use: Nakagawa test Xbox pad",
+            "[PLAYER] Gamepad disconnected: Nakagawa test DualSense",
+        ])
+
+    def test_next_ui_unplugging_the_controller_in_use_hands_over_to_the_other(self) -> None:
+        """#4982: when the controller in use is unplugged, the other one, already open, is in
+        use at once: its prompts are drawn and its press is heard."""
+        focus = self.CONTROLLER_FOCUS
+        run = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100",) + self.vpad_press(1, "dpdown") +
+            ("WAIT_MS=50", "VPAD_DETACH=1", "WAIT_MS=50") + self.vpad_press(2, "dpup") +
+            ("WAIT_MS=50",),
+            env_extra=self.vpads("dualsense,xbox"),
+        )
+        self.assertEqual(self.focus_trail(run), [focus["select"], focus["start"], focus["select"]])
+        pads = self.pad_lines(run)
+        self.assert_pads(pads[0], "12", "Nakagawa_test_DualSense", "shapes", run)
+        self.assert_pads(pads[-1], "2", "Nakagawa_test_Xbox_pad", "letters_a_south", run)
+        self.assertEqual(self.pad_log(run)[-2:], [
+            "[PLAYER] Gamepad disconnected: Nakagawa test DualSense",
+            "[PLAYER] Gamepad in use: Nakagawa test Xbox pad",
+        ])
+
+    def test_next_ui_a_controller_takes_over_from_a_remote(self) -> None:
+        """#4767, for #4287, #4481 and #4517, on SDL virtual pads: a controller that arrives
+        replaces the remote in use, and a press the remote queued before the controller
+        arrived is dropped, so only the controller's press reaches the launcher. A controller
+        beats a remote at start in either order, and is named by its recognised name."""
+        focus = self.CONTROLLER_FOCUS
+        takeover = ("WAIT_MS=100", "VPAD_DOWN=1:dpdown+ATTACH=2:xbox", "VPAD_UP=1:dpdown",
+                    "WAIT_MS=50")
+        run = self.next_ui_run(
+            "controller", takeover + self.vpad_press(2, "dpdown") + ("WAIT_MS=50",),
+            env_extra=self.vpads("remote"),
+        )
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(self.focus_trail(run), [focus["select"], focus["start"]],
+                         "one of the two presses reaches the launcher")
+        moved = next(frame for frame in frames if frame["next_focus"] == focus["start"])
+        self.assertGreaterEqual(int(moved["script_step"]), len(takeover) + 1,
+                                "the focus moves only after the controller's press")
+        pads = self.pad_lines(run)
+        self.assert_pads(pads[0], "1", "Nakagawa_test_remote", "letters_a_south", run)
+        self.assert_pads(pads[-1], "2", "Nakagawa_test_Xbox_pad", "letters_a_south", run)
+        self.assertIn("[PLAYER] Gamepad in use: Nakagawa test Xbox pad", self.pad_log(run))
+
+        for kinds in ("remote,xbox", "xbox,remote"):
+            with self.subTest(kinds=kinds):
+                start = self.next_ui_run("controller", ("WAIT_MS=100",),
+                                         env_extra=self.vpads(kinds))
+                slot = str(kinds.split(",").index("xbox") + 1)
+                self.assert_pads(self.pad_lines(start)[0], slot, "Nakagawa_test_Xbox_pad",
+                                 "letters_a_south", start)
+
+        # #4481: SDL names an Elite Series 2 on Bluetooth LE by its family only; Settings
+        # names the model. Losing every pad clears the name and the badge.
+        elite = self.next_ui_run("controller", ("WAIT_MS=100", "VPAD_DETACH=1", "WAIT_MS=50"),
+                                 env_extra=self.vpads("elite"))
+        pads = self.pad_lines(elite)
+        self.assertEqual((pads[0]["controller"], pads[0]["connected"]),
+                         ("Xbox_Elite_Series_2", "1"))
+        self.assertEqual((pads[-1]["open"], pads[-1]["controller"], pads[-1]["connected"]),
+                         ("-", "none", "0"))
+
+    def test_next_ui_steering_with_a_controller_makes_it_the_one_in_use(self) -> None:
+        """#4982: a stick pushed halfway uses its pad as a press does. With the DualSense in
+        use, the Xbox pad's left stick moves the focus, and Settings, the log and the prompts
+        all name the Xbox pad. A stick short of halfway, as a resting pad's drift, changes
+        nothing.
+
+        Failing before: only a press made a pad the one in use, so once the Xbox pad's stick
+        had moved the focus the prompts were its letters while Settings named the DualSense."""
+        focus = self.CONTROLLER_FOCUS
+        run = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100", "VPAD_AXIS=2:lefty:16383", "WAIT_MS=50", "VPAD_AXIS=2:lefty:16384",
+             "WAIT_MS=50", "VPAD_AXIS=2:lefty:0", "WAIT_MS=50"),
+            env_extra=self.vpads("dualsense,xbox"),
+        )
+        self.assertEqual(self.focus_trail(run), [focus["select"], focus["start"]],
+                         "the stick moves the focus once, from halfway")
+        pads = self.pad_lines(run)
+        self.assert_pads(pads[0], "12", "Nakagawa_test_DualSense", "shapes", run)
+        self.assert_pads(pads[-1], "12", "Nakagawa_test_Xbox_pad", "letters_a_south", run)
+        self.assertEqual(len(pads), 2, pads)
+        self.assertEqual(self.pad_log(run)[-1], "[PLAYER] Gamepad in use: Nakagawa test Xbox pad")
+
+    def test_next_ui_a_calibration_reads_only_the_controller_it_started_on(self) -> None:
+        """#4980 with #4982: a guided calibration reads the pad Calibrate was chosen with all
+        through. The other controller's press during it makes that controller the one in use,
+        but its stick, held off centre, never joins the samples. Unplugging the pad being
+        calibrated cancels the calibration, and the log says so, also when the other
+        controller was pressed in the very next event batch, before the first sample.
+
+        Failing before: the calibration read the pad in use, so after the DualSense's press
+        its stick's -16000 became the calibrated minimum; and after the Xbox pad was
+        unplugged, the calibration went on with the DualSense's stick. With the calibration's
+        pad recorded at its first sample, a DualSense press in the batch after Calibrate's
+        made the DualSense the pad calibrated, and unplugging the Xbox pad cancelled nothing."""
+        press = self.vpad_press
+        to_calibrate = (press(1, "dpright") + press(1, "dpright") + press(1, "dpdown") +
+                        press(1, "dpdown") + press(1, "dpdown"))
+        start = (("WAIT_MS=100", "VPAD_AXIS=2:leftx:-16000") + to_calibrate +
+                 ("VPAD_AXIS=1:leftx:1200+AXIS=1:lefty:-800",) + press(1, "a") +
+                 self.PAD_REST)
+
+        def extreme(axis: str, rest: int, level: int) -> tuple[str, ...]:
+            # Short of halfway, so the stick does not move the page's focus.
+            return (f"VPAD_AXIS=1:{axis}:{level}", "WAIT_MS=50", f"VPAD_AXIS=1:{axis}:{rest}",
+                    "WAIT_MS=50")
+
+        def stage_changes(run: dict[str, object]) -> list[str]:
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            stages = [frame["calib_stage"] for frame in frames]
+            return [stage for index, stage in enumerate(stages)
+                    if index == 0 or stage != stages[index - 1]]
+
+        mixed = self.next_ui_run(
+            "controller",
+            start + extreme("leftx", 1200, 12000) + extreme("leftx", 1200, -12000) +
+            press(2, "leftstick") + ("WAIT_MS=50",) + extreme("lefty", -800, -12000) +
+            extreme("lefty", -800, 12000) + press(1, "a") + ("WAIT_MS=50",) + press(1, "a") +
+            ("WAIT_MS=100",),
+            env_extra=self.vpads("xbox,dualsense"),
+        )
+        self.assertEqual(stage_changes(mixed), ["0", "1", "2", "3", "0"],
+                         "rest, extremes and the result, then accepted")
+        self.assertIn("[PLAYER] Gamepad in use: Nakagawa test DualSense", self.pad_log(mixed),
+                      "the DualSense's press made it the one in use")
+        calibration = self.saved_profile(mixed)["calibration"]
+        assert isinstance(calibration, dict)
+        self.assertEqual([(calibration[axis]["host_axis"], calibration[axis]["rest"],
+                           calibration[axis]["min_val"], calibration[axis]["max_val"])
+                          for axis in ("analog_x", "analog_y")],
+                         [("leftx", 1200, -12000, 12000), ("lefty", -800, -12000, 12000)])
+
+        gone = self.next_ui_run(
+            "controller",
+            start + extreme("leftx", 1200, 12000) + ("VPAD_DETACH=1", "WAIT_MS=100"),
+            env_extra=self.vpads("xbox,dualsense"),
+        )
+        self.assertEqual(stage_changes(gone), ["0", "1", "2", "0"],
+                         "the calibration ends with its controller, with no result")
+        cancelled = "[PLAYER] Calibration cancelled: its controller was disconnected"
+        stdout = gone["stdout"]
+        assert isinstance(stdout, str)
+        self.assertIn(cancelled, stdout.splitlines())
+
+        # Calibrate starts on the Xbox pad's press, and the DualSense's press arrives with
+        # that press's release, before the calibration's first sample.
+        early = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100", "VPAD_AXIS=2:leftx:-16000") + to_calibrate +
+            ("VPAD_DOWN=1:a", "VPAD_UP=1:a+DOWN=2:leftstick", "VPAD_UP=2:leftstick",
+             "VPAD_DETACH=1", "WAIT_MS=100"),
+            env_extra=self.vpads("xbox,dualsense"),
+        )
+        self.assertEqual(self.pad_log(early)[-2:], [
+            "[PLAYER] Gamepad in use: Nakagawa test DualSense",
+            "[PLAYER] Gamepad disconnected: Nakagawa test Xbox pad",
+        ])
+        self.assertEqual(stage_changes(early), ["0", "1", "0"],
+                         "the calibration ends with the pad Calibrate was chosen with")
+        stdout = early["stdout"]
+        assert isinstance(stdout, str)
+        self.assertIn(cancelled, stdout.splitlines())
+
+    def test_next_ui_controller_setup_on_a_virtual_pad_is_saved_and_applied(self) -> None:
+        """#4980: an SDL virtual Xbox pad drives the controller page: one of its presses
+        rebinds Start, its left stick calibrates the PSP stick, and the profile the page saves
+        is the one the next launch applies."""
+        press = self.vpad_press
+        to_calibrate = (press(1, "dpup") + press(1, "dpright") + press(1, "dpright") +
+                        press(1, "dpdown") + press(1, "dpdown") + press(1, "dpdown"))
+        # The stick's extremes, each held for a few frames and let go to its rest. The stick
+        # also moves the page's focus: right, left, up and down leave it on the step's own
+        # button.
+        extremes: tuple[str, ...] = ()
+        for axis, rest, level in (("leftx", 1200, 29000), ("leftx", 1200, -30000),
+                                  ("lefty", -800, -31000), ("lefty", -800, 30000)):
+            extremes += (f"VPAD_AXIS=1:{axis}:{level}", "WAIT_MS=50",
+                         f"VPAD_AXIS=1:{axis}:{rest}", "WAIT_MS=50")
+        setup = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100",) + press(1, "dpdown") + press(1, "a") + press(1, "x") +
+            ("WAIT_MS=50",) + to_calibrate +
+            ("VPAD_AXIS=1:leftx:1200+AXIS=1:lefty:-800",) + press(1, "a") +
+            self.PAD_REST + extremes + press(1, "a") + ("WAIT_MS=50",) + press(1, "a") +
+            ("WAIT_MS=100",),
+            env_extra=self.vpads("xbox"),
+        )
+        frames = setup["frames"]
+        assert isinstance(frames, list)
+        self.assert_pads(self.pad_lines(setup)[0], "1", "Nakagawa_test_Xbox_pad",
+                         "letters_a_south", setup)
+        self.assertIn("1", [frame["controller_capturing"] for frame in frames])
+        stages = [frame["calib_stage"] for frame in frames]
+        self.assertEqual(frames[stages.index("3") - 1]["next_focus"], str(0x462A),
+                         "the extremes step is finished from its own button")
+        self.assertEqual([stage for index, stage in enumerate(stages)
+                          if index == 0 or stage != stages[index - 1]], ["0", "1", "2", "3", "0"],
+                         "rest, extremes and the result, then accepted")
+        profile = self.saved_profile(setup)
+        buttons = {entry["control"]: entry["primary"]
+                   for entry in profile["psp_bindings"]}  # type: ignore[union-attr]
+        self.assertEqual((buttons["start"], buttons["square"]), ("west", "start"),
+                         "Start takes the pad's X; Square takes Start's old button")
+        calibration = profile["calibration"]
+        assert isinstance(calibration, dict)
+        self.assertEqual([(calibration[axis]["host_axis"], calibration[axis]["rest"],
+                           calibration[axis]["min_val"], calibration[axis]["max_val"])
+                          for axis in ("analog_x", "analog_y")],
+                         [("leftx", 1200, -30000, 29000), ("lefty", -800, -31000, 30000)])
+
+        # The next launch: the saved profile is the one applied. A change made then is saved
+        # with the bindings and the calibration it loaded.
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            saved = Path(tmp) / "controller-profile.json"
+            saved.write_text(str(setup["profile_text"]), encoding="utf-8")
+            relaunch = self.next_ui_run(
+                "controller", ("WAIT_MS=100",) + press(1, "a") + press(1, "y") + ("WAIT_MS=100",),
+                env_extra={**self.vpads("xbox"), "NK_INPUT_PROFILE": str(saved)},
+            )
+            frames = relaunch["frames"]
+            assert isinstance(frames, list)
+            self.assertEqual((frames[0]["profile_fallback"], frames[0]["start_binding"]), ("0", "2"),
+                             "the next launch starts with Start on the pad's X")
+            again = json.loads(saved.read_text(encoding="utf-8"))
+        buttons = {entry["control"]: entry["primary"] for entry in again["psp_bindings"]}
+        self.assertEqual((buttons["select"], buttons["start"], buttons["triangle"]),
+                         ("north", "west", "back"))
+        self.assertEqual(again["calibration"], calibration, "the calibration is kept")
 
     def test_next_ui_keyboard_keys_rebind_refuse_reset_and_save(self) -> None:
         """#1299: KEYBOARD shows the keys; a chosen button takes the next key pressed,
@@ -9453,6 +12859,99 @@ class NativePlayerUiTests(unittest.TestCase):
                           "smoothing": 0},
                          "the switch and the last row's switch both answer at 150% text")
 
+    # The second stick's buttons (#1791): their button, and the page's controls.
+    SECOND_FOCUS = {
+        "open": str(0x4660), "up_previous": str(0x4661), "up_next": str(0x4662),
+        "right_next": str(0x4668), "deadzone_up": str(0x466A), "press_up": str(0x466C),
+        "done": str(0x466D), "aim_target": str(0x466E), "aim_buttons": str(0x466F),
+    }
+
+    @staticmethod
+    def second_trail(run: dict[str, object]) -> list[tuple[str, str, str]]:
+        """(view, second_open, aim_open) as the frames show them, with repeats collapsed."""
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        trail: list[tuple[str, str, str]] = []
+        for frame in frames:
+            state = (frame["view"], frame["second_open"], frame["aim_open"])
+            if not trail or trail[-1] != state:
+                trail.append(state)
+        return trail
+
+    def test_next_ui_second_stick_buttons_with_keyboard_and_controller(self) -> None:
+        """#1791: the second stick's directions get PSP buttons from the player. With CONTROLLER
+        shown, SECOND STICK beside Back opens the page: a button for each direction and the two
+        points, each change in the input profile at once. The mouse aiming settings lead to the
+        same page once the mouse presses buttons. Done, Esc and B return to where it was opened."""
+        second = self.SECOND_FOCUS
+        # From the first binding: the stick card is to the right, and Down from its last control
+        # reaches SECOND STICK or Back: Right then Left ends on SECOND STICK from either.
+        to_button = ("WAIT_MS=100",) + ("KEY_RIGHT",) * 2 + ("KEY_DOWN",) * 7 + (
+            "KEY_RIGHT", "KEY_LEFT", "WAIT_MS=100")
+        fresh = self.next_ui_run("controller", to_button)
+        frames = fresh["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(self.focus_trail(fresh)[-1], second["open"])
+        self.assertEqual((frames[-1]["second_stick"], frames[-1]["second_points"],
+                          frames[-1]["aim_buttons"]), ("0,0,0,0", "9831,16384", "0"),
+                         "a new profile gives the second stick no button")
+
+        # Up: > twice is the D-pad's down. Right: < once is Select, the last of the list. Then
+        # the dead zone up one step, the press point up one step, and Done.
+        keys = self.next_ui_run(
+            "controller",
+            to_button + ("KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "KEY_RETURN", "KEY_DOWN",
+                         "KEY_DOWN", "KEY_DOWN", "KEY_LEFT", "KEY_RETURN", "KEY_DOWN", "KEY_RIGHT",
+                         "KEY_RETURN", "KEY_RIGHT", "KEY_RIGHT", "KEY_RETURN", "KEY_DOWN",
+                         "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100"))
+        self.assertEqual(self.second_trail(keys),
+                         [("controller", "0", "0"), ("controller", "1", "0"),
+                          ("controller", "0", "0")])
+        trail = self.focus_trail(keys)
+        self.assertEqual(trail[trail.index(second["up_next"]) - 1], second["open"],
+                         "the page opens on the first direction")
+        self.assertEqual(trail[-1], second["open"], "Done returns to the button that opened it")
+        self.assertEqual(self.saved_profile(keys)["second_stick"],
+                         {"up": "down", "down": "none", "left": "none", "right": "select",
+                          "deadzone": 11469, "threshold": 18022},
+                         "every change is in the input profile, with no Save step")
+
+        # Esc closes the page and keeps Controls; so does B, which then has to be held to leave.
+        escaped = self.next_ui_run("controller", to_button + (
+            "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"))
+        self.assertEqual(self.second_trail(escaped)[-2:],
+                         [("controller", "1", "0"), ("controller", "0", "0")])
+        self.assertEqual(self.focus_trail(escaped)[-1], second["open"])
+        self.assertEqual(self.saved_profile(escaped)["second_stick"]["up"], "up")  # type: ignore[index]
+        pad_to_button = tuple(step.replace("KEY_", "PAD_DPAD_") for step in to_button)
+        pad = self.next_ui_run("controller", pad_to_button + (
+            "PAD_SOUTH", "WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=100", "PAD_EAST", "WAIT_MS=100",
+            "PAD_EAST_HOLD", "WAIT_MS=1400", "PAD_EAST_UP", "WAIT_MS=100"))
+        self.assertEqual(self.second_trail(pad),
+                         [("controller", "0", "0"), ("controller", "1", "0"),
+                          ("controller", "0", "0"), ("settings", "0", "0")])
+
+        # The mouse: its settings' last button makes it press buttons. None is chosen yet, so the
+        # page opens to choose them, over the settings it returns to.
+        aim_open = ("WAIT_MS=100", "KEY_UP", "KEY_RETURN", "WAIT_MS=100", "KEY_DOWN",
+                    "KEY_RIGHT", "KEY_RIGHT", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN",
+                    "KEY_RIGHT", "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100")
+        mouse = self.next_ui_run(
+            "controller",
+            aim_open + ("KEY_RETURN",) + ("KEY_DOWN",) * 5 +
+            ("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+             "KEY_ESCAPE", "WAIT_MS=100"),
+            settings={"text_size": 150}, width=960, height=540)
+        self.assertEqual(self.second_trail(mouse)[-3:],
+                         [("controller", "0", "1"), ("controller", "1", "1"),
+                          ("controller", "0", "1")],
+                         "the buttons open over the mouse aiming settings and close back to them")
+        self.assertIn(second["aim_target"], self.focus_trail(mouse))
+        self.assertEqual(self.focus_trail(mouse)[-1], second["aim_buttons"])
+        saved = self.saved_profile(mouse)
+        self.assertEqual((saved["aim"]["mouse"], saved["aim"]["second_stick"],  # type: ignore[index]
+                          saved["second_stick"]["up"]), (True, True, "up"))  # type: ignore[index]
+
     def test_next_ui_settings_opens_controls_and_esc_returns(self) -> None:
         """Settings > Controls opens the next UI's controller page; Esc comes back.
 
@@ -9479,6 +12978,24 @@ class NativePlayerUiTests(unittest.TestCase):
                          "MOUSE_UP", "WAIT_MS=100"),
         )
         self.assertEqual([view for view, _ in self.screens(mouse)], ["settings", "controller"])
+
+    def test_next_ui_settings_returns_to_the_button_it_was_left_by(self) -> None:
+        """#4817: a page opens at its top, but one the player comes back to shows the control
+        they left it by. At 960 x 540 with 150% text Settings' button row is far below the
+        edge: back from Online and developer, its button is on the window again."""
+        focus = self.SETTINGS_FOCUS
+        run = self.next_ui_run(
+            "settings", ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
+            ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=300"),
+            width=960, height=540, settings={"text_size": 150})
+        self.assertEqual([view for view, _ in self.screens(run)],
+                         ["settings", "online_settings", "settings"])
+        self.assertEqual(self.focus_trail(run)[-1], focus["online"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        _, y, _, h = (int(part) for part in str(frames[-1]["next_focus_rect"]).split(","))
+        # In layout px, 720 to the window, of which the prompt bar takes the last 56.
+        self.assertTrue(h > 0 and y >= 0 and y + h <= 720 - 56, frames[-1]["next_focus_rect"])
 
     def settings_controls_pointer(self) -> str:
         """The mouse move to the middle of Settings > Controls where the page draws it, read
@@ -9524,7 +13041,7 @@ class NativePlayerUiTests(unittest.TestCase):
         Resolution, never the top bar's SETTINGS tab, so Return changes the resolution and
         Settings stays open."""
         focus = self.SETTINGS_FOCUS
-        keys = (("WAIT_MS=100",) + ("KEY_DOWN",) * 6 + ("KEY_UP",) * 6 +
+        keys = (("WAIT_MS=100",) + ("KEY_DOWN",) * 7 + ("KEY_UP",) * 7 +
                 ("KEY_RIGHT", "KEY_LEFT", "KEY_RETURN", "WAIT_MS=100"))
         for size in ({"settings": {"text_size": 150}, "width": 640, "height": 480},
                      {"settings": {"text_size": 150}, "width": 960, "height": 540},
@@ -9642,7 +13159,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.screens(still)[-1][1], self.LOVE_ALL_ROUTE,
                          "Love All opens at once without the ripple")
 
-        moving = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_MS=400",),
+        moving = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_ONLY_MS=400",),
                                  motion=True)
         found = self.secret_lines(moving, "found")
         self.assertEqual([line["motion"] for line in found], ["1"], moving["stdout"])
@@ -9652,11 +13169,65 @@ class NativePlayerUiTests(unittest.TestCase):
                                  motion=True)
         self.assertEqual(self.screens(handed)[-1][1], self.LOVE_ALL_ROUTE)
 
+    @staticmethod
+    def credits_offsets(run: dict[str, object]) -> list[tuple[int, int]]:
+        """Where Love All's list was and how far it goes, each time it moved."""
+        return [(int(offset), int(most)) for offset, most in re.findall(
+            r"^\[PLAYER_UI_TEST\] love_all_scroll offset=(\d+) max=(\d+) rolling=[01]\r?$",
+            str(run["stdout"]), re.M)]
+
+    def test_next_ui_credits_open_at_the_top_and_a_held_key_scrolls_them(self) -> None:
+        """#5916: with Reduce motion on, Love All opens at its top and stands still, from the code
+        and from About. Down held scrolls it step by step. Failing before: it opened at its end,
+        where Back is, and a held Down jumped there."""
+        still = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_MS=400",))
+        self.assertEqual([offset for offset, _ in self.credits_offsets(still)], [0])
+        about = self.next_ui_run(
+            "library", ("WAIT_MS=100", "MOUSE_ON=" + str(0x0F02), "MOUSE_DOWN", "MOUSE_UP",
+                        "WAIT_MS=200", "MOUSE_ON=" + str(0x3002), "MOUSE_DOWN", "MOUSE_UP",
+                        "WAIT_MS=300"), settings={"theme_unlocks": ["wave"]})
+        self.assertEqual(self.screens(about)[-1][1], self.LOVE_ALL_ROUTE)
+        self.assertEqual([offset for offset, _ in self.credits_offsets(about)], [0])
+        held = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
+            "WAIT_MS=200", "KEY_DOWN_HOLD", "WAIT_MS=800", "KEY_DOWN_UP", "WAIT_MS=200"))
+        offsets = self.credits_offsets(held)
+        self.assertGreater(len(offsets), 3, offsets)
+        self.assertEqual({offset % 72 for offset, _ in offsets}, {0}, "whole steps")
+        self.assertLess(offsets[-1][0], offsets[-1][1], "it did not jump to the end")
+
+    def test_next_ui_settings_over_the_credits_take_the_keys(self) -> None:
+        """#5916: Settings opened over Love All moves its own focus with Down, and the credits are
+        where they were once it closes. Failing before: the hidden list took Up and Down."""
+        run = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
+            "WAIT_MS=200", "KEY_DOWN", "KEY_DOWN", "WAIT_MS=60", "KEY_S", "WAIT_MS=200",
+            "KEY_DOWN", "WAIT_MS=60", "KEY_DOWN", "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=300"))
+        self.assertEqual([view for view, _ in self.screens(run)][-3:],
+                         ["library", "settings", "library"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertGreaterEqual(len({frame["next_focus"] for frame in frames
+                                     if frame["view"] == "settings"}), 3, "Down moved twice")
+        self.assertEqual([offset for offset, _ in self.credits_offsets(run)], [0, 72, 144])
+
+    def test_next_ui_credits_can_be_dragged_while_they_roll(self) -> None:
+        """#5916: a drag moves Love All's list while it rolls, and ends the roll. Failing before:
+        the roll put the list back in each frame."""
+        run = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
+            "WAIT_MS=4500", "MOUSE_MOVE=640,500", "MOUSE_DOWN", "WAIT_MS=60",
+            "MOUSE_MOVE=640,400", "WAIT_MS=60", "MOUSE_MOVE=640,300", "WAIT_MS=300", "MOUSE_UP",
+            "WAIT_MS=600"), motion=True)
+        offsets = [offset for offset, _ in self.credits_offsets(run)]
+        jumps = [b - a for a, b in zip(offsets, offsets[1:], strict=False)]
+        self.assertIn("rolling=1", str(run["stdout"]), "the list rolled first")
+        self.assertGreater(max(jumps), 80, offsets)
+        self.assertGreaterEqual(min(jumps), -2, "it never went back to where the roll was")
+        self.assertIn("rolling=0", str(run["stdout"]).split("love_all_scroll")[-1])
+
     # The pictures of the launcher's secret a review looks at: (name, events after the code,
     # settings, motion). The toast is taken mid-ripple; Love All with Reduce motion on, which
     # opens it at once and holds it at its top, after the greeting has gone.
     SECRET_SCREENSHOTS: tuple[tuple[str, str, tuple[str, ...], dict[str, object], bool], ...] = (
-        ("secret-toast", "library", ("WAIT_MS=700",), {}, True),
+        ("secret-toast", "library", ("WAIT_ONLY_MS=700",), {}, True),
         ("secret-love-all", "library", ("WAIT_MS=3800",), {}, False),
         ("secret-theme", "accessibility-settings",
          ("WAIT_MS=100", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "WAIT_MS=200"),
@@ -10094,6 +13665,30 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(phases[-1], 2, stdout)
             self.assertIn("about.txt", names)
 
+    def test_problem_report_names_its_game_and_writes_that_games_report(self) -> None:
+        """#5913: the page names the game its report is about in every step, and Create writes
+        the report of that game, not one about no game."""
+        with tempfile.TemporaryDirectory(prefix="nk-report-test-") as tmp:
+            env = {**self.CLI_INSTALL_ROOT, "NK_UI_TEST_REPORT_DATA_ROOT": tmp}
+            run = self.next_ui_run(
+                "problem-report",
+                ("WAIT_REPORT=2|5|6,60000", "KEY_RETURN", "WAIT_REPORT=4|5|6,150000", "WAIT_MS=200"),
+                env_extra=env, library_titles=1, library_first_title_name="Synthetic Report Game")
+            stdout = run["stdout"]
+            assert isinstance(stdout, str)
+            steps, _ = self.problem_report_steps(stdout)
+            phases = [int(step["problem_report"]) for step in steps]
+            if 6 in phases:
+                self.skipTest("no Python interpreter on this host, so the page shows the command")
+            self.assertEqual(phases[-1], 4, stdout)
+            with zipfile.ZipFile(steps[-1]["path"]) as bundle:
+                about = bundle.read("about.txt").decode("utf-8").splitlines()
+            self.assertIn("Title name: Synthetic Report Game", about)
+        named = re.findall(r"^\[PLAYER_UI_TEST\] next_ui_report_game step=(\d) game=(.*?)\r?$",
+                           stdout, re.M)
+        self.assertEqual(named[-1], ("4", "Synthetic Report Game"), stdout)
+        self.assertEqual({game for _, game in named}, {"Synthetic Report Game"}, stdout)
+
     JAPANESE_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
 
     def library_fonts(self, title_name: str, eager: bool) -> list[dict[str, str]]:
@@ -10264,7 +13859,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_a_repaired_release_and_a_newer_one_offer_the_release_page_again(self) -> None:
         """The same release, repaired, downloads and passes the check, and the release page is
-        offered for it again. A newer version found by Check again offers its own at once."""
+        offered for it again, here once its download was removed from the folder. A newer version
+        found by Check again offers its own at once."""
         page = "open_url=https://github.com/Jstar269/nakagawa-recomp/releases/tag/v"
         with tempfile.TemporaryDirectory(prefix=".update-next-", dir=ROOT) as tmp:
             write_update_fixture(Path(tmp))
@@ -10274,7 +13870,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     "KEY_ESCAPE", "WAIT_MS=200", "KEY_RETURN",
                     f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200",
                     "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=200"),
-                {"bad_signature": True}, env_extra={"NK_UI_TEST_UPDATE_NEXT_DIR": tmp})
+                {"bad_signature": True}, env_extra={"NK_UI_TEST_UPDATE_NEXT_DIR": tmp,
+                                                    "NK_UI_TEST_UPDATE_CHANGE_ZIP": "remove"})
         self.assertEqual([step["update"] for step in steps],
                          ["available", "failed", "available", "downloaded", "available"], run["stdout"])
         self.assertIn(page + UPDATE_NEWER_VERSION, str(run["stdout"]))
@@ -10287,6 +13884,82 @@ class NativePlayerUiTests(unittest.TestCase):
                 {"bad_signature": True}, env_extra={"NK_UI_TEST_UPDATE_NEXT_DIR": tmp})
         self.assertEqual(steps[-1]["newest"], f"v{newer}")
         self.assertIn(page + newer, str(run["stdout"]))
+
+    # Leaves the Updates page with a finished download and opens it again, which asks GitHub.
+    UPDATE_DOWNLOADED_THEN_LEFT = UPDATE_TO_DOWNLOAD + (
+        f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_ESCAPE",
+        "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200")
+
+    def test_update_download_is_kept_when_the_page_is_left(self) -> None:
+        """#5920: a finished download is still there, with Install focused, when the page is left
+        and opened again: the check finds the same release, or cannot ask, and the file is as it
+        was checked. Failing before: it had to be downloaded again."""
+        if sys.platform != "win32" and not (sys.platform == "linux" and platform.machine() == "x86_64"):
+            self.skipTest("the update install runs on Windows and Linux x86-64 only")
+        with tempfile.TemporaryDirectory(prefix=".update-next-", dir=ROOT) as tmp:
+            for case, env in (("the same release", {}),
+                              ("GitHub does not answer", {"NK_UI_TEST_UPDATE_NEXT_DIR": tmp,
+                                                           "NK_UI_TEST_UPDATE_NEXT_AFTER_DOWNLOAD": "1"})):
+                with self.subTest(case=case):
+                    run, steps, requests = self.update_run(
+                        "updates", self.UPDATE_DOWNLOADED_THEN_LEFT + (
+                            f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200",
+                            "KEY_RETURN", f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}"),
+                        {}, env_extra=env)
+                    # The quick check between the two may pass unseen by the phase report.
+                    phases = [phase for phase, _ in itertools.groupby(
+                        step["update"] for step in steps if step["update"] != "checking")]
+                    self.assertEqual(phases, ["available", "downloaded", "installed"], run["stdout"])
+                    self.assertEqual(requests.count(UPDATE_RELEASES_URL), 2, "it asked again")
+                    self.assertEqual(len(requests), 6, "the release's four files, each once")
+
+    def test_update_download_that_is_out_of_date_or_changed_is_forgotten(self) -> None:
+        """#5920: a newer release replaces the finished download, and one that changed or was
+        removed in its folder is not kept: the page offers Download. So does the same release when
+        it now lists another file, by its checksum or, with none listed, by its size."""
+        major, minor, patch = (int(part) for part in UPDATE_NEWER_VERSION.split("-")[0].split("."))
+        newer = f"{major}.{minor}.{patch + 1}"
+        with tempfile.TemporaryDirectory(prefix=".update-next-", dir=ROOT) as tmp:
+            def answers_next(name: str) -> dict[str, str]:
+                folder = Path(tmp) / name
+                folder.mkdir()
+                write_update_fixture(folder, newer if name == "newer" else UPDATE_NEWER_VERSION,
+                                     digest_conflict=name == "checksum")
+                if name == "size":
+                    listing = folder / "releases.json"
+                    release = json.loads(listing.read_text(encoding="utf-8"))
+                    release["assets"][0]["size"] += 1
+                    listing.write_text(json.dumps(release), encoding="utf-8")
+                return {"NK_UI_TEST_UPDATE_NEXT_DIR": str(folder),
+                        "NK_UI_TEST_UPDATE_NEXT_AFTER_DOWNLOAD": "1"}
+
+            for case, env, version in (
+                    ("newer", answers_next("newer"), newer),
+                    ("another checksum", answers_next("checksum"), UPDATE_NEWER_VERSION),
+                    ("another size", answers_next("size"), UPDATE_NEWER_VERSION),
+                    ("append", {"NK_UI_TEST_UPDATE_CHANGE_ZIP": "append"}, UPDATE_NEWER_VERSION),
+                    ("remove", {"NK_UI_TEST_UPDATE_CHANGE_ZIP": "remove"}, UPDATE_NEWER_VERSION)):
+                with self.subTest(case=case):
+                    run, steps, _ = self.update_run(
+                        "updates", self.UPDATE_DOWNLOADED_THEN_LEFT + (
+                            f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}",), {}, env_extra=env)
+                    self.assertEqual([step["update"] for step in steps],
+                                     ["available", "downloaded", "available"], run["stdout"])
+                    self.assertEqual((steps[-1]["newest"], steps[-1]["zip"]), (f"v{version}", "none"))
+
+    def test_update_that_is_unpacked_is_not_offered_for_install_again(self) -> None:
+        """Leaving Updates after Install and opening it again offers Download, as before #5920,
+        not an Install that would end in "Already unpacked"."""
+        if sys.platform != "win32" and not (sys.platform == "linux" and platform.machine() == "x86_64"):
+            self.skipTest("the update install runs on Windows and Linux x86-64 only")
+        run, steps, _ = self.update_run(
+            "updates", self.UPDATE_TO_DOWNLOAD + (
+                f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_RETURN",
+                f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_ESCAPE",
+                "WAIT_MS=200", "KEY_RETURN", f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}"), {})
+        self.assertEqual([step["update"] for step in steps],
+                         ["available", "downloaded", "installed", "available"], run["stdout"])
+        self.assertEqual(steps[-1]["zip"], "none")
 
     def test_update_install_checks_the_download_again(self) -> None:
         """A download that changed after it was checked is refused as one that never matched: no
@@ -10369,6 +14042,52 @@ class NativePlayerUiTests(unittest.TestCase):
                 run = self.next_ui_run("library", (step,), expect_failure=True, timeout=60)
                 self.assertIn("Invalid synthetic event script", run["stderr"], run["stdout"])
                 self.assertNotIn("wait_update target=", run["stdout"])
+
+    COUNTED = {"nickname": "Player", "nickname_asked": True, "online_play": True,
+               "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+               "online_play_consent_card": 2}
+
+    def late_run(self, late: str, step: str, delay_ms: int, limit_ms: int = 0) -> dict[str, object]:
+        """A run of one step while `late`, a piece of the launcher's own work, comes late."""
+        with tempfile.TemporaryDirectory(prefix=".adhoc-status-", dir=ROOT) as tmp:
+            (Path(tmp) / "www.socom.cc").write_text(
+                '<prometheus usercount="1"><game name="ULUS10100" usercount="4"/></prometheus>',
+                encoding="utf-8")
+            env = {"build_check": {"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": str(delay_ms)},
+                   "size": {"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": str(delay_ms)},
+                   # The status file is read in six pieces.
+                   "player_count": {"NK_UI_TEST_ADHOC_STATUS_DIR": tmp, "NK_UI_TEST_PAGE_TEXT": "1",
+                                    "NK_UI_TEST_ADHOC_STATUS_READ_MS": str(delay_ms // 6)}}[late]
+            if limit_ms:
+                env["NK_UI_TEST_WAIT_LATE_LIMIT_MS"] = str(limit_ms)
+            view = {"build_check": "ready", "size": "build-cache", "player_count": "library"}[late]
+            return self.next_ui_run(
+                view, (step,), env_extra=env, post_build_ready=late == "build_check",
+                settings=self.COUNTED if late == "player_count" else None,
+                expect_failure=limit_ms > 0)
+
+    def test_wait_ms_also_waits_for_the_launchers_late_work(self) -> None:
+        """A busy computer can run a build check, a folder's measuring or a player count long after
+        the time a script allows for it. WAIT_MS is the shortest wait: it ends once the work is over
+        and a frame shows its result. WAIT_ONLY_MS ends at its time, while the work still runs."""
+        shown = {"build_check": "selected_runtime=1", "size": "next_ui_build_cache shared=0 KB",
+                 "player_count": "playing online now"}
+        for late, text in shown.items():
+            with self.subTest(late=late):
+                stdout = str(self.late_run(late, "WAIT_MS=100", 1500)["stdout"])
+                self.assertIn(text, stdout[:stdout.index("wait_ms result=PASS")], "a frame shows it before the wait ends")
+                stdout = str(self.late_run(late, "WAIT_ONLY_MS=100", 4000)["stdout"])
+                self.assertNotIn(text, stdout[:stdout.index("wait_ms result=PASS")])
+
+    def test_wait_ms_names_the_work_that_never_came(self) -> None:
+        """At its limit a WAIT_MS fails the run and names what was still on its way."""
+        for late in ("build_check", "size", "player_count"):
+            with self.subTest(late=late):
+                run = self.late_run(late, "WAIT_MS=100", 5000, limit_ms=1000)
+                named = re.search(r"wait_ms result=FAIL late=(\S+), frame=", str(run["stderr"]))
+                assert named is not None, run["stderr"]
+                self.assertIn(late, named[1].split(","))
+                self.assertNotIn("wait_ms result=PASS", str(run["stdout"]))
 
     def test_wait_package_failure_fails_on_timeout_and_refuses_bad_steps(self) -> None:
         """WAIT_PACKAGE_FAILURE is a ceiling like every other wait: a count that never comes
@@ -11028,7 +14747,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "KEY_RETURN",
                 "WAIT_MS=200",
                 "KEY_RETURN",
-                "WAIT_MS=100",
+                "WAIT_ONLY_MS=100",
                 "INVALIDATE_PACKAGE_CACHE",
                 "WAIT_MS=1700",
             ),
@@ -11062,7 +14781,7 @@ class NativePlayerUiTests(unittest.TestCase):
         check's thread, so the window stayed up until the check ended (up to
         about 25 s with three titles); now the check stops at its next read."""
         run = self.run_player(
-            "ready", ("WAIT_MS=300",),
+            "ready", ("WAIT_ONLY_MS=300",),
             env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "5000"},
         )
         frames = run["frames"]
@@ -11074,6 +14793,24 @@ class NativePlayerUiTests(unittest.TestCase):
         shutdown = wall - int(frames[-1]["ticks_ms"]) / 1000.0
         self.assertLess(shutdown, 2.5,
                         f"closing waited {shutdown:.1f} s for the package check")
+
+    def test_running_package_check_waits_for_an_error_card(self) -> None:
+        for fail_start in (False, True):
+            with self.subTest(fail_start=fail_start):
+                env = {"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"}
+                if fail_start:
+                    env["NK_UI_TEST_FAIL_PACKAGE_STATUS_THREAD_CREATE_AT"] = "2"
+                run = self.next_ui_run(
+                    "ready", ("WAIT_ONLY_MS=300", "KEY_ESCAPE", "WAIT_VIEW=library,5000",
+                              f"DROP_FILE={ROOT / 'build' / 'absent-disc.iso'}", "WAIT_VIEW=error,5000",
+                              "WAIT_ONLY_MS=5500", "ASSERT_VIEW=error", "KEY_ESCAPE",
+                              "WAIT_VIEW=library,5000" if fail_start else "WAIT_VIEW=ready_library,10000"),
+                    wait_background=True, build_ready_test=True, env_extra=env)
+                self.assertIn("SOURCE_NOT_FOUND", str(run["stdout"]))
+                if fail_start:
+                    self.assertIn("is unresolved because its worker could not start", str(run["stderr"]))
+                else:
+                    self.assertEqual(str(run["stdout"]).count("post_build_validation status=0"), 1)
 
     def test_library_card_says_checking_until_the_package_check_ends(self) -> None:
         """Launcher review B4: a card reads CHECKING, not NEEDS SETUP, while its check runs.
@@ -11117,7 +14854,7 @@ class NativePlayerUiTests(unittest.TestCase):
             run = self.run_player(
                 "ready", ("WAIT_MS=500",), wait_background=True,
                 env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "2500"},
-                timeout=30.0,
+                timeout=45.0,   # more than the 30 s a WAIT_MS gives late work, which it names
             )
         except subprocess.TimeoutExpired:
             self.fail("the launcher never went idle: each 2.5 s package check queued the next")
@@ -11485,6 +15222,26 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["drop_pending"], "1")
         self.assertEqual(frames[-1]["drop_notice"], "summary")
         self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")  # the first image was looked at
+
+    def test_a_drag_without_a_file_keeps_the_discs_that_wait(self) -> None:
+        """#5909: three discs are dropped, the first one's card is open, and something is dragged over
+        the window and out again: SDL sends a begin and a complete with no file. The other two still
+        wait and open in turn. A disc dropped then waits behind them, not over the open card.
+        Failing before: the begin emptied the list."""
+        three = ("DROP_BEGIN", "DROP_FILE=Z:/dropped/first.iso", "DROP_FILE=Z:/dropped/second.iso",
+                 "DROP_FILE=Z:/dropped/third.iso", "DROP_COMPLETE", "WAIT_MS=100")
+        run = self.next_ui_run("library", (*three, "DROP_BEGIN", "WAIT_MS=50", "DROP_COMPLETE", "WAIT_MS=100"))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["drop_pending"], frames[-1]["error"]), ("2", "SOURCE_NOT_FOUND"))
+        run = self.next_ui_run("library", (*three, "DROP_FILE=Z:/dropped/fourth.iso", "WAIT_MS=100",
+                                           "KEY_ESCAPE", "WAIT_MS=200"))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        waiting = [frame["drop_pending"] for frame in frames]
+        changes = [n for i, n in enumerate(waiting) if i == 0 or waiting[i - 1] != n]
+        self.assertEqual(changes[-3:], ["2", "3", "2"], "it waits, then the second disc opens")
+        self.assertEqual(frames[-1]["view"], "error", "the second disc was looked at after the first")
 
     def test_bracketed_drop_waits_for_complete_before_opening_a_disc(self) -> None:
         # When SDL delivers a bracketed drop across multiple frames, the frame loop must not open
@@ -12046,6 +15803,41 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertTrue(all(f["package_building"] == "1" for f in frames[:cancelled]))
                 self.assertEqual(frames[-1]["view"], "library")
 
+    def test_a_held_esc_goes_back_once(self) -> None:
+        """#5916: a held Esc, Backspace or system Back asks to cancel a build or a download
+        once, and leaves one page of Settings, not each page behind it. Failing before: every
+        repeat of the key opened or closed the question, and went back once more."""
+        for key in ("ESCAPE", "BACKSPACE", "AC_BACK"):
+            held = (f"KEY_{key}_HOLD", *(("WAIT_MS=40", f"KEY_{key}_REPEAT") * 3),
+                    "WAIT_MS=60", f"KEY_{key}_UP", "WAIT_MS=60")
+            for view, env in (("building", {}), ("ready", {"NK_UI_TEST_TOOLS": "progress"})):
+                with self.subTest(view=view, key=key):
+                    run = self.next_ui_run(view, held, env_extra=env)
+                    trail = self.focus_trail(run)
+                    self.assertEqual(trail[1:], [self.JOB_KEEP], "asked once, and still asked")
+                    again = self.next_ui_run(view, held * 2, env_extra=env)
+                    self.assertEqual(self.focus_trail(again), [trail[0], self.JOB_KEEP, trail[0]],
+                                     "the next press answers it")
+            with self.subTest(view="accessibility-settings", key=key):
+                run = self.next_ui_run("accessibility-settings", ("WAIT_MS=100", *held))
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["accessibility_settings", "settings"])
+
+    def test_a_held_arrow_stays_on_the_page_it_was_pressed_on(self) -> None:
+        """#5916: Right held while an error card opens moves nothing on the card, and moves on it
+        once pressed there. Failing before: the held key went on through the card's buttons."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=300", "KEY_RIGHT_HOLD", "BUILD_RUNNING_CARD=pc", "WAIT_MS=900",
+                        "KEY_RIGHT_UP", "WAIT_MS=60", "KEY_RIGHT", "WAIT_MS=60"),
+            library_titles=4)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        card = [frame for frame in frames if frame["view"] == "error"]
+        moves = [frame for i, frame in enumerate(card)
+                 if i > 1 and frame["next_focus"] != card[i - 1]["next_focus"]]
+        self.assertEqual(len(moves), 1, "only the press made on the card moves on it")
+        self.assertGreater(int(moves[0]["ticks_ms"]) - int(card[0]["ticks_ms"]), 800)
+
     def test_cancel_job_ends_during_question(self) -> None:
         for view in ("building", "ready"):
             for result in ("FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN"):
@@ -12344,6 +16136,7 @@ class NativePlayerUiTests(unittest.TestCase):
     PACKAGE_READY = "1"
     PACKAGE_STARTING = "5"
     PACKAGE_RUNNING = "6"
+    PACKAGE_STOPPING = "7"
 
     # Open the ready title: its PLAY has focus (launcher review B6), so the next
     # Enter presses it.
@@ -12408,7 +16201,7 @@ class NativePlayerUiTests(unittest.TestCase):
         OPEN SAVE FOLDER and stayed there when PLAY came on; Enter (or a pad's A) then
         opened the save folder instead of starting the game."""
         run = self.run_player(
-            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=4000"),
+            "ready", ("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_MS=4000"),
             post_build_ready=True, wait_background=True,
             env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"},
         )
@@ -12445,6 +16238,30 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(after["next_route"], "2")
         self.assertEqual(after["next_primary_label"], "PLAY")
         self.assertEqual(after["next_primary"], "1")  # PLAYER_UI_PRIMARY_PLAY
+
+    def test_title_page_queues_a_version_while_another_one_builds(self) -> None:
+        """#5910: PLAY selects Ace, which has no package, and the game's Authentic version builds.
+        The page still offers Add to queue. Failing before: only once that build had ended."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            session = Path(tmp) / "session.txt"
+            session.write_bytes(b"")
+            run = self.run_player(
+                "ready", ("WAIT_MS=1100", "KEY_RETURN", "WAIT_MS=500",
+                          "START_OTHER_PACKAGE_BUILD", "WAIT_MS=500"),
+                post_build_ready=True, ace_ready=False, wait_background=True,
+                settings={"title_play": {"TEST00006": {"mode": "ace"}}},
+                enhancement_packages={"TEST00006": "display-smoke-v1"},
+                env_extra={"NK_UI_TEST_GAME_EVENTS": str(session)})
+        self.assert_next_ui_active(str(run["stdout"]))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        last = frames[-1]
+        self.assertEqual((last["next_route"], last["package_building"], last["next_primary"]),
+                         ("2", "1", "2"), run["stdout"])  # PLAYER_UI_PRIMARY_BUILD
+        draws = re.findall(r"title_draw running=\d (.*)", str(run["stdout"]))
+        self.assertTrue(draws, run["stdout"])
+        self.assertIn("ANOTHER VERSION OF THIS GAME IS REBUILDING", draws[-1].upper())
+        self.assertIn("ADD TO QUEUE", draws[-1].upper())
 
     ROUTE_REBUILD = "7"
     OUTDATED_LABEL = "Built_by_an_older_Nakagawa._Rebuild_for_the_latest_fixes."
@@ -12558,6 +16375,77 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(count, "0")
         self.assertNotIn(cancelled, text, "an emptied queue promises no retry")
 
+    QUEUE_BACK = str(0x4A02)
+    QUEUE_PAGE_BACK = str(0x4A04)
+    QUEUE_PAGE_NEXT = str(0x4A05)
+
+    def paused_queue_run(self, titles: int, *presses: int | str,
+                         gone: tuple[int, ...] = ()) -> tuple[list[dict[str, str]], list[str]]:
+        """Opens the queue page over a paused queue of `titles` games and plays the presses: a
+        control's id is a click on it, a string a key or pad token. Returns the page's frames and
+        the last frame of the run, and the text of each page drawn. A game in `gone` was queued
+        from an image that has since left the library, so the page doesn't show it."""
+        events: list[str] = ["WAIT_LAID_OUT=5000"]
+        for press in (0x4A01, *presses):
+            events += ([f"MOUSE_ON={press}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP"]
+                       if isinstance(press, int) else [press])
+            events += ["WAIT_MS=200", "WAIT_LAID_OUT=5000"]
+        queue = {"format": "nakagawa-rebuild-queue", "schema_version": 4, "titles": [
+            {"disc_id": f"SCAL{index:05d}", "kind": "build", "state": "pending",
+             **({"image": "0000000000000001"} if index in gone else {})}
+            for index in range(titles)]}
+        run = self.next_ui_run("library", tuple(events), library_titles=titles,
+                               config_files={"rebuild-queue.json": json.dumps(queue),
+                                             "rebuild-queue-paused": ""})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        page = [frame for frame in frames if frame["next_route"] == "10"]
+        self.assertTrue(page, "the library's Queue opens the page")
+        return [*page, frames[-1]], [text for _, _, text in self.queue_texts(run)]
+
+    @staticmethod
+    def queue_order(text: str) -> list[int]:
+        return [int(index) for index in re.findall(r"Synthetic title (\d+)", text)]
+
+    def test_queue_up_and_down_pass_a_game_the_page_does_not_show(self) -> None:
+        """#5910: Up and Down change places with the next game on the page, past one whose image
+        left the library. Failing before: the first press changed places with the hidden game,
+        and the page stayed as it was."""
+        for name, press, order in (("down", 0x4A20, [2, 0]), ("up", 0x4A11, [2, 0])):
+            with self.subTest(name):
+                _, texts = self.paused_queue_run(3, press, gone=(1,))
+                self.assertEqual(self.queue_order(texts[0]), [0, 2])
+                self.assertEqual(self.queue_order(texts[-1]), order)
+
+    def test_queue_paging_ends_on_the_button_that_still_works(self) -> None:
+        """#5910: on the last page Later games is off, so the focus goes to Earlier games, and
+        back on the first page to Later games. One press too many turns a page and moves no
+        game. Failing before: the focus went to a game's button, and the next press moved it."""
+        for confirm in ("KEY_RETURN", "PAD_SOUTH"):
+            with self.subTest(confirm):
+                frames, texts = self.paused_queue_run(5, int(self.QUEUE_PAGE_NEXT))
+                self.assertEqual(self.queue_order(texts[-1]), [4])
+                self.assertEqual(frames[-1]["next_focus"], self.QUEUE_PAGE_BACK)
+                frames, texts = self.paused_queue_run(5, int(self.QUEUE_PAGE_NEXT), confirm)
+                self.assertEqual(self.queue_order(texts[-1]), [0, 1, 2, 3])
+                self.assertEqual(frames[-1]["next_focus"], self.QUEUE_PAGE_NEXT)
+
+    def test_queue_page_opens_on_back_and_ends_a_removal_there(self) -> None:
+        """#5910: the queue page opens on Back, which changes nothing, and so does the last game
+        that waits after a removal: one press too many leaves the page and the game stays.
+        With more games waiting the focus still goes to the next game's Remove.
+        Failing before: the focus was on the only game's Remove."""
+        for titles, presses in ((1, ()), (3, ()), (2, (0x4A30,)), (2, (0x4A31,))):
+            for confirm in ("KEY_RETURN", "PAD_SOUTH"):
+                with self.subTest(titles=titles, presses=presses, confirm=confirm):
+                    frames, _ = self.paused_queue_run(titles, *presses, confirm)
+                    self.assertEqual(frames[-2]["next_focus"], self.QUEUE_BACK)
+                    self.assertEqual(frames[-1]["next_route"], "1", "Back left the page")
+                    self.assertEqual(frames[-1]["rebuild_queue"], str(titles - len(presses)))
+        frames, texts = self.paused_queue_run(3, 0x4A30)
+        self.assertEqual(self.queue_order(texts[-1]), [1, 2])
+        self.assertEqual(frames[-1]["next_focus"], str(0x4A30))
+
     def test_package_built_by_this_nakagawa_is_not_outdated(self) -> None:
         """The player's own build identity matches what package_cache.py records.
 
@@ -12605,6 +16493,30 @@ class NativePlayerUiTests(unittest.TestCase):
         titled = [frame for frame in frames if frame["next_package"] != "-1"]
         self.assertTrue(titled, run["stdout"])
         return titled[-1]
+
+    def test_only_the_played_card_of_a_shared_disc_id_runs(self) -> None:
+        """#5911: a game and its fan translation share a disc ID. The one that is played says
+        Starting or Running; the other's page says why its buttons are off. Failing before: both
+        cards said it."""
+        for running, word in (("starting:SCAL00001", "Starting"), ("SCAL00001", "Running")):
+            with self.subTest(running=running):
+                run = self.next_ui_run(
+                    "library", ("WAIT_MS=300", self.SECOND_TILE, "MOUSE_DOWN", "MOUSE_UP",
+                                "WAIT_MS=400", "CLOSE", "CLOSE"),
+                    library_titles=2, library_first_disc_id="SCAL00001", wait_background=True,
+                    env_extra={"NK_UI_TEST_GAME_RUNNING": running,
+                               "NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
+                out = str(run["stdout"])
+                words = {index: re.findall(rf"next_ui_library_status index={index} status=(.+)", out)
+                         for index in (0, 1)}
+                self.assertIn(word, words[0], out)
+                self.assertTrue(words[1], out)
+                self.assertFalse({"Starting", "Running"} & set(words[1]), words)
+                pages = re.findall(r"next_ui_title_page disc=SCAL00001 cover=0 index=(\d) detail=(.*)", out)
+                self.assertTrue(pages, out)
+                self.assertEqual(pages[-1], (
+                    "1", "Another version of this game is running. Stop it to rebuild, remove or "
+                         "change this one."))
 
     # The "library" view's tiles at 1280x720: TEST00005, then TEST00006.
     FIRST_TILE = "MOUSE_MOVE=175,260"
@@ -12718,6 +16630,136 @@ class NativePlayerUiTests(unittest.TestCase):
         # TEST00005 was the first tile, so TEST00006 now holds its place.
         self.assertEqual(last["next_focus"], self.library_item(0))
         self.assertEqual(last["selected_disc"], "TEST00006")
+
+    def test_remove_opens_while_its_sizes_are_measured(self) -> None:
+        """#5531: the dialog opens before the sizes are known, says that they are measured, and
+        its buttons work meanwhile. Failing-before: the sizes were added up before the dialog
+        opened, on the thread that draws."""
+        saves = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"x" * 2048}
+        for hold, sized in (("60000", False), ("300", True)):
+            with self.subTest(hold=hold):
+                started = time.monotonic()
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=900",
+                                "KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200",
+                                "KEY_ESCAPE", "WAIT_MS=200"),
+                    wait_background=True, dedicated_data_root=True, save_fixture=saves,
+                    env_extra={"NK_UI_TEST_REMOVE_MEASURE_HOLD_MS": hold,
+                               "NK_UI_TEST_PAGE_TEXT": "1"})
+                pages = [line for line in str(run["stdout"]).splitlines()
+                         if "page_text" in line and "ALSO DELETE THIS GAME" in line]
+                self.assertIn("Measuring\u2026 \u00b7 Your saves stay.", pages[0])
+                self.assertIn("\u2713", pages[-1], "the saves box was ticked meanwhile")
+                self.assertEqual("2.0 KB" in pages[-1], sized, pages[-1])
+                self.assertEqual("Measuring" in pages[-1], not sized, pages[-1])
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["next_route"], "2", "Back closed the dialog")
+                self.assertLess(time.monotonic() - started, 50.0, "closing ends the measuring")
+
+    def test_remove_workers_cannot_start(self) -> None:
+        """#5531: neither measuring nor deleting falls back to the drawing thread."""
+        saves = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"x" * 2048}
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_LAID_OUT=5000",
+                        "KEY_UP", "KEY_RETURN", "KEY_DOWN", "KEY_LEFT", "KEY_RIGHT",
+                        "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_VIEW=error,5000", "WAIT_LAID_OUT=5000"),
+            wait_background=True, dedicated_data_root=True, save_fixture=saves,
+            env_extra={"NK_UI_TEST_FAIL_REMOVE_THREAD_CREATE": "1", "NK_UI_TEST_PAGE_TEXT": "1"})
+        pages = [line for line in str(run["stdout"]).splitlines()
+                 if "page_text" in line and "ALSO DELETE THIS GAME" in line]
+        self.assertTrue(pages, run["stdout"])
+        self.assertIn("Unknown · Your saves stay.", pages[0])
+        self.assertIn("\u2713", pages[-1])
+        self.assertNotIn("Measuring", pages[-1])
+        self.assertEqual({name: data for name, data in run["save_fixture"].items()
+                          if name in saves}, saves)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["games"], frames[0]["games"])
+        self.assertEqual(frames[-1]["error"], "REMOVE_FAILED")
+
+    def test_a_check_that_ends_during_a_removal_is_taken_after_it(self) -> None:
+        """The removal releases the package worker. Only a deferred handoff releases removal."""
+        steps = (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                 "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")
+        run = self.next_ui_run(
+            "library", tuple(step.replace("WAIT_MS=", "WAIT_ONLY_MS=") for step in steps)
+            + ("WAIT_MS=300",), wait_background=True,
+            env_extra={"NK_UI_TEST_PACKAGE_GATE_DISC": "TEST00005", "NK_UI_TEST_REMOVE_HOLD_MS": "60000"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(int(frames[-1]["games"]), int(frames[0]["games"]) - 1)
+        handoffs = re.findall(r"package_handoff disc=TEST00005 removing=(\d) joined=(\d)", str(run["stdout"]))
+        self.assertEqual(handoffs, [("1", "0"), ("0", "1")], "held before the join and taken once after removal")
+
+    def test_remove_keeps_drawing_and_drops_presses_made_meanwhile(self) -> None:
+        """#5531: while a game is removed the card says so and frames go on, and presses made
+        then do nothing on the library that follows. Failing-before: the removal ran on the
+        thread that draws, and the presses waiting in the queue acted on the library: Esc asked
+        to leave, Return opened the next game, S opened Settings, O the file picker."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_ONLY_MS=300",
+                        "KEY_RETURN", "KEY_ESCAPE", "KEY_S", "KEY_O", "PAD_SOUTH", "PAD_EAST",
+                        self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "KEY_RETURN",
+                        "RELEASE_REMOVAL", "WAIT_MS=1800"),
+            wait_background=True,
+            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "until-release", "NK_UI_TEST_PAGE_TEXT": "1"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        lines = str(run["stdout"]).splitlines()
+        running = [line for line in lines if "page_text" in line and "Keep Nakagawa open" in line]
+        self.assertGreater(len(running), 8, "the card goes on drawing while the worker is held")
+        self.assertIn("Removing", running[0])
+        last = frames[-1]
+        self.assertEqual(int(last["games"]), int(frames[0]["games"]) - 1, "the title left once")
+        self.assertEqual((last["next_route"], last["next_at_root"], last["next_focus"]),
+                         ("1", "1", self.library_item(0)))
+        self.assertEqual(self.opened_titles(frames), ["TEST00005"], "no other game's page opened")
+        self.assertNotIn("settings", [frame["view"] for frame in frames])
+        after = [frame["next_route"] for frame in frames if frame["games"] == last["games"]]
+        self.assertEqual(set(after), {"1"}, "nothing opened over the library")
+
+    def test_a_removal_stops_the_older_save_check_until_it_is_done(self) -> None:
+        """#5919 with #5531: the check for older saves reads the old folders, so a removal stops
+        it first, it does not start again while the removal runs, and it does afterwards.
+        Failing-before: neither branch alone knew the other's worker, and on Windows a folder
+        that is being read can't be moved or deleted."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1800"),
+            dedicated_data_root=True,
+            env_extra={**self.HOLD_OLDER_SAVES, "NK_UI_TEST_REMOVE_HOLD_MS": "900"},
+            **self.older_save_fixture("TEST00005", "TEST00006"))
+        marks = []
+        for line in str(run["stdout"]).splitlines():
+            for text, mark in (("older_saves reading", "read"), ("older_saves stopped", "stop"),
+                               ("Keep Nakagawa open", "remove")):
+                if text in line and marks[-1:] != [mark]:
+                    marks.append(mark)
+        self.assertEqual(marks, ["read", "stop", "remove", "read", "stop"], run["stdout"])
+
+    def test_closing_during_a_removal_stops_it_and_keeps_the_game(self) -> None:
+        """#5531: closing the player while a game is removed waits only for a safe point: the
+        saves that were to go are untouched here, and the removal is not finished behind it."""
+        saves = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"kept"}
+        started = time.monotonic()
+        # The script does not wait for background work: a package check that is running when the
+        # removal starts ends only after it, and the closing would come after the removal too.
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=120", "KEY_DOWN",
+                        "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
+                        "KEY_RETURN", "WAIT_ONLY_MS=300"),
+            dedicated_data_root=True, save_fixture=saves,
+            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "60000", "NK_UI_TEST_PAGE_TEXT": "1"})
+        self.assertIn("Keep Nakagawa open", str(run["stdout"]), "the removal was running")
+        self.assertLess(time.monotonic() - started, 50.0, "closing does not wait for its end")
+        self.assertNotIn("Closing without waiting for the removal", str(run["stderr"]),
+                         "the removal was told to stop, not left behind at the bound")
+        self.assertEqual({name: data for name, data in run["save_fixture"].items()
+                          if name in saves}, saves)
 
     def test_remove_confirmed_on_a_frame_that_cannot_be_drawn_still_removes(self) -> None:
         """Audit F-47574cfb: the frame that confirms Remove from library closes the
@@ -12860,6 +16902,72 @@ class NativePlayerUiTests(unittest.TestCase):
                       "a held action whose game is gone says it was dropped")
         self.assert_held_drop_logged(runs["remove"], "TEST00005")
 
+    REMOVE_SAVES = str(0x4403)
+    NO_BACKUP_BACK = str(0x4405)
+    NO_BACKUP_DELETE = str(0x4406)
+
+    def test_remove_with_saves_that_cannot_be_backed_up_asks(self) -> None:
+        """#5807: with a file where the game's backup folder goes, Remove with the saves asks
+        whether to delete them anyway, with Back focused, for saves on the shared Memory Stick and
+        in the game's own folder, with the keyboard alone and a controller alone. The Back button
+        and the Back press return to the dialog with its box still ticked and change nothing;
+        Delete without a backup removes the game and its saves. Failing-before: the error card,
+        and no way to delete the saves."""
+        stick = {**self.ready_stick_bring_in_fixture(),
+                 "Memory Stick/PSP/SAVEDATA/TEST00006_SLOT/PARAM.SFO": b"the other game's",
+                 # The first move's record: it moved nothing, so a save's name says whose it is.
+                 ".nakagawa-migration/psp-savedata/plan.json": (
+                     b'{"schema_version":2,"complete_legacy_scope":true,'
+                     b'"includes_stock_discovery":true,"sources":[],"units":[]}\n')}
+        own = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"first",
+               "TEST00006/PSP/SAVEDATA/TEST00006_SLOT/PARAM.SFO": b"second"}
+        blocked = {"../titles/TEST00005/save-backups": b"not a folder"}
+        devices = {"keyboard": ("KEY_RETURN", "KEY_ESCAPE", "KEY_"),
+                   "controller": ("PAD_SOUTH", "PAD_EAST", "PAD_DPAD_")}
+        for place, saves, gone in (
+                ("stick", stick, "Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/"),
+                ("own folder", own, "TEST00005/")):
+            for device, (activate, back, arrow) in devices.items():
+                def step(*keys: str) -> tuple[str, ...]:
+                    return tuple(event for key in keys for event in (key, "WAIT_MS=120"))
+
+                up, down, left, right = (f"{arrow}{way}" for way in ("UP", "DOWN", "LEFT", "RIGHT"))
+                ask = ("WAIT_MS=200", *step(activate, *(down,) * 6, left, right, activate,
+                                            up, activate, down, left, right, activate))
+                again = step(right, activate)
+                for ending, events in (("back", (*ask, *step(activate), *again, *step(back))),
+                                       ("delete", (*ask, *step(right, activate), "WAIT_MS=300"))):
+                    with self.subTest(place=place, device=device, ending=ending):
+                        run = self.next_ui_run("library", events, wait_background=True,
+                                               dedicated_data_root=True,
+                                               save_fixture={**saves, **blocked})
+                        frames = run["frames"]
+                        assert isinstance(frames, list)
+                        trail = [focus for focus, _ in itertools.groupby(
+                            frame["next_focus"] for frame in frames
+                            if frame["next_route"] == self.ROUTE_REMOVE)]
+                        asked = trail.index(self.NO_BACKUP_BACK)
+                        self.assertIn(self.REMOVE_SAVES, trail[:asked], trail)
+                        self.assertNotIn("error", [frame["view"] for frame in frames])
+                        kept = {name: data for name, data in run["save_fixture"].items()
+                                if name in saves}
+                        last = frames[-1]
+                        if ending == "back":
+                            self.assertEqual(trail.count(self.NO_BACKUP_BACK), 2, trail)
+                            self.assertNotIn(self.NO_BACKUP_DELETE, trail)
+                            self.assertEqual((last["next_route"], last["next_focus"]),
+                                             (self.ROUTE_REMOVE, self.REMOVE_CANCEL), trail)
+                            self.assertEqual(last["games"], frames[0]["games"])
+                            self.assertEqual(kept, saves)
+                        else:
+                            # On a slow drive the card of the running removal shows too, with no control on it.
+                            self.assertEqual([focus for focus in trail[asked:] if focus != "0"],
+                                             [self.NO_BACKUP_BACK, self.NO_BACKUP_DELETE], trail)
+                            self.assertEqual(last["next_route"], "1", trail)
+                            self.assertEqual(int(last["games"]), int(frames[0]["games"]) - 1)
+                            self.assertEqual(kept, {name: data for name, data in saves.items()
+                                                    if not name.startswith(gone)})
+
     def test_a_held_remove_with_saves_takes_only_that_games_saves(self) -> None:
         """#4555: with the saves box ticked, the held removal deletes the saves of the game the
         dialog named, never those of the game now at its position, and none when that game is
@@ -12938,6 +17046,213 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(last["next_focus"], self.LIBRARY_ADD)
         self.assertEqual(last["selected_disc"], "TEST00005")
 
+    # #5914: after an action the focus goes to the row the player came from, or the nearest
+    # thing of the same kind, and one more press changes no setting. Each step is written for
+    # the keyboard, and on_pad() turns it into the controller's.
+    PAD_FOR_KEY = {"KEY_RETURN": "PAD_SOUTH", "KEY_UP": "PAD_DPAD_UP", "KEY_DOWN": "PAD_DPAD_DOWN",
+                   "KEY_LEFT": "PAD_DPAD_LEFT", "KEY_RIGHT": "PAD_DPAD_RIGHT"}
+    ONE_MORE_PRESS = ("KEY_RETURN", "WAIT_MS=200")
+    BOTH_INPUTS = ("keyboard", "controller")
+    UPDATE_NOTICE = str(0x4528)
+    PAGE_NEXT = str(0x1004)
+
+    def on_pad(self, steps: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(self.PAD_FOR_KEY.get(step, step) for step in steps)
+
+    def after_action(self, device: str, view: str, steps: tuple[str, ...],
+                     **kwargs: object) -> tuple[dict[str, object], dict[str, object]]:
+        """The run that ends after `steps`, and the run that then presses once more, both by
+        the keyboard or by the controller."""
+        press = steps + self.ONE_MORE_PRESS
+        if device == "controller":
+            steps, press = self.on_pad(steps), self.on_pad(press)
+        return self.next_ui_run(view, steps, **kwargs), self.next_ui_run(view, press, **kwargs)
+
+    def last_frame(self, run: dict[str, object]) -> dict[str, str]:
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        return frames[-1]
+
+    def test_focus_returns_to_the_local_play_row_after_its_card(self) -> None:
+        """#5914: NOT NOW and TURN ON on Local play's card go back to the Local play row.
+        Failing before: they went to Developer mode, and one more press switched it."""
+        local = self.SETTINGS_FOCUS["local_play_toggle"]
+        to_card = (("WAIT_MS=100",) + ("KEY_DOWN",) * (3 + len(self.DISCORD_ROW_FOCUS)) +
+                   ("WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=online_play_card,5000",
+                    "WAIT_LAID_OUT=5000", "WAIT_MS=100"))
+        saved = {"local_play_address": "192.168.50.2"}
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                run, again = self.after_action(
+                    device, "online-settings", to_card + ("KEY_RETURN", "WAIT_MS=200"),
+                    settings=saved)
+                self.assertIn(self.ONLINE_PLAY_NOT_NOW, self.focus_trail(run))
+                last = self.last_frame(run)
+                self.assertEqual((last["view"], last["next_focus"]), ("online_settings", local))
+                self.assertEqual(self.last_frame(again)["view"], "online_play_card",
+                                 "one more press asks again")
+                self.assertEqual(again["settings"], run["settings"], "and changes no setting")
+        turn_on = to_card + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200")
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                run, again = self.after_action(
+                    device, "online-settings", turn_on, settings=saved)
+                self.assertIn(self.ONLINE_PLAY_TURN_ON, self.focus_trail(run))
+                last = self.last_frame(run)
+                self.assertEqual((last["view"], last["next_focus"]), ("online_settings", local))
+                settings = run["settings"]
+                assert isinstance(settings, dict)
+                self.assertIs(settings.get("local_play"), True)
+                # The row is the switch the player just used, so a press there is its own Off.
+                self.assertEqual(self.last_frame(again)["developer_mode"], "0")
+
+    def test_focus_returns_to_the_achievements_rows_after_their_pages(self) -> None:
+        """#5914: RetroAchievements' card goes back to its switch, and its sign-in to the
+        account's row. Failing before: both went to Developer mode."""
+        steps = self.achievements_switch_steps() + ("KEY_RETURN", "WAIT_MS=200")
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                run, again = self.after_action(
+                    device, "settings", steps, env_extra={"NK_UI_TEST_ACHIEVEMENTS": "off"})
+                self.assertIn(self.ACHIEVEMENTS_NOT_NOW, self.focus_trail(run))
+                last = self.last_frame(run)
+                self.assertEqual((last["view"], last["next_focus"]),
+                                 ("online_settings", self.SETTINGS_ACHIEVEMENTS))
+                self.assertEqual(self.last_frame(again)["view"], "achievements_card")
+                self.assertEqual(again["settings"], run["settings"], "one more press changes nothing")
+        signed_in = self.last_frame(self.achievements_sign_in_from_files(self.ACH_LOGIN_OK))
+        self.assertEqual((signed_in["view"], signed_in["next_focus"]),
+                         ("online_settings", str(0x455D)))
+
+    def test_focus_goes_to_the_row_over_remove_texture_pack(self) -> None:
+        """#5914: Remove texture pack leaves the focus on the row over it, "Add a texture pack
+        (.zip)" (#4081). Failing before: it went to Graphics preset, and one more press changed
+        it for every game."""
+        focus = self.SETTINGS_FOCUS
+        steps = (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
+                 "KEY_RETURN", "WAIT_MS=250",
+                 *(("KEY_DOWN", "WAIT_MS=50") * (3 + len(self.enhanced_tab_rows(0, True)))),
+                 "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200")
+        with tempfile.TemporaryDirectory(prefix=".player-ui-pack-", dir=ROOT) as tmp:
+            pack = Path(tmp) / "pack"
+            pack.mkdir()
+            (pack / "textures.ini").write_text(
+                "[options]\nversion = 1\nhash = quick\n[hashes]\n"
+                "0880000004040000deadbeef = a.png\n", encoding="utf-8")
+            saved = {**self.LIBRARY_ENHANCED, "title_play": {"TEST00005": {"mode": "enhanced"}},
+                     "texture_packs": {"TEST00005": str(pack)}}
+            for device in self.BOTH_INPUTS:
+                with self.subTest(input=device):
+                    run, again = self.after_action(
+                        device, "library", steps, settings=saved, wait_background=True)
+                    trail = self.focus_trail(run)
+                    self.assertEqual(trail[-2:], [focus["texpack_remove"], focus["texpack_zip"]],
+                                     trail)
+                    settings = run["settings"]
+                    assert isinstance(settings, dict)
+                    self.assertFalse(settings.get("texture_packs"), "the pack was removed")
+                    self.assertEqual(again["settings"], settings, "one more press changes no setting")
+
+    def test_focus_stays_on_refresh_while_the_news_loads(self) -> None:
+        """#5914: Refresh keeps the focus while it is off and after it failed, so a press then
+        tries again. Failing before: the focus went to another button of About, and the press
+        opened that one's page."""
+        refresh = str(0x3004)
+        feed = {"format": "nakagawa-news", "schema_version": 1,
+                "items": [{"date": "2026-12-18", "title": "One headline", "text": "Shown.",
+                           "link": self.NEWS_LINK}]}
+        with tempfile.TemporaryDirectory(prefix=".news-", dir=ROOT) as tmp:
+            fixture = Path(tmp) / "news.json"
+            fixture.write_text(json.dumps(feed), encoding="utf-8")
+            failed = ("WAIT_MS=100", "KEY_RETURN", "WAIT_NEWS=failed,5000",
+                      "WAIT_LAID_OUT=5000", "WAIT_MS=150")
+            # The click puts the focus on Refresh and asks once; the press asks again. A press
+            # while it loads asks nothing.
+            steps = (self.news_click(0x0F02) + ("WAIT_NEWS=ready,5000",) +
+                     self.news_click(refresh) + failed + ("KEY_RETURN",) + failed)
+            for device in self.BOTH_INPUTS:
+                with self.subTest(input=device):
+                    run, again = self.after_action(
+                        device, "library", steps,
+                        settings={"online_news": True, "news_area_version": 1},
+                        env_extra={"NK_UI_TEST_NEWS_FILE": str(fixture),
+                                   "NK_UI_TEST_NEWS_ANSWERS": "1",
+                                   "NK_UI_TEST_NEWS_DELAY_MS": "500"})
+                    trail = self.focus_trail(run)
+                    self.assertEqual(trail[trail.index(refresh):], [refresh], "it never leaves Refresh")
+                    self.assertEqual(len(self.news_requests(run)), 3, "the press asked again")
+                    self.assertEqual(len(self.news_requests(again)), 4, "and so does one more")
+                    self.assertEqual(self.screens(again)[-1], ("library", "3"), "on the same page")
+
+    def test_focus_on_the_last_library_page_passes_the_update_notice(self) -> None:
+        """#5914: with a newer version out, NEXT onto the last page goes to its first card.
+        Failing before: it went to the update notice, and one more press opened Updates."""
+        steps = (f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=600",
+                 "WAIT_LAID_OUT=5000", f"MOUSE_ON={self.PAGE_NEXT}", "WAIT_MS=60", "MOUSE_DOWN",
+                 "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200")
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                words = steps + self.ONE_MORE_PRESS
+                run, reports, _ = self.update_run(
+                    "library", words if device == "keyboard" else self.on_pad(words),
+                    {"signed": False}, library_titles=17,
+                    env_extra={"NK_UI_TEST_CHECK_AT_START": "1"})
+                self.assertEqual([step["notice"] for step in reports], ["1"])
+                trail = self.focus_trail(run)
+                after_next = trail[trail.index(self.PAGE_NEXT) + 1:]
+                self.assertTrue(after_next, "NEXT turned off on the last page")
+                self.assertGreaterEqual(int(after_next[0]), int(self.library_item(0)), trail)
+                self.assertNotIn("updates", [view for view, _ in self.screens(run)])
+                self.assertEqual(self.last_frame(run)["next_route"], "2",
+                                 "one more press opens that game")
+
+    def removal_steps(self, *to_game: str) -> tuple[str, ...]:
+        """Opens the game `to_game` leads to and removes it from the library."""
+        # Remove from library ends the last row of an added game's page, after the reports.
+        return ("WAIT_MS=1000", *to_game, "KEY_RETURN", "WAIT_MS=300",
+                *(("KEY_DOWN", "WAIT_MS=80") * 6), *(("KEY_RIGHT", "WAIT_MS=80") * 2),
+                "KEY_RETURN", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400")
+
+    def test_focus_takes_the_removed_games_place_on_the_screen(self) -> None:
+        """#5914: with a sort, the card after the removed one on the screen has the focus.
+        Failing before: the game with the removed one's number in the library had it."""
+        # Newest first: 5 4 3 2 1 0. Right goes to 4, and 3 takes its place.
+        for device in self.BOTH_INPUTS:
+            with self.subTest(input=device):
+                run, again = self.after_action(
+                    device, "library", self.removal_steps("KEY_RIGHT", "WAIT_MS=100"),
+                    library_titles=6, settings={"library_sort": "added"})
+                last = self.last_frame(run)
+                self.assertEqual((last["games"], last["next_route"]), ("5", "1"), "one game left")
+                self.assertEqual((last["next_focus"], last["selected_disc"]),
+                                 (self.library_item(3), "SCAL00003"))
+                self.assertEqual(self.last_frame(again)["next_route"], "2", "one more press opens it")
+                self.assertEqual(again["settings"], run["settings"])
+
+    def test_focus_after_removing_a_game_found_with_the_search(self) -> None:
+        """#5914: the next match has the focus, after the last match the one before it, and with
+        none left DONE under the search field. Failing before: a key of the on-screen keyboard
+        had it, and one more press typed its letter."""
+        # "title 1" keeps 1, 10 and 11, in that order; "title 11" keeps 11.
+        cases = (("title 1", (), self.library_item(9), "SCAL00010"),
+                 ("title 1", ("KEY_RIGHT", "WAIT_MS=80") * 2, self.library_item(10), "SCAL00010"),
+                 ("title 11", (), self.FIND_DONE, None))
+        for text, moves, expected, disc in cases:
+            with self.subTest(find=text, moves=len(moves)):
+                steps = self.removal_steps("KEY_SLASH", "WAIT_MS=100", f"TEXT={text}",
+                                           "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", *moves)
+                for device in self.BOTH_INPUTS:
+                    with self.subTest(input=device):
+                        run, again = self.after_action(
+                            device, "library", steps, library_titles=12)
+                        last = self.last_frame(run)
+                        self.assertEqual((last["games"], last["next_route"]), ("11", "1"))
+                        self.assertEqual(last["next_focus"], expected)
+                        if disc is not None:
+                            self.assertEqual(last["selected_disc"], disc)
+                        self.assertEqual(self.find_states(again)[-1], text, "no letter is typed")
+                        self.assertEqual(again["settings"], run["settings"])
+
     # Build for Android (#3956, player_ui_nk.h), as the frame records print them.
     TITLE_ANDROID = str(0x2024)
     ANDROID_CHOOSE = str(0x4481)
@@ -12950,10 +17265,8 @@ class NativePlayerUiTests(unittest.TestCase):
         Nothing is built: the press on Build is never made."""
         apk = str(ROOT / "build" / "synthetic-nakagawa.apk")
         # One game the user added (SCAL00000): the samples offer no Build for Android. Its
-        # page opens on Saves; Down passes Fonts and Play mode to Build for Android, beside Add to
-        # Steam in the row under the cards.
-        to_android = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
-                      *self.DOWN_PAST_FONTS, "KEY_DOWN", "WAIT_MS=80")
+        # page opens on Saves, with Build for Android under it (#4915).
+        to_android = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_ANDROID)
         run = self.run_player(
             "library", (*to_android, "KEY_RETURN", "WAIT_MS=200", f"PICK_FILE={apk}",
                         "KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=200"),
@@ -13025,6 +17338,103 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIn("building_package", [frame["view"] for frame in frames])
             self.assertNotIn(self.ROUTE_ANDROID, [frame["next_route"] for frame in frames])
 
+    # The wheel turned over a card until its end, at 960 x 540 with 150% text.
+    CARD_TO_ITS_END = (("MOUSE_MOVE=480,250",) + ("MOUSE_WHEEL=-3", "WAIT_MS=60") * 8 +
+                       ("WAIT_LAID_OUT=5000",))
+
+    @staticmethod
+    def card_scrolls(run: dict[str, object]) -> list[tuple[int, int, int]]:
+        """The card pages in the order drawn: each time the page or its card's scroll changed,
+        the page, how far the card is scrolled and how far it can be."""
+        return [(int(page), int(offset), int(most)) for page, offset, most in re.findall(
+            r"^\[PLAYER_UI_TEST\] next_ui_card_scroll page=(\d+) offset=(\d+) max=(\d+)\r?$",
+            str(run["stdout"]), re.M)]
+
+    def test_a_card_page_opens_at_its_top_after_a_scrolled_one(self) -> None:
+        """#4817: the Port offset editor, a card taller than the window, opens at its top from the
+        Online play page scrolled to its end. Card pages share one card, so without the launcher's
+        own call the editor keeps that scroll."""
+        run = self.next_ui_run(
+            "online-play-settings",
+            ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN", "WAIT_MS=60") * 2 + self.CARD_TO_ITS_END +
+            ("KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000"),
+            width=960, height=540,
+            settings={"text_size": 150, "nickname": "Player", "nickname_asked": True,
+                      "online_play": True, "online_play_server": "socom.cc",
+                      "online_play_consent": "socom.cc", "online_play_consent_card": 2})
+        scrolls = self.card_scrolls(run)
+        first, last = scrolls[0][0], scrolls[-1][0]
+        self.assertNotEqual(first, last, f"the editor opened: {scrolls}")
+        before = [scroll for scroll in scrolls if scroll[0] == first]
+        opened = [scroll for scroll in scrolls if scroll[0] == last]
+        self.assertGreater(before[-1][1], 0, f"the page before was left scrolled: {scrolls}")
+        self.assertGreater(opened[-1][2], 0, f"the editor is taller than its card: {scrolls}")
+        self.assertEqual({offset for _, offset, _ in opened}, {0}, scrolls)
+
+    def test_android_result_card_shows_its_folder_and_the_next_stage_opens_at_its_top(self) -> None:
+        """#5359: Show more on the built export's card shows the export's folder, and Show less
+        takes its place. #4817: with that card scrolled to its end, the card of a build that
+        failed next opens at its top, though both are one page."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "BUILD_RUNNING_CARD=android-done", "WAIT_LAID_OUT=5000",
+                        "KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000", "KEY_RIGHT",
+                        "WAIT_MS=60", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
+            self.CARD_TO_ITS_END + ("ANDROID_BUILD=fails", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+            width=960, height=540, wait_background=True, library_titles=2, timeout=120.0,
+            settings={"text_size": 150}, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        # A path may break across lines, which this output joins with a space.
+        pages = [line.replace(" ", "").replace("\\", "/")
+                 for line in str(run["stdout"]).splitlines()
+                 if line.startswith("[PLAYER_UI_TEST] page_text ")]
+        folder = "exports/android/SCAL00000"
+        ready = [page for page in pages if "SHOWMORE" in page or "SHOWLESS" in page]
+        self.assertTrue(ready, "the result card opened")
+        self.assertIn("SHOWMORE", ready[0])
+        self.assertNotIn(folder, ready[0], "the folder is behind Show more")
+        self.assertTrue([page for page in ready if "SHOWLESS" in page and folder in page],
+                        "Show more shows the export's folder")
+        self.assertIn("Asyntheticstepofthebuildstopped.", pages[-1])
+        scrolls = self.card_scrolls(run)
+        self.assertEqual(scrolls[-1][1], 0, f"the failed build's card opens at its top: {scrolls}")
+        self.assertGreater(scrolls[-1][2], 0, f"and is taller than the window: {scrolls}")
+        self.assertGreater(scrolls[-2][1], 0, f"the card before was left scrolled: {scrolls}")
+
+    ANDROID_CHECK_AGAIN = str(0x4486)
+
+    def test_every_way_out_of_the_ndk_screen_leaves_it(self) -> None:
+        """#5910: once the Android NDK screen was left with Back, Esc or B, Build for Android
+        opens on Build again. Failing before: after Esc and B it opened on the NDK screen."""
+        for leave in (("KEY_ESCAPE",), ("PAD_EAST",), ("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")):
+            with self.subTest(leave=leave[0]):
+                run = self.next_ui_run(
+                    "library", ("WAIT_MS=1000", "BUILD_RUNNING_CARD=android-ndk",
+                                "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=300", *leave,
+                                "WAIT_MS=300", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=300",
+                                "WAIT_LAID_OUT=5000"),
+                    wait_background=True, library_titles=2, timeout=120.0)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                stops = [key for key, _ in itertools.groupby(
+                    (frame["next_route"], frame["next_focus"]) for frame in frames)]
+                shown = stops.index((self.ROUTE_ANDROID, self.ANDROID_CHECK_AGAIN))
+                self.assertIn(("2", self.TITLE_ANDROID), stops[shown:], "the dialog closed")
+                self.assertEqual(stops[-1], (self.ROUTE_ANDROID, self.ANDROID_BUILD))
+
+    def test_choose_apk_works_while_another_build_runs(self) -> None:
+        """#5910: while the queue builds a game, Build for Android still takes an APK; only the
+        build waits. Failing before: Choose APK looked usable and did nothing."""
+        apk = str(ROOT / "build" / "synthetic-nakagawa.apk")
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_ANDROID,
+                        "KEY_RETURN", "WAIT_MS=200",
+                        "START_OTHER_PACKAGE_BUILD", "WAIT_MS=100", f"PICK_FILE={apk}",
+                        "KEY_RETURN", "WAIT_MS=300"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        self.assertIn("pick_file answered", str(run["stdout"]), "Choose APK asked for the picker")
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["next_route"], self.ROUTE_ANDROID)
+
     def test_a_view_that_opens_first_drops_the_android_dialog_request(self) -> None:
         """#5427: a view that opens between Back to build and the next frame takes the place of
         the Build for Android dialog. Here S opens Settings, and leaving it shows the library
@@ -13059,6 +17469,42 @@ class NativePlayerUiTests(unittest.TestCase):
                          (self.ROUTE_ANDROID, "0", self.ANDROID_OPEN_FOLDER))
 
     TITLE_ANDROID_FILE = str(0x2025)
+
+    def test_an_android_host_offers_no_build_on_any_page(self) -> None:
+        """#4922: the launcher's own models, built with the host set to Android, offer no build,
+        and this PC's do. Each page asks title_page_can_build_here itself, so a page that turned
+        the answer around fails here."""
+        def drawn(run: dict[str, object]) -> str:
+            pages = re.findall(r"\[PLAYER_UI_TEST\] page_text (.*)", str(run["stdout"]))
+            self.assertTrue(pages, run["stdout"])
+            return " ".join(pages[-1].split())
+
+        def title(run: dict[str, object]) -> tuple[str, str]:
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            return frames[-1]["next_primary"], frames[-1]["next_primary_label"]
+
+        for android in (False, True):
+            env = {"NK_UI_TEST_PAGE_TEXT": "1", **({"NK_UI_TEST_ANDROID_HOST": "1"} if android else {})}
+            wait = ("WAIT_MS=300", "WAIT_LAID_OUT=5000")
+            with self.subTest(android=android, page="wizard"):
+                self.assertEqual("gets it ready to build and play" in drawn(
+                    self.next_ui_run("wizard", wait, env_extra=env)), not android)
+            with self.subTest(android=android, page="settings"):
+                self.assertEqual("BUILD TOOLS AND CACHE" in drawn(
+                    self.next_ui_run("settings", wait, env_extra=env)), not android)
+            with self.subTest(android=android, page="game found"):
+                self.assertEqual("then build it there to play" in drawn(
+                    self.next_ui_run("supported", wait, env_extra=env)), not android)
+            with self.subTest(android=android, page="library"):
+                run = self.next_ui_run("library", wait, library_titles=1, wait_background=True,
+                                       env_extra=env)
+                self.assertEqual(title(run), ("0", "disabled:") if android else ("2", "BUILD_GAME"))
+            with self.subTest(android=android, page="title"):
+                run = self.next_ui_run("library", (*wait, "KEY_RETURN", *wait), library_titles=1,
+                                       wait_background=True, env_extra=env)
+                self.assertEqual("BUILD GAME" in drawn(run), not android)
+                self.assertEqual("CHOOSE EXPORTED FILE" in drawn(run), android)
 
     def test_android_title_page_offers_choose_exported_file(self) -> None:
         """#4212: on an Android host a game with no package offers Choose exported file; the button
@@ -13103,6 +17549,40 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]),
                               "the refused file names its code")
 
+    def test_android_page_says_what_the_real_import_folder_holds(self) -> None:
+        """#4932: from the folder on disk to the words on the page, through the inspection the app
+        uses: an empty import folder asks for the exported file, and folders copied without their
+        identity record, without their completion record or one level too deep can't be used."""
+        ask = "choose its .nkandroid file here."
+        unusable = "The copied folders can't be used. Choose the game's .nkandroid file instead."
+        manifest = "packages/SCAL00000/completion-manifest.json"
+        identity = "title-input-identities/SCAL00000/title-input-identity.json"
+        for label, files, words in (("empty", (), ask),
+                                    ("no identity record", (manifest,), unusable),
+                                    ("no completion record", (identity,), unusable),
+                                    ("one level too deep", (f"copy/{manifest}", f"copy/{identity}"),
+                                     unusable)):
+            with self.subTest(folder=label):
+                with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                    session = Path(tmp) / "session.txt"
+                    session.write_bytes(b"")
+                    inbox = Path(tmp) / "inbox"
+                    inbox.mkdir()
+                    for name in files:
+                        (inbox / name).parent.mkdir(parents=True, exist_ok=True)
+                        (inbox / name).write_text("{}", encoding="utf-8")
+                    run = self.run_player(
+                        "library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000"),
+                        wait_background=True, library_titles=1, timeout=120.0,
+                        env_extra={"NK_UI_TEST_ANDROID_TITLE": "1",
+                                   "NK_UI_TEST_ANDROID_INBOX": str(inbox),
+                                   "NK_UI_TEST_GAME_EVENTS": str(session)})
+                draws = [" ".join(line.split())
+                         for line in re.findall(r"title_draw running=\d (.*)", str(run["stdout"]))]
+                self.assertTrue(draws, "the game's page was drawn")
+                self.assertIn(words, draws[-1])
+                self.assertNotIn(unusable if words == ask else ask, draws[-1])
+
     def test_android_page_of_an_installed_game_offers_choose_exported_file(self) -> None:
         """#5524: a game with a build keeps Choose exported file, beside PLAY and never the first
         choice, so a newer build can come in; so does one whose build is too old for this player.
@@ -13146,6 +17626,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("pick_file answered", str(run["stdout"]), "the button asked for the picker")
         self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]), "the picked file went to the job")
 
+    def test_a_handheld_is_a_device_and_its_buttons_lead(self) -> None:
+        """#5109: on a Steam Deck (SteamDeck=1, which Steam sets) a game's page says "this device",
+        and with no input yet its prompts name the controller's buttons; a key goes back to the
+        keyboard's. Another PC reads as before.
+        Failing before: both said "this PC" and began with the keyboard's prompts."""
+        for deck, word in (("1", "device"), ("0", "PC")):
+            with self.subTest(steam_deck=deck):
+                with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                    session = Path(tmp) / "session.txt"
+                    session.write_bytes(b"")
+                    run = self.run_player(
+                        "ready", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "WAIT_LAID_OUT=5000"),
+                        post_build_ready=True, wait_background=True, timeout=120.0,
+                        env_extra={"SteamDeck": deck, "NK_UI_TEST_GAME_EVENTS": str(session),
+                                   "NK_UI_TEST_PAGE_TEXT": "1"})
+                output = str(run["stdout"])
+                draws = [" ".join(line.split())
+                         for line in re.findall(r"title_draw running=\d (.*)", output)]
+                self.assertIn(f"Built for this {word} and ready to play.", draws[-1])
+                self.assertIn("KEYBOARD AND MOUSE", draws[-1], "the key pressed decides the prompts")
+                first = re.findall(r"page_text (.*)", output)[0]
+                self.assertEqual("XBOX-STYLE CONTROLLER" in first, deck == "1", first)
+
     def test_android_title_page_follows_a_developer_mode_change(self) -> None:
         """#5509: Developer mode turned on in Settings shows the import folder's path when the
         game's page is opened again, in the same run.
@@ -13179,8 +17682,7 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: any APK reply filled whichever dialog was open, and Build took the focus."""
         apk = str(ROOT / "build" / "synthetic-late-nakagawa.apk")
         # As the test above: Down passes Fonts and Play mode to Build for Android.
-        to_android = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
-                      *self.DOWN_PAST_FONTS, "KEY_DOWN", "WAIT_MS=80")
+        to_android = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_ANDROID)
         run = self.run_player(
             "library", (*to_android, "KEY_RETURN", "WAIT_MS=200",  # the dialog opens
                         "KEY_RETURN", "WAIT_MS=200",               # Choose APK: no answer yet
@@ -13218,6 +17720,189 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("pick_taken what=disc", str(run["stdout"]), "the reply was not taken")
         self.assertEqual((frames[-1]["next_route"], frames[-1]["view"]), ("2", "library"),
                          "the game's page stays as it was")
+        # Back on the library, the launcher says that the disc was not added (#5909).
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "KEY_O", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+                        f"PICK_FILE={iso}", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=300"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        notices = [line for line in str(run["stdout"]).splitlines() if "] library_notice frame=" in line]
+        self.assertTrue(notices and "The disc you chose wasn't added" in notices[-1], notices)
+
+    def test_a_disc_pick_comes_after_the_launchers_question(self) -> None:
+        """#5909: the launcher asks something while the file window is open, then the player chooses a
+        disc. The question stays until it is answered, and the disc is looked at after it.
+        Failing before: the question counted as a page the player went to, and the disc was dropped."""
+        iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "KEY_O", "WAIT_MS=200", "ASK_ADD_BUILD=import", "WAIT_MS=300",
+                        f"PICK_FILE={iso}", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=400"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual(self.screens(run)[-3:],
+                         [self.ADD_BUILD_VIEW, self.LIBRARY_VIEW, ("error", "1")])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
+
+    def test_a_disc_pick_survives_the_rebuild_question(self) -> None:
+        """#5909: the same with the question about games an older Nakagawa built, which opens by itself
+        soon after an update's first start."""
+        iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
+        run = self.next_ui_run(
+            "ready", ("KEY_O", f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
+                      f"PICK_FILE={iso}", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=400"),
+            post_build_ready=True, package_built_by="v0.0.1", wait_background=True, timeout=120.0,
+            env_extra=self.CLI_INSTALL_ROOT)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(("1", self.ROUTE_REBUILD), [(f["picker"], f["next_route"]) for f in frames],
+                      "the question opened while the file window was open")
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
+
+    def test_a_disc_waits_for_the_question_about_newer_versions(self) -> None:
+        """#5909: the question about newer versions opens by itself over the library, here as a game
+        ends. A disc chosen in a file window that was open before it is looked at after its answer.
+        Back is an answer: it is saved before the disc's card opens, so the question does not come
+        back.
+        Failing before: the question counted as a page the player went to, and the disc was dropped."""
+        iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
+        run, focus, _, saved = self.update_question_run(
+            "KEY_O", "WAIT_MS=1200", "GAME_EXIT=0", "WAIT_MS=300", f"PICK_FILE={iso}", "WAIT_MS=300",
+            "ASSERT_VIEW=library", "KEY_ESCAPE", "WAIT_MS=400",
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00005"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(("1", self.UPDATE_QUESTION_VIEW[1]),
+                      [(f["picker"], f["next_route"]) for f in frames],
+                      "the question opened while the file window was open")
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual((focus, saved[0]), ([self.UPDATE_QUESTION_YES], True))
+        self.assertEqual(self.screens(run)[-3:],
+                         [self.UPDATE_QUESTION_VIEW, self.LIBRARY_VIEW, ("error", "1")])
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
+
+    def test_a_dropped_disc_waits_for_an_open_question(self) -> None:
+        """#5909: the first of two dropped discs is closed, and "Add this game build?" is asked over the
+        library. The second disc's card opens after the answer. Opened at once, it would end the
+        question with Cancel."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "DROP_BEGIN", "DROP_FILE=Z:/dropped/first.iso",
+                        "DROP_FILE=Z:/dropped/second.iso", "DROP_COMPLETE", "WAIT_MS=100",
+                        "ASSERT_VIEW=error", "ASK_ADD_BUILD=import", "KEY_ESCAPE", "WAIT_MS=300",
+                        "ASSERT_VIEW=library", "KEY_ESCAPE", "WAIT_MS=300"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(("1", self.ADD_BUILD_VIEW[1]),
+                      [(f["drop_pending"], f["next_route"]) for f in frames],
+                      "the second disc waits behind the question")
+        self.assertEqual((frames[-1]["view"], frames[-1]["drop_pending"]), ("error", "0"))
+
+    def test_a_disc_pick_survives_the_end_of_a_builds_check(self) -> None:
+        """#5909: Add disc is pressed while a finished build is still being checked, and the check ends
+        before the player chooses. The library is then another view and the same page."""
+        iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
+        run = self.next_ui_run(
+            "ready", ("WAIT_ONLY_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "KEY_O", "WAIT_MS=100",
+                      "WAIT_VIEW=ready_library,15000", f"PICK_FILE={iso}", "WAIT_MS=400"),
+            wait_background=True, build_ready_test=True, timeout=120.0,
+            env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "3000"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(("library", "1"), [(f["view"], f["picker"]) for f in frames],
+                      "the file window opened before the check ended")
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
+
+    # Both answers of two open picker requests, in each order (PICK_HELD): 0 is the older one.
+    PICK_ORDERS = {"older first": "PICK_HELD=0:{0}|1:{1}", "newer first": "PICK_HELD=1:{1}|0:{0}",
+                   "at once": "PICK_HELD_AT_ONCE=0:{0}|1:{1}"}
+
+    @staticmethod
+    def picks_dropped(run: dict[str, object], kind: str) -> int:
+        """How many answers of this kind of picker the player reported as not used."""
+        return str(run["stderr"]).count(
+            f"PICK_DROPPED: a late {kind} picker reply was not used (a newer request replaced it)")
+
+    def test_of_two_open_disc_pickers_only_the_newer_answer_is_used(self) -> None:
+        """#4824: O asks for a second disc picker while the first is still open. The answer to the
+        second is used and the answer to the first is reported, whichever comes first."""
+        with tempfile.TemporaryDirectory(prefix=".two-pickers-", dir=ROOT) as tmp:
+            older = Path(tmp) / "older.iso"
+            older.write_bytes(b"synthetic invalid PSP disc image\n")
+            newer = Path(tmp) / "newer.iso"
+            create_test_iso_with_executables(newer, build_plain_mips_elf(), disc_id="TEST00043",
+                                             title="Synthetic Newer Disc")
+            for name, answers in self.PICK_ORDERS.items():
+                with self.subTest(order=name):
+                    run = self.next_ui_run(
+                        "library", ("WAIT_LAID_OUT=60000",
+                                    "PICK_HOLD", "KEY_O", "WAIT_LAID_OUT=60000",
+                                    "PICK_HOLD", "KEY_O", "WAIT_LAID_OUT=60000",
+                                    answers.format(older, newer),
+                                    "WAIT_VIEW=experimental|unsupported|supported|error,60000"))
+                    stdout = str(run["stdout"])
+                    self.assertIn("pick_held request=1 answered", stdout)
+                    self.assertEqual(self.picks_dropped(run, "disc"), 1, run["stderr"])
+                    self.assertEqual(stdout.count("pick_taken what=disc main_thread=1"), 1, stdout)
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["error"], "NONE", "the older file was not opened")
+
+    def test_a_new_disc_request_reports_the_answer_it_displaces(self) -> None:
+        """#4824: the first picker answers just as O asks for another one, before the player took
+        the answer. The new request replaces it, and player_begin_disc_pick reports it.
+        Failing when that report is taken out: nothing names the lost answer."""
+        run = self.next_ui_run(
+            "library", ("WAIT_LAID_OUT=60000", "PICK_HOLD", "KEY_O", "WAIT_LAID_OUT=60000",
+                        "PICK_HOLD", "PICK_HELD_WITH_INPUT=0:displaced.iso", "KEY_O",
+                        "WAIT_LAID_OUT=60000", "PICK_HELD=1:", "WAIT_LAID_OUT=60000"))
+        self.assertIn("pick_held request=1 open", str(run["stdout"]))
+        self.assertEqual(self.picks_dropped(run, "disc"), 1, run["stderr"])
+        self.assertNotIn("pick_taken what=disc", str(run["stdout"]))
+        self.assertEqual(self.screens(run)[-1][0], "library")
+
+    # From a library of one game: its page, Build for Android, then Choose APK, which the
+    # dialog focuses.
+    CHOOSE_APK = ("WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                  f"KEY_DOWN_TO={TITLE_ANDROID},12", "WAIT_LAID_OUT=60000",
+                  "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                  "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000")
+
+    def test_of_two_open_apk_pickers_only_the_newer_answer_is_used(self) -> None:
+        """#4824: Choose APK is asked again, in a dialog opened again, while the first picker is
+        still open. Only the newer answer counts: Build takes the focus exactly when that one
+        names an APK, and the older one is reported, in every order."""
+        for order, answers in self.PICK_ORDERS.items():
+            for older, newer in (("older.apk", ""), ("", "newer.apk")):
+                with self.subTest(order=order, newer=newer or "cancelled"):
+                    run = self.next_ui_run(
+                        "library", (*self.CHOOSE_APK, "KEY_ESCAPE", "WAIT_LAID_OUT=60000",
+                                    "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                                    "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                                    answers.format(older, newer), "WAIT_LAID_OUT=60000"),
+                        library_titles=1, timeout=120.0)
+                    self.assertIn("pick_held request=1 answered", str(run["stdout"]))
+                    self.assertEqual(self.picks_dropped(run, "APK file"), 1, run["stderr"])
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual((frames[-1]["next_route"], frames[-1]["next_focus"]),
+                                     (self.ROUTE_ANDROID,
+                                      self.ANDROID_BUILD if newer else self.ANDROID_CHOOSE))
+
+    def test_a_new_apk_request_reports_the_answer_it_displaces(self) -> None:
+        """#4824: as the disc picker's, for player_begin_apk_pick: Choose APK is pressed again
+        and the first picker answers before the new request is made."""
+        run = self.next_ui_run(
+            "library", (*self.CHOOSE_APK, "PICK_HOLD", "KEY_RETURN", "PICK_HELD=0:displaced.apk",
+                        "WAIT_LAID_OUT=60000", "PICK_HELD=1:", "WAIT_LAID_OUT=60000"),
+            library_titles=1, timeout=120.0)
+        self.assertIn("pick_held request=1 answered", str(run["stdout"]))
+        self.assertEqual(self.picks_dropped(run, "APK file"), 1, run["stderr"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["next_focus"], self.ANDROID_CHOOSE)
 
     # The title page's ENHANCEMENTS card (player_ui_nk.h), as the frame records print them.
     TITLE_PLAY_MODE = str(0x200A)
@@ -13230,10 +17915,20 @@ class NativePlayerUiTests(unittest.TestCase):
     # Right from Play mode reaches Enhanced options.
     DOWN_TO_PLAY_MODE = ("KEY_DOWN", "WAIT_MS=80")
     DOWN_PAST_FONTS = DOWN_TO_PLAY_MODE * 2
+    # A game the user added has Build for Android under PLAY (#4915), one Down before those;
+    # the samples have none.
+    DOWN_TO_ANDROID = DOWN_TO_PLAY_MODE
+    # Down until Play mode, or Enhanced options, has the focus, whatever stands above it.
+    TO_PLAY_MODE = (f"KEY_DOWN_TO={TITLE_PLAY_MODE},12",)
+    DOWN_TO_OPTIONS = (f"KEY_DOWN_TO={TITLE_PLAY_OPTIONS},12",)
     TO_PLAY_OPTIONS = ("KEY_RIGHT", "WAIT_MS=80")
     # A library default of Enhanced, every part named (a part the block leaves out is off).
     LIBRARY_ENHANCED = {"enhanced": {"default": "enhanced", "af": "16", "text": "on",
                                      "readout": "off", "notice": "on", "smooth": "off"}}
+
+    # What a mode is, in the approved words; a game's page says it before the parts that are on.
+    ENHANCED_IS = "The same game, looking, sounding and running better. "
+    ACE_IS = "Improvements made for this one game. "
 
     @staticmethod
     def play_badges(run: dict[str, object], disc: str) -> list[tuple[str, str]]:
@@ -13280,14 +17975,14 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def enhanced_tab_rows(self, tab: int, own_page: bool) -> list[str]:
         """One tab's rows as the page lists them, top to bottom: its parts, then Frame pacing
-        on Motion and, on a game's own page, Render scale and the Texture pack folder row on
+        on Motion and, on a game's own page, Render scale and the texture pack's folder and .zip rows on
         Picture."""
         rows = [self.enhanced_row_focus(part) for part in self.ENHANCED_GROUPS[tab][1]]
         if tab == 1:
             rows.append(self.SETTINGS_FOCUS["pacing"])
         if tab == 0 and own_page:
             rows.append(self.SETTINGS_FOCUS["title_render_scale"])
-            rows.append(self.SETTINGS_FOCUS["texpack_choose"])
+            rows += [self.SETTINGS_FOCUS["texpack_choose"], self.SETTINGS_FOCUS["texpack_zip"]]
         return rows
     @staticmethod
     def enhanced_layouts(run: dict[str, object]) -> list[dict[str, str]]:
@@ -13441,9 +18136,9 @@ class NativePlayerUiTests(unittest.TestCase):
         the focused Play mode button whole above the prompt bar, and Up still reaches the
         card's buttons. Stepping on through Ace removes the offer, and back at the library's
         Authentic the Fonts card is back with Play mode still whole: below PLAY's row since
-        PLAY first (#4890), so Down reaches it."""
+        PLAY first (#4890), so Down reaches it. At 150 % text Play mode has the row under PLAY
+        (#5917): Down reaches it from PLAY, and Up passes PLAY on the way to the card."""
         play = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800", "GAME_EXIT=0", "WAIT_MS=400")
-        to_authentic = ("KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=600")
         offer = {str(0x2011), str(0x2012)}  # PLAYER_UI_ID_TITLE_TURN_ON_ACE / _ACE_NOT_NOW
         with tempfile.TemporaryDirectory(prefix=".ace-offer-mode-", dir=ROOT) as tmp:
             for width, height, size, through_ace in ((1280, 720, 100, False),
@@ -13451,6 +18146,9 @@ class NativePlayerUiTests(unittest.TestCase):
                                                      (960, 540, 150, True)):
                 label = f"{width}x{height} {size}% through_ace={through_ace}"
                 with self.subTest(label):
+                    under = size == 150
+                    to_authentic = ("KEY_DOWN" if under else "KEY_RIGHT", "WAIT_MS=200",
+                                    "KEY_RETURN", "WAIT_MS=600")
                     steps = to_authentic + (("KEY_RETURN", "WAIT_MS=300") * 3 if through_ace
                                             else ())
                     common = dict(width=width, height=height, post_build_ready=True,
@@ -13470,7 +18168,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assert_focus_ring_clear_of_prompt_bar(shot, label)
                     # Down may first take the action row's wrapped line at 150 % text.
                     move = (("KEY_DOWN", "WAIT_MS=300") * 3 if through_ace
-                            else ("KEY_UP", "WAIT_MS=300"))
+                            else ("KEY_UP", "WAIT_MS=300") * (2 if under else 1))
                     moved = self.next_ui_run("ready", play + steps + move,
                                              **common)  # type: ignore[arg-type]
                     trail = self.focus_trail(moved)
@@ -13522,12 +18220,12 @@ class NativePlayerUiTests(unittest.TestCase):
                          f"<rom name=\"synthetic.iso\" size=\"{len(iso)}\" "
                          f"crc=\"{zlib.crc32(iso):08x}\" "
                          f"sha1=\"{hashlib.sha1(iso).hexdigest()}\"/></game>\n</datafile>\n")
-            down, up = ("KEY_DOWN", "WAIT_MS=120"), ("KEY_UP", "WAIT_MS=120")
-            # Add the disc, open its page (the library's third tile), then down into the
-            # ENHANCEMENTS card and back up to Play mode, the card's first row.
+            down = ("KEY_DOWN", "WAIT_MS=120")
+            # Add the disc, open its page (the library's third tile), then down past the action
+            # row and Build for Android to Play mode, the ENHANCEMENTS card's first row.
             opened = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
                       "KEY_RETURN", "WAIT_MS=400", "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT",
-                      "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400") + down * 4 + up * 2
+                      "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400") + down * 3
             # Ace saved for the title with 60 FPS off, and every Enhanced part set, so the
             # card's description runs to several lines.
             parts = {"ssaa": "2", "texscale": "2", "depth": "32", "upscale": "fsr1",
@@ -13538,14 +18236,14 @@ class NativePlayerUiTests(unittest.TestCase):
             shots = {arrives: Path(tmp) / f"arrives-{arrives}.bmp" for arrives in (False, True)}
             runs = {}
             for arrives, shot in shots.items():
-                # Until the check has ended and a frame after it is drawn, however long the
-                # check takes, then time for the page's scroll to settle before the capture.
-                events = opened + (("ENHANCEMENT_ARRIVES=TEST00043",) if arrives else ()) + (
-                    "WAIT_DISC_CHECK=30000", "WAIT_MS=1500")
+                # The check is held until this game's declaration, or another game's, arrives:
+                # a check that ended during the walk would move its stops. Then until it has
+                # ended and a frame after it is drawn, and time for the page's scroll to settle.
+                events = opened + ("ENHANCEMENT_ARRIVES=TEST000" + ("43" if arrives else "05"),
+                                   "WAIT_DISC_CHECK=30000", "WAIT_MS=1500")
                 runs[arrives] = self.next_ui_run(
                     "library", events, drop_bytes=("synthetic.iso", iso), disc_list=disc_list,
-                    env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival" if arrives
-                               else "1500"},
+                    env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival"},
                     settings=settings, screenshot_path=shot, width=960, height=540)
             strokes = {arrives: self.focus_ring_strokes(shot) for arrives, shot in shots.items()}
         for arrives, run in runs.items():
@@ -13618,9 +18316,13 @@ class NativePlayerUiTests(unittest.TestCase):
         opened = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
                   "KEY_RETURN", "WAIT_MS=400", "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT",
                   "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400")
-        # Down past the action row's wrapped line to the Fonts card's GET FONTS FROM MY PSP,
-        # below the action row since PLAY first (#4890), up to the action row and down again.
-        before = ("PAD_DPAD_DOWN", pause) * 2 + ("PAD_DPAD_UP", pause, "PAD_DPAD_DOWN", pause)
+        # Down past the action row's wrapped line, which 100 % text at 1280 has none of, and
+        # Build for Android to the Fonts card's GET FONTS FROM MY PSP, below the action row since
+        # PLAY first (#4890), up to the action row and down again.
+        def before(size: int) -> tuple[str, ...]:
+            return ("PAD_DPAD_DOWN", pause) * (2 if size == 100 else 3) + (
+                "PAD_DPAD_UP", pause, "PAD_DPAD_DOWN", pause)
+
         # The declaration arrives; the held disc check reads it and the offer replaces the
         # Fonts card while focus sits on GET FONTS. Then down the whole page and back up.
         # The wait is on the check's end and a frame drawn after it, however long the check
@@ -13631,7 +18333,7 @@ class NativePlayerUiTests(unittest.TestCase):
             label = f"{width}x{height} {size}%"
             with self.subTest(label):
                 run = self.next_ui_run(
-                    "library", opened + before + change + after,
+                    "library", opened + before(size) + change + after,
                     drop_bytes=("synthetic.iso", iso), disc_list=disc_list,
                     env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival"},
                     settings={"fps_cap": -1, "text_size": size,
@@ -13782,12 +18484,12 @@ class NativePlayerUiTests(unittest.TestCase):
                       enhancement_packages=package)
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
         # 960x540 at 150 %: the game ends with REPORT A PROBLEM focused, the offer above the
-        # view (test_next_ui_ace_offer_counts_only_once_seen); then up to the primary action,
-        # right to Play mode, which steps Library default to Authentic, Enhanced and Ace.
+        # view (test_next_ui_ace_offer_counts_only_once_seen); then up past Build
+        # for Android to Play mode, on a row of its own, which steps Library default to Authentic,
+        # Enhanced and Ace.
         deep = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
             "GAME_EXIT=0", "WAIT_MS=600")
-        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RIGHT", "WAIT_MS=150") + (
-            "KEY_RETURN", "WAIT_MS=300") * 3
+        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RETURN", "WAIT_MS=300") * 3
         chose = self.next_ui_run(
             "ready", deep + to_ace, width=960, height=540,
             settings={"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED},
@@ -13822,7 +18524,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # (one fewer than TITLE_TO_PLAY_MODE, which starts from Library default), which steps
         # Ace to Library default, and Up leaves it for the page above, never for an offer.
         back = self.next_ui_run(
-            "ready", (*self.OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 3), "KEY_RETURN", "WAIT_MS=600",
+            "ready", (*self.OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 4), "KEY_RETURN", "WAIT_MS=600",
                       "KEY_UP", "WAIT_MS=300"),
             settings=after, **common)  # type: ignore[arg-type]
         self.assertNotIn("next_ui_ace_offer", str(back["stdout"]))
@@ -13845,8 +18547,7 @@ class NativePlayerUiTests(unittest.TestCase):
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
         deep = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
             "GAME_EXIT=0", "WAIT_MS=600")
-        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RIGHT", "WAIT_MS=150") + (
-            "KEY_RETURN", "WAIT_MS=300") * 3
+        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RETURN", "WAIT_MS=300") * 3
         chose = self.next_ui_run(
             "ready", deep + to_ace, width=960, height=540,
             settings={"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED,
@@ -13871,13 +18572,128 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(after, dict)
         # The declaration returns: Ace to Library default, then Up never reaches an offer.
         back = self.next_ui_run(
-            "ready", (*self.OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 3), "KEY_RETURN", "WAIT_MS=600",
+            "ready", (*self.OPEN_TITLE, *(("KEY_TAB", "WAIT_MS=80") * 4), "KEY_RETURN", "WAIT_MS=600",
                       "KEY_UP", "WAIT_MS=300"),
             settings=after, enhancement_packages=package, **common)  # type: ignore[arg-type]
         self.assertNotIn("next_ui_ace_offer", str(back["stdout"]))
         trail = self.focus_trail(back)
         self.assertNotIn(trail[-1], (str(0x2011), str(0x2012)), f"the offer came back: {trail}")
         self.assertEqual(self.title_play(back)["TEST00006"]["ace_offer"], "shown")
+
+    def test_next_ui_resolution_says_that_it_counts_in_enhanced(self) -> None:
+        """#6091: while the library plays in Authentic, which always draws at 1x, the Resolution row
+        says that a higher one is Enhanced's. In an Enhanced library it is the plain value."""
+        for library, values in (("authentic", ["1x native (480x272)", "2x in Enhanced", "4x in Enhanced"]),
+                                ("enhanced", ["1x native (480x272)", "2x (960x544)", "4x"])):
+            with self.subTest(library=library):
+                run = self.next_ui_run("settings", ("WAIT_MS=100",) + ("KEY_RETURN", "WAIT_MS=120") * 2,
+                                       settings={"enhanced": {"default": library}})
+                self.assertEqual([value.strip() for value in re.findall(
+                    r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], values)
+        # With a preset, Enhanced draws at the preset's scale, not the row's. Failing before: "3x in
+        # Enhanced" under Low, whose games draw at 1x.
+        for preset, row, value in (("low", 3, "1x native (480x272)"), ("ultra", 2, "4x in Enhanced")):
+            with self.subTest(preset=preset):
+                run = self.next_ui_run("settings", ("WAIT_MS=100",), settings={
+                    "graphics_preset": preset, "resolution_scale": row, "authentic_draws_at_1x": True})
+                self.assertEqual([shown.strip() for shown in re.findall(
+                    r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], [value])
+        # Performance mode (#5339) holds the choice at 1x: the row still shows it, marked as held, and
+        # there is nothing to hold at 1x. The preset's scale decides that too, not the row's. Failing
+        # before: "1x native (480x272)" for the first, as if the choice were gone.
+        for preset, row, value in (("custom", 2, "2x in Enhanced held"), ("ultra", 1, "4x in Enhanced held"),
+                                   ("low", 3, "1x native (480x272)"), ("custom", 1, "1x native (480x272)")):
+            with self.subTest("performance mode", preset=preset, row=row):
+                run = self.next_ui_run("settings", ("WAIT_MS=100",), settings={
+                    "graphics_preset": preset, "resolution_scale": row, "authentic_draws_at_1x": True,
+                    "performance_mode": True})
+                self.assertEqual([shown.strip() for shown in re.findall(
+                    r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], [value])
+
+    def test_next_ui_wizard_says_the_resolution_a_game_draws_at(self) -> None:
+        """#6091: with 2x chosen, the setup wizard's fonts page says that 2x is Enhanced's, and its last
+        page says what the game will draw at: 1x in Authentic, 2x in Enhanced, and 1x in both while
+        Performance mode (#5339) is on."""
+        native, double = "1x native (480x272)", "2x (960x544)"
+        prefix = "[PLAYER_UI_TEST] page_text "
+        for library, performance, enhanced, draws in (
+                ("authentic", False, double, native), ("enhanced", False, double, double),
+                ("authentic", True, native, native), ("enhanced", True, native, native)):
+            for view, said in (
+                    ("wizard4", f"Resolution in Enhanced: {enhanced}. Authentic is always 1x."),
+                    ("wizard5", f"Resolution {draws} ")):
+                with self.subTest(view=view, library=library, performance=performance):
+                    run = self.next_ui_run(view, ("WAIT_MS=100",), env_extra={"NK_UI_TEST_PAGE_TEXT": "1"},
+                                           settings={"enhanced": {"default": library}, "resolution_scale": 2,
+                                                     "authentic_draws_at_1x": True,
+                                                     "performance_mode": performance})
+                    pages = [" ".join(line[len(prefix):].split()) for line in str(run["stdout"]).splitlines()
+                             if line.startswith(prefix)]
+                    self.assertTrue(pages, run["stdout"])
+                    self.assertIn(said, pages[-1])
+
+    def test_next_ui_a_game_with_cheats_on_is_not_called_authentic(self) -> None:
+        """#6091: with the Cheats switch on, a game's page calls neither the library's Authentic nor
+        the game's own Authentic by that name, and says why; Enhanced keeps its name."""
+        def page(settings: dict[str, object]) -> tuple[str, str]:
+            run = self.next_ui_run("library", (*self.OPEN_FIRST, "WAIT_MS=200"), wait_background=True,
+                                   settings=settings)
+            out = str(run["stdout"])
+            labels = re.findall(r"next_ui_title_play_button disc=TEST00005 label=(.*)", out)
+            lines = re.findall(r"next_ui_title_play_line disc=TEST00005 line=(.*)", out)
+            self.assertTrue(labels and lines, out)
+            return labels[-1].strip(), lines[-1].strip()
+
+        own = {"title_play": {"TEST00005": {"mode": "authentic"}}}
+        enhanced = {"title_play": {"TEST00005": {"mode": "enhanced"}}}
+        why = "Cheats are on, so this isn't Authentic. Turn cheats off to play the game as released."
+        plain = "The original game, as close to a real PSP as possible."
+        self.assertEqual(page({"cheats": False}), ("Play mode: Authentic (library default)", plain))
+        self.assertEqual(page({"cheats": True}), ("Play mode: With cheats (library default)", why))
+        self.assertEqual(page({"cheats": False, **own}), ("Play mode: Authentic", plain))
+        self.assertEqual(page({"cheats": True, **own}), ("Play mode: With cheats", why))
+        label, line = page({"cheats": True, **enhanced})
+        self.assertEqual(label, "Play mode: Enhanced")
+        self.assertTrue(line.startswith(self.ENHANCED_IS + "Enhanced for this game:"), line)
+        # Mods (#6047) take the name away as well. No words are decided for them, so the button is just
+        # "Play mode", with no sentence under it. The walk down brings the row into view.
+        for settings, mode, down in (({}, "PLAY MODE", self.DOWN_PAST_FONTS),
+                                     (own, "PLAY MODE", self.DOWN_PAST_FONTS),
+                                     (enhanced, "PLAY MODE: ENHANCED", self.DOWN_TO_PLAY_MODE)):
+            with self.subTest("mods", settings=settings):
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_FIRST, *down, "WAIT_MS=200"),
+                    wait_background=True, settings=settings,
+                    env_extra={"SR_MODS": "better text", "NK_UI_TEST_PAGE_TEXT": "1"})
+                shown = [line for line in str(run["stdout"]).splitlines()
+                         if line.startswith("[PLAYER_UI_TEST] page_text ")]
+                self.assertTrue(shown, run["stdout"])
+                self.assertIn(mode, shown[-1])
+                self.assertEqual("PLAY MODE:" in shown[-1], ":" in mode, shown[-1])
+                self.assertNotIn("AUTHENTIC", shown[-1].upper())
+
+    def test_next_ui_a_games_options_page_says_what_its_mode_is(self) -> None:
+        """#6091: a game's Enhanced options page says what the mode in effect is, in the approved
+        words. Failing before: it described Enhanced in every mode, or Ace for a game with a package."""
+        ace_needs = " Ace needs a build made for this game."
+        said = {
+            "library": "The original game, as close to a real PSP as possible." + ace_needs,
+            "authentic": "The original game, as close to a real PSP as possible." + ace_needs,
+            "enhanced": "The same game, looking, sounding and running better." + ace_needs,
+            "cheats": "Cheats are on, so this isn't Authentic. Turn cheats off to play the game as released.",
+        }
+        for mode, sentence in said.items():
+            with self.subTest(mode=mode):
+                # The page of a game in Authentic has the font note above Play mode.
+                down = self.DOWN_TO_PLAY_MODE if mode == "enhanced" else self.DOWN_PAST_FONTS
+                settings: dict[str, object] = {"cheats": True} if mode == "cheats" else {
+                    "title_play": {"TEST00005": {"mode": mode}}}
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_FIRST, *down, *self.TO_PLAY_OPTIONS, "KEY_RETURN", "WAIT_MS=200"),
+                    wait_background=True, settings=settings)
+                pages = [page for page in self.enhanced_pages(run) if page.get("title") == "TEST00005"]
+                self.assertTrue(pages, run["stdout"])
+                self.assertEqual(pages[-1]["sentence"], sentence)
 
     def test_next_ui_title_play_mode_button_steps_its_modes(self) -> None:
         """#2055: the title page's Play mode button steps Library default, Authentic, Enhanced
@@ -13902,7 +18718,8 @@ class NativePlayerUiTests(unittest.TestCase):
         # A sample game never has a package (player_read_title_enhancement), so the packaged
         # case is the "ready" fixture's TEST00006, opened with Enter.
         packaged = self.next_ui_run(
-            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_ANDROID,
+                      *self.DOWN_PAST_FONTS,
                       *presses),
             post_build_ready=True, wait_background=True,
             enhancement_packages={"TEST00006": "display-smoke-v1"})
@@ -13920,7 +18737,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # No package of its own: Play mode stays in the ENHANCEMENTS card below PLAY, where the
         # Fonts card can push it under the prompt bar. With a package it sits beside PLAY
         # (#4263; test_next_ui_ace_offer_keeps_play_mode_visible_and_reachable).
-        # With 60 FPS off, PLAY starts enabled and one Down reaches Play mode.
+        # With 60 FPS off, PLAY starts enabled, and Down passes Build for Android to Play mode.
         ace = {"mode": "ace", "logic_60": "off"}
         settings = {"text_size": 125, "title_play": {"TEST00006": ace}}
         # Until the background check has found the package ready, PLAY is disabled and Play mode
@@ -13928,7 +18745,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # frame laid out after the one before. The check is held back past the fixed waits this
         # test had, as a busy PC does by itself (#4933).
         down = ("WAIT_PACKAGE_STATUS=OK,60000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
-                "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000")
+                "WAIT_LAID_OUT=5000") + ("KEY_DOWN", "WAIT_LAID_OUT=5000") * 2
         slow_check = {"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1200"}
         with tempfile.TemporaryDirectory(prefix=".title-focus-", dir=ROOT) as tmp:
             for activate in (False, True):
@@ -13940,7 +18757,7 @@ class NativePlayerUiTests(unittest.TestCase):
                         post_build_ready=True, wait_background=True, settings=settings,
                         env_extra=slow_check)
                     self.assertEqual(self.focus_trail(run)[-2:],
-                                     [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE])
+                                     [self.TITLE_ANDROID, self.TITLE_PLAY_MODE])
                     frames = run["frames"]
                     assert isinstance(frames, list)
                     self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
@@ -13998,10 +18815,13 @@ class NativePlayerUiTests(unittest.TestCase):
         # title page waits for that result too, then for the layout that shows it.
         events = ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_PACKAGE_STATUS=OK,60000",
                   "WAIT_LAID_OUT=5000", "KEY_DOWN",
+                  "WAIT_LAID_OUT=5000", "KEY_DOWN",
                   "WAIT_LAID_OUT=5000", "KEY_RETURN", "KEY_RIGHT", "WAIT_LAID_OUT=5000",
                   "KEY_RETURN", "WAIT_VIEW=ace_settings,10000", "WAIT_MS=150")
+        # The page's build check moves its controls; WAIT_MS waits for it too.
         run = self.next_ui_run(
-            "ready", events, width=1280, height=720, post_build_ready=True,
+            "ready", (*events[:2], "WAIT_MS=100", *events[2:]), width=1280, height=720,
+            post_build_ready=True,
             wait_background=True, settings=settings,
             enhancement_packages={"TEST00006": "display-smoke-v1"})
         trail = self.focus_trail(run)
@@ -14111,6 +18931,7 @@ class NativePlayerUiTests(unittest.TestCase):
         settings = {"text_size": 150,
                     "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
         events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
+                  "KEY_DOWN", "WAIT_MS=300",
                   "MOUSE_MOVE=700,616", "WAIT_MS=100", "KEY_RETURN", "MOUSE_DOWN", "MOUSE_UP",
                   "KEY_DOWN", "WAIT_MS=350", "KEY_RETURN", "WAIT_MS=350")
         run = self.next_ui_run(
@@ -14364,8 +19185,8 @@ class NativePlayerUiTests(unittest.TestCase):
         a copy in the user's data folder that declares it, reads Experimental."""
         # The "ready" fixture reads the title's package when its play mode changes, so the run
         # opens the title and steps Play mode once (to Authentic; the card stays for the package).
-        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
-                  "KEY_RETURN", "WAIT_MS=200")
+        events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_ANDROID,
+                  *self.DOWN_PAST_FONTS, "KEY_RETURN", "WAIT_MS=200")
         package = {"id": "fixture-60hz", "target_title_id": "display-smoke-v1"}
         released = {"experimental": False}
         own = self.next_ui_run("ready", events, post_build_ready=True, wait_background=True,
@@ -14394,15 +19215,17 @@ class NativePlayerUiTests(unittest.TestCase):
         and its Settings > Enhanced page say so and why, instead of showing smooth motion on;
         with that logic off, both show the choice as it is."""
         # The "ready" fixture does not read the saved Ace's package at start, so PLAY is
-        # disabled and the title page opens on Saves; Down from there reaches Enhanced options,
-        # the control below it in the ENHANCEMENTS row.
-        lines, page = self.smooth_at_60_run({"mode": "ace"}, ("KEY_DOWN", "WAIT_MS=80"))
+        # disabled and the title page opens on Saves; Down from there passes Build for Android
+        # to Play mode, and Right reaches Enhanced options.
+        lines, page = self.smooth_at_60_run(
+            {"mode": "ace"}, (*self.DOWN_TO_ANDROID, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS))
         self.assertIn("Ace for this game: 60 FPS game logic", lines[-1])
         self.assertIn("Smooth motion is off while it runs at 60 FPS", lines[-1])
         self.assertEqual(page["smooth"], "Off (this game runs at 60 FPS)")
 
         lines, page = self.smooth_at_60_run({"mode": "ace", "logic_60": "off"},
-                                            (*self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS))
+                                            (*self.DOWN_TO_ANDROID, *self.DOWN_TO_PLAY_MODE,
+                                             *self.TO_PLAY_OPTIONS))
         self.assertNotIn("60 FPS game logic", lines[-1])
         self.assertIn("smooth motion", lines[-1], "smooth motion is among the parts on")
         self.assertNotIn("Smooth motion is off", lines[-1])
@@ -14433,13 +19256,13 @@ class NativePlayerUiTests(unittest.TestCase):
         the parts list (160 bytes) cut "sharper enlarging" to "sharper e", and the Ace line (256 bytes) was
         cut mid-word, with no ellipsis for the page test to see."""
         enhanced = self.every_part_play_line({"mode": "enhanced"})
-        self.assertTrue(enhanced.startswith("Enhanced for this game: "), enhanced)
+        self.assertTrue(enhanced.startswith(self.ENHANCED_IS + "Enhanced for this game: "), enhanced)
         self.assertTrue(enhanced.endswith("smooth motion, clean pitched sound, 2x finer patches, "
                                           "wider culling, sharper enlarging."), enhanced)
         for words in self.EVERY_PART_WORDS:
             self.assertIn(words, enhanced)
         ace = self.every_part_play_line({"mode": "ace"})
-        self.assertTrue(ace.startswith("Ace for this game: 60 FPS game logic, "), ace)
+        self.assertTrue(ace.startswith(self.ACE_IS + "Ace for this game: 60 FPS game logic, "), ace)
         self.assertTrue(ace.endswith("Smooth motion is off while it runs at 60 FPS: this build "
                                      "smooths only 30 FPS games."), ace)
         for words in self.EVERY_PART_WORDS:
@@ -14447,7 +19270,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_play_line_names_texture_scaling_and_smart_2d(self) -> None:
         """The game page's play line names Texture scaling with its factor and the Smart 2D filter
-        (with its capital D) when the settings file turns them on, at the library's level and at
+        (with its capital D), and Low latency and HDR output (with its capitals), when the settings file turns them on, at the library's level and at
         the title's own, and names neither while they are off."""
         def play_line(enhanced: dict[str, str], title: dict[str, str]) -> str:
             settings = {"enhanced": {"default": "enhanced", **enhanced},
@@ -14462,7 +19285,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return str(lines[-1])
 
         off = play_line({}, {"mode": "enhanced"})
-        self.assertTrue(off.startswith("Enhanced for this game: "), off)
+        self.assertTrue(off.startswith(self.ENHANCED_IS + "Enhanced for this game: "), off)
         self.assertNotIn("texture scaling", off)
         self.assertNotIn("smart 2", off)
         library = play_line({"texscale": "4", "smart2d": "on"}, {"mode": "enhanced"})
@@ -14471,6 +19294,8 @@ class NativePlayerUiTests(unittest.TestCase):
                         {"mode": "enhanced", "texscale": "6", "smart2d": "off"})
         self.assertTrue(own.endswith("6x texture scaling."), own)
         self.assertNotIn("smart 2", own)
+        display = play_line({"latency": "on", "hdr": "300"}, {"mode": "enhanced"})
+        self.assertTrue(display.endswith("low latency, 300 nits HDR output."), display)
 
     def culling_play_line(self, steps: int, culling: dict[str, object]) -> str:
         """The packaged TEST00006's play line with every part on in the library (Wider culling
@@ -14480,7 +19305,8 @@ class NativePlayerUiTests(unittest.TestCase):
         settings = {"enhanced": dict(self.EVERY_PART_ON),
                     "title_play": {"TEST00006": {"mode": "authentic"}}}
         run = self.next_ui_run(
-            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_ANDROID,
+                      *self.DOWN_PAST_FONTS,
                       *(("KEY_RETURN", "WAIT_MS=200") * steps)),
             post_build_ready=True, wait_background=True, settings=settings,
             enhancement_packages={"TEST00006": "display-smoke-v1"},
@@ -14510,8 +19336,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "ready",
             # Open the title and step its Play mode to Enhanced, then Ace (with culling),
             # and let that build's check finish.
-            ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
-             "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=800",
+            ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_TO_ANDROID,
+             *self.DOWN_PAST_FONTS, "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=800",
              # Back to the library, Settings (F1), its Play mode row opens the library's
              # Settings > Enhanced. Down from Graphics preset is Play mode, then the active
              # tab; E moves along the strip to Wider culling's tab, Down reaches its row and
@@ -14527,7 +19353,7 @@ class NativePlayerUiTests(unittest.TestCase):
                       "the walk reaches Wider culling's row: " + str(run["stdout"]))
         play_lines = re.findall(r"next_ui_title_play_line disc=TEST00006 line=(.+?)\r?$",
                                 str(run["stdout"]), re.M)
-        self.assertTrue(play_lines and play_lines[-1].startswith("Ace for this game: ") and
+        self.assertTrue(play_lines and play_lines[-1].startswith(self.ACE_IS + "Ace for this game: ") and
                         "wider culling" in play_lines[-1], play_lines)
         # The first frame drawn with Wider culling off is the one the switch happened in.
         toggled = None
@@ -14549,7 +19375,7 @@ class NativePlayerUiTests(unittest.TestCase):
         """#4965: a package file the player cannot use is named on its game's page while the game
         still opens and is not blocked; the game beside it, with a good package, has no line."""
         run = self.next_ui_run(
-            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.TO_PLAY_MODE,
                       "KEY_RETURN", "WAIT_MS=200"),
             post_build_ready=True, wait_background=True,
             enhancement_packages={"TEST00006": "another-title"})
@@ -14563,9 +19389,9 @@ class NativePlayerUiTests(unittest.TestCase):
         """#4964: a game in Ace whose own package has no culling and no soft shadows keeps both
         rows on its Enhanced options page, each with the reason in place of its description."""
         run = self.next_ui_run(
-            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.TO_PLAY_MODE,
                       *(("KEY_RETURN", "WAIT_MS=200") * 2),   # Authentic -> Enhanced -> Ace
-                      "KEY_DOWN", "WAIT_MS=80", "KEY_LEFT", "WAIT_MS=80", "KEY_RETURN", "WAIT_MS=300"),
+                      *self.DOWN_TO_OPTIONS, "KEY_RETURN", "WAIT_MS=300"),
             post_build_ready=True, wait_background=True,
             settings={"title_play": {"TEST00006": {"mode": "authentic"}}},
             enhancement_packages={"TEST00006": "display-smoke-v1"})
@@ -14586,15 +19412,15 @@ class NativePlayerUiTests(unittest.TestCase):
         other_game = {"id": "fixture-cull", "target_title_id": "other-title",
                       "category": "guest_memory_code_hook"}
         ace = self.culling_play_line(2, other_game)   # Authentic -> Enhanced -> Ace
-        self.assertTrue(ace.startswith("Ace for this game: "), ace)
+        self.assertTrue(ace.startswith(self.ACE_IS + "Ace for this game: "), ace)
         self.assertTrue(ace.endswith(" Wider culling does nothing in this game. Its culling "
                                      "package is for another game."), ace)
         usable = self.culling_play_line(2, {**other_game,
                                             "target_title_id": "display-smoke-v1"})
-        self.assertTrue(usable.startswith("Ace for this game: "), usable)
+        self.assertTrue(usable.startswith(self.ACE_IS + "Ace for this game: "), usable)
         self.assertNotIn("Wider culling does nothing", usable)
         enhanced = self.culling_play_line(1, other_game)   # Authentic -> Enhanced
-        self.assertTrue(enhanced.startswith("Enhanced for this game: "), enhanced)
+        self.assertTrue(enhanced.startswith(self.ENHANCED_IS + "Enhanced for this game: "), enhanced)
         self.assertNotIn("Wider culling does nothing", enhanced)
 
     def test_focus_disc_import_recognizes_results_without_a_tier(self) -> None:
@@ -14699,6 +19525,8 @@ class NativePlayerUiTests(unittest.TestCase):
         cases = {
             "TEST00006": ("STOP_GAME", self.PACKAGE_RUNNING),
             "starting:TEST00006": ("STOP_GAME", self.PACKAGE_STARTING),
+            # #5952: stopped, but its program has not ended yet.
+            "stopping:TEST00006": ("disabled:ENDING…", self.PACKAGE_STOPPING),
         }
         for running, (label, state) in cases.items():
             with self.subTest(running=running):
@@ -14708,6 +19536,13 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(last["next_primary_label"], label)
                 self.assertEqual(last["next_package"], state)
                 self.assertNotIn("boundary", last["next_expect"])
+        # Its library badge too, and it is not said to be starting although no window came.
+        run = self.run_player(
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "CLOSE"),
+            post_build_ready=True, wait_background=True,
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "stopping:TEST00006"})
+        self.assertIn("status=Ending", re.findall(r"next_ui_library_status index=\d+ (status=[^\r\n]+)",
+                                                  str(run["stdout"])))
         # Another game running leaves this title's package card alone.
         other = self.title_frame_with_a_game_running("TEST00001")
         self.assertEqual(other["next_package"], self.PACKAGE_READY)
@@ -14761,6 +19596,22 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotEqual(before, frames[0]["next_focus"], "the arrow moved the focus")
         self.assertEqual(frames[-1]["next_route"], self.LIBRARY_VIEW[1])
         self.assertEqual(frames[-1]["next_focus"], before)
+
+    def test_a_card_over_the_leave_question_is_its_cancel(self) -> None:
+        """#5916: an error card that opens over the quit question answers it with Cancel: once
+        the card is closed, the library is back on the game it was on. The card's own button
+        goes to the library, and so does Esc (#5556). Failing before: the question was there
+        again."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=100",
+                        "ASK_ADD_BUILD=card-over", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
+            library_titles=4)
+        self.assertEqual(self.screens(run)[:2], [("library", "1"), self.LEAVE_VIEW])
+        self.assertEqual(self.screens(run)[-2:], [("error", "1"), ("library", "1")])
+        trail = self.focus_trail(run)
+        asked_from = trail[trail.index(self.LEAVE_CANCEL) - 1]
+        self.assertGreater(int(asked_from), 0x10000, "the second game's card")
+        self.assertEqual(trail[-1], asked_from)
 
     def test_android_offers_no_leave_full_screen(self) -> None:
         """#5343: Android's full-screen setting hides the system bars, so it has Cancel and Quit
@@ -14823,6 +19674,10 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("Nakagawa Test Program is still running. Quitting closes it, and anything "
                       "since the game's last save is lost.", drawn(run))
         run, _, _ = self.leave_run("PAD_EAST", "WAIT_MS=100")
+        self.assertNotIn("is still running", drawn(run))
+        # #5952: a game already stopped was answered for, although its program still ends.
+        run, _, _ = self.leave_run("PAD_EAST", "WAIT_MS=100",
+                                   env_extra={"NK_UI_TEST_GAME_RUNNING": "stopping:TEST00005"})
         self.assertNotIn("is still running", drawn(run))
 
     def test_back_in_the_find_box_closes_only_its_keyboard(self) -> None:
@@ -15055,17 +19910,33 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(steps[stopped[0] - 1][0], self.STOP_ROUTE)
         self.assertEqual(steps[stopped[0]][0], "2")
 
-    def game_exit_steps(self, exit_code: int,
-                        before_exit: tuple[str, ...] = ()) -> list[tuple[str, str, str, str, str]]:
+    def test_the_stop_question_closes_once_the_game_is_stopped(self) -> None:
+        """#5952: a stop from elsewhere (the start limit) leaves nothing to ask, although the
+        game's program still ends and counts as running."""
+        run = self.run_player(
+            "ready",
+            ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",
+             "GAME_STOPPING", "WAIT_MS=300", "CLOSE"),
+            post_build_ready=True, wait_background=True,
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        routes = [frame["next_route"] for frame in frames]
+        self.assertIn(self.STOP_ROUTE, routes)
+        self.assertEqual((routes[-1], frames[-1]["game_running"], frames[-1]["next_package"]),
+                         (self.TITLE_VIEW[1], "1", self.PACKAGE_STOPPING))
+
+    def game_exit_steps(self, exit_code: int, before_exit: tuple[str, ...] = (),
+                        leave: str = "KEY_ESCAPE") -> list[tuple[str, str, str, str, str]]:
         """Each change of (route, focus, running, view, error) while a game run from its
-        title page ends with `exit_code`, then Esc twice. `before_exit` runs on the page
+        title page ends with `exit_code`, then `leave` twice. `before_exit` runs on the page
         first."""
         run = self.run_player(
             "ready",
             ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=700",  # open the running game's title page
              *before_exit,
              f"GAME_EXIT={exit_code}", "WAIT_MS=300",  # the game ends on its own
-             "KEY_ESCAPE", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300", "CLOSE"),
+             leave, "WAIT_MS=300", leave, "WAIT_MS=300", "CLOSE"),
             post_build_ready=True, wait_background=True,
             env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"},
         )
@@ -15130,6 +20001,14 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[0]["error_title"], "Build_not_started")
         self.assertEqual(frames[0]["error_badge"], "Build_not_started")
         self.assertEqual(frames[0]["error_retry"], "Try_again")
+        # Try again with the reason still there keeps a card on the screen (#5912). Failing
+        # before: the library opened over it.
+        again = self.run_player("library", ("WAIT_MS=50", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=300"),
+                                error_code="PACKAGE_BUILD_REFUSED")
+        again_frames = again["frames"]
+        assert isinstance(again_frames, list)
+        self.assertIn(str(0x4202), self.focus_trail(again), "Right reaches Try again")
+        self.assertEqual(again_frames[-1]["view"], "error", again["stdout"])
         # Every code the player raises has its own badge (#2007)...
         named = self.run_player("library", ("WAIT_MS=50",), error_code="PYTHON_NOT_FOUND")
         named_frames = named["frames"]
@@ -15191,6 +20070,40 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(dialogs[0]["message"],
                          "A game is still running.\nQuitting closes it, and anything "
                          "since the game's last save is lost.")
+
+    def test_close_notice_fits_small_windows_and_ends_with_the_game(self) -> None:
+        """#4901: at 640x480 and 960x540 with 150 % text the "A game is still running" notice is
+        drawn whole (only lines drawn inside the window are reported), and it goes away when the
+        game ends by itself: the next close then quits without a question."""
+        for width, height in ((640, 480), (960, 540)):
+            with self.subTest(window=f"{width}x{height}"):
+                run = self.next_ui_run(
+                    "library",
+                    # GAME_EXIT needs a game that ran for a second (player_ui_test.c).
+                    ("WAIT_MS=1100", "CLOSE", "WAIT_LAID_OUT=60000", "GAME_EXIT=0",
+                     "WAIT_LAID_OUT=60000", "CLOSE"),
+                    width=width, height=height, settings={"text_size": 150},
+                    env_extra={"NK_UI_TEST_GAME_RUNNING": "1", "NK_UI_TEST_MESSAGEBOX_FAIL": "1"},
+                )
+                stdout = str(run["stdout"])
+                self.assertIn("game_exit code=0 result=PASS", stdout)
+                # A frame's notice lines are printed before its own record.
+                shown: list[tuple[str, str]] = []
+                lines: list[str] = []
+                for line in stdout.splitlines():
+                    if line.startswith("[PLAYER_UI_TEST] quit_notice text="):
+                        lines.append(line.split("text=", 1)[1].strip())
+                    elif line.startswith("[PLAYER_UI_TEST] frame="):
+                        state = (parse_frames(line)[0]["game_running"], " ".join(lines))
+                        if not shown or shown[-1] != state:
+                            shown.append(state)
+                        lines = []
+                self.assertEqual(shown, [
+                    ("1", ""),
+                    ("1", "A game is still running. Close again to quit and lose anything it "
+                          "hasn't saved."),
+                    ("0", "")], stdout)
+                self.assertEqual(len(self.quit_dialogs(stdout)), 1, "only the first close asked")
 
     def test_close_without_a_game_needs_no_confirmation(self) -> None:
         run = self.run_player("library", ("CLOSE",), env_extra={"NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
@@ -15259,6 +20172,23 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["game_running"], "1")
+
+    def test_quit_confirmation_keeps_the_windows_size(self) -> None:
+        """#5916: the quit box brings the launcher to the front as it is: only a minimized window
+        is restored, never a maximized or full-screen one, which would be small afterwards, also
+        after Cancel. With SR_WINDOW_HIDDEN no box opens, so the question is asked and no window
+        is brought to the front. A run that has it set keeps it: only the hidden half runs then."""
+        env_hides = os.environ.get("SR_WINDOW_HIDDEN", "") not in ("", "0")
+        for state, restored in (("minimized", "1"), ("maximized", "0"), ("full-screen", "0")):
+            for hidden in ((True,) if env_hides else (False, True)):
+                with self.subTest(window=state, hidden=hidden):
+                    run = self.run_player("library", ("CLOSE",), env_extra={
+                        "NK_UI_TEST_GAME_RUNNING": "TEST00005", "NK_UI_TEST_MESSAGEBOX_FAIL": "1",
+                        "NK_UI_TEST_WINDOW_STATE": state,
+                        **({"SR_WINDOW_HIDDEN": "1"} if hidden else {})})
+                    self.assertEqual(len(self.quit_dialogs(str(run["stdout"]))), 1, run["stdout"])
+                    self.assertEqual(re.findall(r"window_front restored=(\d)", str(run["stdout"])),
+                                     [] if hidden else [restored])
 
     def test_hidden_window_answers_the_quit_box_with_cancel(self) -> None:
         """SR_WINDOW_HIDDEN (every test and agent run): the quit confirmation opens no box,
@@ -15366,6 +20296,66 @@ class FirstRunRouteTests(unittest.TestCase):
                 messages[operation] = box[1]
         self.assertEqual(len(set(messages.values())), 3, messages)
 
+    def test_startup_failure_after_sdl_started_reaches_sdls_own_box(self) -> None:
+        """#4901: without SR_WINDOW_HIDDEN the box is SDL's. Here SDL has started and chosen its
+        dummy video driver, which has no message box, so SDL itself answers that it can't show
+        one, and the player reports that. Failing when the call to SDL is left out."""
+        for operation, failure in (
+            ("SDL_CreateWindow", {"NK_UI_TEST_WINDOW_FAIL": "1"}),
+            ("SDL_CreateRenderer", {"SDL_RENDER_DRIVER": "missing-render-driver"}),
+        ):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                scratch = Path(tmp)
+                result = self.run_route(
+                    scratch, [f"--user-data-root={scratch / 'data'}"],
+                    env_extra={"SDL_VIDEO_DRIVER": "dummy", "SR_WINDOW_HIDDEN": "0", **failure})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertRegex(result.stderr, rf"(?m)^{operation} failed: \S.*$")
+                self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+                self.assertRegex(
+                    result.stderr, r"(?m)^\[PLAYER\] The message box \"Nakagawa Recomp can't start\" "
+                                   r"could not be shown: No message system available\r?$")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "SDL opens its Linux box with zenity")
+    def test_startup_failure_opens_a_box_through_sdls_backend(self) -> None:
+        """#4901: SDL can't start on a Wayland display that isn't there, and its Wayland backend
+        still opens the box, with the zenity program. A stand-in zenity records what it was
+        asked to show, so nothing opens and no display is needed."""
+        if "wayland" not in self.sdl_video_drivers():
+            self.skipTest("this SDL3 has no Wayland backend, so it can open no box without a display")
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            shown = scratch / "shown.txt"
+            zenity = scratch / "bin" / "zenity"
+            zenity.parent.mkdir()
+            zenity.write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 4.0.1; exit 0; fi\n"
+                              f"printf '%s\\n' \"$@\" >> '{shown}'\n", encoding="utf-8")
+            zenity.chmod(0o755)
+            result = self.run_route(
+                scratch, [f"--user-data-root={scratch / 'data'}"],
+                env_extra={"SDL_VIDEO_DRIVER": "wayland", "SR_WINDOW_HIDDEN": "0",
+                           "WAYLAND_DISPLAY": str(scratch / "no-display"),
+                           "XDG_RUNTIME_DIR": str(scratch),
+                           "PATH": f"{zenity.parent}{os.pathsep}{os.environ['PATH']}"})
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("SDL_Init failed:", result.stderr)
+            self.assertNotIn("could not be shown", result.stderr)
+            self.assertTrue(shown.is_file(), f"SDL opened no box: {result.stderr}")
+            asked = shown.read_text(encoding="utf-8")
+            self.assertIn("Nakagawa Recomp can't start", asked)
+            self.assertIn("If it keeps happening, report it", asked)
+
+    @staticmethod
+    def sdl_video_drivers() -> list[str]:
+        """The video drivers in the SDL3 the player loads."""
+        import ctypes
+        listed = subprocess.run(["ldd", str(PLAYER_EXE)], capture_output=True, text=True, check=True)
+        found = re.search(r"libSDL3\.so\S* => (\S+)", listed.stdout)
+        assert found is not None, listed.stdout
+        sdl = ctypes.CDLL(found[1])
+        sdl.SDL_GetVideoDriver.restype = ctypes.c_char_p
+        return [sdl.SDL_GetVideoDriver(i).decode() for i in range(sdl.SDL_GetNumVideoDrivers())]
+
     def test_window_startup_failure_stays_quiet_for_captures_and_scripts(self) -> None:
         for option in ("--screenshot", "--ui-test-events=CLOSE"):
             with self.subTest(option=option), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
@@ -15411,6 +20401,29 @@ class FirstRunRouteTests(unittest.TestCase):
             self.assertNotIn("SDL_Init failed", result.stderr)
             self.assertNotIn("SDL_CreateRenderer failed", result.stderr)
             self.assertNotIn("DIALOG_HIDDEN", result.stderr)
+            self.assertEqual(library_disc_ids(scratch), [], "the refused disc was not added")
+
+    def test_headless_unsupported_disc_exits_without_the_launcher(self) -> None:
+        """#4901: a disc that is neither supported nor Experimental (here one with no PARAM.SFO)
+        ends a --launch-now --headless-launch run with exit code 3 and a line that says so.
+        Failing before: no line, and the run went on to open the launcher."""
+        from test_iso_parity import create_test_iso
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            iso = scratch / "no-metadata.iso"
+            create_test_iso(iso, disc_id="ULUS99998")
+            data = iso.read_bytes()
+            self.assertIn(b"PARAM.SFO", data)
+            iso.write_bytes(data.replace(b"PARAM.SFO", b"OTHER.SFO"))
+            result = self.run_route(
+                scratch, [f"--iso={iso}", "--launch-now", "--headless-launch"],
+                env_extra={"SDL_VIDEO_DRIVER": "dummy",
+                           "SDL_RENDER_DRIVER": "missing-render-driver",
+                           "SR_WINDOW_HIDDEN": "1"})
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertIn("[PLAYER] --launch-now could not start UNKNOWN: ", result.stderr)
+            self.assertNotIn("SDL_CreateRenderer failed", result.stderr)
             self.assertEqual(library_disc_ids(scratch), [], "the refused disc was not added")
 
     def test_a_missing_startup_iso_says_so(self) -> None:
@@ -15852,7 +20865,7 @@ class FirstRunRouteTests(unittest.TestCase):
             (enhancements / "test00006-60hz.json").write_text(json.dumps({
                 "id": "fixture-60hz", "target_title_id": "display-smoke-v1",
             }), encoding="utf-8")
-            synthetic_ready_package(runtime_root, eboot)
+            synthetic_ready_package(runtime_root, eboot, supports_output_relay=True)
             args = ["--empty", f"--user-data-root={user_root}", "--headless-launch"]
             checkpoint = "--headless-accept-presented-frames=1"
 
@@ -16180,6 +21193,29 @@ int main(int argc, char **argv) {
             self.assertIn("Nakagawa Recomp could not keep the game's log: ", dialog[0])
             self.assertIn(boxed_file.name, dialog[0])
             self.assertEqual((last.read_bytes(), prev.read_bytes()), before)
+
+    def test_command_line_launch_says_it_has_no_achievements(self) -> None:
+        """#5660: a Steam shortcut's --launch-title start loads no achievement set, so with
+        RetroAchievements on the player's log says so and what to do; with it off it says nothing,
+        and neither on a system where Play has no achievements (only Windows can keep the sign-in).
+        Failing before: neither the game nor the log said so."""
+        with tempfile.TemporaryDirectory(prefix=".cli-achievements-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            user_root, layout = self.command_line_fixture(scratch)
+            (user_root / "config").mkdir()
+            for enabled in (True, False):
+                with self.subTest(enabled=enabled):
+                    (user_root / "config" / "settings.json").write_text(json.dumps(
+                        {"schema_version": 2, "achievements_enabled": enabled}), encoding="utf-8")
+                    args, env = self.command_line_args(scratch, user_root, layout, "RUN", 0, 0,
+                                                       ["--launch-title=TEST00006"], False)
+                    run = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True,
+                                         timeout=120, check=False)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertEqual(run.stderr.count(
+                        "[PLAYER] RetroAchievements is off for this game: a game started from Steam "
+                        "or the command line has no achievements yet. To earn them, start it with "
+                        "Play in Nakagawa."), int(enabled and sys.platform == "win32"), run.stderr)
 
     def test_command_line_headless_timeout_names_where_its_output_went(self) -> None:
         """#4201: a --headless-launch run without a frame checkpoint that has not ended inside
@@ -16626,6 +21662,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     })
     # Strings passed to these calls are consumed as keys/paths or diagnostic records.
     NON_COPY_CALLS = frozenset({
+        "_Static_assert",  # Compiler diagnostics, never a label or a message on screen.
         "getenv", "memcmp", "nk_fopen_utf8", "nk_platform_env_utf8",
         "nk_ui_clay_report_own", "nk_ui_fail", "player_dev_log_add",
         "strcmp", "strncmp", "strstr",
@@ -16849,7 +21886,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                     and not (token == '"C"' and re.search(r"\bextern\s*$", before))
                     and call not in cls.NON_COPY_CALLS
                     and call != "fprintf(stream)"
-                    and not (call == "player_app_set_error"
+                    and not (call in ("player_app_set_error", "player_app_set_saves_error")
                              and re.fullmatch(r'"(?:SAVES_\w+|REMOVE_PLAN)_FAILED"', token))
                     and not (not in_sink and line in test_lines)
                     and not cls.keep_data_literal(path, token, before, after, in_compatibility_lookup,
@@ -16857,6 +21894,11 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                     problems.append(f"{path}:{line}: use NK_UI_STR for {token}")
             previous = token
         return problems
+
+    def test_compiler_diagnostics_are_exempt_only_inside_the_assertion(self) -> None:
+        path = "src/player/ui/player_ui_nk.c"
+        source = '_Static_assert(1, "check the buffer");\nreturn "Save the game";'
+        self.assertEqual(self.problems(path, source), [f'{path}:2: use NK_UI_STR for "Save the game"'])
 
     def test_launcher_strings_come_from_the_catalog(self) -> None:
         problems = []

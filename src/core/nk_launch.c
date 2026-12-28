@@ -22,6 +22,7 @@
 #include "../rt/prx_loader.h"
 #include "generated/nk_title_catalog.h"
 #include "../rt/recomp.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -139,6 +140,24 @@ bool nk_launch_runtime_reads_wide_shape(const char *executable_path) {
     return launch_runtime_names(executable_path, "wide" "shape");
 }
 
+/* The runtime's own start line for the part (src/rt/ace.c): the key's name alone is too common a word. */
+bool nk_launch_runtime_reads_smooth_lines(const char *executable_path) {
+    return launch_runtime_names(executable_path, "ACE_MODE: lines " "smooth");
+}
+
+/* <user_data_root>/cheats/cheat.db, the cheat database Settings downloads or imports
+   (src/player/cheat_db.h). */
+static bool launch_cheat_database_path(const char *user_data_root, char *out_path, size_t out_size) {
+    char sep = nk_platform_path_separator();
+    int written = snprintf(out_path, out_size, "%s%ccheats%ccheat.db", user_data_root, sep, sep);
+    return written > 0 && (size_t)written < out_size;
+}
+
+/* The profile member's name, in the runtime's profile reader (nk_input_profile.c). */
+bool nk_launch_runtime_reads_second_stick(const char *executable_path) {
+    return launch_runtime_names(executable_path, "second_" "stick");
+}
+
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else
    <user_data_root>/cheats/<DISC>.ini with the disc ID as the package folders spell it
    (ULUS12345), or, when that file does not exist, <user_data_root>/cheats/cheat.db if that
@@ -166,12 +185,9 @@ static bool launch_cheats_file_for(const char *named, const char *user_data_root
            section of it. The title's own file always wins. */
         if (written >= 0 && (size_t)written < out_size && !nk_platform_file_exists(out_path)) {
             char database[NK_MAX_PATH];
-            int db_written = snprintf(database, sizeof(database), "%s%ccheats%ccheat.db",
-                                      user_data_root, sep, sep);
-            if (db_written > 0 && (size_t)db_written < sizeof(database) &&
-                (size_t)db_written < out_size && nk_platform_file_exists(database)) {
-                memcpy(out_path, database, (size_t)db_written + 1u);
-                written = db_written;
+            if (launch_cheat_database_path(user_data_root, database, sizeof(database)) &&
+                strlen(database) < out_size && nk_platform_file_exists(database)) {
+                written = snprintf(out_path, out_size, "%s", database);
             }
         }
     }
@@ -192,8 +208,9 @@ bool nk_launch_title_cheats_file(const char *user_data_root, const char *disc_id
     return launch_cheats_file_for(NULL, user_data_root, disc_id, out_path, out_size);
 }
 
-bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, char *out_path,
-                                  size_t out_size) {
+/* <user_data_root>/cheats/<DISC><suffix>, for the files of saved cheat choices. */
+static bool launch_choices_file(const char *user_data_root, const char *disc_id, const char *suffix,
+                                char *out_path, size_t out_size) {
     char disc[NK_MAX_DISC_ID_LEN + 8];
     char sep = nk_platform_path_separator();
     int written;
@@ -203,12 +220,36 @@ bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_i
         !nk_title_manifest_package_dir_name(disc_id, NULL, disc, sizeof(disc))) {
         return false;
     }
-    written = snprintf(out_path, out_size, "%s%ccheats%c%s.choices", user_data_root, sep, sep, disc);
+    written = snprintf(out_path, out_size, "%s%ccheats%c%s%s", user_data_root, sep, sep, disc, suffix);
     if (written < 0 || (size_t)written >= out_size) {
         out_path[0] = '\0';
         return false;
     }
     return true;
+}
+
+bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, const char *cheats_file,
+                                  char *out_path, size_t out_size) {
+    char database[NK_MAX_PATH];
+    const bool from_database = cheats_file && user_data_root &&
+                               launch_cheat_database_path(user_data_root, database, sizeof(database)) &&
+                               strcmp(database, cheats_file) == 0;
+    return launch_choices_file(user_data_root, disc_id, from_database ? ".db.choices" : ".own.choices",
+                               out_path, out_size);
+}
+
+bool nk_launch_saved_cheat_choices(const char *user_data_root, const char *disc_id, const char *cheats_file,
+                                   char *out_path, size_t out_size) {
+    if (nk_launch_cheat_choices_path(user_data_root, disc_id, cheats_file, out_path, out_size) &&
+        nk_platform_file_exists(out_path)) {
+        return true;
+    }
+    if (launch_choices_file(user_data_root, disc_id, ".choices", out_path, out_size) &&
+        nk_platform_file_exists(out_path)) {
+        return true;
+    }
+    if (out_path && out_size > 0u) out_path[0] = '\0';
+    return false;
 }
 
 /* The title's code-capture folder (#1933), <user_data_root>/cache/bringup/<DISC>/captures, the
@@ -364,16 +405,8 @@ static bool launch_resolve_loose_content_roots(
     return true;
 }
 
-/* Confirm a directory exists and can actually be written to.
- *
- * nk_platform_dir_exists answers a different question: a directory under
- * Program Files or /usr/lib exists and is still unwritable for the user the
- * runtime runs as. Save data that silently fails to persist is worse than a
- * launch that reports it has nowhere to write, so this probes for real. */
-static bool ensure_writable_dir(const char *path) {
-    if (!path || !*path) return false;
-    if (!nk_platform_dir_exists(path) && !nk_platform_mkdir_p(path)) return false;
-
+/* Whether a file can be made in the folder `path`: one is made and removed again. */
+static bool dir_takes_a_file(const char *path) {
     char probe[NK_MAX_PATH * 2];
     int w = snprintf(probe, sizeof(probe), "%s%c.nk_write_probe", path, nk_platform_path_separator());
     if (w <= 0 || (size_t)w >= sizeof(probe)) return false;
@@ -387,6 +420,18 @@ static bool ensure_writable_dir(const char *path) {
     fclose(f);
     nk_remove_utf8(probe);
     return true;
+}
+
+/* Confirm a directory exists and can actually be written to.
+ *
+ * nk_platform_dir_exists answers a different question: a directory under
+ * Program Files or /usr/lib exists and is still unwritable for the user the
+ * runtime runs as. Save data that silently fails to persist is worse than a
+ * launch that reports it has nowhere to write, so this probes for real. */
+static bool ensure_writable_dir(const char *path) {
+    if (!path || !*path) return false;
+    if (!nk_platform_dir_exists(path) && !nk_platform_mkdir_p(path)) return false;
+    return dir_takes_a_file(path);
 }
 
 /* One rule for every Memory Stick candidate: the directory is created or found
@@ -1552,6 +1597,14 @@ static int s_test_title_holds_lock = -1;
 void nk_launch_test_set_title_holds_lock(int holds) {
     s_test_title_holds_lock = holds;
 }
+
+static void (*s_test_before_second_look)(void *ctx) = NULL;
+static void *s_test_before_second_look_ctx = NULL;
+
+void nk_launch_test_set_before_second_look(void (*fn)(void *ctx), void *ctx) {
+    s_test_before_second_look = fn;
+    s_test_before_second_look_ctx = ctx;
+}
 #endif
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
@@ -1565,6 +1618,23 @@ void nk_launch_test_set_spawn_guard(NkLaunchSpawnGuardFn fn, void *ctx) {
 
 bool nk_launch_test_spawn_allowed(const char *executable_path) {
     return !s_test_spawn_guard || s_test_spawn_guard(executable_path, s_test_spawn_guard_ctx);
+}
+
+static int s_test_spawn_error = 0;
+static NkSpawnBlock s_test_spawn_block = NK_SPAWN_BLOCK_NONE;
+
+void nk_launch_test_set_spawn_failure(int os_error, NkSpawnBlock block) {
+    s_test_spawn_error = os_error;
+    s_test_spawn_block = block;
+}
+
+int nk_launch_test_spawn_error(int access_denied) {
+    return s_test_spawn_error ? s_test_spawn_error : access_denied;
+}
+
+NkSpawnBlock nk_launch_test_spawn_block(int os_error) {
+    return os_error != 0 && os_error == s_test_spawn_error ? s_test_spawn_block
+                                                           : NK_SPAWN_BLOCK_NONE;
 }
 #endif
 
@@ -1666,9 +1736,13 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.resolution_scale = 1;
     session->config.present_scaling = NK_PRESENT_SCALING_SHARP;
     session->config.present_upscale = NK_PRESENT_UPSCALE_OFF;
+    session->config.low_latency = false;
+    session->config.hdr_nits = 0;
+    session->config.fast_forward_speed = 3;
     session->config.fps_cap = -1;
     session->config.fullscreen = false;
     session->config.vsync = true;
+    session->config.pause_in_background = false;
     session->config.benchmark_mode = false;
     session->config.gui_mode = false;
     session->config.master_volume = 100;
@@ -2103,8 +2177,8 @@ static bool launch_stick_slot_portable(const char *slot) {
     return true;
 }
 
-/* The old per-game folders the library and the catalog name, and the homebrew programs whose
-   seed record owns a PSP/GAME folder in them. The stock planner adds every stock-form folder
+/* The old per-game folders the library and the catalog name, and the homebrew programs that
+   own a PSP/GAME folder in them. The stock planner adds every stock-form folder
    on disk besides. */
 typedef struct {
     NkMemstickPlanInput inputs[NK_MEMSTICK_LAYOUT_MAX_SOURCES - 1u];
@@ -2141,8 +2215,10 @@ static void launch_stick_add_game(LaunchStickInventory *inventory, const NkMemst
             inventory->overflow = true;
             return;
         }
-        if (!launch_join_path(paths->saves, slot, old, sizeof(old)) ||
-            nk_pbp_homebrew_stick_owner(iso, folder, old) != NK_PBP_HB_STICK_SEEDED) continue;
+        if (!launch_join_path(paths->saves, slot, old, sizeof(old))) continue;
+        /* SAME_PROGRAM: also a program that changed its own EBOOT.PBP there. */
+        NkPbpHomebrewStickOwner owned = nk_pbp_homebrew_stick_owner(iso, folder, old);
+        if (owned != NK_PBP_HB_STICK_SEEDED && owned != NK_PBP_HB_STICK_SAME_PROGRAM) continue;
         size_t k = inventory->owner_count++;
         snprintf(inventory->owner_names[k], sizeof(inventory->owner_names[k]), "%s", folder);
         inventory->owners[k] = (NkMemstickHomebrewOwner){slot, inventory->owner_names[k]};
@@ -2326,6 +2402,35 @@ static const char *launch_stick_copy_code(NkMemstickCollisionResult result) {
     }
 }
 
+/* Look at the old folders again after the copy's first check refused them. UNREADABLE: one can't be
+   read. That says nothing about its saves, and a new plan would be refused for it too, so what is
+   already copied stays. COPIED: they are as planned after all, and one was only held for a moment.
+   CHANGING: the copy has to start again. */
+static NkMemstickCollisionResult launch_stick_look_again(const NkMemstickPaths *paths) {
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_test_before_second_look) s_test_before_second_look(s_test_before_second_look_ctx);
+#endif
+    NkMemstickSavePlan frozen, now;
+    if (nk_memstick_savedata_move_rescan(paths->saves, &frozen, &now) !=
+        NK_MEMSTICK_COLLISION_COPIED) return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+    NkMemstickCollisionResult result = frozen.source_count == now.source_count
+        ? NK_MEMSTICK_COLLISION_COPIED : NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+    for (size_t i = 0; i < now.source_count; ++i) {
+        const NkMemstickPlanSource *source = &now.sources[i];
+        if (source->status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE) {
+            result = NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
+            break;
+        }
+        const NkMemstickPlanSource *planned = launch_stick_source(&frozen, source->slot);
+        if (!planned || planned->status != source->status ||
+            !launch_stick_slot_units_same(&frozen, &now, source->slot))
+            result = NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+    }
+    nk_memstick_save_plan_free(&now);
+    nk_memstick_save_plan_free(&frozen);
+    return result;
+}
+
 /* A refusal of the frozen plan's copy because old folders changed or cannot be read: it names
    them, for the card that offers to start without them. */
 static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session,
@@ -2364,8 +2469,12 @@ static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
         if (result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING ||
             result == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE) {
             if (first && restart) {
-                *restart = true;
-                return NK_MEMSTICK_SHARED_REFUSED;
+                result = launch_stick_look_again(paths);
+                if (result == NK_MEMSTICK_COLLISION_COPIED) continue;
+                if (result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING) {
+                    *restart = true;
+                    return NK_MEMSTICK_SHARED_REFUSED;
+                }
             }
             return launch_stick_copy_refused(session, paths, launch_stick_copy_code(result));
         }
@@ -2425,8 +2534,8 @@ static void launch_stick_report_kept(NkLaunchSession *session, const NkMemstickP
     size_t used = 0u;
     for (size_t i = 0; i < count; ++i) {
         size_t room = sizeof(session->stick_kept) - used;
-        int n = snprintf(session->stick_kept + used, room, "%s%s\t%s\t%s", used ? "\n" : "",
-                         kept[i].path, kept[i].stick_slot, kept[i].kept_slot);
+        int n = snprintf(session->stick_kept + used, room, "%s%s\t%s\t%s\t%s", used ? "\n" : "",
+                         kept[i].path, kept[i].stick_slot, kept[i].kept_slot, kept[i].store_slot);
         if (n < 0 || (size_t)n >= room) {
             session->stick_kept[used] = '\0';
             break;
@@ -2482,6 +2591,17 @@ static void launch_stick_keep_codes(char *text) {
     }
     if (!keep) snprintf(text, 32u, "SAVES_NOT_MOVED");
     else text[keep] = '\0';
+}
+
+/* The write test of every other save folder (ensure_writable_dir) for the READY stick, whose
+   folders are never made here: the stick itself and, once a game has saved, its PSP/SAVEDATA.
+   The caller holds the stick lock, so no game sees the test's file. */
+static bool launch_stick_writable(const NkMemstickPaths *paths) {
+    char savedata[NK_MAX_PATH + 16];
+    const char sep = nk_platform_path_separator();
+    snprintf(savedata, sizeof(savedata), "%s%cPSP%cSAVEDATA", paths->stick, sep, sep);
+    return dir_takes_a_file(paths->stick) &&
+           (!nk_platform_dir_exists(savedata) || dir_takes_a_file(savedata));
 }
 
 /* Take the stick lock with no wait, then make the shared stick READY: open or resume the first
@@ -2545,6 +2665,12 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
         launch_stick_keep_codes(session->last_error);
         return false;
     }
+    /* A stick that takes no file (restored from a backup as somebody else's, for example) is
+       refused here: the game would run and lose its saves. */
+    if (!launch_stick_writable(paths)) {
+        snprintf(session->last_error, sizeof(session->last_error), "SAVES_STICK_NOT_WRITABLE");
+        return false;
+    }
     if (first_move) launch_stick_report_kept(session, paths);
     session->last_error[0] = '\0';
     launch_stick_write_owner(paths->owner,
@@ -2561,6 +2687,675 @@ static void launch_stick_give_back(NkLaunchSession *session) {
         !nk_platform_path_missing(paths.owner))
         (void)nk_remove_utf8(paths.owner);
     nk_platform_file_lock_drop(&session->shared_stick_lock);
+}
+
+/* No enhanced build, and the Ace line off (docs/ENHANCEMENT_CONTRACT.md section 10.2). */
+static bool launch_is_authentic(const NkLaunchSession *session) {
+    return !session->enhancement_package_id[0] &&
+           (!session->config.ace_spec[0] || strcmp(session->config.ace_spec, "off") == 0);
+}
+
+/* ---- A game's output, bounded (#3750) ----------------------------------------------------
+ *
+ * The relay thread reads the game's output pipe, hands each line that holds "BOOT_EVENT" to
+ * the reader's queue, and writes every byte to the run file. Up to NK_LAUNCH_RUN_LOG_MAX_BYTES
+ * the file is the output as written. A write that would pass that size cuts the file first:
+ * the head (the run's first part) stays where it is, the marker line and the BOOT_EVENT lines
+ * of the part left out follow it, and the most recent part is moved up behind them, all in
+ * place, before the file is cut to its new length. Each cut leaves at least
+ * NK_LAUNCH_RUN_LOG_MAX_BYTES - NK_LAUNCH_RUN_LOG_HEAD_BYTES - NK_LAUNCH_RUN_LOG_TAIL_BYTES -
+ * the marker's room free, so a long run is cut once in every few MiB it writes and never
+ * rewrites more than the kept tail. */
+
+#define LAUNCH_RELAY_CHUNK_BYTES NK_LAUNCH_OUTPUT_READ_BYTES
+/* How far past the cut the first line start is looked for. */
+#define LAUNCH_RELAY_LINE_SEARCH_BYTES NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES
+/* The pipe is polled this often, so a stop request is seen. */
+#define LAUNCH_RELAY_POLL_MS 50u
+/* The marker line, the BOOT_EVENT lines after it and their newlines. */
+#define LAUNCH_RELAY_MARKER_MAX 512u
+#define LAUNCH_RELAY_GAP_MAX \
+    (LAUNCH_RELAY_MARKER_MAX + NK_LAUNCH_RUN_LOG_GAP_EVENTS * (NK_LAUNCH_OUTPUT_LINE_MAX + 1u))
+
+/* What the bound needs: a cut leaves the head, the gap, a tail that may run to the next line
+   start, and the next write, all within the limit, with room to spare. */
+typedef char launch_relay_bound_fits[
+    (NK_LAUNCH_RUN_LOG_HEAD_BYTES + LAUNCH_RELAY_GAP_MAX + NK_LAUNCH_RUN_LOG_TAIL_BYTES +
+     LAUNCH_RELAY_LINE_SEARCH_BYTES + LAUNCH_RELAY_CHUNK_BYTES <
+     NK_LAUNCH_RUN_LOG_MAX_BYTES) ? 1 : -1];
+
+static const char k_launch_event_prefix[] = "BOOT_EVENT ";
+
+typedef struct {
+    size_t length;
+    char text[NK_LAUNCH_OUTPUT_LINE_MAX + 1u];
+} LaunchEventLine;
+
+typedef struct {
+    LaunchEventLine lines[NK_LAUNCH_RUN_LOG_GAP_EVENTS];
+    unsigned first;
+    unsigned count;
+} LaunchEventRing;
+
+typedef struct NkOutputRelay NkOutputRelay;
+
+struct NkOutputRelay {
+    NkOutputPipe *pipe;
+    NkThread *thread;
+    NkMutex *mutex;
+    FILE *file;
+
+    /* The file. Before the first cut it is stream bytes [0, stream); after one, stream bytes
+       [0, head_end), the gap (marker and kept event lines), then stream bytes
+       [tail_stream, stream) from file offset tail_file. */
+    uint64_t stream;
+    uint64_t file_size;
+    bool cut;
+    uint64_t head_line_end;   /* stream offset just after the last newline below the head size */
+    uint64_t head_end;
+    uint64_t tail_stream;
+    uint64_t tail_file;
+    bool tail_at_line_start;
+    uint64_t events_dropped;   /* the BOOT_EVENT lines in left-out bytes, every cut together */
+    uint64_t events_left_out;  /* of those, the ones not kept after the marker */
+    LaunchEventRing gap;       /* the last of them, which follow the marker */
+    LaunchEventLine left_out_line;  /* launch_relay_drop_events' line */
+    int write_error;
+    int read_error;
+    bool reached_end;
+
+    /* The line being read, '\r' left out as the player's reader leaves it out. */
+    char line[NK_LAUNCH_OUTPUT_LINE_MAX + 1u];
+    size_t line_length;
+    bool line_too_long;
+
+    /* The reader's queue, under mutex: records of a two-byte length and the line. */
+    unsigned char queue[NK_LAUNCH_OUTPUT_QUEUE_BYTES];
+    size_t queue_start;
+    size_t queue_used;
+    bool reader_attached;
+    bool stop;
+    bool done;
+    bool discard;
+    uint64_t dropped_lines;
+
+    unsigned char read_buffer[LAUNCH_RELAY_CHUNK_BYTES];
+    unsigned char copy_buffer[LAUNCH_RELAY_CHUNK_BYTES];
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    NkMutex *test_feed;
+    char test_path[NK_MAX_PATH];
+    NkOutputRelay *test_next;
+#endif
+};
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static NkOutputRelay *s_test_live_relays;
+#endif
+
+static void launch_ring_push(LaunchEventRing *ring, const char *text, size_t length) {
+    unsigned slot;
+    if (ring->count < NK_LAUNCH_RUN_LOG_GAP_EVENTS) {
+        slot = (ring->first + ring->count) % NK_LAUNCH_RUN_LOG_GAP_EVENTS;
+        ring->count++;
+    } else {
+        slot = ring->first;
+        ring->first = (ring->first + 1u) % NK_LAUNCH_RUN_LOG_GAP_EVENTS;
+    }
+    LaunchEventLine *line = &ring->lines[slot];
+    line->length = length;
+    memcpy(line->text, text, length);
+    line->text[length] = '\0';
+}
+
+static const LaunchEventLine *launch_ring_at(const LaunchEventRing *ring, unsigned index) {
+    return &ring->lines[(ring->first + index) % NK_LAUNCH_RUN_LOG_GAP_EVENTS];
+}
+
+static void launch_relay_write_failed(NkOutputRelay *relay) {
+    if (relay->write_error == 0) relay->write_error = errno != 0 ? errno : EIO;
+}
+
+static bool launch_relay_write_at(NkOutputRelay *relay, uint64_t at, const void *data,
+                                  size_t length) {
+    if (relay->write_error != 0) return false;
+    if (length == 0u) return true;
+    errno = 0;
+    if (nk_fseek64(relay->file, (int64_t)at, SEEK_SET) != 0 ||
+        fwrite(data, 1u, length, relay->file) != length) {
+        launch_relay_write_failed(relay);
+        return false;
+    }
+    return true;
+}
+
+static bool launch_relay_read_at(NkOutputRelay *relay, uint64_t at, void *data, size_t length) {
+    errno = 0;
+    if (nk_fseek64(relay->file, (int64_t)at, SEEK_SET) != 0 ||
+        fread(data, 1u, length, relay->file) != length) {
+        launch_relay_write_failed(relay);
+        return false;
+    }
+    return true;
+}
+
+/* The file offset of a stream offset in the kept tail (or anywhere before the first cut). */
+static uint64_t launch_relay_file_offset(const NkOutputRelay *relay, uint64_t stream_offset) {
+    return relay->cut ? relay->tail_file + (stream_offset - relay->tail_stream) : stream_offset;
+}
+
+/* The BOOT_EVENT lines in file bytes [from, to), which a cut leaves out: each is counted, and the
+   last ones stay in the gap. `at_line_start` says whether `from` starts a line. A line `to` cuts
+   through (no line start in the tail's search) is counted and not kept, as one too long is. */
+static bool launch_relay_drop_events(NkOutputRelay *relay, uint64_t from, uint64_t to,
+                                     bool at_line_start) {
+    LaunchEventLine *line = &relay->left_out_line;
+    const size_t prefix = sizeof(k_launch_event_prefix) - 1u;
+    bool skip = !at_line_start, too_long = false;
+    line->length = 0u;
+    while (from < to) {
+        size_t piece = to - from > sizeof(relay->copy_buffer)
+            ? sizeof(relay->copy_buffer) : (size_t)(to - from);
+        if (!launch_relay_read_at(relay, from, relay->copy_buffer, piece)) return false;
+        for (size_t i = 0u; i < piece; i++) {
+            unsigned char ch = relay->copy_buffer[i];
+            if (ch != '\n') {
+                if (ch != 0u && line->length < NK_LAUNCH_OUTPUT_LINE_MAX)
+                    line->text[line->length++] = (char)ch;
+                else
+                    too_long = true;
+                continue;
+            }
+            if (line->length > 0u && line->text[line->length - 1u] == '\r') line->length--;
+            if (!skip && line->length >= prefix &&
+                memcmp(line->text, k_launch_event_prefix, prefix) == 0) {
+                relay->events_dropped++;
+                if (!too_long) launch_ring_push(&relay->gap, line->text, line->length);
+            }
+            line->length = 0u;
+            skip = too_long = false;
+        }
+        from += piece;
+    }
+    if (!skip && line->length >= prefix && memcmp(line->text, k_launch_event_prefix, prefix) == 0)
+        relay->events_dropped++;
+    return true;
+}
+
+/* Cut the file so that the next write fits (see the section comment). What that write brings is
+   not in the file yet, so no number of the cut counts it. */
+static bool launch_relay_cut(NkOutputRelay *relay) {
+    if (!relay->cut) {
+        relay->head_end = relay->head_line_end > 0u
+            ? relay->head_line_end
+            : (relay->stream < NK_LAUNCH_RUN_LOG_HEAD_BYTES ? relay->stream
+                                                             : NK_LAUNCH_RUN_LOG_HEAD_BYTES);
+    }
+    /* The new tail: the last NK_LAUNCH_RUN_LOG_TAIL_BYTES, from the first line start in their
+       first LAUNCH_RELAY_LINE_SEARCH_BYTES (nk_launch.h says what that keeps). */
+    uint64_t lower = relay->cut ? relay->tail_stream : relay->head_end;
+    uint64_t tail_stream = relay->stream > NK_LAUNCH_RUN_LOG_TAIL_BYTES
+        ? relay->stream - NK_LAUNCH_RUN_LOG_TAIL_BYTES : 0u;
+    if (tail_stream < lower) tail_stream = lower;
+    bool tail_at_line_start = false;
+    {
+        uint64_t from = launch_relay_file_offset(relay, tail_stream);
+        uint64_t end = launch_relay_file_offset(relay, relay->stream);
+        size_t piece = end - from > LAUNCH_RELAY_LINE_SEARCH_BYTES
+            ? LAUNCH_RELAY_LINE_SEARCH_BYTES : (size_t)(end - from);
+        /* The byte before the candidate says whether it already starts a line. */
+        if (from > 0u && tail_stream > lower) {
+            unsigned char before;
+            if (!launch_relay_read_at(relay, from - 1u, &before, 1u)) return false;
+            if (before == '\n') tail_at_line_start = true;
+        }
+        if (!tail_at_line_start && piece > 0u) {
+            if (!launch_relay_read_at(relay, from, relay->copy_buffer, piece)) return false;
+            const unsigned char *newline =
+                (const unsigned char *)memchr(relay->copy_buffer, '\n', piece);
+            if (newline) {
+                tail_stream += (uint64_t)(newline - relay->copy_buffer) + 1u;
+                tail_at_line_start = true;
+            }
+        }
+    }
+    uint64_t tail_from = launch_relay_file_offset(relay, tail_stream);
+    uint64_t file_end = launch_relay_file_offset(relay, relay->stream);
+    bool head_ends_line = relay->head_end == 0u || relay->head_end == relay->head_line_end;
+
+    /* The gap: the lines kept before, then the ones this cut leaves out, read from the file, so
+       that the events in the tail, however many, take no place from them. */
+    if (tail_stream > lower &&
+        !launch_relay_drop_events(relay, launch_relay_file_offset(relay, lower), tail_from,
+                                  relay->cut ? relay->tail_at_line_start : head_ends_line))
+        return false;
+    relay->events_left_out = relay->events_dropped - relay->gap.count;
+
+    uint64_t left_out = tail_stream - relay->head_end;
+    char marker[LAUNCH_RELAY_MARKER_MAX];
+    int written = snprintf(
+        marker, sizeof(marker),
+        "%s[nakagawa] OUTPUT_CUT: %llu bytes of this run's output were left out here to keep "
+        "this file within %u MiB: above are its first %llu bytes, below its latest ones (it "
+        "had written %llu bytes when this line was written). The %u BOOT_EVENT lines of the "
+        "left-out part that follow were kept; %llu more were left out.\n",
+        head_ends_line ? "" : "\n", (unsigned long long)left_out,
+        (unsigned)(NK_LAUNCH_RUN_LOG_MAX_BYTES / (1024u * 1024u)),
+        (unsigned long long)relay->head_end, (unsigned long long)relay->stream,
+        relay->gap.count, (unsigned long long)relay->events_left_out);
+    if (written <= 0 || (size_t)written >= sizeof(marker)) {
+        errno = EOVERFLOW;
+        launch_relay_write_failed(relay);
+        return false;
+    }
+
+    /* Write the gap over the bytes being left out, then move the tail up behind it. Every
+       destination lies before its source, which the copy has already read. */
+    uint64_t at = relay->head_end;
+    if (!launch_relay_write_at(relay, at, marker, (size_t)written)) return false;
+    at += (uint64_t)written;
+    for (unsigned i = 0u; i < relay->gap.count; i++) {
+        const LaunchEventLine *line = launch_ring_at(&relay->gap, i);
+        if (!launch_relay_write_at(relay, at, line->text, line->length) ||
+            !launch_relay_write_at(relay, at + line->length, "\n", 1u)) return false;
+        at += line->length + 1u;
+    }
+    uint64_t new_tail_file = at;
+    if (new_tail_file > tail_from) {
+        errno = EOVERFLOW;
+        launch_relay_write_failed(relay);
+        return false;
+    }
+    for (uint64_t from = tail_from; from < file_end;) {
+        size_t piece = file_end - from > sizeof(relay->copy_buffer)
+            ? sizeof(relay->copy_buffer) : (size_t)(file_end - from);
+        if (!launch_relay_read_at(relay, from, relay->copy_buffer, piece) ||
+            !launch_relay_write_at(relay, at, relay->copy_buffer, piece)) return false;
+        from += piece;
+        at += piece;
+    }
+    errno = 0;
+    if (!nk_platform_file_truncate(relay->file, at)) {
+        launch_relay_write_failed(relay);
+        return false;
+    }
+    relay->cut = true;
+    if (tail_stream > lower) relay->tail_at_line_start = tail_at_line_start;
+    relay->tail_stream = tail_stream;
+    relay->tail_file = new_tail_file;
+    relay->file_size = at;
+    return true;
+}
+
+static void launch_relay_write(NkOutputRelay *relay, const unsigned char *data, size_t length) {
+    /* The head's last line end, while the head is still being written. */
+    if (relay->stream < NK_LAUNCH_RUN_LOG_HEAD_BYTES) {
+        size_t below = NK_LAUNCH_RUN_LOG_HEAD_BYTES - relay->stream < length
+            ? (size_t)(NK_LAUNCH_RUN_LOG_HEAD_BYTES - relay->stream) : length;
+        for (size_t i = below; i > 0u; i--) {
+            if (data[i - 1u] == '\n') {
+                relay->head_line_end = relay->stream + i;
+                break;
+            }
+        }
+    }
+    if (relay->write_error == 0 && relay->file_size + length > NK_LAUNCH_RUN_LOG_MAX_BYTES)
+        (void)launch_relay_cut(relay);
+    if (launch_relay_write_at(relay, relay->file_size, data, length))
+        relay->file_size += length;
+    relay->stream += length;
+}
+
+/* Queue a line for the reader; the caller holds the mutex. */
+static void launch_relay_queue_line(NkOutputRelay *relay, const char *line, size_t length) {
+    size_t need = length + 2u;
+    for (;;) {
+        if (relay->discard || relay->stop) return;
+        if (NK_LAUNCH_OUTPUT_QUEUE_BYTES - relay->queue_used >= need) break;
+        if (!relay->reader_attached) {
+            /* No reader yet: the oldest line makes room, and is counted. */
+            unsigned char high = relay->queue[relay->queue_start];
+            unsigned char low = relay->queue[(relay->queue_start + 1u) % NK_LAUNCH_OUTPUT_QUEUE_BYTES];
+            size_t oldest = ((size_t)high << 8) | low;
+            relay->queue_start = (relay->queue_start + oldest + 2u) % NK_LAUNCH_OUTPUT_QUEUE_BYTES;
+            relay->queue_used -= oldest + 2u;
+            relay->dropped_lines++;
+            continue;
+        }
+        /* The reader takes lines once a frame; the game waits for it. */
+        nk_platform_mutex_unlock(relay->mutex);
+        nk_platform_sleep_ms(1u);
+        nk_platform_mutex_lock(relay->mutex);
+    }
+    size_t at = (relay->queue_start + relay->queue_used) % NK_LAUNCH_OUTPUT_QUEUE_BYTES;
+    relay->queue[at] = (unsigned char)(length >> 8);
+    relay->queue[(at + 1u) % NK_LAUNCH_OUTPUT_QUEUE_BYTES] = (unsigned char)(length & 0xffu);
+    for (size_t i = 0u; i < length; i++)
+        relay->queue[(at + 2u + i) % NK_LAUNCH_OUTPUT_QUEUE_BYTES] = (unsigned char)line[i];
+    relay->queue_used += need;
+}
+
+static void launch_relay_line_done(NkOutputRelay *relay) {
+    if (relay->line_length > 0u && relay->line[relay->line_length - 1u] == '\r') relay->line_length--;
+    relay->line[relay->line_length] = '\0';
+    /* A runtime's refusal before the first frame is a named line of its own, not an event. */
+    if (!relay->line_too_long && (strstr(relay->line, "BOOT_EVENT") != NULL ||
+                                  strstr(relay->line, "SEMANTIC_BOUNDARY: ") != NULL)) {
+        nk_platform_mutex_lock(relay->mutex);
+        launch_relay_queue_line(relay, relay->line, relay->line_length);
+        nk_platform_mutex_unlock(relay->mutex);
+    }
+    relay->line_length = 0u;
+    relay->line_too_long = false;
+}
+
+static void launch_relay_feed(NkOutputRelay *relay, const unsigned char *data, size_t length) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* The child can have exited while the pipe still holds its last lines. Serialize
+       those with test input, independently of the lock the reader needs to drain. */
+    nk_platform_mutex_lock(relay->test_feed);
+#endif
+    for (size_t i = 0u; i < length; i++) {
+        unsigned char ch = data[i];
+        if (ch == '\n') {
+            launch_relay_line_done(relay);
+        } else {
+            if (ch != 0u && relay->line_length < NK_LAUNCH_OUTPUT_LINE_MAX) {
+                relay->line[relay->line_length++] = (char)ch;
+            } else {
+                relay->line_too_long = true;
+            }
+        }
+    }
+    launch_relay_write(relay, data, length);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    nk_platform_mutex_unlock(relay->test_feed);
+#endif
+}
+
+static void launch_relay_main(void *argument) {
+    NkOutputRelay *relay = (NkOutputRelay *)argument;
+    for (;;) {
+        nk_platform_mutex_lock(relay->mutex);
+        bool stop = relay->stop;
+        nk_platform_mutex_unlock(relay->mutex);
+        if (stop) break;
+        int error = 0;
+        long got = nk_platform_output_pipe_read(relay->pipe, relay->read_buffer,
+                                                sizeof(relay->read_buffer), LAUNCH_RELAY_POLL_MS,
+                                                &error);
+        if (got == NK_OUTPUT_PIPE_TIMEOUT) continue;
+        if (got == 0) {
+            relay->reached_end = true;
+            break;
+        }
+        if (got < 0) {
+            relay->read_error = error != 0 ? error : EIO;
+            break;
+        }
+        launch_relay_feed(relay, relay->read_buffer, (size_t)got);
+    }
+    if (relay->write_error == 0 && fflush(relay->file) != 0) launch_relay_write_failed(relay);
+    nk_platform_mutex_lock(relay->mutex);
+    relay->done = true;
+    nk_platform_mutex_unlock(relay->mutex);
+}
+
+/* Open the file and make the relay; the thread starts once the game has. */
+static NkOutputRelay *launch_relay_create(const char *path, char *error, size_t error_size) {
+    NkOutputRelay *relay = (NkOutputRelay *)calloc(1u, sizeof(*relay));
+    if (!relay) {
+        snprintf(error, error_size, "No memory for the game's output relay.");
+        return NULL;
+    }
+    relay->mutex = nk_platform_mutex_create();
+    relay->file = relay->mutex ? nk_platform_run_file_open(path) : NULL;
+    if (!relay->file) {
+        int os_error = relay->mutex ? nk_platform_last_os_error() : 0;
+        snprintf(error, error_size,
+                 "The game's output file could not be opened (OS error %d): %.*s", os_error,
+                 (int)(error_size > 80u ? error_size - 80u : 0u), path);
+        nk_platform_mutex_destroy(relay->mutex);
+        free(relay);
+        return NULL;
+    }
+    /* Whole chunks go to the file as one write each. */
+    (void)setvbuf(relay->file, NULL, _IOFBF, LAUNCH_RELAY_CHUNK_BYTES);
+    /* What the file already holds (a run file an outer launcher named) stays as the head. */
+    int64_t existing = -1;
+    if (nk_fseek64(relay->file, 0, SEEK_END) == 0) existing = nk_ftell64(relay->file);
+    if (existing < 0) {
+        snprintf(error, error_size, "The game's output file could not be read: %.*s",
+                 (int)(error_size > 64u ? error_size - 64u : 0u), path);
+        fclose(relay->file);
+        nk_platform_mutex_destroy(relay->mutex);
+        free(relay);
+        return NULL;
+    }
+    for (uint64_t at = 0u; at < (uint64_t)existing && at < NK_LAUNCH_RUN_LOG_HEAD_BYTES;) {
+        size_t piece = (uint64_t)existing - at > sizeof(relay->copy_buffer)
+            ? sizeof(relay->copy_buffer) : (size_t)((uint64_t)existing - at);
+        if (!launch_relay_read_at(relay, at, relay->copy_buffer, piece)) break;
+        size_t below = NK_LAUNCH_RUN_LOG_HEAD_BYTES - at < piece
+            ? (size_t)(NK_LAUNCH_RUN_LOG_HEAD_BYTES - at) : piece;
+        for (size_t i = below; i > 0u; i--) {
+            if (relay->copy_buffer[i - 1u] == '\n') {
+                relay->head_line_end = at + i;
+                break;
+            }
+        }
+        at += piece;
+    }
+    relay->write_error = 0;
+    relay->stream = (uint64_t)existing;
+    relay->file_size = (uint64_t)existing;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    relay->test_feed = nk_platform_mutex_create();
+    if (!relay->test_feed) {
+        snprintf(error, error_size, "No memory for the game's output relay.");
+        fclose(relay->file);
+        nk_platform_mutex_destroy(relay->mutex);
+        free(relay);
+        return NULL;
+    }
+    snprintf(relay->test_path, sizeof(relay->test_path), "%s", path);
+    relay->test_next = s_test_live_relays;
+    s_test_live_relays = relay;
+#endif
+    return relay;
+}
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+bool nk_launch_test_feed_output(const char *run_file_path, const char *bytes, size_t length) {
+    for (NkOutputRelay *relay = s_test_live_relays; relay; relay = relay->test_next) {
+        if (run_file_path && strcmp(relay->test_path, run_file_path) == 0) {
+            launch_relay_feed(relay, (const unsigned char *)bytes, length);
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+static void launch_relay_free(NkOutputRelay *relay) {
+    if (!relay) return;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    nk_platform_mutex_destroy(relay->test_feed);
+    for (NkOutputRelay **link = &s_test_live_relays; *link; link = &(*link)->test_next) {
+        if (*link == relay) {
+            *link = relay->test_next;
+            break;
+        }
+    }
+#endif
+    nk_platform_output_pipe_close(relay->pipe);
+    if (relay->file) fclose(relay->file);
+    nk_platform_mutex_destroy(relay->mutex);
+    free(relay);
+}
+
+/* Hand the queued lines to fn (NULL drops them); the caller holds the mutex. */
+static size_t launch_relay_take(NkOutputRelay *relay, NkLaunchOutputLineFn fn, void *context) {
+    size_t taken = 0u;
+    char line[NK_LAUNCH_OUTPUT_LINE_MAX + 1u];
+    while (relay->queue_used >= 2u) {
+        size_t length = ((size_t)relay->queue[relay->queue_start] << 8) |
+                        relay->queue[(relay->queue_start + 1u) % NK_LAUNCH_OUTPUT_QUEUE_BYTES];
+        for (size_t i = 0u; i < length; i++)
+            line[i] = (char)relay->queue[(relay->queue_start + 2u + i) % NK_LAUNCH_OUTPUT_QUEUE_BYTES];
+        line[length] = '\0';
+        relay->queue_start = (relay->queue_start + length + 2u) % NK_LAUNCH_OUTPUT_QUEUE_BYTES;
+        relay->queue_used -= length + 2u;
+        taken++;
+        if (fn) {
+            /* The relay may queue more while fn runs. */
+            nk_platform_mutex_unlock(relay->mutex);
+            fn(context, line, length);
+            nk_platform_mutex_lock(relay->mutex);
+        }
+    }
+    return taken;
+}
+
+size_t nk_launch_take_output_lines(NkLaunchSession *session, NkLaunchOutputLineFn fn,
+                                   void *context) {
+    if (!session || !session->output_relay) return 0u;
+    NkOutputRelay *relay = session->output_relay;
+    nk_platform_mutex_lock(relay->mutex);
+    relay->reader_attached = true;
+    size_t taken = launch_relay_take(relay, fn, context);
+    nk_platform_mutex_unlock(relay->mutex);
+    return taken;
+}
+
+void nk_launch_output_finish(NkLaunchSession *session, NkLaunchOutputLineFn fn, void *context,
+                             unsigned timeout_ms, NkLaunchOutputReport *report) {
+    if (report) memset(report, 0, sizeof(*report));
+    if (!session || !session->output_relay) return;
+    NkOutputRelay *relay = session->output_relay;
+    session->output_relay = NULL;
+    unsigned waited = 0u;
+    for (;;) {
+        nk_platform_mutex_lock(relay->mutex);
+        if (!fn) relay->discard = true;
+        relay->reader_attached = true;
+        (void)launch_relay_take(relay, fn, context);
+        bool done = relay->done;
+        if (!done && waited >= timeout_ms) relay->stop = true;
+        nk_platform_mutex_unlock(relay->mutex);
+        if (done || waited >= timeout_ms) break;
+        nk_platform_sleep_ms(5u);
+        waited += 5u;
+    }
+    nk_platform_thread_join(relay->thread);
+    nk_platform_mutex_lock(relay->mutex);
+    (void)launch_relay_take(relay, fn, context);
+    nk_platform_mutex_unlock(relay->mutex);
+    if (report) {
+        report->relayed = true;
+        report->reached_end = relay->reached_end;
+        report->output_bytes = relay->stream;
+        report->file_bytes = relay->file_size;
+        report->left_out_bytes = relay->cut ? relay->tail_stream - relay->head_end : 0u;
+        report->left_out_events = relay->events_left_out;
+        report->dropped_lines = relay->dropped_lines;
+        report->write_error = relay->write_error;
+        report->read_error = relay->read_error;
+    }
+    if (relay->file && fclose(relay->file) != 0 && report && report->write_error == 0)
+        report->write_error = errno != 0 ? errno : EIO;
+    relay->file = NULL;
+    launch_relay_free(relay);
+}
+
+bool nk_launch_runtime_relays_output(const char *executable_path) {
+    return launch_runtime_names(executable_path, NK_OUTPUT_RELAY_VERSION);
+}
+
+/* "player-boot-<digits>-<digits>.events", optionally followed by ".online-off": the process
+   ID, or -1 when the name is not one of these. */
+static int launch_left_behind_pid(const char *name) {
+    static const char prefix[] = "player-boot-";
+    static const char suffix[] = ".events";
+    static const char companion[] = ".online-off";
+    if (strncmp(name, prefix, sizeof(prefix) - 1u) != 0) return -1;
+    const char *at = name + sizeof(prefix) - 1u;
+    long long pid = 0;
+    const char *digits = at;
+    while (*at >= '0' && *at <= '9') {
+        pid = pid * 10 + (*at - '0');
+        if (pid > 0x7fffffffLL) return -1;
+        at++;
+    }
+    if (at == digits || *at != '-') return -1;
+    digits = ++at;
+    while (*at >= '0' && *at <= '9') at++;
+    if (at == digits || at - digits > 10) return -1;
+    if (strncmp(at, suffix, sizeof(suffix) - 1u) != 0) return -1;
+    at += sizeof(suffix) - 1u;
+    if (*at != '\0' && strcmp(at, companion) != 0) return -1;
+    return (int)pid;
+}
+
+typedef struct {
+    const char *dir;
+    int own_pid;
+    unsigned removed;
+    unsigned in_use;
+    unsigned failed;
+} LaunchLeftBehindScan;
+
+static bool launch_left_behind_entry(const char *name, bool is_dir, void *context) {
+    LaunchLeftBehindScan *scan = (LaunchLeftBehindScan *)context;
+    int pid = launch_left_behind_pid(name);
+    if (pid <= 0 || is_dir || pid == scan->own_pid || nk_platform_process_id_running(pid))
+        return true;
+    char path[NK_MAX_PATH];
+    int written = snprintf(path, sizeof(path), "%s%c%s", scan->dir,
+                           nk_platform_path_separator(), name);
+    if (written <= 0 || (size_t)written >= sizeof(path)) return true;
+    switch (nk_platform_remove_left_behind_file(path)) {
+        case NK_LEFT_BEHIND_REMOVED: scan->removed++; break;
+        case NK_LEFT_BEHIND_HELD: scan->in_use++; break;
+        case NK_LEFT_BEHIND_FAILED: scan->failed++; break;
+        case NK_LEFT_BEHIND_NOT_PLAIN:
+        case NK_LEFT_BEHIND_GONE: break;
+    }
+    return true;
+}
+
+bool nk_launch_remove_left_behind_run_files(const char *cache_dir, int own_process_id,
+                                            unsigned *removed, unsigned *in_use,
+                                            unsigned *failed) {
+    LaunchLeftBehindScan scan;
+    memset(&scan, 0, sizeof(scan));
+    if (removed) *removed = 0u;
+    if (in_use) *in_use = 0u;
+    if (failed) *failed = 0u;
+    if (!cache_dir || !cache_dir[0]) return false;
+    scan.dir = cache_dir;
+    scan.own_pid = own_process_id;
+    bool listed = nk_platform_list_dir(cache_dir, launch_left_behind_entry, &scan);
+    if (removed) *removed = scan.removed;
+    if (in_use) *in_use = scan.in_use;
+    if (failed) *failed = scan.failed;
+    return listed && scan.failed == 0u;
+}
+
+/* The game's output goes through the launcher (#3750), so the run file stays bounded and every
+   BOOT_EVENT line reaches the player, when the host can carry it, the session (or an outer
+   launcher) names a run file, and the runtime in the package hands its output over. A runtime
+   built before that writes the file itself, as it always did: the game starts the same way, with
+   no bound on the file (output_unbounded), until its package is built again. */
+static bool launch_relays_output(NkLaunchSession *session) {
+    session->output_unbounded = false;
+    char inherited[NK_MAX_PATH];
+    if (nk_platform_env_utf8("SR_BOOT_EVENT_FILE", inherited, sizeof(inherited)) <= 0)
+        inherited[0] = '\0';
+    if (!nk_platform_can_relay_game_output() ||
+        (!session->boot_event_file_path[0] && !inherited[0]))
+        return false;
+    session->output_unbounded = !nk_launch_runtime_relays_output(session->executable_path);
+    return !session->output_unbounded;
 }
 
 static NkResult launch_start_child(NkLaunchSession *session) {
@@ -2640,6 +3435,11 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     }
 
+    /* A start on a session whose last run's output was never read to its end ends that relay
+       first, so no thread or file is left behind. */
+    if (session->output_relay) nk_launch_output_finish(session, NULL, NULL, 0u, NULL);
+    bool relay_output = launch_relays_output(session);
+
     /* Build environment variables via runtime provider */
     char env_iso[NK_MAX_PATH + 16];
     char env_boot_path[NK_MAX_EXECUTABLE_PATH + 64];
@@ -2649,6 +3449,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_scale[32];
     char env_present_scaling[48];
     char env_vsync[32];
+    char env_hdr[32];
     char env_dataroot[NK_MAX_PATH + 16];
     char env_loose_content_roots[NK_LAUNCH_LOOSE_ROOTS_ENV_CAPACITY + 32];
     char env_font[NK_MAX_PATH + 16];
@@ -2668,6 +3469,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_disc_id[NK_MAX_DISC_ID_LEN + 16];
     char env_ace[sizeof(session->config.ace_spec) + 8];
     char env_ace_report[NK_MAX_PATH + 16];
+    char env_ff_speed[32];
     char env_texpack[NK_MAX_PATH + 24];
     char env_ui_root[NK_MAX_PATH + 16];
     char env_launcher_display[96];
@@ -2701,7 +3503,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         snprintf(env_fps, sizeof(env_fps), "SR_FPS_CAP=%d", session->config.fps_cap);
     }
     snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=%s", NK_PLAY_GPU_GE);
-    snprintf(env_scale, sizeof(env_scale), "SR_RESOLUTION_SCALE=%d", session->config.resolution_scale);
+    /* Authentic draws at the PSP's own size, whoever built the session and whatever it asks (#6091). */
+    snprintf(env_scale, sizeof(env_scale), "SR_RESOLUTION_SCALE=%d",
+             launch_is_authentic(session) ? 1 : session->config.resolution_scale);
     snprintf(env_present_scaling, sizeof(env_present_scaling), "SR_PRESENT_SCALING=%s",
              session->config.present_scaling == NK_PRESENT_SCALING_INTEGER ? "integer" :
              session->config.present_scaling == NK_PRESENT_SCALING_BILINEAR ? "bilinear" : "sharp");
@@ -2735,7 +3539,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
-    const char *envp[64];
+    const char *envp[96];
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
@@ -2770,12 +3574,21 @@ static NkResult launch_start_child(NkLaunchSession *session) {
             return NK_ERROR_FILE_NOT_FOUND;
         }
         if (view == NK_PBP_HB_VIEW_FOUND && session->shared_stick_lock.held) {
-            /* A PSP/GAME folder of that name that another program owns is never seeded over. */
+            /* A PSP/GAME folder of that name that another program owns is never seeded over;
+               another version from the same place takes it over. */
             NkPbpHomebrewStickOwner owned = nk_pbp_homebrew_stick_owner(
                 session->iso_path, homebrew_folder, session->memstick_root);
             if (owned == NK_PBP_HB_STICK_OTHER_PROGRAM || owned == NK_PBP_HB_STICK_UNREADABLE) {
+                char occupant[NK_MAX_TITLE_LEN + NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 16u];
+                /* What could not be read is not called another program's. */
+                if (owned == NK_PBP_HB_STICK_OTHER_PROGRAM) {
+                    nk_pbp_homebrew_stick_occupant(homebrew_folder, session->memstick_root,
+                                                   occupant, sizeof(occupant));
+                } else {
+                    snprintf(occupant, sizeof(occupant), "PSP/GAME/%s", homebrew_folder);
+                }
                 snprintf(session->last_error, sizeof(session->last_error),
-                         "HOMEBREW_FOLDER_TAKEN: PSP/GAME/%s", homebrew_folder);
+                         "HOMEBREW_FOLDER_TAKEN: %s", occupant);
                 return NK_ERROR_ALREADY_EXISTS;
             }
         }
@@ -2821,8 +3634,21 @@ static NkResult launch_start_child(NkLaunchSession *session) {
            whatever the environment says, and an enhanced or Ace Mode session keeps the
            inherited value. */
         if (authentic) envp[env_count++] = "SR_MOVIE_UPSCALE=off";
+        /* HDR output (#2298) and low latency (#2299) are Enhanced parts too: the same rule. One
+           inherited value is kept, with the part on or off: SR_LOW_LATENCY=measure, which has no
+           setting and only counts the queued frames (docs/SETUP.md). */
+        if (authentic || session->config.hdr_nits <= 0) snprintf(env_hdr, sizeof(env_hdr), "SR_HDR=off");
+        else snprintf(env_hdr, sizeof(env_hdr), "SR_HDR=%d", session->config.hdr_nits);
+        envp[env_count++] = env_hdr;
+        const char *latency = getenv("SR_LOW_LATENCY");
+        if (authentic) envp[env_count++] = "SR_LOW_LATENCY=off";
+        else if (latency && strcmp(latency, "measure") == 0) envp[env_count++] = "SR_LOW_LATENCY=measure";
+        else envp[env_count++] = session->config.low_latency ? "SR_LOW_LATENCY=on" : "SR_LOW_LATENCY=off";
     }
     envp[env_count++] = env_vsync;
+    /* Always set, as the display settings are, so an inherited value never pauses a game. */
+    envp[env_count++] = session->config.pause_in_background ? "SR_PAUSE_IN_BACKGROUND=1"
+                                                            : "SR_PAUSE_IN_BACKGROUND=0";
     envp[env_count++] = env_fs;
     envp[env_count++] = env_fullscreen;
     /* A game the player starts needs its window: with no presenter to open one, the runtime
@@ -2901,7 +3727,10 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         envp[env_count++] = env_adhoc_off_file;
         envp[env_count++] = env_local_play_host;
     }
-    /* The overlay resolves Automatic against the system as it draws, just like the launcher. */
+    envp[env_count++] = session->config.render_scale_not_kept ? "SR_RENDER_SCALE_NOT_KEPT=1"
+                                                              : "SR_RENDER_SCALE_NOT_KEPT=0";
+    /* The overlay resolves Automatic against the system as it draws, just like the launcher. On
+       Android the launcher has already turned it into on or off (player_app_launch_begin). */
     envp[env_count++] = session->config.reduce_motion == NK_REDUCE_MOTION_ON ? "SR_REDUCE_MOTION=on"
         : session->config.reduce_motion == NK_REDUCE_MOTION_OFF ? "SR_REDUCE_MOTION=off"
         : "SR_REDUCE_MOTION=system";
@@ -2909,6 +3738,8 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         ? "SR_HIGH_CONTRAST_FOCUS=on"
         : session->config.high_contrast_focus == NK_HIGH_CONTRAST_FOCUS_OFF
             ? "SR_HIGH_CONTRAST_FOCUS=off" : "SR_HIGH_CONTRAST_FOCUS=system";
+    envp[env_count++] = session->config.confirm_button == NK_CONFIRM_BUTTON_EAST
+        ? "SR_CONFIRM_BUTTON=east" : "SR_CONFIRM_BUTTON=south";
     /* And Ace Mode (src/rt/ace.h): "off" unless the player resolved it on for this title. The
        acceptance route needs an authentic run, so a session with it refuses an Ace line. */
     {
@@ -2928,6 +3759,10 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         }
         envp[env_count++] = env_ace;
         envp[env_count++] = load_auto ? "SR_ACE_LOAD_AUTO=1" : "SR_ACE_LOAD_AUTO=0";
+        const int ff_speed = session->config.fast_forward_speed;
+        snprintf(env_ff_speed, sizeof(env_ff_speed), "SR_FAST_FORWARD_SPEED=%d",
+                 ace_on && ff_speed >= 2 && ff_speed <= 8 ? ff_speed : 3);
+        envp[env_count++] = env_ff_speed;
         /* Always set too: empty unless this Ace run has a report path, so an inherited path
            can never receive (and replace a file with) the runtime's report. */
         snprintf(env_ace_report, sizeof(env_ace_report), "SR_ACE_REPORT=%s",
@@ -3031,15 +3866,13 @@ static NkResult launch_start_child(NkLaunchSession *session) {
                 return NK_ERROR_GENERIC;
             }
             (void)launch_cheats_file(session, cheats_file, sizeof(cheats_file));
-            /* The Cheats panel's saved choices for the title (nk_cheats.h), when it has any and
-               the file is the title's own or the database's: a file the session names
+            /* The Cheats panel's saved choices for the list this launch reads (nk_cheats.h), when
+               there are any and the file is the title's own or the database's: a file the session names
                (--cheats-file) is read as it is written. A package built before the choices
                existed would read the cheat file and ignore them. It is not started that way. */
-            if (session->config.cheats_file[0] ||
-                !nk_launch_cheat_choices_path(session->user_data_root, session->disc_id, cheats_choices,
-                                              sizeof(cheats_choices)) ||
-                !nk_platform_file_exists(cheats_choices)) {
-                cheats_choices[0] = '\0';
+            if (!session->config.cheats_file[0]) {
+                (void)nk_launch_saved_cheat_choices(session->user_data_root, session->disc_id, cheats_file,
+                                                    cheats_choices, sizeof(cheats_choices));
             }
             if (cheats_choices[0] && !nk_launch_runtime_reads_cheat_choices(session->executable_path)) {
                 snprintf(session->last_error, sizeof(session->last_error),
@@ -3161,6 +3994,27 @@ static NkResult launch_start_child(NkLaunchSession *session) {
             envp[env_count++] = env_boot_event;
         }
     }
+    /* An Authentic game doesn't inherit a developer's switch that changes what it draws, plays or has
+       for memory (#6091): a bare name takes it out of the child's environment. A runtime started by
+       hand still reads them. test_player_state fails on a switch that is neither here nor on its list
+       of those an Authentic run may inherit. */
+    if (launch_is_authentic(session)) {
+        static const char *const k_authentic_drops[] = {
+            "SR_GPU_SCALE",         /* the runtime reads it before SR_RESOLUTION_SCALE */
+            "SR_NO2DZ", "SR_NOATEST", "SR_NOBILINEAR", "SR_NOCULL", "SR_NOFOG", "SR_NOLIGHT",
+            "SR_GPU_NORTT",         /* the picture without one of the PSP's drawing steps */
+            "SR_NOH264",            /* no movies */
+            "SR_REAL_MODULE_START", /* which of the game's own modules start */
+            "SR_ALLOC_MAX", "SR_BREAK_FATAL", "SR_HEAP_BASE", "SR_HEAP_REUSE_OFF",
+            "SR_PARTITION_TOP",     /* another memory layout, or a stop the PSP doesn't have */
+        };
+        for (size_t i = 0; i < sizeof(k_authentic_drops) / sizeof(k_authentic_drops[0]); i++)
+            envp[env_count++] = k_authentic_drops[i];
+    }
+    /* The relayed runtime writes its boot events to stderr only (#3750); a bare name masks an
+       inherited value when the output is not relayed. */
+    envp[env_count++] = relay_output && boot_event_path && *boot_event_path
+        ? NK_OUTPUT_RELAY_ENV "=" NK_OUTPUT_RELAY_VERSION : NK_OUTPUT_RELAY_ENV;
     /* Code the game installs at run time (#1933): a call into it stops, and the runtime writes a
        capture of it to SR_CODE_CAPTURE. The title's folder is the one `nk_cli.py bringup`
        translates on its next build (cache/bringup/<DISC>/captures under the per-user data
@@ -3239,11 +4093,46 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         return NK_ERROR_PROCESS_SPAWN;
     }
 #endif
-    bool ok = session->shared_stick_lock.held
-        ? nk_platform_spawn_locked_process(session->executable_path, argv, envp, cwd, output,
-                                           &session->shared_stick_lock, &session->process)
-        : nk_platform_spawn_process(session->executable_path, argv, envp, cwd, output,
-                                    &session->process);
+    NkOutputRelay *relay = NULL;
+    if (relay_output && output) {
+        /* The launcher writes the file (#3750). One it cannot open fails the start as the
+           spawn's own open of it did, without an OS error that would read as a block. */
+        relay = launch_relay_create(output, session->last_error, sizeof(session->last_error));
+        if (!relay) {
+            session->is_running = false;
+            return NK_ERROR_PROCESS_SPAWN;
+        }
+    }
+    bool ok;
+    if (relay) {
+        ok = nk_platform_spawn_relayed_process(
+            session->executable_path, argv, envp, cwd,
+            session->shared_stick_lock.held ? &session->shared_stick_lock : NULL, &relay->pipe,
+            &session->process);
+    } else {
+        ok = session->shared_stick_lock.held
+            ? nk_platform_spawn_locked_process(session->executable_path, argv, envp, cwd, output,
+                                               &session->shared_stick_lock, &session->process)
+            : nk_platform_spawn_process(session->executable_path, argv, envp, cwd, output,
+                                        &session->process);
+    }
+    if (ok && relay && !nk_platform_thread_start(&relay->thread, launch_relay_main, relay)) {
+        /* Nothing would read the game's output, and its writes would soon block: it is
+           stopped, and the start fails by name. */
+        nk_platform_terminate_process(&session->process);
+        nk_platform_close_process(&session->process);
+        launch_relay_free(relay);
+        snprintf(session->last_error, sizeof(session->last_error),
+                 "The launcher could not start the thread that reads the game's output, so the "
+                 "game was stopped.");
+        session->is_running = false;
+        return NK_ERROR_PROCESS_SPAWN;
+    }
+    if (!ok && relay) {
+        launch_relay_free(relay);
+        relay = NULL;
+    }
+    session->output_relay = relay;
 
     if (!ok) {
         snprintf(session->last_error, sizeof(session->last_error),
@@ -3300,6 +4189,14 @@ bool nk_launch_format_input_profile_env(
     return true;
 }
 
+/* The child is gone: only now may another game or a restore have the stick. */
+static void launch_child_ended(NkLaunchSession *session, int exit_code) {
+    session->exit_code = exit_code;
+    session->is_running = false;
+    session->stop_pending = false;
+    launch_stick_give_back(session);
+}
+
 bool nk_launch_is_running(NkLaunchSession *session) {
     if (!session || !session->is_running) return false;
     bool running = nk_platform_is_process_running(&session->process);
@@ -3311,9 +4208,7 @@ bool nk_launch_is_running(NkLaunchSession *session) {
            src/player/main.c called nk_launch_wait on a session this function
            had just marked stopped, which returned the default exit_code and
            reported every runtime exit as 0. */
-        session->exit_code = nk_platform_wait_process(&session->process, 0);
-        session->is_running = false;
-        launch_stick_give_back(session);
+        launch_child_ended(session, nk_platform_wait_process(&session->process, 0));
     }
     return running;
 }
@@ -3347,17 +4242,23 @@ int nk_launch_wait_status(NkLaunchSession *session, int timeout_ms, bool *timed_
         code = nk_platform_wait_process(&session->process, 0);
     }
 
-    session->exit_code = code;
-    session->is_running = false;
-    launch_stick_give_back(session);
+    launch_child_ended(session, code);
     return code;
 }
 
 void nk_launch_stop(NkLaunchSession *session) {
     if (!session) return;
-    if (session->is_running) {
+    if (session->is_running && session->stop_pending) {
+        if (nk_launch_is_running(session)) return;
+    } else if (session->is_running) {
         nk_platform_terminate_process(&session->process);
-        session->is_running = false;
+        if (session->process.is_active) {
+            fprintf(stderr, "[LAUNCH] Stop: the game's process %d had not ended after it was "
+                            "stopped; it may still be writing\n", session->process.process_id);
+            session->stop_pending = true;
+            return;
+        }
+        launch_child_ended(session, nk_platform_wait_process(&session->process, 0));
     }
     nk_platform_close_process(&session->process);
     launch_stick_give_back(session);

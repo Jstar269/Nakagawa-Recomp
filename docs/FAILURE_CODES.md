@@ -117,18 +117,20 @@ message and code, and puts both in the developer log.
 | `KEY_REQUIRED` | decrypt, player | The file needs a key the built-in table does not carry; `nk_decrypt` names the entry. |
 | `MALFORMED_INPUT` | decrypt, player | The encrypted container is malformed. |
 | `OUTPUT_EXISTS` | decrypt, player | A file is already where the decrypted copy would go. |
-| `PSAR_FONT_CACHE_CONFLICT` | decrypt, player | The existing cache is invalid or a slot contains different bytes. Check existing imports before retrying. |
-| `PSAR_FONT_DECODE` | decrypt, player | An encrypted block failed authentication, uses an unsupported recipe or the font stream is invalid. |
+| `PSAR_FONT_CACHE_CONFLICT` | decrypt, player | A slot of the existing cache contains different bytes. Check existing imports before retrying. |
+| `PSAR_FONT_CACHE_DAMAGED` | decrypt, player | The existing cache is damaged: its list is malformed, a listed font is missing or does not match the list, or a font's name in the cache is a folder, a link or a file of an impossible size. Nothing was changed. Remove the imported fonts, then retry. |
+| `PSAR_FONT_CACHE_UNREADABLE` | decrypt, player | A file of the existing cache is there but could not be read. Nothing was changed; try again. |
+| `PSAR_FONT_DECODE` | decrypt, player | An encrypted block failed authentication, uses an unsupported recipe or the font stream is invalid. For a file list that needs another key, the message gives its tag. |
 | `PSAR_FONT_FIRMWARE_CONFLICT` | decrypt, player | A prior firmware folder at this version does not have matching copies of the requested fonts. |
 | `PSAR_FONT_FORMAT` | decrypt, player | A disc directory record, PBP, archive, record or declared size is malformed, truncated or outside the supported bounds. |
-| `PSAR_FONT_LAYOUT` | decrypt, player | The updater does not give direct paths. The reader will not try other payloads as file lists. |
+| `PSAR_FONT_LAYOUT` | decrypt, player | The updater gives neither direct paths nor a file list ahead of its numbered files. The reader will not try other payloads as file lists. |
 | `PSAR_FONT_MEMORY` | decrypt, player | The reader could not allocate space for a bounded record. |
-| `PSAR_FONT_NAME` | decrypt, player | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly. |
+| `PSAR_FONT_NAME` | decrypt, player | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly, or a font or its number comes twice in one group. |
 | `PSAR_FONT_NONE` | decrypt, player | No named font passed both the PGF and script checks. |
 | `PSAR_FONT_NO_UPDATER` | decrypt, player | The disc lookup found no updater file at the required path. |
-| `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened or sized. |
+| `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened, or a read of it failed part way. |
 | `PSAR_FONT_RECOVERY_REQUIRED` | decrypt, player | No new fonts were committed. Retry the import to recover unlisted files. If recovery still fails, check the cache and its pending record. |
-| `PSAR_FONT_VERSION` | decrypt, player | The archive revision or declared updater version is missing, unsafe or unsupported. The import reads updaters up to version 3.52; try a disc with version 3.52 or older. |
+| `PSAR_FONT_VERSION` | decrypt, player | The archive revision or declared updater version is missing, unsafe or unsupported. The import reads updaters up to version 6.61; try a disc with version 6.61 or older. |
 | `PSAR_FONT_WRITE_FAILED` | decrypt, player | A folder, lock, recovery, staging or publication step failed before the cache manifest was committed. Check the message before retrying. |
 | `PSONE_CLASSIC_UNSUPPORTED` | decrypt, disc, player | The package is a PSOne Classic, a PlayStation game for the PSP's emulator, which Nakagawa does not support yet. |
 | `RESOURCE_LIMIT` | decrypt, player | The file on the disc is empty or over the decryption size limit, or memory for it could not be allocated. |
@@ -177,14 +179,21 @@ returns `PREPARATION_BUSY` while those files are in use.
 A retired folder can hold your previous install, so it is deleted only while the
 title's folder passes the same output check that a new install passes before it
 is moved into place. Otherwise the retired folder is kept, progress names it, and
-it goes once a new, checked install is in place. Progress names each folder that
-is restored, kept or removed.
+it goes once a new, checked install is in place. Before a retired folder goes, what
+`prepare` didn't make in it, such as your notes and the saves in a `memstick` folder,
+moves to the title's folder. Progress names each folder that is restored, kept or
+removed.
 
 `PREPARATION_RECOVERY_REQUIRED` names the entries and leaves them in place when:
 
 - there are several retired folders and no install;
 - an entry inside the games folder that belongs to this title is a link, a
   junction or not a directory;
+- `prepare` can't tell from its `manifest.json` that it made the title's folder for this
+  disc, or a file of yours is at a name `prepare` writes itself, such as `disc/game.iso`.
+  The title's folder is left as it was: move it, or the named files, somewhere else;
+- an older, retired folder and the title's folder both hold a file of yours with the
+  same name, such as a `memstick` folder. Both are kept;
 - a folder cannot be restored or removed. A removal failure after the new install
   was moved into place says that the new install is in place;
 - the new files could not be moved into place and the previous install could not
@@ -250,16 +259,23 @@ Do not rename, remove or rewrite modules in the original image.
 | Code | Where | Meaning |
 | --- | --- | --- |
 | `ANDROID_EXPORT_STOCK_ONLY` | player | Build for Android makes the stock package only: the app imports no enhanced or Ace package. |
+| `ANDROID_MODULE_NAME_TOO_LONG` | player | Build for Android: one of the game's own modules has a file name longer than the 64 characters that the exported file allows. The message names it. |
 | `BUILD_PACKAGE_FAILED` | report | The package could not be assembled. |
 | `ENHANCEMENT_UNAVAILABLE` | player | 60 FPS game logic is on for the game, but its enhancement package is missing or not valid. |
-| `TEXTURE_PACK_REFUSED` | player | The texture pack chosen for the game was not kept or not used: its folder or `textures.ini` cannot be read, its `[games]` section lists other games only or more than 64, its path is not a full UTF-8 path under 512 bytes, or 256 games already have one. A game whose stored pack no longer reads is never started with it: **Play without the pack** starts that run without it and keeps the choice. |
+| `N3DS_CODE_WINDOW_EXCEEDED` | route | Build for 3DS: the compiled game is bigger than the 63 MiB a 3DS program can have. No files are written for the SD card. |
+| `N3DS_DISC_UNREADABLE` | route | Build for 3DS: the disc image has no `PARAM.SFO`, or the game's title file names no disc. |
+| `N3DS_EXPORT_FILE_IN_THE_WAY` | route | Build for 3DS: a file or a link in the last export's folder is not from Nakagawa, and the new export cannot take it along to the same place. The last export stays as it was. Move the file the message names, then build again. |
+| `N3DS_EXPORT_STOCK_ONLY` | route | Build for 3DS: an enhanced or Ace build was asked for. A 3DS build makes the unchanged game only. |
+| `N3DS_MEMORY_BUDGET_EXCEEDED` | route | Build for 3DS: the program, the game's memory and the working memory together are more than a New 3DS gives a program. No files are written for the SD card. |
+| `N3DS_PSP_64M_RAM_REQUIRED` | route | Build for 3DS: the game asks for the 64 MB of memory of a later PSP. A 3DS build has room for 32 MB. Refused before anything is compiled. |
+| `TEXTURE_PACK_REFUSED` | player | The texture pack chosen for the game was not kept or not used: its folder or `textures.ini` cannot be read, its `[games]` section lists other games only or more than 64, its path is not a full UTF-8 path under 512 bytes, or 256 games already have one. A pack's .zip is also refused when it is damaged, in a form Nakagawa doesn't read, has an unsafe file name, holds no pack or doesn't fit in the free space (the details name the reader's `ZIP_...` code), and a pack added from a .zip is not changed while a game runs. A game whose stored pack no longer reads is never started with it: **Play without the pack** starts that run without it and keeps the choice. |
 | `PACKAGE_AMBIENT_ENHANCEMENT` | route | An enhancement setting from the environment would change the package; it must be explicit. |
 | `PACKAGE_BUILD_FAILED` | route, player | The package build failed; the problem report's reason gives the tool's message. |
 | `PACKAGE_BUILD_INCOMPLETE` | route | The build finished without every file the package needs. |
 | `PACKAGE_BUILD_IN_PROGRESS` | player | A package build is already running. |
 | `PACKAGE_BUILD_REFUSED` | player | The build's preflight refused to start it. |
 | `PACKAGE_CODE_CAPTURE_INVALID` | route | A code capture a run recorded for the title (#1933) is damaged, or its name does not match its bytes, so the build's preflight refuses it rather than build without it. The message names the file and its folder: close the game, move that named capture out of its capture folder to a separate backup location, and build again. Keep the original if you need to investigate or recover the recorded code. The player shows it on the **Build not started** card (`PACKAGE_BUILD_REFUSED`). |
-| `PACKAGE_DISK_FULL` | player | The disk filled up during the build. |
+| `PACKAGE_DISK_FULL` | route, player | The disk filled up during the build, or a drive the build needs has too little room for it. The message names the drive when the build stops before it starts. |
 | `PACKAGE_INPUT_CHANGED` | route | An input changed while the package was being built. |
 | `PACKAGE_INPUT_MISSING` | route | An input file the package needs is missing. |
 | `PACKAGE_INVALID_ENHANCEMENT` | route | An enhancement setting is invalid. |
@@ -276,6 +292,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `PACKAGE_OUTPUT_NOT_DEDICATED` | route | The output folder is the repository, its `build/` folder, or a folder that contains the repository. |
 | `PACKAGE_OUTPUT_NOT_UNTRACKED` | route | The output folder is inside the repository but not ignored by Git. |
 | `PACKAGE_OVERLAY_REFUSED` | route | A required code overlay cannot be translated because its MWo3 constructor list names a target outside its code, so the build stops. An optional one is left out of the analysis and named in the build's diagnostics. |
+| `PACKAGE_PORT_SOURCES_UNSUPPORTED` | route | `NK_PORT_SOURCES` or `NK_PORT_API` is set: a package can't hold a port's own code yet. |
 | `PACKAGE_PRIVATE_IDENTITY_PATH` | route | A retail title's package, which records local executable and module hashes, would be written inside the repository. |
 | `PACKAGE_PSP_HEADER_REQUIRED` | route | The manifest takes BSS metadata from the PSP header, and no `--psp-header` was given. |
 | `PACKAGE_REBUILD_NOT_INCOMPATIBLE` | player | Rebuild was asked for, but the package is not marked incompatible (it is missing or already usable). |
@@ -284,7 +301,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `PACKAGE_REUSE_REFUSED` | route | The reusable package's cache key differs from this build's, so its generated C is not reused. |
 | `PACKAGE_REVALIDATION_FAILED` | player | The installed package failed its check. |
 | `PACKAGE_ROUTE_FAILED` | route | The package route stopped on a file-system or value error that carries no more specific route code. |
-| `PACKAGE_UNSUPPORTED_PATH` | route | A path has spaces or characters the Make recipes cannot quote, and no short-name form exists. The output directory can also use `NK_BUILD_ROOT`; an enhancement data root is read in place, so only its short form or a move to another location helps. On Windows also: the folder's name has a letter or a character the build tools can't read, and no other name for it could be made in `C:\ProgramData`; use folders with plain letters (`--user-data-root`). |
+| `PACKAGE_UNSUPPORTED_PATH` | route | A path has spaces or characters the Make recipes cannot quote, and no short-name form exists. For the output directory this also means that no other folder could be used for the build: not beside the data folder, not the temporary folder and not the drive's root. `NK_BUILD_ROOT` can name one. On Windows also: the folder's name has a letter or a character the build tools can't read, and no other name for it could be made in `C:\ProgramData`; use folders with plain letters (`--user-data-root`). |
 | `RUNTIME_PACKAGE_NOT_READY` | player | The game has no usable package for this launch. It may be missing, incompatible, or a transferred Android package may have been refused. Use **Copy details** to see the reason. On a PC, use the build or repair action the game page offers. On Experimental Android, check the matching stock export and its two inbox folders; the launcher APK does not build a replacement. |
 | `PACKAGE_FOLDER_LOCKED` | player | The builder could not move the new package folder into place because access to it was denied. Often another program, such as a security scan of the new files, still had it open: wait a moment and build again. If it keeps happening, read the path in **Copy details** and check that you are allowed to write to that folder. Keep the package cache and leave security software enabled. |
 | `PACKAGE_RESTORE_UNREADABLE` | player | The builder could not list the cache for a package left aside by an interrupted swap. Keep the cache and previous copies, check the drive and folder access, then retry the build. |
@@ -303,16 +320,17 @@ Do not rename, remove or rewrite modules in the original image.
 
 | Code | Where | Meaning |
 | --- | --- | --- |
-| `BRING_IN_COPY_MISMATCH` | player | The copy Bring in made of an old save folder into its scratch area did not match the fingerprint it was meant to have, so it was not published to the stick. No save was added to the saves on the stick, but this attempt's intent record and empty destination folders may already have been written. Try Bring in again. |
-| `BRING_IN_DESTINATION_CONFLICT` | player | The place Bring in was to put an old save already holds something different (or, for a save the stick already has, a copy whose bytes differ), or its parent folder could not be made. Bring in never replaces it, so that save was not brought in; this attempt's intent record and destination folders may already have been written. |
+| `BRING_IN_COPY_MISMATCH` | player | The copy Bring in made of an old save folder into its scratch area did not match the fingerprint it was meant to have, so it was not published to the stick. No save was added to the stick, and nothing of this attempt stays. Try Bring in again. |
+| `BRING_IN_DESTINATION_CONFLICT` | player | The place Bring in was to put an old save already holds something different (or, for a save the stick already has, a copy whose bytes differ), or its parent folder could not be made. Bring in never replaces it, so that save was not brought in. This attempt's intent record may stay. |
 | `BRING_IN_INVALID` | player | Bring in was asked for something it refuses: a folder name that is not a valid old save folder, an offer whose save name or folder does not match, or a destination choice it does not know. Nothing was changed. |
-| `BRING_IN_IO` | player | A read or write failed during Bring in. Some steps may already be done: its intent record may be written and the save already copied onto the stick, with the completion receipt still missing, or a folder sync may have failed after a rename. Choose Bring in again; it carries on from the intent record and does not copy the save twice. |
+| `BRING_IN_IO` | player | A read or write failed during Bring in, as on a full disk. Usually nothing of the attempt stays. If the whole save was already in its place, only the completion receipt or a folder sync is missing. Choose Bring in again; it carries on from there and does not copy the save twice. |
 | `BRING_IN_JOURNAL_DAMAGED` | player | A Bring in record is damaged or does not agree with the offer: the journal folder is not a plain folder, its intent or receipt cannot be parsed or names another folder, save or destination, or the first move's saved plan that Bring in reads as history is malformed. This attempt stops before writing anything; records from earlier attempts are left as they are. |
 | `BRING_IN_JOURNAL_MISSING` | player | Bring in needs the first move's saved plan to tell which saves of an old folder were already moved, and that plan, or the migration journal folder that holds it, is missing from the saves folder although the old folder is recorded as moved. Bring in only reads here and writes nothing for that folder. |
 | `BRING_IN_LAYOUT_BLOCKED` | player | Bring in needs a ready shared Memory Stick: the saves folder could not be resolved, its layout record could not be read, the layout is not ready (the first move has not finished), or the stick folder is not a plain folder. Nothing was changed. |
 | `BRING_IN_PATH_TOO_LONG` | player | A folder or file Bring in would create or publish for this save (in its journal, scratch copy or final place) would have a path longer than this system accepts. Bring in checks path lengths before writing its copy records or publishing the save, so this refusal leaves the original and the active save intact. Keep the original intact. Use a shorter data-folder path if possible (see the copy and verification steps for `MIGRATION_PATH_TOO_LONG` below). Do not rename the save or its contents; the game may depend on those names. |
-| `BRING_IN_SOURCE_CHANGING` | player | The old save folder, or the offer shown for it, changed between the offer and the copy, so Bring in stopped before it published anything to the stick. Its intent record may already be written. Look at the new offer and confirm again. |
-| `BRING_IN_SOURCE_UNREADABLE` | player | Bring in could not read the old save folder, or could not walk it to fingerprint it and check its path lengths. This is found before this attempt writes anything, so nothing was added to the stick. |
+| `BRING_IN_SOURCE_CHANGING` | player | The old save folder, or the offer shown for it, changed between the offer and the copy, so Bring in stopped before it published anything to the stick, and nothing of the attempt stays. Look at the new offer and confirm again. |
+| `BRING_IN_SOURCE_UNREADABLE` | player | Bring in could not read the old save folder, or could not walk it to fingerprint it and check its path lengths. Nothing was added to the stick, also when the folder goes away in the middle of the copy. |
+| `BRING_IN_STOPPED` | player | You chose **Cancel** while Bring in copied an old save, or closed Nakagawa. Nothing was brought in and nothing of the copy stays. If the computer stops in the middle instead, a hidden folder of the unfinished copy can stay in the saves folder; it is never used as a save. |
 | `DISPLAY_PROGRESS_UNVERIFIED` | report | The runtime's telemetry did not show whether the game set up its display. |
 | `ENTRY_NOT_COMPILED` | report | The executable's entry has no generated function. |
 | `EXITED_ZERO_BEFORE_FRAMEBUFFER_SETUP` | report | The runtime exited cleanly before the game set up its display. |
@@ -323,7 +341,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `GUEST_THREADS_ASLEEP` | report | After presenting frames, every remaining game thread went to sleep (`sceKernelSleepThread`) and nothing was left to wake one, so the runtime ended with status 0 (`GUEST_THREADS_ASLEEP` in its output). |
 | `GUEST_THREADS_ENDED` | report | After presenting frames, every game thread ended, so nothing was left to run and the runtime ended with status 0 (`GUEST_THREADS_ENDED` in its output). |
 | `HEADLESS_UNAVAILABLE` | report | The run needs video output, and none is available. |
-| `HOMEBREW_FOLDER_TAKEN` | player | The homebrew program was not started: the shared Memory Stick already has a `PSP/GAME` folder of its name that another program owns, or one that could not be read. Nakagawa did not seed over that folder. The first shared-stick save copy, if needed, runs earlier and may already have written its own copies and records. Keep the occupied folder intact; don't delete another program's files. |
+| `HOMEBREW_FOLDER_TAKEN` | player | The homebrew program was not started: the shared Memory Stick already has a `PSP/GAME` folder of its name that another program owns, or one that could not be read. The details name the folder and, when its `EBOOT.PBP` gives one, that program's title. A new version picked from the same place as the one before it is not another program. Nakagawa did not seed over that folder. The first shared-stick save copy, if needed, runs earlier and may already have written its own copies and records. Keep the occupied folder intact; don't delete another program's files. |
 | `LAUNCH_DETAILS_UNAVAILABLE` | player | The player could not create the boot-event file it follows the launch with, so the game was not started. |
 | `LAUNCH_FAILED` | report | The runtime exited with an error its output does not name, or could not be started. |
 | `LAUNCH_TIMEOUT` | report | The launch did not finish within its time limit. |
@@ -333,7 +351,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `MANIFEST_MISMATCH` | player | Launch preparation failed with an error about the title's manifest, profile or catalogue entry. |
 | `MEMSTICK_ROOT_REFUSED` | player | The game could not start because Nakagawa refused the Memory Stick folder. Use a separate folder on an internal drive, such as a folder inside Documents. If you set `SR_MEMSTICK`, change it to that folder or remove the setting to use the default. |
 | `MIGRATION_COPY_INCOMPLETE` | player | Named with `SAVES_NOT_MOVED`: the first save move could not complete a copy or verification step, and no more specific code was reported. The old save folders are unchanged. The next launch on the same shared stick can resume from a verified checkpoint or replan if the old saves changed. |
-| `MIGRATION_COPY_MISMATCH` | player | Named with `SAVES_NOT_MOVED`: while the first move was promoting its copies, the staging folder could not be set up, or the staged store did not match the saved plan's fingerprints (a save missing, extra or different). The staged store was not put in place as the stick and stays in the staging folder, and the old save folders are unchanged. |
+| `MIGRATION_COPY_MISMATCH` | player | Named with `SAVES_NOT_MOVED`: while the first move was promoting its copies, the staging folder could not be set up, or the staged store did not match the saved plan's fingerprints (a save missing or different, or an extra file or link that Nakagawa could not set aside). The staged store was not put in place as the stick and stays in the staging folder, and the old save folders are unchanged. |
 | `MIGRATION_DESTINATION_CONFLICT` | player | On its own or with `SAVES_NOT_MOVED`, the move stopped because Nakagawa could not verify the destination: a file already copied may be missing or different, or a folder may be there without a record that the move created it. It does not clear by itself: every start gives the same card until it is cleared by hand. The old per-game folders in `saves` are only read, and they are still your saves; leave them as they are. The steps below delete nothing: they move Nakagawa's own unfinished copies and its record of the move out of the way, so that the next start copies the saves again from the old folders. **To clear it by hand:** (1) Close every Nakagawa window. (2) Copy the whole `saves` folder into a new, empty folder somewhere else, and keep that copy until your saves load in the game. The `saves` folder is `%LOCALAPPDATA%\Nakagawa\saves` on Windows and `~/.local/share/Nakagawa/saves` on Linux (`~/.local/share/nakagawa-recomp/saves` on an [earlier Linux layout](SETUP.md#switching-to-the-new-data-folder)); in portable mode or with `--user-data-root` it is the `saves` folder inside that folder ([what is in it](SETUP.md#your-saves-the-shared-memory-stick)). (3) Open `saves/nakagawa-saves.json` in a text editor, change nothing and close it. Go on only if it says `"state": "moving"`; if the file is missing or says anything else, stop here and choose Copy details when you ask for help. (4) In `saves/.nakagawa-migration` (on Linux, show hidden files to see it), make a new, empty folder named `moved-by-hand`. If that name is taken, use `moved-by-hand-2`, then `moved-by-hand-3`: never use a folder that already exists. (5) With the copy from step 2 kept, move each of these that exists into the new folder, each as one whole folder, not what is inside it: `saves/Memory Stick.moving`, `saves/Memory Stick`, `saves/Kept copies`, `saves/.nakagawa-migration/psp-savedata`. Move nothing else, and rename nothing. (6) Start the game: the move starts again from the old folders. Keep the new folder and the copy from step 2 until you have checked that your saves load. |
 | `MIGRATION_JOURNAL_DAMAGED` | player | Nakagawa could not verify the plan or progress of a save move. For example, the record may disagree with the shared Memory Stick layout, or the marker for files set aside may name a missing folder. Leave the old save folders and any copies in place. |
 | `MIGRATION_JOURNAL_MISSING` | player | The shared Memory Stick is ready, but its first move plan or the folder holding it is missing. The stick can still open. Checking which saves belong to each game returns `MIGRATION_PLAN_UNREADABLE` without writing anything. Actions that need that information stop. Keep the entire saves folder intact. |
@@ -349,15 +367,16 @@ Do not rename, remove or rewrite modules in the original image.
 | `MODULE_SELF_UNLOAD_BEFORE_FRAMEBUFFER_SETUP` | report | The game module unloaded itself before it set up its display. |
 | `NATIVE_RUNTIME_CRASH` | report | The native runtime reported a crash. |
 | `NO_FRAME_SUBMISSIONS` | report | No checked frame reached the presenter. |
+| `OLDER_SAVE_FOUND` | player | The game was not started, because an older Nakagawa saved to its old folder after the saves moved to the shared Memory Stick, and **Play** was pressed before the launcher had said so. Open the game's Saves page and choose **Bring in**, or choose **Play anyway** to start without that save. |
 | `PROCESS_SPAWN_FAILED` | player | The game could not be started: a last check before start refused it, or the operating system did not start the process. |
 | `RUNTIME_ARGUMENT_FAILURE` | report | The runtime refused its launch arguments. |
 | `RUNTIME_ELF_REJECTED` | report | The runtime refused the executable's load layout. |
-| `RUNTIME_ERROR_EXIT` | player | The game's process exited with a non-zero code at or after 500 ms, without naming a stop boundary. |
+| `RUNTIME_ERROR_EXIT` | player | The game's process exited with a non-zero code at or after 500 ms, without naming a stop boundary. On Android, exit 126 or 127 without a boot event is `RUNTIME_PREMATURE_EXIT` instead. |
 | `RUNTIME_INPUT_UNAVAILABLE` | report | The runtime could not read a packaged input. |
 | `RUNTIME_NOT_FOUND` | player | Preparing the launch failed. The game program or its settings may be unavailable, or the recorded source image or staged files may no longer be at their saved paths. Read the card and **Copy details** before rebuilding. If this followed a move, keep the old folder and check the saved paths. |
 | `RUNTIME_NO_NEW_FRAMES` | player | The game presented no new frame for a long stretch, and it was stopped from the stall notice. |
 | `RUNTIME_NO_PICTURE` | player | The game kept presenting frames, but every one was dark for a long stretch, and it was stopped from the stall notice. |
-| `RUNTIME_PREMATURE_EXIT` | player | The game's process exited under 500 ms after starting, with a non-zero exit code or before the game presented its first frame, without a named stop boundary. A clean exit 0 after the first frame is a short successful run, not this code. |
+| `RUNTIME_PREMATURE_EXIT` | player | The game's process exited under 500 ms after starting, with a non-zero exit code or before the game presented its first frame, without a named stop boundary. A clean exit 0 after the first frame is a short successful run, not this code. On Android, also exit 126 (the title's files were refused) or 127 (the title did not start: its library could not be loaded, or its process ID could not be recorded) at any time, when the game wrote no boot event. |
 | `RUNTIME_SEMANTIC_BOUNDARY` | report, player | The game reached a feature Nakagawa does not run; the [stop boundary](#stop-boundaries) names it. |
 | `RUNTIME_START_TIMEOUT` | player | The game's process wrote no boot event within the start time limit, so the player stopped it. |
 | `RUNTIME_TRACE_UNAVAILABLE` | report | The runtime could not read a usable reference trace. |
@@ -368,17 +387,19 @@ Do not rename, remove or rewrite modules in the original image.
 | `SAVES_CLAIMS_IO` | player | The claims record could not be read or written, or memory ran out while handling it. A write goes through a temporary file and a rename, so the record is never left half written: it is as it was or fully replaced. A failed write may still have created the claims folder. |
 | `SAVES_CLAIMS_NAME_REFUSED` | player | A game name, disc ID, stick path or record file name was refused because the claims record cannot hold it (not printable ASCII, containing `/`, `\` or `:`, too long, a path with an empty, `.` or `..` part, or a file not named `<disc ID>.json` for its own disc ID). Nothing was written to the record for this request. |
 | `SAVES_CLAIMS_NEWER` | player | A later version of Nakagawa wrote the claims record (its schema version is above this build's), so it is left as it is and never replaced. Use that newer version, or update this one. |
-| `SAVES_LAYOUT_ABSENT` | player | The saves folder has no layout record (`nakagawa-saves.json`): there is no record to say whether a first move took place. If a shared stick or migration staging folder already exists, leave it in place. By itself this is not damage, and reading it changed nothing. |
+| `SAVES_LAYOUT_ABSENT` | player | The saves folder has no layout record (`nakagawa-saves.json`) and no shared `Memory Stick` folder: no first move has finished there. If a migration staging folder already exists, leave it in place. By itself this is not damage, and reading it changed nothing. |
 | `SAVES_LAYOUT_DAMAGED` | player | The shared Memory Stick record is a folder or is invalid (empty, malformed, too large, out of range or inconsistent). The same code applies if the record says the stick is ready but its folder is missing or is not a plain folder. Nakagawa keeps the record and does not start the game. Keep the entire saves folder intact and choose **Copy details** when asking for help. A newer record has its own code, `SAVES_LAYOUT_NEWER`. |
 | `SAVES_LAYOUT_INVALID` | player | A layout operation was refused for the input or state it was given, not for what is on the disk: no saves folder, a folder name or text the record cannot hold, or an action not allowed now (for example leaving a folder out after the plan is frozen or the stick is ready). The refusal itself writes nothing, but a call that leaves out several folders may already have written the records of the folders listed before the refused one. |
 | `SAVES_LAYOUT_IO` | player | The saves folder's layout record (`nakagawa-saves.json`) is there but cannot be opened or read, for example because another program holds it, or the saves folder's paths, lock or layout record cannot be used. Actions that require the shared stick stop. A read refusal leaves the record intact; a write or sync failure can occur after it has changed. Keep the entire saves folder, record and any copies in place. |
 | `SAVES_LAYOUT_NEWER` | player | A later version of Nakagawa wrote the layout record (its schema version is above this build's), so it is left as it is and never replaced, and no game starts on the shared stick. Use that newer version, or update this one. |
+| `SAVES_LAYOUT_RECORD_MISSING` | player | The saves folder holds a shared `Memory Stick` folder but not its record, `nakagawa-saves.json`, for example because only `Memory Stick` was copied from another computer. No game starts, and every action of the **Saves** page that would use the game's old folder refuses, because that folder may hold older saves. The card and the **Saves** page name the folder the file belongs in. Put the file back, or copy the whole `saves` folder again. Nakagawa changes nothing and does not make a new record. |
 | `SAVES_MOVE_CANCELLED` | player | **Cancel** was chosen while the saves were being moved to the shared Memory Stick. The game does not start and the player returns to the library without an error card. The next launch using the same shared Memory Stick can resume from a verified checkpoint; if the old saves changed, the player can set the unfinished copy aside and plan it again. |
-| `SAVES_NOT_MOVED` | player | The game was not started because its saves on the shared Memory Stick could not be made ready; the details name the reason (a `MIGRATION_*` or `SAVES_LAYOUT_*` code). The card names what helps for `SAVES_LAYOUT_NEWER`, `SAVES_LAYOUT_DAMAGED`, `MIGRATION_NO_SPACE`, `MIGRATION_JOURNAL_DAMAGED`, `MIGRATION_DESTINATION_CONFLICT` and `MIGRATION_PATH_TOO_LONG`, and for the old save folders it names; for any other reason it does not say what changed, since a move can stop with its own copies and records already written. While the move is under way, Restore, Add a save and Remove with saves on the Saves page refuse with this code. |
+| `SAVES_NOT_MOVED` | player | The game was not started because its saves on the shared Memory Stick could not be made ready; the details name the reason (a `MIGRATION_*` or `SAVES_LAYOUT_*` code). The card names what helps for `SAVES_LAYOUT_NEWER`, `SAVES_LAYOUT_DAMAGED`, `SAVES_LAYOUT_RECORD_MISSING`, `SAVES_STICK_NOT_WRITABLE`, `MIGRATION_NO_SPACE`, `MIGRATION_JOURNAL_DAMAGED`, `MIGRATION_DESTINATION_CONFLICT` and `MIGRATION_PATH_TOO_LONG`, and for the old save folders it names; for any other reason it does not say what changed, since a move can stop with its own copies and records already written. While the move is under way, Restore, Add a save and Remove with saves on the Saves page refuse with this code. |
 | `SAVES_OWNERSHIP_INVALID` | player | The Saves page asked which saves belong to a game with input the check refuses: no saves folder, no game list or too many games, an unknown game index, or an invalid library game entry. The details say which. Nothing was read or changed. |
 | `SAVES_OWNERSHIP_IO` | player | Memory ran out while working out which saves on the ready stick belong to a game. It is a read only check: nothing was changed, and the Saves page refuses its actions until it can run. |
 | `SAVES_STICK_NOT_READY` | player | Working out which saves belong to a game needs a ready shared Memory Stick: the saves folder could not be resolved, the layout record is not readable or not ready (the details name its `SAVES_LAYOUT_*` code when it is not readable), or the stick folder is not a plain folder. Nothing was changed. |
-| `SAVES_STICK_UNREADABLE` | player | The ready stick could not be walked safely, so none of its saves are classified: a folder could not be listed, or an entry is a link, has a name the move refuses, two names differ only in ASCII case, a path is too long to record, or the stick holds too many units. Nothing was changed. |
+| `SAVES_STICK_NOT_WRITABLE` | player | The game was not started because Nakagawa could not make a file in the shared `Memory Stick` folder or in its `PSP/SAVEDATA`, so the game could not have saved. This can happen when the folder was restored from a backup and belongs to another user. The card names the folder. Make sure you can change files in it, then start the game again. No save was changed. |
+| `SAVES_STICK_UNREADABLE` | player | The ready stick could not be walked safely, so none of its saves are classified: a folder could not be listed, `PSP`, `PSP/SAVEDATA` or `PSP/GAME` is a link or is there under two spellings, or the stick holds too many units. The log names the folder. Any other odd entry (a link, a name such as `notes.`, two names that differ only in ASCII case, a path too long to record) is only left out, by name. Nothing was changed. |
 | `STAGED_EXECUTABLE_INVALID` | player | Launch preparation refused the staged executable or the information needed to validate it; read the card for the specific reason. A missing staged EBOOT can instead stop preparation with `RUNTIME_NOT_FOUND`. Check the saved source and prepared paths before staging the disc again. |
 | `STICK_IN_USE` | player | Another game, or another copy of Nakagawa, has the shared Memory Stick, so this game was not started or the Saves page change was refused. The card names the running game when it can; close it and try again. |
 | `TITLE_DATA_MISSING` | player | The data folder the title manifest names was not found when the game was launched. |
@@ -402,7 +423,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `ANDROID_NDK_MISSING` | player | Build for Android: Google's Android NDK, at the version the app is built with, is not installed. Nakagawa does not download it; the dialog says how to install it. |
 | `ANDROID_NDK_UNUSABLE` | player | Build for Android: the NDK named for the build has no Clang for the app's arm64 target. |
 | `ANDROID_SDL3_HEADERS_MISSING` | player | Build for Android: SDL3's headers were not found beside the build tools. |
-| `BUILD_LIBRARIES_MISSING` | route | A Linux package build was asked for on a system without SDL3's or Vulkan's development files (headers and link libraries), which a game is compiled and linked against. The message names each missing piece and the package that provides it, or the [container route](SETUP.md#build-games-on-a-read-only-system) on a system whose own files are read-only. When the check of Vulkan's files could not give an answer (no Make or compiler, a Makefile or `LIBS` that Make or the shell cannot read, or a link that reports neither a definition nor an unresolved reference of the loader's entry point `vkGetInstanceProcAddr`), the message says so and why; a check with no answer never passes. Nothing was generated or compiled. `nk_cli.py build-package` reports it as a failed `preflight`, which the player shows as "Build not started". |
+| `BUILD_LIBRARIES_MISSING` | route | A Linux package build was asked for on a system without SDL3's or Vulkan's development files (headers and link libraries), which a game is compiled and linked against. The message names each missing piece and the package that provides it, or the [container route](SETUP.md#build-games-on-a-read-only-system) on a system whose own files are read-only. When Vulkan's files could not be checked (no Make or compiler, a build folder that cannot be written, a Makefile or `LIBS` that Make or the shell cannot read, or a compiler or linker that stops for another reason), that is not this code: the planner prints `BUILD_LIBRARIES_UNCHECKED:` with the reason on a line of its own, and the build goes on and names the fault itself. Nothing was generated or compiled. `nk_cli.py build-package` reports it as a failed `preflight`, which the player shows as "Build not started". |
 | `BUILD_TOOLCHAIN_MISSING` | player | Python, GCC or Make, which build a game, was not found where the player looks. The card names the first one missing and, on Linux, the package that provides it; its details say where it was looked for. On a Linux system whose own files are read-only (SteamOS, Fedora Silverblue), it names the [container route](SETUP.md#build-games-on-a-read-only-system) instead. |
 | `BUILD_TOOLS_BLOCKED` | player | Build, or Settings > Notices, found something in the downloaded build tools folder that downloading the tools again cannot replace: a folder where a tool's file belongs, a file where a folder belongs, or a link or junction inside the folder (the whole folder may be moved and replaced by a link or junction; a link to a folder that cannot be found is reported here too). No download was offered and nothing was changed. The card names the folder and the path; moving that item away, or Remove build tools in Settings, clears it. For a link to a folder that cannot be found, the card leads with connecting the drive the folder is on, then Try again where the card offers it (a build for this PC), and names Remove build tools for a folder that is gone (#4562). |
 | `BUILD_TOOLS_UNCHECKED` | player | Build, or Settings > Notices, could not finish checking the downloaded build tools: a file or folder in the build tools folder could not be read (access denied, a disconnected drive), or `installed.json` lists more files than the player checks or a GCC version it cannot read. Nothing was downloaded or changed. The card names the folder and what stopped the check, and Build offers Try again; for a record past the player's limits, which every check finds again, the card points to Remove build tools instead and offers no Try again (#4562). |
@@ -434,16 +455,19 @@ Do not rename, remove or rewrite modules in the original image.
 | `ERROR_UNKNOWN` | player | The player raised an error without a code. This is a defect in the player. |
 | `FACTORY_RESET_BUSY` | player | Factory reset has to wait for a running operation. |
 | `FACTORY_RESET_FAILED` | player | Factory reset did not finish. |
-| `FACTORY_RESET_UNVERIFIED_ROOT` | player | Factory reset could not establish that it can move the data folders safely. Nothing was moved. |
+| `FACTORY_RESET_UNVERIFIED_ROOT` | player | Factory reset could not establish that it can move the data folders safely. Nothing was moved. The card names the folders in use and, except on Android, offers **Open data folder**. |
 | `FOLDER_OPEN_FAILED` | player | A folder could not be opened. |
 | `HASH_MISMATCH` | player | A download did not match its pinned SHA-256. |
 | `HOMEBREW_KEPT_COPY_NOT_DELETED` | player | **Delete kept copy** could not remove a homebrew program's kept copy; the message says why. |
 | `INSTALL_CANCELLED` | player | The prerequisite install was cancelled. |
 | `INTERNAL_ERROR` | decrypt, disc, player | A C engine returned a result it has no name for. This is a defect in Nakagawa. |
-| `LIBRARY_TITLE_NOT_FOUND` | player | A disc's add to the library reported success, but its title could not be found there afterward, so the game was not started. |
+| `LIBRARY_TITLE_NOT_FOUND` | player | A disc's add to the library reported success, but its title could not be found there afterward, so the game was not started. Also shown when **Try again** or **Restart game** on an error card is chosen after the game has left the library. |
 | `LIBRARY_WRITE_FAILED` | player | The library could not be saved. |
 | `LINK_OPEN_FAILED` | player | A web link could not be opened in the browser. |
 | `MANIFEST_INVALID` | player | A prerequisite's pinned download entry (URL, size or SHA-256) is invalid. |
+| `N3DS_DEVKITPRO_INCOMPLETE` | route | Build for 3DS: devkitPro is there, but files of its 3DS Development package are missing. The message names them. |
+| `N3DS_DEVKITPRO_MISSING` | route | Build for 3DS: devkitPro, which compiles the game for the console, was found neither in the folder `DEVKITPRO` names nor where its installer puts it. Nakagawa does not download it. |
+| `N3DS_SDL3_MISSING` | route | Build for 3DS: no SDL3 built for the 3DS was named, or the named folder lacks its header or library. |
 | `NEWS_HTTP_STATUS` | player | The news host answered with an HTTP status other than 200. |
 | `NEWS_INVALID` | player | The news feed is not a valid project news file; nothing was changed. |
 | `NEWS_NOT_REACHED` | player | The news host did not answer. |
@@ -470,12 +494,13 @@ Do not rename, remove or rewrite modules in the original image.
 | `SAVES_BACKUP_FAILED` | player | A title's saves could not be backed up. |
 | `SAVES_PICKER_FAILED` | player | The folder picker for adding a save could not open. |
 | `SAVES_RESTORE_FAILED` | player | Nakagawa refused the backup or could not finish restoring it. Read the card before retrying: if the swap could not be undone, the old saves are in the folder it names. On a shared stick the message can report a partial restore. Keep the backup and any copies left aside, and don't save new progress until you have found the expected save. |
+| `SAVES_SET_ASIDE_FAILED` | player | A save the game could not use was not set aside. It is where it was, unless the card says that Nakagawa puts it back the next time it opens your saves. |
 | `SIZE_MISMATCH` | player | A download is not the size its manifest lists. |
 | `SPAWN_FAILED` | player | A tool process could not be started. |
 | `SWEEP_REPORT_INVALID` | library | A sweep run's report has no failure class. |
 | `SWEEP_ROUTE_FAILED` | library | A sweep run wrote no report. |
 | `SWEEP_TIME_BUDGET` | library | A sweep run ended at its time budget. |
-| `TEXTURE_PACK_PICKER_FAILED` | player | The folder picker for choosing a game's texture pack could not open, or returned a folder too deep to read. |
+| `TEXTURE_PACK_PICKER_FAILED` | player | The folder or file picker for choosing a game's texture pack could not open, or returned a path too deep to read. |
 | `TITLE_SETTINGS_FULL` | player | A game's play setting was not saved: the list of per-game settings is full, even after the settings of discs no longer in the library were dropped. Nothing was changed. |
 | `TITLE_TIME_BUDGET` | library | A library build ended at the title's time budget; `failed_stage` names the stage that was running. |
 | `TOOLS_IN_USE` | player | The build tools are in use and cannot be removed now. |
@@ -540,14 +565,20 @@ Do not rename, remove or rewrite modules in the original image.
 
 When a running game reaches something Nakagawa does not run, the runtime stops it at a
 named boundary and the player's problem report says `RUNTIME_SEMANTIC_BOUNDARY`. The boundary
-name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<name>`.
+name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<name>`. That spelling is
+the stop's name everywhere in the player. The log line of an `aot-return-` or `resume-` stop spells it
+in capitals (`SEMANTIC_BOUNDARY: AOT_RETURN_TARGET_MISMATCH`); the player reads both as one name.
 
 | Boundary | Issue | Meaning |
 | --- | --- | --- |
+| `aot-return-scope-corrupt` | 1034 | A guest callback or interrupt handler returned with the calls of the code it interrupted changed. This is a defect in Nakagawa. |
+| `aot-return-scope-pop` | 1034 | A guest callback or interrupt handler ended a call that belongs to the code it interrupted. This is a defect in Nakagawa. |
 | `aot-return-target-mismatch` | 1034 | A translated function returned to an address that is neither its caller's resume point nor the resume point of an enclosing call. |
+| `aot-return-tracking-corrupt` | 1034 | A translated call ended and the runtime's record of it was gone. This is a defect in Nakagawa. |
+| `aot-return-tracking-unavailable` | 1034 | The host had no memory for the record of another nested call. |
 | `display-unsupported` | 4545 | The game window cannot use the display: it offers no picture mode the window can show the game, its pause menu and its HUD in (a display set to HDR only, for example), its picture modes lack a use the window draws with, or their list kept changing while it was read. At the start no window opens and the game does not start; while the game runs, the display changed or the window moved to such a display. The runtime prints `DISPLAY_UNSUPPORTED`; the launcher's card says the game can't be shown on this display and to try HDR off or another display. |
 | `graphics-device-lost` | 3741 | The graphics device was lost (the driver may have reset) or presenting could not recover, so no more frames can be shown. The runtime prints `RENDERER_LOST` and stops as a closed window does; the launcher's card says the graphics device was lost. |
-| `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
+| `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. While a VBLANK handler of the game is enabled, the run ends only after the handler ran on 64 VBLANKs with nothing else ahead and no thread became ready, and the line says that it ran. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
 | `host-fiber-stack-bounds-unavailable` | 118 | The dispatcher could not measure the host fiber stack before a nested guest call. |
 | `host-fiber-stack-exhausted` | 118 | A nested guest call would leave less than the 128 KiB safety margin on the host fiber stack. |
 | `incomplete-executable-span` | 118 | An instruction fetch ran past the end of an executable span. |
@@ -559,6 +590,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | `misaligned-guest-memory-access` | 118 | The game made a misaligned memory access. |
 | `null-code-pointer` | 1375 | The game jumped to address 0, a null code pointer. |
 | `null-data-pointer` | 363 | The game read or wrote through a null pointer. |
+| `resume-fault` | 2172 | A thread restored from a direct save state (a developer switch) could not go on where it was saved. |
 | `target-not-executable` | 118 | The game jumped to an address outside executable code. |
 | `unsupported-import-<name>` | 308 | The game called the system function `<name>`, which Nakagawa does not provide. The runtime's stop line and boot event cite 1139 instead for a `sceNetAdhoc` function, and 4323 for another `sceNet`, `sceHttp` or `sceSsl` function. |
 | `unsupported-interpreter-form` | 118 | The interpreter met an instruction form it does not run. |

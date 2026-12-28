@@ -28,12 +28,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Scratch root for the files this test writes: the checkout's build/ by default, or
- * the BUILD_ROOT the Makefile passes as -DSR_SELFTEST_BUILD_ROOT, so a scratch run never
- * touches the checkout. */
-#ifndef SR_SELFTEST_BUILD_ROOT
-#define SR_SELFTEST_BUILD_ROOT "build"
-#endif
+/* A file in this run's own temporary folder, so that two runs at once in one checkout never share
+ * one; the folder goes at exit. The name lives as long as the block that asks for it. */
+#define RUN_FILE(leaf) run_file((char[NK_MAX_PATH]){0}, (leaf))
+static const char *run_file(char *out, const char *leaf) {
+    int written = snprintf(out, NK_MAX_PATH, "%s/%s", native_test_get_root(), leaf);
+    assert(written > 0 && written < NK_MAX_PATH);
+    return out;
+}
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <direct.h>
@@ -79,7 +81,11 @@ static void test_controller_name(void) {
         {"Xbox Elite Wireless Controller", 0x1234, 0x0b05, "Xbox Elite Wireless Controller"},
         {"Xbox Elite Wireless Controller", 0, 0, "Xbox Elite Wireless Controller"},
         {"Studio Pad", 0, 0, "Studio Pad"},
+        /* 02ff stands for any Xbox One pad that comes through XInput, an Elite Series 2 on a
+           USB cable among them (#4312): no name may be made from it. */
         {"Xbox One Controller", 0x045e, 0x02ff, "Xbox One Controller"},
+        {NULL, 0x045e, 0x02ff, ""},
+        {"", 0x045e, 0x02ff, ""},
         /* Unnamed pads use the localized fallback in each UI context. */
         {NULL, 0, 0, ""},
         {"", 0, 0, ""},
@@ -108,7 +114,7 @@ static void test_default_load(void) {
     }
 
     /* Point to non-existent file */
-    NkResult res = input_settings_load(&state, SR_SELFTEST_BUILD_ROOT "/nonexistent_profile_12345.json");
+    NkResult res = input_settings_load(&state, RUN_FILE("nonexistent_profile_12345.json"));
     assert(res == NK_OK);
     assert(!state.loaded_from_file);
     assert(!state.has_load_diagnostic);
@@ -372,7 +378,7 @@ static void test_pad_button_names_are_plain(void) {
 static void test_corrupt_file_load_diagnostic(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 2: Corrupt file gives defaults + diagnostic...\n");
 
-    const char *corrupt_path = SR_SELFTEST_BUILD_ROOT "/test_corrupt_profile.json";
+    const char *corrupt_path = RUN_FILE("test_corrupt_profile.json");
     FILE *f = fopen(corrupt_path, "wb");
     assert(f != NULL);
     fputs("{\n  \"schema_version\": 999,\n  \"invalid\": true\n}\n", f);
@@ -552,7 +558,7 @@ static void test_conflict_detection(void) {
     assert(strcmp(state.note, "PSP Cross now uses B (Circle), not A (Cross).") == 0);
     assert(state.dirty);
     assert(nk_input_profile_validate(&state.profile, diag, sizeof(diag)) == NK_OK);
-    const char *tmp_save = SR_SELFTEST_BUILD_ROOT "/test_conflict_save.json";
+    const char *tmp_save = RUN_FILE("test_conflict_save.json");
     assert(input_settings_save(&state, tmp_save) == NK_OK);
     assert(!state.dirty);
     remove(tmp_save);
@@ -693,12 +699,113 @@ static void test_mouse_aim_settings(void) {
  * it opens and closes, it is the keyboard and mouse's to reset, and what it sets
  * is what a launched game is handed and what moves that game's stick.
  * -------------------------------------------------------------------------- */
+/* The second stick's buttons on the Controls page (#1791). */
+static void test_second_stick_page(void) {
+    printf("[INPUT_SETTINGS_TEST] Second stick page: choosing, steps, reset, a game's own (#1791)...\n");
+    InputSettingsState state;
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
+    char path[512];
+    snprintf(path, sizeof(path), "%s/second_stick_profile.json", native_test_get_root());
+    remove(path);
+    input_settings_init(&state);
+    snprintf(state.profile_path, sizeof(state.profile_path), "%s", path);
+
+    /* None at first; > goes through every button a direction may press, once, and round to none. */
+    assert(!input_settings_second_stick_on(&state) &&
+           input_settings_second_stick_button(&state, NK_PSP_STICK_UP) == NULL);
+    uint32_t seen = 0u;
+    for (int i = 0; i < NK_PSP_BTN_COUNT - 2; i++) {
+        assert(input_settings_step_second_stick_button(&state, NK_PSP_STICK_UP, 1));
+        const int control = state.profile.second_stick.control[NK_PSP_STICK_UP];
+        assert(control > 0 && nk_second_stick_can_press((NkPspButton)(control - 1)));
+        assert((seen & (1u << control)) == 0u);
+        seen |= 1u << control;
+        assert(strcmp(input_settings_second_stick_button(&state, NK_PSP_STICK_UP),
+                      input_settings_control_name(control - 1)) == 0);
+        /* < goes back to where it was. */
+        assert(input_settings_step_second_stick_button(&state, NK_PSP_STICK_UP, -1) &&
+               input_settings_step_second_stick_button(&state, NK_PSP_STICK_UP, 1) &&
+               state.profile.second_stick.control[NK_PSP_STICK_UP] == control);
+    }
+    assert(input_settings_second_stick_on(&state) && state.dirty);
+    assert(input_settings_step_second_stick_button(&state, NK_PSP_STICK_UP, 1) &&
+           !input_settings_second_stick_on(&state));
+    assert(!input_settings_step_second_stick_button(&state, (NkPspStickDir)4, 1) &&
+           !input_settings_step_second_stick_button(NULL, NK_PSP_STICK_UP, 1));
+
+    /* The two points, in steps of 5%, never touch, and a corner still presses both ways. */
+    assert(NK_SECOND_STICK_THRESHOLD_MAX * 100 / 32767 < 71 &&
+           NK_SECOND_STICK_THRESHOLD_MAX == (INPUT_SECOND_STICK_THRESHOLD_MAX_PERCENT * 32767 + 99) / 100);
+    int steps = 0;
+    while (input_settings_step_second_stick_deadzone(&state, 1)) steps++;
+    assert(steps == 3 && state.profile.second_stick.deadzone * 100 / 32767 == 45);
+    assert(!input_settings_step_second_stick_threshold(&state, -1));
+    while (input_settings_step_second_stick_threshold(&state, 1)) {}
+    assert(state.profile.second_stick.threshold * 100 / 32767 == 70 &&
+           state.profile.second_stick.threshold < 23170);
+    assert(input_settings_step_second_stick_deadzone(&state, 1));
+    while (input_settings_step_second_stick_deadzone(&state, -1)) {}
+    assert(state.profile.second_stick.deadzone * 100 / 32767 == 10);
+    while (input_settings_step_second_stick_threshold(&state, -1)) {}
+    assert(state.profile.second_stick.threshold * 100 / 32767 == 15);
+    assert(nk_input_profile_validate(&state.profile, diag, sizeof(diag)) == NK_OK);
+    /* Back up the same way, onto the defaults. */
+    for (int i = 0; i < 7; i++) assert(input_settings_step_second_stick_threshold(&state, 1));
+    for (int i = 0; i < 4; i++) assert(input_settings_step_second_stick_deadzone(&state, 1));
+    assert(!nk_input_profile_uses_second_stick(&state.profile));
+
+    /* The mouse on the buttons opens them while none is chosen, and only then. */
+    input_settings_open_aim(&state);
+    input_settings_toggle_aim_second_stick(&state);
+    assert(state.profile.aim.second_stick && input_settings_second_stick_is_open(&state) &&
+           input_settings_aim_is_open(&state));
+    assert(input_settings_step_second_stick_button(&state, NK_PSP_STICK_LEFT, 1));
+    input_settings_close_second_stick(&state);
+    assert(!input_settings_second_stick_is_open(&state) && input_settings_aim_is_open(&state));
+    input_settings_toggle_aim_second_stick(&state);
+    input_settings_toggle_aim_second_stick(&state);
+    assert(state.profile.aim.second_stick && !input_settings_second_stick_is_open(&state));
+
+    /* Written with the mapping, and read back by a new run; the page opens on the mapping. */
+    input_settings_open_second_stick(&state);
+    /* Another device's bindings are another page: the buttons don't stay over them. */
+    input_settings_set_device(&state, INPUT_DEVICE_KEYBOARD);
+    assert(!input_settings_second_stick_is_open(&state) && !input_settings_aim_is_open(&state));
+    input_settings_open_second_stick(&state);
+    assert(input_settings_flush(&state) == NK_OK && !input_settings_second_stick_is_open(&state));
+    InputSettingsState again;
+    input_settings_init(&again);
+    assert(input_settings_load(&again, path) == NK_OK);
+    assert(again.profile.second_stick.control[NK_PSP_STICK_LEFT] == NK_PSP_BTN_UP + 1 &&
+           again.profile.aim.second_stick);
+
+    /* One game's own: it starts from the global one, and its changes stay its own. */
+    assert(input_settings_set_scope(&again, "TEST00005"));
+    assert(input_settings_step_second_stick_button(&again, NK_PSP_STICK_RIGHT, 1));
+    assert(input_settings_set_scope(&again, NULL));
+    assert(again.profile.second_stick.control[NK_PSP_STICK_RIGHT] == 0);
+    assert(input_settings_resolve_for_disc(&again, "TEST00005", diag, sizeof(diag))
+               ->second_stick.control[NK_PSP_STICK_RIGHT] == NK_PSP_BTN_UP + 1);
+
+    /* The controller's defaults clear the second stick, the keyboard and mouse's what the mouse
+       does; neither touches the other's. */
+    input_settings_set_device(&again, INPUT_DEVICE_KEYBOARD);
+    input_settings_reset_device_to_defaults(&again);
+    assert(!again.profile.aim.second_stick && input_settings_second_stick_on(&again));
+    again.profile.aim.second_stick = true;
+    input_settings_set_device(&again, INPUT_DEVICE_CONTROLLER);
+    input_settings_reset_device_to_defaults(&again);
+    assert(again.profile.aim.second_stick && !input_settings_second_stick_on(&again));
+    remove(path);
+    printf("[INPUT_SETTINGS_TEST] Second stick page PASSED!\n");
+}
+
 static void test_mouse_aim_page(void) {
     printf("[INPUT_SETTINGS_TEST] Mouse aiming page: steps, open and close, reset, handoff (#1791)...\n");
     InputSettingsState state;
     char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
     char file_path[512];
-    snprintf(file_path, sizeof(file_path), "%s/mouse_aim_page_profile.json", SR_SELFTEST_BUILD_ROOT);
+    snprintf(file_path, sizeof(file_path), "%s/mouse_aim_page_profile.json", native_test_get_root());
     remove(file_path);
     input_settings_init(&state);
     snprintf(state.profile_path, sizeof(state.profile_path), "%s", file_path);
@@ -905,7 +1012,7 @@ static void test_reset_to_defaults(void) {
 static void test_save_load_roundtrip(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 7: Save/load round trip...\n");
 
-    const char *tmp_file = SR_SELFTEST_BUILD_ROOT "/test_roundtrip_profile.json";
+    const char *tmp_file = RUN_FILE("test_roundtrip_profile.json");
     InputSettingsState state;
     input_settings_init(&state);
 
@@ -971,10 +1078,10 @@ static void test_sr_padscript_semantics_untouched(void) {
 
     /* Path resolution helper resolves correctly under environment overrides */
     char path_buf[512] = {0};
-    test_setenv("NK_INPUT_PROFILE", SR_SELFTEST_BUILD_ROOT "/override_profile.json");
+    test_setenv("NK_INPUT_PROFILE", RUN_FILE("override_profile.json"));
     NkResult res = nk_input_profile_resolve_path(path_buf, sizeof(path_buf));
     assert(res == NK_OK);
-    assert(strcmp(path_buf, SR_SELFTEST_BUILD_ROOT "/override_profile.json") == 0);
+    assert(strcmp(path_buf, RUN_FILE("override_profile.json")) == 0);
 
     test_setenv("NK_INPUT_PROFILE", NULL);
     test_setenv("SR_PADSCRIPT", NULL);
@@ -1042,6 +1149,325 @@ static void test_env_clearing_consistency(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 8b PASSED!\n");
 }
 
+/* ---- Setting up a controller SDL has no layout for (#2576) ---- */
+
+/* One recorded move of a joystick: 'b' button index down/up, 'h' hat value, 'a' axis value, then
+ * how long until the next one. */
+typedef struct { char kind; int index; int value; int ms; } PadMove;
+
+static void pad_play(InputSettingsState *state, const PadMove *moves, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        const PadMove *m = &moves[i];
+        if (m->kind == 'b') input_settings_pad_setup_button(state, m->index, m->value != 0);
+        else if (m->kind == 'h') input_settings_pad_setup_hat(state, m->index, (uint8_t)m->value);
+        else if (m->kind == 'a') input_settings_pad_setup_axis(state, m->index, (int16_t)m->value);
+        for (int t = 0; t < m->ms; t += 16) input_settings_pad_setup_tick(state, 16);
+    }
+}
+#define PAD_PLAY(state, moves) pad_play((state), (moves), sizeof(moves) / sizeof((moves)[0]))
+#define PAD_IS(state, step_, kind_, index_) \
+    assert((state)->pad_setup.source[step_].kind == INPUT_PAD_SOURCE_##kind_ && \
+           (state)->pad_setup.source[step_].index == (index_))
+
+static void pad_wait(InputSettingsState *state, int ms) {
+    for (int t = 0; t < ms; t += 16) input_settings_pad_setup_tick(state, 16);
+}
+
+static void pad_press(InputSettingsState *state, int button) {
+    const int step = state->pad_setup.step;
+    const PadMove press[] = {{'b', button, 1, 80}, {'b', button, 0, 200}};
+    PAD_PLAY(state, press);
+    assert(state->pad_setup.step == step + 1);
+}
+
+static void pad_skip_to(InputSettingsState *state, int step) {
+    while (state->pad_setup.step < step) assert(input_settings_pad_setup_skip(state));
+}
+
+/* A whole controller: a hat for the D-pad, triggers that rest at -1 and also press a button, a
+ * stick whose Y runs the other way and that rests off its middle, and a stick click skipped. */
+static void test_pad_setup_whole_controller(void) {
+    static InputSettingsState state;
+    char line[NK_PAD_MAPPING_LINE_MAX];
+    input_settings_init(&state);
+    printf("[INPUT_SETTINGS_TEST] A controller with no known layout is set up...\n");
+    assert(!input_settings_pad_setup_start(&state, "", "Pad", 6, 12, 1));
+    assert(!input_settings_pad_setup_start(&state, "0300", "Pad", 0, 0, 0));
+    assert(!input_settings_pad_setup_active(&state));
+    assert(input_settings_start_capture(&state, INPUT_CONTROL_BTN_CROSS));
+    assert(input_settings_pad_setup_start(&state, "030000001234000001000000aabbccdd",
+                                          " Odd,\nPad ", 6, 12, 1));
+    assert(input_settings_pad_setup_active(&state) && !input_settings_is_capturing(&state));
+
+    /* At rest: the triggers (2 and 5) at an end, a stick 3000 off, jittering. */
+    const PadMove rest[] = {{'a', 2, -32768, 0}, {'a', 5, -32768, 0}, {'a', 3, 3000, 500},
+                            {'a', 3, 3400, 300}, {'a', 3, 2900, 300}};
+    PAD_PLAY(&state, rest);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);
+    assert(state.pad_setup.step == INPUT_PAD_STEP_SOUTH);
+    assert(!input_settings_pad_setup_can_skip(&state) && !input_settings_pad_setup_skip(&state));
+    assert(!input_settings_pad_setup_line(&state, "Linux", line, sizeof(line)));
+    pad_press(&state, 1);
+    assert(!input_settings_pad_setup_skip(&state));   /* the button that goes back, too */
+
+    /* The first one again is no answer, and says why. */
+    const PadMove again[] = {{'b', 1, 1, 80}, {'b', 1, 0, 200}};
+    PAD_PLAY(&state, again);
+    assert(state.pad_setup.step == INPUT_PAD_STEP_EAST);
+    assert(state.pad_setup.note == INPUT_PAD_SETUP_NOTE_TAKEN);
+    pad_press(&state, 2);
+    assert(state.pad_setup.note == INPUT_PAD_SETUP_NOTE_NONE);
+    pad_press(&state, 0);
+    pad_press(&state, 3);
+    static const int bits[4] = {1, 4, 8, 2};          /* up, down, left, right */
+    for (int i = 0; i < 4; i++) {
+        /* Left slides through a corner on its way. */
+        const PadMove hat[] = {{'h', 0, bits[i], 60}, {'h', 0, i == 2 ? 9 : bits[i], 30},
+                               {'h', 0, 0, 200}};
+        PAD_PLAY(&state, hat);
+        assert(state.pad_setup.source[INPUT_PAD_STEP_DPAD_UP + i].hat_bit == bits[i]);
+    }
+    pad_press(&state, 4);
+    pad_press(&state, 5);
+    /* Each trigger presses its button early on the way down. */
+    for (int t = 0; t < 2; t++) {
+        const int axis = t ? 5 : 2;
+        const PadMove pull[] = {{'a', axis, -20000, 20}, {'b', 6 + t, 1, 0}, {'a', axis, 32767, 60},
+                                {'a', axis, -10000, 20}, {'b', 6 + t, 0, 0}, {'a', axis, -32768, 200}};
+        PAD_PLAY(&state, pull);
+        PAD_IS(&state, INPUT_PAD_STEP_LEFT_TRIGGER + t, AXIS, axis);
+    }
+    pad_press(&state, 8);
+    pad_press(&state, 9);
+    assert(state.pad_setup.step == INPUT_PAD_STEP_LEFT_X);
+    /* A button is no stick. */
+    const PadMove click[] = {{'b', 10, 1, 80}, {'b', 10, 0, 200}};
+    PAD_PLAY(&state, click);
+    assert(state.pad_setup.step == INPUT_PAD_STEP_LEFT_X);
+    assert(state.pad_setup.note == INPUT_PAD_SETUP_NOTE_NO_STICK);
+    /* Right, a little down with it, and a bounce past the middle on its way back. */
+    const PadMove right[] = {{'a', 0, 18000, 30}, {'a', 1, -17000, 10}, {'a', 0, 32000, 60},
+                             {'a', 1, 0, 0}, {'a', 0, -9000, 10}, {'a', 0, 100, 200}};
+    PAD_PLAY(&state, right);
+    PAD_IS(&state, INPUT_PAD_STEP_LEFT_X, AXIS, 0);
+    const PadMove down[] = {{'a', 1, -32768, 100}, {'a', 1, 300, 200}};
+    PAD_PLAY(&state, down);
+    PAD_IS(&state, INPUT_PAD_STEP_LEFT_Y, AXIS_INVERTED, 1);
+    const PadMove right2[] = {{'a', 3, 32767, 100}, {'a', 3, 3000, 200}};
+    PAD_PLAY(&state, right2);
+    const PadMove down2[] = {{'a', 4, 32767, 100}, {'a', 4, 0, 200}};
+    PAD_PLAY(&state, down2);
+    pad_press(&state, 10);
+    assert(input_settings_pad_setup_can_skip(&state) && input_settings_pad_setup_skip(&state));
+    pad_press(&state, 11);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_DONE && input_settings_pad_setup_active(&state));
+    assert(!input_settings_pad_setup_can_skip(&state));
+    assert(!input_settings_pad_setup_line(&state, "Linux", line, 40u) && line[0] == '\0');
+    assert(input_settings_pad_setup_line(&state, "Linux", line, sizeof(line)));
+    assert(strcmp(line, "030000001234000001000000aabbccdd,Odd Pad,a:b1,b:b2,x:b0,y:b3,"
+                        "dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftshoulder:b4,"
+                        "rightshoulder:b5,lefttrigger:a2,righttrigger:a5,back:b8,start:b9,"
+                        "leftx:a0,lefty:a1~,rightx:a3,righty:a4,leftstick:b10,guide:b11,"
+                        "platform:Linux,") == 0);
+    input_settings_pad_setup_cancel(&state);
+    assert(!input_settings_pad_setup_active(&state));
+}
+
+/* What an axis can be: a D-pad, a trigger whose rest SDL has not reported yet, one shared by two
+ * triggers, one that rests at the top, a button, and one that never rests. */
+static void test_pad_setup_axes(void) {
+    static InputSettingsState state;
+    char line[NK_PAD_MAPPING_LINE_MAX];
+    printf("[INPUT_SETTINGS_TEST] The axes of a controller with no known layout...\n");
+    input_settings_init(&state);
+    assert(input_settings_pad_setup_start(&state, "0300", "", 7, 4, 0));
+    /* A motion sensor, which moves for as long as it is watched. */
+    for (int i = 0; i < 1000 && state.pad_setup.stage == INPUT_PAD_SETUP_REST; i++) {
+        const PadMove sway[] = {{'a', 6, i % 2 ? 9000 : -9000, 16}};
+        PAD_PLAY(&state, sway);
+    }
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);
+    assert(state.pad_setup.axis_restless[6] && !state.pad_setup.axis_restless[0]);
+    const PadMove shake[] = {{'a', 6, 30000, 50}, {'a', 6, -30000, 300}};
+    PAD_PLAY(&state, shake);
+    assert(state.pad_setup.step == INPUT_PAD_STEP_SOUTH && state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);
+    pad_press(&state, 0);
+    /* A button that also moves an axis with how hard it is pressed. */
+    const PadMove pressure[] = {{'a', 5, 20000, 10}, {'b', 1, 1, 40}, {'a', 5, 32767, 20},
+                                {'b', 1, 0, 0}, {'a', 5, 0, 200}};
+    PAD_PLAY(&state, pressure);
+    PAD_IS(&state, INPUT_PAD_STEP_EAST, BUTTON, 1);
+    pad_skip_to(&state, INPUT_PAD_STEP_DPAD_UP);
+    static const int dpad[4][2] = {{1, -32768}, {1, 32767}, {0, -32768}, {0, 32767}};
+    for (int i = 0; i < 4; i++) {
+        const PadMove push[] = {{'a', dpad[i][0], dpad[i][1], 60}, {'a', dpad[i][0], 0, 200}};
+        PAD_PLAY(&state, push);
+    }
+    PAD_IS(&state, INPUT_PAD_STEP_DPAD_UP, AXIS_MINUS, 1);
+    PAD_IS(&state, INPUT_PAD_STEP_DPAD_RIGHT, AXIS_PLUS, 0);
+    /* A shoulder reported as an axis, from one end to the other, resting at the top. */
+    assert(state.pad_setup.step == INPUT_PAD_STEP_LEFT_SHOULDER);
+    const PadMove settle[] = {{'a', 4, 32767, 0}};
+    PAD_PLAY(&state, settle);                       /* this counts as a push to the top ... */
+    pad_wait(&state, 300);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LET_GO);   /* ... that is not let go */
+    const PadMove away[] = {{'a', 4, 0, 200}};
+    PAD_PLAY(&state, away);
+    PAD_IS(&state, INPUT_PAD_STEP_LEFT_SHOULDER, AXIS_PLUS, 4);
+    pad_skip_to(&state, INPUT_PAD_STEP_LEFT_TRIGGER);
+    /* SDL said 0 until it moved: it goes to the bottom, all the way up, and back there. */
+    const PadMove late[] = {{'a', 2, -32768, 10}, {'a', 2, 0, 10}, {'a', 2, 32767, 60},
+                            {'a', 2, -32768, 300}};
+    PAD_PLAY(&state, late);
+    PAD_IS(&state, INPUT_PAD_STEP_LEFT_TRIGGER, AXIS, 2);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);   /* resting there is no push */
+    pad_wait(&state, 500);
+    assert(state.pad_setup.step == INPUT_PAD_STEP_RIGHT_TRIGGER);
+    const PadMove half[] = {{'a', 3, -32768, 60}, {'a', 3, 0, 200}};
+    PAD_PLAY(&state, half);
+    PAD_IS(&state, INPUT_PAD_STEP_RIGHT_TRIGGER, AXIS_MINUS, 3);
+    pad_skip_to(&state, INPUT_PAD_STEP_LEFT_X);
+    /* An axis whose half the D-pad has cannot be a stick as well. */
+    const PadMove taken[] = {{'a', 0, 32767, 60}, {'a', 0, 0, 200}};
+    PAD_PLAY(&state, taken);
+    assert(state.pad_setup.note == INPUT_PAD_SETUP_NOTE_TAKEN);
+    pad_skip_to(&state, INPUT_PAD_STEP_GUIDE);
+    assert(input_settings_pad_setup_skip(&state));
+    assert(input_settings_pad_setup_line(&state, "Windows", line, sizeof(line)));
+    assert(strcmp(line, "0300,Controller,a:b0,b:b1,dpup:-a1,dpdown:+a1,dpleft:-a0,dpright:+a0,"
+                        "leftshoulder:+a4,lefttrigger:a2,righttrigger:-a3,platform:Windows,") == 0);
+
+    /* An axis that rests at the top is read the other way round. */
+    assert(input_settings_pad_setup_start(&state, "0300", "Pad", 1, 2, 0));
+    const PadMove top[] = {{'a', 0, 32767, 1100}};
+    PAD_PLAY(&state, top);
+    pad_press(&state, 0);
+    pad_press(&state, 1);
+    pad_skip_to(&state, INPUT_PAD_STEP_LEFT_TRIGGER);
+    const PadMove pull[] = {{'a', 0, -32768, 60}, {'a', 0, 32767, 200}};
+    PAD_PLAY(&state, pull);
+    PAD_IS(&state, INPUT_PAD_STEP_LEFT_TRIGGER, AXIS_INVERTED, 0);
+}
+
+/* A button held from the start is no press until it is let go and pressed; indexes outside the
+ * joystick are nothing; and nobody at the controller ends it. */
+static void test_pad_setup_held_and_idle(void) {
+    static InputSettingsState state;
+    printf("[INPUT_SETTINGS_TEST] A held button, a stray index and a long wait...\n");
+    input_settings_init(&state);
+    assert(input_settings_pad_setup_start(&state, "0300", "Pad", 400, 400, 400));
+    input_settings_pad_setup_button(&state, 3, true);
+    pad_wait(&state, 1200);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);
+    input_settings_pad_setup_button(&state, -1, true);
+    input_settings_pad_setup_button(&state, 399, true);
+    input_settings_pad_setup_axis(&state, 399, 32767);
+    input_settings_pad_setup_axis(&state, -1, 32767);
+    input_settings_pad_setup_hat(&state, 399, 1u);
+    input_settings_pad_setup_hat(&state, -1, 1u);
+    input_settings_pad_setup_button(&state, 3, false);
+    pad_wait(&state, 400);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN && state.pad_setup.step == 0);
+    pad_press(&state, 3);
+    pad_wait(&state, INPUT_PAD_SETUP_IDLE_MS - 1000);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);
+    pad_press(&state, 4);                            /* a press starts the wait again */
+    pad_wait(&state, INPUT_PAD_SETUP_IDLE_MS - 1000);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_LISTEN);
+    pad_wait(&state, 1200);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_TIMED_OUT);
+    input_settings_pad_setup_button(&state, 5, true);
+    assert(state.pad_setup.stage == INPUT_PAD_SETUP_TIMED_OUT);
+    input_settings_pad_setup_cancel(&state);
+}
+
+/* #2576: the controller alone skips and cancels once its bottom and right button are answered: held
+ * for a second, one skips a step and the other ends the setup. Before that, holding them does
+ * nothing and the minute without an answer ends it. Failing before: a controller without a Home
+ * button could not finish. */
+static void test_pad_setup_hold_skips_and_cancels(void) {
+    static InputSettingsState state;
+    InputPadSetup *setup = &state.pad_setup;
+    printf("[INPUT_SETTINGS_TEST] The bottom button held skips, the right one cancels...\n");
+    input_settings_init(&state);
+    assert(input_settings_pad_setup_start(&state, "0300", "Pad", 2, 6, 1));
+    pad_wait(&state, 1200);
+    pad_press(&state, 1);
+    /* The right button is not known yet: the bottom one held is only a button already used. */
+    input_settings_pad_setup_button(&state, 1, true);
+    pad_wait(&state, 3000);
+    assert(setup->step == INPUT_PAD_STEP_EAST && setup->held_step == -1);
+    input_settings_pad_setup_button(&state, 1, false);
+    pad_wait(&state, 200);
+    assert(setup->step == INPUT_PAD_STEP_EAST && setup->note == INPUT_PAD_SETUP_NOTE_TAKEN);
+    pad_wait(&state, INPUT_PAD_SETUP_IDLE_MS + 100);
+    assert(setup->stage == INPUT_PAD_SETUP_TIMED_OUT);
+
+    assert(input_settings_pad_setup_start(&state, "0300", "Pad", 2, 6, 1));
+    pad_wait(&state, 1200);
+    pad_press(&state, 1);
+    pad_press(&state, 2);
+    /* Let go too early it is a button already used, as before. */
+    input_settings_pad_setup_button(&state, 1, true);
+    pad_wait(&state, 800);
+    assert(setup->step == INPUT_PAD_STEP_WEST && setup->held_step == INPUT_PAD_STEP_SOUTH);
+    input_settings_pad_setup_button(&state, 1, false);
+    pad_wait(&state, 200);
+    assert(setup->step == INPUT_PAD_STEP_WEST && setup->note == INPUT_PAD_SETUP_NOTE_TAKEN);
+    /* Held on, it skips one step only, and letting it go is no answer to the next. */
+    input_settings_pad_setup_button(&state, 1, true);
+    pad_wait(&state, 5000);
+    assert(setup->step == INPUT_PAD_STEP_NORTH && setup->stage == INPUT_PAD_SETUP_LET_GO);
+    assert(setup->held_step == -1 && setup->note == INPUT_PAD_SETUP_NOTE_NONE);
+    input_settings_pad_setup_button(&state, 1, false);
+    pad_wait(&state, 200);
+    assert(setup->step == INPUT_PAD_STEP_NORTH && setup->stage == INPUT_PAD_SETUP_LISTEN);
+    assert(setup->note == INPUT_PAD_SETUP_NOTE_NONE);
+    PAD_IS(&state, INPUT_PAD_STEP_WEST, NONE, 0);
+    /* Any other button held is that step's answer. */
+    input_settings_pad_setup_button(&state, 3, true);
+    pad_wait(&state, 3000);
+    assert(setup->step == INPUT_PAD_STEP_NORTH);
+    input_settings_pad_setup_button(&state, 3, false);
+    pad_wait(&state, 200);
+    PAD_IS(&state, INPUT_PAD_STEP_NORTH, BUTTON, 3);
+    /* The two together ask for nothing. */
+    input_settings_pad_setup_button(&state, 1, true);
+    input_settings_pad_setup_button(&state, 2, true);
+    pad_wait(&state, 3000);
+    assert(setup->step == INPUT_PAD_STEP_DPAD_UP);
+    input_settings_pad_setup_button(&state, 1, false);
+    input_settings_pad_setup_button(&state, 2, false);
+    pad_wait(&state, 200);
+    /* The last step skipped: every step is answered once the button is let go. */
+    pad_skip_to(&state, INPUT_PAD_STEP_GUIDE);
+    input_settings_pad_setup_button(&state, 1, true);
+    pad_wait(&state, 1200);
+    assert(setup->step == INPUT_PAD_STEP_COUNT && setup->stage == INPUT_PAD_SETUP_LET_GO);
+    assert(!input_settings_pad_setup_can_skip(&state) && !input_settings_pad_setup_skip(&state));
+    input_settings_pad_setup_button(&state, 1, false);
+    pad_wait(&state, 200);
+    assert(setup->stage == INPUT_PAD_SETUP_DONE);
+
+    /* The two may be a hat or an axis on an odd controller. */
+    assert(input_settings_pad_setup_start(&state, "0300", "Pad", 2, 4, 1));
+    pad_wait(&state, 1200);
+    const PadMove both[] = {{'a', 0, 32767, 60}, {'a', 0, 0, 200}, {'h', 0, 2, 60}, {'h', 0, 0, 200}};
+    PAD_PLAY(&state, both);
+    assert(setup->step == INPUT_PAD_STEP_WEST);
+    const PadMove skip[] = {{'a', 0, 32767, 1200}, {'a', 0, 0, 200}};
+    PAD_PLAY(&state, skip);
+    assert(setup->step == INPUT_PAD_STEP_NORTH && setup->stage == INPUT_PAD_SETUP_LISTEN);
+    const PadMove other_way[] = {{'a', 0, -32768, 1200}, {'a', 0, 0, 200}};
+    PAD_PLAY(&state, other_way);
+    PAD_IS(&state, INPUT_PAD_STEP_NORTH, AXIS_MINUS, 0);
+    input_settings_pad_setup_hat(&state, 0, 2u);
+    pad_wait(&state, 900);
+    assert(input_settings_pad_setup_active(&state) && setup->held_step == INPUT_PAD_STEP_EAST);
+    pad_wait(&state, 200);
+    assert(!input_settings_pad_setup_active(&state));
+}
+
 /* -----------------------------------------------------------------------------
  * 9. Guided Calibration and Resting/Extreme Transform Math
  * -------------------------------------------------------------------------- */
@@ -1085,6 +1511,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
     assert(started);
     assert(input_settings_is_calibrating(&state));
     assert(input_settings_get_calibration_stage(&state) == CALIBRATION_STAGE_REST);
+    assert(input_settings_reads_sticks(&state));
 
     /* Advance time during rest stage with host axes at resting drift */
     int16_t rest_axes[NK_HOST_AXIS_COUNT] = {0};
@@ -1117,6 +1544,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
     bool finished = input_settings_finish_calibration_extremes(&state);
     assert(finished);
     assert(input_settings_get_calibration_stage(&state) == CALIBRATION_STAGE_RESULT);
+    assert(!input_settings_reads_sticks(&state));            /* the sticks move the page again */
 
     /* User clicks Accept */
     bool accepted = input_settings_accept_calibration(&state);
@@ -1135,7 +1563,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
     assert(state.profile.trigger_extreme == 31200);
 
     /* 9d. Save/load round-trip preserves calibrated fields */
-    const char *calib_file = SR_SELFTEST_BUILD_ROOT "/test_calib_profile.json";
+    const char *calib_file = RUN_FILE("test_calib_profile.json");
     assert(input_settings_save(&state, calib_file) == NK_OK);
 
     InputSettingsState loaded;
@@ -1148,7 +1576,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
     remove(calib_file);
 
     /* 9e. Backward compatibility: load profile without calibration fields */
-    const char *legacy_file = SR_SELFTEST_BUILD_ROOT "/test_legacy_profile.json";
+    const char *legacy_file = RUN_FILE("test_legacy_profile.json");
     FILE *lf = fopen(legacy_file, "w");
     assert(lf != NULL);
     fputs("{\n"
@@ -1197,7 +1625,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
 static void test_per_title_scope_and_atomic_save(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 10: per-title scope, global isolation, atomic save...\n");
 
-    const char *file_path = SR_SELFTEST_BUILD_ROOT "/test_per_title_settings.json";
+    const char *file_path = RUN_FILE("test_per_title_settings.json");
     remove(file_path);
 
     /* A fresh state edits the global mapping and owns no per-title entry. */
@@ -1369,7 +1797,7 @@ static void test_per_title_scope_and_atomic_save(void) {
 #else
 #define NK_TEST_USER_ROOT_ENV "XDG_DATA_HOME"
 #endif
-        const char *blocker_file = SR_SELFTEST_BUILD_ROOT "/test_config_blocker";
+        const char *blocker_file = RUN_FILE("test_config_blocker");
         FILE *bf = fopen(blocker_file, "wb");
         assert(bf != NULL);
         fputs("not a directory\n", bf);
@@ -1491,9 +1919,8 @@ static void test_hostile_profile_files(void) {
     static const char kRawNulFile[] =
         "{\"schema_version\":2,\"device\":{\"guid\":\"g\0h\"}}";
     size_t hostile_count = sizeof(kHostileFiles) / sizeof(kHostileFiles[0]);
-    const char *path = SR_SELFTEST_BUILD_ROOT "/test_hostile_settings.json";
+    const char *path = RUN_FILE("test_hostile_settings.json");
 
-    assert(nk_platform_mkdir_p(SR_SELFTEST_BUILD_ROOT));
 
     for (size_t i = 0; i < hostile_count; i++) {
         InputSettingsState state;
@@ -1596,11 +2023,10 @@ static size_t read_whole_file(const char *path, char *buf, size_t cap) {
 
 static void test_unreadable_profile_is_kept(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 11b: an unreadable profile is kept before a save...\n");
-    const char *path = SR_SELFTEST_BUILD_ROOT "/test_unreadable_kept.json";
+    const char *path = RUN_FILE("test_unreadable_kept.json");
     char aside[NK_MAX_PATH + 32];
     snprintf(aside, sizeof(aside), "%s.unreadable.bak", path);
     (void)remove(aside);
-    assert(nk_platform_mkdir_p(SR_SELFTEST_BUILD_ROOT));
 
     /* A saved mapping of the user's, then its closing brace lost. */
     InputSettingsState first;
@@ -1664,6 +2090,16 @@ static void test_unreadable_profile_is_kept(void) {
     assert(!nk_platform_file_exists(aside));
 
     remove(path);
+    /* The Controls recovery path must not move an oversized profile out of the way. */
+    FILE *large = fopen(path, "wb");
+    assert(large && fseek(large, NK_INPUT_PROFILE_MAX_FILE_BYTES, SEEK_SET) == 0);
+    assert(fputc('X', large) == 'X' && fclose(large) == 0);
+    assert(input_settings_load(&state, path) != NK_OK);
+    assert(input_settings_set_deadzone(&state, NK_PSP_AXIS_ANALOG_X, 3000));
+    assert(input_settings_save_if_dirty(&state) == NK_ERROR_IO);
+    assert(state.unsaved && !nk_platform_file_exists(aside));
+    assert(nk_platform_get_file_size(path) == NK_INPUT_PROFILE_MAX_FILE_BYTES + 1);
+    assert(remove(path) == 0);
     printf("[INPUT_SETTINGS_TEST] Subtest 11b PASSED!\n");
 }
 
@@ -1678,7 +2114,7 @@ static void test_keyboard_keys(void) {
         "Shift", "Enter", "Up Arrow", "Right Arrow", "Down Arrow",
         "Left Arrow", "Q", "W", "S", "Z", "X", "A", "None", "None"
     };
-    const char *file_path = SR_SELFTEST_BUILD_ROOT "/test_keyboard_keys_profile.json";
+    const char *file_path = RUN_FILE("test_keyboard_keys_profile.json");
     const int key_c = nk_host_key_from_name("c");
     const int key_x = nk_host_key_from_name("x");
     char buf[64];
@@ -1788,7 +2224,7 @@ static void test_keyboard_keys(void) {
 static void test_stick_keys_and_saving(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 12b: stick keys, stick choice, saved as made...\n");
     static const char *const expected[4] = {"I", "K", "J", "L"};
-    const char *file_path = SR_SELFTEST_BUILD_ROOT "/test_stick_keys_profile.json";
+    const char *file_path = RUN_FILE("test_stick_keys_profile.json");
     char buf[64];
     char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
     InputBindingGlyph glyph;
@@ -1884,6 +2320,11 @@ static void test_stick_keys_and_saving(void) {
     assert(input_settings_assign_key(&state, INPUT_CONTROL_BTN_START, nk_host_key_from_name("x")));
     assert(state.note[0] != '\0' && input_settings_save_if_dirty(&state) != NK_OK);
     assert(state.has_save_diagnostic && state.unsaved);
+    /* Leaving stays once to say so (#5915), then goes; a change makes it stay once more. */
+    assert(!input_settings_leave(&state) && state.leave_unsaved && state.has_save_diagnostic);
+    assert(input_settings_leave(&state) && !state.leave_unsaved && state.unsaved);
+    input_settings_set_stick(&state, true);
+    assert(!input_settings_leave(&state) && input_settings_leave(&state));
     remove(file_path);
     snprintf(state.profile_path, sizeof(state.profile_path), "%s", file_path);
     assert(input_settings_start_capture(&state, INPUT_CONTROL_STICK_UP));
@@ -1893,6 +2334,7 @@ static void test_stick_keys_and_saving(void) {
     assert(loaded.profile.psp_keys[NK_PSP_BTN_START].primary == nk_host_key_from_name("x"));
     assert(input_settings_stick_is_right(&loaded));
     assert(input_settings_flush(&state) == NK_OK);           /* nothing left to write */
+    assert(input_settings_leave(&state) && !state.leave_unsaved);
 
     remove(file_path);
     printf("[INPUT_SETTINGS_TEST] Subtest 12b PASSED!\n");
@@ -1904,7 +2346,7 @@ static void test_stick_keys_and_saving(void) {
  * -------------------------------------------------------------------------- */
 static void test_per_title_rebind_persists(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 12c: per-title rebinds persist or say why not...\n");
-    const char *file_path = SR_SELFTEST_BUILD_ROOT "/test_per_title_rebind_profile.json";
+    const char *file_path = RUN_FILE("test_per_title_rebind_profile.json");
     const int key_x = nk_host_key_from_name("x");
     const int key_c = nk_host_key_from_name("c");
     char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
@@ -2064,12 +2506,23 @@ static void test_binding_glyphs(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 13 PASSED!\n");
 }
 
+/* This test links no maths library. */
+static float touch_abs(float v) { return v < 0.0f ? -v : v; }
+static float touch_min(float a, float b) { return a < b ? a : b; }
+static float touch_max(float a, float b) { return a > b ? a : b; }
+static float touch_length(float x, float y) {
+    const float sq = x * x + y * y;
+    float r = touch_abs(x) + touch_abs(y);
+    for (int i = 0; r > 0.0f && i < 20; i++) r = 0.5f * (r + sq / r);
+    return r;
+}
+
 /* A point of the touch layout (nk_input_profile.h) in a window's normalised coordinates, for a
- * window `aspect` heights wide: `h` window heights from its left edge, its right edge or its
+ * window of shape `s`: `h` window heights from its left edge, its right edge or its
  * middle. */
-static float touch_from_left(float aspect, float h) { return h / aspect; }
-static float touch_from_right(float aspect, float h) { return 1.0f - h / aspect; }
-static float touch_from_middle(float aspect, float h) { return 0.5f + h / aspect; }
+static float touch_from_left(NkTouchShape s, float h) { return h / s.aspect; }
+static float touch_from_right(NkTouchShape s, float h) { return 1.0f - h / s.aspect; }
+static float touch_from_middle(NkTouchShape s, float h) { return 0.5f + h / s.aspect; }
 
 static void touch_expect(const NkTouchControls *tc, uint32_t buttons, uint8_t lx, uint8_t ly,
                          const char *what) {
@@ -2086,8 +2539,10 @@ static void touch_expect(const NkTouchControls *tc, uint32_t buttons, uint8_t lx
 static void test_touch_controls(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 14: touch-to-PSP controls mapping (#3444 stage 5)\n");
     NkTouchControls tc;
-    /* A 16:9 window, the PSP screen's shape, and a 2400 x 1080 phone in landscape. */
-    const float wide = 1920.0f / 1080.0f, psp = 480.0f / 272.0f, phone = 2400.0f / 1080.0f;
+    /* A 16:9 window, the PSP screen's shape, and a 2400 x 1080 phone in landscape, none with a
+     * known size on the glass. */
+    const NkTouchShape wide = {1920.0f / 1080.0f, 0.0f}, psp = {480.0f / 272.0f, 0.0f};
+    const NkTouchShape phone = {2400.0f / 1080.0f, 0.0f}, no_shape = {0.0f, 0.0f};
     const uint32_t cross = NK_PSP_BTN_CROSS_BIT, circle = NK_PSP_BTN_CIRCLE_BIT;
     const uint32_t triangle = NK_PSP_BTN_TRIANGLE_BIT;
 
@@ -2130,7 +2585,7 @@ static void test_touch_controls(void) {
     }
 
     /* The stick: 0.4 of the zone's radius (0.14 heights) is 179 right and 77 left (128 is
-     * the middle, and the low side has one step more), and a drag past the ring stays at the
+     * the middle, and the low side has one step more), and a drag past the rim stays at the
      * edge. A stick finger dragged over another zone still presses nothing. */
     {
         const float sx = 0.26f, sy = 0.78f, d = 0.4f * 0.14f;
@@ -2140,15 +2595,111 @@ static void test_touch_controls(void) {
         touch_expect(&tc, 0u, 179, 179, "stick 0.4 right and down");
         nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx - d), sy - d, wide);
         touch_expect(&tc, 0u, 77, 77, "stick 0.4 left and up");
-        nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx + 0.3f), sy + 0.2f, wide);
-        touch_expect(&tc, 0u, 255, 255, "stick past the ring, right and down");
-        nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx - 0.24f), sy, wide);
-        touch_expect(&tc, 0u, 0, 128, "stick past the ring, left");
         /* Up into the D-pad's zone: the stick is pushed up, and no D-pad button is pressed. */
         nk_touch_controls_finger_motion(&tc, 1, touch_from_left(wide, sx), 0.39f, wide);
         touch_expect(&tc, 0u, 128, 0, "stick dragged up over the D-pad");
         nk_touch_controls_finger_up(&tc, 1);
         touch_expect(&tc, 0u, 128, 128, "stick finger lifted");
+    }
+
+    /* The stick starts under the thumb (#5858): wherever it lands in the stick's zone or beside it
+     * is the middle. Past the rim the centre comes along, so the stick stays fully pushed that way
+     * and keeps the thumb's direction, and a turn back acts at once, not after the way back to
+     * where the thumb landed. Lifted, the next thumb starts anew. */
+    {
+        const float r = 0.14f;
+        const float lands[][2] = {{0.26f, 0.78f}, {0.36f, 0.72f}, {0.17f, 0.85f}, {0.49f, 0.80f},
+                                  {0.44f, 0.93f}, {0.42f, 0.62f}};
+        float cx = 0.0f, cy = 0.0f;
+        for (size_t i = 0; i < sizeof(lands) / sizeof(lands[0]); i++) {
+            const float x = lands[i][0], y = lands[i][1];
+            assert(!nk_touch_controls_stick_centre(&tc, &cx, &cy));
+            nk_touch_controls_finger_down(&tc, 6, touch_from_left(wide, x), y, wide);
+            touch_expect(&tc, 0u, 128, 128, "a thumb that lands off the stick's middle");
+            assert(nk_touch_controls_stick_centre(&tc, &cx, &cy));
+            assert(touch_abs(cx - x) < 0.001f && touch_abs(cy - y) < 0.001f);
+            nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, x + 0.4f * r), y, wide);
+            touch_expect(&tc, 0u, 179, 128, "0.4 of the way to the rim");
+            nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, x + 3.0f * r), y, wide);
+            touch_expect(&tc, 0u, 255, 128, "far past the rim");
+            assert(nk_touch_controls_stick_centre(&tc, &cx, &cy));
+            assert(touch_abs(cx - (x + 2.0f * r)) < 0.001f && touch_abs(cy - y) < 0.001f);
+            nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, x + 2.6f * r), y, wide);
+            touch_expect(&tc, 0u, 204, 128, "a turn back of 0.4 radii");
+            nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, x + r), y, wide);
+            touch_expect(&tc, 0u, 0, 128, "a turn back past the rim on the other side");
+            nk_touch_controls_finger_up(&tc, 6);
+            touch_expect(&tc, 0u, 128, 128, "the thumb lifted");
+        }
+        /* Direction: three right and one and a half up stays two to one, the longer axis full. */
+        nk_touch_controls_finger_down(&tc, 6, touch_from_left(wide, 0.26f), 0.78f, wide);
+        nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, 0.26f + 3.0f * r), 0.78f - 1.5f * r, wide);
+        touch_expect(&tc, 0u, 255, 64, "a slide past the rim keeps its direction");
+        /* Another finger presses and lifts meanwhile: the stick stays as it is. */
+        nk_touch_controls_finger_down(&tc, 7, touch_from_right(wide, 0.26f), 0.71f, wide);
+        touch_expect(&tc, cross, 255, 64, "Cross with the stick held past its rim");
+        nk_touch_controls_finger_down(&tc, 8, touch_from_left(wide, 0.26f), 0.78f, wide);
+        touch_expect(&tc, cross, 255, 64, "a second finger where the stick was");
+        nk_touch_controls_finger_up(&tc, 7);
+        touch_expect(&tc, 0u, 255, 64, "Cross lifted, the stick still held");
+        nk_touch_controls_init(&tc);
+        /* The same with the longer way up: one and a half right and three up. */
+        nk_touch_controls_finger_down(&tc, 6, touch_from_left(wide, 0.26f), 0.78f, wide);
+        nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, 0.26f + 1.5f * r), 0.78f - 3.0f * r, wide);
+        touch_expect(&tc, 0u, 192, 0, "a slide past the rim, longer up than right, keeps its direction");
+        nk_touch_controls_init(&tc);
+        /* A thumb that lands close to the screen's edge still gets the stick fully pushed that
+         * way before it runs off the glass, and past the edge of the zone's room it is no stick. */
+        nk_touch_controls_finger_down(&tc, 6, touch_from_left(wide, 0.10f), 0.90f, wide);
+        touch_expect(&tc, 0u, 128, 128, "a thumb near the corner");
+        nk_touch_controls_finger_motion(&tc, 6, touch_from_left(wide, 0.02f), 0.98f, wide);
+        touch_expect(&tc, 0u, 0, 255, "a push into the corner");
+        nk_touch_controls_init(&tc);
+        const float beside[][2] = {{0.54f, 0.78f}, {0.45f, 0.58f}, {0.26f, 0.60f}, {0.26f, 0.585f}};
+        for (size_t i = 0; i < sizeof(beside) / sizeof(beside[0]); i++) {
+            nk_touch_controls_finger_down(&tc, 6, touch_from_left(wide, beside[i][0]), beside[i][1], wide);
+            /* 0.60 is in the free strip under the D-pad: the last point is beside the D-pad. */
+            assert(nk_touch_controls_stick_centre(&tc, &cx, &cy) == (i == 2));
+            nk_touch_controls_init(&tc);
+        }
+    }
+
+    /* A finger lets go of a button only a little outside its edge (#5858): 0.02 heights outside it
+     * holds, 0.04 it does not, and back at 0.02 it still does not, as a finger that lands there
+     * presses nothing. One that slides to the next face button holds that one as soon as it is on
+     * it. The D-pad, whose middle stays, does the same. */
+    {
+        const float cx = 0.26f, cy = 0.71f, r = 0.075f;
+        for (int side = 0; side < 4; side++) {
+            const float ux = side == 0 ? 1.0f : side == 1 ? -1.0f : 0.0f;
+            const float uy = side == 2 ? 1.0f : side == 3 ? -1.0f : 0.0f;
+            nk_touch_controls_finger_down(&tc, 9, touch_from_right(wide, cx + ux * (r - 0.01f)),
+                                          cy + uy * (r - 0.01f), wide);
+            touch_expect(&tc, cross, 128, 128, "at Cross's edge");
+            nk_touch_controls_finger_motion(&tc, 9, touch_from_right(wide, cx + ux * (r + 0.02f)),
+                                            cy + uy * (r + 0.02f), wide);
+            touch_expect(&tc, cross, 128, 128, "a small movement over Cross's edge");
+            nk_touch_controls_finger_motion(&tc, 9, touch_from_right(wide, cx + ux * (r + 0.04f)),
+                                            cy + uy * (r + 0.04f), wide);
+            touch_expect(&tc, 0u, 128, 128, "well off Cross");
+            nk_touch_controls_finger_motion(&tc, 9, touch_from_right(wide, cx + ux * (r + 0.02f)),
+                                            cy + uy * (r + 0.02f), wide);
+            touch_expect(&tc, 0u, 128, 128, "back beside Cross, let go before");
+            nk_touch_controls_finger_up(&tc, 9);
+        }
+        nk_touch_controls_finger_down(&tc, 9, touch_from_right(wide, 0.26f), 0.71f, wide);
+        /* From Cross to Circle, 0.212 apart: 0.10 along only Cross, 0.14 along only Circle. */
+        nk_touch_controls_finger_motion(&tc, 9, touch_from_right(wide, 0.26f - 0.0707f), 0.71f - 0.0707f, wide);
+        touch_expect(&tc, cross, 128, 128, "on the way from Cross to Circle");
+        nk_touch_controls_finger_motion(&tc, 9, touch_from_right(wide, 0.26f - 0.099f), 0.71f - 0.099f, wide);
+        touch_expect(&tc, circle, 128, 128, "slid from Cross onto Circle");
+        nk_touch_controls_finger_up(&tc, 9);
+        nk_touch_controls_finger_down(&tc, 9, touch_from_left(wide, 0.37f), 0.45f, wide);
+        nk_touch_controls_finger_motion(&tc, 9, touch_from_left(wide, 0.40f), 0.45f, wide);
+        touch_expect(&tc, NK_PSP_BTN_RIGHT_BIT, 128, 128, "a small movement over the D-pad's edge");
+        nk_touch_controls_finger_motion(&tc, 9, touch_from_left(wide, 0.42f), 0.45f, wide);
+        touch_expect(&tc, 0u, 128, 128, "well off the D-pad");
+        nk_touch_controls_init(&tc);
     }
 
     /* The window's shape (S1): on a 2400 x 1080 phone a 45-degree drag is 45 degrees on the
@@ -2169,7 +2720,7 @@ static void test_touch_controls(void) {
         touch_expect(&tc, 0u, 128, 128, "100 px left of Cross on 2400 x 1080");
         nk_touch_controls_finger_up(&tc, 4);
         /* An aspect that is not above 0 is the PSP screen's. */
-        nk_touch_controls_finger_down(&tc, 5, touch_from_right(psp, 0.26f), 0.71f, 0.0f);
+        nk_touch_controls_finger_down(&tc, 5, touch_from_right(psp, 0.26f), 0.71f, no_shape);
         touch_expect(&tc, cross, 128, 128, "Cross with no aspect");
         nk_touch_controls_finger_up(&tc, 5);
     }
@@ -2198,7 +2749,9 @@ static void test_touch_controls(void) {
         nk_touch_controls_finger_up(&tc, 20);
         touch_expect(&tc, 0u, 128, 128, "the stick finger lifted, the second still down");
         nk_touch_controls_finger_down(&tc, 22, touch_from_left(wide, 0.26f - d), 0.78f, wide);
-        touch_expect(&tc, 0u, 77, 128, "a new finger takes the free stick");
+        touch_expect(&tc, 0u, 128, 128, "a new finger takes the free stick");
+        nk_touch_controls_finger_motion(&tc, 22, touch_from_left(wide, 0.26f - 2.0f * d), 0.78f, wide);
+        touch_expect(&tc, 0u, 77, 128, "the new stick finger moved");
         nk_touch_controls_init(&tc);
     }
 
@@ -2210,7 +2763,9 @@ static void test_touch_controls(void) {
         nk_touch_controls_finger_motion(&tc, 30, touch_from_left(wide, 0.26f + d), 0.78f, wide);
         touch_expect(&tc, 0u, 179, 128, "stick finger before its DOWN anew");
         nk_touch_controls_finger_down(&tc, 30, touch_from_left(wide, 0.26f - d), 0.78f, wide);
-        touch_expect(&tc, 0u, 77, 128, "stick finger after its DOWN anew");
+        touch_expect(&tc, 0u, 128, 128, "stick finger after its DOWN anew");
+        nk_touch_controls_finger_motion(&tc, 30, touch_from_left(wide, 0.26f - 2.0f * d), 0.78f, wide);
+        touch_expect(&tc, 0u, 77, 128, "that finger moved");
         nk_touch_controls_finger_down(&tc, 31, touch_from_right(wide, 0.26f), 0.71f, wide);
         nk_touch_controls_finger_down(&tc, 31, touch_from_right(wide, 0.11f), 0.56f, wide);
         touch_expect(&tc, circle, 77, 128, "a Cross finger down anew on Circle");
@@ -2245,11 +2800,26 @@ static void test_touch_controls(void) {
 static void touch_probe(const NkTouchArea *area, float ww, float wh, float px, float py,
                         uint32_t *buttons, uint8_t *lx, uint8_t *ly) {
     NkTouchControls tc;
-    float x = 0.0f, y = 0.0f, aspect = 0.0f;
+    float x = 0.0f, y = 0.0f;
+    NkTouchShape shape;
     nk_touch_controls_init(&tc);
-    nk_touch_area_point(area, ww, wh, px / ww, py / wh, &x, &y, &aspect);
-    nk_touch_controls_finger_down(&tc, 1, x, y, aspect);
+    nk_touch_area_point(area, ww, wh, px / ww, py / wh, &x, &y, &shape);
+    nk_touch_controls_finger_down(&tc, 1, x, y, shape);
     nk_touch_controls_sample(&tc, buttons, lx, ly);
+}
+
+/* Whether that finger is the stick; it presses nothing, and the stick is centred under it. */
+static bool touch_probe_stick(const NkTouchArea *area, float ww, float wh, float px, float py) {
+    NkTouchControls tc;
+    float x = 0.0f, y = 0.0f, cx = 0.0f, cy = 0.0f;
+    NkTouchShape shape;
+    nk_touch_controls_init(&tc);
+    nk_touch_area_point(area, ww, wh, px / ww, py / wh, &x, &y, &shape);
+    nk_touch_controls_finger_down(&tc, 1, x, y, shape);
+    touch_expect(&tc, 0u, 128, 128, "a finger on or beside the stick");
+    if (!nk_touch_controls_stick_centre(&tc, &cx, &cy)) return false;
+    assert(touch_abs(area->x + cx * area->h - px) < 0.5f && touch_abs(area->y + cy * area->h - py) < 0.5f);
+    return true;
 }
 
 static void touch_probe_expect(const NkTouchArea *area, float ww, float wh, float px, float py,
@@ -2271,10 +2841,118 @@ static bool touch_zones_equal(const NkTouchZone *a, const NkTouchZone *b) {
     for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
         if (a[i].round != b[i].round || a[i].buttons != b[i].buttons || a[i].x != b[i].x ||
             a[i].y != b[i].y || a[i].w != b[i].w || a[i].h != b[i].h || a[i].cx != b[i].cx ||
-            a[i].cy != b[i].cy || a[i].r != b[i].r || a[i].dead_r != b[i].dead_r)
+            a[i].cy != b[i].cy || a[i].r != b[i].r || a[i].dead_r != b[i].dead_r ||
+            a[i].slack != b[i].slack)
             return false;
     }
     return true;
+}
+
+/* Whether two zones overlap or come within `margin` of each other. */
+static bool touch_zones_meet(const NkTouchZone *a, const NkTouchZone *b, float margin) {
+    float dx, dy, reach = margin;
+    if (a->round && b->round) {
+        dx = a->cx - b->cx;
+        dy = a->cy - b->cy;
+        reach += a->r + b->r;
+    } else if (!a->round && !b->round) {
+        return a->x < b->x + b->w + margin && b->x < a->x + a->w + margin &&
+               a->y < b->y + b->h + margin && b->y < a->y + a->h + margin;
+    } else {
+        /* From the disc's middle to the nearest point of the rectangle. */
+        const NkTouchZone *disc = a->round ? a : b, *rect = a->round ? b : a;
+        dx = disc->cx < rect->x ? rect->x - disc->cx
+                                : disc->cx > rect->x + rect->w ? disc->cx - rect->x - rect->w : 0.0f;
+        dy = disc->cy < rect->y ? rect->y - disc->cy
+                                : disc->cy > rect->y + rect->h ? disc->cy - rect->y - rect->h : 0.0f;
+        reach += disc->r;
+    }
+    return dx * dx + dy * dy <= reach * reach;
+}
+
+/* The screen's edge and its shape (#5951). A finger in the last column or row (a coordinate of
+ * exactly 0 or 1) presses the zone there, and one that rolls out to the edge keeps it. No two
+ * zones overlap in a window of any shape, so Select is Select in each of its corners. */
+static void touch_edges_and_shapes(void) {
+    static const float sizes[][2] = {
+        {1920.0f, 1080.0f}, {2560.0f, 1440.0f}, {1280.0f, 720.0f}, {1280.0f, 800.0f},
+        {2560.0f, 1600.0f}, {1920.0f, 1200.0f}, {2400.0f, 1080.0f}, {2340.0f, 1080.0f},
+        {2152.0f, 2076.0f}, {2208.0f, 1840.0f}, {2048.0f, 1536.0f}, {480.0f, 272.0f},
+        {1080.0f, 1080.0f}, {1080.0f, 2400.0f},
+    };
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        const float w = sizes[s][0], h = sizes[s][1];
+        const NkTouchShape shape = {w / h, 0.0f};
+        const NkTouchArea whole = {0.0f, 0.0f, w, h, 0.0f};
+        NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+        nk_touch_zones(&whole, z);
+        const float ly = z[NK_TOUCH_ZONE_L].cy / h;
+        const float lx = z[NK_TOUCH_ZONE_L].cx / w, rx = z[NK_TOUCH_ZONE_R].cx / w;
+        const float sel = z[NK_TOUCH_ZONE_SELECT].cx / w, sta = z[NK_TOUCH_ZONE_START].cx / w;
+        const struct { float x, y, from_x, from_y; uint32_t bit; const char *name; } at[] = {
+            {1.0f, ly, rx, ly, NK_PSP_BTN_RTRIGGER_BIT, "R at the right edge"},
+            {1.0f, 0.0f, rx, ly, NK_PSP_BTN_RTRIGGER_BIT, "R in the corner"},
+            {rx, 0.0f, rx, ly, NK_PSP_BTN_RTRIGGER_BIT, "R at the top edge"},
+            {0.0f, ly, lx, ly, NK_PSP_BTN_LTRIGGER_BIT, "L at the left edge"},
+            {0.0f, 0.0f, lx, ly, NK_PSP_BTN_LTRIGGER_BIT, "L in the corner"},
+            {lx, 0.0f, lx, ly, NK_PSP_BTN_LTRIGGER_BIT, "L at the top edge"},
+            {sel, 1.0f, sel, z[NK_TOUCH_ZONE_SELECT].cy / h, NK_PSP_BTN_SELECT_BIT, "Select at the bottom edge"},
+            {sta, 1.0f, sta, z[NK_TOUCH_ZONE_START].cy / h, NK_PSP_BTN_START_BIT, "Start at the bottom edge"},
+        };
+        for (size_t i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+            NkTouchControls tc;
+            nk_touch_controls_init(&tc);
+            nk_touch_controls_finger_down(&tc, 1, at[i].x, at[i].y, shape);
+            touch_expect(&tc, at[i].bit, 128, 128, at[i].name);
+            nk_touch_controls_finger_down(&tc, 1, at[i].from_x, at[i].from_y, shape);
+            touch_expect(&tc, at[i].bit, 128, 128, at[i].name);
+            nk_touch_controls_finger_motion(&tc, 1, at[i].x, at[i].y, shape);
+            touch_expect(&tc, at[i].bit, 128, 128, at[i].name);
+        }
+        /* Select, half a pixel inside each of its corners. */
+        const NkTouchZone *q = &z[NK_TOUCH_ZONE_SELECT];
+        for (int c = 0; c < 4; c++) {
+            const float px = (c & 1) ? q->x + q->w - 0.5f : q->x + 0.5f;
+            const float py = (c & 2) ? q->y + q->h - 0.5f : q->y + 0.5f;
+            touch_probe_expect(&whole, w, h, px, py, NK_PSP_BTN_SELECT_BIT, 0xFFFFFFFFu,
+                               "a corner of Select", NK_TOUCH_ZONE_SELECT);
+        }
+        /* The stick, on a pad of any size: a drag of its radius is full deflection, and it is
+         * pressed in the middle of where it is drawn. */
+        q = &z[NK_TOUCH_ZONE_STICK];
+        NkTouchControls tc;
+        nk_touch_controls_init(&tc);
+        nk_touch_controls_finger_down(&tc, 1, q->cx / w, q->cy / h, shape);
+        touch_expect(&tc, 0u, 128, 128, "the stick's middle");
+        nk_touch_controls_finger_motion(&tc, 1, (q->cx + 0.4f * q->r) / w, (q->cy - 0.4f * q->r) / h, shape);
+        touch_expect(&tc, 0u, 179, 77, "0.4 of the stick's radius");
+        nk_touch_controls_finger_motion(&tc, 1, (q->cx + 1.01f * q->r) / w, q->cy / h, shape);
+        touch_expect(&tc, 0u, 255, 128, "the stick's rim");
+    }
+    /* The right edge of an area that ends there, with a cutout on the left. */
+    {
+        const NkTouchArea area = {110.0f, 0.0f, 1810.0f, 1080.0f, 0.0f};
+        touch_probe_expect(&area, 1920.0f, 1080.0f, 1920.0f, 90.0f, NK_PSP_BTN_RTRIGGER_BIT,
+                           0xFFFFFFFFu, "R at the right edge beside a cutout", NK_TOUCH_ZONE_R);
+    }
+    /* Every shape from a phone held upright to a very wide one, in steps of 0.01. */
+    for (int k = 40; k <= 300; k++) {
+        const NkTouchArea unit = {0.0f, 0.0f, (float)k / 100.0f, 1.0f, 0.0f};
+        NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+        nk_touch_zones(&unit, z);
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+            assert(z[i].x >= -1.0e-5f && z[i].y >= -1.0e-5f && z[i].x + z[i].w <= unit.w + 1.0e-5f &&
+                   z[i].y + z[i].h <= 1.0f + 1.0e-5f);
+            for (int j = i + 1; j < NK_TOUCH_ZONE_COUNT; j++) {
+                const bool meet = touch_zones_meet(&z[i], &z[j], 0.001f);
+                if (meet) {
+                    printf("[INPUT_SETTINGS_TEST] touch zones %d and %d overlap at aspect %.2f\n",
+                           i, j, (double)unit.w);
+                }
+                assert(!meet);
+            }
+        }
+    }
 }
 
 /* Subtest 15 (#4211): every zone nk_touch_zones gives a painter, in a window's pixels, is pressed
@@ -2302,7 +2980,7 @@ static void test_touch_zones(void) {
         const float ww = screens[s].w, wh = screens[s].h;
         const NkTouchArea area = {screens[s].left, screens[s].top,
                                   ww - screens[s].left - screens[s].right,
-                                  wh - screens[s].top - screens[s].bottom};
+                                  wh - screens[s].top - screens[s].bottom, 0.0f};
         NkTouchZone z[NK_TOUCH_ZONE_COUNT];
         nk_touch_zones(&area, z);
         for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
@@ -2352,20 +3030,16 @@ static void test_touch_zones(void) {
             touch_probe_expect(&area, ww, wh, q->cx - out, q->cy, 0u, dpad, "past the left", NK_TOUCH_ZONE_DPAD);
             touch_probe_expect(&area, ww, wh, q->cx + out, q->cy, 0u, dpad, "past the right", NK_TOUCH_ZONE_DPAD);
         }
-        /* The stick: a finger half a pixel inside its rim takes it and deflects it towards the
-         * rim; one half a pixel outside is not the stick. */
+        /* The stick: a finger inside its rim, or as far outside as its slack, is the stick, centred
+         * there (#5858); one half a pixel further out is not. */
         {
             const NkTouchZone *q = &z[NK_TOUCH_ZONE_STICK];
-            uint32_t b = 0;
-            uint8_t lx = 0, ly = 0;
-            touch_probe(&area, ww, wh, q->cx + q->r - 0.5f, q->cy, &b, &lx, &ly);
-            assert(b == 0u && lx > 240 && ly == 128);
-            touch_probe(&area, ww, wh, q->cx, q->cy - q->r + 0.5f, &b, &lx, &ly);
-            assert(b == 0u && lx == 128 && ly < 16);
-            touch_probe(&area, ww, wh, q->cx + q->r + 0.5f, q->cy, &b, &lx, &ly);
-            assert(lx == 128 && ly == 128);
-            touch_probe(&area, ww, wh, q->cx - q->r - 0.5f, q->cy, &b, &lx, &ly);
-            assert(lx == 128 && ly == 128);
+            assert(touch_probe_stick(&area, ww, wh, q->cx + q->r - 0.5f, q->cy));
+            assert(touch_probe_stick(&area, ww, wh, q->cx, q->cy - q->r + 0.5f));
+            assert(touch_probe_stick(&area, ww, wh, q->cx + q->r + q->slack - 0.5f, q->cy));
+            assert(!touch_probe_stick(&area, ww, wh, q->cx + q->r + q->slack + 0.5f, q->cy));
+            assert(!touch_probe_stick(&area, ww, wh, z[NK_TOUCH_ZONE_DPAD].cx,
+                                      z[NK_TOUCH_ZONE_DPAD].cy + z[NK_TOUCH_ZONE_DPAD].r + 0.5f));
         }
         /* A finger in a strip outside the area, beside a zone at that edge, presses nothing. */
         if (area.x > 1.0f) {
@@ -2386,18 +3060,123 @@ static void test_touch_zones(void) {
      * layout gives, as before areas. */
     {
         NkTouchZone whole[NK_TOUCH_ZONE_COUNT], none[NK_TOUCH_ZONE_COUNT];
-        const NkTouchArea psp = {0.0f, 0.0f, NK_TOUCH_DEFAULT_ASPECT, 1.0f};
-        const NkTouchArea empty = {5.0f, 5.0f, 0.0f, 10.0f};
-        float x = 0.0f, y = 0.0f, aspect = 0.0f;
+        const NkTouchArea psp = {0.0f, 0.0f, NK_TOUCH_DEFAULT_ASPECT, 1.0f, 0.0f};
+        const NkTouchArea empty = {5.0f, 5.0f, 0.0f, 10.0f, 0.0f};
+        float x = 0.0f, y = 0.0f;
+        NkTouchShape shape;
         nk_touch_zones(&psp, whole);
         nk_touch_zones(NULL, none);
         assert(touch_zones_equal(whole, none));
         nk_touch_zones(&empty, none);
         assert(touch_zones_equal(whole, none));
-        nk_touch_area_point(NULL, 1920.0f, 1080.0f, 0.25f, 0.75f, &x, &y, &aspect);
-        assert(x == 0.25f && y == 0.75f && aspect == 1920.0f / 1080.0f);
+        nk_touch_area_point(NULL, 1920.0f, 1080.0f, 0.25f, 0.75f, &x, &y, &shape);
+        assert(x == 0.25f && y == 0.75f && shape.aspect == 1920.0f / 1080.0f && shape.height_mm == 0.0f);
     }
+    touch_edges_and_shapes();
     printf("[INPUT_SETTINGS_TEST] Subtest 15 PASSED!\n");
+}
+
+/* The gap between two zones on the glass's plane, below 0 where they overlap. */
+static float touch_zone_gap(const NkTouchZone *a, const NkTouchZone *b) {
+    const float ax = a->round ? 0.0f : 0.5f * a->w, ay = a->round ? 0.0f : 0.5f * a->h;
+    const float bx = b->round ? 0.0f : 0.5f * b->w, by = b->round ? 0.0f : 0.5f * b->h;
+    const float dx = touch_abs(a->cx - b->cx) - ax - bx, dy = touch_abs(a->cy - b->cy) - ay - by;
+    const float ox = dx > 0.0f ? dx : 0.0f, oy = dy > 0.0f ? dy : 0.0f;
+    const float apart = dx < 0.0f && dy < 0.0f ? (dx > dy ? dx : dy) : touch_length(ox, oy);
+    return apart - (a->round ? a->r : 0.0f) - (b->round ? b->r : 0.0f);
+}
+
+/* Subtest 16 (#5859): the pad fits the thumbs on screens of every size. The thumb of a hand that
+ * holds the device lies at the side edge, 45 mm above the bottom one or half way up a lower
+ * screen. From there the furthest point of the stick, the D-pad, the face buttons, L and R is at
+ * most 55 mm away, and the middle of Select and Start at most 70 mm; Pause is there too on a
+ * tablet. Every zone lies in the area, so none under a cutout, and any two are 1.5 mm apart. */
+static void test_touch_sizes(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest 16: touch controls fit the thumbs on every screen (#5859)\n");
+    static const struct {
+        const char *name;
+        float w, h, left, top, right, bottom, scale;
+        float unit_mm;   /* the pad's height the screen gives, in millimetres */
+    } screens[] = {
+        {"a very small phone, 45 mm high", 1136.0f, 640.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.2578f, 50.0f},
+        {"a small phone", 1136.0f, 640.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 56.0f},
+        {"a small phone, cutout", 1280.0f, 720.0f, 60.0f, 0.0f, 0.0f, 0.0f, 2.2f, 56.0f},
+        {"a phone", 2400.0f, 1080.0f, 110.0f, 0.0f, 0.0f, 0.0f, 2.75f, 62.35f},
+        {"a large phone", 3120.0f, 1440.0f, 120.0f, 0.0f, 0.0f, 0.0f, 3.5f, 65.31f},
+        {"a foldable, closed", 2364.0f, 1080.0f, 100.0f, 0.0f, 0.0f, 0.0f, 2.4375f, 70.34f},
+        {"a foldable, open", 2152.0f, 2076.0f, 0.0f, 130.0f, 0.0f, 0.0f, 2.4375f, 72.0f},
+        {"a 13-inch tablet", 2880.0f, 1920.0f, 0.0f, 48.0f, 0.0f, 48.0f, 2.0f, 72.0f},
+        {"a handheld, nearly square", 1240.0f, 1080.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.5f, 59.65f},
+        {"a handheld, square", 720.0f, 720.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.625f, 53.29f},
+    };
+    for (size_t s = 0; s < sizeof(screens) / sizeof(screens[0]); s++) {
+        const float mm = nk_touch_per_mm(screens[s].scale);
+        const NkTouchArea area = {screens[s].left, screens[s].top,
+                                  screens[s].w - screens[s].left - screens[s].right,
+                                  screens[s].h - screens[s].top - screens[s].bottom, mm};
+        NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+        nk_touch_zones(&area, z);
+        const float unit = z[NK_TOUCH_ZONE_CROSS].r / 0.075f / mm;
+        const float up = 45.0f * mm < 0.5f * area.h ? 45.0f * mm : 0.5f * area.h;
+        const float thumb_y = area.y + area.h - up;
+        float furthest = 0.0f, menu = 0.0f, gap = 1e9f;
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+            const NkTouchZone *q = &z[i];
+            assert(q->x >= area.x - 0.01f && q->y >= area.y - 0.01f &&
+                   q->x + q->w <= area.x + area.w + 0.01f && q->y + q->h <= area.y + area.h + 0.01f);
+            for (int k = i + 1; k < NK_TOUCH_ZONE_COUNT; k++)
+                gap = touch_min(gap, touch_zone_gap(q, &z[k]) / mm);
+            /* The hand on the zone's side; how far in the zone's middle lies from its edge. */
+            const float in = touch_min(q->cx - area.x, area.x + area.w - q->cx);
+            const float away = touch_length(in, q->cy - thumb_y);
+            const bool is_menu = i == NK_TOUCH_ZONE_SELECT || i == NK_TOUCH_ZONE_START;
+            if (is_menu) menu = touch_max(menu, away / mm);
+            else if (i != NK_TOUCH_ZONE_PAUSE || area.h >= NK_TOUCH_TABLET_MM * mm)
+                furthest = touch_max(furthest, (q->round ? away + q->r
+                                                     : touch_length(in + 0.5f * q->w,
+                                                              touch_abs(q->cy - thumb_y) + 0.5f * q->h)) / mm);
+        }
+        printf("[INPUT_SETTINGS_TEST] %s: pad %.1f mm high, thumbs reach %.1f mm (Select and Start "
+               "%.1f), smallest gap %.1f mm\n", screens[s].name, unit, furthest, menu, gap);
+        assert(touch_abs(unit - screens[s].unit_mm) < 0.1f);
+        assert(furthest <= 55.0f && menu <= 70.0f && gap >= 1.5f);
+        /* A finger that holds a zone lets go before it is on another. */
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+            for (int k = 0; i != NK_TOUCH_ZONE_STICK && k < NK_TOUCH_ZONE_COUNT; k++)
+                assert(i == k || touch_zone_gap(&z[i], &z[k]) > z[i].slack);
+        }
+        /* Pressed where drawn at every size: a finger on each zone's middle, the pad's own shape. */
+        for (int i = NK_TOUCH_ZONE_L; i <= NK_TOUCH_ZONE_CIRCLE; i++) {
+            if (i == NK_TOUCH_ZONE_DPAD) continue;
+            touch_probe_expect(&area, screens[s].w, screens[s].h, z[i].cx, z[i].cy, z[i].buttons,
+                               0xFFFFFFFFu, "middle", i);
+        }
+    }
+
+    /* A phone's pad is as high as its screen, so knowing the size changes nothing: every zone stays
+     * within a pixel. Without a density, or with one no screen has, it is the screen's share too. */
+    {
+        const NkTouchArea shares = {110.0f, 0.0f, 2290.0f, 1080.0f, 0.0f};
+        NkTouchArea known = shares;
+        NkTouchZone was[NK_TOUCH_ZONE_COUNT], now[NK_TOUCH_ZONE_COUNT];
+        known.per_mm = nk_touch_per_mm(2.75f);
+        nk_touch_zones(&shares, was);
+        nk_touch_zones(&known, now);
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++)
+            assert(touch_abs(was[i].x - now[i].x) < 1.0f && touch_abs(was[i].y - now[i].y) < 1.0f &&
+                   touch_abs(was[i].w - now[i].w) < 1.0f && touch_abs(was[i].h - now[i].h) < 1.0f);
+        /* The shares themselves: Cross on that phone, as it was before sizes. */
+        assert(touch_abs(was[NK_TOUCH_ZONE_CROSS].cx - (2400.0f - 0.26f * 1080.0f)) < 0.5f &&
+               touch_abs(was[NK_TOUCH_ZONE_CROSS].cy - 0.71f * 1080.0f) < 0.5f &&
+               touch_abs(was[NK_TOUCH_ZONE_CROSS].r - 81.0f) < 0.5f);
+        assert(nk_touch_per_mm(0.0f) == 0.0f && nk_touch_per_mm(-1.0f) == 0.0f &&
+               nk_touch_per_mm(100.0f) == 0.0f && nk_touch_per_mm(0.1f) == 0.0f);
+        /* 1080 pixels at scale 8 would be 21 mm high: not believed. */
+        known.per_mm = nk_touch_per_mm(8.0f);
+        nk_touch_zones(&known, now);
+        assert(touch_zones_equal(was, now));
+    }
+    printf("[INPUT_SETTINGS_TEST] Subtest 16 PASSED!\n");
 }
 
 int main(void) {
@@ -2429,10 +3208,15 @@ int main(void) {
     test_reset_to_defaults();
     test_mouse_aim_settings();
     test_mouse_aim_page();
+    test_second_stick_page();
     test_save_load_roundtrip();
     test_sr_padscript_semantics_untouched();
     test_env_clearing_consistency();
     test_guided_calibration_and_resting_extremes();
+    test_pad_setup_whole_controller();
+    test_pad_setup_axes();
+    test_pad_setup_held_and_idle();
+    test_pad_setup_hold_skips_and_cancels();
     test_per_title_scope_and_atomic_save();
     test_hostile_profile_files();
     test_unreadable_profile_is_kept();
@@ -2442,6 +3226,7 @@ int main(void) {
     test_binding_glyphs();
     test_touch_controls();
     test_touch_zones();
+    test_touch_sizes();
 
     native_test_assert_real_config_untouched();
 

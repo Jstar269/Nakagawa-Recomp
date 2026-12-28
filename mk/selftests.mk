@@ -150,9 +150,9 @@ profiler-selftest: $(GENERIC_TITLE_CONFIG_HEADER)
 native-core-tests: profiler-selftest
 
 gui-present-selftest:
-	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -ffunction-sections -fdata-sections \
+	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -DSR_VIDEOREC_SELFTEST -ffunction-sections -fdata-sections \
 		$(LDFLAGS) $(LD_GC_SECTIONS) -o $(BUILD_DIR)/gui_present_selftest.exe \
-		src/rt/gui.c src/rt/ace.c src/core/nk_shared_helpers.c $(LIBS)
+		src/rt/gui.c src/rt/ace.c src/rt/videorec.c src/core/nk_shared_helpers.c $(LIBS)
 	$(BUILD_DIR)/gui_present_selftest.exe
 
 # vfpu-tables-selftest — fail-closed VFPU table loader regression suite (issue #187):
@@ -245,6 +245,18 @@ osk-text-entry-selftest:
 		-o $(BUILD_DIR)/osk_text_entry_selftest$(EXE_EXT) \
 		tests/native/osk_text_entry_selftest.c src/rt/osk_text_entry.c src/rt/osk_overlay.c
 	$(BUILD_DIR)/osk_text_entry_selftest$(EXE_EXT)
+
+# savecrypt-selftest - reading a save a PSP encrypted (src/core/nk_psp_savecrypt.c, #2577): the
+# published AES, CBC and CMAC vectors, the KIRK passes 4 and 7, a round trip per mode, PARAM.SFO's
+# hashes, hostile sizes and missing keys. The keys are made up in the test; the encrypting side is in
+# the test only. With the address and undefined-behaviour checks where the toolchain has them.
+native-core-tests: savecrypt-selftest
+savecrypt-selftest:
+	@$(call nk_mkdir,$(BUILD_ROOT))
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror $(FUZZ_SAN_FLAGS) -Isrc/core \
+		-o $(BUILD_ROOT)/savecrypt_selftest$(EXE_EXT) tests/native/savecrypt_selftest.c \
+		src/core/nk_psp_savecrypt.c $(PGD_CRYPTO_SRCS) src/core/nk_json.c src/core/nk_shared_helpers.c
+	$(BUILD_ROOT_RUN)/savecrypt_selftest$(EXE_EXT)
 
 # ace-selftest - Ace Mode's CPU-only cells (src/rt/ace.c): the SR_ACE line fails closed, the
 # 30 Hz detector's classes, hysteresis and feed, the speed readout's definitions, the per-run
@@ -888,6 +900,8 @@ psmf-producer-selftest:
 # checked-in bitstream), so this target needs nothing but a compiler and, on Windows, the
 # Media Foundation libraries the runtime already links.  Off Windows h264_null.c supplies the
 # seam, the decode half reports SKIP, and the demux half still runs.
+# With FFmpeg the whole set runs a second time with a decoder that holds a group of pictures back,
+# as Media Foundation does (--hold-groups), so a rule that counts on a picture at once fails here too.
 ifeq ($(OS),Windows_NT)
 PSMF_MEDIA_LIBS := -lmfplat -lole32
 else
@@ -900,7 +914,7 @@ PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/driver.o $(HLE_OBJS) $(BUIL
 # pattern the executable HLE harness uses), so the player's source boundary stays testable
 # without mounting an image.  Kept as a second pass rather than folded into the list above
 # so the canonical filter-out tail stays byte-identical for tools/test_build_truth.py.
-PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/iso_public.o $(BUILD_DIR)/iso_dir_walk.o $(BUILD_DIR)/iso_unavailable.o,$(PSMF_MEDIA_RUNTIME_OBJS))
+PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/iso_public.o $(BUILD_DIR)/iso_dir_walk.o $(BUILD_DIR)/iso_mods.o $(BUILD_DIR)/iso_unavailable.o,$(PSMF_MEDIA_RUNTIME_OBJS))
 
 # The link's object list goes through a response file. The shell silently drops the tail of a
 # command longer than about 8191 bytes, and an absolute BUILD_ROOT puts 55 object paths on the
@@ -916,6 +930,7 @@ psmf-media-selftest: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_TITLE_CONFI
 		$(HLE_SRCS) @$(BUILD_DIR)/psmf_media_selftest.rsp \
 		$(PSMF_MEDIA_LIBS) $(LDFLAGS) $(LIBS) $(LD_GC_SECTIONS)
 	$(BUILD_DIR)/psmf_media_selftest.exe $(if $(MEDIA_FUZZ_ITERS),--fuzz-iters $(MEDIA_FUZZ_ITERS),)
+	$(if $(filter 1,$(H264_FFMPEG)),$(BUILD_DIR)/psmf_media_selftest.exe --hold-groups)
 
 # Prove the guest pixel assertion detects a Csc implementation that returns success but writes
 # nothing. The mutation is compiled only into this synthetic fixture translation unit.
@@ -940,9 +955,9 @@ psmf-media-selftest-csc-mutant: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_
 # all twenty-seven: hle_mpeg.c and the presentation boundary its A/V measurement drives
 # (display, audio, audio_codec, route, input), plus tests/native/hle_focus_media_stubs.c for the
 # calls into the rest of HLE. tools/hle_focus_check.py then reads the executable's symbol table
-# and fails if any excluded HLE file was linked. The three --videorec-audio runs record ten VBLANKs while the
-# production sceAudioOutputBlocking, sceAudioOutput2OutputBlocking (44.1 kHz) and 48000 Hz
-# sceAudioSRCOutputBlocking handlers play a block: each fails if its recorder hook in
+# and fails if any excluded HLE file was linked. The three --videorec-audio runs record two guest threads,
+# one of which plays through the production sceAudioOutputBlocking, sceAudioOutput2OutputBlocking (44.1 kHz) or
+# 48000 Hz sceAudioSRCOutputBlocking handler: each fails if its recorder hook in
 # hle_audio.c is gone or skips its channel (#1273). $(HLE_OBJS) are only the symbol reference.
 # The runtime's src/core objects (nk_font, nk_json, nk_xb, nk_input_profile and the platform file)
 # come from native-core-objects-core, which native-core-tests builds for the product core tests
@@ -1006,7 +1021,8 @@ HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_thread_selftest.exe
 # Exercise real SDL events, the GUI's dialog pass and present completion, and guest
 # savedata Updates in one process. Only this variant links the window and Ace UI.
 # gui.c calls the Anime4K movie pass, which SDL3VK_SRCS does not carry and the dialog build does not
-# stub, so the list names it; only --gc-sections hid the gap on Linux (#5115).
+# stub, so the list names it; only --gc-sections hid the gap on Linux (#5115). It links no GE renderer:
+# gui.c has the stand-ins, and tools/test_build_truth.py checks that none is missing (#6118).
 HLE_DIALOG_RENDER_SOURCES = $(filter-out src/rt/fbcap_policy.c src/rt/videorec.c src/rt/sr_coro.c src/rt/ace.c src/core/nk_shared_helpers.c src/core/nk_json.c $(PLAYER_PLATFORM_SRC),$(SDL3VK_SRCS)) \
 	src/rt/gpu_sdl3vk/ace_ui.c $(NK_UI_CORE_SRCS) src/ui/backend/nk_ui_vk.c \
 	src/rt/overlay/overlay_host.c src/rt/gpu_sdl3vk/anime4k_pass.c
@@ -1021,10 +1037,10 @@ hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST
 hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
 hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
+	@for case in scrim-only no-glyphs partial-glyphs recover success touch terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
-	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success; do \
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-next msg-success msg-touch; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
 	done; exit $$status
 
@@ -1056,7 +1072,7 @@ hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
 HLE_SELFTEST_LINK_INPUTS := $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
 	src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 	src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
-	src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c
+	src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c src/rt/ge_thread.c
 HLE_SELFTEST_CODE_FLAGS := -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function
 
 # nk_selftest_obj(folder, source): the source's object, at the source's own path beneath folder;
@@ -1115,7 +1131,9 @@ HLE_THREAD_SELFTEST_DRY_RUN := $(findstring n,$(firstword -$(MAKEFLAGS)))
 HLE_THREAD_SELFTEST_MISSING = $(filter-out $(wildcard $(HLE_THREAD_SELFTEST_EXTRA_FILES)),$(HLE_THREAD_SELFTEST_EXTRA_FILES))
 HLE_THREAD_SELFTEST_LINK_OBJS := $(if $(HLE_THREAD_SELFTEST_DRY_RUN),$(filter-out $(HLE_THREAD_SELFTEST_MISSING),$(HLE_THREAD_SELFTEST_OBJS)),$(HLE_THREAD_SELFTEST_OBJS))
 -include $(HLE_THREAD_SELFTEST_BIN).link-record
-ifneq ($(or $(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_SIGNATURE),$(HLE_THREAD_SELFTEST_BIN).link-record),$(HLE_THREAD_SELFTEST_MISSING)),)
+# A deleted executable is forced too: under the global .SECONDARY (mk/public_targets.mk) Make
+# skips a missing prerequisite while the .recorded file that needs it is current (#5963).
+ifneq ($(or $(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_SIGNATURE),$(HLE_THREAD_SELFTEST_BIN).link-record),$(HLE_THREAD_SELFTEST_MISSING),$(if $(wildcard $(HLE_THREAD_SELFTEST_BIN)),,no-executable)),)
 $(HLE_THREAD_SELFTEST_BIN) $(HLE_THREAD_SELFTEST_BIN).recorded: FORCE
 endif
 
@@ -1169,7 +1187,10 @@ HLE_TITLE_SELFTEST_HEADER := $(HLE_TITLE_SELFTEST_DIR)/sr_title_config.h
 HLE_TITLE_SELFTEST_CONFIG_ARG := $(if $(strip $(HLE_TITLE_MANIFEST)),--manifest $(strip $(HLE_TITLE_MANIFEST)),)
 HLE_TITLE_SELFTEST_EXE := $(BUILD_DIR)/hle_title_production_selftest_$(HLE_TITLE_CONFIG).exe
 
-hle-title-selftest:
+# The generic configuration's sub-make builds and runs the thread selftest's executable, so that
+# executable is built here first. Named beside hle-thread-selftest under -j, the two would else
+# link one file at once, and run at once in the one scratch folder the harness uses (#5963).
+hle-title-selftest: hle-thread-selftest-build $(filter hle-thread-selftest,$(MAKECMDGOALS))
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=generic HLE_TITLE_MANIFEST=
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-a HLE_TITLE_MANIFEST=assets/titles/pspdev-phase5.json
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-b HLE_TITLE_MANIFEST=assets/titles/synthetic.json
@@ -1200,7 +1221,7 @@ endif
 HLE_TITLE_SELFTEST_LINK = $(CC) $(HLE_TITLE_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) @$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
 HLE_TITLE_SELFTEST_SIGNATURE = $(HLE_TITLE_SELFTEST_LINK) $(RUNTIME_PROFILE_HASH) $(HLE_TITLE_SELFTEST_INPUTS)
 -include $(HLE_TITLE_SELFTEST_EXE).link-record
-ifneq ($(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_SIGNATURE),$(HLE_TITLE_SELFTEST_EXE).link-record),)
+ifneq ($(or $(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_SIGNATURE),$(HLE_TITLE_SELFTEST_EXE).link-record),$(if $(wildcard $(HLE_TITLE_SELFTEST_EXE)),,no-executable)),)
 $(HLE_TITLE_SELFTEST_EXE) $(HLE_TITLE_SELFTEST_EXE).recorded: FORCE
 endif
 
@@ -1248,7 +1269,7 @@ $(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE
 		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
-		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c \
+		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c src/rt/ge_thread.c \
 		"$(PSP_ORACLE_SMOKE_DIR)/smoke_entry.c" "$(PSP_ORACLE_SMOKE_DIR)/smoke_recomp_0.c" $(LIBS)
 
 psp-oracle-nakagawa-smoke-build: $(PSP_ORACLE_SMOKE_EXE)
@@ -1435,6 +1456,7 @@ native-core-tests: asset-index-selftest
 HIDDEN_WINDOW_TARGETS := \
 	ge-first-bad-draw-selftest \
 	ge-replay \
+	ge-thread-replay-selftest \
 	gpu-ace-selftest \
 	gpu-capture-selftest \
 	gpu-coherence-pcache-mutant \
@@ -1462,17 +1484,23 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # overlap persistent GPU targets. The harness owns synthetic guest memory only; target
 # acquire, dirty notification, reacquire, and readback all execute ge_gpu.c's real path.
 # The scaled-upload case (#1296), the per-fragment mip level case (#1373), the readback-rows
-# case (#323, also on its SR_GPU_READBACK_FULL reference path), the undrawn-rows case and the
-# widescreen Fill case (#1881) run again alone at render scales 2 and 4; the sprite-scaled and
+# case (#323, also on its SR_GPU_READBACK_FULL reference path), depth-small-access,
+# depth-partial-users and depth-partial-order (#3322: a depth buffer the CPU touches between draws),
+# the undrawn-rows case, the widescreen Fill case (#1881), the write-back-order and stacked-pictures
+# cases (#3972, #5937: pictures that share guest bytes, and the write-backs they cost) and detail-kept
+# (#5937: a write-back keeps the other picture's detail beside it) run again alone at render scales 2 and 4,
+# and so does mip-span
+# (#5779: a triangle's mip level is ge.c's, one per 4-pixel span; its random meshes at 1x only); the sprite-scaled and
 # uv-edge-clamp cases (#2110) run alone at scales 2, 3 and 4; rtt-scale and rtt-scale-offset (#2052:
 # a quarter-size render target, its own or a sub-rectangle of a larger one, sampled back, linear,
 # at the render scale and not at 1x, then read by the CPU) and rtt-edge (a texture inside a target
 # clamps and repeats at its own size) run alone at scales 2 and 4, rtt-palette (#3216: an 8888
 # target read as CLUT32, bound directly with the palette looked up in the shader, plain and blended
 # against the destination) at 2 and 4, with the native twin and on the snapshot path, rtt-depth-alias (a depth read
-# inside a colour target's span) at 4, and rtt-1x-reads (#2279: the render-target reads that
-# decode guest VRAM at 1x at every scale) and rtt-vram-view (a target read through each view of
-# VRAM) at 2 and 4 (the whole-suite run covers 1x). points (#3239: points drawn on the GPU,
+# inside a colour target's span) at 4, rtt-1x-reads (#2279: the render-target reads that
+# decode guest VRAM at 1x at every scale), rtt-own-format (#5780: such a read of the target being
+# drawn, which goes to ge.c where it meets the pixels drawn) and rtt-vram-view (a target read
+# through each view of VRAM) at 2 and 4 (the whole-suite run covers 1x). points (#3239: points drawn on the GPU,
 # no readback, equal to ge.c) runs alone at 2 and 4, with the native twin at 4, and on each
 # destination-read path at 1 and 4. The 32-bit host depth buffer (#2051) runs
 # host-depth with the key off and then on (`--depth 32`) at scales 1 and 4, the key-off run
@@ -1483,7 +1511,9 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # (4x at 1x and 2x, lowered to 2x at 3x and 4x; from starts at 1x and at 2x, which has no vertices of the
 # twin's own until it changes to 1x) and the full-colour twin's with depth=32; two of them
 # under the validation layer, which finds what a change leaks, and one with a supersampling budget
-# that 4x does not fit, where the change must be refused. soft-shadow (Ace's
+# that 4x does not fit, where the change must be refused. live-scale-owed changes it between the steps of
+# depth-partial-users, depth-partial-order and overlap-order, under the layer and with the native twin and
+# depth=32: what guest VRAM is still owed must survive. soft-shadow (Ace's
 # shadow=soft) runs alone at scales 1 and 4, three times at each: without the key (`--soft-shadow
 # off`, which writes its stock and part-off frames' hashes to a reference file), with two synthetic
 # discs declared, CLUT4 and 4444 (`on`: soft edges, stock interiors, an undeclared disc as with the
@@ -1530,6 +1560,9 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # host twin on, native and full colour, on both paths at scales 1 and 4 (the twin's pass takes the
 # path the op took), stencil-once with the native twin on the interlock path, and stencil-order
 # with it on the interlock path at scales 1 and 4 and on the snapshot path at 4.
+# smooth-lines (the Ace part lines=smooth) runs alone on an Ace line with the key at scales 1, 2 and 4, on both
+# destination-read paths and with the native twin, and at scale 4 without the key; the lines case runs once
+# with the key at scale 1, where every line must still be ge.c's.
 # gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The pipeline
 # cache (#2149) runs last, as three processes over one empty data root: a cold run saves the
 # cache, a warm run must start from it and draw the same frames, and a reject run re-opens it
@@ -1654,16 +1687,29 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey
 	$(GPU_COHERENCE_RUN) --scale 4 --case target-rekey
 	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case target-rekey
+	$(GPU_COHERENCE_RUN) --scale 2 --case write-back-order
+	$(GPU_COHERENCE_RUN) --scale 4 --case write-back-order
+	$(GPU_COHERENCE_RUN) --scale 2 --case stacked-pictures
+	$(GPU_COHERENCE_RUN) --scale 4 --case stacked-pictures
+	$(GPU_COHERENCE_RUN) --scale 2 --case detail-kept
+	$(GPU_COHERENCE_RUN) --scale 4 --case detail-kept
 	$(GPU_COHERENCE_RUN) --validation --twin native --scale 2 --case tile-chain-evict-depths
 	$(GPU_COHERENCE_RUN) --validation --twin native --scale 2 --case target-evict-source
 	$(GPU_COHERENCE_RUN) --validation --case fb-retire-full
 	$(GPU_COHERENCE_RUN) --validation --twin native --case fb-retire-full
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
+	$(GPU_COHERENCE_RUN) --scale 2 --case mip-span
+	$(GPU_COHERENCE_RUN) --scale 4 --case mip-span
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-clut
 	$(GPU_COHERENCE_RUN) --scale 2 --case readback-rows
 	$(GPU_COHERENCE_RUN) --scale 4 --case readback-rows
 	$(GPU_COHERENCE_RUN) --scale 4 --case readback-rows --readback-full 1
+	$(GPU_COHERENCE_RUN) --scale 2 --case depth-small-access
+	$(GPU_COHERENCE_RUN) --scale 4 --case depth-small-access --readback-full 1
+	$(GPU_COHERENCE_RUN) --scale 4 --twin native --case depth-small-access
+	$(GPU_COHERENCE_RUN) --scale 4 --case depth-partial-users
+	$(GPU_COHERENCE_RUN) --scale 4 --case depth-partial-order
 	$(GPU_COHERENCE_RUN) --scale 2 --case undrawn-rows
 	$(GPU_COHERENCE_RUN) --scale 4 --case undrawn-rows
 	$(GPU_COHERENCE_RUN) --scale 4 --case undrawn-rows --readback-full 1
@@ -1684,6 +1730,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale-offset
+	$(GPU_COHERENCE_RUN) --scale 2 --case tile-texture-read-box
+	$(GPU_COHERENCE_RUN) --scale 4 --case tile-texture-read-box
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-palette
@@ -1691,8 +1739,12 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin native --case rtt-palette
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case rtt-palette
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-depth-alias
+	$(GPU_COHERENCE_RUN) --scale 4 --case overlap-order
+	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case overlap-order
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-1x-reads
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-1x-reads
+	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-own-format
+	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-own-format
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --validation --case rtt-vram-view
@@ -1705,6 +1757,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case points
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --validation --scale 4 --twin native --case depth-small-access
 	$(GPU_COHERENCE_RUN) --validation --case submit-batch
 	$(GPU_COHERENCE_RUN) --validation --twin native --scale 4 --case submit-batch
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case points
@@ -1712,6 +1765,13 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case lines
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case lines
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --case lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --scale 2 --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --scale 4 --dst-read snapshot --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --scale 4 --dst-read interlock --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --twin native --scale 2 --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines off --scale 4 --case smooth-lines
 	$(GPU_COHERENCE_RUN) --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --depth 32 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --scale 4 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s4.txt
@@ -1724,6 +1784,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --validation --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 3 --dst-read snapshot --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
+	$(GPU_COHERENCE_RUN) --validation --case live-scale-owed
+	$(GPU_COHERENCE_RUN) --twin native --depth 32 --case live-scale-owed
 	$(GPU_COHERENCE_RUN) --scale 1 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 2 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 3 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
@@ -2419,7 +2481,7 @@ texrepl-selftest:
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)').mkdir(parents=True, exist_ok=True)"
 	$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/core -Isrc/rt -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		-DNK_SORT_COUNT_COMPARES -DNK_INFLATE_COUNT_BUILDS -DNK_TEXREPL_TEST_HOOKS tests/native/texrepl_selftest.c src/rt/texrepl.c src/core/nk_zip.c src/core/nk_psp_inflate.c \
+		-DNK_SORT_COUNT_COMPARES -DNK_INFLATE_COUNT_BUILDS -DNK_TEXREPL_TEST_HOOKS tests/native/texrepl_selftest.c src/rt/texrepl.c src/rt/texrepl_dds.c src/core/nk_zip.c src/core/nk_psp_inflate.c \
 		src/core/nk_shared_helpers.c \
 		$(PLAYER_PLATFORM_SRC) $(PLAYER_PLATFORM_LIBS) \
 		-o $(BUILD_DIR)/texrepl_selftest$(EXE_EXT)
@@ -2436,7 +2498,7 @@ texrepl-mutant:
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)').mkdir(parents=True, exist_ok=True)"
 	@$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/core -Isrc/rt -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		-DNK_SORT_COUNT_COMPARES -DNK_INFLATE_COUNT_BUILDS -DNK_TEXREPL_TEST_HOOKS -DNK_TEXREPL_MUTANT_NO_CLUTFORMAT_XOR tests/native/texrepl_selftest.c src/rt/texrepl.c \
+		-DNK_SORT_COUNT_COMPARES -DNK_INFLATE_COUNT_BUILDS -DNK_TEXREPL_TEST_HOOKS -DNK_TEXREPL_MUTANT_NO_CLUTFORMAT_XOR tests/native/texrepl_selftest.c src/rt/texrepl.c src/rt/texrepl_dds.c \
 		src/core/nk_zip.c src/core/nk_psp_inflate.c src/core/nk_shared_helpers.c $(PLAYER_PLATFORM_SRC) \
 		$(PLAYER_PLATFORM_LIBS) -o $(BUILD_DIR)/texrepl_mutant$(EXE_EXT)
 	@rc=0; $(BUILD_DIR)/texrepl_mutant$(EXE_EXT) > $(BUILD_DIR)/texrepl_mutant.log 2>&1 || rc=$$?; \
@@ -2676,8 +2738,42 @@ gpu-selftest-status: $(GPU_SELFTEST_PREREQS)
 ge-replay: shader-verify $(RT_GE_O)
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
 		-o $(BUILD_DIR)/ge_replay.exe \
-		src/rt/ge_replay.c src/rt/ge_capture.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+		src/rt/ge_replay.c src/rt/ge_capture.c src/rt/ge_thread.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS)
+
+# ge-thread-replay-selftest — ge_replay --ge-thread (#4276) on every generated capture (no game
+# data): each one replayed on one thread and then with its lists on the GE thread must run the same
+# runs and leave the same frame and the same 2 MiB of VRAM, through the software GE and then
+# through the Vulkan backend, which records and submits on the GE thread and is reset, read back
+# and shut down on the main one. The Vulkan half is a SKIP (GE_FBD_SKIP_STATUS) without a device.
+# hle-thread-selftest proves the order of what the guest sees; this proves the pictures.
+GE_THREAD_REPLAY_DIR = $(BUILD_DIR)/ge_thread_replay
+GE_THREAD_REPLAY_KINDS = basic overlap wide past narrow empty many deep stall
+ge-thread-replay-selftest: ge-replay
+	$(NK_REQUIRE_POSIX_SHELL)
+	@"$(PYTHON)" -c "from pathlib import Path; Path('$(GE_THREAD_REPLAY_DIR)').mkdir(parents=True, exist_ok=True)"
+	@for kind in $(GE_THREAD_REPLAY_KINDS); do \
+		$(BUILD_DIR)/ge_replay.exe --write-synthetic $(GE_THREAD_REPLAY_DIR)/$$kind.ngef $$kind > /dev/null || exit 1; done
+	@for backend in software vulkan; do \
+		for kind in $(GE_THREAD_REPLAY_KINDS); do \
+			for side in one two; do \
+				out=$(GE_THREAD_REPLAY_DIR)/$$kind-$$backend-$$side; result=0; \
+				if test $$side = two; then thread=--ge-thread; else thread=; fi; \
+				$(BUILD_DIR)/ge_replay.exe $(GE_THREAD_REPLAY_DIR)/$$kind.ngef --backend $$backend --repeat 3 --runs $$thread \
+					--output $$out.ppm --vram $$out.vram > $$out.log 2>&1 || result=$$?; \
+				if test $$result -eq 2 && test $$backend = vulkan && grep -Fq "Vulkan initialization failed" $$out.log; then \
+					cat $$out.log; echo "SKIP ge-thread-replay-selftest vulkan (no Vulkan device); the software half passed"; exit $(GE_FBD_SKIP_STATUS); fi; \
+				if test $$result -ne 0; then \
+					cat $$out.log; echo "FAIL ge-thread-replay-selftest: $$kind did not replay on $$backend (side $$side, exit $$result)" >&2; exit 1; fi; \
+				grep -E '^GE_REPLAY_(RUN|STALLED) ' $$out.log > $$out.facts; \
+			done; \
+			base=$(GE_THREAD_REPLAY_DIR)/$$kind-$$backend; \
+			if ! cmp $$base-one.facts $$base-two.facts || ! cmp $$base-one.ppm $$base-two.ppm || \
+			   ! cmp $$base-one.vram $$base-two.vram; then \
+				echo "FAIL ge-thread-replay-selftest: $$kind differs on $$backend with its lists on the GE thread" >&2; exit 1; fi; \
+		done; \
+		echo "ge-thread-replay-selftest: $(words $(GE_THREAD_REPLAY_KINDS)) captures leave the same runs, frame and VRAM on $$backend"; \
+	done
 
 # ge-first-bad-draw-selftest — ge_replay --first-bad-draw (#2141) on a generated capture (no game
 # data): the comparison rules without a GPU, NO_DIFFERENCE from the unchanged backend, then each
@@ -2809,7 +2905,7 @@ ge-first-bad-draw-selftest: ge-replay
 	@for m in 1 2; do \
 		bin=$(BUILD_DIR)/ge_replay_fbd_mutant$$m.exe; \
 		$(CC) $(CFLAGS) -DSR_GE_FBD_MUTANT=$$m -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
-			-o $$bin src/rt/ge_replay.c src/rt/ge_capture.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+			-o $$bin src/rt/ge_replay.c src/rt/ge_capture.c src/rt/ge_thread.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
 		for mode in linear bisect; do \
 			log=$(GE_FBD_DIR)/mutant$$m-$$mode.log; result=0; \

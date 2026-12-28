@@ -167,6 +167,9 @@ CASE_ID = 78
 # offset alignment, bounded per cell (probe.c, PSP-GE-SIGNAL-001).
 else ifeq ($(CASE),ge-signal)
 CASE_ID = 181
+# 296: #2397, the cells of 181 that end, list calls inside a signal handler, SDK 2.00 programs (probe.c, run_ge_signal).
+else ifeq ($(CASE),ge-signal-handlers)
+CASE_ID = 296
 else ifeq ($(CASE),refer-status-size)
 CASE_ID = 65
 else ifeq ($(CASE),registry-readonly)
@@ -242,6 +245,31 @@ else ifeq ($(CASE),hle-stoponly-helper)
 CASE_ID = 198
 else ifeq ($(CASE),hle-nostart-lib-helper)
 CASE_ID = 199
+# 240-243: #6094's calls a tennis game makes and no PSP had answered for: 240 threads, exit callback,
+# caches and libc clocks; 241 and 243 the module manager on a module of our own, which case 242 builds
+# (probe_hle_nostart_helper.c) and both load from host0.
+else ifeq ($(CASE),hle-thread-time-calls)
+CASE_ID = 240
+else ifeq ($(CASE),hle-module-calls)
+CASE_ID = 241
+else ifeq ($(CASE),hle-module-calls-helper)
+CASE_ID = 242
+else ifeq ($(CASE),hle-module-calls-edge)
+CASE_ID = 243
+# 244 and 245: 240 and 241 by a program that declares SDK 6.06 first, as a late game does.
+else ifeq ($(CASE),hle-thread-time-calls-sdk6)
+CASE_ID = 244
+else ifeq ($(CASE),hle-module-calls-sdk6)
+CASE_ID = 245
+# 292: the helper of case 242 ends its own module while another thread of it is alive (#5656).
+else ifeq ($(CASE),hle-module-self-live)
+CASE_ID = 292
+# 246: the same helper is unloaded with an alarm, a timer or a VBLANK handler armed (#5333).
+else ifeq ($(CASE),hle-unload-armed)
+CASE_ID = 246
+# 247: the clock's callback list (#5334).
+else ifeq ($(CASE),hle-rtc-callback)
+CASE_ID = 247
 # 159: #279's audio channel rest length at each blocking-output return (1024, 2048, 4096).
 else ifeq ($(CASE),hle-audio-rest)
 CASE_ID = 159
@@ -279,10 +307,54 @@ CASE_ID = 186
 # flash0: async seeks and other fonts, ioctl forms (probe_hle_measure.c, PSP-HLE-IO-OPEN-001).
 else ifeq ($(CASE),hle-io-open-cells)
 CASE_ID = 208
+# 212: #5619 to #5622's Memory Stick cells: renames, sceIoOpenAsync on a missing file, dates, modes,
+# folder entries, sceIoChstat and ".." in paths (probe_hle_measure.c, PSP-HLE-IO-NAMES-001).
+else ifeq ($(CASE),hle-io-names)
+CASE_ID = 212
+# 250: #6094's sceLibFont calls against a game's font library: the ordinary calls, limits and refusals
+# (probe_hle_measure.c, PSP-HLE-FONT-CALLS-001).
+# 251 HANGS THE PSP AND NEVER RUNS AGAIN (PSP-HLE-FONT-CALLS-002): it is not built, its number stays taken.
+else ifeq ($(CASE),hle-font-calls)
+CASE_ID = 250
+else ifeq ($(CASE),hle-font-faults)
+CASE_ID = 251
 # 164: W-NET-1's nickname limit: owner_name key info and the system-parameter string length
 # refusals, read-only (probe_hle_measure.c, PSP-HLE-NICKNAME-001).
 else ifeq ($(CASE),hle-nickname-limit)
 CASE_ID = 164
+# 260: #6094's sceMpegInit and sceMpegFinish: twice, out of order, with a live handle and before the
+# first Init (probe_hle_measure.c, PSP-HLE-MPEG-LIFECYCLE-001).
+else ifeq ($(CASE),hle-mpeg-lifecycle)
+CASE_ID = 260
+# 261: #6094's scePsmfPlayer walk from Create to Delete, with the status after each call, over a movie
+# the probe builds (probe_hle_measure.c, PSP-HLE-PSMF-PLAYER-001). SKIP rows where the console has no
+# such library; PSMF_PLAYER_PATH and PSMF_LIB_PATH name the operator's own module files.
+else ifeq ($(CASE),hle-psmf-player)
+CASE_ID = 261
+# 262: #302's YCbCr, colour conversion and decode-detail cells of case 151 on the project's own movie, with a
+# fixed list of rows and one decode in mode 3 (probe_hle_measure.c, PSP-MPEG-YCBCR-001).
+else ifeq ($(CASE),hle-mpeg-ycbcr)
+CASE_ID = 262
+# 230-232: #6094's user calls (probe_hle_measure.c): sceNet's address text and the ad hoc control
+# library's Init, handlers and Term with no connection; small user calls; and the dialogs' refusals.
+# 233: the HOME menu's language and button, set and put back.
+else ifeq ($(CASE),hle-net-args)
+CASE_ID = 230
+else ifeq ($(CASE),hle-user-misc)
+CASE_ID = 231
+else ifeq ($(CASE),hle-utility-args)
+CASE_ID = 232
+else ifeq ($(CASE),hle-impose-language)
+CASE_ID = 233
+# 234: what the other dialogs answer while a savedata dialog that shows nothing is active.
+else ifeq ($(CASE),hle-utility-busy)
+CASE_ID = 234
+# 236: kernel addresses of the probe's own memory for the libc clock calls (probe_hle_measure.c).
+else ifeq ($(CASE),hle-libc-pointers)
+CASE_ID = 236
+# 291: a background read asked about again after its result was collected (#5868), and pool details (#2397).
+else ifeq ($(CASE),hle-async-pools)
+CASE_ID = 291
 # 106-108: the HLE issue cells (probe_hle_issues.c). 106 is the #356 model-getter and
 # #326 vrnd carry / vscmp batch; 107 the #325 interrupt and timer delivery cells; 108 the
 # #326 VFPU form words (vh2f, vuc2i, vsocp, vwbn, vrndf1/2).
@@ -338,6 +410,26 @@ CASE_ID = 187
 # through-mode and transform-mode depths read as colour through EQUAL and GREATER tests.
 else ifeq ($(CASE),ge-depth-round)
 CASE_ID = 188
+# 270 to 274: #2808's exact pixel arithmetic (probe_ge_sample.c, PSP-GE-EXACT-001 to -005): every
+# pair of 8-bit inputs of a blending, texture, filtering, dithering or fog rule in one cell.
+else ifeq ($(CASE),ge-exact-blend)
+CASE_ID = 270
+else ifeq ($(CASE),ge-exact-texfunc)
+CASE_ID = 271
+else ifeq ($(CASE),ge-exact-filter)
+CASE_ID = 272
+else ifeq ($(CASE),ge-exact-target)
+CASE_ID = 273
+else ifeq ($(CASE),ge-exact-raster)
+CASE_ID = 274
+else ifeq ($(CASE),ge-exact-rest)
+CASE_ID = 1272
+# 290: strips after a state change, mirrored 2D pictures, sloped lines, clear mode (PSP-GE-EXACT-008).
+else ifeq ($(CASE),ge-exact-prims)
+CASE_ID = 290
+# 294: where depth lies in VRAM beside each picture format, and what the GE reaches through the VRAM views (PSP-GE-DEPTHMAP-001).
+else ifeq ($(CASE),ge-depth-views)
+CASE_ID = 294
 # 192: #2193's depth bounds cells (probe_ge_sample.c, PSP-GE-RASTER-004): depth writes and the
 # depth test at columns at or past zbw and a depth-only clear under a scissor, read as colour
 # through depth tests at columns inside the depth buffer.
@@ -347,6 +439,27 @@ CASE_ID = 192
 # context only; each cell's window saved and restored, every 256-byte granule checksummed.
 else ifeq ($(CASE),ge-transfer-mirror)
 CASE_ID = 201
+# 280: #5676 and #3311's texture cache cells (probe_ge_sample.c): when a rewritten texture, palette
+# or picture shows, in the same list and the next, and which texels stay old. Game context only.
+else ifeq ($(CASE),ge-tex-cache)
+CASE_ID = 280
+# 275 to 279: the GE time of the classes ge-timing did not cover (probe_ge_sample.c,
+# PSP-GE-TIME-001 to -005, #6092).
+else ifeq ($(CASE),ge-time-vertex)
+CASE_ID = 275
+else ifeq ($(CASE),ge-time-through)
+CASE_ID = 276
+else ifeq ($(CASE),ge-time-texture)
+CASE_ID = 277
+else ifeq ($(CASE),ge-time-fill)
+CASE_ID = 278
+else ifeq ($(CASE),ge-time-misc)
+CASE_ID = 279
+else ifeq ($(CASE),ge-time-all)
+CASE_ID = 1275
+# 281: the same cache, its size and lines (probe_ge_sample.c, PSP-GE-TEXCACHE-002).
+else ifeq ($(CASE),ge-tex-cache-2)
+CASE_ID = 281
 # 194: #3325's antialiased-line cells (probe_ge_aa_line.c, PSP-GE-AALINE-001): the coverage alpha
 # of an antialiased line pixel and where an antialiased textured line takes its texel from.
 else ifeq ($(CASE),ge-aa-line)
@@ -451,6 +564,14 @@ CASE_ID = 183
 # register-only. POWER RISK: reserved encodings; owner present. Run it last, in its own launch.
 else ifeq ($(CASE),vfpu-reserved-widths)
 CASE_ID = 184
+# 293: the #326 VFPU forms that case 182 left out, each under vpfxs, vpfxt and vpfxd
+# (probe_hle_issues.c), register-only.
+else ifeq ($(CASE),vfpu-prefix-forms)
+CASE_ID = 293
+# 298: the other widths of those forms, and two forms written over an operand (probe_hle_issues.c),
+# register-only.
+else ifeq ($(CASE),vfpu-prefix-widths)
+CASE_ID = 298
 else ifeq ($(CASE),thread-k0-block)
 CASE_ID = 116
 else ifeq ($(CASE),sas-init)
@@ -467,6 +588,36 @@ CASE_ID = 218
 # 219: #5651, what comes after a VAG set over a playing VAG (probe.c, run_sas_next).
 else ifeq ($(CASE),sas-next)
 CASE_ID = 219
+# 220: #5651, a key-off on a voice that is off, released, paused or without a sound (probe.c, run_sas_off).
+else ifeq ($(CASE),sas-off)
+CASE_ID = 220
+# 221: #6094, #5864, SAS noise, pitch limits, pause, effects and argument limits (probe.c, run_sas_rest).
+else ifeq ($(CASE),sas-rest)
+CASE_ID = 221
+# 222: #6094, the sceAtrac calls a game streams and loops with (probe.c, run_at3_calls).
+else ifeq ($(CASE),at3-calls)
+CASE_ID = 222
+# 295: #5634, #5685, where a track starts and loops for each shape of its fact chunk (probe.c, run_at3_starts).
+else ifeq ($(CASE),at3-starts)
+CASE_ID = 295
+# 297: #5930, #5634, tracks with a wrong size, a cut header or a frame without sound units (probe.c, run_at3_refusals).
+else ifeq ($(CASE),at3-refusals)
+CASE_ID = 297
+# 223: #6094, format, volume and length changes of a regular audio channel (probe.c, run_audio_chan).
+else ifeq ($(CASE),audio-chan)
+CASE_ID = 223
+# 224 and 225: #3413, #5864, the samples of the SAS effects and their settings, and the noise clock (probe.c,
+# run_sas_rev).
+else ifeq ($(CASE),sas-rev)
+CASE_ID = 224
+else ifeq ($(CASE),sas-rev-set)
+CASE_ID = 225
+# 226: #1296, #5653, one SAS voice sample by sample (probe.c, run_sas_rev).
+else ifeq ($(CASE),sas-voice)
+CASE_ID = 226
+# 235: #6094, when the SAS end flags change (probe.c, run_sas_end).
+else ifeq ($(CASE),sas-end)
+CASE_ID = 235
 # 160: the #286 Media Engine boundary words: sceVideocodec, sceMpegbase and sceAudiocodec
 # CheckNeedMem on synthetic input (probe.c, run_vcodec_words).
 else ifeq ($(CASE),vcodec-words)
@@ -474,6 +625,9 @@ CASE_ID = 160
 # 118: the #303 DMAC transfer-time and busy-channel cells (probe_dmac_timing.c).
 else ifeq ($(CASE),dma-timing)
 CASE_ID = 118
+# 211: #303 again (probe_dmac_timing.c): DMAC times up to 8 MiB at both bus clocks, main RAM.
+else ifeq ($(CASE),dma-timing-large)
+CASE_ID = 211
 # 138: the #303/#1380 memory-edge cells and the placement fixture mem_edge.h (probe_memory_edge.c).
 else ifeq ($(CASE),memory-edge)
 CASE_ID = 138
@@ -491,6 +645,28 @@ CASE_ID = 120
 # and sceRegCloseRegistry on a closed or forged handle.
 else ifeq ($(CASE),cpu-edges)
 CASE_ID = 209
+# 216: #325's two interrupt sources at once (probe_hle_issues.c): the order after a masked window,
+# a rescheduling alarm that fell behind, and an interrupt that comes due inside a handler.
+else ifeq ($(CASE),hle-intr-order)
+CASE_ID = 216
+# 285 and 286: #6092's costs in CPU cycles at 222 and 333 MHz (probe_hle_issues.c): memory, latencies
+# and VFPU operations; then thread switches, a thread's life and real delays.
+else ifeq ($(CASE),cpu-costs)
+CASE_ID = 285
+else ifeq ($(CASE),thread-costs)
+CASE_ID = 286
+# The scratchpad's costs, in a launch of their own: direct access to it is not measured yet.
+else ifeq ($(CASE),scratch-costs)
+CASE_ID = 287
+# How long the other ways to wait really take, and a semaphore wait without a limit (#6092).
+else ifeq ($(CASE),wait-kinds)
+CASE_ID = 288
+# What each instruction costs, from loops that last one reading of system time (#6092).
+else ifeq ($(CASE),cpu-loops)
+CASE_ID = 248
+# How long the Memory Stick and the flash take to answer (#6092).
+else ifeq ($(CASE),io-times)
+CASE_ID = 299
 # 124: the module_start thread cell (probe_module_start.c): does the kernel delete the thread
 # that ran module_start, and free its stack, once module_start returns.
 else ifeq ($(CASE),module-start)
@@ -541,6 +717,12 @@ ifeq ($(CASE),hle-stoponly-helper)
 CFLAGS += -DNK_HELPER_WITH_STOP=1
 else ifeq ($(CASE),hle-nostart-lib-helper)
 CFLAGS += -DNK_HELPER_LIBRARY=1
+else ifeq ($(CASE),hle-module-calls-helper)
+CFLAGS += -DNK_HELPER_MODULE_CALLS=1
+endif
+# These carry an import block in their C source or in probe_hle_harness.h, which includes the SDK's pspimport.s.
+ifneq ($(filter ge-signal-handlers hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-rtc-callback hle-thread-time-calls-sdk6 hle-unload-armed,$(CASE)),)
+CFLAGS += -Wa,-I$(shell psp-config --pspsdk-path)/include
 endif
 ifeq ($(CASE),dma-size-matrix-cell)
 ifeq ($(strip $(DMAC_SIZE_REQUEST)),)
@@ -736,6 +918,15 @@ OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(
 else ifeq ($(CASE),hle-savedata-nodata)
 TARGET = $(BUILD_DIR)/hle_savedata_nodata
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-mpeg-lifecycle)
+TARGET = $(BUILD_DIR)/hle_mpeg_lifecycle
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-mpeg-ycbcr)
+TARGET = $(BUILD_DIR)/hle_mpeg_ycbcr
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-psmf-player)
+TARGET = $(BUILD_DIR)/hle_psmf_player
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-utility-none)
 TARGET = $(BUILD_DIR)/hle_utility_none
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
@@ -769,6 +960,35 @@ else ifeq ($(CASE),hle-nostart-lib-helper)
 TARGET = $(BUILD_DIR)/hle_nostart_lib_helper
 OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o
 LDFLAGS += -nostartfiles -Wl,-e,0xffffffff
+else ifeq ($(CASE),hle-thread-time-calls)
+TARGET = $(BUILD_DIR)/hle_thread_time_calls
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-module-calls)
+TARGET = $(BUILD_DIR)/hle_module_calls
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-thread-time-calls-sdk6)
+TARGET = $(BUILD_DIR)/hle_thread_time_calls_sdk6
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-module-calls-sdk6)
+TARGET = $(BUILD_DIR)/hle_module_calls_sdk6
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-module-calls-edge)
+TARGET = $(BUILD_DIR)/hle_module_calls_edge
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-module-self-live)
+TARGET = $(BUILD_DIR)/hle_module_self_live
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-unload-armed)
+TARGET = $(BUILD_DIR)/hle_unload_armed
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-rtc-callback)
+TARGET = $(BUILD_DIR)/hle_rtc_callback
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+# Their helper PRX: module_start and module_stop are its own, so no crt0_prx.
+else ifeq ($(CASE),hle-module-calls-helper)
+TARGET = $(BUILD_DIR)/hle_module_calls_helper
+OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o
+LDFLAGS += -nostartfiles
 else ifeq ($(CASE),hle-audio-rest)
 TARGET = $(BUILD_DIR)/hle_audio_rest
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
@@ -790,6 +1010,27 @@ OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(
 else ifeq ($(CASE),hle-utility-attended-gamedata)
 TARGET = $(BUILD_DIR)/hle_utility_attended_gamedata
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-net-args)
+TARGET = $(BUILD_DIR)/hle_net_args
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-user-misc)
+TARGET = $(BUILD_DIR)/hle_user_misc
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-impose-language)
+TARGET = $(BUILD_DIR)/hle_impose_language
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-utility-busy)
+TARGET = $(BUILD_DIR)/hle_utility_busy
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-libc-pointers)
+TARGET = $(BUILD_DIR)/hle_libc_pointers
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-async-pools)
+TARGET = $(BUILD_DIR)/hle_async_pools
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-utility-args)
+TARGET = $(BUILD_DIR)/hle_utility_args
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
 else ifeq ($(CASE),hle-adhocctl-switch)
 TARGET = $(BUILD_DIR)/hle_adhocctl_switch
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
@@ -804,6 +1045,12 @@ TARGET = $(BUILD_DIR)/hle_io_seek_edges
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-io-open-cells)
 TARGET = $(BUILD_DIR)/hle_io_open_cells
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-io-names)
+TARGET = $(BUILD_DIR)/hle_io_names
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifneq ($(filter hle-font-calls hle-font-faults,$(CASE)),)
+TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-nickname-limit)
 TARGET = $(BUILD_DIR)/hle_nickname_limit
@@ -823,8 +1070,14 @@ OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),intr-cause)
 TARGET = $(BUILD_DIR)/intr_cause
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-intr-order)
+TARGET = $(BUILD_DIR)/hle_intr_order
+OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),cpu-edges)
 TARGET = $(BUILD_DIR)/cpu_edges
+OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
+else ifneq ($(filter cpu-costs thread-costs scratch-costs wait-kinds cpu-loops io-times,$(CASE)),)
+TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),vfpu-funnel)
 TARGET = $(BUILD_DIR)/vfpu_funnel
@@ -874,6 +1127,12 @@ OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),vfpu-reserved-widths)
 TARGET = $(BUILD_DIR)/vfpu_reserved_widths
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),vfpu-prefix-forms)
+TARGET = $(BUILD_DIR)/vfpu_prefix_forms
+OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),vfpu-prefix-widths)
+TARGET = $(BUILD_DIR)/vfpu_prefix_widths
+OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE sample-point cells: their own source (raw display lists, no libpspgu) with the
 # same writer, ThreadManForUser block and module lifecycle as the HLE issue cells.
 else ifeq ($(CASE),ge-sample)
@@ -917,6 +1176,9 @@ OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 # block and module lifecycle as the HLE issue cells.
 else ifeq ($(CASE),dma-timing)
 TARGET = $(BUILD_DIR)/dma_timing
+OBJS = $(BUILD_DIR)/probe_dmac_timing.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),dma-timing-large)
+TARGET = $(BUILD_DIR)/dma_timing_large
 OBJS = $(BUILD_DIR)/probe_dmac_timing.o $(BUILD_DIR)/threadman_user_imports.o
 # The memory-edge cells: their own source with the same writer, ThreadManForUser block and
 # module lifecycle as the HLE issue cells, plus the placement header mem_edge.h.
@@ -963,9 +1225,17 @@ CFLAGS += -I$(BUILD_DIR)
 else ifeq ($(CASE),ge-raster-bounds)
 TARGET = $(BUILD_DIR)/ge_raster_bounds
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+# The GE time cells: the same source as the sample-point cells, cases 275 to 279.
+else ifneq ($(filter ge-time-vertex ge-time-through ge-time-texture ge-time-fill ge-time-misc ge-time-all,$(CASE)),)
+TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE depth rounding cells: the same source as the sample-point cells, case 188.
 else ifeq ($(CASE),ge-depth-round)
 TARGET = $(BUILD_DIR)/ge_depth_round
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+# The GE exact-arithmetic cells: the same source as the sample-point cells, cases 270 to 274.
+else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-prims ge-depth-views,$(CASE)),)
+TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE depth bounds cells: the same source as the sample-point cells, case 192.
 else ifeq ($(CASE),ge-depth-bounds)
@@ -973,6 +1243,13 @@ TARGET = $(BUILD_DIR)/ge_depth_bounds
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),ge-transfer-mirror)
 TARGET = $(BUILD_DIR)/ge_transfer_mirror
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+# The GE texture cache cells: the same source as the sample-point cells, case 280.
+else ifeq ($(CASE),ge-tex-cache)
+TARGET = $(BUILD_DIR)/ge_tex_cache
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),ge-tex-cache-2)
+TARGET = $(BUILD_DIR)/ge_tex_cache_2
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE antialiased-line cells: their own source with the same writer, ThreadManForUser
 # block and module lifecycle as the GE sample-point cells, case 194.
@@ -1054,6 +1331,39 @@ LIBS += -lpspsascore -lpsputility
 endif
 ifeq ($(CASE),sas-next)
 LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-off)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-rest)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-rev)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-rev-set)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-voice)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-end)
+LIBS += -lpspsascore -lpsputility
+endif
+# #6094: at3-calls carries its own sceAtrac3plus import block (probe.c) and links only the utility stubs.
+ifeq ($(CASE),at3-calls)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceAtrac3plus=0x0E2A73AB,0x132F1ECA,0x36FAABFB,0x5D268707,0x61EB33F5,0x6A8C3CD5,0x780F88D1,0x7DB31251,0x868120B5,0x9AE849A7,0xE23E3A35,0xFAA4F89B
+endif
+# #5634: at3-starts the same, without sceAtracReinit and with two calls more.
+ifeq ($(CASE),at3-starts)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceAtrac3plus=0x0E2A73AB,0x36FAABFB,0x5D268707,0x61EB33F5,0x644E5607,0x6A8C3CD5,0x780F88D1,0x7DB31251,0x868120B5,0x9AE849A7,0xA2BBA8BE,0xE23E3A35,0xFAA4F89B
+endif
+# #5930: at3-refusals adds the three other calls that set a track, the second buffer's and the internal error.
+ifeq ($(CASE),at3-refusals)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceAtrac3plus=0x0E2A73AB,0x0FAE370E,0x36FAABFB,0x3F6E26B5,0x5D268707,0x61EB33F5,0x644E5607,0x6A8C3CD5,0x780F88D1,0x7A20E7AF,0x7DB31251,0x83BF7AFD,0x83E85EA0,0x868120B5,0x9AE849A7,0xA2BBA8BE,0xE23E3A35,0xE88F759B,0xECA32A99,0xFAA4F89B
 endif
 # Fake-success audit: the OSK calls live in libpsputility; the volatile-memory calls are in SuspendForUser.
 ifeq ($(CASE),fake-success)
@@ -1143,6 +1453,9 @@ endif
 # Kernel_Library, sceKernelGetTlsAddr beside the two LwMutex calls the PSPSDK libc glue
 # imports; none of kernel-semantics' interrupt, controller, suspend or WLAN imports, no
 # registry, GE, display, audio, power or UMD library, nothing from the bridge.
+ifneq ($(filter hle-thread-time-calls hle-thread-time-calls-sdk6,$(CASE)),)
+LIBS += -lpsprtc
+endif
 ifeq ($(CASE),safe-scalar)
 LIBS += -lpsprtc
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceRtc=0x4B1B5E82,0x57726BC1,0x27C4594C,0x42842C77
@@ -1171,6 +1484,17 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceDisplay=0x984C27E7,0x9C6EAAD7
 USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser
 endif
+# hle-intr-order: the same two libraries as hle-intr-cells, nothing from the kernel bridge.
+ifeq ($(CASE),hle-intr-order)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library InterruptManager=0xCA04A2B9,0xD61E6961,0xFB8E22EC,0x8A389411
+USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library SystemCtrlForUser
+endif
+# dma-timing-large: the clock set and the two getters, all volatile, and nothing else of scePower.
+ifeq ($(CASE),dma-timing-large)
+LIBS += -lpsppower
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
+endif
 # cpu-edges: kuKernelCall, the registry's open and close only, the clock set and its two getters,
 # and from Kernel_Library the same four calls as intr-cause.
 ifeq ($(CASE),cpu-edges)
@@ -1180,6 +1504,35 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceReg=0x92E41280,0xFA8A5739
 USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
 USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+endif
+# The cost cases: kuKernelCall, the clock set and its two getters, the displayed buffer's getter for
+# cpu-costs, and from Kernel_Library the calls cpu-edges has; thread-costs and wait-kinds suspend no interrupt.
+ifneq ($(filter cpu-costs thread-costs scratch-costs wait-kinds,$(CASE)),)
+LIBS += -lpspkubridge -lpsppower -lpspdisplay
+USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser --forbid-library sceReg
+endif
+ifneq ($(filter cpu-costs scratch-costs,$(CASE)),)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
+endif
+ifneq ($(filter thread-costs wait-kinds,$(CASE)),)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0xBEA46419,0x15B6446B
+endif
+# cpu-loops: the clock set and its two getters, and nothing in kernel mode.
+ifeq ($(CASE),cpu-loops)
+LIBS += -lpsppower
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg
+endif
+# io-times: the same three clock calls, and of the file calls its own ten and the C library's five.
+ifeq ($(CASE),io-times)
+LIBS += -lpsppower
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
+USER_MODE_IMPORT_GATE_ARGS += --exact-library IoFileMgrForUser=0x109F50BC,0x27EB27B8,0x42EC03AC,0x54F5FB11,0x55F4717D,0x68963324,0x6A638D83,0x810C4BC3,0xA0B5A7C2,0xACE946E8,0xB29DDF9C,0xE23EEC33,0xE3EB004C,0xEB092469,0xF27A9C51
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg
 endif
 # hle_utility_imports.S declares the two system-parameter Get calls (the CRT's timezone
 # setup calls the Int one in every PRX) and, for hle-savedata-getsize (case 104) and
@@ -1197,6 +1550,33 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343
 endif
 ifeq ($(CASE),hle-savedata-nodata)
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C
+endif
+# hle-mpeg-lifecycle, hle-psmf-player: each media library pinned to the calls its case makes (its own
+# weak import blocks); no registry and no UMD call.
+ifeq ($(CASE),hle-mpeg-lifecycle)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
+endif
+ifeq ($(CASE),hle-mpeg-ycbcr)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649,0xB240A59E,0xB5F6DC87,0x21FF80E4,0x611E9E11,0x42560F23,0x591A4AA2,0xA780CF7E,0xCEB870B1,0x167AFD9E,0xFE246728,0xA11C7026,0x0E3C2E9D,0x740FCCD1,0x0F6C18D7,0x211A057C,0x67179B1B,0xF0EB1125,0xF2930C9C,0x31BD0272
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
+endif
+ifeq ($(CASE),hle-psmf-player)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePsmfPlayer=0x235D8787,0x9B71A274,0x58B83577,0x2D0E4E0A,0x1E57A8E7,0x95A84EE5,0xA0B8CA55,0xF8EF08A6,0x3EA82A4B,0x1078C008,0x2BEB1569,0xE792CD94,0x46F61F8B
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg
+# The operator's own module file: with one named, the drive can be started for a file on the disc.
+ifneq ($(strip $(PSMF_PLAYER_PATH)),)
+CFLAGS += '-DPSMF_PLAYER_PATH="$(PSMF_PLAYER_PATH)"'
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUmdUser=0x46EBB729,0xC6183D47,0x56202973
+else
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceUmdUser
+endif
+ifneq ($(strip $(PSMF_LIB_PATH)),)
+CFLAGS += '-DPSMF_LIB_PATH="$(PSMF_LIB_PATH)"'
+endif
 endif
 # hle-utility-none: GetStatus, Update and ShutdownStart of five dialogs and no InitStart, so no
 # dialog can be opened by this build.
@@ -1298,6 +1678,75 @@ USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetApctl --forbid-library sceN
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetResolver --forbid-library sceHttp --forbid-library sceSsl
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser --forbid-library sceOpenPSID
 endif
+# hle-net-args (230): the net module pair, the WLAN switch pair, sceNet's Init, Term and address text
+# calls, Init and Term of sceNetAdhoc, and from sceNetAdhocctl Init, Term, AddHandler, DelHandler and
+# GetState. No create, join, connect, scan, disconnect or socket call can be linked, and none that
+# reads the console's address.
+ifeq ($(CASE),hle-net-args)
+LIBS += -lpspnet_adhocctl -lpspnet_adhoc -lpspwlan
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x1579A159,0x64D50C56
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceWlanDrv=0xD7763699,0x93440B11
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNet=0x39AF39A6,0x281928A9,0xD27961C9,0x89360950
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetAdhoc=0xE1D621D7,0xA62C6F57
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetAdhocctl=0xE26F226E,0x9D689E13,0x20B317A0,0x6402490B,0x75ECD386
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetApctl --forbid-library sceNetAdhocMatching
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetResolver --forbid-library sceHttp --forbid-library sceSsl
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser --forbid-library sceOpenPSID
+endif
+# hle-user-misc (231): the console ID call (its bytes are never recorded) and the CRT's two sceUtility
+# calls. No net, registry, disc or menu setting call.
+ifeq ($(CASE),hle-user-misc)
+LIBS += -lpspopenpsid
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceOpenPSID=0xC69BEBCE --forbid-library sceImpose
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
+endif
+# hle-impose-language (233): the language pair of sceImpose and the CRT's two sceUtility calls.
+ifeq ($(CASE),hle-impose-language)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceImpose=0x24FD7BCF,0x36AA6E91
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID
+endif
+# hle-utility-args (232): the four calls of the six dialogs, which get only sizes they refuse. No net
+# module, disc or registry call.
+ifeq ($(CASE),hle-utility-args)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C,0x2AD8E239,0x9A1C91D7,0x95FC253B,0x67AF3428,0xF6269B82,0xF3F76017,0x4B85C861,0x3DFAEBA9,0x4DB1E739,0x6332AA39,0x91E70E35,0xF88155F6,0x24AC31EB,0xB57E95D9,0x4AECD179,0x32E32DCB,0xC492F751,0x946963F3,0x7853182D,0xEFC6F80F
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID
+endif
+# hle-utility-busy (234): the same calls; only savedata is started, in a mode that shows nothing. No net
+# module, disc or registry call.
+ifeq ($(CASE),hle-utility-busy)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C,0x2AD8E239,0x9A1C91D7,0x95FC253B,0x67AF3428,0xF6269B82,0xF3F76017,0x4B85C861,0x3DFAEBA9,0x4DB1E739,0x6332AA39,0x91E70E35,0xF88155F6,0x24AC31EB,0xB57E95D9,0x4AECD179,0x32E32DCB,0xC492F751,0x946963F3,0x7853182D,0xEFC6F80F
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID
+endif
+# hle-libc-pointers (236): the CRT's sceUtility call. No net, registry, disc or menu setting call.
+ifeq ($(CASE),hle-libc-pointers)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID --forbid-library sceImpose
+endif
+# hle-async-pools (291): the same.
+ifeq ($(CASE),hle-async-pools)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID --forbid-library sceImpose
+endif
 # hle-adhoc-pdp (207): case 204's set plus sceNetGetLocalEtherAddr and, from sceNetAdhoc, the PDP
 # Create, Delete, Send, Recv and GetPdpStat calls. The WLAN MAC call (sceWlanGetEtherAddr), PTP,
 # game mode, matching, access point, resolver, HTTP, registry and dialog calls cannot be linked.
@@ -1309,7 +1758,7 @@ endif
 ifeq ($(CASE),hle-adhoc-pdp)
 LIBS += -lpspnet_adhocctl -lpspnet_adhoc -lpspwlan
 USER_MODE_IMPORT_GATE_ARGS += --only-exact-libraries
-USER_MODE_IMPORT_GATE_ARGS += --exact-library ThreadManForUser=0xB7D098C6,0xF8170FBE,0xB011B11F,0x5BF4DD27,0x0DDCD2C9,0x6B30100F,0x87D9223C,0xA9C2CB9A,0x349D6D6C,0xE81CAF8F,0x19CFF145,0xD6DA4BA1,0x446D8DE6,0xCEADEB47,0xEDBA5844,0x60107536,0xF0B7DA1C,0x28B6489C,0x9FA03CD3,0x809CE29B,0xAA73C935,0x293B45B8,0xC11BA8C4,0x74829B76,0x33BE4024,0x17C1684E,0x730ED8BC,0x876DBFAD,0x3F53E640,0xF475845D,0xDF52098F,0x884C9F90,0x4E3A1105,0x278C0DF5,0x2A3D44FF,0x58B1F937,0xBC6FEBC5,0x55C20A00,0x1FB15A32,0x812346E4,0x30FD48F0,0xA66B0120,0xEF9E4C70,0xC07BB470,0xD979E9BF,0x623AE665,0xF6414A71,0xD8199E4C,0xED1410E0,0x56C039B5,0xBED27435,0xAF36D708,0xB736E9FF,0x39810265,0x89B3D48C,0x20FFF560,0xC68D9437,0xD0AEEE87,0x5F32BEAA,0x328F9E52,0x383F7BCC,0x8FFDF9A2,0x402FCF22,0xCD203292,0x94AA61EE,0x7C0DC2A0,0x8125221D,0x86255ADA,0xE9B3061E,0x18260574,0x0D81716A,0x87D4DD36,0xA8E8C846,0x9ACE131E,0xD59EAD2F,0xFCCFAD26,0x2C34E053,0x369ED59D,0x82BC5777,0x6652B8CA,0x7E65B999,0x71BC9871,0x9944F31F,0x75156E8F,0x3B183E26,0x616403BA,0x034A921F,0xB3A59970,0xD8B299AE,0x627E6F3A,0x64D4540E,0x8218B4DD,0x912354A7,0xE1619D7C,0x94416130,0x8DAFF657,0x32BF938E,0x4A719FB2,0x721067F3
+USER_MODE_IMPORT_GATE_ARGS += --exact-library ThreadManForUser=0xB7D098C6,0xF8170FBE,0xB011B11F,0x5BF4DD27,0x0DDCD2C9,0x6B30100F,0x87D9223C,0xA9C2CB9A,0x349D6D6C,0xE81CAF8F,0x19CFF145,0xD6DA4BA1,0x446D8DE6,0xCEADEB47,0xEDBA5844,0x60107536,0xF0B7DA1C,0x28B6489C,0x9FA03CD3,0x809CE29B,0xAA73C935,0x293B45B8,0xC11BA8C4,0x74829B76,0x33BE4024,0x17C1684E,0x730ED8BC,0x876DBFAD,0x3F53E640,0xF475845D,0xDF52098F,0x884C9F90,0x4E3A1105,0x278C0DF5,0x2A3D44FF,0x58B1F937,0xBC6FEBC5,0x55C20A00,0x1FB15A32,0x812346E4,0x30FD48F0,0xA66B0120,0xEF9E4C70,0xC07BB470,0xD979E9BF,0x623AE665,0xF6414A71,0xD8199E4C,0xED1410E0,0x56C039B5,0xBED27435,0xAF36D708,0xB736E9FF,0x39810265,0x89B3D48C,0x20FFF560,0xC68D9437,0xD0AEEE87,0x5F32BEAA,0x328F9E52,0x383F7BCC,0x8FFDF9A2,0x402FCF22,0xCD203292,0x94AA61EE,0x7C0DC2A0,0x8125221D,0x86255ADA,0xE9B3061E,0x18260574,0x0D81716A,0x87D4DD36,0xA8E8C846,0x9ACE131E,0xD59EAD2F,0xFCCFAD26,0x2C34E053,0x369ED59D,0x82BC5777,0x6652B8CA,0x7E65B999,0x71BC9871,0x9944F31F,0x75156E8F,0x3B183E26,0x616403BA,0x034A921F,0xB3A59970,0x68DA9E36,0xBD123D9E,0x1181E963,0xD8B299AE,0x627E6F3A,0x64D4540E,0x8218B4DD,0x912354A7,0xE1619D7C,0x94416130,0x8DAFF657,0x32BF938E,0x4A719FB2,0x721067F3
 USER_MODE_IMPORT_GATE_ARGS += --exact-library IoFileMgrForUser=0x810C4BC3,0x109F50BC,0x6A638D83,0x42EC03AC,0x27EB27B8,0xB29DDF9C,0xE3EB004C,0xEB092469,0x55F4717D,0xACE946E8
 USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0xBEA46419,0x15B6446B
 USER_MODE_IMPORT_GATE_ARGS += --exact-library ModuleMgrForUser=0xD675EBB8
@@ -1380,6 +1829,12 @@ OBJS += $(BUILD_DIR)/libfont_imports.o
 LIBFONT_ASFLAGS = -DLIBFONT_USERPGF
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceLibFont=0x67F17ED7,0x574B6FBC,0x27F6E642,0xBC75D85B,0x5333322D,0xA834319D,0x57FCB733,0xBB8E7FE6,0x3AEA8CB6,0x0DA7535E,0xDCC80C2F,0x980F4895,0xAA3DE7B5 --forbid-library sceReg
 endif
+# The #6094 font cases link the same thirteen imports and call eight of them.
+ifneq ($(filter hle-font-calls hle-font-faults,$(CASE)),)
+OBJS += $(BUILD_DIR)/libfont_imports.o
+LIBFONT_ASFLAGS = -DLIBFONT_USERPGF
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceLibFont=0x67F17ED7,0x574B6FBC,0x27F6E642,0xBC75D85B,0x5333322D,0xA834319D,0x57FCB733,0xBB8E7FE6,0x3AEA8CB6,0x0DA7535E,0xDCC80C2F,0x980F4895,0xAA3DE7B5 --forbid-library sceReg
+endif
 ifeq ($(CASE),kernel-misc)
 OBJS += $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/display_user_imports.o
 LIBS += -lpspctrl
@@ -1434,6 +1889,10 @@ PRX_EXPORTS = $(BUILD_DIR)/probe_exports.exp
 endif
 # And the module_start thread cell (probe_module_start.c), which defines its own module_stop.
 ifneq ($(filter $(BUILD_DIR)/probe_module_start.o,$(OBJS)),)
+PRX_EXPORTS = $(BUILD_DIR)/probe_exports.exp
+endif
+# #6094's helper module (case 242) has both entries.
+ifeq ($(CASE),hle-module-calls-helper)
 PRX_EXPORTS = $(BUILD_DIR)/probe_exports.exp
 endif
 # The #3939 helpers (probe_hle_nostart_helper.c) have no module_start: each export table names
@@ -1558,7 +2017,7 @@ $(BUILD_DIR)/probe_insn_trace.o: probe_insn_trace.c insn_trace_fixtures.h probe_
 $(BUILD_DIR)/probe_hle_self_stop_helper.o: probe_hle_self_stop_helper.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/probe_hle_nostart_helper.o: probe_hle_nostart_helper.c
+$(BUILD_DIR)/probe_hle_nostart_helper.o: probe_hle_nostart_helper.c probe_hle_harness.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/probe_module_start.o: probe_module_start.c probe_hle_harness.h

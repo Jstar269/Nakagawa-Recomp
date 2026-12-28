@@ -23,7 +23,7 @@ import textwrap
 import tomllib
 import unittest
 from types import ModuleType
-from typing import ClassVar, NamedTuple, TypeGuard, TypeVar, TypedDict
+from typing import Any, ClassVar, NamedTuple, TypeGuard, TypeVar, TypedDict
 from collections.abc import Callable, Mapping, Sequence
 from unittest import mock
 from xml.etree import ElementTree
@@ -41,6 +41,7 @@ import mypy_baseline  # noqa: E402
 import provenance_ledger  # noqa: E402
 import showcase as showcase_cli  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
+from nk_core.git_isolation import isolated_git_env, run_git  # noqa: E402
 from test_ci_test_shards import _bash_path, _posix_sh_env, _step_bash  # noqa: E402
 
 
@@ -453,6 +454,29 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("SOURCE_DATE_EPOCH", verify_text)
         self.assertNotIn("LOCALAPPDATA:", verify_text)
 
+    def test_windows_installer_starts_the_installed_player(self) -> None:
+        # #5733: --start-disc is what makes verify_installer.py start the installed player, and the
+        # disc must be there first. A renamed path or a dropped option would leave it unstarted.
+        job = _ci_job_blocks()["windows_installer"]
+        disc_name, verify_name = ("Write the synthetic disc for the installed player",
+                                  "Build, verify, and compare the installer")
+        disc = "\n".join(_required(_ci_step(job, disc_name), f"{disc_name!r} is missing"))
+        verify = "\n".join(_required(_ci_step(job, verify_name), f"{verify_name!r} is missing"))
+        self.assertLess(_ci_step_index(job, disc_name), _ci_step_index(job, verify_name))
+        self.assertIn("showcase.py stage-iso --out-dir (Join-Path $env:RUNNER_TEMP 'installed-player-disc')", disc)
+        self.assertIn("if ($LASTEXITCODE -ne 0) { throw", disc)
+        self.assertIn("$startDisc = Join-Path $env:RUNNER_TEMP 'installed-player-disc\\TEST00007.iso'", verify)
+        # The tool's exit code alone would stay 0 if it stopped starting the player, so the step also needs
+        # the last start's name (tools/test_installer.py holds the names) in what the tool printed.
+        self.assertRegex(_uncommented(verify), re.compile(
+            r"""^ +python tools/verify_installer\.py .* --start-disc \$startDisc \| Tee-Object -Variable verified
+ +if \(\$LASTEXITCODE -ne 0\) \{ throw '[^']+' \}
+ +if \(-not \(\$verified -like '\*"refused without SDL3\.dll"\*'\)\) \{ throw '[^']+' \}$""", re.M))
+        for name in (disc_name, verify_name):
+            fields = _step_fields(_named_step("\n".join(job), name))
+            self.assertNotIn("if", fields)
+            self.assertNotIn("continue-on-error", fields)
+
     def test_showcase_guest_build_uses_pspdev_compiler(self) -> None:
         demo = {"id": "synthetic-test", "folder": "ge_scene", "target": "fixture_app"}
         with tempfile.TemporaryDirectory(prefix="showcase_cc_") as tmp:
@@ -506,6 +530,19 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("$(RT_GE_O): src/rt/ge.c", makefile)
         self.assertIn("$(CC) $(GE_CFLAGS)", makefile)
 
+    def test_the_virtual_screen_never_resets_between_two_programs(self) -> None:
+        """Xvfb resets when its last client leaves and refuses one that arrives meanwhile (#6026).
+
+        The GPU steps start several short programs on one screen, so "x11 not available" failed
+        two batches. With -noreset the screen stays as it is.
+        """
+        lines = [line.strip() for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+                 for line in path.read_text(encoding="utf-8").splitlines() if "xvfb-run " in line]
+        self.assertGreaterEqual(len(lines), 12)
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertRegex(line, r'-s "[^"]* -noreset[ "]')
+
     def test_gpu_coherence_selftest_runs_on_lavapipe_in_linux_ci(self) -> None:
         """ge_gpu.c's coherence selftest ran on no hosted job, so a #1481 regression went unseen.
 
@@ -522,7 +559,7 @@ class PublicCiWiringTests(unittest.TestCase):
         text = "\n".join(step)
         self.assertIn("set -euo pipefail", text)
         self.assertIn('export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', text)
-        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11', text)
+        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11', text)
         # The VRAM viewer identity test (#314) needs the same device and window, so it runs in
         # this step, after the coherence selftest.
         self.assertRegex(text, r"(?m)^\s+make CC=gcc gpu-coherence-selftest vram-view-identity-selftest 2>&1 "
@@ -708,7 +745,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("set -euo pipefail", text)
         # The job's "Select the lavapipe Vulkan ICD" step found the ICD and recorded it.
         self.assertIn('export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', text)
-        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11', text)
+        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11', text)
         for target in ("gpu-ace-selftest", "gpu-mips-selftest", "gpu-mips-mutant", "tex-scale-gate-mutant",
                        "gpu-coherence-selftest-movie-mutant"):
             with self.subTest(target=target):
@@ -1065,7 +1102,7 @@ class PublicCiWiringTests(unittest.TestCase):
         }
         self.assertEqual(public_backends, {
             "src/rt/pgf_public.c", "src/rt/pgd.c",
-            "src/rt/iso_public.c", "src/rt/iso_dir_walk.c", "src/rt/audio_sdl3.c",
+            "src/rt/iso_public.c", "src/rt/iso_dir_walk.c", "src/rt/iso_mods.c", "src/rt/audio_sdl3.c",
         })
         private_backends = set(RETIRED_PRIVATE_BACKENDS)
         for path in sorted(private_backends):
@@ -1620,6 +1657,7 @@ class JobTimeLimitTests(unittest.TestCase):
         "linux_gcc16": 35,
         "linux_arm64": 35,
         "c_coverage": 105,
+        "windows_vulkan": 75,
     }
 
     def test_each_job_holds_its_own_limit(self) -> None:
@@ -2038,7 +2076,7 @@ _NATIVE_SERIAL_GATES = {
     "Run Linux cosimulation mutation corpus":
         "run: python3 tests/fixtures/cosim/mutate.py --build-dir build/cosim --jobs 4",
     "Run Linux GPU snapshot sync selftest":
-        'xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest',
+        'xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest',
     "Run host present pacing selftest (links SDL3)": "run: make CC=gcc gui-present-selftest",
     "Run native player UI regressions headlessly": "run: make CC=gcc player-ui-regressions",
     "Run Linux native player UI tests headlessly":
@@ -2479,10 +2517,24 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn(f'"ndk;{pinned["ndk"]}"', self.job)
         self.assertIn(f'"cmake;{pinned["cmake"]}"', self.job)
         self.assertIn(f'test -d "$ANDROID_HOME/ndk/{pinned["ndk"]}"', self.job)
+        self.assertIn(f'test -x "$ANDROID_HOME/cmake/{pinned["cmake"]}/bin/cmake"', self.job)
         # Gradle comes from the wrapper properties and is checked against their digest.
         self.assertIn("distributionSha256Sum", self.wrapper)
         self.assertIn("properties=android/gradle/wrapper/gradle-wrapper.properties", self.job)
         self.assertIn("sha256sum --check --strict", self.job)
+
+    def test_gradle_uses_the_provisioned_temurin_jdk(self) -> None:
+        job = self.job.splitlines()
+        setup_name = "Install Temurin JDK for Gradle"
+        build_name = "Build the Android launcher APK for arm64-v8a"
+        setup = "\n".join(_required(_ci_step(job, setup_name), setup_name))
+        build = "\n".join(_required(_ci_step(job, build_name), build_name))
+        self.assertLess(_ci_step_index(job, setup_name), _ci_step_index(job, build_name))
+        self.assertRegex(setup, r"uses: actions/setup-java@[a-f0-9]{40}\b")
+        self.assertIn("distribution: temurin", setup)
+        self.assertIn("java-version: '27.0.1.1+4'", setup)
+        self.assertIn("set-default: false", setup)
+        self.assertIn('export JAVA_HOME="$JAVA_HOME_27_X64"', build)
 
     def test_docs_name_the_same_toolchain(self) -> None:
         pinned = self._pinned()
@@ -3695,7 +3747,10 @@ class PublicExportJobTests(unittest.TestCase):
     )
     MARKDOWN_STEPS = {
         "Set up Node.js": 'node-version: "26.15.1"',
-        "Lint repository Markdown": "run: npx --yes markdownlint-cli2@0.25.0",
+        "Install markdownlint from its lock file":
+            "run: npm ci --prefix .github/markdownlint --ignore-scripts --no-audit --no-fund",
+        "Lint repository Markdown":
+            "run: node .github/markdownlint/node_modules/markdownlint-cli2/markdownlint-cli2-bin.mjs",
     }
     MARKDOWN_CONDITION = "if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}"
     # The steps of the former profile_zero_fixture job, in guest_fixtures after its checkout and
@@ -3795,10 +3850,11 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", step_text)
         self.assertIn("revision=HEAD", step_text)
         self.assertIn('if [ -n "$BASE_SHA" ]; then\n            revision="${BASE_SHA}..HEAD"', step_text)
+        self.assertNotIn("continue-on-error", step_text)
         options = " ".join((*betterleaks_canary.DETECTION_ONLY, *betterleaks_canary.HISTORY_OPTIONS))
         scans = [line.strip() for line in step or [] if '"$BETTERLEAKS_BIN" git .' in line]
         self.assertEqual(scans, [
-            f'"$BETTERLEAKS_BIN" git . --config .betterleaks.toml {options} --revision="$revision" 2>&1 | tee "$log"',
+            f'"$BETTERLEAKS_BIN" git . --config "$config" {options} --revision="$revision" 2>&1 | tee -a "$log"',
         ])
         self.assertIn("--no-allow-signatures", scans[0].split())
         self.assertIn("--git-max-blob-mib=100", scans[0].split())
@@ -3819,7 +3875,7 @@ class PublicExportJobTests(unittest.TestCase):
             "          fi",
             step_text,
         )
-        self.assertLess(step_text.index('| tee "$log"'), step_text.index("if grep -F -q"))
+        self.assertLess(step_text.index('| tee -a "$log"\n          done\n'), step_text.index("if grep -F -q"))
 
     def test_betterleaks_hook_scans_supplied_files_without_provider_requests(self) -> None:
         config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
@@ -3831,8 +3887,15 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("--no-allow-signatures", entry[1].split())
         self.assertIn("        pass_filenames: true\n        stages: [pre-commit]", config[entry.end():])
 
-    def _run_history_scan(self, scanner: str, base_sha: str = "") -> tuple[subprocess.CompletedProcess[str], str]:
-        """Run the history step's own script as the runner does, with a stub scanner; also return its arguments."""
+    #: The exceptions each side of the history scan's repository holds, told apart by their bytes.
+    BASE_EXCEPTIONS, HEAD_EXCEPTIONS = b"# the base commit's exceptions\n", b"# the pull request's own exceptions\n"
+
+    def _run_history_scan(self, scanner: str, base: str = "",
+                          ) -> tuple[subprocess.CompletedProcess[str], list[str], list[bytes]]:
+        """Run the history step's own script as the runner does, with a stub scanner, in a repository whose HEAD
+        changed .betterleaks.toml. ``base`` names the commit the pull request starts from (none: another event).
+        Also return the arguments of each scan and the bytes of the configuration it was given. The stub's own
+        ``$exceptions`` holds those bytes."""
         bash, reason = _step_bash()
         if bash is None:
             self.skipTest(reason)
@@ -3840,37 +3903,78 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertEqual(_step_fields(step)["shell"], "bash")
         with tempfile.TemporaryDirectory() as tmp:
             scratch = Path(tmp)
+            repository = scratch / "checkout"
+            repository.mkdir()
+            run_git(["init", "-q"], cwd=repository, check=True, capture_output=True)
+            for name, content in (("before", None), ("base", self.BASE_EXCEPTIONS), ("head", self.HEAD_EXCEPTIONS)):
+                (repository / "note.md").write_text(f"{name}\n", encoding="utf-8")
+                if content is not None:
+                    (repository / ".betterleaks.toml").write_bytes(content)
+                run_git(["-c", "core.autocrlf=false", "add", "."], cwd=repository, check=True, capture_output=True)
+                run_git(["commit", "-qm", name], cwd=repository, check=True)
+                run_git(["tag", name], cwd=repository, check=True, capture_output=True)
             stub = scratch / "betterleaks"
-            stub.write_bytes(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "$NK_TEST_ARGS"\n{scanner}\n'.encode())
+            stub.write_bytes((
+                '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$NK_TEST_ARGS"\n'
+                'while [ "$1" != --config ]; do shift; done\n'
+                'exceptions="$(cat "$2")"\nprintf "%s\\n" "$exceptions" >> "$NK_TEST_ARGS.configs"\n'
+                f"{scanner}\n").encode())
             stub.chmod(0o755)
             script = scratch / "step.sh"
             script.write_bytes(_step_script(step).encode("utf-8"))
             arguments = scratch / "arguments"
-            env = os.environ | {"BASE_SHA": base_sha, "BETTERLEAKS_BIN": _bash_path(stub),
-                                "RUNNER_TEMP": _bash_path(scratch), "NK_TEST_ARGS": _bash_path(arguments)}
+            env = isolated_git_env(root=repository) | {
+                "BASE_SHA": base, "BETTERLEAKS_BIN": _bash_path(stub),
+                "RUNNER_TEMP": _bash_path(scratch), "NK_TEST_ARGS": _bash_path(arguments)}
             done = subprocess.run(
-                [bash, "--noprofile", "--norc", "-eo", "pipefail", _bash_path(script)], cwd=scratch, env=env,
+                [bash, "--noprofile", "--norc", "-eo", "pipefail", _bash_path(script)], cwd=repository, env=env,
                 capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
-            return done, arguments.read_text(encoding="utf-8") if arguments.is_file() else ""
+            configs = scratch / "arguments.configs"
+            return (done, arguments.read_text(encoding="utf-8").splitlines() if arguments.is_file() else [],
+                    configs.read_bytes().splitlines(keepends=True) if configs.is_file() else [])
 
     def test_betterleaks_history_step_passes_only_on_a_complete_clean_scan(self) -> None:
         """The scan's output goes through tee, so without pipefail the step would end with tee's exit code.
         Failing-before: with `set +o pipefail` ahead of the scan a leak exited 0 and every test passed."""
-        for base_sha, revision in (("", "HEAD"), ("abc123", "abc123..HEAD")):
-            with self.subTest(base_sha=base_sha):
-                done, arguments = self._run_history_scan("echo 'INF no leaks found' >&2", base_sha)
+        for base, revision in (("", "HEAD"), ("base", "base..HEAD")):
+            with self.subTest(base=base):
+                done, scans, _ = self._run_history_scan("echo 'INF no leaks found' >&2", base)
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 self.assertIn("no leaks found", done.stdout)
-                self.assertIn(f"--revision={revision}", arguments.split())
+                self.assertTrue(scans, "the stub scanner did not run")
+                for arguments in scans:
+                    self.assertIn(f"--revision={revision}", arguments.split())
         for label, scanner in {
             "leak": "echo 'WRN leaks found: 1' >&2; exit 1",
             "scanner error": "echo 'FTL unable to load config' >&2; exit 2",
             "size-limit warning": f"echo 'WRN {betterleaks_canary.LIMIT_SKIP}' >&2",
         }.items():
             with self.subTest(label=label):
-                done, arguments = self._run_history_scan(scanner)
-                self.assertTrue(arguments, "the stub scanner did not run")
+                done, scans, _ = self._run_history_scan(scanner)
+                self.assertTrue(scans, "the stub scanner did not run")
                 self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_betterleaks_history_scan_needs_a_pull_requests_exceptions_on_its_base_too(self) -> None:
+        """#5382. Failing before: the scan read .betterleaks.toml from the pull request's own checkout alone, so an
+        exception added beside a secret excused it. A leak that either file reports fails the step. A base commit
+        without the file, or one that cannot be read, stops it before any scan."""
+        clean = "echo 'INF no leaks found' >&2"
+        own, base_own = self.HEAD_EXCEPTIONS, self.BASE_EXCEPTIONS
+        for base, exceptions in (("base", [own, base_own]), ("", [own])):
+            with self.subTest(base=base):
+                done, _, configs = self._run_history_scan(clean, base)
+                self.assertEqual((done.returncode, configs), (0, exceptions), done.stdout + done.stderr)
+        for refusing in (own, base_own):
+            with self.subTest(refusing=refusing):
+                leak = f'if [ "$exceptions" = "{refusing.decode().strip()}" ]; then echo "WRN leaks found: 1"; exit 1; fi'
+                done, _, configs = self._run_history_scan(leak, "base")
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(configs[-1], refusing)
+        for base in ("before", "0" * 40):
+            with self.subTest(base=base):
+                done, scans, _ = self._run_history_scan(clean, base)
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertEqual(scans, [], "the scanner ran without the base's exceptions")
 
     def test_hygiene_runs_its_scanner_checks_from_the_protected_canary(self) -> None:
         """A pull request can change a test module without a CI-change approval, so one that Hygiene ran could alter
@@ -6834,6 +6938,163 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
                 self.assertIn(fact, section)
 
 
+class WindowsVulkanWiringTests(unittest.TestCase):
+    """windows_vulkan draws with Vulkan on Windows, on MSYS2's lavapipe, and blocks nothing (#5739)."""
+
+    REGISTER = "Register the lavapipe Vulkan driver and the validation layer"
+    DEVICE = "Check for lavapipe and run the launcher's drawing test on it"
+    SELFTESTS = "Run the graphics selftests on lavapipe"
+    DISPLAY = "Run the display smoke on lavapipe"
+    WINDOW = "Show a built package in a Vulkan window"
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.block = self.blocks["windows_vulkan"]
+        self.text = "\n".join(self.block)
+
+    def _step_text(self, name: str) -> str:
+        return "\n".join(_required(_ci_step(self.block, name), f"windows_vulkan lost its step {name!r}"))
+
+    def test_is_nightly_hosted_and_read_by_no_gate(self) -> None:
+        self.assertIn("    runs-on: windows-2025", self.text)
+        self.assertIn("    permissions:\n      contents: read\n    needs: [classify]\n", self.text)
+        for event, expected in (("schedule", True), ("workflow_dispatch", True), ("pull_request", False),
+                                ("merge_group", False), ("push", False)):
+            with self.subTest(event=event):
+                context = {"github": {"event_name": event}, "needs": {"classify": {
+                    "result": "success", "outputs": {"allow_substantive": "true", "run_windows": "true"}}}}
+                self.assertEqual(bool(_actions_eval(_job_if(self.block), context)), expected)
+        for name, block in self.blocks.items():
+            if name != "windows_vulkan":
+                self.assertNotIn("windows_vulkan", _uncommented("\n".join(block)), name)
+        self.assertNotIn("windows_vulkan", (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8"))
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_installs_the_windows_jobs_packages_with_the_driver_and_the_layer(self) -> None:
+        def packages(job: list[str]) -> set[str]:
+            step = _required(_ci_step(job, "Set up MSYS2 UCRT64"), "no MSYS2 step")
+            return {line.strip().removeprefix("mingw-w64-ucrt-x86_64-") for line in step
+                    if line.strip().startswith("mingw-w64-ucrt-x86_64-")}
+        runtime = self.blocks["windows_runtime"]
+        self.assertEqual(packages(self.block),
+                         (packages(runtime) - {"ccache"}) | {"mesa", "vulkan-validation-layers"})
+        for name in ("Set up Windows CPython 3.15.3", "Pin the Windows Python toolchain (CPython 3.15.3)"):
+            with self.subTest(step=name):
+                self.assertEqual(_uncommented(self._step_text(name)).strip(), _uncommented("\n".join(
+                    _required(_ci_step(runtime, name), f"windows_runtime has no {name!r}"))).strip())
+
+    def test_the_driver_is_registered_where_an_elevated_process_finds_it(self) -> None:
+        # The Vulkan loader ignores these variables in an elevated process, as a hosted runner's is:
+        # a job that relied on one would find no driver.
+        code = _uncommented(self.text)
+        for variable in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_LAYER_PATH", "VK_ADD_DRIVER_FILES"):
+            self.assertNotIn(variable, code)
+        text = self._step_text(self.REGISTER)
+        self.assertIn("driver=/ucrt64/share/vulkan/icd.d/lvp_icd.x86_64.json", text)
+        self.assertIn("reg.exe add 'HKLM\\SOFTWARE\\Khronos\\Vulkan\\Drivers' "
+                      "/v \"$driver\" /t REG_DWORD /d 0 /f", text)
+        self.assertIn("reg.exe add 'HKLM\\SOFTWARE\\Khronos\\Vulkan\\ExplicitLayers' "
+                      "/v \"$layer\" /t REG_DWORD /d 0 /f", text)
+        self.assertLess(text.index("cygpath -w"), text.index("export MSYS2_ARG_CONV_EXCL='*'"))
+        self.assertLess(text.index("export MSYS2_ARG_CONV_EXCL='*'"), text.index("reg.exe add"))
+
+    def test_the_device_check_comes_first_and_every_skip_fails(self) -> None:
+        order = [self.REGISTER, self.DEVICE, self.SELFTESTS, self.DISPLAY, self.WINDOW]
+        indexes = [_ci_step_index(self.block, name) for name in order]
+        self.assertEqual(indexes, sorted(indexes))
+        device = self._step_text(self.DEVICE)
+        self.assertIn("NK_UI_VK_REQUIRE=1 mingw32-make", device)
+        self.assertIn("""grep -E '^nk_ui_vk: device "llvmpipe .*", validation layer on$'""", device)
+        selftests = self._step_text(self.SELFTESTS)
+        self.assertEqual(selftests.count("NK_UI_VK_REQUIRE=1 mingw32-make"), 2)
+        self.assertIn("if grep '^SKIP ' \"$log\"; then", selftests)
+        for name in order:
+            self.assertNotIn("        if:", self._step_text(name), name)
+            self.assertIn("          set -euo pipefail", self._step_text(name), name)
+
+    def test_each_step_fails_on_a_skip_make_calls_green(self) -> None:
+        # Each step's own script, with make replaced by the log it would print: make ends with 0 on a skip,
+        # so only the step's check can fail it.
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        device = 'nk_ui_vk: device "llvmpipe (LLVM 21.1, 256 bits)", validation layer on\n'
+        smoke = ("DISPLAY_SMOKE_VRAMDUMP status=PASS png_pixels=IDENTICAL pipeline_cache_exit=PASS\n",
+                 "DISPLAY_SMOKE_CHEATS-WINDOWED status=PASS frames=6 gdi=PASS vulkan=PASS\n",
+                 "DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS reads=8 exit=2\n")
+        no_lavapipe = "the drawing test did not run on lavapipe with the validation layer"
+        cases = (
+            (self.DEVICE, device, ""),
+            (self.DEVICE, "SKIP nk-ui-vk-selftest (no Vulkan device)\n", no_lavapipe),
+            (self.DEVICE, device.replace("llvmpipe", "Another GPU"), no_lavapipe),
+            (self.DEVICE, device.replace("layer on", "layer off"), no_lavapipe),
+            (self.SELFTESTS, "PASS fsr1-selftest\n", ""),
+            (self.SELFTESTS, "PASS fsr1-selftest\nSKIP fsr3-pass-selftest (exit 77)\n",
+             "a graphics selftest skipped on lavapipe"),
+            (self.DISPLAY, "".join(smoke), ""),
+            *((self.DISPLAY, "".join(line for line in smoke if line != missing),
+               f"no line '{missing.split(' ', 1)[0]} ") for missing in smoke),
+        )
+        stubs = ('mingw32-make() { cat "$NK_TEST_MAKE_LOG"; }\n'
+                 'cygpath() { printf "%s\\n" "$2"; }\n'
+                 "pwsh() { :; }\n")
+        for name, log, message in cases:
+            with self.subTest(step=name, log=log), tempfile.TemporaryDirectory(prefix="windows vulkan ") as tmp:
+                make_log = Path(tmp) / "make.log"
+                make_log.write_text(log, encoding="utf-8", newline="\n")
+                script = stubs + _step_script(_named_step(self.text, name))
+                done = subprocess.run(
+                    [bash, "--noprofile", "--norc", "-e", "-c", script], capture_output=True, text=True, timeout=60,
+                    env={**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_TEST_MAKE_LOG": _bash_path(make_log)})
+                self.assertEqual(done.returncode, 1 if message else 0, done.stdout + done.stderr)
+                self.assertIn(message, done.stderr)
+
+    def test_runs_every_selftest_that_honours_the_device_switch(self) -> None:
+        # Failing when a new graphics selftest takes NK_UI_VK_REQUIRE and this job does not run it.
+        makefiles = "".join((ROOT / "mk" / name).read_text(encoding="utf-8")
+                            for name in ("native_ui_tests.mk", "selftests.mk"))
+        targets = set(re.findall(r'echo "FAIL ([a-z0-9-]+) \([^"]*NK_UI_VK_REQUIRE=1', makefiles))
+        self.assertEqual(len(targets), 7, targets)
+        ran = self._step_text(self.DEVICE) + self._step_text(self.SELFTESTS)
+        for target in sorted(targets):
+            with self.subTest(target=target):
+                self.assertRegex(ran, rf"(?<![\w-]){target}(?![\w-])")
+
+    def test_the_display_smoke_needs_the_three_parts_that_draw_with_vulkan(self) -> None:
+        text = self._step_text(self.DISPLAY)
+        patterns = re.findall(r"^ +'(DISPLAY_SMOKE_[^']+)'", text, re.M)
+        self.assertEqual(len(patterns), 3)
+        passes = ("DISPLAY_SMOKE_VRAMDUMP status=PASS bounded_sidecars=1..8 first_present_vblank=1 "
+                  "present_bytes=IDENTICAL png_pixels=IDENTICAL pipeline_cache_exit=PASS",
+                  "DISPLAY_SMOKE_CHEATS-WINDOWED status=PASS frames=6 gdi=PASS vulkan=PASS",
+                  "DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS reads=8 exit=2 event=display-unsupported guest_started=0")
+        skips = (passes[0].replace("exit=PASS", "exit=SKIP"),
+                 passes[1].replace("vulkan=PASS", "vulkan=NOT_RUN(no_vulkan_device_or_window)"),
+                 "DISPLAY_SMOKE_DISPLAY_REFUSAL status=NOT_RUN reason=no_vulkan_device_or_window exit=0")
+        for pattern, passed, skipped in zip(patterns, passes, skips, strict=True):
+            with self.subTest(pattern=pattern):
+                self.assertRegex(passed, "^" + pattern)
+                self.assertNotRegex(skipped, "^" + pattern)
+
+    def test_the_shown_window_must_be_the_vulkan_one(self) -> None:
+        text = self._step_text(self.WINDOW)
+        test = re.search(r"test_player_package_route\.TestPlayerPackageRoute\.(\w+)", text)
+        self.assertIn('          NK_REQUIRE_VULKAN_WINDOW: "1"', text)
+        self.assertIn("grep -qx 'OK'", text)
+        source = (ROOT / "tools" / "test_player_package_route.py").read_text(encoding="utf-8")
+        body = source.split(f"    def {_matched(test).group(1)}(self)", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn('os.environ.get("NK_REQUIRE_VULKAN_WINDOW") == "1"', body)
+        self.assertIn('"BOOT_EVENT phase=window_ready backend=vulkan"', body)
+
+    def test_docs_describe_the_job(self) -> None:
+        section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
+                                    "### Windows drawing on lavapipe")
+        for fact in ("`windows_vulkan`", "`mingw-w64-ucrt-x86_64-mesa`", "`VK_DRIVER_FILES`", "elevated",
+                     "`NK_REQUIRE_VULKAN_WINDOW=1`", "Not required", "#5739"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, section)
+
+
 class MergeQueueTriggerWiringTests(unittest.TestCase):
     """``merge_group`` is additive: it adds a trigger and changes no existing event's behaviour."""
 
@@ -7035,8 +7296,9 @@ class CiRunHarness(unittest.TestCase):
     HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "linux_arm64", "android_build",
                        "windows_runtime", "windows_installer", "coverage_upload", "guest_fixtures"})
     #: Routed like a heavy job, but only on the nightly schedule and a manual run, so it never holds
-    #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage").
-    NIGHTLY = frozenset({"c_coverage"})
+    #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage";
+    #: windows_vulkan, "Windows drawing on lavapipe").
+    NIGHTLY = frozenset({"c_coverage", "windows_vulkan"})
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
     LIGHT = QUICK | LIGHT_ONLY
     FULL = QUICK | FULL_ONLY
@@ -7796,6 +8058,74 @@ class MergeQueueDependencyReviewWiringTests(unittest.TestCase):
         self.assertEqual(noted.group(1), pinned.group(1))
 
 
+class MarkdownlintByHashTests(unittest.TestCase):
+    """#5979: what markdownlint is made of comes by hash, and its version stands in one place."""
+
+    FOLDER = ".github/markdownlint"
+
+    def _json(self, name: str) -> dict[str, Any]:
+        loaded: dict[str, Any] = json.loads((ROOT / self.FOLDER / name).read_text(encoding="utf-8"))
+        return loaded
+
+    def test_the_lock_file_holds_a_hash_for_every_package(self) -> None:
+        # npm ci installs a package whose entry has no hash, so npm itself does not check this.
+        package, lock = self._json("package.json"), self._json("package-lock.json")
+        self.assertEqual(lock["lockfileVersion"], 3)
+        entries = dict(lock["packages"])
+        root = entries.pop("")
+        self.assertEqual(list(package["dependencies"]), ["markdownlint-cli2"])
+        self.assertEqual(root["dependencies"], package["dependencies"])
+        self.assertEqual(entries["node_modules/markdownlint-cli2"]["version"],
+                         package["dependencies"]["markdownlint-cli2"])
+        self.assertGreater(len(entries), 1)
+        for name, entry in entries.items():
+            with self.subTest(package=name):
+                self.assertRegex(entry.get("integrity", ""), r"\Asha512-[A-Za-z0-9+/]{86}==\Z")
+                called = name.rpartition("node_modules/")[2]
+                # The entry's own package at its own version, and not another one with that one's hash.
+                self.assertEqual(entry.get("resolved"), f"https://registry.npmjs.org/{called}/-/"
+                                                        f"{called.rpartition('/')[2]}-{entry['version']}.tgz")
+                self.assertNotIn("name", entry)
+                self.assertNotIn("link", entry)
+
+    def test_the_folder_holds_these_two_files_only(self) -> None:
+        # npm would take an npm-shrinkwrap.json in place of the lock file, and settings from an .npmrc.
+        if not (ROOT / ".git").exists():
+            self.skipTest("SKIP: needs this checkout's Git index")
+        tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "--", self.FOLDER],
+                                 check=True, capture_output=True, text=True).stdout.split("\0")
+        self.assertEqual(tracked, [f"{self.FOLDER}/package-lock.json", f"{self.FOLDER}/package.json", ""])
+
+    def test_ci_and_the_container_install_from_the_lock_file_only(self) -> None:
+        dockerfile = (ROOT / ".devcontainer" / "Dockerfile").read_text(encoding="utf-8")
+        texts = {path.name: path.read_text(encoding="utf-8")
+                 for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))}
+        texts["Dockerfile"] = dockerfile
+        fetches = {name: re.findall(r"^[^#\n]*?\b((?:npm|npx|yarn|pnpm|corepack) [\w-].*)$", text, re.MULTILINE)
+                   for name, text in texts.items()}
+        self.assertEqual({name: found for name, found in fetches.items() if found}, {
+            "ci.yml": [f"npm ci --prefix {self.FOLDER} --ignore-scripts --no-audit --no-fund"],
+            "Dockerfile": ["npm ci --prefix /opt/markdownlint --ignore-scripts --no-audit --no-fund"],
+        })
+        self.assertIn(f"COPY {self.FOLDER}/package.json {self.FOLDER}/package-lock.json /opt/markdownlint/\n",
+                      dockerfile)
+
+    def test_a_change_of_either_file_needs_approval_and_runs_the_lint(self) -> None:
+        for name in ("package.json", "package-lock.json"):
+            with self.subTest(file=name):
+                path = f"{self.FOLDER}/{name}"
+                self.assertIn(path, ci_trust_verdict.protected_paths({}, {path: "x"}, []))
+                self.assertEqual(ci_paths.classify([f"{self.FOLDER}/{name}"])["run_markdown"], "true")
+
+    def test_the_version_stands_in_package_json_only(self) -> None:
+        pages = [ROOT / ".devcontainer" / "Dockerfile", ROOT / "Makefile", *ROOT.glob("*.md"),
+                 *(ROOT / ".github").rglob("*.yml"), *(ROOT / ".github").glob("*.md"),
+                 *(ROOT / "docs").glob("*.md"), *(ROOT / "mk").glob("*.mk"), *(ROOT / "tools").glob("*.py")]
+        second = [path.relative_to(ROOT).as_posix() for path in pages
+                  if re.search(r"markdownlint(?:-cli2)?@v?[0-9]", path.read_text(encoding="utf-8"))]
+        self.assertEqual(second, [], f"the version belongs in {self.FOLDER}/package.json alone")
+
+
 class ThirdPartyActionPinTests(unittest.TestCase):
     """Every action a workflow runs from another repository is pinned to a full commit SHA.
 
@@ -8213,6 +8543,322 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
         self.assertEqual(out["unknown"]["error"], "Reading it failed after 1 try (no HTTP status): status null")
         self.assertEqual(out["warnings"], 3 + 4)
 
+    def _run_upload(self, cases: dict[str, dict[str, object]]) -> dict[str, dict[str, object]]:
+        """Run the step's whole script against a stub of GitHub's API, once per case."""
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        lines = self._upload_script().splitlines()
+        body = textwrap.dedent("\n".join(lines[lines.index("          script: |") + 1:]))
+        driver = textwrap.dedent("""
+            const fs = require("fs");
+            const { script, cases } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+            const AsyncFunction = (async () => {}).constructor;
+            async function run(test) {
+              Object.assign(process.env, test.env);
+              const out = { failed: [], notices: [], summary: "", uploads: [] };
+              const answer = (value) => {
+                if (typeof value !== "number") return { data: value };
+                throw Object.assign(new Error(`status ${value}`), { status: value });
+              };
+              const summary = {
+                addHeading(text) { out.summary += text; return summary; },
+                addRaw(text) { out.summary += text; return summary; },
+                addTable(rows) { out.summary += JSON.stringify(rows); return summary; },
+                async write() {},
+              };
+              const core = { summary, warning() {}, notice: (text) => out.notices.push(text),
+                             setFailed: (text) => out.failed.push(text) };
+              const github = {
+                request: async () => answer(test.now),
+                rest: {
+                  pulls: { get: async () => answer(test.now) },
+                  git: { getRef: async () => answer(test.now) },
+                  codeScanning: {
+                    uploadSarif: async (sent) => {
+                      out.uploads.push([sent.commit_sha, sent.ref]);
+                      return answer({ id: "1" });
+                    },
+                    getSarif: async () => answer({ processing_status: "complete" }),
+                  },
+                },
+              };
+              const context = { repo: { owner: "o", repo: "r" }, payload: { repository: { default_branch: "main" } } };
+              try {
+                await new AsyncFunction("require", "core", "github", "context", script)(require, core, github, context);
+              } catch (error) {
+                out.failed.push(error.message);
+              }
+              return out;
+            }
+            (async () => {
+              const out = {};
+              for (const [name, test] of Object.entries(cases)) out[name] = await run(test);
+              console.log(JSON.stringify(out));
+            })();
+        """)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "codeql-sarif").mkdir()
+            for language in ("actions", "c-cpp", "java-kotlin", "python"):
+                document = {"version": "2.1.0", "runs": [
+                    {"tool": {"driver": {"name": "CodeQL"}}, "automationDetails": {"id": f"/language:{language}/"}}]}
+                (root / "codeql-sarif" / f"{language}.sarif").write_text(json.dumps(document), encoding="utf-8")
+            (root / "driver.js").write_text(driver, encoding="utf-8")
+            (root / "input.json").write_text(json.dumps({"script": body, "cases": cases}), encoding="utf-8")
+            done = subprocess.run([node, "driver.js", "input.json"], cwd=root, capture_output=True, text=True,
+                                  timeout=60, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result: dict[str, dict[str, object]] = json.loads(done.stdout)
+        return result
+
+    def test_a_target_that_moved_uploads_nothing_and_does_not_fail_the_run(self) -> None:
+        """Failing-before (#4742): every stale result ended the run as failed. It must still upload nothing."""
+        head, base, merge, other = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+        pull = {"state": "open", "head": {"sha": head}, "base": {"sha": base}, "merge_commit_sha": merge}
+        pull_env = {"TARGET_KIND": "pull-request", "TARGET_REF": "refs/pull/7/merge", "TARGET_SHA": merge,
+                    "PR_NUMBER": "7", "BASE_SHA": base, "HEAD_SHA": head}
+        group_env = {"TARGET_KIND": "merge-group", "TARGET_REF": "refs/heads/gh-readonly-queue/main/pr-7",
+                     "TARGET_SHA": merge}
+        main_env = {"TARGET_KIND": "default-branch", "TARGET_REF": "refs/heads/main", "TARGET_SHA": merge}
+        stale: dict[str, tuple[dict[str, str], object, str]] = {
+            "head": (pull_env, pull | {"head": {"sha": other}}, f"head moved from {head} to {other}"),
+            "base": (pull_env, pull | {"base": {"sha": other}}, f"base moved from {base} to {other}"),
+            "merge": (pull_env, pull | {"merge_commit_sha": other}, f"merge commit moved from {merge} to {other}"),
+            "no merge": (pull_env, pull | {"merge_commit_sha": None}, f"merge commit moved from {merge} to none"),
+            "closed": (pull_env, pull | {"state": "closed"}, "no longer open"),
+            "group": (group_env, {"object": {"sha": other}}, f"moved from {merge} to {other}"),
+            "group gone": (group_env, 404, "the ref is deleted"),
+            "main": (main_env, {"object": {"sha": other}}, f"main moved from {merge} to {other}"),
+        }
+        current = {"pull": (pull_env, pull), "group": (group_env, {"object": {"sha": merge}}),
+                   "main": (main_env, {"object": {"sha": merge}})}
+        broken = {
+            "no head": (pull_env | {"HEAD_SHA": ""}, pull),
+            "no base": (pull_env | {"BASE_SHA": ""}, pull),
+            "pull refused": (pull_env, 403),
+            "group refused": (group_env, 403),
+            "main unreadable": (main_env, 404),
+        }
+        cases: dict[str, dict[str, object]] = {}
+        for prefix, group in (("stale", {name: row[:2] for name, row in stale.items()}),
+                              ("current", current), ("broken", broken)):
+            for name, (env, now) in group.items():
+                cases[f"{prefix} {name}"] = {"env": env, "now": now}
+        out = self._run_upload(cases)
+        for name, row in stale.items():
+            with self.subTest(stale=name):
+                result = out[f"stale {name}"]
+                self.assertEqual((result["failed"], result["uploads"]), ([], []))
+                notices = result["notices"]
+                assert isinstance(notices, list)
+                self.assertEqual(len(notices), 1)
+                self.assertIn(row[2], notices[0])
+                self.assertIn("nothing uploaded", str(result["summary"]))
+                self.assertIn(row[2], str(result["summary"]))
+        for name, (env, _) in current.items():
+            with self.subTest(current=name):
+                result = out[f"current {name}"]
+                self.assertEqual((result["failed"], result["notices"]), ([], []))
+                self.assertEqual(result["uploads"], [[env["TARGET_SHA"], env["TARGET_REF"]]])
+        for name in broken:
+            with self.subTest(broken=name):
+                result = out[f"broken {name}"]
+                failed = result["failed"]
+                assert isinstance(failed, list)
+                self.assertEqual((len(failed), result["uploads"], result["notices"]), (1, [], []))
+
+    def test_prepare_and_upload_end_a_stale_run_with_the_same_code(self) -> None:
+        blocks = [textwrap.dedent(block) for block in re.findall(
+            r"(?ms)^ *// BEGIN stale target\n.*?^ *// END stale target$", self.text)]
+        self.assertEqual(len(blocks), 2, "the prepare and upload jobs each hold the block")
+        self.assertEqual(blocks[0], blocks[1])
+
+    def _run_resolve(self, cases: dict[str, dict[str, object]]) -> dict[str, dict[str, Any]]:
+        """Run the script that resolves the target against a stub of GitHub's API, once per case. A case gives the
+        event, the pull requests GitHub lists when asked for the open ones (``open``) and for all (``all``), and the
+        one it returns by number (``get``); a number in their place is the error status of that call."""
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        step = _ci_step(_workflow_job_blocks("codeql.yml")["prepare"], "Resolve exact PR or default-branch target")
+        lines = _required(step, "missing resolve step")
+        # The step's lines end with the comment above the next step, which is no part of the script.
+        body = textwrap.dedent("\n".join(itertools.takewhile(
+            lambda line: not line.strip() or line.startswith(" " * 12), lines[lines.index("          script: |") + 1:])))
+        driver = textwrap.dedent("""
+            const fs = require("fs");
+            const { script, cases } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+            const AsyncFunction = (async () => {}).constructor;
+            async function run(test) {
+              const out = { failed: [], notices: [], outputs: {}, summary: "", lists: [] };
+              const answer = (value) => {
+                if (typeof value !== "number") return { data: value };
+                throw Object.assign(new Error(`status ${value}`), { status: value });
+              };
+              const summary = {
+                addHeading(text) { out.summary += text; return summary; },
+                addRaw(text) { out.summary += text; return summary; },
+                async write() {},
+              };
+              const core = { summary, notice: (text) => out.notices.push(text),
+                             setFailed: (text) => out.failed.push(text),
+                             setOutput: (name, value) => { out.outputs[name] = value; } };
+              const github = { rest: { pulls: {
+                list: async (asked) => { out.lists.push(asked); return answer(test[asked.state]); },
+                get: async () => answer(test.get),
+              } } };
+              const context = { eventName: test.event, repo: { owner: "o", repo: "r" }, sha: "e".repeat(40),
+                                payload: { repository: { default_branch: "main" }, ...test.payload } };
+              try {
+                await new AsyncFunction("core", "github", "context", script)(core, github, context);
+              } catch (error) {
+                out.failed.push(error.message);
+              }
+              return out;
+            }
+            (async () => {
+              const out = {};
+              for (const [name, test] of Object.entries(cases)) out[name] = await run(test);
+              console.log(JSON.stringify(out));
+            })();
+        """)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "driver.js").write_text(driver, encoding="utf-8")
+            (root / "input.json").write_text(json.dumps({"script": body, "cases": cases}), encoding="utf-8")
+            done = subprocess.run([node, "driver.js", "input.json"], cwd=root, capture_output=True, text=True,
+                                  timeout=60, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result: dict[str, dict[str, Any]] = json.loads(done.stdout)
+        return result
+
+    #: The wake of a batch head, and the pull request it ran for.
+    WAKE_HEAD, OTHER_HEAD = "a" * 40, "d" * 40
+    WAKE: ClassVar[dict[str, Any]] = {
+        "event": "pull_request", "head_branch": "batch/desk-1", "head_sha": WAKE_HEAD,
+        "created_at": "2026-12-22T20:33:20Z",
+        "head_repository": {"full_name": "O/R", "name": "R", "owner": {"login": "O"}},
+    }
+    PULL: ClassVar[dict[str, Any]] = {
+        "created_at": "2026-12-22T20:33:20Z",
+        "number": 7, "state": "open", "closed_at": None, "merge_commit_sha": "c" * 40,
+        "head": {"sha": WAKE_HEAD, "ref": "batch/desk-1", "repo": {"full_name": "O/R"}},
+        "base": {"sha": "b" * 40, "ref": "main", "repo": {"full_name": "O/R"}},
+    }
+
+    def _wake_case(self, *, listed: object = (), known: object = (), get: object = None,
+                   run: Mapping[str, object] | None = None) -> dict[str, object]:
+        return {"event": "workflow_run", "payload": {"workflow_run": self.WAKE | dict(run or {})},
+                "open": listed, "all": known, "get": get}
+
+    def test_a_pull_request_that_closed_or_moved_on_ends_the_run_before_the_analysis(self) -> None:
+        """Failing before (#5781): a run that waited until its pull request had closed or got a new head ended as
+        failed. Of the 50 newest failed runs of 2026-12-27, 9 ended there, each with its pull request closed."""
+        closed = self.PULL | {"state": "closed", "closed_at": "2026-12-22T20:42:30Z"}
+        moved = self.PULL | {"head": self.PULL["head"] | {"sha": self.OTHER_HEAD}}
+        older = closed | {"number": 5, "closed_at": "2026-12-21T08:00:00Z"}
+        gone = "Pull request 7 is no longer open"
+        went = f"The head of pull request 7 moved from {self.WAKE_HEAD} to {self.OTHER_HEAD}"
+        stale: dict[str, tuple[dict[str, object], list[str]]] = {
+            "closed": (self._wake_case(known=[closed, older]), [gone]),
+            "new head": (self._wake_case(listed=[moved], known=[moved, older]), [went]),
+            "new head, then closed": (self._wake_case(known=[moved | closed | {"head": moved["head"]}]), [gone, went]),
+            "closed after the list": (self._wake_case(listed=[self.PULL], get=closed), [gone]),
+            "new head after the list": (self._wake_case(listed=[self.PULL], get=moved), [went]),
+        }
+        out = self._run_resolve({name: case for name, (case, _) in stale.items()})
+        for name, (_, reasons) in stale.items():
+            with self.subTest(stale=name):
+                result = out[name]
+                self.assertEqual((result["failed"], result["outputs"]), ([], {"stale": "true"}))
+                self.assertEqual(len(result["notices"]), 1)
+                for text in (result["notices"][0], result["summary"]):
+                    self.assertIn("; ".join(reasons) + f". {self.WAKE_HEAD} was not analysed.", text)
+                # A closed pull request cannot be dispatched, so only an open one gets the command.
+                self.assertEqual("pull_request_number=7" in result["notices"][0], gone not in reasons)
+        self.assertEqual([asked["state"] for asked in out["closed"]["lists"]], ["open", "all"])
+        for asked in out["closed"]["lists"]:
+            self.assertEqual((asked["head"], asked["base"]), ("O:batch/desk-1", "main"))
+
+    def test_a_stale_run_skips_every_later_step_and_job(self) -> None:
+        blocks = _workflow_job_blocks("codeql.yml")
+        prepare = blocks["prepare"]
+        condition = "${{ steps.target.outputs.stale != 'true' }}"
+        names = [line.strip()[len("- name: "):] for line in prepare if line.startswith("      - name: ")]
+        later = names[names.index("Resolve exact PR or default-branch target") + 1:]
+        self.assertEqual({name: _step_fields("\n".join(_required(_ci_step(prepare, name), name))).get("if")
+                          for name in later},
+                         {"Fetch and validate the exact source tree": condition,
+                          "Decide whether the change can affect the analysis": condition,
+                          "Retain source data for isolated CodeQL jobs": "${{ steps.scope.outputs.scan == 'true' }}"})
+        # Nothing but the resolve step may say so, and the scope step, which it skips, is what names a scan.
+        self.assertEqual(self.text.count('core.setOutput("stale", "true");'), 1)
+        self.assertIn("      scan: ${{ steps.scope.outputs.scan }}", prepare)
+        context: dict[str, object] = {
+            "github": {"event_name": "workflow_run", "repository": THIS_REPOSITORY, "event": {}},
+            "needs": {"prepare": {"result": "success", "outputs": {"scan": ""}}, "analyze": {"result": "skipped"}}}
+        for job in ("analyze", "upload"):
+            with self.subTest(job=job):
+                self.assertFalse(_actions_eval(_job_if(blocks[job]), context))
+
+    def test_a_target_that_is_not_stale_still_resolves_or_fails(self) -> None:
+        """#5781 is about a pull request that closed or moved on, and nothing else: a run of no pull request, bad
+        input, an API error and a dispatch that names a closed pull request must fail as before."""
+        closed: dict[str, Any] = self.PULL | {"state": "closed", "closed_at": "2026-12-22T20:42:30Z"}
+        later = self.PULL | {"created_at": "2026-12-22T20:33:21Z"}
+        moved = self.PULL | {"head": self.PULL["head"] | {"sha": self.OTHER_HEAD}}
+        dispatch: dict[str, object] = {"event": "workflow_dispatch", "payload": {"inputs": {"pull_request_number": 7}}}
+        unmapped = "does not map to exactly one open PR"
+        source = "did not identify an exact source repository, branch, and head SHA"
+        broken: dict[str, tuple[dict[str, object], str]] = {
+            "no pull request": (self._wake_case(), unmapped),
+            "later at the same commit": (self._wake_case(listed=[later], get=later), unmapped),
+            "later at another commit": (self._wake_case(known=[later | {"head": moved["head"]}]), unmapped),
+            "opened and closed later": (self._wake_case(known=[closed | {"created_at": later["created_at"]}]), unmapped),
+            "unknown opening time": (self._wake_case(known=[closed | {"created_at": None}]), unmapped),
+            "unknown wake time with a moved head": (self._wake_case(known=[moved], run={"created_at": None}), unmapped),
+            "only one that closed before the wake": (
+                self._wake_case(known=[closed | {"closed_at": "2026-12-22T20:33:19Z"}]), unmapped),
+            "another repository's branch of that name": (
+                self._wake_case(known=[closed | {"head": closed["head"] | {"repo": {"full_name": "x/R"}}}]), unmapped),
+            "a deleted fork's branch of that name": (
+                self._wake_case(known=[closed | {"head": closed["head"] | {"repo": None}}]), unmapped),
+            "no creation time": (self._wake_case(known=[closed], run={"created_at": None}), unmapped),
+            "two at the exact head": (self._wake_case(listed=[self.PULL, self.PULL]), unmapped),
+            "open at the exact head in the second list alone": (self._wake_case(known=[self.PULL]), unmapped),
+            "malformed head SHA": (self._wake_case(known=[closed], run={"head_sha": "abc"}), source),
+            "no head repository": (self._wake_case(known=[closed], run={"head_repository": None}), source),
+            "another event": (self._wake_case(known=[closed], run={"event": "push"}), "did not originate"),
+            "first list refused": (self._wake_case(listed=403, known=[closed]), "status 403"),
+            "second list refused": (self._wake_case(known=403), "status 403"),
+            "second list down": (self._wake_case(known=502), "status 502"),
+            "pull request refused": (self._wake_case(listed=[self.PULL], get=403), "status 403"),
+            "answer without a head SHA": (
+                self._wake_case(listed=[self.PULL], get=self.PULL | {"head": {}}), "exact merge commit"),
+            "retargeted": (
+                self._wake_case(listed=[self.PULL], get=self.PULL | {"base": self.PULL["base"] | {"ref": "x"}}),
+                "default branch"),
+            "no merge commit": (
+                self._wake_case(listed=[self.PULL], get=self.PULL | {"merge_commit_sha": None}), "exact merge commit"),
+            "dispatch names a closed one": (dispatch | {"get": closed}, "pull request 7 is not open"),
+            "dispatch refused": (dispatch | {"get": 404}, "status 404"),
+        }
+        good: dict[str, dict[str, object]] = {
+            "wake": self._wake_case(listed=[self.PULL], get=self.PULL), "dispatch": dispatch | {"get": self.PULL}}
+        out = self._run_resolve({name: case for name, (case, _) in broken.items()} | good)
+        for name, (_, message) in broken.items():
+            with self.subTest(broken=name):
+                result = out[name]
+                self.assertEqual((len(result["failed"]), result["outputs"], result["notices"]), (1, {}, []))
+                self.assertIn(message, result["failed"][0])
+        for name in good:
+            with self.subTest(good=name):
+                self.assertEqual((out[name]["failed"], out[name]["notices"]), ([], []))
+                self.assertEqual(out[name]["outputs"], {
+                    "kind": "pull-request", "ref": "refs/pull/7/merge", "sha": "c" * 40, "pr_number": "7",
+                    "base_sha": "b" * 40, "head_sha": self.WAKE_HEAD})
+
     def test_pull_request_route_text_is_unchanged(self) -> None:
         for fragment in (
             'if (context.eventName === "workflow_run") {',
@@ -8222,7 +8868,6 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
             'if [ "${TARGET_KIND}" = "pull-request" ]; then',
             'core.setOutput("ref", `refs/pull/${number}/merge`);',
             'if (kind === "pull-request") {',
-            "PR base, head, or merge ref changed during CodeQL analysis; refusing a stale upload",
         ):
             with self.subTest(fragment=fragment):
                 self.assertEqual(self.text.count(fragment), 1, fragment)
@@ -8407,6 +9052,107 @@ class CodeqlOneCopyTests(unittest.TestCase):
         self.assertIn("stale/nk_old.c", left)
 
 
+class CodeqlReadSourcesTests(unittest.TestCase):
+    """Each source leg names the files of the candidate's copy that CodeQL did not read (#5827).
+
+    The status page's file count leaves out files of 1,000,000 bytes or more although CodeQL
+    analyses them, so it can neither show nor rule out a skipped file. The step compares the
+    copy with the read files the SARIF result lists: a missing source fails the leg, a missing
+    header or fragment is a named warning unless it is known to be unread.
+    """
+
+    STEP = "Require one complete SARIF result for this language"
+
+    def _run(self, language: str, copy: Sequence[str], read: Sequence[str], *,
+             query: str) -> subprocess.CompletedProcess[str]:
+        """Run the step's own script on a copy of ``copy`` and a result that lists ``read`` under ``query``."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _ci_step(_workflow_job_blocks("codeql.yml")["analyze"], self.STEP)
+        assert step is not None
+
+        def listed(descriptor: str, uri: str) -> dict[str, object]:
+            location = {"physicalLocation": {"artifactLocation": {"uri": uri, "uriBaseId": "%SRCROOT%"}}}
+            return {"descriptor": {"id": descriptor}, "locations": [location]}
+
+        # The status page's own list names every file here: the step must not take it for the read files.
+        notifications = [listed("cpp/baseline/expected-extracted-files", path) for path in copy]
+        notifications += [listed(query, uri) for uri in read]
+        document = {"version": "2.1.0", "runs": [
+            {"results": [], "invocations": [{"toolExecutionNotifications": notifications}]}]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "work"
+            for relative in copy:
+                target = root / "codeql-source" / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n", encoding="utf-8")
+            results = Path(temporary) / "sarif"
+            results.mkdir()
+            (results / "result.sarif").write_text(json.dumps(document), encoding="utf-8")
+            script = Path(temporary) / "step.sh"
+            script.write_text(_step_script("\n".join(step)), encoding="utf-8", newline="\n")
+            env = {**os.environ, "SARIF_DIR": str(results), "LANGUAGE": language}
+            done = subprocess.run([bash, _bash_path(script)], cwd=root, env=env, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=120, check=False)
+            written = json.loads((root / "codeql-sarif" / f"{language}.sarif").read_text(encoding="utf-8"))
+            self.assertEqual(written["runs"][0]["automationDetails"]["id"], f"/language:{language}/")
+            return done
+
+    LEGS = (
+        ("c-cpp", "cpp/diagnostics/successfully-extracted-files", ("src/a.c", "src/b.cpp")),
+        ("java-kotlin", "java/diagnostics/successfully-extracted-files", ("android/A.java", "android/B.java")),
+        ("python", "py/diagnostics/successfully-extracted-files", ("tools/a.py", "tools/b.py")),
+    )
+
+    def test_a_result_that_read_every_source_passes(self) -> None:
+        for language, query, sources in self.LEGS:
+            with self.subTest(language=language):
+                # A file of another language is not this leg's business.
+                done = self._run(language, [*sources, "README.md", "src/x.S"], sources, query=query)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("CodeQL read all 2 sources", done.stdout)
+                self.assertNotIn("::warning", done.stdout)
+
+    def test_a_source_that_was_not_read_fails_the_leg_by_name(self) -> None:
+        for language, query, sources in self.LEGS:
+            with self.subTest(language=language):
+                done = self._run(language, sources, sources[:1], query=query)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(f"CodeQL did not read these sources:\n  '{sources[1]}'", done.stderr)
+                self.assertNotIn(sources[0], done.stderr)
+
+    def test_a_result_without_the_list_of_read_files_fails_the_leg(self) -> None:
+        for language, _, sources in self.LEGS:
+            with self.subTest(language=language):
+                done = self._run(language, sources, sources, query="other/diagnostics/renamed")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("does not list the files CodeQL read", done.stderr)
+
+    def test_an_unread_header_is_a_named_warning_unless_it_is_known(self) -> None:
+        query = self.LEGS[0][1]
+        copy = ["src/a.c", "src/a.h", "src/new.h", "src/new.inc", "src/rt/env_registry.h", "third_party/x/gpu.h"]
+        done = self._run("c-cpp", copy, ["src/a.c", "src/a.h"], query=query)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        warned = re.findall(r"(?m)^::warning [^:]*::'([^']+)'", done.stdout)
+        self.assertEqual(warned, ["src/new.h", "src/new.inc"])
+        for known in ("src/rt/env_registry.h", "third_party/x/gpu.h"):
+            self.assertIn(f"not read, as expected: '{known}'", done.stdout)
+
+    def test_names_are_compared_after_uri_decoding(self) -> None:
+        # CodeQL writes "a b%.c" as "a%20b%25.c".
+        done = self._run("c-cpp", ["src/a b%.c"], ["src/a%20b%25.c"], query=self.LEGS[0][1])
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_a_java_file_without_a_class_is_not_required(self) -> None:
+        done = self._run("java-kotlin", ["p/A.java", "p/package-info.java"], ["p/A.java"], query=self.LEGS[1][1])
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_actions_leg_has_no_source_to_compare(self) -> None:
+        done = self._run("actions", ["src/a.c"], [], query="actions/diagnostics/successfully-extracted-files")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
 class ClusterFuzzLiteWiringTests(unittest.TestCase):
     """The one fuzz target runs on a pull request only when its inputs change, and nightly."""
 
@@ -8449,6 +9195,32 @@ class ClusterFuzzLiteWiringTests(unittest.TestCase):
         for header in re.findall(r'#include "([^"]+)"', parser):
             with self.subTest(header=header):
                 self.assertIn(f"src/core/{header}", self._paths())
+
+    def test_a_pull_request_fuzzes_without_an_api_token(self) -> None:
+        """The action's artifact search can page without end and spend the hourly GITHUB_TOKEN budget
+        every workflow shares. A refused token ends each search at its first request. The runs that
+        save and extend the corpus keep the real one."""
+        block = "\n".join(_workflow_job_blocks("clusterfuzzlite.yml")["nk-json"])
+        step = _named_step(block, "Run changed-code fuzzing")
+
+        def value(name: str, event: str) -> object:
+            found = re.findall(rf"(?m)^ {{10}}{name}: \$\{{\{{ (.+) \}}\}}$", step)
+            self.assertEqual(len(found), 1, name)
+            return _actions_value(
+                found[0], {"github": {"event_name": event}, "secrets": {"GITHUB_TOKEN": "real-token"}})
+
+        for event, token, mode in (
+            # Not empty: an empty value could be read as an anonymous request, which is answered.
+            ("pull_request", "none", "code-change"),
+            ("schedule", "real-token", "batch"),
+            ("workflow_dispatch", "real-token", "batch"),
+        ):
+            with self.subTest(event=event):
+                self.assertEqual(value("github-token", event), token)
+                self.assertEqual(value("mode", event), mode)
+        # No other way in: the action reads the token from this input's environment variable.
+        self.assertNotRegex(step, r"(?m)^ {8}env:")
+        self.assertNotRegex(self.text, r"(?m)^\s*GITHUB_TOKEN:")
 
     def test_the_image_copies_only_the_fuzzed_inputs(self) -> None:
         """Docker uses the checkout as the build context, so `COPY .` bakes whatever a local
@@ -8977,6 +9749,17 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
         real_run = subprocess.run
         clean_targets = {("fs", "tools/test_history_audit.py"), ("git", ".")}
 
+        def excepted(command: list[str]) -> bool:
+            """Whether the given configuration names every value that the scanned commits of the
+            exception-origin repository add, as the pinned binary judges an exact exception."""
+            if command[1] != "git" or Path(command[2]).name != "exception-origin-repo":
+                return False
+            revision = next(part.partition("=")[2] for part in command if part.startswith("--revision="))
+            patch = real_run(["git", "log", "-p", "--format=", revision], cwd=command[2], capture_output=True,
+                             text=True, check=True).stdout
+            config = Path(command[command.index("--config") + 1]).read_text(encoding="utf-8")
+            return all(value in config for value in re.findall(r'(?m)^\+api_key = "(\w+)"$', patch))
+
         def marked(command: list[str], cwd: object) -> bool:
             path = Path(str(cwd or ".")) / command[2]
             return (command[1] == "fs" and "--no-allow-signatures" not in command and path.is_file()
@@ -9017,7 +9800,7 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
             if skips_over_limit is not None and skips_over_limit(command):
                 log = 'WRN skipped Git content over a limit content="blob size 70000000 exceeds limit 67108864"\n'
             cwd = kwargs.get("cwd")
-            if marked(command, cwd) or allowed(command, cwd) or (mode, target) in clean_targets or (
+            if marked(command, cwd) or allowed(command, cwd) or excepted(command) or (mode, target) in clean_targets or (
                 mode == "git" and (Path(target).name == "ignored-repo" or
                                    (Path(target).name == "merge-only-repo" and
                                     betterleaks_canary.HISTORY_MERGES not in command))
@@ -9098,6 +9881,27 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO())):
             with self.assertRaisesRegex(RuntimeError, r"^over-limit-blob-warning: the scanner did not log"):
                 betterleaks_canary.run(self.FAKE)
+
+    def test_only_the_base_commits_exceptions_may_pass_the_canary(self) -> None:
+        """#5382: the canary holds both halves of the hosted scan's rule. It must fail when a pull request's own
+        exception takes effect (its file read instead of the base's) and when the base's has none."""
+        import betterleaks_canary
+
+        real_git = betterleaks_canary.run_git
+        for wrong_commit, label, expected in (("HEAD", "exception-added-by-the-head", "99, got 0"),
+                                              (None, "exception-from-the-base", "0, got 99")):
+            def git(args: list[str], wrong: str | None = wrong_commit, **options: Any) -> Any:
+                if args[0] != "show":
+                    return real_git(args, **options)
+                if wrong is None:
+                    return subprocess.CompletedProcess(args, 0, b"[extend]\nuseDefault = true\n")
+                return real_git([args[0], wrong + args[1][args[1].index(":"):]], **options)
+
+            with (self.subTest(label=label), self._fake_scanner(broken_rule_config=False),
+                  mock.patch.object(betterleaks_canary, "run_git", side_effect=git),
+                  contextlib.redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(RuntimeError, rf"^{label}: expected exit {expected}"):
+                    betterleaks_canary.run(self.FAKE)
 
     def test_a_config_that_does_not_load_must_be_a_scanner_error(self) -> None:
         """Failing-before: only a unit test that skips without the binary checked this."""

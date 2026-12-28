@@ -2,6 +2,7 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 
 #include "guest_interp.h"
+#include "nk_port.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -659,6 +660,7 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
             sr_module_code_unbind(code);
             fprintf(stderr, "CODE_OVERLAY_UNBOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
                     code->name, code->link_low, code->link_high);
+            NK_PORT_EVENT(NK_PORT_CODE_UNBOUND, code->link_low, code->link_high - code->link_low, code->name);
             changed++;
         }
     }
@@ -671,6 +673,7 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
         if (result == SR_MODULE_BIND_OK) {
             fprintf(stderr, "CODE_OVERLAY_BOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
                     code->name, code->link_low, code->link_high);
+            NK_PORT_EVENT(NK_PORT_CODE_BOUND, code->link_low, code->link_high - code->link_low, code->name);
             changed++;
         } else {
             /* Left unbound: a call into its range misses and stops by name. */
@@ -1743,9 +1746,13 @@ static SrGuestInterpCtl classify_control(
  * alloca free does. Any other load of $sp moves to another frame: a longjmp or a context
  * switch (#1935). `frame_sp` is a linked call's entry $sp or a TAIL step's own (NULL: the run
  * has no frame of its own, and every load leaves). Generated code makes the same check
- * against the body's entry $sp (_sp_load_check in tools/codegen.py). */
-static int sp_load_leaves_frame(int loads, uint32_t before, uint32_t after,
+ * against the body's entry $sp (_sp_load_check in tools/codegen.py). An adjustment by a register
+ * leaves only at or above `frame_sp`, and a subtraction (`adds` 0) only when it moved $sp up:
+ * an alloca of no bytes at the entry $sp stays. Generated code checks a subtraction only when
+ * its frame walk knows the register, so for any other one the tiers can differ. */
+static int sp_load_leaves_frame(int loads, int adjusts, int adds, uint32_t before, uint32_t after,
                                 const uint32_t *frame_sp) {
+    if (adjusts) return frame_sp == NULL || (after >= *frame_sp && (adds || after > before));
     if (!loads) return 0;
     return frame_sp == NULL || after < before || after >= *frame_sp;
 }
@@ -1756,7 +1763,9 @@ static int sp_load_leaves_frame(int loads, uint32_t before, uint32_t after,
  * the load gave), and so does a call for every register the callee need not preserve: the same
  * rule as generated code's walk (_frame_step and the call branch in tools/codegen.py). A move of
  * one into $sp (`lw a1, 0(t9); move sp, a1`) is a load of $sp in two steps, as a stack-swapping
- * switch makes it; generated code counts it the same way (_moves_into_sp in tools/codegen.py). */
+ * switch makes it; generated code counts it the same way (_moves_into_sp in tools/codegen.py).
+ * A copy of $sp taken while the run is on another stack counts as a loaded word too: moved back
+ * into $sp once the run is in its own frame again, it leaves that frame again (#5961). */
 typedef struct SrLoadedWords {
     uint32_t mask;          /* bit r: GPR r holds a loaded word */
     uint32_t value[32];
@@ -1828,9 +1837,19 @@ static int loads_sp(uint32_t opcode, const SrLoadedWords *words) {
     return dest == 29u && source != 0u && source != 29u && (words->mask >> source & 1u) != 0u;
 }
 
+/* Whether `opcode`, about to run, copies a loaded word: a register `words` marks, or $sp itself
+ * while the run is on another stack it left its frame for (`left_sp`, sp_returns_to_frame). */
+static int copies_loaded_word(uint32_t opcode, const SrLoadedWords *words, int loaded_sp,
+                              uint32_t left_sp) {
+    uint32_t dest = 0u;
+    const uint32_t source = copy_source(opcode, &dest);
+    if (source == 29u) return loaded_sp && left_sp != 0u;
+    return source != 0u && (words->mask >> source & 1u) != 0u;
+}
+
 /* After `opcode` ran: drop each loaded word whose register it wrote, then add the word a `lw`
- * loaded and a copy of a loaded word. `source_was_loaded` is whether the copy's source held
- * one before `opcode` ran. A register that holds another value than its word is dropped too:
+ * loaded and a copy of a loaded word. `source_was_loaded` is copies_loaded_word() of the
+ * instruction, taken before it ran. A register that holds another value than its word is dropped too:
  * only a write the decoder above did not name could change it, and that is no loaded word. */
 static void note_loaded_words(SrLoadedWords *words, const CpuState *s, uint32_t opcode,
                               int source_was_loaded) {
@@ -1852,14 +1871,67 @@ static void note_loaded_words(SrLoadedWords *words, const CpuState *s, uint32_t 
     words->value[dest] = s->r[dest];
 }
 
-/* A run's $sp load out of its frame bounds its release as a native body's _sp_load_check
- * does: a load below where $sp was leaves every frame, one at or above `frame_sp` the frames
- * whose restore is at or below the $sp it loaded (#1935). `loads` is loads_sp() of the
- * instruction, taken before it ran. */
-static void note_sp_load(int loads, uint32_t before, uint32_t after,
-                         const uint32_t *frame_sp, int *loaded_sp, uint32_t *release_sp) {
-    if (!sp_load_leaves_frame(loads, before, after, frame_sp)) return;
-    const uint32_t bound = frame_sp == NULL || after < before ? SR_TAIL_RELEASES_ALL : after;
+typedef enum {
+    SR_SP_WRITE_NONE,
+    SR_SP_WRITE_REPLACE,
+    SR_SP_WRITE_ADJUST,
+} SrRegisterSpWrite;
+
+/* The register forms of ADD, ADDU, SUB and SUBU can replace $sp or adjust it.
+ * Adding to $sp, in either order, and subtracting from it keep the frame on
+ * downward moves and partial frees. A replacement follows the load rule. */
+static SrRegisterSpWrite register_sp_write(uint32_t opcode) {
+    const unsigned op = opcode >> 26;
+    const unsigned rs = (opcode >> 21) & 31u;
+    const unsigned rt = (opcode >> 16) & 31u;
+    const unsigned rd = (opcode >> 11) & 31u;
+    const unsigned fn = opcode & 63u;
+    if (op != 0u || fn < 0x20u || fn > 0x23u || rd != 29u || !rs || !rt)
+        return SR_SP_WRITE_NONE;
+    if (rs == 29u || (fn <= 0x21u && rt == 29u)) return SR_SP_WRITE_ADJUST;
+    return SR_SP_WRITE_REPLACE;
+}
+
+/* Whether `opcode` sets $sp from memory or from another register, rather than moving it by an
+ * amount: the writes that can bring a run back to a stack it left. */
+static int sets_sp(uint32_t opcode) {
+    if ((opcode >> 26) == 0x23u) return ((opcode >> 16) & 31u) == 29u;
+    uint32_t dest = 0u;
+    const uint32_t source = copy_source(opcode, &dest);
+    return dest == 29u && source != 0u && source != 29u;
+}
+
+/* A run that left its frame for a lower address, another stack, and then sets $sp back between
+ * where it left (`left_sp`) and where the frame was entered is in that frame again: the frame
+ * was live all along, so no other stack holds those addresses. The run then owes its restore as
+ * if it had never left (#5961). A load upwards may be a longjmp, which ends the frame, so none
+ * brings the run back from there (`left_sp` 0). Generated code decides it the same way
+ * (_SP_RETURNS in tools/codegen.py). */
+static int sp_returns_to_frame(uint32_t opcode, uint32_t after, const uint32_t *frame_sp,
+                               int loaded_sp, uint32_t left_sp) {
+    return loaded_sp && left_sp != 0u && frame_sp != NULL && sets_sp(opcode) &&
+           after >= left_sp && after < *frame_sp;
+}
+
+/* Downward loads and register replacements release every frame. At or above the
+ * entry $sp, release restores at or below the new $sp. `loads` is the result of
+ * loads_sp() before the instruction ran. `left_sp` takes where $sp was when the run left
+ * its frame for a lower address, and 0 when it left upwards (sp_returns_to_frame). */
+static void note_sp_load(uint32_t opcode, int loads, uint32_t before, uint32_t after,
+                         const uint32_t *frame_sp, int *loaded_sp, uint32_t *release_sp,
+                         uint32_t *left_sp) {
+    if (sp_returns_to_frame(opcode, after, frame_sp, *loaded_sp, *left_sp)) {
+        *loaded_sp = 0;
+        return;
+    }
+    const SrRegisterSpWrite write = register_sp_write(opcode);
+    const int replaces = loads || write == SR_SP_WRITE_REPLACE;
+    const int adds = (opcode & 2u) == 0u;   /* ADD and ADDU, not SUB and SUBU */
+    if (!sp_load_leaves_frame(replaces, write == SR_SP_WRITE_ADJUST, adds, before, after, frame_sp)) return;
+    if (frame_sp == NULL || after >= *frame_sp) *left_sp = 0u;
+    else if (!*loaded_sp) *left_sp = before;
+    const uint32_t bound = frame_sp == NULL || (replaces && after < before)
+        ? SR_TAIL_RELEASES_ALL : after;
     if (!*loaded_sp || bound > *release_sp) *release_sp = bound;
     *loaded_sp = 1;
 }
@@ -1894,9 +1966,11 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
     uint32_t pc = entry;
     unsigned long long instruction_count = 0u;
     const int log_dispatch = guest_interp_displog();
-    /* Whether this run has loaded $sp out of the stack its frame allocated (#1935). */
+    /* Whether this run has loaded $sp out of the stack its frame allocated (#1935), and has not
+     * come back to it. */
     int loaded_sp = 0;
     uint32_t release_sp = 0u;
+    uint32_t left_sp = 0u;   /* where $sp was when it left (sp_returns_to_frame) */
     SrLoadedWords loaded_words;
     loaded_words.mask = 0u;
     /* A TAIL step's frame is the $sp it was entered at, as a native body's _sp_entry is. */
@@ -1906,6 +1980,10 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
     /* Whether `pc` was reached by a computed transfer (jr/jalr), not a static one or by
      * running on: a TAIL step's record keeps the target's body only for the latter. */
     int reached_by_computed = 0;
+    /* Whether `pc` was reached by a `jr $ra`, and how many linked calls this run made inline at
+     * the call site whose return its boundary waits for (see the check at the loop's top). */
+    int reached_by_return = 0;
+    uint32_t inline_site_calls = 0u;
     set_fault(fault, entry, 0u, entry, 0);
     /* Establish the COP0 delay-slot contract (spec 3.5): straight-line code
      * runs with in_delay_slot clear; the branch path below sets it around
@@ -1924,12 +2002,22 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
     }
 
     for (;;) {
-        /* A CALL boundary is an explicit execution contract, not an inference from
-         * the live $ra.  Check it before AOT lookup/fetch so a continuation that is
+        /* A CALL boundary names the resume PC and the call's entry $sp, and a transfer to
+         * that PC is the call's return under generated code's two rules: a `jr $ra` at any
+         * $sp, because a callee may switch stacks (sr_aot_return_boundary_end), and anything
+         * else at exactly the entry $sp (sr_aot_return_boundary_capture_tail_return). The live
+         * $ra decides nothing: the target is compared with the PC the call site named. When
+         * this run reached that same call site and made its call inline, a `jr $ra` on another
+         * $sp is the inner call's return first.
+         * Check it before AOT lookup/fetch so a continuation that is
          * itself registered is handed back to the still-live native caller rather
-         * than entered a second time.  The instruction count guard keeps a malformed
+         * than entered a second time. The instruction count guard keeps a malformed
          * self-call from returning before its callee executes any instruction. */
-        if (boundary && instruction_count != 0u && pc == boundary->resume_pc) {
+        const int at_resume_pc = boundary && instruction_count != 0u && pc == boundary->resume_pc;
+        const int at_entry_sp = at_resume_pc && s->r[29] == boundary->entry_sp;
+        const int inner_return = at_resume_pc && !at_entry_sp && reached_by_return && inline_site_calls != 0u;
+        if (inner_return) inline_site_calls--;
+        if (at_entry_sp || (at_resume_pc && reached_by_return && !inner_return)) {
             s->pc = pc;
             if (log_dispatch) {
                 fprintf(stderr,
@@ -2107,6 +2195,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                 sr_exec_interp_instructions++;
                 pc += 8u;
                 reached_by_computed = 0;
+                reached_by_return = 0;
                 s->pc = pc;
                 continue;
             }
@@ -2142,12 +2231,12 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
             s->next_pc = pc;
             const uint32_t delay_sp = s->r[29];
             const int delay_loads_sp = loads_sp(delay_opcode, &loaded_words);
-            uint32_t delay_dest = 0u;
-            const uint32_t delay_source = copy_source(delay_opcode, &delay_dest);
-            const int delay_source_loaded = (loaded_words.mask >> delay_source & 1u) != 0u;
+            const int delay_source_loaded =
+                copies_loaded_word(delay_opcode, &loaded_words, loaded_sp, left_sp);
             SrGuestInterpResult delay_result = execute_noncontrol(
                 s, pc + 4u, delay_opcode, &delay_store_address, &delay_store_size, fault);
-            note_sp_load(delay_loads_sp, delay_sp, s->r[29], frame_sp, &loaded_sp, &release_sp);
+            note_sp_load(delay_opcode, delay_loads_sp, delay_sp, s->r[29], frame_sp,
+                         &loaded_sp, &release_sp, &left_sp);
             note_loaded_words(&loaded_words, s, delay_opcode, delay_source_loaded);
             s->in_delay_slot = 0u;
             s->next_pc = saved_next_pc;
@@ -2207,6 +2296,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                 loaded_words.mask &= ~SR_LOADED_CALL_CLOBBERED;
                 pc = resume_pc;
                 reached_by_computed = 0;
+                reached_by_return = 0;
                 s->pc = pc;
                 continue;
             }
@@ -2238,6 +2328,8 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                 set_fault(fault, pc, opcode, transfer.target, 1);
                 return SR_GUEST_INTERP_RETURN_TARGET_MISMATCH;
             }
+            if (boundary && transfer.taken && transfer.link_register == 31 && !jal_pc_read &&
+                pc + 8u == boundary->resume_pc) inline_site_calls++;
             /* A taken backward transfer is a yield point, as a loop edge of generated code is
              * (#5640): every loop that stays in this run takes one, so none can hold the CPU
              * from the other threads, the interrupts and the window. It comes after the delay
@@ -2246,6 +2338,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
             const int backward = transfer.taken && transfer.target <= pc;
             pc = transfer.taken ? transfer.target : pc + 8u;
             reached_by_computed = transfer.taken && transfer.computed;
+            reached_by_return = (opcode >> 21) == 31u && (opcode & 0x3fu) == 0x08u;   /* jr $ra */
             s->pc = pc;
             if (backward) SR_YIELD_UNPROFILED(s, pc);
             continue;
@@ -2256,12 +2349,12 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
         sr_begin(s, pc, opcode);
         const uint32_t sp_before = s->r[29];
         const int step_loads_sp = loads_sp(opcode, &loaded_words);
-        uint32_t step_dest = 0u;
-        const uint32_t step_source = copy_source(opcode, &step_dest);
-        const int step_source_loaded = (loaded_words.mask >> step_source & 1u) != 0u;
+        const int step_source_loaded =
+            copies_loaded_word(opcode, &loaded_words, loaded_sp, left_sp);
         SrGuestInterpResult result = execute_noncontrol(
             s, pc, opcode, &store_address, &store_size, fault);
-        note_sp_load(step_loads_sp, sp_before, s->r[29], frame_sp, &loaded_sp, &release_sp);
+        note_sp_load(opcode, step_loads_sp, sp_before, s->r[29], frame_sp,
+                     &loaded_sp, &release_sp, &left_sp);
         note_loaded_words(&loaded_words, s, opcode, step_source_loaded);
         if (result != SR_GUEST_INTERP_AOT_HANDOFF) {
             if (result == SR_GUEST_INTERP_EXCEPTION ||
@@ -2276,6 +2369,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
         sr_exec_interp_instructions++;
         pc += 4u;
         reached_by_computed = 0;
+        reached_by_return = 0;
         s->pc = pc;
     }
 }
@@ -2285,12 +2379,12 @@ SrGuestInterpResult sr_guest_interp_run(
     uint32_t entry,
     SrGuestInterpFault *fault) {
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_INTERP);
-    sr_exec_interp_entry(entry);
+    unsigned previous_run = sr_exec_interp_entry(entry);
     if (sr_perf_enabled) sr_perf_interp_begin(entry);
     SrGuestInterpResult result = sr_guest_interp_run_internal(s, entry, NULL, 0, fault);
     if (sr_perf_enabled) sr_perf_interp_end(s->pc, (int)result);
     sr_exec_interp_exit(result == SR_GUEST_INTERP_AOT_HANDOFF || result == SR_GUEST_INTERP_CALL_RETURN,
-                        result == SR_GUEST_INTERP_CALL_RETURN);
+                        result == SR_GUEST_INTERP_CALL_RETURN, previous_run);
     sr_exec_leave(exec_previous);
     return result;
 }
@@ -2300,12 +2394,12 @@ SrGuestInterpResult sr_guest_interp_run_tail_step(
     uint32_t entry,
     SrGuestInterpFault *fault) {
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_INTERP);
-    sr_exec_interp_entry(entry);
+    unsigned previous_run = sr_exec_interp_entry(entry);
     if (sr_perf_enabled) sr_perf_interp_begin(entry);
     SrGuestInterpResult result = sr_guest_interp_run_internal(s, entry, NULL, 1, fault);
     if (sr_perf_enabled) sr_perf_interp_end(s->pc, (int)result);
     sr_exec_interp_exit(result == SR_GUEST_INTERP_AOT_HANDOFF || result == SR_GUEST_INTERP_CALL_RETURN,
-                        result == SR_GUEST_INTERP_CALL_RETURN);
+                        result == SR_GUEST_INTERP_CALL_RETURN, previous_run);
     sr_exec_leave(exec_previous);
     return result;
 }
@@ -2316,12 +2410,12 @@ SrGuestInterpResult sr_guest_interp_run_with_boundary(
     const SrGuestInterpCallBoundary *boundary,
     SrGuestInterpFault *fault) {
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_INTERP);
-    sr_exec_interp_entry(entry);
+    unsigned previous_run = sr_exec_interp_entry(entry);
     if (sr_perf_enabled) sr_perf_interp_begin(entry);
     SrGuestInterpResult result = sr_guest_interp_run_internal(s, entry, boundary, 0, fault);
     if (sr_perf_enabled) sr_perf_interp_end(s->pc, (int)result);
     sr_exec_interp_exit(result == SR_GUEST_INTERP_AOT_HANDOFF || result == SR_GUEST_INTERP_CALL_RETURN,
-                        result == SR_GUEST_INTERP_CALL_RETURN);
+                        result == SR_GUEST_INTERP_CALL_RETURN, previous_run);
     sr_exec_leave(exec_previous);
     return result;
 }

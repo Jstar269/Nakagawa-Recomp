@@ -149,6 +149,7 @@ def makefile_link_recipes(makefile, source):
 # tools/*.py files that quote a runtime source and pass "-o" for some other compile, but
 # never link guest_interp.c: they audit link surfaces or compile one unrelated TU.
 PYTHON_LINK_AUDIT_ONLY = frozenset({
+    "test_build_system_parity.py",  # reads compile commands; compiles a small rounding program alone
     "test_dispatch_c.py",           # compiles tests/native/dispatch_selftest.c alone
     "test_domain_mode.py",          # audits Makefile recipes; compiles a generated import stub alone
     "test_title_runtime_config.py", # audits Makefile recipes; compiles title_config.c alone
@@ -717,6 +718,7 @@ _INTEGRATION_STUBS = r'''#include "recomp.h"
 
 uint64_t SDL_GetTicksNS(void) { return 0u; }
 void SDL_DelayPrecise(uint64_t ns) { (void)ns; }
+void SDL_DelayNS(uint64_t ns) { (void)ns; }
 const char *SDL_GetCurrentVideoDriver(void) { return NULL; }
 /* Only the preemption timer's host thread mode locks; these fixtures never start the timer. */
 void SDL_LockMutex(void *mutex) { (void)mutex; abort(); }

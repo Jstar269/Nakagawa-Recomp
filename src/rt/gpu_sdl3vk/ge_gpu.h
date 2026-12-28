@@ -205,14 +205,15 @@ typedef struct GeGpuCpuProfileStats {
 enum {
     GEGPU_FALLBACK_STENCIL, GEGPU_FALLBACK_COLOR_TEST, GEGPU_FALLBACK_LOGIC_OP,
     GEGPU_FALLBACK_WRITE_MASK, GEGPU_FALLBACK_RAM_FB, GEGPU_FALLBACK_WIDE_STRIDE,
-    GEGPU_FALLBACK_MIPS, GEGPU_FALLBACK_LINE, GEGPU_FALLBACK_POINT, GEGPU_FALLBACK_REASONS
+    GEGPU_FALLBACK_MIPS, GEGPU_FALLBACK_LINE, GEGPU_FALLBACK_POINT,
+    GEGPU_FALLBACK_TEXTURE, GEGPU_FALLBACK_REASONS
 };
 
 /* Each reason's token in the render_fallback boot event and the player (#2151); NULL out of range. */
 static inline const char *gegpu_fallback_token(int reason) {
     static const char *const tokens[GEGPU_FALLBACK_REASONS] = {
         "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips",
-        "line", "point",
+        "line", "point", "texture",
     };
     return reason >= 0 && reason < GEGPU_FALLBACK_REASONS ? tokens[reason] : NULL;
 }
@@ -229,7 +230,8 @@ _Static_assert(GEGPU_FALLBACK_REASONS == (int)NK_RENDER_EFFECT_COUNT &&
                GEGPU_FALLBACK_WIDE_STRIDE == (int)NK_RENDER_EFFECT_WIDE_STRIDE &&
                GEGPU_FALLBACK_MIPS == (int)NK_RENDER_EFFECT_MIPS &&
                GEGPU_FALLBACK_LINE == (int)NK_RENDER_EFFECT_LINE &&
-               GEGPU_FALLBACK_POINT == (int)NK_RENDER_EFFECT_POINT,
+               GEGPU_FALLBACK_POINT == (int)NK_RENDER_EFFECT_POINT &&
+               GEGPU_FALLBACK_TEXTURE == (int)NK_RENDER_EFFECT_TEXTURE,
                "the render_fallback event names the GE's fallback reasons in their order");
 
 /* Why a color-test primitive went to ge.c: GEGPU_FALLBACK_COLOR_TEST split by cause (#3283). The
@@ -369,8 +371,9 @@ void gegpu_wide_counts(unsigned long *drawn, unsigned long *dropped);
 /* The render scale, changed while the game runs (#3391; the pause menu's Settings > Render scale).
  * gegpu_render_scale_row is the menu's row: 0 none (an authentic run, or the renderer is not
  * running), else the scale in force, 1 to GEGPU_RENDER_SCALE_MAX. gegpu_set_render_scale makes
- * every object of that size again and keeps the picture; call it on the guest's thread while the
- * guest is stopped. Returns 1 (also when `scale` is already in force), or 0 with `err` filled (a
+ * every object of that size again and keeps the picture; call it on the guest's thread while no guest
+ * code runs: in a pause, or from the scheduler's window pump, where the menu over a running game
+ * (#5853) carries out its choices. Returns 1 (also when `scale` is already in force), or 0 with `err` filled (a
  * phrase, also logged): the old scale is then in force and nothing of it changed. Guest memory never
  * changes. The menu has a sentence of its own for the two named phrases (gui.c). */
 #define GEGPU_RESCALE_NOT_RUNNING "the Vulkan renderer is not running"

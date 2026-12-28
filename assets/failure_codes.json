@@ -398,6 +398,20 @@
         "player"
       ]
     },
+    "PSAR_FONT_CACHE_DAMAGED": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt",
+        "player"
+      ]
+    },
+    "PSAR_FONT_CACHE_UNREADABLE": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt",
+        "player"
+      ]
+    },
     "PSAR_FONT_DECODE": {
       "stage": "decrypt",
       "in": [
@@ -850,6 +864,7 @@
     "PACKAGE_DISK_FULL": {
       "stage": "package",
       "in": [
+        "route",
         "player"
       ]
     },
@@ -944,6 +959,12 @@
       ]
     },
     "PACKAGE_OVERLAY_REFUSED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
+    "PACKAGE_PORT_SOURCES_UNSUPPORTED": {
       "stage": "package",
       "in": [
         "route"
@@ -1064,6 +1085,12 @@
       ]
     },
     "BRING_IN_SOURCE_UNREADABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_STOPPED": {
       "stage": "run",
       "in": [
         "player"
@@ -1327,6 +1354,12 @@
         "report"
       ]
     },
+    "OLDER_SAVE_FOUND": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "PROCESS_SPAWN_FAILED": {
       "stage": "run",
       "in": [
@@ -1472,6 +1505,12 @@
         "player"
       ]
     },
+    "SAVES_LAYOUT_RECORD_MISSING": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "SAVES_MOVE_CANCELLED": {
       "stage": "run",
       "in": [
@@ -1497,6 +1536,12 @@
       ]
     },
     "SAVES_STICK_NOT_READY": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_STICK_NOT_WRITABLE": {
       "stage": "run",
       "in": [
         "player"
@@ -1939,6 +1984,12 @@
         "player"
       ]
     },
+    "SAVES_SET_ASIDE_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "TEXTURE_PACK_PICKER_FAILED": {
       "stage": "host",
       "in": [
@@ -1993,7 +2044,67 @@
         "player"
       ]
     },
+    "N3DS_DEVKITPRO_MISSING": {
+      "stage": "host",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_DEVKITPRO_INCOMPLETE": {
+      "stage": "host",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_SDL3_MISSING": {
+      "stage": "host",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_DISC_UNREADABLE": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_EXPORT_FILE_IN_THE_WAY": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_EXPORT_STOCK_ONLY": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_PSP_64M_RAM_REQUIRED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_CODE_WINDOW_EXCEEDED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_MEMORY_BUDGET_EXCEEDED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "ANDROID_EXPORT_STOCK_ONLY": {
+      "stage": "package",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_MODULE_NAME_TOO_LONG": {
       "stage": "package",
       "in": [
         "player"
@@ -2513,7 +2624,19 @@
   },
   "stop_boundaries": {
     "names": {
+      "aot-return-scope-corrupt": {
+        "issue": 1034
+      },
+      "aot-return-scope-pop": {
+        "issue": 1034
+      },
       "aot-return-target-mismatch": {
+        "issue": 1034
+      },
+      "aot-return-tracking-corrupt": {
+        "issue": 1034
+      },
+      "aot-return-tracking-unavailable": {
         "issue": 1034
       },
       "display-unsupported": {
@@ -2557,6 +2680,9 @@
       },
       "null-data-pointer": {
         "issue": 363
+      },
+      "resume-fault": {
+        "issue": 2172
       },
       "target-not-executable": {
         "issue": 118

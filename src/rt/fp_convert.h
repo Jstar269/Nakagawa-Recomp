@@ -209,6 +209,10 @@ static inline int32_t sr_u32_as_s32(uint32_t bits) {
  * unrecorded, since writing it traps there, and stays writable. The generated
  * C spells the same word as a literal (tools/codegen.py, ctc1). */
 #define SR_FCR31_CTC1_UNWRITABLE 0xfe7c0000u
+/* FCR31 as a new thread reads it: round to nearest, FS clear, the enable bits of invalid
+ * operation, division by zero and overflow set (PSP-FPU-001 fpu-boot-fcr31, read with cfc1 first
+ * thing in main on a PSP-3000; pspautotests fcr and fpu_branch record the same word, issue #5706). */
+#define SR_FCR31_THREAD_ENTRY 0x00000e00u
 /* The FCR0 (FIR, implementation and revision) word a guest cfc1 of register 0
  * reads; every other FCR but 31 reads 0. The reference and runtime interpreters
  * share this name; the generated C spells the same word as a literal

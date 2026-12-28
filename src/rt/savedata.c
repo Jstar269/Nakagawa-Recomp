@@ -204,6 +204,9 @@ int sr_hle_memstick_free_bytes(uint64_t *free_bytes);
  * 1 it fits, 0 it does not, -1 the Memory Stick folder could not be read. */
 int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
                             uint64_t *free_clusters);
+/* src/rt/hle_io.c: what the stick's files occupy is changing, so the next question about the free
+ * space counts again. */
+void io_memstick_changed(void);
 
 /* PPSSPP's savedata model keeps file-list requests within 99 entries.  The
  * PSP GETSIZE structure has no separate array-capacity field, so this existing
@@ -520,11 +523,17 @@ static void *sd_alloc(size_t bytes) {
 
 /* host_read_whole's results. */
 enum {
-    HOST_READ_FAILED = 0,       /* cannot be opened, or a read came back short */
+    HOST_READ_FAILED = 0,       /* no usable file: a read came back short, or its size is unusable */
     HOST_READ_OK = 1,           /* *size the file's size, the bytes read */
     HOST_READ_TOO_LARGE = 2,    /* nothing read, *size the real size */
-    HOST_READ_NO_MEMORY = 3     /* the host could not allocate *size bytes: nothing read */
+    HOST_READ_NO_MEMORY = 3,    /* the host could not allocate *size bytes: nothing read */
+    HOST_READ_NOT_FOUND = 4,    /* there is no such file */
+    HOST_READ_NO_ACCESS = 5     /* something has that name, but the host cannot open or read it */
 };
+
+#ifdef _WIN32
+static int save_dir_state(const char *dir);     /* below, with the modes */
+#endif
 
 /* A whole regular file read through ONE contained open, so the size checked against the guest's
  * buffer is the size of the bytes read. With `alloc_out` NULL the bytes go to `data`; otherwise
@@ -540,15 +549,17 @@ static int host_read_whole(const char *dir, const char *name, uint8_t *data, uin
     wchar_t canonical_root[MAX_PATH * 2];
     if (!path_join(path, sizeof(path), dir, name) ||
         !ms_canonical_root(canonical_root, sizeof(canonical_root) / sizeof(wchar_t)))
-        return 0;
+        return HOST_READ_NO_ACCESS;
     HANDLE h;
+    /* The open keeps no reason, so a refused one is looked up by name, only to say whether
+     * anything is there: a name that cannot be looked up counts as there. */
     if (!sr_vfs_open_contained_utf8(path, GENERIC_READ, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
                                     canonical_root, &h))
-        return 0;
+        return save_dir_state(path) == 0 ? HOST_READ_NOT_FOUND : HOST_READ_NO_ACCESS;
     LARGE_INTEGER sz;
-    int ok = GetFileSizeEx(h, &sz) && sz.QuadPart >= 0 && sz.QuadPart <= UINT32_MAX;
-    int result = HOST_READ_FAILED;
-    if (ok) {
+    int ok = GetFileSizeEx(h, &sz);
+    int result = ok ? HOST_READ_FAILED : HOST_READ_NO_ACCESS;
+    if (ok && sz.QuadPart >= 0 && sz.QuadPart <= UINT32_MAX) {
         *size = (uint32_t)sz.QuadPart;
         if (*size > cap) {
             result = HOST_READ_TOO_LARGE;
@@ -556,12 +567,13 @@ static int host_read_whole(const char *dir, const char *name, uint8_t *data, uin
             result = HOST_READ_NO_MEMORY;
         } else {
             uint32_t got = 0;
-            while (ok && got < *size) {
-                DWORD n = 0;
-                ok = ReadFile(h, data + got, *size - got, &n, NULL) && n > 0;
+            DWORD n = 1;
+            while (ok && n && got < *size) {
+                n = 0;
+                ok = ReadFile(h, data + got, *size - got, &n, NULL);
                 got += ok ? n : 0;
             }
-            result = ok && got == *size ? HOST_READ_OK : HOST_READ_FAILED;
+            result = !ok ? HOST_READ_NO_ACCESS : got == *size ? HOST_READ_OK : HOST_READ_FAILED;
         }
     }
     CloseHandle(h);
@@ -569,20 +581,22 @@ static int host_read_whole(const char *dir, const char *name, uint8_t *data, uin
     char rel[SR_CD_REL_MAX];
     if (!savedata_root_relative(dir, rel, sizeof(rel))) return HOST_READ_FAILED;
     sr_cd_root root;
-    if (sr_cd_root_open(ms_root(), &root) != SR_CD_OK) return HOST_READ_FAILED;
+    if (sr_cd_root_open(ms_root(), &root) != SR_CD_OK) return HOST_READ_NO_ACCESS;
     FILE *f = NULL;
     sr_cd_status st = sr_cd_open_file(&root, rel, name, SR_CD_FILE_READ, &f);
     sr_cd_root_close(&root);
-    if (st != SR_CD_OK || !f) return HOST_READ_FAILED;
+    if (st == SR_CD_NOT_FOUND) return HOST_READ_NOT_FOUND;
+    if (st != SR_CD_OK || !f) return HOST_READ_NO_ACCESS;
     struct stat info;
     int result = HOST_READ_FAILED;
-    if (fstat(fileno(f), &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= 0 &&
-        (uint64_t)info.st_size <= UINT32_MAX) {
+    if (fstat(fileno(f), &info) != 0) {
+        result = HOST_READ_NO_ACCESS;
+    } else if (S_ISREG(info.st_mode) && info.st_size >= 0 && (uint64_t)info.st_size <= UINT32_MAX) {
         *size = (uint32_t)info.st_size;
         if (*size > cap) result = HOST_READ_TOO_LARGE;
         else if (alloc_out && !(data = (uint8_t *)sd_alloc(*size))) result = HOST_READ_NO_MEMORY;
-        else result = (!*size || fread(data, 1, *size, f) == *size) && !ferror(f)
-                          ? HOST_READ_OK : HOST_READ_FAILED;
+        else if (!*size || fread(data, 1, *size, f) == *size) result = HOST_READ_OK;
+        else result = ferror(f) ? HOST_READ_NO_ACCESS : HOST_READ_FAILED;
     }
     if (fclose(f) != 0 && result == HOST_READ_OK) result = HOST_READ_FAILED;
 #else
@@ -596,7 +610,7 @@ static int host_read_whole(const char *dir, const char *name, uint8_t *data, uin
     return result;
 }
 
-/* host_read_whole into a buffer the caller owns: 1, 2 or 0 as there. */
+/* host_read_whole into a buffer the caller owns, with its results (never HOST_READ_NO_MEMORY). */
 static int host_read_exact(const char *dir, const char *name, uint8_t *data, uint32_t cap,
                            uint32_t *size) {
     return host_read_whole(dir, name, data, cap, NULL, size);
@@ -712,6 +726,33 @@ static int sd_host_stat(const char *path, int *is_dir, int64_t *mtime) {
     return 1;
 }
 #else
+#ifdef SR_CD_BACKEND_POSIX_AT
+/* Directly after a lookup of `path` by name failed: 1 when that was ENOENT and an object below the
+ * root answers to the path in other letter case, whose path is then in `out`. The contained
+ * operations below find a save that way (sr_cd__at_find), so the lookups by name must too. */
+static int sd_host_respell(const char *path, char *out, size_t cap) {
+    if (errno != ENOENT) return 0;
+    char rel[SR_CD_REL_MAX], spelled[SR_CD_REL_MAX];
+    sr_cd_root root;
+    int ok = 0;
+    if (savedata_root_relative(path, rel, sizeof(rel)) &&
+        sr_cd_root_open(ms_root(), &root) == SR_CD_OK) {
+        ok = sr_cd_spell(&root, rel, spelled) == SR_CD_OK &&
+             (size_t)snprintf(out, cap, "%s/%s", ms_root(), spelled) < cap;
+        sr_cd_root_close(&root);
+    }
+    if (!ok) errno = ENOENT;
+    return ok;
+}
+#else
+static int sd_host_respell(const char *path, char *out, size_t cap) {
+    (void)path;
+    (void)out;
+    (void)cap;
+    return 0;
+}
+#endif
+
 typedef struct SdHostDir {
     DIR *d;
     int error;                      /* errno of a read that failed, 0 */
@@ -732,7 +773,9 @@ static int sd_host_dir_open(SdHostDir *h, const char *path) {
     sr_cd_root_close(&root);
     return st == SR_CD_OK;
 #else
+    char spelled[PATH_MAX];
     h->d = opendir(path);
+    if (!h->d && sd_host_respell(path, spelled, sizeof(spelled))) h->d = opendir(spelled);
     return h->d != NULL;
 #endif
 }
@@ -761,7 +804,10 @@ static int sd_host_stat(const char *path, int *is_dir, int64_t *mtime) {
     sr_cd_root_close(&root);
     if (status != SR_CD_OK) return 0;
 #else
-    if (stat(path, &st) != 0) return 0;
+    char spelled[PATH_MAX];
+    if (stat(path, &st) != 0 &&
+        !(sd_host_respell(path, spelled, sizeof(spelled)) && stat(spelled, &st) == 0))
+        return 0;
 #endif
     if (is_dir) *is_dir = S_ISDIR(st.st_mode);
     if (mtime) *mtime = (int64_t)st.st_mtime;
@@ -846,8 +892,8 @@ static int is_system_file(const char *n);  /* below, with FILES */
  *   J    .nakagawa-journal        the transaction record before the commit
  *   C    .nakagawa-commit         the same record after it: the commit point
  *   K    .nakagawa-kept-<n>-<m>   a file kept out of the way (below); never restored or deleted
- *   R    .nakagawa-kept-replaced-<m>  the version of member m the last automatic list overwrite
- *                                 replaced; the next such overwrite replaces it (below)
+ *   R    .nakagawa-kept-replaced-<m>, then .nakagawa-kept-replaced.<n>-<m> from n = 2 on: the
+ *                                 versions of member m that saves nobody saw replaced (below)
  * The record lists each slot's member name (as it is spelled on disk), whether a previous
  * version existed (only "no such file" counts as absent; any other error fails the SAVE
  * first), and the size and FNV-1a 64 of the previous and the new content, with a hash over
@@ -875,11 +921,14 @@ static int is_system_file(const char *n);  /* below, with FILES */
  *     file removed from outside), so the directory fails closed and every file is kept.
  *   - A file that may not be deleted but must leave its live name (a duplicate the host refuses
  *     to delete, a stage with foreign content) is renamed to a K name and logged with its path.
- *   - The previous version an automatic list overwrite replaced, proven by its content, is
- *     renamed to its member's R name, over the copy an earlier overwrite kept there: each
- *     automatic overwrite supersedes the last, so the slot keeps the save it held just before.
- *     Kept as K names, every overwrite added a whole copy of the save until the K names ran out
- *     and every later SAVE to that slot failed.
+ *   - The previous version a save replaced unseen (an automatic list overwrite, or a person's
+ *     choice of a row that did not show it), proven by its content, is renamed to an R name of
+ *     its own: one number for all members of one save, one above the highest there. THE FIRST
+ *     AND THE NEWEST THREE STAY (#6008): the lowest number, the oldest save nobody was shown,
+ *     is never replaced or deleted, and neither are the last SAVEDATA_REPLACED_NEWEST numbers. A
+ *     copy between them is deleted once a newer save is kept, and the person is told
+ *     (sd_trim_replaced). Without a limit every overwrite added a whole copy of the save until
+ *     the names ran out and every later SAVE to that slot failed.
  *   - Every slot is classified before any is changed; every step is a no-op when its target
  *     state already holds, so recovery can be repeated.
  *
@@ -896,12 +945,15 @@ static int is_system_file(const char *n);  /* below, with FILES */
 #define SAVEDATA_STAGE_PREFIX SAVEDATA_RESERVED_PREFIX "stage-"
 #define SAVEDATA_PREV_PREFIX  SAVEDATA_RESERVED_PREFIX "prev-"
 #define SAVEDATA_KEPT_PREFIX  SAVEDATA_RESERVED_PREFIX "kept-"
-#define SAVEDATA_REPLACED_PREFIX SAVEDATA_KEPT_PREFIX "replaced-"
+#define SAVEDATA_REPLACED_PREFIX SAVEDATA_KEPT_PREFIX "replaced" /* then "-<m>" or ".<n>-<m>" */
 #define SAVEDATA_JOURNAL_NAME SAVEDATA_RESERVED_PREFIX "journal"
 #define SAVEDATA_COMMIT_NAME  SAVEDATA_RESERVED_PREFIX "commit"
 #define SAVEDATA_LOCK_NAME    SAVEDATA_RESERVED_PREFIX "savedata-lock"
 #define SAVEDATA_STAGE_MAX 6u      /* data file, PARAM.SFO, ICON0, ICON1, PIC1, SND0 */
 #define SAVEDATA_KEPT_MAX 1000u
+#define SAVEDATA_REPLACED_NEWEST 3u          /* the newest R numbers that stay, beside the lowest */
+#define SAVEDATA_REPLACED_NUMBER_MAX 999999u /* past it a copy goes to a K name */
+#define SAVEDATA_REPLACED_WHY "the version a save replaced that nobody was shown" /* in the log */
 
 /* Test builds only: a fault seam over every host operation that changes a save directory
  * (#1387). Each such operation counts one step; ONCE fails step k without doing it, FROM fails
@@ -1182,6 +1234,7 @@ static int sd_write_new(SavedataDir *d, const char *name, const uint8_t *data, u
  * step. */
 static int sd_rename(SavedataDir *d, const char *from, const char *to, int replace) {
     sr_savestate_user_write("savedata-rename");
+    io_memstick_changed();
     const int fault = sd_fault();
     if (fault == 1) return 0;
     if (!path_sanitize(from) || !path_sanitize(to)) return 0;
@@ -1253,6 +1306,7 @@ static int sd_rename(SavedataDir *d, const char *from, const char *to, int repla
  * member a game made read-only must not leave its previous version stuck. One fault step. */
 static int sd_delete(SavedataDir *d, const char *name) {
     sr_savestate_user_write("savedata-delete");
+    io_memstick_changed();
     const int fault = sd_fault();
     if (fault == 1) return 0;
     if (!path_sanitize(name)) return 0;
@@ -1345,18 +1399,82 @@ static int sd_keep(SavedataDir *d, const char *name, const char *member, const c
     return 0;
 }
 
-/* Keep `name`, the proven previous version of `member` an automatic list overwrite replaced, as
- * the member's R name (see "the SAVE transaction"), replacing the copy an earlier overwrite kept
- * there. Anything at the R name that cannot be replaced (a folder) leaves `name` to a K name. */
-static int sd_keep_replaced(SavedataDir *d, const char *name, const char *member) {
+/* The R name of `member` with this number (see "the SAVE transaction"). */
+static int replaced_name(char *out, size_t cap, unsigned number, const char *member) {
+    int n = number == 1u ? snprintf(out, cap, SAVEDATA_REPLACED_PREFIX "-%s", member)
+                         : snprintf(out, cap, SAVEDATA_REPLACED_PREFIX ".%u-%s", number, member);
+    return number != 0u && n > 0 && (size_t)n < cap && path_sanitize(out);
+}
+
+/* The number of a directory entry's R name, 0 when it is none. */
+static unsigned replaced_number(const char *entry) {
+    const size_t prefix = sizeof(SAVEDATA_REPLACED_PREFIX) - 1u;
+    unsigned number = 0;
+    if (strncmp(entry, SAVEDATA_REPLACED_PREFIX, prefix) != 0) return 0;
+    entry += prefix;
+    if (*entry == '-') return entry[1] ? 1u : 0u;
+    if (*entry++ != '.' || *entry == '0') return 0;
+    for (; *entry >= '0' && *entry <= '9'; entry++) {
+        number = number * 10u + (unsigned)(*entry - '0');
+        if (number > SAVEDATA_REPLACED_NUMBER_MAX) return 0;
+    }
+    return *entry == '-' && entry[1] && number > 1u ? number : 0u;
+}
+
+/* The lowest and the highest R number in the directory, both 0 when it has none. 0 when the
+ * directory cannot be read in full. */
+static int sd_replaced_range(SavedataDir *d, unsigned *lowest, unsigned *highest) {
+    SdHostDir dd;
+    const char *entry;
+    *lowest = *highest = 0;
+    if (!sd_host_dir_open(&dd, d->dir)) return 0;
+    while ((entry = sd_host_dir_next(&dd)) != NULL) {
+        const unsigned number = replaced_number(entry);
+        if (!number) continue;
+        if (!*lowest || number < *lowest) *lowest = number;
+        if (number > *highest) *highest = number;
+    }
+    const int ok = dd.error == 0;
+    sd_host_dir_close(&dd);
+    return ok;
+}
+
+/* Keep `name`, the proven previous version of `member` that a save replaced unseen, under its R
+ * name with this number. It never replaces a file: with no number, or when the name cannot be
+ * taken, `name` goes to a K name. */
+static int sd_keep_replaced(SavedataDir *d, const char *name, const char *member, unsigned number) {
     char kept[64];
-    int n = snprintf(kept, sizeof(kept), SAVEDATA_REPLACED_PREFIX "%s", member);
-    if (n > 0 && (size_t)n < sizeof(kept) && path_sanitize(kept) && sd_rename(d, name, kept, 1)) {
-        fprintf(stderr, "savedata: kept %s/%s as %s (the version an automatic list overwrite "
-                "replaced)\n", d->dir, name, kept);
+    if (replaced_name(kept, sizeof(kept), number, member) && sd_rename(d, name, kept, 0)) {
+        fprintf(stderr, "savedata: kept %s/%s as %s (" SAVEDATA_REPLACED_WHY ")\n", d->dir, name, kept);
         return 1;
     }
-    return sd_keep(d, name, member, "the version an automatic list overwrite replaced");
+    return sd_keep(d, name, member, SAVEDATA_REPLACED_WHY);
+}
+
+static void sd_toast_trimmed(const char *dir);   /* below, with the other messages */
+
+/* Delete the R copies between the lowest number and the newest SAVEDATA_REPLACED_NEWEST, and tell
+ * the person. A copy the host does not delete stays for the next such save. */
+static void sd_trim_replaced(SavedataDir *d) {
+    char names[32][64];
+    unsigned lowest, highest, n = 0, deleted = 0;
+    SdHostDir dd;
+    const char *entry;
+    if (!sd_replaced_range(d, &lowest, &highest) || !sd_host_dir_open(&dd, d->dir)) return;
+    while (n < sizeof(names) / sizeof(names[0]) && (entry = sd_host_dir_next(&dd)) != NULL) {
+        const unsigned number = replaced_number(entry);
+        const size_t len = strlen(entry);
+        if (number > lowest && number + SAVEDATA_REPLACED_NEWEST <= highest && len < sizeof(names[0]))
+            memcpy(names[n++], entry, len + 1u);
+    }
+    sd_host_dir_close(&dd);
+    for (unsigned i = 0; i < n; i++) {
+        const int gone = sd_delete(d, names[i]);
+        fprintf(stderr, "savedata: %s %s/%s: the first kept copy and the newest %u stay\n",
+                gone ? "deleted" : "could not delete", d->dir, names[i], SAVEDATA_REPLACED_NEWEST);
+        if (gone) deleted++;
+    }
+    if (deleted) sd_toast_trimmed(d->dir);
 }
 
 /* Delete a proven duplicate; if the host refuses, keep it under a K name instead. */
@@ -1367,7 +1485,7 @@ static int sd_drop(SavedataDir *d, const char *name, const char *member) {
 /* ---- the transaction record ----------------------------------------------------------------- */
 #define SD_RECORD_MAGIC   0x4a534b4eu   /* "NKSJ" */
 #define SD_RECORD_VERSION 1u
-#define SD_RECORD_FLAG_KEEP_PREVIOUS 1u /* keep the replaced version (an automatic list overwrite) */
+#define SD_RECORD_FLAG_KEEP_PREVIOUS 1u /* keep the replaced version, which nobody was shown */
 #define SD_RECORD_HEAD    16u           /* magic, version, flags, slot count */
 #define SD_RECORD_SLOT    56u           /* name[16], prev, pad[7], old size/hash, new size/hash */
 #define SD_RECORD_MAX     (SD_RECORD_HEAD + SD_RECORD_SLOT * SAVEDATA_STAGE_MAX + 8u)
@@ -1561,8 +1679,27 @@ static int sd_roll_back(SavedataDir *d, const SdRecord *r, int *leftover) {
     return 1;
 }
 
+/* The R number for the previous versions this record's save replaced, 0 for none. A recovery that
+ * goes on after some of them were kept takes their number, so that one save's members stay together.
+ * That is the highest there, and only when a previous version gone from its place is found under it:
+ * it may have gone to a K name, and the number may be another save's. */
+static unsigned sd_replaced_next(SavedataDir *d, const SdRecord *r, const SdContent p[]) {
+    unsigned lowest, highest;
+    int resumed = 0;
+    if (!sd_replaced_range(d, &lowest, &highest)) return 0;
+    for (unsigned i = 0; highest && !resumed && i < r->n; i++) {
+        const SdSlot *sl = &r->s[i];
+        char kept[64];
+        SdContent c;
+        if (!sl->prev || p[i].present) continue;
+        if (!replaced_name(kept, sizeof(kept), highest, sl->name) || !sd_content(d, kept, &c)) return 0;
+        resumed = sd_is(&c, sl->old_size, sl->old_hash);
+    }
+    return resumed ? highest : highest < SAVEDATA_REPLACED_NUMBER_MAX ? highest + 1u : 0u;
+}
+
 /* Finish a committed SAVE (C valid), never undoing it: complete each lost rename, then delete
- * P only where the member holds the new bytes (keep it under a K name when the record asks to
+ * P only where the member holds the new bytes (keep it under an R name when the record asks to
  * keep the previous version). Every slot is checked first: when any slot can reach its new bytes
  * neither in its member nor in its stage (a file system that lost a rename, or a member changed
  * from outside), nothing is touched and the record, every copy and every stage stay where they
@@ -1580,6 +1717,7 @@ static int sd_roll_forward(SavedataDir *d, const SdRecord *r, int *leftover) {
                 d->dir);
         return 0;
     }
+    const unsigned number = keep_previous ? sd_replaced_next(d, r, p) : 0u;
     for (unsigned i = 0; i < r->n; i++) {
         const SdSlot *sl = &r->s[i];
         char pn[40], sn[40];
@@ -1603,8 +1741,8 @@ static int sd_roll_forward(SavedataDir *d, const SdRecord *r, int *leftover) {
         if (p[i].present) {
             const int superseded = done && sd_is(&p[i], sl->old_size, sl->old_hash);
             int ok = superseded && !keep_previous ? sd_drop(d, pn, sl->name)
-                   : superseded ? sd_keep_replaced(d, pn, sl->name)
-                   : sd_keep(d, pn, sl->name, keep_previous ? "the version an automatic list overwrite replaced"
+                   : superseded ? sd_keep_replaced(d, pn, sl->name, number)
+                   : sd_keep(d, pn, sl->name, keep_previous ? SAVEDATA_REPLACED_WHY
                                                             : "a previous copy it cannot prove superseded");
             if (!ok) *leftover = 1;
         }
@@ -1613,6 +1751,7 @@ static int sd_roll_forward(SavedataDir *d, const SdRecord *r, int *leftover) {
                                                        : sd_keep(d, sn, sl->name, "a staged file it did not write")))
             *leftover = 1;
     }
+    if (keep_previous && !*leftover) sd_trim_replaced(d);
     return 1;
 }
 
@@ -1769,6 +1908,16 @@ static void sd_toast_encrypted(const char *dir) {
     snprintf(text, sizeof text, "%s is a PSP save Nakagawa can't read yet. It was left unchanged.",
              leaf);
     gui_toast(SD_TOAST_HEAD, text);
+}
+
+/* Said each time, not once a run: a copy is never deleted without a word (sd_trim_replaced). */
+static void sd_toast_trimmed(const char *dir) {
+    const char *leaf = sd_leaf(dir);
+    char text[NK_SAVEDATA_EVENT_NAME_MAX + 96u];
+    if (strlen(leaf) >= NK_SAVEDATA_EVENT_NAME_MAX) return;   /* no save a game can ask for */
+    snprintf(text, sizeof text, "%s had too many kept copies. The first and the newest three are "
+             "still there.", leaf);
+    gui_toast("Kept save copy deleted", text);
 }
 
 static void sd_note_verdict(const SavedataDir *d, int refused, int unfinished) {
@@ -2043,16 +2192,18 @@ static uint8_t *sfo_build(const char *title, const char *saveTitle, const char *
  *    the file, so either would make a listing depend on the host and on earlier reads;
  *  - the time is shown in the console's time zone and daylight-saving setting, the ones the
  *    RTC's local time uses, never the host process's zone; whole seconds.
- * And a SAVE stamps what it writes with the guest's own clock (sr_savedata_guest_rtc_tick), so
- * the time a game reads back agrees with sceRtc even when guest time runs apart from host time.
+ * And a SAVE stamps what it writes with the PC's date (sr_savedata_stamp_tick), so FOCUS_LATEST
+ * and the dates in the list stay right across runs. The game's own calendar (sceRtc) runs ahead of
+ * it in fast forward and falls behind in a pause (#5638). On the deterministic clock the stamp is
+ * that calendar's, so two runs write the same dates.
  * UNMEASURED on a PSP: which times its LIST reports, and its FAT order. */
-uint64_t sr_savedata_guest_rtc_tick(void);          /* src/rt/hle.c: microseconds since 0001 */
+uint64_t sr_savedata_stamp_tick(void);              /* src/rt/hle.c: microseconds since 0001 */
 int32_t sr_savedata_console_offset_minutes(void);   /* src/rt/hle.c: zone + daylight saving */
 #define SAVEDATA_RTC_UNIX_EPOCH_TICK 62135596800000000ull   /* 1970-01-01 as an RTC tick */
 
-/* The guest wall clock in whole seconds since 1970-01-01 UTC (0 before it). */
-static int64_t savedata_guest_unix_seconds(void) {
-    uint64_t tick = sr_savedata_guest_rtc_tick();
+/* The date to stamp a save with, in whole seconds since 1970-01-01 UTC (0 before it). */
+static int64_t savedata_stamp_unix_seconds(void) {
+    uint64_t tick = sr_savedata_stamp_tick();
     return tick > SAVEDATA_RTC_UNIX_EPOCH_TICK
         ? (int64_t)((tick - SAVEDATA_RTC_UNIX_EPOCH_TICK) / 1000000u) : 0;
 }
@@ -2129,25 +2280,30 @@ static void wr_guest_bytes(uint32_t addr, const uint8_t *v, uint32_t len, uint32
     for (uint32_t i = len; i < cap; i++) MEM_W8(addr + i, 0);
 }
 
-/* A save's PARAM.SFO, read whole through one contained open (host_read_exact, the containment
- * verification guest data files get), so the size checked is the size of the bytes read: a
- * file larger than SFO_READ_MAX, or than 4 GiB, is refused on every host, never read as a
- * prefix. The buffer is the file's own size, so a PARAM.SFO of a few KiB never needs a
+/* A save's PARAM.SFO, spelled `name` on disk, read whole through one contained open
+ * (host_read_exact, the containment verification guest data files get), so the size checked is
+ * the size of the bytes read: a file larger than SFO_READ_MAX, or than 4 GiB, is refused on every
+ * host, never read as a prefix. The buffer is the file's own size, so a PARAM.SFO of a few KiB never needs a
  * SFO_READ_MAX block, which a small or fragmented host heap (a New 3DS) may not have (#4163).
  * Sets *out to the bytes (the caller frees them) with the index table already checked against
  * the file size, or to NULL when there is no usable SFO. The index table is a file envelope of
  * its own: it is rejected before any entry is read, so a forged count cannot make a parser walk
- * a truncated table. Returns 0 when the host could not allocate the buffer: that says nothing
- * about the save, and the caller reports it as the host's failure, never as a damaged save. */
+ * a truncated table. Returns 0 when the host could not allocate the buffer, or cannot open or read
+ * a file that is there (another program holds it, #5893): that says nothing about the save, and
+ * the caller reports it as the host's failure, never as a damaged save. */
 #define SFO_READ_MAX (1u << 20)
-static int sfo_read(const char *dir, uint8_t **out, uint32_t *size_out) {
+static int sfo_read_as(const char *dir, const char *name, uint8_t **out, uint32_t *size_out) {
     uint32_t n = 0;
     uint8_t *b = NULL;
     *out = NULL;
-    const int got = host_read_whole(dir, "PARAM.SFO", NULL, SFO_READ_MAX, &b, &n);
+    const int got = host_read_whole(dir, name, NULL, SFO_READ_MAX, &b, &n);
     if (got == HOST_READ_NO_MEMORY) {
-        fprintf(stderr, "savedata: the host could not allocate %u bytes to read %s/PARAM.SFO\n",
-                (unsigned)n, dir);
+        fprintf(stderr, "savedata: the host could not allocate %u bytes to read %s/%s\n",
+                (unsigned)n, dir, name);
+        return 0;
+    }
+    if (got == HOST_READ_NO_ACCESS) {
+        fprintf(stderr, "savedata: %s/%s is there, but the host cannot open or read it\n", dir, name);
         return 0;
     }
     uint32_t keyStart, dataStart, cnt;
@@ -2163,6 +2319,10 @@ static int sfo_read(const char *dir, uint8_t **out, uint32_t *size_out) {
     *size_out = n;
     *out = b;
     return 1;
+}
+
+static int sfo_read(const char *dir, uint8_t **out, uint32_t *size_out) {
+    return sfo_read_as(dir, "PARAM.SFO", out, size_out);
 }
 
 /* Index entry `i` of an SFO sfo_read returned: 1 with its key, format and value when the key and
@@ -2219,28 +2379,31 @@ static int sfo_find(const uint8_t *b, uint32_t n, const char *key, uint16_t *fmt
  * unencrypted save and 0x01, 0x21 or 0x41 for one the PSP encrypted (PPSSPP
  * SavedataParam::GetSaveCryptMode, revision c9e2afb6: "save created in PPSSPP and not encrypted
  * has '0' in SAVEDATA_PARAMS"). No SFO at all, or a well-formed one without that entry, reads
- * as unencrypted, as there. Returns 0 when the mode is not known: a PARAM.SFO is there but cannot
- * be read or parsed (a link, a directory, a truncated or damaged file), which proves nothing
- * about the data beside it; -1 when the host could not allocate the memory to read it, which
- * says nothing about the save at all (#4163). */
+ * as unencrypted, as there. Every file whose name is PARAM.SFO in any mix of capital and small
+ * letters counts, since a copy to a case-sensitive host can spell it "param.sfo" (#5893): of two
+ * that differ only in letters, one marked encrypted is enough. Returns 0 when the mode is not known:
+ * a PARAM.SFO is there but is damaged or truncated, which proves nothing about the data beside it;
+ * -1 when the host could not list the directory, open or read the file, or allocate the memory for
+ * it, which says nothing about the save at all (#4163). */
 static int savedata_crypt_mode(const char *dir, uint8_t *mode) {
-    SavedataDir d;
-    SdContent c;
-    uint32_t n = 0, len = 0;
-    uint16_t fmt = 0;
-    const uint8_t *val = NULL;
+    char **names = NULL;
+    size_t count = 0;
+    int known = 1;
     *mode = 0;
-    if (!sd_dir_open(&d, dir)) return 0;
-    const int known = sd_content(&d, "PARAM.SFO", &c);
-    sd_dir_close(&d);
-    if (!known) return 0;
-    if (!c.present) return 1;
-    uint8_t *b = NULL;
-    if (!sfo_read(dir, &b, &n)) return -1;
-    if (!b) return 0;
-    if (sfo_find(b, n, "SAVEDATA_PARAMS", &fmt, &val, &len) && len > 0) *mode = val[0];
-    free(b);
-    return 1;
+    if (!savedata_sorted_names(dir, &names, &count)) return -1;
+    for (size_t i = 0; i < count && !*mode; i++) {
+        uint32_t n = 0, len = 0;
+        uint16_t fmt = 0;
+        const uint8_t *val = NULL;
+        uint8_t *b = NULL;
+        if (sd_stricmp(names[i], "PARAM.SFO") != 0) continue;
+        if (!sfo_read_as(dir, names[i], &b, &n)) known = -1;
+        else if (!b && known > 0) known = 0;
+        if (b && sfo_find(b, n, "SAVEDATA_PARAMS", &fmt, &val, &len) && len > 0) *mode = val[0];
+        free(b);
+    }
+    free_names(names, count);
+    return *mode ? 1 : known;
 }
 
 /* Whether the existing save directory `dir` holds the member `name`: 1 it does, 0 it does not, -1
@@ -2268,16 +2431,17 @@ static int savedata_member_state(const char *dir, const char *name) {
 
 /* A save this runtime cannot decrypt is never handed back as data, and never replaced or
  * deleted either: it may be the only copy of a save the player brought from a PSP. A save whose
- * PARAM.SFO cannot be read is treated the same way, since it may be one. Logged on every
- * refusal. Returns SD_CRYPT_HOST_FAILURE when the host ran out of memory before the question could
- * be answered: the operation fails as the host's access error, not as a damaged save, because a
- * game told its save is damaged may offer to overwrite it (#4163). */
+ * PARAM.SFO is damaged is treated the same way, since it may be one. Logged on every
+ * refusal. Returns SD_CRYPT_HOST_FAILURE when the host ran out of memory, or could not open or read
+ * the file, before the question could be answered: the operation fails as the host's access error,
+ * not as a damaged save, because a game told its save is damaged may offer to overwrite it (#4163,
+ * #5893). */
 enum { SD_CRYPT_PLAIN = 0, SD_CRYPT_REFUSED = 1, SD_CRYPT_HOST_FAILURE = 2 };
 static int savedata_encrypted(const char *dir, const char *what) {
     uint8_t mode = 0;
     const int known = savedata_crypt_mode(dir, &mode);
     if (known < 0) {
-        fprintf(stderr, "savedata: %s failed: the host ran out of memory reading %s/PARAM.SFO; the "
+        fprintf(stderr, "savedata: %s failed: the host could not read %s/PARAM.SFO; the "
                 "save is left exactly as it is\n", what, dir);
         return SD_CRYPT_HOST_FAILURE;
     }
@@ -2441,7 +2605,7 @@ int sr_savedata_stop_deferred(uint64_t now_us) {
 
 /* SAVE (and AUTOSAVE, LISTSAVE, MAKEDATA, WRITEDATA): one transaction over the members (see
  * "the SAVE transaction"). keep_previous: an automatically confirmed list overwrite keeps the
- * version it replaces under K names (resolve_save). */
+ * version it replaces under R names (resolve_save). */
 static uint32_t do_save(uint32_t param, const char *game, const char *save, int keep_previous) {
     char dir[PATH_MAX], fileName[16], title[128], saveTitle[128], detail[1024], saveDir[64];
     rd_cstr(param + SDP_fileName, fileName, SDP_FILENAME_CAP);
@@ -2524,7 +2688,7 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
     memset(&rec, 0, sizeof(rec));
     rec.n = n;
     rec.flags = keep_previous ? SD_RECORD_FLAG_KEEP_PREVIOUS : 0u;
-    const int64_t when = savedata_guest_unix_seconds();
+    const int64_t when = savedata_stamp_unix_seconds();
     int nospace = 0, committed = 0, ok = 1;
     char sn[40], pn[40];
     /* 2. Stage every member. */
@@ -2630,7 +2794,10 @@ static int save_dir_lookup(const char *dir, int list_entry) {
                        !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)))) return 0;
 #else
     struct stat st;
-    if (lstat(dir, &st) != 0) return errno == ENOENT ? 0 : -1;
+    char spelled[PATH_MAX];
+    if (lstat(dir, &st) != 0 &&
+        !(sd_host_respell(dir, spelled, sizeof(spelled)) && lstat(spelled, &st) == 0))
+        return errno == ENOENT ? 0 : -1;
     if (list_entry && (S_ISLNK(st.st_mode) || S_ISREG(st.st_mode))) return 0;
 #endif
     return -1;
@@ -2695,7 +2862,8 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
     /* An unfinished SAVE is settled before anything is read: no read ever sees half of one. */
     if (!savedata_recover(dir)) return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
     if (fileName[0]) {
-        /* A host out of memory is the host's access error, never a damaged save (#4163). */
+        /* A host that is out of memory, or cannot open the file, is an access error, never a
+         * damaged save (#4163, #5893). */
         const int crypt = savedata_encrypted(dir, "LOAD");
         if (crypt == SD_CRYPT_HOST_FAILURE) return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
         if (crypt != SD_CRYPT_PLAIN) return ERR_LOAD_DATA_BROKEN_UNMEASURED;
@@ -2707,12 +2875,13 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
     if (savedata_member_state(dir, "PARAM.SFO") == 0)
         return rw ? ERR_RW_DATA_BROKEN : ERR_LOAD_DATA_BROKEN;
     /* The strings handed back below are read before anything is written to the request, so a
-     * host that cannot allocate the memory for them fails the load as its access error and
-     * changes nothing, rather than succeeding with the save's title missing (#4163). */
+     * host that cannot allocate the memory for them, or cannot open the file, fails the load as
+     * its access error and changes nothing, rather than succeeding with the save's title missing
+     * (#4163, #5893). */
     uint8_t *sfo = NULL;
     uint32_t sfo_n = 0;
     if (!sfo_read(dir, &sfo, &sfo_n)) {
-        fprintf(stderr, "savedata: LOAD failed: the host ran out of memory reading %s/PARAM.SFO; "
+        fprintf(stderr, "savedata: LOAD failed: the host could not read %s/PARAM.SFO; "
                 "the save is left exactly as it is\n", dir);
         return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
     }
@@ -2723,32 +2892,43 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
      * icon blobs are still handed back. */
     if (fileName[0]) {
         uint32_t rd = 0;
+        int got;
         if (!dataBuf) {
             /* No buffer: the data file must exist, and none of it is read. */
-            if (!host_file_stat(dir, fileName, NULL, NULL)) {
-                if (sdlog()) fprintf(stderr, "savedata: LOAD %s -> file not found\n", dir);
-                free(sfo);
-                return ERR_LOAD_NOT_FOUND;
-            }
+            got = host_read_exact(dir, fileName, NULL, 0u, &rd);
+            if (got == HOST_READ_TOO_LARGE) got = HOST_READ_OK;
+            rd = 0;
         } else {
             /* Issue #1387: one open measures and reads the file, so data that does not fit the
              * guest buffer is refused, not cut to the buffer size and reported as a success,
              * and a file replaced between a size probe and the read cannot come back short.
              * The code follows PPSSPP; the one a PSP returns here is UNMEASURED. */
             sr_guest_vram_write_prepare_bytes(dataBuf, cap);
-            int got = host_read_exact(dir, fileName, (uint8_t *)SR_HOST(dataBuf), cap, &rd);
-            sr_guest_vram_write_commit_bytes(dataBuf, got == 1 ? rd : 0u);
-            if (got == 2) {
-                fprintf(stderr, "savedata: LOAD %s/%s refused: %u bytes exceed the game's %" PRIu32
-                        "-byte buffer\n", dir, fileName, (unsigned)rd, cap);
-                free(sfo);
-                return ERR_LOAD_DATA_BROKEN_UNMEASURED;
-            }
-            if (got != 1) {
+            got = host_read_exact(dir, fileName, (uint8_t *)SR_HOST(dataBuf), cap, &rd);
+            sr_guest_vram_write_commit_bytes(dataBuf, got == HOST_READ_OK ? rd : 0u);
+        }
+        if (got != HOST_READ_OK) {
+            free(sfo);
+            if (got == HOST_READ_NOT_FOUND) {
                 if (sdlog()) fprintf(stderr, "savedata: LOAD %s -> file not found\n", dir);
-                free(sfo);
                 return ERR_LOAD_NOT_FOUND;
             }
+            if (got == HOST_READ_TOO_LARGE) {
+                fprintf(stderr, "savedata: LOAD %s/%s refused: %u bytes exceed the game's %" PRIu32
+                        "-byte buffer\n", dir, fileName, (unsigned)rd, cap);
+                return ERR_LOAD_DATA_BROKEN_UNMEASURED;
+            }
+            /* The file is there, so the game must not hear that it is missing: it may then offer to
+             * start over (#5893). One the host cannot open or read is an access error, as a save
+             * directory it cannot read is; one that came back short is a damaged save. What a PSP
+             * returns in either case is UNMEASURED. */
+            if (got == HOST_READ_NO_ACCESS) {
+                fprintf(stderr, "savedata: LOAD failed: %s/%s is there, but the host cannot open or "
+                        "read it; the save is left exactly as it is\n", dir, fileName);
+                return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+            }
+            fprintf(stderr, "savedata: LOAD failed: %s/%s could not be read in full\n", dir, fileName);
+            return ERR_LOAD_DATA_BROKEN_UNMEASURED;
         }
         MEM_W32(param + SDP_dataSize, rd);
         if (sdlog()) {
@@ -2784,6 +2964,7 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
  * nothing. See vfs_contained.h for the per-backend anchoring proofs. */
 static uint32_t do_delete(const char *game, const char *save) {
     sr_savestate_user_write("savedata-delete");
+    io_memstick_changed();
     char rel[SR_CD_REL_MAX], dir[PATH_MAX];
     if (!save_rel(rel, sizeof(rel), game, save) || !save_dir(dir, sizeof(dir), game, save))
         return ERR_DELETE_NO_DATA;
@@ -2820,9 +3001,10 @@ static uint32_t do_delete(const char *game, const char *save) {
 /* ERASE/ERASESECURE: remove just the named data file inside the save dir (PPSSPP DeleteData). */
 static uint32_t do_erase(uint32_t param, const char *game, const char *save) {
     sr_savestate_user_write("savedata-erase");
+    io_memstick_changed();
     char rel[SR_CD_REL_MAX], dir[PATH_MAX], fileName[16];
     rd_cstr(param + SDP_fileName, fileName, SDP_FILENAME_CAP);
-    if (!fileName[0] || !path_sanitize(fileName) || savedata_is_reserved_name(fileName))
+    if (fileName[0] && (!path_sanitize(fileName) || savedata_is_reserved_name(fileName)))
         return ERR_RW_NO_DATA;
     if (!save_rel(rel, sizeof(rel), game, save) || !save_dir(dir, sizeof(dir), game, save))
         return ERR_RW_NO_DATA;
@@ -2832,6 +3014,17 @@ static uint32_t do_erase(uint32_t param, const char *game, const char *save) {
     const int state = save_dir_state(dir);
     if (state == 0) return ERR_RW_NO_DATA;
     if (state < 0) return ERR_RW_NO_MEMSTICK_UNMEASURED;
+    /* No file name: 0 for a save that exists, and nothing is deleted (pspautotests
+     * tests/utility/savedata/deleteemptyfilename.expected, revision bf18b62c, recorded on a PSP).
+     * That save was made with a key and secureVersion 0, which a PSP encrypts
+     * (secureversion.expected, revision ae2a89c4), so an encrypted save answers the same.
+     * UNMEASURED: a save whose PARAM.SFO is missing or cannot be read; it stays RW_NO_DATA. */
+    if (!fileName[0]) {
+        uint8_t mode = 0;
+        if (!savedata_recover(dir)) return ERR_RW_NO_MEMSTICK_UNMEASURED;
+        return savedata_member_state(dir, "PARAM.SFO") == 1 && savedata_crypt_mode(dir, &mode) > 0
+                   ? 0u : ERR_RW_NO_DATA;
+    }
     /* ERASE removes one member, so the directory must be fully settled first: no record or
      * previous copy may still name the file it is about to delete. */
     if (!savedata_recover_settled(dir) || savedata_encrypted(dir, "ERASE"))
@@ -3083,8 +3276,11 @@ static uint32_t do_files(uint32_t param, uint32_t size, const char *game, const 
 }
 
 /* The utility's size text: divide by 1024 through B, KB, MB and GB until the
- * value is below 1024, then "<n> <unit>" ("1 GB" on the PSP in getsize.expected).
- * Free space rounds down; needed and overwrite space round up. */
+ * value is below 1024, then "<n> <unit>". PSP recordings show "96 KB" and "128 KB"
+ * (sizes.expected) and "922 MB" (PSP-HLE-SAVEDATA-GETSIZE-001). The step to GB is
+ * PPSSPP's: the "1 GB" and "15 GB" free space in pspautotests is the emulator's own
+ * (commits d833ba8 and 071a2a6), and the PSP recording before it (b2d726c) reads
+ * "1834 MB". Free space rounds down; needed, overwrite and used space round up. */
 static void savedata_space_text(uint64_t bytes, int round_up, char *out, size_t cap) {
     static const char *const units[] = { "B", "KB", "MB", "GB" };
     for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); i++) {
@@ -3122,6 +3318,21 @@ static int savedata_free_space(SavedataFree *f) {
 #define SAVEDATA_MSFREE_BYTES   20u     /* SceUtilitySavedataMsFreeInfo */
 #define SAVEDATA_MSDATA_BYTES   64u     /* SceUtilitySavedataMsDataInfo: names + used info */
 #define SAVEDATA_USEDDATA_BYTES 28u     /* SceUtilitySavedataUsedDataInfo */
+
+/* SceUtilitySavedataUsedDataInfo for `bytes`, a whole number of clusters: clusters, KB, the KB as
+ * text, then KB and text again counted in 32 KB clusters, which CLUSTER already is. The texts are
+ * in pspautotests tests/utility/savedata/sizes.expected (revision 071a2a6f, recorded on a PSP).
+ * UNMEASURED: the rounding from 1 MB up, which is PPSSPP's (SavedataParam::GetSizes). The longest
+ * text, "1023 MB", fits the 8-byte field with its NUL. */
+static void wr_used_space(uint32_t info, uint64_t bytes) {
+    char text[24];
+    savedata_space_text(bytes, 1, text, sizeof(text));
+    MEM_W32(info + 0, (uint32_t)(bytes / CLUSTER));
+    MEM_W32(info + 4, (uint32_t)(bytes / 0x400u));
+    wr_fixed(info + 8, text, 8);
+    MEM_W32(info + 16, (uint32_t)(bytes / 0x400u));
+    wr_fixed(info + 20, text, 8);
+}
 
 static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
     uint32_t msFree = savedata_optional_pointer(param, size, SDP_msFree);
@@ -3163,10 +3374,12 @@ static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
     }
     int sizes_no_data = 0;
     if (msData) {
-        /* info block at +36: used clusters/KB of the named save (0 if absent) */
+        /* info block at +36: the used space of the named save (0 if absent) */
         if (data_state > 0) {
             if (!savedata_recover(dir)) return ERR_SIZES_ACCESS_ERROR_UNMEASURED;
-            uint64_t used = 0;
+            /* The save's folder takes a cluster of its own: three small files are 4 clusters
+             * (PSP: sizes.expected). */
+            uint64_t used = CLUSTER;
             char **names = NULL;
             size_t name_count = 0;
             /* A save that cannot be listed in full has no known size: an access error, as for
@@ -3183,11 +3396,7 @@ static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
                 used += (fsize + CLUSTER - 1) / CLUSTER * CLUSTER;
             }
             free_names(names, name_count);
-            MEM_W32(msData + 36, (uint32_t)(used / CLUSTER));
-            MEM_W32(msData + 40, (uint32_t)(used / 0x400));
-            wr_fixed(msData + 44, "", 8);
-            MEM_W32(msData + 52, (uint32_t)(used / 0x400));
-            wr_fixed(msData + 56, "", 8);
+            wr_used_space(msData + 36, used);
         } else {
             /* PPSSPP SavedataParam::GetSizes: a SIZES query for a save that does NOT exist
              * zeroes the used-space block and returns SIZES_NO_DATA — that's how the game
@@ -3214,11 +3423,7 @@ static uint32_t do_sizes(uint32_t param, uint32_t size, const char *game) {
         uint64_t sizes[4] = { MEM_R32(param + SDP_icon0 + 8), MEM_R32(param + SDP_icon1 + 8),
                               MEM_R32(param + SDP_pic1 + 8), MEM_R32(param + SDP_snd0 + 8) };
         for (int i = 0; i < 4; i++) total += ((sizes[i] + CLUSTER - 1) / CLUSTER) * CLUSTER;
-        MEM_W32(ud + 0, (uint32_t)(total / CLUSTER));
-        MEM_W32(ud + 4, (uint32_t)(total / 0x400));
-        wr_fixed(ud + 8, "", 8);
-        MEM_W32(ud + 16, (uint32_t)(total / 0x400));
-        wr_fixed(ud + 20, "", 8);
+        wr_used_space(ud, total);
     }
     return sizes_no_data ? ERR_SIZES_NO_DATA : 0;
 }
@@ -3547,6 +3752,16 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
                              char *save, int cap, SaveChoice *choice) {
     memset(choice, 0, sizeof(*choice));
     rd_cstr(param + SDP_saveName, save, cap);
+    if (mode == SD_LISTALLDELETE) {
+        /* The PSP's own screen for deleting saves to make room (PSPSDK psputility_savedata.h names
+         * the mode, not its results). There is no such screen here yet (#5869), so the game hears
+         * that the player left it without deleting: the other list modes' cancel. What a PSP
+         * returns there is UNMEASURED. */
+        fprintf(stderr, "savedata: LISTALLDELETE (mode 7): the screen for deleting saves isn't there "
+                "yet; nothing was shown or deleted, and the game hears a cancel\n");
+        choice->cancel = 1;
+        return 0;
+    }
     const int isList = (mode == SD_LISTLOAD || mode == SD_LISTSAVE || mode == SD_LISTDELETE);
     if (!strcmp(save, "<>")) {
         save[0] = 0;
@@ -3620,7 +3835,7 @@ static uint32_t savedata_access_error(uint32_t mode) {
             return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
         case SD_AUTOSAVE: case SD_SAVE: case SD_LISTSAVE:
             return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
-        case SD_LISTDELETE: case SD_DELETE: case SD_AUTODELETE:
+        case SD_LISTDELETE: case SD_LISTALLDELETE: case SD_DELETE: case SD_AUTODELETE:
             return ERR_DELETE_ACCESS_ERROR_UNMEASURED;
         case SD_SIZES:
             return ERR_SIZES_ACCESS_ERROR_UNMEASURED;
@@ -3682,8 +3897,9 @@ static uint32_t savedata_dispatch(uint32_t param, uint32_t size, uint32_t mode, 
         case SD_GETSIZE:
             return do_getsize(param, size, game, save);
         default:
-            /* LISTALLDELETE (7) and any mode past 22 are not implemented: a named refusal, never a
-             * success that did nothing. The code is PPSSPP's SAVEDATA_ERROR_TYPE, UNMEASURED. */
+            /* Any mode past 22 is not implemented: a named refusal, never a success that did
+             * nothing. The code is PPSSPP's SAVEDATA_ERROR_TYPE, UNMEASURED. LISTALLDELETE (7)
+             * never gets here: resolve_save cancels it. */
             fprintf(stderr, "savedata: mode %" PRIu32 " is not implemented; refused with 0x%08x\n",
                     mode, (unsigned)ERR_TYPE_UNMEASURED);
             return ERR_TYPE_UNMEASURED;
@@ -3698,7 +3914,7 @@ static void save_list_title(const char *dir, char *out, size_t cap) {
     uint32_t n = 0;
     out[0] = '\0';
     uint8_t *b = NULL;
-    (void)sfo_read(dir, &b, &n);        /* a host out of memory is logged there; the row has no title */
+    (void)sfo_read(dir, &b, &n);        /* a host failure is logged there; the row has no title */
     if (!b) return;
     for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]) && !out[0]; k++) {
         uint16_t fmt;
@@ -3841,8 +4057,8 @@ int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, Sav
 
 /* One savedata operation under the root lock (savedata_lock). `chosen` is the row a person chose
  * on the in-window list, already checked against the list as it was opened; NULL resolves the
- * save from the block (resolve_save). `chosen_held_save` says whether that row held a save
- * when the person chose it. */
+ * save from the block (resolve_save). `chosen_held_save` says whether that row was shown as a
+ * save when the person chose it; one shown as unavailable was not (#5893). */
 static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const char *game,
                              const char *chosen, int chosen_held_save) {
     char save[24];
@@ -3872,7 +4088,8 @@ static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const
         snprintf(save, sizeof(save), "%s", chosen);
         /* The person confirmed an overwrite only for a row that showed a save. A row that was
          * empty then and holds one now, or may (it cannot be looked up), was filled behind the
-         * list: the version this save replaces is kept, as for a save nobody was asked about. */
+         * list, and nobody saw what a row shown as unavailable holds (#5893): the version this
+         * save replaces is kept, as for a save nobody was asked about. */
         if (mode == SD_LISTSAVE && !chosen_held_save && save_dir(dir, sizeof(dir), game, save) &&
             save_dir_state(dir) != 0)
             choice.keep_previous = 1;
@@ -3955,7 +4172,7 @@ uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const ch
     char game[16], save[24];
     snprintf(game, sizeof(game), "%s", snap.game);
     snprintf(save, sizeof(save), "%s", snap.rows[chosen].name);
-    return savedata_run(param, size, snap.mode, game, save, snap.rows[chosen].exists);
+    return savedata_run(param, size, snap.mode, game, save, snap.rows[chosen].exists > 0);
 }
 
 /* Internal callers pass a full-sized (0x600-byte) block. */

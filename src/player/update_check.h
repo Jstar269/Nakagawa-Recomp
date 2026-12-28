@@ -270,6 +270,11 @@ bool nk_update_error_distrusts_release(const char *code);
    (UPDATE_DOWNLOAD_REMOVED) or could not be read (UPDATE_INSTALL_ARCHIVE_UNVERIFIED). */
 bool nk_update_error_leaves_checked_download(const char *code);
 
+/* Whether zip_path is still the file nk_update_download checked: the check nk_update_install
+   makes before it unpacks, here without changing or deleting anything. False on a host that
+   cannot install. */
+bool nk_update_download_unchanged(const char *zip_path, const NkUpdateArchiveIdentity *identity);
+
 /* The folder Install unpacks zip_name into: beside the running version's folder
    when the player runs from a release folder's bin folder (exe_dir: <install>/bin, with
    the Windows ZIP's START HERE.txt in <install>, or on Linux the SHA256SUMS.txt every
@@ -300,6 +305,30 @@ bool nk_update_portable_install_folder(const char *exe_dir, const char *zip_name
    UPDATE_INSTALL_LEFTOVER. Any host. */
 bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
 
+/* The last step of an install on Windows (#5900): takes staging's mark away and renames staging to
+   target_dir. While a program such as a virus scanner has a file in staging open, Windows refuses
+   the rename, or the mark's removal when it is the mark, so both are tried up to
+   NK_UPDATE_MOVE_TRIES times, about five seconds in all. Only an error host->held names, on a
+   staging folder that is there and a target_dir that is not, is tried again; any other fails at
+   once. The mark is back in staging during each wait, so a player
+   closed meanwhile leaves a folder the next install removes. Not for the UI thread.
+   On failure staging is marked again and removed. A NULL host is this computer. Any host. */
+#define NK_UPDATE_MOVE_TRIES 8
+typedef enum {
+    NK_UPDATE_MOVE_DONE = 0,
+    NK_UPDATE_MOVE_MARK_LEFT,   /* the mark could not be taken away */
+    NK_UPDATE_MOVE_FAILED
+} NkUpdateMoveResult;
+typedef struct {
+    int (*remove)(void *context, const char *path, int *os_error);                  /* 0: removed */
+    int (*rename)(void *context, const char *from, const char *to, int *os_error);  /* 0: moved */
+    bool (*held)(void *context, int os_error);
+    void (*pause)(void *context, unsigned milliseconds);
+    void *context;
+} NkUpdateMoveHost;
+NkUpdateMoveResult nk_update_move_staging(const char *staging, const char *target_dir,
+                                          const NkUpdateMoveHost *host);
+
 /* Unpacks the verified release file into target_dir, which must not exist yet: first into
    "<target_dir>.partial" (nk_update_claim_staging), then checks that every file the
    release's SHA256SUMS.txt lists arrived, then renames it into place. Until that rename
@@ -312,7 +341,7 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
    read UPDATE_INSTALL_ARCHIVE_UNVERIFIED.
    Windows: Windows' own tar.exe (System32) unpacks the ZIP, which is held open
    so that nothing can change it meanwhile; the staging folder, its mark removed, becomes
-   target_dir.
+   target_dir (nk_update_move_staging).
    Linux (#5102): the system's tar (/usr/bin/tar, then /bin/tar; never a PATH lookup)
    unpacks a sealed snapshot that matches the download's identity, using a fixed environment.
    The archive's files sit under one folder named like target_dir's last

@@ -41,6 +41,17 @@ static void wizard_text(NkUi *ui, uint32_t k, const char *text, NkUiTypeRole rol
     }
 }
 
+/* The same for text that can hold a word wider than the step's box, `inner` wide less its
+   padding: a game's name with no spaces, or a folder. */
+static void wizard_long_text(NkUi *ui, uint32_t k, const char *text, NkUiTypeRole role,
+                             uint32_t rgba, float inner) {
+    const NkUiTextStyle style = nk_ui_type(role, rgba);
+    if (text != NULL && text[0] != '\0') {
+        nk_ui_text(ui, (NkUiId)(WIZ_ID_TEXT + k), nk_ui_text_break(ui, text, &style, inner - 32.0f),
+                   &style);
+    }
+}
+
 /* The chips name the steps a first run shows (PLAYER_UI_WIZARD_ROUTE_STEPS):
    copying the files ends on the library card, so no Fonts or Ready chip
    promises a step that never comes. */
@@ -102,6 +113,14 @@ static void wizard_buttons(NkUi *ui, NkUiId row_id, const WizardButton *buttons,
     nk_ui_end_container(ui);
 }
 
+/* A step's own buttons, in the card's foot. */
+static void wizard_foot(NkUi *ui, const WizardButton *buttons, size_t count,
+                        PlayerUiAction *result) {
+    if (!scr_flow_foot(ui)) return;
+    wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, count, result);
+    nk_ui_end_container(ui);
+}
+
 PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *model) {
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(WIZARD_PROMPT_MOVE)},
@@ -112,12 +131,14 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     float inner;
     char line[256];
-    bool pc;
+    bool pc;        /* what the host can do: a dropped file, a PSP by USB */
+    bool says_pc;   /* the words: "this PC" or "this device" (#5109) */
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
     pc = player_ui_host_is_pc(model->host);
+    says_pc = nk_device_is_pc(model->host, model->form);
     const bool can_build = !model->build_unavailable;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 860.0f);
     if (inner <= 0.0f) return result;
     wizard_steps(ui, model->step);
@@ -132,7 +153,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         };
         wizard_text(ui, 0u, NK_UI_STR(WIZARD_WELCOME_TITLE), NK_UI_TYPE_TITLE_XL, theme->paper);
         wizard_text(ui, 1u,
-                    pc ? NK_UI_STR(WIZARD_WELCOME_INTRO)
+                    says_pc ? NK_UI_STR(WIZARD_WELCOME_INTRO)
                        : can_build ? NK_UI_STR(WIZARD_WELCOME_INTRO_DEVICE_BUILD)
                                    : NK_UI_STR(WIZARD_WELCOME_INTRO_DEVICE),
                     NK_UI_TYPE_BODY_L, theme->muted);
@@ -140,20 +161,25 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             nk_ui_eyebrow(ui, WIZ_ID_TEXT + 2u, NK_UI_STR(WIZARD_REQUIREMENTS_HEADING));
             wizard_text(ui, 3u, NK_UI_STR(WIZARD_DISC_REQUIREMENT), NK_UI_TYPE_BODY_S,
                         theme->paper);
+            /* Said before the disc is picked and copied, not after it (#5528). */
+            if (!can_build) {
+                wizard_text(ui, 7u, NK_UI_STR(WIZARD_COMPUTER_REQUIREMENT), NK_UI_TYPE_BODY_S,
+                            theme->paper);
+            }
             wizard_text(ui, 4u,
-                        pc ? NK_UI_STR(WIZARD_GRAPHICS_REQUIREMENT)
+                        says_pc ? NK_UI_STR(WIZARD_GRAPHICS_REQUIREMENT)
                            : NK_UI_STR(WIZARD_GRAPHICS_REQUIREMENT_DEVICE),
                         NK_UI_TYPE_BODY_S, theme->paper);
             wizard_text(ui, 5u,
-                        pc ? NK_UI_STR(WIZARD_INPUT_REQUIREMENT)
+                        says_pc ? NK_UI_STR(WIZARD_INPUT_REQUIREMENT)
                            : NK_UI_STR(WIZARD_INPUT_REQUIREMENT_DEVICE),
                         NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_end_container(ui);
         }
         wizard_text(ui, 6u,
-                    pc ? NK_UI_STR(WIZARD_PRIVACY_NOTE) : NK_UI_STR(WIZARD_PRIVACY_NOTE_DEVICE),
+                    says_pc ? NK_UI_STR(WIZARD_PRIVACY_NOTE) : NK_UI_STR(WIZARD_PRIVACY_NOTE_DEVICE),
                     NK_UI_TYPE_CAPTION, theme->muted);
-        wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 2u, &result);
+        wizard_foot(ui, buttons, 2u, &result);
         break;
     }
     case 1: {
@@ -177,7 +203,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         }
         wizard_text(ui, 2u, NK_UI_STR(WIZARD_DEVELOPER_DEFAULT),
                     NK_UI_TYPE_CAPTION, theme->muted);
-        wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 3u, &result);
+        wizard_foot(ui, buttons, 3u, &result);
         break;
     }
     case 2: {
@@ -209,9 +235,10 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                 wizard_text(ui, 3u, model->iso_detail, NK_UI_TYPE_DATA, theme->muted);
                 {
                     NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+                    path.wrap = true;
                     nk_ui_text(ui, WIZ_ID_TEXT + 4u,
-                               nk_ui_text_clamp(ui, safe_text(model->iso_path, ""), &path,
-                                                inner - 32.0f, 2), &path);
+                               nk_ui_text_clamp_path(ui, safe_text(model->iso_path, ""), &path,
+                                                     inner - 32.0f, 2), &path);
                 }
                 wizard_text(ui, 5u, safe_text(model->status_message, NK_UI_STR(WIZARD_READY_TO_VERIFY)),
                             NK_UI_TYPE_BODY_S, theme->ready);
@@ -234,9 +261,9 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             nk_ui_end_container(ui);
         }
         if (model->iso_selected) {
-            wizard_buttons(ui, WIZ_ID_BUTTONS, proceed, 4u, &result);
+            wizard_foot(ui, proceed, 4u, &result);
         } else {
-            wizard_buttons(ui, WIZ_ID_BUTTONS, choose, 3u, &result);
+            wizard_foot(ui, choose, 3u, &result);
         }
         break;
     }
@@ -311,13 +338,15 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             /* A guided step on a short window gives the name's line to the
                files; the disc ID chip above still says which disc it is. */
             if (!guided || model->logical_height >= 680.0f) {
-                wizard_text(ui, 1u, safe_text(model->title_name, NK_UI_STR(WIZARD_TITLE_FALLBACK)),
-                            NK_UI_TYPE_TITLE, theme->paper);
+                wizard_long_text(ui, 1u,
+                                 safe_text(model->title_name, NK_UI_STR(WIZARD_TITLE_FALLBACK)),
+                                 NK_UI_TYPE_TITLE, theme->paper, inner);
             }
             /* A guided step says it in the guide itself. */
-            if (!guided) wizard_text(ui, 2u, note, NK_UI_TYPE_BODY_S, note_tone);
+            if (!guided) wizard_long_text(ui, 2u, note, NK_UI_TYPE_BODY_S, note_tone, inner);
             if (blocked && !model->extracting && !guided) {
-                wizard_text(ui, 6u, model->blocked_reason, NK_UI_TYPE_BODY_S, theme->paper);
+                wizard_long_text(ui, 6u, model->blocked_reason, NK_UI_TYPE_BODY_S, theme->paper,
+                                 inner);
             }
             if (model->extracting && model->converting_package) {
                 (void)snprintf(line, sizeof(line), NK_UI_STR(WIZARD_DISC_CONVERSION_PROGRESS_FORMAT),
@@ -391,8 +420,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL_CONVERSION), NK_UI_BUTTON_DANGER,
                  PLAYER_UI_WIZARD_CANCEL}
             };
-            wizard_buttons(ui, WIZ_ID_BUTTONS,
-                           model->converting_package ? converting : copying, 1u, &result);
+            wizard_foot(ui, model->converting_package ? converting : copying, 1u, &result);
         } else if (guided) {
             /* Check again reads the same disc again once the files are in
                the folder; nothing is imported again (#308). */
@@ -406,11 +434,11 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
             };
             if (model->input_guide.folder != NULL && model->input_guide.folder[0] != '\0') {
-                wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 4u, &result);
+                wizard_foot(ui, buttons, 4u, &result);
             } else {
                 buttons[1] = buttons[2];
                 buttons[2] = buttons[3];
-                wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 3u, &result);
+                wizard_foot(ui, buttons, 3u, &result);
             }
         } else if (blocked) {
             /* Adding it would only fail later, at build time (#1280). */
@@ -419,7 +447,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                  PLAYER_UI_WIZARD_CHOOSE_DIFFERENT},
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
             };
-            wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 2u, &result);
+            wizard_foot(ui, buttons, 2u, &result);
         } else if (model->experimental) {
             static const WizardButton buttons[] = {
                 {PLAYER_UI_ID_WIZARD_PRIMARY, NK_UI_STR(WIZARD_ADD_TO_LIBRARY), NK_UI_BUTTON_PRIMARY,
@@ -428,7 +456,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                  PLAYER_UI_WIZARD_CHOOSE_DIFFERENT},
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
             };
-            wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 3u, &result);
+            wizard_foot(ui, buttons, 3u, &result);
         } else if (model->supported) {
             WizardButton buttons[3] = {
                 {PLAYER_UI_ID_WIZARD_PRIMARY, NK_UI_STR(WIZARD_COPY_FILES_AND_CONTINUE),
@@ -438,7 +466,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             };
             if (model->extraction_complete) buttons[0].label = NK_UI_STR(WIZARD_CONTINUE);
             else if (model->extraction_failed) buttons[0].label = NK_UI_STR(WIZARD_RETRY_COPY);
-            wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 3u, &result);
+            wizard_foot(ui, buttons, 3u, &result);
         } else {
             static const WizardButton buttons[] = {
                 {PLAYER_UI_ID_WIZARD_PRIMARY, NK_UI_STR(WIZARD_CHOOSE_ANOTHER_DISC), NK_UI_BUTTON_PRIMARY,
@@ -446,7 +474,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                 {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0u, PLAYER_UI_WIZARD_BACK},
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
             };
-            wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 3u, &result);
+            wizard_foot(ui, buttons, 3u, &result);
         }
         break;
     }
@@ -459,12 +487,14 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0u, PLAYER_UI_WIZARD_BACK},
             {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
         };
-        static const WizardButton font_buttons[] = {
+        const WizardButton font_buttons[] = {
             {PLAYER_UI_ID_WIZARD_PSP_FONTS, NK_UI_STR(WIZARD_GET_PSP_FONTS), NK_UI_BUTTON_SMALL,
              PLAYER_UI_WIZARD_PSP_FONTS},
             {PLAYER_UI_ID_WIZARD_IMPORT_FONTS, NK_UI_STR(WIZARD_CHOOSE_FONTS), NK_UI_BUTTON_SMALL,
              PLAYER_UI_WIZARD_IMPORT_FONTS},
-            {PLAYER_UI_ID_WIZARD_REMOVE_FONTS, NK_UI_STR(WIZARD_REMOVE_IMPORTED_FONTS), NK_UI_BUTTON_SMALL,
+            {PLAYER_UI_ID_WIZARD_REMOVE_FONTS, NK_UI_STR(WIZARD_REMOVE_IMPORTED_FONTS),
+             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_DANGER |
+                 (model->font_imports_present ? 0u : NK_UI_BUTTON_DISABLED),
              PLAYER_UI_WIZARD_REMOVE_FONTS}
         };
         wizard_text(ui, 0u, NK_UI_STR(WIZARD_FONTS_TITLE), NK_UI_TYPE_TITLE_XL, theme->paper);
@@ -511,7 +541,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                            pc ? 3u : 2u, &result);
             nk_ui_end_container(ui);
         }
-        wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 4u, &result);
+        wizard_foot(ui, buttons, 4u, &result);
         break;
     }
     case 5:
@@ -542,8 +572,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                 }
                 nk_ui_end_container(ui);
             }
-            wizard_text(ui, 1u, safe_text(model->title_name, NK_UI_STR(WIZARD_TITLE_FALLBACK)),
-                        NK_UI_TYPE_TITLE, theme->paper);
+            wizard_long_text(ui, 1u, safe_text(model->title_name, NK_UI_STR(WIZARD_TITLE_FALLBACK)),
+                             NK_UI_TYPE_TITLE, theme->paper, inner);
             if (model->summary_line != NULL && model->summary_line[0] != '\0') {
                 NkUiTextStyle summary = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
                 summary.wrap = true;
@@ -557,7 +587,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                         NK_UI_TYPE_BODY_S, theme->muted);
             nk_ui_end_container(ui);
         }
-        wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 3u, &result);
+        wizard_foot(ui, buttons, 3u, &result);
         break;
     }
     }

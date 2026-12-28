@@ -149,8 +149,8 @@ static const UtilityModuleInfo s_utility_modules[] = {
     {UTILITY_NET_INET, "net_inet", {0}},
     {0x103, "net_parse_uri", {0}},
     {0x104, "net_parse_http", {0}},
-    {0x105, "net_http", {0x102, 0x103, 0x104, 0}},
-    {0x106, "net_ssl", {0x102, 0}},
+    {UTILITY_NET_HTTP, "net_http", {0x102, 0x103, 0x104, 0}},
+    {UTILITY_NET_SSL, "net_ssl", {0x102, 0}},
     {0x107, "unk_0x107", {0}},
     {0x108, "usb_pspcm", {0x100, 0x102, 0x103, 0x104, 0x105}},
     {0x200, "usb_mic", {0}},
@@ -210,6 +210,16 @@ static uint32_t utility_module_load(const char *api, uint32_t module, int av_api
     return 0;
 }
 
+static void reset_atrac_slots(void) {
+    for (unsigned i = 0; i < sizeof(s_atrac) / sizeof(s_atrac[0]); i++) {
+        atrac_release_decoder(&s_atrac[i]);
+        atrac_stream_window_free(&s_atrac[i]);
+        memset(&s_atrac[i], 0, sizeof(s_atrac[i]));
+    }
+    s_atrac_caps_configured = 0;
+    memset(s_atrac_slot_codec, 0, sizeof(s_atrac_slot_codec));
+}
+
 static uint32_t utility_module_unload(const char *api, uint32_t module, int av_api) {
     int index = utility_module_index(module);
     if (index < 0)
@@ -219,6 +229,10 @@ static uint32_t utility_module_unload(const char *api, uint32_t module, int av_a
     if ((module == UTILITY_NET_COMMON || module == UTILITY_NET_INET) && hle_net_inet_initialized())
         return hle_unmodelled_stop(api, "while sceNetInet is initialized (UNMEASURED teardown order)");
     s_utility_module_loaded[index] = 0u;
+    /* Inferred: a reloaded library starts empty. The user partition survives. */
+    if (module == PSP_AV_MODULE_ATRAC3PLUS) reset_atrac_slots();
+    if (module == PSP_AV_MODULE_SASCORE) hle_sas_guest_reset();
+    hle_net_module_unloaded(module);
     fprintf(stderr, "%s: recognized %s (utility module state unloaded)\n", api,
             s_utility_modules[index].name);
     fflush(stderr);
@@ -325,6 +339,12 @@ static int utility_slot_active_locked(void);    /* fwd: asks the holder's own st
  * One value serves every type, as only the slot's holder has a step in progress. Written under
  * dialog_lock. */
 static uint32_t s_utility_step_vcount;
+/* The web browser's notice in the window gives way to a dialog that starts, whatever its kind
+ * (h_HtmlViewerInit). The browser is outside the slot, so one can start beside it, and the window
+ * shows one thing: with the notice still there a save list would not open, and the game would
+ * save over the row it marked as if nobody were at the window. Every InitStart that took the slot
+ * calls it. */
+static void html_viewer_notice_gives_way(void);
 /* Take the slot for `type`, or refuse while its holder is active. Caller holds dialog_lock. */
 static uint32_t utility_slot_claim_locked(int type) {
     if (utility_slot_active_locked()) {
@@ -413,6 +433,7 @@ static uint32_t h_SavedataInitStart(CpuState *s) {
     MEM_W32(A0 + 0x1c, 0);
     dialog_unlock();
     sr_savelist_overlay_abandon();       /* the slot was free: a list still open is nobody's */
+    html_viewer_notice_gives_way();
     if (getenv("SR_DLGLOG")) { static int n=0; fprintf(stderr, "** SavedataInitStart #%d **\n", ++n);
         uint32_t p = A0;
         char gn[16], sn[24];
@@ -612,6 +633,8 @@ static uint32_t h_DlgShutdown(CpuState *s) {
 /* The common-block result an aborted dialog finishes with (see utility_dialog_abort): UNMEASURED.
  * The name and number are from PPSSPP's Core/Dialog/PSPDialog.h. */
 #define UTILITY_DIALOG_RESULT_ABORT 2u
+/* The first Update that finishes an aborted message dialog (see utility_dialog_abort). */
+#define MSG_DIALOG_ABORT_UPDATE 8u
 /* The common-block result of a dialog that ended without an answer (PSPSDK
  * PSP_UTILITY_DIALOG_RESULT_CANCEL). The OSK writes it for a parameter block it cannot use
  * (osk_collect); that a PSP answers such a block this way is UNMEASURED. */
@@ -637,12 +660,14 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
     d->param = param;
     d->param_size = MEM_R32(param);      /* the version the caller's size check just proved */
     d->result = 0;
+    d->default_answer = 0;
     d->generation++;
     d->status = 1;
-    d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0;
+    d->work_started = d->work_done = d->aborted = d->updates = d->adhoc_pending = 0;
     s_utility_step_vcount = sr_display_vcount();
     MEM_W32(param + 0x1c, 0);
     dialog_unlock();
+    html_viewer_notice_gives_way();
     return 0;
 }
 /* With nobody at a visible window (a hidden, headless or automated run), the runtime presses
@@ -654,8 +679,8 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
 #define MSG_DIALOG_OPTION_DEFAULT_NO 0x100u
 static uint32_t msg_dialog_default_answer(uint32_t options) {
     const int no = (options & MSG_DIALOG_OPTION_YESNO) && (options & MSG_DIALOG_OPTION_DEFAULT_NO);
-    fprintf(stderr, "sceUtilityMsgDialog: nobody at the window to answer; answered %s, the default "
-            "button (options 0x%08" PRIx32 ")\n", no ? "NO" : "YES/OK", options);
+    fprintf(stderr, "sceUtilityMsgDialog: nobody at the window to answer; the answer will be %s, "
+            "the default button (options 0x%08" PRIx32 ")\n", no ? "NO" : "YES/OK", options);
     return no ? 2u : 1u;
 }
 
@@ -720,7 +745,8 @@ static uint32_t msg_dialog_unshown_answer(uint32_t param, uint32_t param_size) {
     const uint32_t options = MEM_R32(param + 0x23c);
     if (sr_dialog_ui_draw_failed() && (options & MSG_DIALOG_OPTION_YESNO) &&
         !msg_dialog_no_cancel(param_size, options)) {
-        fprintf(stderr, "sceUtilityMsgDialog: presenter failed; answered NO as Circle (UNMEASURED)\n");
+        fprintf(stderr, "sceUtilityMsgDialog: presenter failed; the answer will be NO, as Circle "
+                "(UNMEASURED)\n");
         return 2u;
     }
     return msg_dialog_default_answer(options);
@@ -920,6 +946,7 @@ static int netconf_adhoc_poll(int action, uint32_t group, int *phase, uint32_t *
 
 static uint32_t utility_dialog_update(UtilityDialog *d) {
     uint32_t param = 0, param_size = 0, generation = 0, result = 0, adhoc_group = 0;
+    uint32_t default_answer = 0;
     unsigned kind = 0;
     int msg_poll = 0;                      /* a message dialog waiting on the person */
     int msg_waiting = 0;                   /* this Update opened that dialog */
@@ -940,10 +967,15 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         dialog_unlock();
         return SCE_ERROR_UTILITY_INVALID_STATUS;
     }
+    if (d->status == 2 && d->updates < MSG_DIALOG_ABORT_UPDATE) d->updates++;
     if (d->status == 2 && d->aborted) {
-        /* An aborted dialog finishes on the next Update (sceUtilityMsgDialogAbort). */
-        d->status = 3;
-        if (d->param) MEM_W32(d->param + 0x1c, UTILITY_DIALOG_RESULT_ABORT);
+        if (d->updates == MSG_DIALOG_ABORT_UPDATE) {
+            d->status = 3;
+            if (d->param) {
+                MEM_W32(d->param + 0x1c, UTILITY_DIALOG_RESULT_ABORT);
+                MEM_W32(d->param + 0x30, 0u);        /* the message dialog's own result word */
+            }
+        }
     } else if (d->status == 2 && !d->work_started) {
         d->work_started = 1;
         param = d->param;
@@ -967,6 +999,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
     } else if (d->status == 2 && d->work_done) {  /* the work completed: FINISHED */
         d->status = 3;
         if (d->param) MEM_W32(d->param + 0x1c, d->result);
+        if (d->param && d->default_answer) MEM_W32(d->param + 0x240, d->default_answer);
     } else if (d->status == 2 && d->adhoc_pending) {
         /* A netconf ad hoc action still running: this Update takes its next step, and another
          * Update meanwhile does not (adhoc_pending is set again below while it runs on). */
@@ -987,11 +1020,14 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         /* The gamedata notice has no answer to hand over: it finishes CANCELLED, nothing
          * installed, however it was closed. Its block has no buttonPressed. */
         const int notice = kind == UTILITY_GAMEDATA;
-        if (!notice && param_size >= 0x244u)
-            MEM_W32(param + 0x240, answer ? (uint32_t)answer : msg_dialog_unshown_answer(param, param_size));
+        if (!notice && param_size >= 0x244u) {
+            if (answer) MEM_W32(param + 0x240, (uint32_t)answer);
+            else default_answer = msg_dialog_unshown_answer(param, param_size);
+        }
         dialog_lock();
         if (generation == d->generation) {
             d->result = notice ? UTILITY_DIALOG_RESULT_CANCEL : 0u;
+            d->default_answer = default_answer;
             d->work_done = 1;
         }
         dialog_unlock();
@@ -1029,9 +1065,11 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
          * version is the size InitStart proved, never a re-read of the guest's size word. */
         else if (kind == UTILITY_MSG) {
             /* With a person at the window the dialog opens there and stays RUNNING: its answer
-             * lands on a later Update (above). Otherwise the fallback answers now. */
+             * lands on a later Update (above). Otherwise the fallback answers now, and the
+             * block gets that answer at FINISHED: an Abort before then leaves buttonPressed
+             * as the game set it (utility_dialog_abort). */
             if (msg_dialog_open_session(param, param_size)) msg_waiting = 1;
-            else if (param_size >= 0x244u) MEM_W32(param + 0x240, msg_dialog_unshown_answer(param, param_size));
+            else if (param_size >= 0x244u) default_answer = msg_dialog_unshown_answer(param, param_size);
         }
     }
     if (param || adhoc) {
@@ -1041,6 +1079,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         if (!msg_waiting && generation == d->generation) {
             if (done) {
                 d->result = result;
+                d->default_answer = default_answer;
                 d->work_done = 1;
             } else {
                 d->adhoc_pending = 1;
@@ -1092,19 +1131,23 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
 /* sceUtilityMsgDialogAbort(void). Measured on a PSP by pspautotests
  * tests/utility/msgdialog/abort.expected (rev 2ed7c9c5): before any InitStart it returns
  * 0x80110005; during INIT 0x80110001; while the dialog is visible 0, and again 0 a second time,
- * with GetStatus still 2; the next Update returns 0 and GetStatus then reads 3 (FINISHED); a third
+ * with GetStatus still 2; the next Update (60 came before the Abort) returns 0 and GetStatus then
+ * reads 3 (FINISHED); a third
  * Abort, one during or after ShutdownStart, and one after the dialog is back to NONE all return
  * 0x80110001. Here the slot keeps its last type after a shutdown, so "never started" is the slot
  * held by no message dialog (WRONG_TYPE) and every other state but RUNNING is INVALID_STATUS.
- * That Abort came well after the 8th Update. A later capture, tests/utility/dialog/abort.expected (added in
- * 5c8d925c), shows that an early Abort finishes at the dialog's 8th Update, with 0 in the message
- * dialog's own result word (+0x30) and buttonPressed unchanged. That is with one Update per vblank:
- * with one every other vblank the test's author saw 6, so it is not a plain count. This model differs: it finishes on
- * the next Update at any time, does not write +0x30, and keeps an answer it already wrote at the
- * first Update (the default button, utility_dialog_update).
+ * Which Update finishes it is in tests/utility/dialog/abort.expected (rev 5c8d925c), one Update
+ * per vblank: the dialog's 8th when Abort came after 0, 2 or 5 of them, whatever animSpeed is, and
+ * the next one when it came after 10. The dialog's own result word (+0x30) then reads 0, and
+ * buttonPressed (+0x240) is what the game put there.
+ * The model counts Updates at any pace. That is UNMEASURED for other paces, and known to differ
+ * for one Update every other vblank: abort.c notes 6 Updates there, with no recorded row and no
+ * rule that gives both numbers.
  * Neither capture prints the common result (+0x1c), so it is UNMEASURED. This model writes 2, which
  * PPSSPP's Core/Dialog/PSPDialog.h names SCE_UTILITY_DIALOG_RESULT_ABORT; PPSSPP's message dialog
- * sets no common result on an abort (PSPMsgDialog.cpp, the same at 3bc60270 and v2.0).
+ * sets no common result on an abort (PSPMsgDialog.cpp, the same at 3bc60270 and v2.0). An answer given
+ * before the Abort, by a person or by the No the presenter picks when its window stops drawing, stays
+ * in buttonPressed (UNMEASURED).
  * An abort while the window shows the dialog closes it there and writes no answer (#3389). */
 static uint32_t utility_dialog_abort(UtilityDialog *d) {
     dialog_lock();
@@ -1119,12 +1162,120 @@ static uint32_t utility_dialog_abort(UtilityDialog *d) {
     }
     d->aborted = 1;
     dialog_unlock();
-    /* The aborted dialog finishes on its next Update; the request a person was answering is
+    /* The aborted dialog finishes on a later Update; the request a person was answering is
      * closed now, so its answer is discarded. */
     if (d->kind == UTILITY_MSG) sr_msgdialog_overlay_abandon();
     return 0;
 }
 static uint32_t h_MsgDialogAbort(CpuState *s);
+/* sceUtilityHtmlViewer*, the PSP's web browser. Nakagawa has none, so the viewer comes up, says in the
+ * window that the page can't be shown, and ends as it does when a person closes it. Nothing connects
+ * to the internet and the address the game gave is not used.
+ *
+ * PSPAutotests tests/utility/dialog/htmlviewer.expected (rev 49ed32cd, recorded on a PSP): InitStart takes the
+ * sizes 0x70, 0x78, 0x80, 0x98, 0xA4 and 0xA8 and answers any other with INVALID_PARAM_SIZE; it takes 3.5 MB of
+ * user memory, and 0x800200d9 when that isn't free; a refused viewer leaves every call WRONG_TYPE; and it has
+ * a state of its own, so a message dialog doesn't make it busy. No recording has one that starts.
+ * PPSSPP-derived, not PSP-measured, said once in the log (hrydgard/ppsspp
+ * 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655, Core/Dialog/PSPHtmlViewerDialog.cpp, PSPHtmlViewerDialog::Init,
+ * Update and Shutdown, and HtmlViewerWorkSize): INVALID_STATUS for a call in the wrong state, 4.5 MB from size
+ * 0x98 on with option 0x400, result 0 in the common result word (+0x1c) for a browser the person left, and
+ * the memory given back at ShutdownStart. The steps follow this file's dialog model (one vblank from INIT
+ * to RUNNING and from SHUTDOWN to NONE). */
+#define HTML_VIEWER_OPTIONS        0x4cu
+#define HTML_VIEWER_OPTION_MORE    0x400u
+static struct {
+    uint32_t param, memory, step_vcount;
+    int status;          /* as the other dialogs: 0 NONE, 1 INIT, 2 RUNNING, 3 FINISHED, 4 SHUTDOWN */
+    unsigned started : 1;   /* one has started since boot: until then every call is WRONG_TYPE */
+    unsigned told : 1;      /* the first Update has run */
+    unsigned notice : 1;    /* the window shows its notice, and the person has not closed it */
+} s_html_viewer;
+static const char k_html_viewer_notice[] =
+    "This game asked to open a page in the PSP's web browser. Nakagawa has no web browser. The game "
+    "goes on as if you had closed it.";
+void hle_htmlviewer_reset_locked(void) { memset(&s_html_viewer, 0, sizeof s_html_viewer); }
+static void html_viewer_notice_gives_way(void) {
+    if (!s_html_viewer.notice) return;
+    s_html_viewer.notice = 0;            /* the viewer ends at its next Update, as closed */
+    sr_msgdialog_overlay_abandon();
+}
+static void html_viewer_settle(void) {
+    if (sr_display_vcount() == s_html_viewer.step_vcount) return;
+    if (s_html_viewer.status == 1) s_html_viewer.status = 2;
+    else if (s_html_viewer.status == 4) s_html_viewer.status = 0;
+}
+static uint32_t h_HtmlViewerInit(CpuState *s) {
+    static const uint32_t sizes[] = { 0x70u, 0x78u, 0x80u, 0x98u, 0xa4u, 0xa8u };
+    static int noted;
+    html_viewer_settle();
+    if (s_html_viewer.status != 0) return SCE_ERROR_UTILITY_INVALID_STATUS;
+    if (!utility_param_size_ok(A0, sizes, sizeof(sizes) / sizeof(sizes[0]))) return 0x80110004u;
+    const int more = MEM_R32(A0) >= 0x98u && (MEM_R32(A0 + HTML_VIEWER_OPTIONS) & HTML_VIEWER_OPTION_MORE);
+    if (!partition_block_record_free())
+        return hle_unmodelled_stop("sceUtilityHtmlViewerInitStart", "with every memory block record in use");
+    const uint32_t memory = alloc_block(more ? 0x480000u : 0x380000u);
+    if (memory == 0xffffffffu) return 0x800200d9u;   /* SCE_KERNEL_ERROR_MEMBLOCK_ALLOC_FAILED */
+    hle_htmlviewer_reset_locked();
+    s_html_viewer.param = A0;
+    s_html_viewer.memory = memory;
+    s_html_viewer.status = 1;
+    s_html_viewer.started = 1;
+    s_html_viewer.step_vcount = sr_display_vcount();
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: what sceUtilityHtmlViewer answers from a valid "
+                        "InitStart on\n");
+    }
+    return 0;
+}
+/* Tell the person once. 1 while the window shows it; 0 when nobody is there or another dialog, the
+ * game's own included, has the window. */
+static int html_viewer_open_notice(void) {
+    uint16_t text[MSGDIALOG_TEXT_MAX];
+    size_t n = 0;
+    for (; k_html_viewer_notice[n] && n + 1u < MSGDIALOG_TEXT_MAX; n++)
+        text[n] = (uint16_t)(unsigned char)k_html_viewer_notice[n];
+    text[n] = 0;
+    const int shown = !utility_slot_busy() && dialog_ui_host() && sr_dialog_ui_msg_open(text, 0, 0u, 0u, 0);
+    fprintf(stderr, "HTML_VIEWER_UNAVAILABLE: the game asked for the PSP's web browser, which Nakagawa doesn't "
+            "have; nothing was opened and it goes on as if the person had closed it (%s)\n",
+            shown ? "the window tells the player" : "no notice shown");
+    return shown;
+}
+static uint32_t h_HtmlViewerUpdate(CpuState *s) {
+    (void)s;
+    if (!s_html_viewer.started) return SCE_ERROR_UTILITY_WRONG_TYPE;
+    html_viewer_settle();
+    if (s_html_viewer.status != 2) return SCE_ERROR_UTILITY_INVALID_STATUS;
+    if (!s_html_viewer.told) {
+        s_html_viewer.told = 1;
+        s_html_viewer.notice = html_viewer_open_notice() != 0;
+        return 0;
+    }
+    if (s_html_viewer.notice && !sr_msgdialog_overlay_poll() && sr_msgdialog_overlay_active()) return 0;
+    s_html_viewer.notice = 0;
+    s_html_viewer.status = 3;
+    if (sr_guest_span_writable(s_html_viewer.param, 0x20u)) MEM_W32(s_html_viewer.param + 0x1cu, 0u);
+    return 0;
+}
+static uint32_t h_HtmlViewerStatus(CpuState *s) {
+    (void)s;
+    if (!s_html_viewer.started) return SCE_ERROR_UTILITY_WRONG_TYPE;
+    html_viewer_settle();
+    return (uint32_t)s_html_viewer.status;
+}
+static uint32_t h_HtmlViewerShutdown(CpuState *s) {
+    (void)s;
+    if (!s_html_viewer.started) return SCE_ERROR_UTILITY_WRONG_TYPE;
+    html_viewer_settle();
+    if (s_html_viewer.status != 3) return SCE_ERROR_UTILITY_INVALID_STATUS;
+    (void)free_block(s_html_viewer.memory);
+    s_html_viewer.memory = 0u;
+    s_html_viewer.status = 4;
+    s_html_viewer.step_vcount = sr_display_vcount();
+    return 0;
+}
 /* PSPAutotests tests/utility/dialog/sizes.expected: the message dialog accepts the 0x23c (V1),
  * 0x244 (V2) and 0x2c4 (V3) blocks and every other size from 0 to 0x800 is INVALID_PARAM_SIZE;
  * larger sizes are UNMEASURED and refused the same way. */
@@ -1162,12 +1313,11 @@ static uint32_t utility_storage_init(UtilityDialog *d, uint32_t param) {
 static uint32_t h_GamedataDialogInit(CpuState *s) { return utility_storage_init(&s_gamedata_dialog, A0); }
 /* The install itself is declined at its first Update (gamedata_install_decline, #3387). */
 UTILITY_DIALOG_HANDLERS(h_GamedataDialog, s_gamedata_dialog)
-/* sceUtilityHtmlViewerGetStatus and sceUtilityScreenshotGetStatus: the runtime has no HTML viewer
- * or screenshot dialog (their InitStart imports are not registered and stop the run), so neither
- * type can hold the dialog slot, and a GetStatus for a type that does not hold it is WRONG_TYPE.
- * pspautotests utility/dialog/status.expected and htmlviewer.expected (rev 1a9e6c31, recorded on
- * a PSP): "html=WRONG_TYPE shot=WRONG_TYPE" at boot, while a message dialog runs, and after it. */
-static uint32_t h_HtmlViewerStatus(CpuState *s) { (void)s; return SCE_ERROR_UTILITY_WRONG_TYPE; }
+/* sceUtilityScreenshotGetStatus: the runtime has no screenshot dialog (its InitStart import is not
+ * registered and stops the run), so that type never holds the dialog slot, and a GetStatus for a type
+ * that does not hold it is WRONG_TYPE. pspautotests utility/dialog/status.expected and
+ * htmlviewer.expected (rev 1a9e6c31, recorded on a PSP): "shot=WRONG_TYPE" at boot, while a message
+ * dialog runs, and after it. */
 static uint32_t h_ScreenshotStatus(CpuState *s) { (void)s; return SCE_ERROR_UTILITY_WRONG_TYPE; }
 static uint32_t h_SharingDialogInit(CpuState *s) { return utility_storage_init(&s_sharing_dialog, A0); }
 UTILITY_DIALOG_HANDLERS(h_SharingDialog, s_sharing_dialog)
@@ -1209,7 +1359,7 @@ static void utility_dialog_settle(UtilityDialog *d) {
         d->status = 0;
         d->param = 0;
         d->param_size = 0;
-        d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0;
+        d->work_started = d->work_done = d->aborted = d->updates = d->adhoc_pending = 0;
     }
 }
 void utility_slot_settle_locked(void) {
@@ -1537,6 +1687,7 @@ static uint32_t h_OskInitStart(CpuState *s) {
         s_osk_notice = OSK_NOTICE_NONE;                    /* and tells the person afresh */
     }
     dialog_unlock();
+    if (!claim) html_viewer_notice_gives_way();
     return claim;
 }
 
@@ -1633,7 +1784,10 @@ void hle_register_utility_dialog_handlers(void) {
     sr_hle_register(0x4aecd179, "sceUtilityGamedataInstallUpdate", h_GamedataDialogUpdate);
     sr_hle_register(0xb57e95d9, "sceUtilityGamedataInstallGetStatus", h_GamedataDialogStatus);
     sr_hle_register(0x32e32dcb, "sceUtilityGamedataInstallShutdownStart", h_GamedataDialogShutdown);
+    sr_hle_register(0xcdc3aa41u, "sceUtilityHtmlViewerInitStart", h_HtmlViewerInit);
     sr_hle_register(0xbda7d894, "sceUtilityHtmlViewerGetStatus", h_HtmlViewerStatus);
+    sr_hle_register(0x05afb9e4u, "sceUtilityHtmlViewerUpdate", h_HtmlViewerUpdate);
+    sr_hle_register(0xf5ce1134u, "sceUtilityHtmlViewerShutdownStart", h_HtmlViewerShutdown);
     sr_hle_register(0xd81957b7, "sceUtilityScreenshotGetStatus", h_ScreenshotStatus);
     sr_hle_register(0xc492f751, "sceUtilityGameSharingInitStart", h_SharingDialogInit);
     sr_hle_register(0x7853182d, "sceUtilityGameSharingUpdate", h_SharingDialogUpdate);
@@ -1676,6 +1830,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
         unload_prx_image(s_prx_images[0].base);
     memset(s_loaded_modules, 0, sizeof(s_loaded_modules));
     s_nloaded_modules = 0;
+    hle_unlinked_imports_reset();
     s_deferred_self_stop_uid = 0u;
     s_deferred_self_stop_thread_uid = 0u;
     s_last_prx_base = s_last_prx_entry = s_last_prx_stop = 0u;
@@ -1697,6 +1852,14 @@ void sr_hle_loadexec_reset_guest_state(void) {
 
     fpl_table_reset();
     vpl_table_reset();
+    tlspl_table_reset();
+    for (int i = 0; i < MSG_PIPE_MAX; i++) {
+        free(s_msg_pipes[i].data);
+        free(s_msg_pipes[i].waiters);
+    }
+    memset(s_msg_pipes, 0, sizeof s_msg_pipes);
+    memset(s_vtimers, 0, sizeof s_vtimers);
+    s_vtimer_in_handler = 0u;
     hle_sync_reset();
     mbx_table_reset();
     mutex_reset_all();
@@ -1705,7 +1868,6 @@ void sr_hle_loadexec_reset_guest_state(void) {
     s_callbacks = NULL;
     s_callbacks_len = 0u;
     s_callbacks_cap = 0u;
-    s_callback_dispatch_depth = 0;
     memset(s_memstick_callbacks, 0, sizeof(s_memstick_callbacks));
     s_memstick_callback_count = 0u;
     s_exit_cb_uid = 0u;
@@ -1731,18 +1893,14 @@ void sr_hle_loadexec_reset_guest_state(void) {
     for (size_t i = 0; i < sizeof(s_psmf_players) / sizeof(s_psmf_players[0]); i++) {
         psmf_player_release(&s_psmf_players[i]);
     }
-    for (unsigned i = 0; i < sizeof(s_atrac) / sizeof(s_atrac[0]); i++) {
-        atrac_release_decoder(&s_atrac[i]);
-        atrac_stream_window_free(&s_atrac[i]);
-        memset(&s_atrac[i], 0, sizeof(s_atrac[i]));
-    }
-    s_atrac_caps_configured = 0;
-    memset(s_atrac_slot_codec, 0, sizeof(s_atrac_slot_codec));
+    (void)mpeg_finish();
+    reset_atrac_slots();
     hle_atrac_context_reset();        /* the ATRAC context table's block went with the partition */
     hle_audio_guest_reset();
     hle_mp3_guest_reset();            /* sceMp3 handles, their decoders and the resource flag */
     hle_sas_guest_reset();
     hle_videocodec_guest_reset();     /* sceVideocodec, sceAudiocodec and the ME RAM model */
+    hle_mp4_guest_reset();            /* sceMp4 lifecycle state */
 
     sr_msgdialog_overlay_abandon();
     sr_savelist_overlay_abandon();

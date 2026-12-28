@@ -187,9 +187,10 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     if (free_clusters) *free_clusters = 0;
     return 1;
 }
-/* src/rt/hle.c supplies the guest clock and the console time zone for save times: a fixed
+void io_memstick_changed(void) {}
+/* src/rt/hle.c supplies the host clock and the console time zone for save times: a fixed
  * 2001-09-09 01:46:40 UTC and UTC here. */
-uint64_t sr_savedata_guest_rtc_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
+uint64_t sr_savedata_stamp_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
 int32_t sr_savedata_console_offset_minutes(void) { return 0; }
 /* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load
  * runs here. */
@@ -451,8 +452,14 @@ int __wrap_futimens(int fd, const struct timespec times[2]) {
 #if defined(LOAD_LOOKUP_FAULT) && !defined(_WIN32)
 /* Refuse all lookups of SLOT00, or just the first one, independent of the runner's uid. */
 static int g_load_lookup_fault, g_load_lookup_once;
+/* Refuse every open of the file with this name, as for one another program holds (#5893). */
+static const char *g_load_file_fault;
 int __real_openat(int dirfd, const char *path, int flags, ...);
 int __wrap_openat(int dirfd, const char *path, int flags, ...) {
+    if (g_load_file_fault && !(flags & O_DIRECTORY) && !strcmp(path, g_load_file_fault)) {
+        errno = EACCES;
+        return -1;
+    }
     if ((g_load_lookup_fault || g_load_lookup_once) && (flags & O_DIRECTORY) &&
         !strcmp(path, "ULUS99999SLOT00")) {
         g_load_lookup_once = 0;
@@ -1561,6 +1568,63 @@ static void check_load_lookup_cases(const char *base) {
               "%s recovered lookup keeps save bytes", names[i]);
     }
 
+    /* #5893: a file that is there but cannot be opened (EACCES) is an access error, never a
+     * missing save or a damaged one, and nothing is read. A file that is gone (ENOENT) stays
+     * missing. An empty fileName reads PARAM.SFO alone, and a NULL dataBuf only looks for the data
+     * file. */
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        static const struct { const char *held, *file; int buffer; } held_files[] = {
+            { "DATA.BIN", "DATA.BIN", 1 }, { "DATA.BIN", "DATA.BIN", 0 },
+            { "PARAM.SFO", "DATA.BIN", 1 }, { "PARAM.SFO", "", 1 } };
+        const uint32_t access = modes[i] == SD_READDATA ? 0x80110321u : 0x80110305u;
+        for (size_t j = 0; j < sizeof(held_files) / sizeof(held_files[0]); j++) {
+            set_save_request(root, modes[i], held_files[j].file);
+            if (held_files[j].buffer) sr_w32(PARAM + SDP_dataBufSize, 64u);
+            else sr_w32(PARAM + SDP_dataBuf, 0u);
+            set_guest_string(DATA, "SENTINEL");
+            g_load_file_fault = held_files[j].held;
+            uint32_t result = sr_savedata_execute(PARAM);
+            g_load_file_fault = NULL;
+            CHECK(result == access, "%s whose %s cannot be opened must return access error (case %u, 0x%08x)",
+                  names[i], held_files[j].held, (unsigned)j, result);
+            CHECK(!memcmp(SR_HOST(DATA), "SENTINEL", 8u) && read_file(data, content, sizeof(content)) &&
+                      !strcmp(content, "ORIGINAL"),
+                  "%s whose %s cannot be opened reads nothing and keeps the save", names[i],
+                  held_files[j].held);
+            result = sr_savedata_execute(PARAM);
+            CHECK(result == 0, "%s loads once %s can be opened again (0x%08x)", names[i],
+                  held_files[j].held, result);
+        }
+        for (int buffer = 0; buffer < 2; buffer++) {
+            set_save_request(root, modes[i], "NOFILE.BIN");
+            if (buffer) sr_w32(PARAM + SDP_dataBufSize, 64u);
+            else sr_w32(PARAM + SDP_dataBuf, 0u);
+            uint32_t result = sr_savedata_execute(PARAM);
+            CHECK(result == (modes[i] == SD_READDATA ? 0x80110329u : 0x80110309u),
+                  "%s of a data file that is not there stays missing (0x%08x)", names[i], result);
+        }
+    }
+    {
+        /* A PARAM.SFO that is short stays a damaged save. */
+        char sfo[700];
+        snprintf(sfo, sizeof(sfo), "%s/PARAM.SFO", slot);
+        snprintf(held, sizeof(held), "%s/PARAM.held", root);
+        CHECK(rename(sfo, held) == 0 && write_file(sfo, "short"), "a short PARAM.SFO is planted");
+        uint32_t result = run_load(root, "DATA.BIN", content, sizeof(content));
+        CHECK(result == 0x80110306u, "LOAD beside a short PARAM.SFO stays damaged (0x%08x)", result);
+        CHECK(rename(held, sfo) == 0, "the whole PARAM.SFO is put back");
+        snprintf(held, sizeof(held), "%s.held", slot);
+        /* The held PARAM.SFO protects the save: it may be an encrypted one. */
+        g_load_file_fault = "PARAM.SFO";
+        result = run_save(root, "DATA.BIN", "ATTACK");
+        CHECK(result == 0x80110385u, "SAVE over a PARAM.SFO that cannot be opened is refused (0x%08x)", result);
+        result = run_mode(root, SD_DELETE, "DATA.BIN");
+        g_load_file_fault = NULL;
+        CHECK(result == 0x80110345u && read_file(data, content, sizeof(content)) &&
+                  !strcmp(content, "ORIGINAL"),
+              "DELETE of a save whose PARAM.SFO cannot be opened is refused (0x%08x)", result);
+    }
+
     /* An explicit LISTLOAD entry must remain selectable when its lookup is unknown. Other
      * present entries remain selectable by focus/name. */
     set_save_request(root, SD_SAVE, "DATA.BIN");
@@ -1769,6 +1833,22 @@ static void check_listing_lookup_cases(const char *base) {
     g_load_lookup_fault = 0;
     CHECK(read_file(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
           "LISTSAVE onto the inaccessible row keeps its bytes (0x%08x)", result);
+
+    /* #5893: the lookup fails only while the in-window list opens. The person saves to the row
+     * shown as unavailable, and the save it replaces is kept as a copy. */
+    char kept[760];
+    snprintf(kept, sizeof(kept), "%s/PSP/SAVEDATA/ULUS99999SLOT00/.nakagawa-kept-replaced-DATA.BIN", root);
+    CHECK(!exists_no_follow(kept), "no copy is kept before the choice");
+    g_load_lookup_fault = 1;
+    count = sr_savedata_list_rows(PARAM, 0x600u, &list_mode, rows, 4, &focus);
+    g_load_lookup_fault = 0;
+    CHECK(count == 2 && list_mode == SD_LISTSAVE && !strcmp(rows[0].when, "Unavailable"),
+          "LISTSAVE shows SLOT00 as unavailable (%d rows)", count);
+    result = sr_savedata_execute_list_choice(PARAM, 0x600u, "SLOT00");
+    CHECK(result == 0 && read_file(data, content, sizeof(content)) && !strcmp(content, "NEWDATA"),
+          "LISTSAVE onto the row shown as unavailable saves (0x%08x)", result);
+    CHECK(read_file(kept, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
+          "the save behind the row shown as unavailable is kept as a copy");
 #else
     (void)base;
     printf("SKIP: listing lookup fault requires the POSIX descriptor backend\n");
@@ -1960,8 +2040,8 @@ static int fat_read(const char *path, char *out, size_t cap) {
     return 1;
 }
 
-/* SDMC has no replacing rename IPC. Each automatic list overwrite still keeps exactly one
- * copy per member, the version just before (as the PC keeps), not one more copy per save. */
+/* Automatic list overwrites keep what the PC keeps on SDMC too: the first version they replaced
+ * and the newest three (#6008), not one more copy per save. */
 static void check_fat_list_overwrites(const char *root) {
     char slot[1200], kept[1300], text[32];
     snprintf(slot, sizeof(slot), "%s" FAT_SLOT, root);
@@ -1969,17 +2049,20 @@ static void check_fat_list_overwrites(const char *root) {
     CHECK(make_dir(root), "FAT stick root");
     unsetenv("SR_SAVEDATA_LIST_SELECT");
     CHECK(run_save(root, "DATA.BIN", "ONE") == 0, "FAT SAVE before the list overwrites");
-    static const char *const again[] = { "UNO", "DOS", "TRES", "CUATRO" };
+    static const char *const again[] = { "UNO", "DOS", "TRES", "CUATRO", "CINCO" };
     for (size_t i = 0; i < sizeof(again) / sizeof(again[0]); i++)
         CHECK(run_fat_listsave(root, again[i]) == 0, "FAT automatic LISTSAVE %s", again[i]);
-    CHECK(run_load(root, "DATA.BIN", text, sizeof(text)) == 0 && !strcmp(text, "CUATRO"),
+    CHECK(run_load(root, "DATA.BIN", text, sizeof(text)) == 0 && !strcmp(text, "CINCO"),
           "FAT LOAD after the list overwrites returns the last one (%s)", text);
-    CHECK(fat_read(kept, text, sizeof(text)) && !strcmp(text, "TRES"),
+    CHECK(fat_read(kept, text, sizeof(text)) && !strcmp(text, "ONE"),
+          "FAT keeps the first version a list overwrite replaced (%s)", text);
+    snprintf(kept, sizeof(kept), "%s/.nakagawa-kept-replaced.5-DATA.BIN", slot);
+    CHECK(fat_read(kept, text, sizeof(text)) && !strcmp(text, "CUATRO"),
           "FAT keeps the version just before the last list overwrite (%s)", text);
-    CHECK(fat_count(slot, ".nakagawa-kept-") == fat_count(slot, ".nakagawa-kept-replaced-") &&
-              fat_count(slot, ".nakagawa-kept-replaced-DATA.BIN") == 1,
-          "FAT list overwrites keep one replaced copy per member (%d kept, %d replaced)",
-          fat_count(slot, ".nakagawa-kept-"), fat_count(slot, ".nakagawa-kept-replaced-"));
+    CHECK(fat_count(slot, ".nakagawa-kept-") == 8 && fat_count(slot, ".nakagawa-kept-replaced") == 8 &&
+              fat_count(slot, ".nakagawa-kept-replaced.2-") == 0,
+          "FAT list overwrites keep four replaced copies of both members (%d kept, %d replaced)",
+          fat_count(slot, ".nakagawa-kept-"), fat_count(slot, ".nakagawa-kept-replaced"));
 }
 
 /* The save lock: a second operation while one holds it is refused, and runs once it is free. */
@@ -2149,7 +2232,8 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     if (free_clusters) *free_clusters = 0;
     return 1;
 }
-uint64_t sr_savedata_guest_rtc_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
+void io_memstick_changed(void) {}
+uint64_t sr_savedata_stamp_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
 int32_t sr_savedata_console_offset_minutes(void) { return 0; }
 /* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load
  * runs here. */
@@ -2325,6 +2409,27 @@ static void check_load_lookup_windows(void) {
               "%s Windows recovered lookup loads original bytes (0x%08x)", names[i], result);
         CHECK(read_wide(data, content, sizeof(content)) && !strcmp(content, "ORIGINAL"),
               "%s Windows recovered lookup keeps save bytes", names[i]);
+    }
+
+    /* #5893: another program holds the data file, then PARAM.SFO, open with no sharing. */
+    for (size_t i = 0; i < 2u * sizeof(modes) / sizeof(modes[0]); i++) {
+        const uint32_t held_mode = modes[i / 2u];
+        const wchar_t *member = i % 2u ? L"PARAM.SFO" : L"DATA.BIN";
+        wchar_t file[MAX_PATH];
+        _snwprintf(file, MAX_PATH, L"%ls\\%ls", slot, member);
+        file[MAX_PATH - 1] = 0;
+        HANDLE holder = CreateFileW(file, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(holder != INVALID_HANDLE_VALUE, "%s Windows holds %ls", names[i / 2u], member);
+        uint32_t result = run_mode(held_mode, "DATA.BIN", "SENTINEL");
+        CHECK(result == (held_mode == SD_READDATA ? 0x80110321u : 0x80110305u) &&
+                  !memcmp(SR_HOST(DATA), "SENTINEL", 8u),
+              "%s Windows with %ls held returns access error (0x%08x)", names[i / 2u], member, result);
+        if (holder != INVALID_HANDLE_VALUE) CloseHandle(holder);
+        result = run_mode(held_mode, "NOFILE.BIN", NULL);
+        CHECK(result == (held_mode == SD_READDATA ? 0x80110329u : 0x80110309u),
+              "%s Windows data file that is not there stays missing (0x%08x)", names[i / 2u], result);
+        CHECK(run_mode(held_mode, "DATA.BIN", NULL) == 0, "%s Windows loads once %ls is released",
+              names[i / 2u], member);
     }
 
     /* A second, healthy save proves an inaccessible explicit entry need not eclipse another
@@ -2843,7 +2948,7 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             self.assertEqual((saves / "ULUS99999SLOT01" / "DATA.BIN").read_bytes(), b"SECOND")
             self.assertTrue((slot / kept).is_file(), "LISTSAVE lost the intervening save")
             self.assertEqual((slot / kept).read_bytes(), b"ORIGINAL")
-            self.assertIn(f"as {kept} (the version an automatic list overwrite replaced)", run.stderr)
+            self.assertIn(f"as {kept} (the version a save replaced that nobody was shown)", run.stderr)
 
     @unittest.skipIf(os.name == "nt", "POSIX descriptor cases run in the WSL POSIX lane")
     def test_posix_open_and_symlink_regressions(self):
@@ -3121,8 +3226,12 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             "    if (!f) return 0;\n"
         )
         # host_read_whole (the whole-file read LOAD and PARAM.SFO use) names its failure result.
-        whole_block = read_block.replace("return 0;", "return HOST_READ_FAILED;")
-        unsafe_whole = unsafe_read.replace("return 0;", "return HOST_READ_FAILED;")
+        whole_block = (
+            read_block.replace("return 0;", "return HOST_READ_FAILED;", 1)
+            .replace("return 0;", "return HOST_READ_NO_ACCESS;")
+            .replace("    if (st != SR_CD_OK", "    if (st == SR_CD_NOT_FOUND) return HOST_READ_NOT_FOUND;\n"
+                     "    if (st != SR_CD_OK"))
+        unsafe_whole = unsafe_read.replace("return 0;", "return HOST_READ_NO_ACCESS;")
         write_block = WRITE_OPEN_BLOCK
         unsafe_write = UNSAFE_WRITE_OPEN
         self.assertIn(write_block, original_savedata)

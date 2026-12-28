@@ -935,8 +935,256 @@ static void pause_test_allow_pad(SDL_JoystickID id) {
         s_pad_filter_ids[s_pad_filter_count++] = id;
 }
 
+/* A keyboard whose only key is Tab (the menu over a running game, #5853). */
+static bool s_running_claim_test_tab;
+static const bool *running_claim_test_keys(int *count) {
+    static bool keys[SDL_SCANCODE_COUNT];
+    keys[SDL_SCANCODE_TAB] = s_running_claim_test_tab;
+    *count = SDL_SCANCODE_COUNT;
+    return keys;
+}
+
 #define PAUSE_CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "pause_input_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
+
+/* #2576: a joystick SDL has no layout for is nothing to the game, and a controller once
+ * gamecontrollerdb.txt has a line for it: its buttons, hat and axes reach the game as any other
+ * pad's do. Without the file it stays nothing. */
+static void pause_test_mapped_joystick(int *passed) {
+    int ok = *passed;
+    const char *path = "selftest_gamecontrollerdb.txt";
+    char line[256], guid[33], diag[160] = "";
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_UNKNOWN;
+    desc.vendor_id = 0x1234;
+    desc.product_id = 0x5679;
+    desc.naxes = 3;
+    desc.nbuttons = 6;
+    desc.nhats = 1;
+    desc.name = "Nakagawa selftest unknown joystick";
+    SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick *joy = id ? SDL_OpenJoystick(id) : NULL;
+    PAUSE_CHECK(joy != NULL, "no virtual joystick: %s", SDL_GetError());
+    if (joy) {
+        pause_test_allow_pad(id);
+        (void)remove(path);
+        PAUSE_CHECK(pad_mappings_load(path) == 0, "a missing gamecontrollerdb.txt loaded something");
+        SDL_SetJoystickVirtualButton(joy, 3, true);
+        PAUSE_CHECK(!(pause_test_sample() & NK_PSP_BTN_CROSS_BIT) && !s_pad && !SDL_IsGamepad(id),
+                    "a joystick with no layout played");
+        SDL_SetJoystickVirtualButton(joy, 3, false);
+        SDL_GUIDToString(SDL_GetJoystickGUID(joy), guid, sizeof(guid));
+        snprintf(line, sizeof(line), "%s,Selftest,a:b3,b:b0,dpup:h0.1,leftx:a1,lefty:a0~,"
+                                     "lefttrigger:a2,platform:%s,", guid, SDL_GetPlatform());
+        PAUSE_CHECK(nk_pad_mappings_save(path, line, diag, sizeof(diag)) == NK_OK, "no file: %s", diag);
+        PAUSE_CHECK(pad_mappings_load(path) == 1, "its line was not taken");
+        (void)remove(path);
+        SDL_SetJoystickVirtualAxis(joy, 2, -32768);
+        (void)pause_test_sample();
+        PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id, "the joystick is no controller yet");
+        SDL_SetJoystickVirtualButton(joy, 3, true);
+        PAUSE_CHECK(pause_test_sample() & NK_PSP_BTN_CROSS_BIT, "its bottom button is not Cross");
+        SDL_SetJoystickVirtualButton(joy, 3, false);
+        SDL_SetJoystickVirtualHat(joy, 0, SDL_HAT_UP);
+        SDL_SetJoystickVirtualAxis(joy, 1, 32767);
+        SDL_SetJoystickVirtualAxis(joy, 0, -32768);
+        const uint32_t moved = pause_test_sample();
+        uint8_t lx = 0, ly = 0;
+        sdl3vk_analog(&lx, &ly);
+        PAUSE_CHECK((moved & NK_PSP_BTN_UP_BIT) && !(moved & (NK_PSP_BTN_CROSS_BIT | NK_PSP_BTN_LTRIGGER_BIT)),
+                    "its hat, or a trigger at rest, reads as %#x", (unsigned)moved);
+        PAUSE_CHECK(lx > 240 && ly > 240, "its stick reads %u, %u", (unsigned)lx, (unsigned)ly);
+        SDL_SetJoystickVirtualAxis(joy, 2, 32767);
+        PAUSE_CHECK(pause_test_sample() & NK_PSP_BTN_LTRIGGER_BIT, "its trigger is not L");
+        SDL_CloseJoystick(joy);
+    }
+    if (id) SDL_DetachVirtualJoystick(id);
+    (void)pause_test_sample();
+    (void)sdl3vk_take_pause_request();
+    PAUSE_CHECK(s_pad == NULL, "the unplugged joystick stayed open");
+    *passed = ok;
+}
+
+/* Pause in background (#5865), with made-up focus events, a clock the test moves and a stand-in
+ * for the focus SDL reports now. */
+static uint64_t s_focus_test_now;
+static bool s_focus_test_ours;
+static uint64_t focus_test_clock(void) { return s_focus_test_now; }
+static bool focus_test_ours(void) { return s_focus_test_ours; }
+
+static void focus_test_push(Uint32 type) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = type;
+    SDL_PushEvent(&ev);
+}
+
+/* One poll `ms` after the last one; returns the pause request it left. */
+static int focus_test_poll(unsigned ms) {
+    s_focus_test_now += ms * 1000000ull;
+    (void)pause_test_sample();
+    return sdl3vk_take_pause_request();
+}
+
+/* The window gets the focus and loses it, one poll each. */
+static void focus_test_leave(void) {
+    focus_test_push(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    (void)focus_test_poll(16);
+    focus_test_push(SDL_EVENT_WINDOW_FOCUS_LOST);
+    (void)focus_test_poll(16);
+}
+
+static void focus_test_setting(const char *value) {
+    profile_test_setenv("SR_PAUSE_IN_BACKGROUND", value);
+    focus_pause_apply_setting();
+}
+
+static int pause_focus_test(SDL_Joystick *joy, uint32_t cross) {
+    enum { NONE = SDL3VK_PAUSE_REQUEST_NONE, LEFT = SDL3VK_PAUSE_REQUEST_FOCUS_LOST };
+    const int hidden = s_window_hidden, android = s_host_android;
+    const Uint32 lost = SDL_EVENT_WINDOW_FOCUS_LOST, gained = SDL_EVENT_WINDOW_FOCUS_GAINED;
+    PauseTestSink sink = {0};
+    int ok = 1;
+    s_focus_clock_ns = focus_test_clock;
+    s_focus_is_ours = focus_test_ours;
+    s_focus_test_ours = false;
+    s_window_hidden = 0;
+    s_host_android = 0;
+
+    /* Off: unset, empty and 0. A held click and the aim are let go either way. */
+    const char *const off[] = {NULL, "", "0"};
+    for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+        focus_test_setting(off[i]);
+        focus_test_leave();
+        PAUSE_CHECK(focus_test_poll(5000) == NONE, "the setting is off (%zu), yet a loss asked", i);
+    }
+    /* A hidden window and Android never ask. */
+    s_window_hidden = 1;
+    focus_test_setting("1");
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "a hidden window asked for the pause");
+    s_window_hidden = 0;
+    s_host_android = 1;
+    focus_test_setting("1");
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "Android asked for the pause");
+    s_host_android = 0;
+
+    /* A window that never had the focus: its loss is not the player leaving. */
+    focus_test_setting("1");
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "a game that never had the focus asked");
+    focus_test_push(lost);
+    PAUSE_CHECK(focus_test_poll(16) == NONE && focus_test_poll(5000) == NONE,
+                "a loss without a focus before it asked");
+
+    /* Longer than the moment: asked once, at the moment's end and not before. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(383) == NONE, "the pause was asked for before the moment was over");
+    PAUSE_CHECK(focus_test_poll(17) == LEFT, "a loss that lasted did not ask for the pause");
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "one loss asked twice");
+    focus_test_push(lost);
+    PAUSE_CHECK(focus_test_poll(16) == NONE && focus_test_poll(5000) == NONE,
+                "a second loss event of the same absence asked again");
+    /* Back and away again: a new loss, a new request. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(400) == LEFT, "the second loss did not ask");
+
+    /* Back within the moment, also when one late poll sees both. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(200) == NONE, "asked after half the moment");
+    focus_test_push(gained);
+    PAUSE_CHECK(focus_test_poll(250) == NONE && focus_test_poll(5000) == NONE, "a short loss asked");
+    focus_test_push(lost);
+    focus_test_push(gained);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE && focus_test_poll(5000) == NONE,
+                "a loss and its return in one late poll asked");
+    /* A dialog that blocked the thread: the return comes a little after the poll that saw the loss. */
+    focus_test_push(lost);
+    PAUSE_CHECK(focus_test_poll(60000) == NONE, "the wait began before the poll that saw the loss");
+    focus_test_push(gained);
+    PAUSE_CHECK(focus_test_poll(100) == NONE && focus_test_poll(5000) == NONE,
+                "the return after a blocking dialog did not cancel the request");
+    /* The focus is in a window of this process: nobody left. */
+    focus_test_leave();
+    s_focus_test_ours = true;
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "the game's own window counted as another one");
+    s_focus_test_ours = false;
+
+    /* A request not taken yet ends with the return; the player's own stays and wins. */
+    focus_test_leave();
+    s_focus_test_now += 400000000ull;
+    (void)pause_test_sample();
+    focus_test_push(gained);
+    PAUSE_CHECK(focus_test_poll(16) == NONE, "a request outlived the return");
+    focus_test_leave();
+    pause_test_key(SDLK_F1, false);
+    PAUSE_CHECK(focus_test_poll(400) == SDL3VK_PAUSE_REQUEST_USER, "the loss replaced the player's own request");
+    focus_test_leave();
+    pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
+    PAUSE_CHECK(focus_test_poll(400) == SDL3VK_PAUSE_REQUEST_PAD_LOST, "the loss replaced the lost controller's request");
+
+    /* A refused request is asked again while the player is away, and not once they are back. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(400) == LEFT, "the loss before the retry did not ask");
+    sdl3vk_retry_focus_pause();
+    PAUSE_CHECK(focus_test_poll(200) == NONE && focus_test_poll(200) == LEFT, "the retry did not wait a moment and ask");
+    focus_test_push(gained);
+    (void)focus_test_poll(16);
+    sdl3vk_retry_focus_pause();
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "a retry after the return asked");
+
+    /* The menu is open: leaving asks for nothing, nor does resuming while still away. */
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    focus_test_push(lost);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "leaving with the menu open asked");
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "resuming away from the window asked");
+    /* The menu opens within the moment after the loss. */
+    focus_test_leave();
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    PAUSE_CHECK(focus_test_poll(100) == NONE, "a menu opened after the loss was asked for again");
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "the loss before the menu asked after it");
+
+    /* An accepted request is asked again as well, until the menu it opened ends that. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(400) == LEFT, "the loss before the menu did not ask");
+    sdl3vk_retry_focus_pause();
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "an open menu was asked for again");
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "the retry before the menu asked after it");
+
+    /* What is held: a click is let go at the loss with the setting on and off, and a gamepad
+     * button, which SDL still reports, stays the game's until the menu opens. */
+    for (int on = 0; on < 2; on++) {
+        focus_test_setting(on ? "1" : "0");
+        focus_test_push(gained);
+        (void)focus_test_poll(16);
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        (void)focus_test_poll(16);
+        s_mouse_held = 1u;
+        focus_test_push(lost);
+        (void)focus_test_poll(16);
+        PAUSE_CHECK(s_mouse_held == 0 && (sdl3vk_buttons() & cross),
+                    "a loss changed what is held (setting %d)", on);
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        (void)focus_test_poll(16);
+    }
+    /* Back in the window: without the focus a mouse aims at nothing (mouse_aim_selftest). */
+    focus_test_push(gained);
+    (void)focus_test_poll(16);
+
+    s_window_hidden = hidden;
+    s_host_android = android;
+    focus_test_setting(NULL);
+    s_focus_clock_ns = focus_clock_ns_default;
+    s_focus_is_ours = focus_is_ours_default;
+    s_pause_request = NONE;
+    (void)sdl3vk_take_pad_pulses();
+    return ok;
+}
 
 int sdl3vk_pause_input_selftest(void) {
     int ok = 1;
@@ -967,8 +1215,7 @@ int sdl3vk_pause_input_selftest(void) {
     }
     if (s_pad) {
         const SDL_JoystickID previous_id = SDL_GetGamepadID(s_pad);
-        SDL_CloseGamepad(s_pad);
-        s_pad = NULL;
+        pad_close_all();
         PAUSE_CHECK(previous_id && SDL_GetGamepadFromID(previous_id) == NULL,
                     "the pre-existing gamepad is still open");
     }
@@ -1178,14 +1425,141 @@ int sdl3vk_pause_input_selftest(void) {
     (void)pause_test_sample();
     (void)sdl3vk_take_pad_pulses();
 
-    /* Losing the open pad asks for the pause, and a pad still connected takes over: it was
-     * passed by when it arrived, since one was open then. */
+    /* The claim of a menu over a running game (#5853). A Square tap waiting for the game as
+     * the menu opens is gone, not delivered as it closes; what is held then, and what is
+     * pressed in the menu and still held at its end, stays hidden until it is let go; Tab in the
+     * menu is not fast forward, and is again once the menu is closed. */
+    const uint32_t square = gamepad_button(SDL_GAMEPAD_BUTTON_WEST);
+    sink = (PauseTestSink){0};
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    PAUSE_CHECK(pause_test_sample() & cross, "cross is not held before the running game's menu");
+    s_button_pulse |= square;
+    s_pad_pulse |= square;
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    sdl3vk_claim_over_running_game();
+    PAUSE_CHECK(sdl3vk_buttons() == 0, "a held button shows through the running game's menu");
+    s_running_claim_test_tab = true;
+    s_key_state_fn = running_claim_test_keys;
+    for (int i = 0; i < 3; i++) {
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, i != 1);
+        PAUSE_CHECK(pause_test_sample() == 0 && sdl3vk_take_pad_pulses() == 0,
+                    "the running game saw a button of the menu (sample %d)", i);
+        PAUSE_CHECK(!ace_ff_requested(), "Tab held in the menu asked for fast forward");
+    }
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(sdl3vk_buttons() == 0 && sdl3vk_take_pad_pulses() == 0,
+                "a tap from before the menu reached the game as it closed");
+    PAUSE_CHECK(pause_test_sample() == 0, "a button held in the menu became a press");
+    PAUSE_CHECK(ace_ff_requested(), "Tab does nothing after the menu closed");
+    s_running_claim_test_tab = false;
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, false);
+    (void)pause_test_sample();
+    s_key_state_fn = NULL;
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, true);
+    PAUSE_CHECK(pause_test_sample() & circle, "circle pressed after the menu is not seen");
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, false);
+    (void)pause_test_sample();
+    (void)sdl3vk_take_pad_pulses();
+    /* The next claim, a pause's, keeps the game's waiting press for it again. */
+    s_button_pulse |= circle;
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    (void)pause_test_sample();
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(sdl3vk_buttons() == circle, "a pause dropped a press the game had not sampled");
+    (void)pause_test_sample();
+    (void)sdl3vk_take_pad_pulses();
+
+    PAUSE_CHECK(pause_focus_test(joy, cross), "the focus cases failed");
+
+    /* A second controller plays too (#4982). It is opened as it arrives, and the pad in use
+     * stays the one that was. Its press reaches the game and makes it the pad in use, and the
+     * game reads both pads at once: a button either holds, and the stick of the pad that pushes
+     * it furthest, so the other pad's drift does not move it. */
     SDL_JoystickID id2 = SDL_AttachVirtualJoystick(&desc);
     SDL_Joystick *joy2 = id2 ? SDL_OpenJoystick(id2) : NULL;
     if (id2) pause_test_allow_pad(id2);
     PAUSE_CHECK(joy2 != NULL, "a second virtual gamepad is unavailable: %s", SDL_GetError());
     (void)pause_test_sample();
     PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id, "a second pad arriving replaced the open one");
+    PAUSE_CHECK(id2 && SDL_GetGamepadFromID(id2) != NULL, "a second controller was not opened as it arrived");
+    PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "a second controller arriving asked for the pause");
+    if (joy2) {
+        SDL_SetJoystickVirtualButton(joy2, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        PAUSE_CHECK(pause_test_sample() & cross, "the second controller's press did not reach the game");
+        PAUSE_CHECK(sdl3vk_pad_in_use() == id2, "the controller pressed last is not the pad in use");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, true);
+        const uint32_t both = pause_test_sample();
+        PAUSE_CHECK((both & cross) && (both & circle), "the game does not read both controllers at once");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, false);
+        SDL_SetJoystickVirtualButton(joy2, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        PAUSE_CHECK((pause_test_sample() & (cross | circle)) == 0, "released buttons of two controllers still show");
+        SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 3000);
+        SDL_SetJoystickVirtualAxis(joy2, SDL_GAMEPAD_AXIS_LEFTX, SDL_JOYSTICK_AXIS_MIN);
+        (void)pause_test_sample();
+        sdl3vk_analog(&lx, &ly);
+        PAUSE_CHECK(lx < 64, "one controller's pushed stick gave way to the other's drift (lx %u)", lx);
+        SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 0);
+        SDL_SetJoystickVirtualAxis(joy2, SDL_GAMEPAD_AXIS_LEFTX, 0);
+        (void)pause_test_sample();
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        PAUSE_CHECK((pause_test_sample() & cross) && sdl3vk_pad_in_use() == id,
+                    "the first controller's press did not make it the pad in use again");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        /* The other way round, so the push wins whichever controller SDL lists last. */
+        SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, SDL_JOYSTICK_AXIS_MIN);
+        SDL_SetJoystickVirtualAxis(joy2, SDL_GAMEPAD_AXIS_LEFTX, 3000);
+        (void)pause_test_sample();
+        sdl3vk_analog(&lx, &ly);
+        PAUSE_CHECK(lx < 64, "the first controller's pushed stick gave way to the second's drift (lx %u)", lx);
+        SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 0);
+        SDL_SetJoystickVirtualAxis(joy2, SDL_GAMEPAD_AXIS_LEFTX, 0);
+        (void)pause_test_sample();
+        (void)sdl3vk_take_pad_pulses();
+    }
+    /* Unplugging a controller not in use closes it, with no pause and no change of pad. */
+    SDL_JoystickID id3 = SDL_AttachVirtualJoystick(&desc);
+    if (id3) pause_test_allow_pad(id3);
+    (void)pause_test_sample();
+    PAUSE_CHECK(id3 && SDL_GetGamepadFromID(id3) != NULL, "a third controller was not opened as it arrived");
+    if (id3) SDL_DetachVirtualJoystick(id3);
+    (void)pause_test_sample();
+    PAUSE_CHECK(id3 && SDL_GetGamepadFromID(id3) == NULL, "the unplugged controller stayed open");
+    PAUSE_CHECK(sdl3vk_pad_in_use() == id, "unplugging a controller not in use moved the use");
+    PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                "unplugging a controller not in use asked for the pause");
+
+    /* A stick pushed halfway makes its pad the pad in use, as a press does, so a controller
+     * steered with and never pressed is the one whose loss pauses the game (#4982). A stick
+     * short of halfway, as a resting pad's drift, does not. */
+    SDL_JoystickID id4 = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick *joy4 = id4 ? SDL_OpenJoystick(id4) : NULL;
+    if (id4) pause_test_allow_pad(id4);
+    (void)pause_test_sample();
+    PAUSE_CHECK(joy4 != NULL && SDL_GetGamepadFromID(id4) != NULL,
+                "a fourth controller was not opened as it arrived");
+    if (joy4) {
+        SDL_SetJoystickVirtualAxis(joy4, SDL_GAMEPAD_AXIS_LEFTY, NK_PAD_IN_USE_AXIS - 1);
+        (void)pause_test_sample();
+        PAUSE_CHECK(sdl3vk_pad_in_use() == id, "a stick short of halfway made its pad the pad in use");
+        SDL_SetJoystickVirtualAxis(joy4, SDL_GAMEPAD_AXIS_LEFTY, -NK_PAD_IN_USE_AXIS);
+        (void)pause_test_sample();
+        PAUSE_CHECK(sdl3vk_pad_in_use() == id4, "the controller steered with is not the pad in use");
+        SDL_CloseJoystick(joy4);
+        SDL_DetachVirtualJoystick(id4);
+        (void)pause_test_sample();
+        PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_PAD_LOST,
+                    "losing the controller steered with did not ask for the pause");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        PAUSE_CHECK((pause_test_sample() & cross) && sdl3vk_pad_in_use() == id,
+                    "the first controller's press after the loss did not make it the pad in use");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        (void)pause_test_sample();
+        (void)sdl3vk_take_pad_pulses();
+    }
+
+    /* Losing the pad in use asks for the pause, and a pad still connected takes over. */
     SDL_CloseJoystick(joy);
     SDL_DetachVirtualJoystick(id);
     (void)pause_test_sample();
@@ -1204,6 +1578,7 @@ int sdl3vk_pause_input_selftest(void) {
     }
     PAUSE_CHECK(s_pad == NULL, "the removed pad stayed open");
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_PAD_LOST, "losing the pad did not ask for the pause");
+    pause_test_mapped_joystick(&ok);
 
     /* Moving to the background pauses the guest and treats the window as minimized (#3444). */
     SDL_Event bg;
@@ -1431,6 +1806,73 @@ static void aim_test_stick(uint8_t *lx, uint8_t *ly) {
     sdl3vk_analog(lx, ly);
 }
 
+/* One steady movement of 0.4 s to the right, `speed` counts a second (960 are a full push), from a
+ * mouse with `rate` reports a second. The game reads at the start of every frame,
+ * and again `second` ns later unless that is 0. Counts how often the direction begins (the nub
+ * leaves the middle, or `button` goes down) and how long after the last report it is let go. */
+typedef struct AimSteady { int begins; uint64_t release_ns; } AimSteady;
+static AimSteady aim_test_steady(unsigned speed, unsigned rate, uint64_t frame, uint64_t second,
+                                 uint32_t button) {
+    const uint64_t start = aim_test_now + 1000000000ull, gap = 1000000000ull / rate;
+    const uint64_t length = 400000000ull;
+    AimSteady got = {0, UINT64_MAX};
+    uint64_t report = start + 3000000ull, last_report = 0;
+    bool held = false;
+    aim_test_step = 0;
+    aim_reset();
+    for (int read = 0; read < 2000; read++) {
+        const uint64_t at = start + (uint64_t)(second ? read / 2 : read) * frame +
+                            (second && (read & 1) ? second : 0u);
+        if (at > start + length + 200000000ull) break;
+        for (; report <= at && report < start + length; report += gap) {
+            aim_test_motion((float)speed / (float)rate, 0.0f);
+            last_report = report;
+        }
+        aim_test_now = at;
+        uint8_t lx, ly;
+        const uint32_t buttons = pause_test_sample();
+        sdl3vk_analog(&lx, &ly);
+        const bool now = button ? (buttons & button) != 0u : lx > 128;
+        if (now && !held) got.begins++;
+        if (!now && held) got.release_ns = at - last_report;
+        held = now;
+    }
+    if (held) got.release_ns = UINT64_MAX;
+    aim_test_step = AIM_REFERENCE_POLL_NS;
+    return got;
+}
+
+/* What a game can do with its reads: once or twice a frame at 60 and at 30 pictures a second, 120
+ * pictures, fast forward, and a loop that reads every millisecond. The slower movement is just
+ * over the press point, where uneven measurements would let go. In fast forward they are uneven
+ * (one or two reports of the slowest mouse), so it is not asked for there. */
+static int aim_test_steady_all(uint32_t button) {
+    static const unsigned rates[] = {125u, 250u, 500u, 1000u};
+    static const uint64_t reads[][2] = {
+        {16666667ull, 0ull}, {16666667ull, 1500000ull}, {16666667ull, 2000000ull},
+        {16666667ull, 3400000ull}, {33333333ull, 2000000ull}, {8333333ull, 0ull},
+        {8333333ull, 2000000ull}, {3000000ull, 0ull}, {1000000ull, 0ull}};
+    int ok = 1;
+    for (size_t i = 0; i < sizeof reads / sizeof reads[0]; i++) {
+        /* A stop is seen by the second measurement after it at the latest. */
+        const uint64_t frame = reads[i][0];
+        const uint64_t limit = 2u * (frame > AIM_REFERENCE_POLL_NS ? frame : AIM_REFERENCE_POLL_NS);
+        for (size_t k = 0; k < 2u * (sizeof rates / sizeof rates[0]); k++) {
+            const unsigned rate = rates[k / 2u], speed = (k & 1u) ? 500u : 800u;
+            if (speed == 500u && frame < 8000000ull) continue;
+            const AimSteady got = aim_test_steady(speed, rate, frame, reads[i][1], button);
+            if (got.begins == 1 && got.release_ns <= limit) continue;
+            fprintf(stderr, "mouse_aim_selftest: %s, %u counts/s in %u reports/s, a read every %.1f ms and again after "
+                    "%.1f ms: one movement began %d times and ended after %.1f ms\n",
+                    button ? "a button" : "the PSP stick", speed, rate, (double)frame / 1e6,
+                    (double)reads[i][1] / 1e6, got.begins,
+                    got.release_ns == UINT64_MAX ? -1.0 : (double)got.release_ns / 1e6);
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
 static int sdl3vk_mouse_aim_selftest(void) {
     int ok = 1;
     if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
@@ -1492,6 +1934,16 @@ static int sdl3vk_mouse_aim_selftest(void) {
         SDL_PushEvent(&lost);
         aim_test_stick(&lx, &ly);
         AIM_CHECK(lx == 128 && ly == 128, "a focus loss left the nub at %u,%u", lx, ly);
+        /* Until the focus is back the pointer is free, and a mouse that passes over the window
+         * aims at nothing. */
+        aim_test_motion(16.0f, 16.0f);
+        aim_test_stick(&lx, &ly);
+        AIM_CHECK(lx == 128 && ly == 128, "without the focus the mouse moved the nub to %u,%u", lx, ly);
+        AIM_CHECK(aim_test_grab_last == 0 && !s_mouse_captured, "without the focus the pointer is kept");
+        lost.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+        SDL_PushEvent(&lost);
+        aim_test_stick(&lx, &ly);
+        AIM_CHECK(aim_test_grab_last == 1 && s_mouse_captured, "the pointer was not taken again");
     }
 
     /* While the overlay has the input the mouse is the overlay's, and nothing it did is
@@ -1544,8 +1996,9 @@ static int sdl3vk_mouse_aim_selftest(void) {
     }
 
     /* The nub follows the hand's speed, not the frame rate: the same movement over twice the
-     * time is half the deflection, a frame hitch is not a saturated nub, polls faster than
-     * 1/240 s count as 1/240 s, and a stall throws its movement away. */
+     * time is half the deflection, a frame hitch is not a saturated nub, a poll that comes too
+     * soon keeps the nub and leaves its counts for the next, and a stall throws its movement
+     * away. */
     {
         aim_reset();
         aim_test_stick(&lx, &ly);                 /* first poll after a reset: one reference poll */
@@ -1560,13 +2013,22 @@ static int sdl3vk_mouse_aim_selftest(void) {
         aim_test_step = 1000000ull;
         aim_test_motion(2.0f, 0.0f);
         aim_test_stick(&lx, &ly);
-        AIM_CHECK(lx == 128 + 63, "1 ms poll: 2 counts gave %u, expected %d", lx, 128 + 63);
+        AIM_CHECK(lx == 128 + 15, "1 ms poll: the nub went to %u, expected to stay at %d", lx, 128 + 15);
+        aim_test_step = AIM_REFERENCE_POLL_NS - 1000000ull;
+        aim_test_motion(6.0f, 0.0f);
+        aim_test_stick(&lx, &ly);
+        AIM_CHECK(lx == 128 + 63, "after it: 2 and 6 counts gave %u, expected %d", lx, 128 + 63);
         aim_test_step = AIM_STALL_NS + 1;
         aim_test_motion(40.0f, 40.0f);
         aim_test_stick(&lx, &ly);
         AIM_CHECK(lx == 128 && ly == 128, "a stall's movement reached the game (%u,%u)", lx, ly);
         aim_test_step = AIM_REFERENCE_POLL_NS;
     }
+
+    /* One steady movement moves the PSP stick once, however often the game reads and however
+     * seldom the mouse reports, and a mouse that stops lets it go in time (#1791). */
+    ok = aim_test_steady_all(0u) && ok;
+    aim_reset();
 
     /* SR_PADSCRIPT drives the pad by script: aiming is off and the pointer is not grabbed,
      * and it comes back when the script ends. */
@@ -1630,6 +2092,305 @@ static int sdl3vk_mouse_aim_selftest(void) {
     if (ok) printf("mouse_aim_selftest: OK\n");
     return ok;
 }
+
+/* ---- the second stick's buttons (#1791); no Vulkan needed -------------------------------
+ * A virtual controller's right stick, and the mouse, press the profile's PSP buttons through
+ * the real event path: what the game reads is the button, and the nub stays its own. */
+#define STICK_CHECK(cond, ...) do { if (!(cond)) { \
+    fprintf(stderr, "second_stick_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
+
+static bool second_test_use(const NkInputProfile *profile, const char *path) {
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN] = {0};
+    if (nk_input_profile_save(profile, path, diag, sizeof(diag)) != NK_OK) {
+        fprintf(stderr, "second_stick_selftest: profile save failed: %s\n", diag);
+        return false;
+    }
+    profile_test_setenv("NK_INPUT_PROFILE", path);
+    sdl3vk_reset_input_profile();
+    sdl3vk_init_input_profile();
+    return true;
+}
+
+static uint32_t second_test_push(SDL_Joystick *joy, int x, int y) {
+    SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHTX, (Sint16)x);
+    SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHTY, (Sint16)y);
+    return pause_test_sample();
+}
+
+static void second_test_event(Uint32 type) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = type;
+    SDL_PushEvent(&ev);
+}
+
+static int sdl3vk_second_stick_selftest(void) {
+    static const int push[NK_PSP_STICK_DIR_COUNT][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
+    static const NkPspButton target[NK_PSP_STICK_DIR_COUNT] = {
+        NK_PSP_BTN_TRIANGLE, NK_PSP_BTN_CROSS, NK_PSP_BTN_LEFT, NK_PSP_BTN_RIGHT};
+    static const int diagonals[4][2] = {{0, 2}, {0, 3}, {1, 2}, {1, 3}};
+    const char *tmp_profile = "selftest_second_stick_profile.json";
+    int ok = 1;
+    uint32_t bit[NK_PSP_STICK_DIR_COUNT], all = 0u;
+    uint8_t lx = 0, ly = 0;
+    NkInputProfile custom;
+    SDL_VirtualJoystickDesc desc;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        fprintf(stderr, "second_stick_selftest: SDL gamepad subsystem unavailable: %s\n", SDL_GetError());
+        return 0;
+    }
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+    desc.button_mask = (1u << (SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1)) - 1u;
+    desc.name = "Nakagawa second stick selftest pad";
+    if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+    s_pad_filter_on = 1;
+    s_pad_filter_count = 0;
+    s_aim_clock_ns = aim_test_clock;
+    s_aim_relative_mode = aim_test_grab;
+    aim_test_step = AIM_REFERENCE_POLL_NS;
+    aim_test_grab_calls = 0;
+    aim_test_grab_result = true;
+    SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick *joy = id ? SDL_OpenJoystick(id) : NULL;
+    STICK_CHECK(joy != NULL, "no virtual gamepad: %s", SDL_GetError());
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) all |= bit[d] = nk_psp_button_bitmask(target[d]);
+    if (joy) {
+        pause_test_allow_pad(id);
+        /* Off (the default): a pushed second stick is nothing to the game. */
+        nk_input_profile_init_default(&custom);
+        ok = second_test_use(&custom, tmp_profile) && ok;
+        (void)pause_test_sample();
+        STICK_CHECK(second_test_push(joy, 32767, 32767) == 0u, "off: the second stick pressed a button");
+        (void)second_test_push(joy, 0, 0);
+
+        for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++)
+            custom.second_stick.control[d] = (uint8_t)(target[d] + 1);
+        ok = second_test_use(&custom, tmp_profile) && ok;
+        (void)pause_test_sample();
+        for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+            const uint32_t held = second_test_push(joy, push[d][0] * 32000, push[d][1] * 32000);
+            sdl3vk_analog(&lx, &ly);
+            STICK_CHECK(held == bit[d], "direction %d gave %#x, expected %#x", d, (unsigned)held, (unsigned)bit[d]);
+            STICK_CHECK(lx == 128 && ly == 128, "direction %d moved the nub to %u,%u", d, lx, ly);
+            STICK_CHECK(second_test_push(joy, 0, 0) == 0u, "direction %d stayed held", d);
+        }
+        for (int i = 0; i < 4; i++) {
+            const int a = diagonals[i][0], b = diagonals[i][1];
+            const uint32_t held = second_test_push(joy, push[b][0] * 23170, push[a][1] * 23170);
+            STICK_CHECK(held == (bit[a] | bit[b]), "diagonal %d,%d gave %#x", a, b, (unsigned)held);
+        }
+        /* From one diagonal to the opposite side in one poll: nothing stays, nothing is lost. */
+        STICK_CHECK(second_test_push(joy, -32000, 0) == bit[2], "a quick change kept or lost a button");
+        (void)second_test_push(joy, 0, 0);
+
+        /* A press shorter than the time between two reads of the game still reaches it. */
+        {
+            int quit = 0;
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHTX, 32000);
+            poll_input(&quit);
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHTX, 0);
+            poll_input(&quit);
+            STICK_CHECK(sdl3vk_buttons() == bit[3], "a short push was lost");
+            sdl3vk_consume_button_pulses();
+            STICK_CHECK(sdl3vk_buttons() == 0u, "a short push stayed held");
+        }
+        /* The controller's own d-pad wins over the opposite direction. */
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_DPAD_LEFT, true);
+        STICK_CHECK(second_test_push(joy, 32000, 0) == NK_PSP_BTN_LEFT_BIT, "Left and Right are both down");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_DPAD_LEFT, false);
+        STICK_CHECK(pause_test_sample() == bit[3], "the stick's Right did not come back after Left");
+        (void)second_test_push(joy, 0, 0);
+
+        /* The focus goes while a direction is held: let go at once, and no new press before the
+         * stick was back in the middle. */
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "no press before the focus loss");
+        second_test_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+        STICK_CHECK(pause_test_sample() == 0u, "the focus loss left a direction held");
+        second_test_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
+        STICK_CHECK(pause_test_sample() == 0u, "the held stick pressed again as the focus came back");
+        (void)second_test_push(joy, 0, 0);
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "a new push after the focus loss is lost");
+
+        /* The overlay takes the input with a direction held: hidden, and hidden until let go. */
+        {
+            PauseTestSink sink = {0};
+            sdl3vk_set_input_claim(pause_test_sink, &sink);
+            STICK_CHECK(pause_test_sample() == 0u, "a direction reached the game through the claim");
+            sdl3vk_set_input_claim(NULL, NULL);
+            STICK_CHECK(pause_test_sample() == 0u, "the held direction became a press after the claim");
+            (void)second_test_push(joy, 0, 0);
+            STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "a push after the claim is lost");
+        }
+        /* The on-screen keyboard has the pad to itself, and the stick that is still pushed as it
+         * closes presses nothing until it was back in the middle. */
+        STICK_CHECK(pause_test_sample() == bit[3], "no press before the keyboard opens");
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+        STICK_CHECK((pause_test_sample() & all) == 0u, "a direction reached the game through the keyboard");
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+        for (int i = 0; i < 3; i++)
+            STICK_CHECK((pause_test_sample() & all) == 0u, "the held stick pressed as the keyboard closed (%d)", i);
+        (void)second_test_push(joy, 0, 0);
+        /* A push is play with the controller (#5860): the touch pad hides, as at its buttons. */
+        STICK_CHECK(s_touch_pad_controller, "the controller is not one the touch pad yields to");
+        s_touch_pad_yields = 0;
+        (void)pause_test_sample();
+        STICK_CHECK(!s_touch_pad_yields, "a stick at rest hides the touch pad");
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "a push after the keyboard is lost");
+        STICK_CHECK(s_touch_pad_yields, "a push of the second stick leaves the touch pad shown");
+        (void)second_test_push(joy, 0, 0);
+        /* So is a push on another open controller (#4982), at once, though it makes that one the
+         * pad in use: its second stick presses, and either of its sticks hides the touch pad. */
+        {
+            const SDL_JoystickID other_id = SDL_AttachVirtualJoystick(&desc);
+            SDL_Joystick *other = other_id ? SDL_OpenJoystick(other_id) : NULL;
+            if (other_id) pause_test_allow_pad(other_id);
+            s_touch_pad_yields = 0;
+            (void)pause_test_sample();
+            STICK_CHECK(other && sdl3vk_pad_in_use() == id && !s_touch_pad_yields,
+                        "no second controller beside the first: %s", SDL_GetError());
+            if (other) {
+                STICK_CHECK(second_test_push(other, 32000, 0) == bit[3],
+                            "the other controller's first push is lost");
+                STICK_CHECK(sdl3vk_pad_in_use() == other_id && s_touch_pad_yields,
+                            "the other controller's push is no use of it");
+                (void)second_test_push(other, 0, 0);
+                s_touch_pad_yields = 0;
+                SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 32000);
+                (void)pause_test_sample();
+                STICK_CHECK(sdl3vk_pad_in_use() == id && s_touch_pad_yields,
+                            "steering with the other controller leaves the touch pad shown");
+                SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 0);
+                (void)pause_test_sample();
+                SDL_CloseJoystick(other);
+            }
+            if (other_id) SDL_DetachVirtualJoystick(other_id);
+            (void)pause_test_sample();
+            STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "the first controller's push is lost");
+        }
+        s_touch_pad_yields = 0;
+        /* A script drives the pad alone. */
+        profile_test_setenv("SR_PADSCRIPT", "synthetic_script_active");
+        STICK_CHECK((pause_test_sample() & all) == 0u, "SR_PADSCRIPT: the second stick pressed a button");
+        profile_test_setenv("SR_PADSCRIPT", NULL);
+
+        /* The controller is unplugged with a direction held, and another one comes that is already
+         * pushed: nothing is held, and its first push counts once it was in the middle. */
+        (void)second_test_push(joy, 0, 0);
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "no press before the unplugging");
+        SDL_CloseJoystick(joy);
+        SDL_DetachVirtualJoystick(id);
+        STICK_CHECK(pause_test_sample() == 0u && !s_pad, "the unplugged controller left a direction held");
+        (void)sdl3vk_take_pause_request();
+        id = SDL_AttachVirtualJoystick(&desc);
+        joy = id ? SDL_OpenJoystick(id) : NULL;
+        if (id) pause_test_allow_pad(id);
+        STICK_CHECK(joy != NULL, "no second virtual gamepad: %s", SDL_GetError());
+    }
+    if (joy) {
+        STICK_CHECK(second_test_push(joy, 32000, 0) == 0u, "a controller that came pushed pressed a button");
+        (void)second_test_push(joy, 0, 0);
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "the new controller's push is lost");
+        (void)second_test_push(joy, 0, 0);
+
+        /* The stick and the mouse ask for opposite ways of the D-pad: only one is down. */
+        custom.aim.mouse = custom.aim.second_stick = true;
+        ok = second_test_use(&custom, tmp_profile) && ok;
+        aim_reset();
+        (void)pause_test_sample();
+        aim_test_motion(-16.0f, 0.0f);
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "the mouse's Left is down beside the stick's Right");
+        (void)second_test_push(joy, 0, 0);
+        aim_test_motion(-16.0f, 0.0f);
+        STICK_CHECK(pause_test_sample() == bit[2], "the mouse's Left did not come back after the stick");
+        custom.aim.mouse = custom.aim.second_stick = false;
+
+        /* The nub on the right stick: the left one is the second. */
+        custom.axes[NK_PSP_AXIS_ANALOG_X].host_axis = NK_HOST_AXIS_RIGHTX;
+        custom.axes[NK_PSP_AXIS_ANALOG_Y].host_axis = NK_HOST_AXIS_RIGHTY;
+        ok = second_test_use(&custom, tmp_profile) && ok;
+        STICK_CHECK(second_test_push(joy, 32000, 0) == 0u, "the nub's stick pressed a button");
+        (void)second_test_push(joy, 0, 0);
+        SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 32000);
+        STICK_CHECK(pause_test_sample() == bit[3], "the left stick is not the second one");
+        SDL_CloseJoystick(joy);
+    }
+    if (id) SDL_DetachVirtualJoystick(id);
+    (void)pause_test_sample();
+    (void)sdl3vk_take_pause_request();
+
+    /* The mouse presses the same buttons and leaves the nub alone; still, it lets go. */
+    nk_input_profile_init_default(&custom);
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++)
+        custom.second_stick.control[d] = (uint8_t)(target[d] + 1);
+    custom.aim.mouse = true;
+    custom.aim.second_stick = true;
+    ok = second_test_use(&custom, tmp_profile) && ok;
+    aim_reset();
+    (void)pause_test_sample();
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        aim_test_motion((float)push[d][0] * 16.0f, (float)push[d][1] * 16.0f);
+        const uint32_t held = pause_test_sample();
+        sdl3vk_analog(&lx, &ly);
+        STICK_CHECK(held == bit[d], "the mouse's direction %d gave %#x", d, (unsigned)held);
+        STICK_CHECK(lx == 128 && ly == 128, "the mouse moved the nub as well (%u,%u)", lx, ly);
+        STICK_CHECK(pause_test_sample() == 0u, "a still mouse holds direction %d", d);
+    }
+    STICK_CHECK(s_mouse_captured, "the pointer is not the game's");
+    second_test_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+    (void)pause_test_sample();
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == 0u && !s_mouse_captured, "without the focus the mouse still plays");
+    second_test_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    (void)pause_test_sample();
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == bit[3] && s_mouse_captured, "the mouse did not come back with the focus");
+
+    /* With no button chosen the mouse has nothing to press, and the pointer stays free. */
+    memset(custom.second_stick.control, 0, sizeof custom.second_stick.control);
+    ok = second_test_use(&custom, tmp_profile) && ok;
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == 0u && !s_mouse_captured, "the pointer is taken with no button to press");
+    custom.second_stick.control[NK_PSP_STICK_RIGHT] = (uint8_t)(target[NK_PSP_STICK_RIGHT] + 1);
+    ok = second_test_use(&custom, tmp_profile) && ok;
+    (void)pause_test_sample();
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == bit[3] && s_mouse_captured, "one chosen button is not enough for the mouse");
+
+    /* One steady movement is one press, however often the game reads (#1791). */
+    ok = aim_test_steady_all(bit[3]) && ok;
+
+    /* A window that closed without the focus says nothing about the next one: its mouse plays. */
+    second_test_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+    (void)pause_test_sample();
+    sdl3vk_shutdown();
+    (void)pause_test_sample();
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == bit[3] && s_mouse_captured, "the next window's mouse is dead");
+
+    profile_test_use_defaults();
+    remove(tmp_profile);
+    sdl3vk_reset_input_profile();
+    aim_reset();
+    s_aim_clock_ns = aim_clock_ns_default;
+    s_aim_relative_mode = aim_relative_mode_default;
+    s_mouse_captured = false;
+    s_pad_filter_on = 0;
+    s_pad_filter_count = 0;
+    s_second_buttons = 0u;
+    nk_input_gate_init(&s_gate);
+    s_button_pulse = s_pad_pulse = 0;
+    s_buttons = 0;
+    s_lx = s_ly = 128;
+    s_pad_present = 0;
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    if (ok) printf("second_stick_selftest: OK\n");
+    return ok;
+}
+#undef STICK_CHECK
 #undef AIM_CHECK
 
 /* ---- mouse buttons selftest (#1791); no Vulkan needed ----------------------------------
@@ -1749,6 +2510,8 @@ static int sdl3vk_mouse_buttons_selftest(void) {
         SDL_PushEvent(&lost);
         seen = mbtn_test_sample(&lx, &ly);
         MBTN_CHECK(seen == 0 && s_mouse_held == 0, "a focus loss left the click held (0x%x)", seen);
+        lost.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+        SDL_PushEvent(&lost);
     }
 
     /* Not mouse buttons: a button past the second side button, a tap or a pen that SDL
@@ -2005,8 +2768,8 @@ static int sdl3vk_text_keys_selftest(void) {
     tkey_set(SDL_SCANCODE_RETURN, false);
     (void)mbtn_test_sample(&lx, &ly);
 
-    /* Real event pairs, through poll_input, with the OSK owning the keyboard. ENTER is
-     * the queue action the GUI dispatches as selecting the highlighted cell. */
+    /* Real event pairs, through poll_input, with the OSK owning the keyboard. A letter set to
+     * Cross types once per press and once per auto-repeat, and selects nothing (#5932). */
     sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
     for (int remap = 0; remap <= 1; remap++) {
         if (remap) s_input_profile.psp_keys[NK_PSP_BTN_CROSS].primary = SDL_SCANCODE_V;
@@ -2019,25 +2782,26 @@ static int sdl3vk_text_keys_selftest(void) {
         seen = mbtn_test_sample(&lx, &ly);
         int n = sdl3vk_take_key_events(kev, 8);
         TKEY_CHECK(seen == 0, "%s Cross reached the guest (0x%x)", letter, seen);
-        TKEY_CHECK(n == 1 && kev[0].key == SDL3VK_KEY_ENTER,
-                   "%s Cross: expected one select and no text, got %d event(s), first %d",
+        TKEY_CHECK(n == 1 && kev[0].key == SDL3VK_KEY_TEXT && kev[0].codepoint == (uint32_t)letter[0],
+                   "%s Cross: expected its letter and no select, got %d event(s), first %d",
                    letter, n, n > 0 ? kev[0].key : -1);
 
         tkey_event(sc, key, SDL_KMOD_LSHIFT, true, true);
         tkey_text(remap ? "V" : "X");
         seen = mbtn_test_sample(&lx, &ly);
         n = sdl3vk_take_key_events(kev, 8);
-        TKEY_CHECK(seen == 0 && n == 0, "%s Cross repeat: guest=0x%x, queued %d event(s)",
+        TKEY_CHECK(seen == 0 && n == 1 && kev[0].key == SDL3VK_KEY_TEXT &&
+                       kev[0].codepoint == (remap ? 'V' : 'X'), "%s Cross repeat: guest=0x%x, queued %d event(s)",
                    letter, seen, n);
         tkey_event(sc, key, SDL_KMOD_NONE, false, false);
     }
     {
         static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; int want; } pad[] = {
-            { SDL_SCANCODE_Q,      SDLK_Q,      "q", SDL3VK_KEY_CASE },
-            { SDL_SCANCODE_Z,      SDLK_Z,      "z", SDL3VK_KEY_ESCAPE },
-            { SDL_SCANCODE_RETURN, SDLK_RETURN, NULL, SDL3VK_KEY_TAB },
+            { SDL_SCANCODE_Q,      SDLK_Q,      "q", SDL3VK_KEY_TEXT },
+            { SDL_SCANCODE_Z,      SDLK_Z,      "z", SDL3VK_KEY_TEXT },
+            { SDL_SCANCODE_RETURN, SDLK_RETURN, NULL, SDL3VK_KEY_ENTER },
             { SDL_SCANCODE_UP,     SDLK_UP,     NULL, SDL3VK_KEY_UP },
-            { SDL_SCANCODE_A,      SDLK_A,      "a", SDL3VK_KEY_NONE },  /* Square has no OSK action */
+            { SDL_SCANCODE_A,      SDLK_A,      "a", SDL3VK_KEY_TEXT },
         };
         for (size_t i = 0; i < sizeof pad / sizeof pad[0]; i++) {
             Sdl3VkKeyEvent kev[8];
@@ -2046,7 +2810,7 @@ static int sdl3vk_text_keys_selftest(void) {
             tkey_event(pad[i].sc, pad[i].key, SDL_KMOD_NONE, false, false);
             seen = mbtn_test_sample(&lx, &ly);
             const int n = sdl3vk_take_key_events(kev, 8);
-            TKEY_CHECK(seen == 0 && (pad[i].want ? n == 1 && kev[0].key == pad[i].want : n == 0),
+            TKEY_CHECK(seen == 0 && n == 1 && kev[0].key == pad[i].want,
                        "bound key %d: guest=0x%x, queued %d event(s), first %d, expected %d",
                        pad[i].sc, seen, n, n > 0 ? kev[0].key : -1, pad[i].want);
         }
@@ -2083,7 +2847,7 @@ static int sdl3vk_text_keys_selftest(void) {
     nk_input_profile_init_default(&s_input_profile);
     {
         const SDL_Keymod sh = SDL_KMOD_LSHIFT;
-        const TkeyWant select[] = { { SDL3VK_KEY_ENTER, 0 } };
+        const TkeyWant typed_x[] = { { SDL3VK_KEY_TEXT, 'x' } };
         /* Android soft keyboard: SDLInputConnection.updateText sends each ASCII character as a
          * made-up key-down and key-up (SDL_SendKeyboardUnicodeKey, raw 0; Shift around a
          * capital), then the whole string as one text (nativeCommitText). One commit "zx",
@@ -2139,7 +2903,7 @@ static int sdl3vk_text_keys_selftest(void) {
         tkey_text("x");
         tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 0x2D);
         (void)mbtn_test_sample(&lx, &ly);
-        TKEY_CHECK(tkey_queued("windows (key-down, text, key-up)", select, 1), "see above");
+        TKEY_CHECK(tkey_queued("windows (key-down, text, key-up)", typed_x, 1), "see above");
         /* X11 without an input method: one X11_HandleKeyEvent sends the key-down (raw: the X
          * keycode) and its text; the key-up comes later. */
         tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 53);
@@ -2147,13 +2911,12 @@ static int sdl3vk_text_keys_selftest(void) {
         (void)mbtn_test_sample(&lx, &ly);
         tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 53);
         (void)mbtn_test_sample(&lx, &ly);
-        TKEY_CHECK(tkey_queued("x11 without an input method (key-down and text, key-up later)", select, 1),
+        TKEY_CHECK(tkey_queued("x11 without an input method (key-down and text, key-up later)", typed_x, 1),
                    "see above");
         /* X11 with an input method: a key it takes sends no key-down (X11_XFilterEvent); its
          * commit comes as text alone, which types. */
         tkey_text("x");
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant typed_x[] = { { SDL3VK_KEY_TEXT, 'x' } };
         TKEY_CHECK(tkey_queued("x11 with an input method (text alone)", typed_x, 1), "see above");
 
         /* Android hardware keyboard: SDLActivity.handleKeyEvent sends the key-down (raw: the
@@ -2167,50 +2930,36 @@ static int sdl3vk_text_keys_selftest(void) {
             tkey_text("x");
             tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 52);
             seen = mbtn_test_sample(&lx, &ly);
-            TKEY_CHECK(tkey_queued(seq, select, 1) && seen == 0, "%s: guest 0x%x", seq, seen);
+            TKEY_CHECK(tkey_queued(seq, typed_x, 1) && seen == 0, "%s: guest 0x%x", seq, seen);
         }
 
-        /* The drop's bounds: a different character after the key types; a text after its key-up
-         * types; the same character committed later with no key types. */
-        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 52);
-        tkey_text("y");
-        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 52);
-        tkey_text("x");
-        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 52);
-        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 52);
-        tkey_text("x");
-        (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant bounds[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 'y' }, { SDL3VK_KEY_TEXT, 'x' },
-                                    { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 'x' } };
-        TKEY_CHECK(tkey_queued("drop bounds (other character; text after the key-up)", bounds, 5), "see above");
-
-        /* A dead key bound in the profile (here the grave key as Cross): it acts on its
-         * key-down; the character it composes with the next key types. */
+        /* A dead key bound in the profile (here the grave key as Cross) presses nothing;
+         * the character it composes with the next key types. Some platforms give it no key code. */
         s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = SDL_SCANCODE_GRAVE;
-        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, true, false, 0x29);
-        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, false, false, 0x29);
+        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_UNKNOWN, SDL_KMOD_NONE, true, false, 0x29);
+        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_UNKNOWN, SDL_KMOD_NONE, false, false, 0x29);
         tkey_raw_event(SDL_SCANCODE_E, SDLK_E, SDL_KMOD_NONE, true, false, 0x12);
         tkey_text("\xC3\xA8");
         tkey_raw_event(SDL_SCANCODE_E, SDLK_E, SDL_KMOD_NONE, false, false, 0x12);
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant dead[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 0xE8u } };
-        TKEY_CHECK(tkey_queued("dead key bound (key-down, key-up, no text)", dead, 2), "see above");
-        /* The same dead key held while the next key composes the accent alone (space): that
-         * key's key-down ends the drop, so its "`" types. */
+        const TkeyWant dead[] = { { SDL3VK_KEY_TEXT, 0xE8u } };
+        TKEY_CHECK(tkey_queued("dead key bound (key-down, key-up, no text)", dead, 1), "see above");
+        /* The same dead key held while the next key composes the accent alone (space). */
         tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, true, false, 0x29);
         tkey_raw_event(SDL_SCANCODE_SPACE, SDLK_SPACE, SDL_KMOD_NONE, true, false, 0x39);
         tkey_text("`");
         tkey_raw_event(SDL_SCANCODE_SPACE, SDLK_SPACE, SDL_KMOD_NONE, false, false, 0x39);
         tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, false, false, 0x29);
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant dead_held[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, '`' } };
-        TKEY_CHECK(tkey_queued("dead key bound and held (key-down, next key's key-down, text)", dead_held, 2),
+        const TkeyWant dead_held[] = { { SDL3VK_KEY_TEXT, '`' } };
+        TKEY_CHECK(tkey_queued("dead key bound and held (key-down, next key's key-down, text)", dead_held, 1),
                    "see above");
         nk_input_profile_init_default(&s_input_profile);
 
         /* A profile binding keypad 2 as Cross (raw: the Windows scan code 0x50). With NumLock on
          * the platform types "2" (WM_CHAR, XLookupString, commitText), 0, 1 or 3 polls after the
-         * key-down: it selects and the 2 is not typed. */
+         * key-down: it types and selects nothing. */
+        const TkeyWant kp_two[] = { { SDL3VK_KEY_TEXT, '2' } };
         s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = SDL_SCANCODE_KP_2;
         for (int gap = 0; gap <= 3; gap += gap ? 2 : 1) {
             char seq[80];
@@ -2220,15 +2969,15 @@ static int sdl3vk_text_keys_selftest(void) {
             tkey_text("2");
             tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NUM, false, false, 0x50);
             (void)mbtn_test_sample(&lx, &ly);
-            TKEY_CHECK(tkey_queued(seq, select, 1), "see above");
+            TKEY_CHECK(tkey_queued(seq, kp_two, 1), "see above");
         }
-        /* NumLock off: keypad 2 is Down and types nothing, so nothing is armed, and a 2 that
+        /* NumLock off: keypad 2 types nothing, so it keeps its button, and a 2 that
          * then arrives (an input method's commit, before the key is let go) types. */
         tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NONE, true, false, 0x50);
         tkey_text("2");
         tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NONE, false, false, 0x50);
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant kp_off[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, '2' } };
+        const TkeyWant kp_off[] = { { SDL3VK_KEY_SELECT, 0 }, { SDL3VK_KEY_TEXT, '2' } };
         TKEY_CHECK(tkey_queued("keypad 2 bound, NumLock off (acts, a later 2 types)", kp_off, 2), "see above");
         /* An unbound keypad digit still types. */
         tkey_raw_event(SDL_SCANCODE_KP_5, SDLK_KP_5, SDL_KMOD_NUM, true, false, 0x4C);
@@ -2239,7 +2988,7 @@ static int sdl3vk_text_keys_selftest(void) {
         TKEY_CHECK(tkey_queued("keypad 5 unbound, NumLock on (types)", kp_unbound, 1), "see above");
 
         /* The keypad operators type their signs with or without NumLock. A Cross binding
-         * selects the highlighted cell once without typing the sign, even across polls. */
+         * types the sign once and selects nothing, even across polls. */
         static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; } kp_ops[] = {
             { SDL_SCANCODE_KP_DIVIDE,   SDLK_KP_DIVIDE,   "/" },
             { SDL_SCANCODE_KP_MULTIPLY, SDLK_KP_MULTIPLY, "*" },
@@ -2259,14 +3008,165 @@ static int sdl3vk_text_keys_selftest(void) {
                     tkey_text(kp_ops[op].text);
                     tkey_event(kp_ops[op].sc, kp_ops[op].key, mod, false, false);
                     (void)mbtn_test_sample(&lx, &ly);
-                    TKEY_CHECK(tkey_queued(seq, select, 1), "see above");
+                    const TkeyWant sign[] = { { SDL3VK_KEY_TEXT, (uint32_t)kp_ops[op].text[0] } };
+                    TKEY_CHECK(tkey_queued(seq, sign, 1), "see above");
                 }
             }
         }
         nk_input_profile_init_default(&s_input_profile);
 
-        /* A Windows input method composing: the editing keys still edit and a bound key does
-         * not act. (X11's XIM sends no key-down for a key it takes.) */
+        /* A whole name, Shift and Space included, types as it is spelled under the standard
+         * controls, and under a profile that sets its letters, Space and both Shift keys to the
+         * buttons that would select, cancel and finish (#5932). */
+        for (int profile = 0; profile <= 1; profile++) {
+            static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; } name[] = {
+                { SDL_SCANCODE_Z, SDLK_Z, "Z" }, { SDL_SCANCODE_A, SDLK_A, "a" },
+                { SDL_SCANCODE_X, SDLK_X, "x" }, { SDL_SCANCODE_SPACE, SDLK_SPACE, " " },
+                { SDL_SCANCODE_W, SDLK_W, "w" }, { SDL_SCANCODE_A, SDLK_A, "a" },
+                { SDL_SCANCODE_S, SDLK_S, "s" },
+            };
+            TkeyWant want[7];
+            if (profile) {
+                s_input_profile.psp_keys[NK_PSP_BTN_CROSS].primary = SDL_SCANCODE_A;
+                s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = SDL_SCANCODE_RSHIFT;
+                s_input_profile.psp_keys[NK_PSP_BTN_CIRCLE].primary = SDL_SCANCODE_LSHIFT;
+                s_input_profile.psp_keys[NK_PSP_BTN_CIRCLE].secondary = SDL_SCANCODE_S;
+                s_input_profile.psp_keys[NK_PSP_BTN_START].primary = SDL_SCANCODE_SPACE;
+                s_input_profile.psp_keys[NK_PSP_BTN_START].secondary = SDL_SCANCODE_CAPSLOCK;
+            }
+            for (size_t i = 0; i < 7; i++) {
+                const SDL_Keymod mod = i == 0 ? sh : SDL_KMOD_NONE;
+                if (i == 0) {
+                    tkey_event(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, sh, true, false);
+                    tkey_event(SDL_SCANCODE_RSHIFT, SDLK_RSHIFT, SDL_KMOD_SHIFT, true, false);
+                    tkey_event(SDL_SCANCODE_CAPSLOCK, SDLK_CAPSLOCK, SDL_KMOD_SHIFT, true, false);
+                }
+                tkey_event(name[i].sc, name[i].key, mod, true, false);
+                tkey_text(name[i].text);
+                tkey_event(name[i].sc, name[i].key, mod, false, false);
+                if (i == 0) {
+                    tkey_event(SDL_SCANCODE_CAPSLOCK, SDLK_CAPSLOCK, SDL_KMOD_SHIFT, false, false);
+                    tkey_event(SDL_SCANCODE_RSHIFT, SDLK_RSHIFT, sh, false, false);
+                    tkey_event(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL_KMOD_NONE, false, false);
+                }
+                want[i] = (TkeyWant){ SDL3VK_KEY_TEXT, (uint32_t)name[i].text[0] };
+            }
+            seen = mbtn_test_sample(&lx, &ly);
+            TKEY_CHECK(tkey_queued(profile ? "Zax was, other controls" : "Zax was, standard controls", want, 7) &&
+                           seen == 0, "the name did not type as spelled (guest 0x%x)", seen);
+            nk_input_profile_init_default(&s_input_profile);
+        }
+
+        /* The editing keys keep their meaning whatever button they are set to. */
+        {
+            static const struct { SDL_Scancode sc; SDL_Keycode key; int want; } edits[] = {
+                { SDL_SCANCODE_UP, SDLK_UP, SDL3VK_KEY_UP },
+                { SDL_SCANCODE_DOWN, SDLK_DOWN, SDL3VK_KEY_DOWN },
+                { SDL_SCANCODE_LEFT, SDLK_LEFT, SDL3VK_KEY_LEFT },
+                { SDL_SCANCODE_RIGHT, SDLK_RIGHT, SDL3VK_KEY_RIGHT },
+                { SDL_SCANCODE_HOME, SDLK_HOME, SDL3VK_KEY_HOME },
+                { SDL_SCANCODE_END, SDLK_END, SDL3VK_KEY_END },
+                { SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, SDL3VK_KEY_BACKSPACE },
+                { SDL_SCANCODE_DELETE, SDLK_DELETE, SDL3VK_KEY_BACKSPACE },
+                { SDL_SCANCODE_RETURN, SDLK_RETURN, SDL3VK_KEY_ENTER },
+                { SDL_SCANCODE_KP_ENTER, SDLK_KP_ENTER, SDL3VK_KEY_ENTER },
+                { SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL3VK_KEY_ESCAPE },
+                { SDL_SCANCODE_TAB, SDLK_TAB, SDL3VK_KEY_TAB },
+            };
+            static const int buttons[] = { NK_PSP_BTN_CIRCLE, NK_PSP_BTN_LTRIGGER };
+            for (size_t b = 0; b < 2; b++)
+                for (size_t i = 0; i < sizeof edits / sizeof edits[0]; i++) {
+                    nk_input_profile_init_default(&s_input_profile);
+                    for (int k = 0; k < NK_PSP_BTN_COUNT; k++)
+                        if (s_input_profile.psp_keys[k].primary == (int)edits[i].sc)
+                            s_input_profile.psp_keys[k].primary = NK_HOST_KEY_NONE;
+                    s_input_profile.psp_keys[buttons[b]].primary = edits[i].sc;
+                    tkey_event(edits[i].sc, edits[i].key, SDL_KMOD_NONE, true, false);
+                    tkey_event(edits[i].sc, edits[i].key, SDL_KMOD_NONE, false, false);
+                    (void)mbtn_test_sample(&lx, &ly);
+                    const TkeyWant want[] = { { edits[i].want, 0 } };
+                    TKEY_CHECK(tkey_queued("editing key set to a button", want, 1), "key %d", edits[i].sc);
+                }
+        }
+
+        /* A key that types nothing presses its button. Shift, Num Lock and a keypad digit without
+         * NumLock press none that ends the entry. With a modifier that types or edits held (Ctrl,
+         * the system key, Alt, AltGr), such a key presses nothing. */
+        {
+            static const struct { int button; SDL_Scancode sc; SDL_Keycode key; int want; SDL_Keymod mod; } plain[] = {
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_SELECT, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_ESCAPE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_START, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_TAB, SDL_KMOD_NONE },
+                { NK_PSP_BTN_SQUARE, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_LTRIGGER, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_CASE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_LEFT, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_LEFT, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_START, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_LTRIGGER, SDL_SCANCODE_NUMLOCKCLEAR, SDLK_NUMLOCKCLEAR, SDL3VK_KEY_CASE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_NUMLOCKCLEAR, SDLK_NUMLOCKCLEAR, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_NUMLOCKCLEAR, SDLK_NUMLOCKCLEAR, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_START, SDL_SCANCODE_NUMLOCKCLEAR, SDLK_NUMLOCKCLEAR, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_LCTRL },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_LGUI },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_LALT },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_MODE },
+            };
+            for (size_t i = 0; i < sizeof plain / sizeof plain[0]; i++) {
+                nk_input_profile_init_default(&s_input_profile);
+                s_input_profile.psp_keys[NK_PSP_BTN_SELECT].primary = NK_HOST_KEY_NONE;
+                s_input_profile.psp_keys[plain[i].button].secondary = plain[i].sc;
+                tkey_event(plain[i].sc, plain[i].key, plain[i].mod, true, false);
+                tkey_event(plain[i].sc, plain[i].key, plain[i].mod, false, false);
+                (void)mbtn_test_sample(&lx, &ly);
+                const TkeyWant want[] = { { plain[i].want, 0 } };
+                TKEY_CHECK(tkey_queued("key that types nothing", want, plain[i].want != SDL3VK_KEY_NONE),
+                           "case %u", (unsigned)i);
+            }
+            nk_input_profile_init_default(&s_input_profile);
+        }
+
+        /* Keys held for the game as the keyboard opens: their auto-repeat neither types nor
+         * moves, also when its text comes some polls later. Another key types at once, and the
+         * held one does when it is pressed anew. Still held as the keyboard closes, it is no
+         * button of the game's. */
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false);
+        tkey_event(SDL_SCANCODE_DOWN, SDLK_DOWN, SDL_KMOD_NONE, true, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+        for (int gap = 0; gap <= 1; gap++) {
+            tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, true);
+            if (gap) (void)mbtn_test_sample(&lx, &ly);
+            tkey_text("x");
+            tkey_event(SDL_SCANCODE_DOWN, SDLK_DOWN, SDL_KMOD_NONE, true, true);
+        }
+        seen = mbtn_test_sample(&lx, &ly);
+        TKEY_CHECK(tkey_queued("keys held as the keyboard opened", NULL, 0) && seen == 0, "guest 0x%x", seen);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, true);
+        tkey_event(SDL_SCANCODE_B, SDLK_B, SDL_KMOD_NONE, true, false);
+        tkey_text("b");
+        tkey_event(SDL_SCANCODE_B, SDLK_B, SDL_KMOD_NONE, false, false);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false);
+        tkey_text("x");
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, true);
+        tkey_text("x");
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant anew[] = { { SDL3VK_KEY_TEXT, 'b' }, { SDL3VK_KEY_TEXT, 'x' }, { SDL3VK_KEY_TEXT, 'x' } };
+        TKEY_CHECK(tkey_queued("another key, then the held key anew", anew, 3), "see above");
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, true);
+        seen = mbtn_test_sample(&lx, &ly);
+        TKEY_CHECK(seen == 0, "keys held as the keyboard closed reached the game (0x%x)", seen);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false);
+        tkey_event(SDL_SCANCODE_DOWN, SDLK_DOWN, SDL_KMOD_NONE, false, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+
+        /* A Windows input method composing: Backspace still edits, a bound key does not act, and
+         * Esc, Enter and Tab do not end the entry. (X11's XIM sends no key-down for a key it takes.) */
         SDL_Event edit = { .edit = { .type = SDL_EVENT_TEXT_EDITING, .text = "k" } };
         SDL_PushEvent(&edit);
         tkey_mod_event(SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, SDL_KMOD_NONE, true);
@@ -2274,11 +3174,13 @@ static int sdl3vk_text_keys_selftest(void) {
         tkey_set(SDL_SCANCODE_X, true); tkey_set(SDL_SCANCODE_X, false);
         tkey_mod_event(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL_KMOD_NONE, true);
         tkey_mod_event(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL_KMOD_NONE, false);
+        tkey_mod_event(SDL_SCANCODE_RETURN, SDLK_RETURN, SDL_KMOD_NONE, true);
+        tkey_mod_event(SDL_SCANCODE_RETURN, SDLK_RETURN, SDL_KMOD_NONE, false);
         edit.edit.text = "";
         SDL_PushEvent(&edit);
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant composing[] = { { SDL3VK_KEY_BACKSPACE, 0 }, { SDL3VK_KEY_ESCAPE, 0 } };
-        TKEY_CHECK(tkey_queued("ime composing (editing keys during a composition)", composing, 2), "see above");
+        const TkeyWant composing[] = { { SDL3VK_KEY_BACKSPACE, 0 } };
+        TKEY_CHECK(tkey_queued("ime composing (editing keys during a composition)", composing, 1), "see above");
 
         /* X11 AltGr (SDL_KMOD_MODE), as Windows' Ctrl+Alt: the AltGr character types. */
         tkey_mod_event(SDL_SCANCODE_Q, SDLK_Q, SDL_KMOD_MODE, true);
@@ -2329,7 +3231,7 @@ static int sdl3vk_text_keys_selftest(void) {
         }
     }
 
-    /* Enter (#4003): a physical keyboard's Enter types the highlighted key (ENTER), as before;
+    /* Enter (#4003): a physical keyboard's Enter stays ENTER, which the keyboard judges;
      * while the system screen keyboard is shown (Android's soft keyboard, which sends its Enter
      * or Done as SDLK_RETURN), Enter and keypad Enter finish the field (DONE). Its HIDDEN event
      * gives the physical meaning back. Through the real poll, with SDL's own keyboard events. */
@@ -2689,8 +3591,9 @@ static int sdl3vk_held_pump_watch_selftest(void) {
  * than one poll is a press; a finger that stays down holds its button until its UP; a stick
  * finger moves the stick and a cancel centres it; a focus loss, the background, the overlay
  * and the on-screen keyboard each let go of every finger; under SR_PADSCRIPT no finger
- * reaches the game; and while a game controller is connected no finger does either, while a
- * keyboard or a TV remote that SDL opens as a gamepad leaves touch on (#4211). No
+ * reaches the game; and a game controller that connects or is used hides the pad until the next
+ * touch (#5860), while a keyboard or a TV remote that SDL opens as a gamepad leaves touch on
+ * (#4211). No
  * window is open, so the mapping takes the PSP screen's shape. */
 #define TOUCH_CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "touch_controls_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
@@ -2716,6 +3619,304 @@ static int touch_test_menu_tap(SDL_TouchID screen, float x, float y) {
     touch_test_finger(SDL_EVENT_FINGER_UP, screen, 26, x, y);
     (void)mbtn_test_sample(&lx, &ly);
     return sdl3vk_take_pause_request();
+}
+
+static void touch_test_app_event(SDL_EventType type);
+
+/* A game's question and save list by touch (#5933): real SDL finger events over a presented
+ * picture, down to what the queue hands the dialog. A target answers on the lift, once; sliding
+ * off, a tap beside, a finger from before the picture, a second finger, a mouse, a pen and a
+ * scripted run answer nothing; a long list scrolls; a turned or resized window waits for its next
+ * picture. No window is open. */
+static int dialog_touch_keys(const char *what, int key, int value, uint64_t question) {
+    Sdl3VkKeyEvent ev[KEY_QUEUE_CAP];
+    uint8_t lx, ly;
+    const uint32_t seen = mbtn_test_sample(&lx, &ly);
+    const int n = sdl3vk_take_key_events(ev, KEY_QUEUE_CAP);
+    const int want = key != SDL3VK_KEY_NONE;
+    /* A drag queues each row it passes; the last one is where the list ends up. */
+    if (seen == 0u && (key == SDL3VK_KEY_DIALOG_SCROLL ? n >= 1 : n == want) &&
+        (!want || (ev[n - 1].key == key && (int)ev[n - 1].codepoint == value && ev[n - 1].field == question)))
+        return 1;
+    fprintf(stderr, "touch_controls_selftest: %s gave %d events, the last %d/%d on question %u, and pad 0x%x\n",
+            what, n, n ? ev[n - 1].key : 0, n ? (int)ev[n - 1].codepoint : 0,
+            n ? (unsigned)ev[n - 1].field : 0u, seen);
+    return 0;
+}
+
+static int touch_test_dialog(SDL_TouchID screen) {
+    int ok = 1;
+    const int saved_lost = s_surface_lost;
+    const float yes_x = 350.f / 1000, no_x = 650.f / 1000, by = 520.f / 600, beside = 500.f / 1000;
+    DialogHitMap ask = { .question = 7, .button = {{250, 500, 450, 540}, {550, 500, 750, 540}} };
+    DialogHitMap list = { .question = 8, .rows = 20, .shown = SAVELIST_PAGE_ROWS };
+    for (int i = 0; i < SAVELIST_PAGE_ROWS; i++) {
+        const int r[4] = { 200, 100 + 50 * i, 800, 140 + 50 * i };
+        memcpy(list.row[i], r, sizeof r);
+    }
+#define DOWN(id, x, y) touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, id, x, y)
+#define MOVE(id, x, y) touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, id, x, y)
+#define UP(id, x, y) touch_test_finger(SDL_EVENT_FINGER_UP, screen, id, x, y)
+#define ROW_Y(i) ((120.f + 50.f * (i)) / 600)
+#define NOTHING(what) (ok &= dialog_touch_keys(what, SDL3VK_KEY_NONE, 0, 0))
+#define TAPPED(what, t, q) (ok &= dialog_touch_keys(what, SDL3VK_KEY_DIALOG_TAP, t, q))
+#define SCROLLED(what, r) (ok &= dialog_touch_keys(what, SDL3VK_KEY_DIALOG_SCROLL, r, 8))
+    s_surface_lost = 0;
+    s_dialog_shown.width = 0;
+    sdl3vk_set_text_claim(SDL3VK_TEXT_DIALOG);
+
+    /* Down before the question's first picture, lifted on its Yes. */
+    DOWN(1, yes_x, by);
+    NOTHING("a finger before the question");
+    dialog_presented(&ask, 1000, 600, s_swapchain_gen);
+    UP(1, yes_x, by);
+    NOTHING("the lift of a finger from before the question");
+    /* The same with its down still queued as the picture is shown. */
+    {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.type = SDL_EVENT_FINGER_DOWN;
+        ev.common.timestamp = s_dialog_shown.shown_ns - 1u;
+        ev.tfinger.touchID = screen;
+        ev.tfinger.fingerID = 1;
+        ev.tfinger.x = yes_x;
+        ev.tfinger.y = by;
+        SDL_PushEvent(&ev);
+        UP(1, yes_x, by);
+        NOTHING("a queued finger older than the question");
+    }
+
+    DOWN(2, yes_x, by);
+    NOTHING("a finger down on Yes");
+    dialog_presented(&ask, 1000, 600, s_swapchain_gen);      /* the next frame, the same picture */
+    UP(2, yes_x, by);
+    TAPPED("Yes", DIALOG_TAP_YES, 7);
+    NOTHING("Yes, a poll later");
+    DOWN(3, no_x, by);
+    UP(3, no_x, by);
+    TAPPED("No, shorter than one poll", DIALOG_TAP_NO, 7);
+
+    DOWN(4, beside, by);
+    UP(4, beside, by);
+    NOTHING("a tap between Yes and No");
+    DOWN(4, beside, by);
+    UP(4, yes_x, by);
+    NOTHING("a finger that slid onto Yes");
+    DOWN(4, yes_x, by);
+    MOVE(4, beside, by);
+    MOVE(4, yes_x, by);
+    UP(4, yes_x, by);
+    NOTHING("a finger that slid off Yes and back");
+    DOWN(4, yes_x, by);
+    UP(4, no_x, by);
+    NOTHING("a finger that slid from Yes to No");
+    DOWN(4, yes_x, by);
+    touch_test_finger(SDL_EVENT_FINGER_CANCELED, screen, 4, yes_x, by);
+    UP(4, yes_x, by);
+    NOTHING("a cancelled finger");
+    DOWN(4, yes_x, by);
+    touch_test_app_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+    UP(4, yes_x, by);
+    NOTHING("a finger the window lost with the focus");
+    DOWN(5, yes_x, by);
+    DOWN(6, no_x, by);
+    UP(6, no_x, by);
+    UP(5, yes_x, by);
+    TAPPED("the first of two fingers", DIALOG_TAP_YES, 7);
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, SDL_MOUSE_TOUCHID, 7, yes_x, by);
+    touch_test_finger(SDL_EVENT_FINGER_UP, SDL_MOUSE_TOUCHID, 7, yes_x, by);
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, SDL_PEN_TOUCHID, 7, yes_x, by);
+    touch_test_finger(SDL_EVENT_FINGER_UP, SDL_PEN_TOUCHID, 7, yes_x, by);
+    NOTHING("a mouse or a pen");
+    profile_test_setenv("SR_PADSCRIPT", "synthetic_script_active");
+    DOWN(8, yes_x, by);
+    UP(8, yes_x, by);
+    NOTHING("a finger in a scripted run");
+    profile_test_setenv("SR_PADSCRIPT", NULL);
+
+    /* A new question in the same place: the finger was for the last one. */
+    DOWN(9, yes_x, by);
+    NOTHING("a finger on the last question");
+    ask.question = 9;
+    dialog_presented(&ask, 1000, 600, s_swapchain_gen);
+    UP(9, yes_x, by);
+    NOTHING("the lift on the next question");
+    DOWN(9, yes_x, by);
+    UP(9, yes_x, by);
+    TAPPED("a fresh tap on the next question", DIALOG_TAP_YES, 9);
+
+    /* The window was resized, turned or rebuilt, and its next picture is not there yet. */
+    s_dialog_shown.window_w++;
+    DOWN(10, yes_x, by);
+    UP(10, yes_x, by);
+    NOTHING("a tap on a picture of another window size");
+    s_dialog_shown.window_w--;
+    DOWN(10, yes_x, by);
+    NOTHING("a finger before the window turned");
+    s_swapchain_resize_pending = 1;
+    UP(10, yes_x, by);
+    NOTHING("a lift while the window turns");
+    s_swapchain_resize_pending = 0;
+    dialog_presented(&ask, 1000, 600, s_swapchain_gen - 1u);
+    DOWN(10, yes_x, by);
+    UP(10, yes_x, by);
+    NOTHING("a tap on a picture of the last swapchain");
+    {
+        /* Turned, Yes is somewhere else on a picture of another shape. */
+        DialogHitMap tall = { .question = 9, .button = {{100, 700, 280, 750}, {320, 700, 500, 750}} };
+        dialog_presented(&tall, 600, 1000, s_swapchain_gen);
+        DOWN(11, yes_x, by);
+        UP(11, yes_x, by);
+        NOTHING("a tap where Yes was before the turn");
+        DOWN(11, 190.f / 600, 725.f / 1000);
+        UP(11, 190.f / 600, 725.f / 1000);
+        TAPPED("Yes after the turn", DIALOG_TAP_YES, 9);
+    }
+
+    /* The list: the third save, a drag, and the rows shown after it. */
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    DOWN(12, 0.5f, ROW_Y(2));
+    MOVE(12, 0.5f, ROW_Y(2) + 18.f / 600);                   /* still on it, a third of a row away */
+    UP(12, 0.5f, ROW_Y(2) + 18.f / 600);
+    TAPPED("the third save, with a shaking finger", DIALOG_TAP_ROW + 2, 8);
+    DOWN(12, 0.5f, 145.f / 600);
+    UP(12, 0.5f, 145.f / 600);
+    DOWN(12, 0.1f, ROW_Y(2));
+    UP(12, 0.1f, ROW_Y(2));
+    NOTHING("taps between two saves and beside the list");
+    DOWN(13, 0.5f, ROW_Y(4));
+    MOVE(13, 0.5f, ROW_Y(0));
+    SCROLLED("a drag of four rows", 4);
+    list.first = 4;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    MOVE(13, 0.5f, ROW_Y(-1));
+    SCROLLED("the same drag, a row on", 5);
+    list.first = 5;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    UP(13, 0.5f, ROW_Y(-1));
+    NOTHING("the lift that ends a drag");
+    /* In a small window the list shows three rows: a finger still reaches the last ones. */
+    list.first = 13;
+    list.shown = 3;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    DOWN(15, 0.5f, ROW_Y(2));
+    MOVE(15, 0.5f, ROW_Y(-4));
+    UP(15, 0.5f, ROW_Y(-4));
+    SCROLLED("a drag to the end of three rows", 17);
+    list.first = 5;
+    list.shown = SAVELIST_PAGE_ROWS;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    for (int k = 0; k < 3; k++) {
+        DOWN(14, 0.5f, ROW_Y(5));
+        MOVE(14, 0.5f, ROW_Y(0));
+        UP(14, 0.5f, ROW_Y(0));
+        if (list.first == 14) {
+            NOTHING("a drag past the end of the list");
+        } else {
+            list.first = list.first + 5 > 14 ? 14 : list.first + 5;
+            SCROLLED("a drag towards the end of the list", list.first);
+        }
+        dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    }
+    DOWN(15, 0.5f, ROW_Y(5));
+    UP(15, 0.5f, ROW_Y(5));
+    TAPPED("the last of twenty saves", DIALOG_TAP_ROW + 19, 8);
+    list.rows = 6;                                 /* a list that fits its page does not scroll */
+    list.first = 0;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    DOWN(16, 0.5f, ROW_Y(4));
+    UP(16, 0.5f, ROW_Y(0));
+    NOTHING("a drag on a short list");
+
+    /* A long message (#6014): its text scrolls line by line, both ways, and its OK is still a tap. */
+    {
+        DialogHitMap text = { .question = 8, .rows = 30, .first = 4, .shown = 12,
+                              .button = {{400, 500, 600, 540}}, .text = {200, 100, 800, 500}, .line = 20.f };
+#define LINE_Y(i) ((300.f + 20.f * (i)) / 600)
+        dialog_presented(&text, 1000, 600, s_swapchain_gen);
+        DOWN(19, 0.5f, LINE_Y(0));
+        MOVE(19, 0.5f, LINE_Y(0.4f));
+        NOTHING("a shaking finger on a long message");
+        MOVE(19, 0.5f, LINE_Y(-3));
+        SCROLLED("a drag three lines up", 7);
+        text.first = 7;
+        dialog_presented(&text, 1000, 600, s_swapchain_gen);
+        MOVE(19, 0.5f, LINE_Y(2));
+        SCROLLED("the same drag, back down", 2);
+        text.first = 2;
+        dialog_presented(&text, 1000, 600, s_swapchain_gen);
+        UP(19, 0.5f, LINE_Y(2));
+        NOTHING("the lift that ends a drag of the text");
+        DOWN(19, 0.5f, LINE_Y(9));
+        MOVE(19, 0.5f, LINE_Y(-14));
+        UP(19, 0.5f, LINE_Y(-14));
+        SCROLLED("a drag past the message's end", 18);
+        DOWN(19, 0.1f, LINE_Y(0));
+        MOVE(19, 0.1f, LINE_Y(-5));
+        UP(19, 0.1f, LINE_Y(-5));
+        NOTHING("a drag beside a long message");
+        DOWN(19, 0.5f, 505.f / 600);
+        MOVE(19, 0.5f, 535.f / 600);
+        UP(19, 0.5f, 535.f / 600);
+        TAPPED("OK under a long message, with a shaking finger", DIALOG_TAP_YES, 8);
+        /* A quick second tap: down before the picture with the last lines, up after it. */
+        for (int yesno = 0; yesno < 2; yesno++) {
+            const int no[4] = { 620, 500, 780, 540 };
+            if (yesno) memcpy(text.button[1], no, sizeof no);
+            text.first = 7;
+            dialog_presented(&text, 1000, 600, s_swapchain_gen);
+            DOWN(19, 0.5f, by);
+            NOTHING("a second tap's finger down");            /* taken before the next picture */
+            text.first = 18;
+            dialog_presented(&text, 1000, 600, s_swapchain_gen);
+            UP(19, 0.5f, by);
+            NOTHING(yesno ? "Yes, lifted after the last lines came up" : "OK, lifted after the last lines came up");
+            DOWN(19, 0.5f, by);
+            UP(19, 0.5f, by);
+            TAPPED(yesno ? "Yes under the last lines" : "OK under the last lines", DIALOG_TAP_YES, 8);
+        }
+        memset(text.button[1], 0, sizeof text.button[1]);
+        text.first = 2;
+        dialog_presented(&text, 1000, 600, s_swapchain_gen);
+        /* A palm beside the message is not the finger followed. */
+        DOWN(20, 0.05f, 0.05f);
+        DOWN(19, 0.5f, by);
+        UP(19, 0.5f, by);
+        TAPPED("OK while a palm rests beside the message", DIALOG_TAP_YES, 8);
+        UP(20, 0.05f, 0.05f);
+        NOTHING("the palm's lift");
+        DOWN(19, 0.5f, LINE_Y(9));
+        UP(19, 0.5f, by);
+        SCROLLED("a drag from the text onto OK", 0);
+        text.rows = text.shown = 12;                  /* a message that fits gives no text to drag */
+        text.first = 0;
+        dialog_presented(&text, 1000, 600, s_swapchain_gen);
+        DOWN(19, 0.5f, LINE_Y(0));
+        UP(19, 0.5f, LINE_Y(-3));
+        NOTHING("a drag on a message that fits");
+        dialog_presented(&list, 1000, 600, s_swapchain_gen);
+#undef LINE_Y
+    }
+
+    /* No dialog in the picture, then none at all: nothing is left for the game either. */
+    DOWN(17, 0.5f, ROW_Y(1));
+    NOTHING("a finger on the list as it closes");
+    dialog_presented(&(DialogHitMap){ .question = 0 }, 1000, 600, s_swapchain_gen);
+    UP(17, 0.5f, ROW_Y(1));
+    DOWN(18, 0.5f, ROW_Y(1));
+    UP(18, 0.5f, ROW_Y(1));
+    NOTHING("a tap where the list was");
+    sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+    NOTHING("the game after the list closed");
+    s_surface_lost = saved_lost;
+#undef DOWN
+#undef MOVE
+#undef UP
+#undef ROW_Y
+#undef NOTHING
+#undef TAPPED
+#undef SCROLLED
+    return ok;
 }
 
 static void touch_test_app_event(SDL_EventType type) {
@@ -2923,6 +4124,7 @@ static int sdl3vk_touch_controls_selftest(void) {
     touch_test_app_event(SDL_EVENT_WINDOW_FOCUS_LOST);
     seen = mbtn_test_sample(&lx, &ly);
     TOUCH_CHECK((seen & cross) == 0, "a focus loss left Cross held (0x%x)", seen);
+    touch_test_app_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
     touch_test_finger(SDL_EVENT_FINGER_UP, screen, 6, cross_x, cross_y);
     (void)mbtn_test_sample(&lx, &ly);
 
@@ -2979,6 +4181,7 @@ static int sdl3vk_touch_controls_selftest(void) {
         TOUCH_CHECK(keyboard_cell_at(305.f / 1480, 217.f / 640) == -1,
                     "a lost surface took a tap");
         s_surface_lost = 0;
+        s_swapchain_resize_pending = 0;   /* and was made at this window's size */
         touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 21, 305.f / 1480, 217.f / 640);
         touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 21, 1020.f / 1480, 500.f / 640);
         touch_test_finger(SDL_EVENT_FINGER_UP, screen, 21, 1020.f / 1480, 500.f / 640);
@@ -3017,6 +4220,12 @@ static int sdl3vk_touch_controls_selftest(void) {
     touch_test_finger(SDL_EVENT_FINGER_UP, screen, 11, circle_x, circle_y);
     (void)mbtn_test_sample(&lx, &ly);
 
+    /* A question over the touch pad: the pad gets no finger, with it on and with it off. */
+    for (int routed = 0; routed < 2; routed++) {
+        s_touch_routed = routed;
+        TOUCH_CHECK(touch_test_dialog(screen), "a question by touch, with the touch pad %s", routed ? "on" : "off");
+    }
+
     /* Under SR_PADSCRIPT no finger reaches the game: one already down holds nothing, and one
      * going down is neither a press nor held. */
     touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 12, cross_x, cross_y);
@@ -3043,11 +4252,11 @@ static int sdl3vk_touch_controls_selftest(void) {
      * safe area in the image's pixels, at the window's size and at half of it, and a finger the
      * real event path routes presses each zone of nk_touch_zones(view area) where it is drawn:
      * half a pixel inside a disc's rim, not half a pixel outside it, and nothing in a strip.
-     * The pad hides while a controller is open, the overlay or the on-screen keyboard has the
+     * The pad hides while a controller is in use, the overlay or the on-screen keyboard has the
      * input, the app is in the background or the routing is off, and SR_TOUCH_PAD reads 0 and
      * "off" as off. */
     {
-        const NkTouchArea safe = {110.0f, 0.0f, 2290.0f, 1017.0f};
+        const NkTouchArea safe = {110.0f, 0.0f, 2290.0f, 1017.0f, nk_touch_per_mm(2.75f)};
         NkTouchPadView view, half;
         NkTouchZone z[NK_TOUCH_ZONE_COUNT];
         s_touch_test_window.w = 2400.0f;
@@ -3062,7 +4271,8 @@ static int sdl3vk_touch_controls_selftest(void) {
                     "safe area and nothing held", (double)view.area.x, (double)view.area.y,
                     (double)view.area.w, (double)view.area.h, view.pressed);
         TOUCH_CHECK(sdl3vk_touch_pad_view(1200, 540, &half) == 1 && half.area.x == 55.0f &&
-                    half.area.y == 0.0f && half.area.w == 1145.0f && half.area.h == 508.5f,
+                    half.area.y == 0.0f && half.area.w == 1145.0f && half.area.h == 508.5f &&
+                    half.area.per_mm == 0.5f * safe.per_mm,
                     "the pad's view at half the window's size is %.1f,%.1f %.1fx%.1f",
                     (double)half.area.x, (double)half.area.y, (double)half.area.w,
                     (double)half.area.h);
@@ -3094,6 +4304,44 @@ static int sdl3vk_touch_controls_selftest(void) {
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && view.lx == 255 &&
                     view.ly == 128, "the pad's view shows the stick at %u,%u", view.lx, view.ly);
         touch_test_finger(SDL_EVENT_FINGER_UP, screen, 22, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        /* The stick starts under the thumb and is drawn there (#5858): one that lands beside the
+         * middle moves nothing, one that slides past the rim draws the stick along, turning back
+         * acts at once, and lifted the stick is back in its zone. */
+        {
+            const NkTouchZone *st = &z[NK_TOUCH_ZONE_STICK];
+            const float tx = st->cx + 0.8f * st->r, ty = st->cy - 0.5f * st->r;
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 27, tx / 2400.0f, ty / 1080.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(lx == 128 && ly == 128, "a thumb off the stick's middle steered (%u,%u)", lx, ly);
+            TOUCH_CHECK(sdl3vk_touch_pad_view(1200, 540, &half) == 1 && half.stick_down &&
+                        SDL_fabsf(half.stick_x - 0.5f * tx) < 0.5f && SDL_fabsf(half.stick_y - 0.5f * ty) < 0.5f,
+                        "the stick is drawn at %.1f,%.1f, the thumb is at %.1f,%.1f", (double)half.stick_x,
+                        (double)half.stick_y, (double)(0.5f * tx), (double)(0.5f * ty));
+            touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 27, (tx + 3.0f * st->r) / 2400.0f, ty / 1080.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && lx == 255 && ly == 128 &&
+                        SDL_fabsf(view.stick_x - (tx + 2.0f * st->r)) < 0.5f,
+                        "past the rim the stick gives %u,%u and is drawn at %.1f", lx, ly, (double)view.stick_x);
+            touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 27, (tx + 1.5f * st->r) / 2400.0f, ty / 1080.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(lx < 70 && ly == 128, "a turn back past the rim gave %u,%u", lx, ly);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 27, 0.0f, 0.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && !view.stick_down && lx == 128 && ly == 128,
+                        "the lifted stick is not back in its zone (%u,%u)", lx, ly);
+        }
+        /* A finger that moves a little over Cross's rim still holds it. */
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 28, (c->cx + c->r - 1.0f) / 2400.0f, c->cy / 1080.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 28, (c->cx + c->r + 10.0f) / 2400.0f, c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(seen & cross, "a small movement over Cross's rim let go of it (0x%x)", seen);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 28, (c->cx + c->r + c->slack + 2.0f) / 2400.0f,
+                          c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK((seen & cross) == 0, "a finger well off Cross still holds it (0x%x)", seen);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 28, 0.0f, 0.0f);
         (void)mbtn_test_sample(&lx, &ly);
         /* A finger in the cutout strip, level with L, presses nothing. */
         touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 23, 55.0f / 2400.0f,
@@ -3150,12 +4398,13 @@ static int sdl3vk_touch_controls_selftest(void) {
         TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
                     "hidden Pause requested the menu in the background");
         s_app_background = 0;
-        /* An open game controller (the virtual ones below take the real path). */
+        /* A game controller in use (the virtual ones below take the real path). */
         s_touch_pad_yields = 1;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
-                    "the pad shows with a controller open");
+                    "the pad shows with a controller in use");
         TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
-                    "hidden Pause requested the menu with a controller open");
+                    "the touch that shows the pad pressed Pause under it");
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1, "a touch did not show the pad");
         s_touch_pad_yields = 0;
         s_touch_routed = 0;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
@@ -3172,13 +4421,64 @@ static int sdl3vk_touch_controls_selftest(void) {
                     !sdl3vk_touch_pad_setting("0") && !sdl3vk_touch_pad_setting("off") &&
                     !sdl3vk_touch_pad_setting("OFF"),
                     "SR_TOUCH_PAD is not read as 0 and off for off, anything else for on");
+
+        /* A finger in the last column or row (#5951): Android's positions have fractions and SDL
+         * divides them by the size less one, so there they lie a little past 0 or 1. The zone at
+         * that edge is pressed, and kept by a finger that rolls out to it; a strip along the edge
+         * still presses nothing. */
+        static const struct { float w, h; } edge_sizes[] = {
+            {1920.0f, 1080.0f}, {1280.0f, 800.0f}, {2400.0f, 1080.0f}, {2340.0f, 1080.0f}};
+        for (size_t i = 0; i < SDL_arraysize(edge_sizes); i++) {
+            const float w = edge_sizes[i].w, h = edge_sizes[i].h;
+            const NkTouchArea whole = {0.0f, 0.0f, w, h, 0.0f};
+            s_touch_test_window.w = w;
+            s_touch_test_window.h = h;
+            s_touch_test_window.area = whole;
+            nk_touch_zones(&whole, z);
+            const float right = (w - 0.1f) / (w - 1.0f), bottom = (h - 0.1f) / (h - 1.0f);
+            const struct { NkTouchZoneId zone; float x, y; const char *name; } at[] = {
+                {NK_TOUCH_ZONE_R, right, z[NK_TOUCH_ZONE_R].cy / h, "R past the right edge"},
+                {NK_TOUCH_ZONE_R, right, -0.001f, "R past the corner"},
+                {NK_TOUCH_ZONE_L, -0.001f, z[NK_TOUCH_ZONE_L].cy / h, "L past the left edge"},
+                {NK_TOUCH_ZONE_L, z[NK_TOUCH_ZONE_L].cx / w, -0.001f, "L past the top edge"},
+                {NK_TOUCH_ZONE_SELECT, z[NK_TOUCH_ZONE_SELECT].cx / w, bottom, "Select past the bottom edge"},
+                {NK_TOUCH_ZONE_START, z[NK_TOUCH_ZONE_START].cx / w, bottom, "Start past the bottom edge"},
+            };
+            for (size_t j = 0; j < SDL_arraysize(at); j++) {
+                const NkTouchZone *q = &z[at[j].zone];
+                touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 27, at[j].x, at[j].y);
+                (void)mbtn_test_sample(&lx, &ly);
+                seen = mbtn_test_sample(&lx, &ly);   /* held, not only the press's pulse */
+                TOUCH_CHECK(seen == q->buttons, "%s on %.0fx%.0f: a finger down there gave 0x%x",
+                            at[j].name, (double)w, (double)h, seen);
+                touch_test_finger(SDL_EVENT_FINGER_UP, screen, 27, at[j].x, at[j].y);
+                touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 28, q->cx / w, q->cy / h);
+                (void)mbtn_test_sample(&lx, &ly);
+                touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 28, at[j].x, at[j].y);
+                (void)mbtn_test_sample(&lx, &ly);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(seen == q->buttons, "%s on %.0fx%.0f: a held finger rolled there gave 0x%x",
+                            at[j].name, (double)w, (double)h, seen);
+                touch_test_finger(SDL_EVENT_FINGER_UP, screen, 28, at[j].x, at[j].y);
+                (void)mbtn_test_sample(&lx, &ly);
+            }
+            /* The same point of R, with a gesture strip along the right edge. */
+            s_touch_test_window.area.w = w - 66.0f;
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 29, at[0].x, at[0].y);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(seen == 0, "a finger past the right edge pressed 0x%x through a strip on "
+                        "%.0fx%.0f", seen, (double)w, (double)h);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 29, at[0].x, at[0].y);
+            (void)mbtn_test_sample(&lx, &ly);
+        }
         memset(&s_touch_test_window, 0, sizeof s_touch_test_window);
     }
 
     /* A controller takes over from the touch pad (#4211), through the real event path with a
-     * virtual gamepad: a finger held on Cross as it connects lets go; while it is connected a
-     * tap presses nothing and a finger that stays down holds nothing, and the pad is not drawn;
-     * once it disconnects, that finger still holds nothing and a new tap presses at once. */
+     * virtual gamepad: a finger held on Cross as it connects lets go, and the pad is not drawn.
+     * What is used last then decides (#5860): a touch shows the pad, pressing nothing itself, and
+     * a button, a trigger or the stick hides it again, but not a stick that drifts or is held
+     * where it was. Losing the controller pauses only while it was the one in use. */
     s_pad_filter_on = 1;
     s_pad_filter_count = 0;
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -3209,27 +4509,141 @@ static int sdl3vk_touch_controls_selftest(void) {
             TOUCH_CHECK((seen & cross) == 0, "a finger held on Cross as the controller connected "
                         "still holds it (sample %d: 0x%x)", i, seen);
         }
-        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 31, circle_x, circle_y);
-        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 32, cross_x, cross_y);
-        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 32, cross_x, cross_y);
-        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 33, TOUCH_TEST_FROM_LEFT(0.26f), 0.78f);
-        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 33, TOUCH_TEST_FROM_LEFT(0.56f), 0.78f);
-        for (int i = 0; i < 2; i++) {
-            seen = mbtn_test_sample(&lx, &ly);
-            TOUCH_CHECK((seen & (cross | circle)) == 0 && lx == 128 && ly == 128,
-                        "with a controller connected a touch pressed the pad (sample %d: 0x%x "
-                        "%u,%u)", i, seen, lx, ly);
-        }
         TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 0,
-                    "the pad shows with a controller connected");
-        if (id) SDL_DetachVirtualJoystick(id);
+                    "the pad shows as a controller connects");
+        SDL_Joystick *joy = id ? SDL_OpenJoystick(id) : NULL;
+        TOUCH_CHECK(joy != NULL, "the virtual gamepad cannot be driven: %s", SDL_GetError());
+        if (joy) {
+            const uint32_t square = NK_PSP_BTN_SQUARE_BIT, right_trigger = NK_PSP_BTN_RTRIGGER_BIT;
+#define PAD_SHOWN() sdl3vk_touch_pad_view(960, 544, &view)
+            /* An idle controller's triggers rest, and its stick drifts inside the dead zone. */
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
+            for (int i = 0; i < 3; i++) (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(!PAD_SHOWN(), "an idle controller showed the pad by itself");
+            /* The first touch shows the pad and presses nothing, then or while it stays down; the
+             * next one presses. */
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 31, circle_x, circle_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            seen |= mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(PAD_SHOWN() && (seen & circle) == 0,
+                        "the first touch did not just show the pad (0x%x)", seen);
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 32, cross_x, cross_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK((seen & (cross | circle)) == cross, "the next touch gave 0x%x, expected Cross", seen);
+            for (int i = 0; i < 4; i++) {
+                SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, (Sint16)(i % 2 ? 5000 : -5000));
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(PAD_SHOWN() && (seen & cross) && lx == 128,
+                            "an idle stick's drift hid the pad (sample %d: 0x%x %u)", i, seen, lx);
+            }
+            /* A button hides the pad, and the finger on Cross lets go. */
+            SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_WEST, true);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(!PAD_SHOWN() && (seen & square) && !(seen & cross),
+                        "a button on the controller did not take over (0x%x)", seen);
+            SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_WEST, false);
+            touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 32, circle_x, circle_y);
+            for (int i = 0; i < 2; i++) seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(!PAD_SHOWN() && seen == 0, "a finger that moved showed or pressed the hidden pad (0x%x)",
+                        seen);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 31, 0.0f, 0.0f);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 32, 0.0f, 0.0f);
+            /* A trigger does too, and the stick past its dead zone. */
+            for (int how = 0; how < 2; how++) {
+                const int axis = how ? SDL_GAMEPAD_AXIS_LEFTY : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+                (void)touch_test_menu_tap(screen, 0.5f, 0.5f);
+                (void)mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(PAD_SHOWN(), "a touch on nothing did not show the pad (%d)", how);
+                SDL_SetJoystickVirtualAxis(joy, axis, 30000);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(!PAD_SHOWN() && (how ? ly > 200 : (seen & right_trigger) != 0),
+                            "the controller's %s did not take over (0x%x %u)", how ? "stick" : "trigger",
+                            seen, ly);
+                SDL_SetJoystickVirtualAxis(joy, axis, how ? 0 : SDL_JOYSTICK_AXIS_MIN);
+                (void)mbtn_test_sample(&lx, &ly);
+            }
+            /* A stick something holds over (a controller in a bag) hides the pad once. After a touch
+             * it stays where it is and a little about it, and leaves the touch stick alone; let
+             * go and pushed again it is used. */
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, 25000);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)touch_test_menu_tap(screen, 0.5f, 0.5f);
+            for (int i = 0; i < 3; i++) {
+                SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, (Sint16)(25000 + 700 * (i % 2)));
+                (void)mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(PAD_SHOWN(), "a stick held over before the touch hid the pad (sample %d)", i);
+            }
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 33, TOUCH_TEST_FROM_LEFT(0.26f), 0.78f);
+            touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 33, TOUCH_TEST_FROM_LEFT(0.56f), 0.78f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(PAD_SHOWN() && lx == 255 && ly == 128,
+                        "the held controller stick took the touch stick's place (%u,%u)", lx, ly);
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, 0);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(PAD_SHOWN() && lx == 255, "the controller stick's return hid the pad");
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, 25000);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(!PAD_SHOWN() && lx == 128 && ly > 200,
+                        "the stick pushed again did not take over (%u,%u)", lx, ly);
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, 0);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 33, 0.0f, 0.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            /* A touch in the pause menu counts as well: the pad is there when the game goes on. */
+            sdl3vk_set_input_claim(pause_test_sink, &sink);
+            (void)touch_test_menu_tap(screen, 0.5f, 0.5f);
+            sdl3vk_set_input_claim(NULL, NULL);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(PAD_SHOWN(), "a touch in the pause menu did not show the pad after it");
+            SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_WEST, true);
+            (void)mbtn_test_sample(&lx, &ly);
+            SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_WEST, false);
+            (void)mbtn_test_sample(&lx, &ly);
+            /* The player's Off wins: no touch shows the pad or takes the game from the controller. */
+            NkInputProfile *prof = (NkInputProfile *)(uintptr_t)sdl3vk_get_input_profile();
+            prof->touch_pad_off = true;
+            (void)touch_test_menu_tap(screen, cross_x, cross_y);
+            TOUCH_CHECK(!PAD_SHOWN() && s_touch_pad_yields, "a touch showed the pad the player turned off");
+            prof->touch_pad_off = false;
+            TOUCH_CHECK(!PAD_SHOWN(), "a touch while the pad was off counted later");
+            /* Played by touch, the controller's going neither pauses nor lets go of a finger, nor
+             * does the one that takes its place, nor that one's going. */
+            const SDL_JoystickID spare = SDL_AttachVirtualJoystick(&desc);
+            if (spare) pause_test_allow_pad(spare);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)touch_test_menu_tap(screen, 0.5f, 0.5f);
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 35, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)sdl3vk_take_pause_request();
+            SDL_CloseJoystick(joy);
+            SDL_DetachVirtualJoystick(id);
+            for (int left = 1; left >= 0; left--) {
+                (void)mbtn_test_sample(&lx, &ly);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK((left ? s_pad && SDL_GetGamepadID(s_pad) == spare : !s_pad) &&
+                                (seen & cross) && PAD_SHOWN(),
+                            "an unused controller's going let go of Cross or hid the pad (%d left: 0x%x)",
+                            left, seen);
+                TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                            "losing a controller nobody used paused the game (%d left)", left);
+                if (left && spare) SDL_DetachVirtualJoystick(spare);
+            }
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 35, 0.0f, 0.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+#undef PAD_SHOWN
+        }
+        /* Connected again and not displaced by a touch, its going pauses and gives the pad back. */
+        const SDL_JoystickID again = SDL_AttachVirtualJoystick(&desc);
+        s_pad_filter_count = 0;   /* the virtual gamepads before it have gone */
+        if (again) pause_test_allow_pad(again);
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(s_pad != NULL && sdl3vk_touch_pad_view(960, 544, &view) == 0,
+                    "a controller that connected again did not hide the pad");
+        if (again) SDL_DetachVirtualJoystick(again);
         (void)mbtn_test_sample(&lx, &ly);
         TOUCH_CHECK(s_pad == NULL, "the virtual gamepad stayed open after it disconnected");
-        (void)sdl3vk_take_pause_request();
-        seen = mbtn_test_sample(&lx, &ly);
-        TOUCH_CHECK((seen & (cross | circle)) == 0 && lx == 128 && ly == 128,
-                    "after the controller disconnected, fingers that went down while it was "
-                    "connected press the pad (0x%x %u,%u)", seen, lx, ly);
+        TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_PAD_LOST,
+                    "losing the controller in use did not pause the game");
         TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 1,
                     "the pad does not show once the controller disconnected");
         touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 34, cross_x, cross_y);
@@ -3335,13 +4749,16 @@ static int sdl3vk_touch_controls_selftest(void) {
                 seen = mbtn_test_sample(&lx, &ly);
                 TOUCH_CHECK(((seen & cross) != 0) == touch_expected,
                             "wrong held Cross state as the %d-axis pad connected (0x%x)", axes, seen);
+                TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == touch_expected,
+                            "wrong touch pad visibility with the %d-axis pad connected", axes);
+                /* This tap presses Circle, or only shows the pad the controller hid (#5860). */
                 touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 44, circle_x, circle_y);
                 touch_test_finger(SDL_EVENT_FINGER_UP, screen, 44, circle_x, circle_y);
                 seen = mbtn_test_sample(&lx, &ly);
                 TOUCH_CHECK(((seen & circle) != 0) == touch_expected,
                             "wrong Circle tap state with the %d-axis pad connected (0x%x)", axes, seen);
-                TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == touch_expected,
-                            "wrong touch pad visibility with the %d-axis pad connected", axes);
+                TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                            "a tap did not show the touch pad with the %d-axis pad connected", axes);
                 touch_test_finger(SDL_EVENT_FINGER_UP, screen, 43, cross_x, cross_y);
                 (void)mbtn_test_sample(&lx, &ly);
                 if (aid) SDL_DetachVirtualJoystick(aid);
@@ -3526,6 +4943,36 @@ static int sdl3vk_display_awake_selftest(void) {
     return ok;
 }
 
+/* Creates a bare keep-alive instance for repeated init/shutdown cycles, opting into
+ * VK_KHR_portability_enumeration when the loader advertises it (MoltenVK), on macOS/iOS only, as
+ * sdl3vk_init does. */
+static VkInstance selftest_create_keep_instance(void) {
+    VkInstanceCreateInfo keep_ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+#if defined(__APPLE__)
+    const char *keep_ext[1];
+    uint32_t nx = 0;
+    VkExtensionProperties *xs = NULL;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+        (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL) {
+        if (vkEnumerateInstanceExtensionProperties(NULL, &nx, xs) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < nx; i++) {
+                if (strcmp(xs[i].extensionName, "VK_KHR_portability_enumeration") == 0) {
+                    keep_ext[0] = "VK_KHR_portability_enumeration";
+                    keep_ci.enabledExtensionCount = 1;
+                    keep_ci.ppEnabledExtensionNames = keep_ext;
+                    keep_ci.flags |= (VkInstanceCreateFlags)0x00000001u;
+                    break;
+                }
+            }
+        }
+        free(xs);
+    }
+#endif
+    VkInstance keep = VK_NULL_HANDLE;
+    (void)vkCreateInstance(&keep_ci, NULL, &keep);
+    return keep;
+}
+
 /* Init unwind, repeated shutdown and re-init (#1377). A failure injected at each fallible step
  * of sdl3vk_init in turn must leave no Vulkan object, window or SDL subsystem alive and raise no
  * validation error (with validation on, vkDestroyDevice and vkDestroyInstance report any child
@@ -3566,9 +5013,25 @@ static int sdl3vk_lifecycle_selftest(void) {
     s_pad_filter_on = 1;
     s_pad_filter_count = 0;
     pause_test_allow_pad(id);
+    /* The settings folder's gamecontrollerdb.txt is read as a game starts (#2576). */
+    static const char pad_guid[] = "03000000341200007a56000000000000";
+    char pads[NK_MAX_PATH], pad_line[128], pad_diag[160] = "";
+    snprintf(pad_line, sizeof(pad_line), "%s,Startup,a:b3,platform:%s,", pad_guid, SDL_GetPlatform());
+    const bool pads_ready = nk_platform_set_app_data_dir_override("startup_pads") &&
+        nk_platform_mkdir_p("startup_pads/config") &&
+        nk_pad_mappings_path(pads, sizeof(pads)) == NK_OK &&
+        nk_pad_mappings_save(pads, pad_line, pad_diag, sizeof(pad_diag)) == NK_OK;
     const int started = sdl3vk_init("Nakagawa GPU lifecycle selftest");
     int startup_ok = 1;
+    if (pads_ready) (void)remove(pads);
+    (void)nk_platform_set_app_data_dir_override(NULL);
     if (started) {
+        char *mapping = SDL_GetGamepadMappingForGUID(SDL_StringToGUID(pad_guid));
+        if (!pads_ready || !mapping) {
+            fprintf(stderr, "touch startup selftest: init did not read gamecontrollerdb.txt: %s\n", pad_diag);
+            startup_ok = 0;
+        }
+        SDL_free(mapping);
         if (!s_pad || SDL_GetGamepadID(s_pad) != id || !sdl3vk_touch_routed()) {
             fprintf(stderr, "touch startup selftest: init did not select the virtual controller with touch enabled\n");
             startup_ok = 0;
@@ -3631,6 +5094,39 @@ static int sdl3vk_lifecycle_selftest(void) {
             ok = 0;
         }
     }
+    /* #3390: only macOS asks the loader for portability drivers. Everywhere else the instance gets
+     * no flag and no extension beyond SDL's own and the validation messenger's, even when the
+     * loader advertises VK_KHR_portability_enumeration, as desktop loaders do. */
+    {
+        Sdl3VkInfo vi;
+        memset(&vi, 0, sizeof vi);
+        Uint32 want_ext = 0;
+        uint32_t want_flags = 0;
+        const char *const *sdl = SDL_Vulkan_GetInstanceExtensions(&want_ext);
+#if defined(__APPLE__)
+        bool listed = false, from_sdl = false;
+        uint32_t nx = 0;
+        VkExtensionProperties *xs = NULL;
+        if (vkEnumerateInstanceExtensionProperties(NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+            (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL &&
+            vkEnumerateInstanceExtensionProperties(NULL, &nx, xs) == VK_SUCCESS)
+            for (uint32_t i = 0; i < nx; i++)
+                listed |= strcmp(xs[i].extensionName, "VK_KHR_portability_enumeration") == 0;
+        free(xs);
+        for (Uint32 i = 0; sdl && i < want_ext; i++)
+            from_sdl |= strcmp(sdl[i], "VK_KHR_portability_enumeration") == 0;
+        if (listed) want_flags = 0x00000001u;
+        if (listed && !from_sdl) want_ext++;
+#endif
+        if (s_validation_on) want_ext++;
+        if (!sdl || !sdl3vk_get_vk(&vi) || vi.instance_flags != want_flags ||
+            vi.instance_extensions != want_ext) {
+            fprintf(stderr, "lifecycle: the instance was made with flags 0x%x and %u extension(s), "
+                            "want 0x%x and %u\n", vi.instance_flags, vi.instance_extensions,
+                    want_flags, (unsigned)want_ext);
+            ok = 0;
+        }
+    }
     if (!s_validation_on) {
         fprintf(stderr, "lifecycle: SR_VULKAN_VALIDATION=1 did not reach sdl3vk_init; "
                         "the validation layer is off\n");
@@ -3639,9 +5135,7 @@ static int sdl3vk_lifecycle_selftest(void) {
     /* The test's own instance keeps the driver loaded between the cycles below: the NVIDIA
      * Windows driver was seen to fault in a worker thread of its own when it is unloaded and
      * loaded again many times in quick succession. It is not one of sdl3vk's objects. */
-    VkInstanceCreateInfo keep_ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
-    VkInstance keep = VK_NULL_HANDLE;
-    (void)vkCreateInstance(&keep_ci, NULL, &keep);
+    VkInstance keep = selftest_create_keep_instance();
     /* The test holds its own SDL video reference across the cycles too. sdl3vk_shutdown
      * releases only its own (SDL_QuitSubSystem), so the video backend's display connection
      * stays open instead of being reopened some 70 times: under xvfb on a loaded CI runner
@@ -3962,9 +5456,7 @@ static int sdl3vk_surface_selftest(void) {
     int ok = 1, cases = 0;
     /* As in the lifecycle selftest: the test's own instance and SDL video reference keep the
      * driver and the display connection up across the init cycles below. */
-    VkInstanceCreateInfo keep_ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
-    VkInstance keep = VK_NULL_HANDLE;
-    (void)vkCreateInstance(&keep_ci, NULL, &keep);
+    VkInstance keep = selftest_create_keep_instance();
     const int keep_video = SDL_InitSubSystem(SDL_INIT_VIDEO) ? 1 : 0;
     s_lifecycle_test_holds_video = keep_video;
 
@@ -4673,6 +6165,61 @@ static int sdl3vk_surface_selftest(void) {
         cases++;
     }
 
+    /* (u) The graphics device is lost as the pause overlay uploads its picture, in layers or as
+     * one image (#5925): the present fails, the renderer is terminal with one line naming it, and
+     * the extent query says so, so the pause ends. Failing before: no line and no terminal
+     * renderer, and the pause tried again with every picture. An upload that fails with the
+     * device still there fails that present alone. */
+    for (int c = 0; ok && c < 4; c++) {
+        const int layers = c & 1, lost_device = c < 2;
+        if (!sdl3vk_init("Nakagawa GPU surface selftest")) {
+            fprintf(stderr, "surface: init before the overlay upload case %d failed\n", c);
+            ok = 0;
+            break;
+        }
+        const int verr0 = sdl3vk_validation_error_count();
+        const int warm = surface_test_warm(px);
+        int ow = 0, oh = 0, orgba = 0, shown = 0, failed = 0, used = 0, after = 0, next = 0;
+        uint32_t *opx = NULL;
+        if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 &&
+            (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL) {
+            for (int step = 0; step < 3; step++) {
+                s_pstep_fault = step == 1 ? PSTEP_OVERLAY_SUBMIT : PSTEP_NONE;
+                s_pstep_fault_result = lost_device ? VK_ERROR_DEVICE_LOST
+                                                   : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                const int r = layers ? sdl3vk_present_overlay_layers(opx, ow * 4, opx, ow * 4, ow, oh)
+                                     : sdl3vk_present_overlay(opx, ow * 4);
+                if (step == 0) shown = r;
+                if (step == 1) {
+                    failed = r;
+                    used = s_pstep_fault == PSTEP_NONE;
+                    after = sdl3vk_overlay_extent(&ow, &oh, &orgba);
+                }
+                if (step == 2) next = r;
+            }
+            s_pstep_fault = PSTEP_NONE;
+        }
+        free(opx);
+        const int terminal = sdl3vk_renderer_terminal();
+        const unsigned lines = s_terminal_lines;
+        sdl3vk_overlay_release();
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        sdl3vk_shutdown();
+        const int live = lifecycle_live_objects();
+        if (!warm || shown != 1 || failed != -1 || !used || after != (lost_device ? -1 : 1) ||
+            next != (lost_device ? -1 : 1) || terminal != lost_device ||
+            lines != (lost_device ? 1u : 0u) || verrors != 0 || live != 0) {
+            fprintf(stderr, "surface: pause overlay upload %s, %s: warm=%d shown=%d (want 1) "
+                            "failed=%d (want -1) fault used=%d extent=%d next=%d terminal=%d "
+                            "(want %d) in %u line(s), %d validation error(s), %d object(s) alive\n",
+                    layers ? "in layers" : "as one image",
+                    lost_device ? "device lost" : "out of memory", warm, shown, failed, used, after,
+                    next, terminal, lost_device, lines, verrors, live);
+            ok = 0;
+        }
+        cases++;
+    }
+
     /* (w) The frame-rate request's window (#5089): the window the live surface was made from,
      * never the one SDL holds now. SDL changing its window leaves the request on the surface's
      * window, which that surface keeps alive; a replacement surface records its own; a window that
@@ -4818,6 +6365,33 @@ static int cap_test_update_unit(void) {
         if (cap_test_update_ink(HUD_W - 10, HUD_W - 4, 90) != unit) return 0;
     }
     return 1;
+}
+
+/* The box last drawn holds the slowed-logic notice and nothing else (#5934): the same pixels as
+ * its background, border and words drawn here alone. */
+static int cap_test_notice_alone(unsigned rate) {
+    char words[64];
+    const SDL_FRect box = { 0, 0, HUD_W, LOGIC_NOTICE_H };
+    if (!s_hud_surf || s_hud_surf->w != HUD_W || s_hud_surf->h != LOGIC_NOTICE_H) return 0;
+    SDL_Surface *want = SDL_CreateSurface(HUD_W, LOGIC_NOTICE_H, s_hud_surf->format);
+    SDL_Renderer *ren = want ? SDL_CreateSoftwareRenderer(want) : NULL;
+    int same = ren != NULL;
+    if (ren) {
+        SDL_SetRenderDrawColor(ren, 20, 24, 32, 230);
+        SDL_RenderFillRect(ren, &box);
+        SDL_SetRenderDrawColor(ren, 70, 90, 130, 255);
+        SDL_RenderRect(ren, &box);
+        SDL_SetRenderDrawColor(ren, 255, 90, 80, 255);
+        SDL_RenderDebugText(ren, 12, 6, sdl3vk_logic_notice_text(words, sizeof(words), rate));
+        SDL_RenderPresent(ren);
+        for (int y = 0; same && y < LOGIC_NOTICE_H; y++)
+            same = memcmp((const uint8_t *)want->pixels + y * want->pitch,
+                          (const uint8_t *)s_hud_surf->pixels + y * s_hud_surf->pitch,
+                          HUD_W * 4u) == 0;
+        SDL_DestroyRenderer(ren);
+    }
+    if (want) SDL_DestroySurface(want);
+    return same;
 }
 
 /* The slowed-logic notice's route: a pass that records nothing, answers `s_test_logic_drew`, and
@@ -5202,6 +6776,445 @@ static int sdl3vk_present_pacing_selftest(void) {
     return ok;
 }
 
+/* ---- low latency in the present path (#2299) -------------------------------------------------
+ * The test's display answers for the present wait: s_lat_test_queue presents behind the newest are
+ * not shown yet. The device needs neither extension, so no present carries an id. */
+static uint64_t s_lat_test_queue;
+static int s_lat_test_asked;
+static VkResult s_lat_test_error;
+static VkResult lat_test_shown(uint64_t id) {
+    s_lat_test_asked++;
+    if (s_lat_test_error != VK_SUCCESS) return s_lat_test_error;
+    return id + s_lat_test_queue <= s_latency_id ? VK_SUCCESS : VK_TIMEOUT;
+}
+
+/* The present id the last present carried, 0 for none. The device has not the extension, so the
+ * present itself goes on without it. */
+static uint64_t s_lat_test_present_id;
+static VkResult lat_test_present(VkQueue queue, const VkPresentInfoKHR *info) {
+    const VkPresentIdKHR *pid = (const VkPresentIdKHR *)info->pNext;
+    s_lat_test_present_id = pid && pid->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR &&
+                            pid->swapchainCount == 1 && !pid->pNext ? pid->pPresentIds[0] : 0;
+    VkPresentInfoKHR plain = *info;
+    plain.pNext = NULL;
+    return vkQueuePresentKHR(queue, &plain);
+}
+
+/* Presents until `judged` of them reached the skip rule or one was skipped; returns how many. */
+static int lat_test_presents(const uint32_t *px, int judged) {
+    const uint64_t skipped = s_latency_skipped, samples = s_latency_samples;
+    for (int tries = 0; tries < judged * 8; tries++) {
+        const int r = sdl3vk_present_rgba(px);
+        if (s_latency_skipped != skipped || s_latency_samples - samples >= (uint64_t)judged) {
+            if (s_latency_skipped != skipped && r != SDL3VK_PRESENT_DISPLAY_BUSY) return -1;
+            break;
+        }
+        if (r != 1 && r != SDL3VK_PRESENT_DISPLAY_BUSY) return -1;
+        if (r != 1) SDL_DelayPrecise(2000000u);
+    }
+    return (int)(s_latency_samples - samples);
+}
+
+static int sdl3vk_low_latency_selftest(void) {
+    static uint32_t px[PSP_W * PSP_H];
+    const int window = (int)SDL3VK_QUEUE_WINDOW;
+    int ok = 1;
+    const int saved_fifo = s_latency_fifo;
+    s_present_shown_fn = lat_test_shown;
+    s_latency_path = SDL3VK_LATENCY_PRESENT_WAIT;
+    s_low_latency = SDL3VK_LOW_LATENCY_ON;
+    latency_new_swapchain(VK_PRESENT_MODE_FIFO_KHR);
+    sdl3vk_set_present_nowait(1);
+
+    /* Two frames always queued: the second window's last present is skipped, acquires nothing, and is
+     * counted with the presents not shown. */
+    s_lat_test_queue = 2;
+    s_acquire_fn = pace_test_acquire;
+    (void)lat_test_presents(px, 3);        /* until two presents are behind the newest */
+    memset(&s_latency_drain, 0, sizeof s_latency_drain);
+    s_latency_drain.before = 2;            /* as after a first window with the same count */
+    s_latency_drain.stood = 1;
+    s_latency_hud_samples = s_latency_hud_waiting = 0;
+    int judged = lat_test_presents(px, window - 1);
+    const int early = s_latency_skipped != 0;
+    const int acquires = s_pace_test_acquires;
+    const uint64_t busy = sdl3vk_present_busy_count();
+    judged += lat_test_presents(px, 1);
+    if (early || judged != window || s_latency_skipped != 1 || s_pace_test_acquires != acquires ||
+        sdl3vk_present_busy_count() != busy + 1u) {
+        fprintf(stderr, "low latency: with 2 frames queued, %d present(s) judged, %llu skipped%s, %d "
+                        "acquire(s) and %llu counted for the skipped one (want %d, 1, 0, 1)\n",
+                judged, (unsigned long long)s_latency_skipped, early ? " (early)" : "",
+                s_pace_test_acquires - acquires,
+                (unsigned long long)(sdl3vk_present_busy_count() - busy), window);
+        ok = 0;
+    }
+    /* The performance HUD has the queue's row, in a box one row taller. */
+    sdl3vk_hud_set_enabled(1);
+    s_low_latency = SDL3VK_LOW_LATENCY_MEASURE;
+    s_hud_last.h = 0;
+    char row[32];
+    latency_hud_text(row, sizeof row);
+    for (int k = 0; k < 60 && !s_hud_last.h; k++)
+        if (sdl3vk_present_rgba(px) != 1) SDL_DelayPrecise(2000000u);
+    if (s_hud_last.h != HUD_H + HUD_LATENCY_H || !cap_test_hud_ink(100, 200, HUD_H - 2, 240, 240, 240) ||
+        strcmp(row, "Queue:     2.0 frames") != 0) {
+        fprintf(stderr, "low latency: the HUD is %d high, its row '%s' (want %d, 'Queue:     2.0 "
+                        "frames', drawn)\n", s_hud_last.h, row, HUD_H + HUD_LATENCY_H);
+        ok = 0;
+    }
+    sdl3vk_hud_set_enabled(0);
+    /* Measuring skips nothing; a present that may wait, or a swapchain that is not FIFO, does not
+     * even ask. */
+    /* From the state the skip above came from, and through three windows. */
+    memset(&s_latency_drain, 0, sizeof s_latency_drain);
+    s_latency_drain.before = 2;
+    s_latency_drain.stood = 1;
+    if (lat_test_presents(px, 3 * window) != 3 * window || s_latency_skipped != 1) {
+        fprintf(stderr, "low latency: measuring skipped a frame\n");
+        ok = 0;
+    }
+    s_low_latency = SDL3VK_LOW_LATENCY_ON;
+    memset(&s_latency_drain, 0, sizeof s_latency_drain);
+    s_lat_test_asked = 0;
+    sdl3vk_set_present_nowait(0);
+    const int waited = sdl3vk_present_rgba(px);
+    sdl3vk_set_present_nowait(1);
+    s_latency_fifo = 0;
+    latency_hud_text(row, sizeof row);
+    (void)sdl3vk_present_rgba(px);
+    s_latency_fifo = 1;
+    if (waited != 1 || s_lat_test_asked != 0 || strcmp(row, "Queue:     VSync off") != 0) {
+        fprintf(stderr, "low latency: a waiting present returned %d and the display was asked %d "
+                        "time(s) where no frame may be skipped, row '%s' (want 1, 0, 'Queue:     VSync "
+                        "off')\n", waited, s_lat_test_asked, row);
+        ok = 0;
+    }
+    /* A wait that fails is no answer: nothing is counted, and the present goes on to its acquire. */
+    const uint64_t samples = s_latency_samples;
+    s_lat_test_error = VK_ERROR_OUT_OF_DATE_KHR;
+    const int before = s_pace_test_acquires;
+    for (int k = 0; k < 60 && s_pace_test_acquires == before; k++)
+        if (sdl3vk_present_rgba(px) != 1) SDL_DelayPrecise(2000000u);
+    s_lat_test_error = VK_SUCCESS;
+    if (s_latency_samples != samples || s_pace_test_acquires == before) {
+        fprintf(stderr, "low latency: a failed present wait was counted, or stopped the present\n");
+        ok = 0;
+    }
+    /* A present that was not enqueued takes no id; a new swapchain has none of the old one's
+     * frames to wait for. */
+    const uint64_t id = s_latency_id;
+    sdl3vk_set_present_nowait(0);
+    sdl3vk_present_fault_inject(VK_ERROR_OUT_OF_HOST_MEMORY);
+    const int refused = sdl3vk_present_rgba(px);
+    if (refused != -1 || s_latency_id != id || s_latency_shown != id || s_latency_drain.seen != 0) {
+        fprintf(stderr, "low latency: a refused present returned %d and moved the id %llu -> %llu, "
+                        "with %llu shown after the rebuild (want -1, both kept, all shown)\n", refused,
+                (unsigned long long)id, (unsigned long long)s_latency_id,
+                (unsigned long long)s_latency_shown);
+        ok = 0;
+    }
+    if (sdl3vk_present_rgba(px) != 1 || s_latency_id != id + 1u) {
+        fprintf(stderr, "low latency: the present after it did not take the next id\n");
+        ok = 0;
+    }
+    /* With the device's features on the present carries the id the wait will ask for, and without
+     * them none. */
+    s_queue_present_fn = lat_test_present;
+    for (int on = 1; on >= 0; on--) {
+        s_present_ids = on;
+        s_lat_test_present_id = 99;
+        const int shown = sdl3vk_present_rgba(px);
+        if (shown != 1 || s_lat_test_present_id != (on ? s_latency_id : 0u)) {
+            fprintf(stderr, "low latency: with present ids %s the present returned %d and carried id "
+                            "%llu (want 1, %llu)\n", on ? "on" : "off", shown,
+                    (unsigned long long)s_lat_test_present_id,
+                    (unsigned long long)(on ? s_latency_id : 0u));
+            ok = 0;
+        }
+    }
+    s_queue_present_fn = NULL;
+    s_acquire_fn = NULL;
+    s_present_shown_fn = NULL;
+    s_latency_path = SDL3VK_LATENCY_NONE;
+    s_low_latency = SDL3VK_LOW_LATENCY_OFF;
+    s_latency_fifo = saved_fifo;
+    if (ok) puts("gpu capture selftest: low latency skips a standing frame and no other OK");
+    return ok;
+}
+
+#ifdef SR_VIDEOREC_SELFTEST
+/* ---- HDR10 output in every present path (#2298) ----------------------------------------------
+ * The test's surface list offers HDR10 and the real swapchain stands in for one (create_swapchain's
+ * s_test_hdr_stand_in), so each present runs the production path, encode included, and the test
+ * reads the encoded texels back. The wanted codes were computed apart from the shader, in double
+ * precision, from the published formulas (IEC 61966-2-1, ITU-R BT.2087, SMPTE ST 2084), and are
+ * allowed one code of 32-bit float rounding. */
+typedef struct { uint8_t rgb[3]; int code[2][3]; } HdrTestColour;   /* codes at 200 and 400 cd/m2 */
+static const HdrTestColour k_hdr_test_colours[] = {
+    { { 255, 255, 255 }, { { 592, 592, 592 }, { 668, 668, 668 } } },
+    { { 0, 0, 0 },       { { 0, 0, 0 },       { 0, 0, 0 } } },
+    { { 128, 128, 128 }, { { 436, 436, 436 }, { 505, 505, 505 } } },
+    { { 255, 0, 0 },     { { 543, 333, 224 }, { 617, 394, 274 } } },
+    { { 0, 255, 0 },     { { 478, 584, 354 }, { 548, 658, 417 } } },
+    { { 0, 0, 255 },     { { 295, 200, 581 }, { 353, 247, 656 } } },
+    { { 10, 20, 30 },    { { 151, 170, 205 }, { 190, 212, 252 } } },
+    { { 255, 0, 255 },   { { 550, 346, 583 }, { 624, 408, 657 } } },
+};
+enum { HDR_TEST_COLOURS = sizeof k_hdr_test_colours / sizeof k_hdr_test_colours[0] };
+
+/* The encoded image after the last present, w x h texels in c->map; 0 on failure. */
+static int hdr_test_read(CapBuffer *c) {
+    const VkImage img = hdr_encoded(s_hdr);
+    if (!img || !cap_ensure(c, s_swap_ext.width, s_swap_ext.height) ||
+        vkQueueWaitIdle(s_queue) != VK_SUCCESS) return 0;
+    vkResetCommandBuffer(s_cmd, 0);
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(s_cmd, &bi) != VK_SUCCESS ||
+        !cap_record(s_cmd, c, img, (int)s_swap_ext.width, (int)s_swap_ext.height) ||
+        vkEndCommandBuffer(s_cmd) != VK_SUCCESS) return 0;
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &s_cmd;
+    return vkQueueSubmit(s_queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS &&
+           vkQueueWaitIdle(s_queue) == VK_SUCCESS && cap_invalidate_readback(c);
+}
+
+/* Whether the texel at x, y is this colour's code at 200 (level 0) or 400 cd/m2 (level 1). */
+static int hdr_test_texel(const CapBuffer *c, uint32_t x, uint32_t y, const HdrTestColour *want,
+                          int level, int red_high, const char *what) {
+    uint32_t v;
+    memcpy(&v, (const uint8_t *)c->map + ((size_t)y * s_swap_ext.width + x) * 4u, sizeof v);
+    const int high = (int)(v >> 20 & 1023u), low = (int)(v & 1023u);
+    const int got[3] = { red_high ? high : low, (int)(v >> 10 & 1023u), red_high ? low : high };
+    int ok = v >> 30 == 3u;
+    for (int i = 0; i < 3; i++)
+        if (abs(got[i] - want->code[level][i]) > 1) ok = 0;
+    if (!ok)
+        fprintf(stderr, "hdr: %s: colour %u,%u,%u at %u,%u is %d,%d,%d alpha %u (want %d,%d,%d alpha "
+                        "3)\n", what, want->rgb[0], want->rgb[1], want->rgb[2], (unsigned)x, (unsigned)y,
+                got[0], got[1], got[2], (unsigned)(v >> 30), want->code[level][0], want->code[level][1],
+                want->code[level][2]);
+    return ok;
+}
+
+/* What the display was last told of the picture's brightness, and how often. */
+static int s_hdr_test_sent, s_hdr_test_sent_nits;
+static VKAPI_ATTR void VKAPI_CALL hdr_test_metadata(VkDevice dev, uint32_t n, const VkSwapchainKHR *swap,
+                                                    const VkHdrMetadataEXT *m) {
+    s_hdr_test_sent++;
+    s_hdr_test_sent_nits = dev == s_dev && n == 1 && swap[0] == s_swap &&
+                           m->maxLuminance == m->maxContentLightLevel &&
+                           m->maxLuminance == m->maxFrameAverageLightLevel ? (int)m->maxLuminance : -1;
+}
+
+/* Windows' answer to "is HDR on here" (hdr_system_on), from SDL's own properties: the window's on the
+ * display it was set for, and after a move the new display's, whichever of the two says HDR. */
+static int hdr_test_system_on(void) {
+    const SDL_PropertiesID window = SDL_GetWindowProperties(s_win);
+    const SDL_DisplayID here = SDL_GetDisplayForWindow(s_win), made_on = s_hdr_window_display;
+    const SDL_PropertiesID display = SDL_GetDisplayProperties(here);
+    const bool window_was = SDL_GetBooleanProperty(window, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+    const bool display_was = SDL_GetBooleanProperty(display, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, false);
+    int ok = 1;
+    for (int k = 0; k < 4; k++) {
+        const bool moved = (k & 1) != 0, window_on = (k & 2) != 0;
+        (void)SDL_SetBooleanProperty(window, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, window_on);
+        (void)SDL_SetBooleanProperty(display, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, !window_on);
+        s_hdr_window_display = moved ? here + 1u : here;
+        const int on = hdr_system_on();
+        if (on != (moved ? !window_on : window_on)) {
+            fprintf(stderr, "hdr: a window %s with its HDR %s and its display's %s is HDR %d\n",
+                    moved ? "moved here" : "made here", window_on ? "on" : "off",
+                    window_on ? "off" : "on", on);
+            ok = 0;
+        }
+    }
+    /* A change of this display's HDR sets the window's property, which counts here from then on. */
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_WINDOW_HDR_STATE_CHANGED;
+    ev.window.windowID = SDL_GetWindowID(s_win);
+    s_hdr_window_display = here + 1u;
+    if (!SDL_PushEvent(&ev) || !sdl3vk_poll() || s_hdr_window_display != here) {
+        fprintf(stderr, "hdr: the window's HDR change was not taken as this display's\n");
+        ok = 0;
+    }
+    (void)SDL_SetBooleanProperty(window, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, window_was);
+    (void)SDL_SetBooleanProperty(display, SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, display_was);
+    s_hdr_window_display = made_on;
+    return ok;
+}
+
+static int sdl3vk_hdr_selftest(void) {
+    static uint32_t px[PSP_W * PSP_H];
+    static const VkSurfaceFormatKHR abgr[] = {
+        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT } };
+    static const VkSurfaceFormatKHR argb[] = {
+        { VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT } };
+    static const VkSurfaceFormatKHR sdr[] = {
+        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR } };
+    const VkFormat sdr_fmt = s_swap_fmt;
+    int win_w = 0, win_h = 0;
+    (void)SDL_GetWindowSize(s_win, &win_w, &win_h);
+    const Sdl3VkShowPass saved_show = s_show_pass;
+    int (*const saved_ui)(const Sdl3VkUiPass *) = s_ui_pass;
+    CapBuffer enc;
+    memset(&enc, 0, sizeof enc);
+    int ok = 1;
+    sdl3vk_set_show_pass(NULL);
+    sdl3vk_set_ui_pass(NULL);
+    for (int y = 0; y < PSP_H; y++)
+        for (int x = 0; x < PSP_W; x++) {
+            const uint8_t *c = k_hdr_test_colours[x * HDR_TEST_COLOURS / PSP_W].rgb;
+            px[y * PSP_W + x] = 0xFF000000u | (uint32_t)c[0] << 16 | (uint32_t)c[1] << 8 | c[2];
+        }
+    if (!hdr_test_system_on()) ok = 0;
+    const PFN_vkSetHdrMetadataEXT saved_metadata = s_set_hdr_metadata;
+    s_set_hdr_metadata = hdr_test_metadata;
+    s_hdr_color_spaces = 1;
+    s_test_hdr_stand_in = 1;
+    s_test_surface_pairs = abgr;
+    s_test_surface_pair_n = 2;
+
+    /* A game frame, at both white levels and in both HDR10 formats: every bar is its colour's code,
+     * and a capture of the frame is the guest's own. */
+    static const struct { const VkSurfaceFormatKHR *list; uint32_t n; int nits, level, red_high; } frames[] = {
+        { abgr, 2, 200, 0, 0 }, { argb, 1, 400, 1, 1 }, { abgr, 2, 200, 0, 0 } };
+    for (size_t k = 0; k < sizeof frames / sizeof frames[0]; k++) {
+        s_test_surface_pairs = frames[k].list;
+        s_test_surface_pair_n = frames[k].n;
+        s_hdr_nits = frames[k].nits;
+        /* The last case has a window of another size, so the pass makes its images again. */
+        if (k == 2) {
+            (void)SDL_SetWindowSize(s_win, 720, 408);
+            (void)SDL_SyncWindow(s_win);
+        }
+        s_hdr_test_sent = 0;
+        const int made = create_swapchain();
+        if (s_hdr_test_sent != 1 || s_hdr_test_sent_nits != frames[k].nits) {
+            fprintf(stderr, "hdr: case %u: the display was told %d time(s), last %d cd/m2 (want 1, %d)\n",
+                    (unsigned)k, s_hdr_test_sent, s_hdr_test_sent_nits, frames[k].nits);
+            ok = 0;
+        }
+        int shown = 0;
+        for (int i = 0; made && i < PRESENT_FRAMES + 1; i++) shown += sdl3vk_present_rgba(px) == 1;
+        if (!made || shown != PRESENT_FRAMES + 1 || sdl3vk_hdr_state() != SDL3VK_HDR_ON ||
+            s_swap_fmt != HDR_PICTURE_FORMAT || !hdr_test_read(&enc)) {
+            fprintf(stderr, "hdr: case %u: swapchain made %d, %d of %d presents shown, state %d\n",
+                    (unsigned)k, made, shown, PRESENT_FRAMES + 1, (int)sdl3vk_hdr_state());
+            ok = 0;
+            continue;
+        }
+        const Sdl3VkPresentPlan plan = sdl3vk_window_plan(PSP_W, PSP_H, (int)s_swap_ext.width,
+                                                          (int)s_swap_ext.height);
+        for (int c = 0; c < HDR_TEST_COLOURS; c++)
+            if (!hdr_test_texel(&enc, (uint32_t)(plan.x + plan.w * (2 * c + 1) / (2 * HDR_TEST_COLOURS)),
+                                (uint32_t)(plan.y + plan.h / 2), &k_hdr_test_colours[c], frames[k].level,
+                                frames[k].red_high, "game frame")) ok = 0;
+    }
+    cap_test_fill_cpu(px, PSP_W, PSP_H);
+    if (!sr_capture_arm("selftest_hdr.ppm") || sdl3vk_present_rgba(px) != 1 || sr_capture_result() != 1 ||
+        !cap_test_verify_ppm("selftest_hdr.ppm", PSP_W, PSP_H)) {
+        fprintf(stderr, "hdr: a capture is not the guest's frame\n");
+        ok = 0;
+    }
+    (void)remove("selftest_hdr.ppm");
+
+    /* The UI pass and the HUD draw into the same picture: magenta over the whole window, at the
+     * game's white, with the HUD's own copy made. */
+    sdl3vk_set_ui_pass(test_ui_pass);
+    if (sdl3vk_present_rgba(px) != 1 || !hdr_test_read(&enc) ||
+        !hdr_test_texel(&enc, 1, 1, &k_hdr_test_colours[7], 0, 0, "UI pass") ||
+        !hdr_test_texel(&enc, s_swap_ext.width - 1u, s_swap_ext.height - 1u, &k_hdr_test_colours[7], 0, 0,
+                        "UI pass")) ok = 0;
+    sdl3vk_set_ui_pass(NULL);
+    hud_set_mode(SDL3VK_HUD_PERF);
+    const unsigned copies = s_hud_last.copies;
+    const int hud = sdl3vk_present_rgba(px);
+    hud_set_mode(SDL3VK_HUD_OFF);
+    if (hud != 1 || s_hud_last.copies != copies + 1u) {
+        fprintf(stderr, "hdr: the HUD was not drawn\n");
+        ok = 0;
+    }
+
+    /* The pause overlay, whole and in layers, has the game's white too. */
+    int ow = 0, oh = 0, rgba = -1;
+    const size_t bytes = sdl3vk_overlay_extent(&ow, &oh, &rgba) == 1 ? (size_t)ow * (size_t)oh * 4u : 0u;
+    uint8_t *white = bytes ? (uint8_t *)malloc(bytes) : NULL;
+    uint8_t *clear = bytes ? (uint8_t *)calloc(1, bytes) : NULL;
+    if (white && clear) {
+        memset(white, 255, bytes);
+        if (rgba != 1 || sdl3vk_present_overlay(white, ow * 4) != 1 || !hdr_test_read(&enc) ||
+            !hdr_test_texel(&enc, 3, 3, &k_hdr_test_colours[0], 0, 0, "pause overlay")) {
+            fprintf(stderr, "hdr: pause overlay not shown in HDR (order %d)\n", rgba);
+            ok = 0;
+        }
+        const int half = sdl3vk_present_overlay_layers(white, ow * 4, clear, ow * 4, ow, oh);
+        if (half != 1 || !hdr_test_read(&enc) ||
+            !hdr_test_texel(&enc, 3, 3, &k_hdr_test_colours[0], 0, 0, "layered pause overlay")) {
+            fprintf(stderr, "hdr: the layered pause overlay returned %d\n", half);
+            ok = 0;
+        }
+    } else {
+        fprintf(stderr, "hdr: no pause overlay extent, or out of memory\n");
+        ok = 0;
+    }
+    free(white);
+    free(clear);
+    sdl3vk_overlay_release();
+
+    /* Each way HDR cannot be had shows SDR in the surface's own format, and says unavailable. The
+     * last is a driver that refuses the swapchain, which no later rebuild asks for again. */
+    static const char *const without[] = { "no colour-space extension", "an SDR surface",
+                                           "a refused swapchain", "a rebuild after the refusal" };
+    for (int k = 0; k < 4; k++) {
+        s_hdr_color_spaces = k != 0;
+        s_test_surface_pairs = k == 1 ? sdr : abgr;
+        s_test_surface_pair_n = k == 1 ? 1u : 2u;
+        s_test_hdr_stand_in = k == 2 ? 2 : 1;
+        const unsigned creates = s_test_swap_creates;
+        s_hdr_test_sent = 0;
+        const int made = create_swapchain();
+        if (s_hdr_test_sent) {
+            fprintf(stderr, "hdr: %s: the display was sent HDR metadata\n", without[k]);
+            ok = 0;
+        }
+        const unsigned asked = s_test_swap_creates - creates;
+        if (!made || sdl3vk_renderer_terminal() || sdl3vk_hdr_state() != SDL3VK_HDR_UNAVAILABLE ||
+            s_swap_fmt != VK_FORMAT_B8G8R8A8_UNORM || asked != (k == 2 ? 2u : 1u) ||
+            sdl3vk_present_rgba(px) != 1) {
+            fprintf(stderr, "hdr: %s: made %d, state %d, format %d after %u creation(s) (want 1, %d, %d, "
+                            "%d)\n", without[k], made, (int)sdl3vk_hdr_state(), (int)s_swap_fmt, asked,
+                    (int)SDL3VK_HDR_UNAVAILABLE, (int)VK_FORMAT_B8G8R8A8_UNORM, k == 2 ? 2 : 1);
+            ok = 0;
+        }
+    }
+
+    /* Off again: the surface's own swapchain. */
+    s_set_hdr_metadata = saved_metadata;
+    s_test_surface_pairs = NULL;
+    s_test_surface_pair_n = 0;
+    s_test_hdr_stand_in = 0;
+    s_hdr_nits = s_hdr_color_spaces = s_hdr_failed = 0;
+    (void)SDL_SetWindowSize(s_win, win_w, win_h);
+    (void)SDL_SyncWindow(s_win);
+    if (!create_swapchain() || s_swap_fmt != sdr_fmt || sdl3vk_hdr_state() != SDL3VK_HDR_NONE) {
+        fprintf(stderr, "hdr: the SDR swapchain did not come back\n");
+        ok = 0;
+    }
+    cap_free_buffer(&enc);
+    sdl3vk_set_show_pass(saved_show);
+    sdl3vk_set_ui_pass(saved_ui);
+    if (ok) puts("gpu capture selftest: HDR10 output of the game, the UI pass and both pause overlays, and "
+                 "each way back to SDR OK");
+    return ok;
+}
+
+#endif /* SR_VIDEOREC_SELFTEST */
+
 /* ---- what a show pass learns of its present, and the finished-submission count ---------------
  * Each show pass is told once how its present ended and which submission carries its commands.
  * The count of finished submissions moves only when the presenter has seen a fence signalled: it
@@ -5308,9 +7321,7 @@ static int sdl3vk_unsupported_display_selftest(void) {
     int ok = 1;
     /* As in the lifecycle selftest: the test's own instance and SDL video reference keep the
      * driver and the display connection up across the init cycles below. */
-    VkInstanceCreateInfo keep_ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
-    VkInstance keep = VK_NULL_HANDLE;
-    (void)vkCreateInstance(&keep_ci, NULL, &keep);
+    VkInstance keep = selftest_create_keep_instance();
     const int keep_video = SDL_InitSubSystem(SDL_INIT_VIDEO) ? 1 : 0;
     s_lifecycle_test_holds_video = keep_video;
 
@@ -5367,6 +7378,29 @@ static int sdl3vk_unsupported_display_selftest(void) {
             ok = 0;
         }
         if (inited) sdl3vk_shutdown();
+    }
+
+    /* The two display options asked for by their variables, on this host's own driver: an Enhanced run
+     * gets an answer to each, whichever it is, and shows its window; any other run ignores both
+     * (docs/ENHANCEMENT_CONTRACT.md 10.26, 10.27). */
+    for (int ace = 0; ace < 2; ace++) {
+        const int saved_ace = g_ace_on;
+        g_ace_on = ace;
+        cap_test_setenv("SR_HDR", "200");
+        cap_test_setenv("SR_LOW_LATENCY", "on");
+        const int inited = sdl3vk_init("Nakagawa GPU display selftest");
+        const int hdr = (int)sdl3vk_hdr_state(), latency = (int)sdl3vk_latency_path();
+        cap_test_setenv("SR_HDR", "");
+        cap_test_setenv("SR_LOW_LATENCY", "");
+        g_ace_on = saved_ace;
+        if (inited) sdl3vk_shutdown();
+        if (!inited || (hdr != SDL3VK_HDR_NONE) != ace || (latency != SDL3VK_LATENCY_NONE) != ace ||
+            sdl3vk_hdr_state() != SDL3VK_HDR_NONE || sdl3vk_latency_path() != SDL3VK_LATENCY_NONE) {
+            fprintf(stderr, "display: SR_HDR and SR_LOW_LATENCY with Enhanced %s: init %d, HDR state %d, "
+                            "latency path %d (want 1, %s)\n", ace ? "on" : "off", inited, hdr, latency,
+                    ace ? "an answer for each" : "0, 0");
+            ok = 0;
+        }
     }
 
     if (keep) vkDestroyInstance(keep, NULL);
@@ -5433,6 +7467,87 @@ static int selftest_readback_overlay_comp(uint32_t w, uint32_t h, uint32_t *out)
     if (rbuf) vkDestroyBuffer(s_dev, rbuf, NULL);
     if (rmem) vkFreeMemory(s_dev, rmem, NULL);
     return got;
+}
+
+/* A resized window whose surface has no size of its own (#5667), as on Wayland: the driver lets
+ * the swapchain choose its size and never reports a resize. The offscreen video driver's surface
+ * is such a one, so the cell needs no compositor; the hint overrides a driver the environment
+ * names. SDL's own event asks for the new swapchain, and one that says what the swapchain has
+ * already asks for none. Returns 1 when every check holds, or, with a line that says so, when
+ * this host's Vulkan has no such surface.
+ *
+ * MUTANT: take SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED on Android only -- the swapchain keeps the
+ *   first size, and this fails.
+ * MUTANT: drop the size comparison in apply_pending_resize -- the repeated event makes a second
+ *   swapchain, and this fails. */
+static int sdl3vk_window_resize_selftest(void) {
+    static const uint32_t px[PSP_W * PSP_H];
+    int ok = 1;
+    const char *driver = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
+    char saved[64];
+    (void)snprintf(saved, sizeof saved, "%s", driver ? driver : "");
+    (void)SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_OVERRIDE);
+    const int up = sdl3vk_init("Nakagawa window resize selftest");
+    const int found_device = s_init_found_device;
+    (void)SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);   /* back to the environment's, if it names one */
+    if (saved[0]) (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, saved);
+    VkSurfaceCapabilitiesKHR caps = { 0 };
+    if (!up && !found_device) {
+        fprintf(stderr, "window_resize_selftest: SKIP (no Vulkan surface on the offscreen video "
+                        "driver)\n");
+        return 1;
+    }
+    if (!up) {
+        fprintf(stderr, "window_resize_selftest: sdl3vk_init failed after it found a device\n");
+        return 0;
+    }
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps) != VK_SUCCESS ||
+        caps.currentExtent.width != UINT32_MAX) {
+        fprintf(stderr, "window_resize_selftest: SKIP (this surface has a size of its own, %ux%u)\n",
+                caps.currentExtent.width, caps.currentExtent.height);
+        sdl3vk_shutdown();
+        return 1;
+    }
+    static const struct { int w, h; } sizes[] = { { 1100, 500 }, { 640, 700 } };
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        int pw = 0, ph = 0;
+        (void)sdl3vk_present_rgba(px);   /* events from before the resize are taken here */
+        const uint64_t sc0 = sdl3vk_swapchain_generation();
+        const bool sized = SDL_SetWindowSize(s_win, sizes[i].w, sizes[i].h);
+        const int presented = sdl3vk_present_rgba(px);
+        (void)SDL_GetWindowSizeInPixels(s_win, &pw, &ph);
+        const uint64_t sc1 = sdl3vk_swapchain_generation();
+        if (!sized || presented != 1 || sc1 != sc0 + 1u || pw != sizes[i].w || ph != sizes[i].h ||
+            s_swap_ext.width != (uint32_t)pw || s_swap_ext.height != (uint32_t)ph) {
+            fprintf(stderr, "window_resize_selftest: resized to %dx%d (the window has %dx%d): "
+                            "present=%d (want 1), %llu new swapchain(s) (want 1), its size %ux%u\n",
+                    sizes[i].w, sizes[i].h, pw, ph, presented, (unsigned long long)(sc1 - sc0),
+                    s_swap_ext.width, s_swap_ext.height);
+            ok = 0;
+        }
+        SDL_Event again;
+        SDL_zero(again);
+        again.window.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+        again.window.windowID = SDL_GetWindowID(s_win);
+        again.window.data1 = pw;
+        again.window.data2 = ph;
+        if (!SDL_PushEvent(&again) || sdl3vk_present_rgba(px) != 1 ||
+            sdl3vk_swapchain_generation() != sc1 || s_swapchain_resize_pending) {
+            fprintf(stderr, "window_resize_selftest: an event with the swapchain's own size made "
+                            "%llu new swapchain(s) (want 0), still pending=%d (want 0)\n",
+                    (unsigned long long)(sdl3vk_swapchain_generation() - sc1),
+                    s_swapchain_resize_pending);
+            ok = 0;
+        }
+    }
+    if (sdl3vk_validation_error_count() != 0) {
+        fprintf(stderr, "window_resize_selftest: %d validation error(s)\n",
+                sdl3vk_validation_error_count());
+        ok = 0;
+    }
+    sdl3vk_shutdown();
+    if (ok) printf("window_resize_selftest: OK\n");
+    return ok;
 }
 
 static int sdl3vk_capture_selftest_body(void) {
@@ -5608,6 +7723,12 @@ static int sdl3vk_capture_selftest_body(void) {
         return 1;
     }
 
+    /* ---- the second stick's buttons (#1791); no Vulkan needed ----------------------- */
+    if (!sdl3vk_second_stick_selftest()) {
+        fprintf(stderr, "gpu capture selftest: second stick selftest failed\n");
+        return 1;
+    }
+
     /* ---- mouse buttons (#1791); no Vulkan needed ----------------------------------- */
     if (!sdl3vk_mouse_buttons_selftest()) {
         fprintf(stderr, "gpu capture selftest: mouse buttons selftest failed\n");
@@ -5676,6 +7797,7 @@ static int sdl3vk_capture_selftest_body(void) {
         int surface = sdl3vk_surface_selftest();
         if (surface == 77) return surface;
         surface_failed = surface != 0;
+        if (!sdl3vk_window_resize_selftest()) surface_failed = 1;
 #ifdef SR_VIDEOREC_SELFTEST
         const int display = sdl3vk_unsupported_display_selftest();
         if (display == 77) return display;
@@ -5692,7 +7814,8 @@ static int sdl3vk_capture_selftest_body(void) {
     }
 
     /* ---- touch controls (#3444 stage 5, #4211): the layout takes the window's pixels, and
-     * the pad's area (its safe area) lies inside them ------------------------------------ */
+     * the pad's area (its safe area) lies inside them; its size on the glass comes from the
+     * window's display scale (#5859) ------------------------------------------------------ */
     {
         int w = 0, h = 0;
         float ww = 0.0f, wh = 0.0f;
@@ -5700,9 +7823,10 @@ static int sdl3vk_capture_selftest_body(void) {
         const int sized = SDL_GetWindowSizeInPixels(s_win, &w, &h) && w > 0 && h > 0;
         touch_window_area(&ww, &wh, &area);
         if (!sized || ww != (float)w || wh != (float)h || area.w <= 0.0f || area.h <= 0.0f ||
-            area.x < 0.0f || area.y < 0.0f || area.x + area.w > ww || area.y + area.h > wh) {
+            area.x < 0.0f || area.y < 0.0f || area.x + area.w > ww || area.y + area.h > wh ||
+            !(area.per_mm > 0.0f) || area.per_mm != nk_touch_per_mm(SDL_GetWindowDisplayScale(s_win))) {
             fprintf(stderr, "touch: the layout's window %.0fx%.0f (area %.1f,%.1f %.1fx%.1f) is "
-                            "not the %dx%d window's\n", (double)ww, (double)wh, (double)area.x,
+                            "not the %dx%d window's, or its size on the glass is not known\n", (double)ww, (double)wh, (double)area.x,
                     (double)area.y, (double)area.w, (double)area.h, w, h);
             ok = 0;
         }
@@ -5913,6 +8037,80 @@ static int sdl3vk_capture_selftest_body(void) {
                     shown_blit.dstOffsets[0].x, shown_blit.dstOffsets[0].y,
                     shown_blit.dstOffsets[1].x, shown_blit.dstOffsets[1].y, (int)shown_filter, cw,
                     ch, ow, oh);
+            ok = 0;
+        }
+    }
+
+    /* ---- the pause without its layers, and in a window with no pixels (#5925) -----------
+     * Layers that cannot be made fail their present and nothing else: the same picture as one
+     * image is shown next. A Vulkan 1.0 device is known to have none before one is tried. A
+     * window dragged to no height when a rebuild is due ends nothing: the extent query says 0
+     * until it has pixels, then the swapchain is new. Failing before: the renderer was terminal
+     * after a present, and each present in between came back as a failure. */
+    {
+        int ow = 0, oh = 0, orgba = 0, layers = -9, terminal = 0, one = -9;
+        const int verr0 = sdl3vk_validation_error_count();
+        uint32_t *opx = NULL;
+        if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 &&
+            (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL) {
+            s_pstep_fault = PSTEP_OVERLAY_LAYERS;
+            s_pstep_fault_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            layers = sdl3vk_present_overlay_layers(opx, ow * 4, opx, ow * 4, ow, oh);
+            s_pstep_fault = PSTEP_NONE;
+            terminal = sdl3vk_renderer_terminal();
+            one = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+        }
+        const uint32_t saved_api = s_pdev_api_version;
+        const int with_layers = sdl3vk_overlay_layers_supported();
+        s_pdev_api_version = VK_API_VERSION_1_0;
+        const int without = sdl3vk_overlay_layers_supported();
+        s_pdev_api_version = saved_api;
+        if (layers != -1 || terminal || one != 1 || !with_layers || without) {
+            fprintf(stderr, "pause fallback: layers that cannot be made present=%d (want -1) "
+                            "terminal=%d (want 0), then one image=%d (want 1); layers offered=%d "
+                            "(want 1), on Vulkan 1.0=%d (want 0)\n", layers, terminal, one,
+                    with_layers, without);
+            ok = 0;
+        }
+        static const struct { int step; VkResult result; } due[] = {
+            { PSTEP_ACQUIRE, VK_ERROR_OUT_OF_DATE_KHR }, { PSTEP_PRESENT, VK_ERROR_OUT_OF_DATE_KHR },
+            { PSTEP_PRESENT, VK_SUBOPTIMAL_KHR }, { PSTEP_PRESENT, VK_ERROR_OUT_OF_HOST_MEMORY },
+        };
+        for (size_t c = 0; opx && c < 2u * (sizeof due / sizeof due[0]); c++) {
+            const size_t d = c / 2u;
+            const int in_layers = (int)(c & 1u);
+            const uint64_t gen = sdl3vk_swapchain_generation();
+            s_swap_rotated_by_compositor = 0;   /* a suboptimal present always asks for a rebuild */
+            s_pstep_fault = due[d].step;
+            s_pstep_fault_result = due[d].result;
+            s_swap_extent_zero_fault = 1;
+            const int r = in_layers ? sdl3vk_present_overlay_layers(opx, ow * 4, opx, ow * 4, ow, oh)
+                                    : sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+            s_pstep_fault = PSTEP_NONE;
+            const int reached = s_swap_extent_zero_fault == 0;
+            const int ended = sdl3vk_renderer_terminal();
+            s_swap_extent_zero_fault = 1;
+            const int none = sdl3vk_overlay_extent(&ow, &oh, &orgba);
+            const int back = sdl3vk_overlay_extent(&ow, &oh, &orgba);
+            const int made = sdl3vk_swapchain_generation() == gen + 1u;
+            const int again = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+            const int want = due[d].result == VK_ERROR_OUT_OF_HOST_MEMORY ? -1 : 2;
+            if (r != want || !reached || ended || none != 0 || back != 1 || !made || again != 1) {
+                fprintf(stderr, "pause overlay %s, a window with no pixels (step %d, result %d): "
+                                "present=%d (want %d) rebuild tried=%d terminal=%d (want 0) "
+                                "extent=%d (want 0), with pixels again=%d (want 1) rebuilt=%d "
+                                "present=%d (want 1)\n", in_layers ? "in layers" : "as one image",
+                        due[d].step, (int)due[d].result, r, want, reached, ended, none, back, made,
+                        again);
+                ok = 0;
+                break;
+            }
+        }
+        free(opx);
+        sdl3vk_overlay_release();
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (!opx || verrors != 0) {
+            fprintf(stderr, "pause fallback: ran=%d, %d validation error(s)\n", opx != NULL, verrors);
             ok = 0;
         }
     }
@@ -6288,6 +8486,11 @@ static int sdl3vk_capture_selftest_body(void) {
                         s_hud_last.h, HUD_W, want_h);
                 ok = 0;
             }
+            if (cases[c].copies && !cases[c].hud && !cap_test_notice_alone(52u)) {
+                fprintf(stderr, "logic notice: %s: other text is drawn into the notice's box\n",
+                        cases[c].what);
+                ok = 0;
+            }
             if (cases[c].pass && (s_test_logic_calls != calls + 1 || s_test_logic_asked != cases[c].asked ||
                                   (cases[c].asked && s_test_logic_rate_seen != 52u))) {
                 fprintf(stderr, "logic notice: %s: the pass ran %d time(s), asked %d (want %d) at %u/s\n",
@@ -6328,7 +8531,7 @@ static int sdl3vk_capture_selftest_body(void) {
                 }
             }
         }
-        if (strcmp(sdl3vk_logic_notice_text(words, sizeof(words), 52u), "60 FPS logic: 52/s - SLOWED") != 0) {
+        if (strcmp(sdl3vk_logic_notice_text(words, sizeof(words), 52u), "60 FPS logic: 52/60 - SLOWED") != 0) {
             fprintf(stderr, "logic notice: the words read \"%s\"\n", words);
             ok = 0;
         }
@@ -7550,6 +9753,7 @@ static int sdl3vk_capture_selftest_body(void) {
             /* A window size change SDL reported: rebuilt by the next present, and by an overlay
              * query, and not while the app is in the background. */
             sc0 = sdl3vk_swapchain_generation();
+            s_swap_want_wider_fault = 1;   /* the window has another size than the swapchain */
             s_swapchain_resize_pending = 1;
             const int resized = sdl3vk_present_rgba(px);
             if (resized != 1 || sdl3vk_swapchain_generation() <= sc0 || s_swapchain_resize_pending) {
@@ -7559,6 +9763,7 @@ static int sdl3vk_capture_selftest_body(void) {
                 ok = 0;
             }
             sc0 = sdl3vk_swapchain_generation();
+            s_swap_want_wider_fault = 1;
             s_swapchain_resize_pending = 1;
             int qw = 0, qh = 0, qrgba = 0;
             const int asked = sdl3vk_overlay_extent(&qw, &qh, &qrgba);
@@ -7711,6 +9916,10 @@ static int sdl3vk_capture_selftest_body(void) {
     }
 
     if (!sdl3vk_present_pacing_selftest()) ok = 0;
+    if (!sdl3vk_low_latency_selftest()) ok = 0;
+#ifdef SR_VIDEOREC_SELFTEST
+    if (!sdl3vk_hdr_selftest()) ok = 0;
+#endif
     if (!sdl3vk_present_completed_selftest()) ok = 0;
 
     int errors = sdl3vk_validation_error_count();

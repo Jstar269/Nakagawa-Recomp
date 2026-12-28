@@ -105,7 +105,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     theme = nk_ui_theme(ui);
     guided = model->kind == PLAYER_UI_DISC_BLOCKED && scr_input_guide_present(&model->input_guide);
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        height, 820.0f);
     if (inner <= 0.0f) return result;
     tone = theme->ready;
@@ -158,8 +158,10 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     if (model->kind == PLAYER_UI_DISC_CHECKING) {
         disc_text(ui, 0u, NK_UI_STR(DISC_CHECKING_HEADING), NK_UI_TYPE_TITLE, theme->paper);
     } else {
-        disc_text(ui, 0u, safe_text(model->title_name, NK_UI_STR(DISC_GAME_FALLBACK)), NK_UI_TYPE_TITLE,
-                  theme->paper);
+        const NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
+        nk_ui_text(ui, DISC_ID_TEXT,
+                   nk_ui_text_break(ui, safe_text(model->title_name, NK_UI_STR(DISC_GAME_FALLBACK)),
+                                    &name, inner), &name);
     }
     if (guided) {
         /* Encrypted program files the user can supply (#308): the next step,
@@ -197,9 +199,10 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     }
     if (model->kind == PLAYER_UI_DISC_CHECKING) {
         NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+        path.wrap = true;
         if (model->iso_path != NULL && model->iso_path[0] != '\0') {
             nk_ui_text(ui, DISC_ID_TEXT + 4u,
-                       nk_ui_text_clamp(ui, model->iso_path, &path, inner, 2), &path);
+                       nk_ui_text_clamp_path(ui, model->iso_path, &path, inner, 2), &path);
         }
         nk_ui_progress_bar(ui, DISC_ID_TEXT + 5u, inner, -1.0f, model->now_s);
     } else if (!guided && (model->kind != PLAYER_UI_DISC_BLOCKED || height >= 680.0f)) {
@@ -227,7 +230,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             disc_text(ui, 7u, NK_UI_STR(DISC_DELETE_ORIGINAL), NK_UI_TYPE_CAPTION, theme->muted);
         }
     }
-    {
+    if (scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, DISC_ID_TEXT + 0x40u, &row, NULL)) {
@@ -282,6 +285,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             }
             nk_ui_end_container(ui);
         }
+        nk_ui_end_container(ui); /* the foot */
     }
     scr_flow_end(ui, note, prompts, 3u);
     return result;

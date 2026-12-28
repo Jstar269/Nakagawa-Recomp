@@ -11,6 +11,7 @@
  * from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "ge_thread.h"
 
 /* Bounded provenance trace for issue #143.  The missing post-match/menu panels
  * reproduce in both renderers, so the next useful split is whether the guest
@@ -138,14 +139,15 @@ static void ge_enqueue_trace_result(CpuState *s, const char *op,
 #define GE_ERROR_LIST_BUSY 0x80000021u /* sceGeListDeQueue on a stalled list; PSP-GE-CONTROL-001, PSP-measured 2026-10-15 (eligible re-run, probe c642039a). On a completed list too: PSP-GE-SYNC-001 ge-list-sync-completed-poll, captured */
 #define GE_ERROR_INVALID_MODE 0x80000107u /* sceGeListSync(qid, 2), sceGeDrawSync(2) and sceGeDrawSync(-1); PSP-GE-SYNC-001 ge-sync-invalid-mode, captured 2026-10-31 */
 #define GE_ERROR_OUT_OF_MEMORY 0x80000022u /* sceGeListEnQueue with all 64 lists in use, sceGeSetCallback with all 16 callbacks set; uofw src/kd/ge/ge.c _sceGeListEnQueue and sceGeSetCallback, UNMEASURED */
+#define GE_ERROR_INVALID_INDEX 0x80000102u /* sceGeGetMtx(12); PSP-HLE-HPRM-002 hk-matrix-12, PSP-measured 2026-12-23 */
 #define GE_ERROR_INVALID_CALLBACK_ID 0x80000100u /* sceGeUnsetCallback with an id outside the 16-entry table; uofw src/kd/ge/ge.c sceGeUnsetCallback, UNMEASURED */
 
 /* Park the calling thread until the next GE list transition. Returns 1 to re-read the
  * list table; 0 with *result set when the wait ended without one (a released or
- * deleted wait) or cannot happen. A blocking sync that has no waitable guest thread,
- * or runs with interrupts or dispatch disabled, can never be completed by a producer
- * thread; the PSP result there is UNMEASURED, so the run stops by name rather than
- * report it complete. */
+ * deleted wait) or cannot happen. A blocking sync that has no waitable guest thread can
+ * never be completed by a producer thread; this runtime has no result for it, so the run
+ * stops by name rather than report it complete. Interrupts or dispatch suspended by a
+ * thread are refused before this (ge_sync_wait_error). */
 static int ge_sync_block(const char *api, uint32_t *result) {
     if (!sched_guest_thread_running() || !sched_wait_permitted()) {
         *result = hle_unmodelled_stop(
@@ -159,6 +161,12 @@ static int ge_sync_block(const char *api, uint32_t *result) {
         return 0;
     }
     return 1;
+}
+/* pspautotests tests/gpu/ge/intrsuspend and tests/intr/waits.expected: a finish callback
+ * or interrupt handler gets ILLEGAL_CONTEXT even if the GE has finished drawing. */
+static uint32_t ge_sync_wait_error(void) {
+    if (hle_in_interrupt_handler()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+    return sched_wait_permitted() ? 0u : SCE_KERNEL_ERROR_CAN_NOT_WAIT;
 }
 static int s_ge_free_ready;                      /* the FIFO has been built */
 uint64_t s_ge_list_order;
@@ -188,7 +196,9 @@ void ge_free_rebuild(void) {
 
 /* The list queue as at boot; returns how many lists were still in use (a slot is in use from
  * its enqueue until it rejoins the free FIFO). LoadExec and the test harness reset with it. */
+static void ge_async_drop(void);
 unsigned ge_lists_reset(void) {
+    ge_async_drop();
     const unsigned live = s_ge_free_ready ? GE_LIST_MAX - s_ge_free_count : 0u;
     memset(s_ge_lists, 0, sizeof(s_ge_lists));
     s_ge_list_done_bits = UINT64_MAX;
@@ -241,6 +251,191 @@ static void ge_timing_charge_run(void) {
     ge_timing_add_clk(ge_timing_run_clk());
 }
 
+/* ---- lists on the GE thread (#4276, SR_GE_THREAD=1; ge_thread.h, ge_shared.h) ---------------
+ *
+ * A list's commands run on the GE thread while the guest goes on. Everything the guest is told
+ * about the list is still decided here, on the runtime thread, from what the run left behind:
+ *   - One list is in flight at a time, and stands in the table as a stalled one, the queue's
+ *     head. A new stall address for it joins the thread's queue without waiting: the thread runs
+ *     to each address in turn, as the synchronous calls would. A title that streams its list
+ *     moves the stall address after every draw, so waiting there would leave no overlap.
+ *   - Its result is collected (ge_async_collect) by the next sceGe call that can tell the
+ *     difference, another enqueue included, or by the scheduler as a GE interrupt, the source
+ *     SR_GE_TIMING's completions already use. Only then does the list complete, wake its waiters,
+ *     run its signal and finish callbacks and start the next one, in the order the synchronous
+ *     path does all of it.
+ *   - Memory: every CPU access to VRAM waits for the thread first (ge_thread_gate), as do cache
+ *     maintenance, a VBLANK's host work and a present. Main RAM has no such check: a guest that
+ *     rewrites vertices, texels or list words of a list it has not synced with races the GE here,
+ *     as it presumably does on a PSP (inferred, UNMEASURED). A list held at a SIGNAL for its handler has drawn only up to there
+ *     when such a wait ends.
+ * What differs from the synchronous path is when a finish callback runs: after the call that
+ * enqueued the list, not inside it. So only a paced run uses the thread; the turbo and
+ * deterministic clocks keep the synchronous path, and with it their replays. */
+static struct {
+    int active;            /* a list is in flight, or stopped on the GE thread at a stall address */
+    int slot;
+    uint64_t order;        /* its enqueue, which outlives a reused slot */
+    uint32_t gp;           /* $gp of the context that ran it: its callbacks get it, as inline */
+    uint32_t import_nid;   /* the import that ran it, which a named stop names */
+    int interrupt;         /* the scheduler is collecting: its callbacks are the GE interrupt's */
+    uint32_t collector;    /* the thread inside a collection, 0 none: see ge_async_collecting */
+} s_ge_async;
+
+/* Whether this thread is inside a collection. The list may still have to be told stall addresses
+ * that the guest gave long ago (ge_async_collect), so no other thread runs before the end: one could
+ * give the list a later address first. The thread's uid says it, not a flag: a finish callback may
+ * end its thread inside the collection. */
+static int ge_async_collecting(void) {
+    const uint32_t uid = sched_current_uid();
+    return uid != 0u && s_ge_async.collector == uid;
+}
+
+/* How the thread is used: off, by a paced run, or by the selftest (see sr_hle_test_ge_thread). */
+enum { GE_ASYNC_OFF = 0, GE_ASYNC_PACED, GE_ASYNC_TEST_EAGER, GE_ASYNC_TEST_BOUNDARY };
+static int s_ge_async_mode = -1;
+
+static void ge_async_report(void) { ge_thread_report(stderr); }
+
+static int ge_async_mode(void) {
+    extern int sched_vbl_paced(void);
+    if (s_ge_async_mode >= 0) return s_ge_async_mode;
+    s_ge_async_mode = GE_ASYNC_OFF;
+    const char *on = getenv("SR_GE_THREAD");
+    if (!on || strcmp(on, "1") != 0) return s_ge_async_mode;
+#ifdef SR_VERIFY
+    fprintf(stderr, "GE_THREAD: off, a verify build replays the guest's memory\n");
+#else
+    if (!sched_vbl_paced()) {
+        fprintf(stderr, "GE_THREAD: off, the turbo and deterministic clocks run display lists "
+                        "inside the call\n");
+    } else if (ge_thread_start()) {
+        s_ge_async_mode = GE_ASYNC_PACED;
+        sr_at_process_end(ge_async_report);
+        fprintf(stderr, "GE_THREAD: on, display lists run on a host thread of their own "
+                        "(developer switch SR_GE_THREAD=1, issue #4276)\n");
+    }
+#endif
+    return s_ge_async_mode;
+}
+
+/* Whether the next run may leave this thread. What it may not leave for reads or records GE work
+ * as it happens, on the runtime thread's own state. */
+static int ge_async_allowed(void) {
+    if (ge_async_mode() == GE_ASYNC_OFF || s_ge_async.active) return 0;
+    const char *why = ge_thread_refusal();
+    if (!why && sr_store_armed()) why = "a store watch";
+    if (!why && sr_flight_class_enabled(SR_FLIGHT_CLASS_GE)) why = "the flight recorder's GE events";
+    if (!why && ge_enqueue_trace_enabled()) why = "the enqueue trace";
+    if (!why) return 1;
+    static int said;
+    if (!said) {
+        said = 1;
+        fprintf(stderr, "GE_THREAD: display lists run inside the call while %s is on "
+                        "(said once)\n", why);
+    }
+    return 0;
+}
+
+static uint32_t ge_list_signal_func(uint32_t cbid);
+
+static GeThreadFence ge_async_fence(uint32_t stall) {
+    GeThreadFence f = { stall, 0u, 0u };
+    if (ge_timing_on()) {
+        f.bus_mhz = sr_power_bus_clock_mhz();
+        f.now_ns = ge_timing_now_ns();
+    }
+    return f;
+}
+
+/* Hand the list in `slot` to the GE thread from `pc`, to its stall address. 0: run it here. */
+static int ge_async_open(CpuState *s, int slot, uint32_t pc, int resume) {
+    if (!ge_async_allowed()) return 0;
+    GeListInfo *l = &s_ge_lists[slot];
+    l->preempted = 0;
+    l->current_pc = pc;
+    const GeThreadList list = {
+        .pc = pc, .resume = resume,
+        .signal_stacks = l->signal_stacks,
+        .signal_handler = ge_list_signal_func(l->cbid),
+        .timing = ge_timing_on(),
+        .busy_until_ns = s_ge_busy_until_ns,
+        .first = ge_async_fence(l->stall_addr),
+    };
+    s_ge_async.active = 1;
+    s_ge_async.slot = slot;
+    s_ge_async.order = l->order;
+    s_ge_async.gp = s->r[28];
+    s_ge_async.import_nid = sr_last_nid;
+    ge_thread_open(&list);
+    return 1;
+}
+
+static void ge_async_collect(CpuState *s, int interrupt);
+
+/* Waiting for room and waiting for a result have the same switch boundary.
+ * Preserve a pending timer through the whole handoff, including nested waits. */
+static void ge_async_wait_preempt(void) {
+    if (atomic_load_explicit(&sr_preempt_due, memory_order_relaxed) &&
+        !s_ge_async.interrupt && !ge_async_collecting())
+        sched_preempt_point();
+}
+
+/* Bring the table up to date: wait for the GE thread and collect, until nothing is in flight. A
+ * stronger thread whose deadline comes meanwhile runs first, as it does during a list run here
+ * (ge_list_run); it may collect the list itself, or start another. Inside a collection (the stall
+ * addresses it hands on, ge_async_collect) this one belongs to it: what the scheduler collects is
+ * the GE interrupt's to the last handler. Returns 0 when a handler stopped the run: the caller
+ * then starts nothing more. */
+static int ge_async_settle(CpuState *s, GeThreadWait why) {
+    while (s_ge_async.active) {
+        if (s->flow_kind != SR_FLOW_FATAL && !ge_thread_wait_step(why)) {
+            ge_async_wait_preempt();
+            continue;
+        }
+        ge_async_collect(s, s_ge_async.interrupt);
+    }
+    return s->flow_kind != SR_FLOW_FATAL;
+}
+
+/* The selftest's eager mode: the list is collected before the call that ran it returns, so every
+ * test written for the synchronous path checks the thread as well. */
+static void ge_async_call_done(CpuState *s) {
+    if (s_ge_async_mode == GE_ASYNC_TEST_EAGER && !ge_signal_handler_running())
+        ge_async_settle(s, GE_THREAD_WAIT_SCHED);
+}
+
+#ifdef SR_HLE_THREAD_SELFTEST
+void (*sr_hle_test_ge_between_reads)(void);
+void sr_hle_test_ge_wait_preempt(void) { ge_async_wait_preempt(); }
+int sr_hle_test_ge_collecting(void) { return ge_async_collecting(); }
+uint32_t sr_hle_test_ge_collector(void) { return s_ge_async.collector; }
+#endif
+
+/* The scheduler's side (hle.c ge_timing_next_deadline_us, ge_timing_service_due). A closed list is
+ * a GE interrupt that is due now. While one still runs, an idle scheduler looks again after
+ * GE_ASYNC_POLL_US; one stopped at its stall address waits for the guest and is no event. On a
+ * clock that does not follow the host's (the selftest's boundary mode), a scheduler boundary waits
+ * for the thread instead, so what the guest sees does not depend on the host's speed. */
+#define GE_ASYNC_POLL_US 500u
+uint64_t ge_async_next_deadline_us(void) {
+    if (!s_ge_async.active) return UINT64_MAX;
+    if (s_ge_async_mode == GE_ASYNC_TEST_BOUNDARY) ge_thread_wait(GE_THREAD_WAIT_SCHED);
+    /* The worker publishes closed before quiet. Acquire quiet first so a concurrent
+     * completion cannot look like a stall with no interrupt due. */
+    const int quiet = ge_thread_quiet();
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (sr_hle_test_ge_between_reads) sr_hle_test_ge_between_reads();
+#endif
+    if (ge_thread_closed()) return 0u;
+    return quiet ? UINT64_MAX : sched_vtime_us() + GE_ASYNC_POLL_US;
+}
+
+void ge_async_service_due(CpuState *s) {
+    if (s_ge_async.active && (s->flow_kind == SR_FLOW_FATAL || ge_thread_closed()))
+        ge_async_collect(s, 1);
+}
+
 /* The GE ran the list in `slot` to its END.  By default it completes now and its finish
  * callback runs in this call, unless the CPU's interrupts are suspended or a handler runs,
  * when it waits until one can be taken (hle_route.c ge_finish_callback); with the model on it
@@ -260,6 +455,7 @@ static void ge_list_reached_end(CpuState *s, int slot) {
         return;
     }
     ge_list_completed(slot);
+    if (s_ge_async.interrupt) ge_finish_from_ge_interrupt();
     ge_finish_callback(s, l->cbid, l->finish_id, l->cbarg);
 }
 
@@ -278,17 +474,49 @@ static uint64_t ge_timing_drawing_until(int slot) {
 }
 
 /* Delay the calling thread until no list (`slot` < 0) or the list in `slot` is still drawing.
- * A caller with no thread (interrupt context) cannot be delayed and returns at once. */
+ * A caller with no thread (interrupt context) cannot be delayed and returns at once. A list whose
+ * time has passed draws until its finish interrupt runs, at a scheduler boundary: the shortest
+ * delay reaches one. With the CPU's interrupts suspended none will run it, so the wait ends. */
 static void ge_timing_wait(int slot) {
-    uint64_t until;
-    while (sched_current_uid() != 0u && (until = ge_timing_drawing_until(slot)) != 0u)
-        sched_delay_current(until - sched_vtime_us());
+    while (sched_current_uid() != 0u) {
+        const uint64_t until = ge_timing_drawing_until(slot);
+        if (until == 0u) {
+            const int drawing = slot < 0 ? s_ge_timing_drawing != 0u
+                                         : s_ge_lists[slot].status == GE_LIST_DRAWING;
+            if (!drawing || !sched_interrupts_enabled()) return;
+        }
+        sched_delay_current(until ? until - sched_vtime_us() : 1u);
+    }
 }
 
+/* sceGeGetCmd(cmd): the last word of a GE command, its command byte included. pspautotests
+ * tests/gpu/ge/get.expected (recorded on a PSP, rev 49ed32cd5890d3817d18d253fa7ea95b7faa8279;
+ * corroborative, not measured by this project) reads back whole words for the state commands and
+ * refuses -1 and 256 with 0x80000102. A command no list has run yet reads as its command byte and
+ * data 0, UNMEASURED. */
 static uint32_t h_GeGetCmd(CpuState *s) {
-    (void)s;
-    if (A0 > 0xffu) return 0x800001feu; /* SCE_KERNEL_ERROR_INVALID_VALUE */
-    return ge_get_cmd(A0);
+    if (A0 > 0xffu) return 0x80000102u; /* SCE_KERNEL_ERROR_INVALID_INDEX */
+    if (!ge_async_settle(s, GE_THREAD_WAIT_STATE)) return 0;
+    return (A0 << 24) | ge_get_cmd(A0);
+}
+
+/* sceGeGetMtx(type, matrix): copies a GE matrix to guest memory as 24-bit float words (PSPSDK
+ * pspge.h). MEASURED on a PSP-3000 with an idle GE (PSP-HLE-HPRM-002, 2026-12-23): types 0 to 11
+ * return 0 and write 12 words, 16 for the projection, each with a zero top byte; type 12 returns
+ * 0x80000102 and writes nothing. PSPAutotests tests/gpu/ge/get.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP) gives the values, the same refusal
+ * for -1, and projection data past the 16th word wrapped to the first. Its source notes that a NULL
+ * pointer crashes the PSP, so an output that cannot be written has no answer and stops by name. */
+static uint32_t h_GeGetMtx(CpuState *s) {
+    uint32_t words[16];
+    if (A0 > GE_MTX_TEXGEN) return GE_ERROR_INVALID_INDEX;
+    if (!ge_async_settle(s, GE_THREAD_WAIT_STATE)) return 0;
+    const uint32_t bytes = ge_get_matrix(A0, words) * 4u;
+    if (!bytes) return GE_ERROR_INVALID_INDEX;
+    if (!A1 || !sr_guest_span_writable(A1, bytes))
+        return hle_unmodelled_stop("sceGeGetMtx", "with an output that cannot be written, 0x%08x", A1);
+    for (uint32_t i = 0; i < bytes; i += 4u) MEM_W32(A1 + i, words[i / 4u]);
+    return 0u;
 }
 
 /* Stall addresses that arrived after the GE already consumed the list. Counted
@@ -300,7 +528,32 @@ static unsigned s_ge_late_stall_ignored;
 /* What another thread does while a list is stopped for it: runs between the chunks of a list. */
 static void (*s_ge_test_preempt_hook)(uint32_t list_id);
 void sr_hle_test_ge_preempt_hook(void (*hook)(uint32_t list_id)) { s_ge_test_preempt_hook = hook; }
+/* Runs before each stall address a collection hands on: a test that waits for the thread here has
+ * the list closed again by then, which otherwise only a fast thread does. */
+static void (*s_ge_test_left_hook)(void);
+void sr_hle_test_ge_left_hook(void (*hook)(void)) { s_ge_test_left_hook = hook; }
+/* Use the GE thread on the selftest's virtual clock (#4276). 0: off. 1, eager: each list is
+ * collected before the call that ran it returns, so a test written for the synchronous path must
+ * pass unchanged. 2, boundary: a list stays in flight until a call collects it or the scheduler
+ * reaches a boundary, which waits for the thread. 3: as a paced run, where a boundary does not
+ * wait. Returns 0 when there is no thread. */
+int sr_hle_test_ge_thread(int mode) {
+    if (mode && !ge_thread_start()) return 0;
+    ge_async_drop();
+    s_ge_async_mode = mode == 1 ? GE_ASYNC_TEST_EAGER : mode == 2 ? GE_ASYNC_TEST_BOUNDARY
+                    : mode == 3 ? GE_ASYNC_PACED : GE_ASYNC_OFF;
+    return 1;
+}
+int sr_hle_test_ge_in_flight(void) { return s_ge_async.active; }
 #endif
+
+/* What follows a run, decided from what it left (GeRunOutcome). */
+enum {
+    GE_RUN_AS_RETURNED,   /* nothing more: the list stands where the run returned */
+    GE_RUN_GOES_ON,       /* it goes on from there at once, to the same stall address */
+    GE_RUN_GIVEN_UP       /* a handler stopped the run, or the list is no longer this caller's:
+                           * nothing more is done with it */
+};
 
 /* The signal function of the callback `cbid` names, or 0 when it names none: a negative id
  * (the SDK's -1), one past the table, a slot no sceGeSetCallback holds, or a callback
@@ -310,15 +563,77 @@ static uint32_t ge_list_signal_func(uint32_t cbid) {
     return s_ge_cb[cbid].used ? s_ge_cb[cbid].signal_func : 0u;
 }
 
-/* A list call of sceGe while a GE signal handler runs: from the handler itself, or from another
- * thread while the handler blocked. On the PSP the handler runs in the GE interrupt with the list
+/* A list call of sceGe from a GE signal handler, the only code that runs while one does. On the PSP the handler runs in the GE interrupt with the list
  * held at its SIGNAL; what these calls do there is not measured, so the run stops by name. */
 static uint32_t ge_signal_reentry_stop(const char *api) {
     return hle_unmodelled_stop(api, "called while a GE signal handler runs has no measured result");
 }
 
+/* A signal handler returned, and the switch to a stronger thread it may have readied is still owed.
+ * On a PSP that switch comes as the interrupt returns; here it waits until the list table stands as
+ * another thread may find it: behind a SUSPEND the list is stopped with work left, as at a
+ * preemption (ge_list_run), and otherwise it has stalled or completed. A collection from the GE
+ * thread makes it at its end (ge_async_collect). */
+static int s_ge_signal_switch_owed;
+static void ge_signal_take_switch(CpuState *s) {
+    if (!s_ge_signal_switch_owed || ge_async_collecting()) return;
+    s_ge_signal_switch_owed = 0;
+    if (s->flow_kind != SR_FLOW_FATAL) sched_preempt();
+}
+
+/* What a caller's trace says of a run ge_list_run gave up: a handler stopped the run, or another
+ * caller took the list over. */
+static const char *ge_list_given_up(const CpuState *s) {
+    return s->flow_kind == SR_FLOW_FATAL ? "run_stopped" : "taken_over";
+}
+
+/* Do what the run that left `run` asks of the runtime thread: stop by name, or make the signal
+ * handler calls it queued. Shared by a run made here (ge_list_run) and one the GE thread made
+ * (ge_async_collect). */
+static int ge_list_after_run(CpuState *s, GeListInfo *l, uint64_t order, uint32_t import_nid,
+                             const GeRunOutcome *run) {
+    if (run->faulted) {
+        /* The list stopped at a SIGNAL JUMP, CALL or RET the GE driver refuses, at a
+         * SIGNAL behaviour that is not modelled, such as PAUSE (ge.c ge_signal_end), or at a
+         * RET with an empty call stack (ge_list_fail): the run stops by name, and the list
+         * stays at that command. Handler calls queued before it are not made. */
+        (void)hle_unmodelled_stop(hle_import_name(import_nid), "%s", run->fault);
+        return GE_RUN_AS_RETURNED;
+    }
+    if (run->dispatches) {
+        /* The list waits where the run stopped while its handlers run. The compiled SDK
+         * version picks the third argument. None set (0, as in every PSPSDK program) is the
+         * capture's case: a PSPSDK probe that sets none read 0x06060110 on the PSP-3000
+         * (PSP-GE-SIGNAL-001 gsg-setup, CAPTURED). A version set to 0x02000010 or lower takes
+         * uofw f7b06231 _sceGeListInterrupt's other path (MIT, reference only, UNMEASURED): a
+         * NULL third argument, and for HANDLER_SUSPEND a list state set from the END argument
+         * after the handler, on which the driver's FINISH handling then depends. That state
+         * is not modelled, so that one case stops by name before its handler runs. */
+        const uint32_t sdk = sr_sdkver_get(&g_sdk_version);
+        const int old_sdk = sdk != 0u && sdk <= 0x02000010u;
+        l->current_pc = run->next;
+        for (unsigned i = 0; i < run->dispatches; i++) {
+            const GeSignalDispatch *d = &run->dispatch[i];
+            if (old_sdk && d->behaviour == 0x01u) {
+                (void)hle_unmodelled_stop(hle_import_name(import_nid),
+                                          "GE SIGNAL HANDLER_SUSPEND under compiled SDK version "
+                                          "0x%08x (0x02000010 or lower): the list state the driver "
+                                          "sets after the handler is not modelled", sdk);
+                return GE_RUN_AS_RETURNED;
+            }
+            const uint32_t a2 = old_sdk ? 0u : d->after_end;
+            if (s_ge_async.interrupt) ge_signal_from_ge_interrupt();
+            if (!ge_signal_callback_run(s, l->cbid, d->behaviour, d->id, a2)) return GE_RUN_GIVEN_UP;
+            s_ge_signal_switch_owed = 1;
+            if (l->order != order || l->status != GE_LIST_STALLED) return GE_RUN_GIVEN_UP;
+        }
+    }
+    return run->suspended || run->stopped ? GE_RUN_GOES_ON : GE_RUN_AS_RETURNED;
+}
+
 /* Run the list in `slot` from `pc` until it stalls or reaches its END, and give *next_pc what
- * ge_run_list returned; or return 0 when another caller took the list over.
+ * ge_run_list returned; or return 0 when another caller took the list over, or a signal handler
+ * stopped the run: the caller then does nothing more with the list.
  *
  * On the PSP the GE draws beside the CPU, so a stronger thread whose deadline comes during a list
  * does not wait for it. Here the list runs on its caller's host thread, and a long one kept that
@@ -336,9 +651,10 @@ static uint32_t ge_signal_reentry_stop(const char *api) {
  * the run returned, so nothing of the run's own state is live across the guest call and the
  * resume reads it all again. After a SUSPEND the run stopped at the word after its END and the
  * list resumes there once the handler returns; a CONTINUE's list ran on, and its handler runs
- * before the list's finish callback (ge_list_reached_end runs after this returns). A handler that
- * let another thread take the list over (it blocked) leaves the list to that thread, as a
- * preemption does. */
+ * before the list's finish callback (ge_list_reached_end runs after this returns). No other thread
+ * runs while a handler does (ge_signal_callback_run); a stronger one it readied runs after it
+ * (ge_signal_take_switch) and may take the list over then, as at a preemption. A handler that
+ * stopped the run ends the list where it is: it does not go on, and it does not complete. */
 static int ge_list_run(CpuState *s, int slot, uint32_t pc, int resume, uint32_t *next_pc) {
     GeListInfo *l = &s_ge_lists[slot];
     const uint64_t order = l->order;
@@ -354,59 +670,25 @@ static int ge_list_run(CpuState *s, int slot, uint32_t pc, int resume, uint32_t 
         g_ge_stall_addr = 0;
         g_ge_signal_handler = 0;
         if (ge_timing_on()) ge_timing_charge_run();
-        GeSignalDispatch dispatch[GE_SIGNAL_DISPATCH_MAX];
-        int suspended = 0;
-        const unsigned dispatches = ge_take_signal_dispatches(dispatch, GE_SIGNAL_DISPATCH_MAX, &suspended);
-        char fault[160];
-        if (ge_take_signal_fault(fault, sizeof(fault))) {
-            /* The list stopped at a SIGNAL JUMP, CALL or RET the GE driver refuses, at a
-             * SIGNAL behaviour that is not modelled, such as PAUSE (ge.c ge_signal_end), or at a
-             * RET with an empty call stack (ge_list_fail): the run stops by name, and the list
-             * stays at that command. Handler calls queued before it are not made. */
-            (void)hle_unmodelled_stop(hle_import_name(import_nid), "%s", fault);
-            *next_pc = next;
-            return 1;
-        }
-        if (dispatches) {
-            /* The list waits where the run stopped while its handlers run. The compiled SDK
-             * version picks the third argument. None set (0, as in every PSPSDK program) is the
-             * capture's case: a PSPSDK probe that sets none read 0x06060110 on the PSP-3000
-             * (PSP-GE-SIGNAL-001 gsg-setup, CAPTURED). A version set to 0x02000010 or lower takes
-             * uofw f7b06231 _sceGeListInterrupt's other path (MIT, reference only, UNMEASURED): a
-             * NULL third argument, and for HANDLER_SUSPEND a list state set from the END argument
-             * after the handler, on which the driver's FINISH handling then depends. That state
-             * is not modelled, so that one case stops by name before its handler runs. */
-            const uint32_t sdk = sr_sdkver_get(&g_sdk_version);
-            const int old_sdk = sdk != 0u && sdk <= 0x02000010u;
-            l->current_pc = next;
-            for (unsigned i = 0; i < dispatches; i++) {
-                if (old_sdk && dispatch[i].behaviour == 0x01u) {
-                    (void)hle_unmodelled_stop(hle_import_name(import_nid),
-                                              "GE SIGNAL HANDLER_SUSPEND under compiled SDK version "
-                                              "0x%08x (0x02000010 or lower): the list state the driver "
-                                              "sets after the handler is not modelled", sdk);
-                    *next_pc = next;
-                    return 1;
-                }
-                const uint32_t a2 = old_sdk ? 0u : dispatch[i].after_end;
-                if (!ge_signal_callback_run(s, l->cbid, dispatch[i].behaviour, dispatch[i].id, a2)) {
-                    *next_pc = next;
-                    return 1;
-                }
-                if (l->order != order || l->status != GE_LIST_STALLED) return 0;
-            }
-        }
-        if (suspended) {
-            pc = next;
+        GeRunOutcome run;
+        ge_run_outcome_take(&run, next, stopped);
+        const int after = ge_list_after_run(s, l, order, import_nid, &run);
+        if (after == GE_RUN_GIVEN_UP) return 0;
+        if (after == GE_RUN_GOES_ON && !stopped) {
+            l->preempted = 1;
+            ge_signal_take_switch(s);
+            if (l->order != order || l->status != GE_LIST_STALLED) return 0;
+            pc = l->current_pc;
             resume = 1;
             continue;
         }
-        if (!stopped) {
+        if (after == GE_RUN_AS_RETURNED) {
             *next_pc = next;
             return 1;
         }
         l->current_pc = next;
         l->preempted = 1;
+        s_ge_signal_switch_owed = 0;   /* made here */
         sched_preempt_point();
 #ifdef SR_HLE_THREAD_SELFTEST
         if (s_ge_test_preempt_hook) s_ge_test_preempt_hook(l->uid);
@@ -432,9 +714,10 @@ static void ge_list_start(CpuState *s, int slot) {
                     l->uid, l->start_pc, l->stall_addr, l->cbid);
         return;
     }
+    if (ge_async_open(s, slot, l->start_pc, 0)) return;
     uint32_t next_pc = 0;
     if (!ge_list_run(s, slot, l->start_pc, 0, &next_pc)) {
-        ge_enqueue_trace_result(s, "enqueue", l->uid, "taken_over", l->current_pc, 0);
+        ge_enqueue_trace_result(s, "enqueue", l->uid, ge_list_given_up(s), l->current_pc, 0);
         return;
     }
 
@@ -455,13 +738,16 @@ static void ge_list_start(CpuState *s, int slot) {
 
 /* Run the queue: while the head is a list that has not started, start it. A head that stalls or
  * is paused holds the lists behind it, as the GE runs one list at a time (uofw
- * _sceGeFinishInterrupt starts the next active list once one completes). */
+ * _sceGeFinishInterrupt starts the next active list once one completes). Nothing starts once a
+ * signal handler or a finish callback stopped the run. The table is settled at the end, so a
+ * switch a signal handler left owed is made there. */
 static void ge_queue_run(CpuState *s) {
-    for (;;) {
+    while (s->flow_kind != SR_FLOW_FATAL) {
         int head = ge_queue_head();
-        if (head < 0 || s_ge_lists[head].status != GE_LIST_QUEUED) return;
+        if (head < 0 || s_ge_lists[head].status != GE_LIST_QUEUED) break;
         ge_list_start(s, head);
     }
+    ge_signal_take_switch(s);
 }
 
 /* Run on every list that was stopped for a stronger thread. Nothing else moves such a list if the
@@ -469,7 +755,8 @@ static void ge_queue_run(CpuState *s) {
  * on a peek), and the GE does not wait for that thread on the PSP. So a call that asks about the
  * lists runs them first, on its own thread, and answers as if the stop had not happened. */
 static void ge_lists_finish_stopped(CpuState *s) {
-    for (int i = 0; i < GE_LIST_MAX; i++) {
+    ge_async_settle(s, GE_THREAD_WAIT_SYNC);
+    for (int i = 0; i < GE_LIST_MAX && s->flow_kind != SR_FLOW_FATAL; i++) {
         if (s_ge_lists[i].status != GE_LIST_STALLED || !s_ge_lists[i].preempted) continue;
         uint32_t next_pc = 0;
         if (!ge_list_run(s, i, s_ge_lists[i].current_pc, 1, &next_pc)) continue;
@@ -478,12 +765,89 @@ static void ge_lists_finish_stopped(CpuState *s) {
             ge_queue_run(s);
         } else {
             s_ge_lists[i].current_pc = next_pc;
+            ge_signal_take_switch(s);
         }
     }
 }
 
+/* What follows a run of the list in `slot` that returned `next_pc`. */
+static void ge_list_ran(CpuState *s, int slot, uint32_t next_pc) {
+    if (next_pc != 0u) {
+        s_ge_lists[slot].current_pc = next_pc;
+        return;
+    }
+    SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_GE, SR_FLIGHT_KIND_GE_LIST_FINISH,
+                           s_ge_lists[slot].uid, s_ge_lists[slot].start_pc,
+                           s_ge_lists[slot].stall_addr, next_pc);
+    ge_list_reached_end(s, slot);
+    ge_queue_run(s);
+}
+
+static uint32_t ge_stall_update(CpuState *s, uint32_t list_id, uint32_t new_stall);
+
+/* Take the GE thread's result and do everything the synchronous path does after a run. Nothing is
+ * in flight while it does, so a callback may call sceGe as it may there. The switch a signal
+ * handler owes comes last, once the list goes on and has the stall addresses left over: a stronger
+ * thread that ran before could give the list a later one first. In the GE interrupt there is no
+ * switch to make: the scheduler picks the next thread itself. */
+static void ge_async_collect(CpuState *s, int interrupt) {
+    /* A masked finish callback may have stopped the run before scheduler service. */
+    if (s->flow_kind == SR_FLOW_FATAL) {
+        ge_async_drop();
+        return;
+    }
+    GeThreadResult r;
+    const int slot = s_ge_async.slot;
+    const uint64_t order = s_ge_async.order;
+    const uint32_t import_nid = s_ge_async.import_nid;
+    GeListInfo *l = &s_ge_lists[slot];
+    const uint32_t uid = l->uid;
+    ge_thread_take(&r);
+    s_ge_async.active = 0;
+    if (ge_timing_on()) s_ge_busy_until_ns = r.busy_until_ns;
+    l->stall_addr = r.stall;     /* the addresses after it are applied below, in order */
+
+    const uint32_t gp_saved = s->r[28], thread = sched_current_uid();   /* 0: the scheduler */
+    const int interrupt_saved = s_ge_async.interrupt;
+    const int outermost = thread != 0u && s_ge_async.collector != thread;
+    s_ge_async.interrupt = interrupt;
+    if (outermost) s_ge_async.collector = thread;
+    s->r[28] = s_ge_async.gp;
+    const int after = ge_list_after_run(s, l, order, import_nid, &r.run);
+    if (after == GE_RUN_GOES_ON) {
+        uint32_t next_pc = 0;
+        if (ge_async_open(s, slot, r.run.next, 1)) s_ge_async.import_nid = import_nid;
+        else if (ge_list_run(s, slot, r.run.next, 1, &next_pc)) ge_list_ran(s, slot, next_pc);
+    } else if (after == GE_RUN_AS_RETURNED) {
+        ge_list_ran(s, slot, r.run.next);
+    }
+    for (unsigned i = 0; i < r.left && l->order == order && s->flow_kind != SR_FLOW_FATAL; i++) {
+#ifdef SR_HLE_THREAD_SELFTEST
+        if (s_ge_test_left_hook) s_ge_test_left_hook();
+#endif
+        (void)ge_stall_update(s, uid, r.left_stall[i]);
+    }
+    /* A finish callback can enqueue another list and then fault, even in scheduler service. */
+    if (s->flow_kind == SR_FLOW_FATAL && s_ge_async.active) ge_async_drop();
+    s->r[28] = gp_saved;
+    s_ge_async.interrupt = interrupt_saved;
+    if (outermost) s_ge_async.collector = 0u;
+    ge_signal_take_switch(s);
+}
+
+/* A fatal stop, LoadExec or a test reset discards the result without running guest code. */
+static void ge_async_drop(void) {
+    if (s_ge_async.active) {
+        GeThreadResult r;
+        ge_thread_take(&r);
+    }
+    s_ge_async.active = s_ge_async.interrupt = 0;
+    s_ge_async.collector = 0u;
+}
+
 static uint32_t h_GeListEnQueue(CpuState *s) {
     if (ge_signal_handler_running()) return ge_signal_reentry_stop("sceGeListEnQueue");
+    if (!ge_async_settle(s, GE_THREAD_WAIT_QUEUE)) return 0;
     uint32_t list = A0;
     uint32_t stall = A1;
     uint32_t cbid = A2;
@@ -559,6 +923,7 @@ static uint32_t h_GeListEnQueue(CpuState *s) {
     }
     ge_list_start(s, slot);
     ge_queue_run(s);
+    ge_async_call_done(s);
     return list_id;
 }
 
@@ -569,6 +934,7 @@ static uint32_t h_GeListEnQueue(CpuState *s) {
 static uint32_t h_GeListEnQueueHead(CpuState *s) {
     if (ge_signal_handler_running()) return ge_signal_reentry_stop("sceGeListEnQueueHead");
     ge_lists_finish_stopped(s);
+    if (s->flow_kind == SR_FLOW_FATAL) return 0;
     for (int i = 0; i < GE_LIST_MAX; i++) {
         if (s_ge_lists[i].status == GE_LIST_STALLED || s_ge_lists[i].status == GE_LIST_PAUSED) {
             return hle_unmodelled_stop("sceGeListEnQueueHead",
@@ -580,8 +946,30 @@ static uint32_t h_GeListEnQueueHead(CpuState *s) {
 
 static uint32_t h_GeListUpdateStallAddr(CpuState *s) {
     if (ge_signal_handler_running()) return ge_signal_reentry_stop("sceGeListUpdateStallAddr");
-    uint32_t list_id = A0;
-    uint32_t new_stall = A1;
+    const uint32_t result = ge_stall_update(s, A0, A1);
+    ge_async_call_done(s);
+    return result;
+}
+
+static uint32_t ge_stall_update(CpuState *s, uint32_t list_id, uint32_t new_stall) {
+    if (s_ge_async.active && s_ge_lists[s_ge_async.slot].uid == list_id) {
+        const GeListInfo *l = &s_ge_lists[s_ge_async.slot];
+        const uint64_t order = s_ge_async.order;
+        const GeThreadFence fence = ge_async_fence(new_stall);
+        while (s_ge_async.active && s_ge_async.order == order) {
+            const int joined = ge_thread_fence(&fence);
+            if (joined > 0) {
+                s_ge_lists[s_ge_async.slot].stall_addr = new_stall;
+                return 0;
+            }
+            if (joined == 0) break;
+            /* The thread's queue is full: a stronger thread runs meanwhile, as in ge_async_settle. */
+            if (!ge_thread_wait_room_step(GE_THREAD_WAIT_QUEUE)) ge_async_wait_preempt();
+        }
+        /* The list ended, or a signal handler comes first: the table decides below, unless a new
+         * list has the slot and with it the id. */
+        if (!ge_async_settle(s, GE_THREAD_WAIT_QUEUE) || l->order != order) return 0;
+    }
 
     /* A list the GE already ran to its END is found too: the stall address that follows its
      * consumption is a defined no-op, not an unknown list. */
@@ -637,10 +1025,11 @@ static uint32_t h_GeListUpdateStallAddr(CpuState *s) {
                 list_id, s_ge_lists[slot].stall_addr, s_ge_lists[slot].current_pc, new_stall);
 
     s_ge_lists[slot].stall_addr = new_stall;
+    if (ge_async_open(s, slot, s_ge_lists[slot].current_pc, 1)) return 0;
 
     uint32_t next_pc = 0;
     if (!ge_list_run(s, slot, s_ge_lists[slot].current_pc, 1, &next_pc)) { // 1 = resume
-        ge_enqueue_trace_result(s, "update_stall", list_id, "taken_over", s_ge_lists[slot].current_pc, 0);
+        ge_enqueue_trace_result(s, "update_stall", list_id, ge_list_given_up(s), s_ge_lists[slot].current_pc, 0);
         return 0;
     }
 
@@ -662,6 +1051,7 @@ static uint32_t h_GeListUpdateStallAddr(CpuState *s) {
         ge_queue_run(s);
     } else {
         s_ge_lists[slot].current_pc = next_pc;
+        ge_signal_take_switch(s);
     }
 
     return 0;
@@ -683,7 +1073,8 @@ unsigned sr_hle_test_ge_late_stall_ignored(void) { return s_ge_late_stall_ignore
  *      sceGeDrawSync(0) in between, and others as 0 (ge-list-sync-after-reenqueue,
  *      ge-list-sync-stale-1..3); the driver's list lifecycle has no transition that frees
  *      a slot there, so this keeps 0 until a sceGeDrawSync(0).
- *   0, the wait: returns 0 once the slot's completion bit is set, as the driver waits on the
+ *   0, the wait: ge_sync_wait_error checks the caller before the completion bit;
+ *      otherwise returns 0 once the slot's completion bit is set, as the driver waits on the
  *      list's event flag bit (see GE_LIST_FREE above). A caller with no guest thread to park
  *      stops the run by name instead. */
 static uint32_t h_GeListSync(CpuState *s) {
@@ -704,14 +1095,16 @@ static uint32_t h_GeListSync(CpuState *s) {
         fprintf(stderr, "GE_SYNC: qid=0x%08x syncType=%u status=%d (cur_pc=0x%08x)\n",
                 qid, syncType, l->status, l->current_pc);
     if (syncType == 0u) {
+        uint32_t error = ge_sync_wait_error();
+        if (error) return error;
         for (;;) {
             ge_lists_finish_stopped(s);
+            if (s->flow_kind == SR_FLOW_FATAL) return 0;   /* a handler stopped the run: no wait */
             if (l->status == GE_LIST_DRAWING) {
                 /* Opt-in timing model: delay until the modelled completion has been delivered.
-                 * A caller that cannot be delayed (interrupt context), or whose completion
-                 * interrupt cannot be delivered (interrupts suspended), would otherwise be told
-                 * the list is done before its finish callback ran; that has no measured result,
-                 * so the run stops by name. */
+                 * A caller that cannot be delayed (interrupt context) would otherwise be told the
+                 * list is done before its finish callback ran; this runtime has no result for
+                 * that, so the run stops by name. */
                 ge_timing_wait(slot);
                 if (l->status == GE_LIST_DRAWING)
                     return hle_unmodelled_stop(
@@ -731,6 +1124,7 @@ static uint32_t h_GeListSync(CpuState *s) {
     }
     if (syncType != 1u) return GE_ERROR_INVALID_MODE;
     ge_lists_finish_stopped(s);
+    if (s->flow_kind == SR_FLOW_FATAL) return 0;
     switch (l->status) {
     case GE_LIST_QUEUED: return 1u; /* uofw SCE_GE_LIST_QUEUED */
     case GE_LIST_STALLED: return GE_LIST_SYNC_STALLED;
@@ -749,6 +1143,7 @@ static uint32_t h_GeListSync(CpuState *s) {
  * Unsetting a registered id returning 0 is captured on the PSP-3000 (PSP-NULLCODE-001). */
 static uint32_t h_GeUnsetCallback(CpuState *s) {
     if (ge_signal_handler_running()) return ge_signal_reentry_stop("sceGeUnsetCallback");
+    if (!ge_async_settle(s, GE_THREAD_WAIT_QUEUE)) return 0;
     uint32_t cbid = A0;
     if (cbid >= (uint32_t)(sizeof(s_ge_cb) / sizeof(s_ge_cb[0]))) {
         if (ge_log_on()) {
@@ -807,9 +1202,14 @@ static uint32_t h_GeDrawSync(CpuState *s) {
      * not return in another (ge-draw-sync-after-reset-wait); with no list active this returns. */
     uint32_t mode = A0;
     if (mode > 1u) return GE_ERROR_INVALID_MODE;
+    if (mode == 0u) {
+        uint32_t error = ge_sync_wait_error();
+        if (error) return error;
+    }
     int recorded = 0;
     for (;;) {
         ge_lists_finish_stopped(s);
+        if (s->flow_kind == SR_FLOW_FATAL) return 0;       /* a handler stopped the run: no wait */
         /* Opt-in timing model: wait for every drawing list first. A list a producer released
          * while this call waited can be drawing on the next pass. */
         if (s_ge_timing_drawing) {
@@ -864,6 +1264,7 @@ static void ge_break_save_driver_addr(GeListInfo *l) {
 
 static uint32_t h_GeBreak(CpuState *s) {
     if (ge_signal_handler_running()) return ge_signal_reentry_stop("sceGeBreak");
+    if (!ge_async_settle(s, GE_THREAD_WAIT_QUEUE)) return 0;
     uint32_t mode = A0;
     uint32_t pparam = A1;
 
@@ -929,6 +1330,7 @@ static uint32_t h_GeBreak(CpuState *s) {
 
 static uint32_t h_GeContinue(CpuState *s) {
     if (ge_signal_handler_running()) return ge_signal_reentry_stop("sceGeContinue");
+    if (!ge_async_settle(s, GE_THREAD_WAIT_QUEUE)) return 0;
     int paused_slot = -1;
     for (int i = 0; i < GE_LIST_MAX; i++) {
         if (s_ge_lists[i].status == GE_LIST_PAUSED) {
@@ -949,6 +1351,10 @@ static uint32_t h_GeContinue(CpuState *s) {
 
     if (s_ge_lists[paused_slot].stall_addr == 0 ||
         s_ge_lists[paused_slot].current_pc != s_ge_lists[paused_slot].stall_addr) {
+        if (ge_async_open(s, paused_slot, s_ge_lists[paused_slot].current_pc, 1)) {
+            ge_async_call_done(s);
+            return 0;
+        }
         uint32_t next_pc = 0;
         if (!ge_list_run(s, paused_slot, s_ge_lists[paused_slot].current_pc, 1, &next_pc)) /* 1 = resume */
             return 0;
@@ -962,6 +1368,7 @@ static uint32_t h_GeContinue(CpuState *s) {
         } else {
             s_ge_lists[paused_slot].current_pc = next_pc;
             s_ge_lists[paused_slot].status = GE_LIST_STALLED;
+            ge_signal_take_switch(s);
         }
     }
 
@@ -976,6 +1383,7 @@ static uint32_t h_GeContinue(CpuState *s) {
  * (uofw sceGeListDeQueue, UNMEASURED). */
 static uint32_t h_GeListDeQueue(CpuState *s) {
     if (ge_signal_handler_running()) return ge_signal_reentry_stop("sceGeListDeQueue");
+    if (!ge_async_settle(s, GE_THREAD_WAIT_QUEUE)) return 0;
     uint32_t qid = A0;
     int slot = ge_list_slot(qid);
     if (slot < 0 || s_ge_lists[slot].status == GE_LIST_FREE) return GE_ERROR_INVALID_LIST_ID;
@@ -1038,6 +1446,7 @@ void hle_register_ge_handlers(void) {
     sr_hle_register(0xb77905ea, "sceGeEdramSetAddrTranslation", h_GeEdramSetAddrTranslation);
     sr_hle_register(0xe0d68148, "sceGeListUpdateStallAddr", h_GeListUpdateStallAddr);
     sr_hle_register(0xdc93cfef, "sceGeGetCmd", h_GeGetCmd);
+    sr_hle_register(0x57c8945b, "sceGeGetMtx", h_GeGetMtx);
 }
 
 /* Registration runs of the shared helpers in hle.c (#307). Each holds one run of this file's

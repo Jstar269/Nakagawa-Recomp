@@ -255,10 +255,12 @@ ifeq ($(NK_TARGET_OS),android)
 # headers and libraries are the NDK sysroot's, which CC already searches.
 ANDROID_SDL3_INCLUDE ?=
 ANDROID_SDL3_LIBDIR ?=
+# nk_file_there(path): the path when the file is there. $(wildcard) alone splits it at a space.
+nk_file_there = $(wildcard $(subst $() $(),\ ,$(subst \,/,$(1))))
 SDL3_DIR := $(ANDROID_SDL3_INCLUDE)
 SDL3_PROVIDER := android
-SDL3_VERSION := $(if $(wildcard $(ANDROID_SDL3_INCLUDE)/SDL3/SDL_version.h),$(strip $(shell "$(PYTHON)" -c "import re, sys; t = open(sys.argv[1], encoding='utf-8').read(); v = [re.search(r'define SDL_%s_VERSION\s+(\d+)' % k, t) for k in ('MAJOR', 'MINOR', 'MICRO')]; print('.'.join(m.group(1) for m in v) if all(v) else '')" "$(ANDROID_SDL3_INCLUDE)/SDL3/SDL_version.h")),)
-SDL3_ERROR := $(if $(SDL3_VERSION),$(if $(wildcard $(ANDROID_SDL3_LIBDIR)/libSDL3.so),,NK_TARGET=android needs ANDROID_SDL3_LIBDIR naming the folder that holds the APK's libSDL3.so (got '$(ANDROID_SDL3_LIBDIR)')),NK_TARGET=android needs ANDROID_SDL3_INCLUDE naming the folder that holds SDL3/SDL_version.h (got '$(ANDROID_SDL3_INCLUDE)'))
+SDL3_VERSION := $(if $(call nk_file_there,$(ANDROID_SDL3_INCLUDE)/SDL3/SDL_version.h),$(strip $(shell "$(PYTHON)" -c "import re, sys; t = open(sys.argv[1], encoding='utf-8').read(); v = [re.search(r'define SDL_%s_VERSION\s+(\d+)' % k, t) for k in ('MAJOR', 'MINOR', 'MICRO')]; print('.'.join(m.group(1) for m in v) if all(v) else '')" "$(ANDROID_SDL3_INCLUDE)/SDL3/SDL_version.h")),)
+SDL3_ERROR := $(if $(SDL3_VERSION),$(if $(call nk_file_there,$(ANDROID_SDL3_LIBDIR)/libSDL3.so),,NK_TARGET=android needs ANDROID_SDL3_LIBDIR naming the folder that holds the APK's libSDL3.so (got '$(ANDROID_SDL3_LIBDIR)')),NK_TARGET=android needs ANDROID_SDL3_INCLUDE naming the folder that holds SDL3/SDL_version.h (got '$(ANDROID_SDL3_INCLUDE)'))
 SDL3_DLL :=
 SDL3_INC_FLAGS := $(if $(ANDROID_SDL3_INCLUDE),-I"$(ANDROID_SDL3_INCLUDE)",)
 SDL3_LDFLAGS := $(if $(ANDROID_SDL3_LIBDIR),-L"$(ANDROID_SDL3_LIBDIR)",)
@@ -312,6 +314,15 @@ RUNTIME_OPT ?= -O0
 PERF_AOT_INSTRUCTIONS ?= 0
 CFLAGS     ?= $(RUNTIME_OPT) -fno-strict-aliasing -Isrc/rt -Isrc/core $(SDL3_INC_FLAGS) $(VULKAN_INC_FLAGS) -DSR_SDL3VK -D_CRT_SECURE_NO_WARNINGS -Wall -Wextra
 override CFLAGS += -DSR_FLIGHT_RECORDER_LINKED -DPERF_AOT_INSTRUCTIONS=$(PERF_AOT_INSTRUCTIONS)
+# One rounding per operation on every host (#5863): where the target has a joined
+# multiply-add (arm64), GCC forms it across statements and Clang within one expression, and its
+# single rounding differs from x86-64's two. Every flag set that compiles the runtime or
+# generated code (CFLAGS, GE_CFLAGS, RECOMP_FLAGS, PORTABLE_CORE_CFLAGS, LITE_CFLAGS) carries this
+# flag, the ones a caller can set through an override, so none can lose it; CMakeLists.txt sets
+# the same one, and tools/test_build_system_parity.py checks each way. An intended joined
+# operation is written fma().
+override FP_CONTRACT_FLAG := -ffp-contract=off
+override CFLAGS += $(FP_CONTRACT_FLAG)
 
 # ---------------------------------------------------------------------------
 # Application identity (#3395; docs/FORKING.md, "Give your build its own name").
@@ -456,9 +467,11 @@ LIBS       ?= -lSDL3 $(VULKAN_LIB_NAME) $(WIN_ONLY_LIBS) $(POSIX_RUNTIME_LIBS)
 # binds the library's own references, so the library exports only what is declared visible
 # (nk_android_title_main, JNI_OnLoad, the Java_* entry points) and a call between generated
 # bodies or a read of a runtime global goes through no PLT or GOT entry (#3968); CMake's
-# nk_add_title_runtime does the same.
+# nk_add_title_runtime does the same. -mno-outline-atomics: Android's Clang builds for the first
+# 64-bit Arm CPUs and turns each atomic operation into a call that picks the instructions at run
+# time; inline, the operation needs no newer CPU and no call (#4665).
 ifeq ($(NK_TARGET_OS),android)
-override CFLAGS += -fPIC -fvisibility=hidden
+override CFLAGS += -fPIC -fvisibility=hidden -mno-outline-atomics
 TITLE_OUTPUT = $(BUILD_DIR)/lib$(GAME_NAME).so
 TITLE_LINK_FLAGS := -shared -Wl,-Bsymbolic -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=_Exit -Wl,--wrap=atexit
 TITLE_ANDROID_OBJ = $(BUILD_DIR)/nk_android_title.o
@@ -911,7 +924,7 @@ PGD_CRYPTO_SRCS := src/core/nk_psp_crypto.c src/core/nk_psp_keystore.c \
                    src/core/nk_psp_builtin_keys.c src/core/nk_psp_aes.c \
                    src/core/nk_psp_sha1.c src/core/nk_psp_ec.c \
                    src/core/nk_psp_kirk.c src/core/nk_psp_amctrl.c
-ISO_BACKEND_SRC := src/rt/iso_public.c src/rt/iso_dir_walk.c
+ISO_BACKEND_SRC := src/rt/iso_public.c src/rt/iso_dir_walk.c src/rt/iso_mods.c
 AUDIO_BACKEND_SRC := src/rt/audio_sdl3.c
 ASSET_COPY_ARGS := -ExcludeOptionalFonts
 # `override` on purpose: a plain += is discarded when a caller passes CFLAGS on the command

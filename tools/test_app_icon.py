@@ -401,16 +401,22 @@ class VersionInfoScriptTests(unittest.TestCase):
         self.assertIn("FILEFLAGS 0x2L", text, "a -dev build is marked pre-release")
         self.assertIn("FILEFLAGS 0x0L", make_app_icon.render_version_rc("x", "x.exe", "1.0.0"))
 
-    def test_only_a_title_gets_the_utf8_manifest(self) -> None:
-        self.assertNotIn("activeCodePage",
-                         make_app_icon.render_version_rc("Nakagawa Recomp", "nakagawa_player.exe", "1.0.0"))
-        text = make_app_icon.render_version_rc("x", "x.exe", "1.0.0", utf8_paths=True)
-        self.assertIn("\n1 24\nBEGIN\n", text)
-        manifest = "\n".join(make_app_icon.TITLE_MANIFEST_XML)
-        self.assertNotIn('"', manifest, "a quote would end the resource's string")
-        root = ElementTree.fromstring(manifest.encode("utf-8"))
-        settings = "{http://schemas.microsoft.com/SMI/2019/WindowsSettings}activeCodePage"
-        self.assertEqual([node.text for node in root.iter(settings)], ["UTF-8"])
+    def test_both_manifests_allow_long_paths_only_titles_select_utf8(self) -> None:
+        app = "{urn:schemas-microsoft-com:asm.v3}"
+        long_paths = "{http://schemas.microsoft.com/SMI/2016/WindowsSettings}longPathAware"
+        code_page = "{http://schemas.microsoft.com/SMI/2019/WindowsSettings}activeCodePage"
+        for title in (False, True):
+            with self.subTest(title=title):
+                text = make_app_icon.render_version_rc("x", "x.exe", "1.0.0", utf8_paths=title)
+                self.assertEqual(text.count("\n1 24\nBEGIN\n"), 1)
+                body = text.split("\n1 24\nBEGIN\n")[1].split("\nEND\n")[0]
+                manifest = "".join(json.loads(line) for line in body.splitlines())
+                root = ElementTree.fromstring(manifest)
+                settings = root.findall(f"{app}application/{app}windowsSettings/*")
+                expected = [(long_paths, "true")]
+                if title:
+                    expected.append((code_page, "UTF-8"))
+                self.assertCountEqual([(node.tag, node.text) for node in settings], expected)
 
     def test_script_is_reproducible_and_holds_no_host_detail(self) -> None:
         first = make_app_icon.render_version_rc("Nakagawa Recomp", "nakagawa_player.exe", "0.0.2-dev")
@@ -449,6 +455,7 @@ class VersionInfoCommandLineTests(unittest.TestCase):
         self.assertIn(f'VALUE "FileDescription", "{display_name} (Nakagawa Recomp)"', text)
         self.assertIn('VALUE "OriginalFilename", "hst-ucus98701-v1.exe"', text)
         self.assertIn('VALUE "ProductName", "Nakagawa Recomp"', text)
+        self.assertIn("activeCodePage", text)
 
     def test_title_without_a_manifest_uses_the_given_name(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -481,6 +488,7 @@ class VersionInfoCommandLineTests(unittest.TestCase):
             out = Path(tmp) / "t.rc"
             args = ("--player", "--original-filename", "nakagawa_player.exe")
             self.assertEqual(self.run_tool(out, *args).returncode, 0)
+            self.assertNotIn("activeCodePage", out.read_text("utf-8"))
             # Move the first write well away from the filesystem's current timestamp tick.
             # A redundant second write must then change the observed mtime on coarse filesystems too.
             sentinel_mtime_ns = 946_684_800_000_000_000  # 2000-01-01 UTC
@@ -521,7 +529,7 @@ class VersionInfoWindowsExecutableTests(unittest.TestCase):
         cls.windres, cls.gcc, cls.powershell = windres, gcc, powershell
 
     def build_exe(self, tmp: Path, name: str, *tool_args: str,
-                  source: str = "int main(void) { return 0; }\n") -> Path:
+                  source: str = "int main(void) { return 0; }\n", extra_args: tuple[str, ...] = ()) -> Path:
         rc, obj, src, exe = (tmp / "nakagawa_icon.rc", tmp / "nakagawa_icon.o",
                              tmp / "main.c", tmp / name)
         subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "make_app_icon.py"),
@@ -530,7 +538,7 @@ class VersionInfoWindowsExecutableTests(unittest.TestCase):
                         f"--include-dir={ROOT / 'assets' / 'brand'}", "-i", str(rc), "-o", str(obj)],
                        check=True)
         src.write_text(source, encoding="ascii")
-        subprocess.run([self.gcc, str(src), str(obj), "-o", str(exe)], check=True)
+        subprocess.run([self.gcc, str(src), str(obj), *extra_args, "-o", str(exe)], check=True)
         return exe
 
     def version_info(self, exe: Path) -> dict[str, str]:
@@ -591,6 +599,59 @@ class VersionInfoWindowsExecutableTests(unittest.TestCase):
                     done = subprocess.run([str(title), str(file)], check=False,
                                           env={**os.environ, "NK_TEST_FILE": str(file)})
                     self.assertEqual(done.returncode, 0)
+
+    def test_long_paths_follow_windows_policy(self) -> None:
+        """Link the player's file operations with each manifest. test_player_state links no resource."""
+        from nk_doctor_checks import query_windows_long_paths_enabled
+
+        source = r"""
+#include "nk_platform.h"
+#include "nk_types.h"
+
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "failed: %s\n", #expr); return 1; } } while (0)
+
+static bool find_save(const char *name, void *ctx) {
+    if (strcmp(name, "slot.sav") == 0) *(bool *)ctx = true;
+    return true;
+}
+
+int main(int argc, char **argv) {
+    char dir[NK_MAX_PATH], temp[NK_MAX_PATH], save[NK_MAX_PATH];
+    bool found = false;
+    CHECK(argc == 2);
+    bool allowed = strcmp(argv[1], "allow") == 0;
+    CHECK(nk_platform_env_utf8("NK_TEST_DIR", dir, sizeof(dir)) == 1);
+    CHECK(strlen(dir) + sizeof("\\slot.sav") <= sizeof(save));
+    snprintf(temp, sizeof(temp), "%s\\slot.tmp", dir);
+    snprintf(save, sizeof(save), "%s\\slot.sav", dir);
+    CHECK(nk_platform_path_exceeds_limit(dir, true) == !allowed);
+    CHECK(nk_platform_path_exceeds_limit(save, false) == !allowed);
+    CHECK(nk_platform_mkdir_p(dir) == allowed);
+    if (!allowed) return 0;
+    FILE *file = nk_fopen_utf8(temp, "wb");
+    CHECK(file && fputc('x', file) == 'x' && fclose(file) == 0);
+    CHECK(nk_rename_utf8(temp, save) == 0 && nk_platform_path_missing(temp));
+    CHECK(nk_platform_list_files(dir, find_save, &found) && found);
+    file = nk_fopen_utf8(save, "rb");
+    CHECK(file && fgetc(file) == 'x' && fgetc(file) == EOF && fclose(file) == 0);
+    CHECK(nk_remove_utf8(save) == 0 && nk_platform_path_missing(save));
+    CHECK(nk_platform_remove_empty_dir(dir));
+    return 0;
+}
+"""
+        core = ROOT / "src" / "core"
+        extra = ("-std=c99", f"-I{core}", str(core / "nk_platform_win32.c"),
+                 str(core / "nk_shared_helpers.c"), "-lshell32", "-lole32", "-luuid", "-ladvapi32")
+        policy = query_windows_long_paths_enabled()
+        for args in (("--player",), ("--title-name", "x")):
+            with self.subTest(args=args, policy=policy), tempfile.TemporaryDirectory() as tmp:
+                exe = self.build_exe(Path(tmp), "paths.exe", *args, source=source, extra_args=extra)
+                parent = Path(tmp) / ("d" * max(1, 149 - len(tmp)))
+                deep = parent / ("s" * (299 - len(str(parent))))
+                self.assertEqual(len(str(deep)), 300)
+                for folder, allowed in ((Path(tmp) / "short", True), (deep, policy)):
+                    subprocess.run([str(exe), "allow" if allowed else "refuse"], check=True,
+                                   env={**os.environ, "NK_TEST_DIR": str(folder)})
 
     def test_the_icon_survives_next_to_the_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

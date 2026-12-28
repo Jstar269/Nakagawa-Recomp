@@ -11,13 +11,18 @@ GCC itself, Python and the player read such names.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import sys
 import tempfile
+import time
+from typing import BinaryIO
 
 
 class PlainNameError(RuntimeError):
@@ -25,7 +30,8 @@ class PlainNameError(RuntimeError):
 
 
 #: What Make, the shell it starts and the compiler's options take for something else than a name. A
-#: space is not here: each route quotes it or names the folder by its 8.3 form itself.
+#: space is not here: each route quotes it or names the folder by its 8.3 form itself. The compiler is
+#: the exception, because recipes run it unquoted (use_for_tools).
 _SPECIAL = frozenset("$%#&|<>^',;`()=[]{}*?")
 
 
@@ -68,22 +74,29 @@ class PlainNames:
     with mode 0o700, which on Windows gives access to its owner, the system and administrators
     only. The junctions go when the process ends. A process that was stopped leaves its folder.
     Each folder is noted in the user's temporary folder, and the next build removes the noted ones.
+
+    ``kept_for`` is a build folder that is kept, with these names in its files. Then the junctions
+    have the same names in every build: that folder's digest takes the place of the random part. It
+    is made anew each time, so one that somebody else made under that name is never used.
     """
 
     PREFIX = "nakagawa-build-"
 
-    def __init__(self) -> None:
+    def __init__(self, kept_for: Path | None = None) -> None:
+        self._kept_for = kept_for
         self._names: dict[str, Path] = {}
         self._folder: Path | None = None
         self._links = 0
 
-    def name(self, path: Path) -> Path:
+    def name(self, path: Path, *, spaces: bool = False) -> Path:
         """``path`` under a plain name, itself when it has one. PlainNameError when there is none.
 
         The folder that gets the name is the last one whose own is not plain. What is below it keeps
-        its place, so a tool still finds ``../include`` beside its ``bin``.
+        its place, so a tool still finds ``../include`` beside its ``bin``. With ``spaces``, a space
+        needs another name as well.
         """
-        if not needs_plain_name(path.as_posix()):
+        spaced = spaces and sys.platform == "win32" and " " in path.as_posix()
+        if not spaced and not needs_plain_name(path.as_posix()):
             return path
         parts = Path(os.path.abspath(path)).parts
         last = max(index for index, part in enumerate(parts) if needs_plain_name(part) or " " in part)
@@ -109,7 +122,7 @@ class PlainNames:
                     raise OSError("that folder's own name is not plain")
                 for folder in left_over():
                     _remove(folder)
-                self._folder = Path(tempfile.mkdtemp(prefix=f"{self.PREFIX}{os.getpid()}-", dir=parent))
+                self._folder = self._make_folder(parent)
                 atexit.register(self.close)
                 note = _notes() / self._folder.name
                 note.parent.mkdir(exist_ok=True)
@@ -127,6 +140,16 @@ class PlainNames:
                 f"could not be made in {parent} ({exc.strerror or exc}). Use folders with plain "
                 "letters for Nakagawa and its data (--user-data-root).") from exc
         return link
+
+    def _make_folder(self, parent: Path) -> Path:
+        if self._kept_for is not None:
+            key = os.fsencode(os.path.normcase(os.path.abspath(self._kept_for)))
+            folder = parent / f"{self.PREFIX}for-{hashlib.sha256(key).hexdigest()[:16]}"
+            _remove(folder)  # left by a build of this folder that was stopped
+            with contextlib.suppress(FileExistsError):
+                folder.mkdir(mode=0o700)
+                return folder
+        return Path(tempfile.mkdtemp(prefix=f"{self.PREFIX}{os.getpid()}-", dir=parent))
 
     def close(self) -> None:
         if self._folder is not None:
@@ -257,6 +280,112 @@ def _process_runs(pid: int) -> bool:
     return bool(running)
 
 
+class WorkFolders:
+    """Folders a build works in when the build tools can't read the path of its output (#5707).
+
+    Each is new, private and has a name of its own, so two builds never share one. A build that is
+    stopped can't remove its folder. So each folder is noted in the player's data folder, in a file
+    that stays locked while the build runs, and ``remove_stopped`` takes the noted folders whose
+    file is free.
+    """
+
+    PREFIX = "nakagawa-work-"
+    NOTES = ("cache", "work-folders")
+
+    def __init__(self) -> None:
+        self._notes: dict[Path, BinaryIO | None] = {}
+
+    def new(self, place: Path, data_root: Path | None) -> Path:
+        """A new folder in ``place``. OSError when it can't be made there."""
+        folder = place / f"{self.PREFIX}{secrets.token_hex(4)}"
+        note = None if data_root is None else self._note(data_root.joinpath(*self.NOTES), folder)
+        self._notes[folder] = note
+        try:
+            folder.mkdir(mode=0o700)
+        except OSError:
+            self.remove(folder)
+            raise
+        return folder
+
+    @staticmethod
+    def _note(notes: Path, folder: Path) -> BinaryIO | None:
+        try:
+            notes.mkdir(parents=True, exist_ok=True, mode=0o700)
+            note = open(notes / folder.name, "x+b")
+        except OSError:
+            return None
+        try:
+            # Locked before it names the folder: remove_stopped leaves an empty one alone.
+            _lock(note)
+            note.write(os.fsencode(folder))
+            note.flush()
+        except OSError:  # A drive without locks, or a full one: no note is better than one that looks free.
+            note.close()
+            (notes / folder.name).unlink(missing_ok=True)
+            return None
+        return note
+
+    def remove(self, folder: Path) -> None:
+        """Remove a folder ``new`` made; any other path is left alone."""
+        if folder not in self._notes:
+            return
+        note = self._notes.pop(folder)
+        gone = _remove_tree(folder)
+        if note is not None:
+            note.close()
+            if gone:
+                Path(note.name).unlink(missing_ok=True)
+
+    @classmethod
+    def remove_stopped(cls, data_root: Path) -> None:
+        """Remove the noted folders of builds that no longer run."""
+        try:
+            notes = sorted(data_root.joinpath(*cls.NOTES).iterdir())
+        except OSError:
+            return
+        for path in notes:
+            if not re.fullmatch(rf"{cls.PREFIX}[0-9a-f]{{8}}", path.name):
+                continue
+            try:
+                with open(path, "r+b") as note:
+                    _lock(note)
+                    note.seek(0)
+                    folder = Path(os.fsdecode(note.read(32768)))
+                # Only a name this class gives; a drive that is not connected now keeps its note.
+                if folder.is_absolute() and folder.name == path.name and folder.parent.is_dir() and \
+                        _remove_tree(folder):
+                    path.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                continue
+
+
+WORK_FOLDERS = WorkFolders()
+
+
+def _lock(handle: BinaryIO) -> None:
+    """Lock the file until it is closed or its process ends; OSError when another process has it."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _remove_tree(folder: Path) -> bool:
+    """Remove ``folder``, never what a link leads to. Whether it is gone."""
+    # A compiler that was stopped a moment ago can still add a file.
+    for delay in (0.0, 0.1, 0.3, 0.6):
+        time.sleep(delay)
+        shutil.rmtree(folder, ignore_errors=True)
+        if not os.path.lexists(folder):
+            return True
+    return False
+
+
 def real_names(text: str) -> str:
     """``text`` with the folders the junctions stand for, for a key that lasts longer than they do."""
     if PlainNames.PREFIX not in text:
@@ -296,7 +425,8 @@ def name_in_use(path: Path) -> Path:
     return path
 
 
-_FOLDER_VARIABLES = ("MSYS_PATH", "VULKAN_SDK", "SDL3_DIR", "SDL3_PATH")
+_FOLDER_VARIABLES = ("MSYS_PATH", "VULKAN_SDK", "SDL3_DIR", "SDL3_PATH",
+                     "ANDROID_SDL3_INCLUDE", "ANDROID_SDL3_LIBDIR", "ANDROID_SDL3_TTF_INCLUDE")
 
 
 def use_for_tools() -> None:
@@ -321,7 +451,7 @@ def use_for_tools() -> None:
             os.environ[variable] = str(NAMES.name(Path(value)))
     compiler = os.environ.get("CC", "")
     if os.path.isfile(compiler):
-        os.environ["CC"] = program(compiler)
+        os.environ["CC"] = program(compiler, spaces=True)
     # GCC resolves its own folder and hands the linker that name, unless it is told where its parts are.
     found = shutil.which(os.environ.get("CC") or "gcc")
     if found is not None and "GCC_EXEC_PREFIX" not in os.environ and needs_plain_name(os.path.realpath(found)):
@@ -330,8 +460,8 @@ def use_for_tools() -> None:
             os.environ["GCC_EXEC_PREFIX"] = parts.as_posix() + "/"
 
 
-def program(command: str) -> str:
+def program(command: str, *, spaces: bool = False) -> str:
     """A program's path, by a name Make can read. A bare name is found on PATH."""
-    if not needs_plain_name(command):
-        return command
-    return (NAMES.name(Path(command).parent) / Path(command).name).as_posix()
+    folder = Path(command).parent
+    named = NAMES.name(folder, spaces=spaces)
+    return command if named is folder else (named / Path(command).name).as_posix()

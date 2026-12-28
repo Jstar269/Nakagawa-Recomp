@@ -50,7 +50,11 @@ typedef enum {
     NK_COVER_ART_CANCELLED,
     NK_COVER_ART_UNSUPPORTED,
     NK_COVER_ART_IO_ERROR,
-    NK_COVER_ART_REDIRECT_REFUSED   /* the response came from a host outside the allowlist */
+    NK_COVER_ART_REDIRECT_REFUSED,  /* the response came from a host outside the allowlist */
+    NK_COVER_ART_UNREACHABLE,       /* no whole answer arrived, so nothing is known about a cover;
+                                       NOT_FOUND is the server's own "no such picture" */
+    NK_COVER_ART_UNCHANGED,         /* the picture there is the one that was downloaded */
+    NK_COVER_ART_OWN_PICTURE        /* the picture there is not known to be a download: kept */
 } NkCoverArtStatus;
 
 typedef enum {
@@ -77,7 +81,7 @@ typedef struct {
 
 typedef bool (*NkCoverArtCancelFn)(void *context);
 
-/* Serializes cache writes with whoever deletes the cache. A fetch takes the lock
+/* Serializes cache writes with whoever moves or deletes the cache. A fetch takes the lock
    around writing its PNG and checks its cancel callback again while it holds it,
    so a deleter that cancels the fetch first and then takes the lock knows that
    fetch never writes afterwards. NULL (or a NULL lock or unlock) writes without it. */
@@ -87,8 +91,9 @@ typedef struct {
     void *context;
 } NkCoverArtCacheLock;
 
-/* Discs whose cover art was not found this session, by content SHA-1, so a library
-   sync does not request them again; Refresh clears it. It holds a library's worth
+/* A set of discs, by content SHA-1. The player keeps those whose cover art was not found this
+   session, so a library sync does not request them again (Refresh clears it), and those a
+   refresh is done with. It holds a library's worth
    of discs; past that the oldest miss is forgotten and requested once more. */
 #define NK_COVER_ART_MISS_SLOTS NK_MAX_GAMES
 typedef struct {
@@ -120,22 +125,23 @@ bool nk_cover_art_cache_path(const char *data_root, const char *sha1_hex,
 bool nk_cover_art_cache_size(const char *data_root, uint64_t *out_bytes);
 void nk_cover_art_format_size(uint64_t bytes, char *out, size_t out_size);
 
-/* Delete cached files in `<data_root>/cache/cover-art`. */
-bool nk_cover_art_clear_cache(const char *data_root,
-                              char *error_code, size_t error_code_size,
-                              char *error_message, size_t error_message_size);
-
 /* Check that `bytes` carries a valid PNG signature and IHDR width/height within
    1..max_side. */
 bool nk_cover_art_validate_png_header(const uint8_t *bytes, size_t size,
                                       uint32_t max_side,
                                       uint32_t *out_width, uint32_t *out_height);
 
+/* The same, and that every chunk up to IEND is there with its own CRC and holds image data: a
+   page of text, a picture cut short or one damaged on the way is refused. */
+bool nk_cover_art_validate_png(const uint8_t *bytes, size_t size, uint32_t max_side);
+
 /* Fetch a PNG from an HTTPS URL allowed by `allowed_hosts` and atomically write
    it to `dest_path`. Pass transport == NULL for the platform native transport. A
    response whose final URL (after redirects) is not on `allowed_hosts` is refused
    with NK_COVER_ART_REDIRECT_REFUSED before any byte is read. `cache_lock` may be
-   NULL. */
+   NULL. What is at `dest_path` stays until a whole, checked picture has arrived, and is
+   replaced only if the player downloaded it (`dest_path`.sha256 records that): a
+   picture a person put there gives NK_COVER_ART_OWN_PICTURE. */
 NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transport_context,
                                         const char *url, const char *allowed_hosts,
                                         const char *dest_path,

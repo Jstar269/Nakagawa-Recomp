@@ -323,8 +323,10 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
        below copies the primary over the .bak, so a newer .bak is refused too. */
     char bak_path[NK_MAX_PATH + 8];
     snprintf(bak_path, sizeof(bak_path), "%s.bak", target);
-    if (nk_user_data_file_version(bak_path, (size_t)NK_LIBRARY_MAX_BYTES) >
-        NK_LIBRARY_SCHEMA_VERSION) {
+    long backup = nk_user_data_file_version(bak_path, (size_t)NK_LIBRARY_MAX_BYTES);
+    if (backup == NK_USER_DATA_VERSION_OVERSIZE || backup == NK_USER_DATA_VERSION_IO_FAILED)
+        return NK_ERROR_IO;
+    if (backup > NK_LIBRARY_SCHEMA_VERSION) {
         return NK_ERROR_NEWER_SCHEMA;
     }
     NkResult guard = nk_user_data_prepare_replace(target, NK_LIBRARY_SCHEMA_VERSION,
@@ -395,7 +397,9 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
        on disk: a write that failed earlier (the stream's error flag), or a
        flush, sync or close that fails, leaves the library and its .bak as they
        were. */
-    bool written_whole = !ferror(f) && nk_platform_sync_file(f);
+    const int64_t bytes = nk_ftell64(f);
+    bool written_whole = bytes > 0 && bytes <= NK_LIBRARY_MAX_BYTES &&
+                         !ferror(f) && nk_platform_sync_file(f);
     if (fclose(f) != 0) written_whole = false;
     if (!written_whole) {
         (void)nk_remove_utf8(tmp_path);

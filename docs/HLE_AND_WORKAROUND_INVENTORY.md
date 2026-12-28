@@ -46,50 +46,53 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **732** (dedicated **684**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **661** handlers across **30** API families, covering **691** handler-associated NID registrations.
+Registered NIDs: **827** (dedicated **791**, fake_success **3**, controlled_unsupported **33**).
+Semantic handler census: **765** handlers across **33** API families, covering **795** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
-| `complete` | 14 | 23 |
-| `partial` | 435 | 448 |
+| `complete` | 14 | 25 |
+| `partial` | 725 | 742 |
 | `compatibility` | 1 | 1 |
-| `controlled_unsupported` | 3 | 7 |
-| `unreviewed` | 208 | 212 |
+| `controlled_unsupported` | 3 | 4 |
+| `unreviewed` | 22 | 23 |
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `newlib` | 0 | 0 | 0 | 0 | 1 | 1 | 1 |
-| `other` | 1 | 2 | 0 | 0 | 0 | 3 | 3 |
-| `sceAtrac` | 0 | 0 | 0 | 0 | 34 | 34 | 35 |
-| `sceAudio` | 0 | 13 | 0 | 0 | 5 | 18 | 19 |
+| `other` | 1 | 2 | 0 | 0 | 2 | 5 | 5 |
+| `sceAtrac` | 0 | 28 | 0 | 0 | 6 | 34 | 35 |
+| `sceAudio` | 0 | 18 | 0 | 0 | 1 | 19 | 20 |
 | `sceAudiocodec` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
 | `sceCtrl` | 0 | 12 | 0 | 0 | 0 | 12 | 12 |
-| `sceDisplay` | 1 | 15 | 0 | 0 | 1 | 17 | 17 |
+| `sceDisplay` | 1 | 16 | 0 | 0 | 0 | 17 | 17 |
 | `sceDmac` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
-| `sceFont` | 0 | 7 | 0 | 0 | 11 | 18 | 18 |
-| `sceGe` | 2 | 11 | 0 | 0 | 1 | 14 | 14 |
-| `sceHprm` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
-| `sceImpose` | 0 | 0 | 0 | 0 | 2 | 2 | 2 |
-| `sceIo` | 2 | 29 | 0 | 0 | 3 | 34 | 34 |
-| `sceKernel` | 3 | 150 | 0 | 0 | 38 | 191 | 209 |
-| `sceMp3` | 0 | 2 | 0 | 0 | 20 | 22 | 22 |
-| `sceMpeg` | 0 | 12 | 0 | 2 | 26 | 40 | 40 |
+| `sceFont` | 0 | 18 | 0 | 0 | 0 | 18 | 18 |
+| `sceGe` | 2 | 13 | 0 | 0 | 0 | 15 | 15 |
+| `sceHprm` | 0 | 5 | 0 | 0 | 0 | 5 | 6 |
+| `sceHttp` | 0 | 36 | 0 | 0 | 0 | 36 | 36 |
+| `sceHttps` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
+| `sceImpose` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
+| `sceIo` | 2 | 32 | 0 | 0 | 0 | 34 | 34 |
+| `sceKernel` | 3 | 198 | 0 | 0 | 6 | 207 | 227 |
+| `sceMp3` | 0 | 22 | 0 | 0 | 0 | 22 | 22 |
+| `sceMp4` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
+| `sceMpeg` | 0 | 33 | 0 | 2 | 5 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
-| `sceNet` | 0 | 53 | 0 | 0 | 13 | 66 | 66 |
+| `sceNet` | 0 | 85 | 0 | 0 | 0 | 85 | 85 |
 | `sceNp` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
-| `sceOpen` | 0 | 0 | 0 | 0 | 1 | 1 | 1 |
+| `sceOpen` | 0 | 1 | 0 | 0 | 0 | 1 | 1 |
 | `scePower` | 0 | 19 | 0 | 0 | 0 | 19 | 24 |
-| `scePsmf` | 0 | 4 | 0 | 0 | 14 | 18 | 18 |
+| `scePsmf` | 0 | 18 | 0 | 0 | 0 | 18 | 18 |
 | `sceReg` | 0 | 15 | 0 | 0 | 0 | 15 | 15 |
-| `sceRtc` | 5 | 15 | 0 | 0 | 1 | 21 | 21 |
-| `sceSas` | 0 | 5 | 0 | 1 | 22 | 28 | 32 |
-| `sceUmd` | 0 | 11 | 1 | 0 | 2 | 14 | 14 |
-| `sceUtility` | 0 | 25 | 0 | 0 | 12 | 37 | 37 |
+| `sceRtc` | 5 | 30 | 0 | 0 | 0 | 35 | 35 |
+| `sceSas` | 0 | 28 | 0 | 1 | 2 | 31 | 32 |
+| `sceSsl` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
+| `sceUmd` | 0 | 13 | 1 | 0 | 0 | 14 | 14 |
+| `sceUtility` | 0 | 40 | 0 | 0 | 0 | 40 | 40 |
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
-| `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **435** | **1** | **3** | **208** | **661** | **691** |
+| `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
+| **Total** | **14** | **725** | **1** | **3** | **22** | **765** | **795** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -123,7 +126,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_sysclib_memory_imports
   - Evidence: src/rt/hle_kernel_utils.c:h_Memset
   - Evidence: public C library contract (memset)
-- **`h_SetCompiledSdkVersion`** (`sceKernel`): `sceKernelSetCompiledSdkVersion603_605` (0x1b4217bc), `sceKernelSetCompiledSdkVersion380_390` (0x315ad3a0), `sceKernelSetCompiledSdkVersion370` (0x342061e5), `sceKernelSetCompiledSdkVersion600_602` (0x35669d4c), `sceKernelSetCompiledSdkVersion606` (0x358ca1bb), `sceKernelSetCompiledSdkVersion` (0x7591c7db), `sceKernelSetCompiledSdkVersion500_505` (0x91de343c), `sceKernelSetCompiledSdkVersion395` (0xebd5c3e6), `sceKernelSetCompilerVersion` (0xf77d77cb)
+- **`h_SetCompiledSdkVersion`** (`sceKernel`): `sceKernelSetCompiledSdkVersion401_402` (0x057e7380), `sceKernelSetCompiledSdkVersion603_605` (0x1b4217bc), `sceKernelSetCompiledSdkVersion380_390` (0x315ad3a0), `sceKernelSetCompiledSdkVersion370` (0x342061e5), `sceKernelSetCompiledSdkVersion600_602` (0x35669d4c), `sceKernelSetCompiledSdkVersion606` (0x358ca1bb), `sceKernelSetCompiledSdkVersion` (0x7591c7db), `sceKernelSetCompiledSdkVersion507` (0x7893f79a), `sceKernelSetCompiledSdkVersion500_505` (0x91de343c), `sceKernelSetCompiledSdkVersion395` (0xebd5c3e6), `sceKernelSetCompilerVersion` (0xf77d77cb)
   - Evidence: tests/native/sdkver_selftest.c
   - Evidence: tools/test_sdkver_c.py
   - Evidence: public ABI (PSPSDK sdkver.h: sceKernelSetCompiledSdkVersion)
@@ -167,6 +170,151 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_sysclib_snprintf
   - Evidence: uofw/uofw f7b0623168842f02cddbdbf9437ac0c2380c51c8 src/kd/sysmem/sysclib.c prnt/snprintf
   - Evidence: hrydgard/ppsspp cdf563b85c42c275ec2835a0883f48d63a9c9406 Core/HLE/sceKernelInterrupt.cpp sysclib_snprintf
+- **`h_AtracAddStreamData`** (`sceAtrac`): `sceAtracAddStreamData` (0x7db31251)
+  - Limitation: An invalid id returns 0x80630005 and a live id without data returns 0x80630010. A full track refuses even zero with 0x80630009. Overflow returns 0x80630018 without consuming space. Refills after the last queued loop are unmeasured. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-AT3-004)
+  - Evidence: PSPAutotests tests/audio/atrac/addstreamdata.expected and ids.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_add_halfway
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
+- **`h_AtracDecodeData`** (`sceAtrac`): `sceAtracDecodeData` (0x6a8c3cd5)
+  - Limitation: Bad ids, unset data and the measured missing second buffer leave outputs alone. Empty (0x80630023) and past-end (0x80630024) calls write zero samples and flags 0 and 1 respectively, leaving remaining frames alone. Successful decodes can block. PCM hashes, bad pointers, interrupts and suspended dispatch are unverified.
+  - Evidence: at3-decode in tests/fixtures/psp_oracle/README.md
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-AT3-004)
+  - Evidence: PSPAutotests tests/audio/atrac/decode.expected and stream.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
+- **`h_AtracGetAtracID`** (`sceAtrac`): `sceAtracGetAtracID` (0x780f88d1)
+  - Limitation: after a sceAtracReinit the ids follow the recording; before one there are two for ATRAC3+ and two for ATRAC3, as measured
+  - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
+  - Evidence: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): after sceAtracReinit(n, m) that many ids of each kind, lowest first
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
+- **`h_AtracGetBitrate`** (`sceAtrac`): `sceAtracGetBitrate` (0xa554a158)
+  - Limitation: taken from the header's bytes per second; whether the PSP derives it from the frame size instead is not measured
+  - Evidence: PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 64 for the 64 kbps test file
+  - Evidence: tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch
+- **`h_AtracGetBufferInfoForResetting`** (`sceAtrac`): `sceAtracGetBufferInfoForResetting` (0x2dd3e298), `sceAtracGetBufferInfoForReseting` (0xca3ca3d2)
+  - Limitation: the recorded refills of nine samples of a stream and one of a halfway buffer are replayed on the project's own ATRAC3+ track of the same shape; plain ATRAC3 follows the same rule, inferred; both spellings share this handler
+  - Evidence: PSPAutotests tests/audio/atrac/resetpos.expected (e37443a6, recorded on a PSP): 0x80630005 with the record untouched for an id not in use, the refill's record otherwise
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream
+  - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
+- **`h_AtracGetChannel`** (`sceAtrac`): `sceAtracGetChannel` (0x31668baa)
+  - Limitation: the header's count is reported; a context with no track answers 0 with a count of 0, which is not measured
+  - Evidence: PSPAutotests tests/audio/atrac/c0mono.expected (e37443a6, recorded on a PSP): 1 for a mono header, 2 for a stereo one
+  - Evidence: tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_mono_track_decodes_stereo
+- **`h_AtracGetContextAddress`** (`sceAtrac`): `_sceAtracGetContextAddress` (0x231fc6b7)
+  - Limitation: the fields SAS and games read are kept in guest memory; an unused id answers 0x80630003, which is not measured, and the rest of the record is not modeled
+  - Evidence: PSPAutotests tests/audio/atrac/reset2.expected (e37443a6, recorded on a PSP): fields read through the context address
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_guest_context_322
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_ids_loadexec_322
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_state_write_322
+- **`h_AtracGetMaxSample`** (`sceAtrac`): `sceAtracGetMaxSample` (0xd6a5f2f7)
+  - Limitation: 2048 for ATRAC3+ is recorded, 1024 for ATRAC3 is source-tested
+  - Evidence: PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 2048 for an ATRAC3+ track
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_synthetic_decode_bookkeeping
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
+- **`h_AtracGetNextSample`** (`sceAtrac`): `sceAtracGetNextSample` (0x36faabfb)
+  - Limitation: Checks id and data before writing. The recorded ATRAC3+ track starts at 1680 samples and ends at zero. The bad pointer result and unusual first-frame delays lack a GetNextSample record here. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-AT3-004)
+  - Evidence: PSPAutotests tests/audio/atrac/atractest.expected and stream.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac3plus_start_and_end_5685
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
+- **`h_AtracGetOutputChannel`** (`sceAtrac`): `sceAtracGetOutputChannel` (0xb3b5d042)
+  - Limitation: no recorded cell cited: 1 for a mono track set by an MOut call and 2 otherwise, matching the samples the decoder writes, source-tested
+  - Evidence: public ABI (PSPSDK pspatrac3.h)
+  - Evidence: tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_mono_track_decodes_stereo
+- **`h_AtracGetRemainFrame`** (`sceAtrac`): `sceAtracGetRemainFrame` (0x9ae849a7)
+  - Limitation: all-data, halfway and streamed counts are source-tested, and a context with no data answers 0x80630010 as recorded; a bound SAS track in state 0x10 answers 0x80630040. The low-level API is separate and the recorded code 0x80630031 is not produced here
+  - Evidence: PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): -1 with all data in memory, the frames left otherwise, 0x80630005 for an unused id
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
+- **`h_AtracGetSecondBufferInfo`** (`sceAtrac`): `sceAtracGetSecondBufferInfo` (0x83e85ea0)
+  - Limitation: the not-needed, unused-id and no-data cells and the recorded positions and sizes of tracks looping in their middle are pinned; the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here
+  - Evidence: PSPAutotests tests/audio/atrac/second/getinfo.expected (e37443a6, recorded on a PSP): 0x80630022 with 0 and 0 when no second buffer is needed, 0x80630005 for an unused id
+  - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
+- **`h_AtracGetSoundSample`** (`sceAtrac`): `sceAtracGetSoundSample` (0xa2bba8be)
+  - Limitation: the end sample is pinned, and a context with no data answers 0x80630010 as recorded; an unused id answers 0x80630005 here where the PSP recorded 0x80630010, and the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here
+  - Evidence: PSPAutotests tests/audio/atrac/getsoundsample.expected (e37443a6, recorded on a PSP): the end sample, with the loop's start and end or -1 for each
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
+- **`h_AtracGetStreamDataInfo`** (`sceAtrac`): `sceAtracGetStreamDataInfo` (0x5d268707)
+  - Limitation: the ring's wrap and refill are source-tested on the project's own track; of the recorded offsets only the refill at a loop is replayed, what it answers once the last loop is queued is not measured, and an unmapped pointer is skipped
+  - Evidence: PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): the write place, room and file position through a streamed file
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_stream_ring_wrap
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
+- **`h_AtracIsSecondBufferNeeded`** (`sceAtrac`): `sceAtracIsSecondBufferNeeded` (0xeca32a99)
+  - Limitation: the recorded answers are pinned, 0x80630010 for a context with no data among them; the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here, and plain ATRAC3 follows ATRAC3+, inferred
+  - Evidence: PSPAutotests tests/audio/atrac/second/needed.expected (e37443a6, recorded on a PSP): 0 for halfway, unlooped and end-looped tracks, 1 for a track looping in its middle
+  - Evidence: tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
+- **`h_AtracReinit`** (`sceAtrac`): `sceAtracReinit` (0x132f1eca)
+  - Limitation: the recorded budget, grants and busy code are reproduced, a request beyond the budget and a negative count too; the memory the library takes for its contexts is not modeled
+  - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
+  - Evidence: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): 0 inside the budget, 0x80000022 beyond it with the ids that fit, 0x80000021 while an id is in use
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
+- **`h_AtracReleaseAtracID`** (`sceAtrac`): `sceAtracReleaseAtracID` (0x61eb33f5)
+  - Limitation: 0x80630005 for an unused id or a SAS track in state 0x10. Release during a decode is unmeasured.
+  - Evidence: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): a released id is handed out again
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
+- **`h_AtracSetAA3DataAndGetID`** (`sceAtrac`): `sceAtracSetAA3DataAndGetID` (0x5622b7c1)
+  - Limitation: no AA3 track plays: a well-formed one is refused with 0x80630006 and a malformed one with its own code, and no id is kept; nothing here is measured
+  - Evidence: public ABI (PSPSDK pspatrac3.h)
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
+- **`h_AtracSetAA3HalfwayBufferAndGetID`** (`sceAtrac`): `sceAtracSetAA3HalfwayBufferAndGetID` (0x5dd66588)
+  - Limitation: no AA3 track plays: a well-formed one is refused with 0x80630006 and a malformed one with its own code, and no id is kept; nothing here is measured
+  - Evidence: public ABI (PSPSDK pspatrac3.h)
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
+- **`h_AtracSetData`** (`sceAtrac`): `sceAtracSetData` (0x0e2a73ab)
+  - Limitation: the recorded refusals are reproduced for RIFF tracks; 0x80630011 for a first piece that ends before the data chunk, 0x80630006 for a file without one, and playing the data behind a RIFF size that is too small are inferred, not measured (#5930); a buffer of fewer than three frames of a longer track is refused for ATRAC3 as measured, and not for ATRAC3+, which no record covers
+  - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
+  - Evidence: PSPAutotests tests/audio/atrac/setdata.expected (e37443a6, recorded on a PSP): 0x80630005 for an id not in use, 0x80630011 for no bytes, 0x80630006 for zeroed data
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_set_data_delay_2048_1096
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_first_piece_too_short_5930
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_riff_size_too_small_5930
+- **`h_AtracSetDataAndGetID`** (`sceAtrac`): `sceAtracSetDataAndGetID` (0x7a20e7af)
+  - Limitation: a refused track keeps no id; tracks other than RIFF ATRAC3 and ATRAC3+ are refused
+  - Evidence: PSPAutotests tests/audio/atrac/setdata.expected (e37443a6, recorded on a PSP): 0x80630006 for zeroed data, an id otherwise
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_stream_ring_wrap
+- **`h_AtracSetHalfwayBuffer`** (`sceAtrac`): `sceAtracSetHalfwayBuffer` (0x3f6e26b5)
+  - Limitation: no recorded cell: the prefix and buffer sizes are kept apart, a prefix larger than the buffer answers 0x80630013 and a refusal changes nothing, all source-tested
+  - Evidence: public ABI (PSPSDK pspatrac3.h)
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
+- **`h_AtracSetHalfwayBufferAndGetID`** (`sceAtrac`): `sceAtracSetHalfwayBufferAndGetID` (0x0fae370e)
+  - Limitation: six recorded halfway sizes give the recorded frames on the project's own track of the same shape; the buffer's completion and its refusal are source-tested
+  - Evidence: PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): the frames left for each halfway size
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
+- **`h_AtracSetLoopNum`** (`sceAtrac`): `sceAtracSetLoopNum` (0x868120b5)
+  - Limitation: the count drives the loop, an unused id answers 0x80630005 and a track with no loop 0x80630021, as recorded and measured
+  - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
+  - Evidence: PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 0x80630021 for a track with no loop
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_loop_end_follows_loop_num
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_loop_num_bad_id
+- **`h_AtracSetMOutData`** (`sceAtrac`): `sceAtracSetMOutData` (0xf6837a1a)
+  - Limitation: no recorded cell: a mono track gives mono output and a stereo one answers 0x80630019, source-tested
+  - Evidence: public ABI (PSPSDK pspatrac3.h)
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
+- **`h_AtracSetMOutDataAndGetID`** (`sceAtrac`): `sceAtracSetMOutDataAndGetID` (0x472e3825)
+  - Limitation: no recorded cell: a mono track gives mono output and a stereo one answers 0x80630019, source-tested
+  - Evidence: public ABI (PSPSDK pspatrac3.h)
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_mono_track_decodes_stereo
+- **`h_AtracSetMOutHalfwayBuffer`** (`sceAtrac`): `sceAtracSetMOutHalfwayBuffer` (0x5cf9d852)
+  - Limitation: no recorded cell: a halfway buffer with mono output, and 0x80630019 for a stereo track, source-tested
+  - Evidence: public ABI (PSPSDK pspatrac3.h)
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
+- **`h_AtracSetMOutHalfwayBufferAndGetID`** (`sceAtrac`): `sceAtracSetMOutHalfwayBufferAndGetID` (0x9cd7de03)
+  - Limitation: no recorded cell: a halfway buffer with mono output, and 0x80630019 for a stereo track, source-tested
+  - Evidence: public ABI (PSPSDK pspatrac3.h)
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
 - **`h_AudioChRelease`** (`sceAudio`): `sceAudioChRelease` (0x6fc46853)
   - Limitation: the cells release channel 0 after the two valid blocking-output calls and query it after release; a release clears the channel's length, format and volumes; the out-of-range (0x80260003) and not-reserved (0x80260008) refusals follow PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp sceAudioChRelease and are unmeasured, as are other channel-state release results (#341)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
@@ -177,6 +325,18 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-ch-reserve
+- **`h_AudioChangeChannelConfig`** (`sceAudio`): `sceAudioChangeChannelConfig` (0x95fd0c2d)
+  - Limitation: formats, the bad channel and an unreserved one follow the recording, one bad argument at a time; the order when several are wrong is not measured
+  - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): formats 0 and 0x10 answer 0, others 0x80260007, a bad channel 0x80260003 and an unreserved one 0x80260008
+  - Evidence: tests/native/hle_thread_selftest.c:test_audio_regular_contract_safety
+- **`h_AudioChangeChannelVolume`** (`sceAudio`): `sceAudioChangeChannelVolume` (0xb7e1d8e7)
+  - Limitation: the recorded codes are reproduced; an output with a negative volume plays at the stored levels, a negative side here keeps its level, and the volume is checked before the channel: these three are PPSSPP-derived
+  - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): volumes above 0xFFFF answer 0x8026000B, a negative one 0, a bad channel 0x80260003 and an unreserved channel 0
+  - Evidence: tests/native/hle_thread_selftest.c:test_td24b_cheap_hle_batch
+- **`h_AudioOneshotOutput`** (`sceAudio`): `sceAudioOneshotOutput` (0x41efade7)
+  - Limitation: which code a call with two faults gets, an unreadable buffer, whether a second buffer follows the first or replaces it, the automatic channel while some are taken, and a count above 65536 are not measured: such a count is taken, and what does not fit the host mixer's queue of 262144 frames is dropped with a log line
+  - Evidence: PSPAutotests tests/audio/blocking/oneshot.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): the returned channel, no reservation, and the channel, sample count, format and volume codes
+  - Evidence: tests/native/hle_thread_selftest.c:test_audio_oneshot_output
 - **`h_AudioOutput`** (`sceAudio`): `sceAudioOutput` (0x8c1009b2)
   - Limitation: the non-blocking output with one volume; no PSP measurement of this API; a negative volume plays at the channel's own, PPSSPP-derived (caa91b54b535 `Core/HLE/__sceAudio.cpp` `__AudioEnqueue`) (#5652)
   - Evidence: tests/native/hle_thread_selftest.c:test_audio_channel_volume_and_plain_output
@@ -186,6 +346,12 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-out2-output-blocking
+- **`h_AudioOutput2ChangeLength`** (`sceAudio`): `sceAudioOutput2ChangeLength` (0x63f2889c)
+  - Limitation: the recorded range, refusals and rest count after a length change agree. Counting two outstanding blocks at the new length is inferred
+  - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): 17 to 4111 samples answer 0, others 0x80260006, an unreserved channel 0x80260008, and an unreserved one with a bad length 0x80260006
+  - Evidence: PSPAutotests tests/audio/output2/changelength.expected (e37443a6, recorded on a PSP): the change while a block plays and the rest it leaves
+  - Evidence: tests/native/hle_thread_selftest.c:test_audio_output2_change_length
+  - Evidence: tests/native/hle_thread_selftest.c:test_audio_length_with_sound_queued
 - **`h_AudioOutput2Release`** (`sceAudio`): `sceAudioOutput2Release` (0x43196845)
   - Limitation: audio-out2-release measures success after the queue drains; the documented #311 cell measures 0x80268002 while samples remain queued and preserves the reservation; releasing when not reserved is not measured (#341)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
@@ -193,12 +359,12 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSP-AUDIO-001 cell: audio-out2-release
   - Evidence: docs/HARDWARE_ORACLE.md
 - **`h_AudioOutput2Reserve`** (`sceAudio`): `sceAudioOutput2Reserve` (0x01562ba3)
-  - Limitation: audio-out2-reserve measures a valid 1024-sample reservation; duplicate Output2 reservation behavior and invalid size bounds are unmeasured (#341)
+  - Limitation: audio-out2-reserve measures a valid 1024-sample reservation. PSPAutotests tests/audio/output2/reserve.expected (59f23c04) records the duplicate refusal and 17..4111 samples ignoring bit 31. Error precedence is unmeasured (#341)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-out2-reserve
 - **`h_AudioOutput2Rest`** (`sceAudio`): `sceAudioOutput2GetRestSample` (0x647cef33)
-  - Limitation: the cells query rest samples on one valid 1024-sample Output2 reservation before and after one blocking output; it answers on an SRC or Vaudio reservation too, and returns 0x80260008 with nothing reserved, as PSPAutotests tests/audio/output2/rest.expected and tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) record (#5652); other queue states are unmeasured, and a console counts whole blocks of the current length where this counts the queue (#341)
+  - Limitation: the 1024-sample Output2 queries agree. PSPAutotests tests/audio/output2/{rest,changelength}.expected and tests/audio/blocking/vaudio.expected (59f23c04) cover SRC and Vaudio queries, 0x80260008 without a reservation and one block at the new length. Counts for multiple blocks are inferred (#341)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cells: audio-out2-query-before, audio-out2-query-after
@@ -215,20 +381,27 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PPSSPP caa91b54b53585811b0fd84405ea04aec72a952b Core/HLE/sceAudio.cpp sceAudioOutputPannedBlocking and `Core/HLE/__sceAudio.cpp` `__AudioEnqueue` (a behaviour reference; derived, not PSP-measured): the two volumes ORed and compared unsigned above 0xFFFF give 0x8026000b first, a channel of 8 or more 0x80260003, a channel not reserved 0x80260001
   - Evidence: PSPAutotests tests/audio/sceaudio/output.expected (ea71108f00933712c4662276261b39cd42249b1e, a third-party expectation file; corroboration only): for this API, equal left and right volumes on a reserved channel with NULL data give 0x8026000b for -256, -2, -1, -2147483648 and 65536 and up and the length for 0 to 65535, and a reserved channel at 0x8000 returns its length (0x1040); the bad-channel (0x80260003, channel -1) and unreserved-channel (0x80260001, channel 5) cells are recorded for sceAudioOutputBlocking only
 - **`h_AudioRestLen`** (`sceAudio`): `sceAudioGetChannelRestLength` (0xb011922f), `sceAudioGetChannelRestLen` (0xe9d97901)
-  - Limitation: serves sceAudioGetChannelRestLength and sceAudioGetChannelRestLen; the PSP-AUDIO-001 cells query both on channel 0 before and after blocking output and just after release, and PSP-HLE-AUDIO-REST-001 finds them equal (F or F - 64) after each blocking output on stereo channels of 1024, 2048 and 4096 frames, which is evidence that the two calls give one answer, not that this handler gives the console's: the runtime's blocking output returns with up to two blocks queued (#67), so both calls can read up to 2F there where the console held one block (#279, open); invalid-channel error behavior and other queue states are unmeasured for both calls (#341, #2361)
+  - Limitation: serves sceAudioGetChannelRestLength and sceAudioGetChannelRestLen; the PSP-AUDIO-001 cells query both on channel 0 before and after blocking output and just after release, and PSP-HLE-AUDIO-REST-001 finds them equal (F or F - 64) after each blocking output on stereo channels of 1024, 2048 and 4096 frames, which is evidence that the two calls give one answer; the runtime's blocking output returns with one block queued too, as PSP-HLE-AUDIO-REST-002 measures for 256 and 768 frames (#6095), F in the guest-time model, while a host device that takes blocks of its own size can leave less at that moment (#279); invalid-channel error behavior and other queue states are unmeasured for both calls (#341, #2361)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cells: audio-ch-query-before, audio-ch-query-after, audio-ch-query-released
   - Evidence: tools/psp_oracle/manifest.json:PSP-HLE-AUDIO-REST-001
   - Evidence: tests/fixtures/psp_oracle/probe_hle_measure.c:hle_arest_size
+  - Evidence: tools/psp_oracle/manifest.json:PSP-HLE-AUDIO-REST-002
+  - Evidence: tests/fixtures/psp_oracle/probe_hle_measure.c:hle_ashort_measure
 - **`h_AudioSRCChRelease`** (`sceAudio`): `sceAudioSRCChRelease` (0x5c37c0ae)
-  - Limitation: release after a blocking output (0) and release with nothing reserved (0x80260008) are measured (PSP-HLE-AUDIO-SRC-001); whether a release succeeds while samples are still queued, as the Output2 busy rule does, and releasing a reservation made through the other API (refused here as not reserved) are unmeasured (#339)
+  - Limitation: PSP-HLE-AUDIO-SRC-001 measured 0 after output and 0x80260008 without a reservation. It did not check the queue. With samples queued, release returns 0x80268002 and keeps the slot (PSPAutotests tests/audio/output2/release.expected, 49ed32cd, corroboration only, #5799). Refusing another API's reservation is unmeasured.
 - **`h_AudioSRCChReserve`** (`sceAudio`): `sceAudioSRCChReserve` (0x38553111)
-  - Limitation: the returns for an unreserved slot, a held slot (0x80268002, including Output2 holding it), sample counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz (accepted) and channel counts 1 (0x80000104) and 4 (0x80000003) are measured (PSP-HLE-AUDIO-SRC-001); the upper sample-count bound reuses the Output2 range 17..4111, channel counts other than 1, 2 and 4 take the code measured for 4, both unmeasured (#339); the nine sample rates from 8000 to 48000 Hz, 0 as 44100 Hz, and 0x8026000a for any other rate follow PSPAutotests tests/audio/output2/reserve.expected and frequency.expected (49ed32cd, corroboration only) (#5650)
+  - Limitation: PSP-HLE-AUDIO-SRC-001 measured a busy slot (0x80268002, including Output2), counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz and formats 1 (0x80000104) and 4 (0x80000003). PSPAutotests tests/audio/output2/{reserve,frequency}.expected (59f23c04) shows 17..4111 ignoring bit 31, nine rates, 0 as 44100 Hz, 0x8026000a for bad rates and 0x80000104 for invalid formats except 4. Error precedence is unmeasured (#5800)
 - **`h_AudioSRCOutputBlocking`** (`sceAudio`): `sceAudioSRCOutputBlocking` (0xe0727056)
-  - Limitation: returns 0x80260008 with nothing reserved and the reserved sample count after a reserve (0x400), both measured (PSP-HLE-AUDIO-SRC-001); the volume bound 0xFFFFF (shared with Output2, from PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the NULL or unreadable buffer result, which follows the regular output, are both unmeasured; the host mixer runs at 44100 Hz, so a block at any other rate passes through a band-limited converter and keeps its source-rate pacing (#339)
+  - Limitation: PSP-HLE-AUDIO-SRC-001 measured 0x80260008 without a reservation and the sample count for a played block. A NULL buffer drains the queue and returns 0 (PSPAutotests tests/audio/sceaudio/output.expected, 49ed32cd, corroboration only, #5800). The volume bound 0xFFFFF (PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the unreadable buffer result are unmeasured. Other rates use a band-limited converter to the 44100 Hz mixer (#339).
+- **`h_AudioSetChannelDataLen`** (`sceAudio`): `sceAudioSetChannelDataLen` (0xcb2e439e)
+  - Limitation: the recorded codes are reproduced, a bad length on an unreserved channel among them; the order of the other refusals is not measured
+  - Evidence: PSPAutotests tests/audio/sceaudio/datalen.expected (e37443a6, recorded on a PSP): multiples of 64 from 64 to 65472 answer 0, other lengths 0x80260006, a bad channel 0x80260003 and an unreserved one 0x80260001
+  - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): an unreserved channel with a bad length answers 0x80260006
+  - Evidence: tests/native/hle_thread_selftest.c:test_audio_regular_contract_safety
 - **`h_AudiocodecCheckNeedMem`** (`sceAudiocodec`): `sceAudiocodecCheckNeedMem` (0x9d3f790c)
-  - Limitation: codec 0x1000 (ATRAC3plus) only; the wrapper checks follow uofw, except that an in-range codec other than 0x1000 (0x1001-0x1005) is refused with 0x80000004, a project-chosen synthetic code (uofw goes on; the W-LLE-1 read returned 0 for 0x1001 and 0x1002, synthetic); every call writes +0 = 0x05100601 as uofw does; the words are synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet, for the three halfwords at +40 it was given: 0x5C28 (+16 = 0x7BC0, +52 = 44100, +60 = 2, +64 = 0x2E8), 0x5C5C (+16 = 0x1F6C0, +52 = 48000, +60 = 7, +64 = 0x2E8), and 0 (0x807F00FD; +8 = 0x20F, +52 = 0x7D00, +64 = 8); any other halfword is refused
+  - Limitation: codec 0x1000 (ATRAC3plus) only; the wrapper checks follow uofw, except that an in-range codec other than 0x1000 (0x1001-0x1005) is refused with 0x80000004, a project-chosen synthetic code (uofw goes on; the W-LLE-1 read returned 0 for 0x1001 and 0x1002, synthetic); every call writes +0 = 0x05100601 as uofw does; the words are synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture, for the three halfwords at +40 it was given: 0x5C28 (+16 = 0x7BC0, +52 = 44100, +60 = 2, +64 = 0x2E8), 0x5C5C (+16 = 0x1F6C0, +52 = 48000, +60 = 7, +64 = 0x2E8), and 0 (0x807F00FD; +8 = 0x20F, +52 = 0x7D00, +64 = 8); any other halfword is refused
   - Evidence: tests/native/videocodec_selftest.c:test_audiocodec
 - **`h_AudiocodecDecode`** (`sceAudiocodec`): `sceAudiocodecDecode` (0x70a703f8)
   - Limitation: codec 0x1000 only, PSMF frames with the 0x0FD0 header only; mono or stereo input into one stereo 16-bit block of 2048 samples (JPCSP's sceAudiocodecInit output; a mono frame is duplicated); uofw's +56/+72 size rule is written at +36 and does not choose the layout; synchronous decode; the +28 and +36 words and the refusal code are synthetic pending W-LLE-1
@@ -294,6 +467,11 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: the counter advances at the measured 286 lines per display period through a CPU interrupt mask; its absolute value after boot and its wrap width are not measured, and the runtime derives the phase from the 60000/1001 model rather than the device's measured 16,682,850 ns period (#341)
   - Evidence: docs/ARCHITECTURE.md#clocks (PSP-DISPLAY-001 sceDisplayGetAccumulatedHcount: +69 scanlines over 4 ms and +857 over 50 ms through every interrupt mask, 286 lines per period)
   - Evidence: tests/native/hle_thread_selftest.c:test_display_clock_reads_are_observational
+- **`h_DisplayGetCurrentHcount`** (`sceDisplay`): `sceDisplayGetCurrentHcount` (0x773dd3a3)
+  - Limitation: counts 0 to 285 from the scheduler's 286-line frame where the recording's lowest reading is 1; PSP-DISPLAY-004 lists the call but publishes no line value, so the line at a given moment is not measured by this project
+  - Evidence: PSPAutotests tests/display/hcount.expected (e37443a6, recorded on a PSP): 286 lines a frame on average, a lowest reading of 1 and at most 14 inside the vblank
+  - Evidence: tests/native/hle_thread_selftest.c:test_display_clock_reads_are_observational
+  - Evidence: tests/native/hle_thread_selftest.c:test_display_queries_do_not_progress_display
 - **`h_DisplayGetFrameBuf`** (`sceDisplay`): `sceDisplayGetFrameBuf` (0xeeda2e54)
   - Limitation: the read-back the cells record is reproduced; unwritable output pointers are not measured (#341)
   - Evidence: PSPAutotests tests/display/setframebuf.expected (address, width and format read back after each immediate and latched sceDisplaySetFrameBuf)
@@ -331,12 +509,14 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/display/setmode.expected (1a9e6c31, recorded on a PSP): mode 0 at 480x272 returns 0, any other mode 0x80000107, mode 0 at another size 0x80000104, mode checked first
   - Evidence: tests/native/hle_thread_selftest.c:test_title_config_hle_bindings
 - **`h_DisplayWaitVblank`** (`sceDisplay`): `sceDisplayWaitVblank` (0x36cdfade)
-  - Limitation: the in-window and out-of-window results follow the recorded cells; a call from interrupt context is not modelled (#341)
+  - Limitation: a GE signal handler outside VBLANK still stops by name because that case is unmeasured (#341)
   - Evidence: PSPAutotests tests/display/vblankmulti.expected (the Vblank block: the first wait 0; a wait inside the same VBLANK answers 1 without blocking)
+  - Evidence: PSPAutotests tests/display/waitcontext.expected (59f23c04): mid-frame and inside VBLANK from an alarm and with interrupts or dispatch disabled
   - Evidence: tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch
 - **`h_DisplayWaitVblankCB`** (`sceDisplay`): `sceDisplayWaitVblankCB` (0x8eb9ec49)
   - Limitation: as sceDisplayWaitVblank (#341)
   - Evidence: PSPAutotests tests/display/vblankmulti.expected (the VblankCB block, as the Vblank block)
+  - Evidence: PSPAutotests tests/display/waitcontext.expected (59f23c04): mid-frame and inside VBLANK from an alarm and with interrupts or dispatch disabled
   - Evidence: tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch
 - **`h_DisplayWaitVblankStart`** (`sceDisplay`): `sceDisplayWaitVblankStart` (0x984c27e7)
   - Limitation: display-smoke covers ordinary guest-thread waits; interrupt-context behavior and callback wait variants remain outside this route (#341)
@@ -348,16 +528,49 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/display/vblankmulti.expected (the StartCB block: 0 after the next VBLANK start)
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_display_getmode_and_start_cb
 - **`h_DisplayWaitVblankStartMulti`** (`sceDisplay`): `sceDisplayWaitVblankStartMulti` (0x40f1469c)
-  - Limitation: waits the requested positive count of scheduler VBLANK periods; a count of 0 or below as a signed int answers 0x800001FE, a rule taken from the waits matrix and not from a recorded cell; hardware timing is not measured (#341)
+  - Limitation: waits the requested positive count of scheduler VBLANK periods, counted from the end of the thread's last VBLANK wait, and at least one; a count of 0 or below as a signed int answers 0x800001FE, a rule taken from the waits matrix and not from a recorded cell; hardware timing is not measured (#341)
   - Evidence: PSPAutotests tests/display/vblankmulti.expected (the Multi block: a count of 3 waits three VBLANK starts)
+  - Evidence: PSPAutotests tests/display/multiphase.expected (recorded on a PSP: the count starts at the end of the thread's last VBLANK wait, and at least one VBLANK is waited for)
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_display_multi_count_signed
+  - Evidence: tests/native/hle_thread_selftest.c:test_display_multi_wait_counts_from_the_last_wait
+  - Evidence: tests/native/sched_selftest.c:test_multi_vblank_wait_counts_from_the_last_wait
 - **`h_DisplayWaitVblankStartMultiCB`** (`sceDisplay`): `sceDisplayWaitVblankStartMultiCB` (0x77ed8b3a)
-  - Limitation: the requested positive count of scheduler VBLANK periods, servicing the caller's callbacks in each; the zero-count and wait-context refusals follow the non-CB form; hardware timing is not measured
+  - Limitation: the requested positive count of scheduler VBLANK periods, counted as the non-CB form does, servicing the caller's callbacks in each; the zero-count and wait-context refusals follow the non-CB form; hardware timing is not measured
+  - Evidence: PSPAutotests tests/display/multiphase.expected (the MultiCB block, as the Multi block)
   - Evidence: tests/native/hle_thread_selftest.c:test_display_multi_cb_wait
+  - Evidence: tests/native/hle_thread_selftest.c:test_display_multi_wait_counts_from_the_last_wait
+  - Evidence: tests/native/sched_selftest.c:test_multi_vblank_wait_counts_from_the_last_wait
 - **`h_DmacMemcpy`** (`sceDmac`): `sceDmacMemcpy` (0x617f3fe6)
   - Limitation: active-transfer guest-time duration unmeasured (ordering-only window) and invalid truncated-tail validation precedence unmodeled (#303, #341)
 - **`h_DmacTryMemcpy`** (`sceDmac`): `sceDmacTryMemcpy` (0xd97f94d8)
   - Limitation: active-transfer guest-time duration unmeasured (ordering-only window) and invalid truncated-tail validation precedence unmodeled (#303, #341)
+- **`h_FontClose`** (`sceFont`): `sceFontClose` (0x3aea8cb6)
+  - Limitation: one close per open, and the last one frees the font once; a close of a closed or unknown handle answers 0x80460003, which is not measured
+  - Evidence: PSPAutotests tests/font/open.expected (e37443a6, recorded on a PSP): an open font closes and its number of opens goes down
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_measured_contract
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_glyph_image_and_handles
+- **`h_FontDoneLib`** (`sceFont`): `sceFontDoneLib` (0x574b6fbc)
+  - Limitation: retires the library and any open font and frees each block once; a second call answers 0x80460002, which is not measured, and later calls on the closed library are refused or stop by name here where the recording still accepts them
+  - Evidence: PSPAutotests tests/font/resolution.expected (e37443a6, recorded on a PSP): a library that was closed is still accepted by later calls
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_lib_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_error_ptr_and_done_lib
+- **`h_FontFindOptimumFont`** (`sceFont`): `sceFontFindOptimumFont` (0x099ef33c)
+  - Limitation: the recorded refusals and the tested choices are reproduced among the fonts this runtime serves; a closed library, which the recording still answers, stops by name
+  - Evidence: PSPAutotests tests/font/optimum.expected (e37443a6, recorded on a PSP): 0 with 0x80460002 for a NULL library or style, and the index chosen for each size and style
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_measured_contract
+- **`h_FontGetCharGlyphImage`** (`sceFont`): `sceFontGetCharGlyphImage` (0x980f4895)
+  - Limitation: the NULL refusal and drawing in 4, 8, 24 and 32-bit formats are implemented; a closed font is refused here where the recording still draws, the pixels are those of the served font file, and an unusable image, bitmap or format stops by name
+  - Evidence: PSPAutotests tests/font/charglyphimage.expected (e37443a6, recorded on a PSP): 0x80460003 for a NULL font; the drawn pixels of the system font
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_glyph_image_and_handles
+- **`h_FontGetCharInfo`** (`sceFont`): `sceFontGetCharInfo` (0xdcc80c2f)
+  - Limitation: the NULL refusals are reproduced; a closed font is refused here where the recording still answers it, and the metrics are those of the served font file
+  - Evidence: PSPAutotests tests/font/charinfo.expected (e37443a6, recorded on a PSP): 0x80460003 for a NULL font or a missing output; characters the font lacks take the alternate character
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_measured_contract
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_lib_lifecycle
+- **`h_FontGetFontInfo`** (`sceFont`): `sceFontGetFontInfo` (0x0da7535e)
+  - Limitation: the NULL refusals are reproduced; a closed font is refused here where the recording still answers it, and the 0x108-byte record's values are those of the served font file
+  - Evidence: PSPAutotests tests/font/fontinfo.expected (e37443a6, recorded on a PSP): 0x80460003 for a NULL font or a missing output; a closed font still answers
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_lib_lifecycle
 - **`h_FontGetFontList`** (`sceFont`): `sceFontGetFontList` (0xbc75d85b)
   - Limitation: writes min(num, 18) styles in index order from the served registry values, of which the capture shows only the first; an index whose font is not served, a library that is not live and an unwritable array stop the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_font_list_contract
@@ -367,6 +580,23 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_font_list_contract
   - Evidence: PSPAutotests tests/font/fontlist.expected (2ed7c9c5, the console's libfont on a PSP): 18 and error 0 for a live library, 0 and 0x80460002 for a NULL library
   - Evidence: hardware measurement 2026-10-15, PSP-3000 6.6.1: the system font list holds 18 fonts (src/rt/flash0_font.c registry rows)
+- **`h_FontNewLib`** (`sceFont`): `sceFontNewLib` (0x67f17ed7)
+  - Limitation: the clamped font count and the refused allocation are pinned and missing callbacks answer 0x80460003 as recorded; a block that overlaps a live library or ends past memory is refused without a measurement, and the library's layout beyond the words the tests read is not PSP-checked
+  - Evidence: PSPAutotests tests/font/newlib.expected (e37443a6, recorded on a PSP): counts above 9 ask for the block of 9 fonts; missing callbacks answer 0x80460003 and a failed allocation 0x80460001
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_lib_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_measured_contract
+- **`h_FontOpen`** (`sceFont`): `sceFontOpen` (0xa834319d)
+  - Limitation: the recorded refusals and the four opens that share one handle are reproduced; the open mode is accepted and ignored, and the amount of memory asked from the allocator per font does not follow the recording
+  - Evidence: PSPAutotests tests/font/open.expected (e37443a6, recorded on a PSP): 0x80460002 for a NULL library, 0x80460003 for index -1 and 50, 0x80460009 for a fifth open
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_measured_contract
+- **`h_FontOpenUserFile`** (`sceFont`): `sceFontOpenUserFile` (0x57fcb733)
+  - Limitation: mode 1 opens a file the runtime serves; mode 0, which the recording reads through the game's own open, seek and read callbacks, is refused by name with 0x80010086
+  - Evidence: PSPAutotests tests/font/openfile.expected (e37443a6, recorded on a PSP): 0x80460002 for a NULL library, and mode 0 reads through the library's callbacks
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_lib_lifecycle
+- **`h_FontOpenUserMemory`** (`sceFont`): `sceFontOpenUserMemory` (0xbb8e7fe6)
+  - Limitation: a complete font in memory opens and a NULL library is refused; a size of -1 or one shorter than the font opens on the PSP and is refused here, and a NULL buffer or size 0 answers 0x8046000A here where the PSP recorded 0x80460003
+  - Evidence: PSPAutotests tests/font/openmem.expected (e37443a6, recorded on a PSP): 0x80460002 for a NULL library, 0x80460003 for a NULL buffer or size 0; sizes -1 and half the file open
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_lib_lifecycle
 - **`h_FontPixelToPointH`** (`sceFont`): `sceFontPixelToPointH` (0x74b21701)
   - Limitation: pixels * 72 / hRes in float with errorCode 0; a NULL library writes INVALID_LIB and returns 0.0 (measured); a library already closed (the PSP still converts) and a NULL errorCode (the PSP crashes) are not modeled and stop the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_font_measured_contract
@@ -387,6 +617,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: the fallback is kept host-side and used by GetCharInfo and GetCharGlyphImage; the PSP library struct field that holds it is not part of this runtime's library layout, and a library handle that is not live stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_font_alt_char_contract
   - Evidence: PSPAutotests tests/font/altcharcode.expected (2ed7c9c5, the console's libfont on a PSP): initial 0x005F, codes stored as 16 bits, 0x80460002 for a NULL library, and the GetCharInfo fallback heights
+- **`h_FontSetResolution`** (`sceFont`): `sceFontSetResolution` (0x48293280)
+  - Limitation: the recorded values are reproduced; a pair with one bad value and NaN are refused without a measurement, and a closed library, which the recording still answers, stops by name
+  - Evidence: PSPAutotests tests/font/resolution.expected (e37443a6, recorded on a PSP): 1 and infinity answer 0, -1, 0, -1/128 and -infinity 0x80460003, a NULL library 0x80460002
+  - Evidence: tests/native/hle_thread_selftest.c:test_font_measured_contract
 - **`h_GeBreak`** (`sceGe`): `sceGeBreak` (0xb448ec0d)
   - Limitation: models synchronous display list pause (mode 0) and queue reset (mode 1); argument and parameter buffer inspection are K1/read checked only, asynchronous hardware command boundary timing remains unmodeled (#341); PSP-measured in the eligible PSP-GE-CONTROL-001 2026-10-15 re-run: the 0x80000020 no-active-list result, the invalid-mode result 0x80000107 (mode -1 only), the mode 0 queue id and the paused sync statuses (4, 2) for a list broken mid-draw, the mode 1 result 0 with one list stalled at its start, and the 0x80000100 sync result for a list the reset removed; a list enqueued with no stall address completes inside sceGeListEnQueue, so the runtime cannot reproduce the mid-draw break and returns 0x80000020 with sync peeks of 0 on that sequence; breaking a stalled list, a mode 1 reset of a paused list and modes above 1 are unmeasured and follow the same codes
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_break_continue
@@ -394,15 +628,27 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: resumes a paused display list using the synchronous GE runner; hardware timing and multi-queue priority ordering remain unmodeled (#341); the 0 result when no list is paused is PSP-measured (PSP-GE-CONTROL-001, eligible 2026-10-15 re-run)
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_break_continue
 - **`h_GeDrawSync`** (`sceGe`): `sceGeDrawSync` (0xb287bd61)
-  - Limitation: the mode 1 peeks (paused 2, stalled 3, 0 after a reset) and the 0x80000107 for modes 2 and -1 are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the mode 0 wait frees completed lists' slots, so their peeks read 0x80000100 afterwards (measured); after a reset of a stalled list the PSP's mode 0 returned in some launches and did not return in others, and the runtime returns
+  - Limitation: the mode 1 peeks (paused 2, stalled 3, 0 after a reset) and the 0x80000107 for modes 2 and -1 are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the mode 0 wait frees completed lists' slots, so their peeks read 0x80000100 afterwards (measured); after a reset of a stalled list the PSP's mode 0 returned in some launches and did not return in others, and the runtime returns. The wait returns 0x80020064 in a finish callback or VBLANK handler and 0x800201A7 on a thread with dispatch or interrupts suspended.
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-GE-CONTROL-001: ge-draw-sync-paused, ge-draw-sync-cancelled, ge-list-dequeue-stalled)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-GE-SYNC-001: ge-sync-invalid-mode, ge-list-sync-after-draw-wait, ge-draw-sync-after-reset-wait)
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_break_continue
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_blocking_sync_waits_for_stalled_list
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_sync_ids_match_psp
+  - Evidence: pspautotests tests/gpu/ge/intrsuspend and tests/intr/waits.expected
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_sync_in_handlers
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_wait_refused_with_dispatch_or_interrupts_suspended
 - **`h_GeEdramSetAddrTranslation`** (`sceGe`): `sceGeEdramSetAddrTranslation` (0xb77905ea)
   - Limitation: replacement-width returns and restoration to boot width 1024 are measured; width 0 as an input, unsupported-width error 0x80000107 (a project choice), and applying the setting to actual GE address translation are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-GE-EDRAM-001: initial width, 512/1024/2048/4096 replacements, restore and final query)
+- **`h_GeGetCmd`** (`sceGe`): `sceGeGetCmd` (0xdc93cfef)
+  - Limitation: commands run by a list read back as whole words, and an index outside 0..255 is refused, as recorded; a command no list has run yet reads as its command byte with data 0, and that and readings while a list runs are not measured
+  - Evidence: PSPAutotests tests/gpu/ge/get.expected (e37443a6, recorded on a PSP): the values set by a list read back; an index below 0 or above 255 answers 0x80000102
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_guest_sentinel
+- **`h_GeGetMtx`** (`sceGe`): `sceGeGetMtx` (0x57c8945b)
+  - Limitation: an output that cannot be written stops by name (the PSP crashes on a NULL one); what more than 16 data words do to the read-back of the world, view and texture matrices is unmeasured, and so is whether the projection the GE draws with wraps as its read-back does (here it drops the 17th word)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-matrix-*)
+  - Evidence: PSPAutotests tests/gpu/ge/get.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): the values of all 12 matrices after more data words than each holds, and 0x80000102 for types -1 and 12
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_get_matrix
 - **`h_GeListDeQueue`** (`sceGe`): `sceGeListDeQueue` (0x5fb86ab0)
   - Limitation: a stalled list returns BUSY (0x80000021) and stays queued (PSP-GE-CONTROL-001), and so does a completed list until a sceGeDrawSync(0) frees it; an unknown id is 0x80000100 (PSP-GE-SYNC-001, measured); a queued list that has not started is removed and its waiters released, and a freed slot is 0x80000100, following uofw src/kd/ge/ge.c (unmeasured)
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_break_continue
@@ -417,12 +663,15 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 - **`h_GeListEnQueueHead`** (`sceGe`): `sceGeListEnQueueHead` (0x1c0d95a6)
   - Limitation: idle-list execution follows the shared enqueue path; head ordering is refused while a list is stalled, and asynchronous queue behavior remains unmodeled
 - **`h_GeListSync`** (`sceGe`): `sceGeListSync` (0x03444eb4)
-  - Limitation: the syncType 1 peeks (paused 4, stalled 3, 0x80000100 for an unknown id, a reset-removed list or a list after a sceGeDrawSync(0)), the 0x80000107 for other sync types and the syncType 0 results (0 at once for a completed list, no return for a list a reset removed) are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the queued peek 1 follows uofw unmeasured; a completed list's peek before any sceGeDrawSync(0) read 0 in one PSP launch and often 0x80000100 in others, and the runtime keeps 0 until a sceGeDrawSync(0); command-boundary timing is not measured
+  - Limitation: the syncType 1 peeks (paused 4, stalled 3, 0x80000100 for an unknown id, a reset-removed list or a list after a sceGeDrawSync(0)), the 0x80000107 for other sync types and the syncType 0 results (0 at once for a completed list, no return for a list a reset removed) are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the queued peek 1 follows uofw unmeasured; a completed list's peek before any sceGeDrawSync(0) read 0 in one PSP launch and often 0x80000100 in others, and the runtime keeps 0 until a sceGeDrawSync(0). Command-boundary timing is not measured. The wait returns 0x80020064 in a finish callback or VBLANK handler and 0x800201A7 on a thread with dispatch or interrupts suspended.
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-GE-CONTROL-001: ge-list-sync-paused, ge-list-sync-cancelled, ge-list-dequeue-stalled)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-GE-SYNC-001: ge-list-sync-unknown-poll, ge-sync-invalid-mode, ge-list-sync-cancelled-wait, ge-list-sync-stale-wait, ge-list-sync-after-draw-wait)
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_break_continue
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_blocking_sync_waits_for_stalled_list
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_sync_ids_match_psp
+  - Evidence: pspautotests tests/gpu/ge/intrsuspend and tests/intr/waits.expected
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_sync_in_handlers
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_wait_refused_with_dispatch_or_interrupts_suspended
 - **`h_GeListUpdateStallAddr`** (`sceGe`): `sceGeListUpdateStallAddr` (0xe0d68148)
   - Limitation: a list the runtime already ran to its END returns 0 as a deliberate no-op (a GU ring buffer issues one update per chunk), where the 'Completed' cell returns 0x80000020; the 'Same stackAddr' cells that depend on the compiled SDK version are not compared (#341)
   - Evidence: PSPAutotests tests/gpu/ge/queue.expected (2ed7c9c5, recorded on a PSP): an id naming no list (0, or a dequeued list) returns 0x80000100, updating an enqueued list returns 0
@@ -452,16 +701,218 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: reports the modeled accessory state, 0 by default as measured twice on the oracle console; the accessory state during that run was not recorded, so the value with a remote attached is not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-001: hprm-remote-first, hprm-remote-second)
   - Evidence: tests/native/hle_thread_selftest.c:test_td24b_cheap_hle_batch
+- **`h_HprmLatch`** (`sceHprm`): `sceHprmPeekLatch` (0x2bcec83e), `sceHprmReadLatch` (0x40d2f9f0)
+  - Limitation: measured with no remote plugged in, the only state the runtime has; the answer to an output that cannot be written is not measured
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-peek-latch-*, hk-read-latch-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_hprm_latches
 - **`h_HprmPeekCurrentKey`** (`sceHprm`): `sceHprmPeekCurrentKey` (0x1910b327)
   - Limitation: measured with no remote plugged in, the only state the runtime has; the answer to an output that cannot be written is not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-key-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_hprm_current_key
+- **`h_HttpAddExtraHeader`** (`sceHttp`): `sceHttpAddExtraHeader` (0x3eaba285)
+  - Limitation: offline only; calls before sceHttpInit stop by name; adding a name that is already there stops, because what the mode argument does is not measured
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpCreateConnection`** (`sceHttp`): `sceHttpCreateConnection` (0x8eefd953)
+  - Limitation: offline only; calls before sceHttpInit stop by name; an unreadable or empty host stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpCreateConnectionWithURL`** (`sceHttp`): `sceHttpCreateConnectionWithURL` (0xcdf8ecb9)
+  - Limitation: offline only; calls before sceHttpInit stop by name; a URL without a scheme stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpCreateRequest`** (`sceHttp`): `sceHttpCreateRequest` (0x47347b50)
+  - Limitation: offline only; calls before sceHttpInit stop by name; any method is accepted (recorded); an unreadable path stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpCreateRequestWithURL`** (`sceHttp`): `sceHttpCreateRequestWithURL` (0xb509b09e)
+  - Limitation: offline only; calls before sceHttpInit stop by name; any method is accepted (recorded); an unreadable path stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpCreateTemplate`** (`sceHttp`): `sceHttpCreateTemplate` (0x9b1f1f36)
+  - Limitation: offline only; calls before sceHttpInit stop by name; a NULL agent is PPSSPP-derived; the PSP's limit on templates is not measured and the 65th stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpDeleteConnection`** (`sceHttp`): `sceHttpDeleteConnection` (0x5152773b)
+  - Limitation: offline only; calls before sceHttpInit stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpDeleteHeader`** (`sceHttp`): `sceHttpDeleteHeader` (0x15540184)
+  - Limitation: offline only; calls before sceHttpInit stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpDeleteRequest`** (`sceHttp`): `sceHttpDeleteRequest` (0xa5512e01)
+  - Limitation: offline only; calls before sceHttpInit stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpDeleteTemplate`** (`sceHttp`): `sceHttpDeleteTemplate` (0xfcf8c055)
+  - Limitation: offline only; calls before sceHttpInit stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpDisableAuth`** (`sceHttp`): `sceHttpDisableAuth` (0xae948fee)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpDisableCache`** (`sceHttp`): `sceHttpDisableCache` (0xccbd167a)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpDisableCookie`** (`sceHttp`): `sceHttpDisableCookie` (0x0b12abfb)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpDisableKeepAlive`** (`sceHttp`): `sceHttpDisableKeepAlive` (0xc7ef2559)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpDisableRedirect`** (`sceHttp`): `sceHttpDisableRedirect` (0x1a0ebb69)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpEnableAuth`** (`sceHttp`): `sceHttpEnableAuth` (0x9fc5f10d)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpEnableCache`** (`sceHttp`): `sceHttpEnableCache` (0x59e6d16f)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpEnableCookie`** (`sceHttp`): `sceHttpEnableCookie` (0x0dafa58f)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpEnableKeepAlive`** (`sceHttp`): `sceHttpEnableKeepAlive` (0x78a0d3ec)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpEnableRedirect`** (`sceHttp`): `sceHttpEnableRedirect` (0x0809c831)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpEnd`** (`sceHttp`): `sceHttpEnd` (0xd1c8945e)
+  - Limitation: 0 with every id deleted is recorded; End without Init or with an id alive is PPSSPP-derived and logged once
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpEndCache`** (`sceHttp`): `sceHttpEndCache` (0x78b54c09)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0; nothing is prepared or saved, because no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpGetAllHeader`** (`sceHttp`): `sceHttpGetAllHeader` (0xdb266ccf)
+  - Limitation: offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpGetContentLength`** (`sceHttp`): `sceHttpGetContentLength` (0x0282a3bd)
+  - Limitation: offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpGetStatusCode`** (`sceHttp`): `sceHttpGetStatusCode` (0x4cc7d78f)
+  - Limitation: offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpInit`** (`sceHttp`): `sceHttpInit` (0xab1abe07)
+  - Limitation: 0 after sceNetInit is recorded; a second Init is PPSSPP-derived; Init without core Net, or with a size below 1, stops by name; no memory is taken; unloading its module without an End ends the library too (assumed, not measured)
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpInitCache`** (`sceHttp`): `sceHttpInitCache` (0xa6800c34)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0; nothing is prepared or saved, because no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpLoadSystemCookie`** (`sceHttp`): `sceHttpLoadSystemCookie` (0xf1657b22)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpReadData`** (`sceHttp`): `sceHttpReadData` (0xedeeb999)
+  - Limitation: offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpSaveSystemCookie`** (`sceHttp`): `sceHttpSaveSystemCookie` (0x76d1363b)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0; nothing is prepared or saved, because no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpSendRequest`** (`sceHttp`): `sceHttpSendRequest` (0xbb70706f)
+  - Limitation: always 0x80410402 and never sent, logged each time; recorded with http and a host name; a numeric host stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpSetConnectTimeOut`** (`sceHttp`): `sceHttpSetConnectTimeOut` (0x8acd1f73)
+  - Limitation: offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpSetRecvTimeOut`** (`sceHttp`): `sceHttpSetRecvTimeOut` (0x1f0fc3e3)
+  - Limitation: offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpSetResolveRetry`** (`sceHttp`): `sceHttpSetResolveRetry` (0x03d9526f)
+  - Limitation: offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpSetResolveTimeOut`** (`sceHttp`): `sceHttpSetResolveTimeOut` (0x47940436)
+  - Limitation: offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpSetSendTimeOut`** (`sceHttp`): `sceHttpSetSendTimeOut` (0x9988172d)
+  - Limitation: offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP)
+- **`h_HttpsDisableOption`** (`sceHttps`): `sceHttpsDisableOption` (0xb3faf831)
+  - Limitation: PPSSPP-derived, not PSP-measured, its argument included, and logged once: 0; no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpsEnd`** (`sceHttps`): `sceHttpsEnd` (0xf9d8eb63)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpsInit`** (`sceHttps`): `sceHttpsInit` (0xe4d21302)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_HttpsInitWithPath`** (`sceHttps`): `sceHttpsInitWithPath` (0x68ab0f86)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0; nothing is prepared or saved, because no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+- **`h_HttpsLoadDefaultCert`** (`sceHttps`): `sceHttpsLoadDefaultCert` (0x87797bdd)
+  - Limitation: PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (psphttp.h: 0 on success)
+- **`h_ImposeGetLanguageMode`** (`sceImpose`): `sceImposeGetLanguageMode` (0x24fd7bcf)
+  - Limitation: no PSP measurement: reports the language and confirm button of the system settings, or the pair last set; an unwritable pointer is skipped and the call answers 0
+  - Evidence: public ABI (PSPSDK pspimpose_driver.h: sceImposeGetLanguageMode)
+  - Evidence: tests/native/hle_thread_selftest.c:test_impose_language_mode_pair
+- **`h_ImposeSetLanguageMode`** (`sceImpose`): `sceImposeSetLanguageMode` (0x36aa6e91)
+  - Limitation: no PSP measurement: stores any language and button value without a range check, and no menu reads it
+  - Evidence: public ABI (PSPSDK pspimpose_driver.h: sceImposeSetLanguageMode)
+  - Evidence: tests/native/hle_thread_selftest.c:test_impose_language_mode_pair
+- **`h_IoAssign`** (`sceIo`): `sceIoAssign` (0xb2a628c1)
+  - Limitation: no PSP measurement: only the Memory Stick's fatms0: name is mounted, read and write; names assigned from boot, malformed names and kernel pointers are refused with the kernel's codes, and any other mount is refused by name with 0x80010086
+  - Evidence: public ABI (PSPSDK pspiofilemgr.h: sceIoAssign)
+  - Evidence: tests/native/hle_thread_selftest.c:test_io_assign_through_syscall
 - **`h_IoChangeAsyncPriority`** (`sceIo`): `sceIoChangeAsyncPriority` (0xb293727f)
   - Limitation: priority selects queued host requests, but PSP priority ordering and its interaction with callbacks are not hardware-measured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
 - **`h_IoChdir`** (`sceIo`): `sceIoChdir` (0x55f4717d)
-  - Limitation: the modeled current directory is per-thread and resolves contained Memory Stick paths; PSP behavior for other devices is not established
+  - Limitation: the modeled current directory is per-thread; the disc and the unpacked files take the Memory Stick's rule for '.' and '..', and PSP behavior for other devices, and for a path that climbs above its device, is not established
+  - Evidence: PSPAutotests tests/io/cwd/cwd.expected (recorded on a PSP): on ms0, '.', '..' and repeated slashes are resolved, and a missing folder is an error
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
+  - Evidence: tests/native/hle_thread_selftest.c:test_folder_calls_agree_between_places
 - **`h_IoChstat`** (`sceIo`): `sceIoChstat` (0xb8a740f4)
   - Limitation: only the mode field is supported; attribute, size, and timestamp fields fail closed with IO_CHSTAT_NON_MODE_FIELDS
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
@@ -481,9 +932,11 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 - **`h_IoDevctl`** (`sceIo`): `sceIoDevctl` (0x54f5fb11)
   - Limitation: Memory Stick insert/eject callbacks, including the mscmhc0: 0x02015804/0x02015805 forms, are notified once, with argument 1, when registered; no later insert or eject event exists, and the 32-entry bound, duplicate entries and 0x80010016 refusals follow PPSSPP's model, not a hardware measurement (#1378); the GETDEV capacity is a project-chosen view (65535 clusters of 32 KiB, one short of 2 GiB, minus the Memory Stick folder's files, with at least 1.5 GiB shown free while the card has it) of a 32 GiB card that is the write limit, not a measured one (#2161, #3745, #5615)
 - **`h_IoDopen`** (`sceIo`): `sceIoDopen` (0xb29ddf9c)
-  - Limitation: the measured cells establish results and close outcomes for six fixed UMD/disc path calls only; directory contents/order, MS0 paths and general error precedence remain unmeasured (#341)
+  - Limitation: the measured cells establish results and close outcomes for six fixed UMD/disc path calls only, and the recording a missing Memory Stick folder; a missing folder on another device and a name that is a file answer an unmeasured error, and directory contents/order and general error precedence remain unmeasured (#341)
   - Evidence: tests/native/hle_thread_selftest.c:test_umd_io_console_model
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-UMDIO-001: io-dopen-0000..0005)
+  - Evidence: PSPAutotests tests/io/directory/directory.expected (recorded on a PSP): a missing folder, named relative to the current one, answers 0x80010002
+  - Evidence: tests/native/hle_thread_selftest.c:test_ms0_unified_namespace
 - **`h_IoDread`** (`sceIo`): `sceIoDread` (0xe3eb004c)
   - Limitation: the PSP lists '.' and '..' (with a 4096-byte '..'), upper-cases 8.3 names and fills times; the runtime's listing order, size of directory entries, names' case and timestamps are not compared, d_private is zeroed where a PSP leaves the caller's pointer, st_private[0] carries the LBA, and only ms0:, fatms0: and device-less listings take the FAT mode/attr: disc0 and flash0 listings keep their 0x124 mode bits, which no cell measures (#341)
   - Evidence: PSPAutotests tests/io/directory/directory.expected (2ed7c9c5, recorded on a PSP): a bad descriptor returns 0x80020323; tests/io/stat/stat.expected (1a9e6c31): the listing reports the same mode and attr as sceIoGetstat
@@ -493,9 +946,12 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: the pending interval is a deterministic synthetic import-boundary policy, not PSP-measured timing
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
 - **`h_IoGetstat`** (`sceIo`): `sceIoGetstat` (0xace946e8)
-  - Limitation: only the Memory Stick host leg is held to the recorded shape; the PSP's ctime/atime/mtime are written as zero, the ms0 volume root (0x80010016 on a PSP) and the disc, data-archive and flash0 legs have no recorded stat cell, and the SceIoStat pointer is not validated (#341)
+  - Limitation: only the Memory Stick host leg is held to the recorded shape; the PSP's ctime/atime/mtime are written as zero, the disc, data-archive and flash0 legs have no recorded stat cell, and the SceIoStat pointer is not validated (#341)
   - Evidence: PSPAutotests tests/io/stat/stat.expected (1a9e6c31, recorded on a PSP): an ms0 file reports mode 0x21ff attr 0x0020 and its size, a directory mode 0x11ff attr 0x0010, bytes [0..63] are written and st_private is left untouched
+  - Evidence: PSPAutotests tests/io/stat/stat.expected (1a9e6c31, recorded on a PSP): the ms0 volume root returns 0x80010016
+  - Evidence: PSP-3000 6.61, probe case hle-io-names (#5619, #5622): an ms0 folder or file named with a slash at the end returns 0x80010016
   - Evidence: tests/native/hle_thread_selftest.c:test_ms0_unified_namespace
+  - Evidence: tests/native/hle_thread_selftest.c:test_folder_calls_agree_between_places
 - **`h_IoIoctl`** (`sceIo`): `sceIoIoctl` (0x63632449)
   - Limitation: this status covers the sceIoIoctl cells of PSP-HLE-IO-SEEK-001 and PSP-HLE-IO-OPEN-001 only: on a probe-owned 16-byte Memory Stick file opened read-write, the seek 0x01010005 (a 16-byte record: the offset, a reserved word of 0, SEEK_SET; no output) to -1, 8, 16 and 32 from a position of 0, and the queries 0x01020004, 0x01020003, 0x01020006 and 0x01020007 (no input, an 8-byte output) from a position of 8 and 0x01030008 (no input, a 4-byte output) from a position of 0, each return 0x80020325 and change neither the position, the output nor the file; on disc0:/UMD_DATA.BIN opened read-only, from a position of 8, the same seek to -1 and to the size + 1 returns 0x80010005 and to the size returns 0, and the position query 0x01020004 with an 8-byte output returns 0 and writes only the low out word; PSP-HLE-IO-SEEK-001 recorded that on one PSP-3000 (system software 6.6.0 as reported by pspver) in one acceptance-eligible launch in the XMB context (boot 156, the probe built from 59520eb0, 2026-11-08), and the selftest makes the same calls through sr_syscall (test_io_memory_stick_cells_through_syscall for the Memory Stick file, a synthetic 2048-byte disc file for disc0:); the record publishes neither the low out word's value nor the position after a disc0: seek, so the selftest's positions are runtime checks; the selftest also runs Memory Stick offsets and buffer sizes the probe did not, which the runtime refuses the same way, unmeasured; PSP-HLE-IO-OPEN-001 measures on a read-only ms0: file that 0x01010005 with SEEK_CUR, SEEK_END, a nonzero reserved word and a short or missing input, 0x01020004 with a short output or an input, 0x01020007 with a short output, 0x01030008 with an input, and 0x01020001, 0x01020002, 0x01d20001, 0x01f30003 and 0x01f100a6 in one form each return 0x80020325 with the position and output unchanged; refusing every other form of these commands the same way, an unreadable pointer included, is inferred; it also measures 0x80020325 for the PGD commands 0x04100001, 0x04100002 and 0x04100010 on a file that is not a PGD, opened without the protected-file flag, where the runtime still gives its PPSSPP-derived PGD answers, because no cell measures a file opened with that flag; every other command (the DRM commands among them, PPSSPP-derived), other devices and files are not measured and not reviewed here; sceIoIoctlAsync is a separate handler (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-001: io-seek-ms-*, io-seek-umd-*)
@@ -564,6 +1020,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 - **`h_IoReadAsync`** (`sceIo`): `sceIoReadAsync` (0xa0b5a7c2)
   - Limitation: request completion uses a deterministic synthetic import-boundary scheduler; PSP timing and callback ordering remain unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
+- **`h_IoRename`** (`sceIo`): `sceIoRename` (0x779103a0)
+  - Limitation: Missing sources return 0x80010002. Wildcards return 0x80010016 and ms0 to host0 returns 0x80020322. Files and folders take the last part of the new name in their own folder. An occupied name, including their own, returns 0x80010011 (PSP-HLE-IO-NAMES-001, #5620). Combined errors, interrupts and suspended dispatch are unmeasured.
+  - Evidence: PSPAutotests tests/io/file/rename.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_fd_namespace
 - **`h_IoRmdir`** (`sceIo`): `sceIoRmdir` (0x1117c65f)
   - Limitation: empty-directory removal and nonempty refusal are tested with synthetic roots; PSP error precedence beyond those cases remains unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
@@ -573,6 +1033,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 - **`h_IoSync`** (`sceIo`): `sceIoSync` (0xab96437f)
   - Limitation: Memory Stick handles are flushed and synced; other devices and nonzero unknown arguments fail closed with IO_SYNC_DEVICE or IO_SYNC_ARGUMENT
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
+- **`h_IoUnassign`** (`sceIo`): `sceIoUnassign` (0x6d08a871)
+  - Limitation: no PSP measurement: removes a name the game assigned, whose paths then answer 0x80020321; a device assigned from boot is refused by name with 0x80010086
+  - Evidence: public ABI (PSPSDK pspiofilemgr.h: sceIoUnassign)
+  - Evidence: tests/native/hle_thread_selftest.c:test_io_assign_through_syscall
 - **`h_IoWaitAsync`** (`sceIo`): `sceIoWaitAsync` (0xe23eec33)
   - Limitation: the host operation runs when the guest waits; PSP blocking, wake, and callback interleaving remain unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
@@ -611,8 +1075,13 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: ordinary allocation, one finite timeout, one-waiter hand-off, delete wake, and measured block/status layout are covered; invalid output pointers, negative timeout handling, and multiple-waiter ordering are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 FPL cells)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001 FPL create, exhaustion, status, free and delete cells)
+- **`h_AllocateFplCB`** (`sceKernel`): `sceKernelAllocateFplCB` (0xe7282cb6)
+  - Limitation: the test pins the context refusal ahead of the pool lookup and an immediate allocation; the callback cells of the recording, timeouts and several waiters have no test through this NID
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad and a valid pool
+  - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): fpl block: release, delete, cancel and timeout around a callback
+  - Evidence: tests/native/hle_thread_selftest.c:test_allocate_fpl_context_precedence
 - **`h_AllocateVpl`** (`sceKernel`): `sceKernelAllocateVpl` (0xbed27435)
-  - Limitation: ordinary allocation, one finite timeout, measured pool accounting, one-waiter hand-off and the invalid sizes are covered; a request within the create size that no block can hold is refused with 0x800201B7 instead of waiting (unmeasured for the last 8 bytes below poolSize); invalid output pointers and fragmented-pool behaviour beyond the measured cases are not measured (#341)
+  - Limitation: hle-async-pools (#2397) records a timeout for the last eight sizes through poolSize and ILLEGAL_CONTEXT in an alarm. Invalid output pointers remain unmeasured
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 VPL cells)
   - Evidence: PSPAutotests tests/threads/vpl/allocate.expected (0 bytes, -1 bytes and more than the pool 0x800201B7)
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells
@@ -634,6 +1103,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 - **`h_CancelEventFlag`** (`sceKernel`): `sceKernelCancelEventFlag` (0xcd203292)
   - Limitation: the cited cell measures a blocked waiter's WAIT_CANCEL outcome after event cancellation; it does not establish the cancel call's return, pattern assignment, waiter-count output, unknown-ID behavior, pointer errors, or multiple-waiter ordering
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: event-cancel-before-deadline-late-dispatch returns WAIT_CANCEL to the waiter)
+- **`h_CancelFpl`** (`sceKernel`): `sceKernelCancelFpl` (0xa8aa591f)
+  - Limitation: a waiter that is running its callbacks is not parked and keeps its place in the queue (not measured); an unmapped count pointer stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_pool_cancel_autotest
+  - Evidence: PSPAutotests tests/threads/fpl/cancel.expected (49ed32cd, recorded on a PSP)
 - **`h_CancelMsgPipe`** (`sceKernel`): `sceKernelCancelMsgPipe` (0x349b864d)
   - Limitation: releases every active send and receive waiter with WAIT_CANCEL, writes both waiter counts and each timed waiter's remaining timeout and empties the buffer; a waiter paused inside a callback, the unknown-UID code and error precedence are not hardware measured (#1381)
   - Evidence: PSPAutotests tests/threads/msgpipe (cancel case: waiters released with WAIT_CANCEL, counts and remaining timeout written)
@@ -653,6 +1126,14 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/threads/vtimers/cancelhandler.expected at 2ed7c9c5 (clears the handler, keeps schedule and common, repeatable; from inside the timer's own handler 0x800201BF for that timer and 0x800201BE for uid 0)
   - Evidence: tests/native/hle_thread_selftest.c:test_vtimer_handler_registration_and_errors
   - Evidence: tests/native/hle_thread_selftest.c:test_vtimer_handler_catches_up_and_refuses_cancel_inside
+- **`h_CancelVpl`** (`sceKernel`): `sceKernelCancelVpl` (0x1d371b8a)
+  - Limitation: the time left of a cancelled timed wait is not recorded and not written; an unmapped count pointer stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_pool_cancel_autotest
+  - Evidence: PSPAutotests tests/threads/vpl/cancel.expected (49ed32cd, recorded on a PSP)
+- **`h_CancelWakeupThread`** (`sceKernel`): `sceKernelCancelWakeupThread` (0xfccfad26)
+  - Limitation: the recording covers thread 0 with one stored wakeup only; the unknown-thread code and clearing another thread's wakeups are source-tested, not measured
+  - Evidence: PSPAutotests tests/threads/callbacks/afterwait.expected (e37443a6, recorded on a PSP): one stored wakeup: the call with thread 0 returns 1
+  - Evidence: tests/native/hle_thread_selftest.c:test_cancel_wakeup_and_run_status_unknown_thread
 - **`h_ChangeCurrentThreadAttr`** (`sceKernel`): `sceKernelChangeCurrentThreadAttr` (0xea748e31)
   - Limitation: the accepted and refused attribute bits follow the recorded cells; a call from interrupt context is not measured (#341)
   - Evidence: PSPAutotests tests/threads/threads/change.expected (the sceKernelChangeCurrentThreadAttr blocks)
@@ -662,7 +1143,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/threads/threads/change.expected (unknown and deleted ids 0x80020198; created and finished threads 0x800201a2; priorities outside 0x08-0x77 0x80020193 with the priority unchanged; priority 0 takes the caller's)
   - Evidence: tests/native/hle_thread_selftest.c:test_change_thread_priority_contract
 - **`h_CheckCallback`** (`sceKernel`): `sceKernelCheckCallback` (0x349d6d6c)
-  - Limitation: the result and the slot-order dispatch follow the recorded cells; nested and recursive dispatch and a check from interrupt context are not measured (#341)
+  - Limitation: the result and the slot-order dispatch follow the recorded cells; a check inside one of the thread's own callbacks returns 0x80020064 and runs nothing (pspautotests tests/threads/callbacks/nested, issue #5681); callback-aware waits inside a callback and a check from interrupt context are not reviewed here (#341)
   - Evidence: PSPAutotests tests/threads/callbacks/check.expected (0 with none pending; 1 with one or two pending, run in slot order; 0 from a thread whose callbacks are not pending)
   - Evidence: tests/native/hle_thread_selftest.c:test_callback_check_pump_services_pending_in_slot_order
 - **`h_CheckThreadStack`** (`sceKernel`): `sceKernelCheckThreadStack` (0xd13bde95)
@@ -700,9 +1181,8 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_evf_create_and_refer
   - Evidence: tests/native/hle_thread_selftest.c:test_sync_objects_past_the_old_table
 - **`h_CreateFpl`** (`sceKernel`): `sceKernelCreateFpl` (0xc07bb470)
-  - Limitation: valid pool creation, block size 0 and a pool the partition cannot hold are measured; a block count of 0 still becomes 1, and partition, attribute and option error precedence need separate evidence
+  - Limitation: hle-async-pools (#2397) records zero blocks as illegal, four-byte minimum alignment and the kernel option address error. Option sizes 5 and 6 and error precedence are unmeasured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-create and valid pool status/allocation cells)
-  - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics: FPL blocks are blockSize apart)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-002: block size 0 is 0x800201B7, a 0x7FFFFFFF-byte block 0x80020190)
 - **`h_CreateLwMutex`** (`sceKernel`): `sceKernelCreateLwMutex` (0x19cff145)
   - Limitation: the cells cover recursive and non-recursive initialization, workarea fields, and one waiter hand-off; invalid workareas, unsupported attribute bits, negative counts, option data, and multi-waiter ordering are not established
@@ -721,7 +1201,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: CreateSema accepts init greater than max and max zero, and rejects invalid attributes)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B2-01: CancelSema restores the create-time initial count)
 - **`h_CreateThread`** (`sceKernel`): `sceKernelCreateThread` (0x446d8de6)
-  - Limitation: the argument checks above match the recorded cells one argument at a time; which error wins when several arguments are wrong is not measured, kernel-mode creates (priority under 8) are not modelled, the entry check is only 'readable guest memory', the SceKernelThreadOptParam in $t1 is ignored, and the 'Create 1024' cell (a PSP fails the 29th 1 MiB stack with 0x80020190) is not reproduced because the stack arena's capacity differs (#341)
+  - Limitation: the argument checks above match the recorded cells one argument at a time; which error wins when several arguments are wrong is not measured, kernel-mode creates (priority under 8) are not modelled, a create from the thread that suspended dispatch turns dispatch back on (pspautotests tests/threads/scheduling/dispatch, issue #5681), one inside an interrupt or GE handler, or from another thread, is not recorded and leaves it off, the entry check is only 'readable guest memory', the SceKernelThreadOptParam in $t1 is ignored, and the 'Create 1024' cell (a PSP fails the 29th 1 MiB stack with 0x80020190) is not reproduced because the stack arena's capacity differs (#341)
   - Evidence: PSPAutotests tests/threads/threads/create.expected (2ed7c9c5, recorded on a PSP): NULL name 0x80020001, a 64-character name cut to 31, attribute bits outside 0xf8f060ff 0x80020191, stack under 0x200 0x80020194, 0x01000001 rounded to 0x01000100, priority outside 8..0x77 0x80020193, NULL entry creates, 0xDEADBEEF entry 0x800200D3, two threads with one name
   - Evidence: tests/native/hle_thread_selftest.c:test_create_thread_contract
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: CreateThread with a NULL entry returned a UID)
@@ -737,7 +1217,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 - **`h_CreateVTimer`** (`sceKernel`): `sceKernelCreateVTimer` (0x20fff560)
   - Limitation: the option struct is ignored, as on a PSP (pspautotests vtimers/create.expected at 2ed7c9c5, recorded on a PSP: every declared size creates the same timer), and an unreadable one stops the run by name; 64 creates in a row are measured (PSP-HLE-VTIMER-003), so the table holds 64, while the same PSP-recorded output shows 1024 creates succeed; a NULL name is accepted here, where that output shows 0x80020001; the no-slot code 0x80020190 is unmeasured; the microsecond unit is consistent with PSP-HLE-VTIMER-002, not a precise rate measurement (#325)
 - **`h_CreateVpl`** (`sceKernel`): `sceKernelCreateVpl` (0x56c039b5)
-  - Limitation: valid pool creation and measured accounting are covered; the handler maps size zero to VPL_EXHAUSTED and ignores the partition argument, but the cited valid-pool cells do not establish those edge results or option behavior; a pool the partition cannot hold returns NO_MEMORY as pspautotests threads/vpl/create.expected records
+  - Limitation: hle-async-pools (#2397) records zero size as illegal and rounding up to eight bytes. Partition and option handling remain unmeasured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01 and PSP-B2-01: valid VPL creation, accounting, allocation, and deletion)
 - **`h_DcacheRangeMaintenance`** (`sceKernel`): `sceKernelDcacheWritebackRange` (0x3ee30821), `sceKernelDcacheInvalidateRange` (0xbfa98062)
   - Limitation: guest RAM is one coherent array, so the post-maintenance words the cells check are met, but the pre-maintenance contrast words (an uncached read before writeback, a stale cached read before invalidate) are not reproduced; a title that reads stale data through the cached alias is outside this model
@@ -747,6 +1227,26 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: this status covers the PSP-CACHE-001 cache-wball cell only: after 0xDEADBEEF is stored through the cached address of the second word of a 64-byte-aligned buffer, sceKernelDcacheWritebackAll() returns to its caller and the same word read through the uncached alias (the address with 0x40000000 set) is 0xDEADBEEF; PSP-CACHE-001 recorded that on one PSP-3000 (system software 6.61, ARK-5.1.0) in the 2026-10-10 campaign launch of f6ccfb33 and again in the acceptance-eligible 2026-10-15 requalification launch of f2d6c91a, and the selftest makes the same store, call and read through sr_syscall; the probe discards the call's return value, so the 0 the runtime returns is not measured; guest RAM is one coherent array here, so the alias reads the stored word whatever this call does, and the only handler behaviour the selftest can check is that the call comes back without a named stop; the renderer notice the handler sends, lines other than the probe's, and data the cache would have held stale are not measured and not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-CACHE-001: cache-wball)
   - Evidence: tests/native/hle_thread_selftest.c:test_dcache_writeback_all_cached_store_reaches_the_uncached_alias
+- **`h_DcacheWritebackInvalidateAll`** (`sceKernel`): `sceKernelDcacheWritebackInvalidateAll` (0xb435dec5)
+  - Limitation: the return value is recorded; guest memory is one coherent array, so no line is written back or dropped, and the test pins the renderer notice, a project behavior
+  - Evidence: PSPAutotests tests/misc/dcache.expected (e37443a6, recorded on a PSP): sceKernelDcacheWritebackInvalidateAll returns 0
+  - Evidence: tests/native/hle_thread_selftest.c:test_dcache_maintenance_notifies_renderer
+- **`h_DcacheWritebackInvalidateRange`** (`sceKernel`): `sceKernelDcacheWritebackInvalidateRange` (0x34b9fa9e)
+  - Limitation: a valid range returns 0 as recorded; a size with the top bit set answers 0 here where the PSP recorded 0x80000104; guest memory is one coherent array, so no line is written back or dropped
+  - Evidence: PSPAutotests tests/misc/dcache.expected (e37443a6, recorded on a PSP): 0 for NULL, a valid range and a size of 0x7FFFFFFF; 0x80000104 for a size with the top bit set
+  - Evidence: tests/native/hle_thread_selftest.c:test_dcache_maintenance_notifies_renderer
+- **`h_DelaySysClockThread`** (`sceKernel`): `sceKernelDelaySysClockThread` (0xbd123d9e)
+  - Limitation: waits the full 64-bit microsecond value; the context refusal is recorded, the NULL pointer's 0x800200D3 and the delay's length are source-tested, not measured
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled
+  - Evidence: public ABI (PSPSDK pspthreadman.h: sceKernelDelaySysClockThread, a SceKernelSysClock pointer)
+  - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
+  - Evidence: tests/native/hle_thread_selftest.c:test_issue339_sysclock_delay_dispatch
+- **`h_DelaySysClockThreadCB`** (`sceKernel`): `sceKernelDelaySysClockThreadCB` (0x1181e963)
+  - Limitation: runs a pending callback, then waits the full duration; the context refusal is recorded, the callback order and the delay's length are source-tested, not measured
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled
+  - Evidence: public ABI (PSPSDK pspthreadman.h: sceKernelDelaySysClockThreadCB, a SceKernelSysClock pointer)
+  - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
+  - Evidence: tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch
 - **`h_DelayThread`** (`sceKernel`): `sceKernelDelayThread` (0xceadeb47)
   - Limitation: a zero delay returning 0 without yielding to an equal-priority ready thread or dispatching a pending callback is measured; nonzero delays block for the modeled microsecond duration, whose rounding and wake latency are not measured (#325)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-KERNEL-002: delay-thread-zero)
@@ -778,6 +1278,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/threads/msgpipe/delete.expected at 2ed7c9c5 (NULL, invalid and deleted ids 0x8002019E; blocked receivers and senders leave with 0x800201B5)
   - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_delete_unknown_ids
   - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_callback_and_delete
+- **`h_DeleteMutex`** (`sceKernel`): `sceKernelDeleteMutex` (0xf8170fbe)
+  - Limitation: the recorded id refusals, the waiter's wake code and the switch to a higher-priority waiter are reproduced; PSP-MUTEX-001 calls it only as teardown and publishes no result; several waiters, interrupt context and a delete from a callback are not measured
+  - Evidence: PSPAutotests tests/threads/mutex/delete.expected (e37443a6, recorded on a PSP): NULL, invalid and deleted ids 0x800201C3; a blocked waiter leaves with 0x800201B5, and a higher-priority one runs before the delete returns
+  - Evidence: tests/native/hle_thread_selftest.c:test_mutex_departure_schedules_released_waiter
 - **`h_DeleteSema`** (`sceKernel`): `sceKernelDeleteSema` (0x28b6489c)
   - Limitation: a valid delete with one waiter and the unknown-semaphore code are covered; no-waiter behavior, multiple-waiter ordering, and interrupt-context precedence are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01 and PSP-B2-01: unknown semaphore ID and deleting a waited-on semaphore)
@@ -790,7 +1294,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells
   - Evidence: tests/native/hle_thread_selftest.c:test_tlspl_full_pool_waits
 - **`h_DeleteVTimer`** (`sceKernel`): `sceKernelDeleteVTimer` (0x328f9e52)
-  - Limitation: delete of a stopped timer returns 0 (PSP-HLE-VTIMER-002) and a second delete returns 0x800201BE (PSP-HLE-VTIMER-001, -003); interrupt-context placement unmeasured (#325)
+  - Limitation: delete of a stopped timer returns 0 (PSP-HLE-VTIMER-002) and a second delete returns 0x800201BE (PSP-HLE-VTIMER-001, -003); inside an interrupt handler it returns 0x80020064, uid 0 too (pspautotests tests/threads/vtimers/interrupt, issue #5681); the same answer inside a GE finish or signal handler is inferred from the GE interrupt, not recorded (#325)
 - **`h_DeleteVpl`** (`sceKernel`): `sceKernelDeleteVpl` (0x89b3d48c)
   - Limitation: valid deletion with allocated blocks is covered; deletion with blocked waiters, unknown IDs, arbitrary fragmentation, and invalid-free precedence are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: valid VPL deletion while blocks are held)
@@ -813,9 +1317,15 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 - **`h_ExitThread`** (`sceKernel`): `sceKernelExitThread` (0xaa73c935)
   - Limitation: worker ExitThread status and WaitThreadEnd/ReferThreadStatus outcomes are covered for four values; main/launcher teardown, callbacks during exit, and other thread roles are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-THREAD-EXIT-001: ED-X77, ED-X00, ED-XNEG, and ED-XERR)
+- **`h_ExtendThreadStack`** (`sceKernel`): `sceKernelExtendThreadStack` (0xbc80ec7c)
+  - Limitation: the return to the first stack and the first $sp are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, sceKernelExtendThreadStack), and logged once per run; a NULL function, a fifth nested call and a call from an interrupt handler or with no current thread stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_extend_thread_stack_autotest
+  - Evidence: PSPAutotests tests/threads/threads/extend.expected (49ed32cd, recorded on a PSP)
 - **`h_FreeFpl`** (`sceKernel`): `sceKernelFreeFpl` (0xf6414a71)
-  - Limitation: valid block frees and resulting free counts are covered; invalid, unaligned, repeated, or foreign-pool frees and waiter ordering are not established by the cited cells
+  - Limitation: valid block frees, resulting free counts and the recorded refusals are covered; that every address with bit 31 set answers as 0xDEADBEEF does is inferred; an address inside a block or in another pool (0x800201B6 here, as recorded for a VPL), a kernel address together with an unknown pool, and waiter ordering are not established by the cited cells
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-free-a, fpl-free-b, and status after free)
+  - Evidence: PSPAutotests tests/threads/fpl/free.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): an address that is no held block 0x800201B6, 0xDEADBEEF 0x800200D3, an unknown pool 0x8002019D
+  - Evidence: tests/native/hle_thread_selftest.c:test_pool_free_of_a_bad_pointer
 - **`h_FreeMemoryBlock`** (`sceKernel`): `sceKernelFreeMemoryBlock` (0x50f61d8a)
   - Limitation: releases UIDs created by the modeled Low allocation path; invalid-UID result is source-tested but not hardware measured
 - **`h_FreePartitionMemory`** (`sceKernel`): `sceKernelFreePartitionMemory` (0xb6d61d02)
@@ -830,8 +1340,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/threads/tls/priority.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): waiting threads receive the freed block in arrival order, or by priority with attribute 0x100, and the status right after the free counts it as held
   - Evidence: tests/native/hle_thread_selftest.c:test_tlspl_full_pool_waits
 - **`h_FreeVpl`** (`sceKernel`): `sceKernelFreeVpl` (0xb736e9ff)
-  - Limitation: valid frees under the measured pool accounting are covered; invalid IDs/addresses, misalignment, arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established
+  - Limitation: hle-async-pools (#2397) confirms invalid frees and ILLEGAL_CONTEXT in an alarm. The kernel address rule is inferred from 0xDEADBEEF. Unaligned frees can crash the PSP
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: VPL pool accounting, allocation placement, and free sequence)
+  - Evidence: PSPAutotests tests/threads/vpl/free.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): an address that is no held block of the pool 0x800201B6, 0xDEADBEEF 0x800200D3 even with an unknown pool, an unknown pool 0x8002019C
+  - Evidence: tests/native/hle_thread_selftest.c:test_pool_free_of_a_bad_pointer
 - **`h_GetBlockHeadAddr`** (`sceKernel`): `sceKernelGetBlockHeadAddr` (0x9d9a5ba1)
   - Limitation: returns a live block's base and 0 for a freed, zero or unknown UID, as recorded; block placement itself follows the runtime allocator, whose Low, High, LowAligned and HighAligned placement in the user partition follows the PSP-3000 measurements PSP-KERNEL-PARTITION-001, -002 and -003 (fragmented free memory included); LowAligned's 256-byte minimum and where an alignment of 0x1000000 places a block are inferred, not measured (sceKernelAllocPartitionMemory stays unreviewed)
   - Evidence: PSPAutotests tests/sysmem/partition.expected at 2ed7c9c5 (Get deleted, NULL and invalid all 00000000)
@@ -841,8 +1353,26 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: the recorded counts are reproduced (#341)
   - Evidence: PSPAutotests tests/threads/callbacks/count.expected
   - Evidence: tests/native/hle_thread_selftest.c:test_callback_object_cells
+- **`h_GetCompiledSdkVersion`** (`sceKernel`): `sceKernelGetCompiledSdkVersion` (0xfc114573)
+  - Limitation: returns the number the last Set call stored; the value before any Set call is 0 here and not measured
+  - Evidence: tests/native/hle_thread_selftest.c:test_kernel_import_sweep_memory_blocks_and_sdk_alias
+  - Evidence: PSPAutotests tests/misc/sdkver.expected (49ed32cd, recorded on a PSP)
+- **`h_GetGPI`** (`sceKernel`): `sceKernelGetGPI` (0x37fb5c42)
+  - Limitation: no PSP measurement: a retail PSP has no input switches connected, so the value is 0
+  - Evidence: public ABI (PSPSDK psputils.h: sceKernelGetGPI)
+  - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
 - **`h_GetMemoryBlockAddr`** (`sceKernel`): `sceKernelGetMemoryBlockAddr` (0xdb83a952)
   - Limitation: resolves UIDs created by the modeled Low allocation path; output-pointer and unknown-UID results are source-tested but not hardware measured
+- **`h_GetModuleId`** (`sceKernel`): `sceKernelGetModuleId` (0xf0a26395)
+  - Limitation: the caller is found by its return address, as the recording's child is; a call from code no module owns answers 0x8002012E, which is not measured
+  - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): a call from a child module's code answers the child
+  - Evidence: tests/native/hle_thread_selftest.c:test_module_id_queries_resolve_owning_module
+- **`h_GetModuleIdByAddress`** (`sceKernel`): `sceKernelGetModuleIdByAddress` (0xd8b73127)
+  - Limitation: owned, unowned, unloaded and kernel addresses follow the recordings; the main program is found by its whole image, whose ends are not measured
+  - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): an address in a module's text answers that module, one past its end or 0 answers 0x8002012E, a kernel address 0x800200D3
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-id-no-module, mc-id-by-address, mc-unload-loaded)
+  - Evidence: tests/native/hle_thread_selftest.c:test_module_id_queries_resolve_owning_module
 - **`h_GetModuleIdList`** (`sceKernel`): `sceKernelGetModuleIdList` (0x644395e2)
   - Limitation: lists only the main module and the modules the runtime loaded (a PSP also lists firmware modules), main first and then in load order, an order that is not measured; the recorded 0x800200D3 covers a NULL pointer and one whose address, end or size has bit 31 set, of which the recording has 0x88000000; a count pointer or buffer that passes that check and is not guest memory has no recorded cell and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_imports_20261102_measured_contracts
@@ -863,6 +1393,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: the value is the runtime's UID for the calling thread, not the number a PSP would assign; the result with no guest thread current is not measured (#341)
   - Evidence: PSPAutotests tests/threads/threads/start.expected (2ed7c9c5, recorded on a PSP): StartThread(sceKernelGetThreadId()) from the running thread is 0x800201a4, and no 'stack should start with thread ID' line appears, so the stack-base and k0 UID words equal the id
   - Evidence: tests/native/hle_thread_selftest.c:test_get_thread_id_names_calling_thread
+- **`h_GetThreadPriority`** (`sceKernel`): `sceKernelGetThreadCurrentPriority` (0x94aa61ee)
+  - Limitation: returns the scheduler's current priority of the calling thread, as sceKernelChangeThreadPriority last set it (PPSSPP-derived); a call from interrupt context is not measured
+  - Evidence: PSPAutotests tests/threads/scheduling/mutexhandoff.expected (e37443a6, recorded on a PSP): the calling thread's priority read before and during a mutex hand-off
+  - Evidence: tests/native/hle_thread_selftest.c:test_get_thread_current_priority
 - **`h_GetThreadStackFreeSize`** (`sceKernel`): `sceKernelGetThreadStackFreeSize` (0x52089ca1)
   - Limitation: the recorded free sizes are reproduced; the low-stack attribute is not modelled (#341)
   - Evidence: PSPAutotests tests/threads/threads/stackfree.expected (0xea0 free on an unused 0x1000 stack and after 1 KiB of 0xFF, 0xaa0 after 1 KiB of zeros, 0 without the stack-fill attribute; unknown ids 0x80020198)
@@ -873,12 +1407,21 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_threadman_id_list_cells
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: tmid-9-list and tmid-10-list, an empty list returns 0 with a count of 0 and no slot written)
   - Evidence: tests/native/hle_thread_selftest.c:test_threadman_id_list
+- **`h_GetThreadmanIdType`** (`sceKernel`): `sceKernelGetThreadmanIdType` (0x57cf62dd)
+  - Limitation: a thread and the unknown ids are recorded; the numbers of the other classes are the PSPSDK's; thread event handlers do not exist in this runtime
+  - Evidence: tests/native/hle_thread_selftest.c:test_threadman_id_type
+  - Evidence: PSPAutotests tests/threads/threads/threadmanidtype.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (pspthreadman.h: sceKernelGetThreadmanIdType returns a SceKernelIdListType)
 - **`h_GetTlsAddr`** (`sceKernel`): `sceKernelGetTlsAddr` (0xfa835cde)
   - Limitation: this status covers the PSP-SAFE-SCALAR-001 TLS cells only: for a pool of four 0x100-byte blocks in partition 2 with NULL options, created without attribute 0x4000 and (twice) with it, a thread's first call returns a 0x100-aligned block and its second call the same address; the main thread's block lies 0x100 above the low bracket's head in the pool without the attribute, 0x400 below the high bracket's head in the first pool with it, and 0x800 below that head (0x400 below the first pool's block) in the second; a second thread's block is 0x100 above the main thread's in the pool without the attribute and in the first pool with it; and after the main thread's calls the status of each of the first two pools reads 3 of 4 blocks free; PSP-SAFE-SCALAR-001 recorded that on one PSP-3000 (system software 6.61, operator-declared) in one acceptance-eligible launch in the XMB context (boot 221, the probe built from 86279e852, 2026-11-17), and the selftest replays the same calls through sr_syscall in both partition layouts; the record stores distances and low bytes, never an address, and it does not measure the block's contents (the runtime zero-fills a block it hands out), an unknown or deleted pool, a call when every block is held (the runtime waits for one, as PSPAutotests tests/threads/tls/priority.expected and free.expected record; tests/native/hle_thread_selftest.c:test_tlspl_full_pool_waits), a later block of the same thread (the runtime goes round the pool, as tls/get.expected records), another pool shape or partition, a third thread, or a call from interrupt context; those are not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: tls-addr-normal, tls-status-normal, tls-addr-high, tls-status-high, tls-addr-high-2, tls-thread)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_tls_20261117
 - **`h_GetVTimerBase`** (`sceKernel`): `sceKernelGetVTimerBase` (0xb3a59970)
   - Limitation: returns the same base as ReferVTimerStatus, measured equal while running and 0 once stopped (PSP-HLE-VTIMER-002); the value, guest time at the most recent Start, is consistent with that run's system-clock reads, not measured exactly; NULL out-pointer returns ILLEGAL_ADDR as a runtime safety choice after PSP-3000 hung on ReferSystemStatus(NULL) (PSP-HLE-NULL-OUT-001), not as a measured VTimer result; deleted-UID code is unmeasured and reused by analogy; no game relies on the NULL output (#325)
+- **`h_GetVTimerBaseWide`** (`sceKernel`): `sceKernelGetVTimerBaseWide` (0xb7c18b77)
+  - Limitation: GetVTimerBase's value in $v0/$v1, and -1 for an unknown timer (recorded to a millisecond)
+  - Evidence: tests/native/hle_thread_selftest.c:test_vtimer_time_wide_and_setters
+  - Evidence: PSPAutotests tests/threads/vtimers/getbase.expected (49ed32cd, recorded on a PSP): the wide rows
 - **`h_GetVTimerTime`** (`sceKernel`): `sceKernelGetVTimerTime` (0x034a921f)
   - Limitation: deleted-UID code 0x800201BE with the output untouched measured (PSP-HLE-VTIMER-003); time = system time - base and the microsecond unit are consistent with PSP-HLE-VTIMER-002 (deltas within about 8%), not a precise rate measurement; NULL out-pointer returns ILLEGAL_ADDR as a runtime safety choice after PSP-3000 hung on ReferSystemStatus(NULL) (PSP-HLE-NULL-OUT-001), not as a measured VTimer result; no game relies on the output (#325)
 - **`h_GetVTimerTimeWide`** (`sceKernel`): `sceKernelGetVTimerTimeWide` (0xc0b3ffd2)
@@ -890,6 +1433,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_kernel_devkit_version_measured
   - Evidence: src/rt/sdkver.h:SR_PSP_FIRMWARE_DEVKIT_VERSION
   - Evidence: hardware oracle 2026-10-15 PSP-SYSTEM-001 case model-profile (0x06060110)
+- **`h_KernelPrintf`** (`sceKernel`): `sceKernelPrintf` (0x13a5abef)
+  - Limitation: the text goes to the host log; the answer for an unreadable format, 0x80000103 here, is not measured, nor is the call with a debug console attached
+  - Evidence: probe case hle-user-misc, row misc-printf (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): 0 for a plain text, for one with a number and a string, and for an empty one
+  - Evidence: tests/native/hle_thread_selftest.c:test_guest_log_framing
 - **`h_KernelStderr`** (`sceKernel`): `sceKernelStderr` (0xf78ba90a)
   - Limitation: returns 0x00936f17; PSP-HLE-STDIO-001 recorded this kernel UID on one PSP-3000 in both measured launch contexts, which agree on it (from the XMB on boots 135 and 222, in the game context on boot 200; ARK-5 5.1.0 and 5.2.0), every launch through PSPLink, whose tty the handle is; its value on a launch without PSPLink, on another console and on other system software is unmeasured; measured in both contexts and reproduced through the handle: a one-byte sceIoWrite returns 1 and the import returns the same handle afterwards; unmeasured in either context: sceIoClose, which answers the refusal modelled from the Stdout close (0x80020325) and closes nothing, a write of more than one byte and sceIoWriteAsync (both return the count), sceIoRead, sceIoLseek, sceIoLseek32 and sceIoIoctl (the runtime's earlier standard-stream error 0x80010009, not a PSP result), and sceIoCloseAsync, which stops at the named boundary IO_STD_HANDLE_OPERATION (0x80010086) (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-STDIO-001: stdio-handles, stdio-write-stderr)
@@ -904,11 +1451,58 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-STDIO-001: stdio-handles, stdio-write-stdout, stdio-close-stdout)
   - Evidence: tests/native/hle_thread_selftest.c:test_std_handles_measured
   - Evidence: tests/native/hle_thread_selftest.c:test_std_handles_unmeasured_are_named
+- **`h_KernelUtilsMt19937Init`** (`sceKernel`): `sceKernelUtilsMt19937Init` (0xe860e75e)
+  - Limitation: the answer to a context that cannot be written is not measured
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-random-*)
+  - Evidence: PSPAutotests tests/hash/mt19937ctx.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): the 2500-byte context, its count and its already advanced words
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_mt19937
+- **`h_KernelUtilsMt19937UInt`** (`sceKernel`): `sceKernelUtilsMt19937UInt` (0x06fb8a63)
+  - Limitation: which word a draw changes, the count after the 624th draw and a count of 624 or more are not measured; a context that cannot be written stops by name
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-random-*)
+  - Evidence: PSPAutotests tests/hash/mt19937ctx.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): eight numbers for each of two seeds, two contexts interleaved and a copied one
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_mt19937
+- **`h_LibcClock`** (`sceKernel`): `sceKernelLibcClock` (0x91e4f6a7)
+  - Limitation: the low word of the RTC tick, as measured; the recording in libc.expected shows only that the value advances
+  - Evidence: probe case hle-user-misc, row misc-time (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): over a 20 ms delay it advances with the system time, 1 microsecond apart, from another zero
+  - Evidence: PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcClock: OK (the value advances)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-libc-clock, tt-libc-time)
+  - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
+  - Evidence: tests/native/hle_thread_selftest.c:test_delay_advances_unified_timeline
+- **`h_LibcGettimeofday`** (`sceKernel`): `sceKernelLibcGettimeofday` (0x71ec4271)
+  - Limitation: the seconds since midnight UTC and a timezone record of 0, 0, as measured on a console five hours behind UTC; both runs were on one day, and at the next midnight the seconds count on here, which is not measured; plain, uncached and kernel addresses of both records follow a PSP; a console with daylight saving time set and the refusal of an unwritable span in the lower half are not measured
+  - Evidence: public ABI (PSPSDK psputils.h: sceKernelLibcGettimeofday)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-libc-time, tt-libc-second)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-LIBC-PTR-001: libcptr-day, libcptr-zone)
+  - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
+  - Evidence: tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses
+  - Evidence: tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free
+- **`h_LibcTime`** (`sceKernel`): `sceKernelLibcTime` (0x27cc57f0)
+  - Limitation: NULL, plain, uncached and kernel addresses follow the recordings; an address in the lower half that is no memory answers 0 here, which is not measured
+  - Evidence: PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-LIBC-PTR-001: libcptr-time)
+  - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
+  - Evidence: tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses
+- **`h_LoadModule`** (`sceKernel`): `sceKernelLoadModule` (0x977de386)
+  - Limitation: a file that opens and is declared or host-served answers a module UID; a path that opens nothing, an unknown device, partition 9 and position 9 are refused as measured; an undeclared module is served by the host or named, not executed, and its file is not read, so one that is empty, cut off or no module loads here where the PSP recorded 0x80020130 and 0x80020148; an option of another size than 20 is refused with SDK 6.06 and loads with no version, as measured, and is refused from 2.08 on by uOFW, which is not measured; the refusal to load from the Memory Stick in a disc game is not measured
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-load-missing, mc-load-no-device, mc-load-empty-path, mc-load-no-colon, mc-load-opt-partition-9, mc-load-opt-position-9)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-003: mc-load-opt-size-0, mc-load-opt-size-16)
+  - Evidence: uOFW src/kd/modulemgr/loadModuleChecks_inline.h (_checkLMOptionConditions: the option's size counts from SDK 2.08 on)
+  - Evidence: uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)
+  - Evidence: tests/native/hle_thread_selftest.c:test_guest_module_load_binding
 - **`h_LockLwMutex`** (`sceKernel`): `_sceKernelLockLwMutex` (0x7cff8cf3), `sceKernelLockLwMutex` (0xbea46419)
-  - Limitation: uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait, interrupt context and several-waiter ordering are not measured (#341)
+  - Limitation: uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait and several-waiter ordering are not measured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 LwMutex cells: an owner's unlock hands ownership directly to the waiter; a self-held non-recursive timed Lock fails immediately with 0x800201CF)
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad count and a free mutex
   - Evidence: tests/native/hle_thread_selftest.c:test_lwmutex_hardware_codes
   - Evidence: tests/native/hle_thread_selftest.c:test_b23_second_round
+- **`h_LockLwMutexCB`** (`sceKernel`): `sceKernelLockLwMutexCB` (0x1fc64e09), `_sceKernelLockLwMutexCB` (0x31327f19)
+  - Limitation: the tests pin the callback before the block, the hand-off after an unlock and the recursion refusal after a callback took a level; the recorded uncontended lock leaves a pending callback pending, and that cell, a delete from the callback and the timeout durations have no test here; both NIDs share this handler and only sceKernelLockLwMutexCB is recorded
+  - Evidence: PSPAutotests tests/threads/lwmutex/callbacks.expected (e37443a6, recorded on a PSP): a pending callback runs before the lock blocks; the lock then answers 0 after a release, 0x800201B5 after a delete and 0x800201A8 with 0 left after a timeout
+  - Evidence: PSPAutotests tests/threads/scheduling/waittimeouts.expected (e37443a6, recorded on a PSP): LockLwMutexCB timeouts of 0 to 1000 us answer 0x800201A8
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): as sceKernelLockLwMutex
+  - Evidence: tests/native/hle_thread_selftest.c:test_lock_lwmutex_cb_runs_callbacks
+  - Evidence: tests/native/hle_thread_selftest.c:test_lock_lwmutex_cb_overflow_after_callback
 - **`h_LockMutex`** (`sceKernel`): `sceKernelLockMutex` (0xb011b11f)
   - Limitation: measured cases cover finite timeout, priority inheritance, and the listed interrupt-context refusals; full attribute/recursion ranges, negative counts, multi-waiter priority ordering, and invalid timeout-pointer precedence are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: mutex-timeout-quanta, mutex-priority-inheritance, and accepted interrupt-context cell)
@@ -917,8 +1511,12 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: mutex-interrupt-context)
   - Evidence: tests/native/hle_thread_selftest.c:test_lock_mutex_cb_refused_in_vblank_subintr
 - **`h_MaxFreeMemSize`** (`sceKernel`): `sceKernelMaxFreeMemSize` (0xa291f107)
-  - Limitation: the result is the larger of the span below the lowest live thread stack and the biggest freed block; the recorded changes are reproduced, and the absolute value at boot is not measured (#341)
+  - Limitation: the result is the largest of the span below the lowest live High block or thread stack, the biggest freed block and the biggest gap above that High block or stack, in whole 256-byte slots; the recorded changes are reproduced, and the absolute value at boot is not measured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MODULE-START-001: after the module_start thread's 0x40000-byte stack is freed, sceKernelMaxFreeMemSize does not change, because the stack of the thread module_start created sits directly below the freed range)
+  - Evidence: tests/native/hle_thread_selftest.c:test_largest_free_size_is_given
+  - Evidence: tests/native/hle_thread_selftest.c:test_low_block_takes_a_gap_above_a_live_high_block
+  - Evidence: tests/native/hle_thread_selftest.c:test_random_blocks_and_largest_free_size
+  - Evidence: tests/native/hle_thread_selftest.c:test_gaps_keep_to_the_partition
   - Evidence: tests/native/hle_thread_selftest.c:test_partition_ends_at_lowest_live_stack
   - Evidence: tests/native/hle_thread_selftest.c:test_max_free_unchanged_after_top_stack_deleted
   - Evidence: tests/native/hle_thread_selftest.c:test_partition_spans_the_whole_user_partition
@@ -930,7 +1528,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: the cited cell covers notification coalescing in one callback case; callback creation state, invalid UID behavior, dispatch context, and ordering with multiple callbacks are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics: two callback notifications coalesce into one handler call with count 2)
 - **`h_PollEventFlag`** (`sceKernel`): `sceKernelPollEventFlag` (0x30fd48f0)
-  - Limitation: the cited cells cover an unmet poll's outBits and the zero-bit refusal; other wait modes, invalid output pointers, and error precedence are not established
+  - Limitation: the cited cells cover an unmet poll's outBits and the zero-bit refusal, and an unmet poll of a single-wait flag that has a waiter returns 0x800201B0 (pspautotests tests/threads/events/poll, issue #5681); other wait modes, invalid output pointers, and error precedence are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: unmet poll output and zero-bit refusal)
 - **`h_PollMbx`** (`sceKernel`): `sceKernelPollMbx` (0x0d81716a)
   - Limitation: invalid-message-pointer error class unmeasured (#339, #341)
@@ -942,21 +1540,40 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: the result codes are reproduced; the lock count has no PSP-visible effect here because suspend is not modelled (#341)
   - Evidence: PSPAutotests tests/power/power.expected (Lock(0) 0; Lock(1) 0x80000107)
   - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
-- **`h_PowerTick`** (`sceKernel`): `sceKernelPowerTick` (0x090ccb3f)
-  - Limitation: only type -1 is measured; the idle timer a tick resets is not modelled (#341)
+- **`h_PowerTick`** (`sceKernel`): `sceKernelPowerTick` (0x090ccb3f), `scePowerTick` (0xefd3c963)
+  - Limitation: serves sceKernelPowerTick and scePowerTick; type -1 is measured on the first, types 0, 1, 2 and 6 on the second; the idle timer a tick resets is not modelled (#341)
   - Evidence: PSPAutotests tests/power/power.expected (Tick(-1) 0)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-power-tick)
   - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
 - **`h_PowerUnlock`** (`sceKernel`): `sceKernelPowerUnlock` (0x3aee7261)
   - Limitation: Unlock(0) is measured; the 0x80000107 answer for another type is not (#341)
   - Evidence: PSPAutotests tests/power/power.expected (Unlock(0) 0, and 0 again)
   - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
+- **`h_QueryModuleInfo`** (`sceKernel`): `sceKernelQueryModuleInfo` (0x748cbed9)
+  - Limitation: the recorded sizes, refusals and their order are reproduced for the main module and placed modules; a module the runtime did not place has no record and is refused by name; interrupt context is not measured
+  - Evidence: PSPAutotests tests/modules/queryinfo/queryinfo.expected (e37443a6, recorded on a PSP): sizes before and after an SDK version is set, the 0x40 and 0x60 records, 0x800200D3 for NULL before the id check and 0x8002012E for an invalid id
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, stoponly-load-query)
+  - Evidence: tests/native/hle_thread_selftest.c:test_query_module_info_answers_main_module_record
 - **`h_ReceiveMbx`** (`sceKernel`): `sceKernelReceiveMbx` (0x18260574)
-  - Limitation: delete-while-waited is mailbox-measured on 2026-10-15 (WAIT_DELETE and timeout word rewritten to the remaining time); ILLEGAL_CONTEXT precedence for a blocking receive unmeasured; priority-mailbox circular linking not separately asserted beyond campaign facts (#339, #341)
+  - Limitation: the PSP recorded deletion during a wait and the remaining timeout. Priority mailbox links and refusal with a queued packet need separate measurements (#339, #341)
+  - Evidence: PSPAutotests tests/intr/waits.expected (59f23c04): refusal for bad and empty mailboxes in an interrupt handler and with interrupts or dispatch disabled
+  - Evidence: tests/native/hle_thread_selftest.c:test_restricted_pipe_mailbox_and_module_calls
 - **`h_ReceiveMbxCB`** (`sceKernel`): `sceKernelReceiveMbxCB` (0xf3986382)
-  - Limitation: callback-dispatch interleaving during a mailbox wait unmeasured; ILLEGAL_CONTEXT precedence unmeasured (#339, #341)
+  - Limitation: callback order during a mailbox wait and refusal with a queued packet are unmeasured (#339, #341)
+  - Evidence: PSPAutotests tests/intr/waits.expected (59f23c04): refusal for bad and empty mailboxes in an interrupt handler and with interrupts or dispatch disabled
+  - Evidence: tests/native/hle_thread_selftest.c:test_restricted_pipe_mailbox_and_module_calls
 - **`h_ReceiveMsgPipe`** (`sceKernel`): `sceKernelReceiveMsgPipe` (0x74829b76)
-  - Limitation: the cited cell covers a blocked receiver served by a sender; empty/short receive result sizes, invalid pointers, timeout precedence, and multiple-receiver ordering are not established
+  - Limitation: the cited cell covers a blocked receiver served by a sender; the order of several waiting receivers follows PSPAutotests tests/threads/msgpipe/receive.expected, recorded on a PSP; empty/short receive result sizes, invalid pointers, and timeout precedence are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: blocked receiver is served directly by a sender)
+- **`h_ReceiveMsgPipeCB`** (`sceKernel`): `sceKernelReceiveMsgPipeCB` (0xfbfa697d)
+  - Limitation: the test covers a negative size, immediate transfer, the zero-timeout 0x800201A8, the size and buffer refusals and the unchanged pipe after a refusal. The callback cells of the recording and the order of several receivers have no test through this NID
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad size answers 0x800200D3 before the context check, a valid pipe 0x800201A7 with interrupts or dispatch disabled
+  - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe receive block: release, delete, cancel and timeout around a callback
+  - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_blocking
+- **`h_ReferCallbackStatus`** (`sceKernel`): `sceKernelReferCallbackStatus` (0x730ed8bc)
+  - Limitation: the recorded sizes, fields and id refusals are reproduced; a NULL info pointer answers 0 and an unmapped one ILLEGAL_ADDR, neither of which is measured
+  - Evidence: PSPAutotests tests/threads/callbacks/refer.expected (e37443a6, recorded on a PSP): every nonzero size word writes the 56-byte record and answers 0, a size of 0 writes nothing and answers 0, and NULL, invalid and deleted ids answer 0x800201A1
+  - Evidence: tests/native/hle_thread_selftest.c:test_refer_run_and_callback_status_check_their_span
 - **`h_ReferEventFlagStatus`** (`sceKernel`): `sceKernelReferEventFlagStatus` (0xa66b0120)
   - Limitation: the cited cells establish bytes written and size-word behavior at four buffer sizes; full field values, unknown UID codes, invalid pointers, and error precedence are not established by that size row
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-KERNEL-STATUS-001: event-size-zero, event-size-8, event-size-40, and event-size-full)
@@ -986,6 +1603,11 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: reports the modeled count, create-time initCount, maxCount, attr, name and blocked-waiter count; the caller size word is left as written and the full 56-byte span is written, a convention copied from ReferEventFlagStatus that is not hardware measured; unknown-UID and bad-pointer codes are source-selftested only
 - **`h_ReferSystemStatus`** (`sceKernel`): `sceKernelReferSystemStatus` (0x627e6f3a)
   - Limitation: idle-clock, comes-out-of-idle and thread-switch counters: written as zero; hardware reports non-zero, time-dependent values (not cited). VFPU-switch counter: written as zero, not cited. Status word 1: written as zero; hardware read 0 in all three records, uncited. NULL pointer: runtime returns ILLEGAL_ADDR as a safety choice after PSP-3000 hung on ReferSystemStatus(NULL) (PSP-HLE-NULL-OUT-001); no game relies on the output. Other unwritable non-NULL pointers are unmeasured.
+- **`h_ReferThreadRunStatus`** (`sceKernel`): `sceKernelReferThreadRunStatus` (0xffc36a14)
+  - Limitation: no PSP measurement: the unknown-thread code, its place before the output check and the refused spans are PPSSPP-derived and source-tested; the size word is not read, the full 0x2c-byte record is always written, and the run clocks and preemption counters are modeled
+  - Evidence: public ABI (PSPSDK pspthreadman.h: sceKernelReferThreadRunStatus, SceKernelThreadRunStatus)
+  - Evidence: tests/native/hle_thread_selftest.c:test_cancel_wakeup_and_run_status_unknown_thread
+  - Evidence: tests/native/hle_thread_selftest.c:test_refer_run_and_callback_status_check_their_span
 - **`h_ReferThreadStatus`** (`sceKernel`): `sceKernelReferThreadStatus` (0x17c1684e)
   - Limitation: run clocks use host scheduler time and preemption/release counters are modeled rather than PSP-measured (#311)
 - **`h_ReferTlsplStatus`** (`sceKernel`): `sceKernelReferTlsplStatus` (0x721067f3)
@@ -995,11 +1617,16 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 - **`h_ReferVTimerStatus`** (`sceKernel`): `sceKernelReferVTimerStatus` (0x5f32beaa)
   - Limitation: return 0, the deleted-UID code, and the active, current, schedule, handler and common states are measured (PR #1003); base equals GetVTimerBase while running and reads 0 once stopped (PSP-HLE-VTIMER-002), and its value (guest time at Start) and the microsecond unit are consistent with that run, not measured exactly; NULL pointer returns ILLEGAL_ADDR as a runtime safety choice after PSP-3000 hung on ReferSystemStatus(NULL) (PSP-HLE-NULL-OUT-001), not a measured VTimer result; the caller-size write rule for size 0 is the sema/evf/mbx rule applied without a VTimer cite (#325)
 - **`h_ReferVplStatus`** (`sceKernel`): `sceKernelReferVplStatus` (0x39810265)
-  - Limitation: the name, size word, wait count, poolSize and freeSize are reproduced; a pool size that is not a multiple of 8 is rounded down here, which is unmeasured (#341)
+  - Limitation: hle-async-pools (#2397) records poolSize as the size rounded up to eight minus 0x20, or 0xFFFFFFE8 for tiny pools. Their freeSize is unmeasured
   - Evidence: PSPAutotests tests/threads/vpl/refer.expected (the name at +4; input size 0 is left alone)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: a 1024-byte VPL reports 992 bytes; each block costs roundup(size, 8) + 8)
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells
   - Evidence: tests/native/hle_thread_selftest.c:test_kernel_pool_bounds_measured
+- **`h_RegisterExitCallback`** (`sceKernel`): `sceKernelRegisterExitCallback` (0x4ac57943)
+  - Limitation: both recorded SDK behaviors are implemented, and the player's quit runs the registered callback; when the HOME menu does so on a PSP is not measured here
+  - Evidence: PSPAutotests tests/threads/callbacks/exit.expected (e37443a6, recorded on a PSP): before SDK 3.95 every id answers 0; from 3.95 on, NULL, invalid and deleted ids answer 0x800200D2
+  - Evidence: tests/native/hle_thread_selftest.c:test_quit_request_notifies_registered_exit_callback
+  - Evidence: tests/native/hle_thread_selftest.c:test_imports_20261102_measured_contracts
 - **`h_RegisterSubIntr`** (`sceKernel`): `sceKernelRegisterSubIntrHandler` (0xca04a2b9)
   - Limitation: the recorded codes and VBLANK delivery are reproduced; the GE interrupt (line 25) stops the run by name because this runtime delivers no GE sub-interrupt, and a Register from interrupt context is not measured (#341)
   - Evidence: PSPAutotests tests/intr/registersub.expected at f573fe8c (the code for every line and every VBLANK sub-interrupt -2 to 69; a NULL handler answers 0 and registers nothing; a held number answers FOUND_HANDLER and keeps the first handler)
@@ -1019,25 +1646,34 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/threads/scheduling/dispatch.expected (Resume with the token answers 0; with interrupts suspended 0x80020066)
   - Evidence: tests/native/hle_thread_selftest.c:test_dispatch_suspend_resume_nid_semantics
 - **`h_ResumeThread`** (`sceKernel`): `sceKernelResumeThread` (0x75156e8f)
-  - Limitation: resume clears the scheduler suspension flag and applies strict-priority preemption; the not-suspended and DORMANT codes are hardware measured, while resume of UID 0 (the running caller) answers the not-suspended code without a measurement and interrupt/dispatch-context precedence is unmeasured
+  - Limitation: resume clears the scheduler suspension flag and applies strict-priority preemption; resume of UID 0 and of a thread that has ended are hardware measured (PSP-THREAD-003), the running caller and a thread that never started answer as pspautotests tests/threads/threads/suspend records (issue #5681), and interrupt/dispatch-context precedence is unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_suspend_resume_errors_and_ready_thread
   - Evidence: tests/native/sched_selftest.c:test_suspend_resume_error_codes
 - **`h_RotateThreadReadyQueue`** (`sceKernel`): `sceKernelRotateThreadReadyQueue` (0x912354a7)
-  - Limitation: rotates the cyclic slot-order ready queue of one priority (0 selects the caller's priority) and yields when the caller leads that queue; no range-error code is returned for an out-of-range priority because none is sourced, and ordering relative to threads that become ready after the rotation is not hardware measured
+  - Limitation: moves the head of one priority's first-in, first-out ready queue to its back (0 selects the caller's priority) and yields when the caller leads that queue; the three recorded pspautotests readyqueue.expected cells are reproduced, and a rotation made while dispatch or interrupts are suspended, which puts the caller at the back when it is next interrupted, is not measured
+  - Evidence: tests/native/hle_thread_selftest.c:test_ready_queue_recorded_orders
   - Evidence: tests/native/hle_thread_selftest.c:test_rotate_ready_queue_selection_order
   - Evidence: tests/native/hle_thread_selftest.c:test_rotate_equal_priority_yields_to_peers
   - Evidence: tests/native/sched_selftest.c:test_rotate_ready_queue_moves_head_behind_peers
 - **`h_SelfStopUnloadModule`** (`sceKernel`): `sceKernelSelfStopUnloadModule` (0xd675ebb8)
-  - Limitation: only (0, 0, NULL) and (1, 0, NULL) from a started helper's own thread are reproduced: module_stop runs once with length zero and a null pointer, the caller does not resume, and address lookup returns 0x8002012e after unload. For (0, 4, argp past RAM) the PSP ran module_stop with a substituted pointer and unloaded; the runtime refuses the span with 0x80000103 and preserves the module (#2397). Other first-argument and argument-block forms, a call from the module_start thread, sibling threads, no stop entry and a nonzero module_stop return remain unmeasured (#341)
+  - Limitation: (0, 0, NULL) and (1, 0, NULL) unload the module. module_stop gets a stack copy with zero for the word past RAM. A sleeping sibling stays asleep. A negative module_stop result, a call from the module_start thread, ready or running siblings and no stop entry remain unmeasured
+  - Evidence: Issue #5656, hle-module-self-live, PSP-3000 firmware 6.61, boot 454
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)
+  - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (the calling thread ends with the first argument, 0x1234 or 0x800200D2 for -1; module_stop returning 1 answers 0x80020136 and 2 answers 0x80020138, and the module stays)
   - Evidence: tests/native/hle_thread_selftest.c:test_self_stop_unload_measured_forms
+  - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_modules
 - **`h_SendMbx`** (`sceKernel`): `sceKernelSendMbx` (0xe9b3061e)
   - Limitation: invalid-message-pointer error class unmeasured; interrupt-context placement unmeasured (#339, #341)
 - **`h_SendMsgPipe`** (`sceKernel`): `sceKernelSendMsgPipe` (0x876dbfad)
-  - Limitation: the cited cells cover no-room refusal, oversize refusal, and a receiver served by a sender; result-size pointers, timeout behavior, multi-waiter ordering, and all mode/error-precedence combinations are not established
+  - Limitation: the cited cells cover no-room refusal, oversize refusal, and a receiver served by a sender; the order of several waiting senders follows PSPAutotests tests/threads/msgpipe/send.expected and data.expected, recorded on a PSP, but which waiting sender goes on when a receive makes room that only a later one fits is inferred from the order recorded for arrivals; result-size pointers, timeout behavior, and all mode/error-precedence combinations are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: no-room, oversize, and blocked-receiver message-pipe cells)
+- **`h_SendMsgPipeCB`** (`sceKernel`): `sceKernelSendMsgPipeCB` (0x7c41f2c2)
+  - Limitation: the test covers a negative size, immediate transfer, a callback-aware block on a full pipe and its wake by a receiver. The callback cells of the recording and the order of several senders have no test through this NID
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad size answers 0x800200D3 before the context check, a valid pipe 0x800201A7 with interrupts or dispatch disabled
+  - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe send block: release, delete, cancel and timeout around a callback
+  - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_blocking
 - **`h_SetAlarm`** (`sceKernel`): `sceKernelSetAlarm` (0x6652b8ca)
-  - Limitation: the handler runs in interrupt context at the next interrupt-service point once the guest-time deadline passes (so it can run later than the deadline, and only while CPU interrupts are enabled) and a non-zero return re-arms the alarm that many microseconds after the call's scheduled time, as measured (PSP-HLE-INTR-001), so a late call owes the scheduled points it fell behind; whether a return below 100 us is raised to 100 us, as a VTimer handler return is, is not measured; a NULL handler returns the invalid-address code and a full alarm table the out-of-resources code without a measurement, SetAlarm(0) is accepted without a measurement, the interrupt-context rules for blocking waits made from a handler are the per-API ones (unmeasured for most waits), and the SysClock variants (sceKernelSetSysClockAlarm, sceKernelReferAlarmStatus) are not implemented
+  - Limitation: the handler runs in interrupt context at the next interrupt-service point once the guest-time deadline passes (so it can run later than the deadline, and only while CPU interrupts are enabled) and a non-zero return re-arms the alarm that many microseconds after the call's scheduled time, as measured (PSP-HLE-INTR-001), so a late call owes the scheduled points it fell behind; whether a return below 100 us is raised to 100 us, as a VTimer handler return is, is not measured; a NULL handler returns the invalid-address code without a measurement, the table holds 4286 alarms before the measured out-of-resources code (PSP-ALARM-001 counted 4289 and 4286; the console's count follows its free kernel memory, which is not modelled), SetAlarm(0) is accepted without a measurement, the interrupt-context rules for blocking waits made from a handler are the per-API ones (unmeasured for most waits), and the SysClock variants (sceKernelSetSysClockAlarm, sceKernelReferAlarmStatus) are not implemented
   - Evidence: tests/native/hle_thread_selftest.c:test_alarm_one_shot_fires_once_at_its_time_with_its_argument
   - Evidence: tests/native/hle_thread_selftest.c:test_alarm_rearm_by_return_value
   - Evidence: tests/native/sched_selftest.c:test_alarm_rearm_counts_from_the_scheduled_time
@@ -1049,6 +1685,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: the cited cells cover setting bits that satisfy a waiter and selected wait modes; invalid UIDs, all-bit masks, result precedence, and multiple-waiter ordering are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: event-signal-before-deadline-late-dispatch)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics: selected event-flag pattern and wait-mode cells)
+- **`h_SetGPO`** (`sceKernel`): `sceKernelSetGPO` (0x6ad345d7)
+  - Limitation: no PSP measurement: the value is stored and drives no output, as on a console with no debug LEDs
+  - Evidence: public ABI (PSPSDK psputils.h: sceKernelSetGPO)
+  - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
 - **`h_SetVTimerHandler`** (`sceKernel`): `sceKernelSetVTimerHandler` (0xd8b299ae)
   - Limitation: registration, the error codes, the handler arguments and the reschedule rule follow the recorded cells; a NULL time pointer is not measured (the PSP crashes) and stops the run by name, as does a Set from inside the timer's own handler (#341)
   - Evidence: PSPAutotests tests/threads/vtimers/sethandler.expected at 2ed7c9c5 (store of schedule, handler and common; uid 0 0x800201BF; unknown uid 0x800201BE)
@@ -1070,12 +1710,27 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_vtimer_set_time_while_scheduled
   - Evidence: PSPAutotests tests/threads/vtimers/settime.expected (2ed7c9c5, recorded on a PSP): Objects (wide), Values (wide), While scheduled
 - **`h_SignalSema`** (`sceKernel`): `sceKernelSignalSema` (0x3f53e640)
-  - Limitation: the cited cells cover selected count boundaries and waking a waiter; invalid output pointers, negative-count ranges outside the tested values, and multi-waiter ordering are not established
+  - Limitation: the cited cells cover selected count boundaries and waking a waiter; the order of several waiters follows PSPAutotests tests/threads/scheduling/readyqueue.expected, recorded on a PSP; invalid output pointers, negative-count ranges outside the tested values, and a signal that a later FIFO waiter could take and the first cannot, are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: semaphore signal count boundaries)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: sema-signal-before-deadline-late-dispatch)
 - **`h_SleepThread`** (`sceKernel`): `sceKernelSleepThread` (0x9ace131e)
   - Limitation: the cited cell covers a helper sleeping and resuming after a wakeup; no-current-thread, disabled-dispatch precedence, callbacks during sleep, and other wake races are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: SleepThread and wakeup sequence)
+- **`h_SleepThreadCB`** (`sceKernel`): `sceKernelSleepThreadCB` (0x82826f70)
+  - Limitation: the test pins the context refusal and that it consumes no wakeup; callback delivery during the sleep and the release cells have no test through this NID; a sleep with a stored wakeup in a refusing context is not measured
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled
+  - Evidence: PSPAutotests tests/threads/callbacks/releasewait.expected (e37443a6, recorded on a PSP): a thread asleep here with no callback returns 0x800201AA when released, and 0 when the release comes while its callback waits
+  - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
+- **`h_StartModule`** (`sceKernel`): `sceKernelStartModule` (0x50f0c1ec)
+  - Limitation: a start answers the module UID, a second one 0x80020001 and one of an unloaded module 0x8002012E; where module_start returns something other than 0 the module goes, as recorded; a start while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-start, nostart-start-twice)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-start-own, me-busy-stop, me-args-kernel)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-start-again, mc-start-unloaded, mc-start-opt-stack-0x10, mc-start-opt-priority-5, mc-start-opt-priority-0x7f, mc-start-opt-partition-9)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-003: mc-start-opt-size-0, mc-start-opt-size-16)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)
+  - Evidence: PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_start returning 0 answers the module id and writes status 0
+  - Evidence: tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_prx_stop_entry_boundaries
 - **`h_StartThread`** (`sceKernel`): `sceKernelStartThread` (0xf475845d)
   - Limitation: the 'Priorities' resched/deferred cells (marked reorderable in start.expected), the 'Stack' cells (a thread started with the Low-stack, no-fill or clear-stack attributes) and an argument block larger than the stack (a PSP crashes; the runtime drops the block and logs) are not reproduced; the entry $sp is argv - 0x40 for every length although only the four-byte record measures it, scratchpad and kernel-segment (0x88800000) argument blocks are unmeasured (the first is accepted; the second is accepted although a PSP may refuse it), the thread's initial $sp without an argument and the order of the not-dormant and argument errors are not measured (#341)
   - Evidence: PSPAutotests tests/threads/threads/start.expected (2ed7c9c5, recorded on a PSP): ids (0 -> 0x80020197, unknown or deleted -> 0x80020198, twice or current -> 0x800201a4), a negative argument length or a block that is not memory -> 0x800200d3 with the thread left dormant, a NULL block starts with no argument, the copied block at stack + size - 0x100 - round16(len); docs/HARDWARE_ORACLE.md PSP-NULLCODE-001: entry sp 0x40 below a four-byte block
@@ -1084,6 +1739,17 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: StartThread of a NULL-entry thread returned 0)
 - **`h_StartVTimer`** (`sceKernel`): `sceKernelStartVTimer` (0xc68d9437)
   - Limitation: deleted-UID code 0x800201BE measured (PSP-HLE-VTIMER-003); already-running return 1 is repo-documented, not measured by PSP-HLE-VTIMER-001, -002 or -003; base = system time at Start and the microsecond unit are consistent with PSP-HLE-VTIMER-002, not measured exactly (#325)
+- **`h_StopModule_Trace`** (`sceKernel`): `sceKernelStopModule` (0xd1ff982a)
+  - Limitation: a stop answers 0, writes the status only when module_stop ran, and answers 0x80020134 before a start; where module_stop returns 1, another value or a negative one it answers 0x80020136, that value or 0x800200D2 and the module stays started, as recorded; a stop while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-stop-unload, nostart-stop-loaded, stoponly-stop-unload)
+  - Evidence: PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_stop returning 0 answers 0 with status 0
+  - Evidence: tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_prx_stop_entry_boundaries
+- **`h_StopUnloadSelfModuleWithStatus`** (`sceKernel`): `sceKernelStopUnloadSelfModuleWithStatus` (0x8f2df740)
+  - Limitation: hle-module-self-live (#5656) confirms that module_stop runs once, writes its result and leaves a sleeping sibling asleep. The caller ends with the supplied status. Ready or running siblings remain unmeasured
+  - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): the caller's exit status is the status passed, the call does not return and the module is gone
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-self-stop, me-self-stop-args, me-self-stop-refused)
+  - Evidence: tests/native/hle_thread_selftest.c:test_module_stop_join_failure_keeps_stop_single
 - **`h_StopVTimer`** (`sceKernel`): `sceKernelStopVTimer` (0xd0aeee87)
   - Limitation: deleted-UID code 0x800201BE measured (PSP-HLE-VTIMER-003); the microsecond unit of the held time is consistent with PSP-HLE-VTIMER-002, not a precise rate measurement (#325)
 - **`h_SuspendDispatchThread`** (`sceKernel`): `sceKernelSuspendDispatchThread` (0x3ad58b8c)
@@ -1121,12 +1787,12 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_free_sizes_follow_live_blocks
   - Evidence: tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live
 - **`h_TryAllocateFpl`** (`sceKernel`): `sceKernelTryAllocateFpl` (0x623ae665)
-  - Limitation: two valid allocations, the measured exhaustion code, pool status and the recorded allocation order are covered; the order among blocks freed out of address order (the longest free first here) is not recorded; invalid output pointers, invalid UIDs, and other exhaustion/error precedence are not established
+  - Limitation: hle-async-pools (#2397) confirms FIFO reuse and allocation in an alarm. Invalid output pointers and error precedence remain unmeasured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-try-alloc-a, fpl-try-alloc-b, and fpl-try-alloc-exhausted)
   - Evidence: PSPAutotests tests/threads/fpl/tryallocate.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): a freed block is not the next one given out
   - Evidence: tests/native/hle_thread_selftest.c:test_pool_blocks_are_given_out_in_turn
 - **`h_TryAllocateVpl`** (`sceKernel`): `sceKernelTryAllocateVpl` (0xaf36d708)
-  - Limitation: the recorded codes and the measured header accounting are reproduced; where the header bytes sit, a request within the create size but beyond what the pool hands out (0x800201B7 here), and invalid output pointers are unmeasured (#341)
+  - Limitation: hle-async-pools (#2397) records header placement, search from the last hole and NO_MEMORY for the last eight sizes through poolSize. Invalid output pointers remain unmeasured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: 1024-byte VPL accounting and high-down allocation placement)
   - Evidence: PSPAutotests tests/threads/vpl/try.expected (0 bytes, -1 bytes and more than the pool 0x800201B7; a request no free block can hold 0x80020190)
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells
@@ -1144,21 +1810,69 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: the accepted interrupt-context cell confirms ILLEGAL_CONTEXT for TryLockMutex; ordinary acquisition, recursive count boundaries, and owner-contention results are not covered by that cell
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: accepted mutex-interrupt-context TryLockMutex result)
 - **`h_TryReceiveMsgPipe`** (`sceKernel`): `sceKernelTryReceiveMsgPipe` (0xdf52098f)
-  - Limitation: the cited message-pipe cells cover selected buffered and empty receives; result-size pointer handling, partial-mode edge cases, invalid pointers, and error precedence are not fully summarized by the public oracle row
+  - Limitation: the cited message-pipe cells cover selected buffered and empty receives; result-size pointer handling, partial-mode edge cases, invalid pointers, and error precedence are not fully summarized by the public oracle row; that an all-or-nothing poll the waiting threads cannot serve whole moves no byte on a pipe without a buffer is inferred
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: message-pipe buffered and empty receive cells)
 - **`h_TrySendMsgPipe`** (`sceKernel`): `sceKernelTrySendMsgPipe` (0x884c9f90)
-  - Limitation: the cited cells cover no-room refusal, oversize refusal, and a partial-mode send; result-size pointer handling, invalid pointers, and all mode/error-precedence combinations are not established
+  - Limitation: the cited cells cover no-room refusal, oversize refusal, and a partial-mode send; result-size pointer handling, invalid pointers, and all mode/error-precedence combinations are not established; that an all-or-nothing poll the waiting threads cannot serve whole moves no byte on a pipe without a buffer is inferred
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: message-pipe no-room and oversize cells)
 - **`h_USec2SysClock`** (`sceKernel`): `sceKernelUSec2SysClock` (0x110dec9a)
   - Limitation: stores the unsigned microsecond duration as the low word of the runtime's microsecond SceKernelSysClock representation and writes a zero high word; hardware conversion and error-precedence cells are not measured
 - **`h_USec2SysClockWide`** (`sceKernel`): `sceKernelUSec2SysClockWide` (0xc8cd158c)
   - Limitation: returns the unsigned microsecond duration in $v0 with a zero $v1 high word under the runtime's microsecond SceKernelSysClock representation; hardware conversion is not measured
+- **`h_UnloadModule_Trace`** (`sceKernel`): `sceKernelUnloadModule` (0x2e0911aa)
+  - Limitation: As measured, a successful unload returns the module's UID. A started module stays loaded and returns 0x80020138. Unload waits for another thread's module_start or module_stop and leaves sleeping threads alone. Two cases are unmeasured. A ready thread blocks unload with a named error. Closing the last handle to the scePsmfPlayer image releases its player.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-unload-started, nostart-stop-unload, nostart-lib-unload-started, stoponly-unload-started, stoponly-stop-unload)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-busy-start, me-busy-stop, me-unload-own, me-live-thread)
+  - Evidence: tests/native/hle_thread_selftest.c:test_module_unload_waits_for_a_running_entry
+  - Evidence: tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_late_prx_unload_reload_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_player_library_unload_closes_its_players
 - **`h_UnlockLwMutex`** (`sceKernel`): `sceKernelUnlockLwMutex` (0x15b6446b), `_sceKernelUnlockLwMutex` (0xbeed3a47)
   - Limitation: owner release, direct hand-off to one waiter, and non-owner/underflow behavior are measured; invalid workareas, negative or excessive unlock counts, and several-waiter ordering are not measured: waiters are served in arrival order, or by current priority under attr 0x100 (PPSSPP-derived, not PSP-measured)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 LwMutex cells)
 - **`h_UnlockMutex`** (`sceKernel`): `sceKernelUnlockMutex` (0x6b30100f)
   - Limitation: the cited cases cover owner release in the priority-inheritance control and interrupt-context refusal; invalid UIDs, bad counts, and multi-waiter priority ordering are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: mutex-priority-inheritance owner release and accepted interrupt-context cell)
+- **`h_UtilsMd5BlockInit`** (`sceKernel`): `sceKernelUtilsMd5BlockInit` (0x9e5c5086)
+  - Limitation: the 0 and the 32 bytes written are recorded; an unwritable context stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/md5ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsMd5Digest and the Block calls)
+- **`h_UtilsMd5BlockResult`** (`sceKernel`): `sceKernelUtilsMd5BlockResult` (0xb8d24e78)
+  - Limitation: the digest is recorded; the return value 0 and what the PSP leaves in the context are not, and the context is not written; a bad context or digest pointer stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/md5ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsMd5Digest and the Block calls)
+- **`h_UtilsMd5BlockUpdate`** (`sceKernel`): `sceKernelUtilsMd5BlockUpdate` (0x61e1e525)
+  - Limitation: the context words are recorded and whole blocks pass through the context's buffer; the return value 0 is not recorded; a context BlockInit did not fill and unreadable data stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/md5ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsMd5Digest and the Block calls)
+- **`h_UtilsMd5Digest`** (`sceKernel`): `sceKernelUtilsMd5Digest` (0xc8186a58)
+  - Limitation: the digest is recorded, the return value 0 is not; an unreadable data span or an unwritable digest stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/md5ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsMd5Digest and the Block calls)
+- **`h_UtilsSha1BlockInit`** (`sceKernel`): `sceKernelUtilsSha1BlockInit` (0xf8fcd5ba)
+  - Limitation: the 0 and the 32 bytes written are recorded; an unwritable context stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/sha1ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsSha1Digest and the Block calls)
+- **`h_UtilsSha1BlockResult`** (`sceKernel`): `sceKernelUtilsSha1BlockResult` (0x585f1c09)
+  - Limitation: the digest is recorded; the return value 0 and what the PSP leaves in the context are not, and the context is not written; a bad context or digest pointer stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/sha1ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsSha1Digest and the Block calls)
+- **`h_UtilsSha1BlockUpdate`** (`sceKernel`): `sceKernelUtilsSha1BlockUpdate` (0x346f6da8)
+  - Limitation: the context words are recorded and whole blocks do not pass through the context's buffer; the return value 0 is not recorded; a context BlockInit did not fill and unreadable data stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/sha1ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsSha1Digest and the Block calls)
+- **`h_UtilsSha1Digest`** (`sceKernel`): `sceKernelUtilsSha1Digest` (0x840259f1)
+  - Limitation: the digest is recorded, the return value 0 is not; an unreadable data span or an unwritable digest stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
+  - Evidence: PSPAutotests tests/hash/sha1ctx.expected (49ed32cd, recorded on a PSP)
+  - Evidence: public PSPSDK contract (psputils.h: sceKernelUtilsSha1Digest and the Block calls)
 - **`h_VolatileMemTryLock`** (`sceKernel`): `sceKernelVolatileMemTryLock` (0xa14f40b2), `scePowerVolatileMemTryLock` (0xfa97a599)
   - Limitation: as sceKernelVolatileMemLock (#341)
   - Evidence: PSPAutotests tests/power/volatile/trylock.expected (as lock.expected, and 0x802B0200 while locked)
@@ -1169,22 +1883,103 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_volatile_unlock_mode
   - Evidence: tests/native/hle_thread_selftest.c:test_volatile_mem_unlock_states
 - **`h_WaitEventFlag`** (`sceKernel`): `sceKernelWaitEventFlag` (0x402fcf22)
-  - Limitation: the cited cells cover the named signal/cancel outcomes and selected wait modes; an unknown UID, or a UID of another kernel-object kind, returns 0x8002019A; other mode, pointer, and multi-waiter precedence is not established
+  - Limitation: the cited cells cover the named signal/cancel outcomes and selected wait modes; a timeout of 0 that expires leaves outBits alone (pspautotests tests/threads/events/wait, issue #5681); an unknown UID, or a UID of another kernel-object kind, returns 0x8002019A; other mode, pointer, and multi-waiter precedence is not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: event signal/cancel before deadline and late dispatch)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: event flag poll/wait modes and outputs)
+- **`h_WaitEventFlagCB`** (`sceKernel`): `sceKernelWaitEventFlagCB` (0x328c546a)
+  - Limitation: an already set flag in an interrupt handler answers 0x80020064 as a bad one does, inferred and not recorded; timeout durations and several waiters are not pinned
+  - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): event flag block: release, delete (0x800201B5), cancel (0x800201A9) and timeout (0x800201A8, 0 left) around a callback
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): with interrupts or dispatch disabled an invalid mode answers 0x80020195, and a bad, an unmatched and an already set flag 0x800201A7; in an interrupt handler an invalid mode, a bad and an unmatched flag answer 0x80020064
+  - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
+  - Evidence: tests/native/hle_thread_selftest.c:test_evf_cb_immediate
+  - Evidence: tests/native/hle_thread_selftest.c:test_evf_typed_uids_and_delete
 - **`h_WaitSema`** (`sceKernel`): `sceKernelWaitSema` (0x4e3a1105)
-  - Limitation: the cited cells cover selected count, signal/cancel, and timeout outcomes; invalid timeout pointers, negative counts, general multi-waiter ordering, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured
+  - Limitation: the cited cells cover selected count, signal/cancel, and timeout outcomes; the arrival order on a FIFO semaphore follows PSPAutotests tests/threads/semaphores/fifo.expected, recorded on a PSP; invalid timeout pointers, negative counts, an arrival on a priority semaphore (attribute 0x100) that others wait on, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: semaphore signal/cancel before deadline and late dispatch)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: semaphore count and wait results)
+- **`h_WaitSemaCB`** (`sceKernel`): `sceKernelWaitSemaCB` (0x6d212bac)
+  - Limitation: the tests pin the context refusals, one callback before a block, a delete from and after the callback, and a signalled wake; the time left after a satisfied timed wait is PPSSPP-derived, and timeout durations, several waiters and a callback that waits itself are not pinned
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad semaphore, a bad count and a valid wait
+  - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): sema block: release, delete (0x800201B5), cancel (0x800201A9) and timeout (0x800201A8, 0 left) around a callback
+  - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_sema_count_validation
+  - Evidence: tests/native/hle_thread_selftest.c:test_sema_timed_wait_writes_time_left
 - **`h_WaitThreadEnd`** (`sceKernel`): `sceKernelWaitThreadEnd` (0x278c0df5)
   - Limitation: the cells join a worker that exits at once (return, ExitThread or ExitDeleteThread with four status values) with a NULL timeout; a join that blocks on a running thread, timeouts, multiple joiners and the remaining-time write are source-selftested only
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-THREAD-EXIT-001: ED-R77, ED-R00, ED-RNEG, ED-RERR, ED-X77, ED-X00, ED-XNEG, ED-XERR, ED-D77, ED-D00, ED-DNEG, ED-DERR)
   - Evidence: tests/native/hle_thread_selftest.c:test_wait_thread_end_invalid_targets
   - Evidence: tests/native/hle_thread_selftest.c:test_wait_thread_end_already_ended
   - Evidence: tests/native/hle_thread_selftest.c:test_wait_thread_end_blocking_and_resume
+- **`h_WaitThreadEndCB`** (`sceKernel`): `sceKernelWaitThreadEndCB` (0x840e8133)
+  - Limitation: callbacks, timeouts, a suspended waiter and the refusals are pinned to one run; an ended thread in an interrupt handler is refused by inference, and from which SDK version on the wait type has the bit 0x100 is not measured
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad thread answers 0x80020197 in every context, a running and a never started one 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler
+  - Evidence: PSPAutotests tests/threads/scheduling/waittimeouts.expected (e37443a6, recorded on a PSP): WaitThreadEndCB timeouts answer 0x800201A8
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-cb-one, tt-cb-two, tt-cb-pending, tt-cb-pending-ended, tt-cb-pending-bad-uid, tt-cb-returns-1, tt-cb-target-ends-inside, tt-cb-timeout-inside, tt-cb-timeout-after, tt-cb-timeout-0, tt-wait-suspend, tt-dispatch-off, tt-interrupts-off)
+  - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_wait_thread_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_thread_end_cb_execution
 - **`h_WakeupThread`** (`sceKernel`): `sceKernelWakeupThread` (0xd59ead2f)
   - Limitation: the cited cells cover wakeup-count accumulation and a sleeping target; specific invalid-target errors, repeated wakeup order, and interactions with termination are not all established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: wakeups accumulate while the target is not sleeping)
+- **`h_Mp3CheckStreamDataNeeded`** (`sceMp3`): `sceMp3CheckStreamDataNeeded` (0xd0a56296)
+  - Limitation: the recorded results are reproduced; a handle opened by the low-level calls is recorded, and has no test here
+  - Evidence: PSPAutotests tests/audio/mp3/checkneeded.expected (e37443a6, recorded on a PSP): 1 on an empty buffer, 0 on a full one, 0x80671102 for an unreserved or bare handle, 0x80671001 for -1 and 2
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
+- **`h_Mp3Decode`** (`sceMp3`): `sceMp3Decode` (0xd021c0fb)
+  - Limitation: the frame size, the halves and the sample count follow the recording; the samples come from the host decoder, an unmapped output pointer is refused without a measurement, and the caller's wait is PPSSPP's
+  - Evidence: PSPAutotests tests/audio/mp3/stream.expected (e37443a6, recorded on a PSP): 4608 bytes a frame, alternating halves, 0x480 samples more each time
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
+- **`h_Mp3GetBitRate`** (`sceMp3`): `sceMp3GetBitRate` (0x87677e40)
+  - Limitation: one bit rate is pinned; the recorded table's other rates and the refused free format have no test; a handle opened by the low-level calls is recorded, and has no test here
+  - Evidence: PSPAutotests tests/audio/mp3/getbitrate.expected (e37443a6, recorded on a PSP): the header's bit rate in kbps; 0x80671103 before sceMp3Init
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3GetFrameNum`** (`sceMp3`): `sceMp3GetFrameNum` (0x3548aec8)
+  - Limitation: the count is estimated from the stream's size and the first frame's bit rate, which agrees with the recording's headers; a variable bit rate is not covered; a handle opened by the low-level calls is recorded, and has no test here
+  - Evidence: PSPAutotests tests/audio/mp3/getframenum.expected (e37443a6, recorded on a PSP): 875 frames for the test file; 0x80671103 before sceMp3Init
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3GetInfoToAddStreamData`** (`sceMp3`): `sceMp3GetInfoToAddStreamData` (0xa703fe0f)
+  - Limitation: the recorded sequence is reproduced on the project's own tone file; an unmapped pointer is skipped, PPSSPP's choice
+  - Evidence: PSPAutotests tests/audio/mp3/infotoadd.expected (e37443a6, recorded on a PSP): the place, size and file position before and after adding half and the rest; NULL pointers accepted
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3GetLoopNum`** (`sceMp3`): `sceMp3GetLoopNum` (0xd8f54a51)
+  - Limitation: the new handle's -1 and a set 0 are pinned; a handle opened by the low-level calls is recorded, and has no test here
+  - Evidence: PSPAutotests tests/audio/mp3/getloopnum.expected (e37443a6, recorded on a PSP): -1 for a new handle, the value set otherwise; 0x80671102 for an unreserved or bare handle
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3GetMPEGVersion`** (`sceMp3`): `sceMp3GetMPEGVersion` (0xae6d2027)
+  - Limitation: the version 3 and the refusal are pinned; a handle opened by the low-level calls is recorded, and has no test here
+  - Evidence: PSPAutotests tests/audio/mp3/getmpegversion.expected (e37443a6, recorded on a PSP): 3 for MPEG-1; 0x80671102 before sceMp3Init
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3GetMaxOutputSample`** (`sceMp3`): `sceMp3GetMaxOutputSample` (0x87c263d1)
+  - Limitation: 1152 is pinned; the value for MPEG-2 is not recorded; a handle opened by the low-level calls is recorded, and has no test here
+  - Evidence: PSPAutotests tests/audio/mp3/getmaxoutput.expected (e37443a6, recorded on a PSP): 1152 for every MPEG-1 channel mode; 0x80671103 before sceMp3Init
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3GetMp3ChannelNum`** (`sceMp3`): `sceMp3GetMp3ChannelNum` (0x7f696782)
+  - Limitation: stereo and the refusal are pinned; a handle opened by the low-level calls is recorded, and has no test here
+  - Evidence: PSPAutotests tests/audio/mp3/getchannel.expected (e37443a6, recorded on a PSP): 2 for stereo, joint stereo and dual channel, 1 for mono; 0x80671103 before sceMp3Init
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
+- **`h_Mp3GetSamplingRate`** (`sceMp3`): `sceMp3GetSamplingRate` (0x8f450998)
+  - Limitation: 44100 and, with a newer SDK version set, 48000 are pinned; the 48000 cell is PPSSPP-derived; a handle opened by the low-level calls is recorded, and has no test here
+  - Evidence: PSPAutotests tests/audio/mp3/getsamplerate.expected (e37443a6, recorded on a PSP): 44100 for a 44.1 kHz stream; 0x80671103 before sceMp3Init
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
+- **`h_Mp3GetSumDecodedSample`** (`sceMp3`): `sceMp3GetSumDecodedSample` (0x354d27ea)
+  - Limitation: the recorded counts are reproduced; a handle opened by the low-level calls is recorded, and has no test here
+  - Evidence: PSPAutotests tests/audio/mp3/getsumdecoded.expected (e37443a6, recorded on a PSP): 0 after init and 1152 more for each frame
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
+- **`h_Mp3Init`** (`sceMp3`): `sceMp3Init` (0x44e07129)
+  - Limitation: the recorded handle and header refusals are reproduced; the sample rates each SDK version accepts and the caller's wait follow PPSSPP
+  - Evidence: PSPAutotests tests/audio/mp3/init.expected (e37443a6, recorded on a PSP): 0x80671102 for an unreserved or bare handle, 0x807F00FD with no frame header, 0 for MPEG-1 layer III
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3InitResource`** (`sceMp3`): `sceMp3InitResource` (0x35750070)
+  - Limitation: both recorded results are reproduced; the caller's wait of 200 us is PPSSPP's, not measured
+  - Evidence: PSPAutotests tests/audio/mp3/initresource.expected (e37443a6, recorded on a PSP): 0 once and twice
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
 - **`h_Mp3LowLevelDecode`** (`sceMp3`): `sceMp3LowLevelDecode` (0xe3ee2c81)
   - Limitation: PPSSPP-derived, not PSP-measured. Bytes used are the leading zero bytes plus the frame, as PPSSPP's bundled FFmpeg and JPCSP both report (a PPSSPP build on libavcodec 57.48.101 or later reports the whole window). A non-header start, too few bytes or an ID3v1 tag returns 0 with no PCM as in PPSSPP, where JPCSP returns 0x80672001. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).
   - Evidence: PPSSPP 0028f30da6784570264a41ef6cce1c3963692ea7 Core/HLE/sceMp3.cpp sceMp3LowLevelDecode, one frame from at most 4096 source bytes into stereo s16, the bytes used and PCM bytes written, result 0
@@ -1194,52 +1989,182 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: PPSSPP-derived, not PSP-measured. Takes any handle number without sceMp3InitResource and ignores its second argument, as the #2640 checklist asks; JPCSP instead requires a reserved handle 0 or 1. A low-level context does not count against the two reserved handles, and the stream and format calls answer its number as an unused one.
   - Evidence: PPSSPP 0028f30da6784570264a41ef6cce1c3963692ea7 Core/HLE/sceMp3.cpp sceMp3LowLevelInit, a context under any caller-chosen handle number, replacing one already held there
   - Evidence: tests/native/hle_thread_selftest.c:test_mp3_low_level
+- **`h_Mp3NotifyAddStreamData`** (`sceMp3`): `sceMp3NotifyAddStreamData` (0x0db149f4)
+  - Limitation: the count follows the size as recorded; bytes past the stream area are not taken and are reported by name, which is not measured
+  - Evidence: PSPAutotests tests/audio/mp3/notifyadd.expected (e37443a6, recorded on a PSP): 0 for sizes 0, -1 and 1, which move the count by that much; 0x80671102 for an unreserved or bare handle
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_notify_past_area_end_reported
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3ReleaseMp3Handle`** (`sceMp3`): `sceMp3ReleaseMp3Handle` (0xf5478233)
+  - Limitation: the recorded results are reproduced; releasing a low-level handle is PPSSPP-derived
+  - Evidence: PSPAutotests tests/audio/mp3/release.expected (e37443a6, recorded on a PSP): 0 for a handle, a second release and an unused number; 0x80671001 for -1 and 2
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3ReserveMp3Handle`** (`sceMp3`): `sceMp3ReserveMp3Handle` (0x07ec321a)
+  - Limitation: the recorded handles and refusals are reproduced; an unreadable block, which crashes a PSP, answers 0x80000103, PPSSPP's choice
+  - Evidence: PSPAutotests tests/audio/mp3/reserve.expected (e37443a6, recorded on a PSP): two handles, then 0x80671201; a start at or past the end 0x80671003; a NULL block reserves a bare handle
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3ResetPlayPosition`** (`sceMp3`): `sceMp3ResetPlayPosition` (0x2a368661)
+  - Limitation: rewinds to the stream's start and clears the sample count; the refusals before sceMp3Init follow PPSSPP and have no recorded cell cited here
+  - Evidence: PSPAutotests tests/audio/mp3/stream.expected (e37443a6, recorded on a PSP): the file read to its end and played again
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3ResetPlayPositionByFrame`** (`sceMp3`): `sceMp3ResetPlayPositionByFrame` (0x0840e808)
+  - Limitation: the byte positions follow the recording for the tested frame; the refusal of a frame past the end is source-tested
+  - Evidence: PSPAutotests tests/audio/mp3/resetposbyframe.expected (e37443a6, recorded on a PSP): frame 0 starts at the first byte, any other one byte before its nominal place
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3SetLoopNum`** (`sceMp3`): `sceMp3SetLoopNum` (0x3cef484f)
+  - Limitation: 0 is pinned; the negative values are implemented as recorded and have no test; a handle opened by the low-level calls is recorded, and has no test here
+  - Evidence: PSPAutotests tests/audio/mp3/setloopnum.expected (e37443a6, recorded on a PSP): 0, with values below 0 read back as -1; 0x80671102 for an unreserved or bare handle
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+- **`h_Mp3TermResource`** (`sceMp3`): `sceMp3TermResource` (0x3c2fa058)
+  - Limitation: the recorded results are reproduced and every handle is freed; the caller's wait of 100 us is PPSSPP's, not measured
+  - Evidence: PSPAutotests tests/audio/mp3/initresource.expected (e37443a6, recorded on a PSP): 0 once, twice and three times; a reserve after it 0x80671201
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
+- **`h_Mp4Finish`** (`sceMp4`): `sceMp4Finish` (0x9042b257)
+  - Limitation: PPSSPP-derived, not PSP-measured. Lifecycle init/finish state only; demux/decode sceMp4 NIDs remain unregistered visible stops.
+  - Evidence: PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 Core/HLE/sceMp4.cpp sceMp4Finish
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp4_init_finish_lifecycle
+- **`h_Mp4Init`** (`sceMp4`): `sceMp4Init` (0x68651cbc)
+  - Limitation: PPSSPP-derived, not PSP-measured. Lifecycle init/finish state only; demux/decode sceMp4 NIDs remain unregistered visible stops.
+  - Evidence: PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 Core/HLE/sceMp4.cpp sceMp4Init
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp4_init_finish_lifecycle
 - **`h_MpegAtracDecode`** (`sceMpeg`): `sceMpegAtracDecode` (0x800c44df)
   - Limitation: decodes the frame the last sceMpegGetAtracAu held with the project's ATRAC3+ bridge into 2048 stereo s16 samples (a mono stream duplicated); refuses with no held frame or an undecodable frame, with unmeasured error values; not measured on this project's PSP
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_atrac_au_decode
 - **`h_MpegAvcCopyYCbCr`** (`sceMpeg`): `sceMpegAvcCopyYCbCr` (0x0558b075)
-  - Limitation: copies the decoded share of every plane and words 0 and 1 through both headers; not measured on the PSP, and overlapping planes are refused (#302)
+  - Limitation: copies the decoded share of every plane and words 0 and 1 through both headers; not measured on the PSP; overlapping planes, and a copy from or into a mode-2 buffer, are refused by name (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
 - **`h_MpegAvcCsc`** (`sceMpeg`): `sceMpegAvcCsc` (0x31bd0272)
-  - Limitation: converts the guest planes, read through the header's pointers, with the MEASURED PSP matrix and gives the MEASURED range refusals (including the y and h cells: y 1, 161, 200 and an odd h are invalid values); the destination is written from its first pixel with rows from the top of the picture (y never selects rows); the 16-bit modes use the MEASURED packing with alpha 0 and 32-pixel blocks 64 pixels apart (block origin at x 0 only measured, and only a 64-pixel-wide range at stride 512 was captured: a wider 16-bit range, or one whose block spacing passes the stride, is refused as not measured); a mode-2 buffer converts to zero pixels in 8888 (MEASURED) and is refused in 16-bit; that y must be a multiple of 16 is inferred from three refused values (#302)
+  - Limitation: converts the guest planes, read through the header's pointers, with the MEASURED PSP matrix and gives the MEASURED range refusals (including the y and h cells: y 1, 161, 200 and an odd h are invalid values); the destination is written from its first pixel with rows from the top of the picture (y never selects rows); the 16-bit modes use the MEASURED packing with alpha 0 and 32-pixel blocks 64 pixels apart (block origin at x 0 only measured, and only a 64-pixel-wide range at stride 512 was captured: a wider 16-bit range, or one whose block spacing passes the stride, is refused as not measured); a mode-2 buffer converts to its decoded picture in 8888 (MEASURED by probe case 262, boot 416), is refused in 16-bit as not measured, and is refused when its header names a picture that was not decoded into it; that y must be a multiple of 16 is inferred from three refused values (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_csc_swizzled_vram_mirrors
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_csc_measured_range_and_16bit
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_modes_2_and_3
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_recorded_colours
 - **`h_MpegAvcDecodeDetail`** (`sceMpeg`): `sceMpegAvcDecodeDetail` (0x0f6c18d7)
   - Limitation: the 13 words MEASURED on a PSP-3000 (PSP-MPEG-001): word 0 is 0, words 2 and 3 the header's frame width and height, words 4-7 zero, word 8 the last decode's frame status; word 1 is written as the pictures decoded, which the PSP's is not (0 after 240 pictures), and words 9-12 as 0, one of which holds an unidentified pointer on the PSP (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_avc_decode_detail
+- **`h_MpegAvcDecodeMode`** (`sceMpeg`): `sceMpegAvcDecodeMode` (0xa11c7026)
+  - Limitation: pixel modes 0 to 3 are stored; the first word of the record is not used, and the refusals are not measured
+  - Evidence: PSPAutotests tests/video/pmf/pmf.expected (e37443a6, recorded on a PSP): 0 for a valid mode
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
+- **`h_MpegAvcDecodeStop`** (`sceMpeg`): `sceMpegAvcDecodeStop` (0x740fccd1)
+  - Limitation: status 0 with nothing held is pinned; a picture the decoder still holds is handed over with status 1, one in a call, through the address the buffer argument points to, which is JPCSP-derived; before the stream has ended one can still be missed, and an unusable address answers PPSSPP's -1
+  - Evidence: PSPAutotests tests/video/mpeg/decodeend.expected (e37443a6, recorded on a PSP): 0, with status 1 for the held picture on the first call and 0 after
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries
 - **`h_MpegAvcDecodeStopYCbCr`** (`sceMpeg`): `sceMpegAvcDecodeStopYCbCr` (0xf2930c9c)
   - Limitation: takes the address of the buffer pointer and hands over the picture the decoder still holds with status 1, as MEASURED after the last access unit (PSP-MPEG-001); that held picture is the one the decoder runs behind by (sceMpegAvcDecodeYCbCr), the decoder is drained only once the whole stream was fed, and a stop in mid-stream is not measured, nor is a stop on a mode-3 buffer, which is refused (#302); after a stop the decoder holds no earlier unit's picture, and one a host decoder still owes is dropped as it comes (an unmeasured model, #279)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_restart_after_stop
 - **`h_MpegAvcDecodeYCbCr`** (`sceMpeg`): `sceMpegAvcDecodeYCbCr` (0xf0eb1125)
-  - Limitation: runs one access unit behind as MEASURED (PSP-MPEG-001: the first call returns 0 with init 0 and no picture, each later call the picture of the unit before it); writes the decoder's samples into the MEASURED mode-1 strip layout through the header's plane pointers and sets words 0 and 1, or, into a mode-2 buffer, only the MEASURED 128-byte header (a mode-2 buffer holds no picture); a decode into a mode-3 buffer is refused (the PSP's first call returned 0 and wrote a 16-byte {h/16, w/16, 0, 0} header over a black 4:2:0 frame, its second call never returned, PSP-MPEG-001 boots 145 and 152, so the picture layout stays unmeasured); a picture larger than its InitYCbCr allocation or than 480x272 is refused as not measured, and the strip length from the decoded height rests on one measured geometry (#302)
+  - Limitation: runs one access unit behind as MEASURED (PSP-MPEG-001: the first call returns 0 with init 0 and no picture, each later call the picture of the unit before it); a host decoder that holds pictures back for longer (Media Foundation gives a group when the next one begins, unless the stream shows that it reorders no picture) gives them late, one for each call and in order, none left out; writes the decoder's samples into the MEASURED mode-1 strip layout through the header's plane pointers and sets words 0 and 1, or, into a mode-2 buffer, only the MEASURED 128-byte header, with the picture kept by the runtime for sceMpegAvcCsc (one for each buffer; whether a PSP keeps more than the last one is unmeasured); a decode into a mode-3 buffer is refused (the PSP's first call returned 0 with no picture and its second never returned, PSP-MPEG-001 boots 145 and 152, so the picture layout stays unmeasured); a picture larger than its InitYCbCr allocation or than 480x272 is refused as not measured, and the strip length from the decoded height rests on one measured geometry (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_mode2_decode
 - **`h_MpegAvcInitYCbCr`** (`sceMpeg`): `sceMpegAvcInitYCbCr` (0x67179b1b)
-  - Limitation: writes the MEASURED mode-1 header (eight plane pointers into the buffer) and leaves the planes; mode 2 returns 0 for the measured 128-byte buffer (its bytes before a decode are zeroed, unmeasured) and mode 3 returns 0 and writes nothing (its effect is unmeasured); an odd number of 16-pixel strips is refused as not measured, and the query's mode-1 limits stand in for Init's own, applied to modes 2 and 3 too (only 480x272 was passed to Init there) (#302)
+  - Limitation: writes the MEASURED mode-1 header (eight plane pointers into the buffer) and leaves the planes; mode 2 writes the 128-byte buffer MEASURED by probe case 262 (boot 416: 2 in words 4 to 11, 0 in the others listed) and mode 3 the black frame MEASURED there (Y 0x10, then 0x80); an odd number of 16-pixel strips is refused as not measured, and the query's mode-1 limits stand in for Init's own, applied to modes 2 and 3 too (only 480x272 was passed to Init there) (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_modes_2_and_3
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_recorded_colours
 - **`h_MpegAvcQueryYCbCrSize`** (`sceMpeg`): `sceMpegAvcQueryYCbCrSize` (0x211a057c)
   - Limitation: the sizes and refusals MEASURED for modes 0-4 and -1 (PSP-MPEG-001); a mode-3 size wider than 480, which does not follow 1.5 w h on the PSP, is refused as not modeled (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode
 - **`h_MpegChangeGetAuMode`** (`sceMpeg`): `sceMpegChangeGetAuMode` (0x9dcfb7ea)
   - Limitation: decode mode is validated and retained; skip mode fails closed because its queue/timestamp effect is not measured (#302)
+- **`h_MpegCreate`** (`sceMpeg`): `sceMpegCreate` (0xd8c5f121)
+  - Limitation: a create with enough memory and a sound ring answers 0; the codes for too little memory, a ninth context and a bad ring are not measured, and only the first fields of the PSP's context are written
+  - Evidence: PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0, and the handle's memory starts with LIBMPEG
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context
+  - Evidence: tests/native/hle_thread_selftest.c:test_mpeg_create_refused_in_interrupt
+- **`h_MpegDelete`** (`sceMpeg`): `sceMpegDelete` (0x606a4649)
+  - Limitation: a live context is torn down and answers 0; the result for an unknown handle, -1, is PPSSPP's
+  - Evidence: PSPAutotests tests/video/mpeg/ringbuffer/avail.expected (e37443a6, recorded on a PSP): a ring whose context was deleted answers 0x80618009
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context
+- **`h_MpegFinish`** (`sceMpeg`): `sceMpegFinish` (0x874624d6)
+  - Limitation: The host frees live contexts, clears initialization and returns zero. The thread test uses a library stub. No PSP result is recorded here, including repeated calls or a live context. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: src/rt/mpeg.c:mpeg_finish
+  - Evidence: PSPAutotests tests/video/mpeg/shared.c calls Finish without printing its result (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_mpeg_create_refused_in_interrupt
+- **`h_MpegFreeAvcEsBuf`** (`sceMpeg`): `sceMpegFreeAvcEsBuf` (0xceb870b1)
+  - Limitation: a freed buffer is handed out again; the results for index 0 and for others are PPSSPP-derived
+  - Evidence: PSPAutotests tests/video/mpeg/decodeend.expected (e37443a6, recorded on a PSP): 0 for an allocated buffer
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries
 - **`h_MpegGetAtracAu`** (`sceMpeg`): `sceMpegGetAtracAu` (0xe1ce83a7)
   - Limitation: one ATRAC3+ frame per call from an audio-only demux of the ring bytes the game fed; NO_DATA when none is demultiplexed; the AU clock is the media-engine model (first timestamp + 4180 per decoded block), not the stream's PES time; the ES buffer is a handle, as in PPSSPP, and is not written; not measured on this project's PSP
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_atrac_au_decode
+- **`h_MpegGetAvcAu`** (`sceMpeg`): `sceMpegGetAvcAu` (0xfe246728)
+  - Limitation: units and the end of the stream are source-tested on the project's own movie; the caller's wait and the refusals follow PPSSPP
+  - Evidence: PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0 while units are left
+  - Evidence: PSPAutotests tests/video/mpeg/decodeend.expected (e37443a6, recorded on a PSP): 0x80618001 at the end of the stream
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_get_avc_au_refusals
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_feed_end_without_stream_size
+- **`h_MpegInit`** (`sceMpeg`): `sceMpegInit` (0x682a619b)
+  - Limitation: a first call answers 0; a second call, or one with no AV module loaded, is not measured
+  - Evidence: PSPAutotests tests/video/pmf/pmf.expected (e37443a6, recorded on a PSP): 0
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context
+- **`h_MpegInitAu`** (`sceMpeg`): `sceMpegInitAu` (0x167afd9e)
+  - Limitation: the results are recorded; the six words written to the access unit are PPSSPP-derived
+  - Evidence: PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0 for a video buffer and for an ATRAC one
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries
+- **`h_MpegMallocAvcEsBuf`** (`sceMpeg`): `sceMpegMallocAvcEsBuf` (0xa780cf7e)
+  - Limitation: the first buffer is recorded; the second and the 0 for a third are PPSSPP-derived
+  - Evidence: PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): the first call on a context returns 1
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries
+- **`h_MpegQueryAtracEsSize`** (`sceMpeg`): `sceMpegQueryAtracEsSize` (0xf8dcb679)
+  - Limitation: the recorded sizes are reproduced; the refusal of an unusable output word is PPSSPP-derived
+  - Evidence: PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0 with 0x840 and 0x2000
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries
+- **`h_MpegQueryMemSize`** (`sceMpeg`): `sceMpegQueryMemSize` (0xc132e22f)
+  - Limitation: the recorded size for mode 0 is returned whatever the mode; no test here enters it through its NID
+  - Evidence: PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0x10000
 - **`h_MpegQueryPcmEsSize`** (`sceMpeg`): `sceMpegQueryPcmEsSize` (0xc02cf6b5)
   - Limitation: the public 320-byte LPCM ES/output sizes are retained, but no PCM stream is exposed by this runtime (#302)
+- **`h_MpegQueryStreamOffset`** (`sceMpeg`): `sceMpegQueryStreamOffset` (0x21ff80e4)
+  - Limitation: the header's offset is reported; the refusals of a bad magic, version or offset follow PPSSPP
+  - Evidence: PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0 with the header's offset, 0x800
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_feed_end_without_stream_size
+- **`h_MpegQueryStreamSize`** (`sceMpeg`): `sceMpegQueryStreamSize` (0x611e9e11)
+  - Limitation: the header's size is reported; the refusals are PPSSPP-derived and a non-NULL unmapped address is not measured
+  - Evidence: PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0 with the header's stream size
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries
 - **`h_MpegQueryUserdataEsSize`** (`sceMpeg`): `sceMpegQueryUserdataEsSize` (0xc45c99cc)
   - Limitation: writes the 0xA0000 ES and output sizes PPSSPP c9e2afb6 uses and refuses a bad handle or pointer with -1; neither is measured on a PSP (#302)
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_userdata_imports
+- **`h_MpegRegistStream`** (`sceMpeg`): `sceMpegRegistStream` (0x42560f23)
+  - Limitation: a handle is returned for each stream, numbered here from a counter where the PSP's are offsets into the context; unknown stream types and a ninth stream are not measured
+  - Evidence: PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): a nonzero stream handle for the video and for the ATRAC stream
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_feed_end_without_stream_size
+- **`h_MpegRingbufferAvailable`** (`sceMpeg`): `sceMpegRingbufferAvailableSize` (0xb5f6dc87)
+  - Limitation: the recorded cells are reproduced; an unusable ring address is not measured
+  - Evidence: PSPAutotests tests/video/mpeg/ringbuffer/avail.expected (e37443a6, recorded on a PSP): the total less the packets held, and 0x80618009 once the context is deleted
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context
+- **`h_MpegRingbufferConstruct`** (`sceMpeg`): `sceMpegRingbufferConstruct` (0x37295ed8)
+  - Limitation: a ring that fits its memory is laid out as recorded; packet counts whose size overflows are accepted by the PSP and refused here
+  - Evidence: PSPAutotests tests/video/mpeg/ringbuffer/construct.expected (e37443a6, recorded on a PSP): counters at 0, the end 2048 bytes a packet past the start, 0x80610022 when the memory is too small
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context
+- **`h_MpegRingbufferDestruct`** (`sceMpeg`): `sceMpegRingbufferDestruct` (0x13407f13)
+  - Limitation: a ring answers 0; its three counters are cleared here where the PSP recorded them unchanged, and NULL answers 0x80020003 where the PSP recorded 0
+  - Evidence: PSPAutotests tests/video/mpeg/ringbuffer/destruct.expected (e37443a6, recorded on a PSP): 0 for a ring, a second call, an invalid ring and NULL, with the counters left as they were
+  - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
+- **`h_MpegRingbufferPut`** (`sceMpeg`): `sceMpegRingbufferPut` (0xb240a59e)
+  - Limitation: the callback and the count taken are source-tested; the results for a malformed ring are not measured and are named
+  - Evidence: PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): the callback is asked for 24 packets and the call returns 24
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_put_rereads_ring_after_callback
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_put_refusals_are_named
+- **`h_MpegRingbufferQueryMemSize`** (`sceMpeg`): `sceMpegRingbufferQueryMemSize` (0xd7a29f46)
+  - Limitation: the recorded sizes are reproduced up to the 32-bit limit; past it the PSP wraps and this handler answers 0xFFFFFFFF
+  - Evidence: PSPAutotests tests/video/mpeg/ringbuffer/memsize.expected (e37443a6, recorded on a PSP): 2152 bytes a packet
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries
+- **`h_MpegRingbufferQueryPackNum`** (`sceMpeg`): `sceMpegRingbufferQueryPackNum` (0x769bebb6)
+  - Limitation: the recorded division is reproduced for every recorded size
+  - Evidence: PSPAutotests tests/video/mpeg/ringbuffer/packnum.expected (e37443a6, recorded on a PSP): the size divided by 2152
+  - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries
 - **`h_MpegBaseCscAvc`** (`sceMpegbase`): `sceMpegBaseCscAvc` (0x91929a21)
   - Limitation: synthetic context words from JPCSP pending W-LLE-1; reads the eight bands through JPCSP's ME memory view (ME RAM, else guest memory) in JPCSP's band layout and converts the struct's whole picture, up to 720 x 576; band addresses are converted as given, so a zeroed struct converts ME RAM from offset 0 (the ME memory view) and returns 0, and a picture never decoded is no longer refused; 16-bit pixel modes and alpha follow sceMpegAvcCsc and are not measured
   - Evidence: tests/native/videocodec_selftest.c:test_csc
@@ -1402,10 +2327,42 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: PPSSPP-derived, not PSP-measured (derived-translated from PPSSPP rev 3bc60270eae3069f13dfbfdb7292a7e1375de6f6); stays fail-closed (0x80010086) unless SR_ADHOC_ENABLED=1 (#1139)
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_offline_refusal_stays_closed
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_online_all_39_handlers_real_tcp
+- **`h_NetAdhocctlAddHandler`** (`sceNet`): `sceNetAdhocctlAddHandler` (0x20b317a0)
+  - Limitation: the recorded results are reproduced; which id a freed place gives back is not measured
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): ids from 0, four in all, then 0x80410B12; NULL 0x80410B04; 0x80410B08 before init
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-handler)
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+- **`h_NetAdhocctlConnect`** (`sceNet`): `sceNetAdhocctlConnect` (0x0ad043ed)
+  - Limitation: a lone console's results and event are reproduced; joining another console goes through the project's own transport, whose timing is not a PSP's; the WLAN-off run measured results only, and its events are not modeled from it
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0, then event 1 and state 1; an error event when already in a group
+  - Evidence: PSPAutotests tests/net/adhoc/abandon.expected (e37443a6, recorded on a PSP): a disconnect right after it 0x80410B10, and the connect still completes
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-connect)
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+- **`h_NetAdhocctlCreate`** (`sceNet`): `sceNetAdhocctlCreate` (0xec0635c1)
+  - Limitation: a lone console's results and event are reproduced, the event's time within the recorded range; online play and Local play go through the project's own transport, whose timing is not a PSP's; the WLAN-off run measured results only, and its events are not modeled from it
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0, then event 1 and state 1; dashes, spaces and underscores 0x80410B04; an error event when already in a group
+  - Evidence: PSPAutotests tests/net/adhoc/ctlinit.expected (e37443a6, recorded on a PSP): a second request while one is in flight 0x80410B10
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-create)
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+- **`h_NetAdhocctlDelHandler`** (`sceNet`): `sceNetAdhocctlDelHandler` (0x6402490b)
+  - Limitation: the recorded results are reproduced; an id from 0 to 3 that holds no handler is not measured and stops by name
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0 for a registered id, 0x80410B06 for 100 and -1, 0x80410B08 when not initialized
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-term)
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+- **`h_NetAdhocctlDisconnect`** (`sceNet`): `sceNetAdhocctlDisconnect` (0x34401d65)
+  - Limitation: the recorded results are reproduced; how long the event takes out of a group is known only as under 500 ms; the WLAN-off run measured results only, and its events are not modeled from it
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0, then event 2 and state 0, in and out of a group
+  - Evidence: PSPAutotests tests/net/adhoc/abandon.expected (e37443a6, recorded on a PSP): 0x80410B10 while a create or connect is in flight
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-create-leave, adhocsw-connect-leave)
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
 - **`h_NetAdhocctlGetAddrByName`** (`sceNet`): `sceNetAdhocctlGetAddrByName` (0x99560abe)
   - Limitation: PPSSPP-derived, not PSP-measured (derived-translated from PPSSPP rev 3bc60270eae3069f13dfbfdb7292a7e1375de6f6); stays fail-closed (0x80010086) unless SR_ADHOC_ENABLED=1 (#1139)
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_offline_refusal_stays_closed
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_online_all_39_handlers_real_tcp
+- **`h_NetAdhocctlGetAdhocId`** (`sceNet`): `sceNetAdhocctlGetAdhocId` (0x362cbe8f)
+  - Limitation: the recorded bytes are reproduced; the padding after them and an unusable pointer are not measured
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): the 13 bytes passed to init
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
 - **`h_NetAdhocctlGetNameByAddr`** (`sceNet`): `sceNetAdhocctlGetNameByAddr` (0x8916c003)
   - Limitation: PPSSPP-derived, not PSP-measured (derived-translated from PPSSPP rev 3bc60270eae3069f13dfbfdb7292a7e1375de6f6); stays fail-closed (0x80010086) unless SR_ADHOC_ENABLED=1 (#1139)
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_offline_refusal_stays_closed
@@ -1415,44 +2372,116 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_net_core_without_network
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_online_all_39_handlers_real_tcp
   - Evidence: PSPAutotests tests/net (70e72391, recorded on a PSP): before sceNetAdhocctlInit, GetState, AddHandler and Create return NOT_INITIALIZED 0x80410b08 (net/adhoc/adhocctl "Before init")
+- **`h_NetAdhocctlGetPeerInfo`** (`sceNet`): `sceNetAdhocctlGetPeerInfo` (0x8db83fdc)
+  - Limitation: a lone console's results are recorded; another player's record follows PPSSPP and is not measured
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0x80410716 for the console's own address and for an unknown one
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+- **`h_NetAdhocctlGetPeerList`** (`sceNet`): `sceNetAdhocctlGetPeerList` (0xe162cb14)
+  - Limitation: a lone console's list is recorded; the entries of other players follow PPSSPP and are not measured
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0x80410682 with a size of 0 out of a group, 0 with a size of 0 alone in one
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+- **`h_NetAdhocctlGetScanInfo`** (`sceNet`): `sceNetAdhocctlGetScanInfo` (0x81aee1be)
+  - Limitation: the empty list is recorded; the 28-byte entries of a found group follow PPSSPP and are not measured
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0 with a size of 0 when nothing was found
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-scan-info)
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+- **`h_NetAdhocctlGetState`** (`sceNet`): `sceNetAdhocctlGetState` (0x75ecd386)
+  - Limitation: the recorded results are reproduced; an unusable output pointer is not measured and stops by name
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0x80410B08 with the output untouched before init, then 0 out of a group and 1 in one
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-handler)
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+- **`h_NetAdhocctlInit`** (`sceNet`): `sceNetAdhocctlInit` (0xe26f226e)
+  - Limitation: the recorded results are reproduced; the order of the argument checks and the other id types are not measured, and an unmeasured form stops by name
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): stacks under 0xC00 0x80410B13, priorities 0 and 0x80 0x80020193, a NULL id or type 3 0x80410B04, a second init 0x80410B07
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-init)
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
 - **`h_NetAdhocctlJoin`** (`sceNet`): `sceNetAdhocctlJoin` (0x5e7f79c9)
   - Limitation: PPSSPP-derived, not PSP-measured (derived-translated from PPSSPP rev 3bc60270eae3069f13dfbfdb7292a7e1375de6f6); stays fail-closed (0x80010086) unless SR_ADHOC_ENABLED=1 (#1139)
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_offline_refusal_stays_closed
   - Evidence: tests/native/hle_thread_selftest.c:test_adhoc_online_all_39_handlers_real_tcp
+- **`h_NetAdhocctlScan`** (`sceNet`): `sceNetAdhocctlScan` (0x08fff7a0)
+  - Limitation: an empty scan's results, states and event are reproduced; found groups come from the project's own transport and are not measured; the WLAN-off run measured results only, and its events are not modeled from it
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0, then event 3 and state 0 with an empty list
+  - Evidence: PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): state 2 until the event, 772 to 781 ms after the call
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-scan)
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+- **`h_NetAdhocctlTerm`** (`sceNet`): `sceNetAdhocctlTerm` (0x9d689e13)
+  - Limitation: the recorded results are reproduced; a term while a request is in flight is not measured and stops by name
+  - Evidence: PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0 before init, after init and again
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-term)
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_lone_console
+  - Evidence: tests/native/hle_thread_selftest.c:test_adhocctl_teardown
 - **`h_NetApctlAddHandler`** (`sceNet`): `sceNetApctlAddHandler` (0x8abadd51)
   - Limitation: callbacks never run while disconnected. A full table takes precedence even over an unmapped handler (PPSSPP-derived). NULL or unmapped handlers with space available and calls outside initialized Apctl stop by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): the same callback gets ids 0 and 1. After deleting id 1 a distinct callback gets 1, then a third returns 0x80410a0f
   - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): with Apctl initialized and disconnected, a first and a second handler get ids; with those two added, the second function again and NULL return 0x80410a0f; a freed id is given again
   - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlAddHandler and NetApctl_AddHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): two handlers for a game, checked first, and the lowest free id from 0
+- **`h_NetApctlConnect`** (`sceNet`): `sceNetApctlConnect` (0xcfb957c6)
+  - Limitation: recorded for profiles 10, 11, 100 and -1, and inferred for 12 to 99; no connection is ever made; profiles 0 to 9 and any other stop by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetApctlDelHandler`** (`sceNet`): `sceNetApctlDelHandler` (0x5963991b)
   - Limitation: 0x80410a82 for ids from 2 up other than 2, 99, 100 and -1 is PPSSPP-derived. Each modelled error logs once. Outside initialized Apctl it returns 0x80010086, a project decision (UNMEASURED), and deletes nothing
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): ids 2 and 99 return 0x80410a82. Deleting the duplicate registration succeeds
   - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): DelHandler of an added id returns 0, again on the freed id 0x80410a09, and ids 100 and -1 return 0x80410a82
   - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlDelHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): every id from the two-handler limit up returns 0x80410a82
+- **`h_NetApctlDisconnect`** (`sceNet`): `sceNetApctlDisconnect` (0x24fe91a1)
+  - Limitation: 0 while disconnected (recorded), which is the only state here; a call before Init stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetApctlGetInfo`** (`sceNet`): `sceNetApctlGetInfo` (0x2befdf23)
+  - Limitation: 0x80410a05 while disconnected, recorded for codes 0, 1, 2, 8, 10, 11 and 20 and applied to the others; a call before Init stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetApctlGetState`** (`sceNet`): `sceNetApctlGetState` (0x5deac81b)
-  - Limitation: only initialized, disconnected Apctl with WLAN on. Unsupported ordering or an invalid output span stops by name
+  - Limitation: disconnected with WLAN on. 0x80410a0d before Init and after Term, NULL output included, and 0x80410a03 for NULL after Init are recorded (PSPAutotests tests/net/adhoc/apctlinit.expected, 49ed32cd). A call before core Net or the modules are ready, or an invalid output span, stops by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): GetState returns 0 and writes state 0
 - **`h_NetApctlInit`** (`sceNet`): `sceNetApctlInit` (0xe2f91f9b)
-  - Limitation: disconnected Inet with WLAN on only. No thread is created. The smallest successful stack is unknown. Other successes above 0x200 within priorities 0x08-0x77 are PPSSPP-derived and log once. Unsupported arguments, later Inet lifetimes and Inet Term while active stop by name
+  - Limitation: disconnected Inet with WLAN on only. No thread is created. The smallest successful stack is unknown. Other successes above 0x200 within priorities 0x08-0x77 are PPSSPP-derived and log once. Init in a later Inet lifetime is PPSSPP-derived and logs once. Unsupported arguments and Inet Term while active stop by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): with stack 0x1600 priorities 0x08, 0x30 and 0x77 succeed, 0x07 and 0x78 return 0x80020193. At priority 0x30 stacks 0x1ff and 0x200 return 0x80410a0e
   - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): after Net and Inet setup with no access point, sceNetApctlInit(0x1600, 0x30) returns 0, again 0x80410a01, and Init after Term 0 in the same Inet lifetime
   - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlInit (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): Init consults only the initialized flag, whatever its stack size and priority
 - **`h_NetApctlTerm`** (`sceNet`): `sceNetApctlTerm` (0xb3edd0ec)
-  - Limitation: disconnected Inet with WLAN on only. Term with handlers still added or in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers
+  - Limitation: disconnected Inet with WLAN on only. Term with handlers still added drops them, which is PPSSPP-derived and logs once. Term in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): Term before the first Init returns 0
   - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added
 - **`h_NetEtherNtostr`** (`sceNet`): `sceNetEtherNtostr` (0x89360950)
-  - Limitation: formats a readable six-byte MAC address into the bounded 18-byte lowercase text form without a network stack and returns the text address; the return value (PPSSPP treats the call as void), invalid pointer precedence and the complete text domain are not hardware measured
+  - Limitation: formats a readable six-byte MAC address into the bounded 18-byte lowercase text form without a network stack and returns its length, 0x11, which pspautotests net/primary/ether.expected records on a PSP (corroborative, not measured by this project); invalid pointer precedence and the complete text domain are not hardware measured
   - Evidence: tests/native/hle_thread_selftest.c:test_named_refusals
+- **`h_NetEtherStrton`** (`sceNet`): `sceNetEtherStrton` (0xd27961c9)
+  - Limitation: six pairs of hex digits with one character between them; other text, for which the PSP writes bytes read past the string, stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/primary/ether.expected (49ed32cd, recorded on a PSP)
+- **`h_NetFreeThreadinfo`** (`sceNet`): `sceNetFreeThreadinfo` (0x50647530)
+  - Limitation: 0 for a live or ended thread and 0x80410104 for an unknown id (recorded); there is no per-thread network state to free
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetGetLocalEtherAddr`** (`sceNet`): `sceNetGetLocalEtherAddr` (0x0bf0a3ae)
   - Limitation: always 0x80410180, because no ad hoc group and no access point connection ever starts with no network; the address a PSP returns once one has started is not modelled; the answer before sceNetInit is UNMEASURED
   - Evidence: tests/native/hle_thread_selftest.c:test_net_core_without_network
   - Evidence: PSPAutotests tests/net (70e72391, recorded on a PSP): 0x80410180 with the buffer untouched before, during and after sceNetApctlInit (net/adhoc/apctlinit) and before an ad hoc group (net/adhoc/adhocctl, net/adhoc/pdp)
+- **`h_NetInetInetAddr`** (`sceNet`): `sceNetInetInetAddr` (0xb75d5b0a)
+  - Limitation: the 18 recorded texts and their rule; a part past 32 bits or an unreadable text stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetInetAton`** (`sceNet`): `sceNetInetInetAton` (0x1bdf5d13)
+  - Limitation: the 18 recorded texts and their rule; a part past 32 bits or an unreadable text stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetInetNtop`** (`sceNet`): `sceNetInetInetNtop` (0xd0792666)
+  - Limitation: family 2 only; another family or a buffer that is too small stops by name, because its error is read with sceNetInetGetErrno, which has no handler
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetInetPton`** (`sceNet`): `sceNetInetInetPton` (0xe30b8c19)
+  - Limitation: family 2 only; another family stops by name, because its error is read with sceNetInetGetErrno, which has no handler
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)
 - **`h_NetInetInit`** (`sceNet`): `sceNetInetInit` (0x17943399)
   - Limitation: models only Inet lifecycle state after core Net and both COMMON and INET modules are ready; duplicate Init and unmet setup stop by name; guest pool and thread effects beyond core Net are unmeasured, and sockets, access-point control, DNS, and host transport are not enabled
   - Evidence: tests/native/hle_thread_selftest.c:test_net_inet_lifecycle_without_network
@@ -1465,19 +2494,59 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: the library's state and its pool (from the user partition) only: no network stack, no socket and no host network API; the SceNetCallout and SceNetNetintr threads are not created; the PSP results were recorded with the WLAN switch on, and with the console profile's switch off sceNetInit still returns 0 (UNMEASURED; PPSSPP does not consult the switch either); the pool-size and priority codes, the pool's placement and the Init failure codes follow PPSSPP (a behaviour reference, UNMEASURED); a second Init without Term starts over with one pool, but checks its arguments before releasing the first pool, unlike PPSSPP (the PSP's order is UNMEASURED); a pool size whose 256-byte rounding passes 4 GB is refused with NO_MEMORY; core re-Init while Inet is active stops by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_core_without_network
   - Evidence: PSPAutotests tests/net (70e72391, recorded on a PSP): sceNetInit(0x20000, 0x20, 0x1000, 0x20, 0x1000) returns 0 in every net test with no access point connected, and again after sceNetTerm (net/adhoc/socketids)
+- **`h_NetResolverCreate`** (`sceNet`): `sceNetResolverCreate` (0x244172af)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; ids count from 1 here, which the recording does not print; the 33rd live resolver stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetResolverDelete`** (`sceNet`): `sceNetResolverDelete` (0x94523e09)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; with an asynchronous lookup not collected it stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetResolverInit`** (`sceNet`): `sceNetResolverInit` (0xf3370e61)
-  - Limitation: tracks only lifecycle in the disconnected Inet stack with WLAN on; first Init without prior object operations is PPSSPP-derived and logs once; unsupported ordering stops by name; resolver objects, DNS and host transport remain outside the handler
+  - Limitation: tracks only lifecycle in the disconnected Inet stack with WLAN on; first Init without prior object operations, and Init after a Term in the same or a later Inet lifetime, are PPSSPP-derived and each logs once; Init outside that stack stops by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_resolver_lifecycle_without_network
   - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): after normal Net/Inet setup, AP Term and a preceding resolver Create/lookup/Stop/Delete, first Init returns 0 and duplicate Init returns 0x80000020
   - Evidence: PPSSPP Core/HLE/sceNetResolver.cpp:sceNetResolverInit (cdf563b85c42c275ec2835a0883f48d63a9c9406): Init consults only the initialized flag; equivalence of Init without prior resolver object operations is reference-derived
+- **`h_NetResolverPollAsync`** (`sceNet`): `sceNetResolverPollAsync` (0x4ee99358)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; a NULL status is recorded only with nothing to collect and stops otherwise
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetResolverStartAtoN`** (`sceNet`): `sceNetResolverStartAtoN` (0x629e2fb7)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; every lookup fails with 0x80410402 and is logged; NULL pointers stop
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetResolverStartAtoNAsync`** (`sceNet`): `sceNetResolverStartAtoNAsync` (0xaac09184)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; the failure is ready at once; NULL pointers stop
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetResolverStartNtoA`** (`sceNet`): `sceNetResolverStartNtoA` (0x224c5f44)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; every lookup fails with 0x80410402 and is logged; no query is made
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetResolverStartNtoAAsync`** (`sceNet`): `sceNetResolverStartNtoAAsync` (0x14c17ef9)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; the failure is ready at once; an empty or NULL name stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetResolverStop`** (`sceNet`): `sceNetResolverStop` (0x808f6063)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; no lookup is ever running, so 0x8041040a; with an asynchronous lookup not collected it stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetResolverTerm`** (`sceNet`): `sceNetResolverTerm` (0x6138194a)
   - Limitation: clears active Resolver and permits repeated Term in the same disconnected Inet lifetime with WLAN on; Term without successful Init in this lifetime stops by name; LoadExec resets the lifecycle state
   - Evidence: tests/native/hle_thread_selftest.c:test_net_resolver_lifecycle_without_network
   - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): first and repeated Resolver Term return 0 after Init and deletion of the resolver objects
+- **`h_NetResolverWaitAsync`** (`sceNet`): `sceNetResolverWaitAsync` (0x12748eb9)
+  - Limitation: only the disconnected Inet stack with WLAN on; any other state stops by name; never waits, because a failed lookup is ready at once; a NULL status stops
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetTerm`** (`sceNet`): `sceNetTerm` (0x281928a9)
   - Limitation: frees the pool and clears the library state; sceNetTerm before sceNetInit returns 0 as PPSSPP does (UNMEASURED); core Term while Inet is active stops by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_core_without_network
   - Evidence: PSPAutotests tests/net (70e72391, recorded on a PSP): sceNetTerm returns 0 after sceNetInit (net/adhoc/apctl, apctlinit, loopback)
+- **`h_NetThreadAbort`** (`sceNet`): `sceNetThreadAbort` (0xad6844c6)
+  - Limitation: offline only: no call modelled here waits, so an abort of a live thread returns 0 and ends nothing; with ad hoc play on it stops by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NpDrmClearLicenseeKey`** (`sceNp`): `sceNpDrmClearLicenseeKey` (0x9b745542)
   - Limitation: forgets the recorded key and returns 0; not hardware measured
 - **`h_NpDrmEdataGetDataSize`** (`sceNp`): `sceNpDrmEdataGetDataSize` (0x219ef5cc)
@@ -1489,6 +2558,11 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/test_fuzz_parsers.c:test_fuzz_edata
 - **`h_NpDrmSetLicenseeKey`** (`sceNp`): `sceNpDrmSetLicenseeKey` (0xa1336091)
   - Limitation: records the 16-byte key and returns 0; the 0x80550902 refusal of a null or unreadable key follows PPSSPP and is not hardware measured; sceNpDrmEdataSetupKey only checks that a key was set, as PPSSPP does, and does not decrypt with its bytes
+- **`h_OpenPSIDGetOpenPSID`** (`sceOpen`): `sceOpenPSIDGetOpenPSID` (0xc69bebce)
+  - Limitation: answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's
+  - Evidence: public ABI (PSPSDK pspopenpsid.h: sceOpenPSIDGetOpenPSID)
+  - Evidence: probe case hle-user-misc, row misc-psid (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): answers 0, writes 16 bytes and nothing behind them, the same both times; the bytes were not recorded
+  - Evidence: tests/native/hle_thread_selftest.c:test_console_profile_identity
 - **`h_PowerGetBatteryChargingStatus`** (`scePower`): `scePowerGetBatteryChargingStatus` (0xb4432bc8)
   - Limitation: reports the modeled charging state, measured 0 on AC with a full battery and on battery; the status of a charging battery is not measured
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_power_battery_20261024
@@ -1574,6 +2648,36 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/power/volatile/lock.expected (mode 0 answers 0 and writes 0x08400000 and 0x00400000; other modes 0x80000107 with nothing written; a NULL output pointer is skipped)
   - Evidence: tests/native/hle_thread_selftest.c:test_volatile_mem_lock_blocks_and_hands_off
   - Evidence: tests/native/hle_thread_selftest.c:test_volatile_mem_lock_departures_and_type
+- **`h_PsmfAudioOutSize`** (`scePsmf`): `scePsmfPlayerGetAudioOutSize` (0x3ea82a4b)
+  - Limitation: the recorded value and refusal are the ones returned; a movie with no sound is not recorded, and the cited test covers only which module owns the call
+  - Evidence: PSPAutotests tests/video/psmfplayer/getaudiooutsize.expected (e37443a6, recorded on a PSP): 8192 in every live state, 0x80616001 for a deleted player
+  - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_guest_owned_library
+- **`h_PsmfBreak`** (`scePsmf`): `scePsmfPlayerBreak` (0x2beb1569)
+  - Limitation: the recorded results are reproduced; what a waiting reader sees when the break comes is not measured
+  - Evidence: PSPAutotests tests/video/psmfplayer/break.expected (e37443a6, recorded on a PSP): 0 in every live state, which it keeps, and 0x80616001 for a deleted player
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_config_and_break_while_playing
+- **`h_PsmfChangePlayMode`** (`scePsmf`): `scePsmfPlayerChangePlayMode` (0xa3d81169)
+  - Limitation: the refusals are PPSSPP-derived; pause silences the sound; slow and step hand out 32 and 3 pictures in 100 updates, the counts of the one recorded movie spread evenly and not a measured rule; forward and rewind keep the normal picture order
+  - Evidence: PSPAutotests tests/video/psmfplayer/playmode.expected (e37443a6, recorded on a PSP): the mode and speed read back after a start in each mode
+  - Evidence: PPSSPP 3f40ddc8 Core/HLE/scePsmf.cpp scePsmfPlayerChangePlayMode, the checks and their order; derived, not PSP-measured
+  - Evidence: tests/native/hle_thread_selftest.c:test_psmf_set_psmf_and_change_play_mode
+- **`h_PsmfConfig`** (`scePsmf`): `scePsmfPlayerConfigPlayer` (0x1e57a8e7)
+  - Limitation: the recorded keys and values are reproduced; when a change during play takes effect is not measured
+  - Evidence: PSPAutotests tests/video/psmfplayer/configplayer.expected (e37443a6, recorded on a PSP): 0 in every live state, 0x80616006 for a key other than 0 and 1, 0x80616008 for a bad value
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_config_and_break_while_playing
+- **`h_PsmfCreate`** (`scePsmf`): `scePsmfPlayerCreate` (0x235d8787)
+  - Limitation: the 0x80618005 leaves the caller's word alone, where one run that is not evidence by itself (boot 410) saw it cleared; a create refused for its size or priority over a living player ends that player here, which is not recorded; a title whose own sceMpeg module runs as guest code is not asked for sceMpegInit
+  - Evidence: PSPAutotests tests/video/psmfplayer/create.expected (e37443a6, recorded on a PSP): 0x80616005 for a buffer under 0x285800 bytes, 0x80616008 for a priority outside 16 to 109, 0x80618005 for a second player while the first lives on
+  - Evidence: probe case 261 (hle-psmf-player, #6094) on a PSP-3000, boot 406: 0x80618009 without sceMpegInit, after the size and the priority
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_recorded_refusals
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_handle_word
+- **`h_PsmfDelete`** (`scePsmf`): `scePsmfPlayerDelete` (0x9b71a274)
+  - Limitation: the recorded results are reproduced for the states the test reaches; the caller's wait is the runtime's
+  - Evidence: PSPAutotests tests/video/psmfplayer/delete.expected (e37443a6, recorded on a PSP): 0 in every live state, 0x80616001 the second time
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells
 - **`h_PsmfGetAudio`** (`scePsmf`): `scePsmfPlayerGetAudioData` (0xb9848a74)
   - Limitation: host HLE player; requires host codec backend; stages 2048 stereo s16 frames; no hardware comparison tier measured (#341)
 - **`h_PsmfGetCurrentPts`** (`scePsmf`): `scePsmfPlayerGetCurrentPts` (0x3ed62233)
@@ -1585,7 +2689,44 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/psmf_media_selftest.c:test_player_get_psmf_info
   - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_modules
 - **`h_PsmfGetVideo`** (`scePsmf`): `scePsmfPlayerGetVideoData` (0x46f61f8b)
-  - Limitation: host HLE player; requires host codec backend; no hardware comparison tier measured (#341); a paused player gives its last picture again, as pspautotests video/psmfplayer getvideodata.expected and playmode.expected (49ed32cd, corroboration only) record, without the one further picture they show after the pause (#5639)
+  - Limitation: host HLE player; requires host codec backend; a movie without sound goes on by one picture for every two updates, as recorded, and a call after one update answers 0 and leaves the buffer alone (pspautotests playmode.expected: 51 of 100 calls wrote it, here 50); with sound, where a PSP is not recorded, one new picture for every call; a paused player gives its last picture again, as pspautotests video/psmfplayer getvideodata.expected and playmode.expected (49ed32cd, corroboration only) record, without the one further picture they show after the pause (#5639)
+- **`h_PsmfRelease`** (`scePsmf`): `scePsmfPlayerReleasePsmf` (0xe792cd94)
+  - Limitation: the recorded states are the ones checked; the refusals have no test through this NID
+  - Evidence: PSPAutotests tests/video/psmfplayer/releasepsmf.expected (e37443a6, recorded on a PSP): 0 from STANDBY on, then INIT; 0x80616001 in INIT and for a deleted player
+  - Evidence: tests/native/hle_thread_selftest.c:test_psmf_get_current_pts_after_stop_stops_by_name
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_get_psmf_info
+- **`h_PsmfSetPsmf`** (`scePsmf`): `scePsmfPlayerSetPsmf` (0x3d6d25a9)
+  - Limitation: only a movie on the disc is opened; a file too short for a header, one that cannot be read and any file on another device than the disc get the code recorded for a missing file, which no recording covers
+  - Evidence: PSPAutotests tests/video/psmfplayer/setpsmf.expected (e37443a6, recorded on a PSP): 0 and STANDBY; 0x80616001 when deleted or already set, 0x80616008 for a NULL name, 0x800200D2 for a file that is missing or no movie
+  - Evidence: tests/native/hle_thread_selftest.c:test_psmf_set_psmf_and_change_play_mode
+- **`h_PsmfSetPsmfCB`** (`scePsmf`): `scePsmfPlayerSetPsmfCB` (0x58b83577)
+  - Limitation: only a movie on the disc is opened, and callbacks are not run during the open; a file too short for a header, one that cannot be read and any file on another device than the disc get the code recorded for a missing file, which no recording covers
+  - Evidence: PSPAutotests tests/video/psmfplayer/setpsmf.expected (e37443a6, recorded on a PSP): the CB block, the same results as scePsmfPlayerSetPsmf
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_handle_word
+  - Evidence: tests/native/hle_thread_selftest.c:test_psmf_rejected_stream_names_the_boundary
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_recorded_refusals
+- **`h_PsmfSetTempBuf`** (`scePsmf`): `scePsmfPlayerSetTempBuf` (0x2d0e4e0a)
+  - Limitation: every recorded cell is reproduced; the player never uses the buffer here
+  - Evidence: PSPAutotests tests/video/psmfplayer/settempbuf.expected (e37443a6, recorded on a PSP): 0 in INIT for any pointer, 0x80616008 below 0x10000 bytes, 0x80616001 for a deleted player or a set movie
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells
+- **`h_PsmfStart`** (`scePsmf`): `scePsmfPlayerStart` (0x95a84ee5)
+  - Limitation: which of two wrong values is named is not recorded; the start times other than 0 of a movie with entry points are not compared
+  - Evidence: PSPAutotests tests/video/psmfplayer/start.expected (e37443a6, recorded on a PSP): play modes 0 to 3, 0x80616008 for any other and for 4 and 5 without entry points, 0x80616003 for a codec, 0x80616006 for a stream; a movie without sound takes every audio codec and stream
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_recorded_refusals
+- **`h_PsmfStatus`** (`scePsmf`): `scePsmfPlayerGetCurrentStatus` (0xf8ef08a6)
+  - Limitation: the recorded states are reproduced; how long each lasts is not measured here
+  - Evidence: PSPAutotests tests/video/psmfplayer/getcurrentstatus.expected (e37443a6, recorded on a PSP): 1 in INIT, 2 in STANDBY, 4 while playing, 0x200 when finished, 0x80616001 for a deleted player
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_config_and_break_while_playing
+- **`h_PsmfStop`** (`scePsmf`): `scePsmfPlayerStop` (0x1078c008)
+  - Limitation: the recorded states are the ones checked; the finished cell has no test, and the caller's wait is the runtime's
+  - Evidence: PSPAutotests tests/video/psmfplayer/stop.expected (e37443a6, recorded on a PSP): 0 while playing or finished, then STANDBY; 0x80616001 in every other state
+  - Evidence: tests/native/hle_thread_selftest.c:test_psmf_get_current_pts_after_stop_stops_by_name
+- **`h_PsmfUpdate`** (`scePsmf`): `scePsmfPlayerUpdate` (0xa0b8ca55)
+  - Limitation: the count of updates drives a movie without sound in play mode 0; a movie with sound is not recorded and ends as before
+  - Evidence: PSPAutotests tests/video/psmfplayer/update.expected, basic.expected and playmode.expected (49ed32cd, recorded on a PSP): the last picture, the time of each round and 49 changes of the time in 100 updates
+  - Evidence: probe case 261 (hle-psmf-player, #6094) on a PSP-3000, boot 410, not evidence by itself: 60 pictures in 123 rounds with one update each
+  - Evidence: tests/native/psmf_media_selftest.c:test_silent_player_counts_updates
 - **`h_RegCloseCategory`** (`sceReg`): `sceRegCloseCategory` (0x0cae832b)
   - Limitation: frees a category handle slot, including one made stale by sceRegRemoveCategory; closed handles get the bad-handle code 0x8008272E (measured on sceRegGetKeysNum, applied by analogy)
 - **`h_RegCloseRegistry`** (`sceReg`): `sceRegCloseRegistry` (0xfa8a5739)
@@ -1622,12 +2763,31 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/rtc/lookup.expected (f573fe8c, recorded on a PSP): checkRtcCheckValid and checkMaxYear
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-valid-day-0, rtc-valid-feb-29-2023, rtc-valid-feb-29-1900, rtc-valid-feb-30-2024, rtc-valid-feb-31-2024, rtc-valid-apr-31-2024, rtc-valid-day-0-hour-24)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
+- **`h_RtcCompareTick`** (`sceRtc`): `sceRtcCompareTick` (0x9ed0ae87)
+  - Limitation: 1, 0 or -1; unsigned order for a tick with the top bit set follows the public u64 type and is not recorded; a NULL or unmapped pointer is not measured and stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/arithmetic.expected (49ed32cd, recorded on a PSP): checkRtcCompareTick
 - **`h_RtcConvertLocalToUtc`** (`sceRtc`): `sceRtcConvertLocalTimeToUTC` (0x779242a2)
   - Limitation: applies the time zone and daylight saving of the system profile, the registry keys sceUtilityGetSystemParamInt reports; the 60-minute daylight-saving shift is the setting's meaning, not measured, and the checked-overflow failure class is not autotest-verified (#1382, #341)
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_local_time_follows_the_system_profile
 - **`h_RtcConvertUtcToLocal`** (`sceRtc`): `sceRtcConvertUtcToLocalTime` (0x34885e0d)
   - Limitation: applies the time zone and daylight saving of the system profile, the registry keys sceUtilityGetSystemParamInt reports; the 60-minute daylight-saving shift is the setting's meaning, not measured, and the checked-overflow failure class is not autotest-verified (#1382, #341)
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_local_time_follows_the_system_profile
+- **`h_RtcFormatRFC2822`** (`sceRtc`): `sceRtcFormatRFC2822` (0xc663b3b9)
+  - Limitation: offset 0 is recorded; another offset and the invalid-pointer result are PPSSPP-derived, not PSP-measured, and logged once per run
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRFC2822, offset 0
+- **`h_RtcFormatRFC2822Local`** (`sceRtc`): `sceRtcFormatRFC2822LocalTime` (0x7de6711b)
+  - Limitation: PPSSPP-derived, not PSP-measured: one date and time zone are pinned; years past 9999 and negative time zones are not covered
+  - Evidence: PPSSPP 7fab97c05f9568b17ac79c235b945f568eaf6384, the text and the -1 for an unusable address; derived, not PSP-measured
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_rfc2822_local
+- **`h_RtcFormatRFC3339`** (`sceRtc`): `sceRtcFormatRFC3339` (0x0498fb3c)
+  - Limitation: offset 0 with a fraction below 0.01 s is recorded; another offset, the fixed .00 for a larger fraction and the invalid-pointer result are PPSSPP-derived, not PSP-measured, and logged once per run
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRFC3339, offset 0
+- **`h_RtcFormatRFC3339Local`** (`sceRtc`): `sceRtcFormatRFC3339LocalTime` (0x27f98543)
+  - Limitation: the RFC 3339 text with the system profile's offset; PPSSPP-derived, not PSP-measured, and logged once per run for an offset other than 0
+  - Evidence: src/rt/hle_rtc.c:rtc_format
 - **`h_RtcGetCurrentClockLocal`** (`sceRtc`): `sceRtcGetCurrentClockLocalTime` (0xe7c27d1b)
   - Limitation: applies the time zone and daylight saving of the system profile, the registry keys sceUtilityGetSystemParamInt reports; on the first run the setting starts from the host's local time zone (SR_HOST_TIME_ZONE) and is retained, else the seed is the oracle console's measured setting, not a factory default; the 60-minute daylight-saving shift is the setting's meaning, not measured (#1382, #341)
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_local_time_follows_the_system_profile
@@ -1638,6 +2798,14 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/rtc/lookup.expected (f573fe8c, recorded on a PSP): checkDayOfWeek
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-dow-month-0, rtc-dow-month-13, rtc-dow-month-13-again, rtc-dow-month-14, rtc-dow-month-24, rtc-dow-year-0, rtc-dow-year-10000, rtc-dow-day-1000001, rtc-dow-day-max)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
+- **`h_RtcGetDaysInMonth`** (`sceRtc`): `sceRtcGetDaysInMonth` (0x05ef322c)
+  - Limitation: the calendar length psprtc.h documents, one row recorded; a year outside 1..9999 or a month outside 1..12 is not measured and stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/lookup.expected (49ed32cd, recorded on a PSP): checkDaysInMonth, April 2010
+- **`h_RtcGetDosTime`** (`sceRtc`): `sceRtcGetDosTime` (0x36075567)
+  - Limitation: one date recorded, and -1 for years 1979 and 2108; the word written with -1 is PPSSPP-derived, not PSP-measured, and logged once per run; a field wider than its bits and a NULL or unmapped pointer stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcGetDosTime
 - **`h_RtcGetTime64_t`** (`sceRtc`): `sceRtcGetTime64_t` (0xe1c93e47)
   - Limitation: out-of-range fields normalise by calendar carry, whose exact seconds are this arithmetic rather than measured; year 0, month 0 and day 0 are refused with 0x800001fe and a refusal leaves the output unwritten, both unmeasured; a NULL or unreadable date and an unwritable non-NULL output take the HLE guest-fault stop
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_rtc_time64_20261024
@@ -1650,6 +2818,31 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
 - **`h_RtcGetWin32FileTime`** (`sceRtc`): `sceRtcGetWin32FileTime` (0xcf561893)
   - Limitation: cold-first-call error reporting may differ from firmware (PSPAutotests convert.c notes errors report properly only after a prior error and that the rules are hard to determine); component bounds beyond the measured year/epoch/day-carry cases stay fail-closed rather than measured (#341)
+- **`h_RtcIsLeapYear`** (`sceRtc`): `sceRtcIsLeapYear` (0x42307a17)
+  - Limitation: years 1 to 9999 by the Gregorian rule; twelve years recorded; any other year is not measured and stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/lookup.expected (49ed32cd, recorded on a PSP): checkIsLeapYear
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-valid-feb-29-1900)
+- **`h_RtcParseDateTime`** (`sceRtc`): `sceRtcParseDateTime` (0xdfbc5f16)
+  - Limitation: a fraction other than .00, an RFC 2822 zone other than +0000 and a first word that is no weekday are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, rtcParseRFC3339 and rtcParseRFC2822), and logged once per run; a zone is taken as it stands, +99:99 as well, which is inferred; a date that does not exist and a NULL pointer stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_parse_date_time_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): fourteen texts
+- **`h_RtcSetDosTime`** (`sceRtc`): `sceRtcSetDosTime` (0xf006f264)
+  - Limitation: the MS-DOS fields as they stand, month 0, day 0 and hour 24 included (recorded); a NULL or unmapped pointer is not measured and stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcSetDosTime
+- **`h_RtcSetTime64_t`** (`sceRtc`): `sceRtcSetTime64_t` (0x1909c99b)
+  - Limitation: 64-bit seconds from 1970-01-01, modulo 2^64 ticks (recorded); a NULL or unmapped pointer is not measured and stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcSetTime_t, the 64-bit rows
+- **`h_RtcSetTime_t`** (`sceRtc`): `sceRtcSetTime_t` (0x3a807cc8)
+  - Limitation: 0 to 0x7fffffff seconds from 1970-01-01; a time from 0x80000000 up is not recorded as signed or unsigned and stops the run by name, as a NULL or unmapped date does
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcSetTime_t
+- **`h_RtcSetWin32FileTime`** (`sceRtc`): `sceRtcSetWin32FileTime` (0x7ace4c04)
+  - Limitation: 100 ns units from 1601-01-01, two rows recorded; a value with the top bit set and a NULL or unmapped date are not measured and stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): checkRtcSetWin32FileTime
 - **`h_RtcTickAddDays`** (`sceRtc`): `sceRtcTickAddDays` (0xe51b4b7a)
   - Limitation: adds the sign-extended 32-bit day count times 86400000000 modulo 2^64 and returns 0, a wrap past year 1 or 9999 included (pspautotests-recorded); a NULL or unmapped source or destination is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_tick_add_day_of_week_check_valid_autotest
@@ -1666,10 +2859,18 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: adds the 64-bit count times 60000000 modulo 2^64 and returns 0, a wrap past year 1 or 9999 included (pspautotests-recorded, the fixed rows; the autotest's loop rows are not checked); a NULL or unmapped source or destination is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_tick_add_minutes_hours_weeks_autotest
   - Evidence: PSPAutotests tests/rtc/arithmetic.expected (f573fe8c, recorded on a PSP): checkRtcTickAddMinutes, the 8 fixed rows
+- **`h_RtcTickAddMonths`** (`sceRtc`): `sceRtcTickAddMonths` (0xdbf74f1b)
+  - Limitation: moves the calendar month and leaves dest unwritten for a result outside years 1..9999 (recorded); a day the result month does not have, a source past year 9999 and a NULL or unmapped pointer are not measured and stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
+  - Evidence: PSPAutotests tests/rtc/arithmetic.expected (49ed32cd, recorded on a PSP): checkRtcTickAddMonths
 - **`h_RtcTickAddSeconds`** (`sceRtc`): `sceRtcTickAddSeconds` (0xf2a4afe5)
   - Limitation: adds the 64-bit count times 1000000 modulo 2^64 and returns 0, a wrap past year 1 or 9999 included (pspautotests-recorded); a NULL or unmapped source or destination is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_tick_add_day_of_week_check_valid_autotest
   - Evidence: PSPAutotests tests/rtc/arithmetic.expected (f573fe8c, recorded on a PSP): checkRtcTickAddSeconds
+- **`h_RtcTickAddTicks`** (`sceRtc`): `sceRtcTickAddTicks` (0x44f45e05)
+  - Limitation: adds the 64-bit count modulo 2^64 and returns 0 (pspautotests-recorded, three rows); a NULL or unmapped source or destination is not measured and stops the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_tick_add_ticks_autotest
+  - Evidence: PSPAutotests tests/rtc/arithmetic.expected (49ed32cd, recorded on a PSP): checkRtcTickAddTicks
 - **`h_RtcTickAddWeeks`** (`sceRtc`): `sceRtcTickAddWeeks` (0xcf3a2ca8)
   - Limitation: adds the sign-extended 32-bit week count times 604800000000 modulo 2^64 and returns 0, a wrap past year 1 or 9999 included (pspautotests-recorded, the fixed rows; the autotest's loop rows are not checked); a NULL or unmapped source or destination is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_tick_add_minutes_hours_weeks_autotest
@@ -1680,29 +2881,160 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/rtc/arithmetic.expected (2ed7c9c5, recorded on a PSP): checkRtcTickAddYears
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-addyears-y10000-plus-0, rtc-addyears-y10000-plus-1, rtc-addyears-y10000-minus-1, rtc-addyears-y10001-minus-2)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_safe_scalar_rtc_20261117
+- **`h_SasConcatenateATRAC3`** (`sceSas`): `__sceSasConcatenateATRAC3` (0x7497ea85)
+  - Limitation: Mono ATRAC3 on one voice. ATRAC3+ timing is inferred. Stereo playback and shared decoding are unmeasured (#322).
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
+- **`h_SasCore`** (`sceSas`): `__sceSasCore` (0xa3589d81)
+  - Limitation: One grain updates PCM, heights and end flags. An interrupt returns 0x80020064 and suspended dispatch or masked interrupts return 0x800201a7. Ordering against bad addresses and exact scheduling are unmeasured. VAG predictors above 4 use predictor 0 here, which differs for example at 7.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003, PSP-SAS-005 and PSP-SAS-006)
+  - Evidence: PSPAutotests tests/intr/delays/delays.expected (59f23c04)
+  - Evidence: PSPAutotests tests/audio/sascore/vag.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_core_context
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_pitch_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_voice_psp_sas_012_cells
 - **`h_SasCoreWithMix`** (`sceSas`): `__sceSasCoreWithMix` (0x50a14dfc)
   - Limitation: this status covers the measured cells only: PSP-SAS-003 is one acceptance-eligible launch on a PSP-3000 (system software 6.61, game context) of the probe built from 3872796c, 204 cells and the done record all PASS, and it calls __sceSasCoreWithMix once per cell on a core of grain 256 initialised fresh, over caller PCM (i - 256) * 97 in shorts 0..511; the selftest replays those calls and asserts the published words in the three windows the probe reads: with no voice keyed, (0x1000, 0x1000) returns 0 and leaves the buffer unchanged, (0x800, 0x800) returns 0 and halves it (0x9f00 becomes 0xcf80), and (0, -0x1000), (0x2000, 0x3000) and (0x7fffffff, 0x80000000) return 0x80420018 and leave it untouched (sas-mix-w-zero-neg-calls, sas-mix-w-over-calls, sas-mix-w-extreme-calls); with voice 0 keyed at 0x1000, (0, 0) returns 0 and leaves the voice alone (0x06fe) and (0x1000, 0x1000) adds it to the caller's PCM (0x9f61 + 0x06fe = 0xa65f); in raw output mode (1), (0x1000, 0x1000) returns 0x80000004 and leaves the buffer untouched (sas-mix-w-raw-unity-calls); the handler accepted every gain and mixed in raw mode until #2807; it now refuses a gain below 0 or above 0x1000 on either side, then raw mode, and reports the first refusal of each kind in a process by name; the record measures that rule only in part, since of its four bounds a cell isolates only the right side's lower one (sas-mix-w-zero-neg-calls), the over and extreme cells being out of range on both sides, and its one raw-mode cell uses good gains; the rest of the rule follows a capture of 2026-11-26 on the same console that is CAPTURED, not measured, and no manifest record (one boot, one run of a probe extension that is not in the public tree; docs/HARDWARE_ORACLE.md, PSP-SAS-003 extension capture 2026-11-26), which test_sas_core_with_mix_capture_20261126_cells and test_sas_core_with_mix_capture_20261126_voice_advance replay by argument: each bound alone is refused with 0x80420018 ((-1, 0x1000), (0x1000, -1), (0x1001, 0x1000), (0x1000, 0x1001) and six more pairs with one bad side), the gain check answers before the raw-mode check (in raw mode (0x2000, 0x3000) and (0, -0x1000) return 0x80420018, and (0x800, 0x800) and (0, 0) return 0x80000004), raw mode set through the SetOutputmode export is refused like raw mode set at init, a refused call of either kind leaves voices that are playing where they were while an accepted one advances them one grain, and each side's sample becomes the floor of the sample times the gain over 4096, odd samples included; unmeasured and not captured: the order of the gain and raw-mode checks against the core, address and dispatch checks, the XMB context and other consoles; they are not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003: sas-mix-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_withmix_cells
+- **`h_SasGetEndFlag`** (`sceSas`): `__sceSasGetEndFlag` (0x68a46b95)
+  - Limitation: Reads the last mix snapshot. Voice 0 clears bit 0 while playing and sets it at the end or on reinit. Simultaneous cores are unverified. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: sas-init in tests/fixtures/psp_oracle/README.md
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002 and PSP-SAS-006)
+  - Evidence: PSPAutotests tests/audio/sascore/vag.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init
+- **`h_SasGetEnvelopeHeight`** (`sceSas`): `__sceSasGetEnvelopeHeight` (0x74ae582a)
+  - Limitation: Reads the last height without advancing. Voices -1 and 32 return 0x80420010. Indices above a reduced voice count and other envelope sequences are unverified. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002 and PSP-SAS-005)
+  - Evidence: PSPAutotests tests/audio/sascore/getheight.expected and keyon.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_key_on_refused_while_the_key_is_down
+- **`h_SasGetGrain`** (`sceSas`): `__sceSasGetGrain` (0xbd11b7c2)
+  - Limitation: no PSP measurement: reads the grain last set by an init or __sceSasSetGrain
+  - Evidence: public ABI (PSPSDK pspsascore.h: __sceSasGetGrain)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init
+- **`h_SasGetOutputmode`** (`sceSas`): `__sceSasGetOutputmode` (0xe175ef66)
+  - Limitation: reads the mode last set by an init or __sceSasSetOutputmode; a core that is not initialized is not measured
+  - Evidence: PSPAutotests tests/audio/sascore/outputmode.expected (e37443a6, recorded on a PSP): modes 0 and 1 read back
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init
+- **`h_SasGetPauseFlag`** (`sceSas`): `__sceSasGetPauseFlag` (0x2c8e6ab3)
+  - Limitation: the recorded cells are reproduced for voice 0; masks of several voices are PPSSPP-derived
+  - Evidence: PSPAutotests tests/audio/sascore/pause.expected (e37443a6, recorded on a PSP): the paused voice's bit after each pause and resume
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice
+- **`h_SasInit`** (`sceSas`): `__sceSasInit` (0x42778a9f)
+  - Limitation: the recorded codes are reproduced, one bad argument at a time; the order when several are bad is not measured, and one core is kept, so initializing a second core replaces the first where the PSP keeps both
+  - Evidence: PSPAutotests tests/audio/sascore/sascore.expected (e37443a6, recorded on a PSP): a NULL or unaligned core 0x80420005, bad grains 0x80420001, voices 0x80420002, output modes 0x80420003, rates 0x80420004; a second init 0
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init
+- **`h_SasRevEVOL`** (`sceSas`): `__sceSasRevEVOL` (0xd5a229c9)
+  - Limitation: volumes 0 to 0x1000 are stored and others answer 0x80420023; full volume plays as in sas-rev (boot 428); a PSP takes a new volume in steps, up to 0.3 dB lower than set, which is not reproduced; the volume after the first init is inferred, a later one of the same core keeps it, and a game that sets a type and never this is named once
+  - Evidence: PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the wet volume's effect on the output
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
+- **`h_SasRevParam`** (`sceSas`): `__sceSasRevParam` (0x267a6dd2)
+  - Limitation: 0 to 127 and the refusals follow the recordings, 128 among them (PSP-SAS-008); the delay and the feedback set the echo of types 6 and 7 as in sas-rev-set (boot 430); what a change does to an echo that sounds is not measured
+  - Evidence: PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): delay and feedback 0 to 127 answer 0, others 0x80420022 and 0x80420021
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
+- **`h_SasRevType`** (`sceSas`): `__sceSasRevType` (0x33d4ab37)
+  - Limitation: the recorded range is reproduced, and all nine types play as in sas-rev (boot 428) in stereo output; what four-channel output does with a type is not measured and is reported by name
+  - Evidence: PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): -1 to 8 answer 0, others 0x80420020
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
+- **`h_SasRevVON`** (`sceSas`): `__sceSasRevVON` (0xf983b186)
+  - Limitation: the dry switch mutes the dry sound and the wet one what goes into the effect, as in sas-rev-set (boot 430); in four-channel output neither is applied, which is not measured; the switches after the first init are inferred; a later one of the same core switches the dry sound on and keeps the wet switch; a game that sets a type and a volume and never this is named once
+  - Evidence: PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the dry and wet switches' effect on the output
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
 - **`h_SasSetADSR`** (`sceSas`): `__sceSasSetADSR` (0x019b25eb)
-  - Limitation: this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetADSR with mask 0xf on voice 0 before KeyOn returns 0 for the table baseline (attack 0x00400000, decay 0x00100000, sustain 0x00004000, release 0x00040000) in all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls, and for the rates of the expatk and expatk-g64 runs (0x00020000, 0x00100000, 0, 0x00040000) and of the bound and bound-half runs (0x00400000, 0x00100000, 0, 0x00100000); the selftest replays those calls and asserts those words, and in the bound runs the rates act as linear steps: the attack reaches the top within one grain and the decay holds 0x30000000 from grain 2 to grain 15; the refusals (a mask above 0xf, a negative rate) and other masks are unmeasured, and the absolute heights after KeyOn are not claimed, since the one the record publishes (expatk, 0x00a76d9d) moves with the key-on delay this runtime does not model (#1296); they are not reviewed here (#2807)
+  - Limitation: this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetADSR with mask 0xf on voice 0 before KeyOn returns 0 for the table baseline (attack 0x00400000, decay 0x00100000, sustain 0x00004000, release 0x00040000) in all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls, and for the rates of the expatk and expatk-g64 runs (0x00020000, 0x00100000, 0, 0x00040000) and of the bound and bound-half runs (0x00400000, 0x00100000, 0, 0x00100000); the selftest replays those calls and asserts those words, and in the bound runs the rates act as linear steps: the attack reaches the top within one grain and the decay holds 0x30000000 from grain 2 to grain 15; the refusals (a mask above 0xf, a negative rate) and other masks are unmeasured, and of the absolute heights after KeyOn only the one the record publishes is claimed (expatk, 0x00a76d9d, 224 steps after the key-on delay); they are not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002: sas-adsr-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_mode_psp_sas_002_table
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_psp_sas_002_curve_runs
 - **`h_SasSetADSRmode`** (`sceSas`): `__sceSasSetADSRmode` (0x9ec3676a)
-  - Limitation: this status covers the measured cells only: PSP-SAS-002 is one acceptance-eligible launch on a PSP-3000 (system software 6.61, game context) of the probe built from 06a6c942c, 696 records all PASS, and it calls __sceSasSetADSRmode on voice 0 of one core before KeyOn, in its 32-row table after the baseline curves 0/1/1/1 (sas-adsr-m00-calls..sas-adsr-m31-calls and their heights) and in the expatk, expatk-g64, bound and bound-half runs; the selftest replays those calls and asserts the measured words: 0 for attack curves 0, 2 and 4, decay and release curves 1, 3 and 5 and sustain curves 0 to 5 under mask 0xf and under each single-phase mask, 0x80420013 for attack 1, 3 or 5, decay or release 0, 2 or 4, sustain 6 and all four at 5, the baseline's heights after every refusal, mask 1 returning 0 without checking the curves it leaves out, the top bit ignored (0, and the heights of the same curve without it), and a release-only mask leaving the heights before KeyOff alone; the absolute height a curve gives is not claimed: the exponent attack reads 0x00a76d9d at grain 0 of the expatk run on the PSP and 0x00bf40cd here, which is this runtime's curve after 256 steps instead of 224, because the runtime has no key-on delay (#1296); masks above 0xf, a bad core or voice index, other voices and calls while a voice sounds are unmeasured and not reviewed here (#2807)
+  - Limitation: this status covers the measured cells only: PSP-SAS-002 is one acceptance-eligible launch on a PSP-3000 (system software 6.61, game context) of the probe built from 06a6c942c, 696 records all PASS, and it calls __sceSasSetADSRmode on voice 0 of one core before KeyOn, in its 32-row table after the baseline curves 0/1/1/1 (sas-adsr-m00-calls..sas-adsr-m31-calls and their heights) and in the expatk, expatk-g64, bound and bound-half runs; the selftest replays those calls and asserts the measured words: 0 for attack curves 0, 2 and 4, decay and release curves 1, 3 and 5 and sustain curves 0 to 5 under mask 0xf and under each single-phase mask, 0x80420013 for attack 1, 3 or 5, decay or release 0, 2 or 4, sustain 6 and all four at 5, the baseline's heights after every refusal, mask 1 returning 0 without checking the curves it leaves out, the top bit ignored (0, and the heights of the same curve without it), and a release-only mask leaving the heights before KeyOff alone; the exponent attack reads 0x00a76d9d at grain 0 of the expatk run, 224 steps after the key-on delay; no other absolute height is claimed; masks above 0xf, a bad core or voice index, other voices and calls while a voice sounds are unmeasured and not reviewed here (#2807), except mask -1, which means every phase (pspautotests tests/audio/sascore/setadsr, issue #5681)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002: sas-adsr-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_mode_psp_sas_002_table
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_psp_sas_002_curve_runs
+- **`h_SasSetGrain`** (`sceSas`): `__sceSasSetGrain` (0xd1e0a01e)
+  - Limitation: no PSP cell measures the argument check: the grains and the code 0x80420001 are those recorded for `__sceSasInit`; the next `__sceSasCore` writes that many frames
+  - Evidence: PPSSPP caa91b54b53585811b0fd84405ea04aec72a952b Core/HLE/sceSas.cpp sceSasSetGrain, the bounds of the init; derived, not PSP-measured
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain
+- **`h_SasSetKeyOff`** (`sceSas`): `__sceSasSetKeyOff` (0xa0cf2fa4)
+  - Limitation: a playing voice goes to its release, and one with its key up or paused is refused with 0x80420016, as measured; a key-off between a key-on without a sound and the next grain answers 0, which is not measured
+  - Evidence: tools/psp_oracle/manifest.json:PSP-SAS-007
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_off_psp_sas_007_cells
+  - Evidence: PSPAutotests tests/audio/sascore/keyoff.expected (e37443a6, recorded on a PSP): 0 for a playing voice; 0x80420016 for a voice with no source, not keyed on or paused; voices -1 and 32 0x80420010
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_envelope_curve_paths_and_refusals
+- **`h_SasSetKeyOn`** (`sceSas`): `__sceSasSetKeyOn` (0x76f01aca)
+  - Limitation: After voice validation a paused or held key returns 0x80420016 without restarting. A sourceless voice takes one key-on. Setting PCM before its first grain is unmeasured. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-005 and PSP-SAS-008)
+  - Evidence: PSPAutotests tests/audio/sascore/keyon.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_key_on_refused_while_the_key_is_down
+- **`h_SasSetNoise`** (`sceSas`): `__sceSasSetNoise` (0xb7660a23)
+  - Limitation: PSP-SAS-008 checks statistics for ten clocks and sample runs for five. Change timing agrees at all 64 clocks (PSP-SAS-010). Two voices and a repeated key-on agree with PSP-SAS-012
+  - Evidence: tools/psp_oracle/manifest.json:PSP-SAS-008
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_noise_psp_sas_008
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_noise_all_64_clocks
+  - Evidence: PSPAutotests tests/audio/sascore/noise.expected (e37443a6, recorded on a PSP): -1 answers 0x80420011, 0 and up 0, voices -1 and 32 0x80420010
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_state_contracts
+- **`h_SasSetOutputmode`** (`sceSas`): `__sceSasSetOutputmode` (0xe855bf76)
+  - Limitation: modes 0 and 1 are stored and any other is refused with 0x80420003, as measured; a change while a voice plays is not measured
+  - Evidence: tools/psp_oracle/manifest.json:PSP-SAS-008
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_rest_args_psp_sas_008
+  - Evidence: PSPAutotests tests/audio/sascore/outputmode.expected (e37443a6, recorded on a PSP): 0 and 1 answer 0, others 0x80420003
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
+- **`h_SasSetPause`** (`sceSas`): `__sceSasSetPause` (0x787d04d5)
+  - Limitation: the recorded cells are reproduced for voice 0; masks of several voices are PPSSPP-derived
+  - Evidence: PSPAutotests tests/audio/sascore/pause.expected (e37443a6, recorded on a PSP): 1, 2, -1 and 0x80000000 pause, 0 resumes, twice changes nothing, and a paused voice keeps its height
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice
+- **`h_SasSetPitch`** (`sceSas`): `__sceSasSetPitch` (0xad84d37f)
+  - Limitation: Checks voice before pitch. Values outside 0 to 0x4000 return 0x80420012. Zero silences VAG without advancing it. PCM at zero is unmeasured. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003 and PSP-SAS-008)
+  - Evidence: PSPAutotests tests/audio/sascore/pitch.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_pitch_range_and_pitch_zero
 - **`h_SasSetSL`** (`sceSas`): `__sceSasSetSL` (0x5f9529f6)
-  - Limitation: this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetSL on voice 0 before KeyOn returns 0 for the level 0x20000000 (all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls and the expatk runs), 0x30000000 (bound) and 0x30080000 (bound-half); the selftest replays those calls and asserts those words, and that in both bound runs a linear decay of 0x00100000 per step from the top stops at 0x30000000, so a linear decay ends at the first step at or below the level and keeps that height (sas_envelope.h ended it only below the level and held 0x2ff00000 until #2807); the exponential and DIRECT decays keep PPSSPP's rule of ending only below the level, because no PSP row measures them at the level; other levels, the refusal of a negative level or one above 0x40000000, and the level's effect under the other decay curves are unmeasured and not reviewed here (#2807)
+  - Limitation: this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetSL on voice 0 before KeyOn returns 0 for the level 0x20000000 (all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls and the expatk runs), 0x30000000 (bound) and 0x30080000 (bound-half); the selftest replays those calls and asserts those words, and that in both bound runs a linear decay of 0x00100000 per step from the top stops at 0x30000000, so a linear decay ends at the first step at or below the level and keeps that height (sas_envelope.h ended it only below the level and held 0x2ff00000 until #2807); an exponential decay ends at the level too, which rests on pair p4 alone; the DIRECT decay keeps PPSSPP's rule of ending only below the level, because no PSP row measures it at the level; other levels, the refusal of a negative level or one above 0x40000000, and the level's effect under the other decay curves are unmeasured and not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002: sas-adsr-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_mode_psp_sas_002_table
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_psp_sas_002_curve_runs
+- **`h_SasSetSimpleADSR`** (`sceSas`): `__sceSasSetSimpleADSR` (0xcbcd4f79)
+  - Limitation: Checks voice before bit 13 of the second word, which returns 0x80420013 without changing the envelope. Nine pairs are tested. Other curves and changes during playback are not fully measured. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002 and PSP-SAS-008)
+  - Evidence: PSPAutotests tests/audio/sascore/setadsr.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_simple_adsr_psp_sas_002_pairs
+- **`h_SasSetVoice`** (`sceSas`): `__sceSasSetVoice` (0x99944089)
+  - Limitation: Checks block size, voice and loop mode in that order. A playing VAG keeps its sound until the next accepted key-on. A null address, size larger than the arena or negative size gives an empty sound here. Only setup is recorded for those cases. Interrupt and suspended dispatch calls are unmeasured.
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-005 and PSP-SAS-006)
+  - Evidence: PSPAutotests tests/audio/sascore/vag.expected (59f23c04)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_voice_setter_limits
+- **`h_SasSetVoiceATRAC3`** (`sceSas`): `__sceSasSetVoiceATRAC3` (0x4aa9ead6)
+  - Limitation: Mono ATRAC3 on one voice. ATRAC3+ timing is inferred. Stereo playback and shared decoding are unmeasured (#322).
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
 - **`h_SasSetVolume`** (`sceSas`): `__sceSasSetVolume` (0x440ca7d8)
-  - Limitation: this status covers the measured cells only: in PSP-SAS-003 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 3872796c) __sceSasSetVolume sets voice 0 of a fresh core of grain 256, which plays a flat VAG held at the envelope's top, and the probe reads the grain after four warm-up grains; the selftest replays those calls and asserts the published words: with no volume set after the core's init every plane peaks at 0x06fe (output mode 0 and raw mode 1), 0 on all four sides is silent, 0x800 gives 0x037f, (0, 0, 0x1000, 0x1000) in raw mode leaves the dry planes 0 and the send planes at 0x06fe, -0x1000 on any side returns 0 and plays that side inverted, +0x1001 and -0x1001 on any side return 0x80420018 and keep the previous volume (0x800, so 0x037f on every plane), and a second init of the core after it restores 0x06fe; the handler already answered all of these, so #2807 changes no code here; the inverted value is not claimed: the PSP plays 0xf901 and this runtime 0xf902, because its mixer (__sceSasCore, unreviewed) applies the envelope to the sample before the volume; other volumes, the core and voice-index refusals, a call on a sounding voice, the XMB context and other consoles are unmeasured and not reviewed here (#2807)
+  - Limitation: this status covers the measured cells only: in PSP-SAS-003 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 3872796c) __sceSasSetVolume sets voice 0 of a fresh core of grain 256, which plays a flat VAG held at the envelope's top, and the probe reads the grain after four warm-up grains; the selftest replays those calls and asserts the published words: with no volume set after the core's init every plane peaks at 0x06fe (output mode 0 and raw mode 1), 0 on all four sides is silent, 0x800 gives 0x037f, (0, 0, 0x1000, 0x1000) in raw mode leaves the dry planes 0 and the send planes at 0x06fe, -0x1000 on any side returns 0 and plays that side inverted, +0x1001 and -0x1001 on any side return 0x80420018 and keep the previous volume (0x800, so 0x037f on every plane), and a second init of the core after it restores 0x06fe; the handler already answered all of these, so #2807 changes no code here; the inverted value is 0xf901, the volume first and then the envelope; other volumes, the core and voice-index refusals, a call on a sounding voice, the XMB context and other consoles are unmeasured and not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003: sas-mix-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_volume_cells
+- **`h_SasUnsetATRAC3`** (`sceSas`): `__sceSasUnsetATRAC3` (0xf6107f00)
+  - Limitation: Mono ATRAC3 on one voice. ATRAC3+ timing is inferred. Stereo playback and shared decoding are unmeasured (#322).
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
+- **`h_SslEnd`** (`sceSsl`): `sceSslEnd` (0x191cdeff)
+  - Limitation: PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (pspssl.h: 0 on success)
+- **`h_SslInit`** (`sceSsl`): `sceSslInit` (0x957ecbe2)
+  - Limitation: PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken; unloading its module without an End ends the library too (assumed, not measured)
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+  - Evidence: PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)
+  - Evidence: public PSPSDK contract (pspssl.h: 0 on success)
 - **`h_UmdActivate`** (`sceUmd`): `sceUmdActivate` (0xc6183d47)
   - Limitation: the callback argument follows PPSSPP with a disc inserted, the only drive modeled (0x22 when no compiled SDK version is set, 0x32 otherwise) and is host-selftested, not hardware measured; the activation result and argument checks are not hardware measured either
   - Evidence: tests/native/hle_thread_selftest.c:test_umd_unregister_callback
@@ -1733,6 +3065,14 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: one callback slot; the notification argument it later receives follows PPSSPP's model, not a measurement (#341)
   - Evidence: PSPAutotests tests/umd/register.expected and tests/umd/api/api.expected (invalid and zero ids, semaphore, event-flag and thread ids 0x80010016; a callback 0, and 0 again)
   - Evidence: tests/native/hle_thread_selftest.c:test_umd_unregister_callback
+- **`h_UmdReplacePermit`** (`sceUmd`): `sceUmdReplacePermit` (0xcbe9f02a)
+  - Limitation: no PSP measurement: returns 0 and stores the setting; nothing in the runtime opens the tray, so no disc change follows
+  - Evidence: public ABI (PSPSDK pspumd.h: sceUmdReplacePermit)
+  - Evidence: tests/native/hle_thread_selftest.c:test_umd_replace_permission_and_disc_info
+- **`h_UmdReplaceProhibit`** (`sceUmd`): `sceUmdReplaceProhibit` (0x87533940)
+  - Limitation: no PSP measurement: returns 0 and stores the setting; nothing in the runtime opens the tray, so the stored value refuses no disc change
+  - Evidence: public ABI (PSPSDK pspumd.h: sceUmdReplaceProhibit)
+  - Evidence: tests/native/hle_thread_selftest.c:test_umd_replace_permission_and_disc_info
 - **`h_UmdUnRegisterUMDCallBack`** (`sceUmd`): `sceUmdUnRegisterUMDCallBack` (0xbd2bde07)
   - Limitation: one callback slot; the file's last "Zero" row, uid 0 answering 0 after a register and unregister cycle, is not modelled (#341)
   - Evidence: PSPAutotests tests/umd/register.expected (an unmatched, zero or second unregister 0x80010016; a match returns the uid up to SDK version 0x3000000 and 0 above it)
@@ -1741,15 +3081,22 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 - **`h_UmdWaitDriveStat`** (`sceUmd`): `sceUmdWaitDriveStat` (0x8ef08fce)
   - Limitation: the recorded codes and waits are reproduced; the drive states a disc swap passes through are not modelled (#341)
   - Evidence: PSPAutotests tests/umd/api/api.expected (a stat with no valid bit 0x80010016, checked first; dispatch or interrupts disabled 0x800201A7; an already satisfied wait 0; a cancel 0x800201A9)
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a valid stat 0x80020064 in an interrupt handler, for all three waits
+  - Evidence: PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat
+  - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state
 - **`h_UmdWaitDriveStatCB`** (`sceUmd`): `sceUmdWaitDriveStatCB` (0x4a9e5e29)
   - Limitation: as sceUmdWaitDriveStatWithTimer; a cancel from inside the callback answering 0x800201A8 is not modelled (#341)
   - Evidence: PSPAutotests tests/umd/api/api.expected (as sceUmdWaitDriveStatWithTimer, with callbacks serviced; a cancel during a callback 0x800201A9)
+  - Evidence: PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat
+  - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state
 - **`h_UmdWaitDriveStatWithTimer`** (`sceUmd`): `sceUmdWaitDriveStatWithTimer` (0x56202973)
   - Limitation: as sceUmdWaitDriveStat; the timeout rounding follows the recorded buckets, not a measured rule (#341)
   - Evidence: PSPAutotests tests/umd/api/api.expected (as sceUmdWaitDriveStat; a timeout of 0 waits until cancelled; timeouts of 5 to 200 us end after about 250 us with 0x800201A8)
+  - Evidence: PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat
+  - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state
 - **`h_DlgGetStatus`** (`sceUtility`): `sceUtilitySavedataGetStatus` (0x8874dbe0)
   - Limitation: this savedata GetStatus covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its four calls in the sequence (the first call, and the calls after Update(1), after the first ShutdownStart and after the second) each return 0x80110005 (WRONG_TYPE); PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-savedata)
@@ -1758,6 +3105,11 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: this savedata ShutdownStart covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its two calls in the sequence (after the second GetStatus, and again after the third) each return 0x80110005 (WRONG_TYPE); PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-savedata)
   - Evidence: tests/native/hle_thread_selftest.c:test_savedata_calls_with_no_dialog_started
+- **`h_GamedataDialogInit`** (`sceUtility`): `sceUtilityGamedataInstallInitStart` (0x24ac31eb)
+  - Limitation: the recorded sizes and the one dialog slot are reproduced; the parameter block's fields and the refusal while another dialog is active are not measured for this dialog
+  - Evidence: PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x590 and 0x598 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE
+  - Evidence: tests/native/hle_thread_selftest.c:test_storage_dialog_parameter_sizes
+  - Evidence: tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot
 - **`h_GamedataDialogShutdown`** (`sceUtility`): `sceUtilityGamedataInstallShutdownStart` (0x32e32dcb)
   - Limitation: this gamedata install ShutdownStart covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its two calls in the sequence (after the second GetStatus, and again after the third) each return 0x80110005 (WRONG_TYPE); PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-gamedata)
@@ -1779,16 +3131,36 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SYSPARAM-001: string-id-1-len-0x80, string-id-1-len-0x04)
   - Evidence: tests/native/hle_thread_selftest.c:test_sysparam_nickname_string
   - Evidence: tests/native/hle_thread_selftest.c:test_sysparam_nickname_from_launcher
+- **`h_HtmlViewerInit`** (`sceUtility`): `sceUtilityHtmlViewerInitStart` (0xcdc3aa41)
+  - Limitation: the runtime has no web browser: a valid InitStart brings up a viewer that shows no page; success itself, INVALID_STATUS while one is up and 4.5 MB with option 0x400 are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog), and logged once per run
+  - Evidence: tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser
+  - Evidence: PSPAutotests tests/utility/dialog/htmlviewer.expected (49ed32cd, recorded on a PSP): the six sizes, INVALID_PARAM_SIZE for the others, 0x800200d9 without 3.5 MB of free memory, and not busy while a message dialog runs
+- **`h_HtmlViewerShutdown`** (`sceUtility`): `sceUtilityHtmlViewerShutdownStart` (0xf5ce1134)
+  - Limitation: INVALID_STATUS outside FINISHED and the memory given back here are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog)
+  - Evidence: tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser
+  - Evidence: PSPAutotests tests/utility/dialog/htmlviewer.expected (49ed32cd, recorded on a PSP): WRONG_TYPE when no HTML viewer was started
 - **`h_HtmlViewerStatus`** (`sceUtility`): `sceUtilityHtmlViewerGetStatus` (0xbda7d894)
-  - Limitation: always WRONG_TYPE: the runtime has no HTML viewer dialog, and its InitStart import is not registered
+  - Limitation: the states after a valid InitStart follow the shared dialog model, one vblank a step; how long a PSP takes is not measured
   - Evidence: tests/native/hle_thread_selftest.c:test_imports_20261102_measured_contracts
+  - Evidence: tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser
   - Evidence: PSPAutotests tests/utility/dialog/status.expected and htmlviewer.expected (1a9e6c31, recorded on a PSP): html=WRONG_TYPE when no HTML viewer was started
+- **`h_HtmlViewerUpdate`** (`sceUtility`): `sceUtilityHtmlViewerUpdate` (0x05afb9e4)
+  - Limitation: no page is shown and nothing connects: a person at the window is told so and closes the notice, which gives way to any dialog that starts, otherwise the viewer finishes at the second Update; result 0 for a closed browser and INVALID_STATUS are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog)
+  - Evidence: tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser
+  - Evidence: PSPAutotests tests/utility/dialog/htmlviewer.expected (49ed32cd, recorded on a PSP): WRONG_TYPE when no HTML viewer was started
 - **`h_MsgDialogAbort`** (`sceUtility`): `sceUtilityMsgDialogAbort` (0x4928bd96)
-  - Limitation: return codes and the RUNNING to FINISHED step after the 8th Update are pspautotests-recorded; an earlier Abort finishes on the next Update here, not at the 8th (which holds for one Update per vblank only), and the dialog's own result word (+0x30) is not written; the common result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT in PPSSPP's PSPDialog.h) is this model's choice, not PSP-measured and queued for the next PSP matrix run: PPSSPP's message dialog writes no common result on an abort (3bc60270 and v2.0), and a button answer the model wrote at the first Update stays, where a PSP leaves buttonPressed unchanged
+  - Limitation: return codes, the Update that finishes at one Update per vblank, the dialog's own result word and an untouched buttonPressed are pspautotests-recorded; the model counts Updates at any pace, which is unmeasured for other paces and differs for one Update every other vblank, where the test's author notes 6 Updates and not 8; the common result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT in PPSSPP's PSPDialog.h) is this model's choice, not PSP-measured and queued for the next PSP matrix run: PPSSPP's message dialog writes no common result on an abort (3bc60270 and v2.0); a person's answer given before the Abort stays in buttonPressed, which is unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_msg_dialog_abort_sequence
   - Evidence: tests/native/hle_thread_selftest.c:test_msg_dialog_abort_without_update
+  - Evidence: tests/native/hle_thread_selftest.c:test_msg_dialog_abort_rows
   - Evidence: PSPAutotests tests/utility/msgdialog/abort.expected (2ed7c9c5, recorded on a PSP): the return codes and status sequence before init, during init, while visible, after the next Update and through shutdown
-  - Evidence: PSPAutotests tests/utility/dialog/abort.expected (5c8d925c): an Abort before the 8th Update finishes at the 8th when Update is called once per vblank (with one every other vblank the test's author saw 6, so it is not a plain count), a later one on the next Update, with the dialog's own result word 0 and buttonPressed unchanged
+  - Evidence: PSPAutotests tests/utility/dialog/abort.expected (5c8d925c, recorded on a PSP): with one Update per vblank, an Abort after 0, 2 or 5 Updates finishes at the dialog's 8th Update and one after 10 at the next; the dialog's own result word (+0x30) is 0 and buttonPressed keeps the game's value
+- **`h_MsgDialogInit`** (`sceUtility`): `sceUtilityMsgDialogInitStart` (0x2ad8e239)
+  - Limitation: the recorded sizes, the one dialog slot and the refusal while another dialog is active are reproduced; sizes above 0x800 and the dialog's option bits are not measured
+  - Evidence: PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x23C, 0x244 and 0x2C4 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE
+  - Evidence: PSPAutotests tests/utility/dialog/status.expected (e37443a6, recorded on a PSP): INVALID_STATUS while a savedata dialog is active, a bad size changes no dialog
+  - Evidence: tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot
+  - Evidence: tests/native/hle_thread_selftest.c:test_msg_dialog_abort_sequence
 - **`h_MsgDialogShutdown`** (`sceUtility`): `sceUtilityMsgDialogShutdownStart` (0x67af3428)
   - Limitation: this message dialog ShutdownStart covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its two calls in the sequence (after the second GetStatus, and again after the third) each return 0x80110005 (WRONG_TYPE); PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-msgdialog)
@@ -1801,6 +3173,11 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: this message dialog Update covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its one call in the sequence, Update(1) after the first GetStatus, returns 0x80110005 (WRONG_TYPE); an Update with any other argument is not in the record; PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-msgdialog)
   - Evidence: tests/native/hle_thread_selftest.c:test_msg_dialog_calls_with_no_dialog_started
+- **`h_NetDialogInit`** (`sceUtility`): `sceUtilityNetconfInitStart` (0x4db1e739)
+  - Limitation: the recorded sizes and the one dialog slot are reproduced; the refusal while another dialog is active is recorded for the message and Game Sharing dialogs only, and the timing captures of PSP-HLE-UTILITY-DIALOG-002 are not measurements
+  - Evidence: PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x38, 0x40 and 0x44 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE
+  - Evidence: tests/native/hle_thread_selftest.c:test_netconf_parameter_sizes
+  - Evidence: tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot
 - **`h_NetDialogShutdown`** (`sceUtility`): `sceUtilityNetconfShutdownStart` (0xf88155f6)
   - Limitation: this netconf ShutdownStart covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its two calls in the sequence (after the second GetStatus, and again after the third) each return 0x80110005 (WRONG_TYPE); PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-netconf)
@@ -1813,11 +3190,31 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: this netconf Update covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its one call in the sequence, Update(1) after the first GetStatus, returns 0x80110005 (WRONG_TYPE); an Update with any other argument is not in the record; PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-netconf)
   - Evidence: tests/native/hle_thread_selftest.c:test_netconf_calls_with_no_dialog_started
+- **`h_OskGetStatus`** (`sceUtility`): `sceUtilityOskGetStatus` (0xf3f76017)
+  - Limitation: the states follow the measured sequence; how many frames each lasts, and the text the player's own keyboard returns, are the runtime's
+  - Evidence: PSPAutotests tests/utility/dialog/status.expected (e37443a6, recorded on a PSP): WRONG_TYPE while no keyboard has started
+  - Evidence: #363 (PSP-3000 measurements, comments 6330742629 and 6331070692): the keyboard's states around Update and ShutdownStart
+  - Evidence: tests/native/hle_thread_selftest.c:test_osk_update_and_shutdown_init_states
+- **`h_OskInitStart`** (`sceUtility`): `sceUtilityOskInitStart` (0xf6269b82)
+  - Limitation: the recorded sizes and the claim on the one dialog slot are reproduced; a refusal while another dialog is active is recorded for the message and Game Sharing dialogs, not for this one, and the parameter block's fields are not measured
+  - Evidence: PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x40 and 0x44 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE
+  - Evidence: tests/native/hle_thread_selftest.c:test_osk_parameter_sizes
+  - Evidence: tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot
+- **`h_OskShutdown`** (`sceUtility`): `sceUtilityOskShutdownStart` (0x3dfaeba9)
+  - Limitation: the return codes follow the measured states; a second ShutdownStart in FINISHED answers 0 here, which is not measured
+  - Evidence: #363 (PSP-3000 measurements, comments 6330742629 and 6331070692): 0x80110005 before a keyboard starts, 0x80110001 in INIT, VISIBLE and NONE after use, 0 in QUIT
+  - Evidence: tests/native/hle_thread_selftest.c:test_osk_update_and_shutdown_init_states
 - **`h_OskUpdate`** (`sceUtility`): `sceUtilityOskUpdate` (0x4b85c861)
   - Limitation: the return codes follow the measured states, and INIT ends on the vblank after InitStart (#1386); Update does not drive the keyboard, whose text is collected from GetStatus (#281), and Update in FINISHED returns 0, which is not measured (#341)
   - Evidence: #363 (PSP-3000 measurements, comments 6330742629 and 6331070692): WRONG_TYPE 0x80110005 before a keyboard starts; 0 in VISIBLE for speed 0 and 1; INVALID_STATUS 0x80110001 in INIT, QUIT and NONE after use
   - Evidence: tests/native/hle_thread_selftest.c:test_osk_update_and_shutdown_init_states
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_dialog_frame_driven_status
+- **`h_SavedataInitStart`** (`sceUtility`): `sceUtilitySavedataInitStart` (0x50c4cd57)
+  - Limitation: the recorded sizes, the one dialog slot and the refusal while it is taken are reproduced; the mode's work and result belong to the later calls, and the other fields of the parameter block are not checked here
+  - Evidence: PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x5C8, 0x5DC and 0x600 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE
+  - Evidence: PSPAutotests tests/utility/dialog/status.expected (e37443a6, recorded on a PSP): INVALID_STATUS while a savedata dialog is running or finished
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SAVEDATA-GETSIZE-001: getsize-missing-secure, getsize-missing-null)
+  - Evidence: tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot
 - **`h_SavedataUpdate`** (`sceUtility`): `sceUtilitySavedataUpdate` (0xd4b95ffb)
   - Limitation: this savedata Update covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its one call in the sequence, Update(1) after the first GetStatus, returns 0x80110005 (WRONG_TYPE); an Update with any other argument is not in the record; PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-savedata)
@@ -1826,6 +3223,13 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: always WRONG_TYPE: the runtime has no screenshot dialog, and its InitStart import is not registered
   - Evidence: tests/native/hle_thread_selftest.c:test_imports_20261102_measured_contracts
   - Evidence: PSPAutotests tests/utility/dialog/status.expected (1a9e6c31, recorded on a PSP): shot=WRONG_TYPE when no screenshot dialog was started
+- **`h_SharingDialogInit`** (`sceUtility`): `sceUtilityGameSharingInitStart` (0xc492f751)
+  - Limitation: the recorded sizes and the busy check before the size check are reproduced; no program is ever shared, so the dialog then finishes with an error, whose value is not measured
+  - Evidence: PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x50, 0x54 and 0x64 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE
+  - Evidence: PSPAutotests tests/utility/dialog/status.expected (e37443a6, recorded on a PSP): a bad size answers INVALID_PARAM_SIZE when idle and INVALID_STATUS while a savedata dialog is active
+  - Evidence: tests/native/hle_thread_selftest.c:test_storage_dialog_parameter_sizes
+  - Evidence: tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot
+  - Evidence: tests/native/hle_thread_selftest.c:test_game_sharing_dialog_refused
 - **`h_SharingDialogShutdown`** (`sceUtility`): `sceUtilityGameSharingShutdownStart` (0xefc6f80f)
   - Limitation: this game sharing ShutdownStart covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its two calls in the sequence (after the second GetStatus, and again after the third) each return 0x80110005 (WRONG_TYPE); PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-sharing)
@@ -1838,6 +3242,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: this game sharing Update covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its one call in the sequence, Update(1) after the first GetStatus, returns 0x80110005 (WRONG_TYPE); an Update with any other argument is not in the record; PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-sharing)
   - Evidence: tests/native/hle_thread_selftest.c:test_game_sharing_calls_with_no_dialog_started
+- **`h_UtilityLoadAvModule`** (`sceUtility`): `sceUtilityLoadAvModule` (0xc629af26)
+  - Limitation: module state only: the codes for a bad id, a load twice and ATRAC3+ before AVCODEC are not measured; no firmware module is loaded
+  - Evidence: PSPAutotests tests/jpeg/init.expected (e37443a6, recorded on a PSP): sceUtilityLoadAvModule of AVCODEC answers 0
+  - Evidence: tests/native/hle_thread_selftest.c:test_utility_av_module_state
 - **`h_UtilityLoadModule`** (`sceUtility`): `sceUtilityLoadModule` (0x2a2b3de0)
   - Limitation: records utility module state only; the user-partition memory a real module occupies is not reserved; IDs and dependencies follow PPSSPP, not measured on this project's PSP
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_av_module_state
@@ -1846,18 +3254,33 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: maps net-module numbers 1..7 onto utility IDs 0x100..0x106 and their shared state; the status codes for a bad number or a repeated call are the generic module ones, unmeasured on a PSP; makes no connection and does not enable socket operations
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_av_module_state
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_module_table
+- **`h_UtilityLoadUsbModule`** (`sceUtility`): `sceUtilityLoadUsbModule` (0x0d5bc6d2)
+  - Limitation: no PSP measurement: module state only, no USB device is modeled; the bad-id and loaded-twice codes are the ones of the other utility loaders
+  - Evidence: public ABI (PSPSDK psputility_usbmodules.h: sceUtilityLoadUsbModule)
+  - Evidence: tests/native/hle_thread_selftest.c:test_utility_usb_module_state
+- **`h_UtilityUnloadAvModule`** (`sceUtility`): `sceUtilityUnloadAvModule` (0xf7d8d092)
+  - Limitation: module state only: the codes for a bad id and for a module that is not loaded are not measured; no firmware module is unloaded
+  - Evidence: PSPAutotests tests/jpeg/init.expected (e37443a6, recorded on a PSP): sceUtilityUnloadAvModule of a loaded AVCODEC answers 0
+  - Evidence: tests/native/hle_thread_selftest.c:test_utility_av_module_state
 - **`h_UtilityUnloadModule`** (`sceUtility`): `sceUtilityUnloadModule` (0xe49bfe92)
-  - Limitation: records utility module state only; unloading COMMON or INET while Inet is active stops by name; other module dependencies are not checked on unload (PPSSPP does not either); not measured on this project's PSP
+  - Limitation: records utility module state only; unloading COMMON or INET while Inet is active stops by name; other module dependencies are not checked on unload (PPSSPP does not either); not measured on this project's PSP; unloading the HTTP or SSL module ends that library, which is assumed, not measured, and logged
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_av_module_state
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_module_table
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
 - **`h_UtilityUnloadNetModule`** (`sceUtility`): `sceUtilityUnloadNetModule` (0x64d50c56)
-  - Limitation: maps net-module numbers 1..7 onto utility IDs 0x100..0x106; the status codes for a bad number or a module that is not loaded are the generic module ones, unmeasured on a PSP; unloading COMMON or INET while Inet is active stops by name
+  - Limitation: maps net-module numbers 1..7 onto utility IDs 0x100..0x106; the status codes for a bad number or a module that is not loaded are the generic module ones, unmeasured on a PSP; unloading COMMON or INET while Inet is active stops by name; unloading the HTTP or SSL module ends that library, which is assumed, not measured, and logged
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_av_module_state
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_module_table
+  - Evidence: tests/native/hle_thread_selftest.c:test_http_without_network
+- **`h_UtilityUnloadUsbModule`** (`sceUtility`): `sceUtilityUnloadUsbModule` (0xf64910f0)
+  - Limitation: no PSP measurement: module state only, no USB device is modeled; the not-loaded code is the one of the other utility loaders
+  - Evidence: public ABI (PSPSDK psputility_usbmodules.h: sceUtilityUnloadUsbModule)
+  - Evidence: tests/native/hle_thread_selftest.c:test_utility_usb_module_state
 - **`h_VaudioChRelease`** (`sceVaudio`): `sceVaudioChRelease` (0x67585dfd)
-  - Limitation: releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); it returns at once, also while a thread waits in an output, where PSPAutotests tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) shows a PSP wait for the queued samples (#5649); whether it frees an SRC reservation as the public reference does is unmeasured
+  - Limitation: waits for queued sound and returns 0, or 0x80260008 without a reservation (PSPAutotests tests/audio/blocking/vaudio.expected, 49ed32cd, corroboration only, #5799). Refusing an SRC reservation and further outputs or releases during the wait is unmeasured.
   - Evidence: tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot
   - Evidence: tests/native/hle_thread_selftest.c:test_vaudio_reserved_again_under_a_waiting_thread
+  - Evidence: tests/native/hle_thread_selftest.c:test_vaudio_release_waits_for_the_queued_sound
 - **`h_VaudioChReserve`** (`sceVaudio`): `sceVaudioChReserve` (0x03b6807d)
   - Limitation: reserves the SRC slot with the SRC reserve's exclusion (0x80268002) and its rates (0 plays at 44100 Hz; others than the PSP's nine 0x8026000a); the sample counts 256, 576, 1024, 1152 and 2048 (others 0x80000104), stereo format 2 only (others 0x80000108) and the second-reserve word 0x80000021 follow the public reference and are unmeasured on a PSP
   - Evidence: tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot
@@ -1871,7 +3294,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: synthetic context words from JPCSP pending W-LLE-1; frees the decoder and ME memory and closes the context; returns at once (JPCSP notes about 40 ms on a PSP)
   - Evidence: tests/native/videocodec_selftest.c:test_teardown
 - **`h_VideocodecGetEDRAM`** (`sceVideocodec`): `sceVideocodecGetEDRAM` (0x2d31f5b1)
-  - Limitation: writes +92 = the raw ME address and +20 = it aligned to 64 bytes, the rule synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet (type 0); allocates ((+24) + 63) | 0x3F bytes of a host 2 MiB ME RAM model, low-first, first 0x10000 reserved, so the addresses themselves differ from the PSP's
+  - Limitation: writes +92 = the raw ME address and +20 = it aligned to 64 bytes, the rule synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0); allocates ((+24) + 63) | 0x3F bytes of a host 2 MiB ME RAM model, low-first, first 0x10000 reserved, so the addresses themselves differ from the PSP's
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
 - **`h_VideocodecGetSEI`** (`sceVideocodec`): `sceVideocodecGetSEI` (0x627b7d42)
   - Limitation: synthetic word from JPCSP pending W-LLE-1; clears word +28 of the SEI block named by context +80 and nothing else; a context without a writable SEI block is refused
@@ -1880,21 +3303,25 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: synthetic context word from JPCSP pending W-LLE-1 (JPCSP cites its own JpcspTrace record); writes context +4 = 0x78 and returns 0; codec type 0 only
   - Evidence: tests/native/videocodec_selftest.c:test_version_sei
 - **`h_VideocodecInit`** (`sceVideocodec`): `sceVideocodecInit` (0x17099f0a)
-  - Limitation: words synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet (type 0): writes +12 = +20 and +8 = 0 and nothing else
+  - Limitation: words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0): writes +12 = +20 and +8 = 0 and nothing else
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
 - **`h_VideocodecOpen`** (`sceVideocodec`): `sceVideocodecOpen` (0xc01ec829)
-  - Limitation: words synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and the later calls on a type 1 context are refused; other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures
+  - Limitation: words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and the later calls on a type 1 context are refused; other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
   - Evidence: tests/native/videocodec_selftest.c:test_reopen_after_release
 - **`h_VideocodecReleaseEDRAM`** (`sceVideocodec`): `sceVideocodecReleaseEDRAM` (0x4f160bf4)
-  - Limitation: clears +20 and +92 and leaves +12, the rule synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet (type 0), and frees the host ME RAM allocation
+  - Limitation: clears +20 and +92 and leaves +12, the rule synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0), and frees the host ME RAM allocation
   - Evidence: tests/native/videocodec_selftest.c:test_teardown
 - **`h_VideocodecSetMemory`** (`sceVideocodec`): `sceVideocodecSetMemory` (0x745a7b7a)
-  - Limitation: accepts the call and writes nothing; no context word changed in that read either (synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet; type 0, zeroed +64..+76); the meaning of words +64..+76 is not modelled
+  - Limitation: accepts the call and writes nothing; no context word changed in that read either (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0, zeroed +64..+76); the meaning of words +64..+76 is not modelled
   - Evidence: tests/native/videocodec_selftest.c:test_context_words
 - **`h_VideocodecStop`** (`sceVideocodec`): `sceVideocodecStop` (0xa2f0564e)
-  - Limitation: before any decode returns 0x806201FE and changes nothing (synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet; type 0); after a decode drops the host decoder and returns 0 (JPCSP, synthetic pending W-LLE-1); whether the PSP drains pending pictures is not measured
+  - Limitation: before any decode returns 0x806201FE and changes nothing (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0); after a decode drops the host decoder and returns 0 (JPCSP, synthetic pending W-LLE-1); whether the PSP drains pending pictures is not measured
   - Evidence: tests/native/videocodec_selftest.c:test_teardown
+- **`h_WlanGetEtherAddr`** (`sceWlan`): `sceWlanGetEtherAddr` (0x0c622081)
+  - Limitation: answers 0 with the address of the console profile, never a real one's; the refusal of NULL or an unwritable output is not measured
+  - Evidence: PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): 0 with the switch on
+  - Evidence: tests/native/hle_thread_selftest.c:test_console_profile_identity
 - **`h_WlanOn`** (`sceWlan`): `sceWlanDevIsPowerOn` (0x93440b11), `sceWlanGetSwitchState` (0xd7763699)
   - Limitation: this status covers the PSP-KERNEL-SEM-001 wlan-state cell only: sceWlanGetSwitchState (0xd7763699) and then sceWlanDevIsPowerOn (0x93440b11), the two NIDs this handler serves, each called with no argument, return 1 with the console's WLAN switch on; PSP-KERNEL-SEM-001 recorded that on one PSP-3000 (system software 6.61, ARK-5.1.0) in one acceptance-eligible launch in the game context (boot 84, the probe built from 0c3cf0da, 2026-10-31), and the selftest makes the same two calls in that order through sr_syscall with the default console profile, whose switch is on; the answer with the switch off, which the runtime takes for both calls from the console profile's wlan_switch setting, a switch moved during a run, the power state while a WLAN or network library is running, and the XMB context are not measured by the record and not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-KERNEL-SEM-001: wlan-state)
@@ -1909,7 +3336,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 
 - **`h_MpegGetPcmAu`** (`sceMpeg`): `sceMpegGetPcmAu` (0x8c1e027d)
 - **`h_MpegGetUserdataAu`** (`sceMpeg`): `sceMpegGetUserdataAu` (0x01977054)
-- **`h_SasUnsupportedVoice`** (`sceSas`): `__sceSasSetVoiceATRAC3` (0x4aa9ead6), `__sceSasConcatenateATRAC3` (0x7497ea85), `__sceSasSetTrianglarWave` (0xa232cbe6), `__sceSasSetSteepWave` (0xd5ebbbcd), `__sceSasUnsetATRAC3` (0xf6107f00)
+- **`h_SasUnsupportedVoice`** (`sceSas`): `__sceSasSetTrianglarWave` (0xa232cbe6), `__sceSasSetSteepWave` (0xd5ebbbcd)
 <!-- END GENERATED HLE STATUS CENSUS -->
 
 ```text
