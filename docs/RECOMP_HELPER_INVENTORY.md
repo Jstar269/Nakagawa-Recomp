@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **587** (declared in `recomp.h`: 502)
-- reach class: emitter-reached 97, production-runtime-only 447, selftest-only 0, address-only 8, none 35
-- provenance class of the home definition: declared-only 1, project_authored_attested 85, upstream_derived 501
+- helpers: **588** (declared in `recomp.h`: 503)
+- reach class: emitter-reached 97, production-runtime-only 448, selftest-only 0, address-only 8, none 35
+- provenance class of the home definition: declared-only 1, project_authored_attested 85, upstream_derived 502
 
 ## Helpers
 
@@ -503,6 +503,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_profile_test_block_count` | `rt/recomp.c` | yes | none | `rt/recomp.c`: upstream_derived |
 | `sr_profile_test_lookup_drops` | `rt/recomp.c` | yes | none | `rt/recomp.c`: upstream_derived |
 | `sr_profile_test_reset` | `rt/recomp.c` | yes | none | `rt/recomp.c`: upstream_derived |
+| `sr_profile_top_blocks` | `rt/gui.c`, `rt/recomp.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/recomp.c`: upstream_derived |
 | `sr_r16` | `rt/recomp.h` | yes | emitter-reached (via `MEM_R16`) | `rt/recomp.h`: upstream_derived |
 | `sr_r16_slow` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_r32` | `rt/recomp.h` | yes | emitter-reached (via `MEM_R32`) | `rt/recomp.h`: upstream_derived |
