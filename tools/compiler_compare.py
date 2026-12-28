@@ -533,6 +533,10 @@ _HOST_PACED_FIELD_RE = re.compile(
 # A profile stamp's name (mk/pipeline.mk) hashes the compiler and its flags, or the inputs of the
 # generator by path: display-smoke-timing names its package in the trial's own folder.
 _PROFILE_STAMP_RE = re.compile(r"(?m)^(generated|runtime|codegen) profile: [0-9a-f]+$")
+# The Makefile asks "$(CC)" for its version in quotes, which finds no command when CC is this
+# module's wrapper with its arguments. Make prints that failure, the compiler's path included.
+# _make_assignments gives Make the answer (RECOMP_CC_IS_CLANG).
+_WRAPPER_NOT_FOUND_RE = re.compile(r"(?m)^.*--_compiler-wrapper .*(?:\r?\n|\Z)")
 
 _EQ_FIELD_RE = re.compile(
     r'(?<![A-Za-z0-9_.\-=])([A-Za-z_][A-Za-z0-9_.-]*)='
@@ -645,7 +649,7 @@ def _redact_report_details(value: Any) -> Any:
 
 
 def _normalise_semantic_output(text: str, build_root: Path) -> str:
-    result = text
+    result = _WRAPPER_NOT_FOUND_RE.sub("", text)
     for variant in _path_variants(build_root):
         result = result.replace(variant, "<BUILD_ROOT>")
     resolved_build_root = build_root.resolve()

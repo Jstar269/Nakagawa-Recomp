@@ -1056,6 +1056,12 @@ class CompilerCompareTests(unittest.TestCase):
                 "DISPLAY_FLIGHT_SMOKE set_framebuf=60 host_present=39,38 pixel_frames=0,1 pixels=EXACT",
                 "DISPLAY_SMOKE_VRAMDUMP first_present_vblank=5 png_pixels=IDENTICAL")
         self.assertEqual(first, digest(*same))
+        # Make prints the wrapper's command, with the row's compiler, when "$(CC)" is not found.
+        complaint = ("/bin/sh: 1: /usr/bin/python3 -I tools/compiler_compare.py --_compiler-wrapper "
+                     "--compiler /usr/bin/{} --: not found")
+        self.assertEqual(digest(complaint.format("gcc"), *same, complaint.format("gcc")),
+                         digest(*same, complaint.format("clang")))
+        self.assertEqual(first, digest(complaint.format("clang"), *same))
         # The guest's own counts and addresses still count.
         for old, new in (("set_framebuf=60", "set_framebuf=61"), ("vaddr=0x08804000", "vaddr=0x08804004"),
                          ("pixels=EXACT", "pixels=OFF")):
