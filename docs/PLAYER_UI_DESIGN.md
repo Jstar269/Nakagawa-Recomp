@@ -388,7 +388,9 @@ is painted over.
 
 Tokens are in seconds (`NK_UI_MOTION_*`): fast 0.12 (focus, press), base 0.20 (toast, tab rule), slow 0.50 (art
 crossfade); art appears after a 0.6 s rest. The preview-music tokens (after 1.1 s, fading in over 1.0 s and out
-over 0.45 s) are reserved: the player has no preview music. The waves step at 30 Hz. Reduce motion (the setting, or
+over 0.45 s) are reserved: the player has no preview music. The waves step at 30 Hz. After 30 seconds without input
+(`NK_UI_WAVES_REST_S`) they stop where they are and the launcher sets no wake for them; the next press, pointer move or
+push of the stick moves them on from there, with no jump (#4027, `test_waves_rest_without_input`). Reduce motion (the setting, or
 with it on Automatic, Windows' Animation effects turned off or Android's Remove animations on) makes every duration a cut and holds the waves on one
 frame. Nothing ever needs motion to be understood.
 
