@@ -22884,6 +22884,32 @@ static void test_savedata_list_in_window(void) {
            "with nobody at the window a LISTDELETE with no saveNameList cancels too (#3473)");
     sr_hle_test_osk_slot_reset();
 
+    /* A person is there, but the host cannot show them a list (a device that draws no dialogs,
+     * a window whose drawing failed and whose message box did not open): nobody chose a row, so
+     * each kind of list is cancelled, as when the player backs out, and nothing is loaded, saved
+     * or deleted on the row the cursor starts on.
+     * MUTANT: savedata_list_open returns SAVEDATA_LIST_NONE for a failed host -- LISTLOAD loads
+     * ONE and LISTSAVE writes onto SLOT1 unseen. */
+    sr_dialog_ui_abandon("selftest: this host cannot show dialogs");
+    sdt_list(4u /* LISTLOAD */, 1u, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sdt_loaded()[0] == '\0' &&
+               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 1u && sdt_loaded()[0] == '\0',
+           "a LISTLOAD a person cannot be shown is cancelled and loads nothing");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(5u /* LISTSAVE */, 0u, "SLOT1", save_list);
+    sd_ui_save_text("UNSEEN");
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && sdt_read(slot1, text, sizeof(text)) && !strcmp(text, "ONE") &&
+               !nk_platform_file_exists(kept) && !nk_platform_file_exists(slot4),
+           "a LISTSAVE a person cannot be shown is cancelled and writes nothing");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(6u /* LISTDELETE */, 1u, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 1u && nk_platform_file_exists(slot1),
+           "a LISTDELETE a person cannot be shown is cancelled and deletes nothing");
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+
     /* 1. LISTLOAD: the list waits, the pad moves the cursor, Cross loads the chosen row. */
     s_test_dialog_host = 1;
     sdt_list(4u, 1u, "", listed);

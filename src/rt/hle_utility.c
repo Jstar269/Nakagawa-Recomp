@@ -424,13 +424,21 @@ unsigned s_dlg_work_started, s_dlg_work_done;
 static unsigned s_dlg_list_waiting;
 static SaveListEntry s_dlg_list_rows[SAVELIST_ROWS_MAX];
 
-/* Open the in-window list for a LISTLOAD, LISTSAVE or LISTDELETE dialog. Returns 1 when a
- * person can now choose a row; 0 when the operation should run as it always has (no person, no
- * list, no row: sr_savedata_list_rows). */
+/* Open the in-window list for a LISTLOAD, LISTSAVE or LISTDELETE dialog. Returns
+ * SAVEDATA_LIST_OPEN when a person can now choose a row; SAVEDATA_LIST_NONE when the operation
+ * should run as it always has (no person, no list, no row: sr_savedata_list_rows); and
+ * SAVEDATA_LIST_UNSEEN when a person is there but the host cannot show them the list (the window
+ * or device draws no dialogs, or drawing failed): nobody chose a row, so the dialog is cancelled
+ * and nothing is loaded, saved or deleted on the row the cursor starts on. */
+enum { SAVEDATA_LIST_NONE = 0, SAVEDATA_LIST_OPEN, SAVEDATA_LIST_UNSEEN };
 static int savedata_list_open(uint32_t param, uint32_t size) {
     uint32_t mode = 0;
     int focus = 0;
-    if (!dialog_ui_host()) return 0;
+    if (!dialog_ui_host()) {
+        if (!s_dialog_draw_failed) return SAVEDATA_LIST_NONE;
+        return sr_savedata_list_rows(param, size, &mode, s_dlg_list_rows, SAVELIST_ROWS_MAX, &focus) > 0
+                   ? SAVEDATA_LIST_UNSEEN : SAVEDATA_LIST_NONE;
+    }
     const int count = sr_savedata_list_rows(param, size, &mode, s_dlg_list_rows, SAVELIST_ROWS_MAX,
                                             &focus);
     if (count <= 0) return sr_replay_dialog_opened(0);
@@ -558,10 +566,9 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
         /* The row the person chose, with any overwrite or delete confirmed on the list, carried
          * out from the list as it was opened (savedata.c). An already-open list that went away
          * without an answer (for example, abandoned after a dialog draw failure, #3507) finishes
-         * as CANCELLED (result 1) so nothing is loaded, saved or deleted that nobody chose. Note
-         * the parity difference for LISTLOAD and LISTSAVE: a fresh headless run below
-         * (sr_savedata_execute_sized) acts on the focused row, whereas losing the UI mid-list
-         * cancels visibly; LISTDELETE cancels in both paths. */
+         * as CANCELLED (result 1) so nothing is loaded, saved or deleted that nobody chose. A
+         * fresh list a person cannot be shown is cancelled the same way below; only a run with
+         * nobody there (sr_savedata_execute_sized) acts on the focused row. */
         char game_name[14];
         const bool writes = answer == 1 && savedata_claims_name(param, game_name);
         const uint32_t result = sr_savedata_execute_list_choice(param, size, answer == 1 ? name : NULL);
@@ -577,15 +584,25 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
     if (param) {
         /* A list-mode dialog with a person at the window: the list opens and the operation
          * waits for their choice. Any other dialog runs its operation now. */
-        if (savedata_list_open(param, size)) {
+        const int list = savedata_list_open(param, size);
+        if (list == SAVEDATA_LIST_OPEN) {
             dialog_lock();
             if (generation == s_dlg_generation) s_dlg_list_waiting = 1;
             dialog_unlock();
             return 0;
         }
         char game_name[14];
-        const bool writes = savedata_claims_name(param, game_name);
-        uint32_t result = sr_savedata_execute_sized(param, size);
+        const bool writes = list == SAVEDATA_LIST_NONE && savedata_claims_name(param, game_name);
+        uint32_t result;
+        if (list == SAVEDATA_LIST_UNSEEN) {
+            /* The result a game gets when the player backs out of the list (CANCELLED, as
+             * Circle gives above). */
+            fprintf(stderr, "sceUtilitySavedata: the window could not show the save list; cancelled, "
+                            "nothing loaded, saved or deleted\n");
+            result = sr_savedata_execute_list_choice(param, size, NULL);
+        } else {
+            result = sr_savedata_execute_sized(param, size);
+        }
         if (writes && result == 0u) sr_saves_claims_game_name(game_name);
         dialog_lock();
         if (generation == s_dlg_generation) {
