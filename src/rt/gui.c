@@ -9901,10 +9901,6 @@ const char *sdl3vk_logic_notice_text(char *buf, size_t cap, unsigned rate) {
 bool nk_platform_high_contrast(void) { return true; }
 bool nk_platform_prefers_reduced_motion(void) { return s_pt.reduce_motion; }
 bool nk_overlay_system_choice(const char *choice, bool system) { (void)choice; return system; }
-bool nk_overlay_confirm_east(void) {
-    const char *button = getenv("SR_CONFIRM_BUTTON");
-    return button && !strcmp(button, "east");
-}
 int ace_ui_frame_wants(const AceUiFrame *frame) {
     return frame && (frame->dialog != NULL || frame->save_list != NULL ||
                      frame->host_notice != NULL || frame->cheats_marker != NULL ||
