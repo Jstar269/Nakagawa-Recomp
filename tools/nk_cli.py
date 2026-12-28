@@ -3675,6 +3675,12 @@ def _select_enhancement_package(
             "build-package applies a package only through --enhancement-package "
             "or --experimental-60hz."
         )
+    port = package_cache.ambient_port_sources(environment)
+    if port is not None:
+        raise PackageBuildError(
+            f"Build refused: {port} is set. build-package can't put a port's own code into a package "
+            "yet. Build the port with Make, or unset it."
+        )
     package_path = enhancement_package
     shipped = False
     if experimental_60hz and package_path is None:
@@ -3811,7 +3817,7 @@ def _select_code_hook_package(
             f"Code-hook package rejected: {package_path} has category {package['category']!r}, "
             "not 'guest_memory_code_hook'."
         )
-    if not package.get("sites"):
+    if not package.get("sites") and not enhancement_package_module.is_file_patch_package(package):
         raise PackageBuildError(f"Code-hook package rejected: {package_path} has no sites.")
     if shipped and not enhancement_package_module.is_published_package(package):
         raise PackageBuildError(
@@ -5086,6 +5092,7 @@ def _is_valid_android_file_entry_name(name: str, disc_id: str) -> bool:
     1 to 64 characters from A-Za-z0-9._+=-, none starting with a dot. The C reader
     (nk_title_manifest_unpack_android_file) applies the same rule. A guest module name may
     be longer (title_manifest.FILENAME_RE). Check it before reusing or building a package.
+    The limit stays because an older app would call such a file damaged.
     """
     if not name.isascii() or not 1 <= len(name) <= ANDROID_FILE_MAX_NAME:
         return False
@@ -5099,14 +5106,20 @@ def _is_valid_android_file_entry_name(name: str, disc_id: str) -> bool:
                for part in relative)
 
 
-def _check_android_module_names(module_dir: Path) -> None:
-    """Refuse a guest module name that the app cannot unpack (#5581)."""
+def _check_android_module_names(module_dir: Path, reporter: _BuildProgressReporter) -> None:
+    """Name every module the app cannot unpack and refuse the export (#5581)."""
+    first_error = None
     for name in sorted(path.name for path in module_dir.iterdir() if path.is_file()):
-        if len(name) > ANDROID_FILE_MAX_COMPONENT:
-            raise PackageBuildError(
-                f"ANDROID_MODULE_NAME_TOO_LONG: the module name {name} has {len(name)} characters. "
-                f"The exported file allows {ANDROID_FILE_MAX_COMPONENT}."
-            )
+        if len(name) <= ANDROID_FILE_MAX_COMPONENT:
+            continue
+        line = (f"ANDROID_MODULE_NAME_TOO_LONG: the module name {name} has {len(name)} characters. "
+                f"The exported file allows {ANDROID_FILE_MAX_COMPONENT}.")
+        if not reporter.is_json_stdout:
+            print(line)
+        reporter.log(line)
+        first_error = first_error or line
+    if first_error:
+        raise PackageBuildError(first_error)
 
 
 def write_android_file(export_root: Path, disc_id: str) -> Path:
@@ -5617,7 +5630,7 @@ def _run_package_build_stages(st: Any) -> int:
         except title_codegen_plan.PackageRouteError as exc:
             raise PackageBuildError(f"{exc.code}: {exc}") from exc
     if st.module_dir is not None and _android_export_build(st.args):
-        _check_android_module_names(st.module_dir)
+        _check_android_module_names(st.module_dir, st.reporter)
     rc: int | None = _package_cache_check(st)
     if rc is not None:
         return rc

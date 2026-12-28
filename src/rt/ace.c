@@ -34,7 +34,8 @@ static int value_on_off(const char *v, int *out) {
 
 /* The line's keys. Each says whether a line must carry it, so the order of the table decides
    nothing for the parser: the rows that are not required (tier, stick, load, depth, ssaa, peak,
-   glyphs, cull, mips, texpack, pad, shadow, texscale and smart2d) are the keys a line may leave out.
+   glyphs, cull, mips, texpack, pad, shadow, texscale, smart2d,
+   files, captions and lines) are the keys a line may leave out.
    Each also names the
    longest value ace_format writes for it, so ace_longest_line builds the longest line from this table
    alone. */
@@ -46,7 +47,8 @@ typedef enum {
     ACE_KEY_MIPS, ACE_KEY_TEXPACK,
     ACE_KEY_PAD, ACE_KEY_SHADOW,
     ACE_KEY_TEXSCALE, ACE_KEY_SMART2D,
-    ACE_KEY_WIDESHAPE
+    ACE_KEY_FILES, ACE_KEY_CAPTIONS,
+    ACE_KEY_WIDESHAPE, ACE_KEY_LINES
 } AceKey;
 
 static const struct {
@@ -78,6 +80,9 @@ static const struct {
     {"shadow", ACE_KEY_SHADOW, 0, "soft"},
     {"texscale", ACE_KEY_TEXSCALE, 0, "6"},
     {"smart2d", ACE_KEY_SMART2D, 0, "on"},
+    {"files", ACE_KEY_FILES, 0, "patch"},
+    {"captions", ACE_KEY_CAPTIONS, 0, "on"},
+    {"lines", ACE_KEY_LINES, 0, "smooth"},
     {"wideshape", ACE_KEY_WIDESHAPE, 0, "21:9"},
 };
 
@@ -98,7 +103,7 @@ size_t ace_longest_line(char *out, size_t cap) {
 }
 
 size_t ace_every_part_line(char *out, size_t cap) {
-    static const char *const k_on[] = {"on", "fill", "x2", "sinc", "16", "4", "ace"};
+    static const char *const k_on[] = {"on", "fill", "x2", "sinc", "16", "4", "ace", "smooth"};
     char longest[2 * ACE_SPEC_MAX], trial[2 * ACE_SPEC_MAX];
     AceConfig c;
     const char *match;
@@ -242,6 +247,26 @@ static int ace_parse_line(const char *spec, AceConfig *out, char *why, size_t wh
                     why_set(why, why_cap, "smart2d is not part of this build"); return 0;
                 }
                 break;
+            case ACE_KEY_LINES:
+                if (strcmp(v, "off") == 0) { c.lines = 0; ok = 1; }
+                else if (strcmp(v, "smooth") == 0) { c.lines = 1; ok = 1; }
+                if (ok && c.lines && !ACE_HAS_LINES) {
+                    why_set(why, why_cap, "lines is not part of this build"); return 0;
+                }
+                break;
+            case ACE_KEY_FILES:
+                if (strcmp(v, "off") == 0) { c.files = 0; ok = 1; }
+                else if (strcmp(v, "patch") == 0) { c.files = 1; ok = 1; }
+                if (ok && c.files && !ACE_HAS_FILES) {
+                    why_set(why, why_cap, "files is not part of this build"); return 0;
+                }
+                break;
+            case ACE_KEY_CAPTIONS:
+                ok = value_on_off(v, &c.captions);
+                if (ok && c.captions && !ACE_HAS_CAPTIONS) {
+                    why_set(why, why_cap, "captions is not part of this build"); return 0;
+                }
+                break;
             case ACE_KEY_STICK:
                 ok = value_stick_counts(v, &c.stick);
                 if (ok && !ACE_HAS_STICK) {
@@ -345,6 +370,10 @@ static int ace_parse_line(const char *spec, AceConfig *out, char *why, size_t wh
     if (c.pad && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "pad needs tier=ace"); return 0; }
     /* An Ace item (contract 11.3.13): it needs the title's own package to declare its shadows. */
     if (c.shadow && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "shadow needs tier=ace"); return 0; }
+    /* An Ace item (contract 11.3.14). */
+    if (c.lines && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "lines needs tier=ace"); return 0; }
+    /* An Ace item (contract 11.3.15): the title's own package holds the patches. */
+    if (c.files && c.tier != ACE_TIER_ACE) { why_set(why, why_cap, "files needs tier=ace"); return 0; }
     c.on = 1;
     if (out) *out = c;
     why_set(why, why_cap, "");
@@ -446,12 +475,26 @@ int ace_format(const AceConfig *c, char *out, size_t cap) {
         const int m = snprintf(out + n, cap - (size_t)n, ";smart2d=on");
         n = m < 0 ? -1 : n + m;
     }
+    /* Likewise files (contract 11.3.15) and captions (10.28), after smart2d. */
+    if (n > 0 && (size_t)n < cap && c && c->on && c->files) {
+        const int m = snprintf(out + n, cap - (size_t)n, ";files=patch");
+        n = m < 0 ? -1 : n + m;
+    }
+    if (n > 0 && (size_t)n < cap && c && c->on && c->captions) {
+        const int m = snprintf(out + n, cap - (size_t)n, ";captions=on");
+        n = m < 0 ? -1 : n + m;
+    }
     /* Picture shape for Widescreen Fill (#4966, contract 10.8): written only when a fixed shape
        is chosen, so Adaptive keeps the line byte-identical. */
     if (n > 0 && (size_t)n < cap && c && c->on &&
         c->wide_shape >= ACE_WIDE_SHAPE_16_9 && c->wide_shape <= ACE_WIDE_SHAPE_32_9) {
         const int m = snprintf(out + n, cap - (size_t)n, ";wideshape=%s",
                                wide_shape_word(c->wide_shape));
+        n = m < 0 ? -1 : n + m;
+    }
+    /* The same for lines, before cull (contract 11.3.14). */
+    if (n > 0 && (size_t)n < cap && c && c->on && c->lines) {
+        const int m = snprintf(out + n, cap - (size_t)n, ";lines=smooth");
         n = m < 0 ? -1 : n + m;
     }
     /* The same for cull, which stays last: written only when on. */
@@ -498,7 +541,7 @@ static AceLatency s_latency;
 static const char *const k_feature_key[] = {
     "af", "text", "readout", "notice", "wide", "smooth", "sas", "tess", "stick", "load", "cull",
     "depth", "twin", "ssaa", "peak", "glyphs", "mips", "texpack",
-    "pad", "shadow", "texscale", "smart2d"
+    "pad", "shadow", "texscale", "smart2d", "lines", "files", "captions"
 };
 typedef char ace_feature_keys_complete[sizeof(k_feature_key) / sizeof(k_feature_key[0]) == ACE_FEATURE_COUNT
                                        ? 1 : -1];
@@ -524,6 +567,13 @@ static void win_reset(uint64_t now_ns) {
     s_win_display_unqualified = 0;
     s_win_motion_milli = 0; s_win_gpu_wait_ns = 0;
 }
+/* ace_note_title_flip, in every mode. */
+static struct {
+    AceDetector det;
+    uint64_t pictures;
+    uint32_t fb;
+    int have_fb;
+} s_title;
 static uint32_t s_last_flip_vcount, s_last_flip_fb;
 static int s_have_flip;
 static uint64_t s_rate_vblanks[ACE_RATE_COUNT];
@@ -545,6 +595,7 @@ static uint32_t s_target_clock;
 
 static void observation_reset(void) {
     ace_det_reset(&s_det);
+    memset(&s_title, 0, sizeof(s_title));
     s_display_host_paced = 0;
     memset(&s_view, 0, sizeof(s_view));
     s_have_view = 0;
@@ -661,6 +712,14 @@ static int ace_init_line(const char *spec, const char *report_path, int automati
     if (s_req.smart2d)
         fprintf(stderr, "ACE_MODE: smart2d on (2D draws that map one texel to one pixel sample nearest "
                         "above 1x; the frames the game keeps in VRAM change where they do)\n");
+    if (s_req.lines)
+        fprintf(stderr, "ACE_MODE: lines smooth (above 1x a sloped line is one strip, one PSP pixel wide; "
+                        "the frames the game keeps in VRAM change where one is drawn)\n");
+    if (s_req.files)
+        fprintf(stderr, "ACE_MODE: files patch (the game reads the package's bytes in the disc files it "
+                        "names)\n");
+    if (s_req.captions)
+        fprintf(stderr, "ACE_MODE: captions on (your caption file is shown over the game's movies)\n");
     return 1;
 }
 
@@ -732,6 +791,7 @@ static const struct { const char *name, *value; } k_ace_lite_fixed[] = {
     {"SR_SMART_2D", ""},
     {"SR_ADHOC_ENABLED", "0"},         /* offline: no online play */
     {"SR_CHEATS", "0"},
+    {"SR_MODS", ""},                   /* no mod folder on this device yet (iso_mods.c) */
     {"SR_DEVELOPER_MODE", "0"},
 };
 
@@ -865,9 +925,295 @@ void ace_feature_unavailable(AceFeature feature, const char *reason) {
     case ACE_FEATURE_PAD: s_eff.pad = 0; break;
     case ACE_FEATURE_TEXSCALE: s_eff.texscale = 0; break;
     case ACE_FEATURE_SMART2D: s_eff.smart2d = 0; break;
+    case ACE_FEATURE_LINES: s_eff.lines = 0; break;
+    case ACE_FEATURE_FILES: s_eff.files = 0; break;
+    case ACE_FEATURE_CAPTIONS: s_eff.captions = 0; break;
     default: break;
     }
     fprintf(stderr, "ACE_MODE: %s unavailable (%s)\n", k_feature_key[feature], s_unavailable[feature]);
+}
+
+/* ---- movie captions (contract section 10.28) -------------------------------------------------- */
+
+typedef struct { uint32_t first, last, words; } AceCue;          /* words: offset in s_cap_text */
+typedef struct { uint8_t digest[32]; uint32_t cue, count; } AceCueMovie;
+typedef struct { uint32_t owner, movie, next; } AceCuePlay;      /* movie: index + 1, 0 = none */
+
+static AceCue *s_cap_cues;
+static AceCueMovie *s_cap_movies;
+static char *s_cap_text;
+static uint32_t s_cap_movie_count;
+static AceCuePlay s_cap_play[8];
+/* What the presenter reads: the cue on show (index + 1, 0 = none) in the low half and a count of
+ * delivered pictures in the high half, so a picture that keeps the cue is still news. */
+static uint64_t s_cap_shown;
+static uint64_t s_cap_seen;          /* the presenter's: the last value of s_cap_shown it saw */
+static uint64_t s_cap_seen_ns;       /* ... and when that value was new */
+
+static void captions_drop(void) {
+    free(s_cap_cues);
+    free(s_cap_movies);
+    free(s_cap_text);
+    s_cap_cues = NULL;
+    s_cap_movies = NULL;
+    s_cap_text = NULL;
+    s_cap_movie_count = 0u;
+    memset(s_cap_play, 0, sizeof(s_cap_play));
+    s_cap_shown = s_cap_seen = s_cap_seen_ns = 0u;
+}
+
+int ace_captions_on(void) { return s_cap_movie_count != 0u; }
+
+/* The bytes of one well-formed UTF-8 character at p (n left), or 0. */
+static size_t caption_utf8(const unsigned char *p, size_t n) {
+    static const uint32_t least[5] = {0, 0, 0x80, 0x800, 0x10000};
+    const size_t len = p[0] < 0x80u ? 1u : p[0] >= 0xc2u && p[0] < 0xe0u ? 2u
+                     : p[0] >= 0xe0u && p[0] < 0xf0u ? 3u : p[0] >= 0xf0u && p[0] < 0xf5u ? 4u : 0u;
+    uint32_t c = len > 1u ? p[0] & (0x7fu >> len) : p[0];
+    if (!len || len > n) return 0u;
+    for (size_t i = 1; i < len; i++) {
+        if ((p[i] & 0xc0u) != 0x80u) return 0u;
+        c = (c << 6) | (p[i] & 0x3fu);
+    }
+    return c < least[len] || c > 0x10ffffu || (c >= 0xd800u && c < 0xe000u) ? 0u : len;
+}
+
+/* A decimal picture number and the one space after it. */
+static int caption_number(const char **p, const char *end, uint32_t *out) {
+    uint32_t v = 0;
+    const char *s = *p;
+    for (; s < end && *s >= '0' && *s <= '9'; s++) {
+        if (v > 99999999u) return 0;
+        v = v * 10u + (uint32_t)(*s - '0');
+    }
+    if (s == *p || s >= end || *s != ' ') return 0;
+    *out = v;
+    *p = s + 1;
+    return 1;
+}
+
+/* A cue's words, unescaped into out; NULL when they are good, else what is wrong. */
+static const char *caption_words(const char *p, const char *end, char *out, uint32_t *used) {
+    uint32_t n = 0, lines = 1;
+    int filled = 0;
+    while (p < end) {
+        const size_t len = caption_utf8((const unsigned char *)p, (size_t)(end - p));
+        char c = *p;
+        if (!len) return "the words are not UTF-8";
+        if ((unsigned char)c < 0x20u || c == 0x7f) return "a control character in the words";
+        if (c == '\\') {
+            if (p + 1 >= end || (p[1] != 'n' && p[1] != '\\')) return "a \\ is followed by n or \\ only";
+            if (p[1] == 'n') {
+                if (!filled) return "an empty line in the words";
+                if (++lines > ACE_CAPTION_LINES_MAX) return "more than 3 lines of words";
+                c = '\n';
+                filled = 0;
+            }
+            p += 2;
+            if (n + 1u > ACE_CAPTION_WORDS_MAX) return "the words are too long";
+            out[n++] = c;
+            if (c != '\n') filled = 1;
+            continue;
+        }
+        if (n + len > ACE_CAPTION_WORDS_MAX) return "the words are too long";
+        memcpy(out + n, p, len);
+        n += (uint32_t)len;
+        p += len;
+        if (c != ' ') filled = 1;
+    }
+    if (!filled) return n ? "an empty line in the words" : "a cue without words";
+    out[n++] = '\0';
+    *used = n;
+    return NULL;
+}
+
+/* One line of the file; what is wrong with it, or NULL. */
+static const char *caption_line(const char *p, const char *end, uint32_t *cues, uint32_t *text) {
+    AceCueMovie *movie = s_cap_movie_count ? &s_cap_movies[s_cap_movie_count - 1u] : NULL;
+    if (p == end || *p == '#') return NULL;
+    if (end - p >= 6 && memcmp(p, "movie ", 6) == 0) {
+        AceCueMovie next = {{0}, *cues, 0u};
+        p += 6;
+        if (movie && !movie->count) return "the movie before it has no cues";
+        if (end - p != 64) return "a movie is named by 64 lowercase hex digits";
+        for (int i = 0; i < 64; i++) {
+            const char c = p[i];
+            const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            if (d < 0) return "a movie is named by 64 lowercase hex digits";
+            next.digest[i / 2] = (uint8_t)(next.digest[i / 2] << 4 | d);
+        }
+        for (uint32_t i = 0; i < s_cap_movie_count; i++)
+            if (memcmp(s_cap_movies[i].digest, next.digest, 32) == 0) return "the movie is named twice";
+        if (s_cap_movie_count == ACE_CAPTIONS_MOVIES_MAX) return "too many movies";
+        s_cap_movies[s_cap_movie_count++] = next;
+        return NULL;
+    }
+    if (!movie) return "a cue before the first movie line";
+    if (*cues == ACE_CAPTIONS_CUES_MAX) return "too many cues";
+    AceCue cue = {0u, 0u, *text};
+    if (!caption_number(&p, end, &cue.first) || !caption_number(&p, end, &cue.last))
+        return "a cue is <first picture> <last picture> <words>";
+    if (cue.last < cue.first) return "the last picture comes before the first";
+    if (movie->count && cue.first <= s_cap_cues[*cues - 1u].last)
+        return "a cue starts before the one above it ends";
+    uint32_t used = 0;
+    const char *bad = caption_words(p, end, s_cap_text + *text, &used);
+    if (bad) return bad;
+    *text += used;
+    s_cap_cues[(*cues)++] = cue;
+    movie->count++;
+    return NULL;
+}
+
+int ace_captions_load(const char *text, size_t length, char *why, size_t why_cap) {
+    static const char head[] = "nakagawa-captions 1";
+    uint32_t cues = 0, used = 0;
+    unsigned line = 0;
+    const char *bad = NULL;
+    captions_drop();
+    why_set(why, why_cap, "");
+    if (!text) return 0;
+    if (length > ACE_CAPTIONS_FILE_MAX) { why_set(why, why_cap, "the file is larger than 1 MiB"); return 0; }
+    /* A cue's words never take more room than its line, the terminator in place of the numbers. */
+    s_cap_text = (char *)malloc(length + ACE_CAPTION_WORDS_MAX + 1u);
+    s_cap_cues = (AceCue *)malloc(ACE_CAPTIONS_CUES_MAX * sizeof(*s_cap_cues));
+    s_cap_movies = (AceCueMovie *)malloc(ACE_CAPTIONS_MOVIES_MAX * sizeof(*s_cap_movies));
+    if (!s_cap_text || !s_cap_cues || !s_cap_movies) {
+        captions_drop();
+        why_set(why, why_cap, "out of memory");
+        return 0;
+    }
+    if (length >= 3 && memcmp(text, "\xef\xbb\xbf", 3) == 0) { text += 3; length -= 3; }
+    const char *const stop = text + length;
+    for (const char *p = text; !bad && (p < stop || !line);) {
+        const char *next = p < stop ? (const char *)memchr(p, '\n', (size_t)(stop - p)) : NULL;
+        const char *end = next ? next : stop;
+        const char *after = next ? next + 1 : stop;
+        if (end > p && end[-1] == '\r') end--;
+        if (++line == 1u) {
+            if ((size_t)(end - p) != sizeof(head) - 1u || memcmp(p, head, sizeof(head) - 1u) != 0)
+                bad = "the first line must be: nakagawa-captions 1";
+        } else {
+            bad = caption_line(p, end, &cues, &used);
+        }
+        p = after;
+    }
+    if (!bad && !s_cap_movie_count) bad = "the file names no movie";
+    if (!bad && !s_cap_movies[s_cap_movie_count - 1u].count) bad = "the last movie has no cues";
+    if (bad) {
+        if (why && why_cap) snprintf(why, why_cap, "line %u: %s", line, bad);
+        captions_drop();
+        return 0;
+    }
+    return 1;
+}
+
+/* The caption file, by its UTF-8 path as the report's is. */
+static FILE *captions_open(const char *path) {
+#ifdef _WIN32
+    wchar_t wide[1024];
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 1024) > 0
+               ? _wfopen(wide, L"rb") : NULL;
+#else
+    return fopen(path, "rb");
+#endif
+}
+
+void ace_captions_init(const char *path) {
+    char why[128] = "", reason[ACE_UNAVAILABLE_REASON_CAP];
+    char *text = NULL;
+    size_t length = 0;
+    FILE *f;
+    if (!g_ace_on || !s_eff.captions) return;
+    if (!path || !path[0]) {
+        ace_feature_unavailable(ACE_FEATURE_CAPTIONS, "SR_MOVIE_CAPTIONS names no caption file");
+        return;
+    }
+    f = captions_open(path);
+    text = f ? (char *)malloc(ACE_CAPTIONS_FILE_MAX + 1u) : NULL;
+    if (text) length = fread(text, 1, ACE_CAPTIONS_FILE_MAX + 1u, f);
+    if (!text || ferror(f)) snprintf(why, sizeof(why), "it could not be read");
+    else (void)ace_captions_load(text, length, why, sizeof(why));
+    if (f) fclose(f);
+    free(text);
+    if (!ace_captions_on()) {
+        snprintf(reason, sizeof(reason), "the caption file was refused: %s", why);
+        ace_feature_unavailable(ACE_FEATURE_CAPTIONS, reason);
+        return;
+    }
+    fprintf(stderr, "MOVIE_CAPTIONS: loaded (%u movies)\n", (unsigned)s_cap_movie_count);
+}
+
+static AceCuePlay *captions_play(uint32_t owner) {
+    for (size_t i = 0; i < sizeof(s_cap_play) / sizeof(s_cap_play[0]); i++)
+        if (s_cap_play[i].movie && s_cap_play[i].owner == owner) return &s_cap_play[i];
+    return NULL;
+}
+
+static void captions_show(uint32_t cue) {
+    s_cap_shown = ((s_cap_shown >> 32) + 1u) << 32 | cue;
+}
+
+void ace_captions_movie(uint32_t owner, const uint8_t header_sha256[32]) {
+    if (!ace_captions_on()) return;
+    ace_captions_forget(owner);
+    uint32_t found = 0;
+    for (uint32_t i = 0; i < s_cap_movie_count && !found; i++)
+        if (memcmp(s_cap_movies[i].digest, header_sha256, 32) == 0) found = i + 1u;
+    char hex[65];
+    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", header_sha256[i]);
+    fprintf(stderr, "MOVIE_CAPTIONS: movie %s starts (%u cues)\n", hex,
+            found ? (unsigned)s_cap_movies[found - 1u].count : 0u);
+    if (!found) return;
+    for (size_t i = 0; i < sizeof(s_cap_play) / sizeof(s_cap_play[0]); i++)
+        if (!s_cap_play[i].movie) {
+            s_cap_play[i] = (AceCuePlay){owner, found, 0u};
+            return;
+        }
+    fprintf(stderr, "MOVIE_CAPTIONS: too many movies are open at once; this one has no captions\n");
+}
+
+uint32_t ace_captions_picture(uint32_t owner, uint32_t *picture) {
+    AceCuePlay *play = ace_captions_on() ? captions_play(owner) : NULL;
+    if (picture) *picture = play ? play->next : 0u;
+    if (!play) return 0u;
+    const AceCueMovie *movie = &s_cap_movies[play->movie - 1u];
+    const uint32_t at = play->next, before = (uint32_t)s_cap_shown;
+    uint32_t lo = 0, hi = movie->count, cue = 0;
+    if (play->next != UINT32_MAX) play->next++;
+    while (lo < hi) {                       /* the first cue that ends at `at` or later */
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        if (s_cap_cues[movie->cue + mid].last >= at) hi = mid;
+        else lo = mid + 1u;
+    }
+    if (lo < movie->count && s_cap_cues[movie->cue + lo].first <= at) cue = movie->cue + lo + 1u;
+    captions_show(cue);
+    if (cue) ace_confirm(ACE_FEATURE_CAPTIONS);
+    return cue && cue != before ? cue : 0u;
+}
+
+void ace_captions_rewind(uint32_t owner) {
+    AceCuePlay *play = captions_play(owner);
+    if (!play) return;
+    play->next = 0u;
+    captions_show(0u);
+}
+
+void ace_captions_forget(uint32_t owner) {
+    AceCuePlay *play = captions_play(owner);
+    if (!play) return;
+    play->movie = 0u;
+    captions_show(0u);
+}
+
+const char *ace_captions_words(uint64_t now_ns) {
+    const uint32_t cue = (uint32_t)s_cap_shown;
+    if (s_cap_shown != s_cap_seen) {
+        s_cap_seen = s_cap_shown;
+        s_cap_seen_ns = now_ns;
+    }
+    if (!ace_captions_on() || !cue || now_ns - s_cap_seen_ns > ACE_CAPTION_STALE_NS) return NULL;
+    return s_cap_text + s_cap_cues[cue - 1u].words;
 }
 
 int nk_ace_soft_shadows_declare(const uint8_t key[32], const uint8_t (*digests)[32], uint32_t count,
@@ -1046,6 +1392,21 @@ void ace_set_ssaa_effective(int factor, const char *reason) {
     }
 }
 
+void ace_set_lines_scale(int render_scale) {
+    if (!g_ace_on || !s_req.lines) return;
+    if (render_scale < 2) {
+        ace_feature_unavailable(ACE_FEATURE_LINES, s_confirmed[ACE_FEATURE_LINES]
+            ? "the render scale was changed to 1x" : "the render scale is 1x");
+        return;
+    }
+    if (s_unavailable[ACE_FEATURE_LINES][0]) {
+        s_unavailable[ACE_FEATURE_LINES][0] = '\0';
+        s_eff.lines = s_req.lines;
+        fprintf(stderr, "ACE_MODE: lines smooth (as asked, at this render scale)\n");
+    }
+    s_confirmed[ACE_FEATURE_LINES] = 1;
+}
+
 static size_t words_add(char *out, size_t cap, size_t used, const char *word) {
     int n = snprintf(out + used, used < cap ? cap - used : 0, "%s%s",
                      used ? " \xC2\xB7 " : "", word);
@@ -1082,6 +1443,9 @@ size_t ace_feature_words(char *out, size_t cap) {
         used = words_add(out, cap, used, xs);
     }
     if (s_eff.smart2d) used = words_add(out, cap, used, "smart 2D filter");
+    if (s_eff.lines) used = words_add(out, cap, used, "smooth lines");
+    if (s_eff.files) used = words_add(out, cap, used, "patched game files");
+    if (s_eff.captions) used = words_add(out, cap, used, "movie captions");
     if (s_eff.shadow) used = words_add(out, cap, used, "soft shadows");
     if (s_eff.depth) used = words_add(out, cap, used, "32-bit depth");
     if (s_eff.ssaa) used = words_add(out, cap, used, s_eff.ssaa == 4 ? "4x supersampling" : "2x supersampling");
@@ -1426,6 +1790,82 @@ int ace_readout_view(AceReadoutView *out) {
 }
 
 AceRate ace_rate_stable(void) { return g_ace_on ? s_det.stable : ACE_RATE_NONE; }
+
+void ace_note_title_flip(uint32_t fb, uint32_t vcount) {
+    const int new_picture = !s_title.have_fb || fb != s_title.fb;
+    s_title.have_fb = 1;
+    s_title.fb = fb;
+    s_title.pictures += (uint64_t)new_picture;
+    (void)ace_det_flip(&s_title.det, vcount, new_picture);
+}
+
+AceRate ace_title_rate(void) { return g_ace_on ? s_det.stable : s_title.det.stable; }
+
+uint64_t ace_title_pictures(void) { return g_ace_on ? s_counters.new_frames : s_title.pictures; }
+
+static int64_t rate_period_ns(AceRate rate, int smooth) {
+    return (int64_t)(1.0e9 / (double)ace_display_rate_hz(rate, smooth));
+}
+
+/* Counts one new picture of `work` ns towards the longer limit (ace.h). */
+static void work_limit_judge(AceWorkLimit *l, int64_t work, uint64_t now_ns) {
+    l->seen++;
+    l->fitting += work > 0 && work < rate_period_ns(ACE_RATE_K1, 0);
+    if (l->seen < ACE_WORK_LIMIT_PICTURES) return;
+    l->means_it = l->fitting > ACE_WORK_LIMIT_PICTURES / 2u;
+    if (l->means_it) l->means_it_ns = now_ns;
+    l->seen = l->fitting = 0;
+}
+
+int64_t ace_work_limit_present(AceWorkLimit *l, AceRate rate, int smooth, uint64_t pictures,
+                               uint64_t now_ns, int64_t cpu_ns) {
+    const int64_t shortest = rate_period_ns(ACE_RATE_K1, 0), want = rate_period_ns(rate, smooth);
+    const int64_t since = l->cpu_ns > 0 && cpu_ns > l->cpu_ns ? cpu_ns - l->cpu_ns : 0;
+    const int new_picture = pictures != l->pictures;
+    if (!l->ns) {
+        l->ns = shortest;
+        l->picture_ns = now_ns;
+    }
+    if (cpu_ns > 0) l->cpu_ns = cpu_ns;
+    l->pictures = pictures;
+    l->work_ns += since;
+    l->picture_work_ns += since;
+    int64_t work = l->work_ns;
+    int due = new_picture;
+    if (new_picture) {
+        l->picture_ns = now_ns;
+        l->work_ns = 0;
+    } else if (now_ns - l->picture_ns >= 2u * (uint64_t)l->ns) {
+        work = since;
+        l->work_ns = 0;
+        due = 1;
+    }
+    if (rate != ACE_RATE_STATIC) {
+        if (rate != l->judged || want <= shortest) {
+            l->judged = rate;
+            l->seen = l->fitting = 0;
+            l->means_it = 0;
+        } else if (new_picture) {
+            work_limit_judge(l, l->picture_work_ns, now_ns);
+        }
+        if (want < l->ns) {
+            l->ns = want;
+            l->held = 1;
+            l->held_ns = now_ns;
+        } else if (want > l->ns && l->means_it &&
+                   (!l->held || now_ns - l->held_ns >= ACE_WORK_LIMIT_HOLD_NS)) {
+            l->ns = want;
+            l->means_it_ns = now_ns;
+        }
+    }
+    if (new_picture) l->picture_work_ns = 0;
+    if (l->ns > shortest && now_ns - l->means_it_ns >= ACE_WORK_LIMIT_HOLD_NS) {
+        l->ns = shortest;
+        l->means_it = 0;
+    }
+    if (l->ns <= shortest) return since;   /* every present is due */
+    return due ? work : 0;
+}
 
 void ace_counters(AceCounters *out) {
     if (out) *out = s_counters;
@@ -1882,6 +2322,9 @@ size_t ace_report_json(char *out, size_t cap) {
     /* 0 when the renderer could not give it; the request is in "spec". */
     if (s_req.texscale) ACE_PUT("  \"texscale\": %d,\n", s_eff.texscale);
     if (s_req.smart2d) ACE_PUT("  \"smart2d\": %s,\n", s_eff.smart2d ? "true" : "false");
+    if (s_req.lines) ACE_PUT("  \"lines\": \"%s\",\n", s_eff.lines ? "smooth" : "off");
+    if (s_req.files) ACE_PUT("  \"files\": %s,\n", s_eff.files ? "true" : "false");
+    if (s_req.captions) ACE_PUT("  \"captions\": %s,\n", s_eff.captions ? "true" : "false");
     if (s_req.peak) ACE_PUT("  \"peak\": {\"on\": %s, \"pushes_wide\": %llu, \"frames_wide\": %llu, "
                             "\"frames_limited\": %llu, \"min_gain\": %.4f},\n",
                             s_eff.peak ? "true" : "false", (unsigned long long)s_peak_pushes,
@@ -2019,12 +2462,14 @@ void ace_finish(void) {
                                ACE_HAS_DEPTH, 1, ACE_HAS_SSAA, ACE_HAS_PEAK, ACE_HAS_GLYPHS,
                                ACE_HAS_MIPS, ACE_HAS_TEXPACK,
                                ACE_HAS_PAD, ACE_HAS_SHADOW,
-                               ACE_HAS_TEXSCALE, ACE_HAS_SMART2D };
+                               ACE_HAS_TEXSCALE, ACE_HAS_SMART2D, ACE_HAS_LINES,
+                               ACE_HAS_FILES, ACE_HAS_CAPTIONS };
     const int on[] = { s_eff.af > 0, s_eff.text, s_eff.readout, s_eff.notice,
                        s_eff.wide, s_eff.smooth, s_eff.sas, s_eff.tess, s_eff.stick,
                        s_eff.load, s_eff.cull, s_eff.depth, s_eff.twin, s_eff.ssaa,
                        s_eff.peak, s_eff.glyphs, s_eff.mips, s_eff.texpack,
-                       s_eff.pad, s_eff.shadow, s_eff.texscale, s_eff.smart2d };
+                       s_eff.pad, s_eff.shadow, s_eff.texscale, s_eff.smart2d, s_eff.lines,
+                       s_eff.files, s_eff.captions };
     (void)sizeof(char[sizeof(has) / sizeof(has[0]) == ACE_FEATURE_COUNT ? 1 : -1]);   /* a compile-time check */
     (void)sizeof(char[sizeof(on) / sizeof(on[0]) == ACE_FEATURE_COUNT ? 1 : -1]);
     for (int f = 0; f < ACE_FEATURE_COUNT; f++) {
@@ -2041,6 +2486,9 @@ void ace_finish(void) {
                 : f == ACE_FEATURE_TEXPACK ? "did not run: only the Vulkan renderer draws texture packs"
                 : f == ACE_FEATURE_TEXSCALE ? "did not run: only the Vulkan renderer scales textures"
                 : f == ACE_FEATURE_SMART2D ? "did not run: only the Vulkan renderer has the smart 2D filter"
+                : f == ACE_FEATURE_LINES ? "did not run: only the Vulkan renderer smooths lines"
+                : f == ACE_FEATURE_FILES ? "did not run: this build's package patches no disc files"
+                : f == ACE_FEATURE_CAPTIONS ? "did not run: no movie the caption file names was played, or no window could draw it"
                 : f == ACE_FEATURE_PAD
                 ? "did not run: no update boundary ran (no 60 FPS game logic package, or it is off)"
                 : f == ACE_FEATURE_SHADOW

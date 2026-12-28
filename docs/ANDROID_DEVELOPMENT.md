@@ -67,13 +67,16 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    touched. If the library has two entries for the same disc ID, they share the package and the page offers
    no replacement ([below](#import-a-pc-package-for-a-disc-in-the-library)).
 
-6. **Play and pause.** In the game, use the on-screen pad: L and R at the top, D-pad and stick on the left,
-   face buttons on the right, and Select and Start below. A gamepad recognized by the runtime takes over.
-   The touch pad hides as long as a game controller recognized by the runtime is connected, even when you are
-   not pressing its buttons. In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it
-   and stop its buttons from responding to touch, for all games or just the game whose mapping you're editing.
+6. **Play and pause.** In the game, use the on-screen pad: L and R above, D-pad and stick on the left,
+   face buttons on the right, and Select and Start below. The stick starts where your thumb lands, on it or
+   beside it, and comes along if the thumb slides past its edge.
+   The touch pad hides when you connect a game controller, press one of its buttons or move its stick. Touch
+   the screen to bring it back: the first touch only shows it, the next one presses. If the controller you are
+   playing with disconnects, the game pauses; if you are playing by touch, it goes on.
+   In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it and stop its buttons from
+   responding to touch, for all games or just the game whose mapping you're editing.
    When a game asks a question or shows its saves, tap the answer or the save. Drag a long list to see the rest.
-   To pause, tap the two bars between L and R. Android’s **Back** button or gesture
+   To pause, tap the two bars between L and R, or beside L on a tablet. Android’s **Back** button or gesture
    also opens the pause menu if it reaches the game. If Back dismisses a keyboard first, use Back again
    after the keyboard closes. A controller's **Guide** button also opens the menu if Android delivers it to
    the game. A controller's **Back** button is PSP Select by default. Choose **Resume** to continue, or save
@@ -725,6 +728,9 @@ the game through the normal Play path. A different existing identity record is n
 disc before importing. Import installs the package without adding the disc or staging its game data; if required
 data is missing, the subsequent launch can still stop.
 
+A refused import says what stopped it. It names free space only when the listed files need more than the
+device reports, or when a write fails because the device is full. A missing or unreadable file is named.
+
 While a game has an installed package, its title page checks the inbox copy for that game, without changing
 anything. **Play** always starts the installed build. The page says one of these:
 
@@ -1132,9 +1138,19 @@ system answered once per change (the `nakagawa-title` lines of the capture above
   and the frame rate the system chose.
 - **A performance hint for the game thread.** An `APerformanceHint` session (Android 13) with the
   frame period as its target, reported the thread's CPU time per picture, so the system can place
-  the thread on a larger core and raise its clock when a picture runs long. The log says once
-  whether the session was granted. The scheduler's own raise to high priority also says, once per
-  thread, the nice value it got (`sched: the host granted high priority`).
+  the thread on a larger core and raise its clock when a picture runs long. The period is
+  16.68 ms. It becomes the game's own, with Ace off too (33.37 ms for a game that shows 30 pictures
+  a second), when the rate is steady and most of the last 32 pictures needed less than 16.68 ms. The
+  rate alone is not enough, because a 60 FPS game that is too slow for the phone shows 30 too. The
+  longer period ends when that has not been seen again for 30 seconds, and at once when the game
+  gets faster; after that it comes back 30 seconds later at the earliest. A picture that stands
+  still does not change it. A game that redraws one buffer instead of changing between two counts
+  as such a picture, so with Ace off it keeps 16.68 ms. Not known, because nothing here was measured
+  on a device: what the longer period does to the clocks. A 30 FPS game that always needs more than
+  16.68 ms keeps the shorter period, and a 60 FPS game that waits for the GPU can get the longer
+  one. The log says once whether the session was granted, and names each new period.
+  The scheduler's own raise to high priority also says, once per thread, the nice value it got
+  (`sched: the host granted high priority`).
 
 With `SR_PERF=1` the `PERF_PACING` line (see [`DEBUGGING.md`](DEBUGGING.md)) carries the present's
 acquire, fence and queue time, the VBLANK waits that had a VBLANK owed first, and the core the game
@@ -1450,7 +1466,7 @@ Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the device | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. While the app is in the background the scheduler holds the game: no guest time, VBLANK or alarm passes for the time away, its sound is held once, and a pause menu left open stays open on return. The same holds during text entry or a dialog, and when SDL delivers the background and return events together after the return, as it does when its event pump blocks while the app is paused. Losing focus alone does not pause the game. Checked by host selftests only; the scheduler's background hold has not run on a device. |
-| Input | SDL gamepads reach the runtime's ordinary input path. Without a controller the game window draws an on-screen touch pad (#4211): L and R in the top corners with Pause between them, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). While a game controller is open the pad hides and touches on it press nothing (a finger held as the controller connects lets go; touch works again as soon as the last controller disconnects). A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. The host touch and in-game UI selftests cover the pad. Device testing is pending. |
+| Input | SDL gamepads reach the runtime's ordinary input path. The game window draws an on-screen touch pad (#4211) unless a controller is in use: L and R in the top corners (on a tablet lower, at the sides) with Pause between them, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). Notes, the speed readout and the warnings then stand beside the zones instead of in their corners; when no place is free, a note lies over the picture's top middle. The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). Its size is the screen's height, held between 56 and 72 mm on the glass (#5859): the display's scale, SDL's `densityDpi / 160`, times 160 pixels per inch gives the millimetres, and a scale no screen has leaves the screen's share. On a higher screen the pad sits low at the side edges, and from 600 dp on Pause is beside L. The stick is centred where a finger lands in or near its zone and follows a finger past its rim, and is drawn there until the finger lifts; a finger lets go of a button 0.03 pad heights outside its edge, short of the next zone (#5858). With a game controller open, what was used last decides (#5860): connecting it, a button, a trigger or its stick past the dead zone hides the pad, and a finger on the pad lets go; a touch shows the pad again and presses nothing itself. A stick that drifts, or that something holds where it was at that touch, does not hide it. Losing the controller pauses the game only while it was the one in use, and the pad is back once the last controller disconnects. A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. The host touch and in-game UI selftests cover the pad. Device testing is pending. |
 | Video | The FFmpeg H.264 subset builds for Android; it has not been run on a device. |
 | Devices | The showcase APK results above are from the emulator. Four retail games have started from unchanged PC exports on one phone and reached their first screens ([what was seen](#build-the-package-on-the-pc-experimental)); none was played beyond those screens in that test, so gameplay from an unchanged PC export remains unverified, and the one title screen measured drew 11.6 frames per second. Earlier retail runs on a handheld were made under other conditions (same section). The native test set has run on one physical arm64 Android 16 handheld ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |
 

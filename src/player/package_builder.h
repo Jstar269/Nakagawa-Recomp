@@ -406,13 +406,36 @@ bool package_builder_find_python(char *out_path, size_t out_size);
  * it. False on hosts with no build-tools download (Linux and Android use the system's or
  * the app's own tools by design) and for a source checkout. */
 bool package_builder_release_install(const char *install_root);
+/* Why a search returned no Python (#5898). */
+typedef enum {
+    PACKAGE_PYTHON_OK = 0,
+    PACKAGE_PYTHON_MISSING,       /* no candidate's file is there */
+    PACKAGE_PYTHON_WRONG_VERSION, /* one is, but it is not a CPython the build can use, or did
+                                     not run */
+    PACKAGE_PYTHON_BLOCKED        /* the system refused to start one (nk_platform_spawn_block):
+                                     another download would be refused too */
+} PackagePythonStatus;
+
+typedef struct {
+    PackagePythonStatus status;
+    int spawn_error;           /* BLOCKED: the OS error, for nk_launch_describe_spawn_block */
+    char path[NK_MAX_PATH];    /* the first candidate refused with that status; else "" */
+} PackagePythonCheck;
+
 /* The Python a package build or report runs, each candidate version-probed: the release's
  * own prereqs/python beside install_root (not on Android), then the pinned download under
  * data_root, then, unless install_root is a release install, package_builder_find_python's
  * developer search. A release install never starts an interpreter from PYTHON, the system
- * MSYS2 folder or PATH, not even for the probe; false means its own Python is missing. */
+ * MSYS2 folder or PATH, not even for the probe; false means its own Python is missing or did
+ * not pass the probe. */
 bool package_builder_find_python_in_root(const char *install_root, const char *data_root,
                                         char *out_path, size_t out_size);
+/* The same search with its reason, in check and returned. The first candidate that works wins;
+ * BLOCKED is reported only when none works and the system refused at least one. */
+PackagePythonStatus package_builder_check_python_in_root(const char *install_root,
+                                                         const char *data_root, char *out_path,
+                                                         size_t out_size,
+                                                         PackagePythonCheck *check);
 
 /* Maximum ordered tools/nk_cli.py candidates from
  * package_builder_cli_candidate_paths(). */
@@ -505,6 +528,7 @@ typedef struct {
     char gcc_path[NK_MAX_PATH];
     char make_path[NK_MAX_PATH];
     char error[512];
+    PackagePythonCheck python_check; /* BLOCKED when that alone made the bundle INVALID */
 } PackageBundledTools;
 
 /* Pure path rule: <install_root>/../prereqs, made absolute when possible. */
@@ -545,6 +569,7 @@ typedef struct {
      * answer, in the client's own words (a TLS failure, a timeout): text for a log, never for
      * the page. NULL otherwise, and wherever the client says nothing. */
     const char *failure;
+    char failure_text[32];    /* what failure points at when the reason holds a number */
 } PackageHttpResponse;
 
 typedef bool (*PackageHttpOpen)(void *context, const char *url,
@@ -595,6 +620,22 @@ typedef struct PackageHttpCallSlot {
 bool package_http_call_begin(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
 bool package_http_call_end(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
 void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
+/* package_http_call_end for a call that returned `worked`, which also keeps why it failed: error
+ * is GetLastError's number, read before anything else can change it, or 0 when the call worked.
+ * False when the call failed or a cancel came. Windows only: no other host defines it. */
+bool package_http_call_finish(PackageHttpCancel *cancel, PackageHttpCallSlot *slot, bool worked,
+                              uint32_t *error);
+
+/* The reason a request that failed with WinHTTP's `error` (GetLastError) gives the developer log
+ * as PackageHttpResponse.failure: fixed words for a timeout, a host name not found, no
+ * connection, a closed connection and a certificate that is not accepted, else the number,
+ * written into text. It never holds an address. */
+const char *package_http_winhttp_failure(uint32_t error, char *text, size_t text_size);
+
+/* After the initial cancel check, a request may have been sent. Report cancellation in
+ * failure, otherwise the unusable answer's status or the words for WinHTTP's error. */
+void package_http_winhttp_open_failure(PackageHttpResponse *response, bool cancelled,
+                                       int http_status, uint32_t error);
 
 /* What the native transport's context may say; a NULL context keeps its defaults. */
 typedef struct {
@@ -613,6 +654,10 @@ typedef struct {
  * context is NULL or a PackageHttpOptions. A status other than 200 fails, and the response
  * then carries it in http_status. */
 PackageHttpOpen package_builder_native_transport(void);
+/* Whether that transport can send a request on this device: there is one and, on Linux, the
+ * system's libcurl loads (package_http_curl_system). The first call loads it, so ask when the
+ * answer is needed, never at start. Connects to nothing. */
+bool package_builder_can_download(void);
 
 /* One HTTPS request through the same native implementation used by the download
  * transport. The caller supplies an exact allowed-host set; redirects are refused, and
@@ -622,6 +667,15 @@ bool package_builder_native_transport_request(
     void *options, const char *url, const char *allowed_hosts,
     const char *method, const char *content_type,
     const void *body, size_t body_size, PackageHttpResponse *response);
+/* One HTTPS GET that carries the user's own key as "Authorization: Bearer <key>" (#2810). It
+ * goes to key_host and nowhere else: url must name exactly that one host, no redirect is
+ * followed, and whatever status answers comes back for the caller to read. A key that is empty,
+ * longer than PACKAGE_HTTP_KEY_MAX or not visible ASCII sends nothing. The key is never put in
+ * the address, the response or a log. */
+#define PACKAGE_HTTP_KEY_MAX 128u
+bool package_builder_native_transport_get_with_key(
+    void *options, const char *url, const char *key_host, const char *key,
+    PackageHttpResponse *response);
 /* The same GET, except that a redirect to a full https:// URL in allowed_hosts is followed, at
  * most five times, each hop checked against allowed_hosts. Any other redirect is not followed: its
  * Location comes back as response->final_url for the caller's check to refuse. That includes a
@@ -677,7 +731,10 @@ typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *u
    one of NK_ACH_USER_AGENT_MAX bytes or more is refused (response->refused) before anything
    is sent. options->cancel is not used: ending a request is the client's own. Every answer
    that is not handed back is closed. When it fails, response->http_status is the status that
-   failed it (0 when no answer arrived), and refused and failure are the client's. */
+   failed it (0 when no answer arrived), and refused and failure are the client's. An address
+   from a Location that the client refuses is the redirect's failure: http_status is the
+   redirect's and refused is NULL, as the request before it was sent. A cancel is the exception:
+   it is refused between two hops too. */
 bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response);
@@ -734,10 +791,11 @@ const PackageCurlApi *package_http_curl_system(void);
 typedef struct {
     const PackageCurlApi *api;    /* NULL: refused with PACKAGE_HTTP_REFUSED_NO_CLIENT */
     PackageHttpCancel *cancel;    /* NULL: ended only by its timeouts or its reader's close */
+    const char *key;              /* NULL, or the bearer key of get_with_key above */
 } PackageCurlClient;
 
-/* A PackageHttpGetOnce over libcurl: one anonymous GET with the user agent and nothing else
-   of the caller's. libcurl follows no redirect (the caller's rule decides), speaks HTTPS
+/* A PackageHttpGetOnce over libcurl: one GET with the user agent and nothing else of the
+   caller's but the client's key, when it has one. libcurl follows no redirect (the caller's rule decides), speaks HTTPS
    only, and checks the certificate and the host name: its defaults, asked for by name and
    never turned off. The connect timeout is 15 seconds except during synchronous DNS, and
    libcurl stops a transfer below 1 byte per second for 30 seconds. The body is pulled by the
@@ -820,10 +878,11 @@ void package_builder_request_prerequisite_cancel(
  * whose folder cannot be found (a dangling link: its drive not connected, or the folder
  * gone), that Nakagawa could not find the build tools folder. With no download folder
  * there is nothing to remove: it returns true with error_code TOOLS_NOT_DOWNLOADED and
- * no message (#4798). */
+ * no message (#4798). For an unreadable build lock, details gets its path. */
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
-                                            char *error_message, size_t error_message_size);
+                                            char *error_message, size_t error_message_size,
+                                            char *details, size_t details_size);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 /* Test only: package_builder_remove_downloaded_tools calls hook with each build lock's path
    after the listing and before the probe, so a test can change the file in between. NULL

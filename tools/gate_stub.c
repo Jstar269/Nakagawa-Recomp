@@ -241,6 +241,7 @@ int      gui_on(void) { return 0; }
 int      gui_display_refused(void) { return 0; }
 /* Nor does it need a window, so none is refused (#5083). */
 int      gui_window_refused(void) { return 0; }
+void     sr_mods_start(void) {}
 void     gui_pump(void) {}
 uint32_t gui_buttons(void) { return 0u; }
 uint32_t gui_consume_button_pulses(void) { return 0u; }
@@ -260,6 +261,12 @@ int      gui_pause_busy_reason(void) { return 0; }
 void     gui_pause_enter(void) {}
 int      gui_pause_frame(void) { return 1; /* SR_PAUSE_FRAME_RESUME (SrPauseFrame, recomp.h) */ }
 void     gui_pause_leave(void) {}
+/* Nor a menu over a running game (recomp.h). */
+int      gui_running_menu_open(int source) { (void)source; return 0; }
+void     gui_running_menu_frame(void) {}
+/* No network code, so never in a room or an online session (hle_network.c). */
+int      sr_net_in_room(void) { return 0; }
+int      sr_net_rooms_over(void) { return 1; }
 /* No window to quit and no GE capture to finish: nothing stops a scheduler run (driver.c). */
 int      gui_stop_requested(void) { return 0; }
 int      gui_quit_requested(void) { return 0; }
@@ -288,6 +295,8 @@ int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {
     *present_out = 0;
     return 1;
 }
+/* No disc here, so no file patches: files=patch is reported as never run. */
+int sr_file_patches_start(int wanted) { (void)wanted; return 0; }
 
 /* --- Perf stubs (perf.c) --- */
 void     sr_perf_init(void) {}
@@ -303,7 +312,9 @@ void     sr_perf_shutdown(void) {}
 /* Execution-share counters (perf.c owns the real ones; only the symbols are needed here). */
 int sr_exec_tier;
 uint64_t sr_exec_interp_instructions;
+uint64_t sr_exec_aot_instructions;
 void sr_exec_tier_switch(int tier) { sr_exec_tier = tier; }
+const char *sr_exec_entry_reason(void) { return "not-measured"; }
 unsigned sr_exec_interp_entry(uint32_t entry_pc) { (void)entry_pc; return 0u; }
 void sr_exec_interp_exit(int returned_to_aot, int call_return, unsigned previous_run) {
     (void)returned_to_aot; (void)call_return; (void)previous_run;

@@ -43,8 +43,11 @@ bool nk_overlay_host_is_open(const NkOverlayHost *host);
    pages': it is not passed here. SDL_EVENT_RENDER_DEVICE_RESET is taken while the
    pages are closed too: it drops the backend's textures (nk_ui_sdlr_reset). The game's
    input takes a pad's arrival or loss first, so a pad counts as connected here when that
-   input has it open (#4981). */
-bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event);
+   input has it open (#4981). pad_in_use is the game's pad in use by then
+   (sdl3vk_pad_in_use), 0 for none: a pad that arrives open beside it does not take the
+   prompts, and with none pressed since, its buttons are the ones named (#4982). */
+bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event,
+                           uint32_t pad_in_use);
 /* True when time alone needs a new frame: a held direction repeating, the frame
    after a page change, which navigates by the page's own layout, or a transition
    still easing. */
@@ -54,6 +57,10 @@ bool nk_overlay_host_due(const NkOverlayHost *host, double now_s);
    "system" for Automatic. An unset or unknown choice also follows the system
    preference, which the host reads again for every frame it draws. */
 bool nk_overlay_system_choice(const char *choice, bool system);
+
+/* Whether the player chose the pad's east button to confirm in Nakagawa's menus
+   (SR_CONFIRM_BUTTON=east, #2576); its south one then goes back. Anything else is south. */
+bool nk_overlay_confirm_east(void);
 
 /* The image the pause presenter composes the pages in, for a window of window_w x window_h
    pixels at display_scale (#4621). SDL's software renderer draws the pages, and its cost grows
@@ -91,6 +98,16 @@ bool nk_overlay_host_draw(NkOverlayHost *host, struct SDL_Renderer *renderer,
                           float display_scale, float pixels_per_point,
                           const NkOverlayCanvas *canvas, NkOverlayModel *model,
                           NkOverlayAction *action);
+
+/* The same frame for a menu over a running game (#5853): laid out for a window of pixel_w x
+   pixel_h pixels and handed back instead of drawn, with the density to draw it at. The caller
+   draws it with the host's fonts (nk_overlay_host_text), as often as it likes: it stays until
+   the host's next frame, close or destroy. NULL when it could not be laid out. */
+const NkUiDrawList *nk_overlay_host_build(NkOverlayHost *host, int pixel_w, int pixel_h,
+                                          float display_scale, float pixels_per_point,
+                                          NkOverlayModel *model, NkOverlayAction *action,
+                                          float *density);
+const NkUiTextBackend *nk_overlay_host_text(const NkOverlayHost *host);
 
 /* Lets go of the renderer the last frame drew into, before it is destroyed. */
 void nk_overlay_host_unbind(NkOverlayHost *host);

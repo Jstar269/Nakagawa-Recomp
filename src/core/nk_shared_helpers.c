@@ -20,6 +20,7 @@
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
 #else
+#include <signal.h>
 #include <sys/stat.h>
 #endif
 
@@ -471,7 +472,26 @@ static void event_line_put(FILE *stream, const char *line, size_t length) {
     (void)fflush(stream);
 }
 
+/* The version text is the capability a launcher looks for in the runtime's executable, so it
+   is kept in the data as a whole: read through a volatile pointer, no compiler can fold the
+   comparison into instructions and drop the text. */
+static const char k_output_relay_version[] = NK_OUTPUT_RELAY_VERSION;
+
+bool nk_shared_output_relayed(void) {
+    const char *volatile expected = k_output_relay_version;
+    const char *value = getenv("SR_OUTPUT_RELAY"); /* NK_OUTPUT_RELAY_ENV */
+    return value && strcmp(value, expected) == 0;
+}
+
+void nk_shared_output_relay_prepare(void) {
+#if !defined(_WIN32) && !defined(_WIN64)
+    if (nk_shared_output_relayed()) (void)signal(SIGPIPE, SIG_IGN);
+#endif
+}
+
+/* The event file, opened for appending, when the output is not relayed. */
 static FILE *open_boot_event_file(void) {
+    if (nk_shared_output_relayed()) return NULL;
 #if defined(_WIN32) || defined(_WIN64)
     /* The player hands this per-user cache path over in a Unicode environment; the narrow
        getenv/fopen pair would re-read it in the ANSI code page and lose any character outside
@@ -488,8 +508,9 @@ void nk_shared_boot_event_vwrite(FILE *stderr_stream, uint64_t timestamp_ns,
                                  const char *format,
                                  va_list args) {
     char line[NK_EVENT_LINE_BUFFER_BYTES];
-    size_t length = nk_shared_event_line_format(line, sizeof(line), false, timestamp_ns, format,
-                                                args);
+    /* Relayed, the event starts a line of its own (nk_shared_relayed_event_begin). */
+    size_t length = nk_shared_event_line_format(line, sizeof(line), nk_shared_output_relayed(),
+                                                timestamp_ns, format, args);
     if (length == 0u) return;
     event_line_put(stderr_stream ? stderr_stream : stderr, line, length);
     FILE *file = open_boot_event_file();
@@ -501,10 +522,11 @@ void nk_shared_boot_event_vwrite(FILE *stderr_stream, uint64_t timestamp_ns,
 void nk_shared_timing_run_observed(bool timing, const char *disc_id, const char *disc_version,
                                    const char *executable_sha256, const char *declaration_id,
                                    const char *declaration_sha256, const char *symbol_map_sha256) {
-    /* The player already routes stderr to the boot file. Write this record once
+    /* The player routes stderr to the boot file (relayed or not). Write this record once
        so it remains distinguishable from multiple launches in the same file. */
     FILE *file = open_boot_event_file();
     FILE *stream = file ? file : stderr;
+    if (!file && nk_shared_output_relayed()) nk_shared_relayed_event_begin(stream);
     fprintf(stream, "BOOT_EVENT phase=timing_package mode=%s disc_id=%s disc_version=%s "
                     "executable_sha256=%s declaration_id=%s declaration_sha256=%s symbol_map_sha256=%s\n",
             timing ? "timing" : "stock", disc_id, disc_version, executable_sha256,

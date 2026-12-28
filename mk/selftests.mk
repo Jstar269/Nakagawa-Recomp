@@ -914,7 +914,7 @@ PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/driver.o $(HLE_OBJS) $(BUIL
 # pattern the executable HLE harness uses), so the player's source boundary stays testable
 # without mounting an image.  Kept as a second pass rather than folded into the list above
 # so the canonical filter-out tail stays byte-identical for tools/test_build_truth.py.
-PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/iso_public.o $(BUILD_DIR)/iso_dir_walk.o $(BUILD_DIR)/iso_unavailable.o,$(PSMF_MEDIA_RUNTIME_OBJS))
+PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/iso_public.o $(BUILD_DIR)/iso_dir_walk.o $(BUILD_DIR)/iso_mods.o $(BUILD_DIR)/iso_unavailable.o,$(PSMF_MEDIA_RUNTIME_OBJS))
 
 # The link's object list goes through a response file. The shell silently drops the tail of a
 # command longer than about 8191 bytes, and an absolute BUILD_ROOT puts 55 object paths on the
@@ -1040,7 +1040,7 @@ hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	@for case in scrim-only no-glyphs partial-glyphs recover success touch terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
-	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-next msg-success; do \
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-next msg-success msg-touch; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
 	done; exit $$status
 
@@ -1560,6 +1560,9 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # host twin on, native and full colour, on both paths at scales 1 and 4 (the twin's pass takes the
 # path the op took), stencil-once with the native twin on the interlock path, and stencil-order
 # with it on the interlock path at scales 1 and 4 and on the snapshot path at 4.
+# smooth-lines (the Ace part lines=smooth) runs alone on an Ace line with the key at scales 1, 2 and 4, on both
+# destination-read paths and with the native twin, and at scale 4 without the key; the lines case runs once
+# with the key at scale 1, where every line must still be ge.c's.
 # gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The pipeline
 # cache (#2149) runs last, as three processes over one empty data root: a cold run saves the
 # cache, a warm run must start from it and draw the same frames, and a reject run re-opens it
@@ -1762,6 +1765,13 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case lines
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case lines
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --case lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --scale 2 --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --scale 4 --dst-read snapshot --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --scale 4 --dst-read interlock --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --twin native --scale 2 --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines off --scale 4 --case smooth-lines
 	$(GPU_COHERENCE_RUN) --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --depth 32 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --scale 4 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s4.txt

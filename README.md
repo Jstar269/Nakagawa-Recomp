@@ -30,14 +30,18 @@
 - **60 FPS.** Ace mode plays a Hot Shots Tennis match at 60 FPS instead of 30 on a Windows PC
   ([measured at 60](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7799761393);
   [at 30](https://github.com/Jstar269/Nakagawa-Recomp/issues/1296#issuecomment-7799760928)).
-- **Higher resolution and widescreen.** Any mode can draw a game at a higher resolution. Enhanced mode draws it
-  sharper, takes texture packs (Experimental), and can show more of a 3D scene on an ultrawide screen
+- **Higher resolution and widescreen.** Enhanced mode draws a game at up to 1920x1088, takes texture packs
+  (Experimental), and can show more of a 3D scene on an ultrawide screen
   ([options and limits](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 - **Loading speed.** Games are compiled before you play, and an optional setting fast-forwards silent disc loads.
   Experimental, and not measured yet ([the setting](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 
-Games start in Authentic mode, as released, until you choose Enhanced or Ace
-([play modes](docs/ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace)).
+You choose how a game plays. Every game starts in Authentic
+([play modes](docs/ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace)):
+
+- **Authentic:** The original game, as close to a real PSP as possible.
+- **Enhanced:** The same game, looking, sounding and running better.
+- **Ace:** Improvements made for this one game.
 
 ## What to expect today
 

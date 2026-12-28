@@ -2578,6 +2578,13 @@ def build_package(
             "PACKAGE_AMBIENT_ENHANCEMENT",
             f"{package_cache.ambient_package_refusal(ambient)} and pass --enhancement-package instead",
         )
+    port = package_cache.ambient_port_sources(os.environ)
+    if port is not None:
+        raise PackageRouteError(
+            "PACKAGE_PORT_SOURCES_UNSUPPORTED",
+            f"{port} is set: a package can't hold a port's own code yet. Build the port with Make, or "
+            "unset it",
+        )
     if code_hook_package_path is not None and enhancement_package_path is None:
         raise PackageRouteError(
             "PACKAGE_INVALID_ENHANCEMENT",

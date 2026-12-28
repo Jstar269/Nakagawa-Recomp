@@ -219,6 +219,12 @@ const char *nk_psp_button_name(NkPspButton btn) {
     return "unknown";
 }
 
+/* The second_stick object's direction members, by NkPspStickDir. */
+static const char *const kSecondStickMembers[NK_PSP_STICK_DIR_COUNT] = {
+    [NK_PSP_STICK_UP] = "up", [NK_PSP_STICK_DOWN] = "down",
+    [NK_PSP_STICK_LEFT] = "left", [NK_PSP_STICK_RIGHT] = "right",
+};
+
 NkPspButton nk_psp_button_from_name(const char *name) {
     if (!name) return (NkPspButton)-1;
     for (size_t i = 0; i < sizeof(kPspButtons) / sizeof(kPspButtons[0]); i++) {
@@ -575,6 +581,7 @@ void nk_input_profile_init_default(NkInputProfile *profile) {
     profile->aim.invert_x = false;
     profile->aim.invert_y = false;
     profile->aim.smoothing = 0;
+    nk_input_profile_clear_second_stick(profile);
 
     /* Navigation bindings matching player/main.c */
     profile->nav_bindings[NK_NAV_ACTION_CONFIRM].primary.type = NK_BINDING_HOST_BUTTON;
@@ -911,6 +918,27 @@ NkResult nk_input_profile_validate(
     if (profile->aim.smoothing > NK_AIM_SMOOTHING_MAX) {
         diag_set(diag_buf, diag_buf_sz, "aim smoothing %d out of range [0, %d]",
                  profile->aim.smoothing, NK_AIM_SMOOTHING_MAX);
+        return NK_ERROR_GENERIC;
+    }
+
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        const int control = profile->second_stick.control[d];
+        if (control != 0 && !nk_second_stick_can_press((NkPspButton)(control - 1))) {
+            diag_set(diag_buf, diag_buf_sz, "second_stick '%s' names no PSP button it can press",
+                     kSecondStickMembers[d]);
+            return NK_ERROR_GENERIC;
+        }
+    }
+    if (profile->second_stick.threshold > NK_SECOND_STICK_THRESHOLD_MAX) {
+        diag_set(diag_buf, diag_buf_sz, "second_stick threshold %d is over %d",
+                 profile->second_stick.threshold, NK_SECOND_STICK_THRESHOLD_MAX);
+        return NK_ERROR_GENERIC;
+    }
+    if (profile->second_stick.deadzone < 0 || profile->second_stick.threshold < 1 ||
+        profile->second_stick.deadzone >= profile->second_stick.threshold) {
+        diag_set(diag_buf, diag_buf_sz,
+                 "second_stick deadzone %d must be 0 or more and below the threshold %d",
+                 profile->second_stick.deadzone, profile->second_stick.threshold);
         return NK_ERROR_GENERIC;
     }
 
@@ -1464,7 +1492,7 @@ static bool parse_aim_whole(const JsonNode *aim, const char *key, int lo, int hi
     return true;
 }
 
-static bool parse_aim_node(const JsonNode *aim, NkAimConfig *out,
+static bool parse_aim_node(const JsonNode *aim, int doc_version, NkAimConfig *out,
                            char *diag_buf, size_t diag_buf_sz) {
     if (aim->type != JSON_OBJECT) {
         diag_set(diag_buf, diag_buf_sz, "'aim' must be an object");
@@ -1474,7 +1502,9 @@ static bool parse_aim_node(const JsonNode *aim, NkAimConfig *out,
         const char *key = aim->u.obj.members[i].key;
         if (strcmp(key, "mouse") != 0 && strcmp(key, "sensitivity") != 0 &&
             strcmp(key, "invert_x") != 0 && strcmp(key, "invert_y") != 0 &&
-            strcmp(key, "smoothing") != 0) {
+            strcmp(key, "smoothing") != 0 &&
+            (strcmp(key, "second_stick") != 0 ||
+             doc_version < NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION)) {
             diag_set(diag_buf, diag_buf_sz, "unknown aim member '%s'", key);
             return false;
         }
@@ -1482,6 +1512,7 @@ static bool parse_aim_node(const JsonNode *aim, NkAimConfig *out,
     int sensitivity = out->sensitivity;
     int smoothing = out->smoothing;
     if (!parse_aim_bool(aim, "mouse", &out->mouse, diag_buf, diag_buf_sz) ||
+        !parse_aim_bool(aim, "second_stick", &out->second_stick, diag_buf, diag_buf_sz) ||
         !parse_aim_bool(aim, "invert_x", &out->invert_x, diag_buf, diag_buf_sz) ||
         !parse_aim_bool(aim, "invert_y", &out->invert_y, diag_buf, diag_buf_sz) ||
         !parse_aim_whole(aim, "sensitivity", NK_AIM_SENSITIVITY_MIN, NK_AIM_SENSITIVITY_MAX,
@@ -1492,6 +1523,53 @@ static bool parse_aim_node(const JsonNode *aim, NkAimConfig *out,
     }
     out->sensitivity = (int16_t)sensitivity;
     out->smoothing = (uint8_t)smoothing;
+    return true;
+}
+
+/* The optional "second_stick" object (schema 8): a PSP button's name or "none" for each of
+ * "up", "down", "left" and "right", and the whole numbers "deadzone" and "threshold". A member
+ * left out keeps its default; nk_input_profile_validate checks the values together. */
+static bool parse_second_stick_node(const JsonNode *node, NkSecondStick *out,
+                                    char *diag_buf, size_t diag_buf_sz) {
+    if (node->type != JSON_OBJECT) {
+        diag_set(diag_buf, diag_buf_sz, "'second_stick' must be an object");
+        return false;
+    }
+    for (size_t i = 0; i < node->u.obj.count; i++) {
+        const char *key = node->u.obj.members[i].key;
+        const JsonNode *value = node->u.obj.members[i].val;
+        int dir = 0;
+        while (dir < NK_PSP_STICK_DIR_COUNT && strcmp(key, kSecondStickMembers[dir]) != 0) dir++;
+        if (dir < NK_PSP_STICK_DIR_COUNT) {
+            if (!value || value->type != JSON_STRING) {
+                diag_set(diag_buf, diag_buf_sz, "second_stick '%s' must be a string", key);
+                return false;
+            }
+            const int btn = (int)nk_psp_button_from_name(value->u.str_val);
+            if (nk_ascii_casecmp(value->u.str_val, "none") != 0 &&
+                (btn < 0 || !nk_second_stick_can_press((NkPspButton)btn))) {
+                diag_set(diag_buf, diag_buf_sz, "second_stick '%s' can't press '%s'", key,
+                         value->u.str_val);
+                return false;
+            }
+            out->control[dir] = (uint8_t)(btn < 0 ? 0 : btn + 1);
+        } else if (strcmp(key, "deadzone") == 0 || strcmp(key, "threshold") == 0) {
+            if (!value || value->type != JSON_NUMBER || !value->u.num.is_integer ||
+                value->u.num.num_val < 0 || value->u.num.num_val > 32767) {
+                diag_set(diag_buf, diag_buf_sz,
+                         "second_stick '%s' must be a whole number from 0 to 32767", key);
+                return false;
+            }
+            *(key[0] == 'd' ? &out->deadzone : &out->threshold) = (int16_t)value->u.num.num_val;
+        } else {
+            diag_set(diag_buf, diag_buf_sz, "unknown second_stick member '%s'", key);
+            return false;
+        }
+    }
+    if (out->threshold > NK_SECOND_STICK_THRESHOLD_MAX && out->deadzone < out->threshold) {
+        out->threshold = NK_SECOND_STICK_THRESHOLD_MAX;
+        if (out->deadzone > NK_SECOND_STICK_DEADZONE_MAX) out->deadzone = NK_SECOND_STICK_DEADZONE_MAX;
+    }
     return true;
 }
 
@@ -1729,7 +1807,23 @@ static bool parse_mapping_node(
             nk_input_profile_init_default(out);
             return false;
         }
-        if (!parse_aim_node(aim, &out->aim, diag_buf, diag_buf_sz)) {
+        if (!parse_aim_node(aim, doc_version, &out->aim, diag_buf, diag_buf_sz)) {
+            nk_input_profile_init_default(out);
+            return false;
+        }
+    }
+
+    /* The second stick (schema 8). Absent: it presses nothing. */
+    JsonNode *second = obj_get(node, "second_stick");
+    if (second) {
+        if (doc_version < NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION) {
+            diag_set(diag_buf, diag_buf_sz,
+                     "schema_version %d cannot carry second_stick (introduced in %d)",
+                     doc_version, NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION);
+            nk_input_profile_init_default(out);
+            return false;
+        }
+        if (!parse_second_stick_node(second, &out->second_stick, diag_buf, diag_buf_sz)) {
             nk_input_profile_init_default(out);
             return false;
         }
@@ -2228,8 +2322,22 @@ static void write_mapping_body(FILE *f, const NkInputProfile *profile, int inden
 
     if (profile->touch_pad_off) fprintf(f, "%s\"touch_pad\": false,\n", pad);
 
+    /* The second stick (schema 8), only in a document that uses it. */
+    if (nk_input_profile_uses_second_stick(profile)) {
+        fprintf(f, "%s\"second_stick\": {\n", pad);
+        for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+            const int control = profile->second_stick.control[d];
+            fprintf(f, "%s\"%s\": \"%s\",\n", pad2, kSecondStickMembers[d],
+                    control ? nk_psp_button_name((NkPspButton)(control - 1)) : "none");
+        }
+        fprintf(f, "%s\"deadzone\": %d,\n", pad2, profile->second_stick.deadzone);
+        fprintf(f, "%s\"threshold\": %d\n", pad2, profile->second_stick.threshold);
+        fprintf(f, "%s},\n", pad);
+    }
+
     /* Mouse aiming (schema 5). */
     fprintf(f, "%s\"aim\": {\n", pad);
+    if (profile->aim.second_stick) fprintf(f, "%s\"second_stick\": true,\n", pad2);
     fprintf(f, "%s\"mouse\": %s,\n", pad2, profile->aim.mouse ? "true" : "false");
     fprintf(f, "%s\"sensitivity\": %d,\n", pad2, profile->aim.sensitivity);
     fprintf(f, "%s\"invert_x\": %s,\n", pad2, profile->aim.invert_x ? "true" : "false");
@@ -2238,13 +2346,19 @@ static void write_mapping_body(FILE *f, const NkInputProfile *profile, int inden
     fprintf(f, "%s}\n", pad);
 }
 
+int nk_input_profile_needs_schema(const NkInputProfile *profile) {
+    if (nk_input_profile_uses_second_stick(profile)) return NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION;
+    return profile && profile->touch_pad_off ? NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION
+                                             : NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION;
+}
+
 int nk_input_profile_file_needs_schema(const NkInputProfileFile *doc) {
-    bool pad_off = doc && doc->global.touch_pad_off;
+    int needs = nk_input_profile_needs_schema(doc ? &doc->global : NULL);
     for (int i = 0; doc && i < doc->title_count; i++) {
-        if (doc->title[i].touch_pad_off) pad_off = true;
+        const int title = nk_input_profile_needs_schema(&doc->title[i]);
+        if (title > needs) needs = title;
     }
-    return pad_off ? NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION
-                   : NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION;
+    return needs;
 }
 
 /**
@@ -2294,16 +2408,11 @@ static NkResult profile_document_write(
                  NK_INPUT_PROFILE_SCHEMA_VERSION);
         return guard;
     }
-    if (guard != NK_OK && found_version == NK_USER_DATA_VERSION_IO_FAILED) {
+    if (guard != NK_OK && (found_version == NK_USER_DATA_VERSION_IO_FAILED ||
+                           found_version == NK_USER_DATA_VERSION_OVERSIZE)) {
         diag_set(diag_buf, diag_buf_sz,
                  "not saved: the existing profile could not be read to check its "
                  "schema_version, and it is kept as it is");
-        return guard;
-    }
-    if (guard != NK_OK && found_version == NK_USER_DATA_VERSION_OVERSIZE) {
-        diag_set(diag_buf, diag_buf_sz,
-                 "not saved: the existing profile is over the size limit and could not be "
-                 "copied to its .unreadable.bak backup first");
         return guard;
     }
     if (guard != NK_OK) {
@@ -2679,6 +2788,80 @@ uint32_t nk_input_profile_key_buttons(const NkInputProfile *profile, int key) {
     return mask;
 }
 
+bool nk_second_stick_can_press(NkPspButton btn) {
+    return (int)btn >= 0 && (int)btn < NK_PSP_BTN_COUNT && btn != NK_PSP_BTN_HOME &&
+           btn != NK_PSP_BTN_HOLD;
+}
+
+bool nk_second_stick_has_button(const NkSecondStick *second) {
+    for (int d = 0; second && d < NK_PSP_STICK_DIR_COUNT; d++) {
+        if (second->control[d]) return true;
+    }
+    return false;
+}
+
+void nk_input_profile_clear_second_stick(NkInputProfile *profile) {
+    if (!profile) return;
+    profile->aim.second_stick = false;
+    memset(&profile->second_stick, 0, sizeof(profile->second_stick));
+    profile->second_stick.deadzone = NK_SECOND_STICK_DEFAULT_DEADZONE;
+    profile->second_stick.threshold = NK_SECOND_STICK_DEFAULT_THRESHOLD;
+}
+
+bool nk_input_profile_uses_second_stick(const NkInputProfile *profile) {
+    if (!profile) return false;
+    const NkSecondStick *second = &profile->second_stick;
+    return nk_second_stick_has_button(second) || profile->aim.second_stick || second->deadzone != NK_SECOND_STICK_DEFAULT_DEADZONE ||
+           second->threshold != NK_SECOND_STICK_DEFAULT_THRESHOLD;
+}
+
+void nk_second_stick_axes(const NkInputProfile *profile, NkHostGamepadAxis *x, NkHostGamepadAxis *y) {
+    bool nub_on_right = false;
+    for (int i = 0; profile && i < NK_PSP_AXIS_COUNT; i++) {
+        if (profile->axes[i].host_axis == NK_HOST_AXIS_RIGHTX ||
+            profile->axes[i].host_axis == NK_HOST_AXIS_RIGHTY) nub_on_right = true;
+    }
+    if (x) *x = nub_on_right ? NK_HOST_AXIS_LEFTX : NK_HOST_AXIS_RIGHTX;
+    if (y) *y = nub_on_right ? NK_HOST_AXIS_LEFTY : NK_HOST_AXIS_RIGHTY;
+}
+
+void nk_second_stick_state_reset(NkSecondStickState *state) {
+    if (!state) return;
+    state->held = 0u;
+    state->wait_centre = true;
+}
+
+uint32_t nk_second_stick_buttons(const NkSecondStick *cfg, NkSecondStickState *state, int32_t x,
+                                 int32_t y, uint32_t others) {
+    static const uint32_t opposites[2] = {NK_PSP_BTN_LEFT_BIT | NK_PSP_BTN_RIGHT_BIT,
+                                          NK_PSP_BTN_UP_BIT | NK_PSP_BTN_DOWN_BIT};
+    if (!cfg || !state) return 0u;
+    const int32_t travel[NK_PSP_STICK_DIR_COUNT] = {
+        [NK_PSP_STICK_UP] = -y, [NK_PSP_STICK_DOWN] = y,
+        [NK_PSP_STICK_LEFT] = -x, [NK_PSP_STICK_RIGHT] = x,
+    };
+    uint32_t buttons = 0u;
+    bool centred = true;
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        if (travel[d] > cfg->deadzone) centred = false;
+    }
+    if (centred) state->wait_centre = false;
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        const uint8_t bit = (uint8_t)(1u << d);
+        const int32_t past = state->held & bit ? cfg->deadzone : cfg->threshold;
+        if (state->wait_centre || travel[d] <= past) {
+            state->held &= (uint8_t)~bit;
+            continue;
+        }
+        state->held |= bit;
+        if (cfg->control[d]) buttons |= nk_psp_button_bitmask((NkPspButton)(cfg->control[d] - 1));
+    }
+    for (int i = 0; i < 2; i++) {
+        if (((buttons | others) & opposites[i]) == opposites[i]) buttons &= ~opposites[i];
+    }
+    return buttons;
+}
+
 uint32_t nk_input_profile_eval_navigation(
     const NkInputProfile *profile,
     const bool host_buttons[NK_HOST_BUTTON_COUNT],
@@ -2799,14 +2982,16 @@ bool nk_aim_apply(const NkAimConfig *cfg, NkAimState *state, int32_t dx, int32_t
 /* ---- touch controls (#3444 stage 5, #360) --------------------------------- */
 
 /* The layout is nk_touch_zones (nk_input_profile.h), in window heights: a pad whose area is the
- * whole window, one high and `aspect` wide. */
-static void touch_zones_for(float aspect, NkTouchZone z[NK_TOUCH_ZONE_COUNT]) {
-    const NkTouchArea unit = {0.0f, 0.0f, aspect, 1.0f};
+ * whole window, one high and `shape.aspect` wide. */
+static void touch_zones_for(NkTouchShape shape, NkTouchZone z[NK_TOUCH_ZONE_COUNT]) {
+    const NkTouchArea unit = {0.0f, 0.0f, shape.aspect, 1.0f,
+                              shape.height_mm > 0.0f ? 1.0f / shape.height_mm : 0.0f};
     nk_touch_zones(&unit, z);
 }
 
-static float touch_aspect(float aspect) {
-    return aspect > 0.0f ? aspect : NK_TOUCH_DEFAULT_ASPECT;
+static NkTouchShape touch_shape(NkTouchShape shape) {
+    if (!(shape.aspect > 0.0f)) shape.aspect = NK_TOUCH_DEFAULT_ASPECT;
+    return shape;
 }
 
 static bool touch_in_circle(float x, float y, float cx, float cy, float r) {
@@ -2815,47 +3000,67 @@ static bool touch_in_circle(float x, float y, float cx, float cy, float r) {
     return dx * dx + dy * dy <= r * r;
 }
 
-/* Whether a point lies in a zone: its rectangle, edges included, or its disc. */
-static bool touch_in_zone(const NkTouchZone *z, float x, float y) {
-    if (z->round) return touch_in_circle(x, y, z->cx, z->cy, z->r);
-    return x >= z->x && x <= z->x + z->w && y >= z->y && y <= z->y + z->h;
+/* Whether a point lies in a zone, its rectangle or its disc, edges included, or no more than
+ * `slack` outside it. A zone at the screen's edge ends there only up to rounding: R's x + w can
+ * come out a hair short of the right edge, where a finger in the last column is (#5951). A
+ * rectangle therefore takes a hundredth of a pixel more on each side (`edge`, in window heights),
+ * far less than any gap between zones. */
+static bool touch_in_zone(const NkTouchZone *z, float x, float y, float slack) {
+    const float edge = slack + 1.0e-5f;
+    if (z->round) return touch_in_circle(x, y, z->cx, z->cy, z->r + slack);
+    return x >= z->x - edge && x <= z->x + z->w + edge && y >= z->y - edge &&
+           y <= z->y + z->h + edge;
 }
 
-/* The buttons under a point `x` heights from the left edge of a window `aspect` heights wide:
- * L, R, Select, Start and the face buttons press their own; the D-pad's eight sectors of 45
- * degrees press one direction or, on a diagonal, two. */
-static uint32_t touch_map_buttons(float x, float y, float aspect) {
-    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
-    touch_zones_for(aspect, z);
-    for (int i = NK_TOUCH_ZONE_L; i <= NK_TOUCH_ZONE_CIRCLE; i++) {
-        if (touch_in_zone(&z[i], x, y)) return z[i].buttons;
+/* The zone a finger at a point `x` window heights from the left edge holds, when it held `held`
+ * before: the button or the D-pad under it, else the one it held while it is only a little
+ * outside; NK_TOUCH_ZONE_COUNT for none. */
+static int touch_zone_at(const NkTouchZone z[NK_TOUCH_ZONE_COUNT], float x, float y, int held) {
+    for (int i = NK_TOUCH_ZONE_L; i <= NK_TOUCH_ZONE_DPAD; i++) {
+        if (touch_in_zone(&z[i], x, y, 0.0f)) return i;
     }
-    const NkTouchZone *pad = &z[NK_TOUCH_ZONE_DPAD];
-    if (touch_in_zone(pad, x, y) && !touch_in_circle(x, y, pad->cx, pad->cy, pad->dead_r)) {
-        const float dx = x - pad->cx;
-        const float dy = y - pad->cy;
-        const float adx = dx < 0.0f ? -dx : dx;
-        const float ady = dy < 0.0f ? -dy : dy;
-        uint32_t bits = 0;
-        /* tan(22.5 degrees) is about 0.4142. */
-        if (adx * 0.4142f <= ady) bits |= dy < 0.0f ? NK_PSP_BTN_UP_BIT : NK_PSP_BTN_DOWN_BIT;
-        if (ady * 0.4142f <= adx) bits |= dx < 0.0f ? NK_PSP_BTN_LEFT_BIT : NK_PSP_BTN_RIGHT_BIT;
-        return bits;
+    if (held != NK_TOUCH_ZONE_COUNT && touch_in_zone(&z[held], x, y, z[held].slack)) return held;
+    return NK_TOUCH_ZONE_COUNT;
+}
+
+/* What a finger there presses: L, R, Select, Start and the face buttons their own; the D-pad's
+ * eight sectors of 45 degrees one direction or, on a diagonal, two. */
+static uint32_t touch_zone_buttons(const NkTouchZone *q, int zone, float x, float y) {
+    if (zone != NK_TOUCH_ZONE_DPAD) return q->buttons;
+    if (touch_in_circle(x, y, q->cx, q->cy, q->dead_r)) return 0;
+    const float dx = x - q->cx;
+    const float dy = y - q->cy;
+    const float adx = dx < 0.0f ? -dx : dx;
+    const float ady = dy < 0.0f ? -dy : dy;
+    uint32_t bits = 0;
+    /* tan(22.5 degrees) is about 0.4142. */
+    if (adx * 0.4142f <= ady) bits |= dy < 0.0f ? NK_PSP_BTN_UP_BIT : NK_PSP_BTN_DOWN_BIT;
+    if (ady * 0.4142f <= adx) bits |= dx < 0.0f ? NK_PSP_BTN_LEFT_BIT : NK_PSP_BTN_RIGHT_BIT;
+    return bits;
+}
+
+/* Whether a finger that lands here takes the stick: in its zone, or near it and clear of every
+ * other zone and the room round that zone. */
+static bool touch_lands_on_stick(const NkTouchZone z[NK_TOUCH_ZONE_COUNT], float x, float y) {
+    const NkTouchZone *stick = &z[NK_TOUCH_ZONE_STICK];
+    if (touch_in_zone(stick, x, y, 0.0f)) return true;
+    if (!touch_in_zone(stick, x, y, stick->slack)) return false;
+    for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+        if (i != NK_TOUCH_ZONE_STICK && touch_in_zone(&z[i], x, y, z[i].slack)) return false;
     }
-    return 0;
+    return true;
 }
 
-/* The stick's zone: placed from the left edge, so the same in a window of any shape. */
-static NkTouchZone touch_stick_zone(void) {
-    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
-    touch_zones_for(NK_TOUCH_DEFAULT_ASPECT, z);
-    return z[NK_TOUCH_ZONE_STICK];
-}
-
-/* One stick axis: a drag of the zone's radius from its middle is full deflection, and a
- * longer one stays there. 128 is the middle, so the low side has one step more. */
-static uint8_t touch_stick_byte(float delta, float radius) {
-    float norm = delta / radius;
+/* One stick axis: a drag of the radius from the stick's centre is full deflection, and a longer
+ * one stays there. A stick centred close to the screen's edge, `room` away on that side, is
+ * fully pushed before the finger runs off the glass. Only the axis towards that edge is shortened,
+ * so a slanted drag there leans towards the edge. 128 is the middle, so the low side has one step
+ * more. */
+static uint8_t touch_stick_byte(float delta, float radius, float room) {
+    float travel = room - 0.2f * radius;
+    if (travel > radius) travel = radius;
+    if (travel < 0.35f * radius) travel = 0.35f * radius;
+    float norm = delta / travel;
     if (norm < -1.0f) norm = -1.0f;
     if (norm > 1.0f) norm = 1.0f;
     const float v = norm >= 0.0f ? 128.0f + norm * 127.0f : 128.0f + norm * 128.0f;
@@ -2881,16 +3086,31 @@ static bool touch_stick_claimed(const NkTouchControls *tc) {
     return false;
 }
 
-/* A finger's position in window heights, and the buttons it presses there (none while it is
- * the stick). */
-static void touch_place(NkTouchFinger *f, float x, float y, float aspect) {
-    f->x = x * aspect;
-    f->y = y;
-    f->buttons = f->is_stick ? 0u : touch_map_buttons(f->x, f->y, aspect);
+/* What a finger at (x, y), in window heights, holds: the stick, whose centre it draws along past
+ * the rim, or a button. The rim is where either axis is fully pushed, and the centre moves on the
+ * line to the finger, so the direction stays the finger's, but for a centre so close to the screen's
+ * edge that touch_stick_byte shortens the way there. */
+static void touch_place(NkTouchFinger *f, const NkTouchZone z[NK_TOUCH_ZONE_COUNT], float x, float y,
+                        float aspect) {
+    if (!f->is_stick) {
+        f->zone = touch_zone_at(z, x, y, f->zone);
+        f->buttons = f->zone == NK_TOUCH_ZONE_COUNT ? 0u : touch_zone_buttons(&z[f->zone], f->zone, x, y);
+        return;
+    }
+    const float r = z[NK_TOUCH_ZONE_STICK].r;
+    const float dx = x - f->cx, dy = y - f->cy;
+    const float adx = dx < 0.0f ? -dx : dx, ady = dy < 0.0f ? -dy : dy;
+    const float reach = adx > ady ? adx : ady;
+    if (reach > r) {
+        f->cx = x - dx * r / reach;
+        f->cy = y - dy * r / reach;
+    }
+    f->lx = touch_stick_byte(x - f->cx, r, x < f->cx ? f->cx : aspect - f->cx);
+    f->ly = touch_stick_byte(y - f->cy, r, y < f->cy ? f->cy : 1.0f - f->cy);
 }
 
 bool nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float x, float y,
-                                   float aspect) {
+                                   NkTouchShape shape) {
     if (!tc) return false;
     /* A finger already down lost its UP. It starts over in its own slot, which is let go
      * first so that it does not count as the stick finger it may have been. */
@@ -2904,24 +3124,33 @@ bool nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float
         if (slot < 0) return false;   /* every slot has a finger: this one is ignored */
     }
     NkTouchZone z[NK_TOUCH_ZONE_COUNT];
-    aspect = touch_aspect(aspect);
-    touch_zones_for(aspect, z);
+    shape = touch_shape(shape);
+    touch_zones_for(shape, z);
+    x *= shape.aspect;
     /* Leave the slot free so a slide from Pause cannot press a game button. */
-    if (touch_in_zone(&z[NK_TOUCH_ZONE_PAUSE], x * aspect, y)) return true;
+    if (touch_in_zone(&z[NK_TOUCH_ZONE_PAUSE], x, y, 0.0f)) return true;
     NkTouchFinger *f = &tc->fingers[slot];
     f->finger_id = finger_id;
-    f->is_stick = !touch_stick_claimed(tc) && touch_in_zone(&z[NK_TOUCH_ZONE_STICK], x * aspect, y);
-    touch_place(f, x, y, aspect);
+    f->is_stick = !touch_stick_claimed(tc) && touch_lands_on_stick(z, x, y);
+    f->zone = NK_TOUCH_ZONE_COUNT;
+    f->buttons = 0u;
+    f->cx = x;
+    f->cy = y;
+    f->lx = f->ly = 128;
+    touch_place(f, z, x, y, shape.aspect);
     f->active = true;
     return false;
 }
 
 void nk_touch_controls_finger_motion(NkTouchControls *tc, int64_t finger_id, float x, float y,
-                                     float aspect) {
+                                     NkTouchShape shape) {
     if (!tc) return;
     const int slot = touch_find_slot(tc, finger_id);
     if (slot < 0) return;
-    touch_place(&tc->fingers[slot], x, y, touch_aspect(aspect));
+    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+    shape = touch_shape(shape);
+    touch_zones_for(shape, z);
+    touch_place(&tc->fingers[slot], z, x * shape.aspect, y, shape.aspect);
 }
 
 void nk_touch_controls_finger_up(NkTouchControls *tc, int64_t finger_id) {
@@ -2941,13 +3170,319 @@ void nk_touch_controls_sample(const NkTouchControls *tc, uint32_t *out_buttons,
             if (!f->active) continue;
             buttons |= f->buttons;
             if (f->is_stick) {
-                const NkTouchZone stick = touch_stick_zone();
-                lx = touch_stick_byte(f->x - stick.cx, stick.r);
-                ly = touch_stick_byte(f->y - stick.cy, stick.r);
+                lx = f->lx;
+                ly = f->ly;
             }
         }
     }
     if (out_buttons) *out_buttons = buttons;
     if (out_lx) *out_lx = lx;
     if (out_ly) *out_ly = ly;
+}
+
+bool nk_touch_controls_stick_centre(const NkTouchControls *tc, float *cx, float *cy) {
+    for (int i = 0; tc && i < NK_TOUCH_MAX_FINGERS; i++) {
+        const NkTouchFinger *f = &tc->fingers[i];
+        if (!f->active || !f->is_stick) continue;
+        *cx = f->cx;
+        *cy = f->cy;
+        return true;
+    }
+    return false;
+}
+
+/* -----------------------------------------------------------------------------
+ * Controllers SDL has no layout for (#2576)
+ * -------------------------------------------------------------------------- */
+
+NkResult nk_pad_mappings_path(char *out_path, size_t out_path_sz) {
+    char config_dir[1024] = {0};
+    if (!out_path || out_path_sz == 0) return NK_ERROR_GENERIC;
+    out_path[0] = '\0';
+    if (!nk_platform_get_path(NK_PATH_CONFIG, config_dir, sizeof(config_dir))) return NK_ERROR_GENERIC;
+    int n = snprintf(out_path, out_path_sz, "%s%c%s", config_dir, nk_platform_path_separator(),
+                     NK_PAD_MAPPINGS_FILE);
+    if (n < 0 || (size_t)n >= out_path_sz) {
+        out_path[0] = '\0';
+        return NK_ERROR_GENERIC;
+    }
+    return NK_OK;
+}
+
+typedef struct {
+    const char *text;   /* not terminated */
+    size_t len;
+} PadSpan;
+
+/* The next line at *pos, without its line end; *pos moves past that end. */
+static PadSpan pad_next_line(const char *text, size_t len, size_t *pos) {
+    PadSpan line = {text + *pos, 0u};
+    const char *end = memchr(line.text, '\n', len - *pos);
+    line.len = end ? (size_t)(end - line.text) : len - *pos;
+    *pos += line.len + (end ? 1u : 0u);
+    if (line.len > 0u && line.text[line.len - 1u] == '\r') line.len--;
+    return line;
+}
+
+/* The comma-separated field at *pos; false past the last one. */
+static bool pad_next_field(PadSpan line, size_t *pos, PadSpan *field) {
+    if (*pos >= line.len) return false;
+    field->text = line.text + *pos;
+    const char *end = memchr(field->text, ',', line.len - *pos);
+    field->len = end ? (size_t)(end - field->text) : line.len - *pos;
+    *pos += field->len + 1u;
+    return true;
+}
+
+static bool pad_span_is(PadSpan span, const char *word) {
+    return span.len == strlen(word) && memcmp(span.text, word, span.len) == 0;
+}
+
+/* A mapping's parts: its GUID, its name, and the platform it is for, empty for any. False for a
+ * blank line, a comment and a line with no GUID or name. */
+static bool pad_line_parts(PadSpan line, PadSpan *guid, PadSpan *platform) {
+    size_t pos = 0u;
+    PadSpan name, field;
+    platform->text = line.text;
+    platform->len = 0u;
+    if (line.len == 0u || line.text[0] == '#') return false;
+    if (!pad_next_field(line, &pos, guid) || guid->len == 0u) return false;
+    if (!pad_next_field(line, &pos, &name)) return false;
+    while (pad_next_field(line, &pos, &field)) {
+        static const char kPlatform[] = "platform:";
+        const size_t key = sizeof(kPlatform) - 1u;
+        if (field.len > key && memcmp(field.text, kPlatform, key) == 0) {
+            platform->text = field.text + key;
+            platform->len = field.len - key;
+        }
+    }
+    return true;
+}
+
+/* SDL calls the Mac "macOS"; mapping files write its older name, "Mac OS X". */
+static bool pad_platform_matches(PadSpan platform, const char *wanted) {
+    return platform.len == 0u || !wanted || pad_span_is(platform, wanted) ||
+           (strcmp(wanted, "macOS") == 0 && pad_span_is(platform, "Mac OS X"));
+}
+
+static bool pad_guid_equal(PadSpan a, PadSpan b) {
+    if (a.len != b.len) return false;
+    for (size_t i = 0; i < a.len; i++) {
+        if (tolower((unsigned char)a.text[i]) != tolower((unsigned char)b.text[i])) return false;
+    }
+    return true;
+}
+
+/* The whole file, which the caller frees. NK_ERROR_FILE_NOT_FOUND when there is none. */
+static NkResult pad_mappings_read(const char *path, char **out, size_t *out_len, const char **why) {
+    *out = NULL;
+    *out_len = 0u;
+    *why = "it could not be read";
+    if (!path || !path[0]) return NK_ERROR_GENERIC;
+    FILE *f = nk_platform_open_regular_file(path);
+    if (!f) {
+        if (!nk_platform_file_exists(path) && !nk_platform_dir_exists(path)) {
+            return NK_ERROR_FILE_NOT_FOUND;
+        }
+        *why = "it is no ordinary file, or could not be opened";
+        return NK_ERROR_IO;
+    }
+    size_t cap = 4096u;
+    size_t len = 0u;
+    char *text = malloc(cap);
+    NkResult result = text ? NK_OK : NK_ERROR_OUT_OF_MEMORY;
+    while (result == NK_OK) {
+        len += fread(text + len, 1u, cap - len, f);
+        if (len > (size_t)NK_PAD_MAPPINGS_MAX_BYTES) {
+            *why = "it is larger than 4 MB";
+            result = NK_ERROR_IO;
+            break;
+        }
+        if (len < cap) break;
+        const size_t more_cap = cap * 2u;
+        char *more = realloc(text, more_cap);
+        if (!more) {
+            *why = "there is not enough memory";
+            result = NK_ERROR_OUT_OF_MEMORY;
+            break;
+        }
+        text = more;
+        cap = more_cap;
+    }
+    if (result == NK_OK && ferror(f)) result = NK_ERROR_IO;
+    fclose(f);
+    if (result != NK_OK) {
+        free(text);
+        return result;
+    }
+    *out = text;
+    *out_len = len;
+    return NK_OK;
+}
+
+int nk_pad_mappings_load(const char *path, const char *platform, NkPadMappingAdd add, void *user,
+                         FILE *log, const char *log_prefix) {
+    char *text;
+    size_t len;
+    const char *why;
+    int taken = 0;
+    int refused = 0;
+    if (!add) return -1;
+    if (!log_prefix) log_prefix = "";
+    const NkResult read = pad_mappings_read(path, &text, &len, &why);
+    if (read == NK_ERROR_FILE_NOT_FOUND) return 0;
+    if (read != NK_OK) {
+        if (log) fprintf(log, "%s" NK_PAD_MAPPINGS_FILE " is not used: %s\n", log_prefix, why);
+        return -1;
+    }
+    size_t pos = len >= 3u && memcmp(text, "\xEF\xBB\xBF", 3u) == 0 ? 3u : 0u;
+    for (int number = 1; pos < len; number++) {
+        PadSpan line = pad_next_line(text, len, &pos);
+        PadSpan guid, line_platform;
+        const char *error = NULL;
+        if (line.len == 0u || line.text[0] == '#') continue;
+        if (!pad_line_parts(line, &guid, &line_platform)) {
+            error = "no GUID and name";
+        } else if (!pad_platform_matches(line_platform, platform)) {
+            continue;
+        } else if (line.len >= NK_PAD_MAPPING_LINE_MAX) {
+            error = "too long";
+        } else if (memchr(line.text, '\0', line.len)) {
+            error = "not text";
+        } else {
+            char copy[NK_PAD_MAPPING_LINE_MAX];
+            memcpy(copy, line.text, line.len);
+            copy[line.len] = '\0';
+            error = add(user, copy);
+            if (!error) taken++;
+        }
+        if (error && refused++ < NK_PAD_MAPPINGS_REFUSALS_NAMED && log) {
+            /* SDL's reason can quote the line, which may hold anything. */
+            char reason[161];
+            size_t n = 0u;
+            for (; error[n] && n + 1u < sizeof(reason); n++) {
+                const unsigned char c = (unsigned char)error[n];
+                reason[n] = c < 0x20u || c > 0x7Eu ? '?' : (char)c;
+            }
+            reason[n] = '\0';
+            fprintf(log, "%s" NK_PAD_MAPPINGS_FILE " line %d is not used: %s\n", log_prefix,
+                    number, reason);
+        }
+    }
+    if (refused > NK_PAD_MAPPINGS_REFUSALS_NAMED && log) {
+        fprintf(log, "%s" NK_PAD_MAPPINGS_FILE ": %d more lines are not used\n", log_prefix,
+                refused - NK_PAD_MAPPINGS_REFUSALS_NAMED);
+    }
+    free(text);
+    return taken;
+}
+
+static bool pad_same_mapping(PadSpan line, PadSpan guid, PadSpan platform) {
+    PadSpan line_guid, line_platform;
+    return pad_line_parts(line, &line_guid, &line_platform) && pad_guid_equal(line_guid, guid) &&
+           (line_platform.len == 0u || platform.len == 0u ||
+            (line_platform.len == platform.len &&
+             memcmp(line_platform.text, platform.text, platform.len) == 0));
+}
+
+char *nk_pad_mappings_replace(const char *text, size_t text_len, const char *line, size_t *out_len) {
+    PadSpan added = {line, line ? strlen(line) : 0u};
+    PadSpan guid, platform;
+    if ((!text && text_len > 0u) || !out_len || !line || strpbrk(line, "\r\n") ||
+        !pad_line_parts(added, &guid, &platform)) {
+        return NULL;
+    }
+    /* The added line, the end of an unfinished last line, and its own: "\r\n" twice at most. */
+    char *out = malloc(text_len + added.len + 5u);
+    size_t used = 0u;
+    bool placed = false;
+    const char *end = text_len > 0u && memchr(text, '\r', text_len) ? "\r\n" : "\n";
+    if (!out) return NULL;
+    size_t pos = text_len >= 3u && memcmp(text, "\xEF\xBB\xBF", 3u) == 0 ? 3u : 0u;
+    if (pos > 0u) memcpy(out, text, pos);
+    used = pos;
+    while (pos < text_len) {
+        const size_t start = pos;
+        const PadSpan old = pad_next_line(text, text_len, &pos);
+        if (pad_same_mapping(old, guid, platform)) {
+            if (placed) continue;   /* a second line of the same controller goes */
+            memcpy(out + used, added.text, added.len);
+            used += added.len;
+            memcpy(out + used, old.text + old.len, pos - start - old.len);   /* its line end */
+            used += pos - start - old.len;
+            placed = true;
+        } else {
+            memcpy(out + used, text + start, pos - start);
+            used += pos - start;
+        }
+    }
+    if (!placed) {
+        if (used > 0u && text[text_len - 1u] != '\n' && !(text_len == 3u && used == 3u)) {
+            memcpy(out + used, end, strlen(end));
+            used += strlen(end);
+        }
+        memcpy(out + used, added.text, added.len);
+        used += added.len;
+        memcpy(out + used, end, strlen(end));
+        used += strlen(end);
+    }
+    *out_len = used;
+    return out;
+}
+
+NkResult nk_pad_mappings_save(const char *path, const char *line, char *diag_buf,
+                              size_t diag_buf_sz) {
+    char *text;
+    size_t len;
+    const char *why;
+    char tmp_path[NK_MAX_PATH + 8];
+    if (diag_buf && diag_buf_sz > 0) diag_buf[0] = '\0';
+    NkResult result = pad_mappings_read(path, &text, &len, &why);
+    if (result != NK_OK && result != NK_ERROR_FILE_NOT_FOUND) {
+        diag_set(diag_buf, diag_buf_sz, "%s", why);
+        return result;
+    }
+    size_t out_len = 0u;
+    char *out = nk_pad_mappings_replace(text, len, line, &out_len);
+    free(text);
+    if (!out || out_len > (size_t)NK_PAD_MAPPINGS_MAX_BYTES) {
+        diag_set(diag_buf, diag_buf_sz, "%s", out ? "it would be larger than 4 MB"
+                                                  : "the layout could not be written down");
+        free(out);
+        return NK_ERROR_GENERIC;
+    }
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    FILE *f = n > 0 && (size_t)n < sizeof(tmp_path) ? nk_fopen_utf8(tmp_path, "wb") : NULL;
+    if (!f) {
+        free(out);
+        diag_set(diag_buf, diag_buf_sz, "the folder cannot be written to");
+        return NK_ERROR_IO;
+    }
+    bool whole = fwrite(out, 1u, out_len, f) == out_len && nk_platform_sync_file(f);
+    if (fclose(f) != 0) whole = false;
+    free(out);
+    if (!whole || nk_rename_utf8(tmp_path, path) != 0) {
+        nk_remove_utf8(tmp_path);
+        diag_set(diag_buf, diag_buf_sz, "it could not be written");
+        return NK_ERROR_IO;
+    }
+    return NK_OK;
+}
+
+bool nk_pad_mappings_has(const char *path, const char *guid, const char *platform) {
+    char *text;
+    size_t len;
+    const char *why;
+    bool found = false;
+    if (!guid || !guid[0] || pad_mappings_read(path, &text, &len, &why) != NK_OK) return false;
+    const PadSpan wanted = {guid, strlen(guid)};
+    size_t pos = len >= 3u && memcmp(text, "\xEF\xBB\xBF", 3u) == 0 ? 3u : 0u;
+    while (pos < len && !found) {
+        PadSpan line_guid, line_platform;
+        const PadSpan line = pad_next_line(text, len, &pos);
+        found = pad_line_parts(line, &line_guid, &line_platform) &&
+                pad_guid_equal(line_guid, wanted) && pad_platform_matches(line_platform, platform);
+    }
+    free(text);
+    return found;
 }

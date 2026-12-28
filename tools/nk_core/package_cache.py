@@ -113,6 +113,7 @@ def sha256_file(path: Path) -> str:
 
 # Project files the translator imports or reads (#5696). Codegen and the planner have their
 # own digests. test_package_cache walks the imports and records reads during translation.
+# The test lists imports left out on purpose and explains why.
 # Keep PACKAGE_ANALYZER_SOURCES in src/core/nk_title_manifest.c in the same order.
 ANALYZER_SOURCES = (
     "tools/analyze.py", "tools/analyze_cfg.py", "tools/build_profile.py", "tools/code_capture.py",
@@ -1684,6 +1685,21 @@ def ambient_enhancement_package(environment: Mapping[str, str] | None = None) ->
         location = _locate_make_codegen_input(env, variable, option)
         if location is not None:
             return location[0]
+    return None
+
+
+def ambient_port_sources(environment: Mapping[str, str] | None = None) -> str | None:
+    """Where an environment names a port's own C files (NK_PORT_SOURCES, NK_PORT_API), or None.
+
+    The Makefile links them into every title it builds (#3400). A package's identity doesn't know
+    them, so the package route refuses them: a build with a port's code would else be kept, and
+    started, as the plain one. A value that only Make can work out counts as named.
+    """
+    env = os.environ if environment is None else environment
+    for variable in ("NK_PORT_SOURCES", "NK_PORT_API"):
+        setting = _make_setting(env, variable)
+        if setting.computed or setting.value.strip():
+            return variable
     return None
 
 

@@ -130,6 +130,13 @@ typedef struct SrPerfMetrics {
     uint64_t vblank_owed_waits;     /* ... whose own service point first delivered an owed VBLANK */
     uint64_t vblank_owed_episodes;  /* VBLANKs delivered by those service points */
     uint64_t vblank_owed_multi;     /* ... owed waits that delivered two or more */
+    /* 60 FPS logic updates by the first VBLANK wait that blocked in each (perf_emit_update_waits) */
+    uint64_t updates_on_time;       /* no VBLANK came between the update's boundary and that wait */
+    uint64_t updates_overrun;       /* only VBLANKs already delivered to the guest */
+    uint64_t updates_owed;          /* only VBLANKs that wait's own service point delivered */
+    uint64_t updates_both;          /* some of each */
+    uint64_t updates_no_wait;       /* the next boundary came first: no wait blocked */
+    uint64_t updates_owed_multi;    /* of owed and both: that service point delivered two or more */
     uint64_t vblanks;
     uint64_t presents;
     uint64_t new_frames;            /* presents of a buffer other than the previous present's, or of one rendered to since */
@@ -249,6 +256,9 @@ typedef struct SrPerfState {
     FILE *csv;
     FILE *frames;                   /* SR_PERF_FRAMES: one row per new frame */
     SrPerfMetrics frame_base;       /* the totals at the previous new frame */
+    int update_open;                /* a logic update has begun and no wait has blocked in it yet */
+    uint32_t update_uid;            /* its thread */
+    uint64_t update_delivered;      /* s_delivered_total when it began */
     char csv_path[SR_PERF_PATH_MAX];
     char json_path[SR_PERF_PATH_MAX];
     int aot_depth;
@@ -341,6 +351,7 @@ static struct {
     int ab, active, ended, invalid;
     uint64_t started_ns, umd_us, eligible;
     unsigned long cache_hits;
+    SrPerfMetrics begin;            /* the totals at the window's first edge */
 } s_windows;
 int sr_perf_windows_enabled;
 
@@ -1189,6 +1200,30 @@ void sr_perf_window_route_loaded(const uint8_t digest[32], uint32_t observable_s
                      s_windows.runtime_sha256, s_windows.runtime_pid, s_windows.route_sha256);
 }
 
+/* PERF_UPDATE_WAITS (#4656): the 60 FPS logic updates that ended in `m` since `base` (NULL: since
+ * zero), by the first VBLANK wait that blocked in each. on_time waited for the VBLANK after its
+ * boundary. overrun, owed and both waited for another although one had come since the boundary, and
+ * the guest had been handed that one (overrun: the update's own work crossed it), had not (owed: it was
+ * due, and the wait's own service point delivered it), or some of each. owed_multi of the last two
+ * delivered two or more there. no_wait updates reached the next boundary with no wait that blocked
+ * (a skipped or refused one, or none). A run with no update boundary writes no such line. */
+static void perf_emit_update_waits(const char *scope, const SrPerfMetrics *m, const SrPerfMetrics *base) {
+    static const SrPerfMetrics zero;
+    if (!base) base = &zero;
+    const uint64_t on_time = m->updates_on_time - base->updates_on_time;
+    const uint64_t overrun = m->updates_overrun - base->updates_overrun;
+    const uint64_t owed = m->updates_owed - base->updates_owed;
+    const uint64_t both = m->updates_both - base->updates_both;
+    const uint64_t no_wait = m->updates_no_wait - base->updates_no_wait;
+    const uint64_t updates = on_time + overrun + owed + both + no_wait;
+    if (!updates) return;
+    perf_emit_format("PERF_UPDATE_WAITS scope=%s updates=%" PRIu64 " on_time=%" PRIu64
+                     " overrun=%" PRIu64 " owed=%" PRIu64 " both=%" PRIu64 " no_wait=%" PRIu64
+                     " owed_multi=%" PRIu64 "\n",
+                     scope, updates, on_time, overrun, owed, both, no_wait,
+                     m->updates_owed_multi - base->updates_owed_multi);
+}
+
 static void perf_window_emit(const char *edge, uint32_t step, uint32_t vblank,
                              uint64_t wall_ns, uint64_t guest_us, int paced, uint32_t clock_epoch) {
     const SrPerfMetrics *m = &s_perf.total;
@@ -1229,10 +1264,14 @@ void sr_perf_window_step(uint32_t step, uint32_t vblank, uint64_t guest_us,
         s_windows.eligible = 0u;
         s_windows.cache_hits = cache_hits;
         s_windows.active = 1;
+        s_windows.begin = s_perf.total;
         perf_window_emit("begin", step, vblank, now - s_perf.run_start_ns, guest_us, paced, clock_epoch);
         return;
     }
     perf_window_emit("end", step, vblank, now - s_perf.run_start_ns, guest_us, paced, clock_epoch);
+    char scope[24];
+    snprintf(scope, sizeof scope, "window-%u", s_windows.next + 1u);
+    perf_emit_update_waits(scope, &s_perf.total, &s_windows.begin);
     if (s_windows.ab) {
         if (cache_hits < s_windows.cache_hits) {
             perf_windows_refuse("cache_counter_wrapped");
@@ -1473,6 +1512,7 @@ static void report_if_due(uint64_t now) {
     perf_emit_audio_queue(&m);
     perf_emit_pacing(&m);
     perf_emit_content(&m);
+    perf_emit_update_waits("second", &m, NULL);
     }
     if (s_perf.csv) {
         csv_row(s_perf.csv, &m, s_perf.total_vblanks, wall_ns);
@@ -1506,6 +1546,7 @@ void sr_perf_test_force_report(void) {
 
 int sr_exec_tier;
 uint64_t sr_exec_interp_instructions;
+uint64_t sr_exec_aot_instructions;
 
 static struct {
     uint64_t tier_start_ns;
@@ -1574,6 +1615,10 @@ void sr_exec_idle(uint64_t started_ns) {
         if (s_exec.tier_start_ns < started_ns) exec_accrue(started_ns);
         s_exec.tier_start_ns = now;
     }
+}
+
+const char *sr_exec_entry_reason(void) {
+    return s_exec.pending_reason == SR_PERF_INTERP_STALE_BLOCK ? "stale_block" : "dispatch_miss";
 }
 
 unsigned sr_exec_interp_entry(uint32_t entry_pc) {
@@ -1718,7 +1763,7 @@ void sr_exec_share_report(void) {
             "interp_entries=%llu entries_dispatch_miss=%llu "
             "entries_stale_block=%llu exits_aot_handoff=%llu exits_call_return=%llu "
             "exits_other=%llu interp_instructions=%llu interp_entry_points=%u "
-            "miss_targets=%u entry_points_overflow=%llu\n",
+            "miss_targets=%u entry_points_overflow=%llu",
             share, ms(aot_ns), ms(interp_ns), ms(s_exec.idle_ns),
             (unsigned long long)entries,
             (unsigned long long)s_exec.entries[SR_PERF_INTERP_DISPATCH_MISS],
@@ -1728,6 +1773,16 @@ void sr_exec_share_report(void) {
             (unsigned long long)s_exec.exits_other,
             (unsigned long long)sr_exec_interp_instructions, s_exec.points,
             s_exec.miss_points, (unsigned long long)s_exec.points_overflow);
+#if PERF_AOT_INSTRUCTIONS
+    const uint64_t instructions = sr_exec_aot_instructions + sr_exec_interp_instructions;
+    char instruction_share[32] = "none";
+    if (instructions)
+        snprintf(instruction_share, sizeof instruction_share, "%.6f",
+                 (double)sr_exec_interp_instructions / (double)instructions);
+    fprintf(stderr, " aot_instructions=%llu interp_instruction_share=%s",
+            (unsigned long long)sr_exec_aot_instructions, instruction_share);
+#endif
+    fputc('\n', stderr);
     fflush(stderr);
     const char *seeds_path = getenv("SR_MISS_SEEDS");
     if (seeds_path && seeds_path[0]) exec_write_miss_seeds(seeds_path);
@@ -1756,6 +1811,10 @@ void sr_exec_share_report(void) {
             (unsigned long long)s_exec.exits_other,
             (unsigned long long)sr_exec_interp_instructions, s_exec.points,
             s_exec.miss_points, (unsigned long long)s_exec.points_overflow);
+#if PERF_AOT_INSTRUCTIONS
+    fprintf(out, "  \"aot_instructions\": %llu,\n  \"interp_instruction_share\": %s,\n",
+            (unsigned long long)sr_exec_aot_instructions, instructions ? instruction_share : "null");
+#endif
     exec_write_ranked_entries(out);
     fclose(out);
 }
@@ -1790,6 +1849,7 @@ void sr_perf_shutdown(void) {
     if (!s_perf.enabled || !s_perf.initialized || s_perf.shutdown) return;
     /* The final attribution totals go first: the report writes nothing once shut down. */
     sr_perf_phase_report(1);
+    if (!s_perf_files_only) perf_emit_update_waits("run", &s_perf.total, NULL);
     s_perf.shutdown = 1;
     sr_perf_enabled = 0;
     uint64_t now = raw_now_ns();
@@ -2228,8 +2288,30 @@ void sr_perf_present_queue(uint64_t started_ns) {
     KEEP_MAX(present_queue_max_ns, e);
 }
 
-void sr_perf_vblank_wait(uint32_t owed_episodes) {
+void sr_perf_update_begin(uint32_t uid) {
     if (!s_perf.enabled || s_perf.shutdown) return;
+    if (s_perf.update_open) ADD(updates_no_wait, 1);
+    s_perf.update_open = 1;
+    s_perf.update_uid = uid;
+    s_perf.update_delivered = s_delivered_total;
+}
+
+/* The first wait that blocks in the open update of its thread closes it. sched_vblank_block has run
+ * its service point by now, so s_delivered_total already holds the owed_episodes. */
+static void perf_update_wait(uint32_t uid, uint32_t owed_episodes) {
+    if (!s_perf.update_open || uid != s_perf.update_uid) return;
+    s_perf.update_open = 0;
+    const int crossed = s_delivered_total - s_perf.update_delivered > owed_episodes;
+    if (crossed && owed_episodes) ADD(updates_both, 1);
+    else if (crossed) ADD(updates_overrun, 1);
+    else if (owed_episodes) ADD(updates_owed, 1);
+    else ADD(updates_on_time, 1);
+    if (owed_episodes > 1u) ADD(updates_owed_multi, 1);
+}
+
+void sr_perf_vblank_wait(uint32_t uid, uint32_t owed_episodes) {
+    if (!s_perf.enabled || s_perf.shutdown) return;
+    perf_update_wait(uid, owed_episodes);
     ADD(vblank_waits, 1);
     if (!owed_episodes) return;
     ADD(vblank_owed_waits, 1);

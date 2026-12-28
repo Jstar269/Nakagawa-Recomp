@@ -548,7 +548,7 @@ package since v0.0.1 records it, and the native validator already requires it:
 | Value | Where the package records it | What it covers |
 | --- | --- | --- |
 | `runtime_source_digest` | `cache.key.native.components` | `src/rt`, `src/core`, `src/ui` and the third-party headers they include (`third_party/clay`, `stb`, `portable-snippets`), the `Makefile` and `mk/*.mk`, `assets/vfpu` (`package_cache.source_tree_digest`) |
-| `analyzer_sha256` | `cache.key.aot.components` | `tools/analyze.py`, the project modules the analyzer, code generator and planner use for translation, `src/rt/hle_evidence.h` and `tools/nid_corpus.json` (`package_cache.ANALYZER_SOURCES`, `analyzer_sources_sha256`) |
+| `analyzer_sha256` | `cache.key.aot.components` | `tools/analyze.py` and every other `tools/` file that decides the generated code: the ones it, `tools/codegen.py` and `tools/title_codegen_plan.py` import, directly or through another file, plus `src/rt/hle_evidence.h` and `tools/nid_corpus.json` (`package_cache.ANALYZER_SOURCES`, `analyzer_sources_sha256`) |
 | `codegen_sha256` | `cache.key.aot.components` | `tools/codegen.py` |
 | `planner_sha256` | `cache.codegen_options` | `tools/title_codegen_plan.py` |
 
@@ -572,6 +572,21 @@ package, so "outdated" means "a rebuild would change it".
 An outdated package is not incompatible. Nothing in the format changed, the
 validator accepts it, and it launches. A package that records no identity
 (no planner digest, as hand-made fixtures have) is not judged at all.
+
+**A package built before the output relay plays without the log's size limit
+([#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)).** The
+launcher reads a running game's output through a pipe and writes the run file
+itself, within a fixed bound ([A game's output and its bound](#a-games-output-and-its-bound)).
+A game program (the runtime in a package) built before that appends its boot
+events to the run file on its own, so only the launcher's own copy in `logs/`
+is bounded, not the run file while the game runs. Such a package starts and
+plays as it always did. The player shows nothing about it, and one line of the
+developer log says that the log has no size limit. The package gets the limit
+the next time it is built, for whatever reason. The launcher asks the
+executable whether it relays its output: the text `nakagawa-output-relay-1`
+(`NK_OUTPUT_RELAY_VERSION` in `src/core/nk_shared_helpers.h`) is in every game
+program that does, found in its bytes as the cheats markers are, so the check
+needs no package format change.
 
 **How a future release bumps it: it does not have to.** Any change to those
 files moves the identity, so every release that changes the runtime or the
@@ -678,6 +693,54 @@ Saves live outside the package and are not touched, and the cache keeps its
 reuse: when only the runtime changed, the generated C is kept and only the
 native objects are rebuilt.
 
+### A game's output and its bound
+
+While a game runs, the launcher reads its stdout and stderr through a pipe on a
+thread of its own (`src/core/nk_launch.c`) and writes them to the run file,
+`player-boot-<pid>-<n>.events` in the cache folder, which becomes
+`logs/game-<DISC_ID>-last.txt` when the game ends. This needs a game program that
+hands its output over; one built before the relay writes the run file itself,
+with no limit. A relayed run's file never passes
+16 MiB (`NK_LAUNCH_RUN_LOG_MAX_BYTES`), however long the game runs, and the
+launcher holds a fixed amount of memory for it:
+
+* Output up to 16 MiB is the file, byte for byte.
+* Past that, the file keeps the run's first MiB (startup, versions, the first
+  failure), then one line that says what was left out, then the latest output:
+  of the last 8 MiB the run had written when the file was cut, everything from
+  the first line start in their first 64 KiB (so at least 8 MiB less 64 KiB),
+  then all the run wrote after the cut, up to the bound. The line reads
+  `[nakagawa] OUTPUT_CUT: <N> bytes of this run's output were left out here to
+  keep this file within 16 MiB: ...`, with how much the run had written by then.
+* The `BOOT_EVENT` lines of the part left out follow that line (the latest 64 of
+  them; the line counts any others), so a stop or a stall the run reported
+  stays in its log.
+* Every line that holds `BOOT_EVENT`, or that names a stop with
+  `SEMANTIC_BOUNDARY`, reaches the player as it is read, before
+  the file is written, wherever the bound later cuts: a named stop in the part
+  left out still names the card. Once the player reads them, a game that writes
+  more than 256 KiB of such lines faster than the player takes them waits for
+  it; none is dropped.
+* A write the file refuses is reported, as before: the developer log and the
+  launcher's stderr name the OS error, and the run's output is not hidden.
+* When the game ends, the player reads what is left of its output for up to 3
+  seconds, on its UI thread, so its window does not respond while it waits. A
+  process the game started that still holds the output does not keep it
+  waiting longer: the developer log says the output was still open, and the
+  file keeps what arrived. On Windows the game's job then ends such a process.
+* On Linux and macOS a game outlives its launcher, as before the relay (#2744):
+  relayed, the game program ignores `SIGPIPE` for its whole run, so once the
+  launcher has ended or stopped reading, a write of its output fails with
+  `EPIPE` and is lost, and the game goes on. A program the game starts inherits
+  that. On Windows the game's job ends the game with its launcher.
+
+The game program writes its events to stderr only when the launcher relays its
+output (`SR_OUTPUT_RELAY`), so they are in the stream, in order. A launcher that
+was ended without a stop (a crash, a killed process) leaves its run file behind;
+the next start removes such files from the cache folder, never one a launcher
+that still runs holds open, and never through a link. Android has no relay yet:
+its game writes the run log itself (#3750 tracks it).
+
 ### Generated-code stage reuse (bring-up)
 
 `nk_cli.py bringup` generates each title's code once. Its codegen stage runs
@@ -746,13 +809,14 @@ it:
   file is left as it is. The Controls page's first save is the exception
   described below: it moves an unreadable primary to `.unreadable.bak` and then
   writes a replacement.
-* A shared-writer file over the size bound the reader holds it to is first
-  copied, byte for byte, to `<file>.unreadable.bak` (a later player may allow a larger file), and
-  the save does not write when that copy fails.
+* A file over the reader's size limit stays at its original path. The writer
+  returns `NK_ERROR_IO` even if the player loaded defaults or a backup. This also
+  protects `library.json.bak` during rotation. The settings and library writers
+  check the size of the new file before replacing the old one.
 * A shared-writer file with no readable version (empty, damaged, not JSON) is
   reported, and the reader falls back as before (`library.json` to its `.bak`, the others to defaults).
   A controls file that does not load for this or any other reason except a newer
-  version is moved to `input_profile.json.unreadable.bak` by the first save, which
+  version or an oversized file is moved to `input_profile.json.unreadable.bak` by the first save, which
   does not write when that move fails, and the Controls page names the copy.
 
 The direct writer's probe reads `schema_version` only when it is an integer
@@ -772,7 +836,8 @@ The folders are the per-user ones of [`SETUP.md`](SETUP.md) (on Windows
 | --- | --- | --- | --- |
 | `<data>/library.json` (`src/core/nk_library.c`; read too by `tools/nk_core/library.py` and `nk_cli`) | `schema_version` 1, the only version so far (v0.0.1 and later). `source_image_path`, added after v0.0.1, is an optional member v0.0.1 skips | (none exist) | Refused by the reader for any readable newer version, including above 1,000,000; the Library screen names it. The normal player commit (`library_commit`) rereads the library and refuses any readable newer primary, including above 1,000,000, before writing. The older `.bak` beside it is not loaded in its place. A direct `nk_library_save` is limited by the 1,000,000 writer probe, so it can replace a primary above that unless the `.bak` has a readable version above 1 and at or below 1,000,000; it makes no versioned backup |
 | `<config>/settings.json` (`src/player/player_state.c`) | `schema_version` 1 (before v0.0.1), 2 (v0.0.1 and later) | 1 to 2: an `fps_cap` of 30 or 60 becomes PSP timing; `settings.json.v1.bak` on the first save. `online_news` loads as false unless `news_area_version` is a positive unsigned 32-bit integer. Saves write the marker as 1 | Refused by the reader for a readable version at or below 1,000,000; defaults, and every Settings page says changes are not saved. Above 1,000,000 the reader still sets the newer-format notice, but the writer's probe does not see that version, so the shared guard does not refuse a save |
-| `<config>/input_profile.json` (`src/core/nk_input_profile.c`) | `schema_version` 1, 2 (per-title map, #520), 3 (keyboard keys, #1299; v0.0.1 and later), 4 (analog stick keys), 5 (mouse aiming, #1791), 6 (mouse buttons as keys, #1791), 7 (the Android touch pad, #4239) | 1 to 2: no per-title map; 2 to 3: default keys; 3 to 4: default stick keys (I, K, J, L), with a direction left unbound when its default key is already a button's key; 4 to 5: aiming off; 5 to 6 and 6 to 7: nothing changes (7: the touch pad stays on). A save writes 6, which v0.0.3 and v0.0.4 games read, or 7 when a mapping turns the touch pad off (#5727). `.v1.bak` to `.v5.bak` on the first save, `.v6.bak` when a save moves 6 to 7 | Refused by the reader for a readable version at or below 1,000,000; the Controls page names it and its changes do not replace it in that case. Above 1,000,000 the reader still calls it newer, but the writer's probe does not, so the save path can replace it |
+| `<config>/input_profile.json` (`src/core/nk_input_profile.c`) | `schema_version` 1, 2 (per-title map, #520), 3 (keyboard keys, #1299; v0.0.1 and later), 4 (analog stick keys), 5 (mouse aiming, #1791), 6 (mouse buttons as keys, #1791), 7 (the Android touch pad, #4239), 8 (the second stick's buttons, #1791) | 1 to 2: no per-title map; 2 to 3: default keys; 3 to 4: default stick keys (I, K, J, L), with a direction left unbound when its default key is already a button's key; 4 to 5: aiming off; 5 to 6, 6 to 7 and 7 to 8: nothing changes (7: the touch pad stays on; 8: the second stick presses nothing). A save writes 6, which v0.0.3 and v0.0.4 games read, 7 when a mapping turns the touch pad off (#5727), or 8 when one uses the second stick; a game built before 8 is started with its mapping without the second stick, a mouse that presses its buttons off, and the log says so. `.v1.bak` to `.v5.bak` on the first save, `.v6.bak` or `.v7.bak` when a save moves up from it | Refused by the reader for a readable version at or below 1,000,000; the Controls page names it and its changes do not replace it in that case. Above 1,000,000 the reader still calls it newer, but the writer's probe does not, so the save path can replace it |
+| `<config>/gamecontrollerdb.txt` (`src/core/nk_input_profile.c`), only once a controller was set up or a person made it (#2576) | None: SDL's own mapping text, one controller a line | (none exist) | Lines SDL refuses and lines for other platforms are passed over; the refused ones are named in the log by number. A file over 4 MB, a link or a folder is not read and never replaced. Setting up a controller replaces that controller's line and keeps every other byte |
 | `<saves>/<DISC_ID>/` and `<saves>/Memory Stick/`, with the layout record `<saves>/nakagawa-saves.json` (#2744) | The stick contents are the PSP's own Memory Stick layout (`PSP/SAVEDATA/...`), defined by the PSP rather than by Nakagawa. The per-game folders are the package launch root of v0.0.1 to v0.0.4; a package launch now uses the shared `Memory Stick`, and the layout record says what state it is in: `schema_version` 1, the only version so far (`src/core/nk_memstick_layout.h`) | No record: the first package launch copies the per-game folders to the shared stick and leaves them as they were, so an older player still reads them | The record is refused by name, `SAVES_LAYOUT_NEWER`: no game starts and nothing in `<saves>` changes |
 | `<data>/discs/homebrew-folders/<hash>` (`src/core/nk_pbp_homebrew.c`): one for each `PSP/GAME` folder a homebrew program was put in, with where the program was picked from and the digest of each file Nakagawa put there. **Remove from library** keeps it, so a later version still finds it | First line `nakagawa-homebrew-folder 1`, the only version so far | No record: the records up to v0.0.4 kept beside each image (`<data>/discs/<key>/<key>.seeded/`) are read, and the next start writes this one | Cannot be read: the program is not started (`HOMEBREW_FOLDER_TAKEN` on the shared Memory Stick) and nothing in its folder changes |
 | `<data>/packages/<DISC_ID>/package.json`, `build-report.json`, `completion-manifest.json` | `nakagawa-aot-package` schema 3 (the player still reads v2), cache key and completion schema 2, and the ABI epochs of section 6 (the cache and completion schemas are unchanged since v0.0.1) | Built output, not user data: a package from another epoch is INCOMPATIBLE and its card offers REBUILD GAME | INCOMPATIBLE with the card line "built by a newer Nakagawa (package format N; this player reads 3)". The player never changes it; only a rebuild the user asks for replaces it |
@@ -805,8 +870,8 @@ makes no versioned backup.
 | File and source | Version | An older file | A newer file | A missing file | An invalid file |
 | --- | --- | --- | --- | --- | --- |
 | `library.json` (`nk_library_load`, `library_load` and `nk_library_save` in `src/core/nk_library.c`; `NK_LIBRARY_SCHEMA_VERSION` in `src/core/nk_library.h`) | 1, the first and only version (v0.0.1 and later). `source_image_path`, `content_sha1`, `content_crc32` and `disc_verification` are optional members an older reader skips | No older version exists and there is no migration table. A version below 1 is not carried forward: it fails as invalid, so the `.bak` recovery in the last column applies | `NK_ERROR_NEWER_SCHEMA`, an empty library, and `newer_schema_version` set for any readable newer primary, including above 1,000,000. The normal player commit (`library_commit`) rereads the library and refuses it before writing. The `.bak` is not read in its place. A direct `nk_library_save` writes nothing while the primary or `.bak` has a readable version above 1 and at or below 1,000,000; above 1,000,000 its probe treats the primary as unreadable, so that direct save is not refused unless the `.bak` is itself a readable version above 1 and at or below 1,000,000, and no versioned backup is made | `NK_OK` with an empty library. When the primary is missing, a `.bak` beside it is read as the library | A parse failure, a missing `games` array, or a version below 1: the `.bak` is read; if that fails too, an error and an empty library. A file that is there but cannot be opened or read is not damaged: the `.bak` is not used instead, and nothing is written over it |
-| `settings.json` (`player_app_load_settings` and `player_app_save_settings` in `src/player/player_state.c`; `NK_PLAYER_SETTINGS_SCHEMA_VERSION` in `src/player/player_state.h`) | 2 (v0.0.1 and later); 1 is the format before v0.0.1 | 1 to 2 in memory: an `fps_cap` of 30 or 60 becomes PSP timing (`-1`), and an explicit 0 stays uncapped. The file is not rewritten on load; the first save keeps it as `settings.json.v1.bak`. `online_news` loads as false unless the file has a positive unsigned 32-bit integer `news_area_version`. Saves write `news_area_version` as 1 | Defaults in memory, `settings_newer_schema` set, and a notice naming the format. The shared writer refuses the save with `NK_ERROR_NEWER_SCHEMA` when the version is readable at or below 1,000,000; above that it treats the version as unreadable and does not refuse the save | Defaults, no notice, `NK_OK` | A missing, non-integer or below-1 `schema_version`: defaults and "Unsupported settings schema version; defaults restored." A corrupt or non-object file: defaults and "Settings file is corrupt; defaults restored." A zero-byte or over-1 MiB file: defaults and "Settings file has invalid size; defaults restored." A file that cannot be opened or read: defaults, `settings_unreadable`, and no save over it in that session |
-| `input_profile.json` (`nk_input_profile_file_load` and `nk_input_profile_file_save` in `src/core/nk_input_profile.c`; `NK_INPUT_PROFILE_SCHEMA_VERSION` and the per-member constants in `src/core/nk_input_profile.h`) | 7 (the Android touch pad, #4239); 6 mouse buttons (#1791), 5 added `aim` (#1791), 4 stick keys, 3 keyboard keys (#1299), 2 the per-title map (#520), 1 the first global mapping | 1 to 7 load in memory, one step at a time: v1 gets no per-title map, v2 the default keyboard keys, v3 the default stick keys (a direction stays unbound when its default key is already one of that file's button keys), v4 aiming off, and v5 and v6 change nothing (v6: the touch pad stays on). The file is not rewritten on load; a save writes 6, or 7 when a mapping turns the touch pad off (#5727), and keeps a file older than what it writes as `input_profile.json.v<n>.bak`. A version that carries a member introduced later, such as `per_title` in v1 or mouse buttons in v5, refuses the whole document | `NK_ERROR_NEWER_SCHEMA`, defaults, and a diagnostic that names the version and says the file is kept as it is. The save path refuses it when the version is readable at or below 1,000,000; above that the shared writer's probe treats it as unreadable and does not refuse the save | `NK_ERROR_FILE_NOT_FOUND`; the player treats that as no profile and uses the defaults | Missing, non-numeric or non-whole `schema_version`, a version below 1, invalid JSON, or any invalid entry: defaults and `NK_ERROR_GENERIC`. The Controls page's first save moves a file that exists but did not load for any reason except a newer version to `input_profile.json.unreadable.bak`, and does not save if that move fails. A zero-byte or over-1 MiB file, or one that cannot be opened or read, takes the same `.unreadable.bak` route |
+| `settings.json` (`player_app_load_settings` and `player_app_save_settings` in `src/player/player_state.c`; `NK_PLAYER_SETTINGS_SCHEMA_VERSION` in `src/player/player_state.h`) | 2 (v0.0.1 and later); 1 is the format before v0.0.1 | 1 to 2 in memory: an `fps_cap` of 30 or 60 becomes PSP timing (`-1`), and an explicit 0 stays uncapped. The file is not rewritten on load; the first save keeps it as `settings.json.v1.bak`. `online_news` loads as false unless the file has a positive unsigned 32-bit integer `news_area_version`. Saves write `news_area_version` as 1 | Defaults in memory, `settings_newer_schema` set, and a notice naming the format. The shared writer refuses the save with `NK_ERROR_NEWER_SCHEMA` when the version is readable at or below 1,000,000; above that it treats the version as unreadable and does not refuse the save | Defaults, no notice, `NK_OK` | A missing, non-integer or below-1 `schema_version`: defaults and "Unsupported settings schema version; defaults restored." A corrupt or non-object file: defaults and "Settings file is corrupt; defaults restored." A zero-byte or over-4 MiB file: defaults and "Settings file has invalid size; defaults restored." A file that cannot be opened or read: defaults, `settings_unreadable`, and no save over it in that session |
+| `input_profile.json` (`nk_input_profile_file_load` and `nk_input_profile_file_save` in `src/core/nk_input_profile.c`; `NK_INPUT_PROFILE_SCHEMA_VERSION` and the per-member constants in `src/core/nk_input_profile.h`) | 8 (the second stick's buttons, #1791); 7 the Android touch pad (#4239), 6 mouse buttons (#1791), 5 added `aim` (#1791), 4 stick keys, 3 keyboard keys (#1299), 2 the per-title map (#520), 1 the first global mapping | 1 to 8 load in memory, one step at a time: v1 gets no per-title map, v2 the default keyboard keys, v3 the default stick keys (a direction stays unbound when its default key is already one of that file's button keys), v4 aiming off, and v5, v6 and v7 change nothing (v6: the touch pad stays on; v7: the second stick presses nothing). The file is not rewritten on load; a save writes 6, 7 when a mapping turns the touch pad off (#5727) or 8 when one uses the second stick, and keeps a file older than what it writes as `input_profile.json.v<n>.bak`. A version that carries a member introduced later, such as `per_title` in v1 or mouse buttons in v5, refuses the whole document | `NK_ERROR_NEWER_SCHEMA`, defaults, and a diagnostic that names the version and says the file is kept as it is. The save path refuses it when the version is readable at or below 1,000,000; above that the shared writer's probe treats it as unreadable and does not refuse the save | `NK_ERROR_FILE_NOT_FOUND`; the player treats that as no profile and uses the defaults | Missing, non-numeric or non-whole `schema_version`, a version below 1, invalid JSON, or any invalid entry: defaults and `NK_ERROR_GENERIC`. The Controls page's first save moves a file that exists but did not load for any reason except a newer version or an oversized file to `input_profile.json.unreadable.bak`, and does not save if that move fails. A zero-byte file or one that cannot be opened or read takes the same `.unreadable.bak` route. A file over 1 MiB stays in place |
 | `registry/system.json` (the PSP system settings a game changes; `sreg_ensure_loaded`, `sreg_overlay_apply` and `sreg_persist` in `src/rt/hle.c`; `SREG_OVERLAY_VERSION` in `src/rt/hle.c`; `SR_SYSTEM_REGISTRY` overrides the path) | 1, with `"schema": "nakagawa.psp-system-registry-overlay"`; the only version so far (v0.0.1 and later) | No older version exists and there is no migration: any version other than 1 is invalid | Not preserved as a newer file: a later version fails the same `schema_version` check, so it is ignored like any invalid overlay and moved to `system.json.corrupt` on the next flush, then replaced | First run: the modeled defaults. The host time-zone seed may write a fresh overlay at start-up | Unparseable JSON, a wrong or missing `schema`, a version other than 1, a wrong shape, or a file over 1 MiB: reported, ignored, and the modeled defaults are served; the next flush (at start-up when the host time zone is seeded, or a game's `sceRegFlush*`) renames it to `system.json.corrupt` (kept, not deleted) before writing a fresh one; if the rename fails, it is not written over. A file that cannot be opened or read is reported and left in place, and no flush writes over it |
 
 ### Backups, and what is not one
@@ -817,11 +882,8 @@ is not migrated, but it is still older to the writer: the first save keeps a
 `settings.json` or `library.json` at `schema_version` 0 as `<file>.v0.bak`. A
 missing, non-numeric or unreadable version gets no versioned backup.
 
-`.unreadable.bak` is the shared writer's name for a file over the reader's size
-bound, not for every file that fails to parse. `input_profile.json` adds a
-second use: the Controls page moves any file it could not load, except a newer
-one, to that name before its first save, so the mappings it holds are not lost
-to one bad entry.
+The Controls page uses `.unreadable.bak` to preserve mappings when one bad
+entry prevents the profile from loading. Newer and oversized files stay in place.
 
 `library.json` has a second backup beside the versioned one: each save attempts
 to rotate the previous primary to `library.json.bak` before promoting the new
@@ -893,7 +955,7 @@ below against the option table and the variables in `docs/SETUP.md`.
 | Class | Variables | Contract and source |
 | --- | --- | --- |
 | Build and toolchain inputs | `BUILD_DIR`, `BUILD_ROOT`, `CC`, `GAME_NAME`, `MSYS_PATH`, `NK_BUILD_ROOT`, `NK_INSTALL_ROOT`, `NK_PACKAGE_JOBS`, `NK_POWERSHELL`, `PYTHON`, `SDL3_DIR`, `SDL3_DLL`, `SDL3_PATH`, `SDL3_TTF_DLL`, `TITLE_MANIFEST`, `VULKAN_SDK` | These inputs select compilers, interpreters, dependency paths, or build inputs and outputs. The Vulkan tool uses `VULKAN_SDK` after an explicit SDK path (`tools/vulkan_sdk.py`). SDL discovery consults `SDL3_DIR`, then `SDL3_PATH`, when no explicit path was given (`tools/nk_doctor_checks.py`). The staged SDL library overrides are `SDL3_DLL` and `SDL3_TTF_DLL`. |
-| Documented runtime overrides | `SR_ACE`, `SR_CHEATS`, `SR_CHEATS_FILE`, `SR_FAST_FORWARD_SPEED`, `SR_FPS_CAP`, `SR_GPU_PIPELINE_CACHE`, `SR_HDR`, `SR_LOW_LATENCY`, `SR_MEMSTICK`, `SR_MOVIE_UPSCALE`, `SR_PRESENT_SCALING`, `SR_PRESENT_UPSCALE`, `SR_RECORD`, `SR_REPLAY`, `SR_SYSTEM_REGISTRY`, `SR_TEX_SCALE_BUDGET_MB`, `SR_USER_DATA_ROOT`, `SR_VIDEO`, `SR_VIDEOREC_DIR`, `SR_WATCHDOG_EXIT` | These listed runtime controls are user-facing and follow the notice policy below. The registry carries each name's kind and default. An invalid `SR_USER_DATA_ROOT` is refused by name. Point `SR_MEMSTICK` at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. `SR_SYSTEM_REGISTRY` overrides the registry overlay path (`src/rt/hle_data.c:107-144`): an empty value falls back to the default, and a configured file that cannot be read leaves the change in memory only (`src/rt/hle.c:2190-2200`). |
+| Documented runtime overrides | `SR_ACE`, `SR_CHEATS`, `SR_CHEATS_FILE`, `SR_FAST_FORWARD_SPEED`, `SR_FPS_CAP`, `SR_GPU_PIPELINE_CACHE`, `SR_HDR`, `SR_LOW_LATENCY`, `SR_MEMSTICK`, `SR_MODS`, `SR_MODS_DIR`, `SR_MOVIE_UPSCALE`, `SR_PRESENT_SCALING`, `SR_PRESENT_UPSCALE`, `SR_RECORD`, `SR_REPLAY`, `SR_SYSTEM_REGISTRY`, `SR_TEX_SCALE_BUDGET_MB`, `SR_USER_DATA_ROOT`, `SR_VIDEO`, `SR_VIDEOREC_DIR`, `SR_WATCHDOG_EXIT` | These listed runtime controls are user-facing and follow the notice policy below. The registry carries each name's kind and default. An invalid `SR_USER_DATA_ROOT` is refused by name. Point `SR_MEMSTICK` at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. `SR_SYSTEM_REGISTRY` overrides the registry overlay path (`src/rt/hle_data.c:107-144`): an empty value falls back to the default, and a configured file that cannot be read leaves the change in memory only (`src/rt/hle.c:2190-2200`). |
 | Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_CHOICES`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_ID`, `SR_GAME_TITLE`, `SR_LOCAL_PLAY_HOST`, `SR_MODULE_DIR`, `SR_SAVES_CLAIMS`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, online ad hoc and Local play, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `SR_SAVES_CLAIMS` names the game's saves claims record on the shared Memory Stick (#2744); the launcher sets it only for a package launch on the shared stick, and an unset value records nothing. `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c:1869-1873`, `:1998-2006`). The direct-runtime uses of these variables do not change the player launch contract. |
 | Inherited fallback, not a launcher export | `SR_INPUT_PROFILE` | The runtime reads it only when `NK_INPUT_PROFILE` is unset or empty (`src/core/nk_input_profile.c:2491-2493`; `src/rt/env_registry.h:173`). It is the older name and a fallback, not an alias the launcher writes; an inherited value can reach a launch whose `NK_INPUT_PROFILE` is unset. |
 | Retired runtime overrides | `SR_GLYPHS`, `SR_SMART_2D`, `SR_TEX_SCALE` | Nonempty inherited values are masked on player starts. A directly started runtime refuses nonempty values by name. These controls now use keys in `SR_ACE` (`src/rt/ace.c`). |
@@ -1131,7 +1193,7 @@ moves all of it into one folder (`nk_platform_set_app_data_dir_override`).
 | `<user data>\prerequisites\` | the consented per-user prerequisite download (absent when `prereqs/` is bundled) | player |
 | `<user data>\downloads\` | a verified update ZIP and, outside a release folder, its unpacked copy | player |
 | `Nakagawa\saves\Memory Stick\` | the shared Memory Stick (#2744), the root (`SR_MEMSTICK`) of every package launch that is not given an `SR_MEMSTICK`. Beside it are the layout record `nakagawa-saves.json`, `Kept copies\`, the move's and the lock's own files, and the per-game `<DISC_ID>\` folders of v0.0.1 to v0.0.4, left as they are for an older player (a launch other than a package launch still uses its `<DISC_ID>\` folder when it has no root of its own) | runtime, player |
-| `Nakagawa\logs\` | `game-<DISC_ID>-last.txt`, the last game session's output; the player's build logs (`build_<DISC_ID>.log`, `build_<DISC_ID>_progress.jsonl`) and `prerequisite-fetch.log` | player |
+| `Nakagawa\logs\` | `game-<DISC_ID>-last.txt`, the last game session's output, at most 16 MiB ([its bound](#a-games-output-and-its-bound)); the player's build logs (`build_<DISC_ID>.log`, `build_<DISC_ID>_progress.jsonl`) and `prerequisite-fetch.log` | player |
 | `Nakagawa\cache\` | the platform cache folder (`NK_PATH_CACHE`) | player |
 | `Nakagawa\fonts\` | optional UI font overrides | user |
 

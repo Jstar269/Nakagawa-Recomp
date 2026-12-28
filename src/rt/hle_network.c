@@ -17,6 +17,7 @@
  * Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "nk_port.h"
 #include "ace.h"                 /* 60 FPS game logic, and the speed changes a room holds off */
 #include "cheats.h"              /* whether this run's cheats have been applied */
 #include "nk_adhoc_net.h"
@@ -1099,6 +1100,7 @@ static struct {
     int abandoned_scans;     /* scans given up at their timeout whose answer the lobby may still
                                 send (this project's, after abandoned_joins: PPSSPP's scan has no
                                 timeout) */
+    int lobby_lost;          /* the lobby connection is gone; it does not come back in this session */
     int lobby_lost_reported; /* logged dead-lobby warning once for this session */
     int stock_only_refused;  /* this session never connects (adhoc_stock_only_refusal) */
     unsigned error_events;   /* ALREADY_CONNECTED events still to deliver */
@@ -1174,6 +1176,12 @@ static void adhoc_fill_nickname(uint8_t out[128]) {
         sreg_note_placeholder_read(node, "sceNetAdhocctlInit (online login)");
     }
 }
+
+/* recomp.h. From Init to Term, whatever the group: only the game's ad hoc thread keeps the lobby
+ * login alive, so a game paused between two groups is logged out as idle (nk_adhoc_lan_host.c),
+ * and its data streams can outlive its group. A room this device hosts opens in Init and closes
+ * with the session. */
+int sr_hle_net_online_session(void) { return s_adhocctl.online_active; }
 
 static void adhoc_close_sockets_and_matching(void);
 static void adhoc_detach_transport_slots(void);
@@ -1506,6 +1514,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
                             s_adhocctl.request == ADHOCCTL_REQ_SCAN;
         const int had_work = pending || s_adhocctl.state != 0;
         adhocctl_set_lobby_group(0);
+        s_adhocctl.lobby_lost = 1;
         s_adhocctl.abandoned_joins = 0; /* as PPSSPP's killAdhocctlClient (proAdhoc.cpp:1351-1352) */
         s_adhocctl.abandoned_scans = 0;
         if (!s_adhocctl.lobby_lost_reported) {
@@ -1640,6 +1649,7 @@ static void adhocctl_teardown(void) {
     s_adhocctl.online_active = 0;
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
+    s_adhocctl.lobby_lost = 0;
     s_adhocctl.lobby_lost_reported = 0;
     s_adhocctl.thread_uid = 0u;
     s_adhocctl.state = 0;
@@ -1660,7 +1670,8 @@ static void adhoc_log_ppsspp_tier_once(void) {
 }
 
 /* Online, everyone plays the original game (#5841). Why this run may not go online, in words for
- * the log, or NULL when it may: rewritten 60 FPS game logic, or cheats that have been applied. It is
+ * the log, or NULL when it may: rewritten 60 FPS game logic, or cheats that have been applied. A port's
+ * own code (nk_port.h, #3400) is refused before them, since nothing here can check what it does. It is
  * asked once, where a session begins (adhocctl_attach_online_transport), for Online play and Local
  * play alike, a device that hosts included. A refused session has a relay client that is shut down
  * before it connects, so nothing listens, connects or is sent. The game is told as if nobody had
@@ -1668,14 +1679,24 @@ static void adhoc_log_ppsspp_tier_once(void) {
  * ADHOCCTL_EVENT_ERROR (adhoc_pump_lobby); the network dialog ends at once. */
 #ifndef __3DS__
 static const char *adhoc_stock_only_refusal(void) {
+#ifdef NK_PORT_API
+    return "this build has a port's own code";
+#endif
     if (g_timing_package_on) return "60 FPS game logic is on";
     if (sr_cheats_used()) return "cheats are on";
+    IsoModsState mods;   /* the mods themselves stay off with SR_ADHOC_ENABLED=1; this is the second lock */
+    iso_mods_state(&mods);
+    if (mods.files) return "mods are on";
     return NULL;
 }
 #endif
 
 static void adhoc_stock_only_toast(void) {
+#ifdef NK_PORT_API
+    gui_toast(ACE_ONLINE_REFUSED_HEAD, NK_PORT_ONLINE_REFUSED_TEXT);
+#else
     gui_toast(ACE_ONLINE_REFUSED_HEAD, ACE_ONLINE_REFUSED_TEXT);
+#endif
 }
 
 #ifndef __3DS__
@@ -1701,6 +1722,12 @@ int sr_net_refuses_during_session(const char *what) {
     adhoc_stock_only_toast();
     return 1;
 }
+
+/* recomp.h. adhocctl_set_lobby_group is the one place that changes it. */
+int sr_net_in_room(void) { return s_adhocctl.lobby_group; }
+
+/* recomp.h. A lost lobby leaves the session open, but nothing joins a room until the next Init. */
+int sr_net_rooms_over(void) { return !s_adhocctl.online_active || s_adhocctl.lobby_lost; }
 
 /* PPSSPP-derived, not PSP-measured: attach NkAdhocTransport and log in using profile MAC/nick. */
 #ifndef __3DS__
@@ -1858,6 +1885,7 @@ static uint32_t h_NetAdhocctlInit(CpuState *s) {
     adhocctl_set_lobby_group(0);
     s_adhocctl.abandoned_joins = 0;
     s_adhocctl.abandoned_scans = 0;
+    s_adhocctl.lobby_lost = 0;
     s_adhocctl.lobby_lost_reported = 0;
     s_adhocctl.state = 0;
     s_adhocctl.request = ADHOCCTL_REQ_NONE;

@@ -153,11 +153,15 @@ enum { DIALOG_TAP_NONE = -1, DIALOG_TAP_YES = 0 /* or OK */, DIALOG_TAP_NO = 1, 
  * left, top, exclusive right, exclusive bottom. A zero rectangle is empty. */
 typedef struct DialogHitMap {
     uint64_t question;                 /* sr_dialog_ui_question of the frame; 0 for no dialog */
-    int rows;                          /* rows in the whole list; 0 when no list is shown */
-    int first;                         /* the row row[0] shows */
-    int shown;                         /* rows shown at once */
+    int rows;                          /* rows in the whole list, or lines in a message that
+                                        * scrolls; 0 for neither */
+    int first;                         /* the row row[0] shows, or the first line shown */
+    int shown;                         /* rows or lines shown at once */
     int button[2][4];                  /* Yes or OK, No */
     int row[SAVELIST_PAGE_ROWS][4];
+    int text[4];                       /* where a drag scrolls a long message: its panel, down to
+                                        * the buttons */
+    float line;                        /* and how far apart its lines are */
 } DialogHitMap;
 
 static inline int dialog_hit_target(const DialogHitMap *h, double x, double y) {
@@ -229,8 +233,8 @@ typedef struct {
  * them. While it scrolls, Up and Down move the text and Left and Right the cursor; and Yes is
  * taken only once the message's end was shown: until then Cross on Yes moves on to the next
  * lines, one panel for each frame that showed one, so nobody confirms a question whose end they
- * have not seen. No and Circle always answer. For the save list it is the rows shown, which a
- * finger scrolls by. */
+ * have not seen. A tap on OK moves on the same way (#6014); Cross on OK, No and Circle always
+ * answer. For the save list it is the rows shown, which a finger scrolls by. */
 void sr_dialog_ui_msg_lines(const DialogUiLines *lines);
 /* The message's first line to show. */
 int sr_dialog_ui_msg_top(void);
@@ -256,7 +260,8 @@ uint64_t sr_dialog_ui_question(void);
  * Like a key, it answers nothing before the question was presented. */
 void sr_dialog_ui_tap(uint64_t question, int target);
 
-/* A finger dragged the save list of `question` until row `first` is on top. */
+/* A finger dragged the save list of `question` until row `first` is on top, or its long message
+ * until line `first` is (#6014). */
 void sr_dialog_ui_scroll(uint64_t question, int first);
 
 /* Report whether a present drew and presented the open dialog (f.dialog or f.save_list in gui.c,

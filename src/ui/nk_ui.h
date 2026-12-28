@@ -36,8 +36,9 @@ typedef uint32_t NkUiId;
      player_ui_nk.h): screen 0x00.
    A run of ids made by adding to a base (a row per control, a part per row) is a
    family: the base's `<NAME>_SPAN` says how many ids it holds, and no other id may
-   fall inside it. test_player_ui.py's PlayerUiIdSourceTests checks the table, the
-   ranges and the spans; the screen tests fail on any duplicate id Clay reports. */
+   fall inside it. A test without a build checks the table, the ranges and the
+   spans (docs/PLAYER_UI_DESIGN.md names it); the screen tests fail on any
+   duplicate id Clay reports. */
 #define NK_UI_ID(screen, offset) ((NkUiId)(((uint32_t)(screen) << 24) + (uint32_t)(offset)))
 #define NK_UI_ID_SCREEN_SHARED 0x00u        /* PLAYER_UI_ID_*: named across screens */
 #define NK_UI_ID_SCREEN_LIBRARY 0x10u
@@ -329,6 +330,9 @@ typedef struct {
     bool high_contrast_focus;
     bool reduce_motion;
     NkUiPromptStyle prompt_style;
+    /* A pad's east button confirms and its south one goes back (nk_ui_input_set_confirm_east):
+       the prompts for the two name each other's button. */
+    bool confirm_east;
     NkUiRepeatRate repeat;
     /* The last press was a touch (nk_ui_input_touch_active): the prompt bar draws its
        actions as buttons to tap, with no keys or pad buttons, and no focus ring is drawn
@@ -394,7 +398,14 @@ enum {
     /* A pointer target inside a control that takes the keys (one choice in a row of
        choices): it can be hovered and clicked, and no directional move, Tab or first
        focus lands on it. The screen moves focus back to the owning control. */
-    NK_UI_BUTTON_POINTER_ONLY = 1u << 9
+    NK_UI_BUTTON_POINTER_ONLY = 1u << 9,
+    /* The button's own action is running (a refresh): drawn as a disabled one and a press on
+       it does nothing, but it stays in the focus walk, so the player who pressed it still has
+       the focus on it when it ends. For nk_ui_button. */
+    NK_UI_BUTTON_BUSY = 1u << 10,
+    /* A list to read, no button: one focus stop that up and down scroll through and leave at
+       its ends (NK_UI_FOCUS_READS). Never the default focus. For nk_ui_register_button. */
+    NK_UI_BUTTON_READS = 1u << 11
 };
 
 /* Device scale and edge rounding are shared helpers for hosts and tests. The
@@ -418,9 +429,11 @@ void nk_ui_push_event(NkUi *ui, const NkUiEvent *event);
    that stops passing events on never hears it let go. Called between frames. */
 void nk_ui_drop_input(NkUi *ui);
 /* A pointer press activates nothing by itself: the release does, when it lands
-   on the control the press landed on. A host calls this when its screen changes,
+   on the control the press landed on and the pointer scrolled nothing between.
+   A press on a list a fling still moves only stops the list. A host calls this when its screen changes,
    so the rest of a click that began on the old screen activates nothing on the
-   new one, even a control with the same id in the same place. */
+   new one, even a control with the same id in the same place. The focused control
+   is then scrolled into view, as at a release. */
 void nk_ui_cancel_press(NkUi *ui);
 /* Another page takes the last one's place: every scroll container starts at its
    top, and the page's first focus scrolls nothing, so the page shows from its first line
@@ -465,8 +478,11 @@ void nk_ui_text(NkUi *ui, NkUiId id, const char *text, const NkUiTextStyle *styl
 const char *nk_ui_frame_text(NkUi *ui, const char *text);
 /* Word-wraps text in `style` at max_width logical px and keeps at most
    max_lines lines, ending the last kept line with an ellipsis when text was cut.
-   Returns frame storage (or text itself when it already fits). Clay clips at
-   most ten containers per layout, so long names are shortened, not clipped. */
+   A word wider than max_width (a Japanese name has no spaces) is broken between
+   letters, as nk_ui_text_break breaks it, so no line is wider than max_width.
+   With more than one line, `style` has to wrap. Returns frame storage (or text
+   itself when it already fits). Clay clips at most ten containers per layout, so
+   long names are shortened, not clipped. */
 const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *style,
                              float max_width, int max_lines);
 /* Text for a wrapping box `max_width` logical px wide that shows it whole: a word (a run
@@ -491,6 +507,10 @@ const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *st
    its text storage is full (as nk_ui_frame_text). */
 const char *nk_ui_text_break_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
                                   float max_width);
+/* The same path in at most max_lines lines: one that needs more keeps its start and as much of
+   its end as fits, the file name last, with an ellipsis for what is left out between them. */
+const char *nk_ui_text_clamp_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width, int max_lines);
 /* One line of a list from *rest: text whose items are joined by " \xC2\xB7 "
    ("16x filtering \xC2\xB7 crisp keyboard"). The line is the whole items that
    fit max_width, each space a no-break space, so it is one run that is measured
@@ -635,7 +655,8 @@ bool nk_ui_appeared(const NkUi *ui, NkUiId id);
 bool nk_ui_pointer_at(const NkUi *ui, float *x, float *y);
 bool nk_ui_scroll_in_motion(const NkUi *ui);
 /* The player moved scroll container id in this frame's nk_ui_begin: the wheel, the right
-   stick, a drag or the momentum a drag leaves. Clay pulling the container back inside
+   stick, a drag (a held pointer that has moved content more than 8 px since its press) or the
+   momentum a drag leaves. Clay pulling the container back inside
    content that became shorter, nk_ui_scroll_to and focus brought into view are not the
    player's scrolling. A screen that follows new content until the player scrolls away tells
    the two apart by it. */
@@ -660,6 +681,15 @@ void nk_ui_set_layout_debug(NkUi *ui, bool enabled);
    this after nk_ui_end, so it does not turn the panel on again. */
 bool nk_ui_layout_debug(const NkUi *ui);
 NkUiId nk_ui_focused(const NkUi *ui);
+/* Whether the mouse button or a finger is down. A page that scrolls a list by itself, to show
+   the row that took the focus or to settle it, waits until this is false: under a held press the
+   row would leave the pointer and lose its click, and a drag would be pulled back. Focus that
+   nk_ui_focus gives while a control is held down is scrolled into view at the release too. */
+bool nk_ui_pointer_held(const NkUi *ui);
+/* The up or down move of this frame's nk_ui_begin that found no control that way, else
+   NK_UI_DIR_NONE. A card whose words scroll above its buttons scrolls by it, so the arrow keys
+   and a D-pad reach them too, not only the wheel, a drag and the right stick (#6056). */
+NkUiNavDir nk_ui_move_ended(const NkUi *ui);
 /* Whether something floats over rect (logical px) in the last frame: it declared a modal card
    (nk_ui_begin_modal), or an overlay (nk_ui_begin_overlay) laid out over any part of rect.
    Read after nk_ui_end. */
@@ -668,6 +698,9 @@ bool nk_ui_floating_over(const NkUi *ui, NkUiRect rect);
    (nk_ui_scroll_in_motion) and none waits for the next frame to bring the focus into view
    (a move, or a layout that moved the focused control). Read after nk_ui_end. */
 bool nk_ui_scroll_settled(const NkUi *ui);
+/* The host shows the next frame in place of the last one. The focus ring is then drawn where that one
+   puts it: it does not glide there from a place nobody saw. */
+void nk_ui_last_frame_unseen(NkUi *ui);
 /* Focuses control id. Id 0 drops the focus, and what the active scope
    remembers, so the frame ends on the scope's default control. The control is
    brought into view, except on a page that is opening (nk_ui_open_page). */

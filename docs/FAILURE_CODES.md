@@ -268,7 +268,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `N3DS_EXPORT_STOCK_ONLY` | route | Build for 3DS: an enhanced or Ace build was asked for. A 3DS build makes the unchanged game only. |
 | `N3DS_MEMORY_BUDGET_EXCEEDED` | route | Build for 3DS: the program, the game's memory and the working memory together are more than a New 3DS gives a program. No files are written for the SD card. |
 | `N3DS_PSP_64M_RAM_REQUIRED` | route | Build for 3DS: the game asks for the 64 MB of memory of a later PSP. A 3DS build has room for 32 MB. Refused before anything is compiled. |
-| `TEXTURE_PACK_REFUSED` | player | The texture pack chosen for the game was not kept or not used: its folder or `textures.ini` cannot be read, its `[games]` section lists other games only or more than 64, its path is not a full UTF-8 path under 512 bytes, or 256 games already have one. A game whose stored pack no longer reads is never started with it: **Play without the pack** starts that run without it and keeps the choice. |
+| `TEXTURE_PACK_REFUSED` | player | The texture pack chosen for the game was not kept or not used: its folder or `textures.ini` cannot be read, its `[games]` section lists other games only or more than 64, its path is not a full UTF-8 path under 512 bytes, or 256 games already have one. A pack's .zip is also refused when it is damaged, in a form Nakagawa doesn't read, has an unsafe file name, holds no pack or doesn't fit in the free space (the details name the reader's `ZIP_...` code), and a pack added from a .zip is not changed while a game runs. A game whose stored pack no longer reads is never started with it: **Play without the pack** starts that run without it and keeps the choice. |
 | `PACKAGE_AMBIENT_ENHANCEMENT` | route | An enhancement setting from the environment would change the package; it must be explicit. |
 | `PACKAGE_BUILD_FAILED` | route, player | The package build failed; the problem report's reason gives the tool's message. |
 | `PACKAGE_BUILD_INCOMPLETE` | route | The build finished without every file the package needs. |
@@ -292,6 +292,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `PACKAGE_OUTPUT_NOT_DEDICATED` | route | The output folder is the repository, its `build/` folder, or a folder that contains the repository. |
 | `PACKAGE_OUTPUT_NOT_UNTRACKED` | route | The output folder is inside the repository but not ignored by Git. |
 | `PACKAGE_OVERLAY_REFUSED` | route | A required code overlay cannot be translated because its MWo3 constructor list names a target outside its code, so the build stops. An optional one is left out of the analysis and named in the build's diagnostics. |
+| `PACKAGE_PORT_SOURCES_UNSUPPORTED` | route | `NK_PORT_SOURCES` or `NK_PORT_API` is set: a package can't hold a port's own code yet. |
 | `PACKAGE_PRIVATE_IDENTITY_PATH` | route | A retail title's package, which records local executable and module hashes, would be written inside the repository. |
 | `PACKAGE_PSP_HEADER_REQUIRED` | route | The manifest takes BSS metadata from the PSP header, and no `--psp-header` was given. |
 | `PACKAGE_REBUILD_NOT_INCOMPATIBLE` | player | Rebuild was asked for, but the package is not marked incompatible (it is missing or already usable). |
@@ -319,16 +320,17 @@ Do not rename, remove or rewrite modules in the original image.
 
 | Code | Where | Meaning |
 | --- | --- | --- |
-| `BRING_IN_COPY_MISMATCH` | player | The copy Bring in made of an old save folder into its scratch area did not match the fingerprint it was meant to have, so it was not published to the stick. No save was added to the saves on the stick, but this attempt's intent record and empty destination folders may already have been written. Try Bring in again. |
-| `BRING_IN_DESTINATION_CONFLICT` | player | The place Bring in was to put an old save already holds something different (or, for a save the stick already has, a copy whose bytes differ), or its parent folder could not be made. Bring in never replaces it, so that save was not brought in; this attempt's intent record and destination folders may already have been written. |
+| `BRING_IN_COPY_MISMATCH` | player | The copy Bring in made of an old save folder into its scratch area did not match the fingerprint it was meant to have, so it was not published to the stick. No save was added to the stick, and nothing of this attempt stays. Try Bring in again. |
+| `BRING_IN_DESTINATION_CONFLICT` | player | The place Bring in was to put an old save already holds something different (or, for a save the stick already has, a copy whose bytes differ), or its parent folder could not be made. Bring in never replaces it, so that save was not brought in. This attempt's intent record may stay. |
 | `BRING_IN_INVALID` | player | Bring in was asked for something it refuses: a folder name that is not a valid old save folder, an offer whose save name or folder does not match, or a destination choice it does not know. Nothing was changed. |
-| `BRING_IN_IO` | player | A read or write failed during Bring in. Some steps may already be done: its intent record may be written and the save already copied onto the stick, with the completion receipt still missing, or a folder sync may have failed after a rename. Choose Bring in again; it carries on from the intent record and does not copy the save twice. |
+| `BRING_IN_IO` | player | A read or write failed during Bring in, as on a full disk. Usually nothing of the attempt stays. If the whole save was already in its place, only the completion receipt or a folder sync is missing. Choose Bring in again; it carries on from there and does not copy the save twice. |
 | `BRING_IN_JOURNAL_DAMAGED` | player | A Bring in record is damaged or does not agree with the offer: the journal folder is not a plain folder, its intent or receipt cannot be parsed or names another folder, save or destination, or the first move's saved plan that Bring in reads as history is malformed. This attempt stops before writing anything; records from earlier attempts are left as they are. |
 | `BRING_IN_JOURNAL_MISSING` | player | Bring in needs the first move's saved plan to tell which saves of an old folder were already moved, and that plan, or the migration journal folder that holds it, is missing from the saves folder although the old folder is recorded as moved. Bring in only reads here and writes nothing for that folder. |
 | `BRING_IN_LAYOUT_BLOCKED` | player | Bring in needs a ready shared Memory Stick: the saves folder could not be resolved, its layout record could not be read, the layout is not ready (the first move has not finished), or the stick folder is not a plain folder. Nothing was changed. |
 | `BRING_IN_PATH_TOO_LONG` | player | A folder or file Bring in would create or publish for this save (in its journal, scratch copy or final place) would have a path longer than this system accepts. Bring in checks path lengths before writing its copy records or publishing the save, so this refusal leaves the original and the active save intact. Keep the original intact. Use a shorter data-folder path if possible (see the copy and verification steps for `MIGRATION_PATH_TOO_LONG` below). Do not rename the save or its contents; the game may depend on those names. |
-| `BRING_IN_SOURCE_CHANGING` | player | The old save folder, or the offer shown for it, changed between the offer and the copy, so Bring in stopped before it published anything to the stick. Its intent record may already be written. Look at the new offer and confirm again. |
-| `BRING_IN_SOURCE_UNREADABLE` | player | Bring in could not read the old save folder, or could not walk it to fingerprint it and check its path lengths. This is found before this attempt writes anything, so nothing was added to the stick. |
+| `BRING_IN_SOURCE_CHANGING` | player | The old save folder, or the offer shown for it, changed between the offer and the copy, so Bring in stopped before it published anything to the stick, and nothing of the attempt stays. Look at the new offer and confirm again. |
+| `BRING_IN_SOURCE_UNREADABLE` | player | Bring in could not read the old save folder, or could not walk it to fingerprint it and check its path lengths. Nothing was added to the stick, also when the folder goes away in the middle of the copy. |
+| `BRING_IN_STOPPED` | player | You chose **Cancel** while Bring in copied an old save, or closed Nakagawa. Nothing was brought in and nothing of the copy stays. If the computer stops in the middle instead, a hidden folder of the unfinished copy can stay in the saves folder; it is never used as a save. |
 | `DISPLAY_PROGRESS_UNVERIFIED` | report | The runtime's telemetry did not show whether the game set up its display. |
 | `ENTRY_NOT_COMPILED` | report | The executable's entry has no generated function. |
 | `EXITED_ZERO_BEFORE_FRAMEBUFFER_SETUP` | report | The runtime exited cleanly before the game set up its display. |
@@ -453,13 +455,13 @@ Do not rename, remove or rewrite modules in the original image.
 | `ERROR_UNKNOWN` | player | The player raised an error without a code. This is a defect in the player. |
 | `FACTORY_RESET_BUSY` | player | Factory reset has to wait for a running operation. |
 | `FACTORY_RESET_FAILED` | player | Factory reset did not finish. |
-| `FACTORY_RESET_UNVERIFIED_ROOT` | player | Factory reset could not establish that it can move the data folders safely. Nothing was moved. |
+| `FACTORY_RESET_UNVERIFIED_ROOT` | player | Factory reset could not establish that it can move the data folders safely. Nothing was moved. The card names the folders in use and, except on Android, offers **Open data folder**. |
 | `FOLDER_OPEN_FAILED` | player | A folder could not be opened. |
 | `HASH_MISMATCH` | player | A download did not match its pinned SHA-256. |
 | `HOMEBREW_KEPT_COPY_NOT_DELETED` | player | **Delete kept copy** could not remove a homebrew program's kept copy; the message says why. |
 | `INSTALL_CANCELLED` | player | The prerequisite install was cancelled. |
 | `INTERNAL_ERROR` | decrypt, disc, player | A C engine returned a result it has no name for. This is a defect in Nakagawa. |
-| `LIBRARY_TITLE_NOT_FOUND` | player | A disc's add to the library reported success, but its title could not be found there afterward, so the game was not started. |
+| `LIBRARY_TITLE_NOT_FOUND` | player | A disc's add to the library reported success, but its title could not be found there afterward, so the game was not started. Also shown when **Try again** or **Restart game** on an error card is chosen after the game has left the library. |
 | `LIBRARY_WRITE_FAILED` | player | The library could not be saved. |
 | `LINK_OPEN_FAILED` | player | A web link could not be opened in the browser. |
 | `MANIFEST_INVALID` | player | A prerequisite's pinned download entry (URL, size or SHA-256) is invalid. |
@@ -498,7 +500,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `SWEEP_REPORT_INVALID` | library | A sweep run's report has no failure class. |
 | `SWEEP_ROUTE_FAILED` | library | A sweep run wrote no report. |
 | `SWEEP_TIME_BUDGET` | library | A sweep run ended at its time budget. |
-| `TEXTURE_PACK_PICKER_FAILED` | player | The folder picker for choosing a game's texture pack could not open, or returned a folder too deep to read. |
+| `TEXTURE_PACK_PICKER_FAILED` | player | The folder or file picker for choosing a game's texture pack could not open, or returned a path too deep to read. |
 | `TITLE_SETTINGS_FULL` | player | A game's play setting was not saved: the list of per-game settings is full, even after the settings of discs no longer in the library were dropped. Nothing was changed. |
 | `TITLE_TIME_BUDGET` | library | A library build ended at the title's time budget; `failed_stage` names the stage that was running. |
 | `TOOLS_IN_USE` | player | The build tools are in use and cannot be removed now. |

@@ -1167,8 +1167,8 @@ static bool grid_copy_file_verified(const char *src, const char *dst, size_t max
     return ok;
 }
 
-static NkSteamStatus grid_validate_png(const uint8_t *data, size_t size, const char *label,
-                                       char *detail, size_t detail_cap) {
+static NkSteamStatus grid_validate_png(const uint8_t *data, size_t size, size_t max_size,
+                                       const char *label, char *detail, size_t detail_cap) {
     static const uint8_t k_png_sig[8] = {0x89u, 0x50u, 0x4eu, 0x47u,
                                          0x0du, 0x0au, 0x1au, 0x0au};
     size_t off;
@@ -1179,9 +1179,8 @@ static NkSteamStatus grid_validate_png(const uint8_t *data, size_t size, const c
         snprintf(detail, detail_cap, "%s PNG pointer and size do not match", label);
         return NK_STEAM_ERR_ARGUMENT;
     }
-    if (size > NK_STEAM_GRID_MAX_BYTES) {
-        snprintf(detail, detail_cap, "%s PNG exceeds %u bytes", label,
-                 (unsigned)NK_STEAM_GRID_MAX_BYTES);
+    if (size > max_size) {
+        snprintf(detail, detail_cap, "%s PNG exceeds %u bytes", label, (unsigned)max_size);
         return NK_STEAM_ERR_TOO_LARGE;
     }
     if (size < 45u || memcmp(data, k_png_sig, sizeof(k_png_sig)) != 0) {
@@ -1242,11 +1241,20 @@ static NkSteamStatus grid_validate_png(const uint8_t *data, size_t size, const c
     return NK_STEAM_OK;
 }
 
+NkSteamStatus nk_steam_grid_check_picture(const uint8_t *data, size_t size) {
+    char detail[160];
+    if (data == NULL || size == 0u) return NK_STEAM_ERR_ARGUMENT;
+    return grid_validate_png(data, size, NK_STEAM_GRID_PICTURE_MAX_BYTES, "Picture", detail,
+                             sizeof(detail));
+}
+
 const char *nk_steam_grid_slot_suffix(NkSteamGridSlot slot) {
     switch (slot) {
         case NK_STEAM_GRID_SLOT_ICON: return "_icon.png";
         case NK_STEAM_GRID_SLOT_WIDE: return ".png";
         case NK_STEAM_GRID_SLOT_HERO: return "_hero.png";
+        case NK_STEAM_GRID_SLOT_PORTRAIT: return "p.png";
+        case NK_STEAM_GRID_SLOT_LOGO: return "_logo.png";
     }
     return NULL;
 }
@@ -1293,16 +1301,18 @@ typedef struct {
 
 static void grid_format_kept_detail(uint32_t app_id, unsigned kept_mask, char *detail,
                                     size_t cap) {
-    static const NkSteamGridSlot k_slots[3] = {
+    static const NkSteamGridSlot k_slots[] = {
         NK_STEAM_GRID_SLOT_ICON,
         NK_STEAM_GRID_SLOT_WIDE,
-        NK_STEAM_GRID_SLOT_HERO
+        NK_STEAM_GRID_SLOT_HERO,
+        NK_STEAM_GRID_SLOT_PORTRAIT,
+        NK_STEAM_GRID_SLOT_LOGO
     };
     bool first = true;
     char name[64];
     if (kept_mask == 0u || detail == NULL || cap == 0u) return;
     grid_set_text(detail, cap, "Kept existing Steam artwork: ");
-    for (size_t i = 0u; i < 3u; ++i) {
+    for (size_t i = 0u; i < sizeof(k_slots) / sizeof(k_slots[0]); ++i) {
         if ((kept_mask & (unsigned)k_slots[i]) == 0u) continue;
         if (!first && !grid_append_text(detail, cap, ", ")) break;
         snprintf(name, sizeof(name), "%lu%s", (unsigned long)app_id,
@@ -1312,66 +1322,16 @@ static void grid_format_kept_detail(uint32_t app_id, unsigned kept_mask, char *d
     }
 }
 
-NkSteamStatus nk_steam_write_grid_art(const char *grid_dir, uint32_t app_id,
-                                      const NkSteamGridArt *art, bool steam_running,
-                                      NkSteamGridOverwrite overwrite,
+/* Writes the planned slots: every temporary file first, then the renames, and on a failure
+ * everything this call did is undone. The caller has checked grid_dir, app_id, overwrite, that
+ * Steam is not running and that each picture is a PNG. */
+static NkSteamStatus grid_write_plans(const char *grid_dir, uint32_t app_id, GridSlotPlan *plans,
+                                      size_t count, NkSteamGridOverwrite overwrite,
                                       NkSteamGridResult *result) {
-    NkSteamGridResult local_res;
-    GridSlotPlan plans[3];
-    NkSteamGridSlot slot_order[3] = {
-        NK_STEAM_GRID_SLOT_ICON,
-        NK_STEAM_GRID_SLOT_WIDE,
-        NK_STEAM_GRID_SLOT_HERO
-    };
     bool any_write = false;
     NkSteamStatus fail_status = NK_STEAM_OK;
-    if (result == NULL) result = &local_res;
-    memset(result, 0, sizeof(*result));
-    result->app_id = app_id;
 
-    if (grid_dir == NULL || grid_dir[0] == '\0' || strlen(grid_dir) >= sizeof(result->grid_dir) ||
-        app_id == 0u ||
-        (overwrite != NK_STEAM_GRID_KEEP_EXISTING &&
-         overwrite != NK_STEAM_GRID_FAIL_IF_EXISTS &&
-         overwrite != NK_STEAM_GRID_OVERWRITE)) {
-        grid_set_text(result->detail, sizeof(result->detail),
-                      "Steam artwork folder or app ID is invalid");
-        return NK_STEAM_ERR_ARGUMENT;
-    }
-    grid_set_text(result->grid_dir, sizeof(result->grid_dir), grid_dir);
-
-    if (steam_running) {
-        grid_set_text(result->detail, sizeof(result->detail),
-                      "Steam is running; artwork was left unchanged");
-        return NK_STEAM_ERR_STEAM_RUNNING;
-    }
-
-    if (art == NULL) return NK_STEAM_OK;
-
-    fail_status = grid_validate_png(art->icon0_png, art->icon0_size, "ICON0.PNG",
-                                    result->detail, sizeof(result->detail));
-    if (fail_status != NK_STEAM_OK) return fail_status;
-    fail_status = grid_validate_png(art->pic1_png, art->pic1_size, "PIC1.PNG",
-                                    result->detail, sizeof(result->detail));
-    if (fail_status != NK_STEAM_OK) return fail_status;
-
-    memset(plans, 0, sizeof(plans));
-    plans[0].slot = slot_order[0];
-    plans[0].data = art->icon0_png;
-    plans[0].size = art->icon0_size;
-    plans[1].slot = slot_order[1];
-    if (art->icon0_png != NULL && art->icon0_size > 0u) {
-        plans[1].data = art->icon0_png;
-        plans[1].size = art->icon0_size;
-    } else {
-        plans[1].data = art->pic1_png;
-        plans[1].size = art->pic1_size;
-    }
-    plans[2].slot = slot_order[2];
-    plans[2].data = art->pic1_png;
-    plans[2].size = art->pic1_size;
-
-    for (size_t i = 0u; i < 3u; ++i) {
+    for (size_t i = 0u; i < count; ++i) {
         bool exists;
         if (plans[i].data == NULL || plans[i].size == 0u) {
             result->absent_mask |= (unsigned)plans[i].slot;
@@ -1429,7 +1389,7 @@ NkSteamStatus nk_steam_write_grid_art(const char *grid_dir, uint32_t app_id,
     }
 
     fail_status = NK_STEAM_ERR_WRITE;
-    for (size_t i = 0u; i < 3u; ++i) {
+    for (size_t i = 0u; i < count; ++i) {
         if (!plans[i].write) continue;
         if (nk_platform_dir_exists(plans[i].tmp)) {
             grid_set_text(result->failed_path, sizeof(result->failed_path), plans[i].tmp);
@@ -1471,7 +1431,7 @@ NkSteamStatus nk_steam_write_grid_art(const char *grid_dir, uint32_t app_id,
         }
     }
 
-    for (size_t i = 0u; i < 3u; ++i) {
+    for (size_t i = 0u; i < count; ++i) {
         int rc;
         if (!plans[i].write) continue;
         if (overwrite != NK_STEAM_GRID_OVERWRITE) {
@@ -1517,14 +1477,14 @@ NkSteamStatus nk_steam_write_grid_art(const char *grid_dir, uint32_t app_id,
     }
 
     (void)nk_platform_sync_dir(grid_dir);
-    for (size_t i = 0u; i < 3u; ++i) {
+    for (size_t i = 0u; i < count; ++i) {
         if (plans[i].has_orig) (void)nk_remove_utf8(plans[i].orig);
     }
     grid_format_kept_detail(app_id, result->kept_mask, result->detail, sizeof(result->detail));
     return NK_STEAM_OK;
 
 rollback:
-    for (size_t i = 0u; i < 3u; ++i) {
+    for (size_t i = 0u; i < count; ++i) {
         /* Only a temporary file this call staged and did not promote is its own: a kept
            slot's, or one after the failure, may belong to another run. */
         if (plans[i].staged && !plans[i].promoted) (void)nk_remove_utf8(plans[i].tmp);
@@ -1541,6 +1501,67 @@ rollback:
     (void)nk_platform_sync_dir(grid_dir);
     result->written_mask = 0u;
     return fail_status;
+}
+
+NkSteamStatus nk_steam_write_grid_art(const char *grid_dir, uint32_t app_id,
+                                      const NkSteamGridArt *art, bool steam_running,
+                                      NkSteamGridOverwrite overwrite,
+                                      NkSteamGridResult *result) {
+    NkSteamGridResult local_res;
+    GridSlotPlan plans[3];
+    NkSteamGridSlot slot_order[3] = {
+        NK_STEAM_GRID_SLOT_ICON,
+        NK_STEAM_GRID_SLOT_WIDE,
+        NK_STEAM_GRID_SLOT_HERO
+    };
+    NkSteamStatus fail_status = NK_STEAM_OK;
+    if (result == NULL) result = &local_res;
+    memset(result, 0, sizeof(*result));
+    result->app_id = app_id;
+
+    if (grid_dir == NULL || grid_dir[0] == '\0' || strlen(grid_dir) >= sizeof(result->grid_dir) ||
+        app_id == 0u ||
+        (overwrite != NK_STEAM_GRID_KEEP_EXISTING &&
+         overwrite != NK_STEAM_GRID_FAIL_IF_EXISTS &&
+         overwrite != NK_STEAM_GRID_OVERWRITE)) {
+        grid_set_text(result->detail, sizeof(result->detail),
+                      "Steam artwork folder or app ID is invalid");
+        return NK_STEAM_ERR_ARGUMENT;
+    }
+    grid_set_text(result->grid_dir, sizeof(result->grid_dir), grid_dir);
+
+    if (steam_running) {
+        grid_set_text(result->detail, sizeof(result->detail),
+                      "Steam is running; artwork was left unchanged");
+        return NK_STEAM_ERR_STEAM_RUNNING;
+    }
+
+    if (art == NULL) return NK_STEAM_OK;
+
+    fail_status = grid_validate_png(art->icon0_png, art->icon0_size, NK_STEAM_GRID_MAX_BYTES,
+                                    "ICON0.PNG", result->detail, sizeof(result->detail));
+    if (fail_status != NK_STEAM_OK) return fail_status;
+    fail_status = grid_validate_png(art->pic1_png, art->pic1_size, NK_STEAM_GRID_MAX_BYTES,
+                                    "PIC1.PNG", result->detail, sizeof(result->detail));
+    if (fail_status != NK_STEAM_OK) return fail_status;
+
+    memset(plans, 0, sizeof(plans));
+    plans[0].slot = slot_order[0];
+    plans[0].data = art->icon0_png;
+    plans[0].size = art->icon0_size;
+    plans[1].slot = slot_order[1];
+    if (art->icon0_png != NULL && art->icon0_size > 0u) {
+        plans[1].data = art->icon0_png;
+        plans[1].size = art->icon0_size;
+    } else {
+        plans[1].data = art->pic1_png;
+        plans[1].size = art->pic1_size;
+    }
+    plans[2].slot = slot_order[2];
+    plans[2].data = art->pic1_png;
+    plans[2].size = art->pic1_size;
+
+    return grid_write_plans(grid_dir, app_id, plans, 3u, overwrite, result);
 }
 
 static bool steam_build_grid_dir(const char *shortcuts_path, char *grid_dir, size_t cap) {
@@ -1579,7 +1600,7 @@ static void grid_keep_usable(const uint8_t **data, size_t *size, const char *lab
     char why[160];
     if (*data == NULL && *size == 0u) return;
     why[0] = '\0';
-    if (grid_validate_png(*data, *size, label, why, sizeof(why)) == NK_STEAM_OK) return;
+    if (grid_validate_png(*data, *size, NK_STEAM_GRID_MAX_BYTES, label, why, sizeof(why)) == NK_STEAM_OK) return;
     *data = NULL;
     *size = 0u;
     if (skipped[0] != '\0') (void)grid_append_text(skipped, skipped_cap, "; ");
@@ -1737,4 +1758,81 @@ NkSteamStatus nk_steam_add_for_account_with_art(const char *root, const char *ac
     }
     free(prior_vdf);
     return st != NK_STEAM_OK ? st : vdf_status;
+}
+
+/* Whether Steam's list names `icon_path` as an "icon" value: Steam shows a shortcut's icon from
+ * that field alone, so a file no entry names would never show. */
+static bool steam_list_names_icon(const char *shortcuts_path, const char *icon_path) {
+    static const char k_key[] = "\x01icon";   /* the string type byte, then the key and its NUL */
+    const size_t key_len = sizeof(k_key);
+    const size_t path_len = strlen(icon_path) + 1u;
+    uint8_t *vdf = NULL;
+    size_t len = 0u;
+    bool found = false;
+    if (!grid_read_bounded_file(shortcuts_path, NK_STEAM_VDF_MAX_BYTES, &vdf, &len)) return false;
+    for (size_t i = 0u; !found && len >= key_len + path_len && i <= len - key_len - path_len; ++i) {
+        found = memcmp(vdf + i, k_key, key_len) == 0 &&
+                memcmp(vdf + i + key_len, icon_path, path_len) == 0;
+    }
+    free(vdf);
+    return found;
+}
+
+NkSteamStatus nk_steam_write_grid_picture(const char *root, const char *account_id,
+                                          const NkSteamShortcut *shortcut, NkSteamGridSlot slot,
+                                          const uint8_t *png, size_t png_size,
+                                          NkSteamRunningFn running,
+                                          NkSteamGridOverwrite overwrite,
+                                          NkSteamGridResult *result) {
+    static const char *const k_other[] = {".jpg", ".jpeg"};
+    NkSteamGridResult local;
+    NkSteamAccount account;
+    GridSlotPlan plan;
+    char grid_dir[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    NkSteamStatus st;
+    uint32_t app_id;
+
+    if (result == NULL) result = &local;
+    memset(result, 0, sizeof(*result));
+    if (root == NULL || !root[0] || account_id == NULL || !all_digits(account_id) ||
+        strcmp(account_id, "0") == 0 || strlen(account_id) >= sizeof(account.id) ||
+        shortcut == NULL || shortcut->exe == NULL || shortcut->app_name == NULL ||
+        nk_steam_grid_slot_suffix(slot) == NULL ||
+        (overwrite != NK_STEAM_GRID_FAIL_IF_EXISTS && overwrite != NK_STEAM_GRID_OVERWRITE)) {
+        return NK_STEAM_ERR_ARGUMENT;
+    }
+    if (running != NULL ? running() : nk_steam_client_running()) return NK_STEAM_ERR_STEAM_RUNNING;
+    st = nk_steam_grid_check_picture(png, png_size);
+    if (st != NK_STEAM_OK) return st;
+    st = resolve_account(root, account_id, &account);
+    if (st != NK_STEAM_OK) return st;
+    if (!steam_build_grid_dir(account.shortcuts_path, grid_dir, sizeof(grid_dir))) {
+        return NK_STEAM_ERR_ARGUMENT;
+    }
+    app_id = steam_resolve_written_app_id(account.shortcuts_path, shortcut);
+    result->app_id = app_id;
+    grid_set_text(result->grid_dir, sizeof(result->grid_dir), grid_dir);
+    if (!nk_steam_grid_slot_path(grid_dir, app_id, slot, path, sizeof(path))) {
+        return NK_STEAM_ERR_ARGUMENT;
+    }
+    if (slot == NK_STEAM_GRID_SLOT_ICON && !steam_list_names_icon(account.shortcuts_path, path)) {
+        return NK_STEAM_ERR_NOT_FOUND;
+    }
+    for (size_t i = 0u; i < sizeof(k_other) / sizeof(k_other[0]); ++i) {
+        char other[NK_MAX_PATH];
+        const size_t stem = strlen(path) - strlen(".png");
+        if (stem + strlen(k_other[i]) >= sizeof(other)) return NK_STEAM_ERR_ARGUMENT;
+        memcpy(other, path, stem);
+        memcpy(other + stem, k_other[i], strlen(k_other[i]) + 1u);
+        if (!nk_platform_path_missing(other)) {
+            grid_set_text(result->failed_path, sizeof(result->failed_path), other);
+            return NK_STEAM_ERR_UNSUPPORTED;
+        }
+    }
+    memset(&plan, 0, sizeof(plan));
+    plan.slot = slot;
+    plan.data = png;
+    plan.size = png_size;
+    return grid_write_plans(grid_dir, app_id, &plan, 1u, overwrite, result);
 }

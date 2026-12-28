@@ -98,11 +98,11 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   texture pack rows are the last rows of Picture.
 - **Render scale while you play.** In an Enhanced or Ace game on the Vulkan renderer, pause and open **Settings**:
   **Render scale** changes the internal resolution, 1x to 4x, with no restart. You see it when you resume: the paused
-  picture stays as it was. The game keeps the scale you picked: it starts with it next time, and its Enhanced options
-  page shows it as **Render scale**, where **Library** goes back to the Resolution row's or the graphics preset's. With
-  **Performance mode** on, a game starts at 1x and a scale you pick while you play lasts until you close the game. If
-  the graphics card cannot make the larger pictures, the scale stays as it was and the row says to try a lower one. An
-  Authentic game has no such row
+  picture stays as it was. In a room, where the game goes on behind the menu, you see it at once. The game keeps the
+  scale you picked: it starts with it next time, and its Enhanced options page shows it as **Render scale**, where
+  **Library** goes back to the Resolution row's or the graphics preset's. With **Performance mode** on, a game starts at
+  1x and a scale you pick while you play lasts until you close the game. If the graphics card cannot make the larger
+  pictures, the scale stays as it was and the row says to try a lower one. An Authentic game has no such row
   ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
 - **Loading speed.** Under **Settings > Enhanced > Advanced**, choose **Automatic** to fast-forward through
   detected silent disc loads. You can set it for the library or override it for one game. It works in Enhanced
@@ -205,12 +205,14 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
 - **Texture packs (Texture pack).** Experimental. A part of Enhanced and Ace, off by default and in no graphics preset. On a
   game's Enhanced page, **Texture pack folder** picks the folder of a pack you made or downloaded for that game (a folder
   that holds a `textures.zip` is read from that ZIP, and a pack in a memory stick's `PSP/TEXTURES/<disc ID>` is found from
-  the stick's folder), and turns **Texture pack** on for it; the row shows the folder's name and how many textures it lists. Packs use the
-  layout PSP emulators read (a `textures.ini` and hash-named PNG or DDS files), and Nakagawa doesn't come with any. A pack whose folder,
+  the stick's folder), and turns **Texture pack** on for it; the row shows the folder's name and how many textures it lists.
+  **Add a texture pack (.zip)** takes a pack's ZIP instead and keeps a checked copy under
+  `texture-packs/<disc ID>` in the data folder ([how it works](YOUR_OWN_GAMES.md#texture-packs)). Packs use the
+  layout PSP emulators read (a `textures.ini` and hash-named PNG or DDS files), and Nakagawa ships none. A pack whose folder,
   ZIP or `textures.ini` cannot be read, or whose `[games]` section lists other games only, is refused with the reason,
   before it is stored and again before each launch, where **Play without the pack** starts that run without it. An image the pack lists that is missing or does not decode is
   skipped on its own, and that texture is drawn as the game made it.
-  The launch line carries `texpack=on` and the folder travels as `SR_TEX_REPLACE`. It changes the frames the game
+  The launch line carries `texpack=on` and `SR_TEX_REPLACE` names the folder or ZIP. It changes the frames the game
   can read back ([section 11.3.4](ENHANCEMENT_CONTRACT.md#1134-texture-replacement-texpackon)); the rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1012-texture-replacement), and how to use one is in
   [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md#texture-packs).
@@ -221,6 +223,12 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   declared and draws as before. The launch line carries `shadow=soft`. It changes the frames the game can read back
   ([section 11.3.13](ENHANCEMENT_CONTRACT.md#11313-soft-shadows-shadowsoft-not-yet-admitted)); the rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1023-soft-shadows).
+- **Smooth lines.** A part of Ace only, off by default and in no graphics preset: Settings > Enhanced offers it as
+  **Smooth lines** (On or Off), for the library or for one game. At a render scale above 1x it draws a slanted line as
+  one straight strip, one PSP pixel wide, instead of a stair of squares; horizontal and vertical lines stay as they are.
+  The launch line carries `lines=smooth`. It changes the frames the game can read back
+  ([section 11.3.14](ENHANCEMENT_CONTRACT.md#11314-smooth-lines-linessmooth)); the rules are in
+  [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1029-smooth-lines-linessmooth).
 - **Unclipped sound.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced
   offers it as **Unclipped sound** (On or Off), for the library or for one game, and the launch line carries it as
   `peak=limit`. Some games add up more sound than the PSP's 16-bit mix can hold, and the PSP cuts the peaks off;
@@ -321,7 +329,7 @@ folder. The `saves` folder holds:
 | `Memory Stick/` | the shared stick; its `PSP/SAVEDATA` holds saves for games using this stick |
 | `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. The first shared-stick copy leaves these originals intact. An older player can still read and write them; changes do not sync between these folders and the shared stick. When an older player saves into one after the copy, or makes a new one for a game it had not played before, Nakagawa says so when it starts and marks the game in the library, with the date of that save, and the game's **Saves** page offers **Bring in** ([#4585](https://github.com/Jstar269/nakagawa-recomp/issues/4585)) |
 | `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, a file whose name is a folder in another old folder, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active, or that you set aside |
-| `.<DISC_ID>-remove-<date>`, which your file manager may hide | what is left of a game's saves when a removal with them stopped or couldn't finish: all of them, or only a part when the deletion had begun. The backup made before the removal has them all, unless you chose to delete without one (from an unpacked disc copy they are in `data/games/.<DISC_ID>-memstick-remove-<date>` instead) |
+| `.<DISC_ID>-remove-<date>`, which your file manager may hide | a game's saves while a removal deletes them. If Nakagawa or the PC stops then, the next start puts them all back, or, once their deletion has begun, deletes the rest and says so in the library. It deletes only when the backup made before the removal is still there and reads whole, or you chose to go without one. If it isn't, or something else is unclear, it deletes nothing and names the folder. The folder also stays when a save in it couldn't be deleted. You can delete it yourself (from an unpacked disc copy they are in `data/games/.<DISC_ID>-memstick-remove-<date>` instead) |
 | `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
 | `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
 
@@ -331,6 +339,9 @@ runs out, a game that saves gets the PSP's "no free space" error and shows its o
 longer need from the folder, or free up space on the drive, then save again. A game sees at most 2 GB, because
 some games misread a larger stick as full, so the free space a game shows can be less than there really is.
 
+**How full it is.** A game's **Saves** page says how much of the shared stick is used, for all games together.
+With less than 512 MB left, on the stick or on its drive, the page says so and names the largest folders.
+
 **A save the game can't use.** A stop in the middle of a save, or files changed by another program, can leave a save
 that Nakagawa can't recover. The game then can't load or save it. Nakagawa keeps every file, and says so in the game
 and again in the library after you quit. The game's **Saves** page then offers **Set this save
@@ -339,6 +350,14 @@ folder, unchanged, to `Kept copies/<DISC_ID>-aside-<date>/PSP/SAVEDATA/`, so the
 that still uses its own folder, as on Android, `<DISC_ID>-aside-<date>` is beside that folder. Nothing is deleted.
 A save that another game uses too can't be set aside. An encrypted save, or one whose `PARAM.SFO` can't be read, is
 also left unchanged, but only a message in the game says so: the library and the **Saves** page don't show it.
+
+**A save you were never shown.** A game's save list can show a save as "Unavailable" when it can't be read at that
+moment. If you save there anyway, Nakagawa keeps the old save beside the new one, in the same folder under
+`PSP/SAVEDATA`: files named `.nakagawa-kept-replaced-<file>`, then `.nakagawa-kept-replaced.2-<file>` and so on. The
+files with one number belong to one save. The first copy and the newest three stay. When there are more, one between
+them is deleted, and the game window says so. To get a save back, close the game, back up the folder, and give the
+files of one number their old names. Backups and **Remove from library** treat the copies as part of the save
+([#6008](https://github.com/Jstar269/nakagawa-recomp/issues/6008)).
 
 **One game at a time.** A game holds the stick while it runs. Starting another game, from this or
 another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_USE` and names the game
@@ -467,7 +486,9 @@ again. The shortcut starts the player executable with `--launch-title=<disc ID>`
 starts that game without opening the player's window and waits for it to end, so Steam shows it as running. When two images in your
 library share a disc ID (a retail disc and its translation), the value also names the image, `<disc ID>:<SHA-1>`; a
 player started with `--user-data-root` passes that folder on too. Start Steam afterwards to find the game in your
-library; no restart is needed.
+library; no restart is needed. A game started from its shortcut, or with `--launch-title` from another launcher, has no
+[achievements](ONLINE_FEATURES.md#retroachievements) and sets no Discord status yet: start it with **Play** in the
+player for those ([#5660](https://github.com/Jstar269/nakagawa-recomp/issues/5660)).
 
 This works on your system only and makes no network call or download. On Windows, Steam's folder comes from the
 current user's registry setting. On Linux, it checks `$HOME/.local/share/Steam` and `$HOME/.steam/steam`; it does not
@@ -540,15 +561,22 @@ A build that was stopped can also leave a small folder `nakagawa-build-…` in `
 has a name such as `Łukasz` or `O'Brien`. It holds only links to folders, and the next such build removes it. One
 from a 3DS build is named `nakagawa-build-for-…`, and the next 3DS build of the same game removes it.
 
-Before play, Nakagawa backs up the saves shown on the game's **Saves** page if they changed
-since the last automatic backup. On the shared Memory Stick these are only this game's saves,
-the ones **Back up saves** on that page takes, so another game's saves never start or fill one.
+Before play, Nakagawa backs up the game's saves if they changed since the last automatic backup.
+On the shared Memory Stick these are only this game's saves, so another game's saves never start or
+fill one. Files that a disc game installed in `PSP/GAME` are not in it: the game can copy them from its
+disc again. A homebrew program's own folder there is in it, because it holds the program's saves;
+when it is too big for a backup, the library says that the automatic backup failed.
+A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's folders in
+`PSP/GAME` when they fit beside the saves; one that doesn't is left out and named. **Remove from library**
+never deletes a folder that is too big for a backup, also when you chose **Delete without a backup**: it stays on the
+shared stick, and the message names it.
 **Settings > Game > Auto save backups** keeps five versions per game by
 default. Use **−** and **+** to choose **Off** or one to twenty versions. **Off** stops taking and rotating
 automatic backups. Only **Before play**
 backups count toward this limit. To recover an older version, open the game's **Saves** page,
 find the backup in the list and choose **Restore**. If a backup fails, the game still starts
-and the Library shows a notice. A developer launch using a different Memory Stick folder
+and the Library shows a notice. A save that another program changes during the backup, also on the
+second try, fails it, and the developer log names the file. A developer launch using a different Memory Stick folder
 uses its own saves and skips the automatic backup. If that folder holds files and automatic
 backups are enabled, the developer log records `SAVE_BACKUP_SKIPPED`.
 
@@ -1109,7 +1137,7 @@ For automated or pre-loaded runs that require installed game data:
   record (`<saves>/.nakagawa-claims/<DISC_ID>.json`, #2744). The runtime
   writes into it, names only, the savedata game names of saves the game wrote
   (never one it only read) and the `ms0:` files
-  outside `PSP/SAVEDATA` that the game creates. Unset or empty, nothing is
+  outside `PSP/SAVEDATA` that the game creates or renames from its own. Unset or empty, nothing is
   recorded.
 - Legacy hierarchical trees under `fs/` are no longer listed or auto-migrated;
   a read-open miss may import a legacy flat `fs/` file once into the unified
@@ -1515,10 +1543,13 @@ with no options it opens the launcher window and your usual library.
 - **Everything in one folder:** RecompLauncher passes its own data folder (`recompdata` in the game's folder) as
   `--user-data-root`, so the library, builds, settings (`config\settings.json`), saves (`saves\`), logs (`logs\`)
   and cheats (`cheats\UCUS98701.ini`) stay there, separate from the library of a Nakagawa you start yourself.
-- **Settings in RecompLauncher:** the window, internal resolution (1x to 4x), picture scaling, V-Sync, the play mode
-  (Authentic, Enhanced or Ace), Widescreen, texture filtering and supersampling are the player's own settings,
-  written into that `settings.json`; the player reads them when the game starts. RecompLauncher also turns off the
-  player's update check at start, since it brings each release itself.
+- **Settings in RecompLauncher:** the window, internal resolution (1x to 4x, in Enhanced and Ace), picture scaling,
+  V-Sync, the play mode (Authentic, Enhanced or Ace), Widescreen, texture filtering and supersampling are the
+  player's own settings, written into that `settings.json`; the player reads them when the game starts.
+  RecompLauncher also turns off the player's update check at start, since it brings each release itself. It keeps the
+  play mode itself, so its file says `authentic_draws_at_1x` from the start and nobody is moved out of Authentic there:
+  who played in Authentic at 2x or more in v0.1.0 gets the PSP's own 480x272 after the update, and chooses Enhanced for
+  the higher resolution.
 - `tools/test_recomplauncher_manifest.py` checks the file against the player's options, folders and settings.
   `NK_RECOMPLAUNCHER_SCHEMA=<downloaded schema.json>` adds the full check against
   [the schema](https://recomplauncher.com/schema/recomplauncher.json); tests never download it.
@@ -1929,8 +1960,20 @@ Keyboard controls mirror a PSP layout: `X` = Cross/confirm, `Z` = Circle/back, `
 `S` = Triangle, `Q`/`W` = L/R, Enter = Start, Shift = Select, and arrow keys = D-pad. The analog stick is
 `I` (up), `K` (down), `J` (left) and `L` (right); the arrow keys do not move it.
 SDL3 gamepads use the south/east/west/north face buttons as Cross/Circle/Square/Triangle.
+In Nakagawa's own menus the bottom (south) button selects and the right (east) one goes back; **Menu select** in
+**Settings** > **Controller and keyboard** swaps the two there. Games and the PSP's own dialogs don't change.
+A controller that SDL has no layout for does nothing at first. Connect it, open the same page and choose **Set up this
+controller**: Nakagawa asks for its buttons, triggers and sticks one by one, and you skip what it lacks. After the first
+two buttons the controller can do that itself: hold the bottom button to skip, or the right one to cancel. The layout is
+kept in `gamecontrollerdb.txt` in the settings folder and works in the launcher and in games; **Set up again** replaces
+it. The file has SDL's own mapping format, so you can add lines from elsewhere: a line that can't be used is named in
+the log, and a file over 4 MB is not read.
+**Second stick** on that page gives each direction of the stick that doesn't move the PSP stick a PSP button; it is off at
+first. With **Keyboard** shown, **Mouse aim** lets the mouse move the PSP stick or press those same buttons. The game
+then keeps the pointer until you pause it with Esc or F1. A game built before this must be rebuilt to use the buttons.
 Short presses are latched until one PSP controller sample consumes them, so normal taps work
-even while a frame is slow.
+even while a frame is slow. On Windows, Settings shows an Xbox Elite Series 2 on a USB cable as
+"Xbox One Controller", because Windows gives Nakagawa the same ID for it as for other Xbox One controllers.
 
 The full `make verify` command needs external trace data that is not in the repository. Missing `CODEGEN_ORACLE`, `MICROTEST_MODULE`, or `MICROTEST_ORACLE` inputs report `NOT_RUN` with a non-zero result. The hardware differential gate is optional: with neither `PSP_HARDWARE_TRACE` nor `LOCAL_COSIM_TRACE` it reports `NOT_RUN` without changing the result, supplying only one fails, and a matching pair reports `STRICT_V2_AGREEMENT` from the traces' own tier metadata, which is not device attestation. Legacy v1 and `PPSSPP_CORROBORATIVE` traces are corroborative only for hardware evidence.
 
@@ -2186,6 +2229,60 @@ engine, the public reference for the format (lineage in
 [`src/core/PROVENANCE.md`](../src/core/PROVENANCE.md)). It is PPSSPP-derived, not measured on a
 PSP, and the log says so once per run, at the first VBLANK that applies a cheat.
 
+### Mods: your own files in place of the disc's
+
+A mod or a fan translation can replace a game's data files without a change to the disc image
+([#6047](https://github.com/Jstar269/nakagawa-recomp/issues/6047)). This is Experimental, and the launcher has no list of
+mods yet: two environment variables, set before the launcher or the game starts, turn mods on. With `SR_MODS` unset
+or empty, nothing here runs and the disc is read as before.
+
+- `SR_MODS_DIR` is the folder that holds the game's mods.
+- `SR_MODS` names the mods that are on, by folder name, with `/` between them and the uppermost first:
+  `Better text/New music`.
+
+**What a mod looks like.** A mod is a folder that holds files under the same paths as on the disc:
+
+```text
+<SR_MODS_DIR>/Better text/PSP_GAME/USRDIR/text/menu.bin
+<SR_MODS_DIR>/Better text/README.txt                      (not looked at)
+```
+
+Upper and lower case do not count. What lies beside `PSP_GAME` in the mod's folder is left alone, and so are files whose
+name starts with a dot, `Thumbs.db` and `desktop.ini`. A file may be shorter or longer than the disc's. When two mods hold
+the same file, the upper one's is used, and the log says so.
+
+**Never share a game's own files.** A mod you pass on must hold only what its author made. The game's files belong to its
+publisher, a changed copy of one included, and this project neither hosts nor links them.
+
+**A mod is used whole or left out whole**, with the reason in the log on a line that starts `DISC_MODS:` and, in the
+game's window, in a message. The game starts either way. A mod is left out when one of its files
+
+- is not on this disc, or can't be read;
+- is a link, or has a name that no disc file can have;
+- replaces a program (`PSP_GAME/SYSDIR`, a PRX or another ELF file) or `PARAM.SFO`: Nakagawa has translated the game's
+  programs already, so a changed one would not run;
+- is protected (PGD) while the disc's is not, or the other way round;
+- is also rewritten by an enhancement package that is on, such as the game's 60 FPS one;
+- is 2 GiB or larger, or replaces a file the disc keeps in several pieces, under two names, or, for an `.xb` archive, that
+  the runtime reads from the game's unpacked data (`SR_DATAROOT`).
+
+**What the game sees** is a rebuilt disc. A file that fits in the sectors of the disc's file keeps its place, with
+zeros after its last byte. A longer one gets new sectors after the end of the disc. The folders on the disc name the new
+sizes and places, so a path, a folder's list, a sector name (`sce_lbn`) and the raw UMD device all give the same bytes.
+One case can't work: a game that keeps sector numbers of its own, in its program or in a file, does not find a file that
+moved. It goes on reading the disc's file there, and the log says so once for that file. Keep such a file no longer than
+the disc's sectors for it.
+
+**Leave the folder alone while the game runs.** A file that is changed or removed then fails its reads, and a message
+names the mod. The game never gets the disc's bytes in its place, because it may have read a part of the file already.
+A change is seen by the file's size and its time of change. A program that writes into the file and sets both back as
+they were is not noticed, and the game then reads the new bytes.
+
+**Some starts run without mods**, and the log and a message say why: Online play and Local play, because there everyone
+plays the original game; recordings, replays and save states, because they have to work without a folder beside them; and
+acceptance runs. A game started with `SR_MODS` set earns no
+[achievements](ONLINE_FEATURES.md), as with cheats.
+
 ### Public synthetic verification routes
 
 These routes verify the toolchain and the pipeline without any proprietary game
@@ -2349,7 +2446,8 @@ runtime can make is listed below, and each is opt-in and off by default.
 | Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default). **Yes** to "Tell me when a newer version is out?", which the player asks once, turns it on and checks right away; no answer means off, and Android doesn't ask | That button, that switch, and that question |
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
-| Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached | That switch, and **Refresh cover art** (Settings > Build tools and cache) |
+| Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached, and once for each verified disc when you select **Refresh cover art** | That switch, and **Refresh cover art** (Settings > Build tools and cache), which asks for nothing while the switch is off |
+| Steam artwork | `www.steamgriddb.com` for the search and the lists, `cdn2.steamgriddb.com` for a picture (HTTPS) | Only while **Get Steam artwork from SteamGridDB** is on with your own API key, and then one request for each press on the **Find artwork** page of **Add to Steam**: **Search**, a game, a picture | **Settings > Online and developer > Get Steam artwork from SteamGridDB**, off by default |
 | Show news | `raw.githubusercontent.com` (HTTPS) | The first time you open About after turning **Show news** on or starting with it on, and when you select **Refresh** in the News card | **Settings > Online and developer > Show news**, off by default |
 | Online play (ad hoc relay) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
@@ -2378,7 +2476,7 @@ credential store refuse sign-in. Nakagawa identifies a game by hashing the raw `
 this check. Game files, saves and guest memory stay on this PC. Offline unlocks wait in an owner-only file
 under the player data folder until they can be submitted. The file names its account by a tag (a hash of
 the account name, not the name), and only that account's session sends its unlocks: **Sign out** discards
-the unlocks still waiting, and unlocks another account left are discarded and reported, never sent for
+the unlocks still waiting, after asking you first, and unlocks another account left are discarded and reported, never sent for
 the account now signed in. A queue file that cannot be read is kept beside itself as
 `unlock-queue.bin.unreadable`, never written over. An unlock the server refuses leaves the file and is
 reported on the **RetroAchievements** account line. When the sign-in at start cannot reach the server, the stored token is
@@ -2504,6 +2602,35 @@ then the pinned file the list names (today
 full `https://` address on that host is followed, at most five times for each request; any other
 redirect is refused. Nothing is uploaded, and nothing repeats on its own.
 
+**Get Steam artwork from SteamGridDB** (Settings > Online and developer, off by default;
+[#2810](https://github.com/Jstar269/nakagawa-recomp/issues/2810)) lets **Find artwork**, on a game's **Add to
+Steam** page, look for pictures on SteamGridDB. Its settings page names both hosts and what each receives, and
+asks for your own SteamGridDB API key; the project ships none. Three kinds of request exist, each from one press
+and each named `NakagawaRecomp/SteamArtwork`:
+
+- **Search** asks `https://www.steamgriddb.com/api/v2/search/autocomplete/` for the text shown on the page: the
+  game's title, its disc ID or what you typed instead.
+- Choosing a game asks the same host for that game's pictures of one kind (cover, wide cover, background, logo or
+  icon), by SteamGridDB's number for the game. It asks for still PNG pictures and for no adult or joke ones.
+- Choosing a picture loads that one picture from `https://cdn2.steamgriddb.com`. No other picture and no
+  thumbnail is loaded.
+
+Your key goes with the first two, in the `Authorization` header, never in an address, and never to
+`cdn2.steamgriddb.com`. Both also get this program's name, `NakagawaRecomp/SteamArtwork`, and see your IP address. No
+game file, save, path or Steam account is sent. A redirect is refused, and so is a picture address on any
+other host. An answer is at most 1 MiB, a picture at most 8 MiB, 4096 pixels a side and 8,388,608 pixels in all.
+**Cancel** drops the request on its way.
+On Windows the key is kept in Windows Credential Manager once you turn the setting on; a key you typed before that
+is gone when Nakagawa closes. A new key takes the place of the one kept there, also while the setting is off. The
+page says that your key is kept only when Credential Manager gives it back. Elsewhere Nakagawa has no key store, so it
+keeps the key in memory until it closes and asks again the next time. The key is never written to `settings.json`, a
+log or a problem report. **Remove key** and a factory reset delete it.
+
+A picture you choose is written to Steam's own artwork folder on this device, only while Steam is closed. When
+Steam already has a picture there, Nakagawa asks before it replaces it; a `.jpg` in that place is left alone.
+Without the setting, a key or a connection, the page says what is missing, and the game's own pictures work as
+before.
+
 **Show news** fetches a short list of project news from
 `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json`. The request is a GET
 with the fixed user agent `NakagawaRecomp/News` and no cookie, ID or information about your device or games.
@@ -2515,7 +2642,8 @@ no HTTPS transport for the news, such as Android today, does not offer the switc
 connection either. While a game runs, the player passes three things to the Discord app on this
 PC through Discord's local named pipe (`discord-ipc-0` to `discord-ipc-9`): the game's title as
 the library shows it (for a disc that names no title, the catalog name of a known game or
-`PSP Title (<ID>)`), the play mode (Authentic, Enhanced or Ace) and when the game started, with
+`PSP Title (<ID>)`), the play mode (Authentic, Enhanced or Ace; left out for an Authentic game with cheats on) and
+when the game started, with
 the player's process ID, which Discord's protocol needs. The Discord app then shows them on your
 profile, so Discord learns which game you play. Nothing else
 is sent: no path, save, user name or game memory. If Discord isn't running, the player tries
@@ -2581,14 +2709,22 @@ below 1 byte per second for 30 seconds. The speed limit can also apply while wai
 With a synchronous DNS resolver, the lookup can exceed the connection timeout. The player checks for
 cancellation between libcurl calls, so a synchronous lookup can also delay cancellation until it returns.
 The same
-transport carries **Download cover art**, the Online play server list and player count, **Download cheat database** and
-**Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
+transport carries **Download cover art**, Steam artwork, the Online play server list and player count, **Download
+cheat database** and **Show news** on Linux, each under the control the table names; it sends no POST, so
+RetroAchievements stays on Windows.
+
+Covers are kept in `cache/cover-art` in the data folder, each as `<SHA-1 of the disc>.png`. **Refresh cover art**
+downloads every cover again and replaces an old one only when a whole, undamaged picture has arrived, so a refresh
+without a connection loses nothing. **Performance mode** downloads no covers, so it holds a refresh back too. To use a
+picture of your own, save it as a PNG under that name: while the switch is on the player shows it, and it never replaces or deletes it. The `.png.sha256` file beside a downloaded cover is how the player tells the two
+apart. A cover from v0.0.4 has no such file, so it is treated as your own unless the download is still the same picture.
+The developer log says what each cover's download gave.
 
 There is no telemetry or crash upload. The `network_mode` entry in
 `settings.json` is reserved and always reads `"offline"`; a build treats any other value as
 offline. `tools/test_prereq_fetcher.py` fails if shipped code outside the explicit egress allowlist
 (`package_builder.c`, `prereq_fetcher.py`, opt-in `nk_adhoc_relay_client.c` and the other modules it
-names) uses a network API, if a pinned download, update check, cover art host, shipped relay preset or
+names) uses a network API, if a pinned download, update check, cover art host, Steam artwork host, shipped relay preset or
 other opt-in feature names a host or port not listed in this section, or if new code calls the native
 download transport without adding its own documented opt-in.
 
@@ -2835,8 +2971,8 @@ refresh rates for `about.txt`. The command does not upload the report.
 
 | File in the ZIP | What it is |
 | --- | --- |
-| `about.txt` | Nakagawa version and source commit, tools version, OS, CPU, GPU and driver, RAM, title id and region, package state, and every file here with its size |
-| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title). A run started from the command line with `--launch-title` or `--launch-index`, or with `--launch-now --headless-launch`, keeps its log there too once it ends or is stopped (a windowed `--launch-now` opens the launcher and is kept as a run started there). When that log cannot be written, the player prints a warning naming the run's `cache/player-boot-*.events` file, which still holds the output. On Windows a start with no console prints to `logs/player-output.txt`, so when the logs folder itself is unusable the warning is lost; only a windowed `--launch-title` start, such as a Steam shortcut, also shows it in a box ([#4201](https://github.com/Jstar269/nakagawa-recomp/issues/4201)) |
+| `about.txt` | Nakagawa version and source commit, tools version, OS, CPU, GPU and driver, RAM, display refresh rate, whether the PC runs on its battery, title id and region, package state, and every file here with its size |
+| `logs/game-<DISC_ID>-last.txt` and `-prev.txt` | The title's last two runtime logs (without `--title`, the two newest of any title). Before export, each local runtime log is capped at 16 MiB. For a longer run, the local log keeps the first and latest parts with one `[nakagawa] OUTPUT_CUT:` line between them ([the bound](RUNTIME_PACKAGING_ARCHITECTURE.md#a-games-output-and-its-bound)). A run started from the command line with `--launch-title` or `--launch-index`, or with `--launch-now --headless-launch`, keeps its log there too once it ends or is stopped (a windowed `--launch-now` opens the launcher and is kept as a run started there). When that log cannot be written, the player prints a warning naming the run's `cache/player-boot-*.events` file, which still holds the output. On Windows a start with no console prints to `logs/player-output.txt`, so when the logs folder itself is unusable the warning is lost; only a windowed `--launch-title` start, such as a Steam shortcut, also shows it in a box ([#4201](https://github.com/Jstar269/nakagawa-recomp/issues/4201)) |
 | `logs/developer-log.txt`, `logs/player-output.txt` | The launcher's logs |
 | `settings/*.json` | The `.json` files directly in the player's settings folder; a value under a key named like a token, secret or password is replaced |
 | `flight-recorder-summary.json` | The newest `flight-recorder*.json`'s scalar fields and the size of each list; never its events or memory |

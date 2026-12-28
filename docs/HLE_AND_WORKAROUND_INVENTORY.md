@@ -392,7 +392,7 @@ Semantic handler census: **765** handlers across **33** API families, covering *
 - **`h_AudioSRCChRelease`** (`sceAudio`): `sceAudioSRCChRelease` (0x5c37c0ae)
   - Limitation: PSP-HLE-AUDIO-SRC-001 measured 0 after output and 0x80260008 without a reservation. It did not check the queue. With samples queued, release returns 0x80268002 and keeps the slot (PSPAutotests tests/audio/output2/release.expected, 49ed32cd, corroboration only, #5799). Refusing another API's reservation is unmeasured.
 - **`h_AudioSRCChReserve`** (`sceAudio`): `sceAudioSRCChReserve` (0x38553111)
-  - Limitation: PSP-HLE-AUDIO-SRC-001 measured slot checks, counts 0, 65 and 4096, 48000 Hz and formats 1 and 4. PSPAutotests tests/audio/output2/{reserve,frequency}.expected (59f23c04) shows 17..4111 ignoring bit 31, nine rates, 0 as 44100 Hz, 0x8026000a for bad rates and 0x80000104 for invalid formats except 4. Error precedence is unmeasured (#5800)
+  - Limitation: PSP-HLE-AUDIO-SRC-001 measured a busy slot (0x80268002, including Output2), counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz and formats 1 (0x80000104) and 4 (0x80000003). PSPAutotests tests/audio/output2/{reserve,frequency}.expected (59f23c04) shows 17..4111 ignoring bit 31, nine rates, 0 as 44100 Hz, 0x8026000a for bad rates and 0x80000104 for invalid formats except 4. Error precedence is unmeasured (#5800)
 - **`h_AudioSRCOutputBlocking`** (`sceAudio`): `sceAudioSRCOutputBlocking` (0xe0727056)
   - Limitation: PSP-HLE-AUDIO-SRC-001 measured 0x80260008 without a reservation and the sample count for a played block. A NULL buffer drains the queue and returns 0 (PSPAutotests tests/audio/sceaudio/output.expected, 49ed32cd, corroboration only, #5800). The volume bound 0xFFFFF (PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the unreadable buffer result are unmeasured. Other rates use a band-limited converter to the 44100 Hz mixer (#339).
 - **`h_AudioSetChannelDataLen`** (`sceAudio`): `sceAudioSetChannelDataLen` (0xcb2e439e)
@@ -909,8 +909,10 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Limitation: priority selects queued host requests, but PSP priority ordering and its interaction with callbacks are not hardware-measured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
 - **`h_IoChdir`** (`sceIo`): `sceIoChdir` (0x55f4717d)
-  - Limitation: the modeled current directory is per-thread and resolves contained Memory Stick paths; PSP behavior for other devices is not established
+  - Limitation: the modeled current directory is per-thread; the disc and the unpacked files take the Memory Stick's rule for '.' and '..', and PSP behavior for other devices, and for a path that climbs above its device, is not established
+  - Evidence: PSPAutotests tests/io/cwd/cwd.expected (recorded on a PSP): on ms0, '.', '..' and repeated slashes are resolved, and a missing folder is an error
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
+  - Evidence: tests/native/hle_thread_selftest.c:test_folder_calls_agree_between_places
 - **`h_IoChstat`** (`sceIo`): `sceIoChstat` (0xb8a740f4)
   - Limitation: only the mode field is supported; attribute, size, and timestamp fields fail closed with IO_CHSTAT_NON_MODE_FIELDS
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
@@ -930,9 +932,11 @@ Semantic handler census: **765** handlers across **33** API families, covering *
 - **`h_IoDevctl`** (`sceIo`): `sceIoDevctl` (0x54f5fb11)
   - Limitation: Memory Stick insert/eject callbacks, including the mscmhc0: 0x02015804/0x02015805 forms, are notified once, with argument 1, when registered; no later insert or eject event exists, and the 32-entry bound, duplicate entries and 0x80010016 refusals follow PPSSPP's model, not a hardware measurement (#1378); the GETDEV capacity is a project-chosen view (65535 clusters of 32 KiB, one short of 2 GiB, minus the Memory Stick folder's files, with at least 1.5 GiB shown free while the card has it) of a 32 GiB card that is the write limit, not a measured one (#2161, #3745, #5615)
 - **`h_IoDopen`** (`sceIo`): `sceIoDopen` (0xb29ddf9c)
-  - Limitation: the measured cells establish results and close outcomes for six fixed UMD/disc path calls only; directory contents/order, MS0 paths and general error precedence remain unmeasured (#341)
+  - Limitation: the measured cells establish results and close outcomes for six fixed UMD/disc path calls only, and the recording a missing Memory Stick folder; a missing folder on another device and a name that is a file answer an unmeasured error, and directory contents/order and general error precedence remain unmeasured (#341)
   - Evidence: tests/native/hle_thread_selftest.c:test_umd_io_console_model
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-UMDIO-001: io-dopen-0000..0005)
+  - Evidence: PSPAutotests tests/io/directory/directory.expected (recorded on a PSP): a missing folder, named relative to the current one, answers 0x80010002
+  - Evidence: tests/native/hle_thread_selftest.c:test_ms0_unified_namespace
 - **`h_IoDread`** (`sceIo`): `sceIoDread` (0xe3eb004c)
   - Limitation: the PSP lists '.' and '..' (with a 4096-byte '..'), upper-cases 8.3 names and fills times; the runtime's listing order, size of directory entries, names' case and timestamps are not compared, d_private is zeroed where a PSP leaves the caller's pointer, st_private[0] carries the LBA, and only ms0:, fatms0: and device-less listings take the FAT mode/attr: disc0 and flash0 listings keep their 0x124 mode bits, which no cell measures (#341)
   - Evidence: PSPAutotests tests/io/directory/directory.expected (2ed7c9c5, recorded on a PSP): a bad descriptor returns 0x80020323; tests/io/stat/stat.expected (1a9e6c31): the listing reports the same mode and attr as sceIoGetstat
@@ -942,9 +946,12 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Limitation: the pending interval is a deterministic synthetic import-boundary policy, not PSP-measured timing
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
 - **`h_IoGetstat`** (`sceIo`): `sceIoGetstat` (0xace946e8)
-  - Limitation: only the Memory Stick host leg is held to the recorded shape; the PSP's ctime/atime/mtime are written as zero, the ms0 volume root (0x80010016 on a PSP) and the disc, data-archive and flash0 legs have no recorded stat cell, and the SceIoStat pointer is not validated (#341)
+  - Limitation: only the Memory Stick host leg is held to the recorded shape; the PSP's ctime/atime/mtime are written as zero, the disc, data-archive and flash0 legs have no recorded stat cell, and the SceIoStat pointer is not validated (#341)
   - Evidence: PSPAutotests tests/io/stat/stat.expected (1a9e6c31, recorded on a PSP): an ms0 file reports mode 0x21ff attr 0x0020 and its size, a directory mode 0x11ff attr 0x0010, bytes [0..63] are written and st_private is left untouched
+  - Evidence: PSPAutotests tests/io/stat/stat.expected (1a9e6c31, recorded on a PSP): the ms0 volume root returns 0x80010016
+  - Evidence: PSP-3000 6.61, probe case hle-io-names (#5619, #5622): an ms0 folder or file named with a slash at the end returns 0x80010016
   - Evidence: tests/native/hle_thread_selftest.c:test_ms0_unified_namespace
+  - Evidence: tests/native/hle_thread_selftest.c:test_folder_calls_agree_between_places
 - **`h_IoIoctl`** (`sceIo`): `sceIoIoctl` (0x63632449)
   - Limitation: this status covers the sceIoIoctl cells of PSP-HLE-IO-SEEK-001 and PSP-HLE-IO-OPEN-001 only: on a probe-owned 16-byte Memory Stick file opened read-write, the seek 0x01010005 (a 16-byte record: the offset, a reserved word of 0, SEEK_SET; no output) to -1, 8, 16 and 32 from a position of 0, and the queries 0x01020004, 0x01020003, 0x01020006 and 0x01020007 (no input, an 8-byte output) from a position of 8 and 0x01030008 (no input, a 4-byte output) from a position of 0, each return 0x80020325 and change neither the position, the output nor the file; on disc0:/UMD_DATA.BIN opened read-only, from a position of 8, the same seek to -1 and to the size + 1 returns 0x80010005 and to the size returns 0, and the position query 0x01020004 with an 8-byte output returns 0 and writes only the low out word; PSP-HLE-IO-SEEK-001 recorded that on one PSP-3000 (system software 6.6.0 as reported by pspver) in one acceptance-eligible launch in the XMB context (boot 156, the probe built from 59520eb0, 2026-11-08), and the selftest makes the same calls through sr_syscall (test_io_memory_stick_cells_through_syscall for the Memory Stick file, a synthetic 2048-byte disc file for disc0:); the record publishes neither the low out word's value nor the position after a disc0: seek, so the selftest's positions are runtime checks; the selftest also runs Memory Stick offsets and buffer sizes the probe did not, which the runtime refuses the same way, unmeasured; PSP-HLE-IO-OPEN-001 measures on a read-only ms0: file that 0x01010005 with SEEK_CUR, SEEK_END, a nonzero reserved word and a short or missing input, 0x01020004 with a short output or an input, 0x01020007 with a short output, 0x01030008 with an input, and 0x01020001, 0x01020002, 0x01d20001, 0x01f30003 and 0x01f100a6 in one form each return 0x80020325 with the position and output unchanged; refusing every other form of these commands the same way, an unreadable pointer included, is inferred; it also measures 0x80020325 for the PGD commands 0x04100001, 0x04100002 and 0x04100010 on a file that is not a PGD, opened without the protected-file flag, where the runtime still gives its PPSSPP-derived PGD answers, because no cell measures a file opened with that flag; every other command (the DRM commands among them, PPSSPP-derived), other devices and files are not measured and not reviewed here; sceIoIoctlAsync is a separate handler (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-001: io-seek-ms-*, io-seek-umd-*)
@@ -1014,7 +1021,7 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Limitation: request completion uses a deterministic synthetic import-boundary scheduler; PSP timing and callback ordering remain unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
 - **`h_IoRename`** (`sceIo`): `sceIoRename` (0x779103a0)
-  - Limitation: Missing sources return 0x80010002. Wildcards return 0x80010016 and ms0 to host0 returns 0x80020322. A folder on Linux and Android follows PSP-HLE-IO-NAMES-001. A file, and a folder on Windows, still moves to the new name's folder and may replace a file or keep its own name (#5620). Combined errors, interrupts and suspended dispatch are unmeasured.
+  - Limitation: Missing sources return 0x80010002. Wildcards return 0x80010016 and ms0 to host0 returns 0x80020322. Files and folders take the last part of the new name in their own folder. An occupied name, including their own, returns 0x80010011 (PSP-HLE-IO-NAMES-001, #5620). Combined errors, interrupts and suspended dispatch are unmeasured.
   - Evidence: PSPAutotests tests/io/file/rename.expected (59f23c04)
   - Evidence: tests/native/hle_thread_selftest.c:test_fd_namespace
 - **`h_IoRmdir`** (`sceIo`): `sceIoRmdir` (0x1117c65f)

@@ -40,9 +40,7 @@ PlayerUiAction player_ui_screen_rebuild(NkUi *ui, const PlayerUiRebuildModel *mo
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(REBUILD_OLDER_BUILD), theme->info);
-    nk_ui_text_role(ui, FLOW_ID_TITLE,
-                    launch ? nk_ui_frame_text(ui, model->title) : NK_UI_STR(REBUILD_REBUILD_YOUR_GAMES),
-                    NK_UI_TYPE_TITLE, theme->paper);
+    scr_flow_title(ui, launch ? model->title : NK_UI_STR(REBUILD_REBUILD_YOUR_GAMES), inner);
     nk_ui_text_role(ui, FLOW_ID_LEAD, safe_text(model->text, ""), NK_UI_TYPE_BODY_S,
                     theme->muted);
     {

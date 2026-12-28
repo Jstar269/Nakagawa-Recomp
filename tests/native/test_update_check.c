@@ -2437,6 +2437,8 @@ enum {
     T_CURLOPT_WRITEDATA = 10001,
     T_CURLOPT_URL = 10002,
     T_CURLOPT_USERAGENT = 10018,
+    T_CURLOPT_HTTPAUTH = 107,
+    T_CURLOPT_XOAUTH2_BEARER = 10220,
     T_CURLOPT_LOW_SPEED_LIMIT = 19,
     T_CURLOPT_LOW_SPEED_TIME = 20,
     T_CURLOPT_HEADERDATA = 10029,
@@ -2506,6 +2508,8 @@ static struct {
     size_t requests;             /* transfers started */
     char urls[8][3200];
     char user_agent[200];
+    long auth;
+    char bearer[64];
     FakeCurlLong longs[160];
     size_t long_count;
     int easy_inits, easy_cleanups, multi_inits, multi_cleanups, removes;
@@ -2574,6 +2578,8 @@ static int fake_curl_easy_setopt(void *easy, int option, ...) {
                      (const char *)pointer);
         } else if (option == T_CURLOPT_USERAGENT) {
             snprintf(g_curl.user_agent, sizeof(g_curl.user_agent), "%s", (const char *)pointer);
+        } else if (option == T_CURLOPT_XOAUTH2_BEARER) {
+            snprintf(g_curl.bearer, sizeof(g_curl.bearer), "%s", (const char *)pointer);
         } else if (option == T_CURLOPT_PROTOCOLS_STR) {
             g_curl.https_only = strcmp((const char *)pointer, "https") == 0;
         } else if (option == T_CURLOPT_HEADERDATA) {
@@ -2596,6 +2602,7 @@ static int fake_curl_easy_setopt(void *easy, int option, ...) {
             case T_CURLOPT_FOLLOWLOCATION: g_curl.follow = value; break;
             case T_CURLOPT_PROTOCOLS: g_curl.https_only = value == T_CURLPROTO_HTTPS; break;
             case T_CURLOPT_NOSIGNAL: assert(value == 1); break;
+            case T_CURLOPT_HTTPAUTH: g_curl.auth = value; break;
             /* WinHTTP's limits: 15 s to connect, 30 s without a byte. */
             case T_CURLOPT_CONNECTTIMEOUT_MS: assert(value == 15000); break;
             case T_CURLOPT_LOW_SPEED_LIMIT: assert(value == 1); break;
@@ -2922,12 +2929,16 @@ static void test_curl_binding(void) {
     {
         const PackageCurlApi *system_api = package_http_curl_system();
         assert(package_http_curl_system() == system_api);
+        /* #5663: whether this device can download is libcurl's answer on Linux, not whether the
+           build has a transport, which it always does there. */
 #if defined(__linux__) && !defined(__ANDROID__)
+        assert(package_builder_can_download() == (system_api != NULL));
         assert(package_builder_native_transport() != NULL);
         printf("[UPDATE_CHECK_TEST] this system's libcurl: %s\n",
                system_api ? "loaded" : "not installed");
 #else
         assert(system_api == NULL);
+        assert(package_builder_can_download() == (package_builder_native_transport() != NULL));
 #endif
     }
     printf("[UPDATE_CHECK_TEST] libcurl binding: PASS\n");
@@ -3088,7 +3099,24 @@ static bool curl_get(const PackageCurlApi *api, PackageHttpCancel *cancel, const
     PackageCurlClient client;
     client.api = api;
     client.cancel = cancel;
+    client.key = NULL;
     return package_http_curl_get_once(&client, url, user_agent, hop);
+}
+
+/* A scripted redirect, then a cancel before libcurl is asked for the address it named. */
+typedef struct {
+    HopScript script;
+    PackageCurlClient client;
+} RedirectThenCancel;
+
+static bool redirect_then_cancel(void *context, const char *url, const char *user_agent,
+                                 PackageHttpHop *hop) {
+    RedirectThenCancel *state = (RedirectThenCancel *)context;
+    if (state->script.requests == 0) {
+        return scripted_get_once(&state->script, url, user_agent, hop);
+    }
+    package_http_cancel(state->client.cancel);
+    return package_http_curl_get_once(&state->client, url, user_agent, hop);
 }
 
 static void test_curl_answers(const PackageCurlApi *api) {
@@ -3101,6 +3129,42 @@ static void test_curl_answers(const PackageCurlApi *api) {
     size_t got = 0;
     client.api = api;
     client.cancel = NULL;
+    client.key = NULL;
+    /* The keyed GET's client (#2810): the key as libcurl's own bearer option, for that request
+       only, redirects still not followed; a key that is no header value sends nothing. */
+    {
+        static const char *const bad_keys[] = { "", "two words", "a\r\nCookie: b" };
+        fake_curl_reset();
+        (void)fake_curl_answer("HTTP/1.1 302 Found\r\nLocation: https://example.com/a\r\n\r\n", NULL);
+        client.key = "synthetic-key";
+        assert(package_http_open_once(package_http_curl_get_once, &client, &options, url,
+                                      NK_UPDATE_DOWNLOAD_HOSTS, &response));
+        assert(response.http_status == 302 && g_curl.requests == 1 && g_curl.follow == 0);
+        assert(g_curl.auth == 64 && strcmp(g_curl.bearer, "synthetic-key") == 0);
+        assert(strstr(g_curl.urls[0], "synthetic-key") == NULL);
+        response.close(response.context);
+        assert_curl_idle();
+        for (size_t i = 0; i < sizeof(bad_keys) / sizeof(bad_keys[0]); i++) {
+            fake_curl_reset();
+            client.key = bad_keys[i];
+            assert(!package_http_curl_get_once(&client, url, NK_UPDATE_USER_AGENT, &hop));
+            assert(g_curl.requests == 0 && g_curl.bearer[0] == '\0');
+            assert(!package_builder_native_transport_get_with_key(
+                NULL, "https://example.com/", "example.com", bad_keys[i], &response));
+        }
+        client.key = NULL;
+        fake_curl_reset();
+        (void)fake_curl_answer(OK_HEADERS, "hello");
+        assert(package_http_curl_get_once(&client, url, NK_UPDATE_USER_AGENT, &hop));
+        assert(g_curl.auth == 0 && g_curl.bearer[0] == '\0');
+        hop.close(hop.context);
+        assert_curl_idle();
+        /* One host only, and the address must be on it. */
+        assert(!package_builder_native_transport_get_with_key(
+            NULL, "https://example.com/", "example.com;example.org", "k", &response));
+        assert(!package_builder_native_transport_get_with_key(
+            NULL, "https://example.org/", "example.com", "k", &response));
+    }
     /* A redirect's Location, however the server cased and spaced the header. */
     fake_curl_reset();
     (void)fake_curl_answer("HTTP/1.1 302 Found\r\nlOCATION: \t" ASSET_HOST "a  \r\n"
@@ -3190,7 +3254,29 @@ static void test_curl_answers(const PackageCurlApi *api) {
         (void)fake_curl_answer(OK_HEADERS, "hello");
         assert(!package_http_open_following(package_http_curl_get_once, &client, &options, url,
                                             UPDATE_HOSTS, &response));
-        assert(g_curl.requests == 1 && response.refused != NULL);
+        assert(g_curl.requests == 1);
+        /* #5540: the first request was sent, so the redirect failed and nothing says "refused". */
+        assert(response.refused == NULL && response.http_status == 302 &&
+               response.failure == NULL && response.read == NULL);
+        assert_curl_idle();
+        /* A first address libcurl does not take is still refused: nothing was sent. */
+        fake_curl_reset();
+        assert(!package_http_open_following(package_http_curl_get_once, &client, &options,
+                                            DOWNLOAD "v0.0.2/a b", UPDATE_HOSTS, &response));
+        assert(g_curl.requests == 0 && response.refused != NULL && response.http_status == 0);
+        /* A cancel between hops cannot undo the first request. */
+        RedirectThenCancel cancelled;
+        memset(&cancelled, 0, sizeof(cancelled));
+        cancelled.client = client;
+        cancelled.client.cancel = package_http_cancel_create();
+        assert(cancelled.client.cancel != NULL);
+        script_hop(&cancelled.script, 302, ASSET_HOST "a", NULL);
+        assert(!package_http_open_following(redirect_then_cancel, &cancelled, &options, url,
+                                            UPDATE_HOSTS, &response));
+        assert(cancelled.script.requests == 1 && g_curl.requests == 0);
+        assert(!response.refused && !response.http_status && !response.read);
+        assert(response.failure && strcmp(response.failure, "the request was cancelled") == 0);
+        package_http_cancel_destroy(cancelled.client.cancel);
         assert_curl_idle();
     }
     /* The single request of the other features: no redirect is followed, and whatever
@@ -3903,6 +3989,212 @@ static void test_interrupted_install_staging(void) {
     }
 #endif
     printf("[UPDATE_CHECK_TEST] interrupted install staging: PASS\n");
+}
+
+/* The computer of nk_update_move_staging: refuses the first `mark_refusals` removals of the mark
+   and the first `refusals` renames, then does them. */
+typedef struct {
+    const char *staging;
+    const char *mark;
+    unsigned refusals;
+    int error;
+    const char *appears;   /* a folder that is there once a rename was refused, or NULL */
+    unsigned renames, pauses, waited_ms;
+    unsigned mark_refusals, removals;
+} MoveFixture;
+
+#define MOVE_FIXTURE_HELD 32
+#define MOVE_FIXTURE_OTHER 17
+
+static int move_fixture_remove(void *context, const char *path, int *os_error) {
+    MoveFixture *fixture = (MoveFixture *)context;
+    assert(strcmp(path, fixture->mark) == 0);
+    if (++fixture->removals <= fixture->mark_refusals) {
+        *os_error = fixture->error;
+        return -1;
+    }
+    return nk_remove_utf8(path);
+}
+
+static int move_fixture_rename(void *context, const char *from, const char *to, int *os_error) {
+    MoveFixture *fixture = (MoveFixture *)context;
+    /* The folder that takes the new name never carries the mark. */
+    assert(strcmp(from, fixture->staging) == 0 && nk_platform_path_missing(fixture->mark));
+    if (++fixture->renames <= fixture->refusals) {
+        if (fixture->appears) assert(nk_platform_mkdir_p(fixture->appears));
+        *os_error = fixture->error;
+        return -1;
+    }
+    return nk_rename_utf8(from, to);
+}
+
+static bool move_fixture_held(void *context, int os_error) {
+    (void)context;
+    return os_error == MOVE_FIXTURE_HELD;
+}
+
+static void move_fixture_pause(void *context, unsigned milliseconds) {
+    MoveFixture *fixture = (MoveFixture *)context;
+    /* A player closed now leaves a folder the next install knows as its own. */
+    assert(nk_platform_file_exists(fixture->mark));
+    fixture->pauses++;
+    fixture->waited_ms += milliseconds;
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* Windows' own refusal, for a file in the folder that is let go in the second wait. */
+typedef struct {
+    FILE *file;
+    unsigned removals, renames, pauses;
+} MoveHeldFile;
+
+static int move_held_remove(void *context, const char *path, int *os_error) {
+    int removed = nk_remove_utf8(path);
+    *os_error = removed == 0 ? 0 : nk_platform_last_os_error();
+    ((MoveHeldFile *)context)->removals++;
+    return removed;
+}
+
+static int move_held_rename(void *context, const char *from, const char *to, int *os_error) {
+    int moved = nk_rename_utf8(from, to);
+    *os_error = moved == 0 ? 0 : nk_platform_last_os_error();
+    ((MoveHeldFile *)context)->renames++;
+    return moved;
+}
+
+static bool move_held_held(void *context, int os_error) {
+    (void)context;
+    return nk_platform_os_error_is_held(os_error);
+}
+
+static void move_held_pause(void *context, unsigned milliseconds) {
+    MoveHeldFile *held = (MoveHeldFile *)context;
+    (void)milliseconds;
+    if (++held->pauses == 2u) {
+        fclose(held->file);
+        held->file = NULL;
+    }
+}
+#endif
+
+/* #5900: a program that holds a file of the new version for a moment does not fail the
+   install; one that never lets go, and any other error, does. */
+static void test_move_staging_waits(void) {
+    char sep = nk_platform_path_separator();
+    char staging[NATIVE_TEST_PATH_MAX + 64];
+    char target[NATIVE_TEST_PATH_MAX + 48];
+    char mark[NATIVE_TEST_PATH_MAX + 128];
+    char program[NATIVE_TEST_PATH_MAX + 96];
+    char moved[NATIVE_TEST_PATH_MAX + 64];
+    char moved_mark[NATIVE_TEST_PATH_MAX + 128];
+    NkUpdateError error;
+    MoveFixture fixture;
+    NkUpdateMoveHost host = {move_fixture_remove, move_fixture_rename, move_fixture_held,
+                             move_fixture_pause, &fixture};
+    snprintf(target, sizeof(target), "%s%cnakagawa-recomp-0.5.0-windows-x64",
+             native_test_get_root(), sep);
+    snprintf(staging, sizeof(staging), "%s.partial", target);
+    snprintf(mark, sizeof(mark), "%s%c%s", staging, sep, NK_UPDATE_STAGING_MARK);
+    snprintf(program, sizeof(program), "%s%cplayer.exe", staging, sep);
+    snprintf(moved, sizeof(moved), "%s%cplayer.exe", target, sep);
+    snprintf(moved_mark, sizeof(moved_mark), "%s%c%s", target, sep, NK_UPDATE_STAGING_MARK);
+
+    /* Held for two tries. */
+    assert(nk_update_claim_staging(staging, &error));
+    write_file(program);
+    fixture = (MoveFixture){staging, mark, 2u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u, 0u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_DONE);
+    assert(fixture.renames == 3u && fixture.pauses == 2u);
+    assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+    assert(nk_platform_path_missing(staging));
+    assert(nk_platform_remove_tree(target, NULL));
+
+    /* Held for good: a fixed number of tries, then the clean-up. */
+    assert(nk_update_claim_staging(staging, &error));
+    write_file(program);
+    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u, 0u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_FAILED);
+    assert(fixture.renames == NK_UPDATE_MOVE_TRIES);
+    assert(fixture.pauses == NK_UPDATE_MOVE_TRIES - 1u && fixture.waited_ms <= 10000u);
+    assert(nk_platform_path_missing(staging) && nk_platform_path_missing(target));
+
+    /* Any other error: one try, no wait. */
+    assert(nk_update_claim_staging(staging, &error));
+    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_OTHER, NULL, 0u, 0u, 0u, 0u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_FAILED);
+    assert(fixture.renames == 1u && fixture.pauses == 0u);
+    assert(nk_platform_path_missing(staging));
+
+    /* Access denied because the new folder's name is taken: waiting would not help. */
+    assert(nk_update_claim_staging(staging, &error));
+    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_HELD, target, 0u, 0u, 0u, 0u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_FAILED);
+    assert(fixture.renames == 1u && fixture.pauses == 0u);
+    assert(nk_platform_path_missing(staging) && nk_platform_dir_exists(target));
+    assert(nk_platform_remove_tree(target, NULL));
+
+    /* The mark itself held from the first try on: waited for like any other file. */
+    assert(nk_update_claim_staging(staging, &error));
+    write_file(program);
+    fixture = (MoveFixture){staging, mark, 0u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u, 2u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_DONE);
+    assert(fixture.removals == 3u && fixture.renames == 1u && fixture.pauses == 2u);
+    assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+    assert(nk_platform_path_missing(staging));
+    assert(nk_platform_remove_tree(target, NULL));
+
+    /* The mark held for good: the same number of tries, and no rename. */
+    assert(nk_update_claim_staging(staging, &error));
+    fixture = (MoveFixture){staging, mark, 0u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u, 1000u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_MARK_LEFT);
+    assert(fixture.removals == NK_UPDATE_MOVE_TRIES && fixture.renames == 0u);
+    assert(fixture.pauses == NK_UPDATE_MOVE_TRIES - 1u);
+    assert(nk_platform_path_missing(staging) && nk_platform_path_missing(target));
+
+    /* The mark refused for another reason: one try, no wait. */
+    assert(nk_update_claim_staging(staging, &error));
+    fixture = (MoveFixture){staging, mark, 0u, MOVE_FIXTURE_OTHER, NULL, 0u, 0u, 0u, 1000u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_MARK_LEFT);
+    assert(fixture.removals == 1u && fixture.renames == 0u && fixture.pauses == 0u);
+    assert(nk_platform_path_missing(staging));
+
+#if defined(_WIN32) || defined(_WIN64)
+    /* The mark open in another handle that shares no deletion. */
+    {
+        MoveHeldFile held = {NULL, 0u, 0u, 0u};
+        NkUpdateMoveHost windows = {move_held_remove, move_held_rename, move_held_held,
+                                    move_held_pause, &held};
+        assert(nk_update_claim_staging(staging, &error));
+        write_file(program);
+        held.file = nk_fopen_utf8(mark, "rb");
+        assert(held.file != NULL);
+        assert(nk_update_move_staging(staging, target, &windows) == NK_UPDATE_MOVE_DONE);
+        assert(held.removals == 3u && held.renames == 1u && held.pauses == 2u);
+        assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+        assert(nk_platform_remove_tree(target, NULL));
+        printf("[UPDATE_CHECK_TEST] a held staging mark: PASS\n");
+    }
+    {
+        MoveHeldFile held = {NULL, 0u, 0u, 0u};
+        NkUpdateMoveHost windows = {move_held_remove, move_held_rename, move_held_held,
+                                    move_held_pause, &held};
+        assert(nk_update_claim_staging(staging, &error));
+        write_file(program);
+        held.file = nk_fopen_utf8(program, "rb");
+        assert(held.file != NULL);
+        assert(nk_update_move_staging(staging, target, &windows) == NK_UPDATE_MOVE_DONE);
+        assert(held.renames == 3u && held.pauses == 2u);
+        assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+        assert(nk_platform_remove_tree(target, NULL));
+    }
+#endif
+    /* This computer's own calls. */
+    assert(nk_update_claim_staging(staging, &error));
+    write_file(program);
+    assert(nk_update_move_staging(staging, target, NULL) == NK_UPDATE_MOVE_DONE);
+    assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+    assert(nk_platform_remove_tree(target, NULL));
+    printf("[UPDATE_CHECK_TEST] the new version's folder waits for a held file: PASS\n");
 }
 
 #if defined(_WIN32) || defined(_WIN64) || (defined(__linux__) && !defined(__ANDROID__))
@@ -4985,6 +5277,7 @@ static void test_curl_resolved_origin(const char *origin) {
                "only the canonical system filename may reach dlopen");
     }
     assert(g_curl_candidate_resolutions == 1);
+    assert(package_builder_native_transport() != NULL && !package_builder_can_download());
     if (outside) {
         NkUpdateCheckResult result;
         NkUpdateError error;
@@ -5007,6 +5300,7 @@ int main(int argc, char **argv) {
         NkUpdateError error;
         /* Assert first so a regression that selects the real library cannot send a request. */
         assert(package_http_curl_system() == NULL);
+        assert(!package_builder_can_download());
         assert(!nk_update_check(NULL, NULL, NULL, "0.1.0", &result, &error));
         assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
         assert(strstr(error.title, "libcurl beside Nakagawa") != NULL);
@@ -5045,6 +5339,7 @@ int main(int argc, char **argv) {
     test_linux_transport();
     test_install_folder();
     test_interrupted_install_staging();
+    test_move_staging_waits();
 #if defined(_WIN32) || defined(_WIN64)
     test_install_listed_names();
     test_install_path_past_the_system_limit();

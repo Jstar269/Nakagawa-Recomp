@@ -2417,7 +2417,7 @@ static void test_remove_downloaded_tools_preserves_other_app_data(void) {
     char error_message[256];
     assert(package_builder_remove_downloaded_tools(
         data_root, error_code, sizeof(error_code),
-        error_message, sizeof(error_message)));
+        error_message, sizeof(error_message), NULL, 0));
     assert(error_code[0] == '\0');
     assert(error_message[0] == '\0');
     assert(!nk_platform_dir_exists(prerequisites_root));
@@ -2426,7 +2426,7 @@ static void test_remove_downloaded_tools_preserves_other_app_data(void) {
        nothing was there to remove, so the player does not report tools removed. */
     assert(package_builder_remove_downloaded_tools(
         data_root, error_code, sizeof(error_code),
-        error_message, sizeof(error_message)));
+        error_message, sizeof(error_message), NULL, 0));
     assert(strcmp(error_code, "TOOLS_NOT_DOWNLOADED") == 0);
     assert(error_message[0] == '\0');
     assert(nk_platform_file_exists(retained_file));
@@ -4529,7 +4529,7 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
     assert(wait_for_path(ready, 10000));
 
     assert(!package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                    message, sizeof(message)));
+                                                    message, sizeof(message), NULL, 0));
     assert(strcmp(code, "TOOLS_IN_USE") == 0);
     /* The holder here is not a build, and the card does not say it is one: the probe saw
        only that the lock is held (#4456 review). Failing before: it said a build for the
@@ -4548,7 +4548,7 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
     nk_platform_close_process(&holder);
     assert(nk_platform_file_exists(lock_path));
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                   message, sizeof(message)));
+                                                   message, sizeof(message), NULL, 0));
     assert(nk_platform_path_missing(prerequisites_root));
     assert(nk_platform_file_exists(lock_path));
 
@@ -4564,54 +4564,45 @@ static void test_remove_tools_refuses_a_build_lock_held_elsewhere(void) {
     /* Permission bits do not stop root. */
     probe_blocked = probe_blocked && geteuid() != 0;
 #endif
-    /* The card puts the instruction first and the path last. At the size where the whole
-       lock path fits, it names the file; one byte less, it names the locks folder and speaks
-       of the lock files in it (never "this lock file" beside a folder), and only the path
-       is shortened. Failing before: the path came mid-sentence, so a long one cut off the
-       instruction, and a folder could be shown as "that file". */
+    /* A path one byte too long for Details names its folder instead. */
     static const char file_text[] =
         "Nakagawa couldn't check a build lock, so no files were removed. If no build is "
-        "running, delete this lock file, then try again: ";
+        "running, delete this lock file, then try again.";
     static const char folder_text[] =
         "Nakagawa couldn't check a build lock in this folder, so no files were removed. If no "
-        "build is running, delete the build-package lock files in it, then try again: ";
-    char expected[sizeof(message)];
+        "build is running, delete the build-package lock files in it, then try again.";
+    char details[NK_MAX_PATH];
     char fitting[sizeof(message)];
     char short_by_one[sizeof(message)];
-    n = snprintf(expected, sizeof(expected), "%s%s", file_text, lock_path);
-    assert(n > 0 && (size_t)n < sizeof(expected));
-    const size_t exact = (size_t)n + 1u;
+    char exact_path[NK_MAX_PATH], short_path[NK_MAX_PATH];
+    const size_t exact = strlen(lock_path) + 1u;
     bool refused = false;
     bool refused_fitting = false;
     bool refused_short = false;
     bool marker_kept = false;
     if (probe_blocked) {
         refused = !package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                           message, sizeof(message));
+                                                           message, sizeof(message), details, sizeof(details));
         refused_fitting = !package_builder_remove_downloaded_tools(
-            data_root, code, sizeof(code), fitting, exact);
+            data_root, code, sizeof(code), fitting, sizeof(fitting), exact_path, exact);
         refused_short = !package_builder_remove_downloaded_tools(
-            data_root, code, sizeof(code), short_by_one, exact - 1u);
+            data_root, code, sizeof(code), short_by_one, sizeof(short_by_one), short_path, exact - 1u);
         marker_kept = nk_platform_file_exists(marker);
     }
     assert(write_deny_end(&deny));
     if (probe_blocked) {
         assert(refused && refused_fitting && refused_short && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strcmp(message, expected) == 0);
-        assert(strcmp(fitting, expected) == 0);
-        const size_t lead = sizeof(folder_text) - 1u;
-        assert(strncmp(short_by_one, folder_text, lead) == 0);
-        assert(strstr(short_by_one, "delete this lock file") == NULL);
-        assert(strlen(short_by_one) > lead &&
-               strncmp(short_by_one + lead, locks_dir, strlen(short_by_one) - lead) == 0);
+        assert(!strcmp(message, file_text) && !strcmp(details, lock_path));
+        assert(!strcmp(fitting, file_text) && !strcmp(exact_path, lock_path));
+        assert(!strcmp(short_by_one, folder_text) && !strcmp(short_path, locks_dir));
     } else {
         printf("[PACKAGE_BUILDER_TEST] an unreadable build lock refuses the removal SKIP "
                "(permission bits do not stop this user)\n");
         s_not_run_checks++;
     }
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                   message, sizeof(message)));
+                                                   message, sizeof(message), details, sizeof(details)));
     assert(nk_platform_path_missing(prerequisites_root));
     assert(native_test_remove_tree(data_root));
     (void)remove(ready);
@@ -4663,6 +4654,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     char prerequisites_root[NK_MAX_PATH];
     char marker[NK_MAX_PATH];
     char locks_dir[NK_MAX_PATH];
+    char details[NK_MAX_PATH];
     char entry[NK_MAX_PATH];
     char outside[NK_MAX_PATH];
     char ready[NK_MAX_PATH];
@@ -4705,7 +4697,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL, &holder));
     assert(wait_for_path(ready, 10000));
     removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                      message, sizeof(message));
+                                                      message, sizeof(message), details, sizeof(details));
     marker_kept = nk_platform_file_exists(marker);
     assert(touch_path(release));
     assert(nk_platform_wait_process(&holder, 30000) == 0);
@@ -4736,7 +4728,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
 #endif
     if (linked) {
         removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                          message, sizeof(message));
+                                                          message, sizeof(message), details, sizeof(details));
         marker_kept = nk_platform_file_exists(marker);
 #if defined(_WIN32) || defined(_WIN64)
         bool unlinked = RemoveDirectoryA(entry) != 0;
@@ -4745,17 +4737,13 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
 #endif
         assert(unlinked && !removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
-        assert(strstr(message, entry) != NULL);
+        assert(!strstr(message, entry) && !strcmp(details, entry));
         assert(strstr(message, "no files were removed") != NULL);
         /* One step (#5056) that works for a link and for a folder that can't be searched
            alike, since the scan can't tell them apart: check the folder, then delete the
            lock. The card does not ask the player to work out which it was. */
         assert(strstr(message, "Check that you can open its folder.") != NULL);
         assert(strstr(message, "delete this lock file and try again") != NULL);
-        /* The words around the path: the temporary folder's own name can hold either word. */
-        char *path_in_message = strstr(message, entry);
-        assert(path_in_message != NULL);
-        memset(path_in_message, '*', strlen(entry));
         assert(strstr(message, "link") == NULL && strstr(message, "permission") == NULL);
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock that is a link refuses the removal SKIP "
@@ -4777,13 +4765,13 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
                               FILE_ATTRIBUTE_NORMAL, NULL);
     assert(made != INVALID_HANDLE_VALUE && CloseHandle(made));
     removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                      message, sizeof(message));
+                                                      message, sizeof(message), details, sizeof(details));
     marker_kept = nk_platform_file_exists(marker);
     assert(DeleteFileW(wide_entry));
     assert(!removed && marker_kept);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
     assert(strstr(message, "couldn't read the list of build locks") != NULL);
-    assert(strstr(message, locks_dir) != NULL);
+    assert(!strstr(message, locks_dir) && !strcmp(details, locks_dir));
 #else
     n = snprintf(entry, sizeof(entry), "%s%cbuild-package-TEST80016.lock", locks_dir, sep);
     assert(n > 0 && (size_t)n < sizeof(entry));
@@ -4794,7 +4782,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     bool searchable_only_by_root = geteuid() != 0 && fchmod(dir_fd, S_IRUSR) == 0;
     if (searchable_only_by_root) {
         removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                          message, sizeof(message));
+                                                          message, sizeof(message), details, sizeof(details));
         marker_kept = nk_platform_file_exists(marker);
     }
     assert(fchmod(dir_fd, S_IRWXU) == 0 && close(dir_fd) == 0);
@@ -4808,7 +4796,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         const char *folder_step = strstr(message, "Check that you can open its folder.");
         const char *delete_step = strstr(message, "delete this lock file");
         assert(folder_step != NULL && delete_step != NULL && folder_step < delete_step);
-        assert(strstr(message, entry) != NULL);
+        assert(!strstr(message, entry) && !strcmp(details, entry));
     } else {
         printf("[PACKAGE_BUILDER_TEST] an unsearchable locks folder refuses the removal SKIP "
                "(permission bits do not stop this user)\n");
@@ -4830,7 +4818,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     vanish.target = entry;
     package_builder_test_set_lock_probe_hook(remove_lock_before_probe, &vanish);
     removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                      message, sizeof(message));
+                                                      message, sizeof(message), details, sizeof(details));
     package_builder_test_set_lock_probe_hook(NULL, NULL);
     marker_kept = nk_platform_file_exists(marker);
     bool not_made_again = nk_platform_path_missing(entry);
@@ -4842,7 +4830,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     assert(not_made_again && !probe_free && probe_failure == NK_FILE_LOCK_IO && still_missing);
     assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
     assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
-    assert(strstr(message, entry) != NULL);
+    assert(!strstr(message, entry) && !strcmp(details, entry));
     /* The scan reached this lock's folder, so the step is the delete alone. */
     assert(strstr(message, "delete this lock file, then try again") != NULL);
     assert(strstr(message, "open its folder") == NULL);
@@ -4862,7 +4850,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
     swap.target = elsewhere;
     package_builder_test_set_lock_probe_hook(link_lock_before_probe, &swap);
     removed = package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                      message, sizeof(message));
+                                                      message, sizeof(message), details, sizeof(details));
     package_builder_test_set_lock_probe_hook(NULL, NULL);
     marker_kept = nk_platform_file_exists(marker);
     if (swap.swapped) {
@@ -4870,7 +4858,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
         assert(!removed && marker_kept);
         assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
         assert(strstr(message, "Nakagawa couldn't check a build lock") == message);
-        assert(strstr(message, entry) != NULL);
+        assert(!strstr(message, entry) && !strcmp(details, entry));
     } else {
         printf("[PACKAGE_BUILDER_TEST] a build lock swapped for a link refuses the removal SKIP "
                "(this host made no file link)\n");
@@ -4879,7 +4867,7 @@ static void test_remove_tools_lock_scan_sees_every_entry(void) {
 
     /* Every leg undone: nothing holds a lock, and the tools go. */
     assert(package_builder_remove_downloaded_tools(data_root, code, sizeof(code),
-                                                   message, sizeof(message)));
+                                                   message, sizeof(message), details, sizeof(details)));
     assert(nk_platform_path_missing(prerequisites_root));
     assert(native_test_remove_tree(data_root));
     (void)remove(ready);
@@ -5245,6 +5233,77 @@ static void test_allowed_hosts_overflow_is_named(void) {
     assert(strcmp(error, "PREREQUISITE_MANIFEST_INVALID: the allow-listed hosts are too long.") == 0);
 }
 
+/* #5540: the words a failed WinHTTP request leaves for the developer log, by its error number, so
+ * that a certificate that is not accepted reads differently from a missing network. The numbers
+ * are Microsoft's; the Windows build checks them against winhttp.h, and every host the words. */
+static void test_winhttp_failure_words(void) {
+    static const struct {
+        uint32_t error;
+        const char *words;
+    } k_cases[] = {
+        {12002u, "the request timed out"},
+        {12007u, "the host name was not found"},
+        {12029u, "the connection was refused or the host could not be reached"},
+        {12030u, "the connection was closed"},
+        {12037u, "the host's certificate was not accepted"}, /* out of date */
+        {12038u, "the host's certificate was not accepted"}, /* another host's */
+        {12045u, "the host's certificate was not accepted"}, /* an unknown issuer */
+        {12057u, "the host's certificate was not accepted"}, /* revocation not checked */
+        {12169u, "the host's certificate was not accepted"},
+        {12170u, "the host's certificate was not accepted"}, /* revoked */
+        {12175u, "the host's certificate was not accepted"},
+        {12179u, "the host's certificate was not accepted"}, /* not for a server */
+        {12152u, "WinHTTP error 12152"},
+        {12157u, "WinHTTP error 12157"},
+        {0u, "WinHTTP error 0"},
+        {UINT32_MAX, "WinHTTP error 4294967295"},
+    };
+    PackageHttpResponse response;
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed WinHTTP request names its reason\n");
+    for (size_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+        memset(&response, 0, sizeof(response));
+        const char *words = package_http_winhttp_failure(k_cases[i].error, response.failure_text,
+                                                         sizeof(response.failure_text));
+        printf("   %lu: %s\n", (unsigned long)k_cases[i].error, words);
+        assert(strcmp(words, k_cases[i].words) == 0);
+    }
+    assert(strcmp(package_http_winhttp_failure(12152u, NULL, 0u), "WinHTTP failed") == 0);
+}
+
+/* #5540: what such a request leaves in its response: a cancel, else the status of an answer that
+ * can't be used, else the error's words, and only one of the three. */
+static void test_winhttp_open_failure_says_one_reason(void) {
+    static const struct {
+        bool cancelled;
+        int http_status;
+        uint32_t error;
+        const char *refused;
+        int status;
+        const char *failure;
+    } k_cases[] = {
+        {true, 0, 12017u, NULL, 0, "the request was cancelled"},
+        {true, 302, 0u, NULL, 0, "the request was cancelled"},
+        {false, 302, 0u, NULL, 302, NULL},
+        {false, 302, 12005u, NULL, 302, NULL}, /* the address a redirect names is not usable */
+        {false, 0, 12175u, NULL, 0, "the host's certificate was not accepted"},
+        {false, 0, 12152u, NULL, 0, "WinHTTP error 12152"},
+    };
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed WinHTTP request says one reason\n");
+    for (size_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+        PackageHttpResponse response;
+        memset(&response, 0, sizeof(response));
+        package_http_winhttp_open_failure(&response, k_cases[i].cancelled, k_cases[i].http_status,
+                                          k_cases[i].error);
+        printf("   %s, status %d, %s\n", response.refused ? response.refused : "(not refused)",
+               response.http_status, response.failure ? response.failure : "(no failure)");
+        assert(!response.refused == !k_cases[i].refused);
+        assert(!response.refused || strcmp(response.refused, k_cases[i].refused) == 0);
+        assert(response.http_status == k_cases[i].status);
+        assert(!response.failure == !k_cases[i].failure);
+        assert(!response.failure || strcmp(response.failure, k_cases[i].failure) == 0);
+    }
+}
+
 #if defined(_WIN32) || defined(_WIN64)
 /* Review 2026-11-20: the WinHTTP user agent was a 64-unit buffer while nk_ach_user_agent
  * writes up to NK_ACH_USER_AGENT_MAX - 1 bytes, so a long RetroAchievements user agent failed
@@ -5297,6 +5356,21 @@ static void test_native_transport_user_agent_limit(void) {
     assert(!response.refused); /* refused for its host, which names no user agent */
 }
 
+/* #5540: the native transport names its failure. The address passes the host's check but is not
+ * UTF-8, so WinHTTP's session opens and the request ends before it connects: nothing is sent. */
+static void test_native_transport_names_its_failure(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed native request names its reason\n");
+    PackageHttpResponse response;
+    assert(!package_builder_native_transport_request(NULL, "https://example.invalid/\xff",
+                                                     "example.invalid", "GET", NULL, NULL, 0u,
+                                                     &response));
+    printf("   an address that can't be used: %s\n",
+           response.failure ? response.failure : "(none)");
+    assert(response.failure && strcmp(response.failure, "WinHTTP error 12005") == 0);
+    assert(!response.refused && response.http_status == 0);
+    assert(!response.context && !response.read && !response.close);
+}
+
 /* Audit F-32444050: the player's shutdown waited for a RetroAchievements request on its way,
  * up to WinHTTP's timeouts. A cancel ends the request using it (its handle is closed, which
  * ends the blocked call) and refuses every later one before anything is opened. Nothing can be
@@ -5342,6 +5416,36 @@ static void fake_handle_close(void *handle) {
     FakeHandleLog *log = (FakeHandleLog *)handle;
     log->closes++;
     strncat(log->order, "x", sizeof log->order - strlen(log->order) - 1u);
+}
+
+/* #5540: a call that failed keeps Windows' own number, and one that worked keeps none, with and
+ * without a cancel object. */
+static void test_native_transport_call_keeps_its_error(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a failed call on a request keeps its error\n");
+    for (int with_cancel = 0; with_cancel < 2; with_cancel++) {
+        PackageHttpCancel *cancel = with_cancel ? package_http_cancel_create() : NULL;
+        assert(!with_cancel || cancel != NULL);
+        memset(&s_fake_handle_log, 0, sizeof s_fake_handle_log);
+        PackageHttpCallSlot slot = {&s_fake_handle_log, fake_handle_close, false};
+        uint32_t error = 1u;
+        assert(package_http_call_begin(cancel, &slot));
+        SetLastError(12029u);
+        assert(!package_http_call_finish(cancel, &slot, false, &error));
+        assert(error == 12029u);
+        assert(package_http_call_begin(cancel, &slot)); /* the call before has ended */
+        SetLastError(12029u);
+        assert(package_http_call_finish(cancel, &slot, true, &error));
+        assert(error == 0u);
+        if (cancel) {
+            /* It worked, but a cancel came during it: no call follows. */
+            assert(package_http_call_begin(cancel, &slot));
+            package_http_cancel(cancel);
+            assert(!package_http_call_finish(cancel, &slot, true, &error));
+        }
+        package_http_call_release(cancel, &slot);
+        assert(s_fake_handle_log.closes == 1);
+        package_http_cancel_destroy(cancel);
+    }
 }
 
 /* One call on the slot, as the transport makes it: the cancel may come during it. */
@@ -5618,9 +5722,13 @@ int main(int argc, char *argv[]) {
     test_prereq_lookup_refused_is_not_missing();
     test_gcc_folder_reads_the_pinned_version();
     test_host_state_follows_the_build();
+    test_winhttp_failure_words();
+    test_winhttp_open_failure_says_one_reason();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();
     test_native_transport_user_agent_limit();
+    test_native_transport_names_its_failure();
+    test_native_transport_call_keeps_its_error();
     test_native_transport_cancel();
     test_native_transport_cancel_ordering();
 #else

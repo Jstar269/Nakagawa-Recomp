@@ -500,7 +500,7 @@ A gated statement (a `gate_30hz`, `gate_30hz_hold` or `gate_30hz_store` site, an
 
 - Every transform of section 9.2 scales by a ratio of two (`count_x2`, `step_x0.5`, $\sqrt{m}$, $\kappa$ and $q$ from a two-update image), and a gate runs one update in two (the parity of the count). Another ratio needs its own transforms and a gate that runs one update in $N$.
 - `vblank_wait_2_to_1` makes the title wait one VBLANK per update; more than one update per VBLANK needs a new pacing rule. `vblank_wait_test_first` does not change that: it skips a wait only when a VBLANK has already come since the counter was last cleared.
-- Item 4's slowdown threshold (57 updates per second) is written for 60, and so is the HUD line.
+- Item 4's slowdown threshold (57 updates per 60 guest VBLANKs) is written for 60, and so is the HUD line.
 - Smooth motion (section 10.6) presents in-between pictures and changes no logic, so it is not a way to a higher logic rate.
 
 **Checklist: gated calls and input.** A gate skips whatever its function does in that update, reading input included. Before a gated call is released, every function it can reach, through virtual calls too, is searched for reads of the title's pad state. One that acts on a button edge, or on a flag that lasts one update, needs `runs_on_press` (section 9.2). One that only reads whether a button is held does not. The same search shows whether the function reaches another gate: a `gate_30hz_alt` site then needs `follows_gate`.
@@ -525,6 +525,56 @@ allocated section may classify it as code or zero-fill. Real-time RNG behavior a
 need measurement at the new rate. Such a package uses the same build and runtime opt-in. The `f32_x3` transform
 multiplies a finite `f32` element by three and rounds it to float32. A result outside the finite
 float32 range refuses the package. This transform is available only for initialised executable data sites.
+
+#### 9.6.1. Sparse File Patches (`byte_ranges`)
+
+A package of file patches lays its author's own bytes over parts of a disc file and leaves the rest of the file to the
+disc ([#3392](https://github.com/Jstar269/nakagawa-recomp/issues/3392)). It suits a translation: a few hundred
+kilobytes of text inside a large archive, without a rewritten copy of the archive. The idea was reported from pataport
+(GPL-3.0-or-later); this is the project's own implementation. The feature is Experimental: off by default, and with no
+switch in the launcher yet (section 11.3.15).
+
+- **The package.** Category `guest_memory_code_hook`, with the capability `disc_file_patch`, the usual `game_version`
+  and `executable_sha256`, `sites: []`, no hooks, and `data_files` whose entries are all `byte_ranges` file patches.
+  This is a narrow extension of the category: the declared bytes reach the guest only when it reads the file. The
+  package takes the build's one code-hook place (section 9.9), alone or beside a timing package.
+- **An entry** has an `id`; the file's whole `path` from the disc's root, under `PSP_GAME/USRDIR/`, compared without
+  case; `format: "byte_ranges"`; `stock_size`; `sha256`, the digest of the whole stock file; `patched_sha256`, the
+  digest of the whole file with the ranges laid over it; and `ranges`, each an `offset` and `bytes_hex` (lowercase).
+  Ranges come in rising order. They may touch, never overlap, and never reach past the file's end. Nothing is
+  inserted, removed or resized.
+- **Limits.** 128 files, 4,096 ranges and 8 MiB of replacement bytes a package, 1 MiB a range, a package file of at
+  most 32 MiB, and stock files of 2,147,483,647 bytes, one or all together.
+- **No game bytes.** The build reads the user's own copy of the file and refuses a payload that carries the game's
+  data: a range that begins or ends with a byte the file already has there, a range that holds eight of them in a row,
+  and a payload that holds a copy of 31 or more bytes from anywhere in that file. A window of fewer than four distinct
+  values (zeros, spaces) is filler and is not counted as a copy. The check sees that one file and exact copies only:
+  bytes taken from another file, or encoded some other way, are for the author and review to rule out.
+- **Drafting one.** `python tools/enhancement_package.py --file-patch <stock file> <edited copy> --disc-path
+  PSP_GAME/USRDIR/<file> --id <id>` prints the entry, with only the changed bytes in it.
+- **Building.** `build-package --code-hook-package <path>` checks the entry against the title's extracted files
+  (`--enhancement-data-root`): one file at that path, its size, both digests and the payload rule above. The generated
+  code holds the package's bytes and digests, and registers them whatever the launch line says.
+- **At start, with `files=patch`.** After the build's registrations and before any guest instruction, the runtime
+  finds every file on the disc image, streams it once and checks its size and both digests. All files pass or none is
+  patched. [A mod](SETUP.md#mods-your-own-files-in-place-of-the-discs) of one of these files is left out for that
+  run, so the bytes checked are the disc's. A refusal names the package, the file and the reason (`ENHANCEMENT_DATA_MISMATCH: package=<id> file=<id>
+  reason=<reason>`) and stops the run with status 1: a run that asked for the patches never goes on without them. So
+  does a launch line that asks for `files=patch` and is itself refused.
+- **What is refused at start:** `file_not_on_disc`, `file_in_several_extents`, `stock_size_mismatch`,
+  `stock_sha256_mismatch`, `patched_sha256_mismatch`, `read_failed`, `file_is_a_program` (an ELF, `~PSP` or `~SCE`
+  file), `file_is_encrypted` (a PGD file), `file_also_replaced_whole` (by a `csv` entry), `files_share_disc_sectors`
+  and `out_of_memory`.
+- **Reads.** The bytes are laid over what the runtime reads from the disc image (`iso_set_overlay`,
+  [`src/rt/iso.h`](../src/rt/iso.h)), by position in the image. Every route to the file therefore sees the same bytes:
+  synchronous, asynchronous and ioctl reads, bytes fetched ahead, raw sector reads, `sce_lbn` extents, fonts and
+  movies. Seeks and the file's size are unchanged, and the image itself is never written. An open that finds the file
+  outside the disc image (an extracted data root or an archive in its place) stops the run by name.
+- **At the end** `FILE_PATCH_REPORT: read=K/N` counts the files whose patched bytes the game read, and
+  `FILE_PATCH_NOT_READ` names each other one.
+- **Not supported yet:** a published form (section 5.1; both the validator and `--publish` refuse one), files split
+  into several extents, and members of an archive the runtime mounts itself. An archive the game opens as one disc
+  file works.
 
 #### Load-time store sites
 
@@ -641,7 +691,7 @@ each keeps its own category, digest and checks.
   slot of a rewritten call; a code-hook call whose delay slot is such a word, inside the span the enhancement
   package rewrites; a code-hook site whose rewrite keeps run-time state; a code-hook call to a function that a
   `gate_30hz_alt` site of the enhancement package lists as an alternate (on an alternate update that site calls the
-  alternate itself, so the hook would act only on the other updates); and a code-hook package with no sites. Codegen
+  alternate itself, so the hook would act only on the other updates); and a code-hook package with no sites, unless it holds file patches (section 9.6.1). Codegen
   refuses `--code-hook-package` without `--enhancement-package`.
 - **Before the build.** The player finds two of these refusals in the two declarations alone: a site id both packages
   use, and a code-hook site at an instruction that a 60 Hz site, an Ace part site or the `update_boundary` names. It
@@ -747,8 +797,8 @@ declares.
   a scheduler service point. A VBLANK whose time has passed but that still waits for service is not in the count
   yet. The update then waits, the wait delivers that VBLANK before the thread registers, and the thread waits for
   the next one (`sched_vblank_block`, PSP-DISPLAY-002), as before the site. The runs do not
-  separate those updates from updates whose own guest and GE work overran the period; putting the rest down to
-  either needs a measurement that counts each case.
+  separate those updates from updates whose own guest and GE work overran the period. The `PERF_UPDATE_WAITS`
+  line ([`DEBUGGING.md`](DEBUGGING.md), #4656) counts each case for a match; no run of the title has recorded it yet.
 - **Package 17.0.0-pre1** (#5600, #5612) adds no site to 16.0.0-pre1 and gives options to two gated calls.
   - S1084, the guide who talks to the player outside a match (`gate_30hz_alt`), declares `runs_on_press` and
     `follows_gate`. Before, a CROSS that fell on an update the gate skips was lost, so the greeting after New Game took
@@ -1041,17 +1091,79 @@ it.
 
 The player offers three play modes per game (#2055):
 
-- **Authentic** is the standard: the game as released, recreating the PSP as closely as the project can. It is the
-  default for a new library.
-- **Enhanced** turns on the project-authored improvements that work for any game: texture filtering, crisp system
-  text, the speed readout, the game badge, widescreen, smooth motion, clean pitched sound, finer patches, smooth
-  far textures, sharper enlarging and full 32-bit colour (section 10.11). A new library starts with texture
-  filtering, crisp system text and the game badge on and the rest off, and a graphics preset sets crisp system text
-  and sharper enlarging, and Ultra also full 32-bit colour (section 10.1); finer patches and smooth far textures are
-  in no preset. Each one is a *part* that can be turned off for the library or for a single game.
-- **Ace** is Enhanced plus the improvements made for that game alone. Today that is the title's 60 FPS game logic
-  package (section 9). The player offers Ace only for a title with a usable package; its own parts can be turned off
-  for that game too.
+- **Authentic:** "The original game, as close to a real PSP as possible." It is the default for a new library.
+- **Enhanced:** "The same game, looking, sounding and running better." It turns on the project-authored improvements
+  that work for any game: texture filtering, crisp system text, the speed readout, the game badge, widescreen, smooth
+  motion, clean pitched sound, finer patches, smooth far textures, sharper enlarging and full 32-bit colour (section
+  10.11). A new library starts with texture filtering, crisp system text and the game badge on and the rest off, and a
+  graphics preset sets crisp system text and sharper enlarging, and Ultra also full 32-bit colour (section 10.1); finer
+  patches and smooth far textures are in no preset. Each one is a *part* that can be turned off for the library or for
+  a single game.
+- **Ace:** "Improvements made for this one game." It is Enhanced plus the improvements made for that game alone. Today
+  that is the title's 60 FPS game logic package (section 9). The player offers Ace only for a title with a usable
+  package; its own parts can be turned off for that game too.
+
+The three sentences in quotes are the owner's words of 25 December 2026. A page that says what a mode is uses them as
+they are. The owner also approved ", by us or by the community" before the full stop of the Ace sentence, for when
+community packs work. Until then no page shows that.
+
+The owner's rules for the modes, of the same day. "Today" says where the code does not keep one yet:
+
+1. **Authentic covers everything:** performance, loading, picture, sound and controls. Nothing with cheats or mods has
+   that name.
+2. **Enhanced works for every game, and the game itself plays the same.** A part that changes the game's own speed or
+   logic is not an Enhanced part. 60 FPS game logic is Ace. *Today* two things in Enhanced change the speed: the
+   fast-forward keys (section 10.15), and Loading speed on Automatic, which lets the game's clock run faster during
+   silent disc loads (section 10.15.1).
+3. **Ace has everything of Enhanced, plus parts for one game.** They may change how it plays, its camera, controls and
+   options included, and each such part is labelled as one. *Today* the Ace parts have the tag "Ace only", but no label
+   that says that one changes how the game plays, and Smooth motion is off while 60 FPS game logic runs (section 10.5).
+4. **All modes use the same saves.** One made with cheats, or with a part that changes the game, is marked. *Today*
+   nothing marks one.
+5. **In an online room everybody plays by the same rules.** 60 FPS game logic and cheats are refused there; fast
+   forward, Automatic loading and Short waits do nothing (#5841). *Today* two other Ace parts that change what the game
+   gets or does, Stick dead zone and Wider culling, are neither refused nor held off.
+6. **Every improvement has its own switch, and the running mode is always visible.** *Today* the picture shows the mode
+   only in Enhanced and Ace, for 3 seconds at the start, and that badge can be turned off; the pause menu names Enhanced
+   and Ace. Authentic shows nothing.
+
+**The goal for Ace packs made by the community** (#4965, and #3522 for Ace without 60 FPS game logic). None of this
+is built. A pack holds data and artwork only, never a program, and no file of the game. It is made for an exact version
+of the game and refused by name for any other. Nakagawa shows its author and marks it as made by the community. A part
+that changes how the game plays is labelled, and an online room refuses it. A template and a check make one possible for
+somebody who does not program.
+
+What each mode may change (#6091):
+
+| What | Authentic | Enhanced | Ace |
+| --- | --- | --- | --- |
+| The resolution the game is drawn at | Always 1x, 480x272 | 1x to 4x | 1x to 4x |
+| How the finished picture reaches the window: Scaling, VSync, Game fullscreen, Frame pacing | The player's choice | The player's choice, or the preset's | As Enhanced |
+| Parts the game can't notice: Smooth motion, Widescreen, Full 32-bit colour, Supersampling, Sharper enlarging, Crisp system text, Unclipped sound, Speed readout, Game badge, Movie captions (on a launch line written by hand) | No | Each can be on | As Enhanced |
+| Parts the game itself can notice (the list below) | No | Each can be on | As Enhanced, and this game's own |
+| The game's own program and files | No | No | Its 60 FPS game logic, Wider culling and patched files, from its package |
+| Cheats | Allowed, but the run isn't called Authentic | Allowed | Allowed |
+| Mods (`SR_MODS`, #6047; the player has no list of them yet) | As cheats | Allowed | Allowed |
+| Saves (rule 4) | The same saves in every mode | The same | The same |
+
+A game can notice a part when it can read back a changed picture or sound, or measure a changed time (section 11.1).
+These are all of them:
+
+- **In Enhanced and Ace:** a resolution above 1x, Texture filtering, Clean pitched sound (band-limited sound), Finer
+  patches, Smooth far textures, 32-bit depth, Texture scaling, the Smart 2D filter, Texture pack, Loading speed on
+  Automatic, and Fast forward speed while fast forward runs.
+- **In Ace only:** 60 FPS game logic, Wider culling, Stick dead zone, Short waits, Late pad sampling, Soft shadows,
+  Smooth lines and patched game files (`files=patch`, on a launch line written by hand).
+
+A correction that makes every run more like a PSP is no enhancement. It belongs in every mode, Authentic first.
+
+**The name.** A run with cheats on is not called Authentic: its game's page says "With cheats", Discord status leaves
+the mode out and the launcher's log says "with cheats, so not Authentic". The Cheats switch decides it, before the
+start and without looking for a cheat that fits the game. The game starts as before. A run with mods on isn't called
+Authentic either: `SR_MODS` decides it, Discord status leaves the mode out and the log says "with mods, so not
+Authentic". No words for the game's page are decided for mods, so its button is just "Play mode" then, with no sentence
+under it. `player_run_changes` and `player_app_run_changes` in `src/player/player_state.c` are the one place that knows
+what takes the name away. `tools/boot_gate.py` goes by what happened in the run (section 10.4).
 
 The parts are project-authored code in the player and the runtime (section 7), not a package: no loader, no AOT change,
 no guest hook. Ace's per-title package is the one exception, and section 9 governs it. The runtime keeps the
@@ -1067,28 +1179,29 @@ section 10.16), `stick` (the title's stick dead zone, 1 to 126, section 11.3.11)
 sections 10.15.1 and 11.3.10), `depth` (`32` or `off`, section 10.20), `ssaa` (`2`, `4` or `off`, section 10.21), `peak` (`limit` or `off`,
 section 10.22), `glyphs` (`on` or `off`, sections 10.13 and 11.3.5), `texpack` (`on` or `off`, section 11.3.4),
 `shadow` (`soft` or `off`, sections 10.23 and 11.3.13), `texscale` (`2` to `6` or `off`) and `smart2d` (`on` or
-`off`, both sections 10.10 and 11.3.3) and `cull` (`on` or `off`, section 11.3.6) are the other keys a
+`off`, both sections 10.10 and 11.3.3), `files` (`patch` or `off`, section 11.3.15), `captions` (`on` or `off`,
+section 10.28), `lines` (`smooth` or `off`, sections 10.29 and 11.3.14) and `cull` (`on` or `off`, section 11.3.6) are the other keys a
 line may leave out: a missing `mips`, `stick`, `load`, `depth`, `ssaa`, `peak`, `glyphs`, `texpack`, `shadow`,
-`texscale`, `smart2d` or
-`cull` is off by default, `stick=<counts>`, `load=fast`, `shadow=soft` and `cull=on` need `tier=ace` (`mips=on`, `depth=32`,
+`texscale`, `smart2d`, `files`, `captions`, `lines` or
+`cull` is off by default, `stick=<counts>`, `load=fast`, `shadow=soft`, `files=patch`, `lines=smooth` and `cull=on` need `tier=ace` (`mips=on`, `depth=32`,
 `ssaa=2|4`, `peak=limit`, `glyphs=on`, `texpack=on`, `texscale=2..6` and `smart2d=on` do not), the launcher writes
 `;mips=on` for an Enhanced or Ace
-launch with that part on, `;load=fast`, `;shadow=soft` and `;cull=on` only for an Ace launch with that part on,
+launch with that part on, `;load=fast`, `;shadow=soft`, `;lines=smooth` and `;cull=on` only for an Ace launch with that part on,
 `;depth=32` for an Enhanced or Ace launch with the 32-bit depth part on,
 `;ssaa=2` or `;ssaa=4` for an Enhanced or Ace launch with supersampling on (the factor after section 10.21's 4x
 guard), `;peak=limit` for an Enhanced or Ace
 launch with the Unclipped sound part on, `;texpack=on` for an Enhanced or Ace
 launch with the Texture pack part on for a title that has a pack, and `;texscale=<factor>` and `;smart2d=on` for an
 Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on, and no launcher writes
-`glyphs` (section 11.3.5) yet: a line that carries it is written by hand. A line writes
+`glyphs` (section 11.3.5), `files` or `captions` yet: a line that carries one is written by hand. A line writes
 them only when on, in that order, `mips` right after `twin`, `shadow` after `texpack` (and after `pad`, below),
-`texscale` and then `smart2d` after `shadow`, and `cull` last, so a line with
+`texscale`, `smart2d`, `files` and then `captions` after `shadow`, `lines` just before `cull`, and `cull` last, so a line with
 them off is the line without them, byte for byte. No environment variable switches a part the line carries:
 `SR_GLYPHS`, `SR_TEX_SCALE` and `SR_SMART_2D`, which once did, are retired, and a run started with one of them set to
 anything stops at once with a line that names the key (sections 10.10 and 10.13). The launcher exports all three
 empty, as it does `SR_TEX_DUMP`, so a game started from the player never inherits one and only a runtime started by
 hand is stopped (`test_launch_resolution`). With `texpack=on` the launcher also exports `SR_TEX_REPLACE`, the
-title's pack folder; it always exports that variable, empty for any other line, so an inherited folder never reaches
+title's pack folder or ZIP. For any other line it exports an empty value so an inherited path never reaches
 a run. `pad` (`late` or `off`, section 11.3.9) may be left out too: a missing `pad` or `pad=off` is off, `pad=late`
 needs `tier=ace`, and the launcher writes `;pad=late` only for an Ace launch with that part on, after `texpack` and
 before `shadow` and `cull`. Every
@@ -1113,13 +1226,23 @@ ones the player could have chosen by hand.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
 
+An Authentic session always gets `SR_RESOLUTION_SCALE=1`, whatever the settings, the game's own `"render_scale"` or the
+caller of `nk_launch_start` ask for. `SR_GPU_SCALE`, which the runtime reads first, is taken out of its environment.
+So are the developer switches that leave out one of the PSP's drawing steps or the movies, or change the game's memory
+or which of its modules start (`k_authentic_drops` in `src/core/nk_launch.c`); a runtime started by hand reads them.
+`test_authentic_run_takes_only_what_is_listed` (`tests/native/test_player_state.c`) starts a game with every setting
+changed, and again with every variable of `src/rt/env_registry.h` set that isn't of the kind `system` (HOME, PATH and the
+like), and fails when one reaches the run without being on its short lists, which give a reason for each. A new setting
+or switch fails it until somebody decides. It compares variables, not what is in the files that they name: the
+controller settings, the PSP's own settings and the cheat choices can change unseen by it.
+
 A Nakagawa Lite build (#3492; `make LITE_PROFILE=1`, which defines `SR_LITE_PROFILE`) is one game with its settings
 fixed when it is built, and no launcher starts it. Before the runtime reads any setting, `ace_lite_profile_apply`
 (`src/rt/ace.h`) sets each variable that decides how an Authentic launch plays to the value that launch exports:
 `SR_ACE=off` and the other play-mode variables above, the GPU GE (`SR_GPU_GE=1`, which every launch exports), native
 resolution and frame rate with vblank pacing on (`SR_NOVBPACE` removed, as a normal launch removes it), both
 upscalers off, the retired part switches empty, and online play, cheats and developer mode off. It also clears
-`SR_GPU_SCALE`, which the runtime reads before `SR_RESOLUTION_SCALE`. A variable the environment set to another value
+`SR_GPU_SCALE`, which the runtime reads before `SR_RESOLUTION_SCALE`, and `SR_MODS`, the player's own mods (#6047). A variable the environment set to another value
 is replaced, and one `LITE_PROFILE: <name> ignored` line names it, never its value; one `LITE_PROFILE: on` line
 follows. A Lite run is therefore Authentic whatever it inherits. The rest of what the launcher exports is left as
 inherited: host preferences, the console's nickname and time zone, the online-play and cheat details the fixed
@@ -1203,6 +1326,8 @@ the device is created with no feature outside Ace.
 - **Depth:** `depth=32` gives the Vulkan renderer a 32-bit float depth buffer, which changes which surface wins
   where two lie within one 16-bit depth step, in the frames a present commits to guest VRAM. The depth the guest
   reads stays 16-bit and unchanged. It is a guest-visible item, not yet admitted. Its entry is section 11.3.12.
+- **Lines:** `lines=smooth` (Ace only) draws a sloped line as one strip at a render scale above 1x, in the frames a
+  present commits to guest VRAM. It is a guest-visible item. Its entry is section 11.3.14.
 
 ### 10.4. Stamps and Evidence
 
@@ -1228,6 +1353,10 @@ applies one writes a `phase=cheats_applied` boot event and puts `"cheats_applied
 on that VBLANK counts as applied. A run whose cheats are off, all refused or held on every VBLANK records nothing of
 this and stays eligible. The acceptance checkpoint refuses the cheats, not the run. `display-smoke-cheats-base0` (part of
 `display-smoke-run`) checks applied, switched-off and refused runs on the full runtime without a window.
+
+A run that reads a mod's files in place of the disc's (#6047) isn't either. It says `DISC_MODS: on: ...` at the start,
+and `tools/boot_gate.py` refuses that log (`mods-run`). A run whose mods were all left out stays eligible, and an
+acceptance run takes none. The flight recorder bundle doesn't name mods yet.
 
 ### 10.5. Per-Title Choice and Precedence
 
@@ -1520,7 +1649,7 @@ that builds one clip-space matrix per camera and tests object bounds against it.
     "upscale": "off", "stick": "off", "load": "off", "twin": "off", "ssaa": "off",
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
     "texscale": "off", "smart2d": "off", "depth": "off", "latency": "off",
-    "hdr": "off"
+    "hdr": "off", "lines": "off"
   },
   "title_play": {
     "ULUS10000": {"mode": "ace", "af": "8", "texpack": "on"},
@@ -1534,11 +1663,15 @@ Here the library defaults to Enhanced with texture replacement off. `ULUS10000` 
 `"texpack": "on"`, while `ULES00000` inherits the library's texture pack setting. Authentic keeps texture
 replacement off even when a folder is saved.
 
-`"texture_packs"` maps a disc ID to the folder of the texture pack the player chose for it (section 10.12), at most
-256 of them; choosing one more is refused with a message. A member that is not a disc ID and a full UTF-8 folder
-path under 512 bytes is skipped, as is a Windows device path (section 10.12); the settings notice counts the
-choices skipped. Choosing a pack sets that title's `"texpack"` part on; removing it forgets the folder (the folder
-itself is untouched) and returns the part to the library's.
+`"texture_packs"` maps a disc ID to the chosen pack folder or the player's ZIP copy (section 10.12), at most
+256 of them; choosing one more is refused with a message. A member that is not a disc ID and a full UTF-8 path
+under 512 bytes is skipped, as is a Windows device path (section 10.12); the settings notice counts the choices
+skipped. In a portable copy, a pack inside the folder that holds the program, `portable.txt` and `data` is saved
+relative to that folder with `/` between the parts (`"packs/My HD pack"`), so it is found again after the folder
+moves; a pack anywhere else keeps its full path, and a full path from an older version is read as it is. A relative
+path that is not made of plain names, or that a copy which is not portable reads, is skipped. Choosing a pack sets
+that title's `"texpack"` part on. Removing the pack restores the library setting and deletes the player's ZIP copy
+if there is one. A folder the user picked stays untouched.
 
 `"font_note_hidden": ["ULUS10000"]` lists the games whose Authentic page no longer shows the font note (the Hide on
 its FONTS card, [`docs/SETUP.md`](SETUP.md#verification-and-player-status)), at most as many as the library holds. A
@@ -1555,6 +1688,26 @@ and an unknown part value is off. A file with no `"enhanced"` block starts from 
 16x filtering, crisp text and the game badge set for when the player turns Enhanced on. Its `"title_play"` map is
 still read, so a file that sets only `"title_play": {"ULUS10000": {"mode": "ace"}}` plays that title in Ace with the
 default Enhanced parts.
+
+`"authentic_draws_at_1x": true` says that the file is from a player in which Authentic always draws at 1x (#6091). Up
+to v0.1.0 Authentic drew at the Resolution row's scale. When a file without the key has a `"resolution_scale"` above
+1, what played in Authentic moves to Enhanced at that scale with every part off, so it is drawn as before:
+
+- The library, when its default is Authentic. A game that follows it loses the values of its own, which never ran. A
+  game in Enhanced or Ace keeps what it used until now, as values of its own. The graphics preset becomes Custom, as a
+  preset would bring its own scale and parts.
+- Each game that chose Authentic itself keeps an explicit choice of Enhanced. It inherits the new library's scale
+  and parts wherever they match, so later edits to those library settings also apply to it. When the library stays in
+  Enhanced with a graphics preset, the moved game takes the preset's Scaling, VSync and Game fullscreen in place of
+  the player's own rows. A game has no values of its own for them.
+
+One thing does come on: Tab and F9 fast-forward a moved game (section 10.15), which they never do in Authentic.
+Performance mode holds a moved game at 1x while it is on, like every game; the scale it keeps is the one that was
+chosen.
+
+At 1x nothing moves. The next save writes the key, so a player who goes back to Authentic stays there, unless v0.1.0
+saves the file in between: it drops the key, and the next start moves the player once more. An older player reads the
+file as before. `test_scaled_authentic_moves_to_enhanced` has a case for each.
 
 Development builds after v0.0.1 saved `"ace"`, `"ace_titles"` and `"enhancement_60hz_discs"`. The player reads them only
 when `"enhanced"` is absent, maps them as below (a title that `"title_play"` also names takes its `"title_play"`
@@ -1815,6 +1968,18 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   for a game it does not name (a run with no `SR_DISC_ID` refuses a pack that names any game). A refused pack is
   never stored. A stored pack that no longer reads is never used, whole or in part: the card says why and offers
   **Play without the pack**, which starts that run with the pack left out and keeps the stored choice.
+- **A pack's ZIP added in the player (#4081).** *Add a texture pack (.zip)* copies the picked file through the checked
+  import (`player_stage_import_stream_verified`: written, flushed and read back) into `imports/texture-pack` under the
+  data folder. `player_texpack_zip_check` opens the copy with the limits `open_zip` uses, reads it as the runtime
+  will, and checks each file's CRC-32, except of a file over 64 MiB, which the runtime never reads. Then one rename
+  puts it at `texture-packs/<disc ID>/textures.zip`, over any earlier copy, and that path is stored and exported like
+  a chosen ZIP's. Nothing is unpacked. Any refusal, a cancel or a full disk leaves the earlier pack as it was. The
+  window that adds the pack keeps `imports/texture-pack` locked (`player_stage_take_inbox`) until the copy is in its
+  place, also while it waits for a game to stop, so a second Nakagawa that starts meanwhile leaves the copy alone. A
+  copy that a crash left is deleted at the next start. The copy has a name of its own there
+  (`PLAYER_STAGE_INBOX_COPY`), and no other file in the folder is ever deleted: a pack a player keeps and picks there
+  is copied like any other. Removing the pack or the game, or choosing another folder, deletes that file only;
+  choosing the folder the file is in keeps it as the pack. `test_texture_pack_zip` in `test_player_state` covers it.
 - **The pack.** The project ships none and never downloads one: it is a folder or a ZIP file the user made or took
   from a community, kept locally. `SR_TEX_REPLACE` names either.
   - *A folder* is read as it is, unless it holds a `textures.zip`: then that ZIP is the pack and the folder's own
@@ -2055,8 +2220,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   This fallback works with `xxh32` and `xxh64`, not with `quick`. The range affects how Nakagawa identifies the
   texture, and the replacement image is drawn over that part of it.
   No side of an image may pass 2,048 pixels. Textures marked `[indexed]` are not replaced. The renderer does not
-  apply `[filtering]` settings or load per-game settings files named in `[games]`. The player picks a texture-pack
-  folder, not a ZIP file. If your pack has a `textures.zip`, choose the folder containing it.
+  apply `[filtering]` settings or load per-game settings files named in `[games]`.
+  To use a `textures.zip` in place, choose its folder. **Add a texture pack (.zip)** copies the ZIP instead.
 - **Dump.** A player who wants a pack for their own game makes it from the game itself: in an Enhanced or Ace run
   on the Vulkan renderer, the pause menu's **Settings > Dump textures** (`gegpu_texdump_start`, started from
   `gui.c`) writes every texture the Vulkan renderer's texture cache takes from then on (not one drawn only by the
@@ -3142,8 +3307,9 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
 - **What the guest sees.** What it sees in any run at the scale in force (section 10.3): above 1x a present commits
   the top-left device pixel of each guest pixel. The change itself writes no guest memory. A surface the GPU drew and
   the game has not read yet is carried across, and a read after the change gives the bytes a read before it would
-  have. Guest logic, the generated code, the package key and the guest timing model are unchanged; the game is paused
-  while it happens.
+  have. Guest logic, the generated code, the package key and the guest timing model are unchanged. No guest code runs
+  while it happens. In a pause the game stands anyway. In a room the menu lies over the running game (#5853): there the
+  change is made between two of the game's time slices, on the thread that draws, and the game sees one long frame.
 - **How it is done.** Everything queued finishes first. Then every object whose size follows the scale is made new
   beside the one in use: the render targets and depth buffers with their host twins, Fill's wing canvases, the
   snapshot images, the staging and readback buffers and, on the interlock path, the shader-depth buffer. Each
@@ -3166,7 +3332,7 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   draws 4x. A run started at 3x or 4x keeps the factor it started with (2x from a plain 4x) at every scale where it
   fits; a scale at which not even 2x fits is refused. Sharp game text drops its rebuilt glyphs and builds them at the
   new scale; at 1x it waits. A part the start could not give (sharp game text in a run started at 1x) stays off until
-  the next start.
+  the next start. Smooth lines need nothing made at the start, so they follow the scale (section 10.29).
 - **Kept for the game.** The runtime writes `BOOT_EVENT phase=render_scale scale=<n>` for each change that took. The
   player stores the scale as the title's own (`"render_scale"` in its `"title_play"` entry, section 10.9), which wins
   over the graphics preset's and the Resolution row's in that title's Enhanced and Ace launches. Picking the library's
@@ -3262,6 +3428,95 @@ from 80 to 500, which acts only in a run whose `SR_ACE` line is on, so an Authen
   with codes computed apart from the shader from the published formulas, and takes each way back to SDR.
   `test_player_state` and `test_launch_resolution` check the setting, the row's sentence and the exported value.
 
+### 10.28. Movie Captions (`captions=on`)
+
+The user's own caption file, shown over a game's movies
+([#3401](https://github.com/Jstar269/nakagawa-recomp/issues/3401)): a translation of a movie that was never
+translated, or subtitles for one that has none. The idea was reported from Lord of Apocalypse Recompiled
+(GPL-3.0-or-later), which writes captions into the decoded picture; this is the project's own implementation, and it
+draws at presentation. The project ships no caption text.
+
+- **Key and off switch.** `captions=on` or `captions=off` on the launch line (section 10.1), an optional key in an
+  Enhanced or an Ace line: a line without it is off, and any other value refuses the line. `SR_MOVIE_CAPTIONS` names
+  the file and is read only with `captions=on`. No launcher writes the key yet: a line that carries it is written by
+  hand. **Status: Experimental.**
+- **The file** is UTF-8 text of at most 1 MiB. Its first line is `nakagawa-captions 1`; a line that begins with `#`
+  and an empty line say nothing.
+
+  ```text
+  nakagawa-captions 1
+  # the opening
+  movie <64 lowercase hex digits>
+  120 209 First line of words\nand a second one
+  240 300 The next caption
+  ```
+
+  `movie` gives the SHA-256 of the 2,048-byte PSMF header the game hands the decoder, which the player's own log prints (below). A cue is the first and the last decoded picture it covers, counted from 0, and its words: at most 240
+  bytes and three lines, with `\n` for a new line and `\\` for a backslash. A movie's cues come in rising order and do
+  not overlap. At most 256 movies and 8,192 cues.
+- **Finding a movie's digest.** With captions on, each movie prints `MOVIE_CAPTIONS: movie <digest> starts (<n> cues)`.
+- **A bad file is refused whole**, by line and reason and never by its words: `ACE_MODE: captions unavailable (the
+  caption file was refused: line 4: a cue starts before the one above it ends)`. The run goes on without captions.
+- **What is drawn.** The words in one chip at the bottom centre of the window, through the in-game UI
+  ([`src/rt/gpu_sdl3vk/ace_ui.h`](../src/rt/gpu_sdl3vk/ace_ui.h)), over the swapchain image. An open keyboard or
+  system dialog takes its place, and the render notice stays under it. With the touch pad shown, the chip stands
+  at the free place nearest to that, beside the pad's zones. A long line wraps, up to six lines in all.
+- **When.** The decoders count the pictures they deliver, through `scePsmfPlayer`, `sceMpegAvcDecode` and the YCbCr
+  calls. A cue shows from the delivery of its first picture to the delivery of the first picture after its last, so it
+  can lead the picture on the screen by the frames the game holds back. It also goes when the movie's decoder is
+  closed or starts again, and two seconds after the last delivered picture, so a paused movie loses its caption until
+  it goes on.
+- **What never changes.** The decoded picture, guest memory, the guest's frame, captures and recordings, and every
+  guest-visible result: a run with captions differs from the same run without them on the swapchain image alone.
+- **Evidence.** The flight recorder's media class records each cue as it starts (kind 37: the cue's number in the
+  file, the picture and the decoder), never its words.
+- **Limits.** Words are drawn with the fonts of the in-game UI, so a character they lack has no picture. A game that runs its own PSMF player module and never gives `sceMpeg` the movie's header has no digest
+  to match, so it gets no captions. A movie that loops without its decoder being flushed keeps counting, so its
+  captions show the first time only. The captions need the Vulkan presenter; the GDI window shows none and says so.
+- **Tests.** `ace-selftest` checks the file format, each refusal and that a cue shows for its pictures alone.
+  `psmf-media-selftest` plays its synthetic movie with and without captions and compares guest memory.
+  `ace-ui-selftest` lays the chip out at every window size and checks that no pixel outside it changes.
+
+### 10.29. Smooth Lines (`lines=smooth`)
+
+The renderer draws a line as the PSP's own pixels, so above 1x a sloped line is a stair of squares
+([#5871](https://github.com/Jstar269/nakagawa-recomp/issues/5871)). With `lines=smooth`, an Ace part, a sloped line is
+one strip instead (`line_strip` in `src/rt/gpu_sdl3vk/ge_gpu.c`). Section 11.3.14 is what the guest can observe.
+
+- **Shape.** Two triangles around the segment between the line's two ends (on the PSP's 1/16 grid), square across both
+  ends and one PSP pixel wide measured across the line. The PSP's own line is one pixel wide along x or y, which at
+  45 degrees is 0.71 across, so a slanted strip covers up to 1.41 times the PSP's area.
+- **Values.** Colour, depth, fog and the texture coordinate run from end to end along the strip, with the perspective
+  division a triangle has, and are constant across it. The texel is the nearest one, as before: a line that is filtered
+  linearly is still `ge.c`'s.
+- **Every pixel once.** A segment that starts where the one before it ended, in the same GE state, is joined to it. The
+  two share the corner's mitre, or, past a right angle, its inner point, with a triangle on the outer side; a chain that
+  returns to its first point is joined there too. So a blended chain draws no device pixel twice. Two exceptions
+  overlap: a corner that turns back so sharply that a segment is shorter than the corner's reach (0.5 tan(turn / 2)
+  pixels), and a chain whose vertices the renderer had to submit half-way. A closed chain longer than one submission
+  is the second kind.
+- **Horizontal and vertical lines** of a pixel or more keep their squares, so they stay sharp and in place, and a strip
+  that meets one leaves out what its squares cover. Where a horizontal line meets a vertical one, both are the PSP's
+  pixels, and its own rule can draw the corner's twice. A shorter step inside a curve is part of the curve's strip.
+- **Lines that keep the PSP's pixels.** By state, a line drawn for something other than its picture: a clear-mode line
+  and an antialiased one (both `ge.c`'s), one that writes no colour or only some channels (a depth-only line), a blend
+  that keeps the destination, a stencil or colour test, a texture in VRAM (a copy of drawn pixels), and a texture with
+  one linear and one nearest filter. By the line: one that draws at most one pixel and has nothing that goes on from it
+  (a plotted pixel), one with an end more than 4096 pixels off, and one whose depth leaves 16 bits.
+- **At 1x**, in Authentic and in Enhanced, no line changes. At 1x the run reports the part unavailable ("the render
+  scale is 1x"). A change of the render scale in the pause menu (section 10.25) turns the part on above 1x, and off at 1x
+  ("the render scale was changed to 1x"); the pause menu's list of parts and the report follow. Supersampling at a
+  render scale of 1 (section 10.21) keeps the squares too.
+- **Cost.** 10,000 lines on lavapipe at scale 4, lines and device readback together, with the part off and on: opaque
+  separate lines 132 and 46 ms, opaque chains 84 and 52 ms, blended 5650 lines on the interlock path 183 and 102 ms
+  (chains 120 and 104 ms). On the snapshot path blended chains take 927 and 749 ms, and blended separate lines 449 and
+  542 ms: a strip touches more PSP pixels than the squares, so more lines wait for the one before them. No GPU has been
+  measured.
+- **Tests.** `gpu-coherence-selftest`'s `smooth-lines` checks 96 directions against the exact rectangle at every device
+  pixel, chains (eight of them random) by counting draws per pixel, the values along a line, and that each state above
+  draws the same bytes as without the part. It repeats them after changes of the render scale in the same run, and
+  checks what the run then says of the part. `ace-selftest` and `test_play_mode_lines_settings` check the key and the settings.
+
 ## 11. Guest-Visible Items
 
 Sections 10.3, 10.6, 10.8, 10.11 and 10.22 describe host-only features: what the guest reads, in its registers, memory and timing, is the
@@ -3290,7 +3545,7 @@ the filtered picture (the "Pixels" bullet of section 10.3). It keeps that entry,
 section 11.2 retroactively; a change to it is. A new item is not admitted by analogy with it. Render scale, below,
 is the other existing feature on this line, with its own rule for changes.
 
-A render scale above 1x (the player's Internal Render Resolution, not an Enhanced or Ace item) sits on the same line.
+A render scale above 1x (the player's Resolution row, used in Enhanced and Ace only) sits on the same line.
 Its off switch is 1x, where the picture and every readback are the PSP's values. A change to how the renderer draws
 above 1x is part of this render-scale item, not a new item or a new class, when it keeps 1x byte-identical and above
 1x moves the picture toward the 1x picture. That is a claim about the picture, not about every pixel: the change's
@@ -3802,6 +4057,26 @@ A section 9 transform admitted under this section by its own entry, as section 1
   the second edge (about 33.4 ms). With 35 ms of work it takes the update to the third edge (about 50.1 ms).
   If dispatch or interrupts are disabled, the stock call returns `CAN_NOT_WAIT` without blocking.
   An interrupt handler has no thread to delay, so there too the stock call runs.
+- **Counted, not inferred (#4716).** `test_flip_wait_cost_is_counted` in `hle-thread-selftest` runs 12 updates of the
+  same work with each wait on the runtime's own scheduler, controller and display calls. Each update reads its pad,
+  works, sets its frame for the next VBLANK (`sync` 1) and waits. The work ends with the crossed VBLANKs delivered
+  to the title, or with them still pending. The controller samples handed to the reads are counted too, in the test.
+
+  | Work of an update | Crossed VBLANKs | Wait first: periods, frames shown | Test first: periods, frames shown |
+  | --- | --- | --- | --- |
+  | 10 ms | none | 12, 12 | 12, 12 |
+  | 17 ms | delivered | 24, 12 | 12, 12 |
+  | 17 ms | pending | 24, 12 | 24, 12 |
+  | 35 ms | delivered | 36, 12 | 25, 12 |
+  | 35 ms | pending | 36, 12 | 36, 12 |
+  | 20 ms, then 10 ms | delivered | 18, 12 | 12, 6 |
+  | 20 ms, then 10 ms | pending | 18, 12 | 18, 12 |
+
+  So a late update costs a wait-first loop one period, and costs a test-first loop one only while the VBLANK is
+  pending. A late update by itself loses no frame. A skipped wait can: in the 20 and 10 ms row the short update after it
+  sets its own frame before the VBLANK that would have shown the late one's, and that frame is never shown. These are
+  the runtime's counts on a synthetic guest, not a PSP measurement. A title that sets its frame after the wait, or
+  with `sync` 0, is not covered, and which of these a retail title does is unmeasured.
 - **What does not change.** Never more than one update per VBLANK, and so never more than 59.94 updates a second: a
   skip needs the title's own VBLANK count to have reached 1 since the loop last cleared it, and a second visit in the
   same logic update always waits. Each update still advances the game by the 60 Hz step, so game time per update is
@@ -3812,7 +4087,8 @@ A section 9 transform admitted under this section by its own entry, as section 1
 - **What the guest can observe.**
   - Guest registers and memory: at a skipped call `$v0` is 0, as the call returns. No memory is written; the counter is
     only read.
-  - VRAM bytes: the transform writes no VRAM. After a skip, drawing can start before the next VBLANK.
+  - VRAM bytes: the transform writes no VRAM. After a skip, drawing can start before the next VBLANK, and a frame set
+    with `sync` 1 can be replaced before it is shown (the table above).
     The effect on visible frame pacing in a retail match remains unverified.
   - Readbacks: unchanged.
   - Timing the guest can measure: on a skipped wait the thread blocks for 1 us instead of until the next VBLANK start,
@@ -4290,8 +4566,8 @@ so the pad sample it reads is younger when its frame reaches the screen.
   next read, a read of two or more buffers can return an extra sample (a read of one returns the newest).
   The planner judges lateness by the deadline alone. In package 16.0.0-pre1 a held overrun can skip the flip wait
   when the counter shows a delivered edge. With delivery still pending and the counter zero, a permitted wait
-  blocks until the following edge (section 11.3.2.8). Both can be late. The verdict alone cannot establish
-  whether an update or a displayed frame was lost.
+  blocks until the following edge (section 11.3.2.8, which counts periods and shown frames for each). Both can be
+  late. The verdict alone cannot establish whether an update or a displayed frame was lost.
 - **VRAM bytes:** unchanged for the same input. A frame can show input from up to one period later than without it.
 - **Readbacks:** unchanged.
 - **Timing:** differs. A held update starts later in its period, by the hold, so the guest's system time read at its
@@ -4632,3 +4908,57 @@ The feature of section 10.23 (#1732). How it draws is described there; this entr
   Real cast shadows are a separate, scene-level layer (section 10.23, "Next layer").
 - **Tier:** Ace (one title). **Default:** off, and in no graphics preset.
 - **Nothing worse (section 11.2, item 4):** not shown. The tests are synthetic.
+
+#### 11.3.14. Smooth Lines (`lines=smooth`)
+
+The feature of section 10.29 (#5871). How it draws is described there; this entry is what the guest can observe.
+
+- **Status: guest-visible, admitted by the owner on 2026-12-24 as an opt-in part, before the runs of section 11.2,
+  item 4.** Until those runs exist with Hot Shots Tennis and LittleBigPlanet, it stays off by default and in no graphics
+  preset. Each present commits the frame it shows to guest VRAM, so a frame with a smoothed line is the frame the guest
+  keeps. Its key, its library and per-title settings and this entry are in place (items 2, 3 and 6). It is not a
+  render-scale change under section 11.1: a strip does not move the picture toward the 1x picture.
+- **Key and off switch.** `lines=smooth` or `lines=off` on the launch line (section 10.1), an optional key: a line
+  without it reads as off, `lines=smooth` is refused unless the line carries `tier=ace`, and any other value refuses the
+  line. The player has a library setting and a per-title setting, "Smooth lines" (`"lines"`), each able to turn it off
+  alone; an unknown value in a settings file reads as off. The line carries `;lines=smooth` only for an Ace launch with the
+  part on. A game built before the key would refuse the whole line, so the player leaves the key out for it and says so.
+- **Never silent.** A run with it on prints `ACE_MODE: lines smooth (...)`, naming the committed frame as changed, and the
+  report carries `lines`. A run at 1x, or without the Vulkan renderer, reports it unavailable with the reason.
+- **What it changes:** the pixels of sloped lines, and those beside them, in the frame a present commits at a render scale
+  above 1x, and the depth those pixels hold. Section 10.29 lists the lines it leaves alone.
+- **VRAM bytes:** differ in those frames, colour and depth, at and beside those lines. At 1x nothing differs.
+- **Readbacks:** differ the same way, for a GE or display readback, save picture or screenshot that covers them, and for a
+  render-to-texture pass that draws a sloped line. A readback keeps the top-left device pixel of each guest pixel, so a
+  guest pixel the strip only partly covers can hold the line or what is under it.
+- **Timing:** differs in host time only (section 10.29, "Cost"). Not measured on a title. The GE timing model, the VBLANK
+  schedule and the media clocks are unchanged.
+- **I/O speed:** unchanged.
+- **Tier:** Ace. **Default:** off, and in no graphics preset.
+- **Nothing worse (section 11.2, item 4):** not shown yet. The tests are synthetic; no title has been run with it.
+
+#### 11.3.15. File Patches (`files=patch`, Not Yet Admitted)
+
+The feature of section 9.6.1 (#3392). How a package is made and checked is described there; this entry is what the
+guest can observe.
+
+- **Status: Experimental, not admitted under section 11.2.** Maintainer decision of 2026-12-07 on
+  [#3392](https://github.com/Jstar269/nakagawa-recomp/issues/3392): it ships as Experimental, for local packages
+  first. Owed: a library and a per-title setting (section 11.2, item 2) and the runs of item 4.
+- **Key and off switch.** `files=patch` or `files=off` on the launch line (section 10.1), an optional key: a line
+  without it reads as off, `files=patch` is refused unless the line carries `tier=ace`, and any other value refuses the
+  line. It is independent of 60 FPS game logic. No launcher writes it yet.
+- **Never silent.** A run with it on prints `ACE_MODE: files patch (...)` and `FILE_PATCH: <n> disc file(s) patched in
+  <n> place(s)`. With a build whose package patches nothing, the part is reported unavailable. A patch that cannot be
+  applied stops the run (section 9.6.1).
+- **What it changes:** the bytes the guest reads at the declared offsets of the declared files, and whatever the game
+  makes of them.
+- **VRAM bytes and readbacks:** not changed by the runtime; they differ where the game draws what it read.
+- **Timing:** the modelled drive time, asynchronous completion and media clocks are unchanged. Host time at start
+  grows by one read of each patched file, before the guest runs. A game that reads other text may take other paths.
+- **I/O speed:** unchanged in guest time.
+- **Tier:** Ace (one title). **Default:** off, and in no graphics preset.
+- **Nothing worse (section 11.2, item 4):** not shown. The tests are synthetic: `hle-thread-selftest` compares every
+  read near each edge with a file patched whole, by descriptor and by raw sector, and checks each refusal;
+  `test_enhancement_package` checks the package, the payload rule and the generated tables; and
+  `test_native_driver_hardening` checks that a refused patch ends the run before the guest starts.

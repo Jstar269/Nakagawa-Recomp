@@ -114,7 +114,7 @@ void scr_input_guide_box(NkUi *ui, NkUiId base, const PlayerUiInputGuide *guide,
     if (guide->folder != NULL && guide->folder[0] != '\0') {
         data.wrap = true;
         nk_ui_text(ui, base + 5u,
-                   nk_ui_text_clamp(ui, guide->folder, &data, inner, compact ? 1 : 2), &data);
+                   nk_ui_text_clamp_path(ui, guide->folder, &data, inner, compact ? 1 : 2), &data);
     }
     nk_ui_end_container(ui);
 }
@@ -130,6 +130,7 @@ float scr_flow_room(float height) {
 
 /* Whether the card being drawn has a foot of its own. Pages are drawn from one thread. */
 static bool s_flow_footed;
+static float s_flow_room; /* what nk_ui_dialog_begin_footed was given */
 
 static float flow_begin(NkUi *ui, float width, float height, float card_width, bool footed) {
     NkUiLayout layout;
@@ -153,6 +154,7 @@ static float flow_begin(NkUi *ui, float width, float height, float card_width, b
     card = width - 2.0f * NK_UI_GUTTER_NARROW;
     if (card > card_width) card = card_width;
     s_flow_footed = footed && scr_flow_room(height) >= FLOW_FOOT_ROOM;
+    s_flow_room = scr_flow_room(height);
     /* The card fits its content up to the room between the bars; a taller one
        scrolls there (SCR_PAGE_BODY_SCROLLS) instead of covering them. */
     if (!(s_flow_footed
@@ -183,7 +185,7 @@ float scr_flow_begin_footed(NkUi *ui, float width, float height, float card_widt
 bool scr_flow_foot(NkUi *ui) {
     const NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                           NK_UI_DIALOG_GAP);
-    return s_flow_footed ? nk_ui_dialog_foot(ui, FLOW_ID_FOOT)
+    return s_flow_footed ? nk_ui_dialog_foot(ui, FLOW_ID_FOOT, s_flow_room)
                          : nk_ui_begin_container(ui, FLOW_ID_FOOT, &column, NULL);
 }
 
@@ -253,6 +255,13 @@ void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t r
     char line[160];
     (void)snprintf(line, sizeof(line), NK_UI_STR(FLOW_EYEBROW_FORMAT), marker, text);
     nk_ui_text_role(ui, FLOW_ID_EYEBROW, nk_ui_caps(ui, line), NK_UI_TYPE_EYEBROW, rgba);
+}
+
+/* A card's title that holds a game's name. A name can have no spaces (most Japanese ones), so
+   one wider than the card is broken across lines and shown whole. */
+void scr_flow_title(NkUi *ui, const char *text, float inner) {
+    const NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TITLE, nk_ui_theme(ui)->paper);
+    nk_ui_text(ui, FLOW_ID_TITLE, nk_ui_text_break(ui, text, &title, inner), &title);
 }
 
 NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill) {

@@ -35,6 +35,7 @@
 #include <inttypes.h>
 #include <string.h>
 #include "recomp.h"
+#include "../core/nk_shared_helpers.h" /* the output relay (#3750) */
 #include "cpu_lle.h"   /* sr_guest_lane_hold (#2201) */
 #include "nested_frames.h"
 #include "dispatch_table.h"   /* guest code-address table + primitives (issue #45) */
@@ -2194,30 +2195,34 @@ static const char *dispatch_validated_boundary_name(const char *boundary) {
  * line keeps one shape for every parser. */
 static void dispatch_record_semantic_stop_issue(const char *boundary, unsigned issue) {
     if (!boundary || !boundary[0]) return;
+#if defined(_WIN32)
+    const wchar_t *path = _wgetenv(L"SR_BOOT_EVENT_FILE");
+#else
+    const char *path = getenv("SR_BOOT_EVENT_FILE");
+#endif
+    if (!path || !path[0]) return;
     /* No stdio stream: a stop for want of host memory (AOT_RETURN_TRACKING_UNAVAILABLE) must
      * not need memory to say so. */
+    /* Start a relayed event on its own line even after partial game output (#3750). */
+    const int relayed = nk_shared_output_relayed_env();
     char line[192];
     const int length = snprintf(line, sizeof line,
-            "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
-            dispatch_validated_boundary_name(boundary), issue);
+            "%sBOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
+            relayed ? "\n" : "", dispatch_validated_boundary_name(boundary), issue);
     if (length <= 0 || (size_t)length >= sizeof line) return;
 #if defined(_WIN32)
     /* The player's path comes in a Unicode environment (sched_record_deadlock_stop). */
-    const wchar_t *path = _wgetenv(L"SR_BOOT_EVENT_FILE");
-    if (!path || !path[0]) return;
-    const int events = _wopen(path, _O_WRONLY | _O_APPEND | _O_CREAT | _O_BINARY,
+    const int events = relayed ? 2 : _wopen(path, _O_WRONLY | _O_APPEND | _O_CREAT | _O_BINARY,
                               _S_IREAD | _S_IWRITE);
     if (events < 0) return;
     (void)_write(events, line, (unsigned)length);
-    (void)_close(events);
+    if (!relayed) (void)_close(events);
 #else
-    const char *path = getenv("SR_BOOT_EVENT_FILE");
-    if (!path || !path[0]) return;
-    const int events = open(path, O_WRONLY | O_APPEND | O_CREAT, 0666);
+    const int events = relayed ? STDERR_FILENO : open(path, O_WRONLY | O_APPEND | O_CREAT, 0666);
     if (events < 0) return;
     const ssize_t written = write(events, line, (size_t)length);
     (void)written;
-    (void)close(events);
+    if (!relayed) (void)close(events);
 #endif
 }
 
@@ -2502,11 +2507,30 @@ static int dispatch_again_for_flow(
     return dispatch_try_with_boundary(s, target, &again, drain);
 }
 
+/* SR_STOP_AT_FLOOR (#3910): a run that is to prove it executes only generated code ends here,
+ * before the interpreter's first instruction. dispatch_run_interp is its only way in. */
+static void dispatch_stop_at_floor(const CpuState *s, uint32_t target) {
+    static int s_stop = -1;
+    if (s_stop < 0) {
+        const char *value = getenv("SR_STOP_AT_FLOOR");
+        s_stop = value && value[0] && strcmp(value, "0") != 0;
+    }
+    if (!s_stop) return;
+    fprintf(stderr,
+            "INTERP_FLOOR_STOP: entry=0x%08" PRIx32 " reason=%s ra=0x%08" PRIx32
+            " uid=0x%" PRIx32 "; stopped by SR_STOP_AT_FLOOR\n",
+            target, sr_exec_entry_reason(), s->r[31], sched_current_uid());
+    sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, 0u, 0u);
+    fflush(stderr);
+    exit(1);
+}
+
 static int dispatch_run_interp(
     CpuState *s,
     uint32_t target,
     const SrGuestInterpCallBoundary *call_boundary,
     int drain) {
+    dispatch_stop_at_floor(s, target);
     SrGuestInterpFault fault;
     /* Without a call boundary, a segment drain's run is a TAIL step (dispatch_tail_step): it
      * leaves its handoff to the drain it runs in, as a native body does (#1935). */

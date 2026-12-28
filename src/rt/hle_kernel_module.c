@@ -11,6 +11,8 @@
  * from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "nk_port.h"
+#include "../core/nk_shared_helpers.h" /* the output relay (#3750) */
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
 #include "../platform/n3ds/lite_log.h"
 #endif
@@ -1291,7 +1293,15 @@ static uint32_t hle_libfont_startup_stop(const char *reason) {
                     "supported yet on this route; refusing to synthesize readiness, so the run "
                     "stops at %s\n", reason, HLE_LIBFONT_STARTUP_BOUNDARY);
     const char *path = getenv("SR_BOOT_EVENT_FILE");
-    if (path && path[0]) {
+    if (nk_shared_output_relayed_env()) {
+        /* The launcher relays this process's output (#3750): the line goes to stderr, in
+           order with the rest, and the launcher writes the file. It starts a line of its own
+           (nk_shared_relayed_event_begin). */
+        nk_shared_relayed_event_begin(stderr);
+        fprintf(stderr, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
+                HLE_LIBFONT_STARTUP_BOUNDARY, 299u);
+        fflush(stderr);
+    } else if (path && path[0]) {
         FILE *events = fopen(path, "ab");
         if (events) {
             fprintf(events,
@@ -1670,6 +1680,7 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
         module_info_fill(&mod->info, &img, image, text_size, data_size, bss_size);
     sr_flight_prx_load(image, 0u, mod->module_start, img.nimp, exported);
     sr_prx_image_free(&img);
+    NK_PORT_EVENT(NK_PORT_MODULE_LOADED, image, span, code->name);
     return 0;
 }
 
@@ -2276,7 +2287,13 @@ int hle_module_release(LoadedModule *mod) {
     mod->state = MODULE_STATE_UNLOADED;
     if (!mod->image_base || !another_record_references_image(mod)) {
         close_psmf_players_with_module(mod);   /* before the exports go */
-        if (mod->image_base) unload_prx_image(mod->image_base);
+        /* Stop leaves the image resident. Only the last unload retires its exports. */
+        if (mod->image_base) {
+            unload_prx_image(mod->image_base);
+            if (mod->code)
+                NK_PORT_EVENT(NK_PORT_MODULE_UNLOADED, mod->image_base, mod->image_end - mod->image_base,
+                              mod->code->name);
+        }
     }
     retire_loaded_module(mod);
     return 1;

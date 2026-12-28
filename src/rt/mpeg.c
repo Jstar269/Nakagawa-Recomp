@@ -31,6 +31,8 @@
 #include "sr_h264.h"
 #include "ge_shared.h"       /* movie provenance (#2111) */
 #include "psmf_producer.h"
+#include "ace.h"             /* movie captions (contract section 10.28) */
+#include "nk_port.h"
 #include "atrac3p_bridge.h"
 /* Outside every host guard on purpose: call_guest3() is unconditional, so a
  * declaration that only exists in the SDL3 build is an implicit-declaration
@@ -749,6 +751,10 @@ static int64_t au_read_pts(uint32_t auAddr) {
  * memory at [first, first + bytes) with this 90 kHz presentation time. */
 void sr_psmf_av_note_video_delivery(uint32_t first, uint32_t bytes, int64_t pts, int pts_valid);
 int sr_psmf_av_active(void);   /* SR_MPEGAV: the picture hashes below are kept only for it */
+/* Movie captions (ace.h, hle_mpeg.c): decoder `owner` starts the movie whose PSMF header is at
+ * `header` in guest memory; it delivered its next picture. Both do nothing without captions=on. */
+void sr_movie_caption_start(uint32_t owner, uint32_t header);
+void sr_movie_caption_picture(uint32_t owner);
 /* A movie picture now sits at [first, first + bytes) (ge_shared.h): the texture dump skips it. */
 void sr_video_frame_note(uint32_t first, uint32_t bytes);
 
@@ -823,6 +829,7 @@ static void mpeg_pictures_report(const Mpeg *ctx, const char *reason);
 static void mpeg_release(Mpeg *ctx, const char *reason) {
     mpeg_pictures_report(ctx, reason);
     sr_movie_forget_owner(ctx->guestAddr);   /* its pictures are no longer movie frames (#2111) */
+    ace_captions_forget(ctx->guestAddr);
 #if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)   /* the guard of the create in Put */
     if (ctx->h264 >= 0) { sr_h264_destroy(ctx->h264); ctx->h264 = -1; }
 #endif
@@ -831,6 +838,7 @@ static void mpeg_release(Mpeg *ctx, const char *reason) {
     ctx->ycbcrCarry = NULL;
     mpeg_audio_close(ctx);
     ctx->used = 0;
+    NK_PORT_EVENT(NK_PORT_MOVIE_DELETED, ctx->guestAddr, 0u, NULL);
 }
 
 uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_t ringAddr,
@@ -876,6 +884,7 @@ uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_
     ctx->lastAuPts = -1;
     ctx->h264 = -1;
     sr_psmf_av_set_pictures_report(mpeg_pictures_report_all);
+    NK_PORT_EVENT(NK_PORT_MOVIE_CREATED, mpegAddr, 0u, NULL);
     return 0;
 }
 
@@ -951,6 +960,7 @@ uint32_t mpeg_query_stream_offset(uint32_t mpegAddr, uint32_t bufferAddr, uint32
     if (ctx->version < 0) { MEM_W32(offsetAddr, 0); return SCE_MPEG_ERROR_BAD_VERSION; }
     if ((ctx->offset & 2047) != 0 || ctx->offset == 0) { MEM_W32(offsetAddr, 0); return SCE_MPEG_ERROR_INVALID_VALUE; }
     MEM_W32(offsetAddr, ctx->offset);
+    sr_movie_caption_start(ctx->guestAddr, bufferAddr);
     return 0;
 }
 
@@ -1743,6 +1753,7 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
             picPts = mpeg_unit_time_take(ctx, &info);
             ctx->h264Frames++;
             ctx->picDelivered++;
+            sr_movie_caption_picture(ctx->guestAddr);
         }
         /* Movie provenance (#2111, ge_shared.h): the picture now in the buffer, for the movie
          * upscaler. A no-op unless SR_MOVIE_UPSCALE is on. */
@@ -2422,6 +2433,7 @@ uint32_t mpeg_avc_decode_ycbcr(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufP
         return stored;
     }
     ctx->picDelivered++;
+    sr_movie_caption_picture(ctx->guestAddr);
     ycbcr_picture_set(mpegAddr, bytes, pts);
     MEM_W32(initAddr, 1u);
     if (mpeg_log_on()) {
@@ -2512,6 +2524,7 @@ uint32_t mpeg_avc_decode_stop_ycbcr(uint32_t mpegAddr, uint32_t bufPtr, uint32_t
             return stored;
         }
         ctx->picDelivered++;
+        sr_movie_caption_picture(ctx->guestAddr);
         ycbcr_picture_set(mpegAddr, bytes, pts);
     }
     MEM_W32(statusAddr, got ? 1u : 0u);
@@ -2988,6 +3001,7 @@ uint32_t mpeg_avc_decode_flush(uint32_t mpegAddr) {
     Mpeg *ctx = mpeg_find(mpegAddr);
     if (!ctx) return (uint32_t)-1;
     ctx->videoPts = 0;   /* an offset from firstTimestamp, as analyze() sets it */
+    ace_captions_rewind(ctx->guestAddr);
     ctx->videoEnd = 0;
     ycbcr_drop_held(ctx);
     return 0;

@@ -1387,6 +1387,21 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("s_adr.set_rate(window, hz,", match.group(1))
         self.assertNotIn("SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER", match.group(1))
 
+    def test_the_performance_hint_follows_the_games_own_rate(self) -> None:
+        """#5939: with Ace off the hint always had a 60 FPS game's limit. ace-selftest checks the
+        choice of the limit; only Android compiles the caller, so this checks that it asks for it,
+        and that the frame rate request still follows Ace's detector alone."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        hint = re.search(r"^static void android_hint_frame\(void\) \{\n(.*?)^\}$", source, re.S | re.M)
+        rate = re.search(r"^static float android_title_rate_hz\(void\) \{\n(.*?)^\}$", source, re.S | re.M)
+        assert hint is not None and rate is not None
+        self.assertIn("AceWorkLimit *limit = &s_adr.hint_limit;", hint.group(1))
+        self.assertRegex(hint.group(1), r"work_ns = ace_work_limit_present\(limit, ace_title_rate\(\), [^;]*"
+                                        r"ace_title_pictures\(\), SDL_GetTicksNS\(\),\s*android_thread_cpu_ns\(\)\);")
+        self.assertIn("s_adr.hint_update(s_adr.hint_session, limit->ns)", hint.group(1))
+        self.assertIn("if (work_ns > 0) (void)s_adr.hint_report(s_adr.hint_session, work_ns);", hint.group(1))
+        self.assertIn("ace_display_rate_hz(ace_rate_stable(),", rate.group(1))
+
     def test_the_swapchain_line_is_not_added_to_desktop_output(self) -> None:
         """Every desktop swapchain replacement printed a new line: it is now Android's, and a
         desktop surface's only when its transform is not the identity."""
@@ -1558,7 +1573,14 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("player_font_import_documents(job->fonts, content_import_font_document,", worker)
         self.assertIn("player_host_import_content_uri(", document)
         # The third caller is the exported-file job (#4212): one private copy, unpacked by the consume step.
-        self.assertEqual(source.count("player_host_import_content_uri("), 3)
+        # The fourth is a texture pack's .zip (#4081), copied by its own worker.
+        pack_copy = source.split("static bool texpack_zip_copy(", 1)[1].split("\n}", 1)[0]
+        pack_worker = source.split("static int SDLCALL texpack_zip_worker(", 1)[1].split("\n}", 1)[0]
+        pack_start = source.split("static void texpack_zip_start(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("player_host_import_content_uri(", pack_copy)
+        self.assertIn(".copy = texpack_zip_copy,", pack_worker)
+        self.assertIn('SDL_CreateThread(texpack_zip_worker, "texpack-zip", work)', pack_start)
+        self.assertEqual(source.count("player_host_import_content_uri("), 4)
 
     def test_the_launcher_opens_no_file_from_its_start(self) -> None:
         """SDLActivity.onCreate (SDL3 3.4.22) hands the path of the start intent's data to
@@ -1870,6 +1892,12 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,\n"
                       "                                                               "
                       "sdl3vk_present_inset(w, h), INT32_MAX)", pause)
+        # A turned phone keeps its size, so the pause loop asks after each poll whether the cutout
+        # moved (#5939). gui-present-selftest checks the answer and the picture, not this call.
+        frame = gui[gui.index("SrPauseFrame gui_pause_frame(void) {"):]
+        frame = frame[:frame.index("\n}\n")]
+        self.assertRegex(frame, r"(?s)sdl3vk_poll\(\).*gui_pause_cutout_moved\(\)\) \{\s*s_pause_dirty = 1;"
+                                r"\s*s_pause_base_dirty = 1;\s*s_pause_next_ns = 0;\s*\}.*now < s_pause_next_ns")
 
     def test_reduce_motion_follows_remove_animations(self) -> None:
         """#4027: on Android, Reduce motion "Automatic" follows the system's Remove animations.
@@ -1899,6 +1927,21 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIsNotNone(min_sdk, "minSdk")
         assert min_sdk is not None
         self.assertGreaterEqual(int(min_sdk.group(1)), 26, "ValueAnimator.areAnimatorsEnabled")
+        # A game draws on a guest's stack, where that Java call may not run (#5951): the launcher
+        # sends on or off, and the game asks the system only when it was sent neither.
+        for name in ("gui.c", "overlay/overlay_host.c"):
+            game = (ROOT / "src" / "rt" / name).read_text(encoding="utf-8")
+            with self.subTest(source=name):
+                self.assertEqual(len(re.findall(
+                    r"(?<!bool )nk_platform_prefers_reduced_motion\(\)", game)), 1)
+                self.assertRegex(game, r"nk_overlay_system_choice\(motion, false\) \|\|\s*"
+                                 r"\(nk_overlay_system_choice\(motion, true\) &&\s*"
+                                 r"nk_platform_prefers_reduced_motion\(\)\)")
+        # The launcher decides that from the host it runs on; test_player_state tests each host.
+        player = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        self.assertIn("void player_app_read_system_preferences(PlayerApp *app) {\n"
+                      "    player_app_read_system_preferences_for_host(app, nk_platform_host_kind());\n}",
+                      player)
 
     def test_the_player_starts_after_the_toolchain_variables_reach_native_code(self) -> None:
         """Under an ARM translation layer the player library has its own libc, which took the
@@ -2092,6 +2135,27 @@ class AndroidAppContractTests(unittest.TestCase):
                     self.assertEqual(traced, f"{import_trace}{trace}{handler_trace}shutdown(no-exit-file) ")
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_direct_launch_never_asks_the_system_for_reduced_motion(self) -> None:
+        """#5951: the game may not ask Java from a guest's stack, so the launcher sends its answer
+        in SR_REDUCE_MOTION, which reaches the runtime as sent. A title started without one gets
+        off, not the unset value that asks the system."""
+        with tempfile.TemporaryDirectory(prefix="nk-title-shim-") as tmp:
+            work = Path(tmp)
+            program = self._build_title_shim(work)
+            for name, imported, motion in (("unset", None, "off"), ("on", "on", "on"), ("off", "off", "off")):
+                with self.subTest(case=name):
+                    env = {key: value for key, value in os.environ.items()
+                           if key not in ("SR_REDUCE_MOTION", "NK_TEST_IMPORTED_ENV",
+                                          "NK_ANDROID_PID_FILE", "NK_ANDROID_EXIT_FILE")}
+                    env["NK_TEST_TRACE"] = str(work / f"trace-{name}")
+                    if imported is not None:
+                        env["NK_TEST_IMPORTED_ENV"] = f"SR_REDUCE_MOTION={imported}\n"
+                    ran = subprocess.run([str(program), "reduce-motion"], env=env, check=False, timeout=60)
+                    self.assertEqual(ran.returncode, 12)
+                    traced = (work / f"trace-{name}").read_text(encoding="utf-8")
+                    self.assertIn(f"motion={motion} ", traced)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
     def test_a_direct_launch_gets_the_bundled_project_fonts(self) -> None:
         """#4012: a title started straight through TitleActivity had no SR_FONTDIR, and its
         runtime looked for the project fonts beside its library, where there are none, so text
@@ -2260,12 +2324,14 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertNotRegex(launch, r'"SR_GPU_GE=[0-9]')
         self.assertIn('#define NK_PLAY_GPU_GE "1"',
                       (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8"))
+        # Reduced motion is never left for the runtime to ask Java (#5951).
+        self.assertEqual(statements[3], 'set_env_default("SR_REDUCE_MOTION", "off");')
         # The project fonts the APK unpacks to <files>/font, for a direct launch (#4012).
-        self.assertEqual(statements[3], "set_project_font_default();")
-        self.assertEqual(statements[4], '(void)nk_platform_host_startup("nakagawa-title");')
+        self.assertEqual(statements[4], "set_project_font_default();")
+        self.assertEqual(statements[5], '(void)nk_platform_host_startup("nakagawa-title");')
         # The perf-counters file (#5088), read once the log is open so the run log says why.
-        self.assertEqual(statements[5], "set_perf_counters_default();")
-        self.assertEqual(statements[6], "__wrap_exit(main(argc, argv));")
+        self.assertEqual(statements[6], "set_perf_counters_default();")
+        self.assertEqual(statements[7], "__wrap_exit(main(argc, argv));")
         self.assertIn("#include <SDL3/SDL_system.h>", shim)
         header = (ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
         self.assertIn("bool nk_platform_android_import_environment(void *jni_env);", header)
@@ -2647,6 +2713,15 @@ static jobject s_activity;
 static void *SDL_GetAndroidJNIEnv(void) { return s_env; }
 static void *SDL_GetAndroidActivity(void) { return (*s_env)->NewLocalRef(s_env, s_activity); }
 
+static PlayerApp *s_app;
+// STATUS_LEAD
+#define player_ui_saves_job_step NULL
+typedef struct {
+    bool bring_in;
+    PlayerSavesWork saves;
+    char name[NK_MAX_PATH];
+} PlayerUiSavesJob;
+
 struct PlayerUiNk {
     NkUiRouter *router;
     PlayerGameIdentity title_game;
@@ -2658,15 +2733,19 @@ struct PlayerUiNk {
     char saves_ask_name[72];
     bool saves_ask_other_name;
     PlayerSavesPlace saves_place;
-    char saves_status[NK_MAX_PATH + 200];
+    PlayerUiSavesJob *saves_job;
+    bool saves_unsure, saves_list_due, saves_room_due;
+    char saves_status[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
+    char saves_status_now[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     PlayerUiNoteKind saves_status_kind;
 };
 
-/* The card's list of backups, which no scenario reads. */
-static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int index) {
+/* No drawing or background page reads in the host JVM. */
+void player_ui_nk_request_present(PlayerUiNk *player) { (void)player; }
+static void player_ui_saves_look_forget(PlayerUiNk *player) { (void)player; }
+static void player_ui_saves_list_read(PlayerUiNk *player, PlayerApp *app) {
     (void)player;
     (void)app;
-    (void)index;
 }
 
 /* No scenario starts the search for older saves, so there is none to stop. */
@@ -2691,7 +2770,6 @@ typedef struct {
 #define player_ui_test_answer_picker(callback, pick) (abort(), false)
 #define player_take_save_folder_pick(ui, app) ((void)0)
 
-static PlayerApp *s_app;
 static PlayerUiNk s_ui;
 
 static void frame(void) {
@@ -2830,6 +2908,20 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
             function(ui, "bool player_ui_nk_holds_save_pick("),
             function(ui, "bool player_ui_nk_save_pick_waits("),
             function(ui, "void player_ui_nk_cancel_save_pick("),
+            function(ui, "static int player_ui_saves_page_of("),
+            function(ui, "static void player_ui_saves_say_in_library(PlayerApp *app, const char *text) {"),
+            function(ui, "static void player_ui_saves_done_line("),
+            function(ui, "static void player_ui_saves_work_show("),
+            # Run the real add and completion on this thread before Java takes its snapshot.
+            """static void player_ui_saves_job_start(PlayerUiNk *player, PlayerUiSavesJob *job,
+                                                       const char *name) {
+                PlayerApp *app = s_app;
+                player_saves_work_run(&job->saves);
+                player_ui_saves_work_show(player, app, &job->saves, name,
+                                          player_app_saves_work_finish(app, &job->saves));
+                free(job);
+            }""",
+            function(ui, "static void player_ui_saves_work("),
             function(ui, "static void player_ui_saves_add("),
             _between(main, "static uint64_t s_save_sequence;", "/* A title's Enhanced page"),
             function(main, "static void player_release_save_folder("),
@@ -2837,6 +2929,7 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
         ))
         code = _SAVE_ROUTE_C
         for marker, text in {
+            "// STATUS_LEAD": _between(ui, "#define PLAYER_UI_SAVES_STATUS_LEAD_MAX ", "\n"),
             "// TYPES": _between(header, "typedef enum {\n    PLAYER_SAVE_POLL", "\n\n"),
             "// LAUNCHER": launcher,
             "// REQUESTS": _between(main, "    static unsigned s_test_save_serial;\n", "\n    if (app->android_export"),
@@ -4586,9 +4679,9 @@ class AndroidPackageExportTests(unittest.TestCase):
                 self.assertNotIn(name, os.environ)
             self.assertEqual(os.environ[name], "before")
 
-    def _command_args(self, **overrides: Any) -> mock.Mock:
+    def _command_args(self, **overrides: Any) -> types.SimpleNamespace:
         """A build-package command line, as argparse hands it to cmd_build_package."""
-        args = mock.Mock(
+        args = types.SimpleNamespace(
             disc_id="ULUS99998", user_data_root=self.user, target="android",
             enhancement_package=None, experimental_60hz=False, code_hook_package=None,
             ace_cull=False, build_speed=None, progress_json=None, log_file=None,
@@ -6138,6 +6231,13 @@ int nk_shim_runtime_main(int argc, char **argv) {
         say(" ");
         return 8;
     }
+    if (strcmp(mode, "reduce-motion") == 0) {
+        const char *motion = getenv("SR_REDUCE_MOTION");
+        say("motion=");
+        say(motion ? motion : "(unset)");
+        say(" ");
+        return 12;
+    }
     if (strcmp(mode, "font-dir") == 0) {
         const char *font = getenv("SR_FONTDIR");
         say("fontdir=");
@@ -7500,6 +7600,54 @@ class AndroidBundleWriterTests(unittest.TestCase):
             with self.subTest(length=len(name), last=len(name.rsplit("/", 1)[1])):
                 self.assertEqual(
                     self.nk_cli._is_valid_android_file_entry_name(name, GOLDEN_DISC_ID), allowed)
+
+    def test_all_long_module_names_are_logged_before_the_build(self) -> None:
+        """#5581: a title manifest allows a 128-character module name and the exported file 64. An
+        Android build names such a module before it compiles; a PC build has no such file."""
+        import title_manifest  # noqa: PLC0415
+
+        fits, long_name, longest = "a" * 60 + ".prx", "b" * 61 + ".prx", "c" * 124 + ".prx"
+        for name in (fits, long_name, longest):
+            self.assertIsNotNone(title_manifest.FILENAME_RE.fullmatch(name))
+        modules = self.root / "modules"
+        modules.mkdir()
+        for name in (longest, fits, long_name):
+            (modules / name).write_bytes(b"x")
+        disc = GOLDEN_DISC_ID
+        export = self.nk_cli.android_export_root(self.root, disc) / "packages" / disc
+        for target_dir, module_dir, json_stdout, named in (
+            (export, modules, False, [long_name, longest]),
+            (export, modules, True, [long_name, longest]),
+            (export, None, False, []),
+            (self.root / "packages" / disc, modules, False, []),
+        ):
+            with self.subTest(target=target_dir, modules=module_dir, json=json_stdout):
+                entry_root = self.root / "entry"
+                reporter = mock.Mock(is_json_stdout=json_stdout, log_file=None)
+                st = self.nk_cli._PackageBuild(
+                    args=types.SimpleNamespace(target="android" if target_dir == export else "host"),
+                    stage_observer=None, reporter=reporter, entry={},
+                    entry_root=entry_root, entry_package=entry_root / "package",
+                    user_root=self.root, target_dir=target_dir, module_dir=module_dir)
+                stdout = io.StringIO()
+                with mock.patch("sys.stdout", stdout), \
+                     mock.patch.object(self.nk_cli, "_package_cache_check", return_value=0) as cache:
+                    if named:
+                        with self.assertRaises(self.nk_cli.PackageBuildError):
+                            self.nk_cli._run_package_build_stages(st)
+                        cache.assert_not_called()
+                    else:
+                        self.assertEqual(self.nk_cli._run_package_build_stages(st), 0)
+                        cache.assert_called_once_with(st)
+                expected = [
+                    f"ANDROID_MODULE_NAME_TOO_LONG: the module name {name} has {len(name)} characters. "
+                    "The exported file allows 64." for name in named]
+                logged = [call.args[0] for call in reporter.log.call_args_list
+                          if call.args[0].startswith("ANDROID_")]
+                self.assertEqual(logged, expected)
+                printed = [line for line in stdout.getvalue().splitlines()
+                           if line.startswith("ANDROID_")]
+                self.assertEqual(printed, [] if json_stdout else expected)
 
     def test_a_long_module_name_is_named_before_the_build(self) -> None:
         """#5581: an Android export must fit even when the package is already cached."""

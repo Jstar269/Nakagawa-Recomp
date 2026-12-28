@@ -1187,6 +1187,7 @@ static uint32_t audio_src_drain(void) {
         q = hle_audio_queued(ch);
         if (audio_wait_moved_nothing(ch, before_us, before, q)) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
     }
+    if (s_audio_src_owned == AUDIO_SRC_BY_SRC) audio_note_lead((int)ch, q);
     return 0;
 }
 
@@ -1217,8 +1218,12 @@ static uint32_t audio_src_release(int owner) {
     sr_audio_resampler_destroy(&s_audio_src_resampler);
     return 0;
 }
-/* PSPAutotests tests/audio/sceaudio/output.expected (49ed32cd, #5800): a NULL
- * SRC output waits for playback and returns 0. Vaudio NULL is unmeasured. */
+/* (vol, buf) blocking output: returns the reserved sample count. An SRC output with a NULL buffer
+ * plays nothing, waits for the queued sound to end and returns 0: PSPAutotests
+ * tests/audio/sceaudio/output.expected at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a
+ * PSP; corroborative, not measured by this project) shows it at 44100 Hz, with 0 samples remaining
+ * after each, and the 0 at 48000 Hz (#5800). It has no Vaudio line, so a NULL Vaudio output keeps
+ * the sample count and the one-period wait, unmeasured. */
 static uint32_t audio_src_output(CpuState *s, int owner, uint32_t vol, uint32_t buf) {
     if (s_audio_src_owned != owner) return SCE_AUDIO_ERROR_NOT_RESERVED;
     if (vol > SCE_AUDIO_OUTPUT2_VOLUME_MAX) return SCE_AUDIO_ERROR_INVALID_VOL;

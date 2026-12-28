@@ -200,6 +200,12 @@ void sr_debug_init_watches(void) {{}}
 int sr_debug_streams_init(void) {{ return 0; }}
 void sr_profile_init(void) {{}}
 void sr_register_all(void) {{}}
+/* The package's file patches (contract 9.6.1): HARNESS_FILE_PATCHES is what checking them answers. */
+int sr_file_patches_start(int wanted) {{
+    const char *answer = getenv("HARNESS_FILE_PATCHES");
+    fprintf(stderr, "HARNESS_FILE_PATCHES wanted=%d\\n", wanted);
+    return wanted && answer ? atoi(answer) : 0;
+}}
 /* The #855 TAIL protocol lives in guest_interp.c, which this harness does not link.
  * The harness's host entry drains through sr_call_body; its bodies record no transfer. */
 SrTailTransfer sr_tail_transfer;
@@ -275,12 +281,21 @@ int gui_headless_acceptance_requested(void) {{ return 0; }}
 int gui_headless_acceptance_ready(void) {{ return 0; }}
 int gui_headless_acceptance_complete(void) {{ return 0; }}
 uint32_t gui_headless_acceptance_presented_frames(void) {{ return 0u; }}
-/* No window, so no pause presenter (gui.c): driver.c installs none of its callbacks. */
-int gui_pause_presenter(void) {{ return 0; }}
+/* No window, so no pause presenter (gui.c): driver.c installs none of its callbacks, but for the
+ * "pause_host" mode. */
+static int g_pause_presenter = 0;
+int gui_pause_presenter(void) {{ return g_pause_presenter; }}
 int gui_pause_busy_reason(void) {{ return 0; }}
 void gui_pause_enter(void) {{}}
 SrPauseFrame gui_pause_frame(void) {{ return SR_PAUSE_FRAME_RESUME; }}
 void gui_pause_leave(void) {{}}
+int gui_running_menu_open(SrPauseSource source) {{ (void)source; return 0; }}
+void gui_running_menu_frame(void) {{}}
+/* No ad hoc session (hle_network.c), so no room, but for the "pause_host" mode. */
+static int g_in_room = 0;
+int sr_net_in_room(void) {{ return g_in_room; }}
+static int g_rooms_over = 0;
+int sr_net_rooms_over(void) {{ return g_rooms_over; }}
 /* No window to quit and no GE capture to finish (gui.c, ge.c): nothing stops a scheduler run. */
 int gui_stop_requested(void) {{ return 0; }}
 int gui_quit_requested(void) {{ return 0; }}
@@ -296,6 +311,7 @@ void ge_capture_exit_set_deferred(int deferred) {{ (void)deferred; }}
 void sr_texdump_exit_finish(void) {{}}
 /* No cheat file is loaded (sr_cheats_init is gui.c's), so the run's end has no hold counts. */
 void sr_cheats_run_end(void) {{}}
+void sr_mods_start(void) {{}}
 int (*sr_sched_stop_requested)(void) = NULL;
 const SrPauseHost *sr_sched_pause_host = NULL;
 void sr_audio_pause_enter(void) {{}}
@@ -880,6 +896,37 @@ int main(int argc, char **argv) {{
         return result;
     }}
 
+    if (strcmp(mode, "pause_host") == 0) {{
+        /* #5853: with a presenter the scheduler's host has the menu over a running game, and the
+         * game goes on in a room, and only there: a menu left open after it asks for a pause. */
+        if (argc < 3) return 137;
+        g_pause_presenter = 1;
+        char *argv_fake[] = {{
+            "driver", "--image", argv[2], "0x08000000", "0x08000010", "none", "none", "--gui"
+        }};
+        int result = driver_main(8, argv_fake);
+        if (result != 0) return result;
+        const SrPauseHost *host = sr_sched_pause_host;
+        if (!host || host->menu_open != gui_running_menu_open ||
+            host->menu_frame != gui_running_menu_frame || !host->game_goes_on ||
+            !host->online_session || !host->online_session()) {{
+            fprintf(stderr, "the pause host lacks the menu over a running game or the online session\\n");
+            return 138;
+        }}
+        g_rooms_over = 1;
+        if (host->online_session()) {{
+            fprintf(stderr, "a lost lobby still blocks a background pause\\n");
+            return 138;
+        }}
+        for (g_in_room = 0; g_in_room < 2; g_in_room++) {{
+            if (!host->game_goes_on() != !g_in_room) {{
+                fprintf(stderr, "game_goes_on is wrong: in a room %d\\n", g_in_room);
+                return 139;
+            }}
+        }}
+        return 0;
+    }}
+
     if (strcmp(mode, "audio_open_sched") == 0) {{
         /* #2361: the scheduler path opens the host audio device once, after the scheduler
          * thread is raised (sched_preempt_timer_start), before the guest's first instruction,
@@ -1096,7 +1143,8 @@ int main(int argc, char **argv) {{
                 encoding="ascii",
             )
             build_harness(lite_title, ["-DSR_LITE_COMPACT_MEMORY", "-include", str(layout)],
-                          str(RT_DIR / "iso_public.c"), str(RT_DIR / "iso_dir_walk.c"))
+                          str(RT_DIR / "iso_public.c"), str(RT_DIR / "iso_dir_walk.c"),
+                          str(RT_DIR / "iso_mods.c"))
             self.check_lite_disc_load(lite, lite_title, tmpdir, sample_img)
 
             # 1. Valid seed trace
@@ -1139,6 +1187,27 @@ int main(int argc, char **argv) {{
             # 6. Valid --image load
             valid_img = subprocess.run([str(exe), "image_valid", str(sample_img)], capture_output=True, text=True)
             self.assertEqual(valid_img.returncode, 0, valid_img.stderr + valid_img.stdout)
+
+            # 6a. files=patch (contract 11.3.15): the patches are asked for only by a valid Ace line
+            # that says so, and a run that asked never goes on without them.
+            line = "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off"
+            for spec, answer, wanted, status in (
+                (None, "-1", 0, 0), ("off", "-1", 0, 0), (f"{line};tier=ace", "-1", 0, 0),
+                (f"{line};tier=ace;files=patch", "1", 1, 0),
+                (f"{line};tier=ace;files=patch", "-1", 1, 1),
+                (f"{line};files=patch", "1", 0, 1),            # refused: files needs tier=ace
+            ):
+                with self.subTest(file_patches=spec, answer=answer):
+                    patch_env = {k: v for k, v in os.environ.items() if k != "SR_ACE"}
+                    patch_env["HARNESS_FILE_PATCHES"] = answer
+                    if spec is not None:
+                        patch_env["SR_ACE"] = spec
+                    patched = subprocess.run([str(exe), "image_valid", str(sample_img)],
+                                             capture_output=True, text=True, timeout=60, env=patch_env)
+                    self.assertEqual(patched.returncode, status, patched.stderr + patched.stdout)
+                    self.assertIn(f"HARNESS_FILE_PATCHES wanted={wanted}\n", patched.stderr)
+                    self.assertEqual("ENHANCEMENT_DATA_MISMATCH" in patched.stderr, status == 1, patched.stderr)
+                    self.assertEqual("done (hit_hle=" in patched.stderr, status == 0, patched.stderr)
 
             unregistered = subprocess.run(
                 [str(exe), "image_unregistered_nid", str(sample_img)],
@@ -1252,6 +1321,11 @@ int main(int argc, char **argv) {{
                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                     )
                     self.assertEqual(caption.returncode, 0, caption.stderr + caption.stdout)
+            # 6c''. #5853: the driver hands the scheduler the menu over a running game.
+            pause_host = subprocess.run(
+                [str(exe), "pause_host", str(sample_img)], capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(pause_host.returncode, 0, pause_host.stderr + pause_host.stdout)
             # 6d. A scheduler run whose module_start thread could not be created ran no guest
             # thread: the driver ends it with status 2, never as a run that returned (exit 0).
             no_entry_env = os.environ.copy()

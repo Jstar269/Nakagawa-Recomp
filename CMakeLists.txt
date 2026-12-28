@@ -899,6 +899,7 @@ add_executable(test_cover_art
     tests/native/native_test_isolation.c
     src/player/package_builder.c
     src/player/cover_art.c
+    src/player/steam_art.c
     src/ui/nk_ui_image.c
 )
 target_include_directories(test_cover_art PRIVATE
@@ -1158,6 +1159,7 @@ if(BUILD_PLAYER)
         src/core/nk_achievements.c
         ${NK_RCHEEVOS_PLAYER_SOURCES}
         src/player/cover_art.c
+        src/player/steam_art.c
         src/player/adhoc_servers.c
         src/core/nk_adhoc_lan_host.c
         src/player/cheat_db.c
@@ -1462,6 +1464,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/sr_coro.c
     src/rt/iso_public.c
     src/rt/iso_dir_walk.c
+    src/rt/iso_mods.c
     src/rt/pgd.c
     src/core/nk_psp_crypto.c
     src/core/nk_psp_keystore.c
