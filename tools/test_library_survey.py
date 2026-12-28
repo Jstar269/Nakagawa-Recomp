@@ -33,6 +33,7 @@ if str(TOOLS) not in sys.path:
 import boot_gate  # noqa: E402
 import compat_table  # noqa: E402
 import evidence_model  # noqa: E402
+import hle_sources  # noqa: E402
 import import_fixtures  # noqa: E402
 import library_regress  # noqa: E402
 import library_survey as survey  # noqa: E402
@@ -169,7 +170,7 @@ class GapTests(unittest.TestCase):
                 self.assertNotIn("08804abc", gap.name)
 
     def test_the_parsed_lines_are_the_ones_the_runtime_prints(self) -> None:
-        hle = (ROOT / "src" / "rt" / "hle.c").read_text(encoding="utf-8")
+        hle = hle_sources.text()
         recomp = (ROOT / "src" / "rt" / "recomp.c").read_text(encoding="utf-8")
         for text, source in (
                 ('"HLE: controlled refusal: %s (NID 0x%08x) returned 0x%08x; in the works', hle),
