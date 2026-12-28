@@ -14,12 +14,13 @@
 /* The Details box holds the whole reason, broken inside any word wider than the box, and scrolls
    in its own box when the card has no room for all of it, as RetroAchievements' consent card does
    its text: Back to library, Try again and Copy details stay on screen below it, and Page Up and
-   Page Down (the pad's triggers) scroll it a view less one line (#4662). A press before the box
-   is first laid out is dropped: the card opens at its first line. Returns whether it scrolls,
-   so the card can say how. */
-static bool error_details_scroll(NkUi *ui, NkUiId scroller) {
-    NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, 0u);
-    const float line = nk_ui_line_height(ui, &data);
+   Page Down (the pad's triggers) scroll it a view less one line (#4662). A card with no Details
+   scrolls itself that way, as its sentence can name several folders (#5807). A press before the
+   box or card is first laid out is dropped: the card opens at its first line. Returns whether it
+   scrolls, so the card can say how. */
+static bool error_page_scroll(NkUi *ui, NkUiId scroller, NkUiTypeRole role) {
+    const NkUiTextStyle text = nk_ui_type(role, 0u);
+    const float line = nk_ui_line_height(ui, &text);
     NkUiScrollState state;
     NkUiNavDir page;
     const bool known = nk_ui_scroll_state(ui, scroller, &state);
@@ -53,6 +54,7 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
     if (inner <= 0.0f) return result;
     /* Only the Details box can give way: a card without one scrolls as a whole. */
     const bool fit = has_details && scr_flow_fit_begin(ui, FLOW_ID_DETAILS + 4u, height);
+    if (!has_details) (void)error_page_scroll(ui, FLOW_ID_CARD, NK_UI_TYPE_BODY);
     scr_flow_eyebrow(ui, FLOW_MARK_CROSS, safe_text(model->badge, NK_UI_STR(ERROR_BADGE)), theme->error);
     nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title, NK_UI_STR(ERROR_TITLE)),
                     NK_UI_TYPE_TITLE, theme->paper);
@@ -78,7 +80,7 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
             data.wrap = true;
             if (model->details != NULL && model->details[0] != '\0') {
                 const NkUiId scroller = FLOW_ID_DETAILS + 4u;
-                const bool scrolls = error_details_scroll(ui, scroller);
+                const bool scrolls = error_page_scroll(ui, scroller, NK_UI_TYPE_DATA);
                 NkUiLayout text_box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                                   NK_UI_DIALOG_GAP);
                 text_box.height.max = scr_flow_text_max(ui, scroller, height, NK_UI_TYPE_DATA);
