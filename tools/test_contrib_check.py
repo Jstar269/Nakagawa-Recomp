@@ -1532,13 +1532,13 @@ class TestSourceFileTestSelection(unittest.TestCase):
         """The review of #3706: the output named what it ran, not the tree readers it left to hosted CI."""
         everything = set(contrib_check.TREE_READER_HOSTED_ONLY)
         # Two are declared with what they list: every file below src/, and the Python tests of tests/native/.
-        self.assertLessEqual({"tools.test_app_identity", "tools.test_ci_paths"}, everything)
+        self.assertLessEqual({"tools.test_build_system_parity", "tools.test_ci_paths"}, everything)
         hosted = sorted(everything - {"tools.test_ci_paths"})
         self.assertEqual(contrib_check.hosted_tree_readers(["src/rt/zz_new.c"], []), hosted)
         self.assertEqual(contrib_check.hosted_tree_readers(["tests/native/zz_selftest.c"], []),
-                         sorted(everything - {"tools.test_app_identity", "tools.test_ci_paths"}))
+                         sorted(everything - {"tools.test_build_system_parity", "tools.test_ci_paths"}))
         self.assertEqual(contrib_check.hosted_tree_readers(["tests/native/test_zz_new.py"], []),
-                         sorted(everything - {"tools.test_app_identity"}))
+                         sorted(everything - {"tools.test_build_system_parity"}))
         self.assertEqual(contrib_check.hosted_tree_readers(["docs/zz.md", "tools/zz.py"], []), [])
         self.assertEqual(
             contrib_check.hosted_tree_readers(["src/rt/zz_new.c"], ["tools.test_nk_core"]),

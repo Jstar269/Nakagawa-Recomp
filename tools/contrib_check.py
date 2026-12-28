@@ -589,7 +589,7 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
 #: that a gate runs (``ci_paths._is_unexecuted_test``), and this table runs none.
 TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...]]] = {
     # A source tree, through a loop over pairs, a pattern of another module, or a parameter.
-    "app_identity": {"ROOT / folder": (("src", "*", True),)},
+    "build_system_parity": {"ROOT / folder": (("src", "*", True), ("src", "*.[ch]", True))},
     "ci_paths": {"ROOT": (("tests/native", "*.py", True),)},  # ci_paths._NATIVE_DOCS_READER_GLOBS
     "platform_seam": {"root / scope": (("src", "*", True),)},  # tree_sources(): the scopes a caller passes
     "third_party_notices": {"directory": (("src", "*", True),)},  # the folders above a runtime source
@@ -637,7 +637,6 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
 #: (``_source_tests_for_paths``).  ``tools/test_contrib_check.py`` fails when a module that reads a tree
 #: is in neither this list nor ``TREE_READER_TESTS``, and when an entry here no longer reads one.
 TREE_READER_HOSTED_ONLY: dict[str, str] = {
-    "tools.test_app_identity": "rglobs src for one of its tests; 37 s hosted",
     "tools.test_build_system_parity": "rglobs src/**/*.[ch] for a few of its tests; 7.7 s hosted",
     "tools.test_build_truth": "globs src/rt/**/*.c and tests/native/*.c for a few of its tests; 88 s hosted",
     "tools.test_ci_paths": "globs tests/**/*.py for one of its tests; 29 s hosted",
