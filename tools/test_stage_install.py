@@ -3773,6 +3773,28 @@ class ReleaseDocsTests(unittest.TestCase):
             with self.assertRaisesRegex(stage_install.InstallError, "escapes the tree"):
                 stage_install.stage_release_docs(layout, "2.3.4")
 
+    def test_the_packaged_readme_shows_its_large_pictures_from_the_source(self):
+        """#5987: the ZIP held them a second time beside the README."""
+        readme = TOOLS.parent / "README.md"
+        pictures = set(re.findall(r'<img src="(docs/(?:images|media)/[^"]+)"', readme.read_text(encoding="utf-8")))
+        self.assertTrue(pictures)
+        recipe = (TOOLS.parent / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        copied, = re.findall(r"LiteralPath README\.md -Pattern '([^']+)'", recipe)
+        large = {name for name in pictures if not re.fullmatch(copied, name)}
+        self.assertTrue(any(name.startswith("docs/media/") for name in large))
+        shutil.copytree(TOOLS.parent / "docs", self.source / "docs", dirs_exist_ok=True)
+        shutil.copyfile(readme, self.layout / "README.md")
+        for name in pictures - large:
+            (self.layout / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(TOOLS.parent / name, self.layout / name)
+        text = stage_install.lint_docs.relocate_doc_links(
+            (self.layout / "README.md").read_text(encoding="utf-8"), "source", keep_local=self.layout)
+        shown = set(re.findall(r'<img src="([^"]+)"', text))
+        self.assertEqual({name for name in shown if "://" not in name},
+                         {f"source/{name}" for name in large} | (pictures - large))
+        for name in shown:
+            self.assertTrue("://" in name or (self.layout / name).is_file(), name)
+
     def test_missing_link_in_each_part_of_the_package_stops_staging(self):
         for page in (self.notes, self.layout / "README.md", self.source / "docs/HELP.md"):
             with self.subTest(page=page):

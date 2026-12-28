@@ -308,10 +308,11 @@ function New-WindowsReleaseLayout([string]$Layout) {
     Copy-Item README.md (Join-Path $Layout '.')
     # RecompLauncher reads its setup file at the top of the ZIP, beside bin\ (docs/SETUP.md).
     Copy-Item recomplauncher.json (Join-Path $Layout '.')
-    # The pictures the root README shows, at the same relative paths, so the packaged README displays them.
-    $ReadmeImages = Select-String -LiteralPath README.md -Pattern 'docs/(?:images|media)/[A-Za-z0-9._/-]+' -AllMatches |
+    # The mark at the top of the root README, light and dark. Its large pictures are in source/docs/ once:
+    # --stage-release-docs points the packaged page there (#5987).
+    $ReadmeMarks = Select-String -LiteralPath README.md -Pattern 'docs/images/brand/[A-Za-z0-9._/-]+' -AllMatches |
         ForEach-Object { $_.Matches.Value } | Sort-Object -Unique
-    foreach ($Image in $ReadmeImages) {
+    foreach ($Image in $ReadmeMarks) {
         $Destination = Join-Path $Layout $Image
         New-Item -ItemType Directory -Path (Split-Path -Parent $Destination) -Force | Out-Null
         Copy-Item -LiteralPath $Image -Destination $Destination
