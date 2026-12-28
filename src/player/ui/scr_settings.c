@@ -609,6 +609,10 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             for (size_t i = 0u; i < sizeof(actions) / sizeof(actions[0]); ++i) {
                 if (actions[i].op == PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE &&
                     model->build_unavailable) continue;
+                /* A device has no file manager that opens the app's own folders (#5924). */
+                if ((actions[i].op == PLAYER_UI_SETTINGS_OPEN_DATA_FOLDER ||
+                     actions[i].op == PLAYER_UI_SETTINGS_OPEN_LOGS) &&
+                    !player_ui_host_is_pc(model->host)) continue;
                 nk_ui_flow_item(ui, &flow,
                                 nk_ui_button_width(ui, actions[i].label, actions[i].flags));
                 /* Up from the first line of buttons, where one sits under the GAME card, is that

@@ -26764,6 +26764,21 @@ static void test_android_pages_offer_only_what_works(void) {
     CHECK(dump_flow_case(FLOW_SETTINGS_REPORT, dump, sizeof(dump)) &&
               strstr(dump, "\"CREATE THE REPORT\"") != NULL,
           "a PC keeps its Problem report");
+    /* Settings' Open data folder and Open logs ended in an error card on every press there. */
+    static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS, NK_HOST_LINUX};
+    for (size_t h = 0u; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
+        const bool pc = hosts[h] != NK_HOST_ANDROID;
+        g_flow_host = hosts[h];
+        CHECK(flow_case_layout(FLOW_SETTINGS, 1280, 800, &ui) != NULL &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER, &rect) == pc &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_OPEN_LOGS, &rect) == pc &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT, &rect) &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_FACTORY_RESET, &rect),
+              pc ? "a PC keeps Open data folder and Open logs"
+                 : "Android offers no Open data folder and no Open logs");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_flow_host = NK_HOST_WINDOWS;
 }
 
 /* The top of element `id`'s first shown command, or -1 when it draws nothing. */
