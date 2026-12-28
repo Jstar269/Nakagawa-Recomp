@@ -408,7 +408,7 @@ The runtime executes generated guest functions and implements the host side of P
 | `hle_internal.h` | Private header of the runtime HLE files: shared types, macros and small helpers, and the declarations one file defines and another uses. `tools/hle_sources.py` lists the files |
 | `hle_thread_selftest.c` | Game-input-free Windows and Linux harness that executes selected production HLE handlers through registered NIDs against a synthetic scheduler world |
 | `audio_sdl3.c` | Public-safe SDL3 host audio backend linked under `PUBLIC_SAFE=1`; fails closed with a diagnostic when no device is available. It was named `audio_unavailable.c` until 2026-11-01 but is a working backend, not a refusing stub; the lineage-sensitive `audio.c` backend was retired on 2026-10-25 and no build compiles it |
-| `iso_public.c` / `iso_dir_walk.c` / `iso_internal.h` / `iso.h` | Public-tree UMD/ISO backend linked under `PUBLIC_SAFE=1` using `nk_iso` (`iso_dir_walk.c` holds the PPSSPP-derived directory walk and physical starting-sector lookup); `iso_unavailable.c` is kept as a stub alternative; the private `iso.c` backend was retired on 2026-10-25 |
+| `iso_public.c` / `iso_dir_walk.c` / `iso_mods.c` / `iso_internal.h` / `iso.h` | Public-tree UMD/ISO backend linked under `PUBLIC_SAFE=1` using `nk_iso` (`iso_dir_walk.c` holds the PPSSPP-derived directory walk and physical starting-sector lookup; `iso_mods.c` serves [a mod folder's files](SETUP.md#mods-your-own-files-in-place-of-the-discs) in place of the disc's, below every read, lookup and listing); `iso_unavailable.c` is kept as a stub alternative; the private `iso.c` backend was retired on 2026-10-25 |
 | `pgd.c` / `pgd_api.h` | Disc PGD reader, part of every runtime build and always on: decrypts PGD-protected files of the user's own disc image in memory, on the user's device, with the per-file key the game supplies at run time. Adapted from PPSSPP ([origin](../src/core/PROVENANCE.md)). A PGD it cannot open reaches the guest as error `0x80510204` with one named line, `SEMANTIC_BOUNDARY: PGD_<cause>` (`PGD_HEADER_INVALID`, `PGD_MAC_MISMATCH`, `PGD_KEY_WRONG`, `PGD_TRUNCATED`, `PGD_CONTEXT_REQUIRED`, `PGD_SETUP_UNAVAILABLE`, `PGD_DISC_REQUIRED`, `PGD_KEY_INVALID`). A setup that fails on a file already open as protected also drops the earlier view, so the file reads as its plain bytes from offset 0 (PPSSPP-derived), and says so once, `SEMANTIC_BOUNDARY: PGD_RESETUP_FAILED`; a block that cannot be read fails the whole read with `0x80010005`, the position unchanged, `SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED` once. Both are also said once on screen as a short in-game message (`gui_toast`, [#4939](https://github.com/Jstar269/nakagawa-recomp/issues/4939)). No build leaves the reader out. A private backend had this file name until it was retired on 2026-10-25; the reader is a different file, and `tools/test_public_ci_wiring.py` holds the path to it |
 | `mpeg.c` | MPEG/SAS/Atrac-related behavior derived in part from PPSSPP lineage |
 | `savedata.c` | Utility savedata mapped to host storage |
@@ -1350,17 +1350,36 @@ Clock ownership:
   is not PSP suspend and raises no power callback. Losing focus or minimizing the window does
   not pause the guest.
 
+  In a room of Online play or Local play (`sr_net_in_room`, `src/rt/hle_network.c`) the player's request and a
+  lost controller do not pause ([#5853](https://github.com/Jstar269/nakagawa-recomp/issues/5853)). The scheduler
+  asks the host (`SrPauseHost.game_goes_on`) and opens the menu over the running guest (`menu_open`); no clock
+  anchor, slice, sound or guest state changes. `src/rt/gui.c` lays the pages out after each window pump
+  (`menu_frame`), and a present only records the finished list over the game's picture in the in-game UI's pass.
+  A still picture is presented again when the menu changed. Between two rooms the menu stays. Once
+  no room can follow (`sr_net_rooms_over`: the session is over or its lobby is lost), `menu_frame` closes it and asks
+  for the pause, so the player, now alone, gets the usual pause menu. The app in the background and a scripted pause still stop the guest.
+
   The launcher and the SDL3/Vulkan presenter share the controller selection rule in
   `src/core/nk_input_profile.h`. SDL can report a keyboard or TV remote as a gamepad.
   Keep it usable until a device with at least two axes or one hat opens successfully.
-  A second controller does not displace the first. Both callers scan at startup and
-  after the selected device disconnects. Each owns its SDL handles. Switching from
-  a remote to a controller releases held launcher input and does not pause the game.
-  The pause menu's prompts follow the selected device from the first frame, and a pad
-  the game left closed never leads them or counts as connected (#4981).
+  Every controller is opened and works (#4982); a remote is used only while no
+  controller is open. The game reads the open pads as one. The pad used last is the one in
+  use: the one pressed last, or steered with a stick or trigger pushed halfway, the point at
+  which the menus take it as a move. Settings names it, the prompts follow it (#4981), and
+  its loss pauses the game. A controller that arrives does not take the use or the prompts
+  from the pad in use, in the launcher or the pause menu, and a pad the game left closed never
+  leads them or counts as connected. A guided calibration reads the pad
+  it started on until it ends, and is cancelled if that pad goes. Both callers scan
+  at startup and after the pad in use disconnects. Each owns its SDL handles. Switching
+  from a remote to a controller releases held launcher input and does not pause the
+  game, and neither does unplugging a controller that is not in use.
 
   In the SDL3/Vulkan window, `Esc`, `F1` or the controller's Guide button asks for the pause,
-  and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). On
+  and so does losing the controller in use (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). With
+  `SR_PAUSE_IN_BACKGROUND` on, so does going to another window for 400 ms, but not while the
+  game has an online session open (`sceNetAdhocctlInit` to Term over Online or Local play); the
+  scheduler asks again just before that pause opens (`SrPauseHost.online_session`) and drops the
+  request if one has opened since. On
   Android the system's Back (`SDLK_AC_BACK`) is `Esc`, in the game and in the overlay: the
   runtime traps it, so it never ends `TitleActivity`. On Android 16 and newer,
   `TitleActivity` registers a back callback that sends it to SDL. The
@@ -1381,6 +1400,12 @@ Clock ownership:
   library) with nk_ui (`src/rt/overlay/`,
   [#1159](https://github.com/Jstar269/nakagawa-recomp/issues/1159)); v0.0.1 had no pages, and `Esc`, `F1`,
   Guide or the controller's back button (East) only resumed.
+  The menu and the frozen frame are two layers the GPU puts together. When the layers cannot be
+  shown, or the device has only Vulkan 1.0, the menu is shown as one image instead. When the menu
+  cannot be drawn five times in a row, a plain notice names the keys that resume; when that cannot
+  be shown either, the game goes on, with an `SR_PAUSE:` line and a short message
+  ([#5925](https://github.com/Jstar269/nakagawa-recomp/issues/5925)). A lost graphics device ends
+  the pause, and a window with no pixels is waited for.
 - **libc time/gettimeofday** — seconds/usec since the standard Unix epoch, converted from the RTC
   tick. The PSP timezone is a console setting, not the host process timezone. It lives in the
   virtual system registry (`/CONFIG/DATE/time_zone_offset` and `summer_time`), the same keys
@@ -1460,6 +1485,8 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | On-screen keyboard text entry (`src/rt/osk_text_entry.c`) | A native worker thread, Windows input-box route only | It publishes an answer and writes no guest memory. The guest takes the answer only from its own `sceUtilityOsk*` update calls, so a paused guest takes nothing. The pause is also refused while the in-window keyboard is open. |
 | Diagnostic stream drain (`src/rt/debug.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, Windows only, started when stdout or stderr is redirected | Every 50 ms it writes the C runtime's buffered stdout and stderr text to the log. It reads no guest memory and writes nothing the guest reads, so a paused guest observes nothing. |
 | Android output pump (`src/core/nk_platform_posix.c`, [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)) | A native thread, Android only, started by `nk_platform_host_startup` | An app process's stdout and stderr go nowhere on Android, so it copies their text, line by line, to the system log and to the run log. It reads no guest memory and writes nothing the guest reads, so a paused guest observes nothing. |
+| Request to keep the PC awake (`src/core/nk_platform_posix.c` `awake_linux_thread`, [#5855](https://github.com/Jstar269/nakagawa-recomp/issues/5855)) | A native thread in the player's process, not the runtime's, Linux only, while a game is built or the request for that is still open | It asks the desktop, else logind, over a local D-Bus socket, holds the request and gives it back. Only the player's build calls it (`player_app_update_build_awake`). It has no access to guest memory and writes nothing the guest reads, so a paused guest observes nothing. |
+| Game output relay (`src/core/nk_launch.c`, [#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)) | A native thread in the player's process, not the runtime's, one per launch with a run file, Windows and desktop POSIX | It reads the game's stdout and stderr from a pipe, writes the run file within its bound and queues each line that holds `BOOT_EVENT` for the player. It reads no guest memory and writes nothing the guest reads. The game waits on its own writes only while the player has not taken 256 KiB of queued lines, so a paused guest observes nothing. |
 | Game starter (`src/core/nk_platform_posix.c` `posix_game_starter`, [#5756](https://github.com/Jstar269/nakagawa-recomp/pull/5756)) | A native thread in the player's process, not the runtime's, Linux only, started with the first game | It starts each game's process and waits for the next one. A game ends with its launcher through the kernel's parent-death signal, which follows the thread that started the process, so that thread lives as long as the launcher. It touches no guest memory. |
 | Shown-picture watch (`src/rt/gpu_sdl3vk/sdl3vk.c`, `nk-shown`, [#5856](https://github.com/Jstar269/nakagawa-recomp/issues/5856)) | One native thread, started with the graphics device of an Enhanced or Ace run with VSync on, where the driver has `VK_KHR_present_wait` | It waits for each presented picture to reach the screen and writes the host time to a list under its own lock. The runtime thread takes the list at a paced VBLANK and adjusts how much host time a VBLANK period takes, never what guest time counts. It touches no guest memory, leaves the swapchain before the presenter destroys it, and ends with the graphics device: when the presenter closes, and when the graphics restart, after which a new thread starts with the new device. |
 | Texture-scaling workers (`src/rt/gpu_sdl3vk/tex_scale.c`, [#1273](https://github.com/Jstar269/nakagawa-recomp/issues/1273)) | Two native threads, started at the first scaling job of an Enhanced or Ace run with `texscale` on | They scale a host copy of texels the renderer already decoded and write only a host buffer. The runtime thread takes a finished copy at a later texture lookup, so nothing reaches guest memory except through the GE rendering row below, and a paused guest observes nothing. |
@@ -1515,7 +1542,7 @@ the maintained references for exact behavior.
 | `PSP_VFPU_TABLES` | path | Override VFPU lookup-table directory |
 | `PSP_ISO` | path | Private ISO path where a route consumes it |
 | `SR_MEMSTICK` | path | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). Point it at a folder on the computer, never at a real Memory Stick, an SD card or a network drive |
-| `SR_SAVES_CLAIMS` | path, unset or empty | The saves claims record, `<saves>/.nakagawa-claims/<DISC_ID>.json`, set by the launcher ([#2744](https://github.com/Jstar269/nakagawa-recomp/issues/2744)). The runtime records in it, names only, each savedata game name of a save the game wrote (a write mode that succeeded; never a name it only read, listed or sized) and each file it creates on `ms0:` outside `PSP/SAVEDATA`, rewriting it only when a new name appears (`src/rt/hle_data.c`, `src/core/nk_memstick_layout.h`). Unset or empty records nothing. A newer or damaged record is never replaced, and a failure is one named note on stderr (`SAVES_CLAIMS_NEWER`, `SAVES_CLAIMS_DAMAGED`, `SAVES_CLAIMS_WRITE_FAILED`, ...) that names no path or save; the guest's call returns what it would without the variable |
+| `SR_SAVES_CLAIMS` | path, unset or empty | The saves claims record, `<saves>/.nakagawa-claims/<DISC_ID>.json`, set by the launcher ([#2744](https://github.com/Jstar269/nakagawa-recomp/issues/2744)). The runtime records in it, names only, each savedata game name of a save the game wrote (a write mode that succeeded; never a name it only read, listed or sized) and each file it creates on `ms0:` outside `PSP/SAVEDATA`, under its new name once the game renames it or a folder above it, rewriting the record only when a name appears or changes (`src/rt/hle_data.c`, `src/core/nk_memstick_layout.h`). Unset or empty records nothing. A newer or damaged record is never replaced, and a failure is one named note on stderr (`SAVES_CLAIMS_NEWER`, `SAVES_CLAIMS_DAMAGED`, `SAVES_CLAIMS_WRITE_FAILED`, ...) that names no path or save; the guest's call returns what it would without the variable |
 | `SR_FSDIR` | path | Legacy flat `fs/` source for one-time read-open import into the unified Memory Stick root (default `fs/`) |
 | `SR_HOST_TIME_ZONE` | `<minutes>,<0\|1>` | The host's standard offset from UTC and whether daylight saving is on now, set by the launcher; adopted as the console's time zone only on the first run, when the registry overlay does not exist yet or is invalid (the invalid file is moved to `system.json.corrupt`), never over an overlay that cannot be read (#1382) |
 | `SR_SYSTEM_REGISTRY` | path | Per-user overlay file of the virtual PSP system registry that `sceRegFlush*` writes (default `registry/system.json` in the per-user data directory) |

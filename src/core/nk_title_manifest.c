@@ -465,13 +465,30 @@ static bool is_guest_device_path(const char *s) {
     return false;
 }
 
-static bool is_load_address_evidence(const char *s) {
-    static const char * const classes[] = {
-        "measured-hw", "measured-ppsspp", "provisional", "documented-psp-default", NULL
-    };
-    for (int i = 0; classes[i]; i++) {
-        if (strcmp(s, classes[i]) == 0) return true;
+/* How a load address was established, as in assets/title_manifest.schema.json. The last class names
+   the default load address of a main executable, so a module allows only the ones before it. */
+static const char * const k_load_address_evidence[] = {
+    "measured-hw", "measured-ppsspp", "provisional", "documented-psp-default"
+};
+#define EXECUTABLE_EVIDENCE_COUNT (sizeof(k_load_address_evidence) / sizeof(k_load_address_evidence[0]))
+#define MODULE_EVIDENCE_COUNT (EXECUTABLE_EVIDENCE_COUNT - 1u)
+
+/* `node` is one of the first `count` classes; if not, the error names `object`'s field and them. */
+static bool check_load_address_evidence(const JsonNode *node, const char *object, size_t count,
+                                        char *error_buf, size_t error_buf_len) {
+    if (node && node->type == JSON_STRING) {
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(node->u.str_val, k_load_address_evidence[i]) == 0) return true;
+        }
     }
+    char allowed[128] = "";
+    for (size_t i = 0; i < count; i++) {
+        size_t used = strlen(allowed);
+        snprintf(allowed + used, sizeof(allowed) - used, "%s%s", i ? ", " : "", k_load_address_evidence[i]);
+    }
+    if (error_buf) snprintf(error_buf, error_buf_len,
+                            "%s.load_address_evidence: unsupported evidence class; allowed: %s",
+                            object, allowed);
     return false;
 }
 
@@ -794,10 +811,8 @@ static bool manifest_parse_executable(ManifestParse *mp) {
                                     "$.executable.base: must match load_address when a main executable load binding is declared");
             return false;
         }
-        if (!load_address_evidence_node || load_address_evidence_node->type != JSON_STRING ||
-            !is_load_address_evidence(load_address_evidence_node->u.str_val)) {
-            if (error_buf) snprintf(error_buf, error_buf_len,
-                                    "$.executable.load_address_evidence: unsupported evidence class");
+        if (!check_load_address_evidence(load_address_evidence_node, "$.executable",
+                                         EXECUTABLE_EVIDENCE_COUNT, error_buf, error_buf_len)) {
             return false;
         }
     } else if (load_address_evidence_node) {
@@ -973,11 +988,9 @@ static bool manifest_parse_modules(ManifestParse *mp) {
             }
         }
         JsonNode *evidence_node = obj_get(m, "load_address_evidence");
-        if (evidence_node) {
-            if (evidence_node->type != JSON_STRING || !is_load_address_evidence(evidence_node->u.str_val)) {
-                if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].load_address_evidence: unsupported evidence class", i);
-                return false;
-            }
+        if (evidence_node && !check_load_address_evidence(evidence_node, mod_path, MODULE_EVIDENCE_COUNT,
+                                                          error_buf, error_buf_len)) {
+            return false;
         }
     }
     return true;
@@ -7522,7 +7535,8 @@ static bool bundle_component_ok(const char *text, size_t length) {
 
 /* packages/<DISC>/<rel> or title-input-identities/<DISC>/<rel>; <rel> is 1 to 8 components of
  * 1 to 64 characters from A-Za-z0-9._+=-, none starting with a dot. The writer
- * (tools/nk_cli.py, _is_valid_android_file_entry_name) applies the same rule. */
+ * (tools/nk_cli.py, _is_valid_android_file_entry_name) applies the same rule. A module name may
+ * be longer (is_valid_filename); the build then says that it makes no exported file. */
 static bool bundle_name_ok(const char *name, size_t length, const char *disc) {
     static const char *const folders[] = {"packages/", "title-input-identities/"};
     if (length == 0u || length > BUNDLE_MAX_NAME || memchr(name, '\0', length) != NULL) return false;
@@ -8129,6 +8143,27 @@ static bool android_staging_remove(const char *staging) {
     return !android_replace_step_fails(ANDROID_REPLACE_CLEAN) && nk_platform_remove_tree(staging, NULL);
 }
 
+/* Take this before staging becomes visible, and keep it through the last move or
+ * cleanup. A killed importer releases it even if the staging folder survives. */
+typedef struct {
+    NkFileLock file;
+    char path[NK_MAX_PATH * 2];
+    bool created;
+} AndroidImportLock;
+
+static bool android_import_lock(const char *root, AndroidImportLock *lock) {
+    if (!root || !*root ||
+        !package_join_path(lock->path, sizeof(lock->path), root, ".android-import.lock")) return false;
+    lock->created = nk_platform_path_missing(lock->path);
+    return nk_platform_file_lock_acquire(&lock->file, lock->path, 0u);
+}
+
+static void android_import_unlock(AndroidImportLock *lock) {
+    /* As in disc import, remove our file while still holding the lock. */
+    if (lock->created) (void)nk_remove_utf8(lock->path);
+    nk_platform_file_lock_release(&lock->file);
+}
+
 static bool android_package_install(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -8146,6 +8181,8 @@ static bool android_package_install(
     uint8_t nonce[8];
     char leaf[40];
     bool created = false;
+    AndroidImportLock lock;
+    bool locked = false;
     bool keep_staging = false; /* it holds the only copy of the old build */
     bool placed = false; /* both of Replace's moves are done */
     char unreadable[NK_MAX_PATH] = ""; /* the file to copy that is missing or cannot be read */
@@ -8160,6 +8197,9 @@ static bool android_package_install(
         !nk_platform_dir_exists(source) || package_path_is_symlink(source) ||
         !package_path_is_within(inbox, source)) goto done;
     if (!android_inbox_tree_stamp(inbox, disc, inbox_stamp)) inbox_stamp[0] = '\0';
+    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
+    locked = android_import_lock(user_data_root, &lock);
+    if (!locked) goto done;
     failure = replace ? NK_UI_STR(ADAPTER_REPLACE_NOTHING_INSTALLED)
                       : "ANDROID_IMPORT_INSTALLED: The Android package cannot be imported over an "
                         "existing library package.";
@@ -8271,6 +8311,7 @@ static bool android_package_install(
     if (reason && reason_size) reason[0] = '\0';
     if (!android_staging_remove(staging))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
+    android_import_unlock(&lock);
     return true;
 
 done:
@@ -8278,6 +8319,7 @@ done:
         failure = NK_UI_STR(ADAPTER_IMPORT_NO_SPACE);
     if (created && !keep_staging && !android_staging_remove(staging))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
+    if (locked) android_import_unlock(&lock);
     if (failure && reason && reason_size) {
         if (unreadable[0]) snprintf(reason, reason_size, NK_UI_STR(ADAPTER_IMPORT_FILE_FORMAT), unreadable);
         else snprintf(reason, reason_size, "%s", failure);
@@ -8329,7 +8371,8 @@ static bool android_settle_replaced(const char *user_data_root, const char *stag
 
 void nk_title_manifest_settle_android_imports(const char *user_data_root) {
     AndroidSettle settle = {NULL, 0u, 0u};
-    if (!user_data_root || !*user_data_root) return;
+    AndroidImportLock lock;
+    if (!android_import_lock(user_data_root, &lock)) return;
     (void)nk_platform_list_dir(user_data_root, android_settle_name, &settle);
     for (size_t i = 0u; i < settle.count; ++i) {
         char staging[NK_MAX_PATH];
@@ -8341,6 +8384,7 @@ void nk_title_manifest_settle_android_imports(const char *user_data_root) {
             fprintf(stderr, "[PLAYER] An interrupted import's folder could not be removed.\n");
     }
     free(settle.names);
+    android_import_unlock(&lock);
 }
 
 bool nk_title_manifest_import_android_package(
@@ -8652,30 +8696,40 @@ static bool package_runtime_source_digest(const char *source_root, char out_hex[
     return true;
 }
 
-/* analyzer_sha256 covers analyze.py and the module split out of it, the way
- * package_cache.analyzer_sources_sha256 does: SHA-256 over each source's name, NUL, the
- * lowercase hex SHA-256 of its bytes, NUL, in the order of package_cache.ANALYZER_SOURCES. */
-static bool package_analyzer_sources_digest(const char *source_root,
-                                            const char analyze_hex[65],
-                                            char out_hex[65]) {
-    char absolute[NK_MAX_PATH * 2];
-    char cfg_hex[65];
+/* The files under tools/ that analyzer_sha256 covers: package_cache.ANALYZER_SOURCES, in its
+ * order (tools/test_title_manifest_parity.py fails when the two lists differ). */
+static const char * const PACKAGE_ANALYZER_SOURCES[] = {
+    "analyze.py", "analyze_cfg.py", "build_profile.py", "code_capture.py",
+    "codegen_hst_stubs.py", "compat_overrides.py", "elf_bounds.py",
+    "enhancement_package.py", "entry_frame_balance.py", "gen_nidnames.py", "host_stubs.py",
+    "imports.py", "lowering_plan.py", "miss_seeds.py", "nid_name_proof.py",
+    "prx_reloc_model.py", "prxload.py", "psp_import_table.py", "timing_package.py",
+    "title_manifest.py",
+};
+
+/* The digest package_cache.analyzer_sources_sha256 gives: SHA-256 over each source's name, NUL,
+ * the lowercase hex SHA-256 of its bytes, NUL. False when a file is missing or unreadable. */
+static bool package_analyzer_sources_digest(const char *source_root, char out_hex[65]) {
     static const uint8_t nul = 0;
-    if (!package_source_absolute(source_root, "tools/analyze_cfg.py", absolute,
-                                 sizeof(absolute)) ||
-        !nk_platform_file_exists(absolute) || !package_hash_file(absolute, cfg_hex)) {
-        return false;
-    }
     NkSha256 ctx;
     nk_sha256_init(&ctx);
-    nk_sha256_update(&ctx, (const uint8_t *)"analyze.py", 10u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)analyze_hex, 64u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)"analyze_cfg.py", 14u);
-    nk_sha256_update(&ctx, &nul, 1u);
-    nk_sha256_update(&ctx, (const uint8_t *)cfg_hex, 64u);
-    nk_sha256_update(&ctx, &nul, 1u);
+    for (size_t i = 0;
+         i < sizeof(PACKAGE_ANALYZER_SOURCES) / sizeof(PACKAGE_ANALYZER_SOURCES[0]); i++) {
+        const char *name = PACKAGE_ANALYZER_SOURCES[i];
+        char relative[64];
+        char absolute[NK_MAX_PATH * 2];
+        char file_hex[65];
+        int written = snprintf(relative, sizeof(relative), "tools/%s", name);
+        if (written <= 0 || (size_t)written >= sizeof(relative) ||
+            !package_source_absolute(source_root, relative, absolute, sizeof(absolute)) ||
+            !nk_platform_file_exists(absolute) || !package_hash_file(absolute, file_hex)) {
+            return false;
+        }
+        nk_sha256_update(&ctx, (const uint8_t *)name, strlen(name));
+        nk_sha256_update(&ctx, &nul, 1u);
+        nk_sha256_update(&ctx, (const uint8_t *)file_hex, 64u);
+        nk_sha256_update(&ctx, &nul, 1u);
+    }
     package_identity_finish(&ctx, out_hex);
     return true;
 }
@@ -8683,15 +8737,13 @@ static bool package_analyzer_sources_digest(const char *source_root,
 bool nk_title_manifest_source_build_identity(const char *source_root,
                                              NkPackageBuildIdentity *out) {
     static const char * const tools[] = {
-        "tools/analyze.py", "tools/codegen.py", "tools/title_codegen_plan.py"
+        "tools/codegen.py", "tools/title_codegen_plan.py"
     };
     char absolute[NK_MAX_PATH * 2];
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!source_root || !*source_root || !nk_platform_dir_exists(source_root)) return false;
-    char *const targets[] = {
-        out->analyzer_sha256, out->codegen_sha256, out->planner_sha256
-    };
+    char *const targets[] = {out->codegen_sha256, out->planner_sha256};
     for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
         if (!package_source_absolute(source_root, tools[i], absolute, sizeof(absolute)) ||
             !nk_platform_file_exists(absolute) || !package_hash_file(absolute, targets[i])) {
@@ -8699,9 +8751,7 @@ bool nk_title_manifest_source_build_identity(const char *source_root,
             return false;
         }
     }
-    char analyze_hex[65];
-    memcpy(analyze_hex, out->analyzer_sha256, sizeof(analyze_hex));
-    if (!package_analyzer_sources_digest(source_root, analyze_hex, out->analyzer_sha256) ||
+    if (!package_analyzer_sources_digest(source_root, out->analyzer_sha256) ||
         !package_runtime_source_digest(source_root, out->runtime_source_digest)) {
         memset(out, 0, sizeof(*out));
         return false;

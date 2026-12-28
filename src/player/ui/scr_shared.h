@@ -237,7 +237,7 @@ WizardColumn scr_wizard_column(NkUi *ui, const WizardRow *rows, size_t count, fl
 bool scr_wizard_value(NkUi *ui, NkUiId id, NkUiId text_id, const char *name, const char *value,
                       const char *sentence, bool on, float width, const WizardColumn *column);
 bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
-                            const char *value, const char *sentence, bool on, bool disabled,
+                            const char *value, const char *sentence, bool on, bool disabled, bool final,
                             float width, const WizardColumn *column);
 bool scr_wizard_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                        const char *sentence, bool on, float width, const WizardColumn *column);

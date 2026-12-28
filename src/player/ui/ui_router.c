@@ -55,6 +55,7 @@ static NkUiRouteKind nk_ui_route_kind(PlayerUiRoute route) {
         case PLAYER_UI_ROUTE_REMOVE:
         case PLAYER_UI_ROUTE_SAVES:
         case PLAYER_UI_ROUTE_STEAM:
+        case PLAYER_UI_ROUTE_STEAM_ART:
         case PLAYER_UI_ROUTE_QUEUE:
         case PLAYER_UI_ROUTE_LOVE_ALL:
         case PLAYER_UI_ROUTE_CHEATS:
@@ -228,6 +229,7 @@ void player_ui_apply_display(NkUi *ui, NkUiViewport *viewport, const PlayerUiDis
     prefs.reduce_motion = display->reduce_motion;
     prefs.high_contrast_focus = display->high_contrast_focus;
     prefs.prompt_style = prompt_style;
+    prefs.confirm_east = display->confirm_east;
     prefs.touch = display->touch;
     nk_ui_set_prefs(ui, &prefs);
 }

@@ -69,6 +69,19 @@ elsewhere). An owed wait is an update that reached its wait a period or more aft
 follows, whatever made it late; the existing `PERF_ATTRIB vblank_late` lines say which phase the
 late latches were in. Nothing here changes when a VBLANK is delivered.
 
+In a run with a 60 FPS game logic package a second line, `PERF_UPDATE_WAITS` (#4656), counts the
+logic updates by the first VBLANK wait that blocked in each. `on_time` waited for the VBLANK after its
+boundary. `overrun` had crossed a VBLANK the game had already been handed, so its own work was too
+long; `owed` had crossed one that was due but that only the wait itself delivered; `both` had crossed
+some of each. The last three waited for another VBLANK although one had come. `no_wait`
+reached the next update with no wait that blocked (`vblank_wait_test_first` skipped it, or it was
+refused), and `owed_multi` counts the updates of `owed` and `both` whose wait delivered two or more.
+`updates` is the sum of the first five. The line comes once a second (`scope=second`), at the end of
+each route window (`scope=window-<n>`, see [the route windows](#route-load-windows-and-same-run-ab-2574))
+and at the end of the run (`scope=run`). For the count of one match, give the route's steps that
+begin and end the match as a window. A pause or fast forward inside a window moves the VBLANKs under
+the updates, so leave both out of it.
+
 The CSV's `fps` and `present_submits` columns count presents, re-presents of one finished frame
 included. `new_frames` counts new game frames as the overlay does: a present of a framebuffer other
 than the previous present's, or of one the GE drew to (a clear-only draw counts), blitted into or the
@@ -355,7 +368,8 @@ python tools/perf_attribution.py --release-baseline <private plan.json> --candid
 The first form launches nothing. It checks the plan, each package's commit, executable, game and disc, and that
 the route, the seed and every absolute or `{package}` path the plan names exist. It cannot tell whether the route
 works. The second form runs each arm, a title in one mode, until the planned number of runs is accepted, in at most
-twice as many attempts. One unmeasured run comes first, so the caches are warm. It reads the processor load, the
+twice as many attempts. One unmeasured run comes first, so the caches are warm. It must finish the route and pass
+both edges of the window. Otherwise it is refused, counted, and made again. The tool reads the processor load, the
 driver and the display from Windows, so it accepts no run on another system.
 
 Keep one output folder for a candidate. Every launch is recorded in its `launches.jsonl` before it starts and stays
@@ -558,7 +572,27 @@ function: the dispatcher reaches them only as a miss, which stops the run.
 - interpreter entries by reason (`dispatch_miss`, `stale_block`) and exits (`aot_handoff`,
   `call_return`, `other`);
 - interpreter instructions, distinct interpreter entry points, distinct miss targets, and entries
-  whose PC did not fit the 2048-entry set (`entry_points_overflow`).
+  whose PC did not fit the 2048-entry set (`entry_points_overflow`);
+- in the JSON only, `ranked_entries`: up to 64 interpreter entry PCs, the one that cost the most
+  interpreted instructions first, each with its `instructions`, its `entries` and whether a dispatch
+  miss reached it (`miss`). An instruction counts to the innermost interpreter run on its own thread,
+  so the ranking names the functions worth translating first (#2809);
+- in a `PERF_AOT_INSTRUCTIONS=1` build only, at the end of the same line: `aot_instructions`, the guest
+  instructions generated code ran, and `interp_instruction_share`, interpreter instructions over both.
+  `SR_PERF` is not needed. A default build does not count them, so its line has neither field.
+
+**Stop at the first interpreter entry (#3910).** `SR_STOP_AT_FLOOR=1` ends the run with exit status 1
+before the interpreter floor runs its first instruction, and prints why:
+
+```text
+INTERP_FLOOR_STOP: entry=0x00010028 reason=dispatch_miss ra=0x00010014 uid=0x0; stopped by SR_STOP_AT_FLOOR
+```
+
+`reason` is `dispatch_miss` or `stale_block`, as in the report; a longjmp continuation, which the floor
+runs by design, counts as `dispatch_miss` there and here. A run that reaches its end with the switch on
+entered the floor nowhere on that route, and its line says `interp_entries=0`. The switch says nothing
+about the per-instruction VFPU fallback: generated code calls that helper without leaving its function,
+so it is no floor entry, its instructions count as generated, and `SR_PERF` counts them under `vfpu`.
 
 **Feeding misses back into analysis (#1848).** `miss_targets` counts guest addresses the dispatcher
 reached with no registered body. Setting `SR_MISS_SEEDS=<file>` makes the runtime also write those
@@ -714,9 +748,9 @@ overlay, 2,283 entries stay stubs and the package's codegen takes about 2,000 s 
 against 5,644 stubs and 9,698 s without the withdrawal. Remembering a failed walk across entries in codegen is the open follow-up; until
 then the time is the cost of the conservative rule, not a hang.
 
-The share is a time share. It overstates the interpreter's share of instructions, because the
-interpreter is slower per instruction. The exact instruction share still needs a
-`PERF_AOT_INSTRUCTIONS=1` build with `SR_PERF=1`. Time is charged to the tier that is running. A
+`interp_time_share` is a time share. It overstates the interpreter's share of instructions, because the
+interpreter is slower per instruction. The exact instruction share needs a
+`PERF_AOT_INSTRUCTIONS=1` build. Time is charged to the tier that is running. A
 dispatch reads the clock only when the tier changes, and a guest thread's tier is saved across
 scheduler switches. HLE work called from AOT code counts as AOT time.
 
@@ -882,7 +916,7 @@ coverage classes, such as `unverified` and `synthetic`, are defined in [`HLE_COV
 | `SR_GEDUMP=1` | Per-primitive `GE PRIM` lines (through and transform), bounded to the first ~40 |
 | `SR_GE_ENQUEUE_TRACE=1` | Trace GE enqueue/stall-update provenance without enabling the broader GE dump |
 | `SR_GE_ENQUEUE_TRACE_WINDOWS=a-b[,c-d]` | Restrict enqueue trace output to up to eight inclusive vblank ranges; malformed ranges fail closed |
-| `SR_GESTAT=1` | 60-vblank stat windows: `GESTAT` totals, `GE3D` distinct 3D draw signatures, `ASHADE`/`ACLUT` alpha-test-failure decode, and with `SR_GPU_GE=1 SR_GPU_TNL=1`, from the first window after a transform-mode triangle draw, a `GESTAT-TNL f=N taken=N cpu=N: clear=N flat=N diagnostic=N texgen=N matrix=N viewport=N texcoord=N fog=N specular=N light=N alloc=N vertex=N clip=N backend=N` line: the window's transform-mode triangle draws the GPU T&L route took (`taken=`) and, per reason, why each other one kept ge.c's T&L (`cpu=`, which the reasons sum to). A window closes on the first delivered vblank at or past each multiple of 60 and `f=` names that vblank, which is later than the multiple (61, not 60) when VCOUNT stepped over it on a busy host; read the label with `tools/ge_stat_windows.py` instead of matching `f=60` |
+| `SR_GESTAT=1` | 60-vblank stat windows: `GESTAT` totals, `GE3D` distinct 3D draw signatures, `ASHADE`/`ACLUT` alpha-test-failure decode, and with `SR_GPU_GE=1 SR_GPU_TNL=1`, from the first window after a transform-mode triangle draw, a `GESTAT-TNL f=N taken=N cpu=N: clear=N flat=N diagnostic=N texgen=N matrix=N viewport=N texcoord=N fog=N light=N alloc=N vertex=N clip=N backend=N` line: the window's transform-mode triangle draws the GPU T&L route took (`taken=`) and, per reason, why each other one kept ge.c's T&L (`cpu=`, which the reasons sum to). A window closes on the first delivered vblank at or past each multiple of 60 and `f=` names that vblank, which is later than the multiple (61, not 60) when VCOUNT stepped over it on a busy host; read the label with `tools/ge_stat_windows.py` instead of matching `f=60` |
 | `SR_RTRACE=1` | Exhaustive render trace: one `TRIDRW` line per 3D draw with the complete GE state (render target `fbp`/`zbp`, texture address/format/`bufw`/swizzle, texture function, blend, alpha test, cull, scissor, viewport), plus per-triangle `TRIDEC` lines |
 | `SR_RTRACE_FRAMES=N` | Frames traced per stat window (default 2) |
 | `SR_TEXDUMP=1` | Write each distinct sampled texture from transform- or through-mode draws once as `tex_ADDR_fF_WxH.ppm` decoded through the real sampler (swizzle + CLUT), and log its CLUT address/format. First 32 distinct addresses per run |
@@ -1187,8 +1221,8 @@ for the drawing), and a person answers them:
   successfully, and input from before that is discarded. A message too long for the window is
   drawn smaller, down to the size of the controls line, and then scrolls with Up, Down and the
   left stick; "More below" says that more follows, and Yes and No stay in view. Yes is taken only
-  once the end was shown: until then Cross on Yes moves on. No and Circle always answer. A question
-  without text shows its two buttons. In a small window the readout, the notices and, last, the
+  once the end was shown: until then Cross on Yes moves on. No, Circle and Cross on OK always
+  answer. A question without text shows its two buttons. In a small window the readout, the notices and, last, the
   cheats marker give way to the question.
 - **A still picture.** When a dialog, a list question or a keyboard field opens, its cursor or text
   changes, or it closes, the picture already there is shown again at the next VBLANK, so a game that
@@ -1233,8 +1267,9 @@ for the drawing), and a person answers them:
   chooses it, as a tap opens a game in the launcher; an overwrite or a delete is still asked about.
   A tap acts as the finger lifts from the thing it went down on, on the picture in the window: a
   finger that slid off, or was down before that picture, does nothing, and nor does a tap beside. A
-  drag scrolls a list longer than the rows shown, and the cursor stays among the rows shown. A mouse
-  click answers nothing.
+  drag scrolls a list longer than the rows shown, and the cursor stays among the rows shown. A drag on
+  the text of a message that scrolls moves it up and down, and a tap on OK or Yes moves on to its end
+  before it answers. A mouse click answers nothing.
 - **A choice acts on the list as it was shown.** If the game rewrites its parameter block or
   its save list while the list is open, the dialog finishes cancelled and nothing is loaded,
   saved or deleted; stderr names it. A cancel is always a cancel.
@@ -1248,7 +1283,7 @@ waits: a hidden window (`SR_WINDOW_HIDDEN`), a headless or offscreen presenter, 
 `SR_PADSCRIPT`, `SR_PAD`, `SR_EXIT_AT_VBLANK`, `SR_PAUSE_SCRIPT`, `SR_RECORD` or `SR_REPLAY`
 set (but not `SR_RECORD` with `SR_RECORD_PLAYED=1`, a recording somebody plays). There the message dialog is answered with its
 default button, `LISTLOAD` and `LISTSAVE` take the row the cursor starts on (a `LISTSAVE` over a
-save keeps the replaced version), and a `LISTDELETE` cancels unless `SR_SAVEDATA_LIST_SELECT`
+save keeps the replaced version: the first such copy and the newest three stay), and a `LISTDELETE` cancels unless `SR_SAVEDATA_LIST_SELECT`
 names a row; one with no save list has `saveName`'s save as its one row, so it deletes that
 save only when `SR_SAVEDATA_LIST_SELECT` names it
 ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
@@ -1821,7 +1856,7 @@ desktop, and at any host speed:
 | --- | --- | --- |
 | Audio queue depth and the waits of `sceAudioOutput*Blocking` | Follow a model that plays 44100 frames a second of guest time from the first push, whether the host has an output device, none, or a mixer that is full or behind. The host mixer only follows: it may drop or pad, never feeds back | The host mixer's depth; no device means open-loop pacing |
 | Host mixer drops | Logged with counts: `audio: host mixer queue is full ...` on the first drop and each time the count doubles, and `AUDIOSTAT_HOST_DROPPED: pushes=<n> frames=<n>` at exit. A host mixer that ran dry logs `audio: host mixer underrun ...` the same way, counted in `underruns=` of `AUDIOSTAT_HOST` | Same |
-| Memory Stick capacity and free space (`sceIoDevctl` `0x02425818`, the savedata size calls) | A fixed, project-chosen (not measured) size: 65535 clusters of 64 sectors of 512 bytes (one cluster short of 2 GiB, so a signed 32-bit byte count stays positive, #3363). The free space is that size minus the clusters (32 KiB) the files under the Memory Stick folder occupy, so saves the run writes use space. Once 512 MiB are in use it stays at 1.5 GiB, until the 32 GiB card behind it has less than that free (#5615). The host volume is not read | The same, with the host volume's free space when that is smaller |
+| Memory Stick capacity and free space (`sceIoDevctl` `0x02425818`, the savedata size calls) | A fixed, project-chosen (not measured) size: 65535 clusters of 64 sectors of 512 bytes (one cluster short of 2 GiB, so a signed 32-bit byte count stays positive, #3363). The free space is that size minus the clusters (32 KiB) the files under the Memory Stick folder occupy, so saves the run writes use space. Once 512 MiB are in use it stays at 1.5 GiB, until the 32 GiB card behind it has less than that free (#5615). Every question counts the files. The host volume is not read | The same, with the host volume's free space when that is smaller. A count answers further questions for up to 2 seconds, unless the game changes its files first; so a file another program adds or removes can show that much later (#5892) |
 | WLAN MAC address and OpenPSID on fresh user data | Derived from a seed, never random, and not saved: the MAC is unicast with the locally administered bit set (no console's own address is), the OpenPSID is non-zero. The seed is `SR_IDENTITY_SEED`, default `nakagawa-deterministic-profile-v1`. An identity already in the user data is used as it is | Random, saved on first use |
 
 None of these hides a failure: a host disk that really is full still fails the write with a host
@@ -2216,7 +2251,8 @@ scan: they are excluded from `presenting` and never counted as a stall.
 | `SR_VIDEOREC_START=V` | Start the recording at VBLANK V (its first presented picture from there on); earlier pictures and sound are not recorded. V is decimal digits only, at most 4294967295; any other value (a sign, a space, a suffix) refuses the recording by name |
 | `SR_VIDEOREC_FFMPEG=PATH` | Absolute path of the FFmpeg a recording uses; default: the first absolute `PATH` entry that holds it |
 | `SR_DEVELOPER_MODE=0\|1` | Developer mode (the launcher exports its setting): `F3`'s profile HUD and the pause menu's VRAM viewer and Profile page |
-| `SR_REDUCE_MOTION=on\|off\|system` | The launcher's Reduce motion choice (it always exports one): `on` makes the pause overlay's transitions cuts, `off` lets them ease, and `system` (the launcher's Automatic), unset or anything else follows Windows' Animation effects as the overlay draws |
+| `SR_REDUCE_MOTION=on\|off\|system` | The launcher's Reduce motion choice (it always exports one): `on` makes the pause overlay's transitions cuts, `off` lets them ease, and `system` (the launcher's Automatic), unset or anything else follows Windows' Animation effects as the overlay draws. On Android the launcher sends `on` or `off` for Automatic too, from Remove animations as the game starts |
+| `SR_PAUSE_IN_BACKGROUND=0\|1` | The launcher's Pause in background setting (it always exports one): `1` opens the pause menu once the player has been in another window for 400 ms. Never while the game has an Online or Local play session open (in a room or between two); it opens when that ends if the player is still away. Never in an automated, recorded or hidden-window run, or on Android; default: off |
 | `SR_NOVBPACE=0\|1` | Vblank pacing mode: unset, empty, or "0" = paced (default); "1" = turbo. Any other value fails closed at startup |
 | `SR_DETERMINISTIC_CLOCK=0\|1` | Guest time as a function of the guest's work, never the host clock (#2037). `1` = on; unset, empty or `0` = off. `1` with `SR_NOVBPACE=0`, or any other value, fails closed at startup |
 | `SR_DETERMINISTIC_SLICE_US=N` | Guest microseconds the deterministic clock charges per scheduler boundary: 1..100000, default 100 |
@@ -2389,6 +2425,39 @@ samples or six offsets) stops the run before it starts. Sampling reads guest mem
 writes it, so two runs of the same route are comparable. Addresses are guest addresses, so a spec
 belongs with the private route it measures and is never committed.
 
+### Looking at guest memory while the game runs
+
+`SR_DEBUG_COMMANDS=<file>` reads commands from a text file while the game runs (#2809). Create the
+file first (it may be empty), start the run, then add lines to it from another window. Each complete
+line runs once, at the end of the next vblank:
+
+```powershell
+$env:SR_DEBUG_COMMANDS = 'debug-commands.txt'
+# from another PowerShell 7 window, in the same folder:
+'find u32 100 0x08800000 0x1800000' >> debug-commands.txt
+```
+
+| Command | What it does |
+| --- | --- |
+| `find <type> <value or any> <address> <length>` | Finds every aligned value in the range that equals the value, or takes them all with `any`. |
+| `compare <same, changed, less, greater or value>` | Reads the last find's range again and keeps only the matches that did that since the last `find` or `compare`, or that now equal the value. |
+| `peek <type> <address> [<count>]` | Shows up to 256 values. |
+| `dump <address> <length> <name>` | Writes the bytes to `logs/debug-<name>.bin`. An existing dump is never overwritten. |
+| `watch <address> <length>` | Moves an armed `SR_WATCH` to another range. It does not arm one: start the run with `SR_WATCH`. While `SR_FLIGHT` records its `watch` class the range stays, because a recording holds one range. |
+
+The types are those of the sampler above, and `#` starts a comment. So a counter that nobody has an
+address for takes a `find u16 any ...`, then a `compare greater` after each time it went up, until few
+matches are left.
+
+Results go to `logs/debug_commands.txt` in the run's folder, written anew by each run, and never to
+stderr, because a game's log can end up in a problem report. The results and dumps are game memory:
+keep them private. A command that cannot run says why there and the run goes on. A run whose command
+file or log cannot be opened stops at its first vblank. No command writes guest state. A range in VRAM is
+read as a guest load would read it, so it can make the renderer bring VRAM back first, and a `find`
+over all of RAM holds the game up for a moment. Add lines to the file, do not rewrite it: a file that got
+shorter is read again from its start. Windows PowerShell 5 writes `>>` as UTF-16, which is refused as
+not plain ASCII; use PowerShell 7 or `Add-Content`.
+
 ### Adding Watches in Code
 
 ```c
@@ -2468,14 +2537,14 @@ The pause menu's **Mark a problem here** (#3404) writes one line to the run log,
 `SR_MARK: problem=<audio|video|input|other> utc=<time> run_ms=<host ms since the run started> vblank=<count>
 mode=<authentic|enhanced|ace>`, which the local problem report lists first. The launcher keeps the last 16 MiB of a run's log; the marks from
 before that (the last 64) stay at its top, after a line that counts them. With the `present` class on it is also a
-problem-mark event (kind 37): what went wrong (`arg0`: 1 sound, 2 picture, 3 controls, 4 something else), the VBLANK
+problem-mark event (kind 38): what went wrong (`arg0`: 1 sound, 2 picture, 3 controls, 4 something else), the VBLANK
 count (`arg1`), the host milliseconds (`arg2`) and the play mode (`arg3`: 0 Authentic, 1 Enhanced, 2 Ace).
-`SR_FLIGHT_TRIGGER=checkpoint:37:1:0` keeps the events up to the first mark. A mark is an event like any other, so
+`SR_FLIGHT_TRIGGER=checkpoint:38:1:0` keeps the events up to the first mark. A mark is an event like any other, so
 `tools/flight_diff.py` reports a divergence between a run with a mark and one without.
 
-A lost graphics device is present event kind 38: `arg0` numbers the loss in the run and `arg1` is
+A lost graphics device is present event kind 39: `arg0` numbers the loss in the run and `arg1` is
 0 when seen, 1 when restarted, or 2 when the restart was given up. Kinds 32–36 remain service
-events and kind 37 remains the problem mark.
+events, kind 37 is the movie caption, and kind 38 is the problem mark.
 
 A named refusal is a call answered with its registered error while the guest keeps running. It is
 never the terminal record. It is an `unsupported` event, counted in the bundle's `refusals` block:
@@ -2550,8 +2619,12 @@ the storing pc (`arg0`), the store address (`arg1`), the width and a known bit (
 (`arg3`). `watch` fires at the first change, which may be the first write seen. Use
 `checkpoint:31:N:0` to stop at a later one. The `SR_WATCH:` stderr line is unchanged.
 
+A movie caption that starts (kind 37, `media` class; [movie captions](ENHANCEMENT_CONTRACT.md#1026-movie-captions-captionson))
+carries the cue's number in the caption file, from 1 (`arg0`), the decoded picture it starts at (`arg1`) and the
+decoder's guest address (`arg2`), never the words.
+
 A lost graphics device ([#5857](../src/rt/gpu_sdl3vk/README.md#a-lost-graphics-device-5857)) is kind
-32 in the `present` class: `arg0` numbers the loss in this run, and `arg1` is 0 when it was seen, 1
+39 in the `present` class: `arg0` numbers the loss in this run, and `arg1` is 0 when it was seen, 1
 when the graphics were made again and 2 when that was given up.
 
 A mode check is arithmetic on the event being recorded. It never sleeps, yields, takes a lock,
@@ -3357,10 +3430,11 @@ retail title is private: keep it out of the repository and every upload.
    could not be made for want of memory: the same chip then says "Out of graphics memory" once per run, and the run
    prints `RENDER_NOTICE: gpu_memory is shown over the picture until hidden` (#3783).
    The runtime also says some refusals the game is told about only by a PSP error (a refused save, a protected
-   disc file it could not read) in a short message in the game window's top-right toast, for 3 s (`gui_toast`,
-   #4850, #4948, #4939). Each prints `TOAST: shown: <caption>: <text>`, or
-   `TOAST: not shown (<reason>): <caption>: <text>` in a window that draws no in-game message (GDI, offscreen) or
-   cannot make the in-game UI.
+   disc file it could not read), and a kept copy of a save it deleted, in a short message in the game window's
+   top-right toast, for 3 s from its first shown picture (`gui_toast`, #4850, #4948, #4939, #5925, #6008). Each
+   prints `TOAST: shown: <caption>: <text>`, or `TOAST: not shown (<reason>): <caption>: <text>` in a window that
+   draws no in-game message (GDI, offscreen), cannot make the in-game UI or drew it in none of 600 presents. A
+   message that a game's own dialog leaves no room waits until that dialog closes.
 5. Check what the GPU renderer hands to the software rasterizer: while the GPU GE runs, `gegpu_fallback_counts`
    counts each primitive drawn by `ge.c` instead, and each synchronous readback that took, by reason, always.
    After each accepted present `gui_present` steps the rule in `src/core/nk_shared_helpers.h`

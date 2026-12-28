@@ -403,6 +403,52 @@ static uint32_t h_CheckThreadStack(CpuState *s) {
                                    sp, base, size);
     return sp - base;
 }
+/* sceKernelExtendThreadStack(size, func, param): func(param) runs on the calling thread, on a new
+ * stack of `size` bytes, and its result is the call's. PSPAutotests tests/threads/threads/extend.expected
+ * (rev 49ed32cd, recorded on a PSP): the thread is the same one, its status names the new stack
+ * (0x4000 for 0x4000, 0x200 for 512, 0x300 for 640), a call inside the function gets a further stack,
+ * sizes 0 to 384 are ILLEGAL_STACK_SIZE and -1 NO_MEMORY; the new stack starts with the thread's id and
+ * is filled with 0xFF, and $k0 still points into the first one. After the return the first stack is
+ * current again: PPSSPP-derived, not PSP-measured (hrydgard/ppsspp
+ * 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655, Core/HLE/sceKernelThread.cpp, sceKernelExtendThreadStack
+ * and __KernelReturnFromExtendStack), as are the function's first $sp, 16 bytes under the top, and the
+ * caller's other registers, which the function gets and leaves as any callee does; the first use says so
+ * in the log. A NULL function crashes a PSP. It, an unreadable one, a depth past sched.c's limit and a
+ * call from an interrupt handler or with no current thread, which no recording has, stop the run by name. */
+static uint32_t h_ExtendThreadStack(CpuState *s) {
+    static int noted;
+    const uint32_t size = A0, func = A1, param = A2;
+    if (sched_servicing_interrupts() || sched_current_uid() == 0u)
+        return hle_unmodelled_stop("sceKernelExtendThreadStack", "from an interrupt handler or with no current "
+                                   "thread is not measured");
+    if (size < 0x200u) return HLE_KERNEL_ERROR_ILLEGAL_STACK_SIZE;
+    if (!func || (func & 3u) || !sr_guest_span_readable(func, 4u))
+        return hle_unmodelled_stop("sceKernelExtendThreadStack", "with function 0x%08x is not measured", func);
+    uint32_t stack = 0u;
+    const int extended = sched_extend_stack(size, &stack);
+    if (extended < 0)
+        return hle_unmodelled_stop("sceKernelExtendThreadStack", "from a stack extended as deep as the runtime holds");
+    if (!extended) return SCE_KERNEL_ERROR_NO_MEMORY;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: the first stack pointer of "
+                        "sceKernelExtendThreadStack's function, and the first stack coming back after it\n");
+    }
+    const uint32_t caller_sp = s->r[29], caller_ra = s->r[31];
+    uint32_t fatal_target = 0u;
+    s->r[4] = param;
+    s->r[29] = stack;
+    s->r[31] = SR_HOST_RETURN_PC;
+    s->pc = func;
+    if (hle_dispatch_guest_scoped(s, func, "sceKernelExtendThreadStack function", &fatal_target)) {
+        s->flow_kind = SR_FLOW_FATAL;
+        s->flow_target = fatal_target;
+    }
+    s->r[29] = caller_sp;
+    s->r[31] = caller_ra;
+    sched_end_stack_extension();
+    return s->r[2];
+}
 /* sceKernelSleepThread[CB] blocks only when no wakeup is banked; a pending wakeup is
  * consumed and the call returns without waiting. The context check therefore asks the
  * wakeup count first, so a rejected call decrements nothing, sets no sleep marker, and
@@ -972,6 +1018,29 @@ static uint32_t h_GetThreadmanIdList(CpuState *s) {
     return sink.total < sink.cap ? sink.total : sink.cap;
 }
 
+/* sceKernelGetThreadmanIdType(uid): the PSPSDK (pspthreadman.h) documents the result as the object's
+ * SceKernelIdListType, or a negative error. PSPAutotests tests/threads/threads/threadmanidtype.expected
+ * (rev 49ed32cd, recorded on a PSP): a thread in any state is 1, and a deleted thread, 0, 1, -1, a
+ * partition block and a module are 0x800200d2. The other classes answer the header's numbers, which
+ * the recording does not print. */
+typedef struct { uint32_t uid; int found; } ThreadmanIdSearch;
+
+static void threadman_id_match(uint32_t uid, void *ctx) {
+    ThreadmanIdSearch *search = (ThreadmanIdSearch *)ctx;
+    if (uid == search->uid) search->found = 1;
+}
+
+static uint32_t h_GetThreadmanIdType(CpuState *s) {
+    ThreadmanIdSearch search = { A0, 0 };
+    if (search.uid == 0u) return 0x800200d2u;
+    for (int tmid = SR_TMID_THREAD; tmid <= 14; tmid++) {
+        if (!sched_visit_threadman_ids(tmid, threadman_id_match, &search))
+            (void)hle_visit_threadman_ids(tmid, threadman_id_match, &search);
+        if (search.found) return (uint32_t)tmid;
+    }
+    return 0x800200d2u;
+}
+
 void hle_register_thread_exit_handlers(void) {
     sr_hle_register(0xaa73c935, "sceKernelExitThread", h_ExitThread);
     sr_hle_register(0x809ce29b, "sceKernelExitDeleteThread", h_ExitDeleteThread);
@@ -1042,6 +1111,8 @@ void hle_register_kernel_import_sweep_kernel_thread_1(void) {
 /* From hle_register_kernel_import_sweep_handlers(). */
 void hle_register_kernel_import_sweep_kernel_thread_2(void) {
     sr_hle_register(0x94416130u, "sceKernelGetThreadmanIdList", h_GetThreadmanIdList);
+    sr_hle_register(0x57cf62ddu, "sceKernelGetThreadmanIdType", h_GetThreadmanIdType);
+    sr_hle_register(0xbc80ec7cu, "sceKernelExtendThreadStack", h_ExtendThreadStack);
     sr_hle_register(0x52089ca1, "sceKernelGetThreadStackFreeSize", h_GetThreadStackFreeSize);
 }
 

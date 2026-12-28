@@ -137,11 +137,19 @@ bool nk_ui_button_between(NkUi *ui, NkUiId id, const char *label, uint32_t flags
     const NkUiTheme *theme;
     bool focused;
     bool activated;
+    bool busy;
     if (ui == NULL || label == NULL) {
         return false;
     }
     theme = nk_ui_theme(ui);
+    busy = (flags & NK_UI_BUTTON_BUSY) != 0u;
+    if (busy) flags |= NK_UI_BUTTON_NOT_DEFAULT;
     nk_ui_register_button_between(ui, id, flags, up, down);
+    if (busy) {
+        /* Taken and dropped: the press belongs to no other control. */
+        (void)nk_ui_take_activation(ui, id);
+        flags |= NK_UI_BUTTON_DISABLED;
+    }
     nk_ui_button_configuration(ui, flags, &layout, &style);
     focused = nk_ui_button_focused(ui, id);
     if ((flags & NK_UI_BUTTON_DISABLED) == 0u) {
@@ -203,6 +211,7 @@ bool nk_ui_toggle_between(NkUi *ui, NkUiId id, const char *label, bool on, uint3
                                   0u, NK_UI_RADIUS_CONTROL);
     box.align_x = NK_UI_ALIGN_END;
     box.padding_right = NK_UI_SPACE_1;
+    nk_ui_focus_changes(ui, id);
     if (!nk_ui_begin_container(ui, id, &box, &style)) return false;
     if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
     nk_ui_toggle_content(ui, id, label, on, disabled);
@@ -1107,12 +1116,19 @@ bool nk_ui_dialog_begin(NkUi *ui, NkUiId id, float width) {
     return nk_ui_dialog_begin_scroll(ui, id, width, 0.0f);
 }
 
+NkUiDialogSpace nk_ui_dialog_space(float max_height) {
+    static const NkUiDialogSpace usual = {NK_UI_DIALOG_PAD_TOP, NK_UI_DIALOG_PAD_BOTTOM,
+                                          NK_UI_DIALOG_GAP};
+    static const NkUiDialogSpace tight = {14.0f, 12.0f, NK_UI_FOCUS_RING_OUTSET};
+    return max_height > 0.0f && max_height < NK_UI_DIALOG_TIGHT_BELOW ? tight : usual;
+}
+
 bool nk_ui_dialog_begin_scroll(NkUi *ui, NkUiId id, float width, float max_height) {
     const NkUiTheme *theme = nk_ui_theme(ui);
-    NkUiLayout layout = nk_ui_column(nk_ui_fixed(width), nk_ui_fit(), NK_UI_DIALOG_GAP);
+    const NkUiDialogSpace space = nk_ui_dialog_space(max_height);
+    NkUiLayout layout = nk_ui_column(nk_ui_fixed(width), nk_ui_fit(), space.gap);
     NkUiStyle style = nk_ui_fill(theme->surface_raised, theme->line_strong, NK_UI_RADIUS_DIALOG);
-    nk_ui_pad(&layout, NK_UI_DIALOG_PAD_TOP, NK_UI_DIALOG_PAD_RIGHT, NK_UI_DIALOG_PAD_BOTTOM,
-              NK_UI_DIALOG_PAD_LEFT);
+    nk_ui_pad(&layout, space.top, NK_UI_DIALOG_PAD_RIGHT, space.bottom, NK_UI_DIALOG_PAD_LEFT);
     if (max_height > 0.0f) {
         layout.height.max = max_height;
         layout.scroll = true;
@@ -1129,13 +1145,14 @@ bool nk_ui_dialog_begin_scroll(NkUi *ui, NkUiId id, float width, float max_heigh
 bool nk_ui_dialog_begin_footed(NkUi *ui, NkUiId id, NkUiId body, float width, float max_height) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout card = nk_ui_column(nk_ui_fixed(width), nk_ui_fit(), 0.0f);
-    NkUiLayout layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), NK_UI_DIALOG_GAP);
+    const NkUiDialogSpace space = nk_ui_dialog_space(max_height);
+    NkUiLayout layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), space.gap);
     NkUiStyle style = nk_ui_fill(theme->surface_raised, theme->line_strong, NK_UI_RADIUS_DIALOG);
     card.height.max = max_height;
     if (!nk_ui_begin_modal(ui, id, &card, &style)) {
         return false;
     }
-    nk_ui_pad(&layout, NK_UI_DIALOG_PAD_TOP, NK_UI_DIALOG_PAD_RIGHT, DIALOG_FOOT_GAP_IN,
+    nk_ui_pad(&layout, space.top, NK_UI_DIALOG_PAD_RIGHT, DIALOG_FOOT_GAP_IN,
               NK_UI_DIALOG_PAD_LEFT);
     layout.scroll = true;
     layout.scroll_bar = true;
@@ -1146,11 +1163,12 @@ bool nk_ui_dialog_begin_footed(NkUi *ui, NkUiId id, NkUiId body, float width, fl
     return true;
 }
 
-bool nk_ui_dialog_foot(NkUi *ui, NkUiId id) {
-    NkUiLayout layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), NK_UI_DIALOG_GAP);
+bool nk_ui_dialog_foot(NkUi *ui, NkUiId id, float max_height) {
+    const NkUiDialogSpace space = nk_ui_dialog_space(max_height);
+    NkUiLayout layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), space.gap);
     nk_ui_end_container(ui); /* the body */
-    nk_ui_pad(&layout, NK_UI_DIALOG_GAP - DIALOG_FOOT_GAP_IN, NK_UI_DIALOG_PAD_RIGHT,
-              NK_UI_DIALOG_PAD_BOTTOM, NK_UI_DIALOG_PAD_LEFT);
+    nk_ui_pad(&layout, space.gap - DIALOG_FOOT_GAP_IN, NK_UI_DIALOG_PAD_RIGHT, space.bottom,
+              NK_UI_DIALOG_PAD_LEFT);
     return nk_ui_begin_container(ui, id, &layout, NULL);
 }
 

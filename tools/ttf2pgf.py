@@ -37,11 +37,9 @@ import argparse
 import hashlib
 import json
 import math
-import os
 import re
 import struct
 import sys
-import time
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -50,6 +48,7 @@ from pathlib import Path, PurePosixPath
 
 try:  # pragma: no cover - the tests import both styles
     from . import pgf_writer
+    from .build_profile import put_in_place
 except ImportError:  # direct script execution
     # Python's embeddable distribution, which the release ZIP bundles for BUILD PACKAGE,
     # never puts the script's own folder on sys.path (its ._pth file wins), so add tools/
@@ -58,6 +57,7 @@ except ImportError:  # direct script execution
     if _TOOLS_DIR not in sys.path:
         sys.path.insert(0, _TOOLS_DIR)
     import pgf_writer  # type: ignore[no-redef]
+    from build_profile import put_in_place  # type: ignore[no-redef]
 
 CONVERTER_NAME = "ttf2pgf"
 CONVERTER_VERSION = "0.10.0"
@@ -2959,41 +2959,18 @@ def manifest_bytes(manifest: dict) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-#: Windows refuses to rename a file another program has open, and a virus scanner opens a new file
-#: for a moment. Other systems do not, so nothing is retried there.
-_RENAME_RETRY_DELAYS_S = (0.1, 0.25, 0.5, 1.0, 2.0) if os.name == "nt" else ()
-
-
-def _write_file(path: Path, data: bytes) -> None:
-    """Put ``data`` under ``path`` in one step: written and flushed under another name, then renamed."""
-    staged = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    try:
-        with staged.open("wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        for delay in (*_RENAME_RETRY_DELAYS_S, None):
-            try:
-                os.replace(staged, path)
-                return
-            except PermissionError:
-                if delay is None:
-                    raise
-                time.sleep(delay)
-    finally:
-        staged.unlink(missing_ok=True)
-
-
 def _write_outputs(output: Path, image: bytes, companions: list[tuple[Path, bytes]]) -> None:
-    """Write the font last, so that a font under its final name always has its companions (#5695).
+    """Put the font in place last, so that a font under its final name always has its companions (#5695).
 
-    Make looks at the font only. An earlier font goes first: a run stopped in between must leave
-    no font, because that one may be the incomplete one this run replaces.
+    Make looks at the font only. An earlier font without them goes first: a run stopped in between must
+    not leave it. One that has them stays until the new one replaces it in one step, because another
+    build may be reading it (#5697).
     """
-    output.unlink(missing_ok=True)
+    if not all(path.exists() for path, _ in companions):
+        output.unlink(missing_ok=True)
     for path, data in companions:
-        _write_file(path, data)
-    _write_file(output, image)
+        put_in_place(path, data)
+    put_in_place(output, image)
 
 
 def _licence_text(licence: Path, fallback: Path | None, names: list[str] | None) -> bytes:

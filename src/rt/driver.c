@@ -34,6 +34,7 @@
 #include "prx_loader.h"
 #include "ace.h"
 #include "cheats.h"
+#include "nk_port.h"           /* a port's own code (#3400) */
 #include "ge_shared.h"
 #include "videorec.h"
 #include "nested_frames.h"
@@ -72,6 +73,10 @@ static void driver_peak_stats_to_ace(void) {
         ace_feature_unavailable(ACE_FEATURE_PEAK, "did not run: no host audio output opened");
     ace_set_peak_stats(pushes, frames, limited, min_gain);
 }
+
+/* The window already waited out the gap between sessions. Drop its pending focus pause
+ * if a new session started since then. A lost lobby cannot accept another room. */
+static int driver_rooms_possible(void) { return !sr_net_rooms_over(); }
 
 /* The window's overlay callbacks join once gui_init has a presenter that can draw it. */
 static SrPauseHost s_driver_pause_host = {
@@ -736,6 +741,8 @@ int main(int argc, char **argv) {
     const char *ref_trace, *out;
     DriverExpectedU32 expectations[DRIVER_MAX_EXPECT_U32];
     memset(expectations, 0, sizeof(expectations));
+    /* Before any thread: a relayed game outlives a launcher that stops reading (#3750). */
+    nk_shared_output_relay_prepare();
 #ifdef SR_LITE_PROFILE
     /* Nakagawa Lite (#3492): no launcher starts this build, so it fixes the settings an Authentic
      * launch exports (ace.h) before anything below reads one. */
@@ -926,6 +933,24 @@ have_image:;
     fprintf(stderr, "Calling sr_register_all()...\n");
     sr_register_all();
     fprintf(stderr, "sr_register_all() returned\n");
+    /* files=patch (contract 11.3.15): every patched disc file is checked now, before the guest
+     * runs. A run that asked for the patches never goes on without them: not when one is refused,
+     * and not when the line that asked was (Ace is off for that run). */
+    {
+        const char *line = getenv("SR_ACE");
+        const int wanted = ace_effective()->files;
+        const int patched = sr_file_patches_start(wanted);
+        if (!g_ace_on && line && strstr(line, "files=patch")) {
+            fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: the launch line that asks for files=patch was "
+                            "refused; the run stops here\n");
+            return 1;
+        }
+        if (patched < 0) {
+            fprintf(stderr, "ENHANCEMENT_DATA_MISMATCH: the run stops here\n");
+            return 1;
+        }
+        if (patched > 0) ace_confirm(ACE_FEATURE_FILES);
+    }
     sr_driver_boot_event("BOOT_EVENT phase=runtime_registered entry=0x%08x", entry);
     /* "none" as the out path disables tracing -- much faster for HLE bring-up, where the goal
      * is to reach the next unimplemented import rather than diff a trace. */
@@ -1008,6 +1033,7 @@ have_image:;
         driver_run_teardown();
         return driver_run_end(2, "no presenter could open the game window");
     }
+    sr_mods_start();
     /* An acceptance launch ends the scheduler once its requested frames were presented; a
      * quit or a finished GE capture ends it the same way, at a scheduler boundary. */
     if (use_sched) {
@@ -1018,6 +1044,10 @@ have_image:;
         s_driver_pause_host.enter = gui_pause_enter;
         s_driver_pause_host.frame = gui_pause_frame;
         s_driver_pause_host.leave = gui_pause_leave;
+        s_driver_pause_host.game_goes_on = sr_net_in_room;   /* the menu over the running game (#5853) */
+        s_driver_pause_host.menu_open = gui_running_menu_open;
+        s_driver_pause_host.menu_frame = gui_running_menu_frame;
+        s_driver_pause_host.online_session = driver_rooms_possible;
 #ifdef SR_SDL3VK
         s_driver_pause_host.backgrounded = sdl3vk_app_backgrounded;
         s_driver_pause_host.drain = gui_pump;
@@ -1049,6 +1079,14 @@ have_image:;
          * program keeps the open device. A run without the scheduler (below) opens the device
          * at its first audio call. */
         (void)sr_audio_init();
+#ifdef NK_PORT_API
+        /* A port's own code (nk_port.h) starts here, once: every check of the start has passed and the
+         * game's first thread runs next. A replacement program (LoadExec) doesn't start it again. */
+        if (nk_port_run_start() != 0) {
+            driver_run_teardown();
+            return driver_run_end(2, "the port's own code refused to start");
+        }
+#endif
         for (;;) {
             sr_driver_boot_event("BOOT_EVENT phase=guest_start mode=scheduler entry=0x%08x", entry);
             /* No entry thread (the title's module_start parameters refused): nothing ran, so
@@ -1121,6 +1159,12 @@ have_image:;
             sr_hle_loadexec_release(&request);
         }
     } else {
+#ifdef NK_PORT_API
+        /* A direct run would play the game without its port and say nothing. */
+        nk_port_refuse_direct_run();
+        driver_run_teardown();
+        return driver_run_end(2, "a port's own code needs a run with the scheduler");
+#endif
         const char *boot_path = getenv("SR_BOOT_PATH");
         if (boot_path && boot_path[0]) {
             /* The block begins at r[5]; start the direct entry below it so its

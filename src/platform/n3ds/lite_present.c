@@ -366,6 +366,11 @@ int gui_headless_acceptance_ready(void) {
 }
 int gui_headless_acceptance_complete(void) { return 0; }
 uint32_t gui_headless_acceptance_presented_frames(void) { return 0; }
+/* Lite draws with the 3DS's own memory; there is no graphics device to lose. */
+unsigned gui_graphics_losses(const char **last) {
+    if (last) *last = "";
+    return 0u;
+}
 int gui_pause_presenter(void) { return 0; }
 int gui_pause_busy_reason(void) { return SR_PAUSE_REFUSED_NO_PRESENTER; }
 /* Lite draws no system dialog, so none ever waits to be shown. */
@@ -378,6 +383,8 @@ int gui_present_again(uint32_t address, int format, uint32_t stride) {
 void gui_pause_enter(void) { fprintf(stderr, "LITE_PAUSE_PRESENTER_UNAVAILABLE\n"); }
 SrPauseFrame gui_pause_frame(void) { return SR_PAUSE_FRAME_RESUME; }
 void gui_pause_leave(void) {}
+int gui_running_menu_open(SrPauseSource source) { (void)source; return 0; }
+void gui_running_menu_frame(void) {}
 void gui_ace_vblank(uint32_t vcount) {
     (void)vcount;
     lite_quit("LITE_ACE_PRESENTATION_UNAVAILABLE", LITE_FAILURE);

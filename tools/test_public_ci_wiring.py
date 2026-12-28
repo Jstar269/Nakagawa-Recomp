@@ -1101,7 +1101,7 @@ class PublicCiWiringTests(unittest.TestCase):
         }
         self.assertEqual(public_backends, {
             "src/rt/pgf_public.c", "src/rt/pgd.c",
-            "src/rt/iso_public.c", "src/rt/iso_dir_walk.c", "src/rt/audio_sdl3.c",
+            "src/rt/iso_public.c", "src/rt/iso_dir_walk.c", "src/rt/iso_mods.c", "src/rt/audio_sdl3.c",
         })
         private_backends = set(RETIRED_PRIVATE_BACKENDS)
         for path in sorted(private_backends):
@@ -2516,10 +2516,24 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn(f'"ndk;{pinned["ndk"]}"', self.job)
         self.assertIn(f'"cmake;{pinned["cmake"]}"', self.job)
         self.assertIn(f'test -d "$ANDROID_HOME/ndk/{pinned["ndk"]}"', self.job)
+        self.assertIn(f'test -x "$ANDROID_HOME/cmake/{pinned["cmake"]}/bin/cmake"', self.job)
         # Gradle comes from the wrapper properties and is checked against their digest.
         self.assertIn("distributionSha256Sum", self.wrapper)
         self.assertIn("properties=android/gradle/wrapper/gradle-wrapper.properties", self.job)
         self.assertIn("sha256sum --check --strict", self.job)
+
+    def test_gradle_uses_the_provisioned_temurin_jdk(self) -> None:
+        job = self.job.splitlines()
+        setup_name = "Install Temurin JDK for Gradle"
+        build_name = "Build the Android launcher APK for arm64-v8a"
+        setup = "\n".join(_required(_ci_step(job, setup_name), setup_name))
+        build = "\n".join(_required(_ci_step(job, build_name), build_name))
+        self.assertLess(_ci_step_index(job, setup_name), _ci_step_index(job, build_name))
+        self.assertRegex(setup, r"uses: actions/setup-java@[a-f0-9]{40}\b")
+        self.assertIn("distribution: temurin", setup)
+        self.assertIn("java-version: '27.0.1.1+4'", setup)
+        self.assertIn("set-default: false", setup)
+        self.assertIn('export JAVA_HOME="$JAVA_HOME_27_X64"', build)
 
     def test_docs_name_the_same_toolchain(self) -> None:
         pinned = self._pinned()
@@ -8479,6 +8493,131 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
         self.assertEqual(out["unknown"]["error"], "Reading it failed after 1 try (no HTTP status): status null")
         self.assertEqual(out["warnings"], 3 + 4)
 
+    def _run_upload(self, cases: dict[str, dict[str, object]]) -> dict[str, dict[str, object]]:
+        """Run the step's whole script against a stub of GitHub's API, once per case."""
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        lines = self._upload_script().splitlines()
+        body = textwrap.dedent("\n".join(lines[lines.index("          script: |") + 1:]))
+        driver = textwrap.dedent("""
+            const fs = require("fs");
+            const { script, cases } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+            const AsyncFunction = (async () => {}).constructor;
+            async function run(test) {
+              Object.assign(process.env, test.env);
+              const out = { failed: [], notices: [], summary: "", uploads: [] };
+              const answer = (value) => {
+                if (typeof value !== "number") return { data: value };
+                throw Object.assign(new Error(`status ${value}`), { status: value });
+              };
+              const summary = {
+                addHeading(text) { out.summary += text; return summary; },
+                addRaw(text) { out.summary += text; return summary; },
+                addTable(rows) { out.summary += JSON.stringify(rows); return summary; },
+                async write() {},
+              };
+              const core = { summary, warning() {}, notice: (text) => out.notices.push(text),
+                             setFailed: (text) => out.failed.push(text) };
+              const github = {
+                request: async () => answer(test.now),
+                rest: {
+                  pulls: { get: async () => answer(test.now) },
+                  git: { getRef: async () => answer(test.now) },
+                  codeScanning: {
+                    uploadSarif: async (sent) => {
+                      out.uploads.push([sent.commit_sha, sent.ref]);
+                      return answer({ id: "1" });
+                    },
+                    getSarif: async () => answer({ processing_status: "complete" }),
+                  },
+                },
+              };
+              const context = { repo: { owner: "o", repo: "r" }, payload: { repository: { default_branch: "main" } } };
+              try {
+                await new AsyncFunction("require", "core", "github", "context", script)(require, core, github, context);
+              } catch (error) {
+                out.failed.push(error.message);
+              }
+              return out;
+            }
+            (async () => {
+              const out = {};
+              for (const [name, test] of Object.entries(cases)) out[name] = await run(test);
+              console.log(JSON.stringify(out));
+            })();
+        """)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "codeql-sarif").mkdir()
+            for language in ("actions", "c-cpp", "java-kotlin", "python"):
+                document = {"version": "2.1.0", "runs": [
+                    {"tool": {"driver": {"name": "CodeQL"}}, "automationDetails": {"id": f"/language:{language}/"}}]}
+                (root / "codeql-sarif" / f"{language}.sarif").write_text(json.dumps(document), encoding="utf-8")
+            (root / "driver.js").write_text(driver, encoding="utf-8")
+            (root / "input.json").write_text(json.dumps({"script": body, "cases": cases}), encoding="utf-8")
+            done = subprocess.run([node, "driver.js", "input.json"], cwd=root, capture_output=True, text=True,
+                                  timeout=60, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result: dict[str, dict[str, object]] = json.loads(done.stdout)
+        return result
+
+    def test_a_target_that_moved_uploads_nothing_and_does_not_fail_the_run(self) -> None:
+        """Failing-before (#4742): every stale result ended the run as failed. It must still upload nothing."""
+        head, base, merge, other = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+        pull = {"state": "open", "head": {"sha": head}, "base": {"sha": base}, "merge_commit_sha": merge}
+        pull_env = {"TARGET_KIND": "pull-request", "TARGET_REF": "refs/pull/7/merge", "TARGET_SHA": merge,
+                    "PR_NUMBER": "7", "BASE_SHA": base, "HEAD_SHA": head}
+        group_env = {"TARGET_KIND": "merge-group", "TARGET_REF": "refs/heads/gh-readonly-queue/main/pr-7",
+                     "TARGET_SHA": merge}
+        main_env = {"TARGET_KIND": "default-branch", "TARGET_REF": "refs/heads/main", "TARGET_SHA": merge}
+        stale: dict[str, tuple[dict[str, str], object, str]] = {
+            "head": (pull_env, pull | {"head": {"sha": other}}, f"head moved from {head} to {other}"),
+            "base": (pull_env, pull | {"base": {"sha": other}}, f"base moved from {base} to {other}"),
+            "merge": (pull_env, pull | {"merge_commit_sha": other}, f"merge commit moved from {merge} to {other}"),
+            "no merge": (pull_env, pull | {"merge_commit_sha": None}, f"merge commit moved from {merge} to none"),
+            "closed": (pull_env, pull | {"state": "closed"}, "no longer open"),
+            "group": (group_env, {"object": {"sha": other}}, f"moved from {merge} to {other}"),
+            "group gone": (group_env, 404, "the ref is deleted"),
+            "main": (main_env, {"object": {"sha": other}}, f"main moved from {merge} to {other}"),
+        }
+        current = {"pull": (pull_env, pull), "group": (group_env, {"object": {"sha": merge}}),
+                   "main": (main_env, {"object": {"sha": merge}})}
+        broken = {
+            "no head": (pull_env | {"HEAD_SHA": ""}, pull),
+            "no base": (pull_env | {"BASE_SHA": ""}, pull),
+            "pull refused": (pull_env, 403),
+            "group refused": (group_env, 403),
+            "main unreadable": (main_env, 404),
+        }
+        cases: dict[str, dict[str, object]] = {}
+        for prefix, group in (("stale", {name: row[:2] for name, row in stale.items()}),
+                              ("current", current), ("broken", broken)):
+            for name, (env, now) in group.items():
+                cases[f"{prefix} {name}"] = {"env": env, "now": now}
+        out = self._run_upload(cases)
+        for name, row in stale.items():
+            with self.subTest(stale=name):
+                result = out[f"stale {name}"]
+                self.assertEqual((result["failed"], result["uploads"]), ([], []))
+                notices = result["notices"]
+                assert isinstance(notices, list)
+                self.assertEqual(len(notices), 1)
+                self.assertIn(row[2], notices[0])
+                self.assertIn("nothing uploaded", str(result["summary"]))
+                self.assertIn(row[2], str(result["summary"]))
+        for name, (env, _) in current.items():
+            with self.subTest(current=name):
+                result = out[f"current {name}"]
+                self.assertEqual((result["failed"], result["notices"]), ([], []))
+                self.assertEqual(result["uploads"], [[env["TARGET_SHA"], env["TARGET_REF"]]])
+        for name in broken:
+            with self.subTest(broken=name):
+                result = out[f"broken {name}"]
+                failed = result["failed"]
+                assert isinstance(failed, list)
+                self.assertEqual((len(failed), result["uploads"], result["notices"]), (1, [], []))
+
     def test_pull_request_route_text_is_unchanged(self) -> None:
         for fragment in (
             'if (context.eventName === "workflow_run") {',
@@ -8488,7 +8627,6 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
             'if [ "${TARGET_KIND}" = "pull-request" ]; then',
             'core.setOutput("ref", `refs/pull/${number}/merge`);',
             'if (kind === "pull-request") {',
-            "PR base, head, or merge ref changed during CodeQL analysis; refusing a stale upload",
         ):
             with self.subTest(fragment=fragment):
                 self.assertEqual(self.text.count(fragment), 1, fragment)

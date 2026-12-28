@@ -419,8 +419,16 @@ a fork's pull request), labelled `ci-full-matrix`, or run while the repository v
 is not `on`. Every other pull-request run is `light`. On a pull request `allow_substantive` is true
 exactly when `tier` is `full`, and every substantive job gates on it. The path flags (`run_python`,
 `run_native`, `run_windows`, `run_installer`, `run_markdown`) do not depend on the tier, so a full run
-routes exactly the gates the quick run of the same change skipped. What a push to `main` runs is
+routes exactly the gates the quick run of the same change skipped. A pull request's changed paths are what
+its merge commit adds to the `main` commit it was made on, in both tiers. What `main` changed after the event's
+base was recorded is not the pull request's, and routes nothing. No gate relied on that wider set: it was empty whenever
+the recorded base was current, as it is for a head that is up to date with `main`, the only kind the ruleset lets land. What a push to `main` runs is
 unchanged: `allow_substantive` still narrows it there, and `CI required` still runs.
+
+A tool that generates a game's code or builds its package routes the native, Windows and Android jobs,
+not the Python ones alone. `tools/ci_paths.py` reads the list from the imports of the code generator, the
+analyzer and `tools/nk_cli.py` (`_native_tool_import_closure`), so a module one of them starts to use is
+routed without a second list.
 
 `Generated files and repository lints` runs only on a quick run. It holds checks that a quick run
 would otherwise leave to the landing batch, each of which the full tier runs inside a longer job
@@ -649,12 +657,17 @@ gate runs in exactly one part with the command it had in the serial job:
   capture selftest, the coherence and VRAM view identity selftests, texture scaling, the Ace
   and mip chain selftests and their mutants, the utility dialog renderer selftest
   (`hle-dialog-render-selftest`, #3507), the FSR 3 pass selftest and frame generation's
-  refusal. The OpenGL presenter test (#3612) uses the pinned SDL3 offscreen driver and Mesa llvmpipe.
-  It runs `python3 -m unittest discover -s tools -p 'test_gl_*.py' -v` and prints the harness output.
+  refusal. The OpenGL tests use the pinned SDL3 offscreen driver and Mesa llvmpipe: the presenter
+  (#3612), and the GE's own shader against the software GE (#3493). The step
+  runs `python3 -m unittest discover -s tools -p 'test_gl_*.py' -v` and prints the harness output.
   Changes to those test modules route the native matrix on a full pull request run. The step
-  requires both the `API desktop-gl-3.3-core` and `API gles-3.0` lines to report llvmpipe,
-  six passing pixel cases per API and a bare unittest `OK`. A missing context, a different
-  renderer or any unittest skip fails this part and therefore `CI required`.
+  requires a bare unittest `OK`, and that both the `API desktop-gl-3.3-core` and `API gles-3.0`
+  lines report llvmpipe. Only the presenter prints those lines, and `OK` alone does not prove its
+  APIs: its six pixel cases run on each API the host offers. The GE shader's test prints `GEAPI`
+  lines and, with the step's `NK_GL_PRESENT_LOG=1`, itself requires both APIs, each with the 55
+  display-list cells within their recorded bounds and all 65,536 depth values. In either test a
+  missing context or any unittest skip fails this part and therefore `CI required`; so does a
+  presenter renderer other than llvmpipe.
   It reproduces the embedded
   SPIR-V byte for byte with the pinned compilers: the FSR 3 sets with DXC v1.10.2611 and the
   GPU backend's and player UI's GLSL sets with the Vulkan SDK 1.4.370.0 glslc
@@ -762,15 +775,16 @@ the 1/16-pixel grid, 11: u scaled by the texture's height, 12: the side of a rev
 diamond counted as leaving it before its end, 15: `(int) len` pixels stepped from the first vertex's)
 and requires each to fail with its own message.
 
-The same selftest lights one triangle per case to pin the T&L's black-specular skip (#1296): the
-power of a specular term whose light or material specular colour is zero in every channel is
-skipped only where it is finite, and a black material specular avoids its power calls
-(`g_ge_specular_skips`, which counts none at coefficient 0, where no power is called either way).
-`ge-specular-skip-mutants` compiles `src/rt/ge.c` seven more times with
-`SR_GE_SPECULAR_SKIP_MUTANT` (1: a power above 1 skipped too, so an infinite power no longer
-fails the vertex closed, 2, 4 and 5: the green, blue or red channel untested, 3: the specular
-colour register tested where MATERIALUPDATE takes the vertex colour, 6: no power skipped, 7: a
-skip counted at coefficient 0) and requires each to fail with its own message.
+The same selftest lights one triangle per case to pin the T&L's black-specular skip (#1296): a
+specular term whose light or material specular colour is zero in every channel is skipped
+(`g_ge_specular_skips` counts them). `ge-specular-skip-mutants` compiles `src/rt/ge.c` five more
+times with `SR_GE_SPECULAR_SKIP_MUTANT` (2, 4 and 5: the green, blue or red channel untested, 3:
+the specular colour register tested where MATERIALUPDATE takes the vertex colour, 6: no term
+skipped) and requires each to fail with its own message.
+
+It also compares lit colours and shade-mapped texture coordinates with PSP recordings, cell by
+cell. The `lighting` case of `gpu-coherence-selftest` repeats some of those cells in software and
+on the Vulkan renderer.
 
 ### Ubuntu packages and mirror outages
 
@@ -839,7 +853,9 @@ as a flag or setting, a `trusted` source option with any value, or an `AllowInse
 The `android_build` job (#360) runs whenever the native gates do (`run_native`), beside
 them, and `CI required` reads its result (`ANDROID_RESULT`). On `ubuntu-26.04` it installs
 the SDK platform, build-tools, NDK and CMake versions that `android/app/build.gradle.kts`
-names, downloads the Gradle distribution named in
+names and provisions Eclipse Temurin 27.0.1.1+4 with the pinned setup-java action.
+The job selects that JDK for the APK build and keeps the runner's default Java for
+the SDK tools. It downloads the Gradle distribution named in
 `android/gradle/wrapper/gradle-wrapper.properties` and checks it against that file's
 `distributionSha256Sum`, then builds the launcher-only debug APK for arm64-v8a
 (`gradle -p android assembleDebug -Pnk.abis=arm64-v8a`) and checks that it carries
@@ -1081,7 +1097,9 @@ sprite must show the PSP's texel in every device pixel and every other sprite mu
 each device pixel's own position, and so does its uv-edge-clamp case (also at scale 3), where the
 device pixels outside a screen-aligned strip's or sprite's first and last pixel centres must show
 that edge pixel's 1x sample, with linear and nearest filtering and with repeat and clamp wrapping,
-while a sheared strip stays unclamped.
+while a sheared strip stays unclamped. Its smooth-lines case runs alone with the Ace part `lines=smooth`
+at scales 1, 2 and 4: a fan of lines in all directions must cover exactly the device pixels of their rectangles,
+and no device pixel of a chain may be drawn twice; at scale 1, and at 4 without the key, the lines stay squares.
 The dst-read cells (#2109: order, mask, alpha, mixed, depth, ctest, zrange, sfail, feedback, ztest and pins) run alone at render scales 1 and 4,
 once forced to the snapshot destination-read path and once to the interlock path (`--dst-read`). On the
 interlock path, overlapping shader-blend primitives must equal the software GE in colour with no snapshot copy,
@@ -1411,7 +1429,8 @@ disposition in [`docs/INDEPENDENCE_CAMPAIGN.md`](INDEPENDENCE_CAMPAIGN.md). Path
 `status=missing` fail closed. A reviewed baseline (`KNOWN_DISPOSITION_GAPS`)
 allows existing gaps to shrink but never grow; stale baseline entries fail
 closed. The check is wired into `make check`, `make readiness`, pre-commit, and
-hosted CI (`native_tools` and the main smoke steps of `hygiene`).
+hosted CI (`native_tools` and the main smoke steps of `hygiene`). The pre-commit hook alone passes a new path that only
+[awaits its admission](PUBLICATION_READINESS.md#pushing-before-admission); a hosted run ignores that option.
 
 The base defaults to `merge-base(HEAD, origin/main)`. When the pull request's
 exact base differs, set `PROVENANCE_BASE_SHA` to its full 40-character commit
@@ -1501,6 +1520,7 @@ run in a fixed order:
 | public title catalog | `tools/title_catalog_codegen.py` | `src/core/generated/nk_title_catalog.{h,c}` |
 | nk_ui embedded assets | `tools/gen_ui_assets.py` | `src/ui/nk_ui_assets.c` |
 | Love All credits table | `tools/gen_credits_table.py` | `src/player/ui/love_all_credits.c` |
+| README badges | `tools/gen_badges.py` | `docs/images/badges/{release,license,platform,hst-decomp}.svg` |
 | PGF golden vectors | `tools/test_pgf_validate_parity.py --regenerate` | `tests/native/pgf_golden_vectors.h` |
 | provenance controls (last) | `tools/contrib_refresh.py` | `assets/public_provenance_ledger.json`, `PUBLIC_EXPORT.json` |
 
@@ -2132,7 +2152,11 @@ exact merge tree as blobs and binds the upload to the merge ref; for a push or
 schedule it scans the `main` commit. For a merge-queue group it reads the group
 commit's tree as blobs and binds the upload to the queue ref and the group commit
 (see [Merge-queue groups](#merge-queue-groups)). It analyzes `actions`, `c-cpp`, `java-kotlin` and `python`
-without uploading partial results and uploads all four in one SARIF. Each run's
+without uploading partial results and uploads all four in one SARIF. Just before the upload it
+reads the target again. When the pull request's head, base or merge commit, the group's ref or `main` moved during
+the analysis, or the pull request closed, it uploads nothing, and the run ends green with a notice and a summary that name what
+moved. So a green `Trusted CodeQL` run is not evidence for a head; only the `CodeQL` check is, and a run that
+uploaded nothing creates none. Any other failure of the step still fails the run. Each uploaded run's
 `automationDetails.id` is `/language:<lang>/`: code scanning stores a run under the
 part of the id before its last `/`, so the trailing slash keeps the four languages
 in separate categories instead of letting one replace the others. TRAP caching is off:

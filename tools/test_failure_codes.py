@@ -188,7 +188,7 @@ PLAYER_NOT_CODES = {
     "WINDOW_RESTORED", "MODAL_EXPOSE", "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
     "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK", "SETTINGS_WRITABLE",
     "PICK_CANCEL", "CONTENT_RELEASE",
-    "DISPLAY_SCALE_CHANGED", "KEY_DOWN", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
+    "DISPLAY_SCALE_CHANGED", "KEY_DOWN", "KEY_UP", "PAD_DPAD_DOWN", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
     "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
     "END_OTHER_PACKAGE_BUILD", "FINISH_ORIGINAL_BUILD", "PICK_HOLD", "PICK_HELD",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
@@ -223,8 +223,10 @@ PLAYER_NOT_CODES = {
     "APPDATA", "COMPUTERNAME", "HOSTNAME", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
     # the second half of an environment variable's name: nk_launch.c writes SR_CHEATS_FILE and
     # SR_CHEATS_CHOICES as two adjacent literals, the markers it looks for in a package's
-    # executable, and SR_ADHOC_CROSS_PLAY the same way
+    # executable; SR_ADHOC_CROSS_PLAY is split across adjacent literals the same way
     "FILE", "CHOICES", "CROSS_PLAY",
+    # the word the launcher's output relay looks for in a game's output line (#3750)
+    "BOOT_EVENT",
     # disc folders, PARAM.SFO keys, module and folder names, file magic and disc-format names
     "EXTRACTED", "KMODULE", "PPSSPP", "SYSDIR", "TEST", "TITLE", "USRDIR", "CD001", "CISO", "CSO",
     "ELF", "IHDR", "ZISO", "ZSO",
@@ -1114,9 +1116,9 @@ _CARD_STEP_ELSEWHERE = {
 #: off when it gets its step; add one only with the reason.
 _CARD_WITHOUT_STEP = {
     ("player_ui_open_save_folder", "FOLDER_OPEN_FAILED"): "its fallback sentence is #4886's",
-    ("player_ui_saves_add", "SAVES_ADD_FAILED"): "#4886's sentence",
-    ("player_ui_saves_op", "SAVES_BACKUP_FAILED"): "#4886's sentence",
-    ("player_ui_saves_op", "SAVES_RESTORE_FAILED"): "its fallback sentence, beside #4886's",
+    ("player_ui_saves_work_show", "SAVES_ADD_FAILED"): "#4886's sentence",
+    ("player_ui_saves_work_show", "SAVES_BACKUP_FAILED"): "#4886's sentence",
+    ("player_ui_saves_work_show", "SAVES_RESTORE_FAILED"): "its fallback sentence, beside #4886's",
     ("player_ui_saves_set_aside", "SAVES_SET_ASIDE_FAILED"):
         "the reason why the save could not be moved, or a fallback that names no step (#4850)",
     ("player_app_launch_begin", "SAVES_LAYOUT_IO"):
@@ -1125,6 +1127,10 @@ _CARD_WITHOUT_STEP = {
         "the profile writer's reason or a fallback; the step depends on the cause",
     ("player_take_texpack_folder_pick", "TEXTURE_PACK_PICKER_FAILED"):
         "the folder picker did not open; the other pickers' cards say to try again",
+    ("player_take_texpack_zip_pick", "TEXTURE_PACK_PICKER_FAILED"):
+        "the .zip's picker did not open, as for the folder's",
+    ("texpack_card", "TEXTURE_PACK_REFUSED"):
+        "some refusals only say what the .zip is, such as a pack for a different game",
     ("android_file_refused", "ANDROID_FILE_FAILED"):
         "some refusals only say what the file is, such as one for a different game",
     ("player_removal_failed", "REMOVE_FAILED"):

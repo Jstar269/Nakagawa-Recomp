@@ -2076,7 +2076,19 @@ bool nk_ach_load_queue_file(NkAch *ach, const char *path, NkAchQueueLoad *out) {
     memset(&report, 0, sizeof report);
     if (out) *out = report;
     if (!ach || !path || !path[0]) return false;
-    if (!nk_platform_file_exists(path)) return true;
+    if (!nk_platform_file_exists(path)) {
+        if (nk_platform_path_missing(path)) return true;
+        /* Not a missing file: the system will not show it (access refused, a link that
+           leads nowhere), or it is no file. It may hold unlocks, and is not this player's
+           to move: it stays as it is, and nothing is saved over it in this run. */
+        report.unreadable = true;
+        report.save_blocked = true;
+        ach_enter(ach);
+        ach->queue_save_blocked = true;
+        ach_leave(ach);
+        if (out) *out = report;
+        return false;
+    }
 
     uint8_t *bytes = NULL;
     size_t size = 0u;

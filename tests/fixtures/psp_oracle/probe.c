@@ -123,9 +123,9 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_REGISTRY_READONLY 66
 #define PSP_ORACLE_CASE_KERNEL_MISC 67
 #define PSP_ORACLE_CASE_SYSCLOCK_NULL 195
-/* #3429: more NULL-output clocks; see run_sysclock_more. Case 215 HANGS THE PSP; see the warning there. */
+/* #3429: more NULL-output clocks; see run_sysclock_more. Case 237 HANGS THE PSP; see the warning there. */
 #define PSP_ORACLE_CASE_SYSCLOCK_MORE 214
-#define PSP_ORACLE_CASE_SYSCLOCK_RISK 215
+#define PSP_ORACLE_CASE_SYSCLOCK_RISK 237
 /* #3363: the size and free space the Memory Stick reports; see run_ms_free. */
 #define PSP_ORACLE_CASE_MS_FREE 216
 #define PSP_ORACLE_CASE_VFPU_COMPARE 68
@@ -11051,7 +11051,7 @@ static void run_sysclock_null(int emulated) {
 /* #3429 follow-up (#3472's review): sceKernelSysClock2USec (pointer form) and sceKernelSysClock2USecWide
    with one NULL output over more clocks. sysclock-more (214): a NULL seconds output with clocks below 2^32
    (0, 1, 999999, 1000000, 4294967295) and a NULL microseconds output with those and 2^32, bit 63 set and all
-   ones. sysclock-risk (215), each call after a step marker, in this order: a NULL seconds output with clocks
+   ones. sysclock-risk (237), each call after a step marker, in this order: a NULL seconds output with clocks
    of 2^32, bit 63 set and all ones; both outputs NULL; then a NULL clock pointer, last.
 
    WARNING: sysclock-risk HANGS THE PSP. On a PSP-3000 (boot 292, #3429) its seventh call, ptr-both-null

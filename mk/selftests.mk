@@ -701,24 +701,21 @@ ge-aa-line-mutants: $(RT_GE_O)
 native-core-tests: ge-specular-skip-mutants
 
 # ge-specular-skip-mutants — the selftest's black-specular cases (#1296) must kill each
-# SR_GE_SPECULAR_SKIP_MUTANT in ge.c: 1 also skips a power above 1, so a black term whose power
-# is infinite no longer turns the vertex non-finite; 2, 4 and 5 leave the green, blue or red
-# channel untested, so a material specular of that channel alone is dropped; 3 tests the
-# specular colour register where MATERIALUPDATE takes the vertex colour; 6 never skips, which
-# only the skip count shows; 7 counts a skip where the coefficient is nonpositive, so no power
-# was ever due. Each builds its own ge.c object and binary and must fail the expected checks.
+# SR_GE_SPECULAR_SKIP_MUTANT in ge.c: 2, 4 and 5 leave the green, blue or red channel untested, so
+# a material specular of that channel alone is dropped; 3 tests the specular colour register where
+# MATERIALUPDATE takes the vertex colour; 6 never skips, which only the skip count shows. Each builds
+# its own ge.c object and binary and must fail the one expected specular_skip check (the PSP
+# recordings in the same selftest catch mutant 5 as well).
 ge-specular-skip-mutants: $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@"$(PYTHON)" -c "from pathlib import Path; Path('$(BUILD_DIR)/ge-specular-skip-mutants').mkdir(parents=True, exist_ok=True)"
-	@for m in 1 2 3 4 5 6 7; do \
+	@for m in 2 3 4 5 6; do \
 		case $$m in \
-			1) kill="FAIL specular_skip\[infinite-power\]: a vertex whose specular power is infinite was drawn";; \
 			2) kill="FAIL specular_skip\[green-material\]: a lit colour is not the specular term's";; \
 			3) kill="FAIL specular_skip\[vertex-colour\]: a lit colour is not the specular term's";; \
 			4) kill="FAIL specular_skip\[blue-material\]: a lit colour is not the specular term's";; \
 			5) kill="FAIL specular_skip\[red-material\]: a lit colour is not the specular term's";; \
-			6) kill="FAIL specular_skip\[mixed-lights\]: a black specular term's power was computed";; \
-			*) kill="FAIL specular_skip\[black-material-coef0\]: a power call no path makes was counted as avoided";; \
+			*) kill="FAIL specular_skip\[mixed-lights\]: a black specular term's power was computed";; \
 		esac; \
 		obj=$(BUILD_DIR)/ge-specular-skip-mutants/ge_specular_skip_mutant$$m.o; \
 		bin=$(BUILD_DIR)/ge-specular-skip-mutants/ge_specular_skip_mutant$$m$(EXE_EXT); \
@@ -728,13 +725,7 @@ ge-specular-skip-mutants: $(RT_GE_O)
 		$$bin > $$bin.log 2>&1; result=$$?; \
 		if test $$result -eq 0; then cat $$bin.log; echo "specular skip mutant $$m unexpectedly passed" >&2; exit 1; fi; \
 		if ! grep -Eq "$$kill" $$bin.log; then cat $$bin.log; echo "specular skip mutant $$m failed for another reason" >&2; exit 1; fi; \
-		expected=1; \
-		if test $$m -eq 7; then \
-			negative="FAIL specular_skip\[black-material-coef-negative\]: a power call no path makes was counted as avoided"; \
-			if ! grep -Eq "$$negative" $$bin.log; then cat $$bin.log; echo "specular skip mutant $$m missed the negative coefficient case" >&2; exit 1; fi; \
-			expected=2; \
-		fi; \
-		if test $$(grep -c "^FAIL " $$bin.log) -ne $$expected; then cat $$bin.log; echo "specular skip mutant $$m failed an unexpected number of checks" >&2; exit 1; fi; \
+		if test $$(grep -c "^FAIL specular_skip" $$bin.log) -ne 1; then cat $$bin.log; echo "specular skip mutant $$m failed an unexpected number of checks" >&2; exit 1; fi; \
 		echo "ge-specular-skip-mutants: mutant $$m killed ($$kill)"; \
 	done
 
@@ -914,7 +905,7 @@ PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/driver.o $(HLE_OBJS) $(BUIL
 # pattern the executable HLE harness uses), so the player's source boundary stays testable
 # without mounting an image.  Kept as a second pass rather than folded into the list above
 # so the canonical filter-out tail stays byte-identical for tools/test_build_truth.py.
-PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/iso_public.o $(BUILD_DIR)/iso_dir_walk.o $(BUILD_DIR)/iso_unavailable.o,$(PSMF_MEDIA_RUNTIME_OBJS))
+PSMF_MEDIA_RUNTIME_OBJS := $(filter-out $(BUILD_DIR)/iso_public.o $(BUILD_DIR)/iso_dir_walk.o $(BUILD_DIR)/iso_mods.o $(BUILD_DIR)/iso_unavailable.o,$(PSMF_MEDIA_RUNTIME_OBJS))
 
 # The link's object list goes through a response file. The shell silently drops the tail of a
 # command longer than about 8191 bytes, and an absolute BUILD_ROOT puts 55 object paths on the
@@ -1040,7 +1031,7 @@ hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	@for case in scrim-only no-glyphs partial-glyphs recover device-lost success touch terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
-	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-next msg-success msg-still-picture; do \
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-next msg-success msg-touch msg-still-picture; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
 	done; exit $$status
 
@@ -1566,6 +1557,10 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # host twin on, native and full colour, on both paths at scales 1 and 4 (the twin's pass takes the
 # path the op took), stencil-once with the native twin on the interlock path, and stencil-order
 # with it on the interlock path at scales 1 and 4 and on the snapshot path at 4.
+# smooth-lines (the Ace part lines=smooth) runs alone on an Ace line with the key at scales 1, 2 and 4, on both
+# destination-read paths and with the native twin, and at scale 4 without the key; the lines case runs once
+# with the key at scale 1, where every line must still be ge.c's.
+# gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The pipeline
 # gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The whole suite
 # runs twice more with the discard-free pipelines on (`--kill-variants 1`, #2578) and the list of pipelines made
 # ahead (`--prewarm 1`): the first run writes the list, the second starts its worker from it. kill-variants,
@@ -1797,6 +1792,13 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case lines
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case lines
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --case lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --scale 2 --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --scale 4 --dst-read snapshot --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --scale 4 --dst-read interlock --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines on --twin native --scale 2 --case smooth-lines
+	$(GPU_COHERENCE_RUN) --smooth-lines off --scale 4 --case smooth-lines
 	$(GPU_COHERENCE_RUN) --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --depth 32 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --scale 4 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s4.txt

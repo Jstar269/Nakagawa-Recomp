@@ -393,8 +393,7 @@ bool nk_title_manifest_remove_unused_identity(const char *user_data_root, const 
 /* Settles the private staging folders (.android-import-*) that an import or a replace left when the
  * app was killed (#5414). A build that a replace had set aside goes back when its game has no
  * installed package; then the folder is removed. A build that cannot be put back is kept where it
- * is. Call it only while no import can run on this data folder: at the start, once this launcher
- * holds the folder's single-instance lock. */
+ * is. At startup, skip recovery if an import or another recovery holds the import lock. */
 void nk_title_manifest_settle_android_imports(const char *user_data_root);
 
 /* How a validation checks the source disc image against the digests its title input identity
@@ -540,7 +539,8 @@ bool nk_title_manifest_aot_package_cache_identity(
  *   runtime_source_digest  cache.key.native.components: the runtime, core and
  *                          player C sources, the Makefile and assets/vfpu
  *                          (tools/nk_core/package_cache.py source_tree_digest)
- *   analyzer_sha256        cache.key.aot.components: tools/analyze.py and tools/analyze_cfg.py
+ *   analyzer_sha256        cache.key.aot.components: tools/analyze.py and the other tools/ files
+ *                          that decide the generated code (package_cache.ANALYZER_SOURCES)
  *   codegen_sha256         cache.key.aot.components: tools/codegen.py
  *   planner_sha256         cache.codegen_options: tools/title_codegen_plan.py
  *

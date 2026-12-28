@@ -26,6 +26,9 @@ typedef struct NkAdhocRelayConfig {
 
 NkAdhocRelayClient *nk_relay_client_create(const NkAdhocRelayConfig *cfg);
 void nk_relay_client_destroy(NkAdhocRelayClient *client);
+/* Optional per-game check before each socket attempt, including automatic reopen and fallback.
+ * A nonzero result refuses the connection. The callback must not reenter the client. */
+void nk_relay_client_set_off_check(NkAdhocRelayClient *client, int (*fn)(void));
 
 /* Who plays with whom in a room (#4952): Nakagawa players whose games have one build, and, when cross_play
  * is true, players without a room tag (a PSP, PPSSPP, an older Nakagawa). After this call, made while

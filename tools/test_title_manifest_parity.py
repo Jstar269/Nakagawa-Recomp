@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import enhancement_package
 from nk_core import package_cache
+from nk_core.title_registry import TitleRegistry
 import scratch_dir
 import title_manifest
 import test_public_title_isolation
@@ -190,6 +191,50 @@ class TitleManifestParityTests(unittest.TestCase):
                      declaration["id"], declaration["target_title_id"]],
                     capture_output=True, text=True, timeout=10)
                 self.assertEqual((native.returncode, native.stdout.strip()), (0, expected), native.stderr)
+
+    def test_native_analyzer_sources_are_the_python_ones(self) -> None:
+        """The player's list and the build tools' name the same files in the same order (#5696)."""
+        source = (ROOT / "src" / "core" / "nk_title_manifest.c").read_text(encoding="utf-8")
+        found = re.search(r"PACKAGE_ANALYZER_SOURCES\[\] = \{(.*?)\};", source, re.S)
+        assert found is not None
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', found.group(1))), package_cache.ANALYZER_SOURCES)
+
+    def test_a_change_to_any_generator_file_moves_both_digests_alike(self) -> None:
+        """Edit each file the generator uses in a copy of the tree: the digests the player and the
+        build tools compute both change, and agree. Without the file the player has none (#5696)."""
+        own_digest = ("codegen.py", "title_codegen_plan.py")
+        with scratch_dir.TemporaryDirectory(prefix="nk_generator_digest_") as scratch:
+            tools = Path(scratch) / "tools"
+            tools.mkdir()
+            names = (*package_cache.ANALYZER_SOURCES, *own_digest)
+            for name in names:
+                shutil.copyfile(ROOT / "tools" / name, tools / name)
+
+            def native() -> tuple[int, list[str]]:
+                run = subprocess.run([str(self.native_exe), "--source-identity", scratch],
+                                     capture_output=True, text=True, timeout=30)
+                return run.returncode, run.stdout.split()
+
+            def python() -> list[str]:
+                return [package_cache.analyzer_sources_sha256(tools),
+                        *(package_cache.sha256_file(tools / name) for name in own_digest)]
+
+            base = python()
+            self.assertEqual(native(), (0, base))
+            for name in names:
+                with self.subTest(name=name):
+                    path = tools / name
+                    original = path.read_bytes()
+                    path.write_bytes(original + b"# edited\n")
+                    edited = python()
+                    changed = own_digest.index(name) + 1 if name in own_digest else 0
+                    self.assertEqual([i for i in range(3) if edited[i] != base[i]], [changed])
+                    self.assertEqual(native(), (0, edited))
+                    path.unlink()
+                    self.assertEqual(native(), (1, ["NO_IDENTITY"]))
+                    with self.assertRaises(FileNotFoundError):
+                        python()
+                    path.write_bytes(original)
 
     def _run_native(self, manifest_path: Path, allow_override: bool = False) -> tuple[bool, str]:
         cmd = [str(self.native_exe), "--check", str(manifest_path)]
@@ -387,6 +432,36 @@ class TitleManifestParityTests(unittest.TestCase):
                     self.assertFalse(c_ok, c_out)
                     self.assertIn("filesystem.loose_content_roots", py_out)
                     self.assertIn("filesystem.loose_content_roots", c_out)
+
+    def test_load_address_evidence_parity(self):
+        """#5740: both parsers allow the four classes on the main executable, and refuse
+        documented-psp-default, its own default load address, on a module, as the schema does."""
+        base = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(encoding="utf-8"))
+        schema = json.loads((ROOT / "assets" / "title_manifest.schema.json").read_text(encoding="utf-8"))
+        classes = ("measured-hw", "measured-ppsspp", "provisional", "documented-psp-default")
+        self.assertEqual(
+            tuple(schema["$defs"]["executable"]["properties"]["load_address_evidence"]["enum"]), classes)
+        for where, allowed in (("executable", classes), ("module", classes[:3])):
+            self.assertEqual(
+                tuple(schema["$defs"][where]["properties"]["load_address_evidence"]["enum"]), allowed)
+            field = "$.executable" if where == "executable" else "$.modules[0]"
+            for evidence in (*classes, "trust-me"):
+                with self.subTest(where=where, evidence=evidence), tempfile.TemporaryDirectory() as tmpdir:
+                    manifest = json.loads(json.dumps(base))
+                    if where == "executable":
+                        manifest["executable"].update(load_address=manifest["executable"]["base"],
+                                                      load_address_evidence=evidence)
+                    else:
+                        manifest["modules"][0]["load_address_evidence"] = evidence
+                    path = Path(tmpdir) / "evidence.json"
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    py_ok, py_out = self._run_python(path)
+                    c_ok, c_out = self._run_native(path, allow_override=True)
+                    self.assertEqual((py_ok, c_ok), (evidence in allowed,) * 2, f"{py_out} / {c_out}")
+                    if evidence not in allowed:
+                        for output in (py_out, c_out):
+                            self.assertIn(f"{field}.load_address_evidence: unsupported evidence class", output)
+                        self.assertIn("allowed: " + ", ".join(allowed), c_out)
 
     def test_input_dead_zone_accepts_and_rejects_with_native_python_parity(self):
         base = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(encoding="utf-8"))
@@ -945,6 +1020,83 @@ class TitleManifestParityTests(unittest.TestCase):
                 expected = index < len(accepted)
                 self.assertEqual(py_ok, expected, f"Python {label}: {py_msg}")
                 self.assertEqual(c_ok, expected, f"Native {label}: {c_msg}")
+
+    def test_null_revisions_and_guest_device_paths_parity(self):
+        """#3653: both parsers refuse a null compatible_revisions under exact-disc-id, and a
+        guest path whose slash does not follow the device's own colon."""
+        base = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(encoding="utf-8"))
+        base["id"] = "parity-3653"
+        retail = json.loads(json.dumps(base))
+        retail.pop("runtime_contract", None)
+        retail.pop("profile_zero", None)
+        retail.update(kind="retail", disc={
+            "id": "ULUS99999", "region": "OTHER", "revision_policy": "exact-disc-id"})
+        null_revisions = json.loads(json.dumps(retail))
+        null_revisions["disc"]["compatible_revisions"] = None
+
+        def with_path(guest_path):
+            manifest = json.loads(json.dumps(retail))
+            manifest["modules"] = [{**base["modules"][0], "guest_path": guest_path}]
+            return manifest
+
+        cases = (
+            ("exact disc", retail, True, ""),
+            ("null revisions", null_revisions, False, "compatible_revisions"),
+            ("device path", with_path("disc0:/test.prx"), True, ""),
+            ("colon before the slash", with_path("disc0:relative:/test.prx"), False, "guest_path"),
+            ("unknown device", with_path("disc1:/test.prx"), False, "guest_path"),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for label, manifest, accepted, field in cases:
+                with self.subTest(label):
+                    path = Path(tmpdir) / "manifest.json"
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    for ok, message in (self._run_native(path), self._run_python(path)):
+                        self.assertEqual(ok, accepted, message)
+                        self.assertIn(field, message)
+
+    def test_a_folder_loads_the_same_titles_in_the_player_and_the_tools(self):
+        """#3653: a later file with the title id of an earlier one replaces it, and both count
+        toward the limit of eight. A disc that another title holds is still refused."""
+        base = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(encoding="utf-8"))
+        base.pop("runtime_contract", None)
+        base.pop("profile_zero", None)
+        discs = [f"ULUS9000{i}" for i in range(9)]
+        nine = {f"m{i}.json": (f"local-{i}", discs[i]) for i in range(8)}
+        folders = {
+            "a copy takes a place": (
+                {"m0 - Copy.json": ("local-0", discs[0]), **nine},
+                {disc: f"local-{i}" for i, disc in enumerate(discs[:7])}),
+            "the later file wins": (
+                {"a.json": ("local-x", discs[0]), "b.json": ("local-x", discs[1])},
+                {discs[1]: "local-x"}),
+            "the replaced file's disc is free again": (
+                {"a.json": ("local-x", discs[0]), "b.json": ("local-x", discs[1]),
+                 "c.json": ("local-y", discs[0])},
+                {discs[0]: "local-y", discs[1]: "local-x"}),
+            "another title's disc": (
+                {"a.json": ("local-x", discs[0]), "b.json": ("local-y", discs[1]),
+                 "c.json": ("local-x", discs[1])},
+                {discs[0]: "local-x", discs[1]: "local-y"}),
+            "a built-in title": (
+                {"a.json": ("synthetic-allegrex-v1", discs[0])}, {}),
+        }
+        for label, (files, expected) in folders.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmpdir:
+                for name, (title_id, disc) in files.items():
+                    manifest = {**base, "id": title_id, "kind": "retail", "disc": {
+                        "id": disc, "region": "OTHER", "revision_policy": "exact-disc-id"}}
+                    (Path(tmpdir) / name).write_text(json.dumps(manifest), encoding="utf-8")
+                native = subprocess.run([str(self.native_exe), "--load-dir", tmpdir, *discs],
+                                        capture_output=True, text=True, check=True)
+                found = dict(line.split("=", 1) for line in native.stdout.splitlines()[1:])
+                self.assertEqual({disc: title for disc, title in found.items() if title},
+                                 expected, native.stderr)
+                registry = TitleRegistry(include_defaults=True)
+                registry.load_local_manifests(Path(tmpdir))
+                profiles = {disc: registry.lookup_by_disc_id(disc) for disc in discs}
+                self.assertEqual({disc: profile.id for disc, profile in profiles.items() if profile},
+                                 expected)
 
     def test_duplicate_json_keys_parity(self):
         """Both parsers must reject duplicate JSON object keys."""

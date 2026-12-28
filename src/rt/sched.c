@@ -182,9 +182,19 @@ _Static_assert(SR_VBLANK_STACK_TOP == SR_NESTED_FRAME_BASE,
                "the VBLANK reservation must end exactly at the nested-frame region base");
 /* The arena's free ranges are disjoint and coalesced, so a live extent separates any two of them:
  * there is at most one more range than live extents. The extents are the thread stacks (one per
- * TCB, MAXTHREADS) and the user partition's High blocks (sched_partition_alloc_high, at most
- * SR_SCHED_ARENA_HIGH_BLOCK_MAX live, recomp.h), so neither a release nor a split finds it full. */
-#define SR_STACK_RANGE_MAX   (MAXTHREADS + SR_SCHED_ARENA_HIGH_BLOCK_MAX + 1)
+ * TCB, MAXTHREADS, and up to SCHED_STACK_EXTEND_MAX extensions of each) and the user partition's
+ * High blocks (sched_partition_alloc_high, at most SR_SCHED_ARENA_HIGH_BLOCK_MAX live, recomp.h), so
+ * neither a release nor a split finds it full. */
+#define SCHED_STACK_EXTEND_MAX 4
+#define SR_STACK_RANGE_MAX   (MAXTHREADS * (1 + SCHED_STACK_EXTEND_MAX) + SR_SCHED_ARENA_HIGH_BLOCK_MAX + 1)
+
+/* One guest stack: its user-visible range, the bytes taken for it and where they came from. */
+typedef struct {
+    uint32_t base;
+    uint32_t size;
+    uint32_t reservation;
+    int      in_partition;
+} SchedStack;
 
 typedef struct {
     uint32_t base;
@@ -221,7 +231,7 @@ typedef struct {
                                   * must follow the RUNNING context, not the last one
                                   * to touch the global, or a blocking syscall's tag
                                   * would be blamed for the code that ran next */
-    int      exec_tier;          /* execution-share tier (perf.h SrExecTier) when suspended */
+    int      exec_tier;          /* execution-share state (perf.h sr_exec_slice_end) when suspended */
     int      is_cb_wait;         /* 1 when thread is in callback-aware wait */
     int      guest_delay;        /* 1 while blocked in sceKernelDelayThread[CB]'s own delay
                                   * (sched_delay_thread_current); 0 for a runtime-internal delay */
@@ -253,6 +263,10 @@ typedef struct {
     uint32_t stack_reservation;   /* user stack plus synthetic TLS reservation */
     int      stack_in_partition;  /* the stack is a block taken from the user partition's free
                                    * list below its bump pointer, not from the arena above it */
+    /* sceKernelExtendThreadStack: the stacks under the current one, outermost first. While a
+     * function runs on an extension the four fields above describe that extension. */
+    SchedStack under[SCHED_STACK_EXTEND_MAX];
+    int      extensions;
     /* Flight-recorder thread snapshot (schema 6). import_active/import_nid hold this
      * thread's sr_import_active/sr_import_nid while it is switched out, so a block records
      * the import the thread itself is inside, never another thread's. */
@@ -746,6 +760,12 @@ uint32_t sched_guest_stack_floor_above(uint32_t addr) {
         if (t->stack_reservation == 0u || t->stack_released || t->stack_in_partition) continue;
         if (t->stack_base >= addr && t->stack_base < floor) floor = t->stack_base;
     }
+    for (int i = 0; i < s_ntcb; i++) {
+        const TCB *t = &s_tcb[i];
+        for (int k = 0; k < t->extensions; k++)
+            if (!t->under[k].in_partition && t->under[k].base >= addr && t->under[k].base < floor)
+                floor = t->under[k].base;
+    }
     return floor;
 }
 
@@ -757,6 +777,8 @@ int sched_guest_stack_overlaps(uint32_t base, uint32_t end) {
         const TCB *t = &s_tcb[i];
         if (t->stack_reservation == 0u || t->stack_released) continue;
         if (t->stack_base < end && t->stack_base + t->stack_reservation > base) return 1;
+        for (int k = 0; k < t->extensions; k++)
+            if (t->under[k].base < end && t->under[k].base + t->under[k].reservation > base) return 1;
     }
     return 0;
 }
@@ -1628,7 +1650,8 @@ static void sched_vblank_block(void) {
     /* Counters only (#4656): a service point that delivered a VBLANK here found it due and not yet
      * delivered, so the caller waits for the next edge, a period more than it would have if that
      * edge had been delivered when it came due. The count reads no state the wait uses. */
-    if (sr_perf_enabled) sr_perf_vblank_wait((uint32_t)(s_vblank_episodes_served - served_before));
+    if (sr_perf_enabled)
+        sr_perf_vblank_wait(sched_current_uid(), (uint32_t)(s_vblank_episodes_served - served_before));
     sched_block_on(VBLANK_WAIT_OBJ);
 }
 
@@ -2874,6 +2897,8 @@ static void sched_pump_host_window(void) {
     sched_host_pump_enter();
     gui_pump();
     sched_host_pump_leave();
+    if (sr_sched_pause_host && sr_sched_pause_host->menu_frame && !sched_backgrounded())
+        sr_sched_pause_host->menu_frame();
 }
 
 /* Microseconds of virtual time until the next vblank is due (0 when overdue). */
@@ -3475,17 +3500,29 @@ typedef struct {
  * player in a Unicode environment, so on Windows it is read and opened wide. */
 #define SCHED_GUEST_DEADLOCK_BOUNDARY "guest-deadlock"
 static void sched_record_deadlock_stop(void) {
+    /* When the launcher relays this process's output (#3750), the line goes to stderr, in
+       order with the rest, and the launcher writes the file. */
+    bool relayed = nk_shared_output_relayed_env();
+    FILE *events = NULL;
+    if (relayed) {
+        events = stderr;
+    } else {
 #if defined(_WIN32)
-    const wchar_t *path = _wgetenv(L"SR_BOOT_EVENT_FILE");
-    FILE *events = path && *path ? _wfopen(path, L"ab") : NULL;
+        const wchar_t *path = _wgetenv(L"SR_BOOT_EVENT_FILE");
+        events = path && *path ? _wfopen(path, L"ab") : NULL;
 #else
-    const char *path = getenv("SR_BOOT_EVENT_FILE");
-    FILE *events = path && *path ? fopen(path, "ab") : NULL;
+        const char *path = getenv("SR_BOOT_EVENT_FILE");
+        events = path && *path ? fopen(path, "ab") : NULL;
 #endif
+    }
     if (!events) return;
+    if (relayed) nk_shared_relayed_event_begin(events);
     fprintf(events, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
             SCHED_GUEST_DEADLOCK_BOUNDARY, 3382u);
-    fclose(events);
+    if (relayed)
+        fflush(stderr);
+    else
+        fclose(events);
 }
 
 static SchedEndState sched_classify_end(void) {
@@ -3743,8 +3780,19 @@ static void stack_reservation_release(uint32_t base, uint32_t size, int in_parti
     s_partition_hole_release(base, size);
 }
 
+/* Give the extension the thread's code ran on back and make the stack under it current. */
+static void sched_pop_stack_extension(TCB *t) {
+    stack_reservation_release(t->stack_base, t->stack_reservation, t->stack_in_partition);
+    const SchedStack *under = &t->under[--t->extensions];
+    t->stack_base = under->base;
+    t->stack_size = under->size;
+    t->stack_reservation = under->reservation;
+    t->stack_in_partition = under->in_partition;
+}
+
 static void sched_release_thread_stack(TCB *t) {
     if (!t || t->stack_released) return;
+    while (t->extensions > 0) sched_pop_stack_extension(t);
     stack_reservation_release(t->stack_base, t->stack_reservation, t->stack_in_partition);
     t->stack_released = 1;
 }
@@ -3936,6 +3984,90 @@ void sched_service_kick(uint32_t uid) {
 /* Continuation of sched_create_thread: stack/UID seeding + libc/reent registration.
  * Split out from the main function so the MAXTHREADS-reclaim path can share it
  * without a goto-forward-over-init. Returns the new thread's uid. */
+/* Take `reservation` bytes for a guest stack where a PSP does: the highest free range of the user
+ * partition that holds them, a block the guest freed included. 1 with the low end and its source;
+ * 0 when nothing holds it, said once on stderr for each refused range. */
+static int sched_carve_stack(const char *who, uint32_t reservation, uint32_t *base_out,
+                             int *in_partition_out) {
+    uint32_t user_base = 0;
+    int in_partition = 0;
+    int overlapped = 0;
+    uint32_t overlap_base = 0;
+    int stack_ok = stack_range_alloc(reservation, &user_base);
+    if (stack_ok && s_stack_range_refusal &&
+        s_stack_range_refusal(user_base, user_base + reservation)) {
+        /* The descending arena reached memory the user partition has handed out: no range
+         * above the partition's bump pointer holds the stack. The range never had an owner, so it
+         * goes back to the arena without telling the partition (stack_range_return): the hook
+         * would hand the partition pieces a live stack in a freed block holds. */
+        overlapped = 1;
+        overlap_base = user_base;
+        stack_range_return(user_base, reservation);
+        stack_ok = 0;
+    }
+    if (!stack_ok && s_partition_hole_alloc && s_partition_hole_alloc(reservation, &user_base)) {
+        /* The PSP's rule (stack_range_alloc) is the highest free block that holds the stack,
+         * and a block the guest freed below the bump pointer is one. */
+        in_partition = 1;
+        stack_ok = 1;
+    }
+    if (!stack_ok && overlapped)
+        fprintf(stderr, "%s: stack [0x%08x,0x%08x) would overlap live "
+                "user-partition memory and no free partition block holds it -- failing "
+                "(maps to SCE_KERNEL_ERROR_NO_MEMORY)\n",
+                who, overlap_base, overlap_base + reservation);
+    /* The 0xFF fill and the k0/TLS seeding below write through host pointers over the
+     * whole reservation, so the span is checked before anything is written. */
+    if (stack_ok && !sr_guest_span_writable(user_base, reservation)) {
+        fprintf(stderr, "%s: stack [0x%08x,0x%08x) is not writable guest "
+                "memory -- failing (maps to SCE_KERNEL_ERROR_NO_MEMORY)\n",
+                who, user_base, user_base + reservation);
+        /* Nobody owned it yet: a freed partition block goes back to the partition, an arena
+         * range to the arena without the release hook. */
+        if (in_partition) stack_reservation_release(user_base, reservation, 1);
+        else stack_range_return(user_base, reservation);
+        stack_ok = 0;
+    }
+    *base_out = user_base;
+    *in_partition_out = in_partition;
+    return stack_ok;
+}
+
+/* What a new stack holds: evidence at sched_thread_stack_free_size and PSP-THREAD-K0-001. */
+static void sched_fill_stack(const TCB *t, uint32_t base, uint32_t size) {
+    if (t->attr & SCHED_THREAD_ATTR_NO_FILLSTACK) return;
+    memset(SR_HOST(base), SCHED_STACK_FILL_BYTE, size);
+    MEM_W32(base, t->uid);
+}
+
+/* sceKernelExtendThreadStack's stack (hle_kernel_thread.c has the evidence). The calling thread's
+ * stack becomes a new one of `size` bytes, taken, rounded and filled as at creation; its k0 block stays
+ * in the first stack. 1 with the function's first $sp: 16 bytes under the top, the o32 argument area.
+ * 0 when no free memory holds it; -1 when the thread is already SCHED_STACK_EXTEND_MAX deep. */
+int sched_extend_stack(uint32_t size, uint32_t *sp_out) {
+    TCB *t = tcb_by_uid(resolve_thread_uid(0u));
+    if (!t || t->stack_reservation == 0u || size > UINT32_MAX - 0xffu) return 0;
+    if (t->extensions >= SCHED_STACK_EXTEND_MAX) return -1;
+    const uint32_t rounded = (size + 0xffu) & ~0xffu;
+    uint32_t base = 0;
+    int in_partition = 0;
+    if (!sched_carve_stack("sceKernelExtendThreadStack", rounded, &base, &in_partition)) return 0;
+    t->under[t->extensions++] =
+        (SchedStack){ t->stack_base, t->stack_size, t->stack_reservation, t->stack_in_partition };
+    t->stack_base = base;
+    t->stack_size = t->stack_reservation = rounded;
+    t->stack_in_partition = in_partition;
+    sched_fill_stack(t, base, rounded);
+    *sp_out = base + rounded - 0x10u;
+    return 1;
+}
+
+/* The function returned: its stack goes back and the one under it is current again. */
+void sched_end_stack_extension(void) {
+    TCB *t = tcb_by_uid(resolve_thread_uid(0u));
+    if (t && t->extensions > 0) sched_pop_stack_extension(t);
+}
+
 static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority, uint32_t stack_size) {
     (void)priority;
     /* Stack fit check FIRST: a create whose stack cannot be carved out of the descending
@@ -3967,43 +4099,7 @@ static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority,
     uint32_t reservation = user_sz;
     uint32_t user_base = 0;
     int in_partition = 0;
-    int overlapped = 0;
-    uint32_t overlap_base = 0;
-    int stack_ok = stack_range_alloc(reservation, &user_base);
-    if (stack_ok && s_stack_range_refusal &&
-        s_stack_range_refusal(user_base, user_base + reservation)) {
-        /* The descending arena reached memory the user partition has handed out: no range
-         * above the partition's bump pointer holds the stack. The range never had an owner, so it
-         * goes back to the arena without telling the partition (stack_range_return): the hook
-         * would hand the partition pieces a live stack in a freed block holds. */
-        overlapped = 1;
-        overlap_base = user_base;
-        stack_range_return(user_base, reservation);
-        stack_ok = 0;
-    }
-    if (!stack_ok && s_partition_hole_alloc && s_partition_hole_alloc(reservation, &user_base)) {
-        /* The PSP's rule (stack_range_alloc) is the highest free block that holds the stack,
-         * and a block the guest freed below the bump pointer is one. */
-        in_partition = 1;
-        stack_ok = 1;
-    }
-    if (!stack_ok && overlapped)
-        fprintf(stderr, "sched_create_thread: stack [0x%08x,0x%08x) would overlap live "
-                "user-partition memory and no free partition block holds it -- failing create "
-                "(maps to SCE_KERNEL_ERROR_NO_MEMORY)\n",
-                overlap_base, overlap_base + reservation);
-    /* The 0xFF fill and the k0/TLS seeding below write through host pointers over the
-     * whole reservation, so the span is checked before anything is written. */
-    if (stack_ok && !sr_guest_span_writable(user_base, reservation)) {
-        fprintf(stderr, "sched_create_thread: stack [0x%08x,0x%08x) is not writable guest "
-                "memory -- failing create (maps to SCE_KERNEL_ERROR_NO_MEMORY)\n",
-                user_base, user_base + reservation);
-        /* Nobody owned it yet: a freed partition block goes back to the partition, an arena
-         * range to the arena without the release hook. */
-        if (in_partition) stack_reservation_release(user_base, reservation, 1);
-        else stack_range_return(user_base, reservation);
-        stack_ok = 0;
-    }
+    int stack_ok = sched_carve_stack("sched_create_thread", reservation, &user_base, &in_partition);
     if (!stack_ok) {
         fprintf(stderr, "sched_create_thread: stack_size=0x%08x exceeds available "
                 "free guest stack ranges below s_stack_top=0x%08x (entry=0x%08x) -- failing create "
@@ -4052,15 +4148,13 @@ static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority,
     t->stack_size = user_sz;
     t->stack_reservation = reservation;
     t->stack_in_partition = in_partition;
+    t->extensions = 0;
     t->stack_released = 0;
     /* A new stack is filled with 0xFF unless the creation attribute has NO_FILLSTACK
      * (evidence at sched_thread_stack_free_size). On a filled stack the lowest word holds the
      * thread's UID (PSP-THREAD-K0-001, default attribute; the next word reads 0xFFFFFFFF, the
      * fill). Whether a NO_FILLSTACK stack gets that word is not measured, so it is not written. */
-    if (!(t->attr & SCHED_THREAD_ATTR_NO_FILLSTACK)) {
-        memset(SR_HOST(user_base), SCHED_STACK_FILL_BYTE, user_sz);
-        MEM_W32(user_base, t->uid);
-    }
+    sched_fill_stack(t, user_base, user_sz);
     /* The kernel writes the whole block for every attribute, also over a reused stack that a
      * previous thread dirtied (PSP-THREAD-K0-001 K0-REUSE-*): zero except the UID, the stack
      * base and two all-ones words. In particular k0+4 starts at 0: a title's libc stores its
@@ -4104,6 +4198,8 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
      * register file so the scheduler re-enters the body fresh. */
     if (t->started && t->state == TH_DORMANT) {
         sched_destroy_thread_coro(t);
+        /* A thread that ended inside sceKernelExtendThreadStack starts again on its own stack. */
+        while (t->extensions > 0) sched_pop_stack_extension(t);
         t->started = 0;
         t->wakeups = 0; t->sleeping = 0; t->wait_obj = 0; t->wake = 0; t->guest_delay = 0;
         /* The re-seeded pc is the entry, where the thread really resumes: the "switched out
@@ -5932,6 +6028,13 @@ int sched_wake_one_object_waiter_with_result(uint32_t thread_uid, uint32_t resul
     return 0;
 }
 
+/* The same, but only for a thread parked on `obj` itself: a CB waiter that is still queued on a pool can
+ * be parked on another object from inside its callback, and that wait is not the pool's to end. */
+int sched_wake_waiter_of_object_with_result(uint32_t obj, uint32_t thread_uid, uint32_t result) {
+    const TCB *t = tcb_by_uid(thread_uid);
+    return t && t->wait_obj == obj && sched_wake_one_object_waiter_with_result(thread_uid, result);
+}
+
 uint64_t sched_vtime_us(void) {
     return s_vtime_us;
 }
@@ -6730,6 +6833,7 @@ static const char *sched_pause_source_name(SrPauseSource source) {
         case SR_PAUSE_SRC_PAD_LOST: return "pad_lost";
         case SR_PAUSE_SRC_SCRIPT: return "script";
         case SR_PAUSE_SRC_BACKGROUND: return "background";
+        case SR_PAUSE_SRC_FOCUS_LOST: return "focus_lost";
         default: return "unknown";
     }
 }
@@ -6802,13 +6906,32 @@ static void sched_pause_log_refusal(SrPauseSource source, SrPauseVerdict verdict
     fflush(stderr);
 }
 
+/* Whether this request must leave the game running (SrPauseHost.game_goes_on, #5853). */
+static int sched_pause_game_goes_on(SrPauseSource source) {
+    return (source == SR_PAUSE_SRC_USER || source == SR_PAUSE_SRC_PAD_LOST) &&
+           sr_sched_pause_host && sr_sched_pause_host->game_goes_on &&
+           sr_sched_pause_host->menu_open && sr_sched_pause_host->game_goes_on();
+}
+
+/* The menu without a pause: no clock anchor, slice, sound or guest state changes. */
+static SrPauseVerdict sched_pause_open_menu_over_game(SrPauseSource source) {
+    if (!sr_sched_pause_host->menu_open(source)) {
+        sched_pause_log_refusal(source, SR_PAUSE_REFUSED_NO_PRESENTER);
+        return SR_PAUSE_REFUSED_NO_PRESENTER;
+    }
+    fprintf(stderr, "SR_PAUSE: the menu is open over the running game source=%s vcount=%u\n",
+            sched_pause_source_name(source), (unsigned)sr_display_vcount());
+    fflush(stderr);
+    return SR_PAUSE_MENU_OVER_GAME;
+}
+
 static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
                                                 uint64_t request_ns,
                                                 uint32_t request_vcount,
                                                 int log_request) {
     if (s_pause_requested || s_pause_active) return SR_PAUSE_ALREADY;
     if (source != SR_PAUSE_SRC_USER && source != SR_PAUSE_SRC_PAD_LOST &&
-        source != SR_PAUSE_SRC_SCRIPT) {
+        source != SR_PAUSE_SRC_SCRIPT && source != SR_PAUSE_SRC_FOCUS_LOST) {
         sched_pause_log_refusal(source, SR_PAUSE_REFUSED_STOPPING);
         return SR_PAUSE_REFUSED_STOPPING;
     }
@@ -6817,6 +6940,7 @@ static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
         sched_pause_log_refusal(source, verdict);
         return verdict;
     }
+    if (sched_pause_game_goes_on(source)) return sched_pause_open_menu_over_game(source);
     s_pause_source = source;
     s_pause_request_ns = request_ns;
     s_pause_requested = 1;
@@ -7238,15 +7362,39 @@ static SrPauseFrame sched_pause_script_frame(uint64_t deadline_ns) {
     return host_now_ns() >= deadline_ns ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;
 }
 
+/* The request opens no pause after all: the running thread gets its slice back. */
+static void sched_pause_drop_request(void) {
+    s_pause_requested = 0;
+    s_pause_requested_duration_ms = 0;
+    s_pause_script_timed = 0;
+    atomic_store_explicit(&sr_timeslice, TIMESLICE, memory_order_relaxed);
+}
+
+/* Going to another window never stops an online session (#5865). The window asks when it makes the
+ * request; one may have opened since. */
+static int sched_pause_not_in_session(SrPauseSource source) {
+    return source == SR_PAUSE_SRC_FOCUS_LOST && sr_sched_pause_host &&
+           sr_sched_pause_host->online_session && sr_sched_pause_host->online_session();
+}
+
 static int sched_pause_run(void) {
+    if (s_pause_requested && sched_pause_not_in_session(s_pause_source)) {
+        sched_pause_drop_request();
+        fprintf(stderr, "SR_PAUSE: dropped reason=online_session source=%s vcount=%u\n",
+                sched_pause_source_name(s_pause_source), (unsigned)sr_display_vcount());
+        fflush(stderr);
+    }
+    /* A pause asked for before the game went into its room: the menu opens over the game. */
+    if (s_pause_requested && sched_pause_check(s_pause_source) == SR_PAUSE_ACCEPTED &&
+        sched_pause_game_goes_on(s_pause_source)) {
+        sched_pause_drop_request();
+        (void)sched_pause_open_menu_over_game(s_pause_source);
+    }
     const SrPauseVerdict verdict = s_pause_requested ? sched_pause_check(s_pause_source)
                                                     : SR_PAUSE_ACCEPTED;
     if (verdict != SR_PAUSE_ACCEPTED) {
         sched_pause_log_refusal(s_pause_source, verdict);
-        s_pause_requested = 0;
-        s_pause_requested_duration_ms = 0;
-        s_pause_script_timed = 0;
-        atomic_store_explicit(&sr_timeslice, TIMESLICE, memory_order_relaxed);
+        sched_pause_drop_request();
         s_pause_exit_reason = verdict == SR_PAUSE_REFUSED_STOPPING
             ? SR_PAUSE_EXIT_STOP : SR_PAUSE_EXIT_NONE;
         if (s_pause_exit_reason == SR_PAUSE_EXIT_STOP) return s_pause_exit_reason;

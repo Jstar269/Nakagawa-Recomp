@@ -50,6 +50,7 @@ from host_stubs import HST_SIMPLE_STUBS
 import codegen_llvm
 import compat_overrides
 import enhancement_package
+import timing_package
 import entry_frame_balance
 import miss_seeds
 from imports import ImportTableError, format_boundary
@@ -202,10 +203,16 @@ ENHANCEMENT_APPLIED: set[int] = set()
 # The verified address of the package's update_boundary (where one logic update
 # begins), or None. Gated sites count logic updates there.
 ENHANCEMENT_UPDATE_BOUNDARY: int | None = None
+# The stock interval k of a version 2 package this run planned at its own rate (contract section
+# 9.11): its gates run one update in k, counted by nk_enhancement_phase. None for a version 1
+# package, and for a version 2 one resolved through its version 1 form, whose output is version 1's.
+ENHANCEMENT_STOCK_INTERVAL: int | None = None
 # Verified executable data sites: (C guest address, stock bytes, rescaled bytes, id).
 ENHANCEMENT_DATA_PATCHES: list[tuple[str, bytes, bytes, str]] = []
 # Verified disc data files: (disc path, stock sha256, rewritten bytes, id).
 ENHANCEMENT_DATA_FILES: list[tuple[str, str, bytes, str]] = []
+# Sparse file patches (contract section 9.6.1): (package id, data_files entry, [(offset, bytes), ...]).
+ENHANCEMENT_FILE_PATCHES: list[tuple[str, dict, list[tuple[int, bytes]]]] = []
 # Sites that keep run-time state (stock_values, requires), numbered by the index their
 # rewrites carry: {"id", "pc", "float", "pairs", "requires"}.
 ENHANCEMENT_STORE_SITES: list[dict] = []
@@ -335,16 +342,35 @@ def _scaled_store_line(rw: dict, stock_line: str) -> str:
             f"{stock.replace(stored, '_nk_bits')} }}")
 
 
-def _mapped_factor_stmt(mapping: str, cell: str, site_id: str, addr: int) -> str:
-    """Map a per-update factor just loaded into ``cell``. It is known only at run time:
-    inside (0, 1) it is mapped; outside it keeps its stock value, reported once per site.
-    Decay uses k / (1 + sqrt(1 - k)), equal to 1 - sqrt(1 - k) without its cancellation
-    for small k, in double and rounded once, as the lui path does; sqrtf is already exact."""
-    expr = {"decay": f"(float)((double){cell} / (1.0 + sqrt(1.0 - (double){cell})))",
-            "retention": f"sqrtf({cell})"}[mapping]
+def _mapped_factor_stmt(mapping: str, cell: str, site_id: str, addr: int, root: int = 2) -> str:
+    """Map a per-update factor just loaded into ``cell`` to its ``root``-th root's form. It is known
+    only at run time: inside (0, 1) it is mapped; outside it keeps its stock value, reported once
+    per site. Decay uses k / (1 + sqrt(1 - k)), equal to 1 - sqrt(1 - k) without its cancellation
+    for small k, in double and rounded once, as the lui path does; sqrtf is already exact. A root
+    of 4 or 8 repeats the square root in double, which every host rounds alike; any other root
+    goes through the C library, whose last bit may differ between hosts (contract section 9.11)."""
+    if root == 2:
+        expr = {"decay": f"(float)((double){cell} / (1.0 + sqrt(1.0 - (double){cell})))",
+                "retention": f"sqrtf({cell})"}[mapping]
+    elif root in (4, 8):
+        expr = f"(double){cell}"
+        for _ in range(root.bit_length() - 1):
+            expr = f"nk_enh_decay2({expr})" if mapping == "decay" else f"sqrt({expr})"
+        expr = f"(float){expr}"
+    else:
+        expr = {"decay": f"(float)-expm1(log1p(-(double){cell}) / {root}.0)",
+                "retention": f"(float)pow((double){cell}, 1.0 / {root}.0)"}[mapping]
     return (f"if ({cell} > 0.0f && {cell} < 1.0f) {{ {cell} = {expr}; }} "
             f"else {{ static int nk_kept; "
             f'nk_enhancement_factor_kept(&nk_kept, "{site_id}", 0x{addr:08x}u, {cell}); }}')
+
+
+def _gate_expr(rw: dict) -> str:
+    """Whether a gated site runs in this update: a version 1 gate on every other update, a version 2
+    gate on the one update in k its phase names (contract section 9.11)."""
+    if "period" not in rw:
+        return "nk_enhancement_gate_30hz()"
+    return f"nk_enhancement_phase == {rw['phase']}u"
 
 
 def _guest_word_read(var: str, address: str, addr: int, lle_cpu: bool) -> str:
@@ -425,10 +451,16 @@ def _launch_from_rest_lines(rw: dict, addr: int, lle_cpu: bool, ready: str) -> t
     return before, after
 
 
+def _float_cell(rw: dict) -> str:
+    """The FPR or VFPU register a one-register float rewrite changes."""
+    return f"s->f[{rw['reg']}]" if "reg" in rw else f"s->v[{vreg_indices(rw['vreg'], 1)[0]}]"
+
+
 def _enhanced_line(rw: dict, stock_line: str, word_line: str | None, site_id: str, addr: int,
-                   lle_cpu: bool = False) -> str:
+                   lle_cpu: bool = False, split_lines: tuple[str, ...] = ()) -> str:
     """Both forms of one rewritten site: the stock statement runs unless the
-    experimental toggle is on at run time (nk_enhancement_on())."""
+    experimental toggle is on at run time (nk_enhancement_on()). ``split_lines`` are the emitted
+    lines of a ``split`` rewrite's words, one per update of a block."""
     kind = rw["kind"]
     if kind == "word":
         if word_line is None:
@@ -446,9 +478,28 @@ def _enhanced_line(rw: dict, stock_line: str, word_line: str | None, site_id: st
         enh = (f"{{ uint32_t _nk_count = s->r[{rw['reg']}]; {word_line.strip()} "
                f"if ({odd}) {{ s->r[{rw['rt']}] = 0u; }} }}")
     elif kind == "gate":
-        enh = f"if (nk_enhancement_gate_30hz()) {{ {stock_line.strip()} }}"
+        enh = f"if ({_gate_expr(rw)}) {{ {stock_line.strip()} }}"
+    elif kind == "split":
+        # Version 2: the updates of a block add their own share of the stock step.
+        arms = [f"if (nk_enhancement_phase == {phase}u) {{ {line.strip()} }}"
+                for phase, line in enumerate(split_lines[:-1])]
+        enh = " else ".join([*arms, f"{{ {split_lines[-1].strip()} }}"])
+    elif kind == "set_gpr":
+        enh = f"{stock_line.strip()} s->r[{rw['reg']}] = 0x{rw['value']:08x}u;"
+    elif kind == "scale_int_reg" and "factor" in rw:
+        cell = f"s->r[{rw['reg']}]"
+        enh = f"{stock_line.strip()} {cell} = {cell} * {rw['factor']}u + {rw['add']}u;"
     elif kind == "scale_int_reg":
         enh = f"{stock_line.strip()} s->r[{rw['reg']}] <<= 1;"
+    elif kind in ("scale_f_reg", "scale_v_reg") and "add" in rw:
+        cell = _float_cell(rw)
+        enh = f"{stock_line.strip()} {cell} = (float)((double){cell} * {rw['factor']}.0 + {rw['add']}.0);"
+    elif kind in ("div_f_reg", "div_v_reg"):
+        enh = f"{stock_line.strip()} {_float_cell(rw)} /= {rw['divisor']}.0f;"
+    elif kind == "div_f_addend":
+        r = rw["reg"]
+        enh = (f"{{ float _nk_keep = s->f[{r}]; s->f[{r}] /= {rw['divisor']}.0f; "
+               f"{stock_line.strip()} s->f[{r}] = _nk_keep; }}")
     elif kind == "scale_int_args":
         enh = " ".join([stock_line.strip()] + [f"s->r[{r}] <<= 1;" for r in rw["regs"]])
     elif kind == "scale_f_reg":
@@ -456,14 +507,14 @@ def _enhanced_line(rw: dict, stock_line: str, word_line: str | None, site_id: st
         enh = f"{stock_line.strip()} {_scale_stmt(cell, rw['factor'])}"
     elif kind == "map_f_reg":
         cell = f"s->f[{rw['reg']}]"
-        enh = f"{stock_line.strip()} {_mapped_factor_stmt(rw['map'], cell, site_id, addr)}"
+        enh = f"{stock_line.strip()} {_mapped_factor_stmt(rw['map'], cell, site_id, addr, rw.get('root', 2))}"
     elif kind == "scale_v_reg":
         v = vreg_indices(rw["vreg"], 1)[0]
         cell = f"s->v[{v}]"
         enh = f"{stock_line.strip()} {_scale_stmt(cell, rw['factor'])}"
     elif kind == "map_v_reg":
         v = vreg_indices(rw["vreg"], 1)[0]
-        enh = f"{stock_line.strip()} {_mapped_factor_stmt(rw['map'], f's->v[{v}]', site_id, addr)}"
+        enh = f"{stock_line.strip()} {_mapped_factor_stmt(rw['map'], f's->v[{v}]', site_id, addr, rw.get('root', 2))}"
     elif kind == "scale_vq_reg":
         scaled = " ".join(_scale_stmt(f"s->v[{v}]", rw["factor"]) for v in vreg_indices(rw["vreg"], 4))
         enh = f"{stock_line.strip()} {scaled}"
@@ -1180,6 +1231,56 @@ def _enhancement_data_lines() -> list[str]:
     return out
 
 
+def _enhancement_file_patch_lines() -> list[str]:
+    """The tables of the package's sparse file patches (contract section 9.6.1). They hold the
+    package's own bytes only; the disc file is read and checked at run time."""
+    out: list[str] = []
+    for i, (package_id, entry, ranges) in enumerate(ENHANCEMENT_FILE_PATCHES):
+        payload = b"".join(data for _offset, data in ranges)
+        # A string literal, which a C compiler reads far faster than a list of millions of numbers.
+        out.append(f"static const uint8_t nk_file_patch_bytes_{i}[] =")
+        out += ['    "' + "".join(f"\\{b:03o}" for b in payload[k:k + 32]) + '"'
+                for k in range(0, len(payload), 32)]
+        out[-1] += ";"
+        out.append(f"static const SrFilePatchRange nk_file_patch_ranges_{i}[] = {{")
+        at = 0
+        for offset, data in ranges:
+            out.append(f"    {{{offset}u, {len(data)}u, nk_file_patch_bytes_{i} + {at}u}},")
+            at += len(data)
+        out += [
+            "};",
+            f"static const SrFilePatch nk_file_patch_{i} = {{",
+            f"    {c_string(package_id)}, {c_string(entry['id'])}, {c_string(entry['path'])}, {entry['stock_size']}u,",
+            f"    {{{_c_bytes(bytes.fromhex(entry['sha256']))}}},",
+            f"    {{{_c_bytes(bytes.fromhex(entry['patched_sha256']))}}},",
+            f"    nk_file_patch_ranges_{i}, {len(ranges)}u",
+            "};",
+        ]
+    return out
+
+
+def _enhancement_file_patch_calls() -> list[str]:
+    """sr_register_all's half: each table is registered whatever the launch line says, and the
+    driver applies them only for files=patch (sr_file_patches_start). A refusal is already named."""
+    return [f"    if (!sr_file_patch_register(&nk_file_patch_{i})) exit(1);"
+            for i in range(len(ENHANCEMENT_FILE_PATCHES))]
+
+
+def _load_file_patches(pkg, data_root) -> None:
+    """Verify a file-patch package's entries against the title's own files and keep them."""
+    if data_root is None:
+        raise enhancement_package.EnhancementPackageError(
+            "data_files need --enhancement-data-root, the title's extracted files (fail-closed refusal)")
+    for entry in pkg["data_files"]:
+        for path, _sha, _data, other in ENHANCEMENT_DATA_FILES:
+            if ("/" + entry["path"].lower()).endswith("/" + path.lower()):
+                raise enhancement_package.EnhancementPackageError(
+                    f"data_files({entry['id']}): {entry['path']} is also rewritten whole by {other} of the "
+                    "enhancement package (fail-closed refusal)")
+        ENHANCEMENT_FILE_PATCHES.append(
+            (pkg["id"], entry, enhancement_package.verify_file_patch(entry, data_root)))
+
+
 def _enhancement_soft_shadow_lines() -> list[str]:
     """The tables of the package's soft-shadow declaration (contract sections 9.8 and 10.23), which
     sr_register_all hands to the runtime once, before the guest runs. Nothing without the part."""
@@ -1560,6 +1661,10 @@ def write_funcs_header(path, emitted, resume_owners=None, runtime_modules=(), re
             f.write("extern uint32_t nk_enhancement_updates;\n")
             f.write("static inline int nk_enhancement_gate_30hz(void) "
                     "{ return (nk_enhancement_updates & 1u) == 0u; }\n")
+            if ENHANCEMENT_STOCK_INTERVAL is not None:
+                # A version 2 package: the update's place in its block of k, 0 to k - 1.
+                f.write("extern uint32_t nk_enhancement_phase;\n")
+                f.write("static inline double nk_enh_decay2(double k) { return k / (1.0 + sqrt(1.0 - k)); }\n")
             f.write("void nk_enhancement_factor_kept(int *reported, const char *site, uint32_t pc, "
                     "float value);\n")
             if ENHANCEMENT_PHASE_STEPS:
@@ -4869,7 +4974,9 @@ def normal_line(addr, w, lle_cpu=None, delay_branch_pc=None, options=None):
             line = f"    nk_ace_load_update();\n{line}"
         # Late pad sampling's hook (pad=late, docs/ENHANCEMENT_CONTRACT.md section 11.3.9) runs inside
         # the same toggle; it returns at once unless the run's line asks for pad=late.
-        line = (f"    if (nk_enhancement_on()) {{ nk_enhancement_updates++; sr_enhancement_update_begin(); }}\n"
+        phase = ("" if ENHANCEMENT_STOCK_INTERVAL is None else
+                 f"nk_enhancement_phase = (nk_enhancement_phase + 1u) % {ENHANCEMENT_STOCK_INTERVAL}u; ")
+        line = (f"    if (nk_enhancement_on()) {{ nk_enhancement_updates++; {phase}sr_enhancement_update_begin(); }}\n"
                 f"{line}")
     rw = _enhancement_rewrite(addr) if w is not None else None
     if rw is None:
@@ -4879,8 +4986,10 @@ def normal_line(addr, w, lle_cpu=None, delay_branch_pc=None, options=None):
         # The trace hook keeps the stock word: guest memory still holds it.
         word_line = _plain_line(addr, rw["word"], w, delay_branch_pc=delay_branch_pc,
                                 options=options)
+    split_lines = tuple(_plain_line(addr, word, w, delay_branch_pc=delay_branch_pc, options=options)
+                        for word in rw.get("words", ()))
     return _enhanced_line(rw, line, word_line, ENHANCEMENT_SITES[addr]["id"], addr,
-                          lle_cpu=bool(options.lle_cpu))
+                          lle_cpu=bool(options.lle_cpu), split_lines=split_lines)
 
 class _PromotedLine:
     """GPRs one instruction reads and writes while it is translated with promotion."""
@@ -5603,12 +5712,12 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
             _lines.append("    } }")
             out.extend(_lines)
         elif "press" in _jal_rw:
-            out.append(f"    {{ int _nk_run = !nk_enhancement_on(){_ready} || nk_enhancement_gate_30hz();")
+            out.append(f"    {{ int _nk_run = !nk_enhancement_on(){_ready} || {_gate_expr(_jal_rw)};")
             out.extend(_press_open_lines(_jal_rw, addr, bool(lle_cpu), "!_nk_run"))
             out.append(f"    if (_nk_run || _nk_press) {{\n{_call_stmt}\n    }} }}")
         else:
             out.append(
-                f"    if (!nk_enhancement_on(){_ready} || nk_enhancement_gate_30hz()) {{\n"
+                f"    if (!nk_enhancement_on(){_ready} || {_gate_expr(_jal_rw)}) {{\n"
                 f"{_call_stmt}\n"
                 f"    }}{_held}"
             )
@@ -7767,7 +7876,7 @@ def _package_symbol_map(elf, pkg_validated, pkg_path, symbols, symbol_map_path, 
         if sidecar.is_file():
             sidecar_symbols, map_digest = enhancement_package.load_symbol_map_with_digest(sidecar)
             sym_map.update(sidecar_symbols)
-    return pkg_validated, sym_map, map_digest
+    return pkg_validated, timing_package.package_symbols(pkg_validated, sym_map), map_digest
 
 
 def _refuse_uncallable_control_sites(sites):
@@ -7800,7 +7909,7 @@ def _rewritten_words():
 
 
 def _load_code_hook_package(elf, known, symbols, code_hook_pkg_path, symbol_map_path, read_words,
-                            read_loaded_data, enhancement_pkg):
+                            read_loaded_data, enhancement_pkg, data_root=None):
     """Load, verify and resolve the ``--code-hook-package`` and add its sites to ENHANCEMENT_SITES.
 
     A build carries one enhancement package (``--enhancement-package``) and at most one
@@ -7811,7 +7920,8 @@ def _load_code_hook_package(elf, known, symbols, code_hook_pkg_path, symbol_map_
     """
     import hashlib
     pkg = enhancement_package.validate_package(enhancement_package.load_package(code_hook_pkg_path))
-    if pkg["category"] == "guest_memory_code_hook" and not pkg.get("sites"):
+    file_patches = enhancement_package.is_file_patch_package(pkg)
+    if pkg["category"] == "guest_memory_code_hook" and not pkg.get("sites") and not file_patches:
         raise enhancement_package.EnhancementPackageError(
             f"code-hook package {pkg['id']!r} has no sites (fail-closed refusal)")
     if pkg["category"] != "guest_memory_code_hook":
@@ -7877,6 +7987,8 @@ def _load_code_hook_package(elf, known, symbols, code_hook_pkg_path, symbol_map_
                 f"{taken[addr + 4]} of the enhancement package, inside a span it rewrites "
                 "(fail-closed refusal)")
     ENHANCEMENT_SITES.update(sites)
+    if file_patches:
+        _load_file_patches(pkg, data_root)
     return {
         "id": pkg["id"],
         "version": pkg["version"],
@@ -7893,7 +8005,7 @@ def _reset_enhancement_tables() -> None:
     process (an in-process caller of ``main``, then ``emit_function`` and the like).
     """
     global ENHANCEMENT_SITES, ENHANCEMENT_PKG_META, ENHANCEMENT_UPDATE_BOUNDARY, ENHANCEMENT_STORE_KEY
-    global ENHANCEMENT_ACE_SITES, ENHANCEMENT_HOOK_META, ENHANCEMENT_SOFT_SHADOW_KEY
+    global ENHANCEMENT_ACE_SITES, ENHANCEMENT_HOOK_META, ENHANCEMENT_SOFT_SHADOW_KEY, ENHANCEMENT_STOCK_INTERVAL
     ENHANCEMENT_SITES = {}
     ENHANCEMENT_ACE_SITES = {}
     ENHANCEMENT_STORE_KEY = None
@@ -7902,9 +8014,11 @@ def _reset_enhancement_tables() -> None:
     ENHANCEMENT_PKG_META = None
     ENHANCEMENT_HOOK_META = None
     ENHANCEMENT_UPDATE_BOUNDARY = None
+    ENHANCEMENT_STOCK_INTERVAL = None
     ENHANCEMENT_APPLIED.clear()
     ENHANCEMENT_DATA_PATCHES.clear()
     ENHANCEMENT_DATA_FILES.clear()
+    ENHANCEMENT_FILE_PATCHES.clear()
     ENHANCEMENT_STORE_SITES.clear()
     ENHANCEMENT_PHASE_STEPS.clear()
     ENHANCEMENT_LAUNCH_SITES.clear()
@@ -7919,7 +8033,7 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
     verification refuses the run (fail closed).
     """
     global ENHANCEMENT_SITES, ENHANCEMENT_PKG_META, ENHANCEMENT_UPDATE_BOUNDARY, ENHANCEMENT_STORE_KEY
-    global ENHANCEMENT_ACE_SITES, ENHANCEMENT_HOOK_META, ENHANCEMENT_SOFT_SHADOW_KEY
+    global ENHANCEMENT_ACE_SITES, ENHANCEMENT_HOOK_META, ENHANCEMENT_SOFT_SHADOW_KEY, ENHANCEMENT_STOCK_INTERVAL
     _reset_enhancement_tables()
     if enhancement_pkg_path is not None:
         import hashlib
@@ -7937,14 +8051,32 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                 enhancement_data_root, _read_words, _read_loaded_data,
                 explicit_map_digest=explicit_map_digest)
 
-            ENHANCEMENT_SITES = enhancement_package.verify_and_resolve_sites(
-                pkg_validated,
-                executable_sha256=elf_sha256,
-                symbol_to_addr=sym_map,
-                read_words_fn=_read_words,
-                known_functions=sorted(known),
-                read_const_fn=enhancement_package.elf_constant_reader(elf),
-            )
+            declared = pkg_validated
+            plan = None
+            if declared["schema_version"] == timing_package.SCHEMA_VERSION:
+                plan = timing_package.resolve_package(
+                    declared, executable_sha256=elf_sha256, symbol_to_addr=sym_map,
+                    read_words_fn=_read_words, known_functions=sorted(known),
+                    imports=timing_package.import_names(primary_import_map(elf)),
+                    read_data_fn=_read_loaded_data,
+                    read_const_fn=enhancement_package.elf_constant_reader(elf))
+                if plan["delegated"]:
+                    # A stock interval of 2 whose every site has a version 1 form: from here on the
+                    # package is that version 1 declaration, so its code is version 1's.
+                    pkg_validated = enhancement_package.validate_package(plan["version_1"])
+                    plan = None
+            if plan is not None:
+                ENHANCEMENT_STOCK_INTERVAL = plan["rate"]
+                ENHANCEMENT_SITES = plan["sites"]
+            else:
+                ENHANCEMENT_SITES = enhancement_package.verify_and_resolve_sites(
+                    pkg_validated,
+                    executable_sha256=elf_sha256,
+                    symbol_to_addr=sym_map,
+                    read_words_fn=_read_words,
+                    known_functions=sorted(known),
+                    read_const_fn=enhancement_package.elf_constant_reader(elf),
+                )
             # A value_reference site pins a stock value for other sites and rewrites nothing:
             # it is resolved and checked above, and no statement is emitted for it.
             ENHANCEMENT_SITES = {a: site for a, site in ENHANCEMENT_SITES.items()
@@ -7954,7 +8086,7 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
             _number_enhancement_store_sites()
             if any(row["digests"] for row in ENHANCEMENT_STORE_SITES):
                 ENHANCEMENT_STORE_KEY = enhancement_package.published_digest_key(elf.data)
-            boundary = enhancement_package.verify_and_resolve_update_boundary(
+            boundary = plan["boundary"] if plan is not None else enhancement_package.verify_and_resolve_update_boundary(
                 pkg_validated,
                 symbol_to_addr=sym_map,
                 read_words_fn=_read_words,
@@ -7971,8 +8103,9 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                         "update_boundary: the boundary is also a rewritten site (fail-closed refusal)"
                     )
                 ENHANCEMENT_UPDATE_BOUNDARY = boundary["site_addr"]
-            ENHANCEMENT_ACE_SITES = _verified_ace_part_sites(elf, pkg_validated, sym_map, _read_words, known,
-                                                             boundary)
+            # A plan at another rate has refused every Ace part already.
+            ENHANCEMENT_ACE_SITES = {} if plan is not None else _verified_ace_part_sites(
+                elf, pkg_validated, sym_map, _read_words, known, boundary)
             # Soft-shadow textures are matched at run time, by a digest keyed by this executable.
             for texture in enhancement_package.soft_shadow_textures(pkg_validated):
                 ENHANCEMENT_SOFT_SHADOWS.append(
@@ -7980,12 +8113,15 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
             if ENHANCEMENT_SOFT_SHADOWS:
                 ENHANCEMENT_SOFT_SHADOW_KEY = enhancement_package.published_digest_key(elf.data)
 
-            for patch in enhancement_package.verify_and_resolve_data_sites(
+            for patch in plan["data_sites"] if plan is not None else enhancement_package.verify_and_resolve_data_sites(
                 pkg_validated, symbol_to_addr=sym_map, read_data_fn=_read_loaded_data,
             ):
                 ENHANCEMENT_DATA_PATCHES.append(
                     (G(patch["addr"]), patch["stock"], patch["data"], patch["id"]))
             data_files = pkg_validated.get("data_files", ())
+            if enhancement_package.is_file_patch_package(pkg_validated):
+                _load_file_patches(pkg_validated, enhancement_data_root)
+                data_files = ()
             if data_files and enhancement_data_root is None:
                 raise enhancement_package.EnhancementPackageError(
                     "data_files need --enhancement-data-root, the title's extracted files "
@@ -7995,12 +8131,14 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                 stock = enhancement_package.find_data_file(entry, enhancement_data_root)
                 ENHANCEMENT_DATA_FILES.append((
                     entry["path"], entry["sha256"],
+                    timing_package.rescale_binary_file(entry, stock, plan["rate"]) if plan is not None else
                     enhancement_package.transform_data_file(entry, stock), entry["id"]))
             ENHANCEMENT_PKG_META = {
                 "id": pkg_validated["id"],
                 "version": pkg_validated["version"],
-                "epoch": enhancement_package.AOT_ENHANCEMENT_PACKAGE_EPOCH,
-                "digest": enhancement_package.compute_package_digest(pkg_validated),
+                "epoch": (plan["epoch"] if plan is not None
+                          else enhancement_package.AOT_ENHANCEMENT_PACKAGE_EPOCH),
+                "digest": enhancement_package.compute_package_digest(declared),
                 "declaration_digest": declaration_digest,
                 "disc_id": declaration_disc_id,
                 "game_version": pkg_validated.get("game_version"),
@@ -8008,12 +8146,12 @@ def _load_enhancement_package(elf, known, symbols, enhancement_pkg_path, enhance
                 "symbol_map_sha256": map_digest,
                 "sites_count": len(ENHANCEMENT_SITES),
                 "data_sites_count": len(ENHANCEMENT_DATA_PATCHES),
-                "data_files_count": len(ENHANCEMENT_DATA_FILES),
+                "data_files_count": len(ENHANCEMENT_DATA_FILES) + len(ENHANCEMENT_FILE_PATCHES),
             }
             if code_hook_pkg_path is not None:
                 ENHANCEMENT_HOOK_META = _load_code_hook_package(
                     elf, known, symbols, code_hook_pkg_path, symbol_map_path, _read_words,
-                    _read_loaded_data, pkg_validated)
+                    _read_loaded_data, pkg_validated, enhancement_data_root)
         except enhancement_package.EnhancementPackageError as exc:
             raise _Refusal(1, f"codegen: enhancement package refused (fail-closed): {exc}\n") from None
 
@@ -8205,6 +8343,7 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
             "    return on;",
             "}",
             "uint32_t nk_enhancement_updates;",
+            *(["uint32_t nk_enhancement_phase;"] if ENHANCEMENT_STOCK_INTERVAL is not None else []),
             "void nk_enhancement_factor_kept(int *reported, const char *site, uint32_t pc, float value) {",
             "    if (*reported) return;",
             "    *reported = 1;",
@@ -8218,6 +8357,7 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
         main_out += _enhancement_store_lines()
         main_out += _enhancement_data_lines()
         main_out += _enhancement_soft_shadow_lines()
+        main_out += _enhancement_file_patch_lines()
     census_entries, census_unwrapped = stack_census_partition(emitted, resume_owners)
     if stack_census:
         census_values = census_entries or [0]
@@ -8337,6 +8477,7 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
                             f"sr_timing_package_activate({c_string(ENHANCEMENT_PKG_META['id'])});")
         main_out.append("    if (nk_enhancement_on()) nk_enhancement_apply_data();")
         main_out += _enhancement_soft_shadow_call()
+        main_out += _enhancement_file_patch_calls()
         if ENHANCEMENT_STORE_SITES:
             main_out.append("    nk_enh_sites_start();")
     main_out.append(f'    fprintf(stderr, "sr_register_all: starting {len(emitted)} registrations\\n");')

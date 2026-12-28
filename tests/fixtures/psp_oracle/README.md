@@ -68,6 +68,38 @@ Bounded follow-up cases for issues #69, #311, and #303 are `CASE=ge-nan`,
 `CASE=delay-zero` records were measured on the accepted 2026-10-01 PSPLink
 campaign and are indexed in `docs/HARDWARE_ORACLE.md`.
 
+## Checking a built probe before it is loaded
+
+A probe is reviewed as source, but the PSP runs the PRX the toolchain made from it.
+[`user_mode_imports.py --inspect`](../../../tools/psp_oracle/user_mode_imports.py) reads that PRX
+without running it and compares its imports, unusual instructions, stores to constant addresses
+outside the module, device paths and record lines with a reviewed build (`probe_inspections` in
+[`manifest.json`](../../../tools/psp_oracle/manifest.json)). `run_psplink.py` does this for every campaign
+PRX before it connects to the PSP and refuses the whole campaign when one differs, is cut short, was
+built from another commit or names none. Its report names each case's result under `probe_inspections`:
+`MATCHED`, or `NOT_RUN` for a case with no reviewed build yet, which loads as before.
+
+To add a case, or after a change that is meant to alter one, build it, record it and read the
+difference before committing it:
+
+```bash
+python tools/psp_oracle/user_mode_imports.py --inspect <case> --write <path to the PRX>
+git diff tools/psp_oracle/manifest.json
+```
+
+It follows constant addresses along every path through a function. The small ones it lists
+(`4@0x00000008`) come from the C library, where a register holds NULL or a number on one path and a
+pointer on another; `more` stands for a pointer that takes more values than are listed, as in a loop.
+A store into a constant block at an index that only the run knows is listed as the block and
+`+index` (`4@0xbc100000+index`). A store through a pointer from memory or from a caller, an address
+built with a subtraction, a right shift, `xori` or `ins`, or a path put together at run time, is not seen,
+so the import list and the source review still matter. A helper PRX that a probe loads by itself is
+not checked.
+
+After a run, the runner reads the raw host0 record a second time (`raw_record_disagreements` in
+`run_psplink.py`), without any code from the first reader, and rejects the case when the two readings
+differ.
+
 ## Transport write-readback (`CASE=transport-write`)
 
 The PSP writes a fixed 64-byte pattern (byte `i` =
@@ -633,7 +665,7 @@ publishes their words.
 | `kernel-misc` | `PSP-KERNEL-MISC-001` | Wide system-clock conversion, default controller mode, thread/global profiler returns, basic VTimer behavior, display calls, battery-icon status, and UMD-popup return values. |
 | `sysclock-null` | `PSP-KERNEL-SYSCLOCK-001` | Built case 195 in `probe.c`. #3429: `sceKernelSysClock2USec` and `sceKernelSysClock2USecWide` with valid outputs over clocks of 1234567890 us, 2^32 us, bit 63 set and all ones, with the outputs aliasing the input clock words, then one NULL output at a time, each after a step marker and after every valid-pointer cell. Each output is preset to `0xA5A5A5A5`. Twelve cells and the done record. POWER RISK in the four NULL cells: one launch per boot, in a game context; if a NULL cell does not return (the step marker names it), the owner power-cycles the console and nothing is retried on that boot. No manifest row yet. |
 | `sysclock-more` | `PSP-KERNEL-SYSCLOCK-002` | Built case 214 in `probe.c`. #3429: the two `sysclock-null` calls with a NULL seconds output at 0, 1, 999999, 1000000 and 0xffffffff us, and with a NULL microseconds output at those, 2^32, 0x8000000000000001 and all ones, in both forms. **MEASURED** on 2026-12-01 (PSP-3000 / 6.61, boot 290, game context; built from `fac96bf41`, where it was case 196; PRX sha256 `7ac5a391a46e8cb51007c431610fd4fbf9996570a12448497eab4e66ed068401`): all 26 cells return 0. With the seconds output NULL, the microseconds output gets the clock's low word; with the microseconds output NULL, the seconds output gets clock / 1000000, unsigned and cut to 32 bits. No manifest row yet. |
-| `sysclock-risk` | `PSP-KERNEL-SYSCLOCK-002` | **WARNING: HANGS THE PSP. Never run it by default or as part of a group.** Built case 215 in `probe.c`, only with `SYSCLOCK_RISK_HANGS_PSP=1`; the campaign runner and the oracle matrix refuse to schedule it. #3429: a NULL seconds output at 2^32, 0x8000000000000001 and all ones in both forms, then both outputs NULL, then a NULL clock pointer, each after a step marker. **CAPTURED**, incomplete, on 2026-12-01 (PSP-3000 / 6.61, boot 292, game context; built from `fac96bf41`, where it was case 197; PRX sha256 `7d2e40ff87505500e5601e015ffda9a8fca57fd4b614a2974848f0fa5a208eb9`): the six NULL-seconds cells return 0 and write the clock's low word (0, 1 and 0xffffffff) to the microseconds output. `ptr-both-null`, `sceKernelSysClock2USec(&clock, NULL, NULL)`, never returned; the Nakagawa Link watchdog reset the console. `wide-both-null` and `ptr-null-clock` have not run. No manifest row yet. |
+| `sysclock-risk` | `PSP-KERNEL-SYSCLOCK-002` | **WARNING: HANGS THE PSP. Never run it by default or as part of a group.** Built case 237 in `probe.c`, only with `SYSCLOCK_RISK_HANGS_PSP=1`; the campaign runner and the oracle matrix refuse to schedule it. #3429: a NULL seconds output at 2^32, 0x8000000000000001 and all ones in both forms, then both outputs NULL, then a NULL clock pointer, each after a step marker. **CAPTURED**, incomplete, on 2026-12-01 (PSP-3000 / 6.61, boot 292, game context; built from `fac96bf41`, where it was case 197; PRX sha256 `7d2e40ff87505500e5601e015ffda9a8fca57fd4b614a2974848f0fa5a208eb9`): the six NULL-seconds cells return 0 and write the clock's low word (0, 1 and 0xffffffff) to the microseconds output. `ptr-both-null`, `sceKernelSysClock2USec(&clock, NULL, NULL)`, never returned; the Nakagawa Link watchdog reset the console. `wide-both-null` and `ptr-null-clock` have not run. No manifest row yet. |
 | `ms-free` | `PSP-MS-FREE-001` | Built case 216 in `probe.c`. #3363, read-only: `sceIoDevctl` 0x02425818 (size and free space) on `ms0:` and `fatms0:`, and 0x02025806 (stick inserted) on `mscmhc0:`. **MEASURED** on 2026-12-01 (PSP-3000 / 6.61, boot 288, game context, one 128 GB card; built from `fac96bf41`, where it was case 198; PRX sha256 `f7a46f880e817c37275edf6e8d6f1a2cc9e323d57c6b039e5e203072f6036f48`): both devices return 0 with the same words, the card's real geometry (1952880 clusters, 512-byte sectors, 128 sectors per cluster) and no clamp to 2 or 4 GiB; the inserted query returns 0 and writes 1. A card of 2 GB or less is not measured. No manifest row yet. |
 | `vfpu-compare` | `PSP-VFPU-CMP-001` | `vscmp.s`, `vsge.s`, and `vslt.s` on 15 operand pairs (less-than, equal, greater, signed zeros in both orders, quiet, signalling, and negative NaN on each side, infinities). Each record carries the observed word, the project's model word at build time, and both operands. Measured: `vsge.s`/`vslt.s` write 0.0 for a NaN; `vscmp.s` orders a NaN by sign and magnitude, which the model now does. |
 | `fpu-cc` | `PSP-FPU-CC-001` | COP1 condition codes 0..7: FCR31 condition-bit writability, the FCR31 word after an equal and an unequal `c.eq.s` with each code, and whether `bc1t`/`bc1f` with each code are taken under FCC0, no flag, and the code's own flag. A reserved encoding may end the launch with an exception; the last STEP line names the cell. Measured: no exception; only FCC0 exists, and every code writes and tests it. |

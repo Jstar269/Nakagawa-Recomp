@@ -275,6 +275,10 @@ class RecompLauncherManifestPlayerTests(unittest.TestCase):
         assert isinstance(schema_version, (int, str)), schema_version
         version = int(schema_version)
         self.assertTrue(1 <= version <= current, version)
+        # Without the key the player takes the file for one of v0.1.0 and moves Authentic with a
+        # higher resolution to Enhanced (#6091). Here the play mode is the one chosen in the launcher.
+        self.assertEqual(config["ensure"]["authentic_draws_at_1x"], "true")
+        self.assertIn("authentic_draws_at_1x", player_settings_keys())
         # The player never updates itself under the launcher, which brings every release.
         self.assertEqual(config["always"], {"check_updates_at_start": "false"})
         self.assertIn("check_updates_at_start", player_settings_keys())

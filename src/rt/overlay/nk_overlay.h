@@ -29,6 +29,17 @@ typedef enum {
     NK_OVERLAY_OPEN_PAD_LOST   /* the controller in use went away */
 } NkOverlayOpenReason;
 
+/* A game may end one session and start the next between rooms (#6066). Zero lets
+   an offline game pause immediately. A live session cancels any pending deadline. */
+static inline bool nk_overlay_rooms_over(uint64_t *deadline_ns, bool over, uint64_t now_ns) {
+    if (!over) {
+        *deadline_ns = UINT64_MAX;
+        return false;
+    }
+    if (*deadline_ns == UINT64_MAX) *deadline_ns = now_ns + 2000000000ull;
+    return now_ns >= *deadline_ns;
+}
+
 typedef enum {
     NK_OVERLAY_SCREEN_MENU = 0,
     NK_OVERLAY_SCREEN_SETTINGS,
@@ -270,6 +281,10 @@ typedef struct {
     unsigned long long texdump_saved;
     unsigned long long texdump_changing;
     const char *texdump_stopped;
+    /* The game goes on behind the menu, because it is in a room (#5853): the pages lay the scrim
+       over the game's moving picture themselves, say that the game runs, and what needs a paused
+       game (the VRAM viewer) is off, with the reason. False: the game is paused. */
+    bool running;
     /* "Mark a problem here" (#3404): the menu has the entry only where a problem report can list
        the mark. After an NK_OVERLAY_ACT_MARK_PROBLEM, whether the host wrote that mark. */
     bool can_mark;
@@ -281,6 +296,7 @@ typedef struct {
     bool open;
     NkOverlayScreen screen;
     NkUiId restore_focus;         /* focused on the next frame, then cleared */
+    bool turned;                  /* another page is up: the next frame shows it from its top */
     NkOverlayVramView vram;       /* the VRAM viewer's window */
     bool marked;                  /* the mark page asked for a mark and now says how it went */
 } NkOverlayState;
@@ -337,6 +353,10 @@ const char *nk_overlay_scaling_label(int scaling);
 /* ---- Between the overlay's own files (nk_overlay.c and the overlay_*.c pages) ---- */
 
 NkOverlayAction nk_overlay_action(NkOverlayActionKind kind, int value);
+/* The words of a paused game, or those of one that goes on behind the menu: the string `key`,
+   or `key`_RUNNING. */
+#define NK_OVERLAY_STR(model, key) \
+    ((model)->running ? NK_UI_STR(key##_RUNNING) : NK_UI_STR(key))
 /* Shows `screen` and focuses `focus` (0: the page's default) on its first frame. */
 void nk_overlay_go(NkOverlayState *state, NkOverlayScreen screen, NkUiId focus);
 NkUiSizing nk_overlay_grow(void);
@@ -350,12 +370,23 @@ NkUiLayout nk_overlay_layout(NkUiLayoutDirection direction, NkUiSizing width,
    bar (nk_overlay_card_room): a page taller than that scrolls inside its card
    instead of being centred past both edges and over the prompt bar. */
 float nk_overlay_page_begin(NkUi *ui, const NkOverlayModel *model, float card_width);
+/* The same page for a card whose buttons stay in view under what scrolls: for text or a table
+   above the buttons that alone take the focus. The page opens the foot once, before its
+   buttons, with nk_overlay_page_foot, and ends that container before nk_overlay_page_end. An up
+   or down move that finds no button scrolls the text. */
+float nk_overlay_page_begin_footed(NkUi *ui, const NkOverlayModel *model, float card_width);
+bool nk_overlay_page_foot(NkUi *ui, const NkOverlayModel *model);
+/* The inner width such a card of at most card_width px gets, before it is opened. */
+float nk_overlay_page_width(const NkOverlayModel *model, float card_width);
 /* The most height a page's card has, in logical px: the window less the prompt
    bar and the page's margins above and below the card. */
 float nk_overlay_card_room(const NkOverlayModel *model);
 /* Closes the card and the page, then draws the prompt bar. */
 void nk_overlay_page_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts,
                          size_t count);
+/* The same for a page that is read, with BACK as its only button: there is no control to move
+   between, so while the card has more than it shows, up and down scroll it and the bar says so. */
+void nk_overlay_page_end_read(NkUi *ui);
 /* The status line over a card's title: marker, a space, then the text, in caps; cut to 159
    bytes on a whole UTF-8 sequence. A muted eyebrow without a marker is nk_ui_eyebrow. */
 void nk_overlay_eyebrow(NkUi *ui, NkUiId id, const char *marker, const char *text,

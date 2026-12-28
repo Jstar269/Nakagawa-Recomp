@@ -827,12 +827,15 @@ HOST_THREAD_CREATOR_PATTERN = (
 WIN32_PLATFORM_SOURCE = "src/core/nk_platform_win32.c"
 
 
-# The two functions of nk_platform_win32.c that may create a native thread, each with the one
+# The functions of nk_platform_win32.c that may create a native thread, each with the one
 # creation it may hold and what must follow it.
 WIN32_THREAD_SITES = {
     # The RetroAchievements frame service (#1316).
     r"^bool nk_platform_guest_memory_channel_serve\(": (
         r"CreateThread\s*\([^,;]*,[^,;]*,\s*guest_memory_channel_service_main\s*,", None),
+    # The launcher's game-output relay (#3750), through nk_platform_thread_start.
+    r"^bool nk_platform_thread_start\(": (
+        r"CreateThread\s*\([^,;]*,[^,;]*,\s*win32_thread_main\s*,", None),
     # The side-by-side file opens (#4813, #4820): every thread is joined before it returns.
     r"^size_t nk_platform_run_slots\(": (
         r"_beginthreadex\s*\([^,;]*,[^,;]*,\s*run_slots_worker\s*,",
@@ -876,9 +879,19 @@ def win32_thread_creation_problems(source):
     return problems
 
 
+def thread_start_callers(root):
+    """The source files outside the platform backends that call nk_platform_thread_start."""
+    result = subprocess.run(
+        ["git", "grep", "-l", "-E", r"nk_platform_thread_start[[:space:]]*\(", "--", "src"],
+        cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    return sorted(path for path in result.stdout.splitlines()
+                  if not path.startswith("src/core/nk_platform"))
+
+
 class HostThreadCreatorAuditTests(unittest.TestCase):
     """Only the documented OSK worker, diagnostic-stream drain, Android output pump,
-    RetroAchievements frame service, side-by-side file opens, shown-picture watch,
+    RetroAchievements frame service, Linux keep-awake request, side-by-side file opens,
+    the launcher's game-output relay and game starter, shown-picture watch,
     texture-scaling workers, pipeline-prewarm worker, host worker and preemption timer may
     create a native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
 
@@ -897,9 +910,12 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
         self.assertEqual(
             creators, ["src/core/nk_adhoc_relay_client.c",  # Win32 DNS worker (#1139)
                        "src/core/nk_adhoc_relay_client.c",  # POSIX DNS worker (#1139)
+                       "src/core/nk_platform_posix.c",  # Linux's keep-awake request (#5855)
+                       "src/core/nk_platform_posix.c",  # the launcher's output relay (#3750)
                        "src/core/nk_platform_posix.c",  # games end with the launcher (#5756)
                        "src/core/nk_platform_posix.c",  # Android's output pump (#360)
                        "src/core/nk_platform_win32.c",  # the RetroAchievements frame service
+                       "src/core/nk_platform_win32.c",  # the launcher's output relay (#3750)
                        "src/core/nk_platform_win32.c",  # side-by-side file opens (#4813, #4820)
                        "src/rt/debug.c",
                        "src/rt/gpu_sdl3vk/ge_gpu.c",  # pipelines made ahead, nk-prewarm (#2578)
@@ -910,10 +926,13 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
                        "src/rt/sched.c"],   # the host worker (#2361)
             "native thread creation needs a documented owner and guest-state quiescence rule",
         )
-        # nk_platform_win32.c's two entries are the creation sites of WIN32_THREAD_SITES, nothing
+        # nk_platform_win32.c's entries are the creation sites of WIN32_THREAD_SITES, nothing
         # else in that file.
         source = (ROOT / WIN32_PLATFORM_SOURCE).read_text(encoding="utf-8")
         self.assertEqual(win32_thread_creation_problems(source), [])
+        # The platform's thread is the launcher's output relay only: the runtime never starts
+        # one through it.
+        self.assertEqual(thread_start_callers(ROOT), ["src/core/nk_launch.c"])
 
     def test_validation_errors_of_every_thread_are_counted(self):
         """The validation layer calls back on the thread that called Vulkan. The prewarm worker
@@ -942,6 +961,12 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
                 "    (void)" + site),
             "a commented-out site with the thread made elsewhere": source.replace(
                 site, "/* " + site + " */ NULL;") + "\nvoid extra(void) { (void)" + site + " }\n",
+            "another routine at the relay's site": source.replace(
+                "win32_thread_main, thread, 0u", "other_main, thread, 0u"),
+            "a second thread beside the relay's": source.replace(
+                "thread->handle = CreateThread(",
+                "(void)CreateThread(NULL, 0u, other_main, NULL, 0u, NULL);\n"
+                "    thread->handle = CreateThread("),
         }
         for name, mutant in mutants.items():
             with self.subTest(mutant=name):

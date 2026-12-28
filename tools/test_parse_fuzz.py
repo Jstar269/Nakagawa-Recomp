@@ -1053,17 +1053,20 @@ class TestParserSafetyInventory(unittest.TestCase):
     def test_player_settings_row_matches_the_native_selftest_cases(self) -> None:
         """The settings selftest writes a corrupt document and a wrong schema.
 
-        No megabyte-scale constant appears anywhere in the native selftest and it
-        never writes an empty settings file, so the row cannot list an oversized
-        or empty document as covered.
+        Its one megabyte-scale file is as large as the limit, which loads; the writer
+        refuses one byte more. No test reads an oversized or empty settings file, so
+        the row cannot list either as covered.
         """
         test_c = "\n".join(self.source_lines("tests/native/test_player_state.c"))
         self.assertIn("{ invalid_json: [1, 2, ", test_c)
         self.assertIn('\\"schema_version\\": 999', test_c)
-        for absent in ("1024 * 1024", "1 << 20", "(1<<20)"):
+        self.assertIn("const int limit = 4 * 1024 * 1024;", test_c)
+        self.assertEqual(test_c.count("1024 * 1024"), 2, "the selftest builds another large file; revisit the row")
+        for absent in ("1 << 20", "(1<<20)"):
             self.assertNotIn(absent, test_c, f"the selftest now builds {absent}; revisit the row")
         self.assertNotIn('write_text_file(test_settings_path, "")', test_c)
         row = self.row("player-settings-json")
+        self.assertTrue(row["max_input"].startswith("4 MiB "), row["max_input"])
         covered = " ".join(row["malformed_input_coverage"]).lower()
         for untested in ("oversize", "truncated", "empty"):
             self.assertNotIn(untested, covered)

@@ -38,6 +38,7 @@
  */
 
 #include "hle_internal.h"
+#include "../core/nk_shared_helpers.h" /* the output relay (#3750) */
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
@@ -3164,6 +3165,7 @@ void utility_dialogs_reset_locked(void) {
         d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0u;
     }
     s_utility_slot = UTILITY_SLOT_NONE;
+    hle_htmlviewer_reset_locked();
 }
 int s_osk_status = OSK_NONE;
 /* Test-only: free the utility dialog slot, forgetting the keyboard (abandoning any answer still
@@ -3799,7 +3801,13 @@ static void io_cwd_release_thread(uint32_t thread_uid) {
     }
 }
 
-/* PSP relative file-manager paths resolve against the calling thread's CWD.
+/* PSP relative file-manager paths resolve against the calling thread's CWD. A path that starts
+ * with a slash and names no device is taken to be on the CWD's device, so it never reaches another
+ * device's file of that name (#5928). A PSP does that for sceIoChdir (PSPAutotests io/cwd: from
+ * ms0:, "/PSP/./GAME" goes to ms0:/PSP/GAME), but not for sceIoOpen and sceIoGetstat: with the CWD
+ * on ms0:, "/FOLDER/A.TXT" gave 0x80010002 on a PSP-3000 although the file exists (#5619), and
+ * here it is still found. With the CWD on the disc, and for every other call, it is unmeasured.
+ * Without a CWD that names a device the path is passed on as it is.
  * Device-qualified paths keep their explicit device and never pass through the
  * host filesystem before the existing contained VFS validates them. A resolved path
  * on a device the game unassigned is NO_SUCH_DEVICE (hle_io_assign_path_check). */
@@ -3808,16 +3816,21 @@ uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity) {
     if (!out || capacity == 0u || !guest_cstr(guest_addr, input, (int)sizeof(input)))
         return 0x80010016u;
     if (strchr(input, ':') || input[0] == '/' || input[0] == '\\') {
-        size_t len = strlen(input);
-        if (len >= capacity) return 0x80010024u;
-        memcpy(out, input, len + 1u);
+        size_t len = strlen(input), device = 0u;
+        const IoCwd *at = strchr(input, ':') ? NULL : io_cwd_find(sched_current_uid(), 0);
+        const char *colon = at ? strchr(at->path, ':') : NULL;
+        if (colon) device = (size_t)(colon - at->path) + 1u;
+        if (device + len >= capacity) return 0x80010024u;
+        if (device) memcpy(out, at->path, device);
+        memcpy(out + device, input, len + 1u);
         return hle_io_assign_path_check(out);
     }
     IoCwd *cwd = io_cwd_find(sched_current_uid(), 1);
     if (!cwd) return 0x8001000cu;
     size_t cwd_len = strlen(cwd->path), input_len = strlen(input);
-    int separator = cwd_len != 0u && cwd->path[cwd_len - 1u] != '/' &&
-                    cwd->path[cwd_len - 1u] != '\\';
+    /* sceIoChdir stores its path with '/' only (io_chdir_resolve), so a '\\' at its end is the
+     * second byte of a Shift-JIS pair in the folder's name and separates nothing. */
+    int separator = cwd_len != 0u && cwd->path[cwd_len - 1u] != '/';
     if (cwd_len + (size_t)separator + input_len + 1u > capacity)
         return 0x80010024u;
     memcpy(out, cwd->path, cwd_len);
@@ -3883,6 +3896,15 @@ uint32_t hle_io_raw_device_boundary(IoRawDeviceBoundary operation,
 uint32_t hle_io_raw_fd_boundary(uint32_t fd, IoRawDeviceBoundary operation,
                                        const char *api) {
     if (!hle_fd_is_raw_device(fd)) return 0u;
+    if (io_raw_device_path(s_fds[fd].guest_path) == IO_RAW_DEVICE_NONE) {
+        /* A folder opened with sceIoOpen (io_open_disc_folder). */
+        static atomic_uint reported;
+        const unsigned bit = 1u << (unsigned)operation;
+        if (!(atomic_fetch_or_explicit(&reported, bit, memory_order_acq_rel) & bit))
+            nk_guest_log("SEMANTIC_BOUNDARY: IO_FOLDER_OPERATION: %s on the folder '%s', opened as a "
+                         "file, is not supported yet (0x80010086)\n", api, s_fds[fd].guest_path);
+        return 0x80010086u;
+    }
     return hle_io_raw_device_boundary(operation, api, s_fds[fd].guest_path, fd);
 }
 
@@ -4858,6 +4880,16 @@ static void hle_record_unsupported_import_stop(uint32_t nid, const char *name) {
         boundary[at] = '\0';
     } else {
         snprintf(boundary + at, sizeof(boundary) - at, "0x%08x", nid);
+    }
+    if (nk_shared_output_relayed_env()) {
+        /* The launcher relays this process's output (#3750): the line goes to stderr, in
+           order with the rest, and the launcher writes the file. It starts a line of its own
+           (nk_shared_relayed_event_begin). */
+        nk_shared_relayed_event_begin(stderr);
+        fprintf(stderr, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
+                boundary, hle_import_stop_issue(name && name[0] ? name : NULL));
+        fflush(stderr);
+        return;
     }
     FILE *events = fopen(path, "ab");
     if (!events) return;

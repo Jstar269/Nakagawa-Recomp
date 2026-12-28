@@ -572,18 +572,28 @@ static bool library_hex_field(char *value, size_t digits) {
     return true;
 }
 
-/* *unreadable is set when the file is there but could not be read at all (it
- * could not be opened, or there was no memory to read it into): its contents
- * are unknown, not damaged. */
+/* Whether a library file is there to read. A name the system cannot answer for
+ * (access refused, a link that leads nowhere or in a circle, a device that does
+ * not answer) or that is no file is neither there nor missing: what the library
+ * holds is then unknown, and it is never taken for an empty one. */
+typedef enum {
+    LIBRARY_FILE_MISSING,
+    LIBRARY_FILE_THERE,
+    LIBRARY_FILE_UNKNOWN
+} LibraryFileState;
+
+static LibraryFileState library_file_state(const char *path) {
+    if (nk_platform_file_exists(path)) return LIBRARY_FILE_THERE;
+    return nk_platform_path_missing(path) ? LIBRARY_FILE_MISSING : LIBRARY_FILE_UNKNOWN;
+}
+
+/* Reads a file its caller found there (library_file_state). *unreadable is set
+ * when it could not be read at all (it could not be opened, or there was no
+ * memory to read it into): its contents are unknown, not damaged. */
 static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                                           bool *unreadable) {
     *unreadable = false;
     if (!lib || !target) return NK_ERROR_GENERIC;
-
-    if (!nk_platform_file_exists(target)) {
-        /* Not an error if file doesn't exist yet - library is just empty */
-        return NK_OK;
-    }
 
     FILE *f = nk_fopen_utf8(target, "rb");
     if (!f) {
@@ -889,10 +899,15 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
     return NK_OK;
 }
 
-/* *primary_unreadable is set when the library file is there but could not be
- * read at all; its .bak is then not loaded in its place. */
-static NkResult library_load(NkLibrary *lib, const char *file_path, bool *primary_unreadable) {
+/* *primary_unreadable is set when what the library holds is unknown: the library
+ * file is there but could not be read at all, or the system could not say
+ * whether it or its .bak is there. Its .bak is then not loaded in its place, and
+ * nothing is written over it. *was_read is set when the records came from a
+ * file that was read whole. */
+static NkResult library_load(NkLibrary *lib, const char *file_path, bool *primary_unreadable,
+                             bool *was_read) {
     *primary_unreadable = false;
+    *was_read = false;
     if (!lib) return NK_ERROR_GENERIC;
     nk_library_init(lib);
 
@@ -918,15 +933,27 @@ static NkResult library_load(NkLibrary *lib, const char *file_path, bool *primar
 
     bool unreadable = false;
     NkResult res = NK_OK;
-    if (!nk_platform_file_exists(target)) {
+    const LibraryFileState primary = library_file_state(target);
+    if (primary == LIBRARY_FILE_UNKNOWN) {
+        /* Refused access is not a missing file: the games it lists are unknown,
+           so this is no empty library, and its older .bak does not stand in. */
+        *primary_unreadable = true;
+        res = NK_ERROR_IO;
+    } else if (primary == LIBRARY_FILE_MISSING) {
         /* With the primary missing, its .bak is the library when there is one.
            A .bak that does not load whole is no library either: the entries it
            gave before failing are dropped below, with its error. */
-        if (nk_platform_file_exists(bak_path)) {
+        const LibraryFileState backup = library_file_state(bak_path);
+        if (backup == LIBRARY_FILE_THERE) {
             res = nk_library_load_from_file(lib, bak_path, &unreadable);
+            *was_read = res == NK_OK;
+        } else if (backup == LIBRARY_FILE_UNKNOWN) {
+            *primary_unreadable = true;
+            res = NK_ERROR_IO;
         }
     } else {
         res = nk_library_load_from_file(lib, target, &unreadable);
+        *was_read = res == NK_OK;
         /* A newer player wrote the primary: the .bak is older, and loading it
            would let the next save replace the newer library. It is refused by
            name. A primary that is there but cannot be read now (another program
@@ -936,11 +963,12 @@ static NkResult library_load(NkLibrary *lib, const char *file_path, bool *primar
             *primary_unreadable = true;
         } else if (res != NK_OK && res != NK_ERROR_NEWER_SCHEMA) {
             /* Primary corrupted or invalid: attempt automatic recovery from .bak */
-            if (nk_platform_file_exists(bak_path)) {
+            if (library_file_state(bak_path) == LIBRARY_FILE_THERE) {
                 nk_library_init(lib);
                 NkResult bres = nk_library_load_from_file(lib, bak_path, &unreadable);
                 if (bres == NK_OK) {
                     snprintf(lib->library_path, sizeof(lib->library_path), "%s", target);
+                    *was_read = true;
                     return NK_OK;
                 }
                 if (bres == NK_ERROR_NEWER_SCHEMA) res = bres;
@@ -965,7 +993,16 @@ static NkResult library_load(NkLibrary *lib, const char *file_path, bool *primar
 
 NkResult nk_library_load(NkLibrary *lib, const char *file_path) {
     bool primary_unreadable = false;
-    return library_load(lib, file_path, &primary_unreadable);
+    bool was_read = false;
+    return library_load(lib, file_path, &primary_unreadable, &was_read);
+}
+
+NkResult nk_library_load_read(NkLibrary *lib, const char *file_path, bool *was_read) {
+    bool primary_unreadable = false;
+    bool read = false;
+    NkResult res = library_load(lib, file_path, &primary_unreadable, &read);
+    if (was_read) *was_read = read;
+    return res;
 }
 
 NkResult nk_library_load_primary(NkLibrary *lib, const char *file_path) {
@@ -1088,7 +1125,8 @@ static NkResult library_commit(NkLibrary *lib, const NkGameEntry *entry, bool fr
     NkResult res = nk_library_lock_acquire(&lock, target, NK_LIBRARY_LOCK_TIMEOUT_MS);
     if (res == NK_OK) {
         bool unreadable = false;
-        res = library_load(disk, target, &unreadable);
+        bool was_read = false;
+        res = library_load(disk, target, &unreadable, &was_read);
         if (res == NK_ERROR_NEWER_SCHEMA) {
             lib->newer_schema_version = disk->newer_schema_version;
         } else if (res != NK_OK && unreadable) {

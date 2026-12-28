@@ -110,6 +110,7 @@ class TestRouting(unittest.TestCase):
         # document is one of its readers and is selected (#3361).
         deleted = ["docs/no_such_page" + ".md", "tools/no_such_tool.py", "tools/test_no_such_tool.py"]
         gate = contrib_check.Gate("x", contrib_check.NOT_RUN)
+        # What the checkout's own branch adds under src/ is not part of this change.
         with mock.patch.object(contrib_check, "changed_paths", return_value=deleted), \
                 mock.patch.object(contrib_check, "source_set_changes", return_value=[]), \
                 mock.patch.object(contrib_check, "ruff_gate", return_value=gate) as ruff, \
@@ -395,6 +396,13 @@ class TestRouting(unittest.TestCase):
         for path in ("docs/SETUP.md", "tools/README.md", "docs/images-old/x.png"):
             with self.subTest(refused=path):
                 self.assertNotIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
+
+    def test_a_badge_source_change_selects_the_readme_image_tests(self) -> None:
+        """#5553: tools/gen_badges.py draws the README's badges from these pages, and only
+        tools.test_readme_images compares the committed badges with them."""
+        for path in ("docs/PLATFORMS.md", "docs/RELEASE_NOTES_v0.0.4.md", "docs/RELEASE_NOTES_v9.9.9.md"):
+            with self.subTest(path=path):
+                self.assertIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
 
     def test_a_document_change_selects_the_tests_that_read_it(self) -> None:
         """Failing-before (#3361): hosted CI runs the Python suite for a document a tools
@@ -960,7 +968,7 @@ class TestSourceFileTestSelection(unittest.TestCase):
         all_test_modules = list((ROOT / "tools").glob("test_*.py"))
         selected = contrib_check.python_test_modules(["tests/native/dispatch_isolation_selftest.c"])
         self.assertGreater(len(selected), 0)
-        self.assertLess(len(selected), len(all_test_modules) // 10)
+        self.assertLess(len(selected), len(all_test_modules) / 10)
         # A file no module names and no TREE_READER_TESTS key matches selects nothing.
         self.assertEqual(
             contrib_check.python_test_modules(["tests/fuzzers/nonexistent_unreferenced_file.txt"]),
@@ -973,7 +981,7 @@ class TestSourceFileTestSelection(unittest.TestCase):
         for path in ("src/rt/ace.c", "src/rt/zz_new_unit.c", "tests/native/zz_new_selftest.c"):
             with self.subTest(path=path):
                 selected = contrib_check.python_test_modules([path])
-                self.assertLess(len(selected), len(all_test_modules) // 10)
+                self.assertLess(len(selected), len(all_test_modules) / 10)
                 naming = contrib_check._source_tests_for_paths([path], ROOT)
                 self.assertLessEqual(set(selected) - naming, cheap)
 
@@ -3575,7 +3583,7 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
 
         weights = ci_test_shards.load_weight_data().weights
         names = ("test_hle_manifest", "test_dispatch_call_boundary", "test_build_truth",
-                 "test_portability_inventory", "test_psp_oracle", "test_native_host_backends")
+                 "test_verification_ledger", "test_psp_oracle", "test_native_host_backends")
         calls: list[tuple[tuple[str, ...], int]] = []
 
         def fake_run(command, **kwargs):

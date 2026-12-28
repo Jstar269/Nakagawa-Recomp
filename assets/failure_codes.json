@@ -964,6 +964,12 @@
         "route"
       ]
     },
+    "PACKAGE_PORT_SOURCES_UNSUPPORTED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_PRIVATE_IDENTITY_PATH": {
       "stage": "package",
       "in": [
@@ -1079,6 +1085,12 @@
       ]
     },
     "BRING_IN_SOURCE_UNREADABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "BRING_IN_STOPPED": {
       "stage": "run",
       "in": [
         "player"

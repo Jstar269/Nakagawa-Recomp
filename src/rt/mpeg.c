@@ -31,8 +31,10 @@
 #include "sr_h264.h"
 #include "ge_shared.h"       /* movie provenance (#2111) */
 #include "psmf_producer.h"
+#include "ace.h"             /* movie captions (contract section 10.26) */
+#include "nk_port.h"
 #include "atrac3p_bridge.h"
-/* Outside the SR_SDL3VK guard on purpose: call_guest3() is unconditional, so a
+/* Outside every host guard on purpose: call_guest3() is unconditional, so a
  * declaration that only exists in the SDL3 build is an implicit-declaration
  * error in every other one (portable-core caught exactly that). */
 #include "nested_frames.h" /* per-owner/per-depth frames for nested guest calls */
@@ -434,7 +436,7 @@ static void mpeg_audio_feed(Mpeg *ctx, const uint8_t *bytes, uint32_t len) {
  * (#3588): the rest of that packet is still to come, so the movie has not ended there, and
  * ending it would cut the packet off in the demuxes. */
 static int mpeg_feed_inside_packet(const Mpeg *ctx) {
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
     /* The video demux parses every whole packet as it is fed. */
     if (ctx->h264Init && ctx->h264 >= 0) return sr_h264_ps_partial_packet_bytes(ctx->h264) != 0;
 #endif
@@ -722,6 +724,10 @@ static int64_t au_read_pts(uint32_t auAddr) {
  * memory at [first, first + bytes) with this 90 kHz presentation time. */
 void sr_psmf_av_note_video_delivery(uint32_t first, uint32_t bytes, int64_t pts, int pts_valid);
 int sr_psmf_av_active(void);   /* SR_MPEGAV: the picture hashes below are kept only for it */
+/* Movie captions (ace.h, hle_mpeg.c): decoder `owner` starts the movie whose PSMF header is at
+ * `header` in guest memory; it delivered its next picture. Both do nothing without captions=on. */
+void sr_movie_caption_start(uint32_t owner, uint32_t header);
+void sr_movie_caption_picture(uint32_t owner);
 /* A movie picture now sits at [first, first + bytes) (ge_shared.h): the texture dump skips it. */
 void sr_video_frame_note(uint32_t first, uint32_t bytes);
 
@@ -740,7 +746,7 @@ static uint32_t h264_demux_error(Mpeg *ctx, uint32_t auAddr) {
 
 uint32_t mpeg_init(void) { s_mpegInit = 1; return 0; }
 uint32_t mpeg_finish(void) {
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)   /* the guard of the create in Put */
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)   /* the guard of the create in Put */
     for (int i = 0; i < 8; i++) if (s_mpeg[i].used && s_mpeg[i].h264 >= 0) {
         sr_h264_destroy(s_mpeg[i].h264);
         s_mpeg[i].h264 = -1;
@@ -748,8 +754,10 @@ uint32_t mpeg_finish(void) {
 #endif
     for (int i = 0; i < 8; i++) if (s_mpeg[i].used) {
         sr_movie_forget_owner(s_mpeg[i].guestAddr);   /* #2111 */
+        ace_captions_forget(s_mpeg[i].guestAddr);
         ycbcr_reset_mpeg(s_mpeg[i].guestAddr);
         mpeg_audio_close(&s_mpeg[i]);
+        NK_PORT_EVENT(NK_PORT_MOVIE_DELETED, s_mpeg[i].guestAddr, 0u, NULL);
     }
     memset(s_mpeg, 0, sizeof(s_mpeg));
     s_mpegInit = 0;
@@ -803,7 +811,8 @@ static void mpeg_pictures_report(const Mpeg *ctx, const char *reason);
 static void mpeg_release(Mpeg *ctx, const char *reason) {
     mpeg_pictures_report(ctx, reason);
     sr_movie_forget_owner(ctx->guestAddr);   /* its pictures are no longer movie frames (#2111) */
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)   /* the guard of the create in Put */
+    ace_captions_forget(ctx->guestAddr);
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)   /* the guard of the create in Put */
     if (ctx->h264 >= 0) { sr_h264_destroy(ctx->h264); ctx->h264 = -1; }
 #endif
     ycbcr_reset_mpeg(ctx->guestAddr);
@@ -811,6 +820,7 @@ static void mpeg_release(Mpeg *ctx, const char *reason) {
     ctx->ycbcrCarry = NULL;
     mpeg_audio_close(ctx);
     ctx->used = 0;
+    NK_PORT_EVENT(NK_PORT_MOVIE_DELETED, ctx->guestAddr, 0u, NULL);
 }
 
 uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_t ringAddr,
@@ -856,6 +866,7 @@ uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_
     ctx->lastAuPts = -1;
     ctx->h264 = -1;
     sr_psmf_av_set_pictures_report(mpeg_pictures_report_all);
+    NK_PORT_EVENT(NK_PORT_MOVIE_CREATED, mpegAddr, 0u, NULL);
     return 0;
 }
 
@@ -908,6 +919,7 @@ uint32_t mpeg_query_stream_offset(uint32_t mpegAddr, uint32_t bufferAddr, uint32
     if (ctx->version < 0) { MEM_W32(offsetAddr, 0); return SCE_MPEG_ERROR_BAD_VERSION; }
     if ((ctx->offset & 2047) != 0 || ctx->offset == 0) { MEM_W32(offsetAddr, 0); return SCE_MPEG_ERROR_INVALID_VALUE; }
     MEM_W32(offsetAddr, ctx->offset);
+    sr_movie_caption_start(ctx->guestAddr, bufferAddr);
     return 0;
 }
 
@@ -1050,7 +1062,7 @@ static int mpeg_feed_reopens(const Mpeg *ctx) {
  * full FIFO left in the audio demux. The one picture the YCbCr path holds back
  * (MPEG_YCBCR_DECODE_LAG) is not lost: the reopen carries it across (ycbcr_carry_held). */
 static const char *mpeg_feed_reopen_loses(const Mpeg *ctx) {
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
     if (ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0) {
         if (sr_h264_au_peek_pts(ctx->h264, NULL)) return "an access unit is still queued";
         if (ctx->h264Frames + ctx->ycbcrLag < ctx->h264Units)
@@ -1068,7 +1080,7 @@ static int s_mpeg_feed_reopen_reported, s_mpeg_feed_reopen_held_reported,
     s_mpeg_feed_reopen_refused_reported, s_mpeg_feed_reopen_failed_reported,
     s_mpeg_feed_inside_packet_reported;
 
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
 static int ycbcr_carry_held(Mpeg *ctx);     /* below, with the YCbCr path */
 #endif
 static int64_t ycbcr_au_pop(Mpeg *ctx);
@@ -1076,7 +1088,7 @@ static int64_t ycbcr_au_pop(Mpeg *ctx);
 /* Whether the feed cannot open again at all: its decoder drained at the end and its stream
  * gave no SPS and PPS to send it again (sr_h264_can_reopen). */
 static int mpeg_feed_cannot_reopen(const Mpeg *ctx) {
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
     return ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0 && !ctx->h264DemuxFailed &&
            !sr_h264_can_reopen(ctx->h264);
 #else
@@ -1092,7 +1104,7 @@ static void mpeg_feed_reopen(Mpeg *ctx) {
         snprintf(counted, sizeof(counted), " of the %" PRIu32 " packets its header counts", ctx->totalPackets);
     else
         snprintf(counted, sizeof(counted), " packets, its length unknown,");
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
     if (ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0) {
         const int carried = sr_h264_drain_requested(ctx->h264) ? ycbcr_carry_held(ctx) : 1;
         if (carried <= 0) {
@@ -1290,7 +1302,7 @@ uint32_t mpeg_ringbuffer_put(CpuState *s, uint32_t ring, uint32_t numPackets, ui
             mpeg_feed_reopen(ctx);
             reopen = 0;
         }
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
         if (ctx && got) {
             if (!ctx->h264Init) { ctx->h264Init = 1; ctx->h264 = sr_h264_create(); }
             if (ctx->h264 >= 0 &&
@@ -1364,7 +1376,7 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
      * holding some. Their access units have left the ring: each is handed out again to be
      * decoded out. The one picture the PSP's own YCbCr decoder holds back is not among them:
      * sceMpegAvcDecodeStopYCbCr hands it over, as on the PSP. */
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
     /* A feed that ran short after its last whole unit went out has an empty ring: it is over once it
      * has waited. */
     if (ctx->feedWaits && !ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0 &&
@@ -1394,7 +1406,7 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
         return 0;
     }
     uint32_t release = 1;   /* timestamp model: one packet per access unit */
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
     /* With a decoder, an access unit is one real picture of the demuxed stream: hand it out only
      * once it has been fed completely, and release exactly the ring packets it consumed. */
     if (ctx->h264Init && ctx->h264 >= 0) {
@@ -1499,7 +1511,7 @@ uint32_t mpeg_get_atrac_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uin
      * it ahead of the first video AU, which can make libpsmfplayer reject the video as too early.
      * Keep the demuxer's firstAudioPts for diagnostics, but do not substitute it for the public
      * sceMpeg AU time base. */
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
     /* A context that never saw the PSMF header (a guest PSMF player parses it with scePsmf) takes
      * its presentation origin from the stream's first video picture, as its first sceMpegGetAvcAu
      * would.  Without it the ATRAC units handed out before that carried a clock from 0: title X's
@@ -1606,7 +1618,7 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
     }
     ctx->videoPts += videoTimestampStep;
     int gotFrame = 0;
-#ifdef SR_SDL3VK
+#ifdef SR_MPEG_HOST_DECODER
     {
         int eos = ctx->streamEnded && !ctx->feedKeepsHeld;
         SrH264FrameTarget target;
@@ -1620,7 +1632,7 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
         if (ctx->h264Again) ctx->h264Again--;
         if (ctx->h264Pictureless) ctx->h264Pictureless--;
         else gotFrame = sr_h264_frame_ex(ctx->h264, eos, &target, &info);
-        if (gotFrame > 0) { ctx->h264Frames++; ctx->picDelivered++; }
+        if (gotFrame > 0) { ctx->h264Frames++; ctx->picDelivered++; sr_movie_caption_picture(ctx->guestAddr); }
         else if (eos) ctx->h264Units = ctx->h264Frames;
         /* Movie provenance (#2111, ge_shared.h): the picture now in the buffer, for the movie
          * upscaler. A no-op unless SR_MOVIE_UPSCALE is on. */
@@ -1815,7 +1827,7 @@ static void ycbcr_carry_drop(Mpeg *ctx) {
     ctx->picStale++;
 }
 
-#ifdef SR_SDL3VK
+#ifdef SR_MPEG_HOST_DECODER
 /* The scratch planes as the target a YCbCr picture is pulled into. */
 static void ycbcr_scratch_target(SrH264FrameTarget *target) {
     memset(target, 0, sizeof(*target));
@@ -1839,10 +1851,10 @@ static void ycbcr_scratch_target(SrH264FrameTarget *target) {
  * is kept, 0 when the decoder gave none, and -1 when there was no memory to keep it (the picture
  * is then dropped and not counted, so the unit the caller writes off leaves frames and units
  * level). */
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
 static int ycbcr_carry_held(Mpeg *ctx) {
     if (!ctx->ycbcrLag || ctx->h264Frames >= ctx->h264Units) return 1;
-#ifdef SR_SDL3VK
+#ifdef SR_MPEG_HOST_DECODER
     SrH264FrameTarget target;
     SrH264FrameInfo info;
     ycbcr_scratch_target(&target);
@@ -2251,7 +2263,7 @@ uint32_t mpeg_avc_decode_ycbcr(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufP
         ycbcr_carry_restore(ctx, &info);
         got = 1;
     }
-#ifdef SR_SDL3VK
+#ifdef SR_MPEG_HOST_DECODER
     /* A host decoder can hold pictures back for longer than the PSP's one unit: Media Foundation gives a group of
      * pictures only when the next group begins, or when it is drained.  Then a call may find none, and later calls
      * find several.  Each call hands over one, in order, as sceMpegAvcDecode does: a picture that comes late is late,
@@ -2296,6 +2308,7 @@ uint32_t mpeg_avc_decode_ycbcr(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufP
         return stored;
     }
     ctx->picDelivered++;
+    sr_movie_caption_picture(ctx->guestAddr);
     ycbcr_picture_set(mpegAddr, bytes, pts);
     MEM_W32(initAddr, 1u);
     if (mpeg_log_on()) {
@@ -2339,7 +2352,7 @@ uint32_t mpeg_avc_decode_stop_ycbcr(uint32_t mpegAddr, uint32_t bufPtr, uint32_t
         ycbcr_carry_restore(ctx, &info);
         got = 1;
     }
-#ifdef SR_SDL3VK
+#ifdef SR_MPEG_HOST_DECODER
     if (!got && ctx->h264Init && ctx->h264 >= 0) {
         SrH264FrameTarget target;
         SrH264FrameInfo pulled;
@@ -2386,6 +2399,7 @@ uint32_t mpeg_avc_decode_stop_ycbcr(uint32_t mpegAddr, uint32_t bufPtr, uint32_t
             return stored;
         }
         ctx->picDelivered++;
+        sr_movie_caption_picture(ctx->guestAddr);
         ycbcr_picture_set(mpegAddr, bytes, pts);
     }
     MEM_W32(statusAddr, got ? 1u : 0u);
@@ -2742,7 +2756,7 @@ uint32_t mpeg_avc_decode_stop(uint32_t mpegAddr, uint32_t frameWidth, uint32_t b
     Mpeg *ctx = mpeg_find(mpegAddr);
     if (!ctx) return (uint32_t)-1;
     MEM_W32(statusAddr, 0);
-#ifdef SR_SDL3VK
+#ifdef SR_MPEG_HOST_DECODER
     if (!ctx->h264Init || ctx->h264 < 0 || ctx->ycbcrLag || ctx->h264Frames >= ctx->h264Units) return 0;
     uint32_t width, height;
     if (!video_geometry(ctx, frameWidth, &width, &height))
@@ -2809,7 +2823,7 @@ uint32_t mpeg_flush_all_stream(uint32_t mpegAddr) {
      * the first sceMpegAvcDecodeYCbCr after the flush is a first call after the decoder starts. */
     ycbcr_carry_drop(ctx);
     mpeg_pictures_report(ctx, "flush");
-#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+#if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
     if (ctx->h264Init && ctx->h264 >= 0 && sr_h264_reset(ctx->h264) < 0) ctx->h264DemuxFailed = 1;
 #endif
     ctx->fedPackets = 0;
@@ -2851,6 +2865,7 @@ uint32_t mpeg_avc_decode_flush(uint32_t mpegAddr) {
     Mpeg *ctx = mpeg_find(mpegAddr);
     if (!ctx) return (uint32_t)-1;
     ctx->videoPts = 0;   /* an offset from firstTimestamp, as analyze() sets it */
+    ace_captions_rewind(ctx->guestAddr);
     ctx->videoEnd = 0;
     ycbcr_drop_held(ctx);
     return 0;

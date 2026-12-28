@@ -41,18 +41,19 @@ Developer mode switch starts off. Skipping the step keeps developer mode off.
 
 ## Settings > Online and developer
 
-The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**,
-**Online play (Experimental)**, **Play with PSP and PPSSPP players**, **Local play**, **Download cover art** in a
-build that can download covers, **Show news** in a build that can load the news, **Cheats**, **Achievements** where
-it can run, **Cheat database**, and [**Check online features**](#check-online-features). In a build that can't (including Linux without a usable libcurl), a
-**Download cover art** or **Show news** stored as On stays on the page, so it can be turned off, and says so. The page
-says "Turn on each online feature in its row below."
+The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**, **Play with PSP and PPSSPP players**,
+**Local play**, **Download cover art** where covers can be downloaded, **Get Steam artwork from SteamGridDB** on
+Windows and Linux, **Show news** in a build that can load the news, **Cheats**, **Achievements** where it can run,
+and **Cheat database**, and [**Check online features**](#check-online-features). Where covers can't be downloaded (a build with no HTTPS client, or Linux without a libcurl
+the player can use), a **Download cover art** or **Show news** stored as On stays on the page, so it can be turned off, and says so.
+The page says "Turn on each online feature in its row below."
 Where RetroAchievements can run, it instead says "RetroAchievements stays off until you turn it on and agree to
 what is sent." When **Achievements** is on, the page shows the account row and skips the hint.
 
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
 | Developer mode (`developer_mode`) | Off | Shows a local developer log, and on Android the import folder's path on the page of a game with no package. |
+| Get Steam artwork from SteamGridDB (`steam_artwork`) | Off | Lets **Find artwork** on a game's Add to Steam page ask SteamGridDB, with your own API key. Its page names both hosts and what is sent ([Network use](SETUP.md#network-use)). |
 | Play with PSP and PPSSPP players (`multiplayer_cross_play`) | On | Lets players without a room tag into Online play and Local play ([the rule](#same-game-in-a-room)). Turns nothing on and sends nothing. |
 | Show news (`online_news`) | Off | "Get the latest information on Nakagawa Recomp!", with the details line "Reads the news from raw.githubusercontent.com." |
 | `online_reports` | Off | Reserved for in-player reports. |
@@ -116,7 +117,8 @@ already are.
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
 - **The question** "Tell me when a newer version is out?" (#5840) opens once on the library, after the nickname
-  prompt on a first start, and once after an update from a version that did not ask it. Yes turns Check at start on
+  prompt on a first start, and once after an update from a version that did not ask it. Under it stands "Nakagawa
+  checks GitHub when it starts. You can turn this off in Settings." Yes turns Check at start on
   and checks right away. No, Back and closing the window leave it off. Nothing connects before the answer.
   `update_question_asked` in `settings.json` records that it was answered, or that Check at start was used. It does
   not open while Check at start is on, while a game or a build runs, or where the player cannot check for updates
@@ -129,15 +131,16 @@ already are.
   game for less than two seconds, and Back cancels the launch meanwhile. No newer version, no answer in time, a
   failure or a release whose files were refused: the game starts as always. An answer that comes later is used
   at the next start. Online play's card names this check, and only its **TURN ON** allows it
-  (`online_play_update_check` in `settings.json`). A yes to the newest card from before it named the check opens
-  the card once more when a game starts: **TURN ON** permits the check, **NOT NOW** keeps Online play and its
-  server consent, grants no GitHub permission, records the answer and starts the game without asking again;
-  Back only cancels the launch. A yes to an older card
-  (v0.1.0's) asks nothing at a game's start and opens no
-  card there; it meets the new card on the Online play page
-  ([An answer to an older card](#same-game-in-a-room)). After [Play online](#online-play) on a game's page, **NOT NOW** on that card starts nothing, as
-  on the button's own card. A build with no secure web connection neither names the check nor makes it. Local play
-  never asks GitHub, and while [**Go offline**](#go-offline) is on a game's start asks nothing and opens no card.
+  (`online_play_update_check` in `settings.json`). A yes to an older card (2 or 3) meets the
+  newest card once, at the next game start or on the Online play page, whichever comes first.
+  After that one time it asks nothing at a game's start. A yes to the newest card from a build
+  without a secure web client meets it at a game's start until answered. **TURN ON** agrees to
+  the newest card, allowing the build ID, version check and player counts. **NOT NOW** keeps the
+  existing Online play yes and server consent, grants no GitHub permission, remembers the answer
+  and starts the game, including after **Play online**. Back cancels the launch without changing
+  the answer. A build with no secure web connection neither names nor makes the check. Local play
+  never asks GitHub, and while [**Go offline**](#go-offline) is on a game's start asks nothing
+  and opens no card.
 - **DOWNLOAD** and **INSTALL** are separate clicks. DOWNLOAD first checks the release's `.sha256` file
   against its two minisign signatures, `.sha256.minisig` (Ed25519) and the post-quantum `.sha256.minisig2`
   (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys
@@ -195,7 +198,7 @@ Windows build shows the switch.
   vendored.
 - **What Discord receives:** the game's title as the library shows it (for a disc that names no
   title, the catalog name of a known game or `PSP Title (<ID>)`), the play mode (Authentic, Enhanced
-  or Ace) and the start time, plus the player's process ID, which the protocol requires. Never a
+  or Ace; left out for an Authentic game with cheats on) and the start time, plus the player's process ID, which the protocol requires. Never a
   path, save, user name or anything from the game's memory. Discord shows these on the user's
   profile; that is the disclosure the switch asks about.
 - **Quiet failure.** If Discord isn't running, the player tries each pipe once, at most once a
@@ -379,10 +382,10 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
 - **Hardcore is unavailable.** The bridge turns rcheevos' hardcore mode off before every sign-in, game
   load and frame, and refuses to send any request that claims it (`h=` other than `0`, or a leaderboard
   entry); neither the player nor the runtime has a setting, option or variable that turns it on.
-- **Off with cheats or a changed speed.** A game started with cheats on (saved, or `--cheats` for the
-  session) or with a package that changes its game logic's speed (60 FPS game logic) loads no achievement
-  set and evaluates no frame. The game's page says why before it starts, and Settings says so while cheats
-  are on.
+- **Off with cheats, mods or a changed speed.** A game started with cheats on (saved, or `--cheats` for the
+  session), with [mods](SETUP.md#mods-your-own-files-in-place-of-the-discs) on (`SR_MODS`) or with a package that
+  changes its game logic's speed (60 FPS game logic) loads no achievement set and evaluates no frame. The game's page
+  says why before it starts, and Settings says so while cheats or mods are on.
 - **Frames read the game's own memory.** The achievements are evaluated once per guest VBLANK, on the
   game's clock, over rcheevos' PSP memory map: RetroAchievements addresses `0x00000000`-`0x03FFFFFF` are
   guest `0x08000000`-`0x0BFFFFFF` (kernel, user and extended RAM). That is right for a game whose image is
@@ -463,8 +466,9 @@ The plan below is the later in-player report.
 - Adds a **Developer log** panel (toggle with F12 or the controller's Select + R), with copy and save buttons. It
   holds the player's own lines, a stopped run's error code and named boundary (for a missing import,
   `unsupported-import-<name>`) and, when a game exits on its own, the exit code and the first 48 lines of the
-  game's output, where the runtime's log lines and boot events are; the whole output stays in the logs folder as
-  `game-<disc ID>-last.txt`.
+  game's output, where the runtime's log lines and boot events are; the output stays in the logs folder as
+  `game-<disc ID>-last.txt`. A long run keeps its first and latest parts there, within 16 MiB
+  ([the bound](RUNTIME_PACKAGING_ARCHITECTURE.md#a-games-output-and-its-bound)).
 - Local only: developer mode sends nothing. Saving or attaching the log replaces the user's profile path and user
   name with placeholders (`%USERPROFILE%`, `<user>`) before display.
 - Release builds keep the panel; it adds no performance cost while hidden.
@@ -474,8 +478,8 @@ The plan below is the later in-player report.
 Status: Experimental on every platform, opt-in ([#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)),
 off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in runtime). It is on only while
 `online_play_consent` names the server in `online_play_server`, which only the card's **TURN ON** writes; a file
-that says on without it is read as off. So is one whose `online_play_consent_card` is missing or below the card's
-version, because that answer was to a card that named less: the Online play page then opens the card again.
+that says on without it is read as off. A consent card older than version 2 reads as off; version
+2 or 3 keeps its existing yes, with the newer permissions withheld until **TURN ON** on card 4.
 `online_play_ask_again` keeps that question in the file until the card was shown once. With Online play and
 [Local play](#local-play) both off, zero host sockets open; lone-console `sceNetAdhocctl` follows PSP measurements and
 strictly online ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those
@@ -525,10 +529,28 @@ default 10000).
   answered: a search ends with no room, and a room it wants to open or join ends with an error a second later. A
   message over it says why: "Can't play online. Turn off 60 FPS and cheats for this game, then start it again.
   Online, everyone plays the original game." It shows once per try. Cheats cannot be switched on during an online
-  session, and 60 FPS game logic is chosen only when a game starts. In a room, fast forward's keys and Ace's
+  session, and 60 FPS game logic is chosen only when a game starts. A game built with a
+  [port's own code](PORTING.md#a-ports-own-code) never connects either, and its message says "This version of the game
+  has its own changes. Online, everyone plays the original game." In a room, fast forward's keys and Ace's
   shorter loads do nothing. Playing alone is as before, with Online play turned on too, and picture settings
   (resolution, widescreen, textures, smooth motion, VSync) are not affected. The check runs on the player's own
   device, so a person who changes the program can still cheat, and players on other programs are not checked.
+- **The menu in a room** ([#5853](https://github.com/Jstar269/nakagawa-recomp/issues/5853)). In a room, in
+  Online play and in [Local play](#local-play), Esc, F1 and Guide open the pause menu over the running game: the
+  others don't wait, and the picture, the sound and the network go on behind it.
+  - The game gets no button and no stick while the menu is open. What the player holds is let go for the game when
+    the menu opens, and nothing pressed in the menu reaches it.
+  - A controller that switches off doesn't stop the game either. The menu opens and says so.
+  - What needs a paused game is off in the menu, with the reason. Today that is only the VRAM viewer of developer
+    mode.
+  - When the online session ends or the connection to the server is lost while the menu is open, the game pauses and
+    the menu becomes the usual pause menu: the player is alone then, and the menu covers the game. Between two rooms
+    the menu stays over the running game, because the others wait for it in the next one.
+  - If the menu can't be shown, the game goes on and a message in the window says so.
+  - A game is in a room from the moment it asks to open or join one until it leaves or the connection to the server
+    is lost. While it only looks for rooms, and when playing alone, the menu pauses the game as always.
+  - Some things still stop a game in a room: on Android, the app in the background; on Windows, holding the window
+    by its title bar.
 - **A connection lost in a match** ([#5954](https://github.com/Jstar269/nakagawa-recomp/issues/5954)).
   When the server closes the lobby connection while a game is in a group, the game gets the DISCONNECT event and every
   ad hoc socket it holds ends: its calls answer "disconnected", as after a lost data stream, and the log says so once.
@@ -629,11 +651,14 @@ default 10000).
     refused by name whatever either switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its
     system id (type 2) stops the run, since it would send a program from the game disc to another console
     ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
-    The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) and a few HTTP and
-    SSL calls (`sceHttpInit`, `sceHttpEnd`, `sceSslEnd` and others) are registered refusals: they return
-    `0x80010086` to the game and log one line naming the call. `sceNetApctlInit`, `Term`, `GetState`,
-    `AddHandler` and `DelHandler` run the access-point library with no access point. A network import with no
-    handler (most `sceHttp*` and `sceSsl*` calls among them) stops the run by name (`unsupported-import-<name>`),
+    The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) are registered
+    refusals: they return `0x80010086` to the game and log one line naming the call. `sceNetApctl` runs with no
+    access point: a game can start it, read its state, add handlers and end it, as often as it likes, but its
+    scans stop the run by name. `sceNetResolver` gives out resolvers, and every lookup fails at once. `sceHttp` keeps a
+    game's templates, connections and requests as on a PSP; a send fails at the host lookup and nothing is sent.
+    `sceSslInit`, `sceHttpsInit` and the calls around them succeed and do nothing, since no connection is ever
+    made ([#5679](https://github.com/Jstar269/nakagawa-recomp/issues/5679)). A network import with no
+    handler (the `sceNetInet` sockets among them) stops the run by name (`unsupported-import-<name>`),
     and so does a call with a handler that reaches a state no recording covers.
   - **Transport:** the services talk to peers through `src/core/nk_adhoc_net.h` (`NkAdhocTransportOps`: lobby,
     PDP sockets, PTP listeners/streams). `src/core/nk_adhoc_net.c` provides the in-process medium (`NkAdhocLoopNet`)
@@ -798,9 +823,9 @@ v0.0.4 and before do, and nobody can tell: with the switch on, such a player is 
 - **An answer to an older card.** The Online play card names the build ID since its version 3 (`online_play_consent_card`
   in `settings.json`), the Local play card since its version 2 (`local_play_consent_card`; v0.1.0 and before wrote none).
   A player who turned either on with v0.1.0 keeps it on: the login stays v0.1.0's, without the tag, and the player meets
-  whom a player of v0.1.0 meets. The next visit to Online play's page, or for Local play to Online and developer, opens
-  the new card once. **TURN ON** there sends the tag from the next game. The game's start question and its answers
-  are described under [Update check](#update-check). An answer
+  whom a player of v0.1.0 meets. The [Update check](#update-check) section explains when the
+  Online play card opens and what its answers do. For Local play the next visit to Online and
+  developer opens the new card once. An answer
   to an Online play card from before version 2 does not count, as in v0.1.0: Online play reads as off.
 
 ### Local play
@@ -833,6 +858,8 @@ client already speaks, so the same client serves Local play and Online play.
   Every byte from a socket is hostile: a state machine per connection, bounded packet sizes, peers (16 players),
   connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
   file, a host call, guest memory or an outbound connection.
+- **The menu.** In the room the game goes on behind the pause menu, as in [Online play](#online-play), the hosting
+  game too. The next paragraph is about what still pauses a game.
 - **The same game for everyone.** [The rule of a room](#same-game-in-a-room) and its switch hold here too. The host
   passes the room tag on with the nickname, as a server does, and also keeps players who don't match apart itself:
   the members hear nothing of such a joiner, not even on a PSP, and no data passes between them. It does not know who
@@ -900,7 +927,7 @@ not contacted. The code is in `src/player/main.c` (`player_online_check_start`).
 | Cheat database | **Cheats** is on and the installed database came with **DOWNLOAD** (`cheat_db_downloaded` in the settings); without one, or with a file of your own, it says **Off (download the database first)** and nothing is sent | The list of sources, then the start of the file it names first. The rest is not downloaded. |
 | Achievements | **Achievements** is on and a sign-in is stored; without one it says **Not signed in** and nothing is sent | RetroAchievements' look-up of a game by its hash, with a hash of 32 zeros. No name and no token, so it does not check the sign-in itself. |
 | News | **Show news** is on | The news request of About. |
-| Update check | **Check at start** is on | The request of **CHECK FOR UPDATES**. |
+| Update check | **Check at start** is on, or Online play is on and its card's **TURN ON** allowed the [check at a game's start](#update-check) (`online_play_update_check`) | The request of **CHECK FOR UPDATES**. |
 
 Each feature has 20 seconds. **CANCEL**, leaving the page and closing Nakagawa end the check without waiting for a
 request. A failure is one sentence that says what to do, with its code small under it. While
@@ -909,9 +936,16 @@ request. A failure is one sentence that says what to do, with its code small und
 
 ## Testing online features
 
+- The scripted player tests in `tests/native/test_player_ui.py` serve synthetic answers on
+  `127.0.0.1` for covers, the server picker, cheats and achievements. Only the test build accepts
+  `NK_UI_TEST_HTTP_PORT`. The tests use plain HTTP on loopback and the player's host checks.
+  They do not exercise TLS. A failed refresh keeps the previous list, cover or database.
+- When present, Content-Type must match the download. Server lists and achievements replies use
+  JSON, covers and badges use PNG, and raw GitHub cheat files use plain text or binary. The source
+  list also accepts JSON. The readers still check the body when the header is missing.
 - **The default test suite and hosted CI stay offline.** The update check's tests answer from an in-process fake
   transport, with a recorded GitHub release list and synthetic ones signed by TEST-ONLY keys
-  (`tests/native/test_update_check.c`); the cover-art, server-list and RetroAchievements tests also use fake
+  (`tests/native/test_update_check.c`); the cover-art, Steam artwork, server-list and RetroAchievements tests also use fake
   transports or a fake server in the test's own process. The news tests use a loopback HTTP server
   (`tests/native/test_news.c`) and a file-backed UI transport (`tests/native/test_player_ui.py`).
   Settings migration and card layout are covered by `tests/native/test_player_state.c` and
@@ -927,6 +961,12 @@ request. A failure is one sentence that says what to do, with its code small und
   Without a connection every line is a `FAIL`; a repository with no full release yet is not one. It is not a test: no
   workflow, Makefile or test runs it against the services, it has no schedule, and it refuses to start in a CI job.
   It does not check a release's signatures, a RetroAchievements sign-in or a game played online.
+
+On 2026-12-28 two manual runs, one on Linux and one on Windows, passed between them online play (`socom.cc` on both
+ports), the server list (24 servers), the cheat database (2,677 games and 86,487 cheats), achievements, news (one item) and
+the update check (v0.1.0). Cover art did not pass: `thumbnails.libretro.com` answered 404 for every folder and its start page
+was empty, so nothing could be found there that day. A cover that isn't found is looked for again at the next refresh. Check
+cover art again before release.
 
 ## Policy and code changes this needs
 
@@ -958,7 +998,7 @@ request. A failure is one sentence that says what to do, with its code small und
      `tests/native/test_player_ui.py`.
 2. A small HTTPS client behind a host allowlist. **Built** on Windows: the WinHTTP transport the build-tool download
    uses (`src/player/package_builder.c`) takes each caller's own allowed hosts and serves the update check, cover
-   art, RetroAchievements, the Online play server list, the cheat database and news. Their tests use fake transports or a fake server.
+   art, Steam artwork, RetroAchievements, the Online play server list, the cheat database and news. Their tests use fake transports or a fake server.
    **Built** on Linux (Experimental, #5102): the same file reaches the system's libcurl, loaded at run time, through
    the same redirect rule and host lists; it sends GET only, so it serves the update check and download, cover art,
    the Online play server list, the cheat database and news, and RetroAchievements stays on Windows. Its tests give

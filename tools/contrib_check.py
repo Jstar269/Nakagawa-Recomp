@@ -195,11 +195,21 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
         recipes=("$(PLAYER_UI_TEST_EXE)",),
         defines=("NK_PLAYER_UI_REGRESSION_TEST",),
     ),
-    # The package builder's test reaches a test-only hook that the header declares
-    # under the same define its build sets.
+    # Both reach the platform file's stop seam, a child that can't be ended (#5756), which
+    # nk_platform.h declares under the defines that their builds set.
+    "tests/native/test_launch_resolution.c": StrictUnit(
+        recipes=("native-core-tests",),
+        defines=("NK_LAUNCH_TEST_SEAMS", "NK_PLATFORM_STOP_TEST_SEAM"),
+    ),
+    "tests/native/test_player_state.c": StrictUnit(
+        recipes=("player-state-test-bin",),
+        defines=("NK_TITLE_MANIFEST_TEST_SEAMS", "NK_SAVES_TEST_SEAMS", "NK_PLAYER_STATE_TEST_SEAMS"),
+    ),
+    # The package builder's test reaches a test-only hook and the platform's stop seam, which the
+    # headers declare under the defines its build sets.
     "tests/native/test_package_builder.c": StrictUnit(
         recipes=("package-builder-test-bin",),
-        defines=("NK_PLAYER_UI_REGRESSION_TEST",),
+        defines=("NK_PLAYER_UI_REGRESSION_TEST", "NK_PLATFORM_STOP_TEST_SEAM"),
     ),
     # The RA bridge uses pinned player-only rcheevos headers. Those include roots come from
     # the player recipe, not the generic native-core include set.
@@ -448,11 +458,14 @@ SHARED_TOOL_TESTS = {
 #: Documents and media a test module checks that hosted CI routes as documentation only
 #: (``ci_paths._is_docs``), so no module named after them is selected.  A change under one
 #: of these paths selects the module on a local run, and the hosted quick checks run it too
-#: (``quick_checks`` in ``.github/workflows/ci.yml``).  Entries are exact paths or ``dir/``
-#: prefixes.
+#: (``quick_checks`` in ``.github/workflows/ci.yml``).  Entries are exact paths or
+#: ``fnmatch`` patterns.  docs/PLATFORMS.md and the release notes are sources of the README's
+#: badges (``tools/gen_badges.py``).
 DOC_TESTS = {
     "README.md": ("tools.test_readme_images",),
-    "docs/images/": ("tools.test_readme_images",),
+    "docs/images/*": ("tools.test_readme_images",),
+    "docs/PLATFORMS.md": ("tools.test_readme_images",),
+    "docs/RELEASE_NOTES_v*.md": ("tools.test_readme_images",),
 }
 
 #: Source trees whose files may be read, compiled, or mutated directly by a
@@ -1213,8 +1226,8 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
             "PowerRegistrationOwnershipTests", "RegistrationOwnerFileTests", "RegistrationSubsystemTests",
             "LiveManifestTests", "FindingRuleTests", "MechanicalStubTests", "ControlledRefusalDiagnosticTests",
             "MpegDirtyNotificationContractTests", "RegistrationScopeTests", "ConformanceJoinTests",
-            "EvidenceTierTests", "LiveEvidenceChainTests", "ProfileZeroImportGateTests", "ModuleBucketTests",
-            "TriageTests", "LiveTriageTests", "CensusTests", "_AnchorScanGuard", "EvidenceAnchorScanTests",
+            "EvidenceTierTests", "LiveEvidenceChainTests", "ProfileZeroImportGateTests", "PpssppGapTests",
+            "ModuleBucketTests", "TriageTests", "LiveTriageTests", "CensusTests", "_AnchorScanGuard", "EvidenceAnchorScanTests",
         ), "source changes run the complete HLE manifest module"),
         drop={},
         sole_document="AGENTS.md",
@@ -1249,6 +1262,7 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
     # eight dropped classes took 769 s of it.
     "tools.test_build_truth": NarrowableModule(
         keep={
+            "SharedBuildFileTests": "reads mk/housekeeping.mk and tools/ttf2pgf.py as text (seconds)",
             "NestedFramesLinkDependencyTests": "globs every src/ and tests/native/ C file for callers",
             "MachinePortabilityTests": "reads every tracked file git ls-files lists",
             "CheckoutDeletionGuardTests": "reads the test-only C sources and suite files it lists",
@@ -1298,6 +1312,7 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
             "TestSourceMediaIdentity": "calls nk_cli (not reviewed; seconds)",
             "TestPackageDiskSpace": "calls nk_cli (not reviewed; seconds)",
             "TestBuildFailureDiagnosis": "fakes a failed build (not reviewed; seconds)",
+            "TestReadOnlyProgram": "copies the whole tracked tree and builds a title from the copy",
             "TestShownWindowEvidence": "reads synthetic present events and frame files (not reviewed; seconds)",
             "TestRuntimeDllStaging": "stages runtime DLLs (not reviewed; seconds)",
             "TestRuntimeManifest": "parses runtime manifests (not reviewed; seconds)",
@@ -2590,10 +2605,10 @@ def python_test_modules(paths: list[str]) -> list[str]:
     A changed ``tools/`` data file (JSON, TOML or ``tools/README.md``) selects the test modules
     that name it, as hosted CI runs the Python job for it.  A changed document selects the
     test modules that name its file name, as hosted CI runs the Python suite for it (#3361);
-    ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351).  A changed ``src/`` or
-    ``tests/native/`` file selects the modules that name it and the cheap tree readers that
-    ``TREE_READER_TESTS`` declares for its path; the other tree readers are left to hosted CI
-    (``TREE_READER_HOSTED_ONLY``, #3609)."""
+    ``DOC_TESTS`` adds the module that checks ``docs/images/`` (#3351), and for the pages the
+    README's badges are drawn from.  A changed ``src/`` or ``tests/native/`` file selects the
+    modules that name it and the cheap tree readers that ``TREE_READER_TESTS`` declares for its
+    path; the other tree readers are left to hosted CI (``TREE_READER_HOSTED_ONLY``, #3609)."""
     modules = set(_python_test_modules_without_sources(paths))
     modules.update(_source_tests_for_paths(paths, ROOT))
     # A class whose whole module is selected already runs with it.
@@ -2612,7 +2627,7 @@ def _python_test_modules_without_sources(paths: list[str], *, documents: bool = 
         # A shared or differently named module outside tools/ still selects its tests.
         modules.update(SHARED_TOOL_TESTS.get(path, ()))
         for doc, doc_modules in DOC_TESTS.items():
-            if path == doc or (doc.endswith("/") and path.startswith(doc)):
+            if fnmatch.fnmatchcase(path, doc):
                 modules.update(doc_modules)
         if not path.startswith("tools/") or not name.endswith(".py"):
             continue

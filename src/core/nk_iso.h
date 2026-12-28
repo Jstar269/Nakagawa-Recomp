@@ -307,8 +307,11 @@ typedef bool (*NkIsoProgressCallback)(const char *relative_path,
  * walked from its own directory records; no host-side directory listing or
  * external extractor is involved. An iso_path that names a Windows device is
  * NK_ERROR_INVALID_ISO, before it is opened. Staging never replaces an
- * earlier member's file. A member that aliases an existing host file, has
- * bytes outside ASCII in its name, or matches an adjacent XB archive's
+ * earlier member's file. A member whose name is not plain ASCII is stored
+ * under an ASCII name made from the disc's bytes (sr_vfs_host_name_from_disc
+ * in src/rt/asset_index.h), and that name is the one the progress callback
+ * gets. A member that aliases an existing host file, whose stored name is
+ * longer than a host file name, or that matches an adjacent XB archive's
  * "<archive>.d" output folder (nk_xb_is_archive_name) is refused by name
  * with NK_ERROR_INVALID_ISO. So is a top-level staged entry, a member under
  * the "." root or a root's first component, that is stored as EBOOT.BIN or

@@ -121,6 +121,120 @@ typedef enum {
 } InputPadNames;
 
 /**
+ * Setting up a controller SDL has no layout for (#2576): the Controls page asks for each of its
+ * buttons, triggers and sticks in turn, tells from the joystick's own numbered buttons, hats and
+ * axes which one was used, and writes one mapping line (nk_pad_mappings_save).
+ *
+ * A step's input counts once it is let go, so a button that also moves an axis, or a trigger that
+ * also presses a button, is told apart by everything it did. An axis is read against where it
+ * rests: a trigger may rest at an end, and a stick may rest beside its middle.
+ *
+ * Once the bottom and the right button are answered, holding the bottom one for NK_PAD_HOLD_MS
+ * skips a step and holding the right one cancels, so the controller alone can finish and leave it.
+ */
+#define INPUT_PAD_SETUP_MAX_AXES 32
+#define INPUT_PAD_SETUP_MAX_BUTTONS 128
+#define INPUT_PAD_SETUP_MAX_HATS 8
+/* Nothing pressed for this long ends it: the controller may be out of reach. */
+#define INPUT_PAD_SETUP_IDLE_MS 60000
+
+typedef enum {
+    INPUT_PAD_SETUP_OFF = 0,
+    INPUT_PAD_SETUP_REST,       /* "leave it alone": where each axis rests */
+    INPUT_PAD_SETUP_LISTEN,     /* waiting for the step's input */
+    INPUT_PAD_SETUP_LET_GO,     /* something was used: waiting until it is let go */
+    INPUT_PAD_SETUP_DONE,       /* every step is answered: the line can be written */
+    INPUT_PAD_SETUP_TIMED_OUT
+} InputPadSetupStage;
+
+/* What the steps ask for, in order. The first two can't be skipped: without them the menus could
+ * neither be used nor left with the controller. */
+typedef enum {
+    INPUT_PAD_STEP_SOUTH = 0,
+    INPUT_PAD_STEP_EAST,
+    INPUT_PAD_STEP_WEST,
+    INPUT_PAD_STEP_NORTH,
+    INPUT_PAD_STEP_DPAD_UP,
+    INPUT_PAD_STEP_DPAD_DOWN,
+    INPUT_PAD_STEP_DPAD_LEFT,
+    INPUT_PAD_STEP_DPAD_RIGHT,
+    INPUT_PAD_STEP_LEFT_SHOULDER,
+    INPUT_PAD_STEP_RIGHT_SHOULDER,
+    INPUT_PAD_STEP_LEFT_TRIGGER,
+    INPUT_PAD_STEP_RIGHT_TRIGGER,
+    INPUT_PAD_STEP_BACK,
+    INPUT_PAD_STEP_START,
+    INPUT_PAD_STEP_LEFT_X,          /* the left stick to the right */
+    INPUT_PAD_STEP_LEFT_Y,          /* the left stick down */
+    INPUT_PAD_STEP_RIGHT_X,
+    INPUT_PAD_STEP_RIGHT_Y,
+    INPUT_PAD_STEP_LEFT_STICK,      /* the left stick pressed in */
+    INPUT_PAD_STEP_RIGHT_STICK,
+    INPUT_PAD_STEP_GUIDE,
+    INPUT_PAD_STEP_COUNT
+} InputPadStep;
+
+/* Why the last input was not taken. */
+typedef enum {
+    INPUT_PAD_SETUP_NOTE_NONE = 0,
+    INPUT_PAD_SETUP_NOTE_TAKEN,     /* another step has it */
+    INPUT_PAD_SETUP_NOTE_NO_STICK   /* a button, where a stick was asked for */
+} InputPadSetupNote;
+
+typedef enum {
+    INPUT_PAD_SOURCE_NONE = 0,      /* skipped */
+    INPUT_PAD_SOURCE_BUTTON,        /* bN */
+    INPUT_PAD_SOURCE_HAT,           /* hN.bit */
+    INPUT_PAD_SOURCE_AXIS,          /* aN: the whole axis */
+    INPUT_PAD_SOURCE_AXIS_INVERTED, /* aN~ */
+    INPUT_PAD_SOURCE_AXIS_PLUS,     /* +aN: from the middle up */
+    INPUT_PAD_SOURCE_AXIS_MINUS     /* -aN: from the middle down */
+} InputPadSourceKind;
+
+typedef struct {
+    InputPadSourceKind kind;
+    int index;
+    int hat_bit;                    /* 1 up, 2 right, 4 down, 8 left */
+} InputPadSource;
+
+typedef enum {
+    INPUT_PAD_SETUP_OFFER_NONE = 0,
+    INPUT_PAD_SETUP_OFFER_NEW,      /* a joystick with no known layout is connected */
+    INPUT_PAD_SETUP_OFFER_AGAIN     /* the controller in use was set up here */
+} InputPadSetupOffer;
+
+typedef struct {
+    InputPadSetupStage stage;
+    int step;                       /* InputPadStep */
+    int stage_ms;                   /* in this stage */
+    int still_ms;                   /* since an axis last moved */
+    int idle_ms;                    /* since the last input that was taken */
+    int rest_tries;
+    int axis_count, button_count, hat_count;
+    int16_t axis[INPUT_PAD_SETUP_MAX_AXES];
+    int16_t axis_rest[INPUT_PAD_SETUP_MAX_AXES];
+    int16_t axis_low[INPUT_PAD_SETUP_MAX_AXES];     /* since the rest was read */
+    int16_t axis_high[INPUT_PAD_SETUP_MAX_AXES];
+    int16_t axis_still[INPUT_PAD_SETUP_MAX_AXES];   /* where it was when still_ms began */
+    bool axis_restless[INPUT_PAD_SETUP_MAX_AXES];   /* never rests (a motion sensor): unused */
+    bool button[INPUT_PAD_SETUP_MAX_BUTTONS];
+    bool button_rest[INPUT_PAD_SETUP_MAX_BUTTONS];
+    uint8_t hat[INPUT_PAD_SETUP_MAX_HATS];
+    uint8_t hat_rest[INPUT_PAD_SETUP_MAX_HATS];
+    int used_button;                /* the first one this step pressed, or -1 */
+    int used_hat;                   /* the first hat this step moved, or -1, and to where */
+    int used_hat_bit;
+    int held_step;                  /* the button held down now, SOUTH to skip or EAST to cancel, or -1 */
+    int held_ms;
+    bool skipped;                   /* by holding: the next step listens once it is let go */
+    bool known;                     /* SDL has a layout for it already: it works in the menus */
+    InputPadSource source[INPUT_PAD_STEP_COUNT];
+    InputPadSetupNote note;
+    char guid[40];
+    char name[64];
+} InputPadSetup;
+
+/**
  * In-memory controller settings editing state (SDL-free, unit-testable).
  *
  * `file` is the whole persisted profile document: the global mapping plus the
@@ -172,6 +286,9 @@ typedef struct {
     /* The Controls page shows the mouse aiming settings in place of the keyboard keys
      * (#1791): input_settings_open_aim to input_settings_close_aim. */
     bool aim_open;
+    /* It shows the second stick's buttons (#1791), opened from the controller buttons or, over
+     * aim_open, from the mouse aiming settings. */
+    bool second_stick_open;
 
     /* The connected pad's family, whose words the binding words and notes use
      * (input_settings_set_pad_names): neutral until the Controls page sets it. */
@@ -179,6 +296,10 @@ typedef struct {
 
     /* Guided calibration state (#357) */
     GuidedCalibrationState calib;
+    /* Setting up a controller SDL has no layout for (#2576), and whether one is connected or
+     * the controller in use was set up here and can be set up again. */
+    InputPadSetup pad_setup;
+    InputPadSetupOffer pad_setup_offer;
 } InputSettingsState;
 
 /**
@@ -276,7 +397,8 @@ const NkInputProfile *input_settings_resolve_for_disc(
 );
 
 /* Whether the profile file on disk has a newer schema than the global mapping needs: another
- * mapping turns the touch pad off, or an earlier player wrote every file that way. False when the
+ * mapping turns the touch pad off or uses the second stick, or an earlier player wrote every file
+ * that way. False when the
  * file did not load, since its mapping is then not the one held here. */
 bool input_settings_file_newer_than_mapping(const InputSettingsState *state);
 
@@ -291,6 +413,20 @@ bool input_settings_file_newer_than_mapping(const InputSettingsState *state);
  */
 NkResult input_settings_write_disc_profile(
     const InputSettingsState *state,
+    const char *disc_id,
+    char *out_path,
+    size_t out_path_sz,
+    char *diag_buf,
+    size_t diag_buf_sz
+);
+
+/* For a game built before the second stick (#1791), which refuses a profile that uses it and
+ * would start on the default keys and buttons: writes disc_id's mapping of the profile at
+ * `profile_path`, without the second stick, to the file above. A mouse that presses its buttons is
+ * off there: that game knows only a mouse that moves the PSP stick. NK_OK with `out_path` empty when
+ * that mapping does not use it. Touches files only, so the launch worker may call it. */
+NkResult input_settings_write_profile_without_second_stick(
+    const char *profile_path,
     const char *disc_id,
     char *out_path,
     size_t out_path_sz,
@@ -362,6 +498,10 @@ bool input_settings_start_capture(InputSettingsState *state, int control_idx);
  * @brief Cancel an active capture without modifying bindings.
  */
 void input_settings_cancel_capture(InputSettingsState *state);
+
+/* A sentence for the Controls page's status line about a change that is no binding, until the
+ * next change. */
+void input_settings_set_note(InputSettingsState *state, const char *note);
 
 /**
  * @brief Check if capture is currently active.
@@ -505,7 +645,7 @@ bool input_settings_feed_capture_key(InputSettingsState *state, int key);
 /**
  * @brief Reset the bindings of the device being edited to defaults, keeping the
  * other device's: the keyboard keys (buttons and stick) and the mouse aiming
- * settings, or the controller mapping and calibration.
+ * settings, or the controller mapping, calibration and second stick.
  */
 void input_settings_reset_device_to_defaults(InputSettingsState *state);
 
@@ -536,6 +676,13 @@ NkResult input_settings_save_if_dirty(InputSettingsState *state);
  * does, so no binding is lost to a quit that comes in the same moment.
  */
 NkResult input_settings_flush(InputSettingsState *state);
+
+/**
+ * @brief Leaving the Controls page, whichever way: input_settings_flush, and whether to go.
+ * @return false once when the write failed, so the page stays to say so; leaving again
+ *         without a change goes without saving.
+ */
+bool input_settings_leave(InputSettingsState *state);
 
 /**
  * @brief Adjust inner deadzone within validated bounds [0, 32766].
@@ -629,6 +776,34 @@ void input_settings_close_aim(InputSettingsState *state);
  */
 bool input_settings_aim_is_open(const InputSettingsState *state);
 
+/* The second stick (#1791). True when one of its directions has a button. */
+bool input_settings_second_stick_on(const InputSettingsState *state);
+
+/* The next (`step` > 0) or previous button for a direction: none, the D-pad, then the rest,
+ * round and round. HOME and HOLD are not offered. */
+bool input_settings_step_second_stick_button(InputSettingsState *state, NkPspStickDir dir, int step);
+
+/* The words of a direction's button, or NULL when it has none. */
+const char *input_settings_second_stick_button(const InputSettingsState *state, NkPspStickDir dir);
+
+/* The page's steps for the dead zone and for the point a direction presses at: 5% each, the
+ * dead zone from 10%, so a stick that doesn't rest quite in the middle still lets go, and always
+ * below the press point, which goes to 70% (NK_SECOND_STICK_THRESHOLD_MAX). False at an end. */
+#define INPUT_SECOND_STICK_STEP_PERCENT 5
+#define INPUT_SECOND_STICK_DEADZONE_MIN_PERCENT 10
+#define INPUT_SECOND_STICK_THRESHOLD_MAX_PERCENT 70
+bool input_settings_step_second_stick_deadzone(InputSettingsState *state, int step);
+bool input_settings_step_second_stick_threshold(InputSettingsState *state, int step);
+
+/* The mouse presses the second stick's buttons, or moves the PSP stick. With no button chosen
+ * yet, the buttons open to choose them. */
+void input_settings_toggle_aim_second_stick(InputSettingsState *state);
+
+/* The second stick's buttons on the Controls page, over what they were opened from. */
+void input_settings_open_second_stick(InputSettingsState *state);
+void input_settings_close_second_stick(InputSettingsState *state);
+bool input_settings_second_stick_is_open(const InputSettingsState *state);
+
 /**
  * @brief Start guided calibration workflow for analog stick and triggers (#357).
  */
@@ -643,6 +818,19 @@ void input_settings_cancel_calibration(InputSettingsState *state);
  * @brief Check if guided calibration is currently active.
  */
 bool input_settings_is_calibrating(const InputSettingsState *state);
+
+/**
+ * @brief True while the page reads the sticks itself: a control waits for its button or key, or
+ * the calibration takes its samples. A stick then moves nothing on the page.
+ */
+bool input_settings_reads_sticks(const InputSettingsState *state);
+
+/**
+ * @brief The live value of the controller stick that drives the PSP stick.
+ * @param psp_axis NK_PSP_AXIS_ANALOG_X or NK_PSP_AXIS_ANALOG_Y.
+ */
+int16_t input_settings_stick_value(const InputSettingsState *state, int psp_axis,
+                                   const int16_t host_axes[NK_HOST_AXIS_COUNT]);
 
 /**
  * @brief Get current stage of guided calibration.
@@ -666,6 +854,27 @@ bool input_settings_finish_calibration_extremes(InputSettingsState *state);
  * @brief Accept calibration results and apply them to the profile.
  */
 bool input_settings_accept_calibration(InputSettingsState *state);
+
+/* Starts setting up the joystick with this SDL GUID, name and number of inputs, which ends a
+ * capture or a calibration. False without a GUID or with nothing to press. */
+bool input_settings_pad_setup_start(InputSettingsState *state, const char *guid, const char *name,
+                                    int axes, int buttons, int hats);
+void input_settings_pad_setup_cancel(InputSettingsState *state);
+/* While its page is up: from the start until it is cancelled, the result included. */
+bool input_settings_pad_setup_active(const InputSettingsState *state);
+/* The joystick's inputs as SDL reports them: at the start each axis's value, then every change. */
+void input_settings_pad_setup_axis(InputSettingsState *state, int axis, int16_t value);
+void input_settings_pad_setup_button(InputSettingsState *state, int button, bool down);
+void input_settings_pad_setup_hat(InputSettingsState *state, int hat, uint8_t value);
+/* Time passing, once a frame. */
+void input_settings_pad_setup_tick(InputSettingsState *state, int delta_ms);
+bool input_settings_pad_setup_can_skip(const InputSettingsState *state);
+/* The controller has no such input: on to the next step. */
+bool input_settings_pad_setup_skip(InputSettingsState *state);
+/* Once every step is answered, the mapping line for SDL's platform name, in the format of
+ * SDL_AddGamepadMapping. False before that, or when it does not fit. */
+bool input_settings_pad_setup_line(const InputSettingsState *state, const char *platform,
+                                   char *out, size_t out_size);
 
 #ifdef __cplusplus
 }

@@ -17,6 +17,7 @@ layout(location = 2) in float in_fog;   /* per-vertex fog factor, 1 = no fog */
 layout(location = 3) in vec4 in_color;  /* UNORM8 RGBA */
 layout(location = 4) in uvec4 in_box;   /* raw bits: the edge clamp range (u0, v0, u1, v1), floats, u0 > u1 or
                                            v0 > v1: free; or a triangle's level of detail (ge_gpu.c tri_lod_box) */
+layout(location = 5) in vec4 in_highlight;   /* UNORM8 RGB: added after the texture function */
 
 layout(location = 0) noperspective out vec2  v_uv;
 layout(location = 1) noperspective out float v_rw;
@@ -24,6 +25,7 @@ layout(location = 2) noperspective out float v_fog;
 layout(location = 3) noperspective out vec4  v_color;
 layout(location = 4) flat out uvec4 v_uvbox;
 layout(location = 6) flat out vec2 v_vtxa;  /* the provoking vertex's position, vertex A of tri_lod_box */
+layout(location = 5) noperspective out vec3 v_highlight;
 
 /* No contraction of y * (1/136) - 1 into a fused multiply-add: psp_tnl.vert computes the same
  * position and has to round it the same way on every driver (#318). */
@@ -40,4 +42,5 @@ void main() {
     v_color = in_color;
     v_uvbox = in_box;
     v_vtxa  = in_pos.xy;
+    v_highlight = in_highlight.rgb;
 }

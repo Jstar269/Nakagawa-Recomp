@@ -6,10 +6,12 @@
 // See NOTICE.md for upstream lineage and modification provenance.
 // Derived from PPSSPP (https://github.com/hrydgard/ppsspp), GPL-2.0-or-later
 // Copyright (c) 2012- PPSSPP Project and contributors
+// Modified by Nakagawa Recomp contributors, 2026-12-20: added PPSSPP-derived sceMp4Init and sceMp4Finish lifecycle handlers.
 
 /* Video: sceMpeg and scePsmf (the PSMF player). Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "nk_port.h"
 
 #define PSMF_STATUS_INIT 1u
 #define PSMF_STATUS_STANDBY 2u
@@ -100,6 +102,28 @@ static void psmf_flush(SrPsmfPlayer *p) {
         memset(q, 0, sizeof(*q));
     }
 }
+/* Movie captions (ace.h, contract section 10.26), for this player and for sceMpeg (mpeg.c). They
+ * only read: the picture, guest memory and every result are what they are without them. */
+static void movie_caption_header(uint32_t owner, const uint8_t header[2048]) {
+    uint8_t digest[32];
+    if (!ace_captions_on()) return;
+    sr_vfpu_sha256(header, 2048u, digest);
+    ace_captions_movie(owner, digest);
+}
+void sr_movie_caption_start(uint32_t owner, uint32_t header) {
+    uint8_t bytes[2048];
+    if (!ace_captions_on() || !sr_guest_span_readable(header, sizeof(bytes))) return;
+    for (uint32_t i = 0; i < sizeof(bytes); i++) bytes[i] = (uint8_t)MEM_R8(header + i);
+    movie_caption_header(owner, bytes);
+}
+void sr_movie_caption_picture(uint32_t owner) {
+    uint32_t picture = 0u;
+    const uint32_t cue = ace_captions_picture(owner, &picture);
+    (void)picture;   /* unused where the flight recorder is not built */
+    if (cue)
+        SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_MEDIA, SR_FLIGHT_KIND_MEDIA_CAPTION, cue, picture, owner, 0u);
+}
+
 static int psmf_iso_read(void *opaque, uint64_t offset, void *dst, uint32_t capacity, uint32_t *got) {
     SrPsmfPlayer *p = (SrPsmfPlayer *)opaque;
     if (!p || !dst || !got || offset >= p->source.size || offset > UINT32_MAX) { if (got) *got = 0; return SR_PSMF_SOURCE_EOF; }
@@ -432,6 +456,7 @@ static void psmf_media_reset(SrPsmfPlayer *p) {
     p->heldPicture = NULL;
     p->heldCapacity = 0; p->heldValid = 0;
     p->videoFramesOut = p->audioBlocksOut = p->videoErrors = p->audioErrors = 0;
+    ace_captions_rewind(p->guest);
     p->audioUpmixBlocks = p->audioFormatRejects = 0;
     /* Every caller resets or replaces the producer in the same breath, so the named
      * boundary goes with it: a fresh stream may be rejected, and may say so once. */
@@ -452,10 +477,12 @@ void psmf_player_release(SrPsmfPlayer *p) {
      * hold; the LoadExec reset releases all four slots. */
     if (!p->used) { p->h264 = -1; return; }
     sr_movie_forget_owner(p->guest);   /* its pictures are no longer movie frames (#2111) */
+    ace_captions_forget(p->guest);
     psmf_flush(p);
     if (p->producer) { sr_psmf_producer_close(p->producer); p->producer = NULL; }
     if (p->h264 >= 0) { sr_h264_destroy(p->h264); p->h264 = -1; }
     psmf_media_reset(p);
+    NK_PORT_EVENT(NK_PORT_PLAYER_DELETED, p->guest, 0u, NULL);
     memset(p, 0, sizeof(*p));
     p->h264 = -1;
 }
@@ -771,6 +798,7 @@ static int psmf_video_take(SrPsmfPlayer *p, uint32_t displaybuf, int bufw,
     }
     p->videoFramesOut++;
     psmf_mode_picture_advanced(p, displaybuf, bufw, pixelMode, &info);
+    sr_movie_caption_picture(p->guest);
     return 1;
 }
 
@@ -949,6 +977,7 @@ static uint32_t h_PsmfCreate(CpuState *s) {
     p->videoCodec = PSMF_VIDEO_CODEC_AVC;
     p->audioCodec = PSMF_AUDIO_CODEC_ATRAC3PLUS;
     MEM_W32(A0, A0);
+    NK_PORT_EVENT(NK_PORT_PLAYER_CREATED, A0, 0u, NULL);
     sched_delay_current(PSMF_CREATE_DELETE_DELAY_US);
     return 0;
 }
@@ -1002,6 +1031,7 @@ static uint32_t psmf_set_psmf(CpuState *s) {
     p->fileLba = lba;
     p->fileSize = sz;
     p->readOffset = p->streamOffset;
+    movie_caption_header(p->guest, h);
     p->status = PSMF_STATUS_STANDBY;
     p->stoppedAfterStart = 0;
     psmf_flush(p);
@@ -1489,12 +1519,69 @@ static uint32_t h_MpegAvcDecodeFlush(CpuState *s) {
     return 0;
 #endif
 }
+/* ---- sceMp4 lifecycle (PPSSPP-derived, not PSP-measured) ----
+ * derived-translated from PPSSPP commit 22ceb12c0afa96a801a48feb4f9f69bcbb986d19
+ * (Core/HLE/sceMp4.cpp, sceMp4Init and sceMp4Finish, GPL-2.0-or-later,
+ * Copyright (c) 2012- PPSSPP Project and contributors).
+ * Cross-checked against JPCSP commit 00ac4d6daedd89c0492093ae83fb0d3d819af414
+ * (src/jpcsp/HLE/modules/sceMp4.java, sceMp4Init / sceMp4Finish, GPL-3.0-or-later):
+ * PPSSPP takes void and JPCSP takes (boolean unk1, boolean unk2) without rejecting
+ * values, and both return 0.
+ * Only lifecycle init/finish state is tracked here; other sceMp4* demux/decode NIDs
+ * remain unregistered visible stops (full sceMp4 playback belongs to firmware LLE
+ * #4143 or PSP-measured work). */
+static int s_mp4_inited = 0;
+static int s_mp4_init_noted = 0;
+static int s_mp4_finish_noted = 0;
+
+static void mp4_note_first_use(int *noted, const char *api) {
+    if (*noted) return;
+    *noted = 1;
+    fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: %s (hrydgard/ppsspp 22ceb12c0afa, "
+                    "Core/HLE/sceMp4.cpp)\n", api);
+}
+
+/* PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 22ceb12c0afa, Core/HLE/sceMp4.cpp). */
+static uint32_t h_Mp4Init(CpuState *s) {
+    (void)s;
+    mp4_note_first_use(&s_mp4_init_noted, "sceMp4Init");
+    s_mp4_inited = 1;
+    return 0;
+}
+
+/* PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 22ceb12c0afa, Core/HLE/sceMp4.cpp). */
+static uint32_t h_Mp4Finish(CpuState *s) {
+    (void)s;
+    mp4_note_first_use(&s_mp4_finish_noted, "sceMp4Finish");
+    s_mp4_inited = 0;
+    return 0;
+}
+
+void hle_mp4_guest_reset(void) {
+    s_mp4_inited = 0;
+}
+
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_mp4_reset(void) {
+    s_mp4_inited = 0;
+    s_mp4_init_noted = 0;
+    s_mp4_finish_noted = 0;
+}
+
+int sr_hle_test_mp4_is_inited(void) {
+    return s_mp4_inited;
+}
+#endif
+
 void hle_register_mpeg_shared_handlers(void) {
     /* MPEG flush/destruct family: shared between selftest harness and production. */
     sr_hle_register(0x13407f13, "sceMpegRingbufferDestruct", h_MpegRingbufferDestruct);
     sr_hle_register(0x707b7629, "sceMpegFlushAllStream", h_MpegFlushAllStream);
     sr_hle_register(0x500f0429, "sceMpegFlushStream", h_MpegFlushStream);
     sr_hle_register(0x4571cc64, "sceMpegAvcDecodeFlush", h_MpegAvcDecodeFlush);
+    /* sceMp4 lifecycle init/finish: shared between selftest harness and production. */
+    sr_hle_register(0x68651cbcu, "sceMp4Init", h_Mp4Init);
+    sr_hle_register(0x9042b257u, "sceMp4Finish", h_Mp4Finish);
 }
 
 #ifndef SR_HLE_THREAD_SELFTEST

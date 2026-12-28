@@ -144,8 +144,9 @@ int sr_perf_window_skips_vertex_cache(void);
  * it changes, so an AOT-to-AOT dispatch reads no clock. A guest thread's tier is saved
  * across scheduler switches (sr_exec_slice_begin/end). Host idle waits inside a slice are
  * not guest work (sr_exec_idle). The time share overstates the interpreter's share of
- * instructions, because it is slower per instruction; the exact instruction share needs a
- * PERF_AOT_INSTRUCTIONS=1 build. Nothing here changes guest behaviour. */
+ * instructions, because it is slower per instruction; a PERF_AOT_INSTRUCTIONS=1 build also
+ * counts the generated instructions and reports the exact instruction share. Nothing here
+ * changes guest behaviour. */
 typedef enum SrExecTier {
     SR_EXEC_TIER_NONE = 0,
     SR_EXEC_TIER_AOT,
@@ -155,6 +156,7 @@ typedef enum SrExecTier {
 
 extern int sr_exec_tier;
 extern uint64_t sr_exec_interp_instructions;
+extern uint64_t sr_exec_aot_instructions;    /* stays 0 without PERF_AOT_INSTRUCTIONS=1 */
 
 /* Inlined even in the default -O0 runtime build: an AOT dispatch pays one compare. */
 #if defined(__GNUC__)
@@ -172,9 +174,16 @@ SR_EXEC_INLINE int sr_exec_enter(int tier) {
 SR_EXEC_INLINE void sr_exec_leave(int previous) {
     if (sr_exec_tier != previous) sr_exec_tier_switch(previous);
 }
-void     sr_exec_interp_entry(uint32_t entry_pc);
-void     sr_exec_interp_exit(int returned_to_aot, int call_return);
-void     sr_exec_slice_begin(int tier);
+/* Why the next interpreter entry happens, by its name in the report (SR_STOP_AT_FLOOR). */
+const char *sr_exec_entry_reason(void);
+/* Interpreted instructions are also counted per entry PC (#2809), each to the innermost
+ * interpreter run on the running thread. An entry returns the run it interrupts and its exit
+ * takes that back, so a run nested in another keeps its own count. */
+unsigned sr_exec_interp_entry(uint32_t entry_pc);
+void     sr_exec_interp_exit(int returned_to_aot, int call_return, unsigned previous_run);
+/* A suspended thread's execution state is one opaque number: the tier and the interpreter run
+ * it was in. SR_EXEC_TIER_NONE is the state of a thread that is in neither. */
+void     sr_exec_slice_begin(int state);
 int      sr_exec_slice_end(void);
 uint64_t sr_exec_now_ns(void);
 void     sr_exec_idle(uint64_t started_ns);
@@ -289,9 +298,14 @@ void     sr_perf_present_done(uint64_t started_ns, int result);
  * only add to the PERF_PACING line; the present's total above is unchanged. */
 void     sr_perf_present_acquire(uint64_t started_ns);
 void     sr_perf_present_queue(uint64_t started_ns);
-/* One VBLANK wait that blocked (#4656): owed_episodes is how many VBLANKs its own service point
- * delivered before the thread registered (0 when none was owed). Counts only. */
-void     sr_perf_vblank_wait(uint32_t owed_episodes);
+/* One VBLANK wait of thread uid that blocked (#4656): owed_episodes is how many VBLANKs its own
+ * service point delivered before the thread registered (0 when none was owed). Counts only. */
+void     sr_perf_vblank_wait(uint32_t uid, uint32_t owed_episodes);
+/* A 60 FPS game logic update of thread uid begins (#4656). Its first VBLANK wait that blocks is then
+ * counted by what came before it in the update: no VBLANK, a delivered one (a plain overrun), one
+ * that was due and not delivered (owed), or both. Counts only; perf.c has the PERF_UPDATE_WAITS
+ * line that prints them for a second, a route window and the run. */
+void     sr_perf_update_begin(uint32_t uid);
 void     sr_perf_present_skip(void);
 /* A game frame the presenter returned not shown because the presentation engine could not take it
  * without waiting (SDL3VK_PRESENT_DISPLAY_BUSY); kept apart from the output-cap skips above. */

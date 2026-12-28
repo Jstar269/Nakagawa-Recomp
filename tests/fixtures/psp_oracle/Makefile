@@ -178,10 +178,10 @@ CASE_ID = 195
 # 214: #3429's NULL-output cells over more clocks (probe.c, run_sysclock_more).
 else ifeq ($(CASE),sysclock-more)
 CASE_ID = 214
-# 215: WARNING: HANGS THE PSP at its ptr-both-null call (#3429, boot 292). It is refused below
+# 237: WARNING: HANGS THE PSP at its ptr-both-null call (#3429, boot 292). It is refused below
 # without SYSCLOCK_RISK_HANGS_PSP=1; never add it to a group of cases.
 else ifeq ($(CASE),sysclock-risk)
-CASE_ID = 215
+CASE_ID = 237
 # 216: #3363's Memory Stick size and free space (probe.c, run_ms_free), read-only.
 else ifeq ($(CASE),ms-free)
 CASE_ID = 216

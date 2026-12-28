@@ -445,7 +445,8 @@ static uint32_t kind_class(uint32_t kind) {
     if (kind >= SR_FLIGHT_KIND_PRX_LOAD && kind <= SR_FLIGHT_KIND_PRX_UNLOAD) return SR_FLIGHT_CLASS_PRX;
     if (kind == SR_FLIGHT_KIND_FAULT_EXCEPTION || kind == SR_FLIGHT_KIND_NAN_ORIGIN) return SR_FLIGHT_CLASS_FAULT;
     if (kind >= SR_FLIGHT_KIND_FATAL_BREAK && kind <= SR_FLIGHT_KIND_FATAL_HOST) return SR_FLIGHT_CLASS_FATAL;
-    if (kind == SR_FLIGHT_KIND_MEDIA_TEST_MILESTONE || kind == SR_FLIGHT_KIND_MEDIA_STREAM_REJECTED)
+    if (kind == SR_FLIGHT_KIND_MEDIA_TEST_MILESTONE || kind == SR_FLIGHT_KIND_MEDIA_STREAM_REJECTED ||
+        kind == SR_FLIGHT_KIND_MEDIA_CAPTION)
         return SR_FLIGHT_CLASS_MEDIA;
     if (kind >= SR_FLIGHT_KIND_GE_LIST_ENQUEUE && kind <= SR_FLIGHT_KIND_GE_FINISH_COMMAND) return SR_FLIGHT_CLASS_GE;
     if (kind == SR_FLIGHT_KIND_PRESENT_SET_FRAMEBUF || kind == SR_FLIGHT_KIND_PRESENT_FRAME ||
@@ -868,6 +869,16 @@ int sr_flight_replay_divergence(SrFlightMark *at) {
     check_trigger(mark.sequence, kind_class(mark.kind), mark.kind, 0u, 0u, 0u, 0u);
     if (at) *at = mark;
     return SR_FLIGHT_DIVERGENCE_FROZE;
+}
+
+int sr_watch_repoint(uint32_t addr, uint32_t length) {
+    if (!g_sr_watch_enabled) return 0;
+    if (length == 0u || (uint64_t)addr + length > UINT32_MAX + 1ULL) return -1;
+    if (g_sr_flight_classes & SR_FLIGHT_CLASS_WATCH) return -2;
+    s_watch_start = addr;
+    s_watch_end = s_watch_start + length;
+    fprintf(stderr, "SR_WATCH: armed addr=0x%08" PRIx32 " len=0x%" PRIx32 "\n", addr, length);
+    return 1;
 }
 
 /* Watch class (schema 7): a store inside the SR_WATCH range becomes a watch-change event when

@@ -302,11 +302,18 @@ Experimental entries require the manifest from their saved profile.
 ## Graphics presets
 
 **Settings > Enhanced > Graphics preset** picks a set of display settings and up to three Enhanced options in one choice. A
-preset is used only when a game plays in Enhanced or Ace. In Authentic, a game always runs with your own **Resolution**,
-**Scaling**, **VSync** and **Game fullscreen** settings, whatever the preset, because a larger render scale also
-changes what the game can copy from its own screen, such as a save picture. Choosing a preset doesn't change those
-settings. Changing **Resolution**, **Scaling** or **VSync** yourself, or **Game fullscreen** under Handheld (the one
-preset that sets it), sets the preset back to **Custom**, which uses your settings everywhere.
+preset is used only when a game plays in Enhanced or Ace. In Authentic, a game always draws at the PSP's own 480x272,
+because a larger picture also changes what the game can copy from its own screen, such as a save picture. **Resolution**
+counts in Enhanced and Ace. **Scaling**, **VSync** and **Game fullscreen** are your own settings in Authentic too,
+whatever the preset. Choosing a preset doesn't change any of them. Changing **Resolution**, **Scaling** or **VSync**
+yourself, or **Game fullscreen** under Handheld (the one preset that sets it), sets the preset back to **Custom**, which
+uses your settings everywhere.
+
+Up to v0.1.0, Authentic used your **Resolution**. If you played in Authentic at 2x or more, the update moves the library,
+or the one game, to Enhanced at that resolution with everything else off, so the game is drawn as before. If you had
+chosen a graphics preset and only one game moves, that game also takes the preset's **Scaling**, **VSync** and **Game
+fullscreen**. In Enhanced, Tab and F9 fast-forward a game, which they don't do in Authentic. To play the original, choose
+Authentic again.
 
 The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and on a game's **Enhanced options**
 page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,
@@ -393,7 +400,28 @@ holds a `textures.zip` is read from that ZIP.
 Texture replacement is **Experimental** and off until you choose a pack or turn it on. Performance and the
 absence of regressions with a real game and pack have not been measured.
 
-1. Put the pack's folder anywhere on your PC.
+**From a .zip.** On the game's page, open **Enhanced options** > **Picture**, choose **Add a texture pack (.zip)** and
+pick the pack's ZIP as you downloaded it. Nakagawa copies it into its own data folder
+(`texture-packs/<disc ID>/textures.zip`), checks every file in the copy and reads the pack from there without unpacking
+it. **Texture pack** turns on for that game, and the pack is used from the next time you start the game. You can leave
+the page while it copies, and **Cancel** stops it.
+
+- The pack's `textures.ini` must be at the top of the ZIP or in its one top-level folder. A ZIP that has its
+  `textures.ini` deeper, or only has images, works as a folder: unpack it and use **Texture pack folder**.
+- So does a ZIP over about 4 GB, with more than 65,534 files or in the ZIP64 format, which Nakagawa doesn't read.
+- A damaged ZIP, one with a file name that would leave its folder, one made for another game, or one that doesn't fit in
+  the free space is refused before anything changes. A pack you already added stays as it was.
+- Each game has one pack. Adding another ZIP replaces the last one once the new copy is complete and checked, and
+  choosing a folder deletes the copy. Choosing the copy's own folder in **Texture pack folder** changes nothing.
+- **Remove texture pack** deletes Nakagawa's copy. The ZIP you picked is never changed or deleted. Removing the game
+  from the library deletes the copy too, and the Remove page lists its size.
+- A pack isn't changed while a game runs: stop the game first. One that finishes copying then waits until you stop it.
+- Don't keep files of your own in the `imports` and `texture-packs` folders of Nakagawa's data folder, because Nakagawa
+  replaces and deletes files there.
+
+**From a folder.**
+
+1. Put the pack's folder anywhere on your PC. In a portable copy, a pack inside the copy's own folder moves with it.
 2. On the game's page, open **Enhanced options** and choose **Texture pack folder**. Pick the folder that holds the
    `textures.ini`, the PNG files or the `textures.zip`. The row then shows the folder's name and how many textures
    it lists, and **Texture pack** turns on for that game.
@@ -410,7 +438,7 @@ file, the ZIP is damaged, or the `textures.ini` has a line it does not understan
 another game (its `[games]` section lists other games only, or more than 64), it says why and does not use the
 pack. When that happens as you start the game, **Play without the pack** starts it without the pack this time and
 keeps your choice. To use the pack again, fix it where it is or choose another; **Remove texture pack** or turning
-**Texture pack** off stops Nakagawa asking. **Remove texture pack** forgets the folder for that game and does not
+**Texture pack** off stops Nakagawa asking. **Remove texture pack** forgets a folder you chose for that game and does not
 delete it.
 
 An image the pack lists is read the first time the game draws its texture. An image that is missing, damaged, too
@@ -426,9 +454,9 @@ The details, including what a pack made for an emulator cannot match here, are i
 ## Cheats
 
 The player can apply a CWCheat file you supply for a game, such as one you already use with
-PPSSPP. Cheats are **Experimental** and off until you turn them on, the game's window marks a run that applies one,
-and a code that would patch the game's instructions is refused by name, because a recompiled
-game does not read its code from memory again. Where the file goes, the code forms that run and
+PPSSPP. Cheats are **Experimental** and off until you turn them on. A game with them on isn't called Authentic, its
+window marks a run that applies one, and a code that would patch the game's instructions is
+refused by name, because a recompiled game does not read its code from memory again. Where the file goes, the code forms that run and
 what is refused are in [`SETUP.md`](SETUP.md#cheats-cwcheat-files).
 
 ## Keep it to your own games
@@ -609,7 +637,7 @@ any command with `--help` for its exact options. The runtime's environment switc
 | `fonts import <folder> [--choose SLOT=FILE] [--json]` | `.pgf` font files you dumped from your own PSP | Copies them into the player data for the `japanese`, `latin` and `korean` slots |
 | `fonts status [--project-root DIR] [--json]` | The player data and project `font/` folder | The source of each font slot |
 | `fonts remove (--slot SLOT \| --all)` | The player data | Removes fonts this tool imported |
-| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). It first runs the player's disc check to decrypt supported programs and modules from the disc into the [per-title folder](SETUP.md#per-title-decrypted-input-folder-standalone-player-and-cli), as `inspect` and `build-package` do. |
+| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N] [--no-decrypt]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). It first runs the player's disc check to decrypt supported programs and modules from the disc into the [per-title folder](SETUP.md#per-title-decrypted-input-folder-standalone-player-and-cli), as `inspect` and `build-package` do; `--no-decrypt` leaves that step out and uses only files that are already there. |
 | `vram <image> --addr A --width W --height H --format F [...] --output PNG` | A 2 MiB raw VRAM capture | Decodes one surface to PNG; `--from-sidecar FILE --out-dir DIR` exports every surface a runtime capture describes |
 
 ### Privacy boundary

@@ -204,6 +204,7 @@ class Request:
     client: str
     max_bytes: int
     form: str | None = None
+    media_types: tuple[str, ...] = ("application/json",)
 
 
 Fetch = Callable[[Request], bytes]
@@ -239,6 +240,9 @@ def fetch(request: Request) -> bytes:
         with opener.open(urllib.request.Request(request.url, data=data,
                                                 headers={"User-Agent": request.client}),
                          timeout=TIMEOUT_SECONDS) as answer:
+            if "Content-Type" in answer.headers and request.media_types and \
+                    answer.headers.get_content_type() not in request.media_types:
+                raise CheckFailed(f"{request.host} sent an unexpected Content-Type")
             body: bytes = answer.read(request.max_bytes + 1)
             declared = answer.headers.get("Content-Length")
     except urllib.error.HTTPError as error:
@@ -346,8 +350,11 @@ class Services:
         """One GET with a feature's own host, client name and limit, into the temporary folder."""
         values = self.constants
         path = self.folder / name
+        types = {"cover": ("image/png",), "list": ("application/json",),
+                 "cheat": ("text/plain", "application/octet-stream")}
         path.write_bytes(self.fetch(Request(url, values[f"{prefix}_host"], values[f"{prefix}_client"],
-                                            max_bytes or int(values[f"{prefix}_max"]))))
+                                            max_bytes or int(values[f"{prefix}_max"]),
+                                            media_types=types.get(prefix, ()))))
         return path
 
     def online_play(self) -> str:
@@ -371,7 +378,9 @@ class Services:
         values = self.constants
         path.write_bytes(self.fetch(Request(values["cheat_sources_url"], values["cheat_host"],
                                             values["cheat_client"],
-                                            int(values["cheat_sources_max"]))))
+                                            int(values["cheat_sources_max"]),
+                                            media_types=("application/json", "text/plain",
+                                                         "application/octet-stream"))))
         source = self.read("cheat-sources", str(path))
         database = self.download("cheat", source["url"], "cheat.db", int(source["size"]))
         body = database.read_bytes()

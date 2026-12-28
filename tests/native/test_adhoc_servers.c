@@ -318,8 +318,7 @@ static void lb_nonblocking(LbSock sock) {
    package_http_open_following (the rule its WinHTTP transport keeps, #4776): within the allowed
    host only, and a redirect to another host comes back unfollowed, naming that host, for the code
    under test to refuse. The server is pumped from the client's own reads, so no thread, sleep or
-   fixed port is needed. The Content-Type header is sent as a real server sends it, and nothing
-   passes it on: the player's transport does not read it either, so the bytes decide. */
+   fixed port is needed. */
 
 typedef struct {
     int status;                      /* 200, 302, 404 ... */
@@ -588,6 +587,8 @@ static bool lb_get_once(void *context, const char *url, const char *user_agent,
     length = strstr((char *)block, "\r\nContent-Length: ");
     hop->has_content_length = length != NULL && length < end;
     if (hop->has_content_length) hop->content_length = (uint64_t)strtoull(length + 18, NULL, 10);
+    const char *type = strstr((char *)block, "\r\nContent-Type: ");
+    if (type && type < end) sscanf(type + 16, "%95[^\r\n]", hop->media_type);
     srv->lead_size = used - (size_t)(end - (char *)block);
     srv->lead_pos = 0u;
     LB_REQUIRE(srv->lead_size <= sizeof(srv->lead));
@@ -616,13 +617,8 @@ static bool lb_open(void *context, const char *url, const char *allowed_hosts,
    The fixture is written for the test in the shape of the real list: pretty-printed with Windows
    line endings, extra fields the player never reads (icon, web page, status page), lobby-only and
    hidden entries that must be skipped, and a body of about 60 KiB, just under the cap, that arrives
-   over many reads. The Content-Type is sent as the real host sends it, and a label that does not
-   match the bytes changes nothing: the player's transport does not read the header, so the bytes
-   decide (a page labelled application/json is refused, a list labelled text/html is read). A
-   redirect within the list's host is followed; one to another host is not. Each
-   failure leaves no server in the result and a named status, and the picker's status line then
-   says the status's sentence (nk_adhoc_list_status_text: player_online_play_list_poll shows it as
-   it is, over the copy shipped with Nakagawa, which the picker loads after any failure, by design).
+   over many reads. Both the label and the bytes are checked. A redirect within the host is
+   followed. A failure returns no new list. test_loopback_picker_refresh checks the old rows.
    The consent the download waits for is the player's (test_next_ui_online_play_list_entry_needs_its_card
    in test_player_ui.py); here Online play off is shown to connect to nothing. */
 #define ROUTE_LIST_ENTRIES 40u
@@ -704,13 +700,13 @@ static void test_route_over_loopback(void) {
     CHECK(srv.responses_closed == 1, "the answer is closed");
     lb_finish(&srv);
 
-    /* The same list labelled as a web page is read all the same: the bytes are what is checked. */
+    /* A valid body cannot override the wrong type. */
     {
         const LbReply as_page[1] = {{200, NULL, "text/html", (const unsigned char *)list_text, size, -1}};
         lb_start(&srv, as_page, 1u);
-        CHECK(nk_adhoc_list_fetch(lb_open, &srv, true, &list, sink, &log) == NK_ADHOC_LIST_OK &&
-                  srv.served == 1u && list.count == relays,
-              "a list labelled text/html is read (%lu servers kept)", (unsigned long)list.count);
+        CHECK(nk_adhoc_list_fetch(lb_open, &srv, true, &list, sink, &log) == NK_ADHOC_LIST_MALFORMED &&
+                  srv.served == 1u && list.count == 0u && srv.responses_closed == 1,
+              "a list labelled text/html is refused");
         lb_finish(&srv);
     }
 
@@ -766,7 +762,7 @@ static void test_route_over_loopback(void) {
             const char *said;
         } cases[] = {
             {"host unreachable", good, 1u, false, NK_ADHOC_LIST_UNREACHABLE, 0u, kNotDownloaded},
-            {"answer cut short", cut, 1u, true, NK_ADHOC_LIST_MALFORMED, 1u, kUnreadable},
+            {"answer cut short", cut, 1u, true, NK_ADHOC_LIST_UNREACHABLE, 1u, kNotDownloaded},
             {"a page labelled as a list", page_as_list, 1u, true, NK_ADHOC_LIST_MALFORMED, 1u,
              kUnreadable},
             {"announced over the cap", over_declared, 1u, true, NK_ADHOC_LIST_TOO_LARGE, 1u, kTooLarge},
@@ -1201,6 +1197,11 @@ static void test_status_counts_marked_names(void) {
                                          "<!-- split -->Bob  </user></group></game></prometheus>",
                      &report) == NK_ADHOC_STATUS_OK && report.nakagawa == 1u,
           "one XML user with two marked text fragments counts once");
+    CHECK(parse_text(NK_ADHOC_STATUS_XML, "<prometheus usercount=\"1\"><game name=\"A\" "
+                                         "usercount=\"1\"><group usercount=\"1\"><user>Ann  "
+                                         "<!-- split -->Bob</user></group></game></prometheus>",
+                     &report) == NK_ADHOC_STATUS_OK && report.nakagawa == 0u,
+          "an XML name split by a comment is classified as one complete name");
 }
 
 static void test_status_refusals(void) {

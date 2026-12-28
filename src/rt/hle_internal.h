@@ -814,6 +814,7 @@ typedef struct {
     IoAsyncRequest async;
     FILE *host;
     SrPgd *pgd;
+    uint32_t pgd_start;          /* where the next PGD setup reads the header (0x04100002) */
     SrArchiveVfs *archive_vfs;
     size_t archive_mount;
     size_t archive_entry;
@@ -1235,6 +1236,8 @@ void flash0_font_sources(Flash0Sources *out);
 void sreg_build_font_registry(void);
 /* Record a savedata gameName in the saves claims record SR_SAVES_CLAIMS names (hle_data.c). */
 void sr_saves_claims_game_name(const char *game_name);
+/* A sceIoRename that worked: the record follows the file, or what lies in the folder (hle_data.c). */
+void sr_saves_claims_renamed(const char *old_guest, const char *new_guest);
 char *sreg_overlay_path(void);
 /* sreg_read_file's result. INVALID is a file that can never load (larger than the 1 MiB bound);
  * UNREADABLE is one that cannot be read now (it cannot be opened or read, or there is no memory to
@@ -1262,6 +1265,9 @@ int guest_cstr(uint32_t addr, char *out, int max);
 uint32_t free_block(uint32_t uid);
 /* sceNet state (hle_network.c): reset at LoadExec and by the self-tests. */
 void hle_net_reset(void);
+/* A sceUtility module was unloaded: the library it holds (sceHttp, sceSsl) ends with it. */
+enum { UTILITY_NET_HTTP = 0x105u, UTILITY_NET_SSL = 0x106u };
+void hle_net_module_unloaded(uint32_t module);
 int hle_net_inet_initialized(void);
 /* sceUtilityNetconf's ad hoc actions (hle_utility.c) run the ad hoc control library
  * (hle_network.c): Connect (2), Create (4) and Join (5), PPSSPP's action numbers. */
@@ -1441,6 +1447,7 @@ extern UtilityDialog s_net_dialog;
 extern UtilityDialog s_gamedata_dialog;
 extern UtilityDialog s_sharing_dialog;
 void utility_dialogs_reset_locked(void);
+void hle_htmlviewer_reset_locked(void);
 void utility_slot_settle_locked(void);
 int utility_slot_busy(void);   /* the utility slot's holder is active (takes dialog_lock) */
 extern int s_osk_status;
@@ -1514,6 +1521,15 @@ int io_path_equals_ci(const char *path, const char *expected);
 int io_path_is_disc_device(const char *path);
 IoRawDevicePath io_raw_device_path(const char *path);
 int data_archive_guest_path_allowed(const char *guest_path);
+/* What data_loose_folder_find found at a key of the primary data root. */
+enum {
+    SR_DATA_FOLDER_REFUSED = -1,   /* behind a link, or unreadable; stderr says why for a link */
+    SR_DATA_FOLDER_MISSING = 0,
+    SR_DATA_FOLDER_FOUND = 1,
+    SR_DATA_FOLDER_NOT_FOLDER = 2  /* something else stands there */
+};
+int data_loose_folder_find(const char *key, char **path_out, int *fd_out);
+int data_guest_folder(const char *path);
 uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot);
 uint32_t hle_io_probe_open(const char *path);
 int io_host_seek(FILE *host, uint32_t offset);
@@ -1536,6 +1552,8 @@ uint32_t h_VolatileMemUnlock(CpuState *s);
 uint32_t h_io_ioctl_args(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
 uint32_t io_ioctl_async_complete(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
 int io_memstick_capacity(uint32_t info[5]);
+/* The game changed what the stick's files occupy: its next question walks the folder again. */
+void io_memstick_changed(void);
 /* Whether growing one Memory Stick file from old_end to new_end bytes fits what the card has free,
  * which is never less than the capacity devctl reports (#3745, #5615): 1 it fits, 0 it does not,
  * -1 the folder could not be read (named on stderr). Either out pointer may be NULL. */
@@ -1598,6 +1616,7 @@ void vramdump_init_once(void);
 void vramdump_note_vblank(uint32_t vcount);
 void hle_state_sample_vblank(uint32_t vcount);
 void hle_state_sample_close(void);
+void hle_debug_commands_vblank(uint32_t vcount);
 void hle_enhancement_speed_vblank(uint32_t vcount);
 extern GeCallback s_ge_cb[16];
 void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg);
@@ -1677,6 +1696,11 @@ void hle_register_ctrl_sampling_handlers(void);
 void hle_register_gpi_gpo_handlers(void);
 void hle_register_std_handle_handlers(void);
 void hle_register_mpeg_shared_handlers(void);
+void hle_mp4_guest_reset(void);
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_mp4_reset(void);
+int sr_hle_test_mp4_is_inited(void);
+#endif
 void hle_register_mpeg_avc_decode_handler(void);
 void hle_register_mpeg_userdata_handlers(void);
 void hle_register_mpeg_ycbcr_handlers(void);

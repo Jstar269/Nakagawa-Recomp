@@ -400,7 +400,7 @@ class TestProjectFontInterruptedBuild(unittest.TestCase):
         return result.stdout
 
     def _files(self) -> dict[str, bytes]:
-        return {path.name: path.read_bytes() for path in self.fonts.iterdir() if ".tmp." not in path.name}
+        return {path.name: path.read_bytes() for path in self.fonts.iterdir() if path.suffix != ".tmp"}
 
     def test_a_build_stopped_at_any_step_is_completed_by_the_next(self) -> None:
         for stem in self.PROBES:

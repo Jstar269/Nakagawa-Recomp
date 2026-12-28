@@ -38,6 +38,8 @@ endif
 # The project PGFs depend only on their pinned sources and the converter, not on the title
 # or build configuration, so every BUILD_DIR under one BUILD_ROOT shares one generated set
 # (the platform ladder's rungs and each title build would otherwise regenerate them).
+# Two builds may make them at the same time: each file is put in place whole, and the PGF, the
+# one Make looks at, comes last, after its licence text and manifest.
 PROJECT_FONT_GENERATED_DIR := $(BUILD_ROOT)/project-font
 PROJECT_FONT_GENERATED_DIR_PY := $(subst \,/,$(PROJECT_FONT_GENERATED_DIR))
 
@@ -237,7 +239,7 @@ compile: export NK_LOCAL_BUILD_NOTICES := 1
 # The generated headers a compile reads, built on their own first so
 # tools/title_codegen_plan.py can key every object before Make compiles it (#1306).
 compile-inputs: $(TITLE_CONFIG_HEADER)
-compile: shader-verify $(CHUNK_OBJS) $(LIBRARY_OBJS) $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(BUILD_DIR)/$(GAME_NAME)_recomp.o $(TITLE_ICON_OBJ) $(TITLE_ANDROID_OBJ) | sdl3-check
+compile: shader-verify $(CHUNK_OBJS) $(LIBRARY_OBJS) $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(BUILD_DIR)/$(GAME_NAME)_recomp.o $(TITLE_ICON_OBJ) $(TITLE_ANDROID_OBJ) $(NK_PORT_OBJS) | sdl3-check
 	$(file >$(LINK_OBJECTS_RSP),$(subst \,/,$(LINK_OBJECTS)))
 	$(CC) $(CFLAGS) $(LDFLAGS) $(LINK_MAP_ARG) $(REPRODUCIBLE_LINK_FLAG) $(TITLE_LINK_FLAGS) $(RUNTIME_RUNPATH_FLAGS) -o $(TITLE_OUTPUT) \
 		@$(LINK_OBJECTS_RSP) \

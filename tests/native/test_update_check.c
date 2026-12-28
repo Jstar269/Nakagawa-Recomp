@@ -2200,6 +2200,8 @@ enum {
     T_CURLOPT_WRITEDATA = 10001,
     T_CURLOPT_URL = 10002,
     T_CURLOPT_USERAGENT = 10018,
+    T_CURLOPT_HTTPAUTH = 107,
+    T_CURLOPT_XOAUTH2_BEARER = 10220,
     T_CURLOPT_LOW_SPEED_LIMIT = 19,
     T_CURLOPT_LOW_SPEED_TIME = 20,
     T_CURLOPT_HEADERDATA = 10029,
@@ -2274,6 +2276,8 @@ static struct {
     size_t requests;             /* transfers started */
     char urls[8][3200];
     char user_agent[200];
+    long auth;
+    char bearer[64];
     FakeCurlLong longs[160];
     size_t long_count;
     int easy_inits, easy_cleanups, multi_inits, multi_cleanups, removes;
@@ -2342,6 +2346,8 @@ static int fake_curl_easy_setopt(void *easy, int option, ...) {
                      (const char *)pointer);
         } else if (option == T_CURLOPT_USERAGENT) {
             snprintf(g_curl.user_agent, sizeof(g_curl.user_agent), "%s", (const char *)pointer);
+        } else if (option == T_CURLOPT_XOAUTH2_BEARER) {
+            snprintf(g_curl.bearer, sizeof(g_curl.bearer), "%s", (const char *)pointer);
         } else if (option == T_CURLOPT_PROTOCOLS_STR) {
             g_curl.https_only = strcmp((const char *)pointer, "https") == 0;
         } else if (option == T_CURLOPT_HEADERDATA) {
@@ -2364,6 +2370,7 @@ static int fake_curl_easy_setopt(void *easy, int option, ...) {
             case T_CURLOPT_FOLLOWLOCATION: g_curl.follow = value; break;
             case T_CURLOPT_PROTOCOLS: g_curl.https_only = value == T_CURLPROTO_HTTPS; break;
             case T_CURLOPT_NOSIGNAL: assert(value == 1); break;
+            case T_CURLOPT_HTTPAUTH: g_curl.auth = value; break;
             /* WinHTTP's limits: 15 s to connect, 30 s without a byte. */
             case T_CURLOPT_CONNECTTIMEOUT_MS: assert(value == 15000); break;
             case T_CURLOPT_LOW_SPEED_LIMIT: assert(value == 1); break;
@@ -2980,7 +2987,7 @@ static void test_curl_check(const PackageCurlApi *api) {
 static void test_curl_offline(const PackageCurlApi *api) {
     PackageHttpCancel *cancel = package_http_cancel_create();
     CurlTransport transport = curl_transport(api, cancel);
-    PackageCurlClient client = { api, cancel };
+    PackageCurlClient client = { api, cancel, NULL };
     PackageHttpResponse response;
     PackageHttpHop hop;
     unsigned char part[4];
@@ -3126,6 +3133,7 @@ static bool curl_get(const PackageCurlApi *api, PackageHttpCancel *cancel, const
     PackageCurlClient client;
     client.api = api;
     client.cancel = cancel;
+    client.key = NULL;
     return package_http_curl_get_once(&client, url, user_agent, hop);
 }
 
@@ -3155,6 +3163,42 @@ static void test_curl_answers(const PackageCurlApi *api) {
     size_t got = 0;
     client.api = api;
     client.cancel = NULL;
+    client.key = NULL;
+    /* The keyed GET's client (#2810): the key as libcurl's own bearer option, for that request
+       only, redirects still not followed; a key that is no header value sends nothing. */
+    {
+        static const char *const bad_keys[] = { "", "two words", "a\r\nCookie: b" };
+        fake_curl_reset();
+        (void)fake_curl_answer("HTTP/1.1 302 Found\r\nLocation: https://example.com/a\r\n\r\n", NULL);
+        client.key = "synthetic-key";
+        assert(package_http_open_once(package_http_curl_get_once, &client, &options, url,
+                                      NK_UPDATE_DOWNLOAD_HOSTS, &response));
+        assert(response.http_status == 302 && g_curl.requests == 1 && g_curl.follow == 0);
+        assert(g_curl.auth == 64 && strcmp(g_curl.bearer, "synthetic-key") == 0);
+        assert(strstr(g_curl.urls[0], "synthetic-key") == NULL);
+        response.close(response.context);
+        assert_curl_idle();
+        for (size_t i = 0; i < sizeof(bad_keys) / sizeof(bad_keys[0]); i++) {
+            fake_curl_reset();
+            client.key = bad_keys[i];
+            assert(!package_http_curl_get_once(&client, url, NK_UPDATE_USER_AGENT, &hop));
+            assert(g_curl.requests == 0 && g_curl.bearer[0] == '\0');
+            assert(!package_builder_native_transport_get_with_key(
+                NULL, "https://example.com/", "example.com", bad_keys[i], &response));
+        }
+        client.key = NULL;
+        fake_curl_reset();
+        (void)fake_curl_answer(OK_HEADERS, "hello");
+        assert(package_http_curl_get_once(&client, url, NK_UPDATE_USER_AGENT, &hop));
+        assert(g_curl.auth == 0 && g_curl.bearer[0] == '\0');
+        hop.close(hop.context);
+        assert_curl_idle();
+        /* One host only, and the address must be on it. */
+        assert(!package_builder_native_transport_get_with_key(
+            NULL, "https://example.com/", "example.com;example.org", "k", &response));
+        assert(!package_builder_native_transport_get_with_key(
+            NULL, "https://example.org/", "example.com", "k", &response));
+    }
     /* A redirect's Location, however the server cased and spaced the header. */
     fake_curl_reset();
     (void)fake_curl_answer("HTTP/1.1 302 Found\r\nlOCATION: \t" ASSET_HOST "a  \r\n"
@@ -3167,9 +3211,11 @@ static void test_curl_answers(const PackageCurlApi *api) {
     /* An interim answer's Location is not the answer's. */
     fake_curl_reset();
     (void)fake_curl_answer("HTTP/1.1 103 Early Hints\r\nLocation: https://example.com/early\r\n"
-                           "\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "hello");
+                           "Content-Type: text/html\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
+                           "content-type: application/json; charset=utf-8\r\n\r\n", "hello");
     assert(curl_get(api, NULL, url, NK_UPDATE_USER_AGENT, &hop));
     assert(hop.status == 200 && hop.location == NULL);
+    assert(strcmp(hop.media_type, "application/json; charset=utf-8") == 0);
     assert(hop.has_content_length && hop.content_length == 5u);
     assert(hop.read(hop.context, bytes, sizeof(bytes), &got) && got == 5u);
     assert(memcmp(bytes, "hello", 5u) == 0);
@@ -3254,7 +3300,7 @@ static void test_curl_answers(const PackageCurlApi *api) {
         assert(!package_http_open_following(package_http_curl_get_once, &client, &options,
                                             DOWNLOAD "v0.0.2/a b", UPDATE_HOSTS, &response));
         assert(g_curl.requests == 0 && response.refused != NULL && response.http_status == 0);
-        /* So is a request a cancel ended between two hops, as on Windows. */
+        /* A cancel between hops cannot undo the first request. */
         RedirectThenCancel cancelled;
         memset(&cancelled, 0, sizeof(cancelled));
         cancelled.client = client;
@@ -3263,9 +3309,9 @@ static void test_curl_answers(const PackageCurlApi *api) {
         script_hop(&cancelled.script, 302, ASSET_HOST "a", NULL);
         assert(!package_http_open_following(redirect_then_cancel, &cancelled, &options, url,
                                             UPDATE_HOSTS, &response));
-        assert(g_curl.requests == 0 && response.http_status == 0);
-        assert(response.refused &&
-               strcmp(response.refused, "refused: the request was canceled") == 0);
+        assert(cancelled.script.requests == 1 && g_curl.requests == 0);
+        assert(!response.refused && !response.http_status && !response.read);
+        assert(response.failure && strcmp(response.failure, "the request was cancelled") == 0);
         package_http_cancel_destroy(cancelled.client.cancel);
         assert_curl_idle();
     }

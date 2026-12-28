@@ -454,9 +454,11 @@ static int display_present_active(int guest_flip) {
         s_vcount - s_picture_probe_vcount >= SR_PICTURE_PROBE_EVERY &&
         display_host_span_valid(&s_display_active))
         probe = sr_capture_arm_probe();
-    /* Ace Mode's 30 Hz detector (ace.h) sees every flip here, before the presenter's own slot
-     * rule can drop a second flip in one VBLANK. Off, nothing is read. */
+    /* The game's own rate (ace.h) and Ace Mode's 30 Hz detector see every flip here, before the
+     * presenter's own slot rule can drop a second flip in one VBLANK. With Ace off, only the
+     * buffer's address and the VBLANK are read. */
     int new_frame = 0;
+    if (guest_flip && s_display_active.addr) ace_note_title_flip(s_display_active.addr, s_vcount);
     if (guest_flip && g_ace_on && s_display_active.addr) {
         uint32_t bytes = (uint32_t)(s_display_active.stride > 0 ? s_display_active.stride : 512) *
                          272u * (s_display_active.fmt == 3 ? 4u : 2u);
@@ -1551,6 +1553,7 @@ void sr_vblank_tick(void) {
      * It ends the process; it never skips guest work, changes pacing, or touches rendering.
      * Exit status 0 -- reaching the requested vblank is success, unlike the watchdog abort. */
     hle_state_sample_vblank(s_vcount);
+    hle_debug_commands_vblank(s_vcount);
     hle_enhancement_speed_vblank(s_vcount);
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
     if (ge_finish_masked_pending()) sched_scanout_invalidate();

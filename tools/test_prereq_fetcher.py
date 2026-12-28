@@ -46,6 +46,7 @@ from nk_core.prereq_fetcher import (
     stage_sources,
     verify_bundle,
     verify_source_archive,
+    _install_root_lock,
 )
 
 
@@ -439,6 +440,96 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         self.assertEqual(_PayloadHandler.requests, 2)
         self.assertFalse((self.root / "payload.zip.part").exists())
 
+    def test_cancelled_second_download_keeps_first_downloads_partial(self) -> None:
+        item = self.item()
+        destination = self.root / "shared.zip"
+        started = threading.Event()
+        release = threading.Event()
+        results: list[object] = []
+
+        def blocks(_opener, _request, _cancelled):
+            yield {"Content-Length": str(item["size_bytes"])}
+            yield _PayloadHandler.payload[:1]
+            started.set()
+            self.assertTrue(release.wait(5))
+            yield _PayloadHandler.payload[1:]
+
+        def first() -> None:
+            try:
+                results.append(download_verified_item(item, destination, allow_http=True))
+            except Exception as exc:
+                results.append(exc)
+
+        with patch("nk_core.prereq_fetcher._response_blocks", side_effect=blocks):
+            worker = threading.Thread(target=first)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(5))
+                with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
+                    download_verified_item(item, destination, allow_http=True,
+                                           cancelled=lambda: True)
+                self.assertEqual(len(list(self.root.glob(".*.part"))), 1,
+                                 "the first download still owns its unfinished file")
+            finally:
+                release.set()
+                worker.join(5)
+        self.assertEqual(results, [destination])
+        self.assertEqual(destination.read_bytes(), _PayloadHandler.payload)
+        self.assertEqual(list(self.root.glob(".*.part")), [])
+
+    def test_install_root_lock_blocks_another_process(self) -> None:
+        root = self.root / "prerequisites"
+        entered = self.root / "entered"
+        release = self.root / "release"
+        code = ("import sys, time\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from nk_core.prereq_fetcher import _install_root_lock\n"
+                "with _install_root_lock(Path(sys.argv[2])):\n"
+                "    Path(sys.argv[3]).touch()\n"
+                "    while not Path(sys.argv[4]).exists(): time.sleep(.01)\n")
+        process = subprocess.Popen([sys.executable, "-c", code, str(Path(__file__).resolve().parent),
+                                    str(root), str(entered), str(release)])
+        try:
+            deadline = time.monotonic() + 5
+            while not entered.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(entered.exists(), "first process did not enter")
+            second_entered = threading.Event()
+
+            def second() -> None:
+                install_items({"artifacts": []}, self.root)
+
+            def entered_install(*_args, **_kwargs):
+                second_entered.set()
+                return {}
+
+            with patch("nk_core.prereq_fetcher._install_artifacts", side_effect=entered_install):
+                worker = threading.Thread(target=second)
+                worker.start()
+                self.assertFalse(second_entered.wait(.2), "second install entered a busy root")
+                release.touch()
+                self.assertEqual(process.wait(timeout=5), 0)
+                worker.join(5)
+                self.assertTrue(second_entered.is_set())
+        finally:
+            release.touch()
+            process.kill()
+            process.wait()
+
+    def test_a_wait_for_the_install_lock_ends_with_cancel(self) -> None:
+        """Another window installs: Cancel here must not wait until that is over."""
+        asked: list[float] = []
+
+        def cancelled() -> bool:
+            asked.append(time.monotonic())
+            return len(asked) > 2
+
+        with _install_root_lock(self.root / "prerequisites"):
+            with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
+                install_items({"artifacts": []}, self.root, cancelled=cancelled)
+        self.assertEqual(len(asked), 3, "the wait asks again and again")
+
     def test_chunked_incomplete_read_retries_and_cleans_the_partial_archive(self) -> None:
         _PayloadHandler.mode = "chunked-incomplete"
         item = self.item()
@@ -448,16 +539,17 @@ class TestPrerequisiteFetcher(unittest.TestCase):
 
         self.assertEqual(destination.read_bytes(), _PayloadHandler.payload)
         self.assertEqual(_PayloadHandler.requests, 2)
+        self.assertEqual(list(self.root.glob(".*.part")), [])
         self.assertFalse(destination.with_name(destination.name + ".part").exists())
 
     def test_local_disk_full_is_not_retried_as_a_network_error(self) -> None:
         item = self.item()
         destination = self.root / "disk-full.zip"
-        partial = destination.with_name(destination.name + ".part")
         original_open = Path.open
 
         def fail_partial_open(path, *args, **kwargs):
-            if path == partial and args and args[0] == "wb":
+            if (path.parent == destination.parent and path.name.startswith(".") and
+                    path.name.endswith(".part") and args and args[0] == "xb"):
                 raise OSError(errno.ENOSPC, "synthetic disk full")
             return original_open(path, *args, **kwargs)
 
@@ -466,7 +558,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
                 download_verified_item(item, destination, retries=3, allow_http=True)
 
         self.assertEqual(_PayloadHandler.requests, 1)
-        self.assertFalse(partial.exists())
+        self.assertEqual(list(self.root.glob(".*.part")), [])
 
     def test_main_records_an_unexpected_install_failure(self) -> None:
         manifest = self.root / "manifest.json"
@@ -613,6 +705,20 @@ class TestPrerequisiteFetcher(unittest.TestCase):
                 process.wait()
             events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(events[-1]["code"], "INSTALL_CANCELLED")
+
+    def test_cancel_before_attempt_starts_no_worker(self) -> None:
+        def stalled(*args):
+            yield from ()  # As with the real generator, the first read raises.
+            raise TimeoutError
+
+        for finished in (0, 1, 2):
+            with self.subTest(finished=finished), patch(
+                "nk_core.prereq_fetcher._response_blocks", side_effect=stalled
+            ) as transfer:
+                with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
+                    download_verified_item(self.item(), self.root / "cancel.zip", allow_http=True,
+                                           cancelled=lambda finished=finished: transfer.call_count == finished)
+                self.assertEqual(transfer.call_count, finished)
 
     def test_a_cancel_after_a_failed_try_starts_no_further_one(self) -> None:
         tries: list[object] = []
@@ -2124,7 +2230,8 @@ ACHIEVEMENTS_VENDORED_TREE = "third_party/rcheevos"
 DISCORD_PRESENCE_PATHS = ("src/player/discord_presence.c", "src/player/discord_presence.h")
 DISCORD_PIPE_PREFIX = "discord-ipc-"
 # The native transport callers: the prerequisite bootstrap (in package_builder.c), the
-# update check, opt-in RetroAchievements requests from main.c, opt-in cover art (#2632), and
+# update check, opt-in RetroAchievements requests from main.c, opt-in cover art (#2632), opt-in
+# Steam artwork (#2810), and
 # the Online play server list (#1139) and About news (#4897). Another caller is a new egress
 # and must name its documented host and opt-in.
 COVER_ART_HOSTS = frozenset({"thumbnails.libretro.com"})
@@ -2133,9 +2240,16 @@ NATIVE_TRANSPORT_CALLERS = frozenset({
     "src/player/update_check.c",
     "src/player/main.c",
     "src/player/cover_art.c",
+    "src/player/steam_art.c",
     "src/player/adhoc_servers.c",
     "src/player/news.c",
 })
+
+# Steam artwork (#2810; owner decisions 2026-11-24 and 2026-11-30): opt-in and off by default. The
+# search and the lists go to the API host with the user's own key, the picked picture comes from the
+# image host without it.
+STEAM_ART_API_HOST = "www.steamgriddb.com"
+STEAM_ART_IMAGE_HOST = "cdn2.steamgriddb.com"
 
 # Shipped code: everything under src/ and the Python the player runs. The player runs
 # tools/nk_cli.py (report, build-package), and BUILD PACKAGE runs the Makefile's
@@ -2201,12 +2315,12 @@ def network_egress_offenders(root: Path) -> list[str]:
     return offenders
 
 
-# The transport's three declarations, in package_builder.h: the download transport, the one
-# request RetroAchievements makes through it (#1316) and the cheat database's GET that follows a
-# redirect within its host (#5244). Any other mention of the names is a use.
+# The transport's four declarations, in package_builder.h: the download transport, the one
+# request RetroAchievements makes through it (#1316), the cheat database's GET that follows a
+# redirect within its host (#5244) and the GET with the user's own key for one host (#2810). Any other mention of the names is a use.
 NATIVE_TRANSPORT_PROTOTYPE = re.compile(
     r"\bPackageHttpOpen\s+package_builder_native_transport\s*\(\s*void\s*\)\s*;"
-    r"|\bbool\s+package_builder_native_transport_(?:request|get_following)\s*\([^;{]*\)\s*;")
+    r"|\bbool\s+package_builder_native_transport_(?:request|get_following|get_with_key)\s*\([^;{]*\)\s*;")
 
 
 def native_transport_callers(root: Path) -> set[str]:
@@ -2223,15 +2337,16 @@ def native_transport_callers(root: Path) -> set[str]:
 
 
 # The platform's credential store (Windows Credential Manager): its read, write and delete. Only the
-# three player_ach_credential_* wrappers in src/player/main.c call them, because a UI regression
-# build's wrappers keep the token in the run's memory instead (#4760). The bare name counts, so a
+# three player_ach_credential_* wrappers and the three player_steam_art_credential_* ones (#2810) in
+# src/player/main.c call them, because in a UI regression build the first keep the token in the run's
+# memory instead (#4760) and the others the key in the file the test names. The bare name counts, so a
 # function pointer or a macro alias is found like a call, and so does Windows' own API.
 CREDENTIAL_STORE_USE = re.compile(
     r"\b(?:nk_platform_credential_(?:read|write|delete)|Cred(?:Read|Write|Delete)[AW]?)\b")
 CREDENTIAL_STORE_LAYER = frozenset({"src/core/nk_platform.h", "src/core/nk_platform_posix.c",
                                     "src/core/nk_platform_win32.c"})
 CREDENTIAL_STORE_WRAPPER = re.compile(
-    r"^static bool player_ach_credential_(?:read|write|delete)\([^;{}]*\)\s*\{.*?^}\n",
+    r"^static bool player_(?:ach|steam_art)_credential_(?:read|write|delete)\([^;{}]*\)\s*\{.*?^}\n",
     re.MULTILINE | re.DOTALL)
 
 
@@ -2488,6 +2603,49 @@ class TestGoOffline(unittest.TestCase):
                 with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
                     follow()
 
+    def test_redirect_rechecks_after_response_body_before_second_request(self) -> None:
+        from nk_core.prereq_fetcher import _allow_listed_opener
+        from urllib.request import BaseHandler, Request
+        from urllib.response import addinfourl
+
+        with tempfile.TemporaryDirectory() as scratch:
+            marker = Path(scratch) / "offline"
+            for mode in ("offline", "cancel"):
+                with self.subTest(mode), patch.dict(os.environ, {"SR_OFFLINE_FILE": str(marker)}):
+                    state = {"cancelled": False}
+                    asked: list[str] = []
+
+                    class Body(io.BytesIO):
+                        msg = "Found"
+
+                        def read(self, *args, mode=mode, state=state, **kwargs):
+                            if mode == "offline":
+                                marker.touch()
+                            else:
+                                state["cancelled"] = True
+                            return super().read(*args, **kwargs)
+
+                    class FakeHTTPS(BaseHandler):
+                        handler_order = 100
+
+                        def https_open(self, request, asked=asked):
+                            asked.append(urlsplit(request.full_url).hostname or "")
+                            if len(asked) == 1:
+                                return addinfourl(Body(b"redirect body"),
+                                                  {"location": "https://two.example/item"},
+                                                  request.full_url, code=302)
+                            return addinfourl(Body(b"second host"), {}, request.full_url,
+                                              code=200)
+
+                    opener = _allow_listed_opener({"one.example", "two.example"}, allow_http=False,
+                                                  cancelled=lambda state=state: state["cancelled"])
+                    opener.add_handler(FakeHTTPS())
+                    with self.assertRaisesRegex(PrerequisiteFetchError,
+                                                "Go offline|INSTALL_CANCELLED"):
+                        opener.open(Request("https://one.example/item"))
+                    self.assertEqual(asked, ["one.example"])
+                marker.unlink(missing_ok=True)
+
     def test_android_code_opens_no_connection(self) -> None:
         self.assertTrue(list((REPO_ROOT / "android").rglob("*.java")), "the app's Java code is read")
         self.assertEqual(android_network_code(REPO_ROOT), [], "connect in C, behind nk_offline() (#4959)")
@@ -2658,6 +2816,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
         for answer, reason in (
             (head + b"Content-Length: 2\r\n\r\nok", None),
+            (head + b"Content-Type: Text/HTML; charset=utf-8\r\n\r\n{}", "unexpected Content-Type"),
             (head + b"Transfer-Encoding: chunked\r\n\r\n40\r\nshort", "sent an unreadable answer"),
             (head + b"Content-Length: 40\r\n\r\nshort", "stopped after 5 of 40 bytes"),
             (b"220 not a web server\r\n", "sent an unreadable answer"),
@@ -2807,12 +2966,20 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         """#5666: the one WinHTTP session uses the proxy set in Windows Settings, not only the
         machine-wide one, and sets no proxy sign-in, certificate exception or own redirects."""
         impl = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
-        self.assertEqual(re.findall(r"\bWinHttpOpen\(user_agent, (\w+), (\w+),\s*(\w+), 0\)", impl),
-                         [("WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY", "WINHTTP_NO_PROXY_NAME",
-                           "WINHTTP_NO_PROXY_BYPASS")])
+        session = re.search(r"static HINTERNET winhttp_open_session\([^)]*\)\s*\{([^}]*)\}",
+                            impl)
+        self.assertIsNotNone(session)
+        assert session is not None
+        self.assertIn("DWORD access = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;", session.group(1))
+        self.assertIn("if (s_winhttp_test_port) access = WINHTTP_ACCESS_TYPE_NO_PROXY;",
+                      session.group(1))
+        self.assertEqual(re.findall(r"\bWinHttpOpen\(user_agent, (\w+), (\w+),\s*(\w+),\s*"
+                                    r"(\w+)\)", impl),
+                         [("access", "WINHTTP_NO_PROXY_NAME", "WINHTTP_NO_PROXY_BYPASS",
+                           "WINHTTP_FLAG_ASYNC")])
         self.assertEqual(len(re.findall(r"\bWinHttpOpen\(", impl)), 1)
         self.assertEqual(re.findall(r"\bWinHttpSetOption\([^;]*?(WINHTTP_OPTION_\w+)", impl),
-                         ["WINHTTP_OPTION_REDIRECT_POLICY"])
+                         ["WINHTTP_OPTION_CONTEXT_VALUE", "WINHTTP_OPTION_REDIRECT_POLICY"])
         self.assertNotIn("WinHttpSetCredentials", impl)
         self.assertIn("redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;", impl)
         setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
@@ -2871,6 +3038,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             "WRITEDATA": "10001", "URL": "10002", "USERAGENT": "10018", "LOW_SPEED_LIMIT": "19",
             "LOW_SPEED_TIME": "20", "HEADERDATA": "10029", "FOLLOWLOCATION": "52",
             "SSL_VERIFYPEER": "64", "SSL_VERIFYHOST": "81", "NOSIGNAL": "99",
+            # The user's own key for one named host (#2810), set for no other request.
+            "HTTPAUTH": "107", "XOAUTH2_BEARER": "10220",
             "CONNECTTIMEOUT_MS": "156", "PROTOCOLS": "181", "SUPPRESS_CONNECT_HEADERS": "265",
             "PROTOCOLS_STR": "10318", "WRITEFUNCTION": "20011", "HEADERFUNCTION": "20079"})
 
@@ -3084,6 +3253,54 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         pstate = (REPO_ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
         self.assertIn("settings->download_cover_art = false;", pstate)
 
+    def test_steam_art_reaches_only_its_two_documented_hosts(self) -> None:
+        header = (REPO_ROOT / "src" / "player" / "steam_art.h").read_text(encoding="utf-8")
+        impl = (REPO_ROOT / "src" / "player" / "steam_art.c").read_text(encoding="utf-8")
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        builder = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
+        pstate = (REPO_ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        hosts = dict(re.findall(r'#define NK_STEAM_ART_(API|IMAGE)_HOST "([^"]*)"', header))
+        self.assertEqual(hosts, {"API": STEAM_ART_API_HOST, "IMAGE": STEAM_ART_IMAGE_HOST})
+        self.assertIn('#define NK_STEAM_ART_API_URL_PREFIX "https://" NK_STEAM_ART_API_HOST "/api/v2/"',
+                      header)
+        self.assertEqual(re.findall(r"https?://[A-Za-z0-9.-]+", impl), [])
+        # The key goes through the one keyed GET, to the API host; the picture's request has none.
+        self.assertEqual(impl.count("package_builder_native_transport_get_with_key("), 1)
+        self.assertRegex(impl, r"package_builder_native_transport_get_with_key\(options, url, "
+                               r"NK_STEAM_ART_API_HOST,\s*key, response\)")
+        self.assertRegex(impl, r'package_builder_native_transport_request\(options, url, '
+                               r'NK_STEAM_ART_IMAGE_HOST, "GET",\s*NULL, NULL, 0u, response\)')
+        self.assertNotIn("get_with_key", main)
+        keyed = builder.split("bool package_builder_native_transport_get_with_key(", 1)[1]
+        keyed = keyed.split("\n}\n", 1)[0]
+        self.assertIn("strchr(key_host, ';')", keyed)
+        self.assertRegex(keyed, r'k_native_request\(options, url, key_host, response, "GET", NULL, '
+                                r"NULL, 0u, false, false,\s*key\)")
+        # Off by default, and one place starts the worker, after the page's own check of the switch
+        # and the key.
+        self.assertIn("settings->steam_artwork = false;", pstate)
+        self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_steam_art_thread", main)), 1)
+        tick = main.split("static void player_steam_art_tick(", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(tick.index("if (nk_steam_art_page_take(page, app->settings.steam_artwork, key,"),
+                        tick.index("SDL_CreateThread(player_steam_art_thread"))
+        # No key ships, and none is printed or logged.
+        for text in (impl, main, pstate):
+            for call in re.findall(r"\b(?:printf|fprintf|player_dev_log_add)\([^;]*;", text):
+                self.assertNotRegex(call, r"\bsteam_art_key\b|\btask(?:\.|->)key\b")
+        setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
+        network_use = setup.split("### Network use", 1)[1].split("\n### ", 1)[0]
+        catalog = (REPO_ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+        consent = "".join(re.findall(r"^#define NK_UI_EN_SETTINGS_STEAM_ART_SEND_\w+ (.+)$", catalog,
+                                     re.MULTILINE))
+        for host in (STEAM_ART_API_HOST, STEAM_ART_IMAGE_HOST):
+            self.assertIn(f"`{host}`", network_use)
+            self.assertIn(host, consent)
+        # Both hosts get the program's name with every request, so the page and the guide name it.
+        agents = re.findall(r'#define NK_STEAM_ART_USER_AGENT "([^"]+)"', header)
+        self.assertEqual(len(agents), 1)
+        self.assertIn(agents[0], consent)
+        self.assertIn(f"`{agents[0]}`", network_use)
+
     def test_achievements_name_only_the_retroachievements_server(self) -> None:
         header = (REPO_ROOT / "src" / "core" / "nk_achievements.h").read_text(encoding="utf-8")
         host = re.search(r'#define NK_ACH_HOST\s+"([^"]*)"', header)
@@ -3176,7 +3393,10 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # Only the token the server answers with is stored, never the form's password. It goes
         # through player_ach_credential_write, to the platform's store (in a UI regression build,
         # the run's memory, #4760).
-        writes = re.findall(r"\b(?:nk_platform|player_ach)_credential_write\([^;]*\);", main)
+        # Steam artwork's key (#2810) has a store entry of its own.
+        writes = [call for call in
+                  re.findall(r"\b(?:nk_platform|player_ach)_credential_write\([^;]*\);", main)
+                  if "k_steam_art_credential_target" not in call]
         self.assertTrue(writes)
         for call in writes:
             self.assertIn("token", call)
@@ -3218,7 +3438,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         shipped = seam[seam.index("#else /* shipped player: the hooks do nothing */"):]
         self.assertIn("static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport"
                       "(void) {\n    return NULL;\n}", shipped)
-        # A UI regression build's seam is the one that answers from files, never NULL: a NULL
+        # A UI regression build answers from files or loopback. A NULL
         # there would send the leg through WinHTTP on Windows (#5286).
         ui_test = (REPO_ROOT / "src" / "player" / "player_ui_test.c").read_text(encoding="utf-8")
         self.assertIn("PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {\n"
@@ -3419,10 +3639,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                           "player_app_open_achievements_card",
                           "player_app_open_achievements_sign_in"])
         self.assertNotRegex(before, r"\bnk_(?:ach|platform)_")
-        # Its one exception is a run that names NK_UI_TEST_ACH_DIR (#4760), and that run neither
-        # connects nor reads the PC's credentials: a UI regression build's leg sends through the
-        # seam that answers from files (test_achievements_use_the_player_native_transport), and
-        # its token store is the run's memory. Only these wrappers reach the platform's store.
+        # NK_UI_TEST_ACH_DIR (#4760) uses files or loopback and an in-memory token store.
+        # Only these wrappers reach the platform's store.
         self.assertIn("if (player_ui_test_active(&run->ui_test) && "
                       "!player_ui_test_achievements_from_files()) {", action)
         seam = (REPO_ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
@@ -3438,8 +3656,10 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             self.assertRegex(wrapper, rf"return PLAYER_UI_TEST_BUILD\s*"
                                       rf"\?\s*player_ui_test_credential_{op}\([^?:]*\)\s*"
                                       rf":\s*nk_platform_credential_{op}\(k_ach_credential_target")
-        self.assertEqual(len(re.findall(r"\bnk_platform_credential_(?:read|write|delete)\(", main)),
-                         3)
+        stores = re.findall(
+            r"\bnk_platform_credential_(?:read|write|delete)\(\s*(k_\w+)", main)
+        self.assertEqual(sorted(stores), ["k_ach_credential_target"] * 3 +
+                         ["k_steam_art_credential_target"] * 3)
         # The queue is one account's, so the user's Sign out discards what is still waiting
         # (nk_ach_sign_out) and rewrites the file; only the switch turned off keeps the records.
         sign_out = main[main.index("static void player_achievements_end_account"):
@@ -3520,6 +3740,12 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             wrapper = wrapper[:wrapper.index("\n}\n")]
             self.assertEqual(CREDENTIAL_STORE_USE.findall(wrapper),
                              [f"nk_platform_credential_{op}"])
+            # Steam artwork's (#2810): a UI regression build takes the file its test names.
+            wrapper = main[main.index(f"static bool player_steam_art_credential_{op}("):]
+            wrapper = wrapper[:wrapper.index("\n}\n")]
+            self.assertRegex(wrapper, rf"return PLAYER_UI_TEST_BUILD\s*"
+                                      rf"\?\s*player_ui_test_steam_art_store_{op}\([^?:]*\)\s*"
+                                      rf":\s*nk_platform_credential_{op}\(k_steam_art_credential_target")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for rel, text in (
@@ -3872,9 +4098,12 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         header = (REPO_ROOT / "src/player/discord_presence.h").read_text(encoding="utf-8")
         self.assertIn(f'#define NK_DISCORD_PIPE_PREFIX "{DISCORD_PIPE_PREFIX}"', header)
         # The local pipe seam opens pipes in this PC's own pipe namespace only, nothing remote.
+        # The game's output pipe (#3750) is the only other one, in the same local namespace.
         win32 = (REPO_ROOT / "src/core/nk_platform_win32.c").read_text(encoding="utf-8")
         pipe_paths = re.findall(r'"(\\\\\\\\[^"]*pipe[^"]*)"', win32)
-        self.assertEqual(pipe_paths, ["\\\\\\\\.\\\\pipe\\\\%s"])
+        self.assertEqual(pipe_paths, ["\\\\\\\\.\\\\pipe\\\\%s",
+                                      "\\\\\\\\.\\\\pipe\\\\nakagawa-game-output-%lu-%ld-%llu"])
+        self.assertIn("PIPE_REJECT_REMOTE_CLIENTS", win32)
         # The pipe's server, whoever created it, may identify the player but never act as it.
         self.assertIn("SECURITY_SQOS_PRESENT", win32)
         self.assertIn("SECURITY_IDENTIFICATION", win32)
@@ -4015,13 +4244,13 @@ class TestCheatDatabaseEgress(unittest.TestCase):
         following = builder.split("bool package_builder_native_transport_get_following(", 1)[1]
         following = following.split("\n}\n", 1)[0]
         self.assertRegex(following, r'k_native_request\(options,\s*url,\s*allowed_hosts,\s*response,'
-                                    r'\s*"GET",\s*NULL,\s*NULL,\s*0u,\s*true,\s*false\)')
+                                    r'\s*"GET",\s*NULL,\s*NULL,\s*0u,\s*true,\s*false,\s*NULL\)')
         # The single request, which News and achievements use, still follows none.
         single = builder.split("bool package_builder_native_transport_request(", 1)[1]
         single = single.split("\n}\n", 1)[0]
         self.assertRegex(single, r'k_native_request\(options,\s*url,\s*allowed_hosts,\s*response,'
                                  r'\s*method,\s*content_type,\s*body,\s*body_size,\s*false,'
-                                 r'\s*false\)')
+                                 r'\s*false,\s*NULL\)')
         self.assertIn("PackageHttpOptions options = {NK_CHEAT_DB_USER_AGENT, job->http_cancel};",
                       main)
 

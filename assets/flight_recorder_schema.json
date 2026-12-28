@@ -90,7 +90,7 @@
               "additionalProperties": false,
               "required": ["kind", "occurrence", "after"],
               "properties": {
-                "kind": {"type": "integer", "minimum": 1, "maximum": 38},
+                "kind": {"type": "integer", "minimum": 1, "maximum": 39},
                 "occurrence": {"type": "integer", "minimum": 1, "maximum": 4294967295},
                 "after": {"type": "integer", "minimum": 0, "maximum": 4095}
               }
@@ -200,7 +200,7 @@
           "schema_version": {"enum": [1, 2, 3, 4, 5, 6, 7, 8]},
           "sequence": {"type": "integer", "minimum": 1},
           "class": {"enum": ["hle", "unsupported", "sched", "prx", "fault", "fatal", "media", "ge", "present", "watch", "service"]},
-          "kind": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Kind 19 is a refused media stream. Kinds 20-27 are GE list enqueue, dequeue, sync, draw sync, stall update, draw, list finish, and GE FINISH command. Kinds 28-29 are SetFrameBuf and successful present. Kind 30 is an SR_NAN_TRAP origin (fault class, never a trigger): arg0 is the guest pc, arg1 packs the domain (1 FPU, 2 VFPU) in bits 0-7, the result (1 NaN, 2 +Inf, 3 -Inf) in bits 8-15 and the destination register in bits 16-23, arg2 is the lane of the first non-finite result word, and arg3 is the VBLANK count. Kind 31 is a watch change (watch class, schema 7): arg0 is the storing pc, arg1 the store address, arg2 packs the store width (bits 0-7) and bit 8, set when every watched byte the store covers had a known earlier value, and arg3 is the stored value. Kinds 32-36 are the life of one import (service class, schema 8): entry, wait, wait end, return, and the end of its thread inside it, after which it never returns. arg0 is the NID, arg1 the calling thread, arg2 the call number, and arg3 the call site pc (entry), the object waited on (wait, 0 for a delay), the outcome in bits 30-31 (0 resumed for another reason such as a due callback, 1 signalled, 2 deadline) over the guest microseconds waited in bits 0-29 (wait end), the returned value (return), or the thread that ended the caller (thread end: the caller itself when it exited, 0 for none). Kind 37 is a problem mark (present class): the person chose Mark a problem here on the pause menu; arg0 is what went wrong (1 sound, 2 picture, 3 controls, 4 something else), arg1 the VBLANK count, arg2 the host milliseconds since the run started (low 32 bits) and arg3 the play mode (0 Authentic, 1 Enhanced, 2 Ace). Kind 38 is a lost graphics device (present class): arg0 numbers the loss in the run and arg1 is 0 when seen, 1 when the graphics were made again, and 2 when that was given up."},
+          "kind": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Kind 19 is a refused media stream. Kinds 20-27 are GE list enqueue, dequeue, sync, draw sync, stall update, draw, list finish, and GE FINISH command. Kinds 28-29 are SetFrameBuf and successful present. Kind 30 is an SR_NAN_TRAP origin (fault class, never a trigger): arg0 is the guest pc, arg1 packs the domain (1 FPU, 2 VFPU) in bits 0-7, the result (1 NaN, 2 +Inf, 3 -Inf) in bits 8-15 and the destination register in bits 16-23, arg2 is the lane of the first non-finite result word, and arg3 is the VBLANK count. Kind 31 is a watch change (watch class, schema 7): arg0 is the storing pc, arg1 the store address, arg2 packs the store width (bits 0-7) and bit 8, set when every watched byte the store covers had a known earlier value, and arg3 is the stored value. Kinds 32-36 are the life of one import (service class, schema 8): entry, wait, wait end, return, and the end of its thread inside it, after which it never returns. arg0 is the NID, arg1 the calling thread, arg2 the call number, and arg3 the call site pc (entry), the object waited on (wait, 0 for a delay), the outcome in bits 30-31 (0 resumed for another reason such as a due callback, 1 signalled, 2 deadline) over the guest microseconds waited in bits 0-29 (wait end), the returned value (return), or the thread that ended the caller (thread end: the caller itself when it exited, 0 for none). Kind 37 is a movie caption that starts (media class): arg0 is the cue's number in the caption file, from 1, arg1 the decoded picture it starts at, and arg2 the decoder's guest address; its words are never recorded. Kind 38 is a problem mark (present class): the person chose Mark a problem here on the pause menu; arg0 is what went wrong (1 sound, 2 picture, 3 controls, 4 something else), arg1 the VBLANK count, arg2 the host milliseconds since the run started (low 32 bits) and arg3 the play mode (0 Authentic, 1 Enhanced, 2 Ace). Kind 39 is a lost graphics device (present class): arg0 numbers the loss in the run and arg1 is 0 when seen, 1 when the graphics were made again, and 2 when that was given up."},
           "arg0": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Event-specific scalar. GE draw: list address; GE list operations: list id; SetFrameBuf/present: framebuffer address."},
           "arg1": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Event-specific scalar. GE draw: command address; enqueue: stall address; SetFrameBuf/present: pixel format."},
           "arg2": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Event-specific scalar. GE draw: primitive type; SetFrameBuf/present: stride."},
@@ -232,10 +232,10 @@
           },
           {
             "if": {"properties": {"kind": {"const": 37}}, "required": ["kind"]},
-            "then": {"properties": {"class": {"const": "present"}}}
+            "then": {"properties": {"class": {"const": "media"}}}
           },
           {
-            "if": {"properties": {"kind": {"const": 38}}, "required": ["kind"]},
+            "if": {"properties": {"kind": {"enum": [38, 39]}}, "required": ["kind"]},
             "then": {"properties": {"class": {"const": "present"}}}
           },
           {
