@@ -1403,6 +1403,9 @@ static int hdr_system_on(void) {
  * whose HDR is off, where taking it would switch or mis-show the display; elsewhere a surface that
  * lists HDR10 is a compositor that shows it. */
 static int hdr_display_on(void) {
+#ifdef SR_VIDEOREC_SELFTEST
+    if (s_test_hdr_stand_in) return 1;   /* the stand-in's display, whatever this PC's shows */
+#endif
 #ifdef _WIN32
     return hdr_system_on();
 #else
@@ -6685,10 +6688,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         const uint64_t present_id = s_present_id + 1u;
         const VkPresentIdKHR pid = { .sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
                                      .swapchainCount = 1, .pPresentIds = &present_id };
-        if (s_present_ids) {
-            pi.pNext = &pid;
-            s_present_id = present_id;
-        }
+        if (s_present_ids) pi.pNext = &pid;
 
         const uint64_t queued_ns = SDL_GetTicksNS();
         VkResult pr = VK_SUCCESS;
@@ -6721,6 +6721,9 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         PresentDisposition disp = classify_present(pr, &did_present, &disp_why);
         if (did_present) {
             s_surface_proven = 1;
+            /* Only a present that was taken uses the id up: after any other comes a new swapchain, or
+             * none, so no swapchain is given one id twice. */
+            s_present_id = present_id;
             shown_presented(queued_ns);
         }
         if (did_present && s_latency_path == SDL3VK_LATENCY_PRESENT_WAIT) s_latency_id = present_id;

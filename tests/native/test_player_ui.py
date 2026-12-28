@@ -18958,7 +18958,7 @@ class NativePlayerUiTests(unittest.TestCase):
                         settings={"online_news": True, "news_area_version": 1},
                         env_extra={"NK_UI_TEST_NEWS_FILE": str(fixture),
                                    "NK_UI_TEST_NEWS_ANSWERS": "1",
-                                   "NK_UI_TEST_NEWS_DELAY_MS": "500"})
+                                   "NK_UI_TEST_NEWS_DELAY_MS": "2000"})
                     trail = self.focus_trail(run)
                     self.assertEqual(trail[trail.index(refresh):], [refresh], "it never leaves Refresh")
                     self.assertEqual(len(self.news_requests(run)), 3, "the press asked again")

@@ -7908,17 +7908,21 @@ static VkResult lat_test_present(VkQueue queue, const VkPresentInfoKHR *info) {
     return vkQueuePresentKHR(queue, &plain);
 }
 
+/* The tries that found no room on the screen: not judged, and counted with the presents not shown. */
+static uint64_t s_lat_test_held;
+
 /* Presents until `judged` of them reached the skip rule or one was skipped; returns how many. */
 static int lat_test_presents(const uint32_t *px, int judged) {
     const uint64_t skipped = s_latency_skipped, samples = s_latency_samples;
-    for (int tries = 0; tries < judged * 8; tries++) {
+    /* A 60 Hz screen takes a frame every 16 ms, and a try waits 2: eight tries a frame were too few there. */
+    for (int tries = 0; tries < judged * 64; tries++) {
         const int r = sdl3vk_present_rgba(px);
         if (s_latency_skipped != skipped || s_latency_samples - samples >= (uint64_t)judged) {
             if (s_latency_skipped != skipped && r != SDL3VK_PRESENT_DISPLAY_BUSY) return -1;
             break;
         }
         if (r != 1 && r != SDL3VK_PRESENT_DISPLAY_BUSY) return -1;
-        if (r != 1) SDL_DelayPrecise(2000000u);
+        if (r != 1) { s_lat_test_held++; SDL_DelayPrecise(2000000u); }
     }
     return (int)(s_latency_samples - samples);
 }
@@ -7946,15 +7950,15 @@ static int sdl3vk_low_latency_selftest(void) {
     int judged = lat_test_presents(px, window - 1);
     const int early = s_latency_skipped != 0;
     const int acquires = s_pace_test_acquires;
-    const uint64_t busy = sdl3vk_present_busy_count();
+    const uint64_t busy = sdl3vk_present_busy_count() - s_lat_test_held;
     judged += lat_test_presents(px, 1);
     if (early || judged != window || s_latency_skipped != 1 || s_pace_test_acquires != acquires ||
-        sdl3vk_present_busy_count() != busy + 1u) {
+        sdl3vk_present_busy_count() - s_lat_test_held != busy + 1u) {
         fprintf(stderr, "low latency: with 2 frames queued, %d present(s) judged, %llu skipped%s, %d "
                         "acquire(s) and %llu counted for the skipped one (want %d, 1, 0, 1)\n",
                 judged, (unsigned long long)s_latency_skipped, early ? " (early)" : "",
                 s_pace_test_acquires - acquires,
-                (unsigned long long)(sdl3vk_present_busy_count() - busy), window);
+                (unsigned long long)(sdl3vk_present_busy_count() - s_lat_test_held - busy), window);
         ok = 0;
     }
     /* The performance HUD has the queue's row, in a box one row taller. */
