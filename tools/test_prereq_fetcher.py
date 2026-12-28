@@ -11,6 +11,7 @@ import errno
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import lzma
 import os
 import re
 from pathlib import Path, PurePosixPath
@@ -1650,6 +1651,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             ("changed", self._tar({**members, "crt.src.tar.zst": b"CRT" + shared + b"COPYING"}, "w:xz")),
             ("extra", self._tar({**members, "extra": b"x"}, "w:xz")),
             ("truncated", packed[:-10]),
+            ("appended", lzma.compress(lzma.decompress(packed) + b"x")),
         ):
             with self.subTest(case=case):
                 with zipfile.ZipFile(path, "w") as archive:

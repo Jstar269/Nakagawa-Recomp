@@ -1651,8 +1651,9 @@ def stage_sources(
 
     Every pinned source file is downloaded into download_cache/sources (or reused
     from it) and checked against its pinned size and SHA-256, then stored unchanged
-    in one zip under a single folder named after the archive, with SOURCES.txt. The
-    archive is verified again, contents included, before returning.
+    in one zip under a single folder named after the archive, with SOURCES.txt; the
+    MinGW-w64 packages go together into _MINGW_ARCHIVE in that folder. The archive is
+    verified again, contents included, before returning.
     """
     manifest_path = Path(manifest_path)
     manifest_bytes = manifest_path.read_bytes()
@@ -1732,7 +1733,8 @@ def verify_source_archive(manifest_path: Path, archive_path: Path) -> dict:
     """Check a corresponding-source archive against the manifest's source pins.
 
     The archive must hold one top-level folder with exactly SOURCES.txt, matching the
-    manifest, and every pinned source file with its pinned size and SHA-256.
+    manifest, and every pinned source file with its pinned size and SHA-256, the
+    MinGW-w64 packages in _MINGW_ARCHIVE.
     """
     manifest_bytes = Path(manifest_path).read_bytes()
     manifest = json.loads(manifest_bytes)
