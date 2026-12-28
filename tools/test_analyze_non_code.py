@@ -1360,9 +1360,12 @@ class PublicFixtureTest(unittest.TestCase):
     # MEM_R32(<stub+4>));` before its call. Only the PRX outputs carry import stubs (display_smoke
     # and production_smoke three each, snapshot one); nothing else in any output differs, and
     # unless SR_INSTRUCTION_TRACE or PERF_AOT_INSTRUCTIONS is set both hooks compile to nothing.
+    # #2172's cells for a resume behind a tail transfer (`rs_frame` and those after it) and their
+    # entry calls move the other cells. They come with no change to this output: on the old and on
+    # the expanded inputs main's codegen and this one write identical files.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "9cb3b2b3305280b4e373f08ca981867c8c4f586756f2961d271c06e8cac3bedc",
-        ("cosim", "exec"): "23056c460be58ae0e83429f372f0182b8a5075ce653a1b64594f66955eaeaa45",
+        ("cosim", "prx"): "dd8c363efb11101a212c6f9f897bd287e2e8abdee5694ce9fe63c8ba50050e45",
+        ("cosim", "exec"): "570841ea164033a341a03beea5c75123a7645148802712e5d13f15ef95e1be54",
         ("display_smoke", "prx"): "410e07d306cb8638788e556a7f77835834ac686b039718c45b6a266a149a6ab3",
         ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
         ("production_smoke", "prx"): "4540e104212f0ee2ff2ef6d10e129c48e61f85edbeb3d8aa06497be3254402b0",

@@ -2648,7 +2648,12 @@ static void test_null_root_probes_user_data_dir(const char *base, char sep,
     make_game(&game, iso_path);
     snprintf(game.disc_id, sizeof(game.disc_id), "TEST00005");
     snprintf(game.title_id, sizeof(game.title_id), "%s", title_id);
+    memset(game.disc_stamp, 'b', 64);
+    memset(game.content_sha1, 'c', 40);
+    memset(game.content_crc32, 'd', 8);
     assert(nk_launch_prepare_session(&session, &game, NULL) == NK_OK);
+    assert(strlen(session.disc_digest) == 112 && session.disc_digest[0] == 'b' &&
+           session.disc_digest[64] == 'c' && session.disc_digest[104] == 'd');
     assert(strstr(session.executable_path, "null_root_user_data") != NULL);
 
     /* Without the runtime both say no. */

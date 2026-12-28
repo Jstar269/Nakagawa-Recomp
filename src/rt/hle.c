@@ -40,6 +40,7 @@
 #include "hle_internal.h"
 #include "../core/nk_shared_helpers.h" /* the output relay (#3750) */
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
+#include "state_direct.h"      /* direct save states: object ids, the import note (#2146) */
 #include "ge_scene.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
 #include "nk_nickname.h" /* the owner_name default: SR_NICKNAME or the neutral one */
@@ -314,6 +315,21 @@ void hle_unlinked_import_forget_locked(uint32_t nid) {
     if (entry) *entry = s_unlinked_imports[--s_unlinked_import_n];
 }
 
+/* A direct save state (state_direct.h) holds them with the modules: without them a loaded run would stop by
+ * name where the saved one goes on. `said` goes with them, as the line is in the saved run's log. */
+void hle_unlinked_imports_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_unlinked_import_n);
+    SR_STATE_FIELD(io, s_unlinked_import_cap);
+    if (io->failed) return;
+    if (s_unlinked_import_n > s_unlinked_import_cap || s_unlinked_import_cap > 0x100000u) {
+        sr_state_fail(io, "%u unlinked imports", s_unlinked_import_n);
+        return;
+    }
+    if (io->loading) free(s_unlinked_imports);
+    s_unlinked_imports = (UnlinkedImport *)hle_state_array(io, s_unlinked_imports, s_unlinked_import_n,
+                                                           s_unlinked_import_cap, sizeof(*s_unlinked_imports));
+}
+
 /* Whether a call of `nid` answers as an unlinked import; says so once for each import. */
 static int unlinked_import_answers(uint32_t nid) {
     hle_lock();
@@ -452,6 +468,7 @@ uint32_t sr_alloc_uid(void) {
     return uid;
 }
 
+
 /* User-partition bump allocator. The kernel hands the game one user partition; the first
  * sceKernelAllocPartitionMemory Low block sits immediately after the loaded module (like
  * PPSSPP's loader, which places it at the module end rather than a round boundary). Starting at
@@ -536,6 +553,7 @@ void user_partition_init(void) {
 }
 Block s_blocks[HLE_MAX_PARTITION_BLOCKS];
 
+
 /* Guest thread stacks are carved by the scheduler from a descending arena that ends at
  * 0x0a000000, the top of the PSP user-RAM span this partition also covers (the runtime's
  * VBLANK stack and nested frames live in kernel RAM). On a PSP, thread stacks come out of the
@@ -579,6 +597,37 @@ static int sr_user_partition_overlaps(uint32_t base, uint32_t end) {
 }
 FreeBlock s_free_blocks[HLE_MAX_FREE_BLOCKS];
 int s_nfree_blocks = 0;
+
+/* Direct save states (state_direct.h): the object ids, and the user partition with its blocks. The
+ * tables are held whole: what an entry past the end still says is part of the comparison of a loaded
+ * process with the one that saved. */
+static uint32_t alloc_max_request(void);
+void hle_kernel_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_uid);   /* first: the gate reads it there */
+    SR_STATE_FIELD(io, s_io_dispatch_epoch);   /* every import counts; asynchronous I/O reads it */
+    SR_STATE_FIELD(io, g_sdk_version);
+    uint32_t most = alloc_max_request();   /* a setting that decides what an allocation answers */
+    SR_STATE_FIELD(io, most);
+    if (!io->failed && most != alloc_max_request())
+        sr_state_fail(io, "SR_ALLOC_MAX is 0x%x, the state's is 0x%x", alloc_max_request(), most);
+    uint8_t begun = s_heap != 0u;
+    SR_STATE_FIELD(io, begun);
+    if (io->failed) return;
+    if (io->loading && begun) user_partition_init();   /* its hooks in the scheduler */
+    if (!begun) return;
+    SR_STATE_FIELD(io, s_heap);
+    SR_STATE_FIELD(io, s_part_top);
+    SR_STATE_FIELD(io, s_heap_base);
+    SR_STATE_FIELD(io, s_heap_last_bump);
+    SR_STATE_FIELD(io, sr_last_alloc_addr);
+    SR_STATE_FIELD(io, s_nblocks);
+    SR_STATE_FIELD(io, s_blocks);
+    SR_STATE_FIELD(io, s_nfree_blocks);
+    SR_STATE_FIELD(io, s_free_blocks);
+    if (!io->failed && (s_heap == 0u || s_heap_base > s_heap || s_nblocks < 0 || s_nblocks > HLE_MAX_PARTITION_BLOCKS ||
+                        s_nfree_blocks < 0 || s_nfree_blocks > HLE_MAX_FREE_BLOCKS))
+        sr_state_fail(io, "the user partition's bounds or counts are not one's");
+}
 
 /* Every path that needs one more free range than the host table holds stops the run by name here.
  * Dropping a freed range would lose its memory for the rest of the run, and refusing an allocation
@@ -720,18 +769,21 @@ static uint32_t s_alloc_max_req = 0;
 #ifdef SR_HLE_THREAD_SELFTEST
 void sr_hle_test_alloc_env_reset(void) { s_alloc_guard = -1; s_alloc_max_req = 0; }
 #endif
-
-uint32_t alloc_block(uint32_t size) {
-    if (s_alloc_guard < 0)
-        s_alloc_guard = getenv("SR_ALLOC_GUARD") ? (getenv("SR_ALLOC_GUARD")[0] != '0' ? 1 : 0) : 1;
-    const int guard = s_alloc_guard;
+static uint32_t alloc_max_request(void) {
     if (!s_alloc_max_req) {
         const char *em = getenv("SR_ALLOC_MAX");
         /* Retail requests 0x01340000 bytes for UserSbrk. Partition bounds are
          * the default authority; SR_ALLOC_MAX is only an optional stricter cap. */
         s_alloc_max_req = em ? (uint32_t)strtoul(em, NULL, 16) : 0xFFFFFFFFu;
     }
-    const uint32_t max_req = s_alloc_max_req;
+    return s_alloc_max_req;
+}
+
+uint32_t alloc_block(uint32_t size) {
+    if (s_alloc_guard < 0)
+        s_alloc_guard = getenv("SR_ALLOC_GUARD") ? (getenv("SR_ALLOC_GUARD")[0] != '0' ? 1 : 0) : 1;
+    const int guard = s_alloc_guard;
+    const uint32_t max_req = alloc_max_request();
     user_partition_init();
 
     if (size == 0 || size > max_req) {
@@ -2550,6 +2602,62 @@ uint32_t sreg_systemparam_int(uint32_t id) {
     return systemparam_int_value(id);
 }
 
+/* ---- direct save states (state_direct.h): the system registry ----
+ *
+ * Its settings are the host's, as for any run, so a state holds none of them: only the program's handles
+ * and a SHA-256 of the entries' identities, order and names, which those handles go by. */
+
+int hle_registry_state_possible(char *why, size_t cap) {
+    if (!s_sreg_dirty) return 1;
+    snprintf(why, cap, "the program has changed the system registry and not written it");
+    return 0;
+}
+
+static void sreg_shape_digest(uint8_t digest[32]) {
+    struct { int32_t parent; uint32_t seq; uint16_t id; uint8_t type, flags; char name[SREG_NAME_BYTES]; } *shape;
+    memset(digest, 0, 32u);
+    shape = calloc(SREG_MAX_NODES + 1u, sizeof *shape);
+    if (!shape) return;
+    for (uint32_t i = 0; i < SREG_MAX_NODES; i++) {
+        const SregNode *n = &s_sreg_nodes[i];
+        shape[i].parent = n->parent;
+        shape[i].seq = n->seq;
+        shape[i].id = n->id;
+        shape[i].type = n->type;
+        shape[i].flags = n->flags;
+        memcpy(shape[i].name, n->name, sizeof shape[i].name);
+    }
+    shape[SREG_MAX_NODES].seq = s_sreg_seq;
+    shape[SREG_MAX_NODES].id = s_sreg_next_id;
+    sr_vfpu_sha256((const uint8_t *)shape, (SREG_MAX_NODES + 1u) * sizeof *shape, digest);
+    free(shape);
+}
+
+void hle_registry_state_walk(SrStateIo *io) {
+    static const uint8_t none[32];
+    uint8_t digest[32], held[32];
+    sreg_ensure_loaded();   /* the calendar's walk asks it for the time zone, which would load it after this one */
+    int32_t loaded = s_sreg_loaded;
+    SR_STATE_FIELD(io, loaded);
+    if (!io->failed && loaded) {
+        sreg_ensure_loaded();
+        sreg_shape_digest(digest);
+        memcpy(held, digest, sizeof held);
+        sr_state_bytes(io, held, sizeof held);
+        if (!io->failed && (memcmp(held, digest, sizeof held) != 0 || memcmp(digest, none, sizeof none) == 0))
+            sr_state_fail(io, "the system registry here is not the one it was saved with");
+    }
+    SR_STATE_FIELD(io, s_sreg_reg);
+    SR_STATE_FIELD(io, s_sreg_cat);
+    for (uint32_t i = 0; i < SREG_REG_SLOTS && !io->failed; i++)
+        if (s_sreg_reg[i].open > 1u || (s_sreg_reg[i].open && !loaded))
+            sr_state_fail(io, "registry handle %u is not one an open leaves", i);
+    for (uint32_t i = 0; i < SREG_CAT_SLOTS && !io->failed; i++)
+        if (s_sreg_cat[i].open > 1u || s_sreg_cat[i].node < 0 || s_sreg_cat[i].node >= (int)SREG_MAX_NODES ||
+            (s_sreg_cat[i].open && !loaded))
+            sr_state_fail(io, "registry category %u is not one an open leaves", i);
+}
+
 #ifdef SR_HLE_THREAD_SELFTEST
 /* Drop the live registry and every handle, as a new process starts: the next sceReg call or
  * system-param read loads the defaults and the overlay file again. */
@@ -2769,6 +2877,52 @@ VplPool *vpl_lookup(uint32_t uid) {
     return NULL;
 }
 
+/* The wait of sceKernelWaitThreadEnd[CB] once its record stands. `restored`: a direct save state put
+ * the thread back inside the block, which has just ended; the record and the deadline are with it. */
+static uint32_t thread_end_wait(CpuState *s, SrWaitHandle invocation, uint64_t deadline, int is_cb,
+                                int restored) {
+    const uint32_t uid = A0, toptr = A1;
+    const uint32_t self = sched_current_uid();
+    uint32_t status = 0u;
+    for (;;) {
+        int expired;
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            expired = sched_finish_parked_wait_block(toptr != 0u, words, &invocation);
+            deadline = words[0];
+            restored = 0;
+        } else {
+            if (sched_wait_take_result(invocation, &status)) break;
+            if (is_cb && sr_thread_has_pending_callbacks(self)) {
+                sched_wait_callback(invocation, 1);
+                sr_thread_dispatch_callbacks();
+                sched_wait_callback(invocation, 0);
+                if (sched_wait_take_result(invocation, &status)) break;
+            }
+            status = sched_thread_exit_status(uid);
+            if (status != 0x800201A4u) break;
+            uint32_t remaining = 0u;
+            if (toptr) {
+                sched_vtime_refresh();
+                uint64_t now = sched_vtime_us();
+                if (now >= deadline) { status = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
+                remaining = (uint32_t)(deadline - now);
+            }
+            sched_set_current_wait_kind(9); /* PSP-HLE-THREAD-TIME-001 tt-wait-wakeup */
+            sched_park_next_block(SR_PARK_JOIN, deadline, 0u);
+            expired = sched_wait_block(invocation, remaining, toptr != 0u);
+        }
+        if (sched_wait_take_result(invocation, &status)) break;
+        if (expired) { status = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
+    }
+    if (toptr) {
+        /* PSP-HLE-THREAD-TIME-001: tt-cb-target-ends-inside, tt-cb-timeout-inside, tt-wait-suspend. */
+        sched_vtime_refresh();
+        MEM_W32(toptr, sched_wait_time_left(invocation));
+    }
+    (void)sched_wait_finish(invocation);
+    return status;
+}
 uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
     uint32_t uid = A0, toptr = A1;
     uint32_t self = sched_current_uid();
@@ -2807,35 +2961,10 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
      * allow this target to exit/delete before this invocation first blocks. */
     SrWaitHandle invocation = sched_wait_begin_join(uid, deadline, is_cb);
     if (!invocation) return 0x80020190u;
-    for (;;) {
-        if (sched_wait_take_result(invocation, &status)) break;
-        if (is_cb && sr_thread_has_pending_callbacks(self)) {
-            sched_wait_callback(invocation, 1);
-            sr_thread_dispatch_callbacks();
-            sched_wait_callback(invocation, 0);
-            if (sched_wait_take_result(invocation, &status)) break;
-        }
-        status = sched_thread_exit_status(uid);
-        if (status != 0x800201A4u) break;
-        uint32_t remaining = 0u;
-        if (toptr) {
-            sched_vtime_refresh();
-            uint64_t now = sched_vtime_us();
-            if (now >= deadline) { status = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
-            remaining = (uint32_t)(deadline - now);
-        }
-        sched_set_current_wait_kind(9); /* PSP-HLE-THREAD-TIME-001 tt-wait-wakeup */
-        int expired = sched_wait_block(invocation, remaining, toptr != 0u);
-        if (sched_wait_take_result(invocation, &status)) break;
-        if (expired) { status = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
-    }
-    if (toptr) {
-        /* PSP-HLE-THREAD-TIME-001: tt-cb-target-ends-inside, tt-cb-timeout-inside, tt-wait-suspend. */
-        sched_vtime_refresh();
-        MEM_W32(toptr, sched_wait_time_left(invocation));
-    }
-    (void)sched_wait_finish(invocation);
-    return status;
+    return thread_end_wait(s, invocation, deadline, is_cb, 0);
+}
+uint32_t hle_thread_end_wait_restored(CpuState *s, int is_cb) {
+    return thread_end_wait(s, 0u, 0u, is_cb, 1);
 }
 
 /* Forward declaration for nested-frame guest execution. */
@@ -2964,10 +3093,13 @@ void var_owner_remove(uint32_t owner) {
         }
         s_var_links[kept++] = link;
     }
+    /* What is left behind the end goes too: two runs in one state then hold the same bytes. */
+    memset(&s_var_links[kept], 0, (s_var_link_count - kept) * sizeof s_var_links[0]);
     s_var_link_count = kept;
     kept = 0;
     for (unsigned i = 0; i < s_var_export_count; i++)
         if (s_var_exports[i].owner != owner) s_var_exports[kept++] = s_var_exports[i];
+    memset(&s_var_exports[kept], 0, (s_var_export_count - kept) * sizeof s_var_exports[0]);
     s_var_export_count = kept;
     for (unsigned i = 0; i < s_var_link_count; i++) {
         SrVarLink *link = &s_var_links[i];
@@ -3340,18 +3472,13 @@ void utility_dialogs_reset_locked(void) {
     UtilityDialog *const dialogs[] = { &s_msg_dialog, &s_net_dialog, &s_gamedata_dialog,
                                        &s_sharing_dialog };
     s_dlg_status = 0;
-    s_dlg_param = 0u;
+    s_dlg_param = s_dlg_param_size = 0u;
     s_dlg_result = 0u;
     s_dlg_work_started = s_dlg_work_done = 0u;
     s_dlg_generation++;
     for (size_t i = 0; i < sizeof(dialogs) / sizeof(dialogs[0]); i++) {
         UtilityDialog *d = dialogs[i];
-        d->param = 0u;
-        d->result = 0u;
-        d->default_answer = 0u;
-        d->generation++;
-        d->status = 0;
-        d->work_started = d->work_done = d->aborted = d->updates = d->adhoc_pending = 0u;
+        *d = (UtilityDialog){.kind = d->kind, .generation = d->generation + 1u};
     }
     s_utility_slot = UTILITY_SLOT_NONE;
     hle_htmlviewer_reset_locked();
@@ -3745,6 +3872,14 @@ static void vtimer_service_one(uint32_t only) {
     else t->schedule = scheduled + (delay < VTIMER_MIN_DELAY_US ? VTIMER_MIN_DELAY_US : delay);
 }
 
+/* Direct save states (state_direct.h). No handler runs at a save point (sched_state_quiet). */
+void hle_vtimer_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_vtimers);
+    for (int i = 0; i < VTIMER_MAX && !io->failed; i++)
+        if (memchr(s_vtimers[i].name, 0, sizeof s_vtimers[i].name) == NULL)
+            sr_state_fail(io, "a VTimer's name does not end");
+}
+
 /* The console's time zone and daylight-saving setting (#1382). It is a console setting, never the
  * host process timezone, and it lives in the one retained system profile: the virtual system
  * registry keys /CONFIG/DATE/time_zone_offset and /CONFIG/DATE/summer_time, which
@@ -3827,6 +3962,20 @@ uint64_t rtc_now_tick(void) {
 uint64_t rtc_start_midnight_tick(void) {
     (void)rtc_now_tick(); /* the first read sets it */
     return s_rtc_start_midnight;
+}
+
+/* Direct save states (state_direct.h): the calendar goes on from the date the state was taken at. The
+ * profile's time zone is no state: another one is refused, because the program may have computed with it. */
+void hle_rtc_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_rtc_epoch_tick);
+    SR_STATE_FIELD(io, s_rtc_last_tick);
+    SR_STATE_FIELD(io, s_rtc_epoch_initialized);
+    SR_STATE_FIELD(io, s_rtc_start_midnight);
+    const int64_t here = psp_profile_local_offset_minutes(NULL, NULL);
+    int64_t offset = here;
+    SR_STATE_FIELD(io, offset);
+    if (!io->failed && offset != here)
+        sr_state_fail(io, "the time zone is %lld minutes from UTC, the state's %lld", (long long)here, (long long)offset);
 }
 
 /* ---- IoFileMgrForUser: file IO from the game ISO (src/rt/iso.c) ---- */
@@ -5207,6 +5356,27 @@ static void hle_syscall_return(CpuState *s, uint32_t ret) {
     s->r[2] = ret;
 }
 
+void (*sr_import_note)(uint32_t nid);
+
+/* What a kernel call leaves in the caller's registers once its handler has answered `ret`. */
+static void hle_import_answer(CpuState *s, uint32_t nid, const char *name, uint32_t ret) {
+    ge_enqueue_trace_note_hle(s, nid, name);
+    hle_syscall_return(s, ret);
+}
+
+/* The rest of sr_syscall for a thread a direct state restored inside this import: the handler's
+ * frame is gone and `ret` is what it would have returned. An import runs inside no other, so the
+ * outer import state is none. */
+void sr_hle_import_finish_restored(CpuState *s, uint32_t nid, uint32_t ret) {
+    HleEntry *e = hle_find_import(nid);
+    if (e) hle_note_success_exception(e);
+    hle_import_answer(s, nid, e ? e->name : NULL, ret);
+    sched_note_import_return(nid, ret);
+    sr_rt_phase = SR_RT_PHASE_OTHER;
+    sr_import_active = 0;
+    sr_import_nid = 0u;
+}
+
 /* One import's service records (#5330): its own call and the one around it. The call keeps the
  * caller's uid from the entry, because a callback or a handler can leave another thread current
  * by the time the import returns. */
@@ -5311,6 +5481,9 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         sr_import_nid = import_nid_saved;
         return ret;
     }
+    /* Not for an export of a started module, which is guest code whose own imports come here, nor for an
+     * unlinked import, which runs no handler and whose table a direct state holds. */
+    if (__builtin_expect(sr_import_note != NULL, 0)) sr_import_note(nid);
     if (!e) {
         sr_flight_unsupported_fatal(nid, sched_current_uid(), s->pc);
         {
@@ -5349,8 +5522,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         ret = e->fn(s);
         hle_note_success_exception(e);
     }
-    ge_enqueue_trace_note_hle(s, nid, e->name);
-    hle_syscall_return(s, ret);
+    hle_import_answer(s, nid, e->name, ret);
     if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
     if (service.open) hle_service_close(&service, ret);
     if (e->unsupported_error) {

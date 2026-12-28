@@ -21,6 +21,9 @@
 
 #define NK_ISO_NO_PLAYER_EXTRAS 1
 #include "../core/nk_iso.c"
+#define NK_DISC_HASH_ONLY
+#include "../core/nk_disc_verify.c"
+#undef NK_DISC_HASH_ONLY
 
 #define ISO_PUBLIC_IMPL 1
 #include "iso_internal.h"
@@ -127,7 +130,17 @@ void iso_forget_folders(void) {
     for (size_t i = 0; i < ISO_KEPT_FOLDERS; i++) iso_folder_free(&s_folders[i]);
 }
 
+/* Owned by the mounted reader, under the same lock as reads and remounts. */
+static struct {
+    NkSha1 sha;
+    uint32_t crc;
+    uint64_t offset;
+    int status;
+    uint8_t digest[32];
+} s_image_hash;
+
 static void iso_clear_image(void) {
+    memset(&s_image_hash, 0, sizeof s_image_hash);
     if (s_overlay) {
         /* Its positions belong to the image that is going away. */
         fprintf(stderr, "ISO_OVERLAY_DROPPED: the disc image changed, so its file patches are off\n");
@@ -343,6 +356,63 @@ static int ensure_reader_locked(void) {
         return 0;
     }
     return iso_init_locked();
+}
+
+static int iso_verified_digest(void) {
+    const char *known = getenv("SR_DISC_DIGEST");
+    char stamp[65];
+    if (!known || strlen(known) != 112 || strspn(known, "0123456789abcdef") != 112 ||
+        !disc_stamp(s_reader->f, stamp) || strncmp(known, stamp, 64)) return 0;
+    for (unsigned i = 0; i < 24; i++) {
+        char pair[3] = {known[64 + 2*i], known[65 + 2*i], 0};
+        s_image_hash.digest[i] = (uint8_t)strtoul(pair, NULL, 16);
+    }
+    return 1;
+}
+
+int iso_digest(enum IsoDigestMode mode, uint8_t out[32]) {
+    ISO_LOCK();
+    if (!s_reader) {
+        const char *path = getenv("PSP_ISO");
+        if (!path || !*path) {
+            if (out) memset(out, 0, 32);
+            ISO_UNLOCK();
+            return 1;
+        }
+        if (ensure_reader_locked() != 0) {
+            ISO_UNLOCK();
+            return -1;
+        }
+    }
+    const uint64_t size = nk_iso_reader_file_size(s_reader);
+    if (!s_image_hash.offset && !s_image_hash.status && iso_verified_digest()) s_image_hash.status = 1;
+    while (!s_image_hash.status && mode != ISO_CACHED) {
+        static uint8_t chunk[128 * 1024];
+        uint64_t left = size - s_image_hash.offset;
+        uint32_t n = left > sizeof chunk ? sizeof chunk : (uint32_t)left;
+        if (nk_iso_reader_read(s_reader, 0, s_image_hash.offset, chunk, n) != (int)n) {
+            s_image_hash.status = -1;
+            break;
+        }
+        if (!s_image_hash.offset) nk_sha1_init(&s_image_hash.sha);
+        nk_sha1_update(&s_image_hash.sha, chunk, n);
+        s_image_hash.crc = nk_crc32_update(s_image_hash.crc, chunk, n);
+        s_image_hash.offset += n;
+        if (s_image_hash.offset == size) {
+            nk_sha1_finish(&s_image_hash.sha, s_image_hash.digest);
+            for (unsigned i = 0; i < 4; i++)
+                s_image_hash.digest[23-i] = (uint8_t)(s_image_hash.crc >> (8*i));
+            s_image_hash.status = 1;
+        }
+        if (mode == ISO_STEP) break;
+    }
+    int status = s_image_hash.status;
+    if (status == 1 && out) {
+        memcpy(out, s_image_hash.digest, 24);
+        memcpy(out + 24, &size, 8);
+    }
+    ISO_UNLOCK();
+    return status;
 }
 
 int iso_init(void) {
