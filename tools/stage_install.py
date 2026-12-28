@@ -236,6 +236,28 @@ def export_source(repo: Path, destination: Path, revision: str = "HEAD") -> str:
     return returned
 
 
+#: The player's fonts, music and disc list, by file type. A package holds each once, in ``bin/assets``, where a
+#: build from its ``source/`` finds them too (mk/housekeeping.mk). Their licences and other texts stay in both.
+ASSET_ONCE_SUFFIXES = (".ogg", ".ttf", ".zip")
+
+
+def assets_held_twice(layout: Path) -> list[Path]:
+    """The asset files of a layout's ``source/`` that its ``bin/assets`` holds too."""
+    return [layout / "source" / shipped.relative_to(layout / "bin")
+            for shipped in sorted((layout / "bin" / "assets").rglob("*"))
+            if shipped.suffix in ASSET_ONCE_SUFFIXES
+            and (layout / "source" / shipped.relative_to(layout / "bin")).is_file()]
+
+
+def keep_assets_once(layout: Path) -> int:
+    """Take each of them that is the same file, byte for byte, out of ``source/`` (#5987); return how many."""
+    same = [copy for copy in assets_held_twice(layout)
+            if sha256_file(copy) == sha256_file(layout / "bin" / copy.relative_to(layout / "source"))]
+    for copy in same:
+        copy.unlink()
+    return len(same)
+
+
 PLAYER_BUILD_BUILT_FOR = "BUILT_FOR"
 PLAYER_BUILD_BUILT_FOR_OTHER = "BUILT_FOR_OTHER"
 PLAYER_BUILD_UNKNOWN = "UNKNOWN"
@@ -467,6 +489,7 @@ def stage_install(dest: Path, player: Path, *, repo: Path = ROOT,
                 raise InstallError(f"INSTALL_RUNTIME_STAGE_FAILED: {exc}") from exc
             runtime_stage = "STAGED"
         commit = export_source(repo, stage / "source", commit)
+        keep_assets_once(stage)
         (stage / "nakagawa.ico").write_bytes(app_icon())
         record = {
             "schema_version": SCHEMA_VERSION,
@@ -1818,6 +1841,9 @@ def _prepare_portable(stage: Path, out: Path, kind: str, *, verify_runtime, expe
             verify_runtime(bin_dir)
     except stage_runtime_dlls.StageError as exc:
         raise InstallError(f"PORTABLE_RUNTIME_UNVERIFIED: {exc}") from exc
+    if twice := assets_held_twice(stage):
+        raise InstallError(f"PORTABLE_ASSET_TWICE: bin/ holds {twice[0].relative_to(stage).as_posix()} too; "
+                           "--assets-once leaves it out of source/ when it is the same file")
     if artifact_reference is None:
         raise InstallError("PORTABLE_ARTIFACT_REFERENCE_REQUIRED: supply an independent release reference")
     partial = out.with_name(out.name + ".part")
@@ -2391,6 +2417,9 @@ def main(argv=None) -> int:
                         help="install folder outside the source tree")
     parser.add_argument("--stage-release-docs", nargs=2, metavar=("LAYOUT", "VERSION"),
                         help="stage the Windows release notes and check the packaged pages offline")
+    parser.add_argument("--assets-once", type=Path, metavar="LAYOUT",
+                        help="instead of installing, take the fonts, the music and the disc list out of a release "
+                             "layout's source/, where its bin/assets holds the same files")
     parser.add_argument("--portable-zip", type=Path,
                         help="instead of installing, write this reproducible portable ZIP from "
                              "--zip-stage")
@@ -2466,6 +2495,15 @@ def main(argv=None) -> int:
         try:
             stage_release_docs(Path(layout), version)
         except (InstallError, OSError, UnicodeError) as exc:
+            print(f"stage_install: FAIL: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if args.assets_once is not None:
+        if len(sys.argv[1:] if argv is None else argv) != 2:
+            parser.error("--assets-once takes only the layout")
+        try:
+            print(f"stage_install: {keep_assets_once(args.assets_once.resolve())} second copies left out of source/")
+        except (InstallError, OSError) as exc:
             print(f"stage_install: FAIL: {exc}", file=sys.stderr)
             return 1
         return 0

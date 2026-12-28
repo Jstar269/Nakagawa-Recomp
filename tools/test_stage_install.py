@@ -3785,6 +3785,110 @@ class ReleaseDocsTests(unittest.TestCase):
                 page.write_bytes(original)
 
 
+class AssetsOnceTests(unittest.TestCase):
+    """A package holds the player's fonts, music and disc list once, in bin/assets (#5987). That a game build
+    finds them there is tools/test_asset_index_c.py's to test (PackagedFontSourceTests)."""
+
+    layout: Path
+    before: dict[str, str]
+    after: dict[str, str]
+    printed: str
+
+    @staticmethod
+    def _digests(folder: Path) -> dict[str, str]:
+        return {path.relative_to(folder).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in folder.rglob("*") if path.is_file()}
+
+    @staticmethod
+    def _stage_assets(target: Path, repo_root: Path) -> list[str]:
+        return stage_runtime_dlls.stage_runtime_dlls(target, roots=[], search_dirs=[], env={}, notices=False,
+                                                     include_ui_fonts=True, repo_root=repo_root)
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.layout = Path(temp.name) / "a package"
+        stage_install.export_source(stage_install.ROOT, cls.layout / "source")
+        cls._stage_assets(cls.layout / "bin", stage_install.ROOT)
+        cls.before = cls._digests(cls.layout / "source")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = stage_install.main(["--assets-once", str(cls.layout)])
+        assert code == 0
+        cls.printed = output.getvalue()
+        cls.after = cls._digests(cls.layout / "source")
+
+    def test_only_second_copies_leave_source_and_every_licence_stays(self):
+        gone = {name: digest for name, digest in self.before.items() if name not in self.after}
+        self.assertEqual({**gone, **self.after}, self.before)
+        shipped = self._digests(self.layout / "bin")
+        self.assertEqual(gone, {name: digest for name, digest in shipped.items()
+                                if name.endswith((".ogg", ".ttf", ".zip"))})
+        self.assertEqual({Path(name).suffix for name in gone}, {".ogg", ".ttf", ".zip"})
+        self.assertIn(f"{len(gone)} second copies", self.printed)
+        for text in ("fonts/ui/geist/OFL.txt", "fonts/ui/manifest.json", "music/launcher/PROVENANCE.md",
+                     "redump/PROVENANCE.md"):
+            self.assertIn(f"assets/{text}", self.after)
+
+    def test_a_player_built_from_the_package_gets_them_all(self):
+        player = self.layout.parent / "player"
+        self._stage_assets(player, self.layout / "source")
+        self.assertEqual(self._digests(player), self._digests(self.layout / "bin"))
+
+    def test_an_install_holds_them_once_too(self):
+        root = self.layout.parent / "install"
+        repo = _fixture_repo(root)
+        _add_player_assets(repo)
+        for command in (["add", "-A"], ["commit", "-q", "-m", "assets"]):
+            subprocess.run(["git", "-C", str(repo), *command], check=True, env=_fixture_git_env(), capture_output=True)
+        player = root / "nakagawa_player.exe"
+        player.write_bytes(b"player")
+        for _update in range(2):
+            stage_install.stage_install(root / "dest", player, repo=repo, stage_dlls=_nested_stager)
+            self.assertEqual(stage_install.assets_held_twice(root / "dest"), [])
+            self.assertTrue((root / "dest" / "bin" / stage_runtime_dlls.LAUNCHER_MUSIC_TRACK).is_file())
+            self.assertFalse((root / "dest" / "source" / stage_runtime_dlls.LAUNCHER_MUSIC_TRACK).exists())
+            self.assertTrue((root / "dest" / "source" / "assets" / "redump" / "PROVENANCE.md").is_file())
+
+    def test_a_package_that_holds_an_asset_twice_is_refused_and_another_file_is_kept(self):
+        root = self.layout.parent / "twice"
+        stage = _make_stage(root, reverse=False, mtime=1_700_000_000)
+        for folder in ("bin", "source"):
+            for name in ("same.ttf", "other.ttf"):
+                path = stage / folder / "assets" / "fonts" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"same" if name == "same.ttf" else folder.encode())
+        def pack() -> None:
+            stage_install.write_portable_zip(stage, root / "out.zip", source_date_epoch=_EPOCH,
+                                             verify_runtime=_no_runtime_check,
+                                             artifact_reference=_reference_pins(stage, root / "pins.json"))
+        with self.assertRaisesRegex(stage_install.InstallError,
+                                    "PORTABLE_ASSET_TWICE: bin/ holds source/assets/fonts/other.ttf too"):
+            pack()
+        self.assertEqual(stage_install.keep_assets_once(stage), 1)
+        self.assertFalse((stage / "source" / "assets" / "fonts" / "same.ttf").exists())
+        self.assertTrue((stage / "source" / "assets" / "fonts" / "other.ttf").is_file())
+        with self.assertRaisesRegex(stage_install.InstallError, "PORTABLE_ASSET_TWICE"):
+            pack()
+        (stage / "source" / "assets" / "fonts" / "other.ttf").unlink()
+        pack()
+
+    def test_the_recipe_audits_the_whole_source_before_it_takes_them_out(self):
+        recipe = (TOOLS.parent / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
+        layout = recipe.split("function New-WindowsReleaseLayout", 1)[1].split("\n}\n", 1)[0]
+        audit = "python tools/publish_audit.py --candidate-root $Source --candidate-tree --public-scope --provenance-"
+        steps = [f"{audit}ledger $TrustedLedger\n    if ($LASTEXITCODE -ne 0) {{ throw",
+                 f"{audit}self-consistency\n    if ($LASTEXITCODE -ne 0) {{ throw",
+                 "python tools/stage_install.py --assets-once $Layout\n    if ($LASTEXITCODE -ne 0) { throw",
+                 "python tools/stage_install.py --stage-release-docs $Layout $Version\n"]
+        places = [layout.find(step) for step in steps]
+        self.assertNotIn(-1, places)
+        self.assertEqual(places, sorted(places))
+        linux = recipe.split("### Linux archive", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("python3 tools/stage_install.py --assets-once <layout>", linux)
+
+
 class ReleaseAssetContractTests(unittest.TestCase):
     """One player archive per platform, with the installer as a ranked exception (#1876)."""
 

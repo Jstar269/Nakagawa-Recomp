@@ -2685,12 +2685,16 @@ class TestPlayerPackageRoute(unittest.TestCase):
         bundle record's version, so a build that reached any other toolchain fails.
         """
         import stage_install
+        import stage_runtime_dlls
 
         staged = self.require_release_prereqs()
         release = self.root / "release"
         (release / "bin").mkdir(parents=True)
         shutil.copy2(self.player, release / "bin" / self.player.name)
         stage_install.export_source(ROOT, release / "source")
+        # The ZIP holds the fonts once, beside the player, and the build finds them there (#5987).
+        stage_runtime_dlls.stage_ui_font_assets(release / "bin")
+        self.assertGreater(stage_install.keep_assets_once(release), 0)
         prereqs = release / "prereqs"
         shutil.copytree(staged, prereqs)
         toolchain_bin = prereqs / "msys64" / "ucrt64" / "bin"

@@ -281,7 +281,7 @@ def resolve_dll_closure(
 
 def stage_ui_font_assets(target_dir: Path, *, repo_root: Path = ROOT) -> list[str]:
     """Copy the pinned UI font bundle beside an opt-in player build."""
-    source_root = repo_root / "assets" / "fonts" / "ui"
+    source_root = _player_assets(repo_root) / "assets" / "fonts" / "ui"
     destination_root = target_dir / "assets" / "fonts" / "ui"
     if not source_root.is_dir():
         raise StageError(f"UI_FONT_ASSETS_MISSING: expected {source_root}")
@@ -316,9 +316,18 @@ def stage_ui_font_assets(target_dir: Path, *, repo_root: Path = ROOT) -> list[st
 LAUNCHER_MUSIC_TRACK = Path("assets") / "music" / "launcher" / "ChillLofi.ogg"
 
 
+def _player_assets(repo_root: Path) -> Path:
+    """The folder whose ``assets`` holds the player's fonts, music and disc list: the checkout, or for a
+    release package's ``source/``, which leaves them out, the package's ``bin/`` (#5987)."""
+    packaged = repo_root.parent / "bin"
+    if (packaged / LAUNCHER_MUSIC_TRACK).is_file() and not (repo_root / LAUNCHER_MUSIC_TRACK).is_file():
+        return packaged
+    return repo_root
+
+
 def stage_launcher_music(target_dir: Path, *, repo_root: Path = ROOT) -> list[str]:
     """Copy the launcher music's track beside an opt-in player build, with its fonts."""
-    source = repo_root / LAUNCHER_MUSIC_TRACK
+    source = _player_assets(repo_root) / LAUNCHER_MUSIC_TRACK
     destination = target_dir / LAUNCHER_MUSIC_TRACK
     if not source.is_file():
         raise StageError(f"LAUNCHER_MUSIC_MISSING: expected {source}")
@@ -341,7 +350,7 @@ def stage_redump_list(target_dir: Path, *, repo_root: Path = ROOT) -> list[str]:
     the user has imported no list (``src/core/nk_disc_verify.h``). The folder's
     ``PROVENANCE.md`` goes with it, so the copy keeps its source and pin.
     """
-    source_root = repo_root / "assets" / "redump"
+    source_root = _player_assets(repo_root) / "assets" / "redump"
     destination_root = target_dir / "assets" / "redump"
     if not (source_root / "redump-psp.zip").is_file():
         raise StageError(f"REDUMP_LIST_MISSING: expected {source_root / 'redump-psp.zip'}")

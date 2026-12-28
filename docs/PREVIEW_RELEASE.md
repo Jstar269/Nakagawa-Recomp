@@ -348,6 +348,14 @@ function New-WindowsReleaseLayout([string]$Layout) {
         throw 'Export metadata is outside the source export folder.'
     }
     Remove-Item -LiteralPath $ExportGit -Recurse -Force
+    # Audit the exact exported bytes (#293), then take out of source/ the fonts, the music and the disc list,
+    # which bin/assets holds too (#5987). A build from source/ finds them there.
+    python tools/publish_audit.py --candidate-root $Source --candidate-tree --public-scope --provenance-ledger $TrustedLedger
+    if ($LASTEXITCODE -ne 0) { throw 'Publication audit (trusted ledger) failed.' }
+    python tools/publish_audit.py --candidate-root $Source --candidate-tree --public-scope --provenance-self-consistency
+    if ($LASTEXITCODE -ne 0) { throw 'Publication audit (self-consistency) failed.' }
+    python tools/stage_install.py --assets-once $Layout
+    if ($LASTEXITCODE -ne 0) { throw 'Taking the second copies of the assets out of source/ failed.' }
     python tools/stage_install.py --stage-release-docs $Layout $Version
     if ($LASTEXITCODE -ne 0) { throw 'Staging or checking the release pages failed.' }
 }
@@ -470,7 +478,7 @@ find "$BUNDLE" -type f -exec chmod 0644 {} +
 find "$BUNDLE/bin" -type f -exec sh -c 'for f; do if [ "$(head -c 4 "$f" | od -An -tx1 | tr -d "[:space:]")" = 7f454c46 ]; then chmod 0755 "$f"; fi; done' sh {} +
 ```
 
-Assemble the stage and its independent reference layout as for the ZIP, without `prereqs/` (the Linux package build uses the system's compiler, Make and CPython): `bin/` and `toolchain.json` from the bundle, `source/` from the frozen export, and the root release files. Then write the archive, with the downloaded bundle as `--approved-bundle`:
+Assemble the stage and its independent reference layout as for the ZIP, without `prereqs/` (the Linux package build uses the system's compiler, Make and CPython): `bin/` and `toolchain.json` from the bundle, `source/` from the frozen export, and the root release files. Run both publication-audit legs on each layout's `source/`, then `python3 tools/stage_install.py --assets-once <layout>` on each layout. Then write the archive, with the downloaded bundle as `--approved-bundle`:
 
 ```bash
 # Your own games' files, as for the ZIP: (--original-bytes '<disc image>' --original-bytes '<module folder>').
@@ -698,7 +706,7 @@ if ($forbidden.Count -ne 0) {
     $forbidden | ForEach-Object { Write-Error $_.FullName }
     throw 'forbidden package file found'
 }
-# Every top-level entry except source/: both publish-audit legs below check source/, and its
+# Every top-level entry except source/: the recipe ran both publish-audit legs on source/, and its
 # tests carry synthetic private-path strings on purpose. Fixed strings catch this machine's
 # own folders in backslash, slash and JSON-escaped spelling; add any other folder you build from.
 $roots = @($env:USERPROFILE, [IO.Path]::GetTempPath().TrimEnd('\')) |
@@ -720,14 +728,7 @@ if ($privateMatches.Count -ne 0) {
 
 The extension filter exempts two project-authored, attested trees and nothing else: the player's own project fonts, `bin/font/nk*.pgf`, and the showcase demos under `bin/demos/` (their disc images, packages and PSPSDK notice), which the candidate job builds from the `showcase_prx` job's PRXs and attests with the player. The expected result is no output from the extension filter and no private-path match. An empty scan is evidence about this package only; it does not clear the repository history or the publication provenance gate.
 
-Additionally, both publication-audit legs must pass against the exact exported bytes to ensure export immutability (#293):
-
-```powershell
-python tools/publish_audit.py --candidate-root $Source --candidate-tree --public-scope --provenance-ledger $TrustedLedger
-if ($LASTEXITCODE -ne 0) { throw 'Publication audit (trusted ledger) failed.' }
-python tools/publish_audit.py --candidate-root $Source --candidate-tree --public-scope --provenance-self-consistency
-if ($LASTEXITCODE -ne 0) { throw 'Publication audit (self-consistency) failed.' }
-```
+Both publication-audit legs run inside `New-WindowsReleaseLayout`, against the exact exported bytes of each layout (#293). They need the whole export, so they come before `--assets-once` ([#5987](https://github.com/Jstar269/nakagawa-recomp/issues/5987)); a packer refuses a layout that still holds an asset twice (`PORTABLE_ASSET_TWICE`).
 
 ### Bundled prerequisite licensing policy
 
