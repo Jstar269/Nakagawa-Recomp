@@ -7,7 +7,7 @@ on:
   # full checks"):
   #   * light, the quick checks: classify, hygiene, public_export,
   #     quick_checks and their aggregate ci_quick. allow_substantive is false,
-  #     which skips python_tools, native_tools, linux_gcc16, android_build,
+  #     which skips python_tools, native_tools, android_build,
   #     windows_runtime, windows_installer and guest_fixtures (the fixture builds).
   #     ci_required does not run, and tools/ci_required.py would fail it if it
   #     did, so a light run never turns `CI required` green.
@@ -2713,6 +2713,8 @@ jobs:
     # frozen repository, and the image digest fixes what is preinstalled. It is not required:
     # ci_required does not need it, so a failure shows red on this job and on the run without
     # blocking a merge (docs/CI.md, "GCC 16 canary", has the criteria for making it required).
+    # It runs only on the nightly schedule and on a manual run, like c_coverage: on every full pull
+    # request it held one of the account's 20 runners for 15 minutes and could stop nothing.
     # A hosted runner, not the nk-wsl pool: a container job needs Docker on the runner.
     runs-on: ubuntu-26.04
     container:
@@ -2731,7 +2733,8 @@ jobs:
     if: >-
       ${{ always() && needs.classify.result == 'success' &&
           needs.classify.outputs.allow_substantive == 'true' &&
-          needs.classify.outputs.run_native == 'true' }}
+          needs.classify.outputs.run_native == 'true' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     timeout-minutes: 35
     # The display smoke's flight step needs the commit as its build identity
     # (mk/runtime_sources.mk). The job runs as root in the container and the checkout belongs to
@@ -2783,7 +2786,8 @@ jobs:
     # multi-architecture index, so this runner takes its linux/arm64 image, and Fedora 45's GA
     # repository carries every pinned version for aarch64. It is not required: ci_required does
     # not need it, so a failure shows red on this job and on the run without blocking a merge
-    # (docs/CI.md, "Linux arm64 canary"). A hosted runner: a container job needs Docker.
+    # (docs/CI.md, "Linux arm64 canary"). It runs only on the nightly schedule and on a manual
+    # run, for linux_gcc16's reason. A hosted runner: a container job needs Docker.
     runs-on: ubuntu-26.04-arm
     container:
       # The same mirror and digest as linux_gcc16's.
@@ -2796,7 +2800,8 @@ jobs:
     if: >-
       ${{ always() && needs.classify.result == 'success' &&
           needs.classify.outputs.allow_substantive == 'true' &&
-          needs.classify.outputs.run_native == 'true' }}
+          needs.classify.outputs.run_native == 'true' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     timeout-minutes: 35
     # As linux_gcc16: the display smoke's build identity, which git cannot give as root here.
     env:

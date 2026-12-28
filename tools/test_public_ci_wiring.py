@@ -6727,8 +6727,22 @@ class AptInstallHelperTests(unittest.TestCase):
         self.assertIn("timeout-minutes: 30", text)
 
 
+def _assert_nightly_native_job(case: unittest.TestCase, block: list[str]) -> None:
+    """The job runs when the native gates are routed on the nightly schedule or a manual run, and in no other run:
+    not on a pull request or a landing batch, a merge group or a push to main."""
+    condition = _job_if(block)
+    routed = {"allow_substantive": "true", "run_native": "true"}
+    for event in ("schedule", "workflow_dispatch", "pull_request", "merge_group", "push"):
+        for outputs in (routed, routed | {"run_native": "false"}, routed | {"allow_substantive": "false"}):
+            context = {"github": {"event_name": event, "event": {}},
+                       "needs": {"classify": {"result": "success", "outputs": outputs}}}
+            with case.subTest(event=event, **outputs):
+                case.assertEqual(_actions_eval(condition, context),
+                                 event in ("schedule", "workflow_dispatch") and outputs == routed)
+
+
 class Gcc16CanaryWiringTests(unittest.TestCase):
-    """linux_gcc16 runs a released GCC 16 beside native_tools, fully pinned, and blocks nothing.
+    """linux_gcc16 runs a released GCC 16 beside native_tools at night, fully pinned, and blocks nothing.
 
     It stays out of ci_required's needs until it is promoted (docs/CI.md, "GCC 16 canary"), and
     it has no continue-on-error, so a failure is red rather than reported green.
@@ -6767,10 +6781,10 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
         # test_posix_process's process-tree subtest still sees.
         self.assertIn("      options: --init\n    permissions:", self.text)
 
-    def test_runs_when_native_tools_does(self) -> None:
+    def test_runs_only_on_the_nightly_schedule_and_a_manual_run(self) -> None:
+        """It blocks nothing, so on a pull request it only held a runner (owner decision, 2026-12-28)."""
         self.assertIn("    needs: [classify]", self.text)
-        self.assertIn("needs.classify.outputs.allow_substantive == 'true'", self.text)
-        self.assertIn("needs.classify.outputs.run_native == 'true'", self.text)
+        _assert_nightly_native_job(self, self.block)
 
     def test_every_named_package_is_pinned_from_the_ga_repository_only(self) -> None:
         packages = self._install_packages()
@@ -6841,7 +6855,7 @@ class Gcc16CanaryWiringTests(unittest.TestCase):
 
 
 class LinuxArm64CanaryWiringTests(unittest.TestCase):
-    """linux_arm64 runs the native core suite on a hosted AArch64 runner (#3444 stage 2), in
+    """linux_arm64 runs the native core suite on a hosted AArch64 runner (#3444 stage 2) at night, in
     linux_gcc16's pinned container, and blocks nothing (docs/CI.md, "Linux arm64 canary")."""
 
     INSTALL_STEP = ("Install GCC 16.2 and the native test dependencies for arm64 from Fedora 45's GA "
@@ -6894,10 +6908,10 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
         run = self._step_text(self.INSTALL_STEP).split("run: |", 1)[1].strip().splitlines()
         self.assertEqual(run[0].strip(), 'test "$(uname -m)" = aarch64')
 
-    def test_runs_when_native_tools_does(self) -> None:
+    def test_runs_only_on_the_nightly_schedule_and_a_manual_run(self) -> None:
+        """It blocks nothing, so on a pull request it only held a runner (owner decision, 2026-12-28)."""
         self.assertIn("    needs: [classify]", self.text)
-        self.assertIn("needs.classify.outputs.allow_substantive == 'true'", self.text)
-        self.assertIn("needs.classify.outputs.run_native == 'true'", self.text)
+        _assert_nightly_native_job(self, self.block)
 
     def test_has_the_gcc16_build_identity_and_safe_directory(self) -> None:
         self.assertIn("    env:\n      SR_SOURCE_COMMIT: ${{ github.sha }}\n    steps:", self.text)
@@ -7293,12 +7307,12 @@ class CiRunHarness(unittest.TestCase):
     FULL_ONLY = frozenset({"ci_required"})
     #: coverage_upload is routed with the jobs whose reports it uploads (python_tools, c_coverage), and
     #: guest_fixtures with the jobs that download its fixtures (python_tools, windows_runtime).
-    HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "linux_arm64", "android_build",
+    HEAVY = frozenset({"python_tools", "native_tools", "android_build",
                        "windows_runtime", "windows_installer", "coverage_upload", "guest_fixtures"})
     #: Routed like a heavy job, but only on the nightly schedule and a manual run, so it never holds
-    #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage";
-    #: windows_vulkan, "Windows drawing on lavapipe").
-    NIGHTLY = frozenset({"c_coverage", "windows_vulkan"})
+    #: back a pull request's or a landing batch's verdict, nor a runner from it (c_coverage, docs/CI.md
+    #: "Coverage"; windows_vulkan, "Windows drawing on lavapipe"; the two canaries, "GCC 16 canary").
+    NIGHTLY = frozenset({"c_coverage", "windows_vulkan", "linux_gcc16", "linux_arm64"})
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
     LIGHT = QUICK | LIGHT_ONLY
     FULL = QUICK | FULL_ONLY

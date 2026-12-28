@@ -20,7 +20,7 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 
 | Event/change | Jobs that run | Jobs intentionally skipped |
 | --- | --- | --- |
-| Pull request, quick run: a Draft, and, while `NK_CI_TIERS` is `on`, every pull request from a branch of this repository that is not a `batch/`, `carry/` or `desk/` branch and has no `ci-full-matrix` label | the quick checks: classification, hygiene/security with its Markdown step, the public export audit, `Generated files and repository lints`, the early gates the changed paths route (`Quick Linux C compile`, `Quick Python tests (selected)`, `Quick player UI tests`) and `CI quick checks` (see [Quick and full checks](#quick-and-full-checks)) | Python tooling, native/translation, the GCC 16 canary, the Android launcher build, Windows, the guest fixture builds and `CI required`, whatever the changed paths; an early gate the paths do not route |
+| Pull request, quick run: a Draft, and, while `NK_CI_TIERS` is `on`, every pull request from a branch of this repository that is not a `batch/`, `carry/` or `desk/` branch and has no `ci-full-matrix` label | the quick checks: classification, hygiene/security with its Markdown step, the public export audit, `Generated files and repository lints`, the early gates the changed paths route (`Quick Linux C compile`, `Quick Python tests (selected)`, `Quick player UI tests`) and `CI quick checks` (see [Quick and full checks](#quick-and-full-checks)) | Python tooling, native/translation, the Android launcher build, Windows, the guest fixture builds and `CI required`, whatever the changed paths; an early gate the paths do not route |
 | Pull request, full run, docs-only | classification, hygiene/security with its Markdown step, CI required; Python tooling (the whole suite) when a module under `tools/` names a changed document's file name, since a Python test can pin its text (`docs/SETUP.md`'s Network use list, for one), or when a changed document is a generator's output (`docs/HLE_COVERAGE.md`, for one); native/translation, Windows and Windows installer when a Python test outside `tools/` names a changed document in its code (`tests/native/test_player_ui.py` names `docs/PLAYER_UI_DESIGN.md`) | native/translation and Windows unless a Python test outside `tools/` names a changed document; Python tooling when no `tools/` module names any changed document and none is a generator's output |
 | Pull request, full run, native C/build files | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the substantive public gates |
 | Pull request, full run, recipe-only edit of phony targets in `Makefile` | classification, hygiene/security, Python tooling on the Makefile-coupled modules over five shards, native/translation, Windows, Windows installer, CI required | the Python modules that cannot observe a Makefile recipe |
@@ -33,9 +33,9 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 | Mixed documentation/native changes | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the applicable product gates |
 | Ordinary push to `main` after a validated merge, including one with a path the classifier does not recognise | classification, hygiene/security with its Markdown step when needed and its compact main smoke steps, CI required | expensive platform matrix; the merged PR (or batch) carried it, and an unrecognised path already forced the full matrix there |
 | Workflow push to `main` (a changed workflow, action, CI classifier, aggregate or shard planner), or a push whose change set cannot be read | the full applicable validation above; the main smoke commands run in the `core` part of `native_tools`, so hygiene's main smoke steps skip | none of the substantive public gates |
-| Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job and the release prerequisites route, regardless of paths | none |
-| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job and the release prerequisites route | none |
-| Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage, the Windows drawing job or the release prerequisites route, regardless of paths; every required check reports on the group commit | none |
+| Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries and the release prerequisites route, regardless of paths | none |
+| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries and the release prerequisites route | none |
+| Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage, the Windows drawing job, the two Linux canaries or the release prerequisites route, regardless of paths; every required check reports on the group commit | none |
 
 ### A manual run on a pull request's branch blocks its commit
 
@@ -78,8 +78,9 @@ beside them), make 23, a fifth and a sixth Python shard (#3166) make 25, and ins
 Windows-runtime changes add one path-gated Windows installer job. The nightly schedule and a manual
 run add the informational C coverage job (`c_coverage`): 27 jobs in all, with the installer job
 they also run. The Linux arm64 canary (`linux_arm64`, [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444))
-makes 28, and the nightly and manual Windows drawing job (`windows_vulkan`, #5739) 29. Nothing was dropped and no
-command changed; jobs were merged and their steps run one after another. Three things differ in
+makes 28, and the nightly and manual Windows drawing job (`windows_vulkan`, #5739) 29. Since 28 December 2026 the two
+Linux canaries run on the nightly schedule and a manual run only, so a full pull request run needs 25 of the 29.
+Nothing was dropped and no command changed; jobs were merged and their steps run one after another. Three things differ in
 when or how a step runs, and none of them skips a step
 where it ran before:
 
@@ -102,8 +103,8 @@ The jobs:
 | `hygiene` ("Hygiene and security") | 3 jobs: `hygiene` 2.2 min, `markdown` 0.4 min, `main_smoke` (pushes to `main` and full-matrix events only) | 1 job, about 2.5 min: hygiene's steps, then the main smoke steps, then the Markdown lint |
 | `public_export` ("Public export audit") | 2 jobs: `public_export` 0.2 min, `profile_zero_fixture` 0.4 min | 1 job: the export audit. The fixture builds were its later steps (the merged job's median 0.7 min) until they became `guest_fixtures` again |
 | `guest_fixtures` ("Guest fixtures built from source") | the `profile_zero_fixture` job above | 1 job again, on the Python, Windows and installer routes: the profile-zero, Nakagawa Font Copy and homebrew builds |
-| `linux_gcc16` | 1 job, 3.3 min | unchanged (not required, a container job on a hosted runner) |
-| `linux_arm64` ("Linux arm64 canary") | not present | 1 job, added later, on the native route: `linux_gcc16`'s container on a hosted arm64 runner (not required; [Linux arm64 canary](#linux-arm64-canary)) |
+| `linux_gcc16` ("Linux GCC 16 canary") | 1 job, 3.3 min | 1 job, on the nightly schedule and a manual run only (not required, a container job on a hosted runner; [GCC 16 canary](#gcc-16-canary)) |
+| `linux_arm64` ("Linux arm64 canary") | not present | 1 job, added later, on the nightly schedule and a manual run only: `linux_gcc16`'s container on a hosted arm64 runner (not required; [Linux arm64 canary](#linux-arm64-canary)) |
 | `c_coverage` ("C coverage (informational)") | not present | 1 job, added later, on the nightly schedule and a manual run only (not required, a hosted runner; [Coverage](#coverage)) |
 | `coverage_upload` ("Upload coverage to Codecov (informational)") | not present | 1 job, added later, about a minute after `python_tools` (and `c_coverage`) end: the only job with `id-token: write`, it runs no candidate byte (not required, a hosted runner; [Coverage](#coverage)) |
 | `native_tools` | 3 parts, 7.9-9.2 min | 5 parts since #3166 ([Native gates in parallel parts](#native-gates-in-parallel-parts)): `core`, `translation`, `gpu`, `player`, `routes`, medians 7.0-15.1 min over 12 successful full runs (measured 2026-11-27 to 2026-11-28: core 15.1, translation 9.1, gpu 12.9, player 12.3, routes 7.0), against 6.4-12.9 expected from the step medians |
@@ -398,7 +399,7 @@ Hosted CI has two tiers. The **quick checks** are `Classify change`, `Hygiene an
 Markdown step), the public export audit, `Generated files and repository lints`, the early gates the
 changed paths route ([Early gates](#early-gates)) and their aggregate, `CI quick checks`, which take a
 few minutes. The **full checks** add the Python
-tooling gates, the native and translation gates, the GCC 16 and Linux arm64 canaries, the Android launcher build, the
+tooling gates, the native and translation gates, the Android launcher build, the
 Windows runtime gate, the Windows installer job and the guest fixture builds, as the changed
 paths route them, and their aggregate, `CI required`, which take about half an hour for a change that routes
 everything. OSV-Scanner, Dependency Review, the provenance attestation and the
@@ -473,7 +474,7 @@ What the early gates do not cover, deliberately:
 
 - The GCC 16 canary's own compile. Three of the 12 C failures were that canary (not required) rejecting
   an implicit `usleep` declaration in test C that only a Makefile target builds; GCC 13 warns there. The
-  canary takes about 8 minutes in its container, so it stays in the full tier.
+  canary takes about 15 minutes in its container and runs at night, so such a failure shows there.
 - `src/core/` for the player UI tests. The UI tests read the player's state through `src/core`, but routing
   every core change to a nine-minute UI job would cost more than the two batches it would have saved.
 - The rest of `native_tools` (the runtime selftests, the translation gates) and the Windows gates.
@@ -715,8 +716,8 @@ HLE steps used to build first; that compile is not in the estimate. Over 12 succ
 layout (measured 2026-11-27 to 2026-11-28) the medians were `core` 15.1, `translation` 9.1,
 `gpu` 12.9, `player` 12.3 and `routes` 7.0, so `core` is now the longest part.
 
-The native core suite (`native-core-tests`: in `native_tools`' `core` part, in `linux_gcc16`,
-in `windows_runtime`'s `routes` group, and in the nightly and manual `c_coverage` job) includes
+The native core suite (`native-core-tests`: in `native_tools`' `core` part, in `windows_runtime`'s
+`routes` group, and in the nightly and manual `c_coverage`, `linux_gcc16` and `linux_arm64` jobs) includes
 the software GE's per-draw transformed-vertex cache. `ge-cpu-profile-validate-selftest`
 renders indexed lists, fans and strips with the cache on and off (`SR_GE_VERTEX_CACHE_DISABLE`)
 and requires identical colour and depth. Sixteen pairs draw the same mesh twice with one
@@ -1237,8 +1238,12 @@ links only; it runs no test from the Release tree. Consumer ISO compatibility on
 The `linux_gcc16` job ("Linux GCC 16 canary") builds and runs the native core suite
 (`native-core-tests`) and the headless display smoke (`display-smoke-run`) with a released
 GCC 16.2 on Linux. It runs beside `native_tools`, which stays on `ubuntu-24.04` with GCC 13.3,
-under the same condition (`run_native`). Windows already compiles with GCC 16.2: MSYS2 UCRT64
+on the nightly schedule and on a manual run. Windows already compiles with GCC 16.2: MSYS2 UCRT64
 ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against glibc.
+
+Until 28 December 2026 it and the arm64 canary also ran on every full pull request run. Neither can block a
+merge, and each held one of the account's 20 runners: 15.1 and 16.4 minutes, medians of the 20 newest
+successful full runs. A pull request that breaks only one of them now shows it in the next nightly run.
 
 - **Image and packages.** No hosted Ubuntu image ships GCC 16, so the job runs in the
   `fedora:45` container, pinned by digest, on a hosted `ubuntu-26.04` runner. The image comes
@@ -1273,7 +1278,7 @@ ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against
     mirror outage can fail it without any code change.
 - **Not required.** `ci_required` does not need the job, so `CI required` never reads it, and the
   Trusted CI verdict, which judges `CI required`, does not judge the job either. A failure shows red
-  on this job and on the run without blocking a merge. The job has no `continue-on-error`, so a
+  on this job and on the nightly run without blocking a merge. The job has no `continue-on-error`, so a
   failure is never reported green.
   `tools/test_public_ci_wiring.py` (`Gcc16CanaryWiringTests`) pins all of this.
 - **Moving the pins.** Pins move only in a reviewed pull request. Before a digest bump, rerun
@@ -1296,8 +1301,8 @@ ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against
 3. A recorded decision on every warning only GCC 16 raises (today the `mem.c` line above).
 4. Any failure only GCC 16 shows, found in that window, is fixed at its source, not waived.
 
-Then one pull request adds `linux_gcc16` to `ci_required`'s `needs` and to
-`tools/ci_required.py`, under `RUN_NATIVE`, and changes the wiring tests to pin it as required.
+Then one pull request lets the job run on pull requests again, adds `linux_gcc16` to `ci_required`'s
+`needs` and to `tools/ci_required.py`, under `RUN_NATIVE`, and changes the wiring tests to pin it as required.
 The `main` ruleset does not change: the checks it requires are `Trusted CI verdict` and `CodeQL`, and
 the verdict judges `CI required`. Those checks are a GitHub ruleset setting that no file here controls;
 the names are the ones in the ruleset snapshot `tools/test_public_ci_wiring.py` keeps
@@ -1309,8 +1314,7 @@ The `linux_arm64` job ("Linux arm64 canary") runs the native core suite (`native
 the FPU conversion selftest (`fp-convert-selftest`), the vendored FFmpeg H.264 media selftest
 (`psmf-media-selftest` with `H264_FFMPEG=1`, plain C on every host as the Android app carries it)
 and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-26.04-arm` runner,
-under the same condition as
-`native_tools` (`run_native`). It is stage 2 of
+on the nightly schedule and on a manual run, as the [GCC 16 canary](#gcc-16-canary) does. It is stage 2 of
 [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444): the AArch64 host paths, the
 FPCR rounding and flush path of `src/rt/fp_convert.h` and the asm coroutine switch of
 `src/rt/sr_coro.c` (`coro-selftest-asm`, part of the core suite on every POSIX host), had run
@@ -1332,7 +1336,7 @@ CI.
   does not install. The Android title libraries are AArch64 too, but they link Bionic, not
   glibc; `android_build` checks them as a device loads them.
 - **Not required.** `ci_required` does not need the job; a failure shows red on this job and on
-  the run without blocking a merge, and the job has no `continue-on-error`.
+  the nightly run without blocking a merge, and the job has no `continue-on-error`.
   `tools/test_public_ci_wiring.py` (`LinuxArm64CanaryWiringTests`) pins this. Making it
   required follows the same criteria as the GCC 16 canary, judged on this job's own runs.
 
