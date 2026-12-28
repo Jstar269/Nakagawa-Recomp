@@ -261,6 +261,12 @@ CASE_ID = 245
 # 292: the helper of case 242 ends its own module while another thread of it is alive (#5656).
 else ifeq ($(CASE),hle-module-self-live)
 CASE_ID = 292
+# 246: the same helper is unloaded with an alarm, a timer or a VBLANK handler armed (#5333).
+else ifeq ($(CASE),hle-unload-armed)
+CASE_ID = 246
+# 247: the clock's callback list (#5334).
+else ifeq ($(CASE),hle-rtc-callback)
+CASE_ID = 247
 # 159: #279's audio channel rest length at each blocking-output return (1024, 2048, 4096).
 else ifeq ($(CASE),hle-audio-rest)
 CASE_ID = 159
@@ -689,7 +695,7 @@ else ifeq ($(CASE),hle-module-calls-helper)
 CFLAGS += -DNK_HELPER_MODULE_CALLS=1
 endif
 # These carry an import block in their C source or in probe_hle_harness.h, which includes the SDK's pspimport.s.
-ifneq ($(filter hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-thread-time-calls-sdk6,$(CASE)),)
+ifneq ($(filter hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-thread-time-calls-sdk6 hle-unload-armed hle-rtc-callback,$(CASE)),)
 CFLAGS += -Wa,-I$(shell psp-config --pspsdk-path)/include
 endif
 ifeq ($(CASE),dma-size-matrix-cell)
@@ -945,6 +951,12 @@ TARGET = $(BUILD_DIR)/hle_module_calls_edge
 OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
 else ifeq ($(CASE),hle-module-self-live)
 TARGET = $(BUILD_DIR)/hle_module_self_live
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-unload-armed)
+TARGET = $(BUILD_DIR)/hle_unload_armed
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-rtc-callback)
+TARGET = $(BUILD_DIR)/hle_rtc_callback
 OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
 # Their helper PRX: module_start and module_stop are its own, so no crt0_prx.
 else ifeq ($(CASE),hle-module-calls-helper)

@@ -4066,7 +4066,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {270, 271, 272, 273, 274, 290, 294, 1272}
                          | {285, 286, 287, 288, 293}
                          | {260, 261, 262}
-                         | {240, 241, 242, 243, 244, 245, 292}
+                         | {240, 241, 242, 243, 244, 245, 246, 247, 292}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
@@ -17511,6 +17511,8 @@ class KernelSemanticsProbeTests(unittest.TestCase):
                                     "host0:/hle_thread_time_calls_sdk6_log.txt",
                                     "host0:/hle_module_calls_sdk6_log.txt",
                                     "host0:/hle_module_self_live_log.txt",
+                                    "host0:/hle_unload_armed_log.txt",
+                                    "host0:/hle_rtc_callback_log.txt",
                                     "disc0:/UMD_DATA.BIN",
                                     "disc0:/PSP_GAME/PARAM.SFO", "umd0:",
                                     "host0:/nakagawa_transport_write.bin"})
@@ -17966,9 +17968,11 @@ class ModuleThreadCallsProbeTests(unittest.TestCase):
         ("hle-thread-time-calls-sdk6", 244, "KS_CASE_THREAD_TIME_SDK6", "PSP-HLE-THREAD-TIME-002"),
         ("hle-module-calls-sdk6", 245, "KS_CASE_MODULE_CALLS_SDK6", "PSP-HLE-MODULE-CALLS-003"),
         ("hle-module-self-live", 292, "KS_CASE_MODULE_SELF_LIVE", "PSP-HLE-MODULE-SELF-001"),
+        ("hle-unload-armed", 246, "KS_CASE_UNLOAD_ARMED", "PSP-HLE-UNLOAD-ARMED-001"),
+        ("hle-rtc-callback", 247, "KS_CASE_RTC_CALLBACK", "PSP-HLE-RTC-CALLBACK-001"),
     )
-    START = "#if KS_THREAD_TIME || KS_MODULE_HELPER\n"
-    END = "#endif /* KS_MODULE_HELPER */\n"
+    START = "#if KS_WORD_BY_WORD\n"
+    END = "#endif /* KS_CASE_RTC_CALLBACK */\n"
     # Every firmware call the sections may make.
     CALLS = frozenset({
         "sceIoOpen", "sceIoClose", "sceIoRead", "sceIoWrite", "sceIoRemove",
@@ -17990,12 +17994,18 @@ class ModuleThreadCallsProbeTests(unittest.TestCase):
         "sceKernelGetGPI", "sceKernelLibcClock", "sceKernelGetSystemTimeLow",
         "sceRtcGetCurrentTick", "sceRtcGetCurrentClockLocalTime", "sceRtcGetTick",
         "sceKernelGetCompiledSdkVersion", "sceKernelSetCompiledSdkVersion606",
+        "sceKernelReferAlarmStatus", "sceKernelReferVTimerStatus", "sceKernelStopVTimer", "sceKernelDeleteVTimer",
+        "sceKernelEnableSubIntr", "sceKernelDisableSubIntr", "sceKernelReleaseSubIntrHandler",
+        "sceKernelAllocPartitionMemory", "sceKernelFreePartitionMemory",
+        "sceRtcRegisterCallback", "sceRtcUnregisterCallback", "sceRtcIsAlarmed", "sceRtcGetAlarmTick",
     })
     HELPER_CALLS = frozenset({
         "sceKernelGetThreadId", "sceKernelGetThreadCurrentPriority", "sceKernelReferThreadStatus",
         "sceKernelGetModuleId", "sceKernelStopUnloadSelfModuleWithStatus", "sceKernelDelayThread",
         "sceKernelSelfStopUnloadModule",
         "sceKernelSleepThread", "sceKernelExitDeleteThread", "sceKernelCreateThread", "sceKernelStartThread",
+        "sceKernelGetSystemTimeLow", "sceKernelSetAlarm", "sceKernelCreateVTimer", "sceKernelSetVTimerHandler",
+        "sceKernelStartVTimer", "sceKernelRegisterSubIntrHandler", "sceKernelEnableSubIntr",
     })
     probe: ClassVar[str]
     makefile: ClassVar[str]
@@ -18036,14 +18046,15 @@ class ModuleThreadCallsProbeTests(unittest.TestCase):
                 self.assertEqual(_campaign_host0_log_path(Path("/scratch"), case).name, f"{stem}_log.txt")
                 self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
                 self.assertIn(case, parse_golden.HLE_MACHINERY_STATUS_CASES)
-        for case in ("hle-module-calls", "hle-module-calls-edge", "hle-module-calls-sdk6", "hle-module-self-live"):
+        for case in ("hle-module-calls", "hle-module-calls-edge", "hle-module-calls-sdk6", "hle-module-self-live",
+                     "hle-unload-armed"):
             self.assertEqual(oracle_matrix.COMPANION_CASES[case], ("hle-module-calls-helper",))
         self.assertIn("TARGET = $(BUILD_DIR)/hle_module_calls_helper\n"
                       "OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o\nLDFLAGS += -nostartfiles\n",
                       self.makefile)
 
     def test_every_row_is_named_in_the_probe_and_every_named_row_is_registered(self) -> None:
-        named = set(re.findall(r'"((?:tt|mc|me|ml|sdk6)-[a-z0-9-]+)"', self.code))
+        named = set(re.findall(r'"((?:tt|mc|me|ml|ua|rc|sdk6)-[a-z0-9-]+)"', self.code))
         rows = {row for case, *_ in self.CASES for row in CAMPAIGN_PROBE_CASES[case][0].semantic_cases}
         self.assertEqual(sorted(rows - named), [])
         # What is named and is no row is a step name of its own or a thread's name.
@@ -18064,6 +18075,32 @@ class ModuleThreadCallsProbeTests(unittest.TestCase):
         self.assertEqual(_c_function_bodies(self.helper)["mc_beside"].split(), [
             "{", "(void)args;", "(void)argp;", "sceKernelSleepThread();", "return",
             "sceKernelExitDeleteThread(0x68);", "}"])
+
+    def test_unloaded_code_runs_only_while_the_probe_holds_it_unchanged(self) -> None:
+        """#5333: in the -own rows a handler lies in memory the unload freed. The probe must take that memory at
+        once and compare the code, and end the alarm, the timer or the handler when a word differs."""
+        body = " ".join(_c_function_bodies(self.code)["armed"].split())
+        in_order = ("own && s_ua_slowest > UA_GONE_US", "memcpy(code, words,", "sceKernelDisableSubIntr(",
+                    "stop(uid, &status)", "sceKernelUnloadModule(uid)); SceUID hold",
+                    "if (own) { hold = sceKernelAllocPartitionMemory(PSP_MEMORY_PARTITION_USER,",
+                    "memcmp(code, words,", "if (intact == 0u) { ua_end(kind, ended);",
+                    "intact == 1u && s_arm.object < MC_VBLANK_SUBS ? (uint32_t)sceKernelEnableSubIntr(",
+                    "sceKernelDelayThread(250000)", "if (ended_early == 0u) { ua_end(kind, ended); }",
+                    "sceKernelFreePartitionMemory(hold)")
+        at = [body.index(part) for part in in_order]
+        self.assertEqual(at, sorted(at))
+        self.assertNotIn("hle_step", body[at[2]:])
+        rows = CAMPAIGN_PROBE_CASES["hle-unload-armed"][0].semantic_cases
+        self.assertEqual([row.endswith("-own") for row in rows], [False] * 4 + [True] * 3)
+        # The handlers in the helper's code are 18 words of assembly that call nothing.
+        own = self.helper[self.helper.index("mc_own_code:"):self.helper.index("extern const uint32_t mc_own_code[]")]
+        self.assertEqual(own.count("\\n"), 20)
+        self.assertNotIn("jal", own)
+
+    def test_the_clock_case_sets_no_alarm_and_no_time(self) -> None:
+        clock = self.code[self.code.index("IMPORT_START \\\"sceRtc\\\""):]
+        self.assertEqual(set(re.findall(r"\bsceRtc[A-Z]\w+", clock)), {
+            "sceRtcRegisterCallback", "sceRtcUnregisterCallback", "sceRtcIsAlarmed", "sceRtcGetAlarmTick"})
 
     def test_the_sdk6_cases_repeat_the_rows_after_declaring_the_version(self) -> None:
         for case in ("hle-thread-time-calls", "hle-module-calls"):
@@ -24774,6 +24811,8 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-thread-time-calls-sdk6", "PSP-HLE-THREAD-TIME-002", "NOT_RUN"),
             ("hle-module-calls-sdk6", "PSP-HLE-MODULE-CALLS-003", "NOT_RUN"),
             ("hle-module-self-live", "PSP-HLE-MODULE-SELF-001", "NOT_RUN"),
+            ("hle-unload-armed", "PSP-HLE-UNLOAD-ARMED-001", "NOT_RUN"),
+            ("hle-rtc-callback", "PSP-HLE-RTC-CALLBACK-001", "NOT_RUN"),
         )
         docs = {row[0]: row for row in self._table_rows(self.doc) if len(row) == 4}
         readme = {row[0]: row for row in self._table_rows(self.readme) if len(row) == 3}

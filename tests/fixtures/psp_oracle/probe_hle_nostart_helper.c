@@ -19,7 +19,8 @@
 // Nothing else is touched. The module has no thread of its own and calls no import.
 //
 // Case 242, CASE=hle-module-calls-helper (-DNK_HELPER_MODULE_CALLS), is another module: the one
-// CASE=hle-module-calls, hle-module-calls-edge (#6094) and hle-module-self-live (#5656) load
+// CASE=hle-module-calls, hle-module-calls-edge (#6094), hle-module-self-live (#5656) and
+// hle-unload-armed (#5333) load
 // (host0:/hle_module_calls_helper.prx).
 // It has a module_start and a module_stop of its own, still no crt0_prx, and the usual entry point.
 // module_start reads an McBlock (probe_hle_harness.h) from its arguments and writes what it saw into
@@ -27,8 +28,10 @@
 // same words and returns the result the probe put there. The module's own thread, when asked for,
 // either sleeps or calls sceKernelStopUnloadSelfModuleWithStatus or, for hle-module-self-live (292),
 // sceKernelSelfStopUnloadModule once; that case also asks for a second thread, which sleeps.
+// For hle-unload-armed (246) module_start leaves one alarm, timer or VBLANK handler armed.
 
 #include <pspkernel.h>
+#include <pspintrman.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -80,7 +83,7 @@ static int mc_thread(SceSize args, void *argp)
     volatile uint32_t *words = s_words;
     words[MC_W_THREAD_MODID] = (uint32_t)sceKernelGetModuleId();
     words[MC_W_THREAD_MARK] = MC_THREAD_MARK;
-    const uint32_t what = s_block.thread & ~MC_THREAD_BESIDE;
+    const uint32_t what = s_block.thread & MC_THREAD_KIND;
     if (what == MC_THREAD_STOPS_ITSELF || what == MC_THREAD_SELF_STOPS) {
         sceKernelDelayThread(50000);   /* the probe waits for this thread by then */
         const int rc = what == MC_THREAD_SELF_STOPS
@@ -102,6 +105,71 @@ static int mc_beside(SceSize args, void *argp)
     (void)argp;
     sceKernelSleepThread();
     return sceKernelExitDeleteThread(0x68);
+}
+
+/* The handlers of the module's own code, for an alarm, a timer and VBLANK: each adds one to the word its
+   argument names. They call nothing, so nothing of the module but these words has to be there. */
+__asm__(
+    ".text\n"
+    ".set push\n"
+    ".set noreorder\n"
+    ".align 4\n"
+    ".globl mc_own_code\n"
+    "mc_own_code:\n"
+    "    lw    $2, 0($4)\n"           /* alarm: (common) */
+    "    nop\n"
+    "    addiu $2, $2, 1\n"
+    "    sw    $2, 0($4)\n"
+    "    jr    $31\n"
+    "    move  $2, $0\n"
+    "    lw    $2, 0($7)\n"           /* timer: (uid, base, current, common) */
+    "    nop\n"
+    "    addiu $2, $2, 1\n"
+    "    sw    $2, 0($7)\n"
+    "    jr    $31\n"
+    "    move  $2, $0\n"
+    "    lw    $2, 0($5)\n"           /* VBLANK: (number, argument), returns -1 */
+    "    nop\n"
+    "    addiu $2, $2, 1\n"
+    "    sw    $2, 0($5)\n"
+    "    jr    $31\n"
+    "    li    $2, -1\n"
+    ".set pop\n");
+extern const uint32_t mc_own_code[];
+#define MC_OWN_WORDS 6u
+
+/* Arm one thing and return with it armed. */
+static void mc_arm(volatile McArm *arm, uint32_t what)
+{
+    const unsigned kind = what & MC_ARM_ALARM ? 0u : what & MC_ARM_VTIMER ? 1u : 2u;
+    void *handler = arm->handler != NULL ? arm->handler
+                                         : (void *)(uintptr_t)&mc_own_code[kind * MC_OWN_WORDS];
+    arm->code = (uint32_t)(uintptr_t)mc_own_code;
+    arm->code_words = 3u * MC_OWN_WORDS;
+    arm->armed_at = sceKernelGetSystemTimeLow();
+    if (kind == 0u) {
+        const SceUID alarm = sceKernelSetAlarm(arm->due_us, (SceKernelAlarmHandler)handler, arm->count);
+        arm->object = arm->rc[0] = (uint32_t)alarm;
+    } else if (kind == 1u) {
+        SceKernelSysClock due = {arm->due_us, 0u};
+        const SceUID timer = sceKernelCreateVTimer("nk_mc_timer", NULL);
+        arm->object = arm->rc[0] = (uint32_t)timer;
+        if (timer >= 0) {
+            arm->rc[1] = (uint32_t)sceKernelSetVTimerHandler(timer, &due, (SceKernelVTimerHandler)handler,
+                                                             arm->count);
+            arm->rc[2] = (uint32_t)sceKernelStartVTimer(timer);
+        }
+    } else {
+        for (unsigned no = 0; no < MC_VBLANK_SUBS; no++) {   /* the menu has some of them */
+            const int rc = sceKernelRegisterSubIntrHandler(PSP_VBLANK_INT, (int)no, handler, arm->count);
+            arm->rc[0] = (uint32_t)rc;
+            if (rc >= 0) {
+                arm->object = no;
+                arm->rc[1] = (uint32_t)sceKernelEnableSubIntr(PSP_VBLANK_INT, (int)no);
+                break;
+            }
+        }
+    }
 }
 
 int module_start(SceSize args, void *argp)
@@ -130,7 +198,10 @@ int module_start(SceSize args, void *argp)
         const int rc = tid >= 0 ? sceKernelStartThread(tid, 0, NULL) : tid;
         words[MC_W_BESIDE] = (uint32_t)(rc < 0 ? rc : tid);
     }
-    if (s_block.thread != MC_THREAD_NONE) {
+    if ((s_block.thread & MC_ARM_ANY) != 0u) {
+        mc_arm((volatile McArm *)s_block.self_argp, s_block.thread);
+    }
+    if ((s_block.thread & MC_THREAD_KIND) != MC_THREAD_NONE) {
         const SceUID tid = sceKernelCreateThread("nk_mc_helper", mc_thread, 0x18, 0x1000,
                                                  PSP_THREAD_ATTR_USER, NULL);
         words[MC_W_THREAD] = (uint32_t)tid;
