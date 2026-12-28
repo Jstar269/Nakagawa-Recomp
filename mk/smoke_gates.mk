@@ -352,8 +352,10 @@ PL_TITLE2_BASE := 0x08A40000
 PL_TITLE2_NEGATIVE_BASE := 0x08A80000
 PL_OVERLAY_BASE := 0x08804000
 PL_OVERLAY_FIXTURE := $(PLATFORM_LADDER_DIR)/ladder-overlay/fixture
+PL_TWINS_BASE := 0x08B00000
+PL_TWINS_FIXTURE := $(PLATFORM_LADDER_DIR)/ladder-twins/fixture
 
-platform-ladder: platform-ladder-zero platform-ladder-reloc platform-ladder-gap platform-ladder-sched platform-ladder-fpu platform-ladder-fs platform-ladder-fs-negative platform-ladder-title2 platform-ladder-title2-negative platform-ladder-overlay
+platform-ladder: platform-ladder-zero platform-ladder-reloc platform-ladder-gap platform-ladder-sched platform-ladder-fpu platform-ladder-fs platform-ladder-fs-negative platform-ladder-title2 platform-ladder-title2-negative platform-ladder-overlay platform-ladder-twins
 
 platform-ladder-zero:
 	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) generate --workload ladder-zero --out-dir $(PLATFORM_LADDER_DIR)/ladder-zero/fixture
@@ -496,6 +498,22 @@ platform-ladder-overlay:
 		FUNCS_PER_CHUNK=2 PUBLIC_SAFE=1
 	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) verify --workload ladder-overlay --build-dir $(PLATFORM_LADDER_DIR)/ladder-overlay
 	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) run --workload ladder-overlay --build-dir $(PLATFORM_LADDER_DIR)/ladder-overlay
+
+# One module with several live instances (#3974), the last one loaded from guest memory (#2640).
+platform-ladder-twins:
+	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) generate --workload ladder-twins --out-dir $(PL_TWINS_FIXTURE)
+	$(MAKE) all \
+		GAME_NAME=pl_twins \
+		GAME_ELF=$(PL_TWINS_FIXTURE)/guest.prx \
+		GAME_PSP_HEADER=$(PL_TWINS_FIXTURE)/guest.psp \
+		GAME_BASE=$(PL_TWINS_BASE) \
+		GAME_ENTRY=0x08B00010 \
+		GAME_EXTRA_ELFS="$(PL_TWINS_FIXTURE)/twin.prx@runtime" \
+		TITLE_MANIFEST=$(PL_TWINS_FIXTURE)/title.json \
+		BUILD_DIR=$(PLATFORM_LADDER_DIR)/ladder-twins \
+		FUNCS_PER_CHUNK=2 PUBLIC_SAFE=1
+	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) verify --workload ladder-twins --build-dir $(PLATFORM_LADDER_DIR)/ladder-twins
+	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) run --workload ladder-twins --build-dir $(PLATFORM_LADDER_DIR)/ladder-twins
 
 platform-ladder-clean:
 	$(MAKE) BUILD_DIR=$(PLATFORM_LADDER_DIR) clean

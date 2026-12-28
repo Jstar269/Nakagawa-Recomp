@@ -61,6 +61,7 @@ EXPECTED_PRX_SHA256 = {
     "ladder-title2": "db7b7b26b7b0283f13fc8fd1db540a94011fdc17ccf868cab83678a5249304da",
     "ladder-title2-negative": "a35dffbda426acf3e2faa0a366be98bb181cca57c94521d9512ebec73054b219",
     "ladder-overlay": "2c0fbea70eb5cab838ad952819269e586a29ef554620e7534fe04d50b3dbead1",
+    "ladder-twins": "3557fbbdf2bf992f9a75abc0c5b278202103b2151d0e2aabb6ffa38af24a8fd2",
 }
 
 # The three runtime-placed overlay modules ladder-overlay loads (#704). The third has a stub section named for
@@ -70,6 +71,9 @@ EXPECTED_OVERLAY_SHA256 = {
     "overlay_b.prx": "025fd1946b6d50ad691c51bfdb8021d70eda1ff08dddc65c62b2353238b9ac19",
     "overlay_c.prx": "198a0be5e216ff4663af3d1794fbac1b578e247fc64d750b6c9081a1d58a3d26",
 }
+
+# The module ladder-twins loads twice (#3974), and once more from memory (#2640).
+EXPECTED_TWIN_SHA256 = "339444630d1883152551ee49efdd119c8d3f17bd09079238f067df5ee9ca6773"
 
 # Cross-platform differential: prxload output for ladder-zero is byte-identical
 # between Windows (mingw32 host) and Linux (gcc-13/WSL2) toolchains.
@@ -1058,6 +1062,66 @@ class LadderOverlayTests(unittest.TestCase):
         # module_stop runs in its own thread, which receives a copy of the argument
         # block: a store into a1 itself would be lost, so none may remain.
         self.assertNotIn(0xACA20000, stop_words)                # sw v0, 0(a1)
+
+
+class LadderTwinsTests(unittest.TestCase):
+    """ladder-twins: one guest-placed module with several live instances (#3974), the last one
+    loaded from guest memory (#2640)."""
+
+    def test_module_is_pinned_and_lies_in_the_guest_as_well(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            self.assertEqual(generator.generate(out_dir, "ladder-twins"), 0)
+            twin = (out_dir / "twin.prx").read_bytes()
+            guest = (out_dir / "guest.prx").read_bytes()
+            title = json.loads((out_dir / "title.json").read_text(encoding="ascii"))
+        self.assertEqual(generator.hashlib.sha256(twin).hexdigest(), EXPECTED_TWIN_SHA256)
+        # The buffer the guest passes to sceKernelLoadModuleBufferUsbWlan holds the same bytes.
+        offset = generator.DATA_FILE_OFFSET + generator.TWINS_FILE_OFF
+        self.assertEqual(guest[offset:offset + len(twin)], twin)
+        self.assertEqual(generator.TWINS_FILE_OFF % 64, 0)
+        import title_manifest
+        self.assertEqual(title_manifest.validate_manifest(title)["modules"], [
+            {"name": "twin.prx", "required": True, "role": "guest-prx", "placement": "runtime",
+             "guest_path": "disc0:/PSP_GAME/USRDIR/twin.prx"}])
+
+    def test_sixteen_word_result_block_is_address_pinned(self):
+        expectations = generator.twins_result_expectations(generator.PLANS["ladder-twins"])
+        self.assertEqual([address for address, _ in expectations],
+                         [0x08B02400 + 4 * index for index in range(16)])
+        self.assertEqual([value for _, value in expectations], [
+            0x00000001, 0x0000A000,                      # another UID, an image above the first
+            0x00000008, 0x00000008,                      # each worker counted in its own image
+            0x11110010, 0x22220020, 0x22220030,          # both by address; the import: the later one
+            0x11110000, 0x22220040, 0x22220050,          # the first one gone, the second still there
+            0x00000000, 0x33330060,                      # from memory, where the first one lay
+            0x22220000, 0x33330070, 0x33330000,          # the second gone, then the third
+            0x0E4E0D7E,                                  # complete, every other answer as expected
+        ])
+
+    def test_runtime_evidence_names_every_instance(self):
+        def placed(address, uid):
+            return (f"GUEST_MODULE_PLACED: twin.prx uid=0x{uid:x} image=[0x{address:08x},"
+                    f"0x{address + 0xA000:08x}) gp=0x0 start=0x0 stop=0x0\n")
+
+        one, two, three = placed(0x08B03000, 1), placed(0x08B0D000, 2), placed(0x08B03000, 3)
+        memory = ('sceKernelLoadModuleBufferUsbWlan("disc0:/PSP_GAME/USRDIR/twin.prx") '
+                  "-> uid=0x3\n")
+        unload = "GUEST_MODULE_UNLOADED: twin.prx uid=0x1 image=[0x0,0x1)\n"
+        good = one + two + memory + three + 3 * unload
+        self.assertEqual(generator.twins_runtime_evidence_gaps(good), [])
+        cases = {
+            "the second load refused": good.replace(
+                two, "GUEST_MODULE_BOUNDARY: guest-module-second-instance module=twin.prx: x\n"),
+            "one UID for two instances": good.replace(two, placed(0x08B0D000, 1)),
+            "the second instance over the first": good.replace(two, placed(0x08B03000, 2)),
+            "the third not where the first lay": good.replace(three, placed(0x08B17000, 3)),
+            "no load from memory": good.replace(memory, ""),
+            "a missing unload": good.replace(unload, "", 1),
+        }
+        for label, log in cases.items():
+            with self.subTest(case=label):
+                self.assertNotEqual(generator.twins_runtime_evidence_gaps(log), [])
 
 
 if __name__ == "__main__":
