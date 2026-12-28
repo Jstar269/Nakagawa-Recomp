@@ -2850,8 +2850,9 @@ static void append_window_ready_after_live_read(PlayerApp *app) {
 static void write_repeat_launch_package(const char *user_root, const char *disc_id,
                                         const char *self_path, const char *source_media_json,
                                         const char *source_record) {
-    char runtime_extra[512] = "";
-    char report_extra[512] = "";
+    /* Static, as every buffer below that a g_fixture_ pointer gets: a global never points into a stack frame. */
+    static char runtime_extra[512], report_extra[512];
+    runtime_extra[0] = report_extra[0] = '\0';
     if (source_record) {
         snprintf(runtime_extra, sizeof(runtime_extra), ",\"source_commit\":%s", source_record);
         snprintf(report_extra, sizeof(report_extra), ",\"runtime_source\":%s", source_record);
@@ -7873,7 +7874,8 @@ static void test_android_generic_package_uses_its_build_manifest(void) {
     char root[NK_MAX_PATH], inbox[NK_MAX_PATH], destination[NK_MAX_PATH];
     char iso[NK_MAX_PATH], seed[NK_MAX_PATH], path[NK_MAX_PATH * 3];
     char package[NK_MAX_PATH * 2], renamed[NK_MAX_PATH * 3];
-    char manifest[2048], hash[65], media[256], reason[1024], profile_id[64];
+    static char manifest[2048];
+    char hash[65], media[256], reason[1024], profile_id[64];
     assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
     assert(snprintf(inbox, sizeof(inbox), "%s/generic-inbox", root) < (int)sizeof(inbox));
     assert(snprintf(destination, sizeof(destination), "%s/generic-library", root) < (int)sizeof(destination));
@@ -8015,7 +8017,8 @@ static void android_staged_fixture(const char *inbox, const char *destination, c
                                    const char *seed, const char *media, const char *input_hash,
                                    const NkGameEntry *entry) {
     const char *disc = entry->disc_id, *title = entry->title_id;
-    char manifest[2048], reason[1024], profile_id[64];
+    static char manifest[2048];
+    char reason[1024], profile_id[64];
     char from[NK_MAX_PATH * 3], to[NK_MAX_PATH * 3];
     assert(nk_platform_remove_tree(inbox, NULL));
     assert(nk_platform_remove_tree(destination, NULL));
@@ -28056,6 +28059,7 @@ static void test_play_mode_texpack_settings(void) {
             assert(strstr(config->ace_spec, "texpack") == NULL && config->texpack_dir[0] == '\0');
             free(config);
         }
+        player_launch_work_release(work);
         app->request_launch = false;
         app->last_error.error_code[0] = '\0';
         memset(work, 0, sizeof(*work));
@@ -28781,7 +28785,8 @@ static void test_live_ace_declarations(void) {
     NkEnhancementDeclarationIdentity explicit_declaration;
     assert(nk_title_manifest_enhancement_declaration_identity(
         user_declaration, timing, title, false, &explicit_declaration));
-    char explicit_options[640], map_option[128] = "";
+    static char explicit_options[640];
+    char map_option[128] = "";
     for (int has_digest = 0; has_digest <= 1; has_digest++) {
         if (has_digest)
             snprintf(map_option, sizeof(map_option),
