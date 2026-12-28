@@ -3973,6 +3973,30 @@ class NativePlayerUiTests(unittest.TestCase):
                                  "the box is there again after Settings")
                 self.assertEqual(self.text_input_states(run), ["0", "1", "0", "1"])
 
+    def test_next_ui_android_keyboard_waits_for_a_tap_on_the_text_box(self) -> None:
+        """The nickname page and the find box draw keys of their own. On Android the system's
+        keyboard waits for a tap on the text box: a letter from a plugged-in keyboard, a tap on one
+        of the page's keys and a press that leaves the box don't bring it, and it goes with the
+        page. Failing before: SDL opened it by itself, on top of Skip and Done."""
+        states = re.compile(r"^\[PLAYER_UI_TEST\] system_keyboard frame=\d+ shown=(\w+)\r?$", re.M)
+        box = str(0x60000300)  # FLOW_ID_NICKNAME_FIELD
+        find = str(0x10000191)  # LIBRARY_ID_FIND_BOX
+        tap = ("TOUCH_DOWN", "WAIT_MS=50", "TOUCH_UP", "WAIT_MS=100")
+        away = ("KEY_X", "TEXT=x", "WAIT_MS=50", f"MOUSE_ON={self.NICKNAME_KEY_Q}", *tap,
+                f"MOUSE_ON={box}", "TOUCH_DOWN", "WAIT_MS=50", f"MOUSE_ON={self.NICKNAME_KEY_Q}",
+                "TOUCH_UP", "WAIT_MS=100")
+        android = {"NK_UI_TEST_ANDROID_HOST": "1"}
+        for name, view, events, env, expected in (
+            ("page", "nickname-prompt", away, android, ["0"]),
+            ("box", "nickname-prompt", (f"MOUSE_ON={box}", *tap), android, ["0", "1"]),
+            ("find", "library", ("KEY_SLASH", "WAIT_MS=200", f"MOUSE_ON={find}", *tap,
+                                 "KEY_ESCAPE", "WAIT_MS=200"), android, ["0", "1", "auto"]),
+            ("computer", "nickname-prompt", (f"MOUSE_ON={box}", *tap), {}, []),
+        ):
+            with self.subTest(name):
+                run = self.next_ui_run(view, ("WAIT_MS=1000", *events), env_extra=env, library_titles=4)
+                self.assertEqual(states.findall(str(run["stdout"])), expected)
+
     def test_next_ui_find_stops_at_its_cap(self) -> None:
         """#2206: what a hardware keyboard types into the find box goes through the shared
         keyboard's cap: 40 characters typed twice (the second time into a box that holds
@@ -6660,6 +6684,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # The nickname editor's Save and Skip (or Cancel), and Settings > Nickname (#2197).
     NICKNAME_SAVE = str(0x4560)
     NICKNAME_SKIP = str(0x4561)
+    NICKNAME_KEY_Q = str(0x457A)  # PLAYER_UI_ID_NICKNAME_KEY_BASE and the q's place
     SETTINGS_NICKNAME = str(0x4562)
     # A Windows build (#4896) has a Discord status row between Developer mode and Nickname on
     # Settings > Online and developer: one more Down to pass it, and one more control in a

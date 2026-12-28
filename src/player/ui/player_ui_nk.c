@@ -250,6 +250,7 @@ struct PlayerUiNk {
     UiKeyboard find_keyboard;  /* edits find_query (#2206) */
     UiKeyboardPaste find_paste; /* the last paste, said under the box until the next edit */
     bool find_text_input;
+    bool text_box_press;         /* the press that is down began on it */
     /* The key a text box took the press of, and whether another one repeats: a key held since
        before the box opened, or since the page before, types and deletes nothing in it. */
     SDL_Keycode typing_key;
@@ -5584,6 +5585,35 @@ bool player_ui_nk_take_secret(PlayerUiNk *player, const SDL_Event *event) {
 
 /* A tap or click beside the card of "Add this game build?" closes it, as Back does. The press
    that opened the question began before it, so it never counts. */
+/* Whether (x, y) is on the text box the page shows: the find box's, or the nickname editor's. */
+static bool player_ui_on_text_box(const PlayerUiNk *player, float x, float y) {
+    NkUiRect box;
+    return player->find_text_input &&
+           nk_ui_element_rect(player->ui, player->nickname_open ? FLOW_ID_NICKNAME_FIELD
+                                                                : player_ui_library_find_box(), &box) &&
+           x >= box.x && x < box.x + box.w && y >= box.y && y < box.y + box.h;
+}
+
+/* The pages with a text box draw keys of their own, for a controller and for touch. Android's
+   keyboard opened by itself on top of them, over Skip and Done, so there it waits for a tap on
+   the box. A keyboard that is plugged in types into the box without it. */
+static bool player_ui_keyboard_waits_for_tap(void) {
+    return nk_platform_host_kind() == NK_HOST_ANDROID;
+}
+
+static void player_ui_text_box_pointer(PlayerUiNk *player, const NkUiEvent *event) {
+    const bool on_box = player_ui_on_text_box(player, event->x, event->y);
+    if (event->down && !player->pointer_down) {
+        player->text_box_press = on_box;
+    } else if (!event->down && player->pointer_down) {
+        if (player->text_box_press && on_box && player_ui_keyboard_waits_for_tap()) {
+            (void)SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "1");
+            (void)SDL_StartTextInput(player->window);
+        }
+        player->text_box_press = false;
+    }
+}
+
 static void player_ui_add_build_pointer(PlayerUiNk *player, const NkUiEvent *event) {
     const bool pressed = event->down && !player->pointer_down;
     const bool released = !event->down && player->pointer_down;
@@ -5692,7 +5722,10 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
                 (void)nk_ui_router_handle_event(player->router, &translated[i]);
             }
         } else {
-            if (translated[i].type == NK_UI_EV_POINTER) player_ui_add_build_pointer(player, &translated[i]);
+            if (translated[i].type == NK_UI_EV_POINTER) {
+                player_ui_text_box_pointer(player, &translated[i]); /* before the next one: it reads pointer_down */
+                player_ui_add_build_pointer(player, &translated[i]);
+            }
             nk_ui_push_event(player->ui, &translated[i]);
         }
     }
@@ -7348,9 +7381,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
            phone's keyboard would stay up over another page. */
         player->find_text_input = text_input;
         if (player->find_text_input) {
+            if (player_ui_keyboard_waits_for_tap()) (void)SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
             (void)SDL_StartTextInput(window);
         } else {
-            (void)SDL_StopTextInput(window);
+            (void)SDL_StopTextInput(window); /* hides the keyboard a tap brought */
+            if (player_ui_keyboard_waits_for_tap()) (void)SDL_ResetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);
         }
     }
     display_scale = SDL_GetWindowDisplayScale(window);

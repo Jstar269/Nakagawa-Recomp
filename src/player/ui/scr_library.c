@@ -796,6 +796,8 @@ static void library_image_preview(NkUi *ui, const char *path, float width, float
     nk_ui_end_container(ui);
 }
 
+NkUiId player_ui_library_find_box(void) { return LIBRARY_ID_FIND_BOX; }
+
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model) {
     const NkUiTheme *theme;

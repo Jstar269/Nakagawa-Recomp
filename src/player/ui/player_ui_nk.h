@@ -2060,6 +2060,8 @@ bool player_ui_library_right_edge(const NkUi *ui, float *right);
 void player_ui_library_status(PlayerUiTitle *title, const NkUiTheme *theme, bool package_ready,
                               bool unrecorded, bool seen_boot);
 
+/* The library's find box, for a tap on it. */
+NkUiId player_ui_library_find_box(void);
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
 PlayerUiAction player_ui_screen_title(NkUi *ui,

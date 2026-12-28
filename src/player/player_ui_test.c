@@ -1817,6 +1817,14 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
             printf("[PLAYER_UI_TEST] text_input frame=%d active=%d\n", frame_number, text_input);
             last_text_input = text_input;
         }
+        /* What SDL is told about the system's own keyboard: 0 keeps it away, 1 brings it. */
+        static char last_keyboard[8] = "auto";
+        const char *keyboard_hint = SDL_GetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);
+        const char *keyboard = keyboard_hint != NULL ? keyboard_hint : "auto";
+        if (strcmp(keyboard, last_keyboard) != 0) {
+            printf("[PLAYER_UI_TEST] system_keyboard frame=%d shown=%s\n", frame_number, keyboard);
+            (void)snprintf(last_keyboard, sizeof(last_keyboard), "%s", keyboard);
+        }
         /* The library's find box (#2206) while it is open, in hex the same way. */
         const char *find = player_ui_nk_test_find(g_ui_test_next_ui);
         if (find != NULL) {
