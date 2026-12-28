@@ -9671,13 +9671,13 @@ void player_app_error_back(PlayerApp *app) {
         view = VIEW_LIBRARY;
     } else if (view == VIEW_PREREQ_CONSENT &&
                app->prerequisites.phase != PLAYER_PREREQ_CONSENT) {
-        /* The question about the download has been answered: only a retry asks it again. A setup
-           that waited for the tools goes on, as after Cancel. */
+        /* The question about the download has been answered: only a retry asks it again. */
         view = VIEW_LIBRARY;
-        if (app->wizard.waiting_tools) {
-            player_prereq_leave_unbuilt(app);
-            view = VIEW_SETUP_WIZARD;
-        }
+    }
+    if (app->wizard.waiting_tools && app->prerequisites.phase == PLAYER_PREREQ_FAILED) {
+        /* The setup that waited for the tools goes on, as after Cancel. */
+        player_prereq_leave_unbuilt(app);
+        view = VIEW_SETUP_WIZARD;
     }
     player_app_set_view(app, view);
 }
@@ -16181,6 +16181,8 @@ void player_app_prereq_no_python(PlayerApp *app, const PackagePythonCheck *check
             player_prereq_background_failed_queue(app);
             player_app_defer_background_result(app, &open_card);
             player_prereq_leave(app);
+        } else if (app->wizard.waiting_tools) {
+            player_error_over_setup(&app->last_error);
         }
         return;
     }

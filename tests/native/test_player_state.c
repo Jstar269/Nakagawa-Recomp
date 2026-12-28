@@ -16601,18 +16601,24 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
         assert(queue->active == !canceled && app->prerequisites.resume_build_pending == !canceled);
     }
     /* A download that fails has its own card. Retry download asks again, and Back goes on with
-       the setup, whose build leaves the queue, as after Cancel. */
-    for (int again = 0; again < 2; ++again) {
+       the setup, whose build leaves the queue, as after Cancel. So does Back on the card of a
+       Python that Windows won't start (elsewhere it is a missing one). */
+    enum { FAILED_BACK, FAILED_RETRY, FAILED_PYTHON };
+    const PackagePythonCheck no_python = {
+        .status = PACKAGE_PYTHON_BLOCKED, .spawn_error = 5, .path = "C:/tools/python.exe"};
+    for (int way = FAILED_BACK; way <= FAILED_PYTHON; ++way) {
         player_app_start_setup_wizard(app);
         app->inspecting_game = app->games[0];
         player_app_wizard_added(app);
         assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
         app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
         app->active_view = VIEW_PREREQ_PROGRESS;
-        player_app_prereq_fail(app, "PREREQUISITE_DOWNLOAD_FAILED", "Fixture");
+        if (way == FAILED_PYTHON) player_app_prereq_no_python(app, &no_python);
+        else player_app_prereq_fail(app, "PREREQUISITE_DOWNLOAD_FAILED", "Fixture");
         player_app_rebuild_queue_step(app);
         assert(app->active_view == VIEW_ERROR && queue->paused);
-        if (again) {
+        assert(strcmp(app->last_error.recovery_action_label, "Back to library") != 0);
+        if (way == FAILED_RETRY) {
             player_app_error_recover(app);
             assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
             player_app_prereq_cancel(app);
@@ -16624,23 +16630,28 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     }
     /* One that fails behind another card leaves that card open. Its Back leads to the setup, and
        the download's own card waits for the library. */
-    player_app_start_setup_wizard(app);
-    app->inspecting_game = app->games[0];
-    player_app_wizard_added(app);
-    app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
-    player_app_set_error(app, "CARD_FIXTURE", "Fixture", "Fixture", "Back to library", VIEW_LIBRARY);
-    player_app_prereq_fail(app, "PREREQUISITE_DOWNLOAD_FAILED", "Fixture");
-    assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, "CARD_FIXTURE") == 0);
-    assert(strcmp(app->last_error.recovery_action_label, "Back") == 0);
-    player_app_error_back(app);
-    player_app_rebuild_queue_step(app);
-    assert(app->active_view == VIEW_SETUP_WIZARD && !app->wizard.waiting_tools);
-    player_app_wizard_cancel(app);
-    player_app_rebuild_queue_step(app);
-    assert(app->active_view == VIEW_ERROR &&
-           strcmp(app->last_error.error_code, "PREREQUISITE_DOWNLOAD_FAILED") == 0);
-    player_app_error_back(app);
-    assert(app->active_view == VIEW_LIBRARY);
+    for (int way = FAILED_BACK; way <= FAILED_PYTHON; way += FAILED_PYTHON - FAILED_BACK) {
+        player_app_start_setup_wizard(app);
+        app->inspecting_game = app->games[0];
+        player_app_wizard_added(app);
+        app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+        player_app_set_error(app, "CARD_FIXTURE", "Fixture", "Fixture", "Back to library", VIEW_LIBRARY);
+        if (way == FAILED_PYTHON) player_app_prereq_no_python(app, &no_python);
+        else player_app_prereq_fail(app, "PREREQUISITE_DOWNLOAD_FAILED", "Fixture");
+        char failed[sizeof(app->prerequisites.error_code)];
+        snprintf(failed, sizeof(failed), "%s", app->prerequisites.error_code);
+        assert(app->active_view == VIEW_ERROR &&
+               strcmp(app->last_error.error_code, "CARD_FIXTURE") == 0);
+        assert(strcmp(app->last_error.recovery_action_label, "Back") == 0);
+        player_app_error_back(app);
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && !app->wizard.waiting_tools);
+        player_app_wizard_cancel(app);
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, failed) == 0);
+        player_app_error_back(app);
+        assert(app->active_view == VIEW_LIBRARY);
+    }
     assert(player_app_build_queue_add(app, 0));
     player_app_build_queue_pause(app);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
