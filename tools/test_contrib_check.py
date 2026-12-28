@@ -95,8 +95,8 @@ class TestRouting(unittest.TestCase):
 
     def test_a_changed_test_module_runs_itself(self) -> None:
         self.assertEqual(
-            contrib_check.python_test_modules(["tools/test_sched_invariants.py"]),
-            ["tools.test_sched_invariants"],
+            contrib_check.python_test_modules(["tools/test_disc_verify.py"]),
+            ["tools.test_disc_verify"],
         )
 
     def test_a_tool_with_a_companion_test_runs_that_test(self) -> None:
@@ -770,6 +770,481 @@ class TestRegistrySelection(unittest.TestCase):
         self.assertNotIn(contrib_check.REGISTRY_TEST,
                          contrib_check._registry_tests_for_paths(["docs/tools.test_production_smoke.md"]))
 
+    def test_a_changed_module_that_lists_folders_runs_the_drift_check_alone(self) -> None:
+        """A new glob is named before the push (#3934), without the minutes the whole registry test takes."""
+        drift = contrib_check.TREE_READER_TEST
+        self.assertTrue(TestTreeReadersAreDeclared.test_every_tree_reader_is_declared_or_hosted_only)
+        self.assertEqual(drift, f"{contrib_check.REGISTRY_TEST}.{TestTreeReadersAreDeclared.__name__}")
+        self.assertIn("sched_invariants", contrib_check.TREE_READER_DECLARED_SCANS)
+        self.assertEqual(contrib_check.python_test_modules(["tools/test_sched_invariants.py"]),
+                         [drift, "tools.test_sched_invariants"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "tools" / "contrib_check.py").write_text(
+                'NARROWABLE_MODULES = {"tools.test_listed": 1}\n\n'
+                'TREE_READER_DECLARED_SCANS: dict = {\n    "gone": {"folder": ()},\n}\n\n'
+                'TREE_READER_HOSTED_ONLY = {"tools.test_hosted": "9 s hosted"}\n', encoding="utf-8")
+            for name, text in (("test_globs", "FOUND = list(FOLDER.glob('*'))\n"), ("test_plain", "X = 1\n"),
+                               ("test_listed", "FOUND = list(FOLDER.glob('*'))\n"), ("test_hosted", "X = 1\n"),
+                               ("helper", "COMMAND = ['git', 'ls-files', 'src']\n"), ("quiet", "X = 1\n")):
+                (root / "tools" / f"{name}.py").write_text(text, encoding="utf-8")
+            for name, selected in (
+                    ("test_globs", {drift}), ("test_plain", set()), ("helper", {drift}), ("quiet", set()),
+                    ("test_gone", {drift}),  # deleted, and still declared
+                    ("test_listed", {contrib_check.REGISTRY_TEST}), ("test_hosted", {contrib_check.REGISTRY_TEST})):
+                with self.subTest(module=name):
+                    self.assertEqual(contrib_check._registry_tests_for_paths([f"tools/{name}.py"], root), selected)
+
+
+class TestTreeReadersAreDeclared(unittest.TestCase):
+    """The checkout against the tree-reader tables, in a class of its own so that a changed ``tools/`` module
+    that lists folders can run it alone (``contrib_check.TREE_READER_TEST``)."""
+
+    def test_every_tree_reader_is_declared_or_hosted_only(self) -> None:
+        """A module that globs a src/ or tests/native/ folder is selected by a TREE_READER_TESTS key
+        for every folder it lists, or is left to hosted CI with its reason; every other glob whose folder the
+        text does not tell is declared; no entry is stale."""
+        self.assertEqual(contrib_check.tree_reader_drift(), [])
+        for module, reason in contrib_check.TREE_READER_HOSTED_ONLY.items():
+            with self.subTest(module=module):
+                self.assertRegex(reason, r"\d s hosted", f"{module}: give the reason and the hosted weight")
+                self.assertIn(module, contrib_check.python_test_modules([f"tools/{module.removeprefix('tools.')}.py"]))
+
+
+class TestGlobsAreFollowedOrNamed(unittest.TestCase):
+    """A glob in a test module is followed to the folder it lists, or the drift check names it (#3934, #4228)."""
+
+    PREAMBLE = (
+        "from pathlib import Path\n"
+        "ROOT = Path(__file__).resolve().parents[1]\n"
+        "RT = ROOT / 'src' / 'rt'\n"
+        "CORE = ROOT / 'src' / 'core'\n")
+
+    #: Each lists src/rt and src/core, and the text says so.
+    FOLLOWED = {
+        "a comprehension": "FOUND = [path for folder in (RT, CORE) for path in folder.glob('*.c')]\n",
+        "a loop over a tuple constant": """\
+            FOLDERS = (RT, CORE)
+            for folder in FOLDERS:
+                list(folder.glob('*.c'))
+            """,
+        "an alias of the folder": """\
+            first = RT
+            second = first.parent / 'core'
+            FOUND = [*first.glob('*.c'), *second.glob('*.c')]
+            """,
+        "an alias of the method": """\
+            first, = RT.glob('*.c')
+            read = CORE.glob
+            read('*.c')
+            """,
+        "a name with two values": """\
+            folder = RT
+            if ROOT.is_dir():
+                folder = CORE
+            list(folder.glob('*.c'))
+            """,
+        "a loop name bound again in the body": """\
+            for folder in (RT,):
+                if folder.is_dir():
+                    folder = CORE
+                list(folder.glob('*.c'))
+            """,
+        "a function that reads a loop name later": """\
+            for folder in (RT,):
+                later = lambda: list(folder.glob('*.c'))
+            folder = CORE
+            later()
+            """,
+        "attributes": """\
+            class T:
+                core = CORE
+
+                def setUp(self):
+                    self.rt = RT
+
+                def test(self):
+                    return [*self.rt.glob('*.c'), *self.core.glob('*.c')]
+            """,
+        "a walrus": """\
+            folder = RT
+            FOUND = [(folder := CORE) for _ in range(1)]
+            list(folder.glob('*.c'))
+            """,
+        "a class's names in a loop of its body": """\
+            rt = ROOT / 'tools'
+
+            class T:
+                rt = RT
+                FOUND = []
+                for core in (CORE,):
+                    FOUND += [*rt.glob('*.c'), *core.glob('*.c')]
+            """,
+        "a class's names in a comprehension of its body": """\
+            rt = core = ROOT / 'tools'
+
+            class T:
+                rt = RT
+                core = CORE
+                FOUND = [path for path in rt.glob('*.c')], [path for path in core.glob('*.c')]
+            """,
+        "an attribute as the loop's name": """\
+            class T:
+                def test(self):
+                    for self.folder in (RT, CORE):
+                        list(self.folder.glob('*.c'))
+            """,
+    }
+
+    #: Each lists src/rt and src/core in a way the text does not tell for sure, with the text before ``.glob``.
+    NAMED = {
+        "enumerate": ("folder", """\
+            for _, folder in enumerate((RT, CORE)):
+                list(folder.glob('*.c'))
+            """),
+        "map over a function": ("folder", "FOUND = list(map(lambda folder: list(folder.glob('*.c')), (RT, CORE)))\n"),
+        "map over the method": ("Path", "FOUND = list(map(Path.glob, (RT, CORE), ('*.c', '*.c')))\n"),
+        "a list filled in place": ("folder", """\
+            FOLDERS = [RT]
+            FOLDERS.append(CORE)
+            for folder in FOLDERS:
+                list(folder.glob('*.c'))
+            """),
+        "a list filled through an alias": ("folder", """\
+            FOLDERS = [RT]
+            ALIAS = FOLDERS
+            ALIAS.append(CORE)
+            for folder in FOLDERS:
+                list(folder.glob('*.c'))
+            """),
+        "a list filled through a loop variable (#4228)": ("folder", """\
+            A = [RT]
+            B = [RT]
+            for group in (A, B):
+                group.append(CORE)
+            for folder in A:
+                list(folder.glob('*.c'))
+            """),
+        "a list filled through a dict": ("folder", """\
+            FOLDERS = {}
+            for folder in (RT, CORE):
+                FOLDERS.setdefault('c', []).append(folder)
+            FOUND = [path for folder in FOLDERS['c'] for path in folder.glob('*.c')]
+            """),
+        "a tuple that grows": ("folder", """\
+            FOLDERS = (RT,)
+            FOLDERS += (CORE,)
+            for folder in FOLDERS:
+                list(folder.glob('*.c'))
+            """),
+        "a tuple with a starred part": ("folder", """\
+            MORE = [CORE]
+            for folder in (RT, *MORE):
+                list(folder.glob('*.c'))
+            """),
+        "a dict of folders": ("folder", """\
+            FOLDERS = {'rt': RT, 'core': CORE}
+            for folder in FOLDERS.values():
+                list(folder.glob('*.c'))
+            """),
+        "a loop over pairs": ("folder", """\
+            for folder, pattern in ((RT, '*.c'), (CORE, '*.h')):
+                list(folder.glob(pattern))
+            """),
+        "unpacking": ("second", """\
+            first, second = RT, CORE
+            FOUND = [*first.glob('*.c'), *second.glob('*.c')]
+            """),
+        "a parameter": ("folder", """\
+            def listed(folder):
+                return list(folder.glob('*.c'))
+            FOUND = [*listed(RT), *listed(CORE)]
+            """),
+        "a parameter with a default": ("folder", """\
+            def listed(folder=RT):
+                return list(folder.glob('*.c'))
+            FOUND = [*listed(), *listed(CORE)]
+            """),
+        "a function's result": ("folder('core')", """\
+            def folder(name):
+                return ROOT / 'src' / name
+            FOUND = [*folder('rt').glob('*.c'), *folder('core').glob('*.c')]
+            """),
+        "a name another function sets": ("folder", """\
+            folder = RT
+            def move():
+                global folder
+                folder = CORE
+            move()
+            list(folder.glob('*.c'))
+            """),
+        "a computed folder name": ("ROOT / 'src' / name", """\
+            for name in sorted(['rt', 'core']):
+                list((ROOT / 'src' / name).glob('*.c'))
+            """),
+        "a computed pattern at the root": ("ROOT", """\
+            for name in ('rt', 'core'):
+                list(ROOT.glob('src/' + name + '/*.c'))
+            """),
+        "a match capture": ("second", """\
+            match (RT, CORE):
+                case (first, second):
+                    FOUND = [*first.glob('*.c'), *second.glob('*.c')]
+            """),
+        "a field of an object": ("FOLDERS.core", """\
+            from types import SimpleNamespace
+            FOLDERS = SimpleNamespace(rt=RT, core=CORE)
+            FOUND = [*FOLDERS.rt.glob('*.c'), *FOLDERS.core.glob('*.c')]
+            """),
+        "a folder of another module": ("paths.CORE", """\
+            import paths
+            FOUND = [*RT.glob('*.c'), *paths.CORE.glob('*.c')]
+            """),
+        "an import that is bound again": ("folder", """\
+            try:
+                from paths import RT as folder
+            except ImportError:
+                folder = CORE
+            list(folder.glob('*.c'))
+            """),
+        "a name that import * can bind": ("folder", """\
+            folder = RT
+            from paths import *
+            list(folder.glob('*.c'))
+            """),
+        "a dataclass field": ("self.folder", """\
+            import dataclasses
+
+            @dataclasses.dataclass
+            class Lister:
+                folder: Path = RT
+
+                def listed(self):
+                    return list(self.folder.glob('*.c'))
+            FOUND = [*Lister().listed(), *Lister(CORE).listed()]
+            """),
+        "a pattern that ends in a slash": ("folder", """\
+            def folders(folder):
+                return list(folder.glob('r*/'))
+            FOUND = folders(ROOT / 'src')
+            """),
+        "the method by its name": ("getattr(folder, 'glob')", """\
+            for folder in (RT, CORE):
+                getattr(folder, 'glob')('*.c')
+            """),
+        "the glob module": ("glob", """\
+            import glob
+            FOUND = [*glob.glob(str(RT / '*.c')), *glob.glob(str(CORE / '*.c'))]
+            """),
+        "the glob module's function": ("glob", """\
+            from glob import glob
+            FOUND = [*glob(str(RT / '*.c')), *glob(str(CORE / '*.c'))]
+            """),
+    }
+
+    def shape_root(self, body: str, module: str = "test_shape.py") -> Path:
+        """A checkout whose one test module is the preamble and *body*, with a source file in each folder."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("src/rt/a.c", "src/core/b.c", "src/core/b.h", "tests/native/c.c", "docs/d.md"):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text("", encoding="utf-8")
+        (root / "tools").mkdir()
+        (root / "tools" / module).write_text(self.PREAMBLE + dedent(body), encoding="utf-8")
+        return root
+
+    def scans(self, root: Path) -> set[tuple[str, str, bool]]:
+        return set(contrib_check.tree_reading_modules(root).get("tools.test_shape", frozenset()))
+
+    def named(self, root: Path) -> dict[str, str]:
+        """What the drift check says of each glob it could not follow, by the text before ``.glob``."""
+        return {owner: glob for owner, glob in contrib_check.unfollowed_globs(root).get("tools.test_shape", []) if glob}
+
+    def test_a_folder_the_text_tells_is_followed(self) -> None:
+        for shape, body in self.FOLLOWED.items():
+            with self.subTest(shape=shape):
+                root = self.shape_root(body)
+                self.assertEqual(
+                    {folder for folder, _pattern, _recursive in self.scans(root)}, {"src/rt", "src/core"})
+                self.assertEqual(self.named(root), {})
+
+    def test_every_other_glob_is_named(self) -> None:
+        """Most of these gave no finding before: the folder they miss was read, and nothing said so."""
+        hosted = {"tools.test_shape": "9 s hosted"}
+        for shape, (owner, body) in self.NAMED.items():
+            with self.subTest(shape=shape):
+                root = self.shape_root(body)
+                named = self.named(root)
+                self.assertIn(owner, named, "this glob is not named, and src/rt or src/core may be missing from "
+                                            f"what it was followed to: {sorted(self.scans(root))}")
+                self.assertRegex(named[owner], r"^tools/test_shape\.py:\d+: .*glob.* \(.+\)$")
+                problems = "\n".join(contrib_check.tree_reader_drift(root, {"src/": ("tools.test_shape",)}, {}))
+                self.assertIn(f"{named[owner]}: write the folder where it is listed, or say what {owner!r} lists in "
+                              "TREE_READER_DECLARED_SCANS['shape']", problems)
+                # Declared, it counts as the module's own scan; a module left to hosted CI needs no declaration.
+                declared = {"shape": dict.fromkeys(named, (("src", "*.c", True),))}
+                self.assertEqual(contrib_check.tree_reader_drift(
+                    root, {"src/": ("tools.test_shape",)}, {}, declared), [])
+                self.assertNotIn("DECLARED", "\n".join(contrib_check.tree_reader_drift(root, {}, hosted)))
+
+    def test_a_folder_outside_the_source_trees_is_not_named(self) -> None:
+        for shape, body in {
+            "a folder of the checkout": "list((ROOT / 'tools').glob('*'))\nlist(ROOT.glob('docs/*'))\n",
+            "the root's own entries": "list(ROOT.glob('*'))\nlist((ROOT / 'tests').glob('*.c'))\n",
+            "a folder that is not there": "list((ROOT / 'src' / 'gone').glob('*'))\n",
+            "an absolute path": "list(Path('/etc').glob('*'))\n",
+            "a temporary folder": """\
+                import scratch_dir
+                import tempfile
+
+                class T:
+                    def setUp(self):
+                        self.tmp = Path(tempfile.mkdtemp()).resolve()
+                        self.made = tempfile.TemporaryDirectory()
+                        self.entered = Path(self.enterContext(scratch_dir.TemporaryDirectory()))
+
+                    def test(self):
+                        with tempfile.TemporaryDirectory() as tmp:
+                            tmp = Path(tmp)
+                            copy = tmp / 'src' / 'rt'
+                            return [*copy.glob('*'), *self.tmp.glob('*'), *Path(self.made.name).rglob('*'),
+                                    *(self.entered / 'src').rglob('*')]
+                """,
+            "a pattern that no source name matches": """\
+                def listed(folder, name):
+                    return [*folder.rglob('*.json'), *folder.glob(f'{name}.exe')]
+                """,
+        }.items():
+            with self.subTest(shape=shape):
+                root = self.shape_root(body)
+                self.assertEqual((self.scans(root), self.named(root)), (set(), {}))
+
+    def test_a_folder_above_a_source_tree_reaches_it(self) -> None:
+        trees = {("src", "*.c", True), ("tests/native", "*.c", True)}
+        for glob, scans in {
+            "ROOT.rglob('*.c')": trees,
+            "ROOT.glob('**/*.c')": trees,
+            "ROOT.glob('*/rt/*.c')": trees,
+            "(ROOT / 'tests').rglob('*.c')": {("tests/native", "*.c", True)},
+            "ROOT.glob('src/rt/*.c')": {("src/rt", "*.c", False)},
+            r"ROOT.glob('src\\rt\\*.c')": {("src/rt", "*.c", False)},
+            "(ROOT / 'tools').glob('../src/rt/*.c')": {("src/rt", "*.c", False)},
+            "Path('src/rt').glob('*.c')": {("src/rt", "*.c", False)},
+        }.items():
+            with self.subTest(glob=glob):
+                root = self.shape_root(f"list({glob})\n")
+                self.assertEqual((self.scans(root), self.named(root)), (scans, {}))
+
+    def test_two_loops_with_one_name_keep_apart(self) -> None:
+        root = self.shape_root("""\
+            for folder in (RT,):
+                list(folder.glob('*.c'))
+            for folder in sorted([CORE]):
+                list(folder.glob('*.h'))
+            """)
+        self.assertEqual(self.scans(root), {("src/rt", "*.c", False)})
+        self.assertEqual(list(self.named(root)), ["folder"])
+        self.assertIn("'*.h'", self.named(root)["folder"])
+
+    def test_a_name_built_from_itself_is_named_when_it_moves(self) -> None:
+        root = self.shape_root("""\
+            folder = RT
+            folder = folder.parent
+            list(folder.glob('*'))
+            same = CORE
+            same = Path(same)
+            list(same.glob('*.c'))
+            """)
+        self.assertEqual(self.scans(root), {("src/rt", "*", False), ("src/core", "*.c", False)})
+        self.assertEqual(list(self.named(root)), ["folder"])
+
+    def test_a_declaration_covers_only_the_glob_it_names(self) -> None:
+        root = self.shape_root("""\
+            def listed(first, second):
+                return [*first.glob('*.c'), *second.glob('*.c')]
+            """)
+        table = {"src/": ("tools.test_shape",)}
+        declared: dict[str, dict[str, tuple[tuple[str, str, bool], ...]]] = {
+            "shape": {"first": (("src/rt", "*.c", False),), "gone": ()}}
+        self.assertEqual(contrib_check.tree_reader_drift(root, table, {}, declared), [
+            "tools/test_shape.py:6: second.glob('*.c') (second is a parameter): write the folder where it is listed, "
+            "or say what 'second' lists in TREE_READER_DECLARED_SCANS['shape']",
+            "TREE_READER_DECLARED_SCANS says what 'gone' lists in tools/test_shape.py, which has no such glob of an "
+            "unclear folder"])
+
+    def test_the_table_names_no_module_as_one_a_gate_runs(self) -> None:
+        """Hosted CI sends a change to a test module that a tool names whole through the native and Windows jobs
+        (``ci_paths._is_unexecuted_test``)."""
+        source = (ROOT / "tools" / "contrib_check.py").read_text(encoding="utf-8")
+        table, end, _rest = source.partition("\nTREE_READER_DECLARED_SCANS: ")[2].partition("\n}\n")
+        self.assertTrue(end)
+        self.assertEqual(re.findall(r"\btest_\w+", table), [])
+        for name in contrib_check.TREE_READER_DECLARED_SCANS:
+            self.assertTrue((ROOT / "tools" / f"test_{name}.py").is_file(), name)
+
+    def test_a_module_left_to_hosted_ci_tells_all_it_lists_or_nothing(self) -> None:
+        """``hosted_tree_readers`` leaves it out of a change that touches nothing it is declared to list."""
+        root = self.shape_root("""\
+            def listed(folder):
+                return [*folder.glob('*.c'), *CORE.glob('*.c')]
+            """)
+        hosted = {"tools.test_shape": "9 s hosted"}
+        rt, core = ("src/rt", "*.c", False), ("src/core", "*.c", False)
+        self.assertEqual(contrib_check.tree_reader_drift(root, {}, hosted, {}), [])
+        self.assertEqual(contrib_check.tree_reader_drift(root, {}, hosted, {"shape": {"folder": (rt, core)}}), [])
+        self.assertEqual(contrib_check.tree_reader_drift(root, {}, hosted, {"shape": {"folder": (rt,)}}), [
+            f"tools.test_shape lists {core} beside what TREE_READER_DECLARED_SCANS tells of it; add it there"])
+
+
+class TestScanFactsStore(unittest.TestCase):
+    """The drift check reads only the modules whose text changed since its last run."""
+
+    TEXT = "from pathlib import Path\nlist(Path('src/rt').glob('*.c'))\n\ndef f(d):\n    return d.glob('*.h')\n"
+
+    def setUp(self) -> None:
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "build" / "facts.json"
+
+    def read(self, *texts: str) -> tuple[list[object], int]:
+        """The facts of *texts* through a new store, saved, with how many of them it had to read."""
+        store = contrib_check._FactsStore(self.path)
+        with mock.patch.object(contrib_check, "_module_facts", wraps=contrib_check._module_facts) as read:
+            facts = [store.facts(text, "test_x") for text in texts]
+        store.save()
+        return facts, read.call_count
+
+    def test_an_unchanged_module_is_read_once(self) -> None:
+        first, reads = self.read(self.TEXT, self.TEXT)
+        self.assertEqual((reads, first[0]), (1, contrib_check._module_facts(self.TEXT, "test_x")))
+        self.assertEqual([path.name for path in self.path.parent.iterdir()], ["facts.json"])
+        self.assertEqual(self.read(self.TEXT, self.TEXT), (first, 0))
+        # A changed text is read, the others are not, and the old text's facts go.
+        self.assertEqual(self.read(self.TEXT + "X = 1\n")[1], 1)
+        self.assertEqual(self.read(self.TEXT)[1], 1)
+
+    def test_a_file_that_does_not_fit_is_written_anew(self) -> None:
+        facts, _reads = self.read(self.TEXT)
+        good = self.path.read_text(encoding="utf-8")
+        [digest] = json.loads(good)["modules"]
+        for damage in ("", good[:-9], "[]", "{}", json.dumps({**json.loads(good), "key": "another version"}),
+                       json.dumps({**json.loads(good), "modules": {digest: [[]]}}),
+                       json.dumps({**json.loads(good), "modules": {digest: None}})):
+            with self.subTest(damage=damage[:40]):
+                self.path.write_text(damage, encoding="utf-8")
+                self.assertEqual(self.read(self.TEXT), (facts, 1))
+                self.assertEqual(self.read(self.TEXT), (facts, 0))
+
+    def test_a_folder_that_cannot_be_written_is_no_failure(self) -> None:
+        self.path = self.path.parent.with_suffix(".txt") / "facts.json"
+        self.path.parent.write_text("a file in the folder's place", encoding="utf-8")
+        self.assertEqual([self.read(self.TEXT)[1], self.read(self.TEXT)[1]], [1, 1])
+
+    def test_only_the_checkout_keeps_its_facts(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "tools").mkdir()
+        (root / "tools" / "test_x.py").write_text(self.TEXT, encoding="utf-8")
+        self.assertEqual(list(contrib_check.unfollowed_globs(root)), ["tools.test_x"])
+        self.assertEqual([path.name for path in root.iterdir()], ["tools"])
+
 
 class TestSourceFileTestSelection(unittest.TestCase):
     """Changing a ``tests/native/`` or ``src/`` file must select the Python tests that exercise it."""
@@ -1024,9 +1499,15 @@ class TestSourceFileTestSelection(unittest.TestCase):
 
     def test_a_source_change_names_the_tree_readers_left_to_hosted_ci(self) -> None:
         """The review of #3706: the output named what it ran, not the tree readers it left to hosted CI."""
-        hosted = sorted(contrib_check.TREE_READER_HOSTED_ONLY)
+        everything = set(contrib_check.TREE_READER_HOSTED_ONLY)
+        # Two are declared with what they list: every file below src/, and the Python tests of tests/native/.
+        self.assertLessEqual({"tools.test_app_identity", "tools.test_ci_paths"}, everything)
+        hosted = sorted(everything - {"tools.test_ci_paths"})
         self.assertEqual(contrib_check.hosted_tree_readers(["src/rt/zz_new.c"], []), hosted)
-        self.assertEqual(contrib_check.hosted_tree_readers(["tests/native/zz_selftest.c"], []), hosted)
+        self.assertEqual(contrib_check.hosted_tree_readers(["tests/native/zz_selftest.c"], []),
+                         sorted(everything - {"tools.test_app_identity", "tools.test_ci_paths"}))
+        self.assertEqual(contrib_check.hosted_tree_readers(["tests/native/test_zz_new.py"], []),
+                         sorted(everything - {"tools.test_app_identity"}))
         self.assertEqual(contrib_check.hosted_tree_readers(["docs/zz.md", "tools/zz.py"], []), [])
         self.assertEqual(
             contrib_check.hosted_tree_readers(["src/rt/zz_new.c"], ["tools.test_nk_core"]),
@@ -1046,15 +1527,6 @@ class TestSourceFileTestSelection(unittest.TestCase):
         self.assertIn("  tree readers left to hosted CI: " + ", ".join(hosted) + "\n", out.getvalue())
         self.assertIn("  modules that read a changed file, not run whole here: tools.test_production_smoke\n",
                       out.getvalue())
-
-    def test_every_tree_reader_is_declared_or_hosted_only(self) -> None:
-        """A module that globs a src/ or tests/native/ folder is selected by a TREE_READER_TESTS key
-        for every folder it lists, or is left to hosted CI with its reason; no entry is stale."""
-        self.assertEqual(contrib_check.tree_reader_drift(), [])
-        for module, reason in contrib_check.TREE_READER_HOSTED_ONLY.items():
-            with self.subTest(module=module):
-                self.assertRegex(reason, r"\d s hosted", f"{module}: give the reason and the hosted weight")
-                self.assertIn(module, contrib_check.python_test_modules([f"tools/{module.removeprefix('tools.')}.py"]))
 
     @staticmethod
     def _fake_root(tmp: str, folders: tuple[str, ...], modules: dict[str, str]) -> Path:
@@ -1251,9 +1723,10 @@ class TestSourceFileTestSelection(unittest.TestCase):
             X = tree_sources(scopes=("src",))
             """
         name = "tools.test_seam"
-        declared = {name: ((("src", "*", True),), "tree_sources() rglobs each scope its caller passes")}
+        declared = {"seam": {"root / scope": (("src", "*", True),)}}  # tree_sources() rglobs each scope its caller passes
         with tempfile.TemporaryDirectory() as tmp:
             root = self._fake_root(tmp, ("src/player",), {"test_seam.py": seam})
+            (root / "src" / "player" / "a.c").write_text("", encoding="utf-8")
             self.assertEqual(contrib_check.tree_reading_modules(root), {})
             self.assertEqual(contrib_check.tree_reading_modules(root, declared), {name: frozenset({("src", "*", True)})})
             [unlisted] = contrib_check.tree_reader_drift(root, {}, {}, declared)
@@ -1261,9 +1734,10 @@ class TestSourceFileTestSelection(unittest.TestCase):
             self.assertIn(f"{name} lists src/zz_sub/zz_drift (('src', '*', True)); no TREE_READER_TESTS key selects it there",
                           contrib_check.tree_reader_drift(root, {"src/*": (name,)}, {}, declared))
             self.assertEqual(contrib_check.tree_reader_drift(root, {"src/": (name,)}, {}, declared), [])
-            gone = {"tools.test_gone": declared[name]}
-            self.assertEqual(contrib_check.tree_reader_drift(root, {}, {}, gone),
-                             ["tools.test_gone has TREE_READER_DECLARED_SCANS but no longer globs a folder"])
+            gone = {**declared, "gone": {"folder": ()}}
+            self.assertEqual(contrib_check.tree_reader_drift(root, {"src/": (name,)}, {}, gone),
+                             ["TREE_READER_DECLARED_SCANS says what 'folder' lists in tools/test_gone.py, which has "
+                              "no such glob of an unclear folder"])
 
 
 class TestClassLevelRouting(unittest.TestCase):
