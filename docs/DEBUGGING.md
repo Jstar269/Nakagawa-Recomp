@@ -1262,7 +1262,8 @@ automated run (`SR_PADSCRIPT`, `SR_PAD`, `SR_EXIT_AT_VBLANK`, `SR_PAUSE_SCRIPT`,
 `SR_HEADLESS`, `SR_HEADLESS_ACCEPT_PRESENTED_FRAMES`, `SR_LOADSTATE`, `SR_NOINPUT`, `SR_OSK_SCRIPT`,
 `SR_PERF_FRAMES`, `SR_SAVEDATA_LIST_SELECT`, `SR_SAVESTATE_AT`, `SR_VIDEOREC_START` or
 `SR_WATCHDOG_EXIT` set to anything but `0`, because a box would hold such a run for ever. Those keep
-the answer below. The list is `dialog_ui_unwatched_env` in `src/rt/dialog_ui.h`, and
+the answer below. A session a person plays and records from the launcher is watched: with
+`SR_RECORD` and `SR_RECORD_PLAYED=1` the deterministic clock does not count. The list is `dialog_ui_unwatched_env` in `src/rt/dialog_ui.h`, and
 `tools/test_env_registry.py` holds it to the registry. It is the runtime's only message box
 (`gui_dialog_box_show` in `src/rt/gui.c`; `tools/test_platform_seam.py` holds it to that). A
 renderer that has stopped ends the run and asks nothing.

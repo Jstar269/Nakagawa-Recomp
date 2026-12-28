@@ -8150,12 +8150,16 @@ static void selftest_dialog_box(void) {
         selftest_dialog_env("SR_DIALOG_UI", NULL);
         s_stub_dialog_interactive = 1;
     }
-    /* A recording a person plays is theirs to answer. */
+    /* A recording a person plays is theirs to answer, also on the deterministic clock the
+     * launcher starts it with (dialog-ui-selftest runs the launcher's whole start). */
     selftest_dialog_env("SR_RECORD", "run.nkrec");
     selftest_dialog_env("SR_RECORD_PLAYED", "1");
+    selftest_dialog_env("SR_DETERMINISTIC_CLOCK", "1");
     assert(gui_dialog_box_allowed());
-    selftest_dialog_env("SR_RECORD", NULL);
     selftest_dialog_env("SR_RECORD_PLAYED", NULL);
+    assert(!gui_dialog_box_allowed());
+    selftest_dialog_env("SR_DETERMINISTIC_CLOCK", NULL);
+    selftest_dialog_env("SR_RECORD", NULL);
 
     /* A person: a window that draws no dialogs, one whose UI cannot be made, and a draw that
      * failed all turn to the box, and no failure is reported to the session. */

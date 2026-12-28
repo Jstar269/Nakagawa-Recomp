@@ -835,6 +835,47 @@ static void test_moved_text_is_shown_again(void) {
     sr_msgdialog_overlay_set_host(0);
 }
 
+/* What the launcher sets for a session a person plays and records (src/core/nk_launch.c, the
+ * block under "Record this run while a person plays it"); tools/test_env_registry.py holds this
+ * table to that block. */
+static void test_env(const char *name, const char *value);
+static const struct { const char *name, *value; } k_launcher_recorded_play[] = {
+    { "SR_RECORD", "run.nkrec" },
+    { "SR_RECORD_PLAYED", "1" },
+    { "SR_DETERMINISTIC_CLOCK", "1" },
+    { "SR_REPLAY_CHECKPOINT_EVERY", "3600" },
+};
+
+/* A session a person plays and records is watched: it may get the message box, although the
+ * launcher puts it on the deterministic clock. The clock without that person, a recording that is
+ * not played, and any other unattended variable beside a played recording are still unwatched.
+ * MUTANT: dialog_ui_unwatched_env counts the clock in a played recording -- the person who
+ * records never gets the box. */
+static void test_recorded_play_is_watched(void) {
+    static const char *const cleared[] = { "SR_WINDOW_HIDDEN", "SR_DIALOG_UI", "SR_PADSCRIPT", "SR_PAD",
+                                           "SR_EXIT_AT_VBLANK", "SR_PAUSE_SCRIPT", "SR_REPLAY",
+                                           "SR_WATCHDOG_EXIT", "SR_LOADSTATE", "SR_SAVESTATE_AT" };
+    const size_t count = sizeof k_launcher_recorded_play / sizeof k_launcher_recorded_play[0];
+    for (size_t i = 0; i < sizeof cleared / sizeof cleared[0]; i++) test_env(cleared[i], NULL);
+    for (size_t i = 0; i < count; i++) test_env(k_launcher_recorded_play[i].name, k_launcher_recorded_play[i].value);
+    CHECK(!dialog_ui_automation_env() && !dialog_ui_unwatched_env() &&
+              dialog_ui_box_allowed(getenv("SR_DIALOG_UI"), 1, dialog_ui_window_hidden_env(),
+                                    dialog_ui_unwatched_env()) == 1,
+          "recorded play: the launcher's recorded session is a person's and may get the box");
+    test_env("SR_WATCHDOG_EXIT", "600");
+    CHECK(dialog_ui_unwatched_env(), "recorded play: another unattended variable still refuses the box");
+    test_env("SR_WATCHDOG_EXIT", NULL);
+    test_env("SR_RECORD_PLAYED", "0");
+    CHECK(dialog_ui_unwatched_env(), "recorded play: a recording nobody plays is unwatched");
+    test_env("SR_RECORD_PLAYED", "1");
+    test_env("SR_RECORD", NULL);
+    CHECK(dialog_ui_unwatched_env(), "recorded play: the clock with no recording is unwatched");
+    test_env("SR_RECORD_PLAYED", NULL);
+    CHECK(dialog_ui_unwatched_env(), "recorded play: the clock alone is unwatched");
+    for (size_t i = 0; i < count; i++) test_env(k_launcher_recorded_play[i].name, NULL);
+    CHECK(!dialog_ui_unwatched_env(), "recorded play: with nothing set a person's run is watched");
+}
+
 /* A long question the window drew while it scrolled, then shown whole some other way (the system
  * message box, after a draw failed): the person read all of it there, so Yes is taken at once,
  * and so is No. Without that word from the box, Cross on Yes only scrolls on, for ever.
@@ -915,6 +956,7 @@ int main(void) {
     test_policy();
     test_host_that_draws_nothing();
     test_shown_whole_takes_yes();
+    test_recorded_play_is_watched();
     test_list_moves_and_load();
     test_list_overwrite_and_delete();
     test_list_open_limits();

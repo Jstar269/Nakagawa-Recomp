@@ -120,7 +120,12 @@ static inline int dialog_ui_automation_env(void) {
  * ends it by itself, feeds it answers or input, takes its measurements unattended or puts it on
  * the deterministic clock. A box holds the scheduler's thread, so in such a run no timed exit
  * and no watchdog could end it. A drawn dialog does not ask this: it holds nothing, and a person
- * who plays a save state answers it. tools/test_env_registry.py holds the list to the registry. */
+ * who plays a save state answers it. tools/test_env_registry.py holds the list to the registry.
+ *
+ * One run with the deterministic clock is watched: the session a person plays and records. The
+ * launcher starts it with SR_RECORD, SR_RECORD_PLAYED=1 and SR_DETERMINISTIC_CLOCK=1 together
+ * (src/core/nk_launch.c, #4969), so there SR_RECORD_PLAYED=1 decides and the clock does not
+ * count. Every other name on the list still does. */
 #define DIALOG_UI_UNWATCHED_ENV(X) \
     X("SR_DETERMINISTIC_CLOCK") X("SR_GE_CAPTURE_EXIT") X("SR_HEADLESS") \
     X("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES") X("SR_LOADSTATE") X("SR_NOINPUT") X("SR_OSK_SCRIPT") \
@@ -130,9 +135,12 @@ static inline int dialog_ui_unwatched_env(void) {
 #define DIALOG_UI_UNWATCHED_NAME(name) name,
     static const char *const names[] = { DIALOG_UI_UNWATCHED_ENV(DIALOG_UI_UNWATCHED_NAME) };
 #undef DIALOG_UI_UNWATCHED_NAME
+    const char *record = getenv("SR_RECORD"), *played = getenv("SR_RECORD_PLAYED");
+    const int person_records = record && record[0] && played && strcmp(played, "1") == 0;
     if (dialog_ui_automation_env()) return 1;
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         const char *value = getenv(names[i]);
+        if (person_records && strcmp(names[i], "SR_DETERMINISTIC_CLOCK") == 0) continue;
         if (value && value[0] && strcmp(value, "0") != 0) return 1;
     }
     return 0;
