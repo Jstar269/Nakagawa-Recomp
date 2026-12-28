@@ -393,6 +393,29 @@ class AnalysisIrTests(unittest.TestCase):
         self.assertIn("unresolved-indirect", view)
         self.assertEqual(analysis_ir.canonical_json(ir), before)
 
+    def test_pseudocode_shows_the_condition_of_every_conditional_branch(self):
+        # MIPS32: BEQ, BNE, BLEZ, BGTZ, BLTZ, BGEZ, their likely forms and BC1T go to the first
+        # return, BLTZAL calls the second one.
+        branches = ((0x10850000, "if r4 == r5 goto"), (0x14850000, "if r4 != r5 goto"),
+                    (0x50850000, "if r4 == r5 goto"), (0x54850000, "if r4 != r5 goto"),
+                    (0x18800000, "if r4 <= 0 goto"), (0x1C800000, "if r4 > 0 goto"),
+                    (0x04800000, "if r4 < 0 goto"), (0x04810000, "if r4 >= 0 goto"),
+                    (0x58800000, "if r4 <= 0 goto"), (0x5C800000, "if r4 > 0 goto"),
+                    (0x04820000, "if r4 < 0 goto"), (0x04830000, "if r4 >= 0 goto"),
+                    (0x45010000, "if unknown condition (0x45010003) goto"),
+                    (0x04900000, "if r4 < 0 call"))
+        first = 2 * len(branches)
+        words = []
+        for i, (word, text) in enumerate(branches):
+            target = first + (2 if text.endswith("call") else 0)
+            words += [word | (target - 2 * i - 1), NOP]
+        view = analysis_ir.pseudocode(
+            analysis_ir.build_ir(self._report((*words, JR_RA, NOP, JR_RA, NOP))), BASE)
+        for i, (_, text) in enumerate(branches):
+            target = BASE + 4 * (first + (2 if text.endswith("call") else 0))
+            with self.subTest(branch=i):
+                self.assertIn(f"0x{BASE + 8 * i:08x}  {text} 0x{target:08x}", view)
+
 
 # Single-image ladder workloads. ladder-gap leaves a deliberate hole, ladder-title2-negative is a
 # refusal fixture and ladder-overlay places three more images at run time: none is one module.

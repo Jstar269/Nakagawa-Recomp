@@ -662,9 +662,15 @@ def _expression(insn: dict, transfer: dict | None) -> str:
         if target is None:
             return f"{kind} via {left}"
         if op in (4, 5, 20, 21):
-            condition = "==" if op in (4, 20) else "!="
-            return f"if {left} {condition} {right} goto 0x{target:08x}"
-        return f"{kind} 0x{target:08x}"
+            condition = f"{left} {'==' if op in (4, 20) else '!='} {right}"
+        elif op in (1, 6, 7, 22, 23):  # the rt field of opcode 1 says which test it is
+            test = {6: "<=", 7: ">", 22: "<=", 23: ">"}.get(op, ">=" if rt & 1 else "<")
+            condition = f"{left} {test} 0"
+        elif op in (17, 18):
+            condition = f"unknown condition (0x{word:08x})"
+        else:
+            return f"{kind} 0x{target:08x}"
+        return f"if {condition} {'call' if kind == 'call' else 'goto'} 0x{target:08x}"
     offset = (word & 0x7fff) - (word & 0x8000)
     address = f"{left} {'-' if offset < 0 else '+'} {abs(offset)}"
     if word == 0:
