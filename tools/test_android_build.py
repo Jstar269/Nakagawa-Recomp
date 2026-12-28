@@ -4568,7 +4568,7 @@ class AndroidPackageExportTests(unittest.TestCase):
             enhancement_package=None, experimental_60hz=False, code_hook_package=None,
             ace_cull=False, build_speed=None, progress_json=None, log_file=None,
             register_local_compatibility_record=False, android_ndk=None, android_apk=None,
-            aot_stage_dir=None)
+            aot_stage_dir=None, no_decrypt=False)
         for name, value in overrides.items():
             setattr(args, name, value)
         return args
