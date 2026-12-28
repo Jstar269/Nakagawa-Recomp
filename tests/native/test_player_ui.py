@@ -9516,8 +9516,12 @@ class NativePlayerUiTests(unittest.TestCase):
                  if line.startswith("[PLAYER_UI_TEST] page_text ")]
         self.assertTrue(any("CHEATS (1 ON)" in line for line in shown), "the seeded cheat is counted")
         self.assertEqual(self.screens(run)[-1], ("library", "2"))
-        self.assertIn("CHEATS", shown[-1])
-        self.assertNotIn("CHEATS (", shown[-1])
+        # The Play mode button says it too while cheats are on (#6091); the count is the other button's.
+        play_mode = "PLAY MODE: WITH CHEATS (LIBRARY DEFAULT)"
+        self.assertIn(play_mode, shown[-1])
+        page = shown[-1].replace(play_mode, "")
+        self.assertIn("CHEATS", page)
+        self.assertNotIn("CHEATS (", page)
 
     # The next UI's controller page (player_ui_nk.h), as the frame line prints it.
     CONTROLLER_FOCUS = {
