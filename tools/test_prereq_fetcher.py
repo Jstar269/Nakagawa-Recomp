@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 REPOSITORY_ROOT_FOR_TESTS = Path(__file__).resolve().parent.parent
 
 from nk_core.prereq_fetcher import (
+    BUNDLE_REQUIRED_FILES,
     PrerequisiteFetchError,
     default_data_root,
     download_verified_item,
@@ -42,6 +43,11 @@ from nk_core.prereq_fetcher import (
     verify_bundle,
     verify_source_archive,
 )
+
+
+#: Stand-ins, as package members, for the build tools no release bundle may lack.
+REQUIRED_TOOLS = {path.removeprefix("msys64/").replace("*", "1.0"): f"synthetic {path}\n".encode()
+                  for path in BUNDLE_REQUIRED_FILES if path.startswith("msys64/")}
 
 
 def _zip_payload() -> bytes:
@@ -1065,10 +1071,12 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             for name, data in python_files.items():
                 archive.writestr(name, data)
         members = msys_members if msys_members is not None else {
+            **REQUIRED_TOOLS,
             "ucrt64/bin/gcc.exe": b"synthetic gcc\n",
-            "ucrt64/bin/mingw32-make.exe": b"synthetic make\n",
             "ucrt64/share/licenses/gcc/COPYING": b"GPL text\n",
         }
+        # Every MSYS2 package names itself, and the bundle records its DLLs under that name (#3450).
+        members = {".PKGINFO": b"pkgname = mingw-w64-ucrt-x86_64-gcc\npkgver = 1.0-test\n", **members}
         msys_tar = io.BytesIO()
         with tarfile.open(fileobj=msys_tar, mode="w:gz") as archive:
             for name, data in members.items():
@@ -1124,10 +1132,8 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         bundle = stage_bundle(manifest, dest, self.root / "cache", allow_http=True)
         self.assertEqual((dest / "python" / "python.exe").read_bytes(), b"synthetic python\n")
         self.assertEqual((dest / "msys64" / "ucrt64" / "bin" / "gcc.exe").read_bytes(), b"synthetic gcc\n")
-        # A zip cannot carry links: the package's link is a regular copy of its target.
-        cc = dest / "msys64" / "ucrt64" / "bin" / "cc.exe"
-        self.assertFalse(cc.is_symlink())
-        self.assertEqual(cc.read_bytes(), b"synthetic gcc\n")
+        # A zip cannot carry links, so the package's cc.exe would be a second copy of gcc.exe (#5987).
+        self.assertFalse(os.path.lexists(dest / "msys64" / "ucrt64" / "bin" / "cc.exe"))
         self.assertFalse((dest / ".staging").exists())
         self.assertFalse((dest / "downloads").exists())
         lines = (dest / "bundle-inventory.txt").read_text(encoding="utf-8").splitlines()
@@ -1136,8 +1142,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             digest, size_text, relative = line.split(" ", 2)
             listed[relative] = (digest, int(size_text))
         self.assertEqual(sorted(listed), [
-            "msys64/ucrt64/bin/cc.exe", "msys64/ucrt64/bin/gcc.exe",
-            "msys64/ucrt64/bin/mingw32-make.exe", "msys64/ucrt64/share/licenses/gcc/COPYING",
+            *sorted(f"msys64/{name}" for name in (*REQUIRED_TOOLS, "ucrt64/share/licenses/gcc/COPYING")),
             "notices/SOURCES.txt",
             "notices/cpython-embed-amd64/LICENSE.txt",
             "notices/mingw-w64-ucrt-x86_64-gcc/ucrt64/share/licenses/gcc/COPYING",
@@ -1242,9 +1247,13 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             stage_bundle(manifest, REPOSITORY_ROOT_FOR_TESTS / "build" / "prereqs-test",
                          self.root / "cache", allow_http=True)
         self.assertFalse((REPOSITORY_ROOT_FOR_TESTS / "build" / "prereqs-test").exists())
-        without_make = self.bundle_manifest(msys_members={"ucrt64/bin/gcc.exe": b"synthetic gcc\n"})
-        with self.assertRaisesRegex(PrerequisiteFetchError, "BUNDLE_INCOMPLETE: .*mingw32-make.exe"):
-            stage_bundle(without_make, self.root / "incomplete", self.root / "cache2", allow_http=True)
+        for number, tool in enumerate(REQUIRED_TOOLS):
+            with self.subTest(tool=tool):
+                without = self.bundle_manifest(msys_members={k: v for k, v in REQUIRED_TOOLS.items() if k != tool})
+                with self.assertRaisesRegex(PrerequisiteFetchError,
+                                            f"BUNDLE_INCOMPLETE: .*/{re.escape(tool.rpartition('/')[2])}"):
+                    stage_bundle(without, self.root / f"incomplete-{number}", self.root / f"cache-{number}",
+                                 allow_http=True)
 
     def test_bundle_command_line_reports_json_and_refuses_a_missing_cache(self) -> None:
         manifest = self.bundle_manifest()
@@ -1259,55 +1268,83 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             self.assertEqual(fetcher_main(["--manifest", str(manifest), "--bundle-dest", str(self.root / "x")]), 2)
         self.assertEqual(json.loads(out.getvalue())["code"], "BUNDLE_CACHE_REJECTED")
 
-    def test_bundle_strips_documentation_and_keeps_every_licence_file(self) -> None:
-        # Release policy (#1285): share/doc, share/info and share/man hold
-        # GFDL-licensed manuals that a build never reads; they are not shipped. A licence
-        # that a package keeps only in share/doc (MSYS2 mpfr's COPYING.LESSER) must still
-        # reach notices/.
-        documentation = {
-            "ucrt64/share/doc/mpfr/COPYING.LESSER": b"LGPL-3.0 text\n",
-            "ucrt64/share/doc/mpfr/FAQ.html": b"<p>manual</p>\n",
-            "ucrt64/share/info/gcc.info": b"GFDL manual\n",
-            "ucrt64/share/man/man1/gcc.1": b".TH GCC 1\n",
-        }
-        manifest = self.bundle_manifest(msys_members={
-            "ucrt64/bin/gcc.exe": b"synthetic gcc\n",
-            "ucrt64/bin/mingw32-make.exe": b"synthetic make\n",
+    def test_bundle_carries_what_a_build_uses_and_every_licence_file(self) -> None:
+        # #5987: of the pinned packages a bundle carries the programs a game build runs, each once, and what
+        # they read. #1285: the GFDL manuals stay out, and a licence that a package keeps only in share/doc
+        # (MSYS2 mpfr's COPYING.LESSER) still reaches notices/.
+        gcc = "ucrt64/lib/gcc/x86_64-w64-mingw32/1.0"
+        carried = {
+            **REQUIRED_TOOLS,
+            f"{gcc}/libgcc.a": b"!<arch>\n", f"{gcc}/libgcc_eh.a": b"!<arch>\n",
+            f"{gcc}/crtbegin.o": b"start\n", f"{gcc}/crtend.o": b"end\n",
+            f"{gcc}/include/immintrin.h": b"/* intrinsics */\n",
+            "ucrt64/bin/libiconv-2.dll": b"library\n",
+            "ucrt64/include/stdio.h": b"/* C */\n", "ucrt64/include/SDL3/SDL.h": b"/* SDL3 */\n",
+            "ucrt64/lib/crt2.o": b"start\n", "ucrt64/lib/libkernel32.a": b"!<arch>\n",
             "ucrt64/share/licenses/gcc/COPYING": b"GPL text\n",
-            "ucrt64/share/gcc-1.0/python/libstdcxx.py": b"kept\n",
-            # Not licence files: the name rule takes only a dotted suffix.
-            "ucrt64/include/notice_board.h": b"/* header */\n",
-            "ucrt64/bin/license-check.exe": b"tool\n",
-            "ucrt64/share/doc/mpfr/COPYINGS": b"not a licence\n",
-            **documentation,
-        })
-        dest = self.root / "stripped"
+        }
+        left_out = {
+            # Second names, and binutils' second folder.
+            "ucrt64/bin/x86_64-w64-mingw32-gcc.exe": b"synthetic gcc\n", "ucrt64/bin/ld.exe": b"linker\n",
+            "ucrt64/bin/as.exe": b"assembler\n", "ucrt64/x86_64-w64-mingw32/bin/objdump.exe": b"objdump\n",
+            "ucrt64/x86_64-w64-mingw32/bin/ld.bfd.exe": b"linker\n",
+            # The C++ compiler and link-time optimisation.
+            "ucrt64/bin/g++.exe": b"C++\n", f"{gcc}/cc1plus.exe": b"C++\n", f"{gcc}/lto1.exe": b"LTO\n",
+            f"{gcc}/libstdc++.a": b"!<arch>\n", "ucrt64/include/c++/1.0/vector": b"// C++\n",
+            "ucrt64/lib/bfd-plugins/liblto_plugin.dll": b"plugin\n",
+            # The libraries' own programs and data, and names that only look like a carried file.
+            "ucrt64/bin/license-check.exe": b"tool\n", "ucrt64/bin/glib-mkenums.py": b"tool\n",
+            "ucrt64/bin/sub/other.dll": b"library\n", "ucrt64/lib/pkgconfig/sdl3.pc": b"Name: SDL3\n",
+            "ucrt64/lib/libfoo.la": b"libtool\n", "ucrt64/share/gcc-1.0/python/libstdcxx.py": b"printers\n",
+            "ucrt64/share/locale/de/LC_MESSAGES/gcc.mo": b"Deutsch\n",
+            # Manuals.
+            "ucrt64/share/doc/mpfr/COPYING.LESSER": b"LGPL-3.0 text\n",
+            "ucrt64/share/doc/mpfr/COPYINGS": b"not a licence\n",  # the name rule takes only a dotted suffix
+            "ucrt64/share/info/gcc.info": b"GFDL manual\n", "ucrt64/share/man/man1/gcc.1": b".TH GCC 1\n",
+        }
+        manifest = self.bundle_manifest(msys_members={**carried, **left_out})
+        dest = self.root / "used"
         bundle = stage_bundle(manifest, dest, self.root / "cache", allow_http=True)
-        share = dest / "msys64" / "ucrt64" / "share"
-        for folder in ("doc", "info", "man"):
-            self.assertFalse((share / folder).exists(), folder)
-        self.assertEqual((share / "gcc-1.0" / "python" / "libstdcxx.py").read_bytes(), b"kept\n")
+        msys = dest / "msys64"
+        self.assertEqual(sorted(path.relative_to(msys).as_posix() for path in msys.rglob("*") if path.is_file()),
+                         sorted(carried))
+        self.assertFalse([path for path in msys.rglob("*") if path.is_dir() and not any(path.iterdir())])
         notices = dest / "notices" / "mingw-w64-ucrt-x86_64-gcc"
         self.assertEqual(sorted(path.relative_to(notices).as_posix() for path in notices.rglob("*") if path.is_file()),
                          ["ucrt64/share/doc/mpfr/COPYING.LESSER", "ucrt64/share/licenses/gcc/COPYING"])
         self.assertEqual((notices / "ucrt64/share/doc/mpfr/COPYING.LESSER").read_bytes(), b"LGPL-3.0 text\n")
-        self.assertEqual(bundle["stripped_documentation"], {
-            "paths": ["msys64/ucrt64/share/doc", "msys64/ucrt64/share/info", "msys64/ucrt64/share/man"],
-            "file_count": len(documentation) + 1,
-            "bytes": sum(len(data) for data in documentation.values()) + len(b"not a licence\n"),
-        })
-        inventory = (dest / "bundle-inventory.txt").read_text(encoding="utf-8")
-        self.assertNotIn("msys64/ucrt64/share/doc/", inventory)
+        # cc.exe, the package's link to gcc.exe, is the one more.
+        self.assertEqual(bundle["left_out"], {
+            "file_count": len(left_out) + 1,
+            "bytes": sum(map(len, left_out.values())) + len(carried["ucrt64/bin/gcc.exe"])})
         self.assertEqual(verify_bundle(manifest, dest), bundle)
-        # An extracted tree that lists a manual again is refused by name.
-        manual = share / "info" / "gcc.info"
-        manual.parent.mkdir(parents=True)
-        manual.write_bytes(documentation["ucrt64/share/info/gcc.info"])
-        digest = hashlib.sha256(manual.read_bytes()).hexdigest()
-        with (dest / "bundle-inventory.txt").open("a", encoding="utf-8", newline="\n") as stream:
-            stream.write(f"{digest} {manual.stat().st_size} msys64/ucrt64/share/info/gcc.info\n")
-        with self.assertRaisesRegex(PrerequisiteFetchError,
-                                    "msys64/ucrt64/share/info/gcc.info is documentation the bundle does not ship"):
+        # An extracted tree that lists such a file again is refused by name.
+        inventory = (dest / "bundle-inventory.txt").read_text(encoding="utf-8")
+        for name in ("ucrt64/share/info/gcc.info", "ucrt64/bin/g++.exe", f"{gcc}/cc1plus.exe",
+                     "ucrt64/x86_64-w64-mingw32/bin/ld.bfd.exe", "ucrt64/include/c++/1.0/vector"):
+            with self.subTest(name=name):
+                digest = hashlib.sha256(left_out[name]).hexdigest()
+                (dest / "bundle-inventory.txt").write_text(
+                    f"{inventory}{digest} {len(left_out[name])} msys64/{name}\n", encoding="utf-8")
+                with self.assertRaisesRegex(PrerequisiteFetchError,
+                                            f"BUNDLE_INVALID: msys64/{re.escape(name)} is not a file the bundle ships"):
+                    verify_bundle(manifest, dest)
+
+    def test_bundle_dll_records_name_exactly_the_dlls_it_carries(self) -> None:
+        # tools/package_notices.py reads a DLL's package version from these records (#3450).
+        plugin = "ucrt64/lib/bfd-plugins/liblto_plugin.dll"
+        manifest = self.bundle_manifest(msys_members={
+            **REQUIRED_TOOLS, "ucrt64/bin/libgcc_s_seh-1.dll": b"runtime\n", plugin: b"plugin\n"})
+        dest = self.root / "records"
+        stage_bundle(manifest, dest, self.root / "cache", allow_http=True)
+        record = json.loads((dest / "installed.json").read_text(encoding="utf-8"))
+        dlls = record["installed"]["mingw-w64-ucrt-x86_64-gcc"]["package"]["dlls"]
+        self.assertEqual(sorted(dlls), ["ucrt64/bin/libgcc_s_seh-1.dll",
+                                        "ucrt64/lib/gcc/x86_64-w64-mingw32/1.0/liblto_plugin.dll"])
+        del dlls["ucrt64/bin/libgcc_s_seh-1.dll"]
+        (dest / "installed.json").write_text(json.dumps(record), encoding="utf-8")
+        with self.assertRaisesRegex(PrerequisiteFetchError, "BUNDLE_INVALID: no package record names "
+                                                            "msys64/ucrt64/bin/libgcc_s_seh-1.dll"):
             verify_bundle(manifest, dest)
 
     def test_bundle_notices_name_the_pinned_source_of_every_artifact(self) -> None:

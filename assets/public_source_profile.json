@@ -1986,6 +1986,7 @@
     "tools/test_build_graph_snapshot.py",
     "tools/test_build_system_parity.py",
     "tools/test_build_truth.py",
+    "tools/test_bundle_build_inputs.py",
     "tools/test_callback_correctness.py",
     "tools/test_ci_paths.py",
     "tools/test_ci_required.py",

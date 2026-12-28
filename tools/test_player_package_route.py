@@ -374,9 +374,9 @@ def release_layout_problems(release: Path, manifest: Path, path_value: str) -> l
         prereq_fetcher.verify_bundle(manifest, prereqs)
     except prereq_fetcher.PrerequisiteFetchError as error:
         problems.append(str(error))
+    carried = [path.relative_to(prereqs).as_posix() for path in prereqs.rglob("*") if path.is_file()]
     problems.extend(f"RELEASE_BUNDLE_PROGRAM_MISSING: prereqs/{program}"
-                    for program in prereq_fetcher.BUNDLE_REQUIRED_FILES
-                    if not (prereqs / program).is_file())
+                    for program in prereq_fetcher.missing_bundle_files(carried))
     bundle = prereqs.resolve()
     for entry in filter(None, path_value.split(os.pathsep)):
         folder = Path(entry)
@@ -1063,7 +1063,8 @@ class TestReleaseLayoutRules(unittest.TestCase):
     Each case breaks one rule of a layout that passes and checks that the problem names it.
     """
 
-    PROGRAMS = ("ucrt64/bin/gcc.exe", "ucrt64/bin/mingw32-make.exe")
+    PROGRAMS = tuple(path.removeprefix("msys64/").replace("*", "1.0")
+                     for path in prereq_fetcher.BUNDLE_REQUIRED_FILES if path.startswith("msys64/"))
 
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="nk-release-layout-")
@@ -1079,8 +1080,9 @@ class TestReleaseLayoutRules(unittest.TestCase):
         cache = base / "cache"
         toolchain = io.BytesIO()
         with tarfile.open(fileobj=toolchain, mode="w:gz") as archive:
-            for member in programs:
-                data = f"synthetic {member}\n".encode()
+            for member in (".PKGINFO", *programs):
+                data = (b"pkgname = toolchain\npkgver = 1.0\n" if member == ".PKGINFO"
+                        else f"synthetic {member}\n".encode())
                 info = tarfile.TarInfo(member)
                 info.size = len(data)
                 archive.addfile(info, io.BytesIO(data))
@@ -1149,13 +1151,13 @@ class TestReleaseLayoutRules(unittest.TestCase):
         self.assertIn("BUNDLE_INVALID: msys64/ucrt64/bin/mingw32-make.exe is missing.", self.problems())
 
     def test_a_bundle_staged_from_another_manifest_is_refused(self) -> None:
-        other = self.write_manifest("other", ("ucrt64/bin/gcc.exe", "ucrt64/bin/mingw32-make.exe",
-                                              "ucrt64/bin/ld.exe"))
+        other = self.write_manifest("other", (*self.PROGRAMS, "ucrt64/bin/libother.dll"))
         self.assertEqual(self.problems(manifest=other),
                          ["BUNDLE_INVALID: the bundle was staged from a different manifest."])
 
     def test_a_bundle_without_a_program_build_package_runs_is_refused(self) -> None:
-        manifest = self.write_manifest("no-make", ("ucrt64/bin/gcc.exe",))
+        manifest = self.write_manifest("no-make", tuple(program for program in self.PROGRAMS
+                                                        if not program.endswith("/mingw32-make.exe")))
         release = self.lay_out("release-no-make", manifest)
         self.assertEqual(self.problems(release, manifest),
                          ["RELEASE_BUNDLE_PROGRAM_MISSING: prereqs/msys64/ucrt64/bin/mingw32-make.exe"])
