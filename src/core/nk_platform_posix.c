@@ -3416,6 +3416,7 @@ static jfieldID s_android_https_length;
 /* AppUpdate.install (nk_platform_android_install_update). */
 static jclass s_android_update_class;
 static jmethodID s_android_update_install;
+static jmethodID s_android_update_may_charge;   /* connectionMayCharge; NULL when not found */
 
 void *nk_platform_android_new_string(void *jni_env, const char *text, const char *what,
                                      bool from_java) {
@@ -3576,6 +3577,9 @@ static void android_https_load(JNIEnv *env) {
     if (install) {
         s_android_update_class = (jclass)(*env)->NewGlobalRef(env, update);
         s_android_update_install = install;
+        s_android_update_may_charge =
+            (*env)->GetStaticMethodID(env, s_android_update_class, "connectionMayCharge", "()Z");
+        if (!s_android_update_may_charge) (*env)->ExceptionClear(env);
     } else {
         (*env)->ExceptionClear(env);
     }
@@ -4565,6 +4569,22 @@ int nk_platform_android_install_update(const char *apk_path, const char *expecte
     return result;
 }
 
+bool nk_platform_connection_may_charge(void) {
+    bool attached = false;
+    bool may_charge = true;   /* no answer: the player asks */
+    JNIEnv *env = s_android_update_may_charge ? android_thread_env(&attached) : NULL;
+    if (env) {
+        may_charge = (*env)->CallStaticBooleanMethod(env, s_android_update_class,
+                                                     s_android_update_may_charge) == JNI_TRUE;
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            may_charge = true;
+        }
+    }
+    android_thread_detach(attached);
+    return may_charge;
+}
+
 void nk_platform_android_https_close(NkAndroidHttps *answer) {
     JNIEnv *env = NULL;
     if (!answer) return;
@@ -4577,6 +4597,10 @@ void nk_platform_android_https_close(NkAndroidHttps *answer) {
     }
     android_thread_detach(answer->attached);
     free(answer);
+}
+#else
+bool nk_platform_connection_may_charge(void) {
+    return false;
 }
 #endif
 

@@ -6600,6 +6600,10 @@ _APP_UPDATE_STUBS = {
             public void registerReceiver(BroadcastReceiver r, IntentFilter f, int flags) { receiver = r; }
             public void unregisterReceiver(BroadcastReceiver r) {}
             public static int refusedPages, openedPages;
+            public static String connection = "free";
+            public <T> T getSystemService(Class<T> type) {
+                return connection.equals("none") ? null : type.cast(new android.net.ConnectivityManager());
+            }
             public void startActivity(Intent i) {
                 if (refusedPages > 0) { refusedPages--; throw new ActivityNotFoundException(); }
                 openedPages++;
@@ -6651,6 +6655,14 @@ _APP_UPDATE_STUBS = {
             public final Intent target;
             public IntentSender(Context c, Intent i) { context = c; target = i; }
             public boolean isExplicit() { return target.component != null; }
+        }""",
+    "android/net/ConnectivityManager": """
+        import android.content.Context;
+        public class ConnectivityManager {
+            public boolean isActiveNetworkMetered() {
+                if (Context.connection.equals("refused")) throw new SecurityException();
+                return Context.connection.equals("metered");
+            }
         }""",
     "android/net/Uri": "public class Uri { public static Uri parse(String s) { return new Uri(); } }",
     "android/os/Build": """
@@ -6761,7 +6773,9 @@ _APP_UPDATE_STUBS = {
         import android.content.*;
         import android.content.pm.PackageManager;
         public class LauncherActivity extends Context {
-            public static LauncherActivity current() { return new LauncherActivity(); }
+            public static LauncherActivity current() {
+                return connection.equals("closed") ? null : new LauncherActivity();
+            }
             public PackageManager getPackageManager() { return new PackageManager(); }
             public String getPackageName() { return "nakagawa"; }
             public void runOnUiThread(Runnable r) { r.run(); }
@@ -6778,6 +6792,11 @@ _APP_UPDATE_STUBS = {
             public static void main(String[] args) throws Exception {
                 Build.VERSION.SDK_INT = Integer.parseInt(args[0]);
                 String mode = args[3];
+                if (mode.startsWith("connection=")) {
+                    Context.connection = mode.substring("connection=".length());
+                    System.out.println("may_charge=" + AppUpdate.connectionMayCharge());
+                    return;
+                }
                 PackageInstaller.stale = mode.equals("stale");
                 PackageInstaller.silent = mode.equals("silent");
                 PackageManager.allowInstalls = !mode.startsWith("permission");
@@ -6861,6 +6880,15 @@ class AndroidAppUpdateTests(unittest.TestCase):
         self.assertEqual(len(private_receiver), 1)
         self.assertEqual(private_receiver[0].get(fields + "exported"), "false")
         self.assertIsNone(private_receiver[0].find("intent-filter"))
+
+    def test_download_asks_unless_android_says_the_connection_is_free(self) -> None:
+        """#5103: only Android's own "not metered" skips the question before an update download. A
+        metered connection asks, and so does one Android can't tell about: no launcher window, no
+        connectivity service, or a refused call."""
+        for connection, asks in (("free", "false"), ("metered", "true"), ("none", "true"),
+                                 ("refused", "true"), ("closed", "true")):
+            with self.subTest(connection=connection):
+                self.assertEqual(self._install(29, f"connection={connection}"), f"may_charge={asks}")
 
     def test_no_answer_from_android_ends_the_attempt(self) -> None:
         """#5381 review: Android may never answer (the player leaves its prompt without choosing).
@@ -9684,6 +9712,7 @@ _PERMISSIONS_5103 = frozenset({
     "android.permission.WAKE_LOCK",
     "android.permission.POST_NOTIFICATIONS",
     "android.permission.ACCESS_LOCAL_NETWORK",
+    "android.permission.ACCESS_NETWORK_STATE",
 })
 
 _PERMISSION_PROBE = """

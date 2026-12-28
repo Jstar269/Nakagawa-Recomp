@@ -2314,6 +2314,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
                            bool from_keyboard) {
     if (player_app_asking_remove_fonts(app)) {
         player_app_answer_remove_fonts(app, false);
+    } else if (app->active_view == VIEW_UPDATES && app->update.charge_question) {
+        app->update.charge_question = false;   /* Back answers the question with Cancel */
     } else if (app->active_view == VIEW_SETUP_WIZARD) {
         player_app_wizard_back(app);
     } else if (app->active_view == VIEW_CONTROLLER_SETTINGS) {
@@ -4841,11 +4843,13 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             if (!nk_offline()) app->request_cover_art_refresh = true;
             break;
         case PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE:
-            if (app->update.phase == PLAYER_UPDATE_AVAILABLE) {
+            if (player_update_download_chosen(&app->update, nk_platform_connection_may_charge() ||
+                                              player_ui_test_connection_may_charge())) {
                 player_update_start(app, PLAYER_UPDATE_JOB_DOWNLOAD);
             }
             break;
         case PLAYER_UI_SETTINGS_CANCEL_UPDATE:
+            app->update.charge_question = false;
             if (s_update_job && s_update_job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
                 player_update_cancel(s_update_job);
             }

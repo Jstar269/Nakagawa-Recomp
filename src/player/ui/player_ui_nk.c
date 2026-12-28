@@ -2550,6 +2550,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                 model.update_can_download = newest->has_zip && update->check.newer &&
                                             update->can_verify && nk_update_release_signed(newest);
             }
+            model.update_charge_question = update->charge_question && model.update_can_download;
             model.update_zip_name = newest->zip_name;
             model.update_zip_bytes = newest->zip_size;
         }
@@ -3424,7 +3425,10 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
             screen += app->achievements_sign_out_asked ? 1u : app->steam_art_settings_open ? 2u : 0u;
             break;
         case VIEW_SETTINGS: screen += app->performance_page ? 1u : 0u; break;
-        case VIEW_UPDATES: screen += (unsigned)app->update.phase; break;
+        case VIEW_UPDATES:
+            /* The question before a download that may cost money opens on its own control. */
+            screen += (unsigned)app->update.phase + (app->update.charge_question ? 16u : 0u);
+            break;
         /* The second question opens with the focus on Back, never on the button under it. */
         case VIEW_CONFIRM_FACTORY_RESET: screen += app->factory_delete_asked ? 1u : 0u; break;
         case VIEW_PROBLEM_REPORT: screen += (unsigned)app->report.phase; break;
@@ -3563,6 +3567,11 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                    ZIP focuses CHECK FOR UPDATES. */
                 switch (app->update.phase) {
                     case PLAYER_UPDATE_AVAILABLE:
+                        if (app->update.charge_question) {
+                            /* The press that asked must not also answer: Cancel has the focus. */
+                            focus = PLAYER_UI_ID_UPDATE_CANCEL;
+                            break;
+                        }
                         focus = nk_update_download_supported() &&
                                 !nk_update_installed_by_setup(app->install_root) &&
                                 app->update.check.newest.has_zip &&
