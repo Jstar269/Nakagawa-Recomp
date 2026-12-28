@@ -198,9 +198,13 @@ env:
     awk -v RS='' '/^cmake==/' tools/requirements-lock.txt > "$lock"
     version=$(sed -n 's/^cmake==\([0-9.]*\) .*/\1/p' "$lock")
     test -n "$version"
-    python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
-      --target "$RUNNER_TEMP/wheel" -r "$lock"
-    bin="$RUNNER_TEMP/wheel/cmake/data/bin"
+    if [ "${1:-}" = installed ]; then
+      bin=$(python -I -c 'import cmake; print(cmake.CMAKE_BIN_DIR)')
+    else
+      python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+        --target "$RUNNER_TEMP/wheel" -r "$lock"
+      bin="$RUNNER_TEMP/wheel/cmake/data/bin"
+    fi
     actual=$("$bin/cmake" --version | sed -n 1p)
     if [ "$actual" != "cmake version $version" ]; then
       echo "::error::Expected CMake $version, got $actual" >&2
@@ -762,8 +766,10 @@ jobs:
             tools/requirements-lock.txt
 
       - name: Install Python tooling dependencies
-        # The same hashed lock the Python tooling job installs.
-        run: python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt
+        # These lints do not use CMake.
+        run: |
+          sed '/^cmake==/,/^$/d' tools/requirements-lock.txt > "$RUNNER_TEMP/tools.txt"
+          python -m pip install --disable-pip-version-check --require-hashes -r "$RUNNER_TEMP/tools.txt"
 
       - name: Run the documentation lint tests
         run: python -m unittest tools.test_lint_docs
@@ -1136,11 +1142,11 @@ jobs:
 
       - name: Install Python tooling dependencies
         # The same hashed lock the Python tooling job installs.
-        run: python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt
+        run: python -m pip install --disable-pip-version-check --force-reinstall --only-binary=cmake --require-hashes -r tools/requirements-lock.txt
 
       - name: Install the pinned CMake
         timeout-minutes: 5
-        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install installed
 
       # Each lane runs its units in one unittest process, in a checkout of its own (a worktree of
       # this one), as each shard of the Python tooling job does, so a module that edits tracked
@@ -1556,13 +1562,13 @@ jobs:
         # pre-commit hook is the only Ruff runner, and the pin test keeps both
         # versions equal.
         run: |
-          python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt
+          python -m pip install --disable-pip-version-check --force-reinstall --only-binary=cmake --require-hashes -r tools/requirements-lock.txt
           # The checkout itself is not installed: the tests import from tools/, and
           # building it would fetch an unhashed setuptools (Scorecard PinnedDependencies).
 
       - name: Install the pinned CMake
         timeout-minutes: 5
-        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install installed
 
       - name: Enforce tools mypy baseline
         # The baseline reads the whole tools/ tree, not a shard's modules, so one shard
@@ -2794,8 +2800,8 @@ jobs:
     # frozen repository, and the image digest fixes what is preinstalled. It is not required:
     # ci_required does not need it, so a failure shows red on this job and on the run without
     # blocking a merge (docs/CI.md, "GCC 16 canary", has the criteria for making it required).
-    # It runs only on the nightly schedule and on a manual run, like c_coverage: on every full pull
-    # request it held one of the account's 20 runners for 15 minutes and could stop nothing.
+    # Like c_coverage, it runs only on the nightly schedule and on a manual run. On a pull
+    # request that routed native checks it held one of the account's 20 runners for 15 minutes and could stop nothing.
     # A hosted runner, not the nk-wsl pool: a container job needs Docker on the runner.
     runs-on: ubuntu-26.04
     container:

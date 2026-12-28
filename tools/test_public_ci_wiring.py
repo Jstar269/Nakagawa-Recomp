@@ -6626,7 +6626,14 @@ class CmakePinTests(unittest.TestCase):
         for job, first_use in self.FIRST_USE.items():
             with self.subTest(job=job):
                 step = _uncommented("\n".join(_ci_step(blocks[job], self.STEP) or []))
-                self.assertIn('run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install', step)
+                installed = job in ("quick_python", "python_tools")
+                suffix = " installed" if installed else ""
+                self.assertEqual(_inline_runs(step), ['run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install' + suffix])
+                if installed:
+                    deps = "Install Python tooling dependencies"
+                    self.assertLess(_ci_step_index(blocks[job], deps), _ci_step_index(blocks[job], self.STEP))
+                    command = "--force-reinstall --only-binary=cmake --require-hashes -r tools/requirements-lock.txt"
+                    self.assertIn(command, "\n".join(_ci_step(blocks[job], deps) or []))
                 self.assertNotIn("if:", step)
                 self.assertNotIn("continue-on-error", step)
                 self.assertLess(_ci_step_index(blocks[job], self.STEP), _ci_step_index(blocks[job], first_use))
@@ -7423,13 +7430,14 @@ class StaticAnalysisWiringTests(unittest.TestCase):
     def test_findings_pass_and_a_missed_planted_defect_or_a_missing_tool_fails(self) -> None:
         stubs = """
             clang() { cat; }
-            cppcheck() { [[ "$BROKEN" != cppcheck ]] || return 127; printf '%s\\n' "$CPPCHECK" >&2; }
+            cppcheck() { [[ "$BROKEN" != cppcheck ]] || return 127; printf '%s\\n' "$CPPCHECK" >&2; return "$CPP_STATUS"; }
             run-clang-tidy() { [[ "$BROKEN" != clang-tidy ]] || return 127; printf '%s\\n' "$TIDY"; return "$TIDY_STATUS"; }
         """
         real = f"{ROOT}/src/core/nk_iso.c:7:3: warning: a finding of the project's own [uninitvar]"
         planted = {check: f"{ROOT}/planted.c:2:9: warning: planted [{check}]" for check in self.PLANTED}
         for label, missing, broken, status, passes in (
             ("findings and the planted defects", None, "", 0, True),
+            ("cppcheck failed after reporting", None, "late", 17, False),
             ("run-clang-tidy reports a failed worker", None, "", 1, False),
             ("clang-tidy failed after reporting", None, "", 2, False),
             ("clang-tidy killed after reporting", None, "", 137, False),
@@ -7442,12 +7450,13 @@ class StaticAnalysisWiringTests(unittest.TestCase):
                 lines = {check: line for check, line in planted.items() if check != missing}
                 summary = Path(tmp) / "summary.md"
                 done = self.run_step(
-                    self.RUN, stubs, tmp, GITHUB_STEP_SUMMARY=_bash_path(summary), BROKEN=broken, TIDY_STATUS=str(status),
+                    self.RUN, stubs, tmp, GITHUB_STEP_SUMMARY=_bash_path(summary), BROKEN=broken,
+                    CPP_STATUS=str(status if broken == "late" else 0), TIDY_STATUS=str(0 if broken == "late" else status),
                     CPPCHECK="\n".join([real, *(line for check, line in lines.items() if check == self.PLANTED[0])]),
                     TIDY="\n".join(line for check, line in lines.items() if check != self.PLANTED[0]))
                 self.assertEqual(done.returncode == 0, passes, done.stdout + done.stderr)
-                if status:
-                    self.assertEqual(done.returncode, status)
+                if status or broken:
+                    self.assertEqual(done.returncode, status or 127)
                 if passes:
                     self.assertIn("### cppcheck: 1 findings", summary.read_text(encoding="utf-8"))
                     self.assertIn("| 1 | `uninitvar` |", summary.read_text(encoding="utf-8"))
@@ -8173,7 +8182,8 @@ class TwoTierInvariantTests(CiRunHarness):
         block = _workflow_job_blocks("ci.yml")["quick_checks"]
         text = "\n".join(block)
         for command in (
-            "python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt",
+            "sed '/^cmake==/,/^$/d' tools/requirements-lock.txt > \"$RUNNER_TEMP/tools.txt\"",
+            'python -m pip install --disable-pip-version-check --require-hashes -r "$RUNNER_TEMP/tools.txt"',
             "python -m unittest tools.test_lint_docs",
             "python -m unittest tools.test_readme_images",
             "python tools/format_portability_check.py",

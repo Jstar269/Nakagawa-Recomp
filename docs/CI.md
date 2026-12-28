@@ -80,7 +80,7 @@ run add the informational C coverage job (`c_coverage`): 27 jobs in all, with th
 they also run. The Linux arm64 canary (`linux_arm64`, [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444))
 makes 28, the nightly and manual Windows drawing job (`windows_vulkan`, #5739) 29, and the static analysis of a
 manual run (`static_analysis`, #2575) 30. Since 28 December 2026 the two
-Linux canaries run on the nightly schedule and a manual run only, so a full pull request run needs 25 of the 30.
+Linux canaries run on the nightly schedule and a manual run only. A pull request that routes every gate uses 25 jobs.
 Nothing was dropped and no command changed; jobs were merged and their steps run one after another. Three things differ in
 when or how a step runs, and none of them skips a step
 where it ran before:
@@ -872,9 +872,9 @@ The hosted images ship different CMake releases, so the eight Linux jobs of `ci.
 `android_build` and `static_analysis`) first install one exact release and put it first on `PATH`
 ([#5440](https://github.com/Jstar269/nakagawa-recomp/issues/5440)). The two Python jobs need it because
 some of their tests configure and build with CMake, and the Android job because Gradle's `fetchNativeDeps`
-runs the `cmake` on `PATH`. `NK_CMAKE_INSTALL` installs the `cmake` wheel that
-`tools/requirements-lock.txt` pins, with pip's hash checks, checks the version the binary reports, and
-fails instead of falling back to the image's CMake. The step takes a few seconds.
+runs the `cmake` on `PATH`. The two Python jobs install the wheel with their other locked tools. Elsewhere,
+`NK_CMAKE_INSTALL` installs it separately. Both routes use pip's hash checks and the version in
+`tools/requirements-lock.txt`. The helper checks the binary's version before adding its directory to `PATH`.
 
 The workflow reads the version from the lock. Dependabot updates it and the hashes in its monthly pull
 request. In the same pull request, update the PyPI artifact list (`assets/pypi_tool_metadata_*.json`),
@@ -1278,7 +1278,7 @@ GCC 16.2 on Linux. It runs beside `native_tools`, which stays on `ubuntu-24.04` 
 on the nightly schedule and on a manual run. Windows already compiles with GCC 16.2: MSYS2 UCRT64
 ships it and `assets/prereq_manifest.json` pins it. This job adds GCC 16 against glibc.
 
-Until 28 December 2026 it and the arm64 canary also ran on every full pull request run. Neither can block a
+Until 28 December 2026 both canaries ran on full pull request runs that routed the native gates. Neither can block a
 merge, and each held one of the account's 20 runners: 15.1 and 16.4 minutes, medians of the 20 newest
 successful full runs. The nightly run checks the default branch, so it can catch a regression only after
 the change lands. To check a change earlier, follow the [manual run guidance](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit).
