@@ -5306,6 +5306,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-GE-RTT-001",
                 # The 2026-11-06 acceptance-eligible hle-audio-rest (#279, boot 138) run.
                 "PSP-HLE-AUDIO-REST-001",
+                # The hle-audio-rest-short run of a45e344a5 (#6095, boot 378, game context), 2026-12-25 to 26 (UTC).
+                "PSP-HLE-AUDIO-REST-002",
                 # The 2026-11-08 acceptance-eligible hle-io-seek (#1380, boot 156), vfpu-unmodeled
                 # (#326, boot 157), hle-nickname-limit (#2197, boot 155), vfpu-quad-wb (#326, boot
                 # 159), vfpu-convert (#326, boot 160) and vfpu-cc-cmov (#326, boots 159 and 161) runs.
@@ -5372,6 +5374,13 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-SAS-005",
                 # The sas-next run of 3cac63e9f (#6062, boot 376, game context) on 2026-12-26 (UTC).
                 "PSP-SAS-006",
+                # The sas-off run of 8de513651 (#5651, boot 380, game context) the same night.
+                "PSP-SAS-007",
+                # The at3-calls run of b375f7430 (#6094, boot 386, game context) the same night.
+                "PSP-AT3-004",
+                # The sas-rest and audio-chan runs (#6094, boots 382 and 384, game context) the same night.
+                "PSP-SAS-008",
+                "PSP-HLE-AUDIO-CHAN-001",
                 # The 2026-12-26 (UTC) hle-user-misc run of 1c031aa9cda5 (#6094, boot 436, game context).
                 "PSP-HLE-USER-MISC-001",
             },
@@ -24995,6 +25004,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-rtt", "PSP-GE-RTT-001", "MEASURED"),
             ("hle-std-handles", "PSP-HLE-STDIO-001", "MEASURED"),
             ("hle-audio-rest", "PSP-HLE-AUDIO-REST-001", "MEASURED"),
+            ("hle-audio-rest-short", "PSP-HLE-AUDIO-REST-002", "MEASURED"),
             ("hle-io-seek", "PSP-HLE-IO-SEEK-001", "MEASURED"),
             ("hle-nickname-limit", "PSP-HLE-NICKNAME-001", "MEASURED"),
             ("vfpu-unmodeled", "PSP-VFPU-UNMODELED-001", "MEASURED"),
@@ -25017,10 +25027,10 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-mix", "PSP-SAS-003", "MEASURED"),
             ("sas-key", "PSP-SAS-005", "MEASURED"),
             ("sas-next", "PSP-SAS-006", "MEASURED"),
-            ("sas-off", "PSP-SAS-007", "NOT_RUN"),
-            ("sas-rest", "PSP-SAS-008", "NOT_RUN"),
-            ("at3-calls", "PSP-AT3-004", "NOT_RUN"),
-            ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "NOT_RUN"),
+            ("sas-off", "PSP-SAS-007", "MEASURED"),
+            ("sas-rest", "PSP-SAS-008", "MEASURED"),
+            ("at3-calls", "PSP-AT3-004", "MEASURED"),
+            ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "MEASURED"),
             ("sas-rev", "PSP-SAS-009", "NOT_RUN"),
             ("sas-rev-set", "PSP-SAS-010", "NOT_RUN"),
             ("sas-voice", "PSP-SAS-012", "NOT_RUN"),
@@ -25205,6 +25215,20 @@ class Record20261015Tests(unittest.TestCase):
         cells = [line for line in section.splitlines() if line.startswith("| `")]
         self.assertEqual([line.split("`")[1] for line in cells], list(parse_golden.SAS_KEY_CELLS) * 2)
         self.assertIn("| `play-pcm` | `0x3ff00000` | `0x3ff00000` | 0 | `0x3ff00000` | `0xfffffffe` |", cells)
+
+    def test_the_sas_off_run_is_measured_cell_by_cell(self) -> None:
+        # #5651: the run on 2026-12-26 (UTC) and its values.
+        row = self.rows["PSP-SAS-007"]
+        self.assertEqual(row["hardware_evidence"], "MEASURED")
+        self.assertNotIn("evidence_note", row)
+        self.assertEqual(row["evidence_cases"], ["sas-off-*"])
+        for term in ("2026-12-26 UTC", "PSP-3000", "boot 380", "game context", "8de513651dc8", "8 of 8 records",
+                     "acceptance-eligible", "0x80420016", "0x37f00000"):
+            self.assertIn(term, row["measurement_note"])
+        self.assertIn("- **PSP-3000 single-case run of `sas-off` (2026-12-26 UTC)**", self.doc)
+        section = self.doc.split("### PSP-SAS-007 capture 2026-12-26", 1)[1].split("\n### ", 1)[0]
+        cells = [line.split("`")[1] for line in section.splitlines() if line.startswith("| `")]
+        self.assertEqual(cells, list(parse_golden.SAS_OFF_CELLS))
 
     def test_the_sas_next_run_is_measured_with_every_recorded_sample(self) -> None:
         # #6062: the 2026-12-26 run and its values.

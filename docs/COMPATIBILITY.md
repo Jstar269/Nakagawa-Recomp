@@ -5,10 +5,9 @@ and what still needs work, with the issue that tracks it. When a game needs some
 it usually stops and names the missing piece. Some games end without naming a cause, and some keep running on a
 black screen ([whole library](#whole-library)). This page lists those stopping points.
 
-Nakagawa accepts the PSP's SAS reverb settings but doesn't play reverb yet. In stereo you hear the original
-sound without reverb, even if the game asked for reverb alone; a game that mixes four channels itself gets its
-effect sends without reverb. The first time a game turns reverb on, Nakagawa logs `SAS_REVERB_UNMODELED` once
-for that run ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
+Nakagawa plays the PSP's own sound reverb, all nine kinds, in games that output stereo. A game that mixes four
+channels itself still gets its effect sends without reverb, and Nakagawa logs `SAS_REVERB_UNMODELED` once for that
+run ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 ## What works today
 
@@ -438,7 +437,7 @@ later counts are higher. The [showcase video](https://youtu.be/mddOVOH1U6g) show
 ## Subsystem compatibility
 
 Each row comes from the maintained engineering contracts and the live GitHub issues. Unsupported operations
-usually stop at a named point. SAS reverb logs a warning and lets the game continue
+usually stop at a named point. SAS reverb in four-channel output logs a warning and lets the game continue
 ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 | Subsystem | State | Current capability & boundaries | Tracking issue |

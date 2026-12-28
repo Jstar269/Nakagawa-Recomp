@@ -208,7 +208,7 @@ extern void sr_audio_replace_silent_queue(int ch, int frames, int hold);
 /* ---- the audio device under the deterministic clock (#2037) --------------------------------
  *
  * The host mixer drains its queue in host time. A guest that paces itself against the queue
- * (sceAudioOutput*Blocking waits out the lead beyond two periods, sceAudioGetChannelRestLength
+ * (sceAudioOutput*Blocking waits out the lead beyond one period, sceAudioGetChannelRestLength
  * and the PSMF player's audio lead report it) then sees guest time depend on how fast the host
  * ran: a run that is faster than real time never sees the queue drain, so each blocking output
  * waits out the same lead again, guest time races ahead of the work, and the title sits in its
@@ -248,33 +248,36 @@ static void audio_vq_drain(uint32_t slot) {
 
 /* ---- what the host mixer holds that the guest does not see ----------------------------------
  *
- * The PSP plays a channel's buffer as it is handed over, so a guest that keeps two periods queued
- * never runs its channel dry. A host output device does not drain like that: it takes a whole
+ * The PSP plays a channel's buffer as it is handed over, so a guest that is released with one period
+ * left (below, #6095) never runs its channel dry. A host output device does not drain like that: it takes a whole
  * block from the mixer at a time (441 frames from WASAPI and 1024 from DirectSound on the
  * reference PC), and the guest thread that refills the queue learns of a pull only when its wait
- * ends, from a host scheduler that can be late. Held to two periods of a 256-frame channel (512
- * frames), the queue is smaller than one 1024-frame pull: every pull came up short, and Warship
+ * ends, from a host scheduler that can be late. When the queue was held to two periods of a 256-frame
+ * channel (512 frames), it was smaller than one 1024-frame pull: every pull came up short, and Warship
  * Gunner 2 Portable's 256-frame channel delivered three periods per pull, 75% of its audio, with
- * the queue empty at 2491 of its pushes in 59 seconds. With 441-frame pulls the two periods cover
- * a pull and nothing more, so each late wake was a dropout.
+ * the queue empty at 2491 of its pushes in 59 seconds. With 441-frame pulls the two periods covered
+ * a pull and nothing more, so each late wake was a dropout (#2361).
  *
- * So the queue holds one device pull and one display period, P + W frames, where the guest's view
- * of it is two periods: P is the block the device was seen to take at once
- * (sr_audio_host_pull_frames) and W one VBLANK period, the longest the scheduler ordinarily runs
+ * So the queue holds one device pull and a margin for late wakes, P + W frames, where the guest's view
+ * of it is one period: P is the block the device was seen to take at once
+ * (sr_audio_host_pull_frames) and W at first one VBLANK period, the longest the scheduler ordinarily runs
  * without reaching a boundary, which is how late a wait can end (#67). That covers the blocking
- * output as it waits now: for as long as the frames it sees above two periods take to play. Say
- * y of them are left when the pull comes that takes its view to two periods or under. That pull
- * leaves 2n + hold - P + y frames, and the guest finds out when its wait ends, at most y + W
+ * output as it waits now: for as long as the frames it sees above one period take to play. Say
+ * y of them are left when the pull comes that takes its view to one period or under. That pull
+ * leaves n + hold - P + y frames, and the guest finds out when its wait ends, at most y + W
  * frames of play time later. floor((y + W) / P) more pulls can come before it refills, each
- * taking P, and 2n + hold - P + y >= floor((y + W) / P) * P for every y when
- * hold >= P + W - 2n. No period is added for the wait: a wait is only as long as the queue is
+ * taking P, and n + hold - P + y >= floor((y + W) / P) * P for every y when
+ * hold >= P + W - n (a regular channel's 64 taken frames count too, audio_taken_frames). No period is added for the wait: a wait is only as long as the queue is
  * deep.
  *
- * The guest's own two periods count towards the sum, and only the frames beyond them are hidden:
- * the guest sees and paces against at most its two periods, as on the PSP, and a channel whose
- * two periods already cover the sum (768 frames and up against 441-frame pulls, 1024 and up
- * against 1024-frame pulls) is paced exactly as before. A channel left at two periods less a
- * display period by a guest that is busy elsewhere still fills a pull.
+ * W grows when a wait ends later than that (audio_note_late_wake), so a host that is slower than one
+ * VBLANK period loses sound once and not at every such wake. It grows to three, and past those to the second
+ * block every channel kept until #6095, so no channel is held deeper than that and none covers less.
+ *
+ * The guest's own period counts towards the sum, and only the frames beyond it are hidden:
+ * the guest sees and paces against its one period, as on the PSP, and a channel whose
+ * period already covers the sum (about 1177 frames and up against 441-frame pulls, 1760 and up
+ * against 1024-frame pulls) has nothing hidden.
  *
  * A channel the device has played dry (a pull came while its stream could give nothing: at its
  * start, or after it stopped or stalled for longer than its queue) gets the hold as silence ahead
@@ -302,21 +305,90 @@ static uint32_t audio_mixer_period(uint32_t ch) {
     return (uint32_t)(((uint64_t)n * 44100u + s_audio_src_freq - 1u) / s_audio_src_freq);
 }
 
-static uint32_t audio_host_hold_frames(uint32_t n) {
+/* W above: how late a blocking output's wait may end without running the host dry. It starts at one display
+ * period and grows by whole ones, in every channel's hold, when a wait ends later than it covers, up to
+ * AUDIO_LATE_WAKE_MAX. A wake later than that gives every channel a second block (audio_late_cover): with
+ * blocks of 1024 frames and more that is the longer cover, and small channels are not held deeper for it.
+ * A halt (a file read or a graphics pipeline built on the scheduler's thread took up to 604 ms, #2361) does
+ * the same: it is not covered, but costs no more sound than with two blocks. Neither shrinks in a run. */
+#define AUDIO_LATE_WAKE_MAX (3u * AUDIO_LATE_WAKE_FRAMES)
+static uint32_t s_audio_late_frames = AUDIO_LATE_WAKE_FRAMES;
+static int s_audio_second_block;
+/* A late wake that a channel's queue did not outlast leaves a gap. The hold is not put behind it as silence then:
+ * the guest's next output returns at once too, and its block fills the hold, up to one block, so that the gap is no
+ * longer than when the guest kept two blocks. A sound that starts on a quiet channel gets the silence (below). */
+static int s_audio_hitch[9];        /* the channel's last wait ended later than its hold covers */
+static uint32_t s_audio_owed[9];    /* frames of its hold that the guest's next blocks still have to fill */
+
+static void audio_note_late_wake(uint32_t ch, uint64_t late_us) {
+    const uint64_t late = (late_us * 44100u + 999999u) / 1000000u;
+    if (late <= s_audio_late_frames) return;
+    s_audio_hitch[ch] = 1;
+    if (late > AUDIO_LATE_WAKE_MAX) {
+        if (!s_audio_second_block)
+            fprintf(stderr, "AUDIO_RESERVE: a sound thread woke %u ms late; every channel now keeps two of its "
+                            "blocks in reserve for that\n", (unsigned)(late_us / 1000u));
+        s_audio_second_block = 1;
+        return;
+    }
+    const uint32_t before = s_audio_late_frames;
+    s_audio_late_frames = (uint32_t)((late + AUDIO_LATE_WAKE_FRAMES - 1u) / AUDIO_LATE_WAKE_FRAMES) *
+                          AUDIO_LATE_WAKE_FRAMES;
+    fprintf(stderr, "AUDIO_RESERVE: a sound thread woke %u ms late; the sound now keeps %u ms in reserve for that, "
+                    "up from %u\n", (unsigned)(late_us / 1000u), (unsigned)(s_audio_late_frames * 10u / 441u),
+            (unsigned)(before * 10u / 441u));
+}
+
+/* The frames of a regular channel's queue that its rest length leaves out (#6095): 64, as if the hardware
+ * took them from the block at once. PSP-HLE-AUDIO-REST-002 (PSP-3000, the game context, blocks of 256 and
+ * 768 frames): after the output that starts a silent channel the rest reads 192 and 704, the second output
+ * returns when those have played (4371 and 15983 us) and not after a whole block, and from then on one whole
+ * block is left at each return. Output2 and the SRC channel show the whole block from the first output on.
+ * For other block sizes the rule is inferred. */
+#define AUDIO_TAKEN_FRAMES 64u
+static uint32_t audio_taken_frames(int ch) { return ch < (int)AUDIO_OUTPUT2_CHANNEL ? AUDIO_TAKEN_FRAMES : 0u; }
+
+/* W for a channel of `n` frames against pulls of `pull`: with the second block, what two blocks leave after a
+ * pull, if that is more. */
+static uint32_t audio_late_cover(uint32_t n, uint32_t pull) {
+    const uint64_t two = 2u * (uint64_t)n;
+    if (!s_audio_second_block || two <= (uint64_t)pull + s_audio_late_frames) return s_audio_late_frames;
+    return (uint32_t)(two - pull);
+}
+
+static uint32_t audio_host_hold_frames(int ch, uint32_t n) {
     if (!n) return 0u;   /* no period reserved: nothing paces against this queue */
     const int pull = sr_audio_host_pull_frames();
     if (pull <= 0) return 0u;   /* no device takes blocks from this queue: there is nothing to cover */
-    const uint64_t need = (uint64_t)(uint32_t)pull + AUDIO_LATE_WAKE_FRAMES;
-    const uint64_t seen = 2u * (uint64_t)n;
-    return need > seen ? (uint32_t)(need - seen) : 0u;
+    const uint64_t need = (uint64_t)(uint32_t)pull + audio_late_cover(n, (uint32_t)pull);
+    const uint64_t kept = (uint64_t)n + audio_taken_frames(ch);
+    return need > kept ? (uint32_t)(need - kept) : 0u;
+}
+
+/* The part of the hold that is in the queue. */
+static uint32_t audio_host_held(int ch, uint32_t n) {
+    const uint32_t hold = audio_host_hold_frames(ch, n);
+    return hold > s_audio_owed[ch] ? hold - s_audio_owed[ch] : 0u;
 }
 
 /* Before a push: a channel the device has played dry gets its hold as silence, so the frames about
- * to be pushed are the first the guest sees queued. */
+ * to be pushed are the first the guest sees queued. After a hitch it gets a block's length less. */
 static void audio_host_hold_prime(int ch, uint32_t n) {
+    const int hitch = s_audio_hitch[ch];
+    s_audio_hitch[ch] = 0;
     if (audio_vq_on(ch) || !sr_audio_played_dry(ch)) return;
-    const uint32_t hold = audio_host_hold_frames(n);
-    if (hold) sr_audio_push_silence(ch, (int)hold);
+    s_audio_owed[ch] = hitch ? n : 0u;
+    const uint32_t held = audio_host_held(ch, n);
+    if (held) sr_audio_push_silence(ch, (int)held);
+}
+
+/* A blocking output that would wait for `over` frames fills what is owed of the hold first. */
+static uint32_t audio_host_hold_fill(uint32_t ch, uint32_t period, uint32_t over) {
+    const uint32_t hold = audio_host_hold_frames((int)ch, period);
+    if (s_audio_owed[ch] > hold) s_audio_owed[ch] = hold;
+    const uint32_t fill = over < s_audio_owed[ch] ? over : s_audio_owed[ch];
+    s_audio_owed[ch] -= fill;
+    return over - fill;
 }
 
 /* The frames of `ch` the host has not played yet: what a listener is still to hear. Under the
@@ -333,12 +405,19 @@ int hle_audio_play_lead(int ch) {
 
 /* The queue depth in frames the guest sees on `ch`. Under the deterministic clock and in fast
  * forward it is the guest-time model's, whatever the host has; otherwise the host mixer's beyond
- * what it holds for its device (above), or -1 when the host has no output for it. */
-int hle_audio_queued(int ch) {
+ * what it holds for its device (above), or -1 when the host has no output for it. Less the frames
+ * the hardware has taken (audio_taken_frames). */
+static int audio_unplayed(int ch) {   /* the same, the taken frames included */
     const int lead = hle_audio_play_lead(ch);
-    if (ch < 0 || ch > 8 || lead <= 0 || audio_vq_on(ch)) return lead;
-    const uint32_t hold = audio_host_hold_frames(audio_mixer_period((uint32_t)ch));
+    if (ch < 0 || ch > 8 || lead <= 0) return lead;
+    const uint32_t hold = audio_vq_on(ch) ? 0u : audio_host_held(ch, audio_mixer_period((uint32_t)ch));
     return (uint32_t)lead > hold ? (int)((uint32_t)lead - hold) : 0;
+}
+int hle_audio_queued(int ch) {
+    const int unplayed = audio_unplayed(ch);
+    if (ch < 0 || ch > 8 || unplayed <= 0) return unplayed;
+    const uint32_t taken = audio_taken_frames(ch);
+    return (uint32_t)unplayed > taken ? (int)((uint32_t)unplayed - taken) : 0;
 }
 
 /* The model answers on `ch` (0 to 8) under the deterministic clock and while fast forward runs.
@@ -354,7 +433,7 @@ static int audio_vq_on(int ch) {
          * of the run waits as it would have. Not through hle_audio_queued(): the epoch is
          * recorded, so that would read this model before it is seeded. */
         const int q = sr_audio_queued(ch);
-        const uint32_t hold = audio_host_hold_frames(audio_mixer_period((uint32_t)ch));
+        const uint32_t hold = audio_host_held(ch, audio_mixer_period((uint32_t)ch));
         s_vq_frames[ch] = q > 0 && (uint32_t)q > hold ? (uint32_t)q - hold : 0u;
         s_vq_carry[ch] = 0u;
         s_vq_last_us[ch] = now_usec();
@@ -377,7 +456,8 @@ static void audio_auto_load_transition(int active) {
         }
         audio_vq_drain((uint32_t)ch);
         const uint32_t frames = s_vq_frames[ch];
-        const uint32_t hold = frames ? audio_host_hold_frames(audio_mixer_period((uint32_t)ch)) : 0u;
+        s_audio_owed[ch] = 0u;
+        const uint32_t hold = frames ? audio_host_hold_frames(ch, audio_mixer_period((uint32_t)ch)) : 0u;
         const uint64_t lead = (uint64_t)frames + hold;
         sr_audio_replace_silent_queue(ch, lead > INT_MAX ? INT_MAX : (int)lead, (int)hold);
     }
@@ -560,23 +640,63 @@ void sr_hle_test_audio_wait_reset(void) { s_audio_wait_total_us = 0u; }
 uint64_t sr_hle_test_audio_wait_total_us(void) { return s_audio_wait_total_us; }
 /* The late wake the host hold covers, for a fixture that ends every wait that late. */
 uint32_t sr_hle_test_audio_late_wake_us(void) { return SR_DISPLAY_PERIOD_US; }
+void sr_hle_test_audio_second_block(void) { s_audio_second_block = 1; }
+/* The margin for late wakes in mixer frames, and back to its start. */
+uint32_t sr_hle_test_audio_late_frames(int reset) {
+    if (reset) {
+        s_audio_late_frames = AUDIO_LATE_WAKE_FRAMES;
+        s_audio_second_block = 0;
+        memset(s_audio_hitch, 0, sizeof(s_audio_hitch));
+        memset(s_audio_owed, 0, sizeof(s_audio_owed));
+    }
+    return s_audio_late_frames;
+}
+static uint64_t s_audio_wait_late_us;
+/* How late the fixture ended the wait it was just given. */
+void sr_hle_test_audio_wait_was_late(uint64_t us) { s_audio_wait_late_us = us; }
 #endif
-static void audio_wait(uint32_t us) {
+static void audio_wait(uint32_t ch, uint32_t us) {
+    const uint64_t due = now_usec() + us;
 #ifdef SR_HLE_THREAD_SELFTEST
     s_audio_wait_total_us += us;
     if (s_audio_wait_hook) s_audio_wait_hook(us);
 #endif
     sched_delay_current(us);
+    uint64_t now = now_usec();
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_audio_wait_late_us) now = due + s_audio_wait_late_us;
+    s_audio_wait_late_us = 0u;
+#endif
+    if (now > due && !sched_clock_deterministic() && !sched_fast_forward_on()) audio_note_late_wake(ch, now - due);
 }
 
-/* A blocking output's wait, after its frames were pushed: until the host queue the guest sees is
- * back down to two periods (`period` mixer frames each). With no host queue (-1) or no period it
+static int s_audio_wait_unmoved_noted;
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_audio_wait_note_reset(void) { s_audio_wait_unmoved_noted = 0; }
+#endif
+/* A wait outside a guest thread (an interrupt handler, or a caller with no scheduler) ends at once and moves no guest
+ * time. The queue model (audio_vq_on) drains in guest time alone, so another wait would find the same queue, for ever.
+ * A guest thread never gets here: its wait always moves the clock, by a microsecond at least. The host's own queue
+ * drains by itself, and there a wait that moved nothing proves nothing. */
+static int audio_wait_moved_nothing(uint32_t ch, uint64_t before_us, int before, int now) {
+    if (now != before || now_usec() != before_us || !audio_vq_on((int)ch)) return 0;
+    if (!s_audio_wait_unmoved_noted) {
+        s_audio_wait_unmoved_noted = 1;
+        fprintf(stderr, "HLE: AUDIO_WAIT_UNMOVED: a blocking output on channel %u was called outside a guest thread, where "
+                        "no wait moves the clock. It returns with %d frames left to play; what a PSP does there is not "
+                        "measured.\n", ch, now);
+    }
+    return 1;
+}
+
+/* A blocking output's wait, after its frames were pushed: until the queue the guest sees is
+ * back down to one period (`period` mixer frames). With no host queue (-1) or no period it
  * paces open-loop, waiting out the `pushed` mixer frames it handed over (1 ms when none).
- * audio_block_until_two_periods() below records the caller as the channel's waiting thread. */
-static void audio_wait_for_two_periods(uint32_t ch, uint32_t period, uint32_t pushed) {
+ * audio_block_until_one_period() below records the caller as the channel's waiting thread. */
+static void audio_wait_for_one_period(uint32_t ch, uint32_t period, uint32_t pushed) {
     int q = hle_audio_queued((int)ch);
     if (q < 0 || period == 0) {
-        audio_wait(pushed ? audio_frames_to_us(ch, pushed) : 1000u);
+        audio_wait(ch, pushed ? audio_frames_to_us(ch, pushed) : 1000u);
         return;
     }
     /* hle_audio_queued() is signed only so the backend can report -1. Once that
@@ -586,26 +706,33 @@ static void audio_wait_for_two_periods(uint32_t ch, uint32_t period, uint32_t pu
      * SetChannelDataLen size contracts, a period cannot exceed INT_MAX, so
      * no production dispatch distinguishes it and it has no failing-before.
      *
-     * Release at a two-period lead, not one (#67). A delayed thread is only woken
-     * at a scheduler boundary, and a busy lower-priority runner can hold the CPU
-     * until the next one -- as much as a VBLANK period. Released with only one
-     * period queued, any wake that late drains the host ring before the next
-     * push, and the write cursor snaps past lost audio. Two periods give that
-     * boundary latency a whole period of headroom while still pacing against the
-     * device's real drain; a period is bounded by the reserve/SetChannelDataLen
-     * contracts (<= 65536 frames), so 2u * period cannot wrap. */
-    while (q >= 0 && (uint32_t)q > 2u * period) {
-        audio_wait(audio_frames_to_us(ch, (uint32_t)q - 2u * period));
+     * Release at one period, as a PSP does (#6095). PSP-HLE-AUDIO-REST-001 and -002: when a blocking
+     * output returns, one block is left to play, on a regular channel, Output2 and SRC alike. The
+     * first output returns at once and later ones a block apart (audio_taken_frames has the
+     * exception).
+     *
+     * This runtime released at two periods from #67 on. A delayed thread is only woken at a
+     * scheduler boundary, and a busy lower-priority runner can hold the CPU until the next one,
+     * as much as a VBLANK period; with one period queued, a wake that late drained the host ring.
+     * The frames that cover such a wake are the host's now, out of the guest's sight
+     * (audio_host_hold_frames). */
+    if ((uint32_t)q > period && !audio_vq_on((int)ch))
+        q = (int)(period + audio_host_hold_fill(ch, period, (uint32_t)q - period));
+    while (q >= 0 && (uint32_t)q > period) {
+        const uint64_t before_us = now_usec();
+        const int before = q;
+        audio_wait(ch, audio_frames_to_us(ch, (uint32_t)q - period));
         q = hle_audio_queued((int)ch);
+        if (audio_wait_moved_nothing(ch, before_us, before, q)) break;   /* the block is queued: the caller gets its count */
     }
     audio_note_lead((int)ch, q);
 }
 
-static void audio_block_until_two_periods(uint32_t ch, uint32_t period, uint32_t pushed) {
+static void audio_block_until_one_period(uint32_t ch, uint32_t period, uint32_t pushed) {
     const uint32_t self = sched_current_uid();
     s_audio_waiter[ch].thread = self;
     s_audio_waiter[ch].active = 1;
-    audio_wait_for_two_periods(ch, period, pushed);
+    audio_wait_for_one_period(ch, period, pushed);
     /* A Vaudio release in between gave the slot away: the record may be a new owner's by now. */
     if (s_audio_waiter[ch].thread == self) s_audio_waiter[ch].active = 0;
 }
@@ -695,7 +822,7 @@ static uint32_t audio_output_mode(CpuState *s, uint32_t ch, uint32_t buf, int vo
         if (out_started) sr_perf_audio_output(out_started, n);
     }
     if (!blocking) return n;
-    audio_block_until_two_periods(ch, n, n);
+    audio_block_until_one_period(ch, n, n);
     return n;
 }
 static uint32_t audio_output(CpuState *s, uint32_t ch, uint32_t buf, int voll, int volr) {
@@ -771,12 +898,13 @@ static uint32_t h_AudioOutput(CpuState *s) {
 }
 /* sceAudioChangeChannelConfig(ch, format). 0x80260008 on a channel that is not reserved is what
  * PSPAutotests tests/audio/blocking/errors.expected records (49ed32cd, recorded on a PSP;
- * corroborative); PPSSPP refuses the change while a buffer plays too, which has no recording. */
+ * corroborative). A change is refused with 0x80260002 while a buffer plays, whether a thread waits or not;
+ * a new length and a new volume are taken then (PSP-measured, PSP-HLE-AUDIO-CHAN-001). */
 static uint32_t h_AudioChangeChannelConfig(CpuState *s) {
     (void)s;
     if (A0 >= 8u) return SCE_AUDIO_ERROR_INVALID_CH;
     if (!s_audio_ch[A0]) return SCE_AUDIO_ERROR_NOT_RESERVED;
-    if (audio_waiting(A0)) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
+    if (audio_waiting(A0) || hle_audio_queued((int)A0) > 0) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
     if (A1 != PSP_AUDIO_FORMAT_STEREO && A1 != PSP_AUDIO_FORMAT_MONO)
         return SCE_AUDIO_ERROR_INVALID_FORMAT;
     s_audio_fmt[A0] = (int)A1;
@@ -797,9 +925,8 @@ static uint32_t h_AudioRestLen(CpuState *s) {
  * plays and for a NULL buffer. The channel stays unreserved, so its reserved length,
  * format and volumes are not touched and audio_output_mode(), which plays a reservation, is not used.
  *
- * DEVIATION: the recording reads a rest length of 0x3c0 (960) right after 1024 samples; here it is
- * 1024, the whole buffer. PSP-HLE-AUDIO-REST-001 saw both F and F - 64 after a blocking output, so the
- * 64 samples depend on when the call is made, and no rule for them is measured.
+ * The recording reads a rest length of 0x3c0 (960) right after 1024 samples, 64 less, as a regular channel's
+ * first output leaves it (audio_taken_frames, #6095). It is the same here.
  *
  * UNMEASURED: which code a call with two faults gets, an unreadable buffer (refused as in the other
  * outputs), whether a second buffer follows the first (it does here) or replaces it, the automatic
@@ -817,7 +944,7 @@ static uint32_t h_AudioOneshotOutput(CpuState *s) {
         return SCE_AUDIO_ERROR_INVALID_FORMAT;
     if (ch < 0) {
         for (ch = 7; ch >= 0; ch--)
-            if (!s_audio_ch[ch] && hle_audio_queued(ch) <= 0) break;
+            if (!s_audio_ch[ch] && audio_unplayed(ch) <= 0) break;   /* its last 64 frames still play */
         if (ch < 0) return SCE_AUDIO_ERROR_NOT_FOUND;
     }
     if (!buf) return (uint32_t)ch;
@@ -874,10 +1001,10 @@ void hle_register_regular_audio_handlers(void) {
     /* sceAudioGetChannelRestLen (#2361) shares the handler. Measured on a PSP-3000
      * (PSP-HLE-AUDIO-REST-001): with the channel in $a0, read right after each of 32 blocking
      * outputs on stereo channels of F = 1024, 2048 and 4096 frames, the two calls agree and
-     * return F or F - 64, and RestLen alone, polled after the last output, reaches 0. That
-     * run is evidence that the two calls are one answer; the value itself is not reproduced
-     * here: this runtime's blocking output returns with up to two blocks queued (#67), so in
-     * that state both calls can read up to 2F where the console read one block (#279, open).
+     * return F or F - 64, and RestLen alone, polled after the last output, reaches 0. A blocking
+     * output returns with one block queued here too (#6095), F in the guest-time model; a host
+     * device takes its frames in blocks of its own, so without the deterministic clock the read
+     * can be up to one such block lower.
      * The PSP-AUDIO-001 query cells also read both calls on channel 0 (before and after
      * output, just after release). UNMEASURED, for both calls, and taken from RestLength:
      * the invalid-channel code (negative or >= 8) and any other queue state. */
@@ -1089,8 +1216,8 @@ static uint32_t audio_src_output(CpuState *s, int owner, uint32_t vol, uint32_t 
                 sr_perf_audio_output(out_started, (uint32_t)converted_frames);
         }
     }
-    audio_block_until_two_periods(AUDIO_OUTPUT2_CHANNEL, period,
-                                  converted_frames ? (uint32_t)converted_frames : period);
+    audio_block_until_one_period(AUDIO_OUTPUT2_CHANNEL, period,
+                                 converted_frames ? (uint32_t)converted_frames : period);
     return n;
 }
 
@@ -1161,7 +1288,7 @@ void hle_register_output2_audio_handlers(void) {
  * and the initialized core identity before touching a voice.  This prevents the old
  * ``A1 & 31`` aliases from turning malformed calls into writes to another voice.
  *
- * The mixer is intentionally modest (VAG ADPCM, mono PCM, deterministic noise and a
+ * The mixer is intentionally modest (VAG ADPCM, mono PCM, the measured noise and a
  * simple ADSR), but all successful setters retain the state consumed by later queries or
  * mixing.  Unsupported waveform/ATRAC3 operations return a controlled SAS error instead
  * of fabricating success. */
@@ -1204,6 +1331,7 @@ void hle_register_output2_audio_handlers(void) {
 #define SAS_ERROR_INVALID_STATE 0x80420016u
 #define SAS_ERROR_VOLUME_VAL    0x80420018u
 #define SAS_ERROR_ADSR_VAL      0x80420019u
+#define SAS_ERROR_PCM_SIZE      0x8042001au
 #define SAS_ERROR_FX_TYPE       0x80420020u
 #define SAS_ERROR_FX_FEEDBACK   0x80420021u
 #define SAS_ERROR_FX_DELAY      0x80420022u
@@ -1248,6 +1376,14 @@ typedef struct {
     SasEnvelope envelope;
     int env_level;
     int noise;                    /* 0..63 (noise clock) */
+    int delay;                    /* output samples until the sound starts (SAS_KEY_ON_DELAY) */
+    int prev;                     /* the source sample before the one the voice stands on, 0 at its start */
+    int pcm_stays;                /* a PCM voice's last step reached no new sample (sas_between) */
+    int fades;                    /* paused while it sounded: the next grain fades it (sas_mix_fade) */
+    int old_fades;                /* keyed on while it sounded: the next grain fades s_sas_old */
+    int32_t noise_wait;           /* sas_noise_sample: counts down to the next tick, */
+    uint32_t noise_tick;          /* the ticks so far, */
+    uint16_t noise_bits;          /* and the register whose value is heard */
     /* Ace Mode's sas=sinc only (host-side, never read otherwise): the decoded samples before
      * the next grain's first one, oldest first (sas_mix_band_limited). */
     int16_t rs_hist[SAS_RS_REACH];
@@ -1263,23 +1399,23 @@ typedef struct {
     int effect_l, effect_r;
     int effect_delay, effect_feedback;
     int effect_dry, effect_wet;
+    int effect_volume_given, effect_switch_given;   /* by __sceSasRevEVOL and __sceSasRevVON (sas_note_silent_reverb) */
     uint32_t end_flags;           /* voice end bits (bit N set = voice N off), per-cycle snapshot */
 } SasCoreState;
 
 static SasVoice s_sasv[SAS_VOICES];
+static SasVoice s_sas_old[SAS_VOICES];   /* what a voice was when a key-on cut its sound off */
 static SasCoreState s_sas_core;
 static int s_sas_max_voices = SAS_VOICES;
 /* __sceSasCoreWithMix reports its first gain refusal and its first raw-mode refusal of a process by
  * name (#2807). As with s_audio_output_refusal_noted, a guest reset does not clear the flags: a
  * program started by sceKernelLoadExec in the same process does not repeat a note. */
 static int s_sas_withmix_raw_noted, s_sas_withmix_gain_noted;
+static int s_sas_silent_reverb_noted;
 static int s_sas_reverb_noted;   /* likewise, once per process */
-static int s_sas_loop_start_noted, s_sas_pitch_zero_noted;   /* likewise: the two PPSSPP-derived rules */
+static int s_sas_loop_start_noted;   /* likewise: a PPSSPP-derived rule */
+static int s_sas_negative_size_noted;
 static int s_sas_key_before_source_noted, s_sas_set_while_playing_noted;   /* likewise */
-/* The noise voices' shared generator. A guest reset starts it again, so a program's noise does not
- * depend on how much noise the program before it mixed (audit 2026-11-17). */
-#define SAS_NOISE_SEED 0x12345678u
-static uint32_t s_sas_noise_seed = SAS_NOISE_SEED;
 /* Ace Mode's sas=sinc for the run (sr_hle_sas_set_band_limited); 0 is authentic. */
 static int s_sas_band_limited;
 /* Nonzero while sas=sinc decodes ahead on a copy of a voice: no SR_SASLOG dumps. */
@@ -1352,7 +1488,6 @@ void hle_sas_guest_reset(void) {
     memset(&s_sas_core, 0, sizeof(s_sas_core));
     memset(s_sasv, 0, sizeof(s_sasv));
     s_sas_max_voices = SAS_VOICES;
-    s_sas_noise_seed = SAS_NOISE_SEED;
     for (int i = 0; i < SAS_WIDE_RING; i++) s_sas_wide[i].frames = 0;
     s_sas_wide_next = 0;
 }
@@ -1365,19 +1500,24 @@ void hle_sas_guest_reset(void) {
 void sr_hle_test_sas_reset(void) {
     hle_sas_guest_reset();
     s_sas_withmix_raw_noted = s_sas_withmix_gain_noted = 0;   /* observe the once-per-process notes */
-    s_sas_reverb_noted = 0;
-    s_sas_loop_start_noted = s_sas_pitch_zero_noted = 0;
+    s_sas_reverb_noted = s_sas_silent_reverb_noted = 0;
+    s_sas_loop_start_noted = s_sas_negative_size_noted = 0;
     s_sas_key_before_source_noted = s_sas_set_while_playing_noted = 0;
 }
+/* The envelope cells count a curve's steps from the start of a grain: no key-on delay in front of them. */
+void sr_hle_test_sas_skip_key_on_delay(uint32_t voice) { s_sasv[voice].delay = 0; }
 #endif
 
 /* SR_SASLOG: decay-gated trace of KeyOn events and SAS mixer active-voice counts, to determine
  * whether the game ever keys on a SAS voice during the silent-PCM window. */
+static int s_sas_log = -1;
 static int sas_log_on(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("SR_SASLOG") != NULL;
-    return on;
+    if (s_sas_log < 0) s_sas_log = getenv("SR_SASLOG") != NULL;
+    return s_sas_log;
 }
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_sas_log(int on) { s_sas_log = on; }
+#endif
 
 static const int vag_f0[5] = { 0, 60, 115,  98, 122 };
 static const int vag_f1[5] = { 0,  0, -52, -55, -60 };
@@ -1466,6 +1606,17 @@ static uint32_t sas_require_core(uint32_t core) {
     return 0;
 }
 
+/* A voice for __sceSasSetVoice, __sceSasSetVoicePCM, __sceSasSetPitch and __sceSasSetVolume, which take all 32 after an
+ * init with fewer: PSP-measured for voice 16 of 16 (PSP-SAS-003, sas-mix-a-volume, -voice and -pcm). The mixer does not
+ * play one beyond the init's count, and the other calls refuse it; neither is measured. */
+static uint32_t sas_any_voice_for(uint32_t core, uint32_t voice, SasVoice **out) {
+    uint32_t e = sas_require_core(core);
+    if (e) return e;
+    if (voice >= SAS_VOICES) return SAS_ERROR_VOICE_INDEX;
+    *out = &s_sasv[voice];
+    return 0;
+}
+
 static uint32_t sas_voice_for(uint32_t core, uint32_t raw_voice, SasVoice **out) {
     uint32_t e = sas_require_core(core);
     int32_t voice = (int32_t)raw_voice;
@@ -1533,33 +1684,103 @@ static void sas_voice_data_ended(SasVoice *v) {
     v->on = v->keyed = 0;
 }
 
+/* The band-limited path's stream positions for one grain. Index 0 is the first sample the grain plays; base is the
+ * index of the current block's first sample and next that of the block after it; decoded counts the blocks the voice
+ * decoded during the grain, first is the output sample the voice starts at and played how many it has played. */
+typedef struct { int32_t base, next; int first, played, decoded; } SasRsGrain;
+
+/* Noise (#5864). A 16-bit register is heard as a signed sample. At each step it moves up one bit, and a 1 comes
+ * in where an even number of the bits 0x4e00 is set. The clock value of __sceSasSetNoise is 4 * a + r: a tick comes
+ * every (0x4000 >> a) + 1 samples, and of eight ticks 4 + r step the register, always the same ones
+ * (k_sas_noise_steps, bit n for tick n of the eight). With a = 15 every second sample is a step, whatever r is.
+ *
+ * PSP-measured on 2026-12-26 on one PSP-3000: every change of the first 11 and the number of them over up to 163840
+ * samples, at all 64 clock values (case sas-rev-set, boot 430; test_sas_noise_all_64_clocks), and every sample and
+ * sum over 66 grains at ten (PSP-SAS-008, sas-rest-noise-*; test_sas_noise_psp_sas_008). Each voice has a register
+ * of its own, which a key-on starts anew (PSP-SAS-012, sas-voice-two-noise). */
+static const uint8_t k_sas_noise_steps[5] = {0xaa, 0xea, 0xee, 0xfe, 0x55};
+
+static int sas_noise_sample(SasVoice *v) {
+    const uint32_t a = (uint32_t)v->noise >> 2;
+    if (!v->noise_wait--) {
+        if (k_sas_noise_steps[a == 15u ? 4u : (uint32_t)v->noise & 3u] >> (v->noise_tick & 7u) & 1u) {
+            const uint32_t taps = v->noise_bits & 0x4e00u;
+            const uint32_t odd = (taps >> 14 ^ taps >> 11 ^ taps >> 10 ^ taps >> 9) & 1u;
+            v->noise_bits = (uint16_t)(v->noise_bits << 1 | (odd ^ 1u));
+        }
+        v->noise_tick++;
+        v->noise_wait = 0x4000 >> a;
+    }
+    return (int16_t)v->noise_bits;
+}
+
+/* Sample `at` of a PCM sound, round its loop. */
+static int sas_pcm_sample(const SasVoice *v, uint32_t at, int *sample) {
+    if (at >= v->pcm_samples) {
+        if (v->pcm_loop_start < 0 || (uint32_t)v->pcm_loop_start >= v->pcm_samples) return 0;
+        at = (uint32_t)v->pcm_loop_start + (at - v->pcm_samples) % (v->pcm_samples - (uint32_t)v->pcm_loop_start);
+    }
+    *sample = (int16_t)MEM_R16(v->pcm + at * 2u);
+    return 1;
+}
+
+/* The voice's current source sample, 0 at the end of its sound. */
 static int sas_next_sample(SasVoice *v, int *sample) {
     if (v->type == SAS_VOICE_NOISE) {
-        s_sas_noise_seed = s_sas_noise_seed * 1103515245u + 12345u;
-        *sample = (int)(int16_t)(s_sas_noise_seed >> 16);
+        *sample = sas_noise_sample(v);
         return 1;
     }
-    if (v->type == SAS_VOICE_PCM) {
-        if (v->pcm_pos >= v->pcm_samples) {
-            if (v->pcm_loop_start >= 0 && v->pcm_loop_start < (int)v->pcm_samples)
-                v->pcm_pos = (uint32_t)v->pcm_loop_start;
-            else return 0;
-        }
-        *sample = (int16_t)MEM_R16(v->pcm + v->pcm_pos * 2u);
-        return 1;
-    }
+    if (v->type == SAS_VOICE_PCM) return sas_pcm_sample(v, v->pcm_pos + (uint32_t)v->pcm_stays, sample);
     if (v->type != SAS_VOICE_VAG) return 0;
     if (v->bufi >= v->bufn && !sas_vag_block(v)) return 0;
     *sample = v->buf[v->bufi];
     return 1;
 }
 
+/* A sound starts 32 output samples after the grain that follows its key-on: until then the voice is silent and its
+ * envelope stands at 0. PSP-measured: 33 zeros, the 33rd because the line below starts at 0 (PSP-SAS-003, -005
+ * and -006), and 224 envelope steps in the first 256 samples (PSP-SAS-002, sas-adsr-expatk-h00). */
+#define SAS_KEY_ON_DELAY 32
+
+/* The voice's current source sample, as sas_next_sample; `grain` keeps the band-limited path's count of the
+ * blocks it decodes. */
+static void sas_rs_decoded(const SasVoice *v, SasRsGrain *g);
+static int sas_fetch_sample(SasVoice *v, SasRsGrain *grain, int *sample) {
+    const int decodes = v->type == SAS_VOICE_VAG && v->bufi >= v->bufn;
+    if (!sas_next_sample(v, sample)) return 0;
+    if (decodes && grain) sas_rs_decoded(v, grain);
+    return 1;
+}
+
+/* What a voice plays between two source samples: the straight line at the fraction of its position, rounded up. For a
+ * VAG it goes from the sample before to the current one, so a sound at pitch 0x1000 is heard one sample behind its
+ * position. For PCM it goes from the current one to the next, and one sample later in both ends whenever the last step
+ * reached no new sample (pcm_stays). 0 where a sound has no sample to draw the line to: it ends there, so the last
+ * sample of a sound that plays once is not heard.
+ *
+ * PSP-measured: every sample of 18 cells, VAG at nine pitches, PCM at four and sounds that play once at five
+ * (PSP-SAS-012, sas-voice-vag-*, -pcm-* and -once-*). */
+static int sas_between(const SasVoice *v, int sample, int *out) {
+    int from = v->prev, to = sample;
+    if (v->type == SAS_VOICE_PCM) {
+        from = sample;
+        if (!sas_pcm_sample(v, v->pcm_pos + (uint32_t)v->pcm_stays + 1u, &to)) return 0;
+    }
+    *out = v->type == SAS_VOICE_NOISE ? sample : from - ((-(to - from) * (int)v->frac) >> 12);
+    return 1;
+}
+
+/* A side's volume and the envelope's height as one factor, 0x4000 = 1, and a sample under it, both rounded down.
+ * PSP-measured (PSP-SAS-012, sas-voice-volume-*). */
+static int sas_gain(int volume, int height) { return (int)(((int64_t)volume * height) >> 28); }
+static int sas_side(int sample, int gain) { return (sample * gain) >> 14; }
+
 /* How far a voice moves through its source per output sample, 0x1000 = one source sample. A PCM
  * voice follows a pitch below 0x1000 and plays at 0x1000 above it. PSP-SAS-003 (PSP-3000, system
  * software 6.61; docs/HARDWARE_ORACLE.md) measures both sides: a PCM ramp of 8 per sample rises 4
  * per output sample on average at pitch 0x0800 and 8 at 0x2000. The other pitches below 0x1000
  * follow the same scale, which that record also shows for VAG voices; none is measured for PCM.
- * At pitch 0 the voice stays on its sample (h_SasSetPitch). */
+ * At pitch 0 the voice stays on its sample and is silent (h_SasSetPitch). */
 static uint32_t sas_voice_step(const SasVoice *v) {
     uint32_t step = (uint32_t)v->pitch;
     return v->type == SAS_VOICE_PCM && step > 0x1000u ? 0x1000u : step;
@@ -1576,16 +1797,12 @@ static uint32_t sas_live_end_flags(void) {
 
 /* ---- pitch and resampling ------------------------------------------------------------------
  *
- * The authentic path (every run without Ace Mode's sas=sinc) does not interpolate: it is a
- * zero-order hold. Each output sample plays the decoded sample at the voice's whole position, then
- * a 12-bit fraction advances by the pitch (0x1000 = one source sample per output sample) and every
- * whole step moves to the next decoded sample. A pitch above 0x1000 skips samples with no low-pass
- * filter (aliasing), and one below repeats them (images of the source band). A step that runs past
- * the end of a 28-sample VAG block lands on the next block's first sample. A PCM voice steps the
- * same way but no faster than 0x1000 (sas_voice_step), and a noise voice ignores the pitch. Holding
- * a sample is not what a PSP does: PSP-SAS-003 has a VAG voice at pitch 0x1800 play -1663 between
- * -1791 and -1535. The published values do not say enough to replace the hold (#5653): which
- * position the first output sample has, and what plays at other fractions and in a PCM voice.
+ * The authentic path (every run without Ace Mode's sas=sinc) plays the straight line between two decoded
+ * samples (sas_between, #5653), rounded up, as a PSP does. After each output sample a 12-bit fraction advances by the
+ * pitch (0x1000 = one source sample per output sample) and every whole step moves to the next decoded
+ * sample. A pitch above 0x1000 skips samples with no low-pass filter (aliasing), and one below draws the
+ * line out. A PCM voice steps the same way but no faster than 0x1000 (sas_voice_step), and a noise voice
+ * ignores the pitch.
  *
  * With sas=sinc (#2054, docs/ENHANCEMENT_CONTRACT.md section 10.7) a VAG voice runs the same loop:
  * its decode position, fraction, envelope, end of sample and end flags are the authentic ones. The
@@ -1598,11 +1815,6 @@ static int32_t s_rs_k[SAS_GRAIN_MAX];
 static uint16_t s_rs_frac[SAS_GRAIN_MAX];
 static int s_rs_env[SAS_GRAIN_MAX];
 static int16_t s_rs_out[SAS_GRAIN_MAX];
-
-/* Stream positions for one grain. Index 0 is the first sample the grain plays; base is the index
- * of the current block's first sample and next that of the block after it; decoded counts the
- * blocks the voice decoded during the grain. */
-typedef struct { int32_t base, next; int played, decoded; } SasRsGrain;
 
 #ifdef SR_HLE_THREAD_SELFTEST
 /* The most blocks one grain's lookahead decoded past the blocks the voice itself decoded. */
@@ -1617,17 +1829,20 @@ int sr_hle_test_sas_lookahead_lead(void) {
 static void sas_rs_begin(const SasVoice *v, SasRsGrain *g) {
     g->base = -v->bufi;
     g->next = v->bufi < v->bufn ? v->bufn - v->bufi : 0;
-    g->played = 0;
+    g->first = g->played = 0;
     g->decoded = 0;
 }
 
-/* Output sample i played the voice's current sample; decoded says a new block was decoded for it. */
-static void sas_rs_note(const SasVoice *v, SasRsGrain *g, int i, int decoded) {
-    if (decoded) { g->base = g->next; g->next = g->base + v->bufn; g->decoded++; }
-    s_rs_k[i] = g->base + v->bufi;
-    s_rs_frac[i] = (uint16_t)v->frac;
-    s_rs_env[i] = v->env_level;
-    g->played = i + 1;
+static void sas_rs_decoded(const SasVoice *v, SasRsGrain *g) {
+    g->base = g->next; g->next = g->base + v->bufn; g->decoded++;
+}
+
+/* Output sample i plays the voice's position: between the sample before the current one and that one (sas_between). */
+static void sas_rs_note(const SasVoice *v, SasRsGrain *g, int i) {
+    if (!g->played) g->first = i;
+    s_rs_k[g->played] = g->base + v->bufi - 1;
+    s_rs_frac[g->played] = (uint16_t)v->frac;
+    s_rs_env[g->played++] = v->env_level;
 }
 
 /* Mixes the grain the loop recorded. pre is the voice as the grain began. */
@@ -1659,14 +1874,237 @@ static void sas_mix_band_limited(SasVoice *v, const SasVoice *pre, const SasRsGr
 #endif
     (void)ahead_blocks;
     sas_rs_render(src, end, s_rs_k, s_rs_frac, g->played, v->pitch, s_rs_out);
-    for (int i = 0; i < g->played; i++) {
-        int s_env = (int)(((int64_t)s_rs_out[i] * s_rs_env[i]) >> 30);
-        mixl[i] += (s_env * v->voll) >> 12;
-        mixr[i] += (s_env * v->volr) >> 12;
-        mixsl[i] += (s_env * v->effect_l) >> 12;
-        mixsr[i] += (s_env * v->effect_r) >> 12;
+    for (int j = 0; j < g->played; j++) {
+        const int i = g->first + j;
+        mixl[i] += sas_side(s_rs_out[j], sas_gain(v->voll, s_rs_env[j]));
+        mixr[i] += sas_side(s_rs_out[j], sas_gain(v->volr, s_rs_env[j]));
+        mixsl[i] += sas_side(s_rs_out[j], sas_gain(v->effect_l, s_rs_env[j]));
+        mixsr[i] += sas_side(s_rs_out[j], sas_gain(v->effect_r, s_rs_env[j]));
     }
     memcpy(v->rs_hist, src + k_next - SAS_RS_REACH, sizeof(v->rs_hist));
+}
+
+/* One output sample on: the voice's next position. A sound that ends does so at its next output sample. */
+static void sas_voice_move(SasVoice *v, SasRsGrain *grain) {
+    v->frac += sas_voice_step(v);
+    if (v->type == SAS_VOICE_PCM) {
+        v->pcm_stays = v->frac < 0x1000u;
+        if (v->pcm_stays) return;
+        v->frac -= 0x1000u;   /* sas_voice_step: never more than one sample */
+        if (++v->pcm_pos >= v->pcm_samples && v->pcm_loop_start >= 0) v->pcm_pos = (uint32_t)v->pcm_loop_start;
+        return;
+    }
+    for (int samp = 0; v->frac >= 0x1000u; v->frac -= 0x1000u) {
+        if (!sas_fetch_sample(v, grain, &samp)) {
+            v->frac &= 0xfffu;   /* the game may still bring the block: then the voice goes on from its first sample */
+            return;
+        }
+        v->prev = samp;
+        v->bufi++;
+    }
+}
+
+/* A voice that is paused or keyed on again while it sounds does not stop at once: over the next samples what it
+ * played goes on, each at 5/8 of the factor before, the first at the full one. A paused voice's sample stands still
+ * (a noise runs on), and of one that is keyed on again the old sound moves on at its pitch; the envelope stands
+ * still in both. After 21 samples the factor is below 1/0x4000. The new sound starts after them (SAS_KEY_ON_DELAY).
+ * `v` is a copy, so the voice goes on after a pause where it was.
+ *
+ * PSP-measured (PSP-SAS-012: sas-voice-pause, -pause-flat, -pause-release, -again-in-release, -again-at-once,
+ * -two-noise). A PCM sound set over a VAG, and a sound's own end, have no fade (sas-voice-sound-pcm, -once-*). */
+#define SAS_FADE_SAMPLES 21
+static void sas_mix_fade(SasVoice v, int moves, int32_t *mixl, int32_t *mixr, int32_t *mixsl, int32_t *mixsr) {
+    if (v.delay || (v.pitch == 0 && v.type != SAS_VOICE_NOISE)) return;   /* it was silent */
+    int64_t gain[4] = {sas_gain(v.voll, v.env_level), sas_gain(v.volr, v.env_level), sas_gain(v.effect_l, v.env_level),
+                       sas_gain(v.effect_r, v.env_level)};
+    int32_t *const mix[4] = {mixl, mixr, mixsl, mixsr};
+    int samp = 0, between = 0;
+    s_sas_lookahead = 1;   /* `v` is not one of s_sasv, whose number the decoder's log works out */
+    for (int i = 0; i < SAS_FADE_SAMPLES; i++) {
+        if (!i || moves || v.type == SAS_VOICE_NOISE)
+            if (!sas_fetch_sample(&v, NULL, &samp) || !sas_between(&v, samp, &between)) break;
+        for (int side = 0; side < 4; side++) {
+            mix[side][i] += sas_side(between, (int)(gain[side] >> (3 * i)));
+            gain[side] *= 5;
+        }
+        if (moves && v.type != SAS_VOICE_NOISE) sas_voice_move(&v, NULL);
+    }
+    s_sas_lookahead = 0;
+}
+
+/* ---- the reverb (#3413) ---------------------------------------------------------------------------
+ *
+ * The effect sends of all voices go through two lines of delay a side, four taps of them summed, and two all-pass
+ * filters, one step for two output frames. It is the reverb of the first PlayStation's sound chip with other filters
+ * behind it. The preset values below were written from the public description of that chip: "SPU Reverb Examples" in the
+ * chapter "Sound Processing Unit" of the PlayStation Specifications, psx-spx,
+ * https://psx-spx.consoledev.net/soundprocessingunitspu/. They are its values but for two in the Room row: it has 0x0334
+ * and 0x01b5 for dLSAME and dRSAME, and the PSP's records allow only 0x0336 and 0x01b7. They agree with the table in
+ * PPSSPP's Core/HW/SasReverb.cpp at 22ceb12c0afa but for eight registers of the Room row, which are not heard.
+ *
+ * PSP-measured on 2026-12-26 on one PSP-3000 (cases sas-rev and sas-rev-set, boots 428 and 430; test_sas_reverb_cells):
+ *  - the send of the odd frame goes in, a quarter of it; the even frame gives the result, twice the value under the
+ *    effect volume, and the odd one gives nothing. A sound on even frames alone has no reverb;
+ *  - the sides are apart: nothing of the left is heard on the right;
+ *  - types 6 and 7 are one echo, whose time is the delay and whose decay the feedback of __sceSasRevParam. The other
+ *    types don't use them;
+ *  - without a type (-1) the send passes at every frame; __sceSasRevVON switches the dry sound and the send into the
+ *    effect, each for itself, so an effect that sounds dies away when it is switched off (sas-rev-set-dry-t4);
+ *    __sceSasRevType ends an effect that sounds, with the same type too.
+ * Every sample of the nine types is a PSP's, a side at a time, over 65536 frames, for a click. Of a loud held tone the last
+ * digit differs for part of its first 6144 frames.
+ *
+ * Left out, at most 0.3 dB: a PSP doesn't take a new volume whole. Once for each set-up of the effect both of its volumes
+ * go x += (target - x) * 31 >> 5, that of __sceSasRevEVOL on a scale of 4096 and the wet switch, applied to the send, on one
+ * of 32, so rounding stops them at 4095 and 31. A set-up without a type makes both exact, until the wet switch goes off. That
+ * explains every quieter cell of sas-rev-set. For the wet switch one call of __sceSasRevVON alone makes the step (the loud
+ * cell plays at 31 after such a call in the cell before it). OPEN: which call makes that of the volume. Every cell makes each
+ * call once, so the records don't tell; case sas-effect of the probe asks. Until then both are full.
+ *
+ * Not measured: more than one voice in the send (added, then cut to 16 bits here), a send above 0x7000, and what
+ * __sceSasRevParam does to an echo that sounds (it goes on with the new times). */
+enum {
+    REV_dAPF1, REV_dAPF2, REV_vIIR, REV_vCOMB1, REV_vCOMB2, REV_vCOMB3, REV_vCOMB4, REV_vWALL, REV_vAPF1, REV_vAPF2,
+    REV_mLSAME, REV_mRSAME, REV_mLCOMB1, REV_mRCOMB1, REV_mLCOMB2, REV_mRCOMB2, REV_dLSAME, REV_dRSAME, REV_mLDIFF,
+    REV_mRDIFF, REV_mLCOMB3, REV_mRCOMB3, REV_mLCOMB4, REV_mRCOMB4, REV_dLDIFF, REV_dRDIFF, REV_mLAPF1, REV_mRAPF1,
+    REV_mLAPF2, REV_mRAPF2, REV_REGISTERS
+};
+static const uint16_t k_sas_reverb[7][REV_REGISTERS] = {   /* types 0 to 5 and 8 */
+    {0x007d, 0x005b, 0x6d80, 0x54b8, 0xbed0, 0x0000, 0x0000, 0xba80, 0x5800, 0x5300, 0x04d6, 0x0333, 0x03f0, 0x0227,
+     0x0374, 0x01ef, 0x0336, 0x01b7, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x01b4, 0x0136,
+     0x00b8, 0x005c},   /* Room */
+    {0x0033, 0x0025, 0x70f0, 0x4fa8, 0xbce0, 0x4410, 0xc0f0, 0x9c00, 0x5280, 0x4ec0, 0x03e4, 0x031b, 0x03a4, 0x02af,
+     0x0372, 0x0266, 0x031c, 0x025d, 0x025c, 0x018e, 0x022f, 0x0135, 0x01d2, 0x00b7, 0x018f, 0x00b5, 0x00b4, 0x0080,
+     0x004c, 0x0026},   /* Small studio */
+    {0x00b1, 0x007f, 0x70f0, 0x4fa8, 0xbce0, 0x4510, 0xbef0, 0xb4c0, 0x5280, 0x4ec0, 0x0904, 0x076b, 0x0824, 0x065f,
+     0x07a2, 0x0616, 0x076c, 0x05ed, 0x05ec, 0x042e, 0x050f, 0x0305, 0x0462, 0x02b7, 0x042f, 0x0265, 0x0264, 0x01b2,
+     0x0100, 0x0080},   /* Medium studio */
+    {0x00e3, 0x00a9, 0x6f60, 0x4fa8, 0xbce0, 0x4510, 0xbef0, 0xa680, 0x5680, 0x52c0, 0x0dfb, 0x0b58, 0x0d09, 0x0a3c,
+     0x0bd9, 0x0973, 0x0b59, 0x08da, 0x08d9, 0x05e9, 0x07ec, 0x04b0, 0x06ef, 0x03d2, 0x05ea, 0x031d, 0x031c, 0x0238,
+     0x0154, 0x00aa},   /* Large studio */
+    {0x01a5, 0x0139, 0x6000, 0x5000, 0x4c00, 0xb800, 0xbc00, 0xc000, 0x6000, 0x5c00, 0x15ba, 0x11bb, 0x14c2, 0x10bd,
+     0x11bc, 0x0dc1, 0x11c0, 0x0dc3, 0x0dc0, 0x09c1, 0x0bc4, 0x07c1, 0x0a00, 0x06cd, 0x09c2, 0x05c1, 0x05c0, 0x041a,
+     0x0274, 0x013a},   /* Hall */
+    {0x033d, 0x0231, 0x7e00, 0x5000, 0xb400, 0xb000, 0x4c00, 0xb000, 0x6000, 0x5400, 0x1ed6, 0x1a31, 0x1d14, 0x183b,
+     0x1bc2, 0x16b2, 0x1a32, 0x15ef, 0x15ee, 0x1055, 0x1334, 0x0f2d, 0x11f6, 0x0c5d, 0x1056, 0x0ae1, 0x0ae0, 0x07a2,
+     0x0464, 0x0232},   /* Space */
+    {0x0017, 0x0013, 0x70f0, 0x4fa8, 0xbce0, 0x4510, 0xbef0, 0x8500, 0x5f80, 0x54c0, 0x0371, 0x02af, 0x02e5, 0x01df,
+     0x02b0, 0x01d7, 0x0358, 0x026a, 0x01d6, 0x011e, 0x012d, 0x00b1, 0x011f, 0x0059, 0x01a0, 0x00e3, 0x0058, 0x0040,
+     0x0028, 0x0014},   /* Pipe */
+};
+#define SAS_REVERB_RING 8192u    /* more than the largest address, 0x1ed6; each line is a power of two long */
+#define SAS_REVERB_APF1 4096u    /* 0x0ae0 */
+#define SAS_REVERB_APF2 1024u    /* 0x0231 */
+typedef struct {
+    int16_t ring[2][SAS_REVERB_RING], apf1[2][SAS_REVERB_APF1], apf2[2][SAS_REVERB_APF2];
+    uint32_t step;
+} SasReverb;
+static SasReverb s_sas_reverb;
+
+/* One side's addresses and volumes. A volume of 0x7fff counts as 1. */
+typedef struct {
+    uint32_t same, same_from, diff, diff_from, comb[4], before_same, before_diff, apf1, apf2;
+    int32_t wall, iir, vcomb[4], gapf1, gapf2;
+} SasReverbTaps;
+
+static int32_t sas_reverb_volume(uint16_t reg) { return reg == 0x7fffu ? 0x8000 : (int16_t)reg; }
+static int32_t sas_cut16(int32_t v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
+
+static void sas_reverb_taps(int type, int delay, int feedback, uint32_t side, SasReverbTaps *t) {
+    uint16_t echo[REV_REGISTERS] = {0};
+    const uint16_t *reg = echo;
+    if (type == 6 || type == 7) {
+        const uint16_t time = (uint16_t)((delay + 1) * 16);
+        echo[REV_mLSAME] = (uint16_t)(2 * time - 3);
+        echo[REV_mRSAME] = (uint16_t)(time - 3);
+        echo[REV_mLCOMB1] = echo[REV_dLSAME] = (uint16_t)(time + 9);
+        echo[REV_mRCOMB1] = echo[REV_dRSAME] = 9u;
+        echo[REV_mLAPF1] = (uint16_t)(time + 8);
+        echo[REV_mRAPF1] = (uint16_t)(time + 4);
+        echo[REV_mLAPF2] = 8u;   /* 7 to 11 fit the records alike */
+        echo[REV_dAPF2] = 3u;
+        echo[REV_vIIR] = echo[REV_vCOMB1] = 0x7fffu;
+        echo[REV_vWALL] = (uint16_t)(-feedback * 256);
+    } else {
+        reg = k_sas_reverb[type == 8 ? 6 : type];
+    }
+    memset(t, 0, sizeof(*t));
+    t->same = reg[REV_mLSAME + side]; t->same_from = reg[REV_dLSAME + side];
+    t->diff = reg[REV_mLDIFF + side]; t->diff_from = reg[REV_dLDIFF + side];
+    /* What a line's low-pass takes as the value before: the sample at the smallest address that is read of it. */
+    t->before_same = t->same_from; t->before_diff = t->diff_from;
+    for (uint32_t i = 0; i < 4u; i++) {
+        t->comb[i] = reg[i < 2u ? REV_mLCOMB1 + 2u * i + side : REV_mLCOMB3 + 2u * (i - 2u) + side];
+        t->vcomb[i] = sas_reverb_volume(reg[REV_vCOMB1 + i]);
+        uint32_t *before = i < 2u ? &t->before_same : &t->before_diff;
+        if (t->vcomb[i] && t->comb[i] < *before) *before = t->comb[i];
+    }
+    t->wall = sas_reverb_volume(reg[REV_vWALL]);
+    t->iir = sas_reverb_volume(reg[REV_vIIR]);
+    t->apf1 = reg[REV_mLAPF1 + side];
+    t->gapf1 = reg[REV_mLAPF2] - 2;   /* a gain out of an address register, as the records want it: not vAPF1 */
+    t->apf2 = reg[REV_dAPF2];
+    t->gapf2 = sas_reverb_volume(reg[REV_vAPF2]);
+}
+
+static int32_t sas_reverb_all_pass(int16_t *line, uint32_t mask, uint32_t step, uint32_t delay, int32_t gain, int32_t v) {
+    const int32_t z = line[(step - delay) & mask], w = sas_cut16(v - (gain * z >> 15));
+    line[step & mask] = (int16_t)w;
+    return sas_cut16(z + (w * gain >> 15));
+}
+
+/* One step of one side: `in` is a quarter of the send. */
+static int32_t sas_reverb_step(uint32_t side, uint32_t step, const SasReverbTaps *t, int32_t in) {
+    int16_t *const ring = s_sas_reverb.ring[side];
+#define RING(address) ring[(step + (address)) & (SAS_REVERB_RING - 1u)]
+#define LINE(from, before) \
+    sas_cut16((int32_t)((int64_t)(in + (RING(from) * t->wall >> 15) - RING(before)) * t->iir >> 15) + RING(before))
+    const int32_t same = LINE(t->same_from, t->before_same), diff = t->diff ? LINE(t->diff_from, t->before_diff) : 0;
+    int64_t sum = 0;
+    for (uint32_t i = 0; i < 4u; i++) sum += (int64_t)t->vcomb[i] * RING(t->comb[i]);
+    RING(t->same) = (int16_t)same;
+    if (t->diff) RING(t->diff) = (int16_t)diff;
+#undef LINE
+#undef RING
+    int32_t v = sas_cut16((int32_t)(sum >> 15));
+    v = sas_reverb_all_pass(s_sas_reverb.apf1[side], SAS_REVERB_APF1 - 1u, step, t->apf1, t->gapf1, v);
+    return sas_reverb_all_pass(s_sas_reverb.apf2[side], SAS_REVERB_APF2 - 1u, step, t->apf2, t->gapf2, v);
+}
+
+/* A game that sets a type and only one of the wet switch and the volume has no reverb here, because both start at 0.
+ * One of them does on a PSP and which isn't measured, so such a game is named, once a run, when a grain plays. */
+static void sas_note_silent_reverb(void) {
+    const SasCoreState *core = &s_sas_core;
+    if (s_sas_silent_reverb_noted || core->effect_type < 0 || core->effect_switch_given == core->effect_volume_given ||
+        (core->effect_switch_given ? !core->effect_wet : !(core->effect_l | core->effect_r))) return;
+    s_sas_silent_reverb_noted = 1;
+    fprintf(stderr, "HLE: SAS_REVERB_NOT_ON: the game chose a sound reverb and set its %s, but not its %s so far. No "
+                    "reverb is played; what a PSP starts with is not measured.\n",
+            core->effect_switch_given ? "switch" : "volume", core->effect_switch_given ? "volume" : "switch");
+}
+
+/* The sends of one stereo grain (`n` is even) become the effect's part of the output. */
+static void sas_mix_effect(int32_t *left, int32_t *right, int n) {
+    const SasCoreState *core = &s_sas_core;
+    int32_t *const send[2] = {left, right};
+    const int32_t volume[2] = {core->effect_l, core->effect_r};
+    const int off = core->effect_type < 0;
+    sas_note_silent_reverb();
+    for (uint32_t side = 0; side < 2u; side++) {
+        SasReverbTaps t;
+        if (!off) sas_reverb_taps(core->effect_type, core->effect_delay, core->effect_feedback, side, &t);
+        for (int i = 0; i < n; i += 2) {
+            if (off) {
+                for (int k = i; k < i + 2; k++) send[side][k] = core->effect_wet ? sas_cut16(send[side][k]) * volume[side] >> 12 : 0;
+                continue;
+            }
+            const int32_t in = core->effect_wet ? sas_cut16(send[side][i + 1]) >> 2 : 0;
+            const int32_t v = sas_reverb_step(side, s_sas_reverb.step + (uint32_t)i / 2u, &t, in);
+            send[side][i] = 2 * v * volume[side] >> 12;
+            send[side][i + 1] = 0;
+        }
+    }
+    if (!off) s_sas_reverb.step += (uint32_t)n / 2u;
 }
 
 /* voice + in * gain >> 12, saturated to the s16 range the store clamps to anyway. */
@@ -1725,38 +2163,46 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
     }
     for (int vi = 0; vi < s_sas_max_voices; vi++) {
         SasVoice *v = &s_sasv[vi];
-        v->waits = 0;
+        if (v->waits) v->waits = v->keyed = 0;   /* no sound came: the grain lifts the key (PSP-SAS-005, -007) */
         if (v->falls) {
             v->falls = 0;
             sas_voice_data_ended(v);
         }
+        if (v->old_fades) sas_mix_fade(s_sas_old[vi], 1, mixl, mixr, mixsl, mixsr);
+        if (v->fades && v->on) sas_mix_fade(*v, 0, mixl, mixr, mixsl, mixsr);
+        v->old_fades = v->fades = 0;
         if (!v->on || v->paused) continue;
-        int rs = s_sas_band_limited && v->type == SAS_VOICE_VAG;
+        const int stopped = v->pitch == 0 && v->type != SAS_VOICE_NOISE;   /* h_SasSetPitch */
+        int rs = s_sas_band_limited && v->type == SAS_VOICE_VAG && !stopped;
         SasVoice pre;
         SasRsGrain grain;
         if (rs) { pre = *v; sas_rs_begin(v, &grain); }
         for (int i = 0; i < n; i++) {
-            int samp = 0;
-            int decoded = v->bufi >= v->bufn;
-            if (!sas_next_sample(v, &samp)) { sas_voice_data_ended(v); break; }
-            sas_advance_envelope(v);
+            int samp = 0, between = 0;
+            if (v->delay) { v->delay--; continue; }
+            if (!sas_fetch_sample(v, rs ? &grain : NULL, &samp) || !sas_between(v, samp, &between)) {
+                sas_voice_data_ended(v);
+                break;
+            }
             if (rs) {
-                sas_rs_note(v, &grain, i, decoded);
-            } else {
-                int s_env = (int)(((int64_t)samp * v->env_level) >> 30);
-                mixl[i] += (s_env * v->voll) >> 12;
-                mixr[i] += (s_env * v->volr) >> 12;
-                mixsl[i] += (s_env * v->effect_l) >> 12;
-                mixsr[i] += (s_env * v->effect_r) >> 12;
+                sas_rs_note(v, &grain, i);
+            } else if (!stopped) {
+                mixl[i] += sas_side(between, sas_gain(v->voll, v->env_level));
+                mixr[i] += sas_side(between, sas_gain(v->volr, v->env_level));
+                mixsl[i] += sas_side(between, sas_gain(v->effect_l, v->env_level));
+                mixsr[i] += sas_side(between, sas_gain(v->effect_r, v->env_level));
             }
-            v->frac += sas_voice_step(v);
-            while (v->frac >= 0x1000) {
-                v->frac -= 0x1000;
-                if (v->type == SAS_VOICE_VAG) v->bufi++;
-                else if (v->type == SAS_VOICE_PCM) v->pcm_pos++;
-            }
+            sas_advance_envelope(v);
+            if (!stopped && v->type != SAS_VOICE_NOISE) sas_voice_move(v, rs ? &grain : NULL);
         }
         if (rs) sas_mix_band_limited(v, &pre, &grain, mixl, mixr, mixsl, mixsr);
+    }
+    if (!s_sas_core.output_mode) {   /* four channels: the game mixes them itself and gets its sends as they are */
+        sas_mix_effect(mixsl, mixsr, n);
+        for (int i = 0; i < n; i++) {
+            mixl[i] = (s_sas_core.effect_dry ? mixl[i] : 0) + mixsl[i];
+            mixr[i] = (s_sas_core.effect_dry ? mixr[i] : 0) + mixsr[i];
+        }
     }
     /* peak=limit: the stereo sum before the store saturates it, for the host only. */
     static int32_t wide_sum[SAS_GRAIN_MAX * 2];
@@ -1844,12 +2290,27 @@ static uint32_t h_SasInit(CpuState *s) {
     if (max_voices < 1 || max_voices > SAS_VOICES) return SAS_ERROR_INVALID_MAX_VOICES;
     if (output_mode != 0 && output_mode != 1) return SAS_ERROR_INVALID_OUTPUT_MODE;
     if (sample_rate != SAS_SAMPLE_RATE) return SAS_ERROR_INVALID_SAMPLE_RATE;
+    /* A later init switches the dry sound back on (the noise cells of sas-rev-set follow one that has it off) and
+     * leaves the effect's volume and wet switch as they are (their steps go on from one cell to the next, see the
+     * reverb below). That the type, the delay and the feedback stay with them is inferred: with the type alone gone, the
+     * sends would play as loud as the dry sound. The records have one core only, so this holds for an init of the same
+     * core; with another address the effect starts anew. */
+    const SasCoreState before = s_sas_core;
     memset(&s_sas_core, 0, sizeof(s_sas_core));
     s_sas_core.initialized = 1; s_sas_core.core = A0; s_sas_core.grain = grain;
     s_sas_core.output_mode = output_mode;
     s_sas_core.sample_rate = sample_rate; s_sas_core.effect_type = -1;
-    s_sas_core.effect_l = s_sas_core.effect_r = SAS_VOLUME_MAX;
-    s_sas_core.effect_dry = s_sas_core.effect_wet = 1;
+    if (before.initialized && before.core == A0) {
+        s_sas_core.effect_type = before.effect_type;
+        s_sas_core.effect_delay = before.effect_delay; s_sas_core.effect_feedback = before.effect_feedback;
+        s_sas_core.effect_l = before.effect_l; s_sas_core.effect_r = before.effect_r;
+        s_sas_core.effect_wet = before.effect_wet;
+        s_sas_core.effect_volume_given = before.effect_volume_given; s_sas_core.effect_switch_given = before.effect_switch_given;
+    }
+    /* The first one: PSP-SAS-003 has a voice with full sends play at 0x06fe, so nothing of the send is added. Whether it
+     * is the wet switch or the effect volume that starts at 0 is not measured; here both do. */
+    s_sas_core.effect_dry = 1;
+    memset(&s_sas_reverb, 0, sizeof(s_sas_reverb));
     s_sas_max_voices = max_voices;
     memset(s_sasv, 0, sizeof(s_sasv));
     /* A voice starts at full dry and effect-send volume, and only __sceSasSetVolume changes it:
@@ -1873,6 +2334,8 @@ static uint32_t h_SasInit(CpuState *s) {
 
 /* A voice's playback position and decoder state, back to the start of its source. */
 static void sas_voice_restart(SasVoice *v) {
+    v->noise_bits = 0u; v->noise_tick = 0u; v->noise_wait = 1;
+    v->delay = SAS_KEY_ON_DELAY; v->prev = v->pcm_stays = 0;
     v->pos = 0; v->pcm_pos = 0; v->hist1 = v->hist2 = 0; v->bufn = v->bufi = 0; v->frac = 0;
     memset(v->rs_hist, 0, sizeof(v->rs_hist));
 }
@@ -1909,7 +2372,7 @@ static void sas_voice_clear_source(SasVoice *v) {
         fputs("HLE: SAS_KEY_ON_BEFORE_SOURCE: a SAS voice was keyed on before its sound was set. It stays "
               "silent until the next key-on.\n", stderr);
     }
-    v->on = v->keyed = v->waits = 0; v->type = SAS_VOICE_OFF;
+    v->on = v->keyed = v->waits = v->old_fades = 0; v->type = SAS_VOICE_OFF;
     v->next_vag = v->next_size = 0; v->next_loop = 0;
     v->vag = v->vag_size = 0; v->loop_requested = 0; v->loop_start = -1;
     v->pcm = v->pcm_samples = 0; v->pcm_loop_start = -1;
@@ -1918,14 +2381,24 @@ static void sas_voice_clear_source(SasVoice *v) {
 }
 
 static uint32_t h_SasSetVoice(CpuState *s) {
-    SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
-    int32_t size = (int32_t)A3, loop = (int32_t)stack_arg(s, 0);
+    SasVoice *v; uint32_t e = sas_require_core(A0);
+    const int32_t given = (int32_t)A3, loop = (int32_t)stack_arg(s, 0);
     if (e) return e;
-    if (size <= 0 || (((uint32_t)size & 15u) != 0)) return SAS_ERROR_ADPCM_SIZE;
+    /* A bad size is named before a bad voice, and a negative size in whole blocks is taken (-16): PSP-measured
+     * (PSP-SAS-003, sas-mix-a-voice). What a PSP plays then is not measured. Here it is a sound without a block,
+     * which ends at once, so that nothing outside the guest's memory is read. */
+    if (given == 0 || ((uint32_t)given & 15u) != 0) return SAS_ERROR_ADPCM_SIZE;
+    e = sas_any_voice_for(A0, A1, &v);
+    if (e) return e;
     if (loop != 0 && loop != 1) return SAS_ERROR_LOOP_MODE;
-    if (!A2 || !sr_guest_span_readable(A2, (uint32_t)size)) return SAS_ERROR_ADDRESS;
+    const uint32_t size = given < 0 ? 1u : (uint32_t)given;   /* 1: less than a block */
+    if (!A2 || !sr_guest_span_readable(A2, size)) return SAS_ERROR_ADDRESS;
+    if (given < 0 && !s_sas_negative_size_noted) {
+        s_sas_negative_size_noted = 1;
+        fprintf(stderr, "HLE: __sceSasSetVoice took the negative size %d, as a PSP does; the sound is empty here\n", (int)given);
+    }
     if (v->type == SAS_VOICE_VAG && v->on && v->keyed && !v->paused) {
-        v->next_vag = A2; v->next_size = (uint32_t)size; v->next_loop = loop;
+        v->next_vag = A2; v->next_size = size; v->next_loop = loop;
         if (!s_sas_set_while_playing_noted) {
             s_sas_set_while_playing_noted = 1;
             fputs("HLE: SAS_SOUND_SET_WHILE_PLAYING: a sound was set on a SAS voice that still plays another "
@@ -1934,22 +2407,28 @@ static uint32_t h_SasSetVoice(CpuState *s) {
         }
         return 0;
     }
+    v->falls |= v->type == SAS_VOICE_PCM && v->on && v->keyed && !v->paused;   /* sas-voice-sound-over-pcm */
     const int starts = v->waits && !v->paused;
     if (starts) v->waits = 0;
     sas_voice_clear_source(v);
-    v->type = SAS_VOICE_VAG; v->vag = A2; v->vag_size = (uint32_t)size; v->loop_requested = loop;
+    v->type = SAS_VOICE_VAG; v->vag = A2; v->vag_size = size; v->loop_requested = loop;
     if (starts) { v->keyed = 1; sas_voice_start(v); }
     return 0;
 }
 
 static uint32_t h_SasSetVoicePCM(CpuState *s) {
-    SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
-    int32_t samples = (int32_t)A3, loop_start = (int32_t)stack_arg(s, 0);
-    uint32_t bytes = 0;
+    SasVoice *v; uint32_t e = sas_require_core(A0);
+    const int32_t samples = (int32_t)A3;
+    int32_t loop_start = (int32_t)stack_arg(s, 0);
     if (e) return e;
-    if (samples <= 0 || !sr_size_mul_ok((uint32_t)samples, 2u, &bytes)) return SAS_ERROR_ADPCM_SIZE;
-    if (loop_start < -1 || loop_start >= samples) return SAS_ERROR_LOOP_MODE;
-    if (!A2 || !sr_guest_span_readable(A2, bytes)) return SAS_ERROR_ADDRESS;
+    /* PSP-measured (PSP-SAS-003, sas-mix-a-pcm): 0, -1 and 0x10001 samples answer 0x8042001a, before a bad voice, and
+     * a loop start of -2 is taken. That it means no loop, like -1, is inferred. */
+    if (samples <= 0 || samples > 0x10000) return SAS_ERROR_PCM_SIZE;
+    e = sas_any_voice_for(A0, A1, &v);
+    if (e) return e;
+    if (loop_start >= samples) return SAS_ERROR_LOOP_MODE;
+    if (loop_start < 0) loop_start = -1;
+    if (!A2 || !sr_guest_span_readable(A2, (uint32_t)samples * 2u)) return SAS_ERROR_ADDRESS;
     v->falls |= v->type == SAS_VOICE_VAG && v->on && v->keyed && !v->paused;
     sas_voice_clear_source(v);
     v->type = SAS_VOICE_PCM; v->pcm = A2; v->pcm_samples = (uint32_t)samples;
@@ -1960,23 +2439,19 @@ static uint32_t h_SasSetVoicePCM(CpuState *s) {
 /* A pitch is 0 to 0x4000. pspautotests tests/audio/sascore/pitch.expected (recorded on a PSP, rev
  * ea71108f00933712c4662276261b39cd42249b1e; corroborative, not measured by this project) accepts
  * 0 to 8, 0x100, 0x800, 0x3fff and 0x4000 and refuses -1, 0x4001, 0x8000 and 0x80000001 with
- * 0x80420012. It records no sound. That a voice at pitch 0 stays on its sample is PPSSPP-derived,
- * not PSP-measured: hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
- * Core/HW/SasAudio.cpp, SasInstance::MixVoice, which moves the position by the pitch. */
+ * 0x80420012. A VAG voice at pitch 0 is silent from the next sample on, stays on, and goes on where it was when
+ * a pitch is set again: PSP-measured (PSP-SAS-008, sas-rest-pitch-stop and -zero). For a PCM voice that is
+ * inferred. */
 static uint32_t h_SasSetPitch(CpuState *s) {
-    SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
+    SasVoice *v; uint32_t e = sas_any_voice_for(A0, A1, &v);
     int32_t pitch = (int32_t)A2;
     if (e) return e;
     if (pitch < SAS_PITCH_MIN || pitch > SAS_PITCH_MAX) return SAS_ERROR_PITCH_VAL;
-    if (pitch == 0 && !s_sas_pitch_zero_noted) {
-        s_sas_pitch_zero_noted = 1;
-        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: a SAS voice at pitch 0 stays on its sample\n");
-    }
     v->pitch = pitch; return 0;
 }
 
 static uint32_t h_SasSetVolume(CpuState *s) {
-    SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
+    SasVoice *v; uint32_t e = sas_any_voice_for(A0, A1, &v);
     int32_t l = (int32_t)A2, r = (int32_t)A3;
     int32_t el = (int32_t)stack_arg(s, 0), er = (int32_t)stack_arg(s, 1);
     if (e) return e;
@@ -2075,6 +2550,7 @@ static uint32_t h_SasSetKeyOn(CpuState *s) {
     if (e) return e;
     if (v->paused || v->keyed) return SAS_ERROR_INVALID_STATE;
     v->keyed = 1;
+    if (v->on && !v->delay) { s_sas_old[A1] = *v; v->old_fades = 1; }   /* sas_mix_fade */
     if (v->type == SAS_VOICE_OFF) { v->waits = 1; return 0; }   /* nothing to play yet */
     if (v->next_size) {   /* a VAG set while the last one played */
         v->vag = v->next_vag; v->vag_size = v->next_size; v->loop_requested = v->next_loop;
@@ -2089,16 +2565,16 @@ static uint32_t h_SasSetKeyOn(CpuState *s) {
     return 0;
 }
 
-/* __sceSasSetKeyOff lifts the voice's key; a voice that sounds goes into its release. A voice that is off
- * with its key up refuses it with 0x80420016. Measured for a voice whose sound had ended (PSP-SAS-006) and
- * for one its envelope had stopped (PSP-SAS-002: 4 of 47 cells; a voice at height 0 that is still on takes
- * it). Inferred for one never keyed on or stopped by a new sound: the end flag reads the same.
- * Not measured, and 0 here: a key-off in the release, on a paused voice, and on a voice that was keyed on
- * without a sound and has run a grain. The last has its end flag set too, but its key still counts as down. */
+/* __sceSasSetKeyOff lifts the voice's key; a voice that sounds goes into its release. With the key up, or
+ * while the voice is paused, a PSP refuses it with 0x80420016 and changes nothing. Measured: a voice whose
+ * sound had ended (PSP-SAS-006), one its envelope had stopped (PSP-SAS-002: 4 of 47 cells; a voice at
+ * height 0 that is still on takes it), and in PSP-SAS-007 one never keyed on, with a sound or without, one
+ * that a PCM sound stopped, one in its release, a paused one, and one keyed on without a sound two grains
+ * before. Not measured, and 0 here: a key-off right after a key-on without a sound, with no grain between. */
 static uint32_t h_SasSetKeyOff(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     if (e) return e;
-    if (!v->on && !v->keyed) return SAS_ERROR_INVALID_STATE;
+    if (v->paused || !v->keyed) return SAS_ERROR_INVALID_STATE;
     v->keyed = v->waits = 0;
     if (v->on) sas_envelope_key_off(&v->envelope);
     return 0;
@@ -2136,7 +2612,10 @@ static uint32_t h_SasSetPause(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     if (e) return e;
     for (int i = 0; i < s_sas_max_voices; i++)
-        if (A1 & (1u << i)) s_sasv[i].paused = A2 != 0;
+        if (A1 & (1u << i)) {
+            s_sasv[i].fades = A2 != 0 && (s_sasv[i].fades || !s_sasv[i].paused);
+            s_sasv[i].paused = A2 != 0;
+        }
     return 0;
 }
 
@@ -2157,26 +2636,25 @@ static uint32_t h_SasGetGrain(CpuState *s) {
     return e ? e : (uint32_t)s_sas_core.grain;
 }
 
-/* Any of the three effect setters below can complete an effect request (an effect type, the
- * wet switch on and a wet volume above 0), in either output mode (#4575): the mixer models no
- * reverb, and four-channel output hands the game its effect sends unprocessed (#3413). */
+/* Any of the three effect setters below can complete an effect request (an effect type, the wet switch on and a
+ * wet volume above 0). In four-channel output the game gets its effect sends as they are (#4575): whether a PSP
+ * puts its reverb on them is not measured. */
 static void sas_report_missing_reverb(void) {
     const SasCoreState *core = &s_sas_core;
-    if (s_sas_reverb_noted || core->effect_type == -1 || !core->effect_wet ||
+    if (s_sas_reverb_noted || !core->output_mode || core->effect_type == -1 || !core->effect_wet ||
         (core->effect_l == 0 && core->effect_r == 0)) return;
     s_sas_reverb_noted = 1;
-    fputs(core->output_mode == 0
-              ? "HLE: SAS_REVERB_UNMODELED: SAS reverb is not played yet. You hear the original sound.\n"
-              : "HLE: SAS_REVERB_UNMODELED: SAS reverb is not played yet. Four-channel output gives "
-                "the game its effect sends without reverb.\n",
-          stderr);
+    fputs("HLE: SAS_REVERB_UNMODELED: four-channel output gives the game its effect sends without reverb. What a PSP "
+          "does there is not measured.\n", stderr);
 }
 
 static uint32_t h_SasSetOutputmode(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     if (e) return e;
-    if (A1 > 1u) return SAS_ERROR_INVALID_STATE;
-    s_sas_core.output_mode = (int)A1; return 0;
+    if (A1 > 1u) return SAS_ERROR_INVALID_OUTPUT_MODE;   /* PSP-measured for 2 and -1 (PSP-SAS-008) */
+    s_sas_core.output_mode = (int)A1;
+    sas_report_missing_reverb();
+    return 0;
 }
 
 static uint32_t h_SasGetOutputmode(CpuState *s) {
@@ -2190,16 +2668,18 @@ static uint32_t h_SasRevType(CpuState *s) {
     if (e) return e;
     if (type < -1 || type > 8) return SAS_ERROR_FX_TYPE;
     s_sas_core.effect_type = type;
+    memset(&s_sas_reverb, 0, sizeof(s_sas_reverb));   /* an effect that sounds ends, with the same type too */
     sas_report_missing_reverb();
     return 0;
 }
 
+/* Delay and feedback are 0 to 127: PSP-measured (PSP-SAS-008), 128, 129 and -1 are refused, the delay first. */
 static uint32_t h_SasRevParam(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     int32_t delay = (int32_t)A1, feedback = (int32_t)A2;
     if (e) return e;
-    if (delay < 0 || delay > 128) return SAS_ERROR_FX_DELAY;
-    if (feedback < 0 || feedback > 128) return SAS_ERROR_FX_FEEDBACK;
+    if (delay < 0 || delay > 127) return SAS_ERROR_FX_DELAY;
+    if (feedback < 0 || feedback > 127) return SAS_ERROR_FX_FEEDBACK;
     s_sas_core.effect_delay = delay; s_sas_core.effect_feedback = feedback; return 0;
 }
 
@@ -2208,7 +2688,7 @@ static uint32_t h_SasRevEVOL(CpuState *s) {
     int32_t l = (int32_t)A1, r = (int32_t)A2;
     if (e) return e;
     if (l < 0 || l > SAS_VOLUME_MAX || r < 0 || r > SAS_VOLUME_MAX) return SAS_ERROR_FX_VOLUME_VAL;
-    s_sas_core.effect_l = l; s_sas_core.effect_r = r;
+    s_sas_core.effect_l = l; s_sas_core.effect_r = r; s_sas_core.effect_volume_given = 1;
     sas_report_missing_reverb();
     return 0;
 }
@@ -2216,7 +2696,7 @@ static uint32_t h_SasRevEVOL(CpuState *s) {
 static uint32_t h_SasRevVON(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     if (e) return e;
-    s_sas_core.effect_dry = A1 != 0; s_sas_core.effect_wet = A2 != 0;
+    s_sas_core.effect_dry = A1 != 0; s_sas_core.effect_wet = A2 != 0; s_sas_core.effect_switch_given = 1;
     sas_report_missing_reverb();
     return 0;
 }

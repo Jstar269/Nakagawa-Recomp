@@ -170,7 +170,9 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: uofw/uofw f7b0623168842f02cddbdbf9437ac0c2380c51c8 src/kd/sysmem/sysclib.c prnt/snprintf
   - Evidence: hrydgard/ppsspp cdf563b85c42c275ec2835a0883f48d63a9c9406 Core/HLE/sceKernelInterrupt.cpp sysclib_snprintf
 - **`h_AtracGetAtracID`** (`sceAtrac`): `sceAtracGetAtracID` (0x780f88d1)
-  - Limitation: after a sceAtracReinit the ids follow the recording; before one, all eight slots take either kind here where the PSP starts with two for ATRAC3+ and two for ATRAC3
+  - Limitation: after a sceAtracReinit the ids follow the recording; before one there are two for ATRAC3+ and two for ATRAC3, as measured
+  - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
   - Evidence: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): after sceAtracReinit(n, m) that many ids of each kind, lowest first
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
@@ -229,7 +231,9 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
 - **`h_AtracReinit`** (`sceAtrac`): `sceAtracReinit` (0x132f1eca)
-  - Limitation: the recorded budget, grants and busy code are reproduced; a request beyond the budget answers 0x80020190 here where the PSP recorded 0x80000022, and the memory the library takes for its contexts is not modeled
+  - Limitation: the recorded budget, grants and busy code are reproduced, a request beyond the budget and a negative count too; the memory the library takes for its contexts is not modeled
+  - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
   - Evidence: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): 0 inside the budget, 0x80000022 beyond it with the ids that fit, 0x80000021 while an id is in use
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
 - **`h_AtracReleaseAtracID`** (`sceAtrac`): `sceAtracReleaseAtracID` (0x61eb33f5)
@@ -245,10 +249,14 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: public ABI (PSPSDK pspatrac3.h)
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
 - **`h_AtracSetData`** (`sceAtrac`): `sceAtracSetData` (0x0e2a73ab)
-  - Limitation: the recorded refusals are reproduced for RIFF tracks; a track of the other kind than the id (0x80630007) has no test here
+  - Limitation: the recorded refusals are reproduced for RIFF tracks; 0x80630011 for a first piece that ends before the data chunk, 0x80630006 for a file without one, and playing the data behind a RIFF size that is too small are inferred, not measured (#5930); a buffer of fewer than three frames of a longer track is refused for ATRAC3 as measured, and not for ATRAC3+, which no record covers
+  - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
   - Evidence: PSPAutotests tests/audio/atrac/setdata.expected (e37443a6, recorded on a PSP): 0x80630005 for an id not in use, 0x80630011 for no bytes, 0x80630006 for zeroed data
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
   - Evidence: tests/native/hle_thread_selftest.c:test_at3_set_data_delay_2048_1096
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_first_piece_too_short_5930
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_riff_size_too_small_5930
 - **`h_AtracSetDataAndGetID`** (`sceAtrac`): `sceAtracSetDataAndGetID` (0x7a20e7af)
   - Limitation: a refused track keeps no id; tracks other than RIFF ATRAC3 and ATRAC3+ are refused
   - Evidence: PSPAutotests tests/audio/atrac/setdata.expected (e37443a6, recorded on a PSP): 0x80630006 for zeroed data, an id otherwise
@@ -263,7 +271,9 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): the frames left for each halfway size
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
 - **`h_AtracSetLoopNum`** (`sceAtrac`): `sceAtracSetLoopNum` (0x868120b5)
-  - Limitation: the count drives the loop, an unused id answers 0x80630005 and an ATRAC3+ track with no loop 0x80630021, as recorded; a plain ATRAC3 track with no loop takes the count, and no recording covers it
+  - Limitation: the count drives the loop, an unused id answers 0x80630005 and a track with no loop 0x80630021, as recorded and measured
+  - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
   - Evidence: PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 0x80630021 for a track with no loop
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_loop_end_follows_loop_num
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_loop_num_bad_id
@@ -303,7 +313,7 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): volumes above 0xFFFF answer 0x8026000B, a negative one 0, a bad channel 0x80260003 and an unreserved channel 0
   - Evidence: tests/native/hle_thread_selftest.c:test_td24b_cheap_hle_batch
 - **`h_AudioOneshotOutput`** (`sceAudio`): `sceAudioOneshotOutput` (0x41efade7)
-  - Limitation: the rest length right after 1024 samples reads 1024, where the recording has 960 (PSP-HLE-AUDIO-REST-001 saw both F and F - 64 after a blocking output); which code a call with two faults gets, an unreadable buffer, whether a second buffer follows the first or replaces it, the automatic channel while some are taken, and a count above 65536 are not measured: such a count is taken, and what does not fit the host mixer's queue of 262144 frames is dropped with a log line
+  - Limitation: which code a call with two faults gets, an unreadable buffer, whether a second buffer follows the first or replaces it, the automatic channel while some are taken, and a count above 65536 are not measured: such a count is taken, and what does not fit the host mixer's queue of 262144 frames is dropped with a log line
   - Evidence: PSPAutotests tests/audio/blocking/oneshot.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): the returned channel, no reservation, and the channel, sample count, format and volume codes
   - Evidence: tests/native/hle_thread_selftest.c:test_audio_oneshot_output
 - **`h_AudioOutput`** (`sceAudio`): `sceAudioOutput` (0x8c1009b2)
@@ -349,12 +359,14 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: PPSSPP caa91b54b53585811b0fd84405ea04aec72a952b Core/HLE/sceAudio.cpp sceAudioOutputPannedBlocking and `Core/HLE/__sceAudio.cpp` `__AudioEnqueue` (a behaviour reference; derived, not PSP-measured): the two volumes ORed and compared unsigned above 0xFFFF give 0x8026000b first, a channel of 8 or more 0x80260003, a channel not reserved 0x80260001
   - Evidence: PSPAutotests tests/audio/sceaudio/output.expected (ea71108f00933712c4662276261b39cd42249b1e, a third-party expectation file; corroboration only): for this API, equal left and right volumes on a reserved channel with NULL data give 0x8026000b for -256, -2, -1, -2147483648 and 65536 and up and the length for 0 to 65535, and a reserved channel at 0x8000 returns its length (0x1040); the bad-channel (0x80260003, channel -1) and unreserved-channel (0x80260001, channel 5) cells are recorded for sceAudioOutputBlocking only
 - **`h_AudioRestLen`** (`sceAudio`): `sceAudioGetChannelRestLength` (0xb011922f), `sceAudioGetChannelRestLen` (0xe9d97901)
-  - Limitation: serves sceAudioGetChannelRestLength and sceAudioGetChannelRestLen; the PSP-AUDIO-001 cells query both on channel 0 before and after blocking output and just after release, and PSP-HLE-AUDIO-REST-001 finds them equal (F or F - 64) after each blocking output on stereo channels of 1024, 2048 and 4096 frames, which is evidence that the two calls give one answer, not that this handler gives the console's: the runtime's blocking output returns with up to two blocks queued (#67), so both calls can read up to 2F there where the console held one block (#279, open); invalid-channel error behavior and other queue states are unmeasured for both calls (#341, #2361)
+  - Limitation: serves sceAudioGetChannelRestLength and sceAudioGetChannelRestLen; the PSP-AUDIO-001 cells query both on channel 0 before and after blocking output and just after release, and PSP-HLE-AUDIO-REST-001 finds them equal (F or F - 64) after each blocking output on stereo channels of 1024, 2048 and 4096 frames, which is evidence that the two calls give one answer; the runtime's blocking output returns with one block queued too, as PSP-HLE-AUDIO-REST-002 measures for 256 and 768 frames (#6095), F in the guest-time model, while a host device that takes blocks of its own size can leave less at that moment (#279); invalid-channel error behavior and other queue states are unmeasured for both calls (#341, #2361)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cells: audio-ch-query-before, audio-ch-query-after, audio-ch-query-released
   - Evidence: tools/psp_oracle/manifest.json:PSP-HLE-AUDIO-REST-001
   - Evidence: tests/fixtures/psp_oracle/probe_hle_measure.c:hle_arest_size
+  - Evidence: tools/psp_oracle/manifest.json:PSP-HLE-AUDIO-REST-002
+  - Evidence: tests/fixtures/psp_oracle/probe_hle_measure.c:hle_ashort_measure
 - **`h_AudioSRCChRelease`** (`sceAudio`): `sceAudioSRCChRelease` (0x5c37c0ae)
   - Limitation: release after a blocking output (0) and release with nothing reserved (0x80260008) are measured (PSP-HLE-AUDIO-SRC-001); whether a release succeeds while samples are still queued, as the Output2 busy rule does, and releasing a reservation made through the other API (refused here as not reserved) are unmeasured (#339)
 - **`h_AudioSRCChReserve`** (`sceAudio`): `sceAudioSRCChReserve` (0x38553111)
@@ -2830,28 +2842,36 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init
 - **`h_SasRevEVOL`** (`sceSas`): `__sceSasRevEVOL` (0xd5a229c9)
-  - Limitation: volumes 0 to 0x1000 are stored and others answer 0x80420023; no reverb is produced, so the recorded output is not reproduced, and the first active request is reported by name
+  - Limitation: volumes 0 to 0x1000 are stored and others answer 0x80420023; full volume plays as in sas-rev (boot 428); a PSP takes a new volume in steps, up to 0.3 dB lower than set, which is not reproduced; the volume after the first init is inferred, a later one of the same core keeps it, and a game that sets a type and never this is named once
   - Evidence: PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the wet volume's effect on the output
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
 - **`h_SasRevParam`** (`sceSas`): `__sceSasRevParam` (0x267a6dd2)
-  - Limitation: 0 to 127 and the refusals follow the recording, except that 128 is accepted here where the PSP refused it; no reverb is produced
+  - Limitation: 0 to 127 and the refusals follow the recordings, 128 among them (PSP-SAS-008); the delay and the feedback set the echo of types 6 and 7 as in sas-rev-set (boot 430); what a change does to an echo that sounds is not measured
   - Evidence: PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): delay and feedback 0 to 127 answer 0, others 0x80420022 and 0x80420021
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
 - **`h_SasRevType`** (`sceSas`): `__sceSasRevType` (0x33d4ab37)
-  - Limitation: the recorded range is reproduced; no reverb is produced, and the first active request is reported by name
+  - Limitation: the recorded range is reproduced, and all nine types play as in sas-rev (boot 428) in stereo output; what four-channel output does with a type is not measured and is reported by name
   - Evidence: PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): -1 to 8 answer 0, others 0x80420020
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
 - **`h_SasRevVON`** (`sceSas`): `__sceSasRevVON` (0xf983b186)
-  - Limitation: the two switches are stored; no reverb is produced, so the recorded output is not reproduced, and the first active request is reported by name
+  - Limitation: the dry switch mutes the dry sound and the wet one what goes into the effect, as in sas-rev-set (boot 430); in four-channel output neither is applied, which is not measured; the switches after the first init are inferred; a later one of the same core switches the dry sound on and keeps the wet switch; a game that sets a type and a volume and never this is named once
   - Evidence: PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the dry and wet switches' effect on the output
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
 - **`h_SasSetADSR`** (`sceSas`): `__sceSasSetADSR` (0x019b25eb)
-  - Limitation: this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetADSR with mask 0xf on voice 0 before KeyOn returns 0 for the table baseline (attack 0x00400000, decay 0x00100000, sustain 0x00004000, release 0x00040000) in all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls, and for the rates of the expatk and expatk-g64 runs (0x00020000, 0x00100000, 0, 0x00040000) and of the bound and bound-half runs (0x00400000, 0x00100000, 0, 0x00100000); the selftest replays those calls and asserts those words, and in the bound runs the rates act as linear steps: the attack reaches the top within one grain and the decay holds 0x30000000 from grain 2 to grain 15; the refusals (a mask above 0xf, a negative rate) and other masks are unmeasured, and the absolute heights after KeyOn are not claimed, since the one the record publishes (expatk, 0x00a76d9d) moves with the key-on delay this runtime does not model (#1296); they are not reviewed here (#2807)
+  - Limitation: this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetADSR with mask 0xf on voice 0 before KeyOn returns 0 for the table baseline (attack 0x00400000, decay 0x00100000, sustain 0x00004000, release 0x00040000) in all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls, and for the rates of the expatk and expatk-g64 runs (0x00020000, 0x00100000, 0, 0x00040000) and of the bound and bound-half runs (0x00400000, 0x00100000, 0, 0x00100000); the selftest replays those calls and asserts those words, and in the bound runs the rates act as linear steps: the attack reaches the top within one grain and the decay holds 0x30000000 from grain 2 to grain 15; the refusals (a mask above 0xf, a negative rate) and other masks are unmeasured, and of the absolute heights after KeyOn only the one the record publishes is claimed (expatk, 0x00a76d9d, 224 steps after the key-on delay); they are not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002: sas-adsr-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_mode_psp_sas_002_table
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_psp_sas_002_curve_runs
 - **`h_SasSetADSRmode`** (`sceSas`): `__sceSasSetADSRmode` (0x9ec3676a)
-  - Limitation: this status covers the measured cells only: PSP-SAS-002 is one acceptance-eligible launch on a PSP-3000 (system software 6.61, game context) of the probe built from 06a6c942c, 696 records all PASS, and it calls __sceSasSetADSRmode on voice 0 of one core before KeyOn, in its 32-row table after the baseline curves 0/1/1/1 (sas-adsr-m00-calls..sas-adsr-m31-calls and their heights) and in the expatk, expatk-g64, bound and bound-half runs; the selftest replays those calls and asserts the measured words: 0 for attack curves 0, 2 and 4, decay and release curves 1, 3 and 5 and sustain curves 0 to 5 under mask 0xf and under each single-phase mask, 0x80420013 for attack 1, 3 or 5, decay or release 0, 2 or 4, sustain 6 and all four at 5, the baseline's heights after every refusal, mask 1 returning 0 without checking the curves it leaves out, the top bit ignored (0, and the heights of the same curve without it), and a release-only mask leaving the heights before KeyOff alone; the absolute height a curve gives is not claimed: the exponent attack reads 0x00a76d9d at grain 0 of the expatk run on the PSP and 0x00bf40cd here, which is this runtime's curve after 256 steps instead of 224, because the runtime has no key-on delay (#1296); masks above 0xf, a bad core or voice index, other voices and calls while a voice sounds are unmeasured and not reviewed here (#2807), except mask -1, which means every phase (pspautotests tests/audio/sascore/setadsr, issue #5681)
+  - Limitation: this status covers the measured cells only: PSP-SAS-002 is one acceptance-eligible launch on a PSP-3000 (system software 6.61, game context) of the probe built from 06a6c942c, 696 records all PASS, and it calls __sceSasSetADSRmode on voice 0 of one core before KeyOn, in its 32-row table after the baseline curves 0/1/1/1 (sas-adsr-m00-calls..sas-adsr-m31-calls and their heights) and in the expatk, expatk-g64, bound and bound-half runs; the selftest replays those calls and asserts the measured words: 0 for attack curves 0, 2 and 4, decay and release curves 1, 3 and 5 and sustain curves 0 to 5 under mask 0xf and under each single-phase mask, 0x80420013 for attack 1, 3 or 5, decay or release 0, 2 or 4, sustain 6 and all four at 5, the baseline's heights after every refusal, mask 1 returning 0 without checking the curves it leaves out, the top bit ignored (0, and the heights of the same curve without it), and a release-only mask leaving the heights before KeyOff alone; the exponent attack reads 0x00a76d9d at grain 0 of the expatk run, 224 steps after the key-on delay; no other absolute height is claimed; masks above 0xf, a bad core or voice index, other voices and calls while a voice sounds are unmeasured and not reviewed here (#2807), except mask -1, which means every phase (pspautotests tests/audio/sascore/setadsr, issue #5681)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002: sas-adsr-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_mode_psp_sas_002_table
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_psp_sas_002_curve_runs
@@ -2860,16 +2880,23 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: PPSSPP caa91b54b53585811b0fd84405ea04aec72a952b Core/HLE/sceSas.cpp sceSasSetGrain, the bounds of the init; derived, not PSP-measured
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain
 - **`h_SasSetKeyOff`** (`sceSas`): `__sceSasSetKeyOff` (0xa0cf2fa4)
-  - Limitation: a playing voice goes to its release, and the recorded refusals are reproduced; a key-off in the release, on a paused voice that plays, or on a voice keyed on without a sound that has run a grain is not measured and answers 0 here
+  - Limitation: a playing voice goes to its release, and one with its key up or paused is refused with 0x80420016, as measured; a key-off between a key-on without a sound and the next grain answers 0, which is not measured
+  - Evidence: tools/psp_oracle/manifest.json:PSP-SAS-007
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_off_psp_sas_007_cells
   - Evidence: PSPAutotests tests/audio/sascore/keyoff.expected (e37443a6, recorded on a PSP): 0 for a playing voice; 0x80420016 for a voice with no source, not keyed on or paused; voices -1 and 32 0x80420010
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_envelope_curve_paths_and_refusals
 - **`h_SasSetNoise`** (`sceSas`): `__sceSasSetNoise` (0xb7660a23)
-  - Limitation: a noise voice plays without a source; the generated noise itself and the frequency's upper end have no test against the recording
+  - Limitation: the noise changes when a PSP's does at all 64 clock values, and is a PSP's sample for sample at the ten PSP-SAS-008 records; a noise voice beside another and one keyed on again agree with sas-voice (PSP-SAS-012)
+  - Evidence: tools/psp_oracle/manifest.json:PSP-SAS-008
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_noise_psp_sas_008
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_noise_all_64_clocks
   - Evidence: PSPAutotests tests/audio/sascore/noise.expected (e37443a6, recorded on a PSP): -1 answers 0x80420011, 0 and up 0, voices -1 and 32 0x80420010
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_state_contracts
 - **`h_SasSetOutputmode`** (`sceSas`): `__sceSasSetOutputmode` (0xe855bf76)
-  - Limitation: modes 0 and 1 are stored as recorded; any other mode answers 0x80420016 here where the PSP recorded 0x80420003
+  - Limitation: modes 0 and 1 are stored and any other is refused with 0x80420003, as measured; a change while a voice plays is not measured
+  - Evidence: tools/psp_oracle/manifest.json:PSP-SAS-008
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_rest_args_psp_sas_008
   - Evidence: PSPAutotests tests/audio/sascore/outputmode.expected (e37443a6, recorded on a PSP): 0 and 1 answer 0, others 0x80420003
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
 - **`h_SasSetPause`** (`sceSas`): `__sceSasSetPause` (0x787d04d5)
@@ -2877,12 +2904,12 @@ Semantic handler census: **760** handlers across **32** API families, covering *
   - Evidence: PSPAutotests tests/audio/sascore/pause.expected (e37443a6, recorded on a PSP): 1, 2, -1 and 0x80000000 pause, 0 resumes, twice changes nothing, and a paused voice keeps its height
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice
 - **`h_SasSetSL`** (`sceSas`): `__sceSasSetSL` (0x5f9529f6)
-  - Limitation: this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetSL on voice 0 before KeyOn returns 0 for the level 0x20000000 (all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls and the expatk runs), 0x30000000 (bound) and 0x30080000 (bound-half); the selftest replays those calls and asserts those words, and that in both bound runs a linear decay of 0x00100000 per step from the top stops at 0x30000000, so a linear decay ends at the first step at or below the level and keeps that height (sas_envelope.h ended it only below the level and held 0x2ff00000 until #2807); the exponential and DIRECT decays keep PPSSPP's rule of ending only below the level, because no PSP row measures them at the level; other levels, the refusal of a negative level or one above 0x40000000, and the level's effect under the other decay curves are unmeasured and not reviewed here (#2807)
+  - Limitation: this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetSL on voice 0 before KeyOn returns 0 for the level 0x20000000 (all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls and the expatk runs), 0x30000000 (bound) and 0x30080000 (bound-half); the selftest replays those calls and asserts those words, and that in both bound runs a linear decay of 0x00100000 per step from the top stops at 0x30000000, so a linear decay ends at the first step at or below the level and keeps that height (sas_envelope.h ended it only below the level and held 0x2ff00000 until #2807); an exponential decay ends at the level too, which rests on pair p4 alone; the DIRECT decay keeps PPSSPP's rule of ending only below the level, because no PSP row measures it at the level; other levels, the refusal of a negative level or one above 0x40000000, and the level's effect under the other decay curves are unmeasured and not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002: sas-adsr-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_mode_psp_sas_002_table
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_adsr_psp_sas_002_curve_runs
 - **`h_SasSetVolume`** (`sceSas`): `__sceSasSetVolume` (0x440ca7d8)
-  - Limitation: this status covers the measured cells only: in PSP-SAS-003 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 3872796c) __sceSasSetVolume sets voice 0 of a fresh core of grain 256, which plays a flat VAG held at the envelope's top, and the probe reads the grain after four warm-up grains; the selftest replays those calls and asserts the published words: with no volume set after the core's init every plane peaks at 0x06fe (output mode 0 and raw mode 1), 0 on all four sides is silent, 0x800 gives 0x037f, (0, 0, 0x1000, 0x1000) in raw mode leaves the dry planes 0 and the send planes at 0x06fe, -0x1000 on any side returns 0 and plays that side inverted, +0x1001 and -0x1001 on any side return 0x80420018 and keep the previous volume (0x800, so 0x037f on every plane), and a second init of the core after it restores 0x06fe; the handler already answered all of these, so #2807 changes no code here; the inverted value is not claimed: the PSP plays 0xf901 and this runtime 0xf902, because its mixer (__sceSasCore, unreviewed) applies the envelope to the sample before the volume; other volumes, the core and voice-index refusals, a call on a sounding voice, the XMB context and other consoles are unmeasured and not reviewed here (#2807)
+  - Limitation: this status covers the measured cells only: in PSP-SAS-003 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 3872796c) __sceSasSetVolume sets voice 0 of a fresh core of grain 256, which plays a flat VAG held at the envelope's top, and the probe reads the grain after four warm-up grains; the selftest replays those calls and asserts the published words: with no volume set after the core's init every plane peaks at 0x06fe (output mode 0 and raw mode 1), 0 on all four sides is silent, 0x800 gives 0x037f, (0, 0, 0x1000, 0x1000) in raw mode leaves the dry planes 0 and the send planes at 0x06fe, -0x1000 on any side returns 0 and plays that side inverted, +0x1001 and -0x1001 on any side return 0x80420018 and keep the previous volume (0x800, so 0x037f on every plane), and a second init of the core after it restores 0x06fe; the handler already answered all of these, so #2807 changes no code here; the inverted value is 0xf901, the volume first and then the envelope; other volumes, the core and voice-index refusals, a call on a sounding voice, the XMB context and other consoles are unmeasured and not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003: sas-mix-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_volume_cells
 - **`h_SslEnd`** (`sceSsl`): `sceSslEnd` (0x191cdeff)
