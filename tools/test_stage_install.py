@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import bisect
 import configparser
 import contextlib
 import hashlib
@@ -2952,15 +2953,110 @@ class OriginalBytesTests(unittest.TestCase):
             "ef_rem_pio2.c": ("<I", 0x3FC90F00, 0x42490F00),
             "e_rem_pio2.c, npio2_hw": ("<I", 0x3FF921FB, 0x404921FB),
             "PIo2": ("<d", 1.57079625129699707031e+00, 2.16741683877804819444e-51),
+            "SHA-256": ("<I", 0x428A2F98, 0xC67178F2),
+            "SHA-512": ("<Q", 0x428A2F98D728AE22, 0x6C44198C4A475817),
+            "Blowfish": ("<I", 0x243F6A88, 0x3AC372E6),
+            "0x04C11DB7": ("<I", 0, 0xB1F740B4),
+            "base64": ("<4s", b"ABCD", b"89+/"),
+            "zigzag order of": ("<4B", (0, 1, 8, 16), (47, 55, 62, 63)),
+            "places of": ("<4B", (0, 1, 5, 6), (57, 58, 62, 63)),
+            "every byte reversed": ("<4B", (0, 128, 64, 192), (63, 191, 127, 255)),
+            "masks": ("<I", 0, 0xFFFFFFFF),
         }
         tables = stage_install._public_tables()
         for label, (word, first, last) in words.items():
             with self.subTest(label):
                 table, = (table for name, table in tables.items() if label in name)
-                self.assertEqual((table[:struct.calcsize(word)], table[-struct.calcsize(word):]),
-                                 (struct.pack(word, first), struct.pack(word, last)))
-        crc = [zlib.crc32(bytes([value]), 0xFFFFFFFF) ^ 0xFFFFFFFF for value in range(256)]
-        self.assertIn(struct.pack("<256I", *crc), tables.values())
+                ends = (table[:struct.calcsize(word)], table[-struct.calcsize(word):])
+                self.assertEqual(ends, tuple(struct.pack(word, *(end if isinstance(end, tuple) else (end,)))
+                                             for end in (first, last)))
+        for zeros in range(8):
+            crc = [zlib.crc32(bytes([value]) + bytes(zeros), 0xFFFFFFFF) ^ 0xFFFFFFFF for value in range(256)]
+            self.assertIn(struct.pack("<256I", *crc), tables.values())
+
+    def test_the_public_tables_are_the_reviewed_ones(self):
+        """Each table lets its bytes through the release scan, so a changed or a new one shows here: compare
+        it with the public source its label names, byte for byte, before its digest is added."""
+        reviewed = (  # the first 16 digits of each table's SHA-256, in the order of _public_tables
+            "54163634aebd5768", "08a9923239a5ef5d", "12f3e0576d447eb3", "bcc6da7033d7bd35", "da23a731f5cb6c49",
+            "173fc2842cc37c43", "dfe0020bb6f2d7f2", "fbfa46a6e618f71c", "3ba5013cda6edd54", "959a3233ba53857d",
+            "0053f121cdcaf9f5", "74ef7306e7452d68", "125cf2084d7eec18", "1b2102001d189daa", "7543b37fa53fde2c",
+            "459cb7f92764cf14", "7806668bb0276057", "532a0dcc2bd0e0c8", "4067d216ec38439b", "3389c80ad68d015d",
+            "c0d7b4c0af5062f5", "36b8fda0bfb1d93a", "9476220840d3ce82", "ec8e82df4e7a3b3f", "906a3584938396dd",
+            "62e6f13b53d67fdd", "663c46f42434e8ef", "9e20fa9f578e4437", "555a5cf4dd430d6c", "ec3438eea867cafc",
+            "1aef2c040b32bf51", "6aac5c2fe5275f44", "2eecc4b8a1581693",
+        )
+        found = {label: hashlib.sha256(table).hexdigest()[:16]
+                 for label, table in stage_install._public_tables().items()}
+        self.assertEqual({label: digest for label, digest in found.items() if digest not in reviewed}, {})
+        self.assertEqual(tuple(found.values()), reviewed)
+
+    def test_the_deflate_tables_read_and_write_what_zlib_does(self):
+        """zlib's own stream of fixed codes, decoded with inflate's tables and written again with deflate's, gives
+        the text and the same bits. The text has every byte value and every class of lengths and distances."""
+        tables = stage_install._public_tables()
+
+        def rows(name: str, word: str) -> list[tuple[int, ...]]:
+            table, = (table for label, table in tables.items() if label.endswith(f", {name})"))
+            return list(struct.iter_unpack(word, table))
+        literals, distances = rows("lenfix", "<BBH"), rows("distfix", "<BBH")
+        codes, distance_codes = rows("static_ltree", "<2H"), rows("static_dtree", "<2H")
+        length_bases, distance_bases = ([base for base, in rows(name, "<H") if base] for name in ("lbase", "dbase"))
+        rng = random.Random(1951)
+        text = bytearray(rng.choices(range(144), k=33000))  # of 8 bits each, so that no block is stored
+        for length in range(3, 259):
+            text += bytes([length & 0xFF]) + rng.randbytes(8)
+            for _byte in range(length):
+                text.append(text[-distance_bases[length % 30]])
+        packer = zlib.compressobj(9, zlib.DEFLATED, -15, 9, zlib.Z_FIXED)
+        packed = packer.compress(bytes(text)) + packer.flush()
+        bits, at, written, size = int.from_bytes(packed, "little"), 0, 0, 0
+
+        def take(count: int) -> int:
+            nonlocal at
+            at += count
+            taken: int = bits >> at - count & (1 << count) - 1
+            return taken
+
+        def put(value: int, count: int) -> None:
+            nonlocal written, size
+            written |= value << size
+            size += count
+        found = bytearray()
+        classes: tuple[set[int], set[int]] = (set(), set())
+        last = 0
+        while not last:
+            last = take(1)
+            self.assertEqual(take(2), 1)  # a block of fixed codes
+            put(last | 1 << 1, 3)
+            operation = 0
+            while operation != 96:  # the end of the block
+                operation, count, value = literals[bits >> at & 511]
+                take(count)
+                if operation == 0:
+                    found.append(value)
+                if operation in (0, 96):
+                    put(*codes[value if operation == 0 else 256])
+                    continue
+                self.assertEqual(operation & 0xF0, 16)
+                length = value + take(operation & 15)
+                far, count, base = distances[bits >> at & 31]
+                take(count)
+                distance = base + take(far & 15)
+                for _byte in range(length):
+                    found.append(found[-distance])
+                length_class, distance_class = bisect.bisect(length_bases, length) - 1, bisect.bisect(
+                    distance_bases, distance) - 1
+                self.assertEqual((length_bases[length_class], distance_bases[distance_class]), (value, base))
+                classes[0].add(length_class)
+                classes[1].add(distance_class)
+                put(*codes[257 + length_class])
+                put(length - value, operation & 15)
+                put(*distance_codes[distance_class])
+                put(distance - base, far & 15)
+        self.assertEqual(found, text)
+        self.assertEqual(written, bits & (1 << at) - 1)
+        self.assertEqual((len(set(text)), len(classes[0]), len(classes[1])), (256, 29, 30))
 
     def test_filler_both_sides_share_is_not_a_run(self):
         fillers = {
@@ -3074,6 +3170,16 @@ class OriginalBytesTests(unittest.TestCase):
     def test_a_map_of_wide_spans_is_found(self):
         self._assert_simple_data_found(self._spans(22, 2, 32, 90, 60000))
 
+    def test_a_map_in_the_colours_of_a_public_table_is_found(self):
+        """Deflate's distance codes are long stretches of 12, 13, 14 and 15. A map in these colours is found with
+        the list as it is, and also if such a table were on it."""
+        spans = bytes(value + 12 for value in self._spans(24, 4, 32, 90, 60000))
+        self._assert_simple_data_found(spans)
+        table = b"".join(bytes([value]) * 64 for value in range(12, 16))
+        blocks = frozenset(table[at:at + 32] for at in range(len(table) - 31))
+        with mock.patch.object(stage_install, "_public_blocks", lambda: blocks):
+            self._assert_simple_data_found(spans)
+
     def test_an_8_bit_picture_of_one_colour_spans_is_found(self):
         self._assert_simple_data_found(self._spans(23, 9, 32, 64, 30000))
 
@@ -3150,6 +3256,16 @@ class OriginalBytesTests(unittest.TestCase):
         self.disc.write_bytes(self._picture(random.Random(5), 1 << 16))
         self.assertEqual(self._scan(self._package(self._picture(random.Random(6), 1 << 16)), self.disc), 2)
 
+    def test_a_picture_of_few_colours_beside_a_public_table_is_still_found(self):
+        """No 64 bytes of it say anything, so only the rule for long runs reports it. A table beside it is left
+        out there, and nothing else is."""
+        picture = self._picture(random.Random(8), 1500)
+        for label, table in stage_install._public_tables().items():
+            for order, run in (("table first", table + picture), ("picture first", picture + table)):
+                with self.subTest(label, order=order):
+                    self.disc.write_bytes(self.disc_bytes[:501] + run + self.disc_bytes[501:])
+                    self._assert_found(self._package(self.own[:300] + run + self.own[300:]), self.disc)
+
     def test_bytes_of_a_zip_outside_its_entries_are_scanned(self):
         leak = self.disc_bytes[1000:2000]
         plain = io.BytesIO()
@@ -3193,11 +3309,15 @@ class OriginalBytesTests(unittest.TestCase):
                     self._scan(package, self.disc)
 
     @staticmethod
-    def _encrypted(name: bytes, decrypted: bytes, payload: bytes, *, outer: bool = False) -> bytes:
-        """A synthetic encrypted module: a ``~PSP`` header for ``decrypted`` in front of random bytes."""
+    def _encrypted(name: bytes, decrypted: bytes, payload: bytes, *, outer: bool = False,
+                   data_size: int = 0, compressed: bool = False) -> bytes:
+        """A synthetic encrypted module: a ``~PSP`` header for ``decrypted`` in front of random bytes.
+        ``data_size`` is the size of the encrypted data, before the module is unpacked if it is ``compressed``."""
         header = bytearray(0x150)
         header[:4], header[0x0A:0x0A + len(name)] = b"~PSP", name
+        struct.pack_into("<H", header, 0x06, compressed)
         struct.pack_into("<I", header, 0x28, len(decrypted))
+        struct.pack_into("<I", header, 0xB0, data_size)
         return (b"~SCE" + struct.pack("<I", 0x40) + bytes(0x38) if outer else b"") + bytes(header) + payload
 
     def test_every_encrypted_module_needs_its_decrypted_one(self):
@@ -3232,6 +3352,58 @@ class OriginalBytesTests(unittest.TestCase):
                     stage_install.original_input_files([folder])
                 for private in ("a.prx", "b.prx", "sceFirst", "sceSecond", str(folder)):
                     self.assertNotIn(private, str(caught.exception))
+
+    def test_a_decrypted_module_may_have_the_size_of_the_encrypted_data(self):
+        """#5989: what is not compressed is written at the size of the data (0xB0), whatever the header calls
+        the module's size (0x28)."""
+        module = b"\x7fELF" + self.module_bytes[:900] + b"sceOne\0"
+        padded = module + bytes(16)
+        for label, compressed, written, refused in (
+                ("the header's size", False, module, False), ("the data's size", False, padded, False),
+                ("neither", False, module + bytes(8), True),
+                # The data of a compressed module is no module yet, so its size says nothing.
+                ("the data's size, compressed", True, padded, True)):
+            with self.subTest(label):
+                folder = Path(tempfile.mkdtemp(dir=self.root))
+                (folder / "a.prx").write_bytes(self._encrypted(b"sceOne", module, self.disc_bytes[:500],
+                                                               data_size=len(padded), compressed=compressed))
+                (folder / "a.elf").write_bytes(written)
+                if refused:
+                    with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_INPUT_ENCRYPTED"):
+                        stage_install.original_input_files([folder])
+                else:
+                    self.assertEqual(len(stage_install.original_input_files([folder])), 2)
+
+    def test_a_note_that_names_both_files_ties_a_copy_of_any_size_to_its_module(self):
+        """#5989: the checksum note beside a copy names the encrypted file, so the header's sizes do not matter.
+        A note about another file, or one whose copy has changed, ties nothing."""
+        module = b"\x7fELF" + self.module_bytes[:900] + b"sceOne\0"
+        encrypted = self._encrypted(b"sceOne", module + bytes(32), self.disc_bytes[:500], compressed=True)
+        other = self._encrypted(b"sceOther", module, self.disc_bytes[500:900])
+        source, copy, another = (hashlib.sha256(data).hexdigest() for data in (encrypted, module, self.own))
+        for label, note, content, refused in (
+                ("no note", None, module, True), ("both files", (source, copy), module, False),
+                ("another encrypted file", (another, copy), module, True),
+                ("another copy", (source, another), module, True),
+                ("a changed copy", (source, copy), module + bytes(4), True),
+                # Too short to hold a run of 64 bytes, so the scan would leave it out.
+                ("a copy of 5 bytes", (source, hashlib.sha256(b"\x7fELF\0").hexdigest()), b"\x7fELF\0", True)):
+            with self.subTest(label):
+                folder = Path(tempfile.mkdtemp(dir=self.root))
+                (folder / "a.prx").write_bytes(encrypted)
+                (folder / "a.elf").write_bytes(content)
+                if note is not None:
+                    (folder / "a.elf.source").write_bytes("sha256:{} sha256:{}\n".format(*note).encode("ascii"))
+                if refused:
+                    with self.assertRaisesRegex(stage_install.InstallError, "holds 1 encrypted"):
+                        stage_install.original_input_files([folder])
+                    continue
+                self.assertEqual([path.name for _number, path in stage_install.original_input_files([folder])],
+                                 ["a.elf", "a.prx"])
+                # It speaks for that one module only.
+                (folder / "b.prx").write_bytes(other)
+                with self.assertRaisesRegex(stage_install.InstallError, "holds 1 encrypted .*number 2 of its 2 "):
+                    stage_install.original_input_files([folder])
 
     def test_an_input_that_would_prove_nothing_is_refused(self):
         empty = self.root / "empty"
