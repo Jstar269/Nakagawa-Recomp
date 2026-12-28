@@ -4952,6 +4952,10 @@ static void player_package_status_finish(PlayerApp *app,
     if (player_app_removal_running(app) ||
         (app->active_view == VIEW_ERROR && job->build_session_generation &&
          !player_app_rebuild_queue_owns_build(app))) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        if (!SDL_GetAtomicInt(&job->handoff_failed) && player_app_removal_running(app))
+            player_ui_test_package_handoff(&job->game, true, job->thread == NULL);
+#endif
         SDL_SetAtomicInt(&job->handoff_failed, 1);
         return;
     }
@@ -5096,6 +5100,10 @@ static void player_package_status_finish(PlayerApp *app,
                 app, job->reason, app->build_session.log_file_path);
         }
     }
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (SDL_GetAtomicInt(&job->handoff_failed))
+        player_ui_test_package_handoff(&job->game, player_app_removal_running(app), job->thread == NULL);
+#endif
     free(job);
     *job_slot = NULL;
 }
@@ -6865,7 +6873,9 @@ static PlayerLaunchJob *player_launch_job_poll(PlayerApp *app, PlayerLaunchJob *
     app->stick_move_done = (size_t)SDL_GetAtomicInt(&job->move_done);
     app->stick_move_total = (size_t)SDL_GetAtomicInt(&job->move_total);
     if (wait) SDL_SetAtomicInt(&job->move_cancel, 1);
-    if (!wait && (!SDL_GetAtomicInt(&job->done) || app->active_view == VIEW_ERROR)) return job;
+    /* A failed launch needs its own card. A started child already needs a reader. */
+    if (!wait && (!SDL_GetAtomicInt(&job->done) ||
+                  !player_app_can_finish_launch(app, &job->work))) return job;
     if (job->thread) SDL_WaitThread(job->thread, NULL);
     app->launch_pending = false;
     app->launch_pending_disc_id[0] = '\0';
@@ -11767,12 +11777,8 @@ static void player_frame_game_session(PlayerRun *run) {
 
     player_removal_poll(run);
 
-    /* Monitor running game process */
-    bool child_exited = false;
-    if (app->active_view != VIEW_ERROR && !player_ui_test_game_faked(&run->ui_test)) {
-            child_exited = player_app_monitor_game_session(app, SDL_GetTicks());
-    }
-    (void)child_exited;
+    if (!player_ui_test_game_faked(&run->ui_test))
+        (void)player_app_poll_game_session(app, SDL_GetTicks());
     if (!app->is_game_running && !app->launch_pending &&
         (run->guest_memory_channel_active || run->guest_memory_channel.view)) {
         player_achievements_stop_channel(run);

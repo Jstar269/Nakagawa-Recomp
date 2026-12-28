@@ -12750,6 +12750,23 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* A display check could reuse the first hash once the image has settled.
+       Rebuild must read the program again even when the file identity is unchanged. */
+    nk_title_manifest_test_media_age_seconds = 4;
+    bool matches = false;
+    assert(nk_title_manifest_aot_package_source_disc(user_root, disc, NULL, isos[0], &matches) && matches);
+    uint64_t before = nk_title_manifest_source_media_hash_count();
+    char identity[1024], error[320];
+    int size = snprintf(identity, sizeof(identity), "{\"source_media\":%s}", source_media_json);
+    assert(size > 0 && (size_t)size < sizeof(identity));
+    assert(nk_title_manifest_check_source_media(isos[0], identity, (size_t)size,
+                                               NK_SOURCE_MEDIA_DISPLAY, error, sizeof(error)));
+    assert(nk_title_manifest_source_media_hash_count() == before);
+    assert(nk_title_manifest_aot_package_source_disc(user_root, disc, NULL, isos[0], &matches) && matches);
+    assert(nk_title_manifest_source_media_hash_count() > before);
+    nk_title_manifest_test_media_age_seconds = 0;
+#endif
     /* The library, with both discs there and both the package's: the first card's, once. */
     scan_outdated(app, "9.9.9-test");
     assert(player_app_rebuild_packages(app, NULL, NULL));
@@ -29215,13 +29232,28 @@ static void test_versioned_library(PlayerApp *app) {
     /* Refuse an oversized primary and refuse rotating over an oversized backup. */
     for (int backup = 0; backup < 2; ++backup) {
         const char *large = backup ? bak : path;
-        if (backup) write_text_file(path, "{\"schema_version\":1,\"games\":[]}");
+        static const char primary[] = "{\"schema_version\":1,\"games\":[]}";
+        if (backup) write_text_file(path, primary);
         FILE *f = fopen(large, "wb");
         assert(f && fseek(f, NK_LIBRARY_MAX_BYTES, SEEK_SET) == 0);
         assert(fputc('X', f) == 'X' && fclose(f) == 0);
         assert(nk_library_save(&library, path) == NK_ERROR_IO);
         assert(nk_platform_get_file_size(large) == NK_LIBRARY_MAX_BYTES + 1);
         if (!backup) assert(!nk_platform_file_exists(bak));
+        if (backup) {
+#if !defined(_WIN32)
+            if (geteuid() != 0) {
+                /* The directory still allows rotation over a file we cannot read. */
+                assert(chmod(bak, 0) == 0 && access(bak, R_OK) != 0);
+                NkResult result = nk_library_save(&library, path);
+                assert(chmod(bak, 0600) == 0);
+                assert(result == NK_ERROR_IO);
+                assert(nk_platform_get_file_size(bak) == NK_LIBRARY_MAX_BYTES + 1);
+                assert(versioned_bytes_equal(path, primary, sizeof(primary) - 1u));
+            } else
+#endif
+                note_case_not_run("unreadable library backup needs an unprivileged POSIX user");
+        }
         versioned_remove(path);
         versioned_remove(bak);
     }
@@ -58103,6 +58135,21 @@ static int run_player_state_test(int argc, char **argv) {
         assert(!player_app_monitor_game_session(rep, 100000));
         assert(rep->is_game_running);
         assert(dev_log_contains(rep, "first boot event seen after 60000 ms"));
+        /* Once window_ready has been seen, only the frame poll drains the relay.
+           Each 510-byte line occupies 512 bytes with its length prefix. */
+        assert(append_runtime_event(hold_event_path, "BOOT_EVENT phase=window_ready t_ns=1\n"));
+        assert(player_app_child_window_ready(rep));
+        assert(player_app_refuse_missing_file(rep, "missing-disc.iso"));
+        char line[512];
+        int len = snprintf(line, sizeof(line), "%-510s\n", "BOOT_EVENT phase=probe");
+        assert(len == 511);
+        for (size_t i = 0; i < NK_LAUNCH_OUTPUT_QUEUE_BYTES / 512u; ++i)
+            assert(nk_launch_test_feed_output(hold_event_path, line, (size_t)len));
+        assert(!player_app_poll_game_session(rep, 100001));
+        assert(nk_launch_take_output_lines(&rep->launch_session, NULL, NULL) == 0u);
+        assert(rep->active_view == VIEW_ERROR && nk_launch_is_running(&rep->launch_session));
+        assert(strcmp(rep->last_error.error_code, "SOURCE_NOT_FOUND") == 0);
+        player_app_set_view(rep, VIEW_LIBRARY);
         player_app_stop_game(rep);
         assert(!rep->is_game_running);
         assert_session_released(&rep->launch_session);
@@ -58169,6 +58216,39 @@ static int run_player_state_test(int argc, char **argv) {
         }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        /* The first observed exit fixes play time. The end card and the
+           game's save notice wait for dismissal and are published once. */
+        {
+            set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "9");
+            PlayerLaunchWork *work = calloc(1, sizeof(*work));
+            assert(work && player_app_launch_begin(rep, 0, work));
+            assert(player_app_refuse_missing_file(rep, "missing-disc.iso"));
+            assert(!player_app_can_finish_launch(rep, work));
+            player_launch_work_run(work);
+            assert(player_app_can_finish_launch(rep, work));
+            assert(player_app_launch_finish(rep, work));
+            free(work);
+            rep->launch_time_ms = 50000;
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
+            assert(!player_app_poll_game_session(rep, 50700));
+            assert(rep->active_view == VIEW_ERROR && rep->is_game_running);
+            assert(strcmp(rep->last_error.error_code, "SOURCE_NOT_FOUND") == 0);
+            assert(append_runtime_event(rep->boot_event_file_path,
+                "BOOT_EVENT phase=savedata_recovery_refused save=TEST00001DATA00 refused=1\n"));
+            assert(!player_app_poll_game_session(rep, 56000));
+            assert(rep->save_refused_count == 1 && rep->active_view == VIEW_ERROR);
+            player_app_set_view(rep, VIEW_LIBRARY);
+            assert(player_app_poll_game_session(rep, 60000));
+            assert(!rep->is_game_running && rep->active_view == VIEW_ERROR);
+            assert(strcmp(rep->last_error.error_code, "RUNTIME_ERROR_EXIT") == 0);
+            assert(strstr(rep->last_error.details, "Exit code 9 after 700 ms."));
+            assert_session_released(&rep->launch_session);
+            player_app_set_view(rep, VIEW_LIBRARY);
+            assert(!player_app_poll_game_session(rep, 61000) && rep->active_view == VIEW_LIBRARY);
+            assert(dev_log_count(rep, "game exited with code 9 after 700 ms") == 1u);
+            assert(dev_log_count(rep, "SAVEDATA_RECOVERY_REFUSED: TEST00001: TEST00001DATA00") == 1u);
+        }
+
         /* Audit 2026-11-17: the stop reader took any 511-byte chunk of the session file
            for a line, so a long output line whose later part reads like a stop event
            was shown as a semantic stop. Only a line's start is an event. */

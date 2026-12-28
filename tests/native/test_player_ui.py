@@ -1426,21 +1426,6 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
 class RemovalPackageCheckWiringSourceTests(unittest.TestCase):
     """main.c holds a package check's result while a game is removed (review of #5531)."""
 
-    def test_a_check_that_ends_during_a_removal_is_taken_after_it(self) -> None:
-        """The result can write the library, whose older copy the removal's end puts back. The
-        frame's recovery of a lost completion takes the held result. Failing-before: the result
-        was applied while the removal ran."""
-        source = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
-        finish = source.split("static void player_package_status_finish(", 1)[1].split("\n}", 1)[0]
-        held = ("if (player_app_removal_running(app) ||\n"
-                "        (app->active_view == VIEW_ERROR && job->build_session_generation &&\n"
-                "         !player_app_rebuild_queue_owns_build(app))) {\n"
-                "        SDL_SetAtomicInt(&job->handoff_failed, 1);\n        return;")
-        self.assertIn(held, finish)
-        self.assertLess(finish.index(held), finish.index("SDL_WaitThread("))
-        recover = source.split("static void player_package_status_recover_lost_handoff(", 1)[1]
-        self.assertIn("handoff_failed)) return;", recover.split("\n}", 1)[0])
-
     def test_a_factory_reset_does_not_wait_for_a_removal_or_a_declined_copy(self) -> None:
         """Both can take minutes, so a pressed Reset gives the card at once (#5921 and #5531
         joined). Failing-before: neither branch alone knew the other's jobs."""
@@ -3983,21 +3968,27 @@ class NativePlayerUiTests(unittest.TestCase):
         states = re.compile(r"^\[PLAYER_UI_TEST\] system_keyboard frame=\d+ shown=(\w+)\r?$", re.M)
         box = str(0x60000300)  # FLOW_ID_NICKNAME_FIELD
         find = str(0x10000191)  # LIBRARY_ID_FIND_BOX
-        tap = ("TOUCH_DOWN", "WAIT_MS=50", "TOUCH_UP", "WAIT_MS=100")
-        away = ("KEY_X", "TEXT=x", "WAIT_MS=50", f"MOUSE_ON={self.NICKNAME_KEY_Q}", *tap,
-                f"MOUSE_ON={box}", "TOUCH_DOWN", "WAIT_MS=50", f"MOUSE_ON={self.NICKNAME_KEY_Q}",
-                "TOUCH_UP", "WAIT_MS=100")
+        laid_out = "WAIT_LAID_OUT=10000"
+        open_find = ("KEY_SLASH", laid_out, f"MOUSE_ON={find}")
+        tap = ("TOUCH_DOWN", "WAIT_ONLY_MS=50", "TOUCH_UP", "WAIT_ONLY_MS=100")
+        away = ("KEY_X", "TEXT=x", "WAIT_ONLY_MS=50", f"MOUSE_ON={self.NICKNAME_KEY_Q}", *tap,
+                f"MOUSE_ON={box}", "TOUCH_DOWN", "WAIT_ONLY_MS=50", f"MOUSE_ON={self.NICKNAME_KEY_Q}",
+                "TOUCH_UP", "WAIT_ONLY_MS=100")
         android = {"NK_UI_TEST_ANDROID_HOST": "1"}
         for name, view, events, env, expected in (
             ("page", "nickname-prompt", away, android, ["0"]),
             ("box", "nickname-prompt", (f"MOUSE_ON={box}", *tap), android, ["0", "1"]),
-            ("find", "library", ("KEY_SLASH", "WAIT_MS=200", f"MOUSE_ON={find}", *tap,
-                                 "KEY_ESCAPE", "WAIT_MS=200"), android, ["0", "1", "auto"]),
+            ("find", "library", (*open_find, *tap, "KEY_ESCAPE", laid_out), android, ["0", "1", "auto"]),
+            ("reopened", "library", (*open_find, "TOUCH_DOWN", "WAIT_ONLY_MS=50", "KEY_ESCAPE",
+                                     laid_out, *open_find, "TOUCH_UP", "WAIT_ONLY_MS=100"),
+             android, ["0", "auto", "0"]),
             ("computer", "nickname-prompt", (f"MOUSE_ON={box}", *tap), {}, []),
         ):
             with self.subTest(name):
-                run = self.next_ui_run(view, ("WAIT_MS=1000", *events), env_extra=env, library_titles=4)
+                run = self.next_ui_run(view, (laid_out, *events), env_extra=env, library_titles=4)
                 self.assertEqual(states.findall(str(run["stdout"])), expected)
+                self.assertEqual(str(run["stdout"]).count("[PLAYER_UI_TEST] screen_keyboard_start"),
+                                 expected.count("1"))
 
     def test_next_ui_find_stops_at_its_cap(self) -> None:
         """#2206: what a hardware keyboard types into the find box goes through the shared
@@ -16353,6 +16344,20 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["games"], frames[0]["games"])
         self.assertEqual(frames[-1]["error"], "REMOVE_FAILED")
+
+    def test_a_check_that_ends_during_a_removal_is_taken_after_it(self) -> None:
+        """The removal releases the package worker. Only a deferred handoff releases removal."""
+        steps = (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                 "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")
+        run = self.next_ui_run(
+            "library", tuple(step.replace("WAIT_MS=", "WAIT_ONLY_MS=") for step in steps)
+            + ("WAIT_MS=300",), wait_background=True,
+            env_extra={"NK_UI_TEST_PACKAGE_GATE_DISC": "TEST00005", "NK_UI_TEST_REMOVE_HOLD_MS": "60000"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(int(frames[-1]["games"]), int(frames[0]["games"]) - 1)
+        handoffs = re.findall(r"package_handoff disc=TEST00005 removing=(\d) joined=(\d)", str(run["stdout"]))
+        self.assertEqual(handoffs, [("1", "0"), ("0", "1")], "held before the join and taken once after removal")
 
     def test_remove_keeps_drawing_and_drops_presses_made_meanwhile(self) -> None:
         """#5531: while a game is removed the card says so and frames go on, and presses made

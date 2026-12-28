@@ -255,6 +255,7 @@ void player_ui_test_delay_package_status_worker(bool (*closing)(void *user));
 /* Holds the folder-size worker as a large folder would, until it is cancelled. */
 void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel);
 void player_ui_test_package_gate_wait(const GameRecord *game);
+void player_ui_test_package_handoff(const GameRecord *game, bool removing, bool joined);
 void player_ui_test_package_gate_release(void);
 void player_ui_test_package_gate_destroy(void);
 void player_ui_test_report_build_check_start(const PlayerApp *app, const PlayerUiNk *ui,
