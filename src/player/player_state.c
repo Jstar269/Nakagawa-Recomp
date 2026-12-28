@@ -14288,7 +14288,7 @@ static void player_saves_zip_step_error(char *error, size_t error_size, const ch
                        zerr->entry[0] ? "." : "");
 }
 
-/* The same while an archive or its files are written. */
+/* The same while an archive's files are unpacked. */
 static void player_saves_zip_error(char *error, size_t error_size, const char *lead,
                                    const NkZipError *zerr) {
     player_saves_zip_step_error(error, error_size, lead, zerr, PLAYER_SAVES_STEP_WRITE);
@@ -14976,8 +14976,12 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
                    : nk_zip_write_folder(folder, part, dos_date, dos_time, &entries, &bytes, &zerr);
     if (status != NK_ZIP_OK) {
         *why = player_saves_archive_reason(&zerr);
+        /* ZIP_IO is the archive that could not be written, or a save that could not be read
+           (nk_zip.h): each has its own advice. */
         if (!player_saves_path_too_long(folder, zerr.entry, error, error_size))
-            player_saves_zip_error(error, error_size, "The saves could not be backed up.", &zerr);
+            player_saves_zip_step_error(error, error_size, "The saves could not be backed up.", &zerr,
+                                        zerr.output == NK_ZIP_OUTPUT_OK ? PLAYER_SAVES_STEP_READ
+                                                                        : PLAYER_SAVES_STEP_WRITE);
         player_dev_log_add(app, "saves", "backup of %s refused: %s %s", folder,
                            nk_zip_status_code(status), zerr.entry);
         return PLAYER_SAVES_FAILED;
@@ -18166,6 +18170,21 @@ static bool player_restore_claim(PlayerApp *app, int game_index, const PlayerSti
     return code == NULL;
 }
 
+/* What a restore that finished can leave in `error`, each sentence once and each list of names
+   full. All of it fits the buffer the Saves page gives (PLAYER_ERROR_DETAILS_MAX), and the page's
+   status has room for that buffer whole (player_ui_nk.c): a list that lost its end named saves
+   the page does not show. */
+#define PLAYER_RESTORE_NAMES_MAX 400u
+#define PLAYER_RESTORE_SKIPPED_FORMAT \
+    "Not restored, because another game uses them or they are shared: %s."
+#define PLAYER_RESTORE_UNCONFIRMED \
+    "The change could not be confirmed on the disk, so keep the saves in Kept copies."
+_Static_assert(sizeof(PLAYER_RESTORE_SKIPPED_FORMAT) + PLAYER_RESTORE_NAMES_MAX +
+               sizeof(PLAYER_RESTORE_UNCONFIRMED) +
+               sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_OTHERS_FORMAT)) + PLAYER_RESTORE_NAMES_MAX +
+               sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_NOT_RECORDED)) <= PLAYER_ERROR_DETAILS_MAX,
+               "a finished restore's sentences fit the buffer the Saves page gives");
+
 /* Restore on a READY stick (player_state.h). Takes the verified reader and closes it. */
 static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_index,
                                                     NkZipReader *reader, const char *name,
@@ -18181,8 +18200,8 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     size_t to_write = 0u;
     size_t written = 0u;
     PlayerSavesNamed skipped = {0u, 0u};
-    char skipped_note[400] = "";
-    char others_note[400] = "";
+    char skipped_note[PLAYER_RESTORE_NAMES_MAX] = "";
+    char others_note[PLAYER_RESTORE_NAMES_MAX] = "";
     PlayerSavesNamed others = {0u, 0u};
     char base[NK_MAX_PATH + 96];
     char staging[NK_MAX_PATH + 128];
@@ -18402,18 +18421,20 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
                                               others_note, sizeof(others_note), &others);
     if (written < to_write) {
         player_restore_say_where(units, count, written, to_write, kept_dir, error, error_size);
+        if (written > 0u) {
+            app->saves_restore_written = written;
+            app->saves_restore_to_write = to_write;
+        }
         goto done;
     }
     if (error && error_size) error[0] = '\0';
     if (skipped.count > 0u) {
-        player_saves_error(error, error_size, "Not restored, because another game uses them or "
-                           "they are shared: %s.", skipped_note);
+        player_saves_error(error, error_size, PLAYER_RESTORE_SKIPPED_FORMAT, skipped_note);
     }
     if (sync_failed && error && error_size) {
         size_t used = strlen(error);
-        player_saves_error(error + used, error_size - used,
-                           "%sThe change could not be confirmed on the disk, so keep the saves "
-                           "in Kept copies.", used ? " " : "");
+        player_saves_error(error + used, error_size - used, "%s%s", used ? " " : "",
+                           PLAYER_RESTORE_UNCONFIRMED);
     }
     if (others.count > 0u && error && error_size) {
         size_t used = strlen(error);
@@ -18817,6 +18838,7 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
     bool held = false;
     if (error && error_size) error[0] = '\0';
     if (kept && kept_size) kept[0] = '\0';
+    if (app) app->saves_restore_written = app->saves_restore_to_write = 0u;
     if (!player_saves_hold_old_folder(app, &lock, &held, "Nothing was restored.", error,
                                       error_size))
         return PLAYER_SAVES_FAILED;
@@ -18824,6 +18846,17 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
                                                          kept, kept_size, error, error_size);
     if (held) nk_platform_file_lock_release(&lock);
     return result;
+}
+
+void player_app_restore_failed_title(const PlayerApp *app, char *title, size_t title_size) {
+    if (!title || title_size == 0u) return;
+    if (app && app->saves_restore_written > 0u) {
+        (void)snprintf(title, title_size, NK_UI_STR(ADAPTER_SAVES_RESTORE_STOPPED_COUNT_FORMAT),
+                       (unsigned long)app->saves_restore_written,
+                       (unsigned long)app->saves_restore_to_write);
+    } else {
+        (void)snprintf(title, title_size, "%s", NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE));
+    }
 }
 
 PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char *picked_folder,

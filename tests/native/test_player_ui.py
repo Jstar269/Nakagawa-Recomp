@@ -2560,6 +2560,7 @@ class NativePlayerUiTests(unittest.TestCase):
         save_pipe: str | None = None,
         save_times: dict[str, int] | None = None,
         hold_stick_lock: bool = False,
+        hold_save_file: str | None = None,
         expect_failure: bool = False,
         runtime_root_arg: str | None = None,
         library_unwritable: bool = False,
@@ -3017,7 +3018,10 @@ class NativePlayerUiTests(unittest.TestCase):
             if mover is not None:
                 mover.start()
             try:
-                with hold_test_stick_lock(saves / ".nakagawa-stick.lock") if hold_stick_lock else nullcontext():
+                # hold_save_file: a save file another program has open, so that on Windows its
+                # folder cannot be moved.
+                with hold_test_stick_lock(saves / ".nakagawa-stick.lock") if hold_stick_lock else nullcontext(), \
+                        (saves / hold_save_file).open("rb") if hold_save_file else nullcontext():
                     completed = run_scripted_player(args, cwd=ROOT, env=env,
                                                     stall_timeout=effective_timeout)
             finally:
@@ -5488,6 +5492,77 @@ class NativePlayerUiTests(unittest.TestCase):
             f"Memory Stick/{unit}/PARAM.SFO": b"shared metadata",
             f"Kept copies/TEST00005/{unit}/DATA.BIN": b"earlier kept",
         }
+
+    def ready_stick_restore_fixture(self, units: dict[str, bytes],
+                                    stick: dict[str, bytes]) -> dict[str, bytes]:
+        """The ready shared stick of moved_stick_fixture holding `stick` (paths below
+        PSP/SAVEDATA), and one backup of TEST00005 that holds `units`, written as the player
+        writes it: stored entries only."""
+        import io
+
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w", zipfile.ZIP_STORED) as backup:
+            for name, data in units.items():
+                backup.writestr(zipfile.ZipInfo(f"PSP/SAVEDATA/{name}", (2026, 11, 4, 14, 5, 2)), data)
+        fixture = self.moved_stick_fixture()
+        # Beside the saves folder, in the data root: player_app_save_backup_folder.
+        fixture["../titles/TEST00005/save-backups/TEST00005-saves-20261104-140501.zip"] = \
+            packed.getvalue()
+        fixture.update({f"Memory Stick/PSP/SAVEDATA/{name}": data for name, data in stick.items()})
+        return fixture
+
+    # The game's page, its Saves card, the first backup's Restore, and Confirm.
+    RESTORE_THE_BACKUP = (
+        "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+        f"KEY_DOWN_TO={0x4430},12", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+        "KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "WAIT_MS=300")
+
+    def test_next_ui_restore_shows_its_whole_warning(self) -> None:
+        """Review of the joined tree, finding 5: a restore that leaves six saves alone and puts
+        back six that the page will not list says both lists whole. Failing before: the status
+        held 711 bytes, so the second list lost its end."""
+        left = [f"TEST00006{'L' * 34}{i:02d}" for i in range(6)]
+        put_back = [f"TEST00006{'P' * 34}{i:02d}" for i in range(6)]
+        fixture = self.ready_stick_restore_fixture(
+            {f"{name}/DATA.BIN": b"from the backup" for name in left + put_back},
+            {f"{name}/DATA.BIN": b"on the stick" for name in left})
+        run = self.next_ui_run("library", self.RESTORE_THE_BACKUP, dedicated_data_root=True,
+                               save_fixture=fixture, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        prefix = "[PLAYER_UI_TEST] page_text "
+        shown = [" ".join(line[len(prefix):].split()) for line in str(run["stdout"]).splitlines()
+                 if line.startswith(prefix)]
+        saves = run["save_fixture"]
+        assert isinstance(saves, dict)
+        for name in put_back:
+            self.assertEqual(saves[f"Memory Stick/PSP/SAVEDATA/{name}/DATA.BIN"], b"from the backup")
+        for name in left:
+            self.assertEqual(saves[f"Memory Stick/PSP/SAVEDATA/{name}/DATA.BIN"], b"on the stick")
+        self.assertIn("Not restored, because another game uses them or they are shared: " +
+                      ", ".join(f"PSP/SAVEDATA/{name}" for name in left) + ".", shown[-1])
+        self.assertIn("Restored, but this page does not list them, because another game in your "
+                      "library uses their names: " + ", ".join(put_back) + ".", shown[-1])
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to move a folder with an open file")
+    def test_next_ui_restore_that_stopped_part_way_says_how_many_it_restored(self) -> None:
+        """Review of the joined tree, finding 5: a restore that put back one save of two and then
+        stopped is not titled "Your saves were not restored". Another program has the second
+        save's file open, so its folder cannot go to Kept copies."""
+        fixture = self.ready_stick_restore_fixture(
+            {"TEST00005_NEW/DATA.BIN": b"new from the backup",
+             "TEST00005_SLOT/DATA.BIN": b"slot from the backup"},
+            {"TEST00005_SLOT/DATA.BIN": b"slot on the stick"})
+        run = self.next_ui_run(
+            "library", self.RESTORE_THE_BACKUP, dedicated_data_root=True, save_fixture=fixture,
+            hold_save_file="Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN")
+        saves = run["save_fixture"]
+        assert isinstance(saves, dict)
+        self.assertEqual(saves["Memory Stick/PSP/SAVEDATA/TEST00005_NEW/DATA.BIN"], b"new from the backup")
+        self.assertEqual(saves["Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN"], b"slot on the stick")
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["view"], "error", run["stdout"])
+        self.assertEqual(frames[-1]["error"], "SAVES_RESTORE_FAILED")
+        self.assertEqual(frames[-1]["error_title"], "Saves_restored:_1_of_2.")
 
     def test_next_ui_bring_in_cancel_preserves_ready_stick(self) -> None:
         """The real Saves route offers Bring In and defaults its question to Cancel."""

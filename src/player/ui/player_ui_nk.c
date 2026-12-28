@@ -154,6 +154,9 @@ typedef struct {
     PlayerOlderSavesCheck check;
 } PlayerUiOlderSavesJob;
 
+/* Room for the words a saves action puts before player_state.c's own in the Saves page's status. */
+#define PLAYER_UI_SAVES_STATUS_LEAD_MAX 1024u
+
 struct PlayerUiNk {
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
     bool clock_held;        /* frames are drawn at held_clock_s, not the time of day (#2124) */
@@ -413,7 +416,11 @@ struct PlayerUiNk {
     char saves_bring_in_question[NK_MAX_PATH + 160];
     char saves_bring_in_note[320];
     char saves_bring_in_problem[256];
-    char saves_status[NK_MAX_PATH + 200];
+    /* What a saves action says first (PLAYER_UI_SAVES_STATUS_LEAD_MAX, which each action checks
+       its own words against), then all that player_state.c left in the action's `error`, a
+       buffer of PLAYER_ERROR_DETAILS_MAX. So no status is cut: a restore's ends with the saves
+       this page does not show. */
+    char saves_status[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     PlayerUiNoteKind saves_status_kind;
     /* Cheats (#2639): the title the panel is for, its list (cheat_db.h), the page shown and
        why the last change was refused. The title page's button counts the cheats a launch
@@ -4000,10 +4007,16 @@ static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
                                 const char *picked, bool replace, bool other_name) {
     char stamp[24];
     char added[72];
-    char error[NK_MAX_PATH + 160];
+    char error[sizeof(app->last_error.message)];
     char text[sizeof(player->saves_status)];
     PlayerSavesResult result;
     bool on_stick = player->saves_place == PLAYER_SAVES_SHARED_STICK;
+    _Static_assert(sizeof(NK_UI_STR(ADAPTER_SAVES_ADD_RESULT)) + sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACED)) +
+                   sizeof(NK_UI_STR(ADAPTER_SAVES_ADDED)) + sizeof(added) +
+                   sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACE_KEPT_COPIES)) +
+                   sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP)) <= PLAYER_UI_SAVES_STATUS_LEAD_MAX &&
+                   sizeof(error) + PLAYER_UI_SAVES_STATUS_LEAD_MAX <= sizeof(text),
+                   "the status holds what Add a save says and all of the state's own text");
     added[0] = '\0';
     error[0] = '\0';
     player_app_save_stamp_now(stamp, sizeof(stamp));
@@ -4052,6 +4065,9 @@ static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int ind
     player_ui_nk_stop_older_saves(player);
     NkMemstickCollisionResult result = player_app_bring_in(app, index, &selected);
     char text[sizeof(player->saves_status)];
+    _Static_assert(sizeof(NK_UI_STR(REMOVE_SAVES_BRING_IN_KEPT)) + sizeof(NK_UI_STR(REMOVE_SAVES_BRING_IN_ALREADY)) +
+                   sizeof(NK_UI_STR(REMOVE_SAVES_BRING_IN_DONE)) + sizeof(selected.name) <= sizeof(text),
+                   "the status holds what Bring in says with the save's whole name");
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     /* A save brought in is no longer one the library marks (#4585). */
     if (result == NK_MEMSTICK_COLLISION_COPIED) player_app_recheck_older_save(app, index);
@@ -4076,8 +4092,12 @@ static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int ind
 /* Set this save aside, confirmed: the save saves_ask_name (#4850). */
 static void player_ui_saves_set_aside(PlayerUiNk *player, PlayerApp *app, int index) {
     char stamp[24];
-    char error[NK_MAX_PATH + 160];
+    char error[sizeof(app->last_error.message)];
     char text[sizeof(player->saves_status)];
+    _Static_assert(sizeof(NK_UI_STR(REMOVE_SAVES_ASIDE_DONE_FORMAT)) + sizeof(player->saves_ask_name) <=
+                   PLAYER_UI_SAVES_STATUS_LEAD_MAX &&
+                   sizeof(error) + PLAYER_UI_SAVES_STATUS_LEAD_MAX <= sizeof(text),
+                   "the status holds what Set aside says and all of the state's own text");
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     player_app_save_stamp_now(stamp, sizeof(stamp));
     player_ui_nk_stop_older_saves(player); /* it reads in the old folder the save can be in */
@@ -4202,6 +4222,12 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
                player->saves_ask_row < player_ui_saves_page_rows(player)) {
         char kept[NK_MAX_PATH];
         char when[32];
+        char title[sizeof(app->last_error.title)];
+        _Static_assert(sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT)) + sizeof(when) +
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)) +
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER)) <= PLAYER_UI_SAVES_STATUS_LEAD_MAX &&
+                       sizeof(error) + PLAYER_UI_SAVES_STATUS_LEAD_MAX <= sizeof(text),
+                       "the status holds what Restore says and all of the state's own text");
         const PlayerSaveBackup *backup =
             &player->saves_list[player->saves_first + player->saves_ask_row];
         (void)snprintf(path, sizeof(path), "%s", backup->path);
@@ -4231,7 +4257,9 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
                                                               : PLAYER_UI_NOTE_DONE, text);
         } else {
             player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-            player_app_set_saves_error(app, "SAVES_RESTORE_FAILED", NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE),
+            /* Not "Your saves were not restored" when some of them were. */
+            player_app_restore_failed_title(app, title, sizeof(title));
+            player_app_set_saves_error(app, "SAVES_RESTORE_FAILED", title,
                                  error[0] != '\0' ? error
                                                   : NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR),
                                  NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
