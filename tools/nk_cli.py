@@ -4484,6 +4484,15 @@ def _log_build_command(reporter: Any, command: list[str]) -> None:
     reporter.log_output(cmd_line + "\n", sys.stdout)
 
 
+def _name_shared_build_root(environment: dict[str, str], user_root: Path) -> None:
+    """Have Make keep what builds share in the data folder, unless the caller named a folder.
+
+    The user may not be able to write to the program's own folder (#5697).
+    """
+    if not environment.get("BUILD_ROOT"):
+        environment["BUILD_ROOT"] = str(package_cache.shared_build_root(user_root, ROOT))
+
+
 def _generate_aot_stage(st: Any, stage_dir: Path, build_environment: dict[str, str]) -> int:
     """Generate the game's C into ``stage_dir``; a failure is reported and its status returned."""
     reporter, stage_observer = st.reporter, st.stage_observer
@@ -4572,9 +4581,7 @@ def _package_codegen(st):
     build_environment = _runtime_build_environment(
         instruction_trace=bool(getattr(args, "instruction_trace", False))
     )
-    if not build_environment.get("BUILD_ROOT"):
-        # The user may not be able to write to the program's own folder (#5697).
-        build_environment["BUILD_ROOT"] = str(package_cache.shared_build_root(st.user_root, ROOT))
+    _name_shared_build_root(build_environment, st.user_root)
     speed = getattr(args, "build_speed", None) or _BUILD_SPEED_DEFAULT
     build_environment[_BUILD_SPEED_ENV] = speed
     reporter.log(build_speed_log_line(speed, build_environment.get(_PACKAGE_JOBS_ENV)))
@@ -5510,6 +5517,7 @@ def _run_n3ds_export(st: Any) -> int:
     work = _n3ds_work_folder(st.user_root, disc_id, names)
     manifest = n3ds_export.title_for_disc(st.manifest, st.metadata.disc_id)
     build_environment = _runtime_build_environment()
+    _name_shared_build_root(build_environment, st.user_root)
     speed = getattr(st.args, "build_speed", None) or _BUILD_SPEED_DEFAULT
     build_environment[_BUILD_SPEED_ENV] = speed
     rc, stage_dir = _n3ds_generated_code(st, build_environment)

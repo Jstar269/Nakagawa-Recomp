@@ -519,7 +519,8 @@ folder is neither used nor pruned.
   the game's chunks.
 * `<user data>/cache/build-shared/fonts-<digest>/` is Make's `BUILD_ROOT` for a package build
   (`package_cache.shared_build_root`, #5697): the project fonts and the SDL3 lookup, which every
-  build shares. The digest covers the files the fonts are made from, because Make compares only
+  build shares. **Build for 3DS** generates its code with the same folder; the 3DS program and its
+  fonts are built in the disc's own work folder. The digest covers the files the fonts are made from, because Make compares only
   file times and a newer release's files can be older than an earlier release's fonts. Two builds
   can use the folder at once: each file is written beside its place and renamed into it, and a
   font's PGF, which Make looks at, comes after its licence text and manifest. The folder is no
