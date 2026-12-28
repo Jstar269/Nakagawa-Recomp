@@ -4517,6 +4517,12 @@ _register_campaign_probe(
 # audio-chan (223, probe.c): #6094, in run_audio_chan's order.
 AUDIO_CHAN_CASES = tuple(f"audio-chan-{cell}" for cell in ("free", "config", "volume", "len", "busy", "time", "end"))
 _register_campaign_probe("audio-chan", "PSP-HLE-AUDIO-CHAN-001", dict.fromkeys(AUDIO_CHAN_CASES, 16))
+# audio-calls (300, probe.c): #2807, in run_audio_calls' order.
+AUDIO_CALLS_CASES = tuple(f"auc-{cell}" for cell in (
+    "free", "free-more", "reserve", "reserve-args", "reserve-more", "volume", "volume-more", "null", "busy",
+    "wait", "wait-ended", "oneshot", "oneshot-play", "out2-free", "out2-held", "out2-play", "src-args",
+    "src-held"))
+_register_campaign_probe("audio-calls", "PSP-HLE-AUDIO-CALLS-001", dict.fromkeys(AUDIO_CALLS_CASES, 16))
 
 # sas-rev and sas-rev-set (224 and 225, probe.c): #3413 and #5864, in run_sas_rev's order. A cell has 16 words, a piece
 # of the packed sample stream 64.

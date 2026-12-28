@@ -4083,7 +4083,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
                          | {227}
-                         | {218, 219, 220, 221, 222, 223, 224, 225, 226, 295, 297}
+                         | {218, 219, 220, 221, 222, 223, 224, 225, 226, 295, 297, 300}
                          | {235}
                          | {302}
                          | {250, 251}
@@ -4122,6 +4122,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("sas-off"), "220")
         self.assertEqual(routes.get("sas-rest"), "221")
         self.assertEqual((routes.get("at3-calls"), routes.get("audio-chan")), ("222", "223"))
+        self.assertEqual(routes.get("audio-calls"), "300")
         self.assertEqual((routes.get("at3-starts"), routes.get("at3-refusals")), ("295", "297"))
         self.assertEqual(routes.get("ge-signal-handlers"), "296")
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
@@ -26094,6 +26095,7 @@ class Record20261015Tests(unittest.TestCase):
             ("at3-refusals", "PSP-AT3-006", "MEASURED"),
             ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "MEASURED"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "MEASURED"),
+            ("audio-calls", "PSP-HLE-AUDIO-CALLS-001", "NOT_RUN"),
             ("sas-rev", "PSP-SAS-009", "MEASURED"),
             ("sas-rev-set", "PSP-SAS-010", "MEASURED"),
             ("sas-voice", "PSP-SAS-012", "MEASURED"),
@@ -27088,6 +27090,47 @@ class At3StartsProbeTests(unittest.TestCase):
                 # A cell has room for the whole play, its loop included, and one call more.
                 if not name.startswith("k-"):
                     self.assertGreaterEqual(decodes, (samples + (end - start + 1 if end else 0)) // per_frame + 2)
+
+
+class AudioCallsProbeTests(unittest.TestCase):
+    """CASE=audio-calls (300, PSP-HLE-AUDIO-CALLS-001) in probe.c: the sceAudio calls that audio-chan left out."""
+
+    def setUp(self) -> None:
+        probe = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CALLS\n/* #2807")
+        section = probe[start:probe.index("static void run_audio_calls(", start)]
+        self.shared = probe[probe.index("/* The two cases of the sceAudio calls"):start]
+        self.section = section[section.index("*/") + 2:]
+
+    def test_the_records_are_the_registered_ones(self) -> None:
+        self.assertEqual(tuple(re.findall(r'ach_record\(emulated, "(auc-[a-z0-9-]+)"', self.section)),
+                         parse_golden.AUDIO_CALLS_CASES)
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("audio-calls"), "audio-calls").complete)
+        for name in ("reserve", "oneshot", "src"):
+            table = self.section[self.section.index(f"k_auc_{name}[16]["):]
+            self.assertEqual(len(re.findall(r"\{[^{}]+\}", table[:table.index("};")])), 16, name)
+
+    def test_every_sound_is_silence_from_the_probes_own_buffer(self) -> None:
+        self.assertIn("#define AUC_BLOCK 4096\n", self.section)
+        self.assertIn("static short s_ach_silence[4096 * 2] __attribute__((aligned(64)));", self.shared)
+        self.assertNotRegex(self.section, r"s_ach_silence\[[^\]]*\]\s*=")
+        outputs = re.findall(r"\b(?:sceAudio\w*Output(?:Blocking|Panned|PannedBlocking)?|sceAudioOutput2OutputBlocking|auc_output)"
+                             r"\((?!uint32_t)[^;]*?(\w+)\)(?=[;:)]|\s*:)", self.section)
+        self.assertGreater(len(outputs), 40)
+        self.assertLessEqual(set(outputs), {"s_ach_silence", "NULL", "buf"})
+        rows = re.search(r"k_auc_oneshot\[16\]\[4\] = \{(.*?)\};", self.section, re.S)
+        assert rows is not None
+        for row in re.findall(r"\{([^{}]+)\}", rows[1]):
+            self.assertIn(int(row.split(",")[1]), range(0, 101))
+
+    def test_nothing_waits_on_the_channel_of_the_ended_thread(self) -> None:
+        after = self.section[self.section.index('probe_step(emulated, AUC_CASE, "wait-ended");'):]
+        after = after[:after.index('ach_record(emulated, "auc-wait-ended"')]
+        self.assertNotIn("OutputBlocking", after)
+        self.assertIn("probe_untrack_audio_channel(channel);", after)
+        for header in re.findall(r"\b(?:for|while) \(([^;{]*;[^;]*;[^{]*?)\)(?: \{|\n)", self.section):
+            self.assertRegex(header, r"< (?:\d+u|AUC_POLLS|ACH_DRAIN_POLLS)")
+        self.assertNotIn("while (", self.section)
 
 
 class At3RefusalsProbeTests(unittest.TestCase):

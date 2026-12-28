@@ -10990,6 +10990,67 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-HLE-AUDIO-CALLS-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 300 for #2807: the regular outputs, reservations, one-shot sounds and the second output. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": [
+        "sceAudioChReserve",
+        "sceAudioChRelease",
+        "sceAudioOutput",
+        "sceAudioOutputBlocking",
+        "sceAudioOutputPanned",
+        "sceAudioOutputPannedBlocking",
+        "sceAudioGetChannelRestLen",
+        "sceAudioGetChannelRestLength",
+        "sceAudioSetChannelDataLen",
+        "sceAudioChangeChannelConfig",
+        "sceAudioChangeChannelVolume",
+        "sceAudioOneshotOutput",
+        "sceAudioOutput2Reserve",
+        "sceAudioOutput2Release",
+        "sceAudioOutput2ChangeLength",
+        "sceAudioOutput2GetRestSample",
+        "sceAudioOutput2OutputBlocking",
+        "sceAudioSRCChReserve",
+        "sceAudioSRCChRelease",
+        "sceAudioSRCOutputBlocking"
+      ],
+      "diagnostic_case_ids": [
+        "audio-calls"
+      ],
+      "case_ids": [
+        "auc-free",
+        "auc-free-more",
+        "auc-reserve",
+        "auc-reserve-args",
+        "auc-reserve-more",
+        "auc-volume",
+        "auc-volume-more",
+        "auc-null",
+        "auc-busy",
+        "auc-wait",
+        "auc-wait-ended",
+        "auc-oneshot",
+        "auc-oneshot-play",
+        "auc-out2-free",
+        "auc-out2-held",
+        "auc-out2-play",
+        "auc-src-args",
+        "auc-src-held",
+        "audio-calls-done"
+      ],
+      "invariant": "What every call answers, which refusal wins when two arguments are wrong, and the time an output waits are recorded; none is asserted as a PSP result.",
+      "issues": [
+        2807
+      ],
+      "risk": "low; silence only, no bad address, every wait bounded; one thread that waits in an output is ended, and its channel is not waited on again",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-SAS-009",
       "status": "implemented",
       "hardware_evidence": "MEASURED",

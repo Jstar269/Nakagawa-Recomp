@@ -638,6 +638,9 @@ CASE_ID = 297
 # 223: #6094, format, volume and length changes of a regular audio channel (probe.c, run_audio_chan).
 else ifeq ($(CASE),audio-chan)
 CASE_ID = 223
+# 300: #2807, the outputs, reservations and one-shot sounds that audio-chan left out (probe.c, run_audio_calls).
+else ifeq ($(CASE),audio-calls)
+CASE_ID = 300
 # 224 and 225: #3413, #5864, the samples of the SAS effects and their settings, and the noise clock (probe.c,
 # run_sas_rev).
 else ifeq ($(CASE),sas-rev)
