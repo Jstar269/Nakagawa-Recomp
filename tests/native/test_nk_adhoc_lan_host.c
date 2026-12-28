@@ -2284,16 +2284,27 @@ static void test_one_slow_peer_of_three(void) {
 #define DRAIN_BLOCK 40000u
 #define DRAIN_FRAME (NK_RELAY_PTP_DATA_HEADER_SIZE + DRAIN_BLOCK)
 
-/* Byte p of a stream of DRAIN_BLOCK-byte blocks whose contents count up modulo 251. */
-static uint8_t drain_byte(size_t p) {
-    const size_t q = p % DRAIN_FRAME;
+/* The tests of a stream's last blocks (#5894: a close with unread bytes, a stop while a stream moves)
+ * send many small blocks. They were written while DRAIN_BLOCK was 4096; #5599 made it ten times larger
+ * for the tests of a full queue, and twelve of those no longer fit what the host may hold for a player
+ * who reads nothing. So they keep their own size. */
+#define LAST_BLOCK 4096u
+#define LAST_FRAME (NK_RELAY_PTP_DATA_HEADER_SIZE + LAST_BLOCK)
+
+/* Byte p of a stream of `block`-byte blocks whose contents count up modulo 251. */
+static uint8_t stream_byte(size_t p, uint32_t block) {
+    const size_t frame = NK_RELAY_PTP_DATA_HEADER_SIZE + block;
+    const size_t q = p % frame;
     if (q < NK_RELAY_PTP_DATA_HEADER_SIZE) {
         uint8_t hdr[NK_RELAY_PTP_DATA_HEADER_SIZE];
-        (void)nk_relay_ptp_data_header(hdr, DRAIN_BLOCK);
+        (void)nk_relay_ptp_data_header(hdr, block);
         return hdr[q];
     }
-    return (uint8_t)(((p / DRAIN_FRAME) * DRAIN_BLOCK + (q - NK_RELAY_PTP_DATA_HEADER_SIZE)) % 251u);
+    return (uint8_t)(((p / frame) * block + (q - NK_RELAY_PTP_DATA_HEADER_SIZE)) % 251u);
 }
+
+/* The same for DRAIN_BLOCK-byte blocks. */
+static uint8_t drain_byte(size_t p) { return stream_byte(p, DRAIN_BLOCK); }
 
 /* Sends what the socket takes of the stream from byte *sent on, without waiting. */
 static void drain_send(Raw *x, size_t *sent) {
@@ -2353,6 +2364,7 @@ typedef struct DrainRx {
     size_t got;
     size_t wrong;
     int ended; /* EOF or a reset */
+    uint32_t block; /* the stream's block size; 0 is DRAIN_BLOCK */
 } DrainRx;
 
 /* Reads at most `most` bytes, checking each against the stream. */
@@ -2367,7 +2379,7 @@ static void drain_read(Raw *x, DrainRx *s, size_t most) {
 #endif
         if (n > 0) {
             for (size_t i = 0u; i < (size_t)n; i++)
-                if (tmp[i] != drain_byte(s->got + i)) s->wrong++;
+                if (tmp[i] != stream_byte(s->got + i, s->block ? s->block : DRAIN_BLOCK)) s->wrong++;
             s->got += (size_t)n;
             most -= (size_t)n;
             continue;
@@ -2963,8 +2975,8 @@ static void test_close_with_unread(void) {
         /* B's block reaches A, who never reads it, so A's close is a reset. */
         (void)raw_send(&r, &rcv, stray, sizeof stray);
         rig_spin(&r, 20u);
-        static uint8_t blocks[12u * DRAIN_FRAME];
-        for (size_t i = 0u; i < sizeof blocks; i++) blocks[i] = drain_byte(i);
+        static uint8_t blocks[12u * LAST_FRAME];
+        for (size_t i = 0u; i < sizeof blocks; i++) blocks[i] = stream_byte(i, LAST_BLOCK);
 #ifdef _WIN32
         NkLanHostWorkForTest work;
         nk_lan_host_work_for_test(r.h, &work);
@@ -2987,6 +2999,7 @@ static void test_close_with_unread(void) {
         }
         DrainRx rx;
         memset(&rx, 0, sizeof rx);
+        rx.block = LAST_BLOCK;
         const uint64_t end = test_now_ms() + 3000u;
         while (!rx.ended && test_now_ms() < end) {
             nk_lan_host_pump(r.h);
@@ -3366,11 +3379,11 @@ typedef struct Moving {
 static void moving_run(Moving *m) {
     const uint64_t end = test_now_ms() + 3000u;
     while (!m->rx.ended && test_now_ms() < end) {
-        uint8_t tmp[DRAIN_FRAME];
+        uint8_t tmp[LAST_FRAME];
         size_t n = m->total - m->sent < sizeof tmp ? m->total - m->sent : sizeof tmp;
         long put = 0;
         if (n > 0u) {
-            for (size_t i = 0u; i < n; i++) tmp[i] = drain_byte(m->sent + i);
+            for (size_t i = 0u; i < n; i++) tmp[i] = stream_byte(m->sent + i, LAST_BLOCK);
             put = raw_send_some(m->snd, tmp, n);
             if (put > 0) m->sent += (size_t)put;
         }
@@ -3405,7 +3418,8 @@ static void test_stop_lets_a_stream_finish(void) {
         memset(&m, 0, sizeof m);
         m.snd = &snd;
         m.rcv = &rcv;
-        m.total = 150u * DRAIN_FRAME;
+        m.total = 150u * LAST_FRAME;
+        m.rx.block = LAST_BLOCK;
 #ifdef _WIN32
         HANDLE th = CreateThread(NULL, 0u, moving_thread, &m, 0u, NULL);
         const bool started = th != NULL;
