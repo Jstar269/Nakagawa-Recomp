@@ -623,7 +623,7 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "nk_cli_progress": {"Path(folder)": ()},
     "player_package_determinism": {"root": ()},
     "player_package_route": dict.fromkeys((
-        "package", "package_dir", "self.prebuilt", "self.program", "self.user_root", "tools"), ()),
+        "package", "package_dir", "self.prebuilt", "self.program", "self.user_root"), ()),
     "prep_fail_closed": dict.fromkeys(("path", "root"), ()),
     "production_smoke": {"directory": ()},
     "provenance_attest_verify": {"self.root": ()},

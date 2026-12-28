@@ -2405,6 +2405,8 @@ int main(int argc, char **argv) {
     failure = -2;
     assert(strstr(nk_android_disc_error(path), "moved"));
     failure = -3;
+    assert(strstr(nk_android_disc_error(path), "permission"));
+    failure = -4;
     assert(strstr(nk_android_disc_error(path), "SD card"));
 }
 """
@@ -7868,7 +7870,8 @@ typedef const struct Env { int unused; } *JNIEnv;
 typedef const struct Vm *JavaVM;
 struct Vm { jint (*GetEnv)(JavaVM *, void **, jint); jint (*AttachCurrentThread)(JavaVM *, JNIEnv **, void *);
             jint (*DetachCurrentThread)(JavaVM *); };
-static jint on_this_thread(JavaVM *vm, void **env, jint version) { (void)vm; (void)version; *env = NULL; return JNI_OK; }
+static JNIEnv s_env;
+static jint on_this_thread(JavaVM *vm, void **env, jint version) { (void)vm; (void)version; *env = &s_env; return JNI_OK; }
 static jint attach(JavaVM *vm, JNIEnv **env, void *args) { (void)vm; (void)env; (void)args; abort(); }
 static jint detach(JavaVM *vm) { (void)vm; abort(); }
 static const struct Vm s_vm = { on_this_thread, attach, detach };

@@ -53,8 +53,8 @@ ALLOWLIST: Mapping[str, tuple[int, str]] = {
     "src/core/nk_adhoc_relay_client.c": (
         12, "ad hoc relay TCP client (#1139): non-blocking Winsock2 / POSIX socket seam"),
     "src/core/nk_platform.h": (
-        1, "declares the Win32-only data-base selector and drive-type mapping its unit tests "
-           "call"),
+        2, "declares the Win32-only data-base selector and drive-type mapping its unit tests "
+           "call, and the picked disc image that only Android has (#5867)"),
     "src/core/nk_decrypt_main.c": (
         3, "the decrypt tool links no platform layer: its own UTF-16 argv and the private "
            "temp-file write of the decrypted output"),

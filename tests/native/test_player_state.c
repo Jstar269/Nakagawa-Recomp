@@ -2713,7 +2713,11 @@ static int repeat_launch_child_mode(void) {
         if (all) FreeEnvironmentStringsW(all);
 #else
         extern char **environ;
-        for (char **one = environ; *one; one++) fprintf(env, "%s\n", *one);
+        /* One variable a line, so a line break inside a value is written as a space. */
+        for (char **one = environ; *one; one++) {
+            for (const char *at = *one; *at; at++) fputc(*at == '\n' ? ' ' : *at, env);
+            fputc('\n', env);
+        }
 #endif
         if (fclose(env) != 0) return 9;
     }
@@ -46438,7 +46442,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_EXE_DIR", "where Nakagawa's files are"},
     {"SR_SYSTEM_REGISTRY", "where the PSP's settings are kept"},
     /* They act only in Enhanced or Ace. */
-    {"SR_ACE_*", "Enhanced only"}, {"SR_MOVIE_CAPTIONS", "Enhanced only: read with captions=on"}, {"SR_GPU_TWIN_*", "Enhanced only"}, {"SR_TEX_*_MB", "Enhanced only"},
+    {"SR_ACE_*", "Enhanced only"}, {"SR_GPU_TWIN_*", "Enhanced only"}, {"SR_TEX_*_MB", "Enhanced only"},
     /* They change the game, and nothing calls such a run Authentic (player_run_changes). */
     {"SR_MODS*", "the game's mods, as cheats"},
     /* The project's test programs. */

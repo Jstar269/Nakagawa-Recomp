@@ -458,7 +458,7 @@ int main(int argc, char **argv) {
     if (!strcmp(defect, "address")) block[8 + zero] = 1;
     if (!strcmp(defect, "undefined")) { volatile int sum = INT_MAX - zero; sum = sum + 1; }
     if (!strcmp(defect, "float-cast-overflow")) { volatile double huge = 1e30; zero = (int)huge; }
-    if (!strcmp(defect, "pointer-overflow")) { char *volatile none = NULL; none = none + zero; }
+    if (!strcmp(defect, "pointer-overflow")) { char *volatile none = NULL; none = none + 1; }
     free(block);
     puts("reached the end");
     return 0;
@@ -489,7 +489,7 @@ class SanitizerLivenessTests(unittest.TestCase):
         "address": "ERROR: AddressSanitizer: heap-buffer-overflow",
         "undefined": "runtime error: signed integer overflow",
         "float-cast-overflow": "runtime error: 1e+30 is outside the range of representable values",
-        "pointer-overflow": "runtime error: applying zero offset to null pointer",
+        "pointer-overflow": "runtime error: applying non-zero offset 1 to null pointer",
     }
 
     def missing(self, reason: str) -> NoReturn:
@@ -518,7 +518,8 @@ class SanitizerLivenessTests(unittest.TestCase):
             self.assertEqual((sound.returncode, sound.stdout.strip()), (0, "reached the end"), sound.stderr)
             defects = [name for names in re.findall(r"-fsanitize=(\S+)", flags) for name in names.split(",")]
             if compiler == "clang" and "undefined" in defects:
-                # Only clang sees this one: it is why CI builds the parser selftests a second time (#3523).
+                # The reason CI builds the parser selftests a second time (#3523). An offset of zero is
+                # no defect to clang 20 and later, so the planted one is not zero.
                 defects.append("pointer-overflow")
             survived = []
             for defect in defects:
