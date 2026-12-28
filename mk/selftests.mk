@@ -246,6 +246,18 @@ osk-text-entry-selftest:
 		tests/native/osk_text_entry_selftest.c src/rt/osk_text_entry.c src/rt/osk_overlay.c
 	$(BUILD_DIR)/osk_text_entry_selftest$(EXE_EXT)
 
+# savecrypt-selftest - reading a save a PSP encrypted (src/core/nk_psp_savecrypt.c, #2577): the
+# published AES, CBC and CMAC vectors, the KIRK passes 4 and 7, a round trip per mode, PARAM.SFO's
+# hashes, hostile sizes and missing keys. The keys are made up in the test; the encrypting side is in
+# the test only. With the address and undefined-behaviour checks where the toolchain has them.
+native-core-tests: savecrypt-selftest
+savecrypt-selftest:
+	@$(call nk_mkdir,$(BUILD_ROOT))
+	$(CC) -std=gnu11 -O1 -g -Wall -Wextra -Werror $(FUZZ_SAN_FLAGS) -Isrc/core \
+		-o $(BUILD_ROOT)/savecrypt_selftest$(EXE_EXT) tests/native/savecrypt_selftest.c \
+		src/core/nk_psp_savecrypt.c $(PGD_CRYPTO_SRCS) src/core/nk_json.c src/core/nk_shared_helpers.c
+	$(BUILD_ROOT_RUN)/savecrypt_selftest$(EXE_EXT)
+
 # ace-selftest - Ace Mode's CPU-only cells (src/rt/ace.c): the SR_ACE line fails closed, the
 # 30 Hz detector's classes, hysteresis and feed, the speed readout's definitions, the per-run
 # report and an off run's silence. Built from ace.c and its test alone: a reference from ace.c
@@ -888,6 +900,8 @@ psmf-producer-selftest:
 # checked-in bitstream), so this target needs nothing but a compiler and, on Windows, the
 # Media Foundation libraries the runtime already links.  Off Windows h264_null.c supplies the
 # seam, the decode half reports SKIP, and the demux half still runs.
+# With FFmpeg the whole set runs a second time with a decoder that holds a group of pictures back,
+# as Media Foundation does (--hold-groups), so a rule that counts on a picture at once fails here too.
 ifeq ($(OS),Windows_NT)
 PSMF_MEDIA_LIBS := -lmfplat -lole32
 else
@@ -916,6 +930,7 @@ psmf-media-selftest: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_TITLE_CONFI
 		$(HLE_SRCS) @$(BUILD_DIR)/psmf_media_selftest.rsp \
 		$(PSMF_MEDIA_LIBS) $(LDFLAGS) $(LIBS) $(LD_GC_SECTIONS)
 	$(BUILD_DIR)/psmf_media_selftest.exe $(if $(MEDIA_FUZZ_ITERS),--fuzz-iters $(MEDIA_FUZZ_ITERS),)
+	$(if $(filter 1,$(H264_FFMPEG)),$(BUILD_DIR)/psmf_media_selftest.exe --hold-groups)
 
 # Prove the guest pixel assertion detects a Csc implementation that returns success but writes
 # nothing. The mutation is compiled only into this synthetic fixture translation unit.
@@ -1115,7 +1130,9 @@ HLE_THREAD_SELFTEST_DRY_RUN := $(findstring n,$(firstword -$(MAKEFLAGS)))
 HLE_THREAD_SELFTEST_MISSING = $(filter-out $(wildcard $(HLE_THREAD_SELFTEST_EXTRA_FILES)),$(HLE_THREAD_SELFTEST_EXTRA_FILES))
 HLE_THREAD_SELFTEST_LINK_OBJS := $(if $(HLE_THREAD_SELFTEST_DRY_RUN),$(filter-out $(HLE_THREAD_SELFTEST_MISSING),$(HLE_THREAD_SELFTEST_OBJS)),$(HLE_THREAD_SELFTEST_OBJS))
 -include $(HLE_THREAD_SELFTEST_BIN).link-record
-ifneq ($(or $(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_SIGNATURE),$(HLE_THREAD_SELFTEST_BIN).link-record),$(HLE_THREAD_SELFTEST_MISSING)),)
+# A deleted executable is forced too: under the global .SECONDARY (mk/public_targets.mk) Make
+# skips a missing prerequisite while the .recorded file that needs it is current (#5963).
+ifneq ($(or $(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_SIGNATURE),$(HLE_THREAD_SELFTEST_BIN).link-record),$(HLE_THREAD_SELFTEST_MISSING),$(if $(wildcard $(HLE_THREAD_SELFTEST_BIN)),,no-executable)),)
 $(HLE_THREAD_SELFTEST_BIN) $(HLE_THREAD_SELFTEST_BIN).recorded: FORCE
 endif
 
@@ -1169,7 +1186,10 @@ HLE_TITLE_SELFTEST_HEADER := $(HLE_TITLE_SELFTEST_DIR)/sr_title_config.h
 HLE_TITLE_SELFTEST_CONFIG_ARG := $(if $(strip $(HLE_TITLE_MANIFEST)),--manifest $(strip $(HLE_TITLE_MANIFEST)),)
 HLE_TITLE_SELFTEST_EXE := $(BUILD_DIR)/hle_title_production_selftest_$(HLE_TITLE_CONFIG).exe
 
-hle-title-selftest:
+# The generic configuration's sub-make builds and runs the thread selftest's executable, so that
+# executable is built here first. Named beside hle-thread-selftest under -j, the two would else
+# link one file at once, and run at once in the one scratch folder the harness uses (#5963).
+hle-title-selftest: hle-thread-selftest-build $(filter hle-thread-selftest,$(MAKECMDGOALS))
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=generic HLE_TITLE_MANIFEST=
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-a HLE_TITLE_MANIFEST=assets/titles/pspdev-phase5.json
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-b HLE_TITLE_MANIFEST=assets/titles/synthetic.json
@@ -1200,7 +1220,7 @@ endif
 HLE_TITLE_SELFTEST_LINK = $(CC) $(HLE_TITLE_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) @$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
 HLE_TITLE_SELFTEST_SIGNATURE = $(HLE_TITLE_SELFTEST_LINK) $(RUNTIME_PROFILE_HASH) $(HLE_TITLE_SELFTEST_INPUTS)
 -include $(HLE_TITLE_SELFTEST_EXE).link-record
-ifneq ($(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_SIGNATURE),$(HLE_TITLE_SELFTEST_EXE).link-record),)
+ifneq ($(or $(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_SIGNATURE),$(HLE_TITLE_SELFTEST_EXE).link-record),$(if $(wildcard $(HLE_TITLE_SELFTEST_EXE)),,no-executable)),)
 $(HLE_TITLE_SELFTEST_EXE) $(HLE_TITLE_SELFTEST_EXE).recorded: FORCE
 endif
 

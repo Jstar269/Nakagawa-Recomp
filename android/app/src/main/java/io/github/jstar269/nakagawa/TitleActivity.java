@@ -28,7 +28,7 @@ import org.libsdl.app.SDLSurface;
  * library folder for a title the APK ships; the absolute path of a title the player built, in the
  * app's files folder), args (String[]), env (String[] of KEY=VALUE), cwd, log. TitleLibrary decides
  * which libraries may load; any other refuses the launch with exit status {@link #EXIT_REFUSED}.
- * A library that does not start records {@link #EXIT_NOT_STARTED}, so the launcher never waits
+ * A title that does not start records {@link #EXIT_NOT_STARTED}, so the launcher never waits
  * for a run that did not begin. Only the variables the launcher sets are taken from env, its
  * status and boot-event files only in the app's cache folder (TitleLibrary.launchVariable), and
  * log only when it is that boot-event file. args other than the launcher's argument list
@@ -43,8 +43,9 @@ public class TitleActivity extends SDLActivity {
     /** The exit status of a refused library: what a POSIX shell gives a command it cannot run. */
     static final int EXIT_REFUSED = 126;
     /**
-     * The exit status of a library that did not start (SDL could not load it, or it has no
-     * nk_android_title_main): what a POSIX shell gives a command it cannot find.
+     * The exit status of a title that did not start: its library could not be loaded or has no
+     * nk_android_title_main, it was stopped before its process existed, or its process ID could
+     * not be recorded. What a POSIX shell gives a command it cannot find.
      */
     static final int EXIT_NOT_STARTED = 127;
 
@@ -65,6 +66,7 @@ public class TitleActivity extends SDLActivity {
         String[] env = getIntent().getStringArrayExtra(EXTRA_ENV);
         String cwd = getIntent().getStringExtra(EXTRA_CWD);
         String log = getIntent().getStringExtra(EXTRA_LOG);
+        String pidFile = null;
         if (args != null) mArgs = args;
         // A debug build lets adb start this activity (src/debug/AndroidManifest.xml), so only
         // the launcher's own variables and files are taken (#5129).
@@ -81,8 +83,17 @@ public class TitleActivity extends SDLActivity {
                     continue;
                 }
                 if (name.equals("NK_ANDROID_EXIT_FILE")) mExitFile = value;
+                if (name.equals("NK_ANDROID_PID_FILE")) pidFile = value;
                 NakagawaHost.setenv(name, value);
             }
+        }
+        // Before any game code is loaded: the launcher may have stopped this title already.
+        if (pidFile != null && !TitleLibrary.recordStart(pidFile, Process.myPid(),
+                e -> Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not write its process ID", e))) {
+            Log.w(NakagawaHost.TAG, "TITLE_ACTIVITY not started: stopped before its process"
+                    + " existed, or its process ID could not be recorded");
+            endProcess(EXIT_NOT_STARTED);   // does not return
+            return;
         }
         if (log != null && TitleLibrary.bootEventsFile(log, cache) == null) {
             Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY ignored log " + log
@@ -91,7 +102,8 @@ public class TitleActivity extends SDLActivity {
         }
         if (library != null) {
             TitleLibrary.Choice choice = TitleLibrary.resolve(
-                    library, getApplicationInfo().nativeLibraryDir, getFilesDir().getPath());
+                    library, getApplicationInfo().nativeLibraryDir, getFilesDir().getPath(),
+                    e -> Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not read library " + library, e));
             if (choice == null) {
                 Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY refused library " + library
                         + ": not a library the APK ships nor one built in the app's files folder");
@@ -221,7 +233,8 @@ public class TitleActivity extends SDLActivity {
      * would only refuse again, without end, over the launcher and its message (#5484).
      */
     private void endProcess(int status) {
-        if (mExitFile != null && !TitleLibrary.writeStatus(mExitFile, status)) {
+        if (mExitFile != null && !TitleLibrary.writeStatus(mExitFile, status,
+                e -> Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not write " + mExitFile, e))) {
             Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not record the exit status " + status
                     + " in " + mExitFile);
         }

@@ -1445,8 +1445,31 @@ def _say_enough_together(simple: dict[_OriginalRun, bytes]) -> bool:
             and len(zlib.compress(b"".join(once), 9)) >= _ORIGINAL_TOGETHER_DEFLATED)
 
 
+#: The whole note that the player keeps beside a copy it decrypted (#5583): the SHA-256 of the disc's file
+#: and of the copy.
+_DECRYPTED_COPY_NOTE = re.compile(rb"sha256:[0-9a-f]{64} sha256:([0-9a-f]{64})\n")
+_DECRYPTED_COPY_NOTE_BYTES = 144
+
+
+def _is_decrypted_copy_note(path: Path) -> bool:
+    """Whether a file is the note beside a decrypted copy, and that copy is the one it names.
+
+    Only then is its content known without trusting its name: the copy itself is an original input.
+    """
+    copy = path.with_suffix("")
+    if path.suffix != ".source" or any(file.is_symlink() or not file.is_file() for file in (path, copy)):
+        return False
+    with path.open("rb") as stream:
+        note = _DECRYPTED_COPY_NOTE.fullmatch(stream.read(_DECRYPTED_COPY_NOTE_BYTES + 1))
+    return note is not None and note[1].decode("ascii") == sha256_file(copy)
+
+
 def _is_project_record(path: Path) -> bool:
-    """Whether a file is one of this project's JSON records, which a title's folder keeps beside its modules."""
+    """Whether a file is one of this project's own records, which a title's folder keeps beside its modules:
+    a JSON record, or the note beside a decrypted copy. A release carries that copy's checksum too, in an
+    enhancement declaration."""
+    if _is_decrypted_copy_note(path):
+        return True
     if path.suffix.lower() != ".json":
         return False
     try:
@@ -1490,7 +1513,7 @@ def original_input_files(inputs: Sequence[Path]) -> list[tuple[int, Path]]:
     """Every file of the original inputs with the number of the input it belongs to.
 
     An input is an uncompressed disc image, a decrypted module or a folder of them, in which this
-    project's own JSON records are left out: they are not the game's. A folder may keep an encrypted
+    project's own records (``_is_project_record``) are left out: they are not the game's. A folder may keep an encrypted
     module only beside its decrypted one. The inputs are private, so a
     refusal names one by its place on the command line, never by its path.
     """

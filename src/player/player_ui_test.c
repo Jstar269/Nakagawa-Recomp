@@ -213,6 +213,23 @@ static int player_ui_test_music_state(const char *name) {
 static char s_ui_test_pick[1024];
 static int s_ui_test_pick_count;
 static bool s_ui_test_pick_pending;
+/* PICK_HOLD: the next picker request stays open while the player goes on, as a host dialog does.
+   PICK_HELD=<n>:<path>|<n>:<path>...: held request n (0 is the first) is answered with that path,
+   or cancelled with an empty one, in the order given and before the player takes any of them.
+   PICK_HELD_WITH_INPUT= does so in the frame of the input event after it, and
+   PICK_HELD_AT_ONCE= answers from threads that run at the same time. */
+typedef struct UiTestPickCall {
+    SDL_DialogFileCallback callback;
+    void *userdata;
+    const char *path;      /* PICK_HELD's answer; the queued pick does not use it */
+} UiTestPickCall;
+#define UI_TEST_PICK_HELD_MAX 2
+enum { UI_TEST_PICK_HELD_IN_ORDER, UI_TEST_PICK_HELD_INPUT, UI_TEST_PICK_HELD_AT_ONCE };
+static UiTestPickCall s_ui_test_held_picks[UI_TEST_PICK_HELD_MAX];
+static int s_ui_test_held_pick_count;
+static bool s_ui_test_pick_hold;
+static char s_ui_test_held_answers[1024];
+static bool player_ui_test_answer_held_picks(bool at_once);
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_AtomicInt s_ui_test_ach_form;   /* sign-in form: +1 when it shows, +1 when it is left */
 static SDL_ThreadID s_ui_test_main_thread;
@@ -572,7 +589,8 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     }
     if (strncmp(token, "BUILD_RUNNING_CARD=", 19) == 0) {
         static const char *const kinds[] = {"pc", "android", "android-gone", "android-done",
-                                            "android-failed", "android-cancelled"};
+                                            "android-failed", "android-cancelled",
+                                            "android-ndk"};
         for (Uint32 kind = 0; kind < SDL_arraysize(kinds); ++kind) {
             if (strcmp(token + 19, kinds[kind]) != 0) continue;
             event->type = SDL_EVENT_USER;
@@ -620,6 +638,12 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_GAME_EXIT;
         event->user.windowID = (Uint32)code;
+        return 1;
+    }
+    if (strcmp(token, "GAME_STOPPING") == 0) {
+        /* The faked game is stopped, and its program still ends (#5952). */
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_GAME_STOPPING;
         return 1;
     }
     if (strcmp(token, "ASSERT_GAME_RUNNING") == 0) {
@@ -674,6 +698,26 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
         event->user.windowID = with_input ? 1u : 0u;
         return 1;
+    }
+    if (strcmp(token, "PICK_HOLD") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_PICK_HOLD;
+        return 1;
+    }
+    if (strncmp(token, "PICK_HELD", 9) == 0) {
+        static const char *const kinds[] = { "=", "_WITH_INPUT=", "_AT_ONCE=" };
+        for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+            const size_t length = strlen(kinds[i]);
+            if (strncmp(token + 9, kinds[i], length) != 0) continue;
+            const char *answers = token + 9 + length;
+            if (!*answers || strlen(answers) >= sizeof(s_ui_test_held_answers)) return -1;
+            snprintf(s_ui_test_held_answers, sizeof(s_ui_test_held_answers), "%s", answers);
+            event->type = SDL_EVENT_USER;
+            event->user.code = PLAYER_UI_TEST_ACTION_PICK_HELD;
+            event->user.windowID = i;
+            return 1;
+        }
+        return -1;
     }
     if (strncmp(token, "PICK_FAIL=", 10) == 0) {
         /* The next host picker cannot open: its callback gets no file list, and SDL's error
@@ -963,7 +1007,7 @@ bool player_ui_test_start_synthetic_build(PlayerApp *app,
 
 /* The first game builds with no child process, for this PC (kind 0) or for Android (1; 2 when
    that game is not in the library; 3, 4 or 5 when the build is written, fails or is cancelled
-   while the card is up), and Build on the second game raises the card. */
+   while the card is up; 6 when it finds no NDK), and Build on the second game raises the card. */
 static bool player_ui_test_build_running_card(PlayerApp *app, unsigned kind) {
     if (app->game_count < 2) return false;
     const GameRecord *game = &app->games[0];
@@ -986,8 +1030,12 @@ static bool player_ui_test_build_running_card(PlayerApp *app, unsigned kind) {
     if (kind >= 3u) {
         build->is_building = false;
         build->is_complete = kind == 3u;
-        build->is_failed = kind == 4u;
+        build->is_failed = kind == 4u || kind == 6u;
         build->is_cancelled = kind == 5u;
+        if (kind == 6u) {
+            snprintf(build->failure_boundary, sizeof(build->failure_boundary),
+                     "ANDROID_NDK_MISSING: synthetic");
+        }
     }
     return !started && app->active_view == VIEW_ERROR &&
            strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0;
@@ -1342,9 +1390,10 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
        reads back exactly. A UI regression run refuses the feature's actions unless
        NK_UI_TEST_ACH_DIR names its answers (#4760), and this is where a test reads what it did. */
     static char last_achievements_status[sizeof(app->achievements_status)];
-    if (strcmp(last_achievements_status, app->achievements_status) != 0) {
+    const char *achievements_line = player_app_achievements_status_line(app);
+    if (strcmp(last_achievements_status, achievements_line) != 0) {
         snprintf(last_achievements_status, sizeof(last_achievements_status), "%s",
-                 app->achievements_status);
+                 achievements_line);
         /* One call for the whole line: the request's own thread prints its line meanwhile, and
            between two pieces it cut the status short or off (#5518). */
         char status_hex[2u * sizeof(app->achievements_status) + 1u] = "";
@@ -1558,6 +1607,7 @@ bool player_ui_test_parse_arg(PlayerUiTest *t, const char *arg) {
 }
 
 void player_ui_test_check_environment(PlayerUiTest *t) {
+    if (t->mode && getenv("NK_UI_TEST_ANDROID_HOST")) nk_platform_test_set_host_kind(NK_HOST_ANDROID);
     s_ui_test_package_gate_disc = t->mode ? getenv("NK_UI_TEST_PACKAGE_GATE_DISC") : NULL;
     if (s_ui_test_package_gate_disc) {
         s_ui_test_package_gate = SDL_CreateSemaphore(0);
@@ -1749,13 +1799,26 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
             }
         }
     }
+    {
+        /* A save of the first game that its last run could not use, in its own folder (#4850). */
+        const char *refused = t->mode ? getenv("NK_UI_TEST_REFUSED_SAVE") : NULL;
+        if (refused && refused[0] && app->game_count > 0) {
+            PlayerRefusedSave *save = &app->refused_saves[app->refused_save_count++];
+            snprintf(save->disc_id, sizeof(save->disc_id), "%s", app->games[0].disc_id);
+            snprintf(save->name, sizeof(save->name), "%s", refused);
+        }
+    }
     if (t->fake_game_running) {
         /* "1": some game runs. A disc ID names the running game, whose window
-           is up; "starting:<disc ID>" is that game before its window opens. */
+           is up; "starting:<disc ID>" is that game before its window opens, and
+           "stopping:<disc ID>" is it stopped before that window (the start limit),
+           with its program still ending. */
         const char *fake = getenv("NK_UI_TEST_GAME_RUNNING");
         bool starting = strncmp(fake, "starting:", 9) == 0;
-        const char *disc = starting ? fake + 9 : fake;
+        bool stopping = strncmp(fake, "stopping:", 9) == 0;
+        const char *disc = starting || stopping ? fake + 9 : fake;
         app->is_game_running = true;
+        if (stopping) app->game_stop = PLAYER_GAME_STOP_REQUESTED;
         if (strcmp(disc, "1") != 0) {
             snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id),
                      "%s", disc);
@@ -1767,8 +1830,8 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                          sizeof(app->launch_session.game_title), "%s",
                          app->games[running_index].title_name);
             }
-            app->child_window_ready = !starting;
-            app->child_first_frame = !starting;
+            app->child_window_ready = !starting && !stopping;
+            app->child_first_frame = !starting && !stopping;
         }
     }
     /* A running game or a bound executable has completed library discovery. */
@@ -2434,6 +2497,25 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             }
         }
         if (scripted_event.type == SDL_EVENT_USER &&
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_HELD) {
+            const unsigned kind = scripted_event.user.windowID;
+            bool ok = player_ui_test_answer_held_picks(kind == UI_TEST_PICK_HELD_AT_ONCE);
+            if (ok && kind == UI_TEST_PICK_HELD_INPUT &&
+                (player_ui_test_next_event(t->events, &t->event_cursor, &scripted_event) != 1 ||
+                 scripted_event.type == SDL_EVENT_USER)) {
+                fprintf(stderr, "[PLAYER_UI_TEST] PICK_HELD_WITH_INPUT needs an input event.\n");
+                ok = false;
+            }
+            if (!ok) {
+                t->failed = true;
+                *running = false;
+                return;
+            }
+        }
+        if (scripted_event.type == SDL_EVENT_USER &&
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_HOLD) {
+            s_ui_test_pick_hold = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_FILE) {
             s_ui_test_pick_pending = true;
             printf("[PLAYER_UI_TEST] pick_file queued\n");
@@ -2488,14 +2570,15 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                                      scripted_event.user.windowID != 0);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD) {
-            /* A background build leaves the ready Authentic title on screen.
-               Only supply the build session. The adapter chooses the action. */
+            /* A background build of the version PLAY does not select leaves the title on
+               screen. Only supply the build session. The adapter chooses the action. */
             PackageBuildSession *session = &app->build_session;
             int index = app->selected_game_index;
             bool start = scripted_event.user.windowID != 0;
-            if (index < 0 || index >= app->game_count || app->games[index].enhancement_package_id[0] ||
-                session->is_building == start || session->process.is_active ||
-                (!start && strcmp(session->enhancement_package_id, "test-ace") != 0)) {
+            const char *other = index < 0 || index >= app->game_count ? NULL
+                : app->games[index].enhancement_package_id[0] ? "" : "test-ace";
+            if (!other || session->is_building == start || session->process.is_active ||
+                (!start && strcmp(session->enhancement_package_id, other) != 0)) {
                 fprintf(stderr, "[PLAYER_UI_TEST] unexpected other package build state\n");
                 t->failed = true;
                 *running = false;
@@ -2504,7 +2587,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             if (start) {
                 const GameRecord *game = &app->games[index];
                 package_builder_init_session(session, game->disc_id, game->title_name);
-                SDL_strlcpy(session->enhancement_package_id, "test-ace",
+                SDL_strlcpy(session->enhancement_package_id, other,
                             sizeof(session->enhancement_package_id));
             }
             session->is_building = start;
@@ -2716,6 +2799,9 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 t->quit_queued = true;
                 *running = false;
             }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_GAME_STOPPING) {
+            if (app->is_game_running) app->game_stop = PLAYER_GAME_STOP_REQUESTED;
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_ASSERT_GAME_RUNNING) {
             printf("[PLAYER_UI_TEST] assert_game_running result=%s\n",
@@ -3116,6 +3202,16 @@ void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
     }
 }
 
+void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel) {
+    const char *delay_text = getenv("NK_UI_TEST_STORAGE_WORKER_DELAY_MS");
+    if (!delay_text || !delay_text[0]) return;
+    unsigned long delay = strtoul(delay_text, NULL, 10);
+    for (unsigned long waited = 0; waited < delay && !SDL_GetAtomicInt(cancel); waited += 10u)
+        SDL_Delay(10);
+    printf("[PLAYER_UI_TEST] storage_measure ended cancelled=%d\n", SDL_GetAtomicInt(cancel));
+    fflush(stdout);
+}
+
 void player_ui_test_package_gate_wait(const GameRecord *game) {
     if (s_ui_test_package_gate && strcmp(s_ui_test_package_gate_disc, game->disc_id) == 0) {
         SDL_WaitSemaphore(s_ui_test_package_gate);
@@ -3300,11 +3396,6 @@ void player_ui_test_report_post_build_transition(PlayerApp *app, const char *dis
 }
 
 /* The UI test holds the worker, to see the library draw frames while a check runs. */
-typedef struct UiTestPickCall {
-    SDL_DialogFileCallback callback;
-    void *userdata;
-} UiTestPickCall;
-
 static int SDLCALL player_ui_test_pick_thread(void *data) {
     const UiTestPickCall *call = (const UiTestPickCall *)data;
     if (s_ui_test_pick_count < 0) {
@@ -3323,10 +3414,56 @@ static int SDLCALL player_ui_test_pick_thread(void *data) {
     return 0;
 }
 
+static int SDLCALL player_ui_test_held_pick_thread(void *data) {
+    const UiTestPickCall *call = (const UiTestPickCall *)data;
+    const char *files[2] = { call->path[0] ? call->path : NULL, NULL };
+    call->callback(call->userdata, files, 0);
+    return 0;
+}
+
+static bool player_ui_test_answer_held_picks(bool at_once) {
+    SDL_Thread *threads[UI_TEST_PICK_HELD_MAX] = {NULL};
+    bool ok = true;
+    char *next = s_ui_test_held_answers;
+    for (int i = 0; next && ok; i++) {
+        char *answer = next;
+        next = strchr(answer, '|');
+        if (next) *next++ = '\0';
+        const int held = answer[0] - '0';
+        ok = i < UI_TEST_PICK_HELD_MAX && held >= 0 && held < s_ui_test_held_pick_count &&
+             answer[1] == ':' && s_ui_test_held_picks[held].callback != NULL;
+        if (!ok) {
+            fprintf(stderr, "[PLAYER_UI_TEST] PICK_HELD: no open request for \"%s\"\n", answer);
+            break;
+        }
+        static UiTestPickCall calls[UI_TEST_PICK_HELD_MAX];
+        calls[i] = s_ui_test_held_picks[held];
+        calls[i].path = answer + 2;
+        s_ui_test_held_picks[held].callback = NULL;
+        printf("[PLAYER_UI_TEST] pick_held request=%d answered\n", held);
+        threads[i] = SDL_CreateThread(player_ui_test_held_pick_thread, "ui-test-picker", &calls[i]);
+        ok = threads[i] != NULL;
+        if (!at_once) {
+            SDL_WaitThread(threads[i], NULL);
+            threads[i] = NULL;
+        }
+    }
+    for (int i = 0; i < UI_TEST_PICK_HELD_MAX; i++) SDL_WaitThread(threads[i], NULL);
+    return ok;
+}
+
 bool player_ui_test_answer_picker(SDL_DialogFileCallback callback, void *userdata) {
-    if (!s_ui_test_pick_pending || !callback) return false;
+    if (!callback) return false;
+    if (s_ui_test_pick_hold && s_ui_test_held_pick_count < UI_TEST_PICK_HELD_MAX) {
+        s_ui_test_pick_hold = false;
+        printf("[PLAYER_UI_TEST] pick_held request=%d open\n", s_ui_test_held_pick_count);
+        s_ui_test_held_picks[s_ui_test_held_pick_count++] =
+            (UiTestPickCall){ callback, userdata, NULL };
+        return true;
+    }
+    if (!s_ui_test_pick_pending) return false;
     s_ui_test_pick_pending = false;
-    UiTestPickCall call = { callback, userdata };
+    UiTestPickCall call = { callback, userdata, NULL };
     SDL_Thread *thread = SDL_CreateThread(player_ui_test_pick_thread, "ui-test-picker", &call);
     if (!thread) {
         fprintf(stderr, "[PLAYER_UI_TEST] pick_file result=FAIL the picker thread did not "
@@ -3357,6 +3494,13 @@ void player_ui_test_hold_disc_check(void) {
         return;
     }
     if (hold && hold[0]) SDL_Delay((Uint32)strtoul(hold, NULL, 10));
+}
+
+void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
+    const char *hold = getenv("NK_UI_TEST_REMOVE_HOLD_MS");
+    if (!hold || !hold[0]) return;
+    const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
+    while (SDL_GetTicks() < end && !SDL_GetAtomicInt(stop)) SDL_Delay(1u);
 }
 
 /* NK_UI_TEST_SCREENSHOT_DELAY_MS waits before --screenshot draws its frame, so a test can

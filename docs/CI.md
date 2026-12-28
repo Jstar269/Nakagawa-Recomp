@@ -2396,13 +2396,15 @@ setting, and it does this:
 3. It regenerates every output from the merged tree, stages the results and runs the same comparison
    as `--check` again. A step that fails, or an output that is still stale, makes it exit 1 with
    `refusing to finish the merge`.
-4. The provenance controls hash the staged tree against a base, `merge-base(HEAD, origin/main)`, that
-   must be an ancestor of `HEAD`. During a squash merge or a cherry-pick `HEAD` is the branch being
-   built, so it refreshes and checks them too. If they conflicted and `contrib_refresh.py` refuses to
-   refresh them (a new or removed public path, a changed profile), it exits 1: that needs the
-   maintainer's admission route. During `git merge` the base that the finished merge will have does not
-   exist yet, so the controls stay as our side (`NOT_RUN provenance controls`). After `git commit`, run
-   `python tools/regen_all.py` and commit the refresh on its own, as section 4 of `AGENTS.md` asks.
+4. The ledger merges claim by claim: a class or evidence changed on one side is kept, and a claim both
+   sides changed differently is a `CONFLICT CLAIM_CONFLICT` with its path, before anything is written.
+   The provenance controls are then refreshed against `origin/main`. During a squash merge or a
+   cherry-pick `HEAD` is the branch being built, so that happens here. If they conflicted and
+   `contrib_refresh.py` refuses to refresh them (a new or removed public path, a changed profile), it
+   exits 1: that needs the maintainer's admission route. During `git merge` the base that the finished
+   merge will have does not exist yet, so the refresh waits (`NOT_RUN provenance controls`). After
+   `git commit`, run `python tools/regen_all.py` and commit the refresh on its own, as section 4 of
+   `AGENTS.md` asks.
 
 It never commits. Hosted CI stays the gate: `python tools/regen_all.py --check` in `Generated files and
 repository lints` on a quick run, and on a full run `tools/test_regen_all.py` in `Python tooling gates`,
