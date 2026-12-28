@@ -3266,6 +3266,64 @@ class OriginalBytesTests(unittest.TestCase):
         for content in (self.own[40:80].hex().encode(), self.disc_bytes[100:200], self.module_bytes[:64]):
             self._assert_found(self._package(content), self.modules)
 
+    def test_the_checksum_note_beside_a_decrypted_copy_is_left_out_and_nothing_else_named_so(self):
+        """#5583: a decrypted copy's note holds the copy's SHA-256, and so does the enhancement
+        declaration that every release carries. That is 64 shared bytes, and none is the game's."""
+        copy, disc = (hashlib.sha256(data).hexdigest() for data in (self.module_bytes, self.disc_bytes))
+        note = f"sha256:{disc} sha256:{copy}\n".encode("ascii")
+        self.assertEqual(len(note), stage_install._DECRYPTED_COPY_NOTE_BYTES)
+        declaration = self._package(json.dumps({"executable_sha256": copy}).encode("ascii"))
+        written = self.modules / "module.prx.source"
+        written.write_bytes(note)
+        self.assertEqual(self._scan(declaration, self.disc, self.modules), 2)
+        # Anything beside the two checksums, or another file's checksum, and the file counts.
+        game = self.disc_bytes[:100]
+        for content in (note + game, game + note, note + note, note + b"\n", note + b" " * 5000, note.strip(),
+                        note.upper(), note.replace(b"\n", b"\r\n"), note.replace(b"sha256", b"sha512"),
+                        f"sha256:{copy} sha256:{disc}\n".encode("ascii"), copy.encode("ascii"), game):
+            with self.subTest(content=content[:20], length=len(content)):
+                written.write_bytes(content)
+                self.assertIn(written, self._inputs())
+        written.write_bytes(note + game)
+        self._assert_found(declaration, self.modules)
+
+    def test_a_note_without_its_own_copy_counts_as_an_input(self):
+        """A game's own file could be named and look like a note. Without the copy that it names nothing
+        tells it apart, so it is compared."""
+        copy, disc = (hashlib.sha256(data).hexdigest() for data in (self.module_bytes, self.disc_bytes))
+        note = f"sha256:{disc} sha256:{copy}\n".encode("ascii")
+        for name in ("x.source", "other.prx.source", "module.prx.SOURCE", "module.source", "module.prx.source.source"):
+            with self.subTest(name):
+                stray = self.modules / name
+                stray.write_bytes(note)
+                self.assertIn(stray, self._inputs())
+                self._assert_found(self._package(copy.encode("ascii")), self.disc, self.modules)
+                stray.unlink()
+        # Given by itself, as a file, a note is an input like any other.
+        written = self.modules / "module.prx.source"
+        written.write_bytes(note)
+        self.assertEqual([path for _number, path in stage_install.original_input_files([written])], [written])
+
+    def test_a_linked_note_counts_as_an_input(self):
+        copy = hashlib.sha256(self.module_bytes).hexdigest()
+        note = self.root / "note"
+        note.write_bytes(f"sha256:{copy} sha256:{copy}\n".encode("ascii"))
+        link = self.modules / "module.prx.source"
+        try:
+            link.symlink_to(note)
+        except OSError:
+            self.skipTest("this host cannot create a symbolic link")
+        self.assertIn(link, self._inputs())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "this host has no named pipes")
+    def test_a_pipe_is_no_note(self):
+        pipe = self.modules / "module.prx.source"
+        os.mkfifo(pipe)  # opening it would wait for a writer
+        self.assertFalse(stage_install._is_project_record(pipe))
+
+    def _inputs(self) -> list[Path]:
+        return [path for _number, path in stage_install.original_input_files([self.modules])]
+
     def test_a_linked_folder_in_an_input_is_refused_not_left_out(self):
         try:
             (self.modules / "more").symlink_to(self.root / "private", target_is_directory=True)
