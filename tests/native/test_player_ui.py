@@ -13876,17 +13876,17 @@ class NativePlayerUiTests(unittest.TestCase):
         _, focus, requests, _ = self.update_question_run(settings=settings)
         self.assertEqual((focus, requests), ([], []), "a restart does not ask again")
 
-    def test_update_question_follows_the_nickname_on_a_first_start(self) -> None:
-        """#5840: a new player is asked for the nickname, then this. The Enter or Esc that ends the
-        first, held or not, does not answer the second."""
-        for press in ("KEY_ESCAPE", "KEY_RETURN"):
-            with self.subTest(press=press):
+    def test_update_question_follows_welcome_on_a_first_start(self) -> None:
+        """#6152: holding Enter on a library choice never answers the update question."""
+        for steps in (1, 2):
+            with self.subTest(steps=steps):
                 run, focus, requests, _ = self.update_question_run(
-                    *(("TEXT=Ren",) if press == "KEY_RETURN" else ()), f"{press}_HOLD",
-                    "WAIT_MS=200", f"{press}_REPEAT", f"{press}_REPEAT", "WAIT_MS=200", settings={})
+                    *(("KEY_RIGHT", "WAIT_MS=100") * steps), "KEY_RETURN_HOLD",
+                    "WAIT_MS=800", "KEY_RETURN_REPEAT", "KEY_RETURN_REPEAT", "WAIT_MS=200", settings={})
                 trail = self.focus_trail(run)
-                self.assertLess(trail.index(self.NICKNAME_KEY_Q),
-                                trail.index(self.UPDATE_QUESTION_YES), trail)
+                self.assertNotIn(self.NICKNAME_KEY_Q, trail)
+                self.assertLess(trail.index(str(0x67000010)), trail.index(self.UPDATE_QUESTION_YES), trail)
+                self.assertTrue(run["settings"]["welcome_done"])
                 self.assertEqual((focus, requests), ([self.UPDATE_QUESTION_YES], []))
                 self.assertTrue(self.update_question_open_at_the_end(run))
 

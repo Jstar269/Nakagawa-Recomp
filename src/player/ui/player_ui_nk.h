@@ -118,6 +118,7 @@ typedef enum {
     PLAYER_UI_ACTION_PRIMARY,
     PLAYER_UI_ACTION_OPEN_SAVE_FOLDER,
     PLAYER_UI_ACTION_START_WIZARD,
+    PLAYER_UI_ACTION_WELCOME,
     PLAYER_UI_ACTION_OPEN_SETTINGS,
     PLAYER_UI_ACTION_CANCEL_BUILD,     /* ask before stopping a running build */
     PLAYER_UI_ACTION_KEEP_JOB,
@@ -2069,6 +2070,26 @@ void player_ui_library_status(PlayerUiTitle *title, const NkUiTheme *theme, bool
 
 /* The library's find box, for a tap on it. */
 NkUiId player_ui_library_find_box(void);
+typedef enum {
+    PLAYER_OPEN_OTHER, PLAYER_OPEN_START, PLAYER_OPEN_WELCOME, PLAYER_OPEN_LIBRARY,
+    PLAYER_OPEN_SETUP /* plus the step number */
+} PlayerOpeningPage;
+
+typedef struct {
+    bool start, welcome, loading, demo, drawn, moving;
+    int page, from;
+    double since, tick;
+    float level;
+} PlayerOpening;
+
+PlayerOpening *player_ui_opening(PlayerUiNk *player);
+PlayerOpening player_ui_start(bool direct, bool named, bool window, bool games, bool saved,
+                              bool nickname);
+bool player_ui_skip_start(PlayerOpening *opening);
+void player_ui_opening_frame(PlayerOpening *opening, NkUi *ui, NkUiScale scale, double now,
+                             bool reduce, int destination);
+PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start);
+
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
 PlayerUiAction player_ui_screen_title(NkUi *ui,

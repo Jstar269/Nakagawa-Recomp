@@ -53,6 +53,7 @@ NK_UI_PLAYER_TITLE_SRCS := \
 	src/player/ui/scr_error.c \
 	src/player/ui/scr_about.c \
 	src/player/ui/scr_news.c \
+	src/player/ui/scr_welcome.c \
 	src/player/ui/scr_wizard.c \
 	src/player/ui/scr_disc.c \
 	src/player/ui/scr_settings.c \

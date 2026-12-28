@@ -7022,6 +7022,13 @@ class TestProductStatusCopy(unittest.TestCase):
             "PSP is a trademark of its owner. No game data is included.", english,
         )
 
+    def test_first_start_choices(self):
+        english = launcher_english_catalog(ROOT)
+        self.assertEqual(english.get("WELCOME_HEADING"), '"Welcome to Nakagawa"')
+        welcome = launcher_c_source(ROOT / "src/player/ui/scr_welcome.c")
+        for key in ("WELCOME_HEADING", "ABOUT_INTRO", "WELCOME_ADD", "WELCOME_DEMO", "WELCOME_LOOK"):
+            self.assertIn(f"NK_UI_STR({key})", welcome)
+
     def test_wizard_states_the_open_boundaries(self):
         wizard = launcher_c_source(ROOT / "src/player/ui/scr_wizard.c")
         english = launcher_english_catalog(ROOT)

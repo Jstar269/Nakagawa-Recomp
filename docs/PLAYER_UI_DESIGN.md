@@ -61,6 +61,8 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 | `selected_neutral_edge` | `#6B7684` | edge of a current value marked without the accent (4.2:1 on the ground, 3.5:1 on `surface_high`); a page's scroll bar thumb (3.4:1 on its `line` track) |
 | `selected_neutral_edge_dimmed` | `#576270` | that edge on a dimmed row, a step weaker (3.1:1 on the ground; 2.6:1 on `surface_high`, its own box, under 3:1 and accepted because a dimmed row is inert) |
 | `paper` | `#F5F7FA` | primary text |
+| `welcome_intro` | `#E3EAF2` | welcome tagline |
+| `welcome_edge` | `#8A95A5` | secondary buttons on the welcome page |
 | `muted` | `#9AA4B2` | secondary text (7.6:1 on the ground) |
 | `dim` | `#6B7684` | disabled text, disabled switch knobs and footnotes (4.2:1, not for body text) |
 | `accent_dark` | `#6B9FF0` | the brand blue, the website's dark accent: focus ring, primary button, active tab rule, toggles, sliders, progress; as a ring 7.2:1 against its dark edge, whatever is under it (see [Focus](#focus)) |
@@ -715,7 +717,7 @@ an installed build never asks, and no setting turns the question off. Prompt bar
 
 ### Tell me when a newer version is out? (built)
 
-Asked once, over the library, after the nickname prompt (#5840; when it opens:
+Asked once, when the library opens (#5840; when it opens:
 [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The Stop game card's shape: the title "Tell me when a newer
 version is out?", one `BODY_S` line in `paper` ("Nakagawa checks GitHub when it starts. You can turn this off in
 Settings."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
@@ -1486,6 +1488,22 @@ developer mode ends. The screens keep their width, so the panel covers their rig
 
 ### First run (C7)
 
+The first frame starts a one-second clock while the library checks its packages. The mark stays
+until those checks finish. A press skips it and goes no further. Direct launches, returns from a game,
+named views, captures, scripts and runs without a window skip it. Reduce motion cuts to the next
+page as soon as the library is ready.
+
+Only a profile without games, settings or a nickname sees Welcome. ADD A GAME opens the disc
+choice. TRY A DEMO focuses the first demo, and LOOK AROUND opens the library. Each saves
+`welcome_done` in settings version 2. Nickname stays in Settings. The mark moves from 26% of the
+page height to 21% on Welcome or to the top bar's actual box in 0.65 seconds. Pages fade over
+0.45 seconds. Setup slides out 30% and in 40% over 0.6 seconds, reversing on Back.
+
+The first start and Welcome triple the wave peaks and allow luminance 0.11. Setup lowers the
+target evenly from its first step to its last. Other pages use the library limit. Each wave frame
+closes 7% of the gap. Reduce motion sets the level at once. The secondary buttons sit on
+`scrim` because their edges alone fall below 3:1 over the brightest wave.
+
 Built now: the setup wizard's four steps (Welcome, Developer, Game, Verify) on the existing wizard state, in the
 dialog card the build and error screens use. Copying the disc's files at Verify ends on the library card, where the
 game is built and played, and the PSP fonts are imported in Settings > PSP fonts, so the step chips name only those
@@ -1866,6 +1884,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "muted", "value": "#9AA4B2", "role": "secondary text"},
     {"name": "focus", "value": "#6B9FF0", "role": "the focus ring"},
     {"name": "line", "value": "#1C232D", "role": "hairlines, card edges, disabled button edge"},
+    {"name": "welcome_intro", "value": "#E3EAF2", "role": "welcome tagline"},
+    {"name": "welcome_edge", "value": "#8A95A5", "role": "welcome button edge"},
     {"name": "line_strong", "value": "#2E3846", "role": "control and chip edges, focused card edge, progress track"},
     {"name": "dim", "value": "#6B7684", "role": "disabled text and footnotes"},
     {"name": "pressed", "value": "#222C39", "role": "pressed secondary button, row, tab or card"},
@@ -1978,6 +1998,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "NK_UI_WAVES_RIBBON_COUNT", "source": "src/ui/nk_ui_waves.h", "value": 4, "role": "ribbons behind the launcher"},
     {"name": "NK_UI_WAVES_TINT_COUNT", "source": "src/ui/nk_ui_waves.h", "value": 12, "role": "month tints"},
     {"name": "NK_UI_WAVES_ALPHA_CAP_MAX", "source": "src/ui/nk_ui_waves.h", "value": 0.24, "role": "most alpha a ribbon may have"},
+    {"name": "NK_UI_WAVES_WELCOME_MAX", "source": "src/ui/nk_ui_waves.h", "value": 0.11, "role": "welcome wave limit"},
     {"name": "NK_UI_WAVES_LUMINANCE_MAX", "source": "src/ui/nk_ui_waves.h", "value": 0.0399, "role": "brightest luminance the waves and the backdrop may reach behind text"}
   ],
   "fonts": [
@@ -2016,6 +2037,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
   ],
   "backgrounds": [
     {"name": "ground", "colour": "surface", "role": "the page, and ground-filled boxes inside cards"},
+    {"name": "welcome_buttons", "colour": "scrim", "over": "#FFFFFF", "role": "welcome button backing even over white"},
+    {"name": "welcome", "luminance": "NK_UI_WAVES_WELCOME_MAX", "role": "brightest welcome wave"},
     {"name": "wave_limit", "luminance": "NK_UI_WAVES_LUMINANCE_MAX", "role": "the ground under the brightest waves or library backdrop allowed"},
     {"name": "panel", "colour": "surface_raised", "role": "cards, dialogs, flow cards, bars, the in-game overlay's card"},
     {"name": "control", "colour": "surface_high", "role": "pills, tags, focused or hovered controls and rows"},
@@ -2037,6 +2060,9 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "hc_keyline", "colour": "hc_keyline_black", "role": "the high-contrast ring's keylines"}
   ],
   "pairs": [
+    {"text": "paper", "on": "welcome", "kind": "text", "roles": ["DISPLAY", "WORDMARK"], "where": "welcome heading and start name"},
+    {"text": "welcome_intro", "on": "welcome", "kind": "text", "roles": ["BODY_L"], "where": "welcome tagline"},
+    {"text": "welcome_edge", "on": "welcome_buttons", "kind": "edge", "where": "welcome secondary buttons"},
     {"text": "paper", "on": "ground", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL", "LABEL_S", "FOOTNOTE"], "where": "screen names and text on the page; Love All's credits note (scr_love_all.c); secondary button labels (nk_ui_button_text_rgba); text in ground boxes (scr_error.c details, scr_form.c wizard boxes)"},
     {"text": "paper", "on": "wave_limit", "kind": "text", "roles": ["DISPLAY", "TITLE_XL", "BODY", "DATA", "LABEL", "FOOTNOTE"], "where": "the same text on the page over the waves or backdrop"},
     {"text": "muted", "on": "ground", "kind": "text", "roles": ["BODY_S", "CAPTION", "EYEBROW", "DATA", "LABEL", "LABEL_S", "FOOTNOTE"], "where": "captions and eyebrows on the page; About's source commit and data folder (scr_about.c); tab labels (nk_ui_section_tabs); option chips and stepper values (scr_settings.c); details and file lists in ground boxes"},

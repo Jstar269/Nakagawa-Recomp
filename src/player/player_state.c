@@ -1947,6 +1947,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->build_speed = PACKAGE_BUILD_SPEED_BALANCED;
     settings->check_updates_at_start = false;
     settings->update_question_asked = false;
+    settings->welcome_done = false;
     settings->discord_presence = false;
     settings->achievements_enabled = false;
     settings->download_cover_art = false;
@@ -2690,7 +2691,8 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     }
     snprintf(app->settings_path, sizeof(app->settings_path), "%s", target);
 
-    if (!nk_platform_file_exists(target)) {
+    app->settings_found = nk_platform_file_exists(target);
+    if (!app->settings_found) {
         player_app_settings_init_default(&app->settings);
         app->settings_notice[0] = '\0';
         return NK_OK;
@@ -2981,6 +2983,9 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     if (update_node && nk_json_get_bool(update_node, &update_val)) {
         app->settings.check_updates_at_start = update_val;
     }
+    /* Profiles saved before the welcome page already know the launcher. */
+    app->settings.welcome_done = true;
+    (void)nk_json_get_bool(nk_json_obj_get(root, "welcome_done"), &app->settings.welcome_done);
     NkJsonNode *update_asked_node = nk_json_obj_get(root, "update_question_asked");
     bool update_asked_val = false;
     if (update_asked_node && nk_json_get_bool(update_asked_node, &update_asked_val)) {
@@ -3452,6 +3457,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
             package_build_speed_key(app->settings.build_speed));
     fprintf(f, "  \"check_updates_at_start\": %s,\n",
             app->settings.check_updates_at_start ? "true" : "false");
+    fprintf(f, "  \"welcome_done\": %s,\n", app->settings.welcome_done ? "true" : "false");
     fprintf(f, "  \"update_question_asked\": %s,\n",
             app->settings.update_question_asked ? "true" : "false");
     fprintf(f, "  \"discord_presence\": %s,\n",

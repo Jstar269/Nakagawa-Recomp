@@ -18,6 +18,8 @@
 struct NkUiTheme {
     uint32_t ink;            /* #10151C text and icons on an accent fill */
     uint32_t paper;          /* #F5F7FA primary text */
+    uint32_t welcome_intro;
+    uint32_t welcome_edge;
     uint32_t surface;        /* #0B0F14 window ground (page) */
     uint32_t surface_raised; /* #121821 bars, cards, panels */
     uint32_t surface_high;   /* #18202B controls, focused rows, chips */
