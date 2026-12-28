@@ -837,6 +837,54 @@ static uint32_t h_RtcConvertLocalToUtc(CpuState *s) {
     return rtc_write_u64(A1, out) ? 0u : RTC_ILLEGAL_ADDR;
 }
 
+/* #5334, hle-rtc-callback, boot 456. The menu already held the slot. Keeping the
+ * registration on the callback releases it on deletion, owner exit and LoadExec. */
+static CallbackEntry *rtc_callback(void) {
+    for (size_t i = 0; i < s_callbacks_len; i++)
+        if (s_callbacks[i].rtc_registered) return &s_callbacks[i];
+    return NULL;
+}
+
+static uint32_t h_RtcRegisterCallback(CpuState *s) {
+    const int index = sr_callback_find_in_table(A0);
+    if (index < 0) return 0x80000100u;
+    if (rtc_callback()) return 0x80000020u;
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: sceRtcRegisterCallback and sceRtcUnregisterCallback infer one free slot "
+                        "in a game, released on removal or callback deletion (#5334)\n");
+    }
+    s_callbacks[index].rtc_registered = 1;
+    return 0u;
+}
+
+static uint32_t h_RtcUnregisterCallback(CpuState *s) {
+    CallbackEntry *cb = rtc_callback();
+    if (!cb || cb->uid != A0) return 0x80000025u;
+    cb->rtc_registered = 0;
+    return 0u;
+}
+
+/* Only the no-alarm state has been recorded. */
+static const uint64_t rtc_alarm_tick = 0u;
+
+static uint32_t h_RtcIsAlarmed(CpuState *s) {
+    (void)s;
+    return rtc_alarm_tick != 0u;
+}
+
+static uint32_t h_RtcGetAlarmTick(CpuState *s) {
+    if (rtc_write_u64(A0, rtc_alarm_tick)) return 0u;
+    fprintf(stderr, "HLE: sceRtcGetAlarmTick infers ILLEGAL_ADDR for an unwritable tick\n");
+    return RTC_ILLEGAL_ADDR;
+}
+
+static uint32_t h_RtcSetAlarmTick(CpuState *s) {
+    (void)s;
+    return hle_unmodelled_stop("sceRtcSetAlarmTick", "alarm delivery is not measured (#5334)");
+}
+
 /* Registration runs of the shared helpers in hle.c (#307). Each holds one run of this file's
  * registrations, in their order, and is called from the helper where the run stood. */
 
@@ -849,6 +897,11 @@ void hle_register_launch_sweep_blocker_rtc(void) {
 
 /* From hle_register_time_handlers(). */
 void hle_register_time_rtc(void) {
+    sr_hle_register(0xfb3b18cdu, "sceRtcRegisterCallback", h_RtcRegisterCallback);
+    sr_hle_register(0x6a676d2du, "sceRtcUnregisterCallback", h_RtcUnregisterCallback);
+    sr_hle_register(0x81fcda34u, "sceRtcIsAlarmed", h_RtcIsAlarmed);
+    sr_hle_register(0xc2ddbeb5u, "sceRtcGetAlarmTick", h_RtcGetAlarmTick);
+    sr_hle_register(0x7d1fbed3u, "sceRtcSetAlarmTick", h_RtcSetAlarmTick);
     sr_hle_register(0x6ff40acc, "sceRtcGetTick", h_RtcGetTick);
     sr_hle_register(0x7ed29e40, "sceRtcSetTick", h_RtcSetTick);
     sr_hle_register(0xcf561893, "sceRtcGetWin32FileTime", h_RtcGetWin32FileTime);

@@ -1476,6 +1476,24 @@ class LiveManifestTests(unittest.TestCase):
         }
         self.assertEqual(observed, expected)
 
+    def test_rtc_callback_and_alarm_imports(self) -> None:
+        dispatched = hle_manifest.selftest_dispatched_nids(hle_manifest.SELFTEST_C.read_text(encoding="utf-8"))
+        for nid, suffix in (
+            (0xFB3B18CD, "RegisterCallback"),
+            (0x6A676D2D, "UnregisterCallback"),
+            (0x81FCDA34, "IsAlarmed"),
+            (0xC2DDBEB5, "GetAlarmTick"),
+            (0x7D1FBED3, "SetAlarmTick"),
+        ):
+            with self.subTest(nid=hex(nid)):
+                row = self.regs[nid]
+                self.assertEqual(row["name"], "sceRtc" + suffix)
+                self.assertEqual(row["handler"], "h_Rtc" + suffix)
+                self.assertIn(nid, dispatched)
+                self.assertEqual(row["classification"], "dedicated")
+                self.assertEqual(row["status"], "partial")
+                self.assertIn("alarm", meta.HANDLER_LIMITATIONS[row["handler"]])
+
     def test_all_classifications_present(self) -> None:
         classes = {r["classification"] for r in self.manifest["registrations"]}
         self.assertEqual(classes, {"dedicated", "fake_success", "controlled_unsupported"})

@@ -525,6 +525,7 @@ typedef struct {
     uint32_t arg;
     uint32_t owner_thread_uid;
     int used;
+    int rtc_registered;
     int pending;
     uint32_t notify_count;
     uint32_t notify_arg;

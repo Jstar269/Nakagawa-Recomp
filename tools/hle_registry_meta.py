@@ -3512,6 +3512,46 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # "Crash." comments), so the NULL edges have no firmware return code to
     # match; the runtime fails closed with SCE_KERNEL_ERROR_ILLEGAL_ADDR there
     # and the tests declare that as a product boundary, not an equivalence.
+    "h_RtcRegisterCallback": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
+            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+        ],
+        "limitation": "boot 456 found a taken slot. One free slot in a game and release on callback deletion are inferred. No alarm delivery",
+    },
+    "h_RtcUnregisterCallback": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
+            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+        ],
+        "limitation": "compares the UID only. Successful removal without cancelling a notification is inferred. No alarm delivery",
+    },
+    "h_RtcIsAlarmed": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
+            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+        ],
+        "limitation": "only the no-alarm state is measured",
+    },
+    "h_RtcGetAlarmTick": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
+            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+        ],
+        "limitation": "only the zero tick with no alarm is measured. An invalid pointer follows the other tick writers",
+    },
+    "h_RtcSetAlarmTick": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
+            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+        ],
+        "limitation": "setting an alarm and delivery are unmeasured and stop by name",
+    },
     "h_RtcGetCurrentTick": {
         "status": "complete",
         "evidence": [
@@ -5181,15 +5221,16 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/videocodec_selftest.c:test_context_words",
             "tests/native/videocodec_selftest.c:test_reopen_after_release",
+            "tests/native/hle_thread_selftest.c:test_codec_setup_words",
         ],
-        "limitation": "words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and the later calls on a type 1 context are refused; other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures",
+        "limitation": "words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and retains the setup context. Type 1 decode, version, SEI and reopen are unmeasured. Other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures",
     },
     "h_VideocodecInit": {
         "status": "partial",
         "evidence": [
             "tests/native/videocodec_selftest.c:test_context_words",
         ],
-        "limitation": "words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0): writes +12 = +20 and +8 = 0 and nothing else",
+        "limitation": "PSP-VCODEC-001 boot 414 (captured only) clears +8 and writes +12 from +20, adding eight for type 1. No type 1 picture was decoded",
     },
     "h_VideocodecGetEDRAM": {
         "status": "partial",
@@ -5217,7 +5258,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/videocodec_selftest.c:test_teardown",
         ],
-        "limitation": "before any decode returns 0x806201FE and changes nothing (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0); after a decode drops the host decoder and returns 0 (JPCSP, synthetic pending W-LLE-1); whether the PSP drains pending pictures is not measured",
+        "limitation": "before decode, boot 414 captured 0x806201FE for type 0 and 0 for type 1. After decode, dropping the host decoder is synthetic (JPCSP). Draining pictures is unmeasured",
     },
     "h_VideocodecDelete": {
         "status": "partial",
@@ -5294,8 +5335,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "tests/native/videocodec_selftest.c:test_audiocodec",
+            "tests/native/hle_thread_selftest.c:test_codec_setup_words",
         ],
-        "limitation": "codec 0x1000 (ATRAC3plus) only; the wrapper checks follow uofw, except that an in-range codec other than 0x1000 (0x1001-0x1005) is refused with 0x80000004, a project-chosen synthetic code (uofw goes on; the W-LLE-1 read returned 0 for 0x1001 and 0x1002, synthetic); every call writes +0 = 0x05100601 as uofw does; the words are synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture, for the three halfwords at +40 it was given: 0x5C28 (+16 = 0x7BC0, +52 = 44100, +60 = 2, +64 = 0x2E8), 0x5C5C (+16 = 0x1F6C0, +52 = 48000, +60 = 7, +64 = 0x2E8), and 0 (0x807F00FD; +8 = 0x20F, +52 = 0x7D00, +64 = 8); any other halfword is refused",
+        "limitation": "PSP-VCODEC-001 boot 414 (captured only) gives +16 = 0x3de0 for 0x1001 and 0x3b68 for 0x1002. Later calls for both are refused. For 0x1000 the three recorded halfwords at +40 are 0x5C28, 0x5C5C and 0. Other values and codecs are refused",
     },
     "h_AudiocodecGetEDRAM": {
         "status": "partial",

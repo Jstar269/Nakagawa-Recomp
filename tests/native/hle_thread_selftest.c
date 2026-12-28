@@ -98885,13 +98885,8 @@ static void test_provider_unload_leaves_no_timer_or_callback_work(void) {
     sr_hle_test_module_reset();
 }
 
-/* #5334: host HLE has no sceRtcRegisterCallback or sceRtcUnregisterCallback, so without a
- * provider module either import stops the run by name. This synthetic provider exports the two
- * NIDs and keeps one callback UID, checked with sceKernelGetCallbackCount. It says nothing
- * about the real library: the alarm that notifies the callback, a second registration and the
- * real library's own error codes stay unmeasured. What the test does hold is the runtime's
- * side: the provider's result reaches the caller, and a pending notification belongs to the
- * callback, so it outlives the registration and the provider's unload until its owner polls. */
+/* #5334: a started guest provider takes precedence over the RTC handlers. A pending
+ * notification belongs to the callback and survives the provider's unload. */
 #define NID_RTC_REGISTER_CB     0xfb3b18cdu
 #define NID_RTC_UNREGISTER_CB   0x6a676d2du
 #define RTC_PROVIDER_REG_OFF    LIFECYCLE_PATCH_OFF_A_1
@@ -98923,6 +98918,124 @@ static void rtc_provider_callback(CpuState *s) {
     s_rtc_provider_last_arg = s->r[5];
     s_rtc_provider_ran_on = sched_current_uid();
     s->r[2] = 0u;
+}
+
+/* #286, PSP-VCODEC-001 boot 414 (captured setup words only, no picture). */
+static void test_codec_setup_words(void) {
+    reset_fixture();
+    CpuState cpu = {0};
+    const uint32_t p = PROVIDER_NAME;
+    memset(SR_HOST(p), 0, 128u);
+    expect(oracle_syscall4(&cpu, 0xc01ec829u, p, 1, 0, 0) == 0x80628001u &&
+           MEM_R32(p) == 0x05100601u && MEM_R32(p + 8) == 0x80000000u && MEM_R32(p + 24) == 0x264cu,
+           "type 1 Open writes the context despite its error");
+    expect(oracle_syscall4(&cpu, 0x2d31f5b1u, p, 1, 0, 0) == 0u && MEM_R32(p + 92) &&
+           MEM_R32(p + 20) == ((MEM_R32(p + 92) + 63u) & ~63u), "type 1 GetEDRAM aligns the allocation");
+    expect(oracle_syscall4(&cpu, 0x17099f0au, p, 1, 0, 0) == 0u && !MEM_R32(p + 8) &&
+           MEM_R32(p + 12) == MEM_R32(p + 20) + 8u, "type 1 Init adds eight");
+    expect(oracle_syscall4(&cpu, 0x745a7b7au, p, 1, 0, 0) == 0u, "type 1 SetMemory");
+    expect(oracle_syscall4(&cpu, 0xa2f0564eu, p, 1, 0, 0) == 0u, "type 1 Stop before decode");
+    expect(oracle_syscall4(&cpu, 0xdba273fau, p, 1, 0, 0) == UINT32_MAX, "type 1 Decode stays unsupported");
+    expect(oracle_syscall4(&cpu, 0x17099f0au, p, 0, 0, 0) == UINT32_MAX, "type 1 cannot become AVC at Init");
+    expect(oracle_syscall4(&cpu, 0x4f160bf4u, p, 0, 0, 0) == 0u && !MEM_R32(p + 20) && !MEM_R32(p + 92),
+           "type 1 ReleaseEDRAM clears both addresses");
+    expect(oracle_syscall4(&cpu, 0x307e6e1cu, p, 1, 0, 0) == 0u, "type 1 Delete");
+    memset(SR_HOST(p), 0, 128u);
+    expect(oracle_syscall4(&cpu, 0x9d3f790cu, p, 0x1001, 0, 0) == 0u && MEM_R32(p + 16) == 0x3de0u,
+           "CheckNeedMem for 0x1001");
+    expect(oracle_syscall4(&cpu, 0x9d3f790cu, p, 0x1002, 0, 0) == 0u && MEM_R32(p + 16) == 0x3b68u,
+           "CheckNeedMem for 0x1002");
+    expect(oracle_syscall4(&cpu, 0x9d3f790cu, SR_GUEST_RAM_END - 20u, 0x1001, 0, 0) == 0x807f0002u,
+           "CheckNeedMem still validates the whole work area");
+    expect(oracle_syscall4(&cpu, 0x3a20a200u, p, 0x1002, 0, 0) == 0x80000004u,
+           "0x1002 GetEDRAM stays unsupported");
+}
+
+static uint32_t s_rtc_other_cb;
+
+static void rtc_other_owner(CpuState *s) {
+    s_rtc_other_cb = oracle_syscall4(s, LATE_OBJ_CREATE_CB, PROVIDER_NAME, PROVIDER_RUNNER_ENTRY + 8u, 0u, 0u);
+    (void)sr_syscall(s, NID_SCE_KERNEL_SLEEP_THREAD);
+}
+
+/* #5334, hle-rtc-callback, boot 456. Use a live callback in place of the menu's clock.
+ * Taking and freeing the empty slot in a game are inferred. */
+static void rtc_callback_runner(CpuState *s) {
+    const uint32_t self = sched_current_uid();
+    const uint32_t owner = rt_guest_thread(s, PROVIDER_RUNNER_ENTRY + 4u, sched_current_priority() - 1);
+    const uint32_t cb = oracle_syscall4(s, LATE_OBJ_CREATE_CB, PROVIDER_NAME, PROVIDER_RUNNER_ENTRY + 8u, 0u, 0u);
+    const uint32_t gone = oracle_syscall4(s, LATE_OBJ_CREATE_CB, PROVIDER_NAME, PROVIDER_RUNNER_ENTRY + 8u, 0u, 0u);
+    expect(oracle_syscall4(s, LATE_OBJ_DELETE_CB, gone, 0, 0, 0) == 0u, "delete the spare callback");
+    s->r[8] = 0u;
+    const uint32_t sema = oracle_syscall4(s, ORACLE_NID_CREATE_SEMA, PROVIDER_NAME, 0, 0, 1);
+    expect((int32_t)sema > 0 && owner && s_rtc_other_cb, "RTC has a semaphore and another live owner");
+    expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, 0, 0, 0, 0) == 0x80000025u, "RTC empty slot rejects zero");
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u, "RTC takes another owner's callback");
+    const uint32_t bad[] = {0u, UINT32_MAX, sema, self, gone};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, bad[i], 0, 0, 0) == 0x80000100u, "RTC checks UID first");
+        expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, bad[i], 0, 0, 0) == 0x80000025u, "RTC removal compares only");
+    }
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, 0, cb, 0, 0) == 0x80000100u, "RTC takes the UID in a0");
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0x80000020u,
+           "RTC slot is taken for another thread's callback too");
+    for (unsigned i = 0; i < 4; i++)
+        expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0x80000020u, "RTC slot stays taken");
+    for (unsigned n = 1; n <= 2; n++) {
+        for (unsigned i = 1; i <= n; i++)
+            expect(oracle_syscall4(s, NID_WSV_NOTIFY_CALLBACK, cb, i * 17u, 0, 0) == 0u, "notify RTC candidate");
+        expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0x80000025u,
+               "RTC rejects a callback it never registered");
+        expect(oracle_syscall4(s, NID_PROVIDER_COUNT_CB, cb, 0, 0, 0) == n && s_rtc_provider_runs == n - 1u,
+               "RTC refusal leaves notifications pending");
+        (void)sr_syscall(s, NID_PROVIDER_CHECK_CB);
+        expect(s_rtc_provider_runs == n && s_rtc_provider_last_count == n && s_rtc_provider_last_arg == n * 17u &&
+                   s_rtc_provider_ran_on == self, "RTC owner gets one call with the count and latest argument");
+    }
+    expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u, "RTC releases its slot");
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0u, "RTC reuses its slot");
+    expect(oracle_syscall4(s, NID_WSV_NOTIFY_CALLBACK, cb, 33, 0, 0) == 0u &&
+           oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0u &&
+           oracle_syscall4(s, NID_PROVIDER_COUNT_CB, cb, 0, 0, 0) == 1u, "RTC release leaves a pending notification");
+    (void)sr_syscall(s, NID_PROVIDER_CHECK_CB);
+    expect(s_rtc_provider_runs == 3 && s_rtc_provider_last_arg == 33u, "RTC release leaves delivery to the owner");
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u, "RTC registers before owner exit");
+    (void)oracle_syscall4(s, NID_SCE_KERNEL_WAKEUP_THREAD, owner, 0, 0, 0);
+    expect(sched_is_dormant(owner), "RTC callback owner ended");
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0x80000100u,
+           "RTC rejects a callback whose owner ended");
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0u, "RTC releases the slot on owner exit (inferred)");
+    (void)oracle_syscall4(s, ORACLE_NID_DELETE_SEMA, sema, 0, 0, 0);
+    s->r[2] = 0u;
+}
+
+static void test_rtc_callback_and_alarm(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    expect(sr_hle_test_is_registered(NID_RTC_REGISTER_CB), "RTC callback handler registered");
+    if (!sr_hle_test_is_registered(NID_RTC_REGISTER_CB)) return;
+    s_rtc_other_cb = s_rtc_provider_runs = 0u;
+    title_hle_write_cstr(PROVIDER_NAME, "rtc");
+    sr_test_register_guest_fn(PROVIDER_RUNNER_ENTRY, rtc_callback_runner);
+    sr_test_register_guest_fn(PROVIDER_RUNNER_ENTRY + 4u, rtc_other_owner);
+    sr_test_register_guest_fn(PROVIDER_RUNNER_ENTRY + 8u, rtc_provider_callback);
+    sched_run(PROVIDER_RUNNER_ENTRY, 0u, 0u);
+    s_cur = -1;
+    sr_test_guest_fn_reset();
+    expect(s_rtc_provider_runs == 3u, "RTC runner reached both refusals and the release");
+    CpuState cpu = {0};
+    const uint32_t tick = PROVIDER_NAME;
+    MEM_W32(tick, 1u);
+    MEM_W32(tick + 4u, 2u);
+    expect(sr_syscall(&cpu, 0x81fcda34u) == 0u, "RTC has no alarm");
+    expect(oracle_syscall4(&cpu, 0xc2ddbeb5u, tick, 0, 0, 0) == 0u && selftest_guest_u64(tick) == 0u,
+           "RTC clears both words of the alarm tick");
+    expect(oracle_syscall4(&cpu, 0xc2ddbeb5u, SR_GUEST_RAM_END - 4u, 0, 0, 0) == SCE_KERNEL_ERROR_ILLEGAL_ADDR,
+           "RTC needs a whole writable tick");
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    expect(oracle_syscall4(&cpu, 0x7d1fbed3u, tick, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+           sr_hle_test_unmodelled_stops() == stops + 1u, "sceRtcSetAlarmTick stops by name");
 }
 
 static void rtc_provider_runner(CpuState *s) {
@@ -98959,9 +99072,9 @@ static void rtc_provider_runner(CpuState *s) {
                : "rtc provider: the removal leaves both pending notifications");
     expect(late_obj_guest_call(s, LATE_OBJ_STOP_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
                (int32_t)late_obj_guest_call(s, LATE_OBJ_UNLOAD_NID, uid, 0u, 0u, 0u, 0u, 0u) >= 0 &&
-               sr_hle_resolve_late_import(NID_RTC_REGISTER_CB) == 0u &&
-               sr_hle_resolve_late_import(NID_RTC_UNREGISTER_CB) == 0u,
-           "rtc provider: after the unload neither import has a provider");
+               sr_hle_resolve_late_import(NID_RTC_REGISTER_CB) == SR_HLE_LATE_BUILTIN &&
+               sr_hle_resolve_late_import(NID_RTC_UNREGISTER_CB) == SR_HLE_LATE_BUILTIN,
+           "rtc provider: unload restores both host handlers");
     expect(late_obj_guest_call(s, NID_PROVIDER_COUNT_CB, cb, 0u, 0u, 0u, 0u, 0u) == pending &&
                s_rtc_provider_runs == 0u,
            "rtc provider: the unload leaves the callback and its count");
@@ -98987,11 +99100,9 @@ static void test_rtc_callback_provider_keeps_pending_notification(void) {
         sr_test_guest_fn_reset();
         sr_hle_test_module_reset();
         hle_test_setenv("SR_REAL_MODULE_START", "1");
-        expect(!sr_hle_test_is_registered(NID_RTC_REGISTER_CB) &&
-                   !sr_hle_test_is_registered(NID_RTC_UNREGISTER_CB) &&
-                   sr_hle_resolve_late_import(NID_RTC_REGISTER_CB) == 0u &&
-                   sr_hle_resolve_late_import(NID_RTC_UNREGISTER_CB) == 0u,
-               "rtc provider: without a provider neither import has a handler to fake it");
+        expect(sr_hle_resolve_late_import(NID_RTC_REGISTER_CB) == SR_HLE_LATE_BUILTIN &&
+                   sr_hle_resolve_late_import(NID_RTC_UNREGISTER_CB) == SR_HLE_LATE_BUILTIN,
+               "rtc provider: both host handlers are present before load");
         expect(write_lifecycle_prx(path, 0x5334aaaau), "rtc provider: synthetic image written");
         s_provider_path = path;
         s_rtc_provider_slot = 0u;
@@ -111700,6 +111811,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_late_prx_unload_keeps_module_owned_objects();
     test_guest_player_unload_leaves_no_threads_or_queues();
     test_provider_unload_leaves_no_timer_or_callback_work();
+    test_codec_setup_words();
+    test_rtc_callback_and_alarm();
     test_rtc_callback_provider_keeps_pending_notification();
     test_power_unregister_callback_slots();
     test_wc_power_register_callback_errors();
