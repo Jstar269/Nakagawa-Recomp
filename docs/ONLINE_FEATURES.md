@@ -1,14 +1,14 @@
 # Online features and developer mode (design)
 
-The setup wizard and developer log are built. [Update check](#update-check), [Discord status](#discord-status),
+The developer log is built. [Update check](#update-check), [Discord status](#discord-status),
 [RetroAchievements](#retroachievements) and [News](#news) each have their own opt-in. The launcher can open a
 report in your browser. Sending a report from inside the player is planned. See [Network use](SETUP.md#network-use)
 for the hosts and data each feature uses.
 
 ## Principles
 
-- **Separate switches.** The wizard offers Developer mode. Each network feature has its own control in Settings
-  and starts off. There is no master Online mode switch: it gated nothing and was removed (#4834).
+- **Separate switches.** Developer mode and each network feature have their own control in Settings and start off.
+  There is no master Online mode switch: it gated nothing and was removed (#4834).
 - **Documented hosts.** Each opt-in feature uses its own hosts. Network use in `docs/SETUP.md` lists every host
   and connection.
 - **Nothing is sent on its own.** No telemetry, analytics, crash upload or identifier. The automatic traffic, each
@@ -33,11 +33,6 @@ for the hosts and data each feature uses.
 - **Games stay offline.** The PSP network services a game calls stay fail-closed. Only two separate opt-ins,
   both Experimental, connect a game's ad hoc networking: [Online play](#online-play), only to the server its card
   names, and [Local play](#local-play), only to the home-network address its card names.
-
-## Setup wizard step: "Developer mode"
-
-Shown right after Welcome, before the game step. The wizard says "Turn on online features in Settings." The
-Developer mode switch starts off. Skipping the step keeps developer mode off.
 
 ## Settings > Online and developer
 
@@ -116,10 +111,11 @@ already are.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
-- **The question** "Tell me when a newer version is out?" (#5840) opens once on the library, after the nickname
-  prompt on a first start, and once after an update from a version that did not ask it. Under it stands "Nakagawa
-  checks GitHub when it starts. You can turn this off in Settings." Yes turns Check at start on
-  and checks right away. No, Back and closing the window leave it off. Nothing connects before the answer.
+- **The question** "Tell me when a newer version is out?" (#5840) is asked once. The setup asks it in its UPDATES
+  step. A player whom the setup has not asked gets it on the library, after the nickname prompt, but never in the run
+  that showed the welcome page. Under it stands "Nakagawa checks GitHub when it starts. You can turn this off in
+  Settings." Yes turns Check at start on and checks right away. No, Back and closing the window leave it off. Nothing
+  connects before the answer.
   `update_question_asked` in `settings.json` records that it was answered, or that Check at start was used. It does
   not open while Check at start is on, while a game or a build runs, or where the player cannot check for updates
   (Android).
@@ -988,14 +984,12 @@ cover art again before release.
 
 ## Implementation order
 
-1. Settings fields, the wizard step and the developer log panel (no network). **Built.**
-   - Developer mode can be set in Settings > Online and developer and on the wizard step "Developer mode"
-     (right after Welcome). The wizard tells the user to turn on online features in Settings (#4259).
-     CONTINUE is the default focus, so Enter never flips a switch. SKIP turns off developer mode.
+1. Settings fields and the developer log panel (no network). **Built.**
+   - Developer mode can be set in Settings > Online and developer (#4259).
    - The developer log (F12, or Select + R on a controller, with developer mode on) holds the player's errors,
      launches, setting changes, a stopped run's named boundary and, when a game exits on its own, its exit code and
      the first 48 lines of its output (the runtime's log lines and boot events), redacted as they are added. COPY puts it on the clipboard; SAVE writes `developer-log.txt` in
-     the logs folder. Tests: `tests/native/test_player_state.c` (redaction, the ring, the panel, the step) and
+     the logs folder. Tests: `tests/native/test_player_state.c` (redaction, the ring, the panel) and
      `tests/native/test_player_ui.py`.
 2. A small HTTPS client behind a host allowlist. **Built** on Windows: the WinHTTP transport the build-tool download
    uses (`src/player/package_builder.c`) takes each caller's own allowed hosts and serves the update check, cover

@@ -9655,6 +9655,8 @@ static bool player_tools_download_running(const PlayerApp *app) {
            app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD;
 }
 
+static void player_prereq_leave_unbuilt(PlayerApp *app);
+
 void player_app_error_back(PlayerApp *app) {
     if (!app) return;
     player_app_discard_launch_request(app);
@@ -9669,8 +9671,13 @@ void player_app_error_back(PlayerApp *app) {
         view = VIEW_LIBRARY;
     } else if (view == VIEW_PREREQ_CONSENT &&
                app->prerequisites.phase != PLAYER_PREREQ_CONSENT) {
-        /* The question about the download has been answered: only a retry asks it again. */
+        /* The question about the download has been answered: only a retry asks it again. A setup
+           that waited for the tools goes on, as after Cancel. */
         view = VIEW_LIBRARY;
+        if (app->wizard.waiting_tools) {
+            player_prereq_leave_unbuilt(app);
+            view = VIEW_SETUP_WIZARD;
+        }
     }
     player_app_set_view(app, view);
 }
@@ -10145,7 +10152,7 @@ bool player_app_retry_from_error(PlayerApp *app) {
             entry->state = PLAYER_REBUILD_PENDING;
             queue->active = true;
             (void)player_app_rebuild_queue_save(app);
-            player_app_set_view(app, VIEW_LIBRARY);
+            player_app_set_view(app, app->last_error.return_view);   /* the library or the setup */
             return true;
         }
         player_app_error_back(app);
@@ -16051,6 +16058,13 @@ void player_app_prereq_update_progress(PlayerApp *app, const char *item,
         ? total_bytes : total_received;
 }
 
+/* A card over the setup, whose Back leads there. */
+static void player_error_over_setup(ErrorState *error) {
+    error->return_view = VIEW_SETUP_WIZARD;
+    if (strcmp(error->recovery_action_label, NK_UI_STR(ERROR_BACK_TO_LIBRARY)) == 0)
+        snprintf(error->recovery_action_label, sizeof(error->recovery_action_label), "%s", "Back");
+}
+
 /* The build tools' page closes: back to the setup that waited for it, or to the library. A card
    that is open keeps its place, and its Back leads to that setup. */
 static void player_prereq_leave(PlayerApp *app) {
@@ -16059,10 +16073,7 @@ static void player_prereq_leave(PlayerApp *app) {
     if (app->active_view != VIEW_ERROR) {
         app->active_view = in_setup ? VIEW_SETUP_WIZARD : VIEW_LIBRARY;
     } else if (in_setup) {
-        app->last_error.return_view = VIEW_SETUP_WIZARD;
-        if (strcmp(app->last_error.recovery_action_label, NK_UI_STR(ERROR_BACK_TO_LIBRARY)) == 0)
-            snprintf(app->last_error.recovery_action_label,
-                     sizeof(app->last_error.recovery_action_label), "%s", "Back");
+        player_error_over_setup(&app->last_error);
     }
 }
 
@@ -16153,6 +16164,7 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
     if (card_open) {
         player_prereq_background_failed_queue(app);
         player_app_defer_background_result(app, &open_card);
+        player_prereq_leave(app);
     }
 }
 
@@ -16168,6 +16180,7 @@ void player_app_prereq_no_python(PlayerApp *app, const PackagePythonCheck *check
         if (card_open) {
             player_prereq_background_failed_queue(app);
             player_app_defer_background_result(app, &open_card);
+            player_prereq_leave(app);
         }
         return;
     }
@@ -16253,15 +16266,7 @@ void player_app_prereq_finish_cancel(PlayerApp *app) {
     app->prerequisite_fetcher_started = false;
     app->prerequisite_bootstrap_ready = false;
     app->prerequisite_cancel_sent = false;
-    const bool in_setup = app->wizard.waiting_tools;
-    player_prereq_leave(app);
-    if (in_setup) {
-        int active = player_rebuild_active_index(&app->rebuild_queue);
-        if (active >= 0 && !app->rebuild_queue.build_generation) {
-            app->rebuild_queue.entries[active].state = PLAYER_REBUILD_PENDING;
-            player_app_build_queue_edit(app, active, 0);
-        }
-    }
+    player_prereq_leave_unbuilt(app);
     player_app_note_cancel(app, NK_UI_STR(LIBRARY_TOOLS_CANCELED));
 }
 
@@ -31787,6 +31792,20 @@ void player_app_rebuild_queue_build_checked(PlayerApp *app, bool ok) {
     player_rebuild_queue_settle(app);
 }
 
+/* The build tools' page closes without the tools. A setup that waited for them goes on, and its
+   build leaves the queue: after a download that failed it waits there again. */
+static void player_prereq_leave_unbuilt(PlayerApp *app) {
+    const bool in_setup = app->wizard.waiting_tools;
+    player_prereq_leave(app);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    if (!in_setup || queue->build_generation) return;
+    int index = player_rebuild_active_index(queue);
+    if (index >= 0) queue->entries[index].state = PLAYER_REBUILD_PENDING;
+    else index = player_rebuild_find_count(queue, queue->count, app->prerequisites.disc_id,
+                                           app->prerequisites.variant);
+    (void)player_app_build_queue_edit(app, index, 0);
+}
+
 /* Retry download on the card of the tools download the queue's own start opened, which
    paused the queue when it failed: its game is the queue's build again, so after the
    install it builds behind the library and the queue goes on by itself, as after a first
@@ -32073,7 +32092,9 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         if (!player_app_start_package_build_view(app, index, false, NULL, entry, true)) {
             if (entry->state == PLAYER_REBUILD_NO_DISC) return;
             if (own && app->active_view == VIEW_ERROR) {
-                app->last_error.return_view = VIEW_SETUP_WIZARD;
+                if (app->last_error.retry == PLAYER_ERROR_RETRY_QUEUE)
+                    player_retry_failed_entry(&app->last_error, entry);
+                player_error_over_setup(&app->last_error);
                 entry->state = PLAYER_REBUILD_FAILED;
                 player_rebuild_queue_settle(app);
                 return;

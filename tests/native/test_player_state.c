@@ -16483,6 +16483,29 @@ static void test_queue_case_tools_try_again(const char *root) {
     assert(queue_case_builds(app, 1));
     queue_case_finish_build(app, true);
     assert(!queue->active);
+    queue_case_end(app);
+
+    /* The setup's own build that can't start: the card's Back leads to the setup, and so does
+       Try again, which starts that build there. */
+    app = queue_case_begin(root, 1);
+    write_tree_file(root, "assets/prereq_manifest.json", queue_case_manifest);
+    write_text_file(tools, "a file where the tools folder belongs");
+    player_app_start_setup_wizard(app);
+    app->inspecting_game = app->games[0];
+    player_app_wizard_added(app);
+    assert(app->active_view == VIEW_ERROR &&
+           strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+    assert(strcmp(app->last_error.recovery_action_label, "Back") == 0);
+    player_app_rebuild_queue_step(app);
+    label = player_error_retry_label(&app->last_error);
+    assert(label && strcmp(label, "Try again") == 0);
+    assert(nk_remove_utf8(tools) == 0);
+    write_tree_file(root, "assets/prereq_manifest.json", "{}");
+    assert(player_app_retry_from_error(app));
+    assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0) && app->active_view == VIEW_SETUP_WIZARD);
+    queue_case_finish_build(app, true);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     package_builder_test_download_available = false;
 #endif
@@ -16577,6 +16600,47 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
         assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
         assert(queue->active == !canceled && app->prerequisites.resume_build_pending == !canceled);
     }
+    /* A download that fails has its own card. Retry download asks again, and Back goes on with
+       the setup, whose build leaves the queue, as after Cancel. */
+    for (int again = 0; again < 2; ++again) {
+        player_app_start_setup_wizard(app);
+        app->inspecting_game = app->games[0];
+        player_app_wizard_added(app);
+        assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
+        app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+        app->active_view = VIEW_PREREQ_PROGRESS;
+        player_app_prereq_fail(app, "PREREQUISITE_DOWNLOAD_FAILED", "Fixture");
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_ERROR && queue->paused);
+        if (again) {
+            player_app_error_recover(app);
+            assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
+            player_app_prereq_cancel(app);
+        } else {
+            player_app_error_back(app);
+        }
+        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+        assert(!app->wizard.waiting_tools && !queue->active);
+    }
+    /* One that fails behind another card leaves that card open. Its Back leads to the setup, and
+       the download's own card waits for the library. */
+    player_app_start_setup_wizard(app);
+    app->inspecting_game = app->games[0];
+    player_app_wizard_added(app);
+    app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+    player_app_set_error(app, "CARD_FIXTURE", "Fixture", "Fixture", "Back to library", VIEW_LIBRARY);
+    player_app_prereq_fail(app, "PREREQUISITE_DOWNLOAD_FAILED", "Fixture");
+    assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, "CARD_FIXTURE") == 0);
+    assert(strcmp(app->last_error.recovery_action_label, "Back") == 0);
+    player_app_error_back(app);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_SETUP_WIZARD && !app->wizard.waiting_tools);
+    player_app_wizard_cancel(app);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_ERROR &&
+           strcmp(app->last_error.error_code, "PREREQUISITE_DOWNLOAD_FAILED") == 0);
+    player_app_error_back(app);
+    assert(app->active_view == VIEW_LIBRARY);
     assert(player_app_build_queue_add(app, 0));
     player_app_build_queue_pause(app);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
