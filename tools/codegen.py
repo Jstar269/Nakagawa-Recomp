@@ -812,9 +812,10 @@ def build_entry_catalog(analyzed, ranges, profile=None, elf=None):
     a wrong or stale declaration stops the build rather than silently emitting a
     resume body whose owner does not match.
     """
+    spans = span_index(ranges)
     catalog = {
         addr: EntryInfo(addr, True, False, None, frozenset({"analyzer"}))
-        for addr in analyzed if in_ranges(addr, ranges)
+        for addr in analyzed if in_ranges(addr, spans)
     }
     if profile not in (None, "none", "hst"):
         raise ValueError(f"unknown codegen profile: {profile}")
@@ -4612,8 +4613,138 @@ class _WalkBudgetExceeded(Exception):
     """The unsplit walk of one entry passed its configured instruction budget."""
 
 
+class _Regions:
+    """Share the work left after the first straight run of each entry (#3462).
+
+    One instance per image and set of emission options. Keep the largest
+    remaining walk for each mode, so overlapping regions cannot fill memory.
+    """
+
+    def __init__(self, resume_owners=None):
+        self.owners = set(resume_owners.values()) if resume_owners else set()
+        self.saved = {}
+
+    def join(self, elf, start, ranges, known, owners, boundaries, split, budget, stack, head, edges):
+        # The pending targets, in order, determine the rest of the walk.
+        # Treat every entry as external. If the walk met this entry or any
+        # word already seen, only the ordinary walk can decide the join.
+        region = self.saved.get(split)
+        if region is None or region.stack != stack:
+            region = _Region(stack)
+            try:
+                region.flow = _walk_body(elf, None, ranges, known, owners, boundaries,
+                                         split, budget, region=region)
+            except _WalkBudgetExceeded:
+                pass  # The last budget check below covers this case too.
+            except Unsupported:
+                # A path through the head might never reach that relocation.
+                return None
+            if split not in self.saved or len(region.words) >= len(self.saved[split].words):
+                self.saved[split] = region
+        if start in region.boundaries or not head.isdisjoint(region.words):
+            return None
+        # A final delay slot enters the set without a budget check.
+        if budget is not None and len(head) + region.checked > budget:
+            raise _WalkBudgetExceeded
+        # Neither a labelled slot nor a frame edge may straddle the join.
+        if start - 4 in region.words or start - 8 in region.words or max(head) + 4 in region.words:
+            return None
+        _, labels, continuations = region.flow
+        return _RegionWords(head, region), labels, continuations | edges if edges else continuations
+
+
+class _Region:
+    def __init__(self, stack):
+        self.stack = stack.copy()
+        self.words = set()
+        self.boundaries = set()
+        self.checked = 0
+        self.frame = None
+        self.refusal = None
+        self.code = None
+        self.calls_body = None
+        self.skips = None
+        self.counted = []
+
+
+class _RegionWords:
+    """Two disjoint sets. Count the common words just once in each image total."""
+
+    def __init__(self, head, region):
+        self.head = head
+        self.region = region
+
+    def frame_key(self, elf):
+        # Same words in the same order, except for branches to the same
+        # pending targets. No edge of the frame walk may re-enter the head.
+        if not self.head.isdisjoint(self.region.boundaries):
+            return None
+        key = []
+        for pc in sorted(self.head):
+            w = read32(elf, pc)
+            if w is None:
+                return None
+            if is_cond_branch(w):
+                target = branch_target(pc, w)
+                if is_link(w) or target not in self.region.words:
+                    return None
+                key.append((w >> 16, target))
+            elif w >> 26 == 3:
+                return None  # A jal can read its own PC.
+            elif w >> 26 == 2:
+                target = jump_target(pc, w)
+                if target not in self.region.words:
+                    return None
+                key.append((w, target))
+            else:
+                key.append(w)
+        return tuple(key)
+
+    def emit_order(self, out, key):
+        """Emit the head in address order. Reuse the lines on either side
+        only when the frame and the position among the labels agree."""
+        region = self.region
+        head = sorted(self.head)
+        at = bisect.bisect_left(region.ordered, head[0])
+        if key is None or region.frame is None or key != region.frame[0]:
+            yield from region.ordered[:at]
+            yield from head
+            yield from region.ordered[at:]
+        elif region.code is not None and region.code[:2] == (key, at):
+            out.extend(region.code[2])
+            yield from head
+            out.extend(region.code[3])
+        else:
+            begin = len(out)
+            yield from region.ordered[:at]
+            before = out[begin:]
+            yield from head
+            begin = len(out)
+            yield from region.ordered[at:]
+            region.code = key, at, before, out[begin:]
+
+    def __contains__(self, pc):
+        return pc in self.head or pc in self.region.words
+
+    def __iter__(self):
+        yield from self.head
+        yield from self.region.words
+
+    def __len__(self):
+        return len(self.head) + len(self.region.words)
+
+
+def _count_words(total, words):
+    if isinstance(words, _RegionWords):
+        if not any(total is seen for seen in words.region.counted):
+            total.update(words.region.words)
+            words.region.counted.append(total)
+        words = words.head
+    total.update(words)
+
+
 def function_flow(elf, start, ranges, known, resume_owners=None,
-                  dispatch_boundaries=None, options=None):
+                  dispatch_boundaries=None, options=None, regions=None):
     """Ownership of the body for the entry ``start``: (insns, labels, continuations).
 
     Every caller gets the same answer for the same entry and CodegenOptions object. The body
@@ -4624,19 +4755,26 @@ def function_flow(elf, start, ranges, known, resume_owners=None,
     # in_ranges over the list), as analyze.trace_function does; both walks below share it.
     ranges = span_index(ranges)
     threshold = options.region_split_threshold
+    # A resume owner changes the boundaries. Verification, promotion and
+    # rewrites carry entry-specific state or count work even on refusal.
+    if regions is not None and (start not in known or start in regions.owners
+                                or options.static_verify or options.promote_registers
+                                or ENHANCEMENT_SITES or ENHANCEMENT_ACE_SITES):
+        regions = None
     if threshold is not None and threshold > 0:
         try:
             return _walk_body(elf, start, ranges, known, resume_owners,
-                              dispatch_boundaries, split=False, budget=threshold)
+                              dispatch_boundaries, split=False, budget=threshold, regions=regions)
         except _WalkBudgetExceeded:
             pass
     return _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
-                      split=threshold is not None, budget=None)
+                      split=threshold is not None, budget=None, regions=regions)
 
 
 def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
-               split, budget):
-    insns, labels, seen = set(), set(), set()
+               split, budget, regions=None, region=None):
+    insns = set() if region is None else region.words
+    labels, seen = set(), set()
     resume_owners = resume_owners or {}
     dispatch_boundaries = dispatch_boundaries or set()
     # A translated entry may linearly run into another address-taken entry.  This is
@@ -4675,6 +4813,8 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
         if next_pc == start:
             return False
         if next_pc in known:
+            if region is not None:
+                region.boundaries.add(next_pc)
             return True
         if next_pc in dispatch_boundaries:
             return True
@@ -4704,8 +4844,19 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
             return True
         return False
 
-    stack = [start]
+    stack = [start] if region is None else region.stack.copy()
+    if region is not None:
+        # Preserve insertion order: computed jumps visit labels in set order.
+        for target in stack:
+            labels.add(target)
     while stack:
+        if regions is not None and insns:
+            if labels.isdisjoint(insns):
+                joined = regions.join(elf, start, ranges, known, resume_owners, dispatch_boundaries,
+                                      split, budget, stack, insns, continuations)
+                if joined is not None:
+                    return joined
+            regions = None
         pc = stack.pop()
         if pc in terminator_slots:
             # Walk the slot again as an ordinary word, by the rules any word follows (a
@@ -4723,8 +4874,11 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
         while in_ranges(pc, ranges) and pc not in seen:
             seen.add(pc)
             insns.add(pc)
-            if budget is not None and len(insns) > budget:
-                raise _WalkBudgetExceeded
+            if budget is not None:
+                if region is not None:
+                    region.checked = len(insns)
+                if len(insns) > budget:
+                    raise _WalkBudgetExceeded
             w = read32(elf, pc)
             if w is None:
                 break
@@ -4744,6 +4898,8 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                 break
             if op == 2:  # j
                 t = jump_target(pc, w)
+                if region is not None:
+                    region.boundaries.add(t)
                 insns.add(pc + 4)
                 seen.add(pc + 4)
                 terminator_slots.add(pc + 4)
@@ -4780,6 +4936,8 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                 continue
             if is_cond_branch(w):
                 t = branch_target(pc, w)
+                if region is not None:
+                    region.boundaries.add(t)
                 # A conditional target is a native label only when it remains
                 # inside this translated body.  Cross-module/foreign entry
                 # targets must dispatch just like an indirect branch; adding
@@ -5437,16 +5595,17 @@ def _dup_slot_skips(elf, insns, labels):
     # the shared slot was decremented twice per entry, underfilling by one byte
     # or, for a tail count of exactly 1, wrapping to ~4GiB of writes.)
     dup_slot_skips = {}
-    for _a in insns:
+    for _ds in labels:
+        _a = _ds - 4
+        if _a not in insns or _ds + 4 not in insns:
+            continue
         _w = read32(elf, _a)
         if _w is None or not is_control(_w):
             continue
         _op, _fn = _w >> 26, _w & 0x3F
         if _op == 2 or (_op == 0 and _fn == 0x08) or is_eret(_w):
             continue  # j / jr / eret never fall through past their slot
-        _ds = _a + 4
-        if _ds in labels and _ds + 4 in insns:
-            dup_slot_skips[_a] = _ds + 4
+        dup_slot_skips[_a] = _ds + 4
     return dup_slot_skips
 
 
@@ -5915,6 +6074,19 @@ def _emit_continuation_blocks(ctx, out):
     out.append("  _sr_fallthrough_return: ;")
 
 
+def _body_labels(elf, start, insns, labels):
+    # An entry above the body's lowest address is a label too (the body jumps to it below).
+    # It joins the labels before the skips are planned: a transfer whose delay slot is that
+    # entry must skip the labelled copy on fall-through like any other labelled slot (#3163).
+    entry_label = bool(insns) and start != min(insns)
+    if entry_label:
+        labels = set(labels) | {start}
+    dup_slot_skips = _dup_slot_skips(elf, insns, labels)
+    if dup_slot_skips:
+        labels = set(labels) | set(dup_slot_skips.values())
+    return entry_label, labels, dup_slot_skips
+
+
 def emitter_seed_check(elf, profile=None, omitted=(), stack_census=False, options=None):
     """A ``seed_check`` for ``analyze`` (miss seeds, #1848): what the primary image's emission loop
     in ``main`` does with an entry set. It maps each entry that loop would emit to None for a body
@@ -5937,6 +6109,8 @@ def emitter_seed_check(elf, profile=None, omitted=(), stack_census=False, option
         known = {addr for addr, info in catalog.items() if info.callable}
         resume_owners = {addr: info.owner for addr, info in catalog.items() if info.resumable}
         emission = {}
+        regions = _Regions(resume_owners)
+        spans = span_index(ranges)
         stats = (SV_STATS, PROMOTION_STATS, STATE_RESUME_STATS)
         previous_stats = tuple(table.copy() for table in stats)
         previous_space = ADDRESS_SPACE
@@ -5953,7 +6127,7 @@ def emitter_seed_check(elf, profile=None, omitted=(), stack_census=False, option
                         emission[address] = NO_NID_IMPORT_STUB
                     continue
                 try:
-                    emit_function(elf, address, ranges, known, resume_owners=resume_owners,
+                    emit_function(elf, address, spans, known, resume_owners=resume_owners, regions=regions,
                                   resumable=catalog[address].resumable, profile=profile,
                                   dispatch_boundaries=set(omitted), stack_census=stack_census,
                                   options=options)
@@ -5970,7 +6144,7 @@ def emitter_seed_check(elf, profile=None, omitted=(), stack_census=False, option
 
 def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False,
                   profile=None, dispatch_boundaries=None, lle_cpu=None,
-                  stack_census=False, flow=None, options=None):
+                  stack_census=False, flow=None, options=None, regions=None):
     """The C body of the entry ``start``.
 
     ``flow`` is this entry's ``function_flow`` result over the same arguments when
@@ -5986,17 +6160,34 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     if flow is None:
         flow = function_flow(
             elf, start, ranges, known, resume_owners=resume_owners,
-            dispatch_boundaries=dispatch_boundaries, options=options)
+            dispatch_boundaries=dispatch_boundaries, options=options, regions=regions)
     insns, labels, continuations = flow
+    region = insns.region if isinstance(insns, _RegionWords) else None
+    refusal = region.refusal if region is not None else None
+    if refusal is not None:
+        # An earlier word in this entry can still refuse first.
+        insns = {pc for pc in insns.head if pc < refusal[0]}
     # An exit that a load of $sp, or a write of it from registers, reaches leaves $sp to the
     # guest, as a resume body's do. A body whose emission is certain to be refused gives the
     # same refusal without the walk.
-    guest_exits, exits, foreign_loads = (
-        (frozenset(), frozenset(), frozenset())
-        if resumable or _frame_walk_discarded(elf, insns, options, stack_census)
-        else _sp_exit_walk(elf, start, insns, labels, ranges=ranges))
-    notes = (_sp_notes(elf, start, insns, labels, ranges, foreign=foreign_loads) if guest_exits
-             else _SpNotes())
+    relocations = ADDRESS_SPACE.relocations
+    cache_refusal = (region is not None and not stack_census and not refusal
+                     and not (relocations and relocations.relocatable and relocations.sites))
+    key = insns.frame_key(elf) if isinstance(insns, _RegionWords) else None
+    if key is not None and region.frame is not None and region.frame[0] == key:
+        _, guest_exits, exits, foreign_loads, notes = region.frame
+    else:
+        guest_exits, exits, foreign_loads = (
+            (frozenset(), frozenset(), frozenset())
+            if refusal or resumable or _frame_walk_discarded(elf, insns, options, stack_census)
+            else _sp_exit_walk(elf, start, insns, labels, ranges=ranges))
+        notes = (_sp_notes(elf, start, insns, labels, ranges, foreign=foreign_loads) if guest_exits
+                 else _SpNotes())
+        # Only the equality of exits with guest_exits matters. Keep all
+        # address-specific checks and guest exits in the common part.
+        if (key is not None and not notes.mixed and guest_exits <= region.words
+                and foreign_loads <= region.words and notes.again <= region.words):
+            region.frame = key, guest_exits, exits, foreign_loads, notes
     # Whether a $sp load, or a register write of $sp (#3576), left the frame is known only
     # when it runs (#1935): a body with guest-owned exits keeps its entry $sp and checks each.
     # A TAIL record owes the restore exactly when every one it ran was an alloca free, and
@@ -6025,21 +6216,26 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     sp_kept = sp_kept or bool(notes.again or notes.mixed)
     if start in labels:
         _refuse_argument_site_on_a_loop(start)
-    _check_delay_slot_labels(elf, start, insns, labels, continuations, ranges)
+    if region is None or region.skips is None:
+        _check_delay_slot_labels(elf, start, insns, labels, continuations, ranges)
     # Static verification asserts translation-time constants; a runtime module's
     # relocated immediates and link values are not constants, so it carries none.
     # A variable-import site's immediate is the linker's too, so its body carries none either.
-    sv_points = ({} if ADDRESS_SPACE.runtime_module or not ADDRESS_SPACE.patched.keys().isdisjoint(insns)
+    sv_points = ({} if not options.static_verify or ADDRESS_SPACE.runtime_module
+                 or not ADDRESS_SPACE.patched.keys().isdisjoint(insns)
                  else sv_plan(elf, insns, labels, hst_profile=hst_profile, options=options, entry=start))
-    # An entry above the body's lowest address is a label too (the body jumps to it below).
-    # It joins the labels before the skips are planned: a transfer whose delay slot is that
-    # entry must skip the labelled copy on fall-through like any other labelled slot (#3163).
-    entry_label = bool(insns) and start != min(insns)
-    if entry_label:
-        labels = set(labels) | {start}
-    dup_slot_skips = _dup_slot_skips(elf, insns, labels)
-    if dup_slot_skips:
-        labels = set(labels) | set(dup_slot_skips.values())
+    if region is not None:
+        if region.skips is None:
+            region.skips = _dup_slot_skips(elf, region.words, labels)
+            region.labels = labels | set(region.skips.values())
+            region.ordered = sorted(region.words)
+        dup_slot_skips = region.skips
+        entry_label = start > region.ordered[0]
+        labels = region.labels
+        if entry_label and refusal is None:
+            labels = labels | {start}
+    else:
+        entry_label, labels, dup_slot_skips = _body_labels(elf, start, insns, labels)
     out = []
     out.append(f"void {ADDRESS_SPACE.symbol(start, resume_owners)}(CpuState *s) {{")
     out.append(f"    SR_YIELD(s, {G(start)});")   # preemption point (no-op unless scheduler active)
@@ -6067,7 +6263,8 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     try:
         consumed = set()
         promo = RegisterPromotion() if options.promote_registers else None
-        for addr in sorted(insns):
+        order = insns.emit_order(out, key) if isinstance(insns, _RegionWords) else sorted(insns)
+        for addr in order:
             if addr in consumed:
                 continue
             if addr in labels:
@@ -6095,6 +6292,8 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
                 _emit_eret(out, addr, w)
                 continue
             _emit_control_transfer(ctx, out, consumed, addr, w)
+        if refusal:
+            raise Unsupported(refusal[1])
         if continuations:
             _emit_continuation_blocks(ctx, out)
         if promo is not None:
@@ -6103,14 +6302,21 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
             if declaration is not None:
                 out.insert(1, declaration)
             PROMOTION_STATS["functions"] += 1
-        falls_as_guest = any(addr not in insns for addr in guest_exits)
-        # A continuation is a TAIL, recorded in its block; only falling off the body returns.
-        falls_off_as_guest = any(addr not in insns and addr not in continuations.values()
-                                 for addr in guest_exits)
-        out.append(f"    {emit_host_fallthrough(resumable or falls_as_guest, stack_census=stack_census, sp_kept=ctx.sp_kept and falls_off_as_guest)}")
+        outside = {addr for addr in guest_exits if addr not in insns}
+        # A continuation is a TAIL. Remove all of them in one pass over the targets.
+        falls_off_as_guest = bool(outside and outside.difference(continuations.values()))
+        out.append(f"    {emit_host_fallthrough(resumable or bool(outside), stack_census=stack_census, sp_kept=ctx.sp_kept and falls_off_as_guest)}")
         out.append("}")
         out.append("")
-        if any(BODY_CALL_DRAIN in line for line in out):
+        # A head with a frame key has no jal or linked branch, so only
+        # the shared words can make a direct call.
+        if key is None:
+            calls_body = any(BODY_CALL_DRAIN in line for line in out)
+        else:
+            if region.calls_body is None:
+                region.calls_body = any(BODY_CALL_DRAIN in line for line in out)
+            calls_body = region.calls_body
+        if calls_body:
             # A direct CALL nests a native frame without entering the dispatcher, so the body
             # applies the dispatcher's host-stack bound itself, before anything else (the
             # dispatcher preflights before its own SR_YIELD). Every native recursion of
@@ -6131,6 +6337,12 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
                 out = state_resume_pass(out, start)
                 if out is before:
                     STATE_RESUME_STATS["plain_bodies"] += 1
+    except Unsupported as exc:
+        # The word loop refuses independently of the frame answer (see
+        # _frame_walk_discarded). A relocation or census can need it first.
+        if cache_refusal and addr in region.words:
+            region.refusal = addr, str(exc)
+        raise
     finally:
         _BODY_SP_NOTES = None
         _BODY_SP_CHECKS.clear()
@@ -6720,7 +6932,8 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
         sys.stderr.write(f"codegen: {format_boundary(exc, module_path)}\n")
         return 1
     ranges, table_stubs = module_stub_ranges(elf, impmap, ranges, name)
-    known = {a for a in analyzed if in_ranges(a, ranges)}
+    spans = span_index(ranges)
+    known = {a for a in analyzed if in_ranges(a, spans)}
     non_code = discovery.get("non_code", {})
     non_code_words = discovery.get("non_code_words", frozenset())
     # A withdrawn address stays a boundary (a transfer there dispatches), as the analysis
@@ -6747,7 +6960,7 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
 
     space = AddressSpace(base_symbol=module.base_symbol, prefix=module.prefix,
                          relocations=relocations, patched=var_sites)
-    spans = span_index(ranges)
+    regions = _Regions()
     translated_words = set()
     walked_words = set()  # the body walk of every function, translated or not
     previous_space = ADDRESS_SPACE
@@ -6767,13 +6980,13 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
                 try:
                     # One walk serves the body and its translated-word count.
                     flow = function_flow(elf, a, spans, known, dispatch_boundaries=boundaries,
-                                         options=options)
-                    walked_words.update(flow[0])
+                                         options=options, regions=regions)
+                    _count_words(walked_words, flow[0])
                     text = "\n".join(emit_function(elf, a, spans, known, profile=profile,
                                                    dispatch_boundaries=boundaries,
                                                    flow=flow, options=options))
                     nwords = len(head_run_words(elf, a, flow[0]))
-                    translated_words.update(flow[0])
+                    _count_words(translated_words, flow[0])
                 except Unsupported as exc:
                     reason = str(exc).replace('"', "'")
                     text = (f"void {space.symbol(a)}(CpuState *s) {{  /* untranslatable: {reason} */\n"
@@ -8747,6 +8960,8 @@ def _translate(argv):
     SIMPLE_STUBS = HST_SIMPLE_STUBS if hst_profile else {}
     primary_walked_words = set()
     precomputed_stale_records = {}
+    regions = _Regions(resume_owners)
+    spans = span_index(ranges)
 
     for a in sorted(catalog):
         # The hand-written --profile=hst bodies are data: HST_CUSTOM_STUBS maps an address to
@@ -8778,12 +8993,12 @@ def _translate(argv):
         applied_before = (set(ENHANCEMENT_APPLIED) if ENHANCEMENT_SITES or ENHANCEMENT_ACE_SITES
                           else None)
         try:
-            flow = function_flow(elf, a, ranges, known, resume_owners=resume_owners,
-                                 dispatch_boundaries=dispatch_boundaries, options=options)
+            flow = function_flow(elf, a, spans, known, resume_owners=resume_owners,
+                                 dispatch_boundaries=dispatch_boundaries, options=options, regions=regions)
             if main_non_code_words:
-                primary_walked_words.update(flow[0])
+                _count_words(primary_walked_words, flow[0])
             body = "\n".join(emit_function(
-                elf, a, ranges, known, resume_owners=resume_owners,
+                elf, a, spans, known, resume_owners=resume_owners,
                 resumable=catalog[a].resumable, profile=profile,
                 dispatch_boundaries=dispatch_boundaries, stack_census=stack_census,
                 flow=flow, options=options))
@@ -8868,7 +9083,9 @@ def _translate(argv):
             sys.stderr.write(f"codegen: {format_boundary(exc, extra_elf_path)}\n")
             return 1
         extra_known = set(extra_analyzed)
-        extra_known = set(a for a in extra_known if in_ranges(a, extra_ranges))
+        spans = span_index(extra_ranges)
+        extra_known = set(a for a in extra_known if in_ranges(a, spans))
+        regions = _Regions()
         # Withdrawn seeds of an image without relocation evidence, as for the executable: no
         # entry, a dispatch boundary, and the words proven non-code out of the spans.
         extra_non_code = {a: hit for a, hit in extra_report.get("non_code", {}).items()
@@ -8936,16 +9153,16 @@ def _translate(argv):
             flow_error = None
             if extra_non_code_words:
                 try:
-                    flow = function_flow(extra_elf, a, extra_ranges, extra_known,
-                                         **extra_boundary_args, options=options)
-                    extra_walked.update(flow[0])
+                    flow = function_flow(extra_elf, a, spans, extra_known,
+                                         **extra_boundary_args, options=options, regions=regions)
+                    _count_words(extra_walked, flow[0])
                 except Unsupported as exc:
                     flow_error = exc
             try:
                 if flow_error is not None:
                     raise flow_error
                 body = "\n".join(emit_function(
-                    extra_elf, a, extra_ranges, extra_known, profile=profile,
+                    extra_elf, a, spans, extra_known, profile=profile, regions=regions,
                     stack_census=stack_census, flow=flow, options=options, **extra_boundary_args))
                 func_texts.append(llvm_body(body, extra_elf, a, extra_ranges, extra_known,
                                             **extra_boundary_args))

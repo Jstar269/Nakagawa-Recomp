@@ -1903,7 +1903,7 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
     _STATS = (codegen.PROMOTION_STATS, codegen.SV_STATS, codegen.STATE_RESUME_STATS)
 
     @classmethod
-    def _emission(cls, elf, start, span, known, options):
+    def _emission(cls, elf, start, span, known, options, regions=None):
         """What emit_function gives: its text, or the refusal or stop it raised, whether the
         entry joined GUEST_SP_ENTRIES, and what it added to the run's totals (PROMOTION_STATS,
         which the CODEGEN_PROMOTION line prints, SV_STATS and STATE_RESUME_STATS), all of
@@ -1914,7 +1914,7 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
                 table[key] = 0
         try:
             result = ("text", tuple(codegen.emit_function(elf, start, span, known,
-                                                          options=options)))
+                                                          options=options, regions=regions)))
         except Exception as exc:  # every stop must match, not only Unsupported
             result = (type(exc).__name__, str(exc))
         return (result, start in codegen.GUEST_SP_ENTRIES,
@@ -1939,6 +1939,60 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
         slot = _WALK_BASE + 4 * (len(words) - 1 if slot_word else len(words))
         span = [(_WALK_BASE, _WALK_BASE + 4 * len(words))]
         return _WalkElf(words), entries, span, slot
+
+    def test_shared_region_walks(self):
+        """Count words read for the shared refusal in #3462, not elapsed time.
+        The slot refusal is the project's rule in _delay_slot_word_lines (spec 3.4).
+        """
+        count = 80
+        words = []
+        entries = []
+        for _ in range(count):
+            entries.append(_WALK_BASE + 4 * len(words))
+            words += [0x27BDFFF0, _beq_words(len(words) + 1, count * 4, 0, 0), 0, 0]
+        for _ in range(256):
+            words += [0x25080001, _beq_words(len(words) + 1, len(words)), 0, 0]
+        words += [0x8C9D0000, 0x03E00008, _j_word(0)]
+        image = {_WALK_BASE + 4 * i: w for i, w in enumerate(words)}
+        reads = 0
+        read = codegen.read32
+
+        def counted(elf, addr):
+            nonlocal reads
+            reads += 1
+            return read(elf, addr)
+
+        elf = analyze.Elf(_synthetic_elf(image, entries[0]))
+        check = codegen.emitter_seed_check(
+            elf, options=codegen.CodegenOptions(region_split_threshold=512))
+        with unittest.mock.patch.object(codegen, "read32", counted):
+            results = check(entries, analyze.exec_ranges(elf))
+        reason = f"control in delay slot at 0x{max(image):08x}"
+        self.assertEqual(results, dict.fromkeys(entries, reason))
+        self.assertLess(reads, 12 * len(words))
+
+    def test_shared_region_preserves_each_entry(self):
+        """Compare with separate walks of the #3462 fixture, including a different
+        frame and a word that refuses before the shared slot."""
+        options = codegen.CodegenOptions(region_split_threshold=512)
+        for refused in (False, True):
+            elf, entries, span, _ = self._module_entries()
+            if refused:
+                elf.words[8] = 0x00401082  # srl with a nonzero rs
+            else:
+                elf.words[-1] = 0
+                elf.words[8 * (len(entries) - 1)] = 0x27BDFFE0  # addiu sp,-32
+            known = set(entries)
+            regions = codegen._Regions()
+            separate = [self._emission(elf, a, span, known, options) for a in entries]
+            with unittest.mock.patch.object(codegen, "_sp_exit_walk", wraps=codegen._sp_exit_walk) as walk:
+                shared = [self._emission(elf, a, span, known, options, regions) for a in entries]
+                self.assertEqual(shared, separate)
+                self.assertEqual(walk.call_count, 0 if refused else 2)
+            if refused:
+                self.assertNotEqual(separate[0][0], separate[1][0])
+            else:
+                self.assertTrue(all(result[0][0] == "text" for result in separate))
 
     def test_entries_refused_at_one_word_are_never_walked(self):
         elf, entries, span, slot = self._module_entries()
