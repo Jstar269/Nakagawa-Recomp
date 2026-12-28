@@ -392,7 +392,8 @@ static s32 asked;
 static Handle asked_for;
 static Result svcSetThreadPriority(Handle thread, s32 priority) { asked_for = thread; asked = priority; return 0; }
 static s32 scheduler_priority = 0x30;   /* as the program starts */
-static void sched_host_thread_raise(const char *which) { (void)which; scheduler_priority = 0x19; }
+static int s_host_long_sleep;
+static int sched_host_thread_raise(const char *which) { (void)which; scheduler_priority = 0x19; return 0; }
 static Result svcGetThreadPriority(s32 *out, Handle thread) { (void)thread; *out = scheduler_priority; return 0; }
 """ + timer + "static void scheduler_starts(void) {\n" + read + r"""}
 int main(void) {
