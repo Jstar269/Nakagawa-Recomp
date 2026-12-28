@@ -51,7 +51,7 @@ typedef struct SrCoro3dsStackStats {
     unsigned long main_observations;
 } SrCoro3dsStackStats;
 void sr_coro_3ds_stack_stats(SrCoro3dsStackStats *out);
-#else
+#elif !defined(SR_GUEST_CORO_STACK_SIZE)
 #define SR_GUEST_CORO_STACK_SIZE ((size_t)64u << 20)
 #endif
 
@@ -61,6 +61,14 @@ void sr_coro_3ds_stack_stats(SrCoro3dsStackStats *out);
  * the kernel's guard page. No handler is installed: the named stop is the runtime's host-stack
  * bound (#854, #855; SR_HOST_STACK_CHECK in recomp.h), which stops well before the band. */
 #define SR_CORO_STACK_GUARD_BYTES ((size_t)64u << 10)
+
+#ifdef SR_CORO_HOST_STACK
+/* Return a contiguous mapping with the first guard bytes inaccessible, or NULL.
+ * bytes includes the guard. Bounds describe the scheduler thread's usable stack. */
+void *sr_coro_host_alloc(size_t bytes, size_t guard);
+void sr_coro_host_free(void *mapping, size_t bytes);
+int sr_coro_host_bounds(void **low, size_t *bytes);
+#endif
 
 typedef struct SrCoro SrCoro;
 typedef void (*SrCoroFn)(void *arg);
@@ -140,7 +148,9 @@ int sr_coro_thread_stack_calls_switch(void);
  * self-switches never) and far below anything that costs real memory or time. */
 #define SR_CORO_LC_MAX_ADOPTIONS    4u
 #define SR_CORO_LC_MAX_SELF_SWITCH  1024u
-#define SR_CORO_LC_MAX_TRACKED      256
+/* Both joined native suites create more than 256 distinct coroutine addresses. Keep every
+ * incarnation in the test registry so its final destroy-once check covers the whole run. */
+#define SR_CORO_LC_MAX_TRACKED      2048
 
 typedef struct SrCoroLifecycle {
     unsigned long adoptions;          /* successful sr_coro_main() calls */

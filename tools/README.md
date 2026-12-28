@@ -165,7 +165,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `hle_registry_meta.py` | Curated classification metadata for the HLE registration manifest. |
 | `gen_nidnames.py` | Generate the NID name header from the tracked NID corpus. |
 | `gen_ui_assets.py` | Embed the vendored Kenney prompt glyphs and UI sounds (`third_party/kenney/`) in `src/ui/nk_ui_assets.c`; `--check` reports a stale file. |
-| `gen_badges.py` | Draw the README's own badges, `docs/images/badges/*.svg`, from the release notes, the release manifest, `docs/PLATFORMS.md` and the recorded hst-decomp figure; `--check` reports a stale one, `--refresh-hst-decomp` reads that figure again over the network. |
+| `gen_badges.py` | Update the current README row and redraw the SVGs. We keep our drawings because shields.io can be slow or down. Use `--row local` to show them with GitHub CI and `--row live` to restore Shields. `--check` works offline. `--refresh-hst-decomp` fetches the latest figure. |
 | `gen_credits_table.py` | Write the launcher's Love All credits table, `src/player/ui/love_all_credits.c`, from `CREDITS.md`; `--check` reports a stale file. |
 | `nid_name_proof.py` | Independently verify and classify the entries of the generated NID name header. |
 | `nidseq.py` | Extract a trace's import sequence and verify it against an oracle trace. |
@@ -326,22 +326,30 @@ set, so a new subpackage cannot ship undiscoverable either:
 `production-smoke`, `production-smoke-gap`, `display-smoke` and
 `cosim-selftest` fixtures. Before any measurement, it runs production smoke,
 display smoke, cosimulation and its negative corpus, `native-core-tests`,
-`vfpu-interp-selftest`, `fp-convert-selftest`, `cpu-lle-selftest` and
-`stale-code-selftest`. The first failure is reported as `FAILED_VETO` with its
+`vfpu-interp-selftest`, `fp-convert-selftest`, `cpu-lle-selftest`,
+`stale-code-selftest`, `dispatch-selftest`, `form-sweep-selftest` and
+`verify-selftest`; the last two compare generated code with the reference
+interpreter in `src/ref`. The first failure is reported as `FAILED_VETO` with its
 output; that compiler/linker row has no timing or size. A compiler or linker missing from
 `PATH` is `NOT_AVAILABLE`.
 
 Each passing compiler/linker combination builds every measurement target into a fresh,
 isolated directory at least three times. The report records generated-C compile wall time,
 sampled peak compiler-process-tree working set, link wall time, object and executable sizes,
-and SHA-256 hashes of normalized fixture-run output. After those repeats, it also runs the
-existing #282 runtime workload matrix once for that compiler/linker pair, using explicit Make
-assignments, a separate `BUILD_DIR` prefix and a per-row `BUILD_ROOT` for targets that honor it.
-The platform-ladder workloads use fixed trees under `build/platform-ladder`, so they are not
-row-isolated; `run_perf_benchmarks.py` runs all workloads sequentially. The report retains each
+and SHA-256 hashes of normalized fixture-run output. It then times generated code itself: calls
+and loops in the module `verify-selftest` has just checked, as CPU time (wall time on Windows).
+Last it runs the existing #282 runtime workload matrix once for that compiler/linker pair, using
+explicit Make assignments and a `BUILD_DIR` and `BUILD_ROOT` of the row's own, one workload after
+another. The report retains each
 workload's status, elapsed time, output and SR_PERF summary path. A failed or skipped runtime matrix is
 `WORKLOAD_FAILED`, not `MEASURED`. GCC/Clang and the default/lld linker are separate report
 rows; the lld row adds `-fuse-ld=lld` to that run's `LDFLAGS`.
+
+By default every row compiles at direct Make's `-O0`. `--optimization package` uses the levels of a
+package build instead (`PACKAGE_RUNTIME_OPT` and `PACKAGE_RECOMP_OPT`), for the veto and the
+measurements: a PC package is built with GCC and an Android one with Clang, both at those levels.
+The harness runs on Windows and Linux (pass `--make make` there). `--veto-jobs` gives the veto gates
+more Make jobs; the measured builds always run one.
 The common runtime and generated-code flags explicitly disable fast-math and reassociation.
 The comparison omits Makefile's existing GCC-only `-ftrack-macro-expansion=0`
 so that its compile-time and memory results are not biased by that tracking flag; normal builds
@@ -353,6 +361,7 @@ machine's RAM lock.
 ```powershell
 python tools/compiler_compare.py --compilers gcc,clang --linkers default,lld --repeats 3
 python tools/compiler_compare.py --compilers clang --linkers default --repeats 3
+python tools/compiler_compare.py --optimization package
 python tools/compiler_compare.py --output build/compiler-compare
 ```
 
@@ -494,6 +503,7 @@ in issue #317. The measured result snapshot is in
 | `test_package_cache.py` | Cache tiering, cache-key separation, in-checkout write refusal, bounded external JSON. |
 | `test_player_package_determinism.py` | Determinism and public-export exclusion of the player package route. |
 | `test_player_package_route.py` | The player package route on a source-owned fixture. |
+| `test_port_seam.py` | A port's own code (`NK_PORT_SOURCES`, `src/rt/nk_port.h`): what stops the build, read-only events, no online play and no package. |
 | `test_android_build.py` | Static checks of the Android build (`android/`, #360) against the desktop build, with no SDK: the NDK runtime inventory matches the Makefile's runtime link. |
 | `test_app_icon.py` | The committed app icon is a fresh drawing of the brand SVG, the C drawer draws the same pixels, and the Windows builds link it. |
 | `test_stage_install.py` | The staged player install layout, its ownership guard, icon and shortcut. |
@@ -561,7 +571,7 @@ in issue #317. The measured result snapshot is in
 | `test_padscript_from_log.py` | Controller log to pad script conversion: press widths, mask-change spans and stick columns. |
 | `test_perf_summary_diff.py` | Performance summary comparison within a tolerance. |
 | `test_perf_attribution.py` | Synthetic regressions for the present-cadence and cost attribution report, including source pins on the emitter formats. |
-| `test_lite_pause_pacing.py` | A Lite build's pause menu offers no Frame pacing row and keeps the output cap its profile fixes; a default build keeps the row. |
+| `test_lite_pause_pacing.py` | A Lite build's pause menu offers no Frame pacing row and keeps the output cap its profile fixes; a default build keeps the row. The same program measures the player's present pacing under a synthetic producer: update rate and worst gap for producers at 59.94 Hz, 60.000 Hz and 144 Hz, a late frame, a long stall, and 1 ms and 15.6 ms wakes. |
 | `test_pgf_writer.py` | PGF writer determinism and public-reader round trip over generated glyph sets. |
 | `test_pgf_validate_parity.py` | Field-by-field parity of the native PGF validator and its Python mirror on seeded images and mutations. |
 | `test_ttf2pgf.py` | Converter determinism, manifest/pin binding, named refusals, and public-reader round trip over the pinned font fixture. |

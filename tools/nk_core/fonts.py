@@ -1033,7 +1033,7 @@ def _load_manifest(cache_dir: Path) -> Tuple[str, str, Dict[str, Dict[str, Any]]
     try:
         return _read_manifest(cache_dir)
     except OSError:
-        return "INVALID", "PSP font manifest cannot be read; try again.", {}
+        return "INVALID", "The list of your imported fonts couldn't be read. Try again.", {}
 
 
 def _entry_vouches(info: Dict[str, Any], entry: Dict[str, Any]) -> bool:

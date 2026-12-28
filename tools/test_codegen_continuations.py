@@ -2,8 +2,8 @@
 
 from contextlib import contextmanager
 from pathlib import Path
-import random
 import re
+import random
 import sys
 import unittest
 
@@ -1320,6 +1320,13 @@ class RunOffTheNamedCodeTests(unittest.TestCase):
         self.assertIn(0x1010, labels)
         self.assertEqual(insns, set(range(0x1000, 0x101C, 4)))
 
+    def test_a_branch_inside_the_named_code_keeps_both_ways_native(self):
+        # The word after the slot, 0x1008, is an entry too, but no section ends before it.
+        elf = SectionedElf([bne(4, 0, 0x1000, 0x1014), 0, *self.LEAF, *self.LEAF], 8)
+        insns, _labels, continuations = codegen.function_flow(
+            elf, 0x1000, [(0x1000, 0x1020)], {0x1000, 0x1008})
+        self.assertEqual((insns, continuations), (set(range(0x1000, 0x1020, 4)), {}))
+
     def test_a_transfer_in_a_slot_there_is_refused_by_name(self):
         # 0x100C is the slot of the branch before it and an entry of its own. The walk gave it two
         # words to go on at, which stopped the whole build.
@@ -1366,13 +1373,6 @@ class RunOffTheNamedCodeTests(unittest.TestCase):
                     shared_exits += (isinstance(insns, codegen._RegionWords)
                                      and max(exits.values(), default=0) >= elf.end)
         self.assertGreater(shared_exits, 50)
-
-    def test_a_branch_inside_the_named_code_keeps_both_ways_native(self):
-        # The word after the slot, 0x1008, is an entry too, but no section ends before it.
-        elf = SectionedElf([bne(4, 0, 0x1000, 0x1014), 0, *self.LEAF, *self.LEAF], 8)
-        insns, _labels, continuations = codegen.function_flow(
-            elf, 0x1000, [(0x1000, 0x1020)], {0x1000, 0x1008})
-        self.assertEqual((insns, continuations), (set(range(0x1000, 0x1020, 4)), {}))
 
     def test_entries_that_share_a_walk_keep_every_exit(self):
         # Words that several entries reach are walked once, without an entry (#3462). That walk

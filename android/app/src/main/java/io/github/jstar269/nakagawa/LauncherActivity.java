@@ -13,12 +13,21 @@ import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
 import android.graphics.Color;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
+import android.os.IBinder;
+import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
+import android.os.Process;
+import android.os.RemoteException;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.OpenableColumns;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -33,7 +42,10 @@ import android.widget.TextView;
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
 
+import java.io.Closeable;
 import java.io.File;
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -47,6 +59,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -347,7 +360,185 @@ public class LauncherActivity extends SDLActivity {
         }
     }
 
-    private static final class SaveDocuments implements SaveTree.Source {
+    /** Copies one private file into one new folder of the tree the user picked (#4495), and reads
+     * it back. A provider has no exclusive create, so another app can write there too (#4646): the
+     * folder must be new and empty, a document must have the name and the ID this run was given,
+     * and anything else in the folder ends the copy by name. Nothing outside is ever deleted,
+     * since a document cannot be proved to hold only this run's bytes. */
+    static final class SaveCopy {
+        interface Target extends SaveTree.Source {
+            /** Makes a document and returns its ID. */
+            String create(String parent, String name, boolean directory) throws IOException;
+            /** The document as the provider lists it. */
+            SaveTree.Entry look(String id) throws IOException;
+            OutputStream write(String id) throws IOException;
+        }
+
+        /** Ends the copy with a status of its own. */
+        private static final class Refused extends IOException {
+            final String status, name;
+
+            Refused(String status, String name) {
+                super(status);
+                this.status = status;
+                this.name = name;
+            }
+        }
+
+        private final byte[] buffer = new byte[65536];
+        private volatile boolean stopped;
+        private volatile Closeable using;
+        private String folder;    // the new folder's name, from just before it is made
+        private String[] result;  // status, folder, the other document's name
+
+        /** Null while the copy goes on. */
+        synchronized String[] poll() {
+            return result;
+        }
+
+        /** The first result stays. */
+        synchronized void finish(String status, String other) {
+            if (result == null) result = new String[] { status, folder, other };
+        }
+
+        /** Ends the copy for the caller at once; a worker inside a provider's call makes nothing more. */
+        synchronized String[] stop() {
+            stopped = true;
+            finish(folder == null ? "cancelled" : "stopped", null);
+            return result;
+        }
+
+        // Called off both UI threads, as SaveTree.closeInput is.
+        void closeStream() {
+            Closeable stream = using;
+            if (stream != null) {
+                try {
+                    stream.close();
+                } catch (IOException | RuntimeException ignored) {
+                    // The stopped worker ends at its next check.
+                }
+            }
+        }
+
+        private void check() throws IOException {
+            if (stopped) throw new IOException("Copy stopped");
+        }
+
+        private synchronized void making(String name) throws IOException {
+            check();
+            folder = name;
+        }
+
+        void run(Target target, File source, String base, String file) {
+            String step = "folder";
+            try (InputStream in = Files.newInputStream(source.toPath())) {
+                SaveTree.Entry root = target.root();
+                if (!root.directory) throw new IOException("Not a folder");
+                Set<String> taken = new HashSet<>();
+                target.children(root.id, entry -> {
+                    check();
+                    if (entry.name != null) taken.add(entry.name.toLowerCase(Locale.ROOT));
+                });
+                String name = base;
+                for (int n = 2; taken.contains(name.toLowerCase(Locale.ROOT)); n++) name = base + "-" + n;
+                making(name);
+                String id = target.create(root.id, name, true);
+                step = "write";  // the folder is there now, so every end from here names it
+                SaveTree.Entry made = target.look(id);
+                if (!made.directory || !name.equals(made.name)) {
+                    if (made.name != null) making(made.name);
+                    throw new Refused("name", null);
+                }
+                holdsOnly(target, made, null, -1);
+                check();
+                SaveTree.Entry copy = target.look(target.create(made.id, file, false));
+                holdsOnly(target, made, copy, -1);
+                if (copy.directory || !file.equals(copy.name)) throw new Refused("name", null);
+                if (copy.size > 0) throw new Refused("other", copy.name);
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                long length = write(target, copy.id, in, digest);
+                byte[] written = digest.digest();
+                step = "compare";
+                if (read(target, copy.id, digest) != length
+                        || !MessageDigest.isEqual(written, digest.digest())) {
+                    throw new IOException("The copy differs");
+                }
+                holdsOnly(target, made, copy, length);
+                finish("done", null);
+            } catch (Refused refused) {
+                finish(refused.status, refused.name);
+            } catch (IOException | NoSuchAlgorithmException | RuntimeException e) {
+                finish(step, null);
+            } finally {
+                using = null;
+            }
+        }
+
+        /** The folder lists `mine` once, under its name and size, and nothing else. */
+        private void holdsOnly(Target target, SaveTree.Entry folder, SaveTree.Entry mine, long size)
+                throws IOException {
+            int[] found = { 0 };
+            target.children(folder.id, entry -> {
+                check();
+                if (mine == null || !mine.id.equals(entry.id)) throw new Refused("other", entry.name);
+                if (++found[0] > 1 || entry.directory != mine.directory || entry.name == null
+                        || !entry.name.equals(mine.name)
+                        || (size >= 0 && entry.size >= 0 && entry.size != size)) {
+                    throw new IOException("The document changed");
+                }
+            });
+            if (mine != null && found[0] == 0) throw new IOException("The document is gone");
+        }
+
+        private long write(Target target, String id, InputStream in, MessageDigest digest)
+                throws IOException {
+            long count = 0;
+            try (OutputStream out = target.write(id)) {
+                using = out;
+                for (int n; (n = in.read(buffer)) != -1; count += n) {
+                    check();
+                    out.write(buffer, 0, n);
+                    digest.update(buffer, 0, n);
+                }
+                out.flush();
+                if (out instanceof FileOutputStream) sync(((FileOutputStream) out).getFD());
+            }
+            return count;
+        }
+
+        /** A failed sync fails the copy: the read back can come from memory and still match.
+         * Only a provider's pipe, which cannot be synced (EINVAL), leaves it to the read back.
+         * Not FileDescriptor.sync, whose exception does not say which of the two it was. */
+        private static void sync(FileDescriptor file) throws IOException {
+            try {
+                Os.fsync(file);
+            } catch (ErrnoException e) {
+                if (e.errno != OsConstants.EINVAL) throw new IOException("Not on the storage", e);
+            }
+        }
+
+        private long read(Target target, String id, MessageDigest digest) throws IOException {
+            long count = 0;
+            try (InputStream in = target.open(id)) {
+                using = in;
+                for (int n; (n = in.read(buffer)) != -1; count += n) {
+                    check();
+                    digest.update(buffer, 0, n);
+                }
+            }
+            return count;
+        }
+
+        /** A provider's name for one line of the page: no control characters, at most 80 characters. */
+        static String shown(String name) {
+            if (name == null) return "";
+            StringBuilder line = new StringBuilder();
+            name.codePoints().limit(80).forEach(c -> line.appendCodePoint(Character.isISOControl(c) ? ' ' : c));
+            return line.toString();
+        }
+    }
+
+    private static final class SaveDocuments implements SaveCopy.Target {
         private final ContentResolver resolver;
         private final Uri tree;
         private final CancellationSignal signal;
@@ -401,7 +592,11 @@ public class LauncherActivity extends SDLActivity {
 
         @Override
         public SaveTree.Entry root() throws IOException {
-            String id = DocumentsContract.getTreeDocumentId(tree);
+            return look(DocumentsContract.getTreeDocumentId(tree));
+        }
+
+        @Override
+        public SaveTree.Entry look(String id) throws IOException {
             try (Cursor cursor = query(document(id))) {
                 if (cursor.getCount() != 1 || !cursor.moveToFirst()) throw new IOException("No save folder");
                 SaveTree.Entry root = entry(cursor);
@@ -431,6 +626,27 @@ public class LauncherActivity extends SDLActivity {
             try {
                 long length = file.getLength();
                 return new SaveTree.OpenFile(file.createInputStream(), length); // owns the descriptor
+            } catch (IOException | RuntimeException e) {
+                file.close();
+                throw e;
+            }
+        }
+
+        @Override
+        public String create(String parent, String name, boolean directory) throws IOException {
+            Uri made = DocumentsContract.createDocument(resolver, document(parent),
+                    directory ? Document.MIME_TYPE_DIR : "application/zip", name);
+            if (made == null) throw new IOException("No document made");
+            return DocumentsContract.getDocumentId(made);
+        }
+
+        /** Not "wt": bytes another writer put in the document stay and fail the comparison. */
+        @Override
+        public OutputStream write(String id) throws IOException {
+            AssetFileDescriptor file = resolver.openAssetFileDescriptor(document(id), "w", signal);
+            if (file == null) throw new IOException("Cannot open document");
+            try {
+                return file.createOutputStream(); // owns the descriptor
             } catch (IOException | RuntimeException e) {
                 file.close();
                 throw e;
@@ -528,8 +744,102 @@ public class LauncherActivity extends SDLActivity {
         }
     }
 
+    /** Copy to a folder. Static, so a launcher Android made again during the picker finds it. */
+    private static final class CopyRequest {
+        final int code = sSaveCode.getAndUpdate(i -> i == 0x7fff ? 0x7000 : i + 1);
+        final SaveCopy copy = new SaveCopy();
+        final CancellationSignal signal = new CancellationSignal();
+        final File source;
+        final String folder, file;
+        boolean picking = true;
+
+        CopyRequest(File source, String folder, String file) {
+            this.source = source;
+            this.folder = folder;
+            this.file = file;
+        }
+
+        String[] end() {
+            if (!picking && copy.poll() == null) {
+                try {
+                    sSaveCancels.execute(() -> {
+                        copy.closeStream();
+                        signal.cancel();
+                    });
+                } catch (RejectedExecutionException busy) {
+                    Log.w(NakagawaHost.TAG, "Save providers are still cancelling");
+                }
+            }
+            return copy.stop();
+        }
+    }
+
+    private static final Object sCopyLock = new Object();
+    private static CopyRequest sCopy;
+
+    /** Called by player_host_save_copy on SDL's thread, with UTF-8 names: 1 opens the picker,
+     * 0 asks how the copy goes, 2 ends it. Null means it goes on; otherwise the status, the
+     * folder's name and the other document's name, and the request is over. */
+    private byte[][] copySave(int action, byte[] source, byte[] folder, byte[] file) {
+        String[] result;
+        synchronized (sCopyLock) {
+            if (action == 1) {
+                if (sCopy != null) sCopy.end(); // a player that ended without its release
+                CopyRequest request = new CopyRequest(new File(new String(source, StandardCharsets.UTF_8)),
+                        new String(folder, StandardCharsets.UTF_8), new String(file, StandardCharsets.UTF_8));
+                sCopy = request;
+                runOnUiThread(() -> startCopyPicker(request));
+            }
+            CopyRequest request = sCopy;
+            if (request == null) {
+                result = new String[] { "cancelled", null, null };
+            } else {
+                result = action == 2 ? request.end() : request.copy.poll();
+                if (result == null) return null;
+                sCopy = null;
+            }
+        }
+        byte[][] answer = new byte[3][];
+        for (int i = 0; i < 3; i++) answer[i] = SaveCopy.shown(result[i]).getBytes(StandardCharsets.UTF_8);
+        return answer;
+    }
+
+    private void startCopyPicker(CopyRequest request) {
+        if (request.copy.poll() != null) return;
+        try {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            startActivityForResult(pick, request.code);
+        } catch (RuntimeException failure) {
+            request.copy.finish("unavailable", null);
+        }
+    }
+
+    /** True when the result was Copy to a folder's. */
+    private boolean copyFolderPicked(int requestCode, int resultCode, Intent data) {
+        synchronized (sCopyLock) {
+            CopyRequest request = sCopy;
+            if (request == null || !request.picking || requestCode != request.code) return false;
+            request.picking = false;
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                request.copy.finish("cancelled", null);
+                return true;
+            }
+            SaveDocuments documents = new SaveDocuments(getApplicationContext().getContentResolver(),
+                    data.getData(), request.signal);
+            try {
+                sSaveCopies.execute(() ->
+                        request.copy.run(documents, request.source, request.folder, request.file));
+            } catch (RejectedExecutionException busy) {
+                request.copy.finish("busy", null);
+            }
+            return true;
+        }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (copyFolderPicked(requestCode, resultCode, data)) return;
         synchronized (mSaveLock) {
             SaveRequest request = mSave;
             if (request != null && request.awaitingResult && requestCode == request.code) {
@@ -680,21 +990,30 @@ public class LauncherActivity extends SDLActivity {
 
     /**
      * Called by player_host_build_state on SDL's thread (#5103) when a package build starts,
-     * moves or ends: BuildService keeps it going with the screen off. A build's start, not its
-     * later steps, asks for notifications, for the service's progress; the build runs whatever
-     * the answer.
+     * moves or ends. Setup asks for notifications after the other choices.
      */
-    private void buildState(boolean running, byte[] title, int percent, int process) {
+    private void buildState(boolean running, byte[] title, int percent, int process, boolean setup) {
         String name = new String(title, StandardCharsets.UTF_8);
         runOnUiThread(() -> {
             boolean starts = buildStarts(mBuildRunning, running);
             mBuildRunning = running;
-            if (starts && sCurrent == this) ask(NOTIFICATIONS);
+            if (starts && !setup) askBuildNotifications();
             BuildService.update(getApplicationContext(), running, name, percent, process);
         });
     }
 
-    /** Called by player_host_ask_local_network on SDL's thread when Local play is turned on. */
+    private void askBuildNotifications() {
+        if (mBuildRunning && sCurrent == this) ask(NOTIFICATIONS);
+    }
+
+    private boolean setupNotifications(boolean show) {
+        if (allowed(NOTIFICATIONS)) return false;
+        if (show) runOnUiThread(this::askBuildNotifications);
+        return true;
+    }
+
+    /** Called by player_host_ask_local_network on SDL's thread when Local play, or Online play
+     *  with a server on the home network, is turned on. */
     private void askLocalNetwork() {
         runOnUiThread(() -> ask(LOCAL_NETWORK));
     }
@@ -860,10 +1179,11 @@ public class LauncherActivity extends SDLActivity {
      * Starts one title's runtime in the ":title" process (TitleActivity). Called from native code
      * (nk_platform_spawn_process) with what a desktop launch passes to its child: the runtime's
      * library path in place of the executable, the arguments after argv[0], KEY=VALUE environment
-     * entries, the working directory and the run-log path (either may be null).
+     * entries, the working directory and the run-log path (either may be null). {@code launch} is
+     * this launch's number when the title needs the shared Memory Stick's lock, 0 when it does not.
      */
     public static boolean startTitle(String library, String[] args, String[] env, String cwd,
-                                     String logPath) {
+                                     String logPath, int launch) {
         LauncherActivity launcher = sCurrent;
         if (launcher == null) return false;
         Intent intent = new Intent(launcher, TitleActivity.class);
@@ -872,9 +1192,49 @@ public class LauncherActivity extends SDLActivity {
         intent.putExtra(TitleActivity.EXTRA_ENV, env);
         if (cwd != null) intent.putExtra(TitleActivity.EXTRA_CWD, cwd);
         if (logPath != null) intent.putExtra(TitleActivity.EXTRA_LOG, logPath);
+        if (launch != 0) {
+            Bundle lock = new Bundle();
+            lock.putBinder(StickLock.KEY, new StickLock(launch));
+            intent.setAction(StickLock.KEY).putExtras(lock);
+        }
         Log.i(NakagawaHost.TAG, "TITLE_START library=" + library + " args=" + args.length);
         launcher.runOnUiThread(() -> launcher.startActivity(intent));
         return true;
+    }
+
+    /** The locked descriptor kept for the title of this launch, now the caller's to close, or -1. */
+    private static native int takeStickLock(int launch);
+
+    /**
+     * Hands the shared Memory Stick's lock to the title of one launch (#3919). Android refuses a
+     * file descriptor in an activity's intent, so the intent carries this Binder, and the title
+     * asks it for the descriptor, once, before it loads any game code. The stick stays held until
+     * the title's process ends too, even if Android ends the launcher's first.
+     */
+    static final class StickLock extends Binder {
+        static final int TAKE = IBinder.FIRST_CALL_TRANSACTION;
+        /** Also the intent's action, so a title that lost the Binder still knows it needs the lock. */
+        static final String KEY = "io.github.jstar269.nakagawa.STICK_LOCK";
+        private final int mLaunch;
+
+        StickLock(int launch) {
+            mLaunch = launch;
+        }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                throws RemoteException {
+            if (code != TAKE) return super.onTransact(code, data, reply, flags);
+            if (reply == null || getCallingUid() != Process.myUid()) return false;
+            int fd = takeStickLock(mLaunch);
+            if (fd < 0) return false;
+            try (ParcelFileDescriptor lock = ParcelFileDescriptor.adoptFd(fd)) {
+                reply.writeFileDescriptor(lock.getFileDescriptor());   // the reply has its own duplicate
+            } catch (IOException e) {
+                Log.w(NakagawaHost.TAG, "The stick lock's descriptor did not close", e);
+            }
+            return true;
+        }
     }
 
     /**

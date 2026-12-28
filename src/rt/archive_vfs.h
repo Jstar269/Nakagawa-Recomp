@@ -104,6 +104,8 @@ int sr_archive_vfs_lookup(const SrArchiveVfs *vfs, const char *key,
 NkResult sr_archive_vfs_read(const SrArchiveVfs *vfs, const SrArchiveFile *file,
                              uint64_t offset, void *output, size_t output_capacity,
                              size_t *output_size);
+/* 1 when `dir_key` names a directory of a mounted archive, as sr_archive_vfs_list_dir finds it. */
+int sr_archive_vfs_has_dir(const SrArchiveVfs *vfs, const char *dir_key);
 int sr_archive_vfs_list_dir(const SrArchiveVfs *vfs, const char *dir_key,
                             int wanted_variant, SrVfsDirList *list);
 

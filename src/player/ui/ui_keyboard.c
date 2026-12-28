@@ -187,6 +187,7 @@ static bool draw_key(NkUi *ui, NkUiId id, uint32_t flags, const NkUiLayout *layo
     bool activated;
     nk_ui_register_button(ui, id, flags);
     if (!usable) nk_ui_access_dim(ui, id);
+    nk_ui_focus_changes(ui, id);   /* it types: focus never falls on it by itself (#5914) */
     memset(&style, 0, sizeof(style));
     /* A key that cannot type now (the cap, or the filter) loses its outline as well as
        its label colour, so colour is not the only cue: its shape changes too. The
@@ -220,7 +221,8 @@ static bool character_key(NkUi *ui, NkUiId id, const char *label, bool usable) {
     memset(&layout, 0, sizeof(layout));
     layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
     layout.height = (NkUiSizing){NK_UI_SIZE_FIXED,
-                                 nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT_SMALL, &text), 0.0f,
+                                 nk_ui_bar_status(ui)->compact ? NK_UI_CONTROL_HEIGHT_SMALL :
+                                     nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT_SMALL, &text), 0.0f,
                                  0.0f};
     layout.direction = NK_UI_LAYOUT_ROW;
     layout.padding_left = NK_UI_SPACE_2;
@@ -334,6 +336,10 @@ UiKeyboardResult ui_keyboard_draw(NkUi *ui, UiKeyboard *keyboard, const UiKeyboa
                              NK_UI_STR(SHARED_KEYBOARD_PASTE), flags)) {
                 result = UI_KEYBOARD_PASTE;
             }
+            nk_ui_focus_changes(ui, view->key_base + UI_KEYBOARD_KEY_SHIFT);
+            nk_ui_focus_changes(ui, view->key_base + UI_KEYBOARD_KEY_SPACE);
+            nk_ui_focus_changes(ui, view->key_base + UI_KEYBOARD_KEY_DELETE);
+            nk_ui_focus_changes(ui, view->key_base + UI_KEYBOARD_KEY_PASTE);
             if (nk_ui_button(ui, view->cancel_id,
                              view->cancel_label != NULL ? view->cancel_label
                                                         : NK_UI_STR(SHARED_KEYBOARD_CANCEL),

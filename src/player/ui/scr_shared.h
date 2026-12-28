@@ -105,6 +105,9 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_STAGE_LABELS FLOW_ID(0x000130u)
 #define FLOW_ID_STAGE_LABELS_SPAN 0x10u
 #define FLOW_ID_BAR FLOW_ID(0x000040u)
+#define FLOW_ID_IMPORT FLOW_ID(0x000048u)      /* a picked file's copy: line and Cancel */
+#define FLOW_ID_IMPORT_TEXT FLOW_ID(0x000049u)
+#define FLOW_ID_INPUT_NOTE FLOW_ID(0x00004Au)  /* what a pick of a game's files left out */
 #define FLOW_ID_STATUS FLOW_ID(0x000041u)
 #define FLOW_ID_STATUS_SPACER FLOW_ID(0x000141u)
 #define FLOW_ID_MESSAGE FLOW_ID(0x000042u)
@@ -162,14 +165,12 @@ typedef struct {
 typedef struct {
     float cell;
     bool stacked;
+    bool whole; /* a sentence beside its button wraps to all its lines, not to two and an ellipsis */
     NkUiId down; /* 0, or the control a down move from the row's button lands on, for a page
                     whose rows scroll in a box: the nearest control down the screen can be a
                     button under the box, past rows the box has clipped away */
 } WizardColumn;
 
-/* The wizard and Settings show this one line, telling the user to turn on online features in
-   Settings (#2007). There is no Online mode switch (#4834); each feature has its own. */
-#define SCR_ONLINE_OFF_UNTIL_ON_LINE NK_UI_STR(SHARED_ONLINE_OFF_UNTIL_ON)
 /* The Nickname row in Settings (#2197): its button opens the nickname editor. */
 #define SCR_NICKNAME_SENTENCE NK_UI_STR(SHARED_NICKNAME_DESCRIPTION)
 /* Discord status (#2259) on Settings > Online and developer. */
@@ -186,7 +187,7 @@ typedef struct {
 /* A build that cannot show Discord status (no application ID, or no local pipes) hides the
    row, except for a stored On, which it shows with this sentence so it can be turned off. */
 #define SCR_DISCORD_STORED_ON_SENTENCE NK_UI_STR(SHARED_DISCORD_STORED_ON)
-/* The developer switch, in the wizard and in Settings. */
+/* The developer switch in Settings. */
 #define WIZARD_DEVELOPER_SENTENCE NK_UI_STR(SHARED_DEVELOPER_DESCRIPTION)
 /* Opt-in ad hoc online play (#1139) on Settings > Online and its own subpage. */
 #define SCR_ONLINE_PLAY_ROW_SENTENCE NK_UI_STR(SHARED_ONLINE_PLAY_DESCRIPTION)
@@ -213,8 +214,13 @@ bool scr_flow_fit_begin(NkUi *ui, NkUiId text, float height);
 float scr_flow_text_max(NkUi *ui, NkUiId text, float height, NkUiTypeRole role);
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba);
+void scr_flow_title(NkUi *ui, const char *text, float inner);
 NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill);
+/* A box to tick, as one button across the card: remove's and factory reset's. */
+bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width);
 void scr_flow_bytes(char *out, size_t cap, unsigned long long bytes);
+void scr_input_note(NkUi *ui, const char *note, float width);
+bool scr_import_line(NkUi *ui, const char *line, float width);
 bool scr_input_guide_present(const PlayerUiInputGuide *guide);
 void scr_input_guide_box(NkUi *ui, NkUiId base, const PlayerUiInputGuide *guide, float width,
                          size_t max_rows);
@@ -222,16 +228,21 @@ void scr_input_guide_box(NkUi *ui, NkUiId base, const PlayerUiInputGuide *guide,
 /* Setting rows (scr_form.c). */
 float scr_check_column_width(NkUi *ui, const PlayerUiCheckRow *checks, size_t count, bool status,
                              NkUiTypeRole role, const char *fallback, float design);
+void scr_wizard_steps(NkUi *ui, int step, unsigned omitted, float inner);
 bool scr_wizard_box_begin(NkUi *ui, uint32_t edge);
 WizardColumn scr_wizard_column(NkUi *ui, const WizardRow *rows, size_t count, float width,
                               bool stack_at_design_size);
 bool scr_wizard_value(NkUi *ui, NkUiId id, NkUiId text_id, const char *name, const char *value,
                       const char *sentence, bool on, float width, const WizardColumn *column);
 bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
-                            const char *value, const char *sentence, bool on, bool disabled,
+                            const char *value, const char *sentence, bool on, bool disabled, bool final,
                             float width, const WizardColumn *column);
 bool scr_wizard_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                        const char *sentence, bool on, float width, const WizardColumn *column);
-WizardColumn scr_online_developer_column(NkUi *ui, bool developer, float width);
+/* A switch that changes network access without another question. The press that permits a
+   connection waits a moment (NK_UI_BUTTON_FINAL). */
+bool scr_wizard_online_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
+                              const char *sentence, bool on, bool turn_on_connects, float width,
+                              const WizardColumn *column);
 
 #endif /* NK_PLAYER_UI_SCR_SHARED_H */

@@ -20,6 +20,10 @@
 #include "ge_renderer.h"
 #define DISPLAY_SYNC_GUEST_FB(desc) ge_renderer_get()->sync_guest_fb(desc)
 #define DISPLAY_NOTE_GUEST_FLIP() ge_renderer_get()->note_guest_flip()
+#elif defined(SR_SOFTWARE_ONLY)
+/* The software GE writes guest VRAM directly. */
+#define DISPLAY_SYNC_GUEST_FB(desc) ((void)(desc), GEGPU_SYNC_NO_TARGET)
+#define DISPLAY_NOTE_GUEST_FLIP() ((void)0)
 #else
 #define DISPLAY_SYNC_GUEST_FB(desc) gegpu_sync_guest_fb(desc)
 #define DISPLAY_NOTE_GUEST_FLIP() gegpu_note_guest_flip()
@@ -323,7 +327,7 @@ static int display_static_scanout_changed(void) {
     if (!s_display_configured || !fb->addr || !display_scanout_matches() || !gui_on())
         return 0;
     if (s_shown_scanout.gpu)
-        return ge_scanout_cpu_written();
+        return ge_scanout_written();
 #if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
     if (sched_scanout_batch_clean()) return 0;
 #endif
@@ -347,6 +351,10 @@ static int display_static_scanout_changed(void) {
 #endif
     return 0;
 }
+
+/* The keyboard as the window last showed it. It is taken before the present: the present hands the
+ * window's keys to the keyboard after drawing it. */
+static OskOverlay s_osk_shown;
 
 /* Bytes of the visible picture, 272 rows of the stride. */
 static uint32_t display_scanout_bytes(const DisplayFrameState *fb) {
@@ -412,11 +420,13 @@ static int display_present_frame(void) {
      * is replaced below. */
     if (sr_perf_enabled && display_static_scanout_changed()) sr_perf_note_render(s_display_active.addr, 1u);
     s_present_used_gpu = 0;
+    const OskOverlay osk = *sr_osk_overlay_view();
     int presented = gui_present(s_display_active.addr, s_display_active.fmt,
                                 (uint32_t)s_display_active.stride);
     s_refused_present.pending = !presented && display_retries_refused_present();
     if (presented) {
         display_remember_scanout();
+        s_osk_shown = osk;
         if (sr_perf_enabled) sr_perf_present_frame(s_display_active.addr, display_scanout_bytes(&s_display_active),
                                                    s_vcount);
         SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_PRESENT_FRAME,
@@ -521,9 +531,11 @@ static int display_present_active(int guest_flip) {
         s_vcount - s_picture_probe_vcount >= SR_PICTURE_PROBE_EVERY &&
         display_host_span_valid(&s_display_active))
         probe = sr_capture_arm_probe();
-    /* Ace Mode's 30 Hz detector (ace.h) sees every flip here, before the presenter's own slot
-     * rule can drop a second flip in one VBLANK. Off, nothing is read. */
+    /* The game's own rate (ace.h) and Ace Mode's 30 Hz detector see every flip here, before the
+     * presenter's own slot rule can drop a second flip in one VBLANK. With Ace off, only the
+     * buffer's address and the VBLANK are read. */
     int new_frame = 0;
+    if (guest_flip && s_display_active.addr) ace_note_title_flip(s_display_active.addr, s_vcount);
     if (guest_flip && g_ace_on && s_display_active.addr) {
         uint32_t bytes = (uint32_t)(s_display_active.stride > 0 ? s_display_active.stride : 512) *
                          272u * (s_display_active.fmt == 3 ? 4u : 2u);
@@ -1417,6 +1429,22 @@ static uint32_t h_DisplayGetFramePerSec(CpuState *s) {
 }
 void ge_set_frame(uint32_t frame);
 
+/* A system dialog is drawn with a picture, and a title may show no new one while it waits for the
+ * answer. So while the window does not show the dialog or keyboard as it stands (it opened, its cursor
+ * or text changed, or it closed), the current picture is presented again at this VBLANK, and at the
+ * next ones until the window took it (#5907). Without a change nothing more is presented. This is no
+ * picture of the title's: no flip, frame or capture is counted, and the baseline of the shown
+ * scanout stays (gui_present_again). */
+static void display_show_waiting_dialog(void) {
+    const OskOverlay *osk = sr_osk_overlay_view();
+    if (osk_overlay_same_picture(osk, &s_osk_shown) && !sr_dialog_ui_awaiting_draw()) return;
+    if (!gui_on() || !s_display_configured || !s_display_active.addr ||
+        !display_host_span_valid(&s_display_active)) return;
+    const OskOverlay drawn = *osk;
+    if (gui_present_again(s_display_active.addr, s_display_active.fmt, (uint32_t)s_display_active.stride))
+        s_osk_shown = drawn;
+}
+
 void sr_vblank_tick(void) {
     /* The GE thread's one regular stop (#4276): everything below may read the picture a list draws
      * or the GE's own state (the static-scanout comparison, a present, the per-VBLANK statistics,
@@ -1455,6 +1483,7 @@ void sr_vblank_tick(void) {
             display_after_present(s_vcount);
     }
     if (g_ace_on) gui_ace_vblank(s_vcount);
+    display_show_waiting_dialog();
     /* SR_VIDEOREC_DIR (videorec.h): this VBLANK's video frame is the newest picture presented
      * above, and the audio up to it is final. Host-side only; off, nothing is read. */
     sr_videorec_vblank(s_vcount, sched_vtime_us());

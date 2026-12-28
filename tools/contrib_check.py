@@ -199,11 +199,21 @@ STRICT_C_UNITS: dict[str, StrictUnit] = {
         recipes=("$(PLAYER_UI_TEST_EXE)",),
         defines=("NK_PLAYER_UI_REGRESSION_TEST",),
     ),
-    # The package builder's test reaches a test-only hook that the header declares
-    # under the same define its build sets.
+    # Both reach the platform file's stop seam, a child that can't be ended (#5756), which
+    # nk_platform.h declares under the defines that their builds set.
+    "tests/native/test_launch_resolution.c": StrictUnit(
+        recipes=("native-core-tests",),
+        defines=("NK_LAUNCH_TEST_SEAMS", "NK_PLATFORM_STOP_TEST_SEAM"),
+    ),
+    "tests/native/test_player_state.c": StrictUnit(
+        recipes=("player-state-test-bin",),
+        defines=("NK_TITLE_MANIFEST_TEST_SEAMS", "NK_SAVES_TEST_SEAMS", "NK_PLAYER_STATE_TEST_SEAMS"),
+    ),
+    # The package builder's test reaches a test-only hook and the platform's stop seam, which the
+    # headers declare under the defines its build sets.
     "tests/native/test_package_builder.c": StrictUnit(
         recipes=("package-builder-test-bin",),
-        defines=("NK_PLAYER_UI_REGRESSION_TEST",),
+        defines=("NK_PLAYER_UI_REGRESSION_TEST", "NK_PLATFORM_STOP_TEST_SEAM"),
     ),
     # The RA bridge uses pinned player-only rcheevos headers. Those include roots come from
     # the player recipe, not the generic native-core include set.
@@ -598,7 +608,7 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "admit_paths": {"fixture.authority / admit_paths.ADMISSIONS": ()},
     "analysis_ir": {"out_dir": ()},
     "analyzer_span_scope": {"out_dir": ()},
-    "android_build": dict.fromkeys(("headers", "prebuilt", "self.deps"), ()),
+    "android_build": dict.fromkeys(("headers", "payload", "prebuilt", "self.deps"), ()),
     "asset_index_c": {"root": ()},
     "codegen_import_stub_sections": {"out.parent": ()},
     "codegen_llvm": {"out": ()},
@@ -608,11 +618,12 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "git_history": {"objects": ()},
     "hst_doctor": {"gpu_dir": ()},
     "installer": {"folder": ()},
+    "library_build": {"mock.patch.object(Path, 'glob', return_value=iter(()))": ()},  # a folder that can't be listed
     "library_sweep": {"manifest_dir": ()},
     "nk_cli_progress": {"Path(folder)": ()},
     "player_package_determinism": {"root": ()},
     "player_package_route": dict.fromkeys((
-        "package", "package_dir", "self.prebuilt", "self.program", "self.user_root", "tools"), ()),
+        "package", "package_dir", "self.prebuilt", "self.program", "self.user_root"), ()),
     "prep_fail_closed": dict.fromkeys(("path", "root"), ()),
     "production_smoke": {"directory": ()},
     "provenance_attest_verify": {"self.root": ()},
@@ -3045,6 +3056,13 @@ def python_test_modules(paths: list[str]) -> list[str]:
     return sorted(entry for entry in modules if entry.count(".") == 1 or entry.rpartition(".")[0] not in modules)
 
 
+# The class that compares the screens' and the in-game menu's numbers reads these sources.  It stands among the
+# window tests, so a change here selects the class alone (review of #6145).
+_UI_NUMBER_TESTS = "tests.native.test_player_ui.PlayerUiIdSourceTests"
+_UI_NUMBER_SOURCES = ("src/player/ui/*.c", "src/player/ui/scr_*.h", "src/rt/overlay/*.c", "src/rt/overlay/*.h",
+                      "src/player/player_ui_test.h", "src/player/ui/player_ui_nk.h", "src/ui/nk_ui.h")
+
+
 def _python_test_modules_without_sources(paths: list[str], *, documents: bool = True) -> list[str]:
     """Every rule of ``python_test_modules`` but the ``src/`` and ``tests/native/`` reader scan,
     and without the document readers when *documents* is false (``python_test_selection`` narrows
@@ -3056,6 +3074,8 @@ def _python_test_modules_without_sources(paths: list[str], *, documents: bool = 
         name = PurePosixPath(path).name
         # A shared or differently named module outside tools/ still selects its tests.
         modules.update(SHARED_TOOL_TESTS.get(path, ()))
+        if any(_tree_reader_key_matches(key, path) for key in _UI_NUMBER_SOURCES):
+            modules.add(_UI_NUMBER_TESTS)
         for doc, doc_modules in DOC_TESTS.items():
             if fnmatch.fnmatchcase(path, doc):
                 modules.update(doc_modules)

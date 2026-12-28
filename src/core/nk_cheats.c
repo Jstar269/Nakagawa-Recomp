@@ -987,12 +987,59 @@ static bool cheat_applies(const Cheat *c) {
     return c->enabled && c->refused_line == 0u;
 }
 
+static void frame_budget(NkCheatSet *set) {
+    uint64_t frame_writes = 0u, frame_bytes = 0u, frame_codes = 0u;
+    set->over_limit = set->over_limit_line = 0u;
+    for (size_t i = 0; i < set->count; i++) {
+        Cheat *c = &set->cheats[i];
+        if (c->over_limit) {
+            c->over_limit = false;
+            c->refused_line = 0;
+            c->reason[0] = '\0';
+        }
+        if (!cheat_applies(c)) continue;
+        /* The frame's budget is handed out in file order. A cheat that does not fit is refused
+         * whole, like any other refusal; a smaller one after it may still fit. */
+        {
+            const uint64_t codes = (uint64_t)c->op_count + c->walk_count;
+            if (frame_writes + c->undo_records > NK_CHEATS_MAX_FRAME_WRITES ||
+                frame_bytes + c->undo_bytes > NK_CHEATS_MAX_FRAME_BYTES ||
+                frame_codes + codes > NK_CHEATS_MAX_FRAME_CODES) {
+                refuse(c, c->file_line,
+                       "would bring what the file's cheats do in one frame past the limit (%lu writes, %lu "
+                       "bytes, %lu codes); turn another cheat off to use this one",
+                       (unsigned long)NK_CHEATS_MAX_FRAME_WRITES, (unsigned long)NK_CHEATS_MAX_FRAME_BYTES,
+                       (unsigned long)NK_CHEATS_MAX_FRAME_CODES);
+                c->over_limit = true;
+                c->held = false;
+                if (set->over_limit++ == 0u) set->over_limit_line = c->file_line;
+                continue;
+            }
+            frame_writes += c->undo_records;
+            frame_bytes += c->undo_bytes;
+            frame_codes += codes;
+        }
+    }
+}
+
+bool nk_cheats_toggle(NkCheatSet *set, size_t index) {
+    if (!set || index >= set->count) return false;
+    Cheat *c = &set->cheats[index];
+    if (c->refused_line && !c->over_limit) return false;
+    c->enabled = !c->enabled;
+    if (c->held) {   /* the last frame's cause says nothing about a cheat that is off */
+        c->held = false;
+        c->reason[0] = '\0';
+    }
+    frame_budget(set);
+    return true;
+}
+
 NkCheatSet *nk_cheats_load(const char *text, size_t size, const NkCheatConfig *config,
                            const NkCheatHost *host, char *error, size_t error_size) {
     NkCheatSet *set;
     Choices choices;
     uint32_t undo_records = 0u, undo_bytes = 0u;
-    uint64_t frame_writes = 0u, frame_bytes = 0u, frame_codes = 0u;
     memset(&choices, 0, sizeof(choices));
     set_error(error, error_size, "");
     if ((!text && size != 0u) || !config || config->user_base >= config->user_end) {
@@ -1039,35 +1086,10 @@ NkCheatSet *nk_cheats_load(const char *text, size_t size, const NkCheatConfig *c
         c->key = cheat_key(c);
         if (set->chosen) c->enabled = choices_take(&choices, c->key);
         check_cheat(set, c, host);
-        if (!cheat_applies(c)) continue;
-        /* The frame's budget is handed out in file order. A cheat that does not fit is refused
-         * whole, like any other refusal; a smaller one after it may still fit. */
-        {
-            const uint64_t codes = (uint64_t)c->op_count + c->walk_count;
-            if (frame_writes + c->undo_records > NK_CHEATS_MAX_FRAME_WRITES ||
-                frame_bytes + c->undo_bytes > NK_CHEATS_MAX_FRAME_BYTES ||
-                frame_codes + codes > NK_CHEATS_MAX_FRAME_CODES) {
-                refuse(c, c->file_line,
-                       "would bring what the file's cheats do in one frame past the limit (%lu writes, %lu "
-                       "bytes, %lu codes); turn another cheat off to use this one",
-                       (unsigned long)NK_CHEATS_MAX_FRAME_WRITES, (unsigned long)NK_CHEATS_MAX_FRAME_BYTES,
-                       (unsigned long)NK_CHEATS_MAX_FRAME_CODES);
-                c->over_limit = true;
-                if (set->over_limit++ == 0u) set->over_limit_line = c->file_line;
-                free(c->ops);
-                free(c->walks);
-                c->ops = NULL;
-                c->walks = NULL;
-                c->op_count = c->walk_count = 0u;
-                continue;
-            }
-            frame_writes += c->undo_records;
-            frame_bytes += c->undo_bytes;
-            frame_codes += codes;
-        }
         if (c->undo_records > undo_records) undo_records = c->undo_records;
         if (c->undo_bytes > undo_bytes) undo_bytes = c->undo_bytes;
     }
+    if (!set->out_of_memory) frame_budget(set);
     for (size_t i = 0u; i < choices.count; i++) {
         if (!choices.matched[i]) set->choices_unmatched++;
     }
@@ -1149,6 +1171,7 @@ bool nk_cheats_info(const NkCheatSet *set, size_t index, NkCheatInfo *out) {
     out->applied_frames = c->applied_frames;
     out->held_frames = c->held_frames;
     out->held = c->held;
+    out->held_line = c->held ? c->held_line : 0;
     out->over_frame_limit = c->over_limit;
     out->key = c->key;
     return true;
@@ -1377,10 +1400,9 @@ static bool run_cheat(Frame *f, const Cheat *c, uint32_t *held_line) {
     return true;
 }
 
-static void report_hold(const Frame *f, const Cheat *c) {
+static void report_hold(const Frame *f, Cheat *c) {
     char line[NK_CHEATS_NAME_MAX + 256u];
     char why[96];
-    if (!f->host->report) return;
     if (f->why == HOLD_CODE) {
         snprintf(why, sizeof(why), "its write at 0x%08lX is inside code the recompiler translated",
                  (unsigned long)f->why_addr);
@@ -1392,6 +1414,9 @@ static void report_hold(const Frame *f, const Cheat *c) {
     } else {
         snprintf(why, sizeof(why), "it needs more undo space than was counted for it");
     }
+    snprintf(c->reason, sizeof(c->reason), "%s", why);
+    if (!f->host->report || (c->said_why & (1u << f->why))) return;
+    c->said_why |= (uint8_t)(1u << f->why);
     snprintf(line, sizeof(line), "cheat \"%s\" is held: line %lu: %s; nothing of the cheat is applied "
                                  "on a frame like this", c->name, (unsigned long)c->held_line, why);
     f->host->report(f->host->ctx, line);
@@ -1425,6 +1450,7 @@ uint32_t nk_cheats_apply(NkCheatSet *set, const NkCheatHost *host) {
                 host->report(host->ctx, line);
             }
             c->held = false;
+            c->reason[0] = '\0';
             continue;
         }
         undo_all(&f);
@@ -1433,10 +1459,7 @@ uint32_t nk_cheats_apply(NkCheatSet *set, const NkCheatHost *host) {
         c->held_why = f.why;
         c->held_line = held_line;
         /* Said once per cause for each cheat, not once per frame and not once per change. */
-        if ((c->said_why & (1u << f.why)) == 0u) {
-            c->said_why |= (uint8_t)(1u << f.why);
-            report_hold(&f, c);
-        }
+        report_hold(&f, c);
     }
     return applied;
 }

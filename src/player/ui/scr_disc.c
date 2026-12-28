@@ -114,7 +114,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             marker = FLOW_MARK_DIAMOND;
             badge = NK_UI_STR(DISC_CHECKING_BADGE);
             tone = theme->accent_dark;
-            lead = NK_UI_STR(DISC_CHECKING_DETAILS);
+            if (model->import_line == NULL) lead = NK_UI_STR(DISC_CHECKING_DETAILS);
             break;
         case PLAYER_UI_DISC_SUPPORTED:
             lead = model->build_unavailable ? NK_UI_STR(DISC_SUPPORTED_DETAILS_DEVICE)
@@ -158,8 +158,10 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     if (model->kind == PLAYER_UI_DISC_CHECKING) {
         disc_text(ui, 0u, NK_UI_STR(DISC_CHECKING_HEADING), NK_UI_TYPE_TITLE, theme->paper);
     } else {
-        disc_text(ui, 0u, safe_text(model->title_name, NK_UI_STR(DISC_GAME_FALLBACK)), NK_UI_TYPE_TITLE,
-                  theme->paper);
+        const NkUiTextStyle name = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
+        nk_ui_text(ui, DISC_ID_TEXT,
+                   nk_ui_text_break(ui, safe_text(model->title_name, NK_UI_STR(DISC_GAME_FALLBACK)),
+                                    &name, inner), &name);
     }
     if (guided) {
         /* Encrypted program files the user can supply (#308): the next step,
@@ -177,6 +179,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
         nk_ui_text(ui, DISC_ID_TEXT + 2u,
                    nk_ui_text_clamp(ui, model->reason, &reason, inner, 5), &reason);
     }
+    scr_input_note(ui, model->input_note, inner);
     disc_text(ui, 3u, model->profile_note, NK_UI_TYPE_BODY_S, theme->warning);
     {
         if (model->profile_details != NULL && model->profile_details[0] != '\0') {
@@ -197,9 +200,10 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     }
     if (model->kind == PLAYER_UI_DISC_CHECKING) {
         NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+        path.wrap = true;
         if (model->iso_path != NULL && model->iso_path[0] != '\0') {
             nk_ui_text(ui, DISC_ID_TEXT + 4u,
-                       nk_ui_text_clamp(ui, model->iso_path, &path, inner, 2), &path);
+                       nk_ui_text_clamp_path(ui, model->iso_path, &path, inner, 2), &path);
         }
         nk_ui_progress_bar(ui, DISC_ID_TEXT + 5u, inner, -1.0f, model->now_s);
     } else if (!guided && (model->kind != PLAYER_UI_DISC_BLOCKED || height >= 680.0f)) {
@@ -209,6 +213,9 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
            so the card still fits the 540 px minimum. A disc that can't be added
            gives the room to its reason there. */
         disc_rows(ui, model, inner, height >= 680.0f ? 2 : 1);
+    }
+    if (scr_import_line(ui, model->import_line, inner)) {
+        result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, 0u, PLAYER_UI_PRIMARY_NONE);
     }
     const char *note = "";
     char copy_note[192];
@@ -233,7 +240,9 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
         if (nk_ui_begin_container(ui, DISC_ID_TEXT + 0x40u, &row, NULL)) {
             switch (model->kind) {
                 case PLAYER_UI_DISC_CHECKING:
-                    if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CANCEL), 0u)) {
+                    /* A copy has its own Cancel, on its line. */
+                    if (model->import_line == NULL &&
+                        nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CANCEL), 0u)) {
                         result = disc_op(PLAYER_UI_DISC_BACK);
                     }
                     break;
@@ -260,6 +269,12 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
                             model->input_guide.folder[0] != '\0' &&
                             nk_ui_button(ui, PLAYER_UI_ID_DISC_OPEN_FOLDER, NK_UI_STR(DISC_OPEN_FOLDER), 0u)) {
                             result = disc_op(PLAYER_UI_DISC_OPEN_FOLDER);
+                        }
+                        /* Not while the files are copied: that line has their Cancel. */
+                        if (model->input_guide.choose_files && model->import_line == NULL &&
+                            nk_ui_button(ui, PLAYER_UI_ID_DISC_CHOOSE_FILES,
+                                         NK_UI_STR(FLOW_INPUT_CHOOSE_FILES), 0u)) {
+                            result = disc_op(PLAYER_UI_DISC_CHOOSE_FILES);
                         }
                     } else if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CHOOSE_ANOTHER),
                                             NK_UI_BUTTON_PRIMARY)) {

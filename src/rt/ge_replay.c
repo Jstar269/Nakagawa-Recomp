@@ -501,6 +501,7 @@ static uint32_t replay_run(const GeCaptureFixture *fixture, uint32_t index) {
             .pc = fixture->list_addrs[index],
             .resume = (run->flags & GE_CAPTURE_RUN_RESUME) != 0,
             .signal_stacks = g_ge_signal_stack_limit,
+            .signal = g_ge_signal_state,
             .first = { .stall = run->end_addr ? run->end_addr : run->stall_addr },
         };
         GeThreadResult result;

@@ -113,6 +113,7 @@ def sha256_file(path: Path) -> str:
 
 # Project files the translator imports or reads (#5696). Codegen and the planner have their
 # own digests. test_package_cache walks the imports and records reads during translation.
+# The test lists imports left out on purpose and explains why.
 # Keep PACKAGE_ANALYZER_SOURCES in src/core/nk_title_manifest.c in the same order.
 ANALYZER_SOURCES = (
     "tools/analyze.py", "tools/analyze_cfg.py", "tools/build_profile.py", "tools/code_capture.py",
@@ -900,6 +901,50 @@ def _path_key(path: Path) -> str:
     return os.path.normcase(os.path.normpath(str(path)))
 
 
+# Windows refuses to rename a folder while any file inside it is open, and an
+# antivirus scan of the package executable that was just copied holds such a
+# handle for a moment (#308 sweep: "[WinError 5] Access is denied" on the final
+# rename of an otherwise valid package). The rename is retried for about ten
+# seconds before the build stops with a named boundary; no other error retries, and
+# no other system refuses the rename for this reason.
+FOLDER_RENAME_RETRY_DELAYS_S: tuple[float, ...] = (
+    (0.1, 0.25, 0.5, 1.0, 2.0, 2.0, 2.0, 2.0) if os.name == "nt" else ()
+)
+
+
+class FolderInUseError(Exception):
+    """Another program still had a file of the folder open when the retries ended."""
+
+
+def _is_transient_folder_lock(exc: OSError) -> bool:
+    # [WinError 5] access denied and [WinError 32] sharing violation: another
+    # process (an antivirus scan, an indexer) has a file inside the folder open.
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+
+
+def replace_folder(source: Path, target: Path, *,
+                   sleeper: Callable[[float], object] | None = None,
+                   delays: Iterable[float] | None = None) -> None:
+    """Rename a package folder, riding out a program that has one of its files open."""
+    if sleeper is None:
+        sleeper = time.sleep
+    schedule = FOLDER_RENAME_RETRY_DELAYS_S if delays is None else tuple(delays)
+    for delay in (*schedule, None):
+        try:
+            os.replace(source, target)
+            return
+        except OSError as exc:
+            if not schedule or not _is_transient_folder_lock(exc):
+                raise
+            if delay is None:
+                raise FolderInUseError(
+                    "Windows kept the new package folder in use, so it "
+                    "could not be moved into place (an antivirus scan of the new files can do "
+                    f"this). Wait a moment, then build again. Detail: {exc}"
+                ) from exc
+            sleeper(delay)
+
+
 def prune_cache(
     cache_root_path: Path | str,
     *,
@@ -1684,6 +1729,21 @@ def ambient_enhancement_package(environment: Mapping[str, str] | None = None) ->
         location = _locate_make_codegen_input(env, variable, option)
         if location is not None:
             return location[0]
+    return None
+
+
+def ambient_port_sources(environment: Mapping[str, str] | None = None) -> str | None:
+    """Where an environment names a port's own C files (NK_PORT_SOURCES, NK_PORT_API), or None.
+
+    The Makefile links them into every title it builds (#3400). A package's identity doesn't know
+    them, so the package route refuses them: a build with a port's code would else be kept, and
+    started, as the plain one. A value that only Make can work out counts as named.
+    """
+    env = os.environ if environment is None else environment
+    for variable in ("NK_PORT_SOURCES", "NK_PORT_API"):
+        setting = _make_setting(env, variable)
+        if setting.computed or setting.value.strip():
+            return variable
     return None
 
 
@@ -2498,7 +2558,7 @@ def validate_package_cache(
         return False, "package cache codegen options are invalid"
     if require_authentic and any(
         field in cache["codegen_options"]
-        for field in ("enhancement_package_id", "enhancement_package_epoch", "code_hook_package_id")
+        for field in ("enhancement_package_id", "enhancement_package_epoch", "code_hook_package_id", "cheat_stock_sha256")
     ):
         return False, "the package in the authentic package folder is an enhanced build"
     compatibility = cache.get("runtime_abi_compatibility")
@@ -2810,53 +2870,94 @@ def shared_build_root(user_data_root: Path | str, repository_root: Path | str) -
     return root.joinpath(*SHARED_BUILD_ROOT_PARTS, f"fonts-{digest.hexdigest()[:32]}")
 
 
+def _helper_is_whole(tool: Path) -> bool | None:
+    """None means absent. Only a copy we found can be damaged."""
+    try:
+        info = tool.stat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    if stat.S_ISDIR(info.st_mode):
+        raise IsADirectoryError(str(tool))
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        return False
+    try:
+        with (tool.parent / _FOLDER_RECORD).open("rb") as record:
+            size, _, digest = record.read(96).partition(b" ")
+        return (size == str(info.st_size).encode("ascii") and len(digest) == 64
+                and digest == sha256_file(tool).encode("ascii"))
+    except OSError:
+        return False
+
+
 def find_or_build_helper_tool(name: str, key: str, repository_root: Path | str,
                               user_data_root: Path | str | None,
-                              build: Callable[[Path, Path], None]) -> Path:
-    """A small C program the Python tools run, ``nk_decrypt`` or ``nk_disc_expand``, built once.
-
-    It is built in the player's data folder, as the user may not be able to write to the program's
-    own (#5697). One already in the program's ``build`` folder is used from there; without a data
-    folder, as in the tests, it is built there. ``key`` is a digest of what the tool is made from
-    and names its folder, so a tool found there is the finished one. ``build`` gets an empty
-    folder for its own files and the path to write the tool to. Only the finished tool is renamed
-    into place, so two commands that build it at once never start half of one.
-    """
+                              build: Callable[[Path, Path], None], *, failed: Path | None = None) -> Path:
+    """Check a helper built from these sources, or build it in the writable cache (#6023)."""
     place = Path(f"{name}-{key[:32]}", name + (".exe" if os.name == "nt" else ""))
-    tool = Path(repository_root) / "build" / place
-    if tool.is_file():
-        return tool
+    packaged = Path(repository_root) / "build" / place
+    tool = packaged
     if user_data_root is not None:
         root = Path(user_data_root).expanduser().resolve(strict=False)
         tool = root.joinpath(*SHARED_BUILD_ROOT_PARTS, "tools", place)
-        if tool.is_file():
-            return tool
-    tool.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="making-", dir=tool.parent,
+    whole = _helper_is_whole(tool) if tool != failed else False
+    if whole:
+        return tool
+    if whole is None and packaged != tool and failed is None:
+        whole = _helper_is_whole(packaged)
+        if whole:
+            return packaged
+    if failed is not None:
+        print(f"Rebuilding {name} because it could not start.", file=sys.stderr)
+    elif whole is False:
+        print(f"Rebuilding {name} because its saved copy could not be verified.", file=sys.stderr)
+    tool.parent.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="making-", dir=tool.parent.parent,
                                      ignore_cleanup_errors=True) as staging:
         # The compiler's linker can't read every folder name on Windows (#5618).
         work = plain_names.NAMES.name(Path(staging))
-        built = work / tool.name
+        ready = work / "ready"
+        ready.mkdir()
+        built = ready / tool.name
         build(work, built)
+        size = built.stat().st_size
+        if not size:
+            raise RuntimeError(f"The compiler made an empty {name}.")
+        record = ready / _FOLDER_RECORD
+        record.write_bytes(f"{size} {sha256_file(built)}".encode("ascii"))
         for attempts_left in range(20, -1, -1):
             try:
-                # Not os.replace: on Windows a process that opens the tool while it is replaced is
-                # refused. A tool that is there already is the finished one, and rename keeps it.
-                # Elsewhere rename replaces it, which is fine: both were made from the same sources,
-                # and whoever has the old one open keeps it.
-                os.rename(built, tool)
-                break
-            except FileExistsError:
+                # Publish the tool and its record together. Keep a verified winner.
+                try:
+                    os.rename(ready, tool.parent)
+                except OSError:
+                    if not tool.parent.is_dir():
+                        raise
+                    if tool != failed and _helper_is_whole(tool):
+                        return tool
+                    # Replace only these two files. An interrupted repair fails verification.
+                    if built.exists():
+                        os.replace(built, tool)
+                    os.replace(record, tool.parent / _FOLDER_RECORD)
                 break
             except PermissionError:
-                # Windows: another command put the same tool there and runs it, or a scanner
-                # still holds the new file.
-                if tool.is_file():
-                    break
+                # Windows: a scanner may still hold the new file.
                 if not attempts_left:
                     raise
                 time.sleep(0.1)
+    if not _helper_is_whole(tool):
+        raise RuntimeError(f"The rebuilt {name} could not be verified.")
     return tool
+
+
+def run_helper_tool(tool: Path, arguments: list[str], rebuild: Callable[[], Path],
+                    **options: Any) -> subprocess.CompletedProcess[str]:
+    """Only a failed start gets a second try. An exit status belongs to the caller."""
+    try:
+        return subprocess.run([str(tool), *arguments], capture_output=True, text=True, **options)
+    except OSError:
+        return subprocess.run([str(rebuild()), *arguments], capture_output=True, text=True, **options)
 
 
 def object_cache_root(user_data_root: Path | str) -> Path:

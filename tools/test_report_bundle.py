@@ -148,24 +148,47 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(rb.redact_text('audio: on "x"', rb.Identity(user_names=("device",))),
                          'audio: on "<device>"')
 
+    def vectors(self, table_name: str, columns: int) -> list[list[str]]:
+        """The rows of a table of strings in tests/native/test_player_state.c."""
+        source = (ROOT / "tests/native/test_player_state.c").read_text(encoding="utf-8")
+        table = re.search(table_name + r"\[\] = \{\n(.*?)\n\};", source, re.S)
+        assert table is not None
+        body = re.sub(r"^ */\*.*\*/\n", "", table.group(1), flags=re.M)
+        literal = r'"(?:[^"\\]|\\.)*"'
+        row = r"\s*\{" + r",\s+".join([f"({literal})"] * columns) + r"\},"
+        rows = re.findall(row, body)
+        self.assertEqual(re.sub(row, "", body).strip(), "")
+        return [[ast.literal_eval(item) for item in found] for found in rows]
+
     def test_shared_name_vectors(self) -> None:
         """#5038, #4648: the vectors in tests/native/test_player_state.c (k_report_name_vectors),
         which Copy details and the report link pass too: one name rule for both redactors, and
         the redaction's own <path>, <user> and <host> kept whatever the names are."""
-        source = (ROOT / "tests/native/test_player_state.c").read_text(encoding="utf-8")
-        table = re.search(r"k_report_name_vectors\[\] = \{\n(.*?)\n\};", source, re.S)
-        assert table is not None
-        literal = r'"(?:[^"\\]|\\.)*"'
-        rows = re.findall(r"^\s*\{(%s), (%s), (%s), (%s)\},$" % ((literal,) * 4),
-                          table.group(1), re.M)
-        self.assertEqual(len(rows), len(table.group(1).splitlines()))
+        rows = self.vectors("k_report_name_vectors", 4)
         self.assertGreaterEqual(len(rows), 9)
-        for row in rows:
-            user, host, text, expected = (ast.literal_eval(item) for item in row)
+        for user, host, text, expected in rows:
             identity = rb.Identity(user_names=(user,) if user else (),
                                    host_names=(host,) if host else ())
             with self.subTest(user=user, host=host, text=text):
                 self.assertEqual(rb.redact_text(text, identity), expected)
+
+    def test_shared_path_vectors(self) -> None:
+        """#5960: k_report_path_vectors in the same file. The folders below ~ and the text after a
+        path stay, and no name does. As a value and as a log quotes it in JSON."""
+        rows = self.vectors("k_report_path_vectors", 5)
+        self.assertGreaterEqual(len(rows), 45)
+        for row in rows:
+            home, user, host, text, expected = (
+                item.replace("@U", USERS).replace("@H", HOMEDIR).replace("@D", "One" + "Drive").replace("@B", BS)
+                for item in row)
+            identity = rb.Identity(home_dirs=(home,) if home else (),
+                                   user_names=(user,) if user else (),
+                                   host_names=(host,) if host else ())
+            with self.subTest(home=home, text=text):
+                shown = rb.redact_text(text, identity)
+                self.assertEqual(shown, expected)
+                if text.startswith("{"):
+                    self.assertEqual(json.loads(shown), rb._redact_json(json.loads(text), identity))
 
     def test_sensitive_json_values_are_removed_regardless_of_container_shape(self) -> None:
         marker = "SYNTHETIC-" + "REDACTION-MARKER"
@@ -217,6 +240,42 @@ class RedactionTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=False):
             identity = rb.Identity.from_environment()
         self.assertIn(f"Z:\\{USERS}\\DriveUser", identity.home_dirs)
+
+    def test_a_home_behind_a_link_is_hidden_in_both_spellings(self) -> None:
+        """Some Linux systems link /home to /var/home: HOME says one spelling, a resolved path in a
+        log another. The account name differs from the folder's, so only the folder rule can hide it."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            real = base / "behind" / "quillfern"
+            real.mkdir(parents=True)
+            try:
+                (base / "people").symlink_to(base / "behind", target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"this host does not let a test make a link: {exc}")
+            home = base / "people" / "quillfern"
+            env = {"HOME": str(home), "USERPROFILE": str(home)}
+            with mock.patch.dict(os.environ, env):
+                identity = rb.Identity.from_environment()
+            for spelling in (home, real):
+                with self.subTest(spelling=spelling.parent.name):
+                    text = f"opened {spelling}{os.sep}x.log"
+                    self.assertEqual(rb.redact_text(text, identity), f"opened ~{os.sep}x.log")
+                    shown = json.dumps(rb._redact_json({"data": str(spelling / "data")}, identity))
+                    self.assertNotIn("quillfern", shown)
+                    # A neighbour whose name is longer is another folder: it never becomes "~anne".
+                    self.assertNotIn("~anne", rb.redact_text(f"{spelling}anne{os.sep}x", identity))
+
+    @unittest.skipIf(os.name == "nt", "a POSIX root as the home folder")
+    def test_no_home_or_a_root_home_leaves_other_paths_readable(self) -> None:
+        text = "opened /srv/games/x.log"
+        for home in (None, "", "/", "//", ".", "/srv/synthetic-missing-home"):
+            with self.subTest(home=home), mock.patch.dict(os.environ):
+                os.environ.pop("USERPROFILE", None)
+                os.environ.pop("HOME", None)
+                if home is not None:
+                    os.environ["HOME"] = home
+                homes = rb.Identity.from_environment().home_dirs
+                self.assertEqual(rb.redact_text(text, rb.Identity(home_dirs=homes)), text)
 
     def test_short_home_dir_is_not_redacted_and_windows_drive_is_case_insensitive(self) -> None:
         """Too-short paths must not corrupt logs, while custom Windows drives must match any case."""
@@ -537,6 +596,20 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(rb._redact_json(said, who), {
             "by": "<user>", "log": 'audio: playing on "<device>" (the system\'s default output)'})
 
+    def test_settings_and_a_log_that_quotes_them_stay_valid_json(self) -> None:
+        """#5960: a path right before a quote mark, an escaped line break and a folder below the
+        user folder. The settings are in the report, and the line in the log reads the same."""
+        said = {"last": f'cannot open "D:{BS}Morgan{BS}x"\n{USER} at {WIN_HOME}{BS}AppData{BS}Local'}
+        quoted = json.dumps(said)
+        (self.fx.config / "settings.json").write_text(quoted, encoding="utf-8")
+        (self.fx.logs / "player-output.txt").write_text(quoted + "\nlast line\n", encoding="utf-8")
+        plan = build(self.fx.inputs())
+        entries = {entry.arcname: entry.data.decode("utf-8") for entry in plan.entries}
+        shown = {"last": f'cannot open "<path>"\n<user> at ~{BS}AppData{BS}Local'}
+        self.assertEqual(json.loads(entries["settings/settings.json"]), shown)
+        line, last = entries["logs/player-output.txt"].splitlines()
+        self.assertEqual((json.loads(line), last), (shown, "last line"))
+
     def test_keys_that_become_equal_are_all_kept(self) -> None:
         self.assertEqual(rb._redact_json({"D:/one": 1, "E:/two": 2, "F:/three": [None, 2.5, True]}, IDENTITY),
                          {"<path>": 1, "<path> (2)": 2, "<path> (3)": [None, 2.5, True]})
@@ -567,7 +640,7 @@ class BundleTests(unittest.TestCase):
         plan = rb.build_plan(self.fx.inputs(), identity, ROOT, now=NOW, doctor=no_doctor,
                              gpu=lambda: ["game GPU"], memory=lambda: None)
         about = next(e for e in plan.entries if e.arcname == "about.txt").data.decode()
-        self.assertIn("your account name as <user> and this PC's\n", about)
+        self.assertIn("your account name as <user> and this device's\n", about)
         self.assertIn("name as <host>. Game files, saves, dumps, traces and keys", about)
         self.assertIn("Title name: ", about)
         self.assertIn("GPU and driver: <user> GPU\n", about)
@@ -614,6 +687,58 @@ class BundleTests(unittest.TestCase):
                 self.assertRegex(about, r"player-output.txt .*last written 2026-11-02 12:29:24Z")
                 self.assertRegex(about, r"developer-log.txt .*last written 2026-11-02 12:29:14Z")
                 self.assertEqual(about.count("older than the package"), 2 if age < 10 else 1)
+
+    @staticmethod
+    def mark_line(problem: str, seconds: int, mode: str = "authentic") -> str:
+        """The line gui.c writes, from its own format, so the two sides cannot drift apart."""
+        source = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        found = re.search(r'#define PAUSE_MARK_FORMAT [^"]*"([^"]+)"', source)
+        assert found is not None, "gui.c's PAUSE_MARK_FORMAT was not found"
+        return str(found.group(1).removesuffix(chr(92) + "n").replace("%llu", "%u")
+                   % (problem, 2026, 11, 2, 12, 5, 9, seconds * 1000 + 7, seconds * 60, mode))
+
+    def test_about_lists_the_marked_problems_first(self) -> None:
+        """#3404: a moment the player marked from the pause menu leads the report, although the log
+        that holds it is too long to be kept whole."""
+        def about() -> str:
+            with self.written(build(self.fx.inputs())) as archive:
+                self.assertEqual(archive.namelist()[0], "about.txt")
+                return archive.read("about.txt").decode()
+
+        self.assertNotIn("marked", about())
+        last = self.fx.logs / "game-TEST00001-last.txt"
+        first = self.mark_line("audio", 20)
+        last.write_text("\n".join([
+            "boot", first, *["frame"] * (rb.MAX_LOG_BYTES // 6 + 40_000),
+            self.mark_line("video", 3723, "enhanced"), f"guest says {first}",
+            first.replace("audio", f"audio {USER}"), first + " tail", ""]), encoding="utf-8")
+        (self.fx.logs / "game-TEST00001-prev.txt").write_bytes(
+            (self.mark_line("input", 61, "ace") + "\r\n" + self.mark_line("other", 62) + "\r\n").encode("utf-16"))
+        (self.fx.logs / "game-TEST00002-last.txt").write_text(first + "\n", encoding="utf-8")
+        with self.written(build(self.fx.inputs())) as archive:
+            text = archive.read("about.txt").decode()
+            self.assertNotIn(first.encode(), archive.read("logs/game-TEST00001-last.txt").splitlines(),
+                             "the log's tail no longer holds the first mark")
+        section = text[text.index("Problems marked in the game:"):text.index("Report format:")]
+        self.assertEqual(section.splitlines(), [
+            "Problems marked in the game:",
+            "  logs/game-TEST00001-last.txt",
+            "    2026-11-02 12:05:09Z  Sound  0:00:20 into the run, VBLANK 1200, Authentic",
+            "    2026-11-02 12:05:09Z  Picture  1:02:03 into the run, VBLANK 223380, Enhanced",
+            "  logs/game-TEST00001-prev.txt",
+            "    2026-11-02 12:05:09Z  Controls  0:01:01 into the run, VBLANK 3660, Ace",
+            "    2026-11-02 12:05:09Z  Something else  0:01:02 into the run, VBLANK 3720, Authentic",
+            "",
+        ])
+
+    def test_about_counts_the_marks_past_its_list(self) -> None:
+        (self.fx.logs / "game-TEST00001-last.txt").write_text(
+            "".join(self.mark_line("audio", n) + "\n" for n in range(rb.MAX_MARKS_LISTED + 3)), encoding="utf-8")
+        with self.written(build(self.fx.inputs())) as archive:
+            text = archive.read("about.txt").decode()
+        self.assertEqual(text.count("into the run"), rb.MAX_MARKS_LISTED)
+        self.assertIn("    3 earlier not listed\n", text)
+        self.assertIn(f"0:00:{rb.MAX_MARKS_LISTED + 2} into the run", text, "the newest marks are the ones listed")
 
     def test_about_does_not_infer_age_from_a_directory_or_another_title(self) -> None:
         self.fx.package.unlink()
@@ -699,6 +824,33 @@ class BundleTests(unittest.TestCase):
                 data = archive.read(info).lower()
                 self.assertNotIn(b"synthetic nickname 7", data, info.filename)
                 self.assertNotIn(b"secret-token-value", data, info.filename)
+
+    def test_a_session_recording_is_named_by_the_log_and_never_included(self) -> None:
+        # Session recording (#4969): the file holds what the player pressed and typed.
+        name = "TEST00001-20261223-120000.nkrec"
+        recordings = self.fx.logs / "recordings"
+        recordings.mkdir()
+        (recordings / name).write_text("NKREC v=1\nNKANSW typed-text\n", encoding="utf-8")
+        (self.fx.logs / "developer-log.txt").write_text(
+            f"runtime: session recording {name}: whole, 27 bytes\n", encoding="utf-8")
+        plan = build(self.fx.inputs())
+        with self.written(plan) as archive:
+            self.assertIn(name.encode(), archive.read("logs/developer-log.txt"))
+            self.assertIn(b"whole, 27 bytes", archive.read("logs/developer-log.txt"))
+            for info in archive.infolist():
+                self.assertNotIn(".nkrec", info.filename)
+                data = archive.read(info)
+                for private in (b"typed-text", b"SAVE-MARKER", WIN_HOME.encode(), POSIX_HOME.encode()):
+                    self.assertNotIn(private, data, info.filename)
+            self.assertIsNotNone(rb.exclusion_reason(name))
+        # Its lines are plain text: a log that holds one of any kind is left out, without the first line too.
+        for kind in ("NKREC", "NKPAD", "NKANSW", "NKDLG", "NKCLK", "NKCKPT", "NKREC_END"):
+            with self.subTest(kind):
+                (self.fx.logs / "game-TEST00001-prev.txt").write_text(
+                    f"a log line\n{kind} typed-text\n", encoding="utf-8")
+                with self.written(build(self.fx.inputs())) as archive:
+                    for info in archive.infolist():
+                        self.assertNotIn(b"typed-text", archive.read(info), info.filename)
 
     def test_a_binary_renamed_to_a_log_is_skipped(self) -> None:
         (self.fx.logs / "game-TEST00001-prev.txt").write_bytes(b"~PSP\x00\x00" + bytes(range(256)))
@@ -986,6 +1138,8 @@ class BundleTests(unittest.TestCase):
             return str(next(e for e in plan.entries if e.arcname == "about.txt").data, "utf-8")
 
         text = about("on battery, 54% charged", ["144 Hz", "60 Hz"])
+        self.assertEqual(text.count("\nDisplay refresh rate:"), 1)
+        self.assertEqual(text.count("\nPower:"), 1)
         self.assertIn("\nDisplay refresh rate: 144 Hz, 60 Hz\nPower: on battery, 54% charged\n", text)
         self.assertIn("\nDisplay refresh rate: unknown\nPower: unknown\n", about("unknown", []))
 

@@ -46,6 +46,8 @@ static uint64_t media_vtime_us(void) { return s_media_vtime_us; }
 #define sched_vtime_us media_vtime_us
 #include "mpeg.c"
 #undef sched_vtime_us
+#include "ace.h"          /* movie captions */
+#include "vfpu_tables.h"  /* sr_vfpu_sha256 */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3092,6 +3094,29 @@ static void test_mpeg_ycbcr_recorded_colours(void) {
               ycbcr_planes_hash(480u, 272u) == bytes,
           "ycbcr-rec: a mode-2 picture is named by its bytes for the A/V time");
     sr_hle_test_psmf_av_enable(-1);
+    /* Movie provenance (#2111) of a mode-2 conversion: the picture is not in guest memory, so no plane
+     * pointer names its rows and a conversion always starts at its first row. It is noted as a picture of
+     * its own, and the same rows put right below do not make that note grow, as a mode-1 strip's next
+     * rows would (test_movie_provenance_mpeg_csc). */
+    enum { RC_PITCH = 512u * 4u, RC_STRIP = 16u };
+    SrMoviePicture pic;
+    CHECK(memcmp(SR_HOST(RC_DEST), SR_HOST(RC_DEST + RC_STRIP * RC_PITCH), 480u * 4u) != 0,
+          "ycbcr-rec: rows 0 and 16 of the converted picture differ");
+    sr_movie_set_tracking(1);
+    set_range(RC_RANGE, 0, 0, 480, (int32_t)RC_STRIP);
+    const uint64_t noted = sr_movie_clock();
+    CHECK(guest_mpeg_import(NID_CSC, RC_DESC, RC_BUF, RC_RANGE, 512u, RC_DEST) == 0u &&
+              sr_movie_find_pixel(RC_DEST, 512u, 3u, &pic, NULL, NULL) && pic.addr == RC_DEST &&
+              pic.width == 480u && pic.height == RC_STRIP && pic.owner == RC_DESC && pic.seq == noted + 1u,
+          "ycbcr-rec: a conversion of a mode-2 buffer is noted as a movie picture at the destination");
+    CHECK(guest_mpeg_import(NID_CSC, RC_DESC, RC_BUF, RC_RANGE, 512u, RC_DEST + RC_STRIP * RC_PITCH) == 0u &&
+              memcmp(SR_HOST(RC_DEST), SR_HOST(RC_DEST + RC_STRIP * RC_PITCH), 480u * 4u) == 0 &&
+              sr_movie_find_pixel(RC_DEST, 512u, 3u, &pic, NULL, NULL) && pic.height == RC_STRIP &&
+              sr_movie_find_pixel(RC_DEST + RC_STRIP * RC_PITCH, 512u, 3u, &pic, NULL, NULL) &&
+              pic.addr == RC_DEST + RC_STRIP * RC_PITCH && pic.height == RC_STRIP && pic.first == noted + 2u,
+          "ycbcr-rec: the top rows of a mode-2 picture again, right below, are a note of their own");
+    sr_movie_set_tracking(0);
+    set_range(RC_RANGE, 0, 0, 480, 272);
     /* A game keeps its mode-2 buffer for the next movie: the new handle knows no Init for it. */
     CHECK(mpeg_delete(RC_DESC) == 0u && mpeg_create(RC_DESC, RC_DATA, 0x10000u, 0, 512u, 0, 0) == 0 &&
               guest_mpeg_import(NID_DECODE_MODE, RC_DESC, RC_MODE, 0u, 0u, 0u) == 0u &&
@@ -4110,6 +4135,11 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     return -1;
 }
 
+int iso_is_folder(const char *guest_path) {
+    (void)guest_path;
+    return 0;
+}
+
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     if (s_player_image && lba == 0u && dst && offset < s_player_image_size) {
         uint32_t n = s_player_image_size - offset;
@@ -4126,12 +4156,19 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     return -1;
 }
 
+void iso_set_overlay(IsoOverlay overlay) { (void)overlay; }   /* no package patches a file here */
+
 uint32_t iso_physical_lba(uint32_t lba_or_token) { return lba_or_token; }
 
 int iso_sector_count(uint32_t *out_sectors) {
     (void)out_sectors;
     return -1;
 }
+
+int iso_init(void) { return -1; }
+void iso_mods_state(IsoModsState *out) { memset(out, 0, sizeof(*out)); }
+int iso_mods_lost(char mod[256]) { (void)mod; return 0; }
+int iso_mods_keep_disc_file(const char *usrdir_path) { (void)usrdir_path; return 1; }
 
 /* scePsmfPlayer NIDs and results (public PSP NIDs; same values the executable HLE harness
  * enters). */
@@ -5139,7 +5176,7 @@ static void test_player_play_mode_pace(void) {
 /* Movie provenance (#2111, ge_shared.h) on the PSMF player's video output: with tracking on (the
  * movie upscaler's switch), each picture scePsmfPlayerGetVideoData writes is noted where it landed,
  * with its stride, format, size and the player's handle; a buffer behind a swizzled VRAM view is
- * not; deleting the player forgets its pictures; with tracking off nothing is noted. Noting writes
+ * noted at its address in that view, and not found at the plain one; deleting the player forgets its pictures; with tracking off nothing is noted. Noting writes
  * nothing: the picture changes exactly the display buffer's bytes either way. */
 static void test_movie_provenance_psmf_player(void) {
     if (!sr_h264_backend_available()) {
@@ -5169,15 +5206,17 @@ static void test_movie_provenance_psmf_player(void) {
                   "movie-provenance: the picture changes exactly the display buffer's bytes");
             SrMoviePicture pic;
             uint32_t x = 99u, y = 99u;
-            const uint32_t canon = sr_vram_cpu_address(k_vram_dests[d].base);
+            const uint32_t canon = sr_movie_address(k_vram_dests[d].base);
             const int found = sr_movie_find_pixel(canon, 64u, 3u, &pic, &x, &y);
-            const int want = tracking && !k_vram_dests[d].swizzled;
+            const int want = tracking;
             if (found != want)
                 fprintf(stderr, "  movie provenance %s (tracking %d): found=%d want=%d\n",
                         k_vram_dests[d].name, tracking, found, want);
             CHECK(found == want, want ? "movie-provenance: the picture is noted where it landed"
-                                      : tracking ? "movie-provenance: a picture behind a swizzled view is not noted"
-                                                 : "movie-provenance: nothing is noted with tracking off");
+                                      : "movie-provenance: nothing is noted with tracking off");
+            CHECK(!k_vram_dests[d].swizzled ||
+                      !sr_movie_find_pixel(sr_vram_cpu_address(k_vram_dests[d].base), 64u, 3u, NULL, NULL, NULL),
+                  "movie-provenance: a picture behind a swizzled view is not found at the plain address");
             if (found) {
                 CHECK(x == 0u && y == 0u && pic.addr == canon && pic.stride == 64u && pic.fmt == 3u &&
                           pic.width == 64u && pic.height == 64u && pic.owner == AV_PLAYER && pic.seq > clock,
@@ -5201,9 +5240,84 @@ static void test_movie_provenance_psmf_player(void) {
     free(image);
 }
 
+/* Movie captions (contract section 10.28) on the same output: with a file that names this movie by
+ * its header's digest the first picture shows its words, and guest memory holds byte for byte what
+ * it holds without the file. Deleting the player takes the words away. */
+static int caption_at(uint32_t addr, const char *want) {
+    const char *words = ace_captions_words(sr_movie_frame_caption(addr, 64u, 3u));
+    return want ? words && strcmp(words, want) == 0 : !words;
+}
+
+static void test_movie_captions_psmf_player(void) {
+    if (!sr_h264_backend_available()) {
+        media_skip("PSMF movie captions need an H.264 backend\n");
+        return;
+    }
+    uint32_t size = 0;
+    uint8_t *image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
+    if (!image) { CHECK(0, "movie captions stream builds"); return; }
+    const size_t arena_bytes = (size_t)GUEST_VRAM_PREFIX_BYTES + ARENA_BYTES;
+    uint8_t digest[32], *plain = (uint8_t *)malloc(arena_bytes);
+    int same = 0;
+    if (!plain) { CHECK(0, "movie captions: memory for the arena's copy"); free(image); return; }
+    char hex[65], file[256], why[128];
+    sr_vfpu_sha256(image, 2048u, digest);
+    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    const int length = snprintf(file, sizeof(file), "nakagawa-captions 1\nmovie %s\n0 0 Synthetic words\n1 2 Next\n", hex);
+    av_latch_mpeglog();
+    s_player_image = image;
+    s_player_image_size = size;
+    for (int pass = 0; pass < 2; pass++) {
+        lc_prepare_guest();
+        CHECK(ace_captions_load(pass ? file : NULL, (size_t)length, why, sizeof(why)) == pass,
+              "movie-captions: the synthetic file loads");
+        sr_movie_set_tracking(ace_captions_on());
+        vram_fill_sentinel();
+        MEM_W32(AV_VIDEO + 0, 64u);
+        MEM_W32(AV_VIDEO + 4, k_vram_dests[0].base);
+        CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 &&
+                  lc_play_first_picture(AV_PLAYER) && vram_changed_bytes() == 64u * 64u * 4u,
+              "movie-captions: the first picture plays");
+        const uint32_t first = k_vram_dests[0].base;
+        CHECK(caption_at(first, pass ? "Synthetic words" : NULL),
+              "movie-captions: the first picture shows its words, and only with the file");
+        /* #3401. Pause behaviour from pspautotests playmode.expected, as in
+         * test_paused_player_holds_its_picture. Captions are host presentation only. */
+        uint32_t pts;
+        const char *next = pass ? "Next" : NULL;
+        CHECK(pause_step(GUEST_BUF, 64u, &pts) && pts == av_video_pts(1) &&
+                  caption_at(first, pass ? "Synthetic words" : NULL) && caption_at(GUEST_BUF, next),
+              "movie-captions: decoding ahead leaves the displayed picture alone");
+        CHECK(guest_mpeg_import(AV_NID_CHANGE_PLAY_MODE, AV_PLAYER, 3u, 1u, 0, 0) == 0 &&
+                  pause_step(PAUSE_BUF_B, 64u, &pts) && pts == av_video_pts(1) && caption_at(PAUSE_BUF_B, next),
+              "movie-captions: a paused picture keeps its cue in another buffer");
+        CHECK(guest_mpeg_import(AV_NID_CHANGE_PLAY_MODE, AV_PLAYER, 0u, 1u, 0, 0) == 0 &&
+                  pause_step(GUEST_BUF, 64u, &pts) && pts == av_video_pts(2) && caption_at(GUEST_BUF, next) &&
+                  pause_step(first, 64u, &pts) && pts == av_video_pts(3) && caption_at(first, NULL) &&
+                  caption_at(GUEST_BUF, next), "movie-captions: resume ends the cue on picture 3 only");
+        CHECK(guest_mpeg_import(AV_NID_RELEASE, AV_PLAYER, 0, 0, 0, 0) == 0 &&
+                  lc_play_first_picture(AV_PLAYER) && caption_at(first, pass ? "Synthetic words" : NULL) &&
+                  caption_at(GUEST_BUF, NULL), "movie-captions: restart forgets old buffers");
+        /* The whole fixture arena, VRAM and RAM, as the first pass left it. */
+        if (pass) same = memcmp(plain, g_mem - GUEST_VRAM_PREFIX_BYTES, arena_bytes) == 0;
+        else memcpy(plain, g_mem - GUEST_VRAM_PREFIX_BYTES, arena_bytes);
+        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0 && caption_at(first, NULL),
+              "movie-captions: a deleted player shows nothing");
+    }
+    free(plain);
+    CHECK(same, "movie-captions: guest memory is the same with and without captions");
+    sr_movie_set_tracking(0);
+    (void)ace_captions_load(NULL, 0u, NULL, 0u);
+    s_player_image = NULL;
+    s_player_image_size = 0;
+    free(image);
+}
+
 /* Movie provenance (#2111) on sceMpegAvcCsc: an 8888 conversion notes the w x h picture at the
- * destination, with the context's handle; a 16-bit conversion, whose 32-pixel blocks lie 64 pixels
- * apart, notes nothing; overwriting one pixel of the picture ends its note; sceMpegDelete forgets
+ * destination, with the context's handle; four conversions of 16 rows that are the picture, each
+ * below the last in the decoded planes and at the destination, make one note; rows put elsewhere,
+ * the top rows again, another column (its next rows too) or another buffer are notes of their own;
+ * a 16-bit conversion, whose 32-pixel blocks lie 64 pixels apart, notes nothing; overwriting one pixel of the picture ends its note; sceMpegDelete forgets
  * the context's pictures. */
 static void test_movie_provenance_mpeg_csc(void) {
     enum {
@@ -5225,6 +5339,11 @@ static void test_movie_provenance_mpeg_csc(void) {
     CHECK(mpeg_create(MC_DESC, MC_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "movie-csc: the context is created");
     Mpeg *ctx = mpeg_find(MC_DESC);
     if (!ctx) { CHECK(0, "movie-csc: the context is found"); sr_movie_set_tracking(0); return; }
+    static const char track[] = "nakagawa-captions 1\nmovie "
+        "0000000000000000000000000000000000000000000000000000000000000000\n0 0 First\n";
+    const uint8_t digest[32] = {0};
+    CHECK(ace_captions_load(track, sizeof(track) - 1u, NULL, 0), "movie-csc: the track loads");
+    ace_captions_movie(MC_DESC, digest);
     ctx->streamWidth = width;
     ctx->streamHeight = height;
     ctx->h264 = sr_h264_create();
@@ -5246,6 +5365,8 @@ static void test_movie_provenance_mpeg_csc(void) {
     MEM_W32(MC_INIT, 0u);
     CHECK(guest_mpeg_import(0xf0eb1125u, MC_DESC, MC_AU, MC_PTR, MC_INIT, 0u) == 0 && MEM_R32(MC_INIT) == 1u,
           "movie-csc: a picture decodes");
+    /* Advance the decoder's cue before converting the buffered planes (#3401). */
+    sr_movie_caption_picture(MC_DESC);
     MEM_W32(MC_RANGE, 0u); MEM_W32(MC_RANGE + 4u, 0u);
     MEM_W32(MC_RANGE + 8u, width); MEM_W32(MC_RANGE + 12u, height);
     const uint64_t clock = sr_movie_clock();
@@ -5255,12 +5376,121 @@ static void test_movie_provenance_mpeg_csc(void) {
     CHECK(sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.width == width &&
               pic.height == height && pic.owner == MC_DESC && pic.seq > clock,
           "movie-csc: the 8888 picture is noted at the destination with the context's handle");
+    const char *words = ace_captions_words(sr_movie_frame_caption(MC_DEST, 128u, 3u));
+    CHECK(words && !strcmp(words, "First"), "movie-csc: the buffered picture keeps its own cue");
+    /* In strips only the first conversion's header still names the planes the decoder wrote (#3401). */
+    uint32_t cue_planes[8];
+    for (uint32_t i = 0; i < 8u; i++) cue_planes[i] = MEM_R32(MC_YCBCR + 16u + 4u * i);
+    MEM_W32(MC_RANGE + 12u, 16u);
+    for (uint32_t row = 0; row < height; row += 16u) {
+        for (uint32_t i = 0; i < 8u; i++)
+            MEM_W32(MC_YCBCR + 16u + 4u * i, cue_planes[i] + row * (i < 4u ? 8u : 4u));
+        CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST + row * 512u) == 0,
+              "movie-csc: a strip with a cue converts");
+    }
+    for (uint32_t i = 0; i < 8u; i++) MEM_W32(MC_YCBCR + 16u + 4u * i, cue_planes[i]);
+    MEM_W32(MC_RANGE + 12u, height);
+    words = ace_captions_words(sr_movie_frame_caption(MC_DEST, 128u, 3u));
+    CHECK(sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == height && words &&
+              !strcmp(words, "First"), "movie-csc: a picture in strips keeps its first strip's cue");
+    /* A strip that names another cue: the picture has none, whatever the strips after it name. */
+    for (uint32_t i = 0; i < 3u; i++) {
+        const SrMovieRows rows = { MC_YCBCR + i * 128u, MC_YCBCR + (i + 1u) * 128u, height };
+        sr_movie_note_strip(MC_DESC, MC_DEST + i * 16u * 512u, 128u, 3u, width, 16u, &rows,
+                            pic.caption + (i == 1u));
+        CHECK(sr_movie_frame_caption(MC_DEST, 128u, 3u) == (i ? 0u : pic.caption),
+              "movie-csc: strips of two cues show none");
+    }
+    (void)ace_captions_load(NULL, 0u, NULL, 0u);
     MEM_W32(MC_DEST + (10u * 128u + 20u) * 4u, MEM_R32(MC_DEST + (10u * 128u + 20u) * 4u) ^ 1u);
     CHECK(!sr_movie_find_pixel(MC_DEST, 128u, 3u, NULL, NULL, NULL),
           "movie-csc: a picture with one pixel overwritten is no longer a movie frame");
     CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST) == 0 &&
               sr_movie_find_pixel(MC_DEST, 128u, 3u, NULL, NULL, NULL),
           "movie-csc: converting again notes the picture again");
+    /* The picture in strips. The range's y never selects source rows (PSP-MPEG-001), so a strip of the
+     * picture is made with y 0 and the header's plane pointers moved down to its rows. The picture's
+     * luma changes with every row, so rows from the wrong place show. */
+    enum { MC_PITCH = 128u * 4u, MC_STRIP = 16u, MC_BELOW = MC_DEST + 64u * 128u * 4u };
+    static uint8_t whole[64u * 128u * 4u];
+    uint32_t planes[8];
+    for (int i = 0; i < 8; i++) planes[i] = MEM_R32(MC_YCBCR + 16u + 4u * (uint32_t)i);
+    for (uint32_t y = 0; y < height; y++)
+        for (uint32_t x = 0; x < width; x++)
+            MEM_W8(planes[((x >> 4) & 1u) + 2u * (y & 1u)] + (x >> 5) * 8u * height + (y >> 1) * 16u + (x & 15u),
+                   (uint8_t)(40u + 2u * y + (x >> 3)));
+    CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST) == 0,
+          "movie-csc: the picture converts whole");
+    memcpy(whole, SR_HOST(MC_DEST), sizeof(whole));
+    CHECK(memcmp(whole, whole + MC_STRIP * MC_PITCH, width * 4u) != 0, "movie-csc: the fixture's strips differ");
+    memset(SR_HOST(MC_DEST), 0, sizeof(whole));
+    MEM_W32(MC_RANGE + 12u, MC_STRIP);
+    const uint64_t strips = sr_movie_clock();
+    for (uint32_t row = 0; row < height; row += MC_STRIP) {
+        for (int i = 0; i < 8; i++)
+            MEM_W32(MC_YCBCR + 16u + 4u * (uint32_t)i, planes[i] + row * (i < 4 ? 8u : 4u));
+        CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST + row * MC_PITCH) == 0,
+              "movie-csc: a strip converts");
+    }
+    int same = 1;
+    for (uint32_t y = 0; y < height; y++)
+        same = same && memcmp((const uint8_t *)SR_HOST(MC_DEST) + y * MC_PITCH, whole + y * MC_PITCH, width * 4u) == 0;
+    CHECK(same, "movie-csc: four strips are the picture a whole conversion makes");
+    CHECK(sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.addr == MC_DEST &&
+              pic.height == height && pic.first == strips + 1u && pic.seq == strips + 4u,
+          "movie-csc: four strips of a picture are one note");
+    /* The header still names the last strip's rows: put elsewhere, they are a note of their own. */
+    CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_BELOW) == 0 &&
+              sr_movie_find_pixel(MC_BELOW, 128u, 3u, &pic, NULL, NULL) && pic.height == MC_STRIP &&
+              sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == height,
+          "movie-csc: rows of the picture that do not follow the note's are a note of their own");
+    for (int i = 0; i < 8; i++) MEM_W32(MC_YCBCR + 16u + 4u * (uint32_t)i, planes[i]);
+    /* Moving only the range's y converts the top rows again and again: not a picture, so not one note. */
+    for (uint32_t row = 0; row < height; row += MC_STRIP) {
+        MEM_W32(MC_RANGE + 4u, row);
+        CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST + row * MC_PITCH) == 0 &&
+                  memcmp(SR_HOST(MC_DEST + row * MC_PITCH), whole, width * 4u) == 0,
+              "movie-csc: the range's y does not select source rows");
+    }
+    CHECK(sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == MC_STRIP,
+          "movie-csc: the top rows converted four times are not one picture");
+    /* Two whole columns, one under the other: the second does not continue the first's rows. */
+    MEM_W32(MC_RANGE + 4u, 0u); MEM_W32(MC_RANGE + 8u, 32u); MEM_W32(MC_RANGE + 12u, height);
+    CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST) == 0,
+          "movie-csc: the left half converts");
+    MEM_W32(MC_RANGE, 32u);
+    CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_BELOW) == 0 &&
+              sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == height &&
+              sr_movie_find_pixel(MC_BELOW, 128u, 3u, &pic, NULL, NULL) && pic.height == height,
+          "movie-csc: a note never grows past the decoded picture's rows");
+    /* The next rows of another column, right below in memory, are not the strip that follows: column 32
+     * is another place of the same plane, column 16 another plane. The same column's next rows are. */
+    static const struct { uint32_t x, next, height; } columns[] = {
+        { 0u, 32u, MC_STRIP }, { 0u, 16u, MC_STRIP }, { 32u, 32u, 2u * MC_STRIP }, { 16u, 16u, 2u * MC_STRIP },
+    };
+    MEM_W32(MC_RANGE + 8u, 16u); MEM_W32(MC_RANGE + 12u, MC_STRIP);
+    for (size_t c = 0; c < sizeof(columns) / sizeof(columns[0]); c++) {
+        MEM_W32(MC_RANGE, columns[c].x);
+        CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST) == 0,
+              "movie-csc: a column's top rows convert");
+        for (int i = 0; i < 8; i++)
+            MEM_W32(MC_YCBCR + 16u + 4u * (uint32_t)i, planes[i] + MC_STRIP * (i < 4 ? 8u : 4u));
+        MEM_W32(MC_RANGE, columns[c].next);
+        CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST + MC_STRIP * MC_PITCH) == 0,
+              "movie-csc: a column's next rows convert");
+        for (int i = 0; i < 8; i++) MEM_W32(MC_YCBCR + 16u + 4u * (uint32_t)i, planes[i]);
+        CHECK(sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == columns[c].height,
+              columns[c].x == columns[c].next ? "movie-csc: the next rows of the same column extend its note"
+                                              : "movie-csc: the next rows of another column are a note of their own");
+    }
+    MEM_W32(MC_RANGE + 12u, height);
+    /* Two buffers one after the other, a whole picture in each. */
+    MEM_W32(MC_RANGE, 0u); MEM_W32(MC_RANGE + 8u, width);
+    CHECK(guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_DEST) == 0 &&
+              guest_mpeg_import(0x31bd0272u, MC_DESC, MC_YCBCR, MC_RANGE, 128u, MC_BELOW) == 0 &&
+              sr_movie_find_pixel(MC_DEST, 128u, 3u, &pic, NULL, NULL) && pic.height == height &&
+              sr_movie_find_pixel(MC_BELOW, 128u, 3u, &pic, NULL, NULL) && pic.height == height,
+          "movie-csc: two adjacent buffers are two pictures");
     /* 16-bit: a 64-pixel range, the measured shape (#302). */
     MEM_W32(MC_MODE + 4u, 0u);
     CHECK(guest_mpeg_import(0xa11c7026u, MC_DESC, MC_MODE, 0u, 0u, 0u) == 0, "movie-csc: 5650 output");
@@ -11153,6 +11383,7 @@ int main(int argc, char **argv) {
     test_player_config_and_break_while_playing();
     test_player_play_mode_pace();
     test_movie_provenance_psmf_player();
+    test_movie_captions_psmf_player();
     test_movie_provenance_mpeg_csc();
     test_psmf_log_tick_instance_isolation();
     test_psmf_av_timing_first_principles();

@@ -1552,7 +1552,7 @@ static uint32_t h_CtrlButtons(void) {
      *
      * The same holds from the first vblank in a real window (gui_interactive()): the pulse
      * starts at vblank 0 and fires for 4 vblanks every 240, so a player who has not yet touched a
-     * key would still be handed a phantom START -- the "Test this PC" demos quit on START and
+     * key would still be handed a phantom START -- the "Test this device" demos quit on START and
      * closed on their first frame (walkthrough B16, reproduced with a plain mouse click). There
      * the pulse runs only when the user named it (SR_PAD, SR_PADPERIOD, SR_PADWIDTH or
      * SR_PADSTART). Headless runs (the offscreen sink, a dummy video driver, an acceptance
@@ -2457,6 +2457,8 @@ void sr_enhancement_update_begin(void) {
         sr_perf_hud_publish_updates(1, s_enh_hud_total);
     }
 #endif
+    /* Before a late pad hold: a VBLANK the hold runs across is one this update crossed. */
+    if (sr_perf_enabled) sr_perf_update_begin(sched_current_uid());
     if (!ace_pad_requested()) return;
     AcePadPlan *plan = ace_pad_plan();
     const int late = ace_effective()->pad != 0;
@@ -2709,15 +2711,13 @@ unsigned sr_hle_test_ge_finish_reports(int reset) {
 }
 #endif
 
-/* Run the guest's registered finish callback for a completed display list, or log why
- * none ran. The runtime advances no title counter of its own here.
- *
- * The callback is called as finish_func(id, arg) (PSPSDK pspge.h PspGeCallback), where id is
- * the 16-bit argument of the list's FINISH command, not the queue ID: libpspgu's callbackFin
- * passes id & 0xffff on as sceGuFinishId's id. The PSP hands a SIGNAL's argument to the signal
- * callback the same way (PSP-GE-TIMING-001 c4, measured on a PSP-3000); the FINISH id itself
- * is UNMEASURED. A title that marks one kind of frame with its own FINISH id waited forever
- * for a callback that, given the queue ID, never saw it. */
+/* PSP-GE-SIGNAL-002: an unset SDK uses the modern callback ABI. */
+static int ge_old_sdk(void) {
+    const uint32_t sdk = sr_sdkver_get(&g_sdk_version);
+    return sdk != 0u && sdk <= 0x02000010u;
+}
+
+/* user_arg carries the third callback argument through both completion queues. */
 static void ge_finish_callback_run(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg) {
     const size_t cb_max = sizeof(s_ge_cb) / sizeof(s_ge_cb[0]);
     /* sceGeListEnQueue's callback ID is a signed int, and a negative one (the SDK's -1) is a
@@ -2740,11 +2740,7 @@ static void ge_finish_callback_run(CpuState *s, uint32_t cbid, uint32_t finish_i
     if (ge_log_on())
         fprintf(stderr, "GE_FINISH_CB: cbid=%u id=0x%04x fn=0x%08x arg=0x%08x\n",
                 cbid, finish_id, cb->finish_func, cb->finish_arg);
-    /* The callback gets the argument it was registered with (sceGeSetCallback's finish_arg),
-     * 0 included. user_arg is sceGeListEnQueue's optional SceGeListArgs pointer: it is not a
-     * callback argument, and handing it on gave a callback registered with 0 an address. */
-    (void)user_arg;
-    ge_call_guest(s, cb->finish_func, finish_id, cb->finish_arg, cbid);
+    ge_call_guest(s, cb->finish_func, finish_id, cb->finish_arg, user_arg);
     if (ge_log_on())
         fprintf(stderr, "GE_FINISH_CB: callback fn=0x%08x returned\n", cb->finish_func);
 }
@@ -2847,9 +2843,10 @@ static int s_ge_finish_from_ge_interrupt;
 /* A GE signal handler is running (1 at most), on the thread s_ge_signal_owner: see
  * ge_signal_callback_run below. */
 static int s_ge_signal_depth;
+static int s_ge_old_suspend;
 static uint32_t s_ge_signal_owner;
 
-int ge_finish_masked_pending(void) { return s_ge_finish_masked_count != 0u; }
+int ge_finish_masked_pending(void) { return s_ge_finish_masked_count || ge_signal_masked_pending(); }
 
 /* The next ge_finish_callback() is raised by the GE finish interrupt itself (the SR_GE_TIMING=1
  * model's completion service), not by a list that ran to its end inside the guest's own call. */
@@ -2893,6 +2890,7 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
 /* Run the completions that waited for an interrupt to be taken, in completion order, while the
  * CPU's interrupts stay enabled; a callback that suspends them leaves the rest waiting. */
 void ge_finish_deliver_masked(CpuState *s) {
+    ge_signal_deliver_masked(s);
     /* A GE interrupt handler (a signal handler) is running: when the PSP takes the finish
      * interrupt behind it is not measured, so the run stops by name instead of nesting it. */
     if (s_ge_finish_masked_count && s_ge_signal_depth && s->flow_kind != SR_FLOW_FATAL) {
@@ -2928,6 +2926,7 @@ void sr_hle_test_ge_finish_masked_reset(void) {
 #endif
 
 void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg) {
+    if (ge_old_sdk()) user_arg = 0u;
     const int ge_interrupt = s_ge_finish_from_ge_interrupt;
     s_ge_finish_from_ge_interrupt = 0;
     if ((int32_t)cbid < 0) {
@@ -2935,8 +2934,7 @@ void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t
         return;
     }
     if (s_ge_signal_depth) {
-        /* Only the SR_GE_TIMING model's GE interrupt can complete a list while a signal handler
-         * runs (every list call of sceGe stops by name then): see ge_finish_deliver_masked. */
+        /* A finish interrupt must not nest inside the signal handler. */
         (void)hle_unmodelled_stop("GE finish callback",
                                   "raised while a GE signal handler runs has no measured result");
         return;
@@ -3033,19 +3031,7 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
     run->active = 0;
 }
 
-/* GE signal handlers: a SIGNAL HANDLER_SUSPEND (0x01) or HANDLER_CONTINUE (0x02) on a list whose
- * callback has a signal function (hle_ge.c ge_list_run makes the calls ge.c queued).
- *
- * The call is signal_func(id, signal_arg, a2):
- *   - id: the SIGNAL's 16-bit argument. PSP-GE-TIMING-001 c4, MEASURED on a PSP-3000 (CONTINUE);
- *     PSP-GE-SIGNAL-001 b01 and b02 (CAPTURED, not accepted) agree for both behaviours.
- *   - signal_arg: the argument sceGeSetCallback registered (PSP-GE-SIGNAL-001 b01/b02, CAPTURED).
- *   - a2: the address of the word after the END that follows the SIGNAL, under a compiled SDK
- *     version above 0x02000010 or none set (PSP-GE-SIGNAL-001 b01/b02, CAPTURED, from a PSPSDK
- *     probe that sets none and read 0x06060110; that it is this address is an inference, as no
- *     record holds the list base). Under a version set to 0x02000010 or lower, 0: uofw f7b06231
- *     src/kd/ge/ge.c _sceGeListInterrupt (MIT, reference only), UNMEASURED; the caller chooses
- *     (hle_ge.c ge_list_run).
+/* PSP-GE-SIGNAL-002: signal_func(id, signal_arg, after_end).
  * The PSP runs the handler in the GE interrupt, and a thread it readies runs only after the
  * interrupt: uofw f7b06231 (MIT, reference only, UNMEASURED) calls the signal function from the GE
  * interrupt (src/kd/ge/ge.c _sceGeListInterrupt, sceKernelCallSubIntrHandler), and its interrupt
@@ -3054,15 +3040,10 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
  * gets the interrupt-context code from a GE wait on a PSP (pspautotests tests/gpu/ge/intrsuspend).
  * Here it runs on the host stack of the thread that ran the list, but as an interrupt episode
  * (sched_interrupt_handler_enter): no thread switch and no other interrupt before it returns, and a
- * call that would wait is refused as in any interrupt handler (hle.c hle_wait_refused). This runtime takes one only where an interrupt could be taken and
- * no GE interrupt handler is running: with the CPU's interrupts enabled, outside an interrupt
- * handler, outside a finish callback and its waiting completions, and outside another signal
- * handler (one at a time, so a handler is never entered from inside one and the host never
- * recurses). Anywhere else, and for a callback slot with no signal function, the run stops by
- * name: when the PSP would take that interrupt is not measured. While a handler runs, the list
- * calls of sceGe stop by name too (hle_ge.c ge_signal_reentry_stop), as does a finish
- * completion that would be delivered then. */
+ * call that would wait is refused as in any interrupt handler (hle.c hle_wait_refused).
+ * The queue holds a masked signal until resume. Nested callbacks still stop by name. */
 int ge_signal_handler_running(void) { return s_ge_signal_depth != 0; }
+int ge_signal_old_suspend(void) { return s_ge_signal_depth && s_ge_old_suspend; }
 
 /* 1 when the caller is inside an interrupt handler as a PSP counts one: an interrupt episode, or a
  * GE finish or signal handler, which a PSP runs in the GE interrupt and this runtime runs on the
@@ -3083,7 +3064,9 @@ void ge_signal_from_ge_interrupt(void) { s_ge_signal_from_ge_interrupt = 1; }
 int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2) {
     const int ge_interrupt = s_ge_signal_from_ge_interrupt;
     s_ge_signal_from_ge_interrupt = 0;
-    const char *name = behaviour == 0x01u ? "GE SIGNAL HANDLER_SUSPEND" : "GE SIGNAL HANDLER_CONTINUE";
+    if (ge_old_sdk()) a2 = 0u;
+    const char *name = behaviour == 1u ? "GE SIGNAL HANDLER_SUSPEND" :
+                       behaviour == 2u ? "GE SIGNAL HANDLER_CONTINUE" : "GE SIGNAL HANDLER_PAUSE";
     const size_t cb_max = sizeof(s_ge_cb) / sizeof(s_ge_cb[0]);
     const uint32_t owner = sched_current_uid();
     const char *why = NULL;
@@ -3095,7 +3078,7 @@ int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint3
         why = "while the CPU's interrupts are suspended";
     else if (sched_servicing_interrupts() && !ge_interrupt)
         why = "inside an interrupt handler";
-    else if (ge_finish_run_of(owner) || s_ge_finish_masked_count)
+    else if (ge_finish_run_of(owner) || (s_ge_finish_masked_count && !ge_interrupt))
         why = "inside a GE finish callback or with finish completions waiting";
     if (why) {
         (void)hle_unmodelled_stop(name, "handler dispatch %s has no measured result", why);
@@ -3106,6 +3089,7 @@ int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint3
     if (ge_log_on())
         fprintf(stderr, "GE_SIGNAL_CB: cbid=%u behaviour=0x%02x id=0x%04x fn=0x%08x arg=0x%08x a2=0x%08x\n",
                 cbid, behaviour, id, fn, arg, a2);
+    s_ge_old_suspend = behaviour == 1u && ge_old_sdk();
     s_ge_signal_depth = 1;
     s_ge_signal_owner = owner;
     const SrSchedHandlerFrame frame = sched_interrupt_handler_enter();

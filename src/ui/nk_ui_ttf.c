@@ -86,13 +86,19 @@ NkUiTextBackend nk_ui_ttf_backend(NkUiTtf *ttf) {
 #include <SDL3_ttf/SDL_ttf.h>
 #include <SDL3_ttf/SDL_textengine.h>
 
-#define NK_UI_TTF_MAX_FONTS 8
+#define NK_UI_TTF_MAX_FONTS 9
 #define NK_UI_TTF_MAX_FALLBACKS 3
+#define NK_UI_TTF_MAX_DEFERRED 4   /* copies of one deferred font (nk_ui_ttf_add_font_deferred) */
 #define NK_UI_TTF_MAX_FACES (1 + NK_UI_TTF_MAX_FALLBACKS)
+#define NK_UI_TTF_COVERS_PX 16 /* the size a font is opened at to ask what it has */
 #define NK_UI_TTF_MAX_INSTANCES 32
 #define NK_UI_TTF_MAX_PX 512
 #define NK_UI_TTF_MAX_STRING (1u << 20)
 #define NK_UI_TTF_MAX_FONT_FILE (64u * 1024u * 1024u)
+/* A font that could not be read or opened is tried again after the first of these waits, then
+   after twice the last one each time, up to the second. */
+#define NK_UI_TTF_RETRY_MS 2000u
+#define NK_UI_TTF_RETRY_MAX_MS 256000u
 
 /* Every SDL3_ttf entry point used, resolved from the shared library. */
 #define NK_UI_TTF_FUNCTIONS(X) \
@@ -118,16 +124,25 @@ typedef struct {
 #undef NK_UI_TTF_MEMBER
 } NkUiTtfApi;
 
+/* When something that failed is tried again. */
+typedef struct {
+    Uint64 wait; /* the wait now running, in ms; 0 when nothing failed */
+    Uint64 at;   /* the SDL_GetTicks time it ends */
+} NkUiTtfRetry;
+
 typedef struct {
     bool used;
     unsigned char *data; /* from SDL_LoadFile; freed with SDL_free */
     size_t size;
-    /* A font registered with nk_ui_ttf_add_font_deferred and not read yet: its path
-       (SDL_strdup), NULL once read. `deferred_failed` is set when reading it failed. */
-    char *deferred_path;
+    /* A font registered with nk_ui_ttf_add_font_deferred and not read yet: the paths of its
+       copies (SDL_strdup) in the order they are tried, none once one is read.
+       `deferred_failed` is set when no copy could be read. */
+    char *deferred_paths[NK_UI_TTF_MAX_DEFERRED];
+    int deferred_count;
     bool deferred_failed;
     int fallback[NK_UI_TTF_MAX_FALLBACKS];
     int fallback_count;
+    NkUiTtfRetry retry; /* of a deferred font whose read failed (nk_ui_ttf_allow_deferred) */
 } NkUiTtfFile;
 
 /* One pixel size of one font, with its fallback faces already linked. face[0] is the
@@ -143,6 +158,7 @@ typedef struct {
     int face_count;
     int ascent;
     int height;
+    NkUiTtfRetry retry; /* of the fallbacks that were read but could not be opened */
 } NkUiTtfInstance;
 
 struct NkUiTtf {
@@ -207,6 +223,18 @@ static void nk_ui_ttf_engine_destroy(void *userdata, TTF_Text *text) {
     (void)text;
 }
 
+static bool nk_ui_ttf_retry_due(const NkUiTtfRetry *retry) {
+    return retry->wait != 0u && SDL_GetTicks() >= retry->at;
+}
+
+static void nk_ui_ttf_retry_later(NkUiTtfRetry *retry) {
+    retry->wait = retry->wait == 0u ? NK_UI_TTF_RETRY_MS : retry->wait * 2u;
+    if (retry->wait > NK_UI_TTF_RETRY_MAX_MS) {
+        retry->wait = NK_UI_TTF_RETRY_MAX_MS;
+    }
+    retry->at = SDL_GetTicks() + retry->wait;
+}
+
 static void nk_ui_ttf_close_instance(NkUiTtf *ttf, NkUiTtfInstance *instance) {
     int i;
     if (!instance->used) {
@@ -221,37 +249,65 @@ static void nk_ui_ttf_close_instance(NkUiTtf *ttf, NkUiTtfInstance *instance) {
     memset(instance, 0, sizeof(*instance));
 }
 
+static void nk_ui_ttf_drop_deferred(NkUiTtfFile *file) {
+    int i;
+    for (i = 0; i < file->deferred_count; ++i) {
+        SDL_free(file->deferred_paths[i]);
+        file->deferred_paths[i] = NULL;
+    }
+    file->deferred_count = 0;
+}
+
+static TTF_Font *nk_ui_ttf_open_face(NkUiTtf *ttf, const NkUiTtfFile *file, int px);
+
+/* Reads one copy of a deferred font into `file`. False, with nothing kept, when it cannot be
+   read or SDL3_ttf cannot open what was read. */
+static bool nk_ui_ttf_read_copy(NkUiTtf *ttf, NkUiTtfFile *file, const char *path) {
+    TTF_Font *face = NULL;
+    file->data = (unsigned char *)SDL_LoadFile(path, &file->size);
+    if (file->data != NULL && file->size > 0 && file->size <= NK_UI_TTF_MAX_FONT_FILE) {
+        face = nk_ui_ttf_open_face(ttf, file, 16);
+    }
+    if (face == NULL) {
+        SDL_free(file->data);
+        file->data = NULL;
+        file->size = 0;
+        return false;
+    }
+    ttf->api.TTF_CloseFont(face);
+    return true;
+}
+
 /* Reads a font registered with nk_ui_ttf_add_font_deferred, then drops every instance whose
-   chain holds it, so the next use links its face. A file that cannot be read now (removed or
-   damaged after start-up) is reported once by name and not tried again: the characters only it
-   has then draw as missing, as they would with no such fallback. */
+   chain holds it, so the next use links its face. A copy that cannot be read now (removed,
+   locked or damaged after start-up) is reported by name and the next folder's copy is tried
+   (#5934). If no copy can be read, the font waits before another try; until then characters
+   only it has draw as missing. */
 static bool nk_ui_ttf_read_deferred(NkUiTtf *ttf, int font) {
     NkUiTtfFile *file = &ttf->files[font];
-    size_t size = 0;
-    void *data;
     int i;
     int f;
-    if (file->deferred_path == NULL) {
+    if (file->deferred_count == 0) {
         return file->data != NULL;
     }
     if (file->deferred_failed) {
         return false;
     }
-    data = SDL_LoadFile(file->deferred_path, &size);
-    if (data == NULL || size == 0 || size > NK_UI_TTF_MAX_FONT_FILE) {
+    for (i = 0; i < file->deferred_count; ++i) {
         char reason[200];
-        snprintf(reason, sizeof(reason), "cannot read font %s", file->deferred_path);
+        if (nk_ui_ttf_read_copy(ttf, file, file->deferred_paths[i])) {
+            break;
+        }
+        snprintf(reason, sizeof(reason), "cannot read font %s", file->deferred_paths[i]);
         nk_ui_ttf_set_error(reason);
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "NK_UI_FONT_UNREADABLE: %s", reason);
-        SDL_free(data);
+    }
+    if (file->data == NULL) {
         file->deferred_failed = true;
         return false;
     }
-    file->data = (unsigned char *)data;
-    file->size = size;
-    SDL_free(file->deferred_path);
-    file->deferred_path = NULL;
-    ttf->loaded_bytes += size;
+    nk_ui_ttf_drop_deferred(file);
+    ttf->loaded_bytes += file->size;
     for (i = 0; i < NK_UI_TTF_MAX_INSTANCES; ++i) {
         const NkUiTtfInstance *instance = &ttf->instances[i];
         bool holds = instance->used && instance->font == font;
@@ -268,6 +324,20 @@ static bool nk_ui_ttf_read_deferred(NkUiTtf *ttf, int font) {
     return true;
 }
 
+/* nk_ui_ttf_read_deferred refuses a font once its read failed. This lifts the refusal when the
+   font's wait is over, so a file another program held for a moment is read after all. */
+static void nk_ui_ttf_allow_deferred(NkUiTtfFile *file) {
+    if (!file->deferred_failed) {
+        return;
+    }
+    if (file->retry.wait == 0u) {
+        nk_ui_ttf_retry_later(&file->retry);
+    } else if (nk_ui_ttf_retry_due(&file->retry)) {
+        file->deferred_failed = false;
+        nk_ui_ttf_retry_later(&file->retry);
+    }
+}
+
 static TTF_Font *nk_ui_ttf_open_face(NkUiTtf *ttf, const NkUiTtfFile *file, int px) {
     SDL_IOStream *stream = SDL_IOFromConstMem(file->data, file->size);
     TTF_Font *face;
@@ -281,15 +351,77 @@ static TTF_Font *nk_ui_ttf_open_face(NkUiTtf *ttf, const NkUiTtfFile *file, int 
     return face;
 }
 
+/* Opens one size of a font with its fallbacks into `instance`, which is empty. A fallback that
+   cannot be opened now is left out, and `retry` says when to try again. False, with `instance`
+   empty, when the font itself does not open. */
+static bool nk_ui_ttf_open_instance(NkUiTtf *ttf, NkUiTtfInstance *instance, int font, int px) {
+    const NkUiTtfFile *file = &ttf->files[font];
+    int i;
+    instance->face[0] = nk_ui_ttf_open_face(ttf, file, px);
+    if (instance->face[0] == NULL) {
+        return false;
+    }
+    instance->face_count = 1 + file->fallback_count;
+    instance->used = true;
+    instance->font = font;
+    instance->px = px;
+    for (i = 0; i < file->fallback_count; ++i) {
+        const NkUiTtfFile *fallback = &ttf->files[file->fallback[i]];
+        TTF_Font *face;
+        if (fallback->data == NULL) {
+            continue; /* deferred and not read yet (nk_ui_ttf_need_text) */
+        }
+        face = nk_ui_ttf_open_face(ttf, fallback, px);
+        if (face != NULL && !ttf->api.TTF_AddFallbackFont(instance->face[0], face)) {
+            ttf->api.TTF_CloseFont(face);
+            face = NULL;
+        }
+        instance->face[1 + i] = face;
+        if (face == NULL && instance->retry.wait == 0u) {
+            nk_ui_ttf_retry_later(&instance->retry);
+        }
+    }
+    instance->ascent = ttf->api.TTF_GetFontAscent(instance->face[0]);
+    instance->height = ttf->api.TTF_GetFontHeight(instance->face[0]);
+    return true;
+}
+
+static int nk_ui_ttf_open_faces(const NkUiTtfInstance *instance) {
+    int count = 0;
+    int i;
+    for (i = 0; i < instance->face_count; ++i) {
+        count += instance->face[i] != NULL;
+    }
+    return count;
+}
+
+/* Tries the fallbacks `instance` lacks again. The size is opened anew beside it and takes its
+   place only when it has more of them: SDL3_ttf keeps the last texts a font laid out, and
+   linking a fallback to an open font would leave those texts without it. */
+static void nk_ui_ttf_reopen_instance(NkUiTtf *ttf, NkUiTtfInstance *instance) {
+    NkUiTtfInstance fresh;
+    nk_ui_ttf_retry_later(&instance->retry);
+    memset(&fresh, 0, sizeof(fresh));
+    if (!nk_ui_ttf_open_instance(ttf, &fresh, instance->font, instance->px)) {
+        return;
+    }
+    if (nk_ui_ttf_open_faces(&fresh) > nk_ui_ttf_open_faces(instance)) {
+        fresh.stamp = instance->stamp;
+        nk_ui_ttf_close_instance(ttf, instance);
+        *instance = fresh;
+    } else {
+        nk_ui_ttf_close_instance(ttf, &fresh);
+    }
+}
+
 static NkUiTtfInstance *nk_ui_ttf_instance(NkUiTtf *ttf, int font, int px) {
     NkUiTtfInstance *slot = NULL;
-    NkUiTtfInstance *instance;
-    const NkUiTtfFile *file;
     int i;
     if (ttf == NULL || font < 0 || font >= NK_UI_TTF_MAX_FONTS ||
         !ttf->files[font].used || px < 1 || px > NK_UI_TTF_MAX_PX) {
         return NULL;
     }
+    nk_ui_ttf_allow_deferred(&ttf->files[font]);
     /* A deferred font asked for as itself is read now. */
     if (ttf->files[font].data == NULL && !nk_ui_ttf_read_deferred(ttf, font)) {
         return NULL;
@@ -298,6 +430,9 @@ static NkUiTtfInstance *nk_ui_ttf_instance(NkUiTtf *ttf, int font, int px) {
         NkUiTtfInstance *candidate = &ttf->instances[i];
         if (candidate->used && candidate->font == font && candidate->px == px) {
             candidate->stamp = ++ttf->clock;
+            if (nk_ui_ttf_retry_due(&candidate->retry)) {
+                nk_ui_ttf_reopen_instance(ttf, candidate);
+            }
             return candidate;
         }
     }
@@ -312,37 +447,11 @@ static NkUiTtfInstance *nk_ui_ttf_instance(NkUiTtf *ttf, int font, int px) {
         }
     }
     nk_ui_ttf_close_instance(ttf, slot);
-    instance = slot;
-    file = &ttf->files[font];
-    instance->face[0] = nk_ui_ttf_open_face(ttf, file, px);
-    if (instance->face[0] == NULL) {
-        memset(instance, 0, sizeof(*instance));
+    if (!nk_ui_ttf_open_instance(ttf, slot, font, px)) {
         return NULL;
     }
-    instance->face_count = 1 + file->fallback_count;
-    instance->used = true;
-    instance->font = font;
-    instance->px = px;
-    for (i = 0; i < file->fallback_count; ++i) {
-        const NkUiTtfFile *fallback = &ttf->files[file->fallback[i]];
-        TTF_Font *face;
-        if (fallback->data == NULL) {
-            continue; /* deferred and not read yet (nk_ui_ttf_need_text) */
-        }
-        face = nk_ui_ttf_open_face(ttf, fallback, px);
-        if (face == NULL) {
-            continue;
-        }
-        if (!ttf->api.TTF_AddFallbackFont(instance->face[0], face)) {
-            ttf->api.TTF_CloseFont(face);
-            continue;
-        }
-        instance->face[1 + i] = face;
-    }
-    instance->ascent = ttf->api.TTF_GetFontAscent(instance->face[0]);
-    instance->height = ttf->api.TTF_GetFontHeight(instance->face[0]);
-    instance->stamp = ++ttf->clock;
-    return instance;
+    slot->stamp = ++ttf->clock;
+    return slot;
 }
 
 static bool nk_ui_ttf_need_text(NkUiTtf *ttf, const NkUiTtfInstance *instance,
@@ -355,8 +464,8 @@ static NkUiTextSize nk_ui_ttf_measure(void *user, int font, int px,
     NkUiTtfInstance *instance = nk_ui_ttf_instance(ttf, font, px);
     int width = 0;
     int height = 0;
-    if (instance != NULL && text != NULL && length <= NK_UI_TTF_MAX_STRING &&
-        nk_ui_ttf_need_text(ttf, instance, text, length)) {
+    while (instance != NULL && text != NULL && length <= NK_UI_TTF_MAX_STRING &&
+           nk_ui_ttf_need_text(ttf, instance, text, length)) {
         instance = nk_ui_ttf_instance(ttf, font, px);
     }
     if (instance == NULL) {
@@ -436,20 +545,24 @@ static bool nk_ui_ttf_open_faces_have(NkUiTtf *ttf, const NkUiTtfInstance *insta
    text is measured or shaped, so the text is laid out and drawn with the fallback from its first
    frame, never first with a missing glyph. Control characters, which no face draws, never ask
    for one. True when a fallback was read: the caller's instance was dropped and is to be looked
-   up again. Once every deferred fallback of the chain is read (or failed), this costs one pass
-   over the chain. */
+   up again. One fallback is read a call, the first of the chain that is still deferred, and the
+   caller asks again with the new instance: a text the Japanese face draws whole never reads the
+   Korean one after it. Once every deferred fallback of the chain is read (or failed), this
+   costs one pass over the chain. */
 static bool nk_ui_ttf_need_text(NkUiTtf *ttf, const NkUiTtfInstance *instance,
                                 const char *text, size_t length) {
     const NkUiTtfFile *file = &ttf->files[instance->font];
     const unsigned char *s = (const unsigned char *)text;
     bool pending = false;
     bool needed = false;
-    bool read = false;
     size_t at = 0u;
     int i;
     for (i = 0; i < file->fallback_count; ++i) {
+        nk_ui_ttf_allow_deferred(&ttf->files[file->fallback[i]]);
+    }
+    for (i = 0; i < file->fallback_count; ++i) {
         const NkUiTtfFile *fallback = &ttf->files[file->fallback[i]];
-        pending = pending || (fallback->deferred_path != NULL && !fallback->deferred_failed);
+        pending = pending || (fallback->deferred_count > 0 && !fallback->deferred_failed);
     }
     if (!pending) {
         return false;
@@ -481,11 +594,19 @@ static bool nk_ui_ttf_need_text(NkUiTtf *ttf, const NkUiTtfInstance *instance,
     /* Reading drops `instance`; `file` is the font's registration, which stays. */
     for (i = 0; i < file->fallback_count; ++i) {
         const NkUiTtfFile *fallback = &ttf->files[file->fallback[i]];
-        if (fallback->deferred_path != NULL && !fallback->deferred_failed) {
-            read = nk_ui_ttf_read_deferred(ttf, file->fallback[i]) || read;
+        if (fallback->deferred_count > 0 && !fallback->deferred_failed) {
+            if (nk_ui_ttf_read_deferred(ttf, file->fallback[i])) return true;
+            nk_ui_ttf_allow_deferred(&ttf->files[file->fallback[i]]);
         }
     }
-    return read;
+    return false;
+}
+
+/* Whether a font could be opened at this size later when it cannot now: it is registered, the
+   size is one it can have, and its file was not refused for good (nk_ui_ttf_read_deferred). */
+static bool nk_ui_ttf_may_open(const NkUiTtf *ttf, int font, int px) {
+    return font >= 0 && font < NK_UI_TTF_MAX_FONTS && ttf->files[font].used &&
+           !ttf->files[font].deferred_failed && px >= 1 && px <= NK_UI_TTF_MAX_PX;
 }
 
 static int nk_ui_ttf_shape(void *user, int font, int px, const char *text, size_t length,
@@ -496,6 +617,7 @@ static int nk_ui_ttf_shape(void *user, int font, int px, const char *text, size_
     int count = 0;
     int i;
     int total_width = 0;
+    bool laid;
     size_t counted_to = 0u; /* text[0, counted_to) holds `counted` characters */
     uint32_t counted = 0u;
     if (ttf == NULL || text == NULL || out == NULL || max <= 0 || length == 0 ||
@@ -503,19 +625,20 @@ static int nk_ui_ttf_shape(void *user, int font, int px, const char *text, size_
         return 0;
     }
     instance = nk_ui_ttf_instance(ttf, font, px);
-    if (instance != NULL && nk_ui_ttf_need_text(ttf, instance, text, length)) {
+    while (instance != NULL && nk_ui_ttf_need_text(ttf, instance, text, length)) {
         instance = nk_ui_ttf_instance(ttf, font, px);
     }
     if (instance == NULL) {
-        return 0;
+        return nk_ui_ttf_may_open(ttf, font, px) ? -1 : 0;
     }
     ttf->op_count = 0;
     laid_out = ttf->api.TTF_CreateText(&ttf->engine, instance->face[0], text, length);
     if (laid_out == NULL) {
-        return 0;
+        return -1;
     }
     /* UpdateText lays the text out and calls nk_ui_ttf_engine_create. */
-    if (ttf->api.TTF_UpdateText(laid_out)) {
+    laid = ttf->api.TTF_UpdateText(laid_out);
+    if (laid) {
         total_width = laid_out->internal != NULL ? laid_out->internal->w : 0;
     } else {
         ttf->op_count = 0;
@@ -562,7 +685,7 @@ static int nk_ui_ttf_shape(void *user, int font, int px, const char *text, size_
         out[i].advance_x = next > out[i].x ? next - out[i].x : 0.0f;
     }
     ttf->api.TTF_DestroyText(laid_out);
-    return count;
+    return laid ? count : -1;
 }
 
 static bool nk_ui_ttf_raster(void *user, int font, int px, uint32_t glyph,
@@ -587,11 +710,12 @@ static bool nk_ui_ttf_raster(void *user, int font, int px, uint32_t glyph,
     }
     image = ttf->api.TTF_GetGlyphImageForIndex(instance->face[depth],
                                                glyph & 0x00FFFFFFu, &type);
-    if (image == NULL || image->w <= 0 || image->h <= 0) {
-        if (image != NULL) {
-            SDL_DestroySurface(image);
-        }
+    if (image == NULL) {
         return false;
+    }
+    if (image->w <= 0 || image->h <= 0) {
+        SDL_DestroySurface(image);
+        return true; /* a blank glyph */
     }
     if (image->format != SDL_PIXELFORMAT_ARGB8888) {
         argb = SDL_ConvertSurface(image, SDL_PIXELFORMAT_ARGB8888);
@@ -830,7 +954,7 @@ void nk_ui_ttf_destroy(NkUiTtf *ttf) {
     }
     for (i = 0; i < NK_UI_TTF_MAX_FONTS; ++i) {
         SDL_free(ttf->files[i].data);
-        SDL_free(ttf->files[i].deferred_path);
+        nk_ui_ttf_drop_deferred(&ttf->files[i]);
     }
     if (ttf->inited) {
         ttf->api.TTF_Quit();
@@ -867,9 +991,15 @@ bool nk_ui_ttf_add_font(NkUiTtf *ttf, int font, const char *path) {
 
 bool nk_ui_ttf_add_font_deferred(NkUiTtf *ttf, int font, const char *path) {
     SDL_PathInfo info;
+    NkUiTtfFile *file;
     char *copy;
-    if (ttf == NULL || path == NULL || font < 0 || font >= NK_UI_TTF_MAX_FONTS ||
-        ttf->files[font].used) {
+    if (ttf == NULL || path == NULL || font < 0 || font >= NK_UI_TTF_MAX_FONTS) {
+        return false;
+    }
+    file = &ttf->files[font];
+    /* Another copy of a font still waiting to be read is taken; one that is read is not. */
+    if (file->used && (file->deferred_count == 0 || file->deferred_failed ||
+                       file->deferred_count >= NK_UI_TTF_MAX_DEFERRED)) {
         return false;
     }
     /* Checked now as nk_ui_ttf_add_font would read it, so a missing, empty or oversized file
@@ -886,8 +1016,8 @@ bool nk_ui_ttf_add_font_deferred(NkUiTtf *ttf, int font, const char *path) {
         nk_ui_ttf_set_error("out of memory");
         return false;
     }
-    ttf->files[font].deferred_path = copy;
-    ttf->files[font].used = true;
+    file->deferred_paths[file->deferred_count++] = copy;
+    file->used = true;
     return true;
 }
 
@@ -923,6 +1053,43 @@ bool nk_ui_ttf_set_fallback(NkUiTtf *ttf, int font, int fallback) {
     return true;
 }
 
+/* Whether a face of the font's chain has the character, with the deferred fallbacks it needs
+   read first, as a text holding it reads them. SDL3_ttf draws the first face's own stand-in
+   for a character none has, so shaping cannot tell. */
+static bool nk_ui_ttf_covers(void *user, int font, uint32_t codepoint) {
+    NkUiTtf *ttf = (NkUiTtf *)user;
+    NkUiTtfInstance *instance;
+    char utf8[4];
+    size_t length;
+    if (ttf == NULL || codepoint > 0x10FFFFu) {
+        return false;
+    }
+    if (codepoint < 0x80u) {
+        utf8[0] = (char)codepoint;
+        length = 1u;
+    } else if (codepoint < 0x800u) {
+        utf8[0] = (char)(0xC0u | (codepoint >> 6));
+        utf8[1] = (char)(0x80u | (codepoint & 0x3Fu));
+        length = 2u;
+    } else if (codepoint < 0x10000u) {
+        utf8[0] = (char)(0xE0u | (codepoint >> 12));
+        utf8[1] = (char)(0x80u | ((codepoint >> 6) & 0x3Fu));
+        utf8[2] = (char)(0x80u | (codepoint & 0x3Fu));
+        length = 3u;
+    } else {
+        utf8[0] = (char)(0xF0u | (codepoint >> 18));
+        utf8[1] = (char)(0x80u | ((codepoint >> 12) & 0x3Fu));
+        utf8[2] = (char)(0x80u | ((codepoint >> 6) & 0x3Fu));
+        utf8[3] = (char)(0x80u | (codepoint & 0x3Fu));
+        length = 4u;
+    }
+    instance = nk_ui_ttf_instance(ttf, font, NK_UI_TTF_COVERS_PX);
+    while (instance != NULL && nk_ui_ttf_need_text(ttf, instance, utf8, length)) {
+        instance = nk_ui_ttf_instance(ttf, font, NK_UI_TTF_COVERS_PX);
+    }
+    return instance != NULL && nk_ui_ttf_open_faces_have(ttf, instance, codepoint);
+}
+
 NkUiTextBackend nk_ui_ttf_backend(NkUiTtf *ttf) {
     NkUiTextBackend backend;
     memset(&backend, 0, sizeof(backend));
@@ -930,6 +1097,7 @@ NkUiTextBackend nk_ui_ttf_backend(NkUiTtf *ttf) {
     backend.measure = nk_ui_ttf_measure;
     backend.shape = nk_ui_ttf_shape;
     backend.raster = nk_ui_ttf_raster;
+    backend.covers = nk_ui_ttf_covers;
     return backend;
 }
 

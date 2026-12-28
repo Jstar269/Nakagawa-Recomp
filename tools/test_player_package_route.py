@@ -1280,11 +1280,8 @@ class TestReleaseDocumentation(unittest.TestCase):
             return all(re.search(rf"\.{kind}\b", text, re.I) for kind in kinds)
 
         english = launcher_english_catalog(ROOT)
-        requirement = english["WIZARD_DISC_REQUIREMENT"]
-        for kind in kinds:
-            self.assertRegex(requirement, rf"(?i)\.{kind}\b",
-                             f"the wizard's requirement line does not name .{kind}")
-        # Any other sentence that says .iso either names every kind too, or speaks of the
+        self.assertTrue(names_every_kind(picker[0]), "the picker label must list all its formats")
+        # A sentence that says .iso either names every kind too, or speaks of the
         # expanded copy the player makes on the device, which is always an .iso.
         expanded_copy = {"WIZARD_EXPAND_FORMAT", "WIZARD_EXPAND_DEVICE_FORMAT"}
         iso_only = sorted(key for key, value in english.items()
@@ -1339,9 +1336,9 @@ class TestReleaseDocumentation(unittest.TestCase):
         # The player decrypts the user's disc itself (#295), so the setup wizard asks for
         # a disc image, not a decrypted one.
         wizard = launcher_c_source(ROOT / "src/player/ui/scr_wizard.c")
-        self.assertRegex(wizard, r"\bwizard_text\(ui,\s*3u,\s*"
-                                  r"NK_UI_STR\(WIZARD_DISC_REQUIREMENT\)\s*,")
-        self.assertIn("A disc image of a PSP game you own", english["WIZARD_DISC_REQUIREMENT"])
+        self.assertRegex(wizard, r"\bwizard_text\(ui,\s*1u,\s*"
+                                  r"NK_UI_STR\(WIZARD_CHOOSE_DISC_INTRO\)\s*,")
+        self.assertIn("a disc image of a PSP game you own", english["WIZARD_CHOOSE_DISC_INTRO"])
         wizard_copy = re.sub(r"\bNK_UI_STR\((\w+)\)", lambda match: english[match[1]], wizard)
         self.assertNotIn("A decrypted .iso", wizard_copy)
         for text in (readme, glance, quick_start):
@@ -1960,8 +1957,9 @@ class TestReadOnlyProgram(unittest.TestCase):
         assert decrypted is not None
         self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), self.route.executable_bytes)
         tools = self.user_root / "cache" / "build-shared" / "tools"
-        self.assertEqual(sorted(path.name for path in tools.rglob("*") if path.is_file()),
-                         ["nk_decrypt", "nk_disc_expand"])
+        # One folder for each program, with the record of its size and checksum beside it.
+        self.assertEqual(sorted(sorted(path.name for path in folder.iterdir()) for folder in tools.iterdir()),
+                         [[".complete", "nk_decrypt"], [".complete", "nk_disc_expand"]])
         self.assertEqual(self._program_files(), self.before)
 
     def test_a_game_builds_from_a_program_that_never_changes(self) -> None:
@@ -2779,7 +2777,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         output = completed.stdout + completed.stderr
         self.assertEqual(completed.returncode, 4, output)
         self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
-        self.assertIn("Building the game for this PC.", completed.stdout)
+        self.assertIn("Building the game for this device.", completed.stdout)
         failed = re.search(r"^\[PLAYER\] PREPARE_RESULT status=FAIL disc_id=TEST00007 "
                            r"stage=(\S+) exit=(-?\d+)$", completed.stdout, re.M)
         self.assertIsNotNone(failed, output)
@@ -3952,6 +3950,14 @@ class TestPlayerPackageRoute(unittest.TestCase):
         print(f"DISPLAY_SMOKE_PLAYER_CHEATS status=PASS on_word=0x{on.words[-1][0]:08x} on_marker=1 "
               f"off_word=0x{off.words[-1][0]:08x} off_marker=0")
 
+    def assert_step_times(self, build_log: str) -> None:
+        """#4265: the log of one build says where its time went and what bound its jobs."""
+        self.assertRegex(build_log, r"(?m)^PACKAGE_BUILD_TIMES: analysis \S+ s, translation \S+ s, "
+                                    r"compile \S+ s, link \S+ s, copy \S+ s, storing objects \S+ s, "
+                                    r"checking \S+ s, total \S+ s; "
+                                    r".*fonts made.*; \d+ compile jobs \(limit: \w+\)$")
+        self.assertRegex(build_log, r"(?m)^PACKAGE_CHECK_TIME: \d+\.\d s to copy, check and install the package$")
+
     def linux_route_environment(self) -> dict[str, str]:
         """The environment of a windowed route on Linux; a SKIP without a display or a build tool."""
         if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
@@ -4013,6 +4019,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("wait_view actual=building_package result=PASS", played.stdout)
         self.assertIn("wait_package_status result=PASS", played.stdout)
         self.assertIn("Game process exited with code 0", played.stdout)
+        self.assert_step_times((user / "logs" / f"build_{DISC_ID}.log").read_text(
+            encoding="utf-8", errors="replace"))
         log = self.kept_run_log(user)
         self.assertIn(f"phase=guest_start mode=scheduler entry=0x{LOW_FIXED_ADDRESS_BASE:08x}", log)
         self.assertIn("phase=render_path presenter=vulkan", log)
@@ -4052,6 +4060,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         # The planner logs the job count it chose, and the player's progress stream
         # counted the compiled parts up to every planned part.
         self.assertRegex(build_log, r"PACKAGE_BUILD_JOBS: [1-8] \(")
+        self.assert_step_times(build_log)
         progress_line = re.search(r"^PACKAGE_BUILD_ROUTE progress=(.+)$", built.stdout, re.M)
         self.assertIsNotNone(progress_line, built.stdout[-4000:])
         events = [

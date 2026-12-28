@@ -53,8 +53,8 @@ ALLOWLIST: Mapping[str, tuple[int, str]] = {
     "src/core/nk_adhoc_relay_client.c": (
         12, "ad hoc relay TCP client (#1139): non-blocking Winsock2 / POSIX socket seam"),
     "src/core/nk_platform.h": (
-        1, "declares the Win32-only data-base selector and drive-type mapping its unit tests "
-           "call"),
+        2, "declares the Win32-only data-base selector and drive-type mapping its unit tests "
+           "call, and the picked disc image that only Android has (#5867)"),
     "src/core/nk_decrypt_main.c": (
         3, "the decrypt tool links no platform layer: its own UTF-16 argv and the private "
            "temp-file write of the decrypted output"),
@@ -166,15 +166,53 @@ def tree_sources(root: Path = ROOT, scopes: Iterable[str] = SCOPES) -> dict[str,
 # desktop under SR_WINDOW_HIDDEN (every test and agent run): a box opened anywhere else
 # waits on the owner's desktop until someone clicks it.
 MESSAGE_BOX_OWNER = "src/player/player_host.c"
+# The runtime has one box of its own: a game's dialog that the window cannot draw, asked of a
+# person (src/rt/gui.c, gui_dialog_box_show). It refuses in every run that nobody watches.
+RUNTIME_MESSAGE_BOX_OWNER = "src/rt/gui.c"
 MESSAGE_BOX_CALL = re.compile(
     r"\b(?:SDL_ShowMessageBox|SDL_ShowSimpleMessageBox|MessageBox(?:Ex|Indirect)?[AW]?)\s*\("
 )
 
 
 def message_box_callers(sources: Mapping[str, str]) -> list[str]:
-    """Files other than the host seam that open a message box themselves."""
+    """Files other than the two seams that open a message box themselves."""
     return sorted(path for path, text in sources.items()
-                  if path != MESSAGE_BOX_OWNER and MESSAGE_BOX_CALL.search(text))
+                  if path not in (MESSAGE_BOX_OWNER, RUNTIME_MESSAGE_BOX_OWNER)
+                  and MESSAGE_BOX_CALL.search(text))
+
+
+def _function_body(text: str, signature: str) -> str:
+    """The body of the one function whose definition starts with `signature`, or ""."""
+    if text.count(signature) != 1:
+        return ""
+    body = text.split(signature, 1)[1]
+    return body.split("\n}\n", 1)[0]
+
+
+def runtime_message_box_problems(text: str) -> list[str]:
+    """What is wrong with the runtime's message box seam in `text` (src/rt/gui.c)."""
+    found = []
+    opener = "static int gui_dialog_box_open(const char *title, const char *text, int yesno, int cursor) {"
+    seam = "static int gui_dialog_box_show(const char *title, const char *text, int yesno, int cursor) {"
+    calls = len(MESSAGE_BOX_CALL.findall(text))
+    if calls != 1:
+        found.append(f"{calls} message box calls, 1 allowed")
+    openers = [part.split("\n}\n", 1)[0] for part in text.split(opener)[1:]]
+    if not any(MESSAGE_BOX_CALL.search(body) for body in openers):
+        found.append("the call is not in gui_dialog_box_open")
+    show = _function_body(text, seam)
+    refusal = "if (!gui_dialog_box_allowed()) return GUI_DIALOG_BOX_REFUSED;"
+    if refusal not in show or show.find(refusal) > show.find("gui_dialog_box_open("):
+        found.append("gui_dialog_box_show does not refuse before it opens a box")
+    uses = len(re.findall(r"\bgui_dialog_box_open\s*\(", text)) - len(openers)
+    if uses != 1 or "gui_dialog_box_open(" not in show:
+        found.append("gui_dialog_box_open is called from outside gui_dialog_box_show")
+    allowed = _function_body(text, "static int gui_dialog_box_allowed(void) {")
+    for word in ("dialog_ui_box_allowed(", "gui_interactive()", "gui_window_hidden_env()",
+                 "dialog_ui_unwatched_env()"):
+        if word not in allowed:
+            found.append(f"gui_dialog_box_allowed does not ask {word.rstrip('(')}")
+    return found
 
 
 class PlatformSeamTests(unittest.TestCase):
@@ -215,6 +253,49 @@ class PlatformSeamTests(unittest.TestCase):
                          "player_host_show_simple_message_box (src/player/player_host.h)")
         self.assertTrue(MESSAGE_BOX_CALL.search(sources[MESSAGE_BOX_OWNER]))
 
+    def test_the_runtime_opens_a_message_box_only_through_its_refusing_seam(self) -> None:
+        """The runtime's box asks a game's dialog of a person. One call, behind
+        gui_dialog_box_show, which refuses a hidden, headless, scripted, recorded or replayed
+        run; gui-present-selftest and dialog-ui-selftest run the refusal for each kind."""
+        source = (ROOT / RUNTIME_MESSAGE_BOX_OWNER).read_text(encoding="utf-8")
+        self.assertEqual(runtime_message_box_problems(source), [])
+        rule = (ROOT / "src/rt/dialog_ui.h").read_text(encoding="utf-8")
+        allowed = _function_body(rule, "static inline int dialog_ui_box_allowed(const char *setting, "
+                                       "int interactive, int window_hidden,\n"
+                                       "                                        int automation) {")
+        self.assertIn("return dialog_ui_wanted(NULL, interactive, window_hidden, automation);", allowed)
+
+    def test_a_runtime_message_box_outside_the_seam_is_refused(self) -> None:
+        good = (
+            "static int gui_dialog_box_allowed(void) {\n"
+            "    return dialog_ui_box_allowed(getenv(\"SR_DIALOG_UI\"), gui_interactive(), "
+            "gui_window_hidden_env(),\n                                 dialog_ui_unwatched_env());\n}\n"
+            "static int gui_dialog_box_open(const char *title, const char *text, int yesno, int cursor) {\n"
+            "    return SDL_ShowMessageBox(&box, &pressed);\n}\n"
+            "static int gui_dialog_box_show(const char *title, const char *text, int yesno, int cursor) {\n"
+            "    if (!gui_dialog_box_allowed()) return GUI_DIALOG_BOX_REFUSED;\n"
+            "    return gui_dialog_box_open(title, text, yesno, cursor);\n}\n"
+        )
+        self.assertEqual(runtime_message_box_problems(good), [])
+        second = good + "static void other(void) {\n    SDL_ShowSimpleMessageBox(0, t, m, NULL);\n}\n"
+        self.assertIn("2 message box calls, 1 allowed", runtime_message_box_problems(second))
+        unguarded = good.replace("    if (!gui_dialog_box_allowed()) return GUI_DIALOG_BOX_REFUSED;\n", "")
+        self.assertIn("gui_dialog_box_show does not refuse before it opens a box",
+                      runtime_message_box_problems(unguarded))
+        late = good.replace(
+            "    if (!gui_dialog_box_allowed()) return GUI_DIALOG_BOX_REFUSED;\n"
+            "    return gui_dialog_box_open(title, text, yesno, cursor);\n",
+            "    int answer = gui_dialog_box_open(title, text, yesno, cursor);\n"
+            "    if (!gui_dialog_box_allowed()) return GUI_DIALOG_BOX_REFUSED;\n    return answer;\n")
+        self.assertIn("gui_dialog_box_show does not refuse before it opens a box",
+                      runtime_message_box_problems(late))
+        direct = good + "static void step(void) {\n    gui_dialog_box_open(t, m, 1, 0);\n}\n"
+        self.assertIn("gui_dialog_box_open is called from outside gui_dialog_box_show",
+                      runtime_message_box_problems(direct))
+        blind = good.replace("gui_window_hidden_env(),", "0,")
+        self.assertIn("gui_dialog_box_allowed does not ask gui_window_hidden_env()",
+                      runtime_message_box_problems(blind))
+
     # ---- the checker itself, on synthetic sources (nothing is written to disk) ----
 
     def test_a_direct_message_box_is_refused(self) -> None:
@@ -224,6 +305,7 @@ class PlatformSeamTests(unittest.TestCase):
             "src/rt/win.c": "MessageBoxW (NULL, text, title, MB_OK);\n",
             "src/rt/doc.c": "/* as SDL_ShowMessageBox does */\n",
             MESSAGE_BOX_OWNER: "return SDL_ShowMessageBox(dialog, button_id);\n",
+            RUNTIME_MESSAGE_BOX_OWNER: "opened = SDL_ShowMessageBox(&box, &pressed);\n",
         }
         self.assertEqual(message_box_callers(sources), ["src/player/new.c", "src/rt/win.c"])
 
@@ -261,6 +343,33 @@ class PlatformSeamTests(unittest.TestCase):
     def test_backends_may_branch(self) -> None:
         sources = {path: "#ifdef _WIN32\n#endif\n" for path in PLATFORM_FILES}
         self.assertEqual(scan(sources), {})
+
+
+class WindowsHeaderNameTests(unittest.TestCase):
+    """windows.h defines ``near`` and ``far`` as empty macros, so a variable of that name in a file that
+    includes it compiles on Linux and not on Windows."""
+
+    COMMENT_OR_LITERAL = re.compile(
+        r"/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'", re.DOTALL)
+
+    def names_used(self, text: str) -> list[str]:
+        if not re.search(r"^\s*#\s*include\s*<windows\.h>", text, re.MULTILINE | re.IGNORECASE):
+            return []
+        code = self.COMMENT_OR_LITERAL.sub(lambda m: "\n" * m[0].count("\n") + " ", text)
+        return [f"{number}: {line.strip()}" for number, line in enumerate(code.split("\n"), 1)
+                if re.search(r"\b(?:near|far)\b", line)]
+
+    def test_the_check_sees_code_only(self) -> None:
+        include = "#include <windows.h>\n"
+        self.assertEqual(self.names_used(include + "float far = 1.0f;\n"), ["2: float far = 1.0f;"])
+        self.assertEqual(self.names_used(include + '/* far\nnear */ f("near"); // far\nint farther;\n'), [])
+        self.assertEqual(self.names_used("float far = 1.0f;\n"), [])
+
+    def test_no_file_with_windows_h_uses_near_or_far(self) -> None:
+        sources = tree_sources(scopes=("src",))
+        self.assertTrue(any("<windows.h>" in text for text in sources.values()))
+        self.assertEqual([f"{path}:{use}" for path, text in sorted(sources.items())
+                          for use in self.names_used(text)], [])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@
  * (#307). */
 
 #include "hle_internal.h"
+#include "replay_checkpoint.h" /* a recording keeps the dialogs' answers (#4969) */
+#include "../ui/nk_ui_text.h"
 
 static uint32_t h_GetSystemParamInt(CpuState *s) {
     uint32_t id = A0, out = A1;
@@ -28,7 +30,7 @@ static uint32_t h_GetSystemParamInt(CpuState *s) {
 /* sceUtilityGetSystemParamString(int id, char *str, int len) (PSPSDK psputility_sysparam.h): 0 on
  * success, PSP_SYSTEMPARAM_RETVAL_FAIL (0x80110103) on failure. The nickname is id 1 and reads the
  * registry's /CONFIG/SYSTEM/owner_name value (#2197): the nickname the user chose in the player
- * (SR_NICKNAME), or a value a game wrote there. The default is the neutral "Player", and the
+ * (SR_NICKNAME), or a value a game wrote there. The default is empty for VSH or "Player" for games. The
  * nickname is never derived from the operating system. len is the buffer length. Measured on the
  * PSP-3000 oracle (2026-10-10, hle-sysparam): a buffer that cannot hold the string and its NUL
  * fails with 0x80110102 and writes nothing; a large enough buffer receives the string and its NUL
@@ -310,11 +312,56 @@ uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const ch
  * A message dialog or a savedata list waits on a person only when the presenter says one is at
  * a visible window and it can draw the dialog (gui_dialog_host). Otherwise, in a hidden,
  * headless or automated run, every dialog keeps the answer it had before there was a UI, at its
- * first Update, so no test or route waits. The overlay's own host flag follows that answer. */
-static int dialog_ui_host(void) {
+ * first Update, so no test or route waits. The overlay's own host flag follows that answer.
+ *
+ * Whether a dialog opens and what ends it are the host's answers, so they go through the replay
+ * module (replay_checkpoint.h): a recording keeps them, and a replay is served them and opens
+ * no window. */
+static int s_dialog_draw_failed;   /* the window could not draw the last dialog asked about */
+
+static int dialog_ui_host_live(void) {
     const int host = !sr_dialog_ui_draw_failed() && gui_dialog_host() != 0;
     sr_msgdialog_overlay_set_host(host);
-    return host;
+    if (host) return SR_DIALOG_HOST_SHOWN;
+    return sr_dialog_ui_draw_failed() ? SR_DIALOG_HOST_FAILED : SR_DIALOG_HOST_NONE;
+}
+
+static int dialog_ui_host(void) {
+    const int host = sr_replay_dialog_host(dialog_ui_host_live);
+    s_dialog_draw_failed = host == SR_DIALOG_HOST_FAILED;
+    return host == SR_DIALOG_HOST_SHOWN;
+}
+
+/* Open the message dialog after dialog_ui_host said there is a window for it. */
+static int dialog_msg_open(const uint16_t *text, int error_mode, uint32_t error_code, uint32_t options,
+                           int no_cancel) {
+    return sr_replay_dialog_opened(sr_replay_dialog_served() ||
+                                   sr_dialog_ui_msg_open(text, error_mode, error_code, options, no_cancel));
+}
+
+static int dialog_msg_poll_live(char *name, int cap) {
+    (void)name;
+    (void)cap;
+    const int answer = sr_msgdialog_overlay_poll();
+    if (answer) return answer;
+    if (sr_msgdialog_overlay_active()) return SR_DIALOG_PENDING;
+    return sr_dialog_ui_draw_failed() ? SR_DIALOG_LOST : SR_DIALOG_GONE;
+}
+
+static int dialog_list_poll_live(char *name, int cap) {
+    const int answer = sr_savelist_overlay_poll(name, cap);
+    if (answer) return answer;
+    if (sr_savelist_overlay_active()) return SR_DIALOG_PENDING;
+    return sr_dialog_ui_draw_failed() ? SR_DIALOG_LOST : SR_DIALOG_GONE;
+}
+
+/* The open dialog's answer: SR_DIALOG_PENDING, 1 or 2 as the overlays give it, or 0 when it
+ * closed without one. */
+static int dialog_poll(char *name, int cap, SrReplayDialogLive live) {
+    const int answer = sr_replay_dialog_poll(name, cap, live);
+    if (answer != SR_DIALOG_LOST) return answer;
+    s_dialog_draw_failed = 1;
+    return 0;
 }
 
 /* One utility dialog slot (#1386). Savedata, message, netconf, gamedata-install, game-sharing
@@ -394,22 +441,35 @@ unsigned s_dlg_work_started, s_dlg_work_done;
  * by the Update that takes the answer, before the operation runs: a chosen SAVE can hand the
  * CPU to a stronger thread (savedata_preempt_point), and that thread's Update must find a
  * dialog whose work is in flight, not a list to poll again. Written under dialog_lock. */
-static unsigned s_dlg_list_waiting;
+static unsigned s_dlg_list_waiting;     /* mode of the open list, or zero */
 static SaveListEntry s_dlg_list_rows[SAVELIST_ROWS_MAX];
 
-/* Open the in-window list for a LISTLOAD, LISTSAVE or LISTDELETE dialog. Returns 1 when a
- * person can now choose a row; 0 when the operation should run as it always has (no person, no
- * list, no row: sr_savedata_list_rows). */
-static int savedata_list_open(uint32_t param, uint32_t size) {
+/* Open the in-window list for a LISTLOAD, LISTSAVE, LISTDELETE or LISTALLDELETE dialog. Returns
+ * SAVEDATA_LIST_OPEN, with the dialog's mode in *shown, when a person can now choose a row;
+ * SAVEDATA_LIST_NONE when the operation should run as it always has (no person, no list, no row:
+ * sr_savedata_list_rows); and SAVEDATA_LIST_UNSEEN when a person is there but the host cannot show
+ * them the list (the window or device draws no dialogs, or drawing failed): nobody chose a row, so
+ * the dialog is cancelled and nothing is loaded, saved or deleted on the row the cursor starts on.
+ * *shown is zero unless a list opened. */
+enum { SAVEDATA_LIST_NONE = 0, SAVEDATA_LIST_OPEN, SAVEDATA_LIST_UNSEEN };
+static int savedata_list_open(uint32_t param, uint32_t size, unsigned *shown) {
     uint32_t mode = 0;
     int focus = 0;
-    if (!dialog_ui_host()) return 0;
+    *shown = 0u;
+    if (!dialog_ui_host()) {
+        if (!s_dialog_draw_failed) return SAVEDATA_LIST_NONE;
+        return sr_savedata_list_rows(param, size, &mode, s_dlg_list_rows, SAVELIST_ROWS_MAX, &focus) > 0
+                   ? SAVEDATA_LIST_UNSEEN : SAVEDATA_LIST_NONE;
+    }
     const int count = sr_savedata_list_rows(param, size, &mode, s_dlg_list_rows, SAVELIST_ROWS_MAX,
                                             &focus);
-    if (count <= 0) return 0;
+    if (count <= 0) return sr_replay_dialog_opened(0);
     const SaveListMode list_mode = mode == 4u ? SAVELIST_MODE_LOAD
                                  : mode == 5u ? SAVELIST_MODE_SAVE : SAVELIST_MODE_DELETE;
-    return sr_savelist_overlay_open_request(list_mode, s_dlg_list_rows, count, focus);
+    const int opened = sr_replay_dialog_opened(
+        sr_replay_dialog_served() || sr_savelist_overlay_open_request(list_mode, s_dlg_list_rows, count, focus));
+    if (opened) *shown = mode;
+    return opened;
 }
 static uint32_t h_SavedataInitStart(CpuState *s) {
     /* The block's first word is its size: the 0x5c8, 0x5dc and 0x600-byte versions are
@@ -432,7 +492,7 @@ static uint32_t h_SavedataInitStart(CpuState *s) {
     s_dlg_result = 0;
     MEM_W32(A0 + 0x1c, 0);
     dialog_unlock();
-    sr_savelist_overlay_abandon();       /* the slot was free: a list still open is nobody's */
+    sr_replay_dialog_abandon(sr_savelist_overlay_abandon);   /* the slot was free: a list still open is nobody's */
     html_viewer_notice_gives_way();
     if (getenv("SR_DLGLOG")) { static int n=0; fprintf(stderr, "** SavedataInitStart #%d **\n", ++n);
         uint32_t p = A0;
@@ -521,28 +581,32 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
     dialog_unlock();
     if (param && list_poll) {
         char name[SAVELIST_NAME_MAX];
-        const int answer = sr_savelist_overlay_poll(name, (int)sizeof(name));
-        if (!answer && sr_savelist_overlay_active()) return 0;      /* still choosing */
+        const int answer = dialog_poll(name, (int)sizeof(name), dialog_list_poll_live);
+        if (answer == SR_DIALOG_PENDING) return 0;      /* still choosing */
         dialog_lock();
-        const int taken = generation == s_dlg_generation && s_dlg_list_waiting;
-        if (taken) s_dlg_list_waiting = 0;
+        const unsigned mode = generation == s_dlg_generation ? s_dlg_list_waiting : 0u;
+        if (mode) s_dlg_list_waiting = 0;
         dialog_unlock();
-        if (!taken) return 0;
+        if (!mode) return 0;
         /* The row the person chose, with any overwrite or delete confirmed on the list, carried
          * out from the list as it was opened (savedata.c). An already-open list that went away
          * without an answer (for example, abandoned after a dialog draw failure, #3507) finishes
-         * as CANCELLED (result 1) so nothing is loaded, saved or deleted that nobody chose. Note
-         * the parity difference for LISTLOAD and LISTSAVE: a fresh headless run below
-         * (sr_savedata_execute_sized) acts on the focused row, whereas losing the UI mid-list
-         * cancels visibly; LISTDELETE cancels in both paths. */
+         * as CANCELLED (result 1) so nothing is loaded, saved or deleted that nobody chose. A
+         * fresh list a person cannot be shown is cancelled the same way below; only a run with
+         * nobody there (sr_savedata_execute_sized) acts on the focused row. */
         char game_name[14];
         const bool writes = answer == 1 && savedata_claims_name(param, game_name);
         const uint32_t result = sr_savedata_execute_list_choice(param, size, answer == 1 ? name : NULL);
         if (writes && result == 0u) sr_saves_claims_game_name(game_name);
+        /* Mode 7 returns to a fresh list after each confirmed delete. Circle cancels and
+         * deleting the last save finishes the operation. PSP results are UNMEASURED. */
+        unsigned reopened = 0u;
+        if (mode == 7u && result == 0u) (void)savedata_list_open(param, size, &reopened);
         dialog_lock();
         if (generation == s_dlg_generation) {
             s_dlg_result = result;
-            s_dlg_work_done = 1;
+            s_dlg_list_waiting = reopened;
+            s_dlg_work_done = !reopened;
         }
         dialog_unlock();
         return 0;
@@ -550,15 +614,26 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
     if (param) {
         /* A list-mode dialog with a person at the window: the list opens and the operation
          * waits for their choice. Any other dialog runs its operation now. */
-        if (savedata_list_open(param, size)) {
+        unsigned mode = 0u;
+        const int list = savedata_list_open(param, size, &mode);
+        if (list == SAVEDATA_LIST_OPEN) {
             dialog_lock();
-            if (generation == s_dlg_generation) s_dlg_list_waiting = 1;
+            if (generation == s_dlg_generation) s_dlg_list_waiting = mode;
             dialog_unlock();
             return 0;
         }
         char game_name[14];
-        const bool writes = savedata_claims_name(param, game_name);
-        uint32_t result = sr_savedata_execute_sized(param, size);
+        const bool writes = list == SAVEDATA_LIST_NONE && savedata_claims_name(param, game_name);
+        uint32_t result;
+        if (list == SAVEDATA_LIST_UNSEEN) {
+            /* The result a game gets when the player backs out of the list (CANCELLED, as
+             * Circle gives above). */
+            fprintf(stderr, "sceUtilitySavedata: the window could not show the save list; cancelled, "
+                            "nothing loaded, saved or deleted\n");
+            result = sr_savedata_execute_list_choice(param, size, NULL);
+        } else {
+            result = sr_savedata_execute_sized(param, size);
+        }
         if (writes && result == 0u) sr_saves_claims_game_name(game_name);
         dialog_lock();
         if (generation == s_dlg_generation) {
@@ -741,12 +816,23 @@ static int msg_dialog_no_cancel(uint32_t param_size, uint32_t options) {
     return param_size == 0x2c4u && (options & MSG_DIALOG_OPTION_NOCANCEL) != 0u;
 }
 
-static uint32_t msg_dialog_unshown_answer(uint32_t param, uint32_t param_size) {
+/* The answer of a dialog the window did not show. Where a person sits at a window that cannot draw
+ * it, a question gets No, whatever button the game put the cursor on and whether or not it takes
+ * Circle: nobody saw it, so nobody said Yes (#3714, #5899). No is a button of every such dialog.
+ * That it is the answer is a host fallback, UNMEASURED on a PSP. The log names the question. */
+static uint32_t msg_dialog_unshown_answer(uint32_t param) {
     const uint32_t options = MEM_R32(param + 0x23c);
-    if (sr_dialog_ui_draw_failed() && (options & MSG_DIALOG_OPTION_YESNO) &&
-        !msg_dialog_no_cancel(param_size, options)) {
-        fprintf(stderr, "sceUtilityMsgDialog: presenter failed; the answer will be NO, as Circle "
-                "(UNMEASURED)\n");
+    if (s_dialog_draw_failed && (options & MSG_DIALOG_OPTION_YESNO)) {
+        char question[MSG_DIALOG_MESSAGE_BYTES + 1u];
+        uint32_t n = 0;
+        for (; n < MSG_DIALOG_MESSAGE_BYTES; n++) {
+            const uint8_t c = MEM_R8(param + MSG_DIALOG_MESSAGE_AT + n);
+            if (!c) break;
+            question[n] = c < 0x20u || c == 0x7fu ? ' ' : (char)c;
+        }
+        question[n] = '\0';
+        nk_guest_log("sceUtilityMsgDialog: the window could not show the question \"%s\"; the answer "
+                     "will be NO (UNMEASURED)\n", question);
         return 2u;
     }
     return msg_dialog_default_answer(options);
@@ -770,7 +856,7 @@ static int msg_dialog_open_session(uint32_t param, uint32_t param_size) {
     if (getenv("SR_DLGLOG"))
         fprintf(stderr, "MsgDialog: open in the window: type=%" PRIu32 " error=0x%08" PRIx32
                 " options=0x%08" PRIx32 "\n", MEM_R32(param + 0x34), MEM_R32(param + 0x38), options);
-    return sr_dialog_ui_msg_open(text, error_mode, MEM_R32(param + 0x38), options, no_cancel);
+    return dialog_msg_open(text, error_mode, MEM_R32(param + 0x38), options, no_cancel);
 }
 
 /* sceUtilityGamedataInstall copies the disc's PSP_GAME/INSDIR to the Memory Stick and writes a
@@ -802,8 +888,7 @@ static int msg_dialog_open_session(uint32_t param, uint32_t param_size) {
  * (Hot Shots Tennis plays on; one that needs the data may not). Returns 1 when the notice is
  * open in the window. */
 static const char k_gamedata_notice[] =
-    "This game asked to install data to the Memory Stick. Installing game data is not supported "
-    "yet. The game was told the install was cancelled.";
+    NK_UI_STR(RUNTIME_DIALOG_INSTALL);
 static int gamedata_install_decline(void) {
     static int s_derived_logged;
     if (!s_derived_logged) {
@@ -818,7 +903,7 @@ static int gamedata_install_decline(void) {
         text[n] = (uint16_t)(unsigned char)k_gamedata_notice[n];
     text[n] = 0;
     const int host = dialog_ui_host();
-    const int shown = host && sr_dialog_ui_msg_open(text, 0, 0u, 0u, 0);
+    const int shown = host && dialog_msg_open(text, 0, 0u, 0u, 0);
     fprintf(stderr, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate declined the "
             "install of PSP_GAME/INSDIR to the Memory Stick: nothing was copied and the dialog "
             "finishes CANCELLED (result %u), so the game is told the install was cancelled; %s "
@@ -1013,16 +1098,16 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
     dialog_unlock();
 
     if (param && msg_poll) {
-        /* The person's answer, the presenter's No when cancel is allowed, or the fallback
-         * when the request went away without an answer. A V1 block has no buttonPressed. */
-        int answer = sr_msgdialog_overlay_poll();
-        if (!answer && sr_msgdialog_overlay_active()) return 0;     /* still choosing */
+        /* The person's answer, or the unshown one when the request went away without an answer.
+         * A V1 block has no buttonPressed. */
+        const int answer = dialog_poll(NULL, 0, dialog_msg_poll_live);
+        if (answer == SR_DIALOG_PENDING) return 0;     /* still choosing */
         /* The gamedata notice has no answer to hand over: it finishes CANCELLED, nothing
          * installed, however it was closed. Its block has no buttonPressed. */
         const int notice = kind == UTILITY_GAMEDATA;
         if (!notice && param_size >= 0x244u) {
             if (answer) MEM_W32(param + 0x240, (uint32_t)answer);
-            else default_answer = msg_dialog_unshown_answer(param, param_size);
+            else default_answer = msg_dialog_unshown_answer(param);
         }
         dialog_lock();
         if (generation == d->generation) {
@@ -1069,7 +1154,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
              * block gets that answer at FINISHED: an Abort before then leaves buttonPressed
              * as the game set it (utility_dialog_abort). */
             if (msg_dialog_open_session(param, param_size)) msg_waiting = 1;
-            else if (param_size >= 0x244u) default_answer = msg_dialog_unshown_answer(param, param_size);
+            else if (param_size >= 0x244u) default_answer = msg_dialog_unshown_answer(param);
         }
     }
     if (param || adhoc) {
@@ -1125,7 +1210,7 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
     dialog_unlock();
     /* Nobody is left to answer a request that is still open: a late answer is discarded (as
      * pataport 8c47d59a closes it here and on Abort). */
-    if (d->kind == UTILITY_MSG) sr_msgdialog_overlay_abandon();
+    if (d->kind == UTILITY_MSG) sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);
     return 0;
 }
 /* sceUtilityMsgDialogAbort(void). Measured on a PSP by pspautotests
@@ -1164,7 +1249,7 @@ static uint32_t utility_dialog_abort(UtilityDialog *d) {
     dialog_unlock();
     /* The aborted dialog finishes on a later Update; the request a person was answering is
      * closed now, so its answer is discarded. */
-    if (d->kind == UTILITY_MSG) sr_msgdialog_overlay_abandon();
+    if (d->kind == UTILITY_MSG) sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);
     return 0;
 }
 static uint32_t h_MsgDialogAbort(CpuState *s);
@@ -1192,8 +1277,7 @@ static struct {
     unsigned notice : 1;    /* the window shows its notice, and the person has not closed it */
 } s_html_viewer;
 static const char k_html_viewer_notice[] =
-    "This game asked to open a page in the PSP's web browser. Nakagawa has no web browser. The game "
-    "goes on as if you had closed it.";
+    NK_UI_STR(RUNTIME_WEB_BROWSER_NOTICE);
 void hle_htmlviewer_reset_locked(void) { memset(&s_html_viewer, 0, sizeof s_html_viewer); }
 static void html_viewer_notice_gives_way(void) {
     if (!s_html_viewer.notice) return;
@@ -1284,7 +1368,7 @@ static uint32_t h_MsgDialogInit(CpuState *s) {
     if (utility_slot_busy()) return SCE_ERROR_UTILITY_INVALID_STATUS;
     if (!utility_param_size_ok(A0, sizes, sizeof(sizes) / sizeof(sizes[0]))) return 0x80110004u;
     const uint32_t started = utility_dialog_init(&s_msg_dialog, A0);
-    if (!started) sr_msgdialog_overlay_abandon();   /* the slot was free: an open request is nobody's */
+    if (!started) sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);   /* the slot was free: an open request is nobody's */
     return started;
 }
 #define UTILITY_DIALOG_HANDLERS(prefix, slot) \
@@ -1526,8 +1610,7 @@ static int osk_read_utf16(uint32_t addr, wchar_t *out, int max) {
 enum { OSK_NOTICE_NONE = 0, OSK_NOTICE_DUE, OSK_NOTICE_OPEN, OSK_NOTICE_DONE };
 static int s_osk_notice = OSK_NOTICE_NONE;  /* this keyboard's notice; scheduler thread */
 static const char k_osk_notice[] =
-    "This game asked for text from the on-screen keyboard, which cannot be shown on this "
-    "system. The game was told the entry was cancelled.";
+    NK_UI_STR(RUNTIME_DIALOG_NO_KEYBOARD);
 
 static void osk_decline_field(int field, int count) {
     fprintf(stderr, "OSK_HOST_UNAVAILABLE: sceUtilityOskGetStatus could not open a live on-screen "
@@ -1547,14 +1630,14 @@ static int osk_notice_step(void) {
         for (; k_osk_notice[n] && n + 1u < MSGDIALOG_TEXT_MAX; n++)
             text[n] = (uint16_t)(unsigned char)k_osk_notice[n];
         text[n] = 0;
-        const int shown = dialog_ui_host() && sr_dialog_ui_msg_open(text, 0, 0u, 0u, 0);
+        const int shown = dialog_ui_host() && dialog_msg_open(text, 0, 0u, 0u, 0);
         s_osk_notice = shown ? OSK_NOTICE_OPEN : OSK_NOTICE_DONE;
         fprintf(stderr, "OSK_HOST_UNAVAILABLE: %s\n",
                 shown ? "the window tells the person; the keyboard stays VISIBLE until they "
                         "close the notice"
                       : "nobody at the window to tell, no notice shown");
     } else if (s_osk_notice == OSK_NOTICE_OPEN) {
-        if (!sr_msgdialog_overlay_poll() && sr_msgdialog_overlay_active()) return 1;
+        if (dialog_poll(NULL, 0, dialog_msg_poll_live) == SR_DIALOG_PENDING) return 1;
         s_osk_notice = OSK_NOTICE_DONE;
     }
     return s_osk_notice == OSK_NOTICE_OPEN;
@@ -1566,7 +1649,7 @@ static int osk_notice_step(void) {
 void osk_abandon_request(void) {
     if (s_osk_request_open) sr_osk_text_entry_abandon();
     s_osk_request_open = 0;
-    if (s_osk_notice == OSK_NOTICE_OPEN) sr_msgdialog_overlay_abandon();
+    if (s_osk_notice == OSK_NOTICE_OPEN) sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);
     s_osk_notice = OSK_NOTICE_NONE;
 }
 
@@ -1902,7 +1985,8 @@ void sr_hle_loadexec_reset_guest_state(void) {
     hle_videocodec_guest_reset();     /* sceVideocodec, sceAudiocodec and the ME RAM model */
     hle_mp4_guest_reset();            /* sceMp4 lifecycle state */
 
-    sr_msgdialog_overlay_abandon();
+    /* Whichever dialog is open ends for a recording too, once, before the next program's first. */
+    sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);
     sr_savelist_overlay_abandon();
     s_dlg_list_waiting = 0;
     osk_abandon_request();

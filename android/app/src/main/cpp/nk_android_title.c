@@ -43,6 +43,7 @@
 #include "nk_platform.h"
 
 #if defined(__ANDROID__)
+#include "../rt/iso.h"
 #include <SDL3/SDL_system.h>   /* SDL_GetAndroidJNIEnv */
 #else
 /* This file is also built on Linux, without SDL, by its host test (tools/test_android_build.py),
@@ -154,6 +155,19 @@ static void set_perf_counters_default(void) {
     fprintf(stderr, "nk_android_title: performance counters on (SR_PERF=1): %s is there\n", marker);
 }
 
+/* The import could not apply every variable; its own NK_ENV_IMPORT_FAILED lines say which. The game
+   goes on: except under ARM translation, Os.setenv already set them all in this C library, so
+   ending the run here would stop a game that has everything it needs. Without the launcher's two
+   files the launcher does not learn that the game started or ended, so the line says whether they
+   are known. Called once the log is open, so the run log has it too. */
+static void report_failed_import(void) {
+    const char *pid_file = getenv("NK_ANDROID_PID_FILE");
+    const char *exit_file = getenv("NK_ANDROID_EXIT_FILE");
+    fprintf(stderr, "nk_android_title: TITLE_ENV_INCOMPLETE: not every variable of this start could be "
+                    "read from Java; the game goes on (pid file %s, exit file %s)\n",
+            pid_file && pid_file[0] ? "known" : "missing", exit_file && exit_file[0] ? "known" : "missing");
+}
+
 /* The last step before the process ends: the log is drained first, so the launcher, which takes
    the exit file as the end of the run, has every line by then. Called with s_exit_lock held. */
 static void finish_process(int status) {
@@ -211,17 +225,24 @@ __attribute__((visibility("default"))) int nk_android_title_main(int argc, char 
        app folder) with Os.setenv, which an arm64 library under ARM translation does not see. A
        library the APK ships by name took them in its JNI_OnLoad; one SDL dlopen()s by path (a
        package in the files folder) has no JNI_OnLoad, so they are applied here, on SDL's Java
-       thread, before anything reads them. A failure is logged by name (NK_ENV_IMPORT_FAILED);
-       the launcher then still reports the missing pid and boot event. */
-    (void)nk_platform_android_import_environment(SDL_GetAndroidJNIEnv());
+       thread, before anything reads them. */
+    const bool imported = nk_platform_android_import_environment(SDL_GetAndroidJNIEnv());
     write_number_file("NK_ANDROID_PID_FILE", (long)getpid());
     /* The GE the in-app Play path asks for (NK_PLAY_GPU_GE, which nk_launch_start sets), so a title
        started straight through TitleActivity (a kit's start-title.py, adb am start) does not fall
        back to the runtime's software default. It fills in only a value neither the process nor the
        import set: any explicit value, 0 or empty (both the software GE) included, is kept. */
     set_env_default("SR_GPU_GE", NK_PLAY_GPU_GE);
+    /* The launcher always sends on or off here. A title started without it eases, since the
+       runtime may not ask Java from a guest's stack (#5951). */
+    set_env_default("SR_REDUCE_MOTION", "off");
     set_project_font_default();
     (void)nk_platform_host_startup("nakagawa-title");
+    if (!imported) report_failed_import();
     set_perf_counters_default();
+#if defined(__ANDROID__)
+    /* Open the document on SDL's Java thread before a guest coroutine can ask for it. */
+    if (nk_disc_document(getenv("PSP_ISO")) && iso_init() != 0) __wrap_exit(1);
+#endif
     __wrap_exit(main(argc, argv));
 }

@@ -110,7 +110,7 @@ The binary staging step passes `-ExcludeOptionalFonts` to `tools/copy_build_asse
 
 The attestation workflow runs `"$PYTHON" tools/stage_runtime_dlls.py --target dist/bin --include-ui-fonts --runtime-manifest` (Windows CPython 3.15.3) under `set -euo pipefail`, then checks the result with `--verify-runtime-manifest`, which with `--require-identical` also fails unless `dist/bin/SDL3.dll` has the bytes of the locked UCRT64 install's `SDL3.dll` (`STAGED_FILE_MISMATCH`, or `STAGED_FILE_UNREADABLE` when one of the two cannot be read); a nonzero exit aborts the job before artifact upload. The runtime manifest, `bin/runtime-manifest.json`, is attested with the binaries ([layout](RUNTIME_PACKAGING_ARCHITECTURE.md#8-portable-layout-runtime-identity-and-user-state)). Packaging copies the verified runtime files byte-for-byte and does not run the stager again.
 
-Complete the exact candidate's local release gates and hosted CI before packaging. The binary bundle must come from the [Trusted provenance attestation workflow](../.github/workflows/provenance-attestation.yml), which runs on `main` only after a maintainer freezes the exact candidate SHA. It checks that the required `candidate_sha` equals the workflow's checked-out commit, builds `nakagawa_player.exe` and `production_smoke.exe`, stages their runtime files and `toolchain.json`, builds the two showcase demos into `dist/bin/demos/` (where the player finds them and lists them under **Test this PC**), creates SLSA Build L2 attestations for every file under `dist/`, and uploads a workflow artifact. The demos' PSP programs need PSPDEV, so its `showcase_prx` job first builds them on Linux with the PSPDEV pinned in `assets/upstream/pspdev.lock.json` (`tests/fixtures/showcase/showcase.py build-prx`); the Windows job then builds their packages from those PRXs with its own toolchain (`showcase.py build --prebuilt-prx-dir`). This workflow does not create a tag, release, or release asset.
+Complete the exact candidate's local release gates and hosted CI before packaging. The binary bundle must come from the [Trusted provenance attestation workflow](../.github/workflows/provenance-attestation.yml), which runs on `main` only after a maintainer freezes the exact candidate SHA. It checks that the required `candidate_sha` equals the workflow's checked-out commit, builds `nakagawa_player.exe` and `production_smoke.exe`, stages their runtime files and `toolchain.json`, builds the two showcase demos into `dist/bin/demos/` (where the player finds them and lists them under **Test this device**), creates SLSA Build L2 attestations for every file under `dist/`, and uploads a workflow artifact. The demos' PSP programs need PSPDEV, so its `showcase_prx` job first builds them on Linux with the PSPDEV pinned in `assets/upstream/pspdev.lock.json` (`tests/fixtures/showcase/showcase.py build-prx`); the Windows job then builds their packages from those PRXs with its own toolchain (`showcase.py build --prebuilt-prx-dir`). This workflow does not create a tag, release, or release asset.
 
 The public-safe export command filters the source with `assets/public_source_profile.json` and needs the maintainer-controlled publication inputs before the output can be called a release asset. The package retains the source tree under `source/` so the player can resolve its BUILD GAME CLI from the installed layout.
 
@@ -124,7 +124,7 @@ In the release commit, update every page that names the latest release (keep dow
 
 - `docs/FIRST_GAME.md`: update the latest release name, ZIP and `.sha256` names, `Get-FileHash` command and published hash, release-notes links, build-tools and update wording, and any `On main` or draft-notes references.
 - `README.md`: point both download links (the top line and **Download the latest release**) to the new release's tag, and the "how to check the download" link to its release notes.
-- `README.md` badges: once the release notes' `Status:` lines (below), the player's version and the Download column in `docs/PLATFORMS.md` are changed, run `python tools/gen_badges.py`. It redraws the badges in `docs/images/badges/` and updates their alt texts.
+- After updating the release notes' `Status:` lines (below), the player's version and the Download column in `docs/PLATFORMS.md`, run `python tools/gen_badges.py`. It updates the current README row and redraws the local badges. The live release badge follows GitHub after publication.
 - `ACCESSIBILITY.md`: update the current-release and next-release sentences near the top.
 - `docs/README.md`: point the current-release and latest-notes entries to the new release, update the status table (`DRAFT` to `CURRENT`, previous release to `HISTORICAL`), and change the example tag in the "Which version is this?" banner.
 - `docs/SETUP.md` and `docs/YOUR_OWN_GAMES.md`: change the example tag in the "Which version is this?" banner.
@@ -386,7 +386,7 @@ Then sign that checksum file twice on the offline signing machine, once with eac
 
 `prereqs/` carries the pinned build prerequisites from `assets/prereq_manifest.json`, CPython and the MSYS2 UCRT64 packages, unpacked in the layout the per-user download installs, plus `installed.json` and `bundle-inventory.txt` ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). BUILD GAME uses it without a consent card or a download ([`SETUP.md`](SETUP.md#player-build-game-prerequisites)). The staging step downloads each archive from its pinned host into the cache, or reuses a cached copy, checks its exact size and SHA-256, unpacks it with the per-user installer's path and link rules (a package link becomes a copy of its target, because a ZIP cannot carry links), removes the documentation folders `share/doc`, `share/info` and `share/man`, writes `notices/SOURCES.txt`, and then verifies the whole tree, file contents included. It prints the bundle's `file_count`, `unpacked_bytes` and `stripped_documentation`: record the first two in the release notes. The ZIP's own size and SHA-256 go on the release page, not in the notes, because the notes are inside the ZIP. The bundled third-party executables keep their upstream bytes and are not re-signed. From the source checkout, `python -m tools.nk_core.prereq_fetcher --manifest assets/prereq_manifest.json --verify-bundle <extracted folder>/prereqs` repeats the full check on an extracted copy. A ZIP that contains `prereqs/` is published only together with its prerequisite source archive, in the same release ([policy below](#bundled-prerequisite-licensing-policy)).
 
-The source archive step writes `nakagawa-recomp-<version>-prerequisite-sources.zip` beside the ZIP, outside the stage. It downloads each pinned source file into the same cache, or reuses a cached copy, checks its exact size and SHA-256, stores it unchanged under one top-level folder with `SOURCES.txt`, and verifies the archive again, contents included. It prints `source_count`, `source_bytes`, `archive_bytes` and `archive_sha256`: record the archive size in the release notes next to the ZIP figures, and attach the archive and its `.sha256` to the same release as the ZIP. `python -m tools.nk_core.prereq_fetcher --manifest assets/prereq_manifest.json --verify-source-archive <archive>` repeats the check on a downloaded copy.
+The source archive step writes `nakagawa-recomp-<version>-prerequisite-sources.zip` beside the ZIP, outside the stage. It downloads each pinned source file into the same cache, or reuses a cached copy, checks its exact size and SHA-256, stores it unchanged under one top-level folder with `SOURCES.txt`, and verifies the archive again, contents included. The three MinGW-w64 source packages repeat most of each other's files, so they are packed together, unchanged, in `mingw-w64.tar.xz` in that folder; `SOURCES.txt` names it beside each of them. It prints `source_count`, `source_bytes`, `archive_bytes` and `archive_sha256`: record the archive size in the release notes next to the ZIP figures, and attach the archive and its `.sha256` to the same release as the ZIP. `python -m tools.nk_core.prereq_fetcher --manifest assets/prereq_manifest.json --verify-source-archive <archive>` repeats the check on a downloaded copy.
 
 The artifact auditor binds all finished ZIP members to their paths, expected roles, sizes, and SHA-256 values. It derives the ZIP's checksum list from the independent layout. The approved release inputs pin the host executables and both bundled source-owned showcase demos. The artifact auditor checks those `bin/` members directly against the approved bundle. The source tree's `assets/release_manifest.json` records presentation assets separately. For an older bundle without a runtime manifest, the packer verifies the derived manifest against those same runtime files. It checks the prerequisite subtree against the separate reconstruction from the pinned archives. When the approved bundle includes `signing-record.json`, both layouts carry those exact bytes at the root. For a signed release, keep the complete, verified pre-sign workflow bundle and pass it as `--attested-bundle`. The audit binds the signing record's original executable and inventory hashes to that bundle and its signed or refreshed hashes to the archive. The signing record may use an explicit `null` for the inventory's original hash only when the verified pre-sign bundle had no inventory. The toolchain record identifies the frozen source commit in both layouts and the bundle. `--artifact-reference` can also read an independently reviewed pin JSON with `format` set to `nakagawa-release-artifact-reference`, `schema_version` set to 1, `source_commit`, an `empty_folders` list with trailing slashes, and `files` rows containing `path`, `role`, `size` and `sha256`. The roles are `runtime` under `bin/`, `showcase` under `bin/demos/`, `prerequisite` under `prereqs/`, `source` under `source/`, and `distribution` elsewhere. Omit `SHA256SUMS.txt` from the pin rows. Keep both reference forms outside the staged folder and release archive.
 
@@ -403,9 +403,11 @@ form. This project's own records in the folder are left out: its JSON files, and
 decrypted copy, if it holds two checksums and nothing else and the second one is that copy's.
 
 An input that shares no run with what it holds is refused: a compressed disc image, and an encrypted module
-(`~PSP`, or `~SCE` in front of it) without its decrypted one. In a folder, every encrypted module needs a decrypted
-file beside it that has the size its header gives and holds its module name. The refusal counts the modules that
-lack one and gives their places among the folder's encrypted files, sorted by path.
+(`~PSP`, or `~SCE` in front of it) without its decrypted one. In a folder, every encrypted module needs its decrypted
+file beside it. That file holds the module's name and has a size that the encrypted header gives: the module's, or
+the data's when the data is not compressed, because that is what a decryptor writes. A copy of another size counts
+when its `.source` note names the encrypted file. The refusal counts the modules that lack one and gives their places
+among the folder's encrypted files, sorted by path.
 
 The recipes for the ZIP and the Linux archive stop when no input is given, unless you set the skip they name. The
 tool itself runs without the option, and the printed event then says `"original_bytes_scan": "NOT_RUN"`. The
@@ -419,7 +421,9 @@ The inputs are private, so this runs only on the maintainer's PC and only the pa
 refusal lists every run by package file, offset and length, with the number of the input, never an input's name or
 bytes. The list ends early, and says so, when the package shares megabytes with an input.
 The tool reads every input once for each 256 MB of package. In measurements a 1.3 GB disc took one minute against
-a package of a few files and 13 minutes against 450 MB, so allow up to an hour for a full package.
+a package of a few files and 13 minutes against 450 MB, so allow up to an hour for a full package. Two made-up discs
+of 3.2 GB together took 7 minutes against v0.1.0's APK, 10 against its Linux archive and 38 against its Windows ZIP,
+with up to 3 GB of memory.
 Inputs with much uncompressed simple data take longer: 64 MB of masks against 64 MB of masks took two minutes.
 
 These bytes do not count, because unrelated files share them. A run is reported when 64 bytes in a row are left
@@ -428,7 +432,8 @@ outside them, or when one of the two rules for simple data below reports it:
 - a 32-byte stretch of filler: fewer than 8 different byte values, 24 or more zeros, a pattern that repeats every 16
   bytes or less, or bytes or whole 16-, 32- or 64-bit numbers with one constant step;
 - the public tables that `_public_tables` in `tools/stage_install.py` lists with their sources, such as the CRC-32
-  table and the powers of ten. Add one there only when a public source defines every byte of it.
+  and Deflate tables of zlib, the constants of SHA-256 and the powers of ten. Add one there only when the scan has
+  reported it and a public source defines every byte of it.
 
 Simple data, such as a picture with a few palette entries, a mask or a table of small numbers, can be filler in every
 32-byte stretch. The second rule judges a long shared run as a whole. It leaves out only the patterns of 16 bytes or
@@ -439,10 +444,10 @@ be.
 
 The third rule is for pictures and maps of flat areas, in which nearly everything is left out. It takes all runs of
 512 bytes or more in one package file that the other rules do not report, and judges them together. Each is written
-as an outline: the rest, and the first 16 bytes and the length of every left-out part. Runs with the same outline
-count once. The runs are reported when they have 4,096 bytes or more and their outlines need 400 bytes or more after
-deflate. A left-out part of up to 4,000 bytes stays inside a run of 8 KiB or more, and one of up to 32,000 bytes
-inside a run of 64 KiB or more. A longer one may divide the run.
+as an outline: the rest, and the first 16 bytes and the length of every left-out part that is no public table. Runs
+with the same outline count once. The runs are reported when they have 4,096 bytes or more and their outlines need
+400 bytes or more after deflate. A left-out part of up to 4,000 bytes stays inside a run of 8 KiB or more, and one of
+up to 32,000 bytes inside a run of 64 KiB or more. A longer one may divide the run.
 
 The bytes of a ZIP or APK outside its entries' data are scanned too: anything before the first entry or between two,
 the headers, a signing block and the comment. They are listed as `(archive bytes outside the entries, from <offset>)`.
@@ -456,6 +461,10 @@ What the scan does not show:
 - The bytes of a `.tar.gz` outside its files, such as the headers and the padding, are not scanned.
 - A compressed or encrypted file inside the package is compared as it is stored. What it holds is not seen.
 - Other public code and tables that the game carries too are reported like any other run. Check every listed run.
+  To see what to expect, a made-up PSP program that links zlib, libpng, libjpeg, Lua, Vorbis, Expat, Mbed TLS and the
+  C++ runtime was compared with v0.1.0's files. The APK shares one run with it and the Linux archive three, all
+  tables of Vorbis and libjpeg. The Windows ZIP shares mostly the messages of libpng and of the C++ runtime. The
+  bundled demos share the PSPDEV C library with any program built with PSPDEV.
 
 ### Linux archive
 
@@ -733,6 +742,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Publication audit (self-consistency) failed.' 
 
 ### Bundled prerequisite licensing policy
 
+As agreed in [#5994](https://github.com/Jstar269/Nakagawa-Recomp/issues/5994#issuecomment-8146487959),
+the source ZIP keeps the complete `mingw-w64-crt`, `mingw-w64-headers` and `mingw-w64-winpthreads` packages.
+Unpack `mingw-w64.tar.xz` inside the ZIP to get all three. Compressing them together saves space because
+they share a Git repository. Use the same liblzma version for both reproducibility runs.
+Both copies of `SOURCES.txt` name the inner archive for each package. Staging checks each original file
+against its pinned size and SHA-256 before packing it. Verification repeats those checks inside the archive.
+
 The policy agreed on [#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285), implemented by the package script above:
 
 - **Corresponding source ships with the release, not as a written offer.** The prerequisite source archive holds, for every bundled prerequisite, the source it was built from: the MSYS2 source package (`*.src.tar.zst`, with the PKGBUILD, the MSYS2 patches and the upstream source tarballs) of each MSYS2 package's pkgbase at the pinned version, the python.org source release of CPython, and the exact source inputs for CPython's Windows runtime libraries (below). It is published next to the ZIP in the same release.
@@ -906,7 +922,7 @@ Steps:
    ```
 
 6. Start `%USERPROFILE%\Nakagawa\bin\nakagawa_player.exe` from Explorer. Releases are not Authenticode-signed, so a SmartScreen warning is possible: record its exact text for [#1284](https://github.com/Jstar269/nakagawa-recomp/issues/1284), check the download as the release notes describe, and continue only when those checks pass. An antivirus detection or quarantine is a separate result, not something to allow: stop, record the exact detection and treat it as a failure to investigate. Neither is a download prompt.
-7. Click **START SETUP WIZARD** and add your game image. The player decrypts an encrypted executable itself, on this PC ([Encrypted executables](SETUP.md#encrypted-executables)). If the game card names a file it could not decrypt, record the card's text.
+7. Click **START SETUP WIZARD** and add your game image. The player decrypts an encrypted executable itself, on this device ([Encrypted executables](SETUP.md#encrypted-executables)). If the game card names a file it could not decrypt, record the card's text.
 8. Select **BUILD GAME**. Pass: no consent card and no download prompt appear, and the build completes. A `PREREQUISITE_BUNDLE_INVALID` card names the damaged file: record the name, it is a failure. Any build-tool consent card is a failure.
 9. Select **Play**. Pass: the title reaches its first interactive screen and accepts input.
 10. Open **Settings → Third-party notices**. Pass: under **Build tools and their licenses** it lists the bundled components, and **OPEN LICENSE TEXTS** opens `%USERPROFILE%\Nakagawa\prereqs\notices`, which contains `SOURCES.txt`.

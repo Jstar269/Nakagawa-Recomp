@@ -115,6 +115,26 @@ def _issue_number_literal_failures(rel_path: str, source: str) -> list[str]:
     return failures
 
 
+#: The player calls the machine it runs on "this device", whatever that is (#4319). "A computer" or
+#: "your computer" is another one, where a game is built.
+_THIS_PC_RE = re.compile(r"\b(?:this PC|your PC|this computer|the computer|PC LIMITED)\b", re.I)
+_C_STRINGS_RE = re.compile(r'"(?:\\.|[^"\\])*"(?:[\s\\]*"(?:\\.|[^"\\])*")*')
+
+
+def _device_word_failures(rel_path: str, source: str) -> list[str]:
+    """Each C string of source that calls the device a PC, as path:line: words."""
+    # Comments and characters blank, their lines kept; the pieces of one literal are joined.
+    text = _C_TOKEN_RE.sub(
+        lambda t: t[0] if t[0].startswith('"') else "\n" * t[0].count("\n") + " ", source)
+    failures: list[str] = []
+    for literal in _C_STRINGS_RE.finditer(text):
+        words = "".join(piece[1:-1] for piece in _C_TOKEN_RE.findall(literal[0]))
+        if _THIS_PC_RE.search(words):
+            line = text.count("\n", 0, literal.start()) + 1
+            failures.append(f"{rel_path}:{line}: {words}")
+    return failures
+
+
 def _python_non_docstring_literals(path: Path) -> list[tuple[int, str]]:
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(path))
@@ -281,6 +301,43 @@ class NkCoreTests(unittest.TestCase):
             _issue_number_literal_failures("src/player/x.c", "draw_issue_links();"),
             ["src/player/x.c: draw_issue_links"],
         )
+
+    def test_the_device_word_rule_reads_what_a_person_sees(self) -> None:
+        cases = {
+            "a literal": ('f("Runs on this PC.");', 1),
+            "a literal in two pieces": ('f("Copied to your "\n  "PC; done.");', 1),
+            "a macro over two lines": ('#define TEXT "It stays on " \\\n    "this computer."', 1),
+            "the word computer": ('f("Restart the computer.");', 1),
+            "the speed readout": ('f("PC LIMITED");', 1),
+            "the device": ('f("Runs on this device.");', 0),
+            "another computer": ('f("Build it again on your computer, or on a computer.");', 0),
+            "two literals": ('f("your ", "PC");', 0),
+            "a comment": ("/* on this PC */ f('\"'); // your PC", 0),
+        }
+        for name, (source, count) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(len(_device_word_failures("src/player/x.c", source)), count)
+
+    def test_the_player_calls_its_machine_this_device(self) -> None:
+        """#4319: the same words on a desktop, a handheld, a TV and a phone, in the launcher, the
+        game, the build, the installer and the problem report. No list of exceptions."""
+        root = Path(__file__).resolve().parents[1]
+        failures: list[str] = []
+        for folder in ("src/player", "src/core", "src/ui", "src/rt", "android/app/src"):
+            for path in sorted((root / folder).rglob("*")):
+                rel = path.relative_to(root).as_posix()
+                if path.suffix not in {".c", ".h", ".inc", ".java"} or "h264_ffmpeg" in rel \
+                        or "selftest" in rel or "player_ui_test" in rel:
+                    continue
+                failures += _device_word_failures(rel, path.read_text(encoding="utf-8"))
+        for name in ("android/app/src/main/res/values/strings.xml", "recomplauncher.json"):
+            failures += [f"{name}: {line.strip()}" for line in
+                         (root / name).read_text(encoding="utf-8").splitlines() if _THIS_PC_RE.search(line)]
+        for path in [root / "tools/nk_cli.py", root / "tools/stage_install.py",
+                     root / "tools/linux_portable.py", root / "tools/verify_installer.py", *sorted((root / "tools/nk_core").glob("*.py"))]:
+            failures += [f"{path.name}:{line}: {words}" for line, words in
+                         _python_non_docstring_literals(path) if _THIS_PC_RE.search(words)]
+        self.assertEqual(failures, [])
 
     def test_user_facing_text_does_not_cite_issue_numbers(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
@@ -968,7 +1025,12 @@ class NkCoreTests(unittest.TestCase):
         self.assertEqual(env["SR_BOOT_PATH"], "disc0:/PSP_GAME/SYSDIR/EBOOT.OLD")
         self.assertEqual(env["SR_FPS_CAP"], "60")
         self.assertEqual(env["SR_GPU_GE"], "1")
-        self.assertEqual(env["SR_DEBUG"], "0x20")
+        # Benchmark records performance figures, as the tools/nk_manager.ps1 profile does, and
+        # logs nothing else (#5399). Failing before: SR_DEBUG was 0x20, which logs every file operation.
+        self.assertEqual(env["SR_DEBUG"], "0")
+        self.assertEqual(env["SR_PERF"], "1")
+        self.assertEqual(env["SR_PERF_CSV"], str(self.temp_dir / "logs" / "perf.csv"))
+        self.assertEqual(env["SR_PERF_JSON"], str(self.temp_dir / "logs" / "perf.json"))
 
         # src/rt/driver.c takes image mode as
         #   --image <image> <base-hex> <entry-hex> <ref-trace> <out-trace> [--sched]
@@ -2670,6 +2732,61 @@ class BoundedLibraryJsonTests(unittest.TestCase):
             lib.save()
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(sorted(item.name for item in self.temp_dir.iterdir()), sorted(["locks", path.name]))
+        self.assertEqual(GameLibrary.load(path).count(), 1)
+
+    def test_a_library_the_system_will_not_show_is_not_an_empty_one(self) -> None:
+        # Review of the launcher bundle, finding 12, the same fault in the tools: the loader
+        # asked only whether a file is there, and "no" also answered refused access and a name
+        # that is no file. That read as an empty library, and a save then wrote one game where
+        # the player's library was.
+        path = self.temp_dir / "library.json"
+        path.mkdir()
+        with self.assertRaisesRegex(ValueError, "library JSON is unreadable"):
+            GameLibrary.load(path)
+        lib = GameLibrary(storage_file=path)
+        lib.add_or_update_game(LibraryGameRecord(
+            disc_id="TEST80003", title_name="Synthetic", iso_path="synthetic.iso",
+        ))
+        with self.assertRaisesRegex(ValueError, "library JSON is unreadable"):
+            lib.save()
+        self.assertTrue(path.is_dir())
+        path.rmdir()
+
+        # The system refuses to say whether the file is there.
+        path.write_text(self._library_text(self._record()), encoding="utf-8")
+        before = path.read_bytes()
+        real_stat = os.stat
+
+        def refused(target, *args, **kwargs):
+            if os.fspath(target) == os.fspath(path):
+                raise PermissionError(13, "Permission denied", os.fspath(path))
+            return real_stat(target, *args, **kwargs)
+
+        with patch("nk_core.library.os.stat", side_effect=refused):
+            with self.assertRaisesRegex(ValueError, "library JSON is unreadable"):
+                GameLibrary.load(path)
+            with self.assertRaisesRegex(ValueError, "library JSON is unreadable"):
+                lib.save()
+        self.assertEqual(path.read_bytes(), before)
+
+        # Another program holds the file while it is saved: nothing is written over it.
+        import nk_core.library as library_module
+        real_read = library_module.read_bounded_json
+
+        def held(target, **limits):
+            if Path(target) == path:
+                raise PermissionError(13, "The file is in use", os.fspath(path))
+            return real_read(target, **limits)
+
+        with patch("nk_core.library.read_bounded_json", side_effect=held):
+            with self.assertRaisesRegex(ValueError, "library JSON is unreadable"):
+                lib.save()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(GameLibrary.load(path).count(), 1)
+        # Missing is still an empty library, and the first save writes it.
+        path.unlink()
+        self.assertEqual(GameLibrary.load(path).count(), 0)
+        lib.save()
         self.assertEqual(GameLibrary.load(path).count(), 1)
 
     def test_save_never_replaces_a_library_a_newer_player_wrote(self) -> None:

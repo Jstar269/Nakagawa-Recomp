@@ -685,6 +685,15 @@ manifest's `source` record is the list's `upstream.repository` and
 | `fallback` | Only with `--fallback`: the second font's `input` record (as above), its `license` block, and the ascending `codes` it draws. |
 | `license` | SPDX id, copyright line, reserved font names, the **full licence text**, its digest, and the source pin's provenance record - or `null` without a pin. |
 
+`--licence FILE --licence-output FILE` puts the font's licence text beside it, byte for byte. For a font
+drawn from two sources, `--fallback-licence FILE --licence-names NAME FALLBACK_NAME` writes both texts into
+that one file, each under its font's name, as UTF-8 with LF line ends.
+
+Every output is written and flushed under a temporary name in its own folder and then renamed. The manifest and
+the licence text come first and the new PGF last. An earlier PGF without them is removed before that, so a
+run stopped at any point never leaves a PGF without the files that belong to it (issue #5695). One that has
+them stays until the new one replaces it, because another build may be reading it (issue #5697).
+
 ## 8. Independence and provenance record
 
 - **Sources used.** The public OpenType/TrueType format documentation (table

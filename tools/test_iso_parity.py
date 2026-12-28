@@ -11,6 +11,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import struct
@@ -19,7 +20,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from typing import ClassVar, TypedDict, cast
+from typing import Callable, ClassVar, TypedDict, cast
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -694,6 +695,7 @@ class IsoParityTests(unittest.TestCase):
 #include <assert.h>
 #include "nk_iso.h"
 #include "../rt/prx_loader.h"
+#include "../rt/asset_index.h"
 #include "nk_library.h"
 #include "nk_title_manifest.h"
 #include "nk_launch.h"
@@ -727,6 +729,36 @@ static bool harness_file_read(void *context, uint64_t offset, void *dst, uint32_
 int main(int argc, char **argv) {
     if (argc < 2) return 1;
     const char *mode = argv[1];
+
+    if (strcmp(mode, "stage_names") == 0) {
+        /* stage_names, one disc name in hex on each line of standard input: its stored name, and
+         * the stored name turned back, in hex. */
+        char line[1024];
+        while (fgets(line, sizeof(line), stdin)) {
+            char name[512], host[SR_VFS_HOST_NAME_CAP], back[SR_VFS_HOST_NAME_CAP];
+            size_t length = 0;
+            unsigned value = 0;
+            while (sscanf(line + 2 * length, "%2x", &value) == 1) name[length++] = (char)value;
+            name[length] = '\\0';
+            if (!sr_vfs_host_name_from_disc(name, host)) {
+                printf("TOO_LONG\\n");
+                continue;
+            }
+            printf("%s:", host);
+            for (const char *c = sr_vfs_disc_name_from_host(host, back); *c; c++)
+                printf("%02x", (unsigned)(unsigned char)*c);
+            printf("\\n");
+        }
+        return 0;
+    }
+
+    if (strcmp(mode, "stage") == 0) {
+        /* stage <iso> <folder>: the player's own extraction of USRDIR/DATA. */
+        if (argc < 4) return 1;
+        const char *roots[] = { "DATA" };
+        printf("STAGE:%d\\n", (int)nk_iso_extract_game(argv[2], argv[3], roots, 1, NULL, NULL));
+        return 0;
+    }
 
     if (strcmp(mode, "elf_layout") == 0) {
         /* elf_layout <file> <module 0|1>: the shared PSP ELF32/MIPS layout rule. */
@@ -1360,6 +1392,7 @@ int main(int argc, char **argv) {
         self.assertEqual(candidates[0]["kind"], "unsupported")
         self.assertIn("code-overlay header is malformed", candidates[0]["reason"])
         self.assertIn("names an entry point", candidates[0]["reason"])
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     @staticmethod
     def _build_prx_without_module_info() -> bytes:
@@ -1401,6 +1434,7 @@ int main(int argc, char **argv) {
             "placement": "runtime", "guest_path": "disc0:/PSP_GAME/USRDIR/901_menu.bin",
         }])
         self.assertEqual((staged / "901_menu.bin").read_bytes(), prx)
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     def test_prx_packed_in_a_disc_file_is_declared_by_its_sector_extent(self) -> None:
         # A game can pack its modules in one archive and load each by the sectors it
@@ -1454,6 +1488,7 @@ int main(int argc, char **argv) {
             iso_file, {"modules": declared}, work / "package", None,
         )
         self.assertEqual((copied / f"{extents[1]}.prx").read_bytes(), prx)
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     def _archive_of_prx_headers(
         self, sectors: int, header_sectors: tuple[int, ...] | range, *,
@@ -1626,6 +1661,7 @@ int main(int argc, char **argv) {
         candidates = nk_cli._discover_iso_module_candidates(bad_iso, "EBOOT.BIN")
         self.assertEqual(candidates[0]["kind"], "unsupported")
         self.assertIn("code-overlay header is malformed", candidates[0]["reason"])
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     def test_non_congruent_valid_module_is_accepted(self) -> None:
         # p_offset (84) and p_vaddr (0) differ modulo p_align 0x10. The loader copies segment
@@ -3935,6 +3971,7 @@ int main(int argc, char **argv) {
         decrypted_modules: dict[str, bytes] | None = None,
         extra_args: dict[str, object] | None = None,
         planner_environments: list[dict[str, str]] | None = None,
+        before_build: Callable[[Path], None] | None = None,
         installed_package: str | None = None,
     ) -> tuple[int, Path, list[str], str]:
         """Press BUILD PACKAGE for an uncatalogued disc whose USRDIR ships modules.
@@ -3943,8 +3980,9 @@ int main(int argc, char **argv) {
         (write_experimental_profile: no guest modules declared). The fake planner
         stops the build at its first codegen step, after the module intake, and
         records its command (and, given planner_environments, its environment).
-        extra_args are further build-package arguments. Returns (exit code, user
-        root, command, stderr).
+        extra_args are further build-package arguments, and before_build gets the
+        user root when all but the build is done. Returns (exit code, user root,
+        command, stderr).
         """
         iso_file = self.temp_dir / f"{disc_id}-experimental-modules.iso"
         user_root = self.temp_dir / f"{disc_id}-user-data"
@@ -3991,12 +4029,141 @@ int main(int argc, char **argv) {
             "psp_header": None,
             **(extra_args or {}),
         })()
+        if before_build is not None:
+            before_build(user_root)
         stderr = io.StringIO()
         with patch.object(nk_cli.subprocess, "run", side_effect=stop_at_codegen), \
              patch.object(nk_cli, "_stage_runtime_assets"), \
              contextlib.redirect_stderr(stderr):
             result = nk_cli.cmd_build_package(args)
         return result, user_root, captured, stderr.getvalue()
+
+    def test_a_build_removes_what_stopped_builds_of_its_disc_left(self) -> None:
+        """#5703: a build that a cancel or a power cut ends leaves its work folders, a few
+        hundred MB each; the next build of the same disc removes every kind of them."""
+        disc_id = "TEST00096"
+        entry = "0123456789abcdef"
+        stopped = [
+            f"cache/packages/{disc_id}/aot-stages/.build-{entry}-abcd1234",
+            f"cache/packages/{disc_id}/aot-stages/.ace-abcd1234",
+            f"cache/packages/{disc_id}/aot-stages/.{entry}.staging-abcd1234",
+            f"cache/packages/{disc_id}/aot-stages/.{entry}.new-abcd1234",
+            # Build for 3DS generates its code here (_n3ds_generated_code).
+            f"cache/packages/{disc_id}/aot-stages/.n3ds-codegen-abcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.build-package-abcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.ace-abcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.package.staging-abcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.package.backup-1700000000",
+            f"experimental/{disc_id}/module-stage-abcd1234",
+            f"packages/.{disc_id}.staging-abcd1234",
+            f"exports/android/{disc_id}/packages/.{disc_id}.staging-abcd1234",
+        ]
+        kept = [
+            f"cache/packages/{disc_id}/aot-stages/{entry}",
+            f"cache/packages/{disc_id}/entries/{entry}/package",
+            f"packages/{disc_id}",
+            "packages/.TEST00097.staging-abcd1234",
+            "cache/packages/TEST00097/aot-stages/.build-x-abcd1234",
+            "experimental/TEST00097/module-stage-abcd1234",
+            f"titles/{disc_id}/.build-own-folder",
+            f"cache/n3ds/{disc_id}",
+            f"exports/n3ds/.{disc_id}.previous-1",
+            f"cache/packages/{disc_id}/aot-stages/.n3ds-codegen",
+        ]
+        locks: list[Path] = []
+
+        def leave_folders(user_root: Path) -> None:
+            for name in stopped + kept:
+                (user_root / name / "objects").mkdir(parents=True)
+                (user_root / name / "objects" / "chunk.o").write_bytes(b"synthetic")
+            # The run that made this stage was killed: its lock file is there, unlocked.
+            locks.append(user_root / f"experimental/{disc_id}/module-stage-abcd1234.lock")
+            locks[0].touch()
+
+        result, user_root, _command, stderr = self._experimental_module_build(
+            disc_id, {}, before_build=leave_folders)
+        self.assertEqual(result, 1)
+        self.assertIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
+        for name in stopped:
+            with self.subTest(stopped=name):
+                self.assertFalse((user_root / name).exists())
+        for name in kept:
+            with self.subTest(kept=name):
+                self.assertTrue((user_root / name / "objects" / "chunk.o").is_file())
+        self.assertFalse(locks[0].exists())
+
+    def test_a_build_leaves_folders_that_only_look_like_its_work_folders(self) -> None:
+        """A build removes the work folders stopped builds left by their names. Each of those
+        ends in the eight characters tempfile.mkdtemp gives (or, for a package backup, in a
+        time in digits); a folder that only starts like one is somebody's own and stays.
+
+        Failing before: every folder below was removed with what was in it."""
+        disc_id = "TEST00197"
+        entry = "0123456789abcdef"
+        theirs = [
+            f"packages/.{disc_id}.staging-notes",
+            f"packages/.{disc_id}.staging-abcd123",
+            f"packages/.{disc_id}.staging-abcd12345",
+            f"packages/.{disc_id}.staging-ABCD-234",
+            f"exports/android/{disc_id}/packages/.{disc_id}.staging-notes",
+            f"experimental/{disc_id}/module-stage-notes",
+            f"experimental/{disc_id}/module-stage-abcd12345",
+            f"cache/packages/{disc_id}/aot-stages/.build-notes",
+            f"cache/packages/{disc_id}/aot-stages/.ace-mine",
+            f"cache/packages/{disc_id}/aot-stages/.n3ds-codegen-old",
+            f"cache/packages/{disc_id}/aot-stages/.{entry}.staging-notes",
+            f"cache/packages/{disc_id}/aot-stages/.{entry}.new-notes",
+            f"cache/packages/{disc_id}/entries/{entry}/.package.staging-notes",
+            f"cache/packages/{disc_id}/entries/{entry}/.package.backup-old",
+        ]
+        stopped = [
+            f"packages/.{disc_id}.staging-abcd1234",
+            f"experimental/{disc_id}/module-stage-_bcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.build-package-abcd1234",
+        ]
+
+        def leave_folders(user_root: Path) -> None:
+            for name in theirs + stopped:
+                (user_root / name).mkdir(parents=True)
+                (user_root / name / "notes.txt").write_bytes(b"synthetic")
+
+        result, user_root, _command, stderr = self._experimental_module_build(
+            disc_id, {}, before_build=leave_folders)
+        self.assertEqual(result, 1)
+        self.assertIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
+        for name in theirs:
+            with self.subTest(theirs=name):
+                self.assertTrue((user_root / name / "notes.txt").is_file())
+        for name in stopped:
+            with self.subTest(stopped=name):
+                self.assertFalse((user_root / name).exists())
+
+    def test_a_build_keeps_the_module_stage_a_bringup_is_using(self) -> None:
+        """#5703: bring-up stages the disc's modules outside the build lock, so a build
+        started meanwhile (its own, or the player's) leaves that folder alone."""
+        disc_id = "TEST00098"
+        stages: list[Path] = []
+
+        def bringup_stage(user_root: Path) -> None:
+            stages.append(nk_cli._stage_iso_modules(
+                self.temp_dir / f"{disc_id}-experimental-modules.iso", user_root, disc_id, []))
+
+        self._experimental_module_build(disc_id, {}, before_build=bringup_stage)
+        self.assertTrue(stages[0].is_dir())
+        nk_cli._remove_module_stage(stages[0])
+        self.assertEqual(list(stages[0].parent.glob("module-stage-*")), [])
+
+    @unittest.skipUnless(os.name == "nt", "WINDOWS_ONLY: only Windows has the 260-character path limit")
+    def test_a_stopped_build_with_paths_past_the_windows_limit_is_removed(self) -> None:
+        """#5703: a very long data folder is one reason for the work folder; the files in it
+        were written through a shorter name and are past the limit through the real one."""
+        folder = self.temp_dir / ".build-package-abcd1234"
+        deep = "\\\\?\\" + str(folder.resolve()) + ("\\" + "d" * 100) * 3
+        os.makedirs(deep)
+        with open(deep + "\\chunk.o", "wb") as handle:
+            handle.write(b"synthetic")
+        nk_cli._remove_folder_tree(folder)
+        self.assertFalse(folder.exists())
 
     def test_build_package_hands_the_build_speed_to_the_planner(self) -> None:
         # Settings > Build speed reaches the planner, which sizes the Make jobs from
@@ -4763,7 +4930,7 @@ int main(int argc, char **argv) {
         for label, answer, reason in (
             ("a stop", stops, "codegen: ANALYZER_X: it stops"),
             ("a named refusal", None, "relocations cannot be translated: synthetic"),
-            ("no memory left", MemoryError(), "translating it took more memory than this computer has"),
+            ("no memory left", MemoryError(), "translating it took more memory than this device has"),
         ):
             with self.subTest(label), contextlib.redirect_stderr(io.StringIO()) as log:
                 with patch.object(codegen, "translate_runtime_module",
@@ -5756,6 +5923,107 @@ int main(int argc, char **argv) {
                 self.assertEqual(fields[1:], ["0", str(entry.lba), str(entry.size), "0"], name)
             else:
                 self.assertEqual(fields[1], "-1", name)
+
+    # Disc names and the names they are stored under (#3572). The runtime's own test,
+    # test_loose_names_outside_ascii in hle_thread_selftest.c, opens the same stored names.
+    STAGE_NAMES: ClassVar[dict[bytes, str]] = {
+        b"PLAIN.DAT": "PLAIN.DAT",
+        b"100%.DAT": "100%.DAT",
+        b"A%41.BIN": "A%41.BIN",
+        b"100%25.DAT": "100%25.DAT",
+        b"\xc3\x89.DAT": "%C3%89.DAT",      # E acute, NFC
+        b"\xc3\xa9.DAT": "%C3%A9.DAT",      # its small letter: one high byte differs
+        b"E\xcc\x81.DAT": "E%CC%81.DAT",    # E acute, NFD
+        b"\x83\x41.DAT": "%83%41.DAT",      # Shift-JIS katakana: the trail is a letter
+        b"\x83\x61.DAT": "%83%61.DAT",
+        b"\x95\x5c.DAT": "%95%5C.DAT",      # and here a backslash
+        b"%C3%89.DAT": "%25C3%2589.DAT",
+        b"%c3%a9.dat": "%25c3%25a9.dat",
+        b"%25C3%2589.DAT": "%2525C3%252589.DAT",
+        b"\xc3%41.DAT": "%C3%2541.DAT",
+    }
+
+    def _native_stage_names(self, names: list[bytes]) -> list[tuple[str, bytes] | None]:
+        """What the C rule stores each name under and turns that back into; None: too long."""
+        res = subprocess.run(
+            [str(self.exe_path), "stage_names"], input="".join(n.hex() + "\n" for n in names),
+            capture_output=True, text=True, encoding="ascii", errors="strict",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertEqual(len(lines), len(names))
+        found: list[tuple[str, bytes] | None] = []
+        for line in lines:
+            stored, _, back = line.rpartition(":")
+            found.append((stored, bytes.fromhex(back)) if line != "TOO_LONG" else None)
+        return found
+
+    def test_stored_names_are_the_same_in_python_and_c(self) -> None:
+        native = self._native_stage_names(list(self.STAGE_NAMES))
+        for (name, stored), answer in zip(self.STAGE_NAMES.items(), native, strict=True):
+            with self.subTest(name=name):
+                self.assertEqual(iso_inspect.stage_host_name(name), stored)
+                self.assertEqual(iso_inspect.disc_name_from_stage(stored), name)
+                self.assertEqual(answer, (stored, name))
+
+        # Random names from the bytes the rule turns on, then the length limit on both sides.
+        rng = random.Random(3572)
+        alphabet = b"%%%22558348cCaA41\x83\x95\xc3\x41\x5c."
+        names = [bytes(rng.choices(alphabet, k=rng.randint(1, 12))) for _ in range(20000)]
+        names += [b"A" * 255, b"A" * 256, b"\xb1" * 85, b"\xb1" * 86, b"\xb1" * 84 + b"AAAA"]
+        for name, answer in zip(names, self._native_stage_names(names), strict=True):
+            stored = iso_inspect.stage_host_name(name)
+            if stored is None:
+                self.assertIsNone(answer, name)
+                continue
+            self.assertEqual(answer, (stored, name), name)
+            self.assertEqual(iso_inspect.disc_name_from_stage(stored), name)
+        self.assertEqual([iso_inspect.stage_host_name(name) is None for name in names[-5:]],
+                         [False, True, False, True, True])
+
+    def test_disc_with_names_outside_ascii_is_staged_under_the_stored_names(self) -> None:
+        def image(names: list[bytes]) -> Path:
+            """A disc whose USRDIR/DATA holds each name, the file's content its own name."""
+            def folder(own: int, parent: int, *records: bytes) -> list[bytes]:
+                return [_dir_record(b"\0", own, 2048, True), _dir_record(b"\1", parent, 2048, True),
+                        *records]
+            path = self.temp_dir / "names.iso"
+            _write_directory_image(path, 24 + len(names), {
+                17: folder(17, 17, _dir_record(b"PSP_GAME", 18, 2048, True)),
+                18: folder(18, 17, _dir_record(b"SYSDIR", 19, 2048, True),
+                           _dir_record(b"USRDIR", 21, 2048, True)),
+                19: folder(19, 18, _dir_record(b"EBOOT.BIN;1", 20, 5, False)),
+                21: folder(21, 18, _dir_record(b"DATA", 22, 2048, True)),
+                22: folder(22, 21, *(_dir_record(name + b";1", 23 + i, len(name), False)
+                                     for i, name in enumerate(names))),
+            })
+            with path.open("r+b") as stream:
+                stream.seek(16 * 2048)
+                pvd = bytearray(2048)
+                pvd[:7] = b"\x01CD001\x01"
+                pvd[156:190] = _dir_record(b"\0", 17, 2048, True)
+                stream.write(pvd)
+                for i, content in enumerate([b"EBOOT", *names]):
+                    stream.seek((20 if i == 0 else 22 + i) * 2048)
+                    stream.write(content)
+            return path
+
+        def stage(iso_path: Path, folder: Path) -> tuple[str, str]:
+            res = subprocess.run([str(self.exe_path), "stage", str(iso_path), str(folder)],
+                                 capture_output=True, text=True, encoding="utf-8", errors="strict")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout.strip(), res.stderr
+
+        target = self.temp_dir / "staged"
+        self.assertEqual(stage(image(list(self.STAGE_NAMES)), target), ("STAGE:0", ""))
+        found = {path.name: path.read_bytes() for path in (target / "DATA").iterdir()}
+        self.assertEqual(found, {stored: name for name, stored in self.STAGE_NAMES.items()})
+
+        long_target = self.temp_dir / "too_long"
+        status, error = stage(image([b"PLAIN.DAT", b"\xb1" * 86]), long_target)
+        self.assertNotEqual(status, "STAGE:0")
+        self.assertIn("[STAGE_NAME_TOO_LONG] DATA/" + "\\xB1" * 86 + ": ", error)
+        self.assertFalse(long_target.exists())
 
     def test_reader_invalid_iso_fails_open(self) -> None:
         bad_iso = self.temp_dir / "bad.iso"

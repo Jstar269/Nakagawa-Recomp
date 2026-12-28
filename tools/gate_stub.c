@@ -29,6 +29,7 @@
 // microtest path is unaffected; do not add stub definitions of the sr_stale_*
 // symbols here, they would collide with the real TU at link time.
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -158,7 +159,10 @@ void sr_audio_pause_leave(void) {}
 int sr_audio_pause_script_ready(void) { return 1; }
 /* A held window pump stops and restarts the device (#4335); the gate has none. */
 int sr_audio_host_hold(void) { return 0; }
+void sr_audio_set_rate(double rate) { (void)rate; }
 int sr_audio_host_release(void) { return 1; }
+/* No network code (hle_network.c), so a paused run has nothing to leave. */
+void sr_net_paused_look(void) {}
 /* driver.c opens the host audio device before the scheduler starts (#2361); the microtest never
  * enters the scheduler, and this link has no audio backend: no device. */
 int sr_audio_init(void) { return -1; }
@@ -241,6 +245,9 @@ int      gui_on(void) { return 0; }
 int      gui_display_refused(void) { return 0; }
 /* Nor does it need a window, so none is refused (#5083). */
 int      gui_window_refused(void) { return 0; }
+void     sr_mods_start(void) {}
+/* driver.c's crash report on Windows names lost graphics; the gate has none. */
+unsigned gui_graphics_losses(const char **last) { if (last) *last = ""; return 0u; }
 void     gui_pump(void) {}
 uint32_t gui_buttons(void) { return 0u; }
 uint32_t gui_consume_button_pulses(void) { return 0u; }
@@ -249,6 +256,7 @@ int      gui_stick_dead_zone(void) { return 0; }
 int      gui_pad_present(void) { return 0; }
 void     gui_ace_vblank(uint32_t vcount) { (void)vcount; }
 int      gui_present(uint32_t fbaddr, int fmt, uint32_t stride) { (void)fbaddr; (void)fmt; (void)stride; return 1; }
+int      gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) { (void)fbaddr; (void)fmt; (void)stride; return 0; }
 /* The gate never runs a headless acceptance launch. */
 int      gui_headless_acceptance_requested(void) { return 0; }
 int      gui_headless_acceptance_ready(void) { return 0; }
@@ -260,6 +268,12 @@ int      gui_pause_busy_reason(void) { return 0; }
 void     gui_pause_enter(void) {}
 int      gui_pause_frame(void) { return 1; /* SR_PAUSE_FRAME_RESUME (SrPauseFrame, recomp.h) */ }
 void     gui_pause_leave(void) {}
+/* Nor a menu over a running game (recomp.h). */
+int      gui_running_menu_open(int source) { (void)source; return 0; }
+void     gui_running_menu_frame(void) {}
+/* No network code, so never in a room or an online session (hle_network.c). */
+int      sr_net_in_room(void) { return 0; }
+int      sr_net_rooms_over(void) { return 1; }
 /* No window to quit and no GE capture to finish: nothing stops a scheduler run (driver.c). */
 int      gui_stop_requested(void) { return 0; }
 int      gui_quit_requested(void) { return 0; }
@@ -269,7 +283,9 @@ void     ge_capture_exit_set_deferred(int deferred) { (void)deferred; }
 /* No GPU, so no texture dump to finish where the run ends (ge.c, ge_shared.h). */
 void     sr_texdump_exit_finish(void) {}
 /* The gate never loads a cheat file (sr_cheats_init lives in gui.c, which it does not link), so
- * the run's end has no hold counts to give; cheats.c says the same with no cheat set. */
+ * no patch waits for the start and the run's end has no hold counts to give; cheats.c says the
+ * same with no cheat set. */
+bool     sr_cheats_patch_ready(void) { return true; }
 void     sr_cheats_run_end(void) {}
 /* The gate has no patch drawing: driver.c asks for tess=2..4, the stub keeps the PSP's division (1)
  * and ace_finish reports the feature as never run. */
@@ -288,6 +304,8 @@ int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {
     *present_out = 0;
     return 1;
 }
+/* No disc here, so no file patches: files=patch is reported as never run. */
+int sr_file_patches_start(int wanted) { (void)wanted; return 0; }
 
 /* --- Perf stubs (perf.c) --- */
 void     sr_perf_init(void) {}
@@ -303,7 +321,9 @@ void     sr_perf_shutdown(void) {}
 /* Execution-share counters (perf.c owns the real ones; only the symbols are needed here). */
 int sr_exec_tier;
 uint64_t sr_exec_interp_instructions;
+uint64_t sr_exec_aot_instructions;
 void sr_exec_tier_switch(int tier) { sr_exec_tier = tier; }
+const char *sr_exec_entry_reason(void) { return "not-measured"; }
 unsigned sr_exec_interp_entry(uint32_t entry_pc) { (void)entry_pc; return 0u; }
 void sr_exec_interp_exit(int returned_to_aot, int call_return, unsigned previous_run) {
     (void)returned_to_aot; (void)call_return; (void)previous_run;

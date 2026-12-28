@@ -14,6 +14,7 @@
 
 #include "perf.h"
 #include "../core/nk_shared_helpers.h"
+#include "../ui/nk_ui_text.h"
 
 #include <inttypes.h>
 #if defined(__ANDROID__)
@@ -130,6 +131,13 @@ typedef struct SrPerfMetrics {
     uint64_t vblank_owed_waits;     /* ... whose own service point first delivered an owed VBLANK */
     uint64_t vblank_owed_episodes;  /* VBLANKs delivered by those service points */
     uint64_t vblank_owed_multi;     /* ... owed waits that delivered two or more */
+    /* 60 FPS logic updates by the first VBLANK wait that blocked in each (perf_emit_update_waits) */
+    uint64_t updates_on_time;       /* no VBLANK came between the update's boundary and that wait */
+    uint64_t updates_overrun;       /* only VBLANKs already delivered to the guest */
+    uint64_t updates_owed;          /* only VBLANKs that wait's own service point delivered */
+    uint64_t updates_both;          /* some of each */
+    uint64_t updates_no_wait;       /* the next boundary came first: no wait blocked */
+    uint64_t updates_owed_multi;    /* of owed and both: that service point delivered two or more */
     uint64_t vblanks;
     uint64_t presents;
     uint64_t new_frames;            /* presents of a buffer other than the previous present's, or of one rendered to since */
@@ -249,6 +257,9 @@ typedef struct SrPerfState {
     FILE *csv;
     FILE *frames;                   /* SR_PERF_FRAMES: one row per new frame */
     SrPerfMetrics frame_base;       /* the totals at the previous new frame */
+    int update_open;                /* a logic update has begun and no wait has blocked in it yet */
+    uint32_t update_uid;            /* its thread */
+    uint64_t update_delivered;      /* s_delivered_total when it began */
     char csv_path[SR_PERF_PATH_MAX];
     char json_path[SR_PERF_PATH_MAX];
     int aot_depth;
@@ -341,6 +352,7 @@ static struct {
     int ab, active, ended, invalid;
     uint64_t started_ns, umd_us, eligible;
     unsigned long cache_hits;
+    SrPerfMetrics begin;            /* the totals at the window's first edge */
 } s_windows;
 int sr_perf_windows_enabled;
 
@@ -1189,6 +1201,30 @@ void sr_perf_window_route_loaded(const uint8_t digest[32], uint32_t observable_s
                      s_windows.runtime_sha256, s_windows.runtime_pid, s_windows.route_sha256);
 }
 
+/* PERF_UPDATE_WAITS (#4656): the 60 FPS logic updates that ended in `m` since `base` (NULL: since
+ * zero), by the first VBLANK wait that blocked in each. on_time waited for the VBLANK after its
+ * boundary. overrun, owed and both waited for another although one had come since the boundary, and
+ * the guest had been handed that one (overrun: the update's own work crossed it), had not (owed: it was
+ * due, and the wait's own service point delivered it), or some of each. owed_multi of the last two
+ * delivered two or more there. no_wait updates reached the next boundary with no wait that blocked
+ * (a skipped or refused one, or none). A run with no update boundary writes no such line. */
+static void perf_emit_update_waits(const char *scope, const SrPerfMetrics *m, const SrPerfMetrics *base) {
+    static const SrPerfMetrics zero;
+    if (!base) base = &zero;
+    const uint64_t on_time = m->updates_on_time - base->updates_on_time;
+    const uint64_t overrun = m->updates_overrun - base->updates_overrun;
+    const uint64_t owed = m->updates_owed - base->updates_owed;
+    const uint64_t both = m->updates_both - base->updates_both;
+    const uint64_t no_wait = m->updates_no_wait - base->updates_no_wait;
+    const uint64_t updates = on_time + overrun + owed + both + no_wait;
+    if (!updates) return;
+    perf_emit_format("PERF_UPDATE_WAITS scope=%s updates=%" PRIu64 " on_time=%" PRIu64
+                     " overrun=%" PRIu64 " owed=%" PRIu64 " both=%" PRIu64 " no_wait=%" PRIu64
+                     " owed_multi=%" PRIu64 "\n",
+                     scope, updates, on_time, overrun, owed, both, no_wait,
+                     m->updates_owed_multi - base->updates_owed_multi);
+}
+
 static void perf_window_emit(const char *edge, uint32_t step, uint32_t vblank,
                              uint64_t wall_ns, uint64_t guest_us, int paced, uint32_t clock_epoch) {
     const SrPerfMetrics *m = &s_perf.total;
@@ -1229,10 +1265,14 @@ void sr_perf_window_step(uint32_t step, uint32_t vblank, uint64_t guest_us,
         s_windows.eligible = 0u;
         s_windows.cache_hits = cache_hits;
         s_windows.active = 1;
+        s_windows.begin = s_perf.total;
         perf_window_emit("begin", step, vblank, now - s_perf.run_start_ns, guest_us, paced, clock_epoch);
         return;
     }
     perf_window_emit("end", step, vblank, now - s_perf.run_start_ns, guest_us, paced, clock_epoch);
+    char scope[24];
+    snprintf(scope, sizeof scope, "window-%u", s_windows.next + 1u);
+    perf_emit_update_waits(scope, &s_perf.total, &s_windows.begin);
     if (s_windows.ab) {
         if (cache_hits < s_windows.cache_hits) {
             perf_windows_refuse("cache_counter_wrapped");
@@ -1473,6 +1513,7 @@ static void report_if_due(uint64_t now) {
     perf_emit_audio_queue(&m);
     perf_emit_pacing(&m);
     perf_emit_content(&m);
+    perf_emit_update_waits("second", &m, NULL);
     }
     if (s_perf.csv) {
         csv_row(s_perf.csv, &m, s_perf.total_vblanks, wall_ns);
@@ -1506,6 +1547,7 @@ void sr_perf_test_force_report(void) {
 
 int sr_exec_tier;
 uint64_t sr_exec_interp_instructions;
+uint64_t sr_exec_aot_instructions;
 
 static struct {
     uint64_t tier_start_ns;
@@ -1574,6 +1616,10 @@ void sr_exec_idle(uint64_t started_ns) {
         if (s_exec.tier_start_ns < started_ns) exec_accrue(started_ns);
         s_exec.tier_start_ns = now;
     }
+}
+
+const char *sr_exec_entry_reason(void) {
+    return s_exec.pending_reason == SR_PERF_INTERP_STALE_BLOCK ? "stale_block" : "dispatch_miss";
 }
 
 unsigned sr_exec_interp_entry(uint32_t entry_pc) {
@@ -1718,7 +1764,7 @@ void sr_exec_share_report(void) {
             "interp_entries=%llu entries_dispatch_miss=%llu "
             "entries_stale_block=%llu exits_aot_handoff=%llu exits_call_return=%llu "
             "exits_other=%llu interp_instructions=%llu interp_entry_points=%u "
-            "miss_targets=%u entry_points_overflow=%llu\n",
+            "miss_targets=%u entry_points_overflow=%llu",
             share, ms(aot_ns), ms(interp_ns), ms(s_exec.idle_ns),
             (unsigned long long)entries,
             (unsigned long long)s_exec.entries[SR_PERF_INTERP_DISPATCH_MISS],
@@ -1728,6 +1774,16 @@ void sr_exec_share_report(void) {
             (unsigned long long)s_exec.exits_other,
             (unsigned long long)sr_exec_interp_instructions, s_exec.points,
             s_exec.miss_points, (unsigned long long)s_exec.points_overflow);
+#if PERF_AOT_INSTRUCTIONS
+    const uint64_t instructions = sr_exec_aot_instructions + sr_exec_interp_instructions;
+    char instruction_share[32] = "none";
+    if (instructions)
+        snprintf(instruction_share, sizeof instruction_share, "%.6f",
+                 (double)sr_exec_interp_instructions / (double)instructions);
+    fprintf(stderr, " aot_instructions=%llu interp_instruction_share=%s",
+            (unsigned long long)sr_exec_aot_instructions, instruction_share);
+#endif
+    fputc('\n', stderr);
     fflush(stderr);
     const char *seeds_path = getenv("SR_MISS_SEEDS");
     if (seeds_path && seeds_path[0]) exec_write_miss_seeds(seeds_path);
@@ -1756,6 +1812,10 @@ void sr_exec_share_report(void) {
             (unsigned long long)s_exec.exits_other,
             (unsigned long long)sr_exec_interp_instructions, s_exec.points,
             s_exec.miss_points, (unsigned long long)s_exec.points_overflow);
+#if PERF_AOT_INSTRUCTIONS
+    fprintf(out, "  \"aot_instructions\": %llu,\n  \"interp_instruction_share\": %s,\n",
+            (unsigned long long)sr_exec_aot_instructions, instructions ? instruction_share : "null");
+#endif
     exec_write_ranked_entries(out);
     fclose(out);
 }
@@ -1790,6 +1850,7 @@ void sr_perf_shutdown(void) {
     if (!s_perf.enabled || !s_perf.initialized || s_perf.shutdown) return;
     /* The final attribution totals go first: the report writes nothing once shut down. */
     sr_perf_phase_report(1);
+    if (!s_perf_files_only) perf_emit_update_waits("run", &s_perf.total, NULL);
     s_perf.shutdown = 1;
     sr_perf_enabled = 0;
     uint64_t now = raw_now_ns();
@@ -1835,8 +1896,9 @@ int sr_perf_hud_updates_text(char *out, size_t cap) {
     const uint64_t now = monotonic_now_ns();
     if (now < s_hud_start_ns) return 0;
     const uint64_t elapsed_ms = (now - s_hud_start_ns) / 1000000u;
-    int n = snprintf(out, cap, "Updates begun %" PRIu64 "  %" PRIu64 ".%03u s",
-                     sample - 1u, elapsed_ms / 1000u, (unsigned)(elapsed_ms % 1000u));
+    int n = snprintf(out, cap, NK_UI_STR(RUNTIME_HUD_UPDATES),
+                     (unsigned long long)(sample - 1u), (unsigned long long)(elapsed_ms / 1000u),
+                     (unsigned)(elapsed_ms % 1000u));
     return n > 0 && (size_t)n < cap;
 }
 #endif
@@ -2228,8 +2290,30 @@ void sr_perf_present_queue(uint64_t started_ns) {
     KEEP_MAX(present_queue_max_ns, e);
 }
 
-void sr_perf_vblank_wait(uint32_t owed_episodes) {
+void sr_perf_update_begin(uint32_t uid) {
     if (!s_perf.enabled || s_perf.shutdown) return;
+    if (s_perf.update_open) ADD(updates_no_wait, 1);
+    s_perf.update_open = 1;
+    s_perf.update_uid = uid;
+    s_perf.update_delivered = s_delivered_total;
+}
+
+/* The first wait that blocks in the open update of its thread closes it. sched_vblank_block has run
+ * its service point by now, so s_delivered_total already holds the owed_episodes. */
+static void perf_update_wait(uint32_t uid, uint32_t owed_episodes) {
+    if (!s_perf.update_open || uid != s_perf.update_uid) return;
+    s_perf.update_open = 0;
+    const int crossed = s_delivered_total - s_perf.update_delivered > owed_episodes;
+    if (crossed && owed_episodes) ADD(updates_both, 1);
+    else if (crossed) ADD(updates_overrun, 1);
+    else if (owed_episodes) ADD(updates_owed, 1);
+    else ADD(updates_on_time, 1);
+    if (owed_episodes > 1u) ADD(updates_owed_multi, 1);
+}
+
+void sr_perf_vblank_wait(uint32_t uid, uint32_t owed_episodes) {
+    if (!s_perf.enabled || s_perf.shutdown) return;
+    perf_update_wait(uid, owed_episodes);
     ADD(vblank_waits, 1);
     if (!owed_episodes) return;
     ADD(vblank_owed_waits, 1);
@@ -2817,29 +2901,30 @@ unsigned sr_perf_live_rows(const SrPerfLiveInterval *iv, SrPerfLiveRow *rows, un
     double seconds = (double)iv->wall_ns / 1000000000.0;
     uint64_t sched_total = 0;
     for (unsigned i = 0; i < SR_PERF_SCHED_STATE_COUNT; i++) sched_total += iv->sched_ns[i];
-    live_row(&rows[0], "Frame", "%.1f game fps  %.1f ms per present",
+    live_row(&rows[0], NK_UI_STR(RUNTIME_LIVE_FRAME), NK_UI_STR(RUNTIME_LIVE_FRAME_VALUE),
              (double)iv->new_frames / seconds,
              iv->presents ? ms(iv->wall_ns) / (double)iv->presents : 0.0);
-    live_row(&rows[1], "Guest/host", "cpu %u%%  ge wait %u%%  present %u%%  idle %u%%",
+    live_row(&rows[1], NK_UI_STR(RUNTIME_LIVE_SPLIT), NK_UI_STR(RUNTIME_LIVE_SPLIT_VALUE),
              live_pct(iv->cpu_ns, iv->wall_ns), live_pct(iv->ge_wait_ns, iv->wall_ns),
              live_pct(iv->present_ns, iv->wall_ns), live_pct(iv->idle_ns, iv->wall_ns));
-    live_row(&rows[2], "Residency", "aot %u%%  interpreter %u%%",
+    live_row(&rows[2], NK_UI_STR(RUNTIME_LIVE_RESIDENCY), NK_UI_STR(RUNTIME_LIVE_RESIDENCY_VALUE),
              live_pct(iv->aot_ns, iv->wall_ns), live_pct(iv->interp_ns, iv->wall_ns));
-    live_row(&rows[3], "Transitions", "%llu to interpreter  %llu to aot",
+    live_row(&rows[3], NK_UI_STR(RUNTIME_LIVE_TRANSITIONS), NK_UI_STR(RUNTIME_LIVE_TRANSITIONS_VALUE),
              (unsigned long long)iv->aot_to_interp, (unsigned long long)iv->interp_to_aot);
     if (sched_total)
-        live_row(&rows[4], "Scheduler", "run %u%%  ready %u%%  blocked %u%%  idle %u%%",
+        live_row(&rows[4], NK_UI_STR(RUNTIME_LIVE_SCHEDULER), NK_UI_STR(RUNTIME_LIVE_SCHEDULER_VALUE),
                  live_pct(iv->sched_ns[SR_PERF_SCHED_RUNNING], sched_total),
                  live_pct(iv->sched_ns[SR_PERF_SCHED_RUNNABLE], sched_total),
                  live_pct(iv->sched_ns[SR_PERF_SCHED_BLOCKED], sched_total),
                  live_pct(iv->sched_ns[SR_PERF_SCHED_IDLE], sched_total));
     else
-        live_row(&rows[4], "Scheduler", "no thread states recorded");
-    live_row(&rows[5], "GE CPU", "%.1f ms  %llu gpu draws", ms(iv->ge_cpu_ns),
+        live_row(&rows[4], NK_UI_STR(RUNTIME_LIVE_SCHEDULER), NK_UI_STR(RUNTIME_LIVE_SCHEDULER_NONE));
+    live_row(&rows[5], NK_UI_STR(RUNTIME_LIVE_GE_CPU), NK_UI_STR(RUNTIME_LIVE_GE_CPU_VALUE), ms(iv->ge_cpu_ns),
              (unsigned long long)iv->gpu_draws);
-    live_row(&rows[6], "Vulkan", "submit %.1f wait %.1f pipeline %.1f readback %.1f ms",
+    live_row(&rows[6], NK_UI_STR(RUNTIME_LIVE_VULKAN), NK_UI_STR(RUNTIME_LIVE_VULKAN_VALUE),
              ms(iv->vk_submit_ns), ms(iv->vk_wait_ns), ms(iv->vk_pipeline_ns),
              ms(iv->vk_readback_ns));
-    live_row(&rows[7], "Audio", "%llu underruns", (unsigned long long)iv->audio_underruns);
+    live_row(&rows[7], NK_UI_STR(RUNTIME_LIVE_AUDIO), NK_UI_STR(RUNTIME_LIVE_AUDIO_VALUE),
+             (unsigned long long)iv->audio_underruns);
     return SR_PERF_LIVE_ROWS;
 }

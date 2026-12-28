@@ -31,6 +31,8 @@
 #include "sr_h264.h"
 #include "ge_shared.h"       /* movie provenance (#2111) */
 #include "psmf_producer.h"
+#include "ace.h"             /* movie captions (contract section 10.28) */
+#include "nk_port.h"
 #include "atrac3p_bridge.h"
 /* Outside every host guard on purpose: call_guest3() is unconditional, so a
  * declaration that only exists in the SDL3 build is an implicit-declaration
@@ -749,6 +751,10 @@ static int64_t au_read_pts(uint32_t auAddr) {
  * memory at [first, first + bytes) with this 90 kHz presentation time. */
 void sr_psmf_av_note_video_delivery(uint32_t first, uint32_t bytes, int64_t pts, int pts_valid);
 int sr_psmf_av_active(void);   /* SR_MPEGAV: the picture hashes below are kept only for it */
+/* Movie captions (ace.h, hle_mpeg.c): decoder `owner` starts the movie whose PSMF header is at
+ * `header` in guest memory; it delivered its next picture. Both do nothing without captions=on. */
+void sr_movie_caption_start(uint32_t owner, uint32_t header);
+void sr_movie_caption_picture(uint32_t owner);
 /* A movie picture now sits at [first, first + bytes) (ge_shared.h): the texture dump skips it. */
 void sr_video_frame_note(uint32_t first, uint32_t bytes);
 
@@ -823,6 +829,7 @@ static void mpeg_pictures_report(const Mpeg *ctx, const char *reason);
 static void mpeg_release(Mpeg *ctx, const char *reason) {
     mpeg_pictures_report(ctx, reason);
     sr_movie_forget_owner(ctx->guestAddr);   /* its pictures are no longer movie frames (#2111) */
+    ace_captions_forget(ctx->guestAddr);
 #if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)   /* the guard of the create in Put */
     if (ctx->h264 >= 0) { sr_h264_destroy(ctx->h264); ctx->h264 = -1; }
 #endif
@@ -831,6 +838,7 @@ static void mpeg_release(Mpeg *ctx, const char *reason) {
     ctx->ycbcrCarry = NULL;
     mpeg_audio_close(ctx);
     ctx->used = 0;
+    NK_PORT_EVENT(NK_PORT_MOVIE_DELETED, ctx->guestAddr, 0u, NULL);
 }
 
 uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_t ringAddr,
@@ -876,6 +884,7 @@ uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_
     ctx->lastAuPts = -1;
     ctx->h264 = -1;
     sr_psmf_av_set_pictures_report(mpeg_pictures_report_all);
+    NK_PORT_EVENT(NK_PORT_MOVIE_CREATED, mpegAddr, 0u, NULL);
     return 0;
 }
 
@@ -951,6 +960,7 @@ uint32_t mpeg_query_stream_offset(uint32_t mpegAddr, uint32_t bufferAddr, uint32
     if (ctx->version < 0) { MEM_W32(offsetAddr, 0); return SCE_MPEG_ERROR_BAD_VERSION; }
     if ((ctx->offset & 2047) != 0 || ctx->offset == 0) { MEM_W32(offsetAddr, 0); return SCE_MPEG_ERROR_INVALID_VALUE; }
     MEM_W32(offsetAddr, ctx->offset);
+    sr_movie_caption_start(ctx->guestAddr, bufferAddr);
     return 0;
 }
 
@@ -1743,9 +1753,9 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
             picPts = mpeg_unit_time_take(ctx, &info);
             ctx->h264Frames++;
             ctx->picDelivered++;
+            sr_movie_caption_picture(ctx->guestAddr);
         }
-        /* Movie provenance (#2111, ge_shared.h): the picture now in the buffer, for the movie
-         * upscaler. A no-op unless SR_MOVIE_UPSCALE is on. */
+        /* The picture now in the buffer, for the movie upscaler and captions. */
         if (gotFrame > 0 && info.width > 0 && info.height > 0 &&
             info.delivered_format >= SR_H264_PIXEL_5650 && info.delivered_format <= SR_H264_PIXEL_8888)
             sr_movie_note_picture(ctx->guestAddr, buffer, width,
@@ -1855,6 +1865,7 @@ typedef struct {
     uint32_t mode;                       /* the sceMpegAvcInitYCbCr mode: 1, 2 or 3 */
     uint8_t *picture;                    /* mode 2: the last decoded picture as scratch planes, NULL = none */
     uint32_t pic_width, pic_height;      /* its size in the header's 16-pixel units */
+    uint64_t caption, caption_hash;      /* identify the planes when converted later */
 } YcbcrBuf;
 static YcbcrBuf s_ycbcr[YCBCR_SLOT_COUNT];
 typedef struct {
@@ -2024,6 +2035,15 @@ static void ycbcr_picture_set(uint32_t mpegAddr, uint64_t bytes, int64_t pts) {
     p->pts = pts;
 }
 
+static void ycbcr_caption(uint32_t owner, uint32_t mpegAddr, uint32_t buf, uint64_t bytes) {
+    sr_movie_caption_picture(owner);
+    YcbcrBuf *slot = ace_captions_on() ? ycbcr_find(mpegAddr, buf) : NULL;
+    if (slot) {
+        slot->caption = ace_captions_current(owner);
+        slot->caption_hash = bytes;
+    }
+}
+
 /* The time of the decoded picture with these bytes, or -1 when there is none, or when identical
  * pictures with different times are recorded (a still scene): which one is shown is unknown. */
 static int64_t ycbcr_picture_pts(uint32_t mpegAddr, uint64_t bytes) {
@@ -2168,6 +2188,7 @@ uint32_t mpeg_avc_query_ycbcr_size(uint32_t mpegAddr, uint32_t mode, uint32_t wi
 }
 
 static void ycbcr_forget_picture(YcbcrBuf *b) {
+    b->caption = 0;
     free(b->picture);
     b->picture = NULL;
     b->pic_width = b->pic_height = 0u;
@@ -2306,7 +2327,7 @@ static uint32_t ycbcr_store_picture(uint32_t mpegAddr, uint32_t buf, const Ycbcr
         slot->pic_width = w;
         slot->pic_height = h;
         ycbcr_mode2_header(buf, w, h);
-        *bytes = sr_psmf_av_active() ? ycbcr_planes_hash(w, h) : 0u;
+        *bytes = sr_psmf_av_active() || ace_captions_on() ? ycbcr_planes_hash(w, h) : 0u;
         return 0;
     }
     if ((w / 16u) & 1u)
@@ -2322,7 +2343,7 @@ static uint32_t ycbcr_store_picture(uint32_t mpegAddr, uint32_t buf, const Ycbcr
     ycbcr_planes_out(l, w, h);
     MEM_W32(buf, h / 16u);
     MEM_W32(buf + 4u, w / 16u);
-    *bytes = sr_psmf_av_active() ? ycbcr_planes_hash(w, h) : 0u;
+    *bytes = sr_psmf_av_active() || ace_captions_on() ? ycbcr_planes_hash(w, h) : 0u;
     return 0;
 }
 
@@ -2422,6 +2443,7 @@ uint32_t mpeg_avc_decode_ycbcr(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufP
         return stored;
     }
     ctx->picDelivered++;
+    ycbcr_caption(ctx->guestAddr, mpegAddr, buf, bytes);
     ycbcr_picture_set(mpegAddr, bytes, pts);
     MEM_W32(initAddr, 1u);
     if (mpeg_log_on()) {
@@ -2512,6 +2534,7 @@ uint32_t mpeg_avc_decode_stop_ycbcr(uint32_t mpegAddr, uint32_t bufPtr, uint32_t
             return stored;
         }
         ctx->picDelivered++;
+        ycbcr_caption(ctx->guestAddr, mpegAddr, buf, bytes);
         ycbcr_picture_set(mpegAddr, bytes, pts);
     }
     MEM_W32(statusAddr, got ? 1u : 0u);
@@ -2540,7 +2563,7 @@ uint32_t mpeg_avc_copy_ycbcr(uint32_t mpegAddr, uint32_t dst, uint32_t src) {
     if (from.plane[0] == YCBCR_MODE2_PLANE || to.plane[0] == YCBCR_MODE2_PLANE)
         return mpeg_contract_error("sceMpegAvcCopyYCbCr", "a copy from or into a mode-2 buffer is not measured",
                                    SCE_MPEG_ERROR_INVALID_VALUE);
-    const YcbcrBuf *toInit = ycbcr_find(mpegAddr, dst);
+    YcbcrBuf *toInit = ycbcr_find(mpegAddr, dst);
     if (toInit && toInit->width && (w / 32u) * h > (toInit->width / 32u) * toInit->height)
         return mpeg_contract_error("sceMpegAvcCopyYCbCr", "the picture is larger than the destination allocation",
                                    SCE_MPEG_ERROR_INVALID_VALUE);
@@ -2554,6 +2577,11 @@ uint32_t mpeg_avc_copy_ycbcr(uint32_t mpegAddr, uint32_t dst, uint32_t src) {
         return mpeg_contract_error("sceMpegAvcCopyYCbCr", "the header's plane pointers do not reach guest memory",
                                    SCE_MPEG_ERROR_INVALID_VALUE);
     ycbcr_planes_out(&to, w, h);
+    if (toInit && ace_captions_on()) {
+        const YcbcrBuf *source = ycbcr_find(mpegAddr, src);
+        toInit->caption = source ? source->caption : 0;
+        toInit->caption_hash = source ? source->caption_hash : 0;
+    }
     MEM_W32(dst, h / 16u);
     MEM_W32(dst + 4u, w / 16u);
     if (mpeg_log_on()) {
@@ -2694,11 +2722,23 @@ uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint3
 #endif
     }
     free(out);
-    /* Movie provenance (#2111, ge_shared.h): an 8888 conversion writes one w x h picture at dest;
+    /* Movie provenance (#2111, ge_shared.h): an 8888 conversion writes w x h pixels of the picture at
+     * dest. Its rows are the ones the header's plane pointers name, whatever y is, so conversions whose
+     * luma pointers each start 8 bytes a row below the last (ycbcr_luma_at) are strips of one picture;
      * the 16-bit modes write 32-pixel blocks 64 pixels apart, which is no picture a texture or a
      * framebuffer shows whole, so they are not noted. */
-    if (ctx->pixelMode == 3)
-        sr_movie_note_picture(ctx->guestAddr, span.first, frameWidth, 3u, (uint32_t)w, (uint32_t)h);
+    if (ctx->pixelMode == 3) {
+        uint64_t caption = csc_slot ? csc_slot->caption : 0;
+        if (caption && csc_slot->caption_hash != ycbcr_planes_hash(l.width, l.height)) caption = 0;
+        int luma;
+        const uint32_t column = ycbcr_luma_at((uint32_t)x, 0u, l.height, &luma);
+        const uint32_t at = l.plane[luma] + column;
+        const SrMovieRows rows = { at, at + (uint32_t)h * 8u, l.height };
+        /* A mode-2 picture is not in guest memory: no plane pointer says which of its rows these are, and
+         * a conversion always starts at its first row. So it is a picture that no strip extends. */
+        sr_movie_note_strip(ctx->guestAddr, span.first, frameWidth, 3u, (uint32_t)w, (uint32_t)h,
+                            mode2 ? NULL : &rows, caption);
+    }
     if (mpeg_log_on()) {
         static int n = 0;
         if (n++ < 32 || (n & 0xFF) == 0)
@@ -2882,6 +2922,7 @@ uint32_t mpeg_avc_decode_stop(uint32_t mpegAddr, uint32_t frameWidth, uint32_t b
     }
     ctx->h264Frames++;
     ctx->picDelivered++;
+    sr_movie_caption_picture(ctx->guestAddr);
     if (info.width > 0 && info.height > 0 &&
         info.delivered_format >= SR_H264_PIXEL_5650 && info.delivered_format <= SR_H264_PIXEL_8888)
         sr_movie_note_picture(ctx->guestAddr, buffer, width,
@@ -2927,6 +2968,7 @@ uint32_t mpeg_flush_all_stream(uint32_t mpegAddr) {
     ycbcr_carry_drop(ctx);
     mpeg_pictures_report(ctx, "flush");
     mpeg_audio_restart(ctx);   /* the audio demux too, after the line counted what it still held */
+    ace_captions_rewind(ctx->guestAddr);
 #if defined(SR_MPEG_HOST_DECODER) || defined(SR_MPEG_MEDIA_SELFTEST)
     if (ctx->h264Init && ctx->h264 >= 0 && sr_h264_reset(ctx->h264) < 0) ctx->h264DemuxFailed = 1;
 #endif
@@ -2988,6 +3030,7 @@ uint32_t mpeg_avc_decode_flush(uint32_t mpegAddr) {
     Mpeg *ctx = mpeg_find(mpegAddr);
     if (!ctx) return (uint32_t)-1;
     ctx->videoPts = 0;   /* an offset from firstTimestamp, as analyze() sets it */
+    ace_captions_rewind(ctx->guestAddr);
     ctx->videoEnd = 0;
     ycbcr_drop_held(ctx);
     return 0;

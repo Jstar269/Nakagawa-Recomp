@@ -184,6 +184,86 @@ static int vfs_sjis_pairs_stay_distinct(void) {
     return ok ? 0 : fail("a listing merged two Shift-JIS names into one");
 }
 
+/* ---- Stored names (#3572) ---- */
+
+static int stored_name_compare(const void *a, const void *b) {
+    const char *const *x = (const char *const *)a, *const *y = (const char *const *)b;
+    for (const unsigned char *p = (const unsigned char *)x[0], *q = (const unsigned char *)y[0];;
+         p++, q++) {
+        int c = sr_vfs_ascii_tolower(*p), d = sr_vfs_ascii_tolower(*q);
+        if (c != d) return c < d ? -1 : 1;
+        if (!c) return 0;
+    }
+}
+
+/* Every name of up to five of the bytes the rule turns on: a stored name is ASCII, turns back
+ * into its name, and equals another in any letter case only when the two names are one name to
+ * the runtime (sr_vfs_strcasecmp). */
+static int stored_names_never_meet(void) {
+    static const char bytes[] = { '%', '2', '5', 'C', 'c', '3', 'A', 'a', '\xC3', '\x83' };
+    enum { N = sizeof(bytes), COUNT = N + N * N + N * N * N + N * N * N * N + N * N * N * N * N };
+    char (*text)[2][20] = (char (*)[2][20])calloc(COUNT, sizeof(*text));
+    const char *(*rows)[2] = (const char *(*)[2])calloc(COUNT, sizeof(*rows));
+    int ok = text && rows;
+    size_t count = 0;
+    for (size_t length = 1, span = N; ok && length <= 5u; length++, span *= N) {
+        for (size_t value = 0; ok && value < span; value++, count++) {
+            char *name = text[count][1], host[SR_VFS_HOST_NAME_CAP], back[SR_VFS_HOST_NAME_CAP];
+            size_t rest = value;
+            for (size_t i = 0; i < length; i++, rest /= N) name[i] = bytes[rest % N];
+            ok = sr_vfs_host_name_from_disc(name, host) && strlen(host) < sizeof(text[0][0]) &&
+                 strcmp(sr_vfs_disc_name_from_host(host, back), name) == 0;
+            for (const char *c = host; ok && *c; c++) ok = (unsigned char)*c < 0x80u;
+            if (!ok) break;
+            strcpy(text[count][0], host);
+            rows[count][0] = text[count][0];
+            rows[count][1] = name;
+        }
+    }
+    ok = ok && count == (size_t)COUNT;
+    if (ok) qsort(rows, count, sizeof(*rows), stored_name_compare);
+    for (size_t i = 1; ok && i < count; i++) {
+        if (stored_name_compare(rows[i - 1u], rows[i]) == 0 &&
+            sr_vfs_strcasecmp(rows[i - 1u][1], rows[i][1]) != 0) ok = 0;
+    }
+    free(text);
+    free(rows);
+    return ok ? 0 : fail("two disc names share a stored name, or one does not turn back");
+}
+
+/* The index key and the listing give the disc's own name for a stored one. A member of an
+ * unpacked archive keeps the name the archive gave it. */
+static int stored_names_index_as_disc_names(void) {
+    static const struct { const char *relative, *key, *shown; } cases[] = {
+        { "DATA/%C3%89.DAT", "data/\xC3\x89.dat", "\xC3\x89.DAT" },
+        { "DATA/%83%41.Dat", "data/\x83" "A.dat", "\x83" "A.Dat" },
+        { "DATA/%25C3%2589.DAT", "data/%c3%89.dat", "%C3%89.DAT" },
+        { "DATA/A%41.BIN", "data/a%41.bin", "A%41.BIN" },
+        { "arc.xb.d/data/%C3%8A.DAT", "data/%c3%8a.dat", "%C3%8A.DAT" },
+    };
+    SrAssetIndex index;
+    SrVfsDirList list;
+    sr_asset_index_init(&index);
+    sr_vfs_dirlist_init(&list);
+    int ok = 1;
+    for (size_t i = 0; ok && i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char *key = NULL, host[64];
+        int variant = 0;
+        snprintf(host, sizeof(host), "root/%s", cases[i].relative);
+        ok = sr_asset_index_key_from_rel(cases[i].relative, &key, &variant) &&
+             strcmp(key, cases[i].key) == 0 && sr_asset_index_add(&index, key, host, variant);
+        free(key);
+    }
+    ok = ok && sr_asset_index_finalize(&index) &&
+         sr_asset_index_list_dir(&index, "data", -1, &list) == 1 &&
+         list.count == sizeof(cases) / sizeof(cases[0]);
+    for (size_t i = 0; ok && i < sizeof(cases) / sizeof(cases[0]); i++)
+        ok = dir_index_of(&list, cases[i].shown) >= 0;
+    sr_vfs_dirlist_destroy(&list);
+    sr_asset_index_destroy(&index);
+    return ok ? 0 : fail("a stored name is not indexed and listed as the disc's own name");
+}
+
 static int vfs_dir_tests(void) {
     SrAssetIndex ix;
     SrVfsDirList list;
@@ -485,6 +565,8 @@ int main(void) {
     if (vfs_dir_tests() != 0) return 1;
     if (vfs_flat_directory_merge_is_linear() != 0) return 1;
     if (vfs_sjis_pairs_stay_distinct() != 0) return 1;
+    if (stored_names_never_meet() != 0) return 1;
+    if (stored_names_index_as_disc_names() != 0) return 1;
     sr_asset_index_destroy(&short_index);
     sr_asset_index_destroy(&long_index);
     puts("asset index selftest: OK");

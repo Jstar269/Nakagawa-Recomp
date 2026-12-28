@@ -6,6 +6,8 @@
 static const NkUiTheme g_n1_theme = {
     0x10151CFFu, /* ink */
     0xF5F7FAFFu, /* paper */
+    0xE3EAF2FFu, /* welcome_intro */
+    0x8A95A5FFu, /* welcome_edge */
     0x0B0F14FFu, /* page / surface */
     0x121821FFu,
     0x18202BFFu,
@@ -45,7 +47,8 @@ static const char *const g_font_paths[NK_UI_FONT_COUNT] = {
     "assets/fonts/ui/geist/Geist-SemiBold.ttf",
     "assets/fonts/ui/geist/Geist-Medium.ttf",
     "assets/fonts/ui/geist-mono/GeistMono-Medium.ttf",
-    "assets/fonts/ui/chakra-petch/ChakraPetch-Bold.ttf"
+    "assets/fonts/ui/chakra-petch/ChakraPetch-Bold.ttf",
+    "assets/fonts/ui/noto-sans-kr/NotoSansKR-Regular.otf"
 };
 
 const char *nk_ui_font_path(int font) {
@@ -83,7 +86,11 @@ static const NkUiTypeSpec g_type_scale[NK_UI_TYPE_COUNT] = {
     {NK_UI_FONT_MONO_MEDIUM, 11, 0.06f, 14.0f},    /* label-s */
     {NK_UI_FONT_MONO_MEDIUM, 11, 0.12f, 14.0f},    /* eyebrow */
     {NK_UI_FONT_MONO_MEDIUM, 10, 0.08f, 12.0f},    /* micro */
-    {NK_UI_FONT_MONO, 12, 0.0f, 16.0f}             /* data */
+    {NK_UI_FONT_MONO, 12, 0.0f, 16.0f},            /* data */
+    {NK_UI_FONT_MONO_MEDIUM, 17, 0.06f, 22.0f},
+    {NK_UI_FONT_MONO_MEDIUM, 20, 0.06f, 24.0f},
+    {NK_UI_FONT_DISPLAY_BOLD, 20, 0.06f, 24.0f},
+    {NK_UI_FONT_DISPLAY_BOLD, 24, 0.06f, 28.0f}
 };
 
 NkUiTextStyle nk_ui_type(NkUiTypeRole role, uint32_t rgba) {
@@ -98,6 +105,7 @@ NkUiTextStyle nk_ui_type(NkUiTypeRole role, uint32_t rgba) {
     style.rgba = rgba;
     style.letter_spacing = spec->tracking_em * (float)spec->size_px;
     style.line_height = spec->line_height;
+    style.center = false;
     style.wrap = role >= NK_UI_TYPE_TITLE_XL && role <= NK_UI_TYPE_FOOTNOTE;
     return style;
 }

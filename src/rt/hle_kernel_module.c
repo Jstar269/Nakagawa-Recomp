@@ -11,6 +11,8 @@
  * from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "nk_port.h"
+#include "../core/nk_shared_helpers.h" /* the output relay (#3750) */
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
 #include "../platform/n3ds/lite_log.h"
 #endif
@@ -1241,15 +1243,17 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
  * A module the title manifest places at run time was translated ahead of time without a
  * load address (tools/codegen.py, position-independent in its link space). When the game
  * loads it, the module gets memory from the user partition by the Low policy the
- * kernel's loader uses by default, the project's PRX loader (prx_loader.c) relocates the
- * image to that address, and the translation is bound there (sr_module_code_bind).
- * Unload unbinds it and returns the memory, so overlays that never fit together run one
- * after another.
+ * kernel's loader uses by default, or by the High policy when the load option asks for
+ * position 1; the project's PRX loader (prx_loader.c) relocates the image to that address,
+ * and the translation is bound there (sr_module_code_bind). Unload unbinds it and returns
+ * the memory, so overlays that never fit together run one after another.
  *
  * What this loader cannot reproduce faithfully is refused by name and fails closed with
  * SCE_KERNEL_ERROR_NOTIMP: a module the build did not translate, a file that is not the
- * one that was translated, a second live instance of one translation, and a placement
- * request outside the user partition's Low policy. */
+ * one that was translated, a second live instance of one translation, a partition other
+ * than the user partition, a placement position other than Low or High, and High
+ * placement of a relocatable image in a user partition based below the runtime's stacks
+ * (partition_high_modelled in hle.c). */
 
 /* SceKernelLMOption, from the public PSPSDK pspmodulemgr.h: size, mpidtext, mpiddata,
  * flags, position, access, reserved[2]. Fields past `size` are absent and default. */
@@ -1291,7 +1295,9 @@ static uint32_t hle_libfont_startup_stop(const char *reason) {
                     "supported yet on this route; refusing to synthesize readiness, so the run "
                     "stops at %s\n", reason, HLE_LIBFONT_STARTUP_BOUNDARY);
     const char *path = getenv("SR_BOOT_EVENT_FILE");
-    if (path && path[0]) {
+    if (nk_shared_output_relayed_env()) {
+        nk_shared_relayed_stop(HLE_LIBFONT_STARTUP_BOUNDARY, 299u);
+    } else if (path && path[0]) {
         FILE *events = fopen(path, "ab");
         if (events) {
             fprintf(events,
@@ -1670,6 +1676,7 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
         module_info_fill(&mod->info, &img, image, text_size, data_size, bss_size);
     sr_flight_prx_load(image, 0u, mod->module_start, img.nimp, exported);
     sr_prx_image_free(&img);
+    NK_PORT_EVENT(NK_PORT_MODULE_LOADED, image, span, code->name);
     return 0;
 }
 
@@ -2276,7 +2283,13 @@ int hle_module_release(LoadedModule *mod) {
     mod->state = MODULE_STATE_UNLOADED;
     if (!mod->image_base || !another_record_references_image(mod)) {
         close_psmf_players_with_module(mod);   /* before the exports go */
-        if (mod->image_base) unload_prx_image(mod->image_base);
+        /* Stop leaves the image resident. Only the last unload retires its exports. */
+        if (mod->image_base) {
+            unload_prx_image(mod->image_base);
+            if (mod->code)
+                NK_PORT_EVENT(NK_PORT_MODULE_UNLOADED, mod->image_base, mod->image_end - mod->image_base,
+                              mod->code->name);
+        }
     }
     retire_loaded_module(mod);
     return 1;

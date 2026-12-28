@@ -362,6 +362,7 @@ class OnePlaceTests(unittest.TestCase):
         about = _source("src/player/ui/scr_about.c")
         self.assertIn('"github.com/Jstar269/nakagawa-recomp"', about)
         self.assertNotIn("NK_APP_", about)
+        self.assertIn("NK_UI_STR(SHARED_LAUNCHER_WORDMARK)", _source("src/player/ui/scr_welcome.c"))
 
 
 class ReleaseToolsTests(unittest.TestCase):
@@ -622,9 +623,10 @@ class MakefileTests(unittest.TestCase):
                                  (f"{root}/nakagawa_icon.rc", player),
                                  (f"{root}/ci/nakagawa_icon.rc", title)):
             with self.subTest(target=Path(target).relative_to(self.build_root).as_posix()):
-                rule = re.search(rf"(?m)^{re.escape(target)}: (.*)$", output)
-                self.assertIsNotNone(rule, f"the database has no rule for {target}")
-                stamps = [prerequisite for prerequisite in rule.group(1).split()
+                # A variable set for one target is a line of its own, beside the rule's.
+                rules = re.findall(rf"(?m)^{re.escape(target)}: (.*)$", output)
+                self.assertTrue(rules, f"the database has no rule for {target}")
+                stamps = [prerequisite for rule in rules for prerequisite in rule.split()
                           if Path(prerequisite).name.startswith(".app-identity-")]
                 self.assertEqual(stamps, expected)
 

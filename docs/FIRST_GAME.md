@@ -3,7 +3,8 @@
 Status: CURRENT. This guide takes you from the Windows download to a first session of Hot Shots Tennis: check the
 download, try a demo, add your disc, build, play and find your saves.
 
-See the [v0.1.0 release notes](RELEASE_NOTES_v0.1.0.md) for changes and known limits.
+The steps are for the current release, v0.1.0 ([release notes](RELEASE_NOTES_v0.1.0.md)). A newer build has other first
+pages: see [In a newer build](#in-a-newer-build).
 
 ## 1. What you need
 
@@ -87,11 +88,10 @@ one. **About** shows the data folder in use and says when it is the portable one
 
 ## 4. Try a demo before you add a disc
 
-This guide writes player labels in mixed case. Buttons and some headings appear in capitals, so **Test this PC**
-appears as **TEST THIS PC**.
-For example, **Choose a disc image** appears as CHOOSE A DISC IMAGE on the empty library.
-The library opens after the first-start questions, if they appeared. In **Test this PC**, open **Nakagawa 3D Showcase**
-or **Nakagawa Breakout Showcase**. Choose **Play** on the demo's page. The Windows release ZIP includes both demos
+This guide writes player labels in mixed case. Buttons and some headings appear in capitals, so
+**Choose a disc image** appears as **CHOOSE A DISC IMAGE** on the empty library.
+The library opens after the first-start questions, if they appeared. In **Test this PC** (**Test this device** in newer
+builds), open **Nakagawa 3D Showcase** or **Nakagawa Breakout Showcase**. Choose **Play** on the demo's page. The Windows release ZIP includes both demos
 and they need no game ([`SHOWCASE.md`](SHOWCASE.md)). If you opened the wizard instead, choose **Skip to library**
 on its first page.
 
@@ -127,7 +127,7 @@ On an empty library, use the setup wizard:
 **If the library already lists games**, open **Add a disc image you own** and choose **Choose a disc image**.
 On an empty library you can use the **Choose a disc image** button instead. You can also drop the `.iso` onto either
 library view. On **Game found**, check the title and **UCUS98701**, then choose **Add to library**. On a fresh copy
-of this supported disc the player opens **Copying the game's files**, then returns to the library.
+of this supported disc the player opens **Copying the game's files** first. Then the game's page opens.
 
 The player finds the game from the disc's `PARAM.SFO` and decrypts the game's encrypted program files from your own
 disc, on your PC. You do not need to extract the ISO or supply an `EBOOT.elf` for this disc. If it names a file it
@@ -135,9 +135,23 @@ cannot decrypt, stop and keep the message
 ([what the player does](YOUR_OWN_GAMES.md#what-the-player-does-automatically)). This disc check is separate from the
 ZIP checksum in section 2.
 
+### In a newer build
+
+A build made after v0.1.0 opens **Welcome to Nakagawa** at its very first start. **Try a demo** opens the library at the
+two demos, **Look around** opens the library, and **Add a game** starts the setup:
+
+1. Choose your disc image, then check its title and disc ID as in steps 4 and 5 above.
+2. Choose **Build game**. **Skip** adds the game without building it.
+3. While the game builds, choose how your games look, press the button you want to confirm with if a controller is
+   connected, choose a nickname and the games' language, and say whether you want to hear about newer versions.
+4. On the last page, choose **Play** when the build is ready, or **Go to library** and let it finish there.
+
+In an empty library, **Start setup wizard** opens the same setup.
+
 ## 6. Build, play and use the controls
 
-1. Open the game's card. If the button reads **Checking build**, wait for the check to finish.
+1. Open the game's page: choose its card, if the page isn't open yet. If the button reads **Checking build**,
+   wait for the check to finish.
 2. Choose **Build game** or **Rebuild game**, whichever the game's page offers. If it already offers **Play**,
    skip the build.
 3. If you started a build, wait for it to finish. Choose **Play** when available.
@@ -163,9 +177,11 @@ If the build stops, the player shows **Couldn't finish building** with **Back to
 report on the clipboard, including the stage that failed, and sends nothing anywhere. Include that report when you
 ask for help.
 
-After the tools install, **Rebuild all** continues in the background. A standalone build can still
-open its build card. If a queued build would open a start-error card while the setup wizard is open, the queue
-pauses, setup stays on screen, and the error appears when you return to the library.
+After the tools install, **Rebuild all** continues in the background, even while an error card is open;
+the PC stays awake while it builds. A queued failure is marked at once, while its card, any build-check
+card or screen, and the end of the build tools download wait for the open card to close. Waiting cards
+appear one at a time, with the newest result for each game. During disc setup, its screen stays up and
+a queued start-error card waits until you return to the library.
 
 The default controls the game receives follow the PSP's buttons:
 
@@ -202,7 +218,8 @@ has the steps. Neither way has been tried with an Elite in Nakagawa yet.
 In the launcher, the arrow keys or the D-pad move, **Enter** or the controller's bottom face button selects, and
 **Esc** or the right face button goes back. In the library, where there is no page to go back to, it asks instead:
 **Cancel** (or going back again) stays, **Leave fullscreen** returns to a window, and **Quit** closes the
-launcher. In a window and on Android, only **Cancel** and **Quit** are offered.
+launcher. In a window and on Android, only **Cancel** and **Quit** are offered. **Menu select** in
+**Controller and keyboard** swaps the two face buttons here and in the pause menu, but not in games.
 
 During normal play, press **Esc**, **F1** or a controller's **Guide** button (**PS** on a PlayStation-style pad,
 **Home** on a Switch-style pad) to pause. If the in-game keyboard has the input, finish or close it first. The
@@ -210,6 +227,9 @@ controller's **Back** button (**Create** on a PlayStation-style pad) is PSP Sele
 Choose **Resume** to continue. Use the game's own save feature before choosing **Quit to library**.
 If a confirmation opens, choose **Quit to library** again. If the card says **The game is saving** instead, it has
 no quit button: choose **Resume**, let the save finish, then quit from the pause menu again.
+If the sound, the picture or the controls go wrong, pause and choose **Mark a problem here**, then what went wrong.
+It marks the moment in the game's log and sends nothing. Later, **Settings > Problem report** in the library makes a
+report that lists your marks first.
 If you close the player's own window while a game runs, a box asks **Quit Nakagawa?**. **Cancel** keeps the
 game running; **Quit** closes it, and anything since the game's last save is lost. If that box cannot open, the
 player shows a notice instead, and the next close quits.

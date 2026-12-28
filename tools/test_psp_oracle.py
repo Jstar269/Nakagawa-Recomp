@@ -2122,6 +2122,28 @@ class PspOracleAcceptanceGateTests(unittest.TestCase):
         self.assertIn("if (!low_started)", body)
 
 
+def _probe_make(test: unittest.TestCase) -> tuple[str, str, dict[str, str]]:
+    """Make, git and an environment that can run the probe Makefile, or skip the test."""
+    make = shutil.which("mingw32-make") or shutil.which("make")
+    if make is None:
+        test.skipTest("GNU Make is unavailable")
+    git = shutil.which("git")
+    if git is None:
+        test.skipTest("git is unavailable")
+    # The Makefile's $(shell ...) lines use POSIX redirects (2>/dev/null). A make with no
+    # sh on PATH hands them to cmd.exe, which cannot run them, so no guard can be checked.
+    # Windows make needs sh appended to PATH; where none is installed the test skips.
+    make_env = {k: v for k, v in os.environ.items() if k not in GIT_REPOSITORY_VARIABLES}
+    if os.name == "nt" and shutil.which("sh") is None:
+        git_root = Path(git).resolve().parents[1]
+        sh_dirs = [d for d in (git_root / "usr" / "bin", git_root / "bin")
+                   if (d / "sh.exe").is_file()]
+        if not sh_dirs:
+            test.skipTest("the probe Makefile needs a POSIX sh on PATH (Git for Windows usr/bin)")
+        make_env["PATH"] = os.pathsep.join([make_env.get("PATH", ""), str(sh_dirs[0])])
+    return make, git, make_env
+
+
 class PspOracleDeviceIdentityTests(unittest.TestCase):
     """The capture must bind the device's own identity, not a host rewrite."""
 
@@ -2221,26 +2243,10 @@ class PspOracleDeviceIdentityTests(unittest.TestCase):
         self.assertIn("git status --porcelain --untracked-files=normal", makefile)
         self.assertIn("PROBE_BUILD_COMMIT_FULL", makefile)
         self.assertIn("PROBE_BUILD_COMMIT must match the clean checkout HEAD", makefile)
-        make = shutil.which("mingw32-make") or shutil.which("make")
-        if make is None:
-            self.skipTest("GNU Make is unavailable")
+        make, git, make_env = _probe_make(self)
         makefile_path = (
             Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
         )
-        git = shutil.which("git")
-        if git is None:
-            self.skipTest("git is unavailable")
-        # The Makefile's $(shell ...) lines use POSIX redirects (2>/dev/null). A make with no
-        # sh on PATH hands them to cmd.exe, which cannot run them, so no guard can be checked.
-        # Windows make needs sh appended to PATH; where none is installed the test skips.
-        make_env = {k: v for k, v in os.environ.items() if k not in GIT_REPOSITORY_VARIABLES}
-        if os.name == "nt" and shutil.which("sh") is None:
-            git_root = Path(git).resolve().parents[1]
-            sh_dirs = [d for d in (git_root / "usr" / "bin", git_root / "bin")
-                       if (d / "sh.exe").is_file()]
-            if not sh_dirs:
-                self.skipTest("the probe Makefile needs a POSIX sh on PATH (Git for Windows usr/bin)")
-            make_env["PATH"] = os.pathsep.join([make_env.get("PATH", ""), str(sh_dirs[0])])
         missing = subprocess.run(
             [make, "-C", str(makefile_path), "PROBE_BUILD_COMMIT_FULL="],
             capture_output=True,
@@ -4062,7 +4068,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 211, 212, 213, 216, 280}
+                         | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299}
                          | {260, 261, 262}
@@ -4072,7 +4078,8 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {281}
                          | {218, 219, 220, 221, 222, 223, 224, 225, 226, 295, 297}
                          | {235}
-                         | {250, 251},
+                         | {250, 251}
+                         | {214, 237, 238},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -4110,6 +4117,9 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("ge-signal-handlers"), "296")
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
         self.assertEqual(routes.get("sas-voice"), "226")
+        self.assertEqual(routes.get("sysclock-more"), "214")
+        self.assertEqual(routes.get("sysclock-risk"), "237")
+        self.assertEqual(routes.get("ms-free"), "238")
 
     def test_sas_rev_registers_its_cells_and_unpacks_its_samples(self) -> None:
         # #3413: the cells are the probe's, in its order, and the stream comes back as it was packed.
@@ -4135,6 +4145,83 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         for start, frames in ((3, 32), (3, 4096)):   # a run past the cell, a cell past the stream
             with self.assertRaises(ProtocolError):
                 parse_golden.sas_rev_frames(words, start, frames)
+    def test_sysclock_and_ms_free_parsers_follow_the_probe_cells_in_order(self) -> None:
+        # #3429, #3363: the parser's cells are the probe's, in the order the probe writes them.
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        tables = re.findall(r"scm_cells\[\] = \{\n(.*?)\n\};", probe, re.DOTALL)
+        self.assertEqual(len(tables), 2)
+        ms_free = probe[probe.index("static void run_ms_free("):]
+        ms_free = ms_free[:ms_free.index("\n}\n")]
+        cells = {
+            "sysclock-more": re.findall(r'\{"([^"]+)"', tables[0]),
+            "sysclock-risk": re.findall(r'\{"([^"]+)"', tables[1]),
+            "ms-free": re.findall(r'"((?:ms0|fatms0|mscmhc0)-\d+)"', ms_free),
+        }
+        self.assertEqual([len(names) for names in cells.values()], [26, 9, 3])
+        for case, names in cells.items():
+            with self.subTest(case=case):
+                spec, _counts = CAMPAIGN_PROBE_CASES[case]
+                self.assertEqual(list(spec.ordered_cases), [*names, f"{case}-done"])
+
+    def test_sysclock_and_ms_free_numbers_calls_and_counts_agree(self) -> None:
+        # #3429, #3363: the Makefile's number selects the case in probe.c, main() calls its
+        # function, and each record has as many output words as the parser expects.
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        routes = dict(re.findall(r"^else ifeq \(\$\(CASE\),([^\)]+)\)\nCASE_ID = (\d+)$",
+                                 self.makefile, re.MULTILINE))
+        dispatch = probe[probe.index("\nint main("):]
+        for case, function in (("sysclock-more", "run_sysclock_more"),
+                               ("sysclock-risk", "run_sysclock_more"), ("ms-free", "run_ms_free")):
+            macro = "PSP_ORACLE_CASE_" + case.upper().replace("-", "_")
+            with self.subTest(case=case):
+                self.assertEqual(re.findall(rf"^#define {macro} (\d+)$", probe, re.MULTILINE),
+                                 [routes[case]])
+                self.assertRegex(dispatch, rf"(?m)^#elif .*PSP_ORACLE_CASE == {macro}\b.*\n"
+                                           rf"    {function}\(emulated\);$")
+
+        def words(function: str) -> list[int]:
+            body = probe[probe.index(f"static void {function}("):]
+            body = body[:body.index("\n}\n")]
+            return [int(n) for n in re.findall(r"emit_record_extended\(.*, (\d+)\);", body)]
+
+        self.assertEqual(words("scm_run"), [4])
+        self.assertEqual(words("msf_cell"), [9])
+        self.assertEqual(words("run_ms_free"), [1, 1])
+        for case in ("sysclock-more", "sysclock-risk"):
+            spec, counts = CAMPAIGN_PROBE_CASES[case]
+            self.assertEqual(counts, {cell: 4 for cell in spec.ordered_cases[:-1]} | {f"{case}-done": 1})
+        self.assertEqual(CAMPAIGN_PROBE_CASES["ms-free"][1],
+                         {"ms0-2425818": 9, "fatms0-2425818": 9, "mscmhc0-2025806": 1, "ms-free-done": 1})
+
+    def test_make_refuses_sysclock_risk_until_the_hang_is_accepted(self) -> None:
+        # #3429: run the guard itself, on a scratch copy of the Makefile. The empty commit stops
+        # the accepted build at the next guard, before make needs a PSP SDK.
+        make, _git, env = _probe_make(self)
+        refusal = "CASE=sysclock-risk hangs the PSP"
+        with tempfile.TemporaryDirectory(prefix="probe-hang-guard-") as scratch:
+            shutil.copyfile(self.fixture / "Makefile", Path(scratch) / "Makefile")
+            for case, accepted, refused in (("sysclock-risk", "", True), ("sysclock-risk", "0", True),
+                                            ("sysclock-risk", "1", False), ("sysclock-more", "", False)):
+                with self.subTest(case=case, accepted=accepted):
+                    completed = subprocess.run(
+                        [make, "-n", "-C", scratch, f"CASE={case}",
+                         f"SYSCLOCK_RISK_HANGS_PSP={accepted}", "PROBE_BUILD_COMMIT_FULL="],
+                        capture_output=True, text=True, env=env, check=False)
+                    output = completed.stdout + completed.stderr
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertEqual(refusal in output, refused, output)
+                    self.assertEqual("PROBE_BUILD_COMMIT could not be determined" in output, not refused,
+                                     output)
+
+    def test_sysclock_risk_hangs_the_psp_so_nothing_builds_or_schedules_it_by_default(self) -> None:
+        # #3429, boot 292: sceKernelSysClock2USec(&clock, NULL, NULL) never returned.
+        fixture = self.root / "tests" / "fixtures" / "psp_oracle"
+        self.assertNotIn("sysclock-risk", CAMPAIGN_QUEUE_CASES)
+        for source in (self.makefile, (fixture / "probe.c").read_text(encoding="utf-8"),
+                       (fixture / "README.md").read_text(encoding="utf-8")):
+            self.assertRegex(source, r"WARNING: (?:sysclock-risk )?HANGS THE PSP")
+        guard = self.makefile[self.makefile.index("ifneq ($(SYSCLOCK_RISK_HANGS_PSP),1)\n"):]
+        self.assertTrue(guard.splitlines()[1].startswith("$(error CASE=sysclock-risk hangs the PSP"))
 
     def test_mpeg_ycbcr_modes_2_and_3_cells_follow_the_mode_1_cells(self) -> None:
         # #302: each mode starts from a fresh ringbuffer, MPEG context and registered stream after
@@ -5355,6 +5442,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 # vfpu-wider-ops (boot 176) and vfpu-constants (boot 178, both 9426722a) runs (#326).
                 "PSP-VFPU-PREFIX-001", "PSP-VFPU-WIDEROPS-001", "PSP-VFPU-CONSTANTS-001",
                 "PSP-VFPU-PREFIX-002",  # PSP-3000, 2026-12-27, vfpu-prefix-forms
+                "PSP-VFPU-PREFIX-003",  # PSP-3000, 2026-12-28 (UTC), vfpu-prefix-widths
                 # The 2026-11-10 acceptance-eligible ge-through-z (boot 180, e4e6a3a2) and
                 # vfpu-reserved-widths (#326, boot 182, c6abab53) runs.
                 "PSP-GE-THROUGHZ-001", "PSP-VFPU-RESERVED-001",
@@ -5404,6 +5492,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-IO-NAMES-001",
                 # The 2026-12-23 (UTC) hle-hprm-keys run of e8f96af26 (#5678, boot 358, XMB context).
                 "PSP-HLE-HPRM-002",
+                # The 2026-12-23 (UTC) ge-family run of 96b5208f0 (#2808, boot 360, XMB context) and the ge-family-edges
+                # run of c23ecf0e9 (boot 365) and ge-corner-grid run of a666efccc (boot 368).
+                "PSP-GE-FAMILY-001", "PSP-GE-FAMILY-002", "PSP-GE-FAMILY-003",
                 # The 2026-12-23 (UTC) hle-intr-order run of 6f5ee9fbc (#325, boot 363, XMB context).
                 "PSP-HLE-INTR-002",
                 # The 2026-12-23 (UTC) dma-timing-large runs of 9fa372c2f (#303, boots 352 and 353).
@@ -9877,29 +9968,32 @@ class HleSingleLaunchProbeTests(unittest.TestCase):
                     self.assertNotIn("high:", other["risk"])
                 self.assertNotIn("NULL is the only invalid pointer", other["risk"])
 
-    def test_manual_campaign_refuses_retired_null_out_case(self) -> None:
+    def test_manual_campaign_refuses_retired_cases(self) -> None:
         build_root = self.h.fixture / "build"
         build_root.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="retired-case-", dir=build_root) as scratch:
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    str(self.h.root / "tools" / "psp_oracle" / "run_psplink.py"),
-                    "--campaign-case", f"{self.NULL_CASE}=not-present.prx",
-                    "--source-commit", "0" * 40,
-                    "--model", "PSP-3000",
-                    "--firmware", "6.6.1",
-                    "--host0-root", scratch,
-                    "--session-id", "test-retired-case",
-                ],
-                cwd=self.h.root,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        self.assertNotEqual(completed.returncode, 0)
-        self.assertIn("retired and cannot be scheduled", completed.stderr)
-        self.assertNotIn("campaign PRX is missing", completed.stderr)
+        # sysclock-risk hung the PSP on boot 292 (#3429).
+        for case in (self.NULL_CASE, "sysclock-risk"):
+            with (self.subTest(case=case),
+                  tempfile.TemporaryDirectory(prefix="retired-case-", dir=build_root) as scratch):
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        str(self.h.root / "tools" / "psp_oracle" / "run_psplink.py"),
+                        "--campaign-case", f"{case}=not-present.prx",
+                        "--source-commit", "0" * 40,
+                        "--model", "PSP-3000",
+                        "--firmware", "6.6.1",
+                        "--host0-root", scratch,
+                        "--session-id", "test-retired-case",
+                    ],
+                    cwd=self.h.root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("retired and cannot be scheduled", completed.stderr)
+                self.assertNotIn("campaign PRX is missing", completed.stderr)
 
     def test_docs_list_each_case_with_its_outcome_outside_the_queue(self) -> None:
         hardware = (self.h.root / "docs" / "HARDWARE_ORACLE.md").read_text(encoding="utf-8")
@@ -14055,7 +14149,7 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
     probe_hle_issues.c: the #326 forms that vfpu-prefix-state left out and their other widths, each under vpfxs, vpfxt
     and vpfxd. The tables, the parser and the manifest name the
     same rows in the same order; every word is one the runtime already runs without a prefix; each cell sets all three
-    prefixes right before its word and has the caches told of the new code. Only case 293 was measured."""
+    prefixes right before its word and has the caches told of the new code. Both cases are measured."""
 
     makefile: ClassVar[str]
     probe: ClassVar[str]
@@ -14114,7 +14208,7 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
                     codegen.vfpu_effect(0x08804000, word)   # raises Unsupported for a word it does not know
                 except codegen.Unsupported:
                     # Known to run, with no rule read so far: issues #326 and #5706.
-                    self.assertIn(name, ("vsbz-s", "vlgb-s", "vcrsp-t-dt"))
+                    self.assertIn(name, ("vsbz-s", "vlgb-s"))
                 # vhtfm and vtfm differ in the size bits alone, so vhtfm carries those of one lane less.
                 lanes = name.split("-")[1]
                 self.assertEqual(word & 0x8080, size["sspt"["sptq".index(lanes)] if "vhtfm" in name else lanes])
@@ -14172,10 +14266,8 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
                 self.assertEqual((counts[f"{first}-n"], counts[f"{first}-s0"], counts[f"{last}-d1"],
                                   counts["prefixes-st"]), (14, 34, 34, 8))
                 self.assertEqual(self.rows[test_id]["case_ids"], [*spec.semantic_cases, spec.terminal_case])
-                expected = "MEASURED" if case == "vfpu-prefix-forms" else "NOT_RUN"
-                self.assertEqual(self.rows[test_id]["hardware_evidence"], expected)
-                if expected == "MEASURED":
-                    self.assertEqual(self.rows[test_id]["evidence_cases"], self.rows[test_id]["case_ids"])
+                self.assertEqual(self.rows[test_id]["hardware_evidence"], "MEASURED")
+                self.assertEqual(self.rows[test_id]["evidence_cases"], self.rows[test_id]["case_ids"])
                 self.assertEqual(self.rows[test_id]["issues"], [326])
 
 
@@ -16039,21 +16131,18 @@ class GeRasterProbeTests(unittest.TestCase):
                      "const int done = ge_run_list(list, 0) == 0;", "return done;"):
             self.assertIn(term, bodies["gr_vk_draw"])
         for term in ("s_scale != 1", "gr_digest(ref) == s_gr_psp[k].psp", "gr_digest(px) == s_gr_psp[k].psp",
-                     "else if (want_sw) pass = on_sw && matches;",
                      "else if (want_div) pass = on_gpu && delta <= GR_VK_DIVERGENT_MAX_DELTA;",
                      "else pass = on_gpu && matches;"):
             self.assertIn(term, bodies["coherence_run_psp_raster"])
         self.assertIn("#define GR_VK_DIVERGENT_MAX_DELTA 2u\n", inc)
-        # The two pinned classes name real cells, once each, and no cell is in both.
+        # The pinned class names real cells, once each; no cell may be drawn by the software fallback.
+        self.assertNotIn("k_gr_vk_software", inc)
         cells = set(re.findall(r'^\s*\{"([a-z0-9-]+)", GR_K_', self._block(inc), re.M))
         self.assertEqual(len(cells), 189)
-        pinned = []
-        for name in ("k_gr_vk_divergent", "k_gr_vk_software"):
-            start = inc.index(f"static const char *const {name}[] = {{")
-            pinned.append(re.findall(r'"([a-z0-9-]+)"', inc[start:inc.index("};", start)]))
-        divergent, software = pinned
-        self.assertEqual(len(divergent) + len(software), len(set(divergent) | set(software)))
-        self.assertLessEqual(set(divergent) | set(software), cells)
+        start = inc.index("static const char *const k_gr_vk_divergent[] = {")
+        divergent = re.findall(r'"([a-z0-9-]+)"', inc[start:inc.index("};", start)])
+        self.assertEqual(len(divergent), len(set(divergent)))
+        self.assertLessEqual(set(divergent), cells)
         # docs/HARDWARE_ORACLE.md names exactly the pinned cells and their counts.
         doc = (root / "docs" / "HARDWARE_ORACLE.md").read_text(encoding="utf-8")
         para = doc[doc.index("  The Vulkan backend runs the same cells:"):]
@@ -16063,22 +16152,22 @@ class GeRasterProbeTests(unittest.TestCase):
         # The logic-op cells are drawn on the GPU (psp.frag, #3285), named with the cells that equal the PSP.
         self.assertIn("lo-*", named)
         self.assertEqual(len(lo), 17)
-        self.assertFalse(lo & set(software))
         self.assertFalse(lo & set(divergent))
-        self.assertIn("`lo-*`", para[:para.index(" are drawn by the software fallback")])
-        self.assertEqual(named & cells, set(divergent) | set(software))
-        # Each class's names sit in its own sentence, so a cell moved between the lists is caught.
-        sw_part, div_part = para.split(" are drawn on the GPU and differ")
-        sw_part = sw_part[sw_part.index(" are drawn by the software fallback"):]
-        div_part = div_part[:div_part.index(" The case pins all three classes")]
-        self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", sw_part)) & cells, set(software))
+        # Each class's names sit in its own sentence, so a cell moved between them is caught. The
+        # partial write masks are drawn on the GPU too (psp.frag, #3294).
+        masks = {"msk-8888", "msk-565", "clr-ca-msk"}
+        equal_part, div_part = para.split(" are drawn on the GPU and differ")
+        div_part = div_part[:div_part.index(" The case pins both classes")]
+        self.assertIn("`lo-*`", equal_part)
+        self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", equal_part)) & cells, masks)
         self.assertEqual(set(re.findall(r"`([a-z0-9-]+)`", div_part)) & cells, set(divergent))
-        self.assertIn(f"{len(software)} are drawn by the software fallback", para)
+        self.assertEqual(named & cells, set(divergent) | masks)
+        self.assertIn("None is drawn by the software fallback", para)
         self.assertIn(f"{len(divergent)} are drawn on the GPU and differ", para)
         # A rounding cell may land on the PSP's value on one driver and not on another (lavapipe draws
         # tf-mod-rgba-1 exact): the class is the bound alone, never a required difference.
         self.assertNotIn("!matches && delta", bodies["coherence_run_psp_raster"])
-        self.assertIn(f"{len(cells) - len(software) - len(divergent)} cells are drawn on the GPU and equal", para)
+        self.assertIn(f"{len(cells) - len(divergent)} cells are drawn on the GPU and equal", para)
 
     def test_section_calls_only_the_ge_and_cache_imports_and_is_bounded(self) -> None:
         self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", self.section)), {
@@ -22335,6 +22424,173 @@ class GeLightProbeTests(unittest.TestCase):
         self.assertEqual(counts["d-k128-r16"], 16)
 
 
+class GeFamilyProbeTests(unittest.TestCase):
+    """CASE=ge-family (210, PSP-GE-FAMILY-001) in probe_ge_sample.c (#2808): the cell block is the
+    software GE's (hle_thread_selftest.c), the stream is the registry's, and the case writes only
+    the block it saves, inside the frame buffer the XMB may own."""
+
+    makefile: ClassVar[str]
+    probe: ClassVar[str]
+    section: ClassVar[str]
+    START = "/* ==== GE family cells (PSP-GE-FAMILY-001, #2808) ===="
+    END = "/* ==== end of the GE family cells ==== */"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.probe = probe_source(fixture / "probe_ge_sample.c")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_FAMILY || PSP_ORACLE_CASE == GE_CASE_FAMILY_EDGES ||")
+        cls.section = cls.probe[start:cls.probe.index("#else /* GE_CASE_FAMILY_EDGES */", start)]
+
+    def test_route_registration_and_log(self) -> None:
+        self.assertIn("else ifeq ($(CASE),ge-family)\nCASE_ID = 210\n", self.makefile)
+        self.assertIn("else ifeq ($(CASE),ge-family)\nTARGET = $(BUILD_DIR)/ge_family\n"
+                      "OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o\n",
+                      self.makefile)
+        self.assertIn("#define GE_CASE_FAMILY 210\n", self.probe)
+        log = _campaign_host0_log_path(Path("/scratch"), "ge-family").name
+        self.assertIn('#define HLE_CAMPAIGN_ID "ge-family"\n#define HLE_TEST_ID "PSP-GE-FAMILY-001"\n'
+                      f'#define HLE_LOG "host0:/{log}"', self.probe)
+        self.assertEqual(_campaign_completeness_contract("ge-family"), "strict-golden-sequence")
+
+    def test_software_ge_runs_the_same_cells(self) -> None:
+        native = (Path(__file__).resolve().parents[1] / "tests" / "native" / "hle_thread_selftest.c"
+                  ).read_text(encoding="utf-8")
+        blocks = [text[text.index(self.START):text.index(self.END)] for text in (self.section, native)]
+        self.assertEqual(blocks[0], blocks[1])
+        self.assertIn("    test_ge_family_cells_match_psp();\n", native)
+
+    def test_stream_is_the_cell_table(self) -> None:
+        names = tuple(re.findall(r'^    \{"([a-z0-9-]+)", GF_K_', self.section, re.MULTILINE))
+        self.assertEqual(names, parse_golden.GE_FAMILY_CELLS)
+        self.assertIn(f"#define GF_CELL_COUNT {len(names)}u\n", self.section)
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-family"]
+        self.assertEqual(spec.ordered_cases[:6], ("cu-thr-f0-draw", "cu-thr-f0-r0", "cu-thr-f0-r1",
+                                                  "cu-thr-f0-r2", "cu-thr-f0-r3", "cu-thr-f1-draw"))
+        self.assertEqual(spec.ordered_cases[-2:], ("vram-restore", "ge-family-done"))
+        self.assertEqual((counts["gb-in-draw"], counts["gb-in-r3"], counts["vram-restore"]), (14, 16, 2))
+
+    def test_only_the_saved_block_is_written_and_every_wait_is_bounded(self) -> None:
+        code = _c_code(self.section)
+        self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", code)), {
+            "sceGeEdramGetAddr", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync",
+            "sceGeBreak", "sceKernelDcacheWritebackAll", "sceKernelDelayThread",
+            "sceKernelGetSystemTimeLow"})
+        self.assertIn("#define GF_FB_OFFSET 0x00100000u", self.section)
+        self.assertIn("#define GF_SAVE_WORDS (GF_BLOCK_WORDS + GF_GUARD_WORDS)", self.section)
+        # The one loop that is not a counted for gives up after GF_ATTEMPTS draws.
+        self.assertEqual(code.count("while ("), 1)
+        self.assertIn("} while (r.idle && r.guard != 0u && attempts < GF_ATTEMPTS);", code)
+        run = _c_function_bodies(code)["hle_run"]
+        self.assertLess(run.index("s_gf_save[i] = fb[i];"), run.index("gf_draw("))
+        self.assertLess(run.index("gf_draw("), run.index("fb[i] = s_gf_save[i];"))
+        # Depth writes are off in the base state and no cell overrides that; the two cells that turn
+        # on the depth test (always passing) read 256 rows of 256 inside video memory.
+        for word in ("GF_W(0xe7, 1);", "GF_W(0xde, 1);"):
+            self.assertIn(word, code)
+        overrides = re.findall(r"0x([0-9a-f]{2})[0-9a-f]{6}u", code[code.index("gf_cells["):code.index("gf_bands[")])
+        self.assertEqual(set(overrides), {
+            "1d", "9b", "d4", "d5", "16", "15", "c2", "c5", "21", "df", "1c",     # the first 75 cells
+            "17", "18", "53", "55", "56", "57", "5c", "5e", "5f", "c9",           # material and highlight
+            "9e", "9f", "23", "45", "4c"})                                        # depth buffer, lines
+        depth = re.findall(r"\{0x9e([0-9a-f]{6})u, 0x9f040100u, 0x23000001u\}", code)
+        self.assertEqual(depth, ["1e0000", "1c0000"])
+        self.assertEqual(code.count("0x23000001u"), 2)
+        self.assertLessEqual(max(int(offset, 16) for offset in depth) + 256 * 256 * 2, 0x200000)
+
+
+class GeFamilyEdgeProbeTests(unittest.TestCase):
+    """CASE=ge-family-edges (215, PSP-GE-FAMILY-002) in probe_ge_sample.c (#5717, #5776, #5777)."""
+
+    makefile: ClassVar[str]
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.probe = probe_source(fixture / "probe_ge_sample.c")
+        start = cls.probe.index("#else /* GE_CASE_FAMILY_EDGES */\n")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* GE_CASE_FAMILY or GE_CASE_FAMILY_EDGES */", start)]
+
+    def test_route_registration_and_log(self) -> None:
+        self.assertIn("else ifeq ($(CASE),ge-family-edges)\nCASE_ID = 215\n", self.makefile)
+        self.assertIn("#define GE_CASE_FAMILY_EDGES 215\n", self.probe)
+        self.assertIn("else ifeq ($(CASE),ge-corner-grid)\nCASE_ID = 217\n", self.makefile)
+        self.assertIn("#define GE_CASE_CORNER_GRID 217\n", self.probe)
+        log = _campaign_host0_log_path(Path("/scratch"), "ge-family-edges").name
+        self.assertIn('#define HLE_CAMPAIGN_ID "ge-family-edges"\n#define HLE_TEST_ID "PSP-GE-FAMILY-002"\n'
+                      f'#define HLE_LOG "host0:/{log}"', self.probe)
+        self.assertEqual(_campaign_completeness_contract("ge-family-edges"), "strict-golden-sequence")
+
+    def test_stream_is_the_cell_table(self) -> None:
+        names = tuple(re.findall(r'\{"([a-z0-9-]+)", G2_(?!SNAP)', self.section))
+        self.assertEqual(names, parse_golden.GE_FAMILY_EDGE_CELLS)
+        self.assertEqual(tuple(re.findall(r'\{"([a-z0-9-]+)", G2_SNAP', self.section)),
+                         parse_golden.GE_CORNER_GRID_CELLS)
+        self.assertEqual(CAMPAIGN_PROBE_CASES["ge-corner-grid"][0].ordered_cases[-2:],
+                         ("vram-restore", "ge-corner-grid-done"))
+        self.assertEqual(len(set(names)), len(names))
+        self.assertIn(f"#define G2_CELL_COUNT {len(names)}u\n", self.section)
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-family-edges"]
+        self.assertEqual(spec.ordered_cases[:6], tuple(f"ls-3760-up-{part}" for part in (
+            "draw", "m0", "m1", "m2", "m3", "px")))
+        self.assertEqual(spec.ordered_cases[-2:], ("vram-restore", "ge-family-edges-done"))
+        self.assertEqual((counts["nx-list-draw"], counts["nx-list-px"], counts["vram-restore"]), (14, 64, 2))
+
+    def test_the_first_lines_come_in_pairs_from_both_ends(self) -> None:
+        body = self.section[self.section.index("g2_lines[33][4] = {"):]
+        ends = [tuple(row.split(", ")) for row in re.findall(r"\{(-?[\d.]+f, [^{}]+)\}", body[:body.index("};")])]
+        self.assertEqual(len(ends), 33)
+        for there, back in zip(ends[:18:2], ends[1:18:2], strict=True):
+            self.assertEqual(there, back[2:] + back[:2])
+
+    def test_the_selftests_carry_the_same_cells_and_psp_digests(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        native = (root / "tests" / "native" / "hle_thread_selftest.c").read_text(encoding="utf-8")
+        vulkan = (root / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu_selftest.inc").read_text(encoding="utf-8")
+
+        def cut(text: str, start: str, end: str) -> str:
+            self.assertEqual(text.count(start), 1, start)
+            at = text.index(start)
+            return text[at:text.index(end, at)]
+
+        first = ("/* ==== GE family cells (PSP-GE-FAMILY-001", "/* ==== end of the GE family cells")
+        edges = ("/* ==== GE family edge cells (PSP-GE-FAMILY-002", "/* ==== end of the GE family edge cells")
+        self.assertEqual(cut(self.probe, *edges), cut(native, *edges))
+        self.assertEqual(cut(self.probe, *edges), cut(vulkan, *edges))
+        self.assertEqual(cut(native, *first), cut(vulkan, *first))
+        for table in ("s_gf_psp[GF_CELL_COUNT] = {", "s_g2_psp[G2_CELL_COUNT] = {", "s_g3_psp[G3_CELL_COUNT] = {"):
+            self.assertEqual(cut(native, table, "\n};"), cut(vulkan, table, "\n};"))
+        # The Vulkan case expects ge.c to differ from the PSP in exactly the cells the native test names.
+        # It names none of the corner cells.
+        self.assertIn("    g2_run_table(g3_cells, s_g3_psp, G3_CELL_COUNT, NULL, 0u);", native)
+        known = [name for table in ("s_gf_known[] = {", "s_g2_known[] = {")
+                 for name in re.findall(r'"([a-z0-9-]+)"', cut(native, table, "\n};"))]
+        self.assertEqual(re.findall(r'"([a-z0-9-]+)"', cut(vulkan, "k_gf_vk_ge[] = {", "\n};")), known)
+        for call in ("    test_ge_family_edge_cells_match_psp();\n", "    test_ge_corner_grid_cells_match_psp();\n"):
+            self.assertIn(call, native)
+        self.assertIn("    if (!coherence_run_psp_family()) ok = 0;\n", vulkan)
+
+    def test_only_the_saved_block_is_written_and_every_wait_is_bounded(self) -> None:
+        code = _c_code(self.section)
+        self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", code)), {
+            "sceGeListEnQueue", "sceGeDrawSync", "sceGeBreak", "sceKernelDcacheWritebackAll",
+            "sceKernelDelayThread", "sceKernelGetSystemTimeLow"})
+        self.assertEqual(code.count("while ("), 1)
+        self.assertIn("} while (r.idle && r.guard != 0u && attempts < GF_ATTEMPTS);", code)
+        run = _c_function_bodies(code)["hle_run"]
+        self.assertLess(run.index("s_gf_save[i] = fb[i];"), run.index("g2_draw("))
+        self.assertLess(run.index("g2_draw("), run.index("fb[i] = s_gf_save[i];"))
+        # No cell turns on a buffer the base state leaves off (depth writes, stencil, blending).
+        self.assertEqual(set(re.findall(r"G2_W\((0x[0-9a-f]+)", code)),
+                         {"0x04", "0x45", "0x4c", "0x50", "0x48", "0x01", "0x12", "0x0f", "0x0c"})
+        words = {word[:4] for word in re.findall(r"0x[0-9a-f]{8}u", code[code.index("g2_cells["):code.index("g2_lines[")])}
+        self.assertEqual(words, {"0x15", "0x1c"})
+
+
 class GeOverlapProbeTests(unittest.TestCase):
     """CASE=ge-overlap (153, PSP-GE-OVERLAP-001) in probe_ge_sample.c: the #2109 GE overlap
     cells. Overlapping translucent layers in one PRIM and in one PRIM each, read back raw in
@@ -25560,7 +25816,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-through-z", "PSP-GE-THROUGHZ-001", "MEASURED"),
             ("vfpu-reserved-widths", "PSP-VFPU-RESERVED-001", "MEASURED"),
             ("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", "MEASURED"),
-            ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", "NOT_RUN"),
+            ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", "MEASURED"),
             ("hle-savedata-nodata", "PSP-HLE-SAVEDATA-NODATA-001", "CAPTURED"),
             ("sas-adsr", "PSP-SAS-002", "MEASURED"),
             ("sas-mix", "PSP-SAS-003", "MEASURED"),
@@ -25605,6 +25861,9 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-font-calls", "PSP-HLE-FONT-CALLS-001", "NOT_RUN"),
             ("hle-font-faults", "PSP-HLE-FONT-CALLS-002", "CAPTURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
+            ("ge-family", "PSP-GE-FAMILY-001", "MEASURED"),
+            ("ge-family-edges", "PSP-GE-FAMILY-002", "MEASURED"),
+            ("ge-corner-grid", "PSP-GE-FAMILY-003", "MEASURED"),
             ("dma-timing-large", "PSP-DMAC-003", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),

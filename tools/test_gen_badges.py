@@ -85,6 +85,7 @@ class BadgeSourceTests(unittest.TestCase):
         return code, errors.getvalue()
 
     def test_a_new_release_without_its_badge_is_stale(self) -> None:
+        self.assertEqual(self.run_tool("--row", "local"), (0, ""))
         self.assertEqual(self.run_tool("--check"), (0, ""))
         self.set_release("1.3.0", "1.2.3")
         self.set_player("1.3.0")
@@ -95,6 +96,54 @@ class BadgeSourceTests(unittest.TestCase):
         self.assertEqual(self.run_tool()[0], 0)
         self.assertIn("Latest release: v1.3.0]", (self.root / "README.md").read_text(encoding="utf-8"))
         self.assertEqual(self.run_tool("--check"), (0, ""))
+
+    def test_switching_rows_changes_only_the_header_badges(self) -> None:
+        readme = self.root / "README.md"
+        self.assertEqual(self.run_tool("--row", "local"), (0, ""))
+        local = readme.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8")
+        readme.write_bytes(local)
+        before, rest = local.split(b"[![Latest release: v1.2.3]", 1)
+        after = rest.split(b"\r\n\r\n", 1)[1]
+        self.assertEqual(self.run_tool("--row", "live"), (0, ""))
+        live = readme.read_bytes()
+        self.assertTrue(live.startswith(before))
+        row, tail = live[len(before):].split(b"\r\n\r\n", 1)
+        self.assertEqual(tail, after)
+        alts = re.findall(rb"^\[!\[([^]]+)\]", row, re.MULTILINE)
+        self.assertEqual(alts[:4], [b"Latest release", b"Downloads", b"Stars on GitHub", b"Tests on main"])
+        self.assertEqual(alts[4:], [badge(self.root).title.encode("utf-8")
+                                    for badge in (gen_badges.license_badge, gen_badges.platform_badge)])
+        repo = b"https://github.com/Jstar269/Nakagawa-Recomp"
+        self.assertEqual(re.findall(rb"\]\(([^)]+)\)\r?$", row, re.MULTILINE),
+                         [repo + b"/releases", repo + b"/releases", repo,
+                          repo + b"/actions/workflows/ci.yml", b"LICENSE", b"docs/SETUP.md"])
+        self.assertEqual(row.count(b"https://img.shields.io/"), 6)
+        for kind, expected in (("live", live), ("local", local), ("live", live)):
+            self.assertEqual(self.run_tool("--row", kind), (0, ""))
+            self.assertEqual(self.run_tool("--check"), (0, ""))
+            self.assertEqual(self.run_tool(), (0, ""))
+            self.assertEqual(readme.read_bytes(), expected)
+
+    def test_live_badges_follow_the_manifest_and_downloads(self) -> None:
+        readme = self.root / "README.md"
+        self.assertEqual(self.run_tool("--row", "live"), (0, ""))
+        (self.root / MANIFEST).write_text('{"license": "Changed-1.0"}', encoding="utf-8")
+        self.set_download("Linux x64", "Release")
+        self.assertEqual(self.run_tool(), (0, ""))
+        current = readme.read_bytes()
+        self.assertIn(b"![License: Changed-1.0]", current)
+        self.assertIn(b"![Platform: Windows 11 and Linux", current)
+        for word in (b"Changed--1.0", b"Windows%2011%20and%20Linux"):
+            with self.subTest(word=word):
+                self.assertIn(word, current)
+                stale = current.replace(word, b"old")
+                readme.write_bytes(stale)
+                code, error = self.run_tool("--check")
+                self.assertEqual(code, 1)
+                self.assertIn("README.md", error)
+                self.assertEqual(readme.read_bytes(), stale)
+                self.assertEqual(self.run_tool(), (0, ""))
+                self.assertEqual(readme.read_bytes(), current)
 
     def test_a_player_version_that_contradicts_the_release_is_refused(self) -> None:
         for wrong in ("1.3.0", "1.2.2", "1.2.3-dev", "1.2.3-rc.1", "1.2.2-dev"):
@@ -159,6 +208,7 @@ class BadgeSourceTests(unittest.TestCase):
         self.assertIn("hst-decomp.svg", self.run_tool("--check")[1])
 
     def test_a_badge_missing_from_the_readme_is_refused(self) -> None:
+        self.assertEqual(self.run_tool("--row", "local"), (0, ""))
         readme = self.root / "README.md"
         readme.write_text(readme.read_text(encoding="utf-8").replace("badges/license.svg", "badges/gone.svg"),
                           encoding="utf-8")

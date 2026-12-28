@@ -187,7 +187,8 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     if (free_clusters) *free_clusters = 0;
     return 1;
 }
-/* src/rt/hle.c supplies the guest clock and the console time zone for save times: a fixed
+void io_memstick_changed(void) {}
+/* src/rt/hle.c supplies the host clock and the console time zone for save times: a fixed
  * 2001-09-09 01:46:40 UTC and UTC here. */
 uint64_t sr_savedata_stamp_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
 int32_t sr_savedata_console_offset_minutes(void) { return 0; }
@@ -2039,8 +2040,8 @@ static int fat_read(const char *path, char *out, size_t cap) {
     return 1;
 }
 
-/* SDMC has no replacing rename IPC. Each automatic list overwrite still keeps exactly one
- * copy per member, the version just before (as the PC keeps), not one more copy per save. */
+/* Automatic list overwrites keep what the PC keeps on SDMC too: the first version they replaced
+ * and the newest three (#6008), not one more copy per save. */
 static void check_fat_list_overwrites(const char *root) {
     char slot[1200], kept[1300], text[32];
     snprintf(slot, sizeof(slot), "%s" FAT_SLOT, root);
@@ -2048,17 +2049,20 @@ static void check_fat_list_overwrites(const char *root) {
     CHECK(make_dir(root), "FAT stick root");
     unsetenv("SR_SAVEDATA_LIST_SELECT");
     CHECK(run_save(root, "DATA.BIN", "ONE") == 0, "FAT SAVE before the list overwrites");
-    static const char *const again[] = { "UNO", "DOS", "TRES", "CUATRO" };
+    static const char *const again[] = { "UNO", "DOS", "TRES", "CUATRO", "CINCO" };
     for (size_t i = 0; i < sizeof(again) / sizeof(again[0]); i++)
         CHECK(run_fat_listsave(root, again[i]) == 0, "FAT automatic LISTSAVE %s", again[i]);
-    CHECK(run_load(root, "DATA.BIN", text, sizeof(text)) == 0 && !strcmp(text, "CUATRO"),
+    CHECK(run_load(root, "DATA.BIN", text, sizeof(text)) == 0 && !strcmp(text, "CINCO"),
           "FAT LOAD after the list overwrites returns the last one (%s)", text);
-    CHECK(fat_read(kept, text, sizeof(text)) && !strcmp(text, "TRES"),
+    CHECK(fat_read(kept, text, sizeof(text)) && !strcmp(text, "ONE"),
+          "FAT keeps the first version a list overwrite replaced (%s)", text);
+    snprintf(kept, sizeof(kept), "%s/.nakagawa-kept-replaced.5-DATA.BIN", slot);
+    CHECK(fat_read(kept, text, sizeof(text)) && !strcmp(text, "CUATRO"),
           "FAT keeps the version just before the last list overwrite (%s)", text);
-    CHECK(fat_count(slot, ".nakagawa-kept-") == fat_count(slot, ".nakagawa-kept-replaced-") &&
-              fat_count(slot, ".nakagawa-kept-replaced-DATA.BIN") == 1,
-          "FAT list overwrites keep one replaced copy per member (%d kept, %d replaced)",
-          fat_count(slot, ".nakagawa-kept-"), fat_count(slot, ".nakagawa-kept-replaced-"));
+    CHECK(fat_count(slot, ".nakagawa-kept-") == 8 && fat_count(slot, ".nakagawa-kept-replaced") == 8 &&
+              fat_count(slot, ".nakagawa-kept-replaced.2-") == 0,
+          "FAT list overwrites keep four replaced copies of both members (%d kept, %d replaced)",
+          fat_count(slot, ".nakagawa-kept-"), fat_count(slot, ".nakagawa-kept-replaced"));
 }
 
 /* The save lock: a second operation while one holds it is refused, and runs once it is free. */
@@ -2228,6 +2232,7 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     if (free_clusters) *free_clusters = 0;
     return 1;
 }
+void io_memstick_changed(void) {}
 uint64_t sr_savedata_stamp_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
 int32_t sr_savedata_console_offset_minutes(void) { return 0; }
 /* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load
@@ -2943,7 +2948,7 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             self.assertEqual((saves / "ULUS99999SLOT01" / "DATA.BIN").read_bytes(), b"SECOND")
             self.assertTrue((slot / kept).is_file(), "LISTSAVE lost the intervening save")
             self.assertEqual((slot / kept).read_bytes(), b"ORIGINAL")
-            self.assertIn(f"as {kept} (the version an automatic list overwrite replaced)", run.stderr)
+            self.assertIn(f"as {kept} (the version a save replaced that nobody was shown)", run.stderr)
 
     @unittest.skipIf(os.name == "nt", "POSIX descriptor cases run in the WSL POSIX lane")
     def test_posix_open_and_symlink_regressions(self):
@@ -3306,8 +3311,9 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             "        return SR_CD_NOT_CONTAINED;\n"
             "    }\n"
         )
-        self.assertIn(ftruncate_block, original_seam)
-        self.assertIn(regular_check + ftruncate_block, original_seam)
+        self.assertEqual(original_seam.count(regular_check), 1)
+        self.assertEqual(original_seam.count(ftruncate_block), 1)
+        self.assertLess(original_seam.index(regular_check), original_seam.index(ftruncate_block))
 
         write_block = WRITE_OPEN_BLOCK
         unsafe_write = UNSAFE_WRITE_OPEN
@@ -3323,7 +3329,7 @@ class TestSavedataSecurityProduction(unittest.TestCase):
                 ftruncate_block, "    /* post-validation ftruncate removed */\n", 1),
              original_savedata, "order", True, "the truncated file must hold exactly the new bytes"),
             ("EARLY_FTRUNCATE", original_seam.replace(
-                regular_check + ftruncate_block, ftruncate_block + regular_check, 1),
+                ftruncate_block, "", 1).replace(regular_check, ftruncate_block + regular_check, 1),
              original_savedata, "order", True, "non-regular final object must not be truncated"),
             ("FINAL_SYMLINK", original_seam.replace(
                 "int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;",

@@ -2711,7 +2711,7 @@ static void test_stick_keys(void) {
     nk_input_profile_init_default(&def);
 
     /* The schema this adds, and the version it first appears in. */
-    assert(NK_INPUT_PROFILE_SCHEMA_VERSION == 7);
+    assert(NK_INPUT_PROFILE_SCHEMA_VERSION == 8);
     assert(NK_INPUT_PROFILE_STICK_KEYS_SCHEMA_VERSION == 4);
     assert(def.schema_version == NK_INPUT_PROFILE_SCHEMA_VERSION);
 
@@ -3741,6 +3741,201 @@ static void test_touch_pad_schema(void) {
     printf("[INPUT_PROFILE_TEST] Subtest 20 PASSED!\n");
 }
 
+/* #1791 layer 1: the second stick's buttons. The "second_stick" member (schema 8) round-trips,
+ * older files load with none and cannot carry it, a bad one refuses the mapping, and
+ * nk_second_stick_buttons presses and lets go where it says. */
+static void second_stick_refused(const char *saved, const char *from, const char *to, const char *why) {
+    static char text[65536];
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
+    NkInputProfile parsed;
+    const char *at = strstr(saved, from);
+    assert(at != NULL);
+    snprintf(text, sizeof(text), "%.*s%s%s", (int)(at - saved), saved, to, at + strlen(from));
+    assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) != NK_OK);
+    assert(strstr(diag, why) != NULL);
+    assert(!nk_input_profile_uses_second_stick(&parsed));
+}
+
+/* The text a save of `profile` writes. */
+static void second_stick_text(const NkInputProfile *profile, char *text, size_t text_size) {
+    const char *path = SR_SELFTEST_BUILD_ROOT "/test_second_stick_text.json";
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
+    assert(nk_input_profile_save(profile, path, diag, sizeof(diag)) == NK_OK);
+    FILE *file = fopen(path, "rb");
+    assert(file != NULL);
+    size_t size = fread(text, 1, text_size - 1u, file);
+    fclose(file);
+    text[size] = '\0';
+    remove(path);
+}
+
+static void test_second_stick(void) {
+    printf("[INPUT_PROFILE_TEST] Subtest 21: the second stick's buttons (schema 8, #1791)...\n");
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
+    static char saved[65536];
+    const char *path = SR_SELFTEST_BUILD_ROOT "/test_second_stick.json";
+    NkInputProfile def, profile, parsed;
+    nk_input_profile_init_default(&def);
+
+    /* Off by default, and a mapping that does not use it is written as before. */
+    assert(NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION == 8);
+    assert(!nk_input_profile_uses_second_stick(&def) && !def.aim.second_stick);
+    assert(def.second_stick.deadzone == NK_SECOND_STICK_DEFAULT_DEADZONE &&
+           def.second_stick.threshold == NK_SECOND_STICK_DEFAULT_THRESHOLD);
+    assert(nk_input_profile_save(&def, path, diag, sizeof(diag)) == NK_OK);
+    assert(nk_user_data_file_version(path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 6);
+    second_stick_text(&def, saved, sizeof(saved));
+    assert(strstr(saved, "second_stick") == NULL);
+
+    /* Each part alone is enough to need the schema, and comes back from the file. */
+    for (int part = 0; part < NK_PSP_STICK_DIR_COUNT + 3; part++) {
+        profile = def;
+        if (part < NK_PSP_STICK_DIR_COUNT) profile.second_stick.control[part] = NK_PSP_BTN_SELECT + 1;
+        else if (part == NK_PSP_STICK_DIR_COUNT) profile.second_stick.deadzone = 0;
+        else if (part == NK_PSP_STICK_DIR_COUNT + 1) profile.second_stick.threshold = NK_SECOND_STICK_THRESHOLD_MAX;
+        else profile.aim.second_stick = true;
+        assert(nk_input_profile_save(&profile, path, diag, sizeof(diag)) == NK_OK);
+        assert(nk_user_data_file_version(path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 8);
+        assert(nk_input_profile_load(&parsed, path, diag, sizeof(diag)) == NK_OK);
+        assert(memcmp(&parsed.second_stick, &profile.second_stick, sizeof(parsed.second_stick)) == 0);
+        assert(parsed.aim.second_stick == profile.aim.second_stick);
+        nk_input_profile_clear_second_stick(&parsed);
+        assert(!nk_input_profile_uses_second_stick(&parsed));
+    }
+    /* One disc's is enough for the document, and the global mapping does not take it on. */
+    {
+        static NkInputProfileFile doc;
+        nk_input_profile_file_init_default(&doc);
+        assert(nk_input_profile_file_set_title(&doc, "TEST80001", &profile, diag, sizeof(diag)) == NK_OK);
+        assert(nk_input_profile_file_needs_schema(&doc) == 8);
+        assert(nk_input_profile_needs_schema(&doc.global) == 6);
+        assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
+        assert(nk_input_profile_file_load(&doc, path, diag, sizeof(diag)) == NK_OK);
+        assert(!nk_input_profile_uses_second_stick(&doc.global) &&
+               nk_input_profile_uses_second_stick(&doc.title[0]));
+    }
+
+    profile.second_stick.control[NK_PSP_STICK_UP] = NK_PSP_BTN_TRIANGLE + 1;
+    profile.second_stick.control[NK_PSP_STICK_LEFT] = NK_PSP_BTN_LEFT + 1;
+    profile.aim.mouse = true;
+    remove(path);
+    second_stick_text(&profile, saved, sizeof(saved));
+    second_stick_refused(saved, "\"up\": \"triangle\"", "\"up\": \"home\"", "home");
+    second_stick_refused(saved, "\"up\": \"triangle\"", "\"up\": \"hold\"", "hold");
+    second_stick_refused(saved, "\"up\": \"triangle\"", "\"up\": \"jump\"", "jump");
+    second_stick_refused(saved, "\"up\": \"triangle\"", "\"up\": 3", "must be a string");
+    second_stick_refused(saved, "\"up\": \"triangle\"", "\"upp\": \"triangle\"", "upp");
+    second_stick_refused(saved, "\"deadzone\": 9831", "\"deadzone\": 16384", "below the threshold");
+    second_stick_refused(saved, "\"deadzone\": 9831", "\"deadzone\": -1", "deadzone");
+    second_stick_refused(saved, "\"threshold\": 16384", "\"threshold\": 40000", "threshold");
+    second_stick_refused(saved, "\"threshold\": 16384", "\"threshold\": 1.5", "threshold");
+    second_stick_refused(saved, "\"second_stick\": true", "\"second_stick\": 1", "must be boolean");
+    /* A press point past the page's furthest is read as that one: at 32767 Right and Down could
+     * never press, and a corner would press one way only. The dead zone stays under it. */
+    {
+        static const struct { int deadzone, threshold, dz, th; } held[] = {
+            {9831, 32767, 9831, NK_SECOND_STICK_THRESHOLD_MAX},
+            {9831, NK_SECOND_STICK_THRESHOLD_MAX, 9831, NK_SECOND_STICK_THRESHOLD_MAX},
+            {30000, 32767, NK_SECOND_STICK_DEADZONE_MAX, NK_SECOND_STICK_THRESHOLD_MAX},
+        };
+        static char text[65536];
+        for (size_t i = 0; i < sizeof(held) / sizeof(held[0]); i++) {
+            const char *at = strstr(saved, "\"deadzone\": 9831");
+            const char *end = at ? strchr(at, '}') : NULL;
+            assert(end != NULL);
+            snprintf(text, sizeof(text), "%.*s\"deadzone\": %d, \"threshold\": %d%s", (int)(at - saved), saved,
+                     held[i].deadzone, held[i].threshold, end);
+            assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) == NK_OK);
+            assert(parsed.second_stick.deadzone == held[i].dz && parsed.second_stick.threshold == held[i].th);
+        }
+        parsed.second_stick.threshold = NK_SECOND_STICK_THRESHOLD_MAX + 1;
+        assert(nk_input_profile_validate(&parsed, diag, sizeof(diag)) != NK_OK && strstr(diag, "threshold") != NULL);
+    }
+    profile.aim.second_stick = false;
+    second_stick_text(&profile, saved, sizeof(saved));
+    second_stick_refused(saved, "\"schema_version\": 8", "\"schema_version\": 7", "cannot carry second_stick");
+    {
+        /* The mouse's part alone, under the old version. */
+        NkInputProfile mouse = def;
+        mouse.aim.second_stick = true;
+        second_stick_text(&mouse, saved, sizeof(saved));
+        char *own = strstr(saved, "\"second_stick\": {");
+        assert(own != NULL);
+        char *end = strstr(own, "},");
+        assert(end != NULL);
+        memmove(own, end + 2, strlen(end + 2) + 1u);
+        assert(nk_input_profile_parse_json(&parsed, saved, strlen(saved), diag, sizeof(diag)) == NK_OK);
+        assert(parsed.aim.second_stick);
+        second_stick_refused(saved, "\"schema_version\": 8", "\"schema_version\": 7",
+                             "unknown aim member 'second_stick'");
+    }
+
+    /* The presses: one per direction, two on a diagonal, none within the dead zone. */
+    static const int push[NK_PSP_STICK_DIR_COUNT][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
+    static const NkPspButton target[NK_PSP_STICK_DIR_COUNT] = {
+        NK_PSP_BTN_TRIANGLE, NK_PSP_BTN_CROSS, NK_PSP_BTN_LTRIGGER, NK_PSP_BTN_RTRIGGER};
+    NkSecondStick cfg = def.second_stick;
+    NkSecondStickState state;
+    uint32_t bit[NK_PSP_STICK_DIR_COUNT];
+    memset(&state, 0, sizeof(state));
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        assert(nk_second_stick_buttons(&cfg, &state, push[d][0] * 32767, push[d][1] * 32767, 0u) == 0u);
+        bit[d] = nk_psp_button_bitmask(target[d]);
+    }
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) cfg.control[d] = (uint8_t)(target[d] + 1);
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        const int x = push[d][0], y = push[d][1];
+        memset(&state, 0, sizeof(state));
+        /* Not at the threshold, but past it; still held down to the dead zone, and let go in it. */
+        assert(nk_second_stick_buttons(&cfg, &state, x * 16384, y * 16384, 0u) == 0u);
+        assert(nk_second_stick_buttons(&cfg, &state, x * 16385, y * 16385, 0u) == bit[d]);
+        assert(nk_second_stick_buttons(&cfg, &state, x * 16000, y * 16000, 0u) == bit[d]);
+        assert(nk_second_stick_buttons(&cfg, &state, x * 9832, y * 9832, 0u) == bit[d]);
+        assert(nk_second_stick_buttons(&cfg, &state, x * 9831, y * 9831, 0u) == 0u);
+        assert(nk_second_stick_buttons(&cfg, &state, x * 16000, y * 16000, 0u) == 0u);
+        /* Every neighbour as well, and straight across to the other side. */
+        for (int n = 0; n < NK_PSP_STICK_DIR_COUNT; n++) {
+            if ((n < 2) == (d < 2)) continue;
+            assert(nk_second_stick_buttons(&cfg, &state, (x + push[n][0]) * 23170,
+                                           (y + push[n][1]) * 23170, 0u) == (bit[d] | bit[n]));
+        }
+        assert(nk_second_stick_buttons(&cfg, &state, -x * 32768, -y * 32768, 0u) == bit[d ^ 1]);
+    }
+    /* A reset lets go, and the push that is still there presses nothing until it was centred. */
+    memset(&state, 0, sizeof(state));
+    assert(nk_second_stick_buttons(&cfg, &state, 32767, 0, 0u) == bit[NK_PSP_STICK_RIGHT]);
+    nk_second_stick_state_reset(&state);
+    assert(nk_second_stick_buttons(&cfg, &state, 32767, 0, 0u) == 0u);
+    assert(nk_second_stick_buttons(&cfg, &state, 0, 32767, 0u) == 0u);
+    assert(nk_second_stick_buttons(&cfg, &state, 9831, -9831, 0u) == 0u);
+    assert(nk_second_stick_buttons(&cfg, &state, 32767, 0, 0u) == bit[NK_PSP_STICK_RIGHT]);
+
+    /* The d-pad never says two opposite ways: what is held already wins, and it comes back. */
+    cfg.control[NK_PSP_STICK_LEFT] = NK_PSP_BTN_LEFT + 1;
+    cfg.control[NK_PSP_STICK_RIGHT] = NK_PSP_BTN_RIGHT + 1;
+    cfg.control[NK_PSP_STICK_UP] = NK_PSP_BTN_UP + 1;
+    cfg.control[NK_PSP_STICK_DOWN] = NK_PSP_BTN_LEFT + 1;
+    memset(&state, 0, sizeof(state));
+    assert(nk_second_stick_buttons(&cfg, &state, 32767, 0, NK_PSP_BTN_LEFT_BIT) == 0u);
+    assert(nk_second_stick_buttons(&cfg, &state, 32767, 0, 0u) == NK_PSP_BTN_RIGHT_BIT);
+    assert(nk_second_stick_buttons(&cfg, &state, 32767, 0, NK_PSP_BTN_RIGHT_BIT) == NK_PSP_BTN_RIGHT_BIT);
+    assert(nk_second_stick_buttons(&cfg, &state, 23170, -23170, NK_PSP_BTN_LEFT_BIT) == NK_PSP_BTN_UP_BIT);
+    assert(nk_second_stick_buttons(&cfg, &state, 23170, -23170, NK_PSP_BTN_DOWN_BIT) == NK_PSP_BTN_RIGHT_BIT);
+    assert(nk_second_stick_buttons(&cfg, &state, 23170, 23170, 0u) == 0u);
+    assert(nk_second_stick_buttons(NULL, &state, 32767, 0, 0u) == 0u);
+    assert(nk_second_stick_buttons(&cfg, NULL, 32767, 0, 0u) == 0u);
+
+    /* The second stick is the one that does not drive the nub. */
+    NkHostGamepadAxis ax, ay;
+    nk_second_stick_axes(&def, &ax, &ay);
+    assert(ax == NK_HOST_AXIS_RIGHTX && ay == NK_HOST_AXIS_RIGHTY);
+    profile = def;
+    profile.axes[NK_PSP_AXIS_ANALOG_X].host_axis = NK_HOST_AXIS_RIGHTX;
+    nk_second_stick_axes(&profile, &ax, &ay);
+    assert(ax == NK_HOST_AXIS_LEFTX && ay == NK_HOST_AXIS_LEFTY);
+    printf("[INPUT_PROFILE_TEST] Subtest 21 PASSED!\n");
+}
+
 static void test_versioned_profile_files(void) {
     printf("[INPUT_PROFILE_TEST] Versioned files: earlier players' profiles load, migrate "
            "and keep a backup; a newer one is kept...\n");
@@ -3840,8 +4035,7 @@ static void test_versioned_profile_files(void) {
     assert(versioned_bytes_equal(path, newer, strlen(newer)));
     remove(path);
 
-    /* A newer profile over this build's size bound (a later player may allow a
-     * larger one) is kept byte for byte as .unreadable.bak before a save replaces it. */
+    /* The reader cannot establish the version. Keep the original at its own path. */
     {
         const char *large_path = VERSIONED_PROFILE_ROOT "/profile_oversize.json";
         const char *large_backup =
@@ -3857,11 +4051,9 @@ static void test_versioned_profile_files(void) {
         remove(large_backup);
         versioned_write(large_path, large);
         nk_input_profile_file_init_default(&doc);
-        assert(nk_input_profile_file_save(&doc, large_path, diag, sizeof(diag)) == NK_OK);
-        assert(versioned_bytes_equal(large_backup, large, strlen(large)));
-        char *replaced = versioned_read(large_path);
-        assert(replaced != NULL && strstr(replaced, "\"schema_version\": 6,") != NULL);
-        free(replaced);
+        assert(nk_input_profile_file_save(&doc, large_path, diag, sizeof(diag)) == NK_ERROR_IO);
+        assert(versioned_bytes_equal(large_path, large, strlen(large)));
+        assert(!nk_platform_file_exists(large_backup));
         free(large);
         remove(large_backup);
         remove(large_path);
@@ -3983,14 +4175,195 @@ static void test_pad_selection(void) {
     assert(!nk_pad_should_select(stick, hat));
     assert(!nk_pad_should_select(remote, (NkPadCandidate){remote.id, 2, 0}));
 
-    /* A press queued by the remote after the controller took over is stale (#4517); the
-     * controller's own press, and one that names no device, are not. With no pad selected,
-     * every real device's press is stale. */
-    assert(nk_pad_event_is_stale(stick.id, remote.id));
-    assert(!nk_pad_event_is_stale(stick.id, stick.id));
-    assert(!nk_pad_event_is_stale(stick.id, 0));
-    assert(nk_pad_event_is_stale(none.id, remote.id));
-    assert(!nk_pad_event_is_stale(none.id, 0));
+    /* Every controller stays open beside the selected one (#4982); a remote only when it is
+     * selected, alone, so a controller still replaces it and no remote plays beside one. */
+    assert(nk_pad_should_keep_open(stick, hat));
+    assert(nk_pad_should_keep_open(hat, stick));
+    assert(nk_pad_should_keep_open(none, stick));
+    assert(nk_pad_should_keep_open(remote, stick));
+    assert(nk_pad_should_keep_open(none, remote));
+    assert(!nk_pad_should_keep_open(stick, remote));
+    assert(!nk_pad_should_keep_open(remote, single));
+    assert(!nk_pad_should_keep_open(stick, invalid));
+
+    /* A press queued by the remote after the controller took over, closing it, is stale
+     * (#4517); a press from any open pad, the selected one or not (#4982), and one that names
+     * no device, are not. */
+    assert(nk_pad_event_from_closed_pad(false, remote.id));
+    assert(!nk_pad_event_from_closed_pad(true, stick.id));
+    assert(!nk_pad_event_from_closed_pad(true, hat.id));
+    assert(!nk_pad_event_from_closed_pad(false, 0));
+    assert(!nk_pad_event_from_closed_pad(true, 0));
+
+    /* A stick or trigger pushed halfway, either way, uses its pad as a press does (#4982);
+     * short of halfway, as a resting stick's drift, it does not. */
+    assert(nk_pad_axis_claims_use(16384));
+    assert(nk_pad_axis_claims_use(-16384));
+    assert(nk_pad_axis_claims_use(32767));
+    assert(nk_pad_axis_claims_use(-32768));
+    assert(!nk_pad_axis_claims_use(16383));
+    assert(!nk_pad_axis_claims_use(-16383));
+    assert(!nk_pad_axis_claims_use(0));
+}
+
+/* ---- <config>/gamecontrollerdb.txt (#2576) ---- */
+
+typedef struct {
+    int calls;
+    char lines[16][256];
+    const char *refuse;   /* a line that has this is refused, as SDL_AddGamepadMapping's -1 is */
+} FakePadMappings;
+
+static const char *fake_add_mapping(void *user, const char *line) {
+    FakePadMappings *fake = (FakePadMappings *)user;
+    if (fake->calls < 16) snprintf(fake->lines[fake->calls], sizeof(fake->lines[0]), "%s", line);
+    fake->calls++;
+    return fake->refuse && strstr(line, fake->refuse) ? "Couldn't parse\n\x1b[31m it" : NULL;
+}
+
+static size_t read_bytes(const char *path, char *out, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    const size_t len = fread(out, 1u, cap - 1u, f);
+    assert(fclose(f) == 0);
+    out[len] = '\0';
+    return len;
+}
+
+static int load_mappings(const char *path, FakePadMappings *fake, char *log, size_t log_size) {
+    const char *log_path = SR_SELFTEST_BUILD_ROOT "/pad_mappings_test.log";
+    FILE *f = fopen(log_path, "wb");
+    assert(f);
+    fake->calls = 0;
+    const int taken = nk_pad_mappings_load(path, "Linux", fake_add_mapping, fake, f, "test: ");
+    assert(fclose(f) == 0);
+    (void)read_bytes(log_path, log, log_size);
+    remove(log_path);
+    return taken;
+}
+
+#define GUID_A "030000001234000001000000aabbccdd"
+#define GUID_B "030000005678000001000000aabbccdd"
+
+/* The file may hold anything: only whole mappings for this platform reach SDL, and the log names
+ * what does not. With no file SDL's mapping function is never called. */
+static void test_pad_mappings_load(void) {
+    static FakePadMappings fake;
+    static char log[4096];
+    const char *path = SR_SELFTEST_BUILD_ROOT "/gamecontrollerdb_load_test.txt";
+    printf("[INPUT_PROFILE_TEST] gamecontrollerdb.txt: what reaches SDL...\n");
+    remove(path);
+    assert(load_mappings(path, &fake, log, sizeof(log)) == 0);
+    assert(fake.calls == 0 && log[0] == '\0');
+
+    static const char text[] =
+        "\xEF\xBB\xBF# My controllers\r\n"
+        "\r\n"
+        GUID_A ",Pad A,a:b0,platform:Linux,\r\n"
+        GUID_A ",Pad A,a:b9,platform:Windows,\r\n"
+        "just some words\r\n"
+        GUID_B ",Pad B,a:b1,\r\n"
+        GUID_B ",Refused,a:b2,platform:Linux,\r\n"
+        "\0\0\0,\0,\r\n"
+        GUID_B ",No line end,a:b3,platform:Linux,";
+    write_bytes(path, text, sizeof(text) - 1u);
+    fake.refuse = "Refused";
+    assert(load_mappings(path, &fake, log, sizeof(log)) == 3);
+    assert(fake.calls == 4);
+    assert(strcmp(fake.lines[0], GUID_A ",Pad A,a:b0,platform:Linux,") == 0);
+    assert(strcmp(fake.lines[1], GUID_B ",Pad B,a:b1,") == 0);
+    assert(strcmp(fake.lines[3], GUID_B ",No line end,a:b3,platform:Linux,") == 0);
+    assert(strstr(log, "test: gamecontrollerdb.txt line 5 is not used: no GUID and name\n"));
+    assert(strstr(log, "test: gamecontrollerdb.txt line 7 is not used: Couldn't parse??[31m it\n"));
+    assert(strstr(log, "line 8 is not used: not text\n"));
+    assert(!strstr(log, "line 4"));
+    fake.refuse = NULL;
+
+    /* A line longer than any mapping, and a file of nothing but bad lines. */
+    {
+        static char big[NK_PAD_MAPPING_LINE_MAX * 2];
+        int n = snprintf(big, sizeof(big), "%s,Long,a:b0,", GUID_A);
+        memset(big + n, 'x', NK_PAD_MAPPING_LINE_MAX);
+        write_bytes(path, big, (size_t)n + NK_PAD_MAPPING_LINE_MAX);
+        assert(load_mappings(path, &fake, log, sizeof(log)) == 0 && fake.calls == 0);
+        assert(strstr(log, "line 1 is not used: too long\n"));
+        memset(big, '\n', sizeof(big));
+        for (size_t i = 0; i < 40u; i += 2u) big[i] = 'z';
+        write_bytes(path, big, 40u);
+        assert(load_mappings(path, &fake, log, sizeof(log)) == 0 && fake.calls == 0);
+        assert(strstr(log, "line 8 is not used") && !strstr(log, "line 9 is not used"));
+        assert(strstr(log, "test: gamecontrollerdb.txt: 12 more lines are not used\n"));
+    }
+
+    /* Too large to be one, or no file at all: refused whole, by name. */
+    {
+        FILE *f = fopen(path, "wb");
+        assert(f && fseek(f, NK_PAD_MAPPINGS_MAX_BYTES, SEEK_SET) == 0 && fputc('\n', f) == '\n');
+        assert(fclose(f) == 0);
+        assert(load_mappings(path, &fake, log, sizeof(log)) == -1 && fake.calls == 0);
+        assert(strstr(log, "gamecontrollerdb.txt is not used: it is larger than 4 MB\n"));
+        char diag[160];
+        assert(nk_pad_mappings_save(path, GUID_A ",Pad,a:b0,", diag, sizeof(diag)) != NK_OK);
+        assert(strstr(diag, "larger than 4 MB"));
+        remove(path);
+    }
+    assert(load_mappings(SR_SELFTEST_BUILD_ROOT, &fake, log, sizeof(log)) == -1 && fake.calls == 0);
+    assert(strstr(log, "gamecontrollerdb.txt is not used: "));
+}
+
+/* A controller set up again takes its old line's place; everything else in the file stays, byte
+ * for byte. */
+static void test_pad_mappings_replace(void) {
+    static const struct { const char *text, *line, *expected; } cases[] = {
+        {"", GUID_A ",Pad,a:b0,platform:Linux,", GUID_A ",Pad,a:b0,platform:Linux,\n"},
+        {"# mine", GUID_A ",Pad,a:b0,", "# mine\n" GUID_A ",Pad,a:b0,\n"},
+        /* The same GUID in capitals, its second line, and the lines around them. */
+        {"# one\n" "030000001234000001000000AABBCCDD,Old,a:b5,platform:Linux,\n"
+         GUID_B ",Other,a:b1,platform:Linux,\n\n" GUID_A ",Older,a:b6,\n# end",
+         GUID_A ",Pad,a:b0,platform:Linux,",
+         "# one\n" GUID_A ",Pad,a:b0,platform:Linux,\n" GUID_B ",Other,a:b1,platform:Linux,\n\n# end"},
+        /* Another platform's line of the same controller, and a comment that quotes it. */
+        {"#" GUID_A ",Pad,a:b9,\r\n" GUID_A ",Pad,a:b9,platform:Windows,\r\n",
+         GUID_A ",Pad,a:b0,platform:Linux,",
+         "#" GUID_A ",Pad,a:b9,\r\n" GUID_A ",Pad,a:b9,platform:Windows,\r\n"
+         GUID_A ",Pad,a:b0,platform:Linux,\r\n"},
+        {"\xEF\xBB\xBF" GUID_A ",Old,a:b5,platform:Linux,", GUID_A ",Pad,a:b0,platform:Linux,",
+         "\xEF\xBB\xBF" GUID_A ",Pad,a:b0,platform:Linux,"},
+    };
+    printf("[INPUT_PROFILE_TEST] gamecontrollerdb.txt: a controller's line is replaced...\n");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t len = 0u;
+        char *out = nk_pad_mappings_replace(cases[i].text, strlen(cases[i].text), cases[i].line, &len);
+        assert(out && len == strlen(cases[i].expected) && memcmp(out, cases[i].expected, len) == 0);
+        free(out);
+    }
+    size_t len = 0u;
+    assert(!nk_pad_mappings_replace("", 0u, "", &len) && !nk_pad_mappings_replace("", 0u, "# x", &len));
+    assert(!nk_pad_mappings_replace("", 0u, GUID_A ",Two,a:b0,\n" GUID_B ",Lines,", &len));
+
+    const char *path = SR_SELFTEST_BUILD_ROOT "/gamecontrollerdb_save_test.txt";
+    char diag[160], text[1024];
+    static FakePadMappings fake;
+    static char log[1024];
+    remove(path);
+    assert(!nk_pad_mappings_has(path, GUID_A, "Linux"));
+    assert(nk_pad_mappings_save(path, GUID_A ",Pad,a:b0,platform:Linux,", diag, sizeof(diag)) == NK_OK);
+    assert(nk_pad_mappings_save(path, GUID_B ",Pad 2,a:b1,platform:Linux,", diag, sizeof(diag)) == NK_OK);
+    assert(nk_pad_mappings_save(path, GUID_A ",Pad,a:b7,platform:Linux,", diag, sizeof(diag)) == NK_OK);
+    assert(diag[0] == '\0');
+    (void)read_bytes(path, text, sizeof(text));
+    assert(strcmp(text, GUID_A ",Pad,a:b7,platform:Linux,\n" GUID_B ",Pad 2,a:b1,platform:Linux,\n") == 0);
+    assert(nk_pad_mappings_has(path, GUID_A, "Linux") && nk_pad_mappings_has(path, GUID_B, "Linux"));
+    assert(!nk_pad_mappings_has(path, GUID_A, "Windows"));
+    assert(!nk_pad_mappings_has(path, "0300000099990000010000000000", "Linux"));
+    assert(load_mappings(path, &fake, log, sizeof(log)) == 2 && log[0] == '\0');
+    assert(!nk_platform_file_exists(SR_SELFTEST_BUILD_ROOT "/gamecontrollerdb_save_test.txt.tmp"));
+    remove(path);
+    assert(nk_pad_mappings_save(SR_SELFTEST_BUILD_ROOT "/no such folder/x.txt", GUID_A ",Pad,a:b0,",
+                                diag, sizeof(diag)) != NK_OK && diag[0] != '\0');
+    assert(nk_pad_mappings_path(text, sizeof(text)) == NK_OK &&
+           strcmp(text + strlen(text) - strlen("gamecontrollerdb.txt"), "gamecontrollerdb.txt") == 0);
+    assert(nk_pad_mappings_path(text, 4u) != NK_OK && text[0] == '\0');
 }
 
 /* B held on the launcher's Controls page: once, after a second, and only from the pad that
@@ -4031,6 +4404,8 @@ int main(void) {
     printf("=================================================================\n");
 
     test_pad_selection();
+    test_pad_mappings_load();
+    test_pad_mappings_replace();
     test_pad_hold();
     test_default_equals_current_mapping();
     test_deadzone_and_inversion_vectors();
@@ -4056,6 +4431,7 @@ int main(void) {
     test_mouse_aim();
     test_mouse_buttons();
     test_touch_pad_schema();
+    test_second_stick();
     test_versioned_profile_files();
     test_saved_strings_read_back();
 

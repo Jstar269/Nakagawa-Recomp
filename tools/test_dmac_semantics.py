@@ -96,8 +96,10 @@ class TestDmacValidationOrder(unittest.TestCase):
         body = region[transfer:]
         self.assertLess(body.index("return SCE_DMAC_ERROR_ILLEGAL_ADDR;\n    }\n\n"),
                         body.index("dmac_copy("))
-        self.assertIn("sr_guest_span_readable_current(src, effective)", region)
-        self.assertIn("sr_guest_span_writable(dst, effective)", region)
+        self.assertLess(body.index("sr_guest_span_readable(src, effective)"), body.index("dmac_copy("))
+        self.assertLess(body.index("sr_guest_span_writable(dst, effective)"), body.index("dmac_copy("))
+        self.assertNotIn("sr_guest_span_readable_current", body)
+        self.assertLess(region.index("sr_guest_vram_read_prepare_bytes(src, n);", helper), helper_copy)
 
     def test_overlap_safe_primitive(self) -> None:
         """Hardware showed both overlap directions landing memmove-correct."""
@@ -387,6 +389,10 @@ DMAC_MUTANTS: list[tuple[str, str, str, str]] = [
      "    sr_guest_vram_read_prepare_bytes(src, n);\n",
      "",
      "dmac-vram-wait: a VRAM copy made after the wait reads the pixels rendered during it"),
+    ("validation reads the whole VRAM source before BUSY",
+     "          sr_guest_span_readable(src, effective)) ||",
+     "          sr_guest_span_readable_current(src, effective)) ||",
+     "a busy VRAM Try reports only the head and tail"),
     ("a VRAM source crossing the end of VRAM is refused",
      "    if (!sr_guest_span_hits_swizzled_vram_mirror(src, n)) return 0;\n",
      "    return 0;\n",

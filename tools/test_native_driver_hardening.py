@@ -26,6 +26,53 @@ CC = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang") or shuti
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestNativeDriverHardening(unittest.TestCase):
+    def check_vsh_launch(self, desktop, compact, directory):
+        # PSP Developer Wiki, https://www.psdevwiki.com/psp/Hardware (RAM Memory).
+        # The installed image header is Nakagawa's. No firmware or console data.
+        image = directory / "menu.bin"
+        registry = directory / "system.json"
+        registry.write_bytes(b"{}\n")
+        env = dict(os.environ, SR_SYSTEM_REGISTRY=str(registry))
+        for name in ("SR_BOOT_PATH", "SR_PARTITION_TOP", "SR_HEAP_BASE", "SR_QUIET"):
+            env.pop(name, None)
+
+        def launch(exe, selected, installed, mib, refusal=None, *, entry=0x08000010, magic=b"NKVSH1",
+                   size=256, **settings):
+            data = struct.pack("<8s5I", magic, installed, mib << 20, 0x08000000, entry, size) + bytes(256)
+            image.write_bytes(data)
+            args = [f"--vsh=PSP-{selected}", image] if selected else [
+                "--image", image, "08000000", "08000010", "none", "none", "--sched"]
+            with self.subTest(selected=selected, installed=installed, ram=mib, refusal=refusal):
+                result = subprocess.run([exe, "vsh", *args], env=env | settings, capture_output=True, text=True)
+                self.assertEqual(registry.read_bytes(), b"{}\n")
+                self.assertEqual(image.read_bytes(), data)
+                if refusal:
+                    self.assertIn("model=0 init=0 loads=0 register=0 calls=0", result.stderr)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(refusal, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"model={selected} init=1 loads=1 register=1 calls=1", result.stderr)
+                    if "SR_BOOT_PATH" in settings:
+                        self.assertIn("path=" + settings["SR_BOOT_PATH"], result.stderr)
+                    else:
+                        self.assertIn("args=0 ptr=0", result.stderr)
+
+        launch(desktop, None, 2000, 64, "VSH_MODEL_REQUIRED")
+        launch(compact, 1000, 1000, 32)
+        launch(desktop, 2000, 2000, 64)
+        launch(desktop, 2000, 2000, 64, SR_BOOT_PATH="flash0:/vsh/module/menu.prx")
+        launch(desktop, 2000, 2000, 64, "VSH_MEMORY_OVERRIDE", SR_PARTITION_TOP="0c000000")
+        launch(compact, 1000, 1000, 64, "PSP-1000 needs 32 MiB")
+        launch(desktop, 2000, 2000, 32, "PSP-2000 needs 64 MiB")
+        launch(desktop, 2000, 1000, 32, "VSH_MODEL_MISMATCH")
+        launch(desktop, 3000, 3000, 64, "VSH_MODEL_UNSUPPORTED")
+        launch(compact, 2000, 2000, 64, "VSH_RUNTIME_RAM_MISMATCH")
+        launch(desktop, 1000, 1000, 32, "VSH_RUNTIME_RAM_MISMATCH")
+        launch(desktop, 2000, 2000, 64, "VSH_METADATA_INVALID", magic=b"")
+        launch(desktop, 2000, 2000, 64, "VSH_IMAGE_INVALID", entry=0x08000100)
+        launch(desktop, 2000, 2000, 64, "VSH_IMAGE_INVALID", size=257)
+
     def check_compact_loads(self, exe, directory, image):
         # The launcher's entry point, with the same registration/scheduling mocks as the flat
         # desktop tests below. A refused launch must never initialize RAM or load a segment.
@@ -131,6 +178,8 @@ class TestNativeDriverHardening(unittest.TestCase):
 
 static uint8_t g_mock_ram[0x0c000000];
 uint8_t *g_mem = g_mock_ram + 0x08000000;
+SrVshModel sr_vsh_model;
+static int g_registrations, g_module_calls;
 static int g_mem_init_calls = 0;
 static int g_segment_loads = 0;
 static int g_check_all_or_nothing = 0;
@@ -199,7 +248,13 @@ uint32_t sched_current_uid(void) {{ return 0; }}
 void sr_debug_init_watches(void) {{}}
 int sr_debug_streams_init(void) {{ return 0; }}
 void sr_profile_init(void) {{}}
-void sr_register_all(void) {{}}
+void sr_register_all(void) {{ g_registrations++; }}
+/* The package's file patches (contract 9.6.1): HARNESS_FILE_PATCHES is what checking them answers. */
+int sr_file_patches_start(int wanted) {{
+    const char *answer = getenv("HARNESS_FILE_PATCHES");
+    fprintf(stderr, "HARNESS_FILE_PATCHES wanted=%d\\n", wanted);
+    return wanted && answer ? atoi(answer) : 0;
+}}
 /* The #855 TAIL protocol lives in guest_interp.c, which this harness does not link.
  * The harness's host entry drains through sr_call_body; its bodies record no transfer. */
 SrTailTransfer sr_tail_transfer;
@@ -270,17 +325,27 @@ int gui_display_refused(void) {{ return g_display_refused; }}
 /* #5083: no presenter could open the window a launch needed (the "window_refused" mode sets it). */
 static int g_window_refused = 0;
 int gui_window_refused(void) {{ return g_window_refused; }}
+unsigned gui_graphics_losses(const char **last) {{ if (last) *last = ""; return 0u; }}
 /* Headless title-acceptance seam (gui.c, sched.c): this harness never requests an acceptance launch. */
 int gui_headless_acceptance_requested(void) {{ return 0; }}
 int gui_headless_acceptance_ready(void) {{ return 0; }}
 int gui_headless_acceptance_complete(void) {{ return 0; }}
 uint32_t gui_headless_acceptance_presented_frames(void) {{ return 0u; }}
-/* No window, so no pause presenter (gui.c): driver.c installs none of its callbacks. */
-int gui_pause_presenter(void) {{ return 0; }}
+/* No window, so no pause presenter (gui.c): driver.c installs none of its callbacks, but for the
+ * "pause_host" mode. */
+static int g_pause_presenter = 0;
+int gui_pause_presenter(void) {{ return g_pause_presenter; }}
 int gui_pause_busy_reason(void) {{ return 0; }}
 void gui_pause_enter(void) {{}}
 SrPauseFrame gui_pause_frame(void) {{ return SR_PAUSE_FRAME_RESUME; }}
 void gui_pause_leave(void) {{}}
+int gui_running_menu_open(SrPauseSource source) {{ (void)source; return 0; }}
+void gui_running_menu_frame(void) {{}}
+/* No ad hoc session (hle_network.c), so no room, but for the "pause_host" mode. */
+static int g_in_room = 0;
+int sr_net_in_room(void) {{ return g_in_room; }}
+static int g_rooms_over = 0;
+int sr_net_rooms_over(void) {{ return g_rooms_over; }}
 /* No window to quit and no GE capture to finish (gui.c, ge.c): nothing stops a scheduler run. */
 int gui_stop_requested(void) {{ return 0; }}
 int gui_quit_requested(void) {{ return 0; }}
@@ -294,8 +359,10 @@ void ge_thread_gate_slow(GeThreadWait why) {{ (void)why; }}
 void ge_capture_exit_set_deferred(int deferred) {{ (void)deferred; }}
 /* No GE, so no texture dump to finish where the run ends (ge.c, ge_shared.h). */
 void sr_texdump_exit_finish(void) {{}}
-/* No cheat file is loaded (sr_cheats_init is gui.c's), so the run's end has no hold counts. */
+/* No cheat file is loaded (sr_cheats_init is gui.c's): nothing to translate, and no hold counts at the end. */
+bool sr_cheats_patch_ready(void) {{ return true; }}
 void sr_cheats_run_end(void) {{}}
+void sr_mods_start(void) {{}}
 int (*sr_sched_stop_requested)(void) = NULL;
 const SrPauseHost *sr_sched_pause_host = NULL;
 void sr_audio_pause_enter(void) {{}}
@@ -303,7 +370,10 @@ void sr_audio_pause_leave(void) {{}}
 int sr_audio_pause_script_ready(void) {{ return 1; }}
 /* A held window pump stops and restarts the device (#4335); no device here. */
 int sr_audio_host_hold(void) {{ return 0; }}
+void sr_audio_set_rate(double rate) {{ (void)rate; }}
 int sr_audio_host_release(void) {{ return 1; }}
+/* No network code, so a paused run has nothing to leave (#4959). */
+void sr_net_paused_look(void) {{}}
 /* No audio backend in this harness: Ace Mode's peak=limit is refused (driver.c never confirms it). */
 int sr_audio_set_true_peak_limiter(int on) {{ (void)on; return 0; }}
 int sr_audio_true_peak_stats(uint64_t *pushes_wide, uint64_t *frames_wide, uint64_t *frames_limited,
@@ -360,6 +430,7 @@ static uint32_t mock_loaded_end;
 uint32_t sr_loaded_end(void) {{ return mock_loaded_end; }}
 void sr_loaded_end_set(uint32_t end) {{ mock_loaded_end = end; }}
 static void synthetic_module_start(uint32_t args, uint32_t argp) {{
+    g_module_calls++;
     g_module_start_arglen = args;
     g_module_start_argp = argp;
     if (args == 0 || argp == 0 || args > sizeof(g_module_start_arg)) return;
@@ -413,6 +484,12 @@ int sr_hle_sas_set_wide_mix(int on) {{ (void)on; return 0; }}
 int ge_patch_tess_init(int factor) {{ (void)factor; return 1; }}
 /* No software renderer here, so no twin allocation for driver.c's refusal report to hear about (#2150). */
 void ge_set_twin_refusal_report(void (*report)(void)) {{ (void)report; }}
+
+static void report_vsh(void) {{
+    fprintf(stderr, "model=%u init=%d loads=%d register=%d calls=%d args=%u ptr=%u path=%s\\n",
+            (unsigned)sr_vsh_model, g_mem_init_calls, g_segment_loads, g_registrations,
+            g_module_calls, g_module_start_arglen, g_module_start_argp, g_module_start_arg);
+}}
 
 static void check_all_or_nothing_on_exit(void) {{
     if (g_check_all_or_nothing) {{
@@ -480,6 +557,10 @@ static VOID CALLBACK stack_top_fiber(LPVOID unused) {{
 int main(int argc, char **argv) {{
     if (argc < 2) return 90;
     const char *mode = argv[1];
+    if (strcmp(mode, "vsh") == 0) {{
+        atexit(report_vsh);
+        return driver_main(argc - 1, argv + 1);
+    }}
     if (strcmp(mode, "compact_launch") == 0 || strcmp(mode, "compact_refusal") == 0) {{
         if (strcmp(mode, "compact_refusal") == 0) {{
             g_check_all_or_nothing = 1;
@@ -880,6 +961,37 @@ int main(int argc, char **argv) {{
         return result;
     }}
 
+    if (strcmp(mode, "pause_host") == 0) {{
+        /* #5853: with a presenter the scheduler's host has the menu over a running game, and the
+         * game goes on in a room, and only there: a menu left open after it asks for a pause. */
+        if (argc < 3) return 137;
+        g_pause_presenter = 1;
+        char *argv_fake[] = {{
+            "driver", "--image", argv[2], "0x08000000", "0x08000010", "none", "none", "--gui"
+        }};
+        int result = driver_main(8, argv_fake);
+        if (result != 0) return result;
+        const SrPauseHost *host = sr_sched_pause_host;
+        if (!host || host->menu_open != gui_running_menu_open ||
+            host->menu_frame != gui_running_menu_frame || !host->game_goes_on ||
+            !host->online_session || !host->online_session()) {{
+            fprintf(stderr, "the pause host lacks the menu over a running game or the online session\\n");
+            return 138;
+        }}
+        g_rooms_over = 1;
+        if (host->online_session()) {{
+            fprintf(stderr, "a lost lobby still blocks a background pause\\n");
+            return 138;
+        }}
+        for (g_in_room = 0; g_in_room < 2; g_in_room++) {{
+            if (!host->game_goes_on() != !g_in_room) {{
+                fprintf(stderr, "game_goes_on is wrong: in a room %d\\n", g_in_room);
+                return 139;
+            }}
+        }}
+        return 0;
+    }}
+
     if (strcmp(mode, "audio_open_sched") == 0) {{
         /* #2361: the scheduler path opens the host audio device once, after the scheduler
          * thread is raised (sched_preempt_timer_start), before the guest's first instruction,
@@ -1086,6 +1198,7 @@ int main(int argc, char **argv) {{
             build_harness(exe, [])
             lite = tmpdir / "lite.exe"
             build_harness(lite, ["-DSR_LITE_COMPACT_MEMORY"])
+            self.check_vsh_launch(exe, lite, tmpdir)
             self.check_compact_loads(lite, tmpdir, sample_img)
             lite_title = tmpdir / "lite-title.exe"
             layout = tmpdir / "title-layout.h"
@@ -1096,7 +1209,8 @@ int main(int argc, char **argv) {{
                 encoding="ascii",
             )
             build_harness(lite_title, ["-DSR_LITE_COMPACT_MEMORY", "-include", str(layout)],
-                          str(RT_DIR / "iso_public.c"), str(RT_DIR / "iso_dir_walk.c"))
+                          str(RT_DIR / "iso_public.c"), str(RT_DIR / "iso_dir_walk.c"),
+                          str(RT_DIR / "iso_mods.c"))
             self.check_lite_disc_load(lite, lite_title, tmpdir, sample_img)
 
             # 1. Valid seed trace
@@ -1139,6 +1253,27 @@ int main(int argc, char **argv) {{
             # 6. Valid --image load
             valid_img = subprocess.run([str(exe), "image_valid", str(sample_img)], capture_output=True, text=True)
             self.assertEqual(valid_img.returncode, 0, valid_img.stderr + valid_img.stdout)
+
+            # 6a. files=patch (contract 11.3.15): the patches are asked for only by a valid Ace line
+            # that says so, and a run that asked never goes on without them.
+            line = "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off"
+            for spec, answer, wanted, status in (
+                (None, "-1", 0, 0), ("off", "-1", 0, 0), (f"{line};tier=ace", "-1", 0, 0),
+                (f"{line};tier=ace;files=patch", "1", 1, 0),
+                (f"{line};tier=ace;files=patch", "-1", 1, 1),
+                (f"{line};files=patch", "1", 0, 1),            # refused: files needs tier=ace
+            ):
+                with self.subTest(file_patches=spec, answer=answer):
+                    patch_env = {k: v for k, v in os.environ.items() if k != "SR_ACE"}
+                    patch_env["HARNESS_FILE_PATCHES"] = answer
+                    if spec is not None:
+                        patch_env["SR_ACE"] = spec
+                    patched = subprocess.run([str(exe), "image_valid", str(sample_img)],
+                                             capture_output=True, text=True, timeout=60, env=patch_env)
+                    self.assertEqual(patched.returncode, status, patched.stderr + patched.stdout)
+                    self.assertIn(f"HARNESS_FILE_PATCHES wanted={wanted}\n", patched.stderr)
+                    self.assertEqual("ENHANCEMENT_DATA_MISMATCH" in patched.stderr, status == 1, patched.stderr)
+                    self.assertEqual("done (hit_hle=" in patched.stderr, status == 0, patched.stderr)
 
             unregistered = subprocess.run(
                 [str(exe), "image_unregistered_nid", str(sample_img)],
@@ -1252,6 +1387,11 @@ int main(int argc, char **argv) {{
                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                     )
                     self.assertEqual(caption.returncode, 0, caption.stderr + caption.stdout)
+            # 6c''. #5853: the driver hands the scheduler the menu over a running game.
+            pause_host = subprocess.run(
+                [str(exe), "pause_host", str(sample_img)], capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(pause_host.returncode, 0, pause_host.stderr + pause_host.stdout)
             # 6d. A scheduler run whose module_start thread could not be created ran no guest
             # thread: the driver ends it with status 2, never as a run that returned (exit 0).
             no_entry_env = os.environ.copy()

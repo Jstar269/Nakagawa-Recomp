@@ -49,7 +49,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 # The Windows embeddable Python runtime uses a fixed ``._pth`` search path and
 # may omit the directory containing this script. Keep sibling tool imports
@@ -394,6 +394,41 @@ def _host_package_build_jobs(chunk_target_bytes: str | None = None,
                              largest_unit_bytes: int = 0) -> tuple[int, str]:
     plan = _host_package_build_plan(chunk_target_bytes, largest_unit_bytes)
     return plan.jobs, plan.reason
+
+
+def _compile_steps(
+    build_dir: Path, executable: Path, font_dir: Path, began_ns: int, ended_ns: int
+) -> tuple[dict[str, float], str]:
+    """How long the parts of ``make compile`` took, read from the times of the files it wrote.
+
+    Make writes the link's object list when every object and font is there and then links, so that
+    list ends the compiling and the executable ends the link; the copy step follows, until Make
+    ends (``ended_ns``). A list from an earlier build means that nothing was linked. The second
+    value says how many fonts were made beside the compiling, and when the last one was ready.
+    """
+    def written(path: Path) -> int:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return 0
+
+    linking = written(build_dir / "link-objects.rsp")
+    if linking < began_ns:
+        steps = {"compile": ended_ns - began_ns}
+    else:
+        linked = max(linking, written(executable))
+        steps = {"compile": linking - began_ns, "link": linked - linking, "copy": ended_ns - linked}
+    fonts = [made for made in map(written, font_dir.glob("*.pgf")) if made >= began_ns]
+    note = (f"{len(fonts)} fonts made beside the compiling, the last after "
+            f"{(max(fonts) - began_ns) / 1e9:.1f} s" if fonts else "no fonts made")
+    return {name: max(0, spent) / 1e9 for name, spent in steps.items()}, note
+
+
+def _build_times_line(steps: Mapping[str, float], fonts: str, plan: PackageBuildPlan) -> str:
+    """The build log's one line on where the time went and what bound the compile jobs (#4265)."""
+    spent = ", ".join(f"{name} {seconds:.1f} s" for name, seconds in steps.items())
+    return (f"PACKAGE_BUILD_TIMES: {spent}, total {sum(steps.values()):.1f} s; {fonts}; "
+            f"{plan.jobs} compile jobs (limit: {plan.limit})")
 
 
 def _make_build_targets(*, native_only: bool, aot_stage: bool = False) -> tuple[str, ...]:
@@ -780,8 +815,12 @@ def _run_compile_phase(
     cwd: Path = ROOT,
     plan: PackageBuildPlan | None = None,
     make_overrides: tuple[str, ...] = (),
+    make_ended: Callable[[], None] | None = None,
 ) -> int:
-    """Run ``make compile``, reusing cached objects and counting the ones it compiles."""
+    """Run ``make compile``, reusing cached objects and counting the ones it compiles.
+
+    ``make_ended`` is called when Make has ended, before the new objects are stored in the cache.
+    """
     from nk_core import package_cache
 
     command = _make_build_command(make_executable, "compile", jobs=jobs, make_overrides=make_overrides)
@@ -849,6 +888,8 @@ def _run_compile_phase(
         )
     else:
         returncode = subprocess.run(command, cwd=cwd, env=env, check=False).returncode
+    if make_ended is not None:
+        make_ended()
     if returncode == 0 and reuse is not None:
         stored = reuse.store()
         pruned = 0
@@ -962,13 +1003,7 @@ def _span_environment(manifest: dict[str, Any]) -> dict[str, str]:
     executable = manifest["executable"]
     base = executable["base"]
     spans = executable["extra_executable_spans"]
-    if len(spans) > 1:
-        raise TitleCodegenPlanError(
-            "the current analyzer accepts at most one explicit extra executable span"
-        )
-    rendered = ""
-    if spans:
-        rendered = f"{_hex(spans[0]['start'])},{_hex(spans[0]['end'])}"
+    rendered = ":".join(f"{_hex(span['start'])},{_hex(span['end'])}" for span in spans)
     return {
         "GAME_BASE": _hex(base),
         "GAME_ENTRY": _hex(executable["entry"]),
@@ -1490,6 +1525,15 @@ def _resolve_make_safe_build_root(
     )
 
 
+def _replace_package_folder(source: Path, target: Path) -> None:
+    from nk_core import package_cache  # lazy, as on the rest of the package route
+
+    try:
+        package_cache.replace_folder(source, target)
+    except package_cache.FolderInUseError as exc:
+        raise PackageRouteError("PACKAGE_FOLDER_LOCKED", str(exc)) from exc
+
+
 def _promote_package(build_workspace: Path, destination: Path) -> None:
     dest_parent = destination.parent
     dest_parent.mkdir(parents=True, exist_ok=True)
@@ -1503,12 +1547,12 @@ def _promote_package(build_workspace: Path, destination: Path) -> None:
                     "PACKAGE_OUTPUT_CONFLICT", "existing package destination is a symlink"
                 )
             backup_dir = dest_parent / f".{destination.name}.backup-{time.time_ns()}"
-            os.replace(destination, backup_dir)
+            _replace_package_folder(destination, backup_dir)
         try:
-            os.replace(staging_dir, destination)
-        except Exception:
+            _replace_package_folder(staging_dir, destination)
+        except BaseException:
             if backup_dir is not None and backup_dir.exists() and not destination.exists():
-                os.replace(backup_dir, destination)
+                _replace_package_folder(backup_dir, destination)
             raise
         else:
             if backup_dir is not None and backup_dir.exists():
@@ -1731,6 +1775,16 @@ def _fold_unsupported_imports(
     return listed, len(folded)
 
 
+#: The calls that open an ad hoc socket or a peer search. A game that imports one can play with
+#: others over ad hoc; one that only asks sceNetAdhocctl for the connection's state cannot.
+AD_HOC_PLAY_IMPORTS = frozenset({
+    "sceNetAdhocMatchingCreate",
+    "sceNetAdhocPdpCreate",
+    "sceNetAdhocPtpListen",
+    "sceNetAdhocPtpOpen",
+})
+
+
 def _make_input_images(
     manifest: dict[str, Any],
     executable_path: Path,
@@ -1774,6 +1828,7 @@ def _make_input_images(
         analyzed_sources: list[dict[str, Any]] = []
         analysis_summary = {"analyzed_functions": 0, "executable_regions": 0}
         unsupported_imports: list[dict[str, Any]] = []
+        ad_hoc_nids: set[str] = set()
         diagnostics: list[dict[str, str]] = []
         extra_spans = [
             (span["start"], span["end"])
@@ -1843,6 +1898,8 @@ def _make_input_images(
                 functions, registry, with_addresses=True, findings=findings
             )
             for row in classified["imports"]:
+                if row["name"] in AD_HOC_PLAY_IMPORTS:
+                    ad_hoc_nids.add(row["nid"])
                 if row["classification"] != "dedicated":
                     unsupported_imports.append({
                         "boundary": f"PSP import {row['lib']}:{row['nid']}",
@@ -1859,6 +1916,9 @@ def _make_input_images(
         unsupported_imports.sort(
             key=lambda row: (row["module"], row["library"], row["nid"])
         )
+        # The player offers Play online for a game whose count is not zero. An ad hoc library
+        # among the game's own modules changes nothing: the runtime still serves these calls.
+        analysis_summary["ad_hoc_play_import_count"] = len(ad_hoc_nids)
         return analyzed_sources, analysis_summary, unsupported_imports, diagnostics
     except PackageRouteError:
         raise
@@ -2376,6 +2436,7 @@ def _cache_key_for_build(
     code_hook_package_path: Path | None = None,
     staged_symbol_map: Path | None = None,
     target: str = "host",
+    stock_digest: str | None = None,
 ) -> tuple[PackageCacheKey, dict[str, Any], dict[str, str]]:
     # Imported lazily: planning (--manager-plan) must not depend on the package cache.
     if TYPE_CHECKING:
@@ -2396,6 +2457,8 @@ def _cache_key_for_build(
         "analyzer": package_cache.analyzer_sources_sha256(ROOT),
         "codegen": package_cache.sha256_file(ROOT / "tools" / "codegen.py"),
     }
+    if stock_digest:
+        options["cheat_stock_sha256"] = stock_digest
     options["planner_sha256"] = tool_digests["planner"]
     key = package_cache.build_cache_key(
         input_hashes=input_hashes,
@@ -2518,12 +2581,80 @@ def package_image_name(executable_name: str) -> str:
     return f"{Path(executable_name).stem}_image.bin"
 
 
+def _patch_code(path: Path, patch: Path, executable: dict, stage: Path) -> tuple[Path, str]:
+    """One private CWCheat entry. Check every guard against the untouched image."""
+    import analyze
+
+    def refusal(reason: str) -> PackageRouteError:
+        return PackageRouteError("PACKAGE_CHEAT_REFUSED", reason)
+
+    base = executable["base"]
+    elf = analyze.Elf(path, base)
+    digest = hashlib.sha256(elf.data).hexdigest()
+    with patch.open("rb") as source:
+        text = source.read(64 * 1024 * 1024 + 1)
+    if len(text) > 64 * 1024 * 1024:
+        raise refusal("patch exceeds 64 MiB")
+    if text.count(b"\n") > 262144 or b"\0" in text:
+        raise refusal("too many lines or invalid patch text")
+    lines = text.decode("utf-8-sig").splitlines()
+    if not lines or lines[0] != f"# sha256 {digest}":
+        raise refusal("stock executable digest mismatch")
+    spans = [(s["start"], s["end"]) for s in executable["extra_executable_spans"]]
+    ranges = analyze.exec_ranges(elf, spans)
+    data = bytearray(elf.data)
+    writes: dict[int, int] = {}
+    name = ""
+    for number, line in enumerate(lines[1:], 2):
+        line = line.strip()
+        if not line or line.startswith(("#", "//")):
+            continue
+        if not name and line.startswith("_C1 "):
+            name = line[4:].strip()
+            continue
+        where = f"{name or 'patch'}, line {number}"
+        match = re.fullmatch(r"_L\s+0x([2Cc])([0-9A-Fa-f]{7})\s+0x([0-9A-Fa-f]{8})", line)
+        if not name or not match:
+            raise refusal(f"{where}: unsupported patch line")
+        kind, offset, value = match.groups()
+        addr = 0x08800000 + int(offset, 16)
+        if addr >= 0x0C000000:
+            raise refusal(f"{where}: outside user memory")
+        if not base and elf.reloc is not None:
+            addr -= 0x08804000
+        if addr % 4 or not any(lo <= addr and addr + 4 <= hi for lo, hi in ranges):
+            raise refusal(f"{where}: not an aligned code word")
+        offsets = [s["off"] + addr - s["vaddr"] for s in elf.segments if s["type"] == 1
+                   and s["vaddr"] <= addr and addr + 4 <= s["vaddr"] + s["filesz"]]
+        if len(offsets) != 1:
+            raise refusal(f"{where}: code word has no unique file location")
+        word = int(value, 16)
+        if kind != "2":
+            if elf.read_mapped_span(addr, 4) != word.to_bytes(4, "little"):
+                raise refusal(f"{where}: stock word mismatch")
+        else:
+            if addr in writes or (elf.reloc and addr in elf.reloc.relocated):
+                raise refusal(f"{where}: repeated or relocated write")
+            writes[addr] = word
+            data[offsets[0]:offsets[0] + 4] = word.to_bytes(4, "little")
+    if not writes or data == elf.data:
+        raise refusal("no code change")
+    changed = analyze.Elf(data, base)
+    for addr, word in writes.items():
+        if changed.read_mapped_span(addr, 4) != word.to_bytes(4, "little"):
+            raise refusal("patched word changed during loading")
+    target = stage / "patched.elf"
+    target.write_bytes(data)
+    return target, digest
+
+
 def build_package(
     manifest: dict[str, Any],
     *,
     manifest_path: Path,
     game_elf: Path,
     output_dir: Path,
+    cheat_patch: Path | None = None,
     game_name: str | None = None,
     module_dir: Path | None = None,
     psp_header: Path | None = None,
@@ -2564,6 +2695,14 @@ def build_package(
     """
     from nk_core import package_cache
 
+    step_began = time.perf_counter()
+    steps: dict[str, float] = {}
+
+    def step_ended(name: str) -> None:
+        nonlocal step_began
+        now = time.perf_counter()
+        steps[name], step_began = now - step_began, now
+
     if target not in PACKAGE_TARGETS:
         raise PackageRouteError(
             "PACKAGE_INVALID_TARGET",
@@ -2577,6 +2716,13 @@ def build_package(
         raise PackageRouteError(
             "PACKAGE_AMBIENT_ENHANCEMENT",
             f"{package_cache.ambient_package_refusal(ambient)} and pass --enhancement-package instead",
+        )
+    port = package_cache.ambient_port_sources(os.environ)
+    if port is not None:
+        raise PackageRouteError(
+            "PACKAGE_PORT_SOURCES_UNSUPPORTED",
+            f"{port} is set: a package can't hold a port's own code yet. Build the port with Make, or "
+            "unset it",
         )
     if code_hook_package_path is not None and enhancement_package_path is None:
         raise PackageRouteError(
@@ -2623,14 +2769,17 @@ def build_package(
     output_dir = _absolute_path(output_dir, "output-dir", make_safe=False)
     _ensure_private_identity_output(normalized, output_dir)
     _ensure_untracked_output(output_dir)
-    if aot_stage and (output_dir.is_symlink() or (output_dir.exists() and (
+    if cheat_patch and (enhancement_package_path or title_input_identity_file or reuse_aot_from
+                        or reuse_aot_stage or target != "host"):
+        raise PackageRouteError("PACKAGE_CHEAT_REFUSED", "use a fresh standalone host build")
+    if (aot_stage or cheat_patch) and (output_dir.is_symlink() or (output_dir.exists() and (
         not output_dir.is_dir() or any(output_dir.iterdir())
     ))):
         # Generation never removes a chunk it did not write, so a stage recorded over
         # an earlier one would record that run's leftovers as its own output.
         raise PackageRouteError(
             "PACKAGE_OUTPUT_CONFLICT",
-            "a generated-code stage needs an empty dedicated output directory",
+            "a generated-code stage or cheat variant needs an empty dedicated output directory",
         )
     output_rendered = output_dir.as_posix()
     # On Windows a folder above it gets another name (plain_names).
@@ -2684,6 +2833,16 @@ def build_package(
         game_elf = _stage_for_make(game_elf, stage_dir, "executable ELF")
         if psp_header is not None:
             psp_header = _stage_for_make(psp_header, stage_dir, "PSP header")
+        stock_digest = None
+        if cheat_patch:
+            build_workspace.parent.mkdir(parents=True, exist_ok=True)
+            ace_stage_dir = Path(tempfile.mkdtemp(prefix=".cheat-", dir=build_workspace.parent))
+            own_ace_stage = os.path.realpath(ace_stage_dir)
+            try:
+                game_elf, stock_digest = _patch_code(
+                    game_elf, cheat_patch, normalized["executable"], ace_stage_dir)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise PackageRouteError("PACKAGE_CHEAT_REFUSED", str(exc)) from exc
         if enhancement_package_path is not None:
             try:
                 explicit_symbol_map = package_cache.explicit_symbol_map_path(os.environ)
@@ -2892,6 +3051,7 @@ def build_package(
                 enhancement_package_path=enhancement_package_path,
                 code_hook_package_path=code_hook_package_path,
                 staged_symbol_map=staged_symbol_map,
+                stock_digest=stock_digest,
                 target=target,
             )
         except package_cache.CodeCaptureCacheError as exc:
@@ -2938,6 +3098,8 @@ def build_package(
         build_environment = nk_powershell.powershell_env(os.environ)
         _make_safe_shared_root(build_environment, shared_cleanup, data_root)
         codegen_user_args = user_codegen_args
+        if stock_digest:
+            codegen_user_args = f"{codegen_user_args} --cheat-variant".strip()
         # The AOT cache key already binds this independently verified title input identity.
         if title_input_identity_file is not None:
             disc = title_input_identity["disc"]
@@ -2995,6 +3157,8 @@ def build_package(
             build_environment, package_cache.SHARED_LIBRARY_CACHE_DIR_ENV
         )
         make_overrides: tuple[str, ...] = ()
+        if stock_digest:
+            make_overrides = (f"CODEGEN_USER_ARGS={codegen_user_args}", f"GAME_ELF={game_elf.as_posix()}")
         if staged_symbol_map is not None:
             snapshot = staged_symbol_map.as_posix()
             # Use the final argument string after the package has added its own options.
@@ -3008,7 +3172,11 @@ def build_package(
             # one, as with a user folder called Łukasz, and Make then finds no rule for a name it
             # can't read (#5618). This workspace is new, so no later Make run reads such a file.
             make_overrides += ("DEPFLAGS=",)
+        fonts_made = "no fonts made"
+        make_ends_ns: list[int] = []
+        step_ended("analysis")
         for make_target in _make_build_targets(native_only=pregenerated, aot_stage=aot_stage):
+            make_began_ns = time.time_ns()
             jobs = build_jobs
             job_plan = jobs_plan
             if make_target == "compile":
@@ -3041,6 +3209,7 @@ def build_package(
                         plan=job_plan,
                         make_overrides=make_overrides,
                         cwd=make_root,
+                        make_ended=lambda: make_ends_ns.append(time.time_ns()),
                     )
                 else:
                     returncode = subprocess.run(
@@ -3052,6 +3221,17 @@ def build_package(
                 raise PackageRouteError(
                     "PACKAGE_BUILD_FAILED", f"{make_display_name} exited with status {returncode}"
                 )
+            step_ended("translation" if make_target == "pipeline" else make_target)
+            if make_target == "compile":
+                phase_ended_ns = time.time_ns()
+                make_ended_ns = make_ends_ns[0] if make_ends_ns else phase_ended_ns
+                parts, fonts_made = _compile_steps(
+                    build_workspace, build_workspace / package_executable_name(selected_name, target),
+                    make_root / build_environment.get("BUILD_ROOT", "build") / "project-font",
+                    make_began_ns, make_ended_ns)
+                steps.update(parts)
+                if object_cache is not None:
+                    steps["storing objects"] = max(0, phase_ended_ns - make_ended_ns) / 1e9
 
         current_input_hashes = _hash_package_inputs(
             manifest_path, game_elf, selected_modules, module_input_paths, psp_header
@@ -3223,7 +3403,8 @@ def build_package(
         # identity is package metadata and remains in the user's data root.
         # The linked title (an executable, or Android's lib<title>.so) is the build's own
         # output, not a third-party library.
-        generate_package_notices(build_workspace, repo_root=ROOT, project_outputs=(executable_name,))
+        generate_package_notices(build_workspace, repo_root=ROOT, project_outputs=(executable_name,),
+                                 local_build=True)
         report_path = build_workspace / "build-report.json"
         package_path = build_workspace / "package.json"
         report_path.write_text(_build_report_text(report), encoding="utf-8", newline="\n")
@@ -3244,6 +3425,8 @@ def build_package(
         if build_workspace != output_dir:
             _require_room_for_package(build_workspace, output_dir)
             _promote_package(build_workspace, output_dir)
+        step_ended("checking")
+        print(_build_times_line(steps, fonts_made, job_plan), flush=True)
         return package
     finally:
         shared_cleanup.close()
@@ -3266,6 +3449,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--game-name")
     parser.add_argument("--game-elf", type=Path)
+    parser.add_argument("--cheat-patch", type=Path, help="private CWCheat code patch for --package")
     parser.add_argument("--build-dir", type=Path)
     parser.add_argument("--package", action="store_true", help="build and describe a runnable AOT package")
     parser.add_argument("--output-dir", type=Path, help="dedicated untracked package/build directory")
@@ -3326,6 +3510,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--funcs-per-chunk", type=int, default=2000)
     parser.add_argument("--python-command", default="python")
     args = parser.parse_args(argv)
+    if args.cheat_patch and not args.package:
+        parser.error("--cheat-patch requires --package")
     try:
         manifest = title_manifest.load_manifest(args.manifest)
     except (OSError, ValueError) as exc:
@@ -3347,6 +3533,7 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error(f"--package requires {', '.join(missing)}")
             build_package(
                 manifest,
+                cheat_patch=args.cheat_patch,
                 manifest_path=args.manifest,
                 game_elf=args.game_elf,
                 output_dir=args.output_dir,

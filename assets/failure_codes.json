@@ -855,6 +855,12 @@
         "player"
       ]
     },
+    "PACKAGE_CHEAT_REFUSED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_CODE_CAPTURE_INVALID": {
       "stage": "package",
       "in": [
@@ -959,6 +965,12 @@
       ]
     },
     "PACKAGE_OVERLAY_REFUSED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
+    "PACKAGE_PORT_SOURCES_UNSUPPORTED": {
       "stage": "package",
       "in": [
         "route"
@@ -1084,6 +1096,12 @@
         "player"
       ]
     },
+    "BRING_IN_STOPPED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "DISPLAY_PROGRESS_UNVERIFIED": {
       "stage": "run",
       "in": [
@@ -1109,6 +1127,12 @@
       ]
     },
     "EXPERIMENTAL_LAUNCH_UNAVAILABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "GAME_STOP_FAILED": {
       "stage": "run",
       "in": [
         "player"
@@ -1349,6 +1373,18 @@
       ]
     },
     "PROCESS_SPAWN_FAILED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "RECORDING_FOLDER_UNAVAILABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "RECORDING_NEEDS_REBUILD": {
       "stage": "run",
       "in": [
         "player"
@@ -1802,6 +1838,12 @@
         "player"
       ]
     },
+    "FONT_PICKER_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "FOLDER_OPEN_FAILED": {
       "stage": "host",
       "in": [
@@ -1991,6 +2033,48 @@
       ]
     },
     "ANDROID_FILE_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_COPY": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_INSTALLED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_NO_BUILD": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_PROFILE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_RECORD": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_SAVE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_UNUSABLE": {
       "stage": "host",
       "in": [
         "player"
@@ -2314,6 +2398,12 @@
         "player"
       ]
     },
+    "UPDATE_PROXY_SIGN_IN": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "UPDATE_REDIRECT_REJECTED": {
       "stage": "host",
       "in": [
@@ -2527,6 +2617,7 @@
     "PACKAGE_FOLDER_LOCKED": {
       "stage": "package",
       "in": [
+        "route",
         "player"
       ]
     },

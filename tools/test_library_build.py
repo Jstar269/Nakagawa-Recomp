@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -26,7 +28,7 @@ if str(TOOLS) not in sys.path:
 import library_build  # noqa: E402
 from nk_core import decrypt_tool, disc_verify, git_isolation  # noqa: E402
 from test_iso_parity import (
-    build_plain_mips_elf, create_test_iso, create_test_iso_with_executables,
+    build_plain_mips_elf, build_psp_container, create_test_iso, create_test_iso_with_executables,
 )  # noqa: E402
 
 # A stand-in for `nk_cli.py bringup`: what it does depends on the disc file's name.
@@ -1075,6 +1077,337 @@ class LibraryBuildTests(unittest.TestCase):
         self.assertIn("DUPLICATE_DISC_MODULE_BASENAME", rows[0]["message"])
         self.assertTrue(target.is_file())
 
+    def test_a_build_renews_the_copies_of_another_dump(self) -> None:
+        """#5583: two dumps with one disc ID. Only a route that builds makes the copies again, a
+        copy that can't be replaced stops it, and the user's own copy stays."""
+        import nk_cli
+        from nk_core import iso_inspect
+        folder = self.data / "titles" / "TEST70067" / "decrypted"
+        outputs = {b"~PSP" + bytes([dump]) * 60: build_plain_mips_elf()[:-1] + bytes([dump])
+                   for dump in (0, 1)}
+        discs = []
+        for dump, container in enumerate(outputs):
+            discs.append(self.discs / f"dump-{dump}.iso")
+            create_test_iso_with_executables(discs[-1], container, disc_id="TEST70067")
+        elves = list(outputs.values())
+        member = ["PSP_GAME", "SYSDIR", "EBOOT.BIN"]
+        kinds = {"now": "encrypted"}
+
+        def runner(source: Path, destination: Path) -> tuple[int, str]:
+            destination.write_bytes(outputs[source.read_bytes()])
+            return 0, "ok"
+
+        def candidates(_iso: Path) -> list[dict]:
+            return [{"kind": kinds["now"], "name": "LIB.PRX", "members": [member]}]
+
+        decrypt = decrypt_tool.decrypt_disc
+
+        def with_runner(iso: Path, data: Path, disc_id: str, _tool: object) -> list[dict]:
+            rows: list[dict] = decrypt(iso, data, disc_id, runner=runner)
+            return rows
+
+        def check(dump: int, renew: bool) -> list[bytes]:
+            nk_cli._disc_check(discs[dump], self.data, "TEST70067", lambda _line: None, renew=renew)
+            return [(folder / name).read_bytes() for name in ("EBOOT.elf", "LIB.PRX")
+                    if (folder / name).exists()]
+
+        # The module check wants a module's own layout; the program's serves for both here.
+        classify = iso_inspect._classify_decrypted_elf_file
+        with mock.patch.object(iso_inspect, "list_disc_module_candidates", side_effect=candidates), \
+                mock.patch.object(iso_inspect, "_classify_decrypted_elf_file",
+                                  side_effect=lambda path, module=False: classify(path)), \
+                mock.patch.object(decrypt_tool, "decrypt_disc", side_effect=with_runner):
+            self.assertEqual(check(0, True), [elves[0]] * 2)
+            self.assertEqual(check(1, False), [elves[0]] * 2, "nk_cli inspect changes nothing")
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError("in use")), \
+                    self.assertRaisesRegex(decrypt_tool.StaleDecryptedCopyError, "could not be checked or"):
+                check(1, True)
+            record = folder / "EBOOT.elf.source"
+            kept = record.read_bytes()
+            self.assertEqual(len(kept), 144)
+            for damaged in (b"", b"\xff", kept + b"X"):
+                record.write_bytes(damaged)
+                with self.assertRaisesRegex(decrypt_tool.StaleDecryptedCopyError, "is damaged"):
+                    check(1, True)
+                self.assertEqual(check(0, False), [elves[0]] * 2)
+            record.write_bytes(kept.rstrip(b"\n"))
+            self.assertEqual(check(1, True), [elves[1]] * 2)
+            self.assertEqual(check(1, True), [elves[1]] * 2)
+            # Plain on the other disc: its own module serves, not the copy.
+            kinds["now"] = "plain"
+            self.assertEqual(check(0, True), [elves[0]])
+            (folder / "EBOOT.elf").write_bytes(elves[1])
+            self.assertEqual(check(1, True), [elves[1]])
+            self.assertEqual(check(0, True), [elves[1]], "changed since, so it is the user's own")
+
+    def _two_dumps(self, disc_id: str) -> tuple[list[Path], list[bytes], Path, Any]:
+        """Two made-up images with one disc ID and different programs: the images, the program
+        each decrypts to, where the decrypted program is kept, and a disc check that decrypts
+        with a stand-in and returns the program that is there afterwards."""
+        import nk_cli
+        outputs = {build_psp_container()[:-1] + bytes([dump]): build_plain_mips_elf()[:-1] + bytes([dump])
+                   for dump in (0, 1)}
+        discs = []
+        for dump, container in enumerate(outputs):
+            discs.append(self.discs / f"{disc_id}-{dump}.iso")
+            create_test_iso_with_executables(discs[-1], container, disc_id=disc_id)
+        decrypt = decrypt_tool.decrypt_disc
+        copy = self.data / "titles" / disc_id / "decrypted" / "EBOOT.elf"
+
+        def with_runner(iso: Path, data: Path, disc: str, tool: Any) -> list[dict]:
+            def runner(source: Path, destination: Path) -> tuple[int, str]:
+                tool()  # as the engine: asked for only when a file has to be decrypted
+                destination.write_bytes(outputs[source.read_bytes()])
+                return 0, "ok"
+
+            rows: list[dict] = decrypt(iso, data, disc, runner=runner)
+            return rows
+
+        def check(dump: int, renew: bool = True) -> bytes:
+            nk_cli._disc_check(discs[dump], self.data, disc_id, lambda _line: None, renew=renew)
+            return copy.read_bytes()
+
+        self.enterContext(mock.patch.object(decrypt_tool, "decrypt_disc", side_effect=with_runner))
+        self.enterContext(mock.patch.object(decrypt_tool, "find_or_build_tool",
+                                            return_value=self.root / "no tool is built"))
+        return discs, list(outputs.values()), copy, check
+
+    def test_another_thread_cannot_renew_the_builds_copy(self) -> None:
+        import nk_cli
+        disc = "TEST70071"
+        _, elves, copy, check = self._two_dumps(disc)
+        with nk_cli._package_build_lock(self.data, disc) as free, ThreadPoolExecutor(1) as pool:
+            self.assertTrue(free)
+            self.assertEqual(check(0), elves[0])
+            with self.assertRaisesRegex(decrypt_tool.StaleDecryptedCopyError, "BUILD_ALREADY_RUNNING"):
+                pool.submit(check, 1).result()
+            self.assertEqual(copy.read_bytes(), elves[0])
+
+    def test_library_decryption_waits_for_the_titles_build(self) -> None:
+        import nk_cli
+        disc = "TEST70071"
+        decrypt = library_build.DiscDecryption()
+        decrypt.tool = self.root / "synthetic-tool"
+        with nk_cli._package_build_lock(self.data, disc) as free, \
+                mock.patch.object(decrypt_tool, "decrypt_disc", return_value=[]) as write:
+            self.assertTrue(free)
+            with self.assertRaisesRegex(decrypt_tool.StaleDecryptedCopyError, "BUILD_ALREADY_RUNNING"):
+                decrypt(self.discs / "second.iso", self.data, disc)
+            write.assert_not_called()
+
+    def test_bringup_holds_the_lock_until_import_has_copied_the_program(self) -> None:
+        import argparse
+        import nk_cli
+        discs, elves, _, check = self._two_dumps("TEST70071")
+        args = argparse.Namespace(iso=discs[0], work_dir=self.work, user_data_root=self.data,
+                                  report=self.root / "report.json")
+        prepare = nk_cli._bringup_prepare_import
+
+        def competing_import(st):
+            with ThreadPoolExecutor(1) as pool, self.assertRaisesRegex(
+                    decrypt_tool.StaleDecryptedCopyError, "BUILD_ALREADY_RUNNING"):
+                pool.submit(check, 1).result()
+            return prepare(st)
+
+        with mock.patch.object(nk_cli, "_bringup_prepare_import", side_effect=competing_import), \
+                mock.patch.object(nk_cli, "_bringup_analyze", return_value=1) as analyze:
+            self.assertEqual(nk_cli.cmd_bringup(args), 1)
+            analyze.assert_called_once()
+        self.assertEqual((self.work / "selected.elf").read_bytes(), elves[0])
+        self.assertEqual(check(1), elves[1])
+
+    def test_a_running_build_keeps_its_decrypted_copies(self) -> None:
+        """Two dumps with one disc ID: a build holds the title's build lock from its own disc
+        check to its end, and meanwhile no other check renews or writes the decrypted copies
+        it reads. One that would says the disc is being built; the build then copies its own."""
+        import nk_cli
+        discs, elves, copy, check = self._two_dumps("TEST70071")
+        selected = self.data / "cache" / "packages" / "TEST70071" / "selected.elf"
+        selected.parent.mkdir(parents=True)
+        # The build of the first dump, in another program: its lock under its name, and the
+        # copies its disc check left.
+        self.assertEqual(check(0), elves[0])
+        build = nk_cli._open_user_lock_file(self.data, "build-package-TEST70071.lock", "Build lock")
+        try:
+            nk_cli._try_lock_file(build)
+            # Meanwhile a route that builds checks the second dump, as bring-up's inspection does.
+            with self.assertRaisesRegex(decrypt_tool.StaleDecryptedCopyError,
+                                        "BUILD_ALREADY_RUNNING: TEST70071 is already being built"):
+                check(1)
+            self.assertEqual(copy.read_bytes(), elves[0])
+            # The build is between removing another dump's copy and writing its own, and the
+            # second dump is only looked at: no copy of it is put in the gap.
+            copy.unlink()
+            said: list[str] = []
+            nk_cli._disc_check(discs[1], self.data, "TEST70071", said.append)
+            self.assertFalse(copy.exists())
+            self.assertEqual(said[0], "The disc check could not run: BUILD_ALREADY_RUNNING: "
+                                      "TEST70071 is already being built. Wait for that build "
+                                      "to finish, then build again.")
+            # The build writes its own and copies it into its cache.
+            copy.write_bytes(elves[0])
+            nk_cli._copy_decrypted_elf(copy, selected)
+            self.assertEqual(selected.read_bytes(), elves[0])
+        finally:
+            nk_cli._unlock_file(build)
+            build.close()
+        # A build's own check runs under the lock its build holds.
+        with nk_cli._package_build_lock(self.data, "TEST70071") as free:
+            self.assertTrue(free)
+            self.assertEqual(check(1), elves[1])
+        self.assertEqual(check(0), elves[0])
+
+    def test_a_copy_that_cannot_be_checked_is_never_taken_for_this_discs(self) -> None:
+        """Two dumps with one disc ID: when the copy of the first can't be compared with the
+        second disc, the build of the second stops. It never goes on with the first one's
+        program, and not seeing a note is not the same as there being none."""
+        from nk_core import iso_inspect
+        _discs, elves, copy, check = self._two_dumps("TEST70070")
+        folder, note = copy.parent, copy.with_name("EBOOT.elf.source")
+        self.assertEqual(check(0), elves[0])
+
+        with self.subTest("the folder's list can't be read"):
+            # What a folder this account may enter but not list gives on every host: the
+            # listing fails, and a glob over it finds nothing without saying why.
+            real_scandir = os.scandir
+
+            def scandir(path: Any = ".") -> Any:
+                # A folder is also listed through an open handle (a number), as rmtree does.
+                if isinstance(path, (str, os.PathLike)) and Path(path) == folder:
+                    raise PermissionError(13, "Permission denied")
+                return real_scandir(path)
+
+            with mock.patch.object(Path, "glob", return_value=iter(())), \
+                    mock.patch.object(os, "scandir", side_effect=scandir):
+                self.assertEqual(check(1), elves[1])
+            self.assertEqual(check(0), elves[0])
+
+        with self.subTest("a folder this account may not list"):
+            if os.name == "nt" or os.geteuid() == 0:
+                self.skipTest("no folder permission stops this account on this host")
+            folder.chmod(0o300)
+            try:
+                self.assertEqual(check(1), elves[1])
+            finally:
+                folder.chmod(0o700)
+            self.assertEqual(check(0), elves[0])
+
+        with self.subTest("the note can't be read"):
+            kept = note.read_bytes()
+            note.unlink()
+            note.mkdir()
+            try:
+                with self.assertRaisesRegex(decrypt_tool.StaleDecryptedCopyError,
+                                            "EBOOT.elf may have been decrypted from another disc "
+                                            "image with this disc ID and could not be checked"):
+                    check(1)
+                self.assertEqual(copy.read_bytes(), elves[0], "left as it was")
+            finally:
+                note.rmdir()
+                note.write_bytes(kept)
+
+        with self.subTest("the disc's file can't be read"):
+            def unreadable(*_args: object) -> str:
+                raise iso_inspect.IsoInspectionError("made up: the image ends before the file")
+
+            with mock.patch.object(decrypt_tool, "_member_sha256", side_effect=unreadable), \
+                    self.assertRaisesRegex(decrypt_tool.StaleDecryptedCopyError,
+                                           "could not be checked or replaced: made up: the image"):
+                check(1)
+            self.assertEqual(copy.read_bytes(), elves[0], "left as it was")
+
+        self.assertEqual(check(1), elves[1])
+
+    def test_a_copys_note_is_never_written_through_another_name(self) -> None:
+        """The note beside a decrypted copy is a new file each time, never written through what
+        has its name: a link goes as the link it is and the file it names stays, and so does a
+        file that has a second name. A folder there stops the copy and is left."""
+        encrypted = self.discs / "note.iso"
+        create_test_iso_with_executables(encrypted, b"~PSP" + b"\0" * 60, disc_id="TEST70068")
+        folder = self.data / "titles" / "TEST70068" / "decrypted"
+        folder.mkdir(parents=True)
+        note, copy = folder / "EBOOT.elf.source", folder / "EBOOT.elf"
+        own = self.root / "the player's own.txt"
+        decrypted_elf = build_plain_mips_elf()
+
+        def runner(_source: Path, destination: Path) -> tuple[int, str]:
+            destination.write_bytes(decrypted_elf)
+            return 0, "ok"
+
+        def decrypt() -> list[dict]:
+            rows: list[dict] = decrypt_tool.decrypt_disc(encrypted, self.data, "TEST70068",
+                                                         runner=runner)
+            return rows
+
+        def start() -> None:
+            for path in (note, copy):
+                if path.is_dir() and not path.is_symlink():
+                    path.rmdir()
+                else:
+                    path.unlink(missing_ok=True)
+            own.unlink(missing_ok=True)
+            own.write_bytes(b"keep me")
+
+        def linked() -> None:
+            try:
+                note.symlink_to(own)
+            except OSError as exc:  # Windows without Developer Mode
+                self.skipTest(f"this host makes no link for a test: {exc}")
+
+        for name, put in (("a link", linked), ("a file with a second name", lambda: os.link(own, note)),
+                          ("a note cut short", lambda: note.write_bytes(b"sha256:12"))):
+            with self.subTest(name):
+                start()
+                put()
+                self.assertEqual([row["status"] for row in decrypt()], [0])
+                self.assertEqual(own.read_bytes(), b"keep me")
+                self.assertEqual(copy.read_bytes(), decrypted_elf)
+                self.assertFalse(note.is_symlink())
+                # The form #6140's release scan knows: two checksums and one line end.
+                self.assertRegex(note.read_bytes(),
+                                 rb"\Asha256:[0-9a-f]{64} sha256:[0-9a-f]{64}\n\Z")
+                self.assertEqual(sorted(os.listdir(folder)), ["EBOOT.elf", "EBOOT.elf.source"])
+
+        with self.subTest("a folder"):
+            start()
+            note.mkdir()
+            (note / "inside.txt").write_bytes(b"keep me too")
+            with self.assertRaises(OSError):
+                decrypt()
+            # No copy goes in without its note, and nothing of the try is left.
+            self.assertEqual(os.listdir(folder), ["EBOOT.elf.source"])
+            self.assertEqual((note / "inside.txt").read_bytes(), b"keep me too")
+            (note / "inside.txt").unlink()
+
+    def test_a_build_writes_nothing_through_a_link_left_in_its_cache(self) -> None:
+        """The build's own ".tmp" files are made new. A link left under such a name goes as the
+        link it is, and the file it names stays as it was."""
+        import nk_cli
+        cache = self.data / "cache" / "packages" / "TEST70069"
+        cache.mkdir(parents=True)
+        selected, own = cache / "selected.elf", self.root / "the player's own.txt"
+        elf = build_plain_mips_elf()
+        copy = self.root / "EBOOT.elf"
+        copy.write_bytes(elf)
+        iso = self.discs / "plain-cache.iso"
+        create_test_iso_with_executables(iso, elf, disc_id="TEST70069")
+        for name, fill in (
+            ("a decrypted copy", lambda: nk_cli._copy_decrypted_elf(copy, selected)),
+            ("the disc's program", lambda: nk_cli._extract_iso_executable(iso, "EBOOT.BIN", selected)),
+        ):
+            with self.subTest(name):
+                selected.unlink(missing_ok=True)
+                own.write_bytes(b"keep me")
+                try:
+                    (cache / "selected.elf.tmp").symlink_to(own)
+                except OSError as exc:  # Windows without Developer Mode
+                    self.skipTest(f"this host makes no link for a test: {exc}")
+                fill()
+                self.assertEqual(own.read_bytes(), b"keep me")
+                self.assertEqual(selected.read_bytes(), elf)
+                self.assertFalse(selected.is_symlink())
+                self.assertEqual(os.listdir(cache), ["selected.elf"])
+
     def test_decrypt_disc_builds_the_tool_only_when_a_file_needs_it(self) -> None:
         """The command line runs the disc check on every route (#5127), so a plain disc, or one
         whose decrypted copy is already there, must not need the tool or a compiler."""
@@ -1172,7 +1505,7 @@ class LibraryBuildTests(unittest.TestCase):
                 runner=lambda _source, out: (out.write_bytes(build_plain_mips_elf()) * 0, "ok"))
         self.assertEqual(row["status"], 0)
         self.assertEqual(target.read_bytes(), build_plain_mips_elf())
-        self.assertEqual(list(folder.iterdir()), [target])
+        self.assertEqual(set(folder.iterdir()), {target, target.with_name("EBOOT.elf.source")})
 
     def test_a_link_to_a_missing_file_is_kept_and_nothing_is_decrypted(self) -> None:
         """#5957: the link is the person's, whatever became of the file it names."""
@@ -1218,6 +1551,24 @@ class LibraryBuildTests(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), mine)
                 self.assertIn("EBOOT.elf [OUTPUT_EXISTS]", stderr.getvalue())
                 self.assertIn(why, stderr.getvalue())
+
+    def test_no_decrypt_refuses_the_copies_of_another_dump(self) -> None:
+        """Two dumps with one disc ID: a run that may not decrypt took the first one's program for the second."""
+        folder = self.data / "titles" / "TEST70072" / "decrypted"
+        folder.mkdir(parents=True)
+        containers = [b"~PSP" + bytes([dump]) * 60 for dump in (0, 1)]
+        discs = [self.discs / f"no-decrypt-{dump}.iso" for dump in (0, 1)]
+        for disc, container in zip(discs, containers, strict=True):
+            create_test_iso_with_executables(disc, container, disc_id="TEST70072")
+        elf, copy = build_plain_mips_elf(), folder / "EBOOT.elf"
+        copy.write_bytes(elf)
+        (folder / "EBOOT.elf.source").write_text(
+            f"sha256:{hashlib.sha256(containers[0]).hexdigest()} sha256:{hashlib.sha256(elf).hexdigest()}\n",
+            encoding="ascii")
+        decrypt_tool.renew_decrypted_copies(discs[0], self.data, "TEST70072", check_only=True)
+        with self.assertRaisesRegex(decrypt_tool.StaleDecryptedCopyError, "from another disc image"):
+            decrypt_tool.renew_decrypted_copies(discs[1], self.data, "TEST70072", check_only=True)
+        self.assertEqual(copy.read_bytes(), elf, "a run without decryption removes nothing")
 
     def test_no_decrypt_decrypts_nothing_and_the_report_says_so(self) -> None:
         """#5957: the bring-up ran its own disc check, whatever --no-decrypt said."""
@@ -1497,7 +1848,9 @@ class LibraryBuildTests(unittest.TestCase):
         folder = self.data / "titles" / "TEST70065" / "decrypted"
         self.assertEqual((folder / "libfont.prx").read_bytes(), library)
         self.assertEqual((folder / "EBOOT.elf").read_bytes(), program)
-        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["EBOOT.elf", "libfont.prx"])
+        # Each program has a note beside it that says which encrypted file it came from (#5583).
+        self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                         ["EBOOT.elf", "EBOOT.elf.source", "libfont.prx", "libfont.prx.source"])
         self.assertEqual(staged, [], "the engine reads the image; no encrypted copy is staged")
 
     def test_the_default_job_count_follows_the_cpus(self) -> None:

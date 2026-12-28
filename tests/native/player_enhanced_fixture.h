@@ -64,6 +64,13 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
     {"Low latency", "Off", NK_UI_STR(ADAPTER_LATENCY_DESCRIPTION)},
     {"HDR output", "Off", NK_UI_STR(ADAPTER_HDR_DESCRIPTION)},
     {NK_UI_STR(ADAPTER_FAST_FORWARD_SPEED), "3x", NK_UI_STR(ADAPTER_FAST_FORWARD_DESCRIPTION)},
+    {"Smooth lines", "Off",
+     "Ace only. Above 1x, slanted lines are drawn without steps. Save pictures show it too."},
+    {"Sharp game text", "Off",
+     "Sharper text when the render scale is above 1x. Some soft shapes may get double edges."},
+    {"Sharper movies", "Off",
+     "Uses Anime4K or FSR 1 to make movies sharper."},
+    {"Movie captions", "Off", "Shows captions from captions.txt in your data folder."},
 };
 typedef char player_enhanced_fixture_matches_parts[
     sizeof(k_enhanced_parts) / sizeof(k_enhanced_parts[0]) == PLAYER_PART_COUNT ? 1 : -1];

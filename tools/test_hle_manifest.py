@@ -1476,6 +1476,24 @@ class LiveManifestTests(unittest.TestCase):
         }
         self.assertEqual(observed, expected)
 
+    def test_rtc_callback_and_alarm_imports(self) -> None:
+        dispatched = hle_manifest.selftest_dispatched_nids(hle_manifest.SELFTEST_C.read_text(encoding="utf-8"))
+        for nid, suffix in (
+            (0xFB3B18CD, "RegisterCallback"),
+            (0x6A676D2D, "UnregisterCallback"),
+            (0x81FCDA34, "IsAlarmed"),
+            (0xC2DDBEB5, "GetAlarmTick"),
+            (0x7D1FBED3, "SetAlarmTick"),
+        ):
+            with self.subTest(nid=hex(nid)):
+                row = self.regs[nid]
+                self.assertEqual(row["name"], "sceRtc" + suffix)
+                self.assertEqual(row["handler"], "h_Rtc" + suffix)
+                self.assertIn(nid, dispatched)
+                self.assertEqual(row["classification"], "dedicated")
+                self.assertEqual(row["status"], "partial")
+                self.assertIn("alarm", meta.HANDLER_LIMITATIONS[row["handler"]])
+
     def test_all_classifications_present(self) -> None:
         classes = {r["classification"] for r in self.manifest["registrations"]}
         self.assertEqual(classes, {"dedicated", "fake_success", "controlled_unsupported"})
@@ -1748,6 +1766,9 @@ class LiveManifestTests(unittest.TestCase):
                 [
                     "tests/native/hle_thread_selftest.c:test_umd_io_console_model",
                     "docs/HARDWARE_ORACLE.md (PSP-UMDIO-001: io-dopen-0000..0005)",
+                    "PSPAutotests tests/io/directory/directory.expected (recorded on a PSP): a missing folder, named "
+                    "relative to the current one, answers 0x80010002",
+                    "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
                 ],
             ),
             0x27EB27B8: (
@@ -2135,6 +2156,19 @@ class LiveManifestTests(unittest.TestCase):
                 "tests/native/hle_thread_selftest.c:test_std_handles_measured",
             ],
         )
+
+    def test_mp3_low_level_comparisons_name_the_decoder_and_window(self) -> None:
+        # PPSSPP v2.0 sceMp3.cpp and SimpleAudioDec.cpp, JPCSP 00ac4d6daedd sceMp3.java.
+        for handler in ("h_Mp3LowLevelInit", "h_Mp3LowLevelDecode"):
+            with self.subTest(handler=handler):
+                evidence = " ".join(meta.HANDLER_EVIDENCE[handler])
+                self.assertIn("PPSSPP 0028f30d", evidence)
+                self.assertIn("JPCSP 00ac4d6daedd", evidence)
+                self.assertIn("not PSP-measured", meta.HANDLER_LIMITATIONS[handler])
+        decode = meta.HANDLER_LIMITATIONS["h_Mp3LowLevelDecode"]
+        self.assertIn("10000", decode)
+        self.assertIn("57.48.101", decode)
+        self.assertIn("0x80672001", decode)
 
     def test_panned_blocking_output_graduates_on_derived_evidence(self) -> None:
         """#341: sceAudioOutputPannedBlocking leaves the profile-zero list as partial, PPSSPP-derived."""
@@ -2718,11 +2752,8 @@ static uint32_t h_SynthReal(CpuState *s) {
                 # partial with that limitation recorded in tools/hle_registry_meta.py.
                 "0x64d4540e": "sceKernelReferThreadProfiler",
                 "0x8218b4dd": "sceKernelReferGlobalProfiler",
-                # A capability value, not a success status. The current model is PSP-1000;
-                # its literal zero remains visible to the mechanical detector.
-                "0xa85880d0": "scePowerCheckWlanCoexistenceClock",
             },
-            "only named exceptions may remain fake-success: compatibility results, profiler NULL results and the PSP-1000 capability",
+            "only the two profiler NULL results may remain fake-success",
         )
 
         unsupported = {
@@ -2776,7 +2807,12 @@ static uint32_t h_SynthReal(CpuState *s) {
              for r in manifest["registrations"] if r["name"] == "sceUmdGetErrorStat"],
             [("0x20628e6f", "sceUmdGetErrorStat", "dedicated", "compatibility")],
         )
-        self.assertEqual(len(fake), 3, "expected 3 fake_success registrations in the live census")
+        self.assertEqual(
+            [(r["nid"], r["classification"], r["status"])
+             for r in manifest["registrations"] if r["name"] == "scePowerCheckWlanCoexistenceClock"],
+            [("0xa85880d0", "dedicated", "partial")],
+        )
+        self.assertEqual(len(fake), 2, "expected 2 fake_success registrations in the live census")
 
 
 class ControlledRefusalDiagnosticTests(unittest.TestCase):
@@ -3531,7 +3567,8 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-DMAC-002", "PSP-DMAC-003",
                 "PSP-EXCEPTION-001", "PSP-FPU-001", "PSP-FPU-CC-001", "PSP-GE-001",
                 "PSP-GE-CONTROL-001", "PSP-GE-EXACT-001", "PSP-GE-EXACT-002", "PSP-GE-EXACT-006",
-                "PSP-GE-EXACT-008", "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
+                "PSP-GE-EXACT-008", "PSP-GE-FAMILY-001", "PSP-GE-FAMILY-002", "PSP-GE-FAMILY-003",
+                "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
                 "PSP-GE-OVERLAP-001", "PSP-GE-RASTER-001", "PSP-GE-RASTER-002",
                 "PSP-GE-RASTER-003", "PSP-GE-RASTER-004", "PSP-GE-RTT-001",
                 "PSP-GE-SAMPLE-001",
@@ -3566,7 +3603,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-UMDIO-001", "PSP-VFPU-BASICARITH-001", "PSP-VFPU-CCCMOV-001", "PSP-VFPU-CMP-001",
                 "PSP-VFPU-CONSTANTS-001", "PSP-VFPU-CONVERT-001", "PSP-VFPU-FORMS-001",
                 "PSP-VFPU-FORMS2-001", "PSP-VFPU-FUNNEL-001", "PSP-VFPU-MFVMTV-001", "PSP-VFPU-PREFIX-001",
-                "PSP-VFPU-PREFIX-002",
+                "PSP-VFPU-PREFIX-002", "PSP-VFPU-PREFIX-003",
                 "PSP-VFPU-QUADWB-001", "PSP-VFPU-RESERVED-001", "PSP-VFPU-ROUNDSEP-001", "PSP-VFPU-SORT-001",
                 "PSP-VFPU-TRANSCENDENTAL-001", "PSP-VFPU-UNMODELED-001", "PSP-VFPU-VUS2I-001", "PSP-VFPU-WIDEDOT-001",
                 "PSP-VFPU-WIDEROPS-001", "PSP-VRAM-MIRROR-001", "PSP-WAIT-001", "PSP-WAIT-KINDS-001",

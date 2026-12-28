@@ -1657,7 +1657,7 @@ static void test_download(void) {
         assert(net.request_count == refused + 1u && zip[0] == '\0');
         assert_nothing_left(expected_zip);
     }
-    /* The release file behind a proxy that asks for a sign-in: the offline card. */
+    /* The release file behind a proxy that asks for a sign-in: the same card as for the check. */
     memset(&net, 0, sizeof(net));
     add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
     add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
@@ -1667,7 +1667,7 @@ static void test_download(void) {
     net.answers[3].http_status = 407;
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), NULL, &error));
-    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && zip[0] == '\0');
+    assert(strcmp(error.code, "UPDATE_PROXY_SIGN_IN") == 0 && zip[0] == '\0');
     assert(strcmp(error.detail, "HTTP 407 (proxy sign-in)") == 0);
     assert_nothing_left(expected_zip);
     /* The four failures after which the player offers no release page, and no other. */
@@ -2136,6 +2136,14 @@ static bool scripted_get_once(void *context, const char *url, const char *user_a
     return true;
 }
 
+static bool offline_after_redirect(void *context, const char *url, const char *user_agent,
+                                   PackageHttpHop *hop) {
+    HopScript *script = (HopScript *)context;
+    const bool answered = scripted_get_once(context, url, user_agent, hop);
+    if (script->requests == 1u) nk_offline_force_for_test(true);
+    return answered;
+}
+
 static void script_hop(HopScript *script, int status, const char *location, const char *body) {
     assert(script->hop_count < 8);
     script->hops[script->hop_count].status = status;
@@ -2383,6 +2391,14 @@ static void test_redirect_rule(void) {
     assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
                                         &response));
     assert(script.requests == 1 && script.opened == 0 && script.closed == 0);
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 302, ASSET_HOST "offline", NULL);
+    script_hop(&script, 200, NULL, "should not be requested");
+    assert(!package_http_open_following(offline_after_redirect, &script, NULL, start,
+                                        UPDATE_HOSTS, &response));
+    assert(script.requests == 1 && script.closed == 1 &&
+           response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+    nk_offline_force_for_test(false);
 
     /* The update's own download on the rule: verified through GitHub's redirects to its
        asset host, and refused when one leaves the hosts. */
@@ -2437,6 +2453,8 @@ enum {
     T_CURLOPT_WRITEDATA = 10001,
     T_CURLOPT_URL = 10002,
     T_CURLOPT_USERAGENT = 10018,
+    T_CURLOPT_HTTPAUTH = 107,
+    T_CURLOPT_XOAUTH2_BEARER = 10220,
     T_CURLOPT_LOW_SPEED_LIMIT = 19,
     T_CURLOPT_LOW_SPEED_TIME = 20,
     T_CURLOPT_HEADERDATA = 10029,
@@ -2451,6 +2469,7 @@ enum {
     T_CURLOPT_WRITEFUNCTION = 20011,
     T_CURLOPT_HEADERFUNCTION = 20079,
     T_CURLINFO_RESPONSE_CODE = 0x200002,
+    T_CURLINFO_HTTP_CONNECTCODE = 0x200016,
     T_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T = 0x60000F,
     T_CURLPROTO_HTTPS = 2,
     T_CURLE_PARTIAL_FILE = 18,
@@ -2475,6 +2494,8 @@ typedef struct {
     int result;            /* the code the transfer ends with; 0: success */
     const char *trailer;   /* a header line that arrives after the body */
     bool stall;            /* no byte ever arrives */
+    size_t stall_after;    /* no body byte arrives after this many; 0: they all do */
+    long tunnel;           /* what a proxy answered to the request for a tunnel; 0: no proxy */
 } FakeCurlAnswer;
 
 typedef struct {
@@ -2499,13 +2520,17 @@ static struct {
     int refuse_option;           /* an option this libcurl does not take ... */
     int refuse_code;             /* ... and what it answers */
     int cancel_at_poll;          /* the wait during which a cancel arrives; 0: none */
+    bool cancel_at_stall;        /* the cancel arrives once the answer stalls instead */
     PackageHttpCancel *cancel;
+    bool *pressed;               /* set just before the cancel, as the page's Cancel does */
     bool no_length_info;         /* a libcurl older than the Content-Length query */
     bool raise_sigpipe;          /* its TLS library writes to a connection already closed */
     /* What the client did. */
     size_t requests;             /* transfers started */
     char urls[8][3200];
     char user_agent[200];
+    long auth;
+    char bearer[64];
     FakeCurlLong longs[160];
     size_t long_count;
     int easy_inits, easy_cleanups, multi_inits, multi_cleanups, removes;
@@ -2516,7 +2541,7 @@ static struct {
     FakeCurlWrite on_header, on_body;
     void *header_data, *body_data;
     const FakeCurlAnswer *answer;
-    bool live, paused, done, reported, trailer_sent;
+    bool live, paused, done, reported, trailer_sent, stalled;
     size_t header_offset, body_offset;
     long code;
     int result;
@@ -2574,6 +2599,8 @@ static int fake_curl_easy_setopt(void *easy, int option, ...) {
                      (const char *)pointer);
         } else if (option == T_CURLOPT_USERAGENT) {
             snprintf(g_curl.user_agent, sizeof(g_curl.user_agent), "%s", (const char *)pointer);
+        } else if (option == T_CURLOPT_XOAUTH2_BEARER) {
+            snprintf(g_curl.bearer, sizeof(g_curl.bearer), "%s", (const char *)pointer);
         } else if (option == T_CURLOPT_PROTOCOLS_STR) {
             g_curl.https_only = strcmp((const char *)pointer, "https") == 0;
         } else if (option == T_CURLOPT_HEADERDATA) {
@@ -2596,6 +2623,7 @@ static int fake_curl_easy_setopt(void *easy, int option, ...) {
             case T_CURLOPT_FOLLOWLOCATION: g_curl.follow = value; break;
             case T_CURLOPT_PROTOCOLS: g_curl.https_only = value == T_CURLPROTO_HTTPS; break;
             case T_CURLOPT_NOSIGNAL: assert(value == 1); break;
+            case T_CURLOPT_HTTPAUTH: g_curl.auth = value; break;
             /* WinHTTP's limits: 15 s to connect, 30 s without a byte. */
             case T_CURLOPT_CONNECTTIMEOUT_MS: assert(value == 15000); break;
             case T_CURLOPT_LOW_SPEED_LIMIT: assert(value == 1); break;
@@ -2615,6 +2643,8 @@ static int fake_curl_easy_getinfo(void *easy, int info, ...) {
     va_start(args, info);
     if (info == T_CURLINFO_RESPONSE_CODE) {
         *va_arg(args, long *) = g_curl.code;
+    } else if (info == T_CURLINFO_HTTP_CONNECTCODE) {
+        *va_arg(args, long *) = g_curl.answer ? g_curl.answer->tunnel : 0;
     } else if (info == T_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T) {
         long long *announced = va_arg(args, long long *);
         if (g_curl.no_length_info) code = T_CURLE_UNKNOWN_OPTION;
@@ -2703,7 +2733,7 @@ static int fake_curl_multi_add_handle(void *multi, void *easy) {
                                                            : NULL;
     g_curl.requests++;
     g_curl.live = true;
-    g_curl.paused = g_curl.done = g_curl.reported = g_curl.trailer_sent = false;
+    g_curl.paused = g_curl.done = g_curl.reported = g_curl.trailer_sent = g_curl.stalled = false;
     g_curl.header_offset = g_curl.body_offset = 0u;
     g_curl.code = 0;
     g_curl.result = 0;
@@ -2739,7 +2769,10 @@ static int fake_curl_multi_perform(void *multi, int *running) {
         *running = 0;
         return 0;
     }
-    if (answer->stall) return 0;
+    if (answer->stall) {
+        g_curl.stalled = true;
+        return 0;
+    }
     if (answer->headers[g_curl.header_offset]) {
         /* One header block for each call: an interim answer's, then the answer's own. */
         for (;;) {
@@ -2760,6 +2793,10 @@ static int fake_curl_multi_perform(void *multi, int *running) {
         return 0;
     }
     while (!g_curl.done && !g_curl.paused && g_curl.body_offset < answer->body_size) {
+        if (answer->stall_after && g_curl.body_offset >= answer->stall_after) {
+            g_curl.stalled = true;
+            return 0;
+        }
         fake_curl_write_chunk();
     }
     if (g_curl.paused) return 0;
@@ -2783,7 +2820,9 @@ static int fake_curl_multi_poll(void *multi, void *extra_fds, unsigned int extra
     assert(timeout_ms > 0 && timeout_ms <= 250);
     g_curl.polls++;
     assert(g_curl.polls < 1000);   /* a request that never ends */
-    if (g_curl.cancel_at_poll && g_curl.polls == g_curl.cancel_at_poll) {
+    if ((g_curl.cancel_at_poll && g_curl.polls == g_curl.cancel_at_poll) ||
+        (g_curl.cancel_at_stall && g_curl.stalled)) {
+        if (g_curl.pressed) *g_curl.pressed = true;
         package_http_cancel(g_curl.cancel);
     }
     return 0;
@@ -2922,16 +2961,193 @@ static void test_curl_binding(void) {
     {
         const PackageCurlApi *system_api = package_http_curl_system();
         assert(package_http_curl_system() == system_api);
+        /* #5663: whether this device can download is libcurl's answer on Linux, not whether the
+           build has a transport, which it always does there. */
 #if defined(__linux__) && !defined(__ANDROID__)
+        assert(package_builder_can_download() == (system_api != NULL));
         assert(package_builder_native_transport() != NULL);
         printf("[UPDATE_CHECK_TEST] this system's libcurl: %s\n",
                system_api ? "loaded" : "not installed");
 #else
         assert(system_api == NULL);
+        assert(package_builder_can_download() == (package_builder_native_transport() != NULL));
 #endif
     }
     printf("[UPDATE_CHECK_TEST] libcurl binding: PASS\n");
 }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+/* A library the loader can find: what a candidate name resolves to, and how it fails. */
+typedef struct {
+    const char *path;       /* the name looked for, in a folder every Linux build searches */
+    const char *resolved;   /* the file it names */
+    const char *lacks;      /* a function it does not have, or NULL */
+    int init_result;        /* what its curl_global_init answers */
+    bool will_not_open;     /* dlopen fails on it */
+} FakeLibrary;
+
+static struct {
+    const FakeLibrary *libraries;
+    size_t count;
+    const FakeLibrary *looked_up;
+    char asked[32][64];     /* each candidate, in the order it was looked for */
+    size_t asked_count;
+    char steps[512];        /* what was opened, started and closed, in order */
+} g_loader;
+
+static void fake_loader_step(const char *step, const char *resolved) {
+    size_t used = strlen(g_loader.steps);
+    int written = snprintf(g_loader.steps + used, sizeof(g_loader.steps) - used, "%s %s; ", step,
+                           strrchr(resolved, '/') + 1);
+    assert(written > 0 && (size_t)written < sizeof(g_loader.steps) - used);
+}
+
+static bool fake_loader_resolve(const char *path, char *resolved, size_t capacity) {
+    assert(g_loader.asked_count < sizeof(g_loader.asked) / sizeof(g_loader.asked[0]));
+    snprintf(g_loader.asked[g_loader.asked_count++], sizeof(g_loader.asked[0]), "%s", path);
+    for (size_t i = 0; i < g_loader.count; i++) {
+        if (strcmp(g_loader.libraries[i].path, path) == 0) {
+            snprintf(resolved, capacity, "%s", g_loader.libraries[i].resolved);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void *fake_loader_open(const char *path) {
+    for (size_t i = 0; i < g_loader.count; i++) {
+        if (strcmp(g_loader.libraries[i].resolved, path) != 0) continue;
+        fake_loader_step(g_loader.libraries[i].will_not_open ? "refuse" : "open", path);
+        return g_loader.libraries[i].will_not_open ? NULL : (void *)&g_loader.libraries[i];
+    }
+    assert(!"a file no candidate resolves to was opened");
+    return NULL;
+}
+
+static int fake_loader_global_init(long flags) {
+    assert(flags == 3);   /* CURL_GLOBAL_DEFAULT */
+    fake_loader_step("start", g_loader.looked_up->resolved);
+    return g_loader.looked_up->init_result;
+}
+
+static void *fake_loader_lookup(void *library, const char *symbol) {
+    g_loader.looked_up = (const FakeLibrary *)library;
+    if (strcmp(symbol, "curl_global_init") == 0) {
+        FakeCurlFunction function = (FakeCurlFunction)fake_loader_global_init;
+        void *address;
+        memcpy(&address, &function, sizeof(address));
+        return g_loader.looked_up->lacks && strcmp(g_loader.looked_up->lacks, symbol) == 0
+                   ? NULL : address;
+    }
+    return fake_curl_lookup((void *)g_loader.looked_up->lacks, symbol);
+}
+
+static int fake_loader_close(void *library) {
+    fake_loader_step("close", ((const FakeLibrary *)library)->resolved);
+    return 0;
+}
+
+/* Runs the loader over the given libraries: whether it kept one, with its steps in
+   g_loader.steps. One it kept is bound whole; otherwise nothing is left bound. */
+static bool fake_loader_run(const FakeLibrary *libraries, size_t count) {
+    static const PackageCurlOpener opener = { fake_loader_resolve, fake_loader_open,
+                                              fake_loader_lookup, fake_loader_close };
+    PackageCurlApi api;
+    PackageCurlApi none;
+    bool loaded;
+    memset(&none, 0, sizeof(none));
+    memset(&api, 0xa5, sizeof(api));
+    memset(&g_loader, 0, sizeof(g_loader));
+    g_loader.libraries = libraries;
+    g_loader.count = count;
+    loaded = package_http_curl_load(&api, &opener);
+    if (loaded) assert(api.global_init == fake_loader_global_init && api.multi_poll);
+    else assert(memcmp(&api, &none, sizeof(api)) == 0);
+    return loaded;
+}
+
+/* #5166: the loader's own choices, over libraries that fail one way each. */
+static void test_curl_loader(void) {
+    FakeLibrary both[2] = {
+        { "/usr/lib/libcurl.so.4", "/usr/lib/libcurl.so.4.8.0", NULL, 0, false },
+        { "/usr/lib/libcurl-gnutls.so.4", "/usr/lib/libcurl-gnutls.so.4.8.0", NULL, 0, false },
+    };
+    const FakeLibrary good = both[0];
+    /* The first name is enough: the second is not looked for, and nothing is closed. */
+    assert(fake_loader_run(both, 2));
+    assert(strcmp(g_loader.steps, "open libcurl.so.4.8.0; start libcurl.so.4.8.0; ") == 0);
+    for (size_t i = 0; i < g_loader.asked_count; i++) {
+        assert(strstr(g_loader.asked[i], "/libcurl.so.4") != NULL);
+    }
+    /* Debian's name is the fallback. */
+    assert(fake_loader_run(&both[1], 1));
+    assert(strcmp(g_loader.steps, "open libcurl-gnutls.so.4.8.0; "
+                                  "start libcurl-gnutls.so.4.8.0; ") == 0);
+    /* The name decides before the folder: libcurl.so.4 in the last folder searched is taken
+       over the other name in an earlier one. */
+    {
+        static const FakeLibrary spread[] = {
+            { "/usr/lib64/libcurl-gnutls.so.4", "/usr/lib64/libcurl-gnutls.so.4.8.0", NULL, 0,
+              false },
+            { "/lib/libcurl.so.4", "/lib/libcurl.so.4.8.0", NULL, 0, false },
+        };
+        assert(fake_loader_run(spread, 2));
+        assert(strcmp(g_loader.steps, "open libcurl.so.4.8.0; start libcurl.so.4.8.0; ") == 0);
+    }
+    /* One that lacks a needed function is closed, never started, and the next is tried. */
+    for (size_t i = 0; i < FAKE_CURL_FUNCTIONS; i++) {
+        both[0].lacks = k_fake_curl[i].name;
+        assert(fake_loader_run(both, 2));
+        assert(strcmp(g_loader.steps, "open libcurl.so.4.8.0; close libcurl.so.4.8.0; "
+                                      "open libcurl-gnutls.so.4.8.0; "
+                                      "start libcurl-gnutls.so.4.8.0; ") == 0);
+    }
+    /* So is one that does not start. */
+    both[0] = good;
+    both[0].init_result = 2;   /* CURLE_FAILED_INIT */
+    assert(fake_loader_run(both, 2));
+    assert(strcmp(g_loader.steps, "open libcurl.so.4.8.0; start libcurl.so.4.8.0; "
+                                  "close libcurl.so.4.8.0; open libcurl-gnutls.so.4.8.0; "
+                                  "start libcurl-gnutls.so.4.8.0; ") == 0);
+    /* One the system will not open leaves nothing to close. */
+    both[0] = good;
+    both[0].will_not_open = true;
+    assert(fake_loader_run(both, 2));
+    assert(strcmp(g_loader.steps, "refuse libcurl.so.4.8.0; open libcurl-gnutls.so.4.8.0; "
+                                  "start libcurl-gnutls.so.4.8.0; ") == 0);
+    /* One that resolves outside the system's folders is never opened. */
+    both[0] = good;
+    both[0].resolved = "/opt/other/libcurl.so.4.8.0";
+    assert(fake_loader_run(both, 2));
+    assert(strcmp(g_loader.steps, "open libcurl-gnutls.so.4.8.0; "
+                                  "start libcurl-gnutls.so.4.8.0; ") == 0);
+    /* The last one fails too: closed, and there is no libcurl. A libcurl before 7.66.0 is
+       this case, since it has no curl_multi_poll (#5167). */
+    both[0] = good;
+    both[0].lacks = both[1].lacks = "curl_multi_poll";
+    assert(!fake_loader_run(both, 2));
+    assert(strcmp(g_loader.steps, "open libcurl.so.4.8.0; close libcurl.so.4.8.0; "
+                                  "open libcurl-gnutls.so.4.8.0; "
+                                  "close libcurl-gnutls.so.4.8.0; ") == 0);
+    both[0] = both[1] = good;
+    both[0].init_result = both[1].init_result = 2;
+    assert(!fake_loader_run(both, 1));
+    assert(strcmp(g_loader.steps, "open libcurl.so.4.8.0; start libcurl.so.4.8.0; "
+                                  "close libcurl.so.4.8.0; ") == 0);
+    /* With none installed every folder is searched for the first name, then for the second. */
+    assert(!fake_loader_run(NULL, 0));
+    assert(g_loader.steps[0] == '\0' && g_loader.asked_count >= 8 && g_loader.asked_count % 2 == 0);
+    for (size_t i = 0; i < g_loader.asked_count; i++) {
+        size_t half = g_loader.asked_count / 2;
+        const char *first = g_loader.asked[i % half];
+        size_t folder = (size_t)(strrchr(first, '/') - first);
+        assert(strcmp(g_loader.asked[i] + folder,
+                      i < half ? "/libcurl.so.4" : "/libcurl-gnutls.so.4") == 0);
+        assert(strncmp(g_loader.asked[i], first, folder) == 0);
+    }
+    printf("[UPDATE_CHECK_TEST] libcurl loader: PASS\n");
+}
+#endif
 
 static void test_curl_missing(const NkUpdateSigningKeys *keys, const char *downloads) {
     CurlTransport transport = curl_transport(NULL, NULL);
@@ -2950,7 +3166,10 @@ static void test_curl_missing(const NkUpdateSigningKeys *keys, const char *downl
     assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
                             &error));
     assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
-    assert(strcmp(error.title, "libcurl is missing") == 0);
+    assert(strcmp(error.title, "libcurl is missing or too old") == 0);
+    /* #5167: a libcurl is often installed and only too old, so the card says how new. */
+    assert(strstr(error.message, "libcurl, version 7.66 or newer") != NULL);
+    assert(strstr(error.message, "Install or update libcurl") != NULL);
     assert(strstr(error.message, "libcurl") && strstr(error.message, "release page"));
     /* libcurl is looked for once per run (curl_system_api), so only a restart finds a new copy. */
     assert(strstr(error.message, "restart Nakagawa") && !strstr(error.message, "try again"));
@@ -3015,6 +3234,84 @@ static void test_curl_check(const PackageCurlApi *api) {
     printf("[UPDATE_CHECK_TEST] check through libcurl: PASS\n");
 }
 
+/* Go offline (#4959): the one HTTPS client every internet feature uses. Nothing is asked for, a
+   request on its way ends at its next step, and once online again the same transport and the same
+   cancel work as before. */
+static void test_curl_offline(const PackageCurlApi *api) {
+    PackageHttpCancel *cancel = package_http_cancel_create();
+    CurlTransport transport = curl_transport(api, cancel);
+    PackageCurlClient client = { api, cancel, NULL };
+    PackageHttpResponse response;
+    PackageHttpHop hop;
+    unsigned char part[4];
+    size_t got = 0u;
+    FakeCurlAnswer *answer;
+    assert(cancel);
+    nk_offline_force_for_test(true);
+    fake_curl_reset();
+    assert(!curl_transport_open(&transport, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS, &response));
+    assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+    assert(!package_http_open_once(package_http_curl_get_once, &client, NULL, NK_UPDATE_RELEASES_URL,
+                                   NK_UPDATE_API_HOSTS, &response));
+    assert(strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+    assert(!package_http_curl_get_once(&client, NK_UPDATE_RELEASES_URL, "test", &hop));
+    assert(hop.refused && strcmp(hop.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+    assert(g_curl.easy_inits == 0 && g_curl.multi_inits == 0 && g_curl.requests == 0);
+    /* This host's own transport, where it has one, says the same before it looks for a client. */
+    if (package_builder_native_transport()) {
+        assert(!package_builder_native_transport()(NULL, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS,
+                                                   &response));
+        assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+        assert(!package_builder_native_transport_request(NULL, NK_UPDATE_RELEASES_URL,
+                                                         NK_UPDATE_API_HOSTS, "GET", NULL, NULL, 0u,
+                                                         &response));
+        assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+        assert(!package_builder_native_transport_get_following(
+            NULL, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS, &response));
+        assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+    }
+    /* Turned on while an answer is read: no more of it is taken. */
+    nk_offline_force_for_test(false);
+    fake_curl_reset();
+    answer = fake_curl_answer(OK_HEADERS, k_latest_release);
+    answer->chunk = 4u;
+    assert(curl_transport_open(&transport, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS, &response));
+    assert(response.read(response.context, part, sizeof(part), &got) && got > 0u);
+    nk_offline_force_for_test(true);
+    package_http_end_all();
+    got = 1u;
+    while (got > 0u && response.read(response.context, part, sizeof(part), &got)) {
+        assert(got <= sizeof(part));   /* at most what had already arrived */
+    }
+    assert(!response.read(response.context, part, sizeof(part), &got));
+    response.close(response.context);
+    assert_curl_idle();
+    /* Off again: nothing was used up. */
+    nk_offline_force_for_test(false);
+    fake_curl_reset();
+    (void)fake_curl_answer(OK_HEADERS, k_latest_release);
+    assert(curl_transport_open(&transport, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS, &response));
+    response.close(response.context);
+    assert(g_curl.requests == 1);
+    assert_curl_idle();
+    package_http_cancel_destroy(cancel);
+    printf("[UPDATE_CHECK_TEST] Go offline stops the HTTPS client: PASS\n");
+}
+
+/* The same gate in the call slots WinHTTP's requests go through, on every host. */
+static void test_offline_call_slot(void) {
+    int handle = 0;
+    PackageHttpCallSlot slot = { &handle, NULL, false };
+    PackageHttpCancel *cancel = package_http_cancel_create();
+    assert(cancel);
+    nk_offline_force_for_test(true);
+    assert(!package_http_call_begin(cancel, &slot) && !package_http_call_begin(NULL, &slot));
+    nk_offline_force_for_test(false);
+    assert(package_http_call_begin(cancel, &slot) && package_http_call_end(cancel, &slot));
+    package_http_cancel_destroy(cancel);
+    printf("[UPDATE_CHECK_TEST] Go offline and a request's calls: PASS\n");
+}
+
 static void test_latest_release_choice(void) {
     NkUpdateRelease release;
     NkUpdateError error;
@@ -3054,18 +3351,19 @@ static void test_latest_release_choice(void) {
         }
     }
     /* On any host's one-request client: 404 is "no releases" (GitHub's answer while the
-       repository has no full release), every other refusal the refused card (#5568), each
-       after one request with its answer closed. */
+       repository has no full release), 407 is the network's proxy asking for a sign-in (#5666), every
+       other refusal the refused card (#5568), each after one request with its answer closed. */
     {
-        static const int statuses[] = { 404, 403, 429, 500, 304 };
+        static const int statuses[] = { 404, 407, 403, 429, 500, 304 };
         for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
             memset(&script, 0, sizeof(script));
             script_hop(&script, statuses[i], NULL, "{\"message\":\"Not Found\"}");
             assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result,
                                     &error));
-            assert(strcmp(error.code, statuses[i] == 404 ? "UPDATE_NO_RELEASES"
-                                                         : "UPDATE_GITHUB_REFUSED") == 0);
-            if (statuses[i] != 404) {
+            assert(strcmp(error.code, statuses[i] == 404   ? "UPDATE_NO_RELEASES"
+                                      : statuses[i] == 407 ? "UPDATE_PROXY_SIGN_IN"
+                                                           : "UPDATE_GITHUB_REFUSED") == 0);
+            if (statuses[i] != 404 && statuses[i] != 407) {
                 assert(strstr(error.message, "GitHub answered") != NULL);
                 assert(strstr(error.message, "internet connection") == NULL);
             }
@@ -3075,7 +3373,7 @@ static void test_latest_release_choice(void) {
         memset(&script, 0, sizeof(script));
         script_hop(&script, 407, NULL, "proxy");
         assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result, &error));
-        assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+        assert(strcmp(error.code, "UPDATE_PROXY_SIGN_IN") == 0);
         assert(strcmp(error.detail, "HTTP 407 (proxy sign-in)") == 0);
         assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
     }
@@ -3088,7 +3386,24 @@ static bool curl_get(const PackageCurlApi *api, PackageHttpCancel *cancel, const
     PackageCurlClient client;
     client.api = api;
     client.cancel = cancel;
+    client.key = NULL;
     return package_http_curl_get_once(&client, url, user_agent, hop);
+}
+
+/* A scripted redirect, then a cancel before libcurl is asked for the address it named. */
+typedef struct {
+    HopScript script;
+    PackageCurlClient client;
+} RedirectThenCancel;
+
+static bool redirect_then_cancel(void *context, const char *url, const char *user_agent,
+                                 PackageHttpHop *hop) {
+    RedirectThenCancel *state = (RedirectThenCancel *)context;
+    if (state->script.requests == 0) {
+        return scripted_get_once(&state->script, url, user_agent, hop);
+    }
+    package_http_cancel(state->client.cancel);
+    return package_http_curl_get_once(&state->client, url, user_agent, hop);
 }
 
 static void test_curl_answers(const PackageCurlApi *api) {
@@ -3101,6 +3416,42 @@ static void test_curl_answers(const PackageCurlApi *api) {
     size_t got = 0;
     client.api = api;
     client.cancel = NULL;
+    client.key = NULL;
+    /* The keyed GET's client (#2810): the key as libcurl's own bearer option, for that request
+       only, redirects still not followed; a key that is no header value sends nothing. */
+    {
+        static const char *const bad_keys[] = { "", "two words", "a\r\nCookie: b" };
+        fake_curl_reset();
+        (void)fake_curl_answer("HTTP/1.1 302 Found\r\nLocation: https://example.com/a\r\n\r\n", NULL);
+        client.key = "synthetic-key";
+        assert(package_http_open_once(package_http_curl_get_once, &client, &options, url,
+                                      NK_UPDATE_DOWNLOAD_HOSTS, &response));
+        assert(response.http_status == 302 && g_curl.requests == 1 && g_curl.follow == 0);
+        assert(g_curl.auth == 64 && strcmp(g_curl.bearer, "synthetic-key") == 0);
+        assert(strstr(g_curl.urls[0], "synthetic-key") == NULL);
+        response.close(response.context);
+        assert_curl_idle();
+        for (size_t i = 0; i < sizeof(bad_keys) / sizeof(bad_keys[0]); i++) {
+            fake_curl_reset();
+            client.key = bad_keys[i];
+            assert(!package_http_curl_get_once(&client, url, NK_UPDATE_USER_AGENT, &hop));
+            assert(g_curl.requests == 0 && g_curl.bearer[0] == '\0');
+            assert(!package_builder_native_transport_get_with_key(
+                NULL, "https://example.com/", "example.com", bad_keys[i], &response));
+        }
+        client.key = NULL;
+        fake_curl_reset();
+        (void)fake_curl_answer(OK_HEADERS, "hello");
+        assert(package_http_curl_get_once(&client, url, NK_UPDATE_USER_AGENT, &hop));
+        assert(g_curl.auth == 0 && g_curl.bearer[0] == '\0');
+        hop.close(hop.context);
+        assert_curl_idle();
+        /* One host only, and the address must be on it. */
+        assert(!package_builder_native_transport_get_with_key(
+            NULL, "https://example.com/", "example.com;example.org", "k", &response));
+        assert(!package_builder_native_transport_get_with_key(
+            NULL, "https://example.org/", "example.com", "k", &response));
+    }
     /* A redirect's Location, however the server cased and spaced the header. */
     fake_curl_reset();
     (void)fake_curl_answer("HTTP/1.1 302 Found\r\nlOCATION: \t" ASSET_HOST "a  \r\n"
@@ -3113,9 +3464,11 @@ static void test_curl_answers(const PackageCurlApi *api) {
     /* An interim answer's Location is not the answer's. */
     fake_curl_reset();
     (void)fake_curl_answer("HTTP/1.1 103 Early Hints\r\nLocation: https://example.com/early\r\n"
-                           "\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "hello");
+                           "Content-Type: text/html\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
+                           "content-type: application/json; charset=utf-8\r\n\r\n", "hello");
     assert(curl_get(api, NULL, url, NK_UPDATE_USER_AGENT, &hop));
     assert(hop.status == 200 && hop.location == NULL);
+    assert(strcmp(hop.media_type, "application/json; charset=utf-8") == 0);
     assert(hop.has_content_length && hop.content_length == 5u);
     assert(hop.read(hop.context, bytes, sizeof(bytes), &got) && got == 5u);
     assert(memcmp(bytes, "hello", 5u) == 0);
@@ -3190,7 +3543,29 @@ static void test_curl_answers(const PackageCurlApi *api) {
         (void)fake_curl_answer(OK_HEADERS, "hello");
         assert(!package_http_open_following(package_http_curl_get_once, &client, &options, url,
                                             UPDATE_HOSTS, &response));
-        assert(g_curl.requests == 1 && response.refused != NULL);
+        assert(g_curl.requests == 1);
+        /* #5540: the first request was sent, so the redirect failed and nothing says "refused". */
+        assert(response.refused == NULL && response.http_status == 302 &&
+               response.failure == NULL && response.read == NULL);
+        assert_curl_idle();
+        /* A first address libcurl does not take is still refused: nothing was sent. */
+        fake_curl_reset();
+        assert(!package_http_open_following(package_http_curl_get_once, &client, &options,
+                                            DOWNLOAD "v0.0.2/a b", UPDATE_HOSTS, &response));
+        assert(g_curl.requests == 0 && response.refused != NULL && response.http_status == 0);
+        /* A cancel between hops cannot undo the first request. */
+        RedirectThenCancel cancelled;
+        memset(&cancelled, 0, sizeof(cancelled));
+        cancelled.client = client;
+        cancelled.client.cancel = package_http_cancel_create();
+        assert(cancelled.client.cancel != NULL);
+        script_hop(&cancelled.script, 302, ASSET_HOST "a", NULL);
+        assert(!package_http_open_following(redirect_then_cancel, &cancelled, &options, url,
+                                            UPDATE_HOSTS, &response));
+        assert(cancelled.script.requests == 1 && g_curl.requests == 0);
+        assert(!response.refused && !response.http_status && !response.read);
+        assert(response.failure && strcmp(response.failure, "the request was cancelled") == 0);
+        package_http_cancel_destroy(cancelled.client.cancel);
         assert_curl_idle();
     }
     /* The single request of the other features: no redirect is followed, and whatever
@@ -3258,6 +3633,30 @@ static void test_curl_failures(const PackageCurlApi *api) {
     assert(response.failure && strcmp(response.failure, T_TLS_FAILURE_WORDS) == 0);
     assert(response.http_status == 0 && response.refused == NULL && response.read == NULL);
     assert_curl_idle();
+    /* A proxy that asks for a sign-in refuses the tunnel, which libcurl reports as an error and no
+       status of the request (#5666): the card names the proxy, and the caller gets the 407. Any
+       other answer of a proxy is no connection. */
+    {
+        static const long tunnels[] = {407, 403, 0};
+        for (size_t i = 0; i < sizeof(tunnels) / sizeof(tunnels[0]); i++) {
+            const bool asks = tunnels[i] == 407;
+            fake_curl_reset();
+            answer = fake_curl_answer(NULL, NULL);
+            answer->result = T_CURLE_OPERATION_TIMEDOUT;
+            answer->tunnel = tunnels[i];
+            assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
+                                    &error));
+            assert(strcmp(error.code, asks ? "UPDATE_PROXY_SIGN_IN" : "UPDATE_OFFLINE") == 0);
+            assert_curl_idle();
+            fake_curl_reset();
+            answer = fake_curl_answer(NULL, NULL);
+            answer->result = T_CURLE_OPERATION_TIMEDOUT;
+            answer->tunnel = tunnels[i];
+            assert(!curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
+            assert(response.http_status == (asks ? 407 : 0) && response.failure != NULL);
+            assert_curl_idle();
+        }
+    }
     /* The answer stops after its headers (a timeout): the read fails, it does not end. */
     fake_curl_reset();
     answer = fake_curl_answer(OK_HEADERS, "[");
@@ -3359,6 +3758,31 @@ static void test_curl_failures(const PackageCurlApi *api) {
     printf("[UPDATE_CHECK_TEST] libcurl failures: PASS\n");
 }
 
+/* What makes Cancel on the page end a stalled request of the system's own connection: the job's
+   cancel is handed on to it. Nothing is asked for here. */
+static void test_native_transport_gets_the_cancel(void) {
+    PackageHttpCancel *cancel = package_http_cancel_create();
+    PackageHttpOptions given, native;
+    void *context = &given;
+    assert(cancel != NULL);
+    memset(&given, 0, sizeof(given));
+    memset(&native, 0xa5, sizeof(native));
+    given.cancel = cancel;
+    assert(nk_update_transport(NULL, &context, &native) == package_builder_native_transport());
+    assert(context == &native && native.cancel == cancel);
+    assert(strcmp(native.user_agent, NK_UPDATE_USER_AGENT) == 0);
+    /* A check nobody can cancel. */
+    context = NULL;
+    assert(nk_update_transport(NULL, &context, &native) == package_builder_native_transport());
+    assert(context == &native && native.cancel == NULL);
+    /* A caller's own transport keeps its own context. */
+    context = cancel;
+    assert(nk_update_transport(curl_transport_open, &context, &native) == curl_transport_open);
+    assert(context == cancel);
+    package_http_cancel_destroy(cancel);
+    printf("[UPDATE_CHECK_TEST] the system's connection gets the cancel: PASS\n");
+}
+
 static void test_curl_cancel(const PackageCurlApi *api) {
     static const char url[] = DOWNLOAD "v0.0.2/file";
     PackageHttpCancel *cancel = package_http_cancel_create();
@@ -3377,6 +3801,9 @@ static void test_curl_cancel(const PackageCurlApi *api) {
     fake_curl_answer(OK_HEADERS, "hello")->stall = true;
     assert(!curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
     assert(g_curl.requests == 1 && g_curl.polls == 3 && response.read == NULL);
+    /* Named as WinHTTP's transport names it (#5168). It may have been sent, so it is no refusal. */
+    assert(response.failure && strcmp(response.failure, "the request was cancelled") == 0);
+    assert(response.refused == NULL && response.http_status == 0);
     assert_curl_idle();
     /* Once cancelled, nothing more is sent. */
     fake_curl_reset();
@@ -3385,6 +3812,35 @@ static void test_curl_cancel(const PackageCurlApi *api) {
     assert(response.refused && strcmp(response.refused, "refused: the request was canceled") == 0);
     assert(g_curl.easy_inits == 0 && g_curl.requests == 0);
     package_http_cancel_destroy(cancel);
+    /* The same for the single request of the other features, and when the connection fails in
+       the moment the cancel arrives. A failure without a cancel keeps libcurl's words. */
+    for (int i = 0; i < 3; i++) {
+        PackageCurlClient client;
+        PackageHttpOptions options = { NK_UPDATE_USER_AGENT, NULL };
+        cancel = package_http_cancel_create();
+        assert(cancel != NULL);
+        client.api = api;
+        client.cancel = options.cancel = cancel;
+        client.key = NULL;
+        fake_curl_reset();
+        g_curl.cancel = cancel;
+        g_curl.cancel_at_poll = i < 2 ? 1 : 0;
+        answer = fake_curl_answer(i == 0 ? OK_HEADERS : "HTTP/1.1 103 Early Hints\r\n\r\n", NULL);
+        answer->stall = i == 0;
+        answer->result = i == 0 ? 0 : T_CURLE_OPERATION_TIMEDOUT;
+        assert(!package_http_open_once(package_http_curl_get_once, &client, &options, url,
+                                       UPDATE_HOSTS, &response));
+        assert(g_curl.requests == 1 && response.read == NULL);
+        if (i < 2) {
+            assert(response.failure && strcmp(response.failure, "the request was cancelled") == 0);
+            assert(response.refused == NULL);
+        } else {
+            assert(response.refused == NULL && response.failure &&
+                   strcmp(response.failure, "Timeout was reached") == 0);
+        }
+        assert_curl_idle();
+        package_http_cancel_destroy(cancel);
+    }
     /* A cancel while the body is read ends the read, and the close gives everything back. */
     cancel = package_http_cancel_create();
     assert(cancel != NULL);
@@ -3417,6 +3873,20 @@ static FakeCurlAnswer *curl_download_script(const char *signature, const char *s
     (void)fake_curl_answer(OK_HEADERS, signature);
     (void)fake_curl_answer(OK_HEADERS, signature_pq);
     return fake_curl_answer(OK_HEADERS, "hello");
+}
+
+/* The page's half of a download: whether Cancel was pressed, and how often the download asked. */
+typedef struct {
+    bool pressed;
+    int asked;
+} PageCancel;
+
+static bool page_progress(void *context, uint64_t received, uint64_t expected) {
+    PageCancel *page = (PageCancel *)context;
+    (void)received;
+    (void)expected;
+    page->asked++;
+    return !page->pressed;
 }
 
 static void test_curl_download(const PackageCurlApi *api) {
@@ -3539,17 +4009,61 @@ static void test_curl_download(const PackageCurlApi *api) {
     assert(strcmp(error.code, "UPDATE_DOWNLOAD_CANCELLED") == 0 && stops == 1);
     assert_nothing_left(expected_zip);
     assert_curl_idle();
+    /* #5211: the same while the connection stalls, before the first byte of any of the four
+       requests and in the middle of the file. The cancel ends the wait itself, within one short
+       wait of it, and the page says canceled, not that GitHub was not reached. */
+    for (size_t stalled = 0; stalled < 5; stalled++) {
+        PackageHttpCancel *cancel = package_http_cancel_create();
+        CurlTransport cancellable = curl_transport(api, cancel);
+        PageCancel page = { false, 0 };
+        assert(cancel != NULL);
+        file = curl_download_script(signature, signature_pq);
+        file->chunk = 1u;
+        if (stalled < 4) g_curl.answers[stalled].stall = true;
+        else file->stall_after = 2u;
+        g_curl.cancel = cancel;
+        g_curl.cancel_at_stall = true;
+        g_curl.pressed = &page.pressed;
+        assert(!nk_update_download(curl_transport_open, &cancellable, &release, &signer.keys,
+                                   downloads, page_progress, &page, zip, sizeof(zip), NULL,
+                                   &error));
+        assert(page.pressed && page.asked == (stalled < 4 ? 1 : 3));
+        assert(strcmp(error.code, "UPDATE_DOWNLOAD_CANCELLED") == 0);
+        assert(strcmp(error.title, "Download canceled") == 0);
+        assert(g_curl.requests == (stalled < 4 ? stalled + 1u : 4u) && zip[0] == '\0');
+        assert_nothing_left(expected_zip);
+        assert_curl_idle();
+        package_http_cancel_destroy(cancel);
+    }
+    /* A connection lost with no Cancel is still GitHub not reached. */
+    {
+        PageCancel page = { false, 0 };
+        file = curl_download_script(signature, signature_pq);
+        file->result = T_CURLE_OPERATION_TIMEDOUT;
+        assert(!nk_update_download(curl_transport_open, &transport, &release, &signer.keys,
+                                   downloads, page_progress, &page, zip, sizeof(zip), NULL,
+                                   &error));
+        assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && page.asked == 2);
+        assert_nothing_left(expected_zip);
+        assert_curl_idle();
+    }
     printf("[UPDATE_CHECK_TEST] download through libcurl: PASS\n");
 }
 
 static void test_linux_transport(void) {
     PackageCurlApi api;
     test_curl_binding();
+#if defined(__linux__) && !defined(__ANDROID__)
+    test_curl_loader();
+#endif
     assert(package_http_curl_bind(&api, fake_curl_lookup, NULL));
     test_latest_release_choice();
     test_curl_check(&api);
+    test_curl_offline(&api);
+    test_offline_call_slot();
     test_curl_answers(&api);
     test_curl_failures(&api);
+    test_native_transport_gets_the_cancel();
     test_curl_cancel(&api);
     test_curl_download(&api);
 }
@@ -3903,6 +4417,212 @@ static void test_interrupted_install_staging(void) {
     }
 #endif
     printf("[UPDATE_CHECK_TEST] interrupted install staging: PASS\n");
+}
+
+/* The computer of nk_update_move_staging: refuses the first `mark_refusals` removals of the mark
+   and the first `refusals` renames, then does them. */
+typedef struct {
+    const char *staging;
+    const char *mark;
+    unsigned refusals;
+    int error;
+    const char *appears;   /* a folder that is there once a rename was refused, or NULL */
+    unsigned renames, pauses, waited_ms;
+    unsigned mark_refusals, removals;
+} MoveFixture;
+
+#define MOVE_FIXTURE_HELD 32
+#define MOVE_FIXTURE_OTHER 17
+
+static int move_fixture_remove(void *context, const char *path, int *os_error) {
+    MoveFixture *fixture = (MoveFixture *)context;
+    assert(strcmp(path, fixture->mark) == 0);
+    if (++fixture->removals <= fixture->mark_refusals) {
+        *os_error = fixture->error;
+        return -1;
+    }
+    return nk_remove_utf8(path);
+}
+
+static int move_fixture_rename(void *context, const char *from, const char *to, int *os_error) {
+    MoveFixture *fixture = (MoveFixture *)context;
+    /* The folder that takes the new name never carries the mark. */
+    assert(strcmp(from, fixture->staging) == 0 && nk_platform_path_missing(fixture->mark));
+    if (++fixture->renames <= fixture->refusals) {
+        if (fixture->appears) assert(nk_platform_mkdir_p(fixture->appears));
+        *os_error = fixture->error;
+        return -1;
+    }
+    return nk_rename_utf8(from, to);
+}
+
+static bool move_fixture_held(void *context, int os_error) {
+    (void)context;
+    return os_error == MOVE_FIXTURE_HELD;
+}
+
+static void move_fixture_pause(void *context, unsigned milliseconds) {
+    MoveFixture *fixture = (MoveFixture *)context;
+    /* A player closed now leaves a folder the next install knows as its own. */
+    assert(nk_platform_file_exists(fixture->mark));
+    fixture->pauses++;
+    fixture->waited_ms += milliseconds;
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* Windows' own refusal, for a file in the folder that is let go in the second wait. */
+typedef struct {
+    FILE *file;
+    unsigned removals, renames, pauses;
+} MoveHeldFile;
+
+static int move_held_remove(void *context, const char *path, int *os_error) {
+    int removed = nk_remove_utf8(path);
+    *os_error = removed == 0 ? 0 : nk_platform_last_os_error();
+    ((MoveHeldFile *)context)->removals++;
+    return removed;
+}
+
+static int move_held_rename(void *context, const char *from, const char *to, int *os_error) {
+    int moved = nk_rename_utf8(from, to);
+    *os_error = moved == 0 ? 0 : nk_platform_last_os_error();
+    ((MoveHeldFile *)context)->renames++;
+    return moved;
+}
+
+static bool move_held_held(void *context, int os_error) {
+    (void)context;
+    return nk_platform_os_error_is_held(os_error);
+}
+
+static void move_held_pause(void *context, unsigned milliseconds) {
+    MoveHeldFile *held = (MoveHeldFile *)context;
+    (void)milliseconds;
+    if (++held->pauses == 2u) {
+        fclose(held->file);
+        held->file = NULL;
+    }
+}
+#endif
+
+/* #5900: a program that holds a file of the new version for a moment does not fail the
+   install; one that never lets go, and any other error, does. */
+static void test_move_staging_waits(void) {
+    char sep = nk_platform_path_separator();
+    char staging[NATIVE_TEST_PATH_MAX + 64];
+    char target[NATIVE_TEST_PATH_MAX + 48];
+    char mark[NATIVE_TEST_PATH_MAX + 128];
+    char program[NATIVE_TEST_PATH_MAX + 96];
+    char moved[NATIVE_TEST_PATH_MAX + 64];
+    char moved_mark[NATIVE_TEST_PATH_MAX + 128];
+    NkUpdateError error;
+    MoveFixture fixture;
+    NkUpdateMoveHost host = {move_fixture_remove, move_fixture_rename, move_fixture_held,
+                             move_fixture_pause, &fixture};
+    snprintf(target, sizeof(target), "%s%cnakagawa-recomp-0.5.0-windows-x64",
+             native_test_get_root(), sep);
+    snprintf(staging, sizeof(staging), "%s.partial", target);
+    snprintf(mark, sizeof(mark), "%s%c%s", staging, sep, NK_UPDATE_STAGING_MARK);
+    snprintf(program, sizeof(program), "%s%cplayer.exe", staging, sep);
+    snprintf(moved, sizeof(moved), "%s%cplayer.exe", target, sep);
+    snprintf(moved_mark, sizeof(moved_mark), "%s%c%s", target, sep, NK_UPDATE_STAGING_MARK);
+
+    /* Held for two tries. */
+    assert(nk_update_claim_staging(staging, &error));
+    write_file(program);
+    fixture = (MoveFixture){staging, mark, 2u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u, 0u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_DONE);
+    assert(fixture.renames == 3u && fixture.pauses == 2u);
+    assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+    assert(nk_platform_path_missing(staging));
+    assert(nk_platform_remove_tree(target, NULL));
+
+    /* Held for good: a fixed number of tries, then the clean-up. */
+    assert(nk_update_claim_staging(staging, &error));
+    write_file(program);
+    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u, 0u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_FAILED);
+    assert(fixture.renames == NK_UPDATE_MOVE_TRIES);
+    assert(fixture.pauses == NK_UPDATE_MOVE_TRIES - 1u && fixture.waited_ms <= 10000u);
+    assert(nk_platform_path_missing(staging) && nk_platform_path_missing(target));
+
+    /* Any other error: one try, no wait. */
+    assert(nk_update_claim_staging(staging, &error));
+    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_OTHER, NULL, 0u, 0u, 0u, 0u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_FAILED);
+    assert(fixture.renames == 1u && fixture.pauses == 0u);
+    assert(nk_platform_path_missing(staging));
+
+    /* Access denied because the new folder's name is taken: waiting would not help. */
+    assert(nk_update_claim_staging(staging, &error));
+    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_HELD, target, 0u, 0u, 0u, 0u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_FAILED);
+    assert(fixture.renames == 1u && fixture.pauses == 0u);
+    assert(nk_platform_path_missing(staging) && nk_platform_dir_exists(target));
+    assert(nk_platform_remove_tree(target, NULL));
+
+    /* The mark itself held from the first try on: waited for like any other file. */
+    assert(nk_update_claim_staging(staging, &error));
+    write_file(program);
+    fixture = (MoveFixture){staging, mark, 0u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u, 2u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_DONE);
+    assert(fixture.removals == 3u && fixture.renames == 1u && fixture.pauses == 2u);
+    assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+    assert(nk_platform_path_missing(staging));
+    assert(nk_platform_remove_tree(target, NULL));
+
+    /* The mark held for good: the same number of tries, and no rename. */
+    assert(nk_update_claim_staging(staging, &error));
+    fixture = (MoveFixture){staging, mark, 0u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u, 1000u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_MARK_LEFT);
+    assert(fixture.removals == NK_UPDATE_MOVE_TRIES && fixture.renames == 0u);
+    assert(fixture.pauses == NK_UPDATE_MOVE_TRIES - 1u);
+    assert(nk_platform_path_missing(staging) && nk_platform_path_missing(target));
+
+    /* The mark refused for another reason: one try, no wait. */
+    assert(nk_update_claim_staging(staging, &error));
+    fixture = (MoveFixture){staging, mark, 0u, MOVE_FIXTURE_OTHER, NULL, 0u, 0u, 0u, 1000u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_MARK_LEFT);
+    assert(fixture.removals == 1u && fixture.renames == 0u && fixture.pauses == 0u);
+    assert(nk_platform_path_missing(staging));
+
+#if defined(_WIN32) || defined(_WIN64)
+    /* The mark open in another handle that shares no deletion. */
+    {
+        MoveHeldFile held = {NULL, 0u, 0u, 0u};
+        NkUpdateMoveHost windows = {move_held_remove, move_held_rename, move_held_held,
+                                    move_held_pause, &held};
+        assert(nk_update_claim_staging(staging, &error));
+        write_file(program);
+        held.file = nk_fopen_utf8(mark, "rb");
+        assert(held.file != NULL);
+        assert(nk_update_move_staging(staging, target, &windows) == NK_UPDATE_MOVE_DONE);
+        assert(held.removals == 3u && held.renames == 1u && held.pauses == 2u);
+        assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+        assert(nk_platform_remove_tree(target, NULL));
+        printf("[UPDATE_CHECK_TEST] a held staging mark: PASS\n");
+    }
+    {
+        MoveHeldFile held = {NULL, 0u, 0u, 0u};
+        NkUpdateMoveHost windows = {move_held_remove, move_held_rename, move_held_held,
+                                    move_held_pause, &held};
+        assert(nk_update_claim_staging(staging, &error));
+        write_file(program);
+        held.file = nk_fopen_utf8(program, "rb");
+        assert(held.file != NULL);
+        assert(nk_update_move_staging(staging, target, &windows) == NK_UPDATE_MOVE_DONE);
+        assert(held.renames == 3u && held.pauses == 2u);
+        assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+        assert(nk_platform_remove_tree(target, NULL));
+    }
+#endif
+    /* This computer's own calls. */
+    assert(nk_update_claim_staging(staging, &error));
+    write_file(program);
+    assert(nk_update_move_staging(staging, target, NULL) == NK_UPDATE_MOVE_DONE);
+    assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+    assert(nk_platform_remove_tree(target, NULL));
+    printf("[UPDATE_CHECK_TEST] the new version's folder waits for a held file: PASS\n");
 }
 
 #if defined(_WIN32) || defined(_WIN64) || (defined(__linux__) && !defined(__ANDROID__))
@@ -4928,6 +5648,30 @@ static void test_linux_install(void) {
 }
 #endif
 
+/* #5211: with the native transport the caller's cancel reaches the request. Run only where no
+   libcurl can be used, so nothing is sent whatever this finds: a canceled request is refused
+   as canceled, before the missing libcurl is, and only then does the page say canceled. */
+static void test_native_cancel_reaches_the_request(void) {
+    PackageHttpOptions options = { NULL, package_http_cancel_create() };
+    TestSigner signer = test_key(TEST_SIGNER_LABEL);
+    NkUpdateRelease release = synthetic_release();
+    PageCancel page = { true, 0 };
+    NkUpdateCheckResult result;
+    NkUpdateError error;
+    char zip[64];
+    assert(package_http_curl_system() == NULL);
+    assert(options.cancel != NULL);
+    assert(!nk_update_check(NULL, NULL, &options, "0.1.0", &result, &error));
+    assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
+    package_http_cancel(options.cancel);
+    assert(!nk_update_check(NULL, NULL, &options, "0.1.0", &result, &error));
+    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+    assert(!nk_update_download(NULL, &options, &release, &signer.keys, "unused", page_progress,
+                               &page, zip, sizeof(zip), NULL, &error));
+    assert(strcmp(error.code, "UPDATE_DOWNLOAD_CANCELLED") == 0 && page.asked == 1);
+    package_http_cancel_destroy(options.cancel);
+}
+
 #ifdef NK_TEST_CURL_ORIGIN
 static const char k_curl_candidate[] = "/lib/libcurl.so.4";
 static const char k_curl_system_target[] = "/usr/lib/libcurl.so.4.8.0";
@@ -4985,11 +5729,17 @@ static void test_curl_resolved_origin(const char *origin) {
                "only the canonical system filename may reach dlopen");
     }
     assert(g_curl_candidate_resolutions == 1);
+    assert(package_builder_native_transport() != NULL && !package_builder_can_download());
     if (outside) {
         NkUpdateCheckResult result;
         NkUpdateError error;
         assert(!nk_update_check(NULL, NULL, NULL, "0.1.0", &result, &error));
         assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
+        /* The one code has two cards. Nothing is beside the executable here, so the card must
+           not ask for a file there to be removed (#5380). */
+        assert(strcmp(error.title, "libcurl is missing or too old") == 0);
+        assert(strstr(error.message, "beside the executable") == NULL);
+        test_native_cancel_reaches_the_request();
     }
     printf("[UPDATE_CHECK_TEST] resolved libcurl origin (%s): PASS\n", origin);
 }
@@ -5007,9 +5757,11 @@ int main(int argc, char **argv) {
         NkUpdateError error;
         /* Assert first so a regression that selects the real library cannot send a request. */
         assert(package_http_curl_system() == NULL);
+        assert(!package_builder_can_download());
         assert(!nk_update_check(NULL, NULL, NULL, "0.1.0", &result, &error));
         assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
         assert(strstr(error.title, "libcurl beside Nakagawa") != NULL);
+        test_native_cancel_reaches_the_request();
         printf("[UPDATE_CHECK_TEST] local libcurl refused before loading: PASS\n");
         return 0;
     }
@@ -5045,6 +5797,7 @@ int main(int argc, char **argv) {
     test_linux_transport();
     test_install_folder();
     test_interrupted_install_staging();
+    test_move_staging_waits();
 #if defined(_WIN32) || defined(_WIN64)
     test_install_listed_names();
     test_install_path_past_the_system_limit();

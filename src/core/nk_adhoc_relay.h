@@ -36,7 +36,7 @@
  * these fields to leave the PC: the disc ID, the nickname, the console profile's random MAC and
  * the group name in the lobby, and the game's own ad hoc packets with their MAC and port
  * addressing in the relay. Since #5842 (2026-12-23) the nickname carries Nakagawa's mark in Online
- * play (nk_relay_name_add_mark). */
+ * play (nk_relay_name_add_mark), and since #4952 (2026-12-23) the login carries the room tag below. */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -83,6 +83,30 @@ typedef enum NkLobbyOpcode {
 #define NK_LOBBY_S2C_DISCONNECT_SIZE 5u     /* opcode, peer id 4 */
 #define NK_LOBBY_S2C_CONNECT_BSSID_SIZE 7u  /* opcode, the group's BSSID 6 */
 #define NK_LOBBY_S2C_CHAT_SIZE 193u         /* opcode, message 64, nickname 128 */
+
+/* The room tag (#4952; this project's own, no part of the protocol): which Nakagawa built the game, so
+ * that Nakagawa players meet only in games of one build. The lobby's packets have fixed sizes and no
+ * spare field, and a server drops a client that sends any other size, so the tag takes the last bytes of
+ * LOGIN's nickname field, after the name's zero byte, where a program that does not know it reads
+ * nothing. PPSSPP's server and the original aemu server pass the whole field on in the CONNECT notice;
+ * aemu_postoffice's own lobby keeps only the name, so behind it nobody's tag is seen
+ * (docs/ONLINE_FEATURES.md has the revisions). A player with no tag is a PSP, PPSSPP, an older Nakagawa
+ * or one whose player has not agreed to send it.
+ * It says nothing of 60 FPS game logic or cheats: a game with either never logs in (#5841).
+ * The tag is a courtesy between honest players and proves nothing: a changed program can send
+ * any. One that arrives comes from a stranger: it is compared here and never shown, logged, or used
+ * as a path or a format. */
+#define NK_ROOM_TAG_BUILD_LEN 8u
+#define NK_ROOM_TAG_SIZE 12u /* "NKRT", build 8 */
+typedef struct NkRoomTag {
+    uint8_t build[NK_ROOM_TAG_BUILD_LEN]; /* all zero: not known */
+} NkRoomTag;
+/* Why a game does not see another player. */
+typedef enum NkRoomMismatch {
+    NK_ROOM_MATCH = 0,
+    NK_ROOM_OTHER_BUILD = 1,
+    NK_ROOM_TAGGED_ONLY = 2 /* the other has no tag, and this player plays only with those who do */
+} NkRoomMismatch;
 
 /* The checks PPSSPP's ad hoc server makes of a LOGIN packet (login_user_data), in its order:
  * product code, MAC, nickname. Each is false for NULL. */
@@ -131,6 +155,19 @@ size_t nk_lobby_connect(uint8_t out[NK_LOBBY_CONNECT_SIZE],
 /* A bare PING, SCAN or DISCONNECT. Returns 1, or 0 for any other opcode. */
 size_t nk_lobby_bare(uint8_t out[NK_LOBBY_BARE_SIZE], NkLobbyOpcode opcode);
 
+/* Exactly 16 lowercase hex digits into a tag's build. False, with build all zero, for anything
+ * else. */
+bool nk_room_tag_parse_build(const char *text, uint8_t build[NK_ROOM_TAG_BUILD_LEN]);
+/* Puts the tag into a nickname field. A name over 115 bytes leaves no room for the tag and the zero
+ * byte before it, so its end is cut, between two UTF-8 characters. */
+void nk_room_tag_put(uint8_t field[NK_RELAY_NICKNAME_LEN], const NkRoomTag *tag);
+/* The tag of a nickname field; false, with *tag all zero, when it carries none. */
+bool nk_room_tag_get(const uint8_t field[NK_RELAY_NICKNAME_LEN], NkRoomTag *tag);
+/* Whether this game plays with another; NULL is a player with no tag. Two tags match when their builds
+ * are the same and known. cross_play is this player's own choice ("Play with PSP and PPSSPP players"):
+ * true lets a player without a tag match any, false none. */
+NkRoomMismatch nk_room_tag_compare(const NkRoomTag *own, const NkRoomTag *other, bool cross_play);
+
 typedef struct NkLobbyEvent {
     NkLobbyOpcode kind;
     uint8_t group[NK_RELAY_GROUP_LEN];           /* SCAN: 8 bytes as sent, not terminated */
@@ -138,6 +175,10 @@ typedef struct NkLobbyEvent {
     uint8_t mac[NK_RELAY_MAC_LEN];               /* CONNECT: the member's MAC */
     char nickname[NK_RELAY_NICKNAME_LEN + 1u];   /* CONNECT, CHAT: the whole field, then a NUL */
     uint32_t peer_id;                            /* CONNECT, DISCONNECT: the server's id */
+    bool has_tag;                                /* CONNECT: the nickname field carries a room tag */
+    NkRoomTag tag;
+    NkRoomMismatch hidden;                       /* CONNECT_BSSID from a client with a room tag: why
+                                                  * it hides a player who was in the room first */
 } NkLobbyEvent;
 
 #define NK_LOBBY_NEED_MORE 0
@@ -149,6 +190,22 @@ typedef struct NkLobbyEvent {
  * server sent them, and the consumer validates MACs, nicknames, peer ids and group names
  * (nk_adhoc_relay.c, "Known limits for the wiring step"). */
 int nk_lobby_parse(const uint8_t *buf, size_t len, NkLobbyEvent *ev);
+
+/* Why a Local play host refuses a valid login (#5896). The lobby has no packet for it, so the host
+ * sends a CHAT before it closes the connection, as PPSSPP's server does for its own notices. Its
+ * text says the reason, which PPSSPP shows; the end of the message field, after the text's zero
+ * byte, carries it for this project's client. A client that knows neither reads the CHAT and finds
+ * the connection closed, as before. */
+typedef enum NkLobbyLoginRefusal {
+    NK_LOBBY_NOT_REFUSED = 0,
+    NK_LOBBY_REFUSED_SAME_ADDRESS = 1 /* another player in the room has this MAC */
+} NkLobbyLoginRefusal;
+/* The packet: a CHAT from "Nakagawa". Returns NK_LOBBY_S2C_CHAT_SIZE, or 0 (out untouched) for a
+ * reason that is not one. */
+size_t nk_lobby_login_refusal(uint8_t out[NK_LOBBY_S2C_CHAT_SIZE], NkLobbyLoginRefusal why);
+/* The reason a whole CHAT packet carries; NK_LOBBY_NOT_REFUSED for a player's chat, any other
+ * packet and a reason this version does not know. */
+NkLobbyLoginRefusal nk_lobby_login_refused(const uint8_t packet[NK_LOBBY_S2C_CHAT_SIZE]);
 
 /* ---- data relay (postoffice) --------------------------------------------------------------- */
 
@@ -184,7 +241,10 @@ bool nk_relay_parse_pdp_header(const uint8_t in[NK_RELAY_PDP_HEADER_SIZE],
                                uint8_t mac[NK_RELAY_MAC_LEN], uint16_t *port, uint32_t *size);
 
 /* What the server sends on a PTP listen connection for each incoming connect (the connector's
- * MAC and port), and once as the acknowledgement on a new connect or accept connection. */
+ * MAC and port), and once as the acknowledgement on a new connect or accept connection. The
+ * acknowledgement names the other end of the stream: to the connector the listener's MAC and port,
+ * to the acceptor the connector's, each as the client itself wrote them in its opening packet. The
+ * client refuses a stream whose acknowledgement names another (nk_adhoc_relay_client.c). */
 bool nk_relay_parse_ptp_connect(const uint8_t in[NK_RELAY_PTP_CONNECT_SIZE],
                                 uint8_t mac[NK_RELAY_MAC_LEN], uint16_t *port);
 

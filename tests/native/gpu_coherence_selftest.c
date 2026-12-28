@@ -196,7 +196,11 @@ static int validation_clean(void) {
  * as it would under a launcher's root; without it the harness turns the cache off, so a
  * selftest never reads or writes the user's cache folder.
  * `--dst-read snapshot|interlock` sets SR_GPU_DST_READ (#2109), which sdl3vk_init reads before it
- * makes the device. `--depth 32` turns Ace Mode on with the line's depth=32 (the 32-bit host depth
+ * makes the device. `--kill-variants 1` sets SR_GPU_KILL_VARIANTS (the discard-free pipelines, #2578).
+ * `--startup-check 1|fail` sets SR_GPU_STARTUP_CHECK; with fail the run checks only that the failed
+ * check left it to the software renderer.
+ * `--prewarm 1`, with `--pipeline-cache DIR`, sets SR_GPU_PREWARM (pipelines made ahead from DIR's list).
+ * `--depth 32` turns Ace Mode on with the line's depth=32 (the 32-bit host depth
  * buffer, #2051), and `--depth-ref PATH` sets SR_GPU_DEPTH_REF, the file host-depth writes in a
  * key-off run and compares against with the key on.
  * `--ssaa 2|4` turns Ace Mode on with that supersampling factor (#2073; it runs the host twin), and
@@ -204,7 +208,7 @@ static int validation_clean(void) {
  * it, a supersampled run at the same scale checks it). `--ssaa-budget-mb N`, `--ssaa-max-dim N` and
  * `--ssaa-expect F` force the size check's limits and name the factor ssaa-limit expects.
  * `--live-scale-ref PATH` sets SR_GPU_LIVE_SCALE_REF: the case live-scale-ref writes PATH.sN at each fixed
- * `--scale N`, and the case live-scale (always an Enhanced run) compares its changes of scale with them.
+ * `--scale N`, and the case live-scale (like live-scale-lost, -heavy, -slow, -last, -lower and -same, always an Enhanced run) compares its changes of scale with them.
  * `--init-fail` (with `--depth 32`) makes gegpu_init fail after every part is set up, runs no
  * cell, and checks that the Ace report found 32-bit depth never confirmed.
  * In the sharp game text build (SR_GPU_GLYPH_SELFTEST), `--glyphs on|off|absent` picks the Ace line's
@@ -215,6 +219,7 @@ static int validation_clean(void) {
  * renderer starts; `--soft-ref PATH` sets SR_GPU_SOFT_SHADOW_REF, the file the off run writes its
  * stock frames' hashes to and the others compare against; `--shadow-candidates V` sets
  * SR_ACE_SHADOW_CANDIDATES.
+ * `--smooth-lines on|off` turns Ace Mode on as an Ace run, with lines=smooth for on (smooth-lines).
  * `--tex-scale N` (2 to 6) puts texscale=N on the Ace line the run makes: texture scaling is the
  * launch line's key, and no variable turns it on. In the texture scaling build the line always
  * carries texscale (2 unless `--tex-scale` names another) and smart2d=on; in the coherence build
@@ -235,7 +240,7 @@ int main(int argc, char **argv) {
     unsigned long long ssaa_budget_mb = 0;
     unsigned ssaa_dim = 0;
     const char *glyphs_key = "on";
-    const char *soft_mode = NULL;
+    const char *soft_mode = NULL, *lines_mode = NULL;
     /* Only `--ace LINE` names an Ace line here: one inherited from the shell (the player's
      * SR_ACE) must not change the configuration a cell expects. */
     if (!set_env("SR_ACE", "unset")) return 2;
@@ -273,6 +278,14 @@ int main(int argc, char **argv) {
                 return 2;
             }
             soft_mode = argv[++i];
+            continue;
+        }
+        if (strcmp(argv[i], "--smooth-lines") == 0) {
+            if (i + 1 >= argc || (strcmp(argv[++i], "on") != 0 && strcmp(argv[i], "off") != 0)) {
+                fprintf(stderr, "gpu coherence selftest: --smooth-lines takes on or off\n");
+                return 2;
+            }
+            lines_mode = argv[i];
             continue;
         }
         if (strcmp(argv[i], "--authentic") == 0) { authentic = 1; continue; }
@@ -358,6 +371,9 @@ int main(int argc, char **argv) {
                          : strcmp(argv[i], "--ssaa-ref") == 0 ? "SR_GPU_SSAA_REF"
                          : strcmp(argv[i], "--live-scale-ref") == 0 ? "SR_GPU_LIVE_SCALE_REF"
                          : strcmp(argv[i], "--dst-read") == 0 ? "SR_GPU_DST_READ"
+                         : strcmp(argv[i], "--kill-variants") == 0 ? "SR_GPU_KILL_VARIANTS"
+                         : strcmp(argv[i], "--startup-check") == 0 ? "SR_GPU_STARTUP_CHECK"
+                         : strcmp(argv[i], "--prewarm") == 0 ? "SR_GPU_PREWARM"
                          : strcmp(argv[i], "--ace") == 0 ? "SR_ACE" : NULL;
         if (!name || i + 1 >= argc || !set_env(name, argv[++i])) {
             fprintf(stderr, "usage: gpu_coherence_selftest [--scale N] [--case scaled-upload|mip-lod]\n");
@@ -388,6 +404,7 @@ int main(int argc, char **argv) {
     (void)scene_hash;  /* read only in the sharp game text build */
     (void)glyphs_key;
     (void)soft_mode;   /* read only in the coherence build, not the mips or Ace filtering build */
+    (void)lines_mode;
     (void)twin_refusal;
     (void)twin_event_path;
     if (!host_mem_type_selection_ok()) return 1;
@@ -431,15 +448,23 @@ int main(int argc, char **argv) {
         }
     } else {
         char spec[192];
-        snprintf(spec, sizeof spec, "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=%s%s%s%s",
+        snprintf(spec, sizeof spec, "v1%s%s;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=%s%s%s%s",
+                 lines_mode ? ";tier=ace" : "", lines_mode && strcmp(lines_mode, "on") == 0 ? ";lines=smooth" : "",
                  twin_key && twin_key_on ? "on" : "off", depth_arg ? ";depth=32" : "",
                  ssaa_arg == 4 ? ";ssaa=4" : ssaa_arg == 2 ? ";ssaa=2" : "", tex_scale_key);
         const char *only = getenv("SR_GPU_COHERENCE_CASE");
-        const int live_scale = only && (strcmp(only, "live-scale") == 0 ||   /* an Enhanced run's own row */
-                                        strcmp(only, "live-scale-owed") == 0);
-        if ((twin_arg || twin_key || depth_arg || ssaa_arg || live_scale) && !authentic && !ace_init_spec(spec, NULL)) {
+        /* Every live-scale cell uses an Enhanced run, including the owed-frame and restart cells. */
+        const int live_scale = only && (strcmp(only, "live-scale") == 0 ||
+                                        strcmp(only, "live-scale-owed") == 0 ||
+                                        strcmp(only, "live-scale-heavy") == 0 ||
+                                        strcmp(only, "live-scale-slow") == 0 ||
+                                        strcmp(only, "live-scale-last") == 0 ||
+                                        strcmp(only, "live-scale-lower") == 0 ||
+                                        strcmp(only, "live-scale-same") == 0 ||
+                                        strcmp(only, "live-scale-lost") == 0);
+        if ((twin_arg || twin_key || depth_arg || ssaa_arg || lines_mode || live_scale) && !authentic && !ace_init_spec(spec, NULL)) {
             fprintf(stderr, "gpu coherence selftest: FAIL the Ace line for the host twin, depth=32, "
-                    "supersampling or live-scale was refused\n");
+                    "supersampling, smooth lines or live-scale was refused\n");
             free(arena);
             return 1;
         }
@@ -529,6 +554,15 @@ int main(int argc, char **argv) {
      * pipelines or Ace Mode resources) is the project's failure, not an environment skip. */
     const int gpu_started = gegpu_init();
 #ifdef SR_GPU_COHERENCE_SELFTEST
+    {
+        const char *check = getenv("SR_GPU_STARTUP_CHECK");
+        if (check && strcmp(check, "fail") == 0) {
+            const int ok = gegpu_selftest_startup_fail(gpu_started);
+            sdl3vk_shutdown();
+            free(arena);
+            return ok && validation_clean() ? 0 : 1;
+        }
+    }
     if (twin_refusal) {
         const int ok = gpu_started == (twin_refusal < 7) &&
                        gegpu_selftest_twin_refusal_check(twin_refusal, twin_event_path);

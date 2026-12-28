@@ -344,8 +344,11 @@ PROTECTED_EXTRA = frozenset({
     # tools/test_ci_trust_verdict.py computes that closure and fails when a file in it is not protected.
     # A new file in tools/ named like a standard-library module is protected too (``_shadows_stdlib``).
     ".gitattributes",
+    "assets/enhancement_package.schema.json",
+    "assets/title_manifest.schema.json",
     "tools/enhancement_package.py",
     "tools/history_audit.py",
+    "tools/json_schema_subset.py",
     "tools/lint_docs.py",
     "tools/modified_file_notice_audit.py",
     "tools/nk_core/__init__.py",
@@ -357,6 +360,7 @@ PROTECTED_EXTRA = frozenset({
     "tools/public_export.py",
     "tools/publication_policy.py",
     "tools/publish_audit.py",
+    "tools/title_manifest.py",
 })
 
 # Configuration a required gate reads from the candidate's own checkout, wherever it stands. The OSV job runs

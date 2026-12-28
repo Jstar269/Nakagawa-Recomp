@@ -31,7 +31,7 @@
     <string name="build_ended_text">Open Nakagawa to see how it went.</string>
     <!-- LauncherActivity, before Android's own prompt, at the moment the feature needs it. -->
     <string name="ask_notifications">Allow notifications to see the build\'s progress while Nakagawa is in the background; the build keeps going either way.</string>
-    <string name="ask_local_network">Local play connects to devices on your home network, which Android asks you to allow.</string>
+    <string name="ask_local_network">To play over your home network, Nakagawa needs Android\'s permission to connect to devices on it.</string>
     <string name="ask_continue">Continue</string>
     <string name="ask_not_now">Not now</string>
 </resources>

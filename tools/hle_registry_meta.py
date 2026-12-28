@@ -171,6 +171,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PPSSPP 0028f30da6784570264a41ef6cce1c3963692ea7 Core/HLE/sceMp3.cpp sceMp3LowLevelInit, a context under any caller-chosen handle number, replacing one already held there",
+            "JPCSP 00ac4d6daedd src/jpcsp/HLE/modules/sceMp3.java checkInitId: both low-level calls require a reserved handle",
             "tests/native/hle_thread_selftest.c:test_mp3_low_level",
         ],
         "limitation": "PPSSPP-derived, not PSP-measured. Takes any handle number without sceMp3InitResource and ignores its second argument, as the #2640 checklist asks; JPCSP instead requires a reserved handle 0 or 1. A low-level context does not count against the two reserved handles, and the stream and format calls answer its number as an unused one.",
@@ -179,10 +180,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PPSSPP 0028f30da6784570264a41ef6cce1c3963692ea7 Core/HLE/sceMp3.cpp sceMp3LowLevelDecode, one frame from at most 4096 source bytes into stereo s16, the bytes used and PCM bytes written, result 0",
-            "PPSSPP bundled FFmpeg b87f7c6d522d (libavcodec 57.24.102) libavcodec/mpegaudiodec_template.c decode_frame: leading zero bytes plus one frame are the bytes used; JPCSP 00ac4d6daedd Mp3Decoder.java agrees",
+            "PPSSPP v2.0 (30ac244e) Core/HLE/sceMp3.cpp and Core/HW/SimpleAudioDec.cpp: up to 4096 readable bytes, with the count depending on the decoder",
+            "PPSSPP bundled FFmpeg b87f7c6d522d (libavcodec 57.24.102) libavcodec/mpegaudiodec_template.c decode_frame: leading zero bytes plus one complete frame",
+            "JPCSP 00ac4d6daedd src/jpcsp/HLE/modules/sceMp3.java and src/jpcsp/media/codec/mp3/Mp3Decoder.java: input length, frame byte count and error handling",
             "tests/native/hle_thread_selftest.c:test_mp3_low_level",
         ],
-        "limitation": "PPSSPP-derived, not PSP-measured. Bytes used are the leading zero bytes plus the frame, as PPSSPP's bundled FFmpeg and JPCSP both report (a PPSSPP build on libavcodec 57.48.101 or later reports the whole window). A non-header start, too few bytes or an ID3v1 tag returns 0 with no PCM as in PPSSPP, where JPCSP returns 0x80672001. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).",
+        "limitation": "PPSSPP-derived, not PSP-measured. For a complete frame, the count includes leading zeros and the frame, as in PPSSPP's bundled FFmpeg and JPCSP. With libavcodec 57.48.101 or later, PPSSPP counts the whole input packet when it receives a frame. A bad header, fewer than four bytes after leading zeros or an ID3v1 tag gives 0 with no PCM here. JPCSP passes 10000 bytes to its decoder and returns 0x80672001 on decoder error. A frame running past the 4096-byte window stops by name. A reserved handle without low-level Init decodes with its own decoder. Bad pointers return -1, and the 4096 source bytes and 4608 PCM bytes must be mapped (runtime safety policy).",
     },
     "h_Mp3InitResource": {
         "status": "partial",
@@ -1148,7 +1151,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): 0 with the switch on",
             "tests/native/hle_thread_selftest.c:test_console_profile_identity",
         ],
-        "limitation": "answers 0 with the address of the console profile, never a real one's; the refusal of NULL or an unwritable output is not measured",
+        "limitation": "answers 0 with the profile address. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is unmeasured.",
     },
     "h_OpenPSIDGetOpenPSID": {
         "status": "partial",
@@ -1157,7 +1160,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "probe case hle-user-misc, row misc-psid (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): answers 0, writes 16 bytes and nothing behind them, the same both times; the bytes were not recorded",
             "tests/native/hle_thread_selftest.c:test_console_profile_identity",
         ],
-        "limitation": "answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's",
+        "limitation": "answers 0 with the 16 profile bytes. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is the runtime's.",
     },
     "h_NetTerm": {
         "status": "partial",
@@ -1815,8 +1818,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_psp_measured_power_battery_20261024",
             "PPSSPP 7fab97c05f9568b17ac79c235b945f568eaf6384 scePower.cpp (model-dependent capability)",
+            "docs.rs/pspsdk sys::power::scePowerCheckWlanCoexistenceClock and WlanCoexistenceClock",
         ],
-        "limitation": "returns the derived PSP-1000 capability value 0 for every model; later model selection is not implemented",
+        "limitation": "VSH uses the installed model (PSP-1000 or PSP-2000). Games keep the PSP-1000 limit.",
     },
     "h_PowerGetBatteryChargingStatus": {
         "status": "partial",
@@ -2829,8 +2833,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_umd_io_console_model",
             "docs/HARDWARE_ORACLE.md (PSP-UMDIO-001: io-dopen-0000..0005)",
+            "PSPAutotests tests/io/directory/directory.expected (recorded on a PSP): a missing folder, named relative to the current one, answers 0x80010002",
+            "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
         ],
-        "limitation": "the measured cells establish results and close outcomes for six fixed UMD/disc path calls only; directory contents/order, MS0 paths and general error precedence remain unmeasured (#341)",
+        "limitation": "the measured cells establish results and close outcomes for six fixed UMD/disc path calls only, and the recording a missing Memory Stick folder; a missing folder on another device and a name that is a file answer an unmeasured error, and directory contents/order and general error precedence remain unmeasured (#341)",
     },
     "h_CreateThread": {
         "status": "partial",
@@ -2873,9 +2879,13 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/io/stat/stat.expected (1a9e6c31, recorded on a PSP): an ms0 file reports mode 0x21ff attr 0x0020 and its size, a directory mode 0x11ff attr 0x0010, bytes [0..63] are written and st_private is left untouched",
+            "PSPAutotests tests/io/stat/stat.expected (1a9e6c31, recorded on a PSP): the ms0 volume root returns 0x80010016",
+            "PSP-3000 6.61, probe case hle-io-names (#5619, #5622): an ms0 folder or file named with a slash at the end returns 0x80010016",
             "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
+            "tests/native/hle_thread_selftest.c:test_folder_calls_agree_between_places",
+            "tests/native/hle_thread_selftest.c:test_ms0_open_results_and_stat",
         ],
-        "limitation": "only the Memory Stick host leg is held to the recorded shape; the PSP's ctime/atime/mtime are written as zero, the ms0 volume root (0x80010016 on a PSP) and the disc, data-archive and flash0 legs have no recorded stat cell, and the SceIoStat pointer is not validated (#341)",
+        "limitation": "Memory Stick timestamps use the console time zone. Creation falls back to modification time where no birth time is available. Disc, archive and flash0 dates remain unmeasured.",
     },
     "h_IoDread": {
         "status": "partial",
@@ -2883,8 +2893,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/io/directory/directory.expected (2ed7c9c5, recorded on a PSP): a bad descriptor returns 0x80020323; tests/io/stat/stat.expected (1a9e6c31): the listing reports the same mode and attr as sceIoGetstat",
             "tests/native/hle_thread_selftest.c:test_fd_namespace",
             "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
+            "tests/native/hle_thread_selftest.c:test_ms0_open_results_and_stat",
         ],
-        "limitation": "the PSP lists '.' and '..' (with a 4096-byte '..'), upper-cases 8.3 names and fills times; the runtime's listing order, size of directory entries, names' case and timestamps are not compared, d_private is zeroed where a PSP leaves the caller's pointer, st_private[0] carries the LBA, and only ms0:, fatms0: and device-less listings take the FAT mode/attr: disc0 and flash0 listings keep their 0x124 mode bits, which no cell measures (#341)",
+        "limitation": "Memory Stick listings start with dot entries below the root. Short-name case, folder sizes and the order of other names remain unverified. Disc and flash0 listings keep their unmeasured 0x124 permission bits.",
     },
     "h_GetThreadIdSched": {
         "status": "partial",
@@ -2916,7 +2927,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/io/file/rename.expected (59f23c04)",
             "tests/native/hle_thread_selftest.c:test_fd_namespace",
         ],
-        "limitation": "Missing sources return 0x80010002. Wildcards return 0x80010016 and ms0 to host0 returns 0x80020322. A folder on Linux and Android follows PSP-HLE-IO-NAMES-001. A file, and a folder on Windows, still moves to the new name's folder and may replace a file or keep its own name (#5620). Combined errors, interrupts and suspended dispatch are unmeasured.",
+        "limitation": "Missing sources return 0x80010002. Wildcards return 0x80010016 and ms0 to host0 returns 0x80020322. Files and folders take the last part of the new name in their own folder. An occupied name, including their own, returns 0x80010011 (PSP-HLE-IO-NAMES-001, #5620). Combined errors, interrupts and suspended dispatch are unmeasured.",
     },
     "h_IoMkdir": {
         "status": "complete",
@@ -2976,8 +2987,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_fd_namespace",
             "tests/native/hle_thread_selftest.c:test_io_open_async_notifies_later_callback",
+            "tests/native/hle_thread_selftest.c:test_ms0_open_results_and_stat",
         ],
-        "limitation": "open runs its host lookup at submission to return the PSP-visible fd, then completes as a pending request on the import-boundary service and notifies the fd's async callback; async timing and callback ordering are synthetic, not hardware-measured, and a failed open returns its error directly instead of an fd carrying it",
+        "limitation": "The host lookup runs at submission. Missing files, folders and exclusive-create collisions return their errors through the descriptor. Completion timing and callback order remain synthetic.",
     },
     "h_IoReadAsync": {
         "status": "partial",
@@ -3061,8 +3073,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_IoChdir": {
         "status": "partial",
-        "evidence": ["tests/native/hle_thread_selftest.c:test_io_async_and_path_imports"],
-        "limitation": "the modeled current directory is per-thread and resolves contained Memory Stick paths; PSP behavior for other devices is not established",
+        "evidence": [
+            "PSPAutotests tests/io/cwd/cwd.expected (recorded on a PSP): on ms0, '.', '..' and repeated slashes are resolved, and a missing folder is an error",
+            "tests/native/hle_thread_selftest.c:test_io_async_and_path_imports",
+            "tests/native/hle_thread_selftest.c:test_folder_calls_agree_between_places",
+        ],
+        "limitation": "the modeled current directory is per-thread; the disc and the unpacked files take the Memory Stick's rule for '.' and '..', and PSP behavior for other devices, and for a path that climbs above its device, is not established",
     },
     "h_IoSync": {
         "status": "partial",
@@ -3071,8 +3087,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_IoChstat": {
         "status": "partial",
-        "evidence": ["tests/native/hle_thread_selftest.c:test_io_async_and_path_imports"],
-        "limitation": "only the mode field is supported; attribute, size, and timestamp fields fail closed with IO_CHSTAT_NON_MODE_FIELDS",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_io_async_and_path_imports",
+            "tests/native/hle_thread_selftest.c:test_ms0_open_results_and_stat",
+        ],
+        "limitation": "Supports mode, read-only and hidden attributes, creation and modification times. Last access stays unchanged. A size-only Memory Stick request succeeds without resizing the file. Mixed size masks are unmeasured and refused. Linux and Android need user extended attributes to store creation time and hidden status.",
     },
     "h_Memset": {
         "status": "complete",
@@ -3300,7 +3319,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # accepted and refused reserve shapes listed in docs/HARDWARE_ORACLE.md.
     "h_AudioSRCChReserve": {
         "status": "partial",
-        "limitation": "PSP-HLE-AUDIO-SRC-001 measured slot checks, counts 0, 65 and 4096, 48000 Hz and formats 1 and 4. PSPAutotests tests/audio/output2/{reserve,frequency}.expected (59f23c04) shows 17..4111 ignoring bit 31, nine rates, 0 as 44100 Hz, 0x8026000a for bad rates and 0x80000104 for invalid formats except 4. Error precedence is unmeasured (#5800)",
+        "limitation": "PSP-HLE-AUDIO-SRC-001 measured a busy slot (0x80268002, including Output2), counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz and formats 1 (0x80000104) and 4 (0x80000003). PSPAutotests tests/audio/output2/{reserve,frequency}.expected (59f23c04) shows 17..4111 ignoring bit 31, nine rates, 0 as 44100 Hz, 0x8026000a for bad rates and 0x80000104 for invalid formats except 4. Error precedence is unmeasured (#5800)",
     },
     "h_AudioSRCChRelease": {
         "status": "partial",
@@ -3493,6 +3512,46 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # "Crash." comments), so the NULL edges have no firmware return code to
     # match; the runtime fails closed with SCE_KERNEL_ERROR_ILLEGAL_ADDR there
     # and the tests declare that as a product boundary, not an equivalence.
+    "h_RtcRegisterCallback": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
+            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+        ],
+        "limitation": "boot 456 found a taken slot. One free slot in a game and release on callback deletion are inferred. No alarm delivery",
+    },
+    "h_RtcUnregisterCallback": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
+            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+        ],
+        "limitation": "compares the UID only. Successful removal without cancelling a notification is inferred. No alarm delivery",
+    },
+    "h_RtcIsAlarmed": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
+            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+        ],
+        "limitation": "only the no-alarm state is measured",
+    },
+    "h_RtcGetAlarmTick": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
+            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+        ],
+        "limitation": "only the zero tick with no alarm is measured. An invalid pointer follows the other tick writers",
+    },
+    "h_RtcSetAlarmTick": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
+            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+        ],
+        "limitation": "setting an alarm and delivery are unmeasured and stop by name",
+    },
     "h_RtcGetCurrentTick": {
         "status": "complete",
         "evidence": [
@@ -4584,10 +4643,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_WaitSema": {
         "status": "partial",
         "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-WAIT-KINDS-001: cost-222-*, cost-333-*) 10 and 500 us",
             "docs/HARDWARE_ORACLE.md (PSP-WAIT-001: semaphore signal/cancel before deadline and late dispatch)",
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: semaphore count and wait results)",
         ],
-        "limitation": "the cited cells cover selected count, signal/cancel, and timeout outcomes; the arrival order on a FIFO semaphore follows PSPAutotests tests/threads/semaphores/fifo.expected, recorded on a PSP; invalid timeout pointers, negative counts, an arrival on a priority semaphore (attribute 0x100) that others wait on, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured",
+        "limitation": "SR_WAIT_TIMING=1 extends signal eligibility to the fitted timeout (unmeasured); the arrival order on a FIFO semaphore follows PSPAutotests tests/threads/semaphores/fifo.expected, recorded on a PSP; invalid timeout pointers, negative counts, an arrival on a priority semaphore (attribute 0x100) that others wait on, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured",
     },
     "h_WaitSemaCB": {
         "status": "partial",
@@ -4721,7 +4781,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sysparam_nickname_string",
             "tests/native/hle_thread_selftest.c:test_sysparam_nickname_from_launcher",
         ],
-        "limitation": "the nickname (id 1) copy with its NUL, which writes the string and its NUL only and nothing past them in the 128-byte field, and the short-buffer 0x80110102 refusal that writes nothing are measured; other string ids, a null buffer and len <= 0 return 0x80110103 without a measurement; the nickname is the registry value, by default the user-chosen SR_NICKNAME or the neutral \"Player\" (never derived from the OS), not the console's; the player's 32-byte cap is the project's setting limit (PPSSPP's Nickname editor also caps at 32), below the PSP's 128-byte field (127 characters and the NUL), and how long a nickname the PSP's own System Settings accepts is unmeasured",
+        "limitation": "The measured nickname read (id 1) writes only the string and NUL. A short buffer gets 0x80110102 and no write. Other ids, a null buffer and len <= 0 return 0x80110103 (unmeasured). The registry defaults to SR_NICKNAME if supplied, otherwise empty for VSH or \"Player\" for games. The player limits names to 32 bytes, as PPSSPP does. The PSP field holds 128 bytes including the NUL. The System Settings limit is unmeasured.",
     },
     "h_CtrlReadLatch": {
         "status": "partial",
@@ -4847,10 +4907,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_DelayThread": {
         "status": "partial",
         "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-WAIT-KINDS-001: cost-222-*, cost-333-*) 10 and 500 us",
             "docs/HARDWARE_ORACLE.md (PSP-KERNEL-002: delay-thread-zero)",
             "tests/native/hle_thread_selftest.c:test_delay_zero_probe_semantics",
         ],
-        "limitation": "a zero delay returning 0 without yielding to an equal-priority ready thread or dispatching a pending callback is measured; nonzero delays block for the modeled microsecond duration, whose rounding and wake latency are not measured (#325)",
+        "limitation": "a zero delay returning 0 without yielding to an equal-priority ready thread or dispatching a pending callback is measured; nonzero delays use the requested duration or an opt-in fit (SR_WAIT_TIMING=1, #6101), with wake order unmeasured (#325)",
     },
     "h_DelayThreadCB": {
         "status": "partial",
@@ -5160,15 +5221,16 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/videocodec_selftest.c:test_context_words",
             "tests/native/videocodec_selftest.c:test_reopen_after_release",
+            "tests/native/hle_thread_selftest.c:test_codec_setup_words",
         ],
-        "limitation": "words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and the later calls on a type 1 context are refused; other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures",
+        "limitation": "words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (zeroed context): type 0 writes +0 = 0x05100601, +8 = 1 and +24 = 0x8344 and returns 0; type 1 writes +0, +8 = 0x80000000 and +24 = 0x264C and returns 0x80628001, and retains the setup context. Type 1 decode, version, SEI and reopen are unmeasured. Other types are refused. A type 0 context the runtime already holds opens again and returns 0 (#2885): JPCSP-derived, not PSP-measured (jpcsp/jpcsp 00ac4d6daedd89c0492093ae83fb0d3d819af414, sceVideocodec.sceVideocodecOpen), logged once per run; the host decoder and picture state go while the ME memory and band buffers stay, a project rule no PSP cell measures",
     },
     "h_VideocodecInit": {
         "status": "partial",
         "evidence": [
             "tests/native/videocodec_selftest.c:test_context_words",
         ],
-        "limitation": "words synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture (type 0): writes +12 = +20 and +8 = 0 and nothing else",
+        "limitation": "PSP-VCODEC-001 boot 414 (captured only) clears +8 and writes +12 from +20, adding eight for type 1. No type 1 picture was decoded",
     },
     "h_VideocodecGetEDRAM": {
         "status": "partial",
@@ -5196,7 +5258,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/videocodec_selftest.c:test_teardown",
         ],
-        "limitation": "before any decode returns 0x806201FE and changes nothing (synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture; type 0); after a decode drops the host decoder and returns 0 (JPCSP, synthetic pending W-LLE-1); whether the PSP drains pending pictures is not measured",
+        "limitation": "before decode, boot 414 captured 0x806201FE for type 0 and 0 for type 1. After decode, dropping the host decoder is synthetic (JPCSP). Draining pictures is unmeasured",
     },
     "h_VideocodecDelete": {
         "status": "partial",
@@ -5273,8 +5335,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "tests/native/videocodec_selftest.c:test_audiocodec",
+            "tests/native/hle_thread_selftest.c:test_codec_setup_words",
         ],
-        "limitation": "codec 0x1000 (ATRAC3plus) only; the wrapper checks follow uofw, except that an in-range codec other than 0x1000 (0x1001-0x1005) is refused with 0x80000004, a project-chosen synthetic code (uofw goes on; the W-LLE-1 read returned 0 for 0x1001 and 0x1002, synthetic); every call writes +0 = 0x05100601 as uofw does; the words are synthetic, from a W-LLE-1 read that agrees with the PSP-VCODEC-001 capture, for the three halfwords at +40 it was given: 0x5C28 (+16 = 0x7BC0, +52 = 44100, +60 = 2, +64 = 0x2E8), 0x5C5C (+16 = 0x1F6C0, +52 = 48000, +60 = 7, +64 = 0x2E8), and 0 (0x807F00FD; +8 = 0x20F, +52 = 0x7D00, +64 = 8); any other halfword is refused",
+        "limitation": "PSP-VCODEC-001 boot 414 (captured only) gives +16 = 0x3de0 for 0x1001 and 0x3b68 for 0x1002. Later calls for both are refused. For 0x1000 the three recorded halfwords at +40 are 0x5C28, 0x5C5C and 0. Other values and codecs are refused",
     },
     "h_AudiocodecGetEDRAM": {
         "status": "partial",

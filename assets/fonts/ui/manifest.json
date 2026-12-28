@@ -153,6 +153,26 @@
       "license_file": "assets/fonts/ui/noto-sans-jp/OFL.txt",
       "license_sha256": "babcfe66c8a098b2fa279bc724a3a342f8124f77ce18941fbcc1bbb39823cded",
       "license_upstream_sha256": "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9"
+    },
+    {
+      "family": "Noto Sans KR",
+      "weight": 400,
+      "file": "assets/fonts/ui/noto-sans-kr/NotoSansKR-Regular.otf",
+      "size_bytes": 4644748,
+      "sha256": "69975a0ac8472717870aefeab0a4d52739308d90856b9955313b2ad5e0148d68",
+      "static": true,
+      "outlines": "cff",
+      "source_kind": "upstream-static",
+      "upstream_repository": "https://github.com/notofonts/noto-cjk",
+      "upstream_tag": "Sans2.004",
+      "upstream_commit": "523d033d6cb47f4a80c58a35753646f5c3608a78",
+      "upstream_path": "Sans/SubsetOTF/KR/NotoSansKR-Regular.otf",
+      "upstream_sha256": "69975a0ac8472717870aefeab0a4d52739308d90856b9955313b2ad5e0148d68",
+      "license_spdx": "OFL-1.1",
+      "license_file": "assets/fonts/ui/noto-sans-kr/OFL.txt",
+      "license_sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+      "license_upstream_path": "LICENSE",
+      "license_upstream_sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
     }
   ]
 }

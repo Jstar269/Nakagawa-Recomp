@@ -42,7 +42,7 @@ endif
 # ---------------------------------------------------------------------------
 # GENERIC TITLE CONTRACT (title-neutral, host-portable):
 #   GAME_NAME, GAME_ELF, GAME_BASE, GAME_ENTRY, GAME_EXTRA_ELFS, GAME_PSP_HEADER,
-#   TITLE_EXTRA_SPANS (extra executable span, at most one), BUILD_DIR,
+#   TITLE_EXTRA_SPANS (colon-separated lo,hi pairs), BUILD_DIR,
 #   FUNCS_PER_CHUNK, CODEGEN_PROFILE_ARG, etc., are all derived from a validated
 #   title manifest via tools/title_codegen_plan.py or TITLE_MANIFEST. Default
 #   values below are for a generic rebased ELF; Make does not infer title data.
@@ -391,11 +391,11 @@ endif
 endif
 # NK_APP_IDENTITY_KEY ("" for a default build) is what the identity stamps in mk/pipeline.mk
 # hold, so a changed identity rebuilds the player and the version resources.
-# The extracted HST archive tree has a title-specific extracted-data census
-# (HST: 56,672 files). The generic build has no census (0 = disabled); a
-# title-configured build carries the expectation via runtime_bindings
-# (expected_data_file_count) validated from the title manifest. See
-# tools/title_manifest.py, tools/title_runtime_config.py and docs/PORTING.md C-2.
+# An extracted-data file-count census is title data, not a Makefile define. The
+# generic build has no census (0 = disabled); a title manifest may set one through
+# runtime_bindings.expected_data_file_count, validated from the manifest. The
+# checked-in HST manifest sets none. See tools/title_manifest.py,
+# tools/title_runtime_config.py and docs/PORTING.md C-2.
 LDFLAGS ?= $(SDL3_LDFLAGS) $(if $(VULKAN_SDK),-L"$(VULKAN_SDK)/Lib" -L"$(VULKAN_SDK)/lib",)
 # Optional per-package linker map. Kept separate from LDFLAGS so package builds
 # can request it without replacing the SDK/library search paths.
@@ -924,7 +924,7 @@ PGD_CRYPTO_SRCS := src/core/nk_psp_crypto.c src/core/nk_psp_keystore.c \
                    src/core/nk_psp_builtin_keys.c src/core/nk_psp_aes.c \
                    src/core/nk_psp_sha1.c src/core/nk_psp_ec.c \
                    src/core/nk_psp_kirk.c src/core/nk_psp_amctrl.c
-ISO_BACKEND_SRC := src/rt/iso_public.c src/rt/iso_dir_walk.c
+ISO_BACKEND_SRC := src/rt/iso_public.c src/rt/iso_dir_walk.c src/rt/iso_mods.c
 AUDIO_BACKEND_SRC := src/rt/audio_sdl3.c
 ASSET_COPY_ARGS := -ExcludeOptionalFonts
 # `override` on purpose: a plain += is discarded when a caller passes CFLAGS on the command

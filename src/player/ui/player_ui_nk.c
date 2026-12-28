@@ -11,11 +11,14 @@
 #include "player_ui_music.h"
 #include "player_ui_snd0.h"
 #include "player_ui_sound.h"
+#include "player_ui_test.h"
 #include "iso_reader.h"
 #include "nk_adhoc_lan_host.h"
 #include "nk_adhoc_relay.h"
+#include "adhoc_servers.h"
 #include "nk_cheats.h"
 #include "nk_platform.h"
+#include "nk_psp_keystore.h"   /* nk_secure_zero */
 #include "nk_shared_helpers.h"
 #include "nk_portable.h"
 #include "nk_ui_input.h"
@@ -122,7 +125,11 @@ static const PlayerUiCompatibilityRecord s_compatibility_records[] = {
 };
 
 /* The backups the Saves dialog keeps (#1883), newest first. */
-#define PLAYER_UI_SAVES_LIST_CAP 64u
+#define PLAYER_UI_SAVES_LIST_CAP PLAYER_SAVES_PAGE_BACKUPS
+typedef char player_ui_saves_lines_match[PLAYER_UI_SAVES_UNIT_CAP == PLAYER_SAVES_PAGE_LINES ? 1 : -1];
+/* The page waits this long for its list before it is shown without: on an ordinary drive it is
+   there by then, and nothing flickers. */
+#define PLAYER_UI_SAVES_LIST_WAIT_MS 50u
 /* The graphics preset's note: room for both refusal paragraphs (player_app_graphics_preset_note). */
 #define PLAYER_UI_PRESET_NOTE_CAP 512
 
@@ -139,6 +146,7 @@ typedef struct PlayerUiInboxJob {
     NkInboxCopy copy;
     NkAndroidInboxReport previous;
     NkAndroidInboxReport report;
+    unsigned file_serial;      /* the exported files unpacked before this check started */
 } PlayerUiInboxJob;
 
 /* One look for saves an older Nakagawa wrote after the move (#5919). */
@@ -153,8 +161,64 @@ typedef struct {
 #endif
     PlayerOlderSavesCheck check;
 } PlayerUiOlderSavesJob;
+/* Copy to a folder: the private ZIP, made and read back on a worker. */
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+    SDL_AtomicInt percent;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    SDL_AtomicInt held;           /* the test's hold has begun */
+#endif
+    uint64_t done_bytes, total_bytes; /* the worker's */
+    PlayerSaveCopyWork work;
+} PlayerUiSaveCopyJob;
+
+/* What the Saves page reads, on a worker: first its list (#6100), then the game's older folder, for a
+   save to bring in (#6085), and last how full the shared stick is, which walks all of it (#5716). */
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+    SDL_AtomicInt listed; /* `page` is read, and the worker is done with it */
+    SDL_AtomicInt looked; /* the same of `offer` */
+    bool list, look, room; /* what it was started for */
+    bool taken;           /* `page` went to the page */
+    bool look_taken;      /* and `offer` */
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    PlayerSavesPage page;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    SDL_AtomicInt asked;  /* it asked whether to go on: it is in the old folder */
+    bool asked_reported;
+#endif
+    PlayerBringInLook offer;
+    PlayerSavesWatch room_watch;
+    bool has_usage;
+    PlayerStickUsage usage;
+} PlayerUiSavesReadJob;
+
+/* The Saves page's Bring in, Back up, Restore or Add a save: the copy, on a worker. */
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+    SDL_AtomicInt closing;
+    SDL_AtomicInt percent; /* -1 until the copy begins */
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    SDL_AtomicInt held;    /* the test's hold has begun */
+    bool held_reported;
+#endif
+    bool bring_in;         /* `bringing`, else `saves` */
+    PlayerBringInWork bringing;
+    PlayerSavesWork saves;
+    char name[NK_MAX_PATH]; /* what the card names: the save or the backup's date */
+} PlayerUiSavesJob;
+
+/* Room for the words a saves action puts before player_state.c's own in the Saves page's status. */
+#define PLAYER_UI_SAVES_STATUS_LEAD_MAX 1024u
 
 struct PlayerUiNk {
+    PlayerOpening opening;
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
     bool clock_held;        /* frames are drawn at held_clock_s, not the time of day (#2124) */
     double held_clock_s;
@@ -173,10 +237,18 @@ struct PlayerUiNk {
         bool checked_this_visit;      /* a check started on this title-page visit finished */
         bool visit;                   /* the title page is open */
         unsigned file_serial;         /* the exported-file jobs this page already looked after */
+        unsigned report_file_serial;  /* `report`'s job's file_serial */
         uint64_t next_ms;             /* when to look at the inbox again */
+        bool unreadable_logged;       /* the log has said that the inbox can't be read */
+        char logged[64];              /* the page's last ANDROID_GAME_PAGE line */
     } inbox_check;
     PlayerUiOlderSavesJob *older_saves_job; /* the check running now, or NULL */
+    PlayerUiSavesReadJob *saves_read_job;   /* the reading running now, or NULL */
+    PlayerUiSavesJob *saves_job;            /* the work on the saves running now, or NULL */
+    PlayerUiSaveCopyJob *save_copy_job; /* the worker making a copy's ZIP, or NULL */
     NkUiViewport viewport;
+    Uint64 next_power_ms;
+    Uint64 clock_minute;
     size_t library_page;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
     /* The art rest: the card focus rests on and since when, and the game whose
@@ -199,6 +271,11 @@ struct PlayerUiNk {
     UiKeyboard find_keyboard;  /* edits find_query (#2206) */
     UiKeyboardPaste find_paste; /* the last paste, said under the box until the next edit */
     bool find_text_input;
+    bool text_box_press;         /* the press that is down began on it */
+    /* The key a text box took the press of, and whether another one repeats: a key held since
+       before the box opened, or since the page before, types and deletes nothing in it. */
+    SDL_Keycode typing_key;
+    bool typing_stale;
     /* The control the box focuses, on the first frame that lays it out. */
     NkUiId find_focus;
     /* The nickname editor (#2197): open (the first-launch prompt, or Settings >
@@ -212,6 +289,9 @@ struct PlayerUiNk {
     bool nickname_is_local_play; /* with nickname_is_server: Local play's host address (#4085) */
     bool nickname_is_ra_user;   /* RetroAchievements' sign-in form: its username (#1316) */
     bool nickname_is_ra_password; /* its password, shown as stars */
+    bool nickname_is_steam_key;   /* the SteamGridDB API key (#2810), shown as stars */
+    bool nickname_is_steam_text;  /* the text Find artwork searches for */
+    char steam_art_key[NK_STEAM_ART_KEY_MAX + 1u]; /* from the editor's Done until main.c takes it */
     bool nickname_refused;
     UiKeyboardPaste nickname_paste; /* the last paste, said until the next edit (#4542) */
     NkUiId nickname_focus;
@@ -244,9 +324,10 @@ struct PlayerUiNk {
     char data_root_line[NK_MAX_PATH + 48]; /* About: which data folder is in use */
     char wizard_detail[160];
     char wizard_blocked[PLAYER_UI_BLOCKED_REASON_MAX];
-    char wizard_resolution[96];
-    char wizard_controller[160];
-    char wizard_summary[224];
+    char settings_resolution[32];
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    char settings_resolution_reported[32];
+#endif
     char disc_reason[PLAYER_UI_BLOCKED_REASON_MAX];
     char disc_profile[512];
     /* The files-to-add count line (#308): for the disc being added (game-found
@@ -254,6 +335,9 @@ struct PlayerUiNk {
     char input_summary[128];
     char title_input_summary[128];
     char title_local_play_line[256];
+    char title_record_line[256];
+    char record_space[32];
+    uint64_t record_space_next_ms;
     char settings_controller[160];
     char settings_online_play_row[160];
     char settings_online_play_status[320];
@@ -273,7 +357,7 @@ struct PlayerUiNk {
     /* Every part named, with the 60 FPS and smooth-motion words (192) and a culling
        package's problem (PlayerTitleEnhancement.cull_problem, 160, after a 41-character
        sentence): the line is never cut. */
-    char ace_line[PLAYER_PART_COUNT * 64 + 192 + 256];
+    char ace_line[PLAYER_PART_COUNT * 64 + 192 + 256 + 64];
     char package_notice[PLAYER_PACKAGE_NOTICE_CAP]; /* the open title's unused package files */
     char enhanced_smooth_sentence[160];  /* the Smooth motion row's words under 60 FPS logic */
     char ace_last_session[200];
@@ -288,15 +372,22 @@ struct PlayerUiNk {
     char title_render_scale[96];   /* a title's Enhanced page: "Library (2x)", "3x", "3x (held)" */
     char texpack_sentence[sizeof(((PlayerTexturePackInfo *)0)->error) +
                           sizeof(NK_UI_STR(ADAPTER_TEXPACK_REFUSAL_DETAILS))];
+    char texpack_zip_value[64];
+    char texpack_zip_sentence[sizeof(((PlayerTexturePackInfo *)0)->error) +
+                              sizeof(NK_UI_STR(ADAPTER_TEXPACK_REFUSAL_DETAILS)) +
+                              sizeof(NK_UI_STR(ADAPTER_TEXPACK_ZIP_IN_USE))];
     char enhanced_library_values[PLAYER_UI_ENHANCED_ROWS][48];
     char settings_tools[PLAYER_UI_SETTINGS_TOOLS][192];
     /* The factory reset check's folders, looked up when the check opens. */
     char reset_folders[PLAYER_UI_RESET_FOLDERS][NK_MAX_PATH];
     size_t reset_folder_count;
     bool reset_folders_ready;
+    char reset_size[32];
+    char reset_extra_size[32];
     /* Bundled project licence documents present on disk, cached while on VIEW_PREREQ_ABOUT. */
     bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
     bool bundled_license_docs_ready;
+    bool last_move_page;
     bool last_performance_page;      /* the last frame drew Settings > Performance mode */
     bool last_license_doc_open;
     char update_folder[NK_MAX_PATH];
@@ -313,6 +404,9 @@ struct PlayerUiNk {
     char pad_aim[32];            /* "Mouse aim: Off" (#1791) */
     char pad_aim_speed[32];      /* "Speed 100%" */
     char pad_aim_smoothing[32];  /* "Smoothing 0%" */
+    char pad_second[40];         /* "Second stick: Off" (#1791) */
+    char pad_second_buttons[PLAYER_UI_CONTROLLER_STICK_KEYS][64]; /* "Up: Triangle" */
+    char pad_second_points[2][32];   /* "Dead zone 30%", "Presses at 50%" */
     char pad_live[PLAYER_UI_CONTROLLER_LIVE_LINES][96];
     PlayerView last_view;   /* the view drawn last, for the focus a Settings page returns to */
     unsigned press_screen;  /* the screen a pointer press can still finish on */
@@ -374,6 +468,10 @@ struct PlayerUiNk {
        the page shown, the question it asks, and what the last action did. */
     NkUiId saves_focus;                 /* focus to give next frame, or 0 */
     bool saves_waiting_pick;            /* Add a save opened the folder picker */
+    bool saves_listed;                  /* the page has a list; until then it says nothing of the saves */
+    bool saves_list_due;                /* it is to be read (again); what is shown stays until then */
+    bool saves_room_due;                /* the same of the stick's room: not after a backup alone */
+    bool saves_closing;                 /* the launcher closes: nothing is read any more */
     bool saves_has;
     bool saves_part_unread;
     uint64_t saves_bytes;
@@ -398,6 +496,8 @@ struct PlayerUiNk {
     size_t saves_units_more;
     char saves_units_note[NK_MAX_PATH + 320];
     bool saves_unsure;
+    char saves_stick_usage[128];
+    char saves_stick_low[PLAYER_STICK_LARGEST_CAP * (NK_MAX_PATH + 40u) + 256u];
     char saves_units_problem[NK_MAX_PATH * 2 + 128]; /* holds a whole recovery path */
     char saves_refused_text[PLAYER_UI_SAVES_UNIT_CAP][NK_SAVEDATA_EVENT_NAME_MAX]; /* #4850 */
     const char *saves_refused[PLAYER_UI_SAVES_UNIT_CAP];
@@ -407,14 +507,22 @@ struct PlayerUiNk {
     const char *saves_kept[PLAYER_UI_SAVES_UNIT_CAP];
     size_t saves_kept_count;
     size_t saves_kept_more;
-    NkMemstickPlanUnit saves_bring_in;
-    /* The question and note for the offer, with each copy's date (#4585), made with the offer
-       and not each frame, since they read the saves. */
+    /* What the look in the game's old folder found, once it has an answer: empty until then. */
+    NkMemstickBringLook saves_look;
+    bool saves_look_known;
+    char saves_look_disc[NK_MAX_DISC_ID_LEN];
+    /* The question and note for its offer, with each copy's date (#4585). */
     char saves_bring_in_question[NK_MAX_PATH + 160];
     char saves_bring_in_note[320];
-    char saves_bring_in_problem[160];
-    char saves_status[NK_MAX_PATH + 200];
+    char saves_bring_in_problem[256];
+    /* What a saves action says first (PLAYER_UI_SAVES_STATUS_LEAD_MAX, which each action checks
+       its own words against), then all that player_state.c left in the action's `error`, a
+       buffer of PLAYER_ERROR_DETAILS_MAX. So no status is cut: a restore's ends with the saves
+       this page does not show. */
+    char saves_status[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     PlayerUiNoteKind saves_status_kind;
+    /* What is said of it until the new list is there, when the line also speaks of the list; else "". */
+    char saves_status_now[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     /* Cheats (#2639): the title the panel is for, its list (cheat_db.h), the page shown and
        why the last change was refused. The title page's button counts the cheats a launch
        applies; that count is read when the page shows another game or the panel was opened,
@@ -445,6 +553,12 @@ struct PlayerUiNk {
     char steam_blocked[640];
     char steam_status[NK_MAX_PATH + 400];
     PlayerUiNoteKind steam_status_kind;
+    /* Find artwork (#2810): the question over a picture that is there, what the last save came to,
+       and the stage focus was last given for. */
+    bool steam_art_ask;
+    char steam_art_note[NK_MAX_PATH + 160];
+    PlayerUiNoteKind steam_art_note_kind;
+    unsigned steam_art_screen;
     /* Build for Android (#3956): the title the dialog is for and the focus to give next
        frame. What it shows comes from app->android_export each frame. */
     NkUiId android_focus;
@@ -462,6 +576,12 @@ struct PlayerUiNk {
     /* "Tell me when a newer version is out?" (PLAYER_UI_ROUTE_UPDATE_QUESTION) is open; Back
        closing it is No. */
     bool update_question_pushed;
+    /* "Nakagawa 0.1.2 is out" (PLAYER_UI_ROUTE_ONLINE_UPDATE) is open; Back closing it cancels
+       the launch, as Back does while the launch still waits for the check (#5839). */
+    bool online_update_pushed;
+    bool online_update_focus_pending;
+    bool online_start_waiting;
+    bool online_start_back;
     /* The older-build prompt or launch reminder (PLAYER_UI_ROUTE_REBUILD) is
        open; Back closing it answers with the second choice. */
     bool rebuild_pushed;
@@ -488,8 +608,10 @@ struct PlayerUiNk {
     NkUiId queue_follow_base;
     NkUiId queue_follow_button;  /* a button below the rows that takes the focus next, or 0 */
     char build_queue_line[96];   /* the build card's "2 more games wait..." */
-    /* After a removal the library focuses the tile that took its place. */
+    /* The card the library focuses next: a game by its index, or whatever is at a place in the
+       grid as shown (library_focus_by_place): the removed game's, or the page's first. */
     bool library_focus_pending;
+    bool library_focus_by_place;
     size_t library_focus_index;
     /* The titles this frame shows (player_ui_nk_shown_titles). */
     int shown_titles[PLAYER_UI_SHOWN_TITLES_MAX];
@@ -509,7 +631,9 @@ struct PlayerUiNk {
     PlayerUiRoute secret_last_route;
     int16_t *secret_jingle;          /* the jingle's samples, made on first use */
     size_t secret_jingle_samples;
-    /* Love All: whether the list rolls by itself, since when, and a scroll asked for. */
+    /* Love All: whether the last frame drew it, whether the list rolls by itself, since when,
+       a scroll asked for, and where the list is, which Settings opened over it leaves alone. */
+    bool love_all_drawn;
     bool love_all_rolling;
     double love_all_since_s;
     bool love_all_scroll_set;
@@ -528,7 +652,7 @@ struct PlayerUiNk {
     char enhanced_layout_reported[1024];
     char enhanced_panel_reported[1024]; /* the detail panel's text as last printed */
     char package_notice_reported[PLAYER_PACKAGE_NOTICE_CAP]; /* package_notice as last printed */
-    char ace_line_reported[PLAYER_PART_COUNT * 64 + 192 + 256]; /* ace_line as last printed */
+    char ace_line_reported[PLAYER_PART_COUNT * 64 + 192 + 256 + 64]; /* ace_line as last printed */
     char enhancement_tag_reported[PLAYER_UI_TITLE_CAP][16]; /* the ENHANCEMENTS tag printed */
     /* the global preset's page note: "value=<label>|note=" and the whole note */
     char preset_note_reported[PLAYER_UI_PRESET_NOTE_CAP + 64];
@@ -633,30 +757,32 @@ static bool player_ui_assets_from_working_folder(void) {
 #endif
 }
 
-/* The Japanese face (5.8 MB of the 6.4 MB set) is read only when a text first needs one of
-   its characters (#4027); every other face is read now. */
+/* The Japanese face and the Korean one after it (5.8 MB and 4.6 MB of the 11 MB set) are each
+   read only when a text first needs a character no face read before has (#4027); every other
+   face is read now. */
 static bool player_ui_register_font(NkUiTtf *ttf, int font, const char *path) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     /* Reads every face at start-up, as the player did before #4027, for comparison. */
     if (getenv("NK_UI_TEST_EAGER_FONTS") != NULL) return nk_ui_ttf_add_font(ttf, font, path);
 #endif
-    return font == NK_UI_FONT_CJK ? nk_ui_ttf_add_font_deferred(ttf, font, path)
-                                  : nk_ui_ttf_add_font(ttf, font, path);
+    return font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN
+               ? nk_ui_ttf_add_font_deferred(ttf, font, path)
+               : nk_ui_ttf_add_font(ttf, font, path);
 }
 
+/* The face from the first folder that has it. The Japanese and Korean faces, read later, keep every
+   folder's copy, so a copy that cannot be read then is passed over for the next (#5934). */
 static bool player_ui_add_font(NkUiTtf *ttf, int font, const char *base_path,
                                const char *relative_path) {
     char path[2u * NK_MAX_PATH];
-    if (base_path != NULL &&
-        player_ui_join_path(base_path, relative_path, path, sizeof(path)) &&
-        player_ui_file_exists(path) && player_ui_register_font(ttf, font, path)) {
-        return true;
+    bool added = base_path != NULL &&
+                 player_ui_join_path(base_path, relative_path, path, sizeof(path)) &&
+                 player_ui_file_exists(path) && player_ui_register_font(ttf, font, path);
+    if ((!added || font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN) &&
+        player_ui_assets_from_working_folder() && player_ui_file_exists(relative_path)) {
+        added = player_ui_register_font(ttf, font, relative_path) || added;
     }
-    if (player_ui_assets_from_working_folder() && player_ui_file_exists(relative_path) &&
-        player_ui_register_font(ttf, font, relative_path)) {
-        return true;
-    }
-    return false;
+    return added;
 }
 
 /* The launcher-unavailable reason names the fonts folder the way this
@@ -670,9 +796,10 @@ static void player_ui_set_fonts_missing(char *error, size_t error_size) {
     player_ui_set_error(error, error_size, message);
 }
 
-/* The design system's eight font slots (nk_ui_theme.h). Every face falls back
-   to Geist for Latin it lacks and to Noto Sans JP for Japanese titles, which is
-   read on first need (player_ui_register_font). */
+/* The design system's font slots (nk_ui_theme.h). Every face falls back to
+   Geist for Latin it lacks, to Noto Sans JP for Japanese titles and then to
+   Noto Sans KR for Korean ones; both are read on first need
+   (player_ui_register_font). */
 static bool player_ui_register_fonts(NkUiTtf *ttf, const char *base_path,
                                      char *error, size_t error_size) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
@@ -689,10 +816,11 @@ static bool player_ui_register_fonts(NkUiTtf *ttf, const char *base_path,
         }
     }
     for (int font = 0; font < NK_UI_FONT_COUNT; ++font) {
-        if (font == NK_UI_FONT_CJK) continue;
+        if (font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN) continue;
         if ((font != NK_UI_FONT_BODY &&
              !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_BODY)) ||
-            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_CJK)) {
+            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_CJK) ||
+            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_KOREAN)) {
             player_ui_set_error(error, error_size,
                                 NK_UI_STR(ADAPTER_UI_FONT_FALLBACK_FAILED));
             return false;
@@ -804,6 +932,11 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
     config.display_text = player_display_text;
     config.report_error = player_ui_report_layout_error;
     config.report_user = app;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* An early press stays early in a run on a busy machine. */
+    const char *final_wait = getenv("NK_UI_TEST_FINAL_WAIT_MS");
+    if (final_wait != NULL) config.final_wait_s = strtod(final_wait, NULL) / 1000.0;
+#endif
     player->ui = nk_ui_create(&config);
     if (player->ui == NULL) {
         player_ui_set_error(error, error_size,
@@ -850,6 +983,17 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
         if (probe != NULL && probe[0] != '\0') {
             const NkUiImage *probe_icon = NULL;
             uint32_t idle_wait = player_ui_nk_wait_ms(player, 50u);
+            /* The first frame starts at zero. Hold the clock 0.5 ms into it. */
+            player_ui_nk_hold_clock(player, 0.0005);
+            player->secret_animating = true;
+            for (int hz = 60; hz <= 120; hz *= 2) {
+                nk_ui_set_frame_period(player->ui, 1.0 / hz);
+                printf("[PLAYER_UI_TEST] motion_hz=%d wait_ms=%u\n", hz,
+                       (unsigned)player_ui_nk_wait_ms(player, 50u));
+            }
+            player->secret_animating = false;
+            player->clock_held = false;
+            nk_ui_set_frame_period(player->ui, 0.0);
             player_ui_art_get(player->art, probe, false, &probe_icon, NULL);
             printf("[PLAYER_UI_TEST] art_wait idle_ms=%u busy=%d busy_ms=%u\n",
                    (unsigned)idle_wait, player_ui_art_busy(player->art) ? 1 : 0,
@@ -891,6 +1035,7 @@ void player_ui_nk_destroy(PlayerUiNk *player) {
     player_ui_nk_stop_older_saves(player);
     player_ui_remove_sizes_end(player);
     player_ui_sign_in_wipe(&player->ra_form);
+    nk_secure_zero(player->steam_art_key, sizeof(player->steam_art_key));
     /* The editor's buffer may still hold a password typed into it. */
     {
         volatile char *text = player->nickname_text;
@@ -929,7 +1074,7 @@ bool player_ui_nk_cover_art_reading(const PlayerUiNk *player) {
 bool player_ui_nk_reading_files(const PlayerUiNk *player) {
     return player != NULL &&
            (player_ui_art_reading(player->art) || player_ui_snd0_decoding(player->snd0) ||
-            player->inbox_check.job != NULL);
+            player->inbox_check.job != NULL || player->save_copy_job != NULL);
 }
 
 static bool player_ui_disc_view(PlayerView view) {
@@ -946,7 +1091,8 @@ static bool player_ui_settings_view(PlayerView view) {
            view == VIEW_ACE_SETTINGS || view == VIEW_PROBLEM_REPORT ||
            view == VIEW_ONLINE_PLAY_CARD || view == VIEW_ONLINE_PLAY_SERVERS ||
            view == VIEW_ACHIEVEMENTS_CARD || view == VIEW_ACHIEVEMENTS_SIGN_IN ||
-           view == VIEW_CHEAT_DB || view == VIEW_CHEAT_DB_BUSY || view == VIEW_CHEAT_DB_CONFIRM;
+           view == VIEW_CHEAT_DB || view == VIEW_CHEAT_DB_BUSY || view == VIEW_CHEAT_DB_CONFIRM ||
+           view == VIEW_ONLINE_CHECK;
 }
 
 /* The views the next UI draws: the library (router screens), the setup wizard,
@@ -965,6 +1111,13 @@ bool player_ui_nk_draws_view(int view_value) {
     PlayerView view = (PlayerView)view_value;
     return view == VIEW_LIBRARY || view == PLAYER_VIEW_READY_LIBRARY ||
            player_ui_nk_flow_view(view);
+}
+
+NkHostKind player_ui_nk_host(void) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (getenv("NK_UI_TEST_ANDROID_HOST")) return NK_HOST_ANDROID;
+#endif
+    return nk_platform_host_kind();
 }
 
 bool player_ui_nk_view_active(const PlayerUiNk *player, const PlayerApp *app) {
@@ -990,7 +1143,6 @@ uint32_t player_ui_nk_wait_ms(const PlayerUiNk *player, uint32_t idle_ms) {
     if (player == NULL) {
         return idle_ms;
     }
-    /* Rounded up: a frame drawn a millisecond early would find nothing due. */
     wait_s = nk_ui_wait_s(player->ui, now_s, (double)idle_ms / 1000.0);
     /* A rest still under way wakes the loop when it ends. Once it has ended the
        picture's read is the art worker's: the loop polls about once a frame only
@@ -1001,15 +1153,16 @@ uint32_t player_ui_nk_wait_ms(const PlayerUiNk *player, uint32_t idle_ms) {
         if (rest_s > 0.0 && rest_s < wait_s) wait_s = rest_s;
     }
     /* The hidden moment and Love All's roll move every frame. */
-    if (player->secret_animating && wait_s > NK_UI_MOTION_FRAME) wait_s = NK_UI_MOTION_FRAME;
-    /* A game page's clip: a frame while it loads or fades. */
-    {
-        uint32_t snd0_ms = player_ui_snd0_wait_ms(player->snd0, (uint32_t)ceil(wait_s * 1000.0));
-        if ((double)snd0_ms / 1000.0 < wait_s) wait_s = (double)snd0_ms / 1000.0;
-    }
+    const double frame_s = nk_ui_frame_wait_s(player->ui, now_s);
+    if (player->secret_animating && wait_s > frame_s) wait_s = frame_s;
+    /* Round motion down to stay within the frame. Other deadlines round up
+       so the next draw finds work due. Keep the result in whole milliseconds. */
+    const bool moving = nk_ui_in_motion(player->ui) || player->secret_animating;
+    uint32_t wait_ms = (uint32_t)(moving ? floor(wait_s * 1000.0) : ceil(wait_s * 1000.0));
+    wait_ms = player_ui_snd0_wait_ms(player->snd0, wait_ms);
     /* Each read serves one disc and is collected on a frame; without this a
        library page filled in one card per idle wake (audit 2026-11-17). */
-    return player_ui_art_wait_ms(player->art, (uint32_t)ceil(wait_s * 1000.0));
+    return player_ui_art_wait_ms(player->art, wait_ms);
 }
 
 static void player_ui_format_size(char *out, size_t out_size, uint64_t bytes) {
@@ -1056,7 +1209,7 @@ static void player_ui_check_row(PlayerUiCheckRow *row, const NkUiTheme *theme,
    found. Only an encrypted disc still short of decrypted copies gets a guide;
    the names and folder point into that report, which outlives the frame. */
 static void player_ui_input_guide(PlayerUiInputGuide *guide, const PlayerInputReport *input,
-                                  char *summary, size_t summary_size) {
+                                  NkHostKind host, char *summary, size_t summary_size) {
     size_t more;
     memset(guide, 0, sizeof(*guide));
     if (input == NULL || input->input_class != PLAYER_INPUT_ENCRYPTED_RETAIL ||
@@ -1079,7 +1232,9 @@ static void player_ui_input_guide(PlayerUiInputGuide *guide, const PlayerInputRe
                  (unsigned)input->encrypted_ready, (unsigned)input->encrypted_total);
     }
     guide->summary = summary;
-    guide->folder = input->folder;
+    /* On Android the folder is inside the app, where no file manager reaches (#4871). */
+    guide->choose_files = host == NK_HOST_ANDROID;
+    guide->folder = guide->choose_files ? NULL : input->folder;
 }
 
 /* The state's outcome kind as the screens' one; the two lists are in the same order. */
@@ -1093,7 +1248,16 @@ static PlayerUiNoteKind player_ui_note_kind(PlayerNoteKind kind) {
     }
 }
 
-/* The PSP font lines the wizard's fonts step and Settings > PSP fonts list:
+static const char *player_ui_font_message(const PlayerApp *app, PlayerUiNoteKind *kind) {
+    if (!app->wizard.font_message[0] && app->wizard.font_manifest_message) {
+        *kind = PLAYER_UI_NOTE_ERROR;
+        return app->wizard.font_manifest_message;
+    }
+    *kind = player_ui_note_kind(app->wizard.font_message_kind);
+    return app->wizard.font_message;
+}
+
+/* The PSP font lines in Settings > PSP fonts:
    Japanese, each Latin index, then Korean, up to `cap` lines. */
 static size_t player_ui_font_lines(const PlayerApp *app, const char **lines, size_t cap) {
     size_t count = 0u;
@@ -1115,7 +1279,25 @@ static const char *player_ui_controller_label(const PlayerSettings *settings) {
 
 static bool player_ui_unrecorded_experimental(const GameRecord *game);
 
+/* The host whose words and controls a screen uses; a regression run can ask for Android's. */
+static NkHostKind player_ui_host(void) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (getenv("NK_UI_TEST_ANDROID_TITLE")) return NK_HOST_ANDROID;
+#endif
+    return nk_platform_host_kind();
+}
+
+/* The running copy of a picked file (#4917), or NULL. */
+static const char *player_ui_import_line(const PlayerApp *app) {
+    return app->content_import_notice[0] != '\0' ? app->content_import_notice : NULL;
+}
+
 /* The setup wizard's model, from the player's wizard state. */
+static unsigned wizard_omitted(const PlayerApp *app) {
+    return (app->wizard.controls ? 0u : 1u << 2) | (app->wizard.name ? 0u : 1u << 3) |
+           (app->wizard.updates ? 0u : 1u << 4);
+}
+
 static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app,
                                               NkUiScale scale) {
     const NkUiTheme *theme = nk_ui_theme(player->ui);
@@ -1123,16 +1305,49 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     PlayerUiWizardModel model;
     char size[48];
     memset(&model, 0, sizeof(model));
-    model.host = nk_platform_host_kind();
-    model.form = nk_platform_device_form();
+    model.host = player_ui_host();
     model.build_unavailable = !title_page_can_build_here(model.host);
     model.step = (int)app->wizard.step;
+    model.omitted = wizard_omitted(app);
+    model.files_copied = app->wizard.extraction_complete && app->wizard.files_copied;
     model.logical_width = scale.logical_w;
     model.logical_height = scale.logical_h;
     model.disc_id = game->disc_id;
     model.title_name = game->title_name;
-    model.developer_mode = app->settings.developer_mode;
+    model.import_line = player_ui_import_line(app);
     switch (app->wizard.step) {
+        case WIZARD_STEP_LOOK: {
+            int i = player_app_find_added_game(app, game);
+            model.enhanced = app->settings.enhanced.library == PLAYER_PLAY_ENHANCED;
+            model.ace_available = i >= 0 && app->title_enhancements[i].available;
+            model.ace = model.ace_available && player_app_title_play_mode(app, i) == PLAYER_PLAY_ACE;
+            model.text_size = player_text_size_label(app->settings.text_size_pct);
+            break;
+        }
+        case WIZARD_STEP_CONTROLS:
+            model.confirm_east = app->settings.confirm_east;
+            model.unknown_pad = app->input_settings.pad_setup_offer == INPUT_PAD_SETUP_OFFER_NEW;
+            model.south_name = input_settings_pad_button_name(&app->input_settings, NK_HOST_BUTTON_SOUTH);
+            model.east_name = input_settings_pad_button_name(&app->input_settings, NK_HOST_BUTTON_EAST);
+            break;
+        case WIZARD_STEP_NAME:
+            model.nickname = app->settings.nickname;
+            model.language = player_language_label(app->settings.game_language);
+            break;
+        case WIZARD_STEP_PLAY: {
+            int i = player_app_find_added_game(app, game);
+            if (i < 0) break;
+            game = &app->games[i];
+            bool running = player_app_game_build_running(app, game);
+            model.building = running || player_app_build_queue_place(app, game->disc_id, NULL) > 0;
+            model.runtime_ready = !model.building && player_app_cached_game_has_runtime(app, game);
+            if (running) {
+                PackageBuildHostState status;
+                package_builder_host_state(&app->build_session, &status);
+                model.percent = status.percent > 0 ? status.percent : 0;
+            }
+            break;
+        }
         case WIZARD_STEP_SELECT_GAME:
             model.has_iso = game->iso_path[0] != '\0';
             model.iso_selected = app->wizard.iso_selected;
@@ -1147,6 +1362,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
             model.status_message = app->wizard.status_message;
             break;
         case WIZARD_STEP_INSPECT_VERIFY:
+            model.input_note = player_app_input_files_note(app, game->disc_id);
             model.extracting = app->wizard.is_extracting;
             model.converting_package = app->psn_conversion_active;
             model.extraction_complete = app->wizard.extraction_complete;
@@ -1170,7 +1386,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
                              player_preflight_plain_message(blocking));
                     model.blocked_reason = player->wizard_blocked;
                     player_ui_input_guide(&model.input_guide, &app->wizard.preflight.input,
-                                          player->input_summary,
+                                          model.host, player->input_summary,
                                           sizeof(player->input_summary));
                 }
             }
@@ -1183,36 +1399,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
                 player_ui_check_row(&model.checks[model.check_count++], theme, check);
             }
             break;
-        case WIZARD_STEP_SYSTEM_FONTS:
-            if (app->wizard.font_slot_detail[0][0] == '\0') player_app_refresh_font_status(app);
-            snprintf(player->wizard_resolution, sizeof(player->wizard_resolution),
-                     NK_UI_STR(ADAPTER_DISC_RESOLUTION),
-                     player_ui_resolution_word(app->settings.resolution_scale));
-            snprintf(player->wizard_controller, sizeof(player->wizard_controller),
-                     NK_UI_STR(ADAPTER_DISC_CONTROLLER),
-                     player_ui_controller_label(&app->settings));
-            model.resolution_line = player->wizard_resolution;
-            model.controller_line = player->wizard_controller;
-            model.font_line_count = player_ui_font_lines(
-                app, model.font_lines, sizeof(model.font_lines) / sizeof(model.font_lines[0]));
-            model.font_message = app->wizard.font_message;
-            model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
-            model.font_summary = app->wizard.font_summary;
-            model.font_imports_present = app->wizard.font_imports_present;
-            model.fonts_all_own = app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT;
-            break;
-        case WIZARD_STEP_READY_LAUNCH:
-            model.runtime_ready = game->is_prepared;
-            snprintf(player->wizard_summary, sizeof(player->wizard_summary),
-                     NK_UI_STR(ADAPTER_DISC_SUMMARY),
-                     player_ui_resolution_word(player_settings_render_scale(&app->settings)),
-                     app->settings.fullscreen ? NK_UI_STR(ADAPTER_FULLSCREEN) : NK_UI_STR(ADAPTER_WINDOWED),
-                     app->settings.master_volume, game->is_prepared
-                         ? NK_UI_STR(ADAPTER_PACKAGE_READY) : NK_UI_STR(ADAPTER_PACKAGE_NOT_BUILT));
-            model.summary_line = player->wizard_summary;
-            break;
-        case WIZARD_STEP_WELCOME:
-        default:
+        case WIZARD_STEP_UPDATES:
             break;
     }
     return player_ui_screen_wizard(player->ui, &model);
@@ -1228,7 +1415,7 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
     const PlayerPreflightCheck *blocking = player_preflight_blocking_check(preflight);
     PlayerUiDiscModel model;
     memset(&model, 0, sizeof(model));
-    const NkHostKind host = nk_platform_host_kind();
+    const NkHostKind host = player_ui_host();
     model.build_unavailable = !title_page_can_build_here(host);
     switch (app->active_view) {
         case VIEW_INSPECTING: model.kind = PLAYER_UI_DISC_CHECKING; break;
@@ -1242,6 +1429,11 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
         case VIEW_UNSUPPORTED_TITLE:
         default: model.kind = PLAYER_UI_DISC_UNSUPPORTED; break;
     }
+    model.import_line = player_ui_import_line(app);
+    /* Choose another disc: the card's own disc went when the new pick began. */
+    if (model.import_line != NULL && game->disc_id[0] == '\0') model.kind = PLAYER_UI_DISC_CHECKING;
+    if (model.kind != PLAYER_UI_DISC_CHECKING)
+        model.input_note = player_app_input_files_note(app, game->disc_id);
     model.title_name = game->title_name;
     model.disc_id = game->disc_id;
     /* While a font is not the user's own, a card that offers Add to library points to
@@ -1254,7 +1446,7 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
         snprintf(player->disc_reason, sizeof(player->disc_reason),
                  NK_UI_STR(ADAPTER_DISC_REOPEN), player_preflight_plain_message(blocking));
         model.reason = player->disc_reason;
-        player_ui_input_guide(&model.input_guide, &app->wizard.preflight.input,
+        player_ui_input_guide(&model.input_guide, &app->wizard.preflight.input, host,
                               player->input_summary, sizeof(player->input_summary));
     }
     if ((model.kind == PLAYER_UI_DISC_SUPPORTED || model.kind == PLAYER_UI_DISC_UNSUPPORTED) &&
@@ -1378,6 +1570,53 @@ static const char *player_ui_play_mode_name(PlayerPlayMode mode) {
     }
 }
 
+/* The Add a texture pack (.zip) row (#4081), after the folder row is filled. A pack added from a
+   .zip is shown here and the folder row reads None: the file is Nakagawa's own copy, not a folder
+   the player chose. While one is added the row says how far it is, on every game's page. */
+static void player_ui_fill_texpack_zip(PlayerUiNk *player, const PlayerApp *app,
+                                       const GameRecord *game, const PlayerTexturePackInfo *info,
+                                       PlayerUiSettingsModel *model) {
+    char *value = player->texpack_zip_value;
+    char *sentence = player->texpack_zip_sentence;
+    const size_t value_cap = sizeof(player->texpack_zip_value);
+    const size_t sentence_cap = sizeof(player->texpack_zip_sentence);
+    model->texpack_from_zip = player_app_title_pack_from_zip(app, game->disc_id);
+    model->texpack_zip_busy = app->texpack_zip.busy;
+    (void)snprintf(value, value_cap, "%s", NK_UI_STR(ADAPTER_TEXPACK_NONE));
+    (void)snprintf(sentence, sentence_cap, "%s", NK_UI_STR(ADAPTER_TEXPACK_ZIP_CHOOSE));
+    if (model->texpack_from_zip) {
+        if (info && info->ok) {
+            (void)snprintf(value, value_cap, NK_UI_STR(ADAPTER_TEXPACK_ZIP_COUNT), info->textures,
+                           info->textures == 1u ? NK_UI_STR(ADAPTER_TEXPACK_TEXTURE)
+                                                : NK_UI_STR(ADAPTER_TEXPACK_TEXTURES));
+            (void)snprintf(sentence, sentence_cap, NK_UI_STR(ADAPTER_TEXPACK_ZIP_IN_USE),
+                           player->texpack_sentence);
+        } else {
+            (void)snprintf(value, value_cap, "%s", NK_UI_STR(ADAPTER_TEXPACK_REFUSED));
+            (void)snprintf(sentence, sentence_cap, NK_UI_STR(ADAPTER_TEXPACK_ZIP_REFUSAL_DETAILS),
+                           info && info->error[0] ? info->error : NK_UI_STR(ADAPTER_TEXPACK_UNREAD));
+        }
+        model->texpack_value = NK_UI_STR(ADAPTER_TEXPACK_NONE);
+        model->texpack_sentence = NK_UI_STR(ADAPTER_TEXPACK_CHOOSE);
+    }
+    if (app->texpack_zip.busy) {
+        const int title = player_app_texpack_zip_title(app);
+        const char *name = title >= 0 && app->games[title].title_name[0]
+            ? app->games[title].title_name : app->texpack_zip.key;
+        if (app->texpack_zip.percent >= 100) {
+            (void)snprintf(value, value_cap, "%s", NK_UI_STR(ADAPTER_TEXPACK_ZIP_CHECKING));
+        } else if (app->texpack_zip.percent >= 0) {
+            (void)snprintf(value, value_cap, NK_UI_STR(ADAPTER_TEXPACK_ZIP_COPYING_FORMAT),
+                           app->texpack_zip.percent);
+        } else {
+            (void)snprintf(value, value_cap, "%s", NK_UI_STR(ADAPTER_TEXPACK_ZIP_COPYING));
+        }
+        (void)snprintf(sentence, sentence_cap, NK_UI_STR(ADAPTER_TEXPACK_ZIP_WORKING), name);
+    }
+    model->texpack_zip_value = value;
+    model->texpack_zip_sentence = sentence;
+}
+
 /* Settings > Enhanced (#2055): the library's page, or one title's
    (player_app_open_title_enhanced). The explicit layout table gives every part its visual group. */
 static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
@@ -1430,9 +1669,19 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         model->enhanced_mode_index = chosen >= PLAYER_PLAY_LIBRARY &&
             (int)chosen < model->enhanced_mode_count
             ? (int)chosen : -1;
-        model->enhanced_mode_sentence = app->title_enhancements[title].available
-            ? NK_UI_STR(ADAPTER_MODE_ACE_DESCRIPTION)
-            : NK_UI_STR(ADAPTER_MODE_ENHANCED_DESCRIPTION);
+        /* What the mode in effect is, and, without a package, what Ace would need. */
+        const bool ace_offered = app->title_enhancements[title].available;
+        model->enhanced_mode_sentence =
+            play.mode == PLAYER_PLAY_ACE ? NK_UI_STR(ADAPTER_MODE_ACE_DESCRIPTION)
+            : play.mode == PLAYER_PLAY_ENHANCED
+                ? (ace_offered ? NK_UI_STR(ADAPTER_MODE_ENHANCED_DESCRIPTION)
+                               : NK_UI_STR(ADAPTER_MODE_ENHANCED_NO_ACE_DESCRIPTION))
+            : !player_run_is_authentic(play.mode, player_app_run_changes(app))
+                /* No words are decided for a game with mods alone. */
+                ? (player_app_run_changes(app) & PLAYER_RUN_CHEATS
+                       ? NK_UI_STR(ADAPTER_TITLE_CHEATS_DESCRIPTION) : "")
+            : ace_offered ? NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION)
+                          : NK_UI_STR(ADAPTER_MODE_AUTHENTIC_NO_ACE_DESCRIPTION);
         /* The title's texture pack (contract 10.12): its folder's name and what it lists, as
            read when the page opened or the pack changed. */
         const char *pack = player_settings_title_pack(settings, game->disc_id);
@@ -1479,6 +1728,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         }
         model->texpack_value = player->texpack_value;
         model->texpack_sentence = player->texpack_sentence;
+        player_ui_fill_texpack_zip(player, app, game, info, model);
     }
     model->enhanced_tab = player->enhanced_tab;
     model->enhanced_row_count = 0;
@@ -1698,15 +1948,23 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
                                       PlayerUiSettingsModel *model) {
     char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
     bool hosting = false;
+    /* The address is not this device's any more (#5662): what the player must act on. */
+    const char *address_gone = player_app_local_play_address_gone_text(app, true);
     model->local_play = player_app_local_play_consented(&app->settings);
     if (model->local_play) {
         (void)player_local_play_address_problem(app->settings.local_play_address, &hosting);
         snprintf(shown, sizeof(shown), "%.*s",
                  (int)strcspn(app->settings.local_play_address, "/"),
                  app->settings.local_play_address);
-        snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
-                 hosting ? NK_UI_STR(SETTINGS_LOCAL_PLAY_HOSTING_FORMAT)
-                         : NK_UI_STR(SETTINGS_LOCAL_PLAY_JOINING_FORMAT), shown);
+        if (address_gone != NULL) {
+            snprintf(player->settings_local_play_sentence,
+                     sizeof(player->settings_local_play_sentence), "%s", address_gone);
+        } else {
+            snprintf(player->settings_local_play_sentence,
+                     sizeof(player->settings_local_play_sentence),
+                     hosting ? NK_UI_STR(SETTINGS_LOCAL_PLAY_HOSTING_FORMAT)
+                             : NK_UI_STR(SETTINGS_LOCAL_PLAY_JOINING_FORMAT), shown);
+        }
         if (!app->online_play_notice[0]) {
             snprintf(player->settings_online_play_status,
                      sizeof(player->settings_online_play_status), "%s",
@@ -1716,7 +1974,7 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
         snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
                  "%s", NK_UI_STR(SETTINGS_LOCAL_PLAY_OFF_SENTENCE));
     }
-    if (app->local_play_notice[0]) {
+    if (app->local_play_notice[0] && address_gone == NULL) {
         snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
                  "%s", app->local_play_notice);
     }
@@ -1731,6 +1989,9 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
     player->settings_local_play_card_line[0] = '\0';
     if (app->local_play_card) {
         const char *address = app->local_play_card_address;
+        model->local_play_card_already_on =
+            model->local_play && app->settings.local_play_consent_card < PLAYER_LOCAL_PLAY_CARD &&
+            strcmp(app->settings.local_play_consent, address) == 0;
         if (address[0] && player_local_play_address_problem(address, &hosting) == NULL) {
             if (hosting) {
                 /* The subnet the host accepts devices from, as the card names it. */
@@ -1763,22 +2024,34 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
 }
 
 /* The Settings pages' model, from the player's settings. */
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* NK_UI_TEST_ONLINE_ROWS_ALL (player_ui_test.c): Discord status and Achievements both on offer. */
+bool player_ui_test_online_rows_all(void);
+#endif
+
 static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *app,
                                                 NkUiScale scale) {
     PlayerUiSettingsModel model;
     memset(&model, 0, sizeof(model));
-    model.host = nk_platform_host_kind();
-    model.form = nk_platform_device_form();
+    model.host = player_ui_nk_host();
     /* Settings > Online and developer builds its Discord status row from these (#4896); they
        are set for every page, not only Updates. */
+    model.go_offline = nk_offline();
+    model.go_offline_game = player_app_go_offline_text(app, model.host);
     model.discord_presence = app->settings.discord_presence;
     model.discord_available = nk_discord_available();
     model.build_unavailable = !title_page_can_build_here(model.host);
     switch (app->active_view) {
-        case VIEW_ONLINE_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE; break;
+        case VIEW_ONLINE_SETTINGS:
+            model.page = app->achievements_sign_out_asked
+                ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_OUT
+                : app->steam_art_settings_open ? PLAYER_UI_SETTINGS_PAGE_STEAM_ART
+                                               : PLAYER_UI_SETTINGS_PAGE_ONLINE;
+            break;
         case VIEW_CHEAT_DB:
         case VIEW_CHEAT_DB_BUSY: model.page = PLAYER_UI_SETTINGS_PAGE_CHEAT_DB; break;
         case VIEW_CHEAT_DB_CONFIRM: model.page = PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM; break;
+        case VIEW_ONLINE_CHECK: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE_CHECK; break;
         case VIEW_ONLINE_PLAY_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY; break;
         case VIEW_ONLINE_PLAY_CARD: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD; break;
         case VIEW_ONLINE_PLAY_SERVERS:
@@ -1816,7 +2089,22 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         case VIEW_UPDATES: model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES; break;
         case VIEW_PROBLEM_REPORT: model.page = PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT; break;
         case VIEW_CONFIRM_FACTORY_RESET:
-            model.page = PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET;
+            model.page = app->factory_delete_asked ? PLAYER_UI_SETTINGS_PAGE_FACTORY_DELETE
+                                                   : PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET;
+            model.factory_delete_extra = app->factory_delete_extra;
+            model.factory_delete_size = model.factory_delete_extra_size =
+                app->factory_delete_size == PLAYER_FACTORY_DELETE_MEASURING
+                    ? NK_UI_STR(SETTINGS_MEASURING) : NK_UI_STR(SETTINGS_UNKNOWN);
+            if (app->factory_delete_size == PLAYER_FACTORY_DELETE_MEASURED) {
+                scr_flow_bytes(player->reset_size, sizeof(player->reset_size),
+                               app->factory_delete_bytes +
+                                   (app->factory_delete_extra ? app->factory_delete_extra_bytes
+                                                              : 0u));
+                scr_flow_bytes(player->reset_extra_size, sizeof(player->reset_extra_size),
+                               app->factory_delete_extra_bytes);
+                model.factory_delete_size = player->reset_size;
+                model.factory_delete_extra_size = player->reset_extra_size;
+            }
             if (!player->reset_folders_ready) {
                 player->reset_folder_count = player_app_factory_reset_folders(
                     app, player->reset_folders, PLAYER_UI_RESET_FOLDERS);
@@ -1835,8 +2123,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             if (app->wizard.font_slot_detail[0][0] == '\0') player_app_refresh_font_status(app);
             model.font_line_count = player_ui_font_lines(
                 app, model.font_lines, sizeof(model.font_lines) / sizeof(model.font_lines[0]));
-            model.font_message = app->wizard.font_message;
-            model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
+            model.font_message = player_ui_font_message(app, &model.font_message_kind);
             model.font_own_count = app->wizard.font_own_count;
             model.font_imports_present = app->wizard.font_imports_present;
             model.font_disc_title = disc ? (disc->title_name[0] ? disc->title_name : disc->disc_id)
@@ -1846,7 +2133,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         }
         case VIEW_SETTINGS:
         default:
-            model.page = app->performance_page ? PLAYER_UI_SETTINGS_PAGE_PERFORMANCE
+            model.page = app->move.open ? PLAYER_UI_SETTINGS_PAGE_SAVES
+                       : app->performance_page ? PLAYER_UI_SETTINGS_PAGE_PERFORMANCE
                                                : PLAYER_UI_SETTINGS_PAGE_MAIN;
             break;
     }
@@ -1864,12 +2152,32 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     if (player_app_asking_remove_fonts(app)) model.page = PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS;
     model.resolution = player_ui_resolution_word(app->settings.resolution_scale);
+    if (app->settings.enhanced.library != PLAYER_PLAY_ENHANCED) {
+        /* The library plays in Authentic, which always draws at 1x: the row says where a higher scale
+           counts, and it is the preset's while one is chosen. In Performance mode it is still the
+           choice, which the page marks as held. */
+        const int scale = player_settings_title_render_scale(&app->settings, NULL, NULL);
+        snprintf(player->settings_resolution, sizeof(player->settings_resolution),
+                 NK_UI_STR(ADAPTER_RESOLUTION_ENHANCED_FORMAT), scale);
+        model.resolution = scale > 1 ? player->settings_resolution : player_ui_resolution_word(scale);
+        model.resolution_native = scale == 1;
+    }
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (model.page == PLAYER_UI_SETTINGS_PAGE_MAIN &&
+        strcmp(player->settings_resolution_reported, model.resolution) != 0) {
+        snprintf(player->settings_resolution_reported, sizeof(player->settings_resolution_reported), "%s",
+                 model.resolution);
+        printf("[PLAYER_UI_TEST] next_ui_settings_resolution value=%s%s\n", model.resolution,
+               model.performance_mode && !model.resolution_native ? " held" : "");
+    }
+#endif
     model.pacing = app->settings.fps_cap < 0 ? NK_UI_STR(SETTINGS_PACING_PSP_TIMING)
                                             : NK_UI_STR(SETTINGS_PACING_NO_EXTRA_CAP);
     model.pacing_sentence = NK_UI_STR(ADAPTER_PACING_DESCRIPTION);
     model.scaling = player_present_scaling_label(app->settings.present_scaling);
     model.preset = player_app_graphics_preset_label(app);
     model.vsync = app->settings.vsync;
+    model.pause_in_background = app->settings.pause_in_background;
     model.display_refresh_hz = player_ui_display_refresh_hz(player->window);
     model.fullscreen = app->settings.fullscreen;
     model.volume = app->settings.master_volume;
@@ -1879,9 +2187,25 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                                            player_ui_music_state(player->music));
     model.music_volume = app->settings.launcher_music_volume;
     model.save_backup_keep = app->settings.save_backup_keep;
+    model.move_summary = app->move.summary;
+    model.move_restart = app->move.restart;
+    model.move_use = app->move.review.choices > 0u;
+    model.move_next = app->move.review.choices > 1u;
+    model.move_remove = app->move.review.folders > 0u;
+    if (app->move.question == PLAYER_MOVE_RESTART) {
+        model.move_question = NK_UI_STR(SETTINGS_MOVE_RESTART_ASK);
+        model.move_confirm = NK_UI_STR(SETTINGS_MOVE_RESTART);
+    } else if (app->move.question == PLAYER_MOVE_REMOVE) {
+        model.move_question = NK_UI_STR(SETTINGS_MOVE_REMOVE_ASK);
+        model.move_confirm = NK_UI_STR(SETTINGS_REMOVE);
+    } else if (app->move.question == PLAYER_MOVE_USE) {
+        model.move_question = NK_UI_STR(SETTINGS_MOVE_USE_ASK);
+        model.move_confirm = NK_UI_STR(REMOVE_SAVES_REPLACE);
+    }
     model.game_music = app->settings.launcher_game_music;
     model.launcher_fullscreen = app->settings.launcher_fullscreen;
     model.nickname = app->settings.nickname;
+    model.language = player_language_label(app->settings.game_language);
     model.build_speed = package_build_speed_name(app->settings.build_speed);
     switch (app->settings.build_speed) {
     case PACKAGE_BUILD_SPEED_BACKGROUND:
@@ -1961,7 +2285,26 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         model.online_play_list_busy = app->online_play_list_busy;
         model.online_play_list_live = app->online_play_list_live;
         model.online_play_list_downloadable = app->online_play_list_downloadable;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        if (app->active_view == VIEW_ONLINE_PLAY_SERVERS && !model.online_play_list_busy) {
+            static char last[256];
+            if (strcmp(last, model.online_play_list_status) != 0) {
+                snprintf(last, sizeof(last), "%s", model.online_play_list_status);
+                printf("[PLAYER_UI_TEST] picker live=%d first=%s status=%s\n", model.online_play_list_live,
+                       app->online_play_list.count ? app->online_play_list.entries[0].host : "", last);
+            }
+        }
+#endif
+        model.update_check_available = app->update_check_available;
         model.online_play_card_server = app->online_play_card_server;
+        {
+            const NkAdhocStatusSource *status =
+                nk_adhoc_status_source_for(app->online_play_card_server);
+            model.online_play_card_count_host = status ? status->host : NULL;
+        }
+        model.online_play_card_already_on =
+            player_app_online_play_consented(&app->settings) &&
+            strcmp(app->settings.online_play_consent, app->online_play_card_server) == 0;
         {
             /* The card names exactly what a game will contact: the runtime's own parser
                (nk_launch.c passes the same string to it). */
@@ -1991,6 +2334,12 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                      sizeof(player->settings_online_play_status), "%s",
                      NK_UI_STR(ADAPTER_ONLINE_PLAY_INACTIVE));
         }
+        /* The host refuses the server's network (#5103): that is what the player must act on. */
+        model.online_play_blocked = player_app_online_play_blocked_text(app);
+        if (model.online_play_blocked != NULL) {
+            snprintf(player->settings_online_play_status,
+                     sizeof(player->settings_online_play_status), "%s", model.online_play_blocked);
+        }
         model.online_play_row_value = player->settings_online_play_row;
         model.online_play_status = player->settings_online_play_status;
         model.online_play_console_id = app->online_play_console_id;
@@ -2002,12 +2351,25 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                       ? app->settings.online_play_port_offset
                                       : NK_RELAY_PORT_OFFSET));
         model.online_play_port_offset = player->settings_online_play_port;
+        model.cross_play = app->settings.multiplayer_cross_play;
+        model.cross_play_waits = app->is_game_running;
         player_ui_local_play_fill(player, app, &model);
     }
     model.download_cover_art = app->settings.download_cover_art;
+    model.cover_art_available = app->cover_art_available;
+    model.steam_art = app->settings.steam_artwork;
+    model.steam_art_available = nk_steam_host_supported(model.host);
+    model.steam_art_key_chars = app->steam_art_key_chars;
+    model.steam_art_key_note = app->steam_art_key_note;
     /* RetroAchievements (#1316) is on the Online and developer page. */
     model.achievements_enabled = app->settings.achievements_enabled;
     model.achievements_available = app->achievements_store_available;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (player_ui_test_online_rows_all()) {
+        model.discord_available = true;
+        model.achievements_available = true;
+    }
+#endif
     model.achievements_signed_in = app->achievements_signed_in;
     model.achievements_account = app->achievements_account[0] ? app->achievements_account : NULL;
     model.achievements_status = player_app_achievements_status_line(app);
@@ -2015,11 +2377,13 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.achievements_username = player->ra_form.username;
     model.achievements_password_chars = player_ui_sign_in_password_chars(&player->ra_form);
     model.achievements_sign_in_pending = app->achievements_sign_in_pending;
+    model.achievements_unsent = app->achievements_unsent;
     /* Cheats turn achievements off for every game, so this page says so too
        (player_app_achievements_block; the title page adds the 60 FPS package). */
     if (model.achievements_enabled) {
         const char *blocked = player_app_achievements_block(app, -1);
         if (blocked) model.achievements_status = blocked;
+        if (nk_offline()) model.achievements_status = NK_UI_STR(SHARED_OFFLINE);
     }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     {
@@ -2061,9 +2425,48 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.cheat_db_licence = app->cheat_db.source.licence;
     model.cheat_db_import = app->cheat_db.import_path[0] != '\0';
     model.cheat_db_replace = app->cheat_db.replace;
-    model.cheat_db_download_available = app->cheat_db.download_available;
+    model.cheat_db_download_available = app->cheat_db.download_available &&
+                                        !nk_offline();
     model.cheat_db_busy = app->cheat_db.busy || app->cheat_db.picking;
     model.cheat_db_fetching_sources = app->cheat_db.fetching_sources;
+    for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
+        const PlayerOnlineCheckLine *line = &app->online_check.lines[i];
+        PlayerUiOnlineCheckLine *row = &model.online_check[i];
+        row->name = player_online_check_name((PlayerOnlineCheckFeature)i);
+        row->text = player_online_check_text((PlayerOnlineCheckFeature)i, line->state);
+        row->detail = line->detail;
+        switch (line->state) {
+            case PLAYER_ONLINE_CHECK_OK: row->tone = PLAYER_UI_ONLINE_CHECK_GOOD; break;
+            case PLAYER_ONLINE_CHECK_NOT_SIGNED_IN: row->tone = PLAYER_UI_ONLINE_CHECK_PLAIN; break;
+            case PLAYER_ONLINE_CHECK_OFF:
+            case PLAYER_ONLINE_CHECK_NO_DATABASE:
+            case PLAYER_ONLINE_CHECK_OFFLINE:
+            case PLAYER_ONLINE_CHECK_READY:
+            case PLAYER_ONLINE_CHECK_RUNNING:
+            case PLAYER_ONLINE_CHECK_UNAVAILABLE:
+            case PLAYER_ONLINE_CHECK_CANCELLED: row->tone = PLAYER_UI_ONLINE_CHECK_QUIET; break;
+            default: row->tone = PLAYER_UI_ONLINE_CHECK_BAD; break;
+        }
+    }
+    model.online_check_running = app->online_check.running;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (app->active_view == VIEW_ONLINE_CHECK) {
+        /* Each line of Check online features when it changes. */
+        static PlayerOnlineCheckLine reported[PLAYER_ONLINE_CHECK_COUNT];
+        static bool any_reported;
+        for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
+            const PlayerOnlineCheckLine *line = &app->online_check.lines[i];
+            if (any_reported && reported[i].state == line->state &&
+                strcmp(reported[i].detail, line->detail) == 0) continue;
+            reported[i] = *line;
+            printf("[PLAYER_UI_TEST] next_ui_online_check %s: %s|%s\n",
+                   player_online_check_name((PlayerOnlineCheckFeature)i),
+                   player_online_check_text((PlayerOnlineCheckFeature)i, line->state),
+                   line->detail);
+        }
+        any_reported = true;
+    }
+#endif
     /* An empty label is "Measuring…" while its result is on the way, else unknown. */
     model.shared_cache_size = app->shared_cache_size_label[0] || !app->build_storage_measuring
                                   ? app->shared_cache_size_label : NK_UI_STR(SETTINGS_MEASURING);
@@ -2073,16 +2476,19 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                      ? app->cover_art_cache_size_label
                                      : NK_UI_STR(SETTINGS_MEASURING);
     model.build_stopping = player_app_build_stopping_text(app);
-    model.reset_waiting = app->request_factory_reset;
+    model.reset_waiting = player_app_factory_reset_asked(app);
     model.share_system_libraries = app->settings.share_system_libraries;
-    /* A warning about the settings file or the launcher window shows on every Settings page,
-       since none of them saves while it stands (#4763). What Clear, Remove or Refresh just did
-       comes first, on the page that has those buttons, and goes when the player leaves it. */
-    if (app->settings_notice[0] != '\0') model.notice = app->settings_notice;
+    /* A warning about the settings file or the launcher window shows on every Settings page
+       (#4763), and so do settings that could not be saved (#5585). What Clear, Remove or
+       Refresh just did comes first, on the page that has those buttons, and goes when the
+       player leaves it. */
+    static char warnings[PLAYER_SETTINGS_NOTICES_MAX];
+    player_app_settings_notices_join(app, warnings, sizeof(warnings));
+    if (warnings[0] != '\0') model.notice = warnings;
     if (model.page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE && app->settings_result[0] != '\0') {
-        static char shown[sizeof(app->settings_result) + sizeof(app->settings_notice) + 2];
+        static char shown[sizeof(app->settings_result) + sizeof(warnings) + 2];
         snprintf(shown, sizeof(shown), "%s%s%s", app->settings_result,
-                 app->settings_notice[0] != '\0' ? " " : "", app->settings_notice);
+                 warnings[0] != '\0' ? " " : "", warnings);
         model.notice = shown;
     }
     /* The graphics preset's note (#2150) says where it applies, on the page that has its row:
@@ -2122,7 +2528,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     if (model.page == PLAYER_UI_SETTINGS_PAGE_MAIN) {
         /* The main page's notice (a settings-file warning, #4763), printed when it changes. */
-        static char reported[sizeof(app->settings_notice)];
+        static char reported[sizeof(warnings)];
         const char *line = model.notice != NULL ? model.notice : "";
         if (strcmp(reported, line) != 0) {
             snprintf(reported, sizeof(reported), "%s", line);
@@ -2237,6 +2643,16 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.report_lines[model.report_line_count++] = player->report_lines[i];
         }
         model.report_file_total = report->file_total > 0 ? (size_t)report->file_total : 0u;
+        if (!player_ui_host_is_pc(model.host)) {
+            /* No ZIP: the page shows the log's newest lines, which Copy details takes along. */
+            const size_t count = player_dev_log_count(app);
+            const size_t shown = count < PLAYER_UI_REPORT_LOG_LINES ? count : PLAYER_UI_REPORT_LOG_LINES;
+            model.report_copied = report->copied;
+            for (size_t i = 0u; i < shown; ++i) {
+                model.report_lines[i] = player_dev_log_line(app, count - shown + i);
+            }
+            model.report_line_count = model.report_file_total = shown;
+        }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
         {
             static size_t reported_more = (size_t)-1;
@@ -2319,15 +2735,80 @@ static PlayerUiBindingGlyph player_ui_binding_glyph(const InputBindingGlyph *gly
     return out;
 }
 
+/* The setup page's words for the step it is on (#2576). */
+static void player_ui_pad_setup_model(PlayerUiNk *player, const InputSettingsState *input,
+                                      PlayerUiControllerModel *model) {
+    static const struct { const char *title; const char *lead; } steps[INPUT_PAD_STEP_COUNT] = {
+#define STEP(step, lead) \
+        [INPUT_PAD_STEP_##step] = {NK_UI_STR(CONTROLLER_SETUP_##step), NK_UI_STR(CONTROLLER_SETUP_##lead)}
+        STEP(SOUTH, FACE_LEAD), STEP(EAST, FACE_LEAD),
+        STEP(WEST, PRESS_LEAD), STEP(NORTH, PRESS_LEAD),
+        STEP(DPAD_UP, PRESS_LEAD), STEP(DPAD_DOWN, PRESS_LEAD),
+        STEP(DPAD_LEFT, PRESS_LEAD), STEP(DPAD_RIGHT, PRESS_LEAD),
+        STEP(LEFT_SHOULDER, PRESS_LEAD), STEP(RIGHT_SHOULDER, PRESS_LEAD),
+        STEP(LEFT_TRIGGER, PRESS_LEAD), STEP(RIGHT_TRIGGER, PRESS_LEAD),
+        STEP(BACK, SMALL_LEFT_LEAD), STEP(START, SMALL_RIGHT_LEAD),
+        STEP(LEFT_X, PUSH_LEAD), STEP(LEFT_Y, PUSH_LEAD),
+        STEP(RIGHT_X, PUSH_LEAD), STEP(RIGHT_Y, PUSH_LEAD),
+        STEP(LEFT_STICK, PRESS_LEAD), STEP(RIGHT_STICK, PRESS_LEAD),
+        STEP(GUIDE, HOME_LEAD)
+#undef STEP
+    };
+    const InputPadSetup *setup = &input->pad_setup;
+    const int step = setup->step < INPUT_PAD_STEP_COUNT ? setup->step : INPUT_PAD_STEP_COUNT - 1;
+    model->page = PLAYER_UI_CONTROLLER_PAGE_SETUP;
+    model->setup_title = steps[step].title;
+    model->setup_lead = steps[step].lead;
+    if (setup->stage == INPUT_PAD_SETUP_REST) {
+        model->setup_title = NK_UI_STR(CONTROLLER_SETUP_REST_TITLE);
+        model->setup_lead = NK_UI_STR(CONTROLLER_SETUP_REST_LEAD);
+    }
+    snprintf(player->pad_status, sizeof(player->pad_status), NK_UI_STR(CONTROLLER_SETUP_STEP_FORMAT),
+             step + 1, INPUT_PAD_STEP_COUNT);
+    model->setup_step = player->pad_status;
+    model->setup_fraction = (float)setup->step / (float)INPUT_PAD_STEP_COUNT;
+    model->setup_can_skip = input_settings_pad_setup_can_skip(input);
+    /* The controller can skip and cancel itself once the menus' two buttons are known. */
+    model->setup_how_to_stop = setup->step > INPUT_PAD_STEP_EAST ? NK_UI_STR(CONTROLLER_SETUP_HOLD)
+        : setup->known ? NK_UI_STR(CONTROLLER_SETUP_HOW_TO_STOP_AGAIN)
+                       : NK_UI_STR(CONTROLLER_SETUP_HOW_TO_STOP);
+    if (setup->stage == INPUT_PAD_SETUP_LET_GO) {
+        model->setup_note = setup->held_step == INPUT_PAD_STEP_SOUTH ? NK_UI_STR(CONTROLLER_SETUP_KEEP_HOLDING_SKIP)
+            : setup->held_step == INPUT_PAD_STEP_EAST ? NK_UI_STR(CONTROLLER_SETUP_KEEP_HOLDING_CANCEL)
+                                                      : NK_UI_STR(CONTROLLER_SETUP_LET_GO);
+    } else if (setup->note != INPUT_PAD_SETUP_NOTE_NONE) {
+        model->setup_note = setup->note == INPUT_PAD_SETUP_NOTE_TAKEN ? NK_UI_STR(CONTROLLER_SETUP_TAKEN)
+                                                                     : NK_UI_STR(CONTROLLER_SETUP_NO_STICK);
+        model->setup_note_error = true;
+    }
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    {
+        static const char *reported;
+        if (reported != model->setup_how_to_stop) {
+            reported = model->setup_how_to_stop;
+            printf("[PLAYER_UI_TEST] next_ui_pad_setup_stop %s\n", reported);
+        }
+    }
+#endif
+}
+
 /* The controller settings model, from the player's input_settings state. */
 static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp *app,
                                                   NkUiScale scale) {
     const InputSettingsState *input = &app->input_settings;
     const int16_t *axes = app->host_axes_live;
+    /* The stick chosen as the PSP's, left or right. */
+    const int16_t stick_x = input_settings_stick_value(input, NK_PSP_AXIS_ANALOG_X, axes);
+    const int16_t stick_y = input_settings_stick_value(input, NK_PSP_AXIS_ANALOG_Y, axes);
     PlayerUiControllerModel model;
     memset(&model, 0, sizeof(model));
     model.keyboard = input->device == INPUT_DEVICE_KEYBOARD;
     model.capturing = input->capturing ? input->capture_control : -1;
+    /* The control that waits keeps the focus, whatever is held or pressed meanwhile. */
+    if (model.capturing >= 0 &&
+        nk_ui_focused(player->ui) != PLAYER_UI_ID_CONTROLLER_BUTTON((size_t)model.capturing)) {
+        nk_ui_focus(player->ui, PLAYER_UI_ID_CONTROLLER_BUTTON((size_t)model.capturing));
+    }
     /* Keys as keycaps; the controller in the set of the pad the user would pick up,
        even while the keyboard drives the page. */
     model.glyph_style = model.keyboard ? NK_UI_PROMPT_KEYCAPS
@@ -2359,8 +2840,14 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     }
     model.scope_title = input_settings_is_title_scope(input);
     model.offer_scope = player_app_selected_disc_id(app) != NULL;
+    model.has_own = input_settings_has_title_mapping(input, player_app_selected_disc_id(app));
     model.offer_touch_pad = nk_platform_host_kind() == NK_HOST_ANDROID;
     model.touch_pad_on = !input->profile.touch_pad_off;
+    model.confirm_east = app->settings.confirm_east;
+    model.setup_offer = input->pad_setup_offer == INPUT_PAD_SETUP_OFFER_NEW
+        ? NK_UI_STR(CONTROLLER_SETUP_THIS)
+        : input->pad_setup_offer == INPUT_PAD_SETUP_OFFER_AGAIN ? NK_UI_STR(CONTROLLER_SETUP_THIS_AGAIN)
+                                                               : NULL;
     if (model.scope_title) {
         snprintf(player->pad_scope, sizeof(player->pad_scope), NK_UI_STR(ADAPTER_CONTROL_SCOPE_GAME),
                  input_settings_scope_label(input));
@@ -2371,10 +2858,14 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     model.noted = input->note[0] != '\0' ? input->note_control : -1;
     model.stick_right = input_settings_stick_is_right(input);
     /* A write that failed comes first: the mapping on screen is not the one on disk. */
-    if (input->has_save_diagnostic) {
+    if (input->leave_unsaved) {
+        /* The page stayed for this: alone, since the reason, shown until now, would leave the
+           line no room for it. */
+        model.status = NK_UI_STR(ADAPTER_CONTROL_LEAVE_WITHOUT_SAVING);
+        model.status_error = true;
+    } else if (input->has_save_diagnostic) {
         snprintf(player->pad_status, sizeof(player->pad_status), NK_UI_STR(ADAPTER_CONTROL_NOT_SAVED),
-                 input->save_diagnostic,
-                 input->leave_unsaved ? NK_UI_STR(ADAPTER_CONTROL_LEAVE_WITHOUT_SAVING) : "");
+                 input->save_diagnostic);
         model.status = player->pad_status;
         model.status_error = true;
     } else if (input->note[0] != '\0') {
@@ -2393,6 +2884,8 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
                  input_settings_control_name(model.capturing),
                  (input_settings_get_capture_remaining_ms(input) + 999) / 1000);
         model.status = player->pad_status;
+    } else if (input->pad_setup_offer == INPUT_PAD_SETUP_OFFER_NEW) {
+        model.status = NK_UI_STR(ADAPTER_CONTROL_UNKNOWN_CONTROLLER);
     } else if (model.keyboard) {
         model.status = NK_UI_STR(ADAPTER_CONTROL_CHOOSE_KEY);
     } else if (app->settings.controller_connected) {
@@ -2424,8 +2917,44 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     model.aim = player->pad_aim;
     model.aim_speed = player->pad_aim_speed;
     model.aim_smoothing = player->pad_aim_smoothing;
-    if (!input_settings_is_calibrating(input) && input_settings_aim_is_open(input)) {
-        model.page = PLAYER_UI_CONTROLLER_PAGE_AIM;
+    model.aim_buttons = input->profile.aim.second_stick;
+    model.aim_no_buttons = !input_settings_second_stick_on(input);
+    /* The second stick's buttons (#1791). */
+    model.second_stick_left = model.stick_right;
+    model.second_stick_for_mouse = input_settings_aim_is_open(input);
+    snprintf(player->pad_second, sizeof(player->pad_second), NK_UI_STR(ADAPTER_CONTROL_SECOND_STICK),
+             input_settings_second_stick_on(input) ? NK_UI_STR(ADAPTER_CONTROL_ON)
+                                                   : NK_UI_STR(ADAPTER_CONTROL_OFF));
+    model.second_stick = player->pad_second;
+    for (size_t d = 0u; d < PLAYER_UI_CONTROLLER_STICK_KEYS; ++d) {
+        static const char *const directions[PLAYER_UI_CONTROLLER_STICK_KEYS] = {
+            NK_UI_STR(CONTROLLER_UP), NK_UI_STR(CONTROLLER_DOWN), NK_UI_STR(CONTROLLER_LEFT),
+            NK_UI_STR(CONTROLLER_RIGHT)
+        };
+        const char *button = input_settings_second_stick_button(input, (NkPspStickDir)d);
+        snprintf(player->pad_second_buttons[d], sizeof(player->pad_second_buttons[d]),
+                 NK_UI_STR(ADAPTER_CONTROL_SECOND_STICK_BUTTON), directions[d],
+                 button != NULL ? button : NK_UI_STR(ADAPTER_CONTROL_NO_PSP_BUTTON));
+        model.second_buttons[d] = player->pad_second_buttons[d];
+    }
+    snprintf(player->pad_second_points[0], sizeof(player->pad_second_points[0]),
+             NK_UI_STR(ADAPTER_CONTROL_DEAD_ZONE),
+             player_ui_axis_percent(input->profile.second_stick.deadzone));
+    snprintf(player->pad_second_points[1], sizeof(player->pad_second_points[1]),
+             NK_UI_STR(ADAPTER_CONTROL_SECOND_STICK_PRESS),
+             player_ui_axis_percent(input->profile.second_stick.threshold));
+    model.second_deadzone = player->pad_second_points[0];
+    model.second_press = player->pad_second_points[1];
+    if (input_settings_pad_setup_active(input)) {
+        player_ui_pad_setup_model(player, input, &model);
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        return player_ui_screen_controller(player->ui, &model);
+    }
+    if (!input_settings_is_calibrating(input) &&
+        (input_settings_aim_is_open(input) || input_settings_second_stick_is_open(input))) {
+        model.page = input_settings_second_stick_is_open(input)
+                         ? PLAYER_UI_CONTROLLER_PAGE_SECOND_STICK : PLAYER_UI_CONTROLLER_PAGE_AIM;
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
         return player_ui_screen_controller(player->ui, &model);
@@ -2449,10 +2978,10 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
             model.page = PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_EXTREMES;
             snprintf(player->pad_live[0], sizeof(player->pad_live[0]),
                      NK_UI_STR(ADAPTER_CONTROL_STICK_X_SAMPLE), input->calib.sampled_min_x,
-                     input->calib.sampled_max_x, axes[NK_HOST_AXIS_LEFTX]);
+                     input->calib.sampled_max_x, stick_x);
             snprintf(player->pad_live[1], sizeof(player->pad_live[1]),
                      NK_UI_STR(ADAPTER_CONTROL_STICK_Y_SAMPLE), input->calib.sampled_min_y,
-                     input->calib.sampled_max_y, axes[NK_HOST_AXIS_LEFTY]);
+                     input->calib.sampled_max_y, stick_y);
             snprintf(player->pad_live[2], sizeof(player->pad_live[2]),
                      NK_UI_STR(ADAPTER_CONTROL_LEFT_TRIGGER_SAMPLE), input->calib.sampled_rest_lt,
                      input->calib.sampled_max_lt);
@@ -2481,7 +3010,7 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
             int pressed = 0;
             nk_input_profile_eval_analog(&input->profile, axes, &psp_x, &psp_y);
             snprintf(player->pad_live[0], sizeof(player->pad_live[0]), NK_UI_STR(ADAPTER_CONTROL_STICK_LIVE),
-                     axes[NK_HOST_AXIS_LEFTX], axes[NK_HOST_AXIS_LEFTY]);
+                     stick_x, stick_y);
             snprintf(player->pad_live[1], sizeof(player->pad_live[1]),
                      NK_UI_STR(ADAPTER_CONTROL_PSP_STICK_LIVE),
                      (unsigned)psp_x, (unsigned)psp_y,
@@ -2657,7 +3186,6 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
     player->queue_follow_button = 0u;
     memset(&model, 0, sizeof(model));
     model.host = nk_platform_host_kind();
-    model.form = nk_platform_device_form();
     model.rows = player->queue_rows;
     model.row_count = shown;
     model.first_row = player->queue_first;
@@ -2719,9 +3247,6 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
 static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
                                             NkUiScale scale, double now_s) {
     PlayerUiAction none = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
-    if (player_app_asking_remove_fonts(app)) {
-        return player_ui_render_settings(player, app, scale);
-    }
     if (app->active_view == VIEW_SETUP_WIZARD) {
         return player_ui_render_wizard(player, app, scale);
     }
@@ -2784,9 +3309,11 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         }
         model.now_s = player_app_reduce_motion(app) ? 0.0 : now_s;
         {
+            /* The games the queue screen lists behind this build, by its rule. */
             int waiting = 0;
             for (int i = 0; app->rebuild_queue.active && i < app->rebuild_queue.count; ++i) {
-                if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING) waiting++;
+                if (app->rebuild_queue.entries[i].state == PLAYER_REBUILD_PENDING &&
+                    player_app_build_queue_entry_game(app, i) >= 0) waiting++;
             }
             if (waiting > 0) {
                 if (waiting == 1) {
@@ -2825,6 +3352,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         model.in_progress = app->active_view == VIEW_PREREQ_PROGRESS;
         model.asking_cancel = app->asking_cancel;
         model.repair = pre->repair;
+        model.go_offline = nk_offline();
         model.items = player->prereq_items;
         model.item_count = count;
         model.total_bytes = (unsigned long long)pre->total_bytes;
@@ -2876,6 +3404,10 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
 /* The Controls page's screens after the mapping (0): the calibration steps 1 to 3
    (GuidedCalibrationStage), then the mouse aiming settings (#1791). */
 #define PLAYER_UI_CONTROLLER_AIM_SCREEN 4u
+/* Then setting up a controller SDL has no layout for (#2576). */
+#define PLAYER_UI_CONTROLLER_SETUP_SCREEN 5u
+/* And the second stick's buttons (#1791). */
+#define PLAYER_UI_CONTROLLER_SECOND_SCREEN 6u
 typedef char player_ui_aim_screen_follows_the_calibration_steps[
     PLAYER_UI_CONTROLLER_AIM_SCREEN > (unsigned)CALIBRATION_STAGE_RESULT ? 1 : -1];
 
@@ -2900,18 +3432,52 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
         case VIEW_CONTROLLER_SETTINGS:
             /* The calibration steps are 1 to 3; the mouse aiming settings (#1791) are the
                screen after them. */
-            screen += input_settings_is_calibrating(&app->input_settings)
+            screen += input_settings_pad_setup_active(&app->input_settings)
+                ? PLAYER_UI_CONTROLLER_SETUP_SCREEN
+                : input_settings_is_calibrating(&app->input_settings)
                 ? (unsigned)input_settings_get_calibration_stage(&app->input_settings)
+                : input_settings_second_stick_is_open(&app->input_settings)
+                    ? PLAYER_UI_CONTROLLER_SECOND_SCREEN
                 : input_settings_aim_is_open(&app->input_settings)
                     ? PLAYER_UI_CONTROLLER_AIM_SCREEN
                     : (unsigned)CALIBRATION_STAGE_INACTIVE;
             break;
-        case VIEW_SETTINGS: screen += app->performance_page ? 1u : 0u; break;
+        case VIEW_ONLINE_SETTINGS:
+            screen += app->achievements_sign_out_asked ? 1u : app->steam_art_settings_open ? 2u : 0u;
+            break;
+        case VIEW_SETTINGS:
+            screen += app->move.open ? (app->move.question ? 3u : 2u) : app->performance_page ? 1u : 0u;
+            break;
         case VIEW_UPDATES: screen += (unsigned)app->update.phase; break;
+        /* The second question opens with the focus on Back, never on the button under it. */
+        case VIEW_CONFIRM_FACTORY_RESET: screen += app->factory_delete_asked ? 1u : 0u; break;
         case VIEW_PROBLEM_REPORT: screen += (unsigned)app->report.phase; break;
         default: break;
     }
     return screen;
+}
+
+/* The control Settings > Online and developer opens on: its first row, Developer mode, or,
+   back from a page that one of its rows opened (`from`), that row (#5914). */
+static NkUiId player_ui_online_settings_focus(const PlayerApp *app, PlayerView from) {
+    switch (from) {
+        case VIEW_ONLINE_PLAY_SETTINGS: return PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
+        /* Only Local play's card comes back here; Online play's goes to its own page. */
+        case VIEW_ONLINE_PLAY_CARD: return PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
+        case VIEW_CHEAT_DB:
+        case VIEW_CHEAT_DB_BUSY:
+        case VIEW_CHEAT_DB_CONFIRM: return PLAYER_UI_ID_SETTINGS_CHEAT_DB;
+        case VIEW_ACHIEVEMENTS_CARD: return PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS;
+        /* The account's row is there while RetroAchievements is on. */
+        case VIEW_ACHIEVEMENTS_SIGN_IN:
+            return app->settings.achievements_enabled ? PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT
+                                                      : PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS;
+        /* So is the log's button while Developer mode is. */
+        case VIEW_DEVELOPER_LOG:
+            return app->settings.developer_mode ? PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG
+                                                : PLAYER_UI_ID_SETTINGS_DEVELOPER;
+        default: return PLAYER_UI_ID_SETTINGS_DEVELOPER;
+    }
 }
 
 static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
@@ -2926,7 +3492,12 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 /* CANCEL COPY is never the default focus either: a second Enter or South would
                    stop the copy the first one started (#5594). */
                 if (app->wizard.step != WIZARD_STEP_INSPECT_VERIFY || !app->wizard.is_extracting) {
-                    focus = PLAYER_UI_ID_WIZARD_PRIMARY;
+                    bool second = (app->wizard.step == WIZARD_STEP_LOOK &&
+                                   app->settings.enhanced.library == PLAYER_PLAY_ENHANCED) ||
+                                  (app->wizard.step == WIZARD_STEP_CONTROLS && app->settings.confirm_east);
+                    focus = second ? PLAYER_UI_ID_WIZARD_SECOND
+                            : app->wizard.step == WIZARD_STEP_NAME ? PLAYER_UI_ID_WIZARD_CANCEL /* Continue */
+                                                                   : PLAYER_UI_ID_WIZARD_PRIMARY;
                 }
                 break;
             case VIEW_BUILDING_PACKAGE:
@@ -2948,7 +3519,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
             case VIEW_UNSUPPORTED_TITLE: focus = PLAYER_UI_ID_DISC_PRIMARY; break;
             case VIEW_SETTINGS:
                 /* Back from one of its pages, focus the button that opened it. */
-                focus = app->performance_page ? PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE
+                focus = app->move.open ? PLAYER_UI_ID_SETTINGS_BACK
+                    : player->last_move_page ? PLAYER_UI_ID_SETTINGS_MOVE_SHOW
+                    : app->performance_page ? PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE
                     : player->last_performance_page ? PLAYER_UI_ID_SETTINGS_PERFORMANCE
                     : player->last_view == VIEW_ONLINE_SETTINGS ? PLAYER_UI_ID_SETTINGS_ONLINE
                     : player->last_view == VIEW_ACCESSIBILITY_SETTINGS
@@ -2972,18 +3545,29 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
             case VIEW_CONTROLLER_SETTINGS: {
                 /* Each calibration step is a screen of its own; the mapping
                    opens on the first button, or on Calibrate after a step. The
-                   mouse aiming settings (#1791) open on their switch, and the
-                   mapping after them on the button that opened them. */
+                   mouse aiming settings (#1791) open on their switch, the second
+                   stick's buttons on the first direction, and what they were opened
+                   from on the button that opened them. */
                 GuidedCalibrationStage stage =
                     input_settings_is_calibrating(&app->input_settings)
                         ? input_settings_get_calibration_stage(&app->input_settings)
                         : CALIBRATION_STAGE_INACTIVE;
+                const unsigned base = (unsigned)VIEW_CONTROLLER_SETTINGS * 64u + 1u;
                 bool aiming = stage == CALIBRATION_STAGE_INACTIVE &&
                               input_settings_aim_is_open(&app->input_settings);
-                focus = stage == CALIBRATION_STAGE_REST ? PLAYER_UI_ID_CONTROLLER_CALIBRATION_CANCEL
+                focus = input_settings_pad_setup_active(&app->input_settings)
+                        ? PLAYER_UI_ID_CONTROLLER_SETUP_CANCEL
+                    : stage == CALIBRATION_STAGE_REST ? PLAYER_UI_ID_CONTROLLER_CALIBRATION_CANCEL
                     : stage != CALIBRATION_STAGE_INACTIVE
                         ? PLAYER_UI_ID_CONTROLLER_CALIBRATION_PRIMARY
+                    : stage == CALIBRATION_STAGE_INACTIVE &&
+                            input_settings_second_stick_is_open(&app->input_settings)
+                        ? (NkUiId)(PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS + 1u)
+                    : aiming && player->flow_screen == base + PLAYER_UI_CONTROLLER_SECOND_SCREEN
+                        ? PLAYER_UI_ID_CONTROLLER_AIM_BUTTONS
                     : aiming ? PLAYER_UI_ID_CONTROLLER_AIM_TOGGLE
+                    : player->flow_screen == screen + PLAYER_UI_CONTROLLER_SECOND_SCREEN
+                        ? PLAYER_UI_ID_CONTROLLER_SECOND_OPEN
                     : player->flow_screen == screen + PLAYER_UI_CONTROLLER_AIM_SCREEN
                         ? PLAYER_UI_ID_CONTROLLER_AIM_OPEN
                     : player->flow_screen > screen &&
@@ -2991,6 +3575,8 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                         ? PLAYER_UI_ID_CONTROLLER_CALIBRATE
                         : PLAYER_UI_ID_CONTROLLER_BUTTON(0u);
                 returns = focus == PLAYER_UI_ID_CONTROLLER_AIM_OPEN ||
+                          focus == PLAYER_UI_ID_CONTROLLER_AIM_BUTTONS ||
+                          focus == PLAYER_UI_ID_CONTROLLER_SECOND_OPEN ||
                           focus == PLAYER_UI_ID_CONTROLLER_CALIBRATE;
                 break;
             }
@@ -3030,26 +3616,36 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                                                                         : PLAYER_UI_ID_UPDATE_CHECK;
                         break;
                 }
+                if (nk_offline() && (focus == PLAYER_UI_ID_UPDATE_CHECK ||
+                                                 focus == PLAYER_UI_ID_UPDATE_DOWNLOAD)) {
+                    focus = PLAYER_UI_ID_SETTINGS_BACK;
+                }
                 break;
             case VIEW_PROBLEM_REPORT:
-                focus = app->report.phase == PLAYER_REPORT_PREVIEWED
+                focus = !player_ui_host_is_pc(player_ui_nk_host()) ? PLAYER_UI_ID_REPORT_COPY
+                    : app->report.phase == PLAYER_REPORT_PREVIEWED
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
             case VIEW_ONLINE_SETTINGS:
-                /* Developer mode is the first row. Coming back from the Online play
-                   page returns to its row. */
-                if (player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
-                    focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
-                } else if (player->last_view == VIEW_CHEAT_DB ||
-                           player->last_view == VIEW_CHEAT_DB_BUSY) {
-                    focus = PLAYER_UI_ID_SETTINGS_CHEAT_DB;
-                } else {
-                    focus = PLAYER_UI_ID_SETTINGS_DEVELOPER;
-                }
-                returns = focus != PLAYER_UI_ID_SETTINGS_DEVELOPER;
+                /* Questions start on safe answers. Returning from a row's page restores that row. */
+                focus = app->achievements_sign_out_asked ? PLAYER_UI_ID_ACHIEVEMENTS_STAY
+                    : app->steam_art_settings_open ? PLAYER_UI_ID_STEAM_ART_NOT_NOW
+                    : player->flow_screen == screen + 1u
+                        ? PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT
+                    : player->flow_screen == screen + 2u
+                        ? PLAYER_UI_ID_SETTINGS_STEAM_ART
+                    : player->last_view == VIEW_ONLINE_CHECK
+                        ? PLAYER_UI_ID_SETTINGS_ONLINE_CHECK
+                    : player_ui_online_settings_focus(app, player->last_view);
+                returns = focus != PLAYER_UI_ID_SETTINGS_DEVELOPER &&
+                          !app->achievements_sign_out_asked && !app->steam_art_settings_open;
+                break;
+            case VIEW_ONLINE_CHECK:
+                focus = nk_offline() ? PLAYER_UI_ID_SETTINGS_BACK : PLAYER_UI_ID_ONLINE_CHECK_START;
                 break;
             case VIEW_CHEAT_DB:
-                focus = app->cheat_db.download_available && !app->cheat_db.busy
+                focus = app->cheat_db.download_available && !app->cheat_db.busy &&
+                        !nk_offline()
                     ? PLAYER_UI_ID_CHEAT_DB_DOWNLOAD : PLAYER_UI_ID_CHEAT_DB_IMPORT;
                 break;
             case VIEW_CHEAT_DB_BUSY:
@@ -3086,6 +3682,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         }
     }
     player->last_view = app->active_view;
+    player->last_move_page = app->move.open;
     player->last_performance_page = app->performance_page;
     if (app->active_view != VIEW_CONFIRM_FACTORY_RESET) player->reset_folders_ready = false;
     if (app->active_view != VIEW_PREREQ_ABOUT) {
@@ -3114,8 +3711,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                player->flow_screen == (unsigned)app->active_view * 64u + 1u +
                                           PLAYER_UI_REMOVE_FONTS_SCREEN) {
         /* Canceled, or a font that could not be removed: the button that asked. */
-        focus = app->active_view == VIEW_SETUP_WIZARD ? PLAYER_UI_ID_WIZARD_REMOVE_FONTS
-                                                      : PLAYER_UI_ID_SETTINGS_REMOVE_FONTS;
+        focus = PLAYER_UI_ID_SETTINGS_REMOVE_FONTS;
         returns = true;
     }
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
@@ -3142,6 +3738,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                app->selected_game_index < app->game_count) {
         /* A flow that added a game (ADD TO LIBRARY) ends on its card. */
         player->library_focus_pending = true;
+        player->library_focus_by_place = false;
         player->library_focus_index = (size_t)app->selected_game_index;
     } else if (player->pre_flow_focus != 0u) {
         nk_ui_focus_return(player->ui, player->pre_flow_focus);
@@ -3276,8 +3873,8 @@ const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, si
     if (count != NULL && cap > 0u) count[0] = '\0';
     if (player == NULL || !player->nickname_open) return NULL;
     if (count != NULL) (void)ui_keyboard_count_text(&player->nickname_keyboard, count, cap);
-    if (player->nickname_is_ra_password) {
-        /* A password is reported as the editor shows it: one star per character. */
+    if (player->nickname_is_ra_password || player->nickname_is_steam_key) {
+        /* A password or a key is reported as the editor shows it: one star per character. */
         static char stars[PLAYER_UI_RA_PASSWORD_MAX + 1u];
         size_t n = 0u;
         for (const unsigned char *c = (const unsigned char *)player->nickname_text;
@@ -3302,11 +3899,19 @@ bool player_ui_nk_test_laid_out(const PlayerUiNk *player) {
     return player != NULL && player->ui != NULL && nk_ui_laid_out(player->ui);
 }
 
+bool player_ui_nk_test_art_busy(const PlayerUiNk *player) {
+    return player != NULL && player_ui_art_busy(player->art);
+}
+
 int player_ui_nk_test_device_resets(const PlayerUiNk *player) {
     NkUiSdlrStats stats;
     if (player == NULL || player->backend == NULL) return -1;
     nk_ui_sdlr_get_stats(player->backend, &stats);
     return (int)stats.device_resets;
+}
+
+int player_ui_nk_test_prompt_style(const PlayerUiNk *player) {
+    return player != NULL ? (int)nk_ui_input_prompt_style(&player->input.input) : -1;
 }
 
 int player_ui_nk_test_backdrop(const PlayerUiNk *player, bool *shown) {
@@ -3369,7 +3974,7 @@ static void player_ui_remove_sizes_end(PlayerUiNk *player) {
 static void player_ui_remove_rows(PlayerUiNk *player) {
     static const char *const labels[PLAYER_REMOVAL_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_REMOVE_BUILT_PACKAGE), NK_UI_STR(ADAPTER_REMOVE_BUILD_CACHE),
-        NK_UI_STR(ADAPTER_REMOVE_COPIED_DISC_FILES)
+        NK_UI_STR(ADAPTER_REMOVE_COPIED_DISC_FILES), NK_UI_STR(ADAPTER_REMOVE_TEXTURE_PACK)
     };
     player->remove_item_count = 0u;
     for (int kind = 0; kind < PLAYER_REMOVAL_KIND_COUNT; ++kind) {
@@ -3406,18 +4011,15 @@ static bool player_ui_open_remove(PlayerUiNk *player, const PlayerApp *app, int 
         job->app = player_app_worker_copy(app);
         job->index = index;
         job->plan = player->remove_plan;
-        if (job->app != NULL) {
+        if (job->app != NULL && !player_ui_test_fail_remove_thread_create()) {
             job->thread = SDL_CreateThread(player_ui_remove_sizes_worker, NULL, job);
         }
     }
     if (job != NULL && job->thread != NULL) {
         player->remove_sizes = job;
     } else {
-        /* Without a worker they are added up here, as the launcher always did. */
         if (job != NULL) free(job->app);
         free(job);
-        (void)player_app_measure_game_removal(app, index, &player->remove_plan, NULL, NULL);
-        player->remove_sized = true;
     }
     player_ui_remove_rows(player);
     player->remove_delete_saves = false;
@@ -3467,138 +4069,87 @@ static void player_ui_saves_problem(PlayerUiNk *player, const char *problem) {
     fprintf(stderr, "[PLAYER] The Saves page could not list the saves: %s\n", problem);
 }
 
-static void player_ui_saves_reload(PlayerUiNk *player, PlayerApp *app, int index) {
+/* Whether a worker copies saves of the Saves page's game: the card shows that and nothing else. */
+static bool player_ui_saves_working(const PlayerUiNk *player, const PlayerApp *app) {
+    const PlayerUiSavesJob *job = player->saves_job;
+    const int index = job ? player_app_resolve_game(app, &player->title_game) : -1;
+    return index >= 0 && strcmp(app->games[index].disc_id,
+                                job->bring_in ? job->bringing.disc_id : job->saves.disc_id) == 0;
+}
+
+/* The page offers nothing to bring in until a look has an answer again. */
+static void player_ui_saves_look_forget(PlayerUiNk *player) {
+    memset(&player->saves_look, 0, sizeof(player->saves_look));
+    player->saves_look_known = false;
+    player->saves_look_disc[0] = '\0';
+    player->saves_bring_in_problem[0] = '\0';
+    player->saves_bring_in_question[0] = '\0';
+    player->saves_bring_in_note[0] = '\0';
+}
+
+static void player_ui_saves_look_keep(PlayerUiNk *player, const char *disc_id,
+                                      const NkMemstickBringLook *found) {
+    const NkMemstickCollisionResult result = found->result;
+    player_ui_saves_look_forget(player);
+    player->saves_look = *found;
+    player->saves_look_known = true;
+    (void)snprintf(player->saves_look_disc, sizeof(player->saves_look_disc), "%s", disc_id);
+    if (found->offer.name[0])
+        player_app_bring_in_words(found, player->saves_bring_in_question,
+                                  sizeof(player->saves_bring_in_question),
+                                  player->saves_bring_in_note,
+                                  sizeof(player->saves_bring_in_note));
+    if (result != NK_MEMSTICK_COLLISION_COPIED && result != NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED &&
+        result != NK_MEMSTICK_COLLISION_INVALID) {
+        player_bring_in_problem(nk_platform_host_kind(), result, true,
+                                player->saves_bring_in_problem,
+                                sizeof(player->saves_bring_in_problem));
+        fprintf(stderr, "SAVES_BRING_IN_CHECK %s\n", nk_memstick_bring_in_result_code(result));
+    }
+}
+
+/* The shared stick's room (#5716), in words; NULL when there is no such stick. */
+static void player_ui_saves_room_fill(PlayerUiNk *player, const PlayerStickUsage *usage) {
+    char used[24], size[24], room[24];
+    char *low = player->saves_stick_low;
+    const size_t cap = sizeof(player->saves_stick_low);
+    player->saves_stick_usage[0] = '\0';
+    low[0] = '\0';
+    if (!usage) return;
+    if (!usage->readable) {
+        (void)snprintf(player->saves_stick_usage, sizeof(player->saves_stick_usage), "%s",
+                       NK_UI_STR(REMOVE_SAVES_STICK_UNREADABLE));
+        return;
+    }
+    player_ui_saves_bytes(used, sizeof(used), usage->used);
+    player_ui_saves_bytes(size, sizeof(size), usage->size);
+    (void)snprintf(player->saves_stick_usage, sizeof(player->saves_stick_usage),
+                   NK_UI_STR(REMOVE_SAVES_STICK_USAGE_FORMAT), used, size);
+    if (!usage->low) return;
+    player_ui_saves_bytes(room, sizeof(room), usage->free_bytes);
+    player_saves_room_text(nk_platform_host_kind(),
+                           usage->drive_limits ? PLAYER_SAVES_TEXT_DRIVE_LOW
+                                              : PLAYER_SAVES_TEXT_STICK_LOW, room, low, cap);
+    for (size_t i = 0u; i < usage->largest_count; ++i) {
+        size_t at = strlen(low);
+        player_ui_saves_bytes(size, sizeof(size), usage->largest[i].bytes);
+        (void)snprintf(low + at, cap - at, NK_UI_STR(REMOVE_SAVES_STICK_LARGEST_ITEM_FORMAT),
+                       i == 0u ? NK_UI_STR(REMOVE_SAVES_STICK_LARGEST) : ", ",
+                       usage->largest[i].path, size);
+    }
+    if (usage->largest_count > 0u) {
+        size_t at = strlen(low);
+        (void)snprintf(low + at, cap - at, ".");
+    }
+}
+
+/* The backups of the page shown, in words. */
+static void player_ui_saves_rows_fill(PlayerUiNk *player) {
     static const char *const kinds[PLAYER_SAVE_BACKUP_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_SAVES_BACKUP_REGULAR), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_RESTORE),
         NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_ADD), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_REMOVE),
         NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_LAUNCH)
     };
-    char folder[NK_MAX_PATH];
-    uint64_t bytes = 0u;
-    PlayerSaveUnit units[PLAYER_UI_SAVES_UNIT_CAP];
-    PlayerSaveUnitSummary summary;
-    size_t listed;
-    player->saves_read_blocked = player_app_saves_blocker(app, index) != NULL;
-    player->saves_has = false;
-    player->saves_part_unread = false;
-    player->saves_bytes = 0u;
-    player->saves_unit_count = 0u;
-    player->saves_units_more = 0u;
-    player->saves_units_note[0] = '\0';
-    player->saves_unsure = false;
-    player->saves_units_problem[0] = '\0';
-    player->saves_kept_count = 0u;
-    player->saves_kept_more = 0u;
-    player->saves_refused_count = 0u;
-    player->saves_refused_more = 0u;
-    /* A READY shared stick (#2744): the game's saves are its units there. */
-    listed = player_app_list_save_units(app, index, units, PLAYER_UI_SAVES_UNIT_CAP, &summary);
-    player->saves_place = summary.place;
-    player->saves_record_missing = summary.record_missing;
-    if (summary.place == PLAYER_SAVES_SHARED_STICK) {
-        for (size_t i = 0u; i < listed; ++i) {
-            char size[24];
-            player_ui_saves_bytes(size, sizeof(size), units[i].bytes);
-            char *text = player->saves_unit_text[i];
-            size_t cap = sizeof(player->saves_unit_text[i]);
-            int written = snprintf(text, cap, NK_UI_STR(REMOVE_SAVES_UNIT_FORMAT), units[i].path,
-                                   size, units[i].shared ? NK_UI_STR(REMOVE_SAVES_UNIT_SHARED) : "");
-            /* A stick path longer than the row is cut, and says so with "...". */
-            if (written < 0) {
-                text[0] = '\0';
-            } else if ((size_t)written >= cap && cap > 4u) {
-                memcpy(text + cap - 4u, "...", 4u);
-            }
-            player->saves_units[i] = player->saves_unit_text[i];
-        }
-        player->saves_unit_count = listed;
-        player->saves_units_more = summary.unit_count > listed ? summary.unit_count - listed : 0u;
-        player->saves_unsure = summary.unsure_count > 0u;
-        if (player->saves_unsure) {
-            (void)snprintf(player->saves_units_note, sizeof(player->saves_units_note),
-                           NK_UI_STR(REMOVE_SAVES_UNSURE_FORMAT),
-                           (unsigned long)summary.unsure_count);
-        } else if (summary.unclaimed_count > 0u) {
-            player_saves_unclaimed_text((unsigned long)summary.unclaimed_count,
-                                        player->saves_units_note, sizeof(player->saves_units_note));
-        }
-        if (summary.left_out_own) {
-            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
-                           NK_UI_STR(ADAPTER_SAVES_LEFT_OUT_OWN_FORMAT), summary.left_out);
-        } else if (summary.left_out_count > 0u) {
-            size_t used = strlen(player->saves_units_note);
-            char *at = player->saves_units_note + used;
-            size_t room = sizeof(player->saves_units_note) - used;
-            if (summary.left_out_count == 1u) {
-                (void)snprintf(at, room, NK_UI_STR(REMOVE_SAVES_LEFT_OUT_FORMAT), used ? " " : "",
-                               summary.left_out);
-            } else {
-                (void)snprintf(at, room, NK_UI_STR(REMOVE_SAVES_LEFT_OUT_MORE_FORMAT),
-                               used ? " " : "", summary.left_out,
-                               (unsigned long)(summary.left_out_count - 1u));
-            }
-        }
-        if (summary.problem[0] != '\0') player_ui_saves_problem(player, summary.problem);
-        if (summary.unit_count > 0u) {
-            player->saves_has = true;
-            player->saves_bytes = summary.bytes;
-        }
-        player->saves_part_unread = summary.part_unread || summary.problem[0] != '\0';
-    } else if (summary.place == PLAYER_SAVES_REFUSED) {
-        player->saves_part_unread = true;
-        if (summary.problem_kind != PLAYER_SAVE_UNITS_PROBLEM_OTHER &&
-            summary.recovery_path[0] != '\0') {
-            const char *format = NK_UI_STR(REMOVE_SAVES_RECOVERY_UNKNOWN_FORMAT);
-            if (summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_OLD)
-                format = NK_UI_STR(REMOVE_SAVES_RECOVERY_OLD_FORMAT);
-            else if (summary.problem_kind == PLAYER_SAVE_UNITS_RECOVERY_SHARED)
-                format = NK_UI_STR(REMOVE_SAVES_RECOVERY_SHARED_FORMAT);
-            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
-                           format, summary.recovery_path);
-        } else if (summary.record_missing &&
-                   nk_platform_get_path(NK_PATH_SAVES, folder, sizeof(folder))) {
-            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
-                           NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT), folder);
-        } else {
-            player_ui_saves_problem(player, summary.problem);
-        }
-    } else if (player_app_save_folder(&app->games[index], folder, sizeof(folder))) {
-        /* Back up stays on for a folder that was not read whole: it names the save it can't read. */
-        player->saves_part_unread = !player_app_measure_saves(folder, &bytes);
-        player->saves_has = bytes > 0u || player->saves_part_unread;
-        player->saves_bytes = bytes;
-    }
-    /* The game's kept copies, and the saves its last run could not use (#4850). */
-    size_t total = 0u;
-    if (summary.place == PLAYER_SAVES_SHARED_STICK || summary.place == PLAYER_SAVES_OLD_FOLDER) {
-        player->saves_kept_count = player_app_list_kept_copies(
-            app, index, player->saves_kept_text, PLAYER_UI_SAVES_UNIT_CAP, &total);
-        for (size_t i = 0u; i < player->saves_kept_count; ++i)
-            player->saves_kept[i] = player->saves_kept_text[i];
-        player->saves_kept_more = total - player->saves_kept_count;
-        player->saves_refused_count = player_app_list_refused_saves(
-            app, index, player->saves_refused_text, PLAYER_UI_SAVES_UNIT_CAP, &total);
-        for (size_t i = 0u; i < player->saves_refused_count; ++i)
-            player->saves_refused[i] = player->saves_refused_text[i];
-        player->saves_refused_more = total - player->saves_refused_count;
-    }
-    NkMemstickCollisionResult offer = player_app_bring_in_offer(app, index, &player->saves_bring_in);
-    player->saves_bring_in_problem[0] = '\0';
-    player->saves_bring_in_question[0] = '\0';
-    player->saves_bring_in_note[0] = '\0';
-    if (player->saves_bring_in.name[0])
-        player_app_bring_in_words(&player->saves_bring_in, player->saves_bring_in_question,
-                                  sizeof(player->saves_bring_in_question),
-                                  player->saves_bring_in_note,
-                                  sizeof(player->saves_bring_in_note));
-    if (offer != NK_MEMSTICK_COLLISION_COPIED && offer != NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED &&
-        offer != NK_MEMSTICK_COLLISION_INVALID) {
-        (void)snprintf(player->saves_bring_in_problem, sizeof(player->saves_bring_in_problem),
-                       NK_UI_STR(REMOVE_SAVES_BRING_IN_INSPECT_FAILED),
-                       nk_memstick_bring_in_result_code(offer));
-    }
-    player->saves_list_count = player_app_list_save_backups(
-        app, index, player->saves_list, PLAYER_UI_SAVES_LIST_CAP, &player->saves_total);
     if (player->saves_first >= player->saves_list_count) player->saves_first = 0u;
     for (size_t row = 0u; row < PLAYER_UI_SAVES_ROW_CAP; ++row) {
         size_t at = player->saves_first + row;
@@ -3628,6 +4179,117 @@ static void player_ui_saves_reload(PlayerUiNk *player, PlayerApp *app, int index
     }
 }
 
+/* What the worker read becomes what the page says. */
+static void player_ui_saves_fill(PlayerUiNk *player, const PlayerSavesPage *page) {
+    char folder[NK_MAX_PATH];
+    const PlayerSaveUnit *units = page->units;
+    const PlayerSaveUnitSummary *summary = &page->summary;
+    const size_t listed = page->unit_count;
+    player->saves_listed = true;
+    player->saves_has = false;
+    player->saves_part_unread = false;
+    player->saves_bytes = 0u;
+    player->saves_unit_count = 0u;
+    player->saves_units_more = 0u;
+    player->saves_units_note[0] = '\0';
+    player->saves_unsure = false;
+    player->saves_units_problem[0] = '\0';
+    player->saves_kept_count = 0u;
+    player->saves_kept_more = 0u;
+    player->saves_refused_count = 0u;
+    player->saves_refused_more = 0u;
+    /* A READY shared stick (#2744): the game's saves are its units there. */
+    player->saves_place = summary->place;
+    player->saves_record_missing = summary->record_missing;
+    if (summary->place == PLAYER_SAVES_SHARED_STICK) {
+        for (size_t i = 0u; i < listed; ++i) {
+            char size[24];
+            player_ui_saves_bytes(size, sizeof(size), units[i].bytes);
+            char *text = player->saves_unit_text[i];
+            size_t cap = sizeof(player->saves_unit_text[i]);
+            int written = snprintf(text, cap, NK_UI_STR(REMOVE_SAVES_UNIT_FORMAT), units[i].path,
+                                   size, units[i].shared ? NK_UI_STR(REMOVE_SAVES_UNIT_SHARED) : "");
+            /* A stick path longer than the row is cut, and says so with "...". */
+            if (written < 0) {
+                text[0] = '\0';
+            } else if ((size_t)written >= cap && cap > 4u) {
+                memcpy(text + cap - 4u, "...", 4u);
+            }
+            player->saves_units[i] = player->saves_unit_text[i];
+        }
+        player->saves_unit_count = listed;
+        player->saves_units_more = summary->unit_count > listed ? summary->unit_count - listed : 0u;
+        player->saves_unsure = summary->unsure_count > 0u;
+        if (player->saves_unsure) {
+            (void)snprintf(player->saves_units_note, sizeof(player->saves_units_note),
+                           NK_UI_STR(REMOVE_SAVES_UNSURE_FORMAT),
+                           (unsigned long)summary->unsure_count);
+        } else if (summary->unclaimed_count > 0u) {
+            player_saves_unclaimed_text((unsigned long)summary->unclaimed_count,
+                                        player->saves_units_note, sizeof(player->saves_units_note));
+        }
+        if (summary->left_out_own) {
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           NK_UI_STR(ADAPTER_SAVES_LEFT_OUT_OWN_FORMAT), summary->left_out);
+        } else if (summary->left_out_count > 0u) {
+            size_t used = strlen(player->saves_units_note);
+            char *at = player->saves_units_note + used;
+            size_t room = sizeof(player->saves_units_note) - used;
+            if (summary->left_out_count == 1u) {
+                (void)snprintf(at, room, NK_UI_STR(REMOVE_SAVES_LEFT_OUT_FORMAT), used ? " " : "",
+                               summary->left_out);
+            } else {
+                (void)snprintf(at, room, NK_UI_STR(REMOVE_SAVES_LEFT_OUT_MORE_FORMAT),
+                               used ? " " : "", summary->left_out,
+                               (unsigned long)(summary->left_out_count - 1u));
+            }
+        }
+        if (summary->problem[0] != '\0') player_ui_saves_problem(player, summary->problem);
+        if (summary->unit_count > 0u) {
+            player->saves_has = true;
+            player->saves_bytes = summary->bytes;
+        }
+        player->saves_part_unread = summary->part_unread || summary->problem[0] != '\0';
+    } else if (summary->place == PLAYER_SAVES_REFUSED) {
+        player->saves_part_unread = true;
+        if (summary->problem_kind != PLAYER_SAVE_UNITS_PROBLEM_OTHER &&
+            summary->recovery_path[0] != '\0') {
+            const char *format = NK_UI_STR(REMOVE_SAVES_RECOVERY_UNKNOWN_FORMAT);
+            if (summary->problem_kind == PLAYER_SAVE_UNITS_RECOVERY_OLD)
+                format = NK_UI_STR(REMOVE_SAVES_RECOVERY_OLD_FORMAT);
+            else if (summary->problem_kind == PLAYER_SAVE_UNITS_RECOVERY_SHARED)
+                format = NK_UI_STR(REMOVE_SAVES_RECOVERY_SHARED_FORMAT);
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           format, summary->recovery_path);
+        } else if (summary->record_missing &&
+                   nk_platform_get_path(NK_PATH_SAVES, folder, sizeof(folder))) {
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT), folder);
+        } else {
+            player_ui_saves_problem(player, summary->problem);
+        }
+    } else {
+        /* Back up stays on for a folder that was not read whole: it names the save it can't read. */
+        player->saves_part_unread = page->old_part_unread;
+        player->saves_has = page->old_bytes > 0u || page->old_part_unread;
+        player->saves_bytes = page->old_bytes;
+    }
+    /* The game's kept copies, and the saves its last run could not use (#4850). */
+    player->saves_kept_count = page->kept_count;
+    player->saves_kept_more = page->kept_total - page->kept_count;
+    memcpy(player->saves_kept_text, page->kept, sizeof(player->saves_kept_text));
+    for (size_t i = 0u; i < page->kept_count; ++i) player->saves_kept[i] = player->saves_kept_text[i];
+    player->saves_refused_count = page->refused_count;
+    player->saves_refused_more = page->refused_total - page->refused_count;
+    memcpy(player->saves_refused_text, page->refused, sizeof(player->saves_refused_text));
+    for (size_t i = 0u; i < page->refused_count; ++i)
+        player->saves_refused[i] = player->saves_refused_text[i];
+    memcpy(player->saves_list, page->backups, sizeof(player->saves_list));
+    player->saves_list_count = page->backup_count;
+    player->saves_total = page->backup_total;
+    player_ui_saves_rows_fill(player);
+}
+
 static size_t player_ui_saves_page_rows(const PlayerUiNk *player) {
     size_t rows;
     if (player->saves_first >= player->saves_list_count) return 0u;
@@ -3638,11 +4300,31 @@ static size_t player_ui_saves_page_rows(const PlayerUiNk *player) {
 static void player_ui_saves_status(PlayerUiNk *player, PlayerUiNoteKind kind, const char *text) {
     (void)snprintf(player->saves_status, sizeof(player->saves_status), "%s", text);
     player->saves_status_kind = kind;
+    player->saves_status_now[0] = '\0';
+}
+
+/* The page knows nothing of the saves until its list is read. */
+static void player_ui_saves_list_forget(PlayerUiNk *player) {
+    player->saves_listed = false;
+    player->saves_has = false;
+    player->saves_part_unread = false;
+    player->saves_bytes = 0u;
+    player->saves_place = PLAYER_SAVES_OLD_FOLDER;
+    player->saves_record_missing = false;
+    player->saves_read_blocked = false;
+    player->saves_unsure = false;
+    player->saves_unit_count = player->saves_units_more = 0u;
+    player->saves_units_note[0] = '\0';
+    player->saves_stick_usage[0] = player->saves_stick_low[0] = '\0';
+    player->saves_units_problem[0] = '\0';
+    player->saves_kept_count = player->saves_kept_more = 0u;
+    player->saves_refused_count = player->saves_refused_more = 0u;
+    player->saves_list_count = player->saves_total = 0u;
 }
 
 static NkUiId player_ui_saves_initial_focus(const PlayerUiNk *player) {
-    if (player->saves_record_missing) return PLAYER_UI_ID_SAVES_BACK;
-    if (player->saves_bring_in.name[0]) return PLAYER_UI_ID_SAVES_BRING_IN;
+    if (player->saves_record_missing || !player->saves_listed) return PLAYER_UI_ID_SAVES_BACK;
+    if (player->saves_look.offer.name[0]) return PLAYER_UI_ID_SAVES_BRING_IN;
     return player->saves_has ? PLAYER_UI_ID_SAVES_BACK_UP : PLAYER_UI_ID_SAVES_ADD;
 }
 
@@ -3686,7 +4368,7 @@ static void player_ui_open_steam(PlayerUiNk *player, const PlayerApp *app, int i
 }
 
 /* One Add to Steam dialog control: choose an account, or write the shortcut. */
-static void player_ui_steam_op(PlayerUiNk *player, unsigned op) {
+static void player_ui_steam_op(PlayerUiNk *player, PlayerApp *app, unsigned op) {
     PlayerSteamPlan *plan = &player->steam_plan;
     if (!plan->ready) return;
     if (op >= PLAYER_UI_STEAM_ACCOUNT_BASE) {
@@ -3696,6 +4378,16 @@ static void player_ui_steam_op(PlayerUiNk *player, unsigned op) {
             player->steam_status[0] = '\0';
             player->steam_focus = (NkUiId)(PLAYER_UI_ID_STEAM_ACCOUNT_BASE + (NkUiId)row);
         }
+    } else if (op == PLAYER_UI_STEAM_FIND_ART) {
+        nk_steam_art_page_open(&app->steam_art, plan->app_name, plan->disc_id);
+        /* Said at once, not after a press: what is missing. */
+        if (!app->settings.steam_artwork) app->steam_art.status = NK_STEAM_ART_OFF;
+        else if (app->steam_art_key_chars == 0u) app->steam_art.status = NK_STEAM_ART_NO_KEY;
+        player->steam_art_ask = false;
+        player->steam_art_note[0] = '\0';
+        player->steam_art_screen = 0u;
+        nk_ui_router_set_focus(player->router, PLAYER_UI_ID_STEAM_FIND_ART);
+        (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_STEAM_ART);
     } else if (op == PLAYER_UI_STEAM_ADD) {
         char stamp[24];
         PlayerSteamOutcome outcome;
@@ -3710,6 +4402,54 @@ static void player_ui_steam_op(PlayerUiNk *player, unsigned op) {
                                                   : PLAYER_UI_NOTE_WARNING;
         player->steam_focus = player_steam_outcome_ok(outcome) ? PLAYER_UI_ID_STEAM_BACK
                                                                : PLAYER_UI_ID_STEAM_ADD;
+    }
+}
+
+static void player_ui_steam_text_open(PlayerUiNk *player, const char *text);
+
+/* One Find artwork control (#2810). What asks SteamGridDB only marks the page; main.c's worker
+   makes the request. A picture is written here, as Add to Steam's shortcut is. */
+static void player_ui_steam_art_op(PlayerUiNk *player, PlayerApp *app, unsigned op) {
+    NkSteamArtPage *page = &app->steam_art;
+    player->steam_art_note[0] = '\0';
+    if ((op == PLAYER_UI_STEAM_ART_SEARCH || op >= PLAYER_UI_STEAM_ART_GAME_BASE) && nk_offline()) {
+        /* These ask SteamGridDB. */
+        snprintf(player->steam_art_note, sizeof(player->steam_art_note), "%s",
+                 NK_UI_STR(SHARED_OFFLINE_REASON));
+        player->steam_art_note_kind = PLAYER_UI_NOTE_WARNING;
+        return;
+    }
+    if (op >= PLAYER_UI_STEAM_ART_PICTURE_BASE) {
+        nk_steam_art_page_pick_picture(page, op - PLAYER_UI_STEAM_ART_PICTURE_BASE);
+    } else if (op >= PLAYER_UI_STEAM_ART_GAME_BASE) {
+        nk_steam_art_page_pick_game(page, op - PLAYER_UI_STEAM_ART_GAME_BASE);
+    } else if (op >= PLAYER_UI_STEAM_ART_KIND_BASE) {
+        nk_steam_art_page_set_slot(page,
+                                   player_ui_steam_art_kind(op - PLAYER_UI_STEAM_ART_KIND_BASE));
+    } else if (op == PLAYER_UI_STEAM_ART_EDIT_TEXT) {
+        player_ui_steam_text_open(player, page->text);
+    } else if (op == PLAYER_UI_STEAM_ART_USE_TITLE) {
+        nk_steam_art_page_set_text(page, page->title);
+    } else if (op == PLAYER_UI_STEAM_ART_USE_DISC_ID) {
+        nk_steam_art_page_set_text(page, page->disc_id);
+    } else if (op == PLAYER_UI_STEAM_ART_SEARCH) {
+        nk_steam_art_page_search(page);
+    } else if (op == PLAYER_UI_STEAM_ART_KEEP) {
+        player->steam_art_ask = false;
+    } else if ((op == PLAYER_UI_STEAM_ART_USE_PICTURE ||
+                (op == PLAYER_UI_STEAM_ART_REPLACE && player->steam_art_ask)) &&
+               page->stage == NK_STEAM_ART_STAGE_PICTURE && page->png != NULL) {
+        const PlayerSteamPictureResult saved = player_steam_save_picture(
+            &player->steam_plan, player->steam_chosen, page->slot, page->png, page->png_size,
+            op == PLAYER_UI_STEAM_ART_REPLACE, NULL, player->steam_art_note,
+            sizeof(player->steam_art_note));
+        player->steam_art_ask = saved == PLAYER_STEAM_PICTURE_ASK;
+        player->steam_art_note_kind = saved == PLAYER_STEAM_PICTURE_SAVED ? PLAYER_UI_NOTE_DONE
+                                                                         : PLAYER_UI_NOTE_WARNING;
+        player_dev_log_add(app, "steam", "artwork slot %u: %s", (unsigned)page->slot,
+                           saved == PLAYER_STEAM_PICTURE_SAVED ? "saved"
+                           : saved == PLAYER_STEAM_PICTURE_ASK ? "a picture is there, asked"
+                                                               : "not saved");
     }
 }
 
@@ -3767,14 +4507,270 @@ static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, 
     }
 }
 
-static void player_ui_open_saves(PlayerUiNk *player, PlayerApp *app, int index) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* A slow drive, once for each of the three. */
+static void player_ui_saves_read_hold(PlayerUiSavesReadJob *job, const char *name) {
+    const char *hold = getenv(name);
+    if (hold == NULL) return;
+    const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
+    while (SDL_GetTicks() < end && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
+}
+#endif
+
+/* On the worker: whether to stop, asked before each entry and each block of a file. */
+static bool player_ui_saves_read_step(void *context, uint64_t done, uint64_t total) {
+    PlayerUiSavesReadJob *job = (PlayerUiSavesReadJob *)context;
+    (void)done;
+    (void)total;
+    return SDL_GetAtomicInt(&job->cancel) == 0;
+}
+
+/* Wakes an idle launcher, which waits for an event, once a worker is done. */
+static void player_ui_wake(void) {
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = SDL_EVENT_USER;
+    event.user.code = -1;
+    (void)SDL_PushEvent(&event);
+}
+
+static int SDLCALL player_ui_saves_read_worker(void *userdata) {
+    PlayerUiSavesReadJob *job = (PlayerUiSavesReadJob *)userdata;
+    if (job->list) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        player_ui_saves_read_hold(job, "NK_UI_TEST_SAVES_LIST_HOLD_MS");
+#endif
+        player_saves_page_run(&job->page);
+        SDL_SetAtomicInt(&job->listed, 1);
+        player_ui_wake();
+    }
+    if (job->look && !SDL_GetAtomicInt(&job->cancel)) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        SDL_SetAtomicInt(&job->asked, 1);
+        player_ui_saves_read_hold(job, "NK_UI_TEST_SAVES_LOOK_HOLD_MS");
+#endif
+        player_bring_in_look_run(&job->offer);
+    } else if (job->look) {
+        job->offer.found.result = NK_MEMSTICK_COLLISION_STOPPED;
+    }
+    SDL_SetAtomicInt(&job->looked, 1);
+    if (job->look) player_ui_wake();
+    if (job->room && !SDL_GetAtomicInt(&job->cancel)) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        player_ui_saves_read_hold(job, "NK_UI_TEST_SAVES_ROOM_HOLD_MS");
+#endif
+        job->has_usage = player_app_stick_usage(&job->usage, &job->room_watch);
+    }
+    SDL_SetAtomicInt(&job->done, 1);
+    player_ui_wake(); /* `job` may be gone by then */
+    return 0;
+}
+
+static void player_ui_saves_say_in_library(PlayerApp *app, const char *text);
+
+/* The game of the Saves page that is open, or -1. */
+static int player_ui_saves_page_game(const PlayerUiNk *player, const PlayerApp *app) {
+    return nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES
+               ? player_app_resolve_game(app, &player->title_game) : -1;
+}
+
+/* What is new gives the page's own choice of a focus, unless the player moved it. */
+static void player_ui_saves_refocus(PlayerUiNk *player, NkUiId first) {
+    if (player->saves_ask == PLAYER_UI_SAVES_ASK_NONE &&
+        (player->saves_focus == first ||
+         (player->saves_focus == 0u && nk_ui_focused(player->ui) == first)))
+        player->saves_focus = player_ui_saves_initial_focus(player);
+}
+
+/* Takes the list the worker has read. Not while a question is up: its row would be another backup. */
+static void player_ui_saves_list_take(PlayerUiNk *player, PlayerApp *app) {
+    PlayerUiSavesReadJob *job = player->saves_read_job;
+    if (!job || !job->list || job->taken || !SDL_GetAtomicInt(&job->listed)) return;
+    const int index = player_ui_saves_page_game(player, app);
+    const bool page = index >= 0 && strcmp(app->games[index].disc_id, job->page.disc_id) == 0;
+    if (page && !SDL_GetAtomicInt(&job->cancel) && player->saves_ask != PLAYER_UI_SAVES_ASK_NONE) return;
+    job->taken = true;
+    if (!player_app_saves_page_finish(app, &job->page, index >= 0 ? app->games[index].disc_id : NULL))
+        return;
+    const NkUiId first = player_ui_saves_initial_focus(player);
+    const bool opened = !player->saves_listed;
+    player->saves_list_due = false;
+    player->saves_status_now[0] = '\0'; /* the whole line is true now */
+    player_ui_saves_fill(player, &job->page);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    printf("[PLAYER_UI_TEST] saves_list read\n");
+#endif
+    if (opened) player_ui_saves_refocus(player, first);
+    player_ui_nk_request_present(player);
+}
+
+/* Starts what the page lacks. The list also while a game runs; the look in the older folder reads whole
+   saves, so it leaves them alone while something writes there and while a game starts or runs. */
+static void player_ui_saves_read_start(PlayerUiNk *player, PlayerApp *app) {
+    const int index = player_ui_saves_page_game(player, app);
+    if (player->saves_read_job || player->saves_job || player->saves_closing || index < 0) return;
+    const bool blocked = player_app_saves_blocker(app, index) != NULL;
+    const bool list = player->saves_list_due && !app->launch_pending;
+    bool look = !player->saves_look_known && !blocked;
+    const bool room = player->saves_room_due && !app->launch_pending;
+    if (!list && !look && !room) return;
+    PlayerUiSavesReadJob *job = (PlayerUiSavesReadJob *)calloc(1, sizeof(*job));
+    if (!job) return;
+    if (list) {
+        if (!player_app_saves_page_begin(app, index, &job->page)) {
+            free(job);
+            return;
+        }
+        player->saves_read_blocked = blocked;
+        job->page.watch.step = player_ui_saves_read_step;
+        job->page.watch.context = job;
+    }
+    if (look && !player_app_bring_in_look_begin(app, index, &job->offer)) {
+        player_ui_saves_look_keep(player, app->games[index].disc_id, &job->offer.found);
+        look = false;
+    }
+    job->offer.watch.step = player_ui_saves_read_step;
+    job->offer.watch.context = job;
+    job->room_watch.step = player_ui_saves_read_step;
+    job->room_watch.context = job;
+    job->list = list;
+    job->look = look;
+    job->room = room;
+    (void)snprintf(job->disc_id, sizeof(job->disc_id), "%s", app->games[index].disc_id);
+    if (!list && !look && !room) {
+        free(job);
+        return;
+    }
+    player->saves_read_job = job;
+    job->thread = SDL_CreateThread(player_ui_saves_read_worker, NULL, job);
+    if (!job->thread) {
+        fprintf(stderr, "[PLAYER] The Saves page has no worker (%s); reading now.\n", SDL_GetError());
+        (void)player_ui_saves_read_worker(job);
+    }
+}
+
+/* Takes the save to bring in, after the list, once the worker has looked for one. */
+static void player_ui_saves_look_take(PlayerUiNk *player, PlayerApp *app) {
+    PlayerUiSavesReadJob *job = player->saves_read_job;
+    const int index = player_ui_saves_page_game(player, app);
+    if (!job || !job->look || job->look_taken || !SDL_GetAtomicInt(&job->looked) ||
+        (job->list && !job->taken)) return;
+    job->look_taken = true;
+    if (index < 0 || strcmp(app->games[index].disc_id, job->disc_id) != 0 ||
+        job->offer.found.result == NK_MEMSTICK_COLLISION_STOPPED) return;
+    const NkUiId first = player_ui_saves_initial_focus(player);
+    player_ui_saves_look_keep(player, job->offer.disc_id, &job->offer.found);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    printf("[PLAYER_UI_TEST] saves_look found=%s\n", player->saves_look.offer.name);
+#endif
+    /* The offer takes the focus the page opened with, and none that was moved. */
+    if (player->saves_look.offer.name[0]) player_ui_saves_refocus(player, first);
+    player_ui_nk_request_present(player);
+}
+
+/* Takes the stick's room once the worker, which reads it last, is done. */
+static void player_ui_saves_room_take(PlayerUiNk *player, PlayerApp *app) {
+    PlayerUiSavesReadJob *job = player->saves_read_job;
+    const int index = player_ui_saves_page_game(player, app);
+    if (!job || !job->room || !SDL_GetAtomicInt(&job->done)) return;
+    job->room = false;
+    if (index < 0 || strcmp(app->games[index].disc_id, job->disc_id) != 0 ||
+        SDL_GetAtomicInt(&job->cancel)) return; /* it stays due */
+    player->saves_room_due = false;
+    player_ui_saves_room_fill(player, job->has_usage ? &job->usage : NULL);
+    player_ui_nk_request_present(player);
+}
+
+static void player_ui_saves_read_free(PlayerUiNk *player) {
+    PlayerUiSavesReadJob *job = player->saves_read_job;
+    if (job->thread) SDL_WaitThread(job->thread, NULL);
+    if (job->list && !job->taken) (void)player_app_saves_page_finish(NULL, &job->page, NULL);
+    free(job);
+    player->saves_read_job = NULL;
+}
+
+static void player_ui_saves_read_stop(PlayerUiNk *player) {
+    PlayerUiSavesReadJob *job = player->saves_read_job;
+    if (!job) return;
+    SDL_SetAtomicInt(&job->cancel, 1);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (!SDL_GetAtomicInt(&job->looked) || (job->list && !job->taken))
+        printf("[PLAYER_UI_TEST] saves_look stopped\n");
+#endif
+    player_ui_saves_read_free(player);
+}
+
+/* The list is to be read: after the page opened, and after each thing done there. */
+static void player_ui_saves_list_read(PlayerUiNk *player, PlayerApp *app) {
+    PlayerUiSavesReadJob *running = player->saves_read_job;
+    /* The list doesn't wait for the rest of the stick: that is read again after it. */
+    if (running && SDL_GetAtomicInt(&running->looked) && (!running->list || running->taken)) {
+        player_ui_saves_look_take(player, app);
+        player_ui_saves_room_take(player, app);
+        player_ui_saves_read_stop(player);
+    }
+    player->saves_list_due = true;
+    player_ui_saves_read_start(player, app);
+    uint64_t wait = PLAYER_UI_SAVES_LIST_WAIT_MS;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    const char *longer = getenv("NK_UI_TEST_SAVES_LIST_WAIT_MS");
+    if (longer != NULL) wait = strtoul(longer, NULL, 10);
+#endif
+    const uint64_t start = SDL_GetTicks();
+    while (player->saves_read_job && player->saves_read_job->list &&
+           !SDL_GetAtomicInt(&player->saves_read_job->listed) &&
+           SDL_GetTicks() - start < wait) SDL_Delay(1u);
+    /* On an ordinary drive the room is there with the first frame too, and no line moves later. */
+    while (player->saves_read_job && player->saves_read_job->room &&
+           !SDL_GetAtomicInt(&player->saves_read_job->done) &&
+           SDL_GetTicks() - start < PLAYER_UI_SAVES_LIST_WAIT_MS) SDL_Delay(1u);
+    player_ui_saves_list_take(player, app);
+    player_ui_saves_room_take(player, app);
+}
+
+void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app) {
+    if (!player || !player->ready || !app) return;
+    if (player->saves_status_now[0] != '\0' &&
+        nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_SAVES) {
+        /* The page was left before its line was whole. */
+        player_ui_saves_say_in_library(app, player->saves_status);
+        player->saves_status_now[0] = '\0';
+        player_ui_nk_request_present(player);
+    }
+    PlayerUiSavesReadJob *job = player->saves_read_job;
+    if (job) {
+        const int index = player_ui_saves_page_game(player, app);
+        const bool page = index >= 0 && strcmp(app->games[index].disc_id, job->disc_id) == 0;
+        if (!page) SDL_SetAtomicInt(&job->cancel, 1);
+        player_ui_saves_list_take(player, app);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        if (!job->asked_reported && SDL_GetAtomicInt(&job->asked)) {
+            job->asked_reported = true;
+            printf("[PLAYER_UI_TEST] saves_look reading\n");
+        }
+#endif
+        player_ui_saves_look_take(player, app);
+        player_ui_saves_room_take(player, app);
+        if (!SDL_GetAtomicInt(&job->done) || (job->list && !job->taken)) return;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        if (!page) printf("[PLAYER_UI_TEST] saves_look left\n");
+#endif
+        player_ui_saves_read_free(player);
+    }
+    player_ui_saves_read_start(player, app);
+}
+
+static void player_ui_open_saves(PlayerUiNk *player, PlayerApp *app) {
     player->saves_first = 0u;
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     player->saves_waiting_pick = false;
-    player->saves_status[0] = '\0';
-    player->saves_status_kind = PLAYER_UI_NOTE_NEUTRAL;
-    player_ui_saves_reload(player, app, index);
-    player->saves_focus = player_ui_saves_initial_focus(player);
+    player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+    player_ui_saves_look_forget(player);
+    player_ui_saves_list_forget(player);
+    player->saves_room_due = true;
+    player->saves_focus = player_ui_saves_working(player, app)
+        ? PLAYER_UI_ID_SAVES_CANCEL : player_ui_saves_initial_focus(player);
+    player_ui_saves_list_read(player, app);
 }
 
 /* ---- Cheats (#2639): the title page's panel over cheat_db.h's list ---- */
@@ -3949,6 +4945,43 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
     }
 }
 
+/* The title page's Session recording card (#4969). */
+static void player_ui_title_recording(PlayerUiNk *player, const PlayerApp *app, int index,
+                                      PlayerUiTitleModel *title) {
+    const PlayerRecordingState state = player_app_recording_state(app, index);
+    title->record_shown = player_ui_host_offers_recording(title->host, app->games[index].disc_id);
+    title->record_next = player_app_record_next(app, index);
+    title->record_enabled = !app->is_game_running && !app->launch_pending;
+    if (title->record_shown && title->record_next) {   /* read again once a second */
+        const uint64_t now = SDL_GetTicks();
+        if (now >= player->record_space_next_ms) {
+            uint64_t available;
+            player->record_space[0] = '\0';
+            if (player_app_recording_space(&available))
+                player_ui_format_size(player->record_space, sizeof(player->record_space), available);
+            player->record_space_next_ms = now + 1000u;
+        }
+        if (player->record_space[0]) title->record_space = player->record_space;
+    }
+    if (state == PLAYER_RECORDING_RUNNING) {
+        title->record_line = NK_UI_STR(TITLE_RECORD_RUNNING);
+    } else if (state == PLAYER_RECORDING_MISSING) {
+        title->record_line = NK_UI_STR(TITLE_RECORD_MISSING);
+    } else if (state != PLAYER_RECORDING_NONE) {
+        char size[32];
+        player_ui_format_size(size, sizeof(size), app->recording_bytes);
+        if (state == PLAYER_RECORDING_WHOLE) {
+            (void)snprintf(player->title_record_line, sizeof(player->title_record_line),
+                           NK_UI_STR(TITLE_RECORD_WHOLE_FORMAT), size);
+        } else {
+            (void)snprintf(player->title_record_line, sizeof(player->title_record_line),
+                           NK_UI_STR(TITLE_RECORD_CUT_SHORT_FORMAT), size);
+        }
+        title->record_line = player->title_record_line;
+        title->record_path = app->recording_path;
+    }
+}
+
 /* Add a save with the folder picked: a save of that name already there asks
    before it is replaced, and on a READY shared stick a name that is not the
    game's asks before it is added (#2744). */
@@ -3962,6 +4995,9 @@ static bool player_ui_saves_page_has_pick(const PlayerUiNk *player, const Player
 }
 
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app) {
+    /* A worker reads the picked folder, which on Android is a copy that goes once nobody holds it. */
+    if (player && player->saves_job && !player->saves_job->bring_in &&
+        player->saves_job->saves.job == PLAYER_SAVES_JOB_ADD) return true;
     return player_ui_saves_page_has_pick(player, app) && !player_ui_nk_flow_view(app->active_view);
 }
 
@@ -3999,97 +5035,354 @@ void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app) {
     player->saves_ask_other_name = false;
 }
 
-static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
-                                const char *picked, bool replace, bool other_name) {
-    char stamp[24];
-    char added[72];
-    char error[NK_MAX_PATH + 160];
+/* Where the end of a job is said: on the Saves page while it still shows the game (its index),
+   else (-1) in the library's notice. */
+static int player_ui_saves_page_of(const PlayerUiNk *player, const PlayerApp *app,
+                                   const char *disc_id) {
+    const int index = player_app_resolve_game(app, &player->title_game);
+    return nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES && index >= 0 &&
+           strcmp(app->games[index].disc_id, disc_id) == 0 ? index : -1;
+}
+
+/* What became of a Bring in. */
+static void player_ui_bring_in_show(PlayerUiNk *player, PlayerApp *app,
+                                    const PlayerBringInWork *work,
+                                    NkMemstickCollisionResult result) {
+    const NkMemstickPlanUnit *unit = &work->offer;
+    const int page = player_ui_saves_page_of(player, app, work->disc_id);
+    PlayerUiNoteKind kind = PLAYER_UI_NOTE_WARNING;
     char text[sizeof(player->saves_status)];
-    PlayerSavesResult result;
-    bool on_stick = player->saves_place == PLAYER_SAVES_SHARED_STICK;
-    added[0] = '\0';
-    error[0] = '\0';
-    player_app_save_stamp_now(stamp, sizeof(stamp));
-    player_ui_nk_stop_older_saves(player);
-    result = player_app_add_save(app, index, picked, replace, other_name, stamp, added,
-                                 sizeof(added), error, sizeof(error));
-    if (result == PLAYER_SAVES_EXISTS || result == PLAYER_SAVES_ASK_NAME) {
-        (void)snprintf(player->saves_ask_path, sizeof(player->saves_ask_path), "%s", picked);
-        (void)snprintf(player->saves_ask_name, sizeof(player->saves_ask_name), "%s", added);
-        player->saves_ask_other_name = other_name;
+    _Static_assert(sizeof(NK_UI_STR(REMOVE_SAVES_BRING_IN_KEPT)) + sizeof(NK_UI_STR(REMOVE_SAVES_BRING_IN_ALREADY)) +
+                   sizeof(NK_UI_STR(REMOVE_SAVES_BRING_IN_DONE)) + sizeof(unit->name) <= sizeof(text),
+                   "the status holds what Bring in says with the save's whole name");
+    if (result == NK_MEMSTICK_COLLISION_COPIED) {
+        kind = PLAYER_UI_NOTE_DONE;
+        (void)snprintf(text, sizeof(text),
+                       unit->decision == NK_MEMSTICK_PLAN_KEEP ? NK_UI_STR(REMOVE_SAVES_BRING_IN_KEPT)
+                       : unit->decision == NK_MEMSTICK_PLAN_DEDUPLICATE
+                           ? NK_UI_STR(REMOVE_SAVES_BRING_IN_ALREADY)
+                           : NK_UI_STR(REMOVE_SAVES_BRING_IN_DONE), unit->name);
+    } else if (result == NK_MEMSTICK_COLLISION_STOPPED) {
+        kind = PLAYER_UI_NOTE_NEUTRAL;
+        (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(SETTINGS_CHEAT_DB_CANCELLED));
+    } else {
+        player_bring_in_problem(nk_platform_host_kind(), result, false, text, sizeof(text));
+    }
+    fprintf(stderr, "SAVES_BRING_IN %s: %s\n", nk_memstick_bring_in_result_code(result), text);
+    if (page >= 0) {
+        player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+        if (work->next.result != NK_MEMSTICK_COLLISION_STOPPED)
+            player_ui_saves_look_keep(player, work->disc_id, &work->next);
+        if (result != NK_MEMSTICK_COLLISION_STOPPED) player->saves_room_due = true;
+        player_ui_saves_list_read(player, app);
+        player->saves_focus = player_ui_saves_initial_focus(player);
+        player_ui_saves_status(player, kind, text);
+    } else {
+        (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
+                       (int)sizeof(app->library_notice) - 1, text);
+    }
+    player_ui_nk_request_present(player);
+}
+
+/* What is said about the saves once their page was left. */
+static void player_ui_saves_say_in_library(PlayerApp *app, const char *text) {
+    (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
+                   (int)sizeof(app->library_notice) - 1, text);
+}
+
+/* What was done and every warning; with `list` also what is true of the page's list once that is new. */
+static void player_ui_saves_done_line(const PlayerSavesWork *work, const char *name, bool on_stick,
+                                      bool list, char *out, size_t size) {
+    const char *more = work->error[0] != '\0' ? " " : "";
+    size_t used;
+    _Static_assert(sizeof(NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS)) + sizeof(NK_UI_STR(ADAPTER_SAVES_BACKUP_IN_LIST)) <=
+                       PLAYER_UI_SAVES_STATUS_LEAD_MAX &&
+                   sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT)) + sizeof(((PlayerUiSavesJob *)0)->name) +
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)) +
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER)) <= PLAYER_UI_SAVES_STATUS_LEAD_MAX &&
+                   sizeof(NK_UI_STR(ADAPTER_SAVES_ADD_RESULT)) + sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACED)) +
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_ADDED)) + sizeof(work->added) +
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACE_KEPT_COPIES)) +
+                       sizeof(NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP)) <= PLAYER_UI_SAVES_STATUS_LEAD_MAX,
+                   "what a job on the saves says first fits its part of the status");
+    if (work->job == PLAYER_SAVES_JOB_BACK_UP) {
+        (void)snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS),
+                       list ? NK_UI_STR(ADAPTER_SAVES_BACKUP_IN_LIST) : "", more);
+    } else if (work->job == PLAYER_SAVES_JOB_RESTORE) {
+        (void)snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT), name,
+                       work->kept[0] == '\0' ? ""
+                       : on_stick            ? NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)
+                       : list                ? NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER)
+                                             : "", more);
+    } else {
+        (void)snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_ADD_RESULT),
+                       work->replace ? NK_UI_STR(ADAPTER_SAVES_REPLACED)
+                                     : NK_UI_STR(ADAPTER_SAVES_ADDED), work->added,
+                       !work->replace || !list ? ""
+                       : on_stick              ? NK_UI_STR(ADAPTER_SAVES_REPLACE_KEPT_COPIES)
+                                               : NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP), more);
+    }
+    used = strlen(out);
+    (void)snprintf(out + used, size - used, "%s", work->error);
+}
+
+/* What became of a Back up, a Restore or an Add a save (`name`: the backup's date, for a Restore). */
+static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
+                                      const PlayerSavesWork *work, const char *name,
+                                      PlayerSavesResult result) {
+    const char *error = work->error;
+    const int page = player_ui_saves_page_of(player, app, work->disc_id);
+    const bool on_stick = player->saves_place == PLAYER_SAVES_SHARED_STICK;
+    PlayerUiNoteKind kind = error[0] != '\0' ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_DONE;
+    char text[sizeof(player->saves_status)] = "";
+    char now[sizeof(player->saves_status_now)] = ""; /* the same without what it says of the list */
+    _Static_assert(PLAYER_UI_SAVES_STATUS_LEAD_MAX + sizeof(work->error) <= sizeof(text) &&
+                   sizeof(now) == sizeof(text),
+                   "the status holds what a job says first and all of the state's own text");
+    player_ui_nk_request_present(player);
+    if (page >= 0 && (result == PLAYER_SAVES_EXISTS || result == PLAYER_SAVES_ASK_NAME)) {
+        (void)snprintf(player->saves_ask_path, sizeof(player->saves_ask_path), "%s", work->path);
+        (void)snprintf(player->saves_ask_name, sizeof(player->saves_ask_name), "%s", work->added);
+        player->saves_ask_other_name = work->other_name;
         player->saves_ask = result == PLAYER_SAVES_EXISTS ? PLAYER_UI_SAVES_ASK_REPLACE
                                                           : PLAYER_UI_SAVES_ASK_OTHER_NAME;
         player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
         return;
     }
-    player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
-    player->saves_ask_other_name = false;
-    player->saves_focus = PLAYER_UI_ID_SAVES_ADD;
-    if (result == PLAYER_SAVES_DONE) {
+    if (page >= 0) {
+        player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+        player->saves_ask_other_name = false;
+        player->saves_focus = work->job == PLAYER_SAVES_JOB_ADD ? PLAYER_UI_ID_SAVES_ADD
+                                                                : PLAYER_UI_ID_SAVES_BACK_UP;
         player->saves_first = 0u;
-        player_ui_saves_reload(player, app, index);
-        (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_ADD_RESULT),
-                       replace ? NK_UI_STR(ADAPTER_SAVES_REPLACED) : NK_UI_STR(ADAPTER_SAVES_ADDED), added,
-                       !replace ? ""
-                       : on_stick ? NK_UI_STR(ADAPTER_SAVES_REPLACE_KEPT_COPIES)
-                                  : NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP),
-                       error[0] != '\0' ? " " : "");
-        if (error[0] != '\0') {
-            size_t used = strlen(text);
-            (void)snprintf(text + used, sizeof(text) - used, "%s", error);
+        /* The stick's saves are others now; a backup changed none, and nor did work that stopped. */
+        if (work->job != PLAYER_SAVES_JOB_BACK_UP && result != PLAYER_SAVES_STOPPED) {
+            player_ui_saves_look_forget(player);
+            player->saves_room_due = true;
         }
-        player_ui_saves_status(player, error[0] != '\0' ? PLAYER_UI_NOTE_WARNING
-                                                         : PLAYER_UI_NOTE_DONE, text);
-        return;
+        player_ui_saves_list_read(player, app);
     }
-    player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-    player_app_set_saves_error(app, "SAVES_ADD_FAILED", NK_UI_STR(ADAPTER_SAVES_ADD_ERROR_TITLE),
-                         error[0] != '\0' ? error : NK_UI_STR(ADAPTER_SAVES_ADD_ERROR),
-                         NK_UI_STR(ADAPTER_RECOVERY_BACK),
-                         VIEW_LIBRARY);
+    if (result == PLAYER_SAVES_STOPPED) {
+        kind = PLAYER_UI_NOTE_NEUTRAL;
+        (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(SETTINGS_CHEAT_DB_CANCELLED));
+    } else if (work->job == PLAYER_SAVES_JOB_BACK_UP && result == PLAYER_SAVES_NOTHING) {
+        kind = PLAYER_UI_NOTE_NEUTRAL;
+        (void)snprintf(text, sizeof(text), "%s",
+                       page >= 0 && player->saves_unsure ? NK_UI_STR(ADAPTER_SAVES_UNSURE_TO_BACK_UP)
+                                                         : NK_UI_STR(ADAPTER_SAVES_NONE_TO_BACK_UP));
+    } else if (result != PLAYER_SAVES_DONE) {
+        const char *back = NK_UI_STR(ADAPTER_RECOVERY_BACK);
+        if (page >= 0) player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+        if (work->job == PLAYER_SAVES_JOB_BACK_UP) {
+            player_app_set_saves_error(app, "SAVES_BACKUP_FAILED",
+                                       NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR_TITLE),
+                                       error[0] != '\0' ? error : NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR),
+                                       back, VIEW_LIBRARY);
+        } else if (work->job == PLAYER_SAVES_JOB_RESTORE) {
+            /* Not "Your saves were not restored" when some of them were. */
+            char title[sizeof(app->last_error.title)];
+            player_app_restore_failed_title(app, title, sizeof(title));
+            player_app_set_saves_error(app, "SAVES_RESTORE_FAILED", title,
+                                       error[0] != '\0' ? error : NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR),
+                                       back, VIEW_LIBRARY);
+        } else {
+            player_app_set_saves_error(app, "SAVES_ADD_FAILED",
+                                       NK_UI_STR(ADAPTER_SAVES_ADD_ERROR_TITLE),
+                                       error[0] != '\0' ? error : NK_UI_STR(ADAPTER_SAVES_ADD_ERROR),
+                                       back, VIEW_LIBRARY);
+        }
+        return;
+    } else {
+        player_ui_saves_done_line(work, name, on_stick, true, text, sizeof(text));
+        player_ui_saves_done_line(work, name, on_stick, false, now, sizeof(now));
+    }
+    if (page >= 0) {
+        player_ui_saves_status(player, kind, text);
+        if (player->saves_list_due && strcmp(now, text) != 0)
+            memcpy(player->saves_status_now, now, sizeof(now));
+    } else {
+        player_ui_saves_say_in_library(app, text);
+    }
 }
 
-/* One Saves dialog control. Back up and Restore run here, on this frame. */
-static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int index) {
-    NkMemstickPlanUnit selected = player->saves_bring_in;
-    player_ui_nk_stop_older_saves(player);
-    NkMemstickCollisionResult result = player_app_bring_in(app, index, &selected);
-    char text[sizeof(player->saves_status)];
-    player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
-    /* A save brought in is no longer one the library marks (#4585). */
-    if (result == NK_MEMSTICK_COLLISION_COPIED) player_app_recheck_older_save(app, index);
-    player_ui_saves_reload(player, app, index);
-    player->saves_focus = player_ui_saves_initial_focus(player);
-    if (result == NK_MEMSTICK_COLLISION_COPIED) {
-        if (selected.decision == NK_MEMSTICK_PLAN_KEEP)
-            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BRING_IN_KEPT), selected.name);
-        else if (selected.decision == NK_MEMSTICK_PLAN_DEDUPLICATE)
-            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BRING_IN_ALREADY), selected.name);
-        else
-            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BRING_IN_DONE), selected.name);
-        player_ui_saves_status(player, PLAYER_UI_NOTE_DONE, text);
-    } else if (result == NK_MEMSTICK_COLLISION_STICK_IN_USE) {
-        player_ui_saves_status(player, PLAYER_UI_NOTE_WARNING, NK_UI_STR(REMOVE_SAVES_BRING_IN_BUSY));
-    } else {
-        (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BRING_IN_FAILED),
-                       nk_memstick_bring_in_result_code(result));
-        player_ui_saves_status(player, PLAYER_UI_NOTE_WARNING, text);
+/* On the worker, before each entry and each block of a file. */
+static bool player_ui_saves_job_step(void *context, uint64_t done, uint64_t total) {
+    PlayerUiSavesJob *job = (PlayerUiSavesJob *)context;
+    if (total != 0u) {
+        SDL_SetAtomicInt(&job->percent, done >= total ? 100 : (int)(done * 100u / total));
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        const char *hold = getenv("NK_UI_TEST_SAVES_HOLD_MS");
+        if (hold != NULL && done != 0u && !SDL_SetAtomicInt(&job->held, 1)) {
+            /* A slow drive, once the first block is copied. */
+            const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
+            while (SDL_GetTicks() < end && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
+        }
+#endif
     }
-    fprintf(stderr, "SAVES_BRING_IN %s: %s\n", nk_memstick_bring_in_result_code(result),
-            player->saves_status);
+    return SDL_GetAtomicInt(&job->cancel) == 0;
+}
+
+static bool player_ui_bring_in_closing(void *context) {
+    return SDL_GetAtomicInt(&((PlayerUiSavesJob *)context)->closing) != 0;
+}
+
+static int SDLCALL player_ui_saves_job_worker(void *userdata) {
+    PlayerUiSavesJob *job = (PlayerUiSavesJob *)userdata;
+    if (job->bring_in) player_bring_in_work_run(&job->bringing);
+    else player_saves_work_run(&job->saves);
+    SDL_SetAtomicInt(&job->done, 1);
+    player_ui_wake(); /* `job` may be gone by then */
+    return 0;
+}
+
+void player_ui_nk_update_saves_job(PlayerUiNk *player, PlayerApp *app) {
+    PlayerUiSavesJob *job = player ? player->saves_job : NULL;
+    if (!job || !app) return;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (!job->held_reported && SDL_GetAtomicInt(&job->held)) {
+        job->held_reported = true;
+        printf("[PLAYER_UI_TEST] saves copying percent=%d pick_held=%d\n",
+               SDL_GetAtomicInt(&job->percent), player_ui_nk_holds_save_pick(player, app));
+    }
+#endif
+    if (!SDL_GetAtomicInt(&job->done)) return;
+    if (!player->saves_closing && app->active_view == VIEW_ERROR) return;
+    if (job->thread) SDL_WaitThread(job->thread, NULL);
+    player->saves_job = NULL;
+    if (job->bring_in) {
+        player_ui_bring_in_show(player, app, &job->bringing,
+                                player_app_bring_in_finish(app, &job->bringing));
+        player_older_saves_check_release(&job->bringing.older);
+    } else {
+        player_ui_saves_work_show(player, app, &job->saves, job->name,
+                                  player_app_saves_work_finish(app, &job->saves));
+    }
+    free(job);
+}
+
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+bool player_ui_nk_saves_job_runs(const PlayerUiNk *player) { return player && player->saves_job; }
+#endif
+
+bool player_ui_nk_close_saves_job(PlayerUiNk *player, PlayerApp *app, uint32_t wait_ms) {
+    PlayerUiSavesJob *job = player ? player->saves_job : NULL;
+    if (player) player->saves_closing = true;
+    if (!job) return true;
+    const uint64_t start = SDL_GetTicks();
+    SDL_SetAtomicInt(&job->closing, 1);
+    SDL_SetAtomicInt(&job->cancel, 1);
+    while (!SDL_GetAtomicInt(&job->done)) {
+        if (SDL_GetTicks() - start >= wait_ms) {
+            SDL_DetachThread(job->thread);
+            player->saves_job = NULL;
+            return false;
+        }
+        SDL_Delay(5u);
+    }
+    player_ui_nk_update_saves_job(player, app);
+    return true;
+}
+
+/* The work is ready: it runs on a worker, and the card shows it with Cancel. */
+static void player_ui_saves_job_start(PlayerUiNk *player, PlayerUiSavesJob *job, const char *name) {
+    (void)snprintf(job->name, sizeof(job->name), "%s", name);
+    SDL_SetAtomicInt(&job->percent, -1);
+    player->saves_job = job;
+    player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
+    player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+    job->thread = SDL_CreateThread(player_ui_saves_job_worker, NULL, job);
+    if (!job->thread) {
+        fprintf(stderr, "[PLAYER] The work on the saves has no worker (%s); copying now.\n",
+                SDL_GetError());
+        (void)player_ui_saves_job_worker(job);
+    }
+}
+
+/* Bring in, confirmed. */
+static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int index) {
+    PlayerUiSavesJob *job = player->saves_job ? NULL : (PlayerUiSavesJob *)calloc(1, sizeof(*job));
+    PlayerBringInWork refused;
+    PlayerBringInWork *work = job ? &job->bringing : &refused;
+    player_ui_nk_stop_older_saves(player); /* it reads in the old folder */
+    NkMemstickCollisionResult result =
+        player_app_bring_in_begin(app, index, &player->saves_look.offer, work);
+    if (!job && result == NK_MEMSTICK_COLLISION_COPIED) {
+        app->saves_job.running = false;
+        result = NK_MEMSTICK_COLLISION_IO; /* no memory for the worker's job */
+    }
+    if (result != NK_MEMSTICK_COLLISION_COPIED) {
+        work->offer = player->saves_look.offer;
+        work->next.result = NK_MEMSTICK_COLLISION_STOPPED; /* the offer stays */
+        (void)snprintf(work->disc_id, sizeof(work->disc_id), "%s", app->games[index].disc_id);
+        player_ui_bring_in_show(player, app, work, result);
+        free(job);
+        return;
+    }
+    job->bring_in = true;
+    work->step = player_ui_saves_job_step;
+    work->closing = player_ui_bring_in_closing;
+    work->context = job;
+    player_ui_saves_job_start(player, job, work->offer.name);
+}
+
+/* Back up, Restore or Add a save, confirmed; `name` is what the card says beside it. */
+static void player_ui_saves_work(PlayerUiNk *player, PlayerApp *app, int index, PlayerSavesJob kind,
+                                 const char *path, bool replace, bool other_name,
+                                 const char *name) {
+    bool available = !player->saves_job;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (getenv("NK_UI_TEST_SAVES_NO_MEMORY")) available = false;
+#endif
+    PlayerUiSavesJob *job = available ? (PlayerUiSavesJob *)calloc(1, sizeof(*job)) : NULL;
+    /* It reads in the folders that this writes to. */
+    if (kind != PLAYER_SAVES_JOB_BACK_UP || player->saves_list_due) player_ui_nk_stop_older_saves(player);
+    if (!player_app_saves_work_begin(app, index, kind, path, replace, other_name,
+                                     job ? &job->saves : NULL)) {
+        /* Reporting an allocation failure cannot depend on another allocation. */
+        PlayerSavesWork fallback = {0};
+        PlayerSavesWork *refused = job ? &job->saves : &fallback;
+        refused->job = kind;
+        (void)snprintf(refused->disc_id, sizeof(refused->disc_id), "%s", app->games[index].disc_id);
+        player_ui_saves_work_show(player, app, refused, name, PLAYER_SAVES_FAILED);
+        free(job);
+        return;
+    }
+    job->saves.watch.step = player_ui_saves_job_step;
+    job->saves.watch.context = job;
+    player_ui_saves_job_start(player, job, name);
+}
+
+/* Add a save with the folder picked: a save of that name already there asks before it is
+   replaced, and on a READY shared stick a name that is not the game's asks before it is added
+   (#2744). */
+static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
+                                const char *picked, bool replace, bool other_name) {
+    size_t end = strlen(picked), start;
+    char name[NK_MAX_PATH];
+    while (end > 0u && nk_platform_is_path_separator(picked[end - 1u])) --end;
+    for (start = end; start > 0u && !nk_platform_is_path_separator(picked[start - 1u]);) --start;
+    (void)snprintf(name, sizeof(name), "%.*s", (int)(end - start), picked + start);
+    player_ui_saves_work(player, app, index, PLAYER_SAVES_JOB_ADD, picked, replace, other_name, name);
 }
 
 /* Set this save aside, confirmed: the save saves_ask_name (#4850). */
 static void player_ui_saves_set_aside(PlayerUiNk *player, PlayerApp *app, int index) {
     char stamp[24];
-    char error[NK_MAX_PATH + 160];
+    char error[sizeof(app->last_error.message)];
     char text[sizeof(player->saves_status)];
+    _Static_assert(sizeof(NK_UI_STR(REMOVE_SAVES_ASIDE_DONE_FORMAT)) + sizeof(player->saves_ask_name) <=
+                   PLAYER_UI_SAVES_STATUS_LEAD_MAX &&
+                   sizeof(error) + PLAYER_UI_SAVES_STATUS_LEAD_MAX <= sizeof(text),
+                   "the status holds what Set aside says and all of the state's own text");
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     player_app_save_stamp_now(stamp, sizeof(stamp));
     player_ui_nk_stop_older_saves(player); /* it reads in the old folder the save can be in */
     const PlayerSavesResult result = player_app_set_save_aside(
         app, index, player->saves_ask_name, stamp, NULL, 0u, error, sizeof(error));
-    player_ui_saves_reload(player, app, index);
+    player_ui_saves_look_forget(player);
+    player->saves_room_due = true;
+    player_ui_saves_list_read(player, app);
     player->saves_focus = player_ui_saves_initial_focus(player);
     if (result == PLAYER_SAVES_DONE) {
         (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_ASIDE_DONE_FORMAT),
@@ -4108,15 +5401,119 @@ static void player_ui_saves_set_aside(PlayerUiNk *player, PlayerApp *app, int in
                          NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
 }
 
+/* One Saves dialog control. What copies saves runs on a worker (player_ui_saves_job_start). */
+bool player_ui_nk_holds_save_copy(const PlayerUiNk *player, const PlayerApp *app) {
+    return player && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
+           player->saves_ask == PLAYER_UI_SAVES_ASK_COPYING &&
+           player_app_resolve_game(app, &player->title_game) >= 0;
+}
+
+void player_ui_nk_save_copy_over(PlayerUiNk *player, const char *text, bool done) {
+    player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    player->saves_focus = PLAYER_UI_ID_SAVES_COPY_OUT;
+    player_ui_saves_status(player, done ? PLAYER_UI_NOTE_DONE
+                                 : text[0] ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_NEUTRAL, text);
+}
+
+static bool player_ui_save_copy_step(void *context, uint64_t bytes) {
+    PlayerUiSaveCopyJob *job = (PlayerUiSaveCopyJob *)context;
+    /* Writing and verifying the ZIP each count the bytes; the look in between that no save changed
+       meanwhile asks with 0 (nk_zip.h). A retry can repeat a pass, so keep the shown progress monotone and below completion. */
+    if (job->done_bytes < job->total_bytes) {
+        const uint64_t left = job->total_bytes - job->done_bytes;
+        job->done_bytes += bytes > left ? left : bytes;
+    }
+    if (job->total_bytes > 0u && bytes > 0u) {
+        int percent = (int)((long double)job->done_bytes * 100.0L /
+                            (long double)job->total_bytes);
+        if (percent > 99) percent = 99;
+        if (percent > SDL_GetAtomicInt(&job->percent))
+            SDL_SetAtomicInt(&job->percent, percent);
+    }
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    const char *hold = getenv("NK_UI_TEST_SAVES_HOLD_MS");
+    if (hold != NULL && bytes > 0u && !SDL_SetAtomicInt(&job->held, 1)) {
+        /* A slow drive, once the first block is read. */
+        const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
+        while (SDL_GetTicks() < end && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
+    }
+#endif
+    return SDL_GetAtomicInt(&job->cancel) == 0;
+}
+
+static int SDLCALL player_ui_save_copy_worker(void *userdata) {
+    PlayerUiSaveCopyJob *job = (PlayerUiSaveCopyJob *)userdata;
+    player_save_copy_work_run(&job->work);
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+void player_ui_nk_update_save_copy(PlayerUiNk *player, PlayerApp *app, bool running) {
+    PlayerUiSaveCopyJob *job = player ? player->save_copy_job : NULL;
+    if (!job) return;
+    const bool held = running && player_ui_nk_holds_save_copy(player, app);
+    if (!held) SDL_SetAtomicInt(&job->cancel, 1);
+    if (!SDL_GetAtomicInt(&job->done) && running) return;
+    if (job->thread) SDL_WaitThread(job->thread, NULL);
+    player->save_copy_job = NULL;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    const int worker = (int)job->work.result; /* 5: the worker stopped by itself, before the end */
+#endif
+    const PlayerSavesResult result =
+        player_app_save_copy_finish(app, &job->work, SDL_GetAtomicInt(&job->cancel) == 0);
+    /* DONE: the card stays, and main.c asks the host for the folder. */
+    if (held && result != PLAYER_SAVES_DONE) {
+        const char *error = job->work.error;
+        player_ui_nk_save_copy_over(player, result == PLAYER_SAVES_STOPPED ? ""
+                                    : result == PLAYER_SAVES_NOTHING ? NK_UI_STR(ADAPTER_SAVES_NONE_TO_COPY)
+                                    : error[0] ? error : NK_UI_STR(ADAPTER_SAVES_COPY_ERROR), false);
+        if (result == PLAYER_SAVES_NOTHING) player->saves_status_kind = PLAYER_UI_NOTE_NEUTRAL;
+    }
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    printf("[PLAYER_UI_TEST] save_copy prepared worker=%d result=%d held=%d zip=%d\n", worker, (int)result, held,
+           job->work.copy.zip[0] && nk_platform_file_exists(job->work.copy.zip));
+#endif
+    free(job);
+}
+
+/* Copy to a folder: a worker writes the ZIP and verifies it, and the card shows how far that is. */
+static void player_ui_saves_copy_out(PlayerUiNk *player, PlayerApp *app, int index) {
+    /* The copy before this one is over for this page, but main.c has not taken its end yet. */
+    if (app->save_copy.state != PLAYER_SAVE_COPY_IDLE || player->save_copy_job) return;
+    PlayerUiSaveCopyJob *job = (PlayerUiSaveCopyJob *)calloc(1, sizeof(*job));
+    if (!job || !player_app_save_copy_begin(app, index, &job->work)) {
+        player_ui_saves_status(player, PLAYER_UI_NOTE_WARNING,
+                               job && job->work.error[0] ? job->work.error
+                                                         : NK_UI_STR(ADAPTER_SAVES_COPY_ERROR));
+        free(job);
+        return;
+    }
+    job->total_bytes = player->saves_bytes > UINT64_MAX / 2u
+        ? UINT64_MAX : player->saves_bytes * 2u;
+    job->work.watch.step = player_ui_save_copy_step;
+    job->work.watch.ctx = job;
+    player->save_copy_job = job;
+    player->saves_ask = PLAYER_UI_SAVES_ASK_COPYING;
+    player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
+    player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+    job->thread = SDL_CreateThread(player_ui_save_copy_worker, NULL, job);
+    if (!job->thread) {
+        fprintf(stderr, "[PLAYER] The copy of the saves has no worker (%s); reading them now.\n",
+                SDL_GetError());
+        (void)player_ui_save_copy_worker(job);
+    }
+}
+
 static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, unsigned op,
                                PlayerUiAction *out_action) {
-    char stamp[24];
     char path[NK_MAX_PATH];
-    char error[sizeof(app->last_error.message)];
-    char text[sizeof(player->saves_status)];
-    PlayerSavesResult result;
-    bool blocked = player_app_saves_blocker(app, index) != NULL || player->saves_record_missing;
-    error[0] = '\0';
+    bool blocked = player_app_saves_blocker(app, index) != NULL || player->saves_record_missing ||
+                   !player->saves_listed;
+    if (player_ui_saves_working(player, app)) {
+        /* Only its Cancel is on the card: the worker stops before its next block. */
+        if (op == PLAYER_UI_SAVES_CANCEL) SDL_SetAtomicInt(&player->saves_job->cancel, 1);
+        return;
+    }
     if (op == PLAYER_UI_SAVES_OPEN_FOLDER) {
         if (out_action != NULL) {
             out_action->kind = PLAYER_UI_ACTION_OPEN_SAVE_FOLDER;
@@ -4127,39 +5524,26 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         if (player->saves_first + PLAYER_UI_SAVES_ROW_CAP < player->saves_list_count) {
             player->saves_first += PLAYER_UI_SAVES_ROW_CAP;
         }
-        player_ui_saves_reload(player, app, index);
+        player_ui_saves_rows_fill(player);
         player->saves_focus = player->saves_first + PLAYER_UI_SAVES_ROW_CAP <
                                       player->saves_list_count
                                   ? PLAYER_UI_ID_SAVES_OLDER : PLAYER_UI_ID_SAVES_NEWER;
     } else if (op == PLAYER_UI_SAVES_NEWER) {
         player->saves_first = player->saves_first > PLAYER_UI_SAVES_ROW_CAP
                                   ? player->saves_first - PLAYER_UI_SAVES_ROW_CAP : 0u;
-        player_ui_saves_reload(player, app, index);
+        player_ui_saves_rows_fill(player);
         player->saves_focus = player->saves_first > 0u ? PLAYER_UI_ID_SAVES_NEWER
                                                        : PLAYER_UI_ID_SAVES_OLDER;
+    } else if (player->saves_ask == PLAYER_UI_SAVES_ASK_COPYING) {
+        /* Stop: main.c ends the copy and gives the card its result. */
+        if (player->save_copy_job) SDL_SetAtomicInt(&player->save_copy_job->cancel, 1);
+        else app->save_copy.state = PLAYER_SAVE_COPY_STOPPING;
     } else if (blocked) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    } else if (op == PLAYER_UI_SAVES_COPY_OUT) {
+        player_ui_saves_copy_out(player, app, index);
     } else if (op == PLAYER_UI_SAVES_BACK_UP) {
-        player_app_save_stamp_now(stamp, sizeof(stamp));
-        result = player_app_back_up_saves(app, index, stamp, PLAYER_SAVE_BACKUP_MANUAL, path,
-                                          sizeof(path), error, sizeof(error));
-        player->saves_first = 0u;
-        player_ui_saves_reload(player, app, index);
-        if (result == PLAYER_SAVES_DONE) {
-            player_ui_saves_status(player, PLAYER_UI_NOTE_DONE,
-                                   NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS));
-        } else if (result == PLAYER_SAVES_NOTHING) {
-            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
-                                   player->saves_unsure
-                                       ? NK_UI_STR(ADAPTER_SAVES_UNSURE_TO_BACK_UP)
-                                       : NK_UI_STR(ADAPTER_SAVES_NONE_TO_BACK_UP));
-        } else {
-            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-            player_app_set_saves_error(app, "SAVES_BACKUP_FAILED", NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR_TITLE),
-                                 error[0] != '\0' ? error
-                                                  : NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR),
-                                 NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
-        }
+        player_ui_saves_work(player, app, index, PLAYER_SAVES_JOB_BACK_UP, NULL, false, false, "");
     } else if (op == PLAYER_UI_SAVES_ADD) {
         player->saves_waiting_pick = true;
         app->saves_pick_ready = false;
@@ -4168,7 +5552,7 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
                                nk_platform_host_kind() == NK_HOST_ANDROID
                                    ? "" : NK_UI_STR(ADAPTER_SAVES_PICK_FOLDER));
-    } else if (op == PLAYER_UI_SAVES_BRING_IN && !blocked && player->saves_bring_in.name[0]) {
+    } else if (op == PLAYER_UI_SAVES_BRING_IN && !blocked && player->saves_look.offer.name[0]) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_BRING_IN;
         player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
     } else if (op >= PLAYER_UI_SAVES_ASIDE_BASE) {
@@ -4206,43 +5590,28 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
     } else if (op == PLAYER_UI_SAVES_CONFIRM &&
                player->saves_ask == PLAYER_UI_SAVES_ASK_RESTORE &&
                player->saves_ask_row < player_ui_saves_page_rows(player)) {
-        char kept[NK_MAX_PATH];
         char when[32];
         const PlayerSaveBackup *backup =
             &player->saves_list[player->saves_first + player->saves_ask_row];
         (void)snprintf(path, sizeof(path), "%s", backup->path);
         (void)snprintf(when, sizeof(when), "%s", player->saves_when[player->saves_ask_row]);
-        player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
-        player->saves_focus = PLAYER_UI_ID_SAVES_BACK_UP;
-        bool on_stick = player->saves_place == PLAYER_SAVES_SHARED_STICK;
-        kept[0] = '\0';
-        player_app_save_stamp_now(stamp, sizeof(stamp));
-        player_ui_nk_stop_older_saves(player);
-        result = player_app_restore_saves(app, index, path, stamp, kept, sizeof(kept), error,
-                                          sizeof(error));
-        player->saves_first = 0u;
-        player_ui_saves_reload(player, app, index);
-        if (result == PLAYER_SAVES_DONE) {
-            (void)snprintf(text, sizeof(text),
-                           NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT), when,
-                           kept[0] == '\0' ? ""
-                           : on_stick      ? NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)
-                                           : NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER),
-                           error[0] != '\0' ? " " : "");
-            if (error[0] != '\0') {
-                size_t used = strlen(text);
-                (void)snprintf(text + used, sizeof(text) - used, "%s", error);
-            }
-            player_ui_saves_status(player, error[0] != '\0' ? PLAYER_UI_NOTE_WARNING
-                                                              : PLAYER_UI_NOTE_DONE, text);
-        } else {
-            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-            player_app_set_saves_error(app, "SAVES_RESTORE_FAILED", NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE),
-                                 error[0] != '\0' ? error
-                                                  : NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR),
-                                 NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
-        }
+        player_ui_saves_work(player, app, index, PLAYER_SAVES_JOB_RESTORE, path, false, false, when);
     }
+}
+
+PlayerOpening *player_ui_opening(PlayerUiNk *player) {
+    return &player->opening;
+}
+
+bool player_ui_nk_queue_open(const PlayerUiNk *player) {
+    return player != NULL && player->ready &&
+           nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_QUEUE;
+}
+
+bool player_ui_nk_confirm_choice_focused(const PlayerUiNk *player) {
+    if (!player || !player->ready) return false;
+    NkUiId id = nk_ui_focused(player->ui);
+    return id == PLAYER_UI_ID_WIZARD_PRIMARY || id == PLAYER_UI_ID_WIZARD_SECOND;
 }
 
 bool player_ui_nk_at_library_root(const PlayerUiNk *player) {
@@ -4287,6 +5656,7 @@ static void player_ui_find_open(PlayerUiNk *player, bool from_keyboard) {
 
 /* Clears and closes the box; focus goes back to FIND. */
 static void player_ui_find_close(PlayerUiNk *player) {
+    player->text_box_press = false; /* even a reopen in the same event batch is a new box */
     player->find_open = false;
     player->find_query[0] = '\0';
     player->find_paste = UI_KEYBOARD_PASTE_WHOLE;
@@ -4358,6 +5728,8 @@ static void player_ui_nickname_open(PlayerUiNk *player, bool first_launch, bool 
     player->nickname_is_port = false;
     player->nickname_is_ra_user = false;
     player->nickname_is_ra_password = false;
+    player->nickname_is_steam_key = false;
+    player->nickname_is_steam_text = false;
     player->nickname_refused = false;
     player->nickname_paste = UI_KEYBOARD_PASTE_WHOLE;
     player->nickname_focus = PLAYER_UI_ID_NICKNAME_KEY_BASE + UI_KEYBOARD_KEY_DEFAULT;
@@ -4390,6 +5762,26 @@ static void player_ui_ra_field_open(PlayerUiNk *player, bool password) {
     (void)snprintf(player->nickname_text, sizeof(player->nickname_text), "%s", from);
 }
 
+/* The same editor for the SteamGridDB key (#2810). It opens empty: the key in use is not shown
+   again, not even to be edited. */
+static void player_ui_steam_key_open(PlayerUiNk *player) {
+    player_ui_nickname_open(player, false, false);
+    player->nickname_is_steam_key = true;
+    player->nickname_return_focus = PLAYER_UI_ID_STEAM_ART_KEY;
+    ui_keyboard_init(&player->nickname_keyboard, player->nickname_text, NK_STEAM_ART_KEY_MAX,
+                     player_ui_steam_key_accepts, NULL);
+}
+
+/* And for the text Find artwork searches for, opened on the text it holds. */
+static void player_ui_steam_text_open(PlayerUiNk *player, const char *text) {
+    player_ui_nickname_open(player, false, false);
+    player->nickname_is_steam_text = true;
+    player->nickname_return_focus = PLAYER_UI_ID_STEAM_ART_TEXT;
+    ui_keyboard_init(&player->nickname_keyboard, player->nickname_text, NK_STEAM_ART_TEXT_MAX - 1u,
+                     player_ui_ra_password_accepts, NULL);
+    (void)snprintf(player->nickname_text, sizeof(player->nickname_text), "%s", text);
+}
+
 /* What Done saves: the typed text without the spaces (U+0020) before and after
    it, so "  Kai " is "Kai" and a nickname of spaces alone is empty, which
    nk_nickname_valid refuses. The typed text itself is left as it is. */
@@ -4405,12 +5797,15 @@ static const char *player_ui_nickname_trimmed(const char *text, char *out, size_
 
 static void player_ui_nickname_close(PlayerUiNk *player) {
     volatile char *text = player->nickname_text;
+    player->text_box_press = false;
     player->nickname_open = false;
     player->nickname_is_server = false;
     player->nickname_is_local_play = false;
     player->nickname_is_port = false;
     player->nickname_is_ra_user = false;
     player->nickname_is_ra_password = false;
+    player->nickname_is_steam_key = false;
+    player->nickname_is_steam_text = false;
     player->nickname_refused = false;
     player->nickname_paste = UI_KEYBOARD_PASTE_WHOLE;
     /* The whole buffer: it may have held a password. */
@@ -4449,41 +5844,68 @@ bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t userna
                                                     password, password_cap);
 }
 
+bool player_ui_nk_take_steam_art_key(PlayerUiNk *player, char *key, size_t cap) {
+    bool ok;
+    if (key == NULL || cap == 0u) return false;
+    key[0] = '\0';
+    if (player == NULL) return false;
+    ok = player->steam_art_key[0] != '\0' && strlen(player->steam_art_key) < cap;
+    if (ok) memcpy(key, player->steam_art_key, strlen(player->steam_art_key) + 1u);
+    nk_secure_zero(player->steam_art_key, sizeof(player->steam_art_key));
+    return ok;
+}
+
 bool player_ui_nk_update_question_open(const PlayerUiNk *player) {
     return player != NULL && player->ready && player->update_question_pushed;
 }
 
 bool player_ui_nk_nickname_open(const PlayerUiNk *player) {
-    return player != NULL && player->ready && player->nickname_open;
+    /* The build queue can lie over the editor: until it closes, the keys are the queue's. */
+    return player != NULL && player->ready && player->nickname_open && !player_ui_nk_queue_open(player);
+}
+
+/* Whether `route` is the page on the screen while `view` shows: a flow view (Settings, an
+   error card) is drawn over the routes and leaves them as they were. */
+static bool player_ui_route_shown(const PlayerUiNk *player, PlayerUiRoute route, PlayerView view) {
+    return nk_ui_router_current(player->router) == route && !player_ui_nk_flow_view(view);
+}
+
+/* The find box is open and on the screen: only then does it take keys and text input. */
+static bool player_ui_find_shown(const PlayerUiNk *player, PlayerView view) {
+    return player->find_open && player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, view);
 }
 
 bool player_ui_nk_find_open(const PlayerUiNk *player) {
-    return player != NULL && player->ready && player->find_open &&
-           nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY;
+    return player != NULL && player->ready && player_ui_find_shown(player, player->last_view);
 }
 
 /* A text box (the find box, the nickname editor) takes what is typed: SDL's text
    input brings the characters, Backspace deletes one, Ctrl+V (Cmd+V on a Mac) pastes
    the clipboard's text (#4542), and a printable key is not also a shortcut (D, Q, E).
+   A release is never the box's: the launcher's input must see it, or the key that opened
+   the box stays down there and its next press does nothing (#5916).
    Returns true when the event was the box's. */
 static bool player_ui_take_typing(PlayerUiNk *player, const SDL_Event *event,
                                   void (*type)(PlayerUiNk *, const char *),
                                   void (*erase)(PlayerUiNk *),
                                   void (*paste)(PlayerUiNk *)) {
     if (event->type == SDL_EVENT_TEXT_INPUT && event->text.text != NULL) {
-        type(player, event->text.text);
+        if (!player->typing_stale) type(player, event->text.text);
         return true;
     }
-    if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
+    if (event->type == SDL_EVENT_KEY_DOWN) {
         bool control = (event->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0;
+        if (!event->key.repeat) player->typing_key = event->key.key;
+        player->typing_stale = event->key.key != player->typing_key;
+        if (player->typing_stale) return true;
         if (event->key.key == SDLK_BACKSPACE) {
-            if (event->type == SDL_EVENT_KEY_DOWN) erase(player);
+            erase(player);
             return true;
         }
         if (event->key.key == SDLK_V && (event->key.mod & SDL_KMOD_ALT) == 0 &&
             (event->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0) {
             /* One paste for each press: a held key's repeats paste nothing more. */
-            if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat) paste(player);
+            if (!event->key.repeat) paste(player);
             return true;
         }
         if (!control && event->key.key >= 0x20u && event->key.key < 0x7Fu) return true;
@@ -4491,23 +5913,31 @@ static bool player_ui_take_typing(PlayerUiNk *player, const SDL_Event *event,
     return false;
 }
 
-/* Love All's list: Up, Down and the page keys scroll it (it has one control, Back), and any
-   scroll stops it rolling by itself. True when the event was the list's. */
+/* Love All's list: Up, Down, held or not, and the page keys scroll it (it has one control,
+   Back), and any scroll stops it rolling by itself. Under Settings or an editor it takes
+   nothing. True when the event was the list's. */
 static bool player_ui_love_all_take(PlayerUiNk *player, const NkUiEvent *translated) {
     NkUiScrollState state;
     bool vertical = translated->type == NK_UI_EV_NAV &&
                     (translated->dir == NK_UI_DIR_UP || translated->dir == NK_UI_DIR_DOWN);
     bool forward;
     float step;
+    if (player->nickname_open ||
+        !player_ui_route_shown(player, PLAYER_UI_ROUTE_LOVE_ALL, player->last_view)) {
+        return false;
+    }
     if (translated->type == NK_UI_EV_WHEEL || translated->type == NK_UI_EV_SCROLL) {
         player->love_all_rolling = false;
     }
     if (!translated->down || !(vertical || translated->type == NK_UI_EV_PAGE)) return false;
     player->love_all_rolling = false;
-    if (nk_ui_scroll_state(player->ui, player_ui_love_all_list_id(), &state)) {
+    if (nk_ui_scroll_state(player->ui, player_ui_love_all_list_id(), &state) &&
+        state.max_offset > 0.0f) {
         forward = translated->dir == NK_UI_DIR_DOWN || translated->dir == NK_UI_DIR_RIGHT;
         step = translated->type == NK_UI_EV_PAGE ? state.viewport * 0.8f : 72.0f;
-        player->love_all_scroll = state.offset + (forward ? step : -step);
+        /* Several in one frame add up. */
+        if (!player->love_all_scroll_set) player->love_all_scroll = state.offset;
+        player->love_all_scroll += forward ? step : -step;
         if (player->love_all_scroll > state.max_offset) player->love_all_scroll = state.max_offset;
         if (player->love_all_scroll < 0.0f) player->love_all_scroll = 0.0f;
         player->love_all_scroll_set = true;
@@ -4515,10 +5945,26 @@ static bool player_ui_love_all_take(PlayerUiNk *player, const NkUiEvent *transla
     return true;
 }
 
+int player_ui_nk_pad_face(const PlayerUiNk *player, const SDL_Event *event) {
+    return player != NULL ? nk_ui_sdl_input_face(&player->input, event->gbutton.which,
+                                                 event->gbutton.button)
+                          : (int)event->gbutton.button;
+}
+
+/* The setting as the page left it: a change lets go of a Confirm or Back the pad still holds,
+   so the press that made it is not taken again as the other one (#2576). */
+static void player_ui_follow_confirm_button(PlayerUiNk *player, const PlayerApp *app) {
+    NkUiEvent released[NK_UI_INPUT_MAX_EVENTS];
+    size_t count = nk_ui_input_set_confirm_east(&player->input.input, app->settings.confirm_east,
+                                                released, sizeof(released) / sizeof(released[0]));
+    for (size_t i = 0u; i < count; ++i) nk_ui_push_event(player->ui, &released[i]);
+}
+
 /* A key or pad press as the launcher reads it (the same keys nk_ui_sdl_input gives Back and
-   Select: Esc, which Backspace already is here, the pad's B; Enter, the pad's A), for the
+   Select: Esc, which Backspace already is here, the pad's B; Enter, the pad's A; the two
+   change places with the confirm button setting), for the
    code. Releases, repeats, the stick and the pointer are no press. */
-static NkUiEvent player_ui_secret_press(const SDL_Event *event) {
+static NkUiEvent player_ui_secret_press(const PlayerUiNk *player, const SDL_Event *event) {
     NkUiEvent press;
     memset(&press, 0, sizeof(press));
     press.type = NK_UI_EV_POINTER; /* no press */
@@ -4536,7 +5982,7 @@ static NkUiEvent player_ui_secret_press(const SDL_Event *event) {
         }
     } else if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
         press.down = true;
-        switch (event->gbutton.button) {
+        switch (player_ui_nk_pad_face(player, event)) {
             case SDL_GAMEPAD_BUTTON_DPAD_UP: press.type = NK_UI_EV_NAV; press.dir = NK_UI_DIR_UP; break;
             case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
                 press.type = NK_UI_EV_NAV; press.dir = NK_UI_DIR_DOWN; break;
@@ -4561,7 +6007,7 @@ bool player_ui_nk_take_secret(PlayerUiNk *player, const SDL_Event *event) {
         player->nickname_open || player_ui_nk_find_open(player)) {
         return false;
     }
-    press = player_ui_secret_press(event);
+    press = player_ui_secret_press(player, event);
     switch (launcher_secret_feed(&player->secret_detector, launcher_secret_key_for_event(&press),
                                  player_ui_nk_now_s(player))) {
         case LAUNCHER_SECRET_FOUND:
@@ -4572,6 +6018,43 @@ bool player_ui_nk_take_secret(PlayerUiNk *player, const SDL_Event *event) {
         case LAUNCHER_SECRET_PASS:
         default:
             return false;
+    }
+}
+
+/* Whether (x, y) is on the text box the page shows: the find box's, or the nickname editor's. */
+static bool player_ui_on_text_box(const PlayerUiNk *player, float x, float y) {
+    NkUiRect box;
+    return player->find_text_input &&
+           nk_ui_element_rect(player->ui, player->nickname_open ? FLOW_ID_NICKNAME_FIELD
+                                                                : player_ui_library_find_box(), &box) &&
+           x >= box.x && x < box.x + box.w && y >= box.y && y < box.y + box.h;
+}
+
+/* The pages with a text box draw keys of their own, for a controller and for touch. Android's
+   keyboard opened by itself on top of them, over Skip and Done, so there it waits for a tap on
+   the box. A keyboard that is plugged in types into the box without it. */
+static bool player_ui_keyboard_waits_for_tap(void) {
+    return nk_platform_host_kind() == NK_HOST_ANDROID;
+}
+
+static void player_ui_start_text_input(SDL_Window *window) {
+    if (!SDL_StartTextInput(window)) return;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (SDL_GetHintBoolean(SDL_HINT_ENABLE_SCREEN_KEYBOARD, false))
+        puts("[PLAYER_UI_TEST] screen_keyboard_start");
+#endif
+}
+
+static void player_ui_text_box_pointer(PlayerUiNk *player, const NkUiEvent *event) {
+    const bool on_box = player_ui_on_text_box(player, event->x, event->y);
+    if (event->down && !player->pointer_down) {
+        player->text_box_press = on_box;
+    } else if (!event->down && player->pointer_down) {
+        if (player->text_box_press && on_box && player_ui_keyboard_waits_for_tap()) {
+            (void)SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "1");
+            player_ui_start_text_input(player->window);
+        }
+        player->text_box_press = false;
     }
 }
 
@@ -4609,7 +6092,13 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
     }
     if (!player->ready) return false;
     now_s = player_ui_nk_now_s(player);
-    if (player->nickname_open) {
+    if (event->type == SDL_EVENT_KEY_UP) {
+        player->typing_stale = false;
+        /* Backspace's own release arrives as Esc's on a page where it is Back. */
+        if (event->key.key == player->typing_key || event->key.key == SDLK_ESCAPE)
+            player->typing_key = SDLK_UNKNOWN;
+    }
+    if (player_ui_nk_nickname_open(player)) {
         /* The nickname editor takes what is typed as the find box does; Esc or the
            pad's B is its Skip or Cancel, below. */
         if (player_ui_take_typing(player, event, player_ui_nickname_type,
@@ -4623,10 +6112,8 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
             return true;
         }
     } else if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
-               /* Only on the library itself: a flow view (Settings, the build tools question
-                  a queued build asks, an error card) is drawn over the library route (#5024). */
-               !player_ui_nk_flow_view(player->last_view) &&
-               nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY &&
+               /* Only on the library itself, not under Settings or a card (#5024). */
+               player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, player->last_view) &&
                player->library_game_total > 0u &&
                (event->key.key == SDLK_SLASH ||
                 (event->key.key == SDLK_F && (event->key.mod & SDL_KMOD_CTRL) != 0))) {
@@ -4642,32 +6129,37 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
                      translated[i].type == NK_UI_EV_BACK)) {
             continue;
         }
-        if (nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LOVE_ALL &&
-            player_ui_love_all_take(player, &translated[i])) {
+        if (player->opening.page == PLAYER_OPEN_WELCOME && translated[i].type == NK_UI_EV_BACK)
             continue;
-        }
+        if (player_ui_love_all_take(player, &translated[i])) continue;
         if (translated[i].type == NK_UI_EV_BACK && translated[i].down) {
             player->pending_sound = PLAYER_UI_SOUND_BACK;
         } else if (translated[i].type == NK_UI_EV_ACTIVATE && translated[i].down &&
                    !translated[i].repeat && player->pending_sound < 0) {
             player->pending_sound = PLAYER_UI_SOUND_CONFIRM;
         }
-        if (translated[i].type == NK_UI_EV_BACK && player->nickname_open) {
+        if (translated[i].type == NK_UI_EV_BACK && player_ui_nk_nickname_open(player)) {
             /* The editor answers Back itself (Skip or Cancel); the routes stay. */
             if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
         } else if (translated[i].type == NK_UI_EV_BACK && player_ui_nk_find_open(player)) {
             if (translated[i].down) player_ui_find_close(player);
         } else if (translated[i].type == NK_UI_EV_BACK &&
                    nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
-                   player->saves_ask != PLAYER_UI_SAVES_ASK_NONE) {
-            /* The Saves card's question answers Back with Cancel and the card
-               stays (docs/PLAYER_UI_DESIGN.md); the router would close it. */
+                   (player->saves_ask != PLAYER_UI_SAVES_ASK_NONE || player->saves_job != NULL)) {
+            /* The Saves card's question, or a save on its way in, answers Back with Cancel and the
+               card stays (docs/PLAYER_UI_DESIGN.md); the router would close it. */
             if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
         } else if (translated[i].type == NK_UI_EV_BACK &&
                    nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_REMOVE &&
                    player->remove_no_backup != PLAYER_NO_BACKUP_NONE) {
             /* So does the removal's question about a backup that failed. */
             if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
+        } else if (translated[i].type == NK_UI_EV_BACK &&
+                   nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_STEAM_ART) {
+            /* Find artwork goes back a stage at a time (#2810). */
+            if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
+        } else if (translated[i].type == NK_UI_EV_BACK && player->online_start_waiting) {
+            if (translated[i].down) player->online_start_back = true;
         } else if (translated[i].type == NK_UI_EV_BACK) {
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             if (nk_ui_router_depth(player->router) == 1u) {
@@ -4680,7 +6172,10 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
                 (void)nk_ui_router_handle_event(player->router, &translated[i]);
             }
         } else {
-            if (translated[i].type == NK_UI_EV_POINTER) player_ui_add_build_pointer(player, &translated[i]);
+            if (translated[i].type == NK_UI_EV_POINTER) {
+                player_ui_text_box_pointer(player, &translated[i]); /* before the next one: it reads pointer_down */
+                player_ui_add_build_pointer(player, &translated[i]);
+            }
             nk_ui_push_event(player->ui, &translated[i]);
         }
     }
@@ -4689,6 +6184,11 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
 
 bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
     return player_ui_take_event(player, event, false);
+}
+
+void player_ui_nk_hold_sticks(PlayerUiNk *player, bool hold) {
+    if (player == NULL || !player->ready) return;
+    nk_ui_input_hold_sticks(&player->input.input, hold, player_ui_nk_now_s(player));
 }
 
 bool player_ui_nk_try_pad_button(PlayerUiNk *player, const SDL_Event *event) {
@@ -4830,6 +6330,22 @@ void player_ui_nk_note_gamepad(PlayerUiNk *player, uint32_t which, bool connecte
     event.type = connected ? SDL_EVENT_GAMEPAD_ADDED : SDL_EVENT_GAMEPAD_REMOVED;
     event.gdevice.which = (SDL_JoystickID)which;
     (void)player_ui_nk_handle_event(player, &event);
+}
+
+void player_ui_nk_let_go(PlayerUiNk *player) {
+    NkUiEvent stopped[NK_UI_INPUT_MAX_EVENTS];
+    NkUiSdlInput *input;
+    size_t count;
+    if (player == NULL || !player->ready) return;
+    input = &player->input;
+    /* The right stick's push is the one state the UI keeps itself. */
+    count = nk_ui_input_scroll(&input->input, 0.0f, input->input.scroll_device,
+                               nk_ui_input_last_family(&input->input), stopped,
+                               sizeof(stopped) / sizeof(stopped[0]));
+    for (size_t i = 0u; i < count; ++i) nk_ui_push_event(player->ui, &stopped[i]);
+    nk_ui_input_reset(&input->input);
+    input->stick_x = input->stick_y = 0.0f;
+    input->trigger_down[0] = input->trigger_down[1] = false;
 }
 
 void player_ui_nk_note_host_press(PlayerUiNk *player, const SDL_Event *event) {
@@ -4974,6 +6490,12 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     player_play_resolve(&app->settings, game->disc_id, &play);
     bool smooth_wanted = play.on && play.part[PLAYER_PART_SMOOTH] != 0;
     player_play_apply_logic_60(&play, out->enhancement_on);
+    /* A start with cheats or mods on isn't Authentic, and the page doesn't call it that (#6091). No words
+       are decided for mods alone: the button is just "Play mode" then, with no sentence under it. */
+    const unsigned changes = player_app_run_changes(app);
+    const bool altered = play.mode == PLAYER_PLAY_AUTHENTIC && !player_run_is_authentic(play.mode, changes);
+    out->with_cheats = (changes & PLAYER_RUN_CHEATS) != 0u;
+    out->with_mods = (changes & PLAYER_RUN_MODS) != 0u;
     out->ace_shown = !out->is_demo;
     out->ace_in_effect = play.on;
     out->play_badge = out->is_demo ? NULL
@@ -4994,14 +6516,19 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     }
 #endif
     switch (play.chosen) {
-        case PLAYER_PLAY_AUTHENTIC: out->ace_label = NK_UI_STR(ADAPTER_TITLE_MODE_AUTHENTIC); break;
+        case PLAYER_PLAY_AUTHENTIC:
+            out->ace_label = altered ? NK_UI_STR(ADAPTER_TITLE_MODE_CHEATS)
+                                     : NK_UI_STR(ADAPTER_TITLE_MODE_AUTHENTIC);
+            break;
         case PLAYER_PLAY_ENHANCED: out->ace_label = NK_UI_STR(ADAPTER_TITLE_MODE_ENHANCED); break;
         case PLAYER_PLAY_ACE: out->ace_label = NK_UI_STR(ADAPTER_TITLE_MODE_ACE); break;
         default:
             out->ace_label = play.on ? NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_ENHANCED)
+                             : altered ? NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_CHEATS)
                                      : NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_AUTHENTIC);
             break;
     }
+    if (altered && !out->with_cheats) out->ace_label = NK_UI_STR(TITLE_PLAY_MODE);
     out->ace_enabled = out->ace_shown && !app->launch_pending && !app->is_game_running &&
         !(app->build_session.is_building &&
           strcmp(app->build_session.disc_id, game->disc_id) == 0);
@@ -5033,7 +6560,8 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     }
 #endif
     if (play.mode == PLAYER_PLAY_AUTHENTIC) {
-        out->ace_line = NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION);
+        out->ace_line = !altered ? NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION)
+                        : out->with_cheats ? NK_UI_STR(ADAPTER_TITLE_CHEATS_DESCRIPTION) : "";
     } else {
         /* Every part: each as long as its part[64], with the ", " before it. */
         char words[PLAYER_PART_COUNT * (64 + 2)] = "";
@@ -5074,6 +6602,8 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
            the launch keeps the title's other build, and the line says why by name. */
         const char *cull_problem = player_app_title_cull_problem(app, index);
         snprintf(player->ace_line, sizeof(player->ace_line), NK_UI_STR(ADAPTER_TITLE_ENHANCED_SUMMARY),
+                 ace ? NK_UI_STR(ADAPTER_MODE_ACE_DESCRIPTION)
+                     : NK_UI_STR(ADAPTER_MODE_ENHANCED_DESCRIPTION),
                  ace ? NK_UI_STR(ADAPTER_MODE_ACE) : NK_UI_STR(ADAPTER_MODE_ENHANCED),
                  ace && out->enhancement_on ? NK_UI_STR(ADAPTER_TITLE_LOGIC_60) : "",
                  ace && out->enhancement_on && count ? ", " : "",
@@ -5089,6 +6619,8 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
                  out->ace_line);
         printf("[PLAYER_UI_TEST] next_ui_title_play_line disc=%s line=%s\n", game->disc_id,
                out->ace_line);
+        printf("[PLAYER_UI_TEST] next_ui_title_play_button disc=%s label=%s\n", game->disc_id,
+               out->ace_label);
     }
 #endif
     {
@@ -5118,20 +6650,59 @@ static void player_ui_nk_inbox_rechecking(void *user) {
 
 static int SDLCALL player_ui_nk_inbox_worker(void *userdata) {
     PlayerUiInboxJob *job = userdata;
-    (void)player_android_package_recheck(job->inbox, job->root, job->library, &job->game,
-                                         player_ui_nk_inbox_cancelled,
-                                         player_ui_nk_inbox_rechecking, job,
-                                         &job->previous, &job->report);
-    if (job->report.result == NK_ANDROID_INBOX_NONE)
-        job->copy = nk_title_manifest_inspect_inbox(job->inbox, job->game.disc_id);
+    job->copy = player_android_inbox_check(job->inbox, job->root, job->library, &job->game,
+                                           player_ui_nk_inbox_cancelled,
+                                           player_ui_nk_inbox_rechecking, job,
+                                           &job->previous, &job->report);
     SDL_SetAtomicInt(&job->done, 1);
     return 0;
+}
+
+/* A check that could not start still ends with an answer (#5924), and the page's next turn tries
+   again. */
+static void player_ui_nk_inbox_not_checked(PlayerUiNk *player, const GameRecord *game) {
+    player->inbox_check.game = *game;
+    memset(&player->inbox_check.report, 0, sizeof(player->inbox_check.report));
+    player->inbox_check.copy = NK_INBOX_UNAVAILABLE;
+    player->inbox_check.report_valid = true;
+    player->inbox_check.checked_this_visit = true;
+    player_ui_nk_request_present(player);
 }
 
 /* Called by the event loop, outside layout and painting. Leaving the page, or a
  * different game's page, cancels the check; only a check of this visit's game is
  * ever shown. */
+/* Whether the open game's page offers its build, one log line for each change, on a host with a
+   package inbox. A build is offered once its button is there and has the focus. The emulator smoke
+   (tools/android_test_runner.py) presses Enter by it. */
+static void player_ui_log_android_page(PlayerUiNk *player, const PlayerUiTitle *title,
+                                       const char *disc_id, bool import_ready) {
+    char line[sizeof(player->inbox_check.logged)];
+    bool inbox = nk_platform_android_package_inbox() != NULL;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    inbox = inbox || getenv("NK_UI_TEST_ANDROID_TITLE") != NULL;
+#endif
+    if (!inbox) return;
+    const char *build = "none";
+    switch (title->package_state) {
+    case PLAYER_UI_PACKAGE_CHECKING: build = "checking"; break;
+    case PLAYER_UI_PACKAGE_CHECK_FAILED: build = "check_failed"; break;
+    case PLAYER_UI_PACKAGE_READY: build = "installed"; break;
+    case PLAYER_UI_PACKAGE_MISSING:
+        if (import_ready)
+            build = nk_ui_focused(player->ui) == PLAYER_UI_ID_TITLE_PRIMARY ? "offered" : "ready";
+        break;
+    default: build = "busy"; break; /* its game starts or runs, or a build of it does */
+    }
+    snprintf(line, sizeof(line), "disc_id=%s build=%s", disc_id, build);
+    if (strcmp(line, player->inbox_check.logged) == 0) return;
+    memcpy(player->inbox_check.logged, line, sizeof(line));
+    printf("[PLAYER] ANDROID_GAME_PAGE %s\n", line);
+}
+
 void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
+    if (player && nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_TITLE)
+        player->inbox_check.logged[0] = '\0';
     /* Only a host with a package inbox (nk_platform_android_package_inbox) checks one. */
     if (!player || !nk_platform_android_package_inbox()) return;
     uint64_t now = SDL_GetTicks();
@@ -5158,9 +6729,16 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
         }
         SDL_WaitThread(job->thread, NULL);
         if (!SDL_GetAtomicInt(&job->cancel) && job->report.result != NK_ANDROID_INBOX_CANCELLED) {
+            /* The page says nothing about a folder it can't read; the log says it once, not on
+               every look or every page (#5902). */
+            if (player_android_inbox_log_unreadable(&job->report,
+                                                    &player->inbox_check.unreadable_logged))
+                fprintf(stderr, "[PLAYER] The package-import folder can't be read, so it was not "
+                                "checked for builds.\n");
             player->inbox_check.game = job->game;
             player->inbox_check.report = job->report;
             player->inbox_check.copy = job->copy;
+            player->inbox_check.report_file_serial = job->file_serial;
             player->inbox_check.report_valid = true;
             player->inbox_check.checked_this_visit = true;
             player_ui_nk_request_present(player);
@@ -5183,13 +6761,18 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     player->inbox_check.visit = true;
     player->inbox_check.next_ms = now + PLAYER_UI_INBOX_RECHECK_MS;
     job = (PlayerUiInboxJob *)calloc(1, sizeof(*job));
-    if (!job) return;
+    if (!job) {
+        player_ui_nk_inbox_not_checked(player, game);
+        return;
+    }
     job->game = *game;
+    job->file_serial = app->android_file.finished_serial;
     job->inbox = nk_platform_android_package_inbox();
     if (same) job->previous = player->inbox_check.report;
     if (!job->inbox || !player_app_data_root(app, job->root, sizeof(job->root)) ||
         !player_android_inbox_library_path(app, job->library, sizeof(job->library))) {
         free(job);
+        player_ui_nk_inbox_not_checked(player, game);
         return;
     }
     SDL_SetAtomicInt(&job->done, 0);
@@ -5199,6 +6782,7 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     if (!job->thread) {
         fprintf(stderr, "[PLAYER] Could not start inbox check.\n");
         free(job);
+        player_ui_nk_inbox_not_checked(player, game);
         return;
     }
     player->inbox_check.job = job;
@@ -5240,6 +6824,7 @@ static void player_ui_older_saves_report(PlayerUiOlderSavesJob *job) {
 
 void player_ui_nk_stop_older_saves(PlayerUiNk *player) {
     PlayerUiOlderSavesJob *job = player ? player->older_saves_job : NULL;
+    if (player) player_ui_saves_read_stop(player);
     if (!job) return;
     SDL_SetAtomicInt(&job->cancel, 1);
     SDL_WaitThread(job->thread, NULL);
@@ -5298,15 +6883,18 @@ static NkInboxCopy player_ui_inbox_copy(const PlayerUiNk *player, const GameReco
                                         bool import_ready) {
     if (import_ready) return NK_INBOX_READY;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-    /* The regression run's Android page: its stand-in import folder is empty. */
-    if (getenv("NK_UI_TEST_ANDROID_TITLE")) return NK_INBOX_EMPTY;
+    /* The regression run's Android page: its import folder is the one NK_UI_TEST_ANDROID_INBOX
+       names, read as the worker reads the app's, or an empty stand-in. */
+    if (getenv("NK_UI_TEST_ANDROID_TITLE")) {
+        const char *inbox = getenv("NK_UI_TEST_ANDROID_INBOX");
+        return inbox ? nk_title_manifest_inspect_inbox(inbox, game->disc_id) : NK_INBOX_EMPTY;
+    }
 #endif
     if (!nk_platform_android_package_inbox()) return NK_INBOX_UNAVAILABLE;
     if (!player->inbox_check.checked_this_visit ||
         !player_android_inbox_same_game(&player->inbox_check.game, game))
         return NK_INBOX_PENDING;
-    NkInboxCopy copy = player->inbox_check.copy;
-    return copy == NK_INBOX_READY ? NK_INBOX_UNAVAILABLE : copy;
+    return player_ui_inbox_answer(player->inbox_check.report.result, player->inbox_check.copy);
 }
 
 static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
@@ -5344,13 +6932,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     reason = player_app_runtime_package_reason(app, game);
     /* This title is the game being started or the one that runs now. A game
        whose window is not up yet is still starting. */
-    starting = game->disc_id[0] != '\0' &&
-        ((app->launch_pending &&
-          strcmp(app->launch_pending_disc_id, game->disc_id) == 0) ||
-         (app->is_game_running && !app->child_window_ready && !player_app_game_stopping(app) &&
-          strcmp(app->launch_session.disc_id, game->disc_id) == 0));
-    running = !starting && game->disc_id[0] != '\0' && app->is_game_running &&
-              strcmp(app->launch_session.disc_id, game->disc_id) == 0;
+    starting = player_app_game_is_starting(app, index);
+    running = player_app_game_is_running(app, index);
     player_library_status_text(package_ready, checking, check_failed,
                                game->assets_staged,
                                game->extracted_asset_count, reason,
@@ -5396,6 +6979,12 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         !checking && !check_failed && !starting && !running &&
         on_title_page &&
         index == app->selected_game_index && player_app_android_package_available(app, game);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* The regression run's Android page with a build in the inbox (a PC has none). */
+    const char *test_android = getenv("NK_UI_TEST_ANDROID_TITLE");
+    if (test_android && strcmp(test_android, "offered") == 0)
+        android_import_ready = on_title_page && package_status == NK_RUNTIME_PACKAGE_MISSING && !checking;
+#endif
     build_blocker = (!can_build || package_ready || checking || check_failed || starting || running ||
                      android_import_ready)
         ? NULL : player_app_package_build_preflight_blocker(app, index);
@@ -5414,9 +7003,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         can_build && player_ui_host_is_pc(nk_platform_host_kind()) && !android_import_ready &&
         game->executable_eboot_kind == NK_ISO_EXEC_PSP_ENCRYPTED &&
         game->executable_selection == NK_ISO_EXEC_SELECTION_NONE
-            ? (nk_device_is_pc(nk_platform_host_kind(), nk_platform_device_form())
-                   ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
-                   : NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY_DEVICE))
+            ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
             : "";
     if (starting) {
         out->library_status = NK_UI_STR(ADAPTER_LIBRARY_STARTING);
@@ -5504,6 +7091,11 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         out->library_status_detail = n > 0 && (size_t)n < sizeof(player->status_text[index])
             ? player->status_text[index] : game->last_startup_stop;
     }
+    /* The other card's game uses this one's package and saves, which is why the buttons that
+       change them are off here too. */
+    if (on_title_page && player_app_other_image_is_live(app, index)) {
+        out->library_status_detail = NK_UI_STR(ADAPTER_TITLE_OTHER_RUNNING);
+    }
     out->art_kind = player_ui_art_kind(game);
     /* The showcase packages beside the player are the demos under TEST THIS
        PC. The --demo fixtures are the project's test programs, not a disc the
@@ -5532,6 +7124,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
        (player_ui_title_art), not for every title in the library. */
     out->icon = NULL;
     out->picture = NULL;
+    out->cover = NULL;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     if (strcmp(player->status_reported[index], out->library_status) != 0) {
         snprintf(player->status_reported[index], sizeof(player->status_reported[index]), "%s",
@@ -5580,7 +7173,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     player_ui_title_ace(player, app, index, out);
     out->primary_action_enabled = false;
     out->primary_action = PLAYER_UI_PRIMARY_NONE;
-    if (app->launch_pending) {
+    if (app->launch_pending || player_app_online_start_waiting(app)) {
         /* The launch worker hands back STOP GAME or an error card. */
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_STARTING);
     } else if (player_app_game_stopping(app)) {
@@ -5794,10 +7387,30 @@ static PlayerUiLibraryModel player_ui_library_view(const PlayerUiNk *player, siz
     view.grid = player->library_grid;
     view.grid_count = player->library_grid_count;
     view.host = nk_platform_host_kind();
-    view.form = nk_platform_device_form();
     view.build_unavailable = !title_page_can_build_here(view.host);
     view.image_labels = player->image_labels;
     return view;
+}
+
+/* Has the next frame focus the card at `place` in the grid it then shows. */
+static void player_ui_library_focus_place(PlayerUiNk *player, size_t place) {
+    player->library_focus_pending = true;
+    player->library_focus_by_place = true;
+    player->library_focus_index = place;
+}
+
+/* Has the library focus, once `index` is removed, what is then at its place in the grid: the
+   place it has now, in the order and among the matches the library shows, which is not its
+   index (#5914). */
+static void player_ui_library_focus_place_of(PlayerUiNk *player, const PlayerApp *app,
+                                             size_t index) {
+    size_t count = app->game_count > 0 ? (size_t)app->game_count : 0u;
+    PlayerUiLibraryModel view;
+    if (count > PLAYER_UI_TITLE_CAP) count = PLAYER_UI_TITLE_CAP;
+    player_ui_fill_titles(player, app, count);
+    player_ui_library_order(player, app, count);
+    view = player_ui_library_view(player, count);
+    player_ui_library_focus_place(player, player_ui_library_grid_position(&view, index));
 }
 
 /* The disc art of the games on the library page shown: grid positions
@@ -6077,7 +7690,14 @@ static void player_ui_secret_begin(PlayerUiNk *player, PlayerApp *app, double no
         player_ui_love_all_open(player, reduce_motion, now_s);
         route = nk_ui_router_current(player->router);
     }
-    if (route == PLAYER_UI_ROUTE_LOVE_ALL && player->love_all_rolling) {
+    if (player->love_all_rolling && reduce_motion) player->love_all_rolling = false;
+    const bool rolling = player->love_all_rolling && !player->nickname_open &&
+                         player_ui_route_shown(player, PLAYER_UI_ROUTE_LOVE_ALL, app->active_view);
+    if (player->love_all_rolling && !rolling) {
+        /* Under Settings the roll waits where it is. */
+        player->love_all_since_s += now_s - player->secret_prev_s;
+    }
+    if (rolling) {
         /* A slow roll after a moment's rest, until its end or the user scrolls. */
         NkUiScrollState state;
         double t = now_s - player->love_all_since_s - 1.2;
@@ -6091,19 +7711,49 @@ static void player_ui_secret_begin(PlayerUiNk *player, PlayerApp *app, double no
     if (!frame.active) player->secret_moment.kind = LAUNCHER_MOMENT_NONE;
     player->secret_last_route = route;
     player->secret_prev_s = now_s;
-    player->secret_animating = frame.active ||
-                               (route == PLAYER_UI_ROUTE_LOVE_ALL && player->love_all_rolling);
+    player->secret_animating = frame.active || (rolling && player->love_all_rolling);
 }
 
-static PlayerUiAction player_ui_render_love_all(PlayerUiNk *player, NkUiScale scale) {
+static PlayerUiAction player_ui_render_love_all(PlayerUiNk *player, NkUiScale scale, bool shown) {
     PlayerUiLoveAllModel model;
+    NkUiScrollState state;
+    NkUiId focus = nk_ui_focused(player->ui);
     memset(&model, 0, sizeof(model));
+    if (!shown) {
+        /* The page opens at its top, or where Settings covered it. Its one control, Back, is at
+           the list's end, so the focus enters the page without scrolling there. */
+        player->love_all_scroll_set = true;
+        if (focus != PLAYER_UI_ID_TAB_LIBRARY && focus != PLAYER_UI_ID_TAB_ABOUT &&
+            focus != PLAYER_UI_ID_TAB_SETTINGS) {
+            nk_ui_focus(player->ui, 0u);
+        }
+    } else if (nk_ui_scrolled_by_player(player->ui, player_ui_love_all_list_id())) {
+        /* A drag, the wheel or the stick has moved the list this frame: it stays there. */
+        player->love_all_rolling = false;
+        player->love_all_scroll_set = false;
+    }
     model.logical_width = scale.logical_w;
     model.logical_height = scale.logical_h;
     model.scroll_set = player->love_all_scroll_set;
     model.scroll_offset = player->love_all_scroll;
     player->love_all_scroll_set = false;
-    return player_ui_screen_love_all(player->ui, &model);
+    PlayerUiAction action = player_ui_screen_love_all(player->ui, &model);
+    if (!nk_ui_scroll_state(player->ui, player_ui_love_all_list_id(), &state) ||
+        state.max_offset <= 0.0f) {
+        /* Not laid out yet: asked for again, or the first layout would keep it at its top. */
+        player->love_all_scroll_set = true;
+    } else {
+        player->love_all_scroll = state.offset;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        static int reported = -1;
+        if ((int)state.offset != reported) {
+            reported = (int)state.offset;
+            printf("[PLAYER_UI_TEST] love_all_scroll offset=%d max=%d rolling=%d\n", reported,
+                   (int)state.max_offset, player->love_all_rolling ? 1 : 0);
+        }
+#endif
+    }
+    return action;
 }
 
 /* After the screen: the moment's frame over it. */
@@ -6169,11 +7819,10 @@ void player_ui_nk_test_fail_presents(unsigned count) {
    says, so it is not handed to SDL_RenderPresent. */
 static bool player_ui_nk_present(SDL_Renderer *renderer) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-    /* The run's capture target is set, so SDL itself refuses each of these frames: a real
-       failed presentation, as a window's frame meets one. */
+    /* Inject a presentation error even on SDL builds that accept a texture target. */
     if (s_ui_test_present_failures > 0u) {
         s_ui_test_present_failures--;
-        return SDL_RenderPresent(renderer);
+        return SDL_SetError("Simulated presentation failure");
     }
 #endif
     if (SDL_GetRenderTarget(renderer) != NULL) return true;
@@ -6191,6 +7840,40 @@ static void player_ui_nk_note_offer_seen(PlayerUiNk *player, PlayerApp *app) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     printf("[PLAYER_UI_TEST] next_ui_ace_offer disc=%s\n", app->games[index].disc_id);
 #endif
+}
+
+static void player_ui_status(PlayerUiNk *player, const PlayerApp *app, bool compact) {
+    NkUiBarStatus *bar = nk_ui_bar_status(player->ui);
+    const PackageBuildSession *build = &app->build_session;
+    bar->compact = compact;
+    bar->open_queue = false;
+    bar->build = build->is_building ? PLAYER_UI_ID_BUILD_RING : 0;
+    if (bar->build) {
+        float fraction = package_builder_compile_fraction(build);
+        bar->progress = fraction < 0 ? -1 : (int)(fraction * 100 + 0.5f);
+    }
+    if (!compact) return;
+    Uint64 now = SDL_GetTicks();
+    if (now >= player->next_power_ms) {
+        SDL_PowerState power = SDL_GetPowerInfo(NULL, &bar->charge);
+        bar->charging = power == SDL_POWERSTATE_CHARGING;
+        bar->battery = bar->charging || power == SDL_POWERSTATE_ON_BATTERY ||
+                       power == SDL_POWERSTATE_CHARGED;
+        player->next_power_ms = now + 30000;
+    }
+    SDL_Time ticks;
+    if (SDL_GetCurrentTime(&ticks) && ticks / SDL_SECONDS_TO_NS(60) != player->clock_minute) {
+        SDL_DateTime local;
+        SDL_TimeFormat format;
+        player->clock_minute = ticks / SDL_SECONDS_TO_NS(60);
+        bar->clock[0] = 0;
+        if (SDL_TimeToDateTime(ticks, &local, true) && SDL_GetDateTimeLocalePreferences(NULL, &format)) {
+            bool twelve = format == SDL_TIME_FORMAT_12HR;
+            snprintf(bar->clock, sizeof(bar->clock), !twelve ? NK_UI_STR(SHARED_CLOCK_24) :
+                     local.hour < 12 ? NK_UI_STR(SHARED_CLOCK_AM) : NK_UI_STR(SHARED_CLOCK_PM),
+                     twelve ? (local.hour + 11) % 12 + 1 : local.hour, local.minute);
+        }
+    }
 }
 
 bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
@@ -6232,14 +7915,19 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         return false;
     }
     (void)SDL_GetWindowSize(window, &window_w, &window_h);
-    if ((player_ui_nk_find_open(player) || player->nickname_open) != player->find_text_input) {
-        /* SDL's text input is on while the find box or the nickname editor is
-           open, so typing (and an input method's text) reaches it; off otherwise. */
-        player->find_text_input = player_ui_nk_find_open(player) || player->nickname_open;
+    const bool text_input = player_ui_find_shown(player, app->active_view) || player_ui_nk_nickname_open(player);
+    if (text_input != player->find_text_input) {
+        /* SDL's text input is on while the find box or the nickname editor is on the
+           screen, so typing (and an input method's text) reaches it; off otherwise, or a
+           phone's keyboard would stay up over another page. */
+        player->text_box_press = false; /* a page over the editor also ends a press */
+        player->find_text_input = text_input;
         if (player->find_text_input) {
-            (void)SDL_StartTextInput(window);
+            if (player_ui_keyboard_waits_for_tap()) (void)SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
+            player_ui_start_text_input(window);
         } else {
-            (void)SDL_StopTextInput(window);
+            (void)SDL_StopTextInput(window); /* hides the keyboard a tap brought */
+            if (player_ui_keyboard_waits_for_tap()) (void)SDL_ResetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD);
         }
     }
     display_scale = SDL_GetWindowDisplayScale(window);
@@ -6269,14 +7957,15 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         display.interface_size_pct = app->settings.interface_size_pct;
         display.text_size_pct = app->settings.text_size_pct;
         display.touch = nk_ui_input_touch_active(&player->input.input);
+        player_ui_follow_confirm_button(player, app);
+        display.confirm_east = nk_ui_sdl_input_confirm_east(&player->input);
         player_ui_apply_display(player->ui, &player->viewport, &display,
                                 nk_ui_input_prompt_style(&player->input.input));
     }
-    /* The launcher's screens are laid out for at least its design size
-       (1280 x 720); a smaller window, down to the 960 x 540 minimum, draws the
-       same layout smaller instead of pushing buttons off the window. */
-    player->viewport.min_logical_w = (float)PLAYER_UI_DESIGN_WIDTH;
-    player->viewport.min_logical_h = (float)PLAYER_UI_DESIGN_HEIGHT;
+    bool compact = player_ui_compact(nk_platform_device_form(), pixel_w / display_scale,
+                                     pixel_h / display_scale);
+    player_ui_status(player, app, compact);
+    player_ui_fit_viewport(&player->viewport, compact);
     scale = nk_ui_scale_for_viewport(&player->viewport);
     point_to_pixel = window_w > 0 ? (float)pixel_w / (float)window_w
                                   : display_scale;
@@ -6289,11 +7978,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                            app->settings.developer_mode && app->dev_log.inspect_layout);
     nk_ui_sdlr_set_scale(player->backend, scale.density);
     now_s = player_ui_nk_now_s(player);
-    repeat_count = nk_ui_input_poll(&player->input.input, now_s, repeats,
-                                    sizeof(repeats) / sizeof(repeats[0]));
-    for (size_t i = 0u; i < repeat_count; ++i) {
-        nk_ui_push_event(player->ui, &repeats[i]);
-    }
     player_ui_art_pump(player->art);
     player->snd0_index = SIZE_MAX;   /* set again below while a game's page shows */
     player_ui_nk_follow_sounds(player, app);
@@ -6309,6 +7993,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->title_game = player_game_identity(&app->games[index]);
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             (void)nk_ui_router_push_by_launcher(player->router, PLAYER_UI_ROUTE_TITLE);
+        }
+    }
+    /* Add to library ended (#4917): the new game's page, whichever page its card came from. */
+    if (app->open_added_title && !player_ui_nk_flow_view(app->active_view)) {
+        app->open_added_title = false;
+        int index = player_app_resolve_game(app, &app->added_title);
+        if (index >= 0) {
+            app->selected_game_index = index;
+            player->title_game = app->added_title;
+            (void)nk_ui_router_replace(player->router, PLAYER_UI_ROUTE_LIBRARY);
+            nk_ui_router_set_focus(player->router, PLAYER_UI_ID_LIBRARY_ITEM(index));
+            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
+            player->title_primary_refocus = true;
+            player->title_primary_fallback = 0u;
         }
     }
     /* Back to build while Android's build runs (#5427): its game's page with the Build for
@@ -6340,13 +8038,16 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         /* The owner's first run: one click on COPY FILES AND CONTINUE swapped
            in the copy screen, whose CANCEL sits where the button was, and the
            rest of the click cancelled the copy. A click that began on another
-           screen activates nothing on this one. */
+           screen activates nothing on this one, and a direction held since then
+           moves nothing on it (#5916). */
         unsigned screen = player_ui_flow_screen(app) * 16u +
                           (unsigned)nk_ui_router_current(player->router);
         unsigned page = screen * 4u + (player->nickname_open ? 2u : 0u) +
                         (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open ? 1u : 0u);
         if (screen != player->press_screen) {
+            player->text_box_press = false;
             nk_ui_cancel_press(player->ui);
+            nk_ui_input_end_repeat(&player->input.input);
             player->press_screen = screen;
         }
         /* Every page opens at its top (#4817). The nickname editor and a licence text are
@@ -6356,20 +8057,49 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->open_page = page;
         }
     }
+    repeat_count = nk_ui_input_poll(&player->input.input, now_s, repeats,
+                                    sizeof(repeats) / sizeof(repeats[0]));
+    for (size_t i = 0u; i < repeat_count; ++i) {
+        if (!player_ui_love_all_take(player, &repeats[i])) nk_ui_push_event(player->ui, &repeats[i]);
+    }
     /* A press meant for the question must not activate the result card that
        replaced it during this frame's poll. */
     if (player->job_screen && !app->asking_cancel &&
         player_ui_flow_screen(app) != player->job_screen)
         nk_ui_drop_input(player->ui);
+    const double refresh_hz = player_ui_display_refresh_hz(window);
+    nk_ui_set_frame_period(player->ui, refresh_hz > 0.0 ? 1.0 / refresh_hz : 0.0);
+    PlayerOpening *opening = &player->opening;
+    bool leaving_intro = opening->page == PLAYER_OPEN_START || opening->page == PLAYER_OPEN_WELCOME;
+    int destination = app->active_view == VIEW_SETUP_WIZARD ? PLAYER_OPEN_SETUP + (int)app->wizard.step :
+        !player_ui_nk_flow_view(app->active_view) && player_ui_nk_at_library_root(player)
+            ? PLAYER_OPEN_LIBRARY : PLAYER_OPEN_OTHER;
+    player_ui_opening_frame(opening, player->ui, scale, now_s, player_app_reduce_motion(app), destination);
+    bool intro = opening->page == PLAYER_OPEN_START || opening->page == PLAYER_OPEN_WELCOME;
     nk_ui_begin(player->ui, now_s);
+    if (player->online_start_back) {
+        player->online_start_back = false;
+        if (player_app_online_start_waiting(app)) player_app_discard_launch_request(app);
+    }
+    player->online_start_waiting = player_app_online_start_waiting(app);
     player->shown_count = 0u;
     {
         NkUiId restore = nk_ui_router_take_focus_restore(player->router);
         if (restore != 0u) nk_ui_focus_return(player->ui, restore);
     }
     route = nk_ui_router_current(player->router);
+    const bool love_all_shown = player->love_all_drawn;
+    player->love_all_drawn = false;
     player_ui_flow_focus(player, app);
-    if (!player_ui_nk_flow_view(app->active_view)) {
+    if (route == PLAYER_UI_ROUTE_LEAVE && player_ui_nk_flow_view(app->active_view)) {
+        /* A card or another view over the quit question is Cancel: once it closes, the library
+           is back on the control the question was asked from (#5916). */
+        (void)nk_ui_router_pop(player->router);
+        player->pre_flow_focus = nk_ui_router_take_focus_restore(player->router);
+        player->leave_focus_pending = false;
+        route = nk_ui_router_current(player->router);
+    }
+    if (!intro && !opening->moving && !player_ui_nk_flow_view(app->active_view)) {
         /* Games an older Nakagawa built: player_state says when the prompt or
            a launch's reminder is up, and the route follows it, over the
            library or the title page. Back pops the route; that answers with
@@ -6426,6 +8156,31 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->add_build_pushed = false;
             route = nk_ui_router_current(player->router);
         }
+        /* A newer version before an online game (#5839), the same way; closing it is Cancel. */
+        const bool online_update = player_app_online_update_asked(app);
+        if (player->online_update_pushed && route != PLAYER_UI_ROUTE_ONLINE_UPDATE) {
+            player->online_update_pushed = false;
+            if (online_update) {
+                rebuild_answer.kind = PLAYER_UI_ACTION_ONLINE_UPDATE;
+                rebuild_answer.choice_index = PLAYER_ONLINE_UPDATE_CANCEL;
+            }
+        } else if (online_update && (route == PLAYER_UI_ROUTE_LIBRARY || route == PLAYER_UI_ROUTE_TITLE)) {
+            nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+            if (nk_ui_router_push(player->router, PLAYER_UI_ROUTE_ONLINE_UPDATE)) {
+                player->online_update_pushed = true;
+                player->online_update_focus_pending = true;
+                route = PLAYER_UI_ROUTE_ONLINE_UPDATE;
+            }
+        } else if (!online_update && route == PLAYER_UI_ROUTE_ONLINE_UPDATE) {
+            (void)nk_ui_router_pop(player->router);
+            player->online_update_pushed = false;
+            route = nk_ui_router_current(player->router);
+        }
+    } else if (player->online_update_pushed) {
+        /* Another view over the question ended the launch (player_app_set_view). */
+        if (route == PLAYER_UI_ROUTE_ONLINE_UPDATE) (void)nk_ui_router_pop(player->router);
+        player->online_update_pushed = false;
+        route = nk_ui_router_current(player->router);
     } else if (player->add_build_pushed) {
         /* A card or another view over the question is Cancel, however it got there: the question
            does not come back with it, nor with the focus it had. */
@@ -6439,7 +8194,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
     /* The question about newer versions (#5840) follows player_state the same way, over the
        library only. Another view, a game or a build takes it down unanswered. */
-    const bool update_question = player_app_update_question_visible(app);
+    const bool update_question = !intro && !leaving_intro && !opening->moving &&
+                                 !opening->welcomed && player_app_update_question_visible(app);
     if (player->update_question_pushed && route != PLAYER_UI_ROUTE_UPDATE_QUESTION) {
         player->update_question_pushed = false;
         if (update_question) {
@@ -6477,6 +8233,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player->ace_offer_disc[0] = '\0';
         player->ace_build.disc_id[0] = '\0';
     }
+    /* Find artwork (#2810) closed, by its Back or because its page went: the answer on its way is
+       dropped, and the picture freed between frames (nk_steam_art_page_tidy). */
+    if (app->steam_art.open && route != PLAYER_UI_ROUTE_STEAM_ART) {
+        nk_steam_art_page_close(&app->steam_art);
+    }
     /* RetroAchievements' sign-in form (#1316) keeps what was typed only while its page or one of
        its fields is open: any other page wipes it. */
     if (app->active_view != VIEW_ACHIEVEMENTS_SIGN_IN && !player->nickname_is_ra_user &&
@@ -6493,7 +8254,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         nk_ui_focus_return(player->ui, player->nickname_return_focus);
         player->nickname_return_focus = 0u;
     }
-    if (player->nickname_open) {
+    if (route == PLAYER_UI_ROUTE_QUEUE) {
+        action = player_ui_render_queue(player, app, scale);
+        if (action.kind == PLAYER_UI_ACTION_BACK) {
+            (void)nk_ui_router_pop(player->router);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        }
+    } else if (player->nickname_open) {
         PlayerUiNicknameModel model;
         memset(&model, 0, sizeof(model));
         if (player->nickname_focus != 0u) {
@@ -6506,8 +8273,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.port_mode = player->nickname_is_port;
         model.ra_username_mode = player->nickname_is_ra_user;
         model.ra_password_mode = player->nickname_is_ra_password;
+        model.steam_key_mode = player->nickname_is_steam_key;
+        model.steam_text_mode = player->nickname_is_steam_text;
         model.keyboard = &player->nickname_keyboard;
-        model.current = player->nickname_is_ra_user || player->nickname_is_ra_password ? NULL
+        model.current = player->nickname_is_ra_user || player->nickname_is_ra_password ||
+                                player->nickname_is_steam_key || player->nickname_is_steam_text
+                            ? NULL
                         : player->nickname_is_port ? player->settings_online_play_port
                         : player->nickname_is_local_play
                             ? (app->local_play_card_address[0] &&
@@ -6541,6 +8312,29 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player_ui_nickname_paste(player);
             player->nickname_focus = 0u;
             action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_NICKNAME &&
+                   (player->nickname_is_steam_key || player->nickname_is_steam_text)) {
+            const bool save = (unsigned)action.primary == PLAYER_UI_NICKNAME_SAVE &&
+                              player->nickname_text[0] != '\0';
+            action.kind = PLAYER_UI_ACTION_NONE;
+            if (save && player->nickname_is_steam_text) {
+                nk_steam_art_page_set_text(&app->steam_art, player->nickname_text);
+                player->nickname_return_focus = PLAYER_UI_ID_STEAM_ART_SEARCH;
+            } else if (save && strlen(player->nickname_text) < sizeof(player->steam_art_key)) {
+                /* main.c takes it in this frame (player_ui_nk_take_steam_art_key). */
+                memcpy(player->steam_art_key, player->nickname_text,
+                       strlen(player->nickname_text) + 1u);
+                if (!app->settings.steam_artwork) {
+                    player->nickname_return_focus = PLAYER_UI_ID_STEAM_ART_TURN_ON;
+                }
+                if (out_action != NULL) {
+                    memset(out_action, 0, sizeof(*out_action));
+                    out_action->kind = PLAYER_UI_ACTION_SETTINGS;
+                    out_action->primary =
+                        (PlayerUiPrimaryAction)PLAYER_UI_SETTINGS_TAKE_STEAM_ART_KEY;
+                }
+            }
+            player_ui_nickname_close(player);
         } else if (action.kind == PLAYER_UI_ACTION_NICKNAME &&
                    (player->nickname_is_ra_user || player->nickname_is_ra_password)) {
             const bool save = (unsigned)action.primary == PLAYER_UI_NICKNAME_SAVE;
@@ -6618,6 +8412,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player_ui_port_open(player);
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_SETTINGS &&
+                   (unsigned)action.primary == PLAYER_UI_SETTINGS_EDIT_STEAM_ART_KEY) {
+            player_ui_steam_key_open(player);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_SETTINGS &&
                    ((unsigned)action.primary == PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_USERNAME ||
                     (unsigned)action.primary == PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_PASSWORD)) {
             const bool password =
@@ -6678,17 +8476,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player_ui_library_order(player, app, count);
         view = player_ui_library_view(player, count);
         /* The grid holds the user's games and ends with the add card, so it has
-           one slot more than games; the demos sit under it, under TEST THIS PC. */
+           one slot more than games; the demos sit under it, under TEST THIS DEVICE. */
         demo_count = player_ui_library_demo_count(player->titles, count);
         games = player->library_grid_count;
-        /* While finding, the box takes TEST THIS PC's room, and the grid is the
+        /* While finding, the box takes TEST THIS DEVICE's room, and the grid is the
            matches alone, without the add card. */
         const NkAdhocStatusReport *online = player->find_open ? NULL
             : nk_adhoc_counts_now(app->online_counts, SDL_GetTicks());
         const unsigned online_players = online != NULL ? online->players : 0u;
-        page_size = player_ui_library_page_size_at(scale.logical_w, scale.logical_h,
-                                                   nk_ui_text_scale(player->ui),
-                                                   player->find_open, demo_count, &columns);
+        page_size = player_ui_library_grid_size(scale.logical_w, scale.logical_h, player->find_open,
+                                                demo_count, nk_ui_text_scale(player->ui), compact,
+                                                &columns, &view.card_height);
         slots = player->find_open ? games : games > 0u ? games + 1u : 0u;
         {
             size_t focused_index = player_ui_focused_title_index(
@@ -6703,12 +8501,24 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->library_page = (slots - 1u) / page_size;
         }
         if (player->library_focus_pending) {
-            size_t position = player_ui_library_grid_position(&view, player->library_focus_index);
+            size_t index = player->library_focus_index;
+            size_t position;
+            if (player->library_focus_by_place) {
+                /* Nothing took the place of the last match, which no add card follows: the
+                   one before it. */
+                if (player->find_open && games > 0u && index >= games) index = games - 1u;
+                index = index < games ? player_ui_library_grid_title(&view, index) : count;
+            }
+            position = player_ui_library_grid_position(&view, index);
             player->library_focus_pending = false;
             if (position < count) {
-                nk_ui_focus_return(player->ui, PLAYER_UI_ID_LIBRARY_ITEM(player->library_focus_index));
-                app->selected_game_index = (int)player->library_focus_index;
+                nk_ui_focus_return(player->ui, PLAYER_UI_ID_LIBRARY_ITEM(index));
+                app->selected_game_index = (int)index;
                 player->library_page = position / page_size;
+            } else if (player->find_open) {
+                /* No match is left, or the game is none: DONE under the field, where a press
+                   types no letter. The add card is not there while finding. */
+                nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_FIND_DONE);
             } else if (games > 0u) {
                 nk_ui_focus_return(player->ui, PLAYER_UI_ID_LIBRARY_ADD);
                 player->library_page = (slots - 1u) / page_size;
@@ -6783,11 +8593,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
             model.update_notice = player->update_notice;
         }
-        /* The content import notice first, then a failed automatic save backup (#3405), the
-           data folder notice (#324), the library file's notice, the one summary of files
-           dropped together (#2007), what the command line had that was ignored, the first move's
-           kept copies (#2744), the saves the last run's recovery refused (#4584) and the last
-           cancel (#4884), in that order (player_state.c). */
+        /* The content import notice first, then a failed automatic save backup (#3405), settings
+           that could not be saved (#5585), the data folder notice (#324), the library file's
+           notice, the one summary of files dropped together (#2007), what the command line had
+           that was ignored, the first move's kept copies (#2744), the saves the last run's
+           recovery refused (#4584) and the last cancel (#4884), in that order (player_state.c). */
+        model.import_line = player_ui_import_line(app);
+        /* A failed automatic save backup (#3405) first, then the data folder notice (#324), the
+           library file's notice, the one summary of files dropped together (#2007), what the
+           command line had that was ignored, the first move's kept copies (#2744), the saves the
+           last run's recovery refused (#4584) and the last cancel (#4884), in that order
+           (player_state.c). */
         player_app_library_notices_join(app, player->library_notice, sizeof(player->library_notice));
         if (player->library_notice[0] != '\0') model.library_notice = player->library_notice;
         if (player_app_rebuild_banner_visible(app)) {
@@ -6795,14 +8611,32 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                                  sizeof(player->rebuild_notice),
                                                  &model.rebuild_notice_offers_all);
             model.rebuild_notice = player->rebuild_notice;
-            model.rebuild_notice_offers_queue = player_app_build_queue_has_waiting(app);
+            model.rebuild_notice_offers_queue = player_app_build_queue_offers_screen(app);
         }
         if (player_app_disc_check_line(app, player->verify_notice, sizeof(player->verify_notice),
                                        &model.verify_offers_cancel)) {
             model.verify_notice = player->verify_notice;
         }
-        player_ui_library_backdrop(player, app, count, now_s, &model);
-        action = player_ui_screen_library(player->ui, &model);
+        if (intro) {
+            action = player_ui_screen_welcome(player->ui, scale.logical_w, scale.logical_h,
+                                              opening->page == PLAYER_OPEN_START);
+            if (action.kind == PLAYER_UI_ACTION_WELCOME) {
+                opening->welcome = false;
+                opening->welcomed = true;
+                opening->demo = action.choice_index == 1;
+            }
+        } else {
+            if (opening->demo) {
+                opening->demo = false;
+                for (size_t i = 0; i < count; i++) {
+                    if (!player->titles[i].is_demo) continue;
+                    nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_ITEM(i));
+                    break;
+                }
+            }
+            player_ui_library_backdrop(player, app, count, now_s, &model);
+            action = player_ui_screen_library(player->ui, &model);
+        }
         if (action.kind == PLAYER_UI_ACTION_OPEN_TITLE && action.title_index < count) {
             if (app->request_launch && (size_t)app->request_launch_index != action.title_index)
                 player_app_discard_launch_request(app);
@@ -6817,11 +8651,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->title_primary_fallback = 0u;
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_PAGE_PREVIOUS) {
-            if (player->library_page > 0u) --player->library_page;
+            if (player->library_page > 0u && --player->library_page == 0u) {
+                player_ui_library_focus_place(player, 0u);   /* PREVIOUS turns off */
+            }
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_PAGE_NEXT) {
             if ((player->library_page + 1u) * page_size < slots) {
                 ++player->library_page;
+                if ((player->library_page + 1u) * page_size >= slots) {
+                    /* NEXT turns off: on to the first card of the last page. */
+                    player_ui_library_focus_place(player, player->library_page * page_size);
+                }
             }
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_FIND_OPEN) {
@@ -6851,14 +8691,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player_app_cycle_library_sort(app);
             player->library_page = 0u;
             action.kind = PLAYER_UI_ACTION_NONE;
-        } else if (action.kind == PLAYER_UI_ACTION_QUEUE &&
-                   (PlayerUiQueueOp)action.primary == PLAYER_UI_QUEUE_OPEN) {
-            player->queue_first = 0u;
-            player->queue_follow_disc[0] = '\0';
-            player->queue_follow_button = 0u;
-            nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
-            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_QUEUE);
-            action.kind = PLAYER_UI_ACTION_NONE;
         }
     } else if (route == PLAYER_UI_ROUTE_TITLE) {
         int index = player_app_resolve_game(app, &player->title_game);
@@ -6869,11 +8701,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             PlayerUiTitleModel model;
             const GameRecord *game = &app->games[index];
             memset(&model, 0, sizeof(model));
-            model.host = nk_platform_host_kind();
-            model.form = nk_platform_device_form();
-#ifdef NK_PLAYER_UI_REGRESSION_TEST
-            if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
-#endif
+            model.host = player_ui_host();
             const bool can_build = title_page_can_build_here(model.host);
             model.build_unavailable = !can_build;
             model.vulkan_missing = app->vulkan_missing;
@@ -6887,6 +8715,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             }
             /* The page shows this title alone, so only it is filled. */
             (void)player_ui_fill_title(player, app, index, true, can_build, &player->titles[index]);
+            player_ui_log_android_page(player, &player->titles[index], game->disc_id,
+                                       player->titles[index].primary_action == PLAYER_UI_PRIMARY_PLAY &&
+                                       player->titles[index].package_state == PLAYER_UI_PACKAGE_MISSING);
             {
                 /* Only where a shortcut can be written (#4002): the host's answer is the one
                    the dialog would give (nk_steam_find_root). */
@@ -6899,6 +8730,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
             model.title = &player->titles[index];
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            {
+                /* Whether this page shows box art, and its package card's own line. */
+                static char reported[512];
+                char now[sizeof(reported)];
+                snprintf(now, sizeof(now), "%s cover=%d index=%d detail=%s", game->disc_id,
+                         model.title->cover != NULL ? 1 : 0, index,
+                         model.title->library_status_detail);
+                if (strcmp(now, reported) != 0) {
+                    snprintf(reported, sizeof(reported), "%s", now);
+                    printf("[PLAYER_UI_TEST] next_ui_title_page disc=%s\n", now);
+                }
+            }
+#endif
             {
                 const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
                 model.recorded_no_start =
@@ -6917,6 +8762,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.inbox_folder = "Android/data/test/files/package-import";
 #endif
             model.inbox_folder_shown = app->settings.developer_mode;
+            model.input_note = player_app_input_files_note(app, game->disc_id);
+            model.import_line = player_ui_import_line(app);
             /* A game with a package keeps the button, or a newer build could never come in
                (#5524): the file goes to the inbox, whose notice then offers Replace and play. */
             {
@@ -6943,11 +8790,15 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                         model.android_file_working = NK_UI_STR(TITLE_ANDROID_FILE_WORKING);
                     }
                 }
+                model.android_file_busy = app->android_file.busy && model.android_file_working == NULL;
             }
-            PlayerAndroidInboxNotice inbox_notice;
+            static PlayerAndroidInboxNotice inbox_notice; /* the model points at its space line */
+            NkAndroidInboxReport inbox_report = player->inbox_check.report;
+            inbox_report.just_added = player_app_android_file_just_added(
+                app, game, player->inbox_check.report_file_serial);
             if (player->inbox_check.checked_this_visit &&
                 player_android_inbox_notice(
-                    &player->inbox_check.game, game, &player->inbox_check.report,
+                    &player->inbox_check.game, game, &inbox_report,
                     player_app_count_games_with_disc_id(app, game->disc_id) > 1,
                     &inbox_notice)) {
                 model.android_inbox_state = inbox_notice.state;
@@ -6960,6 +8811,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             }
             model.title_index = (size_t)index;
             player_ui_title_cheats(player, app, index, &model);
+            player_ui_title_recording(player, app, index, &model);
             if (app->settings.achievements_enabled) {
                 /* Static: the rows outlive this function, for the frame that draws them. */
                 static PlayerUiAchievementRow rows[PLAYER_ACHIEVEMENTS_LIST_MAX];
@@ -6999,6 +8851,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 } else {
                     model.achievements_status = NK_UI_STR(ADAPTER_ACHIEVEMENT_PLAY_TO_LOAD);
                 }
+                if (nk_offline()) model.achievements_status = NK_UI_STR(SHARED_OFFLINE);
                 /* With cheats, the 60 FPS game-logic package or a game whose memory is not
                    where a PSP has it nothing is earned, and the page
                    says why before the game starts (player_app_achievements_block), in the
@@ -7053,9 +8906,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player_ui_input_guide(&model.input_guide,
                                   player->titles[index].build_preflight_message[0] != '\0'
                                       ? player_app_package_build_input(app, index) : NULL,
-                                  player->title_input_summary,
+                                  model.host, player->title_input_summary,
                                   sizeof(player->title_input_summary));
-            model.startup_stop = app->is_game_running && !player_app_game_stopping(app) &&
+            model.startup_stop = app->is_game_running && app->game_stop == PLAYER_GAME_STOP_NONE &&
                 app->startup_stop[0] &&
                 player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path) == index
                 ? app->startup_stop : NULL;
@@ -7080,15 +8933,32 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.online_players = nk_adhoc_status_players(
                 nk_adhoc_counts_now(app->online_counts, SDL_GetTicks()), game->disc_id);
             /* Local play (#4085): the game this page runs hosts the room, only while the
-               runtime says the room is open (#4747). */
-            if (player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING &&
+               runtime says the room is open (#4747). When this device lost the address it
+               hosts at, every game's page says that instead, before a game starts (#5662). */
+            model.local_play_line = player_app_local_play_address_gone_text(app, false);
+            if (model.local_play_line != NULL) {
+                model.local_play_warning = true;
+            } else if (player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING &&
                 player_app_local_play_hosting(app)) {
                 const char *host = app->launch_session.config.local_play_host;
                 char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
                 snprintf(shown, sizeof(shown), "%.*s", (int)strcspn(host, "/"), host);
                 snprintf(player->title_local_play_line, sizeof(player->title_local_play_line),
                          NK_UI_STR(TITLE_LOCAL_PLAY_HOSTING_FORMAT), shown);
+                /* Nobody can join while Android refuses the home network (#5103). */
+                if (player_app_local_play_blocked_text(app) != NULL) {
+                    snprintf(player->title_local_play_line, sizeof(player->title_local_play_line),
+                             "%s", player_app_local_play_blocked_text(app));
+                    model.local_play_line_blocked = true;
+                }
                 model.local_play_line = player->title_local_play_line;
+            }
+            if (!app->launch_pending && !app->is_game_running &&
+                !player_app_game_build_running(app, game)) {
+                const PlayerPlayOnline online = player_app_play_online_offer(app, index);
+                model.play_online = online != PLAYER_PLAY_ONLINE_NONE;
+                model.play_online_builds = online == PLAYER_PLAY_ONLINE_BUILD;
+                model.play_online_offline = nk_offline();
             }
             /* The font note is about the next start, so a running game's page leaves it out. */
             if (!app->is_game_running) {
@@ -7111,7 +8981,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      shown->primary_action == PLAYER_UI_PRIMARY_BUILD);
                 NkUiId focused = nk_ui_focused(player->ui);
                 if (!primary_default) {
-                    if (focused == PLAYER_UI_ID_TITLE_PRIMARY) {
+                    if (focused == PLAYER_UI_ID_TITLE_PRIMARY ||
+                        focused == PLAYER_UI_ID_TITLE_PLAY_ONLINE) {
+                        /* Play online goes from the page while its game starts and runs. */
                         player->title_primary_refocus = true;
                         player->title_primary_fallback = 0u;
                     } else if (player->title_primary_refocus &&
@@ -7196,6 +9068,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                               !player->titles[index].enhancement_on);
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_TOGGLE_RECORD_NEXT) {
+                player_app_set_record_next(app, index, !player_app_record_next(app, index));
+                action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_CYCLE_PLAY_MODE) {
                 if (player->titles[index].ace_enabled) {
                     player_app_cycle_title_play_mode(app, index);
@@ -7219,9 +9094,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             } else if (action.kind == PLAYER_UI_ACTION_OPEN_SAVES) {
                 if (player->titles[index].save_folder_enabled) {
-                    player_ui_open_saves(player, app, index);
                     nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
-                    (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_SAVES);
+                    if (nk_ui_router_push(player->router, PLAYER_UI_ROUTE_SAVES))
+                        player_ui_open_saves(player, app); /* it reads for the page that is open */
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_OPEN_CHEATS) {
@@ -7269,6 +9144,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_STOP);
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_PRIMARY ||
+                       action.kind == PLAYER_UI_ACTION_PLAY_ONLINE ||
                        action.kind == PLAYER_UI_ACTION_OPEN_SAVE_FOLDER ||
                        action.kind == PLAYER_UI_ACTION_REPORT_PROBLEM) {
                 if (out_action != NULL) *out_action = action;
@@ -7317,7 +9193,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
 #endif
         /* On Android the setting hides the system bars: there is no window to go back to. */
         model.full_screen = app->settings.launcher_fullscreen && player_ui_host_is_pc(host);
-        if (app->is_game_running && !player_app_game_stopping(app)) {
+        if (app->is_game_running && app->game_stop == PLAYER_GAME_STOP_NONE) {
             /* The close box's words, on one line: this card is that question too. */
             (void)player_app_quit_confirmation_message(app, running, sizeof(running));
             for (char *at = running; (at = strchr(at, '\n')) != NULL;) *at = ' ';
@@ -7379,6 +9255,23 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
         action = player_ui_screen_remove(player->ui, &model);
+    } else if (route == PLAYER_UI_ROUTE_ONLINE_UPDATE) {
+        PlayerUiOnlineUpdateModel model;
+        if (player->online_update_focus_pending) {
+            nk_ui_focus(player->ui, PLAYER_UI_ID_ONLINE_UPDATE_UPDATE);
+            player->online_update_focus_pending = false;
+        }
+        memset(&model, 0, sizeof(model));
+        model.version = app->update.check.newest.version;
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        action = player_ui_screen_online_update(player->ui, &model);
+        if (action.kind == PLAYER_UI_ACTION_ONLINE_UPDATE) {
+            if (out_action != NULL) *out_action = action;
+            (void)nk_ui_router_pop(player->router);
+            player->online_update_pushed = false;
+            action.kind = PLAYER_UI_ACTION_NONE;
+        }
     } else if (route == PLAYER_UI_ROUTE_REMOVE) {
         int index = player_app_resolve_game(app, &player->title_game);
         player_ui_remove_sizes_poll(player);
@@ -7402,7 +9295,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.title_index = (size_t)index;
             model.items = player->remove_items;
             model.item_count = player->remove_item_count;
-            model.measuring = !player->remove_sized;
+            model.measuring = player->remove_sizes != NULL;
+            model.sizes_unknown = !model.measuring && !player->remove_sized;
             model.has_saves = player->remove_plan.has_saves;
             model.saves_bytes = player->remove_plan.saves_bytes;
             model.delete_saves = player->remove_delete_saves;
@@ -7410,6 +9304,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.disc_copy_bytes = player->remove_plan.disc_copy_bytes;
             model.delete_disc_copy = player->remove_delete_disc_copy;
             model.files_shared = player->remove_plan.files_shared;
+            model.imported_bytes = player->remove_plan.imported_bytes;
             model.wait = player_app_build_stopping_text(app);
             if (player->remove_no_backup != PLAYER_NO_BACKUP_NONE) {
                 model.no_backup = player_no_backup_text(player->remove_no_backup);
@@ -7438,11 +9333,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM) {
                 /* The removal starts after this frame, and this card shows it until
-                   player_ui_nk_removal_ended; the library then focuses the tile that takes
-                   this one's place. The size worker holds none of the files it deletes. */
+                   player_ui_nk_removal_ended; the library then focuses the card that takes
+                   this one's place on the screen. The size worker holds none of the files it
+                   deletes. */
                 if (out_action != NULL) *out_action = action;
                 player_ui_remove_sizes_end(player);
-                player->library_focus_index = (size_t)index;
+                player_ui_library_focus_place_of(player, app, (size_t)index);
+                player->library_focus_pending = false;
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }
@@ -7456,8 +9353,15 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         } else {
             PlayerUiSavesModel model;
             const char *blocked = player_app_saves_blocker(app, index);
-            if (blocked != NULL) player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
-            else if (player->saves_read_blocked) player_ui_saves_reload(player, app, index);
+            /* A copy uses its private ZIP, so starting a game does not cancel it. */
+            if (blocked != NULL) {
+                if (player->saves_ask != PLAYER_UI_SAVES_ASK_COPYING)
+                    player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+            } else if (player->saves_read_blocked && !player->saves_list_due) {
+                player->saves_read_blocked = false;
+                player->saves_room_due = true;
+                player_ui_saves_list_read(player, app);
+            }
             if (player->saves_focus != 0u) {
                 nk_ui_focus(player->ui, player->saves_focus);
                 player->saves_focus = 0u;
@@ -7465,7 +9369,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.title_index = (size_t)index;
-            model.host = nk_platform_host_kind();
+            model.host = player_ui_nk_host();
             model.has_saves = player->saves_has;
             model.saves_unsure = player->saves_unsure;
             model.saves_bytes = player->saves_bytes;
@@ -7476,10 +9380,22 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.total = player->saves_total;
             model.listed = player->saves_list_count;
             model.ask = player->saves_ask;
+            model.now_s = player_ui_nk_now_s(player);
+            if (player_ui_saves_working(player, app)) {
+                model.ask = PLAYER_UI_SAVES_COPYING;
+                model.copy_name = player->saves_job->name;
+                model.copy_percent = SDL_GetAtomicInt(&player->saves_job->percent);
+                model.copy_stopping = SDL_GetAtomicInt(&player->saves_job->cancel) != 0;
+            }
             model.ask_row = player->saves_ask_row;
             model.ask_name = player->saves_ask_name;
-            if (player->saves_bring_in.name[0]) {
-                model.bring_in_name = player->saves_bring_in.name;
+            if (player->save_copy_job) {
+                model.copy_preparing = true;
+                model.copy_percent = SDL_GetAtomicInt(&player->save_copy_job->percent);
+                model.now_s = player_app_reduce_motion(app) ? 0.0 : player_ui_nk_now_s(player);
+            }
+            if (player->saves_look.offer.name[0]) {
+                model.bring_in_name = player->saves_look.offer.name;
                 model.bring_in_question = player->saves_bring_in_question;
                 model.bring_in_note = player->saves_bring_in_note;
             }
@@ -7489,6 +9405,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.unit_count = player->saves_unit_count;
                 model.units_more = player->saves_units_more;
                 model.units_note = player->saves_units_note;
+                model.stick_usage = player->saves_stick_usage;
+                model.stick_low = player->saves_stick_low;
             }
             model.refused = player->saves_refused;
             model.refused_count = player->saves_refused_count;
@@ -7498,9 +9416,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.kept_more = player->saves_kept_more;
             model.units_problem = player->saves_units_problem;
             model.unusable = player->saves_record_missing;
-            model.status = player->saves_status;
+            model.status = player->saves_status_now[0] != '\0' ? player->saves_status_now : player->saves_status;
             model.status_kind = player->saves_status_kind;
             model.blocked = blocked;
+            if (!player->saves_listed && !player_ui_saves_working(player, app)) {
+                /* A slow drive: the card is there, and says what it waits for. */
+                model.reading = true;
+                if (!blocked) model.blocked = NK_UI_STR(ADAPTER_SAVES_READING);
+            }
             if (!blocked && player->saves_waiting_pick && nk_platform_host_kind() == NK_HOST_ANDROID) {
                 model.blocked = NK_UI_STR(ADAPTER_SAVES_READING);
                 model.status = "";
@@ -7509,7 +9432,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.logical_height = scale.logical_h;
             action = player_ui_screen_saves(player->ui, &model);
             if (action.kind == PLAYER_UI_ACTION_BACK) {
-                if (player->saves_ask != PLAYER_UI_SAVES_ASK_NONE) {
+                if (model.ask != PLAYER_UI_SAVES_ASK_NONE) {
                     /* Back answers the question with Cancel first. */
                     player_ui_saves_op(player, app, index, PLAYER_UI_SAVES_CANCEL, NULL);
                 } else {
@@ -7543,6 +9466,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.chosen = player->steam_chosen;
             model.command = player->steam_command;
             model.portable = player->steam_plan.portable;
+            model.achievements = player_app_achievements_need_play(app, index);
             model.blocked = player->steam_plan.ready ? NULL : player->steam_blocked;
             model.status = player->steam_status;
             model.status_kind = player->steam_status_kind;
@@ -7553,7 +9477,50 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 (void)nk_ui_router_pop(player->router);
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_STEAM) {
-                player_ui_steam_op(player, (unsigned)action.primary);
+                player_ui_steam_op(player, app, (unsigned)action.primary);
+                action.kind = PLAYER_UI_ACTION_NONE;
+            }
+        }
+    } else if (route == PLAYER_UI_ROUTE_STEAM_ART) {
+        int index = player_app_resolve_game(app, &player->title_game);
+        if (index < 0) {
+            /* Add to Steam under it closes next, as this one does. */
+            (void)nk_ui_router_pop(player->router);
+        } else {
+            const NkSteamArtPage *page = &app->steam_art;
+            PlayerUiSteamArtModel model;
+            /* A stage, a request and the question each open on their own control. */
+            const unsigned screen = 1u + (unsigned)page->stage * 4u +
+                                    (nk_steam_art_page_waiting(page) ? 1u : 0u) +
+                                    (player->steam_art_ask ? 2u : 0u);
+            memset(&model, 0, sizeof(model));
+            if (screen != player->steam_art_screen) {
+                player->steam_art_screen = screen;
+                nk_ui_focus(player->ui, player_ui_steam_art_focus(page, player->steam_art_ask));
+            }
+            model.title = player->steam_plan.app_name;
+            model.title_index = (size_t)index;
+            model.page = page;
+            model.ask_replace = player->steam_art_ask;
+            if (player->steam_art_note[0] != '\0') {
+                model.note = player->steam_art_note;
+                model.note_kind = player->steam_art_note_kind;
+            } else {
+                model.note = nk_steam_art_status_text(page->status);
+                model.note_kind = PLAYER_UI_NOTE_WARNING;
+            }
+            model.logical_width = scale.logical_w;
+            model.logical_height = scale.logical_h;
+            action = player_ui_screen_steam_art(player->ui, &model);
+            if (action.kind == PLAYER_UI_ACTION_BACK) {
+                player->steam_art_note[0] = '\0';
+                player->steam_art_ask = false;
+                if (!nk_steam_art_page_back(&app->steam_art)) {
+                    (void)nk_ui_router_pop(player->router);
+                }
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_STEAM_ART) {
+                player_ui_steam_art_op(player, app, (unsigned)action.primary);
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }
@@ -7648,12 +9615,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }
-    } else if (route == PLAYER_UI_ROUTE_QUEUE) {
-        action = player_ui_render_queue(player, app, scale);
-        if (action.kind == PLAYER_UI_ACTION_BACK) {
-            (void)nk_ui_router_pop(player->router);
-            action.kind = PLAYER_UI_ACTION_NONE;
-        }
     } else if (route == PLAYER_UI_ROUTE_REBUILD) {
         PlayerUiRebuildModel model;
         memset(&model, 0, sizeof(model));
@@ -7696,6 +9657,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.love_all = player_app_has_theme_unlock(app, LAUNCHER_THEME_UNLOCK_WAVE);
         /* Stored On in a build that cannot fetch the news shows no card (#5061). */
         model.news_on = app->settings.online_news && app->news_available;
+        model.go_offline = nk_offline();
         model.news_state = app->news_state;
         model.news_feed = &app->news_feed;
         model.news_error = app->news_error;
@@ -7708,14 +9670,25 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             action.kind = PLAYER_UI_ACTION_NONE;
         }
     } else if (route == PLAYER_UI_ROUTE_LOVE_ALL) {
-        action = player_ui_render_love_all(player, scale);
+        action = player_ui_render_love_all(player, scale, love_all_shown);
+        player->love_all_drawn = true;
         if (action.kind == PLAYER_UI_ACTION_BACK) {
             (void)nk_ui_router_pop(player->router);
             action.kind = PLAYER_UI_ACTION_NONE;
         }
     }
     /* The top-bar sections switch the root screen. */
-    if (action.kind == PLAYER_UI_ACTION_OPEN_ABOUT) {
+    if ((action.kind == PLAYER_UI_ACTION_QUEUE && (PlayerUiQueueOp)action.primary == PLAYER_UI_QUEUE_OPEN) ||
+        nk_ui_bar_status(player->ui)->open_queue) {
+        if (route != PLAYER_UI_ROUTE_QUEUE) {
+            player->queue_first = 0u;
+            player->queue_follow_disc[0] = 0;
+            player->queue_follow_button = 0u;
+            nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_QUEUE);
+        }
+        action.kind = PLAYER_UI_ACTION_NONE;
+    } else if (action.kind == PLAYER_UI_ACTION_OPEN_ABOUT) {
         /* About opens over the screen it was chosen from, so Back returns
            there with the ABOUT tab focused. */
         nk_ui_router_set_focus(player->router, PLAYER_UI_ID_TAB_ABOUT);
@@ -7729,6 +9702,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
     if (app->request_launch && route == PLAYER_UI_ROUTE_TITLE &&
         nk_ui_router_current(player->router) != route)
+        player_app_discard_launch_request(app);
+    /* Another page opened while the launch waits for the version check: that page wins. */
+    if (player_app_online_start_waiting(app) &&
+        nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_LIBRARY &&
+        nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_TITLE)
         player_app_discard_launch_request(app);
     /* The action is handed back before the frame is finished: its route has
        already changed (a confirmation dialog closed, the rebuild prompt was
@@ -7872,7 +9850,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
             if (run && run->text) printf("%.*s ", (int)run->length, run->text);
         }
-        printf("\n");
+        /* The key caps or buttons its prompts show, as an NkUiPromptStyle. */
+        printf("\n[PLAYER_UI_TEST] page_prompts %d\n", (int)nk_ui_input_prompt_style(&player->input.input));
     }
     /* The Saves page's problem, in one line however it wraps. */
     if (route == PLAYER_UI_ROUTE_SAVES && player->saves_units_problem[0] != '\0') {

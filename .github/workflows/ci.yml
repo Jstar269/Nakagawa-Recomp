@@ -7,7 +7,7 @@ on:
   # full checks"):
   #   * light, the quick checks: classify, hygiene, public_export,
   #     quick_checks and their aggregate ci_quick. allow_substantive is false,
-  #     which skips python_tools, native_tools, linux_gcc16, android_build,
+  #     which skips python_tools, native_tools, android_build,
   #     windows_runtime, windows_installer and guest_fixtures (the fixture builds).
   #     ci_required does not run, and tools/ci_required.py would fail it if it
   #     did, so a light run never turns `CI required` green.
@@ -46,9 +46,9 @@ on:
   # Merge-queue groups. GitHub builds a group commit (the trunk plus the queued
   # pull requests ahead of this one, plus this one) and asks for checks on that
   # exact commit. A group is a ref in this repository, created only after a
-  # write-access maintainer enqueues a reviewed pull request. It gets the same
-  # complete matrix as a manual run and is never path-gated, so every required
-  # check reports on the group commit. The classifier forces it
+  # write-access maintainer enqueues a reviewed pull request. It gets the full
+  # required matrix regardless of paths. Every required check reports on the
+  # group commit. The classifier forces it
   # (tools/ci_paths.py FULL_MATRIX_EVENTS). Inert until a merge queue rule exists.
   merge_group:
     types: [checks_requested]
@@ -187,6 +187,30 @@ env:
     done
     echo "::error::nk-apt-install: installing ${missing[*]} failed on every attempt" >&2
     exit 1
+
+  # One CMake for every Linux job that runs it (#5440); the images ship different releases. This
+  # installs the wheel that tools/requirements-lock.txt pins, hashes checked by pip, and puts its
+  # binary first on PATH for the job's later steps. It fails, never falls back to the image's CMake.
+  # Run as: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+  NK_CMAKE_INSTALL: |
+    set -euo pipefail
+    lock="$RUNNER_TEMP/cmake.txt"
+    awk -v RS='' '/^cmake==/' tools/requirements-lock.txt > "$lock"
+    version=$(sed -n 's/^cmake==\([0-9.]*\) .*/\1/p' "$lock")
+    test -n "$version"
+    if [ "${1:-}" = installed ]; then
+      bin=$(python -I -c 'import cmake; print(cmake.CMAKE_BIN_DIR)')
+    else
+      python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+        --target "$RUNNER_TEMP/wheel" -r "$lock"
+      bin="$RUNNER_TEMP/wheel/cmake/data/bin"
+    fi
+    actual=$("$bin/cmake" --version | sed -n 1p)
+    if [ "$actual" != "cmake version $version" ]; then
+      echo "::error::Expected CMake $version, got $actual" >&2
+      exit 1
+    fi
+    echo "$bin" >> "$GITHUB_PATH"
 
 jobs:
   classify:
@@ -742,8 +766,10 @@ jobs:
             tools/requirements-lock.txt
 
       - name: Install Python tooling dependencies
-        # The same hashed lock the Python tooling job installs.
-        run: python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt
+        # These lints do not use CMake.
+        run: |
+          sed '/^cmake==/,/^$/d' tools/requirements-lock.txt > "$RUNNER_TEMP/tools.txt"
+          python -m pip install --disable-pip-version-check --require-hashes -r "$RUNNER_TEMP/tools.txt"
 
       - name: Run the documentation lint tests
         run: python -m unittest tools.test_lint_docs
@@ -870,6 +896,10 @@ jobs:
           # The cache action runs as the runner user; make the root-owned .deb files readable.
           sudo rm -rf "$archives/partial" "$archives/lock"
           sudo chmod -R a+rX "$archives"
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
 
       # The pinned SDL3 install is cached under an exact key: the pinned version and
       # commit, the gcc and cmake that build it, and a hash of the package list (SDL3
@@ -1112,7 +1142,11 @@ jobs:
 
       - name: Install Python tooling dependencies
         # The same hashed lock the Python tooling job installs.
-        run: python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt
+        run: python -m pip install --disable-pip-version-check --force-reinstall --only-binary=cmake --require-hashes -r tools/requirements-lock.txt
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install installed
 
       # Each lane runs its units in one unittest process, in a checkout of its own (a worktree of
       # this one), as each shard of the Python tooling job does, so a module that edits tracked
@@ -1246,6 +1280,10 @@ jobs:
           # The cache action runs as the runner user; make the root-owned .deb files readable.
           sudo rm -rf "$archives/partial" "$archives/lock"
           sudo chmod -R a+rX "$archives"
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
 
       # The pinned SDL3 install is cached under an exact key: the pinned version and
       # commit, the gcc and cmake that build it, and a hash of the package list (SDL3
@@ -1524,9 +1562,13 @@ jobs:
         # pre-commit hook is the only Ruff runner, and the pin test keeps both
         # versions equal.
         run: |
-          python -m pip install --disable-pip-version-check --require-hashes -r tools/requirements-lock.txt
+          python -m pip install --disable-pip-version-check --force-reinstall --only-binary=cmake --require-hashes -r tools/requirements-lock.txt
           # The checkout itself is not installed: the tests import from tools/, and
           # building it would fetch an unhashed setuptools (Scorecard PinnedDependencies).
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install installed
 
       - name: Enforce tools mypy baseline
         # The baseline reads the whole tools/ tree, not a shard's modules, so one shard
@@ -1644,9 +1686,9 @@ jobs:
     #                the pinned DXC and glslc shader reproductions
     #   player:      present pacing, player UI, CMake player, showcase and the
     #                player smokes that use its ISO
-    #   routes:      the pinned gu-cube player smoke, the Linux player package route
-    #                and the profile-zero route, each of which builds its own player
-    #                and guest
+    #   routes:      the pinned gu-cube player smoke, the corpus smoke of the controller
+    #                and sound samples, the Linux player package route and the
+    #                profile-zero route, each of which builds its own player and guest
     # #3166: over the 20 newest successful full runs (2026-11-25 and 26), translation
     # was the longest native_tools part (median 20.1 min, p90 25.8) and player took 16.1, so
     # the GPU steps left translation for gpu and the two routes left player for
@@ -1759,6 +1801,10 @@ jobs:
         with:
           path: ${{ runner.temp }}/apt-archives
           key: ${{ steps.apt-archives.outputs.key }}
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
 
       # The pinned SDL3 install is cached under an exact key: the pinned version and
       # commit, the gcc and cmake that build it, and a hash of the package list (SDL3
@@ -1926,6 +1972,23 @@ jobs:
             -o "$RUNNER_TEMP/sdl3-ttf-features" $(pkg-config --libs sdl3-ttf)
           printf 'SDL3_ttf %s; ' "$ttf_version"
           "$RUNNER_TEMP/sdl3-ttf-features"
+
+      # #2575: a sanitizer build proves something only while its sanitizer ends a broken program. The two
+      # parts that build with sanitizers show that first: tools/test_native_core_build.py builds a small
+      # program with planted defects with each compiler and flag set they use, and every defect must end
+      # its run, with the right report. NK_SANITIZERS_REQUIRED turns a missing compiler or sanitizer
+      # into a failure, not a skip.
+      - name: Prove that the sanitizers end a broken program (core)
+        if: matrix.part == 'core'
+        env:
+          NK_SANITIZERS_REQUIRED: "1"
+        run: python -m unittest -v tools.test_native_core_build.SanitizerLivenessTests
+
+      - name: Prove that the sanitizers end a broken program (translation)
+        if: matrix.part == 'translation'
+        env:
+          NK_SANITIZERS_REQUIRED: "1"
+        run: python -m unittest -v tools.test_native_core_build.SanitizerLivenessTests
 
       - name: Build and run the vendored FFmpeg H.264 media selftest
         if: matrix.part == 'core'
@@ -2395,6 +2458,30 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/gu-cube-smoke.log"
           grep -Eq '^GU_CUBE_RUNTIME_SMOKE presents=120 ' "$RUNNER_TEMP/gu-cube-smoke.log"
 
+      # #2144: two more samples of the pinned corpus go the way a user's homebrew goes: built, imported,
+      # packaged and played in the native player. The scripted press must change controller-basic's
+      # picture, and audio-polyphonic must sound in the device mix. Nothing here uses the network. Only
+      # a PASS line for each counts: a run that lacks something is BLOCKED (exit 2), and a sample the
+      # corpus records as KNOWN_FAIL would exit 0. A failure shows the end of every log.
+      - name: Run the homebrew corpus smoke on the controller and sound samples
+        if: matrix.part == 'routes'
+        timeout-minutes: 20
+        env:
+          SDL_VIDEODRIVER: x11
+        run: |
+          set -euo pipefail
+          export PYTHON="$(command -v python)"
+          export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
+          work="$RUNNER_TEMP/homebrew-smoke"
+          log="$RUNNER_TEMP/homebrew-smoke.log"
+          trap 'find "$work" \( -name "*.txt" -o -name "build_*.log" \) -exec tail -v -n 40 {} +' ERR
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
+            python tools/homebrew_corpus.py smoke controller-basic audio-polyphonic \
+            --pspdev "$PSPDEV" --work "$work" 2>&1 | tee "$log"
+          for program in controller-basic audio-polyphonic; do
+            grep -qx "HOMEBREW_SMOKE program=$program status=PASS" "$log"
+          done
+
       # #4975: the UI-test player adds a disc, builds its package, opens it and presses Play, and
       # the test checks the frames the guest presented. A skip is not a pass: a bare OK is needed.
       - name: Run the Linux player package route
@@ -2704,6 +2791,25 @@ jobs:
           NK_ANALYSIS_IR_SHOWCASE_REQUIRED: "1"
         run: python -m unittest -v tools.test_analysis_ir.AnalysisIrModuleGateTests
 
+      # #3912, #3913: the Python shards have neither PSPDEV nor Unicorn, the independent MIPS core
+      # of the routine pairs, so there these tests report NOT_RUN. This part has PSPDEV and installs
+      # Unicorn (a test tool, never shipped) for this step. Only unittest's bare OK passes, so a
+      # skipped test fails the step.
+      - name: Run the PSPSDK-built symbol and routine tests
+        if: matrix.part == 'translation'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/unicorn-requirements.txt" <<'LOCK'
+          unicorn==2.1.4 --hash=sha256:9d6e6dea140560de4ebd8446661f7ef84a357d428c14a3ef09dacd306ec8c239
+          LOCK
+          python -m venv "$RUNNER_TEMP/unicorn-venv"
+          "$RUNNER_TEMP/unicorn-venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/unicorn-requirements.txt"
+          log="$RUNNER_TEMP/pspsdk-built-tests.log"
+          "$RUNNER_TEMP/unicorn-venv/bin/python" -m unittest -v \
+            tools.test_miss_seeds.SymbolSeedTests.test_a_pspsdk_built_image \
+            tools.test_miss_seeds.PspsdkRoutineTests 2>&1 | tee "$log"
+          tail -n 1 "$log" | grep -qx 'OK'
+
   linux_gcc16:
     name: Linux GCC 16 canary
     # A released GCC 16.2 on Linux, beside native_tools (ubuntu-24.04, GCC 13.3), not instead of
@@ -2713,6 +2819,8 @@ jobs:
     # frozen repository, and the image digest fixes what is preinstalled. It is not required:
     # ci_required does not need it, so a failure shows red on this job and on the run without
     # blocking a merge (docs/CI.md, "GCC 16 canary", has the criteria for making it required).
+    # Like c_coverage, it runs only on the nightly schedule and on a manual run. On a pull
+    # request that routed native checks it held one of the account's 20 runners for 15 minutes and could stop nothing.
     # A hosted runner, not the nk-wsl pool: a container job needs Docker on the runner.
     runs-on: ubuntu-26.04
     container:
@@ -2731,7 +2839,8 @@ jobs:
     if: >-
       ${{ always() && needs.classify.result == 'success' &&
           needs.classify.outputs.allow_substantive == 'true' &&
-          needs.classify.outputs.run_native == 'true' }}
+          needs.classify.outputs.run_native == 'true' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     timeout-minutes: 35
     # The display smoke's flight step needs the commit as its build identity
     # (mk/runtime_sources.mk). The job runs as root in the container and the checkout belongs to
@@ -2783,7 +2892,8 @@ jobs:
     # multi-architecture index, so this runner takes its linux/arm64 image, and Fedora 45's GA
     # repository carries every pinned version for aarch64. It is not required: ci_required does
     # not need it, so a failure shows red on this job and on the run without blocking a merge
-    # (docs/CI.md, "Linux arm64 canary"). A hosted runner: a container job needs Docker.
+    # (docs/CI.md, "Linux arm64 canary"). It runs only on the nightly schedule and on a manual
+    # run, for linux_gcc16's reason. A hosted runner: a container job needs Docker.
     runs-on: ubuntu-26.04-arm
     container:
       # The same mirror and digest as linux_gcc16's.
@@ -2796,7 +2906,8 @@ jobs:
     if: >-
       ${{ always() && needs.classify.result == 'success' &&
           needs.classify.outputs.allow_substantive == 'true' &&
-          needs.classify.outputs.run_native == 'true' }}
+          needs.classify.outputs.run_native == 'true' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     timeout-minutes: 35
     # As linux_gcc16: the display smoke's build identity, which git cannot give as root here.
     env:
@@ -2931,6 +3042,10 @@ jobs:
           # The cache action runs as the runner user; make the root-owned .deb files readable.
           sudo rm -rf "$archives/partial" "$archives/lock"
           sudo chmod -R a+rX "$archives"
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
 
       # The pinned SDL3 install is cached under an exact key: the pinned version and
       # commit, the gcc and cmake that build it, and a hash of the package list (SDL3
@@ -3498,7 +3613,8 @@ jobs:
     # the APK, and nothing runs: running needs a device or an emulator. #3444 stage 1: the job
     # then compiles the two source-owned showcase packages' generated C and the runtime for
     # aarch64-linux-android with the NDK Clang, against the SDL3 this APK carries, and
-    # tools/test_android_build.py checks each lib<game>.so as a device would load it.
+    # tools/test_android_build.py checks each lib<game>.so as a device would load it. The nightly
+    # android_emulator job runs the APK built here.
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -3547,6 +3663,16 @@ jobs:
           gradle_bin=$(find "$RUNNER_TEMP/gradle" -maxdepth 2 -type d -name bin -print -quit)
           test -x "$gradle_bin/gradle"
           echo "$gradle_bin" >> "$GITHUB_PATH"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+
+      - name: Install the pinned CMake
+        # For Gradle's fetchNativeDeps, which runs the cmake on PATH. The native build uses the SDK's.
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
 
       # #3545: Gradle's dependency store (the plugins and libraries the build downloads, never a
       # build output) is kept between runs, so a run that restores it asks the public Maven
@@ -3690,11 +3816,6 @@ jobs:
       # so an x86-only or glibc-only reference in the runtime or the generated C stayed unseen
       # until a device build. The showcase PRXs are built here from source with PSPDEV, by the
       # same step and lock as native_tools; the packages are not kept, and nothing runs them.
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.15.3"
-
       - name: Install PSPDEV from the checked-in lock
         run: |
           read -r PSPDEV_URL PSPDEV_SHA256 < <(python3 - <<'PY'
@@ -3792,9 +3913,13 @@ jobs:
       # exported again for an APK whose libSDL3.so differs, which must relink. The runner image's own
       # ANDROID_NDK_HOME names another NDK and the build looks there first, so the step names the
       # pinned one. As in the step above, a missing input fails and a bare OK rules out a skip.
+      # On the nightly schedule and a manual run it leaves its game and export for android_emulator.
       - name: Run the Build for Android export route
         env:
           NK_ANDROID_EXPORT_REQUIRED: "1"
+          NK_ANDROID_SMOKE_DIR: >-
+            ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+            format('{0}/android-smoke', runner.temp) || '' }}
         run: |
           set -euo pipefail
           ndk_version=30.0.16248370
@@ -3808,6 +3933,136 @@ jobs:
             echo "the Build for Android export route must run without a skip" >&2
             exit 1
           fi
+
+      # The synthetic test title of the step above, its export and its disc image: no game data.
+      - name: Keep the exported test game for the emulator smoke
+        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-smoke-game
+          path: ${{ runner.temp }}/android-smoke
+          if-no-files-found: error
+          retention-days: 1
+
+  android_emulator:
+    name: Android emulator smoke (informational)
+    # #4972: no job ever started the Android app. This one installs the arm64 debug APK that
+    # android_build built on an emulator, imports the source-owned game that the export route built
+    # with it, plays it and requires its first frame and a clean end (tools/android_test_runner.py
+    # app-smoke). The emulator needs KVM, which GitHub's x86_64 Linux runners offer and its arm64
+    # runners do not, so the image is x86_64 and runs the arm64 code through its own translation;
+    # Vulkan is SwiftShader. It is not required: ci_required does not need it. It runs only on the
+    # nightly schedule and on a manual run, as c_coverage does and for the same reason
+    # (docs/CI.md, "Android emulator smoke").
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    needs: [classify, android_build]
+    if: >-
+      ${{ always() && needs.classify.result == 'success' &&
+          needs.classify.outputs.allow_substantive == 'true' &&
+          needs.classify.outputs.run_native == 'true' &&
+          needs.android_build.result == 'success' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+
+      - name: Fetch the debug APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nakagawa-android-arm64-debug
+          path: ${{ runner.temp }}/apk
+
+      - name: Fetch the exported test game
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-smoke-game
+          path: ${{ runner.temp }}/android-smoke
+
+      # The rule GitHub gives for the emulator's hardware acceleration (docs/CI.md has the link).
+      - name: Let the runner's user open KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # sdkmanager installs a package's newest revision and takes no older one, so the revisions
+      # this lane was written for are checked, and a newer one leaves a warning in the run summary.
+      - name: Install the emulator and its Android 17 image
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image="system-images;android-37.2;google_apis;x86_64"
+          # Where the virtual device goes, for avdmanager here and the emulator in the next step.
+          # Without it they follow XDG_CONFIG_HOME or HOME, as their version sees fit; and
+          # avdmanager ignores a folder that does not exist yet.
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          df -h "$HOME" "$ANDROID_HOME"
+          { yes || true; } | "$tools/sdkmanager" --licenses > /dev/null
+          "$tools/sdkmanager" --install "platform-tools" "emulator" "$image" > /dev/null
+          while read -r folder expected; do
+            found=$(sed -n 's/^Pkg.Revision *= *//p' "$ANDROID_HOME/$folder/source.properties")
+            echo "$folder revision $found"
+            if [ "$found" != "$expected" ]; then
+              echo "::warning::android_emulator: $folder is revision $found, not $expected"
+            fi
+          done <<'REVISIONS'
+          platform-tools 37.0.3
+          emulator 37.3.10
+          system-images/android-37.2/google_apis/x86_64 8
+          REVISIONS
+          echo no | "$tools/avdmanager" create avd --name nk-smoke --package "$image"
+          # A landscape screen the size of the player's own window, and a data partition that fits
+          # the runner's disk.
+          config="$ANDROID_AVD_HOME/nk-smoke.avd/config.ini"
+          sed -i -E '/^(hw\.lcd\.(width|height|density)|hw\.keyboard|disk\.dataPartition\.size) *=/d' "$config"
+          printf '%s\n' hw.lcd.width=1280 hw.lcd.height=720 hw.lcd.density=160 hw.keyboard=yes \
+            disk.dataPartition.size=4G >> "$config"
+          df -h "$HOME" "$ANDROID_HOME"
+
+      # Its own limit, a minute above what the program's waits add up to: past the job's, the next step
+      # would not run and its logs would be lost.
+      - name: Import and play the test game in the app
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/smoke-evidence"
+          # -accel on: without KVM the emulator stops at once, instead of booting for an hour.
+          nohup "$ANDROID_HOME/emulator/emulator" -avd nk-smoke -accel on -gpu swiftshader \
+            -cores 4 -memory 4096 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
+            > "$RUNNER_TEMP/smoke-evidence/emulator.txt" 2>&1 &
+          status=0
+          NK_ADB="$ANDROID_HOME/platform-tools/adb" python3 tools/android_test_runner.py app-smoke \
+            --apk "$RUNNER_TEMP/apk/app-debug.apk" --payload "$RUNNER_TEMP/android-smoke" \
+            --artifacts "$RUNNER_TEMP/smoke-evidence" || status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "the emulator's own last lines:" >&2
+            tail -n 40 "$RUNNER_TEMP/smoke-evidence/emulator.txt" >&2
+          fi
+          exit "$status"
+
+      # The emulator's log, the system log and the screens: a throwaway emulator with the synthetic
+      # test game, so nothing private is in them.
+      - name: Keep the smoke's logs and screens
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-smoke-evidence
+          path: ${{ runner.temp }}/smoke-evidence
+          if-no-files-found: warn
+          retention-days: 14
 
   windows_runtime:
     name: Windows runtime compile gate (${{ matrix.group }})
@@ -4916,6 +5171,148 @@ jobs:
             test_player_package_route.TestPlayerPackageRoute.test_built_package_presents_in_a_shown_window_on_a_desktop_of_its_own \
             2>&1 | tee "$log"
           tail -n 1 "$log" | tr -d '\r' | grep -qx 'OK'
+
+  static_analysis:
+    name: Static analysis (informational)
+    # cppcheck and a small set of clang-tidy's checks over the project's own C sources (#2575), on
+    # request only: a manual run of this workflow. It lists what the two tools say and blocks
+    # nothing. Findings do not fail it, because the ones the code already has are not sorted yet. It
+    # fails when a tool cannot run or misses a defect planted for it. No other job reads it
+    # (docs/CI.md, "Static analysis on request").
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    needs: [classify]
+    if: >-
+      ${{ always() && needs.classify.result == 'success' &&
+          needs.classify.outputs.allow_substantive == 'true' &&
+          github.event_name == 'workflow_dispatch' }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+
+      - name: Install the pinned CMake
+        timeout-minutes: 5
+        run: bash -c "$NK_CMAKE_INSTALL" nk-cmake-install
+
+      - name: Install cppcheck and clang-tidy
+        timeout-minutes: 15
+        run: bash -c "$NK_APT_INSTALL" nk-apt-install clang clang-tidy cppcheck libvulkan-dev
+
+      # The launcher's and the core's commands come from CMake's own list, the runtime's from what
+      # make would run. SDL3's headers come from the release CMakeLists.txt pins by SHA-256; it is
+      # configured, not built, so it needs no window system. Vendored code is left out. planted.c
+      # joins the list with two defects that the tools must report beside the real sources.
+      - name: List how the project's own C sources are compiled
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/analysis"
+          mkdir -p "$work"
+          cmake -S . -B "$work/cmake" -DCMAKE_C_COMPILER=clang -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DBUILD_PLAYER=ON -DNK_BOOTSTRAP_SDL3=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON -DCMAKE_DISABLE_FIND_PACKAGE_SDL3_ttf=ON \
+            -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_X11=OFF -DSDL_WAYLAND=OFF
+          make -n --no-print-directory CC=clang BUILD_DIR="$work/make" runtime-objects > "$work/make.log"
+          # The one generated header those commands need, for no particular game.
+          python tools/title_runtime_config.py --output "$work/make/sr_title_config.h"
+          python - "$work" <<'PY'
+          import json
+          from pathlib import Path
+          import shlex
+          import sys
+
+          work, root = Path(sys.argv[1]).resolve(), Path.cwd().resolve()
+          vendored = ("src/rt/atrac3p/", "src/rt/h264_ffmpeg_sub/", "src/rt/minimp3/")
+          listed = json.loads((work / "cmake/compile_commands.json").read_text(encoding="utf-8"))
+          # SDL3's headers call the C library's own names under an analyser, strcasecmp among them.
+          extra = ["-D_DEFAULT_SOURCE", f"-I{work}/cmake/_deps/sdl3-src/include"]
+          for line in (work / "make.log").read_text(encoding="utf-8").splitlines():
+              if " -c src/" in line:
+                  words = shlex.split(line) + extra
+                  listed.append({"directory": str(root), "file": words[words.index("-c") + 1], "arguments": words})
+          own = {}
+          for entry in listed:
+              # A test target can compile the same source with stubs before the player does.
+              if entry.get("output", "").startswith("CMakeFiles/test_"):
+                  continue
+              path = Path(entry["directory"], entry["file"]).resolve()
+              name = path.relative_to(root).as_posix() if path.is_relative_to(root) else ""
+              if name.startswith("src/") and not name.startswith(vendored):
+                  own.setdefault(name, entry)
+          for folder in ("core", "player", "rt", "ui"):
+              count = sum(name.startswith(f"src/{folder}/") for name in own)
+              print(f"src/{folder}: {count} C sources")
+              if not count:
+                  sys.exit(f"no compile command of src/{folder} was found")
+          planted = work / "planted.c"
+          planted.write_text("#include <stdlib.h>\n"
+                             "int outside(void) { int cells[4] = {0}; return cells[4]; }\n"
+                             "int freed(void) { int *cell = malloc(4); free(cell); return cell ? *cell : 0; }\n",
+                             encoding="utf-8")
+          own["planted.c"] = {"directory": str(work), "file": str(planted), "arguments": ["clang", "-c", str(planted)]}
+          (work / "compile_commands.json").write_text(json.dumps(list(own.values())), encoding="utf-8")
+          PY
+
+      - name: Run cppcheck and clang-tidy
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/analysis"
+          # cppcheck knows no compiler and reads no system header. It gets clang's own macros, and those
+          # of <fcntl.h>, by which the runtime picks its file code.
+          echo '#include <fcntl.h>' | clang -D_GNU_SOURCE -dM -E -x c - > "$work/predefined.h"
+          cppcheck --project="$work/compile_commands.json" --include="$work/predefined.h" -j "$(nproc)" \
+            --quiet --enable=warning,portability \
+            --template='{file}:{line}:{column}: {severity}: {message} [{id}]' 2> "$work/cppcheck.txt"
+          checks=(
+            '-*' 'clang-diagnostic-*' 'clang-analyzer-core.*' 'clang-analyzer-unix.*'
+            bugprone-{infinite-loop,integer-division,misplaced-widening-cast,not-null-terminated-result}
+            bugprone-{signed-char-misuse,sizeof-expression,swapped-arguments,too-small-loop-variable}
+            bugprone-suspicious-{memory-comparison,memset-usage,realloc-usage,semicolon}
+            bugprone-undefined-memory-manipulation
+          )
+          # run-clang-tidy returns 1 even when a signal killed just one worker.
+          run-clang-tidy -p "$work" -j "$(nproc)" -quiet -checks="$(IFS=,; echo "${checks[*]}")" \
+            > "$work/clang-tidy.txt"
+          python - "$work" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from collections import Counter
+          from pathlib import Path
+          import re
+          import sys
+
+          planted = {
+              "cppcheck": {"arrayIndexOutOfBounds"},
+              "clang-tidy": {"clang-diagnostic-array-bounds", "clang-analyzer-unix.Malloc"},
+          }
+          for tool, expected in planted.items():
+              text = Path(sys.argv[1], f"{tool}.txt").read_text(encoding="utf-8")
+              found = re.findall(r"^(.+?):\d+:\d+: \w+: .* \[([\w.,-]+)\]$", text, re.M)
+              missed = expected - {check for path, check in found if path.endswith("/planted.c")}
+              if missed:
+                  sys.exit(f"{tool} missed a planted defect: {', '.join(sorted(missed))}")
+              counts = Counter(check for path, check in found if not path.endswith("/planted.c"))
+              print(f"\n### {tool}: {counts.total()} findings\n\n| Findings | Check |\n| ---: | :--- |")
+              for check, count in counts.most_common():
+                  print(f"| {count} | `{check}` |")
+          PY
+
+      - name: Keep the findings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-analysis-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/analysis/cppcheck.txt
+            ${{ runner.temp }}/analysis/clang-tidy.txt
+          if-no-files-found: warn
+          retention-days: 14
 
   ci_quick:
     # The aggregate of a light run (docs/CI.md, "Quick and full checks"). Green means

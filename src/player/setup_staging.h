@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-const char *player_stage_extraction_text(NkHostKind host, NkDeviceForm form, NkResult result);
+const char *player_stage_extraction_text(NkHostKind host, NkResult result);
 
 typedef bool (*PlayerStageCancelCallback)(void *userdata);
 /* File counts track the stable inventory copied from the disc. They exclude
@@ -153,6 +153,8 @@ void player_stage_document_label(const char *display_name, char *out, size_t out
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 /* Refuse the selected sync in the import's file-then-directory sequence. */
 void player_stage_import_test_fail_sync(unsigned nth);
+/* The next copy finds the disk full when it writes its last bytes out. */
+void player_stage_import_test_fill_disk(void);
 #endif
 
 /* Only direct, app-owned imports qualify. External originals and nested paths
@@ -196,10 +198,44 @@ typedef struct PlayerStageImportLease PlayerStageImportLease;
  * excludes recovery by another launcher until it is released. Finishing one that was not
  * committed checks the whole copy before it deletes it, so that runs on a worker (#5531). */
 bool player_stage_finish_import(PlayerStageImportLease *lease, bool committed);
+/* Release the lease without reading the copy. Recovery takes any pending record. */
+void player_stage_release_import_lease(PlayerStageImportLease *lease);
+/* At start: resolve what an interrupted import left, then delete the unused imports below. */
 bool player_stage_recover_imports(const char *library_path);
-#ifdef NK_PLAYER_STATE_TEST_SEAMS
-void player_stage_test_crash_import(PlayerStageImportLease *lease);
-#endif
+/* A folder that player_stage_import_stream_verified copies into as PLAYER_STAGE_INBOX_COPY (its
+ * `save_as`), taken for one job: from before its copy until the copied file has gone to its place or is
+ * deleted. The copy's own lock ends with the copy, and a copy still to be checked or used would then be
+ * a crash's leftover to any other window. The hold ends with the process, so a crash never keeps it.
+ * Only the copy, by its name, is ever deleted there: a player may keep a file in the folder (#6036). */
+#define PLAYER_STAGE_INBOX_COPY "nakagawa-temporary-copy.zip"
+typedef struct PlayerStageInbox PlayerStageInbox;
+/* Takes the folder, made when it is missing, and deletes the copy a crash left. NULL when it can't
+ * be had, with *in_use set when another job has it or that copy could not be removed. */
+PlayerStageInbox *player_stage_take_inbox(const char *dir, bool *in_use);
+void player_stage_release_inbox(PlayerStageInbox *inbox);
+/* Deletes the copy a crash left in such a folder, unless a job has it. True when no copy is there;
+ * false when the folder is in use or the copy could not be removed. */
+bool player_stage_clear_inbox(const char *dir);
+/* Whether something else lies in a taken folder under the copy's name, or the name it is written as, so
+ * that no copy can be made: a folder, a link or, on Windows, a file in another spelling. The sweep left
+ * it, so Nakagawa did not make it. `path` gets its full path. */
+bool player_stage_inbox_blocked(const char *dir, char path[NK_MAX_PATH]);
+/* Whether `path` is the copy in such a folder, whole or still being written, by whatever name. */
+bool player_stage_is_inbox_copy(const char *dir, const char *path);
+/* <app data>/imports/program-files: where a picked decrypted program file (#4871) is copied to and
+ * checked before it moves to its game's folder. player_stage_recover_imports empties it, so a copy
+ * a killed app left there does not stay. */
+bool player_stage_program_inbox(char *out, size_t out_size);
+/* <app data>/imports/android-file: the same for a picked .nkandroid file, on its way to the package
+ * inbox. */
+bool player_stage_android_file_inbox(char *out, size_t out_size);
+/* Whether something other than the library still names the import at path. */
+typedef bool (*PlayerStageImportWantedFn)(void *ctx, const char *path);
+/* Delete each import, by the rule of player_stage_path_is_imported_disc, that neither the library
+ * file nor wanted (NULL for none) names. Deletes nothing while an import runs or waits, or when
+ * the library file itself cannot be read. False when something is left to try again. */
+bool player_stage_clean_unused_imports(const char *library_path, PlayerStageImportWantedFn wanted,
+                                       void *ctx);
 
 /* A positive read returns that many bytes, zero is EOF, and a negative value
  * is a provider read error. Expected bytes are -1 for an unknown stream size. */
@@ -211,15 +247,21 @@ typedef struct {
      * names the limit and asks for a smaller file. */
     const char *too_large;
     bool keep_digest;
+    /* The copy's file name in the folder instead of the picked file's; NULL keeps that. */
+    const char *save_as;
     PlayerStageImportLease **lease;
     const char *library_path;
     bool (*cancelled)(void *ctx);
     void (*progress)(void *ctx, uint64_t copied, int64_t expected);
-    /* For the dedicated font inbox: process exactly this file under the
-     * import lock, then remove the temporary copy. */
+    /* For a dedicated inbox (fonts, program files): process exactly
+     * this file under the import lock, then remove the temporary copy unless it was moved. Its
+     * result is the import's; a copy that stays behind only goes to the log. */
     bool (*consume)(void *ctx, const char *path, const char *name, char *error, size_t error_size);
     void *callback_ctx;
 } PlayerStageImportOptions;
+
+/* What an import says of a file over max_bytes, for a caller with its own words for that. */
+#define PLAYER_STAGE_IMPORT_TOO_LARGE "The picked file is larger than the supported import limit."
 
 /* Apply metadata before opening the stream. A raw display name is distinct
  * from a percent-encoded document ID. Size -1 means the provider omitted it. */
@@ -229,6 +271,8 @@ bool player_stage_prepare_document(const char *uri, const char *display_name, in
 
 /* Write, sync and hash a private temporary copy, compare its read-back to
  * the streamed bytes, and promote the checked copy without replacing a file.
+ * With a lease (a picked disc) the copy gets a folder of its own in dest_dir;
+ * the same bytes imported before are used where they are.
  * A permanent copy's SHA-256 is kept beside it in a hidden write record. */
 bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_ctx,
                                          const char *dest_dir, const char *filename,
