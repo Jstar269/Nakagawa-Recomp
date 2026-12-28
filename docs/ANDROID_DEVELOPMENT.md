@@ -740,8 +740,9 @@ python -m unittest -v tools.test_android_build.AndroidPackageExportRouteTests
 Without the APK or the NDK it reports `NOT_RUN` as a skip. Hosted CI's Android launcher build runs it on the APK
 it builds, with `NK_ANDROID_EXPORT_REQUIRED=1`, which makes a missing APK or NDK a failure.
 
-For the default app ID on the primary Android user, a PC with USB debugging can run this, as long as no
-exported file was ever chosen in the app: after that, only the app can write in its inbox:
+For the default app ID on the primary Android user, a PC with USB debugging can run this. Open the app once
+first, so that the app makes its own folder: a folder that `adb` makes before that may stay closed to the app. It works as
+long as no exported file was ever chosen in the app: after that, only the app can write in its inbox:
 
 ```bash
 inbox=/sdcard/Android/data/io.github.jstar269.nakagawa/files/package-import
@@ -906,6 +907,17 @@ launcher names in the same `logs` folder.
 image runs through its ARM translation layer: a functional check of the arm64 build, not a
 measurement of a real device. An APK built for arm64-v8a alone, such as the `nk.demos` APK,
 installs with plain `adb install` and runs the same way.
+
+A nightly job in hosted CI is written to play a source-owned game this way; it has no green run yet
+([Android emulator smoke](CI.md#android-emulator-smoke)).
+The same check runs locally on an emulator that doesn't have the app yet. The first command, with the NDK
+installed, writes the game and its export; the second installs the app and plays it:
+
+```bash
+NK_ANDROID_EXPORT_APK=<Nakagawa APK> NK_ANDROID_SMOKE_DIR=<new folder> \
+python -m unittest -v tools.test_android_build.AndroidPackageExportRouteTests
+python tools/android_test_runner.py app-smoke --apk <Nakagawa APK> --payload <new folder> --artifacts <folder>
+```
 
 Runs of the `nk.demos` APK this way (Android 17 x86_64 image, ARM translation, SwiftShader, no
 host GPU) are an emulator check of the demo route, not a device result. The last one measured:

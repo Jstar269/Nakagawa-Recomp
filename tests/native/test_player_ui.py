@@ -17891,6 +17891,27 @@ class NativePlayerUiTests(unittest.TestCase):
     TITLE_RECORD = str(0x2026)
     TAB_STRIP = range(0xF00, 0xF10)
 
+    def test_android_page_logs_when_it_offers_the_build(self) -> None:
+        """#4972: on Android the log says when a game's page offers the build in the inbox, once the
+        button has the focus, and that a page offers none. Then Saves has the focus: the first hosted
+        run of the emulator smoke pressed Enter there and opened the picker for a save's folder."""
+        for offered, build, focus in (("offered", "offered", self.TITLE_PRIMARY), ("1", "none", str(0x2003))):
+            with self.subTest(build=build):
+                run = self.run_player(
+                    "library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_LAID_OUT=5000", "WAIT_MS=1500", "KEY_ESCAPE",
+                                "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=600", "KEY_TAB", "WAIT_MS=200"),
+                    wait_background=True, library_titles=1,
+                    env_extra={"NK_UI_TEST_ANDROID_TITLE": offered})
+                said = re.findall(r"\[PLAYER\] ANDROID_GAME_PAGE disc_id=(\S+) build=(\w+)", str(run["stdout"]))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual({disc for disc, _ in said}, {frames[-1]["selected_disc"]}, said)
+                self.assertEqual([state for _, state in said].count(build), 2, f"once for each visit: {said}")
+                # With the focus elsewhere the build is only ready: Enter would choose something else.
+                self.assertEqual(said[-1][1], "ready" if build == "offered" else "none")
+                opened = [frame["next_focus"] for frame in frames if frame["script_step"] == "8"]
+                self.assertEqual(opened[-1], focus)
+
     def test_play_keeps_drawing_through_a_slow_start(self) -> None:
         """#1298: PLAY answers at once and the launcher keeps drawing while the game starts.
 
