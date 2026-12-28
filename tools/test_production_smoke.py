@@ -7364,6 +7364,34 @@ class DisplaySmokeRecordingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "do not match the accepted VBLANKs"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
 
+    def test_two_recordings_of_one_run_must_hold_the_same_bytes(self):
+        """#6109: a picture written one VBLANK late in one of two recordings is named by its frame."""
+        g = display_generator
+        size = 480 * 272 * 4
+        with tempfile.TemporaryDirectory() as temporary:
+            stalled, unstalled = Path(temporary) / "stalled", Path(temporary) / "unstalled"
+            pictures = bytes(size) + b"\1" * size + b"\2" * size
+
+            def write(folder, video, content, rows=b"frame\n0,1\n", sound=b"RIFF"):
+                folder.mkdir(exist_ok=True)
+                (folder / video).write_bytes(content)
+                (folder / "frames.csv").write_bytes(rows)
+                (folder / "audio.wav").write_bytes(sound)
+
+            write(stalled, "video.mkv", pictures)
+            write(unstalled, "video.bgr0", pictures)
+            g._require_same_recording(stalled, unstalled)
+            late = bytes(size) * 2 + b"\2" * size
+            for changed, message in (
+                    ({"content": late}, "recorded frame 1 (video.bgr0)"),
+                    ({"content": pictures[:-size]}, "recorded frame 2 (video.bgr0)"),
+                    ({"content": pictures, "rows": b"frame\n0,2\n"}, "their content (frames.csv)"),
+                    ({"content": pictures, "sound": b"RIFX"}, "their content (audio.wav)")):
+                with self.subTest(message=message):
+                    write(unstalled, "video.bgr0", **changed)
+                    with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                        g._require_same_recording(stalled, unstalled)
+
     def test_the_stall_is_the_encoders_own_count_not_the_recorders_write_time(self):
         """#3481: the videorec step proves its encoder stalled from the encoder's report.
 

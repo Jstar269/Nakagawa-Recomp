@@ -3062,6 +3062,22 @@ def _recorded_present_images(video: Path, vcounts: list[int], capture_dir: Path,
     return seen
 
 
+def _require_same_recording(stalled: Path, unstalled: Path) -> None:
+    """Refuse two recordings of one run that differ: the stalled encoder's and the raw one."""
+    size = DISPLAY_WIDTH * DISPLAY_HEIGHT * 4
+    for name, other in (("frames.csv", "frames.csv"), ("video.mkv", "video.bgr0"),
+                        ("audio.wav", "audio.wav")):
+        first, second = (stalled / name).read_bytes(), (unstalled / other).read_bytes()
+        if first == second:
+            continue
+        where = "their content"
+        if name == "video.mkv":
+            frame = next((at // size for at in range(0, min(len(first), len(second)), size)
+                          if first[at:at + size] != second[at:at + size]), min(len(first), len(second)) // size)
+            where = f"recorded frame {frame}"
+        raise RuntimeError(f"two recordings of one run differ in {where} ({other})")
+
+
 # The fake encoder stalls this long inside each frame it takes, once the frame's first byte has
 # arrived, so every stall meets the recorder's write of that frame (videorec_selftest.c, #3481):
 # a stall at least as long as a 4K-frame FFV1 encode on a slow host.
@@ -3137,6 +3153,8 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
     silent WAV exactly as long as the video. The alternating-surface fixture
     checks complete stripe frames. The one-surface control checks every recorder
     tick against the actual submitted picture, including the first partial draw.
+    Offscreen, the run is recorded once more by an encoder that never stalls: its pictures, their
+    VBLANKs and its sound are the same bytes, so how fast the host runs is not in a recording (#6109).
     """
     build_dir = build_dir.resolve()
     fake_ffmpeg = fake_ffmpeg.resolve()
@@ -3268,6 +3286,12 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
         samples = (len(wav) - 44) // 4
         if samples != count * 44144100 // 60000 or any(wav[44:]):
             raise RuntimeError(f"audio.wav holds {samples} samples; the fixture is silent")
+        if not mapped:
+            again_dir = temp / "video-again"
+            run(build_dir, gui=True, offscreen=True, flight_output=temp / "again.json",
+                extra_env={**extra_env, **capture_env, "SR_VIDEOREC_DIR": str(again_dir),
+                           "SR_VIDEOREC_CODEC": "raw"})
+            _require_same_recording(out_dir, again_dir)
     mode = "submitted-vblanks" if in_place else "complete-guest-frames"
     print(
         f"DISPLAY_SMOKE_VIDEOREC status=PASS mode={mode} frames={count} new={new} guest_flips={flips} "
@@ -3275,6 +3299,7 @@ def videorec_smoke(build_dir: Path, fake_ffmpeg: Path, *, in_place: bool = False
         f"encoder_stalls={stalls} held={held} stalled_ms={stalled_ms} encoder_write_ms={write_ms} "
         f"stall_ms_per_frame={VIDEOREC_STALL_MS} "
         "clock=deterministic guest=MATCH vblank_counts=MATCH pixels=EXACT"
+        + ("" if mapped else " repeat=MATCH")
     )
     return 0
 
