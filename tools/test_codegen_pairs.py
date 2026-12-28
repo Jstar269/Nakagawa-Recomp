@@ -13,8 +13,10 @@ checked against the table alone.
 
 ``RoutinePairTests`` runs three routines of the C library kind (memcpy, strlen, strtol) the
 same way, over all guest RAM, and against an independent MIPS implementation when the
-``unicorn`` Python package is installed. Hosted CI does not install it, so that comparison runs
-only on a host that has it. The test prints which evidence each lane is.
+``unicorn`` Python package is installed. In hosted CI only ``native_tools``' ``translation`` part
+installs it. The test prints which evidence each lane is.
+The same runs repeat on the memcpy, strlen and strtol of PSPDEV's own C library, in a program
+built from source here (``PSPSDK_SOURCE``) where PSPDEV is installed.
 """
 
 from __future__ import annotations
@@ -35,8 +37,12 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+sys.path.insert(0, str(ROOT / "tests" / "fixtures" / "showcase"))
+
+import analyze
 import codegen
 import scratch_dir
+import showcase
 from test_dispatch_call_boundary import _write_minimal_elf
 
 unicorn: ModuleType | None
@@ -124,6 +130,19 @@ RUNTIME_UNITS = ("recomp.c", "guest_interp.c", "cpu_lle.c", "domain_mode.c", "st
                  "flight_recorder.c", "sr_coro.c", "perf.c", "harness_stubs.c")
 
 
+def pspsdk_build(work: Path, source: str, text: str, script: str) -> None:
+    """Write ``text`` to ``source`` in ``work`` and run ``script`` there with PSPDEV's tools on PATH.
+
+    A host without PSPDEV skips the test by name. A build that fails there fails the test."""
+    try:
+        showcase._check_pspdev()
+    except (showcase.ShowcaseError, OSError) as missing:
+        raise unittest.SkipTest(f"NOT_RUN: this PSPSDK-built fixture needs PSPDEV: {missing}") from missing
+    (work / source).write_text(text, encoding="ascii", newline="\n")
+    _run(showcase._toolchain_shell(f"set -e; export PSPDEV=/usr/local/pspdev; export PATH=\"$PSPDEV/bin:$PATH\"; "
+                                   f"cd '{showcase._host_path(work)}'; {script}"))
+
+
 def _run(argv: list[str]) -> str:
     done = subprocess.run(argv, capture_output=True, text=True, cwd=ROOT)
     if done.returncode != 0:
@@ -158,7 +177,7 @@ class Fixture:
     """A guest image, its translation and the executable that runs both lanes."""
 
     def __init__(self, runtime: Runtime, name: str, bodies: list[list[int]], *,
-                 mutant: str | None = None, data: bytes = b""):
+                 mutant: str | None = None, data: bytes = b"", linked: Path | None = None):
         assert GCC is not None
         # The first function calls every other one, so the analyzer owns each as an entry.
         head = 2 * len(bodies) + 2
@@ -173,10 +192,21 @@ class Fixture:
         self.dir.mkdir()
         self.image = self.dir / "image.bin"
         image = struct.pack(f"<{len(words)}I", *words)
+        if linked is not None:
+            # A linked program in place of the words: its segments, laid out from BASE.
+            program = analyze.Elf(str(linked))
+            image = b""
+            for segment in program.segments:
+                if segment["type"] == 1 and segment["vaddr"] >= BASE:
+                    file_bytes = program.data[segment["off"]:segment["off"] + segment["filesz"]]
+                    image = image.ljust(segment["vaddr"] - BASE, b"\0") + file_bytes
         # Data goes at SCRATCH, which the loaded image then reaches up to.
         self.image.write_bytes(image.ljust(SCRATCH - BASE, b"\0") + data if data else image)
         elf = self.dir / "guest.elf"
-        _write_minimal_elf(elf, tuple(words), base=BASE)
+        if linked is not None:
+            shutil.copyfile(linked, elf)
+        else:
+            _write_minimal_elf(elf, tuple(words), base=BASE)
         tool = ROOT / "tools" / "codegen.py"
         if mutant is not None:
             tool = self.dir / "mutant_codegen.py"
@@ -503,6 +533,20 @@ NUMBERS = (
 )
 HOST_RETURN_PC = 0xFFFFFFF0   # SR_HOST_RETURN_PC
 
+#: A program written for this test. psp-gcc links it with PSPDEV's newlib, whose memcpy, strlen
+#: and strtol are the routines. It holds the library's state itself, errno first, so none of the
+#: library's start-up is linked.
+PSPSDK_SOURCE = """
+#include <stdlib.h>
+#include <string.h>
+struct _reent state;
+struct _reent *_impure_ptr = &state;
+int start(char *to, char *from) { memcpy(to, from, strlen(from)); return strtol(to, &from, 0); }
+"""
+PSPSDK_BUILD = (f"psp-gcc -O2 -G0 -fno-builtin -nostdlib -Wl,-Ttext=0x{BASE:x} -Wl,-e,start routines.c -lc "
+                "-o routines.elf; psp-nm routines.elf > routines.nm")
+ERANGE = 34
+
 
 @dataclasses.dataclass(frozen=True)
 class RoutineRun:
@@ -588,12 +632,16 @@ class RoutinePairTests(unittest.TestCase):
                    "real(addr, 0xA0660000 if w == 0xA066FFFF else w, *a, **k)")
 
     runs: list[RoutineRun]
+    data: bytes
+    fixture: Fixture
+    runtime: Runtime
+    pspsdk: tuple[Fixture, list[tuple[int, ...]], int] | None = None
 
     @classmethod
     def setUpClass(cls):
         tmp = scratch_dir.TemporaryDirectory(prefix="codegen_routines_")
         cls.addClassCleanup(tmp.cleanup)
-        runtime = Runtime(Path(tmp.name))
+        cls.runtime = runtime = Runtime(Path(tmp.name))
         cls.data, cls.runs = _routine_runs()
         # The data block is guest memory both lanes load with the image.
         bodies = [[int(word, 16) for word in text.split()] for text in (COPY, LENGTH, NUMBER)]
@@ -601,6 +649,20 @@ class RoutinePairTests(unittest.TestCase):
         cls.mutant = Fixture(runtime, "wrong_store", bodies, data=cls.data, mutant=cls.WRONG_STORE)
         cls.plan = [(cls.fixture.entries[run.routine], 0, 0, *run.args) for run in cls.runs]
         cls.native = [_state(state) for state, _ in cls.fixture.lane("aot", cls.plan, "all")]
+
+    def _pspsdk(self) -> tuple[Fixture, list[tuple[int, ...]], int]:
+        """The PSPSDK-built program, its plan and the address of its errno, built once."""
+        cls = type(self)
+        if cls.pspsdk is None:
+            work = self.fixture.dir.parent / "pspsdk_build"
+            work.mkdir(exist_ok=True)
+            pspsdk_build(work, "routines.c", PSPSDK_SOURCE, PSPSDK_BUILD)
+            symbols = {fields[2]: int(fields[0], 16) for line in
+                       (work / "routines.nm").read_text(encoding="ascii").splitlines() if len(fields := line.split()) == 3}
+            fixture = Fixture(self.runtime, "pspsdk", [], data=self.data, linked=work / "routines.elf")
+            entries = [symbols[name] for name in ("memcpy", "strlen", "strtol")]
+            cls.pspsdk = fixture, [(entries[run.routine], 0, 0, *run.args) for run in self.runs], symbols["state"]
+        return cls.pspsdk
 
     def _differences(self, states: list[dict[str, int]], others: list[dict[str, int]]) -> list[str]:
         """The first field each run differs in, over the fields the second lane reports."""
@@ -628,6 +690,29 @@ class RoutinePairTests(unittest.TestCase):
         print(f"routine pairs: {len(self.runs)} runs; evidence: emulator-derived (Unicorn "
               f"{unicorn.__version__}), not PSP-measured", file=sys.stderr)
         self.assertEqual(self._differences(self.native, reference), [])
+
+    def test_pspsdk_routines_match_the_interpreter_and_their_definition(self):
+        fixture, plan, error = self._pspsdk()
+        native, interp = ([_state(state) for state, _ in fixture.lane(lane, plan, "all")] for lane in ("aot", "interp"))
+        print(f"PSPSDK routine pairs: {len(self.runs)} runs; evidence: project interpreter and the C "
+              "definition of the routines, not PSP-measured", file=sys.stderr)
+        self.assertEqual(self._differences(native, interp), [])
+        defined = [{"rc": 0, "r2": run.result, "r29": STACK, "r31": HOST_RETURN_PC,
+                    **{f"m{at:08x}": byte for at, byte in run.writes.items() if byte}} for run in self.runs]
+        # The first number out of range also sets errno, which then keeps its value.
+        first = next(i for i, run in enumerate(self.runs) if run.label.startswith("number b'2147483648'"))
+        defined[first][f"m{error:08x}"] = ERANGE
+        self.assertEqual(self._differences(native, defined), [])
+
+    @unittest.skipUnless(unicorn, "NOT_RUN: the unicorn Python package, the independent MIPS core, is not installed")
+    def test_pspsdk_routines_match_an_independent_mips_core(self):
+        assert unicorn is not None
+        fixture, plan, _error = self._pspsdk()
+        native = [_state(state) for state, _ in fixture.lane("aot", plan, "all")]
+        reference = _reference_lane(fixture.image.read_bytes(), self.data, plan)
+        print(f"PSPSDK routine pairs: {len(self.runs)} runs; evidence: emulator-derived (Unicorn "
+              f"{unicorn.__version__}), not PSP-measured", file=sys.stderr)
+        self.assertEqual(self._differences(native, reference), [])
 
     def test_a_wrong_store_is_caught_and_named(self):
         wrong = [_state(state) for state, _ in self.mutant.lane("aot", self.plan, "all")]
