@@ -87,6 +87,11 @@ We aim to respond promptly and will remove material where appropriate.
   GPL-3.0-or-later. Neither upstream file carries a notice of its own; the files
   here carry the notice of PPSSPP's source files (Copyright (c) 2012- PPSSPP
   Project, as `Core/Core.cpp` has it at that revision). Per-file lineage: [`src/core/PROVENANCE.md`](src/core/PROVENANCE.md).
+- **PSP save encryption** — `src/core/nk_psp_savecrypt.*` (#2577) is translated from
+  Yakumo at `0a506b81af44f4c70a3a197e81795891f5567968` (MIT, Copyright (c) 2026 PSPRecomp
+  contributors, Copyright (c) 2026 Yakumo contributors; the licence text is in
+  `nk_psp_savecrypt.c`), without its key values. Lineage:
+  [`src/core/PROVENANCE.md`](src/core/PROVENANCE.md).
 - **PSPSDK / PSPDEV** — permissive per-component declarations and BSD-family
   notices for public ABI definitions and source-owned fixtures. The applicable
   notices are in `third_party/licenses/PSPSDK.txt` and `assets/upstream/`.
