@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -1277,7 +1278,7 @@ _EXPERIMENTAL_MODULE_UNSUPPORTED_SENTENCE = (
 
 def _experimental_build_modules(
     iso_path: Path, user_root: Path, disc_id: str, selected: str,
-    selected_elf: Path, profile_path: Path, preflight: dict,
+    selected_elf: Path, profile_path: Path, preflight: dict, *, keep_profile: bool = False,
 ) -> dict:
     """Declare an experimental title's own disc modules for the player's build.
 
@@ -1285,6 +1286,8 @@ def _experimental_build_modules(
     modules become runtime-placed guest modules in the experimental profile, so the
     build translates them and the runtime runs their module_start when the game
     loads them (a disc libfont included, #299). Returns the profile's manifest.
+    ``keep_profile`` leaves the PC's profile file as it is: an Android export can be of
+    another image with the same disc ID (#5956).
     """
     try:
         candidates = _discover_iso_module_candidates(iso_path, selected)
@@ -1317,6 +1320,10 @@ def _experimental_build_modules(
         if not bindings:
             returned: dict[str, Any] = title_manifest.validate_manifest(profile["manifest"])
             return returned
+        if keep_profile:
+            declared: dict[str, Any] = title_manifest.validate_manifest(
+                {**profile["manifest"], "modules": bindings})
+            return declared
         return _write_experimental_module_bindings(profile_path, profile, bindings)
     except (OSError, KeyError, ValueError) as exc:
         raise ExperimentalProfileBuildError(
@@ -1942,6 +1949,18 @@ def _refuse_n3ds_export_variants(args: argparse.Namespace) -> None:
         )
 
 
+def _report_ignored_android_options(args: argparse.Namespace, reporter: Any) -> None:
+    """Say which Android options a build for this PC does not use (#5956)."""
+    if _package_target(args) != "host":
+        return
+    for option in ("android_apk", "android_ndk"):
+        if getattr(args, option, None) is not None:
+            line = (f"--{option.replace('_', '-')} is ignored: this build is for this PC. "
+                    "Add --target android to build for Android.")
+            sys.stderr.write(line + "\n")
+            reporter.log(line)
+
+
 def _android_ndk_host_tag() -> str:
     if sys.platform == "win32":
         return "windows-x86_64"
@@ -1978,10 +1997,11 @@ def _resolve_android_ndk_clang(explicit: Path | None, environ: Mapping[str, str]
     An NDK the command names (--android-ndk) is used as it is, any version. Otherwise
     ANDROID_NDK_HOME or ANDROID_NDK_ROOT, then the NDK version the app's own build pins inside
     an Android SDK (ANDROID_HOME, ANDROID_SDK_ROOT, then the SDK manager's default folder).
-    Nothing is downloaded: the user installs the NDK, under Google's terms.
+    Nothing is downloaded: the user installs the NDK, under Google's terms. A relative folder
+    is the caller's: Make runs in the source folder, so the answer is always a full path (#5956).
     """
     if explicit is not None:
-        ndk_root = Path(explicit).expanduser()
+        ndk_root = Path(explicit).expanduser().absolute()
         clang = _android_ndk_clang(ndk_root)
         if not clang.is_file():
             raise PackageBuildError(
@@ -1992,7 +2012,7 @@ def _resolve_android_ndk_clang(explicit: Path | None, environ: Mapping[str, str]
                   if environ.get(name)]
     candidates.extend(root / "ndk" / ANDROID_NDK_VERSION for root in _android_sdk_roots(environ))
     for candidate in candidates:
-        clang = _android_ndk_clang(candidate.expanduser())
+        clang = _android_ndk_clang(candidate.expanduser().absolute())
         if clang.is_file():
             return clang
     raise PackageBuildError(
@@ -2100,9 +2120,15 @@ def _android_sdl3_from_apk(apk: Path, user_root: Path) -> Path:
                     f"{info.file_size} bytes, more than the {ANDROID_SDL3_MAX_BYTES} a "
                     "libSDL3.so can be."
                 )
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise zipfile.BadZipFile(f"compression method {info.compress_type}")
             with archive.open(info) as member:
                 data = member.read(ANDROID_SDL3_MAX_BYTES + 1)
-    except (OSError, zipfile.BadZipFile) as exc:
+    except PackageBuildError:
+        raise
+    except (OSError, EOFError, RuntimeError, ValueError, struct.error, zlib.error,
+            zipfile.BadZipFile) as exc:
+        # What zipfile raises for a damaged archive depends on which bytes are wrong.
         raise PackageBuildError(
             f"ANDROID_APK_UNREADABLE: {apk} could not be read as an APK ({exc})."
         ) from exc
@@ -2277,7 +2303,7 @@ def _android_sdl3_include(environ: Mapping[str, str]) -> Path | None:
 
     SDL3's public headers are the same on every platform, so the host's own (the player's
     toolchain, or the distribution's) serve: SDL3_DIR, then the include folder beside the gcc
-    on PATH, then the system folders.
+    on PATH, then the system folders, then whatever a build for this PC would use (#5956).
     """
     candidates: list[Path] = []
     if environ.get("SDL3_DIR"):
@@ -2286,6 +2312,24 @@ def _android_sdl3_include(environ: Mapping[str, str]) -> Path | None:
     if gcc:
         candidates.append(Path(gcc).resolve().parent.parent / "include")
     candidates.extend(_SYSTEM_INCLUDE_DIRS)
+    found = next((folder for folder in candidates if _sdl3_include_has_headers(folder)), None)
+    return found if found is not None else _pc_build_sdl3_include()
+
+
+def _pc_build_sdl3_include() -> Path | None:
+    """The SDL3 headers a package build for this PC compiles against, or None.
+
+    The build's own discovery comes first: on Windows it also looks in MSYS_PATH and MSYS2's
+    default folder when no gcc is on PATH, and on Linux it asks pkg-config. An unpacked Linux
+    release on a system without SDL3 then has the headers beside its player.
+    """
+    import nk_doctor_checks
+
+    candidates: list[Path] = []
+    with contextlib.suppress(nk_doctor_checks.Sdl3ProviderError, OSError):
+        candidates.append(nk_doctor_checks.discover_sdl3_provider().include_dir)
+    if _linux_host():
+        candidates.append(_linux_install_bin() / "include")
     return next((folder for folder in candidates if _sdl3_include_has_headers(folder)), None)
 
 
@@ -2390,18 +2434,35 @@ def _android_export_environment(args: argparse.Namespace, user_root: Path,
 
 
 @contextlib.contextmanager
-def _environment_overrides(overrides: Mapping[str, str]):
-    """Set `overrides` in os.environ for the block, then restore every value it replaced."""
-    previous = {name: os.environ.get(name) for name in overrides}
-    os.environ.update(overrides)
-    try:
-        yield
-    finally:
-        for name, value in previous.items():
+def _environment_overrides(overrides: Mapping[str, str | None]):
+    """Set `overrides` in os.environ for the block, then restore every value it replaced.
+
+    None takes a variable away for the block.
+    """
+    def apply(values: Mapping[str, str | None]) -> None:
+        for name, value in values.items():
             if value is None:
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
+
+    previous = {name: os.environ.get(name) for name in overrides}
+    try:
+        apply(overrides)
+        yield
+    finally:
+        apply(previous)
+
+
+def _disc_check_environment(args: argparse.Namespace) -> dict[str, str | None]:
+    """The variables of the disc check's own tool, which runs on this PC.
+
+    An Android export sets CC to the NDK's Clang, whose programs this PC cannot run. The
+    check then uses the compiler a build for this PC finds on PATH (#5956).
+    """
+    if not _android_export_build(args):
+        return {}
+    return {"CC": None, "PATH": _runtime_build_environment().get("PATH", "")}
 
 
 def _find_sdl3_runtime_dll() -> Path | None:
@@ -3830,7 +3891,7 @@ class _PackageBuild:
     native_only: Any = None
     package_started: Any = None
     preflight: Any = None
-    recorded_identity: Any = None
+    recorded_identities: Any = None
     register_local_identity: Any = None
     requires_local_identity: Any = None
     reuse_source: Any = None
@@ -3880,8 +3941,9 @@ def _package_preflight(st):
     if keyed is None:
         raise PackageBuildError(f"ISO identity {metadata.disc_id} no longer matches library entry {disc_id}.")
     metadata = keyed
-    _disc_check(iso_path, user_root, metadata.disc_id,
-                lambda line: reporter.log_output(line + "\n", sys.stderr))
+    with _environment_overrides(_disc_check_environment(args)):
+        _disc_check(iso_path, user_root, metadata.disc_id,
+                    lambda line: reporter.log_output(line + "\n", sys.stderr))
     if metadata.qualification_error and not register_local_identity:
         raise PackageBuildError(
             metadata.qualification_error +
@@ -3994,15 +4056,16 @@ def _package_preflight(st):
     requires_local_identity = bool(
         manifest.get("disc", {}).get("require_local_compatibility_record", False)
     )
-    recorded_identity = package_cache.read_local_title_input_identity(user_root, disc_id)
-    if requires_local_identity and recorded_identity is None and not register_local_identity:
+    recorded_identities = _recorded_title_input_identities(
+        user_root, disc_id, _android_export_build(args))
+    if requires_local_identity and not recorded_identities and not register_local_identity:
         raise PackageBuildError(
             f"Unqualified revision (SFO DISC_VERSION {metadata.version}): this manifest requires "
             "an explicit local compatibility record. Rebuild with "
             "--register-local-compatibility-record after reviewing the selected local inputs."
         )
-    if (requires_local_identity and recorded_identity is not None and
-        recorded_identity["disc"]["disc_version"] != metadata.version and
+    if (requires_local_identity and recorded_identities and
+        all(record["disc"]["disc_version"] != metadata.version for record in recorded_identities) and
         not register_local_identity):
         raise PackageBuildError(
             f"Unqualified revision (SFO DISC_VERSION {metadata.version}): the local compatibility "
@@ -4024,7 +4087,7 @@ def _package_preflight(st):
     st.metadata = metadata
     st.module_dir = module_dir
     st.preflight = preflight
-    st.recorded_identity = recorded_identity
+    st.recorded_identities = recorded_identities
     st.requires_local_identity = requires_local_identity
     st.selected = selected
     st.user_root = user_root
@@ -4076,7 +4139,7 @@ def _package_extract(st):
         # executable, so their module_start runs as guest code (#299, #308).
         manifest = _experimental_build_modules(
             iso_path, user_root, disc_id, manifest_selected, elf_path,
-            manifest_source, preflight,
+            manifest_source, preflight, keep_profile=_android_export_build(args),
         )
 
     manifest_cache_path = cache_dir / "manifest.json"
@@ -4113,7 +4176,7 @@ def _package_extract(st):
 
 def _package_identity(st):
     """Hash the title's inputs into its identity and check the local record."""
-    (actual_hash, cache_dir, cached_header, iso_path, manifest, manifest_selected, metadata, module_dir, recorded_identity, register_local_identity, requires_local_identity) = (
+    (actual_hash, cache_dir, cached_header, iso_path, manifest, manifest_selected, metadata, module_dir, recorded_identities, register_local_identity, requires_local_identity) = (
         st.actual_hash,
         st.cache_dir,
         st.cached_header,
@@ -4122,7 +4185,7 @@ def _package_identity(st):
         st.manifest_selected,
         st.metadata,
         st.module_dir,
-        st.recorded_identity,
+        st.recorded_identities,
         st.register_local_identity,
         st.requires_local_identity,
     )
@@ -4161,13 +4224,14 @@ def _package_identity(st):
         container=dict(metadata.container_metadata),
         source_media=_source_media_identity(iso_path, manifest_selected, manifest),
     )
-    if requires_local_identity and recorded_identity is not None and not register_local_identity:
-        identity_changes = package_cache.title_input_identity_changes(
-            recorded_identity, title_input_identity
-        )
-        if identity_changes:
+    if requires_local_identity and recorded_identities and not register_local_identity:
+        identity_changes = [
+            package_cache.title_input_identity_changes(record, title_input_identity)
+            for record in recorded_identities
+        ]
+        if all(identity_changes):
             raise PackageBuildError(
-                "Local compatibility record mismatch: " + ", ".join(identity_changes) +
+                "Local compatibility record mismatch: " + ", ".join(identity_changes[0]) +
                 ". Review and register the changed inputs with "
                 "--register-local-compatibility-record."
             )
@@ -4355,6 +4419,8 @@ def _package_planner_command(st: Any, output_dir: Path) -> list[str]:
         "--title-input-identity-file",
         str(st.identity_path),
         "--public-safe",
+        "--data-root",
+        str(st.user_root),
     ]
     package_target = getattr(args, "target", None)
     # A 3DS build shares the PC's generated C; the planner knows no such target.
@@ -4408,6 +4474,7 @@ def _generate_aot_stage(st: Any, stage_dir: Path, build_environment: dict[str, s
         if stage_observer is not None:
             stage_observer("codegen", "FAIL", stage_ms)
         _report_planner_library_refusal(staged.stderr or "", reporter)
+        _raise_planner_disk_full(staged)
         reporter.report(
             "compile", "FAIL",
             _package_build_failure_message(
@@ -4421,6 +4488,16 @@ def _generate_aot_stage(st: Any, stage_dir: Path, build_environment: dict[str, s
     if stage_observer is not None:
         stage_observer("codegen", "PASS", stage_ms)
     return 0
+
+
+def _raise_planner_disk_full(completed: subprocess.CompletedProcess[str]) -> None:
+    """Keep the typed code of a planner that stopped because a drive has too little room.
+
+    It prints its refusal last. A compiler can quote the code in a line before that.
+    """
+    last_line = ((completed.stderr or "").strip().splitlines() or [""])[-1]
+    if last_line.startswith(PackageDiskFullError.code + ": "):
+        raise PackageDiskFullError(last_line, status=completed.returncode)
 
 
 def _package_codegen(st):
@@ -4555,6 +4632,7 @@ def _package_compile(st):
         if completed.stderr:
             reporter.log_output(completed.stderr, sys.stderr)
         _report_planner_library_refusal(completed.stderr or "", reporter)
+        _raise_planner_disk_full(completed)
         if "PUBLIC_SAFE=0 requires the private PGF and PGD backends" in (
             completed.stderr + completed.stdout
         ):
@@ -4574,8 +4652,8 @@ def _package_compile(st):
                     break
             if not path_err:
                 path_err = (
-                    "A build path contains spaces and 8.3 short names are unavailable on this volume; "
-                    "set NK_BUILD_ROOT to a folder without spaces."
+                    "The build tools can't work in this folder. Move your Nakagawa data to a "
+                    "folder without spaces in its path."
                 )
             reporter.report("compile", "FAIL", path_err)
             reporter.close()
@@ -4897,14 +4975,28 @@ def _package_validate(st):
 
 def _write_title_input_identity(user_root: Path, identity: Mapping[str, Any],
                                 target_dir: Path) -> None:
-    """Write the title's input identity; an Android export also gets its own copy.
+    """Write the title's input identity beside the package it is for.
 
-    The app's package import reads the record from title-input-identities/<disc>/ beside
-    packages/<disc>/ (docs/ANDROID_DEVELOPMENT.md), so the export folder carries both.
+    The PC's record is in the user data folder, and the player holds the PC's package to it.
+    An Android export can be of another image with the same disc ID, so it never writes that
+    one (#5956). Its own is in title-input-identities/<disc>/ beside packages/<disc>/ in the
+    export folder, where the app's package import reads it (docs/ANDROID_DEVELOPMENT.md).
     """
-    package_cache.write_local_title_input_identity(user_root, identity)
-    if _is_android_export_package(target_dir):
-        package_cache.write_local_title_input_identity(target_dir.parents[1], identity)
+    record_root = target_dir.parents[1] if _is_android_export_package(target_dir) else user_root
+    package_cache.write_local_title_input_identity(record_root, identity)
+
+
+def _recorded_title_input_identities(user_root: Path, disc_id: str,
+                                     android_export: bool) -> list[dict[str, Any]]:
+    """The identities a local compatibility record accepts for this build.
+
+    The PC's record holds one. An export may match its own record or the PC's, because
+    the PC's was registered for exactly the inputs it names.
+    """
+    roots = [android_export_root(user_root, disc_id)] if android_export else []
+    records = (package_cache.read_local_title_input_identity(root, disc_id)
+               for root in (*roots, user_root))
+    return [record for record in records if record is not None]
 
 
 ANDROID_FILE_MAGIC = b"NKANDPK\x00"
@@ -5147,6 +5239,30 @@ def _package_promote(st: Any) -> int:
     return 0
 
 
+@contextlib.contextmanager
+def _stopped_work_folders_removed(user_root: Path):
+    """Remove what stopped builds left outside the data folder, before and after this one (#5707).
+
+    The player stops a build with SIGTERM to all of its processes, and waits for this one. On
+    Windows it ends them all at once, so there the next build of any game does it.
+    """
+    from nk_core import plain_names
+
+    def stop(signum, _frame):
+        signal.signal(signum, signal.SIG_IGN)  # Not again while the folders go.
+        raise SystemExit(128 + signum)
+
+    handles = os.name != "nt" and threading.current_thread() is threading.main_thread()
+    previous = signal.signal(signal.SIGTERM, stop) if handles else None
+    try:
+        plain_names.WORK_FOLDERS.remove_stopped(user_root)
+        yield
+    finally:
+        plain_names.WORK_FOLDERS.remove_stopped(user_root)
+        if handles:
+            signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
+
+
 def _build_package(args: argparse.Namespace, stage_observer,
                    reporter: _BuildProgressReporter) -> int:
     _record_aot_stage_result(args, "NOT_RUN", "NONE")
@@ -5164,6 +5280,7 @@ def _build_package(args: argparse.Namespace, stage_observer,
     st.disc_id = disc_id
     st.register_local_identity = register_local_identity
     try:
+        _report_ignored_android_options(args, reporter)
         with contextlib.ExitStack() as stack:
             if _package_target(args) == N3DS_TARGET:
                 # Asked first: a missing tool is named before the game is unpacked.
@@ -5199,10 +5316,11 @@ def _build_package(args: argparse.Namespace, stage_observer,
 def _run_package_stages(st: Any) -> int:
     """The stages of one package build, in order; the first that finishes the build returns."""
     _package_preflight(st)
-    _package_extract(st)
-    _package_identity(st)
-    with _code_captures_in_codegen_args(st.code_captures):
-        return _run_package_build_stages(st)
+    with _stopped_work_folders_removed(st.user_root):
+        _package_extract(st)
+        _package_identity(st)
+        with _code_captures_in_codegen_args(st.code_captures):
+            return _run_package_build_stages(st)
 
 
 def _package_code_captures(st: Any, user_root: Path) -> list[Path]:
@@ -5316,7 +5434,8 @@ def _n3ds_work_folder(user_root: Path, disc_id: str, names: Any) -> Path:
     if not os.environ.get("NK_BUILD_ROOT"):
         work = _n3ds_plain_name(names, work)
     if title_codegen_plan._make_unsafe(work.as_posix()):
-        work = title_codegen_plan._resolve_make_safe_build_root(work) / work.name
+        # A new folder is noted in the data folder: the next build removes it (_stopped_work_folders_removed).
+        work = title_codegen_plan._resolve_make_safe_build_root(work, data_root=user_root) / work.name
         work.mkdir(parents=True, exist_ok=True, mode=0o700)
     return work
 

@@ -1250,6 +1250,60 @@ static void test_cancel_removes_partial(void) {
     printf("PASS cancel removes the partial image\n");
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+/* #5900: a program opens the finished image as the last block is written, and lets nobody rename it. */
+typedef struct {
+    char part[NATIVE_TEST_PATH_MAX + 8];
+    DWORD ms;
+    HANDLE file, thread;
+} HeldImage;
+
+static DWORD WINAPI held_image_release(LPVOID context) {
+    HeldImage *held = (HeldImage *)context;
+    Sleep(held->ms);
+    return CloseHandle(held->file) ? 0u : 1u;
+}
+
+static void held_image_progress(uint64_t done, uint64_t total, void *user) {
+    HeldImage *held = (HeldImage *)user;
+    if (done < total || held->thread) return;
+    held->file = CreateFileA(held->part, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                             OPEN_EXISTING, 0, NULL);
+    CHECK(held->file != INVALID_HANDLE_VALUE);
+    held->thread = CreateThread(NULL, 0, held_image_release, held, 0, NULL);
+    CHECK(held->thread != NULL);
+}
+
+static void test_held_image_takes_its_place(void) {
+    Buf image = { NULL, 0, 0 };
+    char src[NATIVE_TEST_PATH_MAX];
+    char dst[NATIVE_TEST_PATH_MAX];
+    NkDiscExpandStatus status;
+    build_ciso(&image, "CISO", 1, 0, g_iso, ISO_BYTES, cso_v1_kind);
+    path_in(src, sizeof(src), "held.cso");
+    path_in(dst, sizeof(dst), "held.iso");
+    write_bytes(src, image.data, image.len);
+    free(image.data);
+    for (int moment = 0; moment < 2; ++moment) {
+        HeldImage held;
+        NkDiscExpandCallbacks callbacks = { held_image_progress, NULL, &held };
+        memset(&held, 0, sizeof(held));
+        held.ms = moment ? 1000u : 6000u;
+        snprintf(held.part, sizeof(held.part), "%s.part", dst);
+        const bool ok = nk_disc_expand_file(src, dst, &callbacks, NULL, &status);
+        CHECK(held.thread && WaitForSingleObject(held.thread, INFINITE) == WAIT_OBJECT_0);
+        CHECK(CloseHandle(held.thread));
+        CHECK(ok == (moment != 0));
+        if (moment) {
+            CHECK(file_equals(dst, g_iso, ISO_BYTES) && nk_platform_path_missing(held.part));
+        } else {
+            CHECK(strcmp(status.code, NK_DISC_WRITE_FAILED) == 0 && nk_platform_path_missing(dst));
+        }
+    }
+    printf("PASS an image a program holds for a moment takes its place, one held for good is refused\n");
+}
+#endif
+
 static void test_import_and_reuse(void) {
     Buf image = { NULL, 0, 0 };
     char src[NATIVE_TEST_PATH_MAX];
@@ -3776,6 +3830,9 @@ int main(void) {
     test_chd_flac_fully_wasted_side_channel();
     test_chd_huff_allocation_failures();
     test_cancel_removes_partial();
+#if defined(_WIN32) || defined(_WIN64)
+    test_held_image_takes_its_place();
+#endif
     test_import_and_reuse();
     test_import_expecting_a_disc();
     test_import_expecting_a_disc_over_a_sampled_record();

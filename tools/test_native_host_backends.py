@@ -92,9 +92,9 @@ def _compile_object(
     out = owner._object_dir / object_name
     compile_cmd = [
         "gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-        # As the make and CMake builds of test_player_state set it, for every object it links: without
-        # it the test cannot hide this machine's own MSYS2 from the build tools' search (#5236).
-        "-DNK_PLAYER_STATE_TEST_SEAMS",
+        # As the make and CMake builds of test_player_state set them, for every object it links:
+        # without all three the test leaves cases out and reports a skip (#5236, #5852).
+        "-DNK_TITLE_MANIFEST_TEST_SEAMS", "-DNK_SAVES_TEST_SEAMS", "-DNK_PLAYER_STATE_TEST_SEAMS",
         "-Isrc/core", "-Isrc/core/generated", "-Isrc/rt", *extra_flags,
         "-c", source, "-o", str(out),
     ]
@@ -472,6 +472,13 @@ class NativeHostBackendTests(unittest.TestCase):
         cls._objects["src/player/setup_staging.c"] = _compile_object(
             cls, "src/player/setup_staging.c", "setup_staging.o", ("-Isrc/player",)
         )
+        # The cheat database: test_player_state opens a Cheats panel on a file that is held.
+        cls._objects["src/player/cheat_db.c"] = _compile_object(
+            cls, "src/player/cheat_db.c", "cheat_db.o", ("-Isrc/player",)
+        )
+        cls._objects["src/core/nk_cheats.c"] = _compile_object(
+            cls, "src/core/nk_cheats.c", "nk_cheats.o"
+        )
         # Local play's LAN host (#4085): the player lists this device's home-network
         # addresses with it for the Local play card.
         cls._objects["src/core/nk_adhoc_lan_host.c"] = _compile_object(
@@ -520,6 +527,17 @@ class NativeHostBackendTests(unittest.TestCase):
         disc = Path(runtime_root) / "fonts.iso"
         archive, _ = synthetic_psar(psar_font_entries(psar_pgfs()), seal=psar_sealer(type1=True))
         disc.write_bytes(build_disc_image({PSAR_DISC_MEMBER: wrap_psar(archive)}))
+        # Its scratch files go in a folder of the run's own, which a run that passes or skips
+        # removes, so runs at once in one checkout share nothing. Below build/ and relative, as
+        # the make target's.
+        (ROOT / "build").mkdir(exist_ok=True)
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="nk_backend_state_", dir=ROOT / "build")))
+        self.enterContext(mock.patch.dict(
+            os.environ, {"NK_TEST_SCRATCH_DIR": scratch.relative_to(ROOT).as_posix()}))
+        self.addCleanup(lambda: self.assertEqual(
+            sorted(path.name for path in scratch.iterdir()), [],
+            "test_player_state left files in its scratch folder"))
         stdout = _build_and_run(
             self, "tests/native/test_player_state.c", "test_player_state",
             extra_sources=(
@@ -530,6 +548,8 @@ class NativeHostBackendTests(unittest.TestCase):
                 "src/player/iso_reader.c",
                 "src/player/package_builder.c",
                 "src/player/setup_staging.c",
+                "src/player/cheat_db.c",
+                "src/core/nk_cheats.c",
                 "src/core/nk_adhoc_lan_host.c",
                 "src/rt/texrepl.c",
             ),
