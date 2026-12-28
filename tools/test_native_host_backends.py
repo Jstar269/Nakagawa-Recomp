@@ -1239,6 +1239,14 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertEqual(frame.count("s_pause_base_upload = 0;"), 1,
                          "the base upload flag is cleared in more than one place")
         after_present = frame[frame.index("sdl3vk_present_overlay_layers("):]
+        self.assertIn("SDL3VK_OVERLAY_BUSY", after_present)
+        self.assertIn("gui_pause_settings_changed()", frame)
+        backend = (ROOT / "src/rt/gpu_sdl3vk/sdl3vk.c").read_text(encoding="utf-8")
+        for name in ("scaled", "layers"):
+            present = backend.split(f"int sdl3vk_present_overlay_{name}(", 1)[1].split("\n}", 1)[0]
+            self.assertNotIn("UINT64_MAX", present)
+            self.assertNotIn("wait_present_frame(", present)
+            self.assertIn("overlay_acquire(", present)
         self.assertLess(after_present.index("if (presented == 1) {"),
                         after_present.index("s_pause_base_upload = 0;"))
         self.assertLess(after_present.index("s_pause_base_upload = 0;"),

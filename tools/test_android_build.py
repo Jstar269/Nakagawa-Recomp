@@ -1966,6 +1966,79 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertLess(body.index("if (sensor == null) return;"),
                         body.index("super.enableSensor(sensortype, enabled);"))
 
+    def test_title_play_state(self) -> None:
+        """#5861. Android AudioManager and View contracts, with a fake title surface."""
+        title = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/TitleActivity.java"
+                 ).read_text(encoding="utf-8")
+        self.assertIn("void setPlayState(boolean playing, int[] edges)", title)
+        native = (ROOT / "src/rt/gpu_sdl3vk/sdl3vk.c").read_text(encoding="utf-8")
+        self.assertIn('"setPlayState", "(Z[I)V"', native)
+        self.assertIn("sdl3vk_touch_pending()", (ROOT / "src/rt/sched.c").read_text(encoding="utf-8"))
+        java = shutil.which("java")
+        if not java or not shutil.which("javac"):
+            self.skipTest("a JDK is required")
+        methods = title[title.index("    private boolean mResumed"):title.index("    /** SDL3 always")]
+        probe = """import java.util.*;
+class Probe extends Host {
+    static class AudioManager {
+        static final int AUDIOFOCUS_GAIN_TRANSIENT = 2, AUDIOFOCUS_REQUEST_GRANTED = 1;
+        int asks, releases, grant = 1;
+        int requestAudioFocus(AudioFocusRequest r) { asks++; return grant; }
+        int abandonAudioFocusRequest(AudioFocusRequest r) { releases++; return 1; }
+    }
+    static class AudioFocusRequest {
+        static class Builder {
+            Builder(int gain) { assert gain == 2; }
+            AudioFocusRequest build() { return new AudioFocusRequest(); }
+        }
+    }
+    static class Log { static void w(String tag, String message) {} }
+    static class NakagawaHost { static final String TAG = "test"; }
+    final AudioManager audio = new AudioManager();
+    AudioManager getSystemService(Class<?> type) { return audio; }
+    void runOnUiThread(Runnable r) { r.run(); }
+    final Probe mSurface = this;
+    List<Rect> rects;
+    int immediate;
+    void requestUnbufferedDispatch(MotionEvent e) { immediate++; }
+    void setSystemGestureExclusionRects(List<Rect> r) { rects = r; }
+""" + methods + """
+    public static void main(String[] args) {
+        Probe p = new Probe();
+        int[] pad = {0, 10, 60, 90, 900, 12, 960, 72};
+        p.setPlayState(true, pad);
+        assert p.audio.asks == 0;
+        p.onResume();
+        assert p.rects.equals(List.of(new Rect(0,10,60,90), new Rect(900,12,960,72)));
+        assert p.dispatchTouchEvent(new MotionEvent(0)) && p.dispatchTouchEvent(new MotionEvent(2));
+        assert p.immediate == 1;
+        p.setPlayState(true, new int[0]);
+        assert p.rects.isEmpty() && p.audio.asks == 1;
+        p.setPlayState(false, pad);
+        p.onPause();
+        p.onResume();
+        assert p.rects.isEmpty() && p.audio.releases == 1 && p.audio.asks == 1;
+        p.setPlayState(true, pad);
+        p.onPause();
+        assert p.rects.isEmpty() && p.audio.releases == 2;
+        p.audio.grant = 0;
+        p.onResume();
+        p.onPause();
+        assert p.audio.asks == 3 && p.audio.releases == 2;
+    }
+}
+record Rect(int l, int t, int r, int b) {}
+record MotionEvent(int getActionMasked) { static final int ACTION_DOWN = 0; }
+class Host {
+    protected void onResume() {}
+    protected void onPause() {}
+    public boolean dispatchTouchEvent(MotionEvent e) { return true; }
+}"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "Probe.java"
+            source.write_text(probe, encoding="utf-8")
+            subprocess.run([java, "-ea", str(source)], check=True, timeout=90)
+
     def test_the_surface_takes_the_keys_back_with_the_window_focus(self) -> None:
         """#4030: a touch on a handheld's second screen moves the system focus there, and once it
         came back the game's buttons stayed dead until the pause menu was opened. Keys reach SDL

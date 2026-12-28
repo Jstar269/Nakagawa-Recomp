@@ -1398,8 +1398,9 @@ Clock ownership:
   the reason once per reason. While paused the window shows the frame the guest last had
   displayed under the overlay scrim. A still menu presents nothing and waits on events: a picture
   is drawn when something on it changed, when the window may have lost the last one (exposed,
-  resized, back from the background, a new swapchain) and once a second as a refresh
-  (`PAUSE_REFRESH_NS`). These presents are never guest presents, captures or
+  resized, back from the background, a new swapchain) or when a held direction repeats.
+  Once a second it checks motion, contrast and the visible texture dump counts. A busy
+  frame or image leaves the canvas ready to retry. These presents are never guest presents, captures or
   headless-acceptance frames.
   The overlay owns all input: the guest reads a released pad and a centred stick, and a button
   or stick still held as the overlay closes stays hidden from the guest until it is let go, so

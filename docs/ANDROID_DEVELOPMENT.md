@@ -85,6 +85,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it and stop its buttons from
    responding to touch, for all games or just the game whose mapping you're editing.
    When a game asks a question or shows its saves, tap the answer or the save. Drag a long list to see the rest.
+   Music from another app stops while you play and comes back when you pause.
    To pause, tap the two bars between L and R, or beside L on a tablet. Android’s **Back** button or gesture
    also opens the pause menu if it reaches the game. If Back dismisses a keyboard first, use Back again
    after the keyboard closes. A controller's **Guide** button also opens the menu if Android delivers it to
@@ -1170,7 +1171,12 @@ needs route B.
   always finishes. While the system keyboard is open, the window should move up so the game
   keyboard's bottom row (OK) and the controls line stay above it. Report whether each of these
   happens.
-- **Back.** While the demo runs, press Back or swipe in from a side edge: the pause menu should
+- **Touch and sound.** Start the demo while another app plays music. Check whether the music
+  stops and resumes when paused. The game asks for unbuffered touches and asks Android to
+  keep Back away from the shoulders, D-pad, stick and Circle while the pad is active. Android
+  limits how much of each edge it protects. Try steering from the edge, then hide the pad
+  and try Back there. Check on a device. The host tests use a fake activity.
+- **Back.** While the demo runs, press Back or swipe in from a free side edge. The pause menu should
   open, and the demo should keep its place. Back again in the menu goes back or resumes, as Esc
   does on a PC. Before this change, Back could end the demo. Report what Back does on each device,
   and its Android version.

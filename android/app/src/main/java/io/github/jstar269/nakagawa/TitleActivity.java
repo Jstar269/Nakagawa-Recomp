@@ -5,6 +5,9 @@ package io.github.jstar269.nakagawa;
 
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Rect;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.os.FileObserver;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -13,11 +16,13 @@ import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.os.RemoteException;
 import android.util.Log;
+import android.view.MotionEvent;
 
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.function.BooleanSupplier;
 
 import io.github.jstar269.nakagawa.LauncherActivity.StickLock;
@@ -302,6 +307,63 @@ public class TitleActivity extends SDLActivity {
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
         if (NakagawaHost.holdHandheldLandscape(this)) return;
         super.setOrientationBis(w, h, resizable, LANDSCAPE_ORIENTATIONS);
+    }
+
+    private boolean mResumed, mPlaying, mFocusHeld;
+    private int[] mEdges = new int[0];
+    private final AudioFocusRequest mFocus = new AudioFocusRequest.Builder(
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT).build();
+
+    /** Called by the title's SDL thread when play or the touch layout changes. */
+    public void setPlayState(boolean playing, int[] edges) {
+        runOnUiThread(() -> {
+            mPlaying = playing;
+            mEdges = edges;
+            applyPlayState();
+        });
+    }
+
+    private void applyPlayState() {
+        boolean active = mResumed && mPlaying;
+        if (active != mFocusHeld) {
+            AudioManager audio = getSystemService(AudioManager.class);
+            if (!active) {
+                audio.abandonAudioFocusRequest(mFocus);
+                mFocusHeld = false;
+            } else {
+                mFocusHeld = audio.requestAudioFocus(mFocus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+                if (!mFocusHeld) Log.w(NakagawaHost.TAG, "Android denied audio focus");
+            }
+        }
+        ArrayList<Rect> rects = new ArrayList<>();
+        if (active) {
+            for (int i = 0; i < mEdges.length; i += 4) {
+                rects.add(new Rect(mEdges[i], mEdges[i + 1], mEdges[i + 2], mEdges[i + 3]));
+            }
+        }
+        if (mSurface != null) mSurface.setSystemGestureExclusionRects(rects);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        mResumed = true;
+        applyPlayState();
+    }
+
+    @Override
+    protected void onPause() {
+        mResumed = false;
+        applyPlayState();
+        super.onPause();
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (mSurface != null && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            mSurface.requestUnbufferedDispatch(event);
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     /** SDL3 always; a library the APK ships by name, while SDL dlopen()s a built one by path. */
