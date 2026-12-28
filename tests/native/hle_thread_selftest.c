@@ -95926,6 +95926,7 @@ static void test_ge_handlers_count_as_interrupt_handlers(void) {
         expect(vt_call(NID_VT_DELETE, s_gih_timer, 0u) == 0u && (int32_t)made > 0 &&
                    sched_dispatch_enabled(), msg);
         ctc_remove(made);
+        if (signal) (void)vt_call(NID_VT_DELETE, s_gih_other_timer, 0u);   /* no other thread could delete it */
         (void)sched_resume_dispatch(1u);
         (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gsh_cbid, 0u, 0u, 0u);
     }
