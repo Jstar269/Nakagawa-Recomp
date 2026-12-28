@@ -5804,7 +5804,7 @@ void sched_delay_current(uint64_t usec) {
  * lower-priority thread the caller waits for would not run. The hold covers that one decision's
  * promotion only; from the next one on the wait ends at its deadline as sched_delay_current's.
  * With no other thread ready, the waiter resumes at the next decision, after the idle path has
- * found its deadline due (on the virtual clock that path charges its own quantum first). Ace's load skip
+ * found its deadline due or gone to it. Ace's load skip
  * (nk_ace_load_skip_wait, ENHANCEMENT_CONTRACT.md section 11.3.10) promises that ready threads of
  * any priority run while it blocks; sceKernelDelayThread keeps sched_delay_current. */
 void sched_delay_current_dispatching(uint64_t usec) {
@@ -7945,7 +7945,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                 /* A deadline reached need not ready anyone: a timer's handler that only counts,
                  * or a wait of a suspended thread (#4083). The next pass waits for what is still
                  * ahead, gives an enabled VBLANK handler its limit (#5926), or
-                 * names the end when nothing is; each pass charges guest time. */
+                 * names the end when nothing is. */
                 idx = pick_next();
                 if (idx < 0) continue;
             } else {

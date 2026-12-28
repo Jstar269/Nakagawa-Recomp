@@ -4619,7 +4619,7 @@ static void test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank(void) 
     s_cur = -1;
     sched_idle_wait();
     expect(s_vtime_us == 100u && s_pending_vblanks == 0u && pick_next() == brief,
-           "idle wait, deterministic clock: a wait the slice reaches runs with no display-period step");
+           "idle wait, deterministic clock: a wait due before the VBLANK runs with no display-period step");
     reset_sched();
     begin_clock_fixture(0, 0u);
     s_det_clock = 0;

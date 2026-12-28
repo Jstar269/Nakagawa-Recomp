@@ -60738,7 +60738,7 @@ static void test_savedata_list_choice_parked_save_and_a_second_thread(void) {
  *   takes guest time. MUTANT: drop the on_umd test -- the Memory Stick read takes guest time.
  * MUTANT: hle_io_umd_read_us charges a sector count as bytes -- the long read takes the minimum.
  * MUTANT: io_async_complete_fd calls h_IoRead -- the waited queued read takes the drive's time.
- * The idle clock's own cases (a wait the slice reaches, a deadline before the VBLANK, a due
+ * The idle clock's own cases (a wait no longer than a slice, a deadline before the VBLANK, a due
  * source) are sched_selftest's: test_idle_virtual_clock_stops_at_a_deadline_before_the_vblank. */
 enum {
     URW_MAIN_ENTRY = 0x08a71000u,
