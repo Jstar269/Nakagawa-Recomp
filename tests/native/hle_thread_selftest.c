@@ -17609,6 +17609,381 @@ static int adh_audit_members_are(int32_t mid, const uint8_t (*want)[6], int n) {
     return 1;
 }
 
+/* #3681 stage 3. PSPSDK pspnet_adhoc.h and pspnet_adhocmatching.h give the calls.
+ * The timers and queue limits come from the online HLE in hle_network.c. The workload
+ * and intervals come from #3681 section 4. One tick is 1/30 s on the fixture clock.
+ *
+ * There is one HLE lobby per process. Give each player its own pair of guest ports
+ * and map them to common ports on separate loopnet consoles. All players then use
+ * real PDP sockets, Matching threads and callbacks on the same guest clock. */
+enum { TIM_STATE = 0x3100, TIM_MATCH = TIM_STATE + 4, TIM_TICKS = 42 * 30 };
+typedef struct {
+    int delay, jitter, nth, loss, reorder, period, state_only;
+} TimFault;
+typedef struct {
+    NkAdhocTransport *net;
+    int handle;
+    uint32_t seed;
+    int sent, next;
+    uint64_t ping, previous;
+} TimSocket;
+typedef struct {
+    int due, h;
+    uint8_t mac[6], data[32];
+    uint32_t len;
+    uint16_t port;
+} TimPacket;
+typedef struct {
+    int pdp, mid, established, timeout;
+    int last[4], latest[4], states[4], echoes[4];
+} TimPlayer;
+static struct {
+    TimFault fault;
+    int count, tick, age, gone, drops, done;
+    uint8_t mac[4][6];
+    TimPlayer player[4];
+    TimSocket sock[8];
+    TimPacket pending[4096]; /* in flight at the end of a run does not mean lost */
+    int queued;
+    int order[8], rtt[8];
+} s_tim;
+
+static int tim_open(NkAdhocTransport *t, uint16_t port) {
+    (void)t;
+    const int h = port - TIM_STATE;
+    if (h < 0 || h >= 8) return NK_NET_BAD_ARG;
+    TimSocket *s = &s_tim.sock[h];
+    s->net = nk_loopnet_console(s_adh_p2_net, h % 4);
+    s->handle = s->net->ops->pdp_open(s->net, h < 4 ? TIM_STATE : TIM_MATCH);
+    s->seed = 1u + (unsigned)h;
+    return s->handle < 0 ? s->handle : h;
+}
+
+static void tim_deliver(void) {
+    int keep = 0;
+    for (int k = 0; k < s_tim.queued; k++) {
+        TimPacket *p = &s_tim.pending[k];
+        if (p->due > s_tim.tick) {
+            s_tim.pending[keep++] = *p;
+            continue;
+        }
+        TimSocket *s = &s_tim.sock[p->h];
+        expect(s->net->ops->pdp_send(s->net, s->handle, p->mac, p->port, p->data, p->len) == NK_NET_OK,
+               "timing: deliver queued packet");
+    }
+    s_tim.queued = keep;
+}
+
+static int tim_send(NkAdhocTransport *t, int h, const uint8_t mac[6], uint16_t port,
+                    const void *data, uint32_t len) {
+    (void)t;
+    TimSocket *s = &s_tim.sock[h];
+    if (port == TIM_MATCH + h % 4) port = TIM_MATCH; /* HELLO and sibling PING */
+    const TimFault f = s_tim.fault;
+    const int now = s_tim.tick;
+    int due = now;
+    /* Player 1 sends a state every period ticks and a ping every 10 times
+     * period seconds. Echoes go out on its read turns. */
+    if (f.period && !f.state_only && h == 5 && len == 1 && !*(const uint8_t *)data) {
+        if (due < s->next) due = s->next;
+        s->next = due + 300 * f.period;
+    }
+    if (now) {
+        if (f.period && h == 1 && len == 8 && !((const uint8_t *)data)[4]) {
+            if (now < s->next) return NK_NET_AGAIN;
+            s->next = now + f.period;
+        }
+        s->sent++;
+        s->seed = s->seed * 1664525u + 1013904223u;
+        int draw = (int)(s->seed >> 16);
+        if ((f.nth && s->sent % f.nth == 0) || draw % 100 < f.loss) return NK_NET_OK;
+        due += f.delay + draw % (f.jitter + 1);
+        if (f.reorder && s->sent % 2) due += 2;
+    }
+    if (due == now) return s->net->ops->pdp_send(s->net, s->handle, mac, port, data, len);
+    if ((size_t)s_tim.queued == sizeof(s_tim.pending) / sizeof(TimPacket) || len > sizeof(s_tim.pending[0].data)) {
+        expect(0, "timing: injector overflow");
+        return NK_NET_NO_SLOT;
+    }
+    TimPacket *p = &s_tim.pending[s_tim.queued++];
+    *p = (TimPacket){.due = due, .h = h, .port = port, .len = len};
+    memcpy(p->mac, mac, 6);
+    memcpy(p->data, data, len);
+    return NK_NET_OK;
+}
+
+static int tim_recv(NkAdhocTransport *t, int h, uint8_t mac[6], uint16_t *port,
+                    void *buf, uint32_t cap, uint32_t *len) {
+    (void)t;
+    TimSocket *s = &s_tim.sock[h];
+    int rc = s->net->ops->pdp_recv(s->net, s->handle, mac, port, buf, cap, len);
+    if (rc == NK_NET_OK && h >= 4 && *len == 1 && !*(uint8_t *)buf) {
+        s->previous = s->ping;
+        s->ping = sched_vtime_us();
+    }
+    return rc;
+}
+
+static uint32_t tim_peek(NkAdhocTransport *t, int h) {
+    (void)t;
+    TimSocket *s = &s_tim.sock[h];
+    return s->net->ops->pdp_peek(s->net, s->handle);
+}
+
+static int tim_close(NkAdhocTransport *t, int h) {
+    (void)t;
+    TimSocket *s = &s_tim.sock[h];
+    return s->net->ops->pdp_close(s->net, s->handle);
+}
+
+static int tim_login(NkAdhocTransport *t, const uint8_t mac[6], const char *nick, const char *product) {
+    /* Keep every wire address distinct from the HLE's local delivery address. */
+    for (int i = 0; i < s_tim.count; i++) {
+        s_tim.mac[i][0] = 2;
+        s_tim.mac[i][1] = mac[1] ^ 1u;
+        s_tim.mac[i][5] = (uint8_t)i;
+        NkAdhocTransport *net = nk_loopnet_console(s_adh_p2_net, i);
+        int rc = net->ops->login(net, s_tim.mac[i], nick, product);
+        if (rc != NK_NET_OK) return rc;
+        if (i && (rc = net->ops->connect(net, (const uint8_t *)"NKTIMING")) != NK_NET_OK) return rc;
+    }
+    (void)t;
+    return NK_NET_OK;
+}
+
+static void tim_callback(CpuState *cpu) {
+    int i = (int)cpu->r[4] - 1;
+    expect(i >= 0 && i < s_tim.count, "timing: known Matching context");
+    if (i < 0 || i >= s_tim.count) return;
+    TimPlayer *p = &s_tim.player[i];
+    switch (cpu->r[5]) {
+    case 1: /* HELLO */
+    case 2: /* REQUEST */
+        if (s_tim.tick) break; /* no rematch */
+        expect(adh_call5(0x5e3d4b79u, cpu->r[4], cpu->r[6], 0, 0, 0) == 0, "timing: SelectTarget");
+        break;
+    case 6: break; /* ACCEPT */
+    case 7: p->established++; break;
+    case 8: {
+        /* matching_thread_body pumps into the socket, checks expiry, then reads it.
+         * A ping queued on the deadline can still be waiting in that socket. */
+        TimSocket *s = &s_tim.sock[4 + i];
+        uint64_t silence = sched_vtime_us() - s->ping;
+        if (!silence) silence = sched_vtime_us() - s->previous;
+        expect(silence >= 30500000u && silence < 30505000u, "timing: 30.5 s Matching timeout");
+        p->timeout = s_tim.tick;
+        break;
+    }
+    default: expect(0, "timing: unexpected Matching event");
+    }
+    cpu->r[2] = 0;
+}
+
+static uint32_t tim_write(int i, int j, uint32_t seq, uint32_t echo) {
+    for (unsigned b = 0; b < 6; b++) MEM_W8(ADH_P2_PEER_MAC + b, s_tim.mac[j][b]);
+    MEM_W32(ADH_P2_BUF, seq);
+    MEM_W32(ADH_P2_BUF + 4, echo);
+    return adh_call_full(0xabed3790u /* PdpSend */, 0, s_tim.player[i].pdp, ADH_P2_PEER_MAC,
+                         TIM_STATE, ADH_P2_BUF, 8, 0, 1, 0);
+}
+
+static void tim_read(int i) {
+    TimPlayer *p = &s_tim.player[i];
+    for (;;) {
+        MEM_W32(ADH_P2_LEN, 8);
+        uint32_t rc = adh_call_full(0xdfe53e03u /* PdpRecv */, 0, p->pdp, ADH_P2_PEER_MAC, ADH_P2_PORT,
+                                    ADH_P2_BUF, ADH_P2_LEN, 0, 1, 0);
+        if (rc == 0x80410709u) break; /* WOULD_BLOCK */
+        int j = MEM_R8(ADH_P2_PEER_MAC + 5);
+        int seq = (int)MEM_R32(ADH_P2_BUF);
+        if (rc || MEM_R32(ADH_P2_LEN) != 8 || MEM_R16(ADH_P2_PORT) != TIM_STATE ||
+            j >= s_tim.count || j == i || seq < 1 || seq > s_tim.tick) {
+            expect(0, "timing: invalid PdpRecv result");
+            break;
+        }
+        if (MEM_R32(ADH_P2_BUF + 4)) {
+            p->echoes[j]++;
+            if (!i && j == 1 && seq <= 8) s_tim.rtt[seq - 1] = s_tim.tick - seq;
+        } else {
+            if (!i && j == 1 && p->states[j] < 8) s_tim.order[p->states[j]] = seq;
+            if (!i && s_tim.fault.nth == 3)
+                expect(seq == 2 * p->states[j] + 1, "timing: exact periodic gaps");
+            p->states[j]++;
+            p->last[j] = s_tim.tick;
+            if (seq > p->latest[j]) p->latest[j] = seq;
+            expect(tim_write(i, j, seq, 1) == 0, "timing: echo");
+        }
+    }
+}
+
+static void tim_main(CpuState *cpu) {
+    extern int sr_hle_test_adhoc_pdp_counts(int, uint32_t *, uint32_t *, uint32_t *);
+    expect(adh_startup() && adh(ADH_NID_CONNECT, adh_name(0, "NKTIMING"), 0, 0) == 0,
+           "timing: join the group");
+    adh_delay_until(cpu, sched_vtime_us() + 1000000u);
+    expect(adh_state() == 1 && s_adh_events == 1 && adh(0x0c622081u, ADH_P2_SELF_MAC, 0, 0) == 0 &&
+           adh(0xe1d621d7u, 0, 0, 0) == 0 && adh(0x2a2a1e07u, 0x20000, 0, 0) == 0,
+           "timing: AdhocInit and MatchingInit");
+    sr_test_register_guest_fn(ADH_P2_MATCH_CB, tim_callback);
+    for (int i = 0; i < s_tim.count; i++) {
+        TimPlayer *p = &s_tim.player[i];
+        p->pdp = (int)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, TIM_STATE + i, 64);
+        uint32_t saved = MEM_R32(cpu->r[29]);
+        MEM_W32(cpu->r[29], ADH_P2_MATCH_CB);
+        p->mid = (int)adh_call_full(0xca5eda6fu /* MatchingCreate */, cpu->r[29], i ? 2 : 1, s_tim.count,
+                                    TIM_MATCH + i, 4096, 5000000, 10000000, 3, 50000);
+        MEM_W32(cpu->r[29], saved);
+        expect(p->pdp > 0 && p->mid == i + 1 &&
+               adh_call_full(0x93ef3843u /* MatchingStart */, cpu->r[29], p->mid, 0x30, 8192, 0x30, 8192, 0, 0, 0) == 0,
+               "timing: PdpCreate and MatchingCreate/Start");
+    }
+    /* Start after one clean keepalive. Tick zero is the shared initial state. */
+    adh_delay_until(cpu, sched_vtime_us() + 10100000u);
+    for (int i = 0; i < s_tim.count; i++)
+        expect(s_tim.sock[i + 4].ping && s_tim.player[i].established == (i ? 1 : s_tim.count - 1),
+               "timing: established and heard a ping");
+    uint64_t start = sched_vtime_us();
+    for (int tick = 1; tick <= TIM_TICKS; tick++) {
+        s_tim.tick = tick;
+        adh_delay_until(cpu, start + tick * 1000000ull / 30);
+        tim_deliver();
+        int limited = s_tim.fault.period && (tick - 1) % s_tim.fault.period;
+        for (int i = 0; i < s_tim.count; i++)
+            for (int j = 0; j < s_tim.count; j++)
+                if (i != j) {
+                    uint32_t rc = tim_write(i, j, tick, 0);
+                    expect(rc == (i == 1 && limited ? 0x80410709u : 0u), "timing: send rate");
+                }
+        /* Drain once for states and once for same-tick echoes. */
+        for (int pass = 0; pass < 2; pass++)
+            for (int i = 0; i < s_tim.count; i++)
+                if (i != 1 || !limited) tim_read(i);
+        for (int i = 0; i < s_tim.count; i++)
+            for (int j = 0; j < s_tim.count; j++) {
+                if (i != j && tick - s_tim.player[i].last[j] >= 300) s_tim.gone = 1;
+                int age = tick - s_tim.player[i].latest[j];
+                if (i != j && age > s_tim.age) s_tim.age = age;
+            }
+    }
+    for (int i = 0; i < s_tim.count; i++) {
+        TimPlayer *p = &s_tim.player[i];
+        uint32_t arrived = 0, full = 0, slots = 0;
+        NkAdhocTransport *net = s_tim.sock[i].net;
+        expect(net && !net->ops->pdp_dropped(net), "timing: no loss in loopnet");
+        int read = 0;
+        for (int j = 0; j < s_tim.count; j++) read += p->states[j] + p->echoes[j];
+        expect(sr_hle_test_adhoc_pdp_counts(p->pdp, &arrived, &full, &slots) && !slots &&
+               arrived >= full + (unsigned)read, "timing: PDP counters");
+        s_tim.drops += full + slots;
+        MEM_W32(ADH_P2_LEN, 0);
+        expect(adh(0xc58bcd9eu, p->mid, ADH_P2_LEN, 0) == 0 &&
+               MEM_R32(ADH_P2_LEN) == 12u * (s_tim.count - !!p->timeout), "timing: GetMembers");
+    }
+    expect(adh_audit_peer_list_is(s_tim.mac + 1, s_tim.count - 1), "timing: lobby still lists peers");
+    s_tim.tick = 0;
+    expect(adh(0x7945ecdau, 0, 0, 0) == 0 && adh(0xa62c6f57u, 0, 0, 0) == 0 &&
+           adh(ADH_NID_TERM, 0, 0, 0) == 0 && adh(ADH_NID_NET_TERM, 0, 0, 0) == 0, "timing: term");
+    s_tim.done = 1;
+}
+
+static void tim_run(int count, TimFault fault) {
+    extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *);
+    NkAdhocTransportOps ops = s_adh_shim_ops;
+    ops.login = tim_login;
+    ops.pdp_open = tim_open;
+    ops.pdp_send = tim_send;
+    ops.pdp_recv = tim_recv;
+    ops.pdp_peek = tim_peek;
+    ops.pdp_close = tim_close;
+    memset(&s_tim, 0, sizeof(s_tim));
+    for (int i = 0; i < 8; i++) s_tim.rtt[i] = -1;
+    s_tim.count = count;
+    s_tim.fault = fault;
+    s_adh_p2_net = nk_loopnet_create();
+    expect(s_adh_p2_net != NULL, "timing: loopnet");
+    if (!s_adh_p2_net) return;
+    AdhAuditShim shim = {0};
+    shim.base.ops = &ops;
+    shim.inner = nk_loopnet_console(s_adh_p2_net, 0);
+    uint32_t end = adh_fixture_begin();
+    sr_hle_test_set_adhoc_transport(&shim.base);
+    adh_run(ADH_P2_MAIN, tim_main);
+    expect(s_tim.done, "timing: completed");
+    hle_net_reset();
+    sr_hle_test_set_adhoc_transport(NULL);
+    adh_fixture_end(end);
+    nk_loopnet_destroy(s_adh_p2_net);
+    s_adh_p2_net = NULL;
+}
+
+static void test_adhoc_timing(void) {
+    /* First setting to cross each limit in ONLINE_FEATURES.md. Zero means none. */
+    static const struct {
+        const char *name;
+        int steps[16], want[7];
+    } sweep[] = {
+        {"Delay (ticks)", {1, 2, 3, 4, 10, 11, 30, 31, 299, 300, 613, 614, 615}, {614, 300, 0, 2, 4, 11, 31}},
+        {"Jitter (ticks)", {1, 2, 3, 4, 5, 6, 7, 10, 15, 30, 60, 120, 300, 600, 1200}, {1200, 0, 7, 2, 4, 15, 120}},
+        {"Loss (%)", {1, 5, 10, 20, 30, 50, 75, 90, 99, 100}, {30, 99, 0, 1, 20, 75, 90}},
+        {"Slowdown", {1, 2, 3, 4, 5, 7, 8, 9, 10, 19, 20, 30, 300, 301}, {4, 301, 8, 3, 5, 10, 20}},
+    };
+    int result[4][7] = {0};
+    for (int k = 0; k < 4; k++) {
+        int *first = result[k];
+        for (int j = 0; sweep[k].steps[j]; j++) {
+            int n = sweep[k].steps[j];
+            tim_run(2, (TimFault){.delay = k == 0 ? n : 0, .jitter = k == 1 ? n : 0,
+                                  .loss = k == 2 ? n : 0, .period = k == 3 ? n : 0});
+            TimPlayer *a = &s_tim.player[0], *b = &s_tim.player[1];
+            int hit[] = {a->timeout || b->timeout, s_tim.gone, s_tim.drops,
+                         s_tim.age > 1, s_tim.age > 3, s_tim.age > 10, s_tim.age > 30};
+            for (int m = 0; m < 7; m++)
+                if (hit[m] && !first[m]) first[m] = n;
+            if (k == 0)
+                expect(s_tim.rtt[0] == 2 * n && s_tim.age == n && a->states[1] == TIM_TICKS - n &&
+                       a->echoes[1] == TIM_TICKS - 2 * n, "timing: fixed delay and RTT");
+            if (k == 1 && n == 2)
+                expect(!memcmp(s_tim.rtt, (int[]){3, 4, 3, 4, 1, 2, 4, 0}, sizeof(s_tim.rtt)),
+                       "timing: seeded jitter RTTs");
+            if (k == 2 && n == 30)
+                expect(a->states[1] == 895 &&
+                       !memcmp(s_tim.order, (int[]){2, 4, 5, 7, 8, 9, 13, 14}, sizeof(s_tim.order)),
+                       "timing: seeded loss gaps");
+            if (k == 3 && n == 8)
+                expect(s_tim.drops == (TIM_TICKS - 1) / 8, "timing: one excess packet per slow read");
+            if (k == 3)
+                expect(a->states[1] == 1 + (TIM_TICKS - 1) / n && !!a->timeout == (n >= 4) &&
+                       !b->timeout, "timing: only the fast side expires the slow peer");
+        }
+        expect(!memcmp(first, sweep[k].want, sizeof(result[k])), sweep[k].name);
+    }
+    tim_run(2, (TimFault){.period = 4, .state_only = 1});
+    expect(!s_tim.player[0].timeout && !s_tim.player[1].timeout, "timing: normal heartbeats keep both peers");
+    tim_run(2, (TimFault){.nth = 3});
+    expect(s_tim.player[0].states[1] == TIM_TICKS / 2 &&
+           !memcmp(s_tim.order, (int[]){1, 3, 5, 7, 9, 11, 13, 15}, sizeof(s_tim.order)),
+           "timing: every third datagram including echoes");
+    tim_run(2, (TimFault){.reorder = 1});
+    expect(s_tim.player[0].states[1] == TIM_TICKS &&
+           !memcmp(s_tim.order, (int[]){2, 1, 3, 5, 4, 6, 8, 7}, sizeof(s_tim.order)),
+           "timing: reordering without loss");
+    tim_run(4, (TimFault){0});
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            if (i != j) expect(s_tim.player[i].states[j] == TIM_TICKS &&
+                               s_tim.player[i].echoes[j] == TIM_TICKS, "timing: four-way exchange");
+
+    fprintf(stderr, "| Setting | Matching | Gone | Buffer | >1 | >3 | >10 | >30 |\n");
+    for (int k = 0; k < 4; k++) {
+        fprintf(stderr, "| %s |", sweep[k].name);
+        for (int m = 0; m < 7; m++) {
+            if (result[k][m]) fprintf(stderr, " %d |", result[k][m]);
+            else fprintf(stderr, " - |");
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
 static int s_adh_audit_done;
 
 static void adh_audit_main_fn(CpuState *cpu) {
@@ -109680,6 +110055,10 @@ static int hle_selftest_main(int argc, char **argv) {
         free(g_mem_base);
         return s_failures ? 1 : 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--adhoc-timing") == 0) {
+        test_adhoc_timing();
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--adhocctl") == 0) {
         test_adhocctl_lone_console();
         test_adhocctl_teardown();
@@ -109691,6 +110070,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_online_loopnet_e2e();
         test_adhoc_pdp_limits();
         test_adhoc_pdp_drops_logged_at_exit(argv[0]);
+        test_adhoc_timing();
         test_netconf_adhoc_dialog();
         test_adhoc_audit_20261117_shim();
         test_adhoc_audit_20261117_u02();
@@ -109969,6 +110349,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_online_loopnet_e2e();
     test_adhoc_pdp_limits();
     test_adhoc_pdp_drops_logged_at_exit(argc > 0 ? argv[0] : NULL);
+    test_adhoc_timing();
     test_netconf_adhoc_dialog();
     test_adhoc_audit_20261117_shim();
     test_adhoc_audit_20261117_u02();
