@@ -140,6 +140,7 @@ static uint32_t g_module_start_argp = 0;
 static char g_module_start_arg[128];
 static int g_direct_stack_below_args = 0;
 static uint32_t g_host_entry_ra = 0;
+static uint32_t g_host_entry_fcr31 = 0;
 /* The host audio opens (sr_audio_init below), and how many had happened when the guest's
  * first instruction ran, by either boot: the scheduler's or the direct entry's; when the
  * scheduler thread was raised (sched_preempt_timer_start); and at the latest sched_run, of
@@ -149,6 +150,8 @@ static int g_audio_init_calls_at_guest_start = -1;
 static int g_audio_init_calls_at_timer_start = -1;
 static int g_audio_init_calls_at_last_sched_run = -1;
 static int g_sched_runs = 0;
+/* FCR31 of the first state each of the first two sched_run calls gets. */
+static uint32_t g_sched_run_fcr31[2];
 static void note_guest_start(void) {{
     if (g_audio_init_calls_at_guest_start < 0) g_audio_init_calls_at_guest_start = g_audio_init_calls;
 }}
@@ -252,6 +255,7 @@ RecompFn sr_lookup(uint32_t addr) {{
 void dispatch_from_host(CpuState *s, uint32_t entry) {{
     note_guest_start();
     g_host_entry_ra = s->r[31];
+    g_host_entry_fcr31 = s->fcr31;
     RecompFn fn = sr_lookup(entry);
     if (fn) sr_call_body(fn, s);
 }}
@@ -361,6 +365,8 @@ static void synthetic_module_start(uint32_t args, uint32_t argp) {{
  * created: no guest thread ran. */
 int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {{
     note_guest_start();
+    if (g_sched_runs < 2) g_sched_run_fcr31[g_sched_runs] = s_cpu->fcr31;
+    s_cpu->fcr31 = 0x01000003u;   /* the guest's own word: a LoadExec restart must not see it */
     g_sched_runs++;
     g_audio_init_calls_at_last_sched_run = g_audio_init_calls;
     const char *fails = getenv("HARNESS_SCHED_RUN_FAILS");
@@ -738,8 +744,10 @@ int main(int argc, char **argv) {{
 
     if (strcmp(mode, "image_entry_ra") == 0) {{
         /* #1375: the direct entry's $ra is the host return address unless the reference
-         * trace recorded one. argv: image, reference trace (or none), expected $ra. */
-        if (argc < 5) return 116;
+         * trace recorded one. Its FCR31 is the PSP's thread-entry word without a trace, and with
+         * one the word the trace names, or 0. argv: image, reference trace (or none), expected
+         * $ra, expected FCR31. */
+        if (argc < 6) return 116;
         char *argv_fake[] = {{ "driver", "--image", argv[2], "0x08000000", "0x08000010", argv[3], "none" }};
         int result = driver_main(7, argv_fake);
         if (result != 0) return result;
@@ -748,6 +756,11 @@ int main(int argc, char **argv) {{
         if (g_host_entry_ra != expected) {{
             fprintf(stderr, "entry $ra 0x%08x, expected 0x%08x\\n", g_host_entry_ra, expected);
             return 118;
+        }}
+        if (!parse_hex32(argv[5], &expected)) return 117;
+        if (g_host_entry_fcr31 != expected) {{
+            fprintf(stderr, "entry FCR31 0x%08x, expected 0x%08x\\n", g_host_entry_fcr31, expected);
+            return 134;
         }}
         return 0;
     }}
@@ -890,6 +903,14 @@ int main(int argc, char **argv) {{
                             "expected 1\\n", g_sched_runs, expected_runs,
                     g_audio_init_calls_at_last_sched_run);
             return 125;
+        }}
+        /* The program's first state and a LoadExec replacement's: PSP-FPU-001 fpu-boot-fcr31. */
+        for (int run = 0; run < expected_runs; run++) {{
+            if (g_sched_run_fcr31[run] != 0x00000e00u) {{
+                fprintf(stderr, "sched_run %d started with FCR31 0x%08x, expected 0x00000e00\\n",
+                        run + 1, g_sched_run_fcr31[run]);
+                return 135;
+            }}
         }}
         if (g_audio_init_calls != 1) {{
             fprintf(stderr, "audio opens by the driver: %d, expected 1\\n", g_audio_init_calls);
@@ -1150,15 +1171,22 @@ int main(int argc, char **argv) {{
                     self.assertEqual(refused.returncode, 2, refused.stderr + refused.stdout)
 
             # 6b. The direct entry's $ra (#1375): the host return address unless the
-            # reference trace recorded one, as the reference runner starts too.
+            # reference trace recorded one, as the reference runner starts too. Its FCR31 is the
+            # PSP's thread-entry word, but an init line that leaves it out means 0, because the
+            # trace writer leaves out registers that are zero.
             unrecorded_ra = tmpdir / "unrecorded-ra.trace"
             unrecorded_ra.write_text("# init r29=09f00000\n", encoding="ascii", newline="\n")
             recorded_ra = tmpdir / "recorded-ra.trace"
             recorded_ra.write_text("# init r29=09f00000 r31=08812340\n", encoding="ascii", newline="\n")
-            for trace, expected_ra in (("none", "fffffff0"), (str(unrecorded_ra), "fffffff0"),
-                                       (str(recorded_ra), "08812340")):
+            recorded_fcr31 = tmpdir / "recorded-fcr31.trace"
+            recorded_fcr31.write_text("# init r29=09f00000 fcr31=01000003\n", encoding="ascii", newline="\n")
+            for trace, expected_ra, expected_fcr31 in (
+                    ("none", "fffffff0", "00000e00"), (str(unrecorded_ra), "fffffff0", "00000000"),
+                    (str(recorded_ra), "08812340", "00000000"),
+                    (str(recorded_fcr31), "fffffff0", "01000003")):
                 entry_ra = subprocess.run(
-                    [str(exe), "image_entry_ra", str(sample_img), trace, expected_ra],
+                    [str(exe), "image_entry_ra", str(sample_img), trace, expected_ra,
+                     expected_fcr31],
                     capture_output=True, text=True,
                 )
                 self.assertEqual(entry_ra.returncode, 0,
