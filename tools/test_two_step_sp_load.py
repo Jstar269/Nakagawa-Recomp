@@ -1011,7 +1011,7 @@ def _image_of(shapes: dict[str, Shape]
         items += [local(number, item) if isinstance(item, str) else
                   (item[0], local(number, item[1])) if isinstance(item, tuple) else item
                   for item in shape.code]
-        firsts.append(local(number, shape.entries[0]))
+        firsts += [local(number, label) for label in shape.entries[:1]]
         others += [local(number, label) for label in shape.entries]
     items += [word for label in others for word in (_jal(label), _NOP)]      # each is an entry
     labels: dict[str, int] = {}
@@ -1223,6 +1223,99 @@ class StackShapeTests(unittest.TestCase):
                 v0, moved = self.shapes[shape].ends[0]
                 self.assertNotEqual(moved, wrong)
                 self.assertEqual((registers["r2"], registers["r3"]), (v0, _PROBE_SP + wrong))
+
+
+# --- a chain of bodies judges $sp as one body would ----------------------------------------------
+
+def _cut_shapes() -> dict[str, Shape]:
+    """Code that goes to another stack through a register, cut into bodies of their own at every
+    choice of three places by a `j`. "for good": load | move | call | return there, at $sp there.
+    "and back": load | move, call | come back | pop, at the caller's $sp. The other stack lies below
+    F's or above it, and the way back starts from a register or from memory."""
+    shapes = {}
+    for offset, where in ((_BELOW, "below"), (_ABOVE, "above")):
+        load = [*_FRAME, boundary._sw(_SP, 0x14, _S1), boundary._addu(_S0, _SP, 0),
+                boundary._addiu(_T8, _SP, offset), boundary._sw(_T8, 0x10, _S1),
+                boundary._lw(_A1, 0x10, _S1)]
+        move, call = [boundary._addu(_SP, _A1, 0)], [_jal("G"), _NOP]
+        leaf = [boundary._lw(_RA, 0x1C, _S1), boundary._jr(_RA), boundary._addiu(_V0, _V0, 0x3A)]
+        codes = {f"{where}, for good": ((load, move, call, leaf), offset - 0x20)}
+        for back, by in ((boundary._addu(_SP, _S0, 0), "a register"), (boundary._lw(_SP, 0x14, _S1), "memory")):
+            codes[f"{where} and back by {by}"] = ((load, [*move, *call], [back], _epilogue(0x20, 0x3A)), 0)
+        for name, (parts, moved) in codes.items():
+            for places in range(8):
+                cuts = [place for place in (1, 2, 3) if places >> place - 1 & 1]
+                code = list(parts[0])
+                for place in (1, 2, 3):
+                    code += [_j(f"L{place}"), _NOP, f"L{place}"] if place in cuts else []
+                    code += parts[place]
+                shapes[f"{name}, cut at {cuts}"] = Shape(
+                    code, tuple(f"L{place}" for place in cuts), ((0x5A, moved),))
+    return shapes
+
+
+def _chain_shapes() -> dict[str, Shape]:
+    """More chains whose bodies need to know what those before them did to $sp."""
+    shapes = {}
+    for offset, where in ((_BELOW, "below"), (_ABOVE, "above")):
+        # X comes back to exactly F's entry $sp and makes another frame, which P frees.
+        shapes[f"{where}, back to the entry $sp, then a new frame"] = Shape(
+            [boundary._addu(_S0, _SP, 0), *_FRAME, boundary._addiu(_T8, _SP, offset),
+             boundary._sw(_T8, 0x10, _S1), boundary._lw(_A1, 0x10, _S1), _j("X"), _NOP,
+             "X", boundary._addu(_SP, _A1, 0), _jal("G"), _NOP, boundary._addu(_SP, _S0, 0),
+             boundary._addiu(_SP, _SP, -0x20), _j("P"), _NOP, "P", *_epilogue(0x20, 0x3A)],
+            ("X", "P"), ((0x5A, 0),))
+    return shapes
+
+
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated depth probe")
+class ChainTests(unittest.TestCase):
+    """The bodies that a jump joins judge $sp as one body would (handed_sp_state in tools/codegen.py,
+    sr_tail_hand_on and sr_tail_take in src/rt/recomp.h). As for StackShapeTests, the run with every
+    body in the interpreter is what a PSP does, and every tier has to end like it."""
+
+    shapes: dict[str, Shape]
+    words: tuple[int, ...]
+    functions: tuple[int, ...]
+    others: tuple[int, ...]
+    #: The address of each other entry by its label, over all the shapes that have it.
+    labels: dict[str, tuple[int, ...]]
+
+    _runs = StackShapeTests._runs
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.shapes = {**_cut_shapes(), **_chain_shapes()}
+        cls.words, cls.functions, _firsts, cls.others = _image_of(cls.shapes)
+        names = [label for shape in cls.shapes.values() for label in shape.entries]
+        cls.labels = {name: tuple(at for at, label in zip(cls.others[1:], names, strict=True) if label == name)
+                      for name in names}
+
+    def test_a_chain_ends_like_one_body_in_every_tier(self) -> None:
+        expected = self._runs((*self.functions, *self.others))
+        for (name, a0), found in expected.items():
+            with self.subTest(name, a0=a0, interpreted="everything"):
+                v0, moved = self.shapes[name].ends[a0]
+                self.assertGreater(found.pop("interp"), 0)
+                self.assertEqual((found["r2"], found["r3"]), (v0, _PROBE_SP + moved))
+        tiers = {"nothing": ((), ()), "nothing, census": ((), ("--stack-census",)),
+                 "nothing, split": ((), ("--region-split-threshold=0",)),
+                 "nothing, promoted": ((), ("--promote-registers",)),
+                 "F": (self.functions, ()), "F, census": (self.functions, ("--stack-census",)),
+                 **{name: (at, ()) for name, at in self.labels.items()},
+                 **{f"{name}, census": (at, ("--stack-census",)) for name, at in self.labels.items()}}
+        with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+            runs = list(pool.map(lambda tier: self._runs(*tier), tiers.values()))
+        for tier, run in zip(tiers, runs, strict=True):
+            for (name, a0), found in run.items():
+                with self.subTest(name, a0=a0, interpreted=tier):
+                    interpreted, want = found.pop("interp"), dict(expected[name, a0])
+                    if tier.startswith("nothing"):
+                        self.assertEqual(interpreted, 0)
+                    if tier == "nothing, split":
+                        # The entry body is split too, and then gives its $sp back only from below.
+                        del found["r29"], want["r29"]
+                    self.assertEqual(found, want)
 
 
 if __name__ == "__main__":
