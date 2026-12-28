@@ -392,8 +392,8 @@ def plan_function(cg, elf, start, ranges, known, *, resume_owners=None, resumabl
         plan.steps.append(_transfer(cg, elf, ranges, addr, w, ds, word(ds), known, resume_owners,
                                     labels, continuations, dup_slot_skips, symbol, options))
     for target in sorted(set(continuations.values())):
-        boundary = bool(dispatch_boundaries) and target in dispatch_boundaries
-        plan.exits.append(ContinuationExit(target, None if boundary else symbol(target)))
+        dispatched = cg.continuation_is_dispatched(target, known, resume_owners, dispatch_boundaries)
+        plan.exits.append(ContinuationExit(target, None if dispatched else symbol(target)))
     return plan
 
 

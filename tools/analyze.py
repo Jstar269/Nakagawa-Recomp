@@ -981,6 +981,42 @@ def file_backed_exec_ranges(elf):
     return _file_backed_exec_ranges(elf)
 
 
+def is_padding_word(word):
+    """Whether ``word`` is what fills the space after a function: a `nop`, a `break`, or the
+    all-ones word of erased data."""
+    return word in (0x00000000, 0xFFFFFFFF) or word & 0xFC00003F == 0x0000000D
+
+
+def _padding_end(elf, address, ranges):
+    """The first address from ``address`` that holds no padding word, or lies outside ``ranges``."""
+    while in_ranges(address, ranges):
+        raw = elf.read_at_vaddr(address, 4)
+        if raw is None or len(raw) < 4 or not is_padding_word(int.from_bytes(raw, "little")):
+            break
+        address += 4
+    return address
+
+
+def runs_on_into_code(elf, pc):
+    """Whether straight-line code that runs off its section to ``pc`` runs on into code there.
+
+    The bytes are executable (_file_backed_exec_ranges) and hold more than padding: what fills
+    the space before a data section, or before the end of the segment, is no code."""
+    executable = span_index(_file_backed_exec_ranges(elf))
+    end = _padding_end(elf, pc, executable)
+    word = elf.read_at_vaddr(end, 4) if in_ranges(end, executable) else None
+    return word is not None and len(word) == 4
+
+
+def leaves_named_code(elf, source, target):
+    """Whether an edge from ``source`` to ``target`` leaves the named code sections (exec_ranges)."""
+    named = getattr(elf, "_named_code", None)
+    if named is None:  # once per image: the body walk asks for thousands of edges
+        named = span_index(exec_ranges(elf) if getattr(elf, "sections", None) else ())
+        elf._named_code = named
+    return source in named and target not in named
+
+
 def has_import_table(elf):
     """The analyzer's gate for parsing imports: a module-info section, or a stub section
     with relocations. Shared with the import-stub census so the two never disagree."""
@@ -1362,6 +1398,8 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
     # so execution continues after the delay slot; jr and j and an unconditional b end a
     # path (no fall-through), and so does a `bal` that is a jump, not a call (#3585).
     # Conditional branches fork: follow the target and continue past the delay slot.
+    # A path that no transfer ends may run on past the last word of the ranges. Where code that
+    # no section names follows (runs_on_into_code), the next word is a new target, as a jump's is.
     # The range membership tests below run once per traced instruction, so they use an
     # index built once per trace (same answers as in_ranges over the plain list).
     # `walked` is the set of instruction addresses that earlier traces over these same
@@ -1523,7 +1561,7 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
                 # stub merged into the same address range). Continue tracing
                 # so those instructions are covered by this function rather
                 # than detected as a standalone thin stub.
-                nx = elf.read_at_vaddr(pc + 8, 4)
+                nx = elf.read_at_vaddr(pc + 8, 4) if in_ranges(pc + 8, ranges) else None
                 if nx and len(nx) == 4 and int.from_bytes(nx, 'little') == 0x03e00008:
                     pc += 8
                     continue
@@ -1548,6 +1586,10 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
                 pc += 8
                 continue
             pc += 4
+        else:  # no transfer ended the path
+            if not in_ranges(pc, ranges) and pc not in calls and runs_on_into_code(elf, pc):
+                calls.add(pc)
+                new_calls.append(pc)
     return new_calls
 
 
@@ -2844,6 +2886,12 @@ def _entry_after_padding(d, gap):
     return entry
 
 
+def _section_end_padding(d, gap):
+    """The words from ``gap`` to the end of its section when every one is padding, else none."""
+    end = _padding_end(d.elf, gap, d.ranges)
+    return () if in_ranges(end, d.ranges) else range(gap, end, 4)
+
+
 def _fill_gaps(d, pending_tail_calls):
     elf, ranges, noisy, covered, functions = d.elf, d.ranges, d.noisy, d.covered, d.functions
     callable_target, trace, trace_ranges_for_entry = d.callable_target, d.trace, d.trace_ranges_for_entry
@@ -2890,7 +2938,13 @@ def _fill_gaps(d, pending_tail_calls):
                 functions.add(c)
                 if after_padding is not None:
                     functions.add(after_padding)
-                drain_calls(trace(c, ranges))
+                padding = _section_end_padding(d, c)
+                if padding:
+                    # Nothing reaches the padding that ends a section, so it is not traced: it
+                    # would run on (trace_function) and name what follows as code.
+                    covered.update(padding)
+                else:
+                    drain_calls(trace(c, ranges))
                 changed = True
 
 

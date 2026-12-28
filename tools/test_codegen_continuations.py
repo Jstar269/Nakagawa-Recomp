@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import re
+import random
 import sys
 import unittest
 
@@ -1246,6 +1247,130 @@ def first_word_after(text, label):
         if begin:
             return int(begin.group(1), 16)
     return None
+
+
+class SectionedElf(FakeElf):
+    """An executable segment of ``words``, the first ``named`` of them in .text; the rest are in
+    no section, or in the data section ``rest``."""
+
+    def __init__(self, words, named, rest=None):
+        super().__init__({0x1000 + 4 * i: word for i, word in enumerate(words)})
+        self.end = 0x1000 + 4 * named
+        self.segments = [{"type": 1, "flags": 5, "vaddr": 0x1000, "filesz": 4 * len(words)}]
+        self.sections = [{"nm": ".text", "typ": 1, "flags": 6, "addr": 0x1000, "size": 4 * named}]
+        if rest is not None:
+            self.sections.append({"nm": rest, "typ": 1, "flags": 2, "addr": self.end,
+                                  "size": 4 * (len(words) - named)})
+
+
+class RunOffTheNamedCodeTests(unittest.TestCase):
+    """A straight line that runs off the end of .text, F's at 0x1000, into the words after it."""
+
+    LOAD, LEAF = 0x24020001, (0x24420001, 0x03E00008, 0)  # addiu v0, 1; addiu v0, v0, 1; jr ra
+
+    def _flow(self, named, after, *, owned, rest=None, split=False):
+        """F's flow. ``owned`` makes the word after .text an entry in the build's spans."""
+        elf = SectionedElf([*named, *after], len(named), rest)
+        ranges = [(0x1000, elf.end + (4 * len(after) if owned else 0))]
+        known = {0x1000, elf.end} if owned else {0x1000}
+        with region_split_threshold(0 if split else None) as options:
+            flow = codegen.function_flow(elf, 0x1000, ranges, known, options=options)
+            text = "\n".join(codegen.emit_function(elf, 0x1000, ranges, known, options=options))
+        return *flow, text
+
+    def test_every_straight_line_leaves_for_code_that_no_entry_owns(self):
+        # A guest module's build owns its named code alone. The exit is the dispatched TAIL of a `j`
+        # there; before, the body returned to its caller instead.
+        for name, named, owners in (
+                ("word", (self.LOAD,), {0x1000}),
+                ("call", (jal(0x1000), 0), {0x1000}),
+                ("branch", (self.LOAD, bne(4, 0, 0x1004, 0x1000), 0), {0x1004}),
+                ("call with a labelled slot", (bne(4, 0, 0x1000, 0x100C), 0, jal(0x1000), self.LOAD),
+                 {0x1008, 0x100C}),
+                ("branch with a labelled slot",
+                 (bne(4, 0, 0x1000, 0x100C), 0, bne(5, 0, 0x1008, 0x1000), self.LOAD), {0x1008, 0x100C})):
+            for split in (False, True):
+                with self.subTest(name, split=split):
+                    insns, _labels, continuations, text = self._flow(named, self.LEAF, owned=False,
+                                                                     split=split)
+                    end = 0x1000 + 4 * len(named)
+                    self.assertEqual(continuations, dict.fromkeys(owners, end))
+                    self.assertEqual(insns, set(range(0x1000, end, 4)))
+                    self.assertIn(f"{{ uint32_t _t = 0x{end:08x}u; sr_tail_record(s, _t, NULL, ", text)
+
+    def test_what_follows_the_section_is_no_part_of_the_body(self):
+        # Those words may be no code, where the line never gets there: behind a call that does
+        # not return, or a branch that is always taken. F keeps its own translation all the same.
+        for name, named, owners in (
+                ("word", (self.LOAD,), {0x1000}),
+                ("branch", (self.LOAD, bne(4, 0, 0x1004, 0x1000), 0), {0x1004}),
+                ("labelled slot", (bne(4, 0, 0x1000, 0x100C), 0, bne(5, 0, 0x1008, 0x1000), self.LOAD),
+                 {0x1008, 0x100C})):
+            with self.subTest(name):
+                insns, _labels, continuations, text = self._flow(named, (0x00000005,), owned=True)
+                end = 0x1000 + 4 * len(named)
+                self.assertEqual(continuations, dict.fromkeys(owners, end))
+                self.assertNotIn(end, insns)
+                self.assertIn(f"sr_tail_record(s, 0x{end:08x}u, f_{end:08x}, ", text)
+
+    def test_a_body_that_also_branches_there_goes_on_natively(self):
+        named = (bne(5, 0, 0x1000, 0x1010), 0, bne(4, 0, 0x1008, 0x1000), 0)
+        insns, labels, continuations, _text = self._flow(named, self.LEAF, owned=True)
+        self.assertEqual(continuations, {})
+        self.assertIn(0x1010, labels)
+        self.assertEqual(insns, set(range(0x1000, 0x101C, 4)))
+
+    def test_a_branch_inside_the_named_code_keeps_both_ways_native(self):
+        # The word after the slot, 0x1008, is an entry too, but no section ends before it.
+        elf = SectionedElf([bne(4, 0, 0x1000, 0x1014), 0, *self.LEAF, *self.LEAF], 8)
+        insns, _labels, continuations = codegen.function_flow(
+            elf, 0x1000, [(0x1000, 0x1020)], {0x1000, 0x1008})
+        self.assertEqual((insns, continuations), (set(range(0x1000, 0x1020, 4)), {}))
+
+    def test_a_shared_region_keeps_every_exit_of_the_section(self):
+        # Bodies that meet in one region share its walk (#3462). The walk run every time is the
+        # reference: the end of the section may lie in the head of a body or in the region, and
+        # the region may be nothing but the padding before that end.
+        rng = random.Random(6153)
+        plain = (self.LOAD, 0, 0, 0x0000000D, 0x03E00008, 0x0080F809)  # nop, break, jr ra, jalr ra
+        for case in range(400):
+            size = rng.randint(6, 16)
+            named = []
+            for i in range(size):
+                pc, target = 0x1000 + 4 * i, 0x1000 + 4 * rng.randrange(size)
+                named.append(rng.choice((*plain, bne(4, 0, pc, target), 0x10000000 | bne(0, 0, pc, target) & 0xFFFF,
+                                         jal(target), jal(target) - 0x04000000)))  # b; j
+            if case % 2:  # two bodies that branch to one target, the second at the end of .text
+                target = 0x1000 + 4 * rng.randrange(3, size)
+                named[:2] = bne(4, 0, 0x1000, target), 0
+                named += [bne(4, 0, 0x1000 + 4 * size, target), 0]
+            after = rng.choice((self.LEAF, (0, *self.LEAF), (0x00000005,), (0,), ()))
+            elf = SectionedElf([*named, *after], len(named))
+            owned = bool(after) and rng.random() < 0.5
+            ranges = [(0x1000, elf.end + (4 * len(after) if owned else 0))]
+            starts = {0x1000, elf.end - 8, *(0x1000 + 4 * rng.randrange(size) for _ in range(2))}
+            known = starts | ({elf.end} if owned else set())
+            options = codegen.CodegenOptions(region_split_threshold=rng.choice((None, 0, 6)))
+            for reverse in (False, True):
+                regions = codegen._Regions()
+                for start in sorted(starts, reverse=reverse):
+                    with self.subTest(case=case, reverse=reverse, start=hex(start)):
+                        insns, labels, exits = codegen.function_flow(elf, start, ranges, known, options=options,
+                                                                     regions=regions)
+                        self.assertEqual((set(insns), labels, exits),
+                                         codegen.function_flow(elf, start, ranges, known, options=options))
+
+    def test_a_line_that_runs_off_into_no_code_keeps_its_text(self):
+        # The end of the segment, a data section, padding before either, or a body of nothing but
+        # the padding that ends .text, which no function runs.
+        for name, named, after, rest in (
+                ("the end", (self.LOAD,), (), None), ("data", (self.LOAD,), self.LEAF, ".rodata"),
+                ("padding", (self.LOAD,), (0, 0x0000000D), None),
+                ("a padding body", (0, 0x0000000D), self.LEAF, None)):
+            with self.subTest(name):
+                _insns, _labels, continuations, text = self._flow(named, after, owned=False, rest=rest)
+                self.assertEqual(continuations, {})
+                self.assertNotIn("sr_tail_record", text)
 
 
 class EntryOnDelaySlotTests(unittest.TestCase):

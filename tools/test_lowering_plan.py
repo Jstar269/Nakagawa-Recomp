@@ -298,6 +298,13 @@ class TransferBoundaryEvidenceTests(unittest.TestCase):
         self.assertEqual(self.plan(words, known={0x1000, target}, dispatch_boundaries={0x1040}).exits,
                          [P.ContinuationExit(target, "f_00001004")])
 
+    def test_a_line_that_runs_off_the_spans_into_code_exits_by_its_address(self):
+        elf = FakeElf({0x1000: 0x24020001, 0x1004: JR_RA, 0x1008: NOP})
+        elf.segments = [{"type": 1, "flags": 5, "vaddr": 0x1000, "filesz": 12}]
+        plan = P.plan_function(codegen, elf, 0x1000, [(0x1000, 0x1004)], {0x1000})
+        self.assertEqual(plan.steps[-1], P.FallInto(0x1004))
+        self.assertEqual(plan.exits, [P.ContinuationExit(0x1004, None)])
+
     def test_branch_displacement_with_jr_function_bits_stays_a_branch(self):
         words = {0x1000: 0x14850008, 0x1004: NOP, 0x1008: JR_RA, 0x100C: NOP,
                  0x1024: JR_RA, 0x1028: NOP}  # bne a0, a1, 0x1024

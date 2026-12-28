@@ -15,8 +15,8 @@ The fixtures run through the depth probe of tools/test_dispatch_call_boundary.py
 compiled and run natively, and with one body left to the interpreter (`--omit-aot`). A mutant
 is applied to a scratch copy of its source, never to the checkout.
 
-RareShapeTests runs three rare shapes of code translated and in the interpreter, and compares
-every register at the end (#5961).
+RareShapeTests runs rare shapes of code translated and in the interpreter, and compares every
+register at the end (#5961), or the name both stop by.
 """
 
 from __future__ import annotations
@@ -524,19 +524,67 @@ def _branch_out_of_the_named_code(branch: int, taken_from: int) -> tuple[tuple[i
     return words, (x - boundary._PROBE_BASE) // 4, x
 
 
+#: How a straight line runs off the end of the .text section (_runs_off_the_named_code).
+_WAYS_OFF = ("word", "call", "branch", "likely", "slot", "labelled slot", "later block")
+#: SPECIAL function 0x05: no instruction (analyze.reserved_encoding).
+_RESERVED = 0x00000005
+
+
+def _runs_off_the_named_code(way: str, after: tuple[int, ...] | None = None
+                             ) -> tuple[tuple[int, ...], int, int]:
+    """F sets up its frame, v0 = 0x20, and its straight line runs off the end of the .text
+    section to X, executable words that nothing else names; the words, how many of them .text
+    names, and X. X takes the frame down and returns, v0 = 0x5A, unless ``after`` is given.
+
+    ``way`` is what ends .text: a plain "word", a "call" that returns to X, a "branch" that a0 =
+    0 does not take or a "likely" one, a branch whose "slot" stands after the section, a branch
+    whose "labelled slot" F also jumps to, or a word in a body that owns a "later block" after X
+    (a0 not 0 goes there, v0 = 0x7F)."""
+    def branch(here: int, target: int, op: int = 0x05) -> int:                 # bne a0, $zero
+        return boundary._i(op, 4, 0, (target - here - 4) >> 2)
+
+    load, half = boundary._addiu(_V0, 0, 0x20), boundary._addiu(_V0, _V0, 0x10)
+    named = {
+        "word": [load, _NOP],
+        "call": [boundary._beq(0, 0, 0x1018, 0x1028), _NOP,
+                 boundary._jr(_RA), load,                                      # 0x1020 the callee
+                 boundary._jal(0x1020), _NOP],
+        "branch": [load, branch(0x101C, 0x1018), _NOP],
+        "likely": [load, branch(0x101C, 0x1018, 0x15), boundary._addiu(_V0, 0, 0x7F)],
+        "slot": [boundary._addiu(_V0, 0, 0x10), branch(0x101C, 0x1018)],
+        "labelled slot": [boundary._addiu(_V0, 0, 0x10), branch(0x101C, 0x1028, 0x04), _NOP,
+                          branch(0x1024, 0x1018, 0x04), half],
+        "later block": [branch(0x1018, 0x1034), _NOP, load],
+    }[way]
+    leave = [boundary._lw(_RA, 0x1C, _SP), boundary._addiu(_V0, _V0, 0x3A),
+             boundary._jr(_RA), boundary._addiu(_SP, _SP, 0x20)]
+    body = [boundary._addiu(_SP, _SP, -0x20), boundary._sw(_RA, 0x1C, _SP), *named]  # 0x1010 F
+    slot = [half] if way == "slot" else []
+    later = [boundary._lw(_RA, 0x1C, _SP), boundary._addiu(_V0, 0, 0x7F), *leave[2:]]
+    text_words = 4 + len(body)
+    words = boundary._probe_program([*body, *slot, *(leave if after is None else after),
+                                     *(later if way == "later block" else [])])
+    return words, text_words, boundary._PROBE_BASE + 4 * (text_words + len(slot))
+
+
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated depth probe")
 class RareShapeTests(unittest.TestCase):
-    """Three rare shapes of code, each translated and in the interpreter (#5961)."""
+    """Rare shapes of code, each translated and in the interpreter (#5961)."""
 
-    def _registers(self, words: tuple[int, ...], a0: int, codegen_args: tuple[str, ...] = (),
-                   text_words: int | None = None) -> dict[str, int]:
-        """r0..r31, hi and lo at the end of a run, and how many instructions it interpreted."""
+    def _run(self, words: tuple[int, ...], a0: int, codegen_args: tuple[str, ...] = (),
+             text_words: int | None = None) -> tuple[int, str, dict[str, int]]:
+        """A run's exit status, its output and what it printed of the registers."""
         with scratch_dir.TemporaryDirectory(prefix="rare_shape_") as tmp:
             exe, output = boundary._build_depth_probe(
                 words, Path(tmp), codegen_args=codegen_args, text_words=text_words)
             if exe is None:
                 self.fail(f"BUILD_FAILED\n{output}")
-            rc, output, fields = boundary._run_depth_probe(exe, a0)
+            return boundary._run_depth_probe(exe, a0)
+
+    def _registers(self, words: tuple[int, ...], a0: int, codegen_args: tuple[str, ...] = (),
+                   text_words: int | None = None) -> dict[str, int]:
+        """r0..r31, hi and lo at the end of a run, and how many instructions it interpreted."""
+        rc, output, fields = self._run(words, a0, codegen_args, text_words)
         self.assertEqual(rc, 0, output)
         return {name: fields[name] for name in
                 ("interp", "hi", "lo", *(f"r{r}" for r in range(32)))}
@@ -620,6 +668,47 @@ class RareShapeTests(unittest.TestCase):
             with self.subTest(name):
                 words, text_words, x = _branch_out_of_the_named_code(branch, 0)
                 self._assert_as_interpreted(words, (x,), 0x5A, _PROBE_SP, text_words=text_words)
+
+    def test_code_that_runs_off_the_named_sections_goes_on(self) -> None:
+        # Translated, F used to return to its caller at the end of .text with v0 = 0x20, or go on
+        # in a later block of its own (v0 = 0x7F). Interpreted, it stopped there.
+        for way in _WAYS_OFF:
+            with self.subTest(way):
+                words, text_words, x = _runs_off_the_named_code(way)
+                self._assert_as_interpreted(
+                    words, (x,), 0x5A, _PROBE_SP, text_words=text_words,
+                    also={"word": (("--stack-census",),),
+                          "branch": (("--region-split-threshold=0",),)}.get(way, ()))
+        for way, v0 in (("labelled slot", 0x5A), ("later block", 0x7F)):
+            with self.subTest(way, a0=1):
+                words, text_words, x = _runs_off_the_named_code(way)
+                self._assert_as_interpreted(words, (x,), v0, _PROBE_SP, a0=1, text_words=text_words)
+
+    def test_code_that_runs_off_the_named_sections_into_no_code_stops_by_name(self) -> None:
+        # The words after .text hold a reserved encoding, so the analysis withdraws them. The
+        # translated body used to return to its caller there.
+        for way in ("word", "call", "branch"):
+            words, text_words, _x = _runs_off_the_named_code(way, (_RESERVED, _NOP))
+            for codegen_args in ((), (_F,)):
+                with self.subTest(way, codegen_args=codegen_args):
+                    rc, output, _fields = self._run(words, 0, codegen_args, text_words)
+                    self.assertNotEqual(rc, 0, output)
+                    self.assertIn("SEMANTIC_BOUNDARY: incomplete-executable-span", output)
+
+    def test_a_guest_module_that_runs_off_its_named_sections_stops_as_a_jump_there_does(self) -> None:
+        # A build owns only the named code of a guest module, so a `j` out of it stops by name.
+        base = 0x2000
+        load, leave = boundary._addiu(_V0, 0, 0x20), (boundary._addiu(_V0, _V0, 0x3A), boundary._jr(_RA), _NOP)
+        caller = boundary._probe_program([boundary._ori(_T9, 0, base), boundary._jr(_T9), _NOP])
+        for way, named in (("j", (load, boundary._j(base + 0xC), _NOP)), ("word", (load, _NOP)),
+                           ("branch", (load, boundary._i(0x05, 4, 0, -2), _NOP))):
+            with self.subTest(way), scratch_dir.TemporaryDirectory(prefix="rare_shape_module_") as tmp:
+                module = Path(tmp) / "module.elf"
+                boundary._write_minimal_elf(module, (*named, *leave), base=base, exported_entries=(base,),
+                                            text_words=len(named))
+                rc, output, _fields = self._run(caller, 0, (f"--extra-elf={module}@0x{base:x}",))
+                self.assertNotEqual(rc, 0, output)
+                self.assertIn("SEMANTIC_BOUNDARY: incomplete-executable-span", output)
 
 
 if __name__ == "__main__":

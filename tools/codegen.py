@@ -42,8 +42,8 @@ from analyze import (
     canonical_cfg_gate, canonical_cfg_json, canonical_cfg_report,
     check_code_overlay, code_overlay_elf, code_overlay_layout, data_section_words,
     is_code_overlay, is_fixed_overlay, static_coverage, branch_kind, BRANCH_UNCOND,
-    is_cond_branch, is_jal_pc_read, merge_spans, reserved_encoding, seeds_in_analysis,
-    spans_without, _gpr_writes,
+    is_cond_branch, is_jal_pc_read, is_padding_word, leaves_named_code, merge_spans,
+    reserved_encoding, runs_on_into_code, seeds_in_analysis, spans_without, _gpr_writes,
 )
 from codegen_hst_stubs import HST_CUSTOM_STUBS
 from host_stubs import HST_SIMPLE_STUBS
@@ -4771,7 +4771,8 @@ class _Regions:
         # A final delay slot enters the set without a budget check.
         if budget is not None and len(head) + region.checked > budget:
             raise _WalkBudgetExceeded
-        # Neither a labelled slot nor a frame edge may straddle the join.
+        # Neither a labelled slot nor a frame edge may straddle the join. Nor may the head's own
+        # section end, which is an edge already: its next word would belong to this body.
         if start - 4 in region.words or start - 8 in region.words or max(head) + 4 in region.words:
             return None
         _, labels, continuations = region.flow
@@ -4927,6 +4928,11 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
     # copied the next function's code, never run from this entry, into every body (#1730).
     # A `bal` that is a jump, not a call, is always taken too: the words after its slot are
     # the data its target reads through $ra, translated as code before #3585.
+    #
+    # A straight line may also run off the end of the code the build owns, past a plain word,
+    # a call or a branch not taken. Where code goes on there (runs_on_into_code), the body
+    # leaves for it as a `j` there would: a TAIL that runs it or stops by name, never a return
+    # to the caller.
     continuations = {}
     # Delay slots of transfers that never fall through (j, jr, jalr $zero, `b`). A
     # branch may also land on such a slot: on that path the slot is an ordinary
@@ -4959,17 +4965,21 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
         owner = resume_owners.get(target_pc)
         return owner is not None and start not in (owner, target_pc)
 
+    def leave_body(owner, next_pc):
+        previous = continuations.setdefault(owner, next_pc)
+        if previous != next_pc:
+            raise AssertionError(
+                f"conflicting continuation at 0x{owner:08x}: "
+                f"0x{previous:08x} vs 0x{next_pc:08x}"
+            )
+
     def stop_at_continuation(owner, next_pc):
         if is_entry_boundary(next_pc):
-            previous = continuations.setdefault(owner, next_pc)
-            if previous != next_pc:
-                raise AssertionError(
-                    f"conflicting continuation at 0x{owner:08x}: "
-                    f"0x{previous:08x} vs 0x{next_pc:08x}"
-                )
+            leave_body(owner, next_pc)
             return True
         return False
 
+    section_ends = []  # (branch, next word) where an unsplit body's branch ends the named code
     stack = [start] if region is None else region.stack.copy()
     if region is not None:
         # Preserve insertion order: computed jumps visit labels in set order.
@@ -4979,7 +4989,7 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
         if regions is not None and insns:
             if labels.isdisjoint(insns):
                 joined = regions.join(elf, start, ranges, known, resume_owners, dispatch_boundaries,
-                                      split, budget, stack, insns, continuations)
+                                      split, budget, stack, insns, continuations | dict(section_ends))
                 if joined is not None:
                     return joined
             regions = None
@@ -4991,13 +5001,15 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
             seen.discard(pc)
         elif pc in seen and continuations.get(pc - 4) == pc + 4:
             # A label on the delay slot of a transfer whose fall-through stopped at another
-            # entry (jal, a linked call, a split conditional branch). The transfer marked the
-            # slot seen without walking it, so the labelled copy takes the same continuation
-            # edge: after the slot, control goes on into that entry, not into whatever block
-            # the address order puts next.
-            stop_at_continuation(pc, pc + 4)
+            # entry (jal, a linked call, a split conditional branch) or ran off the build's code.
+            # The transfer marked the slot seen without walking it, so the labelled copy takes
+            # the same continuation edge: after the slot, control goes on there, not into
+            # whatever block the address order puts next.
+            leave_body(pc, pc + 4)
             continue
+        owner = None  # the last word walked, whose straight line the loop below follows
         while in_ranges(pc, ranges) and pc not in seen:
+            owner = pc
             seen.add(pc)
             insns.add(pc)
             if budget is not None:
@@ -5085,11 +5097,30 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                 pc += 8
                 if split and stop_at_continuation(pc - 8, pc):
                     break
+                if not split and is_entry_boundary(pc) and leaves_named_code(elf, pc - 8, pc):
+                    section_ends.append((pc - 8, pc))
+                    break
                 continue
             next_pc = pc + 4
             if stop_at_continuation(pc, next_pc):
                 break
             pc = next_pc
+        else:  # no transfer ended the line
+            # A body of padding alone is what ends a section: no function runs on there, and the
+            # analysis takes it for no evidence of code (_section_end_padding). A shared region is
+            # never the whole body: a branch or a jump of each head leads there.
+            if (owner is not None and not in_ranges(pc, ranges) and runs_on_into_code(elf, pc)
+                    and (region is not None
+                         or not all(is_padding_word(read32(elf, addr) or 0) for addr in insns))):
+                leave_body(owner, pc)
+    for owner, next_pc in section_ends:
+        # The entry after the section keeps its words to itself: they may be no code, where the
+        # line never gets there, and would make this body untranslatable. A body that also
+        # branches there owns them, as any branch target.
+        if next_pc not in insns:
+            leave_body(owner, next_pc)
+            if owner + 4 in labels:  # the slot is a word of its own too, and goes on there
+                leave_body(owner + 4, next_pc)
     return insns, labels, continuations
 
 # ---- Unverified VFPU forms in a title's translation (#1877) ------------------------------
@@ -6177,6 +6208,13 @@ def _emit_control_transfer(ctx, out, consumed, addr, w):
         _emit_conditional_branch(ctx, out, addr, w, ds, dsw)
 
 
+def continuation_is_dispatched(target, known, resume_owners, dispatch_boundaries):
+    """Whether a continuation of a body has no native body to go on in: an omitted or withdrawn
+    address, or code outside the build's spans that no entry owns (_walk_body)."""
+    return bool(dispatch_boundaries and target in dispatch_boundaries) or (
+        target not in known and target not in resume_owners)
+
+
 def _emit_continuation_blocks(ctx, out):
     """The blocks that continue a body past a synthetic boundary, after the sorted words."""
     resume_owners, dispatch_boundaries, continuations = ctx.resume_owners, ctx.dispatch_boundaries, ctx.continuations
@@ -6187,7 +6225,7 @@ def _emit_continuation_blocks(ctx, out):
     out.append("    goto _sr_fallthrough_return;")
     for target in sorted(set(continuations.values())):
         out.append(f"  _sr_cont_{target:08x}: ;")
-        if dispatch_boundaries and target in dispatch_boundaries:
+        if continuation_is_dispatched(target, ctx.known, resume_owners, dispatch_boundaries):
             # An omitted address remains a guest execution boundary even when a
             # separate discovery anchor reaches it by linear fall-through. There
             # is no native symbol to call, and this edge is a tail-shaped transfer:
