@@ -759,6 +759,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     gutter = width < NK_UI_NARROW_WIDTH ? NK_UI_GUTTER_NARROW : NK_UI_GUTTER;
     aside = (width - 2.0f * gutter - NK_UI_DETAIL_GAP) * 0.45f;
+    if (nk_ui_bar_status(ui)->compact && aside > 320.0f) aside = 320.0f;
     if (aside > NK_UI_DETAIL_ASIDE_WIDTH) aside = NK_UI_DETAIL_ASIDE_WIDTH;
     aside = (float)(int)aside;
 

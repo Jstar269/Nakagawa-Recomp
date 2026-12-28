@@ -83,7 +83,11 @@ static const NkUiTypeSpec g_type_scale[NK_UI_TYPE_COUNT] = {
     {NK_UI_FONT_MONO_MEDIUM, 11, 0.06f, 14.0f},    /* label-s */
     {NK_UI_FONT_MONO_MEDIUM, 11, 0.12f, 14.0f},    /* eyebrow */
     {NK_UI_FONT_MONO_MEDIUM, 10, 0.08f, 12.0f},    /* micro */
-    {NK_UI_FONT_MONO, 12, 0.0f, 16.0f}             /* data */
+    {NK_UI_FONT_MONO, 12, 0.0f, 16.0f},            /* data */
+    {NK_UI_FONT_MONO_MEDIUM, 17, 0.06f, 22.0f},
+    {NK_UI_FONT_MONO_MEDIUM, 20, 0.06f, 24.0f},
+    {NK_UI_FONT_DISPLAY_BOLD, 20, 0.06f, 24.0f},
+    {NK_UI_FONT_DISPLAY_BOLD, 24, 0.06f, 28.0f}
 };
 
 NkUiTextStyle nk_ui_type(NkUiTypeRole role, uint32_t rgba) {

@@ -117,6 +117,10 @@ letter-spacing (it follows every character).
 | `LABEL_S` | Geist Mono Medium, caps | 11 / 14 | 0.06em | chips, card meta rows |
 | `EYEBROW` | Geist Mono Medium, caps, `muted` | 11 / 14 | 0.12em | section headers |
 | `MICRO` | Geist Mono Medium, caps | 10 / 12 | 0.08em | badges over art |
+| `TAB` | Geist Mono Medium | 17 / 22 | 0.06em | compact top bar tab |
+| `TAB_WIDE` | Geist Mono Medium | 20 / 24 | 0.06em | compact top bar tab |
+| `BRAND` | Chakra Petch Bold | 20 / 24 | 0.06em | compact top bar wordmark |
+| `BRAND_WIDE` | Chakra Petch Bold | 24 / 28 | 0.06em | compact top bar wordmark |
 | `DATA` | Geist Mono | 12 / 16 | 0 | disc IDs, figures, paths |
 
 Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sentence case in data.
@@ -325,11 +329,21 @@ not from constants. At a larger text size:
   a game's page shows varies (#2245); the screen tests check that its fullest form scrolls at 1280x720 with the
   prompt bar whole.
 
-The launcher offers it as Settings > Accessibility > Text size; the in-game overlay stays at 100%. The launcher's
-screens are laid out on at least its
-1280 x 720 design size (`NkUiViewport.min_logical_w` / `min_logical_h`): a smaller window, down to the 960 x 540
-minimum, lowers the density so the same layout is drawn smaller, instead of pushing buttons and the prompt bar off
-the window. A larger window keeps its density and gains room. The window here is its safe area
+The launcher offers Text size under Settings > Accessibility. The in-game overlay stays at 100%.
+
+The launcher checks the device and window each frame, including after a display or scale change.
+`player_ui_compact` uses window pixels divided by display scale, before Interface size.
+
+- Roomy starts at 1280 x 720. Desktop windows keep this layout even when they shrink. A larger window
+  keeps its density and gains room. A phone or tablet with at least 1280 x 720 dp also uses Roomy.
+- Compact starts at 960 x 540. TVs and smaller touch windows use it. A handheld uses it until the
+  window fits Roomy and exceeds 1280 dp wide, which we treat as a docked monitor. Automatic fits the
+  page to the safe area. Interface size can set the density in either layout up to the page limit.
+- Compact cards start at 196 px. Names take one line with an ellipsis. After the heading, bars and demos,
+  the art takes the remaining height in two rows. At 960 x 540 there are four columns, at 960 x 720 three,
+  and at 1200 x 540 five. Larger text can cost a row or column.
+
+The window used for layout is its safe area
 (`SDL_GetWindowSafeArea`, `player_ui_safe_pixel_rect`): on Android the app draws edge to edge, so the launcher lays
 out and draws inside the area the system bars, the gesture-navigation insets and a display cutout leave, and pointer
 positions are taken from that area's corner (`nk_ui_sdl_input_set_event_origin`). The page colour still fills the
@@ -436,7 +450,7 @@ size, scaled up with a linear filter, and keep the frame until the command chang
 | Badge | `nk_ui_badge` | 20 px on `art_scrim`, radius 4, `MICRO` |
 | Eyebrow | `nk_ui_eyebrow` | `EYEBROW`; names a section or a card |
 | Card | `nk_ui_card_begin` | `surface_raised`, `line`, radius 12, 16/20 px padding |
-| Top bar | `nk_ui_top_bar` | N1 mark (28 px) and wordmark; section tabs in `LABEL` with a 3 px accent rule under the active one; input chip on the right (dot in `ready` for a controller) |
+| Top bar | `nk_ui_top_bar` | Roomy has a 28 px mark, wordmark, `LABEL` tabs and an input chip. Compact has larger tabs and shows battery and time. |
 | Prompt bar | `nk_ui_prompt_bar` | `surface_raised`; an optional hint in `CAPTION` `muted` on the left, used only for a screen-specific tip (never a standing disclaimer); glyph (24 px, current prompt style) + `LABEL` per action on the right, 18 px apart |
 | Vector art | `nk_ui_shapes` | rects, circles and convex polygons in a view box, fitted and centred; used for the N1 mark, the showcase demos' pictures and icons |
 
@@ -515,6 +529,17 @@ and named once in the log (`GAME_MUSIC_DAMAGED`, `GAME_MUSIC_NO_DEVICE`) by its 
 Only actions the screen handles appear in its prompt bar.
 
 ## Screens
+
+### Top bar
+
+Compact uses a 30 px mark, 20 px name and 17 px tabs with 22 px on each side. From 1200 px wide
+these become 34, 24, 20 and 26 px. When space runs short the name goes first, then the clock, then
+the battery number. The prompt bar shows the input device.
+
+A running build adds a ring before the input chip or battery. It shows the percentage when known
+and opens the queue. Only the ring takes focus among the readings. Compact checks battery power
+at most every 30 seconds, shows charging and leaves out a missing battery. The clock uses the
+system clock format and changes only on the minute.
 
 ### Library (C5, built)
 
@@ -1106,8 +1131,8 @@ A warning about the settings file or the launcher window (#4796) shows on every 
 (#4797). On Android the online options name Online play ONLINE PLAY (EXPERIMENTAL) (#5043); a server host too wide
 for the button beside that name goes into the row's sentence.
 ACCESSIBILITY (#1739) has four settings plus Theme where available. Each has a button that steps through its values beside a
-sentence saying what it does and what Windows asks for now: INTERFACE SIZE (Automatic follows the display scale, or
-100, 125, 150 or 200%; a larger size needs a window large enough for the 1280 x 720 layout at that size), TEXT SIZE
+sentence saying what it does and what Windows asks for now: INTERFACE SIZE (Automatic,
+100, 125, 150 or 200%, limited by the room for the chosen layout), TEXT SIZE
 (Standard, Large or Larger: 100, 125 or 150% type, with controls and the layout's spacing kept, in any window), HIGH
 CONTRAST and REDUCE MOTION (Automatic, On or Off; Automatic follows Windows' contrast themes and Animation effects,
 and Android's Remove animations,
@@ -1983,7 +2008,11 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "LABEL_S", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 11, "line_px": 14, "tracking_em": 0.06, "wraps": false, "role": "chips, card meta rows, small buttons"},
     {"name": "EYEBROW", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 11, "line_px": 14, "tracking_em": 0.12, "wraps": false, "role": "section headers"},
     {"name": "MICRO", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 10, "line_px": 12, "tracking_em": 0.08, "wraps": false, "role": "badges and notes over art"},
-    {"name": "DATA", "font": "NK_UI_FONT_MONO", "size_px": 12, "line_px": 16, "tracking_em": 0, "wraps": false, "role": "disc IDs, figures, paths, log lines"}
+    {"name": "DATA", "font": "NK_UI_FONT_MONO", "size_px": 12, "line_px": 16, "tracking_em": 0, "wraps": false, "role": "disc IDs, figures, paths, log lines"},
+    {"name": "TAB", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 17, "line_px": 22, "tracking_em": 0.06, "wraps": false, "role": "compact top bar tab"},
+    {"name": "TAB_WIDE", "font": "NK_UI_FONT_MONO_MEDIUM", "size_px": 20, "line_px": 24, "tracking_em": 0.06, "wraps": false, "role": "compact top bar tab"},
+    {"name": "BRAND", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 20, "line_px": 24, "tracking_em": 0.06, "wraps": false, "role": "compact top bar wordmark"},
+    {"name": "BRAND_WIDE", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 24, "line_px": 28, "tracking_em": 0.06, "wraps": false, "role": "compact top bar wordmark"}
   ],
   "backgrounds": [
     {"name": "ground", "colour": "surface", "role": "the page, and ground-filled boxes inside cards"},

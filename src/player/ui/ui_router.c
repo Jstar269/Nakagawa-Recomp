@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 #include "player_ui_nk.h"
+#include "../player_state.h"
 #include "nk_ui_widgets.h"
 #include "nk_ui_text.h"
 
@@ -260,6 +261,23 @@ NkUiPixelRect player_ui_safe_pixel_rect(int window_w, int window_h, int pixel_w,
     safe.y1 = player_ui_safe_edge(safe_points.y1, window_h, pixel_h, false);
     if (safe.x1 <= safe.x0 || safe.y1 <= safe.y0) return whole;
     return safe;
+}
+
+/* A Deck reports the same form in its dock. Treat a wider workspace as a monitor. */
+bool player_ui_compact(int form, float width_dp, float height_dp) {
+    bool small = width_dp < PLAYER_UI_DESIGN_WIDTH || height_dp < PLAYER_UI_DESIGN_HEIGHT;
+    return form == NK_DEVICE_TV || (form == NK_DEVICE_PHONE_OR_TABLET && small) ||
+           (form == NK_DEVICE_HANDHELD && (small || width_dp <= PLAYER_UI_DESIGN_WIDTH));
+}
+
+void player_ui_fit_viewport(NkUiViewport *viewport, bool compact) {
+    viewport->min_logical_w = compact ? 960 : PLAYER_UI_DESIGN_WIDTH;
+    viewport->min_logical_h = compact ? 540 : PLAYER_UI_DESIGN_HEIGHT;
+    if (compact) {
+        float x = viewport->pixel_w / viewport->min_logical_w;
+        float y = viewport->pixel_h / viewport->min_logical_h;
+        viewport->display_scale = x < y ? x : y;
+    }
 }
 
 PlayerUiActionKind player_ui_top_bar(NkUi *ui, NkUiId id, PlayerUiRoute active) {

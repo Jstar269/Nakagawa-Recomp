@@ -522,6 +522,7 @@ typedef struct {
     size_t page_index;
     size_t page_size;
     size_t columns;
+    float card_height; /* zero for the roomy grid */
     size_t selected_index;
     float logical_width;
     const char *page_label;
@@ -1756,6 +1757,7 @@ enum {
     PLAYER_UI_ID_QUIT_LAYER = 0x0F04u,
     PLAYER_UI_ID_QUIT_NOTICE = 0x0F05u,
     PLAYER_UI_ID_QUIT_TEXT = 0x0F06u,
+    PLAYER_UI_ID_BUILD_RING = 0x0F07u,
     PLAYER_UI_ID_ABOUT_NOTICES = 0x3001u,
     PLAYER_UI_ID_ABOUT_LOVE_ALL = 0x3002u,         /* About's Love All, once the code is found */
     PLAYER_UI_ID_LOVE_ALL_BACK = 0x3003u,          /* Love All's Back */
@@ -2036,10 +2038,15 @@ size_t player_ui_library_page_size(float logical_width, float logical_height,
    height from the grid's. */
 size_t player_ui_library_page_size_with_demos(float logical_width, float logical_height,
                                               size_t demo_count, size_t *columns_out);
+void player_ui_fit_viewport(NkUiViewport *viewport, bool compact);
+bool player_ui_compact(int form, float width_dp, float height_dp);
+
 /* Any of those at a text scale (nk_ui_text_scale_for_viewport): the functions
    above are 1, the design text size. A larger text size widens the narrowest
    card and makes cards, the heading row and TEST THIS PC taller, so a page
    holds fewer cards. `finding` is the find box's page; it ignores demo_count. */
+size_t player_ui_library_grid_size(float width, float height, bool finding, size_t demos,
+                                   float text_scale, bool compact, size_t *columns, float *card_height);
 size_t player_ui_library_page_size_at(float logical_width, float logical_height,
                                       float text_scale, bool finding, size_t demo_count,
                                       size_t *columns_out);

@@ -186,6 +186,10 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
     float name_width = rows->name_width;
     bool pressed = false;
     row.align_y = NK_UI_ALIGN_CENTER;
+    if (nk_ui_bar_status(ui)->compact && value != NULL && nk_ui_text_scale(ui) > 1.0f) {
+        row.direction = NK_UI_LAYOUT_COLUMN;
+        name_width = rows->row_width;
+    }
     if (!nk_ui_begin_container(ui, base, &row, NULL)) return false;
     if (value == NULL) {
         /* A switch leaves most of its cell empty: a name too long for the names' column takes
@@ -889,8 +893,11 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                &text);
                 }
                 if (!model->update_distrusted && model->update_page_url && model->update_page_url[0]) {
-                    nk_ui_text_role(ui, SET_ID_TEXT + 0xD5u, model->update_page_url,
-                                    NK_UI_TYPE_CAPTION, theme->dim);
+                    if (nk_ui_bar_status(ui)->compact)
+                        settings_update_text(ui, SET_ID_TEXT + 0xD5u, model->update_page_url,
+                                             nk_ui_type(NK_UI_TYPE_CAPTION, theme->dim), text_width);
+                    else nk_ui_text_role(ui, SET_ID_TEXT + 0xD5u, model->update_page_url,
+                                         NK_UI_TYPE_CAPTION, theme->dim);
                 }
                 if (!model->update_has_zip) {
                     (void)snprintf(line, sizeof(line),
@@ -2427,12 +2434,14 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
         for (int i = 0; i < PLAYER_UI_ENHANCED_GROUP_COUNT; ++i) {
             const char *label = player_ui_enhanced_group_label((PlayerUiEnhancedGroup)i);
             strip += ceilf(nk_ui_text_width(ui, nk_ui_caps(ui, label), &tab)) +
-                     2.0f * NK_UI_SPACE_3 + (i > 0 ? NK_UI_SPACE_1 : 0.0f);
+                     2.0f * (nk_ui_bar_status(ui)->compact ? NK_UI_SPACE_1 : NK_UI_SPACE_3) +
+                     (i > 0 ? NK_UI_SPACE_1 : 0.0f);
         }
         if (inner - detail_width - NK_UI_SPACE_4 < strip) {
             detail_width = floorf(inner - NK_UI_SPACE_4 - strip);
         }
-        if (detail_width < floorf(inner * 0.24f)) detail_width = floorf(inner * 0.24f);
+        if (!nk_ui_bar_status(ui)->compact && detail_width < floorf(inner * 0.24f))
+            detail_width = floorf(inner * 0.24f);
     }
     left_width = inner - detail_width - NK_UI_SPACE_4;
     row_width = left_width - 2.0f * ENHANCED_BOX_PAD - 2.0f * ENHANCED_LIST_PAD -

@@ -111,6 +111,16 @@ final class NakagawaHost {
             DisplayCutout cutout = insets.getDisplayCutout();
             sCutoutInsets = cutout == null ? 0 : packInsets(cutout.getSafeInsetLeft(),
                     cutout.getSafeInsetTop(), cutout.getSafeInsetRight(), cutout.getSafeInsetBottom());
+            // SDL counts the gesture area even with the bars hidden. Keep the cutout.
+            if (getContext() instanceof LauncherActivity
+                    && !insets.isVisible(WindowInsets.Type.statusBars())
+                    && !insets.isVisible(WindowInsets.Type.navigationBars())) {
+                insets = new WindowInsets.Builder(insets)
+                        .setInsets(WindowInsets.Type.systemGestures()
+                                | WindowInsets.Type.mandatorySystemGestures()
+                                | WindowInsets.Type.tappableElement(), android.graphics.Insets.NONE)
+                        .build();
+            }
             return super.onApplyWindowInsets(v, insets);
         }
 

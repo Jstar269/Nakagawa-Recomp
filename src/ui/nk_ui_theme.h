@@ -164,6 +164,10 @@ typedef enum {
     NK_UI_TYPE_EYEBROW,        /* Geist Mono 500 11, caps, +0.12em: section headers */
     NK_UI_TYPE_MICRO,          /* Geist Mono 500 10, caps, +0.08em: art badges */
     NK_UI_TYPE_DATA,           /* Geist Mono 400 12/16: disc IDs, figures */
+    NK_UI_TYPE_TAB,
+    NK_UI_TYPE_TAB_WIDE,
+    NK_UI_TYPE_BRAND,
+    NK_UI_TYPE_BRAND_WIDE,
     NK_UI_TYPE_COUNT
 } NkUiTypeRole;
 

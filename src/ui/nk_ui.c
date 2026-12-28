@@ -148,6 +148,7 @@ struct NkUi {
     NkUiTheme theme;
     NkUiTextBackend text;
     NkUiViewport viewport;
+    NkUiBarStatus bar;
     NkUiScale scale;
     float text_scale;           /* viewport.text_size_pct / 100: type only, over the density */
     NkUiPrefs prefs;
@@ -1165,7 +1166,7 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
     }
     if ((flags & NK_UI_BUTTON_LARGE) != 0u) {
         height = NK_UI_CONTROL_HEIGHT_LARGE;
-        padding = primary ? 34.0f : 22.0f;
+        padding = ui->bar.compact ? NK_UI_SPACE_3 : primary ? 34.0f : 22.0f;
     } else if ((flags & NK_UI_BUTTON_SMALL) != 0u) {
         height = NK_UI_CONTROL_HEIGHT_SMALL;
         padding = NK_UI_SPACE_3;
@@ -1368,6 +1369,10 @@ float nk_ui_text_scale(const NkUi *ui) {
 
 float nk_ui_density(const NkUi *ui) {
     return ui != NULL ? ui->scale.density : 1.0f;
+}
+
+NkUiBarStatus *nk_ui_bar_status(NkUi *ui) {
+    return &ui->bar;
 }
 
 float nk_ui_layout_width(const NkUi *ui) {
