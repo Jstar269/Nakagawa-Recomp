@@ -84,6 +84,7 @@
 #include <io.h>
 #include <process.h>
 #include <windows.h>
+#include <aclapi.h>
 #include <winioctl.h>
 #include <wchar.h>
 #define test_rmdir _rmdir
@@ -18929,18 +18930,21 @@ static void test_saves_on_a_ready_shared_stick(void) {
     assert(stick_test_has_text(s.paths.stick, relative, "own old"));
 
 #if !defined(_WIN32) && !defined(_WIN64)
-    /* The lock's own refusal other than a holder (the saves folder takes no new lock file) is
-       the same I/O failure, never a busy stick. POSIX only: a folder that refuses new files
-       for its owner. */
+    /* The lock's own refusal other than a holder is never a busy stick: a saves folder that takes
+       no new lock file is named (#5988). POSIX only: a folder that refuses new files for its
+       owner. */
     if (geteuid() != 0) {
+        char named[NK_MAX_PATH + 256];
+        snprintf(named, sizeof(named), NK_UI_STR(REMOVE_SAVES_NOT_WRITABLE_FORMAT), s.paths.saves);
         if (!nk_platform_path_missing(s.paths.lock)) assert(nk_remove_utf8(s.paths.lock) == 0);
         assert(chmod(s.paths.saves, 0555) == 0);
         PlayerSavesResult refused = player_app_back_up_saves(
             app, 0, "20261129-095945", PLAYER_SAVE_BACKUP_MANUAL, backup, sizeof(backup), error,
             sizeof(error));
         assert(chmod(s.paths.saves, 0755) == 0);
-        if (!strstr(error, "SAVES_LAYOUT_IO")) fprintf(stderr, "lock not made: %s\n", error);
-        assert(refused == PLAYER_SAVES_FAILED && strstr(error, "SAVES_LAYOUT_IO") != NULL &&
+        if (!strstr(error, named)) fprintf(stderr, "lock not made: %s\n", error);
+        assert(refused == PLAYER_SAVES_FAILED && strstr(error, "SAVES_FOLDER_NOT_WRITABLE: ") == error);
+        assert(strstr(error, "Nothing was backed up. ") && strstr(error, named) &&
                !strstr(error, "STICK_IN_USE") && backup[0] == '\0');
         assert(nk_platform_path_missing(s.paths.lock));
         assert(player_app_list_save_backups(app, 0, list, 16u, &total) == 0u && total == 0u);
@@ -42781,6 +42785,8 @@ static void test_memstick_stock_restart(const char *self) {
 static void memstick_refusal_card_is(const PlayerApp *app, const char *raw, const char *title,
                                      const char *message) {
     const ErrorState *card = &app->last_error;
+    char saves[NK_MAX_PATH];
+    assert(nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)));
     const size_t raw_length = strlen(raw);
     const bool details_named = strncmp(card->boundary_text, raw, raw_length) == 0 &&
                                (card->boundary_text[raw_length] == '\0' ||
@@ -42794,8 +42800,17 @@ static void memstick_refusal_card_is(const PlayerApp *app, const char *raw, cons
     assert(details_named);
     assert(strcmp(card->recovery_action_label, "Back to library") == 0);
     assert(card->return_view == VIEW_LIBRARY);
-    assert(card->retry == PLAYER_ERROR_RETRY_NONE && !card->leave_out_saves[0]);
-    assert(player_error_retry_label(card) == NULL);
+    /* A card that sends the player to a folder opens it too (#5988); no other has a second action. */
+    const bool names_folder = strstr(card->message, saves) != NULL;
+    assert(card->retry == (names_folder ? PLAYER_ERROR_RETRY_OPEN_SAVES : PLAYER_ERROR_RETRY_NONE));
+    assert(!card->leave_out_saves[0]);
+    const char *second = player_error_retry_label(card);
+#if defined(__ANDROID__)
+    assert(second == NULL);
+#else
+    assert(names_folder ? second && strcmp(second, NK_UI_STR(REMOVE_SAVES_OPEN_FOLDER)) == 0
+                        : second == NULL);
+#endif
     assert(strstr(card->message, "wasn't started") != NULL);
     assert(!strstr(card->message, "Nothing was lost or changed"));
     assert(!app->is_game_running);
@@ -42952,6 +42967,115 @@ static void test_launch_line_fits_an_older_game(void) {
 }
 #endif
 
+/* Closes a file or folder to this account, as somebody else's is, or gives it back. On Windows an
+   empty, protected DACL, which what is in a folder takes over; elsewhere mode 0. */
+static bool saves_test_close(const char *path, bool closed) {
+#if defined(_WIN32) || defined(_WIN64)
+    wchar_t wide[NK_MAX_PATH * 3];
+    ACL empty;
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, (int)(sizeof(wide) / sizeof(wide[0]))) ||
+        !InitializeAcl(&empty, sizeof(empty), ACL_REVISION)) return false;
+    return SetNamedSecurityInfoW(wide, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION |
+                                     (closed ? PROTECTED_DACL_SECURITY_INFORMATION
+                                             : UNPROTECTED_DACL_SECURITY_INFORMATION),
+                                 NULL, NULL, &empty, NULL) == ERROR_SUCCESS;
+#else
+    return chmod(path, closed ? 0 : 0755) == 0;
+#endif
+}
+
+/* Whether a closed folder keeps this account out: not root on POSIX, nor any account under Wine. */
+static bool saves_test_can_close(const char *folder) {
+    char probe[NK_MAX_PATH + 32];
+    snprintf(probe, sizeof(probe), "%s%cclosed-probe", folder, nk_platform_path_separator());
+    assert(nk_platform_mkdir_p(folder) && saves_test_close(folder, true));
+    FILE *made = nk_fopen_utf8(probe, "wb");
+    if (made) assert(fclose(made) == 0);
+    assert(saves_test_close(folder, false));
+    if (made) assert(nk_remove_utf8(probe) == 0);
+    return made == NULL;
+}
+
+/* A start while `closed`, a part of the saves folder, belongs to somebody else (#5988): the card
+   names the saves folder as the player's settings do and opens it, nobody is said to hold the
+   stick, and nothing is made. */
+static void memstick_start_with_closed(PlayerApp *app, const NkMemstickPaths *paths,
+                                       const char *closed) {
+    char card[NK_MAX_PATH + 512], sentence[NK_MAX_PATH + 256];
+    PlayerSaveUnitSummary summary;
+    snprintf(card, sizeof(card), NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_MESSAGE_FORMAT), paths->saves);
+    snprintf(sentence, sizeof(sentence), NK_UI_STR(REMOVE_SAVES_NOT_WRITABLE_FORMAT), paths->saves);
+    assert(saves_test_close(closed, true));
+    const bool started = player_app_launch_game(app, 0);
+    (void)player_app_list_save_units(app, 0, NULL, 0u, &summary);
+    assert(saves_test_close(closed, false));
+    assert(!started);
+    memstick_refusal_card_is(app, "SAVES_FOLDER_NOT_WRITABLE",
+                             NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_TITLE), card);
+    assert(!strstr(app->last_error.boundary_text, paths->saves));
+    assert(!app->launch_session.shared_stick_lock.held && nk_platform_path_missing(paths->owner));
+    assert(!strstr(summary.problem, "STICK_IN_USE"));
+    if (strstr(summary.problem, "SAVES_FOLDER_NOT_WRITABLE") != NULL)
+        assert(strstr(summary.problem, sentence) != NULL);
+
+#if !defined(__ANDROID__)
+    /* "Open save folder" asks for that folder, and the card stays to be read. */
+    app->request_open_folder = false;
+    assert(player_app_retry_from_error(app));
+    assert(app->request_open_folder && strcmp(app->requested_open_path, paths->saves) == 0);
+    assert(app->active_view == VIEW_ERROR && !app->request_launch);
+    app->request_open_folder = false;
+#endif
+}
+
+/* #5988, on a READY stick: the whole saves folder, its record and its lock file, each somebody
+   else's, and a saves folder that is a link to one. Failing before: the closed folder gave a card
+   that said the stick is in use by a game or another window, and the others one with no folder. */
+static void test_saves_of_another_account(PlayerApp *app, const NkMemstickPaths *paths) {
+    char elsewhere[NK_MAX_PATH + 32];
+    if (nk_platform_path_missing(paths->lock)) write_text_file(paths->lock, "");
+    if (!saves_test_can_close(paths->saves)) {
+        note_case_not_run("a start with the saves of another account: this user may use every folder");
+        return;
+    }
+    memstick_start_with_closed(app, paths, paths->saves);
+    memstick_start_with_closed(app, paths, paths->record);
+    memstick_start_with_closed(app, paths, paths->lock);
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* A folder that can be read and takes no file, such as one a backup brought back. */
+    assert(nk_remove_utf8(paths->lock) == 0 && chmod(paths->saves, 0555) == 0);
+    const bool started = player_app_launch_game(app, 0);
+    assert(chmod(paths->saves, 0755) == 0 && !started);
+    assert(strcmp(app->last_error.boundary_text, "SAVES_FOLDER_NOT_WRITABLE") == 0);
+    assert(strstr(app->last_error.message, paths->saves) && nk_platform_path_missing(paths->lock));
+#endif
+    /* The player chose the link, not the place it leads to: that one is never named. */
+    snprintf(elsewhere, sizeof(elsewhere), "%s of somebody else", paths->saves);
+    assert(nk_rename_utf8(paths->saves, elsewhere) == 0);
+#if defined(_WIN32) || defined(_WIN64)
+    char junction[3 * NK_MAX_PATH];
+    snprintf(junction, sizeof(junction), "cmd /c mklink /J \"%s\" \"%s\" >NUL", paths->saves,
+             elsewhere);
+    const bool linked = system(junction) == 0 && nk_platform_dir_exists(paths->saves);
+#else
+    const bool linked = symlink(elsewhere, paths->saves) == 0;
+#endif
+    if (linked) {
+        memstick_start_with_closed(app, paths, elsewhere);
+        assert(!strstr(app->last_error.message, elsewhere));
+        assert(!strstr(app->last_error.boundary_text, elsewhere));
+#if defined(_WIN32) || defined(_WIN64)
+        assert(nk_platform_remove_empty_dir(paths->saves));
+#else
+        assert(unlink(paths->saves) == 0);
+#endif
+    } else {
+        note_case_not_run("a saves folder that is a link: this host made none");
+    }
+    assert(nk_rename_utf8(elsewhere, paths->saves) == 0);
+    puts("[PLAYER_STATE_TEST] the saves folder of another account is named and opened PASS");
+}
+
 static void test_memstick_refusal_cards(const char *self) {
     native_test_create_root("memstick-refusal-cards");
     native_test_isolate_user_data_roots();
@@ -43024,6 +43148,15 @@ static void test_memstick_refusal_cards(const char *self) {
         assert(strcmp(card->title, "Can't use this homebrew folder") == 0);
         assert(strcmp(card->boundary_text, "HOMEBREW_FOLDER_TAKEN: PSP/GAME/MYHB") == 0);
         assert(card->return_view == VIEW_LIBRARY && card->retry == PLAYER_ERROR_RETRY_NONE);
+    }
+
+    /* #5988, on a first start: nothing is in the saves folder yet, and it is somebody else's. */
+    if (saves_test_can_close(saves)) {
+        memstick_start_with_closed(app, &paths, saves);
+        assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.lock));
+    } else {
+        note_case_not_run("a first start in a saves folder of another account: this user may use "
+                          "every folder");
     }
 
     /* Through the launch: a record from a newer version, then a damaged one, each with and
@@ -43127,6 +43260,8 @@ static void test_memstick_refusal_cards(const char *self) {
             }
 #endif
         }
+
+        test_saves_of_another_account(app, &paths);
 
         /* The same stick with its record gone: the card names the folder the record goes in, as
            the Saves page does, and no record, lock or copy is made. */

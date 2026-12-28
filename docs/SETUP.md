@@ -346,7 +346,9 @@ change it either. A stopped game holds the stick until its program has really en
 
 **Copying your saves to another computer.** Copy the whole `saves` folder, not only `Memory Stick`. When
 `nakagawa-saves.json` or `Memory Stick` is missing from it, moved or renamed for example, no game starts and the
-Saves page changes nothing: both name the folder it belongs in.
+Saves page changes nothing: both name the folder it belongs in. No game starts either when the files belong to
+another user of the computer, as they can after a restore from a backup: the card names the folder and opens it with
+**Open save folder**.
 
 **The first start copies your saves.** The first time a built game starts, Nakagawa copies the saves
 from the old per-game folders onto the shared stick before the game starts. The start screen shows

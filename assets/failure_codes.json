@@ -1469,6 +1469,12 @@
         "player"
       ]
     },
+    "SAVES_FOLDER_NOT_WRITABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "SAVES_LAYOUT_ABSENT": {
       "stage": "run",
       "in": [

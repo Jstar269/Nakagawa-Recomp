@@ -680,6 +680,11 @@ NkMemstickLayoutResult nk_memstick_layout_write(const char *saves_root,
                                                 const NkMemstickLayout *layout,
                                                 char *err, size_t err_size);
 
+/* For a refusal with SAVES_LAYOUT_IO: whether it is because this account may not read the record,
+   or not open or make the lock file, as when the saves folder or what is in it belongs to somebody
+   else (#5988). The player then has to look at that folder. False while somebody holds the lock. */
+bool nk_memstick_saves_denied(const NkMemstickPaths *paths);
+
 /* ---- The claims record (see the top of this file) ---- */
 
 #define NK_MEMSTICK_CLAIMS_SCHEMA_VERSION 1

@@ -8133,6 +8133,10 @@ const char *player_error_retry_label(const ErrorState *error) {
         case PLAYER_ERROR_RETRY_WITHOUT_SAVES:
             return error->leave_out_saves[0] ? NK_UI_STR(ERROR_SAVES_START_WITHOUT) : NULL;
         case PLAYER_ERROR_RETRY_PLAY: return NK_UI_STR(REBUILD_PLAY_ANYWAY);
+        case PLAYER_ERROR_RETRY_OPEN_SAVES:
+            /* As the Saves page's own button: no app opens a folder in Android's private storage. */
+            return nk_platform_host_kind() != NK_HOST_ANDROID ? NK_UI_STR(REMOVE_SAVES_OPEN_FOLDER)
+                                                              : NULL;
         case PLAYER_ERROR_RETRY_NONE:
         default: return NULL;
     }
@@ -8144,6 +8148,11 @@ bool player_app_retry_from_error(PlayerApp *app) {
     if (!app || !player_error_retry_label(&app->last_error)) return false;
     if (app->last_error.retry == PLAYER_ERROR_RETRY_DELETE_KEPT) {
         return player_app_delete_kept_from_error(app);
+    }
+    if (app->last_error.retry == PLAYER_ERROR_RETRY_OPEN_SAVES) {
+        char saves[NK_MAX_PATH];
+        return nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)) &&
+               player_app_request_open_folder(app, saves);
     }
     if (app->last_error.retry == PLAYER_ERROR_RETRY_QUEUE) {
         /* The queue starts the version that waited, behind the library, and goes on (#5910). */
@@ -9490,6 +9499,9 @@ void player_app_select_launch_game(const PlayerApp *app, const GameRecord *game,
 static struct PlayerStickLibraryGame *player_stick_library_copy(const PlayerApp *app,
                                                                 size_t *count);
 
+static bool player_app_stick_start_failure(PlayerApp *app, const GameRecord *game,
+                                           const char *reason, const char *folders);
+
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work) {
     if (!app || !work || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
@@ -9518,8 +9530,14 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
        stack bytes (#5029). */
     char recovery[PLAYER_ERROR_DETAILS_MAX] = "";
     if (!player_saves_recover(recovery, sizeof(recovery))) {
-        player_app_set_saves_error(app, "SAVES_LAYOUT_IO", "Check your saves", recovery,
-                                   "Back to library", VIEW_LIBRARY);
+        char code[48];
+        (void)player_saves_error_split(recovery, code, sizeof(code));
+        /* The start itself would refuse such a folder, with this card (#5988). */
+        if (strcmp(code, "SAVES_FOLDER_NOT_WRITABLE") == 0)
+            (void)player_app_stick_start_failure(app, game, code, "");
+        else
+            player_app_set_saves_error(app, "SAVES_LAYOUT_IO", "Check your saves", recovery,
+                                       "Back to library", VIEW_LIBRARY);
         return false;
     }
     snprintf(work->stick_written_by, sizeof(work->stick_written_by), "%s", app->player_version);
@@ -10276,14 +10294,15 @@ static bool player_stick_reason_names(const char *reason, const char *code) {
 
 /* The shared stick's refusals of a start (#2744), each on its own card, with the code and the
    named reason in the details. Saves paths stay out of the details, stdout and stderr, and of
-   every card but the three whose remedy is in a folder: a missing record, a missing stick and a
-   stick that cannot be written (#5943). Cancel of the first move goes back to the library with no
-   card. */
-static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWork *work) {
-    const char *reason = app->launch_session.last_error;
+   every card but those whose remedy is in a folder: a missing record, a missing stick (#5943), and
+   a stick or a whole saves folder that cannot be written (#5943, #5988). Those name it as the
+   player's own settings do, never where a link there leads, and open it. Cancel of the first move
+   goes back to the library with no card. `folders` is the session's stick_move_folders. */
+static bool player_app_stick_start_failure(PlayerApp *app, const GameRecord *game,
+                                           const char *reason, const char *folders) {
     if (player_launch_code_is(reason, "SAVES_MOVE_CANCELLED")) {
         player_dev_log_add(app, "launch", "%s: the first move of the saves was canceled; the "
-                           "next start carries on", work->game.disc_id);
+                           "next start carries on", game->disc_id);
         player_app_set_view(app, VIEW_LIBRARY);
         return true;
     }
@@ -10312,9 +10331,9 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     }
     if (!player_launch_code_is(reason, "SAVES_NOT_MOVED") &&
         !player_launch_code_is(reason, "SAVES_STICK_NOT_WRITABLE") &&
+        !player_launch_code_is(reason, "SAVES_FOLDER_NOT_WRITABLE") &&
         strncmp(reason, "SAVES_LAYOUT_", sizeof("SAVES_LAYOUT_") - 1u) != 0 &&
         strncmp(reason, "MIGRATION_", sizeof("MIGRATION_") - 1u) != 0) return false;
-    const char *folders = app->launch_session.stick_move_folders;
     char message[1536];
     if (folders[0]) {
         /* Do not let a long list push the consequences of Start without off the card.
@@ -10345,6 +10364,7 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
        too deep for the move each name what helps; any other code gets the generic card, which
        promises nothing about what changed. */
     const char *title = NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE);
+    bool names_folder = false;
     if (!folders[0]) {
         const char *text = NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE);
         NkMemstickPaths paths;
@@ -10366,10 +10386,12 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
             snprintf(named, sizeof(named), NK_UI_STR(ERROR_SAVES_STICK_MISSING_MESSAGE_FORMAT),
                      paths.saves);
             text = named;
-        } else if (player_stick_reason_names(reason, "SAVES_STICK_NOT_WRITABLE")) {
+        } else if (player_stick_reason_names(reason, "SAVES_STICK_NOT_WRITABLE") ||
+                   player_stick_reason_names(reason, "SAVES_FOLDER_NOT_WRITABLE")) {
             title = NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_TITLE);
             snprintf(named, sizeof(named), NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_MESSAGE_FORMAT),
-                     paths.stick);
+                     player_stick_reason_names(reason, "SAVES_STICK_NOT_WRITABLE") ? paths.stick
+                                                                                  : paths.saves);
             text = named;
         } else if (player_stick_reason_names(reason, "MIGRATION_NO_SPACE")) {
             title = NK_UI_STR(ERROR_SAVES_NO_SPACE_TITLE);
@@ -10390,9 +10412,11 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
                were not being moved, so the title does not say so. */
             title = NK_UI_STR(ERROR_SAVES_NOT_READY_TITLE);
         }
+        names_folder = text == named;
         snprintf(message, sizeof(message), "%s", text);
     }
     player_app_set_error(app, "SAVES_NOT_MOVED", title, message, "Back to library", VIEW_LIBRARY);
+    if (names_folder) player_error_set_launch_subject(app, game, PLAYER_ERROR_RETRY_OPEN_SAVES);
     player_set_boundary_text(app, reason);
     /* The card stays short (owner's decision on #5135): Copy details carries the code (its
        Reason line) and where the steps are (its Steps line); the card's Details box shows
@@ -10404,16 +10428,12 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     }
     app->last_error.about_launch = true;
     char key[PLAYER_DISC_ID_KEY_LEN];
-    if (folders[0] && player_disc_id_key(work->game.disc_id, key)) {
-        snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
-                 work->game.disc_id);
-        snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
-                 work->game.iso_path);
+    if (folders[0] && player_disc_id_key(game->disc_id, key)) {
+        player_error_set_launch_subject(app, game, PLAYER_ERROR_RETRY_WITHOUT_SAVES);
         snprintf(app->last_error.leave_out_saves, sizeof(app->last_error.leave_out_saves), "%s",
                  folders);
         app->last_error.leave_out_unreadable =
             player_stick_reason_names(reason, "MIGRATION_SOURCE_UNREADABLE");
-        app->last_error.retry = PLAYER_ERROR_RETRY_WITHOUT_SAVES;
     }
     return true;
 }
@@ -10597,7 +10617,8 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_START) {
         if (app->boot_event_file_path[0]) (void)nk_remove_utf8(app->boot_event_file_path);
-        if (player_app_stick_start_failure(app, work)) return false;
+        if (player_app_stick_start_failure(app, &work->game, app->launch_session.last_error,
+                                           app->launch_session.stick_move_folders)) return false;
         /* Windows Security or a policy refused the game's program: say so, and
            name what Windows reported, instead of a generic launch failure. */
         NkSpawnBlockReport block;
@@ -15751,23 +15772,21 @@ static void player_stick_close(PlayerStick *stick) {
     nk_memstick_game_units_free(&stick->units);
 }
 
-/* The stick lock, tried once (no wait): false while a game or another Nakagawa holds it. A lock
-   file that cannot even be opened is held too, as Bring In takes it. */
+/* The stick lock, tried once (no wait): false while a game or another Nakagawa holds it, and with
+   *io when the lock file cannot be used at all. As Bring In takes it: on Windows a lock file that a
+   holder has open refuses the read here too, so only the lock itself says that somebody holds it,
+   and not a file or folder of somebody else's (#5988). */
 static bool player_stick_take_lock(const NkMemstickPaths *paths, NkFileLock *lock, bool *io) {
-    *io = false;
+    bool plain = true;
     if (!nk_platform_path_missing(paths->lock)) {
         FILE *file = nk_platform_open_regular_file(paths->lock);
-        if (!file) {
-            /* On Windows a lock file a holder has open refuses this read-only open too, so only
-               a folder in its place is an I/O failure here; anything else is a busy stick. */
-            *io = nk_platform_dir_exists(paths->lock);
-            return false;
-        }
-        (void)fclose(file);
+        plain = file != NULL;
+        if (file) (void)fclose(file);
     }
-    if (nk_platform_file_lock_acquire(lock, paths->lock, 0u)) return true;
-    *io = lock->failure != NK_FILE_LOCK_HELD;
-    return false;
+    const bool taken = nk_platform_file_lock_acquire(lock, paths->lock, 0u);
+    *io = taken ? !plain : lock->failure != NK_FILE_LOCK_HELD;
+    if (taken && !plain) nk_platform_file_lock_release(lock);
+    return taken && plain;
 }
 
 /* Whether a game, a move or another window holds the stick lock now. Makes no lock file. */
@@ -15783,15 +15802,29 @@ static bool player_stick_is_held(void) {
 }
 
 /* The refusal when the stick's lock was not taken: held by a game or another window, or a lock
-   file that cannot be opened or locked (the code Launch gives, SAVES_LAYOUT_IO). The log names
-   the lock file; the player's sentence does not. */
+   file that cannot be opened or locked (the codes Launch gives, SAVES_LAYOUT_IO and
+   SAVES_FOLDER_NOT_WRITABLE). The log names the lock file; the player's sentence does not, but for
+   the folder this account may not use. */
 static void player_stick_lock_refusal(PlayerApp *log_app, bool io, const char *tail, char *error,
                                       size_t error_size) {
     if (io) {
-        static const char logged[] =
-            "SAVES_LAYOUT_IO: the lock file of the shared Memory Stick could not be opened";
+        NkMemstickPaths paths;
+        const bool denied = nk_memstick_layout_resolve_paths(&paths) &&
+                            nk_memstick_saves_denied(&paths);
+        const char *logged = denied
+            ? "SAVES_FOLDER_NOT_WRITABLE: this account may not use the lock file of the shared "
+              "Memory Stick"
+            : "SAVES_LAYOUT_IO: the lock file of the shared Memory Stick could not be opened";
         fprintf(stderr, "[PLAYER] %s\n", logged);
         player_dev_log_add(log_app, "saves", "%s", logged);
+        if (denied) {
+            char sentence[NK_MAX_PATH + 256];
+            snprintf(sentence, sizeof(sentence), NK_UI_STR(REMOVE_SAVES_NOT_WRITABLE_FORMAT),
+                     paths.saves);
+            player_saves_error(error, error_size, "SAVES_FOLDER_NOT_WRITABLE: %s%s%s", tail,
+                               tail[0] ? " " : "", sentence);
+            return;
+        }
         player_saves_error(error, error_size,
                            "SAVES_LAYOUT_IO: A file of the shared Memory Stick could not "
                            "be opened.%s%s", tail[0] ? " " : "", tail);

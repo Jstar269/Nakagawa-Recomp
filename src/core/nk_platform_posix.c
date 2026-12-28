@@ -3194,6 +3194,10 @@ bool nk_platform_os_error_is_held(int os_error) {
     return false;
 }
 
+bool nk_platform_os_error_is_denied(int os_error) {
+    return os_error == EACCES || os_error == EPERM || os_error == EROFS;
+}
+
 bool nk_platform_find_system_ui_font(char *out_path, size_t out_len) {
     if (!out_path || out_len == 0) return false;
 #if defined(__APPLE__)

@@ -1306,6 +1306,9 @@ bool nk_platform_os_error_is_path_too_long(int os_error);
 /* Whether it says that a program has the file open, for a move or a delete that failed. Only Windows
    refuses those for that; elsewhere false. */
 bool nk_platform_os_error_is_held(int os_error);
+/* Whether it says that this account may not use the file or folder, or that it is on something
+   that cannot be written. On Windows a folder opened as a file gives the same code. */
+bool nk_platform_os_error_is_denied(int os_error);
 
 /* The first system UI font file found (Win32: the open-source fonts in the per-user fonts
    folder, then %WINDIR%\Fonts; macOS and Linux: a short table of system font paths).

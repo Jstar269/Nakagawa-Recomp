@@ -2573,6 +2573,13 @@ static bool launch_stick_writable(const NkMemstickPaths *paths) {
            (!nk_platform_dir_exists(savedata) || dir_takes_a_file(savedata));
 }
 
+/* The record can't be read, or the lock file not opened: the saves folder is where to look when
+   that is because it belongs to somebody else (#5988). */
+static void launch_stick_refuse_io(NkLaunchSession *session, const NkMemstickPaths *paths) {
+    snprintf(session->last_error, sizeof(session->last_error), "%s",
+             nk_memstick_saves_denied(paths) ? "SAVES_FOLDER_NOT_WRITABLE" : "SAVES_LAYOUT_IO");
+}
+
 /* Take the stick lock with no wait, then make the shared stick READY: open or resume the first
    move, plan it when it has not begun, copy it in bounded steps and promote it. */
 static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths *paths) {
@@ -2589,7 +2596,8 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
                              existing.state == NK_MEMSTICK_STATE_MOVING);
     nk_memstick_layout_free(&existing);
     if (read != NK_MEMSTICK_LAYOUT_ABSENT && read != NK_MEMSTICK_LAYOUT_OK) {
-        launch_stick_keep_codes(session->last_error);
+        if (read == NK_MEMSTICK_LAYOUT_IO) launch_stick_refuse_io(session, paths);
+        else launch_stick_keep_codes(session->last_error);
         return false;
     }
     session->last_error[0] = '\0';
@@ -2597,7 +2605,7 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
         /* Only another holder is "in use": a lock file that cannot be opened is the saves
            folder's own failure. */
         if (session->shared_stick_lock.failure != NK_FILE_LOCK_HELD) {
-            snprintf(session->last_error, sizeof(session->last_error), "SAVES_LAYOUT_IO");
+            launch_stick_refuse_io(session, paths);
             return false;
         }
         char title[NK_MAX_TITLE_LEN];

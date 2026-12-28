@@ -887,6 +887,22 @@ NkMemstickLayoutResult nk_memstick_layout_write(const char *saves_root,
     return layout_write(saves_root, layout, false, err, err_size);
 }
 
+bool nk_memstick_saves_denied(const NkMemstickPaths *paths) {
+    if (!nk_platform_path_missing(paths->record)) {
+        FILE *record = nk_platform_open_regular_file(paths->record);
+        if (!record) return nk_platform_os_error_is_denied(nk_platform_last_os_error());
+        (void)fclose(record);
+    }
+    /* A folder in the lock file's place is in the way, whoever it belongs to. */
+    NkFileLock lock;
+    if (nk_platform_dir_exists(paths->lock)) return false;
+    if (!nk_platform_file_lock_acquire(&lock, paths->lock, 0u))
+        return lock.failure != NK_FILE_LOCK_HELD &&
+               nk_platform_os_error_is_denied(nk_platform_last_os_error());
+    nk_platform_file_lock_release(&lock);
+    return false;
+}
+
 /* ---- The claims record ---- */
 
 #define CLAIMS_SUFFIX ".json"

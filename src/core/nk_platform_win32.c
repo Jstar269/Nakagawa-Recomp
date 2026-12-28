@@ -3112,6 +3112,10 @@ bool nk_platform_os_error_is_held(int os_error) {
            os_error == ERROR_LOCK_VIOLATION;
 }
 
+bool nk_platform_os_error_is_denied(int os_error) {
+    return os_error == ERROR_ACCESS_DENIED || os_error == ERROR_WRITE_PROTECT;
+}
+
 static bool system_font_file_exists(const char *path) {
     FILE *f = nk_fopen_utf8(path, "rb");
     if (!f) return false;
