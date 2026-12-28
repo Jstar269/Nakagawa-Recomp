@@ -2262,18 +2262,20 @@ def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[s
 _IMPORT_LIST = re.compile(r"import\b[ \t]*(\((?:[^()#]|#[^\n]*)*\)|(?:[^\n#;\\]|\\\n)+)")
 _IMPORT_SOURCE = re.compile(r"from(?:(?:[ \t]|\\\n)+|(?=\.))(\.*[\w.]*)(?:[ \t]|\\\n)*\Z")
 _IMPORTED_NAME = re.compile(r"\s*([\w.]+|\*)")
+_QUOTED = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
 
 
 def _imported_names(text: str) -> list[tuple[str, list[str]]]:
     """``(module, names)`` for each import in *text*: ``("", ["a.b", "d"])`` for ``import a.b as c, d``
-    and ``(".a", ["b", "c"])`` for ``from .a import b, c``.  Every ``import`` counts, one in a string or
-    a comment too, because a test can hand code to another Python: this quick search finds too much
-    rather than too little, and ``_real_imports`` tells the statements apart."""
+    and ``(".a", ["b", "c"])`` for ``from .a import b, c``.  Every ``import`` outside a comment
+    counts, one in a string too, because a test can hand code to another Python: this quick search
+    finds too much rather than too little, and ``_real_imports`` tells the statements apart."""
     found: list[tuple[str, list[str]]] = []
     at = text.find("import")
     while at >= 0:
         listing = _IMPORT_LIST.match(text, at)
-        if listing is not None:
+        line = text[text.rfind("\n", 0, at) + 1:at]
+        if listing is not None and not ("#" in line and "#" in _QUOTED.sub("", line)):
             names = [name[1] for item in re.sub(r"#[^\n]*|\\\n", " ", listing[1]).strip(" \t()").split(",")
                      if (name := _IMPORTED_NAME.match(item)) is not None]
             source = _IMPORT_SOURCE.search(text, max(0, at - 200), at)
@@ -2304,8 +2306,8 @@ def _import_targets(tools_dir: Path, module_path: Path, text: str,
     """The ``tools/`` Python files *module_path* imports, as strings: ``import x``, ``import pkg.mod``,
     ``from x import y``, ``from pkg import mod`` (a submodule), ``from tools import x`` and the
     relative imports of a package module.  A name that is neither a file under *tools_dir* nor in
-    *deleted* (the files a change removed) is left out.  With *statements* an import in a string or a
-    comment does not count."""
+    *deleted* (the files a change removed) is left out.  With *statements* an import in a string does
+    not count."""
 
     def candidates(parts: list[str], base: Path) -> list[Path]:
         if parts and parts[0] == "tools" and base == tools_dir:
