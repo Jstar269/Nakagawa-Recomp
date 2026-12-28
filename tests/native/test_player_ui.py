@@ -24273,6 +24273,12 @@ class PlayerUiStringSourceTests(unittest.TestCase):
             '"LAUNCHER_MUSIC_MISSING"': r"\bPLAYER_UI_MUSIC_MISSING\s*\?\s*$",
             '"LAUNCHER_MUSIC_DAMAGED"': r"\bPLAYER_UI_MUSIC_DAMAGED\s*\?\s*$",
             '"LAUNCHER_MUSIC_NO_DEVICE"': r"^\s*:\s*$",
+            # The log line that the Android start test reads (#5904, player_ui_log_android_page).
+            **dict.fromkeys(('"none"', '"checking"', '"check_failed"', '"installed"', '"busy"'), r"\bbuild = $"),
+            '"offered"': r"\bPLAYER_UI_ID_TITLE_PRIMARY \? $",
+            '"ready"': r"\bPLAYER_UI_ID_TITLE_PRIMARY \? \"offered\" : $",
+            '"disc_id=%s build=%s"': r"\bsnprintf\(line, sizeof\(line\), $",
+            '"[PLAYER] ANDROID_GAME_PAGE %s\\n"': r"\bprintf\($",
         },
     }
 
