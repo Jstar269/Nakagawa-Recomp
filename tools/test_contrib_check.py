@@ -734,6 +734,9 @@ class TestImportedHelperSelection(unittest.TestCase):
                         "from tools import \\\n    (\n        test_shared,\n    )\n",
                         "from \\\n    tools \\\n    import test_shared\n",
                         "from tools" + " " * 300 + "import test_shared\n",
+                        # The hash is inside a string that began on an earlier line.
+                        'MARK = """\n# setup"""; from tools import test_shared\n',
+                        "MARK = '\\\n# setup'; from tools import test_shared\n",
                         # A string that starts like an import must not take the real one with it.
                         'HINT = "Usage: from tools import ("\nfrom tools import test_shared\n\n'
                         'class Variant(test_shared.TestShared):\n    pass\n'):
@@ -753,6 +756,10 @@ class TestImportedHelperSelection(unittest.TestCase):
                 self.assertIn("maker", [name for _, names in contrib_check._imported_names(written) for name in names])
                 self.assertNotIn("maker", str(contrib_check._real_imports(written)))
         self.assertIsNone(contrib_check._real_imports("not Python: import maker\n"))
+        # A comment does not go on at its backslash, so the import below it is one of its own.
+        for comment in ("# from old_package \\\n", "x = 1  # it's from old_package \\\n"):
+            with self.subTest(comment=comment):
+                self.assertIn(("", ["tools.maker"]), contrib_check._imported_names(comment + "import tools.maker\n"))
         # A commented list costs no time: an earlier search tried every way to divide the hashes.
         began = time.perf_counter()
         self.assertEqual(contrib_check._imported_names(

@@ -2270,20 +2270,26 @@ def _imported_names(text: str) -> list[tuple[str, list[str]]]:
     """``(module, names)`` for each import in *text*: ``("", ["a.b", "d"])`` for ``import a.b as c, d``
     and ``(".a", ["b", "c"])`` for ``from .a import b, c``.  Every ``import`` outside a comment
     counts, one in a string too, because a test can hand code to another Python: this quick search
-    finds too much rather than too little, and ``_real_imports`` tells the statements apart."""
+    finds too much rather than too little, and ``_real_imports`` tells the statements apart.  So a line
+    that may start inside a string is no comment, and a ``from`` on an earlier line, which can be a
+    comment itself, gives the import with and without it."""
     found: list[tuple[str, list[str]]] = []
     at = text.find("import")
     while at >= 0:
-        start = text.rfind("\n", 0, at) + 1
-        listing = None if _COMMENTED.match(text, start, at) else _IMPORT_LIST.match(text, at)
+        start = line = text.rfind("\n", 0, at) + 1
+        while text.endswith("\\\n", 0, start):  # a statement can go on over several lines
+            start = text.rfind("\n", 0, start - 1) + 1
+        in_comment = start == line and _COMMENTED.match(text, line, at) is not None and not any(
+            text.count(quotes, line, at) for quotes in ('"""', "'''"))
+        listing = None if in_comment else _IMPORT_LIST.match(text, at)
         if listing is not None:
-            while text.endswith("\\\n", 0, start):  # a statement can go on over several lines
-                start = text.rfind("\n", 0, start - 1) + 1
             names = [name[1] for item in re.sub(r"#[^\n]*|\\\n", " ", listing[1]).strip(" \t()").split(",")
                      if (name := _IMPORTED_NAME.match(item)) is not None]
             source = _IMPORT_SOURCE.search(text, start, at)
             if names:
                 found.append((source[1] if source is not None else "", names))
+                if source is not None and source.start() < line:
+                    found.append(("", names))
         at = text.find("import", at + 6)
     return found
 
