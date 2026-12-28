@@ -19,12 +19,14 @@
 // Nothing else is touched. The module has no thread of its own and calls no import.
 //
 // Case 242, CASE=hle-module-calls-helper (-DNK_HELPER_MODULE_CALLS), is another module: the one
-// CASE=hle-module-calls and hle-module-calls-edge load (#6094, host0:/hle_module_calls_helper.prx).
+// CASE=hle-module-calls, hle-module-calls-edge (#6094) and hle-module-self-live (#5656) load
+// (host0:/hle_module_calls_helper.prx).
 // It has a module_start and a module_stop of its own, still no crt0_prx, and the usual entry point.
 // module_start reads an McBlock (probe_hle_harness.h) from its arguments and writes what it saw into
 // the probe's words; without a block it touches nothing and returns 0. module_stop writes to the
 // same words and returns the result the probe put there. The module's own thread, when asked for,
-// either sleeps or calls sceKernelStopUnloadSelfModuleWithStatus once.
+// either sleeps or calls sceKernelStopUnloadSelfModuleWithStatus or, for hle-module-self-live (292),
+// sceKernelSelfStopUnloadModule once; that case also asks for a second thread, which sleeps.
 
 #include <pspkernel.h>
 #include <stddef.h>
@@ -78,16 +80,28 @@ static int mc_thread(SceSize args, void *argp)
     volatile uint32_t *words = s_words;
     words[MC_W_THREAD_MODID] = (uint32_t)sceKernelGetModuleId();
     words[MC_W_THREAD_MARK] = MC_THREAD_MARK;
-    if (s_block.thread == MC_THREAD_STOPS_ITSELF) {
+    const uint32_t what = s_block.thread & ~MC_THREAD_BESIDE;
+    if (what == MC_THREAD_STOPS_ITSELF || what == MC_THREAD_SELF_STOPS) {
         sceKernelDelayThread(50000);   /* the probe waits for this thread by then */
-        const int rc = sceKernelStopUnloadSelfModuleWithStatus(
-            (int)s_block.self_exit, s_block.self_args, s_block.self_argp, s_block.self_status, NULL);
+        const int rc = what == MC_THREAD_SELF_STOPS
+            ? sceKernelSelfStopUnloadModule((int)s_block.self_exit, s_block.self_args, s_block.self_argp)
+            : sceKernelStopUnloadSelfModuleWithStatus(
+                  (int)s_block.self_exit, s_block.self_args, s_block.self_argp, s_block.self_status, NULL);
         words[MC_W_SELF_RETURN] = (uint32_t)rc;
         words[MC_W_SELF_AFTER] = MC_AFTER_MARK;
         return sceKernelExitDeleteThread(0x66);
     }
     sceKernelSleepThread();   /* the probe ends it */
     return sceKernelExitDeleteThread(0x67);
+}
+
+/* The second thread: it only sleeps, and the probe ends it. */
+static int mc_beside(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    sceKernelSleepThread();
+    return sceKernelExitDeleteThread(0x68);
 }
 
 int module_start(SceSize args, void *argp)
@@ -109,6 +123,12 @@ int module_start(SceSize args, void *argp)
     words[MC_W_START] = MC_START_MARK;
     if (s_block.start_delay_us != 0u) {
         sceKernelDelayThread(s_block.start_delay_us);
+    }
+    if ((s_block.thread & MC_THREAD_BESIDE) != 0u) {
+        const SceUID tid = sceKernelCreateThread("nk_mc_beside", mc_beside, 0x18, 0x1000,
+                                                 PSP_THREAD_ATTR_USER, NULL);
+        const int rc = tid >= 0 ? sceKernelStartThread(tid, 0, NULL) : tid;
+        words[MC_W_BESIDE] = (uint32_t)(rc < 0 ? rc : tid);
     }
     if (s_block.thread != MC_THREAD_NONE) {
         const SceUID tid = sceKernelCreateThread("nk_mc_helper", mc_thread, 0x18, 0x1000,

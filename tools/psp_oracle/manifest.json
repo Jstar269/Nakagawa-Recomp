@@ -10031,6 +10031,46 @@
       "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
     },
     {
+      "id": "PSP-HLE-MODULE-SELF-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 292 for #5656 and #2397. Never run on a console; no hardware run is cited.",
+      "group": "kernel",
+      "source": "tests/fixtures/psp_oracle/probe_kernel_semantics.c",
+      "prx": "hle_module_self_live.prx",
+      "apis": [
+        "sceKernelSelfStopUnloadModule",
+        "sceKernelStopUnloadSelfModuleWithStatus",
+        "sceKernelLoadModule",
+        "sceKernelStartModule",
+        "sceKernelStopModule",
+        "sceKernelUnloadModule",
+        "sceKernelQueryModuleInfo",
+        "sceKernelReferThreadStatus"
+      ],
+      "diagnostic_case_ids": [
+        "hle-module-self-live"
+      ],
+      "case_ids": [
+        "ml-status-beside",
+        "ml-self-0x12",
+        "ml-self-minus-17",
+        "ml-self-args",
+        "ml-self-refused",
+        "ml-self-result-0x44",
+        "ml-self-beside",
+        "ml-self-argp-past-ram",
+        "hle-module-self-live-done"
+      ],
+      "invariant": "What happens to a module's other thread when one of its threads ends the module with sceKernelStopUnloadSelfModuleWithStatus or sceKernelSelfStopUnloadModule; with which status the caller's thread ends; what module_stop is given for no arguments, two words and a pointer behind the memory; and what the caller gets when module_stop returns 1 or 0x44.",
+      "issues": [
+        5656,
+        2397
+      ],
+      "risk": "low; every module is the probe's own helper (case 242) and every thread is ended by the probe; the second thread only sleeps, so nothing of an unloaded module runs again; every wait has a limit of a second; the pointer behind the memory was taken without a fault on boot 165 and comes last",
+      "reset": "one PRX launch, menu or game context, with hle_module_calls_helper.prx beside it on host0; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-HLE-HPRM-002",
       "status": "implemented",
       "hardware_evidence": "MEASURED",

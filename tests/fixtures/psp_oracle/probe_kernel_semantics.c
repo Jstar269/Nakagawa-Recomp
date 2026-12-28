@@ -39,6 +39,8 @@
 //     thread's end with callbacks, the exit callback, the data cache, the libc clocks, and the module
 //     manager on a module of our own (case 242, probe_hle_nostart_helper.c). The cases 244 and 245
 //     (hle-thread-time-calls-sdk6, hle-module-calls-sdk6) are 240 and 241 after declaring SDK 6.06.
+//   CASE=hle-module-self-live (PSP-HLE-MODULE-SELF-001, 292): #5656, the helper module ends itself while
+//     a second thread of its own is alive, and what sceKernelSelfStopUnloadModule does with its arguments.
 //
 // These cells live apart from probe_hle_issues.c because they do what that file may not:
 // they write and remove a Memory Stick file and directory, allocate partition memory, and
@@ -94,9 +96,13 @@ PSP_HEAP_SIZE_KB(64);
 /* 240 and 241 again, by a program that declares SDK 6.06 first: several answers depend on it. */
 #define KS_CASE_THREAD_TIME_SDK6 244
 #define KS_CASE_MODULE_CALLS_SDK6 245
+#define KS_CASE_MODULE_SELF_LIVE 292
 #define KS_THREAD_TIME (PSP_ORACLE_CASE == KS_CASE_THREAD_TIME || PSP_ORACLE_CASE == KS_CASE_THREAD_TIME_SDK6)
 #define KS_MODULE_CALLS (PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_SDK6)
 #define KS_SDK6 (PSP_ORACLE_CASE == KS_CASE_THREAD_TIME_SDK6 || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_SDK6)
+/* The cases that load the helper module of case 242. */
+#define KS_MODULE_HELPER (KS_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE || \
+                          PSP_ORACLE_CASE == KS_CASE_MODULE_SELF_LIVE)
 #if PSP_ORACLE_CASE == KS_CASE_KERNEL_SEM
 #define HLE_CAMPAIGN_ID "kernel-semantics"
 #define HLE_TEST_ID "PSP-KERNEL-SEM-001"
@@ -145,11 +151,15 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-module-calls-sdk6"
 #define HLE_TEST_ID "PSP-HLE-MODULE-CALLS-003"
 #define HLE_LOG "host0:/hle_module_calls_sdk6_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_MODULE_SELF_LIVE
+#define HLE_CAMPAIGN_ID "hle-module-self-live"
+#define HLE_TEST_ID "PSP-HLE-MODULE-SELF-001"
+#define HLE_LOG "host0:/hle_module_self_live_log.txt"
 #else
 #error probe_kernel_semantics.c has no case for this PSP_ORACLE_CASE
 #endif
 #define HLE_DONE_ID HLE_CAMPAIGN_ID "-done"
-#if KS_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
+#if KS_MODULE_HELPER
 #define NK_PROBE_MODULE_CALLS
 #endif
 
@@ -2286,7 +2296,7 @@ static void pf3_run(void)
 #endif /* KS_CASE_PARTITION_HIGH_FRAG */
 
 /* ------------------------------------------------------------------------- */
-#if KS_THREAD_TIME || KS_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
+#if KS_THREAD_TIME || KS_MODULE_HELPER
 
 /* #6094: calls a tennis game makes and no PSP has answered for. The three cases collect a record's
    words one by one. Every record is PASS with raw words, or SKIP when the thread, callback or module
@@ -3165,7 +3175,7 @@ static int tt_run(void)
 #endif /* KS_CASE_THREAD_TIME */
 
 /* ------------------------------------------------------------------------- */
-#if KS_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
+#if KS_MODULE_HELPER
 
 /* #6094: the module manager calls a game makes, on a small module of our own with a module_start and
    a module_stop (probe_hle_nostart_helper.c, case 242, host0:/hle_module_calls_helper.prx). Modules
@@ -3178,8 +3188,12 @@ static int tt_run(void)
      module_stop, a cut-off module file, input pointers a user program may not use, the probe's own
      module, an unload while the module's thread lives, and last of all
      sceKernelStopUnloadSelfModuleWithStatus from the helper's own thread.
+   - hle-module-self-live (292, #5656, #2397): the helper ends itself in both ways while a second thread
+     of its own sleeps, and what sceKernelSelfStopUnloadModule does with a status, with arguments and
+     when module_stop refuses.
    Files: three small made-up ones on host0, removed again. */
 #define MC_HELPER "host0:/hle_module_calls_helper.prx"
+#define MC_PAST_RAM 0x0C000000u      /* behind the 64 MB of a PSP-3000 */
 
 static volatile uint32_t s_words[MC_WORDS] __attribute__((aligned(64)));
 static McBlock s_block;
@@ -3951,7 +3965,90 @@ static int me_run(void)
 
 #endif /* KS_CASE_MODULE_CALLS_EDGE */
 
-#endif /* KS_CASE_MODULE_CALLS, KS_CASE_MODULE_CALLS_EDGE */
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == KS_CASE_MODULE_SELF_LIVE
+
+/* The helper's thread ends its own module, while this thread waits for that thread's end. Every row has 27
+   words: the uid, StartModule's return, the caller's thread, the second thread; the caller's thread's end
+   (its exit status), the status word of sceKernelStopUnloadSelfModuleWithStatus, the word behind the call, 1 when
+   the module's first word of code is still in memory; module_stop's ten words; the module by its address, and by its
+   uid; the second thread: sceKernelReferThreadStatus, its status, its wait type, sceKernelTerminateDeleteThread;
+   stop, its status and unload when the module is still there. result: what the call returned to its caller,
+   the sentinel when it did not come back. */
+static void ends_itself(const char *case_id, uint32_t thread, uint32_t exit_status, uint32_t arg_bytes, void *argp,
+                        uint32_t stop_result)
+{
+    static int self_status;
+    uint32_t status;
+    fresh();
+    self_status = (int)MC_SENTINEL;
+    s_words[MC_W_SET_STOP_RESULT] = stop_result;
+    s_block.thread = thread;
+    s_block.self_exit = exit_status;
+    s_block.self_args = arg_bytes;
+    s_block.self_argp = argp;
+    s_block.self_status = &self_status;
+    const SceUID uid = load(case_id);
+    if (uid < 0) {
+        skip(case_id, 27, (uint32_t)uid);
+        return;
+    }
+    hle_step(case_id);
+    put((uint32_t)uid);
+    put(start(uid, &status, NULL));     /* the helper's thread makes the call 50 ms after this */
+    put(s_words[MC_W_THREAD]);
+    put(s_words[MC_W_BESIDE]);
+    const uint32_t anchor = s_words[MC_W_ANCHOR];
+    const uint32_t code = anchor != MC_SENTINEL ? *(const volatile uint32_t *)(uintptr_t)anchor : 0u;
+    SceUInt timeout = 1000000;
+    put((int)s_words[MC_W_THREAD] >= 0
+            ? (uint32_t)sceKernelWaitThreadEnd((SceUID)s_words[MC_W_THREAD], &timeout) : MC_SENTINEL);
+    sceKernelDelayThread(100000);
+    put((uint32_t)self_status);
+    put(s_words[MC_W_SELF_AFTER]);
+    put(anchor != MC_SENTINEL && *(const volatile uint32_t *)(uintptr_t)anchor == code ? 1u : 0u);
+    put_words(MC_W_STOP, MC_W_ANCHOR - MC_W_STOP);
+    const uint32_t left = by_address(anchor);
+    put(left);
+    put(query(uid));
+    const SceUID beside = (SceUID)s_words[MC_W_BESIDE];
+    if ((thread & MC_THREAD_BESIDE) != 0u && beside >= 0) {
+        SceKernelThreadInfo info;
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        put((uint32_t)sceKernelReferThreadStatus(beside, &info));
+        put((uint32_t)info.status);
+        put((uint32_t)info.waitType);
+        put((uint32_t)sceKernelTerminateDeleteThread(beside));
+    } else {
+        for (unsigned i = 0; i < 4u; i++) {
+            put(MC_SENTINEL);
+        }
+    }
+    if ((int)left >= 0) {   /* still there: stop it the usual way */
+        put_end(uid);
+    }
+    emit(case_id, 27, s_words[MC_W_SELF_RETURN]);
+}
+
+static int ml_run(void)
+{
+    static uint32_t args[2] = {0x5E1F0077u, 0x5E1F0078u};
+    ends_itself("ml-status-beside", MC_THREAD_STOPS_ITSELF | MC_THREAD_BESIDE, 0x11u, 0u, NULL, 0u);
+    ends_itself("ml-self-0x12", MC_THREAD_SELF_STOPS, 0x12u, 0u, NULL, 0u);
+    ends_itself("ml-self-minus-17", MC_THREAD_SELF_STOPS, 0xFFFFFFEFu, 0u, NULL, 0u);
+    ends_itself("ml-self-args", MC_THREAD_SELF_STOPS, 0u, sizeof(args), args, 0u);
+    ends_itself("ml-self-refused", MC_THREAD_SELF_STOPS, 0u, 0u, NULL, 1u);
+    ends_itself("ml-self-result-0x44", MC_THREAD_SELF_STOPS, 0u, 0u, NULL, 0x44u);
+    ends_itself("ml-self-beside", MC_THREAD_SELF_STOPS | MC_THREAD_BESIDE, 0u, 0u, NULL, 0u);
+    /* The form boot 165 took without a fault (PSP-HLE-SELFSTOP-001): what does module_stop get? Last. */
+    ends_itself("ml-self-argp-past-ram", MC_THREAD_SELF_STOPS, 0u, 4u, (void *)MC_PAST_RAM, 0u);
+    return 1;
+}
+
+#endif /* KS_CASE_MODULE_SELF_LIVE */
+
+#endif /* KS_MODULE_HELPER */
 
 static int hle_run(void)
 {
@@ -3964,6 +4061,8 @@ static int hle_run(void)
     return mc_run();
 #elif PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
     return me_run();
+#elif PSP_ORACLE_CASE == KS_CASE_MODULE_SELF_LIVE
+    return ml_run();
 #elif PSP_ORACLE_CASE == KS_CASE_IO_EOF
     ke_io();
     return 1;

@@ -2056,6 +2056,12 @@ HLE_MODULE_CALLS_EDGE_ROWS = (
     ("me-self-stop-args", 23), ("me-self-stop-refused", 23),
 )
 _register_campaign_probe("hle-module-calls-edge", "PSP-HLE-MODULE-CALLS-002", HLE_MODULE_CALLS_EDGE_ROWS)
+# 292 (#5656): the helper ends its own module, alone and with a second thread of its own asleep.
+HLE_MODULE_SELF_LIVE_ROWS = tuple((row, 27) for row in (
+    "ml-status-beside", "ml-self-0x12", "ml-self-minus-17", "ml-self-args",
+    "ml-self-refused", "ml-self-result-0x44", "ml-self-beside", "ml-self-argp-past-ram",
+))
+_register_campaign_probe("hle-module-self-live", "PSP-HLE-MODULE-SELF-001", HLE_MODULE_SELF_LIVE_ROWS)
 # 244 and 245: the rows of 240 and 241, by a program that declares SDK 6.06 first.
 _register_campaign_probe("hle-thread-time-calls-sdk6", "PSP-HLE-THREAD-TIME-002",
                          (("sdk6-declare", 2), *HLE_THREAD_TIME_ROWS))
@@ -4830,7 +4836,7 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-null-out-pointers", "hle-audio-src", "hle-timer-order", "hle-savedata-getsize",
     "hle-savedata-nodata",
     "hle-io-trunc", "hle-thread-time-calls", "hle-module-calls", "hle-module-calls-edge",
-    "hle-thread-time-calls-sdk6", "hle-module-calls-sdk6",
+    "hle-thread-time-calls-sdk6", "hle-module-calls-sdk6", "hle-module-self-live",
     # The movie cases: SKIP where a library is not there or a call before did not return.
     "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,

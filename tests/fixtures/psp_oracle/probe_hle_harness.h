@@ -25,7 +25,9 @@
 /* What the helper's own thread does, if module_start makes one. */
 #define MC_THREAD_NONE 0u
 #define MC_THREAD_SLEEPS 1u
-#define MC_THREAD_STOPS_ITSELF 2u
+#define MC_THREAD_STOPS_ITSELF 2u        /* sceKernelStopUnloadSelfModuleWithStatus */
+#define MC_THREAD_SELF_STOPS 3u          /* sceKernelSelfStopUnloadModule */
+#define MC_THREAD_BESIDE 0x100u          /* and module_start makes a second thread first, which sleeps */
 
 /* The block module_start gets. Every pointer is the probe's memory, which outlives the helper. */
 typedef struct {
@@ -49,6 +51,7 @@ enum {
     MC_W_SELF_RETURN, MC_W_SELF_AFTER,
     MC_W_SET_STOP_RESULT,    /* the probe writes these two; module_stop reads them */
     MC_W_SET_STOP_DELAY,
+    MC_W_BESIDE,             /* the second thread */
     MC_WORDS
 };
 

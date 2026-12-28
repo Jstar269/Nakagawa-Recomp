@@ -4065,7 +4065,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {270, 271, 272, 273, 274, 290, 1272}
                          | {285, 286, 287, 288}
                          | {260, 261, 262}
-                         | {240, 241, 242, 243, 244, 245}
+                         | {240, 241, 242, 243, 244, 245, 292}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
@@ -17835,9 +17835,10 @@ class ModuleThreadCallsProbeTests(unittest.TestCase):
         ("hle-module-calls-edge", 243, "KS_CASE_MODULE_CALLS_EDGE", "PSP-HLE-MODULE-CALLS-002"),
         ("hle-thread-time-calls-sdk6", 244, "KS_CASE_THREAD_TIME_SDK6", "PSP-HLE-THREAD-TIME-002"),
         ("hle-module-calls-sdk6", 245, "KS_CASE_MODULE_CALLS_SDK6", "PSP-HLE-MODULE-CALLS-003"),
+        ("hle-module-self-live", 292, "KS_CASE_MODULE_SELF_LIVE", "PSP-HLE-MODULE-SELF-001"),
     )
-    START = "#if KS_THREAD_TIME || KS_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE\n"
-    END = "#endif /* KS_CASE_MODULE_CALLS, KS_CASE_MODULE_CALLS_EDGE */\n"
+    START = "#if KS_THREAD_TIME || KS_MODULE_HELPER\n"
+    END = "#endif /* KS_MODULE_HELPER */\n"
     # Every firmware call the sections may make.
     CALLS = frozenset({
         "sceIoOpen", "sceIoClose", "sceIoRead", "sceIoWrite", "sceIoRemove",
@@ -17863,6 +17864,7 @@ class ModuleThreadCallsProbeTests(unittest.TestCase):
     HELPER_CALLS = frozenset({
         "sceKernelGetThreadId", "sceKernelGetThreadCurrentPriority", "sceKernelReferThreadStatus",
         "sceKernelGetModuleId", "sceKernelStopUnloadSelfModuleWithStatus", "sceKernelDelayThread",
+        "sceKernelSelfStopUnloadModule",
         "sceKernelSleepThread", "sceKernelExitDeleteThread", "sceKernelCreateThread", "sceKernelStartThread",
     })
     probe: ClassVar[str]
@@ -17904,14 +17906,14 @@ class ModuleThreadCallsProbeTests(unittest.TestCase):
                 self.assertEqual(_campaign_host0_log_path(Path("/scratch"), case).name, f"{stem}_log.txt")
                 self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
                 self.assertIn(case, parse_golden.HLE_MACHINERY_STATUS_CASES)
-        for case in ("hle-module-calls", "hle-module-calls-edge", "hle-module-calls-sdk6"):
+        for case in ("hle-module-calls", "hle-module-calls-edge", "hle-module-calls-sdk6", "hle-module-self-live"):
             self.assertEqual(oracle_matrix.COMPANION_CASES[case], ("hle-module-calls-helper",))
         self.assertIn("TARGET = $(BUILD_DIR)/hle_module_calls_helper\n"
                       "OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o\nLDFLAGS += -nostartfiles\n",
                       self.makefile)
 
     def test_every_row_is_named_in_the_probe_and_every_named_row_is_registered(self) -> None:
-        named = set(re.findall(r'"((?:tt|mc|me|sdk6)-[a-z0-9-]+)"', self.code))
+        named = set(re.findall(r'"((?:tt|mc|me|ml|sdk6)-[a-z0-9-]+)"', self.code))
         rows = {row for case, *_ in self.CASES for row in CAMPAIGN_PROBE_CASES[case][0].semantic_cases}
         self.assertEqual(sorted(rows - named), [])
         # What is named and is no row is a step name of its own or a thread's name.
@@ -17927,6 +17929,11 @@ class ModuleThreadCallsProbeTests(unittest.TestCase):
         self.assertEqual(last, ("me-self-stop", "me-self-stop-args", "me-self-stop-refused"))
         last = CAMPAIGN_PROBE_CASES["hle-thread-time-calls"][0].semantic_cases[-3:]
         self.assertEqual(last, ("tt-dispatch-off", "tt-alarm-handler", "tt-interrupts-off"))
+        # hle-module-self-live: the pointer behind the memory comes last, and the helper's second thread only sleeps.
+        self.assertEqual(CAMPAIGN_PROBE_CASES["hle-module-self-live"][0].semantic_cases[-1], "ml-self-argp-past-ram")
+        self.assertEqual(_c_function_bodies(self.helper)["mc_beside"].split(), [
+            "{", "(void)args;", "(void)argp;", "sceKernelSleepThread();", "return",
+            "sceKernelExitDeleteThread(0x68);", "}"])
 
     def test_the_sdk6_cases_repeat_the_rows_after_declaring_the_version(self) -> None:
         for case in ("hle-thread-time-calls", "hle-module-calls"):
@@ -24633,6 +24640,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-module-calls-edge", "PSP-HLE-MODULE-CALLS-002", "NOT_RUN"),
             ("hle-thread-time-calls-sdk6", "PSP-HLE-THREAD-TIME-002", "NOT_RUN"),
             ("hle-module-calls-sdk6", "PSP-HLE-MODULE-CALLS-003", "NOT_RUN"),
+            ("hle-module-self-live", "PSP-HLE-MODULE-SELF-001", "NOT_RUN"),
         )
         docs = {row[0]: row for row in self._table_rows(self.doc) if len(row) == 4}
         readme = {row[0]: row for row in self._table_rows(self.readme) if len(row) == 3}
