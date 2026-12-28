@@ -876,6 +876,12 @@ NkMemstickOwnershipResult nk_memstick_look_game_units(const char *saves_root,
                                                       const NkMemstickChangedLook *look,
                                                       NkMemstickGameUnits *out, char *err,
                                                       size_t err_size);
+/* The units of a game's own old folder, all its own, listed like a stick's; a folder that isn't there
+   has none. Asks `look` before each entry. Only reads. */
+NkMemstickOwnershipResult nk_memstick_look_own_folder(const char *folder,
+                                                      const NkMemstickChangedLook *look,
+                                                      NkMemstickGameUnits *out, char *err,
+                                                      size_t err_size);
 void nk_memstick_game_units_free(NkMemstickGameUnits *units);
 
 #ifdef __cplusplus

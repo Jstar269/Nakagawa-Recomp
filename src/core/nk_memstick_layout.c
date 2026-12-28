@@ -5595,6 +5595,33 @@ static NkMemstickOwnershipResult owner_classify(const NkMemstickSavePlan *plan,
     return named ? NK_MEMSTICK_OWNERSHIP_OK : NK_MEMSTICK_OWNERSHIP_IO;
 }
 
+NkMemstickOwnershipResult nk_memstick_look_own_folder(const char *folder,
+                                                      const NkMemstickChangedLook *look,
+                                                      NkMemstickGameUnits *out, char *err,
+                                                      size_t err_size) {
+    OwnerUnits units = {0}, odd = {0};
+    NkMemstickOwnershipResult result = NK_MEMSTICK_OWNERSHIP_OK;
+    if (err && err_size) err[0] = '\0';
+    if (!out || !folder) return NK_MEMSTICK_OWNERSHIP_INVALID;
+    memset(out, 0, sizeof(*out));
+    if (!nk_platform_path_missing(folder))
+        result = owner_walk(folder, "", &units, &odd, look, err, err_size);
+    for (size_t i = 0; i < units.count; ++i) {
+        units.items[i].owner = NK_MEMSTICK_OWNER_OWN;
+        units.items[i].rules = NK_MEMSTICK_RULE_PLAN;
+    }
+    for (size_t i = 0; i < odd.count; ++i) {
+        odd.items[i].rules = NK_MEMSTICK_RULE_PLAN;
+        owner_printable(odd.items[i].path);
+    }
+    out->units = units.items;
+    out->unit_count = units.count;
+    out->left_out = odd.items;
+    out->left_out_count = odd.count;
+    if (result != NK_MEMSTICK_OWNERSHIP_OK) nk_memstick_game_units_free(out);
+    return result;
+}
+
 NkMemstickOwnershipResult nk_memstick_read_game_units(const char *saves_root,
                                                       const NkMemstickOwnerGame *games,
                                                       size_t game_count, size_t game,

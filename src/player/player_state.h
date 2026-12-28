@@ -2247,8 +2247,11 @@ typedef enum {
 
 /* Where the Saves page works (#2744), by the layout record of the saves folder
  * (nk_memstick_layout.h):
- * - OLD_FOLDER: there is no record and no shared stick. Every action works on <saves>/<slot>, as
- *   before.
+ * - OLD_FOLDER: there is no record and no shared stick, as always on Android. Every action works on
+ *   <saves>/<slot>, all of which is the game's. Its backups leave out what they do on the stick
+ *   (below), and the archive's comment then says so: Restore puts such a backup back unit by unit,
+ *   and one of the whole folder in the place of the folder. Remove with saves deletes the folder, so
+ *   it needs a backup of all of it, or asks.
  * - MOVING: the first move to the shared stick is under way, or stopped before its end (the
  *   refusal tells which by the stick lock: a game's start finishes it). Back up and Open save folder work
  *   on the old folder; Restore, Add a save and Remove with saves refuse with SAVES_NOT_MOVED,
@@ -2603,8 +2606,9 @@ bool player_app_save_date_text(int64_t when, char *out, size_t out_size);
 /* The current local time as a backup stamp, YYYYMMDD-HHMMSS. */
 void player_app_save_stamp_now(char *out, size_t out_size);
 /* Writes a backup of the title's save folder (on the shared stick, its units), named with
- * `stamp`, and reads it back whole before keeping it. NOTHING when the folder is missing or
- * empty, or the game has no units on the stick. out_path gets the new file's path. On DONE,
+ * `stamp`, and reads it back whole before keeping it. PlayerSavesPlace says what it leaves out.
+ * NOTHING when the folder is missing or empty, or the game has no units on the stick, or nothing that
+ * goes into a backup. out_path gets the new file's path. On DONE,
  * error names what was too big for the backup and left out, or is empty. */
 PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const char *stamp,
                                            PlayerSaveBackupKind kind, char *out_path,
@@ -2622,9 +2626,10 @@ size_t player_app_list_save_backups(const PlayerApp *app, int game_index, Player
  * before that swap deletes the new folder and leaves the saves as they were; a failed swap
  * puts the old folder back. A swap that cannot be confirmed on the disk afterwards still returns
  * DONE (the saves are restored, and the old ones kept), with `error` saying so.
- * On the shared stick the archive's units are written one by one instead (PlayerSavesPlace),
- * `kept` gets the Kept copies folder of the units it replaced (empty when none), and on DONE
- * `error` names the units it did not write because they are another game's or shared. A unit
+ * On the shared stick, and for a backup that isn't the whole save folder, the archive's units are
+ * written one by one instead (PlayerSavesPlace), `kept` gets the folder of the units it replaced, in
+ * Kept copies or "<folder>-aside-<stamp>" (empty when none), and on DONE `error` names the units it
+ * did not write because they are another game's or shared, or a homebrew program's that changed. A unit
  * whose write fails part way is put back; the units written before it stay restored, and `error`
  * says where each one replaced is. */
 PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,

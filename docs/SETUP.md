@@ -542,10 +542,12 @@ from a 3DS build is named `nakagawa-build-for-…`, and the next 3DS build of th
 
 Before play, Nakagawa backs up the game's saves if they changed since the last automatic backup.
 On the shared Memory Stick these are only this game's saves, so another game's saves never start or
-fill one. Files that a disc game installed in `PSP/GAME` are not in it: the game can copy them from its
-disc again. The same goes for installed data that you copied from a PSP, which keeps it beside the saves
-in `PSP/SAVEDATA`. Nakagawa tells it from a save by the game's disc image: apart from `PARAM.SFO`, every
-file in the folder is also in the disc's `PSP_GAME/INSDIR`, with the same name and size.
+fill one. A game whose saves aren't there yet, and on Android every game, has them in a folder of its
+own, and the same rules hold for it. Files that a disc game installed in `PSP/GAME` are not in the
+backup: the game can copy them from its disc again. The same goes for installed data that you copied from
+a PSP, which keeps it beside the saves in `PSP/SAVEDATA`. Nakagawa tells it from a save by the game's disc
+image: apart from `PARAM.SFO`, every file in the folder is also in the disc's `PSP_GAME/INSDIR`, with the
+same name and size.
 A homebrew program keeps its saves among its own files, in its folder in `PSP/GAME`. Nakagawa knows those
 files from the copy it made when you added the program, so this backup and **Back up saves** hold only what
 the program wrote or changed there; when that is too big for one, the library says that the automatic backup
@@ -555,8 +557,9 @@ the folder; add the program again as it was, start it once, and restore then. Wh
 files apart, because its copy is gone or another version is in the folder, the backup holds the whole folder.
 A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's installed data
 when it fits beside the saves; a folder that doesn't is left out and named. **Remove from library**
-never deletes a folder that is left out like this, also when you chose **Delete without a backup**: it
-stays on the shared stick, and the message names it.
+never deletes a folder on the shared stick that is left out like this, also when you chose **Delete
+without a backup**: it stays there, and the message names it. In a game's own folder it asks first whether
+everything goes without a backup.
 **Settings > Game > Auto save backups** keeps five versions per game by
 default. Use **−** and **+** to choose **Off** or one to twenty versions. **Off** stops taking and rotating
 automatic backups. Only **Before play**
