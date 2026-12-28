@@ -4519,13 +4519,12 @@ static bool text_whole_between(const NkUiDrawList *draw, NkUiId id, float top, f
 
 /* Why Done was refused is read whole as the editor stands, with what is typed and the keys: the
    player who pressed Done must not have to scroll to learn why nothing happened (#4817). The
-   longest reason of each editor (nk_adhoc_relay.c). The title stays too, except over the
-   server's longest reason at 150% text. */
+   longest reason of each editor (nk_adhoc_relay.c). The title stays too. */
 static void test_refused_editor_shows_why(void) {
     static const struct { const char *name, *reason; int editor; const char *last; } refused[] = {
         {"nickname", NULL, REFUSED_SERVER, "count more."},
         {"server", "a port is not a whole number from 1 to 65535 (host:lobby_port or "
-                   "host:lobby_port,data_port)", REFUSED_SERVER, "65535."},
+                   "host:lobby_port,data_port)", REFUSED_SERVER, "data_port)."},
         {"Local play address", "it is not a home-network address (those start 10., 172.16. to 172.31., "
                                "192.168. or 169.254.)", REFUSED_ADDRESS, "169.254.)."},
         {"port offset", NULL, REFUSED_PORT, "65535."}
@@ -4566,9 +4565,7 @@ static void test_refused_editor_shows_why(void) {
                                   strstr(dump, refused[e].last) == NULL)) {
                 wrong = "does not say all of why Done was refused";
             }
-            if (wrong == NULL && !(refused[e].reason != NULL && refused[e].editor == REFUSED_SERVER &&
-                                   k_opening_sizes[z].pct == 150) &&
-                !first_line_whole(draw, FLOW_ID_TITLE)) wrong = "cuts its title";
+            if (wrong == NULL && !first_line_whole(draw, FLOW_ID_TITLE)) wrong = "cuts its title";
             if (wrong != NULL) {
                 fprintf(stderr, "  the refused %s editor at %d x %d, %d%% text %s\n", refused[e].name, w, h,
                         k_opening_sizes[z].pct, wrong);
