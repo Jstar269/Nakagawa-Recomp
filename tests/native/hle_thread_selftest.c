@@ -5214,7 +5214,7 @@ static void test_debug_commands(void) {
     sr_hle_test_debug_commands_vblank(10u);          /* off again: reads and writes nothing */
     sr_hle_test_debug_commands_reset();
 
-    FILE *log = fopen(log_path, "rb");
+    FILE *log = fopen(log_path, "r");   /* a text file: Windows ends its lines with CR LF */
     size_t got = log ? fread(text, 1, sizeof text - 1u, log) : 0u;
     if (log) fclose(log);
     text[got] = '\0';
