@@ -702,6 +702,25 @@ class TestImportedHelperSelection(unittest.TestCase):
                     self.assertEqual(selected("src/rt/driver.c"), ["tools.test_through_pkg"])
                     self.assertEqual(selected("tools/gate_stub.c"), ["tools.test_through_pkg"])
 
+    def test_module_import_can_inherit_tests_by_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._root(scratch)
+            (root / "tools/test_shared.py").write_text(dedent("""\
+                import unittest
+                class TestShared(unittest.TestCase):
+                    def test_read(self):
+                        open("src/rt/other.c")
+                """), encoding="utf-8")
+            (root / "tools/test_user.py").write_text(dedent("""\
+                from tools import test_shared
+                from unittest import TestCase
+                for cls in vars(test_shared).values():
+                    if isinstance(cls, type) and issubclass(cls, TestCase):
+                        class Variant(cls):
+                            pass
+                """), encoding="utf-8")
+            self.assertIn("tools.test_user", contrib_check._source_tests_for_paths(["src/rt/other.c"], root))
+
     def test_importing_a_fixture_does_not_run_unrelated_test_methods(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = self._root(scratch)

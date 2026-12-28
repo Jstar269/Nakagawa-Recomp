@@ -3942,15 +3942,17 @@ static int check_pspautotests_vdet(void) {
     bad |= psp_autotest_refused("vdet.q under a T prefix", 0x67088480u, 0xe4u, 0x1bu, 0u);
     bad |= psp_autotest_refused("vdet.q under a D prefix", 0x67088480u, 0xe4u, 0xe4u, 0x1u);
     /* The matrix forms with a prefix that PSP-VFPU-PREFIX-002 does not record: only .q, and for vmscl only a
-     * destination clear of the source and the scalar. Each is tried under an S and under a D prefix. */
+     * destination clear of the source and the scalar. Each is tried under S, T and D separately. */
     static const struct { const char *label; uint32_t w; } matrix[] = {
         {"vmscl.p", 0xf2040088u}, {"vmscl.t", 0xf2048008u}, {"vmscl.q in place", 0xf2048080u},
         {"vmscl.q, scalar in the destination", 0xf2088088u}, {"vmscl.q, second encoding", 0xf3818088u},
+        {"vmmov.s", 0xf3800008u},
         {"vmmov.p", 0xf3800088u}, {"vmmov.t", 0xf3808008u}, {"vtfm2.p", 0xf0840088u}, {"vtfm3.t", 0xf1048008u},
         {"vhtfm2.s", 0xf0840008u}, {"vhtfm3.p", 0xf1040088u},
     };
     for (unsigned i = 0; i < sizeof(matrix) / sizeof(matrix[0]); i++) {
         bad |= psp_autotest_refused(matrix[i].label, matrix[i].w, 0xf00e4u, 0xe4u, 0u);
+        bad |= psp_autotest_refused(matrix[i].label, matrix[i].w, 0xe4u, 0x1bu, 0u);
         bad |= psp_autotest_refused(matrix[i].label, matrix[i].w, 0xe4u, 0xe4u, 0x1u);
         CpuState plain;
         setup_identity_compute(&plain);
@@ -4890,9 +4892,6 @@ static int check_vfpu_prefix_forms_measured(void) {
         const uint32_t w = forms[f].w;
         const unsigned at = forms[f].result == ON_S ? 0u : forms[f].result == ON_T ? 4u : 32u;
         const unsigned end = at + (forms[f].result == MATRIX ? 4u + ((w >> 5) & 4u) + ((w >> 12) & 8u) : 4u);
-        int body = -1;
-        for (int i = 0; i < OVERLAP_DIFF_NCASES && body < 0; i++)
-            if (overlap_diff_cases[i].w == w) body = i;
         for (int r = 0; r < 7; r++) {
             uint32_t h = 0x811c9dc5u;
             int ok = 1;
@@ -4913,6 +4912,11 @@ static int check_vfpu_prefix_forms_measured(void) {
                 if (kind == 2) memcpy(before.vfpuCtrl, dest[c], sizeof(dest[c]));
                 interp = before;
                 const int rc = sr_vfpu_interp(&interp, w);
+                CpuState aot = before;
+                prefix_form_run(&aot, w);
+                ok &= sweep_stopped == (rc == SR_VFPU_OTHER);
+                aot.pc = interp.pc;
+                ok &= memcmp(&aot, &interp, sizeof(aot)) == 0;
                 if (((kind == 0 ? forms[f].stop_s : kind == 2 ? forms[f].stop_d : 0u) >> c) & 1u) {
                     ok &= rc == SR_VFPU_OTHER && memcmp(&interp, &before, sizeof(before)) == 0;
                     continue;
@@ -4930,12 +4934,6 @@ static int check_vfpu_prefix_forms_measured(void) {
                 h = prefix_forms_hash(h, flags);
                 for (unsigned i = 0; i < 4u; i++)
                     h = prefix_forms_hash(h, forms[f].result == SEED ? interp.vfpuCtrl[seed[i]] : interp.vi[end - 4u + i]);
-                if (body >= 0) {
-                    CpuState aot = before;
-                    overlap_diff_run_codegen(&aot, body);
-                    aot.pc = interp.pc;
-                    ok &= memcmp(&aot, &interp, sizeof(aot)) == 0;
-                }
             }
             g_checks++;
             if (ok && h == forms[f].digest[r]) continue;

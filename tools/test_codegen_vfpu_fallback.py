@@ -306,8 +306,8 @@ int main(void) {{
         # pspautotests e37443a6 tests/cpu/vfpu (recorded on a PSP) holds results for
         # vdet.p/.t/.q, vsbn.s, vuc2i.q, vc2i.q and vt5551.q/vt5650.q. Before this
         # change each word below raised Unsupported and ran as a VFPU_UNSUPPORTED stop.
-        # The direct forms keep the identity-prefix guard; the routed ones call
-        # sr_vfpu_interp, which refuses prefixes on them.
+        # Direct forms route pending prefixes through sr_vfpu_prefixed. The other
+        # forms use sr_vfpu_interp even with identity prefixes.
         direct = {
             0x67080480: ("float _s[4]={s->v[16],s->v[17]},_t[4]={s->v[32],s->v[33]};",
                          "sr_vfpu_det(_s,_t,2)", "s->v[0]=_dd[0];"),
@@ -322,6 +322,7 @@ int main(void) {{
                 body, saddr, ssize = codegen.vfpu_effect(0x3400, word)
                 self.assertEqual((saddr, ssize), (None, 0))
                 self.assertNotIn("sr_vfpu_interp", body)
+                self.assertIn(f"sr_vfpu_prefixed(s,0x{word:08x}u)", body)
                 for fragment in fragments:
                     self.assertIn(fragment, body)
                 for token in ("s->vfpuCtrl[0]!=0xe4u", "s->vfpuCtrl[2]!=0u",

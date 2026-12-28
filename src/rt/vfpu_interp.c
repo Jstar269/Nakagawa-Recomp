@@ -1052,7 +1052,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         vreg_idx(vs, n, si); vreg_idx(vt, n, ti);
         uint8_t dst[1]; vreg_idx(vd, 1, dst);
         /* S's last lane is not read: vhdp ends in 1.0 * b[n-1], that 1.0 under the user's abs and
-         * negate (PSP-VFPU-PREFIX-002, .q; INFERRED for .p and .t) */
+         * negate (PSP-VFPU-PREFIX-002, .q; INFERRED for .s, .p and .t) */
         dd[0] = sr_vfpu_dot4(a, b, s, si, sr_vfpu_one_lane(s->vfpuCtrl[0], n - 1), ti, s->vfpuCtrl[1], n);
         VFPU_NAN("vhdp.s", dd, 1, a, n, b, n);
         sr_vwrite(s, dst, dd, 1, s->vfpuCtrl[2]); eat_prefix(s); return SR_VFPU_COMPUTE;
@@ -1092,17 +1092,17 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                     ta[c] = s->v[mreg_idx(vs, side, b, c)];
                     tb[c] = s->v[mreg_idx(vt, side, a, c)];
                 }
-                r[a * 4 + b] = sr_vfpu_sop(ta, tb, side);
+                r[a * side + b] = sr_vfpu_sop(ta, tb, side);
             }
         /* Only the last element takes the prefixes, as a vdot does (PSP-VFPU-PREFIX-002, .q;
-         * INFERRED for .p and .t). */
+         * INFERRED for .s, .p and .t). */
         float last[1], sa[4], ta[4];
         uint8_t dst[1];
         for (int k = 0; k < side; k++) {
             si[k] = (uint8_t)mreg_idx(vs, side, side - 1, k);
             ti[k] = (uint8_t)mreg_idx(vt, side, side - 1, k);
         }
-        last[0] = r[side * 5 - 5] = sr_vfpu_dot4(sa, ta, s, si, s->vfpuCtrl[0], ti, s->vfpuCtrl[1], side);
+        last[0] = r[side * side - 1] = sr_vfpu_dot4(sa, ta, s, si, s->vfpuCtrl[0], ti, s->vfpuCtrl[1], side);
         dst[0] = (uint8_t)mreg_idx(vd, side, side - 1, side - 1);
 #ifdef SR_NAN_TRAP
         {   float _nt_in[32]; int _nt_n = 0;
@@ -1114,7 +1114,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
 #endif
         for (int a = 0; a < side; a++)
             for (int b = 0; b < side; b++)
-                if (a + b < 2 * side - 2) s->v[mreg_idx(vd, side, a, b)] = r[a * 4 + b];
+                if (a + b < 2 * side - 2) s->v[mreg_idx(vd, side, a, b)] = r[a * side + b];
         sr_vwrite(s, dst, last, 1, s->vfpuCtrl[2]);
         eat_prefix(s); return SR_VFPU_COMPUTE;
     }
@@ -1175,8 +1175,8 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                  * nothing (PSP-VFPU-PREFIX-002, .q; pspautotests 49ed32cd prefix_consume.expected
                  * shows C000 as with none). */
                 int side = n;
+                if (side != 4 && !sr_vfpu_pfx_none(s)) return SR_VFPU_OTHER;
                 if (s->vfpuCtrl[0] != 0xe4u || s->vfpuCtrl[2] != 0u) {
-                    if (side != 4) return SR_VFPU_OTHER; /* .p and .t: not recorded with a prefix */
                     float col[4];
                     for (int i = 0; i < side; i++) {
                         si[i] = (uint8_t)mreg_idx(vs, side, side - 1, i);
@@ -1212,7 +1212,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                     s->v[mreg_idx(vd, side, j, i)] = val;
                 }
             /* The last column takes S's abs and negate bits and D, as vidt, vzero and vone do
-             * (PSP-VFPU-PREFIX-002, vmidt.q; INFERRED for vmzero, vmone, .p and .t). */
+             * (PSP-VFPU-PREFIX-002, vmidt.q; INFERRED for vmzero, vmone and vmidt.s/.p/.t). */
             float col[4];
             for (int i = 0; i < side; i++) di[i] = (uint8_t)mreg_idx(vd, side, side - 1, i);
             sr_vfpu_const_read(col, s, side, which == 3 ? 1u << (2 * (side - 1)) : which == 6 ? 0u : 0x55u,

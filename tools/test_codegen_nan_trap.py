@@ -1291,6 +1291,23 @@ int main(void) {{
         env.update({f"T{i}": t_bits for i in range(len(self.t_lanes))})
         return env
 
+    def test_short_products_report_every_result_in_order(self):
+        for side in (2, 3):
+            with self.subTest(side=side):
+                word = matrix_word(0, 4, 0, 8, side)
+                left, right, dest = vmmul_layout(0, 4, 8, side)
+                loads = lane_stores(left, "S") + lane_stores(right, "T")
+                # T is the identity except for a final 2. Only the final product overflows.
+                env = {f"S{i}": struct.pack(">f", i + 1).hex() for i in range(len(left))}
+                env.update({f"T{i}": ONE_BITS if i % (side + 1) == 0 else "0" for i in range(len(right))})
+                env[f"S{len(left) - 1}"] = FLT_MAX_BITS
+                env[f"T{len(right) - 1}"] = TWO_BITS
+                expected = [str((i + 1) * (2 if i // side == side - 1 else 1)) for i in range(len(dest) - 1)]
+                for exe in _compile_both_tiers(self, f"mul{side}", self.PC, word, loads, dest):
+                    result, reports = self.run_exe(exe, env)
+                    self.assertEqual(len(reports), 1, result.stderr)
+                    self.assertEqual(report_fields(reports[0])["out"], [*expected, "inf"])
+
     def test_both_matrices_are_reported_lane_for_lane(self):
         result, reports = self.run_exe(self.exe, self._env(ONE_BITS, FLT_MAX_BITS))
         self.assertEqual(len(reports), 1, result.stderr)

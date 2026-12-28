@@ -4803,7 +4803,8 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
             elf = work / "main.elf"
             # lv.s, jr ra, nop from test_codegen_vfpu_fallback.UnverifiedVfpuFormReportTests.
             write_elf(elf, words=(0x32 << 26, 0x03E00008, 0))
-            with (mock.patch.object(codegen, "_PATTERNS_CACHE", []),
+            # A previous translation in this process may have read a different table.
+            with (mock.patch.object(codegen, "_PATTERNS_CACHE", [[]]),
                   mock.patch("builtins.open", wraps=open) as direct,
                   mock.patch("io.open", wraps=io.open) as via_path,
                   contextlib.redirect_stdout(io.StringIO()),
@@ -4855,6 +4856,9 @@ class AnalyzerSourcesKeyTests(unittest.TestCase):
         sources = re.search(r"^CODEGEN_SOURCES := \$\(addprefix tools/,([^)]*)\)$", text, re.M)
         assert sources is not None
         self.assertEqual(set(sources.group(1).split()), self.generator_files("codegen.py")[0])
+        data = re.findall(r"^CODEGEN_SOURCES \+= (.*)$", text, re.M)
+        self.assertLessEqual(self.translation_inputs() - {"tools/" + name for name in sources.group(1).split()},
+                             set(" ".join(data).split()))
         self.assertRegex(text, r"(?m)^\$\(BUILD_DIR\)/\$\(GAME_NAME\)_recomp\.c: .*\$\(CODEGEN_SOURCES\)")
 
     def digest_after(self, edit_name: str | None) -> str:
