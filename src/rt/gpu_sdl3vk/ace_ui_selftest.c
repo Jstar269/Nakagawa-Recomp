@@ -1119,6 +1119,15 @@ static void cell_dialog_boxes(void) {
         (void)run_text(build(ui, &f, &density), ACE_UI_ID_DIALOG_HEAD, got, sizeof(got));
         CHECK(strncmp(got, want, strlen(want)) == 0, "the save a question is about reads \"%s\"", got);
     }
+    /* A zero-width space and a word joiner the fonts lack are left out, not drawn as boxes (this
+     * backend refuses their first byte, and the box's with it). */
+    s_refused = (char)0xE2;
+    s_refused_box = 0;
+    dialog_open_utf8("A\xE2\x80\x8B" "B\xE2\x81\xA0" "C?", 0x10u);
+    f.dialog = &s_dialog;
+    f.save_list = NULL;
+    (void)run_text(build(ui, &f, &density), ACE_UI_ID_DIALOG_TEXT, got, sizeof(got));
+    CHECK(strcmp(got, "ABC?") == 0, "a question with marks that draw nothing reads \"%s\"", got);
     s_refused = 0;
     s_refused_box = 0;
     msgdialog_overlay_reset(&s_dialog);

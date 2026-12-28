@@ -17,6 +17,9 @@
 #ifndef SR_DIALOG_UI_SELFTEST
 #define SR_DIALOG_UI_SELFTEST 1
 #endif
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L   /* setenv, unsetenv */
+#endif
 #include "dialog_ui.h"
 
 #include <stdio.h>
@@ -832,6 +835,29 @@ static void test_moved_text_is_shown_again(void) {
     sr_msgdialog_overlay_set_host(0);
 }
 
+/* A long question the window drew while it scrolled, then shown whole some other way (the system
+ * message box, after a draw failed): the person read all of it there, so Yes is taken at once,
+ * and so is No. Without that word from the box, Cross on Yes only scrolls on, for ever.
+ * MUTANT: sr_dialog_ui_shown_whole is sr_dialog_ui_drawn(1) alone -- Yes is never taken. */
+static void test_shown_whole_takes_yes(void) {
+    const DialogUiLines lines = { 0, 3, 10 };
+    sr_msgdialog_overlay_set_host(1);
+    sr_dialog_ui_reset_draw_failed();
+    for (int answer = 0; answer < 2; answer++) {
+        CHECK(sr_dialog_ui_msg_open(units("Long"), 0, 0u, 0x10u, 0) == 1, "whole: the question opens");
+        sr_dialog_ui_msg_lines(&lines);
+        sr_dialog_ui_drawn(1);
+        CHECK(sr_dialog_ui_msg_scrolls(), "whole: it scrolls in the window");
+        sr_dialog_ui_tap(sr_dialog_ui_question(), DIALOG_TAP_YES);
+        CHECK(sr_msgdialog_overlay_active(), "whole: Yes is not taken before the end was shown");
+        sr_dialog_ui_shown_whole();
+        CHECK(!sr_dialog_ui_msg_scrolls() && sr_dialog_ui_msg_top() == 0, "whole: nothing is left to scroll");
+        sr_dialog_ui_tap(sr_dialog_ui_question(), answer ? DIALOG_TAP_NO : DIALOG_TAP_YES);
+        CHECK(!sr_msgdialog_overlay_active() && sr_msgdialog_overlay_poll() == (answer ? 2 : 1),
+              "whole: the answer given after the whole text was shown is taken");
+    }
+}
+
 static void test_env(const char *name, const char *value) {
 #ifdef _WIN32
     (void)_putenv_s(name, value ? value : "");
@@ -888,6 +914,7 @@ int main(void) {
     rows_build();
     test_policy();
     test_host_that_draws_nothing();
+    test_shown_whole_takes_yes();
     test_list_moves_and_load();
     test_list_overwrite_and_delete();
     test_list_open_limits();

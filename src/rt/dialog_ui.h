@@ -115,12 +115,36 @@ static inline int dialog_ui_automation_env(void) {
     return 0;
 }
 
+/* Whether nobody may be there to answer a system message box (gui.c, gui_dialog_box_allowed), the
+ * one place that asks. An automated run (above) is one; so is every run with a variable that
+ * ends it by itself, feeds it answers or input, takes its measurements unattended or puts it on
+ * the deterministic clock. A box holds the scheduler's thread, so in such a run no timed exit
+ * and no watchdog could end it. A drawn dialog does not ask this: it holds nothing, and a person
+ * who plays a save state answers it. tools/test_env_registry.py holds the list to the registry. */
+#define DIALOG_UI_UNWATCHED_ENV(X) \
+    X("SR_DETERMINISTIC_CLOCK") X("SR_GE_CAPTURE_EXIT") X("SR_HEADLESS") \
+    X("SR_HEADLESS_ACCEPT_PRESENTED_FRAMES") X("SR_LOADSTATE") X("SR_NOINPUT") X("SR_OSK_SCRIPT") \
+    X("SR_PERF_FRAMES") X("SR_SAVEDATA_LIST_SELECT") X("SR_SAVESTATE_AT") X("SR_VIDEOREC_START") \
+    X("SR_WATCHDOG_EXIT")
+static inline int dialog_ui_unwatched_env(void) {
+#define DIALOG_UI_UNWATCHED_NAME(name) name,
+    static const char *const names[] = { DIALOG_UI_UNWATCHED_ENV(DIALOG_UI_UNWATCHED_NAME) };
+#undef DIALOG_UI_UNWATCHED_NAME
+    if (dialog_ui_automation_env()) return 1;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        const char *value = getenv(names[i]);
+        if (value && value[0] && strcmp(value, "0") != 0) return 1;
+    }
+    return 0;
+}
+
 /* gui_dialog_host for a presenter that draws no dialogs and can open no message box (the
  * Nintendo 3DS build): always 0. `person` is 1 while someone holds the device or sits at the
  * window. Then, unless the run is hidden or automated, it first latches that the window cannot
  * show dialogs (sr_dialog_ui_abandon), so a question nobody can see gets No and never the game's
- * default button, a save list is cancelled and the log names the question, as at a desktop
- * window that cannot draw (#5899). Hidden and automated runs keep the answer given at once. */
+ * default button, a save list is cancelled (hle_utility.c, SAVEDATA_LIST_UNSEEN) and the log
+ * names the question, as at a desktop window that cannot draw (#5899). Hidden and automated runs
+ * keep the answer given at once. */
 int sr_dialog_ui_host_undrawn(int person);
 
 /* ---- the save list chooser: instance API, no host dependency ---------------------------- */
@@ -351,6 +375,10 @@ void sr_dialog_ui_scroll(uint64_t question, int first);
  * message, list or list question as presented as it stands, so a question may take Yes; with
  * none open, that the window no longer shows one. */
 void sr_dialog_ui_drawn(int drawn);
+/* The person was shown the open dialog whole some other way than by a frame (the system message
+ * box, gui.c): as sr_dialog_ui_drawn(1), and a message that scrolled in the window has no lines
+ * left to show, so its Yes is taken. */
+void sr_dialog_ui_shown_whole(void);
 /* Latch the reason the host cannot show dialogs and abandon any open dialog. */
 void sr_dialog_ui_abandon(const char *why);
 

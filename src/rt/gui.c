@@ -1365,14 +1365,16 @@ static void gdi_dialog_line(HDC dc, const char *utf8, RECT r, COLORREF colour, U
     DrawTextW(dc, wide, -1, &r, format | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
-/* Compose the open dialog for this client area: `msg` when the message dialog is open (`top` is
- * its first line while it scrolls), else `list`, whose question is drawn as a message with the
- * save it is about as its heading. DIALOG_UI_DRAWN with the panel in `p` and the lines or rows
- * shown in `lines`; DIALOG_UI_NO_ROOM when the client area cannot hold the buttons and one line,
- * or one row; DIALOG_UI_FAILED when GDI gave no bitmap to draw on. */
-static DialogUiResult gdi_dialog_compose(GdiDialogPanel *p, HDC target, int client_w, int client_h,
-                                         const MsgDialogOverlay *msg, int top,
-                                         const SaveListOverlay *list, DialogUiLines *lines) {
+/* Compose the open dialog for this client area in letters `text_px` high (0: the system's message
+ * font as it is): `msg` when the message dialog is open (`top` is its first line while it
+ * scrolls), else `list`, whose question is drawn as a message with the save it is about as its
+ * heading. DIALOG_UI_DRAWN with the panel in `p` and the lines or rows shown in `lines`;
+ * DIALOG_UI_NO_ROOM when the client area cannot hold the buttons and one line, or one row, at
+ * this size; DIALOG_UI_FAILED when GDI gave no bitmap to draw on. */
+static DialogUiResult gdi_dialog_compose_at(GdiDialogPanel *p, HDC target, int client_w, int client_h,
+                                            const MsgDialogOverlay *msg, int top,
+                                            const SaveListOverlay *list, DialogUiLines *lines,
+                                            int text_px) {
     const MsgDialogOverlay *q = msg && msg->status == MSGDIALOG_OVERLAY_OPEN ? msg
                               : list && list->status == SAVELIST_OVERLAY_CONFIRM ? &list->confirm : NULL;
     const char *head = q && q != msg ? savelist_entry_words(&list->rows[list->cursor],
@@ -1387,8 +1389,13 @@ static DialogUiResult gdi_dialog_compose(GdiDialogPanel *p, HDC target, int clie
     if (client_w <= 0 || client_h <= 0) return DIALOG_UI_NO_ROOM;
     memset(&metrics, 0, sizeof(metrics));
     metrics.cbSize = sizeof(metrics);
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0))
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0)) {
+        if (text_px > 0) {
+            metrics.lfMessageFont.lfHeight = -text_px;
+            metrics.lfMessageFont.lfWidth = 0;
+        }
         font = CreateFontIndirectW(&metrics.lfMessageFont);
+    }
     p->dc = CreateCompatibleDC(target);
     if (!p->dc) {
         if (font) DeleteObject(font);
@@ -1589,6 +1596,43 @@ static DialogUiResult gdi_dialog_compose(GdiDialogPanel *p, HDC target, int clie
     p->at.right = p->at.left + panel_w;
     p->at.bottom = p->at.top + panel_h;
     return DIALOG_UI_DRAWN;
+}
+
+/* The smallest letters a dialog is drawn in, in pixels: under it nothing can be read. */
+#define GDI_DIALOG_TEXT_MIN_PX 9
+
+/* The open dialog for this client area (gdi_dialog_compose_at), in the system's message font, or
+ * in `text_px` high letters when the caller knows the size (0 otherwise). At a large text size a
+ * small window cannot hold the question and its buttons: the letters are then made smaller, a
+ * fifth at a time, until it fits, as the Vulkan window's layout does, down to
+ * GDI_DIALOG_TEXT_MIN_PX. DIALOG_UI_NO_ROOM only when it does not fit there either. */
+static DialogUiResult gdi_dialog_compose_sized(GdiDialogPanel *p, HDC target, int client_w, int client_h,
+                                               const MsgDialogOverlay *msg, int top,
+                                               const SaveListOverlay *list, DialogUiLines *lines,
+                                               int text_px) {
+    DialogUiResult result = gdi_dialog_compose_at(p, target, client_w, client_h, msg, top, list, lines,
+                                                  text_px);
+    if (result != DIALOG_UI_NO_ROOM) return result;
+    if (text_px <= 0) {
+        NONCLIENTMETRICSW metrics;
+        memset(&metrics, 0, sizeof(metrics));
+        metrics.cbSize = sizeof(metrics);
+        text_px = SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0)
+                      ? abs((int)metrics.lfMessageFont.lfHeight) : 0;
+        if (text_px <= 0) text_px = 12;
+    }
+    while (result == DIALOG_UI_NO_ROOM && text_px > GDI_DIALOG_TEXT_MIN_PX) {
+        text_px = text_px * 4 / 5;
+        if (text_px < GDI_DIALOG_TEXT_MIN_PX) text_px = GDI_DIALOG_TEXT_MIN_PX;
+        result = gdi_dialog_compose_at(p, target, client_w, client_h, msg, top, list, lines, text_px);
+    }
+    return result;
+}
+
+static DialogUiResult gdi_dialog_compose(GdiDialogPanel *p, HDC target, int client_w, int client_h,
+                                         const MsgDialogOverlay *msg, int top,
+                                         const SaveListOverlay *list, DialogUiLines *lines) {
+    return gdi_dialog_compose_sized(p, target, client_w, client_h, msg, top, list, lines, 0);
 }
 
 /* Around the frame on the GDI window, as the notice's two calls: before it the panel's place is
@@ -2443,7 +2487,8 @@ static void gui_ace_ui_done(int presented, int terminal) {
     }
     s_memory_notice.drawn = 0;
     if (terminal && sr_dialog_ui_active()) {
-        if (gui_dialog_box_begin("the renderer is terminal")) return;
+        /* No box here: the run stops at the next boundary, and an answer would serve nothing. */
+        s_dialog_box = 0;
         s_dialog_ui_unavailable = 1;
         sr_dialog_ui_abandon("the renderer is terminal");
     } else if (asked && presented) {
@@ -4709,9 +4754,9 @@ static int gui_dialog_automation(void) { return dialog_ui_automation_env(); }
  * (player_read_semantic_stop; written with no t_ns, the shape that reader accepts), and then the
  * orderly quit that closing the window makes (gui_quit_request), so the guest's exit callback is
  * still notified and the driver returns. The window closes, and the launcher shows the stop as
- * its "Graphics device lost" card (player_app_set_game_stop_error). The runtime opens no box of
- * its own: every message box opens through the player's host seam (player_host.c, #3533), and
- * the lost device leaves the window nothing to draw one with. */
+ * its "Graphics device lost" card (player_app_set_game_stop_error). The runtime opens no box for
+ * it: its one message box asks a game's dialog (gui_dialog_box_show), never a stop, and every
+ * other box opens through the player's host seam (player_host.c, #3533). */
 #define GUI_RENDERER_LOST_BOUNDARY "graphics-device-lost"
 /* The same stop when the cause is the display (#4545): the window's surface offers no swapchain
  * the presenter can draw the game, its pause menu and its HUD into (sdl3vk_display_unsupported),
@@ -4798,9 +4843,8 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
 #endif
 
 /* ---- the dialogs in a system message box (#5899) ----------------------------------------------
- * A Vulkan window whose in-game UI cannot be made (SDL3_ttf, the UI fonts, the Vulkan pass), whose
- * UI pass failed to draw a dialog, or whose renderer has stopped can still show a system message
- * box. With a person at it the dialogs are asked there, so none is answered unseen: the same
+ * A Vulkan window whose in-game UI cannot be made (SDL3_ttf, the UI fonts, the Vulkan pass) or
+ * whose UI pass failed to draw a dialog can still show a system message box. With a person at it the dialogs are asked there, so none is answered unseen: the same
  * session (dialog_ui.c) opens the dialog, and the box stands in for the picture and the keys.
  *
  * gui_dialog_box_show is the runtime's one way to a message box (tools/test_platform_seam.py).
@@ -4810,7 +4854,8 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
  * The box holds this thread until it is answered. It is opened as a held event pump
  * (sched_host_pump_held), like a window the system holds while it is dragged: guest time, the
  * display counts, waits and timers stand still for it, the audio device is stopped and started
- * again, and it counts as a pause. The window keeps its last picture under the box. */
+ * again, and it counts as a pause. The window keeps its last picture under the box. Not asked
+ * of a renderer that has stopped: that run ends at its next boundary whatever the answer. */
 enum {
     GUI_DIALOG_BOX_REFUSED = -2,     /* nobody watches this run: no box was opened */
     GUI_DIALOG_BOX_FAILED = -1,      /* the system opened none */
@@ -4821,7 +4866,7 @@ enum {
 
 static int gui_dialog_box_allowed(void) {
     return dialog_ui_box_allowed(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
-                                 gui_dialog_automation());
+                                 dialog_ui_unwatched_env());
 }
 
 #if defined(SR_GUI_PRESENT_SELFTEST)
@@ -4841,8 +4886,9 @@ static int gui_dialog_box_open(const char *title, const char *text, int yesno, i
     return s_stub_dialog_box_answer;
 }
 #elif defined(SR_SDL3VK)
-/* A box belongs to the SDL window; the GDI window draws its dialogs itself. */
-static int gui_dialog_box_window(void) { return s_sdl3 && s_on; }
+/* A box belongs to the SDL window; the GDI window draws its dialogs itself. A renderer that has
+ * stopped ends the run at its next boundary, so nothing is asked there any more. */
+static int gui_dialog_box_window(void) { return s_sdl3 && s_on && !sdl3vk_renderer_terminal(); }
 
 /* Yes beside No, or OK alone. Enter takes the button the game's cursor starts on; Esc and
  * closing the box are No for a question. */
@@ -4951,6 +4997,12 @@ static void gui_dialog_box_words(const uint16_t *units, int count, char *out, si
 static void gui_dialog_box_step(void) {
     static int open;
     if (!s_dialog_box || open || !sr_dialog_ui_active()) return;
+    if (!gui_dialog_box_window()) {
+        s_dialog_box = 0;
+        s_dialog_ui_unavailable = 1;
+        sr_dialog_ui_abandon("the window can show no message box any more");
+        return;
+    }
     const SaveListOverlay *list = sr_savelist_overlay_active() ? sr_savelist_overlay_view() : NULL;
     const MsgDialogOverlay *q = sr_msgdialog_overlay_active() ? sr_msgdialog_overlay_view()
                               : list && list->status == SAVELIST_OVERLAY_CONFIRM ? &list->confirm : NULL;
@@ -4984,8 +5036,9 @@ static void gui_dialog_box_step(void) {
                                                              : "the system message box could not be opened");
         return;
     }
-    /* The person saw it: the session may take a Yes. */
-    sr_dialog_ui_drawn(1);
+    /* The person saw all of it, also a message the window showed only the start of: the session
+     * may take a Yes. */
+    sr_dialog_ui_shown_whole();
     if (q)
         sr_dialog_ui_tap(sr_dialog_ui_question(),
                          answer == GUI_DIALOG_BOX_FIRST || !q->yesno ? DIALOG_TAP_YES : DIALOG_TAP_NO);
@@ -7329,6 +7382,22 @@ static void selftest_gdi_dialog(const char *argv0) {
                               &lines) == DIALOG_UI_DRAWN && lines.shown >= 1 &&
            panel.at.left >= 0 && panel.at.top >= 0 && panel.at.right <= DIALOG_UI_WINDOW_MIN_W &&
            panel.at.bottom <= DIALOG_UI_WINDOW_MIN_H);
+    /* At a text size of 250 % (letters 40 pixels high, where the system's are 16) the smallest
+     * window cannot hold a question or a list in those letters: they are drawn smaller until
+     * they fit, with the buttons and at least one line or row. At that size alone there is no
+     * room.
+     * MUTANT: gdi_dialog_compose_sized returns the first result -- 250 % reports no room. */
+    gdi_test_text(&msg, L"Overwrite the save data?", 1, 1);
+    assert(gdi_dialog_compose_at(&panel, dc, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H, &msg, 0, NULL,
+                                 &lines, 40) == DIALOG_UI_NO_ROOM);
+    assert(gdi_dialog_compose_sized(&panel, dc, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H, &msg, 0, NULL,
+                                    &lines, 40) == DIALOG_UI_DRAWN && lines.shown == 1 && lines.total == 1 &&
+           panel.at.left >= 0 && panel.at.top >= 0 && panel.at.right <= DIALOG_UI_WINDOW_MIN_W &&
+           panel.at.bottom <= DIALOG_UI_WINDOW_MIN_H);
+    gdi_test_text(&msg, lines60, 1, 1);
+    assert(gdi_dialog_compose_sized(&panel, dc, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H, &msg, 0, NULL,
+                                    &lines, 40) == DIALOG_UI_DRAWN && lines.shown >= 1 && lines.total == 60 &&
+           panel.at.bottom <= DIALOG_UI_WINDOW_MIN_H);
     /* No room for the buttons: this dialog's alone, nothing is composed and the frame is whole. */
     assert(gdi_test_dialog_frame(dc, 48, 24, px, &src, &panel, &msg, 0, NULL, &lines) == DIALOG_UI_NO_ROOM &&
            !panel.dc);
@@ -7368,6 +7437,9 @@ static void selftest_gdi_dialog(const char *argv0) {
     assert(gdi_dialog_compose(&panel, dc, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H, NULL, 0, &list,
                               &lines) == DIALOG_UI_DRAWN && lines.shown >= 1 && lines.first <= 4 &&
            lines.first + lines.shown > 4 && panel.at.bottom <= DIALOG_UI_WINDOW_MIN_H);
+    assert(gdi_dialog_compose_sized(&panel, dc, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H, NULL, 0, &list,
+                                    &lines, 40) == DIALOG_UI_DRAWN && lines.shown >= 1 &&
+           panel.at.bottom <= DIALOG_UI_WINDOW_MIN_H);
     assert(gdi_dialog_compose(&panel, dc, 48, 24, NULL, 0, &list, &lines) == DIALOG_UI_NO_ROOM);
     /* Its question carries the save it is about as a heading: one line more than the question
      * alone. */
@@ -7473,6 +7545,11 @@ void sr_dialog_ui_drawn(int drawn) {
         return;
     }
     sr_dialog_ui_abandon(NULL);
+}
+static unsigned s_stub_dialog_shown_whole;
+void sr_dialog_ui_shown_whole(void) {
+    s_stub_dialog_shown_whole++;
+    sr_dialog_ui_drawn(1);
 }
 
 #ifdef SR_SDL3VK
@@ -8010,12 +8087,34 @@ static void selftest_gdi_dialog_wiring(void) {
 static void selftest_dialog_box(void) {
     static const char *const automation[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
                                               "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
+#define SELFTEST_UNWATCHED_NAME(name) name,
+    static const char *const unwatched[] = { DIALOG_UI_UNWATCHED_ENV(SELFTEST_UNWATCHED_NAME) };
+#undef SELFTEST_UNWATCHED_NAME
     selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
     selftest_dialog_env("SR_DIALOG_UI", NULL);
     for (size_t i = 0; i < sizeof(automation) / sizeof(automation[0]); i++)
         selftest_dialog_env(automation[i], NULL);
+    for (size_t i = 0; i < sizeof(unwatched) / sizeof(unwatched[0]); i++)
+        selftest_dialog_env(unwatched[i], NULL);
     s_stub_dialog_interactive = 1;
     s_stub_dialog_box_window = 1;
+    s_stub_dialog_presenter = 0;
+    /* A visible window with a variable that ends or drives the run by itself: the drawn dialogs
+     * are still a person's (the host asks for them), but no box may hold such a run.
+     * MUTANT: gui_dialog_box_allowed asks gui_dialog_automation -- SR_WATCHDOG_EXIT gets a box. */
+    assert(sizeof(unwatched) / sizeof(unwatched[0]) == 12u);
+    for (size_t i = 0; i < sizeof(unwatched) / sizeof(unwatched[0]); i++) {
+        selftest_dialog_env(unwatched[i], "1");
+        s_dialog_ui_unavailable = 0;
+        s_dialog_box = 0;
+        assert(!gui_dialog_box_allowed() && gui_dialog_host() == 0 && !s_dialog_box &&
+               gui_dialog_box_show("t", "m", 1, 0) == GUI_DIALOG_BOX_REFUSED);
+        selftest_dialog_env(unwatched[i], "0");
+        assert(gui_dialog_box_allowed());
+        selftest_dialog_env(unwatched[i], NULL);
+    }
+    s_dialog_ui_unavailable = 0;
+    s_stub_dialog_draw_fails = 0u;
     s_stub_dialog_box_opens = 0u;
     s_stub_dialog_box_answer = GUI_DIALOG_BOX_FIRST;
 
@@ -8107,6 +8206,24 @@ static void selftest_dialog_box(void) {
                s_stub_dialog_box_cursor == 1);
         assert(s_stub_dialog_tap == answers[a].target && s_stub_dialog_draw_oks >= 1u && s_dialog_box);
     }
+    /* Each answer told the session that the person saw the whole text (S1 of the review: a
+     * message that scrolled in the window takes Yes; dialog-ui-selftest runs the session's side). */
+    assert(s_stub_dialog_shown_whole >= 3u);
+
+    /* A window that can show no box any more (its renderer stopped) asks nothing: the dialog is
+     * given up, as before there was a box. */
+    s_stub_dialog_box_window = 0;
+    s_stub_dialog_box_opens = 0u;
+    s_stub_dialog_draw_fails = 0u;
+    gui_dialog_box_step();
+    assert(s_stub_dialog_box_opens == 0u && !s_dialog_box && s_stub_dialog_draw_fails == 1u);
+    s_stub_dialog_box_window = 1;
+    s_dialog_ui_unavailable = 0;
+    s_stub_dialog_presenter = 0;
+    assert(gui_dialog_host() == 1 && s_dialog_box);
+    memset(&s_stub_msg_view, 0, sizeof(s_stub_msg_view));
+    s_stub_msg_view.status = MSGDIALOG_OVERLAY_OPEN;
+    s_stub_msg_active = 1;
     /* A notice has OK alone, and closing it is OK; an error dialog shows its code. */
     s_stub_msg_view.yesno = 0;
     s_stub_msg_view.cursor = 0;

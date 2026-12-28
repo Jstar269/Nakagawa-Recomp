@@ -1186,7 +1186,8 @@ for the drawing), and a person answers them:
   (Arabic, Hebrew, Devanagari, and about a third of the simplified and a quarter of the
   traditional Chinese characters) is shown as a box, `□`, in a message, a save's title and a list's
   rows, and stderr names it once (`DIALOG_UI: no UI font has U+...`), so the rest is read and the
-  dialog answered.
+  dialog answered. A mark that draws nothing (zero width, a direction mark, a variation selector)
+  is left out instead.
 - **The last resort: a dialog that cannot be shown.** Only when the display works and the window
   still has no room for the buttons and one line (under about 64 x 34 pixels), or a character can
   be drawn neither as itself nor as the box, is that dialog alone closed:
@@ -1200,7 +1201,9 @@ for the drawing), and a person answers them:
   cursor, scrolling and rules as the Vulkan window: the arrow keys move, Enter and X confirm, Esc
   and Z answer No or cancel, and a key held since before the dialog opened does nothing. While a
   dialog is open, Esc answers it instead of closing the window. The panel is on the window only,
-  never in a capture or a recording. This window takes no controller, touch or mouse.
+  never in a capture or a recording. This window takes no controller, touch or mouse. Where the
+  system's text is too large for the window (a text size of 250 % in a 480 x 272 window), the
+  dialog's letters are made smaller until the question and its buttons fit.
 - **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. It shows up
   to six rows, fewer in a small window or under the notes at the top. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
@@ -1236,7 +1239,7 @@ the in-game UI (its fonts or its Vulkan pass) says so once on stderr and, in suc
 once as well.
 
 **A system message box, when the window cannot draw.** With a person at a Vulkan window whose
-in-game UI cannot be made, whose UI pass failed to draw a dialog, or whose renderer has stopped,
+in-game UI cannot be made or whose UI pass failed to draw a dialog,
 the dialogs are asked in a system message box instead
 ([#5899](https://github.com/Jstar269/nakagawa-recomp/issues/5899)); stderr says so once
 (`DIALOG_UI: ...; dialogs are asked in a system message box`). The box shows the game's words with
@@ -1244,18 +1247,32 @@ OK, or Yes and No; Enter is on the game's default button, and Esc or closing the
 question, also where the game takes no Circle. A save list cannot show its rows in a box: it asks
 about the save its cursor starts on, under the list's heading ("Load save data", the save's title
 and date, Yes and No). Yes takes that save, and an overwrite or a delete is then asked about as
-usual; No cancels the list. Another row cannot be chosen there. While the box is open the game
+usual; No cancels the list. Only the save under the cursor is offered: another row cannot be
+chosen in the box. A message the window had shown only the start of is shown whole in the box, so
+its Yes is taken. While the box is open the game
 stands still: it is a held event pump, so guest time, waits and timers stop, the sound stops and
 starts again after it, the window keeps its last picture, and stderr has the usual
-`SR_PAUSE: the window system held the event pump` line. No box is ever opened in a run that nobody
-watches (a hidden window, a headless or offscreen presenter, `SR_PADSCRIPT`, `SR_PAD`,
-`SR_EXIT_AT_VBLANK`, `SR_PAUSE_SCRIPT`, `SR_RECORD` without `SR_RECORD_PLAYED=1`, `SR_REPLAY`), also
-with `SR_DIALOG_UI=1`: those keep the answer below. It is the runtime's only message box
-(`gui_dialog_box_show` in `src/rt/gui.c`; `tools/test_platform_seam.py` holds it to that).
+`SR_PAUSE: the window system held the event pump` line. In network play the other players get
+nothing from this side for as long as the box is open, as during a pause.
 
-Where no box can be opened either (the system refuses it, or there is no SDL window), the current
+No box is ever opened in a run that nobody
+watches, also with `SR_DIALOG_UI=1`: a hidden window, a headless or offscreen presenter, an
+automated run (`SR_PADSCRIPT`, `SR_PAD`, `SR_EXIT_AT_VBLANK`, `SR_PAUSE_SCRIPT`, `SR_RECORD` without
+`SR_RECORD_PLAYED=1`, `SR_REPLAY`), or a run with `SR_DETERMINISTIC_CLOCK`, `SR_GE_CAPTURE_EXIT`,
+`SR_HEADLESS`, `SR_HEADLESS_ACCEPT_PRESENTED_FRAMES`, `SR_LOADSTATE`, `SR_NOINPUT`, `SR_OSK_SCRIPT`,
+`SR_PERF_FRAMES`, `SR_SAVEDATA_LIST_SELECT`, `SR_SAVESTATE_AT`, `SR_VIDEOREC_START` or
+`SR_WATCHDOG_EXIT` set to anything but `0`, because a box would hold such a run for ever. Those keep
+the answer below. The list is `dialog_ui_unwatched_env` in `src/rt/dialog_ui.h`, and
+`tools/test_env_registry.py` holds it to the registry. It is the runtime's only message box
+(`gui_dialog_box_show` in `src/rt/gui.c`; `tools/test_platform_seam.py` holds it to that). A
+renderer that has stopped ends the run and asks nothing.
+
+Where a person is there and nothing can show them the dialog (no box opens, there is no SDL
+window, or the device draws none, as the Nintendo 3DS build), the current
 and later Yes/No questions answer No, whatever their default button, and the log names each question
-(`the window could not show the question "..."; answered NO`). That host fallback is unmeasured on a
+(`the window could not show the question "..."; answered NO`). A save list is cancelled, as when
+the player backs out, and nothing is loaded, saved or deleted (`sceUtilitySavedata: the window could
+not show the save list; cancelled`). That host fallback is unmeasured on a
 PSP. OK-only dialogs keep their default answer.
 
 ### Scripted keyboard answers

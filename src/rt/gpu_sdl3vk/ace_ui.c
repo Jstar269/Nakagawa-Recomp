@@ -515,7 +515,9 @@ static int save_list_open(const AceUiFrame *f) {
  * written. A character the UI fonts cannot draw would be left out, and a question with a
  * character left out counts as not shown (dialog_track). So each one is shown as a box, U+25A1,
  * and named once a run on stderr: the person reads the rest and answers. A font set without the
- * box draws the words as they are, and the present's verdict says what became of them. */
+ * box draws the words as they are, and the present's verdict says what became of them. A
+ * character that draws nothing by its nature (zero width, a direction or format mark, a
+ * variation selector) is left out instead: a box there would show something the text has not. */
 #define ACE_UI_BOX "\xE2\x96\xA1"
 
 static void box_said(uint32_t codepoint) {
@@ -526,6 +528,12 @@ static void box_said(uint32_t codepoint) {
     if (count == sizeof(said) / sizeof(said[0])) return;
     said[count++] = codepoint;
     fprintf(stderr, "DIALOG_UI: no UI font has U+%04X; a box is shown in its place\n", (unsigned)codepoint);
+}
+
+static int char_draws_nothing(uint32_t cp) {
+    return (cp >= 0x200Bu && cp <= 0x200Fu) || (cp >= 0x202Au && cp <= 0x202Eu) ||
+           (cp >= 0x2060u && cp <= 0x206Fu) || cp == 0xFEFFu || cp == 0x00ADu ||
+           (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xE0100u && cp <= 0xE01EFu);
 }
 
 /* `in` into `out` (at most cap bytes with its terminator), a box for each character `font` and
@@ -546,6 +554,10 @@ static void with_boxes(const NkUi *ui, int font, const char *in, char *out, size
         const char *put = (const char *)s;
         size_t put_n = n;
         if (cp > 0x20u && cp != 0x7Fu && cp != 0xA0u && cp != 0x3000u && !nk_ui_text_covers(ui, font, cp)) {
+            if (char_draws_nothing(cp)) {
+                s += n;
+                continue;
+            }
             if (box < 0) box = nk_ui_text_covers(ui, font, 0x25A1u);
             if (box) {
                 put = ACE_UI_BOX;

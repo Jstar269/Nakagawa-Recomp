@@ -300,6 +300,35 @@ class EnvRegistryTests(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)), "duplicate row")
         self.assertEqual(names, sorted(names), "rows must stay sorted by name")
 
+    def test_a_variable_that_runs_a_game_unattended_never_gets_a_message_box(self):
+        """The runtime's one message box holds the scheduler's thread, so a run that ends, drives
+        or answers itself must never open it (src/rt/dialog_ui.h, dialog_ui_unwatched_env and
+        dialog_ui_automation_env). Every name on those lists is a registry row, and every row
+        whose name says exit, script, replay, record, load or save at a point, headless or no
+        input is on one of them or is exempted here by name, so a new such variable is not
+        forgotten."""
+        rule = (RT / "dialog_ui.h").read_text(encoding="utf-8")
+        macro = rule.split("#define DIALOG_UI_UNWATCHED_ENV(X)", 1)[1].split("static inline", 1)[0]
+        unwatched = set(re.findall(r'X\("(SR_[A-Z0-9_]+)"\)', macro))
+        automation = set(re.findall(
+            r'"(SR_[A-Z0-9_]+)"',
+            rule.split("static inline int dialog_ui_automation_env(void) {", 1)[1].split("\n}\n", 1)[0]))
+        automation.discard("SR_RECORD_PLAYED")   # what makes a recording a person's
+        self.assertEqual(len(unwatched), 12)
+        self.assertEqual(len(automation), 6)
+        names = {e["name"] for e in self.entries}
+        self.assertEqual((unwatched | automation) - names, set())
+        self.assertEqual(unwatched & automation, set())
+        looks_unattended = re.compile(
+            r"_EXIT$|_EXIT_AT_|SCRIPT$|^SR_REPLAY$|^SR_RECORD$|^SR_PAD$|^SR_LOADSTATE$|_AT$|^SR_HEADLESS|NOINPUT")
+        exempt = {
+            "SR_ROUTE_NO_EXIT": "keeps a failed route's process running; it ends no run",
+        }
+        self.assertEqual(set(exempt) - names, set())
+        missed = sorted(name for name in names
+                        if looks_unattended.search(name) and name not in unwatched | automation | set(exempt))
+        self.assertEqual(missed, [], "add to DIALOG_UI_UNWATCHED_ENV in src/rt/dialog_ui.h, or exempt with a reason")
+
     def test_every_name_the_runtime_reads_has_a_row(self):
         missing = sorted(
             name for name in self.used

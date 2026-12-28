@@ -427,6 +427,15 @@ void sr_dialog_ui_drawn(int drawn) {
     sr_dialog_ui_abandon("the in-game UI pass drew no dialog");
 }
 
+void sr_dialog_ui_shown_whole(void) {
+    if (sr_msgdialog_overlay_active()) {
+        memset(&s_msg_lines, 0, sizeof s_msg_lines);
+        s_msg_top = 0;
+        s_msg_end_shown = 1;
+    }
+    sr_dialog_ui_drawn(1);
+}
+
 void sr_dialog_ui_unshown(const char *why) {
     const int had_msg = sr_msgdialog_overlay_active();
     const int had_list = sr_savelist_overlay_active();

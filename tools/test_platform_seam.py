@@ -209,7 +209,7 @@ def runtime_message_box_problems(text: str) -> list[str]:
         found.append("gui_dialog_box_open is called from outside gui_dialog_box_show")
     allowed = _function_body(text, "static int gui_dialog_box_allowed(void) {")
     for word in ("dialog_ui_box_allowed(", "gui_interactive()", "gui_window_hidden_env()",
-                 "gui_dialog_automation()"):
+                 "dialog_ui_unwatched_env()"):
         if word not in allowed:
             found.append(f"gui_dialog_box_allowed does not ask {word.rstrip('(')}")
     return found
@@ -269,7 +269,7 @@ class PlatformSeamTests(unittest.TestCase):
         good = (
             "static int gui_dialog_box_allowed(void) {\n"
             "    return dialog_ui_box_allowed(getenv(\"SR_DIALOG_UI\"), gui_interactive(), "
-            "gui_window_hidden_env(),\n                                 gui_dialog_automation());\n}\n"
+            "gui_window_hidden_env(),\n                                 dialog_ui_unwatched_env());\n}\n"
             "static int gui_dialog_box_open(const char *title, const char *text, int yesno, int cursor) {\n"
             "    return SDL_ShowMessageBox(&box, &pressed);\n}\n"
             "static int gui_dialog_box_show(const char *title, const char *text, int yesno, int cursor) {\n"
