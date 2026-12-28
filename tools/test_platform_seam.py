@@ -72,6 +72,9 @@ ALLOWLIST: Mapping[str, tuple[int, str]] = {
         2, "the random source (BCrypt or getrandom); PR #1666 changes the glibc test for bionic"),
     "src/core/nk_psp_npumdimg.c": (
         7, "linked into the decrypt tool; its remove/replace calls remain local"),
+    "src/core/nk_shared_helpers.h": (
+        2, "the one write of an event line (#4253): the Windows C library sends an odd length to an "
+           "unbuffered stream in two; inline, because programs that link no platform layer use it"),
     "src/core/nk_steam_shortcuts.c": (
         2, "Add to Steam (#2152): Windows registry discovery/probe; Linux folder discovery and "
            "PID checking live behind nk_platform"),
