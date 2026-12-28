@@ -12560,6 +12560,26 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     assert(player_app_rebuild_packages(app, NULL, NULL));
     assert(queue->count == 1 && queue->entries[0].pinned &&
            player_app_build_queue_entry_game(app, 0) == second);
+    /* Review 2026-12-27, finding 8: the page's request stands before a game that waits to be
+       added again (awaits_game). The request leaves its place and the pinned one takes the slot
+       the other game just left, and with it that game's mark. Failing before: the card that is
+       in the library waited "to be added again", and the library offered no Queue. */
+    memset(queue, 0, sizeof(*queue));
+    assert(player_app_build_queue_add(app, second) && !queue->entries[0].pinned);
+    queue->entries[1] = queue->entries[0];
+    snprintf(queue->entries[1].disc_id, sizeof(queue->entries[1].disc_id), "TEST00404");
+    queue->entries[1].image = 0u;
+    queue->entries[1].awaits_game = true;
+    queue->count = 2;
+    assert(player_app_rebuild_packages(app, NULL, NULL));
+    assert(queue->count == 2 && strcmp(queue->entries[0].disc_id, "TEST00404") == 0 &&
+           queue->entries[0].awaits_game);
+    printf("[PLAYER_STATE_TEST] Rebuild all old versions before a game to add again: "
+           "awaits_game=%d, Queue offered=%d, expected 0 and 1\n",
+           queue->entries[1].awaits_game, player_app_build_queue_offers_screen(app));
+    assert(queue->entries[1].pinned && !queue->entries[1].awaits_game);
+    assert(player_app_build_queue_entry_game(app, 1) == second &&
+           player_app_build_queue_offers_screen(app));
     /* The first card's disc holds another executable: the package was built from the second. */
     memset(queue, 0, sizeof(*queue));
     write_player_package_preflight_iso(isos[0], disc, "Rebuild fixture", false);

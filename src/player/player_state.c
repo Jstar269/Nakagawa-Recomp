@@ -25044,6 +25044,8 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id, const char
                 return false;
             }
             PlayerRebuildEntry *entry = &next->entries[next->count++];
+            /* The slot may still hold the entry that just moved down: none of it is kept. */
+            memset(entry, 0, sizeof(*entry));
             entry->kind = PLAYER_QUEUE_REBUILD;
             entry->state = PLAYER_REBUILD_PENDING;
             entry->pinned = true;
