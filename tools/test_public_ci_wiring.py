@@ -2039,6 +2039,7 @@ _GPU_ACE_MIPS_STEP = "Run GPU Ace and mip chain selftests and their mutants on l
 _GPU_TWIN_MUTANTS_STEP = "Run the GPU coherence host twin mutants on lavapipe (nightly)"
 _DIALOG_RENDER_STEP = "Run the utility dialog renderer selftest on lavapipe"
 _GL_PRESENT_STEP = "Run the OpenGL presenter test on Mesa llvmpipe"
+_CORPUS_SMOKE_STEP = "Run the homebrew corpus smoke on the controller and sound samples"
 #: native_tools steps that run only on the nightly schedule.
 _NIGHTLY_STEPS = frozenset({_NIGHTLY_REPEAT_STEP, _GPU_TWIN_MUTANTS_STEP})
 
@@ -2102,6 +2103,7 @@ _NATIVE_SERIAL_GATES = {
         'cmake --build "$bootstrap_build" --parallel "$(nproc)" --target SDL3-shared nakagawa_player',
     "Run the pinned gu-cube player smoke":
         "python -m unittest -v tools.test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke",
+    _CORPUS_SMOKE_STEP: "python tools/homebrew_corpus.py smoke controller-basic audio-polyphonic",
     "Run the Linux player package route":
         "test_player_package_route.TestPlayerPackageRoute.test_build_validates_and_launches_through_the_player",
     "Build and run the Linux showcase headlessly": "make CC=gcc showcase-linux",
@@ -2242,6 +2244,48 @@ class NativeToolsPartitionTests(unittest.TestCase):
             self.assertIn(required, step)
         for prerequisite in ("Install PSPDEV from the checked-in lock", "Select the lavapipe Vulkan ICD"):
             self.assertLess(self.names.index(prerequisite), self.names.index(name))
+
+    def test_the_corpus_smoke_needs_a_pass_line_for_both_samples(self) -> None:
+        """#2144: a smoke that could not run, or a sample the corpus records as a known failure, is no pass."""
+        step = _required(self.steps[_CORPUS_SMOKE_STEP], "missing the corpus smoke")
+        self.assertEqual(self.part_of(_CORPUS_SMOKE_STEP), "routes")
+        self.assertIn("          SDL_VIDEODRIVER: x11", step)
+        self.assertNotIn("continue-on-error", "\n".join(step))
+        for prerequisite in ("Install the pinned SDL3 into the Linux prefix",
+                             "Install PSPDEV from the checked-in lock", "Select the lavapipe Vulkan ICD"):
+            self.assertLess(self.names.index(prerequisite), self.names.index(_CORPUS_SMOKE_STEP))
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        controller = "HOMEBREW_SMOKE program=controller-basic status=PASS"
+        sound = "HOMEBREW_SMOKE program=audio-polyphonic status="
+        stopped = " stage=audio_output boundary=SILENT issue=1: 0.00 s of the mix has sound (peak 0)"
+        cases = (
+            ("both pass", (controller, sound + "PASS"), 0, 0),
+            ("a host that lacks something", ("HOMEBREW_SMOKE status=BLOCKED needs=a display (Xvfb is enough)",), 2, 2),
+            ("one sample left out", (controller,), 0, 1),
+            ("a known failure", (controller, sound + "KNOWN_FAIL" + stopped), 0, 1),
+            ("a failure", (controller, sound + "FAIL" + stopped), 1, 1),
+        )
+        stub = """
+            xvfb-run() {
+              mkdir -p "$RUNNER_TEMP/homebrew-smoke/logs"
+              echo "end of a stage" > "$RUNNER_TEMP/homebrew-smoke/logs/compile.txt"
+              echo "end of a build" > "$RUNNER_TEMP/homebrew-smoke/logs/build_X.log"
+              printf "%s\\n" "$NK_TEST_RESULT"
+              return "$NK_TEST_STATUS"
+            }
+        """
+        script = textwrap.dedent("\n".join(_run_bodies(step)))
+        for label, lines, status, expected in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory(prefix="corpus smoke ") as tmp:
+                env = {**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_LAVAPIPE_ICD": "icd", "PSPDEV": "pspdev",
+                       "NK_TEST_RESULT": "\n".join(lines), "NK_TEST_STATUS": str(status)}
+                result = subprocess.run([bash, "-c", stub + script], capture_output=True, text=True,
+                                        env=env, timeout=30, check=False)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                for log in ("end of a stage", "end of a build"):
+                    self.assertEqual(log in result.stdout, expected != 0, "a failure, and only one, must show the logs")
 
     def test_the_linux_package_route_runs_in_the_routes_leg_and_a_skip_fails_it(self) -> None:
         """#4975: the route test skips without a display or a tool, so the step needs a bare OK."""
@@ -2428,6 +2472,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
         ]
         routes = [
             "Run the pinned gu-cube player smoke",
+            _CORPUS_SMOKE_STEP,
             "Run the Linux player package route",
             "Build and run the profile-zero production route on Linux",
         ]
@@ -4420,6 +4465,7 @@ class CoverageWiringTests(unittest.TestCase):
         "Build the CMake Linux Release configuration": "compiles only",
         "Build the CMake Linux player against the bootstrapped SDL3": "compiles only",
         "Run the pinned gu-cube player smoke": "an end-to-end player route",
+        _CORPUS_SMOKE_STEP: "an end-to-end player route",
         "Run the Linux player package route": "an end-to-end player route",
         "Build and run the Linux showcase headlessly": "an end-to-end player route",
         "Build and run the profile-zero production route on Linux": "an end-to-end route",

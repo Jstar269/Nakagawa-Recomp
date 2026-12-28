@@ -692,11 +692,16 @@ native player profile under Xvfb and lavapipe. It checks the refused filename, p
 120 accepted presents, changing cube pixels, and a scripted pause: the guest's clock stops, the
 pause menu is drawn, and the guest's frames continue after it. The environment requires the test to run.
 [Homebrew corpus](COMPATIBILITY.md#homebrew-corpus) gives the local command.
+Then `tools/homebrew_corpus.py smoke` takes two more samples of the pinned corpus the way a user's homebrew
+goes: built, imported, packaged and played (#2144). The scripted press must change the picture of
+`controller-basic`, and `audio-polyphonic` must sound in the device mix. The step needs a `status=PASS` line for each,
+so a run that could not start and a sample recorded as `KNOWN_FAIL` both fail it, and a failure prints the end of
+every log. It uses no network and took 3.5 minutes on four local cores.
 It then runs `test_build_validates_and_launches_through_the_player` (`tools/test_player_package_route.py`):
 the UI-test player adds a source-owned disc, builds its package, opens it and presses Play, and the test
 checks the frames the guest presented (#4975). A skip fails the step.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
-`NK_PROFILE_ZERO_REQUIRED=1`). All three build their own player and guest under a scratch build root,
+`NK_PROFILE_ZERO_REQUIRED=1`). All four build their own player and guest under a scratch build root,
 so none reads what a `player` step built.
 
 Steps that read what an earlier step built share its part. `needs.native_tools.result`

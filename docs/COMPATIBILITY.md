@@ -192,9 +192,10 @@ recorded as `KNOWN_FAIL` names its issue and the boundary it stops at. It is sti
 fails if the entry passes or stops somewhere else. `BLOCKED` (exit status 2) means that the computer lacks something
 the smoke needs, such as a Vulkan driver that can open the game window.
 
-No hosted job runs `smoke` yet.
+The Linux native CI routes part runs `smoke` on `controller-basic` and `audio-polyphonic`
+([steps](CI.md#native-gates-in-parallel-parts)). No hosted job runs it on the other programs yet.
 
-The Linux native CI routes part exercises `gu-cube`. With the pinned PSPDEV tools, the native player build
+The same part exercises `gu-cube` with a test of its own. With the pinned PSPDEV tools, the native player build
 dependencies, Xvfb and a Vulkan device installed, run the same check offline:
 
 ```sh

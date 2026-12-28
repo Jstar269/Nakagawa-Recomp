@@ -1680,9 +1680,9 @@ jobs:
     #                the pinned DXC and glslc shader reproductions
     #   player:      present pacing, player UI, CMake player, showcase and the
     #                player smokes that use its ISO
-    #   routes:      the pinned gu-cube player smoke, the Linux player package route
-    #                and the profile-zero route, each of which builds its own player
-    #                and guest
+    #   routes:      the pinned gu-cube player smoke, the corpus smoke of the controller
+    #                and sound samples, the Linux player package route and the
+    #                profile-zero route, each of which builds its own player and guest
     # #3166: over the 20 newest successful full runs (2026-11-25 and 26), translation
     # was the longest native_tools part (median 20.1 min, p90 25.8) and player took 16.1, so
     # the GPU steps left translation for gpu and the two routes left player for
@@ -2434,6 +2434,30 @@ jobs:
             python -m unittest -v tools.test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke \
             2>&1 | tee "$RUNNER_TEMP/gu-cube-smoke.log"
           grep -Eq '^GU_CUBE_RUNTIME_SMOKE presents=120 ' "$RUNNER_TEMP/gu-cube-smoke.log"
+
+      # #2144: two more samples of the pinned corpus go the way a user's homebrew goes: built, imported,
+      # packaged and played in the native player. The scripted press must change controller-basic's
+      # picture, and audio-polyphonic must sound in the device mix. Nothing here uses the network. Only
+      # a PASS line for each counts: a run that lacks something is BLOCKED (exit 2), and a sample the
+      # corpus records as KNOWN_FAIL would exit 0. A failure shows the end of every log.
+      - name: Run the homebrew corpus smoke on the controller and sound samples
+        if: matrix.part == 'routes'
+        timeout-minutes: 20
+        env:
+          SDL_VIDEODRIVER: x11
+        run: |
+          set -euo pipefail
+          export PYTHON="$(command -v python)"
+          export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
+          work="$RUNNER_TEMP/homebrew-smoke"
+          log="$RUNNER_TEMP/homebrew-smoke.log"
+          trap 'find "$work" \( -name "*.txt" -o -name "build_*.log" \) -exec tail -v -n 40 {} +' ERR
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
+            python tools/homebrew_corpus.py smoke controller-basic audio-polyphonic \
+            --pspdev "$PSPDEV" --work "$work" 2>&1 | tee "$log"
+          for program in controller-basic audio-polyphonic; do
+            grep -qx "HOMEBREW_SMOKE program=$program status=PASS" "$log"
+          done
 
       # #4975: the UI-test player adds a disc, builds its package, opens it and presses Play, and
       # the test checks the frames the guest presented. A skip is not a pass: a bare OK is needed.
