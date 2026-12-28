@@ -578,6 +578,8 @@ static int SDLCALL content_import_worker(void *ctx) {
         job->ok = player_font_import_documents(job->fonts, content_import_font_document,
                                                content_import_cancelled, job, &job->font_result,
                                                job->error, sizeof(job->error));
+    } else if (player_host_disc_document(job->uri, job->path, sizeof(job->path))) {
+        job->ok = true;
     } else {
         job->ok = player_host_import_content_uri(job->uri, job->dir, false,
                                                 content_import_options(job), job->path,
@@ -732,7 +734,7 @@ static void player_inspect_picked_file(PlayerApp *app, const char *selected_path
     player_ui_test_report_pick_taken("disc");
     printf("[PLAYER] ISO Selected: %s\n", selected_path);
     if (player_app_refuse_missing_file(app, selected_path)) return;
-    player_app_remember_picker_folder(app, selected_path, false);
+    if (!nk_disc_document(selected_path)) player_app_remember_picker_folder(app, selected_path, false);
     if (player_path_is_pbp_package(selected_path)) {
         player_take_picked_package(app, selected_path);
         return;

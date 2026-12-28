@@ -4404,6 +4404,7 @@ void player_app_consume_render_path_line(PlayerApp *app, const char *line);
 typedef enum {
     PLAYER_LAUNCH_STEP_NONE = 0,
     PLAYER_LAUNCH_STEP_OLDER_SAVE, /* held for a save to bring in, or stopped while looking */
+    PLAYER_LAUNCH_STEP_DISC,
     PLAYER_LAUNCH_STEP_PACKAGE,
     PLAYER_LAUNCH_STEP_DATA_ROOT,
     PLAYER_LAUNCH_STEP_PREPARE,

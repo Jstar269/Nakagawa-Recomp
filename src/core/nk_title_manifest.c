@@ -3314,6 +3314,19 @@ static bool package_file_identity(const char *path, PackageFileIdentity *identit
     identity->now = ((uint64_t)clock_now.dwHighDateTime << 32) | clock_now.dwLowDateTime;
     identity->units_per_second = 10000000ull;
 #else
+#if defined(__ANDROID__)
+    struct stat data;
+    if (nk_disc_document(path)) {
+        if (nk_android_disc_stat(path, &data) != 0) return false;
+        identity->size = (uint64_t)data.st_size;
+        identity->modified = (uint64_t)data.st_mtim.tv_sec * 1000000000ull +
+                             (uint64_t)data.st_mtim.tv_nsec;
+        identity->changed = (uint64_t)data.st_ctim.tv_sec * 1000000000ull +
+                            (uint64_t)data.st_ctim.tv_nsec;
+        identity->volume = (uint64_t)data.st_dev;
+        identity->file = (uint64_t)data.st_ino;
+    } else
+#endif
     if (!nk_shared_posix_stat_times_ns(path, true, &identity->size, &identity->modified,
                                        &identity->changed, &identity->volume, &identity->file)) {
         return false;

@@ -1560,6 +1560,28 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep);
    applied. Everywhere else it does nothing and returns true. */
 bool nk_platform_android_import_environment(void *jni_env);
 
+/* The library holds a key for a picked ISO. The URI stays in Android's private preferences. */
+#define NK_DISC_DOCUMENT "/nk-disc/"
+static inline bool nk_disc_document(const char *path) {
+#if defined(__ANDROID__)
+    return path && strncmp(path, NK_DISC_DOCUMENT, sizeof(NK_DISC_DOCUMENT) - 1u) == 0;
+#else
+    (void)path;
+    return false;
+#endif
+}
+#if defined(__ANDROID__)
+struct stat;
+int nk_android_disc_stat(const char *path, struct stat *st);
+int nk_android_open_disc(const char *key, const char *picked, int64_t expected);
+const char *nk_android_disc_error(const char *path);
+#else
+static inline const char *nk_android_disc_error(const char *path) {
+    (void)path;
+    return NULL;
+}
+#endif
+
 /* Android only, and defined only there: the Java string (a jstring local reference) for UTF-8
    `text`, through jni_env, the calling thread's JNIEnv. JNI's NewStringUTF wants Modified UTF-8 and
    does not check it, so text from native code goes through here instead (#5130). NULL when the text

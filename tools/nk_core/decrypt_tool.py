@@ -141,12 +141,16 @@ def _run_tool_member(tool: Path, iso: Path, member: str, destination: Path,
     loose file (``nk_container_decrypt_disc_member``, src/core/nk_psp_container.h).
     """
     args = ["disc-member", "--iso", str(iso), "--member", member, "--out", str(destination)]
+    # An Android disc image is an open file the helper takes over (iso_inspect).
+    disc = (iso.fd,) if hasattr(iso, "fd") else ()
     if tool.stem == "nk_decrypt" and tool.parent.name.startswith("nk_decrypt-"):
         proc = package_cache.run_helper_tool(
             tool, args, lambda: find_or_build_tool(Path(__file__).resolve().parents[2],
-                                                    user_data_root, failed=tool), errors="replace")
+                                                    user_data_root, failed=tool), errors="replace",
+            pass_fds=disc)
     else:
-        proc = subprocess.run([str(tool), *args], capture_output=True, text=True, errors="replace")
+        proc = subprocess.run([str(tool), *args], capture_output=True, text=True, errors="replace",
+                              pass_fds=disc)
     lines = (proc.stdout + proc.stderr).strip().splitlines()
     return proc.returncode, lines[-1][-300:] if lines else ""
 

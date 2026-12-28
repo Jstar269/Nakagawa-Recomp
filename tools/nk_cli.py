@@ -76,7 +76,7 @@ from nk_core.prep_engine import (  # noqa: E402
     known_bad_build_message,
     unlisted_build_message,
 )
-from nk_core.iso_inspect import iso_executable_sha256  # noqa: E402
+from nk_core.iso_inspect import disc_path, iso_executable_sha256  # noqa: E402
 from nk_core.title_registry import get_default_registry  # noqa: E402
 from nk_core.launcher import psp_boot_path as _psp_boot_path  # noqa: E402
 from nk_core import decrypt_tool  # noqa: E402
@@ -4087,7 +4087,7 @@ def _package_preflight(st):
     reporter.report("preflight", "START", f"Checking {disc_id} in your library")
     user_root = _user_data_root(args.user_data_root)
     entry = _load_library_entry(user_root, disc_id, getattr(args, "iso_path", None))
-    iso_path = Path(entry["iso_path"]).expanduser()
+    iso_path = disc_path(Path(entry["iso_path"]).expanduser())
     if not iso_path.is_file():
         raise PackageBuildError(
             f"The library source ISO is unavailable at {iso_path}. If the image moved (its drive "

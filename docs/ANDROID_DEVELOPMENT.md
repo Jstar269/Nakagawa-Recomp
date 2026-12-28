@@ -27,8 +27,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    Android asks for a permission only when a feature needs it: [each one and why](#permissions-5103).
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
    Choose **Choose a disc image**: the button on an empty library, or the line on **Add a disc image you own**
-   once the library lists games. Pick the image; the page shows how far its copy is, with **Cancel copying**,
-   and then checks the disc. Check the title and disc ID, then choose **Add to library** if offered: the
+   once the library lists games. Pick the image. Leave a picked ISO in place and keep its SD card inserted.
+   If the app needs a copy, the page shows progress and **Cancel copying** before it checks the disc.
+   Check the title and disc ID, then choose **Add to library** if offered: the
    game's page opens. Let any copying finish. A supported disc that is ready to
    add shows **Game found**. An untested disc can show **Not tested yet** and still offer **Add to library**.
    If the card shows **Needs your files**, Nakagawa couldn't decrypt some of the disc's program files. Put
@@ -620,7 +621,7 @@ The same build also writes `<DISC_ID>.nkandroid` into the export folder, beside 
 uncompressed archive of exactly their files, the same bytes every time for the same package (no dates, nothing
 from the PC). On the game's page the app's **Choose exported file** reads it through Android's own file picker
 (`ACTION_OPEN_DOCUMENT`: no storage permission and no network) and asks **Add this game build?**. Only after **Add**
-does it copy the file to private storage with the checked copy a picked disc image gets, and unpack it into
+does it copy the file to private storage, check the copy and unpack it into
 `files/package-import/`. Import then runs unchanged on what was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
 says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
 cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
@@ -1425,9 +1426,16 @@ translation, with no "isn't responding" dialog; on a device it is not yet measur
 
 ### Picked discs and fonts
 
-The system document picker can supply a display name independently of its document ID. The
-launcher uses that name and checks the provider's declared length when one is available,
-including for a non-seekable stream. The disc wizard and the library's disc picker show the same copy and
+For a picked `.iso`, the app asks Android to keep read access if the provider allows random reads.
+The library stores a key derived from the document address. The address stays in private app settings.
+The launcher and game open the document by that key. A build on the device can inherit the open file.
+If the image moves or access ends, choose the image again. If its SD card is out, put it back.
+Android can report a missing card separately for its external storage provider. Other providers may
+give the same error for a moved file and unavailable storage. A cloud provider may download the file.
+
+Other formats and providers that cannot keep read access or seek use the checked copy.
+The launcher uses the provider's display name and checks its declared length when available.
+The disc wizard and the library's disc picker show the same copy and
 local write-check progress. In the library, use **Choose a disc image**: the button when it is empty, or the line on the
 **Add a disc image you own** card when it already lists games.
 
@@ -1448,7 +1456,7 @@ change holds the cache, the operation
 reports that it is busy and can be retried. On a device this pick is not yet measured: the
 checks are host tests of the same code.
 
-A picked disc stays pending until the library saves the title. Refusing the disc or leaving
+A copied disc stays pending until the library saves the title. Refusing the disc or leaving
 the setup disc flow clears the pending copy. Startup and the next disc import recover an
 interrupted copy. A disc already saved in the library keeps its copy. Title removal lists any
 imported copy it will reclaim, by its write record, its identity and its size. Before it deletes the copy, the
@@ -1595,7 +1603,7 @@ first download on Android, and vibration with a rumble feature, which no platfor
 | Area | Status |
 | --- | --- |
 | Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
-| Disc import | The system document picker (SAF) hands the launcher a document URI. A background copy checks the provider's length when available and checks the local write against the bytes received. A second file with the same name is refused. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
+| Disc import | The app reads a seekable ISO in place with lasting read access. Otherwise a background copy checks the provider's length when available and checks the local write against the bytes received. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
 | Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); four retail games built this way have been imported on one phone and reached their first screens; none was played beyond those screens in that test. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **IMPORT AND PLAY** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the device | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |

@@ -302,6 +302,10 @@ FILE *nk_fopen_utf8(const char *path, const char *mode) {
     }
     return _wfopen(wide_path, wide_mode);
 #else
+#if defined(__ANDROID__)
+    if (nk_disc_document(path))
+        return strcmp(mode, "rb") == 0 ? nk_platform_open_regular_file(path) : NULL;
+#endif
     return fopen(path, mode);
 #endif
 }

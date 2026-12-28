@@ -559,8 +559,13 @@ NkRuntimePackageStatus player_runtime_package_status_check(
     const NkLaunchEnhancementSources *sources, NkRuntimePackageInfo *info,
     char *reason, size_t reason_size
 ) {
-    return nk_launch_validate_runtime_package_for_launch(
+    NkRuntimePackageStatus status = nk_launch_validate_runtime_package_for_launch(
         user_data_root, game, sources, info, reason, reason_size);
+    if (game && status != NK_RUNTIME_PACKAGE_OK && reason && reason_size) {
+        const char *problem = nk_android_disc_error(game->iso_path);
+        if (problem) snprintf(reason, reason_size, "%s", problem);
+    }
+    return status;
 }
 
 void player_online_package_facts_read(const char *user_data_root, const GameRecord *game,
@@ -12504,6 +12509,12 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     work->save_backup_left_out[0] = '\0';
     work->save_backup_redirected = false;
     work->save_backup_worked = false;
+    const char *problem = nk_android_disc_error(game->iso_path);
+    if (problem) {
+        snprintf(work->package_error, sizeof(work->package_error), "%s", problem);
+        work->failed_step = PLAYER_LAUNCH_STEP_DISC;
+        return;
+    }
     if (!player_launch_check_older_save(work)) {
         work->failed_step = PLAYER_LAUNCH_STEP_OLDER_SAVE;
         return;
@@ -13178,6 +13189,11 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     if (work->save_backup_left_out[0]) {
         player_dev_log_add(app, "saves", "SAVE_BACKUP_LEFT_OUT: %s: %s",
                            work->game.disc_id, work->save_backup_left_out);
+    }
+    if (work->failed_step == PLAYER_LAUNCH_STEP_DISC) {
+        player_app_set_pick_again_error(app, "SOURCE_NOT_FOUND", "Disc image missing",
+                                        work->package_error, VIEW_LIBRARY);
+        return false;
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE) {
         const char *refusal = player_android_import_refusal_text(work->package_error,
@@ -26103,7 +26119,9 @@ bool player_app_refuse_missing_file(PlayerApp *app, const char *path) {
     if (!app || !nk_platform_path_missing(path)) return false;
     player_shorten_file_name(player_path_base_name(path), name, sizeof(name));
     if (!name[0]) return false; /* a path that ends in a separator names no file */
-    snprintf(message, sizeof(message), "%s may have been moved or deleted.", name);
+    const char *problem = nk_android_disc_error(path);
+    if (problem) snprintf(message, sizeof(message), "%s", problem);
+    else snprintf(message, sizeof(message), "%s may have been moved or deleted.", name);
     if (app->active_view == VIEW_SETUP_WIZARD) {
         player_app_wizard_refuse(app, "SOURCE_NOT_FOUND", message);
     } else {
@@ -30316,9 +30334,10 @@ bool player_app_build_package_preflight(PlayerApp *app, int game_index,
         snprintf(message, sizeof(message),
                  "SOURCE_ISO_MISSING: the library source ISO is unavailable at %.700s.",
                  game->iso_path[0] ? game->iso_path : "the saved library path");
+        const char *problem = nk_android_disc_error(game->iso_path);
         player_package_preflight_set_blocker(
             preflight, "DISC_SFO", message,
-            "The original disc image is missing. Put it back or add the disc again.");
+            problem ? problem : "The original disc image is missing. Put it back or add the disc again.");
         player_package_preflight_action_folder(preflight, game, runtime_root);
         return false;
     }

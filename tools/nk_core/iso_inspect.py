@@ -12,8 +12,10 @@ import dataclasses
 from dataclasses import dataclass
 import functools
 import io
-from pathlib import Path
+import os
+from pathlib import Path, PosixPath
 import re
+import stat
 import struct
 import sys
 import threading
@@ -1249,11 +1251,68 @@ def _reject_pbp_package(stream, size_bytes: int, header: bytes) -> None:
     )
 
 
+class _DiscStream(io.RawIOBase):
+    """Each reader has its own position, even with nested reads of one provider descriptor."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        self.offset = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence not in (0, 1, 2):
+            raise ValueError("Invalid seek mode")
+        base = os.fstat(self.fd).st_size if whence == 2 else self.offset if whence == 1 else 0
+        if base + offset < 0:
+            raise OSError("Invalid disc offset")
+        self.offset = base + offset
+        return self.offset
+
+    def readinto(self, buffer: Any) -> int:
+        data = os.pread(self.fd, len(buffer), self.offset)
+        buffer[:len(data)] = data
+        self.offset += len(data)
+        return len(data)
+
+
+class _AndroidDisc(PosixPath):
+    fd: int
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return stat.S_ISREG(self.stat().st_mode)
+
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        return os.fstat(self.fd)
+
+    def open(self, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if mode != "rb":
+            raise OSError("The disc is read-only")
+        return io.BufferedReader(_DiscStream(self.fd))
+
+
+def disc_path(image: Path | str) -> Path:
+    """Only the exact library entry passed by the Android launcher has a descriptor."""
+    path = Path(image)
+    number, _, key = os.environ.get("NK_ANDROID_DISC", "").partition(":")
+    if (os.name == "posix" and key.startswith("/nk-disc/") and str(path) == key
+            and number.isdecimal() and int(number) >= 3):
+        disc = _AndroidDisc(path)
+        disc.fd = int(number)
+        os.set_inheritable(disc.fd, False)
+        return disc
+    return path
+
+
 def _plain_iso_path(
     iso_path: Path | str, user_data_root: Path | str | None = None
 ) -> Path:
     """Resolve a compressed image to the same bounded plain-ISO import used by inspection."""
-    path = Path(iso_path)
+    path = disc_path(iso_path)
     if disc_expand_tool.compressed_format(path) is None:
         return path
     from .prereq_fetcher import PrerequisiteFetchError, default_data_root
@@ -1281,7 +1340,7 @@ def inspect_iso(
     user_data_root: Path | str | None = None,
 ) -> IsoMetadata:
     """Inspect a PSP ISO image and match it against supported title profiles."""
-    path = Path(iso_path)
+    path = disc_path(iso_path)
     if not path.is_file():
         raise IsoInspectionError(f"ISO file does not exist: {path}")
 
@@ -1313,7 +1372,7 @@ def inspect_iso(
 
     reg = registry or get_default_registry()
 
-    with open(path, "rb") as f:
+    with path.open("rb") as f:
         f.seek(PVD_SECTOR * SECTOR_SIZE)
         pvd_data = f.read(SECTOR_SIZE)
         if len(pvd_data) < SECTOR_SIZE or pvd_data[0:7] != ISO_MAGIC:
@@ -1420,7 +1479,7 @@ def write_experimental_profile(
     contains no title bindings. Executable hashes and the selected ISO path are
     stored only below the caller's per-user data directory.
     """
-    path = Path(iso_path)
+    path = disc_path(iso_path)
     user_root = Path(user_data_dir).expanduser()
     try:
         user_root = user_root.resolve(strict=False)
@@ -1844,7 +1903,7 @@ def list_iso_directory(
         for component in path
     ):
         raise IsoInspectionError("ISO directory path is invalid")
-    image = Path(iso_path)
+    image = disc_path(iso_path)
     try:
         file_size = image.stat().st_size
         with image.open("rb") as stream:

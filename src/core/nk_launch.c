@@ -2117,6 +2117,12 @@ NkResult nk_launch_prepare_session_with_declarations(
     /* 6. Resolve ISO path */
     if (nk_platform_file_exists(game->iso_path)) {
         snprintf(session->iso_path, sizeof(session->iso_path), "%s", game->iso_path);
+    } else if (nk_disc_document(game->iso_path)) {
+        const char *problem = nk_android_disc_error(game->iso_path);
+        snprintf(session->last_error, sizeof(session->last_error), "%s",
+                 problem ? problem : "The original disc image is missing. Put it back or add the disc again.");
+        nk_title_catalog_snapshot_release(&title_snapshot);
+        return NK_ERROR_FILE_NOT_FOUND;
     } else {
         /* Check fallback under prepared_root/disc/game.iso. The checked join
            refuses an empty prepared root (which would name the filesystem

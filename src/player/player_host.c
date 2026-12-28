@@ -26,6 +26,9 @@
 
 #if defined(__ANDROID__)
 #include <jni.h>
+#include <strings.h>
+#include <unistd.h>
+#include "nk_shared_helpers.h"
 #include <SDL3/SDL_system.h>
 #endif
 
@@ -531,6 +534,41 @@ bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *
     return over;
 #else
     return true;
+#endif
+}
+
+bool player_host_disc_document(const char *uri, char *path, size_t capacity) {
+#if defined(__ANDROID__)
+    char name[256];
+    int64_t size = -1;
+    int refused = 0;
+    char *display = player_host_document_metadata(uri, &size, &refused);
+    PlayerStageImportOptions options = {0};
+    bool named = !refused && player_stage_prepare_document(uri, display, size, false, &options,
+                                                            name, sizeof(name), NULL, 0);
+    free(display);
+    const char *suffix = named ? strrchr(name, '.') : NULL;
+    if (!suffix || strcasecmp(suffix, ".iso") != 0) return false;
+
+    /* A URI can exceed the library's path limit. A display name can name several discs. */
+    NkSha256 hash;
+    uint8_t digest[32];
+    char hex[65];
+    nk_sha256_init(&hash);
+    nk_sha256_update(&hash, (const uint8_t *)uri, strlen(uri));
+    nk_sha256_finish(&hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    int n = snprintf(path, capacity, NK_DISC_DOCUMENT "%s.iso", hex);
+    if (n < 0 || (size_t)n >= capacity) return false;
+    int fd = nk_android_open_disc(path, uri, size);
+    if (fd < 0) return false;
+    close(fd);
+    return true;
+#else
+    (void)uri;
+    (void)path;
+    (void)capacity;
+    return false;
 #endif
 }
 
