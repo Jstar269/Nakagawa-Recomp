@@ -565,6 +565,10 @@ CASE_ID = 184
 # (probe_hle_issues.c), register-only.
 else ifeq ($(CASE),vfpu-prefix-forms)
 CASE_ID = 293
+# 298: the other widths of those forms, and two forms written over an operand (probe_hle_issues.c),
+# register-only.
+else ifeq ($(CASE),vfpu-prefix-widths)
+CASE_ID = 298
 else ifeq ($(CASE),thread-k0-block)
 CASE_ID = 116
 else ifeq ($(CASE),sas-init)
@@ -1109,6 +1113,9 @@ TARGET = $(BUILD_DIR)/vfpu_reserved_widths
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),vfpu-prefix-forms)
 TARGET = $(BUILD_DIR)/vfpu_prefix_forms
+OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),vfpu-prefix-widths)
+TARGET = $(BUILD_DIR)/vfpu_prefix_widths
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE sample-point cells: their own source (raw display lists, no libpspgu) with the
 # same writer, ThreadManForUser block and module lifecycle as the HLE issue cells.

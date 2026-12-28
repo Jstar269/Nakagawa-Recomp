@@ -55,6 +55,8 @@
 //     exception that stops the launch.
 //   CASE=vfpu-prefix-forms (PSP-VFPU-PREFIX-002): #326 the forms that vfpu-prefix-state left out, each
 //     under the source, target and destination prefixes, register-only.
+//   CASE=vfpu-prefix-widths (PSP-VFPU-PREFIX-003): the same cells for the pair, triple and matrix widths of those
+//     forms, for the forms no record had with a prefix, and for vcrsp.t and vqmul.q written over an operand.
 //   CASE=io-times (PSP-IO-TIMES-001): #6092 how long the Memory Stick and the flash take to answer; it
 //     writes one file of its own on the Memory Stick, reads it and removes it.
 //   CASE=null-code-registration (PSP-NULLCODE-001): #1375 entry $ra/$sp/$gp and ABI
@@ -86,8 +88,8 @@
 #include <string.h>
 
 PSP_MODULE_INFO("PSP_HLE_MEASURE", 0, 1, 0);
-#if PSP_ORACLE_CASE == 106 || PSP_ORACLE_CASE == 108 || PSP_ORACLE_CASE == 121 || PSP_ORACLE_CASE == 122 || PSP_ORACLE_CASE == 125 || PSP_ORACLE_CASE == 163 || PSP_ORACLE_CASE == 165 || PSP_ORACLE_CASE == 168 || PSP_ORACLE_CASE == 169 || PSP_ORACLE_CASE == 170 || PSP_ORACLE_CASE == 171 || PSP_ORACLE_CASE == 173 || PSP_ORACLE_CASE == 174 || PSP_ORACLE_CASE == 175 || PSP_ORACLE_CASE == 176 || PSP_ORACLE_CASE == 182 || PSP_ORACLE_CASE == 183 || PSP_ORACLE_CASE == 184 || PSP_ORACLE_CASE == 293 || PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286 || PSP_ORACLE_CASE == 287 || PSP_ORACLE_CASE == 248
-/* hle-issues-batch, vfpu-forms, vfpu-funnel, vfpu-sort, vfpu-forms2, vfpu-unmodeled, vfpu-quad-wb, vfpu-basic-arith, vfpu-cc-cmov, vfpu-convert, vfpu-vus2i, vfpu-wide-dot-matrix, vfpu-mfv-mtv, vfpu-constants, vfpu-round-sep, vfpu-prefix-state, vfpu-wider-ops, vfpu-reserved-widths, vfpu-prefix-forms, cpu-costs, cpu-loops and scratch-costs run VFPU words on the main thread, and thread-costs switches from it;
+#if PSP_ORACLE_CASE == 106 || PSP_ORACLE_CASE == 108 || PSP_ORACLE_CASE == 121 || PSP_ORACLE_CASE == 122 || PSP_ORACLE_CASE == 125 || PSP_ORACLE_CASE == 163 || PSP_ORACLE_CASE == 165 || PSP_ORACLE_CASE == 168 || PSP_ORACLE_CASE == 169 || PSP_ORACLE_CASE == 170 || PSP_ORACLE_CASE == 171 || PSP_ORACLE_CASE == 173 || PSP_ORACLE_CASE == 174 || PSP_ORACLE_CASE == 175 || PSP_ORACLE_CASE == 176 || PSP_ORACLE_CASE == 182 || PSP_ORACLE_CASE == 183 || PSP_ORACLE_CASE == 184 || PSP_ORACLE_CASE == 293 || PSP_ORACLE_CASE == 298 || PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286 || PSP_ORACLE_CASE == 287 || PSP_ORACLE_CASE == 248
+/* hle-issues-batch, vfpu-forms, vfpu-funnel, vfpu-sort, vfpu-forms2, vfpu-unmodeled, vfpu-quad-wb, vfpu-basic-arith, vfpu-cc-cmov, vfpu-convert, vfpu-vus2i, vfpu-wide-dot-matrix, vfpu-mfv-mtv, vfpu-constants, vfpu-round-sep, vfpu-prefix-state, vfpu-wider-ops, vfpu-reserved-widths, vfpu-prefix-forms, vfpu-prefix-widths, cpu-costs, cpu-loops and scratch-costs run VFPU words on the main thread, and thread-costs switches from it;
    without the VFPU attribute the first VFPU instruction traps (probe.c's vfpu-compare case, measured). */
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 #else
@@ -119,6 +121,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_VFPU_WIDER_OPS 183
 #define HLE_CASE_VFPU_RESERVED_WIDTHS 184
 #define HLE_CASE_VFPU_PREFIX_FORMS 293
+#define HLE_CASE_VFPU_PREFIX_WIDTHS 298
 #define HLE_CASE_INTR_CAUSE 120
 #define HLE_CASE_CPU_EDGES 209
 #define HLE_CASE_CPU_COSTS 285
@@ -207,6 +210,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "vfpu-prefix-forms"
 #define HLE_TEST_ID "PSP-VFPU-PREFIX-002"
 #define HLE_LOG "host0:/vfpu_prefix_forms_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS
+#define HLE_CAMPAIGN_ID "vfpu-prefix-widths"
+#define HLE_TEST_ID "PSP-VFPU-PREFIX-003"
+#define HLE_LOG "host0:/vfpu_prefix_widths_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_VFPU_RESERVED_WIDTHS
 #define HLE_CAMPAIGN_ID "vfpu-reserved-widths"
 #define HLE_TEST_ID "PSP-VFPU-RESERVED-001"
@@ -4740,24 +4747,25 @@ static int hle_run(void)
 
 #endif /* HLE_CASE_VFPU_RESERVED_WIDTHS */
 
-#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_FORMS
+#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_FORMS || PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS
 
 /* #326 VFPU forms under vpfxs, vpfxt and vpfxd (PSP-VFPU-PREFIX-002), register-only: what each form that
-   vfpu-prefix-state (182) left out does with a prefix. Every word is one that psp-as knows, and every
-   one ran on a PSP before without a prefix.
+   vfpu-prefix-state (182) left out does with a prefix; case 298 (PSP-VFPU-PREFIX-003) has the other widths of those
+   forms. Every form ran on a PSP before without a prefix.
    One cell: the register image (32 lv.q), VFPU_CC 0x15, RCX0 to 7, then the four words at pf_slot:
    vpfxs, vpfxt and vpfxd, each always there, and the form's word. Then VFPU_PFXS, PFXT, PFXD, CC and RCX are read
    and the image is stored. The four words are written before each cell, and the caches told of it. The
-   destination is C200, a sentinel before; a matrix goes to M200, and its last column C230 is recorded. The
-   first operand is in C000, the second in C010; vscl.q and vsbn.s take theirs from S010, vtfm4.q and vhtfm4.q
-   from C100, vmscl.q from S100, vmmul.q from M100.
+   destination is C200, a sentinel before; a matrix goes to M200, and its last column (C230, C220 or C210) is
+   recorded; `-ds` and `-dt` forms write over the first or the second operand, which is recorded. The
+   first operand is in C000, the second in C010; vscl and vsbn.s take theirs from S010, vtfm and vhtfm
+   from C100, vmscl from S100, vmmul from M100.
    Rows: `prefixes-st` the eight words that the `-s` and the `-t` rows give to vpfxs and to vpfxt; `prefixes-d` the
    three words of each of the eight `-d` cells; `operands-<kind>` three sets of eight operand words. Per form, result =
    its word: `<form>-n` no prefix, sets 0 to 2; `<form>-s0`, `-s1`, `-t0`, `-t1`, `-d0`, `-d1` the eight cells of a kind
    over set 0 or 1. Out0: bit c a register beside the destination changed in cell c, bit 8 + c VFPU_CC changed, bit
-   16 + c a prefix was left, bit 24 + c a second run of the cell gave something else. Out1: bit c the matrix's other three
-   columns, bit 8 + c RCX, differs from the same set's run without a prefix. Then four words a cell: C200, C230, or for
-   vrnds.s RCX0, RCX4, RCX3 and RCX7. */
+   16 + c a prefix was left, bit 24 + c a second run of the cell gave something else. Out1: bit c the matrix's other
+   columns, bit 8 + c RCX, differs from the same set's run without a prefix. Then four words a cell: those of the
+   destination, or for vrnds.s RCX0, RCX4, RCX3 and RCX7. */
 
 #include "hle_vfpu_cells.h"
 
@@ -4765,10 +4773,14 @@ static int hle_run(void)
 #define PF_SETS 3u
 #define PF_CELLS 8u
 #define PF_CTL 12u              /* VFPU_PFXS, PFXT, PFXD, CC, RCX0 to 7 */
+#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS
+#define PF_FORMS 66u
+#else
 #define PF_FORMS 69u
+#endif
 
 enum { PF_FLOAT, PF_COMPARE, PF_WORD };         /* the operand sets */
-enum { PF_PLAIN, PF_SEED, PF_MATRIX };          /* where the result is */
+enum { PF_PLAIN, PF_SEED, PF_MATRIX, PF_ON_S, PF_ON_T };        /* where the result is */
 
 struct pf_form {
     const char *name;
@@ -4778,6 +4790,74 @@ struct pf_form {
 
 /* The forms that change a whole matrix come last. */
 static const struct pf_form s_pf_forms[PF_FORMS] = {
+#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS
+    {"vdiv-t", 0x63818008u, PF_FLOAT, PF_PLAIN},
+    {"vscl-t", 0x65018008u, PF_FLOAT, PF_PLAIN},
+    {"vhdp-p", 0x66010088u, PF_FLOAT, PF_PLAIN},
+    {"vhdp-t", 0x66018008u, PF_FLOAT, PF_PLAIN},
+    {"vdet-t", 0x67018008u, PF_FLOAT, PF_PLAIN},
+    {"vdet-q", 0x67018088u, PF_FLOAT, PF_PLAIN},
+    {"vdot-p", 0x64810088u, PF_FLOAT, PF_PLAIN},
+    {"vdot-t", 0x64818008u, PF_FLOAT, PF_PLAIN},
+    {"vsge-t", 0x6f018008u, PF_COMPARE, PF_PLAIN},
+    {"vslt-t", 0x6f818008u, PF_COMPARE, PF_PLAIN},
+    {"vscmp-t", 0x6e818008u, PF_COMPARE, PF_PLAIN},
+    {"vmin-t", 0x6d018008u, PF_COMPARE, PF_PLAIN},
+    {"vmax-t", 0x6d818008u, PF_COMPARE, PF_PLAIN},
+    {"vsbn-s-word", 0x61010008u, PF_WORD, PF_PLAIN},
+    {"vmov-t", 0xd0008008u, PF_FLOAT, PF_PLAIN},
+    {"vabs-t", 0xd0018008u, PF_FLOAT, PF_PLAIN},
+    {"vneg-t", 0xd0028008u, PF_FLOAT, PF_PLAIN},
+    {"vsat0-t", 0xd0048008u, PF_FLOAT, PF_PLAIN},
+    {"vsat1-t", 0xd0058008u, PF_FLOAT, PF_PLAIN},
+    {"vidt-p", 0xd0030088u, PF_FLOAT, PF_PLAIN},
+    {"vidt-q", 0xd0038088u, PF_FLOAT, PF_PLAIN},
+    {"vzero-q", 0xd0068088u, PF_FLOAT, PF_PLAIN},
+    {"vone-q", 0xd0078088u, PF_FLOAT, PF_PLAIN},
+    {"vrcp-p", 0xd0100088u, PF_FLOAT, PF_PLAIN},
+    {"vrcp-t", 0xd0108008u, PF_FLOAT, PF_PLAIN},
+    {"vnrcp-t", 0xd0188008u, PF_FLOAT, PF_PLAIN},
+    {"vnsin-q", 0xd01a8088u, PF_FLOAT, PF_PLAIN},
+    {"vrexp2-t", 0xd01c8008u, PF_FLOAT, PF_PLAIN},
+    {"vsgn-p", 0xd04a0088u, PF_FLOAT, PF_PLAIN},
+    {"vsgn-t", 0xd04a8008u, PF_FLOAT, PF_PLAIN},
+    {"vocp-t", 0xd0448008u, PF_FLOAT, PF_PLAIN},
+    {"vf2iz-t", 0xd2258008u, PF_FLOAT, PF_PLAIN},
+    {"vi2f-t", 0xd2838008u, PF_WORD, PF_PLAIN},
+    {"vcmovt-t-1", 0xd2a18008u, PF_FLOAT, PF_PLAIN},
+    {"vcmovt-t-6", 0xd2a68008u, PF_FLOAT, PF_PLAIN},
+    {"vrndi-p", 0xd0210088u, PF_WORD, PF_PLAIN},
+    {"vrndi-t", 0xd0218008u, PF_WORD, PF_PLAIN},
+    {"vrndf1-p", 0xd0220088u, PF_WORD, PF_PLAIN},
+    {"vrndf1-t", 0xd0228008u, PF_WORD, PF_PLAIN},
+    {"vrndf2-s", 0xd0230008u, PF_WORD, PF_PLAIN},
+    {"vsbz-s", 0xd0360008u, PF_FLOAT, PF_PLAIN},
+    {"vlgb-s", 0xd0370008u, PF_FLOAT, PF_PLAIN},
+    {"vcst-t", 0xd0628008u, PF_FLOAT, PF_PLAIN},
+    {"vcst-q", 0xd0628088u, PF_FLOAT, PF_PLAIN},
+    {"vrot-p", 0xf3a10088u, PF_FLOAT, PF_PLAIN},
+    {"vrot-t", 0xf3a68008u, PF_FLOAT, PF_PLAIN},
+    {"vtfm2-p", 0xf0840088u, PF_FLOAT, PF_PLAIN},
+    {"vhtfm2-p", 0xf0840008u, PF_FLOAT, PF_PLAIN},
+    {"vtfm3-t", 0xf1048008u, PF_FLOAT, PF_PLAIN},
+    {"vhtfm3-t", 0xf1040088u, PF_FLOAT, PF_PLAIN},
+    {"vcrsp-t-ds", 0xf2818000u, PF_FLOAT, PF_ON_S},
+    {"vcrsp-t-dt", 0xf2818001u, PF_FLOAT, PF_ON_T},
+    {"vqmul-q-ds", 0xf2818080u, PF_FLOAT, PF_ON_S},
+    {"vqmul-q-dt", 0xf2818081u, PF_FLOAT, PF_ON_T},
+    {"vmmov-p", 0xf3800088u, PF_FLOAT, PF_MATRIX},
+    {"vmmov-t", 0xf3808008u, PF_FLOAT, PF_MATRIX},
+    {"vmidt-p", 0xf3830088u, PF_FLOAT, PF_MATRIX},
+    {"vmidt-t", 0xf3838008u, PF_FLOAT, PF_MATRIX},
+    {"vmzero-t", 0xf3868008u, PF_FLOAT, PF_MATRIX},
+    {"vmzero-q", 0xf3868088u, PF_FLOAT, PF_MATRIX},
+    {"vmone-p", 0xf3870088u, PF_FLOAT, PF_MATRIX},
+    {"vmone-q", 0xf3878088u, PF_FLOAT, PF_MATRIX},
+    {"vmscl-p", 0xf2040088u, PF_FLOAT, PF_MATRIX},
+    {"vmscl-t", 0xf2048008u, PF_FLOAT, PF_MATRIX},
+    {"vmmul-p", 0xf0042088u, PF_FLOAT, PF_MATRIX},
+    {"vmmul-t", 0xf004a008u, PF_FLOAT, PF_MATRIX},
+#else
     {"vsgn-q", 0xd04a8088u, PF_FLOAT, PF_PLAIN},
     {"vbfy1-p", 0xd0420088u, PF_FLOAT, PF_PLAIN},
     {"vbfy1-q", 0xd0428088u, PF_FLOAT, PF_PLAIN},
@@ -4847,6 +4927,7 @@ static const struct pf_form s_pf_forms[PF_FORMS] = {
     {"vmidt-q", 0xf3838088u, PF_FLOAT, PF_MATRIX},
     {"vmscl-q", 0xf2048088u, PF_FLOAT, PF_MATRIX},
     {"vmmul-q", 0xf004a088u, PF_FLOAT, PF_MATRIX},
+#endif
 };
 
 /* For vpfxs and vpfxt: negate; abs; y,x,w,z; w,z,y,x; x,x,x,x; 0,1,2,1/2; 3,1/3,1/4,1/6; x,x,-1,w. */
@@ -4939,14 +5020,16 @@ static void pf_run(const struct pf_form *f, unsigned set, const uint32_t *prefix
 /* Cell `c` of a row: run it twice, note what changed in w[0] and w[1], and add its four words. */
 static void pf_note(const struct pf_form *f, unsigned set, const uint32_t *prefix, unsigned c, uint32_t *w)
 {
-    const unsigned end = PF_DST + (f->result == PF_MATRIX ? 16u : 4u);
+    /* A matrix has as many columns as its form has lanes (size bits 7 and 15). */
+    const unsigned at = f->result == PF_ON_S ? 0u : f->result == PF_ON_T ? 4u : PF_DST;
+    const unsigned end = at + (f->result == PF_MATRIX ? 4u + ((f->word >> 5) & 4u) + ((f->word >> 12) & 8u) : 4u);
     const uint32_t *const out = s_pf_out[1], *const ctl = s_pf_ctl[1];
     unsigned beside = 0, columns = 0, rcx = 0;
     pf_run(f, set, prefix, 1u);
     pf_run(f, set, prefix, 2u);
     for (unsigned i = 0; i < TN_IMAGE_WORDS; i++) {
-        beside |= (i < PF_DST || i >= end) && out[i] != s_pf_in[i];
-        columns |= i >= PF_DST && i < PF_DST + 12u && out[i] != s_pf_out[0][i];
+        beside |= (i < at || i >= end) && out[i] != s_pf_in[i];
+        columns |= i >= at && i + 4u < end && out[i] != s_pf_out[0][i];
     }
     for (unsigned i = 4; i < PF_CTL; i++) {
         rcx |= ctl[i] != s_pf_ctl[0][i];
@@ -5011,7 +5094,7 @@ static int hle_run(void)
     return 1;
 }
 
-#endif /* HLE_CASE_VFPU_PREFIX_FORMS */
+#endif /* HLE_CASE_VFPU_PREFIX_FORMS, HLE_CASE_VFPU_PREFIX_WIDTHS */
 
 #if PSP_ORACLE_CASE == HLE_CASE_VFPU_CC_CMOV
 
