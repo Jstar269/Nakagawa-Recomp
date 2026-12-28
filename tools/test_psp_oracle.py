@@ -28,6 +28,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import codegen
 import hle_manifest
 import scratch_dir
 from import_fixtures import (
@@ -4063,7 +4064,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {196, 197, 198, 199}
                          | {204, 206, 207, 208, 209, 213, 280}
                          | {270, 271, 272, 273, 274, 290, 1272}
-                         | {285, 286, 287, 288}
+                         | {285, 286, 287, 288, 293}
                          | {260, 261, 262}
                          | {240, 241, 242, 243, 244, 245, 292}
                          | {230, 231, 232, 233, 234, 236, 291}
@@ -9892,7 +9893,7 @@ class HleIssuesProbeTests(unittest.TestCase):
             "HLE_CASE_NULL_CALLBACK_INVOCATION",
         ]
         for macro in ["HLE_CASE_VFPU_FORMS", "HLE_CASE_INTR_CAUSE", "HLE_CASE_CPU_EDGES",
-                      *new_macros, *reversed(macros)]:
+                      "HLE_CASE_VFPU_PREFIX_FORMS", *new_macros, *reversed(macros)]:
             start = text.rindex(f"#if PSP_ORACLE_CASE == {macro}\n")
             end = text.index(f"#endif /* {macro} */", start) + len(f"#endif /* {macro} */")
             text = text[:start] + text[end:]
@@ -10067,6 +10068,7 @@ class HleIssuesProbeTests(unittest.TestCase):
                 "|| PSP_ORACLE_CASE == 182 "
                 "|| PSP_ORACLE_CASE == 183 "
                 "|| PSP_ORACLE_CASE == 184 "
+                "|| PSP_ORACLE_CASE == 293 "
                 "|| PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286 || PSP_ORACLE_CASE == 287\n")
         self.assertIn(head, self.probe)
         attr = self.probe[self.probe.index(head):]
@@ -13590,6 +13592,105 @@ class VfpuReservedWidthsProbeTests(unittest.TestCase):
             self.assertIn(cell, note)
         self.assertIn("**MEASURED** on 2026-11-10 UTC (PSP-3000, boot 182, `c6abab53`; 9 records",
                       self.readme)
+
+
+class VfpuPrefixFormsProbeTests(unittest.TestCase):
+    """CASE=vfpu-prefix-forms (293, PSP-VFPU-PREFIX-002) in probe_hle_issues.c: the #326 forms that
+    vfpu-prefix-state left out, each under vpfxs, vpfxt and vpfxd. The table, the parser and the manifest name the
+    same rows in the same order; every word is one the runtime already runs without a prefix; each cell sets all three
+    prefixes right before its word and has the caches told of the new code; nothing is claimed as measured."""
+
+    makefile: ClassVar[str]
+    probe: ClassVar[str]
+    section: ClassVar[str]
+    forms: ClassVar[list[tuple[str, int, str, str]]]
+    row: ClassVar[dict[str, Any]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).resolve().parents[1]
+        fixture = root / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = probe_source(fixture / "probe_hle_issues.c")
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        start = cls.probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_FORMS\n")
+        cls.section = _c_code(cls.probe[start:cls.probe.index("#endif /* HLE_CASE_VFPU_PREFIX_FORMS */", start)])
+        cls.forms = [(name, int(word, 16), operands, result) for name, word, operands, result in re.findall(
+            r'\{"([\w-]+)", 0x([0-9a-f]{8})u, (PF_\w+), (PF_\w+)\},', cls.section)]
+        nodes: list[dict[str, Any]] = []
+        json.loads((root / "tools" / "psp_oracle" / "manifest.json").read_text(encoding="utf-8"),
+                   object_hook=lambda node: (nodes.append(node), node)[1])
+        cls.row = next(node for node in nodes if node.get("id") == "PSP-VFPU-PREFIX-002")
+
+    def test_route_and_log(self) -> None:
+        self.assertIn("else ifeq ($(CASE),vfpu-prefix-forms)\nCASE_ID = 293\n", self.makefile)
+        self.assertIn("else ifeq ($(CASE),vfpu-prefix-forms)\nTARGET = $(BUILD_DIR)/vfpu_prefix_forms\n"
+                      "OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o\n", self.makefile)
+        self.assertIn('#define HLE_CAMPAIGN_ID "vfpu-prefix-forms"\n#define HLE_TEST_ID "PSP-VFPU-PREFIX-002"\n'
+                      '#define HLE_LOG "host0:/vfpu_prefix_forms_log.txt"', self.probe)
+        self.assertEqual(_campaign_completeness_contract("vfpu-prefix-forms"), "strict-golden-sequence")
+        self.assertIn("vfpu-prefix-forms", parse_golden.HLE_OBSERVATION_CASES)
+
+    def test_every_form_is_one_the_runtime_runs_without_a_prefix(self) -> None:
+        self.assertEqual([name for name, *_rest in self.forms], list(parse_golden.VFPU_PREFIX_FORMS))
+        self.assertEqual(len({word for _name, word, *_rest in self.forms}), 69)
+        size = {"s": 0x0000, "p": 0x0080, "t": 0x8000, "q": 0x8080}
+        for name, word, operands, result in self.forms:
+            with self.subTest(form=name):
+                codegen.vfpu_effect(0x08804000, word)       # raises Unsupported for a word it does not know
+                # vhtfm4.q and vtfm4.q differ in the size bits alone, so vhtfm4.q carries those of a triple.
+                self.assertEqual(word & 0x8080, size["t" if name == "vhtfm4-q" else name.split("-")[1]])
+                self.assertEqual(word & 0x7F, 0x00 if result == "PF_SEED" else 0x08)     # C200, S200 or M200
+                self.assertEqual(result == "PF_MATRIX", word >> 26 == 0x3C and name.startswith("vmm")
+                                 or name in ("vmidt-q", "vmscl-q"))
+                self.assertIn(operands, ("PF_FLOAT", "PF_COMPARE", "PF_WORD"))
+        # What changes the most comes last.
+        self.assertEqual([name for name, _w, _o, result in self.forms if result == "PF_MATRIX"],
+                         [name for name, *_rest in self.forms[-4:]])
+
+    def test_a_cell_sets_all_three_prefixes_right_before_its_word(self) -> None:
+        bodies = _c_function_bodies(self.section)
+        cell = bodies["pf_cell"]
+        slot = cell.index("pf_slot:")
+        self.assertLess(cell.index("TN_LOAD_ALL"), slot)
+        self.assertTrue(cell[slot:].startswith(
+            'pf_slot:\\n\\t"\n        ".word 0xdc0000e4\\n\\t.word 0xdd0000e4\\n\\t.word 0xde000000\\n\\t'
+            '.word 0xffff0000\\n\\t"\n        ".word 0x48690080'))
+        self.assertLess(cell.rindex(".word 0xdc0000e4"), cell.index("TN_STORE_ALL"))
+        run = bodies["pf_run"]
+        order = [run.index(text) for text in (
+            "pf_slot[0] = 0xdc000000u | prefix[0];", "pf_slot[1] = 0xdd000000u | prefix[1];",
+            "pf_slot[2] = 0xde000000u | prefix[2];", "pf_slot[3] = f->word;", "sceKernelDcacheWritebackAll();",
+            "sceKernelIcacheInvalidateAll();", "pf_cell(")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", self.section)),
+                         {"sceKernelDcacheWritebackAll", "sceKernelIcacheInvalidateAll"})
+        for banned in ("while (", "do {", "goto ", "malloc(", "kuKernel", "sctrl"):
+            self.assertNotIn(banned, self.section)
+        self.assertLess(bodies["pf_row"].index("hle_step(name);"), bodies["pf_row"].index("pf_run("))
+
+    def test_the_prefix_words(self) -> None:
+        def table(name: str) -> list[int]:
+            found = _matched(re.search(rf"{name}\[PF_CELLS\](?:\[3\])? = \{{(.*?)\n\}};", self.section, re.DOTALL))
+            return [int(value, 16) for value in re.findall(r"0x([0-9a-f]+)u", re.sub(r"\b0u", "0x0u", found.group(1)))]
+        source, dest = table("s_pf_source"), table("s_pf_dest")
+        self.assertEqual((len(source), len(set(source)), len(dest)), (8, 8, 24))
+        for word in source + dest[0::3] + dest[1::3]:
+            self.assertEqual(word & ~0xFFFFF, 0)
+        for word in dest[2::3]:
+            # Saturation is 0, 1 or 3 a lane; only the four mask bits stand above it.
+            self.assertEqual(word & ~0xFFF, 0)
+            self.assertNotIn(2, [word >> 2 * lane & 3 for lane in range(4)])
+        self.assertNotIn(0xE4, source)
+
+    def test_stream_shape_and_manifest(self) -> None:
+        spec, counts = CAMPAIGN_PROBE_CASES["vfpu-prefix-forms"]
+        self.assertEqual(spec.terminal_case, "vfpu-prefix-forms-done")
+        self.assertEqual(len(spec.semantic_cases), 5 + 7 * 69)
+        self.assertEqual((counts["vsgn-q-n"], counts["vsgn-q-s0"], counts["vmmul-q-d1"], counts["prefixes-st"]),
+                         (14, 34, 34, 8))
+        self.assertEqual(self.row["case_ids"], [*spec.semantic_cases, spec.terminal_case])
+        self.assertEqual(self.row["hardware_evidence"], "NOT_RUN")
+        self.assertEqual(self.row["issues"], [326])
 
 
 class VfpuCcCmovProbeTests(unittest.TestCase):
@@ -17381,6 +17482,7 @@ class KernelSemanticsProbeTests(unittest.TestCase):
                                     "host0:/hle_module_calls_edge_log.txt",
                                     "host0:/hle_thread_time_calls_sdk6_log.txt",
                                     "host0:/hle_module_calls_sdk6_log.txt",
+                                    "host0:/hle_module_self_live_log.txt",
                                     "disc0:/UMD_DATA.BIN",
                                     "disc0:/PSP_GAME/PARAM.SFO", "umd0:",
                                     "host0:/nakagawa_transport_write.bin"})
@@ -24579,6 +24681,7 @@ class Record20261015Tests(unittest.TestCase):
             ("vfpu-constants", "PSP-VFPU-CONSTANTS-001", "MEASURED"),
             ("ge-through-z", "PSP-GE-THROUGHZ-001", "MEASURED"),
             ("vfpu-reserved-widths", "PSP-VFPU-RESERVED-001", "MEASURED"),
+            ("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", "NOT_RUN"),
             ("hle-savedata-nodata", "PSP-HLE-SAVEDATA-NODATA-001", "CAPTURED"),
             ("sas-adsr", "PSP-SAS-002", "MEASURED"),
             ("sas-mix", "PSP-SAS-003", "MEASURED"),

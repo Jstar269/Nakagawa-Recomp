@@ -353,6 +353,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "hle-utility-busy": 120,
     "hle-libc-pointers": 60,
     "hle-async-pools": 90,              # its watchdog allows 60 s
+    "vfpu-prefix-forms": 120,           # 489 records
 }
 
 

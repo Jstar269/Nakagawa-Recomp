@@ -2969,6 +2969,27 @@ _register_campaign_probe(
     "vfpu-reserved-widths", "PSP-VFPU-RESERVED-001", VFPU_RESERVED_WIDTHS_ROWS,
 )
 
+
+# vfpu-prefix-forms (293, probe_hle_issues.c): the #326 forms that vfpu-prefix-state left out, each without a
+# prefix over three operand sets (<form>-n: two words of flags and 3 x 4 words), then over two sets with eight vpfxs
+# (-s), eight vpfxt (-t) and eight vpfxd or combined (-d) cells (two words of flags and 8 x 4 words).
+VFPU_PREFIX_FORMS = (
+    "vsgn-q", "vbfy1-p", "vbfy1-q", "vbfy2-q", "vsrt1-q", "vsrt2-q", "vsrt3-q", "vsrt4-q", "vfad-p", "vfad-t",
+    "vfad-q", "vavg-p", "vavg-t", "vavg-q", "vocp-p", "vocp-q", "vsocp-s", "vsocp-p", "vwbn-s", "vrcp-q",
+    "vnrcp-q", "vrexp2-q", "vf2h-p", "vf2h-q", "vf2iz-q", "vdet-p", "vsbn-s", "vcrs-t", "vhdp-q", "vscl-q",
+    "vdiv-q", "vcmovt-q-1", "vcmovt-q-6", "vqmul-q", "vcrsp-t", "vrot-q", "vtfm4-q", "vhtfm4-q", "vsge-q",
+    "vslt-q", "vscmp-q", "vt4444-q", "vt5551-q", "vt5650-q", "vh2f-s", "vh2f-p", "vc2i-s", "vuc2i-s", "vus2i-s",
+    "vus2i-p", "vs2i-s", "vs2i-p", "vi2uc-q", "vi2c-q", "vi2us-p", "vi2us-q", "vi2s-p", "vi2s-q", "vi2f-q",
+    "vrndi-s", "vrndi-q", "vrndf1-s", "vrndf1-q", "vrndf2-q", "vrnds-s", "vmmov-q", "vmidt-q", "vmscl-q",
+    "vmmul-q",
+)
+VFPU_PREFIX_FORMS_ROWS = (
+    ("prefixes-st", 8), ("prefixes-d", 24), ("operands-float", 24), ("operands-compare", 24), ("operands-word", 24),
+    *((f"{form}-{row}", 14 if row == "n" else 34)
+      for form in VFPU_PREFIX_FORMS for row in ("n", "s0", "s1", "t0", "t1", "d0", "d1")),
+)
+_register_campaign_probe("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", VFPU_PREFIX_FORMS_ROWS)
+
 # ge-sample (109, probe_ge_sample.c): the #282 GE texture sample-point cells. Every draw is
 # emitted on every run, so the stream is fixed-shape: per mapping, primitive (triangle pair
 # or sprite), filter and texture, one `-draw` record (the GE wait outcome, 7 words) and one
@@ -4859,7 +4880,8 @@ HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",
                                    "vfpu-wider-ops",
-                                   "vfpu-reserved-widths"})
+                                   "vfpu-reserved-widths",
+                                   "vfpu-prefix-forms"})
 
 #: hle-kernel-pool-bounds fixed-pool (create, delete) cell pairs.
 HLE_POOL_BOUNDS_FPL_PAIRS = (
