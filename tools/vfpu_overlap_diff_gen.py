@@ -98,6 +98,16 @@ PREFIX_RECORDED_WORDS: tuple[int, ...] = (
 )
 
 
+# The directly emitted words of check_vfpu_prefix_forms_measured() (PSP-VFPU-PREFIX-002).
+PREFIX_FORM_WORDS: tuple[int, ...] = (
+    0x61010008, 0x63818088, 0x65018088, 0x66018088, 0x66818008, 0x67010088, 0x6E818088, 0x6F018088, 0x6F818088,
+    0xD0108088, 0xD0188088, 0xD01C8088, 0xD0210008, 0xD0220008, 0xD0330008, 0xD0330088, 0xD0380008, 0xD03A0008,
+    0xD03A0088, 0xD03B0008, 0xD03B0088, 0xD03C8088, 0xD03D8088, 0xD03E0088, 0xD03E8088, 0xD03F0088, 0xD03F8088,
+    0xD0440088, 0xD0448088, 0xD0450008, 0xD0450088, 0xD2258088, 0xD2838088, 0xD2A18088, 0xD2A68088, 0xD3800008,
+    0xF004A088, 0xF1848008, 0xF1848088, 0xF2048088, 0xF2818008, 0xF2818088, 0xF3808088, 0xF3838088, 0xF3A48088,
+)
+
+
 def census_gap_size(word: int) -> int:
     """Vector size 1..4 from bit 7 (low) and bit 15 (high)."""
     return int(_decode_size_independent(word))
@@ -272,6 +282,8 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
 
     for w in PREFIX_RECORDED_WORDS:
         cases.append((w, f"prefix-{w:08x}", census_gap_size(w)))
+    for w in PREFIX_FORM_WORDS:
+        cases.append((w, f"prefix-form-{w:08x}", census_gap_size(w)))
 
     # Finite distinct-bank inputs, split encodings and nonzero destination lanes.
     cases.extend((
