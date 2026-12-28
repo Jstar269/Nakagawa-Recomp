@@ -17174,8 +17174,8 @@ class NativePlayerUiTests(unittest.TestCase):
             env = {"NK_UI_TEST_PAGE_TEXT": "1", **({"NK_UI_TEST_ANDROID_HOST": "1"} if android else {})}
             wait = ("WAIT_MS=300", "WAIT_LAID_OUT=5000")
             with self.subTest(android=android, page="wizard"):
-                self.assertEqual("gets it ready to build and play" in drawn(
-                    self.next_ui_run("wizard", wait, env_extra=env)), not android)
+                self.assertEqual("A computer with Nakagawa, to build the game" in drawn(
+                    self.next_ui_run("wizard", wait, env_extra=env)), android)
             with self.subTest(android=android, page="settings"):
                 self.assertEqual("BUILD TOOLS AND CACHE" in drawn(
                     self.next_ui_run("settings", wait, env_extra=env)), not android)
@@ -17331,9 +17331,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 draws = [" ".join(line.split())
                          for line in re.findall(r"title_draw running=\d (.*)", output)]
                 self.assertIn(f"Built for this {word} and ready to play.", draws[-1])
-                self.assertIn("KEYBOARD AND MOUSE", draws[-1], "the key pressed decides the prompts")
-                first = re.findall(r"page_text (.*)", output)[0]
-                self.assertEqual("XBOX-STYLE CONTROLLER" in first, deck == "1", first)
+                prompts = re.findall(r"page_prompts (\d+)", output)
+                letters, keycaps = "1", "3"  # NK_UI_PROMPT_LETTERS_A_SOUTH and NK_UI_PROMPT_KEYCAPS
+                self.assertEqual(prompts[-1], keycaps, "the key pressed decides the prompts")
+                self.assertEqual(prompts[0], letters if deck == "1" else keycaps)
 
     def test_android_title_page_follows_a_developer_mode_change(self) -> None:
         """#5509: Developer mode turned on in Settings shows the import folder's path when the

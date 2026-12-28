@@ -261,6 +261,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_WIZARD_STEP_WELCOME "Welcome"
 #define NK_UI_EN_WIZARD_STEP_DEVELOPER "Developer"
 #define NK_UI_EN_GAME_LANGUAGE "Game language"
+#define NK_UI_EN_GAME_LANGUAGE_SENTENCE "Games start in this language if they have it."
 #define NK_UI_EN_LANG_JA "Japanese"
 #define NK_UI_EN_LANG_EN "English"
 #define NK_UI_EN_LANG_FR "French"

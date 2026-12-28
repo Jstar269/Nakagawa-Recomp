@@ -6069,6 +6069,8 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, "plus raises the automatic save backup count"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND,
          PLAYER_UI_SETTINGS_TOGGLE_PAUSE_IN_BACKGROUND, "Pause in background is turned on and off"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_LANGUAGE, PLAYER_UI_SETTINGS_LANGUAGE,
+         "Game language goes to the next language"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_OPEN_DATA_FOLDER,
          PLAYER_UI_SETTINGS_OPEN_DATA_FOLDER, "Open data folder shows the data folder"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_OPEN_LOGS, PLAYER_UI_SETTINGS_OPEN_LOGS,
@@ -7072,7 +7074,6 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_DEVELOPER,
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
-            PLAYER_UI_ID_LANGUAGE,
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
             PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
@@ -7114,7 +7115,6 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_DEVELOPER,
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
-            PLAYER_UI_ID_LANGUAGE,
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
             PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
@@ -14767,7 +14767,7 @@ static void test_news_card(void) {
               "a build with no news transport hides the Show news row");
         (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
         if (ui != NULL) {
-            for (int step = 0; step < 7; ++step) {
+            for (int step = 0; step < 6; ++step) {
                 push_nav(ui, NK_UI_DIR_DOWN);
                 nk_ui_begin(ui, 0.0);
                 (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
@@ -14873,7 +14873,7 @@ static void test_cover_art_row_asks_the_transport(void) {
         NkUi *ui = NULL;
         g_cover_art_unavailable = true;
         (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
-        for (int step = 0; ui != NULL && step < 6; ++step) {
+        for (int step = 0; ui != NULL && step < 5; ++step) {
             push_nav(ui, NK_UI_DIR_DOWN);
             nk_ui_begin(ui, 0.0);
             (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
@@ -16869,13 +16869,16 @@ static NkUiId settings_main_move(int w, int h, int pct, NkUiId from, NkUiNavDir 
     return settings_main_move_on(false, w, h, pct, from, dir);
 }
 
-/* Up from a page button under the GAME card is the card's last row, Pause in background, or on
-   Android, which has no such row, Performance mode; and Down reaches both in turn: no walk passes
-   one of them by (#5339, #5865). */
+/* Up from a page button under the GAME card is the card's last row, Game language; and Down reaches
+   it after Pause in background, or on Android, which has no such row, after Performance mode: no walk
+   passes one of them by (#5339, #5865, #6152). */
 static void test_settings_main_last_row_is_reached(int w, int h, int pct) {
     static const NkUiId buttons[] = {PLAYER_UI_ID_SETTINGS_DONE, PLAYER_UI_ID_SETTINGS_ONLINE};
     for (int android = 0; android < 2; ++android) {
-        const NkUiId last = android ? PLAYER_UI_ID_SETTINGS_PERFORMANCE : PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND;
+        const NkUiId last = PLAYER_UI_ID_LANGUAGE;
+        const NkUiId before = android ? PLAYER_UI_ID_SETTINGS_PERFORMANCE : PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND;
+        CHECK(settings_main_move_on(android != 0, w, h, pct, before, NK_UI_DIR_DOWN) == last,
+              "Down from the row before it is Game language");
         for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); ++i) {
             const NkUiId up = settings_main_move_on(android != 0, w, h, pct, buttons[i], NK_UI_DIR_UP);
             if (up != last) {
@@ -16904,6 +16907,7 @@ static void test_settings_main_rows_stay_level(int w, int h, int pct) {
         {PLAYER_UI_ID_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC, "Performance mode and Launcher music"},
         {PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND, PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN,
          "Pause in background and Music volume"},
+        {PLAYER_UI_ID_LANGUAGE, PLAYER_UI_ID_SETTINGS_GAME_MUSIC, "Game language and Game page music"},
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
         const NkUiId right = settings_main_move(w, h, pct, rows[i].game, NK_UI_DIR_RIGHT);
@@ -16952,6 +16956,7 @@ static const struct {
     {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, NK_UI_STR(SETTINGS_HELP_SAVE_BACKUPS)},
     {PLAYER_UI_ID_SETTINGS_PERFORMANCE, NK_UI_STR(SETTINGS_PERFORMANCE_SENTENCE)},
     {PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND, NK_UI_STR(SETTINGS_HELP_PAUSE_IN_BACKGROUND)},
+    {PLAYER_UI_ID_LANGUAGE, NK_UI_STR(GAME_LANGUAGE_SENTENCE)},
     {PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, NK_UI_STR(SETTINGS_HELP_GAME_VOLUME)},
     {PLAYER_UI_ID_SETTINGS_VOLUME_UP, NK_UI_STR(SETTINGS_HELP_GAME_VOLUME)},
     {PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN, NK_UI_STR(SETTINGS_HELP_LAUNCHER_FULLSCREEN)},
@@ -17295,7 +17300,7 @@ static void test_focus_ring_shows_whole(void) {
     }
 }
 
-/* #5865: Pause in background ends the GAME card, whole and inside it at every text size, with its
+/* #5865: Pause in background is whole and inside the GAME card at every text size, with its
    name beside its switch; Android has no such row. */
 static void test_settings_main_pause_in_background(int w, int h, int pct) {
     const NkUiId row = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x00014Cu);
@@ -17682,14 +17687,14 @@ static void test_title_play_then_fonts(void) {
    (Game volume - and back) and Confirm changes the resolution; focus never leaves the cards
    for the top bar's SETTINGS tab, whose Confirm would close the page. */
 static void test_settings_main_walk_back_keeps_the_row(int w, int h, int pct) {
-    static const NkUiNavDir walk[] = {NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN,
+    static const NkUiNavDir walk[] = {NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN,
                                       NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN,
-                                      NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP,
+                                      NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP,
                                       NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP, NK_UI_DIR_UP};
     NkUiTextBackend text = screen_test_text_backend();
     PlayerUiSettingsModel model;
     NkUi *ui = settings_main_ui(w, h, pct, &model, &text, NULL);
-    NkUiId seen[18] = {0};
+    NkUiId seen[20] = {0};
     size_t n = 0;
     CHECK(ui != NULL, "create the Settings page to walk");
     if (!ui) return;
@@ -17710,11 +17715,12 @@ static void test_settings_main_walk_back_keeps_the_row(int w, int h, int pct) {
     nk_ui_begin(ui, 0.0);
     PlayerUiAction action = player_ui_screen_settings(ui, &model);
     (void)end_frame(ui);
-    const bool below = seen[7] == PLAYER_UI_ID_SETTINGS_DONE || seen[7] == PLAYER_UI_ID_SETTINGS_ONLINE ||
-                       seen[7] == PLAYER_UI_ID_SETTINGS_NOTICES;
+    const bool below = seen[8] == PLAYER_UI_ID_SETTINGS_DONE || seen[8] == PLAYER_UI_ID_SETTINGS_ONLINE ||
+                       seen[8] == PLAYER_UI_ID_SETTINGS_NOTICES;
     if (!below || seen[5] != PLAYER_UI_ID_SETTINGS_PERFORMANCE ||
-        seen[6] != PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND || seen[15] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
-        seen[16] != PLAYER_UI_ID_SETTINGS_VOLUME_DOWN || seen[17] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
+        seen[6] != PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND || seen[7] != PLAYER_UI_ID_LANGUAGE ||
+        seen[17] != PLAYER_UI_ID_SETTINGS_RESOLUTION || seen[18] != PLAYER_UI_ID_SETTINGS_VOLUME_DOWN ||
+        seen[19] != PLAYER_UI_ID_SETTINGS_RESOLUTION ||
         !settings_op_is(action, PLAYER_UI_SETTINGS_CYCLE_RESOLUTION)) {
         fprintf(stderr, "FAIL: %dx%d at %d%%: walk down and back, Right, Left, Confirm:", w, h, pct);
         for (size_t i = 0; i < n; ++i) fprintf(stderr, " %X", (unsigned)seen[i]);
@@ -17948,9 +17954,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 1280, 720, 100, 0x60000021u, 210, 193, 1070, 536},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 551, 269},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 275, 551, 319},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 525, 551, 569},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 683, 551, 727},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 733, 551, 777},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 475, 551, 519},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 633, 551, 677},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 683, 551, 727},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 246, 524, 290},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
@@ -18001,9 +18007,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 100, 0x60000021u, 158, 144, 803, 402},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004515u, 228, 169, 420, 202},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 206, 420, 239},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 394, 420, 427},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 512, 420, 545},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 550, 420, 583},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 356, 420, 389},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 475, 420, 508},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 512, 420, 545},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x00456Du, 228, 185, 393, 218},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
@@ -18054,9 +18060,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 150, 0x60000021u, 158, 100, 803, 446},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004515u, 228, 193, 497, 226},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 290, 497, 323},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 778, 497, 811},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 973, 497, 1006},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1070, 497, 1103},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 704, 497, 737},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 899, 497, 932},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 997, 497, 1030},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 241, 430, 274},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
@@ -18107,9 +18113,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 640, 480, 150, 0x60000021u, 105, 127, 535, 357},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004515u, 152, 129, 335, 151},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 194, 335, 216},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 519, 335, 541},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 649, 335, 671},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 714, 335, 736},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 470, 335, 492},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 600, 335, 622},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 665, 335, 687},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x00456Du, 152, 177, 289, 199},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
@@ -27212,7 +27218,7 @@ static void test_achievements_card_and_sign_in(void) {
     g_ra_form_empty = false;
     /* #5595: the signed-in row's button says what a press does, not the account's name, which
        starts the sentence instead. */
-    CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_SIGNED_IN, 1920, 1200, dump, sizeof(dump)) &&
+    CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_SIGNED_IN, 1920, 1080, dump, sizeof(dump)) &&
               strstr(dump, "\"RETROACHIEVEMENTS: SIGN OUT\"") != NULL &&
               dump_says(dump, "Account: SampleAccount. Signed in."),
           "a signed-in account's button says SIGN OUT, and its sentence names the account");

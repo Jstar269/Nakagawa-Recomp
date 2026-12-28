@@ -343,6 +343,12 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                                 pc ? NK_UI_STR(WIZARD_DROP_DISC_HINT)
                                    : NK_UI_STR(WIZARD_DROP_DISC_HINT_DEVICE),
                                 NK_UI_TYPE_BODY_S, theme->muted);
+                    /* Said before the disc is picked and copied, not after it (#5528). */
+                    if (!can_build) {
+                        nk_ui_eyebrow(ui, WIZ_ID_TEXT + 6u, NK_UI_STR(WIZARD_REQUIREMENTS_HEADING));
+                        wizard_text(ui, 7u, NK_UI_STR(WIZARD_COMPUTER_REQUIREMENT), NK_UI_TYPE_BODY_S,
+                                    theme->paper);
+                    }
                 }
             }
             nk_ui_end_container(ui);

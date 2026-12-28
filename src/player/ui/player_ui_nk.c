@@ -9283,7 +9283,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             const NkUiTextRun *run = (const NkUiTextRun *)cmd->custom;
             if (run && run->text) printf("%.*s ", (int)run->length, run->text);
         }
-        printf("\n");
+        /* The key caps or buttons its prompts show, as an NkUiPromptStyle. */
+        printf("\n[PLAYER_UI_TEST] page_prompts %d\n", (int)nk_ui_input_prompt_style(&player->input.input));
     }
     /* The Saves page's problem, in one line however it wraps. */
     if (route == PLAYER_UI_ROUTE_SAVES && player->saves_units_problem[0] != '\0') {

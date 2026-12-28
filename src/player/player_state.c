@@ -4840,14 +4840,15 @@ static void player_app_select_package_variant(PlayerApp *app, int game_index) {
                 player_app_title_cull_on_play(app, game_index, &play, logic_60_on);
     /* Never a build the package builder would refuse: the title page says why. */
     if (logic_60 && enhancement->cull_conflict) cull = false;
-    /* The timing package also contains the stock instructions. Keep an existing
-       stock package and the separate, independently selected culling variants. */
+    /* The timing package also contains the stock instructions. Keep an existing stock
+       package or developer layout, and the separate, independently selected culling variants. */
     if (enhancement->available && !logic_60 && !enhancement->cull_available &&
         title_page_can_build_here(nk_platform_host_kind())) {
         char root[NK_MAX_PATH], path[NK_MAX_PATH], key[PLAYER_DISC_ID_KEY_LEN];
         if (player_app_data_root(app, root, sizeof(root)) && player_disc_id_key(game->disc_id, key)) {
             int n = snprintf(path, sizeof(path), "%s/packages/%s/package.json", root, key);
-            logic_60 = n > 0 && (size_t)n < sizeof(path) && nk_platform_path_missing(path);
+            logic_60 = n > 0 && (size_t)n < sizeof(path) && nk_platform_path_missing(path) &&
+                       !nk_launch_runtime_available(player_app_package_root(app, game), game->title_id);
         }
     }
     char before[sizeof(game->enhancement_package_id)];
