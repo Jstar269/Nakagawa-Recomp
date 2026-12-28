@@ -11172,7 +11172,8 @@ static void test_ms0_rename_long_source(void) {
 /* #4487: host faults inside the rename. Each is refused with 0x80010005 and leaves both files as
  * they were: a final path (the source's, then the destination folder's) that grows between its two
  * queries, and a leaf check without its scratch buffer. A rename whose end cannot be awaited keeps
- * its buffers, counted; after four no further rename is started, so the kept memory is bounded. */
+ * its buffers, counted; after four no further rename is started, so the kept memory is bounded.
+ * The new name is a free one: a name that is taken is refused before any of this (#5620). */
 static void test_ms0_rename_host_faults(void) {
     static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_rename_faults";
     static const struct { int grow_check, leaf_alloc_fails; const char *what; } faults[] = {
@@ -11191,28 +11192,28 @@ static void test_ms0_rename_host_faults(void) {
     ms0rn_put_guest("ms0:/TO.BIN", "to");
     for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
         sr_hle_test_rename_faults(0, faults[i].grow_check, faults[i].leaf_alloc_fails);
-        uint32_t rc = ms0rn_rename("ms0:/FROM.BIN", "ms0:/TO.BIN");
+        uint32_t rc = ms0rn_rename("ms0:/FROM.BIN", "ms0:/NEW.BIN");
         sr_hle_test_rename_faults(0, 0, 0);
         expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/FROM.BIN", "from") &&
-                   ms0rn_has_guest("ms0:/TO.BIN", "to"), faults[i].what);
+                   ms0rn_has_guest("ms0:/TO.BIN", "to") && ms0rn_gone_guest("ms0:/NEW.BIN"), faults[i].what);
     }
     expect(sr_hle_test_renames_kept(1) == 0u, "#4487 a rename that ends keeps no buffer");
     for (unsigned i = 1; i <= 6u; i++) {
         sr_hle_test_rename_faults(1, 0, 0);
-        uint32_t rc = ms0rn_rename("ms0:/FROM.BIN", "ms0:/TO.BIN");
+        uint32_t rc = ms0rn_rename("ms0:/FROM.BIN", "ms0:/NEW.BIN");
         sr_hle_test_rename_faults(0, 0, 0);
         expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/FROM.BIN", "from") &&
-                   ms0rn_has_guest("ms0:/TO.BIN", "to"),
+                   ms0rn_has_guest("ms0:/TO.BIN", "to") && ms0rn_gone_guest("ms0:/NEW.BIN"),
                "#4487 a rename whose end cannot be awaited is a host error, both files intact");
         expect(sr_hle_test_renames_kept(0) == (i < 4u ? i : 4u),
                "#4487 the kept buffers are counted and stop at the bound");
     }
-    expect(ms0rn_rename("ms0:/FROM.BIN", "ms0:/TO.BIN") == 0x80010005u &&
+    expect(ms0rn_rename("ms0:/FROM.BIN", "ms0:/NEW.BIN") == 0x80010005u &&
                ms0rn_has_guest("ms0:/FROM.BIN", "from"),
            "#4487 at the bound no further rename is started");
     (void)sr_hle_test_renames_kept(1);
-    expect(ms0rn_rename("ms0:/FROM.BIN", "ms0:/TO.BIN") == 0u && ms0rn_gone_guest("ms0:/FROM.BIN") &&
-               ms0rn_has_guest("ms0:/TO.BIN", "from"),
+    expect(ms0rn_rename("ms0:/FROM.BIN", "ms0:/NEW.BIN") == 0u && ms0rn_gone_guest("ms0:/FROM.BIN") &&
+               ms0rn_has_guest("ms0:/NEW.BIN", "from") && ms0rn_has_guest("ms0:/TO.BIN", "to"),
            "#4487 the same rename succeeds without a fault");
     ms0rn_rmtree(ms_root);
     hle_test_setenv("SR_MEMSTICK", save_ms);

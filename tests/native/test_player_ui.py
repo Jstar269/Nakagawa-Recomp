@@ -2874,7 +2874,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 config.mkdir(parents=True, exist_ok=True)
                 for name, text in config_files.items():
                     (config / name).parent.mkdir(parents=True, exist_ok=True)
-                    (config / name).write_text(text, encoding="utf-8")
+                    (config / name).write_text(text, encoding="utf-8", newline="\n")
             if stale_package:
                 synthetic_stale_package(runtime_root)
             if incompatible_package:
@@ -14771,7 +14771,8 @@ class NativePlayerUiTests(unittest.TestCase):
                             self.assertEqual(last["games"], frames[0]["games"])
                             self.assertEqual(kept, saves)
                         else:
-                            self.assertEqual(trail[asked:],
+                            # On a slow drive the card of the running removal shows too, with no control on it.
+                            self.assertEqual([focus for focus in trail[asked:] if focus != "0"],
                                              [self.NO_BACKUP_BACK, self.NO_BACKUP_DELETE], trail)
                             self.assertEqual(last["next_route"], "1", trail)
                             self.assertEqual(int(last["games"]), int(frames[0]["games"]) - 1)
