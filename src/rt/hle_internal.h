@@ -559,7 +559,7 @@ typedef struct {
     uint32_t secondBuf;           /* sceAtracSetSecondBuffer guest address (0 = none) */
     uint32_t secondBufSize;       /* sceAtracSetSecondBuffer byte size */
     uint32_t bufferMaxSize;       /* ring capacity (SetData bufferSize) */
-    uint32_t fileSize;            /* total track size in bytes (RIFF extent) */
+    uint32_t fileSize;            /* end of audio data for AT3, RIFF extent for AT3+ */
     uint32_t dataByteOffset;      /* file offset where audio frames start */
     uint32_t bytesPerFrame;       /* frame size (RIFF fmt blockAlign) */
     uint32_t avgBytesPerSec;      /* RIFF fmt nAvgBytesPerSec (bitrate source) */
@@ -568,9 +568,8 @@ typedef struct {
     uint32_t at3FactDelay;        /* ATRAC3 fact offset, 0 for the default */
     int at3FirstFramePending;     /* no frame decoded since SetData */
     int at3SkipApplied;           /* leading samples the first call dropped (guest position offset) */
-    /* Streamed AT3: file frame 0, held from SetData to prime the decoder (#1096). */
-    uint8_t at3PrimeFrame[1024];
-    int at3PrimeValid;
+    int at3Primed;                /* frame zero already decoded by SetData */
+    uint32_t internalError;
     int endSample, posSample, loopNum;
     int loopStartSample, loopEndSample;   /* 'smpl' loop points; -1 when absent */
     uint32_t bufferPos;           /* ring offset of the next frame to consume */

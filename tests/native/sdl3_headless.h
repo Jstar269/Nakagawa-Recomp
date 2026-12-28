@@ -25,6 +25,7 @@
 #define NK_SDL3_HEADLESS_H
 
 #include <stdbool.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -92,6 +93,9 @@ Uint32 SDL_GetSemaphoreValue(SDL_Semaphore *sem);
 /* Threads. */
 typedef struct SDL_Thread SDL_Thread;
 typedef Uint64 SDL_ThreadID;
+typedef struct { pthread_key_t key; bool ready; } SDL_TLSID;
+bool SDL_SetTLS(SDL_TLSID *id, const void *value, void (*drop)(void *));
+bool SDL_IsMainThread(void);
 typedef int (SDLCALL *SDL_ThreadFunction)(void *data);
 typedef enum SDL_ThreadPriority {
     SDL_THREAD_PRIORITY_LOW,

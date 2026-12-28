@@ -2028,8 +2028,21 @@ One console is one data point; see §11. Nothing here closes issue #70
   | the length without a fact chunk | the same number |
   | a streamed track whose loop ends before its last sample | every decode answers `0x80630012` until a second buffer is set |
 
-  D was 500, 1024, 1208 and 2500. An offset of 500 decodes here; `at3-delay-sweep`, on one other stream, had every
-  offset from 1 to 954 refused at the first decode.
+  D was 500, 1024, 1208 and 2500. Decodable frames start in frame 0 at offsets 1 through 954
+  (455 samples at 500). The earlier refusal on the #1096 stream may have been a bad first
+  frame. That explanation is inferred.
+- **Maintainer report from PSP-3000 boot 462, `at3-refusals`**. These observations from
+  27 December use synthetic ATRAC3 tracks with 304-byte frames of 1024 samples each.
+  They do not change the formal campaign status below.
+  - With no sound units in frame 0, offsets 1024 and 955 fail during `sceAtracSetData`
+    with `0x80630002`. At 954 and 500 setup succeeds and each decode returns `0x80630002`
+    with zero samples. With frame 3 broken, two calls succeed. Repeated failures at position
+    1979 return the same error, zero samples and end flag 0, leaving the remaining count
+    untouched. `sceAtracGetInternalErrorInfo` returns 0 and writes 386.
+  - The data chunk sets the length. RIFF sizes one or three frames short, header only, 1
+    and too large gave identical playback.
+  - After a replacement returns `0x80630008`, the previous track is at position 0 and the
+    next decode gives 955 samples. The state of a SAS-bound ID on refusal is unmeasured.
 - **PSP-3000 run of `hle-unload-armed` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 459, case 246
   in `tests/fixtures/psp_oracle/probe_kernel_semantics.c` at `63ee5522b914`. Complete and acceptance-eligible: 7
   records and the done record, all PASS. The raw log stays private.

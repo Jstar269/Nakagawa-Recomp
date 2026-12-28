@@ -289,7 +289,20 @@ struct SDL_Thread {
     char name[16];        /* the longest name a Linux thread can carry */
 };
 
+/* The selftests create workers through SDL and use one destructor per TLS key. */
+static _Thread_local bool worker;
+NK_SDL3_SHIM bool SDL_IsMainThread(void) { return !worker; }
+NK_SDL3_SHIM bool SDL_SetTLS(SDL_TLSID *id, const void *value, void (*drop)(void *)) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    if (!id->ready) id->ready = pthread_key_create(&id->key, drop) == 0;
+    bool ok = id->ready && pthread_setspecific(id->key, value) == 0;
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+
 static void *thread_main(void *arg) {
+    worker = true;
     SDL_Thread *thread = arg;
 #if defined(__linux__)
     if (thread->name[0]) pthread_setname_np(pthread_self(), thread->name);

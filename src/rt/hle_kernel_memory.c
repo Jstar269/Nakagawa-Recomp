@@ -1036,7 +1036,8 @@ static int vpl_detach_wait(SrWaitHandle invocation, uint32_t uid) {
     for (int i = 0; i < p->nwaiters; ++i) {
         if (p->waiters[i].invocation == invocation) {
             vpl_erase_waiter(p, i);
-            break;
+            /* A non-fitting head can block smaller requests even in a free pool. */
+            return vpl_grant_waiters(p, 0u);
         }
     }
     int index = vpl_reservation_index(p, invocation);

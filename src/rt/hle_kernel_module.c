@@ -506,7 +506,7 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
                 k->tag);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
-    if (thread.self_stop && arglen && !self_stop_args(thread_uid, arglen, &argp)) {
+    if (thread.self_stop && argp && arglen && !self_stop_args(thread_uid, arglen, &argp)) {
         (void)sched_delete_thread(thread_uid);
         fprintf(stderr, "PRX_SELFSTOP_ARG_COPY: cannot fit %u bytes on the stop stack\n", arglen);
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
