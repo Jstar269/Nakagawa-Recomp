@@ -1957,8 +1957,9 @@ class TestReadOnlyProgram(unittest.TestCase):
         assert decrypted is not None
         self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), self.route.executable_bytes)
         tools = self.user_root / "cache" / "build-shared" / "tools"
-        self.assertEqual(sorted(path.name for path in tools.rglob("*") if path.is_file()),
-                         ["nk_decrypt", "nk_disc_expand"])
+        # One folder for each program, with the record of its size and checksum beside it.
+        self.assertEqual(sorted(sorted(path.name for path in folder.iterdir()) for folder in tools.iterdir()),
+                         [[".complete", "nk_decrypt"], [".complete", "nk_disc_expand"]])
         self.assertEqual(self._program_files(), self.before)
 
     def test_a_game_builds_from_a_program_that_never_changes(self) -> None:

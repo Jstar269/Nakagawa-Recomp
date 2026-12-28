@@ -852,7 +852,8 @@ class NativeHostBackendTests(unittest.TestCase):
                                     for host, path in (("one", "file"), ("one", "file"), ("two", "answer"),
                                                        ("one", "file"), ("one", "short"), ("one", "slow"),
                                                        ("one", "cancel"))])
-        self.assertGreaterEqual(stalls["/slow"], 29)
+        # The client gives up after 30 seconds. Its clock starts before the server's, by more on a busy computer.
+        self.assertGreaterEqual(stalls["/slow"], 25)
         self.assertLess(stalls["/slow"], 45)
         self.assertLess(stalls["/cancel"], 5)
 
