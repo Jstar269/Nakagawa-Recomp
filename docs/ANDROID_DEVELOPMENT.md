@@ -1505,6 +1505,7 @@ checks the list below, where each one is asked for, and what a refusal leaves wo
 | Permission | What uses it | When Android asks | If it is refused |
 | --- | --- | --- | --- |
 | `INTERNET` | Online play ([above](#online-play-experimental)) and Local play | Never: granted at install | Not applicable |
+| `ACCESS_NETWORK_STATE` | **Settings > Updates**: whether the connection may charge for data (`AppUpdate.connectionMayCharge`), so **Download** asks first there | Never: granted at install | Not applicable; when Android can't say, **Download** asks |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `BuildService`, while a package build runs on the device | Never: granted at install | Not applicable |
 | `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when a build on the device starts (not on its later progress) | The build runs as before; Android lists the service in its task manager instead of showing the notification |
 | `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title`, and Online play's when its server is on the home network | Android 17 and later, at Local play's **TURN ON**, or Online play's for such a server | Local play or Online play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed; so do the Online play page and the page of a running game that hosts a room |
@@ -1554,12 +1555,11 @@ home-network address isn't recognized, because the launcher looks up no name: us
 behind a VPN can have such an address too. Android doesn't block that connection, but the text can't show it, so the
 launcher asks there as well and says only that Online play *may* not reach the server.
 
-Nothing else uses the network on Android: the update check, news, cover art and the cheat database have no HTTPS client
-there yet, so Settings offers **Download cover art** and **Show news** only while one is stored On, to turn it off.
-The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses
-Install) is part of [#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102). Network state, vibration and
-Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet. Network state belongs with the
-first download on Android, and vibration with a rumble feature, which no platform has.
+The launcher's own requests, the update check, news, cover art and the cheat database among them, go over the system's
+HTTPS client (`HttpsGet`), each only once the player chooses it or turned it on. The update check's install permission
+(`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses Install) is part of
+[#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102). Vibration and Wi-Fi multicast, which #5103 also
+names, are not declared: nothing uses them yet, and vibration belongs with a rumble feature, which no platform has.
 
 ## What the device and the stores read
 

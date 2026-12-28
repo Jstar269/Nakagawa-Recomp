@@ -1228,6 +1228,7 @@ typedef struct {
     bool update_has_zip;
     bool update_can_download;       /* this host's release file, checkable, on a host that offers Download */
     bool update_download_only;      /* no Install on this host: the downloaded file's folder is offered */
+    bool update_charge_question;    /* Download asked first: the connection may charge for data (#5103) */
     bool update_unverifiable;       /* this build lacks the update-signing keys */
     bool update_unsigned;           /* the release lists not both signatures */
     bool update_installed_by_setup; /* put here by the installer: update by running its Setup.exe */
@@ -1920,6 +1921,7 @@ enum {
     PLAYER_UI_ID_UPDATE_INSTALL = 0x4525u,
     PLAYER_UI_ID_UPDATE_FOLDER = 0x4526u,
     PLAYER_UI_ID_UPDATE_PAGE = 0x4527u,
+    PLAYER_UI_ID_UPDATE_DOWNLOAD_ANYWAY = 0x4536u,    /* the charge question's Download (#5103) */
     PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE = 0x4528u,     /* "Version 0.1.1 is out" on the library */
     PLAYER_UI_ID_LIBRARY_REBUILD_ALL = 0x4530u,       /* the older-build banner's Rebuild all */
     PLAYER_UI_ID_LIBRARY_REBUILD_HIDE = 0x4531u,      /* the older-build banner's Hide */

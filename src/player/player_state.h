@@ -859,6 +859,7 @@ typedef struct {
     uint64_t answered_ms;            /* when the last check ended, by its own thread's clock */
     bool notice;                     /* the library says a newer version is out */
     bool can_verify;                 /* this build has an update-signing key to check with */
+    bool charge_question;            /* Download waits for a yes: the connection may charge (#5103) */
     NkUpdateCheckResult check;
     uint64_t received_bytes;
     char zip_path[NK_MAX_PATH];
@@ -902,6 +903,11 @@ bool player_update_release_refused(const PlayerUpdateState *update);
    check found: a release an earlier check found is still offered there. */
 PlayerUpdatePhase player_update_phase_after_go_offline(const PlayerUpdateState *update, bool check,
                                                        PlayerUpdatePhase before);
+
+/* Download was chosen: whether it starts now. On a connection that may charge for data the first
+   press only puts the question on the page (charge_question), and the next one starts it. False
+   when no update waits to be downloaded. */
+bool player_update_download_chosen(PlayerUpdateState *update, bool may_charge);
 
 /* Whether Install can start: a checked download waits for it, or an install of one failed and
    left it in its folder. Install checks the file again first either way. */

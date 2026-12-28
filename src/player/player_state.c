@@ -9295,6 +9295,7 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->asking_cancel = false;
         app->achievements_sign_out_asked = false;
         app->asking_remove_fonts = false;
+        app->update.charge_question = false;
     }
     /* The summary of dropped files is for the library, once: it goes when the library is
        left after showing it, and not while more dropped images still wait to open. */
@@ -9863,6 +9864,17 @@ PlayerUpdatePhase player_update_phase_after_go_offline(const PlayerUpdateState *
                                                        PlayerUpdatePhase before) {
     if (!check) return PLAYER_UPDATE_AVAILABLE;
     return update->from_launch ? before : PLAYER_UPDATE_IDLE;
+}
+
+bool player_update_download_chosen(PlayerUpdateState *update, bool may_charge) {
+    const bool answered = update->charge_question;
+    update->charge_question = false;
+    if (update->phase != PLAYER_UPDATE_AVAILABLE) return false;
+    if (may_charge && !answered) {
+        update->charge_question = true;
+        return false;
+    }
+    return true;
 }
 
 bool player_update_can_install(const PlayerUpdateState *update) {

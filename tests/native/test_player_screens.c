@@ -28340,6 +28340,79 @@ static void test_android_update_retry_card(void) {
     }
 }
 
+/* #5103: before a download that may cost money the page asks, in the owner's words, and offers
+   Download and Cancel alone; without the question it offers Download as before. */
+static void test_update_charge_question(void) {
+    static const struct { NkUiId id; PlayerUiSettingsOp op; } answers[] = {
+        {PLAYER_UI_ID_UPDATE_DOWNLOAD_ANYWAY, PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE},
+        {PLAYER_UI_ID_UPDATE_CANCEL, PLAYER_UI_SETTINGS_CANCEL_UPDATE},
+    };
+    static const char question[] = "This connection may charge for data. Download the update anyway?";
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < 3u; ++i) {
+        const bool asks = i < 2u;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "the charge question creates its screen");
+        if (!ui) return;
+        set_test_viewport(ui, 1280, 800);
+        PlayerUiSettingsModel model = {0};
+        model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
+        model.host = NK_HOST_ANDROID;
+        model.current_version = "0.0.5";
+        model.update_version = "0.0.6";
+        model.update_step = PLAYER_UI_UPDATE_AVAILABLE;
+        model.update_has_zip = true;
+        model.update_can_download = true;
+        model.update_zip_name = "nakagawa-recomp-0.0.6-android.apk";
+        model.update_zip_bytes = 284758051ull;
+        model.update_page_url = "https://github.com/Jstar269/nakagawa-recomp/releases/tag/v0.0.6";
+        model.logical_width = 1280.0f;
+        model.logical_height = 800.0f;
+        /* The page has offered Download for a while when the press on it asks. */
+        model.update_charge_question = false;
+        for (int frame = 0; frame < 4; ++frame) {
+            if (frame == 2) model.update_charge_question = asks;
+            nk_ui_begin(ui, frame < 2 ? 0.0 : 5.0);
+            (void)player_ui_screen_settings(ui, &model);
+            (void)nk_ui_end(ui);
+        }
+        static char dump[CASE_DUMP_CAP];
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+              (strstr(dump, question) != NULL) == asks &&
+              strstr(dump, "\"DOWNLOAD\"") != NULL && (strstr(dump, "\"CANCEL\"") != NULL) == asks &&
+              (strstr(dump, "OPEN RELEASE PAGE") != NULL) == !asks &&
+              (strstr(dump, "\"BACK\"") != NULL) == !asks,
+              asks ? "the charge question offers Download and Cancel alone"
+                   : "without the question the page offers Download as before");
+        if (asks) {
+            NkUiEvent activate = {0};
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            if (answers[i].op == PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE) {
+                nk_ui_focus(ui, answers[i].id);
+                nk_ui_push_event(ui, &activate);
+                nk_ui_begin(ui, 5.2);
+                CHECK(player_ui_screen_settings(ui, &model).kind == PLAYER_UI_ACTION_NONE,
+                      "the second press of a double click does not answer the charge question");
+                (void)nk_ui_end(ui);
+            }
+            nk_ui_begin(ui, 6.5);
+            (void)player_ui_screen_settings(ui, &model);
+            (void)nk_ui_end(ui);
+            nk_ui_focus(ui, answers[i].id);
+            nk_ui_push_event(ui, &activate);
+            nk_ui_begin(ui, 6.6);
+            CHECK(settings_op_is(player_ui_screen_settings(ui, &model), answers[i].op),
+                  "each answer to the charge question does its own step");
+            (void)nk_ui_end(ui);
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
 /* #5381 review: after Android refuses an install, the message says to try again or to get the
    update from the release page, so the page offers both: Check again and the release page.
    On a PC a failed install keeps its folder instead, and offers no release page. */
@@ -29494,6 +29567,7 @@ int main(int argc, char **argv) {
     test_update_page_folder_and_error_text();
     test_android_update_retry_card();
     test_android_refused_install_offers_release_page();
+    test_update_charge_question();
     test_update_page_names_the_data_that_stays();
     test_update_page_without_install();
     test_update_page_shows_a_long_data_folder_whole();

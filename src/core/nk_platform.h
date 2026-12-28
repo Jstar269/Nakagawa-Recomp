@@ -792,6 +792,10 @@ bool nk_platform_local_time_zone(int *standard_minutes, bool *daylight_now);
  * reads no such setting and both are false. */
 bool nk_platform_prefers_reduced_motion(void);
 bool nk_platform_high_contrast(void);
+/* Whether the connection in use may charge for data (#5103). Android answers from its own
+ * metered flag (AppUpdate.connectionMayCharge, through JNI), and true when it can't say, so the
+ * player asks. Elsewhere false: the desktops ask nothing before a download. */
+bool nk_platform_connection_may_charge(void);
 /* Resolve the canonical per-user data directory without creating it. */
 bool nk_platform_resolve_app_data_dir(char *out_path, size_t max_len);
 /* nk_platform_get_path's folder for `type`, without creating it. */

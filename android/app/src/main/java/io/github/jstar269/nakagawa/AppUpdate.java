@@ -11,6 +11,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
+import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
@@ -129,6 +130,23 @@ final class AppUpdate {
             return openInstallPermission(launcher, self) ? NEEDS_PERMISSION : FAILED;
         }
         return stageAndInstall(launcher, packages, self, path, expected);
+    }
+
+    /**
+     * Whether the connection in use may charge for data: Android calls it metered, as mobile data
+     * and a phone's hotspot usually are. When Android can't say, the answer is true, so Download
+     * asks (#5103).
+     */
+    static boolean connectionMayCharge() {
+        LauncherActivity launcher = LauncherActivity.current();
+        if (launcher == null) return true;
+        try {
+            ConnectivityManager network = launcher.getSystemService(ConnectivityManager.class);
+            return network == null || network.isActiveNetworkMetered();
+        } catch (RuntimeException e) {
+            Log.e(NakagawaHost.TAG, "UPDATE_CONNECTION_CHECK_FAILED", e);
+            return true;
+        }
     }
 
     /**

@@ -15653,6 +15653,34 @@ class NativePlayerUiTests(unittest.TestCase):
         f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_ESCAPE",
         "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200")
 
+    def test_update_download_asks_first_on_a_connection_that_may_charge(self) -> None:
+        """#5103: on a connection that may charge for data, Download first puts the question on
+        the page with Cancel focused, so a press held or repeated downloads nothing. Cancel and
+        Back both close it, and only Download, pressed on the question, fetches the release.
+        Failing before: the first press downloaded at once."""
+        download, cancel = str(0x4523), str(0x4524)   # PLAYER_UI_ID_UPDATE_DOWNLOAD, _CANCEL
+        asks = self.UPDATE_TO_DOWNLOAD + ("WAIT_MS=300",)
+        for case, events in (("asked", asks),
+                             ("Cancel", asks + ("KEY_RETURN", "WAIT_MS=300")),
+                             ("Back", asks + ("KEY_ESCAPE", "WAIT_MS=300"))):
+            with self.subTest(case=case):
+                run, steps, requests = self.update_run(
+                    "updates", events, {}, env_extra={"NK_UI_TEST_CONNECTION_MAY_CHARGE": "1"})
+                self.assertEqual([step["update"] for step in steps], ["available"])
+                self.assertEqual(requests, [UPDATE_RELEASES_URL], "no file was asked for")
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["view"], "updates")
+                focus = [key for key, _ in itertools.groupby(frame["next_focus"] for frame in frames)]
+                expected = [download, cancel] + ([] if case == "asked" else [download])
+                self.assertEqual(focus[-len(expected):], expected, "the question opens on Cancel")
+        _, steps, requests = self.update_run(
+            "updates", asks + ("WAIT_MS=1200", "KEY_LEFT", "KEY_RETURN",
+                               f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}"),
+            {}, env_extra={"NK_UI_TEST_CONNECTION_MAY_CHARGE": "1"})
+        self.assertEqual([step["update"] for step in steps], ["available", "downloaded"])
+        self.assertEqual(len(requests), 5, "the release's four files, each once")
+
     def test_update_download_is_kept_when_the_page_is_left(self) -> None:
         """#5920: a finished download is still there, with Install focused, when the page is left
         and opened again: the check finds the same release, or cannot ask, and the file is as it

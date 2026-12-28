@@ -1502,6 +1502,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_UNKNOWN "unknown"
 #define NK_UI_EN_SETTINGS_UPDATE_ALREADY_LATEST "You have the newest version."
 #define NK_UI_EN_SETTINGS_UPDATE_AVAILABLE_FORMAT "Version %s is out."
+#define NK_UI_EN_SETTINGS_UPDATE_CHARGE_QUESTION "This connection may charge for data. Download the update anyway?"
 #define NK_UI_EN_SETTINGS_UPDATE_CHECK_AT_START_EXPLANATION "Asks GitHub once each time Nakagawa starts. Off unless you turn it " "on."
 #define NK_UI_EN_SETTINGS_UPDATE_CHECKING "Asking GitHub for the newest version…"
 #define NK_UI_EN_SETTINGS_UPDATE_CURRENT_AND_LATEST_FORMAT "This version: %s    Newest: %s%s"

@@ -2543,6 +2543,10 @@ void player_ui_test_apply_motion(const PlayerUiTest *t, PlayerApp *app) {
     }
 }
 
+bool player_ui_test_connection_may_charge(void) {
+    return getenv("NK_UI_TEST_CONNECTION_MAY_CHARGE") != NULL;
+}
+
 void player_ui_test_apply_update_settings(PlayerApp *app) {
     if (getenv("NK_UI_TEST_CHECK_AT_START") != NULL) app->settings.check_updates_at_start = true;
     /* A scripted run that adds a game looks at its page: no build starts by itself, unless the

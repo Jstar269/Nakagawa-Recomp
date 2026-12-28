@@ -33589,6 +33589,38 @@ static void versioned_remove(const char *path) {
     if (nk_platform_file_exists(path)) assert(remove(path) == 0);
 }
 
+/* #5103: on a connection that may charge for data, Download asks first and only a second Download
+   starts it; a free one starts at once; nothing starts without a release to download, and an
+   answer never outlives the page or the connection's question. */
+static void test_update_charge_question(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    assert(app != NULL);
+    player_app_init(app);
+    PlayerUpdateState *update = &app->update;
+    memset(update, 0, sizeof(*update));
+    update->phase = PLAYER_UPDATE_AVAILABLE;
+    assert(player_update_download_chosen(update, false) && !update->charge_question);
+    assert(!player_update_download_chosen(update, true) && update->charge_question);
+    assert(player_update_download_chosen(update, true) && !update->charge_question);
+    /* The next download asks again. */
+    assert(!player_update_download_chosen(update, true) && update->charge_question);
+    /* Wi-Fi came back while the question was up. */
+    assert(player_update_download_chosen(update, false) && !update->charge_question);
+    /* Leaving the page takes the question with it. */
+    app->active_view = VIEW_UPDATES;
+    assert(!player_update_download_chosen(update, true) && update->charge_question);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(!update->charge_question);
+    for (int phase = PLAYER_UPDATE_IDLE; phase <= PLAYER_UPDATE_FAILED; ++phase) {
+        if (phase == PLAYER_UPDATE_AVAILABLE) continue;
+        update->phase = (PlayerUpdatePhase)phase;
+        update->charge_question = true;
+        assert(!player_update_download_chosen(update, true) && !update->charge_question);
+        assert(!player_update_download_chosen(update, false));
+    }
+    free(app);
+}
+
 static void test_news_consent(void) {
     static const char fixture[] = "tests/fixtures/user_data/v0.0.1/settings.json";
     char path[NATIVE_TEST_PATH_MAX + 64];
@@ -34346,6 +34378,7 @@ static void test_versioned_user_data(void) {
     test_images_of_one_disc_id_come_back_one_by_one(app);
     free(app);
     test_news_consent();
+    test_update_charge_question();
 }
 
 /* Real PSPSDK output (pspdev psp-gcc 15.2.0), built from this module with and without

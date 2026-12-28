@@ -169,7 +169,9 @@ already are.
   (`HttpsGet.java`, reached from `package_builder.c` through JNI): one anonymous request per hop, no redirects
   followed by Java, the same host rule as Windows. A canceled request ends within about a tenth of a second, also
   while the network holds it (#5211). The verified asset is the release's
-  `nakagawa-recomp-<version>-android-arm64.apk`. INSTALL hands it to the system installer through a
+  `nakagawa-recomp-<version>-android-arm64.apk`. On a connection Android calls metered, or can't tell about,
+  DOWNLOAD first asks "This connection may charge for data. Download the update anyway?" and CANCEL fetches nothing
+  (#5103). INSTALL hands it to the system installer through a
   `PackageInstaller` session (`AppUpdate.java`), after checking it is signed with this app's certificate;
   Android shows its own prompt and the player confirms there. The first time, Android asks the player to allow
   Nakagawa to install apps; refusing leaves the app as it is. A file that fails a check is refused and removed.

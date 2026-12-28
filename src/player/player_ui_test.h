@@ -229,6 +229,8 @@ static inline SDL_WindowFlags player_ui_test_window_flags(const PlayerUiTest *t)
 void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app);
 void player_ui_test_apply_motion(const PlayerUiTest *t, PlayerApp *app);
 void player_ui_test_apply_update_settings(PlayerApp *app);
+/* NK_UI_TEST_CONNECTION_MAY_CHARGE=1: the connection may charge for data, as Android can say. */
+bool player_ui_test_connection_may_charge(void);
 void player_ui_test_set_next_ui(const PlayerUiNk *next_ui);
 void player_ui_test_report_startup(const PlayerUiTest *t, const PlayerUiNk *next_ui);
 /* The scripted run draws into its own target; false when that cannot be made. */
@@ -396,6 +398,7 @@ static inline void player_ui_test_apply_motion(const PlayerUiTest *t, PlayerApp 
     (void)t; (void)app;
 }
 static inline void player_ui_test_apply_update_settings(PlayerApp *app) { (void)app; }
+static inline bool player_ui_test_connection_may_charge(void) { return false; }
 static inline void player_ui_test_set_next_ui(const PlayerUiNk *next_ui) { (void)next_ui; }
 static inline void player_ui_test_report_startup(const PlayerUiTest *t,
                                                  const PlayerUiNk *next_ui) {

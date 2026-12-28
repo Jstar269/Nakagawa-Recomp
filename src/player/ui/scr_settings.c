@@ -933,6 +933,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
     const bool device = !player_ui_host_is_pc(model->host);
     const bool retry_install = device && step == PLAYER_UI_UPDATE_DOWNLOADED &&
                                model->update_error_title && model->update_error_title[0];
+    const bool asks = step == PLAYER_UI_UPDATE_AVAILABLE && model->update_charge_question;
     bool busy = step == PLAYER_UI_UPDATE_CHECKING || step == PLAYER_UI_UPDATE_DOWNLOADING ||
                 step == PLAYER_UI_UPDATE_INSTALLING;
     char lead[192];
@@ -951,6 +952,11 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             lead_rgba = theme->ready;
             break;
         case PLAYER_UI_UPDATE_AVAILABLE:
+            if (asks) {
+                (void)snprintf(lead, sizeof(lead), "%s", NK_UI_STR(SETTINGS_UPDATE_CHARGE_QUESTION));
+                lead_rgba = theme->warning;
+                break;
+            }
             (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_AVAILABLE_FORMAT), version);
             lead_rgba = theme->ready;
             break;
@@ -1179,7 +1185,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             default:
                 break;
         }
-        if (!busy &&
+        if (!busy && !asks &&
             scr_wizard_switch(ui, PLAYER_UI_ID_UPDATE_AT_START, SET_ID_TEXT + 0xE0u,
                           NK_UI_STR(SETTINGS_CHECK_AT_START),
                           NK_UI_STR(SETTINGS_UPDATE_CHECK_AT_START_EXPLANATION),
@@ -1195,9 +1201,18 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             switch (step) {
                 case PLAYER_UI_UPDATE_AVAILABLE:
                     if (model->update_can_download &&
-                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_DOWNLOAD, NK_UI_STR(SETTINGS_DOWNLOAD),
+                        /* The question's Download is a button of its own, so NK_UI_BUTTON_FINAL's
+                           second starts with the question: a double click doesn't answer it. */
+                        nk_ui_button(ui, asks ? PLAYER_UI_ID_UPDATE_DOWNLOAD_ANYWAY : PLAYER_UI_ID_UPDATE_DOWNLOAD,
+                                     NK_UI_STR(SETTINGS_DOWNLOAD),
                                      NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL | connects)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE);
+                    }
+                    if (asks) {
+                        if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CANCEL, NK_UI_STR(SETTINGS_CANCEL), 0u)) {
+                            *result = settings_op(PLAYER_UI_SETTINGS_CANCEL_UPDATE);
+                        }
+                        break;
                     }
                     if (!model->update_distrusted &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_PAGE, NK_UI_STR(SETTINGS_OPEN_RELEASE_PAGE),
@@ -1266,7 +1281,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                 default:
                     break;
             }
-            if (step != PLAYER_UI_UPDATE_DOWNLOADING &&
+            if (step != PLAYER_UI_UPDATE_DOWNLOADING && !asks &&
                 nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
                              busy ? NK_UI_BUTTON_PRIMARY : 0u)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_BACK);

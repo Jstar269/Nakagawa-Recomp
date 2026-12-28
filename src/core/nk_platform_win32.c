@@ -3168,6 +3168,10 @@ bool nk_platform_high_contrast(void) {
     return (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
 }
 
+bool nk_platform_connection_may_charge(void) {
+    return false;
+}
+
 /* ---- Host seam (nk_platform.h) ----------------------------------------------------------- */
 
 bool nk_platform_can_front_process_windows(void) {
