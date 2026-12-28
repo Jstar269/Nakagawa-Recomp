@@ -23,7 +23,10 @@
 #include "nk_adhoc_net.h"
 #include "nk_adhoc_relay.h"
 #include "nk_adhoc_relay_client.h"
-#ifndef __3DS__
+#if defined(__3DS__) && !defined(SR_OFFLINE_ONLY)
+#define SR_OFFLINE_ONLY
+#endif
+#ifndef SR_OFFLINE_ONLY
 #include "nk_adhoc_lan_host.h"
 #include "nk_shared_helpers.h"
 #endif
@@ -555,7 +558,11 @@ static uint32_t h_NetApctlDelHandler(CpuState *s) {
     return 0u;
 }
 
+#ifdef SR_OFFLINE_ONLY
+#define adhoc_online_mode() 0
+#else
 static int adhoc_online_mode(void);
+#endif
 /* sceNetApctlGetInfo(code, info): while disconnected 0x80410a05 for every code, nothing written.
  * PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) has codes 0, 1, 2, 8, 10,
  * 11 and 20; the others take the same answer, since it says that there is no connection to describe. */
@@ -894,7 +901,7 @@ typedef struct AdhocScanEntry {
     int mode;
 } AdhocScanEntry;
 
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
 static NkAdhocTransport *s_adhoc_test_transport;
 static NkAdhocRelayClient *s_adhoc_relay_client;
 #endif
@@ -903,9 +910,7 @@ static int s_adhoc_exit_hooked;
 
 /* Lite has no relay host or transport injection. Route every guest call through
  * its normal offline path, even if a desktop launch environment is present. */
-#ifdef __3DS__
-#define adhoc_online_mode() 0
-#else
+#ifndef SR_OFFLINE_ONLY
 void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t) {
     s_adhoc_test_transport = t;
 }
@@ -1230,7 +1235,7 @@ int sr_hle_net_online_session(void) { return s_adhocctl.online_active; }
 
 static void adhoc_close_sockets_and_matching(void);
 static void adhoc_detach_transport_slots(void);
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
 static void adhoc_end_sockets_with_lobby(void);
 #endif
 
@@ -1239,7 +1244,7 @@ static void adhoc_end_sockets_with_lobby(void);
  * lost lobby (#1139). The lobby pump, the socket pump and each socket open call this. Once it has
  * run, the relay client opens nothing again (its opens and login answer NK_NET_DEAD) and every
  * socket the game holds answers DISCONNECTED. */
-#ifdef __3DS__
+#ifdef SR_OFFLINE_ONLY
 #define adhoc_apply_turn_off() ((void)0)
 #define adhoc_before_new_connection() ((void)0)
 #else
@@ -1274,7 +1279,7 @@ static void adhoc_before_new_connection(void) {
  * (AdhocctlKeepalive, Core/HLE/proAdhoc.cpp); here the pause loop calls this on every turn (#5661).
  * What arrives waits in the relay client's own buffers for the game. Local play's host is not
  * pumped: its room stands still while the hosting game is paused. */
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
 static void adhoc_pause_keep_alive(void) {
     if (!s_adhoc_relay_client) return;
     adhoc_apply_turn_off();
@@ -1293,7 +1298,7 @@ static void adhoc_release_transport(void) {
         s_adhoc_active_transport->ops->logout) {
         (void)s_adhoc_active_transport->ops->logout(s_adhoc_active_transport);
     }
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
     sr_sched_pause_keep_alive = NULL;
     if (s_adhoc_relay_client) {
         nk_relay_client_destroy(s_adhoc_relay_client);
@@ -1496,7 +1501,7 @@ static int adhoc_log_step(uint32_t n) {
     return n == step;
 }
 
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
 /* Names the streams the relay client opened again by itself (#5661): the game saw nothing of it, but
  * what was on its way in the old stream is lost. */
 static void adhoc_note_reopened(void) {
@@ -1773,7 +1778,7 @@ static void adhocctl_thread_body(CpuState *s, void *arg) {
             s_adhocctl.scan_shown = 1;
             s_adhocctl.state = 2;
         }
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
         if (s_adhocctl.online_active) {
             if (s_adhocctl.request == ADHOCCTL_REQ_DISCONNECT &&
                 sched_vtime_us() >= s_adhocctl.request_due) {
@@ -1851,7 +1856,7 @@ static void adhoc_log_ppsspp_tier_once(void) {
  * before it connects, so nothing listens, connects or is sent. The game is told as if nobody had
  * answered: Init answers 0; a Scan ends with no group; Create, Connect and Join answer 0 and end with
  * ADHOCCTL_EVENT_ERROR (adhoc_pump_lobby); the network dialog ends at once. */
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
 static const char *adhoc_stock_only_refusal(void) {
 #ifdef NK_PORT_API
     return "this build has a port's own code";
@@ -1873,7 +1878,7 @@ static void adhoc_stock_only_toast(void) {
 #endif
 }
 
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
 /* The message once per try. A game that looks for a room asks again every few seconds, so a request
  * that follows a refused one within this time belongs to the same try. */
 #define ADHOC_STOCK_ONLY_SAME_TRY_US 10000000u
@@ -1904,7 +1909,7 @@ int sr_net_in_room(void) { return s_adhocctl.lobby_group; }
 int sr_net_rooms_over(void) { return !s_adhocctl.online_active || s_adhocctl.lobby_lost; }
 
 /* PPSSPP-derived, not PSP-measured: attach NkAdhocTransport and log in using profile MAC/nick. */
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
 static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *out_err) {
     adhoc_log_ppsspp_tier_once();
     if (out_err) *out_err = SCE_NET_ERROR_INTERNAL;
@@ -2041,7 +2046,7 @@ static uint32_t h_NetAdhocctlInit(CpuState *s) {
     const int online = adhoc_online_mode();
     uint8_t id_bytes[13];
     for (uint32_t i = 0; i < 13u; i++) id_bytes[i] = MEM_R8(id + i);
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
     uint32_t attach_err = SCE_NET_ERROR_INTERNAL;
     if (online && !adhocctl_attach_online_transport(id_bytes, &attach_err)) return attach_err;
 
@@ -2229,7 +2234,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
         memcpy(s_adhocctl.group, group, sizeof(group));
         s_adhocctl.group_null = group[0] == 0u;
     }
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
     if (s_adhocctl.online_active && s_adhocctl.stock_only_refused) {
         if (request == ADHOCCTL_REQ_SCAN) s_adhoc_scan_count = 0;
         adhoc_stock_only_try();
@@ -2383,7 +2388,7 @@ int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint
          * lost, and the game's handlers were told (adhoc_pump_lobby). *error stays 0. */
         return HLE_NETCONF_ADHOC_FAILED;
     }
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
     if (s_adhocctl.online_active && s_adhoc_relay_client &&
         nk_relay_client_lobby_dead(s_adhoc_relay_client)) { /* a refused session's too */
         if (s_adhocctl.stock_only_refused) adhoc_stock_only_try();
@@ -2942,7 +2947,7 @@ static void adhoc_close_slot_internal(int id) {
     sk->transport_handle = -1;
 }
 
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
 /* The lobby was lost while the game was in a group (#5954). The data streams have connections of
  * their own and may stay open, but the server no longer counts this player in, so a game that
  * ignores the DISCONNECT event waits on them for ever. Every socket the game holds ends here and
@@ -2976,7 +2981,7 @@ static void adhoc_end_sockets_with_lobby(void) {
 
 static void adhoc_pump_all(void) {
     adhoc_apply_turn_off();
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
     adhoc_lan_host_pump();
 #endif
     NkAdhocTransport *t = s_adhoc_active_transport;
@@ -5563,7 +5568,7 @@ void hle_net_reset(void) {
     const uint32_t gen = s_adhocctl.gen + 1u;
     memset(&s_adhocctl, 0, sizeof(s_adhocctl));
     s_adhocctl.gen = gen;
-#ifndef __3DS__
+#ifndef SR_OFFLINE_ONLY
     /* A run reads SR_ADHOC_OFF_FILE again (the selftests change it between cases). */
     free(s_adhoc_off_path);
     s_adhoc_off_path = NULL;

@@ -25,6 +25,7 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
+#include "sr_coro.h"
 #ifdef SR_SDL3VK
 #include "gpu_sdl3vk/sdl3vk.h"
 #endif
@@ -801,11 +802,33 @@ static int sr_driver_seed_loadexec_arguments(CpuState *state,
     return 1;
 }
 
+#ifndef SR_RUNTIME_LIBRARY
 #ifdef SR_SELFTEST_ONLY
 int driver_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
 #endif
+    SrRuntimeArgs args = { argc, argv, 0 };
+    return sr_runtime_run(&args);
+}
+#endif
+
+int sr_runtime_run(const SrRuntimeArgs *args) {
+    if (!args || args->argc < 1 || !args->argv || !args->argv[0]) return 2;
+#ifdef SR_CORO_HOST_STACK
+    if (!args->stack_required || !sr_coro_main()) {
+        fputs("HOST_STACK_BUDGET_UNAVAILABLE\n", stderr);
+        return 2;
+    }
+#endif
+    if (SR_GUEST_CORO_STACK_SIZE <= SR_DISPATCH_STACK_SAFETY_MARGIN ||
+        args->stack_required > SR_GUEST_CORO_STACK_SIZE - SR_DISPATCH_STACK_SAFETY_MARGIN) {
+        fprintf(stderr, "HOST_STACK_TOO_SMALL: chain=%zu reserve=%zu stack=%zu\n",
+                args->stack_required, SR_DISPATCH_STACK_SAFETY_MARGIN, (size_t)SR_GUEST_CORO_STACK_SIZE);
+        return 2;
+    }
+    int argc = args->argc;
+    char **argv = args->argv;
     uint32_t entry;
     const char *ref_trace, *out;
     DriverExpectedU32 expectations[DRIVER_MAX_EXPECT_U32];

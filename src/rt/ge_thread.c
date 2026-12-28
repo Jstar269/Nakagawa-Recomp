@@ -20,7 +20,7 @@ void ge_run_outcome_take(GeRunOutcome *out, uint32_t next, int stopped) {
     out->faulted = ge_take_signal_fault(out->fault, sizeof(out->fault));
 }
 
-/* The runtimes with SDL3, as sched.c's SCHED_HOST_SDL3 tells them: the others have no host thread
+/* The runtimes with SDL3, which sched.c's NK_HOST_THREADS covers: the others have no host thread
  * to give the GE, and say so by name. */
 #if defined(SR_SDL3VK) || defined(__3DS__)
 

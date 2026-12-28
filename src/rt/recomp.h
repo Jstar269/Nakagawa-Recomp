@@ -2663,6 +2663,16 @@ uint32_t ge_get_cmd(uint32_t cmd);
 enum { GE_MTX_WORLD = 8, GE_MTX_VIEW = 9, GE_MTX_PROJECTION = 10, GE_MTX_TEXGEN = 11 };
 uint32_t ge_get_matrix(uint32_t type, uint32_t words[16]);
 
+/* One run per process. The driver can exit and installs process exit handlers. */
+typedef struct SrRuntimeArgs {
+    int argc;
+    char **argv;
+    size_t stack_required;  /* deepest native guest chain in bytes, before unwind space */
+} SrRuntimeArgs;
+int sr_runtime_run(const SrRuntimeArgs *args);
+
+#define SR_DISPATCH_STACK_SAFETY_MARGIN ((size_t)128u << 10)
+
 /* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the explicit
  * offscreen sink; gui_present accepts a frame from sceDisplaySetFrameBuf and samples live input.
  * NK_APP_NAME, this build's display name (#3395), comes from nk_platform.h's identity block alone. */
@@ -3448,6 +3458,11 @@ void     sched_scanout_invalidate(void);
 uint32_t sr_ctrl_live_buttons(void);
 /* The guest VBLANK count (hle.c) and the host audio backend's statistics dump. */
 uint32_t sr_audio_vbl(void);
+int      sr_audio_init(void);
+int      sr_audio_queued(int ch);
+int      sr_audio_host_pull_frames(void);
+/* Host refill window in 44100 Hz mixer frames. Zero restores the display-period default. */
+void     sr_audio_set_latency_frames(uint16_t frames);
 void     sr_audio_dump_stats(void);
 void     sr_audio_dump_finish(void);
 void     sr_audio_cleanup(void);                   /* close the host device even on an immediate exit */

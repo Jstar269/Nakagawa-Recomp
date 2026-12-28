@@ -411,13 +411,13 @@ int main(void) {
         code = (ROOT / "src/rt/sched.c").read_text(encoding="utf-8")
         start = code.index("static int32_t s_sched_thread_priority;")
         timer = code[start:code.index("\n}\n", start) + 3]
-        body = code[code.index("static int SDLCALL sched_preempt_timer_main("):]
+        body = code[code.index("static int NK_THREAD_CALL sched_preempt_timer_main("):]
         self.assertIn("sched_preempt_timer_above_scheduler();", body[:body.index("while (!s_preempt_timer_quit)")])
         # The scheduler's priority must be read after it was raised: before that it is the program's
         # own, and the timer would end up weaker than the scheduler. The start's lines as written.
-        begin = code.index("#if SCHED_HOST_SDL3\n", code.index("void sched_preempt_timer_start(void) {"))
+        begin = code.index("#if NK_HOST_THREADS\n", code.index("void sched_preempt_timer_start(void) {"))
         begin = code.index("\n", begin) + 1
-        read = code[begin:code.index("    s_preempt_timer_mutex = SDL_CreateMutex();", begin)]
+        read = code[begin:code.index("    s_preempt_timer_mutex = nk_mutex_create();", begin)]
         harness = r"""
 #define __3DS__ 1
 #include <assert.h>

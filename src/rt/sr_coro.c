@@ -372,7 +372,7 @@ int sr_coro_thread_stack_calls_switch(void) { return 0; }
 #error "The New 3DS coroutine backend requires the ARM hard-float ABI"
 #endif
 #define SR_CORO_ASM 1
-#elif defined(__ANDROID__) || defined(__APPLE__) || defined(SR_CORO_BACKEND_ASM)
+#elif defined(__ANDROID__) || defined(__APPLE__) || defined(SR_CORO_BACKEND_ASM) || defined(SR_CORO_HOST_STACK)
 #define SR_CORO_ASM 1
 #if !defined(__x86_64__) && !defined(__aarch64__)
 #error "sr_coro: the stack-switch backend supports x86-64 (System V ABI) and AArch64 (AAPCS64) only"
@@ -387,7 +387,7 @@ int sr_coro_thread_stack_calls_switch(void) { return 0; }
 #include <3ds/synchronization.h>
 #include <limits.h>
 #include <malloc.h>
-#else
+#elif !defined(SR_CORO_HOST_STACK)
 #if !defined(SR_CORO_ASM)
 #include <ucontext.h>
 #endif
@@ -823,6 +823,8 @@ int sr_coro_stack_remaining(size_t *remaining_out) {
     *remaining_out = 0;
 #if defined(__3DS__)
     __asm__ __volatile__("mov %0, sp" : "=r"(current));
+#endif
+#if defined(__3DS__) || defined(SR_CORO_HOST_STACK)
     SrCoro *measured = s_on_main_call ? s_main : s_current;
     low = (uintptr_t)measured->stack;
     stack_size = measured->stack_size;
@@ -875,7 +877,7 @@ int sr_coro_stack_remaining(size_t *remaining_out) {
 }
 
 int sr_coro_stack_top(uintptr_t *top_out) {
-#if defined(__3DS__)
+#if defined(__3DS__) || defined(SR_CORO_HOST_STACK)
     if (s_on_main_call && s_main && top_out) {
         *top_out = (uintptr_t)s_main->stack + s_main->stack_size;
         return 1;
@@ -960,7 +962,15 @@ SrCoro *sr_coro_main(void) {
     SrCoro *c = (SrCoro *)calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->is_main = 1;
-#if defined(__3DS__)
+#if defined(SR_CORO_HOST_STACK)
+    if (!sr_coro_host_bounds(&c->stack, &c->stack_size) || !c->stack ||
+        c->stack_size > UINTPTR_MAX - (uintptr_t)c->stack ||
+        (uintptr_t)&c - (uintptr_t)c->stack >= c->stack_size) {
+        fputs("HOST_STACK_BOUNDS_UNAVAILABLE\n", stderr);
+        free(c);
+        return NULL;
+    }
+#elif defined(__3DS__)
     uintptr_t marker = (uintptr_t)&c;
     uintptr_t low = __ctru_heap;
     size_t bytes = (__stacksize__ + 7u) & ~7u;
@@ -1007,6 +1017,20 @@ SrCoro *sr_coro_create(SrCoroFn fn, void *arg, size_t stack_size) {
         return NULL;
     }
 #else
+#ifdef SR_CORO_HOST_STACK
+    const size_t guard = SR_CORO_STACK_GUARD_BYTES;
+    if (stack_size < SR_CORO_FRAME_BYTES + 32u || stack_size > SIZE_MAX - guard) {
+        free(c);
+        return NULL;
+    }
+    c->map_size = stack_size + guard;
+    c->map = sr_coro_host_alloc(c->map_size, guard);
+    if (!c->map || c->map_size > UINTPTR_MAX - (uintptr_t)c->map) {
+        if (c->map) sr_coro_host_free(c->map, c->map_size);
+        free(c);
+        return NULL;
+    }
+#else
     long page = sysconf(_SC_PAGESIZE);
     size_t guard = SR_CORO_STACK_GUARD_BYTES;
     if (page > 0) guard = (guard + (size_t)page - 1u) / (size_t)page * (size_t)page;
@@ -1023,6 +1047,7 @@ SrCoro *sr_coro_create(SrCoroFn fn, void *arg, size_t stack_size) {
         free(c);
         return NULL;
     }
+#endif
     c->stack = (unsigned char *)c->map + guard;
 #endif
 #if defined(SR_CORO_ASM)
@@ -1030,6 +1055,8 @@ SrCoro *sr_coro_create(SrCoroFn fn, void *arg, size_t stack_size) {
 #if defined(__3DS__)
         fprintf(stderr, "LITE_STACK_INITIAL_FRAME_TOO_SMALL bytes=%zu\n", stack_size);
         ctr_release_stack(c);
+#elif defined(SR_CORO_HOST_STACK)
+        sr_coro_host_free(c->map, c->map_size);
 #else
         munmap(c->map, c->map_size);
 #endif
@@ -1091,6 +1118,9 @@ void sr_coro_destroy(SrCoro *c) {
     ctr_release_stack(c);
     ctr_note_coro_event(&s_coro_lifetime.released,
                         "released alias_state=free alias_perm=0 backing_state=private backing_perm=3");
+#elif defined(SR_CORO_HOST_STACK)
+    if (c == s_current || c->is_main) return;
+    sr_coro_host_free(c->map, c->map_size);
 #else
     if (c->map && c->map != MAP_FAILED && !c->is_main) munmap(c->map, c->map_size);
 #endif
@@ -1120,7 +1150,13 @@ void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg) {
                             "left without returning; this call is moved to the thread stack\n");
             s_on_main_call = 0;
         }
-#if defined(__3DS__)
+#if defined(SR_CORO_HOST_STACK)
+        if (top > (uintptr_t)s_main->sp || top < (uintptr_t)s_main->stack ||
+            top - (uintptr_t)s_main->stack < SR_CORO_STACK_GUARD_BYTES) {
+            fputs("HOST_THREAD_STACK_EXHAUSTED\n", stderr);
+            exit(EXIT_FAILURE);
+        }
+#elif defined(__3DS__)
         if ((uintptr_t)s_main->sp < (uintptr_t)s_main->stack + SR_CORO_THREAD_CALL_GAP ||
             top - (uintptr_t)s_main->stack < SR_CTR_MAIN_CALL_HEADROOM) {
             fprintf(stderr, "LITE_MAIN_STACK_EXHAUSTED\n");

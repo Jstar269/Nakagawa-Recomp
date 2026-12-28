@@ -9,8 +9,8 @@ builds exist for development (below), but a successful object compile is not the
 | --- | --- | --- |
 | Recompiler and guest memory | Mostly ISO C; guest arena is a 192 MiB host allocation | Compile on 64-bit targets, then validate address arithmetic, alignment, and memory budgets per device. |
 | Thread coroutines | Win32 fibers on Windows; `ucontext` plus `mmap` on glibc/musl POSIX; on Android (bionic has no `swapcontext`) and macOS (where it is deprecated) a stack-switch routine for x86-64 System V and AArch64, also selectable elsewhere with `SR_CORO_BACKEND_ASM` (`make coro-selftest-asm`); it is spelled for ELF and Mach-O, and `tools/test_native_host_backends.py` cross-assembles it for both | On macOS the main thread's stack bounds come from `pthread_get_stackaddr_np` and `pthread_get_stacksize_np`. Consoles need a supported platform backend behind `sr_coro`. |
-| Window, input, and presentation | The SDL3/Vulkan presenter is host-neutral and is the only presenter on a host without Win32/GDI; GDI, Win32 input and the message pump are `_WIN32`-only behind the same `gui_*` API | Keep the SDL path portable and the GDI path in the Windows backend. |
-| Audio | SDL3 audio stream | Portable in principle; validate device lifecycle, latency, and suspend/resume on each platform. |
+| Window, input, and presentation | Desktop builds use the SDL3/Vulkan presenter by default; GDI, Win32 input and the message pump are `_WIN32`-only behind the same `gui_*` API | Keep the SDL path portable and the GDI path in the Windows backend. |
+| Audio | SDL3 audio stream or the port's `sr_audio_*` backend | Portable in principle; validate device lifecycle, latency, and suspend/resume on each platform. |
 | Video decode | The common project-authored PSMF producer owns stream demux and AU boundaries; Windows uses Media Foundation; elsewhere the pinned, vendored FFmpeg n4.4 H.264 decoder subset (`src/rt/h264_ffmpeg_sub/`, LGPL-2.1-or-later, generic C, statically linked, no system FFmpeg) is the default `sr_h264` backend, and `H264_FFMPEG=0` keeps the fail-closed null backend | Android already builds the same subset for its ABI inside each title runtime (`nk_add_title_runtime` in `CMakeLists.txt`); validate decode speed on target devices (the C-only DSP paths are slower than SIMD). |
 | HLE host services | `hle.c`'s host-path layer has Win32 and POSIX branches; the remaining platform calls are moving onto `nk_platform` | Move the remaining filesystem, clock/timezone, sleep and process-exit services onto the platform layer. `tools/test_platform_seam.py` pins branch counts only in `src/player`, `src/core` and `src/ui`, so the `src/rt/hle.c` layer is a manual-review item. |
 | On-screen keyboard | The project-authored in-window keyboard: `osk_overlay.c` is pure C (state machine and session; no host window, SDL or Win32) and `osk_overlay_paint.c` draws it over the SDL3/Vulkan window, on Windows too whenever that presenter can draw it. `osk_win.c` (modal Win32 dialog, `wchar_t` interface) is the Windows-only fallback where it cannot (`osk_text_entry.h`) | Change the seam to explicit UTF-16 code units and provide mobile/platform UI backends; the overlay already covers every host with the SDL3/Vulkan presenter. |
@@ -131,6 +131,53 @@ to supply platform graphics, input, audio, storage, timing, and coroutine backen
 changing guest semantics. Vulkan cannot be assumed. Any port must follow the target platform's
 SDK, distribution, and homebrew or licensed-development rules; do not place proprietary SDK
 material in this repository.
+
+#### A software runtime without SDL (#3406)
+
+`python tools/hle_sources.py --software` prints one source per line from the CMake title lists.
+Add the generated title and configuration, platform, presenter and audio. Use the include paths,
+section collection and defines in `ConsoleHostTests` in `tools/test_native_host_backends.py`.
+That Linux test loads a synthetic image and calls a registered body. It uses no console SDK.
+
+- Build with `SR_SOFTWARE_ONLY` and `SR_OFFLINE_ONLY`. The software GE owns VRAM. For movies,
+  add `h264_ffmpeg.c`, the CMake H.264 subset and its flags, and define `SR_H264_FFMPEG`.
+  Without a decoder the null backend reports the missing service.
+- With `SR_RUNTIME_LIBRARY`, call `sr_runtime_run` once after setting the environment. Pass the
+  normal driver arguments including the program name. Keep the process available to the
+  driver through shutdown. It can call exit and registers exit handlers.
+- Set `SR_HOST_CLOCK` to a thread-safe function returning monotonic nanoseconds as `uint64_t`.
+  Set `NK_SCHED_HOST_HEADER` to a quoted header implementing the thread operations that
+  `src/rt/sched.c` names at its includes.
+  Thread creation returns a handle or NULL. Join waits for completion. Wait releases the
+  mutex and takes it again before returning. Timed waits take milliseconds, delays take
+  nanoseconds. Without a thread provider the scheduler runs reads inline and checks deadlines
+  at scheduler boundaries. Set `SR_HOST_DELAY_NS` for a custom delay on that path.
+- `SR_CORO_HOST_STACK` uses the x86-64 or AArch64 switch and the three hooks in `sr_coro.h`.
+  Return actual thread bounds and a mapping with an inaccessible low guard. Set
+  `SR_GUEST_CORO_STACK_SIZE` in bytes for all units. Supply the deepest native call chain
+  measured for this build in `stack_required`. The driver requires that figure plus 128 KiB
+  to unwind. A measurement cannot bound future calls. Dispatch still checks live space.
+- `NK_HAS_SPAWN=0` removes the recorder and reports a recording request once. The newlib
+  template in `nk_platform_n3ds.c` selects this by default with `NK_NEWLIB_DATA` set to
+  an absolute application folder. Mount its parent first. Define `NK_NEWLIB_MEMALIGN`
+  only for a libc with memalign but no posix_memalign.
+- Use `SR_CD_FAT` only on a single link-free volume with one writer and no nested mounts.
+  Set `SR_MEMSTICK` to an absolute folder. The Memory Stick, loose data and saves share
+  the FAT checks in `vfs_contained.h`. Supply `sr_cd_fat_commit` to flush directory changes
+  and return zero on success. The port must provide atomic replacing rename or refuse
+  replacement without deleting the old file. Test power loss on the target. On Linux
+  use `SR_CD_TEST_FAT` too, only in a private fixture without concurrent mutations.
+- For a null device example compile `harness_stubs.c` with `SR_NULL_HOST`. Replace that
+  unit with the port's implementations. Follow `recomp.h` for input, presentation,
+  pause and shutdown. Pump events, latch taps until sampled and centre analog axes at
+  128. Count only frames actually presented for acceptance. Refuse a required window
+  or unsupported pause explicitly.
+- The audio backend consumes interleaved signed stereo at 44100 Hz. Copy samples before
+  returning. Report queue depth and device pull size in frames. Without a device report
+  -1 queued and zero pull so guest pacing stays virtual. Report the refill window with
+  `sr_audio_set_latency_frames`. Zero restores one display period. The scheduler's observed
+  late wakes can increase the reserve. Pause must preserve queued audio and cleanup must
+  tolerate repeated calls.
 
 The opt-in Lite guest-memory layout (`SR_LITE_COMPACT_MEMORY`) packs 32 MiB of RAM, 2 MiB of
 physical VRAM and 16 KiB of scratchpad into one host allocation. The CPU can address VRAM

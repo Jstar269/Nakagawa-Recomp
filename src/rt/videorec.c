@@ -6,8 +6,31 @@
 // Pure C with no SDL or Vulkan dependency, so it builds in every runtime configuration and its
 // selftest needs no GPU. The only host service beyond files is starting FFmpeg with a pipe on
 // its standard input: CreateProcessW on Windows, posix_spawn on POSIX, never a shell.
-#ifdef __3DS__
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "videorec.h"
+
+uint64_t sr_videorec_frame_sample(uint64_t k) {
+    /* 44100 * 1001 / 60000 samples per frame, exactly: 44144100 / 60000. */
+    return (k * 44144100u) / 60000u;
+}
+
+static const char *const k_vr_filter_names[SR_VIDEOREC_FILTER_COUNT] = {
+    "none", "nearest", "sharp", "linear", "fsr1", "anime4k"
+};
+
+const char *sr_videorec_filter_name(int filter) {
+    return filter >= 0 && filter < SR_VIDEOREC_FILTER_COUNT ? k_vr_filter_names[filter] : NULL;
+}
+
+void sr_videorec_frame(const void *px, uint32_t w, uint32_t h, uint32_t row_bytes,
+                       sr_cap_order order) {
+    sr_videorec_frame_filtered(px, w, h, row_bytes, order, SR_VIDEOREC_FILTER_NONE);
+}
+
+#if !NK_HAS_SPAWN
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -19,7 +42,11 @@ int sr_videorec_active(void) {
         checked = 1;
         const char *dir = getenv("SR_VIDEOREC_DIR");
         if (dir && *dir)
+#ifdef __3DS__
             fputs("LITE_VIDEOREC_UNAVAILABLE: host recording is unavailable on Nintendo 3DS\n", stderr);
+#else
+            fputs("VIDEOREC_UNAVAILABLE: this host cannot start a recorder\n", stderr);
+#endif
     }
     return 0;
 }
@@ -31,12 +58,18 @@ int sr_videorec_finish_status(const char *run_end, int exit_status) {
     (void)run_end; (void)exit_status;
     return sr_videorec_active();
 }
+int sr_videorec_finish(void) { return sr_videorec_active(); }
+int sr_videorec_finish_at(const char *end) { return sr_videorec_finish_status(end, 0); }
+int sr_videorec_wants_frames(void) { return sr_videorec_active(); }
+int sr_videorec_requested_size(uint32_t *w, uint32_t *h) { (void)w; (void)h; return 0; }
+void sr_videorec_frame_filtered(const void *px, uint32_t w, uint32_t h, uint32_t row_bytes,
+                                sr_cap_order order, int filter) {
+    (void)px; (void)w; (void)h; (void)row_bytes; (void)order; (void)filter;
+}
+void sr_videorec_frame_pending(SrVideoRecResolver resolver) { (void)resolver; }
+void sr_videorec_resolve_pending(void) {}
+void sr_videorec_frame_keep(void) {}
 #else
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#endif
-
-#include "videorec.h"
 #include "perf.h" /* SR_DISPLAY_PERIOD_US */
 
 #include <errno.h>
@@ -156,11 +189,6 @@ static void vr_fail(const char *why) {
         fflush(stderr);
     }
     s_failed = 1;
-}
-
-uint64_t sr_videorec_frame_sample(uint64_t k) {
-    /* 44100 * 1001 / 60000 samples per frame, exactly: 44144100 / 60000. */
-    return (k * 44144100u) / 60000u;
 }
 
 static void vr_path(char *out, size_t outsz, const char *name) {
@@ -979,19 +1007,6 @@ int sr_videorec_requested_size(uint32_t *w, uint32_t *h) {
 }
 
 /* ---- frames ---------------------------------------------------------------------------- */
-
-static const char *const k_vr_filter_names[SR_VIDEOREC_FILTER_COUNT] = {
-    "none", "nearest", "sharp", "linear", "fsr1", "anime4k"
-};
-
-const char *sr_videorec_filter_name(int filter) {
-    return filter >= 0 && filter < SR_VIDEOREC_FILTER_COUNT ? k_vr_filter_names[filter] : NULL;
-}
-
-void sr_videorec_frame(const void *px, uint32_t w, uint32_t h, uint32_t row_bytes,
-                       sr_cap_order order) {
-    sr_videorec_frame_filtered(px, w, h, row_bytes, order, SR_VIDEOREC_FILTER_NONE);
-}
 
 static int s_store_failed;
 

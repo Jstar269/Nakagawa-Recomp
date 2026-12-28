@@ -21,7 +21,7 @@
  * boot threads the way the game's startup expects, not a cycle-accurate kernel.
  */
 
-/* Without SDL3 (SCHED_HOST_SDL3 below) the host clock and sleep are POSIX clock_gettime and
+/* Without a thread adapter the host clock and sleep are POSIX clock_gettime and
  * nanosleep, which strict -std=c99/c11 builds hide unless the feature macro is set. */
 #if !defined(SR_SDL3VK) && !defined(__3DS__) && !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
@@ -95,23 +95,53 @@ void sched_liveness_set_starvation_limit(unsigned limit);
 /* The scheduler's host services: a monotonic clock, a precise sleep, the video driver's name and
  * two helper threads (the preemption timer and the host worker). Every runtime that has SDL3
  * takes them from SDL3: the SDL3/Vulkan runtime (SR_SDL3VK) and the 3DS Lite build, which
- * compiles SDL3 for the 3DS without the desktop presenter. The host-neutral objects
- * (PORTABLE_CORE_SRCS, the runtime's no-SDL3 configuration) have neither, so they read the host's
- * monotonic clock and sleep on it directly, report no video driver, and start no helper thread:
- * the preemption timer and the host worker say by name that they are unavailable, as they do
- * when SDL3 cannot make the thread (#3734). */
-#if defined(SR_SDL3VK) || defined(__3DS__)
-#define SCHED_HOST_SDL3 1
+ * compiles SDL3 for the 3DS without the desktop presenter. A port without SDL3 names a header,
+ * NK_SCHED_HOST_HEADER, that gives the names below the arguments and the ownership rules of the
+ * SDL3 operations (#3406). The host-neutral objects (PORTABLE_CORE_SRCS, the runtime's no-SDL3
+ * configuration) have neither, so they read the host's monotonic clock and sleep on it directly,
+ * report no video driver, and start no helper thread: the preemption timer and the host worker
+ * say by name that they are unavailable, as they do when SDL3 cannot make the thread (#3734). */
+#ifdef NK_SCHED_HOST_HEADER
+#define NK_HOST_THREADS 1
+#include NK_SCHED_HOST_HEADER
+#elif defined(SR_SDL3VK) || defined(__3DS__)
+#define NK_HOST_THREADS 1
 #include <SDL3/SDL_mutex.h>
 #include <SDL3/SDL_thread.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
+#define NK_THREAD_CALL SDLCALL
+#define nk_high_priority() SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)
+#define nk_thread_join(t) SDL_WaitThread(t, NULL)
+#define NkHostThreadID SDL_ThreadID
+#define NkHostThread SDL_Thread
+#define NkHostMutex SDL_Mutex
+#define NkHostCondition SDL_Condition
+#define nk_mutex_create SDL_CreateMutex
+#define nk_condition_create SDL_CreateCondition
+#define nk_mutex_destroy SDL_DestroyMutex
+#define nk_condition_destroy SDL_DestroyCondition
+#define nk_thread_create SDL_CreateThread
+#define nk_thread_id SDL_GetCurrentThreadID
+#define nk_lock SDL_LockMutex
+#define nk_unlock SDL_UnlockMutex
+#define nk_wait_ms SDL_WaitConditionTimeout
+#define nk_wait SDL_WaitCondition
+#define nk_signal SDL_SignalCondition
+#define nk_broadcast SDL_BroadcastCondition
+#define nk_thread_error SDL_GetError
+#define nk_delay_ns SDL_DelayNS
+#define nk_delay_precise SDL_DelayPrecise
+#define nk_video_driver SDL_GetCurrentVideoDriver
+#else
+#define NK_HOST_THREADS 0
+#endif
+#if NK_HOST_THREADS
 #if defined(__3DS__)
 #include <3ds/result.h>   /* the preemption timer's thread priority */
 #include <3ds/svc.h>
 #endif
 #else
-#define SCHED_HOST_SDL3 0
 #include <errno.h>
 #include <time.h>
 #ifdef _WIN32
@@ -1865,14 +1895,17 @@ static uint32_t s_vbl_period_rem;    /* rational-period remainder, denominator 6
 static uint64_t s_vbl_next_us = 0;   /* guest-time deadline for the next VBLANK source event */
 static uint32_t s_vbl_event_period_rem; /* 59.94 Hz event period carry, denominator 60000 */
 
-/* The host's monotonic clock and precise sleep (SCHED_HOST_SDL3 at the includes says which). */
-#if SCHED_HOST_SDL3
-static uint64_t sched_host_clock_ns(void) { return SDL_GetTicksNS(); }
+/* The host's monotonic clock and precise sleep (NK_HOST_THREADS at the includes says which). */
+#if NK_HOST_THREADS || defined(SR_HOST_DELAY_NS)
+extern uint64_t SR_HOST_CLOCK(void);
+#endif
+#if NK_HOST_THREADS
+static uint64_t sched_host_clock_ns(void) { return SR_HOST_CLOCK(); }
 
 /* SDL_DelayPrecise sleeps in 1 ms steps, learns from them how late this host wakes, and spins for
  * the last part: about 15 sleeps for a VBLANK period, each a system call and a timer interrupt
  * (#4668). Where s_host_long_sleep is set, one sleep covers all but the last SCHED_DELAY_END_NS and
- * SDL_DelayPrecise does the rest: 3 sleeps.
+ * nk_delay_precise does the rest: 3 sleeps.
  *
  * It is set on Linux and Android, once the scheduler's thread has the nice value SDL asks for at
  * high priority, SCHED_LONG_SLEEP_NICE, read back from the host: on Android SDL reports success
@@ -1888,13 +1921,17 @@ static int s_host_long_sleep;
 static void sched_host_delay_ns(uint64_t ns) {
     if (s_host_long_sleep && ns > SCHED_DELAY_END_NS + 1000000u) {
         const uint64_t until = sched_host_clock_ns() + ns;
-        SDL_DelayNS(ns - SCHED_DELAY_END_NS);
+        nk_delay_ns(ns - SCHED_DELAY_END_NS);
         const uint64_t now = sched_host_clock_ns();
         if (now >= until) return;
         ns = until - now;
     }
-    SDL_DelayPrecise(ns);
+    nk_delay_precise(ns);
 }
+#elif defined(SR_HOST_DELAY_NS)
+extern void SR_HOST_DELAY_NS(uint64_t ns);
+static uint64_t sched_host_clock_ns(void) { return SR_HOST_CLOCK(); }
+static void sched_host_delay_ns(uint64_t ns) { SR_HOST_DELAY_NS(ns); }
 #elif defined(_WIN32)
 /* No SDL3 on Windows: the performance counter, and Sleep, which counts whole milliseconds and
  * wakes on the system timer's tick, so the last millisecond yields the core until the deadline. */
@@ -4922,13 +4959,13 @@ static void switch_to_scheduler(void) {
  * deterministic selftests see the same yields as before. */
 enum { SCHED_PREEMPT_TIMER_OFF = 0, SCHED_PREEMPT_TIMER_THREAD, SCHED_PREEMPT_TIMER_MANUAL };
 static int s_preempt_timer_mode;
-#if SCHED_HOST_SDL3   /* THREAD mode: only a build with SDL3 has the host thread */
-static SDL_Mutex *s_preempt_timer_mutex;
-static SDL_Condition *s_preempt_timer_cond;
+#if NK_HOST_THREADS   /* THREAD mode */
+static NkHostMutex *s_preempt_timer_mutex;
+static NkHostCondition *s_preempt_timer_cond;
 /* The deadline the timer thread is asleep for, under the mutex: UINT64_MAX while it waits for one,
  * 0 while it is awake, when it reads the published deadline again before it sleeps. */
 static uint64_t s_preempt_timer_asleep_for_ns;
-static SDL_Thread *s_preempt_timer_thread;
+static NkHostThread *s_preempt_timer_thread;
 static int s_preempt_timer_quit;   /* under the mutex: the thread returns at its next look */
 #endif
 static uint64_t s_preempt_timer_at_ns = UINT64_MAX;   /* host ns; under the mutex in THREAD mode */
@@ -4955,7 +4992,7 @@ static uint64_t sched_preempt_timer_target_us(void) {
 
 /* End the running slice when the published deadline has come: the interrupt edge. The timer
  * thread calls it, and so does the scheduler selftest's MANUAL mode, which builds with SDL3. */
-#if SCHED_HOST_SDL3
+#if NK_HOST_THREADS
 static void sched_preempt_timer_check(uint64_t now_ns) {
     if (s_preempt_timer_at_ns == UINT64_MAX || now_ns < s_preempt_timer_at_ns) return;
     s_preempt_timer_at_ns = UINT64_MAX;
@@ -4993,16 +5030,16 @@ static void sched_preempt_timer_publish(int force) {
         s_preempt_timer_at_ns = at_ns;
         return;
     }
-#if SCHED_HOST_SDL3
-    SDL_LockMutex(s_preempt_timer_mutex);
+#if NK_HOST_THREADS
+    nk_lock(s_preempt_timer_mutex);
     s_preempt_timer_at_ns = at_ns;
     /* Only a deadline before the one the timer thread is asleep for needs a wake: it finds a later
      * one when its current wait ends, and goes back to sleep without ending a slice. The last
      * published value does not say that. Each switch into a thread with no stronger waiter, and each
      * slice that ends, takes it to "none", so the next switch published the same deadline again as
      * an earlier one and woke the timer thread for nothing (#4665). */
-    if (at_ns < s_preempt_timer_asleep_for_ns) SDL_SignalCondition(s_preempt_timer_cond);
-    SDL_UnlockMutex(s_preempt_timer_mutex);
+    if (at_ns < s_preempt_timer_asleep_for_ns) nk_signal(s_preempt_timer_cond);
+    nk_unlock(s_preempt_timer_mutex);
 #endif
 }
 
@@ -5020,7 +5057,7 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
 /* The two host threads that keep guest time (#1296): the scheduler's, which runs every guest
  * thread and sleeps until the next deadline when none is ready, and the preemption timer's. At
  * normal priority a busy host keeps either one from its core after its sleep ends: with every
- * core busy, a 1-16 ms SDL_DelayPrecise on the reference PC ended a median 20 ms and up to 52 ms
+ * core busy, a 1-16 ms nk_delay_precise on the reference PC ended a median 20 ms and up to 52 ms
  * late, against under 1 ms at high priority or on an idle host. Each late wake makes the guest
  * thread due then late, and the priority-16 sound threads of Hot Shots Tennis let the host queue
  * run dry. Each thread raises itself once. What HIGH means depends on the host: on Windows a
@@ -5028,12 +5065,12 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
  * which an ordinary session refuses ("setpriority() failed" on Ubuntu 24.04 with RLIMIT_NICE 0
  * and no rtkit), and which threads the raised thread creates later inherit. A host that
  * refuses keeps normal priority, and the first refusal is reported once, with its cause. */
-#if SCHED_HOST_SDL3
+#if NK_HOST_THREADS
 /* Returns 1 when the host granted it and one long sleep then ends a paced wait on time
  * (s_host_long_sleep). */
 static int sched_host_thread_raise(const char *which) {
     static atomic_flag s_said = ATOMIC_FLAG_INIT;
-    if (SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) {
+    if (nk_high_priority()) {
 #if defined(__linux__)
         /* What Android granted is not in SDL's return value (#4578), so the thread's own nice value
          * decides. On Linux and Android PRIO_PROCESS with 0 names the calling thread. */
@@ -5054,7 +5091,7 @@ static int sched_host_thread_raise(const char *which) {
     }
     if (atomic_flag_test_and_set(&s_said)) return 0;
     fprintf(stderr, "sched: the host refused high priority for the %s thread (%s); on a busy host "
-                    "a timed wake can come late\n", which, SDL_GetError());
+                    "a timed wake can come late\n", which, nk_thread_error());
     fflush(stderr);
     return 0;
 }
@@ -5074,22 +5111,22 @@ static void sched_preempt_timer_above_scheduler(void) {
 }
 #endif
 
-static int SDLCALL sched_preempt_timer_main(void *unused) {
+static int NK_THREAD_CALL sched_preempt_timer_main(void *unused) {
     (void)unused;
     (void)sched_host_thread_raise("preemption timer");
 #if defined(__3DS__)
     sched_preempt_timer_above_scheduler();
 #endif
-    SDL_LockMutex(s_preempt_timer_mutex);
+    nk_lock(s_preempt_timer_mutex);
     while (!s_preempt_timer_quit) {
         const uint64_t at = s_preempt_timer_at_ns;
         if (at == UINT64_MAX) {
             s_preempt_timer_asleep_for_ns = UINT64_MAX;
-            SDL_WaitCondition(s_preempt_timer_cond, s_preempt_timer_mutex);
+            nk_wait(s_preempt_timer_cond, s_preempt_timer_mutex);
             s_preempt_timer_asleep_for_ns = 0u;
             continue;
         }
-        const uint64_t now = SDL_GetTicksNS();
+        const uint64_t now = SR_HOST_CLOCK();
         if (now >= at) {
             sched_preempt_timer_check(now);
             continue;
@@ -5100,18 +5137,18 @@ static int SDLCALL sched_preempt_timer_main(void *unused) {
              * millisecond timeout is coarse, so stop short and finish below. */
             const uint64_t ms = (wait - 3000000u) / 1000000u;
             s_preempt_timer_asleep_for_ns = at;
-            SDL_WaitConditionTimeout(s_preempt_timer_cond, s_preempt_timer_mutex,
+            nk_wait_ms(s_preempt_timer_cond, s_preempt_timer_mutex,
                                      ms > INT32_MAX ? INT32_MAX : (int32_t)ms);
             s_preempt_timer_asleep_for_ns = 0u;
         } else {
             /* A near deadline: a precise host sleep, in steps short enough that a still
              * earlier deadline published meanwhile is seen within one step. */
-            SDL_UnlockMutex(s_preempt_timer_mutex);
-            SDL_DelayNS(wait < 1000000u ? wait : 1000000u);
-            SDL_LockMutex(s_preempt_timer_mutex);
+            nk_unlock(s_preempt_timer_mutex);
+            nk_delay_ns(wait < 1000000u ? wait : 1000000u);
+            nk_lock(s_preempt_timer_mutex);
         }
     }
-    SDL_UnlockMutex(s_preempt_timer_mutex);
+    nk_unlock(s_preempt_timer_mutex);
     return 0;
 }
 #endif
@@ -5123,13 +5160,13 @@ static int SDLCALL sched_preempt_timer_main(void *unused) {
  * running then writes to a stack that is gone. The thread wakes within a millisecond. The mutex and
  * the condition stay: an exit() from another host thread may find the scheduler publishing. */
 void sched_preempt_timer_stop(void) {
-#if SCHED_HOST_SDL3
+#if NK_HOST_THREADS
     if (!s_preempt_timer_thread) return;
-    SDL_LockMutex(s_preempt_timer_mutex);
+    nk_lock(s_preempt_timer_mutex);
     s_preempt_timer_quit = 1;
-    SDL_SignalCondition(s_preempt_timer_cond);
-    SDL_UnlockMutex(s_preempt_timer_mutex);
-    SDL_WaitThread(s_preempt_timer_thread, NULL);
+    nk_signal(s_preempt_timer_cond);
+    nk_unlock(s_preempt_timer_mutex);
+    nk_thread_join(s_preempt_timer_thread);
     s_preempt_timer_thread = NULL;
 #endif
 }
@@ -5137,17 +5174,17 @@ void sched_preempt_timer_stop(void) {
 void sched_preempt_timer_start(void) {
     pace_setup();
     if (!s_pace_on || s_preempt_timer_mode != SCHED_PREEMPT_TIMER_OFF) return;
-#if SCHED_HOST_SDL3
+#if NK_HOST_THREADS
     s_host_long_sleep = sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
 #if defined(__3DS__)
     s32 own = 0x30;   /* the main thread's usual priority, if the call below fails */
     (void)svcGetThreadPriority(&own, CUR_THREAD_HANDLE);
     s_sched_thread_priority = own;
 #endif
-    s_preempt_timer_mutex = SDL_CreateMutex();
-    s_preempt_timer_cond = SDL_CreateCondition();
-    SDL_Thread *thread = s_preempt_timer_mutex && s_preempt_timer_cond
-        ? SDL_CreateThread(sched_preempt_timer_main, "nk-preempt-timer", NULL) : NULL;
+    s_preempt_timer_mutex = nk_mutex_create();
+    s_preempt_timer_cond = nk_condition_create();
+    NkHostThread *thread = s_preempt_timer_mutex && s_preempt_timer_cond
+        ? nk_thread_create(sched_preempt_timer_main, "nk-preempt-timer", NULL) : NULL;
     if (!thread) {
         fprintf(stderr, "sched: preemption timer unavailable (no host thread); a stronger due thread "
                         "waits for the running thread's next scheduler boundary\n");
@@ -5193,22 +5230,22 @@ static atomic_int_least32_t s_host_work_state;   /* 0 not started, 1 running, -1
 static int s_host_work_test_force;   /* a fixture on a virtual clock asks for the worker anyway */
 #endif
 
-#if SCHED_HOST_SDL3
-static SDL_Thread *s_host_work_thread;   /* the handle and the id below belong to the mutex once it exists */
-static SDL_ThreadID s_host_work_id;
-static SDL_Mutex *s_host_work_mutex;
-static SDL_Condition *s_host_work_cond;
+#if NK_HOST_THREADS
+static NkHostThread *s_host_work_thread;   /* the handle and the id below belong to the mutex once it exists */
+static NkHostThreadID s_host_work_id;
+static NkHostMutex *s_host_work_mutex;
+static NkHostCondition *s_host_work_cond;
 static SrHostWork *s_host_work_head, *s_host_work_tail;
 
-static int SDLCALL sched_host_work_main(void *unused) {
+static int NK_THREAD_CALL sched_host_work_main(void *unused) {
     (void)unused;
     sr_perf_exclude_thread();   /* the perf counters are the scheduler thread's alone */
-    SDL_LockMutex(s_host_work_mutex);
-    s_host_work_id = SDL_GetCurrentThreadID();
+    nk_lock(s_host_work_mutex);
+    s_host_work_id = nk_thread_id();
     while (s_host_work_state >= 0 || s_host_work_head) {
         SrHostWork *w = s_host_work_head;
         if (!w) {
-            SDL_WaitCondition(s_host_work_cond, s_host_work_mutex);
+            nk_wait(s_host_work_cond, s_host_work_mutex);
             continue;
         }
         s_host_work_head = w->next;
@@ -5217,36 +5254,36 @@ static int SDLCALL sched_host_work_main(void *unused) {
             /* The GUI may still hold the item until gui_shutdown abandons it. */
             w->cancelled = 1;
         } else {
-            SDL_UnlockMutex(s_host_work_mutex);
-            const uint64_t from = SDL_GetTicksNS();
+            nk_unlock(s_host_work_mutex);
+            const uint64_t from = SR_HOST_CLOCK();
             w->run(w->ctx);
-            const uint64_t host_ns = SDL_GetTicksNS() - from;
-            SDL_LockMutex(s_host_work_mutex);
+            const uint64_t host_ns = SR_HOST_CLOCK() - from;
+            nk_lock(s_host_work_mutex);
             w->host_ns = host_ns;
             w->done = 1;
         }
         if (w->abandoned) {
-            SDL_UnlockMutex(s_host_work_mutex);
+            nk_unlock(s_host_work_mutex);
             if (w->drop) w->drop(w->ctx);
             free(w);
-            SDL_LockMutex(s_host_work_mutex);
+            nk_lock(s_host_work_mutex);
         }
     }
-    SDL_UnlockMutex(s_host_work_mutex);
+    nk_unlock(s_host_work_mutex);
     return 0;
 }
 
 static int sched_host_work_start(void) {
     if (s_host_work_state) return s_host_work_state > 0;
-    s_host_work_mutex = SDL_CreateMutex();
-    s_host_work_cond = SDL_CreateCondition();
-    SDL_Thread *thread = s_host_work_mutex && s_host_work_cond
-        ? SDL_CreateThread(sched_host_work_main, "nk-host-work", NULL) : NULL;
+    s_host_work_mutex = nk_mutex_create();
+    s_host_work_cond = nk_condition_create();
+    NkHostThread *thread = s_host_work_mutex && s_host_work_cond
+        ? nk_thread_create(sched_host_work_main, "nk-host-work", NULL) : NULL;
     if (!thread) {
         fprintf(stderr, "sched: host worker unavailable (%s); a blocking host read runs on the "
-                        "scheduler's thread, as before\n", SDL_GetError());
-        if (s_host_work_cond) SDL_DestroyCondition(s_host_work_cond);
-        if (s_host_work_mutex) SDL_DestroyMutex(s_host_work_mutex);
+                        "scheduler's thread, as before\n", nk_thread_error());
+        if (s_host_work_cond) nk_condition_destroy(s_host_work_cond);
+        if (s_host_work_mutex) nk_mutex_destroy(s_host_work_mutex);
         s_host_work_cond = NULL;
         s_host_work_mutex = NULL;
         s_host_work_state = -1;
@@ -5278,26 +5315,26 @@ static int sched_host_work_start(void) {
  * One caller joins the thread and the others wait for it, so each returns only once the worker
  * has ended. A call on the worker itself closes the queue and returns: it cannot join itself. */
 void sched_host_work_stop(void) {
-#if SCHED_HOST_SDL3
+#if NK_HOST_THREADS
     static int joining;
     if (!s_host_work_state || !s_host_work_mutex) return;
-    SDL_LockMutex(s_host_work_mutex);
+    nk_lock(s_host_work_mutex);
     s_host_work_state = -1;
-    SDL_BroadcastCondition(s_host_work_cond);
-    if (s_host_work_id != SDL_GetCurrentThreadID()) {
-        while (joining) SDL_WaitCondition(s_host_work_cond, s_host_work_mutex);
+    nk_broadcast(s_host_work_cond);
+    if (s_host_work_id != nk_thread_id()) {
+        while (joining) nk_wait(s_host_work_cond, s_host_work_mutex);
         if (s_host_work_thread) {
             joining = 1;
-            SDL_UnlockMutex(s_host_work_mutex);
-            SDL_WaitThread(s_host_work_thread, NULL);
-            SDL_LockMutex(s_host_work_mutex);
+            nk_unlock(s_host_work_mutex);
+            nk_thread_join(s_host_work_thread);
+            nk_lock(s_host_work_mutex);
             s_host_work_thread = NULL;
             s_host_work_id = 0;   /* the host may give the id to another thread */
             joining = 0;
-            SDL_BroadcastCondition(s_host_work_cond);
+            nk_broadcast(s_host_work_cond);
         }
     }
-    SDL_UnlockMutex(s_host_work_mutex);
+    nk_unlock(s_host_work_mutex);
 #endif
 }
 
@@ -5313,23 +5350,23 @@ int sched_host_work_usable(void) {
 
 SrHostWork *sched_host_work_submit(SrHostWorkFn run, SrHostWorkFn drop, void *ctx) {
     if (!run || !sched_host_work_start()) return NULL;
-#if SCHED_HOST_SDL3
+#if NK_HOST_THREADS
     SrHostWork *w = (SrHostWork *)calloc(1, sizeof(*w));
     if (!w) return NULL;
     w->run = run;
     w->drop = drop;
     w->ctx = ctx;
-    SDL_LockMutex(s_host_work_mutex);
+    nk_lock(s_host_work_mutex);
     if (s_host_work_state < 0) {
-        SDL_UnlockMutex(s_host_work_mutex);
+        nk_unlock(s_host_work_mutex);
         free(w);
         return NULL;
     }
     if (s_host_work_tail) s_host_work_tail->next = w;
     else s_host_work_head = w;
     s_host_work_tail = w;
-    SDL_SignalCondition(s_host_work_cond);
-    SDL_UnlockMutex(s_host_work_mutex);
+    nk_signal(s_host_work_cond);
+    nk_unlock(s_host_work_mutex);
     return w;
 #else
     (void)drop;
@@ -5340,12 +5377,12 @@ SrHostWork *sched_host_work_submit(SrHostWorkFn run, SrHostWorkFn drop, void *ct
 
 int sched_host_work_done(SrHostWork *w) {
     if (!w) return 1;
-#if SCHED_HOST_SDL3
-    SDL_LockMutex(s_host_work_mutex);
+#if NK_HOST_THREADS
+    nk_lock(s_host_work_mutex);
 #endif
     const int done = w->done;
-#if SCHED_HOST_SDL3
-    SDL_UnlockMutex(s_host_work_mutex);
+#if NK_HOST_THREADS
+    nk_unlock(s_host_work_mutex);
 #endif
     return done;
 }
@@ -5359,13 +5396,13 @@ uint64_t sched_host_work_finish(SrHostWork *w) {
 
 void sched_host_work_abandon(SrHostWork *w) {
     if (!w) return;
-#if SCHED_HOST_SDL3
-    SDL_LockMutex(s_host_work_mutex);
+#if NK_HOST_THREADS
+    nk_lock(s_host_work_mutex);
 #endif
     const int release = w->done || w->cancelled;
     w->abandoned = 1;
-#if SCHED_HOST_SDL3
-    SDL_UnlockMutex(s_host_work_mutex);
+#if NK_HOST_THREADS
+    nk_unlock(s_host_work_mutex);
 #endif
     if (!release) return;   /* the worker still owns the call */
     if (w->drop) w->drop(w->ctx);
@@ -7210,8 +7247,8 @@ static int sched_pause_presenter_available(void) {
     if (!sr_sched_pause_host || !sr_sched_pause_host->frame || !gui_on()) return 0;
     if (sched_pause_env_nonzero("SR_HEADLESS")) return 0;
     if (video && (!strcmp(video, "offscreen") || !strcmp(video, "gdi"))) return 0;
-#if SCHED_HOST_SDL3
-    driver = SDL_GetCurrentVideoDriver();
+#if NK_HOST_THREADS
+    driver = nk_video_driver();
 #else
     driver = NULL;   /* no SDL3, so no video driver to name */
 #endif
@@ -7994,6 +8031,8 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
 #ifdef __3DS__
                 fprintf(stderr, "LITE_GUEST_STACK_UNAVAILABLE uid=0x%x bytes=%zu\n",
                         t->uid, SR_GUEST_CORO_STACK_SIZE);
+                exit(EXIT_FAILURE);
+#elif defined(SR_CORO_HOST_STACK)
                 exit(EXIT_FAILURE);
 #else
                 abort();

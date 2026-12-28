@@ -68,7 +68,7 @@
 #include <stdlib.h>
 #include <time.h>
 
-extern uint64_t SDL_GetTicksNS(void);
+extern uint64_t SR_HOST_CLOCK(void);
 
 /* The GE's own 32-bit load. sr_r32 answers a CPU load of the word at 0x04084000 with the GE
  * status value (recomp.h sr_r32_slow), a CPU-side shim; the GE reads the VRAM bytes there (a
@@ -157,10 +157,10 @@ static uint32_t ge_vram_cli_read32(uint32_t addr) {
 #define MEM_W32(a, v) (g_ge_capture_active ? ge_capture_w32((a), (uint32_t)(v)) : sr_w32((a), (uint32_t)(v)))
 #endif
 
-/* Wall-clock ms for GESTAT, from SDL's monotonic clock. clock() is wall time only on MinGW;
+/* Wall-clock ms for GESTAT, from the host's monotonic clock. clock() is wall time only on MinGW;
  * on glibc it is the process's CPU time over all threads, so a Linux run reported worker time
  * and missed sleeps. */
-static unsigned long wall_ms(void) { return (unsigned long)(SDL_GetTicksNS() / 1000000u); }
+static unsigned long wall_ms(void) { return (unsigned long)(SR_HOST_CLOCK() / 1000000u); }
 
 /* ---- command numbers (subset) ---- */
 enum {
@@ -262,8 +262,8 @@ static uint64_t primitive_profile_timer_overhead(void) {
     volatile uint64_t sink = 0;
     uint64_t total = 0;
     for (int i = 0; i < CALIBRATION_PAIRS; i++) {
-        uint64_t begin = SDL_GetTicksNS();
-        uint64_t end = SDL_GetTicksNS();
+        uint64_t begin = SR_HOST_CLOCK();
+        uint64_t end = SR_HOST_CLOCK();
         sink += end - begin;
         total += end - begin;
     }
@@ -306,18 +306,18 @@ static void ge_cpu_profile_configure(void) {
 
 static uint64_t ge_cpu_profile_begin(void) {
     ge_cpu_profile_configure();
-    return s_cpu_profile ? SDL_GetTicksNS() : 0;
+    return s_cpu_profile ? SR_HOST_CLOCK() : 0;
 }
 
 static void ge_cpu_profile_end(GeCpuPhase phase, uint64_t started) {
     if (!s_cpu_profile) return;
     s_cpu_profile_stats.phase[phase].calls++;
-    s_cpu_profile_stats.phase[phase].ns += SDL_GetTicksNS() - started;
+    s_cpu_profile_stats.phase[phase].ns += SR_HOST_CLOCK() - started;
 }
 
 static void primitive_profile_end_stats(GeCpuPhaseStats *stats, uint64_t started) {
     if (!s_primitive_profile || !stats || !started) return;
-    uint64_t elapsed = SDL_GetTicksNS() - started;
+    uint64_t elapsed = SR_HOST_CLOCK() - started;
     uint64_t overhead = s_cpu_profile_stats.primitive_profile_timer_pair_ns;
     if (elapsed > overhead) elapsed -= overhead;
     else elapsed = 0;
@@ -331,7 +331,7 @@ static void primitive_profile_end_control(uint64_t started) {
     if (!s_primitive_profile || !started) return;
     GeCpuPhaseStats *stats = &s_cpu_profile_stats.primitive_profile_empty_control;
     stats->calls++;
-    stats->ns += SDL_GetTicksNS() - started;
+    stats->ns += SR_HOST_CLOCK() - started;
 }
 
 static void primitive_profile_end(GePrimitiveProfilePhase phase, uint64_t started) {
@@ -344,7 +344,7 @@ static uint64_t primitive_profile_draw_setup_begin(void) {
     uint32_t stride = s_cpu_profile_stats.primitive_profile_stride;
     uint64_t ordinal = s_primitive_profile_draw_counter++;
     if (!stride || (ordinal % stride) != 0) return 0;
-    return SDL_GetTicksNS();
+    return SR_HOST_CLOCK();
 }
 
 static void primitive_profile_draw_setup_end(uint64_t started) {
@@ -376,7 +376,7 @@ static int primitive_profile_claim_vertex(void) {
     if (!stride || (ordinal % stride) != 0) return -1;
     /* Empty control: selection plus the same timestamp/stat accounting, with
      * no vertex or triangle frontend work in the interval. */
-    uint64_t control_started = s_primitive_profile_calibration ? SDL_GetTicksNS() : 0;
+    uint64_t control_started = s_primitive_profile_calibration ? SR_HOST_CLOCK() : 0;
     int slot = (int)((ordinal / stride) % 3u);
     int phase;
     if (s_primitive_profile_through)
@@ -396,11 +396,11 @@ static int primitive_profile_claim_triangle(void) {
     uint64_t ordinal = s_primitive_profile_triangle_counter++;
     uint32_t stride = s_cpu_profile_stats.primitive_profile_stride;
     if (!stride || (ordinal % stride) != 0) return -1;
-    uint64_t control_started = s_primitive_profile_calibration ? SDL_GetTicksNS() : 0;
+    uint64_t control_started = s_primitive_profile_calibration ? SR_HOST_CLOCK() : 0;
     int slot = (int)((ordinal / stride) & 1u);
     if (control_started) {
         primitive_profile_end_control(control_started);
-        s_primitive_profile_total_pending_started = SDL_GetTicksNS();
+        s_primitive_profile_total_pending_started = SR_HOST_CLOCK();
     }
     return slot;
 }
@@ -4264,7 +4264,7 @@ static void primitive_profile_begin_vertex(void) {
         int phase = primitive_profile_claim_vertex();
         s_primitive_profile_pending_phase = phase;
         s_primitive_profile_pending_started =
-            phase == GE_PRIM_PROFILE_VERTEX_FETCH_DECODE ? SDL_GetTicksNS() : 0;
+            phase == GE_PRIM_PROFILE_VERTEX_FETCH_DECODE ? SR_HOST_CLOCK() : 0;
     }
 }
 
@@ -5792,7 +5792,7 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
     o->nf = 0;
     int profile_phase = s_primitive_profile_current_phase;
     uint64_t transform_started = profile_phase == GE_PRIM_PROFILE_TRANSFORM
-        ? SDL_GetTicksNS() : 0;
+        ? SR_HOST_CLOCK() : 0;
     float mx=m->x, my=m->y, mz=m->z;
 
     /* World transform (model -> world) */
@@ -5912,7 +5912,7 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
 
     if (ge.lighting_enable && !ge_env_nolight()) {
         uint64_t lighting_started = profile_phase == GE_PRIM_PROFILE_LIGHTING
-            ? SDL_GetTicksNS() : 0;
+            ? SR_HOST_CLOCK() : 0;
         float nx=m->nx, ny=m->ny, nz=m->nz;
         float wnx, wny, wnz;
         mat33_mul(ge.world, nx, ny, nz, &wnx, &wny, &wnz);
@@ -8721,7 +8721,7 @@ static void draw_prim_through(const DrawPrimCtx *cx) {
                 s_prim_last.vtx[0] = type == 5 ? a : b;
                 s_prim_last.vtx[1] = c;
             }
-            uint64_t assembly_started = tri_profile_slot == 1 ? SDL_GetTicksNS() : 0;
+            uint64_t assembly_started = tri_profile_slot == 1 ? SR_HOST_CLOCK() : 0;
             /* Same submission-order culling as transform mode (the GE culls in through
              * mode too); strips alternate, provoking vertex stays last. */
             if (ge.cull_enable && !ge.clear) {
@@ -9029,7 +9029,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
             s_prim_last.clip[1] = cv[2];
         }
 
-        uint64_t acceptance_started = tri_profile_slot == 0 ? SDL_GetTicksNS() : 0;
+        uint64_t acceptance_started = tri_profile_slot == 0 ? SR_HOST_CLOCK() : 0;
 
         /* Culling via submission order (PPSSPP TransformUnit::SendTriangle): the
          * rasterizer keeps only positive-winding triangles, so cull mode 0 (CW front)
@@ -9128,7 +9128,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
 
         if (dec == D_DRAW) {
             Vtx a, b, c;
-            uint64_t assembly_started = tri_profile_slot == 1 ? SDL_GetTicksNS() : 0;
+            uint64_t assembly_started = tri_profile_slot == 1 ? SR_HOST_CLOCK() : 0;
 #ifdef SR_GE_FRONTEND_PROFILE
             primitive_profile_note_assembly();
 #endif
@@ -9147,7 +9147,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
                  * the rest of the fan still draws. */
                 Vtx p[4];
                 int bad[4];
-                uint64_t assembly_started = tri_profile_slot == 1 ? SDL_GetTicksNS() : 0;
+                uint64_t assembly_started = tri_profile_slot == 1 ? SR_HOST_CLOCK() : 0;
 #ifdef SR_GE_FRONTEND_PROFILE
                 primitive_profile_note_assembly();
 #endif
@@ -9709,7 +9709,7 @@ uint32_t ge_run_list(uint32_t addr, int resume) {
     }
     s_ge_ms_acc += wall_ms() - t0;
     if (s_cpu_profile) {
-        uint64_t total = SDL_GetTicksNS() - profile_started;
+        uint64_t total = SR_HOST_CLOCK() - profile_started;
         uint64_t nested_after = 0;
         nested_after = s_cpu_profile_stats.phase[GE_CPU_PRIMITIVE].ns +
                        s_cpu_profile_stats.phase[GE_CPU_BLOCK_TRANSFER].ns +

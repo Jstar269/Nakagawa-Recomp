@@ -1358,14 +1358,14 @@ static int sd_metadata_checkpoint(SavedataDir *d) {
         ok = FlushFileBuffers(h) != 0;
         CloseHandle(h);
     }
-#elif defined(SR_CD_BACKEND_3DS)
+#elif defined(SR_CD_BACKEND_3DS) && !defined(SR_CD_FAT)
     static int reported;
     if (!reported) {
         reported = 1;
         fputs("SAVEDATA_SD_METADATA_NOT_DURABLE: FAT metadata has no directory flush\n", stderr);
     }
     ok = sr_cd_dir_is_contained(&d->root, d->rel) == SR_CD_OK;
-#elif defined(SR_CD_BACKEND_POSIX_AT)
+#elif defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_FAT)
     ok = sr_cd_sync_dir(&d->root, d->rel) == SR_CD_OK;
 #else
     (void)d;

@@ -1451,7 +1451,7 @@ class PortableCoreSdl3AuditTests(unittest.TestCase):
 
     def test_the_3ds_build_takes_its_clock_and_threads_from_sdl3(self) -> None:
         # Review of b4dc24520 (M4): the 3DS Lite build compiles SDL3 for the 3DS, so sched.c's
-        # SCHED_HOST_SDL3 must hold for __3DS__ as for SR_SDL3VK. No hosted leg builds lite-3ds,
+        # NK_HOST_THREADS must hold for __3DS__ as for SR_SDL3VK. No hosted leg builds lite-3ds,
         # so the preprocessor answers here: the headers sched.c reaches under each definition.
         def sdl3_headers(*defines: str) -> set[str]:
             proc = subprocess.run(
@@ -1461,7 +1461,7 @@ class PortableCoreSdl3AuditTests(unittest.TestCase):
             return {word.split("SDL3/", 1)[1] for word in proc.stdout.split() if "SDL3/" in word}
 
         wanted = {"SDL_mutex.h", "SDL_thread.h", "SDL_timer.h", "SDL_video.h"}
-        self.assertLessEqual(wanted, sdl3_headers("-D__3DS__"), "the 3DS build lost SCHED_HOST_SDL3")
+        self.assertLessEqual(wanted, sdl3_headers("-D__3DS__"), "the 3DS build lost NK_HOST_THREADS")
         self.assertLessEqual(wanted, sdl3_headers("-DSR_SDL3VK"))
         self.assertEqual(sdl3_headers(), set(), "the no-SDL3 configuration reaches SDL3")
 

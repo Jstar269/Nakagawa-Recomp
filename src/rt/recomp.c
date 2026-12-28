@@ -62,7 +62,7 @@ extern CpuState *s_cpu;
 static uint8_t *s_adopted_arena;
 
 #include <time.h>
-extern uint64_t SDL_GetTicksNS(void);
+extern uint64_t SR_HOST_CLOCK(void);
 
 #define PROF_HASH_SIZE 131072
 typedef struct {
@@ -2160,7 +2160,6 @@ static const char *dispatch_semantic_boundary_name(SrGuestInterpResult result) {
  * with its logging, used under 20 KiB) and 64 KiB for the boundary report and the
  * unwind back to the scheduler. Measured on the production 64 MiB fiber by the
  * dispatch-isolation selftest, which records the remaining bytes at the stop. */
-#define SR_DISPATCH_STACK_SAFETY_MARGIN ((size_t)128u << 10)
 
 /* The one host-stack measurement: 0 with the remaining bytes when another frame fits (0 bytes
  * when the scheduler is off and there is nothing to bound), or the named boundary's result. */
@@ -3377,7 +3376,7 @@ static int dispatch_try_with_boundary(
             if (prof_entry) {
                 prof_entry->call_count++;
             }
-            start_ns = SDL_GetTicksNS();
+            start_ns = SR_HOST_CLOCK();
         }
 
         if (s_displog) {
@@ -3388,7 +3387,7 @@ static int dispatch_try_with_boundary(
         dispatch_call_aot(fn, s, target, call_boundary, drain);
 
         if (g_prof_enabled && prof_entry) {
-            prof_entry->duration_ns += (SDL_GetTicksNS() - start_ns);
+            prof_entry->duration_ns += (SR_HOST_CLOCK() - start_ns);
         }
 
         if (s_displog) {

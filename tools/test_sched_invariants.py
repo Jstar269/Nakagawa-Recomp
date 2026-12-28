@@ -828,7 +828,7 @@ class SpecSeamCoverageTests(unittest.TestCase):
 
 
 HOST_THREAD_CREATOR_PATTERN = (
-    r"(^|[^[:alnum:]_])(SDL_CreateThread|CreateThread|_beginthread(ex)?|"
+    r"(^|[^[:alnum:]_])(nk_thread_create|SDL_CreateThread|CreateThread|_beginthread(ex)?|"
     r"pthread_create|thrd_create|std::jthread|std::thread)[[:space:]]*\("
 )
 WIN32_PLATFORM_SOURCE = "src/core/nk_platform_win32.c"

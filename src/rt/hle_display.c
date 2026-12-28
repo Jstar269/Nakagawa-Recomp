@@ -20,6 +20,10 @@
 #include "ge_renderer.h"
 #define DISPLAY_SYNC_GUEST_FB(desc) ge_renderer_get()->sync_guest_fb(desc)
 #define DISPLAY_NOTE_GUEST_FLIP() ge_renderer_get()->note_guest_flip()
+#elif defined(SR_SOFTWARE_ONLY)
+/* The software GE writes guest VRAM directly. */
+#define DISPLAY_SYNC_GUEST_FB(desc) ((void)(desc), GEGPU_SYNC_NO_TARGET)
+#define DISPLAY_NOTE_GUEST_FLIP() ((void)0)
 #else
 #define DISPLAY_SYNC_GUEST_FB(desc) gegpu_sync_guest_fb(desc)
 #define DISPLAY_NOTE_GUEST_FLIP() gegpu_note_guest_flip()
