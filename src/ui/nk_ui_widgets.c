@@ -1105,8 +1105,15 @@ int nk_ui_top_bar(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count
     }
     int chosen = section_tabs(ui, id, sections, count, NK_UI_TOP_BAR_HEIGHT - 1.0f, tab, pad);
     if (bar->build) bar_build(ui, bar, build);
-    if (bar->compact && bar->battery) bar_battery(ui, nk_ui_child_id(id, 10), bar, battery);
-    if (clock) nk_ui_text_role(ui, nk_ui_child_id(id, 11), bar->clock, NK_UI_TYPE_LABEL_L, theme->paper);
+    if (bar->compact && (bar->battery || clock)) {
+        layout = nk_ui_row(nk_ui_fit(), nk_ui_fit(), NK_UI_SPACE_4);
+        nk_ui_pad(&layout, 0.0f, 0.0f, 3.0f, 0.0f); /* level with the tabs, which stand on their line */
+        if (nk_ui_begin_container(ui, nk_ui_child_id(id, 12), &layout, NULL)) {
+            if (bar->battery) bar_battery(ui, nk_ui_child_id(id, 10), bar, battery);
+            if (clock) nk_ui_text_role(ui, nk_ui_child_id(id, 11), bar->clock, NK_UI_TYPE_LABEL_L, theme->paper);
+            nk_ui_end_container(ui);
+        }
+    }
     if (!bar->compact && input_label != NULL && input_label[0] != '\0') {
         float chip_h = nk_ui_chip_height(ui, 30.0f, NK_UI_TYPE_LABEL_S);
         NkUiLayout chip = nk_ui_row(nk_ui_fit(), nk_ui_fixed(chip_h), NK_UI_SPACE_2);
