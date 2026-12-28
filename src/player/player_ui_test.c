@@ -3193,9 +3193,6 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 *running = false;
             }
         } else if (scripted_event.type == SDL_EVENT_USER &&
-                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL) {
-            SDL_SetAtomicInt(&s_ui_test_removal_released, 1);
-        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_MS) {
             t->wait_deadline = ui_test_now + scripted_event.user.windowID;
             t->waiting_for_time = true;
@@ -3208,6 +3205,14 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_layout = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL) {
+            if (!player_app_removal_running(app)) {
+                fprintf(stderr, "[PLAYER_UI_TEST] removal ended before the last press\n");
+                t->failed = true;
+                *running = false;
+            }
+            SDL_SetAtomicInt(&s_ui_test_removal_released, 1);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK) {
             t->wait_layout_frame = t->frame;

@@ -2782,6 +2782,7 @@ struct NkOutputRelay {
     unsigned char read_buffer[LAUNCH_RELAY_CHUNK_BYTES];
     unsigned char copy_buffer[LAUNCH_RELAY_CHUNK_BYTES];
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    NkMutex *test_feed;
     char test_path[NK_MAX_PATH];
     NkOutputRelay *test_next;
 #endif
@@ -3048,6 +3049,11 @@ static void launch_relay_line_done(NkOutputRelay *relay) {
 }
 
 static void launch_relay_feed(NkOutputRelay *relay, const unsigned char *data, size_t length) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* The child can have exited while the pipe still holds its last lines. Serialize
+       those with test input, independently of the lock the reader needs to drain. */
+    nk_platform_mutex_lock(relay->test_feed);
+#endif
     for (size_t i = 0u; i < length; i++) {
         unsigned char ch = data[i];
         if (ch == '\n') {
@@ -3061,6 +3067,9 @@ static void launch_relay_feed(NkOutputRelay *relay, const unsigned char *data, s
         }
     }
     launch_relay_write(relay, data, length);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    nk_platform_mutex_unlock(relay->test_feed);
+#endif
 }
 
 static void launch_relay_main(void *argument) {
@@ -3140,6 +3149,14 @@ static NkOutputRelay *launch_relay_create(const char *path, char *error, size_t 
     relay->stream = (uint64_t)existing;
     relay->file_size = (uint64_t)existing;
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    relay->test_feed = nk_platform_mutex_create();
+    if (!relay->test_feed) {
+        snprintf(error, error_size, "No memory for the game's output relay.");
+        fclose(relay->file);
+        nk_platform_mutex_destroy(relay->mutex);
+        free(relay);
+        return NULL;
+    }
     snprintf(relay->test_path, sizeof(relay->test_path), "%s", path);
     relay->test_next = s_test_live_relays;
     s_test_live_relays = relay;
@@ -3162,6 +3179,7 @@ bool nk_launch_test_feed_output(const char *run_file_path, const char *bytes, si
 static void launch_relay_free(NkOutputRelay *relay) {
     if (!relay) return;
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    nk_platform_mutex_destroy(relay->test_feed);
     for (NkOutputRelay **link = &s_test_live_relays; *link; link = &(*link)->test_next) {
         if (*link == relay) {
             *link = relay->test_next;

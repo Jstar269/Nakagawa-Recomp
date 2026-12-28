@@ -1434,7 +1434,9 @@ class RemovalPackageCheckWiringSourceTests(unittest.TestCase):
         was applied while the removal ran."""
         source = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
         finish = source.split("static void player_package_status_finish(", 1)[1].split("\n}", 1)[0]
-        held = ("if (player_app_removal_running(app)) {\n"
+        held = ("if (player_app_removal_running(app) ||\n"
+                "        (app->active_view == VIEW_ERROR && job->build_session_generation &&\n"
+                "         !player_app_rebuild_queue_owns_build(app))) {\n"
                 "        SDL_SetAtomicInt(&job->handoff_failed, 1);\n        return;")
         self.assertIn(held, finish)
         self.assertLess(finish.index(held), finish.index("SDL_WaitThread("))
@@ -5664,6 +5666,17 @@ class NativePlayerUiTests(unittest.TestCase):
         "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
         f"KEY_DOWN_TO={0x4430},12", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
         "KEY_RIGHT", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000", "WAIT_MS=300")
+
+    def test_restore_without_memory_reports_failure_and_keeps_the_save(self) -> None:
+        slot = "TEST00005_SLOT/DATA.BIN"
+        fixture = self.ready_stick_restore_fixture({slot: b"from backup"}, {slot: b"original"})
+        run = self.next_ui_run("library", self.RESTORE_THE_BACKUP, dedicated_data_root=True,
+                               save_fixture=fixture, env_extra={"NK_UI_TEST_SAVES_NO_MEMORY": "1"})
+        saves, frames = run["save_fixture"], run["frames"]
+        assert isinstance(saves, dict) and isinstance(frames, list)
+        self.assertEqual(saves[f"Memory Stick/PSP/SAVEDATA/{slot}"], b"original")
+        self.assertEqual(frames[-1]["error"], "SAVES_RESTORE_FAILED")
+        self.assertEqual(frames[-1]["error_title"], "Your_saves_were_not_restored")
 
     def test_next_ui_restore_shows_its_whole_warning(self) -> None:
         """Review of the joined tree, finding 5: a restore that leaves six saves alone and puts
@@ -14527,6 +14540,24 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertLess(shutdown, 2.5,
                         f"closing waited {shutdown:.1f} s for the package check")
 
+    def test_running_package_check_waits_for_an_error_card(self) -> None:
+        for fail_start in (False, True):
+            with self.subTest(fail_start=fail_start):
+                env = {"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"}
+                if fail_start:
+                    env["NK_UI_TEST_FAIL_PACKAGE_STATUS_THREAD_CREATE_AT"] = "2"
+                run = self.next_ui_run(
+                    "ready", ("WAIT_ONLY_MS=300", "KEY_ESCAPE", "WAIT_VIEW=library,5000",
+                              f"DROP_FILE={ROOT / 'build' / 'absent-disc.iso'}", "WAIT_VIEW=error,5000",
+                              "WAIT_ONLY_MS=5500", "ASSERT_VIEW=error", "KEY_ESCAPE",
+                              "WAIT_VIEW=library,5000" if fail_start else "WAIT_VIEW=ready_library,10000"),
+                    wait_background=True, build_ready_test=True, env_extra=env)
+                self.assertIn("SOURCE_NOT_FOUND", str(run["stdout"]))
+                if fail_start:
+                    self.assertIn("is unresolved because its worker could not start", str(run["stderr"]))
+                else:
+                    self.assertEqual(str(run["stdout"]).count("post_build_validation status=0"), 1)
+
     def test_library_card_says_checking_until_the_package_check_ends(self) -> None:
         """Launcher review B4: a card reads CHECKING, not NEEDS SETUP, while its check runs.
 
@@ -21361,6 +21392,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     })
     # Strings passed to these calls are consumed as keys/paths or diagnostic records.
     NON_COPY_CALLS = frozenset({
+        "_Static_assert",  # Compiler diagnostics, never a label or a message on screen.
         "getenv", "memcmp", "nk_fopen_utf8", "nk_platform_env_utf8",
         "nk_ui_clay_report_own", "nk_ui_fail", "player_dev_log_add",
         "strcmp", "strncmp", "strstr",
@@ -21592,6 +21624,11 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                     problems.append(f"{path}:{line}: use NK_UI_STR for {token}")
             previous = token
         return problems
+
+    def test_compiler_diagnostics_are_exempt_only_inside_the_assertion(self) -> None:
+        path = "src/player/ui/player_ui_nk.c"
+        source = '_Static_assert(1, "check the buffer");\nreturn "Save the game";'
+        self.assertEqual(self.problems(path, source), [f'{path}:2: use NK_UI_STR for "Save the game"'])
 
     def test_launcher_strings_come_from_the_catalog(self) -> None:
         problems = []

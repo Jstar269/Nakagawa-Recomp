@@ -8208,7 +8208,7 @@ bool nk_title_manifest_aot_package_source_disc(const char *user_data_root, const
     bool recorded = package_validate_title_input_identity(identity, error, sizeof(error)) &&
                     media && media->type == JSON_OBJECT;
     if (recorded) {
-        *matches = package_validate_live_source_media(iso_path, identity, NK_SOURCE_MEDIA_DISPLAY,
+        *matches = package_validate_live_source_media(iso_path, identity, NK_SOURCE_MEDIA_FULL,
                                                       error, sizeof(error));
     }
     json_free(package);
