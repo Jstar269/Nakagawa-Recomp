@@ -9,18 +9,21 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
+import hle_manifest
 import title_codegen_plan
 import title_manifest
 import test_public_title_isolation
@@ -319,6 +322,46 @@ class TitleCodegenPlanTests(unittest.TestCase):
         self.assertEqual(targets(native_only=True), ("compile",))
         self.assertEqual(targets(native_only=False, aot_stage=True), ("pipeline",))
         self.assertEqual(targets(native_only=True, aot_stage=True), ("pipeline",))
+
+    def test_the_compile_steps_are_read_from_the_files_make_wrote(self) -> None:
+        """#4265: one build's log says how long compiling, linking and the fonts took."""
+        second = 1_000_000_000
+        began = 1_000 * second
+        with tempfile.TemporaryDirectory() as temporary:
+            build = Path(temporary)
+            fonts = build / "project-font"
+            fonts.mkdir()
+
+            def write(name: str, after_seconds: float) -> None:
+                path = build / name
+                path.write_bytes(b"x")
+                made = began + int(after_seconds * second)
+                os.utime(path, ns=(made, made))
+
+            def steps() -> tuple[dict[str, float], str]:
+                found: tuple[dict[str, float], str] = title_codegen_plan._compile_steps(
+                    build, build / "game", fonts, began, began + 100 * second)
+                return found
+
+            # Nothing linked: the list, the program and the fonts are an earlier build's.
+            for name in ("link-objects.rsp", "game", "project-font/old.pgf"):
+                write(name, -5)
+            self.assertEqual(steps(), ({"compile": 100.0}, "no fonts made"))
+            write("link-objects.rsp", 80)
+            write("game", 95)
+            write("project-font/one.pgf", 20)
+            write("project-font/two.pgf", 50.5)
+            measured, note = steps()
+            self.assertEqual(measured, {"compile": 80.0, "link": 15.0, "copy": 5.0})
+            self.assertEqual(note, "2 fonts made beside the compiling, the last after 50.5 s")
+        plan = title_codegen_plan.package_build_plan(cpu_count=24, available_bytes=64 * 1024**3)
+        self.assertEqual(
+            title_codegen_plan._build_times_line({"analysis": 1.0, **measured}, note, plan),
+            "PACKAGE_BUILD_TIMES: analysis 1.0 s, compile 80.0 s, link 15.0 s, copy 5.0 s, total 101.0 s; "
+            "2 fonts made beside the compiling, the last after 50.5 s; 8 compile jobs (limit: max)")
+        plan = title_codegen_plan.package_build_plan(cpu_count=3, available_bytes=64 * 1024**3)
+        self.assertTrue(title_codegen_plan._build_times_line(measured, note, plan).endswith(
+            "; 3 compile jobs (limit: cpu)"))
 
     def test_package_build_jobs_follow_memory_and_cpus(self) -> None:
         gib = 1024**3
@@ -1230,7 +1273,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 "codegen": "synthetic-codegen",
             }
 
-            def fake_compile(_make_executable, *, build_dir, **_kwargs):
+            def fake_compile(_make_executable, *, build_dir, make_ended, **_kwargs):
                 build = Path(build_dir)
                 (build / "libsynthetic.so").write_bytes(b"synthetic Android library")
                 (build / "synthetic_image.bin").write_bytes(b"synthetic image")
@@ -1239,6 +1282,8 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 (build / "synthetic_recomp_stubs.txt").write_text("", encoding="ascii")
                 (build / "synthetic_recomp_opt.mk").write_text("# synthetic\n", encoding="ascii")
                 (build / "synthetic.map").write_text("synthetic map\n", encoding="ascii")
+                make_ended()
+                time.sleep(0.3)  # The new objects are stored in the cache after Make.
                 return 0
 
             # An Android build links the APK's libSDL3.so from ANDROID_SDL3_LIBDIR, and its
@@ -1250,6 +1295,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 "CC": "android-clang",
                 "ANDROID_SDL3_LIBDIR": str(sdl3),
                 title_codegen_plan.COMPILE_PROGRESS_FILE_ENV: str(root / "progress.jsonl"),
+                package_cache.OBJECT_CACHE_DIR_ENV: str(root / "objects"),
             }), \
                     mock.patch.object(title_codegen_plan, "_make_input_images",
                                       return_value=([], {}, [], [])), \
@@ -1279,19 +1325,32 @@ class TitleCodegenPlanTests(unittest.TestCase):
                         target="android")
                 self.assertEqual(missing.exception.code, "PACKAGE_TOOLCHAIN_MISSING")
                 self.assertIn("ANDROID_SDL3_LIBDIR", str(missing.exception))
-                package = title_codegen_plan.build_package(
-                    self.synthetic,
-                    manifest_path=manifest_path,
-                    game_elf=game_elf,
-                    output_dir=output_dir,
-                    game_name="synthetic",
-                    make_command="make",
-                    target="android",
-                )
+                output = io.StringIO()
+                build_began = time.perf_counter()
+                with contextlib.redirect_stdout(output):
+                    package = title_codegen_plan.build_package(
+                        self.synthetic,
+                        manifest_path=manifest_path,
+                        game_elf=game_elf,
+                        output_dir=output_dir,
+                        game_name="synthetic",
+                        make_command="make",
+                        target="android",
+                    )
+                build_took = time.perf_counter() - build_began
+            times = re.search(r"(?m)^PACKAGE_BUILD_TIMES: analysis \S+ s, compile \S+ s, storing objects (\S+) s, "
+                              r"checking \S+ s, total (\S+) s; .*; \d+ compile jobs \(limit: \w+\)$", output.getvalue())
+            assert times is not None, output.getvalue()
+            self.assertGreaterEqual(float(times[1]), 0.3)
+            # The time to store counts once: counted in "compile" as well, it would put the
+            # total over what the build took. The line rounds the total to 0.1 s.
+            self.assertLessEqual(float(times[2]), build_took + 0.05)
             self.assertEqual(package["executable"]["path"], "libsynthetic.so")
             # #3957 hosted Android run: the notices treat the linked title library as the
             # project's output, which the real notice step then accepts without a third-party record.
             self.assertEqual(notices.call_args.kwargs["project_outputs"], ("libsynthetic.so",))
+            # #5710: a game is built with the user's own libraries, whose licence texts it takes.
+            self.assertIs(notices.call_args.kwargs["local_build"], True)
             import package_notices
             notice_kwargs = {key: value for key, value in notices.call_args.kwargs.items() if key != "repo_root"}
             result = package_notices.generate_package_notices(
@@ -1712,6 +1771,56 @@ class TitleCodegenPlanTests(unittest.TestCase):
             "status": "in the works",
             "tracking_issue": 308,
         }])
+
+    def test_ad_hoc_play_imports_are_counted_for_the_player(self) -> None:
+        """#5842: the player offers Play online by this count. It names the calls that open an
+        ad hoc socket or a peer search; asking for the connection's state is no ad hoc play."""
+        base = self.synthetic["executable"]["base"]
+        nids = {row["name"]: int(row["nid"], 16)
+                for row in hle_manifest.build_manifest()["registrations"]}
+        for name, library, count in (
+            ("sceNetAdhocPdpCreate", b"sceNetAdhoc", 1),
+            ("sceNetAdhocPtpOpen", b"sceNetAdhoc", 1),
+            ("sceNetAdhocPtpListen", b"sceNetAdhoc", 1),
+            ("sceNetAdhocMatchingCreate", b"sceNetAdhocMatching", 1),
+            ("sceNetAdhocctlGetState", b"sceNetAdhocctl", 0),
+            ("sceCtrlReadBufferPositive", b"sceCtrl", 0),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(
+                prefix="title_codegen_ad_hoc_"
+            ) as temp_dir:
+                elf_bytes, _stub = build_synthetic_import_prx(library, base)
+                self.assertEqual(elf_bytes.count(struct.pack("<I", 0x12345678)), 1)
+                elf_path = Path(temp_dir) / "synthetic-prx.elf"
+                elf_path.write_bytes(elf_bytes.replace(
+                    struct.pack("<I", 0x12345678), struct.pack("<I", nids[name])))
+                _sources, summary, _imports, _diagnostics = title_codegen_plan._make_input_images(
+                    self.synthetic, elf_path, None, None, set())
+                self.assertEqual(summary["ad_hoc_play_import_count"], count)
+
+    def test_ad_hoc_play_counts_with_the_games_own_ad_hoc_library(self) -> None:
+        """#5842: a disc's ad hoc library with an export the runtime does not serve is part of the
+        build. The runtime still serves its ad hoc calls, so the game still has ad hoc play.
+        Failing before: an import that a module of the build exports was left out of the count."""
+        nids = {row["name"]: int(row["nid"], 16)
+                for row in hle_manifest.build_manifest()["registrations"]}
+        create = nids["sceNetAdhocPdpCreate"]
+        manifest = copy.deepcopy(self.synthetic)
+        manifest["modules"] = [{"name": "adhoc.prx", "required": True, "role": "guest-prx",
+                                "placement": "runtime"}]
+        with tempfile.TemporaryDirectory(prefix="title_codegen_ad_hoc_") as temp_dir:
+            root = Path(temp_dir)
+            main = root / "EBOOT.elf"
+            main.write_bytes(build_module_elf(
+                [("main", 0x4001, [0x51000001], [])], imports=[("sceNetAdhoc", [create])],
+                e_type=2, base_vaddr=manifest["executable"]["base"]))
+            (root / "adhoc.prx").write_bytes(build_module_elf(
+                [("sceNetAdhoc", 0x4001, [create, 0x52000001], [])],
+                imports=[("sceCtrl", [nids["sceCtrlReadBufferPositive"]])]))
+            sources, summary, _imports, _diagnostics = title_codegen_plan._make_input_images(
+                manifest, main, root, None, set())
+        self.assertEqual([source["name"] for source in sources], ["executable", "adhoc.prx"])
+        self.assertEqual(summary["ad_hoc_play_import_count"], 1)
 
     def test_player_and_planner_cache_keys_include_planner_source(self) -> None:
         captured = []
@@ -2774,7 +2883,7 @@ class CompileObjectReuseTests(unittest.TestCase):
         self.cache = package_cache.ObjectCache(self.root / "cache")
 
     def compile(self, build: str, opt: str = "-O0", *, extra: str = "",
-                library_cache=None, jobs: int = 2) -> tuple[int, str]:
+                library_cache=None, jobs: int = 2, make_ended=None) -> tuple[int, str]:
         build_dir = (self.root / build).as_posix()
         env = dict(self.sh_env, BUILD_DIR=build_dir, OPT=opt,
                    EXTRA=f"{build_dir}/{extra}" if extra else "")
@@ -2789,8 +2898,27 @@ class CompileObjectReuseTests(unittest.TestCase):
                 library_cache=library_cache,
                 build_dir=env["BUILD_DIR"],
                 cwd=self.root,
+                make_ended=make_ended,
             )
         return returncode, output.getvalue()
+
+    def test_make_has_ended_before_the_objects_are_stored(self) -> None:
+        """#4265: the time to store them is not the time of Make's last step."""
+        events: list[str] = []
+        store = title_codegen_plan.CompiledObjectReuse.store
+
+        def recorded_store(reuse) -> int:
+            events.append("store")
+            stored: int = store(reuse)
+            return stored
+
+        def make_ended() -> None:
+            events.append("linked" if (self.root / "one" / "out.txt").is_file() else "not linked")
+
+        with mock.patch.object(title_codegen_plan.CompiledObjectReuse, "store", recorded_store):
+            returncode, log = self.compile("one", make_ended=make_ended)
+        self.assertEqual(returncode, 0, log)
+        self.assertEqual(events, ["linked", "store"])
 
     def test_a_fresh_build_folder_reuses_every_unchanged_object(self) -> None:
         returncode, log = self.compile("one")

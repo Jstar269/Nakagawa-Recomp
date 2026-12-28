@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import contextlib
+from contextlib import redirect_stderr
 import hashlib
 import errno
 import json
@@ -19,7 +21,8 @@ import shutil
 import tarfile
 import tempfile
 import threading
-from typing import Any, Callable, Literal
+import time
+from typing import Any, Callable, Iterator, Literal
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -28,9 +31,11 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 REPOSITORY_ROOT_FOR_TESTS = Path(__file__).resolve().parent.parent
 
+import check_online_services  # noqa: E402
 from nk_core.prereq_fetcher import (
     PrerequisiteFetchError,
     default_data_root,
+    _refuse_when_offline,
     download_verified_item,
     install_items,
     _pinned_sources,
@@ -41,6 +46,7 @@ from nk_core.prereq_fetcher import (
     stage_sources,
     verify_bundle,
     verify_source_archive,
+    _install_root_lock,
 )
 
 
@@ -434,6 +440,96 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         self.assertEqual(_PayloadHandler.requests, 2)
         self.assertFalse((self.root / "payload.zip.part").exists())
 
+    def test_cancelled_second_download_keeps_first_downloads_partial(self) -> None:
+        item = self.item()
+        destination = self.root / "shared.zip"
+        started = threading.Event()
+        release = threading.Event()
+        results: list[object] = []
+
+        def blocks(_opener, _request, _cancelled):
+            yield {"Content-Length": str(item["size_bytes"])}
+            yield _PayloadHandler.payload[:1]
+            started.set()
+            self.assertTrue(release.wait(5))
+            yield _PayloadHandler.payload[1:]
+
+        def first() -> None:
+            try:
+                results.append(download_verified_item(item, destination, allow_http=True))
+            except Exception as exc:
+                results.append(exc)
+
+        with patch("nk_core.prereq_fetcher._response_blocks", side_effect=blocks):
+            worker = threading.Thread(target=first)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(5))
+                with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
+                    download_verified_item(item, destination, allow_http=True,
+                                           cancelled=lambda: True)
+                self.assertEqual(len(list(self.root.glob(".*.part"))), 1,
+                                 "the first download still owns its unfinished file")
+            finally:
+                release.set()
+                worker.join(5)
+        self.assertEqual(results, [destination])
+        self.assertEqual(destination.read_bytes(), _PayloadHandler.payload)
+        self.assertEqual(list(self.root.glob(".*.part")), [])
+
+    def test_install_root_lock_blocks_another_process(self) -> None:
+        root = self.root / "prerequisites"
+        entered = self.root / "entered"
+        release = self.root / "release"
+        code = ("import sys, time\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from nk_core.prereq_fetcher import _install_root_lock\n"
+                "with _install_root_lock(Path(sys.argv[2])):\n"
+                "    Path(sys.argv[3]).touch()\n"
+                "    while not Path(sys.argv[4]).exists(): time.sleep(.01)\n")
+        process = subprocess.Popen([sys.executable, "-c", code, str(Path(__file__).resolve().parent),
+                                    str(root), str(entered), str(release)])
+        try:
+            deadline = time.monotonic() + 5
+            while not entered.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(entered.exists(), "first process did not enter")
+            second_entered = threading.Event()
+
+            def second() -> None:
+                install_items({"artifacts": []}, self.root)
+
+            def entered_install(*_args, **_kwargs):
+                second_entered.set()
+                return {}
+
+            with patch("nk_core.prereq_fetcher._install_artifacts", side_effect=entered_install):
+                worker = threading.Thread(target=second)
+                worker.start()
+                self.assertFalse(second_entered.wait(.2), "second install entered a busy root")
+                release.touch()
+                self.assertEqual(process.wait(timeout=5), 0)
+                worker.join(5)
+                self.assertTrue(second_entered.is_set())
+        finally:
+            release.touch()
+            process.kill()
+            process.wait()
+
+    def test_a_wait_for_the_install_lock_ends_with_cancel(self) -> None:
+        """Another window installs: Cancel here must not wait until that is over."""
+        asked: list[float] = []
+
+        def cancelled() -> bool:
+            asked.append(time.monotonic())
+            return len(asked) > 2
+
+        with _install_root_lock(self.root / "prerequisites"):
+            with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
+                install_items({"artifacts": []}, self.root, cancelled=cancelled)
+        self.assertEqual(len(asked), 3, "the wait asks again and again")
+
     def test_chunked_incomplete_read_retries_and_cleans_the_partial_archive(self) -> None:
         _PayloadHandler.mode = "chunked-incomplete"
         item = self.item()
@@ -443,16 +539,17 @@ class TestPrerequisiteFetcher(unittest.TestCase):
 
         self.assertEqual(destination.read_bytes(), _PayloadHandler.payload)
         self.assertEqual(_PayloadHandler.requests, 2)
+        self.assertEqual(list(self.root.glob(".*.part")), [])
         self.assertFalse(destination.with_name(destination.name + ".part").exists())
 
     def test_local_disk_full_is_not_retried_as_a_network_error(self) -> None:
         item = self.item()
         destination = self.root / "disk-full.zip"
-        partial = destination.with_name(destination.name + ".part")
         original_open = Path.open
 
         def fail_partial_open(path, *args, **kwargs):
-            if path == partial and args and args[0] == "wb":
+            if (path.parent == destination.parent and path.name.startswith(".") and
+                    path.name.endswith(".part") and args and args[0] == "xb"):
                 raise OSError(errno.ENOSPC, "synthetic disk full")
             return original_open(path, *args, **kwargs)
 
@@ -461,7 +558,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
                 download_verified_item(item, destination, retries=3, allow_http=True)
 
         self.assertEqual(_PayloadHandler.requests, 1)
-        self.assertFalse(partial.exists())
+        self.assertEqual(list(self.root.glob(".*.part")), [])
 
     def test_main_records_an_unexpected_install_failure(self) -> None:
         manifest = self.root / "manifest.json"
@@ -541,6 +638,117 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         self.assertFalse((self.root / "cancelled.zip").exists())
         self.assertFalse((self.root / "cancelled.zip.part").exists())
 
+    @contextlib.contextmanager
+    def stalled_server(self, answer: bytes) -> Iterator[tuple[int, threading.Event]]:
+        """A loopback server that accepts one connection, sends ``answer`` and then nothing more:
+        its port, and an event set once it has. The connection stays open until the end."""
+        accepted = threading.Event()
+        finished = threading.Event()
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            def serve() -> None:
+                connection, _address = listener.accept()
+                with connection:
+                    connection.sendall(answer)
+                    accepted.set()
+                    finished.wait(60)
+
+            server = threading.Thread(target=serve, daemon=True)
+            server.start()
+            try:
+                yield listener.getsockname()[1], accepted
+            finally:
+                finished.set()
+                server.join(timeout=5)
+
+    def test_cancel_ends_a_download_whose_server_never_answers(self) -> None:
+        """#5665: a cancel was seen only when data arrived, so a stalled connection held it for up
+        to three tries of 30 seconds. 5 seconds is generous for a busy PC and far below one try."""
+        size = len(_PayloadHandler.payload)
+        part = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + _PayloadHandler.payload[:10]
+        for name, answer in (("no answer", b""), ("a body that stops", part)):
+            with self.subTest(name), self.stalled_server(answer) as (port, accepted):
+                item = self.item()
+                item["url"] = f"http://127.0.0.1:{port}/payload"
+                started = time.monotonic()
+                with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
+                    install_items({"artifacts": [item]}, self.root, allow_http=True,
+                                  cancelled=accepted.is_set)
+                self.assertLess(time.monotonic() - started, 5.0)
+                self.assertEqual(list(self.root.rglob("payload.zip*")), [])
+
+    def test_cancelled_fetcher_process_ends_while_its_connection_is_stalled(self) -> None:
+        """#5665: the player waits for the process, so the process itself has to end, with the
+        read still waiting."""
+        with self.stalled_server(b"") as (port, accepted):
+            item = self.item()
+            item["url"] = f"http://127.0.0.1:{port}/payload"
+            manifest = self.root / "manifest.json"
+            manifest.write_text(json.dumps({"artifacts": [item]}), encoding="utf-8")
+            cancel = self.root / "cancel.signal"
+            progress = self.root / "progress.jsonl"
+            # main() takes HTTPS only; the loopback server is plain HTTP.
+            code = ("import functools, sys\n"
+                    "sys.path.insert(0, sys.argv.pop(1))\n"
+                    "from nk_core import prereq_fetcher as fetcher\n"
+                    "fetcher.install_items = functools.partial(fetcher.install_items, allow_http=True)\n"
+                    "raise SystemExit(fetcher.main())\n")
+            process = subprocess.Popen([
+                sys.executable, "-c", code, str(Path(__file__).resolve().parent),
+                "--manifest", str(manifest), "--data-root", str(self.root / "data"),
+                "--progress-file", str(progress), "--cancel-file", str(cancel)])
+            try:
+                self.assertTrue(accepted.wait(60), "the fetcher never connected")
+                cancel.write_text("cancel\n", encoding="utf-8")
+                self.assertEqual(process.wait(timeout=5), 2)
+            finally:
+                process.kill()
+                process.wait()
+            events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(events[-1]["code"], "INSTALL_CANCELLED")
+
+    def test_cancel_before_attempt_starts_no_worker(self) -> None:
+        def stalled(*args):
+            yield from ()  # As with the real generator, the first read raises.
+            raise TimeoutError
+
+        for finished in (0, 1, 2):
+            with self.subTest(finished=finished), patch(
+                "nk_core.prereq_fetcher._response_blocks", side_effect=stalled
+            ) as transfer:
+                with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
+                    download_verified_item(self.item(), self.root / "cancel.zip", allow_http=True,
+                                           cancelled=lambda finished=finished: transfer.call_count == finished)
+                self.assertEqual(transfer.call_count, finished)
+
+    def test_a_cancel_after_a_failed_try_starts_no_further_one(self) -> None:
+        tries: list[object] = []
+
+        class RefusedOpener:
+            def open(self, request: object, timeout: float) -> object:
+                tries.append(request)
+                raise ConnectionRefusedError("synthetic refusal")
+
+        with patch("nk_core.prereq_fetcher._allow_listed_opener", return_value=RefusedOpener()):
+            with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
+                download_verified_item(self.item(), self.root / "payload.zip", allow_http=True,
+                                       cancelled=lambda: len(tries) == 1)
+        self.assertEqual(len(tries), 1)
+
+    def test_install_drops_what_a_killed_install_left(self) -> None:
+        """#5665: closing the player may end the fetcher at any point. The next install clears its
+        unpacked files and its .part, and finishes."""
+        install_root = self.root / "prerequisites"
+        partial = install_root / "downloads" / "python-test" / "payload.zip.part"
+        leftovers = [partial, install_root / ".staging" / "python-test-abc" / "payload" / "old",
+                     install_root / ".prereq-merge-backup-abc" / "old"]
+        for path in leftovers:
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"half")
+        install_items({"artifacts": [self.item()]}, self.root, allow_http=True)
+        self.assertTrue((install_root / "python" / "python314" / "python.exe").is_file())
+        for path in leftovers:
+            self.assertFalse(path.exists(), path)
+
     def test_cancel_before_install_leaves_no_component_files(self) -> None:
         item = self.item()
         with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
@@ -557,12 +765,10 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             archive.writestr("python314/python.exe", b"synthetic fixture\n" * 12000)
         _PayloadHandler.payload = stream.getvalue()
         item = self.item()
-        cancel_checks = 0
 
         def cancel_during_copy() -> bool:
-            nonlocal cancel_checks
-            cancel_checks += 1
-            return cancel_checks >= 7
+            # Once the program itself is being unpacked, however often the download asked.
+            return any(self.root.glob("prerequisites/.staging/*/payload/python314/python.exe"))
 
         with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
             install_items({"artifacts": [item]}, self.root, allow_http=True,
@@ -2056,6 +2262,7 @@ NETWORK_EGRESS_SCOPES = (("src", (".c", ".h", ".cpp", ".hpp")), ("tools", (".py"
 # The player must never invoke one (test_player_runs_no_maintainer_network_tool).
 MAINTAINER_NETWORK_TOOLS = frozenset({
     "tools/audit_public_issue_links.py",  # checks issue links against the GitHub API
+    "tools/check_online_services.py",  # the maintainer's check of the real services (#4759)
     "tools/ci_paths.py",  # reads a pull request's labels in CI
     "tools/ci_trust_verdict.py",  # posts the CI verdict through the GitHub API
     "tools/generate_sbom.py",  # fetches upstream release metadata for the SBOM
@@ -2223,6 +2430,246 @@ class TestNetworkListenAllowlist(unittest.TestCase):
             self.assertIsNotNone(LAN_HOST_FORBIDDEN.search(sample), sample)
 
 
+# Go offline (#4959): one check, nk_offline() (src/core/nk_shared_helpers.h), stands in front of
+# every connection. Each function that opens one asks it itself, before it does, so a connection
+# added without the check fails here, whichever feature it is for. The HTTPS features share the two
+# clients in package_builder.c; the allowlists above keep every network API in the files read here.
+CONNECTION_OPENERS = re.compile(
+    r"(?<![\w.>])(?:socket|connect|connectx|getaddrinfo|gethostbyname\w*|bind|listen|sendto)\s*\("
+    r"|(?<![\w.>])accept4?\s*\([^,()]*,\s*(?:NULL|0|\(\s*struct\s+sockaddr)"
+    r"|\bWSA(?:Socket\w*|Connect\w*|Accept)\s*\(|\bWinHttp(?:Connect|OpenRequest|SendRequest|WebSocket\w*)\s*\("
+    r"|\bInternet(?:Open|Connect)\w*\s*\(|\bURLDownloadToFile\w*\s*\(|(?:->|\.)easy_init\s*\(|\bcurl_easy_init\s*\("
+    r"|\bnk_platform_local_pipe_open\s*\(")
+OFFLINE_CHECK = re.compile(r"\bnk_offline\s*\(\s*\)")
+C_FUNCTION = re.compile(r"^[A-Za-z_][^;{}#=]*?\b(\w+)\s*\([^;{}#]*\)\s*\{.*?^\}", re.MULTILINE | re.DOTALL)
+# Where the name is not a connection: this one opens an unconnected socket only to ask Windows which
+# addresses this PC has, and sends nothing.
+CONNECTION_OPENER_EXEMPT = frozenset({("src/core/nk_adhoc_lan_host.c", "host_list_ipv4")})
+# The platform layer defines the local pipe; its one caller asks the check.
+LOCAL_PIPE_LAYER = frozenset({"src/core/nk_platform_win32.c", "src/core/nk_platform_posix.c",
+                              "src/core/nk_platform_n3ds.c", "src/core/nk_platform.h"})
+
+
+def unchecked_connections(rel: str, text: str) -> list[str]:
+    """Each place in the C source *text* that opens a connection with no nk_offline() before it in
+    the same function, as "file:function: name". An opener outside a function is one too."""
+    code = re.sub(r"//[^\n]*", "", _c_code_without_comments(text))
+    code = re.sub(r'"(?:[^"\\\n]|\\.)*"', '""', code)
+    functions = [(found.start(), found.end(), found.group(1)) for found in C_FUNCTION.finditer(code)]
+    unchecked = []
+    for opener in CONNECTION_OPENERS.finditer(code):
+        inside = [(start, name) for start, end, name in functions if start <= opener.start() < end]
+        start, name = inside[-1] if inside else (opener.start(), "(no function)")
+        if (rel, name) in CONNECTION_OPENER_EXEMPT:
+            continue
+        if not OFFLINE_CHECK.search(code, start, opener.start()):
+            unchecked.append(f"{rel}:{name}: {opener.group(0).strip()}")
+    return unchecked
+
+
+# Android's Java and Kotlin hold no network code: a connection there would pass nk_offline() by.
+ANDROID_NETWORK_PATTERN = re.compile(
+    r"\bjava(?:x)?\.net\b|\bandroid\.net\.(?:http|ConnectivityManager|wifi|nsd|vpn)|\bHttps?URLConnection\b"
+    r"|\b(?:Server|Datagram|Multicast|SSL)?Socket(?:Channel|Factory)?\s*\(|\bopenConnection\s*\("
+    r"|\bokhttp3?\b|\bretrofit2?\b|\bWebView\b|\bDownloadManager\b|\bBluetooth\w*|\bMediaPlayer\b")
+
+
+def android_network_code(root: Path) -> list[str]:
+    """Every Java or Kotlin file of the Android app that names a network API."""
+    found = []
+    for path in sorted((root / "android").rglob("*")):
+        if path.suffix in (".java", ".kt") and "test" not in path.relative_to(root).as_posix().lower():
+            match = ANDROID_NETWORK_PATTERN.search(
+                _c_code_without_comments(path.read_text(encoding="utf-8", errors="replace")))
+            if match:
+                found.append(f"{path.relative_to(root).as_posix()}: {match.group(0).strip()}")
+    return found
+
+
+class TestGoOffline(unittest.TestCase):
+    def test_the_switch_ends_what_the_launcher_has_under_way(self) -> None:
+        """What runs when the switch goes on. Most of it is a web request, which package_http_end_all ends;
+        the check of Online play waits for a connection of its own, which only its shutdown ends."""
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        follow = main.split("static void player_follow_go_offline(PlayerRun *run) {\n", 1)[1].split("\n}\n", 1)[0]
+        turned_on = follow.split("        return;\n    }\n", 1)[1]
+        for call in ("package_http_end_all();", "player_online_check_shutdown();", "player_counts_stop();",
+                     "SDL_SetAtomicInt(&s_update_job->cancel, 1);", "player_cheat_db_cancel_job(s_cheat_db_job);",
+                     "player_app_prereq_cancel(app);", "nk_ach_set_online(run->achievements, false);"):
+            self.assertIn(call, turned_on)
+
+    def test_every_connection_asks_the_one_check_first(self) -> None:
+        unchecked: list[str] = []
+        openers = set()
+        for path in sorted((REPO_ROOT / "src").rglob("*")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            if path.suffix not in NETWORK_EGRESS_SCOPES[0][1] or rel in LOCAL_PIPE_LAYER:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if rel not in NETWORK_EGRESS_ALLOWLIST and "nk_platform_local_pipe_open" not in text:
+                continue   # test_only_the_prerequisite_downloaders_use_network_apis
+            if CONNECTION_OPENERS.search(_c_code_without_comments(text)):
+                openers.add(rel)
+            unchecked += unchecked_connections(rel, text)
+        self.assertEqual(unchecked, [], "ask nk_offline() before opening a connection (#4959)")
+        # Each file the allowlist lets connect, and Discord's local pipe, was really read.
+        self.assertEqual(openers, {rel for rel in NETWORK_EGRESS_ALLOWLIST if rel.startswith("src/")}
+                         | {"src/player/discord_presence.c"})
+
+    def test_a_connection_without_the_check_is_found(self) -> None:
+        opener = "static int add(void) {\n%s    int fd = socket(AF_INET, SOCK_STREAM, 0);\n    return fd;\n}\n"
+        checked = "    if (nk_offline()) return -1;\n"
+        self.assertEqual(unchecked_connections("a.c", opener % checked), [])
+        for before in ("", "    /* nk_offline() */\n", "    // nk_offline()\n", '    puts("nk_offline()");\n'):
+            with self.subTest(before=before):
+                self.assertEqual(unchecked_connections("a.c", opener % before), ["a.c:add: socket("])
+        # Asked after the connection, or by another function, it does not count.
+        late = "static int add(void) {\n    connect(fd, a, n);\n    if (nk_offline()) return -1;\n}\n"
+        self.assertEqual(unchecked_connections("a.c", late), ["a.c:add: connect("])
+        other = "static bool ok(void) {\n    return !nk_offline();\n}\n" + opener % ""
+        self.assertEqual(unchecked_connections("a.c", other), ["a.c:add: socket("])
+        for call in ("getaddrinfo(host, port, &hints, &res)", "bind(fd, (struct sockaddr *)&sa, n)",
+                     "WinHttpConnect(session, host, 443, 0)", "WinHttpSendRequest(request, 0, 0, 0, 0, 0, 0)",
+                     "api->easy_init()", "nk_platform_local_pipe_open(&pipe, name)", "WSASocketW(2, 1, 6, 0, 0, 0)",
+                     "accept(lfd, (struct sockaddr *)&sa, &len)", "accept(lfd, NULL, NULL)"):
+            with self.subTest(call=call):
+                self.assertEqual(len(unchecked_connections(
+                    "a.c", f"static void add(void) {{\n    {call};\n}}\n")), 1)
+        # A game's own calls through a table of functions are not the host's.
+        self.assertEqual(unchecked_connections(
+            "a.c", "static void add(void) {\n    t->ops->connect(t, group);\n}\n"), [])
+
+    def test_the_build_tool_download_asks_it_too(self) -> None:
+        # The player runs prereq_fetcher.py for the build tools; it is the one Python file that connects.
+        source = (REPO_ROOT / "tools/nk_core/prereq_fetcher.py").read_text(encoding="utf-8")
+        self.assertEqual(source.count("_allow_listed_opener("), 2, "one definition, one use")
+        self.assertEqual(re.findall(r"\w+\.open\(\w+, timeout", source), ["opener.open(request, timeout"])
+        body = source.split("def download_verified_item(", 1)[1]
+        self.assertLess(body.index("_refuse_when_offline()"), body.index("_allow_listed_opener("))
+        item = {"id": "tool", "size_bytes": 4, "sha256": "0" * 64, "filename": "tool",
+                "url": "https://repo.msys2.org/tool", "host": "repo.msys2.org",
+                "allowed_hosts": ["repo.msys2.org"]}
+        with tempfile.TemporaryDirectory() as scratch:
+            switch, target = Path(scratch) / "go-offline", Path(scratch) / "tool"
+            switch.write_bytes(b"")
+            with patch.dict(os.environ, {"SR_OFFLINE_FILE": str(switch)}), \
+                    patch("nk_core.prereq_fetcher._allow_listed_opener") as opener:
+                with self.assertRaisesRegex(PrerequisiteFetchError, "Go offline is on"):
+                    download_verified_item(item, target)
+                opener.assert_not_called()
+                # Turned on while it downloads: no more is read, and nothing is kept.
+                switch.unlink()
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.headers.get.return_value = None
+
+                def read(_size: int) -> bytes:
+                    switch.write_bytes(b"")
+                    return b"a"
+
+                response.read.side_effect = read
+                with self.assertRaisesRegex(PrerequisiteFetchError, "Go offline is on"):
+                    download_verified_item(item, target)
+                self.assertEqual((opener.return_value.open.call_count, response.read.call_count), (1, 1))
+                self.assertEqual([path.name for path in Path(scratch).iterdir()], ["go-offline"])
+            for name in ("", str(Path(scratch) / "none"), str(switch / "below")):
+                with self.subTest(name=name), patch.dict(os.environ, {"SR_OFFLINE_FILE": name}):
+                    _refuse_when_offline()
+
+    def test_redirect_checks_offline_and_cancel_before_next_request(self) -> None:
+        from nk_core.prereq_fetcher import _allow_listed_opener
+        from urllib.request import Request
+
+        with tempfile.TemporaryDirectory() as scratch:
+            marker = Path(scratch) / "offline"
+            cancelled = False
+            opener = _allow_listed_opener({"one.example", "two.example"}, allow_http=False)
+            handler = next(h for h in opener.handlers if hasattr(h, "redirect_request"))
+            request = Request("https://one.example/item")
+
+            def follow():
+                return handler.redirect_request(request, None, 302, "Found", {},
+                                                "https://two.example/item")
+
+            with patch.dict(os.environ, {"SR_OFFLINE_FILE": str(marker)}):
+                self.assertEqual(follow().full_url, "https://two.example/item")
+                marker.touch()
+                with self.assertRaisesRegex(PrerequisiteFetchError, "Go offline"):
+                    follow()
+                marker.unlink()
+                opener = _allow_listed_opener({"one.example", "two.example"}, allow_http=False,
+                                              cancelled=lambda: cancelled)
+                handler = next(h for h in opener.handlers if hasattr(h, "redirect_request"))
+                cancelled = True
+                with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
+                    follow()
+
+    def test_redirect_rechecks_after_response_body_before_second_request(self) -> None:
+        from nk_core.prereq_fetcher import _allow_listed_opener
+        from urllib.request import BaseHandler, Request
+        from urllib.response import addinfourl
+
+        with tempfile.TemporaryDirectory() as scratch:
+            marker = Path(scratch) / "offline"
+            for mode in ("offline", "cancel"):
+                with self.subTest(mode), patch.dict(os.environ, {"SR_OFFLINE_FILE": str(marker)}):
+                    state = {"cancelled": False}
+                    asked: list[str] = []
+
+                    class Body(io.BytesIO):
+                        msg = "Found"
+
+                        def read(self, *args, mode=mode, state=state, **kwargs):
+                            if mode == "offline":
+                                marker.touch()
+                            else:
+                                state["cancelled"] = True
+                            return super().read(*args, **kwargs)
+
+                    class FakeHTTPS(BaseHandler):
+                        handler_order = 100
+
+                        def https_open(self, request, asked=asked):
+                            asked.append(urlsplit(request.full_url).hostname or "")
+                            if len(asked) == 1:
+                                return addinfourl(Body(b"redirect body"),
+                                                  {"location": "https://two.example/item"},
+                                                  request.full_url, code=302)
+                            return addinfourl(Body(b"second host"), {}, request.full_url,
+                                              code=200)
+
+                    opener = _allow_listed_opener({"one.example", "two.example"}, allow_http=False,
+                                                  cancelled=lambda state=state: state["cancelled"])
+                    opener.add_handler(FakeHTTPS())
+                    with self.assertRaisesRegex(PrerequisiteFetchError,
+                                                "Go offline|INSTALL_CANCELLED"):
+                        opener.open(Request("https://one.example/item"))
+                    self.assertEqual(asked, ["one.example"])
+                marker.unlink(missing_ok=True)
+
+    def test_android_code_opens_no_connection(self) -> None:
+        self.assertTrue(list((REPO_ROOT / "android").rglob("*.java")), "the app's Java code is read")
+        self.assertEqual(android_network_code(REPO_ROOT), [], "connect in C, behind nk_offline() (#4959)")
+        for sample in ("import java.net.URL;", "HttpURLConnection c =", "new Socket(host, 80)", "url.openConnection()",
+                       "import okhttp3.OkHttpClient;", "new DatagramSocket()", "new WebView(this)"):
+            self.assertIsNotNone(ANDROID_NETWORK_PATTERN.search(sample), sample)
+
+    def test_the_games_are_told(self) -> None:
+        launch = (REPO_ROOT / "src/core/nk_launch.c").read_text(encoding="utf-8")
+        self.assertIn('"SR_OFFLINE_FILE=%s", nk_offline_file()', launch)
+        builder = (REPO_ROOT / "src/player/package_builder.c").read_text(encoding="utf-8")
+        self.assertIn('"SR_OFFLINE_FILE=%s", nk_offline_file()', builder)
+        # Written is not told: the build tools' child gets the variables of this list.
+        fetch = builder.split("NkResult package_builder_start_prerequisite_fetch(", 1)[1]
+        told = re.search(r"const char \*envp\[\] = \{([^}]*)\}", fetch)
+        assert told is not None
+        self.assertIn("offline_env", re.findall(r"\w+", told.group(1)))
+        self.assertIn('getenv("SR_OFFLINE_FILE")',
+                      (REPO_ROOT / "src/core/nk_shared_helpers.c").read_text(encoding="utf-8"))
+        # A paused game's own threads stand still, so the pause looks for it.
+        self.assertIn(".paused_pass = sr_net_paused_look,",
+                      (REPO_ROOT / "src/rt/driver.c").read_text(encoding="utf-8"))
+
+
 class TestNetworkEgressAllowlist(unittest.TestCase):
     def test_only_the_prerequisite_downloaders_use_network_apis(self) -> None:
         offenders = network_egress_offenders(REPO_ROOT)
@@ -2252,6 +2699,219 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             with self.subTest(tool=rel):
                 self.assertTrue((REPO_ROOT / rel).is_file(), f"stale maintainer entry: {rel}")
                 self.assertNotIn(PurePosixPath(rel).name, player)
+
+    def test_the_online_services_check_is_run_by_hand_only(self) -> None:
+        """#4759: tools/check_online_services.py contacts real services, so no workflow, Makefile
+        or CMake file names it, and in a CI job it stops before anything is opened."""
+        name = "check_online_services"
+        self.assertTrue((REPO_ROOT / "tools" / f"{name}.py").is_file())
+        files = [REPO_ROOT / "Makefile", REPO_ROOT / "CMakeLists.txt",
+                 *(REPO_ROOT / "mk").glob("*.mk"),
+                 *(path for path in (REPO_ROOT / ".github").rglob("*") if path.is_file())]
+        self.assertGreater(len(files), 10)
+        for path in files:
+            self.assertNotIn(name, path.read_text(encoding="utf-8", errors="replace"), str(path))
+        for variable in ("CI", "GITHUB_ACTIONS"):
+            with patch.dict(os.environ, {variable: "true"}), \
+                    patch.object(check_online_services, "build_reader") as build, \
+                    patch.object(check_online_services.tempfile, "TemporaryDirectory") as made, \
+                    redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(check_online_services.main([]), 2)
+            build.assert_not_called()
+            made.assert_not_called()
+            self.assertIn("never runs in CI", said.getvalue())
+
+    def test_the_online_services_check_reports_each_feature(self) -> None:
+        """#4759: one PASS or FAIL line per feature with its reason, on answers made up here. The
+        player's own readers are replaced; test_..._reads_with_the_players_code runs them."""
+        host = "raw.githubusercontent.com"
+        database = b"_S TEST-00001\n_C0 Off\n"
+        digest = hashlib.sha256(database).hexdigest()
+        constants = {f"{prefix}_{key}": value for prefix, site in (
+            ("cheat", host), ("cover", "thumbnails.libretro.com"), ("list", "metadata.ppsspp.org"),
+            ("news", host), ("update", "api.github.com"))
+            for key, value in (("host", site), ("url", f"https://{site}/{prefix}"),
+                               ("client", f"Test/{prefix}"), ("max", "4096"))}
+        constants.update(cheat_sources_url=f"https://{host}/sources", cheat_sources_max="4096",
+                         relay_server="relay.example", relay_lobby_port="27312",
+                         relay_data_port="27313")
+        answers = {"constants": constants, "cover-url": {"url": "https://thumbnails.libretro.com/x"},
+                   "cover": {"width": "2", "height": "3"},
+                   "server-list": {"servers": "4", "dropped": "1"},
+                   "cheat-sources": {"name": "Fixture", "url": f"https://{host}/db",
+                                     "size": str(len(database)), "sha256": digest},
+                   "cheat-database": {"games": "1", "cheats": "1"},
+                   "news": {"items": "0"}, "releases": {"newest": "v9.9.9"}}
+        asked: list[check_online_services.Request] = []
+        connected: list[tuple[str, int]] = []
+
+        def fetch(request: check_online_services.Request) -> bytes:
+            asked.append(request)
+            return (database if request.url.endswith("/db") else b'{"Success":true,"GameID":0}'
+                    if request.form else b"answer")
+
+        def check(**replaced: Any) -> tuple[bool, str]:
+            asked.clear()
+            connected.clear()
+            out = io.StringIO()
+            with tempfile.TemporaryDirectory() as folder:
+                services = check_online_services.Services(
+                    Path(folder), lambda name, _argument: answers[name],
+                    **{"fetcher": fetch,
+                       "connector": lambda *where: connected.append(where), **replaced})
+                passed = check_online_services.run(services, list(check_online_services.FEATURES),
+                                                   out)
+            return passed, out.getvalue()
+
+        passed, said = check()
+        self.assertTrue(passed, said)
+        self.assertEqual(said.splitlines(), [
+            "PASS Online play: relay.example answers on both ports",
+            "PASS Online play server list: 4 servers, 1 left out",
+            "PASS Cover art: UCUS98711 is Patapon (USA), 2 x 3",
+            "PASS Cheat database: Fixture: 1 games, 1 cheats",
+            "PASS Achievements: retroachievements.org answers; signing in is not checked",
+            "PASS News: 0 items",
+            "PASS Update check: the latest release is v9.9.9"])
+        self.assertEqual(connected, [("relay.example", 27312), ("relay.example", 27313)])
+        self.assertTrue(all(check_online_services.host_allowed(request.url, request.host)
+                            for request in asked))
+        for request in asked:
+            self.assertNotRegex(request.client + (request.form or ""), r"@|u=|t=|p=")
+
+        def refuse(request: check_online_services.Request) -> bytes:
+            raise check_online_services.CheckFailed(f"no answer from {request.host}")
+
+        def closed(host_name: str, port: int) -> None:
+            raise check_online_services.CheckFailed(f"{host_name} port {port} did not answer")
+
+        passed, said = check(fetcher=refuse, connector=closed)
+        self.assertFalse(passed)
+        self.assertEqual([line.split(" ", 1)[0] for line in said.splitlines()], ["FAIL"] * 7)
+        self.assertIn("FAIL Online play: relay.example port 27312 did not answer\n", said)
+        answers["cheat-sources"] = {**answers["cheat-sources"], "sha256": "0" * 64}
+        passed, said = check(disc_id="TEST00000")
+        self.assertFalse(passed)
+        self.assertIn("FAIL Cheat database: the database is not the file the list pins", said)
+        self.assertIn("FAIL Cover art: the bundled Redump list has no disc TEST00000", said)
+
+        # No full release yet is an answer, as on the player's page: GitHub's 404, or a list
+        # without one. Any other HTTP error, and a 404 for another feature, is a failure.
+        none_yet = "PASS Update check: api.github.com answers; there is no full release yet\n"
+        for status, line in ((404, none_yet),
+                             (503, "FAIL Update check: api.github.com answered HTTP 503\n")):
+            def answer_error(request: check_online_services.Request, code: int = status) -> bytes:
+                raise check_online_services.HttpError(request.host, code)
+
+            with self.subTest(status=status):
+                _, said = check(fetcher=answer_error)
+                self.assertIn(line, said)
+                self.assertIn(f"FAIL News: {host} answered HTTP {status}\n", said)
+        answers["releases"] = {"newest": ""}
+        self.assertIn(none_yet, check()[1])
+
+    def test_the_online_services_check_names_a_broken_answer(self) -> None:
+        """#4759: an answer cut short, one that is not HTTP and a redirect to no address each give
+        a reason, not a traceback that ends the run. The answers come from 127.0.0.1."""
+        head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+        for answer, reason in (
+            (head + b"Content-Length: 2\r\n\r\nok", None),
+            (head + b"Content-Type: Text/HTML; charset=utf-8\r\n\r\n{}", "unexpected Content-Type"),
+            (head + b"Transfer-Encoding: chunked\r\n\r\n40\r\nshort", "sent an unreadable answer"),
+            (head + b"Content-Length: 40\r\n\r\nshort", "stopped after 5 of 40 bytes"),
+            (b"220 not a web server\r\n", "sent an unreadable answer"),
+            (b"HTTP/1.1 302 Found\r\nLocation: https://[\r\nContent-Length: 0\r\n\r\n",
+             "sent an unreadable answer"),
+            (b"", "no answer from"),
+            (b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "answered HTTP 404"),
+        ):
+            with self.subTest(answer=answer), socket.create_server(("127.0.0.1", 0)) as listener:
+                listener.settimeout(10)
+
+                def serve(server: socket.socket = listener, sent: bytes = answer) -> None:
+                    peer, _ = server.accept()
+                    with peer:
+                        peer.settimeout(10)
+                        got = b""
+                        while b"\r\n\r\n" not in got:
+                            part = peer.recv(4096)
+                            if not part:
+                                break
+                            got += part
+                        peer.sendall(sent)
+
+                worker = threading.Thread(target=serve, daemon=True)
+                worker.start()
+                host = f"127.0.0.1:{listener.getsockname()[1]}"
+                request = check_online_services.Request(f"http://{host}/", host, "Test/1", 4096)
+                # The tool asks over https only; the stand-in speaks plain HTTP, with no proxy.
+                with patch.object(check_online_services, "host_allowed", return_value=True), \
+                        patch.dict(os.environ, {"no_proxy": "*"}):
+                    if reason is None:
+                        self.assertEqual(check_online_services.fetch(request), b"ok")
+                    else:
+                        with self.assertRaises(check_online_services.CheckFailed) as failed:
+                            check_online_services.fetch(request)
+                        self.assertIn(reason, str(failed.exception))
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+
+    def test_the_online_services_check_finds_a_disc_however_its_id_is_typed(self) -> None:
+        for typed in ("UCUS98711", "UCUS-98711", "ucus98711", "ucus 98711"):
+            with self.subTest(typed=typed):
+                self.assertEqual(check_online_services.redump_name(typed), "Patapon (USA)")
+        # "ULUS-10025GH" and "UCES-00786/E" in the list are editions of these discs.
+        for typed in ("ULUS10025", "UCES00786"):
+            self.assertTrue(check_online_services.redump_name(typed))
+        for typed in ("U", "", "UCUS9871", "UCUS987111"):
+            with self.subTest(typed=typed), \
+                    self.assertRaisesRegex(check_online_services.CheckFailed, "is not a disc ID"):
+                check_online_services.redump_name(typed)
+
+    def test_the_online_services_check_follows_no_redirect_to_another_host(self) -> None:
+        handler = check_online_services.SameHostRedirects("example.com")
+        request = check_online_services.urllib.request.Request("https://example.com/a")
+        followed = handler.redirect_request(request, io.BytesIO(), 302, "Found", {},
+                                            "https://example.com/b")
+        assert followed is not None
+        self.assertEqual(followed.full_url, "https://example.com/b")
+        for elsewhere in ("https://example.org/b", "http://example.com/b",
+                          "https://example.com.example.org/b", "https://user@example.com/b"):
+            with self.assertRaises(check_online_services.CheckFailed):
+                handler.redirect_request(request, io.BytesIO(), 302, "Found", {}, elsewhere)
+
+    @unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: the player's readers need gcc")
+    def test_the_online_services_check_reads_with_the_players_code(self) -> None:
+        """#4759: the tool compiles the player's own readers and gives their verdict, on files
+        written here."""
+        with tempfile.TemporaryDirectory() as folder:
+            read = check_online_services.build_reader(Path(folder), "gcc")
+            constants = read("constants", "")
+            self.assertEqual({constants[f"{prefix}_host"] for prefix in
+                              ("cheat", "cover", "list", "news", "update")},
+                             {"raw.githubusercontent.com", ADHOC_LIST_HOST, *COVER_ART_HOSTS,
+                              "api.github.com"})
+            self.assertEqual(read("cheat-sources", str(REPO_ROOT / "assets" /
+                                                       "cheat_db_sources.json"))["size"].isdigit(),
+                             True)
+            self.assertIn("items", read("news", str(REPO_ROOT / "assets" / "news.json")))
+            path = Path(folder) / "answer"
+            path.write_bytes(b"_S TEST-00001\r\n_G Synthetic\r\n_C1 On\r\n"
+                             b"_L 0x20001000 0x00000001\r\n")
+            self.assertEqual(dict(read("cheat-database", str(path))),
+                             {"games": "1", "cheats": "1"})
+            path.write_text(json.dumps({"servers": [{"name": "One", "host": "relay.example",
+                                                     "data_mode": "AemuPostoffice"}]}),
+                            encoding="utf-8")
+            self.assertEqual(read("server-list", str(path))["servers"], "1")
+            path.write_bytes(b"[]")
+            self.assertEqual(dict(read("releases", str(path))), {"newest": ""})
+            path.write_bytes(b"<!DOCTYPE html>")
+            for reader in ("cheat-sources", "cheat-database", "server-list", "cover", "news",
+                           "releases"):
+                with self.subTest(reader=reader), \
+                        self.assertRaises(check_online_services.CheckFailed):
+                    read(reader, str(path))
 
     def test_pinned_downloads_reach_only_the_documented_hosts(self) -> None:
         # Release staging and the consented download fetch only manifest pins over
@@ -2302,6 +2962,31 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertTrue(macro("NK_UPDATE_RELEASES_URL").endswith(
             f"/repos/{UPDATE_CHECK_REPOSITORY}/releases/latest"))
 
+    def test_windows_transport_follows_the_users_proxy_with_its_checks_unchanged(self) -> None:
+        """#5666: the one WinHTTP session uses the proxy set in Windows Settings, not only the
+        machine-wide one, and sets no proxy sign-in, certificate exception or own redirects."""
+        impl = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
+        session = re.search(r"static HINTERNET winhttp_open_session\([^)]*\)\s*\{([^}]*)\}",
+                            impl)
+        self.assertIsNotNone(session)
+        assert session is not None
+        self.assertIn("DWORD access = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;", session.group(1))
+        self.assertIn("if (s_winhttp_test_port) access = WINHTTP_ACCESS_TYPE_NO_PROXY;",
+                      session.group(1))
+        self.assertEqual(re.findall(r"\bWinHttpOpen\(user_agent, (\w+), (\w+),\s*(\w+),\s*"
+                                    r"(\w+)\)", impl),
+                         [("access", "WINHTTP_NO_PROXY_NAME", "WINHTTP_NO_PROXY_BYPASS",
+                           "WINHTTP_FLAG_ASYNC")])
+        self.assertEqual(len(re.findall(r"\bWinHttpOpen\(", impl)), 1)
+        self.assertEqual(re.findall(r"\bWinHttpSetOption\([^;]*?(WINHTTP_OPTION_\w+)", impl),
+                         ["WINHTTP_OPTION_CONTEXT_VALUE", "WINHTTP_OPTION_REDIRECT_POLICY"])
+        self.assertNotIn("WinHttpSetCredentials", impl)
+        self.assertIn("redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;", impl)
+        setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
+        network_use = setup.split("### Network use", 1)[1].split("\n#### ", 1)[0]
+        for words in ("the proxy set in Windows Settings", "configuration script"):
+            self.assertIn(words, network_use)
+
     def test_linux_transport_is_the_system_libcurl_found_at_run_time_with_tls_on(self) -> None:
         """#5102: on Linux the native transport is the system's libcurl, loaded when a request is
         made. No build links it or reads its headers, the certificate and host-name checks are
@@ -2325,9 +3010,17 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                           "/usr/lib64", "/lib64", "/usr/lib", "/lib"])
         self.assertRegex(impl, r'snprintf\(path,\s*sizeof\(path\),\s*"%s/%s",\s*'
                                r"k_system_dirs\[j\],\s*k_curl_names\[i\]\)")
-        self.assertRegex(impl, r"if \(!nk_platform_real_path\(path, resolved, sizeof\(resolved\)\) \|\|\s*"
+        self.assertRegex(impl, r"if \(!opener->resolve\(path, resolved, sizeof\(resolved\)\) \|\|\s*"
                                r"!curl_system_path_allowed\(resolved\)\) continue;\s*"
-                               r"library = dlopen\(resolved, RTLD_NOW \| RTLD_LOCAL\);")
+                               r"library = opener->open\(resolved\);")
+        # The player's loader reaches the system through these four and nothing else (#5166).
+        self.assertRegex(impl, r"static const PackageCurlOpener opener = \{nk_platform_real_path, "
+                               r"curl_system_open,\s*curl_system_symbol, dlclose\};")
+        self.assertIn("static void *curl_system_open(const char *path) {\n"
+                      "    return dlopen(path, RTLD_NOW | RTLD_LOCAL);\n}", impl)
+        self.assertEqual(len(re.findall(r"\bpackage_http_curl_load\(", impl)), 2)
+        self.assertIn("return package_http_curl_load(api, &opener) ? "
+                      "CURL_SYSTEM_BOUND : CURL_SYSTEM_MISSING;", impl)
         for path in sorted((REPO_ROOT / "src").rglob("*")):
             if path.is_file() and path.suffix in NETWORK_EGRESS_SCOPES[0][1]:
                 self.assertNotRegex(path.read_text(encoding="utf-8", errors="replace"),
@@ -2364,7 +3057,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertRegex(request, r'strcmp\(method,\s*"GET"\)\s*!=\s*0\s*\|\|\s*body_size\s*!=\s*0u')
         setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
         network_use = setup.split("### Network use", 1)[1].split("\n#### ", 1)[0]
-        for words in ("`libcurl.so.4`", "certificate and host name", "beside the executable"):
+        for words in ("`libcurl.so.4`", "certificate and host name", "beside the executable",
+                      "libcurl 7.66 or newer"):
             self.assertIn(words, network_use)
 
     def test_linux_transport_serves_each_feature_only_behind_its_own_control(self) -> None:
@@ -2383,9 +3077,13 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # Cover art: off by default, and a tick with the switch off returns before any batch.
         self.assertIn("settings->download_cover_art = false;", pstate)
         tick = main.split("static void player_cover_art_tick(", 1)[1]
+        self.assertIn("!nk_offline();", pstate.split("bool player_app_cover_downloads_on(", 1)[1]
+                      .split("\n}", 1)[0])
         off = tick.index("if (!app->settings.download_cover_art) {")
-        self.assertIn("        return;\n    }\n", tick[off:tick.index("\n    }\n", off) + 7])
-        self.assertLess(off, tick.index("batch->transport = player_ui_test_cover_art_transport();"))
+        held = tick.index("if (!downloads) {")
+        self.assertIn("player_cover_art_stop(app, cover_art);", tick[held:tick.index("\n    }", held)])
+        self.assertLess(off, held)
+        self.assertLess(held, tick.index("batch->transport = player_ui_test_cover_art_transport();"))
         # A build with no transport settles each uncached disc before any batch or worker (#5663).
         gate = tick.index("if (!app->cover_art_available) {")
         self.assertIn("app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;\n            continue;",
@@ -2408,15 +3106,47 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             label = re.findall(r"case (PLAYER_UI_SETTINGS_\w+):", main[:call])[-1]
             self.assertIn(label, {"PLAYER_UI_SETTINGS_FETCH_CHEAT_DB_SOURCES",
                                   "PLAYER_UI_SETTINGS_CONFIRM_CHEAT_DB"})
-        self.assertEqual(len(re.findall(r"\bplayer_cheat_db_native_get\b", main)), 2)
+        # Its definition, the two buttons' job, and Check online features (below).
+        self.assertEqual(len(re.findall(r"\bplayer_cheat_db_native_get\b", main)), 3)
         # News: off by default, and the one place that starts its thread returns first when the
         # switch is off.
         self.assertIn("settings->online_news = false;", pstate)
         news = main.split("static void player_news_start(", 1)[1]
-        self.assertLess(news.index("if (!app->news_available || !app->settings.online_news ||"),
+        self.assertLess(news.index("if (!app->news_available || !app->settings.online_news || nk_offline() ||"),
                         news.index("SDL_CreateThread(player_news_thread"))
         self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_news_thread", main)), 1)
-        self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 2)
+        self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 3)
+
+    def test_online_check_contacts_only_what_is_on_after_its_button(self) -> None:
+        """#4759: Check online features starts a worker only after its button, and only for a
+        feature that is on: the Off answer comes before any transport is looked at."""
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        pstate = (REPO_ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        requests = [found.start() for found in
+                    re.finditer(r"online_check\.start_requested = true;", main)]
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(re.findall(r"case (PLAYER_UI_SETTINGS_\w+):", main[:requests[0]])[-1],
+                         "PLAYER_UI_SETTINGS_START_ONLINE_CHECK")
+        self.assertEqual(len(re.findall(r"\bplayer_online_check_start\(app\)", main)), 1)
+        self.assertIn("if (app->online_check.start_requested && !cancel) "
+                      "player_online_check_start(app);", main)
+        self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_online_check_thread", main)), 1)
+        start = main.split("static void player_online_check_start(", 1)[1]
+        self.assertLess(start.index("if (ready == PLAYER_ONLINE_CHECK_READY &&"),
+                        start.index("SDL_CreateThread(player_online_check_thread"))
+        prepare = main.split("static PlayerOnlineCheckState player_online_check_prepare(", 1)[1]
+        self.assertTrue(prepare.split("{\n", 1)[1].startswith(
+            "    if (!player_app_online_check_on(app, job->feature))\n"
+            "        return player_app_online_check_off(app, job->feature);\n"))
+        # The cheat database is asked only once its own DOWNLOAD installed one.
+        self.assertIn("return app->settings.cheats && app->settings.cheat_db_downloaded &&\n"
+                      "                   app->cheat_db.installed[0] != '\\0';\n", pstate)
+        marks = re.findall(r"player_app_cheat_db_replaced\(app, ([^;]+)\);", main)
+        self.assertEqual(marks, ["job->kind == PLAYER_CHEAT_DB_DOWNLOAD"])
+        # Each request names a host the feature already has, never one of its own.
+        check = main[main.index("/* Check online features (#4759): CHECK NOW on its page."):
+                     main.index("static void player_online_check_shutdown(void) {")]
+        self.assertNotRegex(check, r"https?://")
 
     def test_adhoc_relay_defaults_stay_opt_in_and_documented(self) -> None:
         header = (REPO_ROOT / "src" / "core" / "nk_adhoc_relay.h").read_text(encoding="utf-8")
@@ -2439,7 +3169,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         for port in ADHOC_RELAY_PORTS:
             self.assertIn(f"`{port}`", setup)
         # The "Network use" row names the shipped servers and no other host.
-        rows = [line for line in setup.splitlines() if line.startswith("| Online play (ad hoc relay) |")]
+        rows = [line for line in setup.splitlines() if line.startswith("| Online play (ad hoc relay, Experimental) |")]
         self.assertEqual(len(rows), 1)
         def quoted_hosts(text: str) -> tuple[str, ...]:
             names = re.findall(r"`([a-z0-9-]+(?:\.[a-z0-9-]+)+)`", text)
@@ -2708,21 +3438,20 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         shipped = seam[seam.index("#else /* shipped player: the hooks do nothing */"):]
         self.assertIn("static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport"
                       "(void) {\n    return NULL;\n}", shipped)
-        # A UI regression build's seam is the one that answers from files, never NULL: a NULL
+        # A UI regression build answers from files or loopback. A NULL
         # there would send the leg through WinHTTP on Windows (#5286).
         ui_test = (REPO_ROOT / "src" / "player" / "player_ui_test.c").read_text(encoding="utf-8")
         self.assertIn("PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {\n"
                       "    return player_ach_test_request;\n}", ui_test)
         self.assertRegex(ui_test, r"\nstatic bool player_ach_test_request\(void \*options, "
                                   r"const char \*url, const char \*allowed_hosts,")
-        # The other package_builder_native_transport() uses only ask, once each, whether this
-        # build can fetch the news (#5061) and covers (#5663) at all: they send nothing.
-        self.assertCountEqual(uses, ["package_builder_native_transport_request",
-                                     "package_builder_native_transport_request",
-                                     "package_builder_native_transport_get_following",
-                                     "package_builder_native_transport",
-                                     "package_builder_native_transport",
-                                     "package_builder_native_transport"])
+        # Two package_builder_native_transport() uses only ask whether this build can fetch the
+        # news (#5061) and covers (#5663) at all: they send nothing.
+        # Check online features (#4759) adds its one RetroAchievements request and the native GET
+        # of cover art, the cheat database and the update check.
+        self.assertCountEqual(uses, ["package_builder_native_transport_request"] * 3 +
+                                    ["package_builder_native_transport_get_following"] +
+                                    ["package_builder_native_transport"] * 6)
         self.assertIn("run->app.news_available = player_ui_test_news_transport() != NULL ||\n"
                       "                              package_builder_native_transport() != NULL;",
                       source)
@@ -2910,10 +3639,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                           "player_app_open_achievements_card",
                           "player_app_open_achievements_sign_in"])
         self.assertNotRegex(before, r"\bnk_(?:ach|platform)_")
-        # Its one exception is a run that names NK_UI_TEST_ACH_DIR (#4760), and that run neither
-        # connects nor reads the PC's credentials: a UI regression build's leg sends through the
-        # seam that answers from files (test_achievements_use_the_player_native_transport), and
-        # its token store is the run's memory. Only these wrappers reach the platform's store.
+        # NK_UI_TEST_ACH_DIR (#4760) uses files or loopback and an in-memory token store.
+        # Only these wrappers reach the platform's store.
         self.assertIn("if (player_ui_test_active(&run->ui_test) && "
                       "!player_ui_test_achievements_from_files()) {", action)
         seam = (REPO_ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
@@ -2977,13 +3704,25 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
 
     def test_factory_reset_reports_a_credential_delete_failure(self) -> None:
         main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
-        reset = main[main.index("if (app->request_factory_reset) {"):
+        reset = main[main.index("if (player_app_factory_reset_asked(app)) {"):
                      main.index("if (app->request_package_status_retry) {")]
         # The delete goes through the wrapper: a UI regression build confirms a factory reset
         # (test_settings_factory_reset_asks_then_moves_the_data_aside), and a direct platform
         # call there deleted the token of the PC that ran the tests (#5100).
-        self.assertRegex(reset, r"if \(player_app_factory_reset\(app, stamp\) &&\s+"
-                                r"nk_platform_credential_store_available\(\) &&\s+"
+        self.assertRegex(reset, r"const bool reset = deletes\s+"
+                                r"\? player_app_factory_delete\(app, stamp, app->factory_delete_extra\)\s+"
+                                r": player_app_factory_reset\(app, stamp\);")
+        # Windows refuses to move a folder that the measurement still lists.
+        settling = main[main.index("static bool player_factory_reset_settling(PlayerRun *run) {"):
+                        main.index("static void player_frame_render(PlayerRun *run) {")]
+        self.assertIn("player_storage_stop(&run->app, &run->storage, 0u)", settling)
+        self.assertLess(reset.index("player_factory_reset_settling(run)"),
+                        reset.index("player_app_factory_delete(app, stamp"))
+        # What a reset could not delete is named to the person before the player quits.
+        self.assertRegex(reset, r"if \(reset && app->factory_reset_leftover\[0\] && run->interactive_window &&"
+                                r"[^{]*\{[^}]*ERROR_FACTORY_DELETE_LEFTOVER_FORMAT\),\s+"
+                                r"app->factory_reset_leftover\);\s+player_host_show_simple_message_box\(")
+        self.assertRegex(reset, r"if \(reset && nk_platform_credential_store_available\(\) &&\s+"
                                 r"!player_ach_credential_delete\(\)\)")
         self.assertNotIn("nk_platform_credential_delete", reset)
         self.assertIn("player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING", reset)
@@ -3238,7 +3977,10 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                       gui)
         self.assertIn("f.host_toast_head = nk_guest_memory_notification_caption(s_host_toast_text);",
                       gui)
-        self.assertEqual(re.findall(r'f\.host_toast_head = "([^"]*)"', gui),
+        words = dict(re.findall(r'^#define NK_UI_EN_RUNTIME_(TOAST_\w+) "(.*)"$', (
+            REPO_ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8"), re.M))
+        self.assertEqual([words[name] for name in re.findall(
+                              r"f\.host_toast_head = NK_UI_STR\(RUNTIME_(\w+)\)", gui)],
                          ["Achievement unlocked", "Set completed"])
         player = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
         self.assertIn('NK_GUEST_MEMORY_NOTIFICATION_UNLOCKED "%.*s\\n%u\\n%s"', player)
@@ -3258,16 +4000,21 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                       game_loaded)
         self.assertIn("nk_guest_memory_notification_set_loaded(s_host_toast_text, &loaded)", gui)
         self.assertRegex(gui, r'f\.host_toast_head = s_host_toast_loaded_empty \? '
-                              r'"RetroAchievements"\s*: "Achievements active";')
+                              r'NK_UI_STR\(RUNTIME_TOAST_SERVICE\)\s*: NK_UI_STR\(RUNTIME_TOAST_LOADED\);')
+        self.assertEqual((words["TOAST_SERVICE"], words["TOAST_LOADED"]),
+                         ("RetroAchievements", "Achievements active"))
         # The notice's last line: "N points" ("1 point"), or "Every achievement unlocked" for a
         # completed set. The mode (Casual) is said once, on the game's page heading and in
         # Settings, not on every notice.
         begin = gui[gui.index("static void gui_host_toast_begin(void) {"):]
         begin = begin[:begin.index("\n}\n")]
         self.assertIn('"%u %s"', begin)
-        self.assertIn('== 1u ? "point" : "points"', begin)
-        self.assertIn('"Every achievement unlocked"', begin)
-        self.assertIn('"%u of %u unlocked"', begin)
+        self.assertRegex(begin, r"== 1u \? NK_UI_STR\(RUNTIME_TOAST_POINT\)\s*: NK_UI_STR\(RUNTIME_TOAST_POINTS\)")
+        self.assertEqual((words["TOAST_POINT"], words["TOAST_POINTS"]), ("point", "points"))
+        for name, text in (("TOAST_COMPLETED_DETAIL", "Every achievement unlocked"),
+                           ("TOAST_LOADED_COUNT", "%u of %u unlocked")):
+            self.assertIn(f"NK_UI_STR(RUNTIME_{name})", begin)
+            self.assertEqual(words[name], text)
         self.assertNotIn("Softcore", begin)
         self.assertNotIn("Casual", begin)
         # RetroAchievements now calls the mode Casual (rcheevos 13.0 Upgrade Guide, "Rebranding":

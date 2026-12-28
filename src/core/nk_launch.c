@@ -18,6 +18,7 @@
 #include "nk_library.h"
 #include "nk_iso.h"
 #include "nk_shared_helpers.h"
+#include "nk_title_manifest.h"
 #include "nk_font_slots.h"
 #include "../rt/prx_loader.h"
 #include "generated/nk_title_catalog.h"
@@ -129,10 +130,20 @@ bool nk_launch_runtime_reads_cheats(const char *executable_path) {
     return launch_runtime_names(executable_path, "SR_CHEATS_" "FILE");
 }
 
+/* The same question for recording a run a person plays (#4969). */
+bool nk_launch_runtime_records_play(const char *executable_path) {
+    return launch_runtime_names(executable_path, "SR_RECORD_PLAYED");
+}
+
 /* The same question for the Cheats panel's saved choices: a runtime built before them reads the
    cheat file and ignores the choices, so it would run a cheat the user turned off. */
 bool nk_launch_runtime_reads_cheat_choices(const char *executable_path) {
     return launch_runtime_names(executable_path, "SR_CHEATS_" "CHOICES");
+}
+
+/* And for "Play with PSP and PPSSPP players" (#4952): a runtime built before it plays with everyone. */
+static bool launch_runtime_reads_cross_play(const char *executable_path) {
+    return launch_runtime_names(executable_path, "SR_ADHOC_" "CROSS_PLAY");
 }
 
 /* The key's own name, in the runtime's table of the line's keys (src/rt/ace.c). */
@@ -563,6 +574,9 @@ static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *c
     const char *fix = named
         ? "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
           "this computer's own disk, such as a new folder in your Documents."
+        : nk_platform_host_kind() == NK_HOST_ANDROID
+        ? "Nothing was written there. Move Nakagawa, or its data folder, into a folder of its "
+          "own on this device's own disk and start the game again."
         : "Nothing was written there. Move Nakagawa, or its data folder, into a folder of its "
           "own on this computer's own disk and start the game again.";
     const char *where = "";
@@ -1390,7 +1404,8 @@ static bool launch_android_package(const char *inbox, const char *user_data_root
         nk_platform_path_is_device(game->iso_path) || game->enhancement_package_id[0] ||
         game->is_sample || game->is_showcase_package) {
         if (reason && reason_size) snprintf(reason, reason_size,
-            "An Android package requires a stock library disc with a valid source path.");
+            "ANDROID_IMPORT_NO_BUILD: An Android package requires a stock library disc with a valid "
+            "source path.");
         return false;
     }
     return (replace ? nk_title_manifest_replace_android_package
@@ -1736,6 +1751,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.resolution_scale = 1;
     session->config.present_scaling = NK_PRESENT_SCALING_SHARP;
     session->config.present_upscale = NK_PRESENT_UPSCALE_OFF;
+    session->config.movie_upscale = NK_MOVIE_UPSCALE_OFF;
     session->config.low_latency = false;
     session->config.hdr_nits = 0;
     session->config.fast_forward_speed = 3;
@@ -1750,6 +1766,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.ace_report_path[0] = '\0';
     snprintf(session->config.nickname, sizeof(session->config.nickname), "%s", NK_NICKNAME_DEFAULT);
     session->config.online_play_port_offset = NK_RELAY_PORT_OFFSET;
+    session->config.adhoc_cross_play = true;
 
     NkRuntimePackageInfo package_info;
     char package_error[1024] = "";
@@ -2139,6 +2156,26 @@ NkResult nk_launch_prepare_session_with_declarations(
     return NK_OK;
 }
 
+/* The build an online or Local play room compares (#4952): 16 hex digits of the SHA-256 of the package's build
+   identity, the four values that say which Nakagawa built it, so PC and Android packages of one
+   version agree. "unknown" for a game that is no package or whose package does not record them. */
+static void launch_adhoc_build(const NkLaunchSession *session, char out[17]) {
+    NkPackageBuildIdentity built;
+    NkSha256 ctx;
+    uint8_t digest[32];
+    snprintf(out, 17u, "unknown");
+    if (!session->package_launch ||
+        !nk_title_manifest_aot_package_build_identity(session->package_root, session->disc_id,
+                                                      session->enhancement_package_id, &built)) return;
+    nk_sha256_init(&ctx);
+    nk_sha256_update(&ctx, (const uint8_t *)built.runtime_source_digest, 64u);
+    nk_sha256_update(&ctx, (const uint8_t *)built.analyzer_sha256, 64u);
+    nk_sha256_update(&ctx, (const uint8_t *)built.codegen_sha256, 64u);
+    nk_sha256_update(&ctx, (const uint8_t *)built.planner_sha256, 64u);
+    nk_sha256_finish(&ctx, digest);
+    for (size_t i = 0u; i < 8u; i++) snprintf(out + 2u * i, 3u, "%02x", (unsigned)digest[i]);
+}
+
 /* The package owns its runtime. Separate a single complete Automatic token
    from the v1 line so runtimes that only know load=off/fast keep the other parts. */
 static const char k_ace_auto_field[] = ";load=auto";
@@ -2450,22 +2487,21 @@ static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session
     return NK_MEMSTICK_SHARED_REFUSED;
 }
 
-/* The frozen plan's copy, one group at a time, with the step callback before each group and once
-   after the last, then the promotion. When `restart` is given and the first check of this copy finds the old folders no
-   longer as the plan froze them, it asks for one restart instead of refusing. */
-static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
-                                                const NkMemstickPaths *paths, bool *restart) {
+/* Copy one group at a time, with the step callback before each group and once after the last.
+   `run` remembers what it has verified, so a step reads only the save it copies (#3511). */
+static NkMemstickSharedResult launch_stick_copy_groups(NkLaunchSession *session,
+                                                       const NkMemstickPaths *paths,
+                                                       NkMemstickMoveRun *run, bool *restart) {
     for (bool first = true;; first = false) {
         size_t done = 0u, total = 0u;
-        (void)nk_memstick_savedata_move_progress(paths->saves, &done, &total);
+        nk_memstick_savedata_move_run_progress(run, &done, &total);
         if (session->stick_move_step &&
             !session->stick_move_step(session->stick_move_context, done, total)) {
             snprintf(session->last_error, sizeof(session->last_error), "SAVES_MOVE_CANCELLED");
             return NK_MEMSTICK_SHARED_REFUSED;
         }
         bool complete = false;
-        NkMemstickCollisionResult result = nk_memstick_savedata_move_resume(paths->saves, 1u,
-                                                                            &complete);
+        NkMemstickCollisionResult result = nk_memstick_savedata_move_run_step(run, 1u, &complete);
         if (result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING ||
             result == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE) {
             if (first && restart) {
@@ -2486,16 +2522,33 @@ static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
         if (complete) {
             /* A Cancel pressed while the last group copied is honoured here, before the
                promotion: the copy stays logged as done and the next start promotes it. */
-            (void)nk_memstick_savedata_move_progress(paths->saves, &done, &total);
+            nk_memstick_savedata_move_run_progress(run, &done, &total);
             if (session->stick_move_step &&
                 !session->stick_move_step(session->stick_move_context, done, total)) {
                 snprintf(session->last_error, sizeof(session->last_error),
                          "SAVES_MOVE_CANCELLED");
                 return NK_MEMSTICK_SHARED_REFUSED;
             }
-            break;
+            return NK_MEMSTICK_SHARED_READY;
         }
     }
+}
+
+/* The frozen plan's copy, then the promotion. When `restart` is given and the first check of
+   this copy finds the old folders no longer as the plan froze them, it asks for one restart
+   instead of refusing. */
+static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
+                                                const NkMemstickPaths *paths, bool *restart) {
+    NkMemstickMoveRun *run = NULL;
+    NkMemstickCollisionResult opened = nk_memstick_savedata_move_run_open(paths->saves, &run);
+    if (opened != NK_MEMSTICK_COLLISION_COPIED) {
+        snprintf(session->last_error, sizeof(session->last_error), "SAVES_NOT_MOVED: %s",
+                 launch_stick_copy_code(opened));
+        return NK_MEMSTICK_SHARED_REFUSED;
+    }
+    NkMemstickSharedResult copied = launch_stick_copy_groups(session, paths, run, restart);
+    nk_memstick_savedata_move_run_close(run);
+    if (copied != NK_MEMSTICK_SHARED_READY) return copied;
     NkMemstickSharedResult promoted = nk_memstick_prepare_shared(
         paths->saves, NULL, launch_stick_written_by(session), session->last_error,
         sizeof(session->last_error));
@@ -2712,10 +2765,10 @@ static bool launch_is_authentic(const NkLaunchSession *session) {
 #define LAUNCH_RELAY_LINE_SEARCH_BYTES NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES
 /* The pipe is polled this often, so a stop request is seen. */
 #define LAUNCH_RELAY_POLL_MS 50u
-/* The marker line, the BOOT_EVENT lines after it and their newlines. */
+/* The marker line, the BOOT_EVENT lines and the problem marks after it, and their newlines. */
 #define LAUNCH_RELAY_MARKER_MAX 512u
 #define LAUNCH_RELAY_GAP_MAX \
-    (LAUNCH_RELAY_MARKER_MAX + NK_LAUNCH_RUN_LOG_GAP_EVENTS * (NK_LAUNCH_OUTPUT_LINE_MAX + 1u))
+    (LAUNCH_RELAY_MARKER_MAX + 2u * NK_LAUNCH_RUN_LOG_GAP_EVENTS * (NK_LAUNCH_OUTPUT_LINE_MAX + 1u))
 
 /* What the bound needs: a cut leaves the head, the gap, a tail that may run to the next line
    start, and the next write, all within the limit, with room to spare. */
@@ -2725,6 +2778,8 @@ typedef char launch_relay_bound_fits[
      NK_LAUNCH_RUN_LOG_MAX_BYTES) ? 1 : -1];
 
 static const char k_launch_event_prefix[] = "BOOT_EVENT ";
+/* A problem mark of the pause menu (pause_mark_write in src/rt/gui.c, #3404). */
+#define LAUNCH_RUN_LOG_MARK_PREFIX "SR_MARK: "
 
 typedef struct {
     size_t length;
@@ -2759,6 +2814,7 @@ struct NkOutputRelay {
     uint64_t events_dropped;   /* the BOOT_EVENT lines in left-out bytes, every cut together */
     uint64_t events_left_out;  /* of those, the ones not kept after the marker */
     LaunchEventRing gap;       /* the last of them, which follow the marker */
+    LaunchEventRing marks;     /* the last problem marks in left-out bytes, which follow those */
     LaunchEventLine left_out_line;  /* launch_relay_drop_events' line */
     int write_error;
     int read_error;
@@ -2870,6 +2926,10 @@ static bool launch_relay_drop_events(NkOutputRelay *relay, uint64_t from, uint64
                 memcmp(line->text, k_launch_event_prefix, prefix) == 0) {
                 relay->events_dropped++;
                 if (!too_long) launch_ring_push(&relay->gap, line->text, line->length);
+            } else if (!skip && !too_long && line->length >= sizeof(LAUNCH_RUN_LOG_MARK_PREFIX) - 1u &&
+                       memcmp(line->text, LAUNCH_RUN_LOG_MARK_PREFIX,
+                              sizeof(LAUNCH_RUN_LOG_MARK_PREFIX) - 1u) == 0) {
+                launch_ring_push(&relay->marks, line->text, line->length);
             }
             line->length = 0u;
             skip = too_long = false;
@@ -2953,8 +3013,9 @@ static bool launch_relay_cut(NkOutputRelay *relay) {
     uint64_t at = relay->head_end;
     if (!launch_relay_write_at(relay, at, marker, (size_t)written)) return false;
     at += (uint64_t)written;
-    for (unsigned i = 0u; i < relay->gap.count; i++) {
-        const LaunchEventLine *line = launch_ring_at(&relay->gap, i);
+    for (unsigned i = 0u; i < relay->gap.count + relay->marks.count; i++) {
+        const LaunchEventLine *line = i < relay->gap.count
+            ? launch_ring_at(&relay->gap, i) : launch_ring_at(&relay->marks, i - relay->gap.count);
         if (!launch_relay_write_at(relay, at, line->text, line->length) ||
             !launch_relay_write_at(relay, at + line->length, "\n", 1u)) return false;
         at += line->length + 1u;
@@ -3038,8 +3099,9 @@ static void launch_relay_line_done(NkOutputRelay *relay) {
     if (relay->line_length > 0u && relay->line[relay->line_length - 1u] == '\r') relay->line_length--;
     relay->line[relay->line_length] = '\0';
     /* A runtime's refusal before the first frame is a named line of its own, not an event. */
-    if (!relay->line_too_long && (strstr(relay->line, "BOOT_EVENT") != NULL ||
-                                  strstr(relay->line, "SEMANTIC_BOUNDARY: ") != NULL)) {
+    if (!relay->line_too_long && !nk_run_log_line_is_mark(relay->line) &&
+        (strstr(relay->line, "BOOT_EVENT") != NULL ||
+         strstr(relay->line, "SEMANTIC_BOUNDARY: ") != NULL)) {
         nk_platform_mutex_lock(relay->mutex);
         launch_relay_queue_line(relay, relay->line, relay->line_length);
         nk_platform_mutex_unlock(relay->mutex);
@@ -3478,10 +3540,13 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_adhoc_server[sizeof(session->config.online_play_server) + 24];
     char env_adhoc_offset[32];
     char env_adhoc_off_file[NK_MAX_PATH + 32];
+    char env_offline_file[NK_OFFLINE_FILE_MAX + 32u];
     char env_local_play_host[sizeof(session->config.local_play_host) + 24];
+    char env_adhoc_build[40];
     char env_guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX + 32u];
     char env_cheats_file[NK_MAX_PATH + 24];
     char env_cheats_choices[NK_MAX_PATH + 24];
+    char env_record[NK_MAX_PATH + 16];
     char sep = nk_platform_path_separator();
 
     if (!memchr(session->config.guest_memory_channel, '\0',
@@ -3622,18 +3687,18 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     envp[env_count++] = env_ge;
     envp[env_count++] = env_scale;
     envp[env_count++] = env_present_scaling;
-    /* The presentation upscaler is set from the chosen mode, never inherited: an authentic session
-       (no enhanced build, Ace Mode off) always runs it off (docs/ENHANCEMENT_CONTRACT.md section
-       10.1); an enhanced or Ace Mode session follows the setting. */
+    /* The presentation and the movie upscaler are set from the chosen mode, never inherited: an
+       authentic session (no enhanced build, Ace Mode off) always runs them off
+       (docs/ENHANCEMENT_CONTRACT.md section 10.1); an enhanced or Ace Mode session follows the settings. */
     {
         const char *ace_line = session->config.ace_spec[0] ? session->config.ace_spec : "off";
         bool authentic = !session->enhancement_package_id[0] && strcmp(ace_line, "off") == 0;
         envp[env_count++] = !authentic && session->config.present_upscale == NK_PRESENT_UPSCALE_FSR1
                                 ? "SR_PRESENT_UPSCALE=fsr1" : "SR_PRESENT_UPSCALE=off";
-        /* The movie upscaler (SR_MOVIE_UPSCALE) has no setting: an authentic session runs it off
-           whatever the environment says, and an enhanced or Ace Mode session keeps the
-           inherited value. */
-        if (authentic) envp[env_count++] = "SR_MOVIE_UPSCALE=off";
+        const int movie = authentic ? NK_MOVIE_UPSCALE_OFF : session->config.movie_upscale;
+        envp[env_count++] = movie == NK_MOVIE_UPSCALE_ANIME4K ? "SR_MOVIE_UPSCALE=anime4k"
+                          : movie == NK_MOVIE_UPSCALE_FSR1    ? "SR_MOVIE_UPSCALE=fsr1"
+                                                              : "SR_MOVIE_UPSCALE=off";
         /* HDR output (#2298) and low latency (#2299) are Enhanced parts too: the same rule. One
            inherited value is kept, with the part on or off: SR_LOW_LATENCY=measure, which has no
            setting and only counts the queued frames (docs/SETUP.md). */
@@ -3682,14 +3747,28 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     /* Likewise developer mode (#314): the game's developer HUD and pause pages follow the
        launcher's setting, never an inherited value. */
     envp[env_count++] = session->config.developer_mode ? "SR_DEVELOPER_MODE=1" : "SR_DEVELOPER_MODE=0";
+    /* Go offline (#4959): the switch's file, which the game's nk_offline() looks for itself, so it
+       leaves also when another launcher turns the switch on. Always exported, so an inherited name
+       never counts. */
+    snprintf(env_offline_file, sizeof(env_offline_file), "SR_OFFLINE_FILE=%s", nk_offline_file());
+    envp[env_count++] = env_offline_file;
     /* Online ad hoc play (#1139): off unless opted in with a syntactically valid server spec,
        always exported so an inherited value can never opt a launch in. */
     {
-        bool adhoc_ok = session->config.online_play &&
+        bool adhoc_ok = !session->config.offline && session->config.online_play &&
                         session->config.online_play_port_offset <= 65535u &&
                         nk_adhoc_relay_parse_server(session->config.online_play_server,
                                                     NULL, 0u, NULL, NULL);
-        char off_path[NK_MAX_PATH];
+        char off_path[NK_MAX_PATH + sizeof(".online-off")];
+        /* With the switch off, a package built before it would let in those the player keeps out. It
+           is not started that way. */
+        if (adhoc_ok && !session->config.adhoc_cross_play &&
+            !launch_runtime_reads_cross_play(session->executable_path)) {
+            snprintf(session->last_error, sizeof(session->last_error),
+                     "\"Play with PSP and PPSSPP players\" is off, but this game's package was built before "
+                     "that switch existed and would ignore it. Rebuild the package, or turn the switch on.");
+            return NK_ERROR_GENERIC;
+        }
         snprintf(env_adhoc_enabled, sizeof(env_adhoc_enabled), "SR_ADHOC_ENABLED=%s",
                  adhoc_ok ? "1" : "0");
         snprintf(env_adhoc_server, sizeof(env_adhoc_server), "SR_ADHOC_SERVER=%s",
@@ -3726,6 +3805,15 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         envp[env_count++] = env_adhoc_offset;
         envp[env_count++] = env_adhoc_off_file;
         envp[env_count++] = env_local_play_host;
+        char build[17] = "";
+        if (adhoc_ok) launch_adhoc_build(session, build);
+        snprintf(env_adhoc_build, sizeof(env_adhoc_build), "SR_ADHOC_BUILD=%s", build);
+        envp[env_count++] = env_adhoc_build;
+        envp[env_count++] = adhoc_ok && session->config.adhoc_room_tag ? "SR_ADHOC_ROOM_TAG=1"
+                                                                       : "SR_ADHOC_ROOM_TAG=0";
+        envp[env_count++] = !adhoc_ok ? "SR_ADHOC_CROSS_PLAY="
+                            : session->config.adhoc_cross_play ? "SR_ADHOC_CROSS_PLAY=1"
+                                                               : "SR_ADHOC_CROSS_PLAY=0";
     }
     envp[env_count++] = session->config.render_scale_not_kept ? "SR_RENDER_SCALE_NOT_KEPT=1"
                                                               : "SR_RENDER_SCALE_NOT_KEPT=0";
@@ -3887,6 +3975,28 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         envp[env_count++] = env_cheats_file;
         snprintf(env_cheats_choices, sizeof(env_cheats_choices), "SR_CHEATS_CHOICES=%s", cheats_choices);
         envp[env_count++] = env_cheats_choices;
+    }
+    /* Record this run while a person plays it (#4969, src/rt/replay_checkpoint.h). A checkpoint
+       hashes all of the game's memory, which holds the game up for a moment, so it is taken once
+       a minute. The other recording modes refuse to share a run with it: an inherited one is
+       cleared. With no recording nothing here is exported, and a developer's own SR_RECORD in the
+       launcher's environment works as before. */
+    if (session->config.record_path[0]) {
+        if (session->config.cheats || session->config.online_play ||
+            session->config.headless_accept_presented_frames > 0u) {
+            snprintf(session->last_error, sizeof(session->last_error),
+                     "A recorded run needs cheats and online play off, and is never an acceptance checkpoint.");
+            return NK_ERROR_GENERIC;
+        }
+        snprintf(env_record, sizeof(env_record), "SR_RECORD=%s", session->config.record_path);
+        envp[env_count++] = env_record;
+        envp[env_count++] = "SR_RECORD_PLAYED=1";
+        envp[env_count++] = "SR_DETERMINISTIC_CLOCK=1";
+        envp[env_count++] = "SR_REPLAY_CHECKPOINT_EVERY=3600";
+        envp[env_count++] = "SR_REPLAY";
+        envp[env_count++] = "SR_SAVESTATE_DIR";
+        envp[env_count++] = "SR_SAVESTATE_AT";
+        envp[env_count++] = "SR_LOADSTATE";
     }
     /* What the pause overlay shows and draws with, beside the game's name (SR_GAME_TITLE
      * below): the disc ID and the player's folder for the UI fonts. Always exported, so an
@@ -4246,22 +4356,29 @@ int nk_launch_wait_status(NkLaunchSession *session, int timeout_ms, bool *timed_
     return code;
 }
 
-void nk_launch_stop(NkLaunchSession *session) {
-    if (!session) return;
+bool nk_launch_stop(NkLaunchSession *session) {
+    if (!session) return true;
     if (session->is_running && session->stop_pending) {
-        if (nk_launch_is_running(session)) return;
+        if (nk_launch_is_running(session)) return false;
     } else if (session->is_running) {
         nk_platform_terminate_process(&session->process);
         if (session->process.is_active) {
+            /* It may still write its save: keep the handle that follows it and the stick lock. */
             fprintf(stderr, "[LAUNCH] Stop: the game's process %d had not ended after it was "
                             "stopped; it may still be writing\n", session->process.process_id);
             session->stop_pending = true;
-            return;
+            return false;
         }
         launch_child_ended(session, nk_platform_wait_process(&session->process, 0));
     }
     nk_platform_close_process(&session->process);
     launch_stick_give_back(session);
+    return true;
+}
+
+bool nk_launch_stop_again(NkLaunchSession *session) {
+    if (session) session->stop_pending = false;
+    return nk_launch_stop(session);
 }
 
 static bool launch_run_log_disc_id_ok(const char *disc_id) {
@@ -4357,6 +4474,65 @@ static bool launch_run_log_recover(const char *last, const char *prev, const cha
     return ok;
 }
 
+/* The problem marks of a run's cut part (LAUNCH_RUN_LOG_MARK_PREFIX). */
+typedef struct {
+    uint64_t count;                                     /* all of them; the last ones are kept */
+    size_t length[NK_LAUNCH_RUN_LOG_MARKS_MAX];
+    char line[NK_LAUNCH_RUN_LOG_MARKS_MAX][160];        /* whole lines, their line end included */
+} LaunchRunLogMarks;
+
+/* Read the first `cut` bytes of a run, which end with a whole line, for its mark lines. A line
+   too long to be a mark is passed over. False when the run cannot be read. */
+static bool launch_run_log_read_marks(FILE *in, uint64_t cut, LaunchRunLogMarks *marks) {
+    const size_t prefix = sizeof(LAUNCH_RUN_LOG_MARK_PREFIX) - 1u;
+    const size_t line_max = sizeof(marks->line[0]);
+    char buffer[16384];
+    char line[sizeof(marks->line[0])];
+    size_t used = 0; /* of the line read so far; line_max + 1 once it is too long */
+    marks->count = 0;
+    if (nk_fseek64(in, 0, SEEK_SET) != 0) return false;
+    while (cut > 0) {
+        size_t want = cut < sizeof(buffer) ? (size_t)cut : sizeof(buffer);
+        size_t got = fread(buffer, 1, want, in);
+        if (got == 0) return false;
+        cut -= got;
+        for (size_t at = 0; at < got;) {
+            const char *end = (const char *)memchr(buffer + at, '\n', got - at);
+            size_t length = end ? (size_t)(end - (buffer + at)) + 1u : got - at;
+            if (used <= line_max && length <= line_max - used) {
+                memcpy(line + used, buffer + at, length);
+                used += length;
+            } else {
+                used = line_max + 1u;
+            }
+            at += length;
+            if (!end) break;
+            if (used <= line_max && used > prefix &&
+                memcmp(line, LAUNCH_RUN_LOG_MARK_PREFIX, prefix) == 0) {
+                size_t slot = (size_t)(marks->count++ % NK_LAUNCH_RUN_LOG_MARKS_MAX);
+                memcpy(marks->line[slot], line, used);
+                marks->length[slot] = used;
+            }
+            used = 0;
+        }
+    }
+    return true;
+}
+
+/* Write the marks launch_run_log_read_marks found, oldest first, after a line that counts them. */
+static bool launch_run_log_write_marks(FILE *out, const LaunchRunLogMarks *marks) {
+    uint64_t kept = marks->count < NK_LAUNCH_RUN_LOG_MARKS_MAX ? marks->count
+                                                               : NK_LAUNCH_RUN_LOG_MARKS_MAX;
+    if (kept == 0) return true;
+    if (fprintf(out, "[nakagawa] problem marks in the cut part: %llu; the last %llu are kept here\n",
+                (unsigned long long)marks->count, (unsigned long long)kept) <= 0) return false;
+    for (uint64_t i = marks->count - kept; i < marks->count; ++i) {
+        size_t slot = (size_t)(i % NK_LAUNCH_RUN_LOG_MARKS_MAX);
+        if (fwrite(marks->line[slot], 1, marks->length[slot], out) != marks->length[slot]) return false;
+    }
+    return true;
+}
+
 /* The keep itself, with the game's log lock held. */
 static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_bytes,
                                        const char *last, const char *prev, const char *part,
@@ -4381,6 +4557,15 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
             if (ch == '\n') break;
         }
     }
+    /* The pause menu told the player that the problem report lists each mark, so the marks of the
+       cut part are kept. */
+    LaunchRunLogMarks marks;
+    marks.count = 0;
+    if (cut > 0 && (!launch_run_log_read_marks(in, cut, &marks) ||
+                    nk_fseek64(in, (int64_t)cut, SEEK_SET) != 0)) {
+        fclose(in);
+        return false;
+    }
     /* Only the lock holder writes the staging file (no released build opens this name), so a
        file there is one a stopped keep left; it is replaced, and never kept as a log. */
     FILE *out = nk_fopen_utf8(part, "wb");
@@ -4388,7 +4573,8 @@ static bool launch_run_log_keep_locked(const char *events_path, uint64_t max_byt
     if (ok && cut > 0) {
         ok = fprintf(out, "[nakagawa] the first %llu bytes of this run were cut; "
                           "the last %llu bytes are kept\n",
-                     (unsigned long long)cut, (unsigned long long)((uint64_t)size - cut)) > 0;
+                     (unsigned long long)cut, (unsigned long long)((uint64_t)size - cut)) > 0 &&
+             launch_run_log_write_marks(out, &marks);
     }
     char buffer[16384];
     size_t got;

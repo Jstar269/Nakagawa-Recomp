@@ -58,6 +58,8 @@ EVENT_KIND_NAMES = {
     35: "service-return",
     36: "service-thread-end",
     37: "media-caption",
+    38: "problem-mark",
+    39: "graphics-lost",
 }
 
 # SR_FLIGHT_KIND_NAN_ORIGIN (issue #320): arg1 packs domain (bits 0-7), result class
@@ -309,7 +311,7 @@ def _kind_class(kind: int) -> str | None:
         return "media"
     if 20 <= kind <= 27:
         return "ge"
-    if kind in (28, 29):
+    if kind in (28, 29, 38, 39):
         return "present"
     if kind == WATCH_CHANGE_KIND:
         return WATCH_CHANGE_CLASS

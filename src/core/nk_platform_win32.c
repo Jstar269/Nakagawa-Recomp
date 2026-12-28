@@ -19,6 +19,7 @@
 #include <wincred.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <tlhelp32.h>   /* the process list: what a stopped program started outside its job */
 #include <objbase.h>
 #include <ctype.h>
 #include <fcntl.h>
@@ -537,6 +538,34 @@ bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
     return true;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static char s_test_broken_listing[256];
+
+void nk_platform_test_break_listing(const char *folder_name) {
+    snprintf(s_test_broken_listing, sizeof(s_test_broken_listing), "%s",
+             folder_name ? folder_name : "");
+}
+
+static bool test_listing_breaks(const char *dir, size_t listed) {
+    const char *name = strrchr(dir, '\\');
+    if (!listed || !s_test_broken_listing[0] || !name ||
+        strcmp(name + 1, s_test_broken_listing) != 0) return false;
+    SetLastError(ERROR_READ_FAULT);
+    return true;
+}
+#endif
+
+/* FindNextFileW: false at the end with ERROR_NO_MORE_FILES, or with the read error. */
+static bool listing_next(HANDLE find, WIN32_FIND_DATAW *data, const char *dir, size_t listed) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (test_listing_breaks(dir, listed)) return false;
+#else
+    (void)dir;
+    (void)listed;
+#endif
+    return FindNextFileW(find, data) != 0;
+}
+
 /* Count or report skipped entries only for strict walks. */
 static bool win32_list_dir(const char *dir, NkDirEntryFn fn, void *ctx, size_t *skipped,
                           NkDirFileFn skipped_name) {
@@ -562,10 +591,12 @@ static bool win32_list_dir(const char *dir, NkDirEntryFn fn, void *ctx, size_t *
                 ok = GetLastError() == ERROR_FILE_NOT_FOUND;
             } else {
                 bool stopped = false;
+                size_t listed = 0u;
                 ok = true;
                 do {
                     if (wcscmp(data.cFileName, L".") == 0 ||
                         wcscmp(data.cFileName, L"..") == 0) continue;
+                    ++listed;
                     const bool usable = !(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
                                         (!strict || !(data.dwFileAttributes & cloud));
                     if (!usable) {
@@ -589,7 +620,7 @@ static bool win32_list_dir(const char *dir, NkDirEntryFn fn, void *ctx, size_t *
                         stopped = true;
                         break;
                     }
-                } while (FindNextFileW(find, &data));
+                } while (listing_next(find, &data, dir, listed));
                 if (strict && !stopped && GetLastError() != ERROR_NO_MORE_FILES) ok = false;
                 FindClose(find);
             }
@@ -707,6 +738,8 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                     name_bytes = info->FileNameLength;
                     tag = info->ReparsePointTag;
                     end = info->EndOfFile.QuadPart;
+                    entry.written = (uint64_t)info->LastWriteTime.QuadPart;
+                    entry.changed = (uint64_t)info->ChangeTime.QuadPart;
                     wide = info->FileName;
                     memcpy(&entry.id_low, info->FileId.Identifier, 8u);
                     memcpy(&entry.id_high, info->FileId.Identifier + 8, 8u);
@@ -727,6 +760,8 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                     /* EaSize holds the reparse tag of a reparse point (MS-FSCC 2.4.17). */
                     tag = info->EaSize;
                     end = info->EndOfFile.QuadPart;
+                    entry.written = (uint64_t)info->LastWriteTime.QuadPart;
+                    entry.changed = (uint64_t)info->ChangeTime.QuadPart;
                     wide = info->FileName;
                     entry.id_low = (uint64_t)info->FileId.QuadPart;
                 }
@@ -772,6 +807,13 @@ bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn sk
                         stopped = true;
                         break;
                     }
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+                    if (test_listing_breaks(dir, 1u)) {
+                        ok = false;
+                        stopped = true;
+                        break;
+                    }
+#endif
                 }
                 if (next == 0u) break;
                 offset += next;
@@ -796,8 +838,10 @@ typedef struct {
     bool ok;
 } TreeTallyWalk;
 
+/* A sum past 64 bits fails the walk: every total made of these names then fits too. */
 static bool tree_tally_add(NkTreeTally *tally, const NkTreeName *name) {
     if (tally->stop && tally->stop(tally->stop_ctx)) return false;
+    if (name->bytes > UINT64_MAX - tally->name_bytes) return false;
     if (tally->count == tally->capacity) {
         size_t capacity = tally->capacity ? tally->capacity * 2u : 256u;
         NkTreeName *grown = (NkTreeName *)realloc(tally->names, capacity * sizeof(*grown));
@@ -833,6 +877,29 @@ static bool tree_tally_links(TreeTallyWalk *w, uint32_t *links) {
     CloseHandle(handle);
     if (ok) *links = info.nNumberOfLinks;
     return ok != 0;
+}
+
+/* A file that is a walk's top has no listing to give its identity: the same volume and file ID
+   (128 bits where the file system has them) come from the file. It keeps none, and counts as a
+   file of its own, when it cannot be opened. */
+static void tree_tally_identify(const WCHAR *path, NkTreeName *name) {
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_ID_INFO id;
+    HANDLE handle = CreateFileW(path, FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (handle == INVALID_HANDLE_VALUE) return;
+    if (GetFileInformationByHandle(handle, &info)) {
+        name->id_low = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+        if (GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id))) {
+            memcpy(&name->id_low, id.FileId.Identifier, 8u);
+            memcpy(&name->id_high, id.FileId.Identifier + 8, 8u);
+        }
+        if (name->id_low | name->id_high) name->volume = info.dwVolumeSerialNumber;
+        name->links = info.nNumberOfLinks;
+    }
+    CloseHandle(handle);
 }
 
 static bool tree_tally_entry(const NkDirSizedEntry *entry, void *ctx) {
@@ -884,6 +951,7 @@ bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *sk
     }
     if (kind == NK_ENTRY_FILE) {
         NkTreeName name = {0u, 0u, 0u, size, 0u, walk};
+        if (tally->want_links) tree_tally_identify(tree.path, &name);
         ok = tree_tally_add(tally, &name);
     } else if (kind == NK_ENTRY_DIRECTORY) {
         w.tally = tally;
@@ -2575,10 +2643,13 @@ bool nk_platform_path_is_tool_in_dir(const char *dir, const char *path) {
     return false;
 }
 
+static void win32_process_force_again(NkProcessHandle *process);
+
 bool nk_platform_is_process_running(NkProcessHandle *process) {
     if (!process || !process->native_handle || !process->is_active) return false;
     DWORD res = WaitForSingleObject((HANDLE)process->native_handle, 0);
     if (res == WAIT_TIMEOUT) {
+        win32_process_force_again(process);
         return true;
     }
     process->is_active = false;
@@ -2865,18 +2936,188 @@ bool nk_platform_file_clock_past(uint64_t changed) {
     return false;
 }
 
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+static int s_test_unstoppable;
+
+void nk_platform_test_set_unstoppable(int process_id) {
+    s_test_unstoppable = process_id;
+}
+#endif
+
+/* Whether a test has named this child as one the host does not end (nk_platform.h). */
+static bool win32_process_end_left_out(const NkProcessHandle *process) {
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+    return s_test_unstoppable > 0 && s_test_unstoppable == process->process_id;
+#else
+    (void)process;
+    return false;
+#endif
+}
+
+/* ---- What a stop reaches ---------------------------------------------------------------------
+ *
+ * Windows has no request to end a program that a program without a window must honour, so a
+ * stop is the forced close at once, as it always was here. It goes to
+ *   - the job: the game was put in it before its first instruction ran, so it holds the game
+ *     and every process the game started, whatever started them in between and whether the
+ *     one that started them still runs;
+ *   - the process itself, through the handle that follows it. A handle that may not end it
+ *     (ERROR_ACCESS_DENIED) is opened again by the process's number, with that right, once
+ *     the process that has the number was created at the same instant as the handle's: the
+ *     same process, never a later owner of the number;
+ *   - the processes it started outside the job, and theirs (a handle that has no job; a
+ *     process that started others before it was put in the job): win32_process_kin.
+ * None of it needs the program's help: a program whose window does not answer, one that is
+ * suspended and one that waits in the system's own crash dialog end the same way. */
+
+static bool win32_process_created(HANDLE process, FILETIME *created) {
+    FILETIME exited, kernel, user;
+    return GetProcessTimes(process, created, &exited, &kernel, &user) != 0;
+}
+
+/* The process by its number, with the right to end it. NULL unless the process that has the
+   number now is the one the handle follows: the creation times are the same. */
+static HANDLE win32_process_reopen(const NkProcessHandle *process) {
+    FILETIME ours, theirs;
+    if (process->process_id <= 0 ||
+        !win32_process_created((HANDLE)process->native_handle, &ours)) return NULL;
+    HANDLE again = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                               (DWORD)process->process_id);
+    if (!again) return NULL;
+    if (!win32_process_created(again, &theirs) || CompareFileTime(&ours, &theirs) != 0) {
+        CloseHandle(again);
+        return NULL;
+    }
+    return again;
+}
+
+/* The forced close itself, without a wait and without a look at the process list: the job
+   and the process. */
+static void win32_process_force(NkProcessHandle *process) {
+    if (win32_process_end_left_out(process)) return;
+    if (process->job_handle) TerminateJobObject((HANDLE)process->job_handle, 1);
+    HANDLE own = (HANDLE)process->native_handle;
+    if (!own || TerminateProcess(own, 1) || GetLastError() != ERROR_ACCESS_DENIED) return;
+    /* Refused: the handle may not end it, or it is ending already. */
+    if (WaitForSingleObject(own, 0) != WAIT_TIMEOUT) return;
+    HANDLE again = win32_process_reopen(process);
+    if (!again) return;
+    TerminateProcess(again, 1);
+    CloseHandle(again);
+}
+
+/* A process the stopped one started, or one of theirs. */
+typedef struct {
+    DWORD id;
+    HANDLE handle;
+    FILETIME created;
+    bool confirmed;
+} Win32Kin;
+
+#define WIN32_KIN_MAX 64u
+#define WIN32_KIN_ROUNDS 8
+
+/* Opens the processes the stopped one started, and theirs, with the right to end them, and
+   returns how many. A process list names a process's parent by number only, and a number is
+   given out again once its process is gone, so a process counts only when
+   - its parent is the stopped process or one already held here: an open handle keeps its
+     process's number from being given out, so that number names the parent itself;
+   - it was created no earlier than that parent; and
+   - a list read after its own handle was opened still names it with that parent: from the
+     open on, its number is its own too.
+   One or more passes over the process list, so only a stop that waits anyway calls it. */
+static size_t win32_process_kin(const NkProcessHandle *process, Win32Kin *kin, size_t capacity) {
+    FILETIME root_created;
+    const DWORD root = (DWORD)process->process_id, self = GetCurrentProcessId();
+    size_t count = 0;
+    /* The number is the stopped process's own only as its handle says so. */
+    if (process->process_id <= 0 || !process->native_handle ||
+        GetProcessId((HANDLE)process->native_handle) != root ||
+        !win32_process_created((HANDLE)process->native_handle, &root_created)) return 0;
+    for (int round = 0; round < WIN32_KIN_ROUNDS; round++) {
+        HANDLE list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (list == INVALID_HANDLE_VALUE) break;
+        bool changed = false;
+        PROCESSENTRY32W entry;
+        memset(&entry, 0, sizeof(entry));
+        entry.dwSize = sizeof(entry);
+        for (BOOL more = Process32FirstW(list, &entry); more; more = Process32NextW(list, &entry)) {
+            const DWORD id = entry.th32ProcessID;
+            if (id == 0 || id == root || id == self) continue;
+            const FILETIME *parent_created = entry.th32ParentProcessID == root ? &root_created : NULL;
+            Win32Kin *held = NULL;
+            for (size_t i = 0; i < count; i++) {
+                if (kin[i].confirmed && kin[i].id == entry.th32ParentProcessID) {
+                    parent_created = &kin[i].created;
+                }
+                if (kin[i].id == id) held = &kin[i];
+            }
+            if (!parent_created) continue;
+            if (held) {
+                if (!held->confirmed && CompareFileTime(&held->created, parent_created) >= 0) {
+                    held->confirmed = true;
+                    changed = true;
+                }
+                continue;
+            }
+            if (count == capacity) continue;
+            HANDLE opened = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                        FALSE, id);
+            if (!opened) continue;
+            if (!win32_process_created(opened, &kin[count].created)) {
+                CloseHandle(opened);
+                continue;
+            }
+            kin[count].id = id;
+            kin[count].handle = opened;
+            kin[count].confirmed = false;
+            count++;
+            changed = true;
+        }
+        CloseHandle(list);
+        if (!changed) break;
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (kin[i].confirmed) kin[kept++] = kin[i];
+        else CloseHandle(kin[i].handle);
+    }
+    return kept;
+}
+
+/* The forced close again, for a process that was asked to end and that the look just before
+   this call still saw running. About once a second, and never with a wait (nk_platform.h).
+   The job and the process go by their handles, which name them whatever their numbers. */
+static void win32_process_force_again(NkProcessHandle *process) {
+    if (!process->stop_requested) return;
+    const uint64_t now = (uint64_t)GetTickCount64();
+    if (now - process->stop_forced_ms < NK_PLATFORM_FORCE_AGAIN_MS) return;
+    process->stop_forced_ms = now;
+    win32_process_force(process);
+}
+
 void nk_platform_terminate_process(NkProcessHandle *process) {
     if (!process) return;
-    if (process->job_handle) {
-        TerminateJobObject((HANDLE)process->job_handle, 1);
+    /* From here on a look that still sees the process forces its end again. */
+    process->stop_requested = true;
+    if (!win32_process_end_left_out(process)) {
+        /* Held before anything ends, while the list still shows who started whom. */
+        Win32Kin kin[WIN32_KIN_MAX];
+        const size_t kin_count = win32_process_kin(process, kin, WIN32_KIN_MAX);
+        win32_process_force(process);
+        for (size_t i = 0; i < kin_count; i++) {
+            TerminateProcess(kin[i].handle, 1);   /* one the job held is ending already */
+            CloseHandle(kin[i].handle);
+        }
     }
     if (process->native_handle) {
-        TerminateProcess((HANDLE)process->native_handle, 1);
         /* TerminateProcess only starts the end; wait for it, as the POSIX backend reaps
            its child, so the caller never goes on while it may still be writing. */
         if (WaitForSingleObject((HANDLE)process->native_handle,
                                 NK_PLATFORM_TERMINATE_WAIT_MS) != WAIT_OBJECT_0) {
             process->is_active = true;
+            /* The next forced close is a second after this wait, not after its start. */
+            process->stop_forced_ms = (uint64_t)GetTickCount64();
             return;
         }
     }
@@ -2897,6 +3138,8 @@ void nk_platform_close_process(NkProcessHandle *process) {
     process->is_active = false;
     process->has_cached_exit = false;
     process->cached_exit_code = 0;
+    process->stop_requested = false;
+    process->stop_forced_ms = 0u;
 }
 
 bool nk_platform_local_time_zone(int *standard_minutes, bool *daylight_now) {
@@ -3164,6 +3407,10 @@ bool nk_platform_os_error_is_path_too_long(int os_error) {
 bool nk_platform_os_error_is_held(int os_error) {
     return os_error == ERROR_SHARING_VIOLATION || os_error == ERROR_LOCK_VIOLATION ||
            os_error == ERROR_ACCESS_DENIED;
+}
+
+bool nk_platform_os_error_is_open_elsewhere(int os_error) {
+    return os_error == ERROR_SHARING_VIOLATION || os_error == ERROR_LOCK_VIOLATION;
 }
 
 void nk_platform_pause(unsigned int milliseconds) {

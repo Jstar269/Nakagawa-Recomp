@@ -111,13 +111,15 @@ final class TitleLibrary {
      * The variables the launcher sets for a title: every name launch_start_child and
      * nk_launch_format_input_profile_env in src/core/nk_launch.c put in a launch's environment
      * (tools/test_android_build.py keeps the two lists the same), with the status files
-     * nk_platform_spawn_process_at_priority in src/core/nk_platform_posix.c adds.
+     * nk_platform_spawn_process_at_priority in src/core/nk_platform_posix.c adds. The names that
+     * record a session are left out: only a PC's launcher offers that.
      */
     private static final Set<String> LAUNCH_VARIABLES = Collections.unmodifiableSet(new HashSet<>(
             Arrays.asList(
                     "NK_INPUT_PROFILE", "PSP_ISO", "PSP_VFPU_TABLES", "SDL_VIDEODRIVER",
                     "SDL_VIDEO_DRIVER", "SR_ACE", "SR_ACE_LOAD_AUTO", "SR_ACE_REPORT",
-                    "SR_ADHOC_ENABLED", "SR_ADHOC_NAME_MARK", "SR_ADHOC_OFF_FILE",
+                    "SR_ADHOC_BUILD", "SR_ADHOC_CROSS_PLAY", "SR_ADHOC_ENABLED", "SR_ADHOC_NAME_MARK",
+                    "SR_ADHOC_OFF_FILE", "SR_ADHOC_ROOM_TAG",
                     "SR_ADHOC_PORT_OFFSET", "SR_ADHOC_SERVER", "SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CHEATS",
                     "SR_CHEATS_CHOICES", "SR_CHEATS_FILE", "SR_CODE_CAPTURE", "SR_CONFIRM_BUTTON", "SR_DATAROOT",
                     "SR_DEBUG", "SR_DEVELOPER_MODE", "SR_DISC_ID", "SR_EXPERIMENTAL_60HZ",
@@ -126,7 +128,7 @@ final class TitleLibrary {
                     "SR_HDR", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "SR_HIGH_CONTRAST_FOCUS",
                     "SR_HOST_TIME_ZONE", "SR_LAUNCHER_DISPLAY_BOUNDS", "SR_LOCAL_PLAY_HOST",
                     "SR_LOOSE_CONTENT_ROOTS", "SR_LOW_LATENCY", "SR_MASTER_VOLUME", "SR_MEMSTICK",
-                    "SR_MODULE_DIR", "SR_MOVIE_UPSCALE", "SR_NICKNAME", "SR_PAUSE_IN_BACKGROUND",
+                    "SR_MODULE_DIR", "SR_MOVIE_UPSCALE", "SR_NICKNAME", "SR_OFFLINE_FILE", "SR_PAUSE_IN_BACKGROUND",
                     "SR_PRESENT_SCALING", "SR_PRESENT_UPSCALE", "SR_REDUCE_MOTION",
                     "SR_RENDER_SCALE_NOT_KEPT", "SR_RESOLUTION_SCALE", "SR_SAVES_CLAIMS", "SR_SMART_2D",
                     "SR_TEX_DUMP", "SR_TEX_REPLACE", "SR_TEX_SCALE", "SR_UI_ROOT",

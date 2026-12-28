@@ -262,6 +262,27 @@ static bool folder_is_empty(const char *path) {
     return nk_platform_list_dir(path, folder_is_empty_cb, &empty) && empty;
 }
 
+static bool stop_at_confirmation(void *ctx, uint64_t bytes) {
+    unsigned *calls = (unsigned *)ctx;
+    (void)bytes;
+    return ++*calls < 2u;
+}
+
+static void test_empty_entry_can_stop_confirmation(const char *root) {
+    char folder[1024], zip[1024], empty[1024];
+    NkZipError err;
+    unsigned calls = 0u;
+    const NkZipWatch watch = {stop_at_confirmation, &calls};
+    path_join(folder, sizeof(folder), root, "confirm-empty");
+    path_join(empty, sizeof(empty), folder, "empty");
+    path_join(zip, sizeof(zip), root, "confirm-empty.zip");
+    CHECK(nk_platform_mkdir_p(empty), "make an empty confirmation entry");
+    CHECK(nk_zip_write_watched(folder, NULL, 0u, zip, 0x5964u, 0x7a00u,
+                               NULL, NULL, &watch, &err) == NK_ZIP_ERR_STOPPED && calls == 2u,
+          "cancel is seen before confirming an empty folder");
+    CHECK(!nk_platform_file_exists(zip), "stopped confirmation leaves no archive");
+}
+
 /* ---- Tests ---- */
 
 static void test_round_trip(const char *root) {
@@ -538,8 +559,11 @@ static void test_writer_refusals(const char *root) {
         CHECK(nk_zip_writer_add_file(w, "SAVE.BIN", missing, &err) == NK_ZIP_ERR_IO &&
                   err.output == NK_ZIP_OUTPUT_OK,
               "a file that cannot be read is not");
+        CHECK(err.os_error != 0, "a refused input carries the host error");
+        const int first_os_error = err.os_error;
         err.output = NK_ZIP_OUTPUT_FULL;
-        CHECK(nk_zip_writer_finish(w, &err) == NK_ZIP_ERR_IO && err.output == NK_ZIP_OUTPUT_OK,
+        CHECK(nk_zip_writer_finish(w, &err) == NK_ZIP_ERR_IO && err.output == NK_ZIP_OUTPUT_OK &&
+                  err.os_error == first_os_error,
               "finish repeats whose failure it was");
     }
     printf("PASS: nk_zip writer refuses what the reader would refuse\n");
@@ -1229,6 +1253,7 @@ int main(void) {
     test_a_failed_file_list_is_the_archives(root);
 #endif
     test_sync_reports_an_earlier_error(root);
+    test_empty_entry_can_stop_confirmation(root);
     test_writer_refusals(root);
     test_name_refusals();
     test_duplicate_refusals();

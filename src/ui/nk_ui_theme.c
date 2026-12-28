@@ -45,7 +45,8 @@ static const char *const g_font_paths[NK_UI_FONT_COUNT] = {
     "assets/fonts/ui/geist/Geist-SemiBold.ttf",
     "assets/fonts/ui/geist/Geist-Medium.ttf",
     "assets/fonts/ui/geist-mono/GeistMono-Medium.ttf",
-    "assets/fonts/ui/chakra-petch/ChakraPetch-Bold.ttf"
+    "assets/fonts/ui/chakra-petch/ChakraPetch-Bold.ttf",
+    "assets/fonts/ui/noto-sans-kr/NotoSansKR-Regular.otf"
 };
 
 const char *nk_ui_font_path(int font) {

@@ -49,6 +49,8 @@ final class HttpsGet {
     int status = NO_ANSWER;
     /** The Location header, or null. */
     String location;
+    /** The Content-Type header, or null. */
+    String contentType;
     /** The Content-Length, or -1 when the answer has none. */
     long contentLength = -1;
 
@@ -102,6 +104,7 @@ final class HttpsGet {
             if (answer < 0) return;
             mBody = answer >= 400 ? connection.getErrorStream() : connection.getInputStream();
             location = connection.getHeaderField("Location");
+            contentType = connection.getContentType();
             contentLength = connection.getContentLengthLong();
             status = answer;
         } catch (IOException | RuntimeException e) {

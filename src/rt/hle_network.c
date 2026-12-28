@@ -926,19 +926,28 @@ static int adhoc_parse_port_offset(uint16_t *out) {
 
 /* Turning Online play off in the launcher while a game runs (#1139). The launcher names a file in
  * SR_ADHOC_OFF_FILE when it starts a game with Online play on, and creates that file when the user
- * turns Online play off. While the relay is in use the lobby pump, the socket pump and each socket
- * open look for it, at most every 250 ms of host time; once it exists adhoc_apply_turn_off ends
+ * turns Online play off. While the relay is in use the lobby pump and the socket pump look for it, at
+ * most every 250 ms of host time. Whatever makes a new connection looks at once, whenever the last
+ * look was (adhoc_before_new_connection): a session that starts, a new login after a lost lobby, and
+ * each socket the game opens; once it exists adhoc_apply_turn_off ends
  * every connection (the lobby and each data stream, even after the lobby was lost), the lobby-lost
  * path below tells the game if it had not been told, and no new connection is made in this run.
- * Log lines name it. */
+ * Go offline (#4959) ends it the same way: every launcher's games find its file (nk_offline).
+ * A paused game looks too (sr_net_paused_look). Log lines name it. */
 #define ADHOC_OFF_CHECK_MS 250u
 static int s_adhoc_off_state;       /* 0 not read yet, 1 no file named, 2 file named */
 static char *s_adhoc_off_path;
 static int s_adhoc_turned_off;
+static int s_adhoc_was_online;      /* the game got an online answer in this run */
 static uint64_t s_adhoc_off_next_ms;
 
 static int adhoc_turned_off(void) {
     if (s_adhoc_turned_off) return 1;
+    if (nk_offline()) {
+        s_adhoc_turned_off = 1;
+        fprintf(stderr, "HLE: online ad hoc play ends: Go offline is on\n");
+        return 1;
+    }
     if (s_adhoc_off_state == 0) {
         int present = 0;
         char *path = NULL;
@@ -963,10 +972,15 @@ static int adhoc_turned_off(void) {
 
 static int adhoc_online_mode(void) {
     if (s_adhoc_test_transport) return 1;
+    /* A game that Go offline finds before its first online call plays alone, as with online play
+     * off. A later one keeps the online answers it began with and finds its connection gone. */
+    if (!s_adhoc_was_online && nk_offline()) return 0;
     const char *en = getenv("SR_ADHOC_ENABLED");
     const char *srv = getenv("SR_ADHOC_SERVER");
     if (!en || strcmp(en, "1") != 0) return 0;
-    return nk_adhoc_relay_parse_server(srv, NULL, 0u, NULL, NULL) ? 1 : 0;
+    if (!nk_adhoc_relay_parse_server(srv, NULL, 0u, NULL, NULL)) return 0;
+    s_adhoc_was_online = 1;
+    return 1;
 }
 
 /* Local play's host (#4085). When the launcher starts a game that hosts Local play, it sets
@@ -999,6 +1013,14 @@ static void adhoc_lan_host_stop(const char *why) {
     s_lan_host = NULL;
     fprintf(stderr, "HLE: Local play stopped hosting (%s)\n", why);
     adhoc_lan_host_event("%s", NK_LOCAL_PLAY_ROOM_CLOSED_EVENT);
+}
+
+/* The lobby is gone because Local play's host refused this console: another player has its MAC
+ * address, as when a portable folder was copied to a second PC (#5896). The game only hears that its
+ * request failed, so the player is told what to do. */
+static void adhoc_tell_login_refused(void) {
+    if (nk_relay_client_login_refused(s_adhoc_relay_client) != NK_LOBBY_REFUSED_SAME_ADDRESS) return;
+    gui_toast(NK_LOCAL_PLAY_SAME_ID_HEAD, NK_LOCAL_PLAY_SAME_ID_TEXT);
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST
@@ -1053,6 +1075,19 @@ static void adhoc_lan_host_pump(void) {
     if (s_lan_host) nk_lan_host_pump(s_lan_host);
 }
 
+/* This game's room tag (#4952; nk_adhoc_relay.h) and who may play with it, for Online play and Local
+ * play. The launcher names the game's build in SR_ADHOC_BUILD, and says in SR_ADHOC_ROOM_TAG whether the
+ * login may carry it, as only an answer to a card that names it allows (exactly 1). A run without a
+ * known build has no tag. 60 FPS game logic and cheats are no part of it: such a run never gets here
+ * (adhoc_stock_only_refusal). "Play with PSP and PPSSPP players" is on unless SR_ADHOC_CROSS_PLAY is 0. */
+static void adhoc_set_room_tag(NkAdhocRelayClient *client) {
+    NkRoomTag tag;
+    const bool known = nk_room_tag_parse_build(getenv("SR_ADHOC_BUILD"), tag.build);
+    const char *send = getenv("SR_ADHOC_ROOM_TAG"), *cross = getenv("SR_ADHOC_CROSS_PLAY");
+    nk_relay_client_set_room_tag(client, known ? &tag : NULL, send && strcmp(send, "1") == 0,
+                                 !cross || strcmp(cross, "0") != 0);
+}
+
 #endif
 
 static uint32_t hle_adhoc_refuse_offline(CpuState *s) {
@@ -1074,6 +1109,7 @@ static int is_broadcast_mac(const uint8_t a[6]) {
 }
 
 static AdhocPeerEntry s_adhoc_peers[ADHOC_MAX_PEERS];
+static uint32_t s_adhoc_peers_gen; /* counts the groups whose players were forgotten (adhoc_forget_peers) */
 static AdhocScanEntry s_adhoc_scans[ADHOC_MAX_SCANS];
 static int s_adhoc_scan_count;
 
@@ -1100,18 +1136,28 @@ static struct {
     int abandoned_scans;     /* scans given up at their timeout whose answer the lobby may still
                                 send (this project's, after abandoned_joins: PPSSPP's scan has no
                                 timeout) */
-    int lobby_lost;          /* the lobby connection is gone; it does not come back in this session */
-    int lobby_lost_reported; /* logged dead-lobby warning once for this session */
+    int lobby_lost;          /* the lobby connection is gone, until the game asks for a new one (adhocctl_reconnect_lobby) */
+    int lobby_lost_reported; /* the lost lobby was logged, and it has not answered since */
     int stock_only_refused;  /* this session never connects (adhoc_stock_only_refusal) */
+    uint32_t streams_reopened; /* the relay client's count, as far as it was logged */
+    unsigned reasons_shown;  /* one bit per NkRoomMismatch shown to the player this session */
     unsigned error_events;   /* ALREADY_CONNECTED events still to deliver */
     struct { int used; uint32_t fn, arg; } handlers[ADHOCCTL_HANDLERS];
 } s_adhocctl;
 
 static int adhocctl_inited(void) { return s_adhocctl.inited; }
 
+/* This console's group is over: it left, the lobby was lost, a request for one ended unanswered, or the
+ * session ended. Nobody is listed any more, and what a matching context still holds of those players as
+ * an offer ends with them (match_offer_over). */
+static void adhoc_forget_peers(void) {
+    memset(s_adhoc_peers, 0, sizeof(s_adhoc_peers));
+    s_adhoc_peers_gen++;
+}
+
 /* The one place that sets lobby_group, so the speed hold of a room (ace_online_room, #5841) starts
  * and ends with it on every way in and out. A data stream the game still has open after the group is
- * over (after a Disconnect or a lost lobby) does not hold the speed: the game has been told it left. */
+ * over (after a Disconnect) does not hold the speed: the game has been told it left. */
 static void adhocctl_set_lobby_group(int in_group) {
     s_adhocctl.lobby_group = in_group;
     ace_online_room(in_group);
@@ -1185,6 +1231,9 @@ int sr_hle_net_online_session(void) { return s_adhocctl.online_active; }
 
 static void adhoc_close_sockets_and_matching(void);
 static void adhoc_detach_transport_slots(void);
+#ifndef __3DS__
+static void adhoc_end_sockets_with_lobby(void);
+#endif
 
 /* Online play turned off in the launcher ends every connection of this run, whether or not the
  * lobby is still up: a game's data streams use their own connections to the relay and outlive a
@@ -1193,6 +1242,7 @@ static void adhoc_detach_transport_slots(void);
  * socket the game holds answers DISCONNECTED. */
 #ifdef __3DS__
 #define adhoc_apply_turn_off() ((void)0)
+#define adhoc_before_new_connection() ((void)0)
 #else
 static void adhoc_apply_turn_off(void) {
     if (!s_adhoc_relay_client || nk_relay_client_is_shut_down(s_adhoc_relay_client)) return;
@@ -1205,7 +1255,37 @@ static void adhoc_apply_turn_off(void) {
                     "the game's sockets answer DISCONNECTED and no new one is opened\n");
 }
 
+/* Before a connection this run makes of its own accord: the file may have come since the last look,
+ * and a connection made on a stale "not there" would go out after the player turned the feature off. */
+static int adhoc_check_before_connect(void) {
+    /* The relay may be inside its pump. Leave shutdown to adhoc_apply_turn_off. */
+    s_adhoc_off_next_ms = 0u;
+    return adhoc_turned_off();
+}
+
+static void adhoc_before_new_connection(void) {
+    s_adhoc_off_next_ms = 0u;
+    adhoc_apply_turn_off();
+}
+
 #endif
+
+/* A pause stops the game's ad hoc threads, which pump the connection, and a relay drops a player it
+ * has not heard from for about 30 seconds. PPSSPP keeps pinging from a thread of its own
+ * (AdhocctlKeepalive, Core/HLE/proAdhoc.cpp); here the pause loop calls this on every turn (#5661).
+ * What arrives waits in the relay client's own buffers for the game. Local play's host is not
+ * pumped: its room stands still while the hosting game is paused. */
+#ifndef __3DS__
+static void adhoc_pause_keep_alive(void) {
+    if (!s_adhoc_relay_client) return;
+    adhoc_apply_turn_off();
+    NkAdhocTransport *t = nk_relay_client_transport(s_adhoc_relay_client);
+    t->ops->pump(t);
+}
+#endif
+/* The game's threads stand still in a pause, so nothing of theirs would look: without this a paused
+ * game kept its room open to the others until somebody played on (#4959). */
+void sr_net_paused_look(void) { adhoc_apply_turn_off(); }
 
 static void adhoc_release_transport(void) {
     adhocctl_set_lobby_group(0);
@@ -1215,6 +1295,7 @@ static void adhoc_release_transport(void) {
         (void)s_adhoc_active_transport->ops->logout(s_adhoc_active_transport);
     }
 #ifndef __3DS__
+    sr_sched_pause_keep_alive = NULL;
     if (s_adhoc_relay_client) {
         nk_relay_client_destroy(s_adhoc_relay_client);
         s_adhoc_relay_client = NULL;
@@ -1224,7 +1305,7 @@ static void adhoc_release_transport(void) {
     adhoc_lan_host_stop("the game ended its ad hoc session");
 #endif
     s_adhoc_active_transport = NULL;
-    memset(s_adhoc_peers, 0, sizeof(s_adhoc_peers));
+    adhoc_forget_peers();
     memset(s_adhoc_scans, 0, sizeof(s_adhoc_scans));
     s_adhoc_scan_count = 0;
 }
@@ -1316,14 +1397,34 @@ static void adhoc_remove_peer_by_id(uint32_t peer_id) {
 
 static void adhoc_record_scan(const NkLobbyEvent *ev) {
     if (!ev) return;
+    /* The lobby codec passes a group's name on unchecked (nk_adhoc_relay.c). A name is 1 to 8 of A-Z,
+     * a-z and 0-9, as PPSSPP's server takes them (Core/HLE/proAdhocServer.cpp connect_user) and as
+     * adhocctl_check_group takes them for a join; one with any other byte could not be joined, and
+     * is not listed to the game. The bytes after its zero byte are not the name's and are zeroed. */
+    uint8_t group[8] = {0};
+    unsigned len = 0u;
+    for (; len < 8u && ev->group[len]; len++) {
+        const uint8_t c = ev->group[len];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) {
+            static int bad_scan_logged;
+            if (!bad_scan_logged) {
+                bad_scan_logged = 1;
+                fprintf(stderr, "HLE: adhocctl left a group out of a scan: its name has byte 0x%02x, which no "
+                                "group name has (later ones are not logged)\n", c);
+            }
+            return;
+        }
+        group[len] = c;
+    }
+    if (len == 0u) return;
     for (int i = 0; i < s_adhoc_scan_count; i++) {
-        if (memcmp(s_adhoc_scans[i].group, ev->group, 8u) == 0 &&
+        if (memcmp(s_adhoc_scans[i].group, group, 8u) == 0 &&
             memcmp(s_adhoc_scans[i].bssid, ev->bssid, 6u) == 0)
             return;
     }
     if (s_adhoc_scan_count >= ADHOC_MAX_SCANS) return;
     AdhocScanEntry *sc = &s_adhoc_scans[s_adhoc_scan_count++];
-    memcpy(sc->group, ev->group, 8u);
+    memcpy(sc->group, group, 8u);
     memcpy(sc->bssid, ev->bssid, 6u);
     sc->channel = adhocctl_channel();
     sc->mode = 0;
@@ -1389,13 +1490,73 @@ static void adhocctl_call_handlers(CpuState *s, uint32_t gen, uint32_t sp, uint3
     }
 }
 
+/* 1 when a count of repeated events reaches 1, 10, 100 and so on, the ones worth a log line. */
+static int adhoc_log_step(uint32_t n) {
+    uint32_t step = 1u;
+    while (step <= n / 10u) step *= 10u;
+    return n == step;
+}
+
 #ifndef __3DS__
+/* Names the streams the relay client opened again by itself (#5661): the game saw nothing of it, but
+ * what was on its way in the old stream is lost. */
+static void adhoc_note_reopened(void) {
+    uint16_t port = 0u;
+    const uint32_t n = nk_relay_client_streams_reopened(s_adhoc_relay_client, &port);
+    while (s_adhocctl.streams_reopened < n) {
+        if (adhoc_log_step(++s_adhocctl.streams_reopened))
+            fprintf(stderr, "HLE: online ad hoc stream opened again after the server ended or refused "
+                            "it (last port %u, %u in this session)\n", (unsigned)port, s_adhocctl.streams_reopened);
+    }
+}
+
+/* Logs in again when the lobby connection was lost (#5661), for the request the game is making.
+ * PPSSPP-derived, not PSP-measured: PPSSPP's Scan, Create and Connect ask for a new login the same
+ * way (isAdhocctlNeedLogin, Core/HLE/sceNetAdhoc.cpp:2791 and 3269). It brings no socket back: the
+ * ones the game held in a group ended with the lobby and stay ended, and the others stay as they are
+ * (adhoc_end_sockets_with_lobby has the rule, #5954). */
+static void adhocctl_reconnect_lobby(void) {
+    if (!s_adhoc_relay_client || !nk_relay_client_lobby_dead(s_adhoc_relay_client)) return;
+    adhoc_before_new_connection(); /* a new login always looks: none goes out after the turn-off */
+    if (nk_relay_client_reconnect(s_adhoc_relay_client) != NK_NET_OK) return;
+    s_adhocctl.lobby_lost = 0;   /* a room can follow, and the game runs on in it (sr_net_rooms_over) */
+    adhocctl_set_lobby_group(0);
+    s_adhocctl.abandoned_joins = 0;
+    s_adhocctl.abandoned_scans = 0;
+}
+
+/* The lobby answered a request: after a lost connection, the log says it is back. */
+static void adhocctl_lobby_answered(void) {
+    if (!s_adhocctl.lobby_lost_reported) return;
+    s_adhocctl.lobby_lost_reported = 0;
+    fprintf(stderr, "HLE: online ad hoc lobby connected again\n");
+}
+
+/* This game joined a room where some players are hidden from it (#4952, nk_adhoc_relay_client.h). For
+ * the game they are not there, as consoles out of radio range are not; the player is told why, once
+ * per reason in each ad hoc session, as a game may join again and again. */
+static void adhoc_tell_hidden(NkRoomMismatch why) {
+    const char *text = "Update Nakagawa on every device and rebuild the game.";
+    const char *log = "a player's game comes from another Nakagawa build";
+    if (why == NK_ROOM_MATCH) return;
+    if (why == NK_ROOM_TAGGED_ONLY) {
+        text = "\"Play with PSP and PPSSPP players\" is off in Settings.";
+        log = "a player sent no room tag (a PSP, PPSSPP or an older Nakagawa, or a server that cuts the "
+              "nickname field), and SR_ADHOC_CROSS_PLAY is 0";
+    }
+    fprintf(stderr, "HLE: ad hoc: the game does not see every player in the room: %s\n", log);
+    if (s_adhocctl.reasons_shown & (1u << why)) return;
+    s_adhocctl.reasons_shown |= 1u << why;
+    gui_toast("Some players are hidden", text);
+}
+
 static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp) {
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops) return;
     adhoc_apply_turn_off();
     adhoc_lan_host_pump();
     if (t->ops->pump) t->ops->pump(t);
+    adhoc_note_reopened();
     NkLobbyEvent ev[16];
     size_t n = t->ops->take_events ? t->ops->take_events(t, ev, 16u) : 0u;
     for (size_t i = 0u; i < n && s_adhocctl.gen == gen; i++) {
@@ -1438,6 +1599,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
                 }
                 break;
             }
+            adhocctl_lobby_answered();
             s_adhocctl.state = 0;
             s_adhocctl.request = ADHOCCTL_REQ_NONE;
             adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_SCAN, 0u);
@@ -1469,9 +1631,11 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
                 }
                 break;
             }
+            adhocctl_lobby_answered();
             memcpy(s_adhocctl.bssid, ev[i].bssid, 6u);
             s_adhocctl.state = 1;
             s_adhocctl.request = ADHOCCTL_REQ_NONE;
+            adhoc_tell_hidden(ev[i].hidden);
             adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_CONNECT, 0u);
             break;
         default:
@@ -1506,13 +1670,15 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
      * group that is ADHOCCTL_EVENT_DISCONNECT with ADHOCCTL_ERROR_DISCONNECTED. A Create, Connect,
      * Join or Scan has already returned 0 and ends as one that nobody answered (below), with
      * ADHOCCTL_EVENT_ERROR, a second after its call at the earliest: Hot Shots Tennis waits for ever
-     * when it gets a DISCONNECT for a room it was never in. The same goes for a request made after the
-     * loss, until the game runs Term and Init again (adhocctl_start). */
+     * when it gets a DISCONNECT for a room it was never in. The game's next request logs in again
+     * (adhocctl_reconnect_lobby); when that isn't possible, it ends the same way. A game that ignores
+     * the DISCONNECT learns of the loss from its sockets, which end with the group (#5954). */
     if (is_relay && nk_relay_client_lobby_dead(s_adhoc_relay_client)) {
         const int pending = s_adhocctl.request == ADHOCCTL_REQ_CREATE ||
                             s_adhocctl.request == ADHOCCTL_REQ_CONNECT ||
                             s_adhocctl.request == ADHOCCTL_REQ_SCAN;
         const int had_work = pending || s_adhocctl.state != 0;
+        const int in_group = s_adhocctl.state == 1 && s_adhocctl.request == ADHOCCTL_REQ_NONE;
         adhocctl_set_lobby_group(0);
         s_adhocctl.lobby_lost = 1;
         s_adhocctl.abandoned_joins = 0; /* as PPSSPP's killAdhocctlClient (proAdhoc.cpp:1351-1352) */
@@ -1522,16 +1688,18 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
             const char *err = nk_relay_client_last_error(s_adhoc_relay_client);
             fprintf(stderr, "HLE: online ad hoc lobby disconnected: %s\n",
                     (err && err[0]) ? err : "connection closed");
+            adhoc_tell_login_refused();
         }
         if (pending && sched_vtime_us() + ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US <
                            s_adhocctl.request_due + ADHOC_UNANSWERED_US)
             return; /* its event comes later */
         if (had_work) {
+            if (in_group) adhoc_end_sockets_with_lobby();
             s_adhocctl.state = 0;
             s_adhocctl.request = ADHOCCTL_REQ_NONE;
             s_adhocctl.request_due = 0u;
             s_adhocctl.scan_shown = 0;
-            memset(s_adhoc_peers, 0, sizeof(s_adhoc_peers));
+            adhoc_forget_peers();
             if (pending)
                 adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_ERROR, SCE_NET_ADHOCCTL_ERROR_TIMEOUT);
             else
@@ -1551,18 +1719,23 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
      * is counted as abandoned and withdrawn from the lobby, as PPSSPP does for the game-mode join
      * it gives up (NetAdhocctl_GameModeTimedOut and AbandonGroupJoin,
      * Core/HLE/sceNetAdhoc.cpp:1727-1736 and 813-825), and its late answer is dropped above. A scan
- * given up this way is counted the same way (this project's: PPSSPP's scan has no timeout), so
- * its late groups and SCAN_COMPLETE do not answer a scan started since. */
+     * given up this way is counted the same way (this project's: PPSSPP's scan has no timeout), so
+     * its late groups and SCAN_COMPLETE do not answer a scan started since.
+     * A console in a group never comes here (#4950): Create, Connect, Join and Scan start no request
+     * then (adhocctl_start answers with ALREADY_CONNECTED), so the peers cleared below are the ones
+     * the lobby named for a join it did not finish. */
     if ((s_adhocctl.request == ADHOCCTL_REQ_CREATE ||
          s_adhocctl.request == ADHOCCTL_REQ_CONNECT ||
          s_adhocctl.request == ADHOCCTL_REQ_SCAN) &&
         sched_vtime_us() >= s_adhocctl.request_due) {
         const int req_kind = s_adhocctl.request;
-        const char *err = is_relay ? nk_relay_client_last_error(s_adhoc_relay_client) : NULL;
-        fprintf(stderr, "HLE: online ad hocctl request (%d) timed out after %u ms%s%s%s\n",
-                req_kind, ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US / 1000u,
-                (err && err[0]) ? " (" : "", (err && err[0]) ? err : "",
-                (err && err[0]) ? ")" : "");
+        const int connecting = is_relay && !nk_relay_client_lobby_connected(s_adhoc_relay_client);
+        fprintf(stderr, "HLE: online ad hoc %s given up: %s within %u ms; the game gets TIMEOUT and can "
+                        "ask again\n",
+                req_kind == ADHOCCTL_REQ_CREATE ? "create"
+                    : req_kind == ADHOCCTL_REQ_CONNECT ? "join" : "scan",
+                connecting ? "the server was not reached" : "the server did not answer",
+                ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US / 1000u);
         if (req_kind == ADHOCCTL_REQ_SCAN)
             s_adhocctl.abandoned_scans++; /* its late answer is dropped above */
         else
@@ -1575,7 +1748,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
         s_adhocctl.request = ADHOCCTL_REQ_NONE;
         s_adhocctl.request_due = 0u;
         s_adhocctl.scan_shown = 0;
-        memset(s_adhoc_peers, 0, sizeof(s_adhoc_peers));
+        adhoc_forget_peers();
         adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_ERROR,
                                SCE_NET_ADHOCCTL_ERROR_TIMEOUT);
     }
@@ -1607,7 +1780,7 @@ static void adhocctl_thread_body(CpuState *s, void *arg) {
                 sched_vtime_us() >= s_adhocctl.request_due) {
                 s_adhocctl.state = 0;
                 s_adhocctl.request = ADHOCCTL_REQ_NONE;
-                memset(s_adhoc_peers, 0, sizeof(s_adhoc_peers));
+                adhoc_forget_peers();
                 adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_DISCONNECT, 0u);
                 continue;
             }
@@ -1651,6 +1824,8 @@ static void adhocctl_teardown(void) {
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost = 0;
     s_adhocctl.lobby_lost_reported = 0;
+    s_adhocctl.streams_reopened = 0u;
+    s_adhocctl.reasons_shown = 0u;
     s_adhocctl.thread_uid = 0u;
     s_adhocctl.state = 0;
     s_adhocctl.request = ADHOCCTL_REQ_NONE;
@@ -1767,6 +1942,7 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
     NkAdhocTransport *t = stock_only ? NULL : s_adhoc_test_transport;
     if (!t) {
         char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
+        s_adhoc_off_next_ms = 0u; /* a session that starts always looks, before it listens or logs in */
         if (adhoc_turned_off()) {
             fprintf(stderr, "HLE: online ad hocctl refused: online play was turned off in the "
                             "launcher; it is on again from the next launch\n");
@@ -1790,6 +1966,7 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             if (out_err) *out_err = SCE_NET_ERROR_NO_SPACE;
             return 0;
         }
+        nk_relay_client_set_off_check(s_adhoc_relay_client, adhoc_check_before_connect);
         /* Nakagawa's mark on the name the server gets (#5842), when the launcher asks for it: the
          * relay client adds it, so the registry and the game keep the plain nickname. */
         const char *name_mark = getenv("SR_ADHOC_NAME_MARK");
@@ -1798,7 +1975,9 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             s_adhoc_exit_hooked = 1;
             (void)atexit(adhoc_process_exit);
         }
+        adhoc_set_room_tag(s_adhoc_relay_client);
         t = nk_relay_client_transport(s_adhoc_relay_client);
+        sr_sched_pause_keep_alive = adhoc_pause_keep_alive;
     }
     s_adhoc_active_transport = t;
     s_adhocctl.stock_only_refused = stock_only != NULL;
@@ -1887,6 +2066,7 @@ static uint32_t h_NetAdhocctlInit(CpuState *s) {
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost = 0;
     s_adhocctl.lobby_lost_reported = 0;
+    s_adhocctl.streams_reopened = 0u;
     s_adhocctl.state = 0;
     s_adhocctl.request = ADHOCCTL_REQ_NONE;
     s_adhocctl.error_events = 0u;
@@ -2064,6 +2244,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
     if (s_adhocctl.online_active && s_adhoc_active_transport && s_adhoc_active_transport->ops) {
         NkAdhocTransport *t = s_adhoc_active_transport;
         int trc = NK_NET_OK;
+        adhocctl_reconnect_lobby();
         if (request == ADHOCCTL_REQ_SCAN) {
             s_adhoc_scan_count = 0;
             trc = t->ops->scan(t);
@@ -2078,8 +2259,9 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
                                       : NULL;
                 fprintf(stderr, "HLE: online %s failed%s%s\n", name,
                         (err && err[0]) ? ": " : "", (err && err[0]) ? err : "");
+                adhoc_tell_login_refused();
             }
-            /* The lobby is gone: the request ends in adhoc_pump_lobby like one nobody answered. */
+            /* The lobby is gone and no new login was possible: the request ends in adhoc_pump_lobby like one nobody answered. */
             if (!s_adhoc_relay_client || t != nk_relay_client_transport(s_adhoc_relay_client) ||
                 !nk_relay_client_lobby_dead(s_adhoc_relay_client))
                 return ADHOCCTL_ERROR_DISCONNECTED;
@@ -2515,7 +2697,10 @@ static uint32_t h_NetGetLocalEtherAddr(CpuState *s) {
 #define ADHOC_MAX_SOCKETS 255
 #define ADHOC_SOCK_PDP 1
 #define ADHOC_SOCK_PTP 2
-#define ADHOC_PDP_QUEUE_SLOTS 64
+/* PSP-measured (#4859: a PSP-3000, case 207): a PDP socket holds at most 50 datagrams, whatever its
+ * buffer (1,024 or 4,096 bytes) and their length (1, 4 or 8 bytes). It keeps the first 50 and drops
+ * the rest, and each send still returns 0. */
+#define ADHOC_PDP_QUEUE_SLOTS 50
 
 typedef struct AdhocDgram {
     uint8_t src_mac[6];
@@ -2529,8 +2714,9 @@ typedef struct AdhocSockSlot {
     uint32_t gen;
     int type; /* ADHOC_SOCK_PDP / ADHOC_SOCK_PTP */
     int transport_handle;
-    int transport_lost; /* 1 after adhoc_release_transport detached transport_handle, or once
-                           the relay's PDP stream for it answered DEAD */
+    int transport_lost; /* 1 after adhoc_release_transport detached transport_handle, or while
+                           the relay's PDP stream for it answers DEAD */
+    uint32_t lost_count; /* how often that stream was lost */
     int bcast_drop_logged; /* a broadcast's first undelivered peer was logged */
     int flags;         /* ADHOC_F_ALERT* */
     int alerted_flags;
@@ -2542,6 +2728,7 @@ typedef struct AdhocSockSlot {
     uint16_t pport;
     int is_client;
     int ptp_connected_once;
+    int lobby_lost;    /* open when the lobby was lost in a group: ended for good (#5954) */
     AdhocDgram rx_q[ADHOC_PDP_QUEUE_SLOTS];
     unsigned rx_head;
     unsigned rx_count;
@@ -2581,17 +2768,15 @@ static void adhoc_pdp_note_drop(AdhocSockSlot *sk, uint32_t len, int slots_full)
     if (slots_full) sk->rx_drop_slots++;
     else sk->rx_drop_full++;
     const uint32_t dropped = sk->rx_drop_full + sk->rx_drop_slots;
-    uint32_t step = 1u;
-    while (step <= dropped / 10u) step *= 10u;
-    if (dropped != step) return;
+    if (!adhoc_log_step(dropped)) return;
     fprintf(stderr,
             "HLE: PDP socket port %u has dropped %u datagram(s) of %u so far; the latest was %u "
-            "bytes and %s (queued=%u bytes in %u datagram(s), bufsize=%u, the size the game "
-            "asked for); a PSP drops what does not fit, the total is logged when the socket "
-            "closes\n",
+            "bytes and %s (queued=%u bytes in %u datagram(s), bufsize=%u); a PSP drops what does "
+            "not fit the buffer and what comes after %u waiting datagrams, the total is logged "
+            "when the socket closes\n",
             (unsigned)sk->lport, dropped, sk->rx_arrived, len,
-            slots_full ? "all queue slots were in use" : "did not fit the buffer",
-            sk->queued_bytes, sk->rx_count, sk->bufsize);
+            slots_full ? "found all queue slots in use" : "did not fit the buffer",
+            sk->queued_bytes, sk->rx_count, sk->bufsize, (unsigned)ADHOC_PDP_QUEUE_SLOTS);
 }
 
 /* One line when the socket has dropped anything: how many of the datagrams that reached it, and
@@ -2611,7 +2796,8 @@ static void adhoc_pdp_queue_datagram(AdhocSockSlot *sk, const uint8_t mac[6], ui
                                      const void *data, uint32_t len) {
     /* PPSSPP pdpQueueDatagram (Core/HLE/sceNetAdhoc.cpp:951-961): drop datagrams that do not
      * fit in the socket's receive buffer rather than stalling the queue or transport. The
-     * buffer is the size the game passed to sceNetAdhocPdpCreate, in bytes, as in PPSSPP. */
+     * buffer is the size the game passed to sceNetAdhocPdpCreate, in bytes, as in PPSSPP; one of 0
+     * holds no data at all. */
     if (!sk || sk->type != ADHOC_SOCK_PDP) return;
     sk->rx_arrived++;
     const int too_big = (uint64_t)sk->queued_bytes + (uint64_t)len > (uint64_t)sk->bufsize;
@@ -2631,20 +2817,20 @@ static void adhoc_pdp_queue_datagram(AdhocSockSlot *sk, const uint8_t mac[6], ui
     sk->queued_bytes += len;
 }
 
-/* The relay closed or broke this socket's PDP stream: nothing more arrives or leaves on it.
- * PdpRecv and PdpSend then answer DISCONNECTED and PollSocket raises DISCONNECT, and the log
- * names the socket once. */
+/* The relay closed or broke this socket's PDP stream: nothing arrives or leaves on it. PdpRecv and
+ * PdpSend answer DISCONNECTED and PollSocket raises DISCONNECT until the relay client has opened it
+ * again (#5661), which adhoc_pdp_fill_queue finds. The log names the 1st, 10th, 100th ... loss. */
 static void adhoc_pdp_mark_lost(AdhocSockSlot *sk, const char *what) {
     if (sk->transport_lost) return;
     sk->transport_lost = 1;
-    fprintf(stderr, "HLE: ad hoc PDP socket on port %u lost its relay stream (%s answered DEAD); "
-                    "it answers DISCONNECTED from now on\n", (unsigned)sk->lport, what);
+    if (adhoc_log_step(++sk->lost_count))
+        fprintf(stderr, "HLE: ad hoc PDP socket on port %u lost its relay stream (%s answered DEAD); "
+                        "it answers DISCONNECTED until the stream is open again (loss %u)\n",
+                (unsigned)sk->lport, what, sk->lost_count);
 }
 
 static void adhoc_pdp_fill_queue(AdhocSockSlot *sk) {
-    if (!sk || !sk->used || sk->type != ADHOC_SOCK_PDP ||
-        sk->transport_lost || sk->transport_handle < 0)
-        return;
+    if (!sk || !sk->used || sk->type != ADHOC_SOCK_PDP || sk->transport_handle < 0) return;
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops || !t->ops->pdp_recv) return;
     for (;;) {
@@ -2669,6 +2855,12 @@ static void adhoc_pdp_fill_queue(AdhocSockSlot *sk) {
             if (!heap_buf) break;
             rc = t->ops->pdp_recv(t, sk->transport_handle, smac, &sport, heap_buf, got, &got);
             dst = heap_buf;
+        }
+        if (sk->transport_lost && (rc == NK_NET_OK || rc == NK_NET_AGAIN)) {
+            sk->transport_lost = 0;
+            if (adhoc_log_step(sk->lost_count))
+                fprintf(stderr, "HLE: ad hoc PDP socket on port %u has its relay stream again\n",
+                        (unsigned)sk->lport);
         }
         if (rc != NK_NET_OK) {
             free(heap_buf);
@@ -2753,6 +2945,38 @@ static void adhoc_close_slot_internal(int id) {
     sk->transport_handle = -1;
 }
 
+#ifndef __3DS__
+/* The lobby was lost while the game was in a group (#5954). The data streams have connections of
+ * their own and may stay open, but the server no longer counts this player in, so a game that
+ * ignores the DISCONNECT event waits on them for ever. Every socket the game holds ends here and
+ * answers as after a lost data stream, whatever connection the game makes later. Datagrams that
+ * arrived can still be read; what a PTP stream held unread is dropped. This project's modelled
+ * error, not PPSSPP's behaviour and UNMEASURED on a PSP: no PSP reference says what a socket answers
+ * after its network was lost (PSPSDK's headers do not, and no two-console measurement exists). This is
+ * the one rule for it; docs/ONLINE_FEATURES.md, "A connection lost in a match", states it for players. */
+static void adhoc_end_sockets_with_lobby(void) {
+    NkAdhocTransport *t = s_adhoc_active_transport;
+    unsigned ended = 0u;
+    for (int i = 0; i < ADHOC_MAX_SOCKETS; i++) {
+        AdhocSockSlot *sk = &s_adhoc.slots[i];
+        if (!sk->used) continue;
+        sk->lobby_lost = 1;
+        if (!sk->transport_lost) ended++;
+        if (sk->transport_handle < 0) continue;
+        if (sk->type == ADHOC_SOCK_PDP) {
+            adhoc_pdp_fill_queue(sk);
+            (void)t->ops->pdp_close(t, sk->transport_handle);
+        } else {
+            (void)t->ops->ptp_close(t, sk->transport_handle);
+        }
+    }
+    adhoc_detach_transport_slots();
+    if (ended)
+        fprintf(stderr, "HLE: the lobby was lost in a group: the game's open ad hoc sockets (%u) answer "
+                        "DISCONNECTED from now on\n", ended);
+}
+#endif
+
 static void adhoc_pump_all(void) {
     adhoc_apply_turn_off();
 #ifndef __3DS__
@@ -2782,7 +3006,7 @@ static void adhoc_pump_all(void) {
 }
 
 static int adhoc_pdp_open_internal(uint16_t port, uint32_t bufsize) {
-    adhoc_apply_turn_off();
+    adhoc_before_new_connection();
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!s_adhoc.inited || !t || !t->ops || !t->ops->pdp_open) return -1;
     uint8_t self_mac[6];
@@ -2802,7 +3026,7 @@ static int adhoc_pdp_open_internal(uint16_t port, uint32_t bufsize) {
     sk->gen = ++s_adhoc.next_sock_gen;
     sk->type = ADHOC_SOCK_PDP;
     sk->transport_handle = th;
-    sk->bufsize = bufsize ? bufsize : PSP_ADHOC_PDP_MFS;
+    sk->bufsize = bufsize;
     memcpy(sk->laddr, self_mac, 6u);
     sk->lport = port;
     return free_idx + 1;
@@ -2833,7 +3057,9 @@ static uint32_t adhoc_pdp_send_raw(int id, const uint8_t dst_mac[6], uint16_t dp
     if (!is_broadcast_mac(dst_mac) && is_mac_match(self_mac, dst_mac)) {
         return adhoc_pdp_deliver_local(sk->lport, dport, data, len);
     }
+    if (sk->lobby_lost) return SCE_NET_ADHOC_ERROR_DISCONNECTED;
     if (s_adhocctl.state != 1) return 0u; /* out of a group, datagrams drop silently */
+    if (sk->transport_lost) adhoc_pdp_fill_queue(sk); /* the stream may be open again */
     if (sk->transport_lost || sk->transport_handle < 0) return SCE_NET_ADHOC_ERROR_DISCONNECTED;
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops || !t->ops->pdp_send) return SCE_NET_ERROR_INTERNAL;
@@ -2931,12 +3157,20 @@ static uint32_t h_NetAdhocPdpCreate(CpuState *s) {
         return SCE_NET_ADHOC_ERROR_INVALID_ARG;
     uint8_t req_mac[6];
     for (uint32_t i = 0u; i < 6u; i++) req_mac[i] = MEM_R8(mac_ptr + i);
-    if (!s_adhocctl.inited || is_zero_mac(req_mac) || (req_mac[0] & 1u) != 0u)
+    /* An address that is not the console's own is refused and makes no socket: pspautotests
+     * 70e72391 net/adhoc/pdp.expected, "Other mac", and a PSP-3000 (#4859). PPSSPP takes any on
+     * purpose. What a PSP answers for its own address with only byte 0 changed is UNMEASURED, so
+     * that is accepted, as everywhere here (is_mac_match). */
+    uint8_t self_mac[6];
+    if (!s_adhocctl.inited || is_zero_mac(req_mac) || (req_mac[0] & 1u) != 0u ||
+        (adhoc_local_mac(self_mac) && !is_mac_match(self_mac, req_mac)))
         return SCE_NET_ADHOC_ERROR_INVALID_ADDR;
     if (port == 0xffff) return SCE_NET_ADHOC_ERROR_INVALID_PORT;
     if (port != 0 && adhoc_pdp_port_in_use((uint16_t)port)) return SCE_NET_ADHOC_ERROR_PORT_IN_USE;
-    uint32_t effective_buf = bufsize > 0 ? (uint32_t)bufsize : PSP_ADHOC_PDP_MFS;
-    const int id = adhoc_pdp_open_internal((uint16_t)port, effective_buf);
+    /* A PSP makes the socket for any buffer size: pspautotests 70e72391 net/adhoc/pdp.expected,
+     * "Bufsize 0" and "Bufsize -1". One of 0 or less then receives nothing: PPSSPP-derived, not PSP-measured here
+     * (rev 3bc60270, Core/HLE/sceNetAdhoc.cpp NetAdhocPdpCreate, queueSize). */
+    const int id = adhoc_pdp_open_internal((uint16_t)port, bufsize > 0 ? (uint32_t)bufsize : 0u);
     if (id < 0) return SCE_NET_ADHOC_ERROR_SOCKET_ID_NOT_AVAIL;
     s_adhoc.slots[id - 1].is_client = (port == 0);
     return (uint32_t)id;
@@ -3131,7 +3365,7 @@ static int adhoc_ptp_start_connect(AdhocSockSlot *sk, uint32_t *out_err) {
         if (out_err) *out_err = SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED;
         return -1;
     }
-    adhoc_apply_turn_off();
+    adhoc_before_new_connection();
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops || !t->ops->ptp_open) {
         if (out_err) *out_err = SCE_NET_ERROR_INTERNAL;
@@ -3275,7 +3509,7 @@ static uint32_t h_NetAdhocPtpListen(CpuState *s) {
         if (!s_adhoc.slots[i].used) { free_idx = i; break; }
     }
     if (free_idx < 0) return SCE_NET_ADHOC_ERROR_SOCKET_ID_NOT_AVAIL;
-    adhoc_apply_turn_off();
+    adhoc_before_new_connection();
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops || !t->ops->ptp_listen) return SCE_NET_ERROR_INTERNAL;
     const int th = t->ops->ptp_listen(t, sport, backlog);
@@ -3743,6 +3977,11 @@ static uint32_t h_NetAdhocPollSocket(CpuState *s) {
 #define MATCH_MAX_CONTEXTS 15
 #define MATCH_MAX_PEERS 16
 #define MATCH_MAX_EVENTS 64
+/* The matching thread reads a packet, or looks for a peer that timed out, only while fewer events
+ * than this wait for the game's callback (#4949). The rest of the queue is for the events of the
+ * game's own calls, at most one ESTABLISHED and one DATA_ACK for each peer, so no event finds the
+ * queue full. Packets not read yet wait in the context's PDP socket, whose limits are a PSP's. */
+#define MATCH_READ_EVENTS (MATCH_MAX_EVENTS - 2 * MATCH_MAX_PEERS)
 #define MATCH_SCRATCH_BYTES 4096u
 #define MATCH_MAX_RXBUFLEN (1024u * 1024u)
 #define MATCH_PKT_PING   0
@@ -3788,6 +4027,7 @@ typedef struct MatchPeer {
     uint64_t lastping;
     uint64_t data_timeout_at;
     uint16_t port;
+    uint32_t peers_gen; /* group when added or when an offer last said HELLO */
 } MatchPeer;
 
 typedef struct MatchEvent {
@@ -3829,6 +4069,9 @@ typedef struct MatchContext {
     int ev_head;
     int ev_count;
     uint32_t ev_dropped; /* events the full queue (or a failed copy) could not hold */
+    uint32_t pkt_refused; /* packets refused for what they name (match_refuse_packet) */
+    uint32_t pkt_unsent;  /* packets of the game's own calls the PDP socket did not take */
+    uint32_t offers_ended; /* offers that ended without a BYE (match_offer_over) */
 } MatchContext;
 
 static struct {
@@ -3879,15 +4122,17 @@ static MatchPeer *match_add_peer(MatchContext *ctx, const uint8_t mac[6], int st
             ctx->peers[i].state = st;
             ctx->peers[i].lastping = sched_vtime_us();
             ctx->peers[i].port = ctx->port;
+            ctx->peers[i].peers_gen = s_adhoc_peers_gen;
             return &ctx->peers[i];
         }
     }
     return NULL;
 }
 
-/* An event the context cannot queue (its MATCH_MAX_EVENTS queue is full, or its data could not
- * be copied) is lost to the game. It is counted on the context and the first one is logged by
- * the context and the event's number, so a game left waiting for it has a named cause. */
+/* An event the context cannot queue is lost to the game: its data could not be copied, or its
+ * MATCH_MAX_EVENTS queue is full, which MATCH_READ_EVENTS prevents. It is counted on the context
+ * and the first one is logged by the context and the event's number, so a game left waiting for
+ * it has a named cause. */
 static void match_drop_event(MatchContext *ctx, int op, const char *why) {
     if (ctx->ev_dropped++ == 0u) {
         fprintf(stderr, "HLE: sceNetAdhocMatching context %d dropped event %d (%s); the game does "
@@ -3950,11 +4195,32 @@ static int match_pdp_valid(const MatchContext *ctx) {
     return sk && sk->type == ADHOC_SOCK_PDP && sk->gen == ctx->pdp_gen;
 }
 
-static void match_send_pkt(MatchContext *ctx, const uint8_t mac[6], const uint8_t *pkt, uint32_t len) {
-    if (!match_pdp_valid(ctx)) return;
+/* Every matching packet is one PDP datagram, and a transport carries at most NK_RELAY_PDP_MAX bytes in
+ * one. Optional data that would make a packet longer is refused where the game hands it over, with the
+ * library's own INVALID_OPTLEN, before anything changes. The bound is this project's transport's, not a
+ * PSP's: what optional data a PSP's library takes is UNMEASURED. */
+static int match_opt_fits(uint32_t header, int32_t optlen, uint32_t extra) {
+    return optlen >= 0 && (uint64_t)header + (uint64_t)optlen + (uint64_t)extra <= NK_RELAY_PDP_MAX;
+}
+
+/* 0 when the context's PDP socket took the packet, else that socket's error. */
+static uint32_t match_send_pkt(MatchContext *ctx, const uint8_t mac[6], const uint8_t *pkt, uint32_t len) {
+    if (!match_pdp_valid(ctx)) return SCE_NET_ADHOC_ERROR_INVALID_SOCKET_ID;
     const MatchPeer *p = match_find_peer(ctx, mac);
     const uint16_t dport = (p && p->port) ? p->port : ctx->port;
-    (void)adhoc_pdp_send_raw(ctx->pdp_id, mac, dport, pkt, len);
+    return adhoc_pdp_send_raw(ctx->pdp_id, mac, dport, pkt, len);
+}
+
+/* A packet of one of the game's own calls did not go out. The call answers the PDP socket's error, or
+ * its event becomes the one of a peer that was not reached, and nothing says it succeeded. The log
+ * names the 1st, 10th, 100th ... of a context. This project's modelled error: PPSSPP reports success
+ * whatever the send answered (rev 3bc60270, Core/HLE/sceNetAdhocMatching.cpp sendAcceptPacket,
+ * sendBulkDataPacket), and a PSP is UNMEASURED. */
+static void match_note_unsent(MatchContext *ctx, const char *what, uint32_t rc) {
+    if (!adhoc_log_step(++ctx->pkt_unsent)) return;
+    fprintf(stderr, "HLE: sceNetAdhocMatching context %d could not send %s: its PDP socket answered 0x%08x; "
+                    "the game is not told it went out (%u unsent in this context)\n",
+            ctx->id, what, rc, ctx->pkt_unsent);
 }
 
 static void match_send_hello(MatchContext *ctx) {
@@ -3976,34 +4242,41 @@ static void match_send_hello(MatchContext *ctx) {
     free(pkt);
 }
 
-static void match_send_opt_pkt(MatchContext *ctx, uint8_t opcode, const uint8_t mac[6],
-                               int optlen, const void *opt) {
+static uint32_t match_send_opt_pkt(MatchContext *ctx, uint8_t opcode, const uint8_t mac[6],
+                                   int optlen, const void *opt) {
     const uint32_t olen = (uint32_t)(optlen > 0 ? optlen : 0);
     uint8_t *pkt = malloc(5u + olen);
-    if (!pkt) return;
+    if (!pkt) return SCE_NET_ADHOC_MATCHING_ERROR_NO_SPACE;
     pkt[0] = opcode;
     pkt[1] = (uint8_t)olen;
     pkt[2] = (uint8_t)(olen >> 8);
     pkt[3] = (uint8_t)(olen >> 16);
     pkt[4] = (uint8_t)(olen >> 24);
     if (olen > 0u && opt) memcpy(pkt + 5, opt, olen);
-    match_send_pkt(ctx, mac, pkt, 5u + olen);
+    const uint32_t rc = match_send_pkt(ctx, mac, pkt, 5u + olen);
     free(pkt);
+    return rc;
 }
 
-static void match_send_accept_pkt(MatchContext *ctx, const uint8_t mac[6], int optlen, const void *opt) {
+/* The members a parent's ACCEPT to `mac` names: its children other than the one it accepts. */
+static int match_accept_siblings(const MatchContext *ctx, const uint8_t mac[6]) {
     int siblings = 0;
-    if (ctx->mode == 1) {
-        for (int i = 0; i < MATCH_MAX_PEERS; i++) {
-            if (ctx->peers[i].used && ctx->peers[i].state == MATCH_PEER_CHILD &&
-                !is_mac_match(ctx->peers[i].mac, mac))
-                siblings++;
-        }
+    if (ctx->mode != 1) return 0;
+    for (int i = 0; i < MATCH_MAX_PEERS; i++) {
+        if (ctx->peers[i].used && ctx->peers[i].state == MATCH_PEER_CHILD && !is_mac_match(ctx->peers[i].mac, mac))
+            siblings++;
     }
+    return siblings;
+}
+
+/* Sends the ACCEPT and, once the PDP socket has taken it, queues ESTABLISHED. 0, or the error with
+ * no event queued. */
+static uint32_t match_send_accept_pkt(MatchContext *ctx, const uint8_t mac[6], int optlen, const void *opt) {
+    const int siblings = match_accept_siblings(ctx, mac);
     const uint32_t olen = (uint32_t)(optlen > 0 ? optlen : 0);
     const uint32_t total = 9u + olen + (uint32_t)siblings * 6u;
     uint8_t *pkt = malloc(total);
-    if (!pkt) return;
+    if (!pkt) return SCE_NET_ADHOC_MATCHING_ERROR_NO_SPACE;
     pkt[0] = MATCH_PKT_ACCEPT;
     pkt[1] = (uint8_t)olen;
     pkt[2] = (uint8_t)(olen >> 8);
@@ -4024,9 +4297,10 @@ static void match_send_accept_pkt(MatchContext *ctx, const uint8_t mac[6], int o
             }
         }
     }
-    match_send_pkt(ctx, mac, pkt, total);
+    const uint32_t rc = match_send_pkt(ctx, mac, pkt, total);
     free(pkt);
-    match_spawn_event(ctx, MATCH_EV_ESTABLISHED, mac, 0, NULL);
+    if (rc == 0u) match_spawn_event(ctx, MATCH_EV_ESTABLISHED, mac, 0, NULL);
+    return rc;
 }
 
 static void match_send_birth(MatchContext *ctx, const uint8_t newborn_mac[6]) {
@@ -4036,16 +4310,100 @@ static void match_send_birth(MatchContext *ctx, const uint8_t newborn_mac[6]) {
     for (int i = 0; i < MATCH_MAX_PEERS; i++) {
         if (ctx->peers[i].used && ctx->peers[i].state == MATCH_PEER_CHILD &&
             !is_mac_match(ctx->peers[i].mac, newborn_mac))
-            match_send_pkt(ctx, ctx->peers[i].mac, pkt, 7u);
+            (void)match_send_pkt(ctx, ctx->peers[i].mac, pkt, 7u);
     }
+}
+
+/* The peer is gone from the context as when its BYE arrives: the game hears BYE, except a child of a
+ * console that was not its parent (PPSSPP rev 3bc60270, Core/HLE/sceNetAdhocMatching.cpp actOnByePacket). */
+static void match_peer_bye(MatchContext *ctx, MatchPeer *p) {
+    if (ctx->mode != 2 || p->state == MATCH_PEER_PARENT) match_spawn_event(ctx, MATCH_EV_BYE, p->mac, 0, NULL);
+    p->used = 0;
+}
+
+/* An offer is a console that said HELLO and that the game has not asked yet. It ends with its sender:
+ * when the lobby says that player left the room, when this console's own group is over, or when the
+ * sender has said no HELLO for MATCH_OFFER_QUIET_US (a host that stops hosting tells only the consoles
+ * that had asked it). Until 27 December 2026 an offer ended only with a BYE: players who left without
+ * one filled the context's sixteen places, no later HELLO reached the game, and a host that was gone
+ * could still be selected. The reason it is over, or NULL. This project's rule and its 30 seconds are a
+ * choice: PPSSPP keeps an offer until its BYE, and what a PSP's library does is UNMEASURED. */
+#define MATCH_OFFER_QUIET_US 30000000u
+static const char *match_offer_over(const MatchPeer *p, uint64_t now) {
+    if (p->peers_gen != s_adhoc_peers_gen) return "this console's group is over";
+    if (adhoc_peer_left_at(p->mac) != 0u) return "the lobby says that player left the room";
+    if (now >= p->lastping + MATCH_OFFER_QUIET_US) return "it has said no HELLO for a long time";
+    return NULL;
 }
 
 static uint32_t le32_at(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+/* A packet names something that cannot be: more members than the game asked for, or an address that
+ * is no other console's. It is dropped whole, before any state changes, and the log names the 1st,
+ * 10th, 100th ... of a context. This project's rule: PPSSPP takes such a packet as it is (rev
+ * 3bc60270, Core/HLE/sceNetAdhocMatching.cpp actOnAcceptPacket, actOnBirthPacket), and what a PSP's
+ * library does with one is UNMEASURED. */
+static void match_refuse_packet(MatchContext *ctx, const uint8_t sender[6], const char *what) {
+    if (!adhoc_log_step(++ctx->pkt_refused)) return;
+    fprintf(stderr, "HLE: sceNetAdhocMatching context %d refused a packet from %02x:%02x:%02x:%02x:%02x:%02x: "
+                    "%s (%u refused in this context)\n",
+            ctx->id, sender[0], sender[1], sender[2], sender[3], sender[4], sender[5], what, ctx->pkt_refused);
+}
+
+/* An address a parent names as another member: one console's own, and not the parent's. This console's
+ * is judged by the caller. */
+static int match_member_mac_ok(const uint8_t mac[6], const uint8_t parent[6]) {
+    return !is_zero_mac(mac) && (mac[0] & 1u) == 0u && !is_mac_match(mac, parent);
+}
+
+/* Whether a child may take the `sib` members an ACCEPT names at `macs`: with the parent and this
+ * console they are at most the maxnum the game created the context with, each is a console's address,
+ * and none comes twice. This console's own address may be among them, once: it is not counted (a
+ * sender may list every child). */
+static int match_accept_members_ok(const MatchContext *ctx, const uint8_t parent[6], const uint8_t *macs,
+                                   int32_t sib) {
+    int others = 0, self = 0;
+    if (sib > ctx->maxpeers - 1) return 0; /* before the loop: the count is the sender's */
+    for (int32_t i = 0; i < sib; i++) {
+        const uint8_t *m = macs + i * 6;
+        if (is_mac_match(m, ctx->self_mac)) {
+            if (self++) return 0;
+            continue;
+        }
+        if (!match_member_mac_ok(m, parent)) return 0;
+        for (int32_t k = 0; k < i; k++)
+            if (is_mac_match(macs + k * 6, m)) return 0;
+        others++;
+    }
+    return others <= ctx->maxpeers - 2;
+}
+
+/* A member a parent names is taken only while the lobby lists that player in this console's group:
+ * a player hidden from this game (#4952) or gone from the room must not reach it through a third
+ * console's list. The log names the first. */
+static int match_member_visible(const uint8_t mac[6]) {
+    static int hidden_logged;
+    if (adhoc_find_peer(mac)) return 1;
+    if (!hidden_logged) {
+        hidden_logged = 1;
+        fprintf(stderr, "HLE: sceNetAdhocMatching left out a member another console named: the lobby does "
+                        "not list that player in this game's room (later ones are not logged)\n");
+    }
+    return 0;
+}
+
 static void match_handle_packet(MatchContext *ctx, const uint8_t sender[6], uint16_t sport, int len) {
     if (len <= 0) return;
+    /* The sender is another console. A packet that carries this console's own address (a relay passes
+     * whatever address a sender registered, and the game's own datagrams to itself come here too) would
+     * be taken for the console's own entry in the peer table: a JOIN turned that entry into a request,
+     * a BYE removed it. Nor is a group or empty address a console's. */
+    if (is_mac_match(sender, ctx->self_mac) || is_zero_mac(sender) || (sender[0] & 1u) != 0u) {
+        match_refuse_packet(ctx, sender, "it carries this console's own address, or one that is no console's");
+        return;
+    }
     const uint64_t now = sched_vtime_us();
     AdhocPeerEntry *ap = adhoc_find_peer(sender);
     if (ap) ap->last_recv = now;
@@ -4055,7 +4413,7 @@ static void match_handle_packet(MatchContext *ctx, const uint8_t sender[6], uint
     const uint8_t op = ctx->rxbuf[0];
     switch (op) {
     case MATCH_PKT_PING:
-        if (existing) existing->lastping = now;
+        if (existing && existing->state != MATCH_PEER_OFFER) existing->lastping = now;
         break;
     case MATCH_PKT_HELLO: {
         if ((ctx->mode == 2 && !match_find_by_state(ctx, MATCH_PEER_PARENT)) ||
@@ -4066,6 +4424,10 @@ static void match_handle_packet(MatchContext *ctx, const uint8_t sender[6], uint
             MatchPeer *p = match_add_peer(ctx, sender, MATCH_PEER_OFFER);
             if (!p) break;
             p->port = sport ? sport : ctx->port;
+            if (p->state == MATCH_PEER_OFFER) { /* the offer stands as of now (match_offer_over) */
+                p->lastping = now;
+                p->peers_gen = s_adhoc_peers_gen;
+            }
             if (p->state != MATCH_PEER_OUTGOING && p->state != MATCH_PEER_INCOMING) {
                 match_spawn_event(ctx, MATCH_EV_HELLO, sender, olen, olen ? ctx->rxbuf + 5 : NULL);
             }
@@ -4077,7 +4439,7 @@ static void match_handle_packet(MatchContext *ctx, const uint8_t sender[6], uint
         const int room = (ctx->mode == 1 && match_count_state(ctx, MATCH_PEER_CHILD) < ctx->maxpeers - 1) ||
                          (ctx->mode == 3 && !match_find_by_state(ctx, MATCH_PEER_P2P));
         if (!room || len < 5) {
-            match_send_opt_pkt(ctx, MATCH_PKT_CANCEL, sender, 0, NULL);
+            (void)match_send_opt_pkt(ctx, MATCH_PKT_CANCEL, sender, 0, NULL);
             break;
         }
         const int32_t olen = (int32_t)le32_at(ctx->rxbuf + 1);
@@ -4104,6 +4466,16 @@ static void match_handle_packet(MatchContext *ctx, const uint8_t sender[6], uint
         if (olen < 0 || sib < 0 || (uint64_t)len < 9u + (uint64_t)olen + (uint64_t)sib * 6u) break;
         MatchPeer *req = match_find_by_state(ctx, MATCH_PEER_OUTGOING);
         if (!req || req != existing) break;
+        if (ctx->mode == 2 && !match_accept_members_ok(ctx, sender, ctx->rxbuf + 9 + olen, sib)) {
+            /* The parent's answer cannot be used, so for the game the request got none: the event of
+             * a peer that stopped answering, and the peer is forgotten as after one. The game can ask
+             * again when the parent says HELLO. Modelled, as match_refuse_packet says. */
+            match_refuse_packet(ctx, sender, "its ACCEPT names more members than the game asked for, or an "
+                                             "address that is no other console's; the game gets TIMEOUT");
+            match_spawn_event(ctx, MATCH_EV_TIMEOUT, sender, 0, NULL);
+            req->used = 0;
+            break;
+        }
         req->state = (ctx->mode == 2) ? MATCH_PEER_PARENT : MATCH_PEER_P2P;
         req->lastping = now;
         for (int i = 0; i < MATCH_MAX_PEERS; i++) {
@@ -4112,7 +4484,8 @@ static void match_handle_packet(MatchContext *ctx, const uint8_t sender[6], uint
         if (ctx->mode == 2) {
             for (int i = 0; i < sib; i++) {
                 const uint8_t *sm = ctx->rxbuf + 9 + olen + i * 6;
-                if (!is_mac_match(sm, ctx->self_mac)) (void)match_add_peer(ctx, sm, MATCH_PEER_CHILD);
+                if (!is_mac_match(sm, ctx->self_mac) && match_member_visible(sm))
+                    (void)match_add_peer(ctx, sm, MATCH_PEER_CHILD);
             }
             (void)match_add_peer(ctx, ctx->self_mac, MATCH_PEER_SELF);
             ctx->parent_first_at = now + (uint64_t)(ctx->keepalive_int > 0 ? ctx->keepalive_int : 2000000);
@@ -4150,11 +4523,24 @@ static void match_handle_packet(MatchContext *ctx, const uint8_t sender[6], uint
             match_spawn_event(ctx, MATCH_EV_DATA, sender, dlen, ctx->rxbuf + 5);
         break;
     }
-    case MATCH_PKT_BIRTH:
-        if (ctx->mode == 2 && len >= 7 && existing && existing->state == MATCH_PEER_PARENT &&
-            !is_mac_match(ctx->rxbuf + 1, ctx->self_mac))
-            (void)match_add_peer(ctx, ctx->rxbuf + 1, MATCH_PEER_CHILD);
+    case MATCH_PKT_BIRTH: {
+        if (ctx->mode != 2 || len < 7 || !existing || existing->state != MATCH_PEER_PARENT ||
+            is_mac_match(ctx->rxbuf + 1, ctx->self_mac))
+            break;
+        const uint8_t *born = ctx->rxbuf + 1;
+        const MatchPeer *known = match_find_peer(ctx, born);
+        if (known && known->state == MATCH_PEER_CHILD) break; /* told twice */
+        /* A new member only while the room has a place left (the parent, this console and maxnum - 2
+         * others), and never an address that is no console's or stands for something else here. */
+        if (known || !match_member_mac_ok(born, sender) ||
+            match_count_state(ctx, MATCH_PEER_CHILD) >= ctx->maxpeers - 2) {
+            match_refuse_packet(ctx, sender, "its BIRTH names one member more than the game asked for, or an "
+                                             "address that is no other console's; the member list stays");
+            break;
+        }
+        if (match_member_visible(born)) (void)match_add_peer(ctx, born, MATCH_PEER_CHILD);
         break;
+    }
     case MATCH_PKT_DEATH:
         if (ctx->mode == 2 && len >= 7 && existing && existing->state == MATCH_PEER_PARENT) {
             MatchPeer *dk = match_find_peer(ctx, ctx->rxbuf + 1);
@@ -4165,11 +4551,7 @@ static void match_handle_packet(MatchContext *ctx, const uint8_t sender[6], uint
         }
         break;
     case MATCH_PKT_BYE:
-        if (existing) {
-            if (ctx->mode != 2 || existing->state == MATCH_PEER_PARENT)
-                match_spawn_event(ctx, MATCH_EV_BYE, sender, 0, NULL);
-            existing->used = 0;
-        }
+        if (existing) match_peer_bye(ctx, existing);
         break;
     default:
         break;
@@ -4254,12 +4636,35 @@ static void matching_thread_body(CpuState *s, void *arg) {
             for (int i = 0; i < MATCH_MAX_PEERS; i++) {
                 const MatchPeer *p = &ctx->peers[i];
                 if (!p->used || p->state == MATCH_PEER_SELF || p->state == MATCH_PEER_OFFER) continue;
-                match_send_pkt(ctx, p->mac, &ping, 1u);
+                (void)match_send_pkt(ctx, p->mac, &ping, 1u);
             }
             ctx->last_ping = now;
         }
-        for (int i = 0; i < MATCH_MAX_PEERS; i++) {
+        int unread = 0; /* packets may still wait in the socket */
+        while (match_pdp_valid(ctx)) {
+            uint8_t smac[6];
+            uint16_t sport = 0u;
+            uint32_t rlen = 0u;
+            if (ctx->ev_count >= MATCH_READ_EVENTS) {
+                unread = 1;
+                break;
+            }
+            if (adhoc_pdp_recv_raw(ctx->pdp_id, smac, &sport, ctx->rxbuf, (uint32_t)ctx->rxbuflen,
+                                   &rlen) != 0u)
+                break;
+            match_handle_packet(ctx, smac, sport, (int)rlen);
+        }
+        /* A peer is silent only once every packet that arrived from it has been read. */
+        for (int i = 0; !unread && ctx->ev_count < MATCH_READ_EVENTS && i < MATCH_MAX_PEERS; i++) {
             MatchPeer *p = &ctx->peers[i];
+            const char *over = p->used && p->state == MATCH_PEER_OFFER ? match_offer_over(p, now) : NULL;
+            if (over) {
+                if (adhoc_log_step(++ctx->offers_ended))
+                    fprintf(stderr, "HLE: sceNetAdhocMatching context %d let an offer go without its BYE: %s "
+                                    "(%u in this context)\n", ctx->id, over, ctx->offers_ended);
+                match_peer_bye(ctx, p);
+                continue;
+            }
             if (p->used && p->data_timeout_at && now >= p->data_timeout_at) {
                 p->data_timeout_at = 0u;
                 match_spawn_event(ctx, MATCH_EV_DATA_TO, p->mac, 0, NULL);
@@ -4269,15 +4674,6 @@ static void matching_thread_body(CpuState *s, void *arg) {
                 match_spawn_event(ctx, MATCH_EV_TIMEOUT, p->mac, 0, NULL);
                 p->used = 0;
             }
-        }
-        while (match_pdp_valid(ctx)) {
-            uint8_t smac[6];
-            uint16_t sport = 0u;
-            uint32_t rlen = 0u;
-            if (adhoc_pdp_recv_raw(ctx->pdp_id, smac, &sport, ctx->rxbuf, (uint32_t)ctx->rxbuflen,
-                                   &rlen) != 0u)
-                break;
-            match_handle_packet(ctx, smac, sport, (int)rlen);
         }
         if (ctx->ev_count > 0) {
             MatchEvent ev = ctx->events[ctx->ev_head];
@@ -4303,7 +4699,7 @@ static void match_stop_ctx_internal(MatchContext *ctx) {
         const uint8_t bye = MATCH_PKT_BYE;
         for (int i = 0; i < MATCH_MAX_PEERS; i++) {
             if (ctx->peers[i].used && ctx->peers[i].state != MATCH_PEER_SELF)
-                match_send_pkt(ctx, ctx->peers[i].mac, &bye, 1u);
+                (void)match_send_pkt(ctx, ctx->peers[i].mac, &bye, 1u);
         }
         adhoc_close_slot_internal(ctx->pdp_id);
     }
@@ -4437,7 +4833,8 @@ static uint32_t matching_start_impl(int id, int evth_pri, int evth_stack, int in
     MatchContext *ctx = match_find_ctx(id);
     if (!ctx) return SCE_NET_ADHOC_MATCHING_ERROR_INVALID_ID;
     if (ctx->running) return SCE_NET_ADHOC_MATCHING_ERROR_IS_RUNNING;
-    if (optlen < 0 || (optlen > 0 && (!opt_ptr || !sr_guest_span_readable(opt_ptr, (uint32_t)optlen))))
+    if (!match_opt_fits(5u, optlen, 0u) ||
+        (optlen > 0 && (!opt_ptr || !sr_guest_span_readable(opt_ptr, (uint32_t)optlen))))
         return SCE_NET_ADHOC_MATCHING_ERROR_INVALID_OPTLEN;
     free(ctx->hello);
     ctx->hello = NULL;
@@ -4534,21 +4931,32 @@ static uint32_t h_NetAdhocMatchingSelectTarget(CpuState *s) {
     MatchPeer *peer = match_find_peer(ctx, tmac);
     if (!peer) return SCE_NET_ADHOC_MATCHING_ERROR_UNKNOWN_TARGET;
     const int32_t olen = (int32_t)A2;
-    if (olen < 0 || (olen > 0 && (!A3 || !sr_guest_span_readable(A3, (uint32_t)olen))))
+    /* The packet this call would send, whole: a JOIN, or an ACCEPT with the members it names. */
+    const int accepts = peer->state == MATCH_PEER_INCOMING && ctx->mode != 2;
+    if ((accepts || peer->state == MATCH_PEER_OFFER) &&
+        (s_adhocctl.state != 1 || peer->peers_gen != s_adhoc_peers_gen || !adhoc_find_peer(peer->mac)))
+        return SCE_NET_ADHOC_MATCHING_ERROR_UNKNOWN_TARGET;
+    if (!match_opt_fits(accepts ? 9u : 5u, olen, accepts ? (uint32_t)match_accept_siblings(ctx, peer->mac) * 6u : 0u) ||
+        (olen > 0 && (!A3 || !sr_guest_span_readable(A3, (uint32_t)olen))))
         return SCE_NET_ADHOC_MATCHING_ERROR_INVALID_OPTLEN;
     uint8_t *opt = olen > 0 ? malloc((size_t)olen) : NULL;
     if (olen > 0 && !opt) return SCE_NET_ADHOC_MATCHING_ERROR_NO_SPACE;
     for (int32_t i = 0; i < olen; i++) opt[i] = MEM_R8(A3 + (uint32_t)i);
+    /* A packet the PDP socket does not take changes nothing: the peer keeps the state it had, no
+     * ESTABLISHED is queued, and the call answers the socket's error (match_note_unsent). */
+    const int was = peer->state;
+    const char *sent = NULL;
     uint32_t rc = 0u;
     if (ctx->mode == 1) {
         if (peer->state == MATCH_PEER_CHILD && peer->accepting) rc = SCE_NET_ADHOC_MATCHING_ERROR_REQUEST_IN_PROG;
         else if (peer->state == MATCH_PEER_CHILD) rc = SCE_NET_ADHOC_MATCHING_ERROR_ALREADY_EST;
         else if (match_count_state(ctx, MATCH_PEER_CHILD) >= ctx->maxpeers - 1) rc = SCE_NET_ADHOC_MATCHING_ERROR_EXCEED_MAXNUM;
         else if (peer->state == MATCH_PEER_INCOMING) {
+            sent = "an ACCEPT";
             peer->state = MATCH_PEER_CHILD;
             peer->accepting = 1;
-            match_send_birth(ctx, peer->mac);
-            match_send_accept_pkt(ctx, peer->mac, olen, opt);
+            rc = match_send_accept_pkt(ctx, peer->mac, olen, opt);
+            if (rc == 0u) match_send_birth(ctx, peer->mac);
         } else {
             rc = SCE_NET_ADHOC_MATCHING_ERROR_TARGET_NOT_READY;
         }
@@ -4556,25 +4964,33 @@ static uint32_t h_NetAdhocMatchingSelectTarget(CpuState *s) {
         if (match_find_by_state(ctx, MATCH_PEER_PARENT)) rc = SCE_NET_ADHOC_MATCHING_ERROR_ALREADY_EST;
         else if (match_find_by_state(ctx, MATCH_PEER_OUTGOING)) rc = SCE_NET_ADHOC_MATCHING_ERROR_REQUEST_IN_PROG;
         else if (peer->state == MATCH_PEER_OFFER) {
+            sent = "a JOIN";
             peer->state = MATCH_PEER_OUTGOING;
-            match_send_opt_pkt(ctx, MATCH_PKT_JOIN, peer->mac, olen, opt);
+            rc = match_send_opt_pkt(ctx, MATCH_PKT_JOIN, peer->mac, olen, opt);
         } else {
             rc = SCE_NET_ADHOC_MATCHING_ERROR_TARGET_NOT_READY;
         }
     } else {
         if (match_find_by_state(ctx, MATCH_PEER_P2P)) rc = SCE_NET_ADHOC_MATCHING_ERROR_ALREADY_EST;
         else if (peer->state == MATCH_PEER_INCOMING) {
+            sent = "an ACCEPT";
             peer->state = MATCH_PEER_P2P;
             peer->accepting = 1;
-            match_send_accept_pkt(ctx, peer->mac, olen, opt);
+            rc = match_send_accept_pkt(ctx, peer->mac, olen, opt);
         } else if (match_find_by_state(ctx, MATCH_PEER_OUTGOING)) {
             rc = SCE_NET_ADHOC_MATCHING_ERROR_REQUEST_IN_PROG;
         } else if (peer->state == MATCH_PEER_OFFER) {
+            sent = "a JOIN";
             peer->state = MATCH_PEER_OUTGOING;
-            match_send_opt_pkt(ctx, MATCH_PKT_JOIN, peer->mac, olen, opt);
+            rc = match_send_opt_pkt(ctx, MATCH_PKT_JOIN, peer->mac, olen, opt);
         } else {
             rc = SCE_NET_ADHOC_MATCHING_ERROR_TARGET_NOT_READY;
         }
+    }
+    if (sent && rc != 0u) {
+        peer->state = was;
+        peer->accepting = 0;
+        match_note_unsent(ctx, sent, rc);
     }
     free(opt);
     return rc;
@@ -4592,12 +5008,13 @@ static uint32_t matching_cancel_impl(CpuState *s, int with_opt) {
     MatchPeer *peer = match_find_peer(ctx, tmac);
     if (!peer || peer->state == MATCH_PEER_SELF) return SCE_NET_ADHOC_MATCHING_ERROR_UNKNOWN_TARGET;
     const int32_t olen = with_opt ? (int32_t)A2 : 0;
-    if (olen < 0 || (olen > 0 && (!A3 || !sr_guest_span_readable(A3, (uint32_t)olen))))
+    if (!match_opt_fits(5u, olen, 0u) || (olen > 0 && (!A3 || !sr_guest_span_readable(A3, (uint32_t)olen))))
         return SCE_NET_ADHOC_MATCHING_ERROR_INVALID_OPTLEN;
     uint8_t *opt = olen > 0 ? malloc((size_t)olen) : NULL;
     if (olen > 0 && !opt) return SCE_NET_ADHOC_MATCHING_ERROR_NO_SPACE;
     for (int32_t i = 0; i < olen; i++) opt[i] = MEM_R8(A3 + (uint32_t)i);
-    match_send_opt_pkt(ctx, MATCH_PKT_CANCEL, peer->mac, olen, opt);
+    /* The peer is let go here whatever becomes of the packet: the game no longer wants it. */
+    (void)match_send_opt_pkt(ctx, MATCH_PKT_CANCEL, peer->mac, olen, opt);
     if (peer->state == MATCH_PEER_INCOMING || peer->state == MATCH_PEER_OUTGOING ||
         peer->state == MATCH_PEER_CHILD || peer->state == MATCH_PEER_PARENT || peer->state == MATCH_PEER_P2P)
         peer->state = MATCH_PEER_OFFER;
@@ -4615,7 +5032,7 @@ static uint32_t h_NetAdhocMatchingSetHelloOpt(CpuState *s) {
     if (!ctx) return SCE_NET_ADHOC_MATCHING_ERROR_INVALID_ID;
     if (!ctx->running) return SCE_NET_ADHOC_MATCHING_ERROR_NOT_RUNNING;
     const int32_t olen = (int32_t)A1;
-    if (olen < 0 || (olen > 0 && (!A2 || !sr_guest_span_readable(A2, (uint32_t)olen))))
+    if (!match_opt_fits(5u, olen, 0u) || (olen > 0 && (!A2 || !sr_guest_span_readable(A2, (uint32_t)olen))))
         return SCE_NET_ADHOC_MATCHING_ERROR_INVALID_OPTLEN;
     free(ctx->hello);
     ctx->hello = NULL;
@@ -4740,9 +5157,12 @@ static uint32_t h_NetAdhocMatchingSendData(CpuState *s) {
     pkt[4] = (uint8_t)(dlen >> 24);
     for (int32_t i = 0; i < dlen; i++) pkt[5 + i] = MEM_R8(A3 + (uint32_t)i);
     peer->sending = 1;
-    match_send_pkt(ctx, peer->mac, pkt, 5u + (uint32_t)dlen);
+    const uint32_t sent_rc = match_send_pkt(ctx, peer->mac, pkt, 5u + (uint32_t)dlen);
     free(pkt);
-    if (adhoc_peer_left_at(peer->mac) != 0u) {
+    if (sent_rc != 0u) match_note_unsent(ctx, "data", sent_rc);
+    /* Data that did not go out, or goes to a peer the lobby says has left, is not acknowledged: the
+     * game gets DATA_TIMEOUT after the resends a PSP would have made, as for data nobody answered. */
+    if (sent_rc != 0u || adhoc_peer_left_at(peer->mac) != 0u) {
         peer->data_timeout_at = sched_vtime_us() +
             (uint64_t)ctx->resend_int * (uint64_t)(ctx->resend_cnt > 0 ? ctx->resend_cnt : 1);
     } else {
@@ -5152,6 +5572,7 @@ void hle_net_reset(void) {
     s_adhoc_off_path = NULL;
     s_adhoc_off_state = 0;
     s_adhoc_turned_off = 0;
+    s_adhoc_was_online = 0;
     s_adhoc_off_next_ms = 0u;
 #endif
 }

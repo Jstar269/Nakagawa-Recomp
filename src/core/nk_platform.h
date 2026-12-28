@@ -184,6 +184,9 @@ typedef struct {
     /* A file's number of names (hard links) on its volume: st_nlink on POSIX. 0 on
        Win32, whose listing does not carry it. */
     uint32_t links;
+    /* When a file was last written and last changed in any way, in the file system's own
+       units: only good for telling whether they differ from an earlier listing's. */
+    uint64_t written, changed;
 } NkDirSizedEntry;
 typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
 /* nk_platform_list_dir_report_skipped for a walk that adds up sizes, with no call
@@ -193,6 +196,11 @@ typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
    (required). */
 bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
                                 void *ctx);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test builds only: from now on, listing any folder of this name stops with a read error after
+ * its first entry. NULL turns it off. */
+void nk_platform_test_break_listing(const char *folder_name);
+#endif
 /* Flush f's buffered bytes and have the operating system put them on the disk
  * (fflush, then FlushFileBuffers or fsync). False when either fails, or when an earlier write
  * or flush of f did. */
@@ -273,6 +281,8 @@ typedef struct {
     bool (*stop)(void *ctx);
     void *stop_ctx;
     /* Every name met: what a copy of the trees writes, links not kept. */
+    /* Every name met: what a copy of the trees writes, links not kept. A walk that would
+       take it past 64 bits fails. */
     uint64_t name_bytes;
     /* Entries the listings could not size (skipped_name of nk_platform_list_dir_sized). */
     size_t unsized;
@@ -280,7 +290,7 @@ typedef struct {
     size_t count, capacity;
 } NkTreeTally;
 /* Adds the regular files under path (path itself when it is a file, which then
- * has no identity), as nk_platform_tree_size walks them, tagged walk (below 32).
+ * has an identity and a number of names only with want_links), as nk_platform_tree_size walks them, tagged walk (below 32).
  * A missing path adds nothing and is true. False when a part could not be read;
  * nothing of this walk is kept then. */
 bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *skip_child,
@@ -966,9 +976,13 @@ typedef struct {
        child and a title is another app process: the process calls below take this handle
        down the fork/exec route instead of the title route. False everywhere else. */
     bool tool_child;
-    /* Set by nk_platform_terminate_process for an Android title, whose process may not exist
-       yet: every later look at it ends it, or keeps it from starting. False everywhere else. */
+    /* Set by nk_platform_terminate_process: the process was asked to end. While it is still
+       seen running, a look (nk_platform_is_process_running) forces its end again without a
+       wait: about once a second (NK_PLATFORM_FORCE_AGAIN_MS since stop_forced_ms, a time on the
+       backend's own clock), and for an Android title, whose process may not exist yet, at every
+       look, which ends it or keeps it from starting. */
     bool stop_requested;
+    uint64_t stop_forced_ms;
 } NkProcessHandle;
 
 /* What the OS error a refused process start carries says about the refusal.
@@ -1013,7 +1027,13 @@ bool nk_platform_spawn_process(
  * while the runtime lives even if the launcher ends first. Win32 and Android start the child
  * as nk_platform_spawn_process does: the launcher's handle holds the lock, and on Win32 the
  * child runs in the launcher's kill-on-close job. The caller keeps its own reference until it
- * sees the child exit. False, starting nothing, when the lock is not held. */
+ * sees the child exit. False, starting nothing, when the lock is not held.
+ *
+ * A game started by this call or by nk_platform_spawn_process ends with its launcher, however
+ * the launcher goes (closed, crashed or killed), so it never plays on unseen: on Win32 by the
+ * job, on Linux by the parent-death signal ("A game ends with its launcher" in
+ * nk_platform_posix.c), where it holds the stick until it has ended. macOS has neither and is
+ * as it was; an Android title is another app process and lives by Android's rules. */
 bool nk_platform_spawn_locked_process(const char *executable_path,
                                       const char *const *argv, const char *const *envp,
                                       const char *working_directory, const char *output_log_path,
@@ -1128,6 +1148,7 @@ typedef bool (*NkAndroidHttpsGoOn)(void *context);
 typedef struct {
     int status;
     char location[2048];   /* Location; empty when absent or too long to keep */
+    char media_type[96];   /* Content-Type; empty when absent, "?" when too long to keep */
     bool has_length;       /* whether the answer has a Content-Length */
     uint64_t length;
 } NkAndroidHttpsHead;
@@ -1168,16 +1189,55 @@ int nk_platform_wait_process(NkProcessHandle *process, int timeout_ms);
    False when the child has no such window yet, or where there is no window
    system to ask (the POSIX build). */
 bool nk_platform_bring_process_window_to_front(const NkProcessHandle *process);
-/* Ends the process and its children, then waits a bounded time for it to go, so a stopped
-   process is not still writing once the caller goes on. POSIX sends SIGTERM, then SIGKILL,
-   and reaps the child (up to about 3 s). Win32 terminates its job and the process and waits
-   up to NK_PLATFORM_TERMINATE_WAIT_MS. On both, is_active stays true when it had not ended
-   by then, and the handle stays valid for a later nk_platform_is_process_running. The
-   caller's thread blocks for that wait. An Android title gets SIGKILL and up to 1 s; one whose
-   process does not exist yet is told not to start, and counts as ended only once it is. */
+/* Ends the process and what it started, then waits a bounded time for it to go, so a stopped
+   process is not still writing once the caller goes on. POSIX asks first (SIGTERM, and SIGCONT
+   for a stopped program), forces two seconds later (SIGKILL) and reaps the child (up to about
+   3 s): both go to the child's process group, to the child itself when it has left the group,
+   and on Linux and Android to the processes it started outside the group. Win32 has no request
+   that a program must honour, so it forces at once: the job, the process (opened again by its
+   number when the handle may not end it and the creation times match) and the processes it
+   started outside the job; then it waits up to NK_PLATFORM_TERMINATE_WAIT_MS. On both,
+   is_active stays true when it had not ended by then, and the handle stays valid for a later
+   nk_platform_is_process_running. The caller's thread blocks for that wait. An Android title
+   gets SIGKILL and up to 1 s, after a ".stop" file that keeps a process Android starts again
+   for the same launch from playing; one whose process does not exist yet is told not to start
+   that way, and counts as ended only once it is. No signal and no terminate goes to a process
+   by a number alone: see "Whose number it is" (POSIX), "What a stop reaches" (Win32) and the
+   title's name check (Android) in the backends.
+   A process that has not ended by then is not left at that: every NK_PLATFORM_FORCE_AGAIN_MS
+   the next nk_platform_is_process_running that still sees it forces its end again (POSIX:
+   SIGKILL; Win32: the job and the process are terminated), after the look, so only the
+   process the handle follows is hit, and without a wait, so a look takes no longer for it.
+
+   What is left after all that is what the system itself cannot end, and only that. A forced
+   close asks nothing of the program, but the system carries it out when the program's threads
+   leave the kernel. Windows: TerminateProcess "stops execution of all threads within the
+   process and requests cancellation of all pending I/O. The terminated process cannot exit
+   until all pending I/O has been completed or canceled" (Microsoft Learn, TerminateProcess
+   function, Remarks). Linux: SIGKILL "cannot be caught, blocked, or ignored" (signal(7)), but
+   a thread in an uninterruptible sleep, state D in ps(1) and proc_pid_stat(5), takes no signal
+   before the call it sleeps in returns. So a thread stuck inside a driver keeps its process,
+   on either system, until the driver lets go; the forced close goes on being repeated, and
+   takes effect when it does. The player is told that the game could not be stopped and may
+   still be running (GAME_STOP_FAILED), and no more than that: no text the player reads
+   promises that a forced close always ends a game. A host policy that refuses every signal
+   (EPERM, reported as PROCESS_STOP_REFUSED) is the system's own refusal in the same way. */
 #define NK_PLATFORM_TERMINATE_WAIT_MS 2000
+#define NK_PLATFORM_FORCE_AGAIN_MS 1000u
 void nk_platform_terminate_process(NkProcessHandle *process);
 void nk_platform_close_process(NkProcessHandle *process);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLATFORM_STOP_TEST_SEAM)
+/* Test seam: a child the host does not end. While `process_id` is named here, the backend
+   leaves out every end it would ask of or force on that process, its group or job and the
+   processes it started; its waits and looks run as always. A test then has a child that
+   outlives a stop without a gap in the stop to stage one with. 0 names none; one at a time.
+   Win32 and the POSIX fork/exec children have it; an Android title does not. */
+#define NK_PLATFORM_HAS_STOP_TEST_SEAM 1
+void nk_platform_test_set_unstoppable(int process_id);
+/* Test seam, POSIX: the system has no pidfds, as before Linux 5.3 or in a sandbox that refuses
+   them, so every process is taken by its number and start time. */
+void nk_platform_test_set_no_pidfd(bool none);
+#endif
 /* Whether nk_platform_bring_process_window_to_front can work on this host at all. Win32 can;
    no POSIX backend raises another process's window (X11 and Wayland leave focus to the
    window manager), so a false from the raise there is expected rather than a failure. */
@@ -1493,6 +1553,9 @@ bool nk_platform_os_error_is_path_too_long(int os_error);
    rename reports for an open file in it, but which can also be a missing permission. POSIX: never,
    since an open file stops neither there. */
 bool nk_platform_os_error_is_held(int os_error);
+/* The same for a file that could not be opened or read. Win32: a sharing or lock violation only, since
+   access denied is then a missing permission. POSIX: never. */
+bool nk_platform_os_error_is_open_elsewhere(int os_error);
 /* Stops the calling thread for about this long: for a wait between tries, never on the UI thread. */
 void nk_platform_pause(unsigned int milliseconds);
 
@@ -1549,6 +1612,17 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep);
    False, after an NK_ENV_IMPORT_FAILED line in the system log, when a variable could not be
    applied. Everywhere else it does nothing and returns true. */
 bool nk_platform_android_import_environment(void *jni_env);
+
+/* Android only, and defined only there: the Java string (a jstring local reference) for UTF-8
+   `text`, through jni_env, the calling thread's JNIEnv. JNI's NewStringUTF wants Modified UTF-8 and
+   does not check it, so text from native code goes through here instead (#5130). NULL when the text
+   is not well-formed or Java has no memory for it, after an NK_JAVA_TEXT_REFUSED line in the system
+   log that names the value by `what` ("argument 3"), never by its content; no Java exception is
+   left pending, and errno is EILSEQ for text that is not well-formed, else ENOMEM. from_java also
+   takes text Java gave through JNI's GetStringUTFChars, as SDL's strings are: Modified UTF-8 may
+   write a character past U+FFFF as two surrogates. */
+void *nk_platform_android_new_string(void *jni_env, const char *text, const char *what,
+                                     bool from_java);
 
 /* The SR_GPU_GE value a title gets when its launch names none: what in-app Play sets
    (nk_launch_start), and what a title started straight through Android's TitleActivity gets as its

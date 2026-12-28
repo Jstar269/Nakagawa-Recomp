@@ -4,8 +4,8 @@
 /* Check for updates (AGENTS.md section 5).
  *
  * The player asks GitHub's public Releases API which Nakagawa versions exist,
- * only when the user presses Check for updates or has turned on the check at
- * start. The request is anonymous: no ID, no hardware or game information.
+ * only when the user presses Check for updates, has turned on the check at
+ * start, or starts a game with Online play on, whose card says so (#5839). The request is anonymous: no ID, no hardware or game information.
  * Downloading the newer Windows ZIP is a second, separate click. It first fetches
  * the release's checksum file "<zip>.sha256" and its two minisign signatures, the
  * Ed25519 "<zip>.sha256.minisig" and the post-quantum SLH-DSA "<zip>.sha256.minisig2"
@@ -227,12 +227,22 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSig
                                const char *signature_pq_text, size_t signature_pq_length,
                                char out_sha256[65], NkUpdateError *error);
 
+/* The transport to use, with its context. For the native one that is native: the update's own
+   user agent, and the cancel of the PackageHttpOptions the caller gave, if any. */
+PackageHttpOpen nk_update_transport(PackageHttpOpen transport, void **context,
+                                    PackageHttpOptions *native);
+
+/* Whether a check can reach GitHub at all: transport is given, or this host has a native one. */
+bool nk_update_check_available(PackageHttpOpen transport);
+
 /* Asks GitHub for the latest full release (NK_UPDATE_RELEASES_URL) and compares it, for
    target (NULL: nk_update_host_target()), with current_version. A NULL transport is the
    native one: where there is none the check is UPDATE_PLATFORM_UNSUPPORTED, and where the
-   host's HTTPS client is missing (Linux without libcurl) it is UPDATE_TRANSPORT_MISSING.
-   GitHub answering with an error is UPDATE_GITHUB_REFUSED, here and in nk_update_download;
-   UPDATE_OFFLINE is only for GitHub not reached. */
+   host's HTTPS client is missing (Linux without libcurl 7.66 or newer) it is
+   UPDATE_TRANSPORT_MISSING. GitHub answering with an error is UPDATE_GITHUB_REFUSED, here and
+   in nk_update_download; UPDATE_OFFLINE is only for GitHub not reached.
+   With the native transport, transport_context is NULL or a PackageHttpOptions whose cancel
+   ends its requests from another thread; the user agent is always NK_UPDATE_USER_AGENT. */
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);
@@ -252,7 +262,9 @@ typedef struct {
    On success out_zip_path names the verified file and out_identity, if supplied, receives
    the authenticated digest and checked size; on failure it stays cleared. On any failure
    nothing is left behind.
-   progress may cancel by returning false. */
+   progress may cancel by returning false. It is called after each part of the file, and once
+   more, with 0 received, when a request fails: false then says the user stopped it, and the
+   error is UPDATE_DOWNLOAD_CANCELLED. transport and transport_context are nk_update_check's. */
 bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,

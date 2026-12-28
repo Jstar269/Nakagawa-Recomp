@@ -4,7 +4,8 @@
 /* Unit tests for opt-in libretro cover art (src/player/cover_art.c, #2632).
  * Steam artwork from SteamGridDB (src/player/steam_art.c, #2810) is tested here too.
  * Most HTTP exchanges use an in-memory fake transport. The route test near the end talks to a
- * server of its own on the loopback address (127.0.0.1, a port the system picks). No test here ever
+ * server of its own on the loopback address (127.0.0.1, a port the system picks), and so does the
+ * stalled-connection test, over the player's own Linux transport. No test here ever
  * touches the internet (AGENTS.md section 5). */
 
 #if !defined(_WIN32) && !defined(_WIN64)
@@ -22,6 +23,7 @@
 #  include <errno.h>
 #  include <fcntl.h>
 #  include <netinet/in.h>
+#  include <pthread.h>
 #  include <sys/socket.h>
 #  include <unistd.h>
 #endif
@@ -703,8 +705,7 @@ static void lb_nonblocking(LbSock sock) {
    package_http_open_following (the rule its WinHTTP transport keeps, #4776): within the allowed
    host only, and a redirect to another host comes back unfollowed, naming that host, for the code
    under test to refuse. The server is pumped from the client's own reads, so no thread, sleep or
-   fixed port is needed. The Content-Type header is sent as a real server sends it, and nothing
-   passes it on: the player's transport does not read it either, so the bytes decide. */
+   fixed port is needed. */
 
 typedef struct {
     int status;                      /* 200, 302, 404 ... */
@@ -976,6 +977,8 @@ static bool lb_get_once(void *context, const char *url, const char *user_agent,
     length = strstr((char *)block, "\r\nContent-Length: ");
     hop->has_content_length = length != NULL && length < end;
     if (hop->has_content_length) hop->content_length = (uint64_t)strtoull(length + 18, NULL, 10);
+    const char *type = strstr((char *)block, "\r\nContent-Type: ");
+    if (type && type < end) sscanf(type + 16, "%95[^\r\n]", hop->media_type);
     srv->lead_size = used - (size_t)(end - (char *)block);
     srv->lead_pos = 0u;
     LB_REQUIRE(srv->lead_size <= sizeof(srv->lead));
@@ -1005,10 +1008,8 @@ static bool lb_open(void *context, const char *url, const char *allowed_hosts,
    thumbnails.libretro.com answers with: a real PNG about 45 KB long that arrives over several reads
    and that the library page's own decoder draws, a redirect within the host, a 404 page for a name it
    does not have, a redirect to another host, an answer cut short, one that declares more than the
-   limit, and a page where a picture should be. The Content-Type is sent as the real server sends
-   it, and a label that does not match the bytes changes nothing: the player's transport does not
-   read the header, so the bytes decide (a page labelled image/png is refused, a picture labelled
-   text/html is installed). Each failure runs with a cover already installed for the disc, which
+   limit, and a page where a picture should be. Both the label and the bytes are checked.
+   Each failure runs with a cover already installed for the disc, which
    must stay byte for byte as it was. Outside a refresh a failure shows no message: the library page keeps drawing
    that cover, or its placeholder when there is none, and the disc is not asked for again this
    session (player_cover_art_tick). The switch that keeps the player from asking at all is the
@@ -1222,6 +1223,7 @@ static void test_route_over_loopback(void) {
                                      sizeof(kNotFoundPage) - 1u, -1}};
         const LbReply page_as_png[1] = {{200, NULL, "image/png", kNotFoundPage,
                                          sizeof(kNotFoundPage) - 1u, -1}};
+        const LbReply png_as_page[1] = {{200, NULL, "text/html", png, png_size, -1}};
         struct {
             const char *name;
             const LbReply *replies;
@@ -1236,6 +1238,7 @@ static void test_route_over_loopback(void) {
             {"redirect to another host", elsewhere, 2u, true, NK_COVER_ART_REDIRECT_REFUSED, 1u},
             {"no such cover", missing, 1u, true, NK_COVER_ART_NOT_FOUND, 1u},
             {"a page labelled as a picture", page_as_png, 1u, true, NK_COVER_ART_INVALID_PNG, 1u},
+            {"a picture labelled as a page", png_as_page, 1u, true, NK_COVER_ART_INVALID_PNG, 1u},
         };
         for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
             NkCoverArtStatus status;
@@ -1272,11 +1275,11 @@ static void test_route_over_loopback(void) {
         assert(srv.served == 1u && srv.requests[1][0] == '\0' && srv.responses_closed == 1);
         lb_finish(&srv);
 
-        /* A real picture labelled as a page is installed: the bytes are what is checked. */
+        /* A picture with no Content-Type still has to decode. */
         assert(nk_remove_utf8(cache_path) == 0);
         {
-            const LbReply png_as_page[1] = {{200, NULL, "text/html", png, png_size, -1}};
-            lb_start(&srv, png_as_page, 1u);
+            const LbReply unlabelled[1] = {{200, NULL, NULL, png, png_size, -1}};
+            lb_start(&srv, unlabelled, 1u);
             assert(nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, data_root, "ULUS10000", kSha1,
                                                "0badf00d", NULL, NULL, NULL, NULL,
                                                &source) == NK_COVER_ART_OK);
@@ -1800,6 +1803,85 @@ static void test_steam_art_over_loopback(void) {
     printf("[COVER_ART_TEST] steam_art_over_loopback: PASS\n");
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+/* The server's side of the stalled connection: takes it, reads nothing and answers nothing, then
+   cancels the request as the UI thread does, the flag first. */
+typedef struct {
+    LbServer srv;
+    PackageHttpCancel *http_cancel;
+    pthread_mutex_t mutex;
+    bool cancelled;
+    struct timespec cancelled_at;
+} StalledServer;
+
+static bool stalled_is_cancelled(void *context) {
+    StalledServer *stalled = (StalledServer *)context;
+    pthread_mutex_lock(&stalled->mutex);
+    bool cancelled = stalled->cancelled;
+    pthread_mutex_unlock(&stalled->mutex);
+    return cancelled;
+}
+
+static void *stalled_accept_then_cancel(void *context) {
+    StalledServer *stalled = (StalledServer *)context;
+    stalled->srv.conn = accept(stalled->srv.listener, NULL, NULL);
+    LB_REQUIRE(stalled->srv.conn != LB_INVALID);
+    clock_gettime(CLOCK_MONOTONIC, &stalled->cancelled_at);
+    pthread_mutex_lock(&stalled->mutex);
+    stalled->cancelled = true;
+    pthread_mutex_unlock(&stalled->mutex);
+    package_http_cancel(stalled->http_cancel);
+    return NULL;
+}
+#endif
+
+/* #5665: a cover whose server takes the connection and never answers held the player's close until
+   the transport gave up. This is the player's own transport, the system's libcurl: it takes HTTPS
+   to a named host only, so the loopback server stands where https_proxy points and nothing leaves
+   the machine. 5 seconds is generous for a busy PC and far below the 15 the connection may take. */
+static void test_cancel_ends_a_stalled_native_request(void) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    StalledServer stalled;
+    PackageHttpOptions options = {NK_COVER_ART_USER_AGENT, NULL};
+    char data_root[NK_MAX_PATH];
+    char dest[NK_MAX_PATH];
+    char proxy[64];
+    struct timespec ended;
+    pthread_t server;
+    if (!package_http_curl_system()) {
+        printf("[COVER_ART_TEST] cancel_ends_a_stalled_native_request: SKIP (no system libcurl)\n");
+        return;
+    }
+    memset(&stalled, 0, sizeof(stalled));
+    assert(pthread_mutex_init(&stalled.mutex, NULL) == 0);
+    options.cancel = stalled.http_cancel = package_http_cancel_create();
+    assert(options.cancel);
+    assert(nk_platform_get_app_data_dir(data_root, sizeof(data_root)));
+    assert(nk_cover_art_cache_path(data_root, "5555555555555555555555555555555555555555", dest,
+                                   sizeof(dest)));
+    lb_start(&stalled.srv, NULL, 0u);
+    snprintf(proxy, sizeof(proxy), "http://127.0.0.1:%u", (unsigned)stalled.srv.port);
+    assert(setenv("https_proxy", proxy, 1) == 0);
+    assert(unsetenv("no_proxy") == 0 && unsetenv("NO_PROXY") == 0);
+    assert(pthread_create(&server, NULL, stalled_accept_then_cancel, &stalled) == 0);
+
+    assert(nk_cover_art_fetch_url(NULL, &options, TEST_BOXART_URL, NK_COVER_ART_HOST, dest,
+                                  stalled_is_cancelled, &stalled, NULL) == NK_COVER_ART_CANCELLED);
+    clock_gettime(CLOCK_MONOTONIC, &ended);
+    assert(pthread_join(server, NULL) == 0);
+    assert(ended.tv_sec - stalled.cancelled_at.tv_sec < 5);
+    assert(!file_exists(dest));
+
+    assert(unsetenv("https_proxy") == 0);
+    lb_finish(&stalled.srv);
+    package_http_cancel_destroy(options.cancel);
+    pthread_mutex_destroy(&stalled.mutex);
+    printf("[COVER_ART_TEST] cancel_ends_a_stalled_native_request: PASS\n");
+#else
+    printf("[COVER_ART_TEST] cancel_ends_a_stalled_native_request: SKIP (Linux's transport only)\n");
+#endif
+}
+
 /* Discs with no cover art this session are remembered by SHA-1 (any case). */
 static void test_session_misses(void) {
     NkCoverArtMisses *misses = (NkCoverArtMisses *)calloc(1u, sizeof(*misses));
@@ -1855,6 +1937,7 @@ int main(void) {
     test_steam_art_bad_pictures();
     test_steam_art_cancel();
     test_steam_art_over_loopback();
+    test_cancel_ends_a_stalled_native_request();
     test_session_misses();
 
     native_test_assert_real_config_untouched();

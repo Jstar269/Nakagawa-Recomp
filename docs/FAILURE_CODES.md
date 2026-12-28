@@ -301,9 +301,9 @@ Do not rename, remove or rewrite modules in the original image.
 | `PACKAGE_REUSE_REFUSED` | route | The reusable package's cache key differs from this build's, so its generated C is not reused. |
 | `PACKAGE_REVALIDATION_FAILED` | player | The installed package failed its check. |
 | `PACKAGE_ROUTE_FAILED` | route | The package route stopped on a file-system or value error that carries no more specific route code. |
-| `PACKAGE_UNSUPPORTED_PATH` | route | A path has spaces or characters the Make recipes cannot quote, and no short-name form exists. For the output directory this also means that no other folder could be used for the build: not beside the data folder, not the temporary folder and not the drive's root. `NK_BUILD_ROOT` can name one. On Windows also: the folder's name has a letter or a character the build tools can't read, and no other name for it could be made in `C:\ProgramData`; use folders with plain letters (`--user-data-root`). |
-| `RUNTIME_PACKAGE_NOT_READY` | player | The game has no usable package for this launch. It may be missing, incompatible, or a transferred Android package may have been refused. Use **Copy details** to see the reason. On a PC, use the build or repair action the game page offers. On Experimental Android, check the matching stock export and its two inbox folders; the launcher APK does not build a replacement. |
-| `PACKAGE_FOLDER_LOCKED` | player | The builder could not move the new package folder into place because access to it was denied. Often another program, such as a security scan of the new files, still had it open: wait a moment and build again. If it keeps happening, read the path in **Copy details** and check that you are allowed to write to that folder. Keep the package cache and leave security software enabled. |
+| `PACKAGE_UNSUPPORTED_PATH` | route | A path has spaces or characters the Make recipes cannot quote, and no short-name form exists. For the output directory this also means that no other folder could be used for the build: not beside the data folder, not the temporary folder and not the drive's root. `NK_BUILD_ROOT` can name one. An enhancement data root is read in place, so only its short form or a move to another location helps. On Windows also: the folder's name has a letter or a character the build tools can't read, and no other name for it could be made in `C:\ProgramData`; use folders with plain letters (`--user-data-root`). |
+| `RUNTIME_PACKAGE_NOT_READY` | player | The game has no usable package for this launch. It may be missing, incompatible, or a transferred Android package may have been refused (`ANDROID_IMPORT_*`, each with its own sentence on the card). Use **Copy details** to see the reason. On a PC, use the build or repair action the game page offers. On Experimental Android, check the matching stock export and its two inbox folders; the launcher APK does not build a replacement. |
+| `PACKAGE_FOLDER_LOCKED` | route, player | On Windows, the builder could not move the new package folder into place because access to it was denied. Often another program, such as a security scan of the new files, still had it open: wait a moment and build again. If it keeps happening, read the path in **Copy details** and check that you are allowed to write to that folder. Keep the package cache and leave security software enabled. |
 | `PACKAGE_RESTORE_UNREADABLE` | player | The builder could not list the cache for a package left aside by an interrupted swap. Keep the cache and previous copies, check the drive and folder access, then retry the build. |
 | `ENCRYPTED_EXECUTABLE` | player | The disc's EBOOT.BIN could not be decrypted by the built-in check, and no usable decrypted executable was available. Read the reason in **Copy details**. If you have a decrypted EBOOT.elf from your own disc, place it in the per-title folder named in the details. Keep the original image unchanged. |
 | `ENCRYPTED_MODULE` | player | A disc module is encrypted and no usable decrypted copy was available. Read the details for the module name and the reason. If you have a decrypted copy from your own disc, place it in the per-title folder named there. Keep the original image unchanged. |
@@ -336,6 +336,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `EXITED_ZERO_BEFORE_FRAMEBUFFER_SETUP` | report | The runtime exited cleanly before the game set up its display. |
 | `EXITED_ZERO_BEFORE_HLE` | report | The runtime exited cleanly before the game's first system call. |
 | `EXPERIMENTAL_LAUNCH_UNAVAILABLE` | player | Launch now was asked for an experimental title; it is refused and the title is not added. Add and build it from its page, then start it with `--launch-title=<disc ID>` ([Experimental titles from the command line](TITLE_TESTING.md#experimental-titles-from-the-command-line)). |
+| `GAME_STOP_FAILED` | player | The game was asked to stop, but its process was not seen to end within ten seconds. It still counts as running, so its saves and files stay closed to changes. |
 | `GUEST_ACTIVITY_UNVERIFIED` | report | The runtime's telemetry did not show a system call. |
 | `GUEST_EXIT_REQUESTED` | report | After presenting frames, the game asked to exit (`sceKernelExitGame`) and the runtime ended with status 0. The launch log holds what the game printed first. |
 | `GUEST_THREADS_ASLEEP` | report | After presenting frames, every remaining game thread went to sleep (`sceKernelSleepThread`) and nothing was left to wake one, so the runtime ended with status 0 (`GUEST_THREADS_ASLEEP` in its output). |
@@ -369,6 +370,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `NO_FRAME_SUBMISSIONS` | report | No checked frame reached the presenter. |
 | `OLDER_SAVE_FOUND` | player | The game was not started, because an older Nakagawa saved to its old folder after the saves moved to the shared Memory Stick, and **Play** was pressed before the launcher had said so. Open the game's Saves page and choose **Bring in**, or choose **Play anyway** to start without that save. |
 | `PROCESS_SPAWN_FAILED` | player | The game could not be started: a last check before start refused it, or the operating system did not start the process. |
+| `RECORDING_FOLDER_UNAVAILABLE` | player | **Record the next session** is on and its folder, `logs/recordings`, could not be created or used, so the game was not started. Free some space or fix the folder's permissions, or turn the switch off to play without a recording. |
+| `RECORDING_NEEDS_REBUILD` | player | **Record the next session** is on and the game's package was built before Nakagawa could record a session, so the game was not started. Rebuild the package, or turn the switch off. |
 | `RUNTIME_ARGUMENT_FAILURE` | report | The runtime refused its launch arguments. |
 | `RUNTIME_ELF_REJECTED` | report | The runtime refused the executable's load layout. |
 | `RUNTIME_ERROR_EXIT` | player | The game's process exited with a non-zero code at or after 500 ms, without naming a stop boundary. On Android, exit 126 or 127 without a boot event is `RUNTIME_PREMATURE_EXIT` instead. |
@@ -417,6 +420,13 @@ Do not rename, remove or rewrite modules in the original image.
 | --- | --- | --- |
 | `ANDROID_APK_PICKER_FAILED` | player | Build for Android: the file picker for the Nakagawa APK could not open, or returned a file too deep to read. |
 | `ANDROID_FILE_FAILED` | player | An Android game's page: the exported file could not be picked, copied or unpacked into the package inbox. Nothing was added. |
+| `ANDROID_IMPORT_COPY` | player | Import and play or Replace and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The build or its disc record could not be copied into the app's private staging folder: a listed file is missing, or the device is full. |
+| `ANDROID_IMPORT_INSTALLED` | player | Import and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The game already has an installed build, which Import does not replace. |
+| `ANDROID_IMPORT_NO_BUILD` | player | Import and play or Replace and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The inbox no longer has a build for the game, or the library entry has no disc image to check it against. |
+| `ANDROID_IMPORT_PROFILE` | player | Import and play or Replace and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. An Experimental game's profile could not be copied beside the build for the check. |
+| `ANDROID_IMPORT_RECORD` | player | Import and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The build's record of the disc differs from the one the app keeps for the game. |
+| `ANDROID_IMPORT_SAVE` | player | Import and play or Replace and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The staging folder could not be made, or the checked build could not be moved into place. |
+| `ANDROID_IMPORT_UNUSABLE` | player | Import and play, in the details of a `RUNTIME_PACKAGE_NOT_READY` card. The build failed the package check: damaged, cut short, or made for another disc, device or app version. The rest of the line is the check's own reason. |
 | `ANDROID_APK_REQUIRED` | player | Build for Android: no Nakagawa APK was named, so there is no SDL3 to link the game against. |
 | `ANDROID_APK_UNREADABLE` | player | Build for Android: the file chosen as the Nakagawa APK could not be read as an APK. |
 | `ANDROID_APK_UNUSABLE` | player | Build for Android: the APK holds no whole arm64 `libSDL3.so`, so it is not a Nakagawa APK the game can be built for. |
@@ -449,13 +459,14 @@ Do not rename, remove or rewrite modules in the original image.
 | `DESTINATION_WRITE_FAILED` | player | A verified download could not be moved into place, or its downloads folder could not be prepared. |
 | `DISC_IMPORT_FAILED` | player | The launcher could not copy the picked Android document into its library. The message names the cause. |
 | `DISC_PATH_TOO_LONG` | player | The disc image picked in the file picker, or dropped alone on the window, is in a folder too deep to read, so it was not added. |
-| `DISC_PICKER_FAILED` | player | The file picker for a disc image could not open, whichever button or key opened it (such as **Choose a disc image** or **Choose an .iso file**). The card's details give the system's reason. Nothing was added. |
+| `DISC_PICKER_FAILED` | player | The file picker for a disc image, or on Android for a game's own decrypted files, could not open, whichever button or key opened it (such as **Choose a disc image**, **Choose an .iso file** or **Choose files**). The card's details give the system's reason. Nothing was added. |
 | `DISK_FULL` | player | The system reported that the disk is full while a file or folder was being saved. |
 | `DISK_WRITE_FAILED` | player | A folder or file for the build tools could not be made or written, or the Python runtime could not be prepared or moved into app data. When the system gave a reason, the message includes it. |
 | `ERROR_UNKNOWN` | player | The player raised an error without a code. This is a defect in the player. |
 | `FACTORY_RESET_BUSY` | player | Factory reset has to wait for a running operation. |
 | `FACTORY_RESET_FAILED` | player | Factory reset did not finish. |
 | `FACTORY_RESET_UNVERIFIED_ROOT` | player | Factory reset could not establish that it can move the data folders safely. Nothing was moved. The card names the folders in use and, except on Android, offers **Open data folder**. |
+| `FONT_PICKER_FAILED` | player | The file picker for **Choose font files** could not open. The card's details give the system's reason. No fonts were imported. |
 | `FOLDER_OPEN_FAILED` | player | A folder could not be opened. |
 | `HASH_MISMATCH` | player | A download did not match its pinned SHA-256. |
 | `HOMEBREW_KEPT_COPY_NOT_DELETED` | player | **Delete kept copy** could not remove a homebrew program's kept copy; the message says why. |
@@ -536,6 +547,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_NO_WINDOWS_ZIP` | player | The release has no download for this system (the Windows ZIP, the Linux archive or the Android APK; the code keeps its first name). |
 | `UPDATE_OFFLINE` | player | GitHub could not be reached. |
 | `UPDATE_PLATFORM_UNSUPPORTED` | player | This step of updating is not built for this system: the check and the download work on Windows, Linux and Android, Install on Windows, Linux x86-64 and Android. |
+| `UPDATE_PROXY_SIGN_IN` | player | The network's proxy asks for a sign-in (HTTP 407), which Nakagawa cannot give. |
 | `UPDATE_REDIRECT_REJECTED` | player | GitHub redirected to a host the updater does not use. |
 | `UPDATE_SAVE_FAILED` | player | The download could not be saved. |
 | `UPDATE_SIGNATURE_INVALID` | player | The release's signature does not match its checksum file. |
@@ -543,7 +555,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_SIGNATURE_UNKNOWN_KEY` | player | The release is signed with a key this build does not know. |
 | `UPDATE_SIGNATURE_UNREADABLE` | player | The release's signature file is not in the expected form. |
 | `UPDATE_START_FAILED` | player | An update step could not start. |
-| `UPDATE_TRANSPORT_MISSING` | player | The Linux player cannot use libcurl. The system library is missing or incomplete, or a libcurl file was found beside the executable. |
+| `UPDATE_TRANSPORT_MISSING` | player | The Linux player cannot use libcurl. The system library is missing, older than 7.66 or incomplete, or a libcurl file was found beside the executable. |
 | `UPDATE_UNPACK_FAILED` | player | The archive tool (Windows' `tar.exe`, or on Linux the system's tar) did not start, or stopped with an error while unpacking. The message names its output file only when the player kept one. The download is left in place, and **Open folder** shows it, to unpack by hand. |
 | `UPDATE_UNPACK_UNAVAILABLE` | player | The archive tool was not found: Windows' `tar.exe`, or on Linux the system's tar in `/usr/bin` or `/bin`. |
 | `UPDATE_VERSION_UNKNOWN` | player | This build carries no version to compare. |
@@ -577,7 +589,7 @@ in capitals (`SEMANTIC_BOUNDARY: AOT_RETURN_TARGET_MISMATCH`); the player reads 
 | `aot-return-tracking-corrupt` | 1034 | A translated call ended and the runtime's record of it was gone. This is a defect in Nakagawa. |
 | `aot-return-tracking-unavailable` | 1034 | The host had no memory for the record of another nested call. |
 | `display-unsupported` | 4545 | The game window cannot use the display: it offers no picture mode the window can show the game, its pause menu and its HUD in (a display set to HDR only, for example), its picture modes lack a use the window draws with, or their list kept changing while it was read. At the start no window opens and the game does not start; while the game runs, the display changed or the window moved to such a display. The runtime prints `DISPLAY_UNSUPPORTED`; the launcher's card says the game can't be shown on this display and to try HDR off or another display. |
-| `graphics-device-lost` | 3741 | The graphics device was lost (the driver may have reset) or presenting could not recover, so no more frames can be shown. The runtime prints `RENDERER_LOST` and stops as a closed window does; the launcher's card says the graphics device was lost. |
+| `graphics-device-lost` | 3741 | The graphics device was lost (the driver may have reset) and ten tries to start the graphics again failed, or presenting could not recover, so no more frames can be shown. The runtime prints `RENDERER_LOST` and stops as a closed window does; the launcher's card says the graphics device was lost. |
 | `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. While a VBLANK handler of the game is enabled, the run ends only after the handler ran on 64 VBLANKs with nothing else ahead and no thread became ready, and the line says that it ran. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
 | `host-fiber-stack-bounds-unavailable` | 118 | The dispatcher could not measure the host fiber stack before a nested guest call. |
 | `host-fiber-stack-exhausted` | 118 | A nested guest call would leave less than the 128 KiB safety margin on the host fiber stack. |
@@ -594,7 +606,7 @@ in capitals (`SEMANTIC_BOUNDARY: AOT_RETURN_TARGET_MISMATCH`); the player reads 
 | `target-not-executable` | 118 | The game jumped to an address outside executable code. |
 | `unsupported-import-<name>` | 308 | The game called the system function `<name>`, which Nakagawa does not provide. The runtime's stop line and boot event cite 1139 instead for a `sceNetAdhoc` function, and 4323 for another `sceNet`, `sceHttp` or `sceSsl` function. |
 | `unsupported-interpreter-form` | 118 | The interpreter met an instruction form it does not run. |
-| `window-unavailable` | 5083 | No presenter could open the game window: the Vulkan window did not start (no display, or no Vulkan driver or loader, for example) and no GDI window could take its place, or a frame copy could not be allocated. The player sets `SR_WINDOW_REQUIRED=1` for the games it starts, and `0` for a headless acceptance launch. A launch with `1` stops before the game starts, with status 2, and the runtime prints `WINDOW_UNAVAILABLE` after the line that says what failed. The launcher's card says the game window couldn't open, what to check and where the log is. A window launch without `SR_WINDOW_REQUIRED` keeps running with no window, as before. |
+| `window-unavailable` | 5083 | No presenter could open the game window: the Vulkan window did not start (no display, or no Vulkan driver or loader, for example) and no GDI window could take its place, or a frame copy could not be allocated. The player sets `SR_WINDOW_REQUIRED=1` for the games it starts, and `0` for a headless acceptance launch. A launch with `1` stops before the game starts, with status 2, and the runtime prints `WINDOW_UNAVAILABLE` after the line that says what failed. The launcher's card says the game window couldn't open (on Android, that the game's graphics couldn't start), what to check and where the log is. A window launch without `SR_WINDOW_REQUIRED` keeps running with no window, as before. |
 
 ## Adding a code
 

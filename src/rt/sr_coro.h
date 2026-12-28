@@ -140,7 +140,9 @@ int sr_coro_thread_stack_calls_switch(void);
  * self-switches never) and far below anything that costs real memory or time. */
 #define SR_CORO_LC_MAX_ADOPTIONS    4u
 #define SR_CORO_LC_MAX_SELF_SWITCH  1024u
-#define SR_CORO_LC_MAX_TRACKED      256
+/* Both joined native suites create more than 256 distinct coroutine addresses. Keep every
+ * incarnation in the test registry so its final destroy-once check covers the whole run. */
+#define SR_CORO_LC_MAX_TRACKED      2048
 
 typedef struct SrCoroLifecycle {
     unsigned long adoptions;          /* successful sr_coro_main() calls */

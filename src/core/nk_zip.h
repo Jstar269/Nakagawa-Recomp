@@ -121,6 +121,7 @@ typedef enum {
 typedef struct {
     NkZipStatus status;
     NkZipOutput output;
+    int os_error;            /* host error when available, zero otherwise */
     char entry[160];
 } NkZipError;
 

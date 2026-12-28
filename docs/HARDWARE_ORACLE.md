@@ -92,12 +92,12 @@ and PSP-GE-RASTER-004 (their entries below). Not measured at all:
 - depth writes and the depth test at columns at or past the depth buffer width, and a depth-only clear under
   a scissor, outside PSP-GE-RASTER-004's cells (PSP-GE-RASTER-002's own depth cells stay UNDECIDED: its depth
   view read 0 for every word);
-- clipping, the guard band and back-face culling;
-- scissor rectangles smaller than the surface: every cell scissors to the full surface;
-- index buffers, and vertex formats no cell uses;
-- swizzled, DXT and 32-bit-index CLUT textures;
-- lighting beyond PSP-GE-LIGHT-001's cells (other light types and colours, several lights), texture
-  projection and texture-coordinate generation, and splines and patches;
+- clipping, the guard band, back-face culling, scissor and region rectangles, index buffers, vertex formats,
+  and swizzled, DXT and 16- and 32-bit-index CLUT textures outside the cells of PSP-GE-FAMILY-001 and
+  PSP-GE-FAMILY-002 (their entry below);
+- lighting beyond the cells of PSP-GE-LIGHT-001 and PSP-GE-FAMILY-001 (other light types and colours, several
+  lights), texture projection and texture-coordinate generation, and splines and patches. Public recordings of
+  a PSP cover much of this; #2808 names them;
 - on Vulkan: render scales above 1, the 23 fallback cells (no Vulkan claim), the 20 rounding cells
   (a known gap, tracked on #343), and the `ge-weight` and `ge-rtt` cells, which no Vulkan case
   draws.
@@ -1402,12 +1402,13 @@ One console is one data point; see §11. Nothing here closes issue #70
   The Vulkan backend runs the same cells: `src/rt/gpu_sdl3vk/ge_gpu_selftest.inc` carries the block and the
   PSP digest table byte for byte (`tools/test_psp_oracle.py` pins all three copies), and
   `gpu_coherence_selftest --case psp-raster` (also in its default pass) draws every cell through `ge.c` with the
-  GPU hooks on at render scale 1 and compares the window it reads back with the PSP's digest. On 2026-11-29 166
+  GPU hooks on at render scale 1 and compares the window it reads back with the PSP's digest. On 2026-12-23 169
   cells are drawn on the GPU and equal the PSP, the points cell among them since the GPU draws points (#3239),
   the two cells of the depth test with stencil since the GPU draws their depth-fail and stencil-fail ops as
-  stencil passes (#3282), and the seventeen logic-operation cells (`lo-*`) since `psp.frag` runs the logic
-  operations (#3285). 3 are drawn by the software fallback and equal the PSP after the readback, which proves
-  nothing about the Vulkan raster: partial pixel masks (`msk-8888`, `msk-565`, `clr-ca-msk`). 20 are drawn on the GPU and differ from the PSP by at most 2 per colour field, because
+  stencil passes (#3282), the seventeen logic-operation cells (`lo-*`) since `psp.frag` runs the logic
+  operations (#3285), and the partial pixel masks (`msk-8888`, `msk-565`, `clr-ca-msk`) since it merges their
+  kept bits (#3294). None is drawn by the software fallback.
+  20 are drawn on the GPU and differ from the PSP by at most 2 per colour field, because
   Vulkan most likely blends and combines texture and vertex colours in floating point where the PSP truncates integer
   products: `b-sa-isa`, `b-dc-sc`, `b-idc-isc`, `b-da-ida`, `b-sub-sa-fix`, `b-rsub-sa-isa`, `tf-mod-rgb`,
   `tf-mod-rgb-x2`, `tf-mod-rgba`, `tf-mod-rgba-x2`, `tf-mod-rgba-1`, `tf-dec-rgba`, `tf-dec-rgba-x2`,
@@ -1415,10 +1416,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   `tfa-add-rgba`; each of their pixels must stay within 2 per field of the window `ge.c` draws alone, which
   equals the PSP's. Whether a rounding cell lands on the PSP's value depends on the driver: on an RTX 3080 all 20
   differ by 1 or 2, while lavapipe (hosted CI) draws `tf-mod-rgba-1` exactly, so the case accepts an equal
-  window for these cells and reports how many were exact. The case pins all three classes, so a cell that moves between them fails, and so does a
-  cell whose readback fails or that neither class drew. It found that a clear with a partial pixel mask was
-  drawn unmasked on the GPU (`clr-ca-msk`); such a clear now falls back to `ge.c`, as a masked draw already
-  did.
+  window for these cells and reports how many were exact. The case pins both classes, so a cell that moves between them fails, and so does a
+  cell that the software fallback drew or whose readback fails. It found that a clear with a partial pixel mask
+  was drawn unmasked on the GPU (`clr-ca-msk`), which was fixed before the shader took such masks.
 
 - **PSP-3000 single-case runs of the `ge-mip` and `ge-sync-ids` probes on commit `66940d76` (2026-10-31)**:
   system software 6.61, ARK-5.1.0 (owner); `pspver` 6.6.0. PSPLink 3.2.1, operator-declared model PSP-3000,
@@ -1526,7 +1526,13 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *k = 1 is exact.* Each of the 272 pixels is round(255 z).
   - *k >= 2 is an approximation.* The pixel never decreases as z rises, is at most 0.5 above 255 z^k (computed
     on the host in double precision) and up to 16 (k 2) to 30 (k 128) below it, so the GE does not compute a
-    correctly rounded power.
+    correctly rounded power. The formula comes from a public PSP recording, pspautotests
+    `gpu/lighting/specular`: exp2(k log2 z), with log2 and exp2 each a straight line between powers of two,
+    and k cut to the top 4 bits of its mantissa. `ge_light_pow` in `src/rt/ge.c` computes it. It gives all 32
+    recorded values, in their steps of four. The cut is stated by the recording's source; its values do not tell
+    a cut k from an uncut one, and every k of `ge-light` fits in 4 bits, so no recorded value shows it. Against
+    these cells it is up to 16 (k 2) to 28 (k 128) below and, at k 3.5, up to 1.6 above, so a unit or two of
+    the PSP's rounding is still unexplained.
 
   `ge-clut-mip` (#2031): a four-level indexed texture whose level-L texel in column x holds index
   base + 4 L + (x & 3), drawn at a constant level, through a CLUT whose entry k names k and the load it came
@@ -2158,6 +2164,101 @@ One console is one data point; see §11. Nothing here closes issue #70
     `0x18fe69a3`, `0x1c924122`, `0xe991ec0c`.
   - *`sceGeGetMtx`* on an idle GE returns 0 for types 0 to 11 and writes 12 words, 16 for type 10, each with a zero top
     byte. Type 12 returns `0x80000102` and writes nothing.
+- **PSP-3000 run of `ge-family-edges` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), case 215 in `tests/fixtures/psp_oracle/probe_ge_sample.c`, each launch on a fresh boot after a
+  Nakagawa Link restart and the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). The cited launch is
+  boot 365 at `c23ecf0e9` (`ge_family_edges.prx` sha256 `c25c42a6a19eda6351be6ba88c826d86160149e0b3b2296ebd3170a1303e49e5`): 469 records and the done record, all PASS,
+  acceptance-eligible with 0 blockers. Boot 364 at `817ed5d55` had 60 of these cells. It gave the same buffer in
+  58 of the 59 cells both launches have. The other, `nx-fan`, has four pixels of the system menu beside the shape on
+  boot 365, so its value here is boot 364's. Boot 364 is not eligible, because one cell drew into the guard row behind
+  the buffer; that cell is replaced. The raw envelopes and host0 logs stay in the private run directories.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-FAMILY-002` | all 78 cells (`ls-*`, `lg-*`, `rs-*`, `cut-*`, `nx-*`) | `vram-restore`; Gouraud shading, textures and culling where a plane cuts; REGION1 with other formats and strides; type 7 after a light, fog or texture size command | MEASURED: 469 records and the done record, all PASS |
+
+  What it establishes:
+  - *PRIM type 7 (#5776).* It goes on with the vertices as the PRIM before it left them. A world or view matrix, viewport
+    or offset set in between moves only the new vertices, a texture scale only their texture coordinates, and a new
+    vertex format is read for them alone. A shade mode set in between has no effect. The primitive also goes on between
+    through and transform mode, over two PRIMs of type 7 in a row, and in the next display list.
+  - *The drawing region's start (REGION1, #5717).* The picture moves up by the start's y and left by its x rounded up to
+    a multiple of 4, and pixels before the start are not drawn. With an odd x, each aligned group of four columns is
+    also mirrored: a pixel moves from column c to `c ^ 3` before the shift. With an even x, 18 among them, it is not.
+    With an x that is no multiple of 4, the drawn pixels of the group of four that x lies in land at the right edge of
+    the 64 pixel wide buffer instead, 15 rows further down than the others: one to three columns (x 17, 18 and 19 were
+    tried there; the sprite of `rs-spr-1-0` has no pixel in that group). The native selftest applies this rule to the
+    picture drawn with a start of 0 and gets the PSP's buffer in all 16 `rs-*` cells.
+  - *A flat triangle that the near plane cuts (#5717), with clipping on.* Let P be the last visible corner before the
+    outline leaves, L the point where it leaves and E the one where it comes back. The triangle P, L, E has the colour
+    interpolated at L, the rest the one at E, and the two meet along P-E. Half way between `ff` and `00` the colour is
+    `7f`. A corner past the far plane cuts nothing here, where the viewport maps every depth to one value.
+  - *Long sloped lines (#5777).* A line lights the same pixels from either end. Each end is kept in sixteenths of a
+    pixel, counted from the viewport's centre and cut off towards it. At the centre of each pixel along the line the
+    row is the one that the line's value lies in. That gives every pixel of all 33 lines, 58 to 3760 pixels long;
+    rounding the ends to the nearest or to the lower sixteenth does not. The viewport centres were 2048 and 3832.
+- **PSP-3000 runs of `ge-corner-grid` (2026-12-23 UTC)**: the same PSP-3000 and setup as the two entries around this
+  one, XMB context, case 217 in `tests/fixtures/psp_oracle/probe_ge_sample.c`. The cited launch is boot 368 at
+  `a666efccc` (`ge_corner_grid.prx` sha256 `cf37d062b926e76da6acf81ed531a5c72b121fa8682f54378b6ced740d70a340`):
+  289 records and the done record, all PASS, acceptance-eligible with 0 blockers. Boot 367 at `c004b7cc8`, also eligible,
+  had the first 24 of the 48 cells and gave the same buffers.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-FAMILY-003` | all 48 cells (`sn-*`) | `vram-restore`; w other than 1; which texel a sprite's extra column shows | MEASURED: 289 records and the done record, all PASS |
+
+  Each cell draws 16 rectangles, one edge of which passes a pixel's centre in steps of 1/64 pixel: the left or top edge,
+  and in the `sn-end-*` cells the right or bottom one. What it establishes, for triangles and sprites alike:
+  - *Through mode.* A corner is rounded down to a sixteenth of a pixel.
+  - *Transform mode.* The position times the viewport's scale is first cut off, towards the viewport's centre, at the
+    last of the 16 significant bits of the larger operand of the addition; the sum is then rounded down to a sixteenth.
+    With the centre at 2048 or 3000 that last bit is a sixteenth, so a corner left of or above the centre moves towards
+    it. With the centre at 1000 it is 1/64, and only the rounding down shows. A negative scale changes nothing.
+  - *Which pixels are lit.* A pixel is lit when its centre is not before the rounded left or top edge and lies before the
+    rounded right or bottom one. There is one exception: the left edge of a sprite, in both modes, still lights the
+    pixel when it is one sixteenth past the centre.
+
+  Runtime comparison: both renderers follow these rules where w is 1 (`ge_corner_snap`, `line_end_grid` and
+  `ge_sprite_columns` in `src/rt/ge_shared.h`). A corner with another w keeps `floor(16 x + 0.375)`, taken from PPSSPP;
+  what a PSP does there is not measured (#5832).
+
+  The native selftest runs the lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer and names each cell
+  that differs from the PSP with its issue: 1 of 95, 14 of 78 and none of 48. `gpu_coherence_selftest --case psp-family`
+  runs the same 221 lists through the Vulkan renderer at render scale 1. Of the 206 that the software renderer draws as
+  the PSP does, 196 are drawn on the GPU and equal the PSP, 9 draw nothing on either, and `sp-one` is 1 off
+  in a colour field. The other 15 agree with the software renderer within 2 per field.
+
+- **PSP-3000 runs of `ge-family` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
+  (operator-declared), case 210 in `tests/fixtures/psp_oracle/probe_ge_sample.c`, each launch on a fresh boot after a
+  Nakagawa Link restart and the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). The cited launch is
+  boot 360 at `96b5208f0` (`ge_family.prx` sha256 `a99356c7dcd22cf076bd53b324fefbbf8cecb0272d111ee177b75fe4f5998b1b`):
+  476 records and the done record, all PASS, acceptance-eligible with 0 blockers. Boot 359 at `1038ca062` gave the same
+  window in all 95 cells and is not eligible, only because the system menu drew a frame during its last check of the
+  restored video memory. Boots 355 and 356 at `c85e8631b` gave the same windows in the first 75 cells. The raw
+  envelopes and host0 logs stay in the private run directories.
+
+  The menu owns the frame buffer that the cells draw in (video memory 0x100000 to 0x1027ff, saved and put back). Each
+  cell draws again when a guard row shows that the menu drew in between. Pixels of the menu can still be counted outside
+  the window, in one cell of a launch: `ix-16-odd` on boot 356 (199), `tx-sw-c32` on boot 359 (378) and `al-dxt1` on
+  boot 360 (199). The same cells counted 0 in the other launches, and every window is the same in all of them.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-23) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-FAMILY-001` | all 95 cells (`cu-*`, `sc-*`, `rg-*`, `ix-*`, `vf-*`, `tx-*`, `al-*`, `gb-*`, `nf-*`, `ma-*`, `sp-*`, `zb-*`, `ln-*`, `eq-*`) and `ge-family-done` | the time a list took, the pixels counted outside the window | MEASURED |
+
+  The native selftest compares every cell with the software renderer and names each difference. What the last twenty
+  cells establish:
+  - *Material colours (#5669).* The ambient and the diffuse colour are separate, in whichever order they are set, with
+    and without lighting. MATERIALUPDATE does nothing for vertices without a colour.
+  - *Separate highlights (#5671).* With LIGHTMODE 1 the highlight is added after the texture, in MODULATE and in
+    REPLACE. Without a texture both modes give the same colour.
+  - *Depth buffer at the end of video memory (#5670).* A 256-wide depth buffer at 0x1E0000, whose 256 rows end with
+    video memory, draws like one at 0x1C0000.
+  - *Long lines (#5674).* A line more than 3,700 pixels long is drawn to its end, from either end and on a slope.
+  - *DXT (#5608).* A block with two equal colours has three colours and black in DXT1, DXT3 and DXT5. The alpha of
+    DXT1's black texel is 0.
 
 - **PSP-3000 runs of `hle-io-open-cells` and `cpu-edges` (2026-12-22 UTC)**: one PSP-3000, XMB context, three
   launches of each case, one launch per boot after the `transport-write` preflight (PSP-TRANSPORT-001 is not
@@ -5649,6 +5750,9 @@ not expected PSP values.
 | `hle-mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 416, game context, `e6af07f28`; 72 records and the done record, all PASS, acceptance-eligible) | #302: the cells of `mpeg-ycbcr` below with a registered list of rows, one decode in mode 3 and the project's own movie. See [PSP-MPEG-YCBCR-001 capture 2026-12-26](#psp-mpeg-ycbcr-001-capture-2026-12-26). |
 | `hle-psmf-player` | `PSP-HLE-PSMF-PLAYER-001` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 410, game context, `e6af07f28`; 85 records, all PASS; not acceptance-eligible, as four threads of the library were left after the unload) | #6094: `scePsmfPlayer` from Create to Delete with the status after each call, on the project's own movie. See [PSP-HLE-PSMF-PLAYER-001 capture 2026-12-26](#psp-hle-psmf-player-001-capture-2026-12-26). |
 | `hle-hprm-keys` | `PSP-HLE-HPRM-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 358, `e8f96af26`; 27 records) | #5678: `sceHprmPeekCurrentKey` and the two `sceHprm` latches with no remote plugged in, `scePowerTick`, the Mt19937 pair and `sceGeGetMtx`. |
+| `ge-corner-grid` | `PSP-GE-FAMILY-003` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 368, `a666efccc`; 290 records; boot 367 agrees) | #2808: how the corners of triangles and sprites are rounded to sixteenths of a pixel. |
+| `ge-family-edges` | `PSP-GE-FAMILY-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 365, `c23ecf0e9`; 470 records; boot 364 agrees) | #2808: long sloped lines (#5777), the drawing region's start and flat triangles cut by the near plane (#5717), and PRIM type 7 after a state change (#5776). |
+| `ge-family` | `PSP-GE-FAMILY-001` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 360, `96b5208f0`; 477 records) | #2808: 95 GE cells: culling, scissor and region, index buffers, vertex formats, swizzled, wide-index and DXT textures, the drawing area's edge, the near and far planes, material order, separate highlights, a depth buffer at the end of video memory and long lines. |
 | `hle-intr-order` | `PSP-HLE-INTR-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 363, `6f5ee9fbc`; 39 records; boots 361 and 362 agree) | #325: two interrupt sources at once. After a masked window an alarm runs before the VBLANK and timers run by due time; handlers do not nest. |
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
 | `cpu-costs` | `PSP-CPU-COSTS-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 424, game context, `f152eb5391f2`; 232 records and the done record, acceptance-eligible) | #6092: memory, latencies, FPU and VFPU operations and cache calls in CPU cycles, at 222 and 333 MHz. The numbers that stand clear of the noise are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |

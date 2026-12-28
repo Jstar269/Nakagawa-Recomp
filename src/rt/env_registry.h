@@ -51,10 +51,13 @@
     X("SR_ACE_SHADOW_CANDIDATES", "string", "off (nothing listed)", "gpu_sdl3vk/ge_gpu.c", "Exactly 1, with shadow=soft declared, prints a SOFT_SHADOW: candidate line (size, keyed digest) per distinct texture hashed.") \
     X("SR_ACE_SMOOTH_DEPTH", "string", "on", "gpu_sdl3vk/ace_hud.c", "Exactly 0 stops Ace Smooth reading the GE's depth for its in-betweens.") \
     X("SR_ACE_SMOOTH_HUD", "string", "on", "gpu_sdl3vk/ace_hud.c", "Exactly 0 stops Ace Smooth reading the HUD mask of through-mode draws for its in-betweens.") \
+    X("SR_ADHOC_BUILD", "string", "unset (the build is not known)", "hle_network.c", "Online play and Local play: the game's build as 16 hex digits; Nakagawa players see only those with the same one. Any other value is no build.") \
+    X("SR_ADHOC_CROSS_PLAY", "string", "1 (on)", "hle_network.c", "Online play and Local play: exactly 0 hides every player without a room tag (a PSP, PPSSPP, an older Nakagawa) from the game.") \
     X("SR_ADHOC_ENABLED", "string", "0 (off)", "hle_network.c", "Enables opt-in online ad hoc play only when set to 1; any other value keeps all host network sockets closed and online APIs refused.") \
     X("SR_ADHOC_NAME_MARK", "string", "0 (off)", "hle_network.c", "Exactly 1 ends the nickname sent to the ad hoc server with Nakagawa's mark, two spaces. The launcher sets it for Online play only.") \
     X("SR_ADHOC_OFF_FILE", "path", "unset (Online play stays on for the run)", "hle_network.c", "File the launcher creates when Online play is turned off during a run; once it exists, every relay connection ends and none is made again.") \
     X("SR_ADHOC_PORT_OFFSET", "number", "10000", "hle_network.c", "Optional port offset added to relay data ports for PPSSPP and community server compatibility (default 10000).") \
+    X("SR_ADHOC_ROOM_TAG", "string", "0 (off)", "hle_network.c", "Exactly 1 sends the game's build (SR_ADHOC_BUILD) in the ad hoc login. The launcher sets it only when a card that names the build was answered.") \
     X("SR_ADHOC_SERVER", "string", "unset (off)", "hle_network.c", "Community ad hoc server address (host, host:lobby, or host:lobby,data) used when SR_ADHOC_ENABLED is on.") \
     X("SR_ALLOC_GUARD", "flag-nonzero", "on (refusal lines printed when unset)", "hle.c", "A value starting with 0 silences the allocator's refusal lines; a request the user partition cannot hold is refused either way.") \
     X("SR_ALLOC_MAX", "number", "0xFFFFFFFF (no extra cap)", "hle.c", "Hexadecimal optional stricter cap on the size of a user-partition allocation request.") \
@@ -156,15 +159,19 @@
     X("SR_GPU_DEPTH_REF", "path", "unset (no reference check)", "gpu_sdl3vk/ge_gpu_selftest.inc", "Reference file for the coherence self-test's host-depth case: a depth=32-off run writes its depth readback hash, a depth=32 run at the same scale checks it.") \
     X("SR_GPU_DST_READ", "string", "unset (the interlock where the device has it, else the snapshot)", "gpu_sdl3vk/sdl3vk.c", "Destination-read path (snapshot or interlock) of shader blends and stencil; a path the device lacks is refused, an unknown value gets the default.") \
     X("SR_GPU_GE", "flag-nonzero", "off (software GE)", "gui.c", "Enables the GPU GE renderer when set to a non-empty value other than 0.") \
+    X("SR_GPU_KILL_VARIANTS", "string", "off", "gpu_sdl3vk/ge_gpu.c", "Set to exactly 1 to draw a batch whose PSP state can drop no pixel with a pipeline whose shader has no discard (#2578).") \
     X("SR_GPU_LIVE_SCALE_REF", "path", "unset (the live-scale cases fail)", "gpu_sdl3vk/ge_gpu_selftest.inc", "Prefix of the coherence self-test's live-scale reference files: live-scale-ref writes PREFIX.sN at fixed scale N, live-scale checks against them.") \
     X("SR_GPU_LOG", "flag-nonzero", "off", "gpu_sdl3vk/ge_gpu.c", "Enables verbose logging in the Vulkan GE backend and also turns on its statistics.") \
     X("SR_GPU_NORTT", "flag-nonzero", "off", "gpu_sdl3vk/ge_gpu.c", "When nonzero, changes how a texture sourced from a render target is bound in the GPU path.") \
+    X("SR_GPU_NO_PREWARM", "string", "off", "gpu_sdl3vk/ge_gpu.c", "Set to exactly 1 to keep SR_GPU_PREWARM off whatever it says (#2578).") \
     X("SR_GPU_PIPELINE_CACHE", "string", "on", "gpu_sdl3vk/ge_gpu.c", "Vulkan GE pipeline cache in <data root>/cache/gegpu: unset, empty, 1 or on keeps it; 0 or off turns it off; another value is refused (no cache).") \
     X("SR_GPU_PRESENT_DBG", "flag-presence", "off (first 3 early exits still logged)", "gpu_sdl3vk/ge_gpu.c", "Logs every GPU present call and every early-exit decline to stderr.") \
+    X("SR_GPU_PREWARM", "string", "off", "gpu_sdl3vk/ge_gpu.c", "Set to exactly 1 to keep the title's pipeline keys beside the pipeline cache and make those pipelines on a worker at the next start.") \
     X("SR_GPU_READBACK_FULL", "flag-nonzero", "off (only the rows guest memory keeps are copied)", "gpu_sdl3vk/ge_gpu.c", "When enabled, a readback to guest memory copies the whole scaled target, the reference path for the narrowed copy.") \
     X("SR_GPU_SCALE", "number", "1 (falls back to SR_RESOLUTION_SCALE)", "gpu_sdl3vk/ge_gpu.c", "Internal render scale multiplier for the GPU GE renderer.") \
     X("SR_GPU_SOFT_SHADOW_REF", "path", "unset (no reference check)", "gpu_sdl3vk/ge_gpu_selftest.inc", "Reference file for the coherence self-test's soft-shadow case: the run without the key writes it, the runs with it at the same scale and xBRZ factor check it.") \
     X("SR_GPU_SSAA_REF", "path", "unset (no reference check)", "gpu_sdl3vk/ge_gpu_selftest.inc", "Reference file for the coherence self-test ssaa-edge case: a run without supersampling writes it, a supersampled run at that scale checks it.") \
+    X("SR_GPU_STARTUP_CHECK", "string", "off", "gpu_sdl3vk/ge_gpu.c", "1 compares six small GPU draws with ge.c's result before the first frame; a wrong one leaves the run to the software renderer. fail pretends one.") \
     X("SR_GPU_STATS", "flag-nonzero", "off", "gpu_sdl3vk/ge_gpu.c,gui.c", "Prints Vulkan GE backend statistics, with a line for each accepted present that handed primitives to the software rasterizer and their totals at shutdown.") \
     X("SR_GPU_SUBMIT_BATCH", "number", "SUBMIT_BATCH_MAX", "gpu_sdl3vk/ge_gpu.c", "Number of GPU ops per submit batch; values outside 1 to the maximum are ignored.") \
     X("SR_GPU_SYNC_SUBMIT", "flag-nonzero", "off (asynchronous submit)", "gpu_sdl3vk/ge_gpu.c", "When enabled, GPU command submission is synchronous instead of asynchronous.") \
@@ -222,6 +229,7 @@
     X("SR_NOINPUT", "flag-presence", "off", "hle_route.c", "Treats input as already present so the route does not wait for pad input.") \
     X("SR_NOLIGHT", "flag-presence", "off", "ge.c", "Diagnostic switch read in ge.c that disables lighting in the GE transform path.") \
     X("SR_NOVBPACE", "string", "empty or 0 (paced)", "sched.c", "Value 1 turns vblank pacing off (turbo); empty or 0 keeps pacing; anything else is rejected.") \
+    X("SR_OFFLINE_FILE", "path", "unset", "core/nk_shared_helpers.c", "The file of the launcher's Go offline: once the run has seen it, it connects to nothing, online or on the home network, until it ends.") \
     X("SR_OORLOG", "flag-presence", "off", "debug.h,recomp.c", "Logs out-of-range guest memory accesses to stderr and enables the memory debug category.") \
     X("SR_OSK_SCRIPT", "path", "unset", "hle_thread_selftest.c,hle_utility.c", "Path to a script of scripted answers for the on-screen keyboard dialog.") \
     X("SR_OSK_TEXT", "string", "unset: on-screen keyboard is answered by a person", "hle_thread_selftest.c,hle_utility.c", "Answers every on-screen keyboard field with this text; CANCEL cancels every field.") \
@@ -254,7 +262,8 @@
     X("SR_PSMF_SELFTEST_DEBUG", "flag-presence", "off", "psmf_producer_selftest.c", "Makes the PSMF producer self-test print extra statistics lines to stderr.") \
     X("SR_QUIET", "flag-nonzero", "off", "driver.c", "When nonzero, redirects stdout and stderr to the null device.") \
     X("SR_REAL_MODULE_START", "string", "unset (module_start runs for libfont only)", "hle_kernel_module.c,hle_thread_selftest.c", "1 lets module_start run for any module, 0 for none; other values are ignored with a warning.") \
-    X("SR_RECORD", "path", "unset (no recording)", "cheats.c,replay_checkpoint.c", "Records the run (checkpoints, pad samples, keyboard answers) to this file for SR_REPLAY; needs SR_DETERMINISTIC_CLOCK=1.") \
+    X("SR_RECORD", "path", "unset (no recording)", "cheats.c,replay_checkpoint.c", "Records the run (checkpoints, pad samples, keyboard and dialog answers) to this file for SR_REPLAY; needs SR_DETERMINISTIC_CLOCK=1.") \
+    X("SR_RECORD_PLAYED", "string", "empty (off)", "gui.c,replay_checkpoint.c", "1 when a person plays the run SR_RECORD records: window dialogs wait for them, the game runs at its own speed and keeps the real date; needs SR_RECORD.") \
     X("SR_REDUCE_MOTION", "string", "Automatic (system setting)", "gui.c,overlay/overlay_host.c", "Player's Reduce motion choice for the overlay, falling back to the platform preference.") \
     X("SR_RENDER_SCALE_NOT_KEPT", "flag-nonzero", "off (the launcher keeps it)", "gui.c", "Set while the launcher's Performance mode is on: a render scale picked in the pause menu is for this run only, so its row does not say it is saved.") \
     X("SR_REPLAY", "path", "unset (no replay)", "cheats.c,replay_checkpoint.c", "Replays an SR_RECORD file in a fresh run, checking each checkpoint; prints one REPLAY_ verdict and goes live when used up.") \

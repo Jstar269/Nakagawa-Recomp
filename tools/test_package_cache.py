@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 import types
 import unittest
 from typing import Any, Callable, Iterator, cast
@@ -2412,25 +2413,53 @@ class PackageCacheTests(unittest.TestCase):
                 self.assertEqual([p.name for p in target_dir.parent.iterdir()], ["ABCD12345"])
                 self.assertTrue((entry_package / "package.json").is_file())
 
+    def test_failed_first_record_leaves_no_installed_package(self) -> None:
+        root = self.root.resolve()
+        cache, entry, target = self._promotion_fixture(root)
+        target.rename(root / "uninstalled")
+        record = mock.Mock(side_effect=OSError(28, "No space left on device"))
+        with self.assertRaises(OSError):
+            self._promote_with_record(root, cache, entry, target, record)
+        record.assert_called_once()
+        self.assertFalse(target.exists())
+        self.assertTrue((entry / "package.json").is_file())
+
+    def test_interrupted_rollback_recovers_only_the_committed_package(self) -> None:
+        root = self.root.resolve()
+        cache, entry, target = self._promotion_fixture(root)
+        move = nk_cli._replace_package_folder
+
+        def interrupt(source: Path, destination: Path) -> None:
+            if source.name.startswith("previous-"):
+                raise KeyboardInterrupt
+            move(source, destination)
+
+        record = mock.Mock(side_effect=OSError(28, "No space left on device"))
+        with mock.patch.object(nk_cli, "_replace_package_folder", side_effect=interrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self._promote_with_record(root, cache, entry, target, record)
+        self.assertFalse(target.exists())
+        self.assertEqual(len(list(cache.glob("previous-*"))), 1)
+        self.assertIsNotNone(nk_cli._restore_interrupted_swap(target, cache))
+        self.assertEqual((target / "package.json").read_text(), '{"previous": true}')
+
     def test_a_record_failure_with_no_way_back_keeps_the_backup(self) -> None:
         """#4660: if putting the previous package back fails as well, the first error
         is the one reported and the backup stays for _restore_interrupted_swap."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             cache_dir, entry_package, target_dir = self._promotion_fixture(root)
-            real_swap = nk_cli._swap_in_package_folder
-            swaps: list[Path] = []
+            move = nk_cli._replace_package_folder
 
-            def swap(staging: Path, target: Path, cache: Path):
-                swaps.append(staging)
-                if len(swaps) > 1:
+            def refuse_restore(source: Path, destination: Path) -> None:
+                if source.name.startswith("previous-"):
                     raise PermissionError(13, "Access is denied")
-                return real_swap(staging, target, cache)
+                move(source, destination)
 
             def record() -> None:
                 raise OSError(28, "No space left on device")
 
-            with mock.patch.object(nk_cli, "_swap_in_package_folder", side_effect=swap):
+            with mock.patch.object(nk_cli, "_replace_package_folder", side_effect=refuse_restore):
                 with self.assertRaises(OSError) as raised:
                     self._promote_with_record(root, cache_dir, entry_package, target_dir, record)
             self.assertEqual(raised.exception.errno, 28)
@@ -2439,8 +2468,7 @@ class PackageCacheTests(unittest.TestCase):
             self.assertEqual(
                 (backups[0] / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
             )
-            # With the new package gone from its place, the next build puts the backup back.
-            shutil.rmtree(target_dir)
+            self.assertFalse(target_dir.exists())
             self.assertIsNotNone(nk_cli._restore_interrupted_swap(target_dir, cache_dir))
             self.assertEqual(
                 (target_dir / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
@@ -2669,6 +2697,77 @@ class PackageCacheTests(unittest.TestCase):
                 (target_dir / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
             )
 
+    def test_a_new_build_that_cannot_write_its_record_puts_the_previous_package_back(self) -> None:
+        """A build that fails at its last step, the title's identity record, leaves the package
+        the player had in place: it is not left aside in the cache under a previous-* name
+        with the unrecorded new one in its place, and the build does not say the package is
+        ready."""
+        root = self.root.resolve() / "last-step"
+        cache_dir = root / "cache" / "packages" / "TEST00001"
+        build_dir, target_dir = root / "build", root / "packages" / "TEST00001"
+        for folder, text in ((build_dir, '{"new": true}'), (target_dir, '{"previous": true}')):
+            folder.mkdir(parents=True)
+            (folder / "package.json").write_text(text, encoding="utf-8")
+        cache_dir.mkdir(parents=True)
+        # What stops the record in a real data folder: its folder's name is taken by a file.
+        (root / package_cache.LOCAL_IDENTITIES_DIR).write_text("not a folder", encoding="ascii")
+        reporter = mock.Mock(is_json_stdout=True)
+        state = types.SimpleNamespace(
+            args=types.SimpleNamespace(target="host"), build_dir=build_dir, cache_dir=cache_dir,
+            cache_key={}, disc_id="TEST00001", entry_root=None, native_only=False,
+            package_started=0.0, reporter=reporter, stage_observer=None, target_dir=target_dir,
+            title_input_identity=self.identity, user_root=root, reuse_cache_stage=False,
+            cache_stage_planner_accepted=False)
+        with mock.patch.object(package_cache, "validate_package_cache", return_value=(True, "")), \
+                self.assertRaises(OSError):
+            nk_cli._package_promote(state)
+        self.assertEqual((target_dir / "package.json").read_text(encoding="utf-8"),
+                         '{"previous": true}')
+        self.assertEqual([path.name for path in cache_dir.iterdir()], [], "nothing left aside")
+        self.assertEqual([path.name for path in target_dir.parent.iterdir()], ["TEST00001"])
+        self.assertNotIn(mock.call("package", "PASS", mock.ANY), reporter.report.call_args_list)
+
+    def test_a_reused_package_is_called_ready_only_once_its_record_is_written(self) -> None:
+        """The package is already built and only its identity record is written again: when
+        that write fails, the build has not said "package PASS" before it fails."""
+        root = self.root.resolve() / "reused"
+        cache_dir = root / "cache" / "packages" / "TEST00001"
+        target_dir = root / "packages" / "TEST00001"
+        for folder in (cache_dir, target_dir):
+            folder.mkdir(parents=True)
+        (target_dir / "package.json").write_text('{"current": true}', encoding="utf-8")
+        (root / package_cache.LOCAL_IDENTITIES_DIR).write_text("not a folder", encoding="ascii")
+        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        reporter = mock.Mock(is_json_stdout=True)
+        state = types.SimpleNamespace(
+            actual_hash="a" * 64,
+            args=mock.Mock(target="host", enhancement_package=None, experimental_60hz=False,
+                           code_hook_package=None, ace_cull=False, instruction_trace=False,
+                           aot_stage_dir=None),
+            cache_dir=cache_dir, cached_header=None, disc_id="TEST00001",
+            entry={"title_id": "synthetic-allegrex-v1"}, manifest={},
+            manifest_cache_path=root / "manifest.json", module_dir=None,
+            reporter=reporter, stage_observer=None, title_input_identity=self.identity,
+            user_root=root,
+        )
+        with mock.patch.object(nk_cli, "_select_enhancement_package",
+                               return_value=(None, target_dir)), \
+                mock.patch.object(nk_cli, "_current_package_cache_key", return_value=key), \
+                mock.patch.object(package_cache, "package_cache_key", return_value=key), \
+                mock.patch.object(package_cache, "compare_cache_keys",
+                                  return_value=types.SimpleNamespace(action="reuse", reasons=[])), \
+                mock.patch.object(package_cache, "validate_package_cache",
+                                  return_value=(True, "")), \
+                mock.patch.object(package_cache, "package_manifest_schema_version",
+                                  return_value=3), \
+                self.assertRaises(OSError):
+            nk_cli._package_cache_check(state)
+        self.assertNotIn(mock.call("package", "PASS", mock.ANY), reporter.report.call_args_list)
+        self.assertEqual([call for call in reporter.log.call_args_list
+                          if "PACKAGE_REUSED" in str(call)], [])
+        self.assertEqual((target_dir / "package.json").read_text(encoding="utf-8"),
+                         '{"current": true}')
+
     def test_a_failed_export_message_never_undoes_a_recorded_package(self) -> None:
         """#4660: telling the player where an Android export is comes after its identity
         record is written, so a failing log write leaves the new package, whose record
@@ -2839,6 +2938,75 @@ class PackageCacheTests(unittest.TestCase):
             self.assertEqual(waits, [0.1])
             # The package that was in place before stays in place.
             self.assertEqual((target / "package.json").read_text(encoding="utf-8"), '{"new": true}')
+
+    def test_planner_promotion_waits_for_a_program_that_reads_the_new_files(self) -> None:
+        """#5694: a scanner holds a file of the finished package open for a moment, which
+        on Windows refuses the rename of its folder; the package still arrives."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (workspace / "game.exe").write_bytes(b"new")
+            destination = root / "package"
+            destination.mkdir()
+            (destination / "game.exe").write_bytes(b"previous")
+            real_copytree = shutil.copytree
+            scans: list[threading.Timer] = []
+
+            def scanned_copytree(source, target, **options):
+                copied = real_copytree(source, target, **options)
+                for folder in (Path(target), destination):
+                    handle = open(folder / "game.exe", "rb")
+                    scans.append(threading.Timer(0.3, handle.close))
+                    scans[-1].start()
+                return copied
+
+            try:
+                with mock.patch.object(title_codegen_plan.shutil, "copytree",
+                                       side_effect=scanned_copytree):
+                    title_codegen_plan._promote_package(workspace, destination)
+            finally:
+                for scan in scans:
+                    scan.join()
+            self.assertEqual(len(scans), 2)
+            self.assertEqual((destination / "game.exe").read_bytes(), b"new")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["package", "workspace"])
+
+    def test_planner_promotion_that_stays_locked_keeps_the_previous_package(self) -> None:
+        """#5694: after the last try the build names the reason, and the package that was
+        there stays."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (workspace / "game.exe").write_bytes(b"new")
+            destination = root / "package"
+            destination.mkdir()
+            (destination / "game.exe").write_bytes(b"previous")
+            real_replace = os.replace
+            tries: list[str] = []
+
+            def locked_replace(source, target):
+                if ".staging-" in Path(source).name:
+                    tries.append(Path(source).name)
+                    raise PermissionError(13, "Access is denied")
+                real_replace(source, target)
+
+            with mock.patch.object(package_cache, "FOLDER_RENAME_RETRY_DELAYS_S", (0.0, 0.0)), \
+                    mock.patch.object(package_cache.os, "replace", side_effect=locked_replace):
+                with self.assertRaises(title_codegen_plan.PackageRouteError) as raised:
+                    title_codegen_plan._promote_package(workspace, destination)
+            self.assertEqual(len(tries), 3)
+            self.assertEqual(raised.exception.code, "PACKAGE_FOLDER_LOCKED")
+            self.assertIn("Windows kept the new package folder in use", str(raised.exception))
+            self.assertEqual((destination / "game.exe").read_bytes(), b"previous")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["package", "workspace"])
+            # The player shows the planner's sentence, not only an exit code.
+            stderr = f"note\n{raised.exception.code}: {raised.exception}\n"
+            self.assertEqual(
+                nk_cli._package_build_failure_message(stderr, 2, root / "build.log"),
+                f"PACKAGE_FOLDER_LOCKED: {raised.exception}",
+            )
 
     def test_next_build_restores_a_package_an_interrupted_swap_left_aside(self) -> None:
         """A build stopped between the swap's two renames leaves the old package in the
@@ -3503,6 +3671,82 @@ class PackageCacheTests(unittest.TestCase):
             title_codegen_plan._read_static_coverage(rebuild / "synthetic_recomp_coverage.json"),
             {"functions": 3},
         )
+
+    def test_a_stage_another_program_holds_costs_no_finished_build(self) -> None:
+        """#5694: the copy of the generated code only makes a later rebuild faster."""
+        package_dir, key, _cache = self._runtime_v3_package("held-stage")
+        self._write_build_outputs(package_dir)
+        build_outputs = nk_cli._package_build_output_paths(package_dir)
+        stage_dir = package_cache.aot_stage_root(self.root / "cache", key)
+        real_replace = os.replace
+
+        def replace(source, target) -> None:
+            if Path(target) == stage_dir:
+                tries.append(target)
+                raise PermissionError(13, "Access is denied")
+            real_replace(source, target)
+
+        tries: list[object] = []
+        out = io.StringIO()
+        with (
+            mock.patch.object(package_cache, "FOLDER_RENAME_RETRY_DELAYS_S", (0.0, 0.0)),
+            mock.patch.object(package_cache.os, "replace", side_effect=replace),
+            contextlib.redirect_stdout(out),
+        ):
+            stage = nk_cli._cache_aot_stage(
+                package_dir, build_outputs, stage_dir, key, self.identity, "synthetic",
+                planner_accepted=False,
+            )
+        self.assertIsNone(stage)
+        self.assertEqual(len(tries), 3)
+        self.assertIn("AOT_STAGE_NOT_CACHED: another program kept", out.getvalue())
+        self.assertEqual(list(stage_dir.parent.iterdir()), [], "nothing half-made stays")
+        nk_cli._trim_runtime_package(package_dir, "synthetic", stage, build_outputs)
+        package_cache.write_completion_manifest(
+            package_dir, key, title_input_identity=self.identity)
+        valid, reason = package_cache.validate_package_cache(package_dir, expected_key=key)
+        self.assertTrue(valid, reason)
+        for name in ("synthetic.exe", "synthetic_image.bin", "synthetic_recomp_stubs.txt"):
+            self.assertTrue((package_dir / name).is_file(), name)
+
+    def test_a_stage_another_program_holds_stops_a_3ds_build_with_that_reason(self) -> None:
+        """#5694 and Build for 3DS: that route has its generated code nowhere but in the stage,
+        so it stops there, and it says that another program had the folder in use."""
+        package_dir, key, _cache = self._runtime_v3_package("held-3ds-stage")
+        stage_dir = package_cache.aot_stage_root(self.root / "cache", key)
+        real_replace = os.replace
+
+        def replace(source, target) -> None:
+            if Path(target) == stage_dir:
+                tries.append(target)
+                raise PermissionError(13, "Access is denied")
+            real_replace(source, target)
+
+        def generate(_state, generated: Path, _environment) -> int:
+            shutil.copytree(package_dir, generated)
+            self._write_build_outputs(generated)
+            return 0
+
+        tries: list[object] = []
+        state = types.SimpleNamespace(
+            manifest={"game_name": "synthetic"}, manifest_cache_path=None, actual_hash="2" * 64,
+            module_dir=None, cached_header=None, title_input_identity=self.identity,
+            cache_dir=self.root / "cache", user_root=self.root, reporter=mock.Mock(),
+        )
+        with (
+            mock.patch.object(nk_cli, "_current_package_cache_key", return_value=key),
+            mock.patch.object(nk_cli, "_generate_aot_stage", side_effect=generate),
+            mock.patch.object(package_cache, "FOLDER_RENAME_RETRY_DELAYS_S", (0.0, 0.0)),
+            mock.patch.object(package_cache.os, "replace", side_effect=replace),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(nk_cli.PackageBuildError) as stopped,
+        ):
+            nk_cli._n3ds_generated_code(state, {})
+        self.assertEqual(len(tries), 3)
+        self.assertIn("PACKAGE_FOLDER_LOCKED: ", str(stopped.exception))
+        self.assertIn("Wait a moment, then build again.", str(stopped.exception))
+        self.assertNotIn("did not write every generated-code file", str(stopped.exception))
+        self.assertEqual(list(stage_dir.parent.iterdir()), [], "nothing half-made stays")
 
     def test_damaged_or_refused_stage_is_replaced_never_re_signed(self) -> None:
         for planner_accepted in (True, False):
@@ -4413,7 +4657,12 @@ class SharedBuildRootTests(unittest.TestCase):
                                     capture_output=True, text=True, errors="replace").stdout
         fonts = re.findall(r"(?m)^.*/project-font/\S+\.pgf: (.+)$", listed)
         self.assertEqual(len(fonts), 18, listed[-2000:])
-        for prerequisite in {name for font in fonts for name in font.split()}:
+        prerequisites = {name for font in fonts for name in font.split()}
+        # A missing manifest or licence forces a rebuild; FORCE is a phony target,
+        # not a source file in the shared build key.
+        self.assertIn("FORCE", prerequisites)
+        prerequisites.remove("FORCE")
+        for prerequisite in prerequisites:
             self.assertTrue(
                 prerequisite in package_cache.SHARED_BUILD_INPUT_FILES
                 or any(prerequisite.startswith(f"{directory}/")

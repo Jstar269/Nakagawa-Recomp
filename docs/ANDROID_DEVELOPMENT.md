@@ -24,14 +24,22 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    development APK. If Android won't update an existing install, don't uninstall it to get past the error: you
    can lose the library and saves. On a new profile, if **Choose a nickname** appears, choose **Skip** to keep
    **Player**, or enter one and choose **Done**. The library opens with no games until you add one.
+   Android asks for a permission only when a feature needs it: [each one and why](#permissions-5103).
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
    Choose **Choose a disc image**: the button on an empty library, or the line on **Add a disc image you own**
-   once the library lists games. Pick the image and wait for the disc check. Check the title and disc ID,
-   then choose **Add to library** if offered, and let any copying finish. A supported disc that is ready to
+   once the library lists games. Pick the image; the page shows how far its copy is, with **Cancel copying**,
+   and then checks the disc. Check the title and disc ID, then choose **Add to library** if offered: the
+   game's page opens. Let any copying finish. A supported disc that is ready to
    add shows **Game found**. An untested disc can show **Not tested yet** and still offer **Add to library**.
-   If the card shows **Needs your files**, that disc cannot be added on Android yet because its folder is
-   inside the app's private storage ([#4871](https://github.com/Jstar269/nakagawa-recomp/issues/4871)). A
-   matching title or disc ID is not evidence that two different revisions of the image match.
+   If the card shows **Needs your files**, Nakagawa couldn't decrypt some of the disc's program files. Put
+   decrypted copies made from your own disc on the handheld, under the names the card lists (upper or lower
+   case doesn't matter), choose **Choose files** and pick them, several at once if you like. The app copies
+   them into the game's private folder and checks the disc again by itself; when nothing is missing, the card
+   offers **Add to library**. The card names what it left out: a file it didn't ask for, one that isn't a
+   working decrypted file, or two files with the same name. It lists at most eight files, so a disc that needs
+   more takes more than one pick. A good file already in the folder stays. This was tested on a PC with
+   Android's screens, not on a device yet. A matching title or disc ID is not evidence that two different
+   revisions of the image match.
 
    Until the package is copied over, the game's page on Android shows no build button and instead tells you to
    build for Android on a computer and copy the package to the device. Build the package on your PC in step 3 and
@@ -50,8 +58,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    Over USB, copy only this file: the app cannot read folders copied that way.
 5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING BUILD**. Choose
    **IMPORT AND PLAY** if it appears; if the installed package is ready, choose **PLAY**. Before a build is
-   added, the app asks **Add this game build?**, because it contains a program: choose **Add** for a file you
-   exported from your own computer. **Cancel** changes nothing. Import does not
+   added, the app asks **Add this game build?**, because such a file is a program: choose **Add** only if you made
+   it yourself. For an exported file the question comes when you choose the file. **Cancel** changes nothing.
+   Import does not
    replace a package already installed. If neither launch button is available, finish or retry the package
    check if the page offers that action, then check the disc image and choose the exported file again. An existing but
    unusable package can also block import; Import does not replace it, but a different build in the inbox
@@ -96,16 +105,29 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    If you use a custom `SR_MEMSTICK`, check that location instead.
    Android normally keeps the active saves under `saves/<DISC_ID>/PSP/SAVEDATA` inside the app's private data,
    not in `package-import`. **Back up saves** is a local backup inside the app, not a copy you can move to a PC.
-   There is no in-app save export, sync or **Open save folder** on Android. Do not clear app data or uninstall
-   to fix a package or update. Clearing app data erases the app’s saves and local backups; uninstalling can
-   erase them too. Keep the old installation if an update is refused. Android’s backup and device transfer
-   are configured to exclude these files.
+   To take a copy out, use **Copy to a folder** (next step). There is no sync or **Open save folder** on Android.
+   Do not clear app data or uninstall to fix a package or update. Clearing app data erases the app’s saves and
+   local backups; uninstalling can erase them too. If you must do either, copy each game's saves to a folder
+   first and check that the ZIP opens. Keep the old installation if an update is refused. Android’s backup and
+   device transfer are configured to exclude these files.
    - **The folder picker didn't open:** choose **Back** and try **Add a save** again. No save was added.
    - **Save not added:** choose **Back**, pick one accessible folder containing `PARAM.SFO`, and check
      that there is space to copy its files.
    - **The save was not added:** the folder was selected but the copy or validation failed. Read the message
      and keep the original. If it mentions a backup or a copy left aside, keep that too before trying again.
      Nakagawa can't read an encrypted PSP save yet, so it refuses one.
+8. **Copy a game's saves out.** Stop the game, open its **Saves** page, choose **Copy to a folder**, and pick
+   a place in Android's folder picker. Nakagawa makes one new folder there, named for the game, its disc ID, the
+   date and the time, and writes one ZIP file into it, the same ZIP **Back up saves** makes. It reads the file
+   back and compares it before it says that the copy is done. The saves in the app stay as they are.
+   - Trust the copy only when the page said **Copied and checked**. After **Stop**, an error, or if the app was
+     closed during the copy, the folder is not complete. Nakagawa deletes nothing outside the app, so delete
+     that folder yourself.
+   - Pick a place no other app writes to. If something else appears in the new folder, or a name changes,
+     Nakagawa stops and says so ([how](#copying-saves-out)).
+   - To use the copy, unpack the ZIP. **Add a save**, on a PC or another Android device, takes one unpacked
+     folder that contains `PARAM.SFO`. A real PSP doesn't read these files, so don't copy them over the saves on
+     your PSP's Memory Stick ([Saves and a real PSP](SETUP.md#install-update-and-uninstall-windows)).
 
 ## What runs where
 
@@ -121,7 +143,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   process ends when the run ends, as a desktop child's does. The guest sees no difference. A stop
   that comes before Android has started that process leaves a `title-launch-<pid>-<serial>.stop`
   file in the app's cache folder; the activity records its process ID, finds the file and ends
-  before it loads the library (#5952).
+  before it loads the library (#5952). A stop of a title that runs leaves the same file before it
+  kills the process: when Android starts the killed activity again, with the same launch, that
+  process ends itself the same way and does not play.
 - **A title's window** is always fullscreen on Android, whatever Settings > Fullscreen says
   (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
@@ -583,9 +607,9 @@ the host import and launch-preparation tests do not establish compatibility on a
 The same build also writes `<DISC_ID>.nkandroid` into the export folder, beside the two folders: one
 uncompressed archive of exactly their files, the same bytes every time for the same package (no dates, nothing
 from the PC). On the game's page the app's **Choose exported file** reads it through Android's own file picker
-(`ACTION_OPEN_DOCUMENT`: no storage permission and no network), copies it to private storage with the checked
-copy a picked disc image gets, and unpacks it into `files/package-import/`. Import then runs unchanged on what
-was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
+(`ACTION_OPEN_DOCUMENT`: no storage permission and no network) and asks **Add this game build?**. Only after **Add**
+does it copy the file to private storage with the checked copy a picked disc image gets, and unpack it into
+`files/package-import/`. Import then runs unchanged on what was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
 says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
 cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
 folders are still the export. A title manifest allows a guest module name of up to 128 characters, but the exported
@@ -616,6 +640,16 @@ the real file size with overflow-safe arithmetic before it reserves memory or wr
 `.unpack` folder inside the inbox while checking each entry's SHA-256, asks the inbox's own reader whether both
 records are there, and only then moves the two folders into place (a folder already there for that disc is
 replaced, and put back if anything fails). A file that fails any check adds nothing and leaves nothing behind.
+If the app is killed while it unpacks, or while it removes such a copy, the next start removes what it left.
+
+A copy the app unpacked this way is its own: `unpacked-packages/<DISC_ID>.json` in the inbox holds the SHA-256 of
+its completion record. When **Import and play** or **Replace and play** has checked that build and put it in place,
+the app removes the game's two folders from the inbox, so the game is not stored twice
+([#4577](https://github.com/Jstar269/nakagawa-recomp/issues/4577)). It removes nothing when the record is missing or
+names another build, as for folders copied there by `adb` or a file manager, or when a folder holds a link or
+anything that is not on the package's own list, or a file in it changed during the import; the whole copy then stays. If a file is added while the folders
+are being removed and they cannot be put back, the copy moves to `kept/` in the inbox, which the app never clears,
+and the log names the folder.
 
 #### Build the package on the PC (Experimental)
 
@@ -723,9 +757,16 @@ adb push "<pc-data>/exports/android/<disc-id>/title-input-identities/<disc-id>" 
 Open the matching disc's title card. Choose **IMPORT AND PLAY** if it appears. It is offered only once the
 package check finishes, for a stock library disc without an installed package and with a completion manifest
 in the inbox. If the matching package is already ready, the button is **Play** instead; import does not replace
-an installed package, and **Replace and play** does that ([below](#import-a-pc-package-for-a-disc-in-the-library)). The launcher copies the listed files into private staging and checks them against the
-completion manifest and registered disc. If accepted, the launcher installs the package and attempts to start
-the game through the normal Play path. A different existing identity record is not replaced. Register the matching
+an installed package, and **Replace and play** does that ([below](#import-a-pc-package-for-a-disc-in-the-library)). A
+package folder without a `package.json` is not an installed package: **Remove from library** deletes that file first, so
+a removal that was stopped leaves such a folder, and Import takes its place. The launcher copies the listed files into private staging and checks them against the
+completion manifest and registered disc. A refusal says what happened and what to do next, one sentence for each
+`ANDROID_IMPORT_*` code ([list](FAILURE_CODES.md#host)); the code and the check's reason are in the details. If accepted,
+the launcher installs the package and attempts to start
+the game through the normal Play path. A different identity record already in the library is not replaced while a
+package of the disc is installed, or when `packages/` can't be read. One that no installed package needs any more is
+replaced, and **Remove from library** deletes the record after the disc's last package
+([#5902](https://github.com/Jstar269/nakagawa-recomp/issues/5902)). Register the matching
 disc before importing. Import installs the package without adding the disc or staging its game data; if required
 data is missing, the subsequent launch can still stop.
 
@@ -745,8 +786,9 @@ not confirm" notice, which offers nothing.
   play** runs, judged only by the files its completion record lists, as Import copies only those. One
   shortcut: the page matches the disc image against digests it remembered for the image's unchanged file,
   where Replace reads the image again in full. An installed build that fails its own checks counts as
-  different only when its completion record lists other files; a damaged copy of the same build gets no
-  notice.
+  different only when its completion record lists other files.
+- **Some files of the installed build are missing or damaged, with Replace and play.** The inbox has the same
+  build, whole. An installed copy that passes its checks gets no notice.
 - **An older build this app already imported.** The inbox copy is the build **Import and play** installed
   before, and the installed build, which passes its own checks, has replaced it since, for example by a
   build made on the device ([#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900)). The copy
@@ -755,14 +797,23 @@ not confirm" notice, which offers nothing.
   install a package: `imported-packages/<DISC>.json` in the player's data folder holds the SHA-256 of the
   package's completion record, and **Remove from library** deletes it with the installed build. Nothing else
   reads it, and a package imported before the record existed gets the other notices instead
-  ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)).
+  ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)). The page says the same of a recorded copy
+  that this version of the app refuses, for example after an app update, while the installed build passes its
+  checks ([#5423](https://github.com/Jstar269/nakagawa-recomp/issues/5423)).
+- **The build is already installed.** Only right after a file was chosen that holds the installed build
+  ([#5532](https://github.com/Jstar269/nakagawa-recomp/issues/5532)). The line goes with the next action or when
+  the page changes; a copy of the installed build found in the inbox at any other time does not bring it up.
+- **A copy nothing needs stays.** An older build as above, and a copy of the installed build itself, take space in
+  the inbox. The app does not delete it: a person put it there, or it came from a file chosen again after it was
+  installed. The page does not ask the player to delete it, because Android's own file picker does not open the
+  folder; a computer connected over USB does.
 - **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
   does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
   or another library entry uses the same disc ID, in this app's library or in the library file the check
   reads (the two entries share the package). Nothing is offered.
 - **Some files are missing or still changing.** The copy is incomplete or still arriving. The page looks again
   every two seconds while it is open.
-- **It cannot be used.** The copy did not change while it was checked but fails the checks: it may be damaged
+- **It cannot be used.** The import record does not name the copy. It did not change while it was checked but fails the checks: it may be damaged
   or cut short, made from a different dump of the disc, built for another device, or built by a different
   Nakagawa version. Copy it again, or build it again on the PC from this disc with the matching version.
 - **The app could not confirm that it can replace the installed build.** Nothing is offered, and a second
@@ -774,21 +825,31 @@ not confirm" notice, which offers nothing.
   - the installed build's completion record is missing or is not a valid list of files, so the two builds
     cannot be compared.
 
-**Import and play** and **Replace and play** both ask **Add this game build?** first, with **Cancel** in focus. Only
-the launch that follows **Add** installs a build from the inbox (`player_app_add_build_answer`); any other launch
-leaves the inbox alone, and **PLAY** of an installed build does not ask.
+When the app may not read the inbox, its `packages/` folder or this disc's folder there, it can't tell whether a
+build is in it, so the page says nothing about one, and the player's log says once that the folder can't be read
+([#5902](https://github.com/Jstar269/nakagawa-recomp/issues/5902)).
+
+**Import and play** and **Replace and play** both ask **Add this game build?** first, with **Cancel** in focus. The
+one exception is a build that was unpacked from an exported file after **Add**: that answer covers one try to
+import that very build, until the app closes, so each import asks once. Only a launch with that **Add** installs a
+build from the inbox (`player_app_add_build_answer`); any other launch leaves the inbox alone, and **PLAY** of
+an installed build does not ask.
 
 **Replace and play** ([#4498](https://github.com/Jstar269/nakagawa-recomp/issues/4498)) starts a launch that
 first does what Import does: it copies the inbox build's listed files into private staging and checks them
 in full against the disc image and the library's records. Only once that check passes does it move the
 installed package aside, move the new one into its place and remove the old one. If either move fails, the
 old build goes back where it was and the game is not started. If the old build cannot be put back either,
-it is never deleted: it stays in the private staging folder, the message gives its path, and **Import and
-play** installs the new build. If the device does not confirm the finished swap, the message says the new
+it stays in the private staging folder, the message gives its path, and **Import and play** installs the new
+build. If the device does not confirm the finished swap, the message says the new
 build is in place, and the game is not started. The button is not shown while a game runs or starts. If the
-app is killed between the two moves, the game has no installed build, the old one stays in the private staging
-folder, and the page offers **Import and play** again. Saves, the library entry, an experimental game's profile
-and the disc's identity record are untouched, and the inbox keeps its copy.
+app is killed between the two moves, the game has no installed build and the old one stays in the private staging
+folder. The next start of the app moves an old build back when its game has no installed one, and removes the staging
+folders that killed imports left. After a finished swap the old build is renamed before it is deleted, so an app
+killed during the deletion leaves nothing that a later start would keep. Until then the page offers **Import and play** again. Saves, the library entry, an
+experimental game's profile and the disc's identity record are untouched. The inbox keeps its copy unless the app
+unpacked it from an exported file ([above](#the-exported-file)). A refusal before the swap (no build in the inbox, or one
+that can't be copied or staged) has its own sentence, which says that the installed build was kept.
 
 A build on the device also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as
@@ -825,7 +886,8 @@ run.
 `TitleActivity` takes only what the launcher sends:
 
 - **`env`:** the launcher's own variables, plus `SR_GESTAT`, `SR_EXIT_AT_VBLANK` and `SR_PERF` with
-  digits only. Any other variable is dropped, and the log says `TITLE_ACTIVITY ignored <name>`. The
+  digits only. Any other variable is dropped, and the log says `TITLE_ACTIVITY ignored <name>`. An
+  entry with no name before `=` is skipped with `TITLE_ACTIVITY skipped env entry <index>`. The
   launcher's status files and boot-event file (also the `log` extra) count only under their own names
   in `<app files>/Nakagawa/cache`.
 - **`args`:** the list the launcher builds. That is `--image`, an image file in `<app files>`, the base
@@ -1085,7 +1147,22 @@ needs route B.
   kept running unseen and did not draw again after returning. With that change (the Lifecycle
   row below) the picture comes back in the emulator, after Home and a return and after screen off
   and on. No physical device has run it yet. Report whether the picture comes back after each return.
-- The same rotate, fold and background steps on the launcher.
+- **Font and display size** while the demo runs: `adb shell wm density 400`, then
+  `adb shell wm density reset`, and `adb shell settings put system font_scale 1.3`, then `1.0`. The
+  demo keeps running at its place through each change (#5573). No device has run this yet.
+- **External display**, on a device that can show an app on one: move the running demo to it and
+  back. The demo keeps running at its place. No device has run this yet.
+- The same rotate, fold, background, and font and display size steps on the launcher. It stays on its
+  page. Android's font size does not change its text: Nakagawa has a text size of its own in
+  Settings. The display size changes text and buttons only where the screen has room for more than
+  the launcher's 1280 x 720 layout; on a smaller one they are already as large as that layout lets them be.
+- **Time away (#5929).** In a running game with music and a clock or a timer, note the timer,
+  press Home, wait one minute, and come back through Recents. The sound must stop as you leave and
+  go on where it stopped; the timer must stand where it stood, not a minute on, and the game must not
+  rush to catch up. The run log has one `SR_PAUSE: entered source=background` line and one
+  `SR_PAUSE: resumed` line for each trip. Do it again with the pause menu open (it is still open on
+  the return), then press Home and swipe the title away in Recents: its process must be gone within
+  about ten seconds.
 - **Name entry.** In a game's text entry (the PSP's own keyboard, such as a new game's name), the
   system keyboard opens. Type a name, then press the system keyboard's Enter or Done: the entry
   should finish with that name, as OK does. On a keyboard plugged in, Enter types the highlighted
@@ -1360,6 +1437,25 @@ already in progress, so closing the launcher detaches a worker still in such a c
 pending disc copy. If the process exits first, the next startup recovers it. A provider still
 holding the import lock can refuse another disc import until its call returns or the process exits.
 
+### Copying saves out
+
+**Saves > Copy to a folder** (#4495) writes the ZIP into the app's private cache first, with the refusals and
+the stick lock of **Back up saves** (`player_app_prepare_save_copy`), so a game that starts later cannot change
+it. `LauncherActivity.SaveCopy` then copies that file on a worker through the picked tree. It keeps no record,
+takes no lasting grant, and never deletes or replaces a document. The private ZIP is deleted when the copy ends,
+or by the next copy if the app was closed first.
+
+The storage framework has no way to create a document only if its name is free, or to keep other apps out
+(#4646), so the copy checks instead: the folder is new and lists empty; the provider returned exactly the names
+asked for; before writing and again at the end the folder lists that one document, by its ID, and nothing else;
+and its size and SHA-256 match what was written. The file is synced before it is read back, and a sync that
+fails ends the copy, because the read back can come from memory; only a provider's pipe, which cannot be synced,
+relies on the read back alone. Any difference ends the copy with a sentence on the page. What
+remains: an app that writes into the very document Nakagawa is writing can have its bytes overwritten, which
+the comparison reports, and nothing notices a change made after the last check.
+
+The checks run against documents in memory (`tools/test_android_build.py`). On a device this is `NOT_RUN`.
+
 ## Permissions (#5103)
 
 The app asks Android for a permission at the moment the feature that needs it starts, says why in one sentence
@@ -1373,7 +1469,7 @@ checks the list below, where each one is asked for, and what a refusal leaves wo
 | `INTERNET` | Online play ([above](#online-play-experimental)) and Local play | Never: granted at install | Not applicable |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `BuildService`, while a package build runs on the device | Never: granted at install | Not applicable |
 | `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when a build on the device starts (not on its later progress) | The build runs as before; Android lists the service in its task manager instead of showing the notification |
-| `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title` | Android 17 and later, at Local play's **TURN ON** | Local play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed |
+| `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title`, and Online play's when its server is on the home network | Android 17 and later, at Local play's **TURN ON**, or Online play's for such a server | Local play or Online play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed; so do the Online play page and the page of a running game that hosts a room |
 
 The sentence and Android's prompt come together: **Continue** shows the prompt, **Not now** shows nothing. One
 sentence shows at a time, and **Not now** (or closing the sentence) holds until the app is started again
@@ -1411,13 +1507,21 @@ app that targets API 37, as this one does, every TCP and UDP connection to a pri
 over Wi-Fi or Ethernet, native sockets included, fails (a TCP connect times out) unless the user allows
 `ACCESS_LOCAL_NETWORK`, in the Nearby devices group. The permission is the whole app's, so the prompt the launcher
 shows at **TURN ON** also covers the game in `:title`. A player who already allowed another Nearby devices
-permission is not asked again. An Online play relay on a home-network address is blocked the same way; the app
-asks only at Local play's **TURN ON**.
+permission is not asked again.
+
+**An Online play server on the home network** is blocked the same way, so Online play's **TURN ON** asks too when the
+server's text shows it is there (`player_app_uses_local_network`): a private, link-local or carrier-grade NAT IPv4
+address, a name that ends in `.local`, or a name without a dot. Any other name that your own router points at a
+home-network address isn't recognized, because the launcher looks up no name: use the address instead. A server
+behind a VPN can have such an address too. Android doesn't block that connection, but the text can't show it, so the
+launcher asks there as well and says only that Online play *may* not reach the server.
 
 Nothing else uses the network on Android: the update check, news, cover art and the cheat database have no HTTPS client
-there yet. The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses
+there yet, so Settings offers **Download cover art** and **Show news** only while one is stored On, to turn it off.
+The update check's install permission (`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses
 Install) is part of [#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102). Network state, vibration and
-Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet.
+Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet. Network state belongs with the
+first download on Android, and vibration with a rumble feature, which no platform has.
 
 ## What the device and the stores read
 
@@ -1469,7 +1573,7 @@ Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet
 | Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the stock arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); four retail games built this way have been imported on one phone and reached their first screens; none was played beyond those screens in that test. A stock arm64 Android package and its identity can be transferred into the app's external package inbox. **IMPORT AND PLAY** is offered for a matching library disc with no installed package. Disc setup remains a separate step. |
 | Android TV | Not a launcher target: the app has no TV home-screen entry, because a Leanback launcher entry needs a 320x180 dp banner the app does not have yet ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the device | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
-| Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. While the app is in the background the scheduler holds the game: no guest time, VBLANK or alarm passes for the time away, its sound is held once, and a pause menu left open stays open on return. The same holds during text entry or a dialog, and when SDL delivers the background and return events together after the return, as it does when its event pump blocks while the app is paused. Losing focus alone does not pause the game. Checked by host selftests only; the scheduler's background hold has not run on a device. |
+| Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. While the app is in the background the scheduler holds the game: no guest time, VBLANK or alarm passes for the time away, its sound is held once, and a pause menu left open stays open on return. The same holds during text entry or a dialog, and when the background and return events come in one event poll or in two, with SDL holding its event pump until the return. SDL sends these events to event watches only and queues none, so the window's watch takes them ([#5929](https://github.com/Jstar269/nakagawa-recomp/issues/5929)). Closing the title while it is in the background ends the hold, and the game gets its usual time to finish. Losing focus alone does not pause the game. Checked by host selftests only; the scheduler's background hold has not run on a device. |
 | Input | SDL gamepads reach the runtime's ordinary input path. The game window draws an on-screen touch pad (#4211) unless a controller is in use: L and R in the top corners (on a tablet lower, at the sides) with Pause between them, the D-pad and the stick on the left, the face buttons on the right, Select and Start at the bottom, kept out of a display cutout and the system's gesture strips (SDL's safe area). Notes, the speed readout and the warnings then stand beside the zones instead of in their corners; when no place is free, a note lies over the picture's top middle. The drawn zones are the zones fingers press, from one table (`nk_touch_zones` in `src/core/nk_input_profile.h`). Its size is the screen's height, held between 56 and 72 mm on the glass (#5859): the display's scale, SDL's `densityDpi / 160`, times 160 pixels per inch gives the millimetres, and a scale no screen has leaves the screen's share. On a higher screen the pad sits low at the side edges, and from 600 dp on Pause is beside L. The stick is centred where a finger lands in or near its zone and follows a finger past its rim, and is drawn there until the finger lifts; a finger lets go of a button 0.03 pad heights outside its edge, short of the next zone (#5858). With a game controller open, what was used last decides (#5860): connecting it, a button, a trigger or its stick past the dead zone hides the pad, and a finger on the pad lets go; a touch shows the pad again and presses nothing itself. A stick that drifts, or that something holds where it was at that touch, does not hide it. Losing the controller pauses the game only while it was the one in use, and the pad is back once the last controller disconnects. A keyboard with arrow keys or a TV remote, which SDL opens on Android as a gamepad, does not count: the runtime counts a gamepad as a game controller only when it has a stick (two axes) or a hat, SDL's own test for a device that is a controller, so with one the pad stays; it also hides while the pause overlay or the game's on-screen keyboard has the input; `SR_TOUCH_PAD=0` turns it off, touch and drawing both. The host touch and in-game UI selftests cover the pad. Device testing is pending. |
 | Video | The FFmpeg H.264 subset builds for Android; it has not been run on a device. |
 | Devices | The showcase APK results above are from the emulator. Four retail games have started from unchanged PC exports on one phone and reached their first screens ([what was seen](#build-the-package-on-the-pc-experimental)); none was played beyond those screens in that test, so gameplay from an unchanged PC export remains unverified, and the one title screen measured drew 11.6 frames per second. Earlier retail runs on a handheld were made under other conditions (same section). The native test set has run on one physical arm64 Android 16 handheld ([Native tests on a device](#native-tests-on-a-device)). Memory and API floors have not been measured. |

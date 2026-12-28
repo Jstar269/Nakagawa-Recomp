@@ -711,6 +711,154 @@ static void test_nk_library_unreadable_primary_kept(void) {
     remove(bak);
 }
 
+/* Review of the launcher bundle, finding 12: a library file the system would not
+ * show was read as "no library yet". The loader asked only whether a file is
+ * there, and "no" also answered refused access, a link that leads nowhere and a
+ * name that is no file. The empty library it handed back let a game's own
+ * controls be given up, and let a commit write one game over the whole library.
+ * Missing and refused are two things: only a name the system says is missing is
+ * an empty library, and only a file that was read whole counts as read. */
+static void library_two_games(const char *path, char *text, size_t text_size) {
+    static NkLibrary lib;
+    NkGameEntry entry;
+    nk_library_init(&lib);
+    seed_game_entry(&entry, "KEEP00001", "First");
+    assert(nk_library_add_or_update(&lib, &entry) == NK_OK);
+    seed_game_entry(&entry, "KEEP00002", "Second");
+    assert(nk_library_add_or_update(&lib, &entry) == NK_OK);
+    assert(nk_library_save(&lib, path) == NK_OK);
+    assert(library_read_text(path, text, text_size) > 0);
+}
+
+/* The library at path can't be told to be there or not: it loads as an error, never as an
+ * empty library, and a commit writes nothing. */
+static void library_assert_unknown(const char *path, const char *what) {
+    static NkLibrary lib;
+    static NkLibrary mine;
+    NkGameEntry entry;
+    bool was_read = true;
+    nk_library_init(&lib);
+    NkResult loaded = nk_library_load_read(&lib, path, &was_read);
+    printf("[NATIVE_TEST]   %s: load %d, read %d, games %d\n", what, (int)loaded, (int)was_read,
+           nk_library_count(&lib));
+    assert(loaded == NK_ERROR_IO);
+    assert(!was_read && nk_library_count(&lib) == 0);
+    assert(nk_library_load(&lib, path) == NK_ERROR_IO);
+    nk_library_init(&mine);
+    seed_game_entry(&entry, "KEEP00003", "Committed while unknown");
+    assert(nk_library_commit_entry(&mine, &entry, path) == NK_ERROR_IO);
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* One change of a path's mode. Two of them on one path in one function read as a race to CodeQL. */
+static inline void test_path_mode(const char *path, mode_t mode) {
+    assert(chmod(path, mode) == 0);
+}
+#endif
+
+static void test_nk_library_refused_is_not_missing(void) {
+    printf("[NATIVE_TEST] Testing a library the system would not show is not an empty one...\n");
+    static NkLibrary lib;
+    char folder[NATIVE_TEST_PATH_MAX];
+    char path[NATIVE_TEST_PATH_MAX + 32];
+    char bak[NATIVE_TEST_PATH_MAX + 40];
+    char before[8192];
+    char after[8192];
+    bool was_read = true;
+    library_test_path(folder, sizeof(folder), "refused_lib");
+    assert(nk_platform_mkdir_p(folder));
+    snprintf(path, sizeof(path), "%s%clibrary.json", folder, nk_platform_path_separator());
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    remove(path);
+    remove(bak);
+
+    /* Nothing there: the empty library of a new folder, and nothing was read. */
+    assert(nk_library_load_read(&lib, path, &was_read) == NK_OK);
+    assert(!was_read && nk_library_count(&lib) == 0);
+    /* Read whole: from the file, and from its .bak when the file is damaged or gone. */
+    library_two_games(path, before, sizeof(before));
+    assert(nk_library_load_read(&lib, path, &was_read) == NK_OK);
+    assert(was_read && nk_library_count(&lib) == 2);
+    library_two_games(path, before, sizeof(before));   /* the second save leaves a .bak */
+    assert(nk_platform_file_exists(bak));
+    library_write_text(path, "{");
+    was_read = false;
+    assert(nk_library_load_read(&lib, path, &was_read) == NK_OK);
+    assert(was_read && nk_library_count(&lib) == 2);
+    assert(remove(path) == 0);
+    was_read = false;
+    assert(nk_library_load_read(&lib, path, &was_read) == NK_OK);
+    assert(was_read && nk_library_count(&lib) == 2);
+    /* Damaged, with no .bak: an error, and nothing was read. */
+    assert(remove(bak) == 0);
+    library_write_text(path, "{");
+    was_read = true;
+    assert(nk_library_load_read(&lib, path, &was_read) == NK_ERROR_GENERIC && !was_read);
+    assert(remove(path) == 0);
+
+    /* Something that is no file has the library's name, or its .bak's. */
+    assert(nk_platform_mkdir_p(path));
+    library_assert_unknown(path, "a folder has the library's name");
+    assert(nk_platform_dir_exists(path));
+    assert(nk_platform_remove_empty_dir(path));
+    assert(nk_platform_mkdir_p(bak));
+    library_assert_unknown(path, "a folder has the name of its .bak");
+    assert(nk_platform_dir_exists(bak) && nk_platform_path_missing(path));
+    assert(nk_platform_remove_empty_dir(bak));
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* The library is a link to a file on a drive that is not plugged in. The link stays. */
+    char elsewhere[NATIVE_TEST_PATH_MAX + 32];
+    char target[NATIVE_TEST_PATH_MAX + 32];
+    snprintf(elsewhere, sizeof(elsewhere), "%s/not-plugged-in/library.json", folder);
+    assert(symlink(elsewhere, path) == 0);
+    library_assert_unknown(path, "a link that leads nowhere");
+    ssize_t length = readlink(path, target, sizeof(target) - 1u);
+    assert(length > 0);
+    target[length] = '\0';
+    assert(strcmp(target, elsewhere) == 0);
+    assert(unlink(path) == 0);
+    /* So does its .bak, with no library beside it. */
+    assert(symlink(elsewhere, bak) == 0);
+    library_assert_unknown(path, "a .bak that leads nowhere");
+    assert(nk_platform_path_missing(path));
+    assert(unlink(bak) == 0);
+    /* Its folder is a link that leads in a circle. */
+    char circle[NATIVE_TEST_PATH_MAX + 32];
+    char inside[NATIVE_TEST_PATH_MAX + 64];
+    snprintf(circle, sizeof(circle), "%s/circle", folder);
+    snprintf(inside, sizeof(inside), "%s/library.json", circle);
+    assert(symlink(circle, circle) == 0);
+    library_assert_unknown(inside, "a folder that leads in a circle");
+    assert(unlink(circle) == 0);
+
+    /* The reviewer's case: the folder refuses to be searched, with the library in it. */
+    library_two_games(path, before, sizeof(before));
+    if (geteuid() == 0) {
+        printf("[NATIVE_TEST] SKIP: this host enters any folder (root); the refused-folder case is not run\n");
+    } else {
+        test_path_mode(folder, 0);
+        nk_library_init(&lib);
+        NkResult loaded = nk_library_load_read(&lib, path, &was_read);
+        static NkLibrary mine;
+        NkGameEntry entry;
+        nk_library_init(&mine);
+        seed_game_entry(&entry, "KEEP00003", "Committed while refused");
+        NkResult committed = nk_library_commit_entry(&mine, &entry, path);
+        test_path_mode(folder, 0700);
+        printf("[NATIVE_TEST]   a folder that refuses a search: load %d, read %d\n",
+               (int)loaded, (int)was_read);
+        assert(loaded == NK_ERROR_IO && !was_read && nk_library_count(&lib) == 0);
+        assert(committed == NK_ERROR_IO);
+        assert(library_read_text(path, after, sizeof(after)) > 0 && strcmp(after, before) == 0);
+    }
+    assert(nk_library_load(&lib, path) == NK_OK && nk_library_count(&lib) == 2);
+#endif
+    (void)after;
+    remove(path);
+    remove(bak);
+}
+
 /* The default library path (the data folder plus library.json) that does not
  * fit is refused by name, not cut to a file of another name. */
 static void test_nk_library_default_path_too_long(void) {
@@ -1307,6 +1455,7 @@ int main(void) {
     test_nk_library_overlong_field_cut_cleanly();
     test_nk_library_partial_backup_without_primary();
     test_nk_library_unreadable_primary_kept();
+    test_nk_library_refused_is_not_missing();
     test_nk_library_default_path_too_long();
 #if !defined(_WIN32) && !defined(_WIN64)
     test_nk_library_save_refuses_unsynced_file();

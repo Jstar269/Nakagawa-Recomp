@@ -60,6 +60,7 @@ static NkUiRouteKind nk_ui_route_kind(PlayerUiRoute route) {
         case PLAYER_UI_ROUTE_LOVE_ALL:
         case PLAYER_UI_ROUTE_CHEATS:
         case PLAYER_UI_ROUTE_ANDROID:
+        case PLAYER_UI_ROUTE_ONLINE_UPDATE:
             return NK_UI_ROUTE_PAGE;
         case PLAYER_UI_ROUTE_STOP:
         case PLAYER_UI_ROUTE_REBUILD:
@@ -235,6 +236,10 @@ void player_ui_apply_display(NkUi *ui, NkUiViewport *viewport, const PlayerUiDis
 
 bool player_ui_host_is_pc(NkHostKind host) {
     return host != NK_HOST_ANDROID;
+}
+
+bool player_ui_host_offers_recording(NkHostKind host, const char *disc_id) {
+    return player_ui_host_is_pc(host) && disc_id != NULL && disc_id[0] != '\0';
 }
 
 /* One edge in output pixels: a window-point edge times pixel / window, rounded up for a

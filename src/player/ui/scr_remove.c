@@ -19,41 +19,6 @@
 #include <math.h>
 #include <stdio.h>
 
-/* A choice that fits is the ordinary control. One wider than the card, as at a larger text
-   size, breaks across lines and grows down, clear of the card's scroll bar, and keeps its
-   action and focus ID. */
-static bool remove_choice_button(NkUi *ui, NkUiId id, const char *label, float width) {
-    NkUiLayout layout;
-    NkUiStyle style;
-    const NkUiTheme *theme = nk_ui_theme(ui);
-    NkUiTextStyle text = nk_ui_type(nk_ui_button_role(0u), nk_ui_button_text_rgba(ui, 0u));
-    bool focused;
-    float min_height;
-    if (nk_ui_button_width(ui, label, 0u) <= width) {
-        return nk_ui_button(ui, id, label, 0u);
-    }
-    nk_ui_button_configuration(ui, 0u, &layout, &style);
-    min_height = layout.height.value;
-    layout.width = sizing_fixed(width);
-    layout.height = sizing_fit();
-    layout.height.min = min_height;
-    layout.padding_top = layout.padding_bottom = NK_UI_SPACE_2;
-    layout.align_x = NK_UI_ALIGN_START;
-    nk_ui_register_button(ui, id, 0u);
-    focused = nk_ui_button_focused(ui, id);
-    if (nk_ui_pressed(ui, id)) style.fill_rgba = theme->pressed;
-    else if (focused || nk_ui_hovered(ui, id)) style.fill_rgba = theme->surface_high;
-    style.transition = NK_UI_TRANSITION_COLOR;
-    style.transition_s = (float)NK_UI_MOTION_FAST;
-    if (!nk_ui_begin_container(ui, id, &layout, &style)) return false;
-    if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
-    text.wrap = true;
-    nk_ui_text(ui, id, nk_ui_text_break(ui, nk_ui_caps(ui, label), &text,
-                                       width - layout.padding_left - layout.padding_right), &text);
-    nk_ui_end_container(ui);
-    return nk_ui_take_activation(ui, id);
-}
-
 /* A size, or that it is still being measured. */
 static const char *remove_size(char out[32], const PlayerUiRemoveModel *model,
                                unsigned long long bytes) {
@@ -91,7 +56,7 @@ static void remove_running(NkUi *ui, const PlayerUiRemoveModel *model, float inn
         (void)nk_ui_button(ui, PLAYER_UI_ID_REMOVE_CANCEL, NK_UI_STR(REMOVE_CANCEL),
                            NK_UI_BUTTON_DISABLED);
         (void)nk_ui_button(ui, PLAYER_UI_ID_REMOVE_CONFIRM, NK_UI_STR(REMOVE_CONFIRM),
-                           NK_UI_BUTTON_DANGER | NK_UI_BUTTON_DISABLED);
+                           NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL | NK_UI_BUTTON_DISABLED);
         nk_ui_end_container(ui);
     }
     if (foot) nk_ui_end_container(ui);
@@ -137,7 +102,9 @@ static PlayerUiAction remove_no_backup(NkUi *ui, const PlayerUiRemoveModel *mode
                             PLAYER_UI_PRIMARY_NONE);
         }
         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, remove, NK_UI_BUTTON_DANGER));
-        if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_NO_BACKUP_DELETE, remove, NK_UI_BUTTON_DANGER)) {
+        /* It can't be undone, so it takes no press in the question's first second (#4318). */
+        if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_NO_BACKUP_DELETE, remove,
+                         NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
             result = action(PLAYER_UI_ACTION_REMOVE_CONFIRM, model->title_index,
                             remove_also(model, PLAYER_UI_REMOVE_WITHOUT_BACKUP));
         }
@@ -220,9 +187,10 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
             nk_ui_end_container(ui);
         }
     }
-    /* What Remove frees: the built files listed, and the decrypted files and disc copy
-       while their box is ticked. Saves are backed up before they go, so they free
-       nothing. */
+    /* What Remove frees: the built files listed, the imported disc copies named below, and
+       the decrypted files and disc copy while their box is ticked. Saves are backed up
+       before they go, so they free nothing. */
+    total += model->imported_bytes;
     if (model->delete_disc_copy && model->has_disc_copy && !model->files_shared) {
         total += model->disc_copy_bytes;
     }
@@ -253,7 +221,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     if (model->has_saves) {
         (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_INCLUDE_SAVES_FORMAT),
                        model->delete_saves ? FLOW_MARK_CHECK : "");
-        if (remove_choice_button(ui, PLAYER_UI_ID_REMOVE_SAVES, text, inner)) {
+        if (scr_choice_button(ui, PLAYER_UI_ID_REMOVE_SAVES, text, inner)) {
             result = action(PLAYER_UI_ACTION_REMOVE_TOGGLE_SAVES, model->title_index,
                             PLAYER_UI_PRIMARY_NONE);
         }
@@ -271,7 +239,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
         (void)snprintf(text, sizeof(text),
                        NK_UI_STR(REMOVE_INCLUDE_DISC_COPY_FORMAT),
                        model->delete_disc_copy ? FLOW_MARK_CHECK : "");
-        if (remove_choice_button(ui, PLAYER_UI_ID_REMOVE_DISC_COPY, text, inner)) {
+        if (scr_choice_button(ui, PLAYER_UI_ID_REMOVE_DISC_COPY, text, inner)) {
             result = action(PLAYER_UI_ACTION_REMOVE_TOGGLE_DISC_COPY, model->title_index,
                             PLAYER_UI_PRIMARY_NONE);
         }
@@ -296,7 +264,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
                                 PLAYER_UI_PRIMARY_NONE);
             }
             if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_CONFIRM, NK_UI_STR(REMOVE_CONFIRM),
-                             NK_UI_BUTTON_DANGER |
+                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL |
                                  (model->wait != NULL ? NK_UI_BUTTON_DISABLED : 0u))) {
                 result = action(PLAYER_UI_ACTION_REMOVE_CONFIRM, model->title_index,
                                 remove_also(model, 0u));
@@ -402,7 +370,8 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
     if (explained) {
         nk_ui_text_role(ui, FLOW_ID_NOTICE, model->blocked, NK_UI_TYPE_BODY_S, theme->warning);
     }
-    if (model->ask != PLAYER_UI_SAVES_ASK_NONE && !blocked) {
+    const bool copying = model->ask == PLAYER_UI_SAVES_ASK_COPYING;
+    if (copying || (model->ask != PLAYER_UI_SAVES_ASK_NONE && !blocked)) {
         const char *confirm = NK_UI_STR(REMOVE_SAVES_REPLACE);
         const char *note = NK_UI_STR(REMOVE_SAVES_REPLACE_NOTE);
         uint32_t style = NK_UI_BUTTON_DANGER;
@@ -442,6 +411,9 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
             confirm = NK_UI_STR(REMOVE_SAVES_ASIDE_CONFIRM);
             note = NK_UI_STR(REMOVE_SAVES_ASIDE_ASK_NOTE);
             style = NK_UI_BUTTON_PRIMARY;
+        } else if (copying) {
+            (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(REMOVE_SAVES_COPYING));
+            note = NK_UI_STR(REMOVE_SAVES_COPYING_NOTE);
         } else {
             (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_REPLACE_FORMAT),
                            safe_text(model->ask_name, NK_UI_STR(REMOVE_SAVES_REPLACE_FALLBACK)));
@@ -449,12 +421,24 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         nk_ui_text_role(ui, FLOW_ID_MESSAGE, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY,
                         theme->paper);
         nk_ui_text_role(ui, FLOW_ID_DETAILS, note, NK_UI_TYPE_BODY_S, theme->muted);
+        if (copying && model->copy_preparing) {
+            if (model->copy_percent > 0) {
+                (void)snprintf(text, sizeof(text), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT),
+                               model->copy_percent);
+                nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_frame_text(ui, text), NK_UI_TYPE_DATA,
+                                theme->paper);
+            }
+            nk_ui_progress_bar(ui, FLOW_ID_BAR, inner,
+                               model->copy_percent > 0 ? (float)model->copy_percent / 100.0f : -1.0f,
+                               model->now_s);
+        }
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-            if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_CANCEL, NK_UI_STR(REMOVE_CANCEL), 0u)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_CANCEL,
+                             copying ? NK_UI_STR(REMOVE_SAVES_COPY_STOP) : NK_UI_STR(REMOVE_CANCEL), 0u)) {
                 result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_SAVES_CANCEL);
             }
-            if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_CONFIRM, confirm, style)) {
+            if (!copying && nk_ui_button(ui, PLAYER_UI_ID_SAVES_CONFIRM, confirm, style)) {
                 result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_SAVES_CONFIRM);
             }
@@ -495,8 +479,16 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                 result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_SAVES_ADD);
             }
-            /* Android keeps saves in app-private storage. */
-            if (model->host != NK_HOST_ANDROID) {
+            /* Android keeps saves in app-private storage: a copy goes out instead (#4495). */
+            if (model->host == NK_HOST_ANDROID) {
+                const char *label = NK_UI_STR(REMOVE_SAVES_COPY_OUT);
+                uint32_t copy_out = model->has_saves && !blocked ? 0u : NK_UI_BUTTON_DISABLED;
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, copy_out));
+                if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_COPY_OUT, label, copy_out)) {
+                    result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
+                                    (PlayerUiPrimaryAction)PLAYER_UI_SAVES_COPY_OUT);
+                }
+            } else {
                 const char *label = NK_UI_STR(REMOVE_SAVES_OPEN_FOLDER);
                 nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, 0u));
                 if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_OPEN_FOLDER, label, 0u)) {
@@ -603,8 +595,10 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                         NK_UI_TYPE_BODY_S, theme->warning);
     }
     if (model->status != NULL && model->status[0] != '\0') {
-        nk_ui_text_role(ui, FLOW_ID_STATUS, model->status, NK_UI_TYPE_BODY_S,
-                        note_rgba(theme, model->status_kind));
+        const uint32_t color = note_rgba(theme, model->status_kind);
+        NkUiTextStyle status = nk_ui_type(NK_UI_TYPE_BODY_S, color);
+        nk_ui_text_role(ui, FLOW_ID_STATUS, nk_ui_text_break(ui, model->status, &status, inner),
+                        NK_UI_TYPE_BODY_S, color);
     }
     if (model->reading) {
         /* Whether there are backups is not known yet. */

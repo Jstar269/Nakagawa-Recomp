@@ -36,6 +36,7 @@ layout(location = 3) noperspective in vec4  v_color;
 layout(location = 4) flat in uvec4 v_uvbox;  /* raw bits: edge clamp range (ge_gpu.c uv_edge_axis), or a
                                                 triangle's level of detail (ge_gpu.c tri_lod_box) */
 layout(location = 6) flat in vec2 v_vtxa;    /* vertex A of that triangle, in guest pixels */
+layout(location = 5) noperspective in vec3 v_highlight;   /* ge.c GeVtx::highlight, 0 for most draws */
 
 #ifndef SR_DST_INTERLOCK
 layout(location = 0) out vec4 o_color;
@@ -82,7 +83,9 @@ layout(set = 2, binding = 0) uniform sampler2D u_dst;
  * 16384 per-fragment level of detail (#1373): TEXLEVEL automatic or slope mode, chosen
  * per fragment, or per 4-pixel span of a triangle (#5779), as ge.c tex_detail16 and
  * ge_tex_level_pick choose it; cfg.y bits 24-31 = slope mode | mipmap-linear << 1 | highest level << 2, texenv.a = TEXLODSLOPE,
- * fogcol.a = the TEXLEVEL bias in 1/16 (the sampler spans every level).
+ * fogcol.a = the TEXLEVEL bias in 1/16 (the sampler spans every level). Bit 5 of those: the levels
+ * lie side by side in one image (sheet_level, #6074), and cfg.x bits 3-6 hold the U and V clamp bits
+ * and the linear bits of TEXFILTER's minification and magnification fields; bit 6: constant mode.
  * 32768 constant stencil (ge_gpu.c stencil_fixed_alpha): an 8888 stencil state that reads
  * no destination stores bl.z (0-255) as its alpha; u_dst is not read.
  * 65536 full colour (the host twin with Enhanced 32-bit colour, #2050; never set for the
@@ -105,8 +108,10 @@ layout(push_constant) uniform PC {
     vec4  texsize;  /* xy = tex dimensions, zw = texel offset (render-target sub-rect); a render
                        target's texture size rides in texenv.a and fogcol.a (main) */
     ivec4 dith;     /* 4x4 GE dither matrix, one row per component, 4 x s8 packed per int */
-    ivec4 bl;       /* x = blend srcf | dstf<<8 | eq<<16 | logic op<<24 | logic on<<28,
-                       y = render scale (>= 1),
+    ivec4 bl;       /* x = blend srcf | dstf<<8 | eq<<16 | logic op<<24 | logic on<<28 |
+                       partial write mask on<<29,
+                       y = render scale (>= 1) | RGB write mask<<8 (bit 29 of x: R lowest,
+                       each channel on the framebuffer's native lattice),
                        z = stencil test (32768: the constant stencil), w = stencil ops |
                        alpha write mask<<24 */
     vec4  fixa;     /* rgb = GE_BLENDFIXEDA / 255 (src FIX constant) */
@@ -256,13 +261,31 @@ ivec4 ct_bilinear(vec2 uv, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim) {
             t01 * ((16 - f.x) * f.y) + t11 * (f.x * f.y)) >> 8;
 }
 
+/* Level `level` of a texture whose levels no Vulkan mip chain holds (ge_gpu.c tex_sheet_upload,
+ * #6074), as ge.c sample_level_f reads it. u_tex holds every level side by side from row 1 on; texel
+ * `level` of row 0 has the logarithms of the level's declared size in its red byte (width in the low
+ * four bits) and the level's first column in green and blue. `uv` is the coordinate over level 0's
+ * declared size, and the two sizes' ratio is a power of two, so scaling it is exact. */
+ivec4 sheet_level(vec2 uv, int level, bool linear) {
+    uvec4 h0 = uvec4(texelFetch(u_tex, ivec2(0, 0), 0) * 255.0 + vec4(0.5));
+    uvec4 h = uvec4(texelFetch(u_tex, ivec2(level, 0), 0) * 255.0 + vec4(0.5));
+    ivec2 lg0 = ivec2(h0.r & 15u, h0.r >> 4), lg = ivec2(h.r & 15u, h.r >> 4);
+    vec2 p = ct_snap(uv * uintBitsToFloat(uvec2(lg - lg0 + ivec2(127)) << 23));
+    ivec2 sz = min(ivec2(1) << lg, ivec2(512)), off = ivec2(int(h.g | (h.b << 8)), 1);
+    bvec2 cm = bvec2(((pc.cfg.x >> 3) & 1) != 0, ((pc.cfg.x >> 4) & 1) != 0);
+    ivec2 lim = textureSize(u_tex, 0) - ivec2(1);
+    return linear ? ct_bilinear(p, sz, cm, off, 1, lim) : ct_texel(ivec2(floor(p)), sz, cm, off, 1, lim);
+}
+
 void main() {
     int flags = pc.cfg.x >> 8;
     int fbfmt = (flags >> 10) & 3;
 
+    int rscale = max(pc.bl.y & 0xFF, 1);
+
     /* Screen derivatives of the affine varyings, taken here in uniform control flow (before
      * any discard). Per device pixel; times the render scale they are per PSP pixel. */
-    float lod_scale = float(max(pc.bl.y, 1));
+    float lod_scale = float(rscale);
     vec2 duv_dx = dFdxFine(v_uv) * lod_scale, duv_dy = dFdyFine(v_uv) * lod_scale;
     float drw_dx = dFdxFine(v_rw) * lod_scale, drw_dy = dFdyFine(v_rw) * lod_scale;
 
@@ -387,10 +410,13 @@ void main() {
                  * minification field (ge.c shade), and an explicit LOD of 0.25 keeps the
                  * sampler on it while nearest mipmap mode stays on level 0. */
                 int lcfg = (pc.cfg.y >> 24) & 0xFF, lmax = (lcfg >> 2) & 7;
+                bool sheet = (lcfg & 32) != 0;
                 int detail16 = int(pc.fogcol.a);
                 float q = lod_tri ? lod_span_q(lod_scale) : v_rw;
                 float rho = uvbox.x > uvbox.z ? uvbox.z : uvbox.y > uvbox.w ? uvbox.w : 0.0;
-                if ((lcfg & 1) != 0) {
+                if ((lcfg & 64) != 0) {
+                    /* constant mode (sheets only): the bias alone */
+                } else if ((lcfg & 1) != 0) {
                     detail16 += 16 + lod_log16(pc.texenv.a) - lod_log16(q);
                 } else if (lod_tri) {
                     detail16 += int(bitfieldExtract(v_uvbox.x, 17, 12)) - 127 * 16 - lod_log16(q);
@@ -401,16 +427,22 @@ void main() {
                     vec2 dx = (duv_dx - u0 * drw_dx) / rw, dy = (duv_dy - u0 * drw_dy) / rw;
                     detail16 += lod_log16(sqrt(max(dot(dx, dx), dot(dy, dy))));
                 }
-                float lod = 0.0;
+                int level = 0, frac = 0;
                 if (detail16 > 0) {
-                    int level, frac = 0;
                     if ((lcfg & 2) != 0) { level = detail16 >> 4; frac = detail16 & 15; }
                     else                 level = (detail16 + 8) >> 4;
                     if (level >= lmax) { level = lmax; frac = 0; }
-                    lod = float(level) + float(frac) / 16.0;
-                    if (lod == 0.0) lod = 0.25;
                 }
-                t = textureLod(u_tex, uv / pc.texsize.xy, lod) * 255.0;
+                if (sheet) {
+                    bool linear = ((pc.cfg.x >> (detail16 > 0 ? 5 : 6)) & 1) != 0;
+                    ivec4 s = sheet_level(uv_ct, level, linear);
+                    if (frac > 0) s = (s * (16 - frac) + sheet_level(uv_ct, level + 1, linear) * frac) >> 4;
+                    t = vec4(s);
+                } else {
+                    float lod = float(level) + float(frac) / 16.0;
+                    if (detail16 > 0 && lod == 0.0) lod = 0.25;
+                    t = textureLod(u_tex, uv / pc.texsize.xy, lod) * 255.0;
+                }
             } else if ((flags & 8388608) != 0) {
                 /* A host-built chain: the footprint of this device pixel, by the quotient rule
                  * from the derivatives taken above before any discard (explicit gradients need
@@ -450,20 +482,23 @@ void main() {
             bool rgba  = (flags & 2) != 0;
             float dscl = ((flags & 4) != 0) ? 2.0 : 1.0;
             vec3 rgb; float al;
-            if ((flags & 1048576) != 0) {
+            bool ctest = (flags & 1048576) != 0;
+            if (ctest || ((pc.bl.x >> 29) & 1) != 0) {
                 /* Under the color test the colour it sees is ge.c's own (ge_gpu.c
                  * color_test_colour_inexact): the texel, read at the coordinate ct_snap keeps
                  * (nearest) or filtered there as ge.c sample_level_f filters it (TEXFILTER linear
                  * both ways), and ge.c shade()'s texture function, in integers. A texture bound at
                  * another size than the guest's (a replacement) and a render target read through
-                 * its palette keep the sampler's texel. */
+                 * its palette keep the sampler's texel. A partial write mask (bit 29 of bl.x)
+                 * takes the function in integers too, over the sampler's texel: a colour 1 away
+                 * from ge.c's would differ from it by the highest bit the mask lets through. */
                 ivec4 ti = ivec4(t + vec4(0.5));
                 ivec2 isz = rtt_box ? ivec2(pc.texenv.a, pc.fogcol.a) : ivec2(pc.texsize.xy);
                 bool pal = rtt_box && ((pc.cfg.y >> 28) & 1) != 0;
-                if (!pal && (rtt_box || textureSize(u_tex, 0) == isz)) {
+                if (ctest && !pal && (rtt_box || textureSize(u_tex, 0) == isz)) {
                     bvec2 cm = bvec2(((pc.cfg.y >> 24) & 1) != 0, ((pc.cfg.y >> 25) & 1) != 0);
                     ivec2 off = rtt_box ? ivec2(pc.texsize.zw) : ivec2(0);
-                    int sc = rtt_box ? max(pc.bl.y, 1) : 1;
+                    int sc = rtt_box ? rscale : 1;
                     ivec2 lim = textureSize(u_tex, 0) - ivec2(1);
                     ti = (flags & 64) != 0 ? ct_texel(ivec2(floor(uv_ct)), isz, cm, off, sc, lim)
                                            : ct_bilinear(uv_ct, isz, cm, off, sc, lim);
@@ -512,6 +547,11 @@ void main() {
             }
             col = vec4(min(rgb, vec3(255.0)), min(al, 255.0));
         }
+
+        /* The highlight LIGHTMODE 1 keeps apart is added to the texture function's result (ge.c
+         * shade()): an interpolated value truncated to a whole number, as ge.c's is, with room for
+         * the interpolation of a constant to land a hair below it. */
+        col.rgb = min(col.rgb + floor(v_highlight * 255.0 + vec3(1.0 / 64.0)), vec3(255.0));
 
         /* Alpha test (func order matches ge.c alpha_test). */
         int at = pc.cfg.y, afunc = at & 7;
@@ -657,7 +697,7 @@ void main() {
      * by the render scale so upscaled rendering keeps the native pattern. Applies in
      * clear mode too, and post-blend when shader blending is active (hardware order). */
     if ((flags & 512) != 0 && !stencil_fail) {
-        ivec2 fc = ivec2(gl_FragCoord.xy) / max(pc.bl.y, 1);
+        ivec2 fc = ivec2(gl_FragCoord.xy) / rscale;
         int row = pc.dith[fc.y & 3];
         int dv = (row >> ((fc.x & 3) * 8)) & 0xFF;
         if (dv >= 128) dv -= 256;           /* sign-extend packed s8 */
@@ -725,6 +765,19 @@ void main() {
     /* A stencil state that stores a constant without reading the destination (ge_gpu.c
      * stencil_fixed_alpha, 8888 targets only): ZERO or REPLACE under a full write mask. */
     if ((flags & 32768) != 0) col.a = float(pc.bl.z & 0xFF);
+
+    /* A write mask that keeps some bits of a channel and writes others (ge_gpu.c, #3294): each
+     * masked bit keeps the destination's, as ge.c's (new & ~mask) | (old & mask) on the packed
+     * pixel, after every step above. The colour, the destination and the mask are all on the
+     * native lattice, where bit replication copies bits, so the merge of the expanded values
+     * is the expanded merge. Clear mode masks its alpha here too; outside it the alpha is the
+     * stencil, masked above. */
+    if (((pc.bl.x >> 29) & 1) != 0) {
+        ivec4 keep = ivec4(pc.bl.y >> 8, pc.bl.y >> 16, pc.bl.y >> 24,
+                           (flags & 32) != 0 ? quant_alpha((pc.bl.w >> 24) & 0xFF, fbfmt) : 0) & 0xFF;
+        ivec4 old = ivec4(DST_TEXEL * 255.0 + 0.5);
+        col = vec4((ivec4(col + 0.5) & ~keep) | (old & keep));
+    }
 
 #ifdef SR_DST_INTERLOCK
     /* The store, under the write mask: a channel the draw does not write keeps the raw loaded

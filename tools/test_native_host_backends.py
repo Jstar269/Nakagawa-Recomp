@@ -265,8 +265,10 @@ def _function_body(source: str, head: str) -> str:
 _GDI_CAPTION_HARNESS = r'''
 #include "recomp.h"
 #include <windows.h>
+#include "dialog_ui.h"   /* DIALOG_UI_WINDOW_MIN_W and _H */
 #include <wchar.h>
 static void gui_render_notice_dismiss(void) {}
+static int gui_gdi_dialog_take_key(WPARAM key, LPARAM state) { (void)key; (void)state; return 0; }
 @FUNCTIONS@
 static int check(const char *title, const wchar_t *want) {
     wchar_t got[256] = L"";
@@ -861,7 +863,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
                              "thread that owns the perf counters")
         # The quit paths themselves end nothing; a deliberate fail-closed stop elsewhere in gui.c
         # would still be allowed (AGENTS.md section 6).
-        heads = ("void gui_pump(void) {",
+        heads = ("void gui_init(const char *title) {",
+                 "void gui_pump(void) {",
                  "static void gui_pump_sdl3(void) {",
                  "void gui_ace_vblank(uint32_t vcount) {",
                  "int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {",
@@ -871,6 +874,7 @@ class NativeHostExitSourceTests(unittest.TestCase):
                  "static void gui_quit_request(void) {",
                  "static SrPauseFrame gui_pause_quit(void) {",
                  "int gui_stop_requested(void) {",
+                 "static void gui_graphics_restart(void) {",
                  "static void gui_renderer_lost_check(void) {")
         # A quit site that moves to another function takes this check with it.
         definition = ""
@@ -892,17 +896,20 @@ class NativeHostExitSourceTests(unittest.TestCase):
         # gui_pump (SDL3, Win32), gui_present (GPU and software presenters), the pause overlay's
         # frame (poll, present) and leave (poll), its Quit to library (#1159), the pause's own
         # quit helper, and the named stop of a renderer that turned terminal (#3741), after
-        # either of its two stop lines (a lost device, or a display it cannot use, #4545).
+        # either of its two stop lines (a lost device, or a display it cannot use, #4545); and a
+        # start the player closed while it waited for the window's surface (#5500).
         sites = {"if (!sdl3vk_poll()) gui_quit_request();": 2,
                  "GUI_RENDERER_LOST_BOUNDARY);\n    }\n    gui_quit_request();\n}": 1,
                  "if (msg.message == WM_QUIT) { gui_quit_request(); continue; }": 1,
                  "if (gpu_action == GUI_GPU_CLOSED) gui_quit_request();": 1,
                  "if (cpu_result == 0) gui_quit_request();": 1,
+                 "if (back == 0) gui_quit_request();": 1,
                  "if (result == 0) gui_quit_request();": 1,
                  "if (!sdl3vk_poll()) return gui_pause_quit();": 1,
                  "if (presented == 0) return gui_pause_quit();": 1,
                  "gui_quit_request();\n        if (!gui_stop_requested()) s_pause_resume = 1;": 1,
-                 "    gui_quit_request();\n    return gui_stop_requested() ?": 1}
+                 "    gui_quit_request();\n    return gui_stop_requested() ?": 1,
+                 "gui_quit_request();\n                return;": 1}
         for site, count in sites.items():
             self.assertEqual(gui.count(site), count, f"quit site missing: {site}")
         self.assertEqual(gui.count("gui_quit_request();"),
@@ -975,8 +982,9 @@ class NativeHostExitSourceTests(unittest.TestCase):
         create = gdi[gdi.index("s_hwnd = gdi_window_create(title,"):]
         self.assertIn("WS_OVERLAPPEDWINDOW | (window_hidden ? 0 : WS_VISIBLE)", create)
         self.assertNotIn("WS_OVERLAPPEDWINDOW | WS_VISIBLE", gui, "a GDI window is always shown")
+        production = gui.split("/* A gate, not a debug aid: keep the assertions under release CFLAGS. */", 1)[0]
         for call in ("ShowWindow(", "SetWindowPos(", "AnimateWindow("):
-            self.assertNotIn(call, gui, f"{call} could show a window made hidden")
+            self.assertNotIn(call, production, f"{call} could show a window made hidden")
 
     def test_gdi_window_uses_no_ansi_window_function(self) -> None:
         """#5636: gui_init's title is UTF-8. One ANSI call among the class, the window, its default
@@ -988,7 +996,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertEqual(ansi.findall(gui), [])
         for call in ("RegisterClassW(", "CreateWindowW(", "DefWindowProcW(", "PeekMessageW(",
                      "DispatchMessageW("):
-            self.assertEqual(gui.count(call), 1, call)
+            # HEAD added the GDI dialog's key drain and the selftest's quit drain.
+            self.assertEqual(gui.count(call), 3 if call == "PeekMessageW(" else 1, call)
 
     @unittest.skipUnless(_WINDOWS, "WINDOWS_ONLY: the GDI window is a Win32 one")
     def test_gdi_window_shows_the_whole_title(self) -> None:
@@ -1207,6 +1216,16 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertIn("if (pause_bare_key_resumes(ev, nk_overlay_confirm_east())) s_pause_resume = 1;",
                       route[after_host:])
 
+    def test_a_lost_graphics_device_takes_the_running_menus_drawing_with_it(self) -> None:
+        """#5857 with #5853: what draws the menu over a running game outlives the menu, so the
+        recovery must give it back before the device goes, and make it again for an open menu."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        release = _function_body(gui, "static void gui_graphics_release(void) {")
+        self.assertLess(release.index("ace_ui_destroy(s_running_ui);\n    s_running_ui = NULL;"),
+                        release.index("gegpu_shutdown();"))
+        self.assertIn("if (s_running_menu) (void)gui_running_menu_make();",
+                      _function_body(gui, "static int gui_graphics_make(void) {"))
+
     def test_both_pause_menus_show_every_row_of_the_page_model(self) -> None:
         """The pause and the menu over a running game (#5853) show what gui_pause_model gives them.
 
@@ -1238,7 +1257,7 @@ class NativeHostExitSourceTests(unittest.TestCase):
         # What says that the game runs on (#5853), and the Render scale row (#3391): the scale in force, a
         # refused change's note, and who keeps it.
         for line in ("model.running = s_running_menu != 0;",
-                     "model.render_scale = gegpu_render_scale_row();",
+                     "model.render_scale = gui_pause_render_scale_row();",
                      "model.render_scale_note = s_pause_render_scale_note;",
                      "model.render_scale_saved = gui_pause_render_scale_saved();"):
             self.assertIn(line, model)

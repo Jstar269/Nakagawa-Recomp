@@ -49,12 +49,18 @@ enum {
 
 /* The presentation upscaler (SR_PRESENT_UPSCALE, #1273). Always exported: "off" for an authentic
    session whatever the setting, so neither the setting nor an inherited value can turn it on
-   there; an enhanced or Ace Mode session exports the setting. The movie upscaler
-   (SR_MOVIE_UPSCALE, anime4k_pass.h) has no setting: an authentic session exports it "off", and
-   any other session keeps the inherited value. */
+   there; an enhanced or Ace Mode session exports the setting. */
 enum {
     NK_PRESENT_UPSCALE_OFF = 0,   /* SR_PRESENT_UPSCALE=off: the frame scaling alone */
     NK_PRESENT_UPSCALE_FSR1 = 1,  /* SR_PRESENT_UPSCALE=fsr1: AMD FSR 1 EASU + RCAS */
+};
+
+/* The movie upscaler (SR_MOVIE_UPSCALE, src/rt/gpu_sdl3vk/anime4k_pass.h, #1273 and #2111), exported
+   by the same rule: "off" for an authentic session, the setting for any other, never inherited. */
+enum {
+    NK_MOVIE_UPSCALE_OFF = 0,      /* SR_MOVIE_UPSCALE=off: a movie is enlarged as any frame is */
+    NK_MOVIE_UPSCALE_FSR1 = 1,     /* SR_MOVIE_UPSCALE=fsr1 */
+    NK_MOVIE_UPSCALE_ANIME4K = 2,  /* SR_MOVIE_UPSCALE=anime4k: Anime4K's CNN x2, then FSR 1 */
 };
 
 /* The player's Reduce motion choice, as the runtime's in-game overlay is told it
@@ -87,6 +93,7 @@ typedef struct {
                                    is for this run only, and its row doesn't say it is saved (#5339) */
     int present_scaling;  /* NK_PRESENT_SCALING_*; prepare_session defaults to SHARP */
     int present_upscale;  /* NK_PRESENT_UPSCALE_*; prepare_session defaults to OFF */
+    int movie_upscale;    /* NK_MOVIE_UPSCALE_*; prepare_session defaults to OFF */
     int hdr_nits;         /* SR_HDR: white in cd/m2 for HDR10 output (#2298), 0 off; exported as low_latency is */
     bool low_latency;     /* SR_LOW_LATENCY=on (#2299); always exported, "off" for an authentic session;
                              the launcher's own SR_LOW_LATENCY=measure is kept in any other */
@@ -141,6 +148,9 @@ typedef struct {
        SR_NICKNAME so an inherited value cannot name the console. The runtime re-validates it
        and serves NK_NICKNAME_DEFAULT, with a log line, for an empty or invalid value. */
     char nickname[NK_NICKNAME_MAX_BYTES + 1u];
+    /* Go offline (#4959) was on when the game was started: it gets no server and no room, whatever
+       the fields below say, also when the switch goes off before the game looks for its file. */
+    bool offline;
     /* Opt-in ad hoc online play (#1139): off by default. Always exported as SR_ADHOC_ENABLED and
        SR_ADHOC_SERVER (0 and empty when off) so inherited values never enable online play. */
     bool online_play;
@@ -153,6 +163,12 @@ typedef struct {
        never Local play, whose room's address is online_play_server too. Always exported as
        SR_ADHOC_NAME_MARK, 0 unless online play is on for the launch. */
     bool online_play_name_mark;
+    /* Whether the game sees PSP and PPSSPP players, online and in Local play (#4952): on as
+       prepare_session leaves it. Exported as SR_ADHOC_CROSS_PLAY, empty while online_play is off. */
+    bool adhoc_cross_play;
+    /* Whether the login may name the game's build (the room tag, #4952), as the answered card says.
+       Always exported as SR_ADHOC_ROOM_TAG, 0 unless online_play is on for the launch. */
+    bool adhoc_room_tag;
     /* Local play (#4085): when this device hosts, its address and subnet prefix
        ("192.168.1.20/24"), and online_play_server is that address. Always exported as
        SR_LOCAL_PLAY_HOST, empty unless online play is on for this launch and the address is
@@ -169,6 +185,11 @@ typedef struct {
        launch with cheats on. */
     bool cheats;
     char cheats_file[NK_MAX_PATH];
+    /* The file this run is recorded to while a person plays it (#4969, SR_RECORD_PLAYED in
+       src/rt/replay_checkpoint.h), or "" as prepare_session leaves it. A recording has to replay
+       without a cheat file or another console, so nk_launch_start refuses it with cheats or
+       online play on. */
+    char record_path[NK_MAX_PATH];
 } NkRuntimeConfig;
 
 typedef struct {
@@ -498,6 +519,9 @@ NkResult nk_launch_prepare_session_with_declarations(
  * package built before cheats existed, which nk_launch_start refuses to start with cheats on
  * instead of letting it ignore them silently. True when the file cannot be read. */
 bool nk_launch_runtime_reads_cheats(const char *executable_path);
+/* The same for recording a run a person plays (#4969): a package built before it ignores the
+ * switch that makes the dialogs wait and the game run at its own speed. */
+bool nk_launch_runtime_records_play(const char *executable_path);
 /* The same for the Cheats panel's saved choices: false for a package built before them, which
  * nk_launch_start refuses to start with cheats on and choices saved for the title. */
 bool nk_launch_runtime_reads_cheat_choices(const char *executable_path);
@@ -574,8 +598,13 @@ int nk_launch_wait_status(NkLaunchSession *session, int timeout_ms, bool *timed_
  * are closed and the stick is given back. A child that has not ended after the bounded
  * terminate wait (nk_platform_terminate_process) keeps all three and sets stop_pending: poll
  * nk_launch_is_running until it is gone, then call this again to close the handles. A call
- * while the stop is pending never waits. */
-void nk_launch_stop(NkLaunchSession *session);
+ * while the stop is pending never waits. False when the child was not seen to end: the session
+ * then stays running, for the caller to follow or to stop again. */
+bool nk_launch_stop(NkLaunchSession *session);
+
+/* Asks a child whose stop is pending to end once more, with the terminate wait, and answers as
+ * nk_launch_stop does. For a stop the person asks for again; a tick calls nk_launch_stop. */
+bool nk_launch_stop_again(NkLaunchSession *session);
 
 /* ---- A game's output, bounded (#3750) -------------------------------------------------
  *
@@ -667,7 +696,9 @@ bool nk_launch_remove_left_behind_run_files(const char *cache_dir, int own_proce
  * A run longer than max_bytes keeps its tail from the first whole line, after
  * one line saying how many bytes were cut; a relayed run's file never passes
  * NK_LAUNCH_RUN_LOG_MAX_BYTES (its middle is already left out, see above), so
- * it is kept whole. The disc ID must be 1-32 letters,
+ * it is kept whole. The pause menu's problem marks (SR_MARK
+ * lines, #3404) in the cut part are kept too, on top of max_bytes: after a second
+ * line that counts them, the last NK_LAUNCH_RUN_LOG_MARKS_MAX. The disc ID must be 1-32 letters,
  * digits, '-' or '_'. Returns true and writes the kept path to out_path; on
  * failure out_path is empty and both earlier logs keep their names. One keep of
  * a disc's logs runs at a time, across processes (the lock file -last.txt.lock,
@@ -681,6 +712,7 @@ bool nk_launch_remove_left_behind_run_files(const char *cache_dir, int own_proce
  * player end a run of the same game at the same moment in the same logs folder,
  * one of the two runs' logs can be lost although both report it kept. */
 #define NK_LAUNCH_RUN_LOG_MAX_BYTES (16u * 1024u * 1024u)
+#define NK_LAUNCH_RUN_LOG_MARKS_MAX 64u
 bool nk_launch_keep_run_log_in(const char *events_path, const char *log_dir,
                                const char *disc_id, uint64_t max_bytes,
                                char *out_path, size_t out_size);

@@ -537,6 +537,44 @@ static void test_capture_refuses_guide(void) {
     }
 }
 
+/* #5417: a mapping saved before Guide was refused can hold it. A swap drops it: the other
+ * button is left with nothing, or with its second input, and the note says so. Failing before:
+ * Select got HOME's Guide, "PSP Select now uses Guide (Home)", and did nothing in the game. */
+static void test_swap_never_hands_over_guide(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest: a swap never gives Guide to another button\n");
+    const NkBindingSource guide = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_GUIDE, 0 };
+    const NkBindingSource back = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_BACK, 0 };
+    const NkBindingSource paddle = { NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_TOUCHPAD, 0 };
+    InputSettingsState state;
+    const NkDigitalBinding *home = &state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME];
+    NkDigitalBinding *select = &state.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT];
+
+    input_settings_init(&state);
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary = guide;
+    assert(input_settings_start_capture(&state, INPUT_CONTROL_BTN_HOME));
+    assert(input_settings_feed_capture_source(&state, back));
+    assert(home->primary.type == NK_BINDING_HOST_BUTTON && home->primary.index == back.index);
+    assert(select->primary.type == NK_BINDING_NONE && select->secondary.type == NK_BINDING_NONE);
+    assert(state.note_control == INPUT_CONTROL_BTN_SELECT && state.note_error);
+    assert(strcmp(state.note, "PSP Select lost Back (Select) and has no button now: choose one.") == 0);
+
+    /* The input leaves the other button's second slot: its first one stays. */
+    input_settings_init(&state);
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary = guide;
+    select->secondary = paddle;
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_HOME, paddle));
+    assert(select->primary.index == back.index && select->secondary.type == NK_BINDING_NONE);
+    assert(state.note_control == INPUT_CONTROL_BTN_SELECT && !state.note_error);
+    assert(strstr(state.note, "PSP Select keeps Back (Select)") != NULL);
+
+    /* The button's own second input moves to its first, and Guide goes there too. */
+    input_settings_init(&state);
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].primary = guide;
+    state.profile.psp_buttons[INPUT_CONTROL_BTN_HOME].secondary = paddle;
+    assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_HOME, paddle));
+    assert(home->primary.index == paddle.index && home->secondary.type == NK_BINDING_NONE);
+}
+
 /* -----------------------------------------------------------------------------
  * 4. A taken input swaps, and the note names the other control (#1299)
  * -------------------------------------------------------------------------- */
@@ -1705,6 +1743,58 @@ static void test_per_title_scope_and_atomic_save(void) {
     /* A disc ID that cannot name a file is refused and the scope is kept. */
     assert(!input_settings_set_scope(&state, "../escape"));
     assert(!input_settings_is_title_scope(&state));
+    assert(!input_settings_toggle_scope(&state, "../escape"));
+    assert(state.note_error && strcmp(state.note, "This game can't have its own mapping. "
+                                                  "It uses the global one.") == 0);
+
+    /* One game more than the document holds is refused with the reason (#5589): the button
+     * used to do nothing and say nothing. The reason goes once the page opens again. */
+    {
+        InputSettingsState full;
+        char id[NK_MAX_DISC_ID_LEN];
+        input_settings_init(&full);
+        for (int i = 0; i < NK_INPUT_MAX_PER_TITLE; i++) {
+            assert(!input_settings_title_mappings_full(&full));
+            snprintf(id, sizeof(id), "TEST9000%d", i);
+            assert(input_settings_toggle_scope(&full, id) && full.note[0] == '\0');
+        }
+        assert(input_settings_title_mappings_full(&full));
+        input_settings_open_for_disc(&full, "TEST80001");
+        full.dirty = false;
+        assert(!input_settings_toggle_scope(&full, "TEST80001"));
+        assert(!input_settings_is_title_scope(&full) && !full.dirty);
+        assert(full.file.title_count == NK_INPUT_MAX_PER_TITLE);
+        assert(full.note_error && full.note_control == -1);
+        assert(strcmp(full.note, "Only 8 games can have their own mapping. "
+                                 "Set one back to global.") == 0);
+        input_settings_open_for_disc(&full, "TEST80001");
+        assert(full.note[0] == '\0');
+        /* Dropping one makes room; the mapping being edited is not dropped. */
+        input_settings_open_for_disc(&full, "TEST90001");
+        assert(!input_settings_drop_title_mapping(&full, "TEST90001"));
+        assert(!input_settings_drop_title_mapping(&full, "TEST80001"));
+        assert(input_settings_drop_title_mapping(&full, "TEST90000") && full.dirty);
+        assert(input_settings_toggle_scope(&full, "TEST80001"));
+        assert(strcmp(full.editing_disc_id, "TEST80001") == 0 && full.note[0] == '\0');
+
+        /* The global mapping can be looked at and changed from a game with its own, which
+         * keeps it (#5648): the only way there used to be to drop the game's own. */
+        input_settings_set_deadzone(&full, NK_PSP_AXIS_ANALOG_X, 5000);
+        assert(input_settings_show_other_mapping(&full, "TEST80001"));
+        assert(!input_settings_is_title_scope(&full));
+        assert(full.file.title_count == NK_INPUT_MAX_PER_TITLE);
+        input_settings_set_deadzone(&full, NK_PSP_AXIS_ANALOG_X, 6000);
+        assert(input_settings_show_other_mapping(&full, "TEST80001"));
+        assert(strcmp(full.editing_disc_id, "TEST80001") == 0);
+        assert(full.profile.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 5000);
+        assert(full.file.global.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 6000);
+        /* A game without its own has no other mapping to show, and none is made. */
+        assert(input_settings_show_other_mapping(&full, "TEST80001"));
+        assert(!input_settings_show_other_mapping(&full, "TEST90000"));
+        assert(!input_settings_show_other_mapping(&full, NULL));
+        assert(!input_settings_is_title_scope(&full));
+        assert(full.file.title_count == NK_INPUT_MAX_PER_TITLE);
+    }
 
     /* Saving writes both mappings: the global one the user edited before, and
      * the per-title one edited after. */
@@ -3203,6 +3293,7 @@ int main(void) {
     test_bind_rebind_and_capture();
     test_capture_refuses_a_button_outside_the_profile();
     test_capture_refuses_guide();
+    test_swap_never_hands_over_guide();
     test_conflict_detection();
     test_deadzone_and_trigger_bounds();
     test_reset_to_defaults();
