@@ -1862,7 +1862,7 @@ int  sr_module_code_is_bound(const SrModuleCode *code, uint32_t *base_out);
  *    stays in one module, so in one image;
  *  - sr_aot_return_boundary_stack_swap, which the scheduler calls around every switch of guest
  *    threads, swaps the variable's value too.
- * Both cost one test of sr_module_shared_count in a run that never loads a module twice. */
+ * With one image, dispatch tests the shared count on entry and the saved pointer on return. */
 #define SR_MODULE_SHARED_MAX 16u
 /* Modules that have had two images at once in this run. A module stays counted after it is back
  * to one image or none, because a thread may still hold the base of an image that is gone. */

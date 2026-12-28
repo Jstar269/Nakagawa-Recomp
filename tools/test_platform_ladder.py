@@ -1029,18 +1029,18 @@ class LadderOverlayTests(unittest.TestCase):
                     f"0x{address + 0x901000:08x}) gp=0x0 start=0x0 stop=0x0\n")
 
         a, b, c = (spec.file_name for spec in generator.OVERLAYS)
-        unload = "".join(f"GUEST_MODULE_UNLOADED: {name} uid=0x1 image=[0x0,0x1)\n"
-                         for name in (a, b, c, a))
         no_memory = f"GUEST_MODULE_LOAD_NO_MEMORY: {c} needs 0x901000 bytes\n"
-        good = (placed(a, 0x08807000, 1) + placed(b, 0x09108000, 2) + no_memory
-                + placed(c, 0x08807000, 3) + placed(a, 0x0880F100, 4) + unload)
+        records = (placed(a, 0x08807000, 1) + placed(b, 0x09108000, 2)
+                   + placed(c, 0x08807000, 3) + placed(a, 0x0880F100, 4))
+        good = records + no_memory + records.replace("PLACED", "UNLOADED")
         self.assertEqual(generator.overlay_runtime_evidence_gaps(good), [])
         cases = {
             "C placed elsewhere": good.replace(placed(c, 0x08807000, 3), placed(c, 0x09A09000, 3)),
             "A reloaded at its first base": good.replace(placed(a, 0x0880F100, 4),
                                                          placed(a, 0x08807000, 4)),
             "no NO_MEMORY refusal": good.replace(no_memory, ""),
-            "a missing unload": good.replace(f"GUEST_MODULE_UNLOADED: {b} uid=0x1 image=[0x0,0x1)\n", ""),
+            "a missing unload": good.replace(f"UNLOADED: {b}", "missing"),
+            "wrong owner": good.replace(f"UNLOADED: {b}", f"UNLOADED: {a}"),
             "out-of-order placements": good.replace(placed(b, 0x09108000, 2), "")
             + placed(b, 0x09108000, 2),
         }
@@ -1109,8 +1109,8 @@ class LadderTwinsTests(unittest.TestCase):
                   "instance uid=0x1; it is weak and stays there (uOFW-read, not PSP-measured)\n")
         memory = ('sceKernelLoadModuleBufferUsbWlan("disc0:/PSP_GAME/USRDIR/twin.prx") '
                   "-> uid=0x3\n")
-        unload = "GUEST_MODULE_UNLOADED: twin.prx uid=0x1 image=[0x0,0x1)\n"
-        good = one + two + beside + memory + three + 3 * unload
+        unload = one.replace("PLACED", "UNLOADED")
+        good = one + two + beside + memory + three + (three + two + one).replace("PLACED", "UNLOADED")
         self.assertEqual(generator.twins_runtime_evidence_gaps(good), [])
         cases = {
             "the second load refused": good.replace(
@@ -1121,6 +1121,10 @@ class LadderTwinsTests(unittest.TestCase):
             "the second start took the library": good.replace(beside, ""),
             "no load from memory": good.replace(memory, ""),
             "a missing unload": good.replace(unload, "", 1),
+            "duplicate unload": good.replace(two.replace("PLACED", "UNLOADED"), unload),
+            "wrong range": good.replace(unload, unload.replace("08b03000", "08b03004")),
+            "wrong buffer UID": good.replace(memory, memory.replace("0x3", "0x2")),
+            "wrong holder": good.replace(beside, beside.replace("0x1", "0x3")),
         }
         for label, log in cases.items():
             with self.subTest(case=label):

@@ -55,6 +55,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #endif
 #define HLE_BUILD_ROOT SR_SELFTEST_BUILD_ROOT
 
+#include <limits.h>
 #include "ge_shared.h"
 #include "ge_capture.h"      /* the capture a texture decode must tell */
 #include "gpu_sdl3vk/ge_gpu.h"   /* GeGpuFbDescriptor: header-only, no Vulkan */
@@ -191,7 +192,6 @@ extern void sr_fbcap_test_reset_config(void);
 /* Test-build-only call-throughs to the production title-qualified HLE handlers. */
 extern uint32_t sr_hle_test_display_set_mode(CpuState *s);
 extern int sr_hle_test_is_registered(uint32_t nid);
-extern uint32_t sr_hle_test_load_module(CpuState *s);
 extern uint32_t sr_hle_test_start_module(CpuState *s);
 extern uint32_t sr_hle_test_stop_module(CpuState *s);
 extern uint32_t sr_hle_test_unload_module(CpuState *s);
@@ -209,6 +209,27 @@ extern uint32_t sr_hle_test_load_prx_image(const char *host_path, uint32_t base,
                                            uint32_t patch_nid, uint32_t patch_off);
 extern uint32_t sr_alloc_block_at(uint32_t addr, uint32_t size, const char *name);
 static void reset_fixture(void);
+
+#define RT_NID_LOAD_MODULE 0x977de386u
+#define RT_NID_LOAD_BY_ID 0xb7f46618u
+static TCB *fixture_thread(uint32_t uid, int state, int priority);
+
+/* Standalone loader fixtures have no caller. The scheduler reserves that context for interrupts. */
+static uint32_t load_in_thread(CpuState *cpu, uint32_t nid) {
+    if (s_cur >= 0) return sr_syscall(cpu, nid);
+    if (s_ntcb >= MAXTHREADS) return UINT32_MAX;
+    TCB *caller = fixture_thread(0x5154u, TH_RUNNING, 32);
+    caller->started = 1;
+    s_cur = (int)(caller - s_tcb);
+    uint32_t result = sr_syscall(cpu, nid);
+    s_cur = -1;
+    s_ntcb--;
+    return result;
+}
+
+static uint32_t sr_hle_test_load_module(CpuState *cpu) {
+    return load_in_thread(cpu, RT_NID_LOAD_MODULE);
+}
 
 /* Test-build-only white-box view of the no-frame watchdog state exported by
  * hle.c: the observation count and the vblanks-since-flip clock. */
@@ -3662,7 +3683,6 @@ static void test_runtime_module_identity_separates_files(void) {
 #define RT_TWIN_MARK_1 0x11110000u
 #define RT_TWIN_MARK_2 0x22220000u
 #define RT_TWIN_MARK_3 0x33330000u
-#define RT_NID_LOAD_MODULE 0x977de386u
 #define RT_NID_START_MODULE 0x50f0c1ecu
 #define RT_NID_START_THREAD 0xf475845du
 #define RT_NID_WAIT_THREAD_END 0x278c0df5u
@@ -3686,10 +3706,12 @@ static void rt_twin_start(CpuState *s) {
     rt_program_start(s);
     MEM_W32(s_rt_twin_base + RT_BSS_MARK, s_rt_start_words[0]);
 }
+static uint32_t s_rt_twin_stop_mark;
 static void rt_twin_stop(CpuState *s) {
     rt_twin_doze(s);
     s_rt_stop_calls++;
-    s->r[2] = MEM_R32(s_rt_twin_base + RT_BSS_MARK);
+    s_rt_twin_stop_mark = MEM_R32(s_rt_twin_base + RT_BSS_MARK);
+    s->r[2] = 0u;
 }
 static void rt_twin_query(CpuState *s) {
     if (s->r[4] == RT_TWIN_CALL_OUT) {
@@ -3752,6 +3774,12 @@ static uint32_t rt_twin_at(uint32_t address, uint32_t a0) {
     cpu.r[4] = a0;
     dispatch(&cpu, address);
     return cpu.r[2];
+}
+
+static void rt_twin_self_stop(CpuState *s) {
+    s->pc = s_rt_twin_image[0] + RT_QUERY;
+    s->r[31] = s_rt_twin_image[1] + RT_QUERY + 8u;
+    (void)rt_twin_call(s, NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE, 0u, 0u, 0u);
 }
 
 /* The game's thread: the first instance's worker sleeps inside its image while the module loads
@@ -3849,7 +3877,7 @@ static void test_runtime_placed_second_instance(const char *alpha_guest, const c
            "second instance: a module loads again while two instances are started");
     MEM_W32(RT_STATUS_ADDR, 0u);
     expect(rt_lifecycle(sr_hle_test_stop_module, s_rt_twin_uid[0], 0u, 0u, RT_STATUS_ADDR) == 0u &&
-               MEM_R32(RT_STATUS_ADDR) == RT_TWIN_MARK_1 &&
+               MEM_R32(RT_STATUS_ADDR) == 0u && s_rt_twin_stop_mark == RT_TWIN_MARK_1 &&
                rt_lifecycle(sr_hle_test_unload_module, s_rt_twin_uid[0], 0u, 0u, 0u) ==
                    s_rt_twin_uid[0],
            "second instance: the first instance's module_stop runs in its image, and it unloads");
@@ -3883,6 +3911,26 @@ static void test_runtime_placed_second_instance(const char *alpha_guest, const c
                sr_hle_test_module_count() == 0u && sr_hle_test_image_count() == 0u &&
                sr_hle_test_partition_heap_ptr() == heap,
            "second instance: the last unload returns all the memory");
+
+    for (unsigned first = 0; first < 2; first++) {
+        for (unsigned j = 0; j < 2; j++) {
+            unsigned k = first ^ j;
+            uint32_t id = s_rt_twin_uid[k] = rt_load(alpha_guest, 0u);
+            s_rt_twin_image[k] = rt_twin_image_of(id);
+            expect(rt_lifecycle(sr_hle_test_start_module, id, 0u, 0u, 0u) == id,
+                   "self-stop: both copies started");
+        }
+        sr_test_register_guest_fn(RT_TWIN_ROOT_ENTRY + 0x40u, rt_twin_self_stop);
+        memset(s_cpu, 0, sizeof(*s_cpu));
+        sched_run(RT_TWIN_ROOT_ENTRY + 0x40u, 0u, 0u);
+        expect(sr_lookup(s_rt_twin_image[0] + RT_QUERY) &&
+                   !sr_lookup(s_rt_twin_image[1] + RT_QUERY),
+               "self-stop: the syscall return address wins over a stale PC in either load order");
+        uint32_t kept = s_rt_twin_uid[0];
+        expect(rt_lifecycle(sr_hle_test_stop_module, kept, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, kept, 0u, 0u, 0u) == kept,
+               "self-stop: the other copy still stops and unloads");
+    }
 
     sr_test_guest_fn_reset();
     sr_hle_test_module_reset();
@@ -3921,7 +3969,7 @@ static uint32_t rt_buffer_load(uint32_t size, uint32_t buf, uint32_t option) {
     cpu.r[4] = size;
     cpu.r[5] = buf;
     cpu.r[7] = option;
-    return sr_syscall(&cpu, NID_LOAD_MODULE_BUFFER_USB_WLAN);
+    return load_in_thread(&cpu, NID_LOAD_MODULE_BUFFER_USB_WLAN);
 }
 
 static void test_runtime_placed_module_buffer(const char *alpha_path, const char *delta_path) {
@@ -4011,6 +4059,24 @@ static void test_runtime_placed_module_buffer(const char *alpha_path, const char
 
     /* The load option means what it means to sceKernelLoadModule. */
     expect(rt_buffer_fill(alpha_path) == size, "module buffer: the changed byte is restored");
+    CpuState intr = {0};
+    const uint32_t loads[] = {NID_LOAD_MODULE_BUFFER_USB_WLAN, RT_NID_LOAD_MODULE, RT_NID_LOAD_BY_ID};
+    for (unsigned i = 0; i < 3; i++)
+        expect(sr_syscall(&intr, loads[i]) == SCE_KERNEL_ERROR_ILLEGAL_CONTEXT,
+               "module load: interrupt refusal precedes even an invalid argument");
+    MEM_W32(RT_OPTION_ADDR, 4u);
+    sr_hle_test_set_compiled_sdk_version(0x02080000u);
+    expect(rt_buffer_load(size, RT_BUFFER_ADDR, RT_OPTION_ADDR) == SCE_KERNEL_ERROR_ILLEGAL_SIZE,
+           "module buffer: SDK 2.08 requires the full option");
+    sr_hle_test_set_compiled_sdk_version(0u);
+    expect(rt_buffer_load(size, RT_BUFFER_ADDR, SR_GUEST_RAM_END - 4u) ==
+               SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR,
+           "module buffer: even a legacy option needs a readable structure");
+    expect(rt_buffer_load(size, RT_BUFFER_ADDR | 0x80000000u, 0u) == SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR,
+           "module buffer: the kernel alias of a translated module is refused");
+    expect(rt_buffer_load(size, RT_BUFFER_ADDR, RT_OPTION_ADDR | 0x80000000u) ==
+               SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR,
+           "module buffer: the kernel alias of a readable option is refused");
     MEM_W32(RT_OPTION_ADDR + 0u, 20u);
     MEM_W32(RT_OPTION_ADDR + 4u, 5u);
     MEM_W32(RT_OPTION_ADDR + 8u, 2u);
@@ -4021,7 +4087,7 @@ static void test_runtime_placed_module_buffer(const char *alpha_path, const char
     out = rt_capture_end();
     expect(uid == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
                strstr(out, "guest-module-partition-unsupported module=buffer@0x09100000") != NULL &&
-               rt_buffer_load(size, RT_BUFFER_ADDR, 0xFFFFFF00u) == SCE_KERNEL_ERROR_ILLEGAL_ADDR,
+               rt_buffer_load(size, RT_BUFFER_ADDR, 0xFFFFFF00u) == SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR,
            "module buffer: a load option it cannot honour is refused as for a file");
     MEM_W32(RT_OPTION_ADDR + 4u, 2u);
     MEM_W8(RT_OPTION_ADDR + 16u, 1u);
@@ -4206,6 +4272,16 @@ static void test_runtime_placed_library_holder(const char *alpha_guest, const ch
            "library holder: the module now allows a single load");
     const uint32_t only = rt_load(alpha_guest, 0u);
     const uint32_t size = rt_buffer_fill(alpha_path);
+    /* A different translation can carry the same internal module name. */
+    expect(rt_patch_module(alpha_path, RT_MODINFO, 0u) &&
+               runtime_module_identity(alpha_path, &s_rt_identity_code),
+           "single load: distinct file with the resident name");
+    sr_module_code_register(&s_rt_identity_code);
+    expect(rt_buffer_load(rt_buffer_fill(alpha_path), RT_BUFFER_ADDR, 0u) ==
+               SCE_KERNEL_ERROR_EXCLUSIVE_LOAD,
+           "single load: the internal name identifies a conflict across translations");
+    expect(rt_patch_module(alpha_path, RT_MODINFO, 2u) && rt_buffer_fill(alpha_path) == size,
+           "single load: restore the exclusive image");
     const uint32_t taken = sr_hle_test_partition_heap_ptr();
     rt_capture_begin();
     const uint32_t again = rt_load(alpha_guest, 0u);
@@ -4224,9 +4300,67 @@ static void test_runtime_placed_library_holder(const char *alpha_guest, const ch
                rt_lifecycle(sr_hle_test_unload_module, reloaded, 0u, 0u, 0u) == reloaded,
            "library holder: and the module loads again");
 
+    expect(rt_patch_module(alpha_path, RT_MODINFO, 0x0102u) &&
+               runtime_module_identity(alpha_path, &s_rt_twin_code),
+           "single load: mixed attribute fixture");
+    uint32_t a = rt_load(alpha_guest, 0u);
+    uint32_t b = rt_buffer_load(rt_buffer_fill(alpha_path), RT_BUFFER_ADDR, 0u);
+    expect(a < 0x80000000u && b < 0x80000000u && a != b &&
+               rt_lifecycle(sr_hle_test_unload_module, b, 0u, 0u, 0u) == b &&
+               rt_lifecycle(sr_hle_test_unload_module, a, 0u, 0u, 0u) == a,
+           "single load: the whole attribute must equal 2");
+
     sr_test_guest_fn_reset();
     sr_hle_test_module_reset();
     sr_hle_test_partition_reset();
+    sr_module_code_reset();
+}
+
+void sr_hle_test_var_reset(void);
+const char *sr_hle_test_var_import_add(const SrVarImport *, uint32_t, uint32_t);
+const char *sr_hle_test_var_export_add(const char *, uint32_t, uint32_t, uint32_t);
+
+static void test_module_link_limits(const char *path, const char *guest) {
+    static const SrVarImport imp = {"Waiting", 1u, NULL, 0u};
+    sr_hle_test_var_reset();
+    sr_module_code_register(&s_rt_alpha_code);
+    expect(write_runtime_module_prx(path, 1u) &&
+               rt_patch_module(path, RT_LIBENT + 24u, 0x0104u) &&
+               rt_patch_module(path, RT_LIBENT + 26u, 0u) &&
+               runtime_module_identity(path, &s_rt_alpha_code),
+           "link limits: export one variable instead of a function");
+    const uint32_t size = rt_buffer_fill(path);
+    CpuState cpu = {0};
+    title_hle_write_cstr(RT_PATH_ADDR, guest);
+    cpu.r[4] = RT_PATH_ADDR | 0x80000000u;
+    expect(sr_hle_test_load_module(&cpu) == SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR,
+           "module file: a kernel alias cannot name a user path");
+    unsigned i = 0;
+    while (i < 4096 && !sr_hle_test_var_import_add(&imp, 0u, 1u)) i++;
+    expect(i == 4096, "link limits: fill imports");
+    s_rt_alpha_code.var_imports = &imp;
+    s_rt_alpha_code.nvar_imports = 1;
+    expect(rt_load(guest, 0u) == SCE_KERNEL_ERROR_NO_MEMORY && !sr_hle_test_module_count(),
+           "link limits: import capacity returns NO_MEMORY");
+    s_rt_alpha_code.nvar_imports = 0;
+    s_rt_alpha_code.var_imports = NULL;
+    sr_hle_test_var_reset();
+    i = 0;
+    while (i < 1023 && !sr_hle_test_var_export_add("Full", i, 4u, 1u)) i++;
+    expect(i == 1023, "link limits: leave one export slot");
+    uint32_t one = rt_load(guest, 0u);
+    uint32_t image = rt_twin_image_of(one);
+    expect(image && rt_buffer_load(size, RT_BUFFER_ADDR, 0u) == SCE_KERNEL_ERROR_NO_MEMORY &&
+               sr_hle_test_image_count() == 1u && sr_hle_test_module_count() == 1u &&
+               sr_lookup(image + RT_QUERY) == rt_alpha_query,
+           "link limits: refusal preserves the first copy and publishes nothing");
+    expect(rt_lifecycle(sr_hle_test_unload_module, one, 0u, 0u, 0u) == one,
+           "link limits: unload the owner");
+    uint32_t two = rt_buffer_load(size, RT_BUFFER_ADDR, 0u);
+    expect(two != one && rt_twin_image_of(two) == image &&
+               rt_lifecycle(sr_hle_test_unload_module, two, 0u, 0u, 0u) == two,
+           "link limits: a retry reuses both image and export slot");
+    sr_hle_test_var_reset();
     sr_module_code_reset();
 }
 
@@ -4382,7 +4516,8 @@ static void test_runtime_placed_modules(void) {
                s_rt_stop_calls == 0u,
            "runtime placement: a stop thread stack outside the user partition is refused");
     /* The option block's 20 bytes would run past the end of guest memory. */
-    expect(rt_stop_with_option(uid, (SR_GUEST_RAM_END - 0x10u)) == SCE_KERNEL_ERROR_ILLEGAL_ADDR &&
+    expect(rt_stop_with_option(uid, RT_STOP_OPTION_ADDR | 0x80000000u) == SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR &&
+               rt_stop_with_option(uid, SR_GUEST_RAM_END - 0x10u) == SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR &&
                s_rt_stop_calls == 0u,
            "runtime placement: an unreadable stop option is refused");
 
@@ -4459,9 +4594,9 @@ static void test_runtime_placed_modules(void) {
                rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
            "runtime placement: option fields past the declared size take their defaults");
     uid = rt_load(alpha_guest, 0xFFFFFF00u);
-    expect(uid == SCE_KERNEL_ERROR_ILLEGAL_ADDR && !sr_module_code_is_bound(&s_rt_alpha_code, NULL),
+    expect(uid == SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR && !sr_module_code_is_bound(&s_rt_alpha_code, NULL),
            "runtime placement: an unreadable option block is an illegal address");
-    if (uid != SCE_KERNEL_ERROR_ILLEGAL_ADDR && (uid & 0x80000000u) == 0u)
+    if ((uid & 0x80000000u) == 0u)
         (void)rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u);
 
     /* An optional module that is not staged is host-served, as a fixed one is. */
@@ -4505,7 +4640,6 @@ static void test_runtime_placed_modules(void) {
 
     /* LoadModuleByID: the descriptor's path names the module. */
     {
-        extern uint32_t sr_hle_test_load_module_by_id(CpuState *s);
         char host[512];
         const char *old_memstick = getenv("SR_MEMSTICK");
         char saved_memstick[512] = "";
@@ -4530,7 +4664,15 @@ static void test_runtime_placed_modules(void) {
         expect(marker != NULL && fd < 64u, "runtime placement: the module path opens as a file");
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = fd;
-        uid = sr_hle_test_load_module_by_id(&cpu);
+        cpu.r[6] = RT_OPTION_ADDR;
+        MEM_W32(RT_OPTION_ADDR, 16u);
+        sr_hle_test_set_compiled_sdk_version(0x02080000u);
+        expect(load_in_thread(&cpu, RT_NID_LOAD_BY_ID) == SCE_KERNEL_ERROR_ILLEGAL_SIZE,
+               "module descriptor: the SDK size rule applies to file loads too");
+        sr_hle_test_set_compiled_sdk_version(0u);
+        cpu.r[4] = fd;
+        cpu.r[6] = 0u;
+        uid = load_in_thread(&cpu, RT_NID_LOAD_BY_ID);
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
                    sr_module_code_is_bound(&s_rt_alpha_code, &base) && base == predicted,
                "runtime placement: LoadModuleByID places the module its descriptor names");
@@ -4558,7 +4700,7 @@ static void test_runtime_placed_modules(void) {
         fd = sr_hle_test_io_open(&cpu);
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = fd;
-        uid = sr_hle_test_load_module_by_id(&cpu);
+        uid = load_in_thread(&cpu, RT_NID_LOAD_BY_ID);
         unsigned modules_after_load = sr_hle_test_module_count();
         expect(marker != NULL && fd < 64u && uid != 0u && (uid & 0x80000000u) == 0u &&
                    modules_after_load == 1u,
@@ -4788,10 +4930,13 @@ static void test_runtime_placed_modules(void) {
         title_hle_write_cstr(RT_PATH_ADDR, cwd_guest);
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = RT_PATH_ADDR;
+        s_cur = (int)(fixture_thread(0x5154u, TH_RUNNING, 32) - s_tcb);
         expect(sr_hle_test_io_chdir(&cpu) == 0u,
                "runtime placement: sceIoChdir selects the module directory");
         s_rt_start_calls = 0;
         uid = rt_load(cwd_relative, 0u);
+        s_cur = -1;
+        s_ntcb--;
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
                    sr_module_code_is_bound(&s_rt_alpha_code, &base) && base == predicted,
                "runtime placement: a cwd-relative LoadModule path places the declared module");
@@ -4807,8 +4952,11 @@ static void test_runtime_placed_modules(void) {
         title_hle_write_cstr(RT_PATH_ADDR, "ms0:/");
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = RT_PATH_ADDR;
+        s_cur = (int)(fixture_thread(0x5154u, TH_RUNNING, 32) - s_tcb);
         expect(sr_hle_test_io_chdir(&cpu) == 0u,
                "runtime placement: sceIoChdir returns to the Memory Stick root");
+        s_cur = -1;
+        s_ntcb--;
         hle_test_setenv("SR_MEMSTICK", had_memstick ? saved_memstick : NULL);
     }
 
@@ -4817,14 +4965,13 @@ static void test_runtime_placed_modules(void) {
      * no module record backed, which sceKernelStartModule rejects with the generic bad id
      * (#280). Descriptor 0xFFFF is never open. */
     {
-        extern uint32_t sr_hle_test_load_module_by_id(CpuState *s);
         CpuState cpu;
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = 0xFFFFu;
         unsigned modules_before = sr_hle_test_module_count();
         unsigned images_before = sr_hle_test_image_count();
         rt_capture_begin();
-        uint32_t unrecorded = sr_hle_test_load_module_by_id(&cpu);
+        uint32_t unrecorded = load_in_thread(&cpu, RT_NID_LOAD_BY_ID);
         out = rt_capture_end();
         expect(unrecorded == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
                    strstr(out, "GUEST_MODULE_BOUNDARY: guest-module-descriptor-unrecorded") != NULL,
@@ -5070,7 +5217,7 @@ static void test_runtime_placed_modules(void) {
             (void)sr_syscall(&cpu, 0xb6d61d02u);           /* sceKernelFreePartitionMemory */
         }
 
-        /* With every partition block record live, the loader stops the run by name for either
+        /* With every partition block record live, the loader returns NO_MEMORY for either
          * kind of module, and places nothing (#4729). */
         static uint32_t fill[4096];
         int nfill = 0;
@@ -5091,14 +5238,11 @@ static void test_runtime_placed_modules(void) {
             memset(&cpu, 0, sizeof(cpu));
             cpu.r[4] = RT_PATH_ADDR;
             rt_capture_begin();
-            refused = sr_syscall(&cpu, 0x977de386u);               /* sceKernelLoadModule */
+            refused = sr_hle_test_load_module(&cpu);               /* sceKernelLoadModule */
             out = rt_capture_end();
-            expect(refused >= 0x80000000u && sr_hle_test_unmodelled_stops() == stops + 1u &&
-                       strstr(out, "UNSUPPORTED_IMPORT: sceKernelLoadModule with 4096 partition "
-                                   "blocks live") != NULL &&
+            expect(refused == SCE_KERNEL_ERROR_NO_MEMORY && sr_hle_test_unmodelled_stops() == stops &&
                        !sr_module_code_is_bound(full_code[i], NULL) && sr_hle_test_module_count() == 0u,
-                   i ? "runtime placement: past the block table a fixed-address load stops by name"
-                     : "runtime placement: past the block table a relocatable load stops by name");
+                   "runtime placement: a full block table returns NO_MEMORY without stopping");
         }
         for (int i = 0; i < nfill; i++) {
             memset(&cpu, 0, sizeof(cpu));
@@ -5135,6 +5279,7 @@ static void test_runtime_placed_modules(void) {
     test_runtime_placed_second_instance(alpha_guest, alpha_path);
     test_runtime_placed_module_buffer(alpha_path, delta_path);
     test_runtime_placed_library_holder(alpha_guest, alpha_path);
+    test_module_link_limits(alpha_path, alpha_guest);
     test_runtime_placed_hle_shadow(alpha_guest, alpha_path);
     test_runtime_placed_start_thread_parameter(alpha_guest, alpha_path);
     test_runtime_placed_guest_owned_library();
@@ -5309,7 +5454,15 @@ static void test_prx_export_relocation_behavior(void) {
     int variable_fixture = write_synthetic_prx(path, 2);
     expect(variable_fixture, "synthetic PRX fixture with a variable export was written");
     if (variable_fixture) {
+        extern unsigned s_var_export_count;
         (void)sr_hle_test_register_prx_exports(path, base);
+        (void)sr_hle_test_register_prx_exports(path, base);
+        expect(s_var_export_count == 1u, "variable export: re-registering a fixed image reuses its slot");
+        for (unsigned n = 1; n < 1024; n++)
+            (void)sr_hle_test_var_export_add("Full", n, 4u, 1u);
+        expect(sr_hle_test_register_prx_exports(path, base) == 2u &&
+                   sr_hle_test_register_prx_exports(path, base + 0x1000u) == UINT_MAX,
+               "variable export: only a new owner needs a free slot");
         int all_linked = 1;
         for (i = 0; i < 5; i++) all_linked &= MEM_R32(SITES + 4u * (uint32_t)i) == linked[i];
         expect(all_linked, "variable export: the export parser registers the module's variable "
@@ -12014,7 +12167,7 @@ static void test_kernel_import_sweep_explicit_refusals(void) {
         {NID_SCE_GE_RESTORE_CONTEXT, 0x80020002u, "sceGeRestoreContext"},
         {NID_SCE_KERNEL_LOAD_EXEC, 0x80020002u, "sceKernelLoadExec outside the declared package"},
         {NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE, 0x80020002u, "sceKernelSelfStopUnloadModule"},
-        {0xf9275d98u, 0x80020002u, "sceKernelLoadModuleBufferUsbWlan"},
+        {NID_LOAD_MODULE_BUFFER_USB_WLAN, SCE_KERNEL_ERROR_ILLEGAL_CONTEXT, "sceKernelLoadModuleBufferUsbWlan"},
     };
     reset_fixture();
     sr_hle_init();

@@ -3244,21 +3244,27 @@ def multi_word_expectations(workload: str) -> tuple[tuple[int, int], ...] | None
     return None
 
 
+def module_records(combined: str, event: str) -> list[tuple[str, str, str, str]]:
+    return re.findall(
+        rf"GUEST_MODULE_{event}: (\S+) uid=(0x[0-9a-f]+) "
+        r"image=\[(0x[0-9a-f]{8}),(0x[0-9a-f]{8})\)", combined)
+
+
 def overlay_runtime_evidence_gaps(combined: str) -> list[str]:
     """The loader's own account of the run: four placements (A, B, C, A again), one
     load refused for lack of memory, and four unloads, each naming its module."""
     gaps = []
-    placed = re.findall(r"GUEST_MODULE_PLACED: (\S+) uid=0x[0-9a-f]+ image=\[(0x[0-9a-f]{8}),", combined)
+    placed = module_records(combined, "PLACED")
     expected_order = [OVERLAYS[0].file_name, OVERLAYS[1].file_name, OVERLAYS[2].file_name,
                       OVERLAYS[0].file_name]
-    if [name for name, _start in placed] != expected_order:
-        gaps.append(f"GUEST_MODULE_PLACED order {expected_order} (saw {[n for n, _ in placed]})")
-    elif placed[2][1] != placed[0][1] or placed[3][1] == placed[0][1]:
+    if [row[0] for row in placed] != expected_order or len({row[1] for row in placed}) != 4:
+        gaps.append(f"GUEST_MODULE_PLACED order {expected_order} under four UIDs (saw {placed})")
+    elif placed[2][2] != placed[0][2] or placed[3][2] == placed[0][2]:
         gaps.append("GUEST_MODULE_PLACED addresses: C at A's first base, A reloaded elsewhere")
     if combined.count(f"GUEST_MODULE_LOAD_NO_MEMORY: {OVERLAYS[2].file_name}") != 1:
         gaps.append("one GUEST_MODULE_LOAD_NO_MEMORY for the overlay that cannot fit")
-    if len(re.findall(r"GUEST_MODULE_UNLOADED: \S+ uid=", combined)) != 4:
-        gaps.append("four GUEST_MODULE_UNLOADED records")
+    if sorted(module_records(combined, "UNLOADED")) != sorted(placed):
+        gaps.append("one matching unload for each placement")
     return gaps
 
 
@@ -3267,20 +3273,23 @@ def twins_runtime_evidence_gaps(combined: str) -> list[str]:
     above the one before, the third loaded from memory; the second started without the library
     the first had registered; three unloads, and nothing refused."""
     gaps = []
-    placed = re.findall(
-        r"GUEST_MODULE_PLACED: twin\.prx uid=(0x[0-9a-f]+) image=\[(0x[0-9a-f]{8}),(0x[0-9a-f]{8})\)",
-        combined)
-    if len(placed) != 3 or len({uid for uid, _low, _high in placed}) != 3:
+    placed = module_records(combined, "PLACED")
+    if [row[0] for row in placed] != [TWIN.file_name] * 3 or len({row[1] for row in placed}) != 3:
         gaps.append(f"three GUEST_MODULE_PLACED records under three UIDs (saw {placed})")
-    elif placed[1][1] != placed[0][2] or placed[2][1] != placed[1][2]:
-        gaps.append("the second instance above the first, the third above the second")
-    if combined.count(f'sceKernelLoadModuleBufferUsbWlan("{TWIN.guest_path}") -> uid=0x') != 1:
-        gaps.append("one load of twin.prx from memory")
-    if len(re.findall(r"its library is registered by the instance uid=0x[0-9a-f]+; it is weak and "
-                      r"stays there", combined)) != 1:
-        gaps.append("one start beside the instance that holds the library")
-    if len(re.findall(r"GUEST_MODULE_UNLOADED: twin\.prx uid=", combined)) != 3:
-        gaps.append("three GUEST_MODULE_UNLOADED records")
+    else:
+        one, two, three = placed
+        if two[2] != one[3] or three[2] != two[3]:
+            gaps.append("the second instance above the first, the third above the second")
+        calls = re.findall(rf'sceKernelLoadModuleBufferUsbWlan\("{re.escape(TWIN.guest_path)}"\) '
+                           r'-> uid=(0x[0-9a-f]+)', combined)
+        if calls != [three[1]]:
+            gaps.append("the third instance loaded from memory")
+        weak = re.findall(r"sceKernelStartModule\(uid=(0x[0-9a-f]+), path='[^']*'\) -> its library "
+                          r"is registered by the instance uid=(0x[0-9a-f]+); it is weak and stays there", combined)
+        if weak != [(two[1], one[1])]:
+            gaps.append("the second instance started beside the first library holder")
+    if sorted(module_records(combined, "UNLOADED")) != sorted(placed):
+        gaps.append("one matching unload for each placement")
     if "GUEST_MODULE_BOUNDARY" in combined:
         gaps.append("no GUEST_MODULE_BOUNDARY refusal")
     return gaps
