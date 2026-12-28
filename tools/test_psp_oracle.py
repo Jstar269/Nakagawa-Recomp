@@ -4066,11 +4066,11 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {270, 271, 272, 273, 274, 290, 294, 1272}
                          | {285, 286, 287, 288, 293}
                          | {260, 261, 262}
-                         | {240, 241, 242, 243, 244, 245, 246, 247, 292}
+                         | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
-                         | {218, 219, 220, 221, 222, 223, 224, 225, 226}
+                         | {218, 219, 220, 221, 222, 223, 224, 225, 226, 295}
                          | {235}
                          | {250, 251},
                          set(ids))
@@ -10422,7 +10422,7 @@ class HleIssuesProbeTests(unittest.TestCase):
     def test_pass_only_cases_reject_fail_and_skip_rows(self) -> None:
         helper = HleMeasureProbeTests("test_case_ids_are_registered_once_and_match_the_families")
         for case in ("hle-io-seek", "hle-io-seek-edges", "hle-io-open-cells", "cpu-edges", "cpu-costs",
-                     "thread-costs", "scratch-costs", "wait-kinds", "hle-nickname-limit", "hle-self-stop-unload", "vfpu-quad-wb"):
+                     "thread-costs", "scratch-costs", "wait-kinds", "cpu-loops", "hle-nickname-limit", "hle-self-stop-unload", "vfpu-quad-wb"):
             spec, counts = CAMPAIGN_PROBE_CASES[case]
             clean = helper._stream(case)
             self.assertTrue(parse_campaign_probe_output(helper._body(clean), case).complete)
@@ -18994,6 +18994,55 @@ class CpuEdgesProbeTests(unittest.TestCase):
                          [row for row in rows if row.startswith("llsc-")])
 
 
+class CpuLoopsProbeTests(unittest.TestCase):
+    """CASE=cpu-loops (248, PSP-CPU-COSTS-003) in probe_hle_issues.c (#6092)."""
+
+    makefile: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        probe = probe_source(fixture / "probe_hle_issues.c")
+        assert "#define HLE_CASE_CPU_LOOPS 248\n" in probe
+        assert ('#define HLE_CAMPAIGN_ID "cpu-loops"\n#define HLE_TEST_ID "PSP-CPU-COSTS-003"\n'
+                '#define HLE_LOG "host0:/cpu_loops_log.txt"') in probe
+        start = probe.index("#if PSP_ORACLE_CASE == HLE_CASE_CPU_LOOPS\n\n")
+        cls.section = _c_code(probe[start:probe.index("#endif /* HLE_CASE_CPU_LOOPS */", start)])
+
+    def test_rows_are_the_probes_cells(self) -> None:
+        rows = re.findall(r"^    X\((\w+), CL_", self.section, re.MULTILINE)
+        calls = re.findall(r'^    \{"(call_\w+)", cl_', self.section, re.MULTILINE)
+        self.assertEqual(tuple(name.replace("_", "-") for name in ["loop", *rows, *calls]),
+                         parse_golden.CPU_LOOPS_CELLS)
+        self.assertEqual(len(CAMPAIGN_PROBE_CASES["cpu-loops"][0].semantic_cases), 4 + 2 * (len(rows) + len(calls) + 1))
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("cpu-loops"), "cpu-loops").complete)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "cpu-loops").name, "cpu_loops_log.txt")
+
+    def test_only_user_mode_and_counted_loops(self) -> None:
+        self.assertNotRegex(self.section, r"kuKernelCall|CpuSuspendIntr|\bmfc0\b|\bmtc0\b|\bcache\b")
+        self.assertEqual(re.findall(r"\bwhile \((.*?)\) \{", self.section), ["rounds-- != 0u"])
+        self.assertIn("rounds < CL_MAX_ROUNDS", self.section)
+        self.assertIn("else ifeq ($(CASE),cpu-loops)\nCASE_ID = 248\n", self.makefile)
+        gate = self.makefile.split("ifeq ($(CASE),cpu-loops)\nLIBS", 1)[1].split("\nendif\n", 1)[0]
+        self.assertEqual(re.findall(r"--exact-library (\S+)", gate), ["scePower=0x737486F2,0xFDB5BFE9,0xBD681969"])
+        self.assertEqual(sorted(re.findall(r"--forbid-library (\w+)", gate)),
+                         ["InterruptManager", "KUBridge", "SystemCtrlForUser", "sceReg"])
+
+    def test_what_is_written_and_put_back(self) -> None:
+        # Stores go to the probe's own memory, or to the first 64 bytes of eDRAM, which are saved first.
+        stores = [line for line in self.section.splitlines() if re.match(r" +X\(\w+, CL_EDRAM", line) and '"sw ' in line]
+        self.assertEqual(len(stores), 1)
+        self.assertIn('"sw $zero, 48(%0)"', stores[0])
+        run = _c_function_bodies(self.section)["hle_run"]
+        order = [run.index(part) for part in (
+            "saved[i] = edram[i]", "cl_measure(222, 111)", "cl_measure(333, 166)",
+            "sceKernelChangeThreadPriority(sceKernelGetThreadId(), priority)", "edram[i] = saved[i]",
+            "scePowerSetClockFrequency(cpu, cpu, bus)")]
+        self.assertEqual(order, sorted(order))
+
+
 class CostsProbeTests(unittest.TestCase):
     """CASE=cpu-costs (285), thread-costs (286), scratch-costs (287) and wait-kinds (288) in
     probe_hle_issues.c (#6092)."""
@@ -24782,6 +24831,7 @@ class Record20261015Tests(unittest.TestCase):
             ("thread-costs", "PSP-THREAD-COSTS-001", "CAPTURED"),
             ("scratch-costs", "PSP-CPU-COSTS-002", "NOT_RUN"),
             ("wait-kinds", "PSP-WAIT-KINDS-001", "NOT_RUN"),
+            ("cpu-loops", "PSP-CPU-COSTS-003", "NOT_RUN"),
             ("hle-font-calls", "PSP-HLE-FONT-CALLS-001", "NOT_RUN"),
             ("hle-font-faults", "PSP-HLE-FONT-CALLS-002", "CAPTURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),

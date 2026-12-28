@@ -3146,6 +3146,34 @@ CPU_COSTS_CELLS = (
 SCRATCH_COSTS_CELLS = (
     "empty", "load-hit", "load-hit-chase", "scratch-chase", "scratch-load", "scratch-store",
 )
+# cpu-loops (248, the same file): each cell in readings of some 1,500 microseconds; the row's last word is the rounds in
+# one reading.
+CPU_LOOPS_CELLS = (
+    "loop", "nop", "addu-row", "addu-chain", "sll-chain", "rotr-chain", "clz-chain", "ext-chain", "ins-chain",
+    "seb-chain", "bitrev-chain", "movz-chain", "min-chain", "mult-row", "mult-mflo", "mult-mflo-chain",
+    "mult-2nop-mflo", "mult-4nop-mflo", "mult-6nop-mflo", "madd-row", "madd-mflo", "div-mflo",
+    "divu-large-mflo", "div-30nop-mflo", "div-36nop-mflo", "div-42nop-mflo", "jump", "call-return",
+    "branch-taken", "branch-not-taken", "branch-alternates", "likely-taken", "likely-not-taken", "addu-branch",
+    "load-branch", "load-row", "load-chain", "load-use", "load-1nop-use", "load-2nop-use", "byte-load-use",
+    "unaligned-load", "store-row", "store-load", "miss-chain", "miss-row", "miss-store-row",
+    "miss-load-store-row", "uncached-load-row", "uncached-load-chain", "uncached-load-words",
+    "uncached-store-row", "uncached-store-words", "uncached-8stores-load", "edram-miss-row", "edram-miss-chain",
+    "edram-uncached-load-row", "edram-uncached-load-chain", "edram-uncached-store-row", "code-near", "code-far",
+    "fpu-add-row", "fpu-add-chain", "fpu-mul-row", "fpu-mul-chain", "fpu-div-row", "fpu-div-chain",
+    "fpu-div-20nop", "fpu-div-30nop", "fpu-sqrt-row", "fpu-sqrt-chain", "fpu-mov-row", "fpu-to-int-row",
+    "fpu-to-int-to-float-chain", "fpu-compare-row", "fpu-compare-branch", "mtc1-row", "mfc1-row", "mfc1-use",
+    "fpu-load-row", "fpu-load-1nop-add", "fpu-store-row", "vnop", "vadd-s-row", "vadd-s-chain", "vadd-t-chain",
+    "vadd-q-row", "vadd-q-chain", "vadd-q-prefixed-row", "vmul-q-row", "vmul-q-chain", "vdot-q-row",
+    "vdot-q-chain", "vhdp-q-chain", "vfad-q-chain", "vscl-q-row", "vscl-q-chain", "vmax-q-row", "vcrsp-t-row",
+    "vcrsp-t-chain", "vqmul-q-row", "vqmul-q-chain", "vtfm3-t-row", "vtfm3-t-chain", "vtfm4-q-row",
+    "vtfm4-q-chain", "vmmul-t-row", "vmmul-q-row", "vmmul-q-chain", "vdiv-s-row", "vdiv-s-chain",
+    "vdiv-s-20nop", "vdiv-q-row", "vsqrt-s-row", "vsqrt-s-chain", "vrcp-s-row", "vrcp-s-chain", "vrcp-q-row",
+    "vrsq-s-row", "vrsq-s-chain", "vsin-s-row", "vsin-s-chain", "vasin-s-row", "vexp2-s-row", "vlog2-s-row",
+    "vrot-q-row", "vi2f-q-row", "vf2in-q-row", "vmov-q-row", "vmov-q-chain", "vmidt-q-row", "viim-s-row",
+    "vcmp-vcmovt-q", "vcmp-branch", "lv-q-row", "lv-q-use", "sv-q-row", "lv-s-row", "sv-s-row", "mtv-row",
+    "mfv-row", "mfv-use", "vadd-s-mfv", "call-thread-id", "call-system-time", "call-signal-poll-sema",
+    "call-writeback-64", "call-writeback-all",
+)
 COSTS_DELAYS_US = (1, 2, 5, 10, 20, 50, 100, 150, 200, 210, 250, 300, 400, 500, 700, 1000)
 THREAD_COSTS_CELLS = (
     "signal-poll", "empty", "thread-life", "switch-sema", "switch-sema-vfpu", "switch-wakeup",
@@ -3180,6 +3208,7 @@ _register_campaign_probe("cpu-costs", "PSP-CPU-COSTS-001", CPU_COSTS_ROWS)
 _register_campaign_probe("thread-costs", "PSP-THREAD-COSTS-001", THREAD_COSTS_ROWS)
 _register_campaign_probe("scratch-costs", "PSP-CPU-COSTS-002", SCRATCH_COSTS_ROWS)
 _register_campaign_probe("wait-kinds", "PSP-WAIT-KINDS-001", WAIT_KINDS_ROWS)
+_register_campaign_probe("cpu-loops", "PSP-CPU-COSTS-003", _costs_rows(CPU_LOOPS_CELLS))
 
 # hle-font-calls (250) and hle-font-faults (251), probe_hle_measure.c: the eight sceLibFont calls of #6094,
 # asked of a game's font library. A row has as many words as its kind: an open 9, a code 6, a font's
@@ -4913,7 +4942,7 @@ HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
                                    "hle-io-open-cells", "cpu-edges", "cpu-costs", "thread-costs",
-                                   "scratch-costs", "wait-kinds", "hle-font-calls",
+                                   "scratch-costs", "wait-kinds", "cpu-loops", "hle-font-calls",
                                    "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",

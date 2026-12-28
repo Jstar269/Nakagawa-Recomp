@@ -10863,6 +10863,22 @@
       "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
     },
     {
+      "id": "PSP-CPU-COSTS-003",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 248. What 142 kinds of instruction and memory access and five short calls cost at 222 and 333 MHz, from loops that last one reading of system time. No run is recorded.",
+      "group": "cpu",
+      "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
+      "prx": "cpu_loops.prx",
+      "apis": ["sceKernelGetSystemTimeLow", "sceKernelChangeThreadPriority", "sceKernelGetThreadCurrentPriority", "sceKernelCreateSema", "sceKernelDeleteSema", "sceKernelSignalSema", "sceKernelPollSema", "sceKernelGetThreadId", "sceKernelDcacheWritebackAll", "sceKernelDcacheWritebackInvalidateAll", "sceKernelDcacheWritebackRange", "sceKernelIcacheInvalidateAll", "sceKernelDelayThread", "scePowerGetCpuClockFrequencyInt", "scePowerGetBusClockFrequencyInt", "scePowerSetClockFrequency"],
+      "diagnostic_case_ids": ["cpu-loops"],
+      "case_ids": ["clock-*", "cost-222-*", "cost-333-*"],
+      "invariant": "Fixed-shape records of numbers; user mode only; every body ends after a counted number of rounds; 64 bytes of eDRAM at 0x04100000 are written and put back, as are the clocks and the thread's priority.",
+      "issues": [6092],
+      "risk": "low; the probe's own memory, 64 KiB of eDRAM that is read, no wait and no interrupt suspended",
+      "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+    },
+    {
       "id": "PSP-HLE-FONT-CALLS-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",

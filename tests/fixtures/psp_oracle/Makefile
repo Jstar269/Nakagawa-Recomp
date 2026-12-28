@@ -641,6 +641,9 @@ CASE_ID = 287
 # How long the other ways to wait really take, and a semaphore wait without a limit (#6092).
 else ifeq ($(CASE),wait-kinds)
 CASE_ID = 288
+# What each instruction costs, from loops that last one reading of system time (#6092).
+else ifeq ($(CASE),cpu-loops)
+CASE_ID = 248
 # 124: the module_start thread cell (probe_module_start.c): does the kernel delete the thread
 # that ran module_start, and free its stack, once module_start returns.
 else ifeq ($(CASE),module-start)
@@ -1044,7 +1047,7 @@ OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),cpu-edges)
 TARGET = $(BUILD_DIR)/cpu_edges
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
-else ifneq ($(filter cpu-costs thread-costs scratch-costs wait-kinds,$(CASE)),)
+else ifneq ($(filter cpu-costs thread-costs scratch-costs wait-kinds cpu-loops,$(CASE)),)
 TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),vfpu-funnel)
@@ -1464,6 +1467,13 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D4
 endif
 ifneq ($(filter thread-costs wait-kinds,$(CASE)),)
 USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0xBEA46419,0x15B6446B
+endif
+# cpu-loops: the clock set and its two getters, and nothing in kernel mode.
+ifeq ($(CASE),cpu-loops)
+LIBS += -lpsppower
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg
 endif
 # hle_utility_imports.S declares the two system-parameter Get calls (the CRT's timezone
 # setup calls the Int one in every PRX) and, for hle-savedata-getsize (case 104) and

@@ -84,8 +84,8 @@
 #include <string.h>
 
 PSP_MODULE_INFO("PSP_HLE_MEASURE", 0, 1, 0);
-#if PSP_ORACLE_CASE == 106 || PSP_ORACLE_CASE == 108 || PSP_ORACLE_CASE == 121 || PSP_ORACLE_CASE == 122 || PSP_ORACLE_CASE == 125 || PSP_ORACLE_CASE == 163 || PSP_ORACLE_CASE == 165 || PSP_ORACLE_CASE == 168 || PSP_ORACLE_CASE == 169 || PSP_ORACLE_CASE == 170 || PSP_ORACLE_CASE == 171 || PSP_ORACLE_CASE == 173 || PSP_ORACLE_CASE == 174 || PSP_ORACLE_CASE == 175 || PSP_ORACLE_CASE == 176 || PSP_ORACLE_CASE == 182 || PSP_ORACLE_CASE == 183 || PSP_ORACLE_CASE == 184 || PSP_ORACLE_CASE == 293 || PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286 || PSP_ORACLE_CASE == 287
-/* hle-issues-batch, vfpu-forms, vfpu-funnel, vfpu-sort, vfpu-forms2, vfpu-unmodeled, vfpu-quad-wb, vfpu-basic-arith, vfpu-cc-cmov, vfpu-convert, vfpu-vus2i, vfpu-wide-dot-matrix, vfpu-mfv-mtv, vfpu-constants, vfpu-round-sep, vfpu-prefix-state, vfpu-wider-ops, vfpu-reserved-widths, vfpu-prefix-forms, cpu-costs and scratch-costs run VFPU words on the main thread, and thread-costs switches from it;
+#if PSP_ORACLE_CASE == 106 || PSP_ORACLE_CASE == 108 || PSP_ORACLE_CASE == 121 || PSP_ORACLE_CASE == 122 || PSP_ORACLE_CASE == 125 || PSP_ORACLE_CASE == 163 || PSP_ORACLE_CASE == 165 || PSP_ORACLE_CASE == 168 || PSP_ORACLE_CASE == 169 || PSP_ORACLE_CASE == 170 || PSP_ORACLE_CASE == 171 || PSP_ORACLE_CASE == 173 || PSP_ORACLE_CASE == 174 || PSP_ORACLE_CASE == 175 || PSP_ORACLE_CASE == 176 || PSP_ORACLE_CASE == 182 || PSP_ORACLE_CASE == 183 || PSP_ORACLE_CASE == 184 || PSP_ORACLE_CASE == 293 || PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286 || PSP_ORACLE_CASE == 287 || PSP_ORACLE_CASE == 248
+/* hle-issues-batch, vfpu-forms, vfpu-funnel, vfpu-sort, vfpu-forms2, vfpu-unmodeled, vfpu-quad-wb, vfpu-basic-arith, vfpu-cc-cmov, vfpu-convert, vfpu-vus2i, vfpu-wide-dot-matrix, vfpu-mfv-mtv, vfpu-constants, vfpu-round-sep, vfpu-prefix-state, vfpu-wider-ops, vfpu-reserved-widths, vfpu-prefix-forms, cpu-costs, cpu-loops and scratch-costs run VFPU words on the main thread, and thread-costs switches from it;
    without the VFPU attribute the first VFPU instruction traps (probe.c's vfpu-compare case, measured). */
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 #else
@@ -123,6 +123,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_THREAD_COSTS 286
 #define HLE_CASE_SCRATCH_COSTS 287
 #define HLE_CASE_WAIT_KINDS 288
+#define HLE_CASE_CPU_LOOPS 248
 #define HLE_CASE_NULL_CODE_REGISTRATION 128
 #define HLE_CASE_NULL_THREAD_INVOCATION 129
 #define HLE_CASE_NULL_CALLBACK_INVOCATION 130
@@ -231,6 +232,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "wait-kinds"
 #define HLE_TEST_ID "PSP-WAIT-KINDS-001"
 #define HLE_LOG "host0:/wait_kinds_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_CPU_LOOPS
+#define HLE_CAMPAIGN_ID "cpu-loops"
+#define HLE_TEST_ID "PSP-CPU-COSTS-003"
+#define HLE_LOG "host0:/cpu_loops_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NULL_CODE_REGISTRATION
 #define HLE_CAMPAIGN_ID "null-code-registration"
 #define HLE_TEST_ID "PSP-NULLCODE-001"
@@ -7488,6 +7493,341 @@ static void cc_measure_all(void)
 #endif
 
 #endif /* HLE_CASE_CPU_COSTS || HLE_CASE_THREAD_COSTS || HLE_CASE_SCRATCH_COSTS || HLE_CASE_WAIT_KINDS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_LOOPS
+
+/* PSP-CPU-COSTS-003 (#6092): what an instruction costs. PSP-CPU-COSTS-001 ran each body once between two reads of COP0
+   Count through a kernel call, whose own cost hid all but 29 of its 110 rows. Here a body is repeated until a reading
+   takes about CL_READ_US of system time, and a user program reads that clock for some 160 cycles.
+
+   Row cost-<mhz>-<name>: the smallest, middle and largest of CL_REPEATS readings in microseconds, the units in one
+   round, and the rounds in one reading. result: the smallest. Cycles a unit = (smallest * mhz / rounds, less the same of
+   the row "loop") / units. Interrupts stay on: one that falls into a reading makes it longer, so the smallest counts.
+
+   Names: `-row`: operations that do not wait for each other. `-chain`: each takes the result of the one before.
+   `-Nnop-`: N other instructions in between. Everything is user mode. Memory is the probe's own, and 64 KiB of eDRAM from
+   0x04100000 on (rows of the menu's second frame buffer), which is read; its first 64 bytes are written and put back. The
+   clocks and the thread's priority are put back too. It runs in the menu as well. */
+
+#include <psppower.h>
+#include <psputils.h>
+
+#define CL_READ_US 1500u
+#define CL_REPEATS 15u
+#define CL_MAX_ROUNDS 0x40000u
+#define CL_PRIORITY 0x10                /* above the menu's threads for the time of the readings */
+#define CL_LINE 64u
+#define CL_LINES 1024u                  /* 64 KiB: four times a cache */
+#define CL_NEAR_LINES 128u              /* 8 KiB: half of one */
+#define CL_UNCACHED 0x40000000u
+#define CL_VRAM 0x04100000u
+
+typedef void (*ClBody)(void *arg, uint32_t rounds);
+enum { CL_NONE, CL_HOT, CL_HOT_UNCACHED, CL_BIG, CL_EDRAM, CL_EDRAM_UNCACHED, CL_CODE_NEAR, CL_CODE_FAR };
+
+static uint32_t s_cl_big[CL_LINES * CL_LINE / 4u] __attribute__((aligned(4096)));
+static uint32_t s_cl_code[CL_LINES * CL_LINE / 4u + 16u] __attribute__((aligned(4096)));
+static uint32_t s_cl_hot[16] __attribute__((aligned(64)));      /* word 0 points at itself, word 8 is 1.0 */
+
+#define CL_INTS "li $8, 7\n\tli $9, 3\n\tli $10, 1\n\tli $11, 5"
+#define CL_LARGE "li $8, -1\n\tli $9, 1"
+#define CL_AT "move $8, %0"
+#define CL_ONES "lui $8, 0x3f80\n\tmtc1 $8, $f0\n\tmtc1 $8, $f1\n\tmtc1 $8, $f2\n\tmtc1 $8, $f3\n\tnop"
+#define CL_VONES "vone.q C000\n\tvone.q C010\n\tvone.q C020\n\tvone.q C030\n\tvmidt.q M100\n\tvmidt.q M200\n\tvmidt.q M300\n\tvone.q C400\n\tvone.q C410\n\tvone.q C420\n\tvone.q C430"
+#define CL_CALLEE "b 3f\n\tnop\n2:\tjr $31\n\tnop\n3:"
+#define CL_NOPS(N) "\n\t.rept " #N "\n\tnop\n\t.endr\n\t"
+#define CL_FOUR(OP, REST) OP " C400, " REST "\n\t" OP " C410, " REST "\n\t" OP " C420, " REST "\n\t" OP " C430, " REST
+#define CL_FOUR_S(OP, REST) OP " S400, " REST "\n\t" OP " S410, " REST "\n\t" OP " S420, " REST "\n\t" OP " S430, " REST
+
+/* X(name, argument, once before the loop, at the start of each round, repeats in a round, units in a repeat, the repeat).
+   The row's name is the same with '-' for '_'. %0 is the argument. */
+#define CL_ROWS(X)                                                                                        \
+    X(nop, CL_NONE, "", "", 128, 1, "nop")                                                                \
+    X(addu_row, CL_NONE, CL_INTS, "", 128, 1, "addu $12, $8, $9")                                         \
+    X(addu_chain, CL_NONE, CL_INTS, "", 128, 1, "addu $8, $8, $9")                                        \
+    X(sll_chain, CL_NONE, CL_INTS, "", 128, 1, "sll $8, $8, 1")                                           \
+    X(rotr_chain, CL_NONE, CL_INTS, "", 128, 1, "rotr $8, $8, 3")                                         \
+    X(clz_chain, CL_NONE, CL_INTS, "", 128, 1, "clz $8, $8")                                              \
+    X(ext_chain, CL_NONE, CL_INTS, "", 128, 1, "ext $8, $8, 1, 7")                                        \
+    X(ins_chain, CL_NONE, CL_INTS, "", 128, 1, "ins $8, $9, 4, 8")                                        \
+    X(seb_chain, CL_NONE, CL_INTS, "", 128, 1, "seb $8, $8")                                              \
+    X(bitrev_chain, CL_NONE, CL_INTS, "", 128, 1, "bitrev $8, $8")                                        \
+    X(movz_chain, CL_NONE, CL_INTS, "", 128, 1, "movz $8, $9, $10")                                       \
+    X(min_chain, CL_NONE, CL_INTS, "", 128, 1, "min $8, $8, $9")                                          \
+    X(mult_row, CL_NONE, CL_INTS, "", 128, 1, "mult $8, $9")                                              \
+    X(mult_mflo, CL_NONE, CL_INTS, "", 64, 1, "mult $8, $9\n\tmflo $12")                                  \
+    X(mult_mflo_chain, CL_NONE, CL_INTS, "", 64, 1, "mult $8, $9\n\tmflo $8")                             \
+    X(mult_2nop_mflo, CL_NONE, CL_INTS, "", 64, 1, "mult $8, $9" CL_NOPS(2) "mflo $12")                   \
+    X(mult_4nop_mflo, CL_NONE, CL_INTS, "", 64, 1, "mult $8, $9" CL_NOPS(4) "mflo $12")                   \
+    X(mult_6nop_mflo, CL_NONE, CL_INTS, "", 64, 1, "mult $8, $9" CL_NOPS(6) "mflo $12")                   \
+    X(madd_row, CL_NONE, CL_INTS, "", 128, 1, "madd $8, $9")                                              \
+    X(madd_mflo, CL_NONE, CL_INTS, "", 64, 1, "madd $8, $9\n\tmflo $12")                                  \
+    X(div_mflo, CL_NONE, CL_INTS, "", 32, 1, "div $zero, $8, $9\n\tmflo $12")                             \
+    X(divu_large_mflo, CL_NONE, CL_LARGE, "", 32, 1, "divu $zero, $8, $9\n\tmflo $12")                    \
+    X(div_30nop_mflo, CL_NONE, CL_INTS, "", 32, 1, "div $zero, $8, $9" CL_NOPS(30) "mflo $12")            \
+    X(div_36nop_mflo, CL_NONE, CL_INTS, "", 32, 1, "div $zero, $8, $9" CL_NOPS(36) "mflo $12")            \
+    X(div_42nop_mflo, CL_NONE, CL_INTS, "", 32, 1, "div $zero, $8, $9" CL_NOPS(42) "mflo $12")            \
+    X(jump, CL_NONE, "", "", 64, 1, "j 1f\n\tnop\n1:")                                                    \
+    X(call_return, CL_NONE, CL_CALLEE, "", 64, 1, "jal 2b\n\tnop")                                        \
+    X(branch_taken, CL_NONE, CL_INTS, "", 64, 1, "bne $8, $9, 1f\n\tnop\n1:")                             \
+    X(branch_not_taken, CL_NONE, CL_INTS, "", 64, 1, "beq $8, $9, 1f\n\tnop\n1:")                         \
+    X(branch_alternates, CL_NONE, CL_INTS, "", 65, 1, "xori $10, $10, 1\n\tbeq $10, $zero, 1f\n\tnop\n1:") \
+    X(likely_taken, CL_NONE, CL_INTS, "", 64, 1, "bnel $8, $9, 1f\n\tnop\n1:")                            \
+    X(likely_not_taken, CL_NONE, CL_INTS, "", 64, 1, "beql $8, $9, 1f\n\tnop\n1:")                        \
+    X(addu_branch, CL_NONE, CL_INTS, "", 64, 1, "addu $12, $8, $9\n\tbeq $12, $zero, 1f\n\tnop\n1:")      \
+    X(load_branch, CL_HOT, "", "", 64, 1, "lw $8, 0(%0)\n\tbeq $8, $zero, 1f\n\tnop\n1:")                 \
+    X(load_row, CL_HOT, "", "", 128, 1, "lw $8, 0(%0)")                                                   \
+    X(load_chain, CL_HOT, CL_AT, "", 128, 1, "lw $8, 0($8)")                                              \
+    X(load_use, CL_HOT, "", "", 64, 1, "lw $8, 0(%0)\n\taddu $9, $8, $8")                                 \
+    X(load_1nop_use, CL_HOT, "", "", 64, 1, "lw $8, 0(%0)" CL_NOPS(1) "addu $9, $8, $8")                  \
+    X(load_2nop_use, CL_HOT, "", "", 64, 1, "lw $8, 0(%0)" CL_NOPS(2) "addu $9, $8, $8")                  \
+    X(byte_load_use, CL_HOT, "", "", 64, 1, "lbu $8, 32(%0)\n\taddu $9, $8, $8")                          \
+    X(unaligned_load, CL_HOT, "", "", 64, 1, "lwl $8, 36(%0)\n\tlwr $8, 33(%0)")                          \
+    X(store_row, CL_HOT, "", "", 128, 1, "sw $zero, 48(%0)")                                              \
+    X(store_load, CL_HOT, "", "", 64, 1, "sw $zero, 48(%0)\n\tlw $9, 48(%0)")                             \
+    X(miss_chain, CL_BIG, CL_AT, "", 256, 1, "lw $8, 0($8)")                                              \
+    X(miss_row, CL_BIG, "", CL_AT, 1024, 1, "lw $9, 0($8)\n\taddiu $8, $8, 64")                           \
+    X(miss_store_row, CL_BIG, "", CL_AT, 1024, 1, "sw $zero, 4($8)\n\taddiu $8, $8, 64")                  \
+    X(miss_load_store_row, CL_BIG, "", CL_AT, 1024, 1, "lw $9, 0($8)\n\tsw $9, 4($8)\n\taddiu $8, $8, 64") \
+    X(uncached_load_row, CL_HOT_UNCACHED, "", "", 64, 1, "lw $8, 0(%0)")                                  \
+    X(uncached_load_chain, CL_HOT_UNCACHED, CL_AT, "", 64, 1, "lw $8, 0($8)")                             \
+    X(uncached_load_words, CL_HOT_UNCACHED, "", CL_AT, 16, 1, "lw $9, 0($8)\n\taddiu $8, $8, 4")          \
+    X(uncached_store_row, CL_HOT_UNCACHED, "", "", 64, 1, "sw $zero, 48(%0)")                             \
+    X(uncached_store_words, CL_HOT_UNCACHED, "", CL_AT, 7, 1, "sw $zero, 36($8)\n\taddiu $8, $8, 4")      \
+    X(uncached_8stores_load, CL_HOT_UNCACHED, "", "", 8, 1, ".rept 8\n\tsw $zero, 48(%0)\n\t.endr\n\tlw $8, 0(%0)") \
+    X(edram_miss_row, CL_EDRAM, "", CL_AT, 1024, 1, "lw $9, 0($8)\n\taddiu $8, $8, 64")                   \
+    X(edram_miss_chain, CL_EDRAM, "", CL_AT, 1024, 1, "lw $9, 0($8)\n\tand $9, $9, $zero\n\taddu $8, $8, $9\n\taddiu $8, $8, 64") \
+    X(edram_uncached_load_row, CL_EDRAM_UNCACHED, "", "", 64, 1, "lw $8, 0(%0)")                          \
+    X(edram_uncached_load_chain, CL_EDRAM_UNCACHED, CL_AT, "", 64, 1, "lw $9, 0($8)\n\tand $9, $9, $zero\n\taddu $8, $8, $9") \
+    X(edram_uncached_store_row, CL_EDRAM_UNCACHED, "", "", 64, 1, "sw $zero, 48(%0)")                     \
+    X(code_near, CL_CODE_NEAR, "", "", 1, 128, "jalr %0\n\tnop")                                          \
+    X(code_far, CL_CODE_FAR, "", "", 1, 1024, "jalr %0\n\tnop")                                           \
+    X(fpu_add_row, CL_NONE, CL_ONES, "", 128, 1, "add.s $f2, $f0, $f1")                                   \
+    X(fpu_add_chain, CL_NONE, CL_ONES, "", 128, 1, "add.s $f0, $f0, $f1")                                 \
+    X(fpu_mul_row, CL_NONE, CL_ONES, "", 128, 1, "mul.s $f2, $f0, $f1")                                   \
+    X(fpu_mul_chain, CL_NONE, CL_ONES, "", 128, 1, "mul.s $f0, $f0, $f1")                                 \
+    X(fpu_div_row, CL_NONE, CL_ONES, "", 32, 1, "div.s $f2, $f0, $f1")                                    \
+    X(fpu_div_chain, CL_NONE, CL_ONES, "", 32, 1, "div.s $f0, $f0, $f1")                                  \
+    X(fpu_div_20nop, CL_NONE, CL_ONES, "", 32, 1, "div.s $f2, $f0, $f1" CL_NOPS(20) "nop")                \
+    X(fpu_div_30nop, CL_NONE, CL_ONES, "", 32, 1, "div.s $f2, $f0, $f1" CL_NOPS(30) "nop")                \
+    X(fpu_sqrt_row, CL_NONE, CL_ONES, "", 32, 1, "sqrt.s $f2, $f0")                                       \
+    X(fpu_sqrt_chain, CL_NONE, CL_ONES, "", 32, 1, "sqrt.s $f0, $f0")                                     \
+    X(fpu_mov_row, CL_NONE, CL_ONES, "", 128, 1, "mov.s $f2, $f0")                                        \
+    X(fpu_to_int_row, CL_NONE, CL_ONES, "", 128, 1, "cvt.w.s $f2, $f0")                                   \
+    X(fpu_to_int_to_float_chain, CL_NONE, CL_ONES, "", 64, 1, "cvt.w.s $f2, $f0\n\tcvt.s.w $f0, $f2")     \
+    X(fpu_compare_row, CL_NONE, CL_ONES, "", 128, 1, "c.lt.s $f0, $f1")                                   \
+    X(fpu_compare_branch, CL_NONE, CL_ONES, "", 64, 1, "c.lt.s $f0, $f1\n\tnop\n\tbc1t 1f\n\tnop\n1:")    \
+    X(mtc1_row, CL_NONE, CL_ONES, "", 128, 1, "mtc1 $8, $f2")                                             \
+    X(mfc1_row, CL_NONE, CL_ONES, "", 128, 1, "mfc1 $8, $f0")                                             \
+    X(mfc1_use, CL_NONE, CL_ONES, "", 64, 1, "mfc1 $8, $f0" CL_NOPS(1) "addu $9, $8, $8")                 \
+    X(fpu_load_row, CL_HOT, CL_ONES, "", 128, 1, "lwc1 $f2, 32(%0)")                                      \
+    X(fpu_load_1nop_add, CL_HOT, CL_ONES, "", 64, 1, "lwc1 $f2, 32(%0)" CL_NOPS(1) "add.s $f3, $f2, $f1") \
+    X(fpu_store_row, CL_HOT, CL_ONES, "", 128, 1, "swc1 $f0, 52(%0)")                                     \
+    X(vnop, CL_NONE, CL_VONES, "", 128, 1, "vnop")                                                        \
+    X(vadd_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vadd.s", "S000, S010"))                        \
+    X(vadd_s_chain, CL_NONE, CL_VONES, "", 64, 1, "vadd.s S000, S000, S010")                              \
+    X(vadd_t_chain, CL_NONE, CL_VONES, "", 64, 1, "vadd.t C000, C000, C010")                              \
+    X(vadd_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vadd.q", "C000, C010"))                          \
+    X(vadd_q_chain, CL_NONE, CL_VONES, "", 64, 1, "vadd.q C000, C000, C010")                              \
+    X(vadd_q_prefixed_row, CL_NONE, CL_VONES, "", 64, 1, ".word 0xdc0f00e4\n\tvadd.q C400, C000, C010")   \
+    X(vmul_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vmul.q", "C000, C010"))                          \
+    X(vmul_q_chain, CL_NONE, CL_VONES, "", 64, 1, "vmul.q C000, C000, C010")                              \
+    X(vdot_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vdot.q", "C000, C010"))                        \
+    X(vdot_q_chain, CL_NONE, CL_VONES, "", 64, 1, "vdot.q S000, C000, C010")                              \
+    X(vhdp_q_chain, CL_NONE, CL_VONES, "", 64, 1, "vhdp.q S000, C000, C010")                              \
+    X(vfad_q_chain, CL_NONE, CL_VONES, "", 64, 1, "vfad.q S000, C000")                                    \
+    X(vscl_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vscl.q", "C000, S010"))                          \
+    X(vscl_q_chain, CL_NONE, CL_VONES, "", 64, 1, "vscl.q C000, C000, S010")                              \
+    X(vmax_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vmax.q", "C000, C010"))                          \
+    X(vcrsp_t_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vcrsp.t", "C000, C010"))                        \
+    X(vcrsp_t_chain, CL_NONE, CL_VONES, "", 32, 2, "vcrsp.t C000, C010, C020\n\tvcrsp.t C010, C000, C020") \
+    X(vqmul_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vqmul.q", "C000, C010"))                        \
+    X(vqmul_q_chain, CL_NONE, CL_VONES, "", 32, 2, "vqmul.q C000, C010, C020\n\tvqmul.q C010, C000, C020") \
+    X(vtfm3_t_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vtfm3.t", "M100, C000"))                        \
+    X(vtfm3_t_chain, CL_NONE, CL_VONES, "", 32, 2, "vtfm3.t C000, M100, C010\n\tvtfm3.t C010, M100, C000") \
+    X(vtfm4_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vtfm4.q", "M100, C000"))                        \
+    X(vtfm4_q_chain, CL_NONE, CL_VONES, "", 32, 2, "vtfm4.q C000, M100, C010\n\tvtfm4.q C010, M100, C000") \
+    X(vmmul_t_row, CL_NONE, CL_VONES, "", 32, 2, "vmmul.t M200, M100, M100\n\tvmmul.t M300, M100, M100")  \
+    X(vmmul_q_row, CL_NONE, CL_VONES, "", 32, 2, "vmmul.q M200, M100, M100\n\tvmmul.q M300, M100, M100")  \
+    X(vmmul_q_chain, CL_NONE, CL_VONES, "", 32, 2, "vmmul.q M200, M300, M100\n\tvmmul.q M300, M200, M100") \
+    X(vdiv_s_row, CL_NONE, CL_VONES, "", 16, 4, CL_FOUR_S("vdiv.s", "S000, S010"))                        \
+    X(vdiv_s_chain, CL_NONE, CL_VONES, "", 64, 1, "vdiv.s S000, S000, S010")                              \
+    X(vdiv_s_20nop, CL_NONE, CL_VONES, "", 32, 1, "vdiv.s S400, S000, S010" CL_NOPS(20) "nop")            \
+    X(vdiv_q_row, CL_NONE, CL_VONES, "", 16, 4, CL_FOUR("vdiv.q", "C000, C010"))                          \
+    X(vsqrt_s_row, CL_NONE, CL_VONES, "", 16, 4, CL_FOUR_S("vsqrt.s", "S000"))                            \
+    X(vsqrt_s_chain, CL_NONE, CL_VONES, "", 64, 1, "vsqrt.s S000, S000")                                  \
+    X(vrcp_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vrcp.s", "S000"))                              \
+    X(vrcp_s_chain, CL_NONE, CL_VONES, "", 64, 1, "vrcp.s S000, S000")                                    \
+    X(vrcp_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vrcp.q", "C000"))                                \
+    X(vrsq_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vrsq.s", "S000"))                              \
+    X(vrsq_s_chain, CL_NONE, CL_VONES, "", 64, 1, "vrsq.s S000, S000")                                    \
+    X(vsin_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vsin.s", "S000"))                              \
+    X(vsin_s_chain, CL_NONE, CL_VONES, "", 64, 1, "vsin.s S000, S000")                                    \
+    X(vasin_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vasin.s", "S000"))                            \
+    X(vexp2_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vexp2.s", "S000"))                            \
+    X(vlog2_s_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR_S("vlog2.s", "S000"))                            \
+    X(vrot_q_row, CL_NONE, CL_VONES, "", 64, 1, "vrot.q C400, S000, [c,s,0,0]")                           \
+    X(vi2f_q_row, CL_NONE, CL_VONES, "", 64, 1, "vi2f.q C400, C000, 0")                                   \
+    X(vf2in_q_row, CL_NONE, CL_VONES, "", 64, 1, "vf2in.q C400, C000, 0")                                 \
+    X(vmov_q_row, CL_NONE, CL_VONES, "", 32, 4, CL_FOUR("vmov.q", "C000"))                                \
+    X(vmov_q_chain, CL_NONE, CL_VONES, "", 64, 2, "vmov.q C010, C000\n\tvmov.q C000, C010")               \
+    X(vmidt_q_row, CL_NONE, CL_VONES, "", 32, 2, "vmidt.q M200\n\tvmidt.q M300")                          \
+    X(viim_s_row, CL_NONE, CL_VONES, "", 64, 1, "viim.s S400, 1")                                         \
+    X(vcmp_vcmovt_q, CL_NONE, CL_VONES, "", 32, 1, "vcmp.q EQ, C000, C010\n\tvcmovt.q C400, C000, 6")     \
+    X(vcmp_branch, CL_NONE, CL_VONES, "", 64, 1, "vcmp.s EQ, S000, S010\n\tnop\n\tbvt 0, 1f\n\tnop\n1:")  \
+    X(lv_q_row, CL_HOT, CL_VONES, "", 64, 1, "lv.q C400, 32(%0)")                                         \
+    X(lv_q_use, CL_HOT, CL_VONES, "", 64, 1, "lv.q C400, 32(%0)\n\tvadd.q C410, C400, C010")              \
+    X(sv_q_row, CL_HOT, CL_VONES, "", 64, 1, "sv.q C010, 48(%0)")                                         \
+    X(lv_s_row, CL_HOT, CL_VONES, "", 64, 1, "lv.s S400, 32(%0)")                                         \
+    X(sv_s_row, CL_HOT, CL_VONES, "", 64, 1, "sv.s S010, 52(%0)")                                         \
+    X(mtv_row, CL_NONE, CL_VONES, "", 64, 1, "mtv $8, S400")                                              \
+    X(mfv_row, CL_NONE, CL_VONES, "", 64, 1, "mfv $8, S000")                                              \
+    X(mfv_use, CL_NONE, CL_VONES, "", 64, 1, "mfv $8, S000\n\taddu $9, $8, $8")                           \
+    X(vadd_s_mfv, CL_NONE, CL_VONES, "", 64, 1, "vadd.s S400, S000, S010\n\tmfv $8, S400")
+
+#define CL_BODY(ID, ARG, SETUP, HEAD, N, UNITS, REP)                                                      \
+    static void cl_##ID(void *arg, uint32_t rounds)                                                       \
+    {                                                                                                     \
+        __asm__ volatile(".set push\n\t.set noreorder\n\t.set noat\n\t" SETUP "\n\t.p2align 6\n9:\n\t"    \
+                         HEAD "\n\t.rept " #N "\n\t" REP "\n\t.endr\n\taddiu %1, %1, -1\n\tbnez %1, 9b\n\tnop\n\t.set pop" \
+                         : "+r"(arg), "+r"(rounds)                                                        \
+                         :                                                                                \
+                         : "$1", "$8", "$9", "$10", "$11", "$12", "$13", "$14", "$15", "$24", "$25",      \
+                           "$31", "hi", "lo", "$f0", "$f1", "$f2", "$f3", "memory");                      \
+    }
+CL_BODY(loop, CL_NONE, "", "", 0, 1, "")
+CL_ROWS(CL_BODY)
+
+/* Calls: CL_CALLS of them in a round. */
+#define CL_CALLS 8u
+#define CL_CALL(ID, CALL)                                                                                 \
+    static void cl_##ID(void *arg, uint32_t rounds)                                                       \
+    {                                                                                                     \
+        (void)arg;                                                                                        \
+        while (rounds-- != 0u) {                                                                          \
+            for (uint32_t i = 0; i < CL_CALLS; i++) { CALL; }                                             \
+        }                                                                                                 \
+    }
+static SceUID s_cl_sema = -1;
+CL_CALL(call_thread_id, (void)sceKernelGetThreadId())
+CL_CALL(call_system_time, (void)sceKernelGetSystemTimeLow())
+CL_CALL(call_signal_poll_sema, (void)sceKernelSignalSema(s_cl_sema, 1); (void)sceKernelPollSema(s_cl_sema, 1))
+CL_CALL(call_writeback_64, sceKernelDcacheWritebackRange(s_cl_hot, 64))
+CL_CALL(call_writeback_all, sceKernelDcacheWritebackAll())
+
+typedef struct ClCell {
+    const char *name;
+    ClBody body;
+    uint16_t units;
+    uint8_t arg;
+} ClCell;
+#define CL_ENTRY(ID, ARG, SETUP, HEAD, N, UNITS, REP) {#ID, cl_##ID, (N) * (UNITS), ARG},
+static const ClCell k_cl_cells[] = {
+    {"loop", cl_loop, 1, CL_NONE},
+    CL_ROWS(CL_ENTRY)
+    {"call_thread_id", cl_call_thread_id, CL_CALLS, CL_NONE},
+    {"call_system_time", cl_call_system_time, CL_CALLS, CL_NONE},
+    {"call_signal_poll_sema", cl_call_signal_poll_sema, CL_CALLS, CL_NONE},
+    {"call_writeback_64", cl_call_writeback_64, CL_CALLS, CL_NONE},
+    {"call_writeback_all", cl_call_writeback_all, CL_CALLS, CL_NONE},
+};
+
+/* One jump to the next line in each of the lines, then a return. */
+static void cl_make_code(void)
+{
+    for (uint32_t i = 0; i < CL_LINES; i++) {
+        uint32_t *line = &s_cl_code[i * (CL_LINE / 4u)];
+        line[0] = 0x08000000u | ((uint32_t)(uintptr_t)(line + CL_LINE / 4u) >> 2 & 0x03ffffffu);    /* j */
+    }
+    s_cl_code[CL_LINES * CL_LINE / 4u] = 0x03e00008u;       /* jr $ra */
+    sceKernelDcacheWritebackInvalidateAll();
+    sceKernelIcacheInvalidateAll();
+}
+
+static void *cl_argument(uint32_t kind)
+{
+    const uint32_t hot = (uint32_t)(uintptr_t)s_cl_hot | (kind == CL_HOT_UNCACHED ? CL_UNCACHED : 0u);
+    s_cl_hot[0] = hot;
+    s_cl_hot[8] = 0x3f800000u;
+    for (uint32_t i = 0; kind == CL_BIG && i < CL_LINES; i++) {
+        s_cl_big[i * (CL_LINE / 4u)] = (uint32_t)(uintptr_t)&s_cl_big[(i + 1u) % CL_LINES * (CL_LINE / 4u)];
+    }
+    if (kind == CL_HOT_UNCACHED) sceKernelDcacheWritebackInvalidateAll();
+    const uint32_t at[8] = {hot, hot, hot, (uint32_t)(uintptr_t)s_cl_big, CL_VRAM, CL_VRAM | CL_UNCACHED,
+                            (uint32_t)(uintptr_t)&s_cl_code[(CL_LINES - CL_NEAR_LINES) * (CL_LINE / 4u)],
+                            (uint32_t)(uintptr_t)s_cl_code};
+    return (void *)(uintptr_t)at[kind];
+}
+
+static uint32_t cl_time(const ClCell *cell, void *arg, uint32_t rounds)
+{
+    const uint32_t from = sceKernelGetSystemTimeLow();
+    cell->body(arg, rounds);
+    return sceKernelGetSystemTimeLow() - from;
+}
+
+static void cl_cell(int mhz, const ClCell *cell)
+{
+    static char row[64];
+    uint32_t v[CL_REPEATS], rounds = 4u;
+    void *const arg = cl_argument(cell->arg);
+    snprintf(row, sizeof(row), "cost-%d-%s", mhz, cell->name);
+    for (char *c = row; *c != '\0'; c++) *c = *c == '_' ? '-' : *c;
+    hle_step(row);
+    uint32_t us = cl_time(cell, arg, rounds);
+    for (uint32_t i = 0; i < 6u && us < CL_READ_US / 2u && rounds < CL_MAX_ROUNDS; i++) {
+        rounds *= us < 20u ? 16u : CL_READ_US / us + 1u;
+        if (rounds > CL_MAX_ROUNDS) rounds = CL_MAX_ROUNDS;
+        us = cl_time(cell, arg, rounds);
+    }
+    for (uint32_t k = 0; k < CL_REPEATS; k++) {
+        uint32_t j = k;
+        const uint32_t now = cl_time(cell, arg, rounds);
+        for (; j > 0u && v[j - 1u] > now; j--) v[j] = v[j - 1u];
+        v[j] = now;
+    }
+    const uint32_t w[5] = {v[0], v[CL_REPEATS / 2u], v[CL_REPEATS - 1u], cell->units, rounds};
+    hle_record(row, "PASS", v[0], w, 5u);
+}
+
+static void cl_measure(int cpu, int bus)
+{
+    const int rc = scePowerSetClockFrequency(cpu, cpu, bus);
+    (void)sceKernelDelayThread(20000);
+    const uint32_t w[3] = {(uint32_t)rc, (uint32_t)scePowerGetCpuClockFrequencyInt(),
+                           (uint32_t)scePowerGetBusClockFrequencyInt()};
+    hle_record(cpu == 222 ? "clock-222" : "clock-333", rc >= 0 ? "PASS" : "FAIL", (uint32_t)rc, w, 3u);
+    for (uint32_t i = 0; rc >= 0 && i < sizeof(k_cl_cells) / sizeof(k_cl_cells[0]); i++) cl_cell(cpu, &k_cl_cells[i]);
+}
+
+static int hle_run(void)
+{
+    static uint32_t saved[16];
+    volatile uint32_t *const edram = (volatile uint32_t *)(uintptr_t)(CL_VRAM | CL_UNCACHED);
+    const int cpu = scePowerGetCpuClockFrequencyInt(), bus = scePowerGetBusClockFrequencyInt();
+    const int priority = sceKernelGetThreadCurrentPriority();
+    uint32_t w[3] = {(uint32_t)cpu, (uint32_t)bus, (uint32_t)priority};
+    hle_step("clock-found");
+    hle_record("clock-found", "PASS", (uint32_t)cpu, w, 3u);
+    cl_make_code();
+    s_cl_sema = sceKernelCreateSema("cl_sema", 0, 0, 1, NULL);
+    for (uint32_t i = 0; i < 16u; i++) saved[i] = edram[i];
+    (void)sceKernelChangeThreadPriority(sceKernelGetThreadId(), CL_PRIORITY);
+    cl_measure(222, 111);
+    cl_measure(333, 166);
+    (void)sceKernelChangeThreadPriority(sceKernelGetThreadId(), priority);
+    for (uint32_t i = 0; i < 16u; i++) edram[i] = saved[i];
+    if (s_cl_sema >= 0) (void)sceKernelDeleteSema(s_cl_sema);
+    hle_step("clock-restored");
+    w[2] = (uint32_t)scePowerSetClockFrequency(cpu, cpu, bus);
+    w[0] = (uint32_t)scePowerGetCpuClockFrequencyInt();
+    w[1] = (uint32_t)scePowerGetBusClockFrequencyInt();
+    const int restored = (int)w[0] == cpu;
+    hle_record("clock-restored", restored ? "PASS" : "FAIL", w[2], w, 3u);
+    return restored;
+}
+#endif /* HLE_CASE_CPU_LOOPS */
 
 /* ------------------------------------------------------------------------- */
 
