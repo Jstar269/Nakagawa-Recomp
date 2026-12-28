@@ -286,6 +286,8 @@ typedef enum {
    physical keyboard types into the same text (player_ui_nk.c). */
 typedef struct {
     bool first_launch;
+    const char *language;
+    unsigned omitted;
     bool server_mode;       /* false: console nickname; true: custom ad hoc relay host[:port] */
     bool port_mode;         /* Online play's port offset (#1139): digits, 0 to 65535 */
     bool ra_username_mode;  /* RetroAchievements' sign-in form: the username (#1316) */
@@ -590,6 +592,9 @@ typedef struct {
 typedef enum {
     PLAYER_UI_WIZARD_NONE = 0,
     PLAYER_UI_WIZARD_NEXT,
+    PLAYER_UI_WIZARD_SKIP_BUILD, PLAYER_UI_WIZARD_AUTHENTIC, PLAYER_UI_WIZARD_ENHANCED,
+    PLAYER_UI_WIZARD_ACE, PLAYER_UI_WIZARD_TEXT, PLAYER_UI_WIZARD_MAP,
+    PLAYER_UI_WIZARD_SOUTH, PLAYER_UI_WIZARD_EAST, PLAYER_UI_WIZARD_YES, PLAYER_UI_WIZARD_NO,
     PLAYER_UI_WIZARD_BACK,
     PLAYER_UI_WIZARD_CANCEL,             /* leave the wizard (skip to library, cancel) */
     PLAYER_UI_WIZARD_CHOOSE_ISO,         /* open the file picker */
@@ -629,16 +634,14 @@ typedef enum {
     PLAYER_UI_NOTE_ERROR
 } PlayerUiNoteKind;
 
-/* The setup wizard's steps that a first run shows: Welcome, Developer
-   mode, Select game and Verify. Copying the files ends on the library
-   card, and the fonts are imported in Settings > PSP fonts. */
-#define PLAYER_UI_WIZARD_ROUTE_STEPS 4
+#define PLAYER_UI_WIZARD_ROUTE_STEPS 6
 
-/* The setup wizard (VIEW_SETUP_WIZARD). step is 0-5: Welcome, Developer
-   mode, Select game, Verify, then Fonts and system and Ready, which only the
-   older state-only callers reach. */
 typedef struct {
     int step;
+    unsigned omitted;
+    bool enhanced, ace_available, ace, confirm_east, unknown_pad, building;
+    const char *text_size;
+    int percent;
     /* Select game */
     bool has_iso;
     bool iso_selected;
@@ -845,6 +848,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE,
     PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, /* Automatic, 100, 125, 150, 200% */
     PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST,  /* Automatic, On, Off */
+    PLAYER_UI_SETTINGS_LANGUAGE,
     PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE,      /* Standard, Large, Larger (100, 125, 150%) */
     PLAYER_UI_SETTINGS_CYCLE_LAUNCHER_THEME, /* the next theme offered (launcher_themes.h) */
     PLAYER_UI_SETTINGS_OPEN_ACE,             /* Settings > Enhanced, the library's page */
@@ -1101,6 +1105,7 @@ typedef struct {
     const char *controller_line;    /* "Keyboard ready" or the pad's name */
     const char *saves_folder;
     const char *notice;             /* a settings notice (a failed save), or NULL */
+    const char *language;
     const char *nickname;           /* the console nickname games read (#2197) */
     /* The graphics preset's note (#2150): where the preset applies, or NULL for Custom. Settings >
        Enhanced draws it in the panel while the Graphics preset row has focus. */
@@ -1664,6 +1669,9 @@ enum {
     PLAYER_UI_ID_ERROR_REPORT = 0x4204u,
     PLAYER_UI_ID_ERROR_REPORTS = 0x4205u,
     PLAYER_UI_ID_ERROR_ISSUE = 0x4206u,
+    PLAYER_UI_ID_WIZARD_ACE = 0x430Bu,
+    PLAYER_UI_ID_WIZARD_TEXT = 0x430Cu,
+    PLAYER_UI_ID_LANGUAGE = 0x430Du,
     PLAYER_UI_ID_WIZARD_PRIMARY = 0x4301u,
     PLAYER_UI_ID_WIZARD_SECOND = 0x4302u,
     PLAYER_UI_ID_WIZARD_BACK = 0x4303u,

@@ -436,6 +436,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_WIZ_BAD_DISC, FLOW_WIZ_CHOSEN,
                FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_EXPERIMENTAL, FLOW_WIZ_FONTS,
                FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_BLOCKED,
+               FLOW_WIZ_LOOK, FLOW_WIZ_PAD, FLOW_WIZ_UPDATES, FLOW_WIZ_PLAY,
                FLOW_WIZ_COPY_FAILED, FLOW_WIZ_GUIDED, FLOW_ERROR_STOP, FLOW_ERROR_CRASH,
                FLOW_DISC_CHECKING, FLOW_DISC_SUPPORTED,
                FLOW_DISC_UNTESTED, FLOW_DISC_FONTS, FLOW_DISC_IMPORTED, FLOW_DISC_BLOCKED, FLOW_DISC_UNSUPPORTED,
@@ -1414,6 +1415,18 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
     wizard.disc_id = "TEST00007";
     wizard.title_name = "Synthetic Showcase Scene";
     switch (which) {
+        case FLOW_WIZ_LOOK:
+            wizard.step = WIZARD_STEP_LOOK;
+            wizard.enhanced = wizard.ace_available = wizard.ace = true;
+            wizard.text_size = "Larger";
+            break;
+        case FLOW_WIZ_PAD: wizard.step = WIZARD_STEP_CONTROLS; break;
+        case FLOW_WIZ_UPDATES: wizard.step = WIZARD_STEP_UPDATES; break;
+        case FLOW_WIZ_PLAY:
+            wizard.step = WIZARD_STEP_PLAY;
+            wizard.building = true;
+            wizard.percent = 42;
+            break;
         case FLOW_WIZ_CHOOSE:
             wizard.step = 2;
             break;
@@ -2337,6 +2350,7 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
                          NULL);
         memset(&nickname, 0, sizeof(nickname));
         nickname.first_launch = which == FLOW_NICKNAME_FIRST;
+        if (nickname.first_launch) nickname.language = "English";
         nickname.keyboard = &keyboard;
         nickname.current = "Player";
         nickname.refused = which == FLOW_NICKNAME_REFUSED;
@@ -3814,8 +3828,11 @@ static void test_wizard_actions(void) {
          "Cancel copying cancels the staging"},
         {FLOW_WIZ_VERIFY, PLAYER_UI_ID_WIZARD_PRIMARY, PLAYER_UI_WIZARD_NEXT,
          "Continue after staging moves on"},
-        {FLOW_WIZ_EXPERIMENTAL, PLAYER_UI_ID_WIZARD_PRIMARY, PLAYER_UI_WIZARD_ADD_EXPERIMENTAL,
-         "an experimental disc is added to the library"},
+        {FLOW_WIZ_EXPERIMENTAL, PLAYER_UI_ID_WIZARD_PRIMARY, PLAYER_UI_WIZARD_NEXT, "Build game"},
+        {FLOW_WIZ_EXPERIMENTAL, PLAYER_UI_ID_WIZARD_CANCEL, PLAYER_UI_WIZARD_SKIP_BUILD, "Skip build"},
+        {FLOW_WIZ_LOOK, PLAYER_UI_ID_WIZARD_ACE, PLAYER_UI_WIZARD_ACE, "Ace"},
+        {FLOW_WIZ_PAD, PLAYER_UI_ID_WIZARD_SECOND, PLAYER_UI_WIZARD_EAST, "East confirms"},
+        {FLOW_WIZ_PLAY, PLAYER_UI_ID_WIZARD_PRIMARY, PLAYER_UI_WIZARD_CANCEL, "Go to library"},
         {FLOW_WIZ_BLOCKED, PLAYER_UI_ID_WIZARD_PRIMARY, PLAYER_UI_WIZARD_CHOOSE_DIFFERENT,
          "a disc this version cannot use is not offered to the library (#1280)"},
         {FLOW_WIZ_FONTS, PLAYER_UI_ID_WIZARD_PRIMARY, PLAYER_UI_WIZARD_ACCEPT_FONTS,
@@ -3839,6 +3856,8 @@ static void test_wizard_actions(void) {
         {FLOW_WIZ_OPTIONS, PLAYER_UI_ID_WIZARD_DEVELOPER, PLAYER_UI_WIZARD_TOGGLE_DEVELOPER,
          "the developer switch toggles developer mode"}
     };
+    PlayerUiAction no = activate_flow_button(PLAYER_UI_ID_WIZARD_SECOND, FLOW_WIZ_UPDATES);
+    CHECK(no.kind == PLAYER_UI_ACTION_UPDATE_QUESTION && !no.choice_index, "No updates");
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         CHECK(wizard_op_is(activate_flow_button(cases[i].id, cases[i].which), cases[i].op),
               cases[i].what);
@@ -7000,6 +7019,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_DEVELOPER,
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
+            PLAYER_UI_ID_LANGUAGE,
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
             PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
@@ -7041,6 +7061,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_DEVELOPER,
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
+            PLAYER_UI_ID_LANGUAGE,
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
             PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
@@ -14509,7 +14530,7 @@ static void test_news_card(void) {
               "a build with no news transport hides the Show news row");
         (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
         if (ui != NULL) {
-            for (int step = 0; step < 6; ++step) {
+            for (int step = 0; step < 7; ++step) {
                 push_nav(ui, NK_UI_DIR_DOWN);
                 nk_ui_begin(ui, 0.0);
                 (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
@@ -14615,7 +14636,7 @@ static void test_cover_art_row_asks_the_transport(void) {
         NkUi *ui = NULL;
         g_cover_art_unavailable = true;
         (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
-        for (int step = 0; ui != NULL && step < 5; ++step) {
+        for (int step = 0; ui != NULL && step < 6; ++step) {
             push_nav(ui, NK_UI_DIR_DOWN);
             nk_ui_begin(ui, 0.0);
             (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
@@ -17672,7 +17693,8 @@ static void test_settings_switch_slides(int w, int h, int pct) {
 typedef struct { FlowCase which; int tab, w, h, pct; NkUiId id; int x0, y0, x1, y1; } SwitchPagePlace;
 static const SwitchPagePlace k_switch_page_places[] = {
 /* SWITCH_PAGE_PLACES_BEGIN (generated by the probe of origin/main) */
-/* The Online page rows 0x455C, 0x4563 and 0x4565 sit one row lower than before the Local play
+/* Game language adds a row under Nickname.
+   The Online page rows 0x455C, 0x4563 and 0x4565 sit one row lower than before the Local play
    switch (#4085), a row above them; 0x455C and 0x4565 sit lower again than on origin/main: the
    news switch (#4897) is a new row above them. Enhanced tab 0's rows 0x4544, 0x454C, 0x454F,
    0x4680-0x4682 and 0x4686-0x4688 sit one row lower too: the Picture shape row (#4966), shown
@@ -17689,9 +17711,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 1280, 720, 100, 0x60000021u, 210, 193, 1070, 536},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 551, 269},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 275, 551, 319},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 475, 551, 519},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 633, 551, 677},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 683, 551, 727},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 525, 551, 569},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 683, 551, 727},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 733, 551, 777},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 246, 524, 290},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
@@ -17742,9 +17764,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 100, 0x60000021u, 158, 144, 803, 402},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004515u, 228, 169, 420, 202},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 206, 420, 239},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 356, 420, 389},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 475, 420, 508},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 512, 420, 545},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 394, 420, 427},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 512, 420, 545},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 550, 420, 583},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x00456Du, 228, 185, 393, 218},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
@@ -17795,9 +17817,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 150, 0x60000021u, 158, 100, 803, 446},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004515u, 228, 193, 497, 226},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 290, 497, 323},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 704, 497, 737},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 899, 497, 932},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 997, 497, 1030},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 778, 497, 811},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 973, 497, 1006},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1070, 497, 1103},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 241, 430, 274},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
@@ -17848,9 +17870,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 640, 480, 150, 0x60000021u, 105, 127, 535, 357},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004515u, 152, 129, 335, 151},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 194, 335, 216},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 470, 335, 492},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 600, 335, 622},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 665, 335, 687},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 519, 335, 541},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 649, 335, 671},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 714, 335, 736},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x00456Du, 152, 177, 289, 199},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
@@ -21042,21 +21064,22 @@ static void test_wizard_steps_match_the_route(void) {
         CHECK(dump_flow_case(route[i], dump, sizeof(dump)), "lay out a wizard step");
         CHECK(!dump_has_step_chip(dump, "FONTS") && !dump_has_step_chip(dump, "READY"),
               "no Fonts or Ready chip promises a step the first run never shows");
-        CHECK(strstr(dump, "WELCOME\"") != NULL && strstr(dump, "DEVELOPER\"") != NULL &&
+        CHECK(strstr(dump, "LOOK\"") != NULL && strstr(dump, "CONTROLS\"") != NULL &&
                   !dump_has_step_chip(dump, "OPTIONS") && strstr(dump, "GAME\"") != NULL &&
-                  strstr(dump, "VERIFY\"") != NULL,
-              "the chips name Welcome, Developer, Game and Verify (#5508)");
+                  strstr(dump, "NAME\"") && strstr(dump, "UPDATES\"") && strstr(dump, "PLAY\""),
+              "all six setup chips");
     }
     CHECK(dump_flow_case(FLOW_WIZ_WELCOME, dump, sizeof(dump)) &&
-              strstr(dump, "\"4  VERIFY\"") != NULL,
-          "Verify is the last of four steps");
+              strstr(dump, "\"6  PLAY\"") != NULL,
+          "Play is the last step");
 }
 
 /* #5508: every chip's words fit their chip, the Developer step's among them, before, on and
    after that step, in the smallest window and at every text size. A chip grows with words too
    long for it and takes the room from the others, so equally wide chips are part of the fit. */
 static void test_wizard_chips_hold_their_words(void) {
-    static const FlowCase cases[] = {FLOW_WIZ_WELCOME, FLOW_WIZ_OPTIONS, FLOW_WIZ_CHOOSE};
+    static const FlowCase cases[] = {FLOW_WIZ_WELCOME, FLOW_WIZ_OPTIONS, FLOW_WIZ_CHOOSE,
+        FLOW_WIZ_LOOK, FLOW_WIZ_PAD, FLOW_NICKNAME_FIRST, FLOW_WIZ_UPDATES, FLOW_WIZ_PLAY};
     static const struct { int w, h; } windows[] = {
         {640, 480}, {800, 360}, {960, 540}, {1280, 720}, {1280, 800}};
     static const int pcts[] = {100, 125, 150};
@@ -21093,6 +21116,24 @@ static void test_wizard_chips_hold_their_words(void) {
                     if (step == 0u) first_width = width;
                     CHECK(width > 0 && abs(width - first_width) <= 1,
                           "no step chip's words are too long for an equal share of the row");
+                }
+                if (ui && cases[c] == FLOW_WIZ_PAD && windows[w].w >= 960) {
+                    NkUiRect rect = {0};
+                    NkUiPrefs prefs = {.touch = true, .reduce_motion = true};
+                    nk_ui_set_prefs(ui, &prefs);
+                    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_WIZARD_SECOND, &rect), "East is laid out");
+                    NkUiEvent tap = {.type = NK_UI_EV_POINTER, .x = rect.x + rect.w / 2,
+                                     .y = rect.y + rect.h / 2, .down = true};
+                    nk_ui_push_event(ui, &tap);
+                    nk_ui_begin(ui, 0.0);
+                    (void)draw_flow_case(ui, cases[c]);
+                    (void)end_frame(ui);
+                    tap.down = false;
+                    nk_ui_push_event(ui, &tap);
+                    nk_ui_begin(ui, 0.0);
+                    CHECK(wizard_op_is(draw_flow_case(ui, cases[c]), PLAYER_UI_WIZARD_EAST),
+                          "tap East to confirm with East");
+                    (void)end_frame(ui);
                 }
                 if (ui != NULL) nk_ui_destroy(ui);
             }
@@ -26930,7 +26971,7 @@ static void test_achievements_card_and_sign_in(void) {
     g_ra_form_empty = false;
     /* #5595: the signed-in row's button says what a press does, not the account's name, which
        starts the sentence instead. */
-    CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_SIGNED_IN, 1920, 1080, dump, sizeof(dump)) &&
+    CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_SIGNED_IN, 1920, 1200, dump, sizeof(dump)) &&
               strstr(dump, "\"RETROACHIEVEMENTS: SIGN OUT\"") != NULL &&
               dump_says(dump, "Account: SampleAccount. Signed in."),
           "a signed-in account's button says SIGN OUT, and its sentence names the account");

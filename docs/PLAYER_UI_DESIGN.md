@@ -690,12 +690,9 @@ an installed build never asks, and no setting turns the question off. Prompt bar
 
 ### Tell me when a newer version is out? (built)
 
-Asked once, over the library, after the nickname prompt (#5840; when it opens:
-[`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The Stop game card's shape: the title "Tell me when a newer
-version is out?", one `BODY_S` line in `paper` ("Nakagawa checks GitHub when it starts. You can turn this off in
-Settings."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
-over the library takes the question down unanswered, and it comes back with the library. A press made before the card
-was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
+UPDATES asks once during setup, where the player can check for newer versions
+([network use](ONLINE_FEATURES.md#update-check)). YES enables checks at startup and checks now.
+NO leaves them off. BACK returns to the previous step.
 
 ### Remove from library (built)
 
@@ -1461,14 +1458,16 @@ developer mode ends. The screens keep their width, so the panel covers their rig
 
 ### First run (C7)
 
-Built now: the setup wizard's four steps (Welcome, Developer, Game, Verify) on the existing wizard state, in the
-dialog card the build and error screens use. Copying the disc's files at Verify ends on the library card, where the
-game is built and played, and the PSP fonts are imported in Settings > PSP fonts, so the step chips name only those
-four steps. The older Fonts and Ready step states remain only for state-only callers.
-Developer (titled "Developer mode", the one thing it sets; [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md)) comes right after Welcome because it needs no game: one line saying "Turn on online features in Settings.", one switch row (Developer mode, with its sentence beside it), then CONTINUE (the default focus, so Enter never flips a switch), SKIP and BACK. A strip of step chips sits at the top (current: accent fill; done:
-`ready` edge and a check); each step has one primary action first, then Back and Cancel. Every control returns
-`PLAYER_UI_ACTION_WIZARD` with an op that `main.c` runs through the handlers the existing wizard calls. The Welcome
-step says the privacy promise once. The left rail below is a design that is not built:
+The chips show GAME, LOOK, CONTROLS, NAME, UPDATES and PLAY. Completed steps have a check.
+GAME chooses and checks the disc. BUILD GAME copies the files and queues the build. SKIP copies only.
+The game's tools question comes before LOOK. BACK never queues the same request again.
+LOOK sets the library default, the game's Ace switch where available and text size.
+CONTROLS appears with a controller and offers setup for an unknown one. NAME groups the nickname
+and game language. Omit answered nickname and update questions and their chips. Android can ask for
+build notifications instead during a build. PLAY shows progress, the ready game or how to build later.
+Leaving for the library keeps the build running. Developer mode and PSP fonts live in Settings.
+
+The left rail below is a design that is not built:
 
 - Left rail 260 px (32/24 px padding, `line` edge on the right) listing the steps: Welcome, Disc image, System
   fonts, Build, Play. There is no key-file step. Each step is 44 px with a 26 px numbered circle (`line_strong`

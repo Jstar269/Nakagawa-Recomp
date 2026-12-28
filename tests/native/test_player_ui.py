@@ -3252,15 +3252,13 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertNotEqual(code.value, 259, "the hung child is still running")
 
     def test_empty_library_wizard_picker_and_font_confirmation(self) -> None:
-        run = self.run_player("empty", ("KEY_RETURN", "KEY_RETURN", "KEY_RETURN", "KEY_RETURN"))
+        run = self.run_player("empty", ("KEY_RETURN", "KEY_RETURN"))
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["view"], "library")
         self.assertEqual(frames[1]["view"], "wizard")
-        self.assertEqual(frames[1]["wizard_step"], "welcome")
-        self.assertEqual(frames[2]["wizard_step"], "online_options")
-        self.assertEqual(frames[3]["wizard_step"], "select_game")
-        self.assertEqual(frames[4]["picker"], "1")
+        self.assertEqual(frames[1]["wizard_step"], "select_game")
+        self.assertEqual(frames[2]["picker"], "1")
         self.assertNotEqual(frames[0]["pixels"], frames[1]["pixels"])
 
         fonts = self.run_player("wizard4", ("KEY_RETURN",))
@@ -15290,14 +15288,12 @@ class NativePlayerUiTests(unittest.TestCase):
     # empty library, Settings, the file picker and quit.
 
     def test_empty_library_starts_the_setup_wizard(self) -> None:
-        run = self.run_player("empty", ("KEY_RETURN", "KEY_RETURN", "KEY_RETURN"))
+        run = self.run_player("empty", ("KEY_RETURN",))
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[0]["view"], "library")
         self.assertEqual(frames[1]["view"], "wizard")
-        self.assertEqual(frames[1]["wizard_step"], "welcome")
-        self.assertEqual(frames[2]["wizard_step"], "online_options")
-        self.assertEqual(frames[3]["wizard_step"], "select_game")
+        self.assertEqual(frames[1]["wizard_step"], "select_game")
 
     def test_library_shortcuts_reach_settings_picker_and_quit(self) -> None:
         settings = self.run_player("library", ("KEY_S",))
@@ -15378,15 +15374,36 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["wizard_step"], "select_game")
         self.assertEqual(frames[-1]["developer_mode"], "0", "Skip turns developer mode back off")
 
+    def test_wizard_skip_build_and_back(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            disc = Path(tmp) / "test.iso"
+            create_test_iso_with_executables(disc, build_plain_mips_elf(), disc_id="TEST00043",
+                                             title="Synthetic Disc")
+            for w, h, pct in ((1280, 720, 100), (960, 540, 150)):
+                with self.subTest(width=w):
+                    wait = "WAIT_LAID_OUT=5000"
+                    run = self.run_player("wizard2", (
+                        f"DROP_FILE={disc}", wait, f"MOUSE_ON={0x4304}", "TOUCH_DOWN", "TOUCH_UP",
+                        wait, "KEY_RETURN", wait, "KEY_ESCAPE", wait, "KEY_RETURN", wait,
+                        f"MOUSE_ON={0x430D}", "TOUCH_DOWN", "TOUCH_UP", "PAD_START", wait,
+                        "KEY_RIGHT", "KEY_RETURN",
+                    ), width=w, height=h, settings={"text_size": pct})
+                    frames, settings = run["frames"], run["settings"]
+                    assert isinstance(frames, list) and isinstance(settings, dict)
+                    steps = [step for step, _ in itertools.groupby(f["wizard_step"] for f in frames)]
+                    self.assertEqual(steps, ["select_game", "inspect_verify", "look", "name",
+                                             "look", "name", "updates", "play"])
+                    self.assertEqual(settings["game_language"], 0)
+                    self.assertTrue(settings["nickname_asked"] and settings["update_question_asked"])
+                    self.assertFalse(settings["check_updates_at_start"])
+
     def test_next_ui_wizard_runs_the_first_run_path(self) -> None:
-        run = self.run_player("empty", ("KEY_RETURN", "KEY_RETURN", "KEY_RETURN", "KEY_RETURN"))
+        run = self.run_player("empty", ("KEY_RETURN", "KEY_RETURN"))
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[1]["view"], "wizard")
-        self.assertEqual(frames[1]["wizard_step"], "welcome")
-        self.assertEqual(frames[2]["wizard_step"], "online_options")
-        self.assertEqual(frames[3]["wizard_step"], "select_game")
-        self.assertEqual(frames[4]["picker"], "1",
+        self.assertEqual(frames[1]["wizard_step"], "select_game")
+        self.assertEqual(frames[2]["picker"], "1",
                          "Choose a disc image is the focused action on Select game")
 
         fonts = self.run_player("wizard4", ("KEY_RETURN",))

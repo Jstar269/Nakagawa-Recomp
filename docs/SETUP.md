@@ -463,9 +463,20 @@ program, holds nothing you create, so installing and removing it never touches y
 somewhere safe before you delete or replace a portable copy.
 
 **Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a folder you can't
-write to works too: games are built in your data folder) and start `bin\nakagawa_player.exe`. On the first start the player asks for a nickname (**Skip** keeps
-**Player**) and whether to tell you when a newer version is out ([Network use](#network-use)), then opens the
-library; [`FIRST_GAME.md`](FIRST_GAME.md) goes on from there with a demo and your first game. For a Start-menu or Desktop entry, right-click the executable and
+write to works too: games are built in your data folder) and start `bin\nakagawa_player.exe`. Choose **Start setup wizard** and pick your disc image.
+**Build game** copies its files and queues the build. **Skip** copies the files so you can build later
+from the library. On a device that cannot build games, import a package built on your computer.
+While the game builds, choose how games look, set up a connected controller, choose a nickname and game
+language, and decide whether to hear about newer versions ([Network use](#network-use)). You can play
+when ready or go to the library and let the build finish. See [`FIRST_GAME.md`](FIRST_GAME.md) for a demo.
+
+**Game language** in Settings beside Nickname sets the language many PSP games start in. In
+`settings.json`, `"game_language": "auto"` uses the device language if the PSP supports it and English
+otherwise. A number from 0 to 11 selects a PSP language. The player passes the number in
+`SR_GAME_LANGUAGE`. A saved system registry language takes precedence. Without the variable the
+registry still defaults to English.
+
+For a Start-menu or Desktop entry, right-click the executable and
 choose **Pin to Start**, or send a shortcut to the Desktop. From a source checkout,
 `python tools/stage_install.py --dest "<folder>" --start-menu-shortcut --desktop-shortcut` stages the same layout and writes
 both shortcuts with the player's taskbar identity, so the player and the games it starts share one taskbar
@@ -1667,7 +1678,7 @@ To verify that system fonts are in place:
    - **CHOOSE FONT FILES** opens a file picker; the import reads every `.pgf` file in the folder of the files you pick.
    - **REMOVE IMPORTED FONTS** asks first, then removes the imports. It is off while there is nothing to remove.
 
-   Each button reports its outcome on that page. The setup wizard has no fonts step: its steps are Welcome, Developer, Game and Verify, so import your fonts on this Settings page after it. The page works with a keyboard, a mouse or a controller.
+   Each button reports its outcome on that page. Import fonts here after setup. The page works with a keyboard, a mouse or a controller.
 4. **Game page:** when a game starts in Authentic and any of the 18 fonts is a stand-in or a replacement, its page says "Text uses stand-in fonts. For the original look, get the fonts from your PSP." with **GET FONTS FROM MY PSP**, which opens **Settings > PSP fonts** and looks for a connected PSP, and **HIDE**, which hides the line for that game for good. On Android the first button is **CHOOSE FONT FILES**, which opens **Settings > PSP fonts** and its file picker. The game starts either way.
 
 ## 3. Build
@@ -2332,7 +2343,8 @@ component and received/total bytes. **Cancel** stops this request and returns to
 installer stops. The installer cleans up an unfinished download or extraction, but verified archives and tools
 already installed can remain. A later build asks again if it needs tools and can reuse verified downloads.
 A successful install resumes the requested build. **Rebuild all** continues in the background instead of
-opening the standalone build screen. If a queued build would open a start-error card while the setup wizard is
+opening the standalone build screen. Setup shows the tools question and start errors for its own game.
+If another queued build would open a start-error card while setup is
 open, the queue pauses, setup stays on screen, and the error appears when you return to the library. Named error
 cards explain offline, redirect, size, hash, and disk errors and offer a retry.
 

@@ -8179,7 +8179,12 @@ class AndroidPermissionTests(unittest.TestCase):
         # Notifications when a build starts; the home network when Local play is turned on.
         self.assertEqual(launcher.count("ask(NOTIFICATIONS)"), 1)
         build_state = _java_method(launcher, "    private void buildState(")
-        self.assertIn("if (starts && sCurrent == this) ask(NOTIFICATIONS);", build_state)
+        self.assertIn("if (starts && !setup) askBuildNotifications();", build_state)
+        self.assertIn("if (mBuildRunning && sCurrent == this) ask(NOTIFICATIONS);",
+                      _java_method(launcher, "    private void askBuildNotifications("))
+        setup = _java_method(launcher, "    private boolean setupNotifications(")
+        self.assertIn("if (allowed(NOTIFICATIONS)) return false;", setup)
+        self.assertIn("if (show) runOnUiThread(this::askBuildNotifications);", setup)
         self.assertLess(build_state.index("buildStarts(mBuildRunning, running)"),
                         build_state.index("mBuildRunning = running;"))
         # One sentence at a time, and Not now (or closing it) holds until the app restarts.
@@ -8245,8 +8250,9 @@ class AndroidPermissionTests(unittest.TestCase):
         host = (ROOT / "src/player/player_host.c").read_text(encoding="utf-8")
         launcher = self._java("LauncherActivity.java")
         for name, signature, declaration in (
-                ("buildState", "(Z[BII)V",
-                 "private void buildState(boolean running, byte[] title, int percent, int process)"),
+                ("buildState", "(Z[BIIZ)V",
+                 "private void buildState(boolean running, byte[] title, int percent, int process, boolean setup)"),
+                ("setupNotifications", "(Z)Z", "private boolean setupNotifications(boolean show)"),
                 ("askLocalNetwork", "()V", "private void askLocalNetwork()"),
                 ("localNetworkAllowed", "()Z", "private boolean localNetworkAllowed()")):
             self.assertIn(f'"{name}", "{signature}"', host)

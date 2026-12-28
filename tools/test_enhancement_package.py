@@ -9284,14 +9284,14 @@ class TestTwoUpdateTransforms(unittest.TestCase):
             + f"static const uint32_t times[] = {{{', '.join(f'0x{_f32_bits_of(t):08x}u' for t in times)}}};\n"
             "static const float velocities[][4] = {"
             + ", ".join("{" + ", ".join(f"{v!r}f" for v in row) + "}" for row in velocities) + "};\n"
-            "static const char *const modes[] = {\"off\", \"held\", \"on\"};\n"
+            "static const char *const modes[] = {\"off\", \"held\", \"on\", \"stock\"};\n"
             "int main(void) {\n"
             "    CpuState st; CpuState *s = &st; memset(&st, 0, sizeof st);\n"
             f"    const uint32_t state = 0x{self.STATE_AT:x}u, body = 0x{self.BODY_AT:x}u;\n"
             f"    const uint32_t at = (body + {self.VELOCITY_AT}u - 0x4000u) / 4u;\n"
             f"    const float size = {self.SIZE!r}f;\n"
-            "    for (int mode = 0; mode < 3; mode++) {\n"
-            "        on = mode > 0; ready = mode > 1;\n"
+            "    for (int mode = 0; mode < 4; mode++) {\n"
+            "        on = mode == 1 || mode == 2; ready = mode > 1;\n"
             "        for (unsigned i = 0; i < sizeof times / sizeof times[0]; i++) {\n"
             "            s->r[16] = state; s->r[17] = state;\n"
             f"            page[(state + {self.TIME_AT}u - 0x4000u) / 4u] = times[i];\n"
@@ -9433,6 +9433,8 @@ class TestTwoUpdateTransforms(unittest.TestCase):
         for name, (out, err) in runs.items():
             with self.subTest(name):
                 self.assertEqual(self._mode(out, "off"), off)
+                # A shared Ace package must also run stock with every prerequisite ready.
+                self.assertEqual(self._mode(out, "stock"), off)
                 flag, axis = (1, 0) if name == "flipped" else (0, 1)
                 enhanced = time_lines(flag, True) + launch_lines(axis)
                 self.assertEqual(self._mode(out, "on"), enhanced)

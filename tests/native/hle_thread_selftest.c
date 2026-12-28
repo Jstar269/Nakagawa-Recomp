@@ -13139,6 +13139,15 @@ static void test_sysreg_write_model(void) {
     expect(sysreg_call(NID_SCE_REG_REMOVE_CATEGORY, 0x12345678u, SYSREG_NAME, 0u, 0u, 0u) == SYSREG_E_BAD_HANDLE,
            "sceRegRemoveCategory refuses a bad registry handle");
 
+    /* PSPSDK pspUtility.h, PSP_SYSTEMPARAM_ID_INT_LANGUAGE (8) and PSP_SYSTEMPARAM_LANGUAGE_*. */
+    for (unsigned id = 0; id <= 11; id++) {
+        char value[8];
+        snprintf(value, sizeof(value), "%u", id);
+        hle_test_setenv("SR_GAME_LANGUAGE", value);
+        sysreg_restart();
+        expect(sysreg_sysparam_int(8u) == id, "the launcher seeds the PSP game language");
+    }
+    hle_test_setenv("SR_GAME_LANGUAGE", NULL);
     /* Nothing was flushed: no file exists, and a restart serves the defaults again. */
     expect(!sysreg_file_exists(SYSREG_SCRATCH_FILE), "unflushed writes create no overlay file");
     sysreg_restart();
@@ -13512,8 +13521,10 @@ static void test_sysreg_persistence_round_trip(void) {
                sysreg_call(NID_SCE_REG_FLUSH_REGISTRY, 0x12345678u, 0u, 0u, 0u, 0u) == SYSREG_E_BAD_HANDLE,
            "the flushes refuse bad handles");
 
-    /* A new process loads the overlay. */
+    /* A saved value wins over the next launcher's choice. */
+    hle_test_setenv("SR_GAME_LANGUAGE", "9");
     sysreg_restart();
+    hle_test_setenv("SR_GAME_LANGUAGE", NULL);
     expect(sysreg_sysparam_int(8u) == 5u, "after a restart sceUtilityGetSystemParamInt reports the persisted language");
     reg = sysreg_open_registry(1u, &r);
     made = sysreg_open_category(reg, "/CONFIG/NAKAGAWA_RT", 1u, &r);
