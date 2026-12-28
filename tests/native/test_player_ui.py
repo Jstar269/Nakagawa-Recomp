@@ -1696,6 +1696,7 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         main = _c_code("src/player/main.c")
         self.assert_has(_c_function_body(main, "player_frame_requests"),
                         r"player_app_rebuild_queue_step\(app\);\s*"
+                        r"player_build_disc_tick\(app, &run->build_disc_job\);\s*"
                         r"player_app_update_build_awake\(app\);",
                         "the launcher's loop no longer follows the build after the queue's step")
         self.assert_has(_c_function_body(main, "player_shutdown"),
