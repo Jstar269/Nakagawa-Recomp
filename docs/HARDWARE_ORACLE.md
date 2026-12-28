@@ -1953,6 +1953,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   | too much from a variable pool | 0 bytes or more than its size: `0x800201b7`; what fits its size but never the pool: `0x80020190` from Try, else a wait |
   | FreeFpl or FreeVpl of a wrong, a freed or a NULL block | `0x800201b6` |
   | in an alarm's handler | Allocate and Free of both kinds: `0x80020064`; both Try calls work |
+
 - **PSP-3000 run of `hle-module-self-live` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 454, case
   292 in `tests/fixtures/psp_oracle/probe_kernel_semantics.c` at `94a60f5f683f`. Complete and acceptance-eligible: 8
   records and the done record, all PASS. The raw log stays private.
@@ -2047,6 +2048,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   | a VBLANK handler in code that stays | runs at every VBLANK until it is disabled and released |
   | the same three with the handler in the module itself | still there after the unload: cancel, stop, disable and release answer as for a live one. The module's memory was already changed, so the probe took them out before their time |
   | an alarm set by a `module_start` that returned 1 | the module goes by itself (stop and unload answer `0x8002012e`), and the alarm runs at 150,082 us |
+
 - **PSP-3000 run of `hle-user-misc` (2026-12-26 UTC)**: one PSP-3000, game context, one launch on boot 436, case 231 in
   `tests/fixtures/psp_oracle/probe_hle_measure.c` at `1c031aa9cda5`. Complete and acceptance-eligible: 5 records and the
   done record, all PASS; the probe's folder on the Memory Stick was gone afterwards. The raw envelope and host0 log stay
