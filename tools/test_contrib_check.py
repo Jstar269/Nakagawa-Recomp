@@ -721,6 +721,32 @@ class TestImportedHelperSelection(unittest.TestCase):
                 """), encoding="utf-8")
             self.assertIn("tools.test_user", contrib_check._source_tests_for_paths(["src/rt/other.c"], root))
 
+    def test_an_import_is_found_however_it_is_written(self) -> None:
+        for written in ("from tools import (  # shared fixtures\n    test_shared,\n)\n",
+                        "from tools import (\n    other,  # one (or two)\n    test_shared)\n",
+                        "from tools import \\\n    test_shared\n",
+                        "if True: from tools import test_shared\n",
+                        "import os; from tools import test_shared\n",
+                        "MARK = '#'; from tools import test_shared\n"):
+            with self.subTest(written=written):
+                found = contrib_check._imported_names(written)
+                self.assertIn("test_shared", {name for module, names in found
+                                              if module == "tools" for name in names})
+        with tempfile.TemporaryDirectory() as scratch:
+            root = self._root(scratch)
+            (root / "tools/test_shared.py").write_text(dedent("""\
+                import unittest
+                helper = True
+                class TestShared(unittest.TestCase):
+                    def test_read(self):
+                        open("src/rt/other.c")
+                """), encoding="utf-8")
+            (root / "tools/test_user.py").write_text(dedent("""\
+                from tools.test_shared import helper
+                if helper: from tools.test_shared import *
+                """), encoding="utf-8")
+            self.assertIn("tools.test_user", contrib_check._source_tests_for_paths(["src/rt/other.c"], root))
+
     def test_importing_a_fixture_does_not_run_unrelated_test_methods(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = self._root(scratch)

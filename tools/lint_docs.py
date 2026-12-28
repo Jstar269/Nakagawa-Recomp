@@ -293,7 +293,7 @@ for _ in range(32):
     _BARE_CHAR = rf"(?:[^\s()]|\({_BARE_CHAR}*\))"
 MARKDOWN_LINK_RE = re.compile(
     rf"(?:!?\[[^\]]*\]|(?<=\)\]))\(\s*(<[^>\n]*>|{_BARE_CHAR}+|[^)\s]+)"
-    r"(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?\s*\)"
+    r"""(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\)))?\s*\)"""
 )
 # A reference-style link definition, "[label]: destination" (a footnote "[^1]:" is not one).
 MARKDOWN_REF_DEF_RE = re.compile(r"^\s*\[(?!\^)[^\]]+\]:\s*(<[^>\n]*>|\S+)")

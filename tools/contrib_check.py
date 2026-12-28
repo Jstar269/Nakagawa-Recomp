@@ -2256,11 +2256,11 @@ def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[s
     return set(_source_test_classes(paths, root))
 
 
-#: An import statement at the start of a line, in any block: ``import a.b as c, d`` or
-#: ``from .a import b, c`` (a parenthesised name list may span lines).  A line of a string that
-#: reads like an import can only add a module, never hide one.
+#: An import statement at the start of a line, or after ``:`` or ``;``, in any block:
+#: ``import a.b as c, d`` or ``from .a import b, c`` (a parenthesised name list may span lines).
+#: A line of a string that reads like an import can only add a module, never hide one.
 _IMPORT_STATEMENT = re.compile(
-    r"^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)|import[ \t]+([^\n#;]+))", re.M)
+    r"(?:^|[;:])[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)|import[ \t]+([^\n#;]+))", re.M)
 
 
 def _imported_names(text: str) -> list[tuple[str, list[str]]]:
@@ -2272,9 +2272,14 @@ def _imported_names(text: str) -> list[tuple[str, list[str]]]:
         return [item.split()[0] for item in cleaned.split(",") if item.split()]
 
     found: list[tuple[str, list[str]]] = []
-    for match in _IMPORT_STATEMENT.finditer(text):
-        source, listing, plain = match.groups()
-        found.append((source, names(listing)) if plain is None else ("", names(plain)))
+    # Without comments and continued lines a list is whole. The text itself still counts, for an
+    # import behind a "#" that a string holds.
+    for code in (re.sub(r"#[^\n]*|\\\n", " ", text), text):
+        for match in _IMPORT_STATEMENT.finditer(code):
+            source, listing, plain = match.groups()
+            entry = (source, names(listing)) if plain is None else ("", names(plain))
+            if entry not in found:
+                found.append(entry)
     return found
 
 
