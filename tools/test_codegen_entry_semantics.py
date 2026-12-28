@@ -1940,6 +1940,27 @@ class RefusedBodyFrameWalkTests(unittest.TestCase):
         span = [(_WALK_BASE, _WALK_BASE + 4 * len(words))]
         return _WalkElf(words), entries, span, slot
 
+    def test_interleaved_region_preserves_address_order(self):
+        for base, slot in ((0x08900000, 0), (0x08100000, 0x00401082)):
+            with self.subTest(base=base):
+                start = base + 1
+                words = {
+                    start: 0x27BDFFF0,
+                    start + 4: 0x08000000 | ((base + 4) >> 2),
+                    start + 8: slot,
+                    base + 16: 0x03E00008,
+                    base + 20: 0,
+                }
+                elf = analyze.Elf(_synthetic_elf(words, base + 16))
+                spans = analyze.exec_ranges(elf)
+                known = {start, base + 16}
+                opts = codegen.CodegenOptions()
+                args = elf, start, spans, known, opts
+                self.assertEqual(
+                    self._emission(*args, regions=codegen._Regions()),
+                    self._emission(*args),
+                )
+
     def test_shared_region_walks(self):
         """Count words read for the shared refusal in #3462, not elapsed time.
         The slot refusal is the project's rule in _delay_slot_word_lines (spec 3.4).

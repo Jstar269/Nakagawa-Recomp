@@ -4835,8 +4835,9 @@ def function_flow(elf, start, ranges, known, resume_owners=None,
     ranges = span_index(ranges)
     threshold = options.region_split_threshold
     # A resume owner changes the boundaries. Verification, promotion and
-    # rewrites carry entry-specific state or count work even on refusal.
-    if regions is not None and (start not in known or start in regions.owners
+    # rewrites carry entry-specific state or count work even on refusal. An unaligned entry's
+    # words lie between the shared ones, so its body cannot be put together from them in address order.
+    if regions is not None and (start & 3 or start not in known or start in regions.owners
                                 or options.static_verify or options.promote_registers
                                 or ENHANCEMENT_SITES or ENHANCEMENT_ACE_SITES):
         regions = None
