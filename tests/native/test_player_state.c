@@ -19303,6 +19303,21 @@ static void test_saves_beside_a_big_install(void) {
     assert(stick_test_has_text(s.paths.stick, installed, "small install"));
     assert(!stick_test_missing(kept, installed));
 
+#if defined(NK_SAVES_TEST_SEAMS)
+    /* The same restore stops at the save: of what it replaced, the backup made first has the add-on, but
+       not the big install, which is in Kept copies alone. Failing before: it was said to have both. */
+    stick_test_big_file(s.paths.stick, installed);
+    player_saves_test_fail_rename(6u);
+    assert(player_app_restore_saves(app, 0, small, "20261223-110330", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_fail_rename(0u);
+    snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_SAVES_RESTORE_STOPPED_BACKUP_FORMAT),
+             "PSP/GAME/SVG05625ADD");
+    if (!strstr(error, expected)) fprintf(stderr, "stopped restore: %s\n", error);
+    assert(strstr(error, expected) != NULL &&
+           strstr(error, "PSP/GAME/SVG05625ADD, PSP/GAME/SVG05625INST.") != NULL);
+#endif
+
     /* Saves that are too big themselves: refused, naming the save and what to do. */
     char big_save[96];
     snprintf(big_save, sizeof(big_save), "%s/BIG.BIN", s.own_new);

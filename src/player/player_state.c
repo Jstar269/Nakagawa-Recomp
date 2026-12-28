@@ -19197,7 +19197,8 @@ typedef struct {
     bool write;                    /* false: another game's or a shared unit, not written */
     bool replace;                  /* the stick has it: it moves to Kept copies first */
     bool own;                      /* the one it replaces is the game's, so the backup made first
-                                      holds it; an unclaimed one is only in Kept copies */
+                                      holds it; an unclaimed one, and one too big for that backup,
+                                      is only in Kept copies */
     bool kept;                     /* the one it replaces is in Kept copies now */
     bool written;
 } PlayerRestoreUnit;
@@ -19512,6 +19513,13 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
             player_saves_no_backup(backed_up, "restored", sub, error, error_size);
             goto done;
         }
+    }
+    for (size_t i = 0u; stick.left_out && i < count; ++i) {
+        char owner[NK_MAX_PATH];
+        const NkMemstickOwnedUnit *mine =
+            player_stick_find(stick.units.units, stick.units.unit_count,
+                              player_restore_owner(&units[i], owner));
+        if (mine && stick.left_out[mine - stick.units.units]) units[i].own = false;
     }
     /* The archive unpacks outside the stick, where no game lists it, on the same disk, so each
        unit goes in by a rename. */
