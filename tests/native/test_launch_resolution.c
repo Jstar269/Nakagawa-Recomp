@@ -2820,8 +2820,8 @@ static void test_launch_stop_functionality(const char *test_executable, const ch
         assert(nk_launch_start(&session) == NK_OK);
         restore_environment_value("NK_LAUNCH_TEST_OUTLIVE_STOP", NULL, false);
         const struct timespec nap = { 0, 10000000L };
-        for (int i = 0; i < 1000 && access(ready, F_OK) != 0; ++i) (void)nanosleep(&nap, NULL);
-        assert(access(ready, F_OK) == 0);
+        for (int i = 0; i < 1000 && nk_platform_path_missing(ready); ++i) (void)nanosleep(&nap, NULL);
+        assert(!nk_platform_path_missing(ready));
         child_pid = session.process.process_id;
         nk_launch_stop(&session);
         assert(session.is_running && session.stop_pending);
