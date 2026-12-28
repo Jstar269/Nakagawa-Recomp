@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **825** (dedicated **789**, fake_success **3**, controlled_unsupported **33**).
-Semantic handler census: **763** handlers across **32** API families, covering **793** handler-associated NID registrations.
+Registered NIDs: **827** (dedicated **791**, fake_success **3**, controlled_unsupported **33**).
+Semantic handler census: **765** handlers across **33** API families, covering **795** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 25 |
-| `partial` | 723 | 740 |
+| `partial` | 725 | 742 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 4 |
 | `unreviewed` | 22 | 23 |
@@ -75,6 +75,7 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 | `sceIo` | 2 | 32 | 0 | 0 | 0 | 34 | 34 |
 | `sceKernel` | 3 | 198 | 0 | 0 | 6 | 207 | 227 |
 | `sceMp3` | 0 | 22 | 0 | 0 | 0 | 22 | 22 |
+| `sceMp4` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceMpeg` | 0 | 33 | 0 | 2 | 5 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
 | `sceNet` | 0 | 85 | 0 | 0 | 0 | 85 | 85 |
@@ -91,7 +92,7 @@ Semantic handler census: **763** handlers across **32** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **14** | **723** | **1** | **3** | **22** | **763** | **793** |
+| **Total** | **14** | **725** | **1** | **3** | **22** | **765** | **795** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -2020,6 +2021,14 @@ Semantic handler census: **763** handlers across **32** API families, covering *
   - Evidence: PSPAutotests tests/audio/mp3/initresource.expected (e37443a6, recorded on a PSP): 0 once, twice and three times; a reserve after it 0x80671201
   - Evidence: tests/native/hle_thread_selftest.c:test_mp3_stream_lifecycle
   - Evidence: tests/native/hle_thread_selftest.c:test_mp3_error_paths
+- **`h_Mp4Finish`** (`sceMp4`): `sceMp4Finish` (0x9042b257)
+  - Limitation: PPSSPP-derived, not PSP-measured. Lifecycle init/finish state only; demux/decode sceMp4 NIDs remain unregistered visible stops.
+  - Evidence: PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 Core/HLE/sceMp4.cpp sceMp4Finish
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp4_init_finish_lifecycle
+- **`h_Mp4Init`** (`sceMp4`): `sceMp4Init` (0x68651cbc)
+  - Limitation: PPSSPP-derived, not PSP-measured. Lifecycle init/finish state only; demux/decode sceMp4 NIDs remain unregistered visible stops.
+  - Evidence: PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 Core/HLE/sceMp4.cpp sceMp4Init
+  - Evidence: tests/native/hle_thread_selftest.c:test_mp4_init_finish_lifecycle
 - **`h_MpegAtracDecode`** (`sceMpeg`): `sceMpegAtracDecode` (0x800c44df)
   - Limitation: decodes the frame the last sceMpegGetAtracAu held with the project's ATRAC3+ bridge into 2048 stereo s16 samples (a mono stream duplicated); refuses with no held frame or an undecodable frame, with unmeasured error values; not measured on this project's PSP
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_atrac_au_decode

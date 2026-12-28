@@ -355,6 +355,23 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "the version 3 and the refusal are pinned; a handle opened by the low-level calls is recorded, and has no test here",
     },
+    # sceMp4 lifecycle init/finish (PPSSPP-derived, not PSP-measured).
+    "h_Mp4Init": {
+        "status": "partial",
+        "evidence": [
+            "PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 Core/HLE/sceMp4.cpp sceMp4Init",
+            "tests/native/hle_thread_selftest.c:test_mp4_init_finish_lifecycle",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured. Lifecycle init/finish state only; demux/decode sceMp4 NIDs remain unregistered visible stops.",
+    },
+    "h_Mp4Finish": {
+        "status": "partial",
+        "evidence": [
+            "PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 Core/HLE/sceMp4.cpp sceMp4Finish",
+            "tests/native/hle_thread_selftest.c:test_mp4_init_finish_lifecycle",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured. Lifecycle init/finish state only; demux/decode sceMp4 NIDs remain unregistered visible stops.",
+    },
     "h_ReferProfilerNull": {
         "status": "partial",
         "limitation": "no profiler is modeled, so both sceKernelReferThreadProfiler and sceKernelReferGlobalProfiler always report NULL, like firmware with profiling off; NULL-ness on retail firmware is not hardware-measured",
@@ -6315,6 +6332,7 @@ SUBSYSTEM_BY_PREFIX = {
     # --- video and stream demux ---
     "sceMpeg": "mpeg",
     "scePsmf": "mpeg",
+    "sceMp4": "mpeg",
     # --- the Media Engine video boundary under a disc mpeg.prx (#286) ---
     "sceMpegBase": "videocodec",
     "sceMpegbase": "videocodec",

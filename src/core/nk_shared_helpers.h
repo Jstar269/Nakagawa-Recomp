@@ -15,6 +15,14 @@
 /* Shared file-open primitive also declared by nk_platform.h for platform callers. */
 FILE *nk_fopen_utf8(const char *path, const char *mode);
 
+/* POSIX file metadata (mtime/ctime in nanoseconds, size, device, inode). Lives in
+ * nk_shared_helpers.c so callers avoid Darwin st_mtimespec vs POSIX st_mtim branches.
+ * On Windows, returns false (Win32 callers use GetFileAttributesExW / Handle APIs). */
+bool nk_shared_posix_stat_times_ns(const char *path, bool require_regular,
+                                   uint64_t *out_size, uint64_t *out_mtime_ns,
+                                   uint64_t *out_ctime_ns, uint64_t *out_dev,
+                                   uint64_t *out_ino);
+
 /* Whether `path` names a Windows device rather than a file or folder: the rule
  * nk_platform_path_is_device documents in nk_platform.h, which calls this on Win32. It lives
  * here so the readers linked without a platform layer (the disc reader in nk_iso.c, which the

@@ -2266,30 +2266,50 @@ def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[s
 
 #: An import statement at the start of a line, for text that is not valid Python on its own:
 #: ``import a.b as c, d`` or ``from .a import b, c`` (a parenthesised name list may span lines).
-_IMPORT_LIST = re.compile(r"import\b[ \t]*(\((?:[^()#]|#[^\n]*)*\)|(?:[^\n#;\\]|\\\n)+)")
-_IMPORT_SOURCE = re.compile(r"from(?:(?:[ \t]|\\\n)+|(?=\.))(\.*[\w.]*)(?:[ \t]|\\\n)*\Z")
-_IMPORTED_NAME = re.compile(r"\s*([\w.]+|\*)")
-_QUOTED = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
+#: Python's names have letters that ``\w`` leaves out, so any character past ASCII counts as one.
+_IMPORT_LIST = re.compile(
+    r"import\b(?:[ \t\f]|\\\n)*((?:\((?:[^()#]|#[^\n]*\n)*\)|\([^)]*\))?(?:\\\n|[^\n#;])*)")
+_IMPORT_SOURCE = re.compile(r"from(?:(?:[ \t\f]|\\\n)+|(?=\.))(\.*[\w.\x80-\U0010ffff]*)(?:[ \t\f]|\\\n)*\Z")
+_IMPORTED_NAME = re.compile(r"\s*([\w.\x80-\U0010ffff]+|\*)")
+_LINE_IMPORT = re.compile(
+    r"^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)|import[ \t]+([^\n#;]+))", re.M)
+#: The start of a line that opens a comment: a ``#`` outside its quotes.
+_COMMENTED = re.compile(r"(?:[^'\"#\\]|\\.|'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")*#")
 
 
 def _imported_names(text: str) -> list[tuple[str, list[str]]]:
     """``(module, names)`` for each import in *text*: ``("", ["a.b", "d"])`` for ``import a.b as c, d``
     and ``(".a", ["b", "c"])`` for ``from .a import b, c``.  Every ``import`` outside a comment
     counts, one in a string too, because a test can hand code to another Python: this quick search
-    finds too much rather than too little, and ``_real_imports`` tells the statements apart."""
+    finds too much rather than too little (a word of a comment inside a list, too), and
+    ``_real_imports`` tells the statements apart.  So a line
+    that may start inside a string is no comment, and a ``from`` on an earlier line, which can be a
+    comment itself, gives the import with and without it."""
     found: list[tuple[str, list[str]]] = []
     at = text.find("import")
     while at >= 0:
-        listing = _IMPORT_LIST.match(text, at)
-        line = text[text.rfind("\n", 0, at) + 1:at]
-        if listing is not None and not ("#" in line and "#" in _QUOTED.sub("", line)):
-            names = [name[1] for item in re.sub(r"#[^\n]*|\\\n", " ", listing[1]).strip(" \t()").split(",")
+        start = line = text.rfind("\n", 0, at) + 1
+        while text.endswith("\\\n", 0, start):  # a statement can go on over several lines
+            start = text.rfind("\n", 0, start - 1) + 1
+        in_comment = start == line and _COMMENTED.match(text, line, at) is not None and not any(
+            text.count(quotes, line, at) for quotes in ('"""', "'''"))
+        listing = None if in_comment else _IMPORT_LIST.match(text, at)
+        if listing is not None:
+            names = [name[1] for item in re.split(r"[,;#\n]", re.sub(r"[()\\]|[^\S\n]", " ", listing[1]))
                      if (name := _IMPORTED_NAME.match(item)) is not None]
-            source = _IMPORT_SOURCE.search(text, max(0, at - 200), at)
-            if names:
+            source = _IMPORT_SOURCE.search(text, start, at)
+            if names or source is not None:  # ``import {name}``: a name that the test fills in
                 found.append((source[1] if source is not None else "", names))
+                if source is not None and source.start() < line:
+                    found.append(("", names))
         at = text.find("import", at + 6)
     return found
+
+
+def _line_imports(text: str) -> list[tuple[str, list[str]]]:
+    """The imports of ``_imported_names`` that start a line, the plain way to use a tool."""
+    return [(match[1] or "", [item.split()[0] for item in re.sub(r"[()\\]", " ", match[2] or match[3]).split(",")
+                              if item.split()]) for match in _LINE_IMPORT.finditer(text)]
 
 
 @lru_cache(maxsize=4096)
@@ -2309,12 +2329,13 @@ def _real_imports(text: str) -> tuple[tuple[str, tuple[str, ...]], ...] | None:
 
 
 def _import_targets(tools_dir: Path, module_path: Path, text: str,
-                    deleted: frozenset[str] = frozenset(), statements: bool = False) -> set[str]:
+                    deleted: frozenset[str] = frozenset(), statements: bool = False,
+                    lines: bool = False) -> set[str]:
     """The ``tools/`` Python files *module_path* imports, as strings: ``import x``, ``import pkg.mod``,
     ``from x import y``, ``from pkg import mod`` (a submodule), ``from tools import x`` and the
     relative imports of a package module.  A name that is neither a file under *tools_dir* nor in
     *deleted* (the files a change removed) is left out.  With *statements* an import in a string does
-    not count."""
+    not count, with *lines* only one that starts a line does."""
 
     def candidates(parts: list[str], base: Path) -> list[Path]:
         if parts and parts[0] == "tools" and base == tools_dir:
@@ -2326,7 +2347,7 @@ def _import_targets(tools_dir: Path, module_path: Path, text: str,
 
     found: set[Path] = set()
     real = _real_imports(text) if statements else None
-    for source, listed in _imported_names(text) if real is None else real:
+    for source, listed in _line_imports(text) if lines else _imported_names(text) if real is None else real:
         if not source:
             for name in listed:
                 found.update(candidates(name.split("."), tools_dir))
@@ -2354,18 +2375,20 @@ def _helper_text(path: str) -> str:
 
 
 @lru_cache(maxsize=4)
-def _imported_helpers(root: Path, deleted: frozenset[str] = frozenset()) -> dict[str, frozenset[str]]:
+def _imported_helpers(root: Path, deleted: frozenset[str] = frozenset(), *,
+                      lines: bool = False) -> dict[str, frozenset[str]]:
     """For each ``tools/test_*.py`` module, the ``tools/`` Python files it imports, directly or
     through another such file (#4071): ``test_native_gate_stub_link`` links the driver through
     ``codegen_gate``, and ``test_insn_trace`` reaches it through ``psp_oracle.insn_trace``, so the
-    sources ``codegen_gate`` compiles are read by both though neither names them."""
+    sources ``codegen_gate`` compiles are read by both though neither names them.  *lines*: as in
+    ``_import_targets``."""
 
     tools_dir = root / "tools"
     edges: dict[str, set[str]] = {}
 
     def imports_of(path: str) -> set[str]:
         if path not in edges:
-            edges[path] = _import_targets(tools_dir, Path(path), _helper_text(path), deleted)
+            edges[path] = _import_targets(tools_dir, Path(path), _helper_text(path), deleted, lines=lines)
         return edges[path]
 
     closures: dict[str, frozenset[str]] = {}
@@ -2683,11 +2706,13 @@ def _runs_tool(path: str) -> re.Pattern[str]:
         rf"|(?:import_module\(\s*|[\"']-m[\"'],\s*)[\"']{dotted}[\"']")
 
 
-def _tool_users(path: str, root: Path) -> set[str]:
+def _tool_users(path: str, root: Path, *, lines: bool = False) -> set[str]:
     """The test modules that import the tool at *path* or run it (``_runs_tool``); when there is none,
-    those that import it through another tool.  A module with the import only in a string is one more
-    in both cases: the string can be code for another Python or just an example, so it never takes the
-    place of the others.  *path* may be a file the change deleted."""
+    those that import it through another tool.  A module with the import only in a string, or after
+    something else on its line, is one more in both cases: the string can be code for another Python or
+    just an example, and the line can be one that never runs, so neither takes the place of the others.
+    With *lines* only an import that starts a line counts: the readers that come first when there is
+    not time for all.  *path* may be a file the change deleted."""
     target = str(root / path)
     deleted = frozenset() if (root / path).is_file() else frozenset({target})
     tool = PurePosixPath(path)
@@ -2698,14 +2723,15 @@ def _tool_users(path: str, root: Path) -> set[str]:
     for module_name, module_path, text in _test_module_texts(root):
         if word not in text:
             continue
-        named = target in _import_targets(root / "tools", module_path, text, deleted)
-        if (module_name not in _TOOL_NAME_ONLY and runs.search(text)) or (
-                named and target in _import_targets(root / "tools", module_path, text, deleted, statements=True)):
+        named = target in _import_targets(root / "tools", module_path, text, deleted, lines=lines)
+        if (module_name not in _TOOL_NAME_ONLY and runs.search(text)) or named and (lines or (
+                target in _import_targets(root / "tools", module_path, text, deleted, statements=True)
+                and target in _import_targets(root / "tools", module_path, text, deleted, lines=True))):
             users.add(module_name)
         elif named:
             quoted.add(module_name)
     return quoted | (users or {
-        module for module, helpers in _imported_helpers(root, deleted).items() if target in helpers})
+        module for module, helpers in _imported_helpers(root, deleted, lines=lines).items() if target in helpers})
 
 
 def _tool_readers(paths: list[str], root: Path | None = None) -> dict[str, ToolReaders]:
@@ -2729,8 +2755,12 @@ def _tool_readers(paths: list[str], root: Path | None = None) -> dict[str, ToolR
     named = tuple(f"tools.test_{PurePosixPath(path).stem}_" for path in tools)
     run: set[str] = set()
     budget = float(TOOL_READER_SECONDS)
-    for module in sorted(set().union(*users.values()), key=lambda module: (
-            not module.startswith(named), _module_weight(module, data), module)):
+    found_by_any = set().union(*users.values())
+    if sum(_module_weight(module, data) for module in found_by_any) <= budget:
+        return {path: ToolReaders(tuple(sorted(found)), ()) for path, found in users.items()}
+    first = set().union(*(_tool_users(path, active_root, lines=True) for path in tools))
+    for module in sorted(found_by_any, key=lambda module: (
+            module not in first, not module.startswith(named), _module_weight(module, data), module)):
         weight = _module_weight(module, data)
         if weight <= budget:
             budget -= weight
