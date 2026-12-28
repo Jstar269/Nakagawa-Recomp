@@ -17655,7 +17655,9 @@ static int adh_audit_members_are(int32_t mid, const uint8_t (*want)[6], int n) {
  * The timers and queue limits come from the online HLE in hle_network.c. The workload
  * and intervals come from #3681 section 4. One tick is 1/30 s on the fixture clock.
  *
- * There is one HLE lobby per process. Give each player its own pair of guest ports
+ * There is one HLE lobby per process, on player 0's console. A lobby does not list its own
+ * console, and Matching only takes players that the lobby lists, so tim_main lists player 0 too.
+ * Give each player its own pair of guest ports
  * and map them to common ports on separate loopnet consoles. All players then use
  * real PDP sockets, Matching threads and callbacks on the same guest clock. */
 enum { TIM_STATE = 0x3100, TIM_MATCH = TIM_STATE + 4, TIM_TICKS = 42 * 30 };
@@ -17688,6 +17690,7 @@ static struct {
     TimPacket pending[4096]; /* in flight at the end of a run does not mean lost */
     int queued;
     int order[8], rtt[8];
+    AdhAuditShim *lobby;
 } s_tim;
 
 static int tim_open(NkAdhocTransport *t, uint16_t port) {
@@ -17862,7 +17865,11 @@ static void tim_main(CpuState *cpu) {
     extern int sr_hle_test_adhoc_pdp_counts(int, uint32_t *, uint32_t *, uint32_t *);
     expect(adh_startup() && adh(ADH_NID_CONNECT, adh_name(0, "NKTIMING"), 0, 0) == 0,
            "timing: join the group");
-    adh_delay_until(cpu, sched_vtime_us() + 1000000u);
+    adh_delay_until(cpu, sched_vtime_us() + 500000u);
+    NkLobbyEvent self = {.kind = NK_LOBBY_CONNECT, .nickname = "Player 0", .peer_id = 1u};
+    memcpy(self.mac, s_tim.mac[0], sizeof(self.mac));
+    s_tim.lobby->inject[s_tim.lobby->inject_count++] = self;
+    adh_delay_until(cpu, sched_vtime_us() + 500000u);
     expect(adh_state() == 1 && s_adh_events == 1 && adh(0x0c622081u, ADH_P2_SELF_MAC, 0, 0) == 0 &&
            adh(0xe1d621d7u, 0, 0, 0) == 0 && adh(0x2a2a1e07u, 0x20000, 0, 0) == 0,
            "timing: AdhocInit and MatchingInit");
@@ -17921,7 +17928,7 @@ static void tim_main(CpuState *cpu) {
         expect(adh(0xc58bcd9eu, p->mid, ADH_P2_LEN, 0) == 0 &&
                MEM_R32(ADH_P2_LEN) == 12u * (s_tim.count - !!p->timeout), "timing: GetMembers");
     }
-    expect(adh_audit_peer_list_is(s_tim.mac + 1, s_tim.count - 1), "timing: lobby still lists peers");
+    expect(adh_audit_peer_list_is(s_tim.mac, s_tim.count), "timing: lobby still lists every player");
     s_tim.tick = 0;
     expect(adh(0x7945ecdau, 0, 0, 0) == 0 && adh(0xa62c6f57u, 0, 0, 0) == 0 &&
            adh(ADH_NID_TERM, 0, 0, 0) == 0 && adh(ADH_NID_NET_TERM, 0, 0, 0) == 0, "timing: term");
@@ -17947,6 +17954,7 @@ static void tim_run(int count, TimFault fault) {
     AdhAuditShim shim = {0};
     shim.base.ops = &ops;
     shim.inner = nk_loopnet_console(s_adh_p2_net, 0);
+    s_tim.lobby = &shim;
     uint32_t end = adh_fixture_begin();
     sr_hle_test_set_adhoc_transport(&shim.base);
     adh_run(ADH_P2_MAIN, tim_main);
