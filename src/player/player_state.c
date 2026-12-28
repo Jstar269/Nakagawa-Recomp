@@ -11351,8 +11351,9 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
            card, without a second notice after a clean quit from the game. */
         player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", app->startup_stop,
                                        0, code, elapsed_ms, stopped_disc_id, run_log);
-    } else if (app->child_start_stop_failed && !app->child_boot_event_seen) {
-        /* The start limit asked for this end, not the player: say what went wrong. */
+    } else if (app->child_start_stop_failed && (!app->child_boot_event_seen || code != 0)) {
+        /* The start limit asked for this end, not the player: say what went wrong. A game that
+           started late and then ended with code 0 was played and quit, and gets no card. */
         player_app_set_game_stop_error(app, "RUNTIME_START_TIMEOUT", NULL, 0, code, elapsed_ms,
                                        stopped_disc_id, run_log);
     } else if (late_stop) {

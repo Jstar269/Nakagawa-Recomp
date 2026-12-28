@@ -43863,7 +43863,10 @@ int main(int argc, char **argv) {
             assert(strcmp(rep->last_error.error_code, "RUNTIME_START_TIMEOUT") == 0);
             assert(strcmp(player_error_retry_label(&rep->last_error), "Restart game") == 0);
 
-            /* It started late after all: its end is that of any game the player was told to quit. */
+            /* It started late after all, and then ended with a code that is not 0: the limit's
+               stop ended it, so the card still says that the game didn't start. Going back to the
+               library without a word left a game that never appeared unexplained. A late start
+               that ends with code 0 is the one that gets no card (further down). */
             assert(player_app_launch_game(rep, 0));
             rep->launch_time_ms = 20000;
             native_test_make_unstoppable(&rep->launch_session.process, &real);
@@ -43875,7 +43878,8 @@ int main(int argc, char **argv) {
             rep->launch_session.is_running = true;
             nk_platform_terminate_process(&rep->launch_session.process);
             assert(player_app_monitor_game_session(rep, 36000));
-            assert(raised && !rep->is_game_running && rep->active_view == VIEW_LIBRARY);
+            assert(raised && !rep->is_game_running && rep->active_view == VIEW_ERROR);
+            assert(strcmp(rep->last_error.error_code, "RUNTIME_START_TIMEOUT") == 0);
 
             /* With no process number the game never said it started (Android), so there is
                nothing to follow: the timeout ends the session as before. */
