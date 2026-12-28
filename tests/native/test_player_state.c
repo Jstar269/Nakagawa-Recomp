@@ -40542,7 +40542,7 @@ static void memstick_stop_outlived(PlayerApp *app, NkLaunchSession *next,
     const char *removal_blocker = player_app_removal_blocker(app, 0);
     assert(saves_blocker && strstr(saves_blocker, "Stop the game first"));
     assert(removal_blocker && strstr(removal_blocker, "Stop the game first"));
-    assert(player_app_bring_in(app, 0, &unit) == NK_MEMSTICK_COLLISION_STICK_IN_USE);
+    assert(bring_in_now(app, 0, &unit) == NK_MEMSTICK_COLLISION_STICK_IN_USE);
     assert(!player_app_factory_reset(app, "20261224-000000"));
     assert(strcmp(app->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
     assert(!nk_platform_path_missing(paths->stick));
