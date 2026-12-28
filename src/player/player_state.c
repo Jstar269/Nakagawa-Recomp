@@ -15762,16 +15762,18 @@ typedef struct PlayerStick {
     /* Another homebrew program's import can't be read, and nothing says which PSP/GAME folder
        it uses: a removal keeps them all (#6002). */
     bool game_folders_unsure;
-    /* By unit: a PSP/GAME folder too big for a backup beside the saves, set by
-       player_stick_mark_left_out; NULL before that. */
+    /* By unit, NULL before player_stick_paths_room: an install rather than a save, and one too big
+       for a backup beside the saves, set by player_stick_mark_left_out. */
+    bool *installs;
     bool *left_out;
 } PlayerStick;
 
 static void player_stick_close(PlayerStick *stick) {
     if (stick->locked) nk_platform_file_lock_release(&stick->lock);
     stick->locked = false;
+    free(stick->installs);
     free(stick->left_out);
-    stick->left_out = NULL;
+    stick->installs = stick->left_out = NULL;
     nk_memstick_game_units_free(&stick->units);
 }
 
@@ -17594,6 +17596,62 @@ static bool player_stick_unit_in_game_folder(const NkMemstickOwnedUnit *unit) {
     return true;
 }
 
+/* A folder in PSP/SAVEDATA, `folder` on the host, that may be an install and not a save (#5625). Its
+   PARAM.SFO doesn't say: a PSP writes the same entries for both. Its other files do: an install's are
+   the ones of the disc's PSP_GAME/INSDIR, by name and size (measured on a PSP, #3387). A file or folder
+   that isn't there makes it a save, and so do a picture or a sound alone, no PARAM.SFO, and a disc that
+   can't be read. */
+typedef struct {
+    NkIsoReader *disc;
+    const char *folder;
+    bool param, data, other;
+} PlayerInstallLook;
+
+static bool player_install_look_at(const char *name, bool is_dir, void *ctx) {
+    static const char *const shown[] = {"ICON0.PNG", "ICON1.PMF", "PIC1.PNG", "SND0.AT3"};
+    PlayerInstallLook *look = (PlayerInstallLook *)ctx;
+    char path[NK_MAX_PATH * 3], member[NK_MAX_PATH + 32];
+    uint32_t lba, size = 0u;
+    bool disc_dir = true, picture = false;
+    if (!is_dir && nk_ascii_casecmp(name, "PARAM.SFO") == 0) {
+        look->param = true;
+        return true;
+    }
+    int host = snprintf(path, sizeof(path), "%s%c%s", look->folder, nk_platform_path_separator(), name);
+    int disc = snprintf(member, sizeof(member), "PSP_GAME/INSDIR/%s", name);
+    look->other = is_dir || host < 0 || (size_t)host >= sizeof(path) ||
+                  disc < 0 || (size_t)disc >= sizeof(member) ||
+                  nk_iso_reader_lookup(look->disc, member, &lba, &size, &disc_dir) != 0 || disc_dir ||
+                  nk_platform_get_file_size(path) != (int64_t)size;
+    for (size_t i = 0u; i < sizeof(shown) / sizeof(shown[0]); ++i)
+        picture = picture || nk_ascii_casecmp(name, shown[i]) == 0;
+    look->data = look->data || !picture;
+    return !look->other;
+}
+
+/* Marks the title's units that are installs: every folder in PSP/GAME, and those of PSP/SAVEDATA that
+   its disc image shows to be one. */
+static void player_stick_mark_installs(PlayerStick *stick, const char *iso_path) {
+    NkIsoReader *disc = iso_path[0] ? nk_iso_reader_open(iso_path) : NULL;
+    uint32_t lba, size;
+    bool from_disc = false;
+    if (disc && nk_iso_reader_lookup(disc, "PSP_GAME/INSDIR", &lba, &size, &from_disc) != 0)
+        from_disc = false;
+    for (size_t i = 0; i < stick->units.unit_count; ++i) {
+        const NkMemstickOwnedUnit *unit = &stick->units.units[i];
+        char folder[NK_MAX_PATH * 2];
+        size_t skipped = 0u;
+        stick->installs[i] = player_stick_unit_in_game_folder(unit);
+        if (stick->installs[i] || !from_disc || unit->kind != NK_MEMSTICK_UNIT_TREE ||
+            !player_stick_join(stick->paths.stick, unit->path, folder, sizeof(folder))) continue;
+        PlayerInstallLook look = {disc, folder, false, false, false};
+        stick->installs[i] =
+            nk_platform_list_dir_counted(folder, player_install_look_at, &look, &skipped) &&
+            skipped == 0u && look.param && look.data && !look.other;
+    }
+    nk_iso_reader_close(disc);
+}
+
 /* The save that takes the most of a backup's room, by bytes or by files. */
 static const char *player_stick_largest_save(PlayerApp *app, const PlayerStick *stick) {
     const NkZipWatch watch = {player_saves_zip_step, app};
@@ -17605,7 +17663,7 @@ static const char *player_stick_largest_save(PlayerApp *app, const PlayerStick *
         uint64_t bytes = 0u;
         double share = 1.0;
         NkZipError zerr;
-        if (player_stick_unit_in_game_folder(&stick->units.units[i])) continue;
+        if (stick->installs[i]) continue;
         NkZipStatus status =
             nk_zip_measure_paths(stick->paths.stick, &path, 1u, &entries, &bytes, &watch, &zerr);
         if (!player_saves_past_caps(status)) {
@@ -17621,11 +17679,11 @@ static const char *player_stick_largest_save(PlayerApp *app, const PlayerStick *
     return largest;
 }
 
-/* Puts the title's saves in paths, then each PSP/GAME folder (with `installs`) while a backup holds
-   it, and marks each one it can't hold in stick->left_out: the caller names it and never deletes it,
-   whether a backup is made or not (#5625). Returns how many paths there are; *saves_fit: whether the
-   saves alone do. When they don't, the folders are measured without them. Work that is stopped
-   meanwhile marks none more: the archive asks again first and says so. */
+/* Puts the title's saves in paths, then each install (with `installs`) while a backup holds it, and
+   marks each one it can't hold in stick->left_out: the caller names it and never deletes it, whether a
+   backup is made or not (#5625). Returns how many paths there are; *saves_fit: whether the saves alone
+   do. When they don't, the installs are measured without them. Work that is stopped meanwhile marks
+   none more: the archive asks again first and says so. */
 static size_t player_stick_mark_left_out(PlayerApp *app, PlayerStick *stick, bool installs,
                                          const char **paths, bool *saves_fit) {
     const NkZipWatch watch = {player_saves_zip_step, app};
@@ -17633,16 +17691,14 @@ static size_t player_stick_mark_left_out(PlayerApp *app, PlayerStick *stick, boo
     NkZipError zerr;
     size_t used = 0u;
     for (size_t i = 0; i < count; ++i) {
-        if (!player_stick_unit_in_game_folder(&stick->units.units[i])) {
-            paths[used++] = stick->units.units[i].path;
-        }
+        if (!stick->installs[i]) paths[used++] = stick->units.units[i].path;
     }
     /* Any other failure is the archive's own to report, with the file it is about. */
     *saves_fit = !player_saves_past_caps(
         nk_zip_measure_paths(stick->paths.stick, paths, used, NULL, NULL, &watch, &zerr));
     const size_t first = *saves_fit ? 0u : used;
     for (size_t i = 0; installs && i < count; ++i) {
-        if (!player_stick_unit_in_game_folder(&stick->units.units[i])) continue;
+        if (!stick->installs[i]) continue;
         paths[used] = stick->units.units[i].path;
         stick->left_out[i] = player_saves_past_caps(
             nk_zip_measure_paths(stick->paths.stick, paths + first, used + 1u - first, NULL, NULL,
@@ -17652,29 +17708,33 @@ static size_t player_stick_mark_left_out(PlayerApp *app, PlayerStick *stick, boo
     return used;
 }
 
-/* Room for the title's paths and for stick->left_out, all false. NULL when memory runs out. */
-static const char **player_stick_paths_room(PlayerStick *stick) {
+/* Room for the title's paths, with stick->installs told by its disc image and stick->left_out all
+   false. NULL when memory runs out. */
+static const char **player_stick_paths_room(PlayerStick *stick, const char *iso_path) {
     const size_t count = stick->units.unit_count ? stick->units.unit_count : 1u;
     const char **paths = NULL;
+    free(stick->installs);
     free(stick->left_out);
+    stick->installs = (bool *)calloc(count, sizeof(*stick->installs));
     stick->left_out = (bool *)calloc(count, sizeof(*stick->left_out));
-    if (stick->left_out && count <= SIZE_MAX / sizeof(*paths)) {
+    if (stick->installs && stick->left_out && count <= SIZE_MAX / sizeof(*paths)) {
         paths = (const char **)malloc(count * sizeof(*paths));
     }
+    if (paths) player_stick_mark_installs(stick, iso_path);
     return paths;
 }
 
 /* The title's units that go into a backup, in stick order (#5625). The backup before play leaves out
-   a disc game's PSP/GAME folders, which nothing here deletes or replaces and the game installs again
-   from its disc, so it stays as small as the saves; a homebrew program keeps its saves in its folder
-   there, so that goes along. False with the reason in error, and in *why when given, when the saves
-   alone don't fit or memory runs out. Free *out_paths, whose strings are the stick's. */
+   a disc game's installs, which nothing here deletes or replaces and whose files are on its disc, so
+   it stays as small as the saves; a homebrew program keeps its saves in its PSP/GAME folder, so that
+   goes along. False with the reason in error, and in *why when given, when the saves alone don't fit
+   or memory runs out. Free *out_paths, whose strings are the stick's. */
 static bool player_stick_backup_paths(PlayerApp *app, PlayerStick *stick, const GameRecord *game,
                                       bool before_launch, const char ***out_paths,
                                       size_t *out_count, PlayerNoBackup *why, char *error,
                                       size_t error_size) {
     const bool installs = !before_launch || player_homebrew_key_valid(game->disc_id);
-    const char **paths = player_stick_paths_room(stick);
+    const char **paths = player_stick_paths_room(stick, game->iso_path);
     bool saves_fit;
     *out_paths = NULL;
     *out_count = 0u;
@@ -17693,8 +17753,7 @@ static bool player_stick_backup_paths(PlayerApp *app, PlayerStick *stick, const 
     /* Back into stick order, which a backup's digest follows. */
     size_t kept = 0u;
     for (size_t i = 0; i < stick->units.unit_count; ++i) {
-        if (stick->left_out[i] ||
-            (!installs && player_stick_unit_in_game_folder(&stick->units.units[i]))) continue;
+        if (stick->left_out[i] || (!installs && stick->installs[i])) continue;
         paths[kept++] = stick->units.units[i].path;
     }
     *out_paths = paths;
@@ -17711,17 +17770,19 @@ static bool player_stick_all_left_out(const PlayerStick *stick) {
     return true;
 }
 
-/* The PSP/GAME folders too big for the title's backup, "A, B and 3 more", or "" for none. With
+/* The installs too big for the title's backup, "A, B and 3 more", or "" for none. With
    own_only only those a removal keeps for that: not another game's, or one that may be. */
 static void player_stick_left_out_note(const PlayerStick *stick, bool own_only, char *note,
                                        size_t note_size) {
     PlayerSavesNamed names = {0u, 0u};
     note[0] = '\0';
     for (size_t i = 0; stick->left_out && i < stick->units.unit_count; ++i) {
+        const NkMemstickOwnedUnit *unit = &stick->units.units[i];
         if (!stick->left_out[i] ||
-            (own_only && (stick->game_folders_unsure ||
-                          stick->units.units[i].owner != NK_MEMSTICK_OWNER_OWN))) continue;
-        player_saves_name_note(note, note_size, &names, stick->units.units[i].path);
+            (own_only && (unit->owner != NK_MEMSTICK_OWNER_OWN ||
+                          (stick->game_folders_unsure && player_stick_unit_in_game_folder(unit)))))
+            continue;
+        player_saves_name_note(note, note_size, &names, unit->path);
     }
     player_saves_name_note_end(note, note_size, &names);
 }
@@ -17850,7 +17911,7 @@ static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int ga
     } else if (!backup) {
         /* What a backup couldn't hold stays here too, and the removal names it. */
         bool saves_fit;
-        const char **paths = player_stick_paths_room(stick);
+        const char **paths = player_stick_paths_room(stick, app->games[game_index].iso_path);
         if (!paths) {
             player_saves_error(error, error_size, "There was not enough memory to remove the game.");
             player_stick_close(stick);

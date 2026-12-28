@@ -2258,9 +2258,10 @@ typedef enum {
  *   no game's), and every write holds the stick lock (<saves>/.nakagawa-stick.lock) taken with
  *   no wait: a held lock refuses at once with STICK_IN_USE.
  *   - Back up zips the game's units, named relative to the stick, in the same folder and with
- *     the same names as before. A PSP/GAME folder (a data install, a homebrew program) that the
- *     backup can't hold beside the saves (NK_ZIP_MAX_*) is left out and named (#5625). The
- *     backup before play leaves out all of a disc game's PSP/GAME folders.
+ *     the same names as before. An install that the backup can't hold beside the saves
+ *     (NK_ZIP_MAX_*) is left out and named (#5625): a PSP/GAME folder (a disc game's data, a
+ *     homebrew program), or a PSP/SAVEDATA folder whose files are those of the disc's
+ *     PSP_GAME/INSDIR. The backup before play leaves out all installs of a disc game.
  *   - Restore writes back the archive's units (an old whole-folder backup is stick-relative
  *     too), one at a time through a staged copy outside the stick, and records them as the
  *     game's in its claims record when no other rule gives them to it. A unit it replaces moves
@@ -2270,8 +2271,8 @@ typedef enum {
  *     begins with none of the game's names, refuses another game's or a shared save of that
  *     name, and moves the save it replaces to Kept copies/<disc ID>-add-<stamp>/.
  *   - Open save folder opens the stick's PSP/SAVEDATA.
- *   - Remove from library with saves backs up the game's units, then deletes only its own. A
- *     PSP/GAME folder left out of that backup stays, and the removal names it.
+ *   - Remove from library with saves backs up the game's units, then deletes only its own. An
+ *     install left out of that backup stays, and the removal names it.
  *   The old per-game folders are only read in this state: nothing here changes or deletes one.
  * - REFUSED: the record is newer, damaged or unreadable, or the stick or its record is gone. Every
  *   action refuses with the record's code (SAVES_LAYOUT_NEWER, SAVES_LAYOUT_DAMAGED,
@@ -3755,7 +3756,7 @@ typedef struct {
     size_t save_backup_unsure; /* saves on the shared stick that may be this game's, not backed up */
     /* The newest backup before play holds the saves as they are. False also when none was made. */
     bool save_backup_worked;
-    char save_backup_left_out[400]; /* PSP/GAME folders too big for that backup, by name */
+    char save_backup_left_out[400]; /* installs too big for that backup, by name */
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
     /* The shared stick's first move (#2744): the player's version for the layout record, the

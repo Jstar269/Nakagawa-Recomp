@@ -237,6 +237,44 @@ static void write_iso_with_fixture_eboot(const char *path, const uint8_t *clip,
     assert(fclose(file) == 0);
 }
 
+/* Adds PSP_GAME/INSDIR, what a game installs on the Memory Stick, to a disc of
+   write_iso_with_fixture_eboot. Its files of zeros share their sectors, so the image is as big as
+   the largest one. */
+typedef struct {
+    const char *name;
+    uint32_t size;
+} IsoInstallFile;
+
+static void write_iso_install_folder(const char *path, const IsoInstallFile *files, size_t count) {
+    enum { SECTOR_SIZE = 2048, GAME_DIR = 18, INSTALL_DIR = 21, INSTALL_DATA = 22 };
+    static const uint8_t dot[] = {0};
+    static const uint8_t dotdot[] = {1};
+    static const uint8_t install[] = "INSDIR";
+    uint8_t game_dir[SECTOR_SIZE], install_dir[SECTOR_SIZE] = {0};
+    size_t end = 0u;
+    uint32_t largest = 1u;
+    FILE *file = nk_fopen_utf8(path, "rb+");
+    assert(file && nk_fseek64(file, GAME_DIR * SECTOR_SIZE, SEEK_SET) == 0 &&
+           fread(game_dir, 1, sizeof(game_dir), file) == sizeof(game_dir));
+    while (game_dir[end]) end += game_dir[end];
+    write_iso_record(game_dir, end, install, sizeof(install) - 1u, INSTALL_DIR, SECTOR_SIZE, true);
+    write_iso_record(install_dir, 0, dot, sizeof(dot), INSTALL_DIR, SECTOR_SIZE, true);
+    write_iso_record(install_dir, 34, dotdot, sizeof(dotdot), GAME_DIR, SECTOR_SIZE, true);
+    end = 68u;
+    for (size_t i = 0u; i < count; ++i) {
+        write_iso_record(install_dir, end, (const uint8_t *)files[i].name, strlen(files[i].name),
+                         INSTALL_DATA, files[i].size, false);
+        end += install_dir[end];
+        if (files[i].size > largest) largest = files[i].size;
+    }
+    assert(nk_fseek64(file, GAME_DIR * SECTOR_SIZE, SEEK_SET) == 0 &&
+           fwrite(game_dir, 1, sizeof(game_dir), file) == sizeof(game_dir));
+    assert(nk_fseek64(file, INSTALL_DIR * SECTOR_SIZE, SEEK_SET) == 0 &&
+           fwrite(install_dir, 1, sizeof(install_dir), file) == sizeof(install_dir));
+    assert(nk_fseek64(file, INSTALL_DATA * (int64_t)SECTOR_SIZE + largest - 1, SEEK_SET) == 0 &&
+           fputc(0, file) == 0 && fclose(file) == 0);
+}
+
 enum { TEST_SND0_CHUNK_BYTES = 64u * 1024u, TEST_SND0_BYTES = TEST_SND0_CHUNK_BYTES + 37u };
 
 typedef struct {
@@ -19296,6 +19334,123 @@ static void test_saves_beside_a_big_install(void) {
     assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == 0u);
     stick_fixture_free(&s);
     printf("PASS: saves: a game with a big install is backed up, restored and removed\n");
+}
+
+/* #5625: a PSP puts an install beside the saves, in PSP/SAVEDATA: the files of the disc's
+   PSP_GAME/INSDIR at their sizes, and a PARAM.SFO like a save's (measured, #3387). Copied from a PSP,
+   it is backed up, left out, kept and named like one in PSP/GAME. A folder with anything the disc
+   doesn't have is a save. Failing before: it always was one, so past 512 MB the game had no backup. */
+static void test_saves_beside_an_install_from_the_disc(void) {
+    static const IsoInstallFile big[] = {
+        {"DATA.BDL", (uint32_t)NK_ZIP_MAX_TOTAL_BYTES + 1u}, {"ICON0.PNG", 4u},
+        {"PIC1.PNG", (uint32_t)NK_ZIP_MAX_TOTAL_BYTES + 1u}};
+    static const IsoInstallFile small[] = {{"DATA.BDL", 13u}, {"ICON0.PNG", 4u}};
+    /* What makes the folder a save: its files, and whether the disc has the install. */
+    static const struct {
+        const char *what, *add, *text, *drop, *big;
+        bool no_install;
+    } k_saves[] = {
+        {"a file the disc doesn't have", "DATA.BIN", "progress", NULL, "DATA.BDL", false},
+        {"a file of another size", "ICON0.PNG", "longer", NULL, "DATA.BDL", false},
+        {"a folder", "SUB/DATA.BDL", "x", NULL, "DATA.BDL", false},
+        {"no PARAM.SFO", NULL, NULL, "PARAM.SFO", "DATA.BDL", false},
+        {"a picture alone", NULL, NULL, NULL, "PIC1.PNG", false},
+        {"a disc without INSDIR", NULL, NULL, NULL, "DATA.BDL", true},
+        {"no disc", NULL, NULL, NULL, "DATA.BDL", true},
+    };
+    StickFixture s;
+    static const char unit[] = "PSP/SAVEDATA/SVD05625GAMEDATA";
+    char save[96], file[96], backup[NK_MAX_PATH], kept[NK_MAX_PATH], path[NK_MAX_PATH * 3];
+    char error[NK_MAX_PATH * 2 + 512], expected[512];
+    const char *iso = s.f.iso;   /* the game's disc */
+    stick_fixture_make(&s, "SVD05625");
+    snprintf(save, sizeof(save), "%s/DATA.BIN", s.own);
+
+    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, unit, expected,
+                           sizeof(expected));
+    for (size_t i = 0u; i < sizeof(k_saves) / sizeof(k_saves[0]); ++i) {
+        write_iso_with_fixture_eboot(iso, NULL, 0u, 0u);
+        if (!k_saves[i].no_install)
+            write_iso_install_folder(iso, big, sizeof(big) / sizeof(big[0]));
+        else if (i + 1u == sizeof(k_saves) / sizeof(k_saves[0]))
+            assert(nk_remove_utf8(iso) == 0);
+        snprintf(file, sizeof(file), "%s/PARAM.SFO", unit);
+        if (!k_saves[i].drop) stick_test_sfo(s.paths.stick, file);
+        snprintf(file, sizeof(file), "%s/ICON0.PNG", unit);
+        stick_test_file(s.paths.stick, file, "icon");
+        snprintf(file, sizeof(file), "%s/%s", unit, k_saves[i].big);
+        stick_test_big_file(s.paths.stick, file);
+        if (k_saves[i].add) {
+            snprintf(file, sizeof(file), "%s/%s", unit, k_saves[i].add);
+            stick_test_file(s.paths.stick, file, k_saves[i].text);
+        }
+        PlayerSavesResult refused = player_app_back_up_saves(
+            s.app, 0, "20261228-100000", PLAYER_SAVE_BACKUP_MANUAL, backup, sizeof(backup), error,
+            sizeof(error));
+        if (refused != PLAYER_SAVES_FAILED || strcmp(error, expected) != 0)
+            fprintf(stderr, "%s: %s\n", k_saves[i].what, error);
+        assert(refused == PLAYER_SAVES_FAILED && strcmp(error, expected) == 0);
+        stick_test_path(path, sizeof(path), s.paths.stick, unit);
+        assert(nk_platform_remove_tree(path, NULL));
+    }
+
+    /* The same folder with nothing else in it is the install: the saves are backed up without it. */
+    write_iso_with_fixture_eboot(iso, NULL, 0u, 0u);
+    write_iso_install_folder(iso, big, sizeof(big) / sizeof(big[0]));
+    snprintf(file, sizeof(file), "%s/PARAM.SFO", unit);
+    stick_test_sfo(s.paths.stick, file);
+    snprintf(file, sizeof(file), "%s/icon0.png", unit);
+    stick_test_file(s.paths.stick, file, "icon");
+    snprintf(file, sizeof(file), "%s/DATA.BDL", unit);
+    stick_test_big_file(s.paths.stick, file);
+    PlayerSavesResult result = player_app_back_up_saves(
+        s.app, 0, "20261228-100100", PLAYER_SAVE_BACKUP_MANUAL, backup, sizeof(backup), error,
+        sizeof(error));
+    if (result != PLAYER_SAVES_DONE) fprintf(stderr, "install beside the saves: %s\n", error);
+    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, unit, expected,
+                           sizeof(expected));
+    assert(result == PLAYER_SAVES_DONE && strcmp(error, expected) == 0);
+    assert(stick_test_zip_text(backup, save, "own old") && stick_test_zip_count(backup, unit) == 0u);
+
+    /* Restore puts the save back and leaves the install where it is. */
+    stick_test_file(s.paths.stick, save, "changed");
+    assert(player_app_restore_saves(s.app, 0, backup, "20261228-100200", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, save, "own old") &&
+           !stick_test_missing(s.paths.stick, file));
+
+    /* One that fits goes along, as before. */
+    write_iso_with_fixture_eboot(iso, NULL, 0u, 0u);
+    write_iso_install_folder(iso, small, sizeof(small) / sizeof(small[0]));
+    stick_test_file(s.paths.stick, file, "small install");
+    assert(player_app_back_up_saves(s.app, 0, "20261228-100300", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(error[0] == '\0' && stick_test_zip_text(backup, file, "small install"));
+
+    /* Remove with saves: the saves go, the big install stays and is named, also beside a homebrew
+       program that may own any folder in PSP/GAME (#6002). */
+    NkGameEntry lost;
+    seed_entry(&lost, "XHBR05625", "Lost program");
+    removal_test_path(lost.iso_path, sizeof(lost.iso_path), native_test_get_root(), "lost-5625.iso",
+                      NULL, NULL);
+    removal_test_path(path, sizeof(path), native_test_get_root(), "lost-5625.seeded", NULL, NULL);
+    assert(nk_platform_mkdir_p(path));
+    assert(nk_library_add_or_update(&s.app->library, &lost) == NK_OK);
+    player_app_sync_library(s.app);
+    assert(player_app_find_game_by_disc_id(s.app, "SVD05625") == 0);
+    write_iso_with_fixture_eboot(iso, NULL, 0u, 0u);
+    write_iso_install_folder(iso, big, sizeof(big) / sizeof(big[0]));
+    stick_test_big_file(s.paths.stick, file);
+    const bool removed =
+        player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error));
+    if (!removed) fprintf(stderr, "remove beside an install: %s\n", error);
+    assert(removed);
+    assert(stick_test_missing(s.paths.stick, s.own) && !stick_test_missing(s.paths.stick, file));
+    snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_STICK_TOO_BIG_FORMAT), unit);
+    assert(strstr(s.app->removed_notice, expected) != NULL && strstr(error, expected) != NULL);
+    assert(nk_remove_utf8(iso) == 0 && nk_platform_remove_empty_dir(path));
+    stick_fixture_free(&s);
+    printf("PASS: saves: an install beside the saves is told from them by the game's disc\n");
 }
 
 /* A game whose only folder on the stick is an install too big for a backup (#5625, #4946): there is
@@ -44256,7 +44411,9 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     removal_test_path(iso, sizeof(iso), scratch, "automatic-save-stick.iso", NULL, NULL);
     removal_test_path(data, sizeof(data), scratch, "tests", "fixtures", "profile_zero");
     assert(nk_platform_mkdir_p(data));
+    static const IsoInstallFile installs[] = {{"DATA.BDL", 23u}};
     write_iso_with_fixture_eboot(iso, NULL, 0u, 0u);
+    write_iso_install_folder(iso, installs, 1u);
     removal_test_path(child_log, sizeof(child_log), scratch, "auto-stick-child.txt", NULL, NULL);
 
     NkTitleEntrySnapshot title = {0};
@@ -44389,10 +44546,17 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     /* #5625: a data install the game made, however it changes, never makes or fills a snapshot. */
     stick_test_file(paths.stick, "PSP/GAME/AUTOINST/DATA.BIN", "installed from the disc");
     stick_test_claim(&paths, entry.disc_id, "PSP/GAME/AUTOINST");
+    /* Also one that came from a PSP, beside the saves. */
+    char installed[64], installed_file[96];
+    snprintf(installed, sizeof(installed), "PSP/SAVEDATA/%sGAMEDATA", entry.disc_id);
+    snprintf(installed_file, sizeof(installed_file), "%s/PARAM.SFO", installed);
+    stick_test_sfo(paths.stick, installed_file);
+    snprintf(installed_file, sizeof(installed_file), "%s/DATA.BDL", installed);
+    stick_test_file(paths.stick, installed_file, "installed from the disc");
     {
         PlayerSaveUnitSummary units;
         (void)player_app_list_save_units(app, index, NULL, 0u, &units);
-        assert(units.unit_count == 2u);
+        assert(units.unit_count == 3u);
     }
     saves_test_launch(app, paths.stick);
     assert(!app->save_backup_failed);
@@ -44405,7 +44569,8 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     assert(!app->save_backup_failed);
     assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
     assert(player_app_list_save_backups(app, index, list, 4, NULL) == 3u);
-    assert(stick_test_zip_count(list[0].path, "PSP/GAME") == 0u);
+    assert(stick_test_zip_count(list[0].path, "PSP/GAME") == 0u &&
+           stick_test_zip_count(list[0].path, installed) == 0u);
     stick_test_file(paths.stick, own_file, "after the launch");
     char kept[NK_MAX_PATH], error[384];
     assert(player_app_restore_saves(app, index, list[0].path, "20260101-000003", kept,
@@ -45297,6 +45462,7 @@ static int run_player_state_test(int argc, char **argv) {
 #endif
     test_saves_restore_keeps_each_date();
     test_saves_beside_a_big_install();
+    test_saves_beside_an_install_from_the_disc();
     test_saves_only_a_big_install();
     test_saves_without_a_backup_keep_a_big_install();
     test_removed_notice_is_whole();
