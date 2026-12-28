@@ -11,6 +11,7 @@
 #include "player_ui_music.h"
 #include "player_ui_snd0.h"
 #include "player_ui_sound.h"
+#include "player_ui_test.h"
 #include "iso_reader.h"
 #include "nk_adhoc_lan_host.h"
 #include "nk_adhoc_relay.h"
@@ -3738,18 +3739,15 @@ static bool player_ui_open_remove(PlayerUiNk *player, const PlayerApp *app, int 
         job->app = player_app_worker_copy(app);
         job->index = index;
         job->plan = player->remove_plan;
-        if (job->app != NULL) {
+        if (job->app != NULL && !player_ui_test_fail_remove_thread_create()) {
             job->thread = SDL_CreateThread(player_ui_remove_sizes_worker, NULL, job);
         }
     }
     if (job != NULL && job->thread != NULL) {
         player->remove_sizes = job;
     } else {
-        /* Without a worker they are added up here, as the launcher always did. */
         if (job != NULL) free(job->app);
         free(job);
-        (void)player_app_measure_game_removal(app, index, &player->remove_plan, NULL, NULL);
-        player->remove_sized = true;
     }
     player_ui_remove_rows(player);
     player->remove_delete_saves = false;
@@ -8566,7 +8564,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.title_index = (size_t)index;
             model.items = player->remove_items;
             model.item_count = player->remove_item_count;
-            model.measuring = !player->remove_sized;
+            model.measuring = player->remove_sizes != NULL;
+            model.sizes_unknown = !model.measuring && !player->remove_sized;
             model.has_saves = player->remove_plan.has_saves;
             model.saves_bytes = player->remove_plan.saves_bytes;
             model.delete_saves = player->remove_delete_saves;

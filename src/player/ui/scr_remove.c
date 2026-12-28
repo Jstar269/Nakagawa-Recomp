@@ -58,6 +58,7 @@ static bool remove_choice_button(NkUi *ui, NkUiId id, const char *label, float w
 static const char *remove_size(char out[32], const PlayerUiRemoveModel *model,
                                unsigned long long bytes) {
     if (model->measuring) return NK_UI_STR(REMOVE_MEASURING);
+    if (model->sizes_unknown) return NK_UI_STR(WIZARD_DISC_ID_UNKNOWN);
     scr_flow_bytes(out, 32u, bytes);
     return out;
 }
@@ -225,7 +226,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     if (model->delete_disc_copy && model->has_disc_copy && !model->files_shared) {
         total += model->disc_copy_bytes;
     }
-    if (shown > 0u || total > 0ull) {
+    if (!model->sizes_unknown && (shown > 0u || total > 0ull)) {
         /* The line keeps its place while the sizes are measured, so nothing moves. */
         scr_flow_bytes(size, sizeof(size), total);
         if (model->measuring) (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(REMOVE_MEASURING));

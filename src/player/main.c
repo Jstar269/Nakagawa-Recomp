@@ -431,6 +431,19 @@ static int SDLCALL content_import_discard_worker(void *ctx) {
     return 0;
 }
 
+static bool content_import_discard_start(PlayerStageImportLease *lease) {
+    PlayerImportDiscard *job = (PlayerImportDiscard *)calloc(1, sizeof(*job));
+    if (!job) return false;
+    job->lease = lease;
+    job->thread = SDL_CreateThread(content_import_discard_worker, "import-discard", job);
+    if (!job->thread) {
+        free(job);
+        return false;
+    }
+    s_import_discard = job;
+    return true;
+}
+
 /* Starts the worker for a copy that was just declined, and takes a finished one's result. */
 static void content_import_discard_poll(PlayerApp *app) {
     if (s_import_discard && SDL_GetAtomicInt(&s_import_discard->done)) {
@@ -439,20 +452,7 @@ static void content_import_discard_poll(PlayerApp *app) {
         free(s_import_discard);
         s_import_discard = NULL;
     }
-    if (!app->declined_content_import || s_import_discard) return;
-    PlayerStageImportLease *lease = app->declined_content_import;
-    app->declined_content_import = NULL;
-    PlayerImportDiscard *job = (PlayerImportDiscard *)calloc(1, sizeof(*job));
-    if (job) {
-        job->lease = lease;
-        job->thread = SDL_CreateThread(content_import_discard_worker, "import-discard", job);
-    }
-    if (!job || !job->thread) {
-        free(job);
-        if (!player_stage_finish_import(lease, false)) player_app_note_import_unfinished(app);
-        return;
-    }
-    s_import_discard = job;
+    if (!s_import_discard) player_app_discard_import(app, content_import_discard_start);
 }
 
 /* How long closing waits for a worker that deletes files to reach a safe point. */
@@ -7830,13 +7830,17 @@ static void player_removal_start(PlayerRun *run, int game_index, unsigned also) 
     }
     job->work.step = player_removal_job_step;
     job->work.step_context = job;
-    run->removal_job = job;
-    job->thread = SDL_CreateThread(player_removal_thread_main, "nakagawa-remove", job);
+    job->thread = player_ui_test_fail_remove_thread_create()
+        ? NULL : SDL_CreateThread(player_removal_thread_main, "nakagawa-remove", job);
     if (!job->thread) {
-        fprintf(stderr, "[PLAYER] Removal worker could not start (%s); removing inline.\n",
-                SDL_GetError());
-        (void)player_removal_thread_main(job);
+        fprintf(stderr, "[PLAYER] Removal worker could not start: %s\n", SDL_GetError());
+        (void)player_app_removal_finish(app, &job->work, NULL, 0);
+        free(job);
+        player_ui_nk_removal_ended(run->next_ui);
+        player_removal_failed(run, NK_UI_STR(ADAPTER_SAVES_REOPEN_STEP_DEVICE));
+        return;
     }
+    run->removal_job = job;
 }
 
 /* Keeps the card's counters, and hands a finished removal to the app. */

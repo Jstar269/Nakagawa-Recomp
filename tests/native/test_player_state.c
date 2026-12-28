@@ -5638,7 +5638,7 @@ static void test_every_error_code_has_a_friendly_card(void) {
         memset(long_root, 'a', sizeof(long_root) - 8u);
         long_root[sizeof(long_root) - 8u] = '\0';
         assert(!package_builder_remove_downloaded_tools(long_root, code, sizeof(code), message,
-                                                        sizeof(message)));
+                                                        sizeof(message), NULL, 0));
         assert(strcmp(code, "PATH_TOO_LONG") == 0);
         player_app_set_error(app, code, "Downloaded build tools could not be removed", message,
                              "Back to settings", VIEW_SETTINGS);
@@ -11315,17 +11315,22 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
             assert(nk_rename_utf8(hidden, cli) == 0);
         } else {
             assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
-            /* The queue's own Resume starts it again, not the card (#5056). */
-            assert(player_error_retry_label(&app->last_error) == NULL);
+            assert(player_error_retry_label(&app->last_error) != NULL);
+            assert(app->last_error.retry == PLAYER_ERROR_RETRY_QUEUE);
             assert(player_error_offers_report(&app->last_error));
             assert(test_remove_tree(log_path));
         }
         assert(app->last_error.message[0] && app->last_error.recovery_action_label[0]);
         assert(app->last_error.return_view == VIEW_LIBRARY);
-        player_app_set_view(app, app->last_error.return_view);
-        player_app_rebuild_queue_step(app);
-        assert(app->active_view == VIEW_LIBRARY && queue->paused && !app->build_session.is_building);
-        assert(player_app_build_queue_resume(app));
+        if (start == QUEUE_START_LOG_BLOCKED) {
+            assert(player_app_retry_from_error(app));
+            assert(app->active_view == VIEW_LIBRARY && !queue->paused && !app->build_session.is_building);
+        } else {
+            player_app_set_view(app, app->last_error.return_view);
+            player_app_rebuild_queue_step(app);
+            assert(app->active_view == VIEW_LIBRARY && queue->paused && !app->build_session.is_building);
+            assert(player_app_build_queue_resume(app));
+        }
         player_app_rebuild_queue_step(app);
     }
     assert(app->active_view != VIEW_ERROR && !queue->paused);
@@ -11851,8 +11856,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
         assert(strcmp(app->last_error.subject_disc_id, app->games[3].disc_id) == 0);
         assert(strcmp(app->last_error.subject_iso_path, app->games[3].iso_path) == 0);
         test_build_cards_keep_their_game(app);
-        /* A build for Android stopped the same way (its log has its own name) offers none:
-           Try again would start the build for this PC. */
+        /* Only the Android log is blocked. Try again must still build for Android. */
         assert(test_remove_tree(blocked));
         snprintf(blocked, sizeof(blocked), "%s%cbuild_%.*s_android.log", logs, sep,
                  (int)sizeof(second->disc_id) - 1, second->disc_id);
@@ -11867,7 +11871,10 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
         assert(!player_app_start_android_export(app, 3));
         assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
         assert(player_error_offers_report(&app->last_error));
-        assert(player_error_retry_label(&app->last_error) == NULL);
+        assert(player_error_retry_label(&app->last_error) != NULL);
+        assert(player_app_retry_from_error(app));
+        assert(app->active_view == VIEW_ERROR && !strcmp(app->last_error.error_code, "SPAWN_FAILED"));
+        assert(!strcmp(app->build_session.android_apk_path, app->android_export.apk_path));
         /* Its dialog says so too, once (#5912). */
         assert(player_app_apply_android_export_outcome(app));
         assert(player_app_android_export_state_for(app, 3) == PLAYER_ANDROID_EXPORT_FAILED);
@@ -14561,10 +14568,7 @@ static void test_queue_case_not_built_twice(const char *root) {
     char disc[MAX_DISC_ID_LEN] = "";
     uint64_t taken = 0;
     int card = -1;
-    write_tree_file(root, "tools/analyze.py", "analyzer\n");
-    write_tree_file(root, "tools/analyze_cfg.py", "analyzer cfg\n");
-    write_tree_file(root, "tools/codegen.py", "codegen\n");
-    write_tree_file(root, "tools/title_codegen_plan.py", "planner\n");
+    write_translator_files(root, " queue fixture\n");
     write_tree_file(root, "src/rt/runtime.c", "int runtime_fixture;\n");
     assert(nk_title_manifest_source_build_identity(root, &current));
     older = current;
@@ -22015,8 +22019,7 @@ static void test_saves_two_games_use_and_unrecorded_ones(void) {
         stick_test_path(desktop, sizeof(desktop), s.paths.stick, "PSP/SAVEDATA/desktop.ini");
         assert(nk_remove_utf8(desktop) == 0);
     }
-    /* With a record that names a save, the others are not its. A record of files alone says
-       nothing about saves. */
+    /* #5945: a new build records a different name. The old folder still has no owner. */
     {
         NkMemstickClaims claims;
         char file[NK_MAX_PATH];
@@ -22028,11 +22031,15 @@ static void test_saves_two_games_use_and_unrecorded_ones(void) {
         assert(nk_memstick_claims_write_file(file, &claims, NULL) == NK_MEMSTICK_CLAIMS_OK);
         (void)player_app_list_save_units(s.app, 0, NULL, 0u, &summary);
         assert(summary.unsure_count == 1u);
+        stick_test_file(s.paths.stick, "PSP/SAVEDATA/SVONAME00/DATA.BIN", "new");
         assert(nk_memstick_claims_add_game_name(&claims, "SVONAME", &added) ==
                NK_MEMSTICK_CLAIMS_OK);
         assert(nk_memstick_claims_write_file(file, &claims, NULL) == NK_MEMSTICK_CLAIMS_OK);
         (void)player_app_list_save_units(s.app, 0, NULL, 0u, &summary);
-        assert(summary.unsure_count == 0u && summary.unclaimed_count == 1u);
+        assert(summary.unsure_count == 1u && summary.unclaimed_count == 1u);
+        stick_test_back_up(s.app, 0, "20261223-095900", backup, sizeof(backup));
+        assert(stick_test_zip_text(backup, "PSP/SAVEDATA/SVONAME00/DATA.BIN", "new"));
+        assert(stick_test_zip_count(backup, "PSP/SAVEDATA/STRAY00001") == 0u);
         nk_memstick_claims_free(&claims);
     }
     /* Its old folder gets the save the second game already has on the stick, and Bring in finds
@@ -22069,6 +22076,9 @@ static void test_saves_two_games_use_and_unrecorded_ones(void) {
                                            sizeof(error)));
     assert(stick_test_missing(s.paths.stick, s.own));
     assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    assert(stick_test_missing(s.paths.stick, "PSP/SAVEDATA/SVONAME00"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "nobody's"));
+    assert(strstr(s.app->removed_notice, "1 save on the shared Memory Stick") != NULL);
     stick_fixture_free(&s);
     printf("PASS: saves: a save two games use is in both backups and stays, and unrecorded saves "
            "are counted as unsure\n");
@@ -26753,6 +26763,16 @@ static void test_remove_tools_waits_for_package_build(void) {
     assert(app->build_session.stop_pending);
     app->build_session.stop_pending = false;
     app->build_session.process.process_id = 0;
+
+    /* #5056: a file in place of the locks folder stops removal. Only Details names it. */
+    char locks[NK_MAX_PATH];
+    removal_test_path(locks, sizeof(locks), app->runtime_root, "locks", NULL, NULL);
+    write_text_file(locks, "blocked");
+    player_app_remove_prerequisites(app);
+    assert(!strcmp(app->last_error.error_code, "TOOLS_REMOVE_FAILED"));
+    assert(!strstr(app->last_error.message, locks) && strstr(app->last_error.details, locks));
+    assert(nk_platform_file_exists(marker));
+    assert(nk_remove_utf8(locks) == 0);
 
     app->active_view = VIEW_CONFIRM_REMOVE_TOOLS;
     player_app_remove_prerequisites(app);
@@ -42176,6 +42196,11 @@ static void test_content_uri_remove_waits_for_declined(void) {
     free(app);
 }
 
+static bool discard_worker_unavailable(PlayerStageImportLease *lease) {
+    assert(lease);
+    return false;
+}
+
 /* #5531: in the launcher a declined copy is handed to a worker: declining reads nothing, and
  * the worker's finish checks the copy and deletes it. Failing before: it was read there. */
 static void test_content_uri_declined_waits_for_worker(void) {
@@ -42201,7 +42226,20 @@ static void test_content_uri_declined_waits_for_worker(void) {
     assert(!app->pending_content_import && app->declined_content_import == lease);
     assert(nk_platform_file_exists(path) && nk_platform_file_exists(pending));
     assert(player_stage_finish_import(app->declined_content_import, false));
+    app->declined_content_import = NULL;
     assert(player_stage_test_hashed_bytes() - before == sizeof(kImportAbc));
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(pending));
+
+    stream.pos = 0;
+    assert(test_content_uri_copy(dir, "Declined.iso", &stream, &options, path, sha, error));
+    app->pending_content_import = lease;
+    player_app_finish_content_import(app, false);
+    const uint64_t hashed = player_stage_test_hashed_bytes();
+    player_app_discard_import(app, discard_worker_unavailable);
+    assert(player_stage_test_hashed_bytes() == hashed && !app->declined_content_import);
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(pending));
+    assert(strstr(app->library_notice, "Restart to recover it."));
+    assert(player_stage_recover_imports(app->library.library_path));
     assert(nk_platform_path_missing(path) && nk_platform_path_missing(pending));
     free(app);
 }
@@ -42541,7 +42579,7 @@ static void test_content_uri_pending(void) {
 
     stream.pos = 0;
     assert(test_content_uri_copy(dir, "Retry.iso", &stream, &options, path, sha, error));
-    player_stage_test_crash_import(lease);
+    player_stage_release_import_lease(lease);
     write_text_file(temp, "abandoned temporary");
     write_text_file(manual_temp, "user's file");
     PlayerApp *reopened = malloc(sizeof(*reopened));
@@ -42554,14 +42592,14 @@ static void test_content_uri_pending(void) {
     stream.pos = 0;
     assert(test_content_uri_copy(dir, "Retry.iso", &stream, &options, path, sha, error));
     assert(nk_platform_file_exists(pending) && nk_platform_path_missing(record));
-    player_stage_test_crash_import(lease);
+    player_stage_release_import_lease(lease);
     stream.pos = 0;
     assert(test_content_uri_copy(dir, "Retry.iso", &stream, &options, path, sha, error));
 
     /* Model a crash after the library save and before finalizing the receipt. */
     snprintf(app->library.entries[0].source_image_path, sizeof(app->library.entries[0].source_image_path), "%s", path);
     assert(nk_library_save(&app->library, NULL) == NK_OK);
-    player_stage_test_crash_import(lease);
+    player_stage_release_import_lease(lease);
     assert(player_stage_recover_imports(app->library.library_path));
     assert(nk_platform_path_missing(pending) && nk_platform_file_exists(record));
     assert(player_stage_path_is_imported_disc(path));
@@ -47830,12 +47868,24 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     assert(stick_test_zip_count(list[0].path, "PSP/SAVEDATA/TEST05555") == 0u);
     puts("AUTO_SAVE_BACKUP shared stick: the title's units only PASS");
 
-    /* #5945: a save no game is known to have made may be this one's while nothing records its
-       saves. The backup does not guess: it leaves the save out and says so in the log. */
+    /* #5945: a save made by an old build remains unclaimed after a newer build records
+       its own name. Both launches must warn. */
     assert(dev_log_count(app, "SAVE_BACKUP_UNSURE") == 0u);
     stick_test_file(paths.stick, "PSP/SAVEDATA/NAMED0001/DATA.BIN", "made by an old build");
     saves_test_launch(app, paths.stick);
     assert(!app->save_backup_failed && dev_log_count(app, "SAVE_BACKUP_UNSURE") == 1u);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+    NkMemstickClaims claims;
+    char file[NK_MAX_PATH];
+    bool added = false;
+    assert(nk_memstick_claims_init(&claims, entry.disc_id));
+    assert(nk_memstick_claims_file(paths.saves, entry.disc_id, file));
+    assert(nk_memstick_claims_add_game_name(&claims, entry.disc_id, &added) ==
+           NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_write_file(file, &claims, NULL) == NK_MEMSTICK_CLAIMS_OK);
+    nk_memstick_claims_free(&claims);
+    saves_test_launch(app, paths.stick);
+    assert(!app->save_backup_failed && dev_log_count(app, "SAVE_BACKUP_UNSURE") == 2u);
     assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
     removal_test_path(marker, sizeof(marker), paths.stick, "PSP/SAVEDATA/NAMED0001", NULL, NULL);
     assert(nk_platform_remove_tree(marker, NULL));

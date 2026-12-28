@@ -2249,6 +2249,11 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                  "SampleAccount");
         snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
                  "Signed in.");
+        /* The synthetic game starts with the account already signed in (#5729). */
+        if (t->fake_game_running && app->settings.achievements_enabled) {
+            int index = player_app_find_game_by_disc_id(app, app->launch_session.disc_id);
+            player_app_set_achievements_start_status(app, player_app_achievements_block(app, index));
+        }
         if (strncmp(achievements, "list:", 5) == 0) {
             /* Twelve, three unlocked, listed as the player lists a set: the unlocked first.
                The longest title is 60 characters. */
@@ -2500,6 +2505,11 @@ const char *player_ui_test_report_data_root(void) {
     static char root[NK_MAX_PATH];
     return nk_platform_env_utf8("NK_UI_TEST_REPORT_DATA_ROOT", root, sizeof(root)) == 1 &&
            root[0] != '\0' ? root : NULL;
+}
+
+bool player_ui_test_fail_remove_thread_create(void) {
+    const char *flag = getenv("NK_UI_TEST_FAIL_REMOVE_THREAD_CREATE");
+    return flag != NULL && flag[0] == '1';
 }
 
 bool player_ui_test_fail_report_thread_create(void) {

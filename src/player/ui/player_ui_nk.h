@@ -2110,6 +2110,7 @@ typedef struct {
     bool delete_disc_copy;      /* that box; off until the user ticks it */
     /* A worker still adds up the sizes: "Measuring" stands in for each (#5531). */
     bool measuring;
+    bool sizes_unknown; /* the worker could not start */
     /* The removal runs: the card says so, with what it does now, and nothing on it works. */
     bool removing;
     const char *progress;

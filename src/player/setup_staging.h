@@ -196,6 +196,8 @@ typedef struct PlayerStageImportLease PlayerStageImportLease;
  * excludes recovery by another launcher until it is released. Finishing one that was not
  * committed checks the whole copy before it deletes it, so that runs on a worker (#5531). */
 bool player_stage_finish_import(PlayerStageImportLease *lease, bool committed);
+/* Release the lease without reading the copy. Recovery takes any pending record. */
+void player_stage_release_import_lease(PlayerStageImportLease *lease);
 bool player_stage_recover_imports(const char *library_path);
 /* A folder that player_stage_import_stream_verified copies into as PLAYER_STAGE_INBOX_COPY (its
  * `save_as`), taken for one job: from before its copy until the copied file has gone to its place or is
@@ -217,9 +219,6 @@ bool player_stage_clear_inbox(const char *dir);
 bool player_stage_inbox_blocked(const char *dir, char path[NK_MAX_PATH]);
 /* Whether `path` is the copy in such a folder, whole or still being written, by whatever name. */
 bool player_stage_is_inbox_copy(const char *dir, const char *path);
-#ifdef NK_PLAYER_STATE_TEST_SEAMS
-void player_stage_test_crash_import(PlayerStageImportLease *lease);
-#endif
 
 /* A positive read returns that many bytes, zero is EOF, and a negative value
  * is a provider read error. Expected bytes are -1 for an unknown stream size. */

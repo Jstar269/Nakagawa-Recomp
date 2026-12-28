@@ -8564,6 +8564,34 @@ class NativePlayerUiTests(unittest.TestCase):
                 if not cheats:
                     self.assertNotIn(reason, row)
 
+    def test_next_ui_achievements_settings_after_game_exit(self) -> None:
+        """#5729: the signed-in account row outlives each game's reason for earning nothing."""
+        for reason in (self.ACHIEVEMENTS_MOVED_REASON, self.ACHIEVEMENTS_TIMING_REASON,
+                       self.ACHIEVEMENTS_CHEATS_REASON):
+            with self.subTest(reason=reason):
+                moved = reason == self.ACHIEVEMENTS_MOVED_REASON
+                cheats = reason == self.ACHIEVEMENTS_CHEATS_REASON
+                disc = "UCUS98701" if moved else "TEST00006"
+                settings: dict[str, object] = {"achievements_enabled": True, "cheats": cheats}
+                options: dict[str, object] = {}
+                if moved:
+                    options.update(library_titles=1, library_first_disc_id=disc)
+                elif not cheats:
+                    settings["title_play"] = {disc: {"mode": "ace"}}
+                    options.update(ace_ready=True, enhancement_packages={disc: "display-smoke-v1"})
+                # Cheats also have a global reason until the switch is turned off.
+                switch_off = (f"KEY_DOWN_TO={self.SETTINGS_CHEATS},12", "KEY_RETURN") if cheats else ()
+                run = self.next_ui_run(
+                    "library" if moved else "ready",
+                    ("ASSERT_GAME_RUNNING", "KEY_F1", "WAIT_VIEW=settings,5000", *self.TO_ONLINE_PAGE,
+                     "WAIT_VIEW=online_settings,5000", "GAME_EXIT=0", *switch_off, "WAIT_LAID_OUT=5000"),
+                    settings=settings, wait_background=True, post_build_ready=not moved,
+                    env_extra={"NK_UI_TEST_ACHIEVEMENTS": "signed-in", "NK_UI_TEST_GAME_RUNNING": disc},
+                    **options)
+                self.assertIn("game_exit code=0 result=PASS", str(run["stdout"]))
+                self.assertEqual(self.achievements_statuses(run), [reason, "Signed in."])
+                self.assertEqual(self.achievements_lines(run, "settings"), [reason, "Signed in."])
+
     def test_next_ui_achievements_say_they_do_not_work_in_hot_shots_tennis_yet(self) -> None:
         """#5659: its title file loads the game at address 0, where a RetroAchievements condition
         does not find the game's memory. The page says so before the game starts, also with
@@ -16168,6 +16196,28 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert isinstance(frames, list)
                 self.assertEqual(frames[-1]["next_route"], "2", "Back closed the dialog")
                 self.assertLess(time.monotonic() - started, 50.0, "closing ends the measuring")
+
+    def test_remove_workers_cannot_start(self) -> None:
+        """#5531: neither measuring nor deleting falls back to the drawing thread."""
+        saves = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"x" * 2048}
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_LAID_OUT=5000",
+                        "KEY_UP", "KEY_RETURN", "KEY_DOWN", "KEY_LEFT", "KEY_RIGHT",
+                        "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_VIEW=error,5000", "WAIT_LAID_OUT=5000"),
+            wait_background=True, dedicated_data_root=True, save_fixture=saves,
+            env_extra={"NK_UI_TEST_FAIL_REMOVE_THREAD_CREATE": "1", "NK_UI_TEST_PAGE_TEXT": "1"})
+        pages = [line for line in str(run["stdout"]).splitlines()
+                 if "page_text" in line and "ALSO DELETE THIS GAME" in line]
+        self.assertTrue(pages, run["stdout"])
+        self.assertIn("Unknown · Your saves stay.", pages[0])
+        self.assertIn("\u2713", pages[-1])
+        self.assertNotIn("Measuring", pages[-1])
+        self.assertEqual({name: data for name, data in run["save_fixture"].items()
+                          if name in saves}, saves)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["games"], frames[0]["games"])
+        self.assertEqual(frames[-1]["error"], "REMOVE_FAILED")
 
     def test_remove_keeps_drawing_and_drops_presses_made_meanwhile(self) -> None:
         """#5531: while a game is removed the card says so and frames go on, and presses made

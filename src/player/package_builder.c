@@ -1077,7 +1077,8 @@ const char *package_http_winhttp_failure(uint32_t error, char *text, size_t text
 void package_http_winhttp_open_failure(PackageHttpResponse *response, bool cancelled,
                                        int http_status, uint32_t error) {
     if (cancelled) {
-        response->refused = k_request_cancelled;
+        /* The request may already have been sent. */
+        response->failure = "the request was cancelled";
     } else if (http_status != 0) {
         response->http_status = http_status;
     } else {
@@ -1120,7 +1121,11 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
         if (!get_once(get_context, followed->final_url, user_agent, hop)) {
             refused = hop->refused;
             failure = hop->failure;
-            if (redirects > 0 && refused && refused != k_request_cancelled) {
+            if (redirects > 0 && refused == k_request_cancelled) {
+                refused = NULL;
+                failure = "the request was cancelled";
+                failed_status = 0;
+            } else if (redirects > 0 && refused) {
                 /* The client did not take the address the redirect named, but the request that
                    got the redirect was sent: the redirect's status is what failed. */
                 refused = NULL;
@@ -2863,17 +2868,16 @@ static void package_build_lock_problem(PackageBuildLockScan *scan,
     snprintf(scan->problem_path, sizeof(scan->problem_path), "%s", path);
 }
 
-/* The refusal card: what failed and what to do come first and the path last, so a long
-   path can only shorten itself, never the instruction. A lock whose full path does not
-   fit is named by its folder, and the card then speaks of the lock files in that folder. */
-static void package_build_lock_card(const PackageBuildLockScan *scan, char *out, size_t size) {
+/* If the lock's path won't fit in Details, name its folder instead. */
+static void package_build_lock_card(const PackageBuildLockScan *scan, char *out, size_t size,
+                                    char *details, size_t details_size) {
     const char *file_text;
     const char *folder_text;
     /* One step each (#5056), one that works for every cause of its case. */
     if (scan->problem == PACKAGE_LOCK_SCAN_LIST_FAILED) {
         file_text = folder_text =
             "Nakagawa couldn't read the list of build locks, so no files were removed. Check "
-            "that you can open this folder, then try again: ";
+            "that you can open this folder, then try again.";
     } else if (scan->problem == PACKAGE_LOCK_SCAN_NOT_EXAMINED) {
         /* A link, or a locks folder that can be listed but not searched: the scan cannot
            tell which. Deleting the lock clears a link, but no file can be deleted from a
@@ -2881,23 +2885,24 @@ static void package_build_lock_card(const PackageBuildLockScan *scan, char *out,
         file_text =
             "Nakagawa couldn't check a build lock, so no files were removed. Check that you "
             "can open its folder. Then, if no build is running, delete this lock file and try "
-            "again: ";
+            "again.";
         folder_text =
             "Nakagawa couldn't check a build lock in this folder, so no files were removed. "
             "Check that you can open this folder. Then, if no build is running, delete the "
-            "build-package lock files in it and try again: ";
+            "build-package lock files in it and try again.";
     } else {
         file_text =
             "Nakagawa couldn't check a build lock, so no files were removed. If no build is "
-            "running, delete this lock file, then try again: ";
+            "running, delete this lock file, then try again.";
         folder_text =
             "Nakagawa couldn't check a build lock in this folder, so no files were removed. If "
-            "no build is running, delete the build-package lock files in it, then try again: ";
+            "no build is running, delete the build-package lock files in it, then try again.";
     }
-    bool name_file = scan->problem_is_file &&
-                     strlen(file_text) + strlen(scan->problem_path) < size;
-    snprintf(out, size, "%s%s", name_file ? file_text : folder_text,
-             name_file || !scan->problem_is_file ? scan->problem_path : scan->locks_dir);
+    bool name_file = scan->problem_is_file && details && strlen(scan->problem_path) < details_size;
+    snprintf(out, size, "%s", name_file ? file_text : folder_text);
+    if (details && details_size)
+        snprintf(details, details_size, "%s",
+                 name_file || !scan->problem_is_file ? scan->problem_path : scan->locks_dir);
 }
 
 /* A build lock whose entry the listing would not open: a link (Python's open follows it,
@@ -2963,9 +2968,11 @@ static bool package_build_lock_visit(const char *name, bool is_dir, void *ctx) {
 
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
-                                            char *error_message, size_t error_message_size) {
+                                            char *error_message, size_t error_message_size,
+                                            char *details, size_t details_size) {
     if (error_code && error_code_size) error_code[0] = '\0';
     if (error_message && error_message_size) error_message[0] = '\0';
+    if (details && details_size) details[0] = '\0';
     if (!data_root || !data_root[0]) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "DATA_DIR_UNAVAILABLE");
         if (error_message && error_message_size) snprintf(error_message, error_message_size,
@@ -3041,7 +3048,7 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
     if (scan.problem != PACKAGE_LOCK_SCAN_CLEAR) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_REMOVE_FAILED");
         if (error_message && error_message_size) {
-            package_build_lock_card(&scan, error_message, error_message_size);
+            package_build_lock_card(&scan, error_message, error_message_size, details, details_size);
         }
         return false;
     }

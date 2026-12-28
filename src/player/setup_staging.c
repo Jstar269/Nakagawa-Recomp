@@ -2324,19 +2324,15 @@ bool player_stage_finish_import(PlayerStageImportLease *lease, bool committed) {
               stage_import_resolve(lease->dir, lease->path, lease->pending, lease->record, name,
                                    committed || stage_import_library_uses(library, lease->path));
     free(library);
-    stage_lock_release(&lease->lock);
-    free(lease);
+    player_stage_release_import_lease(lease);
     return ok;
 }
 
-#ifdef NK_PLAYER_STATE_TEST_SEAMS
-/* Model the OS releasing a process's lock without running its finalizer. */
-void player_stage_test_crash_import(PlayerStageImportLease *lease) {
+void player_stage_release_import_lease(PlayerStageImportLease *lease) {
     if (!lease) return;
     stage_lock_release(&lease->lock);
     free(lease);
 }
-#endif
 
 bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_ctx,
                                          const char *dest_dir, const char *filename,

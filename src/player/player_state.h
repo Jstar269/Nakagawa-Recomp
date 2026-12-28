@@ -916,6 +916,7 @@ typedef enum {
     PLAYER_ERROR_RETRY_NONE = 0,
     PLAYER_ERROR_RETRY_RESTART_GAME,  /* "Restart game": launch subject_disc_id again */
     PLAYER_ERROR_RETRY_BUILD,         /* "Try again": build subject_disc_id again */
+    PLAYER_ERROR_RETRY_ANDROID,       /* "Try again": build for Android again */
     PLAYER_ERROR_RETRY_QUEUE,         /* "Try again": resume the build queue, whose build of
                                          subject_disc_id could not start */
     PLAYER_ERROR_RETRY_DELETE_KEPT,   /* "Delete kept copy": delete what the import of the
@@ -2414,8 +2415,7 @@ typedef struct {
     uint64_t own_bytes;      /* the size of its own ones: what Remove with saves deletes */
     size_t unclaimed_count;  /* units on the stick no library game claims */
     bool part_unread;        /* a part of the units could not be read, so bytes is not all of it */
-    /* Of those, the saves that may be this game's all the same: nothing records which saves this
-       game made (its build is older than that record), so no save is ruled out. 0 otherwise. */
+    /* Unclaimed save folders that an older build of this game may have made. */
     size_t unsure_count;
     /* Entries on the stick that are no saves Nakagawa can use (a link, a name such as "notes.",
        names that differ only in capitals): how many there are, and the first as text to show.
@@ -4342,6 +4342,7 @@ bool player_app_disc_copy_info(const PlayerApp *app, const GameRecord *game,
 void player_app_finish_content_import(PlayerApp *app, bool committed);
 /* Says in the library that a copy's write record could not be finished. */
 void player_app_note_import_unfinished(PlayerApp *app);
+void player_app_discard_import(PlayerApp *app, bool (*start)(PlayerStageImportLease *lease));
 void player_app_content_import_inspected(PlayerApp *app);
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 void player_app_wizard_back(PlayerApp *app);
