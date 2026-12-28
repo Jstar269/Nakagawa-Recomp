@@ -56901,11 +56901,21 @@ static struct {
     int main_done;
 } s_gx;
 
+void sr_hle_test_ge_wait_preempt(void);
+int sr_hle_test_ge_collecting(void);
+uint32_t sr_hle_test_ge_collector(void);
+
 static void gx_finish_fn(CpuState *cpu) {
     const uint32_t uid = sched_current_uid();
     s_gx.calls++;
     if (uid == s_gx.worker_uid) {
         s_gx.worker_calls++;
+        if (s_ge_suite_on_thread) {
+            expect(sr_hle_test_ge_collecting(), "GE finish exit: the worker owns the collection");
+            gpp_stop_again();
+            sr_hle_test_ge_wait_preempt();
+            expect(atomic_exchange(&sr_preempt_due, 0), "GE finish exit: a nested wait defers the timer");
+        }
         if (s_gx.exit_with_waiting) (void)ge_tim_enqueue(cpu, GE_TIM_DL2);
         (void)sfs_call(cpu, NID_SCE_KERNEL_EXIT_THREAD, 0u, 0u, 0u, 0u);
         return;   /* not reached: the thread ended */
@@ -56936,6 +56946,7 @@ static void gx_main_fn(CpuState *cpu) {
     s_gx.exit_with_waiting = 0;
     const uint32_t w1 = gx_run_worker(cpu);
     s_gx.runs_after_worker = sr_hle_test_ge_finish_runs();
+    expect(!sr_hle_test_ge_collecting(), "GE finish exit: main did not inherit the collection");
     (void)ge_tim_enqueue(cpu, GE_TIM_DL);
     s_gx.main_calls_after = s_gx.main_calls;
     (void)sfs_call(cpu, NID_SCE_KERNEL_DELETE_THREAD, w1, 0u, 0u, 0u);
@@ -56972,6 +56983,8 @@ static void test_ge_finish_callback_thread_exit(void) {
     expect(s_gx.stops_after_worker == s_gx.stops_before + 1u && sr_hle_test_ge_finish_runs() == 0u,
            "GE finish exit: ending with a completion waiting stops the run by name, not silently");
     sr_test_register_guest_fn(GE_TIM_FINISH_FN, ge_tim_finish_fn);
+    sr_hle_test_ge_lists_reset();
+    expect(!sr_hle_test_ge_collector(), "GE finish exit: reset releases the abandoned collection");
     ge_tim_teardown();
 }
 
@@ -57985,6 +57998,156 @@ static void gth_vram_dirty(uint32_t addr, uint32_t bytes) {
     s_gth_dirty_calls++;
     s_gth_dirty_early += s_gth_hook_calls != 2;
 }
+/* Let FINISH land exactly between the scheduler's two reads of the worker state. */
+extern void (*sr_hle_test_ge_between_reads)(void);
+static void gth_close_list(void) {
+    sr_hle_test_ge_between_reads = NULL;
+    SDL_SignalSemaphore(s_gth_go);
+    ge_thread_wait(GE_THREAD_WAIT_SCHED);
+}
+
+static void test_ge_thread_finish_wakes_idle(void) {
+    const GeGpuHooks *saved = ge_get_gpu_hooks();
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(GTH_FIN_FN, gth_part_fin_fn);
+    MEM_W32(GTH_CB, 0u);
+    MEM_W32(GTH_CB + 4u, 0u);
+    MEM_W32(GTH_CB + 8u, GTH_FIN_FN);
+    MEM_W32(GTH_CB + 12u, 0u);
+    const uint32_t cb = gsw_call(NID_SCE_GE_SET_CALLBACK, GTH_CB, 0u, 0u, 0u);
+    s_gth_part_count = 0;
+    s_gth_vtx = GTH_VTX;
+    gth_begin(gth_list(0));
+    gth_sprites(2u);
+    gth_end(123u);
+    gth_block_begin(3);
+    (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, gth_list(0), 0u, cb, 0u);
+    SDL_WaitSemaphore(s_gth_entered);
+    TCB *waiter = fixture_thread(0x5e0u, TH_WAIT_OBJ, 40);
+    waiter->started = 1;
+    waiter->wait_obj = 0x1010u;
+    waiter->wake = SCHED_WAIT_FOREVER;
+    s_cur = -1;
+    sr_hle_test_ge_between_reads = gth_close_list;
+    const SchedIdleState idle = sched_classify_idle();
+    expect(!sr_hle_test_ge_between_reads && !idle.unwakeable && idle.soonest != SCHED_WAIT_FOREVER,
+           "GE thread: a concurrent FINISH remains a wake source");
+    if (sr_hle_test_ge_between_reads) gth_close_list();
+    scheduler_service_pending();
+    expect(s_gth_part_count == 1u && s_gth_part[0].id == 123u, "GE thread: deliver FINISH once");
+    gth_block_end(saved);
+    (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, cb, 0u, 0u, 0u);
+    sr_test_guest_fn_reset();
+}
+
+/* The finish callback leaves a second list either running or paused before it faults. */
+static int s_gth_pause;
+static uint32_t s_gth_second;
+static void gth_fault_after_enqueue(CpuState *cpu) {
+    s_gsh_fin_calls++;
+    s_gth_second = gst_call(cpu, NID_SCE_GE_LIST_ENQUEUE, GSH_LIST2,
+                            s_gth_pause ? GSH_LIST2 : 0u, s_gsh_cbid);
+    if (s_gth_pause) {
+        (void)gst_call(cpu, NID_SCE_GE_BREAK, 0u, 0u, 0u);
+        (void)gst_call(cpu, NID_SCE_GE_LIST_UPDATE_STALL_ADDR, s_gth_second, 0u, 0u);
+    }
+    cpu->flow_kind = SR_FLOW_FATAL;
+}
+
+void ge_async_service_due(CpuState *s);
+static void test_ge_thread_fault_during_collection(void) {
+    enum { GET_MTX = 0x57c8945bu };
+    enum { SIGNAL_FAULT, FINISH_FAULT, PAUSED_FAULT, ALREADY_FATAL };
+    static const struct { uint32_t nid; int fault; } calls[] = {
+        { GET_MTX, SIGNAL_FAULT }, { NID_SCE_GE_GET_CMD, SIGNAL_FAULT },
+        { NID_SCE_GE_LIST_SYNC, SIGNAL_FAULT }, { NID_SCE_GE_BREAK, SIGNAL_FAULT },
+        { NID_SCE_GE_UNSET_CALLBACK, SIGNAL_FAULT }, { NID_SCE_GE_LIST_DEQUEUE, SIGNAL_FAULT },
+        { NID_SCE_GE_LIST_ENQUEUE, SIGNAL_FAULT }, { NID_SCE_GE_LIST_UPDATE_STALL_ADDR, SIGNAL_FAULT },
+        { NID_SCE_GE_CONTINUE, FINISH_FAULT }, { NID_SCE_GE_CONTINUE, PAUSED_FAULT },
+        { 0u, FINISH_FAULT }, { 0u, ALREADY_FATAL }   /* scheduler service */
+    };
+    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
+        const uint32_t nid = calls[i].nid;
+        const int signal = calls[i].fault == SIGNAL_FAULT;
+        s_gth_pause = calls[i].fault == PAUSED_FAULT;
+        const int finish = s_gth_pause || calls[i].fault == FINISH_FAULT;
+        CpuState cpu = {0};
+        reset_fixture();
+        sr_hle_init();
+        sr_test_guest_fn_reset();
+        gsh_reset_counts();
+        sr_test_register_guest_fn(GSH_SIG_FN, gst_signal_fn);
+        sr_test_register_guest_fn(GSH_FIN_FN, gth_fault_after_enqueue);
+        MEM_W32(GSH_CB, GSH_SIG_FN);
+        MEM_W32(GSH_CB + 4u, 0u);
+        MEM_W32(GSH_CB + 8u, finish ? GSH_FIN_FN : 0u);
+        MEM_W32(GSH_CB + 12u, 0u);
+        s_gsh_cbid = gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB, 0u, 0u, 0u);
+        gsh_write_list(GSH_LIST, 1u);
+        gsh_write_list(GSH_LIST2, 1u);
+        if (finish) {
+            MEM_W32(GSH_LIST, 0x0f000012u);
+            MEM_W32(GSH_LIST + 4u, 0x0c000000u);
+        }
+        (void)sr_hle_test_ge_thread(2);
+        const int dequeue = nid == NID_SCE_GE_LIST_DEQUEUE;
+        const uint32_t id = gst_call(&cpu, NID_SCE_GE_LIST_ENQUEUE, GSH_LIST,
+                                     dequeue ? GSH_LIST : 0u, s_gsh_cbid);
+        uint32_t arg = 0u, arg2 = 0u;
+        switch (nid) {
+        case GET_MTX: arg2 = GSW2_DATA; break;
+        case NID_SCE_GE_GET_CMD: arg = 0xcdu; break;
+        case NID_SCE_GE_LIST_SYNC: arg = id; arg2 = 1u; break;
+        case NID_SCE_GE_BREAK: arg = 1u; break;
+        case NID_SCE_GE_UNSET_CALLBACK: arg = s_gsh_cbid; break;
+        case NID_SCE_GE_LIST_DEQUEUE:
+            arg = gst_call(&cpu, NID_SCE_GE_LIST_ENQUEUE, GSH_LIST2, 0u, s_gsh_cbid);
+            (void)gst_call(&cpu, NID_SCE_GE_LIST_UPDATE_STALL_ADDR, id, 0u, 0u);
+            break;
+        case NID_SCE_GE_LIST_ENQUEUE: arg = GSH_LIST2; break;
+        case NID_SCE_GE_LIST_UPDATE_STALL_ADDR: arg = id; break;
+        }
+        ge_thread_wait(GE_THREAD_WAIT_SCHED);
+        expect(ge_thread_closed() && !s_gsh_sig_calls, "GE thread: callback pending at syscall");
+        MEM_W32(GSW2_DATA, 0xdeadbeefu);
+        if (nid) {
+            const uint32_t rc = gst_call(&cpu, nid, arg, arg2, 0u);
+            expect(!rc, "GE thread: an aborted collecting syscall returns zero");
+        } else {
+            if (calls[i].fault == ALREADY_FATAL) cpu.flow_kind = SR_FLOW_FATAL;
+            ge_async_service_due(&cpu);
+        }
+        expect(cpu.flow_kind == SR_FLOW_FATAL && !sr_hle_test_ge_in_flight(),
+               "GE thread: a fault leaves no outstanding worker result");
+        expect(s_gsh_sig_calls == (unsigned)signal && s_gsh_fin_calls == (unsigned)finish,
+               "GE thread: no further handler after a callback fault");
+        expect(MEM_R32(GSW2_DATA) == 0xdeadbeefu, "GE thread: no matrix write after a fault");
+        expect(sr_hle_test_ge_callback_signal_func(s_gsh_cbid) == GSH_SIG_FN,
+               "GE thread: no callback removal after a fault");
+        if (signal || s_gth_pause)
+            expect(gsw_call(NID_SCE_GE_LIST_SYNC, finish ? s_gth_second : id, 1u, 0u, 0u) ==
+                       (finish ? 4u : 3u), "GE thread: no reset or resume after a fault");
+        if (dequeue)
+            expect(gsw_call(NID_SCE_GE_LIST_SYNC, arg, 1u, 0u, 0u) == 1u,
+                   "GE thread: no dequeue after a fault");
+        (void)sr_hle_test_ge_thread(0);
+        (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gsh_cbid, 0u, 0u, 0u);
+    }
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+}
+
+void sr_hle_test_fbdiag(int on);
+static uint32_t gth_gate_diag(void) {
+    sr_hle_test_fbdiag(1);
+    const uint32_t rc = gsw_call(NID_SCE_DISPLAY_SET_FRAMEBUF, 0x04044000u, 512u, 3u, 1u);
+    sr_hle_test_fbdiag(-1);
+    return rc;
+}
+
 static uint32_t gth_gate_get_cmd(void) { return gsw_call(NID_SCE_GE_GET_CMD, 0xdfu, 0u, 0u, 0u); }
 static uint32_t gth_gate_get_mtx(void) {
     const uint32_t rc = gsw_call(0x57c8945bu, GE_MTX_PROJECTION, GTH_RAM_COPY, 0u, 0u);
@@ -58016,6 +58179,7 @@ static void test_ge_thread_gates_wait_for_the_list(void) {
 #else
         { "cache maintenance", gth_gate_cache, GE_THREAD_WAIT_CACHE, 0u, 2u, 0, 0 },
 #endif
+        { "a latched framebuffer diagnostic", gth_gate_diag, GE_THREAD_WAIT_STATE, 0u, 0u, 0, 0 },
         { "a present", gth_gate_present, GE_THREAD_WAIT_PRESENT, 0u, 0u, 0, 0 },
         { "a VBLANK that presents", gth_gate_vblank, GE_THREAD_WAIT_VBLANK, 0u, 0u, 1, 0 },
     };
@@ -58268,7 +58432,7 @@ static void test_ge_timing_sync_on_a_due_completion(void) {
 /* The same with the CPU's interrupts suspended: nothing can deliver the completion, and the sync is
  * refused with 0x800201A7 as every waiting sync is then (pspautotests tests/gpu/ge/intrsuspend,
  * #5681). A stronger thread enables them 1 ms later, so a sync that waits instead ends and fails
- * here (MUTANT: h_GeListSync without its ge_sync_wait_refused test stops by name). */
+ * here (MUTANT: h_GeListSync without its ge_sync_wait_error test stops by name). */
 static uint32_t s_ge_masked_rc;
 static unsigned s_ge_masked_calls;
 static void ge_tim_unmask_fn(CpuState *cpu) {
@@ -102484,6 +102648,8 @@ static int hle_selftest_main(int argc, char **argv) {
         test_ge_thread_scenario_matches_the_synchronous_path();
         test_ge_thread_scheduler_collects_signals();
         test_ge_thread_gates_wait_for_the_list();
+        test_ge_thread_finish_wakes_idle();
+        test_ge_thread_fault_during_collection();
         if (argc <= 2 || strcmp(argv[2], "scenario") != 0) {   /* ThreadSanitizer: no guest fibers */
             test_ge_thread_full_queue_lets_a_stronger_thread_run();
             test_ge_suite_on_the_ge_thread();
@@ -102958,6 +103124,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_thread_scenario_matches_the_synchronous_path();
     test_ge_thread_scheduler_collects_signals();
     test_ge_thread_gates_wait_for_the_list();
+    test_ge_thread_finish_wakes_idle();
+    test_ge_thread_fault_during_collection();
     test_ge_thread_full_queue_lets_a_stronger_thread_run();
     test_ge_timing_blocking_sync_cannot_wait();
     test_ge_timing_completes_nothing_after_a_stop();
