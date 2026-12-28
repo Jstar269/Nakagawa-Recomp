@@ -295,6 +295,10 @@ CASE_ID = 186
 # flash0: async seeks and other fonts, ioctl forms (probe_hle_measure.c, PSP-HLE-IO-OPEN-001).
 else ifeq ($(CASE),hle-io-open-cells)
 CASE_ID = 208
+# 212: #5619 to #5622's Memory Stick cells: renames, sceIoOpenAsync on a missing file, dates, modes,
+# folder entries, sceIoChstat and ".." in paths (probe_hle_measure.c, PSP-HLE-IO-NAMES-001).
+else ifeq ($(CASE),hle-io-names)
+CASE_ID = 212
 # 250: #6094's sceLibFont calls against a game's font library: the ordinary calls, limits and refusals
 # (probe_hle_measure.c, PSP-HLE-FONT-CALLS-001).
 # 251 HANGS THE PSP AND NEVER RUNS AGAIN (PSP-HLE-FONT-CALLS-002): it is not built, its number stays taken.
@@ -989,6 +993,9 @@ TARGET = $(BUILD_DIR)/hle_io_seek_edges
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-io-open-cells)
 TARGET = $(BUILD_DIR)/hle_io_open_cells
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-io-names)
+TARGET = $(BUILD_DIR)/hle_io_names
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifneq ($(filter hle-font-calls hle-font-faults,$(CASE)),)
 TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))

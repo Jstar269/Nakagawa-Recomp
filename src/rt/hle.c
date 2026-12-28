@@ -4341,6 +4341,7 @@ int ge_timing_on(void) {
 static uint64_t ge_timing_next_deadline_us(void) {
     uint64_t next = UINT64_MAX;
     if (ge_finish_masked_pending()) return 0u;
+    next = ge_async_next_deadline_us();   /* a list on the GE thread (#4276) */
     if (!s_ge_timing_drawing) return next;
     for (int i = 0; i < GE_LIST_MAX; i++)
         if (s_ge_lists[i].status == GE_LIST_DRAWING && s_ge_lists[i].done_us < next)
@@ -4363,6 +4364,7 @@ static void ge_finish_deliver_waiting(void) {
  * passed, in completion order, and run its finish callback. */
 static void ge_timing_service_due(void) {
     ge_finish_deliver_masked(s_cpu);
+    ge_async_service_due(s_cpu);
     while (s_ge_timing_drawing) {
         /* Nothing more completes once a finish callback stopped the run; left drawing, the lists
          * would stay due for ever. */
