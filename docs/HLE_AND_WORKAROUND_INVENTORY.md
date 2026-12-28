@@ -1203,15 +1203,17 @@ Semantic handler census: **667** handlers across **29** API families, covering *
 - **`h_LoadModule`** (`sceKernel`): `sceKernelLoadModule` (0x977de386)
   - Limitation: a file that opens and is declared or host-served answers a module UID; the measured cells are start-less helpers in the XMB context; the refusal of a second load by a single-load module (0x80020139, uOFW), the refusal to load from the Memory Stick in a disc game, the option block and every load error are not measured, and an undeclared module is served by the host or named, not executed
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)
-  - Evidence: uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)
+  - Evidence: uOFW src/kd/modulemgr/loadModule.c (the interrupt context, the path pointer and the option are checked first; the path is opened in the caller's context, then the device is asked whether a module may load)
   - Evidence: tests/native/hle_thread_selftest.c:test_guest_module_load_binding
-  - Evidence: uOFW src/kd/loadcore/module.c sceKernelAssignModule (f7b0623168842f02cddbdbf9437ac0c2380c51c8): a loaded module whose attribute allows a single load refuses another with 0x80020139
+  - Evidence: uOFW src/kd/loadcore/module.c sceKernelAssignModule (f7b0623168842f02cddbdbf9437ac0c2380c51c8): attribute exactly 0x0002 refuses another load of the same internal name with 0x80020139
   - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_second_instance
   - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_library_holder
+  - Evidence: tests/native/hle_thread_selftest.c:test_module_load_call_order
 - **`h_LoadModuleBufferUsbWlan`** (`sceKernel`): `sceKernelLoadModuleBufferUsbWlan` (0xf9275d98)
   - Limitation: PPSSPP-derived, not PSP-measured. Loads only a buffer that holds exactly the bytes of a module file the build translated; any other one, a module still encrypted as on the disc included, is refused by name with 0x80020002. PSPSDK's pspmodulemgr.h lets only Memory Stick and USB/WLAN programs call it, which is not checked.
   - Evidence: PPSSPP 65181eea1deb7361beb3be6062ea98e8427f2786 Core/HLE/sceKernelModule.cpp sceKernelLoadModuleBufferUsbWlan, a module loaded from a guest buffer checked whole first, 0x800200D3 for one that is not guest memory, and the new module's UID
   - Evidence: JPCSP 00ac4d6daedd89c0492093ae83fb0d3d819af414 src/jpcsp/HLE/modules/ModuleMgrForUser.java sceKernelLoadModuleBufferUsbWlan, a load of the buffer's module too
+  - Evidence: uOFW f7b0623168842f02cddbdbf9437ac0c2380c51c8 src/kd/modulemgr/loadModule.c and loadModuleChecks_inline.h (interrupt context, user spans and SDK option size, not PSP-measured)
   - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_module_buffer
 - **`h_LockLwMutex`** (`sceKernel`): `_sceKernelLockLwMutex` (0x7cff8cf3), `sceKernelLockLwMutex` (0xbea46419)
   - Limitation: uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait, interrupt context and several-waiter ordering are not measured (#341)

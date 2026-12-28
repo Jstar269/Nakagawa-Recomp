@@ -122,15 +122,16 @@ ahead of time without a load address and laid out only when the game loads it
   through one base variable, so from the second image on that variable belongs to the
   running guest thread: whatever enters a body from outside its module names the image
   that holds it (`sr_module_enter`), and the scheduler swaps the variable with the
-  thread. Generated code does not change. Dispatch checks the shared count on entry
-  and the saved pointer on return. Unloading one instance leaves the others
+  thread. Generated code does not change. A run that never loads a module twice pays one
+  test of a counter for each entry and one of a saved pointer for each return. Unloading
+  one instance leaves the others
   bound and in place. What the second instance may do follows the kernel's module
   manager and loader core, read from uOFW at
   `f7b0623168842f02cddbdbf9437ac0c2380c51c8` (`modulemgr.c`, `ModuleRegisterLibraries`;
   `loadcore.c`, `doRegisterLibrary`; `module.c`, `sceKernelAssignModule`) and not
   measured; PPSSPP has none of these checks:
-  - A resident module with attribute exactly `0x0002` blocks another load under
-    the same internal name with `0x80020139`.
+  - A loaded module whose attribute is exactly `0x0002` (a single load and nothing else)
+    refuses another module of its internal name with `0x80020139`.
   - A started instance holds the module's library names. Another instance loads, but its
     start is refused with `0x8002013B` and runs nothing until the holder has stopped.
   - A module with no named library starts beside itself (measured), and so does one whose
@@ -175,14 +176,15 @@ ahead of time without a load address and laid out only when the game loads it
 - **Memory policy.** Nothing is reserved for modules at build time and modules need
   not fit together; a main image must lie inside user memory, and a load the
   partition cannot hold fails at run time with `SCE_KERNEL_ERROR_NO_MEMORY`.
-  The loader also returns this error for exhausted linker or binding tables, including
-  a seventeenth distinct translation needing simultaneous copies in one run. This
-  mapping of runtime limits is unmeasured. Unload releases the image’s linker entries.
+  The runtime's own tables are not the PSP's memory: a full one is a named boundary, or
+  stops the run by name, and is never reported as `NO_MEMORY` (#4614).
 - **Named boundaries.** A module the build did not translate, a staged file that is
   not the translated one, a buffer that holds no translated file, a module codegen
   could not translate (for example one with GPREL16 relocations), a second instance of
   a fixed-address module, and a load option asking for another partition fail closed
-  with `SCE_KERNEL_ERROR_NOTIMP` and a `GUEST_MODULE_BOUNDARY` line. A relocatable module with `PSP_SMEM_High`
+  with `SCE_KERNEL_ERROR_NOTIMP` and a `GUEST_MODULE_BOUNDARY` line. So does a second
+  instance once 16 modules have been loaded twice in a run, and a module whose variables
+  the linker has no room for. A relocatable module with `PSP_SMEM_High`
   placement is placed through `alloc_block_high`, and is refused only when the
   partition base lies below the runtime stacks.
 

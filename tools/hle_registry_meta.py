@@ -2966,11 +2966,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)",
-            "uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)",
+            "uOFW src/kd/modulemgr/loadModule.c (the interrupt context, the path pointer and the option are checked first; the path is opened in the caller's context, then the device is asked whether a module may load)",
             "tests/native/hle_thread_selftest.c:test_guest_module_load_binding",
             "uOFW src/kd/loadcore/module.c sceKernelAssignModule (f7b0623168842f02cddbdbf9437ac0c2380c51c8): attribute exactly 0x0002 refuses another load of the same internal name with 0x80020139",
             "tests/native/hle_thread_selftest.c:test_runtime_placed_second_instance",
             "tests/native/hle_thread_selftest.c:test_runtime_placed_library_holder",
+            "tests/native/hle_thread_selftest.c:test_module_load_call_order",
         ],
         "limitation": "a file that opens and is declared or host-served answers a module UID; the measured cells are start-less helpers in the XMB context; the refusal of a second load by a single-load module (0x80020139, uOFW), the refusal to load from the Memory Stick in a disc game, the option block and every load error are not measured, and an undeclared module is served by the host or named, not executed",
     },

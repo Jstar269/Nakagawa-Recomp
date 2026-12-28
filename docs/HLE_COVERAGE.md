@@ -27,8 +27,8 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | `hardware-measured` | 64 | 77 |
 | `ppsspp-derived` | 211 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 443 | 187 |
-| `unverified` | 21 | 22 |
+| `synthetic` | 444 | 187 |
+| `unverified` | 20 | 22 |
 | total | 739 | 374 |
 
 The VFPU census also lists 301 forms the runtime refuses at the
@@ -640,7 +640,7 @@ a title that translates none has generated code unchanged.
 | `0xb77905ea` | `sceGeEdramSetAddrTranslation` | ge | `hardware-measured` | PSP oracle PSP-HLE-GE-EDRAM-001 |
 | `0xb7d098c6` | `sceKernelCreateMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xb7e1d8e7` | `sceAudioChangeChannelVolume` | audio | `ppsspp-derived` | registry notes name PPSSPP |
-| `0xb7f46618` | `sceKernelLoadModuleByID` | kernel_module | `unverified` | no recorded evidence |
+| `0xb7f46618` | `sceKernelLoadModuleByID` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0xb8a740f4` | `sceIoChstat` | io | `synthetic` | HLE selftest dispatch |
 | `0xb8d7b3fb` | `scePowerSetBusClockFrequency` | power | `synthetic` | HLE selftest dispatch |
 | `0xb9685118` | `sceNetAdhocGetPtpStat` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |

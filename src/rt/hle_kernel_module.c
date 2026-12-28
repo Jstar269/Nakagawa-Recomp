@@ -339,13 +339,17 @@ static const ModuleEntryKind k_module_stop_entry = {
 #define MODULE_SM_OPTION_SIZE 20u
 #define GUEST_MODULE_PARTITION_USER 2u
 
-/* User pointers must pass the kernel segment check before SR_PHYS strips the segment.
- * uOFW f7b0623168842f02cddbdbf9437ac0c2380c51c8, common/registers.h and
- * modulemgr/loadModuleChecks_inline.h (LM and SM options), not PSP-measured. */
+/* A buffer the module manager takes from a user program: neither its address, its size nor its end
+ * has bit 31 set (uOFW f7b0623168842f02cddbdbf9437ac0c2380c51c8 include/common/registers.h,
+ * pspK1DynBufOk), and it is guest memory. sr_guest_span_readable alone would take the kernel's
+ * alias of a user address. uOFW-read, not PSP-measured. */
 static int module_user_buffer(uint32_t addr, uint32_t size) {
     return !((addr | size | (addr + size)) & 0x80000000u) && sr_guest_span_readable(addr, size);
 }
 
+/* What refuses a load or start option of `size` bytes, or 0 (uOFW
+ * src/kd/modulemgr/loadModuleChecks_inline.h, _checkLMOptionConditions and
+ * _checkSMOptionConditions). uOFW-read, not PSP-measured. */
 static uint32_t module_option_error(uint32_t option, uint32_t size) {
     if (!module_user_buffer(option, size)) return SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR;
     if ((sr_sdkver_get(&g_sdk_version) & 0xffff0000u) >= 0x02080000u && MEM_R32(option) != size)
@@ -545,8 +549,7 @@ static const char *var_export_add(const char *lib, uint32_t nid, uint32_t addr, 
 
 /* host_path is the module as staged (guest_module_path(): <SR_MODULE_DIR>/<file>), UTF-8. A path
  * that does not open is a missing module, reported by name; the same name under another
- * directory is never taken in its place. UINT_MAX reports a linker allocation failure to
- * the caller, which retires the partially registered image. */
+ * directory is never taken in its place. */
 unsigned register_prx_exports(const char *host_path, uint32_t base) {
     s_last_prx_host_served = 0;
     FILE *f = sr_fopen_utf8(host_path, L"rb");
@@ -630,7 +633,7 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
             if (pair_bytes > SIZE_MAX || pair_bytes > file_len || (uint64_t)toff + pair_bytes > file_len || toff > (uint32_t)LONG_MAX)
                 break;
             uint32_t *pairs = (uint32_t *)malloc((size_t)pair_bytes);
-            if (!pairs) { fclose(f); return UINT_MAX; }
+            if (!pairs) break;
             if (!fseek(f, (long)toff, SEEK_SET) && fread(pairs, sizeof(uint32_t), count * 2u, f) == count * 2u) {
                 /* A named library's variables: importers waiting for them link now (#308).
                  * The image is owned by its load base, so its unload unlinks them. */
@@ -651,9 +654,8 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
                     if (why) {
                         nk_guest_log("SEMANTIC_BOUNDARY: VARIABLE_IMPORT_INVALID: %s exports %s "
                                         "0x%08x, but %s\n", host_path, lib, pairs[nfuncs + j], why);
-                        free(pairs);
-                        fclose(f);
-                        return UINT_MAX;
+                        fflush(stderr);
+                        exit(1);
                     }
                 }
                 for (unsigned i = 0; i < nfuncs; i++) {
@@ -661,15 +663,8 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
                     /* Export targets are PRX-relative virtual addresses.  Zero is a
                      * valid relative entry point when the module is loaded at a
                      * nonzero base; only reject the final absolute-address wrap. */
-                    if (target <= UINT32_MAX - base && pairs[i] && base + target &&
-                        base + target != SR_HLE_LATE_BUILTIN) {
-                        if (!sr_hle_register_late_import(pairs[i], base + target)) {
-                            free(pairs);
-                            fclose(f);
-                            return UINT_MAX;
-                        }
-                        registered++;
-                    }
+                    if (target <= UINT32_MAX - base &&
+                        sr_hle_register_late_import(pairs[i], base + target)) registered++;
                     if (hle_find(pairs[i])) s_last_prx_host_served = 1;
                     if (target <= UINT32_MAX - base) {
                         if (pairs[i] == 0xd632acdbu) {
@@ -881,8 +876,7 @@ static const char *var_import_add(const SrVarImport *imp, uint32_t base, uint32_
 /* Register an exported variable and link every import still waiting for it. None waits while an
  * earlier exporter is loaded; its unload passes them on (var_owner_remove). */
 static const char *var_export_add(const char *lib, uint32_t nid, uint32_t addr, uint32_t owner) {
-    /* A second UID for a fixed image must not consume another slot. Distinct
-     * images keep separate owners so unload can hand imports to the next one. */
+    /* A fixed-address module loaded again shares its one image and registers it once more. */
     for (unsigned i = 0; i < s_var_export_count; i++)
         if (s_var_exports[i].owner == owner && s_var_exports[i].nid == nid &&
             strcmp(s_var_exports[i].lib, lib) == 0) return NULL;
@@ -1049,7 +1043,7 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name) {
         s_last_prx_base = base;
         return 1;
     }
-    if (s_prx_image_count >= HLE_MAX_LOADED_MODULES || !partition_block_record_free()) return 0;
+    if (s_prx_image_count >= sizeof(s_prx_images) / sizeof(s_prx_images[0])) return 0;
 
     SrPrxImage img;
     char err[160] = "";
@@ -1127,16 +1121,6 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
     s_last_prx_stop = 0;
     s_last_prx_base = 0;
     char image_path[1024];
-    /* Other records for a resident fixed image share its existing registrations. */
-    for (int i = 0; i < s_nloaded_modules; i++) {
-        const LoadedModule *live = &s_loaded_modules[i];
-        if (!live->in_use || !base || live->image_base != base || live->code) continue;
-        s_last_prx_base = base;
-        s_last_prx_entry = live->module_start;
-        s_last_prx_stop = live->module_stop;
-        s_last_prx_host_served = live->host_served;
-        return 1;
-    }
     if (!guest_module_path(image_path, sizeof(image_path), file)) {
         fprintf(stderr, "GUEST_MODULE_LOAD_FAILED: manifest module path exceeds the runtime limit "
                         "or SR_MODULE_DIR cannot be read\n");
@@ -1154,10 +1138,7 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
         fclose(image);
         if (!load_prx_image(image_path, base, file)) return 0;
     }
-    if (register_prx_exports(image_path, base) == UINT_MAX) {
-        unload_prx_image(base);
-        return 0;
-    }
+    (void)register_prx_exports(image_path, base);
     return 1;
 }
 
@@ -1238,17 +1219,16 @@ static uint32_t hle_libfont_startup_stop(const char *reason) {
 #endif
 }
 
-static uint32_t read_guest_module_option(uint32_t option, GuestModuleLoadOption *out) {
+/* The fields of an option the load call has checked (module_load_call_error). A program from before
+ * SDK 2.08 may declare a smaller size; the fields past it keep their defaults. */
+static void read_guest_module_option(uint32_t option, GuestModuleLoadOption *out) {
     memset(out, 0, sizeof(*out));
-    if (!option) return 0;
-    uint32_t error = module_option_error(option, GUEST_MODULE_OPTION_BYTES);
-    if (error) return error;
+    if (!option) return;
     uint32_t declared = MEM_R32(option);
     uint32_t span = declared < GUEST_MODULE_OPTION_BYTES ? declared : GUEST_MODULE_OPTION_BYTES;
     if (span >= 8u) out->mpidtext = MEM_R32(option + 4u);
     if (span >= 12u) out->mpiddata = MEM_R32(option + 8u);
     if (span >= 17u) out->position = MEM_R8(option + 16u);
-    return 0;
 }
 
 /* Read a staged module file whole. Returns 0 when it is absent; a file that exists but
@@ -1349,8 +1329,7 @@ static int guest_module_owns_library(const char *lib) {
 static uint32_t check_guest_module_option(const char *file, uint32_t option,
                                           GuestModuleLoadOption *opt) {
     char detail[192];
-    uint32_t error = read_guest_module_option(option, opt);
-    if (error) return error;
+    read_guest_module_option(option, opt);
     if ((opt->mpidtext && opt->mpidtext != GUEST_MODULE_PARTITION_USER) ||
         (opt->mpiddata && opt->mpiddata != GUEST_MODULE_PARTITION_USER)) {
         snprintf(detail, sizeof(detail), "requested partitions text=%u data=%u; only the user "
@@ -1436,10 +1415,11 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
     }
     if (!sr_module_code_admits_image(code)) {
         free(bytes);
-        if (code->relocatable) return SCE_KERNEL_ERROR_NO_MEMORY;
         (void)sr_module_code_is_bound(code, &base);
         snprintf(detail, sizeof(detail), "one instance is already live at 0x%08x, and %s",
-                 base + code->link_low, "a fixed-address module has no second address");
+                 base + code->link_low,
+                 code->relocatable ? "no more modules can be loaded twice in one run"
+                                   : "a fixed-address module has no second address");
         return guest_module_boundary("guest-module-second-instance", file, detail);
     }
     uint32_t span = code->link_high - code->link_low;
@@ -1452,10 +1432,10 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
                  code->link_low, code->link_high, code->alignment);
         return guest_module_boundary("guest-module-layout-unsupported", file, detail);
     }
-    if (s_prx_image_count >= HLE_MAX_LOADED_MODULES || !partition_block_record_free() ||
-        code->nvar_imports > SR_VAR_LINK_MAX - s_var_link_count) {
+    if (s_prx_image_count >= sizeof(s_prx_images) / sizeof(s_prx_images[0])) {
         free(bytes);
-        return SCE_KERNEL_ERROR_NO_MEMORY;
+        return guest_module_boundary("guest-module-table-full", file,
+                                     "every resident-image slot is live");
     }
 
     /* Memory, as the kernel's loader takes it: for a relocatable module, the lowest free
@@ -1528,8 +1508,10 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
         free_block(alloc_uid);
         return guest_module_boundary("guest-module-image-refused", file, reason);
     }
-    /* uOFW f7b0623168842f02cddbdbf9437ac0c2380c51c8, loadcore/module.c,
-     * sceKernelAssignModule: compare the internal name and the whole attribute (unmeasured). */
+    /* The loader core refuses a module when a loaded one has its internal name and an attribute that
+     * allows a single load and nothing else (uOFW f7b0623168842f02cddbdbf9437ac0c2380c51c8
+     * src/kd/loadcore/module.c, sceKernelAssignModule; PSPSDK pspmoduleinfo.h,
+     * PSP_MODULE_SINGLE_LOAD). uOFW-read, not PSP-measured. */
     for (int i = 0; i < s_nloaded_modules; i++) {
         const LoadedModule *loaded = &s_loaded_modules[i];
         if (!loaded->in_use || loaded->info.attribute != GUEST_MODULE_ATTR_SINGLE_LOAD ||
@@ -1542,13 +1524,17 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
                      SCE_KERNEL_ERROR_EXCLUSIVE_LOAD);
         return SCE_KERNEL_ERROR_EXCLUSIVE_LOAD;
     }
+    /* The variable linker's table is the runtime's own limit, not the PSP's memory: a module it has
+     * no room for is refused by name (#4614), before anything of it is published. */
     unsigned variables = 0;
     for (uint32_t i = 0; i < img.nexp; i++)
         if (!img.exps[i].is_func && img.exps[i].lib[0]) variables++;
     if (variables > SR_VAR_EXPORT_MAX - s_var_export_count) {
         sr_prx_image_free(&img);
         free_block(alloc_uid);
-        return SCE_KERNEL_ERROR_NO_MEMORY;
+        snprintf(detail, sizeof(detail), "it exports %u variables, and the linker has room for %u",
+                 variables, SR_VAR_EXPORT_MAX - s_var_export_count);
+        return guest_module_boundary("guest-module-variable-export-refused", file, detail);
     }
     memcpy(SR_HOST(image), s_prx_stage, s_prx_stage_len);
     if (span > s_prx_stage_len) memset(SR_HOST(image + s_prx_stage_len), 0, span - s_prx_stage_len);
@@ -1599,7 +1585,6 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
         var_owner_remove(image);
         sr_prx_image_free(&img);
         free_block(alloc_uid);
-        if (bound == SR_MODULE_BIND_TABLE_FULL) return SCE_KERNEL_ERROR_NO_MEMORY;
         return guest_module_boundary("guest-module-bind-refused", file, detail);
     }
     s_prx_images[s_prx_image_count++] = (PrxImage){image, image + span, alloc_uid, 0, code};
@@ -1621,11 +1606,10 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
             const char *why = e->lib[0] != '\0'
                 ? var_export_add(e->lib, e->nid, e->addr, image) : NULL;
             if (why) {
-                nk_guest_log("SEMANTIC_BOUNDARY: VARIABLE_IMPORT_INVALID: %s exports %s "
-                                "0x%08x, but %s\n", file, e->lib, e->nid, why);
+                snprintf(detail, sizeof(detail), "%s 0x%08x: %s", e->lib, e->nid, why);
                 unload_prx_image(image);
                 sr_prx_image_free(&img);
-                return SCE_KERNEL_ERROR_NO_MEMORY;
+                return guest_module_boundary("guest-module-variable-export-refused", file, detail);
             }
             continue;
         }
@@ -1633,12 +1617,16 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
             if (e->nid == SR_PRX_NID_MODULE_STOP) module_stop = e->addr;
             continue;
         }
-        if (!sr_hle_register_late_import(e->nid, e->addr)) {
-            unload_prx_image(image);
-            sr_prx_image_free(&img);
-            return SCE_KERNEL_ERROR_NO_MEMORY;
+        /* An entry with no NID or no address names nothing an importer could link. */
+        if (e->nid != 0u && e->addr != 0u && e->addr != SR_HLE_LATE_BUILTIN) {
+            if (!sr_hle_register_late_import(e->nid, e->addr)) {
+                unload_prx_image(image);
+                sr_prx_image_free(&img);
+                return guest_module_boundary("guest-module-export-table-full", file,
+                                             "the host has no memory for its exports");
+            }
+            exported++;
         }
-        exported++;
         if (hle_find(e->nid) && !guest_module_owns_library(e->lib)) mod->host_served = 1;
     }
     note_psmfplayer_lib_version(&img);
@@ -1689,10 +1677,21 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
     return 0;
 }
 
-/* uOFW modulemgr/loadModule.c checks interrupt context before the arguments. */
 static uint32_t module_load_error(const char *api, uint32_t error) {
     nk_guest_log("%s -> 0x%08x\n", api, error);
     return error;
+}
+
+/* What a load call refuses before it opens a file or reads a byte of the module, in the module
+ * manager's order: a call from an interrupt handler, a pointer a user program may not pass, and a
+ * bad option (uOFW f7b0623168842f02cddbdbf9437ac0c2380c51c8 src/kd/modulemgr/loadModule.c).
+ * uOFW-read, not PSP-measured. */
+static uint32_t module_load_call_error(const char *api, int pointer_ok, uint32_t option) {
+    uint32_t error = 0u;
+    if (sched_is_intr_context()) error = SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+    else if (!pointer_ok) error = SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR;
+    else if (option) error = module_option_error(option, GUEST_MODULE_OPTION_BYTES);
+    return error ? module_load_error(api, error) : 0u;
 }
 
 /* A guest-placed module whose load `api` refused leaves no record. A named boundary that
@@ -1744,10 +1743,6 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
     s_last_prx_stop = 0;
     s_last_prx_base = 0;
     s_last_prx_host_served = 0;
-    if (option && (!declared || placement != SR_GUEST_MODULE_RUNTIME)) {
-        uint32_t error = module_option_error(option, GUEST_MODULE_OPTION_BYTES);
-        if (error) return refuse_guest_module_load(mod, "sceKernelLoadModule", path, error);
-    }
     if (declared && placement == SR_GUEST_MODULE_RUNTIME) {
         uint32_t error = load_guest_placed_module(file, required, option, mod);
         if (error) return refuse_guest_module_load(mod, "sceKernelLoadModule", path, error);
@@ -2273,8 +2268,9 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
 
 static LoadedModule *module_for_guest_pc(const CpuState *s) {
     if (!s) return NULL;
-    /* uOFW modulemgr/start-stopModule.c uses the syscall return address. In
-     * untraced code the last recorded PC can still belong to a different caller. */
+    /* The module manager names the caller by the syscall's return address (uOFW
+     * src/kd/modulemgr/start-stopModule.c). The recorded PC is only the last one a trace or a
+     * dispatch wrote, so it may lie in another module, or in another instance of this one. */
     uint32_t uid = module_uid_at(s->r[31]);
     return find_loaded_module(uid ? uid : module_uid_at(s->pc));
 }
@@ -2592,14 +2588,13 @@ static int hle_loadexec_dialog_busy(void) {
  * that changes into its data directory and loads "Target/libfont.prx" loads the declared,
  * translated libfont, not an undeclared host-served record with no start entry (#299). */
 static uint32_t h_LoadModule(CpuState *s) {
-    if (sched_is_intr_context())
-        return module_load_error("sceKernelLoadModule", SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
-    if (A0 & 0x80000000u)
-        return module_load_error("sceKernelLoadModule", SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR);
+    static const char api[] = "sceKernelLoadModule";
     char resolved[512];
-    uint32_t rc = io_guest_path(A0, resolved, sizeof(resolved));
+    uint32_t rc = module_load_call_error(api, A0 != 0u && (A0 & 0x80000000u) == 0u, A2);
+    if (rc != 0u) return rc;
+    rc = io_guest_path(A0, resolved, sizeof(resolved));
     /* An unreadable path string is the module manager's illegal address, not an I/O error. */
-    if (rc == 0x80010016u) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    if (rc == 0x80010016u) return module_load_error(api, SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR);
     if (rc != 0u) return rc;
     /* The module manager opens the file, then asks the device whether it may load a
      * module from it, before it reads a byte (uofw modulemgr, src/kd/modulemgr/loadModule.c,
@@ -2640,8 +2635,8 @@ static const char *hle_fd_guest_path(uint32_t fd);
  * fixed-address manifest module under a bare uid that sceKernelStartModule rejected with
  * the generic bad id, and it left those images and exports with no owner to unload (#280). */
 static uint32_t h_LoadModuleByID(CpuState *s) {
-    if (sched_is_intr_context())
-        return module_load_error("sceKernelLoadModuleByID", SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
+    uint32_t error = module_load_call_error("sceKernelLoadModuleByID", 1, A2);
+    if (error) return error;
     const char *opened = hle_fd_guest_path(A0);
     if (opened) return load_module_by_guest_path(opened, A2);
     fprintf(stderr, "GUEST_MODULE_BOUNDARY: guest-module-descriptor-unrecorded fd=0x%x: no "
@@ -2683,17 +2678,19 @@ static uint32_t h_LoadModuleBufferUsbWlan(CpuState *s) {
                      "bytes the buffer holds\n", api);
     }
     /* The runtime's arena starts at address 0, so NULL is told apart here. */
-    if (sched_is_intr_context()) return module_load_error(api, SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
-    if ((size != 0u && buf == 0u) || !module_user_buffer(buf, size))
-        return module_load_error(api, SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR);
+    uint32_t error = module_load_call_error(
+        api, (size == 0u || buf != 0u) && module_user_buffer(buf, size), option);
+    if (error) return error;
     char name[40], digest[65], detail[192];
     snprintf(name, sizeof(name), "buffer@0x%08x", buf);
     GuestModuleLoadOption opt;
-    uint32_t error = check_guest_module_option(name, option, &opt);
-    if (error) return module_load_error(api, error);
-    if (!size) return guest_module_boundary("guest-module-input-unreadable", name, "the buffer is empty");
-    unsigned char *bytes = malloc(size);
-    if (!bytes) return module_load_error(api, SCE_KERNEL_ERROR_NO_MEMORY);
+    error = check_guest_module_option(name, option, &opt);
+    if (error) return error;
+    unsigned char *bytes = size ? (unsigned char *)malloc(size) : NULL;
+    if (!bytes)
+        return guest_module_boundary("guest-module-input-unreadable", name,
+                                     size ? "the host has no memory for the buffer's bytes"
+                                          : "the buffer is empty");
     if (!sr_guest_copy_in(bytes, buf, size)) {
         free(bytes);
         return module_load_error(api, SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR);

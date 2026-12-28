@@ -55,7 +55,6 @@ instrumentation is this test's protection against the historical RAM runaway."
 #endif
 #define HLE_BUILD_ROOT SR_SELFTEST_BUILD_ROOT
 
-#include <limits.h>
 #include "ge_shared.h"
 #include "ge_capture.h"      /* the capture a texture decode must tell */
 #include "gpu_sdl3vk/ge_gpu.h"   /* GeGpuFbDescriptor: header-only, no Vulkan */
@@ -4320,48 +4319,95 @@ void sr_hle_test_var_reset(void);
 const char *sr_hle_test_var_import_add(const SrVarImport *, uint32_t, uint32_t);
 const char *sr_hle_test_var_export_add(const char *, uint32_t, uint32_t, uint32_t);
 
+/* The variable linker's tables are the runtime's own limit, which a load refuses by name and never
+ * as the PSP's out-of-memory (#4614). The refused load leaves no module, image, memory or link
+ * behind. MUTANT: count the exports while they are published -- the refused copy stays bound. */
 static void test_module_link_limits(const char *path, const char *guest) {
+    extern uint32_t sr_hle_test_partition_heap_ptr(void);
     static const SrVarImport imp = {"Waiting", 1u, NULL, 0u};
+    const char *out;
     sr_hle_test_var_reset();
     sr_module_code_register(&s_rt_alpha_code);
     expect(write_runtime_module_prx(path, 1u) &&
                rt_patch_module(path, RT_LIBENT + 24u, 0x0104u) &&
                rt_patch_module(path, RT_LIBENT + 26u, 0u) &&
                runtime_module_identity(path, &s_rt_alpha_code),
-           "link limits: export one variable instead of a function");
+           "link limits: the module exports one variable instead of a function");
     const uint32_t size = rt_buffer_fill(path);
-    CpuState cpu = {0};
-    title_hle_write_cstr(RT_PATH_ADDR, guest);
-    cpu.r[4] = RT_PATH_ADDR | 0x80000000u;
-    expect(sr_hle_test_load_module(&cpu) == SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR,
-           "module file: a kernel alias cannot name a user path");
+    const uint32_t heap = sr_hle_test_partition_heap_ptr();
     unsigned i = 0;
     while (i < 4096 && !sr_hle_test_var_import_add(&imp, 0u, 1u)) i++;
-    expect(i == 4096, "link limits: fill imports");
+    expect(i == 4096, "link limits: every import slot is taken");
     s_rt_alpha_code.var_imports = &imp;
     s_rt_alpha_code.nvar_imports = 1;
-    expect(rt_load(guest, 0u) == SCE_KERNEL_ERROR_NO_MEMORY && !sr_hle_test_module_count(),
-           "link limits: import capacity returns NO_MEMORY");
+    rt_capture_begin();
+    uint32_t refused = rt_load(guest, 0u);
+    out = rt_capture_end();
+    expect(refused == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               strstr(out, "guest-module-variable-import-refused module=rt-alpha.prx") != NULL &&
+               sr_hle_test_module_count() == 0u && sr_hle_test_partition_heap_ptr() == heap,
+           "link limits: a module whose imports do not fit is refused by name");
     s_rt_alpha_code.nvar_imports = 0;
     s_rt_alpha_code.var_imports = NULL;
     sr_hle_test_var_reset();
     i = 0;
     while (i < 1023 && !sr_hle_test_var_export_add("Full", i, 4u, 1u)) i++;
-    expect(i == 1023, "link limits: leave one export slot");
+    expect(i == 1023, "link limits: one export slot is left");
     uint32_t one = rt_load(guest, 0u);
     uint32_t image = rt_twin_image_of(one);
-    expect(image && rt_buffer_load(size, RT_BUFFER_ADDR, 0u) == SCE_KERNEL_ERROR_NO_MEMORY &&
+    rt_capture_begin();
+    refused = rt_buffer_load(size, RT_BUFFER_ADDR, 0u);
+    out = rt_capture_end();
+    expect(image != 0u && refused == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               strstr(out, "guest-module-variable-export-refused module=rt-alpha.prx: it exports 1 "
+                           "variables, and the linker has room for 0") != NULL &&
                sr_hle_test_image_count() == 1u && sr_hle_test_module_count() == 1u &&
                sr_lookup(image + RT_QUERY) == rt_alpha_query,
-           "link limits: refusal preserves the first copy and publishes nothing");
+           "link limits: a second copy that does not fit is refused by name, and the first stays");
     expect(rt_lifecycle(sr_hle_test_unload_module, one, 0u, 0u, 0u) == one,
-           "link limits: unload the owner");
+           "link limits: the first copy unloads");
     uint32_t two = rt_buffer_load(size, RT_BUFFER_ADDR, 0u);
     expect(two != one && rt_twin_image_of(two) == image &&
                rt_lifecycle(sr_hle_test_unload_module, two, 0u, 0u, 0u) == two,
-           "link limits: a retry reuses both image and export slot");
+           "link limits: a later load takes the released image and export slot");
     sr_hle_test_var_reset();
+
+    /* An export entry with no NID names nothing to link; the module loads without it.
+     * MUTANT: treat it as a failed registration -- the load is refused. */
+    expect(write_runtime_module_prx(path, 1u) && rt_patch_module(path, RT_LIB_TABLE, 0u) &&
+               rt_patch_module(path, RT_LIB_TABLE + 2u, 0u) &&
+               runtime_module_identity(path, &s_rt_alpha_code),
+           "link limits: the module's one export has no NID");
+    one = rt_load(guest, 0u);
+    expect(one != 0u && (one & 0x80000000u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, one, 0u, 0u, 0u) == one,
+           "link limits: a module with an empty export entry loads and unloads");
     sr_module_code_reset();
+}
+
+/* What sceKernelLoadModule refuses before it opens the file, in uOFW's order (loadModule.c):
+ * the caller's pointer, then the option. The order shows where two of them are wrong at once.
+ * MUTANT: check the option after the file -- a missing file with a bad option is NOFILE. */
+static void test_module_load_call_order(void) {
+    static const char missing[] = "ms0:/NKRT/MISSING.PRX";
+    CpuState cpu;
+    sr_hle_test_set_compiled_sdk_version(0x02080000u);
+    MEM_W32(RT_OPTION_ADDR, 4u);
+    const uint32_t plain = rt_load(missing, 0u);
+    expect((plain & 0x80000000u) != 0u && plain != SCE_KERNEL_ERROR_ILLEGAL_SIZE &&
+               rt_load(missing, RT_OPTION_ADDR) == SCE_KERNEL_ERROR_ILLEGAL_SIZE,
+           "module load order: a bad option is refused before the file is looked up");
+    static const uint32_t paths[] = {0u, RT_PATH_ADDR | 0x80000000u, SR_GUEST_RAM_END};
+    int refused = 1;
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = paths[i];
+        cpu.r[6] = i < 2u ? RT_OPTION_ADDR : 0u;
+        if (sr_hle_test_load_module(&cpu) != SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR) refused = 0;
+    }
+    expect(refused, "module load order: a NULL path, its kernel alias and an unreadable one are "
+                    "illegal addresses, before the option is looked at");
+    sr_hle_test_set_compiled_sdk_version(0u);
 }
 
 static void test_runtime_placed_modules(void) {
@@ -5217,7 +5263,7 @@ static void test_runtime_placed_modules(void) {
             (void)sr_syscall(&cpu, 0xb6d61d02u);           /* sceKernelFreePartitionMemory */
         }
 
-        /* With every partition block record live, the loader returns NO_MEMORY for either
+        /* With every partition block record live, the loader stops the run by name for either
          * kind of module, and places nothing (#4729). */
         static uint32_t fill[4096];
         int nfill = 0;
@@ -5238,11 +5284,14 @@ static void test_runtime_placed_modules(void) {
             memset(&cpu, 0, sizeof(cpu));
             cpu.r[4] = RT_PATH_ADDR;
             rt_capture_begin();
-            refused = sr_hle_test_load_module(&cpu);               /* sceKernelLoadModule */
+            refused = sr_hle_test_load_module(&cpu);
             out = rt_capture_end();
-            expect(refused == SCE_KERNEL_ERROR_NO_MEMORY && sr_hle_test_unmodelled_stops() == stops &&
+            expect(refused >= 0x80000000u && sr_hle_test_unmodelled_stops() == stops + 1u &&
+                       strstr(out, "UNSUPPORTED_IMPORT: sceKernelLoadModule with 4096 partition "
+                                   "blocks live") != NULL &&
                        !sr_module_code_is_bound(full_code[i], NULL) && sr_hle_test_module_count() == 0u,
-                   "runtime placement: a full block table returns NO_MEMORY without stopping");
+                   i ? "runtime placement: past the block table a fixed-address load stops by name"
+                     : "runtime placement: past the block table a relocatable load stops by name");
         }
         for (int i = 0; i < nfill; i++) {
             memset(&cpu, 0, sizeof(cpu));
@@ -5280,6 +5329,7 @@ static void test_runtime_placed_modules(void) {
     test_runtime_placed_module_buffer(alpha_path, delta_path);
     test_runtime_placed_library_holder(alpha_guest, alpha_path);
     test_module_link_limits(alpha_path, alpha_guest);
+    test_module_load_call_order();
     test_runtime_placed_hle_shadow(alpha_guest, alpha_path);
     test_runtime_placed_start_thread_parameter(alpha_guest, alpha_path);
     test_runtime_placed_guest_owned_library();
@@ -5460,9 +5510,8 @@ static void test_prx_export_relocation_behavior(void) {
         expect(s_var_export_count == 1u, "variable export: re-registering a fixed image reuses its slot");
         for (unsigned n = 1; n < 1024; n++)
             (void)sr_hle_test_var_export_add("Full", n, 4u, 1u);
-        expect(sr_hle_test_register_prx_exports(path, base) == 2u &&
-                   sr_hle_test_register_prx_exports(path, base + 0x1000u) == UINT_MAX,
-               "variable export: only a new owner needs a free slot");
+        expect(sr_hle_test_register_prx_exports(path, base) == 2u,
+               "variable export: a fixed image registers once more while the table is full");
         int all_linked = 1;
         for (i = 0; i < 5; i++) all_linked &= MEM_R32(SITES + 4u * (uint32_t)i) == linked[i];
         expect(all_linked, "variable export: the export parser registers the module's variable "
