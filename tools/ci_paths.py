@@ -638,6 +638,24 @@ def _tools_module_path(name: str) -> str | None:
     return None
 
 
+def _tool_imports(source: Path) -> Iterable[str]:
+    """Resolve script and package imports to names directly under tools/."""
+    depth = len(source.relative_to(ROOT / "tools").parts)
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield alias.name.removeprefix("tools.").split(".", 1)[0]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level and node.level != depth:
+                continue  # Imports within a package are covered by scanning the whole package.
+            if not node.module or (not node.level and node.module == "tools"):
+                yield from (alias.name for alias in node.names)
+            else:
+                module = node.module if node.level else node.module.removeprefix("tools.")
+                yield module.split(".", 1)[0]
+
+
 @lru_cache(maxsize=1)
 def _native_tool_import_closure() -> frozenset[str] | None:
     """The tools modules ``_NATIVE_TOOL_ROOTS`` load, or None when unreadable.
@@ -657,16 +675,9 @@ def _native_tool_import_closure() -> frozenset[str] | None:
                 continue
             found.add(path)
             sources = sorted((ROOT / path).rglob("*.py")) if path.endswith("/") else [ROOT / path]
-            trees = [ast.parse(source.read_text(encoding="utf-8"), filename=str(source)) for source in sources]
-            for node in (node for tree in trees for node in ast.walk(tree)):
-                if isinstance(node, ast.Import):
-                    names = [alias.name for alias in node.names]
-                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                    names = [node.module]
-                else:
-                    continue
-                for module in names:
-                    target = _tools_module_path(module.split(".", 1)[0])
+            for source in sources:
+                for module in _tool_imports(source):
+                    target = _tools_module_path(module)
                     if target is not None and target not in found:
                         pending.append(target)
     except (OSError, SyntaxError, UnicodeDecodeError, ValueError):

@@ -186,6 +186,35 @@ class InstallTests(unittest.TestCase):
         self.assertEqual((dest / "bin" / "nakagawa_player.exe").read_bytes(), b"player v2")
         self.assertFalse((dest / "bin.old").exists())
 
+    def test_a_failed_marker_replacement_removes_an_icon_that_was_absent(self):
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        icon = dest / "nakagawa.ico"
+        icon.unlink()
+        with _failing_moves(lambda source, target: _staged(source) and target.name == stage_install.MARKER), \
+                self.assertRaisesRegex(stage_install.InstallError, "INSTALL_IN_USE"):
+            stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertFalse(icon.exists())
+
+    def test_a_blocked_icon_restore_keeps_the_previous_icon_for_retry(self):
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        icon = dest / "nakagawa.ico"
+        icon.write_bytes(b"previous icon")
+        old = dest / "nakagawa.ico.old"
+
+        def blocked(source, target):
+            return target.name == stage_install.MARKER or source == old
+
+        with _failing_moves(blocked), self.assertRaisesRegex(stage_install.InstallError, "INSTALL_OLD_COPY_MOVED"):
+            stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertEqual(old.read_bytes(), b"previous icon")
+        with _failing_moves(lambda source, target: target.name == stage_install.MARKER), \
+                self.assertRaisesRegex(stage_install.InstallError, "INSTALL_IN_USE"):
+            stage_install.stage_install(dest, self.player, repo=self.repo, stage_dlls=_fake_stager)
+        self.assertEqual(icon.read_bytes(), b"previous icon")
+        self.assertFalse(old.exists())
+
     def test_a_first_install_interrupted_between_its_swaps_stays_owned(self):
         """A fresh folder that got its new bin/ but not source/ can still be staged again or uninstalled."""
         dest = self.root / "install"
@@ -1626,6 +1655,7 @@ class LinuxInstallTests(unittest.TestCase):
         (dest / "bin" / "data").mkdir()
         (dest / "bin" / "data" / "save.sav").write_bytes(b"save")
         (dest / "bin" / "portable.txt").write_bytes(b"")
+        (dest / "nakagawa.ico").write_bytes(b"previous icon")
         before, entry = self._tree(dest), self._entry().read_bytes()
         self.player = self.player.rename(self.root / "example-player")
         player_v2 = self.player.read_bytes() + b"v2"
@@ -1642,6 +1672,7 @@ class LinuxInstallTests(unittest.TestCase):
             "portable.txt": lambda source, target: source.name == "portable.txt" and target.parent.name == "bin",
             "icon": lambda source, target: _staged(source) and target.name == "nakagawa.ico",
             "marker": lambda source, target: _staged(source) and target.name == stage_install.MARKER,
+            "icon to backup": lambda source, target: target.name == "nakagawa.ico.old",
         }
         for name, blocked in steps.items():
             with self.subTest(step=name):
@@ -1659,6 +1690,8 @@ class LinuxInstallTests(unittest.TestCase):
                                   or path.name.endswith(".old")], [])
         self.assertEqual(self._stage_main(dest, "--desktop-shortcut")[0], 0)
         self.assertEqual((dest / "bin" / "example-player").read_bytes(), player_v2)
+        self.assertEqual((dest / "nakagawa.ico").read_bytes(), stage_install.app_icon())
+        self.assertFalse((dest / "nakagawa.ico.old").exists())
         self.assertEqual((dest / "source" / "tools" / "nk_cli.py").read_text(encoding="utf-8"), "print('v2')\n")
         self.assertEqual((dest / "bin" / "data" / "save.sav").read_bytes(), b"save")
         self.assertFalse((dest / "bin.old").exists() or (dest / "source.old").exists())

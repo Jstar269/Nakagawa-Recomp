@@ -8741,6 +8741,7 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
         "head_repository": {"full_name": "O/R", "name": "R", "owner": {"login": "O"}},
     }
     PULL: ClassVar[dict[str, Any]] = {
+        "created_at": "2026-12-22T20:33:20Z",
         "number": 7, "state": "open", "closed_at": None, "merge_commit_sha": "c" * 40,
         "head": {"sha": WAKE_HEAD, "ref": "batch/desk-1", "repo": {"full_name": "O/R"}},
         "base": {"sha": "b" * 40, "ref": "main", "repo": {"full_name": "O/R"}},
@@ -8805,11 +8806,18 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
         """#5781 is about a pull request that closed or moved on, and nothing else: a run of no pull request, bad
         input, an API error and a dispatch that names a closed pull request must fail as before."""
         closed: dict[str, Any] = self.PULL | {"state": "closed", "closed_at": "2026-12-22T20:42:30Z"}
+        later = self.PULL | {"created_at": "2026-12-22T20:33:21Z"}
+        moved = self.PULL | {"head": self.PULL["head"] | {"sha": self.OTHER_HEAD}}
         dispatch: dict[str, object] = {"event": "workflow_dispatch", "payload": {"inputs": {"pull_request_number": 7}}}
         unmapped = "does not map to exactly one open PR"
         source = "did not identify an exact source repository, branch, and head SHA"
         broken: dict[str, tuple[dict[str, object], str]] = {
             "no pull request": (self._wake_case(), unmapped),
+            "later at the same commit": (self._wake_case(listed=[later], get=later), unmapped),
+            "later at another commit": (self._wake_case(known=[later | {"head": moved["head"]}]), unmapped),
+            "opened and closed later": (self._wake_case(known=[closed | {"created_at": later["created_at"]}]), unmapped),
+            "unknown opening time": (self._wake_case(known=[closed | {"created_at": None}]), unmapped),
+            "unknown wake time with a moved head": (self._wake_case(known=[moved], run={"created_at": None}), unmapped),
             "only one that closed before the wake": (
                 self._wake_case(known=[closed | {"closed_at": "2026-12-22T20:33:19Z"}]), unmapped),
             "another repository's branch of that name": (
