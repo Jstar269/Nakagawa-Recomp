@@ -74,14 +74,13 @@ static const char *remove_choice_note(NkUi *ui, const PlayerUiRemoveModel *model
 }
 
 /* The card while the removal runs (#5531): what goes, how far it is, and both buttons off. */
-static void remove_running(NkUi *ui, const PlayerUiRemoveModel *model) {
+static void remove_running(NkUi *ui, const PlayerUiRemoveModel *model, float inner) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
     char text[320];
     (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_RUNNING_FORMAT),
                    safe_text(model->title, NK_UI_STR(REMOVE_GAME_FALLBACK)));
-    nk_ui_text_role(ui, FLOW_ID_TITLE, nk_ui_frame_text(ui, text), NK_UI_TYPE_TITLE,
-                    theme->paper);
+    scr_flow_title(ui, text, inner);
     nk_ui_text_role(ui, FLOW_ID_LEAD, safe_text(model->progress, NK_UI_STR(REMOVE_RUNNING_START)),
                     NK_UI_TYPE_BODY, theme->paper);
     nk_ui_text_role(ui, FLOW_ID_DETAILS, NK_UI_STR(REMOVE_RUNNING_NOTE), NK_UI_TYPE_BODY_S,
@@ -171,12 +170,11 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(REMOVE_HEADING), theme->warning);
     if (model->removing) {
-        remove_running(ui, model);
+        remove_running(ui, model, inner);
         return result;
     }
     (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_CONFIRM_FORMAT), safe_text(model->title, NK_UI_STR(REMOVE_GAME_FALLBACK)));
-    nk_ui_text_role(ui, FLOW_ID_TITLE, nk_ui_frame_text(ui, text), NK_UI_TYPE_TITLE,
-                    theme->paper);
+    scr_flow_title(ui, text, inner);
     /* Another image has this disc ID (#4415): which one leaves the library. */
     if (model->image_label != NULL && model->image_label[0] != '\0') {
         char image_text[NK_MAX_PATH + sizeof(NK_UI_STR(REMOVE_IMAGE_FORMAT))];
@@ -344,8 +342,7 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                            640.0f);
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(REMOVE_SAVES_HEADING), theme->accent_dark);
-    nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)), NK_UI_TYPE_TITLE,
-                    theme->paper);
+    scr_flow_title(ui, safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)), inner);
     if (model->saves_part_unread) {
         (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(REMOVE_SAVES_PART_UNREAD));
     } else if (model->has_saves) {
@@ -664,8 +661,7 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
                            640.0f);
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(REMOVE_STEAM_ADD), theme->accent_dark);
-    nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)), NK_UI_TYPE_TITLE,
-                    theme->paper);
+    scr_flow_title(ui, safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)), inner);
     nk_ui_text_role(ui, FLOW_ID_LEAD,
                     NK_UI_STR(REMOVE_STEAM_ADD_NOTE),
                     NK_UI_TYPE_BODY_S, theme->muted);
@@ -742,6 +738,10 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
                         ? NK_UI_STR(REMOVE_STEAM_PORTABLE_NOTE)
                         : NK_UI_STR(REMOVE_STEAM_EXIT_NOTE),
                     NK_UI_TYPE_BODY_S, theme->muted);
+    if (model->achievements) {
+        nk_ui_text_role(ui, FLOW_ID_NOTICE, NK_UI_STR(REMOVE_STEAM_ACHIEVEMENTS_NOTE),
+                        NK_UI_TYPE_BODY_S, theme->warning);
+    }
     if (scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                      NK_UI_SPACE_3);
@@ -914,8 +914,7 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
         scr_flow_end(ui, "", prompts, 3u);
         return result;
     }
-    nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)),
-                    NK_UI_TYPE_TITLE, theme->paper);
+    scr_flow_title(ui, safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)), inner);
     if (model->stage == PLAYER_UI_ANDROID_READY) {
         /* Once built, the result card leads, so its copy steps are on screen at the largest
            text size too; what Build does is no longer the news. */
@@ -961,10 +960,11 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
         nk_ui_text_role(ui, FLOW_ID_STATUS, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
                         note_rgba(theme, PLAYER_UI_NOTE_WARNING));
         if (model->log_path != NULL && model->log_path[0] != '\0') {
+            /* The path breaks across lines, so the log's own name is always there. */
+            const NkUiTextStyle log = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
             (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_ANDROID_LOG_FORMAT),
                            model->log_path);
-            nk_ui_text_role(ui, FLOW_ID_DETAILS, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
-                            theme->muted);
+            nk_ui_text(ui, FLOW_ID_DETAILS, nk_ui_text_break(ui, text, &log, inner), &log);
         }
     }
     const bool foot = scr_flow_foot(ui);
@@ -1117,8 +1117,7 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
     body = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
     text_width = inner - 2.0f * 14.0f;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(REMOVE_CHEATS_HEADING), theme->accent_dark);
-    nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)),
-                    NK_UI_TYPE_TITLE, theme->paper);
+    scr_flow_title(ui, safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)), inner);
     if (model->lead != NULL && model->lead[0] != '\0') {
         nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_text_break(ui, model->lead, &body, inner), NK_UI_TYPE_BODY_S,
                         theme->muted);

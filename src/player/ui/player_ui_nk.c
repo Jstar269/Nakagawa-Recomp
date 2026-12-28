@@ -412,7 +412,7 @@ struct PlayerUiNk {
        and not each frame, since they read the saves. */
     char saves_bring_in_question[NK_MAX_PATH + 160];
     char saves_bring_in_note[320];
-    char saves_bring_in_problem[160];
+    char saves_bring_in_problem[256];
     char saves_status[NK_MAX_PATH + 200];
     PlayerUiNoteKind saves_status_kind;
     /* Cheats (#2639): the title the panel is for, its list (cheat_db.h), the page shown and
@@ -1769,7 +1769,10 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.discord_available = nk_discord_available();
     model.build_unavailable = !title_page_can_build_here(model.host);
     switch (app->active_view) {
-        case VIEW_ONLINE_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE; break;
+        case VIEW_ONLINE_SETTINGS:
+            model.page = app->achievements_sign_out_asked
+                ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_OUT : PLAYER_UI_SETTINGS_PAGE_ONLINE;
+            break;
         case VIEW_CHEAT_DB:
         case VIEW_CHEAT_DB_BUSY: model.page = PLAYER_UI_SETTINGS_PAGE_CHEAT_DB; break;
         case VIEW_CHEAT_DB_CONFIRM: model.page = PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM; break;
@@ -1999,6 +2002,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         player_ui_local_play_fill(player, app, &model);
     }
     model.download_cover_art = app->settings.download_cover_art;
+    model.cover_art_available = app->cover_art_available;
     /* RetroAchievements (#1316) is on the Online and developer page. */
     model.achievements_enabled = app->settings.achievements_enabled;
     model.achievements_available = app->achievements_store_available;
@@ -2009,6 +2013,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.achievements_username = player->ra_form.username;
     model.achievements_password_chars = player_ui_sign_in_password_chars(&player->ra_form);
     model.achievements_sign_in_pending = app->achievements_sign_in_pending;
+    model.achievements_unsent = app->achievements_unsent;
     /* Cheats turn achievements off for every game, so this page says so too
        (player_app_achievements_block; the title page adds the 60 FPS package). */
     if (model.achievements_enabled) {
@@ -2069,14 +2074,17 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.build_stopping = player_app_build_stopping_text(app);
     model.reset_waiting = app->request_factory_reset;
     model.share_system_libraries = app->settings.share_system_libraries;
-    /* A warning about the settings file or the launcher window shows on every Settings page,
-       since none of them saves while it stands (#4763). What Clear, Remove or Refresh just did
-       comes first, on the page that has those buttons, and goes when the player leaves it. */
-    if (app->settings_notice[0] != '\0') model.notice = app->settings_notice;
+    /* A warning about the settings file or the launcher window shows on every Settings page
+       (#4763), and so do settings that could not be saved (#5585). What Clear, Remove or
+       Refresh just did comes first, on the page that has those buttons, and goes when the
+       player leaves it. */
+    static char warnings[PLAYER_SETTINGS_NOTICES_MAX];
+    player_app_settings_notices_join(app, warnings, sizeof(warnings));
+    if (warnings[0] != '\0') model.notice = warnings;
     if (model.page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE && app->settings_result[0] != '\0') {
-        static char shown[sizeof(app->settings_result) + sizeof(app->settings_notice) + 2];
+        static char shown[sizeof(app->settings_result) + sizeof(warnings) + 2];
         snprintf(shown, sizeof(shown), "%s%s%s", app->settings_result,
-                 app->settings_notice[0] != '\0' ? " " : "", app->settings_notice);
+                 warnings[0] != '\0' ? " " : "", warnings);
         model.notice = shown;
     }
     /* The graphics preset's note (#2150) says where it applies, on the page that has its row:
@@ -2116,7 +2124,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     if (model.page == PLAYER_UI_SETTINGS_PAGE_MAIN) {
         /* The main page's notice (a settings-file warning, #4763), printed when it changes. */
-        static char reported[sizeof(app->settings_notice)];
+        static char reported[sizeof(warnings)];
         const char *line = model.notice != NULL ? model.notice : "";
         if (strcmp(reported, line) != 0) {
             snprintf(reported, sizeof(reported), "%s", line);
@@ -2886,6 +2894,7 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
                     ? PLAYER_UI_CONTROLLER_AIM_SCREEN
                     : (unsigned)CALIBRATION_STAGE_INACTIVE;
             break;
+        case VIEW_ONLINE_SETTINGS: screen += app->achievements_sign_out_asked ? 1u : 0u; break;
         case VIEW_SETTINGS: screen += app->performance_page ? 1u : 0u; break;
         case VIEW_UPDATES: screen += (unsigned)app->update.phase; break;
         case VIEW_PROBLEM_REPORT: screen += (unsigned)app->report.phase; break;
@@ -3017,8 +3026,13 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 break;
             case VIEW_ONLINE_SETTINGS:
                 /* Developer mode is the first row. Coming back from the Online play
-                   page returns to its row. */
-                if (player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
+                   page returns to its row. The sign-out question starts on its safe answer
+                   and returns to the account's row. */
+                if (app->achievements_sign_out_asked) {
+                    focus = PLAYER_UI_ID_ACHIEVEMENTS_STAY;
+                } else if (player->flow_screen == screen + 1u) {
+                    focus = PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT;
+                } else if (player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
                     focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
                 } else if (player->last_view == VIEW_CHEAT_DB ||
                            player->last_view == VIEW_CHEAT_DB_BUSY) {
@@ -3573,9 +3587,10 @@ static void player_ui_saves_reload(PlayerUiNk *player, PlayerApp *app, int index
                                   sizeof(player->saves_bring_in_note));
     if (offer != NK_MEMSTICK_COLLISION_COPIED && offer != NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED &&
         offer != NK_MEMSTICK_COLLISION_INVALID) {
-        (void)snprintf(player->saves_bring_in_problem, sizeof(player->saves_bring_in_problem),
-                       NK_UI_STR(REMOVE_SAVES_BRING_IN_INSPECT_FAILED),
-                       nk_memstick_bring_in_result_code(offer));
+        player_bring_in_problem(nk_platform_host_kind(), offer, true,
+                                player->saves_bring_in_problem,
+                                sizeof(player->saves_bring_in_problem));
+        fprintf(stderr, "SAVES_BRING_IN_CHECK %s\n", nk_memstick_bring_in_result_code(offer));
     }
     player->saves_list_count = player_app_list_save_backups(
         app, index, player->saves_list, PLAYER_UI_SAVES_LIST_CAP, &player->saves_total);
@@ -4048,11 +4063,8 @@ static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int ind
         else
             (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BRING_IN_DONE), selected.name);
         player_ui_saves_status(player, PLAYER_UI_NOTE_DONE, text);
-    } else if (result == NK_MEMSTICK_COLLISION_STICK_IN_USE) {
-        player_ui_saves_status(player, PLAYER_UI_NOTE_WARNING, NK_UI_STR(REMOVE_SAVES_BRING_IN_BUSY));
     } else {
-        (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BRING_IN_FAILED),
-                       nk_memstick_bring_in_result_code(result));
+        player_bring_in_problem(nk_platform_host_kind(), result, false, text, sizeof(text));
         player_ui_saves_status(player, PLAYER_UI_NOTE_WARNING, text);
     }
     fprintf(stderr, "SAVES_BRING_IN %s: %s\n", nk_memstick_bring_in_result_code(result),
@@ -5274,8 +5286,12 @@ static NkInboxCopy player_ui_inbox_copy(const PlayerUiNk *player, const GameReco
                                         bool import_ready) {
     if (import_ready) return NK_INBOX_READY;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-    /* The regression run's Android page: its stand-in import folder is empty. */
-    if (getenv("NK_UI_TEST_ANDROID_TITLE")) return NK_INBOX_EMPTY;
+    /* The regression run's Android page: its import folder is the one NK_UI_TEST_ANDROID_INBOX
+       names, read as the worker reads the app's, or an empty stand-in. */
+    if (getenv("NK_UI_TEST_ANDROID_TITLE")) {
+        const char *inbox = getenv("NK_UI_TEST_ANDROID_INBOX");
+        return inbox ? nk_title_manifest_inspect_inbox(inbox, game->disc_id) : NK_INBOX_EMPTY;
+    }
 #endif
     if (!nk_platform_android_package_inbox()) return NK_INBOX_UNAVAILABLE;
     if (!player->inbox_check.checked_this_visit ||
@@ -5320,13 +5336,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     reason = player_app_runtime_package_reason(app, game);
     /* This title is the game being started or the one that runs now. A game
        whose window is not up yet is still starting. */
-    starting = game->disc_id[0] != '\0' &&
-        ((app->launch_pending &&
-          strcmp(app->launch_pending_disc_id, game->disc_id) == 0) ||
-         (app->is_game_running && !app->child_window_ready && !player_app_game_stopping(app) &&
-          strcmp(app->launch_session.disc_id, game->disc_id) == 0));
-    running = !starting && game->disc_id[0] != '\0' && app->is_game_running &&
-              strcmp(app->launch_session.disc_id, game->disc_id) == 0;
+    starting = player_app_game_is_starting(app, index);
+    running = player_app_game_is_running(app, index);
     player_library_status_text(package_ready, checking, check_failed,
                                game->assets_staged,
                                game->extracted_asset_count, reason,
@@ -5480,6 +5491,11 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         out->library_status_detail = n > 0 && (size_t)n < sizeof(player->status_text[index])
             ? player->status_text[index] : game->last_startup_stop;
     }
+    /* The other card's game uses this one's package and saves, which is why the buttons that
+       change them are off here too. */
+    if (on_title_page && player_app_other_image_is_live(app, index)) {
+        out->library_status_detail = NK_UI_STR(ADAPTER_TITLE_OTHER_RUNNING);
+    }
     out->art_kind = player_ui_art_kind(game);
     /* The showcase packages beside the player are the demos under TEST THIS
        PC. The --demo fixtures are the project's test programs, not a disc the
@@ -5508,6 +5524,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
        (player_ui_title_art), not for every title in the library. */
     out->icon = NULL;
     out->picture = NULL;
+    out->cover = NULL;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     if (strcmp(player->status_reported[index], out->library_status) != 0) {
         snprintf(player->status_reported[index], sizeof(player->status_reported[index]), "%s",
@@ -6759,11 +6776,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
             model.update_notice = player->update_notice;
         }
-        /* The content import notice first, then a failed automatic save backup (#3405), the
-           data folder notice (#324), the library file's notice, the one summary of files
-           dropped together (#2007), what the command line had that was ignored, the first move's
-           kept copies (#2744), the saves the last run's recovery refused (#4584) and the last
-           cancel (#4884), in that order (player_state.c). */
+        /* The content import notice first, then a failed automatic save backup (#3405), settings
+           that could not be saved (#5585), the data folder notice (#324), the library file's
+           notice, the one summary of files dropped together (#2007), what the command line had
+           that was ignored, the first move's kept copies (#2744), the saves the last run's
+           recovery refused (#4584) and the last cancel (#4884), in that order (player_state.c). */
         player_app_library_notices_join(app, player->library_notice, sizeof(player->library_notice));
         if (player->library_notice[0] != '\0') model.library_notice = player->library_notice;
         if (player_app_rebuild_banner_visible(app)) {
@@ -6771,7 +6788,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                                  sizeof(player->rebuild_notice),
                                                  &model.rebuild_notice_offers_all);
             model.rebuild_notice = player->rebuild_notice;
-            model.rebuild_notice_offers_queue = player_app_build_queue_has_waiting(app);
+            model.rebuild_notice_offers_queue = player_app_build_queue_offers_screen(app);
         }
         if (player_app_disc_check_line(app, player->verify_notice, sizeof(player->verify_notice),
                                        &model.verify_offers_cancel)) {
@@ -6875,6 +6892,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
             model.title = &player->titles[index];
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            {
+                /* Whether this page shows box art, and its package card's own line. */
+                static char reported[512];
+                char now[sizeof(reported)];
+                snprintf(now, sizeof(now), "%s cover=%d index=%d detail=%s", game->disc_id,
+                         model.title->cover != NULL ? 1 : 0, index,
+                         model.title->library_status_detail);
+                if (strcmp(now, reported) != 0) {
+                    snprintf(reported, sizeof(reported), "%s", now);
+                    printf("[PLAYER_UI_TEST] next_ui_title_page disc=%s\n", now);
+                }
+            }
+#endif
             {
                 const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
                 model.recorded_no_start =
@@ -7519,6 +7550,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.chosen = player->steam_chosen;
             model.command = player->steam_command;
             model.portable = player->steam_plan.portable;
+            model.achievements = player_app_achievements_need_play(app, index);
             model.blocked = player->steam_plan.ready ? NULL : player->steam_blocked;
             model.status = player->steam_status;
             model.status_kind = player->steam_status_kind;

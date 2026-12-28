@@ -1531,7 +1531,7 @@ static void player_apply_launcher_fullscreen(PlayerApp *app, SDL_Window *window,
         snprintf(app->settings_notice, sizeof(app->settings_notice),
                  "Could not change launcher fullscreen mode: %.72s",
                  SDL_GetError());
-        player_app_save_settings(app, NULL);
+        (void)player_app_persist_settings(app);
     }
 }
 
@@ -1679,6 +1679,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_achievements_card_not_now(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
         player_app_close_achievements_sign_in(app);
+    } else if (app->active_view == VIEW_ONLINE_SETTINGS && app->achievements_sign_out_asked) {
+        player_app_close_achievements_sign_out(app);
     } else if (app->active_view == VIEW_PREREQ_ABOUT) {
         player_app_close_notices(app);
     } else if ((app->active_view == VIEW_SETTINGS && app->performance_page) ||
@@ -1695,6 +1697,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_close_enhanced_page(app);
     } else if (app->active_view == VIEW_DEVELOPER_LOG) {
         player_app_close_developer_log(app);
+    } else if (app->active_view == VIEW_ERROR) {
+        player_app_error_back(app);
     } else if (!player_view_is_library(app->active_view)) {
         player_app_set_view(app, VIEW_LIBRARY);
     } else if (from_keyboard) {
@@ -3673,7 +3677,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
             break;
         case PLAYER_UI_SETTINGS_DONE:
-            player_app_save_settings(app, NULL);
+            (void)player_app_persist_settings(app);
             player_app_set_view(app, VIEW_LIBRARY);
             break;
         case PLAYER_UI_SETTINGS_BACK:
@@ -3993,7 +3997,9 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_AGREE ||
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_NOT_NOW ||
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT ||
-            op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL) {
+            op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL ||
+            op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM ||
+            op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY) {
             player_achievements_settings_action(run, op);
         } else {
             /* The page measures the folder this deletes. */
@@ -4056,11 +4062,13 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         PlayerUiRebuildOp op = (PlayerUiRebuildOp)action->primary;
         if (action->choice_index == 1) {
             if (op == PLAYER_UI_REBUILD_ALL) {
-                (void)player_app_rebuild_packages(app, NULL);
+                (void)player_app_rebuild_packages(app, NULL, NULL);
             } else if (op == PLAYER_UI_REBUILD_NOW && player_app_rebuild_reminder_visible(app)) {
-                (void)player_app_rebuild_packages(app, app->outdated.reminder_game.disc_id);
+                (void)player_app_rebuild_packages(app, app->outdated.reminder_game.disc_id,
+                                                   app->outdated.reminder_game.iso_path);
             } else if (op == PLAYER_UI_REBUILD_TITLE && action->title_index < (size_t)app->game_count) {
-                (void)player_app_rebuild_packages(app, app->games[action->title_index].disc_id);
+                (void)player_app_rebuild_packages(app, app->games[action->title_index].disc_id,
+                                                   app->games[action->title_index].iso_path);
             }
             return;
         }
@@ -4215,10 +4223,11 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         if (app->launch_pending && app->stick_move_active) app->stick_move_cancel_requested = true;
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_ERROR_RETRY && player_app_open_error_folder(app)) return;
     if (action->kind == PLAYER_UI_ACTION_ERROR_RETRY) {
-        /* Restart game or Try again: the same launch and build the Library
-           runs. A game that has left the library returns there. */
-        if (!player_app_retry_from_error(app)) player_app_set_view(app, VIEW_LIBRARY);
+        /* Restart game or Try again: the same launch and build the Library runs. What it
+           shows stays: a new card, or the one that says the game has left the library. */
+        (void)player_app_retry_from_error(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_COPY) {
@@ -4290,7 +4299,9 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
 
 /* nk_ui draws the frame at the window's real size, from the output's pixels. */
 static bool player_run_sign_in_pending(const PlayerRun *run);
+static size_t player_run_unsent_unlocks(const PlayerRun *run);
 static bool player_run_window_seen(const PlayerRun *run);
+static void player_run_ask_cover_art(PlayerRun *run);
 
 static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerApp *app,
                                     SDL_Renderer *renderer, SDL_Window *window) {
@@ -4298,6 +4309,9 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
     player_ui_nk_set_window_seen(next_ui, player_run_window_seen(run));
     /* The sign-in form's SIGN IN waits while a sign-in is on its way (#1316). */
     app->achievements_sign_in_pending = player_run_sign_in_pending(run);
+    player_run_ask_cover_art(run);
+    if (app->achievements_sign_out_asked)
+        player_app_refresh_achievements_sign_out(app, player_run_unsent_unlocks(run));
     bool drawn = player_ui_nk_view_active(next_ui, app) &&
                  player_ui_nk_render(next_ui, app, renderer, window, &action);
     /* An action the frame committed (its dialog already closed) runs even when
@@ -5596,6 +5610,7 @@ typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     char sha1[41];
     char crc32[9];
+    bool had_picture;       /* a refresh: a cover was there when the batch was made */
     NkCoverArtStatus status;
 } PlayerCoverArtWorkItem;
 
@@ -5626,7 +5641,26 @@ typedef struct {
     PlayerCoverArtJob *job;
     PlayerCoverArtJob *retired;
     SDL_Mutex *cache_mutex;
+    bool client_asked;
 } PlayerCoverArt;
+
+/* Whether this device can download covers, asked once, before the page with the switch draws
+   (#5663). The start asks only whether the build has a transport: on Linux the whole answer
+   loads the system's libcurl, which no start does. A download that finds none says so too
+   (player_cover_art_tick). */
+static void player_cover_art_ask_client(PlayerApp *app, PlayerCoverArt *cover_art) {
+    if (cover_art->client_asked || !app->cover_art_available ||
+        app->active_view != VIEW_ONLINE_SETTINGS) {
+        return;
+    }
+    cover_art->client_asked = true;
+    app->cover_art_available = player_ui_test_cover_art_transport() != NULL
+                                   ? !player_ui_test_cover_art_no_client()
+                                   : package_builder_can_download();
+    if (!app->cover_art_available) {
+        player_dev_log_add(app, "covers", "no HTTPS client on this device: covers can't download");
+    }
+}
 
 static void cover_art_cache_lock(void *context) {
     SDL_LockMutex((SDL_Mutex *)context);
@@ -5758,16 +5792,21 @@ static void player_cover_art_stop(PlayerApp *app, PlayerCoverArt *cover_art) {
     }
 }
 
-static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
+static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art, PlayerUiNk *next_ui) {
     if (!app || !cover_art) return;
     player_cover_art_reap(cover_art);
     if (!app->settings.download_cover_art) {
+        app->cover_art_refresh.active = false;
         player_cover_art_stop(app, cover_art);
         return;
     }
-    /* Performance mode ends a download under way; covers already here are still found below. */
+    /* Performance mode ends a download under way, and a refresh with it; covers already here
+       are still found below. */
     const bool downloads = player_app_cover_downloads_on(app);
-    if (!downloads) player_cover_art_stop(app, cover_art);
+    if (!downloads) {
+        app->cover_art_refresh.active = false;
+        player_cover_art_stop(app, cover_art);
+    }
     for (int g = 0; downloads && g < app->game_count; g++) {
         if (app->cover_art_state[g] == PLAYER_COVER_HELD) app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
     }
@@ -5775,6 +5814,7 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
     if (cover_art->job && SDL_GetAtomicInt(&cover_art->job->done) != 0) {
         PlayerCoverArtJob *job = cover_art->job;
         bool downloaded_any = false;
+        bool replaced_any = false;
         if (job->thread) {
             SDL_WaitThread(job->thread, NULL);
             job->thread = NULL;
@@ -5784,25 +5824,13 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
                 const PlayerCoverArtWorkItem *item = &job->items[i];
                 if (item->status == NK_COVER_ART_OK) {
                     downloaded_any = true;
-                } else if (item->status != NK_COVER_ART_CANCELLED) {
-                    /* Not requested again this session (a library sync resets
-                       cover_art_state); Refresh forgets it. */
-                    (void)nk_cover_art_misses_add(&app->cover_art_misses, item->sha1);
+                    if (item->had_picture) replaced_any = true;
                 }
-                for (int g = 0; g < app->game_count; g++) {
-                    if (strcmp(app->games[g].content_sha1, item->sha1) != 0) continue;
-                    if (item->status == NK_COVER_ART_OK) {
-                        app->cover_art_state[g] = PLAYER_COVER_CACHED;
-                    } else if (item->status == NK_COVER_ART_CANCELLED) {
-                        if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
-                            app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
-                        }
-                    } else if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
-                        app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
-                    }
-                }
+                player_app_cover_art_result(app, item->sha1, item->status, item->had_picture);
             }
             if (downloaded_any) player_app_request_storage_sizes(app, false, true);
+            /* A replaced cover has the same path: the library reads it again. */
+            if (replaced_any) player_ui_nk_invalidate_cover_art(next_ui);
         }
         free(job);
         cover_art->job = NULL;
@@ -5816,17 +5844,24 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
     for (int g = 0; g < app->game_count; g++) {
         const GameRecord *game = &app->games[g];
         if (game->disc_verification != NK_DISC_TIER_VERIFIED_RETAIL ||
-            game->content_sha1[0] == '\0' ||
-            app->cover_art_state[g] != PLAYER_COVER_UNCHECKED) {
+            game->content_sha1[0] == '\0') {
             continue;
         }
+        if (player_app_cover_art_refresh_due(app, game->content_sha1)) {
+            any_unchecked = true;
+            continue;
+        }
+        if (app->cover_art_state[g] != PLAYER_COVER_UNCHECKED) continue;
         if (nk_cover_art_misses_contains(&app->cover_art_misses, game->content_sha1)) {
             app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
             continue;
         }
         any_unchecked = true;
     }
-    if (!any_unchecked) return;
+    if (!any_unchecked) {
+        player_app_finish_cover_art_refresh(app);
+        return;
+    }
 
     /* Check the local cache once per disc and gather missing verified discs. */
     char data_root[NK_MAX_PATH];
@@ -5839,6 +5874,8 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
                 app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
             }
         }
+        app->cover_art_refresh.failed++;
+        player_app_finish_cover_art_refresh(app);
         return;
     }
 
@@ -5849,12 +5886,20 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
             game->content_sha1[0] == '\0') {
             continue;
         }
-        if (app->cover_art_state[g] != PLAYER_COVER_UNCHECKED) continue;
+        /* A refresh asks for every cover again and keeps showing the ones there. */
+        const bool refresh = player_app_cover_art_refresh_due(app, game->content_sha1);
+        if (app->cover_art_state[g] != PLAYER_COVER_UNCHECKED && !refresh) continue;
         char cache_path[NK_MAX_PATH];
-        if (nk_cover_art_cache_path(data_root, game->content_sha1,
-                                    cache_path, sizeof(cache_path)) &&
-            nk_platform_file_exists(cache_path)) {
+        const bool there = nk_cover_art_cache_path(data_root, game->content_sha1,
+                                                   cache_path, sizeof(cache_path)) &&
+                           nk_platform_file_exists(cache_path);
+        if (there) {
             app->cover_art_state[g] = PLAYER_COVER_CACHED;
+            if (!refresh || !app->cover_art_available) continue;
+        }
+        if (!app->cover_art_available) {
+            /* Where covers can't download, no request is made and no worker starts (#5663). */
+            app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
             continue;
         }
         if (!downloads) {
@@ -5880,18 +5925,22 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
                 break;
             }
         }
-        app->cover_art_state[g] = PLAYER_COVER_FETCHING;
+        if (!there) app->cover_art_state[g] = PLAYER_COVER_FETCHING;
         if (!seen && batch->count < PLAYER_COVER_ART_BATCH_MAX) {
             PlayerCoverArtWorkItem *slot = &batch->items[batch->count++];
             snprintf(slot->disc_id, sizeof(slot->disc_id), "%s", game->disc_id);
             snprintf(slot->sha1, sizeof(slot->sha1), "%s", game->content_sha1);
             snprintf(slot->crc32, sizeof(slot->crc32), "%s", game->content_crc32);
-        } else if (!seen) {
+            slot->had_picture = there;
+        } else if (!seen && !there) {
             app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
         }
     }
 
-    if (!batch) return;
+    if (!batch) {
+        player_app_finish_cover_art_refresh(app);
+        return;
+    }
     if (batch->count == 0u) {
         free(batch);
         return;
@@ -5904,7 +5953,12 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
         batch->thread = SDL_CreateThread(cover_art_thread_main, "nakagawa-cover-art", batch);
     }
     if (!batch->thread) {
-        /* No mutex or no thread: settle these discs until the next library sync. */
+        /* No mutex or no thread: settle these discs until the next library sync, and a
+           refresh for good. */
+        for (size_t i = 0u; app->cover_art_refresh.active && i < batch->count; i++) {
+            player_app_cover_art_result(app, batch->items[i].sha1, NK_COVER_ART_IO_ERROR,
+                                        batch->items[i].had_picture);
+        }
         for (int g = 0; g < app->game_count; g++) {
             if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
                 app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
@@ -6375,6 +6429,8 @@ static PlayerLaunchJob *player_launch_job_start(PlayerApp *app, int game_index,
     app->launch_pending = true;
     snprintf(app->launch_pending_disc_id, sizeof(app->launch_pending_disc_id), "%s",
              job->work.game.disc_id);
+    snprintf(app->launch_pending_iso_path, sizeof(app->launch_pending_iso_path), "%s",
+             job->work.game.iso_path);
     if (launcher_audio_closed) {
         player_launch_job_spawn(job, true);
     } else {
@@ -6397,6 +6453,7 @@ static PlayerLaunchJob *player_launch_job_poll(PlayerApp *app, PlayerLaunchJob *
                             "game started.\n", job->work.game.disc_id);
             app->launch_pending = false;
             app->launch_pending_disc_id[0] = '\0';
+            app->launch_pending_iso_path[0] = '\0';
             player_achievements_stop_channel(run);
             player_launch_work_release(&job->work);
             free(job);
@@ -6415,6 +6472,7 @@ static PlayerLaunchJob *player_launch_job_poll(PlayerApp *app, PlayerLaunchJob *
     if (job->thread) SDL_WaitThread(job->thread, NULL);
     app->launch_pending = false;
     app->launch_pending_disc_id[0] = '\0';
+    app->launch_pending_iso_path[0] = '\0';
     bool started = player_app_launch_finish(app, &job->work);
     if (!started) player_achievements_stop_channel(run);
     free(job);
@@ -6499,6 +6557,12 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
         return 5;
     }
     if (started) *started = true;
+    /* Only the launcher's own loop signs in and serves the game's frames (#5660). */
+    if (app->settings.achievements_enabled && player_app_achievements_need_play(app, game_index)) {
+        fprintf(stderr, "[PLAYER] RetroAchievements is off for this game: a game started from Steam "
+                        "or the command line has no achievements yet. To earn them, start it with "
+                        "Play in Nakagawa.\n");
+    }
     if (app->headless_accept_presented_frames > 0u) {
         uint32_t timeout_ms = app->headless_launch_timeout_ms > 0u
             ? app->headless_launch_timeout_ms : NK_HEADLESS_ACCEPTANCE_TIMEOUT_MS;
@@ -6998,15 +7062,15 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
 
     char python_path[NK_MAX_PATH];
     char cli_path[NK_MAX_PATH];
-    if (!package_builder_find_python_in_root(app->install_root, data_root, python_path,
-                                             sizeof(python_path))) {
-        player_app_prereq_fail(app, "PYTHON_NOT_FOUND",
-            "The downloaded Python isn't available. Download the build tools again.");
+    PackagePythonCheck python_check;
+    if (package_builder_check_python_in_root(app->install_root, data_root, python_path,
+                                             sizeof(python_path),
+                                             &python_check) != PACKAGE_PYTHON_OK) {
+        player_app_prereq_no_python(app, &python_check);
         return;
     }
     if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
-        player_app_prereq_fail(app, "CLI_NOT_FOUND",
-            "The packaged source/tools folder could not be located. Repair the release source folder, then retry.");
+        player_app_prereq_fail(app, "CLI_NOT_FOUND", NULL); /* its card has its own sentence */
         return;
     }
     /* The build tools' log goes to the one logs folder (#2003). */
@@ -8138,6 +8202,10 @@ static bool player_run_sign_in_pending(const PlayerRun *run) {
     return run != NULL && run->achievements_login_pending;
 }
 
+static size_t player_run_unsent_unlocks(const PlayerRun *run) {
+    return run != NULL ? nk_ach_pending_unlock_count(run->achievements) : 0u;
+}
+
 static void player_achievements_collect_events(PlayerRun *run) {
     if (!run || !run->achievements) return;
     PlayerApp *app = &run->app;
@@ -8665,6 +8733,10 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
         player_app_close_achievements_sign_in(app);
         return;
     }
+    if (op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY) {
+        player_app_close_achievements_sign_out(app);
+        return;
+    }
     if (op == PLAYER_UI_SETTINGS_TOGGLE_ACHIEVEMENTS && !app->settings.achievements_enabled) {
         /* Off: the consent card, the only way it turns on. Nothing is created or sent. */
         (void)player_app_open_achievements_card(app);
@@ -8687,6 +8759,9 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
                  "RetroAchievements is not available in a UI regression run.");
         return;
     }
+    /* Answered: whatever comes of it is said on the page under the question. */
+    if (op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM)
+        player_app_close_achievements_sign_out(app);
     if (app->launch_pending) {
         player_app_set_achievements_start_status(
             app, "Wait for the current launch before changing RetroAchievements.");
@@ -8734,6 +8809,11 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
         (void)player_achievements_submit_sign_in(run);
         break;
     case PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS:
+        /* Unlocks not sent yet go with the account, so it asks first (#5595). */
+        if (!player_app_ask_achievements_sign_out(app, player_run_unsent_unlocks(run)))
+            player_achievements_sign_out(run);
+        break;
+    case PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM:
         player_achievements_sign_out(run);
         break;
     default:
@@ -8758,6 +8838,9 @@ static void player_run_init(PlayerRun *run) {
         player_vulkan_missing(nk_platform_host_kind(), getenv("NK_ANDROID_VULKAN_1_1"));
     run->app.news_available = player_ui_test_news_transport() != NULL ||
                               package_builder_native_transport() != NULL;
+    run->app.cover_art_available = !player_ui_test_cover_art_no_transport() &&
+                                   (player_ui_test_cover_art_transport() != NULL ||
+                                    package_builder_native_transport() != NULL);
     snprintf(run->app.player_version, sizeof(run->app.player_version), "%s", NK_PLAYER_VERSION);
     player_note_data_layout(&run->app);
     const char *executable_directory = SDL_GetBasePath();
@@ -10271,6 +10354,10 @@ static void player_frame_begin(PlayerRun *run) {
     (void)input_settings_save_if_dirty(&app->input_settings);
 }
 
+static void player_run_ask_cover_art(PlayerRun *run) {
+    player_cover_art_ask_client(&run->app, &run->cover_art);
+}
+
 /* Whether the player can see the launcher's window now: minimised, hidden or covered is not
    seen. A run with no interactive window (a screenshot, a UI test) has a window no one looks
    at, kept hidden: it counts as seen unless its script minimised it (WINDOW_MINIMIZED). */
@@ -10710,22 +10797,17 @@ static void player_frame_requests(PlayerRun *run) {
     if (!app->request_factory_reset) start_disc_check_job(app, &run->disc_check_job);
 
     if (app->request_cover_art_refresh) {
-        /* Refresh never waits on this thread: it cancels the running batch,
-           hides cached covers, and deletes the cache on the first frame where
-           neither a cancelled batch is writing a PNG nor the disc-art worker
-           has a cover file open (Windows refuses to delete an open file). */
+        /* Refresh never waits on this thread: it cancels the running batch and starts over
+           with every cover, on the first frame where the disc-art worker has no cover file
+           open (Windows refuses to replace an open file). The covers there stay shown. */
         player_cover_art_retire(&run->cover_art);
-        memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
-        player_ui_nk_invalidate_cover_art(run->next_ui);
-        if (!player_ui_nk_cover_art_reading(run->next_ui) &&
-            player_cover_art_try_lock_cache(&run->cover_art)) {
+        if (!player_ui_nk_cover_art_reading(run->next_ui)) {
             app->request_cover_art_refresh = false;
-            player_app_refresh_cover_art_cache(app);
-            player_cover_art_unlock_cache(&run->cover_art);
+            player_app_refresh_cover_art(app);
         }
     }
     if (!app->request_cover_art_refresh && !app->request_factory_reset) {
-        player_cover_art_tick(app, &run->cover_art);
+        player_cover_art_tick(app, &run->cover_art, run->next_ui);
     } else {
         player_cover_art_reap(&run->cover_art);
     }
@@ -11115,7 +11197,11 @@ static int player_shutdown(PlayerRun *run) {
        config folder back. */
     if (run->interactive_window && !app->factory_reset_done) {
         player_capture_window_settings(app, run->window);
-        player_app_save_settings(app, NULL);
+        /* The window is going, so only the log can say it now. */
+        (void)player_app_persist_settings(app);
+        if (app->settings_save_failed) {
+            fprintf(stderr, "[PLAYER] The settings could not be saved at exit.\n");
+        }
     }
     /* By its handle, not only the flag: a new consent card clears the flag while a
        worker it no longer polls may still be running. */
