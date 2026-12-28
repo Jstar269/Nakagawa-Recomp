@@ -8546,6 +8546,22 @@ static int pri_scene_borders(PriList *p, PriMark *m) {
                 m[n++] = (PriMark){x + i, y + j, u | (v << 8)};
             }
         }
+    /* Parity beyond boot 452. Repeat the 32 columns. 303.5 * 100/370 = 82 + 1/37. */
+    stp_emit(l, 0xC7, 0);
+    const uint32_t at = p->vaddr;
+    pri_vtx(p, 0, 0, 0, 0, 128);
+    pri_vtx(p, 0, 100 * scale, scale, 370, 129);
+    pri_vtx(p, 0, 100 * scale, 0, 0, 129);
+    pri_vtx(p, 0, 0, scale, 370, 130);
+    pri_vtx(p, 0, 0, 0, 0, 130);
+    pri_vtx(p, 0, 20 * scale, scale, 10, 131);
+    pri_vtx(p, 0, 0, 0, -260, 131);
+    pri_vtx(p, 0, 740 * scale, scale, 480, 132);
+    pri_prim(p, 6, 8, at);
+    m[n++] = (PriMark){303, 128, 18};
+    m[n++] = (PriMark){303, 129, 17};
+    m[n++] = (PriMark){0, 130, 1};
+    m[n++] = (PriMark){479, 131, 3};
     stp_emit(l, 0x1E, 0);
     return n;
 }
@@ -8568,7 +8584,7 @@ static int coherence_run_primitives(void) {
     unsigned lists = 0, marks = 0;
     for (unsigned c = 0; ok && c < 2u * (unsigned)(sizeof scenes / sizeof scenes[0]); c++) {
         const char *name = scenes[c / 2u].name, *mode = c & 1u ? "transform" : "through";
-        PriMark m[4 * (30 + 6 + 12 + 12 + 14 + 4)];
+        PriMark m[4 * (30 + 6 + 12 + 12 + 14 + 4) + 4];
         int n = 0;
         for (int gpu = 0; gpu < 2; gpu++) {
             PriList p;

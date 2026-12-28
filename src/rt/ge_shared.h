@@ -434,10 +434,9 @@ static inline void ge_sprite_span(float a, float rwa, float b, float rwb, int pe
     }
 }
 
-/* PSP-3000 6.61, boot 452 (#6088). For nearest sampling between whole corners the GE
- * multiplies by 1/width cut to 20 bits. At a border a cut reciprocal leaves the coordinate
- * on the starting side. An exact one takes the higher texel. Whole steps on non-power-of-two
- * spans are unmeasured, as are off-grid corners. Keep the latter on ge_sprite_span's path. */
+/* #6088, PSP-3000 boot 452. The five fractional mappings favour the starting texel
+ * at ties, 8 on 4 takes the higher one. A 20-bit reciprocal fits those samples but
+ * can also move non-ties. Keep exact whole steps on the existing centre rule. */
 typedef struct { int64_t step; float bias; } GeSpriteStep;
 
 static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, const GeVtx *b, int persp,
@@ -452,10 +451,13 @@ static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, cons
         span <= 0 || from == to || from != floorf(from) || to != floorf(to) ||
         fabsf(from) > 16777216.0f || fabsf(to) > 16777216.0f)
         return (GeSpriteStep){0};
-    const int inv = (1 << 20) / span;
-    /* Vulkan interpolates in float. The closest non-tie is at least 1/(2 span) away. */
-    const float bias = (to > from && inv * span != (1 << 20) ? -0.25f : 0.25f) / span;
-    return (GeSpriteStep){((int64_t)to - (int64_t)from) * inv, bias};
+    const int64_t delta = (int64_t)to - (int64_t)from;
+    if (delta == span || delta == -span) return (GeSpriteStep){0};
+    /* Truncate the step once. Below 32768 pixels the drift is less than
+     * span/2^32 < 1/(2 span), the distance to the nearest non-tie. */
+    const int64_t step = delta * (INT64_C(1) << 32) / span;
+    const float bias = (delta > 0 && (step & UINT32_MAX) ? -0.25f : 0.25f) / span;
+    return (GeSpriteStep){step, bias};
 }
 
 /* ---- Which pixels a line segment draws (#3340) ----

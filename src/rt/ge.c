@@ -6507,7 +6507,7 @@ static int s_sprite_subpixel_noted;   /* fill_sprite's once-per-run note */
 /* Keep the half step and floor before converting the texel back to float. */
 static float sprite_sample(GeSpriteStep step, float edge, float start, float dir, int p) {
     if (!step.step) return start + (float)p * dir;
-    return edge + (float)ge_line_floordiv((2 * p + 1) * step.step, 1 << 21);
+    return edge + (float)ge_line_floordiv((2 * p + 1) * step.step, INT64_C(1) << 33);
 }
 
 static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
