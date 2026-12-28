@@ -727,11 +727,17 @@ class TestImportedHelperSelection(unittest.TestCase):
                         "from tools import \\\n    test_shared\n",
                         "if True: from tools import test_shared\n",
                         "import os; from tools import test_shared\n",
-                        "MARK = '#'; from tools import test_shared\n"):
+                        "MARK = '#'; from tools import test_shared\n",
+                        "MARK = '#'; from tools import \\\n    test_shared\n",
+                        "MARK = '#'; from tools import (  # shared fixtures\n    test_shared,\n)\n",
+                        "from tools import(test_shared,)\n",
+                        # A string that starts like an import must not take the real one with it.
+                        'HINT = "Usage: from tools import ("\nfrom tools import test_shared\n\n'
+                        'class Variant(test_shared.TestShared):\n    pass\n'):
             with self.subTest(written=written):
                 found = contrib_check._imported_names(written)
-                self.assertIn("test_shared", {name for module, names in found
-                                              if module == "tools" for name in names})
+                self.assertEqual([names for module, names in found if module == "tools"],
+                                 [["other", "test_shared"] if "other" in written else ["test_shared"]])
         with tempfile.TemporaryDirectory() as scratch:
             root = self._root(scratch)
             (root / "tools/test_shared.py").write_text(dedent("""\

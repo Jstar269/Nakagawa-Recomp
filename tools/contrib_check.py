@@ -2256,30 +2256,32 @@ def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[s
     return set(_source_test_classes(paths, root))
 
 
-#: An import statement at the start of a line, or after ``:`` or ``;``, in any block:
+#: An import statement at the start of a line, for text that is not valid Python on its own:
 #: ``import a.b as c, d`` or ``from .a import b, c`` (a parenthesised name list may span lines).
-#: A line of a string that reads like an import can only add a module, never hide one.
 _IMPORT_STATEMENT = re.compile(
-    r"(?:^|[;:])[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)|import[ \t]+([^\n#;]+))", re.M)
+    r"^[ \t]*(?:from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)|import[ \t]+([^\n#;]+))", re.M)
 
 
 def _imported_names(text: str) -> list[tuple[str, list[str]]]:
     """``(module, names)`` for each import in *text*: ``("", ["a.b", "d"])`` for ``import a.b as c, d``
-    and ``(".a", ["b", "c"])`` for ``from .a import b, c``."""
+    and ``(".a", ["b", "c"])`` for ``from .a import b, c``.  Python's parser finds them; text that it
+    refuses is searched line by line."""
 
     def names(listing: str) -> list[str]:
-        cleaned = listing.replace("(", " ").replace(")", " ").replace("\\", " ")
+        cleaned = re.sub(r"#[^\n]*", " ", listing).replace("(", " ").replace(")", " ").replace("\\", " ")
         return [item.split()[0] for item in cleaned.split(",") if item.split()]
 
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return [(match[1], names(match[2])) if match[3] is None else ("", names(match[3]))
+                for match in _IMPORT_STATEMENT.finditer(text)]
     found: list[tuple[str, list[str]]] = []
-    # Without comments and continued lines a list is whole. The text itself still counts, for an
-    # import behind a "#" that a string holds.
-    for code in (re.sub(r"#[^\n]*|\\\n", " ", text), text):
-        for match in _IMPORT_STATEMENT.finditer(code):
-            source, listing, plain = match.groups()
-            entry = (source, names(listing)) if plain is None else ("", names(plain))
-            if entry not in found:
-                found.append(entry)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.append(("", [alias.name for alias in node.names]))
+        elif isinstance(node, ast.ImportFrom):
+            found.append(("." * node.level + (node.module or ""), [alias.name for alias in node.names]))
     return found
 
 
