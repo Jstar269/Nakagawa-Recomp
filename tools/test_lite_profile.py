@@ -89,8 +89,11 @@ LEFT_ALONE = {
     # What a PSP's owner sets on the console itself.
     "console settings": ("SR_HOST_TIME_ZONE", "SR_NICKNAME"),
     # Inert while the table fixes SR_ADHOC_ENABLED=0 and SR_CHEATS=0.
-    "online-play and cheat details": ("SR_ADHOC_NAME_MARK", "SR_ADHOC_OFF_FILE",
-                                      "SR_ADHOC_PORT_OFFSET", "SR_ADHOC_SERVER", "SR_CHEATS_CHOICES", "SR_CHEATS_FILE", "SR_LOCAL_PLAY_HOST"),
+    "online-play and cheat details": ("SR_ADHOC_BUILD", "SR_ADHOC_CROSS_PLAY", "SR_ADHOC_NAME_MARK",
+                                      "SR_ADHOC_OFF_FILE", "SR_ADHOC_PORT_OFFSET",
+                                      "SR_ADHOC_ROOM_TAG", "SR_ADHOC_SERVER",
+                                      "SR_CHEATS_CHOICES", "SR_CHEATS_FILE",
+                                      "SR_LOCAL_PLAY_HOST", "SR_OFFLINE_FILE"),
     # Inert while the table fixes SR_ACE=off: an Authentic run has no fast forward.
     "fast forward": ("SR_FAST_FORWARD_SPEED",),
     # The game a Lite build is, and the folders and files it runs from and writes to.
@@ -104,6 +107,9 @@ LEFT_ALONE = {
     # opens for a game the player started (#5083).
     "launcher-only routes": ("SR_DEBUG", "SR_GUEST_MEMORY_CHANNEL", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES",
                              "SR_RENDER_SCALE_NOT_KEPT", "SR_VIDEO", "SR_WINDOW_REQUIRED"),
+    # One session a person asks to record (#4969), and the other recording modes it clears.
+    "session recording": ("SR_DETERMINISTIC_CLOCK", "SR_LOADSTATE", "SR_RECORD", "SR_RECORD_PLAYED",
+                          "SR_REPLAY", "SR_REPLAY_CHECKPOINT_EVERY", "SR_SAVESTATE_AT", "SR_SAVESTATE_DIR"),
 }
 
 # Fixed although the launcher never writes it: the runtime reads SR_GPU_SCALE before

@@ -187,9 +187,10 @@ PLAYER_NOT_CODES = {
     "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "WINDOW_MINIMIZED",
     "WINDOW_RESTORED", "MODAL_EXPOSE", "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
     "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK", "SETTINGS_WRITABLE",
-    "DISPLAY_SCALE_CHANGED", "KEY_DOWN", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
+    "PICK_CANCEL", "CONTENT_RELEASE",
+    "DISPLAY_SCALE_CHANGED", "KEY_DOWN", "KEY_UP", "PAD_DPAD_DOWN", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
     "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
-    "END_OTHER_PACKAGE_BUILD", "PICK_HOLD", "PICK_HELD", "RELEASE_REMOVAL",
+    "END_OTHER_PACKAGE_BUILD", "FINISH_ORIGINAL_BUILD", "PICK_HOLD", "PICK_HELD", "RELEASE_REMOVAL",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
@@ -197,6 +198,8 @@ PLAYER_NOT_CODES = {
     # and the problem report does not
     "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "OWN_PICTURE", "REDIRECT_REFUSED",
     "TOO_LARGE", "UNCHANGED", "UNREACHABLE",
+    # Check online features (#4759): the detail under a line that failed, on that page only
+    "CUT_SHORT", "CUT_SHORT_OR_TOO_LARGE", "NOT_A_PICTURE", "NOT_REACHED", "OTHER_HOST", "UNREADABLE",
     # Remove build tools with no download folder: a success the Settings notice words itself
     # (#4798); it never reaches the problem report
     "TOOLS_NOT_DOWNLOADED",
@@ -220,8 +223,8 @@ PLAYER_NOT_CODES = {
     "APPDATA", "COMPUTERNAME", "HOSTNAME", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
     # the second half of an environment variable's name: nk_launch.c writes SR_CHEATS_FILE and
     # SR_CHEATS_CHOICES as two adjacent literals, the markers it looks for in a package's
-    # executable
-    "FILE", "CHOICES",
+    # executable; SR_ADHOC_CROSS_PLAY is split across adjacent literals the same way
+    "FILE", "CHOICES", "CROSS_PLAY",
     # the word the launcher's output relay looks for in a game's output line (#3750)
     "BOOT_EVENT",
     # disc folders, PARAM.SFO keys, module and folder names, file magic and disc-format names
@@ -1533,7 +1536,7 @@ STOPS_WITHOUT_EVENT = {
         "LOADSTATE_REFUSED", "LOADSTATE_STOPPED",
         "PORT_CHECK_UNAVAILABLE", "PORT_WROTE_GUEST_MEMORY",   # make NK_PORT_CHECK=1, a port author's build
         "REPLAY_REFUSED", "ROUTE_FAIL", "SAVESTATE_REFUSED", "SR_COSIM_FATAL", "SR_DEBUG_COMMANDS",
-        "SR_DETERMINISTIC_CLOCK", "SR_DETERMINISTIC_SLICE_US", "SR_FBDUMP", "SR_NOVBPACE", "SR_PAUSE_SCRIPT", "SR_RECORD",
+        "SR_DETERMINISTIC_CLOCK", "SR_DETERMINISTIC_SLICE_US", "SR_FBDUMP", "SR_NOVBPACE", "SR_PAUSE_SCRIPT",
         "SR_REPLAY_CHECKPOINTS", "SR_REPLAY_CHECKPOINT_EVERY", "SR_SAMPLE_SPEC", "SR_SAVESTATE_AT",
         "STALE_CODE_DETECT",
     },
@@ -1554,6 +1557,7 @@ STOPS_WITHOUT_EVENT = {
         "LOAD_EXEC_ARGUMENT_STAGE_REFUSED", "LOAD_EXEC_SCHEDULER_RESET_REFUSED", "MPEG_CALL_GUEST",
         "SR_CPU_FATAL",
         "SR_IMPORT_FATAL", "SR_PAUSE", "SR_PROCESS_END", "TAIL_TRANSFER_FAULT",
+        "RAM_RENDERER_READBACK_FAILED",   # the same exit as the two VRAM stops below
         "VARIABLE_IMPORT_INVALID", "VRAM_DEPTH_WRITEBACK_FAILED", "VRAM_RENDERER_READBACK_FAILED",
         "VTIMER_HANDLER",
     },

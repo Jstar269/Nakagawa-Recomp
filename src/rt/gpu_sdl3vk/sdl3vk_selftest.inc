@@ -212,6 +212,24 @@ static int sdl3vk_cutout_selftest(void) {
         s_selftest_text_area_window_size = (SDL_Point){ 640, 360 };
         if (!cutout_test_text_area(1920, 1080, (SDL_Rect){ 20, 293, 620, 63 })) ok = 0;
         s_selftest_text_area_window_size = (SDL_Point){ 0, 0 };
+
+        /* Only the in-window keyboard opens a system screen keyboard; a dialog takes typed keys
+         * without one, before it and after it (#5513). */
+        static const struct { int mode, active, shown; } claims[] = {
+            { SDL3VK_TEXT_NONE, 0, 0 },   { SDL3VK_TEXT_DIALOG, 1, 0 }, { SDL3VK_TEXT_OSK, 1, 1 },
+            { SDL3VK_TEXT_DIALOG, 1, 0 }, { SDL3VK_TEXT_NONE, 0, 0 },   { SDL3VK_TEXT_OSK, 1, 1 },
+            { SDL3VK_TEXT_NONE, 0, 0 },
+        };
+        for (size_t i = 0; i < sizeof(claims) / sizeof(claims[0]); i++) {
+            sdl3vk_set_text_claim(claims[i].mode);
+            const int active = SDL_TextInputActive(s_win);
+            if (active != claims[i].active || s_selftest_screen_keyboard != claims[i].shown) {
+                fprintf(stderr, "cutout_selftest: text claim step %u (mode %d): text input %d (want "
+                                "%d), screen keyboard %d (want %d)\n", (unsigned)i, claims[i].mode,
+                        active, claims[i].active, s_selftest_screen_keyboard, claims[i].shown);
+                ok = 0;
+            }
+        }
 #endif
     }
     if (win) SDL_DestroyWindow(win);
@@ -1293,6 +1311,40 @@ int sdl3vk_pause_input_selftest(void) {
     SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
     PAUSE_CHECK(!(pause_test_sample() & cross), "the promoted controller did not release Cross");
     (void)sdl3vk_take_pad_pulses();
+    /* The same takeover while the pause menu has the input (#4766): the menu gets the
+     * controller's press and none of the remote's, Guide included, which would resume the game. */
+    if (s_pad) SDL_CloseGamepad(s_pad);
+    s_pad = remote_id ? SDL_OpenGamepad(remote_id) : NULL;
+    PAUSE_CHECK(s_pad != NULL, "the remote could not be selected again");
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    SDL_zero(queued);
+    queued.type = SDL_EVENT_GAMEPAD_ADDED;
+    queued.gdevice.which = id;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the controller's arrival");
+    SDL_zero(queued);
+    queued.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    queued.gbutton.down = true;
+    queued.gbutton.which = remote_id;
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the remote's press");
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_GUIDE;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the remote's Guide press");
+    (void)pause_test_sample();
+    PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id,
+                "the controller did not take over from the remote under the menu");
+    PAUSE_CHECK(sink.south_downs == 0 && sink.guide_downs == 0,
+                "the menu took %d Cross and %d Guide presses queued from the replaced remote",
+                sink.south_downs, sink.guide_downs);
+    queued.gbutton.which = id;
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the controller's press under the menu");
+    (void)pause_test_sample();
+    PAUSE_CHECK(sink.south_downs == 1, "the menu saw %d of the controller's presses, expected 1",
+                sink.south_downs);
+    sdl3vk_set_input_claim(NULL, NULL);
+    sink = (PauseTestSink){0};
+    (void)sdl3vk_take_pause_request();
+    (void)sdl3vk_take_pad_pulses();
     /* Repeat with both devices already present. The stand-in must still be ignored. */
     if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
     pad_rescan(0);
@@ -1318,8 +1370,8 @@ int sdl3vk_pause_input_selftest(void) {
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_USER, "Guide did not ask for the pause");
     pause_test_guide_release(joy);
 
-    /* A profile may bind Guide (HOME is the documented choice); Guide is still the pause
-     * button and the binding never fires in game. */
+    /* The Controls page refuses Guide, but a profile saved before it did may bind it; Guide
+     * is still the pause button and the binding never fires in game. */
     {
         const char *tmp_profile = "selftest_pause_guide_profile.json";
         NkInputProfile custom;
@@ -1603,16 +1655,18 @@ int sdl3vk_pause_input_selftest(void) {
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
                 "a second background event asked for a second pause");
     bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    bg.common.timestamp = 0;   /* SDL_PushEvent wrote the first event's time into it */
+    SDL_Delay(1);
     SDL_PushEvent(&bg);
     (void)pause_test_sample();
     PAUSE_CHECK(sdl3vk_window_minimized() == 0,
                 "returning to foreground left window minimized");
     PAUSE_CHECK(!sdl3vk_app_backgrounded(), "foreground left the background hold set");
-    PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0,
-                "a background seen in its own poll was also reported as missed time");
+    PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 1,
+                "a trip whose background showed between two polls was not reported once");
 
-    /* #4515: both edges in one poll, as Android delivers a Home trip once SDL's blocking pump
-     * returns. The background state never shows, so the time away is reported, once. It runs
+    /* #4515: both edges queued in one poll, on a system whose SDL queues them (Android's does not:
+     * app_edges_selftest). The background state never shows, so the time away is reported, once. It runs
      * from the later of the background event and the end of the last poll to the foreground
      * event. */
     const uint64_t left_ns = SDL_GetTicksNS();
@@ -3584,6 +3638,294 @@ static int sdl3vk_held_pump_watch_selftest(void) {
     if (ok) printf("held_pump_watch_selftest: OK\n");
     return ok;
 }
+
+/* ---- the app left and came back, as Android's SDL tells it (#5929); no Vulkan needed ---------
+ * SDL's own entry points send the events: SDL_SendAppEvent calls the watches with the time 0 and
+ * queues nothing. A hidden window stands in for the game's, so the window's real watch takes them.
+ * MUTANT: drop app_edge_watch from pump_hold_watch -- nothing is seen and every case fails. */
+static void app_test_leave(void) {
+    SDL_OnApplicationWillEnterBackground();
+    SDL_OnApplicationDidEnterBackground();
+}
+static void app_test_return(void) {
+    SDL_OnApplicationWillEnterForeground();
+    SDL_OnApplicationDidEnterForeground();
+}
+
+#define APP_TEST_AWAY_MS 20u
+#define APP_TEST_AWAY_NS (APP_TEST_AWAY_MS * 1000000ull)
+static uint64_t s_app_test_back_ns;   /* just before the return is sent */
+
+/* Android's pump while the app is away: the edges come inside it, with the wait between them. */
+static void app_test_trip(void) {
+    app_test_leave();
+    SDL_Delay(APP_TEST_AWAY_MS);
+    s_app_test_back_ns = SDL_GetTicksNS();
+    app_test_return();
+}
+static void app_test_trip_quick(void) {
+    app_test_leave();
+    app_test_return();
+}
+static void app_test_two_trips(void) {
+    app_test_trip();
+    SDL_Delay(APP_TEST_AWAY_MS);
+    app_test_trip();
+}
+static void app_test_leave_and_close(void) {
+    SDL_Event quit;
+    SDL_zero(quit);
+    quit.type = SDL_EVENT_QUIT;
+    app_test_leave();
+    SDL_Delay(APP_TEST_AWAY_MS);
+    (void)SDL_PushEvent(&quit);
+}
+
+/* One poll with `inside` run in its pump; 0 when the window is asked to close. */
+static int app_test_poll(void (*inside)(void)) {
+    int quit = 0;
+    s_pump_test_inside_fn = inside;
+    poll_input(&quit);
+    s_pump_test_inside_fn = NULL;
+    return !quit;
+}
+
+static int SDLCALL app_test_leave_elsewhere(void *unused) {
+    (void)unused;
+    SDL_OnApplicationDidEnterBackground();
+    return 0;
+}
+
+static void app_test_queue_edge(Uint32 type, uint64_t ns) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = type;
+    ev.common.timestamp = ns;
+    (void)SDL_PushEvent(&ev);
+}
+
+#define APP_CHECK(cond, ...) do { if (!(cond)) { \
+    fprintf(stderr, "app_edges_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
+
+static int sdl3vk_app_edges_selftest(void) {
+    int ok = 1;
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        printf("app_edges_selftest: SKIP: SDL video unavailable: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_Window *const w = SDL_CreateWindow("app edges selftest", 64, 64, SDL_WINDOW_HIDDEN);
+    if (!w) {
+        printf("app_edges_selftest: SKIP: no SDL window: %s\n", SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        return 1;
+    }
+    SDL_Window *const saved_win = s_win;
+    s_win = w;
+    SrAwayPeriod p[40];
+    (void)app_test_poll(NULL);   /* installs the watch */
+    (void)sdl3vk_take_pause_request();
+    (void)sdl3vk_take_away_periods(p, 40u);
+    APP_CHECK(s_pump_watch_added, "the window's watch was not added");
+
+    /* Android's usual trip: the pump that sees the app leave returns, the next one waits. The
+     * game may go on in between (a game with thread switching off), so the trip is reported. */
+    const uint64_t before_ns = SDL_GetTicksNS();
+    app_test_leave();
+    const uint64_t left_ns = SDL_GetTicksNS();
+    APP_CHECK(!SDL_HasEvents(SDL_EVENT_TERMINATING, SDL_EVENT_DID_ENTER_FOREGROUND),
+              "SDL queued the background events; this check must send them to the watch alone");
+    (void)app_test_poll(NULL);
+    APP_CHECK(sdl3vk_app_backgrounded() && sdl3vk_window_minimized() && s_surface_lost &&
+              sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_BACKGROUND,
+              "leaving the app did not start the pause");
+    APP_CHECK(sdl3vk_take_away_periods(p, 40u) == 0u, "a trip was reported before its end");
+    SDL_Delay(APP_TEST_AWAY_MS);
+    const uint64_t back_ns = SDL_GetTicksNS();
+    app_test_return();
+    (void)app_test_poll(NULL);
+    unsigned n = sdl3vk_take_away_periods(p, 40u);
+    APP_CHECK(!sdl3vk_app_backgrounded() && !sdl3vk_window_minimized() && n == 1u &&
+              p[0].start_ns >= before_ns && p[0].start_ns <= left_ns && p[0].end_ns >= back_ns &&
+              p[0].end_ns <= SDL_GetTicksNS(),
+              "a trip over two polls gave %u period(s), not one from the leaving to the return", n);
+
+    /* The whole trip inside one pump, and two of them: the time between the two is not away. */
+    (void)app_test_poll(app_test_trip);
+    n = sdl3vk_take_away_periods(p, 40u);
+    APP_CHECK(!sdl3vk_app_backgrounded() && n == 1u && p[0].end_ns >= s_app_test_back_ns &&
+              p[0].end_ns - p[0].start_ns >= APP_TEST_AWAY_NS &&
+              sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+              "a trip inside one poll gave %u period(s) (want one, and no request left)", n);
+    (void)app_test_poll(app_test_two_trips);
+    n = sdl3vk_take_away_periods(p, 40u);
+    APP_CHECK(!sdl3vk_app_backgrounded() && n == 2u &&
+              p[1].start_ns - p[0].end_ns >= APP_TEST_AWAY_NS && p[1].start_ns > p[0].end_ns,
+              "two trips in one poll gave %u period(s), not two with the gap between them", n);
+
+    /* A return that never came: the next one ends the one trip that began first. */
+    app_test_leave();
+    const uint64_t first_ns = SDL_GetTicksNS();
+    (void)app_test_poll(NULL);
+    SDL_OnApplicationWillEnterForeground();
+    (void)app_test_poll(NULL);
+    APP_CHECK(sdl3vk_app_backgrounded(), "the app counted as back before it was in front");
+    app_test_leave();
+    SDL_Delay(APP_TEST_AWAY_MS);
+    app_test_return();
+    (void)app_test_poll(NULL);
+    n = sdl3vk_take_away_periods(p, 40u);
+    APP_CHECK(!sdl3vk_app_backgrounded() && n == 1u && p[0].start_ns <= first_ns &&
+              p[0].end_ns - p[0].start_ns >= APP_TEST_AWAY_NS,
+              "leaving twice with one return gave %u period(s), not one from the first", n);
+
+    /* Closed while away, in the poll that saw the app leave and in a later one: the hold ends,
+     * nothing is drawn, and the time away is reported once.
+     * MUTANT: return s_app_background alone from sdl3vk_app_backgrounded -- the hold never ends. */
+    for (int later = 0; later < 2; later++) {
+        int open;
+        if (later) {
+            app_test_leave();
+            open = app_test_poll(NULL);
+            SDL_Event quit;
+            SDL_zero(quit);
+            quit.type = SDL_EVENT_QUIT;
+            SDL_Delay(APP_TEST_AWAY_MS);
+            (void)SDL_PushEvent(&quit);
+            APP_CHECK(open && sdl3vk_app_backgrounded(), "the app was not away before it was closed");
+            open = app_test_poll(NULL);
+        } else {
+            open = app_test_poll(app_test_leave_and_close);
+        }
+        n = sdl3vk_take_away_periods(p, 40u);
+        APP_CHECK(!open && !sdl3vk_app_backgrounded() && sdl3vk_window_minimized() && n == 1u &&
+                  p[0].end_ns - p[0].start_ns >= APP_TEST_AWAY_NS,
+                  "closed while away (%s): open=%d held=%d periods=%u (want 0, 0, 1)",
+                  later ? "a later poll" : "the same poll", open, sdl3vk_app_backgrounded(), n);
+        (void)app_test_poll(NULL);
+        APP_CHECK(sdl3vk_take_away_periods(p, 40u) == 0u, "the time away was reported twice");
+        s_quit_requested = 0;
+        app_test_return();
+        (void)app_test_poll(NULL);
+        APP_CHECK(!sdl3vk_app_backgrounded() && sdl3vk_take_away_periods(p, 40u) == 0u,
+                  "a return after the close reported the time away again");
+        (void)sdl3vk_take_pause_request();
+    }
+
+    /* Leaving with the pause menu open: the menu stays, no second pause is asked for, and it gets
+     * no key pressed while away, only the ones before and after. */
+    PauseTestSink sink = {0, 0, 0, 0};
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    pause_test_key(SDLK_ESCAPE, false);
+    SDL_Delay(1);
+    app_test_leave();
+    SDL_Delay(1);
+    pause_test_back(false);
+    SDL_Delay(1);
+    (void)app_test_poll(NULL);
+    APP_CHECK(sdl3vk_app_backgrounded() && sdl3vk_input_claimed() && sink.escapes == 1 &&
+              sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+              "leaving with the menu open: it got %d Back presses (want 1), or a pause was asked for",
+              sink.escapes);
+    pause_test_back(false);
+    SDL_Delay(1);
+    app_test_return();
+    SDL_Delay(1);
+    pause_test_back(false);
+    (void)app_test_poll(NULL);
+    APP_CHECK(!sdl3vk_app_backgrounded() && sdl3vk_input_claimed() && sink.escapes == 2 &&
+              sdl3vk_take_away_periods(p, 40u) == 1u,
+              "the menu has %d Back presses after the return (want 2)", sink.escapes);
+    sdl3vk_set_input_claim(NULL, NULL);
+
+    /* And with a game's keyboard dialog open: Back pressed while away does not cancel it. */
+    Sdl3VkKeyEvent key;
+    sdl3vk_set_text_claim(1);
+    app_test_leave();
+    SDL_Delay(1);
+    pause_test_back(false);
+    (void)app_test_poll(NULL);
+    APP_CHECK(sdl3vk_app_backgrounded() && sdl3vk_take_key_events(&key, 1) == 0,
+              "a key pressed while away reached the game's dialog");
+    app_test_return();
+    (void)app_test_poll(NULL);
+    APP_CHECK(!sdl3vk_app_backgrounded() && sdl3vk_take_away_periods(p, 40u) == 1u,
+              "the trip with a dialog open was not reported once");
+    sdl3vk_set_text_claim(0);
+    (void)sdl3vk_take_pause_request();
+
+    /* An SDL that also queues the events: the watch and the queue give one trip, also when a
+     * later event is read before the queued copies.
+     * MUTANT: drop the s_app_edge_taken_ns check -- the copies are a second trip. */
+    const uint64_t t = SDL_GetTicksNS();
+    pause_test_key(SDLK_A, false);
+    app_test_queue_edge(SDL_EVENT_WILL_ENTER_BACKGROUND, t + 1u);
+    app_test_queue_edge(SDL_EVENT_DID_ENTER_FOREGROUND, t + 2u);
+    app_test_queue_edge(SDL_EVENT_DID_ENTER_BACKGROUND, t + 3u);
+    SDL_Delay(1);
+    (void)app_test_poll(NULL);
+    APP_CHECK(sdl3vk_app_backgrounded(), "the second of two queued trips was lost");
+    app_test_queue_edge(SDL_EVENT_DID_ENTER_FOREGROUND, 0u);
+    (void)app_test_poll(NULL);
+    (void)sdl3vk_take_away_periods(p, 40u);
+    pause_test_key(SDLK_A, false);
+    app_test_queue_edge(SDL_EVENT_WILL_ENTER_BACKGROUND, s_poll_end_ns + 1u);
+    app_test_queue_edge(SDL_EVENT_DID_ENTER_FOREGROUND, s_poll_end_ns + 2u);
+    (void)app_test_poll(NULL);
+    n = sdl3vk_take_away_periods(p, 40u);
+    APP_CHECK(!sdl3vk_app_backgrounded() && n == 1u, "a trip told twice gave %u period(s)", n);
+
+    /* The events may come on another thread; only the next poll acts on them. */
+    SDL_Thread *const other = SDL_CreateThread(app_test_leave_elsewhere, "app edge sender", NULL);
+    APP_CHECK(other != NULL, "could not start the sending thread: %s", SDL_GetError());
+    if (other) SDL_WaitThread(other, NULL);
+    APP_CHECK(!s_app_background, "the watch changed the presenter from another thread");
+    (void)app_test_poll(NULL);
+    APP_CHECK(!other || sdl3vk_app_backgrounded(), "an event from another thread was lost");
+    app_test_return();
+    (void)app_test_poll(NULL);
+    (void)sdl3vk_take_away_periods(p, 40u);
+
+    /* More trips than the record holds: the state after the last one is right, and no time away
+     * is lost. */
+    uint64_t away_ns = 0;
+    for (int i = 0; i < 40; i++) {
+        app_test_leave();
+        const uint64_t from = SDL_GetTicksNS();
+        SDL_DelayNS(100000u);
+        away_ns += SDL_GetTicksNS() - from;
+        app_test_return();
+    }
+    (void)app_test_poll(NULL);
+    n = sdl3vk_take_away_periods(p, 40u);
+    uint64_t told_ns = 0;
+    for (unsigned i = 0; i < n; i++) told_ns += p[i].end_ns - p[i].start_ns;
+    APP_CHECK(!sdl3vk_app_backgrounded() && n == APP_EDGE_CAP / 2u && told_ns >= away_ns,
+              "40 trips without a poll: %u periods, %llu of %llu ns away", n,
+              (unsigned long long)told_ns, (unsigned long long)away_ns);
+    for (int i = 0; i < 40; i++) app_test_trip_quick();
+    app_test_leave();
+    (void)app_test_poll(NULL);
+    APP_CHECK(sdl3vk_app_backgrounded(), "leaving after more trips than the record holds was lost");
+
+    app_edges_reset();
+    pump_remove_hold_observers();
+    s_win = saved_win;
+    SDL_DestroyWindow(w);
+    (void)sdl3vk_take_away_periods(p, 40u);
+    nk_input_gate_init(&s_gate);
+    s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+    s_app_background = 0;
+    s_app_away_since_ns = 0;
+    s_surface_lost = 0;
+    s_surface_proven = 0;
+    s_button_pulse = s_pad_pulse = 0;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    if (ok) printf("app_edges_selftest: OK\n");
+    return ok;
+}
+#undef APP_CHECK
+
 /* ---- touch controls selftest (#3444 stage 5, #360); no Vulkan needed --------------------
  * Drives the real event path (poll_input) with pushed finger events. A desktop build routes no
  * finger to the touch controls, so a tap on the Cross zone presses nothing. With the routing
@@ -3718,6 +4060,7 @@ static int touch_test_dialog(SDL_TouchID screen) {
     touch_test_app_event(SDL_EVENT_WINDOW_FOCUS_LOST);
     UP(4, yes_x, by);
     NOTHING("a finger the window lost with the focus");
+    touch_test_app_event(SDL_EVENT_WINDOW_FOCUS_GAINED);   /* the mouse aims only with the focus */
     DOWN(5, yes_x, by);
     DOWN(6, no_x, by);
     UP(6, no_x, by);
@@ -3926,7 +4269,7 @@ static void touch_test_app_event(SDL_EventType type) {
     SDL_PushEvent(&ev);
 }
 
-static int sdl3vk_touch_controls_selftest(void) {
+static int touch_controls_run(void) {
     int ok = 1;
     if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
         fprintf(stderr, "touch_controls_selftest: SDL events unavailable: %s\n", SDL_GetError());
@@ -3942,6 +4285,17 @@ static int sdl3vk_touch_controls_selftest(void) {
     PauseTestSink sink = {0};
     uint8_t lx, ly;
     uint32_t seen;
+    /* The PC's own pads are not the test's to read (#4417): the pad in use is closed, and until
+     * the end the pad filter opens only the pads the test attaches. With no pad selected, or one
+     * of the test's, the buttons of any other are stale (pad_button_event_is_stale). */
+    const SDL_JoystickID previous_id = s_pad ? SDL_GetGamepadID(s_pad) : 0;
+    if (s_pad) {
+        SDL_CloseGamepad(s_pad);
+        s_pad = NULL;
+    }
+    touch_pad_follow_pad();
+    s_pad_filter_on = 1;
+    s_pad_filter_count = 0;
     TOUCH_CHECK(s_win == NULL, "a window is open, so the taps below miss their zones");
     (void)mbtn_test_sample(&lx, &ly);
 
@@ -3990,6 +4344,24 @@ static int sdl3vk_touch_controls_selftest(void) {
                         on ? "On" : "Off", disc, seen, (unsigned)lx, (unsigned)ly);
             touch_test_finger(SDL_EVENT_FINGER_UP, screen, 15, cross_x, cross_y);
             (void)mbtn_test_sample(&lx, &ly);
+            /* The pause menu opens with buttons to tap after a finger, also after Android's Back,
+             * which no keyboard sent, and with keys after a key (#5924). */
+            TOUCH_CHECK(sdl3vk_last_input_touch() == 1, "a finger was not the last input");
+            pause_test_back(false);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)sdl3vk_take_pause_request();
+            TOUCH_CHECK(sdl3vk_last_input_touch() == 1, "Android's Back counted as a keyboard");
+            {
+                SDL_Event press;
+                SDL_zero(press);
+                press.type = SDL_EVENT_KEY_DOWN;
+                press.key.key = SDLK_F13;
+                press.key.scancode = SDL_SCANCODE_F13;
+                press.key.down = true;
+                SDL_PushEvent(&press);
+                (void)mbtn_test_sample(&lx, &ly);
+            }
+            TOUCH_CHECK(sdl3vk_last_input_touch() == 0, "a key press did not end touch input");
             if (!on) {
                 /* The mouse SDL makes of a finger stays out of mouse aiming with the pad Off
                  * too: Off stops the pad, it does not turn fingers into a mouse. Aiming is on
@@ -4822,8 +5194,6 @@ static int sdl3vk_touch_controls_selftest(void) {
         }
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
-    s_pad_filter_on = 0;
-    s_pad_filter_count = 0;
 
     s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
     nk_touch_controls_init(&s_touch);
@@ -4840,7 +5210,75 @@ static int sdl3vk_touch_controls_selftest(void) {
     s_button_pulse = s_pad_pulse = 0;
     s_buttons = 0;
     s_lx = s_ly = 128;
+    /* The pad that was in use is selected again; a pad that arrived during the test, whose
+     * arrival the filter refused, is found too. */
+    if (s_pad) {
+        SDL_CloseGamepad(s_pad);
+        s_pad = NULL;
+    }
+    s_pad_filter_on = 0;
+    s_pad_filter_count = 0;
+    pad_consider(previous_id);
+    pad_rescan(0);
+    touch_pad_follow_pad();
     SDL_QuitSubSystem(SDL_INIT_EVENTS);
+    return ok;
+}
+
+/* The touch checks do not depend on the PC's controllers (#4417): they run as the PC is, and again
+ * with a controller that is not theirs connected, in use and holding Cross from before their first
+ * poll to after their last. That controller is the one in use again afterwards. */
+static int sdl3vk_touch_controls_selftest(void) {
+    int ok = touch_controls_run();
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        fprintf(stderr, "touch_controls_selftest: SDL gamepad subsystem unavailable: %s\n",
+                SDL_GetError());
+        return 0;
+    }
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+    desc.button_mask = (1u << (SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1)) - 1u;
+    desc.name = "Nakagawa touch selftest stand-in for a real pad";
+    const SDL_JoystickID previous_id = s_pad ? SDL_GetGamepadID(s_pad) : 0;
+    if (s_pad) {
+        SDL_CloseGamepad(s_pad);
+        s_pad = NULL;
+    }
+    const SDL_JoystickID other = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick *joy = other ? SDL_OpenJoystick(other) : NULL;
+    TOUCH_CHECK(joy != NULL, "the stand-in gamepad is unavailable: %s", SDL_GetError());
+    uint8_t lx, ly;
+    if (joy) {
+        pad_consider(other);
+        touch_pad_follow_pad();
+        TOUCH_CHECK(s_pad && SDL_GetGamepadID(s_pad) == other, "the stand-in gamepad was not selected");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        if (!touch_controls_run()) {
+            fprintf(stderr, "touch_controls_selftest: failed with another controller connected\n");
+            ok = 0;
+        }
+        TOUCH_CHECK(s_pad && SDL_GetGamepadID(s_pad) == other && s_touch_pad_yields,
+                    "the controller in use before the checks is not in use after them");
+        TOUCH_CHECK(mbtn_test_sample(&lx, &ly) & NK_PSP_BTN_CROSS_BIT,
+                    "the controller in use before the checks is not read after them");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        SDL_CloseJoystick(joy);
+    }
+    if (other) SDL_DetachVirtualJoystick(other);
+    (void)mbtn_test_sample(&lx, &ly);
+    if (s_pad) {
+        SDL_CloseGamepad(s_pad);
+        s_pad = NULL;
+    }
+    pad_consider(previous_id);
+    touch_pad_follow_pad();
+    (void)sdl3vk_take_pause_request();
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     if (ok) printf("touch_controls_selftest: OK\n");
     return ok;
 }
@@ -4943,6 +5381,12 @@ static int sdl3vk_display_awake_selftest(void) {
     return ok;
 }
 
+/* A display that still holds every frame slot. */
+static VkResult lifecycle_fence_pending(VkDevice dev, VkFence fence) {
+    (void)dev; (void)fence;
+    return VK_NOT_READY;
+}
+
 /* Creates a bare keep-alive instance for repeated init/shutdown cycles, opting into
  * VK_KHR_portability_enumeration when the loader advertises it (MoltenVK), on macOS/iOS only, as
  * sdl3vk_init does. */
@@ -5032,6 +5476,15 @@ static int sdl3vk_lifecycle_selftest(void) {
             startup_ok = 0;
         }
         SDL_free(mapping);
+        /* The game window cannot be made smaller than a dialog can be read in.
+         * MUTANT: sdl3vk_create_window sets no minimum size -- the window reports 0 x 0. */
+        int min_w = 0, min_h = 0;
+        SDL_GetWindowMinimumSize(s_win, &min_w, &min_h);
+        if (min_w != DIALOG_UI_WINDOW_MIN_W || min_h != DIALOG_UI_WINDOW_MIN_H) {
+            fprintf(stderr, "window selftest: the game window's minimum size is %d x %d, not %d x %d\n",
+                    min_w, min_h, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H);
+            startup_ok = 0;
+        }
         if (!s_pad || SDL_GetGamepadID(s_pad) != id || !sdl3vk_touch_routed()) {
             fprintf(stderr, "touch startup selftest: init did not select the virtual controller with touch enabled\n");
             startup_ok = 0;
@@ -5290,6 +5743,42 @@ static int sdl3vk_lifecycle_selftest(void) {
             ok = 0;
         }
     }
+    /* A minimized window that keeps its surface: the acquire finds the swapchain out of date and the
+     * rebuild finds no pixels, so the present fails, and it says that the window showed nothing. A
+     * busy display with the window there does not. */
+    if (ok && sdl3vk_init("Nakagawa GPU lifecycle selftest")) {
+        int warm = 1;
+        for (int k = 0; k < PRESENT_FRAMES; k++) warm &= sdl3vk_present_rgba(px) == 1;
+        const int seen = !sdl3vk_present_unseen();
+        sdl3vk_set_present_nowait(1);
+        s_fence_status_fn = lifecycle_fence_pending;
+        const int busy = sdl3vk_present_rgba(px);
+        const int busy_unseen = sdl3vk_present_unseen();
+        s_fence_status_fn = NULL;
+        sdl3vk_set_present_nowait(0);
+        s_swap_extent_zero_fault = 1;
+        s_pstep_fault = PSTEP_ACQUIRE;
+        s_pstep_fault_result = VK_ERROR_OUT_OF_DATE_KHR;
+        const int got = sdl3vk_present_rgba(px);
+        const int reached = s_pstep_fault == PSTEP_NONE && s_swap_extent_zero_fault == 0;
+        s_pstep_fault = PSTEP_NONE;
+        s_swap_extent_zero_fault = 0;
+        const int unseen = sdl3vk_present_unseen();
+        const int terminal = sdl3vk_renderer_terminal();
+        const int after = sdl3vk_present_rgba(px) == 1;
+        sdl3vk_shutdown();
+        if (!warm || !seen || !reached || got != -1 || !unseen || busy != SDL3VK_PRESENT_DISPLAY_BUSY ||
+            busy_unseen || terminal || !after) {
+            fprintf(stderr, "lifecycle: a present to a minimized window: warm=%d seen before=%d reached=%d "
+                            "present=%d (want -1) unseen=%d (want 1), a busy display=%d (want %d) unseen=%d "
+                            "(want 0), terminal=%d, next shown=%d\n", warm, seen, reached, got, unseen, busy,
+                    SDL3VK_PRESENT_DISPLAY_BUSY, busy_unseen, terminal, after);
+            ok = 0;
+        }
+    } else if (ok) {
+        fprintf(stderr, "lifecycle: init before the minimized present failed\n");
+        ok = 0;
+    }
     /* A file capture's fence wait is the present's own (wait_present_frame). With
      * SR_GPU_TIMESTAMPS the captured frame's GPU time is read like any other present's. A failed
      * wait leaves the renderer terminal, as the copy into the readback buffer may still be
@@ -5395,6 +5884,272 @@ static int sdl3vk_lifecycle_selftest(void) {
     return 0;
 }
 
+/* ---- the graphics again after a lost device (#5857) -----------------------------------------
+ * Each place of the presenter that can meet VK_ERROR_DEVICE_LOST gets it made up once, in a game's
+ * present and in the pause menu's: one line names the loss, sdl3vk_device_restart makes the graphics
+ * again, and the pictures shown after it are those of a run that lost nothing. Then two losses in a
+ * row, one that never ends (the driver does not come back, or loses every new device at once), the
+ * second between two tries, and a window closed while it waits. All of it runs under the validation
+ * layer, which reports an object of the old device that is used, or left behind. */
+static unsigned s_restart_test_released, s_restart_test_made, s_restart_test_kept;
+static unsigned s_restart_test_lose;   /* the coming makes whose new device is lost at once */
+
+static void restart_test_release(void) { s_restart_test_released++; }
+static void restart_test_keep_alive(void) { s_restart_test_kept++; }
+
+static int restart_test_make(void) {
+    Sdl3VkInfo vi;
+    if (!sdl3vk_get_vk(&vi)) return 0;
+    s_restart_test_made++;
+    if (!s_restart_test_lose) return 1;
+    s_restart_test_lose--;
+    sdl3vk_device_lost_made_up();
+    sdl3vk_device_lost_at("a selftest's work on the new device");
+    return 1;   /* the user says all is well: the loss alone must fail the try */
+}
+
+static const Sdl3VkDeviceUsers k_restart_test_users = {
+    restart_test_release, restart_test_make, restart_test_keep_alive
+};
+
+/* Presents `px`, captured, and hashes the file: the picture the presenter was given to show. */
+static uint64_t restart_test_picture(const uint32_t *px) {
+    const char *path = "selftest_restart.ppm";
+    uint64_t h = 0;
+    if (sr_capture_arm(path) && sdl3vk_present_rgba(px) == 1 && sr_capture_result() == 1) {
+        FILE *f = fopen(path, "rb");
+        int c;
+        h = UINT64_C(0xcbf29ce484222325);
+        while (f && (c = fgetc(f)) != EOF) { h ^= (uint64_t)c; h *= UINT64_C(0x100000001b3); }
+        if (f) fclose(f);
+        else h = 0;
+    }
+    remove(path);
+    return h;
+}
+
+/* The pause menu's two layers, uploaded and shown: sdl3vk_present_overlay_layers' result. */
+static int restart_test_overlay(int single) {
+    int w = 0, h = 0, rgba = 0;
+    if (sdl3vk_overlay_extent(&w, &h, &rgba) != 1) return -9;
+    uint32_t *layer = (uint32_t *)calloc((size_t)w * (size_t)h, 4u);
+    if (!layer) return -9;
+    const int r = single ? sdl3vk_present_overlay(layer, w * 4)
+                         : sdl3vk_present_overlay_layers(layer, w * 4, layer, w * 4, w, h);
+    free(layer);
+    return r;
+}
+
+static int sdl3vk_restart_selftest(void) {
+    enum { GAME, MENU, MENU_ONE_IMAGE, IDLE };
+    static const struct { const char *name; int where, step; } cases[] = {
+        { "game: frame fence wait",  GAME, PSTEP_FRAME_WAIT },
+        { "game: acquire",           GAME, PSTEP_ACQUIRE },
+        { "game: image fence wait",  GAME, PSTEP_IMAGE_WAIT },
+        { "game: submit",            GAME, PSTEP_SUBMIT },
+        { "game: present",           GAME, PSTEP_PRESENT },
+        { "menu: upload submit",     MENU, PSTEP_OVL_SUBMIT },
+        { "menu: upload fence wait", MENU, PSTEP_OVL_WAIT },
+        { "menu: frame fence wait",  MENU, PSTEP_FRAME_WAIT },
+        { "menu: acquire",           MENU, PSTEP_ACQUIRE },
+        { "menu: image fence wait",  MENU, PSTEP_IMAGE_WAIT },
+        { "menu: submit",            MENU, PSTEP_SUBMIT },
+        { "menu: present",           MENU, PSTEP_PRESENT },
+        { "one image: upload submit",     MENU_ONE_IMAGE, PSTEP_OVL_SUBMIT },
+        { "one image: upload fence wait", MENU_ONE_IMAGE, PSTEP_OVL_WAIT },
+        { "one image: acquire",           MENU_ONE_IMAGE, PSTEP_ACQUIRE },
+        { "one image: submit",            MENU_ONE_IMAGE, PSTEP_SUBMIT },
+        { "one image: present",           MENU_ONE_IMAGE, PSTEP_PRESENT },
+        { "swapchain rebuild: queue idle", IDLE, PSTEP_NONE },
+    };
+    static uint32_t px[PSP_W * PSP_H], px2[PSP_W * PSP_H];
+    for (uint32_t i = 0; i < PSP_W * PSP_H; i++) {
+        px[i] = 0xff000000u | (i * 2654435761u >> 8);
+        px2[i] = px[i] ^ 0x00ffffffu;
+    }
+    if (!sdl3vk_init("Nakagawa GPU restart selftest")) return cap_test_init_failed();
+    const int errors = sdl3vk_validation_error_count();
+    int ok = 1;
+    const uint64_t want = restart_test_picture(px), want2 = restart_test_picture(px2);
+    const uint64_t saved_interval = s_restart_interval_ns;
+    s_restart_interval_ns = 0;
+    const int ncases = (int)(sizeof cases / sizeof cases[0]);
+    for (int i = 0; ok && i < ncases; i++) {
+        s_restart_tries = 0;
+        s_terminal_lines = 0;
+        s_restart_test_released = s_restart_test_made = 0;
+        int warm = want != 0 && want2 != 0 && want != want2;
+        for (int k = 0; k < PRESENT_FRAMES; k++) warm &= sdl3vk_present_rgba(px) == 1;
+        /* The menu's upload waits for every frame, so a frame or an image is left to wait for only
+         * when it shows its last picture again. */
+        const int again = cases[i].where == MENU &&
+                          (cases[i].step == PSTEP_FRAME_WAIT || cases[i].step == PSTEP_IMAGE_WAIT);
+        if (again) for (int k = 0; k < PRESENT_FRAMES + 1; k++)
+            warm &= (k ? sdl3vk_present_overlay_layers(NULL, 0, NULL, 0, 0, 0) : restart_test_overlay(0)) == 1;
+        if (cases[i].step == PSTEP_IMAGE_WAIT)
+            for (uint32_t k = 0; k < s_swap_n; k++)
+                s_swap_img_fence[k] = s_frame[(s_frame_cursor + 1) % PRESENT_FRAMES].fence;
+        const unsigned losses = sdl3vk_device_losses();
+        s_pstep_fault = cases[i].step;
+        s_pstep_fault_result = VK_ERROR_DEVICE_LOST;
+        int got = 0;
+        if (cases[i].where == IDLE) {
+            s_idle_fault_result = VK_ERROR_DEVICE_LOST;
+            got = create_swapchain() ? 1 : -1;
+        } else {
+            for (int k = 0; k < 8 && !got; k++) {
+                const int shown = cases[i].where == GAME ? sdl3vk_present_rgba(px)
+                                : again ? sdl3vk_present_overlay_layers(NULL, 0, NULL, 0, 0, 0)
+                                : restart_test_overlay(cases[i].where == MENU_ONE_IMAGE);
+                if (s_pstep_fault == PSTEP_NONE) got = shown;
+            }
+        }
+        const int reached = s_pstep_fault == PSTEP_NONE;
+        s_pstep_fault = PSTEP_NONE;
+        const int lost = sdl3vk_device_lost(), terminal = sdl3vk_renderer_terminal();
+        const unsigned lines = s_terminal_lines;
+        const int named = strstr(sdl3vk_device_loss_text(), "VK_ERROR_DEVICE_LOST; the last work") != NULL;
+        const int refused = sdl3vk_present_rgba(px);
+        const int back = sdl3vk_device_restart(&k_restart_test_users);
+        const int fresh = s_dev != VK_NULL_HANDLE && s_restart_test_made == 1u && s_restart_test_released == 1u;
+        const int menu = cases[i].where == GAME ? 1 : restart_test_overlay(cases[i].where == MENU_ONE_IMAGE);
+        const uint64_t a = restart_test_picture(px), b = restart_test_picture(px2);
+        if (!warm || !reached || got != -1 || !lost || !terminal || lines != 1u || !named ||
+            sdl3vk_device_losses() != losses + 1u || refused != -1 || back != 1 || !fresh || menu != 1 ||
+            a != want || b != want2 || sdl3vk_renderer_terminal() || sdl3vk_device_lost()) {
+            fprintf(stderr, "restart: '%s': warm=%d reached=%d result=%d (want -1) lost=%d terminal=%d in "
+                            "%u line(s), named=%d refused=%d restart=%d (want 1) users made=%u released=%u "
+                            "menu after=%d pictures %s\n", cases[i].name, warm, reached, got, lost, terminal,
+                    lines, named, refused, back, s_restart_test_made, s_restart_test_released, menu,
+                    a == want && b == want2 ? "equal" : "DIFFER");
+            ok = 0;
+        }
+    }
+    /* Twice in a row: the graphics just made again are lost at the next present. */
+    if (ok) {
+        s_restart_tries = 0;
+        int back = 1;
+        for (int k = 0; k < 2; k++) {
+            sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+            back &= sdl3vk_present_rgba(px) == -1 && sdl3vk_device_restart(&k_restart_test_users) == 1;
+        }
+        const uint64_t a = restart_test_picture(px);
+        if (!back || a != want || s_restart_tries != 2u) {
+            fprintf(stderr, "restart: twice in a row: back=%d tries=%u (want 2) picture %s\n", back,
+                    s_restart_tries, a == want ? "equal" : "DIFFERS");
+            ok = 0;
+        }
+    }
+    /* A driver that needs a while: two tries fail, the third works, one interval between each two. */
+    if (ok) {
+        s_restart_tries = 0;
+        s_restart_try_ns = 0;
+        s_restart_interval_ns = UINT64_C(60000000);
+        s_restart_fail_tries = 2;
+        sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+        (void)sdl3vk_present_rgba(px);
+        SDL_Event tap;
+        SDL_zero(tap);
+        tap.type = SDL_EVENT_KEY_DOWN;
+        tap.key.scancode = SDL_SCANCODE_RETURN;
+        tap.key.key = SDLK_RETURN;
+        tap.key.down = true;
+        sdl3vk_init_input_profile();
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+        const int keys = s_key_count;
+        const int pushed = SDL_PushEvent(&tap);
+        s_restart_test_kept = 0;
+        const uint64_t t0 = SDL_GetTicksNS();
+        const int back = sdl3vk_device_restart(&k_restart_test_users);
+        const uint64_t took = SDL_GetTicksNS() - t0;
+        const int kept = s_key_count != keys;
+        sdl3vk_set_text_claim(0);
+        if (!pushed || back != 1 || s_restart_tries != 3u || took < UINT64_C(120000000) || kept ||
+            s_restart_test_kept < 2u ||
+            restart_test_picture(px) != want) {
+            fprintf(stderr, "restart: two failed tries: restart=%d tries=%u (want 3) after %llu ms (want "
+                            "120 or more), a key pressed meanwhile kept=%d (want 0), online service=%u "
+                            "(want at least 2)\n", back, s_restart_tries,
+                    (unsigned long long)(took / 1000000u), kept, s_restart_test_kept);
+            ok = 0;
+        }
+        s_restart_interval_ns = 0;
+    }
+    /* The card of before is not back, and a slower kind is there: it is taken after five tries. */
+    if (ok) {
+        const int rank = s_card_rank;
+        s_restart_tries = 0;
+        s_card_rank = -1;   /* better than any card */
+        sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+        (void)sdl3vk_present_rgba(px);
+        const int back = sdl3vk_device_restart(&k_restart_test_users);
+        if (back != 1 || s_restart_tries != RESTART_CARD_WAITS + 1u || s_card_rank != rank ||
+            restart_test_picture(px) != want) {
+            fprintf(stderr, "restart: only a slower card: restart=%d tries=%u (want %u)\n", back,
+                    s_restart_tries, RESTART_CARD_WAITS + 1u);
+            ok = 0;
+        }
+    }
+    /* For ever: no driver comes back, or every new device is lost at once. The tries end, the
+     * renderer is terminal for good, and nothing of it is left. */
+    for (int c = 0; ok && c < 2; c++) {
+        if (!s_dev) {
+            sdl3vk_shutdown();
+            if (!sdl3vk_init("Nakagawa GPU restart selftest")) { ok = 0; break; }
+        }
+        s_restart_tries = 0;
+        s_restart_test_made = 0;
+        if (c == 0) s_restart_fail_tries = 1000;
+        else s_restart_test_lose = 1000;
+        sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+        (void)sdl3vk_present_rgba(px);
+        const int back = sdl3vk_device_restart(&k_restart_test_users);
+        s_restart_fail_tries = s_restart_test_lose = 0;
+        const int again = sdl3vk_device_restart(&k_restart_test_users);
+        const unsigned made = s_restart_test_made;
+        if (back != -1 || again != -1 || s_restart_tries != RESTART_TRIES || sdl3vk_device_lost() ||
+            !sdl3vk_renderer_terminal() || s_dev || s_inst || sdl3vk_present_rgba(px) != -1 ||
+            made != (c ? RESTART_TRIES : 0u) || sdl3vk_overlay_extent(NULL, NULL, NULL) != -1) {
+            fprintf(stderr, "restart: for ever (%s): restart=%d then %d (want -1, -1) after %u tries (want "
+                            "%u) lost=%d terminal=%d device kept=%d users made %u time(s)\n",
+                    c ? "each new device lost" : "no driver", back, again, s_restart_tries, RESTART_TRIES,
+                    sdl3vk_device_lost(), sdl3vk_renderer_terminal(), s_dev != VK_NULL_HANDLE, made);
+            ok = 0;
+        }
+    }
+    /* The window closed while the next try is waited for: the restart ends at once. */
+    if (ok) {
+        sdl3vk_shutdown();
+        if (!sdl3vk_init("Nakagawa GPU restart selftest")) ok = 0;
+        s_restart_interval_ns = UINT64_C(60000000000);
+        s_restart_try_ns = SDL_GetTicksNS();
+        sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+        (void)sdl3vk_present_rgba(px);
+        SDL_Event quit_ev;
+        SDL_zero(quit_ev);
+        quit_ev.type = SDL_EVENT_QUIT;
+        const int pushed = SDL_PushEvent(&quit_ev);
+        const int back = sdl3vk_device_restart(&k_restart_test_users);
+        if (!pushed || back != 0 || s_restart_tries != 0u || sdl3vk_poll() != 0) {
+            fprintf(stderr, "restart: window closed while waiting: restart=%d (want 0) tries=%u (want 0)\n",
+                    back, s_restart_tries);
+            ok = 0;
+        }
+    }
+    s_restart_interval_ns = saved_interval;
+    s_restart_fail_tries = s_restart_test_lose = 0;
+    sdl3vk_shutdown();
+    if (lifecycle_live_objects() != 0 || sdl3vk_validation_error_count() != errors) {
+        fprintf(stderr, "restart: %d object(s) alive after shutdown, %d validation error(s)\n",
+                lifecycle_live_objects(), sdl3vk_validation_error_count() - errors);
+        ok = 0;
+    }
+    if (!ok) return 1;
+    printf("gpu restart selftest: %d places that lose the device OK; twice in a row, a slow driver, no "
+           "driver, every new device lost, and a closed window OK\n", ncases);
+    return 0;
+}
+
 /* ---- window-surface loss (#360) -----------------------------------------------------------
  * Android destroys the window's surface when the app goes to the background and makes a new one
  * when it comes back. A lost surface is replaced: the old swapchain and VkSurfaceKHR go, a new
@@ -5415,18 +6170,82 @@ static int surface_test_push(Uint32 type) {
     return SDL_PushEvent(&ev) ? 1 : 0;
 }
 
+/* What the platform does while a start waits for its surface (s_start_surface_fn). */
+enum { START_BACK, START_BLINK, START_QUIT };
+static int s_start_plan, s_start_turns;
+static void start_test_surface(int turn) {
+    if (!turn) {
+        if (s_start_plan == START_BLINK) {
+            (void)surface_test_push(SDL_EVENT_WILL_ENTER_BACKGROUND);
+            (void)surface_test_push(SDL_EVENT_DID_ENTER_FOREGROUND);
+        }
+        return;
+    }
+    s_start_turns++;
+    if (s_start_plan == START_BACK && s_start_turns == 3) s_no_window_surface_fault = 0;
+    /* Pushed after the turn's own pump, so SDL hands it out at the next turn's poll. */
+    if (s_start_plan == START_QUIT && s_start_turns == 2) (void)surface_test_push(SDL_EVENT_QUIT);
+    if (s_start_turns > 20) s_no_window_surface_fault = 0;   /* a wait that never ends fails */
+}
+
 /* #5089: stand-ins for the platform window SDL holds (the ANativeWindow on Android), which can
  * change at any read. Each surface is really made from the selftest's own SDL window; these
- * pointers are only compared. A read returns `first` for the first `switch_at` reads after
- * surface_test_windows, then `then`. */
+ * pointers are only compared, and our references to them counted (#5435). A read returns `first` for the first
+ * `switch_at` reads after surface_test_windows, then `then`. The activity's window is the one SDL
+ * last read, unless g_surface_activity_window says otherwise. */
 static char g_surface_test_windows[4];
 static void *g_surface_window_first, *g_surface_window_then;
 static unsigned g_surface_window_switch_at, g_surface_window_reads;
 
+static void *g_surface_window_read, *g_surface_activity_window;
+static int g_surface_activity_none, g_surface_make_fault;
+static int g_surface_window_refs[4];     /* ours, by window */
+static int g_surface_window_misuse;      /* a second reference, one too many given back, one given
+                                          * back under a live surface, or a window used without one */
+
 static void *surface_test_window(void) {
-    return g_surface_window_reads++ < g_surface_window_switch_at ? g_surface_window_first
-                                                                 : g_surface_window_then;
+    g_surface_window_read = g_surface_window_reads++ < g_surface_window_switch_at
+                                ? g_surface_window_first : g_surface_window_then;
+    return g_surface_window_read;
 }
+
+static int *surface_test_refs(const void *w) {
+    for (unsigned i = 0; i < 4u; i++)
+        if (w == &g_surface_test_windows[i]) return &g_surface_window_refs[i];
+    g_surface_window_misuse++;
+    return &g_surface_window_refs[0];
+}
+
+static int surface_test_held(void) {
+    int held = 0;
+    for (unsigned i = 0; i < 4u; i++) held += g_surface_window_refs[i];
+    return held;
+}
+
+static void *surface_test_take(void) {
+    void *const w = g_surface_activity_window ? g_surface_activity_window : g_surface_window_read;
+    if (g_surface_activity_none || !w) return NULL;
+    if (surface_test_held() != 0) g_surface_window_misuse++;
+    (*surface_test_refs(w))++;
+    return w;
+}
+
+static void surface_test_give_back(void *w) {
+    if (--*surface_test_refs(w) != 0 || s_surf != VK_NULL_HANDLE) g_surface_window_misuse++;
+}
+
+static VkResult surface_test_make(void *w, VkSurfaceKHR *out) {
+    if (*surface_test_refs(w) != 1) g_surface_window_misuse++;
+    if (g_surface_make_fault) {
+        g_surface_make_fault = 0;
+        return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+    }
+    return SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, out) ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+}
+
+static const SurfaceWindowCalls s_surface_test_calls = {
+    surface_test_window, surface_test_take, surface_test_give_back, surface_test_make,
+};
 
 static const char *surface_test_window_name(const void *w) {
     static const char *const names[4] = { "a", "b", "c", "d" };
@@ -5519,8 +6338,8 @@ static int sdl3vk_surface_selftest(void) {
         cases++;
     }
 
-    /* (b) No window surface: the app is in the background (SDL's own events, as SDL sends them on
-     * Android), or the surface was lost before those events arrived and the platform has none to
+    /* (b) No window surface: the app is in the background (SDL's own events, sent as SDL sends
+     * them on Android, to the watch alone), or the surface was lost before those events arrived and the platform has none to
      * make a new one from. Presents are not shown and nothing is terminal; on the return the
      * surface is replaced and the next present is shown. */
     for (int c = 0; ok && c < 2; c++) {
@@ -5535,10 +6354,9 @@ static int sdl3vk_surface_selftest(void) {
         for (int rep = 0; ok && rep < 2; rep++) {
             const uint64_t surf0 = s_surface_gen, sc0 = sdl3vk_swapchain_generation();
             const uint64_t busy0 = sdl3vk_present_busy_count();
-            int pushed = 1, reached = 1, got;
+            int reached = 1, got;
             if (c == 0) {
-                pushed = surface_test_push(SDL_EVENT_WILL_ENTER_BACKGROUND) &&
-                         surface_test_push(SDL_EVENT_DID_ENTER_BACKGROUND);
+                app_test_leave();
                 got = sdl3vk_present_rgba(px);
             } else {
                 s_no_window_surface_fault = 1;
@@ -5554,29 +6372,35 @@ static int sdl3vk_surface_selftest(void) {
             const int held_terminal = sdl3vk_renderer_terminal();
             const uint64_t held_surfaces = s_surface_gen - surf0;
             const int held_marked = s_surface_withheld;   /* the line marking the start was printed */
+            const int held_unseen = sdl3vk_present_unseen();
             if (c == 0) {
-                pushed &= surface_test_push(SDL_EVENT_WILL_ENTER_FOREGROUND) &&
-                          surface_test_push(SDL_EVENT_DID_ENTER_FOREGROUND);
+                app_test_return();
             } else {
                 s_no_window_surface_fault = 0;
             }
             const int back = sdl3vk_present_rgba(px);
+            const int back_unseen = sdl3vk_present_unseen();
             const uint64_t surfaces = s_surface_gen - surf0;
             const uint64_t chains = sdl3vk_swapchain_generation() - sc0;
             const int after = surface_test_warm(px);
+            if (!held_unseen || back_unseen) {
+                fprintf(stderr, "surface: '%s' (round %d): the window can show nothing read %d, and %d on "
+                                "return (want 1 and 0)\n", name, rep + 1, held_unseen, back_unseen);
+                ok = 0;
+            }
             const int want_got = c == 0 ? SDL3VK_PRESENT_DISPLAY_BUSY : -1;
             const uint64_t want_busy = c == 0 ? 4u : 3u;
-            if (!warm || !pushed || !reached || got != want_got || !busy || busy_n != want_busy ||
+            if (!warm || !reached || got != want_got || !busy || busy_n != want_busy ||
                 held_terminal || held_surfaces != 0 || back != 1 || surfaces != 1 || chains == 0 ||
                 !after || sdl3vk_renderer_terminal() || s_terminal_lines != 0 || !held_marked ||
                 s_surface_withheld) {
-                fprintf(stderr, "surface: '%s' (round %d): warm=%d pushed=%d reached=%d first "
+                fprintf(stderr, "surface: '%s' (round %d): warm=%d reached=%d first "
                                 "present=%d (want %d) later presents not shown=%d, %llu counted "
                                 "(want %llu) terminal=%d surfaces made with none %llu (want 0) "
                                 "present on return=%d (want 1) surfaces replaced %llu (want 1) "
                                 "swapchains made %llu (want >0) later shown=%d terminal lines %u "
                                 "held back marked %d then %d (want 1 then 0)\n",
-                        name, rep + 1, warm, pushed, reached, got, want_got, busy,
+                        name, rep + 1, warm, reached, got, want_got, busy,
                         (unsigned long long)busy_n, (unsigned long long)want_busy, held_terminal,
                         (unsigned long long)held_surfaces, back, (unsigned long long)surfaces,
                         (unsigned long long)chains, after, s_terminal_lines, held_marked,
@@ -5646,6 +6470,50 @@ static int sdl3vk_surface_selftest(void) {
                             "surfaces replaced %llu (want 0), %d validation error(s), %d "
                             "object(s) alive after shutdown\n", neg[i].name, warm, reached, got,
                     terminal, reported, lines, next, (unsigned long long)surfaces, verrors, live);
+            ok = 0;
+        }
+        cases++;
+    }
+
+    /* (c2) The start (#5500): the platform takes the window's surface away while sdl3vk_init opens
+     * the window. The start waits for it and opens; a quit ends the wait; a failure with the
+     * window there stops at once. */
+    static const struct {
+        const char *name;
+        int swap_fault, create_fault, absent, plan;
+        int want_init, want_closed, want_turns;
+    } starts[] = {
+        { "start with no surface, back after three turns",  SWAP_LOST_NONE, 1, 1, START_BACK, 1, 0, 3 },
+        { "start, away and back in one poll",               SWAP_LOST_NONE, 1, 0, START_BLINK, 1, 0, 0 },
+        { "start, surface gone as the swapchain is made",   SWAP_LOST_CAPS_WINDOW_GONE, 0, 0, START_BACK, 1, 0, 3 },
+        { "start with no surface, closed while it waits",   SWAP_LOST_NONE, 1, 1, START_QUIT, 0, 1, 3 },
+        { "start, surface cannot be made",                  SWAP_LOST_NONE, 1, 0, START_BACK, 0, 0, 0 },
+        { "start, surface lost with the window there",      SWAP_LOST_CAPS, 0, 0, START_BACK, 0, 0, 0 },
+    };
+    for (size_t i = 0; ok && i < sizeof starts / sizeof starts[0]; i++) {
+        s_swap_surface_lost_fault = starts[i].swap_fault;
+        s_surface_create_fault = starts[i].create_fault;
+        s_no_window_surface_fault = starts[i].absent;
+        s_start_plan = starts[i].plan;
+        s_start_turns = 0;
+        s_start_surface_fn = start_test_surface;
+        const int init = sdl3vk_init("Nakagawa GPU surface selftest");
+        s_start_surface_fn = NULL;
+        const int closed = sdl3vk_start_closed();
+        const int shown = init && surface_test_warm(px);
+        SrAwayPeriod held;
+        const unsigned away = init ? sdl3vk_take_away_periods(&held, 1u) : 0u;
+        const int verrors = sdl3vk_validation_error_count();
+        sdl3vk_shutdown();
+        const int live = lifecycle_live_objects();
+        if (init != starts[i].want_init || closed != starts[i].want_closed ||
+            s_start_turns != starts[i].want_turns || shown != starts[i].want_init || away != 0u ||
+            verrors != 0 || live != 0) {
+            fprintf(stderr, "surface: '%s': init=%d (want %d) closed=%d (want %d) turns waited %d "
+                            "(want %d) shown=%d away periods %u (want 0), %d validation error(s), "
+                            "%d object(s) alive after shutdown\n", starts[i].name, init,
+                    starts[i].want_init, closed, starts[i].want_closed, s_start_turns,
+                    starts[i].want_turns, shown, away, verrors, live);
             ok = 0;
         }
         cases++;
@@ -6043,17 +6911,14 @@ static int sdl3vk_surface_selftest(void) {
         const int verr0 = sdl3vk_validation_error_count();
         const int warm = surface_test_warm(px);
         const uint64_t surf0 = s_surface_gen;
-        int r[6] = {0, 0, 0, 0, 0, 0}, seq_ok = 0, unproven = 0, pushed = 1;
+        int r[6] = {0, 0, 0, 0, 0, 0}, seq_ok = 0, unproven = 0;
         if (c == 0) {
             s_pstep_fault = PSTEP_ACQUIRE;
             s_pstep_fault_result = VK_ERROR_SURFACE_LOST_KHR;
             r[0] = sdl3vk_present_rgba(px);
             s_pstep_fault = PSTEP_NONE;
             unproven = !s_surface_proven;   /* the replacement has shown nothing yet */
-            pushed = surface_test_push(SDL_EVENT_WILL_ENTER_BACKGROUND) &&
-                     surface_test_push(SDL_EVENT_DID_ENTER_BACKGROUND) &&
-                     surface_test_push(SDL_EVENT_WILL_ENTER_FOREGROUND) &&
-                     surface_test_push(SDL_EVENT_DID_ENTER_FOREGROUND);
+            app_test_trip_quick();
             r[1] = sdl3vk_present_rgba(px);
             r[2] = surface_test_warm(px);
             seq_ok = r[0] == -1 && unproven && r[1] == 1 && r[2] == 1;
@@ -6087,12 +6952,12 @@ static int sdl3vk_surface_selftest(void) {
         const int verrors = sdl3vk_validation_error_count() - verr0;
         sdl3vk_shutdown();
         const int live = lifecycle_live_objects();
-        if (!warm || !pushed || !seq_ok || terminal || lines != 0 || surfaces != 2 ||
+        if (!warm || !seq_ok || terminal || lines != 0 || surfaces != 2 ||
             verrors != 0 || live != 0) {
-            fprintf(stderr, "surface: '%s': warm=%d pushed=%d presents %d %d %d %d %d %d (want "
+            fprintf(stderr, "surface: '%s': warm=%d presents %d %d %d %d %d %d (want "
                             "%s) replacement unproven=%d (want 1) terminal=%d in %u line(s) "
                             "(want 0) surfaces replaced %llu (want 2), %d validation error(s), "
-                            "%d object(s) alive after shutdown\n", name, warm, pushed, r[0],
+                            "%d object(s) alive after shutdown\n", name, warm, r[0],
                     r[1], r[2], r[3], r[4], r[5],
                     c == 0 ? "-1 1 1, rest 0" : "1 2 1 2 1 1", unproven, terminal, lines,
                     (unsigned long long)surfaces, verrors, live);
@@ -6131,7 +6996,7 @@ static int sdl3vk_surface_selftest(void) {
                      surface_test_push(SDL_EVENT_DID_ENTER_BACKGROUND) &&
                      surface_test_push(SDL_EVENT_WILL_ENTER_FOREGROUND) &&
                      surface_test_push(SDL_EVENT_DID_ENTER_FOREGROUND);
-            polled = sdl3vk_poll();   /* the pause loop's poll reads the four events */
+            polled = sdl3vk_poll();   /* the pause loop's poll reads the four events, queued here */
             s_surface_create_fault = c == 0;
             s_surface_support_fault = c == 1;
             int w2 = 0, h2 = 0;
@@ -6222,13 +7087,14 @@ static int sdl3vk_surface_selftest(void) {
 
     /* (w) The frame-rate request's window (#5089): the window the live surface was made from,
      * never the one SDL holds now. SDL changing its window leaves the request on the surface's
-     * window, which that surface keeps alive; a replacement surface records its own; a window that
-     * changes while the surface is made is not known, and the request waits for the next surface;
-     * shutdown forgets it. */
+     * window, which our reference keeps alive; a replacement surface records its own; when the
+     * window changes while the surface is made, no surface is made from either, and the next present
+     * makes it from the new one; shutdown forgets it. */
     if (ok) {
         void *const a = &g_surface_test_windows[0], *const b = &g_surface_test_windows[1];
         void *const c = &g_surface_test_windows[2], *const d = &g_surface_test_windows[3];
-        s_surface_window_fn = surface_test_window;
+        const SurfaceWindowCalls *const calls = s_window_calls;
+        s_window_calls = &s_surface_test_calls;
         surface_test_windows(a, UINT_MAX, a);
         int inited = sdl3vk_init("Nakagawa GPU surface selftest");
         const int verr0 = sdl3vk_validation_error_count();
@@ -6236,42 +7102,170 @@ static int sdl3vk_surface_selftest(void) {
         void *const at_init = frame_rate_window();
         surface_test_windows(b, UINT_MAX, b);   /* SDL let a go and holds b; the surface is a's */
         void *const sdl_changed = frame_rate_window();
-        void *got[3] = { NULL, NULL, NULL };
+        void *got[3] = { NULL, NULL, NULL }, *between = a;
         uint64_t made[3] = { 0, 0, 0 };
         int shown[3] = { 0, 0, 0 };
         for (int k = 0; inited && k < 3; k++) {
-            if (k == 1) surface_test_windows(c, 1u, d);   /* c at the first read, d at the second */
+            if (k == 1) {   /* c when the replacement starts and as it reads the window, then d */
+                surface_test_windows(c, 2u, d);
+                g_surface_activity_window = d;
+            }
             if (k == 2) surface_test_windows(d, UINT_MAX, d);
             const uint64_t surf0 = s_surface_gen;
             s_pstep_fault = PSTEP_ACQUIRE;
             s_pstep_fault_result = VK_ERROR_SURFACE_LOST_KHR;
             (void)sdl3vk_present_rgba(px);
             s_pstep_fault = PSTEP_NONE;
+            if (k == 1) between = frame_rate_window();
             shown[k] = sdl3vk_present_rgba(px);
             made[k] = s_surface_gen - surf0;
             got[k] = frame_rate_window();
+            g_surface_activity_window = NULL;
         }
         const int verrors = sdl3vk_validation_error_count() - verr0;
         if (inited) sdl3vk_shutdown();
         void *const after_shutdown = frame_rate_window();
         const char *const recorded = surface_test_window_name(s_surf_window);
-        s_surface_window_fn = NULL;
+        s_window_calls = calls;
         const int live = lifecycle_live_objects();
-        if (!inited || !warm || at_init != a || sdl_changed != a || got[0] != b || got[1] != NULL ||
+        if (!inited || !warm || at_init != a || sdl_changed != a || got[0] != b || between != NULL || got[1] != d ||
             got[2] != d || made[0] != 1 || made[1] != 1 || made[2] != 1 || shown[0] != 1 ||
             shown[1] != 1 || shown[2] != 1 || after_shutdown != NULL || s_surf_window != NULL ||
             verrors != 0 || live != 0) {
             fprintf(stderr, "surface: 'frame-rate window': init=%d warm=%d; window at init %s "
                             "(want a), after SDL changed its window %s (want a), after a "
-                            "replacement %s (want b), after one made while the window changed %s "
-                            "(want none), after the next %s (want d); surfaces made %llu %llu %llu "
+                            "replacement %s (want b), as the window changed under one %s (want "
+                            "none) and then %s (want d), after the next %s (want d); surfaces made %llu %llu %llu "
                             "(want 1 each), next presents %d %d %d (want 1 each); after shutdown "
                             "%s, recorded %s (want none for both); %d validation error(s), %d object(s) alive\n",
                     inited, warm, surface_test_window_name(at_init), surface_test_window_name(sdl_changed),
-                    surface_test_window_name(got[0]), surface_test_window_name(got[1]),
+                    surface_test_window_name(got[0]), surface_test_window_name(between),
+                    surface_test_window_name(got[1]),
                     surface_test_window_name(got[2]), (unsigned long long)made[0],
                     (unsigned long long)made[1], (unsigned long long)made[2], shown[0], shown[1],
                     shown[2], surface_test_window_name(after_shutdown), recorded, verrors, live);
+            ok = 0;
+        }
+        cases++;
+    }
+
+    /* (y) Whose window a surface is made from (#5435): one reference of ours is taken before the
+     * surface is made and given back after it is destroyed, on every way out. The platform changing
+     * its window under a creation, or after it, means a later present tries again; a failure with
+     * the window unchanged is terminal. `reads` is how often SDL's window is read as a before it is
+     * `then`: a replacement reads it when it starts, as it makes the surface, and after a failure or
+     * when the new surface is lost at once or cannot be presented to. */
+    static const struct {
+        const char *name;
+        int none, other, make_fault, no_support, chain_lost, unproven;
+        unsigned reads;
+        int then_b, want_terminal, want_held;
+    } own[] = {
+        { "the window is replaced",                         0, 0, 0, 0, 0, 0, UINT_MAX, 0, 0, 1 },
+        { "SDL lets the window go before it is taken",      0, 0, 0, 0, 0, 0, 1u, 0, 0, 0 },
+        { "the activity's window goes, SDL's follows",      1, 0, 0, 0, 0, 0, 2u, 0, 0, 0 },
+        { "the activity's window goes, a new one is there", 1, 0, 0, 0, 0, 0, 2u, 1, 0, 0 },
+        { "the activity has a new window, SDL's follows",   0, 1, 0, 0, 0, 0, 2u, 1, 0, 0 },
+        { "the surface fails as the window goes",           0, 0, 1, 0, 0, 0, 2u, 0, 0, 0 },
+        { "the surface fails as a new window comes",        0, 0, 1, 0, 0, 0, 2u, 1, 0, 0 },
+        { "no present support as a new window comes",       0, 0, 0, 1, 0, 0, 2u, 1, 0, 1 },
+        { "lost at once as a new window comes",             0, 0, 0, 0, 1, 0, 2u, 1, 0, 1 },
+        { "lost before a frame, on a window replaced since", 0, 0, 0, 0, 0, 1, 0u, 1, 0, 1 },
+        { "the surface fails, same window",                 0, 0, 1, 0, 0, 0, UINT_MAX, 0, 1, 0 },
+        { "the activity has no window, SDL's stays",        1, 0, 0, 0, 0, 0, UINT_MAX, 0, 1, 0 },
+        { "the activity's window is never SDL's",           0, 1, 0, 0, 0, 0, UINT_MAX, 0, 1, 0 },
+    };
+    const SurfaceWindowCalls *const real_calls = s_window_calls;
+    /* The same as the game opens (#5500): a window that changes under the start's surface or its
+     * first swapchain is the platform's doing, so the start goes on with the new one. */
+    static const struct { const char *name; int make_fault, chain_lost; unsigned reads; int want_init; } opened[] = {
+        { "start, the surface fails as a new window comes",  1, 0, 1u, 1 },
+        { "start, lost at once as a new window comes",       0, 1, 1u, 1 },
+        { "start, the surface fails, same window",           1, 0, UINT_MAX, 0 },
+    };
+    for (size_t i = 0; ok && i < sizeof opened / sizeof opened[0]; i++) {
+        void *const a = &g_surface_test_windows[0], *const b = &g_surface_test_windows[1];
+        s_window_calls = &s_surface_test_calls;
+        g_surface_window_misuse = 0;
+        surface_test_windows(a, opened[i].reads, b);
+        g_surface_make_fault = opened[i].make_fault;
+        if (opened[i].chain_lost) s_swap_surface_lost_fault = SWAP_LOST_CAPS;
+        const int init = sdl3vk_init("Nakagawa GPU surface selftest");
+        void *const from = frame_rate_window();
+        const int shown = init && surface_test_warm(px), held = surface_test_held();
+        const int verrors = sdl3vk_validation_error_count();
+        g_surface_make_fault = 0;
+        s_swap_surface_lost_fault = SWAP_LOST_NONE;
+        sdl3vk_shutdown();
+        const int left = surface_test_held(), misuse = g_surface_window_misuse;
+        memset(g_surface_window_refs, 0, sizeof g_surface_window_refs);
+        s_window_calls = real_calls;
+        const int live = lifecycle_live_objects();
+        const int want = opened[i].want_init;
+        if (init != want || shown != want || held != want || from != (want ? b : NULL) || left != 0 ||
+            misuse != 0 || verrors != 0 || live != 0) {
+            fprintf(stderr, "surface: '%s': init=%d shown=%d references held %d (want %d each), the surface "
+                            "from %s, after shutdown %d, misused %d (want 0 both); %d validation "
+                            "error(s), %d object(s) alive\n", opened[i].name, init, shown, held, want,
+                    surface_test_window_name(from), left, misuse, verrors, live);
+            ok = 0;
+        }
+        cases++;
+    }
+    for (size_t i = 0; ok && i < sizeof own / sizeof own[0]; i++) {
+        void *const a = &g_surface_test_windows[0], *const b = &g_surface_test_windows[1];
+        s_window_calls = &s_surface_test_calls;
+        g_surface_window_misuse = 0;
+        surface_test_windows(a, UINT_MAX, a);
+        const int inited = sdl3vk_init("Nakagawa GPU surface selftest");
+        const int verr0 = sdl3vk_validation_error_count();
+        const int warm = inited && surface_test_warm(px);
+        const int held_first = surface_test_held();
+        if (inited && own[i].unproven) {   /* a replacement on a, which shows nothing */
+            s_pstep_fault = PSTEP_ACQUIRE;
+            s_pstep_fault_result = VK_ERROR_SURFACE_LOST_KHR;
+            (void)sdl3vk_present_rgba(px);
+        }
+        surface_test_windows(a, own[i].reads, own[i].then_b ? b : own[i].reads == UINT_MAX ? a : NULL);
+        g_surface_activity_none = own[i].none;
+        g_surface_activity_window = own[i].other ? b : NULL;
+        g_surface_make_fault = own[i].make_fault;
+        s_surface_support_fault = own[i].no_support;
+        if (own[i].chain_lost) s_swap_surface_lost_fault = SWAP_LOST_CAPS;
+        s_pstep_fault = PSTEP_ACQUIRE;
+        s_pstep_fault_result = VK_ERROR_SURFACE_LOST_KHR;
+        const int got = inited ? sdl3vk_present_rgba(px) : 0;
+        s_pstep_fault = PSTEP_NONE;
+        s_swap_surface_lost_fault = SWAP_LOST_NONE;
+        const int held = surface_test_held(), terminal = sdl3vk_renderer_terminal();
+        const unsigned lines = s_terminal_lines;
+        const int unreached = s_surface_support_fault;
+        s_surface_support_fault = 0;
+        g_surface_activity_none = g_surface_make_fault = 0;
+        g_surface_activity_window = NULL;
+        surface_test_windows(b, UINT_MAX, b);
+        const int back = inited ? sdl3vk_present_rgba(px) : 0;
+        const int after = inited && surface_test_warm(px);
+        const int held_back = surface_test_held();
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (inited) sdl3vk_shutdown();
+        const int left = surface_test_held(), misuse = g_surface_window_misuse;
+        memset(g_surface_window_refs, 0, sizeof g_surface_window_refs);
+        s_window_calls = real_calls;
+        const int live = lifecycle_live_objects();
+        const int want = !own[i].want_terminal;
+        if (!warm || held_first != 1 || unreached || got != -1 || held != own[i].want_held ||
+            terminal != own[i].want_terminal || lines != (unsigned)own[i].want_terminal ||
+            back != (want ? 1 : -1) || after != want || held_back != want || left != 0 || misuse != 0 ||
+            verrors != 0 || live != 0) {
+            fprintf(stderr, "surface: '%s': warm=%d references held %d (want 1) present=%d (want -1), "
+                            "then held %d (want %d) terminal=%d in %u line(s) (want %d) next "
+                            "present=%d (want %d) later shown=%d held %d (want %d both) after "
+                            "shutdown %d, misused %d (want 0 both); %d validation error(s), %d "
+                            "object(s) alive%s\n", own[i].name, warm, held_first, got, held,
+                    own[i].want_held, terminal, lines, own[i].want_terminal, back, want ? 1 : -1, after,
+                    held_back, want, left, misuse, verrors, live,
+                    unreached ? "; the support check was not reached" : "");
             ok = 0;
         }
         cases++;
@@ -6621,6 +7615,141 @@ static int sdl3vk_image_fence_selftest(void) {
     return ok;
 }
 
+/* ---- when each picture reached the screen (#5856) ---------------------------------------------
+ * The production thread and hand-over, with a pretend screen in vkWaitForPresentKHR's place, so no
+ * device with VK_KHR_present_wait is needed. */
+static SDL_AtomicInt s_shown_test_upto;   /* the newest id on the pretend screen */
+static SDL_ThreadID  s_shown_test_presenter;
+static SDL_AtomicInt s_shown_test_own_waits;   /* waits on the presenter's own thread */
+
+static VKAPI_ATTR VkResult VKAPI_CALL shown_test_wait(VkDevice dev, VkSwapchainKHR swap, uint64_t id,
+                                                     uint64_t timeout_ns) {
+    (void)dev; (void)swap;
+    if (SDL_GetCurrentThreadID() == s_shown_test_presenter) SDL_AddAtomicInt(&s_shown_test_own_waits, 1);
+    const uint64_t until = SDL_GetTicksNS() + timeout_ns;
+    do {
+        if (id <= (uint64_t)SDL_GetAtomicInt(&s_shown_test_upto)) return VK_SUCCESS;
+        SDL_DelayNS(500000u);
+    } while (SDL_GetTicksNS() < until);
+    return VK_TIMEOUT;
+}
+
+/* Pictures within a second at most; 0 when none came in `ms`. */
+static unsigned shown_test_take(SrShown *out, SrScreen *screen, unsigned ms) {
+    for (unsigned i = 0; i < ms; i++) {
+        const unsigned n = sdl3vk_take_shown(out, 8u, screen);
+        if (n) return n;
+        SDL_DelayNS(1000000u);
+    }
+    return 0u;
+}
+
+static void shown_test_present(uint64_t queued_ns) {
+    s_present_id++;
+    shown_presented(queued_ns);
+}
+
+static int sdl3vk_shown_selftest(void) {
+    if (s_shown_thread) return 1;   /* a real one runs: this is no Authentic run */
+    const VkSwapchainKHR saved_swap = s_swap;
+    const int saved_fifo = s_shown_fifo;
+    SrShown got[8];
+    SrScreen screen = { 0u, 0u, 0u };
+    const uint32_t saved_n = s_swap_n;
+    int ok = 1;
+#define SHOWN_CHECK(cond, what) do { if (!(cond)) { ok = 0; \
+        fprintf(stderr, "shown selftest: %s\n", (what)); } } while (0)
+    SHOWN_CHECK(sdl3vk_take_shown(got, 8u, &screen) == 0u && !screen.period_ns,
+                "a run that measures nothing named a screen");
+    s_swap = (VkSwapchainKHR)(uintptr_t)0x5856u;
+    s_swap_n = 3u;
+    s_present_ids = s_shown_wanted = 1;
+    s_wait_for_present = shown_test_wait;
+    SDL_SetAtomicInt(&s_shown_test_upto, 0);
+    s_shown_test_presenter = SDL_GetCurrentThreadID();
+    SDL_SetAtomicInt(&s_shown_test_own_waits, 0);
+    shown_start();
+    s_shown_fifo = 1;
+    s_screen_stale = 0;
+    s_screen_period_ns = 16666667u;
+    SHOWN_CHECK(s_shown_thread != NULL, "the thread did not start");
+
+    shown_test_present(1000u);
+    shown_test_present(2000u);
+    SHOWN_CHECK(shown_test_take(got, &screen, 40u) == 0u, "a picture was reported before it was shown");
+    SHOWN_CHECK(screen.period_ns == 16666667u, "the screen's period was not reported");
+    SHOWN_CHECK(screen.room == 2u, "three images, one of them on the screen, leave room for two");
+    uint64_t before = SDL_GetTicksNS();
+    SDL_SetAtomicInt(&s_shown_test_upto, 1);
+    SHOWN_CHECK(shown_test_take(got, &screen, 1000u) == 1u && got[0].queued_ns == 1000u &&
+                    got[0].shown_ns >= before && got[0].shown_ns <= SDL_GetTicksNS(),
+                "the first picture's times");
+    /* Low latency learns from the watch that one of the two is shown, and waits for neither itself.
+     * MUTANT: drop `watched` from latency_skip_present. */
+    {
+        const Sdl3VkLatencyPath path = s_latency_path;
+        const int low = s_low_latency, fifo = s_latency_fifo;
+        const uint64_t id = s_latency_id, shown = s_latency_shown, samples = s_latency_samples,
+                       waiting = s_latency_waiting, hud_samples = s_latency_hud_samples,
+                       hud_waiting = s_latency_hud_waiting;
+        s_latency_path = SDL3VK_LATENCY_PRESENT_WAIT;
+        s_low_latency = SDL3VK_LOW_LATENCY_MEASURE;
+        s_latency_fifo = 1;
+        s_latency_id = 2u;
+        s_latency_shown = 0u;
+        SHOWN_CHECK(latency_skip_present() == 0 && s_latency_shown == 1u && s_latency_samples == samples + 1u &&
+                        SDL_GetAtomicInt(&s_shown_test_own_waits) == 0,
+                    "low latency did not take the shown picture from the watch, or waited beside it");
+        s_latency_path = path;
+        s_low_latency = low;
+        s_latency_fifo = fifo;
+        s_latency_id = id;
+        s_latency_shown = shown;
+        s_latency_samples = samples;
+        s_latency_waiting = waiting;
+        s_latency_hud_samples = hud_samples;
+        s_latency_hud_waiting = hud_waiting;
+    }
+    SDL_SetAtomicInt(&s_shown_test_upto, 2);
+    SHOWN_CHECK(shown_test_take(got, &screen, 1000u) == 1u && got[0].queued_ns == 2000u,
+                "the second picture's times");
+
+    s_present_id++;   /* a present that failed: its id is never shown */
+    shown_test_present(4000u);
+    SDL_SetAtomicInt(&s_shown_test_upto, 4);
+    SHOWN_CHECK(shown_test_take(got, &screen, 1000u) == 1u && got[0].queued_ns == 4000u &&
+                    shown_test_take(got, &screen, 40u) == 0u,
+                "the picture after a failed present");
+
+    /* The swapchain goes while the thread waits on it: it is off it on return, and what was
+     * waiting there is not reported. MUTANT: drop shown_leave_swapchain's wait. */
+    shown_test_present(5000u);
+    SDL_DelayNS(5000000u);
+    shown_leave_swapchain();
+    SHOWN_CHECK(!s_shown_waiting, "the thread still waits on a swapchain that goes");
+    SDL_SetAtomicInt(&s_shown_test_upto, 5);
+    SHOWN_CHECK(shown_test_take(got, &screen, 40u) == 0u, "a picture of the old swapchain was reported");
+
+    const uint32_t epoch = screen.epoch;
+    s_screen_stale = 1;
+    shown_test_present(6000u);
+    SDL_SetAtomicInt(&s_shown_test_upto, 6);
+    SDL_DelayNS(20000000u);
+    SHOWN_CHECK(sdl3vk_take_shown(got, 8u, &screen) == 0u && screen.epoch != epoch,
+                "another screen kept the old one's pictures or its epoch");
+    s_screen_period_ns = 16666667u;
+    s_shown_fifo = 0;
+    SHOWN_CHECK(sdl3vk_take_shown(got, 8u, &screen) == 0u && !screen.period_ns,
+                "a screen was named without VSync");
+#undef SHOWN_CHECK
+    shown_stop();
+    s_swap = saved_swap;
+    s_swap_n = saved_n;
+    s_shown_fifo = saved_fifo;
+    if (ok) printf("gpu capture selftest: shown pictures OK (pretend screen)\n");
+    return ok;
+}
+
 static int sdl3vk_present_pacing_selftest(void) {
     static uint32_t px[PSP_W * PSP_H];
     const uint64_t period = 16683333u;   /* one guest VBLANK, 1001/60000 s */
@@ -6707,6 +7836,16 @@ static int sdl3vk_present_pacing_selftest(void) {
     const int cursor_before = s_frame_cursor;
     const uint64_t slot_busy_before = s_present_busy_slot;
     const int pending_result = sdl3vk_present_rgba(px);
+    /* Every slot reads unfinished; runs that may wait for the display report no backlog. */
+    const int backlog = sdl3vk_present_backlog();
+    sdl3vk_set_present_nowait(0);
+    const int backlog_waiting = sdl3vk_present_backlog();
+    sdl3vk_set_present_nowait(1);
+    if (backlog != PRESENT_FRAMES || backlog_waiting != 0) {
+        fprintf(stderr, "pacing: with every slot pending the backlog read %d, and %d with no-wait off (want %d "
+                        "and 0)\n", backlog, backlog_waiting, PRESENT_FRAMES);
+        ok = 0;
+    }
     const int slot_acquires = s_pace_test_acquires - acquires_before;
     const int slot_cursor = s_frame_cursor;
     const uint64_t slot_counted = s_present_busy_slot - slot_busy_before;
@@ -6800,17 +7939,21 @@ static VkResult lat_test_present(VkQueue queue, const VkPresentInfoKHR *info) {
     return vkQueuePresentKHR(queue, &plain);
 }
 
+/* The tries that found no room on the screen: not judged, and counted with the presents not shown. */
+static uint64_t s_lat_test_held;
+
 /* Presents until `judged` of them reached the skip rule or one was skipped; returns how many. */
 static int lat_test_presents(const uint32_t *px, int judged) {
     const uint64_t skipped = s_latency_skipped, samples = s_latency_samples;
-    for (int tries = 0; tries < judged * 8; tries++) {
+    /* A 60 Hz screen takes a frame every 16 ms, and a try waits 2: eight tries a frame were too few there. */
+    for (int tries = 0; tries < judged * 64; tries++) {
         const int r = sdl3vk_present_rgba(px);
         if (s_latency_skipped != skipped || s_latency_samples - samples >= (uint64_t)judged) {
             if (s_latency_skipped != skipped && r != SDL3VK_PRESENT_DISPLAY_BUSY) return -1;
             break;
         }
         if (r != 1 && r != SDL3VK_PRESENT_DISPLAY_BUSY) return -1;
-        if (r != 1) SDL_DelayPrecise(2000000u);
+        if (r != 1) { s_lat_test_held++; SDL_DelayPrecise(2000000u); }
     }
     return (int)(s_latency_samples - samples);
 }
@@ -6838,15 +7981,15 @@ static int sdl3vk_low_latency_selftest(void) {
     int judged = lat_test_presents(px, window - 1);
     const int early = s_latency_skipped != 0;
     const int acquires = s_pace_test_acquires;
-    const uint64_t busy = sdl3vk_present_busy_count();
+    const uint64_t busy = sdl3vk_present_busy_count() - s_lat_test_held;
     judged += lat_test_presents(px, 1);
     if (early || judged != window || s_latency_skipped != 1 || s_pace_test_acquires != acquires ||
-        sdl3vk_present_busy_count() != busy + 1u) {
+        sdl3vk_present_busy_count() - s_lat_test_held != busy + 1u) {
         fprintf(stderr, "low latency: with 2 frames queued, %d present(s) judged, %llu skipped%s, %d "
                         "acquire(s) and %llu counted for the skipped one (want %d, 1, 0, 1)\n",
                 judged, (unsigned long long)s_latency_skipped, early ? " (early)" : "",
                 s_pace_test_acquires - acquires,
-                (unsigned long long)(sdl3vk_present_busy_count() - busy), window);
+                (unsigned long long)(sdl3vk_present_busy_count() - s_lat_test_held - busy), window);
         ok = 0;
     }
     /* The performance HUD has the queue's row, in a box one row taller. */
@@ -7288,6 +8431,12 @@ static int sdl3vk_present_completed_selftest(void) {
     sdl3vk_set_present_nowait(0);
     /* Every fence waited: the count is the newest submission. */
     const int all = wait_all_present_frames();
+    sdl3vk_set_present_nowait(1);
+    if (sdl3vk_present_backlog() != 0) {
+        fprintf(stderr, "show done: every fence waited, and a backlog of %d\n", sdl3vk_present_backlog());
+        ok = 0;
+    }
+    sdl3vk_set_present_nowait(0);
     if (pending != SDL3VK_PRESENT_DISPLAY_BUSY || s_done_test_calls != calls_before ||
         completed_pending != completed_before || !all ||
         sdl3vk_present_completed() != s_present_submitted) {
@@ -7717,6 +8866,12 @@ static int sdl3vk_capture_selftest_body(void) {
         return 1;
     }
 
+    /* ---- when each picture reached the screen (#5856); no Vulkan needed ------------- */
+    if (!sdl3vk_shown_selftest()) {
+        fprintf(stderr, "gpu capture selftest: shown pictures selftest failed\n");
+        return 1;
+    }
+
     /* ---- mouse aiming (#1791); no Vulkan needed ------------------------------------ */
     if (!sdl3vk_mouse_aim_selftest()) {
         fprintf(stderr, "gpu capture selftest: mouse aim selftest failed\n");
@@ -7750,6 +8905,11 @@ static int sdl3vk_capture_selftest_body(void) {
     /* ---- the registered watch and SDL's live-resize expose (#4335); no Vulkan needed ---- */
     if (!sdl3vk_held_pump_watch_selftest()) {
         fprintf(stderr, "gpu capture selftest: held pump watch selftest failed\n");
+        return 1;
+    }
+    /* ---- the app left and came back, through the watch (#5929); no Vulkan needed ---- */
+    if (!sdl3vk_app_edges_selftest()) {
+        fprintf(stderr, "gpu capture selftest: app edges selftest failed\n");
         return 1;
     }
     /* ---- touch controls (#3444 stage 5); no Vulkan needed -------------------------- */
@@ -7793,6 +8953,8 @@ static int sdl3vk_capture_selftest_body(void) {
     if (!terminal_fault || !terminal_fault[0]) {
         int lifecycle = sdl3vk_lifecycle_selftest();
         if (lifecycle != 0) return lifecycle;
+        const int restart = sdl3vk_restart_selftest();
+        if (restart != 0) return restart;
         /* A failure here fails the run, once the capture cases below have run too. */
         int surface = sdl3vk_surface_selftest();
         if (surface == 77) return surface;

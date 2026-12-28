@@ -247,6 +247,14 @@ static NkCheatDbStatus fetch_body(PackageHttpOpen transport, void *transport_con
         status = fail(NK_CHEAT_DB_HTTP_STATUS, error, error_size, what);
         goto cleanup;
     }
+    /* GitHub serves raw files as plain text or binary, including the JSON source list. */
+    if (!package_http_type_matches(&response, "text/plain") &&
+        !package_http_type_matches(&response, "application/octet-stream") &&
+        (exact_size || !package_http_type_matches(&response, "application/json"))) {
+        status = fail(exact_size ? NK_CHEAT_DB_NOT_A_DATABASE : NK_CHEAT_DB_LIST_INVALID,
+                      error, error_size, "unexpected Content-Type");
+        goto cleanup;
+    }
     if (response.has_content_length && response.content_length > max_bytes) {
         status = fail(exact_size ? NK_CHEAT_DB_SIZE_MISMATCH : NK_CHEAT_DB_TOO_LARGE, error,
                       error_size, "the answer is larger than allowed");

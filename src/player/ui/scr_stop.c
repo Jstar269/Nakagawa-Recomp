@@ -4,8 +4,8 @@
 /* Stop game: the same question quitting with a game running asks, in a flow
    card. KEEP PLAYING holds focus first; STOP GAME is the danger button. Below it,
    the question Back asks at the library: leave full screen, quit or CANCEL; and
-   the question before a build from the Android inbox is added; and the one question about
-   newer versions (#5840). */
+   the questions before a build from the Android inbox is added and before an online game starts
+   while a newer version is out; and the one question about newer versions (#5840). */
 
 #include "player_ui_nk.h"
 #include "nk_ui_text.h"
@@ -45,7 +45,8 @@ PlayerUiAction player_ui_screen_stop(NkUi *ui, const PlayerUiStopModel *model) {
                 result = action(PLAYER_UI_ACTION_BACK, model->title_index,
                                 PLAYER_UI_PRIMARY_NONE);
             }
-            if (nk_ui_button(ui, PLAYER_UI_ID_STOP_CONFIRM, NK_UI_STR(STOP_ACTION), NK_UI_BUTTON_DANGER)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_STOP_CONFIRM, NK_UI_STR(STOP_ACTION),
+                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
                 result = action(PLAYER_UI_ACTION_PRIMARY, model->title_index,
                                 PLAYER_UI_PRIMARY_STOP_GAME);
             }
@@ -82,7 +83,7 @@ PlayerUiAction player_ui_screen_leave(NkUi *ui, const PlayerUiLeaveModel *model)
             {PLAYER_UI_ID_LEAVE_CANCEL, NK_UI_STR(LEAVE_CANCEL), 0u, PLAYER_UI_ACTION_BACK},
             {PLAYER_UI_ID_LEAVE_FULL_SCREEN, NK_UI_STR(LEAVE_FULL_SCREEN), 0u,
              PLAYER_UI_ACTION_LEAVE_FULL_SCREEN},
-            {PLAYER_UI_ID_LEAVE_QUIT, NK_UI_STR(LEAVE_QUIT), NK_UI_BUTTON_DANGER,
+            {PLAYER_UI_ID_LEAVE_QUIT, NK_UI_STR(LEAVE_QUIT), NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL,
              PLAYER_UI_ACTION_QUIT}
         };
         NkUiFlowRow flow;
@@ -184,6 +185,50 @@ PlayerUiAction player_ui_screen_update_question(NkUi *ui,
                              NK_UI_BUTTON_NOT_DEFAULT)) {
                 result = action(PLAYER_UI_ACTION_UPDATE_QUESTION, 0u, PLAYER_UI_PRIMARY_NONE);
                 result.choice_index = 0;
+            }
+            nk_ui_flow_end(ui, &flow);
+        }
+    }
+    scr_flow_end(ui, "", prompts, 3u);
+    return result;
+}
+
+PlayerUiAction player_ui_screen_online_update(NkUi *ui, const PlayerUiOnlineUpdateModel *model) {
+    static const NkUiPromptItem prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(STOP_PROMPT_MOVE)},
+        {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(STOP_PROMPT_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(ONLINE_UPDATE_CANCEL)}
+    };
+    static const struct { NkUiId id; const char *label; uint32_t flags; } buttons[] = {
+        {PLAYER_UI_ID_ONLINE_UPDATE_UPDATE, NK_UI_STR(ONLINE_UPDATE_UPDATE),
+         NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL},
+        {PLAYER_UI_ID_ONLINE_UPDATE_PLAY, NK_UI_STR(ONLINE_UPDATE_PLAY), NK_UI_BUTTON_NOT_DEFAULT}
+    };
+    PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
+    char title[96];
+    float inner;
+    if (ui == NULL || model == NULL) return result;
+    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+                       model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
+    if (inner <= 0.0f) return result;
+    (void)snprintf(title, sizeof(title), NK_UI_STR(ONLINE_UPDATE_TITLE_FORMAT),
+                   safe_text(model->version, ""));
+    nk_ui_text_role(ui, FLOW_ID_TITLE, nk_ui_frame_text(ui, title), NK_UI_TYPE_TITLE,
+                    nk_ui_theme(ui)->paper);
+    nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(ONLINE_UPDATE_BODY), NK_UI_TYPE_BODY_S,
+                    nk_ui_theme(ui)->paper);
+    {
+        NkUiFlowRow flow;
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                     NK_UI_SPACE_3);
+        row.padding_top = NK_UI_SPACE_1;
+        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+            for (size_t i = 0u; i < sizeof(buttons) / sizeof(buttons[0]); ++i) {
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, buttons[i].label, buttons[i].flags));
+                if (nk_ui_button(ui, buttons[i].id, buttons[i].label, buttons[i].flags)) {
+                    result = action(PLAYER_UI_ACTION_ONLINE_UPDATE, 0u, PLAYER_UI_PRIMARY_NONE);
+                    result.choice_index = (int)i + 1;
+                }
             }
             nk_ui_flow_end(ui, &flow);
         }

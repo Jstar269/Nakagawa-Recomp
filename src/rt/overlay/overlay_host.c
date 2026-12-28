@@ -90,14 +90,14 @@ static bool overlay_fonts_from_working_folder(void) {
 #endif
 }
 
-/* The design system's eight font slots, from the first folder that has the face: the
+/* The design system's font slots, from the first folder that has the face: the
    player's, the runtime's own, then (a test build only) the working directory. The Japanese
-   face, read later, keeps every folder's copy, so a copy that cannot be read then is passed
+   and Korean faces are read later and keep every folder's copy, so an unreadable copy is passed
    over for the next (#5934). The roots are
    UTF-8 (SDL's base path, the launcher's SR_UI_ROOT), so the probe reads them as UTF-8, as
    SDL_LoadFile does; a narrow fopen would read them in the ANSI code page and miss a
-   non-ASCII folder. Every face falls back to Geist for Latin and to Noto Sans JP for Japanese
-   names, as in the player. False with the reason in `error`: a face no folder has is missing,
+   non-ASCII folder. Every face falls back to Geist for Latin, to Noto Sans JP for Japanese
+   names and then to Noto Sans KR for Korean ones, as in the player. False with the reason in `error`: a face no folder has is missing,
    but one that is there and cannot be read (empty, truncated, too large) is named by its
    path, so a damaged install is not reported as a missing one. */
 static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_count,
@@ -111,7 +111,8 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
         bool added = false;
         size_t r;
         unreadable[0] = '\0';
-        for (r = 0; r < search_count && (!added || font == NK_UI_FONT_CJK); ++r) {
+        for (r = 0; r < search_count &&
+                    (!added || font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN); ++r) {
             const char *candidate = path;
             bool taken;
             if (r == root_count) {
@@ -120,9 +121,10 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
                 continue;
             }
             if (!nk_platform_file_exists(candidate)) continue;
-            /* The Japanese face is read when a text first needs it (#4027). */
-            taken = font == NK_UI_FONT_CJK ? nk_ui_ttf_add_font_deferred(ttf, font, candidate)
-                                           : nk_ui_ttf_add_font(ttf, font, candidate);
+            /* The Japanese and Korean faces are read only when text first needs them. */
+            taken = font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN
+                        ? nk_ui_ttf_add_font_deferred(ttf, font, candidate)
+                        : nk_ui_ttf_add_font(ttf, font, candidate);
             added = added || taken;
             if (!taken && unreadable[0] == '\0') {
                 snprintf(unreadable, sizeof(unreadable), "%s", candidate);
@@ -140,9 +142,10 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
         }
     }
     for (font = 0; font < NK_UI_FONT_COUNT; ++font) {
-        if (font == NK_UI_FONT_CJK) continue;
+        if (font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN) continue;
         if ((font != NK_UI_FONT_BODY && !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_BODY)) ||
-            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_CJK)) {
+            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_CJK) ||
+            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_KOREAN)) {
             host_error(error, error_size, "the UI fonts' fallback chain could not be set");
             return false;
         }
@@ -421,6 +424,10 @@ void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint3
     }
 }
 
+void nk_overlay_host_opened_by_touch(NkOverlayHost *host) {
+    if (host != NULL) nk_ui_input_touched_elsewhere(&host->input.input);
+}
+
 void nk_overlay_host_close(NkOverlayHost *host) {
     if (host == NULL) return;
     nk_overlay_close(&host->state);
@@ -497,9 +504,17 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event, uint32_t
 
 bool nk_overlay_host_due(const NkOverlayHost *host, double now_s) {
     double at = 0.0;
+    return nk_overlay_host_next_wake(host, now_s, &at) && now_s >= at;
+}
+
+bool nk_overlay_host_next_wake(const NkOverlayHost *host, double now_s, double *at_s) {
     if (host == NULL || !host->state.open) return false;
-    if (host->page_frames < 2 || nk_ui_in_motion(host->ui)) return true;
-    return nk_ui_input_next_wake(&host->input.input, &at) && now_s >= at;
+    nk_ui_input_read(host->ui, now_s);
+    if (host->page_frames < 2 || nk_ui_in_motion(host->ui)) {
+        *at_s = now_s;
+        return true;
+    }
+    return nk_ui_input_next_wake(&host->input.input, at_s);
 }
 
 bool nk_overlay_system_choice(const char *choice, bool system) {
@@ -538,8 +553,8 @@ static const NkUiDrawList *host_frame(NkOverlayHost *host, int pixel_w, int pixe
     memset(&prefs, 0, sizeof(prefs));
     prefs.prompt_style = nk_ui_input_prompt_style(&host->input.input);
     prefs.confirm_east = nk_ui_sdl_input_confirm_east(&host->input);
-    /* The player's choice, or with it on Automatic the system's setting as it is now. The system
-       is asked only then: on Android that is a Java call, which this stack may not make (#5951). */
+    prefs.touch = nk_ui_input_touch_active(&host->input.input);
+    /* Ask the system about motion only when Automatic is selected; on Android this is a Java call. */
     const char *motion = getenv("SR_REDUCE_MOTION");
     prefs.reduce_motion = nk_overlay_system_choice(motion, false) ||
                           (nk_overlay_system_choice(motion, true) &&
@@ -575,6 +590,16 @@ static const NkUiDrawList *host_frame(NkOverlayHost *host, int pixel_w, int pixe
         chosen = nk_overlay_frame(host->ui, &host->state, model);
         if (action != NULL) *action = chosen;
         list = nk_ui_end(host->ui);
+        /* A tapped Back or Resume is the next frame's Back, as Esc is, and that frame is due now. */
+        if (nk_ui_take_prompt_back(host->ui)) {
+            NkUiEvent back;
+            memset(&back, 0, sizeof(back));
+            back.type = NK_UI_EV_BACK;
+            back.down = true;
+            nk_ui_push_event(host->ui, &back);
+            host->page_frames = 0;
+            return list;
+        }
         /* Focus moves by the rectangles of the frame before, so a page needs two frames
            drawn before it can be navigated, and a focus to give back lands on the next. */
         if (host->state.screen != before) {

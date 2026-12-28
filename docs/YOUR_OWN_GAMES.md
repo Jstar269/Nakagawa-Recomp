@@ -317,17 +317,27 @@ Authentic again.
 
 The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and on a game's **Enhanced options**
 page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,
-Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth, Crisp system text and HDR output), **Motion** (Smooth motion, Low
-latency and Frame pacing), **Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed
-readout and Game badge), and **Advanced** (Finer patches, Wider culling, Loading speed, Late pad sampling, Soft
-shadows and Fast forward speed). Each option is one row: move between rows with Up and Down, change the focused row's value with Left and
-Right, or click the value you want. A panel on the right gives the focused option's value, description and caveats.
-On a game's page, inherited values are shown as `Library (value)` in muted text and an override is highlighted.
-Ace-only and Experimental options carry a tag; options that cannot apply as the page stands stay visible but dimmed,
-with the reason in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
+Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth, Crisp system text, Sharp game text, Sharper
+movies and HDR output), **Motion** (Smooth motion, Low latency and Frame pacing), **Sound** (Clean pitched sound and Unclipped sound),
+**Controls** (Stick dead zone), **On-screen** (Speed readout and Game badge), and **Advanced** (Finer patches, Wider
+culling, Loading speed, Late pad sampling, Soft shadows and Fast forward speed). Each option is one row: move between
+rows with Up and Down, change the focused row's value with Left and Right, or click the value you want. A panel on the
+right gives the focused option's value, description and caveats. On a game's page, inherited values are shown as
+`Library (value)` in muted text and an override is highlighted. Ace-only and Experimental options carry a tag; options
+that cannot apply as the page stands stay visible but dimmed, with the reason in the panel. A game's **Texture pack
+folder** and **Remove texture pack** rows are the last rows of Picture.
+
+**Sharp game text** (Experimental) makes a game's text sharper when the render scale is above 1x. Some soft shapes may
+get double edges. Save pictures show the sharp text too.
+
+**Sharper movies** (Experimental) uses Anime4K or FSR 1 to make a game's movies sharper. Screenshots and save pictures
+keep movies as they are. If the graphics card can't run the GPU renderer and the game is drawn in
+software, it enlarges the whole game's picture instead.
 
 **Widescreen** shows more of a game's 3D scene on a screen wider than 16:9. Objects a game skips off screen can pop
 in at the edges. With **Smooth motion** on, Widescreen is unavailable.
+
+If your device can't keep up with **Smooth motion**, the game goes on without it for a while and tells you once.
 
 **HDR output** (Experimental) shows a game's normal picture on an HDR display, with white at the brightness you
 choose. Turn HDR on in your system's display settings first; without it the option has no effect, and its panel says so after a game has run.
@@ -637,7 +647,7 @@ any command with `--help` for its exact options. The runtime's environment switc
 | `inspect <iso> [--json] [--user-data-root DIR]` | A PSP `.iso` and its `PSP_GAME/PARAM.SFO` | Title, disc ID, executable kind and whether packages, fonts and decrypted inputs are present |
 | `prepare <iso> [--dest DIR] [--user-data-root DIR] [--player EXE]` | A PSP `.iso` | Adds the disc to the library (raw discs may go to `--dest`); archive discs are set up through the player executable |
 | `build-package <disc_id> [--module-dir DIR] [--psp-header HDR] [--progress-json [FILE]] [--log-file FILE]` | The selected library entry and its build inputs | Builds or reuses a package. `--progress-json` emits one JSON object per progress event. |
-| `launch <game_dir> [--profile NAME] [--fps-cap N] [--software]` | A prepared game directory with its `manifest.json` | Prints a summary with the executable, ISO, content data root, loose-content roots, planned FPS cap, user data root and font directory. `--profile` sets the runtime's debug logging in the plan: `Standard` leaves `SR_DEBUG` as the environment sets it, `Performance` turns it off, `Benchmark` logs file operations (`SR_DEBUG=0x20`) and `Diagnostics` logs every category (`SR_DEBUG=0xFF`). `--software` selects the software GE rasterizer in the plan. The summary omits the profile's debug setting and the renderer setting. |
+| `launch <game_dir> [--profile NAME] [--fps-cap N] [--software]` | A prepared game directory with its `manifest.json` | Prints a summary with the executable, ISO, content data root, loose-content roots, planned FPS cap, user data root and font directory. `--profile` sets the runtime's debug logging in the plan: `Standard` leaves `SR_DEBUG` as the environment sets it, `Performance` turns it off, `Benchmark` turns it off and records performance figures (`SR_PERF=1`) in `logs/perf.csv` and `logs/perf.json`, and `Diagnostics` logs every category (`SR_DEBUG=0xFF`). `--software` selects the software GE rasterizer in the plan. The summary omits what the profile sets and the renderer setting. |
 | `fonts import <folder> [--choose SLOT=FILE] [--json]` | `.pgf` font files you dumped from your own PSP | Copies them into the player data for the `japanese`, `latin` and `korean` slots |
 | `fonts status [--project-root DIR] [--json]` | The player data and project `font/` folder | The source of each font slot |
 | `fonts remove (--slot SLOT \| --all)` | The player data | Removes fonts this tool imported |

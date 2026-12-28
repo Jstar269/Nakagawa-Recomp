@@ -897,9 +897,10 @@ def thread_start_callers(root):
 
 class HostThreadCreatorAuditTests(unittest.TestCase):
     """Only the documented OSK worker, diagnostic-stream drain, Android output pump,
-    RetroAchievements frame service, Linux keep-awake request, side-by-side file opens, texture-scaling
-    workers, GE thread, host worker, preemption timer and the launcher's game-output relay may create a
-    native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
+    RetroAchievements frame service, Linux keep-awake request, side-by-side file opens,
+    the launcher's game-output relay and game starter, shown-picture watch,
+    texture-scaling workers, GE thread, pipeline-prewarm worker, host worker and preemption timer may
+    create a native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
 
     def test_native_thread_creators_are_allowlisted(self):
         pattern = HOST_THREAD_CREATOR_PATTERN
@@ -917,13 +918,16 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
             creators, ["src/core/nk_adhoc_relay_client.c",  # Win32 DNS worker (#1139)
                        "src/core/nk_adhoc_relay_client.c",  # POSIX DNS worker (#1139)
                        "src/core/nk_platform_posix.c",  # Linux's keep-awake request (#5855)
-                       "src/core/nk_platform_posix.c",  # the Android output pump
                        "src/core/nk_platform_posix.c",  # the launcher's output relay (#3750)
+                       "src/core/nk_platform_posix.c",  # games end with the launcher (#5756)
+                       "src/core/nk_platform_posix.c",  # Android's output pump (#360)
                        "src/core/nk_platform_win32.c",  # the RetroAchievements frame service
                        "src/core/nk_platform_win32.c",  # the launcher's output relay (#3750)
                        "src/core/nk_platform_win32.c",  # side-by-side file opens (#4813, #4820)
                        "src/rt/debug.c",
                        "src/rt/ge_thread.c",  # display lists, behind SR_GE_THREAD (#4276)
+                       "src/rt/gpu_sdl3vk/ge_gpu.c",  # pipelines made ahead, nk-prewarm (#2578)
+                       "src/rt/gpu_sdl3vk/sdl3vk.c",  # when each picture was shown (#5856)
                        "src/rt/gpu_sdl3vk/tex_scale.c",
                        "src/rt/osk_text_entry.c",
                        "src/rt/sched.c",    # the preemption timer
@@ -937,6 +941,14 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
         # The platform's thread is the launcher's output relay only: the runtime never starts
         # one through it.
         self.assertEqual(thread_start_callers(ROOT), ["src/core/nk_launch.c"])
+
+    def test_validation_errors_of_every_thread_are_counted(self):
+        """The validation layer calls back on the thread that called Vulkan. The prewarm worker
+        makes pipelines beside the runtime thread, so a plain counter could lose an error."""
+        source = strip_comments((ROOT / "src/rt/gpu_sdl3vk/sdl3vk.c").read_text(encoding="utf-8"))
+        self.assertRegex(source, r"static\s+atomic_int\s+s_validation_errors;")
+        self.assertIn("atomic_fetch_add(&s_validation_errors, 1)", source)
+        self.assertNotRegex(source, r"s_validation_errors\s*(\+\+|\+=)")
 
     def test_frame_service_allowance_admits_only_its_own_site(self):
         source = (ROOT / WIN32_PLATFORM_SOURCE).read_text(encoding="utf-8")
@@ -1019,6 +1031,8 @@ class HostCallbackEntryAuditTests(unittest.TestCase):
         # the runtime thread, where it runs inside a pump and no guest thread runs. It reads no
         # guest memory: it marks the pump held and stops the audio device, and the scheduler
         # takes the hold out of the guest timeline when the pump returns, on that same thread.
+        # The app's background and foreground events it takes on any thread, into a locked record
+        # that the runtime thread's next poll reads (#5929).
         ("src/rt/gpu_sdl3vk/sdl3vk.c", "SDL_AddEventWatch"),
     }
 

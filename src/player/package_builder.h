@@ -570,7 +570,11 @@ typedef struct {
      * the page. NULL otherwise, and wherever the client says nothing. */
     const char *failure;
     char failure_text[32];    /* what failure points at when the reason holds a number */
+    char media_type[96];      /* Content-Type, empty when absent */
 } PackageHttpResponse;
+
+/* An absent Content-Type leaves validation to the reader. */
+bool package_http_type_matches(const PackageHttpResponse *response, const char *expected);
 
 typedef bool (*PackageHttpOpen)(void *context, const char *url,
                                 const char *allowed_hosts,
@@ -580,38 +584,37 @@ typedef bool (*PackageDownloadContinue)(void *context, uint64_t received,
 
 /* A way to end the native transport's requests from another thread (audit F-32444050: the
  * player's shutdown waited for a RetroAchievements request still on its way, up to WinHTTP's
- * timeouts). package_http_cancel ends the request using it now: a WinHTTP call in progress on it
- * fails (its handle is closed), and no later call on it, a read of its response included, starts. A
- * request started after it is refused before anything is opened or sent
- * (PackageHttpResponse.refused). The libcurl transport checks a flag between library calls.
- * A synchronous DNS lookup can delay that check until it returns. Destroy it only
- * once no request uses it. NULL from create when there is no memory. */
+ * timeouts). package_http_cancel sets a flag and closes nothing. The thread that owns the
+ * request using it reads the flag between its short waits for the network (100 ms), then closes
+ * the request itself, and no later call on it, a read of its response included, starts. A
+ * request started after it is refused before anything is opened or sent (PackageHttpResponse.refused);
+ * one it ends before the answer may have been sent, so that is a failure. On Windows the requests
+ * are asynchronous for this: Microsoft's page on closing a WinHTTP handle says never to close a
+ * synchronous request from another thread, which is how a cancel ended one before (review of
+ * the launcher bundle, finding 8). With libcurl a DNS lookup in progress can delay the check
+ * until it ends. Destroy it only once no request uses it. NULL from create when there is no
+ * memory. */
 typedef struct PackageHttpCancel PackageHttpCancel;
 PackageHttpCancel *package_http_cancel_create(void);
 void package_http_cancel(PackageHttpCancel *cancel);
 void package_http_cancel_destroy(PackageHttpCancel *cancel);
 
-/* How the native transport uses one request's handle with a cancel (review of #2890): only the
- * call in progress may have its handle closed by package_http_cancel, and once a cancel came no
- * call starts and the handle is closed once, by one side, so no call starts on a handle the
- * cancel has closed (one window remains, below).
+/* Called after Go offline becomes active. Wakes every in-flight Windows request; each request's
+ * own thread closes its handle. The libcurl client observes nk_offline() on its next wait. */
+void package_http_end_all(void);
+
+/* How the native transport uses one request's handle with a cancel (review of #2890): once a
+ * cancel came no call starts on it, and it is closed once, by the request that owns it. A
+ * cancel closes no handle, on any host, so no call can be handed one that is gone.
  *  - package_http_call_begin before each call on the handle: false when the handle is gone or a
  *    cancel came, and then nothing is called.
- *  - package_http_call_end after it: false when the cancel came during the call (and then
- *    closed the handle, which is how a blocked synchronous call is ended), or before; no call
- *    follows on that handle.
- *  - package_http_call_release when the request is done: closes the handle unless the cancel
- *    did, and empties the slot.
- * One window remains, inherent to ending a synchronous call by closing its handle: a cancel in
- * the instant between a begin and WinHTTP's own use of the handle closes it before that one call
- * reads it, and the call can then be handed a value WinHTTP has given a new request on another
- * thread. Only WinHTTP's asynchronous mode, where the request's own thread closes the handle,
- * would remove it.
- * A cancel serves one request thread: while one slot is in a call, begin on another is false.
- * With a NULL cancel, begin is true for a handle, end is true and release closes it. Off
- * Windows no handle is closed from another thread: begin and end are false once a cancel
- * came, and the slot's handle stays its own to close. The slot is the transport's; tests give
- * their own close. */
+ *  - package_http_call_end after it: false when a cancel came during the call or before; no
+ *    call follows on that handle.
+ *  - package_http_call_release when the request is done: closes the handle and empties the
+ *    slot.
+ * With a NULL cancel, begin is true for a handle, end is true and release closes it. The slot
+ * is the transport's; tests give their own close. closed_by_cancel is always false: it stays
+ * for the slots written when a cancel still closed a handle. */
 typedef struct PackageHttpCallSlot {
     void *handle;
     void (*close)(void *handle);
@@ -703,10 +706,17 @@ typedef struct {
     void (*close)(void *context);
     /* With false returned, and either may stay NULL: why nothing was sent
        (PackageHttpResponse.refused), or the client's own words for a request that got no
-       answer (PackageHttpResponse.failure). Both must outlive the call. */
+       answer, by a cancel too (PackageHttpResponse.failure). Both must outlive the call. */
     const char *refused;
     const char *failure;
+    char media_type[96];
 } PackageHttpHop;
+
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+bool package_http_test_loopback(const PackageHttpOptions *options, const char *url,
+                                const char *hosts, const char *method, const char *type,
+                                const void *body, size_t size, PackageHttpResponse *out);
+#endif
 
 /* Sends one GET for url with user_agent and fills hop. False when no answer arrived (no
    connection, a TLS failure, a timeout) or nothing was sent, and then hop has nothing to
@@ -716,8 +726,11 @@ typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *u
                                    PackageHttpHop *hop);
 
 /* PackageHttpResponse.refused when a host's HTTPS client is not there to send anything
-   (Linux: the system's libcurl is missing, or lacks a function the transport needs). */
+   (Linux: the system's libcurl is missing, or lacks a function the transport needs, as one
+   before 7.66.0 lacks curl_multi_poll). */
 #define PACKAGE_HTTP_REFUSED_NO_CLIENT "refused: this device has no HTTPS client to use"
+/* PackageHttpResponse.refused, and PackageHttpHop's, while Go offline is on (nk_offline). */
+#define PACKAGE_HTTP_REFUSED_OFFLINE "refused: Go offline is on"
 #define PACKAGE_HTTP_REFUSED_LOCAL_CURL "refused: libcurl beside the Nakagawa executable"
 
 /* The redirect rule the WinHTTP transport keeps, for any host's one-request client: url
@@ -729,12 +742,12 @@ typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *u
    relative one is refused as outside the hosts. The user agent is options->user_agent
    (NULL options or user agent: "NakagawaRecomp/PrerequisiteBootstrap", as WinHTTP's);
    one of NK_ACH_USER_AGENT_MAX bytes or more is refused (response->refused) before anything
-   is sent. options->cancel is not used: ending a request is the client's own. Every answer
-   that is not handed back is closed. When it fails, response->http_status is the status that
-   failed it (0 when no answer arrived), and refused and failure are the client's. An address
-   from a Location that the client refuses is the redirect's failure: http_status is the
-   redirect's and refused is NULL, as the request before it was sent. A cancel is the exception:
-   it is refused between two hops too. */
+   is sent. options->cancel is looked at before each request; ending one is the client's own.
+   Every answer that is not handed back is closed. When it fails, response->http_status is the
+   status that failed it (0 when no answer arrived), and refused and failure are the client's. An
+   address from a Location that the client refuses is the redirect's failure: http_status is the
+   redirect's and refused is NULL, as the request before it was sent. A cancel between two hops is
+   a failure for the same reason. */
 bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response);
@@ -781,6 +794,22 @@ typedef struct {
 bool package_http_curl_bind(PackageCurlApi *api,
                             void *(*lookup)(void *context, const char *symbol), void *context);
 
+/* How the Linux loader reaches a library: the system's functions in the player, a test's own in
+   a test. resolve is nk_platform_real_path's; open, lookup and close are dlopen's, dlsym's and
+   dlclose's. */
+typedef struct {
+    bool (*resolve)(const char *path, char *resolved, size_t capacity);
+    void *(*open)(const char *path);
+    void *(*lookup)(void *library, const char *symbol);
+    int (*close)(void *library);
+} PackageCurlOpener;
+
+/* The choice package_http_curl_system makes, on Linux only: "libcurl.so.4" in each system library
+   folder, then "libcurl-gnutls.so.4" in each. The first that opens, has every function and starts
+   (curl_global_init) stays open and fills api; one that opens and fails is closed and the next
+   is tried. False, with api cleared, when none is left. */
+bool package_http_curl_load(PackageCurlApi *api, const PackageCurlOpener *opener);
+
 /* The system's libcurl ("libcurl.so.4", else "libcurl-gnutls.so.4"), loaded and bound on the
    first call from any thread and kept for the life of the process. NULL when it is missing,
    incomplete, refused because a copy is beside the executable, or on a host other than Linux.
@@ -811,8 +840,9 @@ const char *package_builder_native_session_user_agent(const PackageHttpOptions *
                                                       char *agent, size_t agent_size);
 
 /* Download one manifest item to a .part file, check exact byte count and SHA-256,
- * then atomically promote it. A NULL transport selects native WinHTTP on Windows; elsewhere
- * it is refused (PLATFORM_UNSUPPORTED), so a caller on another host passes its transport. */
+ * then atomically promote it. A NULL transport selects native WinHTTP on Windows, whose
+ * context is NULL or a PackageHttpOptions (its cancel ends the request); elsewhere it is
+ * refused (PLATFORM_UNSUPPORTED), so a caller on another host passes its transport. */
 bool package_builder_download_verified(
     const PackagePrerequisite *item, const char *destination,
     PackageHttpOpen transport, void *transport_context,
@@ -822,6 +852,9 @@ bool package_builder_download_verified(
 
 typedef struct {
     void *thread_handle;
+    /* Ends the download's request when cancel is called; the session's own from a start to
+       its close, NULL otherwise. */
+    PackageHttpCancel *http_cancel;
     volatile int64_t received_bytes;
     volatile int done;
     volatile int cancel_requested;
@@ -848,7 +881,8 @@ bool package_builder_replace_tree(const char *staged_dir, const char *final_dir)
  * still running (a finished one is joined first), or when the thread cannot start.
  * poll reports progress and, once `finished`, the outcome with its error code and
  * message; it returns false only for a NULL session or an unsupported platform.
- * cancel asks the worker to stop; close waits for it and releases its handle. */
+ * cancel asks the worker to stop, and ends a download that waits for the network within
+ * about a tenth of a second; close waits for the worker and releases its handle. */
 bool package_builder_bootstrap_python_start(
     PackageBootstrapSession *session, const PackagePrerequisite *python_item,
     const char *data_root);
@@ -871,6 +905,13 @@ NkResult package_builder_start_prerequisite_fetch(
  * while the session is not building. */
 void package_builder_request_prerequisite_cancel(
     PackageBuildSession *session, const char *cancel_file_path);
+/* For the player's close: asks a running prerequisite fetch to stop, gives it
+ * PACKAGE_PREREQUISITE_STOP_GRACE_MS to end by itself, then ends its process as
+ * package_builder_cancel does (#5665). An ended fetch does no harm: a file counts as
+ * downloaded only once its size and SHA-256 were checked, and the next fetch drops what this
+ * one left half done. Blocks for the grace and the terminate wait at most. */
+#define PACKAGE_PREREQUISITE_STOP_GRACE_MS 2000
+void package_builder_stop_prerequisite_fetch(PackageBuildSession *session);
 /* Deletes the per-user download folder, <data_root>/prerequisites. Returns false, with
  * error_code and error_message set, when data_root is missing, the path is too long, or
  * some files could not be removed. On success error_message is empty unless only
@@ -889,6 +930,15 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
    clears it. */
 void package_builder_test_set_lock_probe_hook(void (*hook)(const char *lock_path, void *ctx),
                                               void *ctx);
+/* Test only, Windows: with a port other than 0 every request of the native transport goes to
+   127.0.0.1 at that port without TLS, whatever host its address names, so that a test's own
+   server can stall it at each stage; 0 ends that. close_thread gives the ID of the thread that
+   closed a request's handle last and forgets it (0: none since the last call). calls_alive
+   counts what requests still share with WinHTTP's callback: 0 once every closed request's
+   handle is gone. */
+void package_builder_test_winhttp_loopback(unsigned short port);
+unsigned long package_builder_test_winhttp_close_thread(void);
+long package_builder_test_winhttp_calls_alive(void);
 #endif
 /* Delete the shared library cache, <data_root>/cache/shared-libraries: the compiled
  * system libraries builds share (#1306), which live only there. A missing cache

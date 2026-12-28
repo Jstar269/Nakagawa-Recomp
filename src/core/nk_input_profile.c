@@ -549,7 +549,8 @@ void nk_input_profile_init_default(NkInputProfile *profile) {
     profile->psp_buttons[NK_PSP_BTN_SQUARE].primary.index = NK_HOST_BUTTON_WEST;
 
     /* HOME stays unbound by default: the pre-profile runtime never mapped the host GUIDE
-     * button, and the default must reproduce that mapping exactly. Users may bind it. */
+     * button, and the default must reproduce that mapping exactly. Guide itself is the pause
+     * button, and the Controls page refuses it for any PSP button. */
     profile->psp_buttons[NK_PSP_BTN_HOME].primary.type = NK_BINDING_NONE;
 
     profile->psp_buttons[NK_PSP_BTN_HOLD].primary.type = NK_BINDING_NONE;
@@ -2534,12 +2535,15 @@ NkResult nk_input_profile_file_load(
         return NK_ERROR_GENERIC;
     }
 
-    if (!nk_platform_file_exists(file_path)) {
+    /* Not found only when the system says the name is missing: a name it will not show, or
+       one that is no file, fails as a file that cannot be opened does. */
+    const bool there = nk_platform_file_exists(file_path);
+    if (!there && nk_platform_path_missing(file_path)) {
         diag_set(diag_buf, diag_buf_sz, "input profile file not found: '%s'", file_path);
         return NK_ERROR_FILE_NOT_FOUND;
     }
 
-    FILE *f = nk_fopen_utf8(file_path, "rb");
+    FILE *f = there ? nk_fopen_utf8(file_path, "rb") : NULL;
     if (!f) {
         diag_set(diag_buf, diag_buf_sz, "failed to open profile file '%s'", file_path);
         return NK_ERROR_IO;

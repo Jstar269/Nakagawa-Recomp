@@ -2511,7 +2511,8 @@ static void test_invalid_utf8_path_is_refused(const char *test_dir) {
     assert(nk_library_load(&lib, valid_path) == NK_OK);
     assert(nk_library_count(&lib) == 1);
     snprintf(bad_path, sizeof(bad_path), "%s%c\xff.json", test_dir, nk_platform_path_separator());
-    assert(nk_library_load(&lib, bad_path) == NK_OK);
+    /* A name the system can't answer for is no empty library: what it holds is unknown. */
+    assert(nk_library_load(&lib, bad_path) == NK_ERROR_IO);
     assert(nk_library_count(&lib) == 0);
     assert(nk_library_save(&lib, bad_path) == NK_ERROR_IO);
     assert(nk_library_save(&lib, NULL) == NK_ERROR_IO);

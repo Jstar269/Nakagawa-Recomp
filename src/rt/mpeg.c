@@ -2707,11 +2707,22 @@ uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint3
 #endif
     }
     free(out);
-    /* Movie provenance (#2111, ge_shared.h): an 8888 conversion writes one w x h picture at dest;
+    /* Movie provenance (#2111, ge_shared.h): an 8888 conversion writes w x h pixels of the picture at
+     * dest. Its rows are the ones the header's plane pointers name, whatever y is, so conversions whose
+     * luma pointers each start 8 bytes a row below the last (ycbcr_luma_at) are strips of one picture;
      * the 16-bit modes write 32-pixel blocks 64 pixels apart, which is no picture a texture or a
      * framebuffer shows whole, so they are not noted. */
-    if (ctx->pixelMode == 3)
+    if (ctx->pixelMode == 3 && mode2) {
+        /* A mode-2 picture is not in guest memory: no plane pointer says which of its rows these are, and
+         * a conversion always starts at its first row. So it is a picture that no strip extends. */
         sr_movie_note_picture(ctx->guestAddr, span.first, frameWidth, 3u, (uint32_t)w, (uint32_t)h);
+    } else if (ctx->pixelMode == 3) {
+        int luma;
+        const uint32_t column = ycbcr_luma_at((uint32_t)x, 0u, l.height, &luma);
+        const uint32_t at = l.plane[luma] + column;
+        const SrMovieRows rows = { at, at + (uint32_t)h * 8u, l.height };
+        sr_movie_note_strip(ctx->guestAddr, span.first, frameWidth, 3u, (uint32_t)w, (uint32_t)h, &rows);
+    }
     if (mpeg_log_on()) {
         static int n = 0;
         if (n++ < 32 || (n & 0xFF) == 0)

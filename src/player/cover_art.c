@@ -17,7 +17,8 @@
 static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context) {
     static const PackageHttpOptions options = { NK_COVER_ART_USER_AGENT, NULL };
     if (transport) return transport;
-    if (context) *context = (void *)&options;
+    /* The caller's PackageHttpOptions carry its cancel (cover_art.h). */
+    if (context && !*context) *context = (void *)&options;
     return package_builder_native_transport();
 }
 
@@ -369,7 +370,8 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
 
     memset(&response, 0, sizeof(response));
     if (!transport(transport_context, url, allowed_hosts, &response)) {
-        /* Refused on this device, nothing sent: Linux without a libcurl it can use (#5663). */
+        /* Both transports report an interrupted connection as refused (#5168). */
+        if (should_cancel && should_cancel(cancel_ctx)) return NK_COVER_ART_CANCELLED;
         if (response.refused) return NK_COVER_ART_UNSUPPORTED;
         /* The server says it has no such picture. Any other failure says nothing about that. */
         return response.http_status == 404 || response.http_status == 410
@@ -404,7 +406,8 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
             goto cleanup;
         }
         if (!response.read || !response.read(response.context, chunk, sizeof(chunk), &bytes_read)) {
-            status = NK_COVER_ART_UNREACHABLE;
+            status = should_cancel && should_cancel(cancel_ctx) ? NK_COVER_ART_CANCELLED
+                                                                : NK_COVER_ART_UNREACHABLE;
             goto cleanup;
         }
         if (bytes_read == 0u) break;
@@ -438,7 +441,8 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
         status = NK_COVER_ART_UNREACHABLE;
         goto cleanup;
     }
-    if (!nk_cover_art_validate_png(buffer, used, NK_COVER_ART_MAX_SIDE)) {
+    if (!package_http_type_matches(&response, "image/png") ||
+        !nk_cover_art_validate_png(buffer, used, NK_COVER_ART_MAX_SIDE)) {
         status = NK_COVER_ART_INVALID_PNG;
         goto cleanup;
     }

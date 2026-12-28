@@ -158,7 +158,10 @@ void sr_audio_pause_leave(void) {}
 int sr_audio_pause_script_ready(void) { return 1; }
 /* A held window pump stops and restarts the device (#4335); the gate has none. */
 int sr_audio_host_hold(void) { return 0; }
+void sr_audio_set_rate(double rate) { (void)rate; }
 int sr_audio_host_release(void) { return 1; }
+/* No network code (hle_network.c), so a paused run has nothing to leave. */
+void sr_net_paused_look(void) {}
 /* driver.c opens the host audio device before the scheduler starts (#2361); the microtest never
  * enters the scheduler, and this link has no audio backend: no device. */
 int sr_audio_init(void) { return -1; }
@@ -242,6 +245,8 @@ int      gui_display_refused(void) { return 0; }
 /* Nor does it need a window, so none is refused (#5083). */
 int      gui_window_refused(void) { return 0; }
 void     sr_mods_start(void) {}
+/* driver.c's crash report on Windows names lost graphics; the gate has none. */
+unsigned gui_graphics_losses(const char **last) { if (last) *last = ""; return 0u; }
 void     gui_pump(void) {}
 uint32_t gui_buttons(void) { return 0u; }
 uint32_t gui_consume_button_pulses(void) { return 0u; }
@@ -250,6 +255,7 @@ int      gui_stick_dead_zone(void) { return 0; }
 int      gui_pad_present(void) { return 0; }
 void     gui_ace_vblank(uint32_t vcount) { (void)vcount; }
 int      gui_present(uint32_t fbaddr, int fmt, uint32_t stride) { (void)fbaddr; (void)fmt; (void)stride; return 1; }
+int      gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) { (void)fbaddr; (void)fmt; (void)stride; return 0; }
 /* The gate never runs a headless acceptance launch. */
 int      gui_headless_acceptance_requested(void) { return 0; }
 int      gui_headless_acceptance_ready(void) { return 0; }

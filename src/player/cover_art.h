@@ -136,7 +136,10 @@ bool nk_cover_art_validate_png_header(const uint8_t *bytes, size_t size,
 bool nk_cover_art_validate_png(const uint8_t *bytes, size_t size, uint32_t max_side);
 
 /* Fetch a PNG from an HTTPS URL allowed by `allowed_hosts` and atomically write
-   it to `dest_path`. Pass transport == NULL for the platform native transport. A
+   it to `dest_path`. Pass transport == NULL for the platform native transport, with
+   transport_context NULL or a PackageHttpOptions: its cancel ends a request that waits
+   on the network, which `should_cancel` alone cannot (#5665). A request that fails
+   once `should_cancel` says so is NK_COVER_ART_CANCELLED. A
    response whose final URL (after redirects) is not on `allowed_hosts` is refused
    with NK_COVER_ART_REDIRECT_REFUSED before any byte is read. `cache_lock` may be
    NULL. What is at `dest_path` stays until a whole, checked picture has arrived, and is

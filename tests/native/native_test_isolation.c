@@ -52,7 +52,9 @@
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -740,3 +742,22 @@ const char *native_test_get_real_config_probe(void) {
 const char *native_test_get_real_config_probe_at(size_t index) {
     return index < g_real_config_count ? g_real_config[index].path : "";
 }
+
+#if defined(NK_PLATFORM_HAS_STOP_TEST_SEAM)
+static int g_unstoppable;
+
+void native_test_make_unstoppable(NkProcessHandle *process, NkProcessHandle *real) {
+    assert(!g_unstoppable && process->is_active && process->process_id > 0);
+    *real = *process;
+    g_unstoppable = process->process_id;
+    nk_platform_test_set_unstoppable(g_unstoppable);
+}
+
+void native_test_make_stoppable(NkProcessHandle *process, const NkProcessHandle *real) {
+    /* The handle was the child's own all along; a session that let go of it has closed it. */
+    assert(g_unstoppable > 0 && real->process_id == g_unstoppable);
+    assert(process->process_id == 0 || process->process_id == g_unstoppable);
+    nk_platform_test_set_unstoppable(0);
+    g_unstoppable = 0;
+}
+#endif

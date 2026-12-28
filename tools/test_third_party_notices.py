@@ -1020,7 +1020,8 @@ class TestNativePackageNoticesGate(unittest.TestCase):
         combined = (self.pkg_dir / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
         wanted = [record for record in inventory()["native"]["linked_components"]
                   if any(path.startswith("assets/") for path in record.get("source_paths", []))]
-        self.assertEqual(len(wanted), 6)
+        self.assertEqual(len(wanted), 7)
+        notice = " ".join((ROOT / "NOTICE.md").read_text(encoding="utf-8").split())
         for record in wanted:
             with self.subTest(component=record["id"]):
                 self.assertEqual(combined.count(f"Component: {record['name']}\n"), 1)
@@ -1029,7 +1030,11 @@ class TestNativePackageNoticesGate(unittest.TestCase):
                 self.assertEqual(entries[0]["copyright_notices"], record["copyright_notices"])
                 text = (self.pkg_dir / "THIRD_PARTY_NOTICES" / entries[0]["license_file"]).read_text(encoding="utf-8")
                 self.assertEqual(text.strip(), (ROOT / record["license_texts"][0]["file"]).read_text(encoding="utf-8").strip())
-                if record["spdx_id"] == "OFL-1.1":
+                if record["id"] == "ui-font-noto-sans-kr":
+                    # Its licence text has no copyright line; NOTICE.md gives the one of the font's name table.
+                    self.assertNotIn("opyright", text.splitlines()[0])
+                    self.assertIn(f'"{record["copyright_notices"][0]}"', notice)
+                elif record["spdx_id"] == "OFL-1.1":
                     self.assertEqual(record["copyright_notices"], [text.splitlines()[0]])
         files = [name for c in result["components"]
                  for name in (c["license_file"], *c.get("additional_license_files", []))]

@@ -73,14 +73,39 @@ MAX_LIBRARY_JSON_NODES = max(
 )
 
 
+def _library_unreadable(path: Path, exc: BaseException) -> ValueError:
+    return ValueError(
+        f"{path}: library JSON is unreadable or exceeds a bounded-input limit: {exc}"
+    )
+
+
+def _library_file_is_there(path: Path) -> bool:
+    """True when something has the library's name, False when the system says it is missing.
+
+    Any other answer (access refused, a device that does not answer) raises the
+    loader's ``ValueError``: what the library holds is then unknown, and unknown is
+    never read as an empty library. src/core/nk_library.c makes the same split
+    (review of the launcher bundle, finding 12).
+    """
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise _library_unreadable(path, exc) from exc
+    return True
+
+
 def _existing_schema_version(path: Path) -> Optional[int]:
     """The integer schema_version of the library file at ``path``, or None.
 
-    None when there is no file or it cannot be read as a library object: the
-    loader has already reported such a file, and replacing it loses nothing a
-    reader could use.
+    None when there is no file or what it holds is no library object: the loader
+    has already reported such a file, and replacing it loses nothing a reader
+    could use. A file that cannot be read now (another program holds it, or the
+    system refuses it) is not that: it raises the loader's ``ValueError``, so that
+    a save leaves it as it is.
     """
-    if not path.is_file():
+    if not _library_file_is_there(path):
         return None
     try:
         data = read_bounded_json(
@@ -91,7 +116,9 @@ def _existing_schema_version(path: Path) -> Optional[int]:
             max_items=MAX_LIBRARY_JSON_ITEMS,
             max_nodes=MAX_LIBRARY_JSON_NODES,
         )
-    except (OSError, BoundedJsonError, ValueError):
+    except OSError as exc:
+        raise _library_unreadable(path, exc) from exc
+    except ValueError:
         return None
     if not isinstance(data, dict):
         return None
@@ -349,7 +376,9 @@ class GameLibrary:
         """
         path = Path(file_path).resolve()
         library = cls(storage_file=path)
-        if not path.is_file():
+        # Empty only when the name is missing. What is there and is no file (a
+        # folder of that name) fails in the read below, in the same words.
+        if not _library_file_is_there(path):
             return library
 
         try:
@@ -362,9 +391,7 @@ class GameLibrary:
                 max_nodes=MAX_LIBRARY_JSON_NODES,
             )
         except (OSError, BoundedJsonError) as exc:
-            raise ValueError(
-                f"{path}: library JSON is unreadable or exceeds a bounded-input limit: {exc}"
-            ) from exc
+            raise _library_unreadable(path, exc) from exc
 
         # Fail closed on a schema this loader does not understand, the way the
         # native loader in src/core/nk_library.c already does. Interpreting the

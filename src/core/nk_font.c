@@ -827,16 +827,38 @@ static bool font_check_latin_index_file(const char *cache_dir, int index,
     return ok;
 }
 
+/* Keep the reader's exact reason for the game log and the developer log. Only the
+ * launcher needs the recovery instruction. Never reopen the list to diagnose a read. */
+static void font_manifest_problem(const FontManifest *manifest, char *message, size_t size,
+                                  NkFontManifestProblem *problem) {
+    const char *step = manifest->unreadable
+        ? "The list of your imported fonts couldn't be read. Try again."
+        : "The list of your imported fonts is damaged. Select Remove imported fonts, then import them again.";
+    if (problem) {
+        problem->message = step;
+        font_copy_text(problem->cause, sizeof(problem->cause), message);
+    }
+    font_copy_text(message, size, step);
+}
+
 NkFontStatus nk_font_check_cache(const char *user_data_root, char *out_message, size_t message_max_len) {
+    return nk_font_check_cache_with_problem(user_data_root, out_message, message_max_len, NULL);
+}
+
+NkFontStatus nk_font_check_cache_with_problem(const char *user_data_root, char *out_message,
+                                              size_t message_max_len, NkFontManifestProblem *problem) {
     char cache_dir[NK_MAX_PATH];
     FontManifest manifest;
     NkFontStatus status;
     char message[NK_FONT_TEXT_MAX] = "";
+    if (problem) *problem = (NkFontManifestProblem){0};
     if (!nk_font_get_cache_dir(user_data_root, cache_dir, sizeof(cache_dir))) {
         font_copy_text(out_message, message_max_len, "PSP font cache location is unavailable.");
         return NK_FONT_STATUS_MISSING;
     }
     status = font_load_manifest(cache_dir, &manifest, message, sizeof(message));
+    if (status == NK_FONT_STATUS_INVALID)
+        font_manifest_problem(&manifest, message, sizeof(message), problem);
     if (status == NK_FONT_STATUS_OK) {
         for (int slot = 0; slot < NK_FONT_SLOT_COUNT && status == NK_FONT_STATUS_OK; slot++) {
             char reason[NK_FONT_TEXT_MAX] = "";
@@ -944,14 +966,23 @@ NkFontSlotCheck nk_font_check_cache_latin_index_file(const char *user_data_root,
 
 void nk_font_slot_states(const char *user_data_root, const char *project_root,
                          NkFontSlotState states[NK_FONT_SLOT_COUNT]) {
+    nk_font_slot_states_with_problem(user_data_root, project_root, states, NULL);
+}
+
+void nk_font_slot_states_with_problem(const char *user_data_root, const char *project_root,
+                                      NkFontSlotState states[NK_FONT_SLOT_COUNT],
+                                      NkFontManifestProblem *problem) {
     char cache_dir[NK_MAX_PATH];
     FontManifest manifest;
     char manifest_message[NK_FONT_TEXT_MAX] = "";
     NkFontStatus manifest_status = NK_FONT_STATUS_MISSING;
+    if (problem) *problem = (NkFontManifestProblem){0};
     if (!states) return;
     memset(&manifest, 0, sizeof(manifest));
     if (nk_font_get_cache_dir(user_data_root, cache_dir, sizeof(cache_dir))) {
         manifest_status = font_load_manifest(cache_dir, &manifest, manifest_message, sizeof(manifest_message));
+        if (manifest_status == NK_FONT_STATUS_INVALID)
+            font_manifest_problem(&manifest, manifest_message, sizeof(manifest_message), problem);
     }
     for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) {
         NkFontSlotState *state = &states[slot];
