@@ -161,11 +161,11 @@ static int ge_sync_block(const char *api, uint32_t *result) {
     }
     return 1;
 }
-/* pspautotests tests/gpu/ge/intrsuspend (issue #5681): with thread dispatch or the CPU's interrupts
- * suspended, the waiting forms of both syncs answer CAN_NOT_WAIT whether or not anything is left to
- * draw. Interrupt context is not decided here. */
-static int ge_sync_wait_refused(void) {
-    return !sched_wait_permitted() && !sched_is_intr_context();
+/* pspautotests tests/gpu/ge/intrsuspend and tests/intr/waits.expected: a finish callback
+ * or interrupt handler gets ILLEGAL_CONTEXT even if the GE has finished drawing. */
+static uint32_t ge_sync_wait_error(void) {
+    if (hle_in_interrupt_handler()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+    return sched_wait_permitted() ? 0u : SCE_KERNEL_ERROR_CAN_NOT_WAIT;
 }
 static int s_ge_free_ready;                      /* the FIFO has been built */
 uint64_t s_ge_list_order;
@@ -738,7 +738,7 @@ unsigned sr_hle_test_ge_late_stall_ignored(void) { return s_ge_late_stall_ignore
  *      sceGeDrawSync(0) in between, and others as 0 (ge-list-sync-after-reenqueue,
  *      ge-list-sync-stale-1..3); the driver's list lifecycle has no transition that frees
  *      a slot there, so this keeps 0 until a sceGeDrawSync(0).
- *   0, the wait: CAN_NOT_WAIT with dispatch or interrupts suspended (ge_sync_wait_refused);
+ *   0, the wait: ge_sync_wait_error checks the caller before the completion bit;
  *      otherwise returns 0 once the slot's completion bit is set, as the driver waits on the
  *      list's event flag bit (see GE_LIST_FREE above). A caller with no guest thread to park
  *      stops the run by name instead. */
@@ -760,7 +760,8 @@ static uint32_t h_GeListSync(CpuState *s) {
         fprintf(stderr, "GE_SYNC: qid=0x%08x syncType=%u status=%d (cur_pc=0x%08x)\n",
                 qid, syncType, l->status, l->current_pc);
     if (syncType == 0u) {
-        if (ge_sync_wait_refused()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+        uint32_t error = ge_sync_wait_error();
+        if (error) return error;
         for (;;) {
             ge_lists_finish_stopped(s);
             if (s->flow_kind == SR_FLOW_FATAL) return 0;   /* a handler stopped the run: no wait */
@@ -864,7 +865,10 @@ static uint32_t h_GeDrawSync(CpuState *s) {
      * not return in another (ge-draw-sync-after-reset-wait); with no list active this returns. */
     uint32_t mode = A0;
     if (mode > 1u) return GE_ERROR_INVALID_MODE;
-    if (mode == 0u && ge_sync_wait_refused()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (mode == 0u) {
+        uint32_t error = ge_sync_wait_error();
+        if (error) return error;
+    }
     int recorded = 0;
     for (;;) {
         ge_lists_finish_stopped(s);

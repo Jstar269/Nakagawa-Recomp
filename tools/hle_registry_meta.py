@@ -4661,8 +4661,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_ge_break_continue",
             "tests/native/hle_thread_selftest.c:test_ge_blocking_sync_waits_for_stalled_list",
             "tests/native/hle_thread_selftest.c:test_ge_sync_ids_match_psp",
+            "pspautotests tests/gpu/ge/intrsuspend and tests/intr/waits.expected",
+            "tests/native/hle_thread_selftest.c:test_ge_sync_in_handlers",
+            "tests/native/hle_thread_selftest.c:test_ge_wait_refused_with_dispatch_or_interrupts_suspended",
         ],
-        "limitation": "the syncType 1 peeks (paused 4, stalled 3, 0x80000100 for an unknown id, a reset-removed list or a list after a sceGeDrawSync(0)), the 0x80000107 for other sync types and the syncType 0 results (0 at once for a completed list, no return for a list a reset removed) are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the queued peek 1 follows uofw unmeasured; a completed list's peek before any sceGeDrawSync(0) read 0 in one PSP launch and often 0x80000100 in others, and the runtime keeps 0 until a sceGeDrawSync(0); with dispatch or interrupts suspended syncType 0 returns 0x800201A7 (pspautotests tests/gpu/ge/intrsuspend, issue #5681); command-boundary timing is not measured",
+        "limitation": "the syncType 1 peeks (paused 4, stalled 3, 0x80000100 for an unknown id, a reset-removed list or a list after a sceGeDrawSync(0)), the 0x80000107 for other sync types and the syncType 0 results (0 at once for a completed list, no return for a list a reset removed) are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the queued peek 1 follows uofw unmeasured; a completed list's peek before any sceGeDrawSync(0) read 0 in one PSP launch and often 0x80000100 in others, and the runtime keeps 0 until a sceGeDrawSync(0). Command-boundary timing is not measured. "
+                      "The wait returns 0x80020064 in a finish callback or VBLANK handler and 0x800201A7 on a thread with dispatch or interrupts suspended.",
     },
     "h_GeGetCmd": {
         "status": "partial",
@@ -4680,8 +4684,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_ge_break_continue",
             "tests/native/hle_thread_selftest.c:test_ge_blocking_sync_waits_for_stalled_list",
             "tests/native/hle_thread_selftest.c:test_ge_sync_ids_match_psp",
+            "pspautotests tests/gpu/ge/intrsuspend and tests/intr/waits.expected",
+            "tests/native/hle_thread_selftest.c:test_ge_sync_in_handlers",
+            "tests/native/hle_thread_selftest.c:test_ge_wait_refused_with_dispatch_or_interrupts_suspended",
         ],
-        "limitation": "the mode 1 peeks (paused 2, stalled 3, 0 after a reset) and the 0x80000107 for modes 2 and -1 are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the mode 0 wait frees completed lists' slots, so their peeks read 0x80000100 afterwards (measured); after a reset of a stalled list the PSP's mode 0 returned in some launches and did not return in others, and the runtime returns; with dispatch or interrupts suspended mode 0 returns 0x800201A7 (pspautotests tests/gpu/ge/intrsuspend, issue #5681)",
+        "limitation": "the mode 1 peeks (paused 2, stalled 3, 0 after a reset) and the 0x80000107 for modes 2 and -1 are measured (PSP-GE-CONTROL-001, PSP-GE-SYNC-001); the mode 0 wait frees completed lists' slots, so their peeks read 0x80000100 afterwards (measured); after a reset of a stalled list the PSP's mode 0 returned in some launches and did not return in others, and the runtime returns. "
+                      "The wait returns 0x80020064 in a finish callback or VBLANK handler and 0x800201A7 on a thread with dispatch or interrupts suspended.",
     },
     "h_DcacheRangeMaintenance": {
         "status": "partial",

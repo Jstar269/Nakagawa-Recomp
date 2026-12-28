@@ -56550,6 +56550,59 @@ static void gm_reset(void) {
     sr_hle_test_ge_finish_masked_reset();
 }
 
+/* pspautotests tests/gpu/ge/intrsuspend records both waits in a finish callback.
+ * tests/intr/waits.expected records the same errors and working peeks in a VBLANK handler. */
+static uint32_t s_ge_sync_qid;
+static unsigned s_ge_sync_calls;
+
+static void ge_sync_handler(CpuState *cpu) {
+    expect(sched_is_intr_context() == (s_ge_sync_calls == 2u),
+           "only the VBLANK handler runs without a current thread");
+    s_ge_sync_calls++;
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, s_ge_sync_qid, 0u, 0u, 0u) == 0x80020064u,
+           "sceGeListSync wait in a handler returns ILLEGAL_CONTEXT");
+    expect(gsw_call(NID_SCE_GE_DRAW_SYNC, 0u, 0u, 0u, 0u) == 0x80020064u,
+           "sceGeDrawSync wait in a handler returns ILLEGAL_CONTEXT");
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, s_ge_sync_qid, 1u, 0u, 0u) == 0u &&
+               gsw_call(NID_SCE_GE_DRAW_SYNC, 1u, 0u, 0u, 0u) == 0u,
+           "both peeks work and the refused wait leaves the completed list intact");
+    cpu->r[2] = 0u;
+}
+
+static void test_ge_sync_in_handlers(void) {
+    ge_tim_setup();
+    sr_hle_test_ge_lists_reset();
+    TCB *self = fixture_thread(0x2c11u, TH_RUNNING, 32);
+    self->started = 1;
+    s_cur = (int)(self - s_tcb);
+    ge_tim_write_list(GE_TIM_DL, 0u);
+    sr_test_register_guest_fn(GE_TIM_FINISH_FN, ge_sync_handler);
+    s_ge_sync_calls = 0;
+    /* Stall until the callback has its own list ID. */
+    s_ge_sync_qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GE_TIM_DL, GE_TIM_DL, s_ge_tim_cbid, 0u);
+    (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, s_ge_sync_qid, 0u, 0u, 0u);
+    expect(s_ge_sync_calls == 1u, "the finish callback ran with dispatch enabled");
+    (void)gsw_call(NID_SCE_GE_DRAW_SYNC, 0u, 0u, 0u, 0u);
+    s_ge_sync_qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GE_TIM_DL, GE_TIM_DL, s_ge_tim_cbid, 0u);
+    const uint32_t token = gsw_call(NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD, 0u, 0u, 0u, 0u);
+    (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, s_ge_sync_qid, 0u, 0u, 0u);
+    expect(s_ge_sync_calls == 2u, "the finish callback ran with dispatch suspended");
+
+    sr_test_register_guest_fn(GM_VBLANK_FN, ge_sync_handler);
+    (void)gsw_call(NID_SCE_KERNEL_REGISTER_SUBINTR, 30u, 0u, GM_VBLANK_FN, 0u);
+    (void)gsw_call(NID_SCE_KERNEL_ENABLE_SUBINTR, 30u, 0u, 0u, 0u);
+    sched_raise_interrupt(SCHED_INTR_VBLANK);
+    scheduler_service_pending();
+    (void)gsw_call(NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, 0u, 0u, 0u);
+    expect(s_ge_sync_calls == 3u, "the VBLANK handler ran with dispatch suspended");
+    (void)gsw_call(NID_SCE_KERNEL_RESUME_DISPATCH_THREAD, token, 0u, 0u, 0u);
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, s_ge_sync_qid, 0u, 0u, 0u) == 0u &&
+               gsw_call(NID_SCE_GE_DRAW_SYNC, 0u, 0u, 0u, 0u) == 0u,
+           "both waits succeed back on the resumed thread");
+    s_cur = -1;
+    ge_tim_teardown();
+}
+
 static void test_ge_finish_callback_waits_for_interrupts(void) {
     CpuState cpu;
     ge_tim_setup();
@@ -100777,6 +100830,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_finish_callback_reports();
     test_ge_finish_callbacks_do_not_nest();
     test_ge_finish_callback_thread_exit();
+    test_ge_sync_in_handlers();
     test_ge_finish_callback_waits_for_interrupts();
     test_ge_queued_lists_run_in_order();
     test_ge_timing_blocking_sync_cannot_wait();
