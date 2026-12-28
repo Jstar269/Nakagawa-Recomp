@@ -21391,7 +21391,13 @@ static bool saves_tree_add(const char *name, bool is_dir, void *context) {
     if (!is_dir) {
         FILE *file = nk_fopen_utf8(path, "rb");
         assert(file);
-        for (int c; (c = fgetc(file)) != EOF; ++size) sum = (sum * 33ul + (unsigned long)c) & 0xfffffffful;
+        unsigned char buf[8192];
+        size_t n;
+        while ((n = fread(buf, 1u, sizeof(buf), file)) != 0u) {
+            for (size_t i = 0u; i < n; ++i) sum = (sum * 33ul + buf[i]) & 0xfffffffful;
+            size += (unsigned long)n;
+        }
+        assert(!ferror(file));
         fclose(file);
     }
     snprintf(line, sizeof(line), "%s %s %lu %lx", path, is_dir ? "folder" : "file", size, sum);
@@ -44787,6 +44793,7 @@ static void memstick_stock_request_choices(const char *root, const NkGameEntry *
         nk_memstick_layout_free(&layout);
         assert(nk_platform_remove_tree(paths->saves, NULL));
     }
+    player_app_free_older_saves(app);
     free(app);
 }
 
@@ -45033,6 +45040,7 @@ static void memstick_stock_two_refusals(const char *root, const NkGameEntry *gam
            !app->last_error.launch_choices.leave_out_saves[0]);
     assert(nk_platform_remove_tree(paths->saves, NULL));
     free(work);
+    player_app_free_older_saves(app);
     free(app);
     puts("[PLAYER_STATE_TEST] both refusals of one start are answered once PASS");
 }
@@ -45487,6 +45495,7 @@ static void test_memstick_stock_entry(const char *self) {
     assert(run_log_contains(active, "now readable"));
     memstick_old_files_unchanged(&recovered, 1u);
 
+    player_app_free_older_saves(app);
     free(app);
     native_test_assert_real_config_untouched();
     puts("[PLAYER_STATE_TEST] STOCK SHARED STICK ENTRY PASSED");
@@ -58079,14 +58088,17 @@ static int run_player_state_test(int argc, char **argv) {
            talkative game pushes out of the kept log: it comes after the log's first part, and 70
            more events and the latest part follow it (#3750). */
         {
-            enum { FLOOD_LINE = 4096, FLOOD_BLOCK = 256 * FLOOD_LINE };
-            static char flood[FLOOD_BLOCK];
             char report_text[PLAYER_ERROR_DETAILS_MAX + 4096];
-            memset(flood, 'x', sizeof(flood));
-            for (size_t end = FLOOD_LINE; end <= sizeof(flood); end += FLOOD_LINE) flood[end - 1u] = '\n';
+            /* Send the event through the child's output relay, between the head and tail. */
+            char after[32];
+            snprintf(after, sizeof(after), "%u", NK_LAUNCH_RUN_LOG_MAX_BYTES + 1024u * 1024u);
             set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "9");
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_LINES", "40000");
+            set_environment_value("NK_REPEAT_LAUNCH_BOOT_PHASE", "window_ready backend=vulkan");
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_EVENTS", "70");
+            set_environment_value("NK_REPEAT_LAUNCH_OUTPUT_AFTER_BYTES", after);
             assert(player_app_launch_game(rep, 0));
-            snprintf(hold_event_path, sizeof(hold_event_path), "%s", rep->boot_event_file_path);
+            assert(rep->launch_session.output_relay != NULL);
             rep->launch_time_ms = 52000;
             assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
             assert(nk_launch_test_feed_output(hold_event_path, flood, sizeof(flood)));
