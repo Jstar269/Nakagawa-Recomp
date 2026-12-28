@@ -546,8 +546,13 @@ fill one. Files that a disc game installed in `PSP/GAME` are not in it: the game
 disc again. The same goes for installed data that you copied from a PSP, which keeps it beside the saves
 in `PSP/SAVEDATA`. Nakagawa tells it from a save by the game's disc image: apart from `PARAM.SFO`, every
 file in the folder is also in the disc's `PSP_GAME/INSDIR`, with the same name and size.
-A homebrew program's own folder in `PSP/GAME` is in the backup, because it holds the program's saves;
-when it is too big for one, the library says that the automatic backup failed.
+A homebrew program keeps its saves among its own files, in its folder in `PSP/GAME`. Nakagawa knows those
+files from the copy it made when you added the program, so this backup and **Back up saves** hold only what
+the program wrote or changed there; when that is too big for one, the library says that the automatic backup
+failed. **Restore** puts just these files back, each in its place, and leaves the rest of the folder as it
+is. If the program was changed or removed after the backup, they are not restored, and the message names
+the folder; add the program again as it was, start it once, and restore then. When Nakagawa can't tell the
+files apart, because its copy is gone or another version is in the folder, the backup holds the whole folder.
 A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's installed data
 when it fits beside the saves; a folder that doesn't is left out and named. **Remove from library**
 never deletes a folder that is left out like this, also when you chose **Delete without a backup**: it

@@ -27795,6 +27795,257 @@ static void test_homebrew_versions_share_their_stick_folder(void) {
     stick_fixture_free(&s);
 }
 
+/* #5625: a homebrew program keeps its saves among its own files, in its PSP/GAME folder. Back up saves
+   takes only what it wrote or changed there, and Restore puts just those files back: the program's own
+   stay as they are, and so does what it wrote since. A program that was changed or removed after the
+   backup is named, and nothing goes into its folder. Failing before: each backup held the whole folder,
+   and Restore put all of it in the place of the installed one. */
+static void test_homebrew_backup_holds_what_the_program_wrote(void) {
+    static const char slot[] = "PSP/GAME/COOL/PROGRESS.SAV", config[] = "PSP/GAME/COOL/CONFIG.INI";
+    static const char deep[] = "PSP/GAME/COOL/saves/A.SAV", later[] = "PSP/GAME/COOL/LATER.SAV";
+    static const char data[] = "PSP/GAME/COOL/DATA.BIN", boot[] = "PSP/GAME/COOL/EBOOT.PBP";
+    StickFixture s;
+    char source[NK_MAX_PATH * 2], iso[NK_MAX_PATH], key[NK_MAX_DISC_ID_LEN], path[NK_MAX_PATH * 3];
+    char error[NK_MAX_PATH * 2 + 512], expected[256], backup[NK_MAX_PATH], both[NK_MAX_PATH];
+    char whole[NK_MAX_PATH], kept[NK_MAX_PATH], savedata[64];
+    uint8_t program[128];
+    PlayerSaveUnit units[4];
+    PlayerSaveUnitSummary summary;
+    printf("[PLAYER_STATE_TEST] Subtest: a homebrew backup holds what the program wrote\n");
+    memset(program, 0, sizeof(program));
+    build_synthetic_mips_elf(program);
+    memset(program + 64, 0, 4); /* the program declares no module info */
+    program[84] ^= 5u;
+    stick_fixture_make(&s, "SVW05625");
+    stick_test_path(source, sizeof(source), native_test_get_root(), "hb-written-5625/COOL");
+    stick_test_file(source, "DATA.BIN", "the program's data");
+    stick_test_file(source, "CONFIG.INI", "volume=5");
+    stick_test_file(source, "levels/ONE.BIN", "level one");
+    homebrew_stick_version(s.app, source, "Cool saves", program, iso, key);
+    assert(nk_pbp_homebrew_seed_memstick(iso, "COOL", s.paths.stick, error, sizeof(error)));
+    const int game = player_app_find_game_by_disc_id(s.app, key);
+    snprintf(savedata, sizeof(savedata), "PSP/SAVEDATA/%sS1/DATA.BIN", key);
+    snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_SAVES_RESTORE_PROGRAM_FORMAT),
+             "PSP/GAME/COOL");
+
+    /* A program that wrote nothing has nothing to back up. */
+    assert(player_app_back_up_saves(s.app, game, "20261228-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_NOTHING);
+
+    stick_test_file(s.paths.stick, slot, "slot 1");
+    stick_test_file(s.paths.stick, config, "volume=7");   /* its own size, other bytes */
+    stick_test_file(s.paths.stick, deep, "a");
+    assert(player_app_back_up_saves(s.app, game, "20261228-100100", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(error[0] == '\0');
+    assert(stick_test_zip_text(backup, slot, "slot 1") && stick_test_zip_text(backup, deep, "a"));
+    assert(stick_test_zip_text(backup, config, "volume=7"));
+    /* The two folders and the three files, and nothing of the program. */
+    assert(stick_test_zip_count(backup, "PSP/GAME/COOL") == 5u);
+
+    /* The program goes on, and Restore puts the three back. */
+    stick_test_file(s.paths.stick, slot, "slot 2");
+    stick_test_file(s.paths.stick, config, "volume=9");
+    stick_test_file(s.paths.stick, later, "made after the backup");
+    stick_test_path(path, sizeof(path), s.paths.stick, "PSP/GAME/COOL/saves");
+    assert(nk_platform_remove_tree(path, NULL));
+    PlayerSavesResult result = player_app_restore_saves(s.app, game, backup, "20261228-100200", kept,
+                                                        sizeof(kept), error, sizeof(error));
+    if (result != PLAYER_SAVES_DONE) fprintf(stderr, "homebrew restore: %s\n", error);
+    assert(result == PLAYER_SAVES_DONE && error[0] == '\0');
+    assert(stick_test_has_text(s.paths.stick, slot, "slot 1"));
+    assert(stick_test_has_text(s.paths.stick, config, "volume=7"));
+    assert(stick_test_has_text(s.paths.stick, deep, "a"));
+    assert(stick_test_has_text(s.paths.stick, later, "made after the backup"));
+    assert(stick_test_has_text(s.paths.stick, data, "the program's data") &&
+           !stick_test_missing(s.paths.stick, boot));
+    /* What they replaced is in Kept copies, and nothing else is. */
+    assert(stick_test_has_text(kept, slot, "slot 2") && stick_test_has_text(kept, config, "volume=9"));
+    assert(stick_test_missing(kept, boot) && stick_test_missing(kept, data) &&
+           stick_test_missing(kept, later));
+    assert(player_app_list_save_units(s.app, game, units, 4u, &summary) == 1u &&
+           strcmp(units[0].path, "PSP/GAME/COOL") == 0 && !units[0].shared);
+
+#if defined(NK_SAVES_TEST_SEAMS)
+    /* Cut off at each rename: at the next start each file is there, as it was or restored, and the
+       program's own files are where they were. */
+    stick_test_path(path, sizeof(path), s.f.saves_root, ".nakagawa-save-swap");
+    unsigned stop = 1u, aside = 0u;
+    for (;; ++stop) {
+        char stamp[16];
+        assert(stop < 20u);
+        snprintf(stamp, sizeof(stamp), "20261228-11%02u00", stop);
+        stick_test_file(s.paths.stick, slot, "slot 2");
+        stick_test_file(s.paths.stick, config, "volume=9");
+        stick_test_file(s.paths.stick, deep, "b");
+        player_saves_test_stop_at_rename(stop);
+        result = player_app_restore_saves(s.app, game, backup, stamp, kept, sizeof(kept), error,
+                                          sizeof(error));
+        player_saves_test_stop_at_rename(0u);
+        if (result == PLAYER_SAVES_DONE) break;
+        aside += stick_test_missing(s.paths.stick, slot) || stick_test_missing(s.paths.stick, config) ||
+                 stick_test_missing(s.paths.stick, deep);
+        saves_test_next_start();
+        assert(nk_platform_path_missing(path));
+        assert(stick_test_has_text(s.paths.stick, slot, "slot 1") ||
+               stick_test_has_text(s.paths.stick, slot, "slot 2"));
+        assert(stick_test_has_text(s.paths.stick, config, "volume=7") ||
+               stick_test_has_text(s.paths.stick, config, "volume=9"));
+        assert(stick_test_has_text(s.paths.stick, deep, "a") ||
+               stick_test_has_text(s.paths.stick, deep, "b"));
+        assert(stick_test_has_text(s.paths.stick, data, "the program's data") &&
+               !stick_test_missing(s.paths.stick, boot));
+    }
+    /* Each of the three was away in one of the stops. */
+    assert(aside == 3u && stick_test_has_text(s.paths.stick, slot, "slot 1"));
+#endif
+
+    /* The same program picked again with other data: it isn't on the stick yet, so the folder still
+       holds the earlier version's file. That one is no save, and the whole folder is backed up. */
+    stick_test_file(s.paths.stick, savedata, "a save of its own");
+    assert(player_app_back_up_saves(s.app, game, "20261228-100300", PLAYER_SAVE_BACKUP_MANUAL, both,
+                                    sizeof(both), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    stick_test_file(source, "DATA.BIN", "data of version 2");
+    homebrew_stick_version(s.app, source, "Cool saves", program, iso, key);
+    assert(player_app_find_game_by_disc_id(s.app, key) == game);
+    assert(player_app_back_up_saves(s.app, game, "20261228-100400", PLAYER_SAVE_BACKUP_MANUAL, whole,
+                                    sizeof(whole), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_zip_text(whole, data, "the program's data") &&
+           stick_test_zip_count(whole, boot) == 1u);
+
+    /* Neither backup of the earlier version goes into the changed program, before or after its first
+       start. The other save, which is no file of the program, is restored. */
+    for (unsigned started = 0u; started < 2u; ++started) {
+        if (started) {
+            assert(nk_pbp_homebrew_seed_memstick(iso, "COOL", s.paths.stick, error, sizeof(error)));
+            assert(stick_test_has_text(s.paths.stick, data, "data of version 2"));
+        }
+        stick_test_file(s.paths.stick, slot, "slot 3");
+        stick_test_file(s.paths.stick, savedata, "changed");
+        const size_t before = saves_test_entries_containing(s.backups, "-before-restore");
+        assert(player_app_restore_saves(s.app, game, backup,
+                                        started ? "20261228-100600" : "20261228-100500", kept,
+                                        sizeof(kept), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+        assert(strcmp(error, expected) == 0 && kept[0] == '\0');
+        assert(saves_test_entries_containing(s.backups, "-before-restore") == before);
+        assert(player_app_restore_saves(s.app, game, both,
+                                        started ? "20261228-100800" : "20261228-100700", kept,
+                                        sizeof(kept), error, sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(strcmp(error, expected) == 0);
+        assert(stick_test_has_text(s.paths.stick, savedata, "a save of its own"));
+        assert(stick_test_has_text(s.paths.stick, slot, "slot 3"));
+        assert(stick_test_missing(kept, "PSP/GAME"));
+    }
+
+    /* Removed with its saves and picked again: the backup fits the program again, and its first start
+       finds the saves. */
+    assert(player_app_back_up_saves(s.app, game, "20261228-100900", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_zip_count(backup, boot) == 0u && stick_test_zip_text(backup, slot, "slot 3"));
+    assert(player_app_remove_game_and_data(s.app, game,
+                                           PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_ALSO_DISC_COPY,
+                                           error, sizeof(error)));
+    assert(stick_test_missing(s.paths.stick, "PSP/GAME/COOL") && nk_platform_path_missing(iso));
+    homebrew_stick_version(s.app, source, "Cool saves", program, iso, key);
+    const int again = player_app_find_game_by_disc_id(s.app, key);
+    /* Not while another game has a folder of that name there. */
+    stick_test_file(s.paths.stick, later, "another game's");
+    stick_test_claim(&s.paths, "RMV01305", "PSP/GAME/COOL");
+    assert(player_app_restore_saves(s.app, again, backup, "20261228-100930", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(strcmp(error, "Not restored, because another game uses them or they are shared: "
+                         "PSP/GAME/COOL.") == 0);
+    assert(stick_test_missing(s.paths.stick, slot));
+    assert(nk_memstick_claims_file(s.f.saves_root, "RMV01305", path) && nk_remove_utf8(path) == 0);
+    stick_test_path(path, sizeof(path), s.paths.stick, "PSP/GAME/COOL");
+    assert(nk_platform_remove_tree(path, NULL));
+    assert(player_app_restore_saves(s.app, again, backup, "20261228-101000", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(error[0] == '\0' && stick_test_has_text(s.paths.stick, slot, "slot 3"));
+    /* The page and a backup know them before that start. */
+    assert(player_app_list_save_units(s.app, again, units, 4u, &summary) == 2u);
+    assert(player_app_back_up_saves(s.app, again, "20261228-101100", PLAYER_SAVE_BACKUP_MANUAL, both,
+                                    sizeof(both), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_zip_text(both, slot, "slot 3"));
+    assert(nk_pbp_homebrew_seed_memstick(iso, "COOL", s.paths.stick, error, sizeof(error)));
+    assert(stick_test_has_text(s.paths.stick, slot, "slot 3") &&
+           stick_test_has_text(s.paths.stick, data, "data of version 2") &&
+           !stick_test_missing(s.paths.stick, boot));
+    stick_test_file(s.paths.stick, slot, "slot 4");
+    assert(player_app_restore_saves(s.app, again, both, "20261228-101200", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(error[0] == '\0' && stick_test_has_text(s.paths.stick, slot, "slot 3") &&
+           !stick_test_missing(s.paths.stick, boot));
+
+    /* A folder where the backup has a file: nothing is moved. */
+    stick_test_path(path, sizeof(path), s.paths.stick, slot);
+    assert(nk_remove_utf8(path) == 0);
+    stick_test_file(path, "A.SAV", "in a folder");
+    assert(player_app_restore_saves(s.app, again, backup, "20261228-101230", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "a folder is there. Nothing was restored.") != NULL &&
+           stick_test_has_text(path, "A.SAV", "in a folder"));
+    assert(nk_platform_remove_tree(path, NULL));
+
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__APPLE__)
+    /* A folder of that name in other capitals is another program's, so nothing goes into it. */
+    {
+        char renamed[NK_MAX_PATH * 3];
+        stick_test_path(path, sizeof(path), s.paths.stick, "PSP/GAME/COOL");
+        stick_test_path(renamed, sizeof(renamed), s.paths.stick, "PSP/GAME/Cool");
+        assert(nk_rename_utf8(path, renamed) == 0);
+        assert(player_app_restore_saves(s.app, again, backup, "20261228-101240", kept, sizeof(kept),
+                                        error, sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(strcmp(error, expected) == 0 && nk_platform_path_missing(path));
+        assert(stick_test_missing(kept, "PSP/GAME") && nk_rename_utf8(renamed, path) == 0);
+    }
+#endif
+
+    /* A backup whose note is damaged is refused. With a comment of another program's in the place of the
+       note, as an archiver could leave it, it is restored as one from before the note. */
+    for (unsigned other = 0u; other < 2u; ++other) {
+        static const char *const comments[] = {"nakagawa-program 1234 PSP/GAME/COOL\n", "zipped by hand"};
+        static const char *const units_of[] = {"PSP/GAME/COOL/EBOOT.PBP", "PSP/GAME/COOL/PROGRESS.SAV"};
+        char marked[NK_MAX_PATH * 2], name[96];
+        NkZipError zerr;
+        stick_test_file(s.paths.stick, slot, other ? "slot 5" : "slot 4");
+        snprintf(name, sizeof(name), "%s-saves-20261228-10125%u.zip", key, other);
+        assert(player_app_save_backup_folder(&s.app->games[again], s.backups, sizeof(s.backups)));
+        removal_test_path(marked, sizeof(marked), s.backups, name, NULL, NULL);
+        assert(nk_zip_write_watched(s.paths.stick, units_of, 2u, marked, 0x5B7Du, 0u, comments[other],
+                                    NULL, NULL, NULL, &zerr) == NK_ZIP_OK);
+        stick_test_file(s.paths.stick, slot, "changed");
+        result = player_app_restore_saves(s.app, again, marked,
+                                          other ? "20261228-101256" : "20261228-101255", kept,
+                                          sizeof(kept), error, sizeof(error));
+        assert(result == (other ? PLAYER_SAVES_DONE : PLAYER_SAVES_FAILED));
+        assert(stick_test_has_text(s.paths.stick, slot, other ? "slot 5" : "changed"));
+        assert(other || strstr(error, "could not be read. Nothing was restored.") != NULL);
+        /* Whole: the folder it replaced is in Kept copies with the program's files. */
+        assert(!other || (stick_test_missing(s.paths.stick, data) && !stick_test_missing(kept, data)));
+    }
+    assert(nk_pbp_homebrew_seed_memstick(iso, "COOL", s.paths.stick, error, sizeof(error)));
+
+    /* Another EBOOT.PBP on the stick: an update put there by hand. */
+    stick_test_file(s.paths.stick, boot, "another version, copied by hand");
+    assert(player_app_restore_saves(s.app, again, backup, "20261228-101300", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(strcmp(error, expected) == 0 && stick_test_missing(kept, "PSP/GAME"));
+
+    /* The program's own copy is gone from the data folder: nothing tells which files are its own. */
+    snprintf(path, sizeof(path), "%.*s.ms0", (int)strlen(iso) - 4, iso);
+    stick_test_file(path, "view.manifest", "damaged");
+    assert(player_app_restore_saves(s.app, again, backup, "20261228-101400", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(strcmp(error, expected) == 0 && stick_test_missing(kept, "PSP/GAME"));
+    assert(player_app_back_up_saves(s.app, again, "20261228-101500", PLAYER_SAVE_BACKUP_MANUAL, whole,
+                                    sizeof(whole), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_zip_text(whole, boot, "another version, copied by hand"));
+
+    assert(nk_pbp_homebrew_delete_import(iso, error, sizeof(error)));
+    stick_fixture_free(&s);
+}
+
 /* #2143: an unencrypted homebrew EBOOT.PBP imports as a small private disc image holding its
    program (and icon) under the library key of that image: the same program and title is the
    same game, a different title is another. The folder the package was picked from comes with
@@ -44067,8 +44318,12 @@ static void run_memstick_stock_entry(const char *self) {
 
 /* The production launch route starts a synthetic child that writes to its
    Memory Stick. Remove that child marker after each run to isolate each edit. */
-static void saves_test_launch(PlayerApp *app, const char *folder) {
-    assert(player_app_launch_game(app, 0));
+static void saves_test_launch_game(PlayerApp *app, int game_index, const char *folder) {
+    if (!player_app_launch_game(app, game_index)) {
+        fprintf(stderr, "launch refused: %s %s\n", app->last_error.error_code,
+                app->last_error.boundary_text);
+        assert(!"the game starts");
+    }
     assert(app->is_game_running);
     assert(nk_launch_wait(&app->launch_session, 10000) == 0);
     app->launch_time_ms = 1000;
@@ -44077,6 +44332,21 @@ static void saves_test_launch(PlayerApp *app, const char *folder) {
     char marker[NK_MAX_PATH * 2];
     removal_test_path(marker, sizeof(marker), folder, "f511_repeat.marker", NULL, NULL);
     assert(nk_remove_utf8(marker) == 0);
+}
+
+static void saves_test_launch(PlayerApp *app, const char *folder) {
+    saves_test_launch_game(app, 0, folder);
+}
+
+/* The homebrew title `key`, imported by homebrew_stick_version, with what its game build is known by. */
+static int saves_test_homebrew_game(PlayerApp *app, const char *key, const char *title_id) {
+    const int index = player_app_find_game_by_disc_id(app, key);
+    assert(index >= 0);
+    GameRecord *game = &app->games[index];
+    snprintf(game->title_id, sizeof(game->title_id), "%s", title_id);
+    snprintf(game->selected_executable, sizeof(game->selected_executable), "EBOOT.BIN");
+    game->is_experimental = true;
+    return index;
 }
 
 static void test_automatic_launch_save_backups(const char *self) {
@@ -44679,6 +44949,80 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
         saves_test_launch(app, paths.stick);
         assert(!app->save_backup_failed && !app->save_backup_notice[0]);
         puts("AUTO_SAVE_BACKUP shared stick: a homebrew folder, and one too big, PASS");
+    }
+
+    /* #5625: the import of a program tells its own files from what it wrote, so the backup before play
+       holds that alone. Failing before: the first start already had one of the whole program, and each
+       held all of it, up to being left out as too big. */
+    {
+        static const char *const save = "PSP/GAME/AUTOCOOL/SAVE.DAT";
+        static const char *const config = "PSP/GAME/AUTOCOOL/CONFIG.INI";
+        char source_folder[NK_MAX_PATH * 2], hb_iso[NK_MAX_PATH], key[NK_MAX_DISC_ID_LEN];
+        char title_id[64], executable[96], sha[65];
+        uint8_t program[128], digest[32];
+        NkSha256 hash;
+        memset(program, 0, sizeof(program));
+        build_synthetic_mips_elf(program);
+        memset(program + 64, 0, 4); /* the program declares no module info */
+        program[84] ^= 6u;
+        nk_sha256_init(&hash);
+        nk_sha256_update(&hash, program, 88u);
+        nk_sha256_finish(&hash, digest);
+        for (unsigned i = 0u; i < 32u; ++i) snprintf(sha + 2u * i, 3u, "%02x", digest[i]);
+        stick_test_path(source_folder, sizeof(source_folder), scratch, "picked/AUTOCOOL");
+        stick_test_file(source_folder, "levels/ONE.BIN", "level one");
+        stick_test_file(source_folder, "CONFIG.INI", "volume=5");
+        homebrew_stick_version(app, source_folder, "Auto cool", program, hb_iso, key);
+        snprintf(title_id, sizeof(title_id), "experimental-%s", key);
+        for (char *c = title_id; *c; ++c) *c = (char)tolower((unsigned char)*c);
+        snprintf(executable, sizeof(executable), "%s.exe", title_id);
+        snprintf(source, sizeof(source),
+                 "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
+                 "\"sha256\":\"%s\"},\"modules\":[]}", sha);
+        int cool = saves_test_homebrew_game(app, key, title_id);
+        write_experimental_profile_fixture(scratch, key, title_id, "EBOOT.BIN", sha);
+        write_runtime_package_fixture_with_source_media(scratch, key, title_id,
+                                                        SR_CPUSTATE_ABI_VERSION, executable, sha, self,
+                                                        source);
+        assert(player_app_save_backup_folder(&app->games[cool], backups, sizeof(backups)));
+        saves_test_launch_game(app, cool, paths.stick);
+        saves_test_launch_game(app, cool, paths.stick);
+        assert(stick_test_has_text(paths.stick, config, "volume=5"));
+        assert(!app->save_backup_failed);
+        assert(player_app_list_save_backups(app, cool, list, 4, NULL) == 0u);
+
+        stick_test_file(paths.stick, save, "slot 1");
+        stick_test_file(paths.stick, config, "volume=7");
+        saves_test_launch_game(app, cool, paths.stick);
+        saves_test_launch_game(app, cool, paths.stick); /* nothing changed: no other backup */
+        assert(!app->save_backup_failed);
+        assert(player_app_list_save_backups(app, cool, list, 4, NULL) == 1u);
+        assert(stick_test_zip_text(list[0].path, save, "slot 1") &&
+               stick_test_zip_text(list[0].path, config, "volume=7"));
+        assert(stick_test_zip_count(list[0].path, "PSP/GAME/AUTOCOOL") == 3u);
+
+        stick_test_file(paths.stick, save, "slot 2");
+        assert(player_app_restore_saves(app, cool, list[0].path, "20260101-000005", kept, sizeof(kept),
+                                        error, sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(error[0] == '\0' && stick_test_has_text(paths.stick, save, "slot 1"));
+
+        /* Picked again with one more level: the saves are the same, but the backup of them is for the
+           program as it was. A new one is made, which Restore can use. */
+        stick_test_file(source_folder, "levels/TWO.BIN", "level two");
+        homebrew_stick_version(app, source_folder, "Auto cool", program, hb_iso, key);
+        cool = saves_test_homebrew_game(app, key, title_id);
+        saves_test_launch_game(app, cool, paths.stick);
+        assert(!app->save_backup_failed);
+        assert(player_app_list_save_backups(app, cool, list, 4, NULL) == 3u); /* one is Restore's */
+        assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH);
+        assert(stick_test_zip_text(list[0].path, save, "slot 1") &&
+               stick_test_zip_count(list[0].path, "PSP/GAME/AUTOCOOL") == 3u);
+        stick_test_file(paths.stick, save, "slot 2");
+        assert(player_app_restore_saves(app, cool, list[0].path, "20260101-000006", kept, sizeof(kept),
+                                        error, sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(error[0] == '\0' && stick_test_has_text(paths.stick, save, "slot 1"));
+        assert(nk_pbp_homebrew_delete_import(hb_iso, error, sizeof(error)));
+        puts("AUTO_SAVE_BACKUP shared stick: what a homebrew program wrote PASS");
     }
 
     restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
@@ -45450,6 +45794,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_saves_on_a_ready_shared_stick();
     test_saves_refuse_a_stick_in_part();
     test_homebrew_versions_share_their_stick_folder();
+    test_homebrew_backup_holds_what_the_program_wrote();
     test_saves_two_games_use_and_unrecorded_ones();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_page_list();

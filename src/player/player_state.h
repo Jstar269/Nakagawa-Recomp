@@ -2261,12 +2261,17 @@ typedef enum {
  *     the same names as before. An install that the backup can't hold beside the saves
  *     (NK_ZIP_MAX_*) is left out and named (#5625): a PSP/GAME folder (a disc game's data, a
  *     homebrew program), or a PSP/SAVEDATA folder whose files are those of the disc's
- *     PSP_GAME/INSDIR. The backup before play leaves out all installs of a disc game.
+ *     PSP_GAME/INSDIR. The backup before play leaves out all installs of a disc game. Of a homebrew
+ *     program's own folder both hold what it wrote (nk_pbp_homebrew_written), and the archive's
+ *     comment says so with the version of the program; where that can't be told, and before a
+ *     removal, a restore or an added save, the folder is one unit.
  *   - Restore writes back the archive's units (an old whole-folder backup is stick-relative
  *     too), one at a time through a staged copy outside the stick, and records them as the
  *     game's in its claims record when no other rule gives them to it. A unit it replaces moves
  *     whole to Kept copies/<disc ID>-restore-<stamp>/; another game's unit and a shared one are
- *     not written, and are named.
+ *     not written, and are named. What a homebrew program wrote goes back file by file into its
+ *     folder, the rest of which stays as it is; when the program there is another version, or its
+ *     import is gone, none of it does, and the folder is named.
  *   - Add a save copies into the stick's PSP/SAVEDATA, asks first (ASK_NAME) for a name that
  *     begins with none of the game's names, refuses another game's or a shared save of that
  *     name, and moves the save it replaces to Kept copies/<disc ID>-add-<stamp>/.
