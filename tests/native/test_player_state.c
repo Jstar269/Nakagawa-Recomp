@@ -14406,6 +14406,142 @@ static void test_queue_case_second_image_moved(const char *root) {
     puts("[PLAYER_STATE_TEST] a second image that moved leaves the queued one alone PASS");
 }
 
+/* The card of a start that was refused: Restart game, with what the start was told. */
+static void queue_case_open_stop_card(PlayerApp *app, int index, ErrorState *card) {
+    const GameRecord *game = &app->games[index];
+    snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "%s",
+             game->disc_id);
+    snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s", game->iso_path);
+    player_app_set_game_stop_error(app, "RUNTIME_ERROR_EXIT", NULL, 0u, 1, 9000u, game->disc_id,
+                                   NULL);
+    app->last_error.launch_choices.without_pack = true;
+    assert(app->active_view == VIEW_ERROR &&
+           app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME &&
+           player_app_error_subject_index(app, &app->last_error) == index);
+    *card = app->last_error;
+}
+
+static bool queue_case_card_is_open(const PlayerApp *app, const ErrorState *card) {
+    return app->active_view == VIEW_ERROR && memcmp(card, &app->last_error, sizeof(*card)) == 0;
+}
+
+/* Review 2026-12-27, finding 2: a card with a choice is open (a start that was refused, with
+   Restart game and what that start was told), and the queue's next game cannot start because
+   the build tools folder is blocked. The queue's own card took the open card's place, and
+   Restart game and its choices were gone. Now the queue starts nothing while a card is open.
+   A build that runs goes on, and what it has to say waits for the open card: the next game,
+   the card of a build that failed, and the check of one that finished. */
+static void test_queue_case_open_card(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 3);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    ErrorState *card = malloc(sizeof(*card));
+    char tools[NATIVE_TEST_PATH_MAX], checked[MAX_DISC_ID_LEN] = "";
+    uint64_t generation = 0;
+    int check_game = -1;
+    assert(card);
+    snprintf(tools, sizeof(tools), "%s%cprerequisites", root, nk_platform_path_separator());
+    write_tree_file(root, "assets/prereq_manifest.json", queue_case_manifest);
+    write_text_file(tools, "a file where the tools folder belongs");
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    package_builder_test_download_available = true;
+#endif
+    assert(player_app_build_queue_add(app, queue_case_game(app, 0)));
+    /* Behind it waits a game whose disc is gone: passing it opens no card. */
+    const GameRecord gone = app->games[queue_case_game(app, 2)];
+    assert(player_app_build_queue_add(app, queue_case_game(app, 2)));
+    assert(nk_remove_utf8(gone.iso_path) == 0);
+    queue_case_open_stop_card(app, queue_case_game(app, 1), card);
+    for (int frame = 0; frame < 3; ++frame) player_app_rebuild_queue_step(app);
+    printf("[PLAYER_STATE_TEST] a queued start behind an open card: card %s, queue paused %d, "
+           "expected RUNTIME_ERROR_EXIT and 0\n", app->last_error.error_code, queue->paused);
+    assert(queue_case_card_is_open(app, card));
+    assert(!queue->paused && queue->entries[0].state == PLAYER_REBUILD_PENDING &&
+           !app->build_session.is_building && !queue->deferred_start_error.error_code[0]);
+    assert(queue->count == 2 && queue->entries[1].state == PLAYER_REBUILD_NO_DISC);
+    write_player_package_preflight_iso(gone.iso_path, gone.disc_id, gone.title_name, false);
+    /* The card is closed: the queue goes on, and now its own card says why it cannot. */
+    player_app_error_recover(app);
+    assert(app->active_view == VIEW_LIBRARY);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_ERROR && queue->paused &&
+           strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+    assert(nk_remove_utf8(tools) == 0);
+    write_tree_file(root, "assets/prereq_manifest.json", "{}");
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    package_builder_test_download_available = false;
+#endif
+
+    /* The queue's build runs when a card opens: it goes on and ends, and the next game waits
+       for the card. The PC is not kept awake for a queue that waits for the person. */
+    assert(player_app_retry_from_error(app) && !queue->paused);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    count_keep_awake_from_zero();
+#endif
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0));
+    player_app_update_build_awake(app);
+    assert(player_app_build_queue_add(app, queue_case_game(app, 2)));
+    queue_case_open_stop_card(app, queue_case_game(app, 1), card);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0) && queue_case_card_is_open(app, card));
+    queue_case_finish_build(app, true);
+    assert(queue->active && queue->entries[0].state == PLAYER_REBUILD_DONE);
+    for (int frame = 0; frame < 3; ++frame) {
+        player_app_rebuild_queue_step(app);
+        player_app_update_build_awake(app);
+    }
+    assert(queue_case_card_is_open(app, card) && !app->build_session.is_building &&
+           queue->entries[1].state == PLAYER_REBUILD_PENDING);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    assert(awake_counts(1u, 1u));
+    g_player_state_test_keep_awake = nk_platform_keep_awake;
+#endif
+    player_app_error_recover(app);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 2) && app->active_view == VIEW_LIBRARY);
+    queue_case_finish_build(app, true);
+    assert(!queue->active);
+
+    /* A build from a game's page fails behind an open card: its card comes when that one is
+       closed, with its own Try again. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "failure");
+    assert(player_app_start_package_build(app, queue_case_game(app, 0)));
+    player_app_set_view(app, VIEW_LIBRARY);
+    queue_case_open_stop_card(app, queue_case_game(app, 1), card);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_failed && !player_app_rebuild_queue_owns_build(app));
+    bool applied = player_app_apply_build_outcome(app);
+    printf("[PLAYER_STATE_TEST] a page build that failed behind an open card: applied %d, card "
+           "%s, expected 0 and RUNTIME_ERROR_EXIT\n", applied, app->last_error.error_code);
+    assert(!applied && queue_case_card_is_open(app, card));
+    player_app_error_recover(app);
+    assert(player_app_apply_build_outcome(app) && app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_FAILED") == 0 &&
+           app->last_error.retry == PLAYER_ERROR_RETRY_BUILD &&
+           player_app_error_subject_index(app, &app->last_error) == queue_case_game(app, 0));
+    assert(!player_app_apply_build_outcome(app));
+    player_app_error_recover(app);
+
+    /* One that finished: its check, and the page that follows it, wait for the card too. */
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    assert(player_app_start_package_build(app, queue_case_game(app, 0)));
+    player_app_set_view(app, VIEW_LIBRARY);
+    queue_case_open_stop_card(app, queue_case_game(app, 1), card);
+    poll_player_package_build_to_terminal(app);
+    assert(player_app_build_ready_for_check(app));
+    bool taken = player_app_take_build_check(app, checked, &generation, &check_game);
+    printf("[PLAYER_STATE_TEST] a page build that finished behind an open card: check taken "
+           "%d, expected 0\n", taken);
+    assert(!taken && queue_case_card_is_open(app, card) && !checked[0] && generation == 0);
+    player_app_error_recover(app);
+    assert(player_app_take_build_check(app, checked, &generation, &check_game) &&
+           check_game == queue_case_game(app, 0));
+    player_app_build_check_reported(app);
+    free(card);
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] an open card keeps its place while the queue and builds wait PASS");
+}
+
 static void test_queue_case_moved_disc(const char *root, QueueMoveCase scenario) {
     static const char sha1[] = "0123456789012345678901234567890123456789";
     static const char other_sha1[] = "9876543210987654321098765432109876543210";
@@ -14553,6 +14689,7 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_other_version_while_building(root);
     test_queue_case_removed_game(root);
     test_queue_case_second_image_moved(root);
+    test_queue_case_open_card(root);
     for (int scenario = MOVED_UNHASHED; scenario <= MOVED_OTHER_IMAGE; ++scenario)
         test_queue_case_moved_disc(root, (QueueMoveCase)scenario);
     restore_environment_value("PATH", old_path, had_path);

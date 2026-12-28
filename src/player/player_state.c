@@ -13070,6 +13070,11 @@ bool player_app_take_build_check(PlayerApp *app, char disc_id[MAX_DISC_ID_LEN],
     const PackageBuildSession *build = &app->build_session;
     if (*generation != 0 && *generation == build->session_generation &&
         disc_id[0] && strcmp(disc_id, build->disc_id) == 0) return false;
+    /* What follows the check of a build from a game's page takes the screen: the page of the
+       ready game, or the card of a check that failed. Behind an open card it would take that
+       card's choices away, so the check is taken once the card is closed. The queue's own
+       build reports to the queue and changes no screen: it goes on. */
+    if (app->active_view == VIEW_ERROR && !player_app_rebuild_queue_owns_build(app)) return false;
 
     snprintf(disc_id, MAX_DISC_ID_LEN, "%s", build->disc_id);
     *generation = build->session_generation;
@@ -19341,6 +19346,12 @@ bool player_app_apply_build_outcome(PlayerApp *app) {
         session->session_generation == app->build_outcome_handled_generation) {
         return false;
     }
+    /* A build from a game's page that failed has its own card. It waits while another card
+       is open, whose Restart game, Play anyway or Try again it would take away: nothing is
+       consumed, and it comes when that card is closed. The queue's build makes no card. */
+    if (session->is_failed && app->active_view == VIEW_ERROR &&
+        !player_app_build_session_is_prerequisite_fetch(app) &&
+        !player_app_rebuild_queue_owns_build(app)) return false;
     app->build_outcome_handled_generation = session->session_generation;
     /* The prerequisite fetcher reuses the session; its own card already
        reported the outcome. */
@@ -25401,6 +25412,15 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
             waits = true;
             continue;
         }
+        /* A card that is open keeps its place: a start that is refused would put its own card
+           there, and the open one's Restart game, Play anyway or Try again would be gone with
+           what they carry. Nothing starts behind it, and the game waits as it is. A game that
+           needs no build, or whose disc is missing, is still passed: that opens no card. The
+           queue goes on when the card is closed. */
+        if (!disc_gone && app->active_view == VIEW_ERROR) {
+            waits = true;
+            continue;
+        }
         changed = true;     /* unless it starts below, which returns */
         if (disc_gone) {
             entry->state = PLAYER_REBUILD_NO_DISC;
@@ -25483,13 +25503,14 @@ bool (*g_player_state_test_keep_awake)(bool on) = nk_platform_keep_awake;
 
 /* Between two queued builds: the queue goes on by itself. Not while it waits for a person: paused
    or held, at the tools question, until the next game, which is open, is closed, for a library
-   that did not load, or for a game to be added again (#5584). */
+   that did not load, for a game to be added again (#5584), or until a card that is open is
+   closed (player_app_rebuild_queue_step starts no build behind one). */
 static bool player_rebuild_queue_goes_on(const PlayerApp *app) {
     const PlayerRebuildQueue *queue = &app->rebuild_queue;
     if (!queue->active || queue->paused || queue->held ||
         app->prerequisites.phase == PLAYER_PREREQ_CONSENT) return false;
     if (player_rebuild_active_index(queue) >= 0) return true;
-    if (app->library_not_loaded) return false;
+    if (app->library_not_loaded || app->active_view == VIEW_ERROR) return false;
     for (int i = 0; i < queue->count; i++) {
         if (queue->entries[i].state != PLAYER_REBUILD_PENDING || queue->entries[i].awaits_game)
             continue;
