@@ -23301,11 +23301,12 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
            "draw-fail: savedata dialog shuts down cleanly to NONE");
     sr_hle_test_osk_slot_reset();
 
-    /* Later LISTLOAD in the same run runs at once (focus row) without opening an overlay. */
+    /* A later LISTLOAD in the same run opens no overlay, and, as nobody can be shown its rows,
+     * is cancelled instead of loading the focus row unseen. */
     sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
-    expect(sd_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && !strcmp(sdt_loaded(), "ONE") &&
-               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
-           "draw-fail: later LISTLOAD answers at once without opening an overlay");
+    expect(sd_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && sdt_loaded()[0] == '\0' &&
+               sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 1u && sdt_loaded()[0] == '\0',
+           "draw-fail: a later LISTLOAD opens no overlay and is cancelled, loading nothing");
     sr_hle_test_osk_slot_reset();
 
     /* 3. Blind-delete regression (#3507): a keyboard burst (Select, Left, Select) queued before
