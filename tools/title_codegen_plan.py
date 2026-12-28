@@ -34,6 +34,7 @@ HST PROFILE (isolated, not in generic planner):
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import ctypes
 import dataclasses
 import hashlib
@@ -1517,11 +1518,23 @@ def _promote_package(build_workspace: Path, destination: Path) -> None:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
-def _make_safe_shared_root(shared: Path) -> Path:
-    """The caller's ``BUILD_ROOT`` under a name Make can take, found as for the output folder."""
-    if not _make_unsafe(shared.as_posix()):
-        return shared
-    return _resolve_make_safe_build_root(shared) / shared.name
+def _make_safe_shared_root(env: dict[str, str], cleanup: ExitStack, data_root: Path | None = None) -> None:
+    """Give an absolute ``BUILD_ROOT`` in ``env`` a name Make can take, found as for the output folder.
+
+    ``cleanup`` removes the work folder that may be made for it. nk_cli names a folder in the
+    player's data folder (package_cache.shared_build_root). A planner run without one, or with a
+    relative one, keeps the Makefile's own reading.
+    """
+    from nk_core import plain_names  # lazy, as on the rest of the package route
+
+    shared = Path(env.get("BUILD_ROOT", ""))
+    if not shared.is_absolute():
+        return
+    if _make_unsafe(shared.as_posix()):
+        parent = _resolve_make_safe_build_root(shared, data_root=data_root)
+        cleanup.callback(plain_names.WORK_FOLDERS.remove, parent)
+        shared = parent / shared.name
+    env["BUILD_ROOT"] = shared.as_posix()
 
 
 def _require_file(path: Path, label: str) -> None:
@@ -2471,8 +2484,10 @@ def _refuse_missing_build_libraries(target: str, make_command: str | None = None
         return
     import nk_doctor_checks
 
-    check = nk_doctor_checks.linux_build_library_gaps(
-        {**os.environ, "PYTHON": _plain_program(python_command)}, make_command=make_command)
+    environment = {**os.environ, "PYTHON": _plain_program(python_command)}
+    with ExitStack() as cleanup:
+        _make_safe_shared_root(environment, cleanup)
+        check = nk_doctor_checks.linux_build_library_gaps(environment, make_command=make_command)
     if check.unanswered:
         # On the stream the caller always reads, before Make's own output.
         print(f"BUILD_LIBRARIES_UNCHECKED: {check.unanswered}", flush=True)
@@ -2650,6 +2665,7 @@ def build_package(
     # them (plain_names) nor to where a link leads that took their place since.
     own_workspace = os.path.realpath(build_workspace)
     own_ace_stage = ""
+    shared_cleanup = ExitStack()
 
     ace_stage_dir: Path | None = None
     staged_symbol_map: Path | None = None
@@ -2920,11 +2936,7 @@ def build_package(
         import enhancement_package
         import nk_powershell
         build_environment = nk_powershell.powershell_env(os.environ)
-        # nk_cli names a folder in the player's data folder (package_cache.shared_build_root). A
-        # planner run without one, or with a relative one, keeps the Makefile's own reading.
-        shared_root = Path(build_environment.get("BUILD_ROOT", ""))
-        if shared_root.is_absolute():
-            build_environment["BUILD_ROOT"] = _make_safe_shared_root(shared_root).as_posix()
+        _make_safe_shared_root(build_environment, shared_cleanup, data_root)
         codegen_user_args = user_codegen_args
         # The AOT cache key already binds this independently verified title input identity.
         if title_input_identity_file is not None:
@@ -3234,6 +3246,7 @@ def build_package(
             _promote_package(build_workspace, output_dir)
         return package
     finally:
+        shared_cleanup.close()
         if own_ace_stage:
             shutil.rmtree(own_ace_stage, ignore_errors=True)
         if build_workspace != output_dir:
