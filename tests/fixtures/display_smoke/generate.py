@@ -4268,10 +4268,12 @@ def _direct_song(frames: int) -> bytes:
 
 
 def _direct_chorus(frames: int) -> bytes:
-    """A stereo ATRAC3+ track of DIRECT_CHORUS_UNITS."""
+    """A stereo ATRAC3+ track of DIRECT_CHORUS_UNITS with a loop over all of it: one without a loop plays once."""
     units = [bytes.fromhex(unit).ljust(744, b"\0") for unit in DIRECT_CHORUS_UNITS]
+    samples = (frames - 2) * 2048
+    loop = struct.pack("<15I", 0, 0, 22676, 60, 0, 0, 0, 1, 0, 0, 0, 2048, 2048 + samples - 1, 0, 0)
     format_chunk = struct.pack("<HHIIHHH", 0xFFFE, 2, 44100, 16021, 744, 0, 34).ljust(52, b"\0")
-    return _riff(b"fmt ", format_chunk, b"fact", struct.pack("<II", (frames - 2) * 2048, 2048),
+    return _riff(b"fmt ", format_chunk, b"fact", struct.pack("<II", samples, 2048), b"smpl", loop,
                  b"data", b"".join(units[frame % 4] for frame in range(frames)))
 
 
@@ -5683,10 +5685,11 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
              "sceKernelDcacheWritebackRange", "sceKernelDcacheInvalidateRange", "sceKernelDcacheWritebackInvalidateRange",
              "sceKernelIcacheInvalidateRange")), ("sceKernelIcacheInvalidateAll",), ("sceKernelIcacheClearAll",),
          ("sceDmacMemcpy", own_read, DIRECT_READ, 0x2000), ("sceDmacTryMemcpy", own_read + 0x2000, DIRECT_READ, 0x800),
-         ("sceUtilityLoadModule", 0x300), ("sceUtilityLoadAvModule", 1), ("sceUtilityLoadModule", 0x302),
+         # Not the mixer's module or ATRAC's: unloading one of those empties what the other threads play.
+         ("sceUtilityLoadModule", 0x300), ("sceUtilityLoadAvModule", 5), ("sceUtilityLoadModule", 0x303),
          ("sceUtilityLoadNetModule", 1), ("sceUtilityLoadUsbModule", 1), ("sceUtilityLoadUsbModule", 2),
          ("sceKernelDelayThread", 900),
-         ("sceUtilityUnloadModule", 0x302), ("sceUtilityUnloadAvModule", 1), ("sceUtilityUnloadNetModule", 1),
+         ("sceUtilityUnloadModule", 0x303), ("sceUtilityUnloadAvModule", 5), ("sceUtilityUnloadNetModule", 1),
          ("sceUtilityUnloadUsbModule", 1), ("sceUtilityGetSystemParamInt", 8, info),
          ("sceUtilityGetSystemParamString", 1, info, 64)),
         # The other thread is stronger: it runs whenever the caller gives up the mutex.
@@ -6060,16 +6063,18 @@ DIRECT_HOST_ONLY = {
         "ge.c:s_sprite_shaded_px "
         "ge.c:s_stat ge_gpu.c:s_hm_flips hle_kernel_sync.c:blocks hle_audio_codec.c:s_atrac_prime_decodes "
         "hle_audio_codec.c:s_atrac_last_block_us hle_audio_codec.c:s_atrac_release_count "
-        "hle_audio_codec.c:s_atrac_reinit_count gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun"),
+        "hle_audio_codec.c:s_atrac_reinit_count gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun ace.c:s_title"),
     "the ATRAC3 decoder's constant tables, with the marks that they are there: the first song a process opens "
     "computes them, and a state without an open one leaves that to the next": (
         "atrac.c:qmf_window atrac.c:init_static_once atrac3.c:mdct_window atrac3.c:atrac3_vlc_table "
         "atrac3.c:spectral_coeff_tab atrac3.c:init_static_once fft_float.c:cos_tabs_init_once ff_cos_128 "
         "ff_atrac_sf_table"),
+    "the SIGNAL state of the list that ran last: each run starts with its own list's": "g_ge_signal_state",
     "caches, and buffers filled before each use": (
         "recomp.c:s_lookup_cache recomp.c:g_dtab ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:s_output_lr "
         "hle.c:s_hle_recent "
-        "savedata.c:filelist hle_system.c:entries"),
+        "savedata.c:filelist hle_system.c:entries iso_public.c:s_folders iso_public.c:s_folder_clock "
+        "iso_public.c:s_folder"),
     "the host's Memory Stick folder, which no state holds: its free space, and whether new files are noted": (
         "hle_io.c:s_ms_running hle_data.c:s_claims_state"),
     "stacks for nested guest calls, all free at a save point, and buffers that grow when needed": (
@@ -6292,7 +6297,7 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             size, at, playing = struct.unpack_from("<I", payload)[0], 44, 0
             for _ in range(8):
                 window_size, end_sample, position = (
-                    struct.unpack_from("<I", payload, at + offset)[0] for offset in (24, 1104, 1108))
+                    struct.unpack_from("<I", payload, at + offset)[0] for offset in (24, 80, 84))
                 window, decoder = struct.unpack_from("<2I", payload, at + size)
                 at += size + 8 + (window_size if window else 0)
                 if decoder:
@@ -6492,11 +6497,11 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             return nkstate.Segment(segment.tag, segment.version,
                                    segment.payload.replace(name, b"disc0:/PSP_GAME/SMALL.BIN\0"))
 
-        # GELQ is 64 lists of 80 bytes, a word of 64 bits, then the 64 free slots (hle_ge.c). The GE
+        # GELQ is 64 lists of 96 bytes, a word of 64 bits, then the 64 free slots (hle_ge.c). The GE
         # segment opens with GeState, whose world matrix cursor is at byte 248 (ge_shared.h).
-        duplicate = with_bytes("GELQ", 64 * 80 + 8, bytes(64))
-        short = with_bytes("GELQ", 64 * 80 + 8 + 64 + 4, struct.pack("<I", 63))
-        slots = with_bytes("GELQ", 64 * 80 + 8, b"\xff" * 64)
+        duplicate = with_bytes("GELQ", 64 * 96 + 8, bytes(64))
+        short = with_bytes("GELQ", 64 * 96 + 8 + 64 + 4, struct.pack("<I", 63))
+        slots = with_bytes("GELQ", 64 * 96 + 8, b"\xff" * 64)
         cursor = with_bytes("GE  ", 248, struct.pack("<i", -1000))
 
         shutil.copy2(executable, other)
@@ -6521,6 +6526,8 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
              {"SR_LOADSTATE": str(state), "SR_DETERMINISTIC_SLICE_US": "500"}),
             ("another GE time model", "segment-payload", "SR_GE_TIMING",
              {"SR_LOADSTATE": str(state), "SR_GE_TIMING": "1"}),
+            ("another wait model", "segment-payload", "SR_WAIT_TIMING",
+             {"SR_LOADSTATE": str(state), "SR_WAIT_TIMING": "1"}),
             ("another module policy", "segment-payload", "SR_REAL_MODULE_START",
              {"SR_LOADSTATE": str(state), "SR_REAL_MODULE_START": "0"}),
             ("a previously unsampled sector", "segment-payload", "the disc image is not the one",

@@ -1892,6 +1892,20 @@ static void vpl_state_walk(SrStateIo *io, VplPool *p) {
                                              sizeof(*p->allocs));
 }
 
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Whether a state takes the variable pool `uid` with this block to look at first. */
+int sr_hle_test_vpl_next_free_held(uint32_t uid, int next_free) {
+    VplPool *p = vpl_lookup(uid);
+    const int before = p->next_free;
+    SrStateIo saved = {0};
+    p->next_free = next_free;
+    vpl_state_walk(&saved, p);
+    p->next_free = before;
+    free(saved.out);
+    return !saved.failed;
+}
+#endif
+
 void hle_pool_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_memory_blocks);
     uint64_t fpls = fpl_slot_count(), vpls = vpl_slot_count();

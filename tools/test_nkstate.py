@@ -441,7 +441,7 @@ class WalkedVariableTests(unittest.TestCase):
             "s_route_nsteps s_route_legacy_nseg s_var_fixed_table_count"),
         "what is under way: a display list, its finish or signal, DMA, an interrupt, a thread's end; a state waits for it": (
             "s_ge_finish_masked "
-            "g_ge_signal_stack_limit g_ge_signal_state g_ge_stall_addr s_dlg_list_rows "
+            "g_ge_signal_stack_limit g_ge_stall_addr s_dlg_list_rows "
             "s_ge_masked_gp s_ge_masked_list s_ge_masked_signal s_ge_old_suspend s_ge_signal_from_ge_interrupt "
             "s_ge_signal_switch_owed "
             "s_dlg_list_waiting s_exit_delete_request s_ge_finish_from_ge_interrupt "

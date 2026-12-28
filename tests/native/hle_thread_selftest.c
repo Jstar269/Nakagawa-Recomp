@@ -4705,6 +4705,8 @@ static void test_runtime_placed_second_instance(const char *alpha_guest, const c
     sr_module_code_reset();
     sr_module_code_register(&s_rt_twin_code);
     hle_test_setenv("SR_REAL_MODULE_START", NULL);
+    char why[160] = "";
+    const int held_before = hle_module_state_possible(why, sizeof(why));
     const uint32_t heap = (sr_hle_test_partition_heap_ptr() + 0xFFu) & ~0xFFu;
     title_hle_write_cstr(RT_PATH_ADDR, alpha_guest);
     s_rt_stop_calls = 0;
@@ -4721,6 +4723,10 @@ static void test_runtime_placed_second_instance(const char *alpha_guest, const c
                s_rt_twin_uid[1] != 0u && (s_rt_twin_uid[1] & 0x80000000u) == 0u &&
                s_rt_twin_uid[0] != s_rt_twin_uid[1] && strstr(out, "second-instance") == NULL,
            "second instance: loading a loaded module again answers a new UID");
+    /* MUTANT: hle_module_state_possible always answers 1. */
+    expect(held_before && !hle_module_state_possible(why, sizeof(why)) &&
+               strncmp(why, s_rt_twin_code.name, strlen(s_rt_twin_code.name)) == 0,
+           "direct state: a module that has had two images refuses a state by its name");
     expect(one == heap && two == one + RT_MEM_SPAN,
            "second instance: the second image lies above the first, in the lowest free range");
     expect(MEM_R32(one + RT_DATA_PTR) == one + RT_QUERY && MEM_R32(two + RT_DATA_PTR) == two + RT_QUERY,
@@ -58869,6 +58875,68 @@ static void test_ge_family_edge_cells_match_psp(void) {
     g2_run_table(g2_cells, s_g2_psp, G2_CELL_COUNT, s_g2_known, sizeof(s_g2_known) / sizeof(s_g2_known[0]));
 }
 
+/* One list of a cell, drawn: 1 when it was accepted and completed. */
+static int g2_draw(const struct g2_cell *c, uint32_t part, uint32_t vtx) {
+    const uint32_t list = 0x08900000u;
+    CpuState cpu;
+    if (g2_list(c, part, vtx, 0x08910000u, 0x08918000u, (uint32_t *)SR_HOST(list)) == 0u) return 0;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = list;
+    const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = qid;
+    return (qid & 0xFF000000u) == 0x35000000u && sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u;
+}
+
+/* Direct save states (#2146): a PRIM of type 7 goes on with the vertices the last primitive left, also as the
+ * first of a later list (nx-list), so a state between the two lists holds them. And the rows of the depth
+ * surface, which is shorter near the end of VRAM.
+ * MUTANT: ge_state_walk leaves out s_prim_tail. MUTANT: it leaves out s_zbuf_guest_rows. */
+static void test_direct_state_goes_on_with_the_last_primitive(void) {
+    const uint32_t fb = 0x04000000u + GF_FB_OFFSET, vtx = 0x08904000u, other = 0x08906000u;
+    static uint32_t px[GF_STRIDE * GF_ROWS];
+    const struct g2_cell *cell = g2_cells, *fan = g2_cells;
+    while (strcmp(cell->name, "nx-list") != 0) cell++;
+    while (strcmp(fan->name, "nx-fan") != 0) fan++;
+    reset_fixture();
+    sr_hle_init();
+    memset(SR_HOST(fb), 0, sizeof(px));
+    (void)g2_vertices(cell, (uint8_t *)SR_HOST(vtx));
+    (void)g2_vertices(fan, (uint8_t *)SR_HOST(other));
+    int ok = g2_draw(cell, 0u, vtx);
+    SrStateIo saved = {0}, again = {0};
+    ge_state_walk(&saved);
+    memcpy(px, SR_HOST(fb), sizeof(px));
+    ok = ok && g2_draw(fan, 0u, other);   /* what the loading process drew last */
+    memcpy(SR_HOST(fb), px, sizeof(px));
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    ge_state_walk(&loaded);
+    ok = ok && g2_draw(cell, 1u, vtx);
+    for (uint32_t i = 0; i < GF_STRIDE * GF_ROWS; i++) px[i] = MEM_R32(fb + i * 4u);
+    expect(ok && !saved.failed && !loaded.failed && loaded.in_pos == saved.out_len &&
+               g2_digest(px) == s_g2_psp[cell - g2_cells].psp,
+           "direct state: a primitive of type 7 goes on after a load as on a PSP");
+    free(saved.out);
+
+    GeState *state = ge_state_ptr();
+    state->zbw = 512u;
+    state->zbp = 0x041d0000u;                     /* 192 rows, then VRAM ends */
+    ok = ge_zbuf_ptr() != NULL;
+    saved = (SrStateIo){0};
+    ge_state_walk(&saved);
+    state->zbp = 0x04088000u;                     /* the loading process had one of 272 */
+    ok = ok && ge_zbuf_ptr() != NULL;
+    loaded = (SrStateIo){.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    ge_state_walk(&loaded);
+    ge_state_walk(&again);
+    expect(ok && !saved.failed && !loaded.failed && again.out_len == saved.out_len &&
+               memcmp(again.out, saved.out, saved.out_len) == 0,
+           "direct state: a depth surface near the end of VRAM keeps its rows");
+    free(saved.out);
+    free(again.out);
+    reset_fixture();
+}
+
 static void test_ge_corner_grid_cells_match_psp(void) {
     g2_run_table(g3_cells, s_g3_psp, G3_CELL_COUNT, NULL, 0u);   /* it draws all of them as the PSP does */
 }
@@ -63606,7 +63674,9 @@ static void test_ge_signal_handler_dispatch(void) {
         const uint32_t stops = sr_hle_test_unmodelled_stops();
         (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
         expect(!s_gsh_sig_calls && !s_gsh_fin_calls, "no GE handler while interrupts are suspended");
+        const int quiet = hle_ge_finish_state_quiet();   /* MUTANT: it asks for masked finishes alone */
         (void)gsw_call(NID_SCE_KERNEL_CPU_RESUME_INTR, flags, 0u, 0u, 0u);
+        expect(!quiet && hle_ge_finish_state_quiet(), "direct state: a state waits for a masked GE signal");
         expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u &&
                    s_gsh_fin_calls == 1u && s_gsh_fin_seq > s_gsh_last_sig_seq &&
                    s_gsh_a2 == GSH_LIST + 12u && s_gsh_fin_pc == GSH_LIST + 24u,
@@ -77062,6 +77132,11 @@ static void test_sas_atrac3_322(void) {
                tk_call(UNSET, CORE, 1, 0, 0) == 0x80420041u, "#322: init removes the binding");
         MEM_W8(ctx + 0x95, 0x10);
         expect(tk_call(BIND, CORE, 0, ctx, 0) == 0, "#322: bind ATRAC3");
+        SrStateIo voice = {0};   /* MUTANT: sas_voice_state_check takes a voice on a track */
+        hle_sound_state_walk(&voice);
+        expect(voice.failed && strstr(voice.why, "plays an ATRAC track") != NULL,
+               "direct state: a mixer voice on an ATRAC track refuses a state by name");
+        free(voice.out);
         expect(tk_call(BIND, CORE, 0, ctx, 0) == 0x80420040u &&
                sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0x80420040u &&
                sas_mix_set_voice_pcm(&cpu) == 0x80420040u, "#322: bound voice refuses replacement");
@@ -85167,6 +85242,7 @@ static uint32_t selftest_fpl_free(uint32_t uid, uint32_t addr) {
     return sr_syscall(&cpu, NID_FPL_FREE);
 }
 
+int sr_hle_test_vpl_next_free_held(uint32_t uid, int next_free);
 static uint32_t selftest_vpl_create(uint32_t size) {
     CpuState cpu;
     memset(&cpu, 0, sizeof cpu);
@@ -88875,6 +88951,12 @@ static void test_kernel_pool_bounds_measured(void) {
     for (unsigned i = 0; i < 5; ++i)
         expect(selftest_vpl_try_allocate(vpl, i < 2 ? 0x10u : 0x40u, VPL_OUTPTR) == 0u &&
                    MEM_R32(VPL_OUTPTR) == next[i], "VPL: split the last hole, search up, then wrap");
+    /* Direct save states (#2146): the block a search starts at is an index into the free ones, so a file with
+     * another is refused. MUTANT: vpl_state_walk takes any next_free. */
+    expect(selftest_vpl_free(vpl, blocks[2]) == 0u && selftest_vpl_free(vpl, blocks[0]) == 0u, "VPL: two more holes");
+    expect(sr_hle_test_vpl_next_free_held(vpl, 0) && sr_hle_test_vpl_next_free_held(vpl, 1) &&
+               !sr_hle_test_vpl_next_free_held(vpl, -1) && !sr_hle_test_vpl_next_free_held(vpl, 64),
+           "direct state: a variable pool's next block is one of its free ones");
     (void)selftest_vpl_delete(vpl);
 
     alm_fixture();
@@ -113052,6 +113134,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_raster_cells_match_psp();
     test_ge_family_cells_match_psp();
     test_ge_family_edge_cells_match_psp();
+    test_direct_state_goes_on_with_the_last_primitive();
     test_ge_region_start_rule_matches_psp();
     test_ge_corner_grid_cells_match_psp();
     test_ge_flat_near_cut_matches_psp();
