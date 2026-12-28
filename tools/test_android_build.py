@@ -3541,8 +3541,8 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
         self.assertIn("target_compile_options(${nk_target} PRIVATE -UNDEBUG)", cmake)
         for test in ("sr_coro_test", "fp_convert_test", "ge_float24_test", "ge_raster_ref_test"):
             self.assertIn(f"add_test(NAME {test} ", cmake)
-        # src/rt/sr_coro.c builds on macOS through Apple's ucontext, so its test is defined
-        # everywhere. The assembly backend is ELF-only, so that one stays off macOS.
+        # macOS uses the stack-switch backend by default, so its coroutine test is defined
+        # everywhere. The separate assembly test stays off macOS.
         self.assertRegex(cmake, r"(?m)^add_executable\(test_sr_coro ")
         self.assertRegex(cmake, r"if\(NOT WIN32 AND NOT ANDROID AND NOT APPLE\n"
                                 r"\s*AND CMAKE_SYSTEM_PROCESSOR [^\n]*\n"
