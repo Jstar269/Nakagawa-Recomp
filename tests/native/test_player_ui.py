@@ -16744,12 +16744,14 @@ class NativePlayerUiTests(unittest.TestCase):
         saves that were to go are untouched here, and the removal is not finished behind it."""
         saves = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"kept"}
         started = time.monotonic()
+        # The script does not wait for background work: a package check that is running when the
+        # removal starts ends only after it, and the closing would come after the removal too.
         run = self.next_ui_run(
             "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
                         "KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=120", "KEY_DOWN",
                         "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
                         "KEY_RETURN", "WAIT_ONLY_MS=300"),
-            wait_background=True, dedicated_data_root=True, save_fixture=saves,
+            dedicated_data_root=True, save_fixture=saves,
             env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "60000", "NK_UI_TEST_PAGE_TEXT": "1"})
         self.assertIn("Keep Nakagawa open", str(run["stdout"]), "the removal was running")
         self.assertLess(time.monotonic() - started, 50.0, "closing does not wait for its end")
