@@ -318,6 +318,18 @@ change neither file changes. Stage your own changes first: it refuses unstaged e
 `make contrib-refresh` (`mingw32-make contrib-refresh` on Windows) runs it. `contrib_refresh.py` is a contributor
 convenience, not provenance authorization; external trusted attestation still decides acceptance.
 
+For an existing path, the refresh compares the staged class and evidence and the base tip's claim
+with their common ancestor. It keeps a branch change, takes a change made only on the base, and
+stops with `CLAIM_CONFLICT` if both changed the claim differently. During `regen_all.py --resolve-merge`,
+the branch side of a ledger conflict is HEAD. A maintainer resolves competing claims with
+`tools/provenance_refresh.py --trusted-ledger`. A successful refresh or `regen_all.py --check` gives
+no approval. The hosted attestation rejects any claim the trusted records do not support.
+
+For a change of class, open the pull request carrying the regenerated claim first. Publish the
+maintainer's record when that pull request is ready for attestation, then rerun the check before
+landing. Alternatively, publish both together and refresh every open head at the same time.
+Once the record changes, heads with the old claim fail attestation until refreshed.
+
 The lower-level exact-path API remains available for narrowly scoped refresh
 operations and is useful for testing the underlying path checks. It is a legacy
 route that writes the hashed trusted form with its `refresh` block (usable as a
