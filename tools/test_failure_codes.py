@@ -227,6 +227,9 @@ PLAYER_NOT_CODES = {
     "FILE", "CHOICES", "CROSS_PLAY",
     # the word the launcher's output relay looks for in a game's output line (#3750)
     "BOOT_EVENT",
+    # why a game's process on Android ended before the game ran, recorded beside its exit status 127
+    # (TitleLibrary.StartFailure); the card shows a sentence for each (player_early_exit_details)
+    "LIBRARY", "ENTRY", "PROCESS", "STICK",
     # disc folders, PARAM.SFO keys, module and folder names, file magic and disc-format names
     "EXTRACTED", "KMODULE", "PPSSPP", "SYSDIR", "TEST", "TITLE", "USRDIR", "CD001", "CISO", "CSO",
     "ELF", "IHDR", "ZISO", "ZSO",

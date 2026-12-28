@@ -4395,6 +4395,7 @@ static int touch_controls_run(void) {
                 TOUCH_CHECK(queued && lx == 128 && ly == 128,
                             "touch-made mouse motion moved the PSP stick to %u,%u with the pad Off "
                             "(queued=%d)", (unsigned)lx, (unsigned)ly, queued);
+                s_window_unfocused = false;   /* aiming needs the focus, which the test window can lose */
                 aim_test_motion(16.0f, 0.0f);
                 aim_test_stick(&lx, &ly);
                 TOUCH_CHECK(lx == 128 + 127 && ly == 128,
@@ -4649,10 +4650,19 @@ static int touch_controls_run(void) {
                     (double)half.area.x, (double)half.area.y, (double)half.area.w,
                     (double)half.area.h);
         nk_touch_zones(&view.area, z);
+        int edges[TOUCH_EDGE_INTS];
+        TOUCH_CHECK(touch_edges(edges) == 20 && edges[0] == 0 && edges[2] == 416 &&
+                    edges[6] == 2400 && edges[12] == 0 && edges[13] == 335 &&
+                    edges[15] == 580 && edges[17] == 650 && edges[19] == 936,
+                    "the edge exclusions missed the safe area's controls");
+        SDL_Event down = { .type = SDL_EVENT_FINGER_DOWN };
+        pump_hold_watch(NULL, &down);
+        TOUCH_CHECK(sdl3vk_touch_pending(), "a touch waited for the next frame");
         const NkTouchZone *c = &z[NK_TOUCH_ZONE_CROSS];
         touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 20, (c->cx + c->r - 0.5f) / 2400.0f,
                           c->cy / 1080.0f);
         seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(!sdl3vk_touch_pending(), "a routed touch kept the pump awake");
         TOUCH_CHECK(seen & cross, "a finger inside the drawn Cross's rim did not press it (0x%x)", seen);
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && (view.pressed & cross),
                     "the pad's view does not show the held Cross (0x%x)", view.pressed);
@@ -4754,12 +4764,14 @@ static int touch_controls_run(void) {
         memset(&view, 0, sizeof view);
         view.pressed = 0xA5A5u;
         sdl3vk_set_text_claim(1);
+        TOUCH_CHECK(!touch_edges(edges), "the keyboard kept exclusions");
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0 && view.pressed == 0xA5A5u,
                     "the pad shows while the on-screen keyboard has the input");
         TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
                     "hidden Pause requested the menu while the on-screen keyboard has the input");
         sdl3vk_set_text_claim(0);
         sdl3vk_set_input_claim(pause_test_sink, &sink);
+        TOUCH_CHECK(!touch_edges(edges), "the menu kept exclusions");
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows while the overlay has the input");
         TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
@@ -4772,6 +4784,7 @@ static int touch_controls_run(void) {
         s_app_background = 0;
         /* A game controller in use (the virtual ones below take the real path). */
         s_touch_pad_yields = 1;
+        TOUCH_CHECK(!touch_edges(edges), "a controller kept exclusions");
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows with a controller in use");
         TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
@@ -4779,6 +4792,7 @@ static int touch_controls_run(void) {
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1, "a touch did not show the pad");
         s_touch_pad_yields = 0;
         s_touch_routed = 0;
+        TOUCH_CHECK(!touch_edges(edges), "the disabled pad kept exclusions");
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
                     "the pad shows with the touch routing off");
         TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
@@ -5928,14 +5942,43 @@ static uint64_t restart_test_picture(const uint32_t *px) {
     return h;
 }
 
+/* An overlay present does not wait for the display (#5042): it answers busy, and the pause loop calls
+ * it again. The checks that show one picture after another do the same through these. */
+enum { OVERLAY_TEST_TRIES = 5000 };
+static int overlay_test_scaled(const void *px, int pitch, int w, int h) {
+    int r = SDL3VK_OVERLAY_BUSY;
+    for (int i = 0; i < OVERLAY_TEST_TRIES && r == SDL3VK_OVERLAY_BUSY; i++) {
+        if (i) SDL_Delay(1);
+        r = sdl3vk_present_overlay_scaled(px, pitch, w, h);
+    }
+    return r;
+}
+static int overlay_test_show(const void *px, int pitch) {
+    int r = SDL3VK_OVERLAY_BUSY;
+    for (int i = 0; i < OVERLAY_TEST_TRIES && r == SDL3VK_OVERLAY_BUSY; i++) {
+        if (i) SDL_Delay(1);
+        r = sdl3vk_present_overlay(px, pitch);
+    }
+    return r;
+}
+static int overlay_test_layers(const void *base_px, int base_pitch, const void *menu_px, int menu_pitch,
+                               int w, int h) {
+    int r = SDL3VK_OVERLAY_BUSY;
+    for (int i = 0; i < OVERLAY_TEST_TRIES && r == SDL3VK_OVERLAY_BUSY; i++) {
+        if (i) SDL_Delay(1);
+        r = sdl3vk_present_overlay_layers(base_px, base_pitch, menu_px, menu_pitch, w, h);
+    }
+    return r;
+}
+
 /* The pause menu's two layers, uploaded and shown: sdl3vk_present_overlay_layers' result. */
 static int restart_test_overlay(int single) {
     int w = 0, h = 0, rgba = 0;
     if (sdl3vk_overlay_extent(&w, &h, &rgba) != 1) return -9;
     uint32_t *layer = (uint32_t *)calloc((size_t)w * (size_t)h, 4u);
     if (!layer) return -9;
-    const int r = single ? sdl3vk_present_overlay(layer, w * 4)
-                         : sdl3vk_present_overlay_layers(layer, w * 4, layer, w * 4, w, h);
+    const int r = single ? overlay_test_show(layer, w * 4)
+                         : overlay_test_layers(layer, w * 4, layer, w * 4, w, h);
     free(layer);
     return r;
 }
@@ -5985,7 +6028,7 @@ static int sdl3vk_restart_selftest(void) {
         const int again = cases[i].where == MENU &&
                           (cases[i].step == PSTEP_FRAME_WAIT || cases[i].step == PSTEP_IMAGE_WAIT);
         if (again) for (int k = 0; k < PRESENT_FRAMES + 1; k++)
-            warm &= (k ? sdl3vk_present_overlay_layers(NULL, 0, NULL, 0, 0, 0) : restart_test_overlay(0)) == 1;
+            warm &= (k ? overlay_test_layers(NULL, 0, NULL, 0, 0, 0) : restart_test_overlay(0)) == 1;
         if (cases[i].step == PSTEP_IMAGE_WAIT)
             for (uint32_t k = 0; k < s_swap_n; k++)
                 s_swap_img_fence[k] = s_frame[(s_frame_cursor + 1) % PRESENT_FRAMES].fence;
@@ -5999,7 +6042,7 @@ static int sdl3vk_restart_selftest(void) {
         } else {
             for (int k = 0; k < 8 && !got; k++) {
                 const int shown = cases[i].where == GAME ? sdl3vk_present_rgba(px)
-                                : again ? sdl3vk_present_overlay_layers(NULL, 0, NULL, 0, 0, 0)
+                                : again ? overlay_test_layers(NULL, 0, NULL, 0, 0, 0)
                                 : restart_test_overlay(cases[i].where == MENU_ONE_IMAGE);
                 if (s_pstep_fault == PSTEP_NONE) got = shown;
             }
@@ -6542,12 +6585,12 @@ static int sdl3vk_surface_selftest(void) {
         uint32_t *opx = NULL;
         if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 &&
             (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL) {
-            shown = sdl3vk_present_overlay(opx, ow * 4);
+            shown = overlay_test_show(opx, ow * 4);
             const uint64_t surf0 = s_surface_gen;
             s_surface_create_fault = create_fault;
             s_pstep_fault = at_present ? PSTEP_PRESENT : PSTEP_ACQUIRE;
             s_pstep_fault_result = VK_ERROR_SURFACE_LOST_KHR;
-            lost = sdl3vk_present_overlay(NULL, 0);
+            lost = overlay_test_show(NULL, 0);
             reached = s_pstep_fault == PSTEP_NONE && s_surface_create_fault == 0;
             s_pstep_fault = PSTEP_NONE;
             s_surface_create_fault = 0;
@@ -6555,9 +6598,9 @@ static int sdl3vk_surface_selftest(void) {
             lines = s_terminal_lines;
             surfaces = s_surface_gen - surf0;
             if (sdl3vk_overlay_extent(&ow2, &oh2, &orgba) > 0 && ow2 == ow && oh2 == oh)
-                again = sdl3vk_present_overlay(opx, ow * 4);
+                again = overlay_test_show(opx, ow * 4);
             else if (create_fault)
-                again = sdl3vk_present_overlay(opx, ow * 4);   /* refused: -1 */
+                again = overlay_test_show(opx, ow * 4);   /* refused: -1 */
         }
         free(opx);
         sdl3vk_overlay_release();
@@ -6694,18 +6737,18 @@ static int sdl3vk_surface_selftest(void) {
             uint32_t *opx = NULL;
             if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 &&
                 (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL) {
-                shown = sdl3vk_present_overlay(opx, ow * 4) == 1;
+                shown = overlay_test_show(opx, ow * 4) == 1;
                 s_pstep_fault = PSTEP_PRESENT;
                 s_pstep_fault_result = VK_ERROR_OUT_OF_HOST_MEMORY;
                 s_swap_surface_lost_fault = SWAP_LOST_CREATE;
-                got = sdl3vk_present_overlay(NULL, 0);
+                got = overlay_test_show(NULL, 0);
                 reached = s_pstep_fault == PSTEP_NONE && s_swap_surface_lost_fault == SWAP_LOST_NONE;
                 s_pstep_fault = PSTEP_NONE;
                 s_swap_surface_lost_fault = SWAP_LOST_NONE;
                 held_terminal = sdl3vk_renderer_terminal();
                 int ow2 = 0, oh2 = 0;
                 if (sdl3vk_overlay_extent(&ow2, &oh2, &orgba) > 0 && ow2 == ow && oh2 == oh)
-                    back = sdl3vk_present_overlay(opx, ow * 4);
+                    back = overlay_test_show(opx, ow * 4);
             } else {
                 shown = 0;
             }
@@ -6772,7 +6815,7 @@ static int sdl3vk_surface_selftest(void) {
         if (c == 2) {
             if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 &&
                 (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL)
-                shown = sdl3vk_present_overlay(opx, ow * 4) == 1;
+                shown = overlay_test_show(opx, ow * 4) == 1;
             else
                 shown = 0;
         }
@@ -6789,7 +6832,7 @@ static int sdl3vk_surface_selftest(void) {
                 /* The overlay asks for the extent before it composes; a terminal renderer has
                  * none, and the overlay is refused. */
                 r[k] = sdl3vk_overlay_extent(&w2, &h2, &orgba) > 0 && w2 == ow && h2 == oh
-                     ? sdl3vk_present_overlay(opx, ow * 4) : -1;
+                     ? overlay_test_show(opx, ow * 4) : -1;
             } else {
                 r[k] = sdl3vk_present_rgba(px);
             }
@@ -6928,7 +6971,7 @@ static int sdl3vk_surface_selftest(void) {
             if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0)
                 opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u);
             if (opx) {
-                r[0] = sdl3vk_present_overlay(opx, ow * 4);
+                r[0] = overlay_test_show(opx, ow * 4);
                 for (int k = 1; k < 6; k++) {
                     if (k == 1 || k == 3) {
                         s_pstep_fault = PSTEP_ACQUIRE;
@@ -6936,7 +6979,7 @@ static int sdl3vk_surface_selftest(void) {
                     }
                     int w2 = 0, h2 = 0;
                     r[k] = sdl3vk_overlay_extent(&w2, &h2, &orgba) > 0 && w2 == ow && h2 == oh
-                         ? sdl3vk_present_overlay(opx, ow * 4) : -9;
+                         ? overlay_test_show(opx, ow * 4) : -9;
                     s_pstep_fault = PSTEP_NONE;
                     if (k == 1) unproven = !s_surface_proven;
                 }
@@ -6991,7 +7034,7 @@ static int sdl3vk_surface_selftest(void) {
         uint32_t *opx = NULL;
         if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 &&
             (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL) {
-            shown = sdl3vk_present_overlay(opx, ow * 4);
+            shown = overlay_test_show(opx, ow * 4);
             pushed = surface_test_push(SDL_EVENT_WILL_ENTER_BACKGROUND) &&
                      surface_test_push(SDL_EVENT_DID_ENTER_BACKGROUND) &&
                      surface_test_push(SDL_EVENT_WILL_ENTER_FOREGROUND) &&
@@ -7006,7 +7049,7 @@ static int sdl3vk_surface_selftest(void) {
             terminal = sdl3vk_renderer_terminal();
             reported = s_terminal_reported;
             again = sdl3vk_overlay_extent(&w2, &h2, &orgba);
-            refused = sdl3vk_present_overlay(opx, ow * 4);
+            refused = overlay_test_show(opx, ow * 4);
             lines = s_terminal_lines;
         }
         free(opx);
@@ -7052,8 +7095,8 @@ static int sdl3vk_surface_selftest(void) {
                 s_pstep_fault = step == 1 ? PSTEP_OVERLAY_SUBMIT : PSTEP_NONE;
                 s_pstep_fault_result = lost_device ? VK_ERROR_DEVICE_LOST
                                                    : VK_ERROR_OUT_OF_DEVICE_MEMORY;
-                const int r = layers ? sdl3vk_present_overlay_layers(opx, ow * 4, opx, ow * 4, ow, oh)
-                                     : sdl3vk_present_overlay(opx, ow * 4);
+                const int r = layers ? overlay_test_layers(opx, ow * 4, opx, ow * 4, ow, oh)
+                                     : overlay_test_show(opx, ow * 4);
                 if (step == 0) shown = r;
                 if (step == 1) {
                     failed = r;
@@ -7523,6 +7566,13 @@ static size_t test_rec_diff(const uint8_t *pic, int pw, int x0, int y0, const ui
  * a scheduler quantum inside one, which says nothing about the present path. A present that waits
  * for the busy display (PACE_TEST_BLOCK_MS) is late every time. */
 #define PACE_TEST_LATE_MAX 2
+/* A busy WSI acquire must leave the semaphore and the image alone. */
+static VkResult overlay_test_busy(VkDevice dev, VkSwapchainKHR swap, uint64_t timeout,
+                                  VkSemaphore sem, VkFence fence, uint32_t *idx) {
+    (void)dev; (void)swap; (void)sem; (void)fence; (void)idx;
+    return timeout == UINT64_MAX ? VK_ERROR_UNKNOWN : s_pstep_fault_result;
+}
+
 static int s_pace_test_busy;     /* the fake display holds every image */
 static int s_pace_test_waits;    /* acquires that were allowed to wait while it did */
 static int s_pace_test_acquires; /* every acquire the seam saw */
@@ -8290,12 +8340,12 @@ static int sdl3vk_hdr_selftest(void) {
     uint8_t *clear = bytes ? (uint8_t *)calloc(1, bytes) : NULL;
     if (white && clear) {
         memset(white, 255, bytes);
-        if (rgba != 1 || sdl3vk_present_overlay(white, ow * 4) != 1 || !hdr_test_read(&enc) ||
+        if (rgba != 1 || overlay_test_show(white, ow * 4) != 1 || !hdr_test_read(&enc) ||
             !hdr_test_texel(&enc, 3, 3, &k_hdr_test_colours[0], 0, 0, "pause overlay")) {
             fprintf(stderr, "hdr: pause overlay not shown in HDR (order %d)\n", rgba);
             ok = 0;
         }
-        const int half = sdl3vk_present_overlay_layers(white, ow * 4, clear, ow * 4, ow, oh);
+        const int half = overlay_test_layers(white, ow * 4, clear, ow * 4, ow, oh);
         if (half != 1 || !hdr_test_read(&enc) ||
             !hdr_test_texel(&enc, 3, 3, &k_hdr_test_colours[0], 0, 0, "layered pause overlay")) {
             fprintf(stderr, "hdr: the layered pause overlay returned %d\n", half);
@@ -9018,13 +9068,21 @@ static int sdl3vk_capture_selftest_body(void) {
             if (opx) {
                 have = 1;
                 for (size_t i = 0; i < (size_t)(ow + 1) * (size_t)oh; i++) opx[i] = 0xFF4080C0u;
-                scaled = sdl3vk_present_overlay_scaled(opx, cw * 4, cw, ch);
+                scaled = overlay_test_scaled(opx, cw * 4, cw, ch);
+                /* Vulkan WSI (#5042): a timeout acquired nothing. The last upload survives. */
+                s_acquire_fn = overlay_test_busy;
+                s_pstep_fault_result = VK_TIMEOUT;
+                if (sdl3vk_present_overlay_scaled(NULL, 0, 0, 0) != SDL3VK_OVERLAY_BUSY) {
+                    fprintf(stderr, "overlay canvas: acquire timeout was not retried\n");
+                    ok = 0;
+                }
+                s_acquire_fn = NULL;
                 up_w = s_ovl_w;
                 up_h = s_ovl_h;
                 shown_filter = overlay_scale_blit(&shown_blit);
-                again = sdl3vk_present_overlay_scaled(NULL, 0, 0, 0);
-                stale = sdl3vk_present_overlay_scaled(opx, (ow + 1) * 4, ow + 1, oh);
-                full = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+                again = overlay_test_scaled(NULL, 0, 0, 0);
+                stale = overlay_test_scaled(opx, (ow + 1) * 4, ow + 1, oh);
+                full = overlay_test_scaled(opx, ow * 4, ow, oh);
                 full_w = s_ovl_w;
                 full_h = s_ovl_h;
             }
@@ -9104,7 +9162,7 @@ static int sdl3vk_capture_selftest_body(void) {
                 menu_px[(size_t)1 * (size_t)cw + 1u] = opq_word;
                 menu_px[(size_t)1 * (size_t)cw + 2u] = semi_word;
 
-                both_r = sdl3vk_present_overlay_layers(base_px, cw * 4, menu_px, cw * 4, cw, ch);
+                both_r = overlay_test_layers(base_px, cw * 4, menu_px, cw * 4, cw, ch);
                 up_w = s_ovl_layer_w;
                 up_h = s_ovl_layer_h;
                 shown_filter = overlay_scale_blit_for(s_ovl_layer_w, s_ovl_layer_h, &shown_blit);
@@ -9132,10 +9190,24 @@ static int sdl3vk_capture_selftest_body(void) {
                     }
                 }
 
+                s_acquire_fn = overlay_test_busy;
+                s_pstep_fault_result = VK_NOT_READY;
+                if (sdl3vk_present_overlay_layers(NULL, 0, NULL, 0, 0, 0) != SDL3VK_OVERLAY_BUSY) {
+                    fprintf(stderr, "overlay layers: a held image was not retried\n");
+                    ok = 0;
+                }
+                s_acquire_fn = NULL;
                 /* Repeat with both NULL (no upload), then menu-only update (base NULL). */
-                again_r = sdl3vk_present_overlay_layers(NULL, 0, NULL, 0, 0, 0);
+                again_r = overlay_test_layers(NULL, 0, NULL, 0, 0, 0);
+                s_fence_status_fn = lifecycle_fence_pending;
+                int busy = sdl3vk_present_overlay_layers(NULL, 0, menu_px, cw * 4, cw, ch);
+                s_fence_status_fn = NULL;
+                if (busy != SDL3VK_OVERLAY_BUSY || s_renderer_terminal) {
+                    fprintf(stderr, "overlay layers: a pending frame was not retried\n");
+                    ok = 0;
+                }
                 menu_px[(size_t)1 * (size_t)cw + 1u] = opq2_word;
-                menu_only_r = sdl3vk_present_overlay_layers(NULL, 0, menu_px, cw * 4, cw, ch);
+                menu_only_r = overlay_test_layers(NULL, 0, menu_px, cw * 4, cw, ch);
                 if (menu_only_r == 1 &&
                     selftest_readback_overlay_comp((uint32_t)cw, (uint32_t)ch, rb_px)) {
                     rb2_ok = (rb_px[0] == base_word &&
@@ -9150,7 +9222,7 @@ static int sdl3vk_capture_selftest_body(void) {
                 /* A second base at the same canvas size (the Scaling row recomposes the frozen
                  * frame): it must replace the first, and the menu layer must stay as it was. */
                 for (size_t i = 0; i < (size_t)cw * (size_t)ch; i++) base_px[i] = base2_word;
-                base2_r = sdl3vk_present_overlay_layers(base_px, cw * 4, NULL, 0, cw, ch);
+                base2_r = overlay_test_layers(base_px, cw * 4, NULL, 0, cw, ch);
                 if (base2_r == 1 &&
                     selftest_readback_overlay_comp((uint32_t)cw, (uint32_t)ch, rb_px)) {
                     rb3_ok = (rb_px[0] == base2_word &&
@@ -9163,9 +9235,9 @@ static int sdl3vk_capture_selftest_body(void) {
                 }
                 for (size_t i = 0; i < n; i++) base_px[i] = base_word;
 
-                stale_r = sdl3vk_present_overlay_layers(base_px, (ow + 1) * 4, menu_px, (ow + 1) * 4,
+                stale_r = overlay_test_layers(base_px, (ow + 1) * 4, menu_px, (ow + 1) * 4,
                                                         ow + 1, oh);
-                full_r = sdl3vk_present_overlay_layers(base_px, ow * 4, menu_px, ow * 4, ow, oh);
+                full_r = overlay_test_layers(base_px, ow * 4, menu_px, ow * 4, ow, oh);
                 full_w = s_ovl_layer_w;
                 full_h = s_ovl_layer_h;
             }
@@ -9217,10 +9289,10 @@ static int sdl3vk_capture_selftest_body(void) {
             (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL) {
             s_pstep_fault = PSTEP_OVERLAY_LAYERS;
             s_pstep_fault_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            layers = sdl3vk_present_overlay_layers(opx, ow * 4, opx, ow * 4, ow, oh);
+            layers = overlay_test_layers(opx, ow * 4, opx, ow * 4, ow, oh);
             s_pstep_fault = PSTEP_NONE;
             terminal = sdl3vk_renderer_terminal();
-            one = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+            one = overlay_test_scaled(opx, ow * 4, ow, oh);
         }
         const uint32_t saved_api = s_pdev_api_version;
         const int with_layers = sdl3vk_overlay_layers_supported();
@@ -9246,8 +9318,8 @@ static int sdl3vk_capture_selftest_body(void) {
             s_pstep_fault = due[d].step;
             s_pstep_fault_result = due[d].result;
             s_swap_extent_zero_fault = 1;
-            const int r = in_layers ? sdl3vk_present_overlay_layers(opx, ow * 4, opx, ow * 4, ow, oh)
-                                    : sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+            const int r = in_layers ? overlay_test_layers(opx, ow * 4, opx, ow * 4, ow, oh)
+                                    : overlay_test_scaled(opx, ow * 4, ow, oh);
             s_pstep_fault = PSTEP_NONE;
             const int reached = s_swap_extent_zero_fault == 0;
             const int ended = sdl3vk_renderer_terminal();
@@ -9255,7 +9327,7 @@ static int sdl3vk_capture_selftest_body(void) {
             const int none = sdl3vk_overlay_extent(&ow, &oh, &orgba);
             const int back = sdl3vk_overlay_extent(&ow, &oh, &orgba);
             const int made = sdl3vk_swapchain_generation() == gen + 1u;
-            const int again = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+            const int again = overlay_test_scaled(opx, ow * 4, ow, oh);
             const int want = due[d].result == VK_ERROR_OUT_OF_HOST_MEMORY ? -1 : 2;
             if (r != want || !reached || ended || none != 0 || back != 1 || !made || again != 1) {
                 fprintf(stderr, "pause overlay %s, a window with no pixels (step %d, result %d): "
@@ -10189,13 +10261,13 @@ static int sdl3vk_capture_selftest_body(void) {
                 if (!sr_capture_arm("selftest_overlay.ppm")) {
                     fprintf(stderr, "overlay: capture arm refused\n"); ok = 0;
                 }
-                int first = sdl3vk_present_overlay(NULL, 0);
+                int first = overlay_test_show(NULL, 0);
                 if (first != 2) {
                     fprintf(stderr, "overlay: a present before any image returned %d (expected 2)\n", first);
                     ok = 0;
                 }
-                int shown = sdl3vk_present_overlay(opx, (int)opitch);
-                int again = sdl3vk_present_overlay(NULL, 0);
+                int shown = overlay_test_show(opx, (int)opitch);
+                int again = overlay_test_show(NULL, 0);
                 if (shown != 1 || again != 1) {
                     fprintf(stderr, "overlay: presents returned %d, %d (expected 1, 1)\n", shown, again);
                     ok = 0;
@@ -10334,8 +10406,8 @@ static int sdl3vk_capture_selftest_body(void) {
                 continue;
             }
             for (size_t i = 0; i < opitch * (size_t)oh; i++) opx[i] = (uint8_t)(i * 5u);
-            const int shown = sdl3vk_present_overlay(opx, (int)opitch);
-            const int again = sdl3vk_present_overlay(NULL, 0);
+            const int shown = overlay_test_show(opx, (int)opitch);
+            const int again = overlay_test_show(NULL, 0);
             free(opx);
             sdl3vk_overlay_release();
             hud_set_mode(SDL3VK_HUD_PERF);
@@ -10397,7 +10469,7 @@ static int sdl3vk_capture_selftest_body(void) {
             const int terminal = sdl3vk_renderer_terminal();
             const int display = sdl3vk_display_unsupported();
             const int extent = sdl3vk_overlay_extent(NULL, NULL, NULL);
-            const int overlay = sdl3vk_present_overlay(NULL, 0);
+            const int overlay = overlay_test_show(NULL, 0);
             if (made || s_test_surface_pick.index != rcases[c].pick || !terminal ||
                 s_terminal_lines != 1u || !s_terminal_reported || display != rcases[c].display ||
                 s_test_surface_counts != rcases[c].counts || s_test_swap_creates != creates ||
@@ -10892,14 +10964,14 @@ static int sdl3vk_capture_selftest_body(void) {
                 s_swap_rotated_by_compositor = 1;
                 s_pstep_fault = PSTEP_PRESENT;
                 s_pstep_fault_result = VK_SUBOPTIMAL_KHR;
-                const int o_kept = sdl3vk_present_overlay(opx, ow * 4);
+                const int o_kept = overlay_test_show(opx, ow * 4);
                 s_pstep_fault = PSTEP_NONE;
                 const int o_same = sdl3vk_swapchain_generation() == sc0;
                 s_swap_rotated_by_compositor = 1;
                 s_swap_want_wider_fault = 1;
                 s_pstep_fault = PSTEP_PRESENT;
                 s_pstep_fault_result = VK_SUBOPTIMAL_KHR;
-                const int o_new = sdl3vk_present_overlay(opx, ow * 4);
+                const int o_new = overlay_test_show(opx, ow * 4);
                 s_pstep_fault = PSTEP_NONE;
                 const int o_rebuilt = sdl3vk_swapchain_generation() > sc0;
                 if (o_kept != 1 || !o_same || o_new != 2 || !o_rebuilt) {

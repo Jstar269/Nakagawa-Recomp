@@ -1848,6 +1848,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             static char line[256];
             snprintf(line, sizeof(line), NK_UI_STR(TITLE_RECORD_CUT_SHORT_FORMAT), "1.2 MB");
             title.record_shown = title.record_next = title.record_enabled = true;
+            title.record_space = "3.25 GB";
             title.record_line = line;
             title.record_path = "D:/Games/Nakagawa/data/logs/recordings/TEST00001-20261223-120000.nkrec";
         }
@@ -7791,6 +7792,7 @@ static void test_settings_pages(void) {
               strstr(dump, "\"SESSION RECORDING\"") != NULL && strstr(dump, "\"EXPERIMENTAL\"") != NULL &&
               strstr(dump, "\"RECORD THE NEXT SESSION: ON\"") != NULL &&
               strstr(dump, "The last recording was cut short") != NULL && strstr(dump, "recordings/") != NULL &&
+              strstr(dump, "Free space: 3.25 GB") != NULL &&
               strstr(dump, "It holds the buttons you pressed") != NULL,
           "the recording card shows its switch, what the last session left, where, and what it holds");
     /* STOP GAME ends the process, so the line names the way out that ends the recording, in the

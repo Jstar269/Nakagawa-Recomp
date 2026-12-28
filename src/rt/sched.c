@@ -31,6 +31,9 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include "recomp.h"
+#if defined(__ANDROID__) && defined(SR_SDL3VK)
+#include "gpu_sdl3vk/sdl3vk.h"
+#endif
 #include "../core/nk_shared_helpers.h"
 #include "sce_kernel_errors.h"
 #include "sr_coro.h"     /* portable cooperative-coroutine primitive (replaces Win32 fibers) */
@@ -3119,7 +3122,13 @@ static int s_host_pump_valid;
 static void sched_pump_host_window(void) {
     if (!gui_on()) return;
     uint64_t now = host_now_ns();
-    if (s_host_pump_valid && now - s_host_pump_ns < SCHED_HOST_PUMP_PERIOD_NS) return;
+    if (s_host_pump_valid && now - s_host_pump_ns < SCHED_HOST_PUMP_PERIOD_NS) {
+#if defined(__ANDROID__) && defined(SR_SDL3VK)
+        if (!sdl3vk_touch_pending()) return;
+#else
+        return;
+#endif
+    }
     s_host_pump_ns = now;
     s_host_pump_valid = 1;
     sched_host_pump_enter();

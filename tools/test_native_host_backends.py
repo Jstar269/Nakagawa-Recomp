@@ -269,6 +269,7 @@ def _function_body(source: str, head: str) -> str:
 #: gui.c's GDI window functions, run hidden and read back (test_gdi_window_shows_the_whole_title).
 _GDI_CAPTION_HARNESS = r'''
 #include "recomp.h"
+#include "dialog_ui.h"
 #include <windows.h>
 #include <wchar.h>
 static void gui_render_notice_dismiss(void) {}
@@ -303,6 +304,16 @@ int main(void) {
     failed += check("Ast\xe9rix", L"Nakagawa Recomp");
     return failed != 0;
 }
+'''
+
+
+#: What gui.c takes from SDL3 in a build without Vulkan, so that the question test needs no SDL3.
+_SDL_CLOCK = r'''
+#include <stdint.h>
+#include <windows.h>
+static inline uint64_t SDL_GetTicksNS(void) { return GetTickCount64() * 1000000ull; }
+static inline void SDL_DelayPrecise(uint64_t ns) { Sleep((DWORD)(ns / 1000000u)); }
+static inline const char *SDL_GetCurrentVideoDriver(void) { return NULL; }
 '''
 
 
@@ -1272,6 +1283,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
         name for no title or one that is not UTF-8."""
         gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
         functions = "\n".join(_function_body(gui, head) for head in (
+            "static int gdi_dialog_key(WPARAM key, LPARAM state) {",
+            "static int gui_gdi_dialog_take_key(WPARAM key, LPARAM state) {",
             "static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {",
             "static DWORD gdi_window_class_register(void) {",
             "static HWND gdi_window_create(const char *title, DWORD style, int x, int y, int w, int h) {"))
@@ -1282,11 +1295,43 @@ class NativeHostExitSourceTests(unittest.TestCase):
         if cc is None:
             self.skipTest("TOOLCHAIN_MISSING: no C compiler")
         build = subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src" / "rt"),
-                                str(source), "-o", str(exe), "-luser32", "-lgdi32"],
+                                str(source), str(ROOT / "src/rt/dialog_ui.c"), str(ROOT / "src/rt/msgdialog_overlay.c"),
+                                "-o", str(exe), "-luser32", "-lgdi32"],
                                capture_output=True, text=True)
         self.assertEqual(build.returncode, 0, build.stderr)
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    @unittest.skipUnless(_WINDOWS, "WINDOWS_ONLY: the GDI window is a Win32 one")
+    def test_gdi_window_shows_a_question_before_the_first_picture(self) -> None:
+        """#5899: a build without Vulkan, its window hidden. The question of a game that has shown
+        no picture yet is drawn, early Enter does not answer it, and Right and Enter answer No.
+        A hidden run that does not ask for the dialogs keeps its answer at once."""
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if cc is None:
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler")
+        tmp = Path(self.enterContext(scratch_dir.TemporaryDirectory(prefix="nk_backend_gdi_question_")))
+        (tmp / "SDL3").mkdir()
+        (tmp / "SDL3" / "SDL_timer.h").write_text(_SDL_CLOCK, encoding="ascii")
+        (tmp / "SDL3" / "SDL_video.h").write_text("", encoding="ascii")
+        exe = tmp / "gdi_question.exe"
+        # -flto, as in the manual's command: it drops the calls into the runtime this test never makes.
+        build = subprocess.run([cc, "-O2", "-flto", "-Wall", "-Wextra", "-DSR_DIALOG_UI_SELFTEST",
+                                "-DSR_GDI_DIALOG_SELFTEST", "-I", str(tmp), "-Isrc/rt", "-Isrc/core", "-Isrc/ui",
+                                "tests/native/dialog_ui_selftest.c",
+                                "src/rt/gui.c", "src/rt/dialog_ui.c", "src/rt/msgdialog_overlay.c",
+                                "src/core/nk_shared_helpers.c", "-o", str(exe), "-luser32", "-lgdi32"],
+                               cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stderr)
+        for show in ("1", None):
+            with self.subTest(SR_DIALOG_UI=show):
+                env = {name: value for name, value in os.environ.items() if not name.startswith("SR_")}
+                env["SR_WINDOW_HIDDEN"] = "1"
+                if show:
+                    env["SR_DIALOG_UI"] = show
+                run = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("window_ready backend=gdi", run.stderr)
 
     def test_a_launch_that_needs_a_window_stops_when_none_opens(self) -> None:
         """#5083: gui_init is outside every native harness, so its wiring is pinned here (the
@@ -1392,6 +1437,14 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertEqual(frame.count("s_pause_base_upload = 0;"), 1,
                          "the base upload flag is cleared in more than one place")
         after_present = frame[frame.index("sdl3vk_present_overlay_layers("):]
+        self.assertIn("SDL3VK_OVERLAY_BUSY", after_present)
+        self.assertIn("gui_pause_settings_changed()", frame)
+        backend = (ROOT / "src/rt/gpu_sdl3vk/sdl3vk.c").read_text(encoding="utf-8")
+        for name in ("scaled", "layers"):
+            present = backend.split(f"int sdl3vk_present_overlay_{name}(", 1)[1].split("\n}", 1)[0]
+            self.assertNotIn("UINT64_MAX", present)
+            self.assertNotIn("wait_present_frame(", present)
+            self.assertIn("overlay_acquire(", present)
         self.assertLess(after_present.index("if (presented == 1) {"),
                         after_present.index("s_pause_base_upload = 0;"))
         self.assertLess(after_present.index("s_pause_base_upload = 0;"),

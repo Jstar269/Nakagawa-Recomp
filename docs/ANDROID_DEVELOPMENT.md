@@ -85,6 +85,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it and stop its buttons from
    responding to touch, for all games or just the game whose mapping you're editing.
    When a game asks a question or shows its saves, tap the answer or the save. Drag a long list to see the rest.
+   Music from another app stops while you play and comes back when you pause.
    To pause, tap the two bars between L and R, or beside L on a tablet. Android’s **Back** button or gesture
    also opens the pause menu if it reaches the game. If Back dismisses a keyboard first, use Back again
    after the keyboard closes. A controller's **Guide** button also opens the menu if Android delivers it to
@@ -103,7 +104,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    If it opens the game’s Memory Stick folder instead, look in `PSP/SAVEDATA` inside it. Choose the folder
    that directly contains `PARAM.SFO`, copy it to a location Android’s picker can read, and keep the PC copy.
    If you use a custom `SR_MEMSTICK`, check that location instead.
-   Android normally keeps the active saves under `saves/<DISC_ID>/PSP/SAVEDATA` inside the app's private data,
+   Android normally keeps the active saves under `saves/Memory Stick/PSP/SAVEDATA` inside the app's private data,
    not in `package-import`. **Back up saves** is a local backup inside the app, not a copy you can move to a PC.
    To take a copy out, use **Copy to a folder** (next step). There is no sync or **Open save folder** on Android.
    Do not clear app data or uninstall to fix a package or update. Clearing app data erases the app’s saves and
@@ -146,6 +147,10 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   before it loads the library (#5952). A stop of a title that runs leaves the same file before it
   kills the process: when Android starts the killed activity again, with the same launch, that
   process ends itself the same way and does not play.
+- **The shared Memory Stick** has the [lock it has on a desktop](SETUP.md#your-saves-the-shared-memory-stick). The
+  title asks the launcher for the locked descriptor over Binder before it loads any game code, and holds the stick
+  until its process ends, even if Android ends the launcher's first (#3919). A title that gets no lock logs
+  `STICK_HANDOFF_FAILED` and ends itself, and so does one that Android starts again without the launcher.
 - **A title's window** is always fullscreen on Android, whatever Settings > Fullscreen says
   (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
@@ -172,8 +177,10 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   folder (`TitleLibrary.java`); it refuses any other library, and its process ends with exit
   status 126. A title that does not start ends with exit status 127, so the player never waits for a
   run that did not begin: SDL cannot load its library, the library has no `nk_android_title_main`,
-  or its process ID could not be recorded, without which the player could not stop it. However long either takes, the card is "Game couldn't start", and its
-  details name both codes (`player_early_exit_details`).
+  its process ID could not be recorded, without which the player could not stop it, or it did not get
+  the shared Memory Stick's lock. It writes which one beside the 127 (`TitleLibrary.StartFailure`).
+  However long either takes, the card is "Game couldn't start", and its details name the code and
+  the reason (`player_early_exit_details`).
 
 ## Online play (Experimental)
 
@@ -1178,7 +1185,12 @@ needs route B.
   always finishes. While the system keyboard is open, the window should move up so the game
   keyboard's bottom row (OK) and the controls line stay above it. Report whether each of these
   happens.
-- **Back.** While the demo runs, press Back or swipe in from a side edge: the pause menu should
+- **Touch and sound.** Start the demo while another app plays music. Check whether the music
+  stops and resumes when paused. The game asks for unbuffered touches and asks Android to
+  keep Back away from the shoulders, D-pad, stick and Circle while the pad is active. Android
+  limits how much of each edge it protects. Try steering from the edge, then hide the pad
+  and try Back there. Check on a device. The host tests use a fake activity.
+- **Back.** While the demo runs, press Back or swipe in from a free side edge. The pause menu should
   open, and the demo should keep its place. Back again in the menu goes back or resumes, as Esc
   does on a PC. Before this change, Back could end the demo. Report what Back does on each device,
   and its Android version.

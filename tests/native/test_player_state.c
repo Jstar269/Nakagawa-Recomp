@@ -2768,7 +2768,7 @@ static int repeat_launch_child_mode(void) {
     }
     if (fclose(report) != 0) ok = 0;
     /* A recorded session (#4969): what the launch exported for it, as the recording's own text. A
-       run that ends well writes the end line, as the runtime does; a scripted failure has none. */
+       run that ends well writes the end line, as the runtime does; a scripted failure is cut inside it. */
     const char *record = getenv("SR_RECORD");
     if (record && *record) {
         const char *played = getenv("SR_RECORD_PLAYED"), *clock = getenv("SR_DETERMINISTIC_CLOCK");
@@ -2777,7 +2777,7 @@ static int repeat_launch_child_mode(void) {
         if (!recording) return 4;
         if (fprintf(recording, "NKREC played=%s clock=%s cheats=%s online=%s\n%s", played ? played : "",
                     clock ? clock : "", cheats ? cheats : "", online ? online : "",
-                    exit_code == 0 ? "NKREC_END frame=9\n" : "NKPAD cut\n") < 0) ok = 0;
+                    exit_code == 0 ? "NKREC_END frame=9\n" : "NKREC_END frame=9") < 0) ok = 0;
         if (fclose(recording) != 0) ok = 0;
     }
     if (!ok || nk_rename_utf8(pending_report, report_path) != 0) {
@@ -3756,7 +3756,7 @@ static void test_report_this_game(void) {
     PlayerReportFacts facts = {
         "Synthetic & Co. #1 + \xE3\x83\x86\xE3\x83\x8B\xE3\x82\xB9", "TEST00042", "1.01",
         "v0.0.2-dev (commit 3efc890)", "Windows (x86-64)",
-        "stopped at unsupported-import-scenetadhocinit"
+        "stopped at unsupported-import-scenetadhocinit", NULL
     };
     assert(player_report_discussion_url(&facts, RP_HOME, user, NULL, url, sizeof(url)));
     assert(strncmp(url, "https://github.com/Jstar269/nakagawa-recomp/discussions/new"
@@ -3790,6 +3790,7 @@ static void test_report_this_game(void) {
         PlayerReportFacts big = facts;
         big.title_name = long_title;
         big.problem = long_title;
+        big.recording = "complete, 18446744073709551615 bytes, end frame 4294967295";
         assert(player_report_discussion_url(&big, RP_HOME, user, NULL, url, sizeof(url)));
         assert(strlen(url) <= PLAYER_REPORT_URL_MAX);
         assert(report_url_is_encoded(url));
@@ -3836,7 +3837,7 @@ static void test_report_this_game(void) {
         assert(strcmp(value, "stopped at unsupported-import-scenetadhocinit") == 0);
         PlayerReportFacts from_card = {
             app->games[0].title_name, app->games[0].disc_id, app->games[0].disc_version,
-            "v0.0.2-dev", player_platform_name(), value
+            "v0.0.2-dev", player_platform_name(), value, NULL
         };
         assert(player_report_discussion_url(&from_card, RP_HOME, user, NULL, url, sizeof(url)));
         assert(strstr(url, "Synthetic") == NULL && strstr(url, "synthetic") == NULL);
@@ -4223,7 +4224,7 @@ static void test_report_this_game(void) {
                 assert(strstr(report, "alice") == NULL);
 
                 PlayerReportFacts named = {"alice 1", "alice 2", "alice 3",
-                                           "alice 4", "alice 5", "alice 6"};
+                                           "alice 4", "alice 5", "alice 6", NULL};
                 assert(player_report_discussion_url(&named, NULL, "alice", NULL, url,
                                                     sizeof(url)));
                 assert(strstr(url, "alice") == NULL);
@@ -21840,6 +21841,12 @@ static void test_save_copy_failure_names_its_check(void) {
     free(app);
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static NkHostKind g_test_run_host;
+
+static NkHostKind test_run_host(void) { return g_test_run_host; }
+#endif
+
 /* #4872: the exit codes the title's process gives on Android are named in the details; another
  * system's 126 and 127, and any other code, stay a number.
  *
@@ -21848,23 +21855,42 @@ static void test_early_exit_details_name_android_codes(void) {
     printf("[PLAYER_STATE_TEST] Subtest: an early exit's details name Android's codes\n");
     fflush(stdout);
     char out[128];
-    player_early_exit_details(NK_HOST_ANDROID, 126, 300u, out, sizeof(out));
+    player_early_exit_details(NK_HOST_ANDROID, 126, NULL, 300u, out, sizeof(out));
     assert(strcmp(out, "The game's files were refused. Exit code 126 after 300 ms.") == 0);
-    player_early_exit_details(NK_HOST_ANDROID, 127, 300u, out, sizeof(out));
+    player_early_exit_details(NK_HOST_ANDROID, 127, NULL, 300u, out, sizeof(out));
     assert(strcmp(out, "The game didn't start. Exit code 127 after 300 ms.") == 0);
-    player_early_exit_details(NK_HOST_ANDROID, 1, 300u, out, sizeof(out));
+    player_early_exit_details(NK_HOST_ANDROID, 1, "LIBRARY", 300u, out, sizeof(out));
     assert(strcmp(out, "Exit code 1 after 300 ms.") == 0);
-    player_early_exit_details(NK_HOST_LINUX, 127, 300u, out, sizeof(out));
+    player_early_exit_details(NK_HOST_LINUX, 127, "LIBRARY", 300u, out, sizeof(out));
     assert(strcmp(out, "Exit code 127 after 300 ms.") == 0);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* TitleActivity and TitleLibrary supply a reason only for a failed Android start. */
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    g_player_state_test_run_host = test_run_host;
+    g_test_run_host = NK_HOST_ANDROID;
+    static const struct { const char *reason, *details; } cases[] = {
+        {"LIBRARY", "The game's library didn't load. Exit code 127 after 300 ms."},
+        {"ENTRY", "The game's start function didn't run. Exit code 127 after 300 ms."},
+        {"PROCESS", "Nakagawa couldn't record the game's process ID. Exit code 127 after 300 ms."},
+        {"STICK", "Nakagawa couldn't reserve the shared Memory Stick for the game. Exit code 127 "
+                  "after 300 ms."},
+        {"OTHER", "The game didn't start. Exit code 127 after 300 ms."},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        player_app_set_game_stop_error(app, "RUNTIME_PREMATURE_EXIT", cases[i].reason,
+                                       0, 127, 300u, "", "");
+        assert(strcmp(app->last_error.details, cases[i].details) == 0);
+    }
+    g_player_state_test_run_host = NULL;
+    free(app);
+#endif
 }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
-static NkHostKind g_test_run_host;
-
-static NkHostKind test_run_host(void) { return g_test_run_host; }
-
-/* #4872: the card itself, for a run whose child ended after `elapsed_ms` with `exit_code`. */
-static void check_run_exit_card(PlayerApp *app, NkHostKind host, int exit_code,
+/* #4872: the card itself, for a run whose child ended after `elapsed_ms` with `exit_code`, and on
+ * Android recorded `reason` with it. */
+static void check_run_exit_card(PlayerApp *app, NkHostKind host, int exit_code, const char *reason,
                                 const char *boot_phase, uint64_t elapsed_ms, const char *error_code,
                                 const char *title, const char *details) {
     char code[8];
@@ -21876,6 +21902,8 @@ static void check_run_exit_card(PlayerApp *app, NkHostKind host, int exit_code,
     assert(player_app_launch_game(app, 0));
     app->launch_time_ms = 1000u;
     assert(nk_launch_wait(&app->launch_session, 10000) == exit_code);
+    snprintf(app->launch_session.process.android_start_failure,
+             sizeof(app->launch_session.process.android_start_failure), "%s", reason);
     g_test_run_host = host;
     g_player_state_test_run_host = test_run_host;
     assert(player_app_monitor_game_session(app, 1000u + elapsed_ms));
@@ -31030,7 +31058,7 @@ static void test_home_behind_a_link_is_hidden(void) {
     assert(strstr(report, name) == NULL);
     snprintf(text, sizeof(text), "stopped at %s%cx", real, sep);
     PlayerReportFacts facts = {"Synthetic", "TEST00042", "1.00", "v0.0.0-test",
-                               player_platform_name(), text};
+                               player_platform_name(), text, NULL};
     assert(player_report_discussion_url(&facts, home, NULL, NULL, url, sizeof(url)));
     assert(strstr(url, name) == NULL);
     free(app);
@@ -52017,7 +52045,7 @@ static void test_memstick_stock_entry(const char *self) {
            nk_platform_path_missing(paths.lock));
     assert(!first.shared_stick_deferred);
 
-    /* Where the game runs in a process of its own that cannot hold the stick's lock (Android),
+    /* Where the game runs in a process of its own that cannot hold the stick's lock,
        a package launch keeps the game's own folder, says so by name, and takes neither the
        stick nor its lock. */
 #if defined(NK_SAVES_TEST_SEAMS)
@@ -55288,7 +55316,7 @@ static void test_automatic_launch_save_backups(const char *self) {
     set_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", child_log);
     set_environment_value("SR_MEMSTICK", "");
     /* The game's own save folder, as where its process cannot hold the shared stick's lock
-       (Android, #2744); test_automatic_launch_save_backups_shared_stick covers the stick. */
+       (#2744); test_automatic_launch_save_backups_shared_stick covers the stick. */
 #if defined(NK_SAVES_TEST_SEAMS)
     nk_launch_test_set_title_holds_lock(0);
 #endif
@@ -55694,6 +55722,13 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     const PlayerSettings settings = app->settings;
     assert(nk_platform_get_path(NK_PATH_LOGS, logs, sizeof(logs)));
 
+    /* The space is there to read before the folder is, and reading it makes none. */
+    char folder[NK_MAX_PATH], url[PLAYER_REPORT_URL_MAX + 1], body[2048];
+    uint64_t free_bytes = 0u;
+    removal_test_path(folder, sizeof(folder), logs, "recordings", NULL, NULL);
+    assert(player_app_recording_space(&free_bytes) && free_bytes > 0u);
+    assert(nk_platform_path_missing(folder));
+
     /* Off: nothing is recorded, and nothing is named. */
     assert(!player_app_record_next(app, index));
     recording_test_session(app, index, "0");
@@ -55732,7 +55767,26 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     assert(player_app_recording_state(app, other) == PLAYER_RECORDING_NONE);
     memcpy(app->games[other].disc_id, other_id, sizeof(other_id));
 
-    /* The same with Local play on, which reaches the launch as online play. */
+    assert(player_app_recording_space(&free_bytes) && free_bytes > 0u);
+    snprintf(first, sizeof(first), "%s", app->recording_path);
+    assert(player_app_report_url(app, index, NULL, "test", url, sizeof(url)));
+    assert(report_query_value(url, "body", body, sizeof(body)));
+    snprintf(text, sizeof(text), "- Last recording: complete, %llu bytes, end frame 9\n",
+             (unsigned long long)app->recording_bytes);
+    assert(strstr(body, text) && !strstr(body, "nkrec"));
+
+    /* The same with Local play on, which reaches the launch as online play. Every name of the next
+       minute is taken: this recording gets a numbered one, and those files stay.
+       MUTANT: player_recording_new_file takes the name as it is -- a file of that name is lost. */
+    const int stem = (int)(strlen(first) - strlen("20261224-120000.nkrec"));
+    const time_t start = time(NULL);
+    char stamp[16], taken[NK_MAX_PATH];
+    for (int s = 0; s < 60; s++) {
+        const time_t when = start + s;
+        assert(strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime(&when)) == 15u);
+        snprintf(taken, sizeof(taken), "%.*s%s.nkrec", stem, first, stamp);
+        if (strcmp(taken, first) != 0) write_text_file(taken, "kept");
+    }
     player_app_set_record_next(app, index, true);
     app->settings.online_play = false;
     app->settings.local_play = true;
@@ -55744,6 +55798,19 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     app->settings = settings;
     assert(player_app_recording_state(app, index) == PLAYER_RECORDING_WHOLE);
     assert(player_app_recording_state(app, other) == PLAYER_RECORDING_NONE);
+    assert(player_app_report_url(app, other, NULL, "test", url, sizeof(url)));
+    assert(report_query_value(url, "body", body, sizeof(body)) && !strstr(body, "Last recording"));
+    assert(strstr(app->recording_path, "-2.nkrec") && nk_platform_file_exists(first));
+    for (int s = 0; s < 60; s++) {
+        const time_t when = start + s;
+        assert(strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime(&when)) == 15u);
+        snprintf(taken, sizeof(taken), "%.*s%s.nkrec", stem, first, stamp);
+        if (strcmp(taken, first) == 0) continue;
+        char *kept = read_file_contents(taken, &size);
+        assert(kept && size == 4u && memcmp(kept, "kept", 4u) == 0);
+        free(kept);
+        assert(nk_remove_utf8(taken) == 0);
+    }
     snprintf(first, sizeof(first), "%s", app->recording_path);
     assert(strncmp(first, logs, strlen(logs)) == 0 && strstr(first, "recordings") != NULL);
     char *held = read_file_contents(first, &size);
@@ -55763,16 +55830,19 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     recording_test_session(app, index, "3");
     assert(player_app_recording_state(app, index) == PLAYER_RECORDING_CUT_SHORT && app->recording_bytes > 0u);
     assert(dev_log_contains(app, ".nkrec: cut short, "));
+    assert(player_app_report_url(app, index, NULL, "test", url, sizeof(url)));
+    assert(report_query_value(url, "body", body, sizeof(body)));
+    assert(strstr(body, "- Last recording: cut short, ") && !strstr(body, "end frame"));
 
     for (int how = 0; how < 3; how++) recording_test_stopped_session(app, index, how);
 
     /* A folder that cannot be used: the game does not start, the switch stays on, and turning it
        off plays without a recording. */
-    char folder[NK_MAX_PATH], aside[NK_MAX_PATH];
-    removal_test_path(folder, sizeof(folder), logs, "recordings", NULL, NULL);
+    char aside[NK_MAX_PATH];
     removal_test_path(aside, sizeof(aside), logs, "recordings-aside", NULL, NULL);
     assert(rename(folder, aside) == 0);
     write_text_file(folder, "a file in the folder's place");
+    assert(!player_app_recording_space(&free_bytes));
     player_app_set_record_next(app, index, true);
     assert(!player_app_launch_game(app, index) && !app->is_game_running);
     assert(strcmp(app->last_error.error_code, "RECORDING_FOLDER_UNAVAILABLE") == 0);
@@ -55805,6 +55875,51 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     free(old_code);
     puts("SESSION_RECORDING one start, then off, and what each session left PASS");
 }
+
+#ifdef NK_SESSION_RUNTIME
+/* #4969, docs/DEBUGGING.md, "A run a person plays": the launcher's recorded session with the real
+   recorder, then its replay with other live input and no window for the dialogs. */
+static void check_recording_replay(PlayerApp *app, int index, const char *root, const char *source) {
+    const GameRecord *game = &app->games[index];
+    char executable_name[sizeof(game->title_id) + sizeof(".exe")];
+    snprintf(executable_name, sizeof(executable_name), "%s.exe", game->title_id);
+    write_runtime_package_fixture_with_source_media(
+        root, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION, executable_name,
+        FIXTURE_SHA256, NK_SESSION_RUNTIME, source);
+    player_app_set_record_next(app, index, true);
+    recording_test_session(app, index, "0");
+    assert(player_app_recording_state(app, index) == PLAYER_RECORDING_WHOLE);
+    assert(dev_log_contains(app, "CHILD_HOST paced=1 "));
+    char state[160] = "";
+    for (size_t i = 0; i < player_dev_log_count(app); ++i) {
+        const char *start = strstr(player_dev_log_line(app, i), "CHILD_FINAL ");
+        if (!start) continue;
+        const char *end = strstr(start, " live_polls=");
+        assert(end && (size_t)(end - start) < sizeof(state));
+        memcpy(state, start, (size_t)(end - start));
+    }
+    assert(state[0]);
+    set_environment_value("SR_REPLAY", app->recording_path);
+    set_environment_value("SR_DETERMINISTIC_CLOCK", "1");
+    recording_test_session(app, index, "0");
+    set_environment_value("SR_REPLAY", "");
+    set_environment_value("SR_DETERMINISTIC_CLOCK", "");
+    assert(dev_log_contains(app, "REPLAY_COMPLETE frame=23 checkpoints=1 "));
+    assert(dev_log_contains(app, "CHILD_HOST paced=0 dialog_calls=0 dialogs=6"));
+    assert(dev_log_count(app, state) == 2u);
+
+    char url[PLAYER_REPORT_URL_MAX + 1], body[2048], expected[96];
+    assert(player_app_report_url(app, index, NULL, "test", url, sizeof(url)));
+    assert(report_query_value(url, "body", body, sizeof(body)));
+    snprintf(expected, sizeof(expected), "- Last recording: complete, %llu bytes, end frame 23\n",
+             (unsigned long long)app->recording_bytes);
+    assert(strstr(body, expected));
+    assert(!strstr(body, ".nkrec") && !strstr(body, "NKPAD") && !strstr(body, "NKANSW") &&
+           !strstr(body, "NKDLG") && !strstr(body, "SLOT-2") && !strstr(body, "SAVEDATA") &&
+           !strstr(body, "DATA.BIN") && !strstr(body, root) && !strpbrk(body, "/\\"));
+    puts("SESSION_RECORDING synthetic replay and public report PASS");
+}
+#endif
 
 /* #3951: a package launch on the shared Memory Stick backs up the title's units before Play, as
    Back up on the Saves page takes them: a change to them makes a snapshot, an unchanged stick or
@@ -56095,6 +56210,9 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     }
 
     check_session_recording(app, index, 1, scratch, self, source);
+#ifdef NK_SESSION_RUNTIME
+    check_recording_replay(app, index, scratch, source);
+#endif
 
     restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
     restore_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", old_report_env, had_report_env);
@@ -65540,24 +65658,24 @@ static int run_player_state_test(int argc, char **argv) {
         /* #4872: Android's two codes for a title that never ran are a failed start with their
            meaning in the details, however long its process took to give them.
            Failing before: from 500 ms on, "Game closed unexpectedly" and the bare number. */
-        static const struct { int code; uint64_t ms; const char *details; } failed_starts[] = {
-            {126, 499u, "The game's files were refused. Exit code 126 after 499 ms."},
-            {126, 900u, "The game's files were refused. Exit code 126 after 900 ms."},
-            {127, 499u, "The game didn't start. Exit code 127 after 499 ms."},
-            {127, 500u, "The game didn't start. Exit code 127 after 500 ms."},
-            {127, 20000u, "The game didn't start. Exit code 127 after 20000 ms."},
+        static const struct { int code; const char *reason; uint64_t ms; const char *details; } failed_starts[] = {
+            {126, "", 499u, "The game's files were refused. Exit code 126 after 499 ms."},
+            {126, "", 900u, "The game's files were refused. Exit code 126 after 900 ms."},
+            {127, "", 499u, "The game didn't start. Exit code 127 after 499 ms."},
+            {127, "", 500u, "The game didn't start. Exit code 127 after 500 ms."},
+            {127, "LIBRARY", 20000u, "The game's library didn't load. Exit code 127 after 20000 ms."},
         };
         for (size_t i = 0u; i < sizeof(failed_starts) / sizeof(failed_starts[0]); ++i) {
-            check_run_exit_card(rep, NK_HOST_ANDROID, failed_starts[i].code, "",
+            check_run_exit_card(rep, NK_HOST_ANDROID, failed_starts[i].code, failed_starts[i].reason, "",
                                 failed_starts[i].ms, "RUNTIME_PREMATURE_EXIT",
                                 "Game couldn't start", failed_starts[i].details);
         }
         /* A runtime that ran, another code and another system keep the ordinary card. */
-        check_run_exit_card(rep, NK_HOST_ANDROID, 127, "window_ready", 900u, "RUNTIME_ERROR_EXIT",
+        check_run_exit_card(rep, NK_HOST_ANDROID, 127, "", "window_ready", 900u, "RUNTIME_ERROR_EXIT",
                             "Game closed unexpectedly", "Exit code 127 after 900 ms.");
-        check_run_exit_card(rep, NK_HOST_ANDROID, 1, "", 900u, "RUNTIME_ERROR_EXIT",
+        check_run_exit_card(rep, NK_HOST_ANDROID, 1, "", "", 900u, "RUNTIME_ERROR_EXIT",
                             "Game closed unexpectedly", "Exit code 1 after 900 ms.");
-        check_run_exit_card(rep, NK_HOST_LINUX, 127, "", 900u, "RUNTIME_ERROR_EXIT",
+        check_run_exit_card(rep, NK_HOST_LINUX, 127, "", "", 900u, "RUNTIME_ERROR_EXIT",
                             "Game closed unexpectedly", "Exit code 127 after 900 ms.");
 #else
         note_case_left_out("a first frame written between the live read and the exit check", "NK_PLAYER_STATE_TEST_SEAMS");

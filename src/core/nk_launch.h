@@ -256,14 +256,14 @@ typedef struct {
        first move and set SR_SAVES_CLAIMS. */
     char shared_stick_saves[NK_MAX_PATH];
     /* A package launch on a platform where the game cannot keep the stick's lock once its
-       launcher ends (nk_platform_title_holds_launch_lock false: Android): the game keeps its
+       launcher ends (nk_platform_title_holds_launch_lock false): the game keeps its
        own save folder, as before the shared stick, with the named note SHARED_STICK_DEFERRED,
        so no game ever runs on the shared stick unheld. */
     bool shared_stick_deferred;
     /* <saves>/.nakagawa-stick.lock, held from nk_launch_start until nk_launch_is_running,
        nk_launch_wait_status or nk_launch_stop sees the child end (a stop alone does not free
        it: stop_pending), and dropped on every start
-       failure. On POSIX desktop the child also holds it (nk_platform_spawn_locked_process). */
+       failure. On POSIX the game also holds it (nk_platform_spawn_locked_process). */
     NkFileLock shared_stick_lock;
     /* The player's version, recorded as written_by when the first move writes the layout
        record; "" records "unknown". */

@@ -117,8 +117,11 @@ enum {
 #if !defined(SR_GUI_PRESENT_SELFTEST) || defined(SR_SDL3VK)
 #define SR_GUI_INPUT_PATH 1
 #endif
-#ifdef SR_GUI_INPUT_PATH
+#if defined(SR_GUI_INPUT_PATH) || defined(_WIN32)
 static int      s_on = 0;
+static int      s_offscreen = 0;        /* explicit host-memory presenter for headless bring-up */
+#endif
+#ifdef SR_GUI_INPUT_PATH
 #ifdef SR_SDL3VK
 static int      s_sdl3 = 0;            /* SDL3+Vulkan presenter active (src/rt/gpu_sdl3vk) */
 static AceBetween *s_ace_smooth;       /* Ace Mode's in-between frames, when smooth motion is on */
@@ -143,7 +146,6 @@ typedef struct {
 static int s_movie_mode;               /* MOVIE_UPSCALE_* */
 static MovieUpscale s_movie, s_movie_rec;
 #endif
-static int      s_offscreen = 0;        /* explicit host-memory presenter for headless bring-up */
 static uint32_t s_buttons = 0;
 /* The host clock (sched_host_now_ns) at the last poll that set s_buttons and the stick: the
  * input-latency measure's start (ace.h). Host-side only. */
@@ -2488,6 +2490,14 @@ static bool sr_host_notification(char *out, size_t out_size) {
 }
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 
+/* As the pause overlay: the system is asked only on Automatic, which on Android is a Java call (#5951). */
+static bool gui_reduced_motion(void) {
+    const char *motion = getenv("SR_REDUCE_MOTION");
+    return nk_overlay_system_choice(motion, false) ||
+           (nk_overlay_system_choice(motion, true) &&
+            nk_platform_prefers_reduced_motion());
+}
+
 static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     const AceConfig *ace = ace_effective();
     AceUiFrame f;
@@ -2509,11 +2519,8 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         (void)sdl3vk_window_scales(&f.display_scale, &pixels_per_point);
     }
     f.now_s = (double)now / 1e9;
-    /* The same accessibility choices as the pause overlay, the system asked only on Automatic. */
-    const char *motion = getenv("SR_REDUCE_MOTION");
-    f.reduce_motion = nk_overlay_system_choice(motion, false) ||
-                      (nk_overlay_system_choice(motion, true) &&
-                       nk_platform_prefers_reduced_motion());
+    /* The same accessibility choices as the pause overlay. */
+    f.reduce_motion = gui_reduced_motion();
     f.high_contrast = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
                                                nk_platform_high_contrast());
     /* The readout steps aside while the developer HUD shows. A UI made only for the render
@@ -3526,7 +3533,7 @@ void gui_init(const char *title) {
         gui_window_unavailable_stop();
         return;
     }
-    s_px = (uint32_t *)malloc(PSP_W * PSP_H * 4);
+    s_px = (uint32_t *)calloc(PSP_W * PSP_H, sizeof(*s_px));
     if (!s_px) {
         fprintf(stderr, "gui_init: frame copy allocation failed\n");
         DestroyWindow(s_hwnd);
@@ -3820,6 +3827,10 @@ void gui_pump(void) {
         if (sched_auto_load_enabled())
             sched_auto_load_host_input(read_keys(), 128u, 128u);
     }
+    /* A game can ask before its first framebuffer (#5899). There is no picture for
+     * VBLANK to repeat yet. Draw changes on the blank GDI frame, including dismissal. */
+    if (!s_quit_requested && !s_shown_fb.valid && sr_dialog_ui_awaiting_draw() && !IsIconic(s_hwnd))
+        gdi_blit();
 #endif
 }
 
@@ -4286,17 +4297,17 @@ static int          s_pause_base_dirty;  /* the frozen frame under the scrim mus
 static int          s_pause_base_upload; /* s_pause_base changed and must be uploaded to the GPU */
 static int          s_pause_failure_reported;
 static uint64_t     s_pause_next_ns;     /* the next pass is due; 0 is now */
-static uint64_t     s_pause_refresh_ns;  /* a still menu is drawn again (PAUSE_REFRESH_NS) */
-static uint64_t     s_pause_shown_gen;   /* the swapchain the last picture was presented on */
+static uint64_t     s_pause_poll_ns;     /* next check for changes without events */
+static uint64_t     s_pause_canvas_gen;  /* swapchain the canvas was drawn for */
+static int          s_pause_retry;       /* a busy display still needs this canvas */
 static SDL_Surface  *s_pause_base;       /* the frozen frame under the scrim, at the canvas size */
 static SDL_Surface  *s_pause_surface;    /* transparent premultiplied-alpha menu layer (#5041) */
 static SDL_Renderer *s_pause_ren;        /* draws the pages into s_pause_surface */
 
-/* A still menu is drawn and presented again this long after its last picture (#5042). That a
- * display keeps an unchanged picture is not checked on every Android driver, and a few things on
- * the menu change with no event: the texture dump's count of files, which its writer still raises,
- * and the system's contrast and motion settings. Once a second costs next to nothing. */
-#define PAUSE_REFRESH_NS 1000000000ull
+/* A still menu presents nothing (#5042): the window system keeps its last picture, and one that may
+ * be lost comes with an event or a new swapchain. This long after its last check the menu is looked
+ * at for what changes without an event (gui_pause_settings_changed). */
+#define PAUSE_POLL_NS 1000000000ull
 /* The longest one wait for events lasts, minimised or still: between two passes the scheduler's
  * pause loop looks for a stop and for the end of a scripted pause (sched_pause_run). */
 #define PAUSE_WAIT_MAX_NS 100000000ull
@@ -4949,28 +4960,27 @@ static void gui_pause_show_reset(void) {
     s_pause_failed = 0;
 }
 
-/* Presents the pause as one image: the frozen frame with the menu layer put on it here. `changed`
- * when either was drawn again. Answers as sdl3vk_present_overlay_layers does. */
-static int gui_pause_present_one_image(int changed) {
+/* Presents the pause as one image: the frozen frame with the menu layer put on it here. `again`
+ * when the display was too busy for the image that is already there. Answers as
+ * sdl3vk_present_overlay_layers does. */
+static int gui_pause_present_one_image(int again) {
     int w = 0, h = 0, rgba = 0;
     /* A renderer that has ended, or a window that can show nothing now, is no fault of the layers. */
     if (sdl3vk_overlay_extent(&w, &h, &rgba) <= 0) return -1;
     if (!s_pause_one_image) {
         s_pause_one_image = 1;
-        changed = 1;
+        again = 0;
         fprintf(stderr, "SR_PAUSE: the menu's layers could not be shown; this pause shows the menu "
                         "as one image\n");
     }
-    if (!changed) return sdl3vk_present_overlay_scaled(NULL, 0, 0, 0);
-    SDL_Surface *image = s_pause_surface;
-    if (!s_pause_plain) {
+    SDL_Surface *image = s_pause_plain ? s_pause_surface : s_pause_base;
+    if (!s_pause_plain && !again) {
         /* The menu layer is premultiplied. The frame under it is then no longer the frame alone,
          * so the next picture starts from a new one. */
         s_pause_base_dirty = 1;
         if (!SDL_SetSurfaceBlendMode(s_pause_surface, SDL_BLENDMODE_BLEND_PREMULTIPLIED) ||
             !SDL_BlitSurface(s_pause_surface, NULL, s_pause_base, NULL))
             return -1;
-        image = s_pause_base;
     }
     return sdl3vk_present_overlay_scaled(image->pixels, image->pitch, image->w, image->h);
 }
@@ -5041,7 +5051,8 @@ void gui_pause_enter(void) {
     s_pause_base_dirty = 1;
     s_pause_base_upload = 0;
     s_pause_next_ns = 0;
-    s_pause_refresh_ns = 0;
+    s_pause_poll_ns = 0;
+    s_pause_retry = 0;
     memset(&s_pause_stats, 0, sizeof(s_pause_stats));
     sdl3vk_set_input_claim(gui_pause_input, NULL);
     s_buttons = 0;
@@ -5067,12 +5078,36 @@ static SrPauseFrame gui_pause_quit(void) {
     return gui_stop_requested() ? SR_PAUSE_FRAME_CONTINUE : SR_PAUSE_FRAME_RESUME;
 }
 
+/* The texture writer and the system can change the page without a window event. */
+static int gui_pause_settings_changed(void) {
+    static unsigned long long saved, changing;
+    static const char *stopped;   /* gegpu_texdump_status returns a fixed string per reason */
+    static bool motion, contrast;
+    if (!s_pause_host) return 0;
+    const bool reduce = gui_reduced_motion();
+    const bool high = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
+                                                nk_platform_high_contrast());
+    int changed = motion != reduce || contrast != high;
+    motion = reduce;
+    contrast = high;
+    if (nk_overlay_host_screen(s_pause_host) == NK_OVERLAY_SCREEN_SETTINGS) {
+        unsigned long long n, live;
+        const char *why;
+        gegpu_texdump_status(&n, &live, &why);
+        changed |= n != saved || live != changing || why != stopped;
+        saved = n;
+        changing = live;
+        stopped = why;
+    }
+    return changed;
+}
+
 /* When the pass after the one at `now` is due. A picture still owed, and one the pages change by
  * themselves (a held direction's next repeat, a transition), is due no sooner than the display
- * takes it; a still menu waits for its refresh. An event that changes the picture makes the pass
+ * takes it; a still menu waits for its next check. An event that changes the picture makes the pass
  * due at once (gui_pause_input). */
 static uint64_t gui_pause_next_due(uint64_t now, uint64_t period) {
-    uint64_t due = s_pause_refresh_ns;
+    uint64_t due = s_pause_poll_ns;
     double at_s = 0.0;
     if (s_pause_dirty) return now + period;
     if (nk_overlay_host_next_wake(s_pause_host, (double)now / 1e9, &at_s)) {
@@ -5112,8 +5147,7 @@ SrPauseFrame gui_pause_frame(void) {
     s_pause_next_ns = now + eff_period;
     s_pause_stats.period_us = eff_period / 1000u;
     /* A held direction repeats, and a new page's second frame navigates by its layout. */
-    if (nk_overlay_host_due(s_pause_host, (double)now / 1e9) || now >= s_pause_refresh_ns)
-        s_pause_dirty = 1;
+    if (nk_overlay_host_due(s_pause_host, (double)now / 1e9)) s_pause_dirty = 1;
 
     int w = 0, h = 0, rgba = 0;
     int extent = sdl3vk_overlay_extent(&w, &h, &rgba);
@@ -5131,7 +5165,13 @@ SrPauseFrame gui_pause_frame(void) {
     if (extent < 0) return SR_PAUSE_FRAME_RESUME;
     if (extent == 0) return SR_PAUSE_FRAME_CONTINUE;
     /* A new swapchain (a resize, a replaced window surface) has no picture yet. */
-    if (sdl3vk_swapchain_generation() != s_pause_shown_gen) s_pause_dirty = 1;
+    if (sdl3vk_swapchain_generation() != s_pause_canvas_gen) s_pause_dirty = 1;
+    if (s_pause_dirty || now >= s_pause_poll_ns) {
+        s_pause_dirty |= gui_pause_settings_changed();
+        s_pause_poll_ns = now + PAUSE_POLL_NS;
+    }
+    const int again = !s_pause_dirty && s_pause_retry;
+    if (again) goto present;
     if (!s_pause_dirty) {
         s_pause_next_ns = gui_pause_next_due(now, eff_period);
         s_pause_stats.last_present_ns = 0;
@@ -5157,6 +5197,9 @@ SrPauseFrame gui_pause_frame(void) {
         return s_pause_resume ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;
     }
     if (s_pause_resume) return SR_PAUSE_FRAME_RESUME;
+    s_pause_canvas_gen = sdl3vk_swapchain_generation();
+present:
+    s_pause_retry = 0;
     const void *base_px = s_pause_base_upload ? s_pause_base->pixels : NULL;
     const int base_pitch = s_pause_base_upload ? s_pause_base->pitch : 0;
     const void *menu_px = s_pause_surface->pixels;
@@ -5169,14 +5212,12 @@ SrPauseFrame gui_pause_frame(void) {
     int presented = -1;
     if (!s_pause_one_image)
         presented = sdl3vk_present_overlay_layers(base_px, base_pitch, menu_px, menu_pitch, pw, ph);
-    if (presented < 0) presented = gui_pause_present_one_image(menu_px != NULL);
+    if (presented < 0) presented = gui_pause_present_one_image(again);
     const uint64_t t_pres1 = gui_pause_now_ns();
     s_pause_stats.present_ns += t_pres1 - t_pres0;
     if (presented == 1) {
         s_pause_failed = 0;
         s_pause_base_upload = 0;
-        s_pause_shown_gen = sdl3vk_swapchain_generation();
-        s_pause_refresh_ns = t_pres1 + PAUSE_REFRESH_NS;
         s_pause_stats.presents++;
         if (s_pause_stats.last_present_ns) {
             const uint64_t dt = t_pres1 - s_pause_stats.last_present_ns;
@@ -5194,7 +5235,9 @@ SrPauseFrame gui_pause_frame(void) {
         if (s_pause_next_ns > now + eff_period) s_pause_stats.last_present_ns = 0;   /* a rest */
     }
     if (presented == 0) return gui_pause_quit();
-    if (presented == 2) {
+    if (presented == SDL3VK_OVERLAY_BUSY) {
+        s_pause_retry = 1;
+    } else if (presented == 2) {
         s_pause_dirty = 1;
         s_pause_base_dirty = 1;
         s_pause_next_ns = 0;
@@ -5282,6 +5325,7 @@ static void gui_release_presenter(void) {
 #endif
     free(s_px);
     s_px = NULL;
+    s_shown_fb.valid = 0;
     s_on = 0;
 }
 #endif
@@ -6706,7 +6750,6 @@ static int selftest_pacing_bench(void) {
     return 0;
 }
 
-#ifdef SR_SDL3VK
 /* ---- the input and quit hand-off after Ace Mode's held present (gui_ace_vblank) ----------
  * The sdl3vk and runtime calls that path makes, stubbed. Each stub either does what the test
  * expects of it or fails the test: a call nobody expected is a finding, never ignored. The
@@ -6718,6 +6761,18 @@ static void selftest_unexpected(const char *name) {
     abort();
 }
 
+static int s_stub_keys_expected;
+static int s_stub_dialog_keys[8];
+static int s_stub_dialog_key_count;
+void sr_dialog_ui_key(MsgDialogKey key) {
+    if (!s_stub_keys_expected || s_stub_dialog_key_count == 8) selftest_unexpected("sr_dialog_ui_key");
+    s_stub_dialog_keys[s_stub_dialog_key_count++] = (int)key;
+}
+static int s_stub_dialog_tap;
+uint64_t sr_dialog_ui_question(void) { return 91u; }
+void sr_dialog_ui_tap(uint64_t question, int target) { assert(question == 91u); s_stub_dialog_tap = target; }
+
+#ifdef SR_SDL3VK
 int sr_perf_enabled = 0;
 int sr_sched_on = 1;
 uint64_t sr_perf_now_ns_impl(void) { selftest_unexpected("sr_perf_now_ns_impl"); return 0; }
@@ -6761,12 +6816,9 @@ static int      s_stub_text_claim;
 static int      s_stub_text_rows[2];
 static Sdl3VkKeyEvent s_stub_keys[8];
 static int      s_stub_key_count;
-static int      s_stub_keys_expected;
 static int      s_stub_osk_keys[8];
 static int      s_stub_osk_key_count;
 static int      s_stub_osk_cell;
-static int      s_stub_dialog_keys[8];
-static int      s_stub_dialog_key_count;
 void sdl3vk_set_text_claim(int on) {
     if (on && !s_stub_text_claim_expected) selftest_unexpected("sdl3vk_set_text_claim(1)");
     s_stub_text_claim = on != SDL3VK_TEXT_NONE;
@@ -6797,13 +6849,7 @@ int sdl3vk_take_pause_request(void) {
     s_stub_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
     return request;
 }
-void sr_dialog_ui_key(MsgDialogKey key) {
-    if (!s_stub_keys_expected || s_stub_dialog_key_count == 8) selftest_unexpected("sr_dialog_ui_key");
-    s_stub_dialog_keys[s_stub_dialog_key_count++] = (int)key;
-}
-static int s_stub_dialog_tap, s_stub_dialog_scroll;
-uint64_t sr_dialog_ui_question(void) { return 91u; }
-void sr_dialog_ui_tap(uint64_t question, int target) { assert(question == 91u); s_stub_dialog_tap = target; }
+static int s_stub_dialog_scroll;
 void sr_dialog_ui_scroll(uint64_t question, int first) { assert(question == 91u); s_stub_dialog_scroll = first; }
 void sr_osk_overlay_key(OskKey key) {
     if (!s_stub_keys_expected || s_stub_osk_key_count == 8) selftest_unexpected("sr_osk_overlay_key");
@@ -7192,6 +7238,8 @@ static struct {
     unsigned presents;       /* asked for */
     unsigned base_uploads;   /* of those, with a new base layer */
     unsigned composes;
+    unsigned long long saved;
+    bool reduce_motion;
     int page_open;
     int page_frames;
     int moving_frames;       /* a transition's frames still to draw */
@@ -7203,6 +7251,15 @@ static struct {
 
 static uint64_t pause_test_now_ns(void) {
     return s_pause_test_mode == PAUSE_TEST_FALLBACK ? (s_pf.now += 1000u) : s_pt.now;
+}
+NkOverlayScreen nk_overlay_host_screen(const NkOverlayHost *host) {
+    (void)host;
+    return NK_OVERLAY_SCREEN_SETTINGS;
+}
+void gegpu_texdump_status(unsigned long long *saved, unsigned long long *changing, const char **stopped) {
+    *saved = s_pt.saved;
+    *changing = 0;
+    *stopped = NULL;
 }
 static const char *pause_test_ui_root(char *out, size_t cap) { (void)out; (void)cap; return NULL; }
 static int pause_test_freeze(void) { return 0; }
@@ -7480,11 +7537,14 @@ static void selftest_pause_loop_presents_only_changes(void) {
     for (size_t p = 0; p < sizeof(periods) / sizeof(periods[0]); p++) {
         const uint64_t period = periods[p];
 
-        /* A still menu presents nothing; its refresh is one picture a second. In between it waits
-         * for events, as long as one wait may last, and does not wake at the display's rate. */
+        /* The 30 seconds in #5042, on the host clock. Polling must not draw a still menu. */
         pause_test_open(period);
         assert(pause_test_run(800) == 0u && s_pt.passes <= 800u / 100u + 1u);
-        assert(pause_test_run(5000) == 5u && s_pt.passes <= 5000u / 100u + 2u);
+        assert(pause_test_run(30000) == 0u && s_pt.passes <= 302u && s_pt.composes == 2u);
+        s_pt.saved++;
+        assert(pause_test_run(2000) == 1u);
+        s_pt.reduce_motion = true;
+        assert(pause_test_run(2000) == 1u);
         /* Those rests are not late frames. */
         assert(s_pause_stats.late == 0u && s_pause_stats.interval_count == 1u);
         gui_pause_leave();
@@ -7521,7 +7581,7 @@ static void selftest_pause_loop_presents_only_changes(void) {
         assert(pause_test_run(500) == 1u);
         gui_pause_leave();
 
-        /* Minimised, nothing is presented, not even the refresh. */
+        /* No picture while minimised. */
         pause_test_open(period);
         s_pt.minimized = 1;
         assert(pause_test_run(3000) == 0u);
@@ -7584,6 +7644,16 @@ static void selftest_pause_loop_presents_only_changes(void) {
         const unsigned composes = s_pt.composes;
         pause_test_event(10, SDL_EVENT_KEY_DOWN)->key.key = SDLK_RETURN;
         assert(pause_test_run(500) == 1u && s_pt.composes == composes + 4u);
+        gui_pause_leave();
+
+        /* A busy display needs the same picture again, with both layers still owed. */
+        pause_test_open(period);
+        s_pt.present_result = SDL3VK_OVERLAY_BUSY;
+        pause_test_event(10, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
+        const unsigned busy = pause_test_run(200);
+        assert(busy > 1u && busy <= 200u * SELFTEST_MS_NS / period + 1u);
+        s_pt.present_result = 1;
+        assert(pause_test_run(200) == 1u && s_pt.composes == 3u && s_pt.base_uploads == busy + 2u);
         gui_pause_leave();
 
         /* A picture that did not reach the screen is owed at the display's rate. Recover before
@@ -9768,12 +9838,20 @@ void sr_dialog_ui_shown_whole(void) {
     sr_dialog_ui_drawn(1);
 }
 
-#ifdef SR_SDL3VK
 static MsgDialogOverlay s_stub_msg_view;
 static SaveListOverlay s_stub_list_view;
+static DialogUiLines s_stub_dialog_lines;
+int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
+int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
+int sr_dialog_ui_msg_top(void) { return s_stub_dialog_lines.first; }
+void sr_dialog_ui_msg_lines(const DialogUiLines *lines) { s_stub_dialog_lines = *lines; }
+const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_view; }
+int sr_savelist_overlay_active(void) { return s_stub_list_active; }
+const SaveListOverlay *sr_savelist_overlay_view(void) { return &s_stub_list_view; }
+
+#ifdef SR_SDL3VK
 static int s_stub_ace_ui_record_result = 1;
 static DialogUiResult s_stub_ace_ui_dialog = DIALOG_UI_DRAWN;   /* when the record drew */
-static DialogUiLines s_stub_dialog_lines;
 static int s_stub_ace_ui_last_top;
 static int s_stub_ace_ui_omits_notice;
 static int s_stub_ace_ui_omits_toast;   /* a dialog leaves the message no room */
@@ -9782,17 +9860,9 @@ static int s_stub_ace_ui_last_had_dialog;
 static int s_stub_ace_ui_last_had_list;
 static char s_stub_ace_ui_last_notice_head[64];
 static char s_stub_ace_ui_last_toast_head[64], s_stub_ace_ui_last_toast[256];
-
-int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
-int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
-int sr_dialog_ui_msg_top(void) { return s_stub_dialog_lines.first; }
-void sr_dialog_ui_msg_lines(const DialogUiLines *lines) { s_stub_dialog_lines = *lines; }
 int sdl3vk_app_backgrounded(void) { return 0; }
 int sdl3vk_input_claimed(void) { return s_stub_input_claimed; }
 uint32_t sdl3vk_take_pad_pulses(void) { return 0u; }
-const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_view; }
-int sr_savelist_overlay_active(void) { return s_stub_list_active; }
-const SaveListOverlay *sr_savelist_overlay_view(void) { return &s_stub_list_view; }
 const OskOverlay *sr_osk_overlay_view(void) { return NULL; }
 static const char *s_stub_cheats_marker;
 static int s_stub_cheats_marker_drawn;
@@ -9818,7 +9888,7 @@ const char *sdl3vk_logic_notice_text(char *buf, size_t cap, unsigned rate) {
     return NULL;
 }
 bool nk_platform_high_contrast(void) { return true; }
-bool nk_platform_prefers_reduced_motion(void) { return false; }
+bool nk_platform_prefers_reduced_motion(void) { return s_pt.reduce_motion; }
 bool nk_overlay_system_choice(const char *choice, bool system) { (void)choice; return system; }
 int ace_ui_frame_wants(const AceUiFrame *frame) {
     return frame && (frame->dialog != NULL || frame->save_list != NULL ||
@@ -10298,7 +10368,6 @@ static void selftest_dialog_host_wiring(void) {
     selftest_dialog_env("SR_WINDOW_HIDDEN", "1");   /* as the gate set it */
 }
 
-#ifdef SR_SDL3VK
 #ifdef _WIN32
 /* The GDI window's wiring (#5899), with the window itself, hidden: gui_dialog_host says a dialog
  * waits on a person at it and makes no in-game UI; gdi_blit draws the frame with the open
@@ -10630,7 +10699,6 @@ static void selftest_dialog_box(void) {
     s_stub_dialog_presenter = s_stub_dialog_ui_ok = 1;
     s_stub_dialog_draw_fails = s_stub_dialog_draw_oks = 0u;
 }
-#endif /* SR_SDL3VK */
 
 #ifdef SR_SDL3VK
 /* #3783: the memory notice. Once the GPU GE could not make a target's image for want of memory,
@@ -10967,6 +11035,17 @@ static void selftest_pause_menu_fallbacks(void) {
     assert(s_pf.page_open);
     pause_test_press(SDL_EVENT_GAMEPAD_BUTTON_DOWN, 0, SDL_GAMEPAD_BUTTON_GUIDE);
     assert(pause_test_run(1) == 1u && s_gui_toast_count == 0u);
+    gui_pause_leave();
+
+    /* A busy display: the same image is due again, and the menu is still laid over the frame once. */
+    pause_test_open(0);
+    s_pf.layers_result = -1;
+    s_pf.one_result = SDL3VK_OVERLAY_BUSY;
+    assert(pause_test_run(3) == 0u && s_pf.layers == 1u && s_pf.ones == 3u && s_pf.menus == 1u);
+    s_pf.one_result = 1;
+    s_pause_next_ns = 0;
+    assert(gui_pause_frame() == SR_PAUSE_FRAME_CONTINUE && s_pf.ones == 4u && s_pf.menus == 1u);
+    assert(s_pf.shown[0] == 128 && s_pf.shown[2] == blue);
     gui_pause_leave();
 
     /* A Vulkan 1.0 device: the one image from the start. The next pause asks again. */
@@ -11842,10 +11921,10 @@ int main(int argc, char **argv) {
     selftest_runtime_toast();
     selftest_pause_menu_fallbacks();
     selftest_pause_pictures_follow_the_cutout();
+#endif
     selftest_dialog_box();
 #ifdef _WIN32
     selftest_gdi_dialog_wiring();
-#endif
 #endif
     return selftest_pacing_bench();
 }

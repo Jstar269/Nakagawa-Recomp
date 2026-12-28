@@ -1713,11 +1713,14 @@ typedef struct {
     bool cheats_shown;
     const char *cheats_label;
     /* Session recording (#4969): the card is there for a game with a disc ID on a PC. The switch
-       is off while a game starts or runs. `record_line` is what became of this launcher's last
-       recorded session of the game (NULL for none), and `record_path` its file, or NULL. */
+       is off while a game starts or runs. `record_space` is the space free for the recording while
+       the switch is on, NULL when it is off or cannot be measured. `record_line` is what became of
+       this launcher's last recorded session of the game (NULL for none), and `record_path` its
+       file, or NULL. */
     bool record_shown;
     bool record_next;
     bool record_enabled;
+    const char *record_space;
     const char *record_line;
     const char *record_path;
     double now_s;           /* drives the starting bar (0 holds it still) */
