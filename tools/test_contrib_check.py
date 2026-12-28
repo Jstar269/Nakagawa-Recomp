@@ -731,6 +731,9 @@ class TestImportedHelperSelection(unittest.TestCase):
                         "MARK = '#'; from tools import \\\n    test_shared\n",
                         "MARK = '#'; from tools import (  # shared fixtures\n    test_shared,\n)\n",
                         "from tools import(test_shared,)\n",
+                        "from tools import \\\n    (\n        test_shared,\n    )\n",
+                        "from \\\n    tools \\\n    import test_shared\n",
+                        "from tools" + " " * 300 + "import test_shared\n",
                         # A string that starts like an import must not take the real one with it.
                         'HINT = "Usage: from tools import ("\nfrom tools import test_shared\n\n'
                         'class Variant(test_shared.TestShared):\n    pass\n'):
@@ -744,11 +747,17 @@ class TestImportedHelperSelection(unittest.TestCase):
         for written in ("CODE = \"import sys; sys.path.insert(0, 'tools'); import maker; print(maker.answer)\"\n",
                         'CODE = """\nimport sys\nimport maker\n"""\n',
                         "CODE = 'import sys\\nimport maker\\nprint(maker.answer)'\n",
+                        "CODE = '# setup\\nimport maker'\n",
                         'CODE = dedent("""\n    from tools import maker\n    print({value} {value})\n    """)\n'):
             with self.subTest(written=written):
                 self.assertIn("maker", [name for _, names in contrib_check._imported_names(written) for name in names])
                 self.assertNotIn("maker", str(contrib_check._real_imports(written)))
         self.assertIsNone(contrib_check._real_imports("not Python: import maker\n"))
+        # A commented list costs no time: an earlier search tried every way to divide the hashes.
+        began = time.perf_counter()
+        self.assertEqual(contrib_check._imported_names(
+            "# from tools import (\n#     maker,\n# )\n" + "#" * 40 + "\nimport unittest\n"), [("", ["unittest"])])
+        self.assertLess(time.perf_counter() - began, 1.0)
         # The quick search never misses a statement that the parser finds.
         for module in sorted((ROOT / "tools").glob("*.py"))[::9]:
             text = module.read_text(encoding="utf-8")

@@ -2259,10 +2259,11 @@ def _source_tests_for_paths(paths: list[str], root: Path | None = None) -> set[s
 
 #: An import statement at the start of a line, for text that is not valid Python on its own:
 #: ``import a.b as c, d`` or ``from .a import b, c`` (a parenthesised name list may span lines).
-_IMPORT_LIST = re.compile(r"import\b[ \t]*(\((?:[^()#]|#[^\n]*)*\)|(?:[^\n#;\\]|\\\n)+)")
+_IMPORT_LIST = re.compile(r"import\b(?:[ \t]|\\\n)*(\((?:[^()#]|#[^\n]*\n)*\)|(?:[^\n#;\\]|\\\n)+)")
 _IMPORT_SOURCE = re.compile(r"from(?:(?:[ \t]|\\\n)+|(?=\.))(\.*[\w.]*)(?:[ \t]|\\\n)*\Z")
 _IMPORTED_NAME = re.compile(r"\s*([\w.]+|\*)")
-_QUOTED = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
+#: The start of a line that opens a comment: a ``#`` outside its quotes.
+_COMMENTED = re.compile(r"(?:[^'\"#\\]|\\.|'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")*#")
 
 
 def _imported_names(text: str) -> list[tuple[str, list[str]]]:
@@ -2273,12 +2274,14 @@ def _imported_names(text: str) -> list[tuple[str, list[str]]]:
     found: list[tuple[str, list[str]]] = []
     at = text.find("import")
     while at >= 0:
-        listing = _IMPORT_LIST.match(text, at)
-        line = text[text.rfind("\n", 0, at) + 1:at]
-        if listing is not None and not ("#" in line and "#" in _QUOTED.sub("", line)):
+        start = text.rfind("\n", 0, at) + 1
+        listing = None if _COMMENTED.match(text, start, at) else _IMPORT_LIST.match(text, at)
+        if listing is not None:
+            while text.endswith("\\\n", 0, start):  # a statement can go on over several lines
+                start = text.rfind("\n", 0, start - 1) + 1
             names = [name[1] for item in re.sub(r"#[^\n]*|\\\n", " ", listing[1]).strip(" \t()").split(",")
                      if (name := _IMPORTED_NAME.match(item)) is not None]
-            source = _IMPORT_SOURCE.search(text, max(0, at - 200), at)
+            source = _IMPORT_SOURCE.search(text, start, at)
             if names:
                 found.append((source[1] if source is not None else "", names))
         at = text.find("import", at + 6)
