@@ -8017,6 +8017,7 @@ static struct {
     int layers_result, one_result;
     int menu_draws, plain_draws;   /* whether each can be drawn */
     int play_paused, page_open;
+    bool confirm_east;        /* the player confirms with the east button */
     unsigned layers, ones, menus, plains;
     uint8_t shown[4];         /* the first pixel of the last one image shown */
 } s_pf;
@@ -8073,6 +8074,7 @@ void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint3
 void nk_overlay_host_close(NkOverlayHost *host) { (void)host; s_pf.page_open = 0; }
 void nk_overlay_host_unbind(NkOverlayHost *host) { (void)host; }
 bool nk_overlay_host_is_open(const NkOverlayHost *host) { return host && s_pf.page_open; }
+bool nk_overlay_confirm_east(void) { return s_pf.confirm_east; }
 bool nk_overlay_host_due(const NkOverlayHost *host, double now_s) { (void)host; (void)now_s; return false; }
 bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event, uint32_t pad_in_use) {
     (void)host;
@@ -8237,6 +8239,22 @@ static void selftest_pause_menu_fallbacks(void) {
     pause_test_press(SDL_EVENT_KEY_DOWN, SDLK_ESCAPE, 0);
     assert(pause_test_run(1) == 1u && s_gui_toast_count == 0u);
     gui_pause_leave();
+
+    /* Without its pages the pause ends on the pad's back button: east, or south when the player
+     * confirms with east. */
+    for (int east = 0; east < 2; east++) {
+        const int back = east ? SDL_GAMEPAD_BUTTON_SOUTH : SDL_GAMEPAD_BUTTON_EAST;
+        const int confirm = east ? SDL_GAMEPAD_BUTTON_EAST : SDL_GAMEPAD_BUTTON_SOUTH;
+        pause_test_open();
+        s_pf.menu_draws = 0;
+        s_pf.confirm_east = east != 0;
+        assert(pause_test_run(PAUSE_SHOW_TRIES + 1u) == 0u && !s_pf.page_open);
+        pause_test_press(SDL_EVENT_GAMEPAD_BUTTON_DOWN, 0, confirm);
+        assert(pause_test_run(1) == 0u);
+        pause_test_press(SDL_EVENT_GAMEPAD_BUTTON_DOWN, 0, back);
+        assert(pause_test_run(1) == 1u && s_gui_toast_count == 0u);
+        gui_pause_leave();
+    }
 
     /* A menu that is drawn again within the tries stays the menu, and the count starts afresh. */
     pause_test_open();
