@@ -206,8 +206,8 @@ static int vfpu_vmscl_prefix_recorded(int vd, int vs, int scalar_reg, int side) 
 
 /* vmscl: matrix * scalar (op 0x3c sub 4, and its VFPUMatrix1 alias). A prefix reaches only the last
  * column, which then is a vscl of its own (PSP-VFPU-PREFIX-002, .q; pspautotests 49ed32cd
- * prefix_consume.expected shows C000 as with no prefix). The final row reads the scalar again, after the earlier rows are written. `vd` is named so
- * VFPU_NAN reports the destination. Each caller keeps its own return, so the VFPU census
+ * prefix_consume.expected shows C000 as with no prefix). The final row reads the scalar again, after the
+ * earlier rows are written. `vd` is named so VFPU_NAN reports the destination. Each caller keeps its own return, so the VFPU census
  * (tools/vfpu_coverage_report.py) still tells the two encodings apart by return site. */
 static void vfpu_vmscl(CpuState *s, int vd, int vs, int scalar_reg, int side) {
     uint8_t sc[1], src[4], dst[4], scv[4];
