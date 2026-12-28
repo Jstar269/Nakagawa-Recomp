@@ -172,7 +172,10 @@ jobs:
                 head: `${headOwner}:${run.head_branch}`,
                 per_page: 100,
               });
+              // A branch can be reused, even at the same commit, after the wake.
+              const wakeTime = Date.parse(run.created_at);
               const ofHead = (pr) =>
+                Date.parse(pr.created_at) <= wakeTime &&
                 pr.head.repo?.full_name?.toLowerCase() === headRepository.full_name.toLowerCase() &&
                 pr.head.ref === run.head_branch;
               const exactMatches = matches.filter((pr) => ofHead(pr) && pr.head.sha === run.head_sha);
@@ -191,7 +194,7 @@ jobs:
                   per_page: 100,
                 });
                 const woke = known.find((pr) => ofHead(pr) &&
-                  (pr.state === "open" || Date.parse(pr.closed_at) >= Date.parse(run.created_at)));
+                  (pr.state === "open" || (pr.state === "closed" && Date.parse(pr.closed_at) >= wakeTime)));
                 if (woke && await endedStale(woke, run.head_sha)) return;
               }
               if (exactMatches.length !== 1) {

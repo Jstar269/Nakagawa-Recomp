@@ -383,16 +383,24 @@ def _old_name(final: Path) -> Path:
     return final.with_name(final.name + ".old")
 
 
-def _recover_leftover(final: Path, carry: tuple[str, ...]) -> None:
+def _discard_old(old: Path, carry: tuple[str, ...] | None) -> None:
+    if carry is None:
+        old.unlink()
+    else:
+        shutil.rmtree(old)
+
+
+def _recover_leftover(final: Path, carry: tuple[str, ...] | None) -> None:
     """Deal with the ``.old`` copy a crashed update left, so that its name is free."""
     old = _old_name(final)
-    if not old.exists():
+    if not old.exists() and not old.is_symlink():
         return
     try:
-        if final.exists():
-            _carry_entries(old, final, carry, [])
+        if final.exists() or final.is_symlink():
+            if carry:
+                _carry_entries(old, final, carry, [])
             try:
-                shutil.rmtree(old)
+                _discard_old(old, carry)
             except OSError as exc:
                 raise _MoveFailed(f"{old} could not be removed ({exc})") from exc
         else:
@@ -403,7 +411,7 @@ def _recover_leftover(final: Path, carry: tuple[str, ...]) -> None:
 
 
 def _undo_swaps(swapped: list[tuple[Path, list[tuple[Path, Path]]]]) -> list[tuple[Path, OSError]]:
-    """Take the renames of every folder back, the last one first; return the folders that stay changed.
+    """Undo the renames in reverse order and return the entries that stay changed.
 
     A folder's first rename that fails ends its undo: the user's data may still be in the new folder,
     which must then not go back to the staging folder, where it would be deleted."""
@@ -418,42 +426,44 @@ def _undo_swaps(swapped: list[tuple[Path, list[tuple[Path, Path]]]]) -> list[tup
     return stuck
 
 
-def _replace_owned(folders: list[tuple[Path, Path, tuple[str, ...]]], files: list[tuple[Path, Path]]) -> None:
+def _replace_owned(entries: list[tuple[Path, Path, tuple[str, ...] | None]], marker: tuple[Path, Path]) -> None:
     """Put a freshly staged copy in place, whole or not at all (#5962).
 
-    ``folders`` are (staged, final, carry). The ``carry`` entries (the portable marker and data folder
-    in ``bin/``) belong to the user: they move from the replaced folder into the new one. A leftover
+    ``entries`` are (staged, final, carry), with None for a single file. The portable marker and data
+    folder in ``bin/`` belong to the user and move from the replaced folder into the new one. A leftover
     ``.old`` folder from a crashed update hands its entries on the same way, so an update never deletes
-    them. ``files`` are (staged, final) and come last. When any step fails, every folder is put back,
-    so the player and its source always stay a pair; the old folders are removed only after the last step."""
-    for _staged, final, carry in folders:
+    them. Keep all old entries until the final atomic replacement of the install marker."""
+    for _staged, final, carry in entries:
         _recover_leftover(final, carry)
-    had_old = any(final.exists() for _staged, final, _carry in folders)
+    had_old = any(final.exists() for _staged, final, _carry in entries)
+    files = {final for _, final, carry in entries if carry is None}
     swapped: list[tuple[Path, list[tuple[Path, Path]]]] = []
     try:
-        for staged, final, _carry in folders:
+        for staged, final, carry in entries:
             moves: list[tuple[Path, Path]] = []
             swapped.append((final, moves))
-            if final.exists():
+            if final.is_symlink() or (final.is_file() if final in files else final.exists()):
                 _move(final, _old_name(final), f"{final} could not be replaced", moves)
-            _move(staged, final, f"the new {final.name} folder could not be moved into place", moves)
-        for (_staged, final, carry), (_final, moves) in zip(folders, swapped, strict=True):
-            _carry_entries(_old_name(final), final, carry, moves)
-        for staged, final in files:
-            try:
-                os.replace(staged, final)
-            except OSError as exc:
-                raise _MoveFailed(f"the new {final.name} could not be moved into place ({exc})") from exc
+            name = final.name if carry is None else f"{final.name} folder"
+            _move(staged, final, f"the new {name} could not be moved into place", moves)
+        for (_staged, final, carry), (_final, moves) in zip(entries, swapped, strict=True):
+            if carry:
+                _carry_entries(_old_name(final), final, carry, moves)
+        try:
+            os.replace(*marker)
+        except OSError as exc:
+            raise _MoveFailed(f"the new {marker[1].name} could not be moved into place ({exc})") from exc
     except BaseException as exc:
         stuck = _undo_swaps(swapped)
         if stuck:
             details = []
             for final, undo in stuck:
                 old = _old_name(final)
-                detail = f"The {final.name} folder could not be put back ({undo})."
-                if old.exists():
+                detail = (f"{final} could not be replaced ({undo})." if final in files else
+                          f"The {final.name} folder could not be put back ({undo}).")
+                if old.exists() or old.is_symlink():
                     detail += f" The old one is in {old}."
-                    if not final.exists():
+                    if final not in files and not final.exists():
                         detail += f" You can also rename that folder to {final.name}."
                 details.append(detail)
             raise InstallError(f"INSTALL_OLD_COPY_MOVED: {str(exc) or type(exc).__name__}. Close the player and run the "
@@ -462,11 +472,11 @@ def _replace_owned(folders: list[tuple[Path, Path, tuple[str, ...]]], files: lis
             still = "The old one is still there. " if had_old else ""
             raise InstallError(f"INSTALL_IN_USE: {exc}. {still}Close the player and run the install again") from exc
         raise
-    for _staged, final, _carry in folders:
+    for _staged, final, carry in entries:
         old = _old_name(final)
-        if old.exists():
+        if old.exists() or old.is_symlink():
             try:
-                shutil.rmtree(old)
+                _discard_old(old, carry)
             except OSError as exc:
                 # The new copy is complete, so this is no failure.
                 print(f"stage_install: WARNING: {old} could not be removed ({exc}); the next install or "
@@ -560,8 +570,9 @@ def stage_install(dest: Path, player: Path, *, repo: Path = ROOT,
         _write_marker(stage, record)
         # The marker is last: it names the player, so it changes only together with bin/.
         _replace_owned([(bin_dir, dest / "bin", (PORTABLE_DATA_LEAF, PORTABLE_MARKER)),
-                        (stage / "source", dest / "source", ())],
-                       [(stage / name, dest / name) for name in ("nakagawa.ico", MARKER)])
+                        (stage / "source", dest / "source", ()),
+                        (stage / "nakagawa.ico", dest / "nakagawa.ico", None)],
+                       (stage / MARKER, dest / MARKER))
     except BaseException:
         # Whatever holds a staged file may also stop its removal; that must not replace the error that
         # says what happened. --uninstall removes a .staging-* folder that stays.

@@ -12967,17 +12967,17 @@ class TestFormatVersion2(unittest.TestCase):
             site.update(transform=transform, **fields)
             return pkg
 
-        tick = {"alternates": ["syn_unit_move"]}
-        for pkg in (gated("gate", runs_on_press=True), gated("gate", runs_on_press=True, press_flag_offset=12),
-                    gated("gate_alt", follows_gate=True, runs_on_press=True, **tick)):
+        keys = ("runs_on_press", "press_flag_offset", "follows_gate")
+        for options in ({"runs_on_press": True}, {"runs_on_press": True, "press_flag_offset": 12},
+                        {"follows_gate": True, "runs_on_press": True}):
+            pkg = (gated("gate_alt", alternates=["syn_unit_move"], **options) if "follows_gate" in options
+                   else gated("gate", **options))
             validate_package(copy.deepcopy(pkg))
             published = self._publish(pkg)
             resolved, _ = enhancement_package.resolve_published_package(
                 published, executable=self.EXECUTABLE, read_words_fn=self._read_words, read_data_fn=self._read_data)
-            kept = {k: v for k, v in resolved["sites"][-1].items() if k in ("runs_on_press", "press_flag_offset",
-                                                                            "follows_gate")}
-            self.assertEqual(kept, {k: v for k, v in pkg["sites"][-1].items() if k in kept})
-            self.assertTrue(kept)
+            site = next(s for s in resolved["sites"] if s["id"] == "A1")
+            self.assertEqual({key: site[key] for key in keys if key in site}, options)
         for pkg, message in (
             (gated("gate_hold", runs_on_press=True), r"runs_on_press belongs only to gate, gate_alt"),
             (gated("gate", follows_gate=True), r"follows_gate belongs only to gate_alt"),
