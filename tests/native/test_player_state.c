@@ -23547,7 +23547,7 @@ static void test_saves_removal_record_rules(void) {
     static const char head[] = "SVI04947-remove-20261225-120000";
     StickFixture s = {0};
     char error[PLAYER_ERROR_DETAILS_MAX], marker[NK_MAX_PATH * 2], own[NK_MAX_PATH * 2];
-    char path[NK_MAX_PATH * 2], text[NK_MAX_PATH * 2];
+    char path[NK_MAX_PATH * 2], games[NK_MAX_PATH * 2], text[NK_MAX_PATH * 2];
     PlayerSaveUnitSummary summary;
     NkFileLock lock;
     removal_fixture_make(&s.f, "SVI04947");
@@ -23573,8 +23573,8 @@ static void test_saves_removal_record_rules(void) {
     assert(nk_platform_remove_tree(path, NULL));
     saves_test_find(s.f.saves_root, "SVI04947-remove-", path, sizeof(path));
     if (path[0]) assert(nk_platform_remove_tree(path, NULL));
-    removal_test_path(path, sizeof(path), s.f.data_root, "games", NULL, NULL);
-    saves_test_find(path, "-remove-", path, sizeof(path));
+    removal_test_path(games, sizeof(games), s.f.data_root, "games", NULL, NULL);
+    saves_test_find(games, "-remove-", path, sizeof(path));
     if (path[0]) assert(nk_platform_remove_tree(path, NULL));
     stick_test_file(own, "DATA.BIN", "first");
     stick_test_file(s.f.memstick, "DATA.BIN", "copied disc");
