@@ -1248,7 +1248,8 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
   - Evidence: tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch
 - **`h_DelayThread`** (`sceKernel`): `sceKernelDelayThread` (0xceadeb47)
-  - Limitation: a zero delay returning 0 without yielding to an equal-priority ready thread or dispatching a pending callback is measured; nonzero delays block for the modeled microsecond duration, whose rounding and wake latency are not measured (#325)
+  - Limitation: a zero delay returning 0 without yielding to an equal-priority ready thread or dispatching a pending callback is measured; nonzero delays use the requested duration or an opt-in fit (SR_WAIT_TIMING=1, #6101), with wake order unmeasured (#325)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-KINDS-001: cost-222-*, cost-333-*) 10 and 500 us
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-KERNEL-002: delay-thread-zero)
   - Evidence: tests/native/hle_thread_selftest.c:test_delay_zero_probe_semantics
 - **`h_DelayThreadCB`** (`sceKernel`): `sceKernelDelayThreadCB` (0x68da9e36)
@@ -1894,7 +1895,8 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_evf_cb_immediate
   - Evidence: tests/native/hle_thread_selftest.c:test_evf_typed_uids_and_delete
 - **`h_WaitSema`** (`sceKernel`): `sceKernelWaitSema` (0x4e3a1105)
-  - Limitation: the cited cells cover selected count, signal/cancel, and timeout outcomes; the arrival order on a FIFO semaphore follows PSPAutotests tests/threads/semaphores/fifo.expected, recorded on a PSP; invalid timeout pointers, negative counts, an arrival on a priority semaphore (attribute 0x100) that others wait on, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured
+  - Limitation: SR_WAIT_TIMING=1 extends signal eligibility to the fitted timeout (unmeasured); the arrival order on a FIFO semaphore follows PSPAutotests tests/threads/semaphores/fifo.expected, recorded on a PSP; invalid timeout pointers, negative counts, an arrival on a priority semaphore (attribute 0x100) that others wait on, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-KINDS-001: cost-222-*, cost-333-*) 10 and 500 us
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: semaphore signal/cancel before deadline and late dispatch)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: semaphore count and wait results)
 - **`h_WaitSemaCB`** (`sceKernel`): `sceKernelWaitSemaCB` (0x6d212bac)
