@@ -4312,11 +4312,19 @@ static void test_library_change_the_file_refused_is_undone(void) {
     assert(app->library.count == 1);
     assert(player_app_find_game_by_disc_id(app, "TEST00061") >= 0);
 
-    /* The setup wizard's Ready step says the title was not saved. */
+    /* #6152: a copy without a staged folder cannot finish setup. */
+    player_app_start_setup_wizard(app);
+    player_app_wizard_begin_extraction(app);
+    player_app_wizard_finish_extraction(app, NK_OK, NULL);
+    assert(app->wizard.extraction_failed && !app->wizard.extraction_complete);
+    assert(app->wizard.extraction_result == NK_ERROR_IO && app->wizard.extraction_error[0]);
+    assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+
+    /* Verify reports an unsaved game before setup can queue a build. */
     seed_entry(&app->inspecting_game, "TEST00062", "Synthetic Wizard Title");
-    app->wizard.step = WIZARD_STEP_READY_LAUNCH;
-    app->active_view = VIEW_SETUP_WIZARD;
-    player_app_wizard_next(app);
+    app->inspecting_game.is_experimental = true;
+    player_app_wizard_add_experimental(app);
+    assert(!app->rebuild_queue.active);
     assert(player_app_find_game_by_disc_id(app, "TEST00062") == -1);
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "LIBRARY_WRITE_FAILED") == 0);
@@ -6212,7 +6220,7 @@ static bool text_names_file_kind(const char *text, const char *ext) {
     return false;
 }
 
-/* #5075: the wizard's requirement line and the drop refusal name every kind of file the
+/* #5075: the drop refusal names every kind of file the
    player takes as a game: a plain .iso, each compressed kind nk_disc_expand knows (read
    from its own list, so a new kind can't be left out of the words) and a PSN EBOOT.PBP. */
 static void test_disc_sentences_name_every_accepted_format(void) {
@@ -6220,7 +6228,6 @@ static void test_disc_sentences_name_every_accepted_format(void) {
     char dir[NK_MAX_PATH - 16];
     char iso[NK_MAX_PATH], text[NK_MAX_PATH];
     const char sep = nk_platform_path_separator();
-    const char *requirement = NK_UI_STR(WIZARD_DISC_REQUIREMENT);
     const char *kinds[8];
     size_t kind_count = 0;
     int format;
@@ -6249,11 +6256,6 @@ static void test_disc_sentences_name_every_accepted_format(void) {
     player_app_drop_finish(app);
     assert(strstr(app->drop_notice, "None is a disc image") != NULL);
     for (size_t i = 0; i < kind_count; i++) {
-        if (!text_names_file_kind(requirement, kinds[i])) {
-            fprintf(stderr, "the wizard's requirement line does not name .%s: %s\n", kinds[i],
-                    requirement);
-            assert(!"the requirement line names every accepted kind of file");
-        }
         assert(text_names_file_kind(app->drop_notice, kinds[i]));
     }
     /* The check itself: a word that only starts with the kind does not count. */
@@ -11244,7 +11246,15 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
     assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
     assert(strcmp(app->build_session.disc_id, "ULUS99998") == 0);
     player_app_start_setup_wizard(app);
-    player_app_wizard_begin_extraction(app);
+    app->inspecting_game = app->games[0];
+    if (download) {
+        player_app_wizard_begin_extraction(app);
+    } else {
+        app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
+        app->inspecting_game.status = NK_STATUS_VERIFIED;
+        app->wizard.skip_build = true;
+        player_app_wizard_next(app);
+    }
     assert(player_app_wizard_take_extraction_request(app));
     player_app_wizard_set_extraction_progress(app, 30, 3, 10, "synthetic.bin");
     poll_player_package_build_to_terminal(app);
@@ -11293,17 +11303,17 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
         assert(queue->entries[1].state == PLAYER_REBUILD_ACTIVE);
     }
 
-    /* Simulate the worker's promoted root on one route, the Fonts step on the other. */
-    if (download) {
-        app->inspecting_game.assets_staged = true;
-        snprintf(app->inspecting_game.prepared_root, sizeof(app->inspecting_game.prepared_root),
-                 "%s", user_root);
-    }
+    /* The library copy opens the library. A setup copy continues through Look and Play. */
+    app->inspecting_game.assets_staged = true;
+    snprintf(app->inspecting_game.prepared_root, sizeof(app->inspecting_game.prepared_root),
+             "%s", user_root);
     player_app_wizard_finish_extraction(app, NK_OK, NULL);
     if (!download) {
         player_app_rebuild_queue_step(app);
-        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SYSTEM_FONTS);
-        player_app_wizard_next(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+        assert(queue->count == 2);
+        while (app->wizard.step != WIZARD_STEP_PLAY) player_app_wizard_next(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && queue->count == 2);
         player_app_wizard_next(app);
     }
     assert(app->active_view == (download ? PLAYER_VIEW_READY_LIBRARY : VIEW_LIBRARY));
@@ -42472,14 +42482,9 @@ static void test_add_to_steam_artwork_per_title(void) {
     free(app);
 }
 
-/* Audit 2026-11-17 (F-e7f8730a): the setup wizard's Ready step threw away
- * player_app_add_game's result and went on to the library, so a title library.json
- * did not take was reported nowhere and was gone on the next start.
- *
- * Failing before: the Ready step showed the library with no error card. Here the
- * library's folder is a file, so the library write fails. */
-static void test_wizard_ready_step_reports_a_title_not_saved(void) {
-    printf("[PLAYER_STATE_TEST] Subtest: the wizard's Ready step reports a title not saved\n");
+/* A library write fails when the library's folder is a file. */
+static void test_wizard_verify_reports_a_title_not_saved(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: Verify reports a title not saved\n");
     char sep = nk_platform_path_separator();
     char blocker[1024];
     char path[1100];
@@ -42495,16 +42500,19 @@ static void test_wizard_ready_step_reports_a_title_not_saved(void) {
     strcpy(app->library.library_path, path);
 
     seed_entry(&app->inspecting_game, "TEST00063", "Synthetic Wizard Title");
-    app->wizard.step = WIZARD_STEP_READY_LAUNCH;
-    app->active_view = VIEW_SETUP_WIZARD;
-    player_app_wizard_next(app);
+    player_app_start_setup_wizard(app);
+    app->inspecting_game.is_experimental = true;
+    app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
+    app->wizard.skip_build = true;
+    player_app_wizard_add_experimental(app);
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "LIBRARY_WRITE_FAILED") == 0);
-    assert(app->wizard.step == WIZARD_STEP_READY_LAUNCH);
+    assert(app->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+    assert(!app->wizard.extraction_complete && !app->rebuild_queue.active);
 
     assert(nk_remove_utf8(blocker) == 0);
     free(app);
-    printf("[PLAYER_STATE_TEST] the wizard's Ready step reports a title not saved PASS\n");
+    printf("[PLAYER_STATE_TEST] Verify reports a title not saved PASS\n");
 }
 
 static void prereq_resume_set_game(GameRecord *game, const char *disc_id, const char *iso) {
@@ -52302,10 +52310,9 @@ static int run_player_state_test(int argc, char **argv) {
         nk_library_init(&psp_app->library);
         player_app_set_runtime_root(psp_app, per_user);
 
+        player_app_set_view(psp_app, VIEW_PSP_FONTS);
         player_app_refresh_font_status(psp_app);
         assert(psp_app->wizard.font_own_count == 0);
-        assert(strstr(psp_app->wizard.font_summary,
-                      "None of the 18 PSP fonts is your PSP's original yet") != NULL);
 
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots, 2) == false);
         assert(strstr(psp_app->wizard.font_message, "No PSP fonts were found on this PC's drives. "
@@ -52332,6 +52339,7 @@ static int run_player_state_test(int argc, char **argv) {
         /* The message names the storage and the drive's own name, never the folder's path: a
            Linux mount point such as /media/<user>/<drive> holds the user's name (#1630). */
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots, 4));
+        assert(psp_app->active_view == VIEW_PSP_FONTS);
         assert(strncmp(psp_app->wizard.font_message,
                        "From your PSP's Memory Stick (drive2), the first of several drives with "
                        "PSP fonts: Imported 3 PSP font file(s)", 110) == 0);
@@ -52352,8 +52360,6 @@ static int run_player_state_test(int argc, char **argv) {
             nk_font_latin_index_states(per_user, own_font_dir, own_latin);
             assert(nk_font_own_font_count_from_states(own_states, own_latin) == 3);
         }
-        assert(strstr(psp_app->wizard.font_summary,
-                      "3 of the 18 PSP fonts are your PSP's originals") != NULL);
         assert(strcmp(psp_app->wizard.font_latin_index_detail[0], "L1 exact ltn0.pgf") == 0);
         assert(strncmp(psp_app->wizard.font_latin_index_detail[1], "L2 missing; fallback ", 21) == 0);
 
@@ -52396,7 +52402,6 @@ static int run_player_state_test(int argc, char **argv) {
         assert(strstr(psp_app->wizard.font_message, "Imported 18 PSP font file(s)") != NULL);
         assert(strstr(psp_app->wizard.font_message, "several drives") == NULL);
         assert(psp_app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
-        assert(strcmp(psp_app->wizard.font_summary, "All 18 PSP fonts are your PSP's originals.") == 0);
 
         /* Replacement fonts and the game page's font note (owner request 2026-11-19). */
         printf("[PLAYER_STATE_TEST] Subtest: replacement fonts are stand-ins; the font note\n");
@@ -52448,7 +52453,6 @@ static int run_player_state_test(int argc, char **argv) {
             assert(strcmp(psp_app->wizard.font_slot_detail[NK_FONT_SLOT_JAPANESE],
                           "Japanese: a replacement font.") == 0);
             assert(strcmp(psp_app->wizard.font_latin_index_detail[0], "L1 replacement ltn0.pgf") == 0);
-            assert(strstr(psp_app->wizard.font_summary, "None of the 18 PSP fonts") != NULL);
 
             /* The launch check names them as replacements, and still does not block. */
             snprintf(psp_app->inspecting_game.disc_id, sizeof(psp_app->inspecting_game.disc_id),
@@ -60407,7 +60411,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_prototype_expansion_follows_its_entry_key();
     test_prototype_old_key_keeps_its_catalog_entry();
     test_game_build_check_names_the_executable_build();
-    test_wizard_ready_step_reports_a_title_not_saved();
+    test_wizard_verify_reports_a_title_not_saved();
     test_prerequisite_resume_follows_the_title();
     test_picker_reply_must_match_its_request();
     test_only_the_players_move_cancels_a_pick();

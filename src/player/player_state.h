@@ -999,13 +999,8 @@ typedef struct {
 } ErrorState;
 
 typedef enum {
-    WIZARD_STEP_WELCOME = 0,
-    WIZARD_STEP_ONLINE_OPTIONS, /* developer mode, off unless chosen;
-                                   right after Welcome so every first run sees it */
-    WIZARD_STEP_SELECT_GAME,
+    WIZARD_STEP_SELECT_GAME = 0,
     WIZARD_STEP_INSPECT_VERIFY,
-    WIZARD_STEP_SYSTEM_FONTS,
-    WIZARD_STEP_READY_LAUNCH,
     WIZARD_STEP_LOOK,
     WIZARD_STEP_CONTROLS,
     WIZARD_STEP_NAME,
@@ -1170,7 +1165,6 @@ typedef struct {
     bool updates_answered;  /* Back passes that step by; its chip stays */
     ErrorState build_error;
     bool iso_selected;
-    bool font_confirmed;
     char status_message[256];
     int extraction_percent;
     int files_extracted;
@@ -1192,8 +1186,6 @@ typedef struct {
     char font_latin_index_detail[NK_FONT_LATIN_INDEX_COUNT][160];
     char font_message[NK_FONT_TEXT_MAX];
     PlayerNoteKind font_message_kind; /* what font_message says: done, a warning, ... */
-    /* How many of the eighteen PSP fonts are the user's own, in plain words, and that count. */
-    char font_summary[160];
     int font_own_count;
     bool font_imports_present; /* there is an import to remove (nk_font_has_imports) */
 } SetupWizardState;
@@ -1846,8 +1838,7 @@ struct PlayerApp {
     /* The third-party notices were opened from About, so Back goes there. Any other view clears it. */
     bool notices_from_about;
     bool fonts_page_details;
-    /* "Remove the imported fonts?" is up, over the PSP fonts page or the wizard's fonts step
-       (#5592). The view under it stays, so an answer goes back to it as it was. */
+    /* The removal question stays over the PSP fonts page (#5592). */
     bool asking_remove_fonts;
     /* The build whose written card shows its output lines (its session_generation; 0 for
        none), so the next build's card starts with them hidden (#5357). */
@@ -4177,7 +4168,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms);
 void player_app_finish_game_output(PlayerApp *app);
 
 /* Commit the inspected, successfully staged title to the persistent library
- * and enter PLAYER_VIEW_READY_LIBRARY. Runtime readiness remains separate:
+ * and open the library outside setup. Runtime readiness remains separate:
  * assets_staged may be true while is_prepared is false. */
 bool player_app_register_staged_game(PlayerApp *app);
 
@@ -4296,6 +4287,7 @@ bool player_disc_image_expand(PlayerPsnPackage *package,
 /* Setup Wizard API */
 void player_app_start_setup_wizard(PlayerApp *app);
 void player_app_wizard_look(PlayerApp *app, bool enhanced, bool ace);
+void player_app_wizard_add_experimental(PlayerApp *app);
 void player_app_wizard_added(PlayerApp *app);
 bool player_wizard_controller(const PlayerApp *app);
 void player_app_wizard_next(PlayerApp *app);
@@ -5113,8 +5105,6 @@ bool player_app_take_local_network_ask(PlayerApp *app);
 /* The sentence Local play's row shows while it is on and the host refuses its network
    (local_network_refused), else NULL. */
 const char *player_app_local_play_blocked_text(const PlayerApp *app);
-/* The wizard's options step: skipping keeps both switches off. */
-void player_app_wizard_skip_options(PlayerApp *app);
 
 /* Developer log. Adding is cheap and always on; the panel shows it only with
    developer mode. */

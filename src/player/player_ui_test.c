@@ -1459,17 +1459,13 @@ const char *player_ui_test_view_name(PlayerView view) {
 
 static const char *player_ui_test_wizard_step_name(WizardStep step) {
     switch (step) {
-    case WIZARD_STEP_WELCOME: return "welcome";
     case WIZARD_STEP_SELECT_GAME: return "select_game";
     case WIZARD_STEP_INSPECT_VERIFY: return "inspect_verify";
-    case WIZARD_STEP_SYSTEM_FONTS: return "system_fonts";
-    case WIZARD_STEP_ONLINE_OPTIONS: return "online_options";
     case WIZARD_STEP_LOOK: return "look";
     case WIZARD_STEP_CONTROLS: return "controls";
     case WIZARD_STEP_NAME: return "name";
     case WIZARD_STEP_UPDATES: return "updates";
     case WIZARD_STEP_PLAY: return "play";
-    case WIZARD_STEP_READY_LAUNCH: return "ready_launch";
     default: return "unknown";
     }
 }
@@ -1619,7 +1615,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
     printf("[PLAYER_UI_TEST] frame=%d ticks_ms=%llu view=%s "
            "selected=%d selected_disc=%s selected_title_id=%s "
            "wizard_step=%s "
-           "font_confirmed=%d extracting=%d extraction_percent=%d extraction_cancel=%d error=%s "
+           "extracting=%d extraction_percent=%d extraction_cancel=%d error=%s "
            "bad_disc_notice=%d "
            "picker=%d package_building=%d package_cancelled=%d download_cancel=%d profile_fallback=%d "
            "controller_capturing=%d controller_conflicts=%d calibrating=%d "
@@ -1661,7 +1657,6 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            selected ? selected->disc_id : "NONE",
            selected ? selected->title_id : "NONE",
            player_ui_test_wizard_step_name(app->wizard.step),
-           app->wizard.font_confirmed ? 1 : 0,
            app->wizard.is_extracting ? 1 : 0, app->wizard.extraction_percent,
            player_app_wizard_cancel_requested(app) ? 1 : 0,
            app->last_error.error_code[0] ? app->last_error.error_code : "NONE",
