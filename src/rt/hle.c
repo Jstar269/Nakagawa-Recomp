@@ -2822,7 +2822,7 @@ void unload_prx_image(uint32_t base) {
         /* Unbinding first retires the translation's dispatch and fetch authority and
          * its stale-code records, so nothing placed here later can reach this module's
          * bodies; then the exports and the memory go. */
-        if (img.code) sr_module_code_unbind(img.code);
+        if (img.code) sr_module_code_unbind_at(img.code, img.base - img.code->link_low);
         sr_hle_unregister_late_imports_in_range(img.base, img.end);
         var_owner_remove(img.base);
         if (img.alloc_uid != 0u && img.alloc_uid != 0xFFFFFFFFu) free_block(img.alloc_uid);
@@ -4829,7 +4829,9 @@ static int link_started_export(CpuState *s, uint32_t nid) {
     }
     if (sr_perf_enabled) sr_perf_aot_begin(target);
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_AOT);
+    const SrModuleEntry image = sr_module_enter(target);
     sr_call_body(gfn, s);   /* completes the export's tail chain inside its span (#855) */
+    sr_module_leave(image);
     sr_exec_leave(exec_previous);
     if (sr_perf_enabled) sr_perf_aot_end();
     return 1;

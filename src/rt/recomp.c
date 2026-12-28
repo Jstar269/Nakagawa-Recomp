@@ -2576,7 +2576,9 @@ void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other) {
         sr_aot_return_boundary_top,
         sr_tail_drains_live,
         sr_aot_return_boundary_scopes_live,
+        other->module_bases,
     };
+    if (sr_module_shared_count != 0u) sr_module_bases_swap(&active.module_bases);
     sr_tail_drains_live = other->drains_live;
     sr_aot_return_boundary_scopes_live = other->scopes_live;
     sr_aot_return_boundaries = other->boundaries;
@@ -3033,8 +3035,10 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
     sr_verify_note_entry(target);
 #endif
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_AOT);
+    const SrModuleEntry image = sr_module_enter(target);
     if (resuming) sr_resume_inner(s);
     else fn(s);
+    sr_module_leave(image);
     /* Complete the body's TAIL chain (#855) where nested calls would complete it:
      * inside this span, and before dispatch_after_aot looks for
      * exception flow a chained body may raise. A computed step (dispatch_tail_step) runs

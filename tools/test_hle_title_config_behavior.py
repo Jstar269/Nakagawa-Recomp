@@ -508,7 +508,8 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
     def test_runtime_placed_modules_load_bind_and_unload(self):
         """Guest-placed modules (#704) through the production loader: placement by the
         user-partition allocator, relocation, translation binding, start/stop with the
-        module's own $gp, unload and reuse, LoadModuleByID, and every named refusal."""
+        module's own $gp, unload and reuse, a second instance beside the first (#3974),
+        LoadModuleByID, a load from guest memory (#2640), and every named refusal."""
         make = selftest_make()
         with scratch_dir.TemporaryDirectory(prefix="nakagawa_hle_runtime_module_") as tmp:
             tmp_path = Path(tmp)
@@ -565,8 +566,12 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
             for marker in (
                 "GUEST_MODULE_PLACED: rt-alpha.prx uid=0x",
                 "GUEST_MODULE_UNLOADED: rt-alpha.prx uid=0x",
-                "GUEST_MODULE_BOUNDARY: guest-module-second-instance module=rt-alpha.prx",
+                # A loaded module loads again (#3974), but not at a fixed address.
+                "GUEST_MODULE_BOUNDARY: guest-module-second-instance module=rt-fixed.prx",
                 "GUEST_MODULE_BOUNDARY: guest-module-untranslated module=rt-gamma.prx",
+                # sceKernelLoadModuleBufferUsbWlan (#2640).
+                "sceKernelLoadModuleBufferUsbWlan(\"ms0:/NKRT/RT_ALPHA.PRX\") -> uid=0x",
+                "GUEST_MODULE_BOUNDARY: guest-module-buffer-untranslated module=buffer@0x09100000",
                 "GUEST_MODULE_LOAD_NO_MEMORY: rt-alpha.prx",
                 "LOAD_EXEC_PROGRAM_STARTED: uid=0x",
                 # A started module takes over a host-served NID (#286).

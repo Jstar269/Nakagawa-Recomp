@@ -786,6 +786,10 @@ the areas it names. Re-check live source before changing these; PR numbers are n
 - **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
 - **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
 - **PR #128:** cosimulation compares AOT/interpreter state, CALL/TAIL cells included; its negative corpus fails closed; a build-only mutant is not a valid semantic kill.
+- **Issue #3974:** a runtime-placed module's bodies name their image through one variable, `*code->base`. Once a module
+  has had two images, that variable belongs to the running guest thread. Whatever calls such a body by address, or
+  through a pointer it looked up, enters the image first (`sr_module_enter`, then `sr_module_leave`), and the thread
+  switch swaps the variable (`sr_aot_return_boundary_stack_swap`).
 - **Issue #2172:** resume at a PC is native re-entry and opt-in (`codegen.py --state-resume`; default output stays
   byte-identical; [contract](#resume-at-a-pc-direct-save-states)): a parked thread is a frame
   list (body entry, resume point and kind, entry `$sp`) read from its return-boundary records, never from live

@@ -1082,10 +1082,14 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
  * Unload unbinds it and returns the memory, so overlays that never fit together run one
  * after another.
  *
+ * A module that is loaded already loads again as a second instance: a new UID and an image
+ * of its own, to which the same translation is bound (recomp.h, "Several images of one
+ * translation", #3974).
+ *
  * What this loader cannot reproduce faithfully is refused by name and fails closed with
  * SCE_KERNEL_ERROR_NOTIMP: a module the build did not translate, a file that is not the
- * one that was translated, a second live instance of one translation, and a placement
- * request outside the user partition's Low policy. */
+ * one that was translated, a second instance of a module with a fixed link address, and a
+ * placement request outside the user partition's Low policy. */
 
 /* SceKernelLMOption, from the public PSPSDK pspmodulemgr.h: size, mpidtext, mpiddata,
  * flags, position, access, reserved[2]. Fields past `size` are absent and default. */
@@ -1192,12 +1196,30 @@ void sr_module_code_sha256(const void *bytes, size_t size, char out[65]) {
     out[64] = '\0';
 }
 
+/* Whether a file of this size and SHA-256 is the one the build translated. */
+static int module_identity_is_translated(const SrModuleCode *code, size_t size,
+                                         const char digest[65]) {
+    return (uint64_t)size == code->file_size && code->file_sha256 &&
+           strcmp(digest, code->file_sha256) == 0;
+}
+
 /* Whether these are the exact bytes the build translated. digest is filled either way. */
 static int module_file_is_translated(const SrModuleCode *code, const void *bytes, size_t size,
                                      char digest[65]) {
     sr_module_code_sha256(bytes, size, digest);
-    return (uint64_t)size == code->file_size && code->file_sha256 &&
-           strcmp(digest, code->file_sha256) == 0;
+    return module_identity_is_translated(code, size, digest);
+}
+
+/* The module the build translated from exactly these bytes, or NULL. A code overlay is not a
+ * module the loader places (SrModuleCode.overlay_check_len). digest is filled either way. */
+static const SrModuleCode *module_code_for_bytes(const void *bytes, size_t size, char digest[65]) {
+    sr_module_code_sha256(bytes, size, digest);
+    for (unsigned i = 0; i < sr_module_code_count(); i++) {
+        const SrModuleCode *code = sr_module_code_at(i);
+        if (!code->overlay_check_len && module_identity_is_translated(code, size, digest))
+            return code;
+    }
+    return NULL;
 }
 
 int loadexec_module_file_matches_translation(const char *file) {
@@ -1233,26 +1255,40 @@ static int guest_module_owns_library(const char *lib) {
     return 0;
 }
 
-/* Lay a guest-placed module out and bind its translation. On success `mod` holds the
- * module's entry points, image and $gp, and 0 is returned; otherwise the guest-visible
- * error is returned and nothing the attempt reserved stays reserved. */
+/* Read a load option and refuse by name what the loader cannot place. `file` names the module
+ * in the refusal. */
+static uint32_t check_guest_module_option(const char *file, uint32_t option,
+                                          GuestModuleLoadOption *opt) {
+    char detail[192];
+    uint32_t error = read_guest_module_option(option, opt);
+    if (error) return error;
+    if ((opt->mpidtext && opt->mpidtext != GUEST_MODULE_PARTITION_USER) ||
+        (opt->mpiddata && opt->mpiddata != GUEST_MODULE_PARTITION_USER)) {
+        snprintf(detail, sizeof(detail), "requested partitions text=%u data=%u; only the user "
+                 "partition is modelled", opt->mpidtext, opt->mpiddata);
+        return guest_module_boundary("guest-module-partition-unsupported", file, detail);
+    }
+    if (opt->position != GUEST_MODULE_POSITION_LOW && opt->position != GUEST_MODULE_POSITION_HIGH) {
+        snprintf(detail, sizeof(detail), "requested placement position %u; only Low and High "
+                 "placement are modelled", opt->position);
+        return guest_module_boundary("guest-module-placement-unsupported", file, detail);
+    }
+    return 0;
+}
+
+static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
+                                   unsigned char *bytes, size_t size, uint32_t position,
+                                   LoadedModule *mod);
+
+/* Load the staged file of a guest-placed module. On success `mod` holds the module's entry
+ * points, image and $gp, and 0 is returned; otherwise the guest-visible error is returned and
+ * nothing the attempt reserved stays reserved. */
 static uint32_t load_guest_placed_module(const char *file, int required, uint32_t option,
                                          LoadedModule *mod) {
     char detail[192];
     GuestModuleLoadOption opt;
-    uint32_t error = read_guest_module_option(option, &opt);
+    uint32_t error = check_guest_module_option(file, option, &opt);
     if (error) return error;
-    if ((opt.mpidtext && opt.mpidtext != GUEST_MODULE_PARTITION_USER) ||
-        (opt.mpiddata && opt.mpiddata != GUEST_MODULE_PARTITION_USER)) {
-        snprintf(detail, sizeof(detail), "requested partitions text=%u data=%u; only the user "
-                 "partition is modelled", opt.mpidtext, opt.mpiddata);
-        return guest_module_boundary("guest-module-partition-unsupported", file, detail);
-    }
-    if (opt.position != GUEST_MODULE_POSITION_LOW && opt.position != GUEST_MODULE_POSITION_HIGH) {
-        snprintf(detail, sizeof(detail), "requested placement position %u; only Low and High "
-                 "placement are modelled", opt.position);
-        return guest_module_boundary("guest-module-placement-unsupported", file, detail);
-    }
 
     char image_path[1024];
     if (!guest_module_path(image_path, sizeof(image_path), file))
@@ -1280,7 +1316,6 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
                                      "the staged module file could not be read");
 
     const SrModuleCode *code = sr_module_code_find(file);
-    uint32_t base = 0;
     if (!code) {
         free(bytes);
         return guest_module_boundary("guest-module-untranslated", file,
@@ -1295,15 +1330,28 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
                  code->file_sha256 ? code->file_sha256 : "none");
         return guest_module_boundary("guest-module-identity-mismatch", file, detail);
     }
+    return place_guest_module(file, code, bytes, size, opt.position, mod);
+}
+
+/* Lay out `bytes`, the exact file `code` was translated from, and bind the translation there.
+ * The result is load_guest_placed_module's. Takes `bytes` over and frees them. */
+static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
+                                   unsigned char *bytes, size_t size, uint32_t position,
+                                   LoadedModule *mod) {
+    char detail[192];
+    uint32_t base = 0;
     if (code->unsupported_reason) {
         free(bytes);
         return guest_module_boundary("guest-module-translation-unsupported", file,
                                      code->unsupported_reason);
     }
-    if (sr_module_code_is_bound(code, &base)) {
+    if (!sr_module_code_admits_image(code)) {
         free(bytes);
-        snprintf(detail, sizeof(detail), "one instance is already live at 0x%08x; each "
-                 "translation binds one image", base + code->link_low);
+        (void)sr_module_code_is_bound(code, &base);
+        snprintf(detail, sizeof(detail), "one instance is already live at 0x%08x, and %s",
+                 base + code->link_low,
+                 code->relocatable ? "no more modules can be loaded twice in one run"
+                                   : "a fixed-address module has no second address");
         return guest_module_boundary("guest-module-second-instance", file, detail);
     }
     uint32_t span = code->link_high - code->link_low;
@@ -1335,14 +1383,14 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     uint32_t image = 0;
     if (code->relocatable) {
         uint32_t padded = span + (align - GUEST_MODULE_PARTITION_GRANULE);
-        if (opt.position == GUEST_MODULE_POSITION_HIGH && !partition_high_modelled()) {
+        if (position == GUEST_MODULE_POSITION_HIGH && !partition_high_modelled()) {
             free(bytes);
             return guest_module_boundary("guest-module-placement-unsupported", file,
                                          "High placement in a partition based below the runtime "
                                          "stacks is not modelled");
         }
-        alloc_uid = opt.position == GUEST_MODULE_POSITION_HIGH ? alloc_block_high(padded)
-                                                               : alloc_block(padded);
+        alloc_uid = position == GUEST_MODULE_POSITION_HIGH ? alloc_block_high(padded)
+                                                           : alloc_block(padded);
         if (alloc_uid != 0xFFFFFFFFu) {
             uint32_t block = block_addr(alloc_uid);
             image = (block + align - 1u) & ~(align - 1u);
@@ -1519,6 +1567,37 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     return 0;
 }
 
+/* A guest-placed module whose load `api` refused leaves no record. A named boundary that
+ * refused libfont's translated image means its module_start can never run, so the run stops
+ * by name rather than leave the game waiting. */
+static uint32_t refuse_guest_module_load(LoadedModule *mod, const char *api, const char *path,
+                                         uint32_t error) {
+    retire_loaded_module(mod);
+    nk_guest_log("%s(\"%s\") -> 0x%08x\n", api, path, error);
+    if (error == HLE_KERNEL_ERROR_NOT_IMPLEMENTED && module_path_is(path, "libfont.prx"))
+        return hle_libfont_startup_stop("the translated libfont image was refused at load");
+    return error;
+}
+
+/* A module `api` loaded gets its UID, and its record the path later calls name it by. */
+static uint32_t admit_loaded_module(LoadedModule *mod, const char *api, const char *path,
+                                    const char *file) {
+    uint32_t uid = sr_alloc_uid();
+    nk_guest_log("%s(\"%s\") -> uid=0x%x\n", api, path, uid);
+    mod->uid = uid;
+    snprintf(mod->path, sizeof(mod->path), "%s", path);
+    mod->state = MODULE_STATE_LOADED;
+    if (mod->code) {
+        fprintf(stderr, "GUEST_MODULE_PLACED: %s uid=0x%x image=[0x%08x,0x%08x) gp=0x%08x "
+                        "start=0x%08x stop=0x%08x%s\n",
+                file, uid, mod->image_base,
+                mod->image_base + (mod->code->link_high - mod->code->link_low), mod->gp,
+                mod->module_start, mod->module_stop,
+                mod->host_served ? " host-served" : "");
+    }
+    return uid;
+}
+
 /* sceKernelLoadModule's work for one guest path. Only modules the title manifest
  * declares (by guest_path) were translated; any other path gets a record whose start
  * the host bypass serves. */
@@ -1539,15 +1618,7 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
     s_last_prx_host_served = 0;
     if (declared && placement == SR_GUEST_MODULE_RUNTIME) {
         uint32_t error = load_guest_placed_module(file, required, option, mod);
-        if (error) {
-            retire_loaded_module(mod);
-            nk_guest_log("sceKernelLoadModule(\"%s\") -> 0x%08x\n", path, error);
-            /* A named boundary refused libfont's translated image: its module_start can
-             * never run, so the run stops by name rather than leave the game waiting. */
-            if (error == HLE_KERNEL_ERROR_NOT_IMPLEMENTED && module_path_is(path, "libfont.prx"))
-                return hle_libfont_startup_stop("the translated libfont image was refused at load");
-            return error;
-        }
+        if (error) return refuse_guest_module_load(mod, "sceKernelLoadModule", path, error);
     } else if (declared && !populate_guest_module(file, base, required)) {
         retire_loaded_module(mod);
         nk_guest_log(
@@ -1561,20 +1632,7 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
         mod->host_served = s_last_prx_host_served;
         (void)prx_image_bounds(mod->image_base, NULL, &mod->image_end);
     }
-    uint32_t uid = sr_alloc_uid();
-    nk_guest_log("sceKernelLoadModule(\"%s\") -> uid=0x%x\n", path, uid);
-    mod->uid = uid;
-    snprintf(mod->path, sizeof(mod->path), "%s", path);
-    mod->state = MODULE_STATE_LOADED;
-    if (mod->code) {
-        fprintf(stderr, "GUEST_MODULE_PLACED: %s uid=0x%x image=[0x%08x,0x%08x) gp=0x%08x "
-                        "start=0x%08x stop=0x%08x%s\n",
-                file, uid, mod->image_base,
-                mod->image_base + (mod->code->link_high - mod->code->link_low), mod->gp,
-                mod->module_start, mod->module_stop,
-                mod->host_served ? " host-served" : "");
-    }
-    return uid;
+    return admit_loaded_module(mod, "sceKernelLoadModule", path, file);
 }
 
 static const char *module_state_name(LoadedModuleState state) {
@@ -2459,6 +2517,71 @@ static uint32_t h_LoadModuleByID(CpuState *s) {
     return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;  /* named refusal; the PSP return is unmeasured */
 }
 
+/* The guest path the title manifest declares for a translated module, or its file name. */
+static const char *declared_guest_module_path(const SrModuleCode *code) {
+    const char *name = NULL, *path = NULL;
+    for (unsigned i = 0; sr_title_config_guest_module_at(i, &name, &path, NULL, NULL, NULL); i++)
+        if (path[0] && sr_module_code_find(name) == code) return path;
+    return code->name;
+}
+
+/* sceKernelLoadModuleBufferUsbWlan(bufsize, buf, flags, option) loads a module from guest memory:
+ * a program sent by game sharing, which has no files, brings its modules this way. PPSSPP-derived,
+ * not PSP-measured: hrydgard/ppsspp 65181eea1deb7361beb3be6062ea98e8427f2786,
+ * Core/HLE/sceKernelModule.cpp, sceKernelLoadModuleBufferUsbWlan. The whole buffer is checked
+ * before a byte of it is read, and one that is not guest memory is 0x800200d3; flags do nothing;
+ * the module goes where the option asks, and the call answers its UID. jpcsp/jpcsp
+ * 00ac4d6daedd89c0492093ae83fb0d3d819af414, ModuleMgrForUser.java, loads the buffer's module too.
+ *
+ * This runtime runs only code the build translated, so the buffer must hold exactly the bytes of
+ * a module it translated, by size and SHA-256. That module then loads as its file would, through
+ * the loader for modules placed at run time. Any other buffer is refused by name.
+ *
+ * The caller's permission is not checked. PSPSDK's pspmodulemgr.h and uOFW's loadModule.c
+ * (f7b0623168842f02cddbdbf9437ac0c2380c51c8) allow only a Memory Stick or USB/WLAN program;
+ * neither emulator checks it, and this runtime keeps no user level to check. */
+static uint32_t h_LoadModuleBufferUsbWlan(CpuState *s) {
+    static const char api[] = "sceKernelLoadModuleBufferUsbWlan";
+    static int noted;
+    const uint32_t size = A0, buf = A1, option = A3;
+    if (!noted) {
+        noted = 1;
+        nk_guest_log("HLE: PPSSPP-derived, not PSP-measured: %s loads the translated module whose "
+                     "bytes the buffer holds\n", api);
+    }
+    /* The runtime's arena starts at address 0, so NULL is told apart here. */
+    if ((size != 0u && buf == 0u) || !sr_guest_span_readable(buf, size))
+        return SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR;
+    char name[40], digest[65], detail[192];
+    snprintf(name, sizeof(name), "buffer@0x%08x", buf);
+    GuestModuleLoadOption opt;
+    uint32_t error = check_guest_module_option(name, option, &opt);
+    if (error) return error;
+    unsigned char *bytes = size ? (unsigned char *)malloc(size) : NULL;
+    if (!bytes || !sr_guest_copy_in(bytes, buf, size)) {
+        free(bytes);
+        return guest_module_boundary("guest-module-input-unreadable", name,
+                                     size ? "the host has no memory for the buffer's bytes"
+                                          : "the buffer is empty");
+    }
+    const SrModuleCode *code = module_code_for_bytes(bytes, size, digest);
+    if (!code) {
+        free(bytes);
+        snprintf(detail, sizeof(detail), "the build translated no module from these 0x%x bytes "
+                 "(SHA-256 %.16s)", size, digest);
+        return guest_module_boundary("guest-module-buffer-untranslated", name, detail);
+    }
+    LoadedModule *mod = alloc_loaded_module_slot();
+    if (!mod) {
+        free(bytes);
+        return 0x80020190u;  /* SCE_KERNEL_ERROR_NO_MEMORY */
+    }
+    const char *path = declared_guest_module_path(code);
+    error = place_guest_module(code->name, code, bytes, size, opt.position, mod);
+    if (error) return refuse_guest_module_load(mod, api, path, error);
+    return admit_loaded_module(mod, api, path, code->name);
+}
+
 #ifdef SR_HLE_THREAD_SELFTEST
 /* The start routine the fixed-address path records for an image, and for a manifest module. */
 uint32_t sr_hle_test_prx_start_entry(const char *host_path, uint32_t base) {
@@ -2715,7 +2838,7 @@ void hle_register_kernel_import_sweep_kernel_module(void) {
 
 /* From hle_register_kernel_module_handlers(). */
 void hle_register_module_lifecycle_handlers(void) {
-    sr_hle_register_unsupported(0xf9275d98u, "sceKernelLoadModuleBufferUsbWlan", 0x80020002u);
+    sr_hle_register(0xf9275d98, "sceKernelLoadModuleBufferUsbWlan", h_LoadModuleBufferUsbWlan);
     sr_hle_register(0x977de386, "sceKernelLoadModule", h_LoadModule);
     sr_hle_register(0xb7f46618, "sceKernelLoadModuleByID", h_LoadModuleByID);
     sr_hle_register(0x50f0c1ec, "sceKernelStartModule", h_StartModule);

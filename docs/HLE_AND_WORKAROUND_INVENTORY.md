@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **739** (dedicated **691**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **666** handlers across **29** API families, covering **698** handler-associated NID registrations.
+Registered NIDs: **739** (dedicated **692**, fake_success **3**, controlled_unsupported **44**).
+Semantic handler census: **667** handlers across **29** API families, covering **699** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 612 | 629 |
+| `partial` | 613 | 630 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 36 | 38 |
@@ -71,7 +71,7 @@ Semantic handler census: **666** handlers across **29** API families, covering *
 | `sceHprm` | 0 | 5 | 0 | 0 | 0 | 5 | 6 |
 | `sceImpose` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceIo` | 2 | 31 | 0 | 0 | 1 | 34 | 34 |
-| `sceKernel` | 3 | 183 | 0 | 0 | 7 | 193 | 212 |
+| `sceKernel` | 3 | 184 | 0 | 0 | 7 | 194 | 213 |
 | `sceMp3` | 0 | 22 | 0 | 0 | 0 | 22 | 22 |
 | `sceMpeg` | 0 | 32 | 0 | 2 | 6 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
@@ -88,7 +88,7 @@ Semantic handler census: **666** handlers across **29** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **14** | **612** | **1** | **3** | **36** | **666** | **698** |
+| **Total** | **14** | **613** | **1** | **3** | **36** | **667** | **699** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -1197,10 +1197,16 @@ Semantic handler census: **666** handlers across **29** API families, covering *
   - Evidence: PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
 - **`h_LoadModule`** (`sceKernel`): `sceKernelLoadModule` (0x977de386)
-  - Limitation: a file that opens and is declared or host-served answers a module UID; the measured cells are start-less helpers in the XMB context; the refusal to load from the Memory Stick in a disc game, the option block and every load error are not measured, and an undeclared module is served by the host or named, not executed
+  - Limitation: a file that opens and is declared or host-served answers a module UID; the measured cells are start-less helpers in the XMB context; which of two started instances of one module answers an import, the refusal to load from the Memory Stick in a disc game, the option block and every load error are not measured, and an undeclared module is served by the host or named, not executed
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)
   - Evidence: uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)
   - Evidence: tests/native/hle_thread_selftest.c:test_guest_module_load_binding
+  - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_second_instance
+- **`h_LoadModuleBufferUsbWlan`** (`sceKernel`): `sceKernelLoadModuleBufferUsbWlan` (0xf9275d98)
+  - Limitation: PPSSPP-derived, not PSP-measured. Loads only a buffer that holds exactly the bytes of a module file the build translated; any other one, a module still encrypted as on the disc included, is refused by name with 0x80020002. PSPSDK's pspmodulemgr.h lets only Memory Stick and USB/WLAN programs call it, which is not checked.
+  - Evidence: PPSSPP 65181eea1deb7361beb3be6062ea98e8427f2786 Core/HLE/sceKernelModule.cpp sceKernelLoadModuleBufferUsbWlan, a module loaded from a guest buffer checked whole first, 0x800200D3 for one that is not guest memory, and the new module's UID
+  - Evidence: JPCSP 00ac4d6daedd89c0492093ae83fb0d3d819af414 src/jpcsp/HLE/modules/ModuleMgrForUser.java sceKernelLoadModuleBufferUsbWlan, a load of the buffer's module too
+  - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_module_buffer
 - **`h_LockLwMutex`** (`sceKernel`): `_sceKernelLockLwMutex` (0x7cff8cf3), `sceKernelLockLwMutex` (0xbea46419)
   - Limitation: uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait, interrupt context and several-waiter ordering are not measured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 LwMutex cells: an owner's unlock hands ownership directly to the waiter; a self-held non-recursive timed Lock fails immediately with 0x800201CF)

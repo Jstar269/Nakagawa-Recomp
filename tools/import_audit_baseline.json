@@ -4355,11 +4355,10 @@
     "status": "partial"
   },
   "0xf9275d98": {
-    "classification": "controlled_unsupported",
-    "handler": "h_ControlledUnsupported",
+    "classification": "dedicated",
+    "handler": "h_LoadModuleBufferUsbWlan",
     "name": "sceKernelLoadModuleBufferUsbWlan",
-    "refusal_error": "0x80020002",
-    "status": "controlled_unsupported"
+    "status": "partial"
   },
   "0xf983b186": {
     "classification": "dedicated",

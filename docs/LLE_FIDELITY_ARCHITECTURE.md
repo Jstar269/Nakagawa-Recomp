@@ -112,6 +112,25 @@ ahead of time without a load address and laid out only when the game loads it
   `PSP_SMEM_Low` does -- relocates the image with the project PRX loader, clears its
   BSS, binds the translation at that base and registers the module's exports. The
   bound image is the only dispatch and fetch authority for its range.
+  `sceKernelLoadModuleBufferUsbWlan` places a module from guest memory the same way
+  (#2640; PPSSPP-derived, not PSP-measured). The buffer must hold exactly the bytes of
+  a file the build translated, by size and SHA-256. The build records the decrypted
+  file, so a buffer that holds a module as the disc keeps it, encrypted, is refused.
+- **Second instance.** A module the game loads again while it is loaded gets a new UID
+  and an image of its own, as a PSP-3000 measures (PSP-HLE-MODULE-NOSTART-001, #3974).
+  Its one translation is bound to both images. The generated bodies name every address
+  through one base variable, so from the second image on that variable belongs to the
+  running guest thread: whatever enters a body from outside its module names the image
+  that holds it (`sr_module_enter`), and the scheduler swaps the variable with the
+  thread. Generated code does not change, and a run that never loads a module twice
+  pays one test of a counter for each dispatch. Unloading one instance leaves the others
+  bound, linked and in place. Two other designs cost more:
+  - *A base for each instance in generated code* (a second compiled copy, or a base read
+    through `CpuState`) changes the code of every runtime-placed module. A copy also has
+    to be chosen when the game is built, and doubles that module's compile time and size.
+  - *The interpreter for the second image* would run only what the interpreter floor
+    covers, so a second instance would stop at its first unsupported instruction, after
+    the game was told that the load succeeded.
 - **Lifecycle.** `module_start` and `module_stop` each run with the module's own `$gp`
   on a scheduler-managed guest thread of their own, which gets a copy of the
   `arglen`/`argp` block on its stack; the caller waits for that thread, the runtime
@@ -141,18 +160,20 @@ ahead of time without a load address and laid out only when the game loads it
   not fit together; a main image must lie inside user memory, and a load the
   partition cannot hold fails at run time with `SCE_KERNEL_ERROR_NO_MEMORY`.
 - **Named boundaries.** A module the build did not translate, a staged file that is
-  not the translated one, a module codegen could not translate (for example one
-  with GPREL16 relocations), a second live instance of one translation, and a load
-  option asking for another partition fail closed with `SCE_KERNEL_ERROR_NOTIMP` and
-  a `GUEST_MODULE_BOUNDARY` line. A relocatable module with `PSP_SMEM_High`
+  not the translated one, a buffer that holds no translated file, a module codegen
+  could not translate (for example one with GPREL16 relocations), a second instance of
+  a fixed-address module, and a load option asking for another partition fail closed
+  with `SCE_KERNEL_ERROR_NOTIMP` and a `GUEST_MODULE_BOUNDARY` line. So does a second
+  instance once 16 modules have been loaded twice in a run. A relocatable module with `PSP_SMEM_High`
   placement is placed through `alloc_block_high`, and is refused only when the
   partition base lies below the runtime stacks.
 
 Remaining work on this path: module entry return values have no broader start-state
 policy beyond the status output (uOFW stops and unloads a module whose `module_start`
 does not return 0; that case is not measured), a fixed-address module's declared
-`module_start_thread_parameter` is not read, one translation binds one live
-image, fixed `PSP_SMEM_Addr` module placement is not modelled, and the runtime's
+`module_start_thread_parameter` is not read, which instance's exports answer an import
+while two of one module are started is not measured (the later loaded one answers, as
+between two different modules), fixed `PSP_SMEM_Addr` module placement is not modelled, and the runtime's
 thread stacks and nested-call frames occupy a fixed region near
 the top of user memory instead of partition blocks, so the allocator neither
 counts nor avoids them. Package-local `sceKernelLoadExec` is limited to required,

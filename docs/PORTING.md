@@ -196,8 +196,10 @@ What the runtime cannot yet reproduce faithfully fails closed with
 build did not translate (`guest-module-untranslated`), a staged file that is not
 the one that was translated (`guest-module-identity-mismatch`), a module codegen
 could not translate, for example one with GPREL16 relocations
-(`guest-module-translation-unsupported`), a second live instance of one module
-(`guest-module-second-instance`), a load option asking for another partition
+(`guest-module-translation-unsupported`), a module loaded from memory
+(`sceKernelLoadModuleBufferUsbWlan`) whose bytes are no file the build translated
+(`guest-module-buffer-untranslated`), a second instance of a module with a fixed link
+address (`guest-module-second-instance`), a load option asking for another partition
 (`guest-module-partition-unsupported`), and a load option asking for a placement
 other than Low or High, or for High placement of a relocatable module in a
 partition based below the runtime's stacks (an image linked low)
