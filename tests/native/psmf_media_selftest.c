@@ -10182,10 +10182,8 @@ static void build_atrac_track(uint8_t *t, AtracFuzzTrack *track, int at3) {
     p = atrac_fuzz_chunk(t, at, "fact", fact_size, track);
     uint32_t fact_samples = frames * spf - atrac_fuzz_pick(0u, spf - 1u);
     uint32_t fact_delay = atrac_fuzz_pick(0u, at3 ? 1800u : 4096u);
-    /* With an 8-byte fact chunk the samples, the delay (0 counts as one frame) and the decoder's
-     * own delay must fit the data frames (#3703): such a seed keeps its samples inside them, and
-     * takes a lower delay where none would fit. */
-    if (fact_size == 8u) {
+    /* Both fact layouts must fit the frames including both delays. */
+    {
         const uint32_t held = frames * spf, own = at3 ? 69u : 368u;
         if (held <= (fact_delay ? fact_delay : spf) + own)
             fact_delay = 1u + fact_delay % (held - own - 1u);
@@ -10194,6 +10192,7 @@ static void build_atrac_track(uint8_t *t, AtracFuzzTrack *track, int at3) {
     }
     atrac_put32(t + p, fact_samples);
     atrac_put32(t + p + 4u, fact_delay);
+    if (fact_size == 12u) atrac_put32(t + p + 8u, fact_delay);
     at = p + fact_size;
     if (atrac_fuzz_rand() & 1u) {
         track->smpl_at = at;
@@ -10207,6 +10206,15 @@ static void build_atrac_track(uint8_t *t, AtracFuzzTrack *track, int at3) {
     track->data_at = at;
     p = atrac_fuzz_chunk(t, at, "data", frames * align, track);
     for (uint32_t i = 0; i < frames * align; i++) t[p + i] = (uint8_t)atrac_fuzz_rand();
+    /* SetData may decode the first AT3 frame. Give it silent sound units. */
+    if (at3) {
+        memset(t + p, 0, align);
+        t[p] = 0xa0;
+        if (channels == 2u) {
+            if (t[track->fmt_at + 8u + 24u]) t[p + align - 2u] = 0x0c;
+            else t[p + align / 2u] = 0xa0;
+        }
+    }
     track->size = p + frames * align;
     atrac_put32(t + 4u, track->size - 8u);
 }

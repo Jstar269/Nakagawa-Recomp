@@ -9662,6 +9662,12 @@ static void test_fd_namespace(void) {
     cpu.r[4] = rename_dst_addr;
     cpu.r[5] = rename_src_addr;
     expect(sr_syscall(&cpu, NID_SCE_IO_RENAME) == 0x80010016u, "sceIoRename refuses a wildcard source");
+    static const char question[] = "ms0:/NAKAGAWA_RENAME_?.TXT";
+    fd_guest_copy(rename_dst_addr, question, sizeof(question));
+    expect(sr_syscall(&cpu, NID_SCE_IO_RENAME) == 0x80010016u, "sceIoRename refuses ? in the source");
+    cpu.r[4] = rename_src_addr;
+    cpu.r[5] = rename_dst_addr;
+    expect(sr_syscall(&cpu, NID_SCE_IO_RENAME) == 0x80010016u, "sceIoRename refuses ? in the destination");
     expect(fd_host_bytes_equal(rename_src_host, rename_payload, sizeof(rename_payload) - 1u),
            "sceIoRename leaves the source intact after refusals");
     fd_guest_copy(rename_dst_addr, rename_dst_guest, sizeof(rename_dst_guest));
@@ -62971,6 +62977,72 @@ static int tk_at3_call(uint32_t id, uint32_t pos, uint32_t offset, uint32_t coun
     }
     return 1;
 }
+/* PSP-AT3-006, boot 462. Applying the same frame rule to a ring is inferred. */
+static void test_at3_refusals(void) {
+    tks_reset();
+    const uint32_t size = TD1096_HEADER + 10u * TD1096_FRAME;
+    const uint32_t offsets[] = {500, 954, 955, 1024};
+    for (unsigned ring = 0; ring < 2; ring++) {
+        const uint32_t bytes = size - ring * 2u * TD1096_FRAME;
+        for (unsigned i = 0; i < 4; i++) {
+            td1096_build_at3_frames(TK_FILE, 0x270, 10, 6000, offsets[i]);
+            MEM_W8(TK_FILE + TD1096_HEADER, 0);
+            uint32_t id = tk_open(bytes);
+            if (offsets[i] >= 955) {
+                expect(id == 0x80630002u, "AT3: SetData refuses bad frame zero when priming");
+            } else {
+                for (int j = 0; j < 2; j++)
+                    expect(id < 8 && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT+4, TK_OUT+8) == 0x80630002u &&
+                           !MEM_R32(TK_OUT), "AT3: audible bad frame zero fails on each decode");
+            }
+            if (id < 8) tk_close(id);
+        }
+        td1096_build_at3_frames(TK_FILE, 0x270, 10, 6000, 1024);
+        MEM_W8(TK_FILE + TD1096_HEADER + 3 * TD1096_FRAME, 0);
+        uint32_t id = tk_open(bytes), end;
+        expect(id < 8 && tk_decode(id, &end) == 955 && tk_decode(id, &end) == 1024, "AT3: two good calls");
+        for (int j = 0; j < 2; j++)
+            expect(td1096_decode(id, TK_PCM, TK_OUT, TK_OUT+4, TK_OUT+8) == 0x80630002u &&
+                   !MEM_R32(TK_OUT) && !MEM_R32(TK_OUT+4) && MEM_R32(TK_OUT+8) == 0xdeadbeefu &&
+                   tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == 1979 &&
+                   tk_word(NID_SCE_ATRAC_GET_INTERNAL_ERROR, id) == 386, "AT3: failed frame stays put");
+        tk_close(id);
+    }
+    /* Inferred: a partial first frame needs the same priming once the rest arrives. */
+    for (int bad = 0; bad < 2; bad++) {
+        td1096_build_at3_frames(TK_FILE, 0x270, 10, 6000, 1024);
+        if (bad) MEM_W8(TK_FILE + TD1096_HEADER, 0);
+        const uint32_t cut = TD1096_HEADER + 1;
+        memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], cut);
+        uint32_t id = tk_call(TK_HALFWAY, TK_RING, cut, size - 2 * TD1096_FRAME, 0);
+        expect(id < 8 && tk_feed(id) &&
+               td1096_decode(id, TK_PCM, TK_OUT, TK_OUT+4, TK_OUT+8) == (bad ? 0x80630002u : 0u) &&
+               MEM_R32(TK_OUT) == (bad ? 0u : 955u), "AT3: prime a split frame from both pieces");
+        tk_close(id);
+    }
+    td1096_build_at3_frames(TK_FILE, 0x270, 10, 6000, 1024);
+    MEM_W32(TK_FILE + 4, size + 304);
+    MEM_W32(TK_FILE + size, 0x74636166u);
+    MEM_W32(TK_FILE + size + 4, 0);
+    uint32_t id = tk_open(size + 8), end;
+    expect(id < 8 && !tk_call(TK_REMAIN, id, TK_OUT, 0, 0) && MEM_R32(TK_OUT) == UINT32_MAX &&
+           tk_decode(id, &end) == 955,
+           "AT3: data ends the scan even with a large RIFF and a trailing fact");
+    tk_close(id);
+    for (int mode = 0; mode < 3; mode++) {
+        td1096_build_at3_frames(TK_FILE, 0x270, 10, 6000, 1024);
+        id = tk_open(mode ? size - 4 * TD1096_FRAME : size);
+        expect(id < 8 && tk_decode(id, &end) == 955, "AT3: advance before replacement");
+        if (mode == 2) expect(tk_feed(id), "AT3: refill over the start");
+        td1096_build_at3_frames(TK_PCM, 0x270, 10, 9148, 1024);
+        expect(tk_call(NID_SCE_ATRAC_SET_DATA, id, TK_PCM, size, 0) == 0x80630008u &&
+               !tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) &&
+               (mode != 2 || tk_feed(id)) && tk_decode(id, &end) == 955,
+               "AT3: refused replacement rewinds the old track");
+        tk_close(id);
+    }
+}
+
 static void test_at3_starts(void) {
     static const struct { uint32_t bytes, second, third, offset, first, seek; } rows[] = {
         {0, 0, 0, 1024, 955, 3}, {4, 0, 0, 1024, 955, 3},
@@ -63396,18 +63468,16 @@ static void test_at3_synthetic_decode_bookkeeping(void) {
                                 TD1096_FIT(FRAMES), 0u);
         for (uint32_t b = 0; b < prefix; b++)
             MEM_W8(TRACK + b, MEM_R8(SRC + b));
+        (void)sr_hle_test_atrac_prime_decodes(1);
         expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, sid, TRACK, prefix, 0u) == 0u,
                "AT3 SetData accepts a streamed prefix shorter than the file");
 
-        (void)sr_hle_test_atrac_prime_decodes(1);
         uint32_t ret = td1096_decode(sid, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN);
         expect(ret == 0u && MEM_R32(OUT_N) == 955u && MEM_R32(OUT_END) == 0u &&
                    MEM_R32(OUT_REMAIN) == 2u,
                "streamed AT3 first decode returns 955 samples with two frames remaining");
-        /* PSP-3000 (#1096): the first call decodes file frame 0 to prime the decoder, discards
-         * it, and returns frame 1 decoded with that history. Later calls decode one frame. */
         expect(sr_hle_test_atrac_prime_decodes(1) == 1u,
-               "streamed AT3 first decode primes the decoder with file frame 0 once");
+               "streamed AT3 primes frame zero exactly once across setup and decode");
         expect(sr_hle_test_atrac_last_block_us() == 1177u,
                "AT3 stereo 304-byte decode keeps its caller waiting the measured 1,177 us");
         /* The measured table (PSP-3000, #1296): only the two measured configurations wait. */
@@ -64115,10 +64185,7 @@ static int at5930_play(uint32_t id, uint32_t samples, int compare) {
            td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_DECODE_DATA_AFTER_END;
 }
 
-/* A whole track whose RIFF size is too small for its data chunk, with all of its data in the buffer:
- * the Set call takes it, and it plays to its last sample. That the RIFF size does not make a PSP refuse
- * a track is recorded (headerfields.expected, RIFF size 1); that the frames behind it are played is
- * INFERRED. MUTANT: the loaded data ends at the RIFF size. */
+/* Boot 462: the data size determines playback, including frames past the RIFF size. */
 static void test_atrac_riff_size_too_small_5930(void) {
     static const uint32_t delays[] = {1024u, 1387u, 1400u, 1854u, 1855u};
     reset_fixture();
@@ -64131,7 +64198,9 @@ static void test_atrac_riff_size_too_small_5930(void) {
     expect(short_id == 2u, "RIFF size 1 is accepted with the complete ATRAC3 file");
     tk_close(short_id);
     td24c_wr32(TK_FILE + 4u, 0xffffffffu);
-    expect(tk_open(whole) == 0x80630006u, "an overflowing RIFF extent is still refused");
+    const uint32_t long_id = tk_open(whole);
+    expect(long_id < 8u && at5930_play(long_id, TK_AT3_SAMPLES, 0), "AT3 ignores even UINT32_MAX RIFF size");
+    tk_close(long_id);
     for (unsigned d = 0; d < sizeof(delays) / sizeof(delays[0]); d++) {
         const uint32_t samples = TK_AT3_FRAMES * 1024u - delays[d] - 69u;
         char what[160];
@@ -64175,7 +64244,7 @@ static void test_atrac_riff_size_too_small_5930(void) {
             pos += n > 0 ? (uint32_t)n : 0u;
         }
         expect(id < 8u && !end && pos == TK_AT3_FRAMES * 1024u - 1400u - 69u &&
-                   tk_word(NID_SCE_ATRAC_GET_REMAIN_FRAME, id) == 0xffffffffu &&
+                   tk_word(NID_SCE_ATRAC_GET_REMAIN_FRAME, id) == 0u &&
                    td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_BUFFER_IS_EMPTY,
                "#5930: data that neither the RIFF nor the buffer holds is asked for, after all that is there");
         tk_close(id);
@@ -64288,7 +64357,8 @@ static void test_atrac_first_piece_too_short_5930(void) {
         tk_close(none);
         tk_close(behind);
         tk_close(broken);
-        expect(none == ATRAC_ERROR_UNKNOWN_FORMAT && behind == none && broken == none,
+        /* Four mono frames fit even though the RIFF size ends before the data header. */
+        expect(none == ATRAC_ERROR_UNKNOWN_FORMAT && (plus ? behind == none : behind < 8u) && broken == none,
                plus ? "#5930: ATRAC3+: a file without a data chunk, or with a broken chunk, cannot be read"
                     : "#5930: ATRAC3: a file without a data chunk, or with a broken chunk, cannot be read");
     }
@@ -64344,7 +64414,7 @@ static void test_atrac_quiet_refusals_named_5930(void) {
     MEM_W8(TK_FILE + TD1096_HEADER, 0u);   /* invalid sound unit id in frame 0 */
     const uint32_t id = tk_open(size);
     for (int again = 0; again < 2; again++)
-        ok = ok && id < 8u && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_UNKNOWN_FORMAT &&
+        ok = ok && id < 8u && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0x80630002u &&
              MEM_R32(TK_OUT) == 0u && tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == 0u;
     tk_close(id);
     /* A track of another container is a kind of its own: the RIFF calls still name theirs. */
@@ -64357,7 +64427,7 @@ static void test_atrac_quiet_refusals_named_5930(void) {
                count_occurrences(log, "SetAA3DataAndGetID buf=0x08002000 readSize=9 bufSize=9 -> 0x80631004") == 1 &&
                count_occurrences(log, "-> 0x80631003") == 1,
            "#5930: each refusal of an AA3 track is one line in the log");
-    expect(count_occurrences(log, "ATRAC_DECODE_REFUSED: ATRAC_ERROR_UNKNOWN_FORMAT: ") == 1,
+    expect(count_occurrences(log, "ATRAC_DECODE_REFUSED: ATRAC_ERROR_API_FAIL: ") == 1,
            "#5930: the decoder reports the bad frame once");
     expect(count_occurrences(log, "-> 0x80630006") == 1 &&
                count_occurrences(log, "ATRAC_SETDATA_REFUSED: SetDataAndGetID buf=0x08180000 ") == 1,
@@ -68501,6 +68571,15 @@ static void test_sas_atrac3_322(void) {
                sas_mix_set_voice_pcm(&cpu) == 0x80420040u, "#322: bound voice refuses replacement");
         MEM_W32(ctx + 0xb8, TK_RING + MEM_R32(ctx + 0xb0));
         MEM_W32(ctx + 0xbc, UINT32_MAX);
+        if (!plus) {
+            const uint32_t bad = TK_PCM + 0x2000u;
+            td1096_build_at3_frames(bad, 0x270, 2, 956, 1024);
+            expect(tk_call(NID_SCE_ATRAC_SET_DATA, id, bad, TD1096_TRACK, 0) == 0x80630008u &&
+                   MEM_R8(ctx + 0x95) == 0x10, "#322: failed fit leaves SAS bound");
+        }
+        expect(tk_call(NID_SCE_ATRAC_SET_DATA, id, TK_FILE, 1, 0) == 0x80630011u &&
+               MEM_R8(ctx + 0x95) == 0x10 && MEM_R32(ctx + 0xbc) == UINT32_MAX &&
+               MEM_R32(ctx + 0xb8) == TK_RING + MEM_R32(ctx + 0xb0), "#322: failed set preserves SAS queue");
         expect(!tk_call(BIND, CORE, 1, ctx, 0) && !tk_call(UNSET, CORE, 1, 0, 0),
                "#322: a second binding leaves the first alone");
         expect(td1096_decode(id, TK_PCM + 0x2000, TK_OUT, TK_OUT + 4, TK_OUT + 8) == 0x80630040u &&
@@ -80096,6 +80175,14 @@ static void test_kernel_pool_bounds_measured(void) {
     s_cur = (int)(w.tcb - s_tcb);
     sr_coro_switch(w.tcb->coro);
     expect(!w.returned && w.tcb->state == TH_WAIT_OBJ, "VPL: a request for poolSize waits");
+    SelftestPoolWaiterCtx follower = {.uid = 0x13bu, .pool_uid = vpl, .req_size = 8u, .outptr = VPL_OUTPTR};
+    follower.tcb = fixture_thread(follower.uid, TH_READY, 32);
+    follower.tcb->started = 1;
+    follower.tcb->coro = sr_coro_create(selftest_vpl_waiter_fiber_body, &follower, (size_t)4 << 20);
+    s_cur = (int)(follower.tcb - s_tcb);
+    sr_coro_switch(follower.tcb->coro);
+    expect(follower.tcb->state == TH_WAIT_OBJ, "VPL: small request waits behind the head");
+    s_cur = (int)(w.tcb - s_tcb);
     s_vtime_us += 500u;
     scheduler_service_pending();
     if (!w.returned) sr_coro_switch(w.tcb->coro);
@@ -80104,6 +80191,15 @@ static void test_kernel_pool_bounds_measured(void) {
     sr_coro_destroy(w.tcb->coro);
     w.tcb->coro = NULL;
     s_cur = -1;
+    if (!follower.returned && follower.tcb->state == TH_READY) {
+        s_cur = (int)(follower.tcb - s_tcb);
+        sr_coro_switch(follower.tcb->coro);
+        s_cur = -1;
+    }
+    expect(follower.returned && !follower.ret && !selftest_vpl_free(vpl, MEM_R32(VPL_OUTPTR)),
+           "VPL: timeout grants the fitting request without another free");
+    sr_coro_destroy(follower.tcb->coro);
+    follower.tcb->coro = NULL;
     int placed = 1;
     for (unsigned i = 0; i < 62; ++i)
         if (selftest_vpl_try_allocate(vpl, i < 2 ? 1u : 8u, VPL_OUTPTR) ||
@@ -88514,6 +88610,7 @@ static void test_self_stop_unload_measured_forms(void) {
     const struct {
         uint32_t first, arglen, argp;
     } cases[] = {
+        {0u, 4u, 0u}, /* Inferred from StartThread with a NULL argument. */
         {0u, 0u, 0u}, /* PSP-HLE-SELFSTOP-001: self-stop-arg0 */
         {1u, 0u, 0u}, /* PSP-HLE-SELFSTOP-001: self-stop-arg1 */
         /* PSP-HLE-MODULE-SELF-001, hle-module-self-live, boot 454. */
@@ -88578,7 +88675,7 @@ static void test_self_stop_unload_measured_forms(void) {
         cpu.r[4] = entry;
         const uint32_t after = sr_syscall(&cpu, address_nid);
         expect(!s_selfstop_guest_returned && s_selfstop_guest_result == UINT32_MAX, "self-stop does not return");
-        expect(s_lifecycle_stop_calls == 1u && s_lifecycle_stop_arglen == cases[i].arglen &&
+        expect(s_lifecycle_stop_calls == 1u && s_lifecycle_stop_arglen == (cases[i].argp ? cases[i].arglen : 0u) &&
                    (s_selfstop_stop_argp == 0u) == (cases[i].argp == 0u),
                "self-stop: module_stop runs once with the caller's length and NULL for no arguments");
         expect(after == 0x8002012eu && sr_hle_test_module_count() == 0u && sr_hle_test_image_count() == 0u &&
@@ -103534,6 +103631,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac3plus_data_overrun_5432();
     test_at3_largest_sample_count_5432();
     test_at3_first_frame_3703();
+    test_at3_refusals();
     test_at3_starts();
     test_atrac_start_rules_5685();
     test_atrac3plus_queries_5685();
