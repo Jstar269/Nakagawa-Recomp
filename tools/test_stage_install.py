@@ -2384,13 +2384,16 @@ class PackedZipTests(unittest.TestCase):
     OUTSIDE = {"README.md", "docs/SETUP.md", "source/docs/SETUP.md", "source/CREDITS.md", "prereqs/notices/a/README.html",
                "source/tools/nk_cli.py", "source/third_party/clay/clay.h", "source/third_party/clay/LICENSE",
                "source/assets/enhancements/games/A.json", "source/assets/prereq_manifest.json", "prereqs/installed.json",
+               "source/assets/music/LICENSE", "source/assets/upstream/pspdev.NOTICE.md", "source/tests/fonts/OFL.txt",
+               "source/third_party/licenses/harfbuzz/ms-use-COPYING.txt", "source/third_party/licenses/uOFW.txt",
                "toolchain.json", "bin/nakagawa_player.exe", "bin/assets/music/m.ogg", "bin/runtime-manifest.json"}
     INSIDE = {"source.zip": {"source/Makefile", "source/src/rt/a.c", "source/third_party/clay/tests/t.c",
-                             "source/assets/music/LICENSE", "source/tools/README.md", "source/tools/private.py",
+                             "source/tools/README.md", "source/tools/private.py", "source/tools/package_notices.py",
                              *(f"source/tools/{name}.py" for name in
                                ("analyze", "analyze_cfg", "codegen", "title_codegen_plan"))},
               "prereqs/build-tools.zip": {"prereqs/bundle-inventory.txt", "prereqs/python/python.exe",
-                                          "prereqs/msys64/ucrt64/bin/gcc.exe"}}
+                                          "prereqs/msys64/ucrt64/bin/gcc.exe",
+                                          "prereqs/msys64/ucrt64/share/licenses/gcc/COPYING"}}
 
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()

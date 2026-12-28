@@ -1179,22 +1179,25 @@ def _stage_tree(stage: Path) -> tuple[list[tuple[str, Path]], list[str]]:
 #: The file that says a stage carries the build tools, so its ZIP holds them and the source tree packed (#4266).
 BUNDLE_INVENTORY = "prereqs/bundle-inventory.txt"
 #: What the player itself reads in the two folders before a build unpacks them: the library's enhancements, and the
-#: tool list and licence texts the Third-party notices page shows. The documentation is for a reader to open.
-_UNPACKED_FOLDERS = ("source/docs/", "source/assets/enhancements/", "prereqs/notices/")
+#: tool list and licence texts the Third-party notices page shows. The documentation is for a reader to open, and so is
+#: every licence text of the source tree; prereqs/notices/ has those of the build tools.
+_UNPACKED_FOLDERS = ("source/docs/", "source/assets/enhancements/", "source/third_party/licenses/", "prereqs/notices/")
 _UNPACKED_FILES = ("source/assets/prereq_manifest.json", "prereqs/installed.json")
+_LICENCE_TEXT = re.compile(r"source/(?:.*[/.-])?(?:copying|licen[cs]e|notice|copyright|ofl)(?:\.(?:txt|md))?", re.IGNORECASE)
 _PAGE_SUFFIXES = (".md", ".html")
 
 
 def files_outside_the_packs(stage: Path, names: Iterable[str]) -> set[str]:
     """Which of a layout's files stay unpacked in its Windows ZIP (#4266).
 
-    Everything but ``source/`` and ``prereqs/``, what the player reads there itself, and each file a page that stays
-    out links, as well as the files directly in a folder it links: no link of a page a reader can open leads nowhere.
+    Everything but ``source/`` and ``prereqs/``, what the player reads there itself, the licence texts, and each file a
+    page that stays out links, as well as the files directly in a folder it links: no link of a page a reader can open
+    leads nowhere.
     """
     names = set(names)
     packs = tuple(publish_audit.ARTIFACT_PACKS.values())
     outside = {name for name in names if not name.startswith(packs) or name.startswith(_UNPACKED_FOLDERS)
-               or name in _UNPACKED_FILES}
+               or name in _UNPACKED_FILES or _LICENCE_TEXT.fullmatch(name)}
     # The notices are other projects' pages: they stay whole, and what they link is their own.
     pages = [name for name in outside if name.endswith(_PAGE_SUFFIXES) and not name.startswith("prereqs/")]
     while pages:
