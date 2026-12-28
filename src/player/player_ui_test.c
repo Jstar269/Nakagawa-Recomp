@@ -239,6 +239,7 @@ static char s_ui_test_arrival_disc[MAX_DISC_ID_LEN];
 static SDL_AtomicInt s_ui_test_enhancement_arrived;
 /* Frames ended while a game starts (player_ui_test_slow_start). */
 static SDL_AtomicInt s_ui_test_start_frames;
+static SDL_AtomicInt s_ui_test_removal_released;
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -284,6 +285,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     }
     if (strcmp(token, "CLOSE") == 0) {
         event->type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+        return 1;
+    }
+    if (strcmp(token, "RELEASE_REMOVAL") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL;
         return 1;
     }
     /* WAIT_MS=<ms>: at least that long, and until the launcher's work that started by itself has
@@ -2726,7 +2732,10 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 *running = false;
             }
         } else if (scripted_event.type == SDL_EVENT_USER &&
-            scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_MS) {
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL) {
+            SDL_SetAtomicInt(&s_ui_test_removal_released, 1);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_MS) {
             t->wait_deadline = ui_test_now + scripted_event.user.windowID;
             t->waiting_for_time = true;
             t->waiting_for_time_only = scripted_event.user.timestamp != 0;
@@ -3552,8 +3561,11 @@ void player_ui_test_hold_disc_check(void) {
 void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
     const char *hold = getenv("NK_UI_TEST_REMOVE_HOLD_MS");
     if (!hold || !hold[0]) return;
+    const bool scripted = strcmp(hold, "until-release") == 0;
     const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
-    while (SDL_GetTicks() < end && !SDL_GetAtomicInt(stop)) SDL_Delay(1u);
+    while (!SDL_GetAtomicInt(stop) &&
+           (scripted ? !SDL_GetAtomicInt(&s_ui_test_removal_released) : SDL_GetTicks() < end))
+        SDL_Delay(1u);
 }
 
 /* NK_UI_TEST_SCREENSHOT_DELAY_MS waits before --screenshot draws its frame, so a test can

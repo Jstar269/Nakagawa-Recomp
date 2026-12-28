@@ -10118,7 +10118,7 @@ typedef struct {
     uint32_t size;          /* bytes of the whole track */
     uint32_t chunk_at[8];   /* offset of each chunk header, for structural changes */
     uint32_t chunk_count;
-    uint32_t fmt_at, fact_at, smpl_at, data_at;
+    uint32_t fmt_at, fact_at, fact_words, smpl_at, data_at;
     int at3;
 } AtracFuzzTrack;
 
@@ -10177,23 +10177,21 @@ static void build_atrac_track(uint8_t *t, AtracFuzzTrack *track, int at3) {
         p = atrac_fuzz_chunk(t, at, "LIST", len, track);
         at = p + len + 1u;
     }
-    uint32_t fact_size = at3 && (atrac_fuzz_rand() & 1u) ? 12u : 8u;
+    track->fact_words = at3 && (atrac_fuzz_rand() & 1u) ? 3u : 2u;
+    const uint32_t fact_size = track->fact_words * 4u;
     track->fact_at = at;
     p = atrac_fuzz_chunk(t, at, "fact", fact_size, track);
     uint32_t fact_samples = frames * spf - atrac_fuzz_pick(0u, spf - 1u);
     uint32_t fact_delay = atrac_fuzz_pick(0u, at3 ? 1800u : 4096u);
-    /* With an 8-byte fact chunk the samples, the delay (0 counts as one frame) and the decoder's
-     * own delay must fit the data frames (#3703): such a seed keeps its samples inside them, and
-     * takes a lower delay where none would fit. */
-    if (fact_size == 8u) {
-        const uint32_t held = frames * spf, own = at3 ? 69u : 368u;
-        if (held <= (fact_delay ? fact_delay : spf) + own)
-            fact_delay = 1u + fact_delay % (held - own - 1u);
-        const uint32_t lead = (fact_delay ? fact_delay : spf) + own;
-        if (fact_samples > held - lead) fact_samples = held - lead;
-    }
+    /* PSP-AT3-005 (at3-starts): ATRAC3 uses word 3 when present, otherwise word 2.
+     * Both layouts must fit the samples and both delays in the data frames (#3703). */
+    const uint32_t held = frames * spf, own = at3 ? 69u : 368u;
+    if (held <= (fact_delay ? fact_delay : spf) + own)
+        fact_delay = 1u + fact_delay % (held - own - 1u);
+    const uint32_t lead = (fact_delay ? fact_delay : spf) + own;
+    if (fact_samples > held - lead) fact_samples = held - lead;
     atrac_put32(t + p, fact_samples);
-    atrac_put32(t + p + 4u, fact_delay);
+    atrac_put32(t + p + fact_size - 4u, fact_delay);
     at = p + fact_size;
     if (atrac_fuzz_rand() & 1u) {
         track->smpl_at = at;
@@ -10233,7 +10231,7 @@ static void mutate_atrac_track(uint8_t *t, AtracFuzzTrack *track) {
         break;
     }
     case 3: /* fact: sample count or delay */
-        atrac_put32(t + track->fact_at + 8u + (atrac_fuzz_rand() & 1u) * 4u, value);
+        atrac_put32(t + track->fact_at + 8u + (atrac_fuzz_rand() % track->fact_words) * 4u, value);
         break;
     case 4: /* smpl: loop count, start or end */
         if (track->smpl_at) {
