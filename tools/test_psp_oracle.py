@@ -5354,6 +5354,14 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-KERNEL-PARTITION-002", "PSP-KERNEL-PARTITION-003",
                 # The 2026-12-09 (UTC) ge-transfer-mirror (#3578, boot 314, game context) run of beabf427d.
                 "PSP-GE-XFER-MIRROR-001",
+                # The 2026-12-26 (UTC) sas-rev and sas-rev-set (#3413, #5864, boots 428 and 430) runs of fcddb5d100cc
+                # and sas-voice (#1296, #5653, boot 432) run of fd187908bd87, game context.
+                "PSP-SAS-009", "PSP-SAS-010", "PSP-SAS-012",
+                # The 2026-12-26 (UTC) cpu-costs and wait-kinds (#6092, boots 424 and 426, game context) runs of
+                # f152eb5391f2 and f80526efb170.
+                "PSP-CPU-COSTS-001", "PSP-WAIT-KINDS-001",
+                # The 2026-12-28 (UTC) hle-libc-pointers run of ff69de1c469a (#6094, boot 451, XMB context).
+                "PSP-HLE-LIBC-PTR-001",
                 # The 2026-12-26 (UTC) ge-tex-cache (#5676, boot 392, game context) run of acad7c488.
                 "PSP-GE-TEXCACHE-001", "PSP-GE-TEXCACHE-002",
                 # The 2026-12-26 (UTC) ge-exact-blend, ge-exact-texfunc and ge-exact-rest (#2808, boots 394, 396 and
@@ -5404,6 +5412,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 # 2026-12-26: thread-costs (ba5ee0973, boot 400, game context): complete, but the case
                 # had no registered contract yet.
                 "PSP-THREAD-COSTS-001",
+                # 2026-12-26: vcodec-words (a45e344a5, boot 414, game context): complete, but the decoder refused
+                # the made-up pictures, so 881 of its 977 records are SKIP.
+                "PSP-VCODEC-001",
                 # 2026-12-26: hle-font-faults (a5d6c0abb, boot 408, game context): 25 records, then the
                 # console hung and needed a power cycle. Never run again.
                 "PSP-HLE-FONT-CALLS-002",
@@ -24517,11 +24528,11 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-rest", "PSP-SAS-008", "NOT_RUN"),
             ("at3-calls", "PSP-AT3-004", "NOT_RUN"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "NOT_RUN"),
-            ("sas-rev", "PSP-SAS-009", "NOT_RUN"),
-            ("sas-rev-set", "PSP-SAS-010", "NOT_RUN"),
-            ("sas-voice", "PSP-SAS-012", "NOT_RUN"),
+            ("sas-rev", "PSP-SAS-009", "MEASURED"),
+            ("sas-rev-set", "PSP-SAS-010", "MEASURED"),
+            ("sas-voice", "PSP-SAS-012", "MEASURED"),
             ("sas-end", "PSP-SAS-011", "NOT_RUN"),
-            ("vcodec-words", "PSP-VCODEC-001", "NOT_RUN"),
+            ("vcodec-words", "PSP-VCODEC-001", "CAPTURED"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),
             ("hle-utility-attended-netconf", "PSP-HLE-UTILITY-DIALOG-003", "NOT_RUN"),
@@ -24533,14 +24544,14 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-utility-args", "PSP-HLE-UTILITY-ARGS-001", "NOT_RUN"),
             ("hle-impose-language", "PSP-HLE-IMPOSE-LANG-001", "NOT_RUN"),
             ("hle-utility-busy", "PSP-HLE-UTILITY-BUSY-001", "NOT_RUN"),
-            ("hle-libc-pointers", "PSP-HLE-LIBC-PTR-001", "NOT_RUN"),
+            ("hle-libc-pointers", "PSP-HLE-LIBC-PTR-001", "MEASURED"),
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
-            ("cpu-costs", "PSP-CPU-COSTS-001", "NOT_RUN"),
+            ("cpu-costs", "PSP-CPU-COSTS-001", "MEASURED"),
             ("thread-costs", "PSP-THREAD-COSTS-001", "CAPTURED"),
             ("scratch-costs", "PSP-CPU-COSTS-002", "NOT_RUN"),
-            ("wait-kinds", "PSP-WAIT-KINDS-001", "NOT_RUN"),
+            ("wait-kinds", "PSP-WAIT-KINDS-001", "MEASURED"),
             ("hle-font-calls", "PSP-HLE-FONT-CALLS-001", "NOT_RUN"),
             ("hle-font-faults", "PSP-HLE-FONT-CALLS-002", "CAPTURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),

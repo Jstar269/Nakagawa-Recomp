@@ -9145,8 +9145,10 @@
     {
       "id": "PSP-SAS-009",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 224: the whole samples of a click through each of the nine SAS effect types, sent left and sent right. No hardware run is cited.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["sas-rev-*"],
+      "measurement_note": "Measured by one 2026-12-26 (UTC) PSP-3000 launch (boot 428, game context) of commit fcddb5d100cc, case sas-rev: 1221 of 1221 records, acceptance-eligible. One console. A click through no effect and through each of the nine types, sent left and right: only the send of an odd frame goes in, only even frames come back, and each side stays on its own channel. The values are in docs/HARDWARE_ORACLE.md under PSP-SAS-009 and PSP-SAS-010.",
       "group": "audio",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
@@ -9161,8 +9163,10 @@
     {
       "id": "PSP-SAS-010",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 225: the SAS effects with other delays, feedbacks, volumes, switches and sounds, and the noise at all 64 clock values. No hardware run is cited.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["sas-rev-set-*"],
+      "measurement_note": "Measured by one 2026-12-26 (UTC) PSP-3000 launch (boot 430, game context) of commit fcddb5d100cc, case sas-rev-set: 771 of 771 records, acceptance-eligible. One console. Delay and feedback count for types 6 and 7 only, which are one echo. The noise changes at the frames that one rule gives, for all 64 clock values. The values are in docs/HARDWARE_ORACLE.md under PSP-SAS-009 and PSP-SAS-010.",
       "group": "audio",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
@@ -9177,8 +9181,10 @@
     {
       "id": "PSP-SAS-012",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 226: one SAS voice sample by sample, at pitches between two samples, with volumes that round, with every envelope curve, and around a pause, a key-off, a second key-on, an end and a change of pitch, volume or sound. No hardware run is cited.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["sas-voice-*"],
+      "measurement_note": "Measured by one 2026-12-26 (UTC) PSP-3000 launch (boot 432, game context) of commit fd187908bd87, case sas-voice: 916 of 916 records, acceptance-eligible. One console. A straight line between two samples, volume and height as one factor rounded down, 21 samples of fade at a pause and at a second key-on, no fade at the end of a sound. The values are in docs/HARDWARE_ORACLE.md under PSP-SAS-012.",
       "group": "audio",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
@@ -9209,8 +9215,8 @@
     {
       "id": "PSP-VCODEC-001",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as the fixed-shape case 160 Media Engine boundary stream over synthetic AVC access units. No hardware run is cited.",
+      "hardware_evidence": "CAPTURED",
+      "evidence_note": "Built as the fixed-shape case 160 Media Engine boundary stream over synthetic AVC access units. Captured by one PSP-3000 launch on 2026-12-26 of commit a45e344a5fce, case vcodec-words, on boot 414 in the game context: 977 records, 96 PASS and 881 SKIP. The decoder refused the made-up pictures (0x80628001), so the run is not acceptance-eligible. docs/HARDWARE_ORACLE.md has the answers and words of the set-up calls.",
       "group": "media",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
@@ -9755,8 +9761,10 @@
     {
       "id": "PSP-HLE-LIBC-PTR-001",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 236 for #6094. Never run on a console; no hardware run is cited.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["libcptr-time", "libcptr-day", "libcptr-zone", "libcptr-module", "hle-libc-pointers-done"],
+      "measurement_note": "Measured by one 2026-12-28 (UTC) PSP-3000 launch (boot 451, XMB context) of commit ff69de1c469a, case hle-libc-pointers: 4 records and the done record, all PASS, acceptance-eligible. One console. All three calls take the address as it is, and the two clocks an uncached one too. For a kernel address sceKernelLibcTime returned 0 and sceKernelLibcGettimeofday 1, and neither wrote; sceKernelGetModuleIdByAddress returned 0x8002012e for the uncached and 0x800200d3 for both kernel addresses.",
       "group": "system",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
       "prx": "hle_libc_pointers.prx",
@@ -9780,7 +9788,7 @@
         6094
       ],
       "risk": "low; every address names the probe's own memory, so a call that takes a kernel address writes there; no NULL and no misaligned pointer but the recorded 0xDEADBEEF; bounded at 20 s",
-      "reset": "one PRX launch in the game context; PSPLink soft reset before the next launch"
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
       "id": "PSP-HLE-IO-SEEK-001",
@@ -9955,8 +9963,10 @@
     {
       "id": "PSP-CPU-COSTS-001",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 285. Memory, latencies, FPU and VFPU operations and cache calls, in CPU cycles at 222 and 333 MHz. No acceptance-eligible run is recorded.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["clock-*", "cost-222-*", "cost-333-*"],
+      "measurement_note": "Measured by one 2026-12-26 (UTC) PSP-3000 launch (boot 424, game context) of commit f152eb5391f2, case cpu-costs: 232 records and the done record, all PASS, acceptance-eligible. One console. 29 of the 110 rows stand clear of the readings' own noise at both clocks, among them a load that misses the data cache, 82 and 77 cycles; the others say nothing about their cost. docs/HARDWARE_ORACLE.md has the numbers.",
       "group": "cpu",
       "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
       "prx": "cpu_costs.prx",
@@ -10003,8 +10013,10 @@
     {
       "id": "PSP-WAIT-KINDS-001",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 288. How long delays with callbacks or a system clock, timed waits for an event flag, a message box and a thread's end, alarms and VTimer handlers take for 10 and 500 microseconds, and a semaphore round trip with and without a limit, at 222 and 333 MHz. No run is recorded.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["clock-*", "cost-222-*", "cost-333-*"],
+      "measurement_note": "Measured by one 2026-12-26 (UTC) PSP-3000 launch (boot 426, game context) of commit f80526efb170, case wait-kinds: 50 records and the done record, all PASS, acceptance-eligible. One console. With f the CPU clock in MHz, a delay of n microseconds, with callbacks or a system clock or without, took max(n, 200 + 1200/f) + 5600/f microseconds within 2. docs/HARDWARE_ORACLE.md has the numbers.",
       "group": "cpu",
       "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
       "prx": "wait_kinds.prx",
