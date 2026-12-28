@@ -85,10 +85,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - **Guest VRAM stays authoritative**: at every flush point (GE list END, framebuffer
   retarget, texture-from-VRAM, CLUT-from-VRAM, present, software fallback) the target
   is rendered and written back to guest VRAM + the software z-buffer in the native
-  format (16-bit round trip is lossless). Anything unsupported — clear-mode lines and
-  points, textured ones with mip levels, lines textured from the framebuffer they
-  draw — flushes and falls back to the software
-  rasterizer in correct order. Presentation/snapshot code is unchanged.
+  format (16-bit round trip is lossless). Lines and points with mip levels and lines
+  textured from their own framebuffer flush and fall back to the software rasterizer
+  in order. Presentation/snapshot code is unchanged.
 - A target is known by its address. When the GE draws at that address with another stride or format,
   as a glow pass draws its smaller 8888 copies over the 5650 back buffer several times a frame, the
   target is written back to guest VRAM, keeps its image and every Vulkan object made for it, and is

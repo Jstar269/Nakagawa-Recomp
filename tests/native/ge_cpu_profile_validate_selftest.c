@@ -3566,7 +3566,7 @@ static void test_ge_aa_lines_mode(int transform) {
 
 /* Which pixels a line or line strip draws (#3340): a segment draws pixel (x, y) when it leaves the
  * pixel's diamond |X - (x + 0.5)| + |Y - (y + 0.5)| < 1/2 past its start and strictly before its
- * end, exact ties broken as if the vertices sat an infinitesimal step toward +x and +y, and a strip
+ * end. Ties move both ends toward +y if longer in x, toward +x otherwise (#6057). A strip
  * draws each segment on its own, so a pixel two segments both leave is drawn twice. The rule was
  * fitted to and predicts every measured draw of PSP-GE-AALINE-001 (PSP-3000, system software 6.61;
  * #3340, issuecomment-7290360090 and issuecomment-7291340849), antialiased or not, through or
@@ -3643,6 +3643,96 @@ static const LinePixCase k_line_pix[] = {
       {37, 11, 1}, {45, 11, 1}, {38, 12, 1}, {46, 12, 1}, {38, 13, 1}, {46, 13, 1}, {38, 14, 1}, {46, 14, 1},
       {39, 15, 2}, {47, 15, 1}, {40, 16, 1}, {41, 16, 1}, {42, 16, 1}, {43, 16, 1}, {44, 16, 1}, {45, 16, 1},
       {47, 16, 1}, {46, 17, 1}, {47, 17, 1}}},
+    /* PSP-GE-EXACT-008, ln-thru-a/b and ln-xf-a/b (PSP-3000 6.61, boot 452), moved by (32, 2).
+     * X8 lists the rows of eight consecutive columns, Y8 the columns of eight consecutive rows. */
+#define X8(x,a,b,c,d,e,f,g,h) {x,a,1},{x+1,b,1},{x+2,c,1},{x+3,d,1},{x+4,e,1},{x+5,f,1},{x+6,g,1},{x+7,h,1}
+#define Y8(y,a,b,c,d,e,f,g,h) {a,y,1},{b,y+1,1},{c,y+2,1},{d,y+3,1},{e,y+4,1},{f,y+5,1},{g,y+6,1},{h,y+7,1}
+    {"ln00", 2, {{36.5, 6}, {44.5, 14}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"ln01", 2, {{44.5, 14}, {36.5, 6}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"ln02", 2, {{36, 6.5}, {44, 14.5}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"ln03", 2, {{44, 14.5}, {36, 6.5}}, 8, {X8(37,7,8,9,10,11,12,13,14)}},
+    {"ln04", 2, {{36.25, 5.75}, {44.25, 13.75}}, 8, {X8(36,5,6,7,8,9,10,11,12)}},
+    {"ln05", 2, {{44.25, 13.75}, {36.25, 5.75}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"ln06", 2, {{36.75, 6.25}, {44.75, 14.25}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"ln07", 2, {{44.75, 14.25}, {36.75, 6.25}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"ln08", 2, {{35.75, 6.25}, {43.75, 14.25}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"ln09", 2, {{43.75, 14.25}, {35.75, 6.25}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"ln10", 2, {{36.25, 6.75}, {44.25, 14.75}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"ln11", 2, {{44.25, 14.75}, {36.25, 6.75}}, 8, {X8(37,7,8,9,10,11,12,13,14)}},
+    {"ln12", 2, {{36.5, 6}, {42.25, 11.75}}, 5, {{37,6,1},{38,7,1},{39,8,1},{40,9,1},{41,10,1}}},
+    {"ln13", 2, {{42.25, 11.75}, {36.5, 6}}, 6, {{37,6,1},{38,7,1},{39,8,1},{40,9,1},{41,10,1},{42,11,1}}},
+    {"ln14", 2, {{36.5, 6}, {37, 6.5}}, 0, {{0,0,0}}},
+    {"ln15", 2, {{37, 6.5}, {36.5, 6}}, 1, {{37,6,1}}},
+    {"ln16", 2, {{44.5, 6}, {36.5, 14}}, 8, {X8(37,13,12,11,10,9,8,7,6)}},
+    {"ln17", 2, {{36.5, 14}, {44.5, 6}}, 8, {X8(37,13,12,11,10,9,8,7,6)}},
+    {"ln18", 2, {{44, 6.5}, {36, 14.5}}, 8, {X8(37,13,12,11,10,9,8,7,6)}},
+    {"ln19", 2, {{36, 14.5}, {44, 6.5}}, 8, {X8(36,14,13,12,11,10,9,8,7)}},
+    {"ln20", 2, {{44.25, 6.25}, {36.25, 14.25}}, 8, {X8(37,13,12,11,10,9,8,7,6)}},
+    {"ln21", 2, {{36.25, 14.25}, {44.25, 6.25}}, 8, {X8(36,14,13,12,11,10,9,8,7)}},
+    {"ln22", 2, {{44.75, 5.75}, {36.75, 13.75}}, 8, {X8(37,13,12,11,10,9,8,7,6)}},
+    {"ln23", 2, {{36.75, 13.75}, {44.75, 5.75}}, 8, {X8(37,13,12,11,10,9,8,7,6)}},
+    {"ln24", 2, {{43.75, 6.75}, {35.75, 14.75}}, 8, {X8(36,14,13,12,11,10,9,8,7)}},
+    {"ln25", 2, {{35.75, 14.75}, {43.75, 6.75}}, 8, {X8(36,14,13,12,11,10,9,8,7)}},
+    {"ln26", 2, {{44.5, 6}, {38.75, 11.75}}, 6, {{44,6,1},{43,7,1},{42,8,1},{41,9,1},{40,10,1},{39,11,1}}},
+    {"ln27", 2, {{38.75, 11.75}, {44.5, 6}}, 6, {{44,6,1},{43,7,1},{42,8,1},{41,9,1},{40,10,1},{39,11,1}}},
+    {"ln28", 2, {{44, 8.5}, {36, 8.5}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"ln29", 2, {{36, 8.5}, {44, 8.5}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"ln30", 2, {{44, 8.5}, {36, 11}}, 8, {X8(36,10,10,10,9,9,9,8,8)}},
+    {"ln31", 2, {{36, 11}, {44, 8.5}}, 8, {X8(36,10,10,10,9,9,9,8,8)}},
+    {"ln32", 2, {{44, 8.5}, {36, 6}}, 8, {X8(36,6,6,6,7,7,7,8,8)}},
+    {"ln33", 2, {{36, 6}, {44, 8.5}}, 8, {X8(36,6,6,6,7,7,7,8,8)}},
+    {"ln34", 2, {{38.5, 14}, {38.5, 6}}, 8, {Y8(6,38,38,38,38,38,38,38,38)}},
+    {"ln35", 2, {{38.5, 6}, {38.5, 14}}, 8, {Y8(6,38,38,38,38,38,38,38,38)}},
+    {"ln36", 2, {{44.25, 8.75}, {36, 8.75}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"ln37", 2, {{36, 8.75}, {44.25, 8.75}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"ln38", 2, {{38.25, 6.75}, {38.25, 15}}, 9, {{38,6,1},Y8(7,38,38,38,38,38,38,38,38)}},
+    {"ln39", 2, {{38.25, 15}, {38.25, 6.75}}, 8, {Y8(7,38,38,38,38,38,38,38,38)}},
+    {"ln40", 2, {{44.25, 8.75}, {36, 11}}, 8, {X8(36,10,10,10,10,9,9,9,8)}},
+    {"ln41", 2, {{36, 11}, {44.25, 8.75}}, 8, {X8(36,10,10,10,10,9,9,9,8)}},
+    {"ln42", 2, {{44.25, 8.75}, {36, 6.5}}, 8, {X8(36,6,6,7,7,7,8,8,8)}},
+    {"ln43", 2, {{36, 6.5}, {44.25, 8.75}}, 8, {X8(36,6,6,7,7,7,8,8,8)}},
+    {"ln44", 2, {{38.25, 6.75}, {41, 15}}, 9, {{38,6,1},Y8(7,38,38,39,39,39,40,40,40)}},
+    {"ln45", 2, {{41, 15}, {38.25, 6.75}}, 8, {Y8(7,38,38,39,39,39,40,40,40)}},
+    {"ln46", 2, {{36, 8.25}, {44.75, 8.25}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"ln47", 2, {{44.75, 8.25}, {36, 8.25}}, 9, {X8(36,8,8,8,8,8,8,8,8),{44,8,1}}},
+    {"ln48", 2, {{38.75, 15}, {38.75, 6.25}}, 9, {{38,6,1},Y8(7,38,38,38,38,38,38,38,38)}},
+    {"ln49", 2, {{38.75, 6.25}, {38.75, 15}}, 9, {{38,6,1},Y8(7,38,38,38,38,38,38,38,38)}},
+    {"ln50", 2, {{36, 6}, {44.75, 8.25}}, 8, {X8(36,6,6,6,6,7,7,7,7)}},
+    {"ln51", 2, {{44.75, 8.25}, {36, 6}}, 9, {X8(36,6,6,6,6,7,7,7,7),{44,8,1}}},
+    {"ln52", 2, {{36, 11}, {44.75, 8.25}}, 8, {X8(36,10,10,10,9,9,9,8,8)}},
+    {"ln53", 2, {{44.75, 8.25}, {36, 11}}, 9, {X8(36,10,10,10,9,9,9,8,8),{44,8,1}}},
+    {"ln54", 2, {{41, 15}, {38.75, 6.25}}, 9, {{38,6,1},Y8(7,39,39,39,39,40,40,40,40)}},
+    {"ln55", 2, {{38.75, 6.25}, {41, 15}}, 9, {{38,6,1},Y8(7,39,39,39,39,40,40,40,40)}},
+    {"ln56", 2, {{36.5, 6}, {44.5, 10}}, 8, {X8(36,6,6,7,7,8,8,9,9)}},
+    {"ln57", 2, {{44.5, 10}, {36.5, 6}}, 8, {X8(37,6,7,7,8,8,9,9,10)}},
+    {"ln58", 2, {{36.5, 6}, {44.5, 7}}, 8, {X8(36,6,6,6,6,6,6,6,6)}},
+    {"ln59", 2, {{44.5, 7}, {36.5, 6}}, 8, {X8(37,6,6,6,6,6,6,6,7)}},
+    {"ln60", 2, {{36.5, 6.5}, {44.5, 14.5}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"ln61", 2, {{44.5, 14.5}, {36.5, 6.5}}, 8, {X8(37,7,8,9,10,11,12,13,14)}},
+    {"ln62", 2, {{36, 6}, {44, 14}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"ln63", 2, {{44, 14}, {36, 6}}, 8, {X8(36,6,7,8,9,10,11,12,13)}},
+    {"strip00", 3, {{44, 8.5}, {40, 8.5}, {36, 8.5}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"strip01", 3, {{36, 8.5}, {40, 8.5}, {44, 8.5}}, 8, {X8(36,8,8,8,8,8,8,8,8)}},
+    {"strip02", 3, {{47, 8.75}, {44.25, 8.75}, {36, 8.75}}, 11, {X8(36,8,8,8,8,8,8,8,8),{44,8,1},{45,8,1},{46,8,1}}},
+    {"strip03", 3, {{36, 8.75}, {44.25, 8.75}, {47, 8.75}}, 11, {X8(36,8,8,8,8,8,8,8,8),{44,8,1},{45,8,1},{46,8,1}}},
+    {"strip04", 3, {{36, 8.25}, {44.75, 8.25}, {47, 8.25}}, 11, {X8(36,8,8,8,8,8,8,8,8),{44,8,1},{45,8,1},{46,8,1}}},
+    {"strip05", 3, {{47, 8.25}, {44.75, 8.25}, {36, 8.25}}, 11, {X8(36,8,8,8,8,8,8,8,8),{44,8,1},{45,8,1},{46,8,1}}},
+    {"strip06", 3, {{36.5, 6}, {40.5, 10}, {44.5, 14}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"strip07", 3, {{44.5, 14}, {40.5, 10}, {36.5, 6}}, 8, {X8(37,6,7,8,9,10,11,12,13)}},
+    {"strip08", 3, {{36.5, 6}, {40.5, 10}, {44.5, 6}}, 8, {X8(37,6,7,8,9,9,8,7,6)}},
+    {"strip09", 3, {{44.5, 6}, {40.5, 10}, {36.5, 6}}, 8, {X8(37,6,7,8,9,9,8,7,6)}},
+    {"strip10", 3, {{36, 6.5}, {40, 10.5}, {44, 6.5}}, 8, {X8(36,6,7,8,9,10,9,8,7)}},
+    {"strip11", 3, {{44, 6.5}, {40, 10.5}, {36, 6.5}}, 8, {X8(37,7,8,9,10,9,8,7,6)}},
+    {"strip12", 5, {{40.5, 5}, {45.5, 10}, {40.5, 15}, {35.5, 10}, {40.5, 5}}, 20,
+        {Y8(5,40,39,38,37,36,36,37,38),{39,13,1},{40,14,1},
+        Y8(5,41,42,43,44,45,45,44,43),{42,13,1},{41,14,1}}},
+    {"strip13", 5, {{40.5, 5}, {35.5, 10}, {40.5, 15}, {45.5, 10}, {40.5, 5}}, 20,
+        {Y8(5,40,39,38,37,36,36,37,38),{39,13,1},{40,14,1},
+        Y8(5,41,42,43,44,45,45,44,43),{42,13,1},{41,14,1}}},
+    {"strip14", 3, {{44.5, 14}, {40.5, 10}, {36.5, 14}}, 8, {X8(37,13,12,11,10,10,11,12,13)}},
+    {"strip15", 3, {{36.5, 14}, {40.5, 10}, {44.5, 14}}, 8, {X8(37,13,12,11,10,10,11,12,13)}},
+#undef X8
+#undef Y8
 };
 
 static void test_ge_line_pixels_mode(int transform, int aa) {
@@ -3664,7 +3754,8 @@ static void test_ge_line_pixels_mode(int transform, int aa) {
                  aa ? "aa" : "plain");
         aal_end(name);
         uint32_t once = 0u, twice = 0u;
-        for (int y = 0; y < 25; y++)
+        int failed = 0;
+        for (int y = 0; y < 25 && !failed; y++)
             for (int x = 30; x < 51; x++) {
                 int want = 0;
                 for (int i = 0; i < c->npx; i++)
@@ -3679,8 +3770,8 @@ static void test_ge_line_pixels_mode(int transform, int aa) {
                     expect(0, name, want == 0   ? "a pixel the segment never leaves the diamond of was drawn"
                                     : got == 0u ? "a pixel the segment leaves the diamond of was not drawn"
                                                 : "a pixel is not drawn as many times as the rule says");
-                    s_aal_transform = 0;
-                    return;
+                    failed = 1;
+                    break;
                 }
             }
     }
@@ -3706,16 +3797,35 @@ static int line_alone(const float v[4], int px[80][2]) {
     return n;
 }
 
-/* Lines that run exactly between two pixels (#5935), which the 1/16 grid makes common: every one is
- * drawn, and lines that share a corner leave no gap. The side such a line falls on is this project's
- * choice, not a PSP measurement (ge_line_draws). */
+/* Direct diamond intersection in x+y and x-y. For half-pixel endpoints at most 30 pixels
+ * apart, 1/1024 is smaller than any nonzero distance from a line to a diamond corner. */
+static int line_exits(const float v[4], int x, int y) {
+    const double dx = v[2] - v[0], dy = v[3] - v[1];
+    const int step_x = fabs(dx) <= fabs(dy);
+    const double ax = v[0] - x - 0.5 + (step_x ? 1.0 / 1024 : 0);
+    const double ay = v[1] - y - 0.5 + (step_x ? 0 : 1.0 / 1024);
+    double enter = 0, leave = 1;
+    for (int s = -1; s <= 1; s += 2) {
+        const double a = ax + s * ay, d = dx + s * dy;
+        if (d == 0) {
+            if (fabs(a) >= 0.5) return 0;
+        } else {
+            const double t0 = (-0.5 - a) / d, t1 = (0.5 - a) / d;
+            enter = fmax(enter, fmin(t0, t1));
+            leave = fmin(leave, fmax(t0, t1));
+        }
+    }
+    return enter < leave && leave < 1;
+}
+
+/* PSP-GE-EXACT-008 (#6057): lines between pixels and strips that share a corner. */
 static void test_ge_line_ties(void) {
     /* Start, end, and the first and last pixel of a line that draws one pixel per column or row. */
     static const struct { const char *name; float v[4]; int n, first[2], last[2]; } lines[] = {
         {"down-right between pixels", {10.5f, 10.0f, 50.5f, 50.0f}, 40, {11, 10}, {50, 49}},
         {"up-left between pixels", {50.5f, 50.0f, 10.5f, 10.0f}, 40, {50, 49}, {11, 10}},
         {"down-right, a half lower", {10.0f, 10.5f, 50.0f, 50.5f}, 40, {10, 10}, {49, 49}},
-        {"up-left, a half lower", {50.0f, 50.5f, 10.0f, 10.5f}, 41, {50, 50}, {10, 10}},
+        {"up-left, a half lower", {50.0f, 50.5f, 10.0f, 10.5f}, 40, {50, 50}, {11, 11}},
         {"up-right", {10.5f, 50.0f, 50.5f, 10.0f}, 40, {11, 49}, {50, 10}},
         {"down-left", {50.5f, 10.0f, 10.5f, 50.0f}, 40, {50, 10}, {11, 49}},
         {"on whole pixels", {10.0f, 10.0f, 50.0f, 50.0f}, 40, {10, 10}, {49, 49}},
@@ -3723,18 +3833,15 @@ static void test_ge_line_ties(void) {
         /* ln-long-back of PSP-GE-FAMILY-001 (#5718): a PSP leaves out the pixel whose left corner a
          * flat line starts on when it runs left. The far end lies off the screen there. */
         {"left from a pixel's left corner", {50.0f, 9.5f, 10.0f, 9.5f}, 40, {49, 9}, {10, 9}},
-        /* The same start at other slopes is taken to do the same, not measured. */
         {"left and down from a pixel's left corner", {12.0f, 6.5f, 4.0f, 9.0f}, 8, {11, 6}, {4, 8}},
         {"left and up from a pixel's left corner", {12.0f, 6.5f, 4.0f, 4.0f}, 8, {11, 6}, {4, 4}},
         {"up from a pixel's top corner", {9.5f, 50.0f, 9.5f, 10.0f}, 40, {9, 49}, {9, 10}},
-        /* Out across a lower left edge from a start on it, and up to an end on an upper right edge: not
-         * measured, and without the ninth pixel a strip with its corner there has a gap. */
-        {"left from a lower left edge", {12.25f, 6.75f, 4.0f, 6.75f}, 9, {12, 6}, {4, 6}},
+        {"left from a lower left edge", {12.25f, 6.75f, 4.0f, 6.75f}, 8, {11, 6}, {4, 6}},
         {"down from a lower left edge", {6.25f, 4.75f, 6.25f, 13.0f}, 9, {6, 4}, {6, 12}},
-        {"right to an upper right edge", {4.0f, 6.25f, 12.75f, 6.25f}, 9, {4, 6}, {12, 6}},
+        {"right to an upper right edge", {4.0f, 6.25f, 12.75f, 6.25f}, 8, {4, 6}, {11, 6}},
         {"up to an upper right edge", {6.75f, 13.0f, 6.75f, 4.25f}, 9, {6, 12}, {6, 4}},
     };
-    int px[80][2], before[80][2];
+    int px[80][2];
     char name[96];
     s_aal_transform = 0;
     for (size_t k = 0; k < sizeof lines / sizeof lines[0]; k++) {
@@ -3748,33 +3855,26 @@ static void test_ge_line_ties(void) {
         expect(ok, name, "the line does not draw its pixels");
     }
 
-    /* 1000 strips of four lines with their corners on halves of a pixel, half of them within 2 pixels
-     * of each other. A line next to one that draws nothing is held to the last pixel drawn. */
+    /* A joint can change the tie axis. In strip 904 the incoming diagonal ends inside (42,19)
+     * and the outgoing shallow line starts outside it. Check every pixel of all 4000 segments. */
     uint32_t seed = 5935u;
-    int gaps = 0;
+    int wrong = 0;
     for (int strip = 0; strip < 1000; strip++) {
         const uint32_t span = (strip & 1) ? 5u : 61u;
         float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        int nb = 0;
         for (int i = 0; i < 5; i++) {
             v[0] = v[2]; v[1] = v[3];
             seed = seed * 1664525u + 1013904223u; v[2] = 16.0f + 0.5f * (float)((seed >> 16) % span);
             seed = seed * 1664525u + 1013904223u; v[3] = 16.0f + 0.5f * (float)((seed >> 16) % span);
             if (i == 0) continue;
-            const int n = line_alone(v, px);
-            for (int j = 0; j < n; j++) {
-                const int *q = j ? px[j - 1] : nb ? before[nb - 1] : px[0];
-                if (abs(px[j][0] - q[0]) <= 1 && abs(px[j][1] - q[1]) <= 1) continue;
-                if (!gaps++)
-                    fprintf(stderr, "line_ties[strips]: strip %d line %d, (%.1f,%.1f) to (%.1f,%.1f): (%d,%d) follows "
-                                    "(%d,%d)\n", strip, i, (double)v[0], (double)v[1], (double)v[2], (double)v[3],
-                            px[j][0], px[j][1], q[0], q[1]);
-            }
-            if (n) { nb = n; memcpy(before, px, sizeof before); }
+            line_alone(v, px);
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 64; x++)
+                    if ((aal_px(x, y) != 0) != line_exits(v, x, y) && !wrong++)
+                        fprintf(stderr, "line_ties[strips]: strip %d line %d, wrong pixel (%d,%d)\n", strip, i, x, y);
         }
     }
-    if (gaps) fprintf(stderr, "line_ties[strips]: %d gaps\n", gaps);
-    expect(gaps == 0, "line_ties[strips]", "lines that share a corner leave a gap");
+    expect(wrong == 0, "line_ties[strips]", "strip pixels differ from diamond exits");
 
     /* Lines shorter than a tenth of a pixel, off the 1/16 grid: a pixel one draws is the one it lies in,
      * to within the 1/32 that rounding to the grid can move an end. */
@@ -4238,6 +4338,93 @@ static void test_ge_sprite_corner_orders(void) {
                     fprintf(stderr, "%s: pixel (%d,%d) reads %06x, recorded %06x\n", name, i & 1, i >> 1, got,
                             cases[k].want[i]);
                     expect(0, name, "the texture does not lie as a PSP lays it");
+                    break;
+                }
+            }
+        }
+    }
+    s_aal_transform = 0;
+}
+
+/* PSP-3000 6.61, boot 452, ge-exact-prims (#3249). Each row has one point and a four-pixel line. */
+static void test_ge_clear_prims(void) {
+    static const struct { unsigned bits; uint32_t rgba; } cases[] = {
+        {0, 0x33204060u}, {0x100, 0x3380C0A0u}, {0x200, 0x5A204060u}, {0x300, 0x5A80C0A0u},
+        {0x400, 0x33204060u}, {0x700, 0x5A80C0A0u}, {0x700, 0x5380C060u},   /* last masked */
+    };
+    aal_begin(0);
+    W(0x12, (7u << 2) | (2u << 7) | (1u << 23));
+    uint32_t at = WIDE_VERTS;
+    uint32_t v = depth_test_vertex(at, 0, 0, 0x1234, 0x33204060u);
+    v = depth_test_vertex(v, 8, 8, 0x1234, 0x33204060u);
+    W(0xD3, 0x701);
+    prim(6, 2, at);
+    aal_texture(AAL_WHITE, 4, 4, 0, 3);
+    W(0x21, 1); W(0x28, 1); W(0xE6, 0); W(0xE7, 1);
+    W(0x22, 1); W(0x23, 1); W(0x24, 1); W(0x27, 1);
+    W(0xDB, 0); W(0xDE, 0); W(0xDC, 0); W(0xDD, 1); W(0xD8, 0);   /* never, zero stencil on fail */
+    for (unsigned y = 0; y < sizeof cases / sizeof cases[0]; y++) {
+        if (y == 6) { W(0xE8, 0xFF); W(0xE9, 0x0F); }
+        W(0xD3, cases[y].bits | 1u);
+        at = v;
+        v = depth_test_vertex(v, 1, y, 0x5678, 0x5A80C0A0u);
+        prim(0, 1, at);
+        at = v;
+        v = depth_test_vertex(v, 3, y, 0x5678, 0x5A80C0A0u);
+        v = depth_test_vertex(v, 7, y, 0x5678, 0x5A80C0A0u);
+        prim(1, 2, at);
+    }
+    W(0xE8, 0); W(0xE9, 0); W(0xD3, 0x301);
+    at = v;
+    v = depth_test_vertex(v, 8, 0, 0, 0);
+    v = depth_test_vertex(v, 12, 0, 0, 0x80808080u);
+    depth_test_vertex(v, 8, 4, 0, 0);
+    prim(1, 2, at);
+    prim(3, 3, at);
+    W(0xD3, 0); W(0xE7, 0); W(0x23, 0); W(0x24, 0); W(0x27, 0); W(0x28, 0);
+    aal_end("clear_prims");
+    const uint16_t *z = ge_zbuf_ptr();
+    for (unsigned y = 0; y < sizeof cases / sizeof cases[0]; y++)
+        for (int x = 0; x < 8; x++) {
+            const int hit = x == 1 || (x >= 3 && x < 7);
+            expect(aal_px(x, y) == (hit ? cases[y].rgba : 0x33204060u), "clear_prims", "wrong colour or alpha");
+            expect(z && z[y * 512 + x] == (hit && (cases[y].bits & 0x400) ? 0x5678 : 0x1234),
+                   "clear_prims", "wrong depth");
+        }
+    expect(aal_px(11, 0) == 0x70707070u && aal_px(9, 1) == 0x30303030u, "clear_prims", "wrong smooth colour");
+}
+
+/* PSP-3000 6.61, boot 452, ge-exact-prims (#6088). Read both axes, including turned sprites. */
+static void test_ge_sprite_borders(void) {
+    static const struct { int texels, width, forward[30], mirror[30]; } cases[] = {
+        {20, 30, {0,0,1,2,2,3,4,4,5,6,6,7,8,8,9,10,10,11,12,12,13,14,14,15,16,16,17,18,18,19},
+                 {19,19,18,17,17,16,15,15,14,13,13,12,11,11,10,9,9,8,7,7,6,5,5,4,3,3,2,1,1,0}},
+        {4, 6, {0,0,1,2,2,3}, {3,3,2,1,1,0}},
+        {8, 12, {0,0,1,2,2,3,4,4,5,6,6,7}, {7,7,6,5,5,4,3,3,2,1,1,0}},
+        {16, 12, {0,1,3,4,5,7,8,9,11,12,13,15}, {15,14,12,11,10,8,7,6,4,3,2,0}},
+        {12, 14, {0,1,2,2,3,4,5,6,7,8,8,9,10,11}, {11,10,9,9,8,7,6,5,4,3,3,2,1,0}},
+        {8, 4, {1,3,5,7}, {7,5,3,1}},
+    };
+    aal_textures();
+    for (int mode = 0; mode < 8; mode++) {
+        s_aal_transform = mode & 1;
+        const int turn = mode & 2, back = mode & 4;
+        const float scale = s_aal_transform ? 1.0f / 512.0f : 1.0f;
+        for (unsigned k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+            const int w = cases[k].width, t = cases[k].texels;
+            aal_begin(0);
+            aal_texture(AAL_COORD, 9, 9, 0, 3);
+            aal_vtx(0, 7 * scale, (7 + t) * scale, 100 + (back ? w : 0), 10 + (turn ? w : 0));
+            aal_vtx(0, (7 + t) * scale, 7 * scale, 100 + (back ? 0 : w), 10 + (turn ? 0 : w));
+            prim(6, 2, WIDE_VERTS);
+            aal_end("sprite_borders");
+            for (int i = 0; i < w; i++) {
+                const int j = w - 1 - i, turned = !!turn != !!back;
+                const unsigned u = 7 + (turn ? cases[k].mirror : cases[k].forward)[turned ? j : i];
+                const unsigned v = 7 + (back ? cases[k].forward : cases[k].mirror)[turned ? i : j];
+                if ((aal_px(100 + i, 10 + j) & 0xFFFFu) != (u | (v << 8))) {
+                    fprintf(stderr, "sprite_borders: mode %d, %d on %d, pixel %d wants (%u,%u)\n", mode, t, w, i, u, v);
+                    expect(0, "sprite_borders", "wrong texel");
                     break;
                 }
             }
@@ -8022,6 +8209,8 @@ int main(int argc, char **argv) {
     test_ge_corner_extra_column();
     test_ge_corner_whole_pixels();
     test_ge_sprite_corner_orders();
+    test_ge_sprite_borders();
+    test_ge_clear_prims();
     test_ge_prim_continue();
     test_ge_prim_continue_nothing(0);
     test_ge_prim_continue_state();
