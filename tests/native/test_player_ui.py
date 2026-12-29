@@ -18104,6 +18104,31 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual({(frame["view"], frame["package_building"], frame["package_cancelled"])
                           for frame in after}, {("library", "0", "1")})
 
+    def test_remove_waits_for_the_disc_reader_of_a_canceled_build(self) -> None:
+        """#6154: after Cancel the disc's reader still waits for the drive and may write into the
+        folder that would go. The question says so and its Remove does nothing until the reader ends."""
+        laid_out = "WAIT_LAID_OUT=5000"
+        remove = (f"MOUSE_ON={self.REMOVE_CONFIRM}", *self.CLICK, "WAIT_MS=300")
+        run = self.next_ui_run(
+            "ready", (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", laid_out,
+                      "KEY_ESCAPE", "WAIT_MS=300", "KEY_RETURN", laid_out,
+                      f"MOUSE_ON={0x2021}", *self.CLICK,                    # the page's Rebuild
+                      "KEY_ESCAPE", "KEY_RIGHT", "KEY_RETURN", "WAIT_ONLY_MS=300",
+                      "KEY_RETURN", laid_out, "MOUSE_WHEEL=-8", "WAIT_MS=200", laid_out,
+                      f"MOUSE_ON={self.TITLE_REMOVE}", *self.CLICK, laid_out, *remove,
+                      "RELEASE_BUILD_DISC", "WAIT_ONLY_MS=700", *remove),
+            rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
+            env_extra={**self.HOLD_BUILD_DISC, "NK_UI_TEST_PAGE_TEXT": "1"})
+        held, _ = self.disc_check_frames(run)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        question = [frame for frame in frames if frame["next_route"] == self.ROUTE_REMOVE]
+        self.assertTrue(question, run["stdout"])
+        self.assertEqual({frame["games"] for frame in question}, {held[0]["games"]}, "nothing went")
+        waits = [catalog_text("BUILD_STOPPING") in text for text in self.page_texts(run, self.ROUTE_REMOVE)]
+        self.assertEqual([state for state, _ in itertools.groupby(waits)][-2:], [True, False], waits)
+        self.assertEqual(int(frames[-1]["games"]), int(held[0]["games"]) - 1, "the game went afterward")
+
     def test_queue_page_removes_a_game_whose_disc_is_checked(self) -> None:
         """#6154: nothing is built yet while the disc is checked, so the queue page still offers
         Remove for that game, and says what it waits for."""
