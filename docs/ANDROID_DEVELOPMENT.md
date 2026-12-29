@@ -79,14 +79,22 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 
 6. **Play and pause.** Hold your phone upright to put the picture above the controls.
    The game follows your screen rotation setting.
-   On the touch pad, L and R are above, the D-pad and stick on the left, the face buttons on the right, and
+   By default, L and R are above, the D-pad and stick on the left, the face buttons on the right, and
    Select and Start below. The stick starts where your thumb lands, on it or beside it, and comes along if the
    thumb slides past its edge.
    The touch pad hides when you connect a game controller, press one of its buttons or move its stick. Touch
    the screen to bring it back: the first touch only shows it, the next one presses. If the controller you are
    playing with disconnects, the game pauses; if you are playing by touch, it goes on.
-   In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it and stop its buttons from
+   In **Settings → Controls**, set **Touch pad** to **Off** to hide it and stop its buttons from
    responding to touch, for all games or just the game whose mapping you're editing.
+   Choose **Layout** to change that same mapping.
+   Tap **Sideways** or **Upright** to switch layouts.
+   Drag a button to move it.
+   Tap **Drag to move** to switch to **Drag to resize**, then drag up to grow or down to shrink.
+   With a keyboard or controller, use **Next button**, then choose a direction, **+** or **-**.
+   Changes save when you let go or take a step.
+   **Reset layout** restores just the view shown.
+   Pause stays fixed.
    When a game asks a question or shows its saves, tap the answer or the save. Drag a long list to see the rest.
    Music from another app stops while you play and comes back when you pause.
    To pause, tap the two bars between L and R, or beside L on a tablet. Android’s **Back** button or gesture
@@ -133,6 +141,19 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
      folder that contains `PARAM.SFO`. A real PSP doesn't read these files, so don't copy them over the saves on
      your PSP's Memory Stick ([Saves and a real PSP](SETUP.md#install-update-and-uninstall-windows)).
 
+## The first picture
+
+The window shows the N on the launcher's usual dark ground in either Android colour mode.
+Android 12 and later keep the system splash until SDL presents the first picture. A toolchain panel,
+a question or an error takes its place immediately. The library loads after the first picture.
+`ANDROID_START_MS` in logcat gives elapsed milliseconds from process start to Java ready, native
+main, window creation, first presentation and library loaded. The line appears once both the picture
+and the library are ready.
+
+The library keeps the name of a picked disc with its internal path. The launcher shows the name
+on the disc and game pages and when asking about removal. Older entries without a name say
+"Your disc" where a file is needed. Picking the disc again supplies its name.
+
 ## What runs where
 
 - **The launcher** is the player (`src/player/`), built as `libmain.so` and started by
@@ -154,7 +175,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   title asks the launcher for the locked descriptor over Binder before it loads any game code, and holds the stick
   until its process ends, even if Android ends the launcher's first (#3919). A title that gets no lock logs
   `STICK_HANDOFF_FAILED` and ends itself, and so does one that Android starts again without the launcher.
-- **A title's window** is always fullscreen on Android, whatever Settings > Fullscreen says
+- **A title's window** always requests fullscreen on Android. Settings omits Game fullscreen
   (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
   an edge shows them for a moment, over the game), and the window covers the whole display, the
@@ -172,7 +193,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   limit the touch pad only, not the picture.
 - **The launcher** uses the same immersive mode in Compact landscape. Swipe from an edge to show
   the bars. The launcher keeps the camera cutout clear and shows its own clock and battery.
-  Portrait keeps the system bars. Roomy landscape follows the launcher's Fullscreen setting.
+  Portrait keeps the system bars. Only Roomy landscape offers Launcher fullscreen.
 - **A title's runtime library** is the package's generated C compiled with the runtime for the
   device's ABI (`nk_add_title_runtime` in `CMakeLists.txt`). Packages are built on a PC by the
   ordinary route; the default APK contains no C compiler, Make or CPython, while
@@ -916,8 +937,10 @@ tags `nakagawa-title` and `nakagawa`, at the info level. The launcher also write
 earlier file aside as `player-output.1.txt` (up to `player-output.4.txt`), and a file that reaches
 1 MiB is set aside the same way. That file has every line even on a device whose firmware keeps
 no info lines in its system log. A title started from the launcher writes to the run log the
-launcher names in the same `logs` folder. A long run's log takes about 21 MiB of storage at most:
-its middle reads as zeros (#3750).
+launcher names in the same `logs` folder. In a long run, most of the middle reads as zeros (#3750).
+The first 1 MiB, last 16 MiB and up to 1,024 event blocks take about 21 MiB with 4 KiB blocks
+or 33 MiB with 16 KiB blocks. Up to 256 problem marks can add at most two blocks each (#6197).
+The Android pause menu does not offer marks yet.
 
 `adb install --abi arm64-v8a` installs the arm64 libraries instead, which an x86_64 Google APIs
 image runs through its ARM translation layer: a functional check of the arm64 build, not a
@@ -1235,6 +1258,47 @@ These are raw logs, not the launcher’s redacted report. They can include app p
 local and share only relevant lines after removing
 names, private paths, credentials and game-derived details. Do not attach app data, saves or full logs.
 
+### Compare launcher frame rates (#6182)
+
+On input, scrolling or a transition, the launcher asks for the highest rate at the display's
+current size before presenting the frame. It uses Android's default compatibility and asks
+again on a new surface. After three seconds with only waves or no motion, it asks for 0 Hz
+to let Android choose. A `Launcher rate` result of 0 means Android accepted the request.
+It does not tell us which rate the display used.
+
+Use one debug or release install. Keep the same display settings and library throughout.
+Start with requests off so there is no earlier request on the surface.
+
+```bash
+adb shell am force-stop io.github.jstar269.nakagawa
+adb shell setprop debug.nakagawa.launcher_frames log,noask
+adb logcat -v time -s nakagawa:I
+```
+
+1. Open the launcher. Record Android's FrameTimeline in Perfetto for each run.
+   Steer for 20 seconds, leave it alone for 10, then steer for 20.
+2. Press Home, return and steer for another 20 seconds. Check rotation or split screen too.
+3. Stop logcat with Ctrl+C. Run the commands below and repeat steps 1 and 2.
+
+```bash
+adb shell am force-stop io.github.jstar269.nakagawa
+adb shell setprop debug.nakagawa.launcher_frames log
+adb logcat -v time -s nakagawa:I
+```
+
+The launcher reads the property on its first frame and every two seconds while drawing.
+`log,noask` sends no requests, even to clear an earlier one. `log` keeps requests on.
+Each `Launcher frames` line covers about five seconds. Divide `presented` by elapsed
+seconds (`ms` divided by 1000). Compare the longest and median times in `SDL_RenderPresent`,
+total event wait and total CPU time making wave pixels, all in milliseconds. If
+`missing_samples` is nonzero, the timings are incomplete. `asked_hz=-1` means no request
+on this surface. Check the actual mode with `adb shell dumpsys display` during each phase.
+Keep the logs private. Stop logcat and restore normal requests with the frame log off.
+
+```bash
+adb shell 'setprop debug.nakagawa.launcher_frames ""'
+```
+
 ### What the game asks Android for (#4815, #4578)
 
 On Android the presenter makes two requests, neither of which needs a permission, and logs what the
@@ -1260,7 +1324,8 @@ system answered once per change (the `nakagawa-title` lines of the capture above
   as such a picture, so with Ace off it keeps 16.68 ms. Not known, because nothing here was measured
   on a device: what the longer period does to the clocks. A 30 FPS game that always needs more than
   16.68 ms keeps the shorter period, and a 60 FPS game that waits for the GPU can get the longer
-  one. The log says once whether the session was granted, and names each new period.
+  one. Some 30 FPS games may use more battery than they need.
+  The log says once whether the session was granted, and names each new period.
   The scheduler's own raise to high priority also says, once per thread, the nice value it got
   (`sched: the host granted high priority`).
 
@@ -1509,7 +1574,7 @@ checks the list below, where each one is asked for, and what a refusal leaves wo
 | `ACCESS_NETWORK_STATE` | **Settings > Updates**: whether the connection may charge for data (`AppUpdate.connectionMayCharge`), so **Download** asks first there | Never: granted at install | Not applicable; when Android can't say, **Download** asks |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `BuildService`, while a package build runs on the device | Never: granted at install | Not applicable |
 | `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when a build on the device starts (not on its later progress) | The build runs as before; Android lists the service in its task manager instead of showing the notification |
-| `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title`, and Online play's when its server is on the home network | Android 17 and later, at Local play's **TURN ON**, or Online play's for such a server | Local play or Online play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed; so do the Online play page and the page of a running game that hosts a room |
+| `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title`, and Online play's when its server is on the home network | Android 17 and later, at **Find rooms**, **Show room** or Local play's **TURN ON**, or Online play's for such a server | The card says Nearby devices is needed. Local play or Online play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed; so do the Online play page and the page of a running game that hosts a room |
 
 The sentence and Android's prompt come together: **Continue** shows the prompt, **Not now** shows nothing. One
 sentence shows at a time, and **Not now** (or closing the sentence) holds until the app is started again
@@ -1538,8 +1603,9 @@ build on Android (`title_page_can_build_here`), so nothing starts the service un
 [#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900) offers one.
 
 **Local play.** Local play opens plain TCP sockets by IPv4 address on the home network: the host binds the
-address its card names (`src/core/nk_adhoc_lan_host.c`) and the others connect to it by that address. It uses no
-Wi-Fi API, scan, broadcast or multicast. So it needs no `NEARBY_WIFI_DEVICES`, which Android requires only for
+address its card names (`src/core/nk_adhoc_lan_host.c`) and the others connect to it by that address.
+[Finding rooms](ONLINE_FEATURES.md#local-play) uses IPv4 UDP broadcast and unicast replies, without a
+Wi-Fi API, scan or multicast. So it needs no `NEARBY_WIFI_DEVICES`, which Android requires only for
 Wi-Fi APIs such as a local hotspot, Wi-Fi Direct, Wi-Fi Aware and scans, no `CHANGE_WIFI_MULTICAST_STATE`, and no
 location. On Android 11 to 16, `INTERNET` covers it. Android 17 adds
 [local network protection](https://developer.android.com/privacy-and-security/local-network-permission): for an
@@ -1603,6 +1669,12 @@ names, are not declared: nothing uses them yet, and vibration belongs with a rum
   the website's share card before v0.1.0).
 
 ## Limits
+
+The input row describes the default layout. The input profile also accepts `touch_sideways` and
+`touch_upright` in each mapping (#6169). Each entry holds the button number, its centre in thousandths
+of the safe pad area and its size as a percentage (60 to 150). Older builds ignore these lists and
+drop them if they save. The editor, drawing and touch input use `nk_touch_layout_zones` to fit each
+change around Pause. In portrait the pad area is below the picture.
 
 | Area | Status |
 | --- | --- |

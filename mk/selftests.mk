@@ -289,12 +289,12 @@ ace-selftest:
 
 # motion-match-selftest - the draw matcher of render-state motion (src/rt/motion_match.c, #2081):
 # anchors, reorder, spawn and despawn, rebuilds at a new address, ties, teleports and each
-# frame cut, on synthetic PRIM lists. Built from motion_match.c and its test alone (pure C).
+# frame cut, plus matrix interpolation (#1272) on synthetic scene records.
 native-core-tests: motion-match-selftest
 motion-match-selftest:
 	$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt \
 		-o $(BUILD_DIR)/motion_match_selftest$(EXE_EXT) tests/native/motion_match_selftest.c \
-		src/rt/motion_match.c -lm
+		src/rt/motion_match.c src/rt/ge_interp.c -lm
 	$(BUILD_DIR)/motion_match_selftest$(EXE_EXT)
 
 # motion-tap-selftest - the frame store, the bridge to the matcher and the in-between builder of

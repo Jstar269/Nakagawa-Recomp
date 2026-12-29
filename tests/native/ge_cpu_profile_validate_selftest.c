@@ -514,7 +514,7 @@ static void test_ge_vram_depth_bit13_absolute_xor(void) {
 }
 
 /* ---- Texture mip levels (#1373) ----
- * A through-mode sprite samples an 8x8 8888 texture whose levels 0-3 are one colour each,
+ * A through-mode sprite or triangle strip samples an 8x8 8888 texture whose levels 0-3 are one colour each,
  * so the colour drawn names the level the sampler chose. Level 1 stores its 4 texels per
  * row in a buffer 8 wide with magenta beyond them, which only a sampler ignoring that
  * level's own buffer width reaches. Levels 2 and 3 use buffer width 4: a linear texture's
@@ -545,15 +545,12 @@ static void mip_fill_texture(void) {
     }
 }
 
-/* Draw the texture (UV 0-8) onto a size x size sprite; return the one RGB colour the sprite
- * holds (framebuffer alpha is the stencil, which these draws leave alone), or 0 when it is
- * not uniform or the list did not end. */
-/* The route that submits the textured draw (#1373): PRIM, a BEZIER patch or immediate vertices.
- * Each reaches the sampler through its own entry in ge.c, and each must reach the mip-use count. */
-enum { MIP_ROUTE_PRIM, MIP_ROUTE_PATCH, MIP_ROUTE_IMMEDIATE };
+/* Each route into the sampler must reach the mip-use count (#1373). */
+enum { MIP_ROUTE_PRIM, MIP_ROUTE_STRIP, MIP_ROUTE_LARGE, MIP_ROUTE_PATCH, MIP_ROUTE_IMMEDIATE };
 
+/* Return the RGB colour of the size x size window, or 0 if it is not uniform. */
 static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_word,
-                               uint32_t min_filter, unsigned size) {
+                               uint32_t filter, unsigned size) {
     const float verts[10] = { 0.0f, 0.0f, (float)MIP_X, (float)MIP_Y, 0.0f,
                               8.0f, 8.0f, (float)(MIP_X + size), (float)(MIP_Y + size), 0.0f };
     memcpy(SR_HOST(MIP_VERTS), verts, sizeof verts);
@@ -577,7 +574,7 @@ static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_wor
     }
     W(0xC2, max_level << 16);               /* TEXMODE: highest level, unswizzled */
     W(0xC3, 3u);                            /* TEXFORMAT 8888 */
-    W(0xC6, min_filter);                    /* TEXFILTER, magnification nearest */
+    W(0xC6, filter);                        /* TEXFILTER */
     W(0xC7, 0u);                            /* TEXWRAP repeat */
     W(0xC8, level_word);                    /* TEXLEVEL */
     W(0xC9, 3u | 0x100u);                   /* TEXFUNC replace, RGBA */
@@ -606,21 +603,25 @@ static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_wor
         W(0xF7, (7u << 8) | 0xFFu | flags);                  /* second corner flushes the sprite */
     } else {
         W(0x12, 3u | (3u << 7) | (1u << 23));   /* float UV and position, through mode */
-        prim(6u, 2u, MIP_VERTS);
+        if (route == MIP_ROUTE_STRIP || route == MIP_ROUTE_LARGE) {
+            const float side = route == MIP_ROUTE_LARGE ? 6144.0f : (float)size;
+            const float x = MIP_X, y = MIP_Y;
+            const float strip[20] = { 0, 0, x, y, 0,         8, 0, x + side, y, 0,
+                                      0, 8, x, y + side, 0,  8, 8, x + side, y + side, 0 };
+            memcpy(SR_HOST(MIP_VERTS), strip, sizeof strip);
+            prim(4u, 4u, MIP_VERTS);
+        } else {
+            prim(6u, 2u, MIP_VERTS);
+        }
     }
     W(0x0C, 0u);
-    if (ge_run_list(MIP_LIST, 0) != 0) return 0u;
+    expect(ge_run_list(MIP_LIST, 0) == 0, "mip_draw", "list did not reach END");
     uint32_t first = MEM_R32(MIP_FB + (MIP_Y * 512u + MIP_X) * 4u) & 0x00FFFFFFu;
     for (unsigned y = 0; y < size; y++)
         for (unsigned x = 0; x < size; x++)
             if ((MEM_R32(MIP_FB + ((MIP_Y + y) * 512u + MIP_X + x) * 4u) & 0x00FFFFFFu) != first)
                 return 0u;
     return first;
-}
-
-static uint32_t mip_draw(uint32_t max_level, uint32_t level_word, uint32_t min_filter,
-                         unsigned size) {
-    return mip_draw_route(MIP_ROUTE_PRIM, max_level, level_word, min_filter, size);
 }
 
 /* ---- Sprites clamped to the scissor (#3407, path 5) ----
@@ -989,7 +990,7 @@ static void test_ge_texture_declared_size(void) {
     printf("TEXTURE_DECLARED_SIZE cases=%u\n", (unsigned)(sizeof cases / sizeof cases[0]));
 }
 
-static void test_ge_texture_mip_levels(void) {
+static void test_ge_texture_mip_levels(int route, const char *shape) {
     enum { RED = 0, GREEN = 1, BLUE = 2 };
     static const struct {
         const char *name;
@@ -1020,11 +1021,11 @@ static void test_ge_texture_mip_levels(void) {
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         uint32_t want = (cases[i].level >= 0 ? k_mip_color[cases[i].level] : 0x007F7Fu) & 0x00FFFFFFu;
         unsigned long mip_before = g_ge_mip_draws;
-        uint32_t got = mip_draw(cases[i].max_level, cases[i].level_word, cases[i].min_filter,
-                                cases[i].size);
+        uint32_t got = mip_draw_route(route, cases[i].max_level, cases[i].level_word,
+                                      cases[i].min_filter, cases[i].size);
         char detail[128];
-        snprintf(detail, sizeof detail, "sprite colour 0x%08" PRIx32 ", expected 0x%08" PRIx32,
-                 got, want);
+        snprintf(detail, sizeof detail, "%s colour 0x%08" PRIx32 ", expected 0x%08" PRIx32,
+                 shape, got, want);
         expect(got == want, cases[i].name, detail);
         /* The run's mip-use trace counts exactly the draws that sample levels: a mip filter and a
          * highest level above 0. It is the evidence that a title enables mipmapping (#1373). */
@@ -1033,7 +1034,33 @@ static void test_ge_texture_mip_levels(void) {
                  g_ge_mip_draws - mip_before, mip_expected);
         expect(g_ge_mip_draws - mip_before == mip_expected, "mip_use_trace", detail);
     }
-    printf("MIP cases=%u (software rasterizer)\n", (unsigned)(sizeof cases / sizeof cases[0]));
+    printf("MIP cases=%u (%s)\n", (unsigned)(sizeof cases / sizeof cases[0]), shape);
+}
+
+/* PSP-GE-MIP-001 uses solid colours. These checks preserve the software GE's filter
+ * choice and wide edges, neither of which that PSP recording measures. */
+static void test_ge_triangle_filters(void) {
+    static const uint32_t filters[] = { 0u, 0x101u, 1u, 0x100u };
+    static const unsigned sizes[] = { 5u, 16u };
+    uint32_t tile[4][16 * 16];
+    for (unsigned i = 0; i < 64u; i++)
+        MEM_W32(MIP_TEX + i * 4u, 0xFF000001u + i * 0x030201u);
+    for (unsigned s = 0; s < 2u; s++) {
+        const unsigned size = sizes[s], minified = size < 8u;
+        for (unsigned f = 0; f < 4u; f++) {
+            mip_draw_route(MIP_ROUTE_STRIP, 0u, 0u, filters[f], size);
+            for (unsigned i = 0; i < size * size; i++)
+                tile[f][i] = MEM_R32(MIP_FB + ((MIP_Y + i / size) * 512u + MIP_X + i % size) * 4u);
+        }
+        const size_t bytes = size * size * sizeof tile[0][0];
+        expect(memcmp(tile[0], tile[1], bytes) != 0, "triangle_filter", "nearest and linear look alike");
+        expect(memcmp(tile[2], tile[minified], bytes) == 0, "triangle_filter", "wrong minification filter");
+        expect(memcmp(tile[3], tile[!minified], bytes) == 0, "triangle_filter", "wrong magnification filter");
+    }
+    /* At the first corner the edge is nearly (6144 * 16)^2. The whole window
+     * samples texel (0, 0) unless the weight lost its high bits. */
+    expect(mip_draw_route(MIP_ROUTE_LARGE, 0u, 0u, 0u, 16u) == 1u,
+           "triangle_large", "wide edge changed the texel");
 }
 
 /* The span of a depth surface depends only on (base, stride) (#1296, #4664). Six surfaces asked for
@@ -7975,10 +8002,18 @@ static void bench_workload(const char *name, uint32_t list, uint32_t prims, uint
     free(samples);
 }
 
-static int bench_main(uint32_t rounds) {
+static void bench_frontend(uint32_t rounds, int wide);
+
+static int bench_main(uint32_t rounds, int frontend) {
     uint8_t *arena = (uint8_t *)calloc(0x0c000000u, 1);
     if (!arena) return 2;
     g_mem = arena + 0x08000000u;
+    if (frontend) {
+        bench_frontend(rounds, 0);
+        bench_frontend(rounds, 1);
+        free(arena);
+        return s_failures ? 1 : 0;
+    }
     build_lists();
     bench_build_list();
 #ifdef SR_FLIGHT_RECORDER_LINKED
@@ -8190,8 +8225,8 @@ static void vc_build_indices(void) {
     uint16_t q[96];
     unsigned n = vc_quads(1, 4, 2, 4, q);                  /* 32 triangles, 25 vertices */
     for (unsigned i = 0; i < n; i++) s_vc_u8_list[i] = (uint8_t)q[i];
-    /* u16: grid quads over vertices 0-31, then triangles over 256-282, whose slots are those
-     * of 0-26: a cache that ignored the address would hand back grid vertices. */
+    /* u16: grid quads over vertices 0-31, then triangles over 256-282, which share slots
+     * with the grid. A cache that ignored the address would hand back grid vertices. */
     n = vc_quads(0, 1, 0, 15, s_vc_u16_list);              /* 90 indices */
     for (unsigned j = 0; j < 12u; j++) {
         s_vc_u16_list[n++] = (uint16_t)(256u + j);
@@ -8833,7 +8868,15 @@ static void lw_bones(unsigned k) {
 }
 
 /* The skinned case's list at LW_LIST, its sub-lists and indices. */
-static void lw_build_skinned(void) {
+static void lw_build_skinned(int wide) {
+    /* In the wide layout the same second row is 256 vertices from the first.
+     * Both grids have 64 KiB each. Even the larger copy ends at 496 * 88 bytes. */
+    if (wide) {
+        memcpy(SR_HOST(VC_PLAIN + 256u * VC_PLAIN_STRIDE), SR_HOST(VC_PLAIN + 16u * VC_PLAIN_STRIDE),
+               240u * VC_PLAIN_STRIDE);
+        memcpy(SR_HOST(VC_SKIN + 256u * 2u * VC_SKIN_ONE), SR_HOST(VC_SKIN + 16u * 2u * VC_SKIN_ONE),
+               240u * 2u * VC_SKIN_ONE);
+    }
     s_pc = LW_VSUB;
     W(0x63, f24(-0.6f)); W(0x64, f24(0.4f)); W(0x65, f24(-1.5f));   /* light 0 position */
     W(0x93, 0x30C060);                                             /* light 1 diffuse */
@@ -8858,6 +8901,9 @@ static void lw_build_skinned(void) {
             uint16_t q[12];
             uint32_t ia = LW_INDICES + k * 32u;
             unsigned n = vc_quads(r, 1u, c, 2u, q);
+            if (wide)
+                for (unsigned i = 0; i < n; i++)
+                    if (q[i] >= (r + 1u) * 16u) q[i] += 240u;
             memcpy(SR_HOST(ia), q, n * 2u);
             W(0x12, (k % 2u ? VT_VC_SKIN : VT_VC_PLAIN) | VT_INDEX16);
             W(0x02, ia & 0xFFFFFFu);
@@ -8877,7 +8923,7 @@ static void lw_run_skinned(int window, int hooked, uint32_t *fb, uint16_t *zb, G
     env_set("SR_GE_LIST_WINDOW_DISABLE", window ? NULL : "1");
     ge_list_window_reload_env();
     vc_clear();
-    lw_build_skinned();   /* after the clear: its depth switch writes back the last surface */
+    lw_build_skinned(0);   /* after the clear: its depth switch writes back the last surface */
     if (hooked) ge_set_gpu_hooks(&hooks);
     unsigned long w0 = g_ge_list_vram_words, c0 = g_ge_list_vram_checks;
     expect(ge_run_list(LW_LIST, 0) == 0, "list_window[skinned]", "list did not reach END");
@@ -8888,7 +8934,7 @@ static void lw_run_skinned(int window, int hooked, uint32_t *fb, uint16_t *zb, G
     memcpy(state, ge_state_ptr(), sizeof *state);
 }
 
-static void test_ge_list_window_skinned(void) {
+static void test_ge_list_window_skinned(int strip_cache) {
     enum { PIXELS = 128 * 128 };
     uint32_t *fb = (uint32_t *)malloc((size_t)4u * PIXELS * 4u);
     uint16_t *zb = (uint16_t *)malloc((size_t)4u * PIXELS * 2u);
@@ -8933,6 +8979,20 @@ static void test_ge_list_window_skinned(void) {
                name, words[on], checks[on], checks[off], drawn, fb_diff + z_diff);
     }
     expect(s_lw_reads > 0u, "list_window[skinned-backend]", "the backend stand-in was never asked");
+    /* #6164. Each of 107 indexed draws has six distinct corners. With the rolling pair
+     * off, the vertex cache also sees each of the 53 strips of eight vertices. */
+    vc_clear();
+    lw_build_skinned(1);
+    unsigned long before = g_ge_vertex_cache_misses;
+    run_list(LW_LIST, "vertex[rows]");
+    unsigned long misses = g_ge_vertex_cache_misses - before;
+    unsigned limit = 107u * 6u + (strip_cache ? 0u : 53u * 8u);
+    char what[96];
+    snprintf(what, sizeof what, "%lu transforms for %u distinct corners", misses, limit);
+    expect(misses == limit, "vertex[rows]", what);
+    vc_snap(fb + PIXELS, zb + PIXELS);
+    expect(!memcmp(fb, fb + PIXELS, PIXELS * sizeof *fb) && !memcmp(zb, zb + PIXELS, PIXELS * sizeof *zb),
+           "vertex[rows]", "moving the second row changed colour or depth");
     free(fb); free(zb); free(state);
 }
 
@@ -9177,6 +9237,61 @@ static void test_ge_list_window_backend(void) {
     ge_list_window_reload_env();
 }
 
+/* #3267. The oracle is ge.c's scalar read path. A clear leaves depth in software.
+ * The backend stand-in owns just the last field and padding of the other vertex. */
+static void test_vertex_vram_reads(void) {
+    GeGpuHooks hooks = { .tri = hook_tri, .vram_read = lwb_vram_read,
+                         .vram_read_quiet = lwb_vram_quiet, .vram_pending = lwb_vram_pending };
+    for (int queued = 0; queued <= 1; queued++) {
+        const char *name = queued ? "vertex[queued-tail]" : "vertex[software-depth]";
+        uint32_t base = queued ? LWB_LIST : VC_ZB - 24u;
+        depth_test_vertex(base + 24u, 8, 8, 123, LW_RED);
+        vc_clear();
+        expect(raw_depth_word(base + 32u) == 123, name, "stale depth missing");
+        s_pc = VC_LIST;
+        W(0x10, 0x040000); W(0x12, VT_LW_SPRITE); W(0x23, 0);
+        prim(3, 3, base);
+        W(0x0C, 0);
+        s_hook_prims = 0;
+        ge_set_gpu_hooks(&hooks);
+        if (queued) {
+            s_lwb_word = base + 32u;
+            lwb_arm();
+        }
+        run_list(VC_LIST, name);
+        ge_set_gpu_hooks(NULL);
+        expect(s_hook_prims == 1 && s_hook_last_tri_c.z == (queued ? (float)LWB_FRESH : 0.0f),
+               name, "the vertex used stale depth");
+    }
+}
+
+/* Time 6400 small draws per round. Stop at the triangle hook, before rasterization. */
+static void bench_frontend(uint32_t rounds, int wide) {
+    GeGpuHooks hooks = { .tri = hook_tri };
+    configure(NULL, NULL, NULL, NULL);
+    if (!wide) vc_fill();
+    vc_clear();
+    lw_build_skinned(wide);
+    ge_set_gpu_hooks(&hooks);
+    s_hook_prims = 0;
+    run_list(LW_LIST, "frontend");
+    unsigned triangles = s_hook_prims;
+    expect(triangles >= 600, "frontend", "too few triangles reached the hook");
+    for (uint32_t r = 0; r < rounds; r++) {
+        s_hook_prims = 0;
+        unsigned long checks = g_ge_list_vram_checks;
+        uint64_t start = bench_now_ns();
+        for (unsigned i = 0; i < BENCH_RUNS_PER_ROUND; i++) run_list(LW_LIST, "frontend");
+        uint64_t elapsed = bench_now_ns() - start;
+        expect(s_hook_prims == triangles * BENCH_RUNS_PER_ROUND, "frontend", "triangle count changed");
+        expect(g_ge_list_vram_checks - checks <= 200u * BENCH_RUNS_PER_ROUND,
+               "frontend", "more than 200 list checks per 160 draws");
+        printf("GE_FRONTEND stride=%d draws=%u triangles=%u ns=%" PRIu64 "\n",
+               wide ? 256 : 16, 160u * BENCH_RUNS_PER_ROUND, s_hook_prims, elapsed);
+    }
+    ge_set_gpu_hooks(NULL);
+}
+
 static void test_ge_vertex_cache_benchmark(void) {
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !*tmp) tmp = getenv("TEMP");
@@ -9227,13 +9342,13 @@ static void test_ge_vertex_cache_benchmark(void) {
 
 int main(int argc, char **argv) {
     int strip_cache = 1;
-    if (argc == 3 && strcmp(argv[1], "--bench") == 0) {
+    if (argc == 3 && (!strcmp(argv[1], "--bench") || !strcmp(argv[1], "--frontend"))) {
         long rounds = strtol(argv[2], NULL, 10);
         if (rounds < 1 || rounds > 100000) {
-            fprintf(stderr, "usage: %s --bench ROUNDS (1 to 100000)\n", argv[0]);
+            fprintf(stderr, "usage: %s --bench|--frontend ROUNDS (1 to 100000)\n", argv[0]);
             return 2;
         }
-        return bench_main((uint32_t)rounds);
+        return bench_main((uint32_t)rounds, !strcmp(argv[1], "--frontend"));
     }
     /* The scenes below run with the vertex cache as the arguments set it, never as the caller's
      * environment left it, so each Makefile run covers the leg it names (the third run passes
@@ -9262,7 +9377,9 @@ int main(int argc, char **argv) {
     test_ge_zbuf_span_bounds_cache();
     test_ge_projected_texture();
     test_ge_texture_declared_size();
-    test_ge_texture_mip_levels();
+    test_ge_texture_mip_levels(MIP_ROUTE_PRIM, "sprite");
+    test_ge_texture_mip_levels(MIP_ROUTE_STRIP, "triangles");
+    test_ge_triangle_filters();
     test_ge_mip_use_trace_routes();
     test_ge_sprite_scissor_clamp();
     test_ge_matrix_cursors();
@@ -9444,9 +9561,10 @@ int main(int argc, char **argv) {
         test_ge_vram_capture(dir);
     }
     test_ge_motion_tap();
-    test_ge_list_window_skinned();
+    test_ge_list_window_skinned(strip_cache);
     test_ge_list_window_depth();
     test_ge_list_window_backend();
+    test_vertex_vram_reads();
     test_ge_vertex_cache_benchmark();
     test_ge_zbuf_installed_span();
     test_ge_zbuf_row_runs();

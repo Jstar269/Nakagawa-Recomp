@@ -4992,6 +4992,12 @@ static long long tri_corner16(float v, float rw) {
     return (long long)ge_corner16(v, rw);
 }
 
+/* ARM11 can convert a 32-bit edge to float without a library call. */
+static inline float edge_to_float(long long e) {
+    const int32_t narrow = (int32_t)e;
+    return narrow == e ? (float)narrow : (float)e;
+}
+
 /* One triangle into the current target, or, during a wing pass (s_wing), into that wing
  * canvas: a host-only draw, so it charges no GE time and leaves guest depth alone. */
 static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
@@ -5120,8 +5126,14 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
      * slope mode reads that q too. A per-fragment, perspective-correct footprint does not
      * match those two cells. A projected coordinate (GeVtx.proj) was not measured: the automatic
      * mode takes what its u and v are divided by, q/w, and the slope mode keeps 1/w. */
+    /* Only automatic and slope modes read the span. Without mip levels, shade()
+     * needs the footprint only to choose between different filters. */
+    const int mip = textured && ge_tex_mip_active(&ge);
+    const int auto_lod = mip && ge.tex_level_mode == 0u;
+    const int use_span = auto_lod || (mip && ge.tex_level_mode == 2u);
+    const int use_footprint = textured && !mip && (ge.tex_filter & 1u) != ((ge.tex_filter >> 8) & 1u);
     int lod_rho16 = 0;
-    if (textured)
+    if (auto_lod)
         lod_rho16 = ge_lod_log16(ge_tri_lod_rho(w0_dx, w1_dx, w0_dy, w1_dy, iu_ac, iu_bc, iv_ac, iv_bc));
     long long px0 = (long long)minx*16 + 8, py0 = (long long)miny*16 + 8;
     long long e0r = dx0*(py0-ay)  - dy0*(px0-ax);
@@ -5133,11 +5145,11 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
         int span_x = -1, span_ref = 0;   /* raster_tri_lod_span, per row */
         for (int x=minx; x<=maxx; x++, e0-=dy0*16, e1-=dy1*16, e2-=dy2*16) {
             if ((e0+bias0) < 0 || (e1+bias1) < 0 || (e2+bias2) < 0) continue;
-            if ((x & ~3) != span_x) {
+            if (use_span && (x & ~3) != span_x) {
                 span_x = x & ~3;
                 span_ref = x > span_x + 1 ? x : span_x + 1;
             }
-            float w0f = (float)e1*inv, w1f = (float)e2*inv;
+            float w0f = edge_to_float(e1)*inv, w1f = edge_to_float(e2)*inv;
             AT_PIX(irw, rw); AT_PIX(iz, z); AT_PIX(ifog, fog);
             if (!zrange_ok(iz, persp)) { if (s_stat_on > 0) s_stat.zrange++; continue; }
 
@@ -5164,39 +5176,49 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
             float rho2 = 0.0f, lod_q = irw;
             int auto16 = 0;
             if (textured) {
-                long long d = (long long)(span_ref - x);
-                float rw0 = (float)(e1 - dy1 * 16 * d) * inv, rw1 = (float)(e2 - dy2 * 16 * d) * inv;
-                lod_q = VC->rw + rw0 * irw_ac + rw1 * irw_bc;
-                const float lod_div = proj ? div_c + rw0 * div_ac + rw1 * div_bc : lod_q;
                 const float idiv = div_c + w0f * div_ac + w1f * div_bc;
                 /* A pixel behind the projection takes one texel, below. That is asked of the pixel: the
                  * reference pixel can lie outside a thin triangle, and behind, for a pixel in front. */
-                auto16 = proj && !(idiv > 0.0f) ? ge_lod_log16(0.0f) : lod_rho16 - ge_lod_log16(lod_div);
+                const int behind = proj && !(idiv > 0.0f);
+                if (use_span) {
+                    long long d = (long long)(span_ref - x);
+                    float rw0 = edge_to_float(e1 - dy1 * 16 * d) * inv;
+                    float rw1 = edge_to_float(e2 - dy2 * 16 * d) * inv;
+                    lod_q = VC->rw + rw0 * irw_ac + rw1 * irw_bc;
+                    if (auto_lod) {
+                        const float lod_div = proj ? div_c + rw0 * div_ac + rw1 * div_bc : lod_q;
+                        auto16 = behind ? ge_lod_log16(0.0f) : lod_rho16 - ge_lod_log16(lod_div);
+                    }
+                }
                 AT_PIX(iu, u); AT_PIX(iv, v);
-                float iu_dx = w0_dx * iu_ac + w1_dx * iu_bc;
-                float iv_dx = w0_dx * iv_ac + w1_dx * iv_bc;
-                float iu_dy = w0_dy * iu_ac + w1_dy * iu_bc;
-                float iv_dy = w0_dy * iv_ac + w1_dy * iv_bc;
-                if (proj && !(idiv > 0.0f)) {   /* behind the projection: one texel, no footprint */
+                float inv_rw = 1.0f;
+                if (behind) {
                     ge_tex_divide(1, idiv, ge.tex_w, ge.tex_h, &u, &fv);
-                    iu_dx = iv_dx = iu_dy = iv_dy = 0.0f;
                 } else if (persp) {
-                    float inv_rw = (idiv != 0.0f) ? 1.0f / idiv : 1.0f;
-                    float irw_dx = w0_dx * div_ac + w1_dx * div_bc;
-                    float irw_dy = w0_dy * div_ac + w1_dy * div_bc;
+                    if (idiv != 0.0f) inv_rw = 1.0f / idiv;
                     u = iu * inv_rw; fv = iv * inv_rw;
-                    iu_dx = (iu_dx - u * irw_dx) * inv_rw;
-                    iv_dx = (iv_dx - fv * irw_dx) * inv_rw;
-                    iu_dy = (iu_dy - u * irw_dy) * inv_rw;
-                    iv_dy = (iv_dy - fv * irw_dy) * inv_rw;
                 } else { u = iu; fv = iv; }
+                if (use_footprint && !behind) {
+                    float iu_dx = w0_dx * iu_ac + w1_dx * iu_bc;
+                    float iv_dx = w0_dx * iv_ac + w1_dx * iv_bc;
+                    float iu_dy = w0_dy * iu_ac + w1_dy * iu_bc;
+                    float iv_dy = w0_dy * iv_ac + w1_dy * iv_bc;
+                    if (persp) {
+                        float irw_dx = w0_dx * div_ac + w1_dx * div_bc;
+                        float irw_dy = w0_dy * div_ac + w1_dy * div_bc;
+                        iu_dx = (iu_dx - u * irw_dx) * inv_rw;
+                        iv_dx = (iv_dx - fv * irw_dx) * inv_rw;
+                        iu_dy = (iu_dy - u * irw_dy) * inv_rw;
+                        iv_dy = (iv_dy - fv * irw_dy) * inv_rw;
+                    }
+                    rho2 = tex_footprint_rho2(iu_dx, iv_dx, iu_dy, iv_dy);
+                }
                 if (uvq_on) ge_uvq_at(&uvq, x * 16ll + 8, y * 16ll + 8, &u, &fv);
                 /* Cut towards zero before the sampler rounds down (case 289, ge_shared.h GePlane). */
                 if (!proj) {
                     u = truncf(u * 16.0f) * (1.0f / 16.0f);
                     fv = truncf(fv * 16.0f) * (1.0f / 16.0f);
                 }
-                rho2 = tex_footprint_rho2(iu_dx, iv_dx, iu_dy, iv_dy);
             }
             uint32_t hl = C->highlight;
             if (gouraud && hl_varies) {
@@ -5479,7 +5501,8 @@ static void draw_point_vtx(const Vtx *A, int persp) {
 /* ---- 3D T&L pipeline ---- */
 
 /* Multiply 4×3 column-major matrix by vec3. Returns vec3. (World/View transforms) */
-static void mat43_mul(const float *m, float ix, float iy, float iz, float *ox, float *oy, float *oz) {
+static inline __attribute__((always_inline))
+void mat43_mul(const float *m, float ix, float iy, float iz, float *ox, float *oy, float *oz) {
     *ox = m[0]*ix + m[3]*iy + m[6]*iz + m[9];
     *oy = m[1]*ix + m[4]*iy + m[7]*iz + m[10];
     *oz = m[2]*ix + m[5]*iy + m[8]*iz + m[11];
@@ -5493,7 +5516,8 @@ static void mat33_mul(const float *m, float ix, float iy, float iz, float *ox, f
 }
 
 /* Multiply 4×4 column-major matrix by vec3, returning vec4 (clip space). (Proj transform) */
-static void mat44_mul(const float *m, float ix, float iy, float iz, float *ox, float *oy, float *oz, float *ow) {
+static inline __attribute__((always_inline))
+void mat44_mul(const float *m, float ix, float iy, float iz, float *ox, float *oy, float *oz, float *ow) {
     *ox = m[0]*ix + m[4]*iy + m[8]*iz  + m[12];
     *oy = m[1]*ix + m[5]*iy + m[9]*iz  + m[13];
     *oz = m[2]*ix + m[6]*iy + m[10]*iz + m[14];
@@ -5603,9 +5627,12 @@ static const LightConsts *light_consts(void) {
     for (int k = 0; k < 3; k++) lc->eye[k] = ge.view[3 * k + 2];
     lc->spec_exp = light_exponent(ge.spec_coef);
     lc->separate = separate_highlight();
+    /* Only the optional T&L upload needs the registers of disabled lights. */
+    const int upload = s_gpu && s_gpu->tnl_prim && ge_tnl_enabled();
     for (int i = 0; i < 4; i++) {
         LightConst *l = &lc->light[i];
         l->on = ge.light_on[i] != 0;
+        if (!l->on && !upload) continue;
         l->comp = (int)(ge.light_type[i] & 3);
         l->type = (int)((ge.light_type[i] >> 8) & 3);
         float lx = ge.light_pos[i][0], ly = ge.light_pos[i][1], lz = ge.light_pos[i][2];
@@ -5614,7 +5641,13 @@ static const LightConsts *light_consts(void) {
             if (d > 0.0f) { lx/=d; ly/=d; lz/=d; }
         }
         l->lx = lx; l->ly = ly; l->lz = lz;
+        for (int ch = 0; ch < 3; ch++) {
+            l->acol[ch] = c8f(ge.light_acol[i], ch);
+            l->dcol[ch] = c8f(ge.light_dcol[i], ch);
+            l->scol[ch] = c8f(ge.light_scol[i], ch);
+        }
         l->spot = l->type == 2;
+        if (!l->spot && !upload) continue;
         float dd = 0.0f;
         for (int k = 0; k < 3; k++) {
             l->dir[k] = light_finite(ge.light_dir[i][k], 1e18f);
@@ -5626,11 +5659,6 @@ static const LightConsts *light_consts(void) {
         /* Compared with a cosine, so everything past 2 acts alike. */
         const float cut = light_finite(ge.light_spot_cut[i], 2.0f);
         l->spot_cut = cut < -2.0f ? -2.0f : cut > 2.0f ? 2.0f : cut;
-        for (int ch = 0; ch < 3; ch++) {
-            l->acol[ch] = c8f(ge.light_acol[i], ch);
-            l->dcol[ch] = c8f(ge.light_dcol[i], ch);
-            l->scol[ch] = c8f(ge.light_scol[i], ch);
-        }
     }
     lc->serial = s_ge_state_serial;
     lc->valid = 1;
@@ -6087,9 +6115,9 @@ static void transform_vtx_clip(uint32_t addr, const VFmt *vf, CVtx *o) {
  * outside the miss's fetch/decode sample.
  *
  * The table is direct mapped and keyed by the vertex address alone: an entry hits only when its
- * full address matches and it was written in the current draw. The slot is the vertex index's
- * low bits (within one draw, vertex base and stride are fixed, so the index is a function of the
- * address). Each draw takes a new epoch, so no entry survives into the next draw, even at the
+ * full address matches and it was written in the current draw. Fold the next four index bits
+ * into the slot so short runs 256 vertices apart do not evict one another.
+ * Each draw takes a new epoch, so no entry survives into the next draw, even at the
  * same address. SR_GE_VERTEX_CACHE_DISABLE (nonzero) turns the cache off.
  *
  * SR_GE_VERTEX_CACHE_MUTANT (ge-vertex-cache-mutants only; never in a product build) breaks
@@ -6186,7 +6214,8 @@ static void transform_vtx_clip_cached(uint32_t vbase, uint32_t ibase, int idxfmt
         transform_vtx_clip(addr, vf, o);
         return;
     }
-    GeVertexCacheEntry *e = &s_vertex_cache[vi & (GE_VERTEX_CACHE_ENTRIES - 1u)];
+    uint32_t slot = vi ^ ((vi >> 8) << 4);
+    GeVertexCacheEntry *e = &s_vertex_cache[slot & (GE_VERTEX_CACHE_ENTRIES - 1u)];
     if (e->epoch == s_vertex_cache_epoch
 #if SR_GE_VERTEX_CACHE_MUTANT != 2
         && e->addr == addr
@@ -6220,8 +6249,8 @@ static void transform_vtx_clip_cached(uint32_t vbase, uint32_t ibase, int idxfmt
 #define NEAR_W FLT_MIN
 
 /* Perspective divide + viewport: clip-space vertex (cw past NEAR_W, of either sign) -> screen
- * vertex. */
-static void project_cvtx(const CVtx *c, Vtx *o) {
+ * vertex. Inline so corners and line ends discard the x and y they replace. */
+static inline __attribute__((always_inline)) void project_cvtx(const CVtx *c, Vtx *o) {
     float inv_w = 1.0f / c->cw;
     float ndcx = c->cx * inv_w, ndcy = c->cy * inv_w;
 
@@ -9138,11 +9167,8 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
         prim_transform_clip_cached(cx, 0, &strip_prev[0]);
         prim_transform_clip_cached(cx, 1, &strip_prev[1]);
     }
-    for (int i = 2; i < count; i++) {
-        int i0, i1, i2;
-        if      (type == 3) { if (i%3!=2) continue; i0=i-2; i1=i-1; i2=i; }
-        else if (type == 4) { i0=i-2; i1=i-1; i2=i; }
-        else                { i0=0;   i1=i-1; i2=i; }
+    for (int i = 2; i < count; i += type == 3 ? 3 : 1) {
+        int i0 = type == 5 ? 0 : i - 2, i1 = i - 1, i2 = i;
         int tri_profile_slot = primitive_profile_claim_triangle();
         CVtx cv[3], cl[4];
         if (cache_strip) {
@@ -9194,9 +9220,11 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
             else if (zp >= 3 || zn >= 3) dec = D_ZSAME;
         }
         if (dec == D_DRAW && !whole) {
-            if (clip_d_nearz(&cv[0]) >= 0.0f && clip_d_nearz(&cv[1]) >= 0.0f && clip_d_nearz(&cv[2]) >= 0.0f) {
+            int inside = (clip_d_nearz(&cv[0]) >= 0.0f) + (clip_d_nearz(&cv[1]) >= 0.0f) +
+                         (clip_d_nearz(&cv[2]) >= 0.0f);
+            if (inside == 3) {
                 if (!tri_projectable(cv)) dec = D_CWLOW;
-            } else if (clip_d_nearz(&cv[0]) < 0.0f && clip_d_nearz(&cv[1]) < 0.0f && clip_d_nearz(&cv[2]) < 0.0f) {
+            } else if (!inside) {
                 dec = D_NEARALL;
             } else {
                 dec = D_CLIP;   /* crosses the z >= -w plane: clip and fan */
@@ -10872,6 +10900,10 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
         sig=sig*1000003ul+op;
         switch (cmd) {
             case GE_NOP: case 0xFF: break;   /* 0xFF = GE_CMD_NOP_FF (padding, PPSSPP) */
+            /* Long runs of matrix words need only the matrix handler. */
+            case 0x2B: case GE_WORLDMATRIXDATA: case GE_VIEWMATRIXDATA: case GE_PROJMATRIXDATA:
+                if (!ge_cmd_matrices_viewport(cmd, data)) ge_note_unhandled_cmd(cmd, op);
+                break;
             /* Immediate-mode vertex registers. Only VAP submits; the other nine
              * commands update the registers consumed by the next VAP. */
             case GE_VSCX: case GE_VSCY: case GE_VSCZ:

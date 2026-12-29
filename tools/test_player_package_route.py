@@ -2763,17 +2763,20 @@ class TestPlayerPackageRoute(unittest.TestCase):
         """A build --prepare starts and that fails stops with code 4, naming the stage it
         stopped at and its log, with no package and no PASS line (#3183 review, #3299)."""
         self.skip_if_toolchain_unavailable()
-        failure_message = "Synthetic build failure for --prepare exit-4 test."
+        disc = self.showcase_disc("showcase-build.iso")
+        for stage in ("preflight", "extract", "compile", "package"):
+            with self.subTest(stage=stage):
+                self.check_prepare_failure(disc, stage)
+
+    def check_prepare_failure(self, disc: Path, stage: str) -> None:
+        failure_message = f"The test build failed during {stage}."
         failing_root = write_failing_prepare_cli(
-            self.root / "failing-prepare-install",
-            stage="compile",
+            self.root / f"failing-prepare-{stage}",
+            stage=stage,
             exit_code=7,
             message=failure_message,
         )
-        completed = self.run_prepare_build(
-            self.showcase_disc("showcase-build.iso"),
-            install_root=failing_root,
-        )
+        completed = self.run_prepare_build(disc, install_root=failing_root)
         output = completed.stdout + completed.stderr
         self.assertEqual(completed.returncode, 4, output)
         self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
@@ -2782,10 +2785,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
                            r"stage=(\S+) exit=(-?\d+)$", completed.stdout, re.M)
         self.assertIsNotNone(failed, output)
         assert failed is not None
-        self.assertEqual(failed.group(1), "compile", output)
+        self.assertEqual(failed.group(1), stage, output)
         self.assertEqual(failed.group(2), "7", output)
-        self.assertIn("[PLAYER] The build stopped", completed.stderr)
-        self.assertIn(failure_message, completed.stderr)
+        self.assertIn(f"[PLAYER] The build stopped: {failure_message}", completed.stderr)
         self.assertIn("Its log: ", completed.stderr)
         self.assertNotIn("PREPARE_RESULT status=PASS", completed.stdout)
         self.assert_prepare_progress(completed.stdout)
@@ -4033,6 +4035,76 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertGreater(len(frames), 1)
         self.assertIn(FRAMES - 1, frames)
         self.assertEqual(tracked_status(), before)
+
+    def test_rebuild_with_play_discoveries(self):
+        """Project dispatch contract (docs/ARCHITECTURE.md) and code_capture_selftest.c."""
+        if sys.platform.startswith("linux"):
+            self.build_route_binaries()
+        else:
+            self.skip_if_toolchain_unavailable()
+        # Branch over an interior leaf, call it indirectly, then install jr ra in RAM.
+        # Replace the GE import with sceKernelIcacheInvalidateAll (hle_cache_dma.c).
+        guest = bytearray(self.executable_bytes)
+        layout = display_smoke_generator
+        struct.pack_into("<16s", guest, layout.DATA_FILE_OFFSET + layout.GE_LIBRARY_NAME_OFFSET, b"UtilsForUser")
+        struct.pack_into("<I", guest, layout.DATA_FILE_OFFSET + layout.GE_NID_TABLE_OFFSET, 0x920F104A)
+        struct.pack_into("<15I", guest, layout.TEXT_FILE_OFFSET + 8,
+                         0x10000004, 0xAFB00018, 0x0000000D, 0x03E00008, 0,
+                         0x3C080881, 0x39080014, 0x0100F809, 0x3C0903E0, 0x35290008,
+                         0x3C1009C1, layout._j(3, DISPLAY_SMOKE_BASE + layout.GE_LIST_ENQUEUE_STUB),
+                         0xAE090000, 0x0200F809, 0x00008021)
+        create_test_iso_with_modules(self.iso_path, bytes(guest), sysdir_modules={},
+                                     usrdir_modules={"fixture.prx": self.module_bytes}, disc_id=DISC_ID)
+        self.stage_library(self.user_root, self.manifest, self.iso_path, bytes(guest))
+        folder = nk_cli.bringup_capture_dir(self.user_root, DISC_ID).parent
+        package = self.user_root / "packages" / DISC_ID
+        report = package / "build-report.json"
+
+        def build():
+            built = self.run_build_action(self.user_root)
+            self.assertEqual(built.returncode, 0, self.build_failure_message(built))
+            return json.loads(report.read_bytes())
+
+        first = build()
+        self.assertNotIn("miss_seeds", first["cache"]["codegen_options"])
+        library = self.user_root / "library.json"
+        data = json.loads(library.read_bytes())
+        data["games"][0]["learn_from_play"] = True
+        library.write_text(json.dumps(data), encoding="utf-8")
+        env = {"NK_INSTALL_ROOT": str(ROOT)}
+        stop = self.run_launch(self.root / "first.csv", user_data_root=self.user_root, extra_environment=env)
+        self.assertNotEqual(stop.returncode, 0, stop.stdout)
+        self.assertIn("SEMANTIC_BOUNDARY: target-not-executable", self.kept_run_log(self.user_root))
+        self.assertTrue(list((folder / "captures").glob("*.nkcap")), stop.stdout + stop.stderr)
+        # Steam and command-line exits publish the run without starting Python.
+        self.assertFalse((folder / "review.json").exists())
+        run, = folder.glob("miss-*.txt")
+        # Simulate the launcher dying just before the rename.
+        part = folder / "miss-orphan.part"
+        part.write_bytes(run.read_bytes())
+        subprocess.run([str(self.validator), "--review-play", str(self.user_root), str(ROOT)],
+                       check=True, timeout=LAUNCH_TIMEOUT_MS / 1000)
+        self.assertFalse(part.exists() or run.exists())
+        self.assertTrue((folder / "rebuild").is_file())
+        bad = folder / "miss-bad.txt"
+        bad.write_text("broken\n")
+        self.assertNotEqual(self.run_build_action(self.user_root).returncode, 0)
+        self.assertEqual(json.loads(report.read_bytes()), first)
+        self.assertTrue((folder / "rebuild").is_file())
+        bad.unlink()
+        second = build()
+        self.assertNotEqual(first["cache"]["key"], second["cache"]["key"])
+        self.assertFalse((folder / "rebuild").exists())
+        coverage = second["coverage"]["static"]
+        self.assertEqual(coverage["miss_seeds"], {"applied": 1, "known": 0, "ignored": 1})
+        self.assertEqual(coverage["code_captures"]["applied"], 1)
+        self.assertEqual(build(), second)
+        play = self.run_launch(self.root / "second.csv", user_data_root=self.user_root, extra_environment=env)
+        log = self.kept_run_log(self.user_root)
+        self.assertEqual(play.returncode, 0, log[-3000:])
+        self.assertIn("CODE_OVERLAY_BOUND", log)
+        self.assertNotIn("DISPATCH_MISS_NEW", log)
+        self.assertFalse((folder / "rebuild").exists())
 
     def test_build_validates_and_launches_through_the_player(self):
         if sys.platform.startswith("linux"):

@@ -265,8 +265,47 @@ Executing guest PSMF middleware does not require software-emulating an H.264 vid
 
 #### Implemented Boundary Today (public source)
 
-The downward boundary exists in the current source, one layer below the player, and is exercised
-end to end by source-owned tests:
+With `SR_REAL_MODULE_START` unset, only `libfont.prx` starts at a manifest address. The host
+serves the player and MPEG there. Stop logs `PRX_MODULE_HOST_SKIPPED_STOP` for a skipped
+start and runs no stop entry. At runtime addresses, translated modules start unless the
+host serves an export outside `scePsmfPlayer` or `sceMpeg`. Libfont starts at either placement.
+
+Developers can set `SR_REAL_MODULE_START=own` before loading the modules (#286). At either
+placement, the game can then run its own `scePsmfPlayer`, `scePsmf` and `sceMpeg`. The loader
+checks library names in the export table. A module that also exports a host function from
+`sceMp3` stays on the host. There are no host handlers for `scePsmf`, so the game needs its
+reader too. `1` allows all translated starts. `0` blocks all starts, including libfont.
+
+After a successful start, each translated export takes priority over its host handler until
+the image unloads. Stop runs the guest stop entry if present and keeps the links until unload.
+A library with no start routine links at start too. If a fixed module
+declares a start routine with no translated body, the runtime logs the gap and leaves its
+exports unlinked. Two handles at one manifest address share the image until the last unload.
+The file identity check and separate images in section 3.2 apply to runtime placement.
+
+[The host registrations](../src/rt/hle_mpeg.c) cover these `scePsmfPlayer` calls. Each name
+below omits that prefix.
+
+| Call | NID | Call | NID |
+| --- | --- | --- | --- |
+| Create | `235d8787` | Delete | `9b71a274` |
+| SetPsmf | `3d6d25a9` | SetPsmfCB | `58b83577` |
+| SetTempBuf | `2d0e4e0a` | ConfigPlayer | `1e57a8e7` |
+| Start | `95a84ee5` | ChangePlayMode | `a3d81169` |
+| Update | `a0b8ca55` | Break | `2beb1569` |
+| Stop | `1078c008` | ReleasePsmf | `e792cd94` |
+| GetVideoData | `46f61f8b` | GetAudioData | `b9848a74` |
+| GetAudioOutSize | `3ea82a4b` | GetPsmfInfo | `df089680` |
+| GetCurrentStatus | `f8ef08a6` | GetCurrentPts | `3ed62233` |
+
+`test_fixed_library_modules` checks that guest Create calls the guest reader and leaves the
+host player free. This synthetic test does not play a movie. The Hot Shots Tennis run reported
+on [the draft](https://github.com/Jstar269/Nakagawa-Recomp/pull/5851) froze during the first
+movie. Before changing the default, run Hot Shots Tennis and LittleBigPlanet with `own`.
+In each, play the first movie to the end with sound, test a skip and play a second movie.
+Check the `PRX link` lines to confirm the guest handled the calls.
+Use `SR_SYSLOG=1` and `SR_WAKELOG=1` to trace calls and wakes, and `SR_MPEGLOG=1` for decoder
+progress. The thread dump shows each wait and the last import.
 
 - `src/rt/psmf_producer.c` reads a PSMF/MPEG-PS stream through a bounded byte source (ISO sector
   read, loose VFS entry, or in-memory fixture), forms PSP-shaped access units (aud-delimited
@@ -274,18 +313,13 @@ end to end by source-owned tests:
   per-track compressed-access-unit queues with backpressure, bounded parsing, and fail-closed
   malformed-input handling. Its H.264 boundary accepts both Annex-B start-code forms:
   `00 00 01` and `00 00 00 01` (the latter keeps its leading zero in the first access unit).
-- `scePsmfPlayer` is a guest-owned library: a title that ships and translates
-  `libpsmfplayer.prx` runs it as guest code through `guest_module_owns_library` in
-  `src/rt/hle_kernel_module.c` (#1782). The host `scePsmfPlayer*` handlers remain only for
-  titles that do not stage and translate the module and for the public synthetic fixtures
-  (#286); there they own the guest control block and the output contract, and drive that
-  producer plus the host codecs (Media
-  Foundation H.264 for pictures, the project's ATRAC3plus decoder import for audio). A getter
+- When no started guest body serves a call, the host `scePsmfPlayer*` handlers remain
+  available, including for synthetic tests. They manage the guest control block and use
+  the producer and host codecs for pictures and sound. A getter
   returns success only for output a decoder actually produced; a compressed access unit is never
   presented as a decoded frame or PCM block, and a track that runs dry reports `NO_MORE_DATA`
   rather than silence.
-- `sceMpeg` is a guest-owned library: a title that ships and translates `mpeg.prx` runs it as guest
-  code once it starts (`guest_module_owns_library` in `src/rt/hle_kernel_module.c`), over the
+- When the start rule above links the game's `sceMpeg` exports, its `mpeg.prx` runs over the
   Media Engine floor in `src/rt/hle_videocodec.c` (#286). That floor's context words are JPCSP's,
   synthetic until the PSP request W-LLE-1 measures them; `tests/native/videocodec_selftest.c`
   covers it with source-authored H.264 and ATRAC3plus fixtures.
@@ -293,8 +327,8 @@ end to end by source-owned tests:
   `tests/native/psmf_producer_selftest.c` against fixtures built byte-for-byte by that file (tier S), and
   the decoder seam by `tests/native/psmf_media_selftest.c`, which constructs a baseline-profile H.264
   stream whose every macroblock is `I_PCM` and checks the decoded picture deterministically. The
-  host-HLE player itself has no hardware-comparison measurement, so both getters carry the
-  `partial` status in `tools/hle_registry_meta.py` rather than `complete`.
+  host player has PSP recordings for some calls and silent playback. Both media getters
+  still carry the `partial` status in `tools/hle_registry_meta.py`.
 
 ---
 

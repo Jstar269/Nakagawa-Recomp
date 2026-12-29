@@ -2758,6 +2758,9 @@ static uint32_t h_SynthReal(CpuState *s) {
             "only the two profiler NULL results may remain fake-success",
         )
 
+        by_nid = {r["nid"]: r for r in manifest["registrations"]}
+        self.assertEqual(by_nid["0x2255551e"]["handler"], "h_HttpGetNetworkPspError")
+        self.assertEqual(by_nid["0xcc393e48"]["handler"], "h_NetGetMallocStat")
         unsupported = {
             r["nid"]: (r["name"], r.get("refusal_error"))
             for r in manifest["registrations"]
@@ -2769,9 +2772,6 @@ static uint32_t h_SynthReal(CpuState *s) {
             {
                 "0x0c116e1b": ("sceAtracLowLevelDecode", "0x80630004"),
                 "0x1575d64b": ("sceAtracLowLevelInitDecoder", "0x80630004"),
-                "0x2255551e": ("sceHttpGetNetworkPspError", "0x80010086"),
-                # The net stack's pool bookkeeping and adhoc discovery stop (offline).
-                "0xcc393e48": ("sceNetGetMallocStat", "0x80010086"),
                 "0x941b3877": ("sceNetAdhocDiscoverInitStart", "0x80010086"),
                 "0x52de1b97": ("sceNetAdhocDiscoverUpdate", "0x80010086"),
                 "0x944ddbc6": ("sceNetAdhocDiscoverGetStatus", "0x80010086"),
@@ -3570,7 +3570,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-GE-CONTROL-001", "PSP-GE-EXACT-001", "PSP-GE-EXACT-002", "PSP-GE-EXACT-006",
                 "PSP-GE-EXACT-008", "PSP-GE-FAMILY-001", "PSP-GE-FAMILY-002", "PSP-GE-FAMILY-003",
                 "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
-                "PSP-GE-OVERLAP-001", "PSP-GE-RASTER-001", "PSP-GE-RASTER-002",
+                "PSP-GE-OVERLAP-001", "PSP-GE-PIXEL-001", "PSP-GE-RASTER-001", "PSP-GE-RASTER-002",
                 "PSP-GE-RASTER-003", "PSP-GE-RASTER-004", "PSP-GE-RTT-001",
                 "PSP-GE-SAMPLE-001",
                 "PSP-GE-SYNC-001", "PSP-GE-TEXCACHE-001", "PSP-GE-TEXCACHE-002", "PSP-GE-THROUGHZ-001", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",

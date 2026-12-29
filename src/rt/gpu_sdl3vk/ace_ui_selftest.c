@@ -1746,6 +1746,15 @@ static void cell_touch_pad(void) {
         AceUiFrame f = frame_touch_pad(c, &view, 0u, 128, 128);
         NkTouchZone z[NK_TOUCH_ZONE_COUNT];
         NkUiShape shapes[ACE_UI_TOUCH_PAD_SHAPES];
+        NkTouchLayout layout = {0};
+        layout.button[NK_TOUCH_ZONE_CROSS] = (NkTouchButton){500, 500, 150};
+        view.layout = &layout;
+        nk_touch_layout_zones(&view.area, view.layout, z);
+        const NkUiShape *cross = &shapes[NK_TOUCH_ZONE_CROSS];
+        CHECK(ace_ui_touch_pad_shapes(&view, shapes, ACE_UI_TOUCH_PAD_SHAPES) > NK_TOUCH_ZONE_CROSS &&
+              cross->v[0] == z[NK_TOUCH_ZONE_CROSS].cx && cross->v[1] == z[NK_TOUCH_ZONE_CROSS].cy &&
+              cross->v[2] == z[NK_TOUCH_ZONE_CROSS].r, "%s: custom Cross missed its zone", c->name);
+        view.layout = NULL;
         nk_touch_zones(&view.area, z);
         CHECK(ace_ui_frame_wants(&f), "%s: a frame with only the touch pad is not wanted", c->name);
         const size_t n = ace_ui_touch_pad_shapes(&view, shapes, ACE_UI_TOUCH_PAD_SHAPES);

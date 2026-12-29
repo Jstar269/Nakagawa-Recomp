@@ -1922,6 +1922,23 @@ class _SynthTimingElfFixture(unittest.TestCase):
 class TestEnhancementAotCodegenAndCache(_SynthTimingElfFixture):
     """Verify authentic byte-identity, all 6 transform classes, fail-closed digest rejection, and AOT cache epoch."""
 
+    def test_media_hold_contract_precedes_admission(self) -> None:
+        """#3396 accepts the design only. The validator still refuses the field on a valid timing package."""
+        package, _ = self._make_package_and_symbols(b"synthetic")
+        validate_package(package)
+        for value in (False, True):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    EnhancementPackageError, r"Unknown properties forbidden: \['hold_during_media'\]"):
+                validate_package({**package, "hold_during_media": value})
+
+        contract = (ROOT / "docs" / "ENHANCEMENT_CONTRACT.md").read_text(encoding="utf-8")
+        entry = "#### 11.3.16. Media Hold (`hold_during_media`, Not Yet Admitted)"
+        self.assertEqual([line for line in contract.splitlines() if line.startswith("#### 11.3.16.")], [entry])
+        for heading in ("## 6.", "### 9.5.", "### 9.12."):
+            with self.subTest(heading=heading):
+                section = contract.partition("\n" + heading)[2].partition("\n#")[0]
+                self.assertIn("section 11.3.16", section)
+
     def test_timing_identity_preserves_positional_codegen_options(self) -> None:
         from codegen import CodegenOptions
 
@@ -4785,9 +4802,10 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         path.write_text(json.dumps(hook), encoding="utf-8")
         return path
 
-    def _select_hook(self, package: Path | None = None, ace_cull: bool = False) -> Any:
+    def _select_hook(self, package: Path | None = None, ace_cull: bool = False,
+                     disc_version: str | None = "1.00") -> Any:
         return self.nk_cli._select_code_hook_package(
-            self.root, self.DISC, title_id=self.TITLE, executable_sha256=self.EXE_SHA,
+            self.root, self.DISC, title_id=self.TITLE, executable_sha256=self.EXE_SHA, disc_version=disc_version,
             code_hook_package=package, ace_cull=ace_cull, shipped_enhancements=self.root / "shipped")
 
     def _stacked(self, timing: Path | None, hook: Path | None) -> Any:
@@ -4812,6 +4830,15 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         self.assertEqual(self._stacked(timing, hook), (
             timing.resolve(), hook.resolve(),
             self.root / "packages" / f"{self.DISC}-enhanced-synth.timing.60hz+synth.widen.clip"))
+
+    def test_ace_hook_needs_the_disc_revision(self) -> None:
+        hook = self._hook_pkg("hook.json")
+        for version in (None, "1.01"):
+            with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "other_revision"):
+                self._select_hook(hook, disc_version=version)
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "other_revision"):
+            self._select(hook)
+        self.assertEqual(self._select_hook(hook), hook.resolve())
 
     def test_a_code_hook_package_alone_is_the_one_package(self) -> None:
         hook = self._hook_pkg("hook.json")
@@ -6610,6 +6637,24 @@ class TestClipXWiden(unittest.TestCase):
             extra = [f"--enhancement-package={tmp / (name + '.json')}", *arguments]
         rc, out, files = TestEnhancementAotCodegenAndCache._run_codegen(elf_path, out_dir / "out.c", extra)
         return rc, out, b"\n".join(files.values()).decode("utf-8")
+
+    def test_stock_rate_ace(self) -> None:
+        """#3522, contract 9.9. Export a synthetic hook and build it without timing."""
+        from analyze import Elf
+
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            self._build(tmp, None, "stock")
+            read_words, read_data = enhancement_package.elf_readers(Elf(self.elf_bytes, base=0))
+            published = enhancement_package.publish_package(
+                self._package(self.elf_bytes), {k: int(v, 16) for k, v in self.symbols.items()},
+                executable=self.elf_bytes, disc_id="ULUS99998", disc_version="1.00",
+                read_words_fn=read_words, read_data_fn=read_data)
+            self.assertEqual(enhancement_package.published_package_findings(published), [])
+            rc, log, text = self._build(tmp, published, "ace")
+            self.assertEqual(rc, 0, log)
+            self.assertIn("sr_enhancement_widen_clip_x", text)
+            self.assertNotIn("sr_timing_package_activate", text)
 
     def test_widen_runs_after_the_call_and_authentic_output_is_untouched(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

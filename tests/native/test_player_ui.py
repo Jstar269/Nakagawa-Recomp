@@ -1636,6 +1636,23 @@ class ErrorCodeSourceTests(unittest.TestCase):
         r"\s*\"([A-Z][A-Z0-9_]+)\"")
     CHOSEN = re.compile(r"\berr_code\s*=\s*\"([A-Z][A-Z0-9_]+)\"")
 
+    def test_folder_failure_titles(self) -> None:
+        """#4307: distinguish the Windows path check, log creation and update download."""
+        build = _c_function_body(_c_code("src/player/player_state.c"), "player_app_run_package_build")
+        update = _c_function_body(_c_code("src/player/main.c"), "player_update_start")
+        for body, check, code, key, title in (
+            (build, "package_builder_download_path_not_one_entry", "BUILD_TOOLCHAIN_MISSING",
+             "ERROR_BUILD_PATH_TITLE", "Data folder path not usable for building"),
+            (build, "player_app_logs_dir", "DATA_DIR_UNAVAILABLE",
+             "ERROR_LOGS_FOLDER_TITLE", "Couldn't make the logs folder"),
+            (update, "NK_PATH_DATA", "DATA_DIR_UNAVAILABLE",
+             "ERROR_DATA_FOLDER_NOT_FOUND_TITLE", "Data folder not found"),
+        ):
+            with self.subTest(check=check):
+                branch = body[body.index(check):].split("}", 1)[0]
+                self.assertIn(f'"{code}", NK_UI_STR({key})', " ".join(branch.split()))
+                self.assertEqual(catalog_text(key), title)
+
     def test_every_literal_error_code_has_a_badge(self) -> None:
         state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
         table = state[state.index("k_error_badges[]"):state.index("const char *player_error_badge")]
@@ -1708,6 +1725,12 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         self.assert_has(_c_function_body(main, "player_prepare_build"),
                         r"player_app_end_build_awake\(app\);",
                         "an unattended set-up no longer lets the PC sleep again")
+
+    def test_prepare_takes_each_disc_answer_before_it_polls_the_build(self) -> None:
+        """#6154: an answer can ask for another check. --prepare has no frame loop."""
+        self.assert_has(_c_function_body(_c_code("src/player/main.c"), "player_prepare_build_package"),
+                        r"while \(app->build_session.checking_disc\) \{\s*player_app_build_disc_check_run\(app\);",
+                        "--prepare leaves the next disc check waiting")
 
     def test_the_launcher_loop_waits_and_draws_by_its_pace(self) -> None:
         main = _c_code("src/player/main.c")
@@ -16115,8 +16138,44 @@ class NativePlayerUiTests(unittest.TestCase):
         _, focus, requests, _ = self.update_question_run(settings=settings)
         self.assertEqual((focus, requests), ([], []), "a restart does not ask again")
 
+    def test_welcome_touch_opens_a_playable_demo_or_looks_around(self) -> None:
+        """#6187: tap the real buttons with and without the two bundled packages."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            exe = scratch / PLAYER_EXE.name
+            shutil.copy2(PLAYER_EXE, exe)
+            for dll in PLAYER_EXE.parent.glob("*.dll"):
+                shutil.copy2(dll, scratch / dll.name)
+            with mock.patch.object(sys.modules[__name__], "PLAYER_EXE", exe):
+                def tap(choice: int, *after: str) -> dict[str, object]:
+                    run, _, requests, _ = self.update_question_run(
+                        "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x67000010 + choice}", "TOUCH_DOWN",
+                        "TOUCH_UP", "WAIT_MS=800", *after, settings={"welcome_done": False},
+                        env_extra={"NK_UI_TEST_ANDROID_HOST": "1", "NK_UI_TEST_PAGE_TEXT": "1"})
+                    self.assertFalse(requests)
+                    self.assertTrue(run["settings"]["welcome_done"])
+                    return run
+
+                empty = tap(2)
+                self.assertNotIn("TRY A DEMO", str(empty["stdout"]))
+                self.assertEqual(self.screens(empty)[-1], self.LIBRARY_VIEW)
+                demos = scratch / "demos"
+                (demos / "images").mkdir(parents=True)
+                source = b"synthetic demo executable"
+                for disc, title in (("TEST00007", "showcase-scene-v1"), ("TEST00008", "showcase-breakout-v1")):
+                    synthetic_art_iso(demos / "images" / f"{disc}.iso", source_executable=source)
+                    synthetic_ready_package(demos, source, disc_id=disc, title_id=title)
+                self.assertNotIn(self.TITLE_VIEW, self.screens(tap(2)))
+                opened = tap(1, "KEY_AC_BACK", "WAIT_MS=300")
+                self.assertEqual(self.screens(opened)[-2:], [self.TITLE_VIEW, self.LIBRARY_VIEW])
+                log = str(opened["stdout"])
+                row = re.findall(r"next_ui_library_badge index=\d+ disc=(\S+) badge=Showcase demo", log)
+                self.assertCountEqual(row[:2], ["TEST00007", "TEST00008"])
+                self.assertIn(f"next_ui_title_page disc={row[0]} ", log)
+                self.assertIn(self.TITLE_PRIMARY, self.focus_trail(opened))
+
     def test_the_run_that_showed_welcome_asks_nothing_over_the_library(self) -> None:
-        """#6152: TRY A DEMO and LOOK AROUND, held or not, open the library without a question. The
+        """#6152: LOOK AROUND, held or repeated, opens the library without a question. The
         next start asks about newer versions, for a player whom the setup has not asked."""
         for steps in (1, 2):
             with self.subTest(steps=steps):
@@ -21496,7 +21555,6 @@ class NativePlayerUiTests(unittest.TestCase):
         """#2055: Enhanced options opens Settings > Enhanced for that game: its rows show the
         game's own values and change only them, and Escape returns to its title page with
         Enhanced options focused."""
-        settings_with_auto_load = {"enhanced": {**self.LIBRARY_ENHANCED["enhanced"], "load": "auto"}}
         run = self.next_ui_run(
             "library",
             (*self.OPEN_FIRST, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS,
@@ -21505,7 +21563,7 @@ class NativePlayerUiTests(unittest.TestCase):
              *(("KEY_DOWN", "WAIT_MS=80") * 3),
              "KEY_RETURN", "WAIT_MS=120", "KEY_RETURN", "WAIT_MS=120",
              "KEY_ESCAPE", "WAIT_MS=200"),
-            wait_background=True, settings=settings_with_auto_load)
+            wait_background=True, settings=self.LIBRARY_ENHANCED)
         trail = self.focus_trail(run)
         self.assertIn(self.TITLE_PLAY_OPTIONS, trail, "Right reaches Enhanced options")
         self.assertIn(self.ENHANCED_PAGE_PART, trail, "Down reaches the first part's row")
@@ -21631,13 +21689,17 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("smooth motion", lines[-1], "smooth motion is among the parts on")
         self.assertNotIn("Smooth motion is off", lines[-1])
         self.assertEqual(page["smooth"], "Library (On)")
+        _, page = self.smooth_at_60_run(
+            {"mode": "ace", "logic_60": "off", "smooth": "match"},
+            (*self.DOWN_TO_ANDROID, *self.DOWN_TO_PLAY_MODE, *self.TO_PLAY_OPTIONS))
+        self.assertEqual(page["smooth"], "Match display")
 
     EVERY_PART_ON = {"default": "enhanced", "af": "16", "text": "on", "readout": "on",
                      "notice": "on", "wide": "fill", "smooth": "x2", "sas": "sinc", "tess": "2",
                      "cull": "on", "upscale": "fsr1"}
     EVERY_PART_WORDS = ("16x texture filtering", "crisp system text", "speed readout",
                         "game badge", "widescreen", "clean pitched sound", "2x finer patches",
-                        "wider culling", "sharper enlarging")
+                        "wider culling", "sharper enlarging", "automatic loading speed")
 
     def every_part_play_line(self, title: dict[str, str]) -> str:
         """The title page's play line for the packaged TEST00006 with every Enhanced part on in
@@ -21659,13 +21721,12 @@ class NativePlayerUiTests(unittest.TestCase):
         enhanced = self.every_part_play_line({"mode": "enhanced"})
         self.assertTrue(enhanced.startswith(self.ENHANCED_IS + "Enhanced for this game: "), enhanced)
         self.assertTrue(enhanced.endswith("smooth motion, clean pitched sound, 2x finer patches, "
-                                          "wider culling, sharper enlarging."), enhanced)
+                                          "wider culling, sharper enlarging, automatic loading speed."), enhanced)
         for words in self.EVERY_PART_WORDS:
             self.assertIn(words, enhanced)
         ace = self.every_part_play_line({"mode": "ace"})
         self.assertTrue(ace.startswith(self.ACE_IS + "Ace for this game: 60 FPS game logic, "), ace)
-        self.assertTrue(ace.endswith("Smooth motion is off while it runs at 60 FPS: this build "
-                                     "smooths only 30 FPS games."), ace)
+        self.assertTrue(ace.endswith("Smooth motion is off while it runs at 60 FPS."), ace)
         for words in self.EVERY_PART_WORDS:
             self.assertIn(words, ace)
 

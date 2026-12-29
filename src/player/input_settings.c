@@ -488,6 +488,8 @@ void input_settings_reset_device_to_defaults(InputSettingsState *state) {
     NkKeyBinding stick[NK_PSP_STICK_DIR_COUNT];
     NkAimConfig aim = state->profile.aim;
     bool touch_pad_off = state->profile.touch_pad_off;
+    NkTouchLayout touch[2];
+    memcpy(touch, state->profile.touch, sizeof(touch));
     memcpy(keys, state->profile.psp_keys, sizeof(keys));
     memcpy(stick, state->profile.stick_keys, sizeof(stick));
     input_settings_reset_to_defaults(state);
@@ -495,6 +497,7 @@ void input_settings_reset_device_to_defaults(InputSettingsState *state) {
     memcpy(state->profile.stick_keys, stick, sizeof(stick));
     state->profile.aim = aim;
     state->profile.touch_pad_off = touch_pad_off;
+    memcpy(state->profile.touch, touch, sizeof(touch));
     (void)store_current_scope(state);
 }
 
@@ -518,6 +521,7 @@ void input_settings_set_device(InputSettingsState *state, InputSettingsDevice de
     if (device != INPUT_DEVICE_KEYBOARD) device = INPUT_DEVICE_CONTROLLER;
     input_settings_cancel_capture(state);
     state->aim_open = false;
+    state->touch_open = false;
     state->second_stick_open = false;
     state->device = device;
 }
@@ -1028,6 +1032,7 @@ NkResult input_settings_flush(InputSettingsState *state) {
     if (input_settings_is_calibrating(state)) input_settings_cancel_calibration(state);
     /* The page opens on the mapping the next time, not on the mouse aiming settings. */
     state->aim_open = false;
+    state->touch_open = false;
     state->second_stick_open = false;
     if (!state->dirty && !state->unsaved) return NK_OK;
     return input_settings_save(state, NULL);

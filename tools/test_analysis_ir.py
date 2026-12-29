@@ -189,6 +189,30 @@ class AnalysisIrTests(unittest.TestCase):
         codes = {f["code"] for f in analysis_ir.ownership_parity(ir, report)}
         self.assertIn("function-missing", codes)
 
+    def test_parity_checks_the_resume_owner(self):
+        # The one-way tail in test_entry_frame_balance.DirectJumpAuditTests.
+        words = (0x27BDFFE0, 0xAFBF001C, 0x08000404, NOP, 0x8FBF001C, 0x27BD0020, JR_RA, NOP)
+        report = self._report(words)
+        ir = analysis_ir.build_ir(report)
+        resume = ir["functions"][1]
+        self.assertEqual((resume["kind"], resume["owner"]), ("resume", BASE))
+        self.assertEqual(analysis_ir.ownership_parity(ir, report), [])
+        resume["owner"] = resume["entry"]
+        self.assertIn({"code": "function-owner", "address": resume["entry"]},
+                      analysis_ir.ownership_parity(ir, report))
+
+    def test_parity_checks_each_functions_continuations(self):
+        # The first instruction falls through to a second entry discovered by jal.
+        report = self._report((0x24020005, JR_RA, NOP, jal(BASE + 4), NOP, JR_RA, NOP))
+        ir = analysis_ir.build_ir(report)
+        self.assertEqual(analysis_ir.ownership_parity(ir, report), [])
+        first, second = ir["functions"][:2]
+        second["continuations"].append(first["continuations"].pop())
+        self.assertEqual(analysis_ir.ownership_parity(ir, report), [
+            {"code": "function-continuations", "address": BASE},
+            {"code": "function-continuations", "address": BASE + 4},
+        ])
+
     def test_ownership_parity_indexes_blocks_in_one_pass(self):
         class CountingBlocks(list):
             def __init__(self, rows):
@@ -206,16 +230,16 @@ class AnalysisIrTests(unittest.TestCase):
         report = {
             "schema_version": analysis_ir.CFG_SCHEMA_VERSION,
             "emitted_ownership_map": {"regions": [
-                {"start": 0x1000, "classification": "callable"},
-                {"start": 0x2000, "classification": "resume"},
+                {"start": 0x1000, "classification": "callable", "owners": [0x1000]},
+                {"start": 0x2000, "classification": "resume", "owners": [0x1000]},
             ]},
             "instructions": [], "edges": [], "entries": [],
             "continuation_edges": [], "interior_entries": [],
         }
         ir = {
             "functions": [
-                {"entry": 0x1000, "kind": "callable", "blocks": [0x1000]},
-                {"entry": 0x2000, "kind": "resume", "blocks": [0x2000]},
+                {"entry": 0x1000, "kind": "callable", "owner": 0x1000, "blocks": [0x1000], "continuations": []},
+                {"entry": 0x2000, "kind": "resume", "owner": 0x1000, "blocks": [0x2000], "continuations": []},
             ],
             "blocks": blocks,
             "instructions": [], "continuations": [],
@@ -328,6 +352,14 @@ class AnalysisIrTests(unittest.TestCase):
         text = "\n".join(analysis_ir.explain(ir, 0x1008, result))
         self.assertIn("unresolved indirect transfer", text)
         self.assertIn("annotation (advisory): indirect-targets from manual", text)
+
+    def test_explain_refuses_verdicts_from_another_ir(self):
+        ir = analysis_ir.build_ir(self._report(CALL_LOOP_WORDS))
+        notes = analysis_ir.export_annotations(ir)
+        report = analysis_ir.apply_annotations(ir, analysis_ir.load_annotations(notes))
+        other = analysis_ir.build_ir(self._report((JR_RA, NOP), "other"))
+        with self.assertRaisesRegex(analysis_ir.IRError, "ANNOTATION_IR_MISMATCH"):
+            analysis_ir.explain(other, BASE, report)
 
     def test_unknown_imports_do_not_borrow_a_signature(self):
         # The same NID in another library is not PSPSDK's sceDisplayWaitVblankStart.

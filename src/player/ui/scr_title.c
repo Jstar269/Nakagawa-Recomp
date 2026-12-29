@@ -41,6 +41,7 @@
 #define TITLE_ID_CRUMB TITLE_ID(0x000002u)
 #define TITLE_ID_NAME TITLE_ID(0x000003u)
 #define TITLE_ID_DISC TITLE_ID(0x000004u)
+#define TITLE_ID_DOCUMENT TITLE_ID(0x0000DCu)
 #define TITLE_ID_CHIPS TITLE_ID(0x000027u)
 #define TITLE_ID_CHIP_STATUS TITLE_ID(0x000028u)
 #define TITLE_ID_OLDER_SAVE TITLE_ID(0x0000D8u)
@@ -924,6 +925,11 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_DISC, title->disc_id, NK_UI_TYPE_DATA,
                                 theme->muted);
             }
+            if (model->document_name && model->document_name[0]) {
+                NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+                nk_ui_text(ui, TITLE_ID_DOCUMENT, nk_ui_text_break(ui, model->document_name, &file,
+                           width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside), &file);
+            }
             row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_2);
             if (nk_ui_begin_container(ui, TITLE_ID_CHIPS, &row, NULL)) {
                 if (title->library_status != NULL && title->library_status[0] != '\0') {
@@ -1083,6 +1089,9 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_WONT_BOOT_BUILD, NK_UI_STR(TITLE_WONT_BOOT_BUILD),
                                 NK_UI_TYPE_BODY_S, theme->warning);
             }
+            if (model->play_offer)
+                nk_ui_text_role(ui, TITLE_ID(0x0000E9u), NK_UI_STR(TITLE_PLAY_OFFER),
+                                NK_UI_TYPE_BODY_S, theme->paper);
             /* One action row on the column's left edge, every button the same
                52 px height but the quieter Build for Android; the focus ring may spill into the column gap. */
             row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
@@ -1134,29 +1143,30 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         }
                         mode_row = flow.rows;
                     }
-                    /* An older Nakagawa built the package: PLAY stays first,
-                       and the package card says why Rebuild appears. */
-                    if (title->rebuild_offered) {
-                        nk_ui_flow_item(ui, &flow,
-                                        nk_ui_button_width(ui, NK_UI_STR(TITLE_REBUILD), NK_UI_BUTTON_LARGE));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_REBUILD, NK_UI_STR(TITLE_REBUILD),
+                    if (title->rebuild_offered || model->play_offer) {
+                        const char *label = title->rebuild_offered ? NK_UI_STR(TITLE_REBUILD)
+                            : NK_UI_STR(ADAPTER_TITLE_ACTION_REBUILD_PACKAGE);
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, NK_UI_BUTTON_LARGE));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_REBUILD, label,
                                          NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
-                            result = action(PLAYER_UI_ACTION_REBUILD, model->title_index,
-                                            (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_TITLE);
+                            result = title->rebuild_offered
+                                ? action(PLAYER_UI_ACTION_REBUILD, model->title_index,
+                                         (PlayerUiPrimaryAction)PLAYER_UI_REBUILD_TITLE)
+                                : action(PLAYER_UI_ACTION_PRIMARY, model->title_index, PLAYER_UI_PRIMARY_BUILD);
                         }
                     }
                     /* The build queue: Add to queue beside BUILD PACKAGE, or
                        Remove from queue while it waits (the package card says
                        its place). */
-                    if (title->queue_add_offered || title->queue_remove_offered) {
-                        const char *queue = title->queue_add_offered ? NK_UI_STR(TITLE_QUEUE_ADD)
-                                                                     : NK_UI_STR(TITLE_QUEUE_REMOVE);
+                    bool add = title->queue_add_offered || model->play_offer;
+                    if (add || title->queue_remove_offered) {
+                        const char *queue = add ? NK_UI_STR(TITLE_QUEUE_ADD) : NK_UI_STR(TITLE_QUEUE_REMOVE);
                         nk_ui_flow_item(ui, &flow,
                                         nk_ui_button_width(ui, queue, NK_UI_BUTTON_LARGE));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_QUEUE, queue,
                                          NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
                             result = action(PLAYER_UI_ACTION_QUEUE, model->title_index,
-                                            (PlayerUiPrimaryAction)(title->queue_add_offered
+                                            (PlayerUiPrimaryAction)(add
                                                 ? PLAYER_UI_QUEUE_ADD
                                                 : PLAYER_UI_QUEUE_REMOVE));
                         }
@@ -1640,6 +1650,16 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     nk_ui_eyebrow(ui, TITLE_ID_RECORD_EYEBROW, NK_UI_STR(TITLE_RECORD_HEADING));
                     nk_ui_tag(ui, TITLE_ID_RECORD_TAG, NK_UI_STR(TITLE_ENHANCEMENT_EXPERIMENTAL));
                     nk_ui_end_container(ui);
+                }
+                if (!model->build_unavailable) {
+                    if (nk_ui_toggle_between(ui, PLAYER_UI_ID_TITLE_LEARN, NK_UI_STR(TITLE_LEARN),
+                                             model->learning, NK_UI_BUTTON_NOT_DEFAULT |
+                                             (model->record_enabled ? 0u : NK_UI_BUTTON_DISABLED), above, 0u))
+                        result = action(PLAYER_UI_ACTION_TOGGLE_LEARN, model->title_index, PLAYER_UI_PRIMARY_NONE);
+                    if (model->record_enabled) above = PLAYER_UI_ID_TITLE_LEARN;
+                    nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_LEARN, TITLE_ID_RECORD_CARD);
+                    nk_ui_text_role(ui, TITLE_ID(0x0000EAu), NK_UI_STR(TITLE_LEARN_DETAIL),
+                                    NK_UI_TYPE_BODY_S, theme->paper);
                 }
                 (void)snprintf(label, sizeof(label), NK_UI_STR(TITLE_RECORD_SWITCH_FORMAT),
                                model->record_next ? NK_UI_STR(TITLE_ON) : NK_UI_STR(TITLE_OFF));

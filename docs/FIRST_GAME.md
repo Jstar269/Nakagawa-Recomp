@@ -264,6 +264,9 @@ To switch back, press the play-mode button until it reads **Play mode: Authentic
 **Play mode: Authentic (library default)** if you keep Authentic as the library default. A valid Authentic
 package does not need rebuilding just because you used Ace.
 
+On main, Enhanced and Ace speed up silent disc loads by default. Authentic keeps the PSP's loading times.
+To turn this off for one game, choose **Enhanced options > Advanced > Loading speed > Off** on its page.
+
 ## 7. Find and protect your saves
 
 Close the game, open its card, and choose **Saves**. On Windows, **Open save folder** shows the folder

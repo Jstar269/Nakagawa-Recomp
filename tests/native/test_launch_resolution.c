@@ -445,7 +445,7 @@ static int write_launch_environment_probe(void) {
                      "SR_TEX_SCALE=%s\n"
                      "SR_SMART_2D=%s\n"
                      "SR_HOST_TIME_ZONE=%s\n"
-                     "SR_CODE_CAPTURE=%s\n"
+                     "SR_CODE_CAPTURE=%s\nSR_MISS_SEEDS=%s\n"
                      "SR_BOOT_PATH=%s\n"
                      "SR_NICKNAME=%s\n"
                      "SR_ADHOC_ENABLED=%s\n"
@@ -499,6 +499,7 @@ static int write_launch_environment_probe(void) {
                      retired_smart_2d ? retired_smart_2d : "<unset>",
                      host_time_zone ? host_time_zone : "<unset>",
                      code_capture ? code_capture : "<unset>",
+                     getenv("SR_MISS_SEEDS") ? getenv("SR_MISS_SEEDS") : "<unset>",
                      boot_path ? boot_path : "<unset>",
                      nickname ? nickname : "<unset>",
                      adhoc_enabled ? adhoc_enabled : "<unset>",
@@ -1130,6 +1131,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, expected) != NULL);
         assert(nk_platform_dir_exists(capture_dir));
     }
+    assert(strstr(observed, "SR_MISS_SEEDS=<unset>\n") != NULL);
     /* A folder the user named is kept for the next launch. */
     set_environment_value("SR_CODE_CAPTURE", "user-named-capture-folder");
 
@@ -1161,9 +1163,10 @@ static void test_no_iso_child_environment(const char *test_executable,
     /* Cheats turned on name the title's own file under the per-user data directory (#2639). */
     session.config.cheats = true;
     session.config.pause_in_background = true;
-    /* An Ace Mode session exports its line and, with it, the report path. */
+    /* Automatic travels separately, even when the clock rules in the runtime
+       prevent it from running (enhancement contract 10.15.1). */
     snprintf(session.config.ace_spec, sizeof(session.config.ace_spec),
-             "v1;af=8;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off");
+             "v1;af=8;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off;load=auto");
     int ace_report_len = snprintf(session.config.ace_report_path,
                                   sizeof(session.config.ace_report_path),
                                   "%s%cace%cTEST00001.json", root, sep, sep);
@@ -1197,6 +1200,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_CONFIRM_BUTTON=east\n") != NULL);
     assert(strstr(observed, "SR_NICKNAME=Kaz \xE3\x83\x8A\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
+    assert(strstr(observed, "SR_ACE_LOAD_AUTO=1\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_SERVER=socom.cc\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_PORT_OFFSET=12345\n") != NULL);
     {
@@ -1501,6 +1505,32 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_LAUNCHER_DISPLAY_BOUNDS=\n") != NULL);
     assert(strstr(observed, "7,7,7,7") == NULL);
     assert(strstr(observed, "SR_CODE_CAPTURE=user-named-capture-folder\n") != NULL);
+    session.learn_from_play = true;
+    run_probe(&session, report_path, observed, sizeof(observed));
+    char seed_prefix[NK_MAX_PATH * 2];
+    snprintf(seed_prefix, sizeof(seed_prefix), "SR_MISS_SEEDS=%s%ccache%cbringup%cTEST00006%cmiss-",
+             per_user_root, sep, sep, sep, sep);
+    assert(strstr(observed, seed_prefix) != NULL);
+    char folder[NK_MAX_PATH], path[NK_MAX_PATH + 32];
+    assert(nk_launch_play_folder(per_user_root, session.disc_id, folder));
+    for (int i = 0; i < 8; i++) {
+        snprintf(path, sizeof(path), "%s%cmiss-%d.part", folder, sep, i);
+        FILE *run = nk_platform_fopen_private(path, "wbx");
+        assert(run && fclose(run) == 0);
+    }
+    run_probe(&session, report_path, observed, sizeof(observed));
+    assert(strstr(observed, "SR_MISS_SEEDS=<unset>") != NULL);
+    NkFileLock owner, review;
+    snprintf(path, sizeof(path), "%s%cmiss.lock", folder, sep);
+    assert(nk_platform_file_lock_acquire(&owner, path, 0));
+    assert(!nk_launch_play_pending(folder, &review));
+    snprintf(path, sizeof(path), "%s%cmiss-0.part", folder, sep);
+    assert(nk_platform_file_exists(path));
+    nk_platform_file_lock_drop(&owner);
+    assert(nk_launch_play_pending(folder, &review));
+    assert(!nk_platform_file_exists(path));
+    nk_platform_file_lock_drop(&review);
+    session.learn_from_play = false;
     /* The launcher's own SR_LOW_LATENCY=measure reaches an enhanced session, with the part on or
        off (docs/SETUP.md's before figure), and never an authentic one. Any other inherited value
        does not turn the part on. */
@@ -1566,6 +1596,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_RECORD=played.nkrec\nSR_RECORD_PLAYED=1\nSR_DETERMINISTIC_CLOCK=1\n"
                                 "SR_REPLAY_CHECKPOINT_EVERY=3600\nSR_REPLAY=<unset>\nSR_SAVESTATE_DIR=<unset>\n") != NULL);
+        assert(strstr(observed, "SR_ACE_LOAD_AUTO=1\n") != NULL);
         restore_environment_value("SR_REPLAY", NULL, false);
         restore_environment_value("SR_SAVESTATE_DIR", NULL, false);
         session.config.record_path[0] = '\0';

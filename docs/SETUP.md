@@ -107,11 +107,11 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   1x and a scale you pick while you play lasts until you close the game. If the graphics card cannot make the larger
   pictures, the scale stays as it was and the row says to try a lower one. An Authentic game has no such row
   ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
-- **Loading speed.** Under **Settings > Enhanced > Advanced**, choose **Automatic** to fast-forward through
-  detected silent disc loads. You can set it for the library or override it for one game. It works in Enhanced
-  and Ace without an Ace package for the game. Rebuild older game packages to enable Automatic. They keep
+- **Loading speed.** Enhanced and Ace default to **Automatic** for silent disc loads. Authentic keeps the PSP's
+  loading times. Choose **Off** under **Settings > Enhanced > Advanced** or on a game's page to keep normal speed.
+  Saved choices stay in effect. Rebuild older game packages to enable Automatic. They keep
   their other enhancements when launched. Sound, player input or a pause returns the game to normal speed.
-  **Off** is the default. **Short waits (Ace)** uses the loading waits declared by a game's Ace package.
+  **Short waits (Ace)** uses the loading waits declared by a game's Ace package.
 - **Fast forward speed.** Under **Settings > Enhanced > Advanced**, choose how fast a game runs while you hold `Tab` or
   turn fast forward on with `F9`: 2x, 3x (the default), 4x, 5x, 6x or 8x, for the library or for one game. Fast forward
   works in Enhanced and Ace. A PC that cannot keep up runs as fast as it can. Game packages built before this setting stay at
@@ -263,8 +263,9 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   A packaged game can still copy old saves to the shared Memory Stick inside the active profile. If the new
   `Nakagawa` folder exists too, the library screen and the log
   name both and point to [Switching to the new data folder](#switching-to-the-new-data-folder),
-  which has the steps and two known limits. Windows and Android have one data folder and nothing
-  to switch.
+  which has the steps and two known limits. When `tools/nk_cli.py` uses the default data folder,
+  it also names both folders once on standard error. Windows and Android have one data folder
+  and nothing to switch.
 
 ### Switching to the new data folder
 
@@ -395,6 +396,7 @@ The next start copies from the old folders. An existing `Memory Stick` stays in 
 restart fails, leave everything intact and use **Copy details** on the launch error.
 
 After the move, this page shows counts from the first copy and how many old folders remain.
+If there was nothing to move, the page shows zero save groups.
 Use **Next** to browse different versions by path and source folder. **Use the other copy**
 checks the selected version against the move record. Confirming changes the whole save for all
 games. The previous version stays in `Kept copies/Move-add-<date>`. A file that conflicts with
@@ -495,6 +497,9 @@ from the library. On a device that cannot build games, import a package built on
 While the game builds, choose how games look, set up a connected controller, choose a nickname and game
 language, and decide whether to hear about newer versions ([Network use](#network-use)). You can play
 when ready or go to the library and let the build finish. See [`FIRST_GAME.md`](FIRST_GAME.md) for a demo.
+
+On Windows, the picture and sound pause while you move or resize the game window.
+When you let go, the game picks up where it stopped.
 
 **Game language** in Settings beside Nickname sets the language many PSP games start in. In
 `settings.json`, `"game_language": "auto"` uses the device language if the PSP supports it and English
@@ -666,10 +671,11 @@ behind a link are never deleted: the reset names their folder instead. If anothe
 the reset works, the reset deletes none of the folders it moved and names them.
 
 Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
-data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,
-the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_UNVERIFIED_ROOT` and leaves the
-folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
-`--user-data-root` set to a new empty folder.
+data name the same existing Nakagawa folder directly. On Android, the app moves its private `files/Nakagawa`
+folder as a whole. A backup stays beside it in the app's private storage. In portable mode or with
+`--user-data-root`, the folder you chose may hold other files. Nakagawa stops with
+`FACTORY_RESET_UNVERIFIED_ROOT` and leaves it in place. On desktop, you can start with a fresh profile by
+closing the player and launching it with `--user-data-root` set to a new empty folder.
 
 ## Linux x64 archive (Experimental)
 
@@ -2047,9 +2053,10 @@ The full `make verify` command needs external trace data that is not in the repo
 ### Cheats (CWCheat files)
 
 **Experimental.** Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
-The project ships no cheats: you supply the file, as text in the CWCheat format that PPSSPP's
-per-game cheat files and `cheat.db` use, or you ask the player to download a community database
-(below).
+You can use your own CWCheat files offline. No project cheats ship yet.
+Only cheats made here can go in the built-in list. Each needs a review of its source,
+the right to share it and the [exact game build](ENHANCEMENT_CONTRACT.md#51-published-site-data).
+The optional community download is separate. Each download needs your consent twice.
 
 **Where the file goes.** One file per game, named by the disc ID without its hyphen, in the
 `cheats` folder of the user data folder (create the folder if it is not there):
@@ -2118,18 +2125,18 @@ your own cheat file and one for the database, and your cheat file is never rewri
 - Older versions kept one file for both, `<DISC_ID>.choices`. A list without a file of its own
   still reads it. It is never changed, and an older version you go back to reads only that file, so
   it has the choices it saved last.
-- Until you change a cheat in the panel there is no such file, and the cheat file's own `_C0`
-  and `_C1` decide, as described under **The file** below.
+- Until you save a choice, your own `.ini` uses `_C0` for off and `_C1` for on.
+  In `cheat.db` all cheats start off, even if you copy the file by hand.
 - Once it exists, a cheat is on only when the file names it, whatever its `_C` line says. A
   choice names a cheat by its name and its code lines, so a cheat whose codes you edit is a
   new cheat and starts off. Delete the file, and an older version's `<DISC_ID>.choices` if there
-  is one, to go back to the cheat file's own `_C` lines.
+  is one, to go back to those defaults.
 - The launcher passes it to the game as `SR_CHEATS_CHOICES` (empty when the game has none). A
   choices file that cannot be read whole refuses every cheat by name, on a `CHEATS:` line,
   rather than guess which were on; the panel says so and saves new choices at your next change.
 - A package built before the panel existed would ignore your choices, so the launcher refuses to
   start it with cheats on and choices saved, and says to rebuild the package.
-- `--cheats-file=<path>` reads the file you name as it is written; choices do not apply to it.
+- `--cheats-file=<path>` ignores saved choices. A file named `cheat.db` still starts with all cheats off.
 
 **While playing.** Start with Cheats on and a file for this game. Pause and choose **Cheats**.
 Use **Next** and **Previous** to check each entry. The page shows the line and reason for a
@@ -2526,7 +2533,8 @@ developer) stops all of them at once and keeps your choices ([details](ONLINE_FE
 | Online play (ad hoc relay, Experimental) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play (Experimental)** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
 | Online player count | The selected server's public status address, HTTPS only, where the player ships one: `www.socom.cc`, `po.mgn.pub`, `adhoc.eahub.eu`, `relay-sa.arenaanywhere.site`, `relay.arenaanywhere.site`, `relay-asia.arenaanywhere.site`, `adhoc.gamesnexus.ovh`, `adhoc.cvn-play.top`, `cat.wjg.jp`, `status-brazil-01.sprawl-relay.link`, `pspbrasil.duckdns.org` or `132.226.189.224` | Only after **TURN ON** on the [newest Online play card](ONLINE_FEATURES.md#update-check), while Online play is on and the library or a game's page is open, at most once every 5 minutes, and 10 minutes after a failed answer | The Online play card, which says so; turning Online play off stops it |
-| Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
+| Find or show rooms (Experimental) | One home network. **Find rooms** broadcasts a four-byte question to the subnet on UDP 27314. **Show room** replies to the sender on UDP 27315 with the host address, lobby port, game and nickname. Devices can see the sender's address. | Only after you press that button on the Local play card. Search lasts ten seconds. Only a running host can reply. | Leave the card or choose **Go offline**. Neither choice is saved. |
+| Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed or picked, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
 | Check online features (Experimental) | No host of its own: for each feature that is on, the host that feature already uses in this table | Only when you select **CHECK NOW** on **Check online features** (Settings > Online and developer); a feature that is off is not contacted | That button, per check, and each feature's own switch |
 | Download cheat database | `raw.githubusercontent.com` (HTTPS) | Only when you select **DOWNLOAD** on **Cheat database** (Settings > Online and developer): one request for the project's list of sources, then, after you confirm the source it names, one for that database | That button and its confirmation, per download |
 
@@ -2612,7 +2620,7 @@ everyone plays the original game ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#onli
 own device, so it cannot stop a person who changes the program. Custom server entries stay local in `settings.json`. Starting a game with Online play on also asks
 GitHub whether a newer version is out, when its newest card allows the check, the same request as **Check for updates**
 ([when, and what you see](ONLINE_FEATURES.md#update-check)). When Online play and Local play are
-both off, no host socket opens and strictly-online ad hoc imports stay fail-closed.
+both off, games open no host sockets and strictly-online ad hoc imports stay fail-closed.
 
 The card, the turn-off and the masking of inherited values are the player's. It always sets
 `SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`,
@@ -2661,12 +2669,16 @@ Online play, off by default; [#4085](https://github.com/Jstar269/nakagawa-recomp
 same ad hoc multiplayer between devices on one home network, with no server on the internet. One
 device hosts the room: its game serves the lobby and data relay (`src/core/nk_adhoc_lan_host.c`) on
 the one address its card names, and its own game joins it there; the others choose **Join another
-device** on their card and type that address. The card is the only way to turn it on: it names the
+device** and type that address or use **Find rooms** and pick an address. Either way, check it
+before you choose **TURN ON**. To let others find you, start hosting in the game, then open
+**Settings > Online and developer > Room details** and choose **Show room**. Keep that card open.
+[Finding rooms](ONLINE_FEATURES.md#local-play) sends unencrypted messages on your home network.
+The card is the only way to turn Local play on. It names the
 exact address and role (host, with the subnet it accepts, or join), what the other players'
 devices receive (the same items Online play sends a server), and that the traffic is unencrypted
 plain TCP on ports `27312` and `27313`, so devices on the network can read it and any program that
 speaks this protocol can join the room. **Host here** names this device's next private or link-local
-IPv4 address; there is no broadcast discovery. The host listens on that address only, never on
+IPv4 address. The game listens on that address only, never on
 every interface, and only while the hosting game's ad hoc session runs; it accepts only loopback and
 private or link-local devices inside that address's subnet, at most 16 players, with bounded
 buffers, rates and timeouts, and it never opens an outbound connection. A player who

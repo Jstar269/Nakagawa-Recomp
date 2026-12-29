@@ -301,7 +301,8 @@ and was the last input, the control shows hover: a secondary, danger or tab cont
 primary button with `accent_hover`, a card fills with `surface_high` and its edge becomes `line_strong`, and the
 add card fills with `surface_raised`. Held down on the control it went down on, it shows press: `accent_pressed`,
 `pressed_danger`, or `pressed` for every other control (the add card: `surface_high`). A key or a pad button hides hover until the pointer moves
-again, and the pointer leaving the window clears it. Hover never moves focus, and only the ring shows focus
+again, and the pointer leaving the window clears it. A finger leaves after the tap or drag. A cancelled
+touch never clicks. A pen can still hover. Hover never moves focus, and only the ring shows focus
 (`test_pointer_hover_and_press` and `test_pointer_respects_clip` in `tests/native/test_nk_ui_core.c`).
 
 ### Layout grid
@@ -454,8 +455,10 @@ cut motion too; the motion itself is tested at a moving clock in `tests/native/t
 
 Four project-authored ribbons drift behind every launcher screen (`nk_ui_waves_element`, drawn first and outside
 the layout), never in game. Their combined alpha is capped so every text colour keeps WCAG AA over the brightest
-point. The SDL_Renderer and Vulkan backends both draw them through the CPU reference at a third of the window
-size, scaled up with a linear filter, and keep the frame until the command changes.
+point. SDL_Renderer and Vulkan reuse the same texture until the wave command changes. Both draw it on the CPU
+at a third of the window width (up to 480 pixels) and scale it up with a linear filter. In each column the CPU
+blends only the rows each ribbon covers. All four ribbons use one table of opacity values per picture.
+`test_wave_picture` compares each RGBA channel with the original formula and allows one step of difference.
 
 ## Components
 
@@ -1070,8 +1073,9 @@ CHEATS on the title page, between SAVES and BACK, opens a flow card, 720 px wide
 there for a disc the user added, not for the showcase demos, and reads "CHEATS (2 ON)" while the Cheats setting is on
 and a start would apply cheats. The eyebrow is CHEATS (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE`
 and one `BODY_S` `muted` line saying where the list is from ("From your file cheats/*DISC_ID*.ini.", or the cheat
-database) and that a change applies the next time the game starts; a game with no cheat file gets where to put one
-instead. A `warning` line follows when the file or the saved choices cannot be used. The next `BODY_S` line says
+database) and that a change applies the next time the game starts. For a missing file, Android points to the cheat
+database in Settings. A computer also shows where to put the file. A `warning` line follows when the file or the
+saved choices cannot be used. The next `BODY_S` line says
 what a start applies: "Cheats are off. Nothing here applies until you turn Cheats on." in `muted`, or the count of
 cheats on in `ready`, in `warning` when one of them cannot run. One row of buttons: CHEATS: ON or CHEATS: OFF (the
 Settings switch, the first focus) and BACK. A `BODY_S` `warning` line under them says why the last change was
@@ -1114,13 +1118,13 @@ in the dialog card the wizard and error screens use, 820 px wide. A status pill 
 `muted`, CAN'T PLAY YET or NOT ON THE LIST YET `error`) with the disc ID and YOUR DISC (or BETA / UNOFFICIAL) tags; the game's name in
 `TITLE` ("PSP game" when the disc has none); one `BODY` lead saying what Nakagawa can do with it; then the checks in an
 inset box, one row each: the status word in its colour (132 px), what was checked (124 px), and the sentence in
-`muted`, two lines of it from a 680 px tall window and one below that. Verify allows two lines from 720 px.
+`muted`. Here and on Check the disc, each row grows to fit its whole sentence.
 On both screens, NOT BUILT YET, CHECKED LATER and missing or stand-in fonts use `muted`. Fonts shows the game
 page's short note. Settings > PSP fonts keeps the full list. A check the player can act on, such as an unreadable
 font import, uses `warning`. Only a check that keeps the disc out of the library uses `error`.
 A disc this version cannot use is not offered to the library: its reason replaces the
-lead's second line and the card offers CHOOSE ANOTHER DISC and BACK. While the disc is read, the card shows its path,
-an indeterminate bar and CANCEL. The whole card fits the 960 x 540 minimum window.
+lead's second line and the card offers CHOOSE ANOTHER DISC and BACK. While the disc is read, the card shows its file name on Android,
+an indeterminate bar and CANCEL. The card scrolls in a short window.
 
 A disc whose program files are encrypted, and that only needs decrypted copies the user makes from their own disc,
 is not a dead end ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). Its pill reads NEEDS YOUR FILES
@@ -1173,11 +1177,15 @@ player goes to another window, including one on a second screen. In Online or Lo
 seconds after the session ends or the lobby is lost. A new session cancels that pause (#6066).
 LAUNCHER AND SOUND contains Game volume, Launcher fullscreen,
 Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page music, then
-the controller and saves folder captions. CHECK FOR UPDATES opens the Updates card and asks GitHub
+the controller and saves folder captions. A build without update checks says so and offers no retry or
+check at start. Otherwise CHECK FOR UPDATES opens the Updates card and asks GitHub
 (see [network use](SETUP.md#network-use)). Left and Right go to the row beside in the other card, which each
 row names (`nk_ui_focus_beside`): a name that wraps at a larger text size sets the two cards' rows unevenly, and
 the page may have scrolled that row out of view, yet the move never lands on the row above or on the top bar.
 A switch leaves most of its cell empty, so its name takes that room before it wraps.
+
+On Android, Settings omits Game fullscreen and the private saves path. Only a Roomy landscape window
+offers Launcher fullscreen. Accessibility shows the display scale even when Compact fits the page at another scale.
 
 A line between the page and the prompt bar says in one sentence what the row the player is at does (#4546), in
 `BODY_S` `muted` on `surface_raised`, as wide as the cards. The page's heading sentence already says that game settings
@@ -1194,7 +1202,8 @@ one that is not its control's in the catalog, and for a row the line pushes out 
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
 REMOVE BUILD TOOLS; #4009: the build games when added switch, on by default); the online options, the notices, build
-tools and cache and the removal check are dialog cards.
+tools and cache and the removal check are dialog cards. The bar says BACK TO SETTINGS only for a direct
+return. BACK on a licence document returns to Third-party notices, whether opened from Settings or About.
 REMOVE IMPORTED FONTS (#5592) on PSP fonts opens a question that says which fonts it removes and how to
 import them again. CANCEL has focus beside REMOVE FONTS. Back cancels. Both answers return to PSP fonts.
 The button is disabled while there is no import to remove.
@@ -1462,6 +1471,10 @@ the stick's four keys (UP, DOWN, LEFT, RIGHT; I, K, J and L by default) as rows 
 pushes that axis to its edge in game, then the keys Nakagawa keeps. Under the card, beside BACK, MOUSE AIM: OFF or
 MOUSE AIM: ON says whether the mouse moves that stick too; the card has no room for it at the largest text size.
 
+On Android, LAYOUT beside TOUCH PAD opens a preview of the current mapping (#6169). NEXT BUTTON
+has focus. Drag a button or use the direction and size buttons. The two views keep separate
+positions and sizes. Reset clears the view shown. Done and Back return to LAYOUT.
+
 With CONTROLLER shown, the same row has MENU SELECT: BOTTOM or MENU SELECT: RIGHT (#2576). It
 chooses which of the pad's two buttons selects in the launcher and in the in-game menu; the other one goes back, here
 when held too. It is a setting of the launcher (`confirm_button` in `settings.json`, `south` or `east`, handed to a game
@@ -1568,13 +1581,16 @@ developer mode ends. The screens keep their width, so the panel covers their rig
 
 ### First run (C7)
 
+On Android the launcher draws the start mark after reading settings, before loading the library,
+recovering files, finding demos and reading controller pictures.
 The first frame starts a one-second clock while the library checks its packages. The mark stays
 until those checks finish. A press skips it and goes no further. Direct launches, returns from a game,
 named views, captures, scripts and runs without a window skip it. Reduce motion cuts to the next
 page as soon as the library is ready.
 
 Only a profile without games, settings or a nickname sees Welcome. ADD A GAME opens the disc
-page of the setup. TRY A DEMO focuses the first demo, and LOOK AROUND opens the library. Each saves
+page of the setup. TRY A DEMO opens the first playable demo's game page in the library row's order.
+Back returns to the library. Without a playable demo the button is absent. LOOK AROUND opens the library. Each saves
 `welcome_done` in settings version 2. Nickname stays in Settings. The mark moves from 26% of the
 page height to 21% on Welcome or to the top bar's actual box in 0.65 seconds. Pages fade over
 0.45 seconds. Setup slides out 30% and in 40% over 0.6 seconds, reversing on Back.
@@ -1589,6 +1605,7 @@ GAME chooses and checks the disc. BUILD GAME and SKIP save the game and copy fil
 The game's tools question comes before LOOK. BACK never queues the same request again.
 A tools download that fails, or a build that can't start, shows its card over the setup, and the card's Back goes on
 with the setup.
+After a copy, Back to the picker shows the finished copy and the file name Android supplied.
 BACK on GAME leaves the setup and ends the copy of a picked file, and GAME says "Import canceled." when the setup
 opens again.
 LOOK sets the library default, the game's Ace switch where available and text size.
@@ -1596,7 +1613,8 @@ CONTROLS appears with a controller and offers setup for an unknown one. NAME gro
 and game language. A nickname or update question answered before this setup is left out, chip included. BACK passes
 by an update question answered in this setup. Android can ask for build notifications instead during a build. PLAY shows
 progress, the ready game or how to build later.
-Leaving for the library keeps the build running. Developer mode and PSP fonts live in Settings.
+PLAY fades to the library over 0.45 seconds. The mark glides between the two top bars. Reduce motion
+keeps the cut. The build keeps running. Developer mode and PSP fonts live in Settings.
 
 ### Error dialogs (C8)
 

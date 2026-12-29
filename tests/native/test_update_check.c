@@ -4090,8 +4090,7 @@ static bool make_dir_link(const char *link, const char *target) {
 #endif
 }
 
-/* Android (#5381 review): the APK a finished install came from goes when the new version
-   starts, and nothing else in the folder does. */
+/* Android (#5381, #6196): package_builder_download_verified writes the APK to <name>.part. */
 static void test_installed_apks_go(void) {
     static const struct {
         const char *name;
@@ -4100,11 +4099,18 @@ static void test_installed_apks_go(void) {
         {"nakagawa-recomp-0.1.0-android-arm64.apk", true},
         {"nakagawa-recomp-0.1.1-android-arm64.apk", true},
         {"nakagawa-recomp-0.1.1-rc.1-android-arm64.apk", true},
+        {"nakagawa-recomp-0.1.0-android-arm64.apk.part", true},
+        {"nakagawa-recomp-0.1.1-android-arm64.apk.part", true},
+        {"nakagawa-recomp-0.1.1-rc.1-android-arm64.apk.part", true},
         /* Downloaded and not installed yet. */
         {"nakagawa-recomp-0.1.2-android-arm64.apk", false},
+        {"nakagawa-recomp-0.1.2-android-arm64.apk.part", false},
         /* Not a file Download names: another build, another name, no version. */
         {"nakagawa-recomp-0.1.0-windows-x64.zip", false},
-        {"nakagawa-recomp-0.1.0-android-arm64.apk.part", false},
+        {"nakagawa-recomp-0.1.0-android-arm64.apk.part.part", false},
+        {"nakagawa-recomp-0.1.0-android-arm64.apk.part.bak", false},
+        {"nakagawa-recomp-0.1.0-android-arm64.zip.part", false},
+        {"nakagawa-recomp-v0.1.0-android-arm64.apk.part", false},
         {"my-nakagawa-recomp-0.1.0-android-arm64.apk", false},
         {"xxxxxxxx-xxxxxx-0.1.0-android-arm64.apk", false},
         {"nakagawa-recomp-android-arm64.apk", false},
@@ -4131,7 +4137,19 @@ static void test_installed_apks_go(void) {
     assert(nk_update_remove_installed_apks(NULL, "0.1.1") == 0u);
     /* A development build of 0.1.1 is older than 0.1.1. */
     assert(nk_update_remove_installed_apks(downloads, "0.1.0-dev") == 0u);
-    assert(nk_update_remove_installed_apks(downloads, "0.1.1") == 3u);
+    snprintf(path, sizeof(path), "%s%cnakagawa-recomp-0.0.9-android-arm64.apk.part", downloads, sep);
+    assert(nk_platform_mkdir_p(path));
+#if !defined(_WIN32) && !defined(_WIN64)
+    char link[NATIVE_TEST_PATH_MAX + 96];
+    snprintf(link, sizeof(link), "%s/nakagawa-recomp-0.0.8-android-arm64.apk.part", downloads);
+    assert(symlink("notes.txt", link) == 0);
+#endif
+    assert(nk_update_remove_installed_apks(downloads, "0.1.1") == 6u);
+    assert(nk_platform_inspect_entry(path, &size) == NK_ENTRY_DIRECTORY);
+#if !defined(_WIN32) && !defined(_WIN64)
+    assert(nk_platform_inspect_entry(link, &size) == NK_ENTRY_OTHER);
+    assert(unlink(link) == 0);
+#endif
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         snprintf(path, sizeof(path), "%s%c%s", downloads, sep, files[i].name);
         assert(nk_platform_file_exists(path) == !files[i].goes);

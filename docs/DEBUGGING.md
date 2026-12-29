@@ -153,6 +153,16 @@ reordering and triangle acceptance; `assembly` is the accepted screen-space proj
 is an additional front-end stage. These timers add measurement overhead and are for attribution
 runs, not absolute cadence claims.
 
+For a game-free comparison on Linux, run
+`make CC=gcc BUILD_DIR=build/ge ge-cpu-profile-validate-selftest`, then
+`taskset -c 0 build/ge/ge_cpu_profile_validate_selftest --frontend 10`.
+Pick an available core. Each round times 40 runs of 160 small draws with matrix uploads,
+skinning, lighting and clipping. A triangle hook takes the result before rasterization.
+`ns` covers all 6,400 draws. Compare medians for each row spacing (`stride` in vertices)
+on the same core. The 256-wide case tests cache conflicts. The selftest checks that each
+indexed corner needs one transform per draw and that both layouts give the same colour
+and depth. The benchmark allows at most 200 list checks per 160 draws on average.
+
 `ge_cpu_profile_validate()` checks a `ge_cpu_profile_get()` snapshot against the relations the GE's
 own counting code establishes: sub-phase time inside list time, phase calls against their
 command counters, the coarse and sparse profiles' per-draw counts against each other, the sparse
@@ -644,6 +654,34 @@ not matched yet. The list is derived from a title's code, so keep it with the ti
 build inputs and out of the repository. A changed list is not a Makefile prerequisite, so
 rebuild the title's `_recomp.c` after merging.
 
+**Learn from play (#4008).** On a PC, turn this on for one game under **Session recording**.
+It starts off. The game's `learn_from_play` switch lives in `library.json`. Each run writes only
+miss addresses and counts under `<user data>/cache/bringup/<DISC_ID>`. After exit the player
+renames `miss-*.part` to `miss-*.txt`. Steam and command-line launches end there.
+
+The launcher checks pending games in the background at startup and after play, one at a time.
+It takes over a leftover `.part` only once the game has released its locks. Starting a game or
+build or closing the launcher stops the check. Unchecked files wait for the next scan. At eight
+pending files per game, recording pauses. Each run has at most 2,048 addresses. The check refuses
+a run over 32 KiB or a merged list over 2 MiB or 65,536 addresses. Under the game's build lock,
+it merges finished runs into a sorted `seeds.txt` with one entry per address. The check runs
+offline. Nothing is sent. Code captures follow their separate rules below.
+
+The private `review.json` lists executable ranges, the analysis result for each address and the
+result for each capture. A known entry, an unaligned or out-of-range address, a continuation in
+another frame or code the emitter cannot translate earns no offer. A new entry that passes the
+checks or a new translatable capture sets the `rebuild` flag. Choose **REBUILD GAME** or **Add to
+queue** on the game page. Play stays available. A failed build keeps the previous verified package
+and the offer. A successful PC build clears the flag. Turning learning off stops recording and
+using the address list. Clearing the build cache removes the files and keeps the switch.
+Removing the game removes both.
+
+The cache key uses the sorted addresses and capture contents. The file names and run order do
+not enter it. In `build-report.json`, `cache.codegen_options` counts the inputs under `miss_seeds`
+and `code_captures`. For each present input kind, `coverage.static` counts applied, known and
+ignored entries. The private lists stay out of the package. The bring-up report's `seeded` flag
+says whether the package it launched used either input.
+
 **Seeds from an executable's symbols (#3912).** A few discs carry an executable with its symbol table.
 `miss_seeds.py symbols` adds that table's function symbols to a seed list and keeps the seeds the list
 already holds. The build takes and judges the list through `--miss-seeds` as above:
@@ -697,8 +735,8 @@ The player's launcher sets `SR_CODE_CAPTURE` for every title it starts, to the t
 `<user data>/cache/bringup/<DISC_ID>/captures` (created on launch, removed with the title's build
 cache). A value you set yourself is kept, and an empty one turns the capture off where the platform
 keeps empty variables. The player's BUILD GAME and REBUILD GAME (`nk_cli.py build-package`)
-translate every capture that folder holds, so a rebuild takes the call the last run stopped at
-(#4010). This translation in the player's build is Experimental: it is shown on synthetic captures
+try to translate each capture in that folder (#4010). The next run can take the call once
+instruction-cache maintenance binds a translation with matching words. This translation in the player's build is Experimental: it is shown on synthetic captures
 only, not yet measured on a retail title (#1933). Each capture must parse and carry the name the
 runtime gives its bytes. The build's preflight refuses a damaged or misnamed file as
 `PACKAGE_CODE_CAPTURE_INVALID` before anything is built, and the player shows the refusal on its
@@ -1868,6 +1906,12 @@ captures and asserts zero validation-layer errors under `SR_VULKAN_VALIDATION`;
 `fbcap-selftest` (part of `native-core-tests`) byte-checks the presenter-neutral publisher
 itself, with no GPU or window.
 
+`SR_FBDUMP` also writes all 2 MiB of video memory to `edram.bin`. The GE writes
+`fb_content.ppm` when a list samples a nonblack texture and the frame has more nonblack
+pixels than the last one it saved (`SR_GEDUMP` or `SR_FBDUMP`). With `SR_GESTAT` and
+`SR_FBSNAP`, it also writes `snap_fNNNNN.ppm` at the end of a statistics window.
+All three files keep the pixel at `0x04084000`. Only a CPU word load reads GE status there.
+
 #### Headless VRAM capture and PNG export
 
 Set `SR_VRAMDUMP=<vblank>[,<vblank>...]` and `SR_VRAMDUMP_DIR=<existing-directory>` to capture at up to eight unique vblank numbers. A request is serviced only when that vblank presents a display frame; an unpresented selection is reported as `NOT_CAPTURED`. Each serviced selection writes `vram_<vblank>.bin` (the complete 2 MiB PSP VRAM image) and `vram_<vblank>.json` (display and GE draw framebuffers, depth buffer, bound texture-level registers, and loaded CLUT metadata/data). This is off by default and host-side. A GPU backend may materialize pending render-target state at the capture boundary before copying it. A texture level outside the captured VRAM image is marked `in_vram: false` and cannot be exported from that snapshot; report it as an unavailable VRAM surface under issue #314. In developer mode the pause menu's VRAM viewer also shows the captures the run wrote ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)).
@@ -2421,7 +2465,7 @@ capture.
 | `SR_SYSLOG=1` | Log system calls |
 | `SR_WAKELOG=1` | Log thread wakeup events |
 | `SR_HLE_DIAGNOSTICS=1` | Enable the retained title-scoped HLE diagnostic reads only for a validated `codegen_profile: "hst"` build; generic and public fixture profiles remain inert |
-| `SR_REAL_MODULE_START` | `sceKernelStartModule` entry gate, tri-state. `1` runs a translated/real `module_start` for any module; unset (the default) runs it for `libfont.prx` and for guest-placed modules whose exports host HLE does not serve, so the guest owns its own readiness while `psmf.prx`, `libpsmfplayer.prx` and unknown paths keep the host bypass; `sceKernelLoadModule` resolves a relative path against the calling thread's `sceIoChdir` directory, as `sceIoOpen` does, so a title that loads `Target/libfont.prx` from its data directory gets the translated module its manifest declares; `0` is the environmental kill switch and runs no `module_start` for any module. For libfont, disabled or unavailable startup reports `LIBFONT_STARTUP_UNAVAILABLE`, does not write readiness, writes the semantic boundary `libfont-startup-unavailable` (issue 299) to `SR_BOOT_EVENT_FILE` and stops the run with exit status 11. Any other value is refused with one diagnostic and the default is used. Tracked runtime-placed module records use real stop/unload transitions; stop invokes `module_stop` only if the start entry ran and its translation is available. Unknown IDs keep trace behavior when the gate is disabled. |
+| `SR_REAL_MODULE_START` | Unset runs translated `libfont.prx` and runtime-placed modules the host does not serve. At manifest addresses the host keeps the player and MPEG. A skipped start logs `PRX_MODULE_HOST_SKIPPED_STOP` at stop and runs no stop entry. Developers can set `own` to run the game's [movie libraries](LLE_FIDELITY_ARCHITECTURE.md#implemented-boundary-today-public-source) (`scePsmfPlayer`, `scePsmf`, `sceMpeg`) at either placement, including their stop entries. The draft froze in the first Hot Shots Tennis movie. Before changing the default, run Hot Shots Tennis and LittleBigPlanet with `own`. In each, play the first movie to the end with sound, test a skip and play a second movie. `1` allows any translated start. `0` blocks all starts, including libfont. Other values warn once and use the default. If libfont cannot start, the runtime reports `LIBFONT_STARTUP_UNAVAILABLE`, leaves readiness alone, writes `libfont-startup-unavailable` to `SR_BOOT_EVENT_FILE` and exits with status 11. `sceKernelLoadModule` resolves relative paths against the calling thread's current directory. Unknown module IDs return `SCE_KERNEL_ERROR_UNKNOWN_MODULE`. |
 | `SR_USER_DATA_ROOT=ABSOLUTE_PATH` | The per-user data directory, which is the one font root: the runtime reads the imported font cache at `<this>/fonts/v2` for the `flash0:` font device and the HLE `sceFont` shim. The launcher sets it for the child, overriding any inherited value. Unset uses the platform per-user directory; a runtime root does not move it. A relative or empty value is named once on stderr (`flash0: SR_USER_DATA_ROOT ...`) and skips the user-imported source, so the project font is served; it never falls back to another root. "Unreadable" means the environment read itself failed (the process could not read its own environment); that is named the same way, and skips the source too. Only an absent variable takes the platform directory. |
 | `SR_GAME_TITLE=NAME`, `SR_DISC_ID=ID` | The game's name (its PARAM.SFO TITLE) for the window caption and the pause overlay, and the disc ID the pause overlay shows ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/1159)). The disc ID also decides whether a texture pack whose `textures.ini` has a `[games]` list is read: one that names other games only, or any game when `SR_DISC_ID` is unset, is refused. The runtime drops control characters and malformed UTF-8 from the name. The launcher sets both for the child, empty when it has none, so an inherited value never names another game. Unset or empty captions the window "Nakagawa Recomp" alone, and the pause shows "Paused" and no disc ID. |
 | `SR_UI_ROOT=PATH` | The player's folder, where the pause overlay finds the UI fonts (`assets/fonts/ui`) and, if one was put there, the SDL3_ttf library. The launcher sets it for the child. Unset or empty tries the runtime's own folder only; a run started without the player that wants the pages sets it to a folder with `assets/fonts/ui`, such as the source tree. Only a test build also reads the fonts from the working directory. When no folder has them the pause shows the frozen frame without its pages and says why once (`SR_PAUSE: the overlay pages are unavailable ...`). The same fonts draw the Ace UI's text, readout and notice, the cheats marker and the render notice, so such a run loses those too: each Ace feature reports itself unavailable with the reason, and with no cheats marker drawn no cheat is applied for the rest of the run. |

@@ -180,40 +180,27 @@ static uint32_t find_module_info(FILE *f, const SrElfPhdr *ph, unsigned phnum,
     return UINT32_MAX;
 }
 
-/* TD-26 runtime gate: real module_start / module_stop execution. */
-static int real_module_start_enabled(void) {
-    const char *e = getenv("SR_REAL_MODULE_START");
-    return (e != NULL && strcmp(e, "1") == 0);
-}
-
-/* The same variable is a tri-state gate for sceKernelStartModule, because "0" is an
- * environmental kill switch an operator sets to keep the Sony init path off the host
- * and therefore has to cover every module, libfont included:
- *   "1"    - translated/real module_start may run for any module.
- *   unset  - translated libfont module_start runs, so the guest owns its own
- *             readiness, and so does a guest-placed module's unless host HLE serves
- *             its exports; every other module keeps the host bypass in h_StartModule.
- *   "0"    - no module_start runs for any module; libfont stops the run by name
- *             instead of synthesizing guest readiness.
- * Any other value is refused rather than guessed, and the refusal is named once. */
+/* Append new policies to keep the values in saved states. */
 typedef enum {
     MODULE_START_ALLOW_ALL,
-    MODULE_START_LIBFONT_ONLY,
-    MODULE_START_NONE
+    MODULE_START_DEFAULT,
+    MODULE_START_NONE,
+    MODULE_START_OWN
 } ModuleStartPolicy;
 
 static ModuleStartPolicy module_start_policy(void) {
     const char *e = getenv("SR_REAL_MODULE_START");
-    if (e == NULL || e[0] == '\0') return MODULE_START_LIBFONT_ONLY;
+    if (e == NULL || e[0] == '\0') return MODULE_START_DEFAULT;
     if (strcmp(e, "1") == 0) return MODULE_START_ALLOW_ALL;
     if (strcmp(e, "0") == 0) return MODULE_START_NONE;
+    if (strcmp(e, "own") == 0) return MODULE_START_OWN;
     static int s_logged_bad_value = 0;
     if (!s_logged_bad_value) {
         s_logged_bad_value = 1;
         fprintf(stderr, "SR_REAL_MODULE_START: unsupported value \"%s\"; using the default "
                         "(translated libfont and guest-placed module startup)\n", e);
     }
-    return MODULE_START_LIBFONT_ONLY;
+    return MODULE_START_DEFAULT;
 }
 
 /* A module-name test, not a substring test: the match has to be a whole path
@@ -618,20 +605,21 @@ LoadedModule *alloc_loaded_module_slot(void) {
 uint32_t s_last_prx_entry = 0;
 uint32_t s_last_prx_stop = 0;
 uint32_t s_last_prx_base = 0;
-/* The last module register_prx_exports read exports a function host HLE implements: its
- * identity is the export table, never its path (#1385). */
-static int s_last_prx_host_served = 0;
+/* A host-served export outside the selected libraries wins in either order. */
+static ModuleExports s_last_prx_exports;
 /* The $gp of the image load_prx_image last staged or found resident, as its module info
  * records it after relocation. */
 static uint32_t s_last_prx_gp = 0;
 
+static int guest_module_owns_library(const char *lib);
 static const char *var_export_add(const char *lib, uint32_t nid, uint32_t addr, uint32_t owner);
 
 /* host_path is the module as staged (guest_module_path(): <SR_MODULE_DIR>/<file>), UTF-8. A path
  * that does not open is a missing module, reported by name; the same name under another
  * directory is never taken in its place. */
 unsigned register_prx_exports(const char *host_path, uint32_t base) {
-    s_last_prx_host_served = 0;
+    const int own = module_start_policy() == MODULE_START_OWN;
+    s_last_prx_exports = MODULE_EXPORTS_OTHER;
     FILE *f = sr_fopen_utf8(host_path, L"rb");
     uint8_t eh[52], mi[52];
     SrElfPhdr ph[16];
@@ -720,7 +708,7 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
                 uint32_t name_ptr;
                 memcpy(&name_ptr, e, 4);
                 char lib[SR_PRX_LIBNAME_LEN] = "";
-                uint32_t name_off = nvars && name_ptr
+                uint32_t name_off = (nvars || own) && name_ptr
                     ? prx_vaddr_to_file(ph, phnum, name_ptr, base, file_len) : UINT32_MAX;
                 if (name_off != UINT32_MAX && name_off <= (uint32_t)LONG_MAX &&
                     !fseek(f, (long)name_off, SEEK_SET)) {
@@ -738,6 +726,9 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
                         exit(1);
                     }
                 }
+                int media = own && guest_module_owns_library(lib);
+                if (media && nfuncs && s_last_prx_exports != MODULE_EXPORTS_HOST)
+                    s_last_prx_exports = MODULE_EXPORTS_MEDIA;
                 for (unsigned i = 0; i < nfuncs; i++) {
                     uint32_t target = pairs[count + i];
                     /* Export targets are PRX-relative virtual addresses.  Zero is a
@@ -745,7 +736,7 @@ unsigned register_prx_exports(const char *host_path, uint32_t base) {
                      * nonzero base; only reject the final absolute-address wrap. */
                     if (target <= UINT32_MAX - base &&
                         sr_hle_register_late_import(pairs[i], base + target)) registered++;
-                    if (hle_find(pairs[i])) s_last_prx_host_served = 1;
+                    if (!media && hle_find(pairs[i])) s_last_prx_exports = MODULE_EXPORTS_HOST;
                     if (target <= UINT32_MAX - base) {
                         if (pairs[i] == 0xd632acdbu) {
                             s_last_prx_entry = base + target;
@@ -775,7 +766,7 @@ out:
 unsigned sr_hle_test_register_prx_exports(const char *host_path, uint32_t base) {
     return register_prx_exports(host_path, base);
 }
-int sr_hle_test_last_prx_host_served(void) { return s_last_prx_host_served; }
+int sr_hle_test_last_prx_host_served(void) { return s_last_prx_exports == MODULE_EXPORTS_HOST; }
 #endif
 
 /* The staged path of a guest module, <root>/<file>, as UTF-8. The root is SR_MODULE_DIR, read
@@ -1491,6 +1482,7 @@ int loadexec_module_file_matches_translation(const char *file) {
  * in hle_videocodec.c) and the kernel; titles that load the firmware copy keep the host
  * sceMpeg handlers. */
 static int guest_module_owns_library(const char *lib) {
+    if (strcmp(lib, "scePsmf") == 0) return module_start_policy() == MODULE_START_OWN;
     static const char *const owned[] = { "scePsmfPlayer", "sceMpeg" };
     for (size_t i = 0; i < sizeof(owned) / sizeof(owned[0]); i++)
         if (strcmp(lib, owned[i]) == 0) return 1;
@@ -1800,7 +1792,7 @@ static uint32_t place_guest_module(const char *file, const SrModuleCode *code,
             }
             exported++;
         }
-        if (hle_find(e->nid) && !guest_module_owns_library(e->lib)) mod->host_served = 1;
+        if (hle_find(e->nid) && !guest_module_owns_library(e->lib)) mod->exports = MODULE_EXPORTS_HOST;
     }
     note_psmfplayer_lib_version(&img);
     mod->runtime_placed = 1;
@@ -1876,7 +1868,7 @@ static uint32_t admit_loaded_module(LoadedModule *mod, const char *api, const ch
                 file, uid, mod->image_base,
                 mod->image_base + (mod->code->link_high - mod->code->link_low), mod->gp,
                 mod->module_start, mod->module_stop,
-                mod->host_served ? " host-served" : "");
+                mod->exports == MODULE_EXPORTS_HOST ? " host-served" : "");
     }
     return uid;
 }
@@ -1898,7 +1890,7 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
     s_last_prx_entry = 0;
     s_last_prx_stop = 0;
     s_last_prx_base = 0;
-    s_last_prx_host_served = 0;
+    s_last_prx_exports = MODULE_EXPORTS_OTHER;
     s_last_prx_gp = 0;
     if (declared && placement == SR_GUEST_MODULE_RUNTIME) {
         uint32_t error = load_guest_placed_module(file, required, option, mod);
@@ -1913,7 +1905,7 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
         mod->module_start = s_last_prx_entry;
         mod->module_stop = s_last_prx_stop;
         mod->image_base = s_last_prx_base;
-        mod->host_served = s_last_prx_host_served;
+        mod->exports = s_last_prx_exports;
         mod->gp = s_last_prx_gp;
         (void)prx_image_bounds(mod->image_base, NULL, &mod->image_end);
         module_info_from_image(mod);
@@ -2293,10 +2285,11 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     if (refused) return refused;
     uint32_t modid = A0;
     LoadedModule *mod = find_loaded_module(modid);
-    /* libfont's translated module_start runs under the default gate (module_start_policy),
-     * so its module_stop runs too. A trace-only stop here would leave the module STARTED,
-     * and sceKernelUnloadModule would refuse it with NOT_REMOVABLE. */
-    if (!real_module_start_enabled() && mod &&
+    /* Libfont and opted-in movie libraries need a real stop. A trace alone leaves
+     * the module STARTED and prevents unload. */
+    const ModuleStartPolicy stop_policy = module_start_policy();
+    if (stop_policy != MODULE_START_ALLOW_ALL && mod &&
+        !(stop_policy == MODULE_START_OWN && mod->exports == MODULE_EXPORTS_MEDIA) &&
         !mod->runtime_placed && !module_path_is(mod->path, "libfont.prx") &&
         mod->state == MODULE_STATE_STARTED && mod->start_entry_ran && mod->module_stop != 0) {
         uint32_t uid = sched_current_uid();
@@ -3040,7 +3033,7 @@ void hle_module_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_last_prx_entry);
     SR_STATE_FIELD(io, s_last_prx_stop);
     SR_STATE_FIELD(io, s_last_prx_base);
-    SR_STATE_FIELD(io, s_last_prx_host_served);
+    SR_STATE_FIELD(io, s_last_prx_exports);
     SR_STATE_FIELD(io, s_last_prx_gp);
     SR_STATE_FIELD(io, s_deferred_self_stop_uid);
     SR_STATE_FIELD(io, s_deferred_self_stop_thread_uid);
@@ -3208,12 +3201,14 @@ int sr_hle_test_set_fixed_module_image(uint32_t uid, uint32_t base, uint32_t end
  * code laid out by the guest allocator: its module_start runs by default, as libfont's does,
  * unless host HLE implements one of its exports -- then the host keeps serving them and the
  * guest init is bypassed like every other host-served module's. An export of a library the
- * guest owns (guest_module_owns_library) never makes its module host-served. */
+ * guest owns (guest_module_owns_library) never makes its module host-served.
+ * At a manifest address only libfont starts by default. "own" adds movie libraries. */
 static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy policy) {
-    int guest_owned_start = module_path_is(mod->path, "libfont.prx") ||
-                            (mod->runtime_placed && mod->code && !mod->host_served);
-    return policy == MODULE_START_ALLOW_ALL ||
-           (policy == MODULE_START_LIBFONT_ONLY && guest_owned_start);
+    if (policy == MODULE_START_ALLOW_ALL) return 1;
+    if (policy == MODULE_START_NONE) return 0;
+    if (module_path_is(mod->path, "libfont.prx")) return 1;
+    if (mod->runtime_placed) return mod->code && mod->exports != MODULE_EXPORTS_HOST;
+    return policy == MODULE_START_OWN && mod->image_base && mod->exports == MODULE_EXPORTS_MEDIA;
 }
 
 /* sceKernelStartModule answers a start with the started module's UID, not 0. Measured on a
@@ -3302,11 +3297,7 @@ static uint32_t h_StartModule(CpuState *s) {
      * unavailable, so it reaches the fail-closed startup boundary below. */
     int refuse_unavailable_libfont = policy == MODULE_START_NONE && is_libfont;
 
-    /* A module whose exports host HLE implements (the PSMF and PSMF-player libraries, for
-     * example) keeps the host bypass: its real module_start is SDK init code that assumes a
-     * real PSP kernel underneath and hangs on an unconditional WaitSema. What the record knows
-     * of a module is its export table (host_served), never a substring of its path, so a
-     * look-alike file name changes nothing (#1385). */
+    /* Identify a host-served module by its exports, never a path substring (#1385). */
     if (!allow_entry && !refuse_unavailable_libfont) {
         if (policy == MODULE_START_NONE) {
             nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> "
@@ -3315,7 +3306,7 @@ static uint32_t h_StartModule(CpuState *s) {
         } else if (mod->runtime_placed) {
             nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> host HLE serves "
                             "this module's exports; module_start not executed\n", uid, path);
-        } else if (mod->host_served) {
+        } else if (mod->exports == MODULE_EXPORTS_HOST) {
             nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> host HLE serves this "
                             "module's exports; module_start not executed\n", uid, path ? path : "");
         } else {
@@ -3409,7 +3400,7 @@ static uint32_t h_StartModule(CpuState *s) {
     /* Every module whose module_start never ran is named on each such start, not only the
      * first one in a run: a second untranslated module marked STARTED with no line would
      * hide its missing entry. */
-    if (mod->host_served) {
+    if (mod->exports == MODULE_EXPORTS_HOST) {
         nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s', entry=0x%08x) -> host HLE "
                         "serves this module's exports; module_start not executed\n",
                 uid, mod->path, mod->module_start);

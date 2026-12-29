@@ -763,9 +763,15 @@ that still runs holds open, and never through a link.
 Android has no relay: its game writes the run log itself, and gives the blocks
 between the first 1 MiB and the last 16 MiB back to the file system while it
 runs. Those parts read as zeros and the file's length and offsets stay as they
-were. Blocks with a `BOOT_EVENT`, `SEMANTIC_BOUNDARY` or `SR_MARK` line stay
-too, up to 4 MiB of them, so the file takes about 21 MiB at most. The kept log
-is the last 16 MiB, as before. Where the file system refuses, the file ends with an
+were. Up to 1,024 blocks with `BOOT_EVENT` or `SEMANTIC_BOUNDARY` lines stay.
+With 4 KiB blocks that is 1 + 16 + 4 = 21 MiB. With 16 KiB blocks it is
+1 + 16 + 16 = 33 MiB. Both figures are approximate since trimming runs in
+64 KiB steps. Blocks with problem marks do not count against the event limit.
+A mark starts with `SR_MARK:` and a space and fits in 160 bytes with its newline.
+The first 256 marks in the middle can add up to two blocks each, including
+the preceding newline, or another 2 or 8 MiB respectively. This bounds even
+a game that prints marks. The launcher saves the last 16 MiB and up to 64
+earlier marks. Where the file system refuses, the file ends with an
 `OUTPUT_STOPPED` line and the rest is only in the system log
 ([#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)).
 
@@ -1165,8 +1171,18 @@ The Linux HTTPS transport of [#5102](https://github.com/Jstar269/nakagawa-recomp
 the host's libcurl by name, and the player's `$ORIGIN` run path would find such a copy first
 ([#5169](https://github.com/Jstar269/nakagawa-recomp/issues/5169)).
 `tools/stage_install.py` writes the same file into an installed `bin/`, so portable and
-installed layouts share one identity contract. The player does not read it yet; a start-time
-check is open under #324.
+installed layouts share one identity contract.
+
+On Windows and Linux the player checks the manifest beside its executable before the window
+opens: every listed file has to be there with its size. A file that the list doesn't name is
+left alone, because a ZIP unpacked over an older version leaves old libraries behind.
+One worker checks SHA-256 hashes while the library opens. Play waits for the result.
+Command-line and windowless runs wait for all checks before they start. A missing or damaged
+file stops the player with a message. Windowless runs log the reason.
+Without a manifest, the player looks above `bin/` for `.nakagawa-install.json`, `SHA256SUMS.txt`
+or `source/`. These mark a package that needs the manifest. A developer build needs none.
+This check can catch a damaged install. It runs after the system has loaded the player and
+its startup libraries and cannot prove who made the package.
 
 ### Reproducible portable ZIP
 

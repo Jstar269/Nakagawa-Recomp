@@ -371,6 +371,9 @@ The package loader and AOT codegen hook (`tools/enhancement_package.py` and `too
 5. **Undeclared Properties:** Extra, unknown, or malformed JSON properties cause validation failure (`additionalProperties: false`).
 6. **Fallback to Authentic Baseline:** When an enhancement package fails to load or validate, the runtime and package builder do not crash or attempt a "best guess" partial patch. They refuse the package with a clear diagnostic and preserve 100% authentic execution.
 
+The optional root property `hold_during_media` (boolean) is planned for timing packages (section 11.3.16).
+Both format versions reject it today as an unknown property, even when it is `false`.
+
 ---
 
 ## 7. Project API vs. Third-Party Script Separation
@@ -544,6 +547,8 @@ A gated statement (a `gate_30hz`, `gate_30hz_hold` or `gate_30hz_store` site, an
 - A `gate_30hz_alt` site without `follows_gate` phases itself on re-entry: after at least one update in which it was not reached, it makes the stock call first, whatever the parity of the count. A `gate_30hz_phase` site counts its own state's time (section 9.2), so a state entered for the replay starts at an even phase.
 - `SR_RECORD` and `SR_REPLAY` replay a whole run from a fresh start, so the count starts at zero in both. A recording and its replay are made with the same package and the same `SR_EXPERIMENTAL_60HZ` value.
 - `TestReplayAtOddUpdateCount` in `tools/test_enhancement_package.py` compiles the generated gate, boundary count and `gate_30hz_alt` statement and starts a replay after odd and even numbers of updates.
+- Once the media hold of section 11.3.16 is implemented, use the same `SR_ENHANCEMENT_MEDIA_HOLD` value for
+  recording and replay. The recording header does not bind that value.
 
 **Checklist: logic rates above 60 Hz.** This section declares one rate: one logic update per VBLANK, twice the stock rate. A proposal for more updates per second (for a display above 60 Hz) is a new package format, not a new package (another stock rate is format version 2, section 9.11), and answers each of these first:
 
@@ -717,6 +722,18 @@ that a player turns on or off apart from the 60 FPS game logic. The field is an 
 | `alpha_edge_soften` | none: it names a texture by its keyed digest, not an instruction | none in the generated code; while the run's `shadow=soft` is in effect, the Vulkan GE renderer draws a matching texture from a copy with a softened alpha edge (section 10.23) |
 
 ### 9.9. A Code-Hook Package Beside the Timing Package
+
+**Ace at the game's own rate (#3522).** A Wider culling package can stand alone. To submit one,
+use schema 1, category `guest_memory_code_hook`, capability `widen_visibility` and symbolic
+`clip_x_widen` sites (section 11.3.6). Set `target_title_id`, `game_version` (the disc version)
+and `executable_sha256`. Leave out `rng_policy` and `update_boundary`. Check with
+`python tools/enhancement_package.py <file>`, then publish as in section 5.1 and submit only
+`assets/enhancements/<lowercase disc id>-cull.json`. Use section 5.2 for an Experimental
+declaration. The player leaves it off and shows its reason.
+
+The hook and the file patches of section 9.6.1 share one build slot. A file patch cannot offer
+Wider culling. The `load` and `soft_shadows` declarations in section 9.8 still need a timing
+package. A hook cannot carry arbitrary `ace_parts`.
 
 A build carries one enhancement package and, beside it, at most one `guest_memory_code_hook` package (section 2.3),
 so a title's Ace items that change guest memory build together with its 60 FPS game logic. The code-hook package
@@ -1136,6 +1153,12 @@ either name, and the publication audit refuses one wherever it is in the tree, i
 ends in `.evidence.json` or `.candidates.json` under another name is not a package's file, and neither check judges
 it.
 
+### 9.12. Media Hold (Not Yet Admitted)
+
+A game that decodes one picture per update can play a movie twice as fast when its update rate doubles.
+The proposed `hold_during_media` flag would restore the stock wait at `vblank_wait_2_to_1` sites alone.
+For the timing cost and the tests due before use, see section 11.3.16. No package ships with this flag.
+
 ## 10. Play Modes: Authentic, Enhanced and Ace
 
 The player offers three play modes per game (#2055):
@@ -1144,13 +1167,13 @@ The player offers three play modes per game (#2055):
 - **Enhanced:** "The same game, looking, sounding and running better." It turns on the project-authored improvements
   that work for any game: texture filtering, crisp system text, the speed readout, the game badge, widescreen, smooth
   motion, clean pitched sound, finer patches, smooth far textures, sharper enlarging and full 32-bit colour (section
-  10.11). A new library starts with texture filtering, crisp system text and the game badge on and the rest off, and a
-  graphics preset sets crisp system text and sharper enlarging, and Ultra also full 32-bit colour (section 10.1); finer
+  10.11). A new library starts with texture filtering, crisp system text, the game badge and Automatic loading on.
+  A graphics preset sets crisp system text and sharper enlarging, and Ultra also full 32-bit colour (section 10.1); finer
   patches and smooth far textures are in no preset. Each one is a *part* that can be turned off for the library or for
   a single game.
-- **Ace:** "Improvements made for this one game." It is Enhanced plus the improvements made for that game alone. Today
-  that is the title's 60 FPS game logic package (section 9). The player offers Ace only for a title with a usable
-  package; its own parts can be turned off for that game too.
+- **Ace:** "Improvements made for this one game." It adds the game's own parts to Enhanced.
+  The player offers Ace with a timing package, a Wider culling package or both (section 9.9).
+  Each part can be turned off for that game.
 
 The three sentences in quotes are the owner's words of 25 December 2026. A page that says what a mode is uses them as
 they are. The owner also approved ", by us or by the community" before the full stop of the Ace sentence, for when
@@ -1165,8 +1188,8 @@ The owner's rules for the modes, of the same day. "Today" says where the code do
    fast-forward keys (section 10.15), and Loading speed on Automatic, which lets the game's clock run faster during
    silent disc loads (section 10.15.1).
 3. **Ace has everything of Enhanced, plus parts for one game.** They may change how it plays, its camera, controls and
-   options included, and each such part is labelled as one. *Today* the Ace parts have the tag "Ace only", but no label
-   that says that one changes how the game plays, and Smooth motion is off while 60 FPS game logic runs (section 10.5).
+   options included. The switches for 60 FPS game logic, Wider culling, Stick dead zone, Short waits and
+   Late pad sampling warn about gameplay. Smooth motion is off while 60 FPS game logic runs (section 10.5).
 4. **All modes use the same saves.** One made with cheats, or with a part that changes the game, is marked. *Today*
    nothing marks one.
 5. **In an online room everybody plays by the same rules.** 60 FPS game logic and cheats are refused there; fast
@@ -1176,8 +1199,8 @@ The owner's rules for the modes, of the same day. "Today" says where the code do
    only in Enhanced and Ace, for 3 seconds at the start, and that badge can be turned off; the pause menu names Enhanced
    and Ace. Authentic shows nothing.
 
-**The goal for Ace packs made by the community** (#4965, and #3522 for Ace without 60 FPS game logic). None of this
-is built. A pack holds data and artwork only, never a program, and no file of the game. It is made for an exact version
+**The goal for Ace packs made by the community** (#4965). A pack holds data and artwork only,
+never a program, and no file of the game. It is made for an exact version
 of the game and refused by name for any other. Nakagawa shows its author and marks it as made by the community. A part
 that changes how the game plays is labelled, and an online room refuses it. A template and a check make one possible for
 somebody who does not program.
@@ -1255,7 +1278,7 @@ title's pack folder or ZIP. For any other line it exports an empty value so an i
 a run. `pad` (`late` or `off`, section 11.3.9) may be left out too: a missing `pad` or `pad=off` is off, `pad=late`
 needs `tier=ace`, and the launcher writes `;pad=late` only for an Ace launch with that part on, after `texpack` and
 before `shadow` and `cull`. Every
-other key is required, in any order, each once; a value for a feature this build does not carry (`smooth=match`)
+other key is required, in any order, each once; a value for a feature this build does not carry
 refuses the line. So does anything else: the run is Authentic and one `ACE_MODE: refused (<reason>)` line says why.
 Unset is off. With Enhanced or Ace on, the launcher also exports `SR_ACE_REPORT`, the per-run report under
 `<user data>/ace/`. Ace's 60 FPS game logic is not on this line: it selects the title's enhanced package variant
@@ -1418,34 +1441,33 @@ with resolves in this order:
 1. **The mode.** The title's own choice, else the library's default. Authentic turns everything off, its 60 FPS game
    logic included, and the line is `off`.
 2. **Each Enhanced part, for Enhanced and Ace alike.** The title's own value where it has one, else the library's. So
-   Ace includes Enhanced, with the title's own choices first.
-3. **Ace's parts.** The title's 60 FPS game logic is on unless the title turned it off. A title whose package has gone
-   is blocked, not quietly played without it, until the package is back or the part or Ace is turned off.
+   Ace includes Enhanced, with the title's own choices first. Loading speed defaults to Automatic in both modes,
+   including with 60 FPS game logic. Authentic keeps the PSP's loading times.
+3. **Ace's parts.** Choosing Ace with only a culling package saves `"logic_60": "off"`.
+   Wider culling starts off and needs Widescreen. With a timing package, 60 FPS game logic is on
+   unless turned off. A saved request for missing timing still blocks Play until the package is
+   back or the part or Ace is turned off.
 
-A title whose published package ships in `assets/enhancements/` (section 5.1) is offered Ace with nothing to install:
-choosing Ace for it runs its 60 FPS game logic, as item 3 says. Ace stays a per-title choice; shipping a package never
-changes the library's default or a title that follows it. The player offers Ace from the package's title alone; the
-build then checks the disc's revision and its executable against the package, and a disc they do not match is
-refused there, with nothing built and nothing launched in its place.
+A shipped package in `assets/enhancements/` (section 5.1) needs no installation. It leaves the library's
+default alone. The build checks the disc's revision and executable and refuses a mismatch before launch.
 
-A launch with a timing package has smooth motion off (#4292). Whenever a title runs its 60 FPS game logic, through
-Ace or the session flag below, the player runs it as Ace and its launch line carries `smooth=off`, whatever the library
-and title settings say (`player_play_apply_logic_60` in `src/player/player_state.c`). Its page shows smooth motion as
-off, says that this version smooths only 30 FPS games, and names the choice the settings keep for when its 60 FPS game
-logic is off. The two stay separate switches: smooth motion keeps its own key (`smooth`) and its own library and title
-settings, and is off by default. The 60 FPS package's own switch never changes that setting, only what its launch
-carries. Smooth motion acts only on a title the detector holds at 30 (section 10.6); a title running 60 FPS game logic
-is presented frame by frame as it comes, as without the feature.
+**Smooth motion (#4292, #5196).** Settings > Enhanced offers Off (the default), On
+(`smooth=x2`, section 10.6) and Match display (`smooth=match`). The library and each title keep
+their choices. With a 60 FPS timing package, including one selected by the session flag, the player
+launches Ace with `smooth=off` and says why. The combination still needs section 11.2 item 4 evidence.
+An unpatched game that already runs at 60 FPS can use Match display.
 
-Interpolating a 60 Hz source, presenting in-between frames above 60 Hz up to the display's rate, is #5196. It is its
-own item, with its own key, entry and evidence: a host-only feature under section 10.6 unless it changes something
-section 11.1 lists, in which case it is a section 11 item. Until that item lands, with the "nothing worse" evidence of
-section 11.2, item 4 for the 60 FPS package together with its interpolator, a timing package and smooth motion are
-never on in one launch. This replaces the earlier text that let the pair be on together (#1272).
+Match display reads the current SDL window's display period on new pictures and targets up to 360 Hz.
+It needs Vulkan, the paced clock, a steady 30 or 60 FPS source and a faster display. Until the detector
+settles it shows real frames. A slower or variable source, an unknown refresh rate or a display too slow
+for interpolation gets a short notice. A gap outside the detected cadence breaks the pair. Fast forward
+and painted keys also interrupt interpolation.
 
-**In-betweens at the display's own rate: what exists (#5196).** Nothing of it is offered or runs: `smooth=match` is still
-refused (`ACE_HAS_SMOOTH_MATCH` is 0). The first stage is two pure rules in `src/rt/ace.c`, checked by `ace-selftest`
-with a fake clock.
+The flip and later host refreshes use the same two private frames, motion field, HUD masks and depth.
+The shader samples both ends of each vector at the requested fraction. The scheduler checks for a
+refresh during play and splits idle waits at refresh deadlines. No extra guest VBLANK, input sample
+or simulation step runs. If a new frame arrives while the previous real picture is still due, the flip
+shows that picture and keeps the new one. Remaining intermediate positions are skipped.
 
 - *Which picture each refresh shows* (`AceMatch`). For any refresh rate it names a real frame, or a pair of real frames
   that have both arrived and a position between them. Each real frame has one refresh of its own, in the game's order,
@@ -1457,9 +1479,11 @@ with a fake clock.
 - *Fewer in-betweens on a slow device.* The rule that steps aside (section 10.6) halves the number between two real
   frames at each step, 11, 5, 2, 1, then none, and goes back up the same way.
 
-The delay it adds to a real frame is the time between two of the game's frames less one refresh, because an in-between
-needs the frame after it. A late frame or uneven arrivals add up to a refresh or so for a time. With fewer
-in-betweens the refresh here is the time each picture stays, so the delay falls with them.
+The planned delay averages about one game frame less one refresh. At 30 FPS on a 360 Hz display
+the last of eleven refreshes after the flip falls at 30.56 ms. Match display schedules the real
+frame no later than 31 ms after the flip, including at fractional ratios. A missed refresh or a
+change of display rate gives the next slot to the real frame. A busy display or a late host wake
+can delay delivery further. The report measures actual holds.
 
 | Display | 30 FPS game | 60 FPS game |
 | --- | --- | --- |
@@ -1471,15 +1495,12 @@ in-betweens the refresh here is the time each picture stays, so the delay falls 
 | 240 Hz | 29.2 ms | 12.5 ms |
 | 360 Hz | 30.6 ms | 13.9 ms |
 
-Not done: an in-between anywhere but in the middle (the compose pass takes no position yet), several in-betweens from
-one motion search, a third kept frame for a pair that is not the newest, presents at the display's refreshes instead of
-the guest's VBLANKs, reading the display's real refresh rate, the detector's 60 FPS class, the launch line and the
-player's setting, and a run on a real display.
+These delays are estimates. `gui-present-selftest` counts pictures and checks the hold limit at
+90, 120, 144, 240, 345, 360 and 480 Hz. `sched-selftest` compares guest events with and without
+extra refreshes. `ace-smooth-selftest` checks three positions on a synthetic pan with one search.
+A real high-refresh display still needs a visual check (#5196).
 
-What stays refused is a second interpolator: one interpolation mode runs at a time, so `smooth=match` and `smooth=x2`
-are never both on, and a launch line that names a mode this build does not carry is refused whole (section 10.1).
-
-The session flag `--experimental-60hz` makes every title with a usable package that resolves to Enhanced or Ace run as
+The session flag `--experimental-60hz` makes every title with a usable timing package that resolves to Enhanced or Ace run as
 Ace for that session, with its 60 FPS game logic and `tier=ace`; a title that resolves to Authentic stays Authentic.
 
 A part is one row of the player's part table (`src/player/player_state.c`): its key, its values (each part has an off
@@ -1489,7 +1510,8 @@ off by default.
 
 ### 10.6. Smooth Motion
 
-With `smooth=x2`, a title the 30 Hz detector holds steady at 30 is presented at the VBLANK rate: every second
+The timing and recording rules below describe `smooth=x2`. A title the detector holds steady at 30
+is presented at the VBLANK rate. Every second
 picture is an in-between made from the two frames around it. That doubles the pictures, not always the motion.
 Content the search cannot follow is shown as in the old frame and still moves 30 times a second ("What it follows"
 below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure pacing rule in `src/rt/ace.c`.
@@ -1605,8 +1627,7 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   before it has its in-between again. The cost: the first frame of a move to a flip on every VBLANK cannot be told
   from an early hitch until the next flip comes, so it is held and then replaced, and such a move gives up two
   frames where not holding it would give up one.
-- **Never off without saying so, and never more than it moved.** The setting's description says it smooths
-  steady 30 FPS scenes only where it can follow the motion. With the speed readout on, its text ends with
+- **What moved.** With the speed readout on, its text ends with
   `SMOOTH n`, or with `SMOOTH OFF` for a second in which no in-between was shown: another frame rate, a device that
   cannot keep up, or no Vulkan device for it. `n` counts what moved, not what was presented: the real pictures
   that reached the screen in that second (the held frames and any new frame shown as it is; a present the
@@ -1652,8 +1673,20 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   *LittleBigPlanet* have one, section 9.10)
   gets every frame from the game itself. That is its path to 60, and the player turns smooth motion off for that
   launch (section 10.5). A 30 FPS title without a package has only smooth motion, with the limit above.
-  In-betweens drawn from the game's own draws with interpolated positions, which would follow figures and small
-  objects exactly, are not built yet (#1272).
+- **Motion from the game's draws (#1272, tests only).** `motion_match.c` pairs draws and detects cuts.
+  `motion_tap.c` records vertices and can mix clip positions. One moving triangle cut by the near plane stops
+  that whole picture. A separate path in `src/rt/ge_interp.c` copies matrices during the `GeSceneRecord` callback.
+  It takes the matcher's pairs and cut flags. It turns each basis along the shortest arc, changes scale and
+  position linearly and mixes the active bones and texture matrix the same way. It mixes one view and one
+  projection (by entry for the projection) for the frame. More than half the paired 3D draws must agree on
+  both cameras. Other views, cuts, missing pairs, clears, 2D draws and unsafe matrices stay unmixed.
+  - The caller supplies each object's diameter in world units from its geometry. Unknown size holds the draw.
+    Use the smaller of the two diameters. Allow 16 diameters of travel for a fast ball, or four times the
+    lower median world step of draws sharing the camera if larger. Use the median only with at least three steps
+    so one jump cannot set the pace. Cap travel at 64 diameters so a fast crowd cannot hide a teleport.
+    These are synthetic test limits, still to be checked in games. A pan changes the view and adds no world step.
+  - `motion-match-selftest` checks turns, camera motion, holds and exact endpoints. No game calls this path.
+    Drawing with these matrices into a separate picture, including clipping it again, is still to come.
 - **Cuts.** When a third of the blocks fit nothing or disagree with their neighbours, the two frames are different
   pictures: the in-between is the old frame, and the new one follows on its VBLANK.
 - **Where the search guesses.** In a block whose two frames differ, a vector is a guess when moving it two samples
@@ -1762,7 +1795,7 @@ that builds one clip-space matrix per camera and tests object bounds against it.
   "enhanced": {
     "default": "enhanced", "af": "16", "text": "on", "readout": "off", "notice": "on",
     "wide": "off", "smooth": "off", "sas": "off", "tess": "off", "cull": "off",
-    "upscale": "off", "stick": "off", "load": "off", "twin": "off", "ssaa": "off",
+    "upscale": "off", "stick": "off", "load": "auto", "twin": "off", "ssaa": "off",
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
     "texscale": "off", "smart2d": "off", "depth": "off", "latency": "off",
     "hdr": "off", "lines": "off", "wideshape": "adaptive",
@@ -1799,10 +1832,10 @@ A title's `mode` is `library`, `authentic`, `enhanced` or `ace`; a part it does 
 Ace sessions draw at in place of the library's (section 10.25; any other value follows the library). After the first successful play with an available Ace package,
 `"ace_offer": "pending"` keeps the offer until the game's page can show it. The value then changes to
 `"shown"`. A title that follows the library everywhere and has no offer record needs no entry.
-Reading never makes a choice more permissive: in an `"enhanced"` block, a part it does not name or a word this build
-does not know is off, and a default other than `enhanced` is Authentic; a title's unknown mode follows the library,
-and an unknown part value is off. A file with no `"enhanced"` block starts from the fresh defaults: Authentic, with
-16x filtering, crisp text and the game badge set for when the player turns Enhanced on. Its `"title_play"` map is
+In an `"enhanced"` block, a missing `"load"` means `"auto"`, even in older files. Other missing parts and unknown
+values are off. A saved `"off"`, `"fast"` or `"auto"` still applies. A library mode other than `enhanced` is Authentic.
+A title's unknown mode follows the library. A file with no `"enhanced"` block starts in Authentic, with
+16x filtering, crisp text, the game badge and Automatic loading ready for Enhanced. Its `"title_play"` map is
 still read, so a file that sets only `"title_play": {"ULUS10000": {"mode": "ace"}}` plays that title in Ace with the
 default Enhanced parts.
 
@@ -2856,9 +2889,9 @@ window's keys turn it on, and it never runs in an Authentic run.
 
 #### 10.15.1. Automatic fast-forward during disc loads
 
-In Enhanced and Ace modes, Automatic lets the scheduler advance the paced clock faster while a game reads
-from disc during a quiet stretch. It works across games without a title-specific Ace package and defaults to
-off. The launcher always exports `SR_ACE_LOAD_AUTO`: `1` for Automatic, `0` for every other selection, including
+Automatic is the library default for Enhanced and Ace (owner decision, 28 December 2026). It speeds up the paced
+clock during silent disc reads without a title-specific Ace package. Choose Off to keep normal loading speed.
+The launcher always exports `SR_ACE_LOAD_AUTO`: `1` for Automatic, `0` for every other selection, including
 Authentic and the acceptance checkpoint. It sends the rest of the v1 `SR_ACE` line independently. An older game
 package ignores the additional variable and keeps the other requested enhancements. Rebuild that game package
 with a runtime that supports Automatic to use the setting.
@@ -2875,8 +2908,8 @@ follow the same guest clock throughout. Actual wall time depends on the storage,
 
 Input, audible output and pause end automatic acceleration. Zero-valued samples can continue during a load.
 The first audible block goes through the normal audio path, and its output starts an eight-VBLANK cooldown.
-The detector stays inactive in Authentic mode, under the deterministic and turbo clocks, and whenever the
-player has enabled online ad hoc play. Manual fast-forward still uses the controls in section 10.15. The separate `load=fast`
+The detector stays inactive in Authentic, on the turbo clock, in ad hoc play and on the deterministic clock
+used for input recordings and replays. Manual fast-forward still uses the controls in section 10.15. The separate `load=fast`
 choice applies the package-declared waits in section 11.3.10.
 
 The runtime logs `AUTO_LOAD: on` and `AUTO_LOAD: off` at clock transitions. If no eligible load occurs,
@@ -4573,8 +4606,9 @@ The Layer 2 mechanism of section 10.8, for a title that skips objects outside it
   selects the culling build exactly when the launch line carries `cull=on`: an Ace launch with the part on,
   including a title on Enhanced that the session's `--experimental-60hz` runs as Ace. It then builds and launches
   `<timing id>+<hook id>` when the 60 FPS game logic is on, else the culling package alone, which exports
-  `SR_EXPERIMENTAL_60HZ=0`. Authentic and Enhanced never do. The title page offers Ace only to a title with a usable
-  timing package, so the culling package alone is the build of such a title with its 60 FPS game logic turned off.
+  `SR_EXPERIMENTAL_60HZ=0`. Authentic and Enhanced never do. To offer Ace on its own, the hook needs
+  a matching game version, a SHA-256 digest and one or more `clip_x_widen` sites. A published hook
+  must also match the disc ID and revision. The build checks the executable and each site.
   A title without a usable culling package keeps its other build; when its culling file exists but cannot be used,
   the title page's play line names the reason while the part is on. The player checks only these fields:
   `build-package` checks the rest (section 9.9) and names any refusal in the build's own error. The row's text says the part acts only in games that have a culling build, and a run without
@@ -5175,3 +5209,92 @@ guest can observe.
   read near each edge with a file patched whole, by descriptor and by raw sector, and checks each refusal;
   `test_enhancement_package` checks the package, the payload rule and the generated tables; and
   `test_native_driver_hardening` checks that a refused patch ends the run before the guest starts.
+
+#### 11.3.16. Media Hold (`hold_during_media`, Not Yet Admitted)
+
+- **Status.** Guest-visible timing, not implemented or admitted under section 11.2. The maintainer accepted the design
+  ([#3396](https://github.com/Jstar269/Nakagawa-Recomp/issues/3396)). Implementation waits for a game that
+  needs it. The validator still refuses the field (section 6). The idea comes from Lord of Apocalypse Recompiled
+  (GPL-3.0-or-later). The decoder activity rule is project-authored. No code is imported.
+
+The rest of this entry specifies future work.
+
+- **Declaration.** An optional boolean `hold_during_media` at the root of a version 1
+  `timing_frame_presentation` package defaults to `false`. Reject other types and the field in any other
+  category or format. Version 2 uses `wait_interval` and its own boundaries (section 9.11). Require `true`
+  and the `media_hold` capability together or neither. With `true`, require an `update_boundary` and at least
+  one `vblank_wait_2_to_1` site. Allow data sites, data files and publication (section 5.1). Include the
+  declared field in the declaration digest and AOT cache key.
+- **Tier and switch.** Ace, off by default. Use the title's "60 FPS game logic" switch, including the session
+  rules of section 11.3.2. This shares that section's limit under section 11.2, item 2. There is no separate
+  player key. Authentic always disables it. Only `SR_EXPERIMENTAL_60HZ=1` with the flag true can enable a hold.
+  For comparisons, `SR_ENHANCEMENT_MEDIA_HOLD=0` disables just the hold. Unset or `1` follows the declaration.
+  Treat any other value as `0`.
+- **Authentic stays byte-identical.** Without `--enhancement-package`, keep the generated C and cache key
+  unchanged. An absent or false flag must leave the package's generated C byte-identical. With 60 FPS logic
+  off, run every timing site on its stock path and never query decoder activity.
+- **Media is live** if any decoder accepted a video access unit or wrote a picture for the guest fewer than
+  `SR_MEDIA_HOLD_VBLANKS` (16) guest VBLANKs ago. Use one provisional window until measured on two titles.
+  Observe successful backend submissions in both `pump_program_stream` and `sr_h264_submit_au_timed`, and
+  picture output from `sr_h264_frame_ex` in `src/rt/h264_null.c`. Feeding stream bytes alone need not submit
+  a unit. Idle contexts, failed calls and empty output do not count. Preserve all results and errors.
+  This covers HLE `sceMpeg` and `scePsmfPlayer` as well as game modules that call `sceVideocodecDecode`
+  and bypass the high-level handlers.
+- **At the boundary.** Sample once at `update_boundary` and keep that answer through the update's last wait.
+  Start at the first boundary with recent activity. Release at the first boundary with none. The first picture
+  can be one VBLANK short. Only `vblank_wait_2_to_1` sites take their stock path while held. Advance
+  `nk_enhancement_updates` by one on every update. Keep all gates, phase rules, scaling, stores, data and
+  launches in their 60 Hz form. A linked `vblank_wait_test_first` pre-test must respect the same bound as
+  the compare it tests (section 11.3.2.8), or it could leave the loop after one VBLANK.
+- **Guest registers and memory.** The pacing instruction uses its stock immediate 2 in place of 1. Its result
+  and the path the game takes can differ. The hold itself writes no guest memory.
+- **VRAM bytes and readbacks.** No direct change. What the game draws can change with the timing.
+- **Timing.** The target wait is two guest VBLANKs per update instead of one (about 30 updates a second at
+  normal speed). The game can see the extra time in the VBLANK count, system time and RTC. Overruns still
+  cost time. The VBLANK schedule and clock rates stay the same. At that rate rescaled logic runs at half
+  speed. This includes a menu if a movie plays in its background.
+- **I/O speed and audio.** Drive speed, media clocks, audio sample rate, blocking audio calls and SAS grain
+  size stay unchanged. Sound sequenced by rescaled logic can play at half tempo.
+- **Late pad sampling.** Drop held updates from the `pad=late` plan as for a pause (section 11.3.9).
+- **Replays and saves.** With the same settings (section 9.5), replay from boot must rebuild the last activity
+  VBLANK, the saved answer and the update count from guest calls without new recording events. This includes
+  replay-based saves. Direct saves currently refuse active timing packages (`src/rt/state_direct.c`). They
+  would need to export and restore all three.
+- **Never silent.** At startup report `ENHANCEMENT_MEDIA_HOLD: declared (window 16 vblanks)` for a declaration
+  of `true`. Log the first 16 switches (`on at update <n> vblank <v>`, `off at update <n> vblank <v> after
+  <k> updates`), then one notice that later switches are omitted. Record every switch in the flight recorder.
+  At exit print `ENHANCEMENT_MEDIA_HOLD_REPORT: episodes=<e> held_updates=<u> longest=<m>` with lengths in
+  updates. Keep the evidence checks of section 11.2, item 6.
+- **Slowdown.** Exclude each window of 60 guest VBLANKs containing a held update from the slowdown check
+  (section 9.5, item 4). Clear the slow streak and red warning as for an idle window. Show
+  `60 FPS logic: held for a movie` on the F3 HUD during a hold. Have `--compare-rates` (section 9.7)
+  distinguish held phases from `SLOWED` and keep reporting actual rates.
+- **To the player.** Add this line by "60 FPS game logic" only for a package with the flag on.
+  "Movies play at their usual speed. The game runs at about 30 updates a second while they play."
+- **Package obligations.** Show that the paced loop decodes once per update and no site gates or rescales
+  the movie path itself. A movie with its own clock needs no hold. Name the logic that slows during movies
+  in the title's section 9.10 entry. LittleBigPlanet has no `vblank_wait_2_to_1` site and keeps its own movie
+  rules (section 9.10.2).
+- **Evidence before a title ships.** Run the tests below. Run a private movie route in Authentic, with
+  60 FPS logic and the hold on, then with 60 FPS logic and `SR_ENHANCEMENT_MEDIA_HOLD=0`. Require duration within one
+  stock frame of Authentic with the hold on, one episode per movie, none elsewhere and release within
+  18 VBLANKs of the last picture. Use `SR_MPEGLOG` with decoder event VBLANKs to show that the largest gap
+  during playback is below 16. These comparisons are non-authentic evidence (section 3). The "nothing worse"
+  checks of section 11.2, item 4 remain due.
+
+**Tests owed with the code** (synthetic fixtures only)
+
+1. Use a native stub decoder. Check idle, create, start, stop and delete without input, refused submits,
+   partial input and zero or failed output. Test each activity source alone, the union of two decoders,
+   live at age 15 and expired at 16.
+2. Test every declaration refusal and valid packages with and without data. Check schema, publication,
+   audit, digest and cache key.
+3. Pin generated C and the cache key for Authentic. Pin the old C for an absent or false field. With the
+   timing toggle off, compare guest output byte for byte with Authentic. Check that disabled runs never
+   query the predicate and that the comparison switch leaves other rewrites active.
+4. Compile and run a boundary, wait, gate and value site. Flip activity mid-update in both directions.
+   Check the wait immediate changes only at boundaries (1, 2, 1), including the pre-test. Compare the count
+   and the fixture's gated and scaled state after every update with an unheld run.
+5. Four held windows at 30 updates each must raise no `ENHANCEMENT_LOGIC_SLOWED`. Four unheld windows at
+   that rate must still warn. Check the HUD, player line, late pad plan, rate report, switch log and totals.
+6. Record and replay across a hold with `SR_DETERMINISTIC_CLOCK=1`. Compare switches and checkpoints.

@@ -101,7 +101,7 @@ and omits raw payload bytes. It deliberately does not apply relocations or repla
 legacy `Prx` loader, so the current HST path remains authoritative while synthetic tests
 compare both representations.
 
-`tools.analyze.canonical_cfg_report()` emits schema version 1 as an observation-only
+`tools.analyze.canonical_cfg_report()` emits schema version 2 as an observation-only
 ownership report. Its instruction rows carry address, raw word, opcode identity,
 delay-slot attachment, branch-likely annulment, owners and reasons. Edge rows distinguish
 direct branches/jumps, calls, tail transfers, fallthrough, delay slots, and unresolved
@@ -156,7 +156,8 @@ and jump-table candidates) and, per instruction, the guest registers it reads an
 memory access. An encoding the register table does not name stays `gpr_known: false`; nothing is
 guessed. The IR is a projection, never an input: codegen does not read it, building it leaves the
 report unchanged, and `analysis_ir.py verify` fails unless every function, block and instruction
-owner matches the report it came from (`ANALYSIS_IR_PARITY PASS`).
+owner matches the report it came from (`ANALYSIS_IR_PARITY PASS`). It checks the owner of each
+resume entry and the continuation edges listed under each function.
 
 External annotations (`nakagawa-analysis-annotations-v1`: address, kind, source, evidence class
 and confidence) from Ghidra, decomp.me, manual review, runtime traces or hardware are compared
@@ -164,7 +165,8 @@ with the IR by `analysis_ir.py annotate`, which lists agreements, advisories and
 counts disagreements backed by runtime or hardware evidence separately. An annotation never adds,
 removes or renames an analyzer fact. `export-annotations` writes the analyzer's own entries in the
 same format, and importing it back gives only agreements. `explain <address>` prints why a word is
-owned, how control reaches it and what annotations say about it.
+owned, how control reaches it and what annotations say about it. It checks the annotation
+report's schema and IR hash before showing any verdicts. If the IR changes, run `annotate` again.
 
 The main image's function imports and named library function exports travel with the ownership
 map. The IR joins stub addresses to the [public prototype table](DECOMPME_INTEGRATION.md#the-exporter--toolsdecompme_exportpy)

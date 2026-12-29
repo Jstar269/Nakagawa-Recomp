@@ -5,6 +5,7 @@
 #define PLAYER_UI_NK_H
 
 #include "../../ui/nk_ui.h"
+#include "../../core/nk_input_profile.h"
 #include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus, NkInboxCopy */
 #include "../../ui/nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
@@ -157,6 +158,7 @@ typedef enum {
     PLAYER_UI_ACTION_REPORT_PROBLEM,   /* the title page's Report a problem */
     PLAYER_UI_ACTION_CHECK_INPUT_AGAIN, /* the title page checks its files again (#308) */
     PLAYER_UI_ACTION_TOGGLE_60FPS,     /* the title page's 60 FPS game logic switch */
+    PLAYER_UI_ACTION_TOGGLE_LEARN,
     PLAYER_UI_ACTION_TOGGLE_RECORD_NEXT, /* the title page's Record the next session (#4969) */
     PLAYER_UI_ACTION_CYCLE_PLAY_MODE,  /* the title page's play mode: library default,
                                           Authentic, Enhanced, Ace (#2055) */
@@ -727,6 +729,7 @@ typedef struct {
     const char *disc_id;
     const char *badge;              /* the disc's tag; NULL is "Your disc" */
     const char *iso_path;           /* checking: the file being read */
+    const char *document_name;
     bool copied;
     char copy_size[48];             /* empty when only the expanded ISO's size is known */
     const char *reason;             /* blocked: why, and what to do next */
@@ -963,6 +966,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM, /* the question's SIGN OUT */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY,        /* its STAY SIGNED IN (and Back) */
     PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY,        /* Local play (#4085): Off opens its card */
+    PLAYER_UI_SETTINGS_ROOM_DETAILS,
+    PLAYER_UI_SETTINGS_DISCOVER,
+    PLAYER_UI_SETTINGS_PICK_ROOM,
     PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE,     /* its card's HOST HERE: the next own address */
     PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN,          /* its card's JOIN ANOTHER DEVICE: the editor */
     PLAYER_UI_SETTINGS_REFRESH_NEWS,             /* the About card's Refresh button */
@@ -1097,6 +1103,7 @@ typedef struct {
     bool move_restart, move_use, move_next, move_remove;
     bool game_music;          /* Game page music: the open page's own clip */
     bool launcher_fullscreen;
+    bool launcher_fullscreen_choice;  /* Android landscape outside compact mode */
     /* Performance mode (#5339): whether it is on, so a row whose choice it holds says so, and
        what its page lists: the names of the Enhanced parts it turns off, by what that saves. */
     bool performance_mode;
@@ -1306,6 +1313,9 @@ typedef struct {
     bool local_play;
     const char *local_play_sentence;      /* the switch's sentence: off, hosting or joining */
     bool local_play_card;
+    bool hosting_room;
+    const struct NkLanDiscovery *discovery;
+    const char *discovery_status;
     const char *local_play_card_line;     /* what TURN ON turns on: the role and the address */
     bool local_play_card_ready;           /* the card names an address: TURN ON is enabled */
     /* Third-party notices: "name version · licence" per downloaded tool */
@@ -1315,6 +1325,7 @@ typedef struct {
     /* Bundled project licence documents present on disk (LICENSE, NOTICE.md, CREDITS.md),
        and the open document's lines when page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642). */
     bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    bool fonts_from_title;
     bool notices_from_about;    /* Back leaves the notices for About, not Settings */
     PlayerUiLicenseDoc license_doc_kind;
     const char *const *license_doc_lines;
@@ -1428,6 +1439,9 @@ typedef enum {
     PLAYER_UI_CONTROLLER_SECOND_PRESS_DOWN,
     PLAYER_UI_CONTROLLER_SECOND_PRESS_UP,
     PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD,
+    PLAYER_UI_CONTROLLER_LAYOUT_OPEN,
+    PLAYER_UI_CONTROLLER_LAYOUT_CHANGED,
+    PLAYER_UI_CONTROLLER_LAYOUT_DONE,
     PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM,     /* the pad button that selects in the menus (#2576) */
     /* Setting up a controller SDL has no layout for (#2576) */
     PLAYER_UI_CONTROLLER_SETUP_START,
@@ -1455,7 +1469,17 @@ typedef struct {
 } PlayerUiBindingGlyph;
 
 typedef struct {
+    int selected;
+    bool upright, resize, held, dragging;
+    float start_x, start_y;
+    NkTouchButton start;
+} PlayerUiTouchEditor;
+
+typedef struct {
     PlayerUiControllerPage page;
+    PlayerUiTouchEditor *editor;
+    NkTouchLayout *touch; /* both orientations of the mapping being edited */
+    float per_mm;
     bool keyboard;                  /* the mapping shows the keyboard keys, not the controller */
     /* Mapping: each PSP control's name and what it is bound to, in words */
     const char *names[PLAYER_UI_CONTROLLER_CONTROLS];
@@ -1710,6 +1734,7 @@ typedef struct {
        is on ("Cheats (2 on)"); NULL reads "Cheats". */
     bool cheats_shown;
     const char *cheats_label;
+    bool learning, play_offer;
     /* Session recording (#4969): the card is there for a game with a disc ID on a PC. The switch
        is off while a game starts or runs. `record_space` is the space free for the recording while
        the switch is on, NULL when it is off or cannot be measured. `record_line` is what became of
@@ -1734,6 +1759,7 @@ typedef struct {
     /* The game has a compatibility record and its rating is Won't boot. An unrecorded game
        can show that tier from its status alone, which nobody has tried (#5355). */
     bool recorded_no_start;
+    const char *document_name;
     bool vulkan_missing;    /* PlayerApp.vulkan_missing: the page says no game runs here yet */
 } PlayerUiTitleModel;
 
@@ -1849,6 +1875,7 @@ enum {
     PLAYER_UI_ID_STEAM_ART_ROW_BASE = 0x44A0u,      /* + a game's or a picture's row */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
     PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
+    PLAYER_UI_ID_TITLE_LEARN = 0x2028u,
     PLAYER_UI_ID_TITLE_RECORD = 0x2026u,            /* Record the next session (#4969) */
     PLAYER_UI_ID_TITLE_CHOOSE_INPUT = 0x2027u,      /* Choose files (#4871) */
     PLAYER_UI_ID_TITLE_PLAY_ONLINE = 0x2031u,       /* Play online (#5842) */
@@ -2063,6 +2090,8 @@ enum {
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_Y = 0x4635u,
     PLAYER_UI_ID_CONTROLLER_AIM_DONE = 0x4636u,
     PLAYER_UI_ID_CONTROLLER_TOUCH_PAD = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x34u),
+    PLAYER_UI_ID_CONTROLLER_LAYOUT = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x36u),
+    PLAYER_UI_ID_CONTROLLER_NEXT = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x37u),
     PLAYER_UI_ID_CONTROLLER_CONFIRM = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Au),
     PLAYER_UI_ID_CONTROLLER_SETUP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Bu),
     PLAYER_UI_ID_CONTROLLER_SETUP_SKIP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Cu),
@@ -2085,6 +2114,9 @@ enum {
     PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE = 0x4710u, /* Online play page: Local play switch */
     PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE = 0x4711u,       /* the Local play card's HOST HERE */
     PLAYER_UI_ID_LOCAL_PLAY_JOIN = 0x4712u,            /* its JOIN ANOTHER DEVICE */
+    PLAYER_UI_ID_ROOM_DETAILS = 0x4714u,
+    PLAYER_UI_ID_DISCOVER = 0x4715u,
+    PLAYER_UI_ID_ROOM_FIRST = 0x4720u,
     PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE = 0x4B00u    /* + the picker's row */
 };
 
@@ -2173,7 +2205,9 @@ size_t player_ui_library_page_size(float logical_width, float logical_height,
    height from the grid's. */
 size_t player_ui_library_page_size_with_demos(float logical_width, float logical_height,
                                               size_t demo_count, size_t *columns_out);
-void player_ui_fit_viewport(NkUiViewport *viewport, bool compact);
+bool player_ui_launcher_fullscreen_choice(int w, int h, bool compact);
+/* Returns the display scale in percent for Accessibility. */
+int player_ui_fit_viewport(NkUiViewport *viewport, bool compact);
 bool player_ui_compact(int form, float width_dp, float height_dp);
 
 /* Any of those at a text scale (nk_ui_text_scale_for_viewport): the functions
@@ -2210,7 +2244,7 @@ typedef enum {
 } PlayerOpeningPage;
 
 typedef struct {
-    bool start, welcome, loading, demo, drawn, moving;
+    bool start, welcome, loading, drawn, moving;
     bool welcomed; /* this run showed the welcome page: it asks nothing over the library */
     int page, from;
     double since, tick;
@@ -2223,7 +2257,8 @@ PlayerOpening player_ui_start(bool direct, bool named, bool window, bool games, 
 bool player_ui_skip_start(PlayerOpening *opening);
 void player_ui_opening_frame(PlayerOpening *opening, NkUi *ui, NkUiScale scale, double now,
                              bool reduce, int destination);
-PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start);
+PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start,
+                                        const PlayerUiTitle *titles, size_t count);
 /* Which of the setup's chips (GAME is 0, PLAY the last) a wizard step belongs to. */
 int player_ui_wizard_chip(int step);
 
@@ -2555,7 +2590,8 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
    False when anything was shortened. */
 #define PLAYER_UI_CHEATS_NAME_SHOWN 48u
 #define PLAYER_UI_CHEATS_LEAD_SIZE 320u
-bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file);
+bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file,
+                           NkHostKind host);
 /* The older-build prompt (model->title NULL: Rebuild all, Later) and the launch
    reminder (Rebuild now, Play anyway). Back is the second choice. */
 PlayerUiAction player_ui_screen_rebuild(NkUi *ui, const PlayerUiRebuildModel *model);

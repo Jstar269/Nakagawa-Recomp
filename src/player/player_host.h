@@ -24,6 +24,13 @@
 extern "C" {
 #endif
 
+/* Launcher frame pacing. The event watch can run on another thread. The two
+ * time counters are NULL unless the Android frame log is on. */
+void player_host_frame_event(const SDL_Event *event, bool press);
+uint64_t *player_host_wait_ns(void);
+uint64_t *player_host_launcher_frame(SDL_Window *window, bool moving);
+bool player_host_present(SDL_Renderer *renderer);
+
 /* What a file picker is for; each kind has its own filters. */
 typedef enum {
     PLAYER_HOST_PICK_DISC = 0,  /* a disc image or PSN package; one file */
@@ -101,6 +108,8 @@ void player_host_set_window_icon(SDL_Window *window);
  * game it starts and a pinned shortcut share one taskbar group, and SDL's app metadata (the
  * Wayland app ID and X11 class elsewhere). A refusal only costs the grouping; it is logged. */
 void player_host_set_app_identity(void);
+/* Notify LauncherActivity on SDL's thread. */
+void player_host_startup(const char *stage);
 
 /* Write the renderer's current target to a BMP file at path: the --screenshot
  * capture and the UI regression harness's last frame. False when the pixels
@@ -108,7 +117,8 @@ void player_host_set_app_identity(void);
 bool player_host_save_screenshot(SDL_Renderer *renderer, const char *path);
 
 /* Keep read access to a seekable ISO. Otherwise the worker copies it. */
-bool player_host_disc_document(const char *uri, char *path, size_t capacity);
+bool player_host_disc_document(const char *uri, char *path, size_t capacity,
+                               char *name, size_t name_size);
 
 /* Open, size and stage a Storage Access Framework document on the caller's
  * worker. The digest compares the copied bytes with the stream SDL read.

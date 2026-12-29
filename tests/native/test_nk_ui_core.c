@@ -1228,6 +1228,86 @@ static float luminance(float r, float g, float b) {
            0.0722f * srgb_linear(b);
 }
 
+#ifdef NK_TEST_WRAP_EXP
+static unsigned wave_exp_calls;
+double __real_exp(double x);
+double __wrap_exp(double x) {
+    ++wave_exp_calls;
+    return __real_exp(x);
+}
+#endif
+
+/* The launcher's original CPU picture (src/ui/nk_ui_waves.c at 69bc4cc8b5b6).
+   Keep all four ribbons and the exact bell curve even far outside a ribbon. */
+static void wave_reference(const NkUiWavesCommand *cmd, double x, double y, uint8_t pixel[4]) {
+    static const double base[] = {0.64, 0.73, 0.80, 0.70};
+    static const double width[] = {0.17, 0.12, 0.085, 0.055};
+    static const double depth[] = {0.30, 0.55, 0.80, 1.00};
+    const double tau = 6.28318530717958647692;
+    float rgba[4] = {0};
+    for (unsigned i = 0; i < 4; ++i) {
+        double wave = 0.055 * sin(tau * 0.32 * x + cmd->phase[i][0]) +
+                      0.030 * sin(tau * 0.71 * x + cmd->phase[i][1]) +
+                      0.014 * sin(tau * 1.37 * x + cmd->phase[i][2]);
+        double center = base[i] + (0.6 + 0.4 * depth[i]) * wave;
+        double radius = width[i] * (1.0 + 0.25 * sin(tau * 0.23 * x + cmd->width_phase[i]));
+        double d = (y - center) / radius;
+        float t = (float)fmin(1.0, fabs(d));
+        double body = 1.0 - t * t * (3.0f - 2.0f * t);
+        double peak = (0.12 + 0.07 * depth[i]) * (1.0 + 2.0 * cmd->level);
+        float a = (float)(peak * (0.45 * body * body + 0.55 * exp(-30.0 * d * d)));
+        for (unsigned c = 0; c < 3; ++c)
+            rgba[c] = rgba[c] * (1.0f - a) + cmd->color_rgba[i][c] * a;
+        rgba[3] = rgba[3] * (1.0f - a) + a;
+    }
+    if (rgba[3] > cmd->cap) {
+        float scale = cmd->cap / rgba[3];
+        for (unsigned c = 0; c < 3; ++c) rgba[c] *= scale;
+        rgba[3] = cmd->cap;
+    }
+    for (unsigned c = 0; c < 4; ++c) pixel[c] = (uint8_t)floorf(rgba[c] * 255.0f + 0.5f);
+}
+
+static int test_wave_picture(void) {
+    static const unsigned sizes[][2] = {{480, 270}, {427, 240}, {1, 1}, {17, 513}, {83, 47}};
+    static const double times[] = {0, 1.0 / 30, 1.25, 37, 91.875, 86400.5};
+    for (unsigned tint = 0; tint <= NK_UI_WAVES_TINT_COUNT; ++tint) {
+        NkUiWavePalette palette;
+        CHECK(nk_ui_waves_palette(tint, &palette), "wave picture palette");
+        for (unsigned i = 0; i < sizeof(times) / sizeof(times[0]); ++i) {
+            const unsigned *size = sizes[(tint + i) % (sizeof(sizes) / sizeof(sizes[0]))];
+            unsigned w = size[0], h = size[1], stride = 4 * w + 3;
+            uint8_t *pixels = malloc(h * stride);
+            NkUiWavesCommand cmd;
+            CHECK(pixels, "allocate padded wave picture");
+            memset(pixels, 0xA5, h * stride);
+            nk_ui_waves_command(times[i], w, h, &palette, &cmd);
+            cmd.level = (i % 3) * 0.5f;
+            cmd.cap += cmd.level * (palette.welcome_cap - palette.cap);
+#ifdef NK_TEST_WRAP_EXP
+            wave_exp_calls = 0;
+#endif
+            CHECK(nk_ui_waves_render_command(&cmd, w, h, pixels, stride), "render wave picture");
+#ifdef NK_TEST_WRAP_EXP
+            CHECK(wave_exp_calls <= 4096, "wave exp calls must fit one table per picture");
+#endif
+            for (unsigned y = 0; y < h; ++y) {
+                const uint8_t *row = pixels + y * stride;
+                for (unsigned x = 0; x < w; ++x) {
+                    uint8_t expected[4];
+                    wave_reference(&cmd, (double)x / h, (double)y / h, expected);
+                    for (unsigned c = 0; c < 4; ++c)
+                        CHECK(abs(row[4 * x + c] - expected[c]) <= 1, "wave channel differs by over one");
+                }
+                for (unsigned p = 4 * w; p < stride; ++p)
+                    CHECK(row[p] == 0xA5, "wave row padding stays intact");
+            }
+            free(pixels);
+        }
+    }
+    return 1;
+}
+
 static int test_wave_caps(void) {
     const uint32_t surface = 0x0B0F14FFu;
     float surface_r = 11.0f / 255.0f;
@@ -1745,6 +1825,12 @@ static void push_leave(NkUi *ui) {
     nk_ui_push_event(ui, &event);
 }
 
+static void push_touch(NkUi *ui, NkUiInput *input, float x, float y, bool down) {
+    NkUiEvent events[4];
+    size_t count = nk_ui_input_touch(input, x, y, down, events, 4u);
+    for (size_t i = 0; i < count; ++i) nk_ui_push_event(ui, &events[i]);
+}
+
 /* Hover and pressed looks come from Clay's pointer state over the last layout.
    Hover is for the pointer only: a key hides it until the pointer moves, it
    clears when the pointer leaves the window, and it never moves focus. The
@@ -1799,6 +1885,42 @@ static int test_pointer_hover_and_press(void) {
     (void)draw_button_pair(ui, 10u, 0u);
     CHECK(!nk_ui_hovered(ui, 10u) && drew_fill(ui, 10u, theme->accent_dark),
           "leaving the window clears hover");
+    /* #6188, Retroid Pocket Duo: the next page has a button under the tap. */
+    NkUiInput input;
+    float x, y;
+    nk_ui_input_init(&input);
+    push_touch(ui, &input, 100, 10, true);
+    for (frame = 0; frame < 3; ++frame) {
+        CHECK(!draw_button_pair(ui, 10u, 0u) && nk_ui_pressed(ui, 11u), "held until lifted");
+    }
+    push_touch(ui, &input, 100, 10, false);
+    CHECK(draw_button_pair(ui, 10u, 0u) == 11u && nk_ui_focused(ui) == 11u, "tap fires and focuses");
+    for (frame = 0; frame < 3; ++frame) {
+        CHECK(!draw_button_pair(ui, 20u, 20u) && !nk_ui_hovered(ui, 21u) &&
+                  !nk_ui_pointer_at(ui, &x, &y), "no finger over the new page");
+    }
+    push_touch(ui, &input, 100, 10, true);
+    (void)draw_button_pair(ui, 20u, 0u);
+    nk_ui_cancel_press(ui);
+    (void)draw_button_pair(ui, 30u, 30u);
+    push_touch(ui, &input, 100, 10, false);
+    CHECK(!draw_button_pair(ui, 30u, 0u), "no click while the new page lays out");
+    CHECK(!draw_button_pair(ui, 30u, 0u) && !nk_ui_hovered(ui, 31u), "page changed during a tap");
+    push_touch(ui, &input, 10, 10, true);
+    push_touch(ui, &input, 10, 10, false);
+    push_touch(ui, &input, 100, 10, true);
+    CHECK(draw_button_pair(ui, 30u, 0u) == 30u && nk_ui_pressed(ui, 31u), "next touch owns the press");
+    NkUiEvent cancel = {0};
+    cancel.type = NK_UI_EV_POINTER;
+    cancel.x = 100;
+    cancel.y = 10;
+    cancel.finger = cancel.cancelled = true;
+    nk_ui_push_event(ui, &cancel);
+    CHECK(!draw_button_pair(ui, 30u, 0u) && !nk_ui_hovered(ui, 31u), "cancel cannot click");
+    push_touch(ui, &input, 10, 10, true);
+    (void)draw_button_pair(ui, 30u, 0u);
+    nk_ui_drop_input(ui);  /* The pause menu closes before the lift. */
+    CHECK(!nk_ui_pointer_held(ui) && !nk_ui_pointer_at(ui, &x, &y), "no finger on reopening");
     nk_ui_destroy(ui);
     return 1;
 }
@@ -2979,6 +3101,20 @@ static int test_press_during_a_glide_only_stops_it(void) {
         CHECK(ui != NULL, "create glide context");
         set_test_window(ui);
         for (frame = 0; frame < 3; ++frame) (void)glide_frame(ui, &clicks);
+        /* #6188: a finger leaves, but its flick still moves the list. */
+        NkUiInput input;
+        float x, y;
+        nk_ui_input_init(&input);
+        for (frame = 0; frame <= 3; ++frame) {
+            push_touch(ui, &input, 50, 95 - 20 * frame, true);
+            (void)glide_frame(ui, &clicks);
+        }
+        push_touch(ui, &input, 50, 35, false);
+        (void)glide_frame(ui, &clicks);
+        CHECK(!nk_ui_pointer_at(ui, &x, &y) && nk_ui_scroll_in_motion(ui) && !clicks,
+              "no hover or click after a flick");
+        nk_ui_scroll_to(ui, 30u, 0.0f);
+        (void)glide_frame(ui, &clicks);
         fling_scroll_list(ui, 20.0f, &clicks);
         CHECK(clicks == 0 && nk_ui_scroll_in_motion(ui), "a flick leaves the list gliding");
         focused = nk_ui_focused(ui);
@@ -3728,6 +3864,14 @@ static int test_wait_follows_motion(void) {
     CHECK(nk_ui_wait_s(ui, 40.01, 0.05) == 0.05, "Reduce motion holds the waves: the idle wait");
     prefs.reduce_motion = false;
     nk_ui_set_prefs(ui, &prefs);
+    for (frame = 2; frame < 120; ++frame) {
+        nk_ui_begin(ui, 40.0 + (frame + 0.5) / 120.0);
+        CHECK(nk_ui_waves_element(ui, 9u, (NkUiRect){0, 0, 64, 64}, 0), "waves at 120 Hz");
+        list = nk_ui_end(ui);
+        nk_ui_waves_command((1200 + frame / 4) * NK_UI_MOTION_WAVE_FRAME, 64, 64, &palette, &plain);
+        CHECK(list && list->ncmd == 1 && !memcmp(&plain, list->cmd[0].custom, sizeof(plain)),
+              "120 Hz redraws reuse each 30 Hz wave command");
+    }
     nk_ui_focus(ui, 81u);
     for (frame = 0; frame < 3; ++frame) (void)draw_ring_pair(ui, 41.0 + frame * 0.01);
     nk_ui_focus(ui, 82u);
@@ -5312,6 +5456,7 @@ int main(int argc, char **argv) {
         !test_input_waits_for_a_new_screen_layout() ||
         !test_click_needs_press_and_release_on_one_control() ||
         !test_final_button_waits() || !test_control_owns_horizontal() || !test_wave_caps() ||
+        !test_wave_picture() ||
         !test_image_decode() || !test_image_decode_bounds() ||
         !test_image_resample_wide_average() || !test_image_command() ||
         !test_draw_list_digest() || !test_app_icon() ||

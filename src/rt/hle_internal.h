@@ -330,6 +330,13 @@ typedef enum {
     MODULE_LIBRARY_STRONG
 } ModuleLibraryKind;
 
+/* Keep the old host_served values in saved module records. */
+typedef enum {
+    MODULE_EXPORTS_OTHER = 0,
+    MODULE_EXPORTS_HOST = 1,
+    MODULE_EXPORTS_MEDIA
+} ModuleExports;
+
 typedef struct {
     uint32_t uid;
     char path[256];
@@ -347,12 +354,11 @@ typedef struct {
     int in_use;
     /* A guest-placed module: laid out by the guest allocator when the game loaded it
      * and bound to its position-independent translation (`code`, NULL when the module
-     * is optional and absent, so host HLE serves it). `host_served` records that host HLE
-     * implements one of its named exports. `gp` is the module's own $gp, which its entry
+     * is optional and absent, so host HLE serves it). `gp` is the module's own $gp, which its entry
      * points run with, as the kernel starts a module; a module the manifest places at a
      * fixed address has it too, or 0 when its module info records none. */
     int runtime_placed;
-    int host_served;
+    ModuleExports exports;
     uint32_t gp;
     const SrModuleCode *code;
     /* `library_passed_over`: the last start left the weak library to the instance of this module
@@ -1685,6 +1691,7 @@ void hle_state_sample_close(void);
 void hle_debug_commands_vblank(uint32_t vcount);
 void hle_enhancement_speed_vblank(uint32_t vcount);
 extern GeCallback s_ge_cb[16];
+uint32_t ge_subintr(CpuState *s, int release);
 void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg);
 int ge_signal_masked_pending(void);
 void ge_signal_deliver_masked(CpuState *s);

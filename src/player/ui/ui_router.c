@@ -275,7 +275,13 @@ bool player_ui_compact(int form, float width_dp, float height_dp) {
            (form == NK_DEVICE_HANDHELD && (small || width_dp <= PLAYER_UI_DESIGN_WIDTH));
 }
 
-void player_ui_fit_viewport(NkUiViewport *viewport, bool compact) {
+/* player_apply_launcher_fullscreen forces compact landscape on and portrait off. */
+bool player_ui_launcher_fullscreen_choice(int w, int h, bool compact) {
+    return w > h && !compact;
+}
+
+int player_ui_fit_viewport(NkUiViewport *viewport, bool compact) {
+    int system_scale_pct = (int)(viewport->display_scale * 100.0f + 0.5f);
     viewport->min_logical_w = compact ? 960 : PLAYER_UI_DESIGN_WIDTH;
     viewport->min_logical_h = compact ? 540 : PLAYER_UI_DESIGN_HEIGHT;
     if (compact) {
@@ -283,6 +289,7 @@ void player_ui_fit_viewport(NkUiViewport *viewport, bool compact) {
         float y = viewport->pixel_h / viewport->min_logical_h;
         viewport->display_scale = x < y ? x : y;
     }
+    return system_scale_pct;
 }
 
 PlayerUiActionKind player_ui_top_bar(NkUi *ui, NkUiId id, PlayerUiRoute active) {
