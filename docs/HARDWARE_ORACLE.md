@@ -2078,10 +2078,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   - A streamed track of 14 frames whose loop ends in its frame 9 needs a second buffer. `sceAtracGetSecondBufferInfo`
     names frame 10 on, a decode answers `0x80630012` until the buffer is set, and one byte less than three frames is
     refused with `0x80630011`. What follows the last pass comes from that buffer, wrong frames too.
-  - #6158 names two more answers of this program. `sceAtracSetLoopNum` after the end gives `0x80630021`, and the
-    track stays ended. A changed loop count never takes back what a streamed track has asked
-    for: the next places in the file stay as they were until the loop ends. Nakagawa answers
-    as the PSP does for the first, and not yet for the second (`atrac_refit_ring`).
+  - In `e-loop`, setting the count to 1 after the end gives `0x80630021` and the track stays ended.
+    In `t-lower` and `t-raise`, changing the count between 1 and 0 after five decodes leaves the next
+    file offsets unchanged until the loop ends. Nakagawa now keeps those requests too (#6158).
   - After a replacement returns `0x80630008`, the previous track is at position 0 and the
     next decode gives 955 samples. The state of a SAS-bound ID on refusal is unmeasured.
 - **PSP-3000 run of `ge-signal-handlers` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 461, case

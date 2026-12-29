@@ -72527,6 +72527,104 @@ static int tk_at3_call(uint32_t id, uint32_t pos, uint32_t offset, uint32_t coun
     }
     return 1;
 }
+/* PSP-AT3-006, at3-refusals (PSP-3000, boot 462, XMB). Track shapes and call order from
+ * probe.c case 297, answers from docs/HARDWARE_ORACLE.md. Use the stereo tones above. */
+static TksTrack tk_refusals_track(uint32_t frames, uint32_t samples, int start, int end) {
+    TksTrack t = tks_build(1u, 2u, 1024u, 0u, start - 1024, end - 1024);
+    t.samples = samples;
+    t.size = t.data + frames * t.align;
+    MEM_W32(TK_FILE + 4u, t.size - 8u);
+    MEM_W32(TK_FILE + 60u, samples);
+    MEM_W32(TK_FILE + t.data - 4u, frames * t.align);
+    return t;
+}
+
+static void test_at3_refusals_6158(void) {
+    static const uint32_t pieces[] = {8u, 12u, 20u, 43u};
+    tks_reset();
+    TksTrack t = tk_refusals_track(14u, 12000u, 5120, 13023);
+    for (unsigned i = 0; i < sizeof(pieces) / sizeof(pieces[0]); i++) {
+        const uint32_t n = pieces[i], id = tk_call(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+        char what[80];
+        snprintf(what, sizeof(what), "at3-refusals-piece-%u: all four calls refuse the short header", n);
+        const uint32_t set = tk_call(NID_SCE_ATRAC_SET_DATA, id, TK_FILE, n, 0u);
+        const uint32_t get = tk_call(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TK_FILE, n, 0u, 0u);
+        const uint32_t half = tk_call(TKS_SET_HALFWAY, id, TK_FILE, n, t.size);
+        const uint32_t half_get = tk_call(TK_HALFWAY, TK_FILE, n, t.size, 0u);
+        expect(id < 8u && set == 0x80630011u && get == set && half == set && half_get == set, what);
+        tk_close(id);
+        tk_close(get);
+        tk_close(half_get);
+    }
+
+    t = tk_refusals_track(10u, 8000u, 3072, 7167);
+    const uint32_t id = tks_open(&t, TKS_WHOLE);
+    uint32_t pos = 0u, heard = 0u;
+    int loops = 0;
+    expect(id < 8u && tk_call(TK_SET_LOOP, id, 0u, 0u, 0u) == 0u && tks_reference(&t, 0u) &&
+               tks_play(id, &t, &pos, &loops, 8u, &heard) && heard == t.samples &&
+               tk_call(TK_SET_LOOP, id, 1u, 0u, 0u) == 0x80630021u &&
+               td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_DECODE_DATA_AFTER_END &&
+               MEM_R32(TK_OUT) == 0u && MEM_R32(TK_OUT + 4u) == 1u,
+           "at3-refusals-e-loop: a count of one is refused and the track stays ended");
+    tk_close(id);
+}
+
+/* PSP-AT3-006: compare the write address, room and file offset from tk_feed with
+ * the unchanged stream. Frame 9 ends the pass. Frame 10 starts the trailer. */
+static void test_at3_loop_requests_6158(void) {
+    enum { CHANGE = 5, LOOP_FRAME = 9, SECOND = 3 };
+    tks_reset();
+    const TksTrack t = tk_refusals_track(14u, 12000u, 5120, 9215);
+    const uint32_t ring = t.data + 8u * t.align, trailer = t.data + (LOOP_FRAME + 1u) * t.align;
+    for (unsigned before = 0; before <= 1u; before++) {
+        uint32_t requests[LOOP_FRAME][3] = {{0}};
+        for (unsigned change = 0; change <= 1u; change++) {
+            memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], ring);
+            const uint32_t id = tk_call(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+            int ok = id < 8u && tk_call(NID_SCE_ATRAC_SET_DATA, id, TK_RING, ring, 0u) == 0u &&
+                     tk_call(TK_SET_LOOP, id, before, 0u, 0u) == 0u &&
+                     tk_call(TK_SECOND_SET, id, TK_FILE + trailer, SECOND * t.align, 0u) == 0u &&
+                     tks_reference(&t, 0u);
+            uint32_t pos = 0u;
+            for (unsigned c = 0; ok && c < LOOP_FRAME; c++) {
+                if (change && c == CHANGE) ok = tk_call(TK_SET_LOOP, id, 1u - before, 0u, 0u) == 0u;
+                const uint32_t n = c ? t.spf : 955u;
+                ok = ok && tk_at3_call(id, pos, t.offset, n, 0u);
+                pos += n;
+                if (c + 1u == LOOP_FRAME) break;
+                ok = ok && tk_feed(id);
+                if (c >= CHANGE) {
+                    for (unsigned j = 0; j < 3u; j++) {
+                        const uint32_t value = MEM_R32(TK_OUT + 12u + 4u * j);
+                        if (!change) requests[c][j] = value;
+                        else if (requests[c][j] != value) ok = 0;
+                    }
+                }
+            }
+            expect(ok, before ? "at3-refusals-t-lower: keep the loop refill until the loop ends"
+                              : "at3-refusals-t-raise: keep the trailer until the loop ends");
+            if (change && ok) {
+                if (before) {
+                    /* The cancelled loop must not play its queued frames over the trailer. */
+                    for (unsigned f = 0; f < SECOND; f++) {
+                        const uint32_t n = t.samples - pos < t.spf ? t.samples - pos : t.spf;
+                        ok = ok && tk_at3_call(id, pos, t.offset, n, pos + n == t.samples);
+                        pos += n;
+                    }
+                } else {
+                    pos = (uint32_t)t.start;
+                    uint32_t heard = 0u;
+                    int loops = 0;
+                    ok = tks_jump(&t, pos) && tks_play(id, &t, &pos, &loops, 20u, &heard);
+                }
+                expect(ok && pos == t.samples, "at3-refusals: play the new count through the last sample");
+            }
+            tk_close(id);
+        }
+    }
+}
+
 /* Maintainer report, boot 462. Applying the same frame rule to a ring is inferred. */
 static void test_at3_refusals(void) {
     tks_reset();
@@ -115123,6 +115221,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_at3_largest_sample_count_5432();
     test_at3_first_frame_3703();
     test_at3_refusals();
+    test_at3_refusals_6158();
+    test_at3_loop_requests_6158();
     test_at3_starts();
     test_atrac_start_rules_5685();
     test_atrac3plus_queries_5685();

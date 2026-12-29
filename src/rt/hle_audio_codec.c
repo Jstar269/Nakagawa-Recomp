@@ -233,9 +233,9 @@ static void atrac_stream_window_consume(Atrac *a, uint32_t bytes) {
     a->streamWindowQueued -= bytes;
 }
 #define ATRAC_ERROR_BAD_CODEC_PARAMS 0x80630008u
-/* ATRAC3, maintainer report, boot 462 (#6158): sceAtracSetData, SetDataAndGetID,
- * SetHalfwayBuffer and SetHalfwayBufferAndGetID refuse a first piece below 44 bytes
- * with 0x80630011. INFERRED for ATRAC3+ and the MOut calls. */
+/* PSP-AT3-006 (boot 462, XMB): SetData, SetDataAndGetID, SetHalfwayBuffer and
+ * SetHalfwayBufferAndGetID returned 0x80630011 for stereo ATRAC3 at 8, 12, 20 and 43 bytes.
+ * Other short sizes, ATRAC3+, mono, SAS, MOut and the game context are unmeasured here. */
 #define ATRAC_FIRST_PIECE_MIN 44u
 /* Whether a track's first piece, of 44 bytes or more, ends before the header of its data chunk, though the
  * file goes on: the Set calls refuse it with 0x80630011 (#5930).  INFERRED: setdata.expected has that code
@@ -488,6 +488,14 @@ static uint32_t atrac_file_offset_by_sample(const Atrac *a, int sample) {
     uint64_t byteOff = (uint64_t)a->dataByteOffset + frame * a->bytesPerFrame;
     return byteOff > 0xffffffffu ? 0xffffffffu : (uint32_t)byteOff;
 }
+/* PSP-AT3-006, t-lower and t-raise: changing the count during playback leaves the
+ * requests alone until the loop ends. Keep the old refit for seeks, context writes
+ * and unmeasured tracks (ATRAC3+, mono, MOut and SAS). The run was in the XMB. */
+static int atrac_keep_requests(const Atrac *a) {
+    return a->codecType == ATRAC_CODEC_AT3 && a->channels == 2 && !a->sasToken && !a->ctxAddr &&
+           a->bufferState == ATRAC_STATE_STREAMED_LOOP_TRAILER && a->secondBuf &&
+           a->posSample > 0 && a->posSample <= a->loopEndSample;
+}
 static void atrac_calculate_stream_info(const Atrac *a, uint32_t *outOffset,
                                         uint32_t *outWritable, uint32_t *outReadOffset) {
     uint32_t readOffset = a->size;   /* file offset of the end of fed data */
@@ -510,14 +518,18 @@ static void atrac_calculate_stream_info(const Atrac *a, uint32_t *outOffset,
             offset = startUsed;
             writable = a->bufferPos > startUsed ? a->bufferPos - startUsed : 0;
         }
-        int wraps = a->streamWraps;
-        if (readOffset >= atrac_feed_end(a, wraps)) {
-            if (a->bufferState == ATRAC_STATE_STREAMED_NO_LOOP || atrac_last_pass(a, wraps)) {
+        const int wraps = a->streamWraps;
+        uint32_t feedEnd = atrac_feed_end(a, wraps);
+        /* A raised count can leave the trailer in the ring. Finish that read until the rewind. */
+        const int trailer = !wraps && readOffset > feedEnd && atrac_keep_requests(a);
+        if (trailer) feedEnd = a->fileSize;
+        if (readOffset >= feedEnd) {
+            if (trailer || a->bufferState == ATRAC_STATE_STREAMED_NO_LOOP || atrac_last_pass(a, wraps)) {
                 /* Complete: nothing more to read (UNMEASURED once the last loop is queued). */
                 readOffset = 0; offset = 0; writable = 0;
             } else if (a->leadSamples) {
                 readOffset = atrac_loop_refill_offset(a);
-                wraps++;
+                feedEnd = atrac_feed_end(a, wraps + 1);
             } else {
                 /* Loop from end: re-read from just before the loop point. */
                 int loopOff = a->loopStartSample - atrac_samples_per_frame(a) * 2;
@@ -526,7 +538,6 @@ static void atrac_calculate_stream_info(const Atrac *a, uint32_t *outOffset,
         }
         {
             uint32_t endCheck;
-            const uint32_t feedEnd = atrac_feed_end(a, wraps);
             if (!sr_size_add_ok(readOffset, writable, &endCheck) ||
                 endCheck > feedEnd)
                 writable = feedEnd > readOffset ? feedEnd - readOffset : 0u;
@@ -891,11 +902,7 @@ static void atrac_take_back(Atrac *a, uint32_t bytes, uint32_t size) {
     a->streamWindowQueued -= bytes;
     a->streamWindowWrite = (a->streamWindowWrite + a->streamWindowSize - bytes) % a->streamWindowSize;
 }
-/* The loop count changed after the ring was filled for the old one: what is not played next is taken
- * back, and the bytes that are come in its place.  A lower count leaves refills of loops that no
- * longer come, and what follows the loop end belongs there.  A higher one leaves the bytes after the
- * loop end, which are not played before the next loop.  UNMEASURED: a PSP plays what follows the
- * loop from the second buffer. */
+/* Drop queued passes beyond the count, or trailer bytes ahead of another pass. */
 static void atrac_refit_ring(Atrac *a) {
     if (!a->leadSamples || a->bufferState != ATRAC_STATE_STREAMED_LOOP_TRAILER || !a->streamWindow)
         return;
@@ -906,6 +913,22 @@ static void atrac_refit_ring(Atrac *a) {
     }
     const uint32_t end = atrac_feed_end(a, a->streamWraps);
     if (a->size > end && a->size - end <= a->bufferValidBytes) atrac_take_back(a, a->size - end, end);
+}
+/* The last frame of a cancelled loop has played. Replace its queued refill with
+ * the trailer from the second buffer (PSP-AT3-006). The ring can take the rest. */
+static void atrac_cancel_refill(Atrac *a) {
+    atrac_refit_ring(a);
+    if (!a->streamWindow || a->bufferValidBytes || a->size >= a->fileSize) return;
+    const uint32_t room = atrac_stream_buffer_end(a);
+    uint32_t bytes = a->fileSize - a->size;
+    if (bytes > a->secondBufSize) bytes = a->secondBufSize;
+    if (bytes > room) bytes = room;
+    if (!sr_guest_span_readable(a->secondBuf, bytes)) return;
+    for (uint32_t i = 0; i < bytes; i++) a->streamWindow[i] = (uint8_t)MEM_R8(a->secondBuf + i);
+    a->streamWindowRead = 0;
+    a->streamWindowWrite = bytes % a->streamWindowSize;
+    a->streamWindowQueued = a->bufferValidBytes = bytes;
+    a->size += bytes;
 }
 /* Whether the file holds no further frame for the decoder to take (#5432).  Loop refills that wait
  * behind the file's last bytes are not part of this pass. */
@@ -941,7 +964,7 @@ static int atrac_track_ended(const Atrac *a) {
 }
 /* A track at its last sample with a loop to go: its data ran out before that sample, or the game wrote the
  * count into the ID's context after the end.  The next call starts with the loop, UNMEASURED.
- * sceAtracSetLoopNum cannot lead here: it is refused after the end. */
+ * PSP-AT3-006, e-loop: SetLoopNum(1) after the end returned 0x80630021 and did not rewind. */
 static int atrac_loop_after_end(const Atrac *a) {
     return a->leadSamples && a->loopNum != 0 && a->posSample - a->at3SkipApplied >= a->endSample;
 }
@@ -1858,6 +1881,9 @@ static uint32_t atrac_decode_data(CpuState *s) {
         } else {   /* the start is not known: the position stays the decoder's */
             a->posSample += decoded_samples;
         }
+        if (!a->loopNum && a->streamWraps && a->bufferState == ATRAC_STATE_STREAMED_LOOP_TRAILER &&
+            a->posSample > a->loopEndSample)
+            atrac_cancel_refill(a);
         if ((a->leadSamples || a->codecType == ATRAC_CODEC_AT3) &&
             a->posSample - a->at3SkipApplied < a->endSample && atrac_data_used_up(a))
             atrac_end_early(a);
@@ -1995,8 +2021,8 @@ static uint32_t h_AtracIsSecondBufferNeeded(CpuState *s) {
 /* sceAtracSetSecondBuffer(id, secondBuffer, secondBufferSize).  The size is checked first: three
  * frames, or what is left after the loop end when that is less, else 0x80630011.  Then a track that
  * needs no second buffer is refused with 0x80630022.  A null buffer of a sufficient size is
- * accepted; it sets no buffer here.  The stored buffer is not played from: the runtime reads what
- * follows the loop through the ring.  A buffer the guest cannot read is refused with 0x80630011,
+ * accepted; it sets no buffer here. A cancelled loop can use this buffer (atrac_cancel_refill).
+ * Other trailers still come through the ring. An unreadable buffer is refused with 0x80630011,
  * UNMEASURED. */
 static uint32_t atrac_set_second_buffer(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
@@ -2153,8 +2179,9 @@ static uint32_t h_AtracGetLoopStatus(CpuState *s) {
  * PSP-recorded for ATRAC3+: pspautotests 49ed32cd, tests/audio/atrac/stream.expected, replay.expected
  * (count 0, streamed and halfway) and atractest.expected (count 2, loaded whole).  MEASURED for ATRAC3 with
  * count 0 (PSP-AT3-004); every other count follows, INFERRED.  Tracks with a loop take their count while they
- * play. After the end they too give 0x80630021 and stay ended (maintainer report, boot 462,
- * whole ATRAC3 track, count 1, #6158). INFERRED for streams, ATRAC3+ and other counts. */
+ * play. After the end they too give 0x80630021 and stay ended (PSP-AT3-006, e-loop,
+ * whole stereo ATRAC3, count 1, XMB). Other counts, streams, ATRAC3+, mono, MOut,
+ * SAS and the game context are unmeasured here. */
 #define ATRAC_ERROR_NO_LOOP_INFORMATION 0x80630021u
 static uint32_t h_AtracSetLoopNum(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
@@ -2179,8 +2206,10 @@ static uint32_t h_AtracSetLoopNum(CpuState *s) {
         }
         return ATRAC_ERROR_NO_LOOP_INFORMATION;
     }
+    /* Only 1 to 0 and 0 to 1 were measured. */
+    const int keep = (unsigned)a->loopNum <= 1u && A1 <= 1u && atrac_keep_requests(a);
     a->loopNum = (int)A1;
-    atrac_refit_ring(a);
+    if (!keep) atrac_refit_ring(a);
     atrac_ctx_push(a);
     return 0;
 }
