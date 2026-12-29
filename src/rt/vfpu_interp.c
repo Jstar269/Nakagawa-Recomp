@@ -1253,7 +1253,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
             if (sl == cl) { for (int i = 0; i < n; i++) d[i] = sine; }
             else d[sl] = sine;
             /* If the angle register is one of the destination's, the hardware reads it back after
-             * the sine and zero lanes are written. */
+             * the sine and zero lanes are written (.s inferred from the wider forms). */
             vreg_idx(vd, n, di);
             for (int i = 0; i < n; i++)
                 if (di[i] == ai[0]) { cosine = sr_vfpu_cos(d[i]); break; }

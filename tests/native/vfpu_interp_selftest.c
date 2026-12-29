@@ -626,14 +626,18 @@ static int check_vrot_overlap(void) {
 
     /* .s, which no assembler writes: a single register's number has no transpose bit, so S001 (0x20) does
      * not hold an angle in S000, and S011 (0x21) holds its own. Read as a pair's, 0x20 is the row that
-     * starts at S000 and 0x21 the one that starts at S001. */
-    static const struct { uint8_t vd, vs, reads_back; } single[] = {{0x20u, 0x00u, 0u}, {0x21u, 0x21u, 1u}};
+     * starts at S000 and 0x21 the one that starts at S001. The same under an S prefix, whose negation the
+     * immediate replaces: generated code leaves that to this interpreter, so no comparison shows it. */
+    static const struct { uint8_t vd, vs, reads_back; uint32_t pfxs; } single[] = {
+        {0x20u, 0x00u, 0u, 0xe4u}, {0x21u, 0x21u, 1u, 0xe4u},
+        {0x20u, 0x00u, 0u, 0x100e4u}, {0x21u, 0x21u, 1u, 0x100e4u}};
     for (unsigned i = 0; i < sizeof single / sizeof single[0]; i++) {
         uint8_t di[4], ai[4];
         vreg_idx(single[i].vd, 1, di);
         vreg_idx(single[i].vs, 1, ai);
         setup_identity_compute(&s);
         s.v[ai[0]] = 0.5f;
+        s.vfpuCtrl[0] = single[i].pfxs;
         w = vrot | ((uint32_t)single[i].vs << 8) | single[i].vd;
         CHECKB(bad, sr_vfpu_interp(&s, w) == SR_VFPU_COMPUTE &&
                         s.v[di[0]] == sr_vfpu_cos(single[i].reads_back ? sr_vfpu_sin(0.5f) : 0.5f),
