@@ -113,6 +113,18 @@ static uint32_t h_ImposeSetBacklightOffTime(CpuState *s) {
     s_impose_timer = A0;
     return 0;
 }
+/* PPSSPP-derived, not PSP-measured: a program that sceKernelLoadExec starts finds both at their initial values.
+ * hrydgard/ppsspp 5116eb3416142fde2efa8252701d5e893cb9bbe8, sceKernelModule.cpp and sceKernel.cpp, where a LoadExec
+ * runs __KernelInit and so __ImposeInit. The language and the button stay as they were (unmeasured). */
+static void impose_loadexec_reset(void) {
+    static int noted;
+    if (!noted && (s_impose_popup || s_impose_timer)) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceKernelLoadExec puts sceImpose's UMD popup and "
+                        "backlight time back to their initial values\n");
+    }
+    s_impose_popup = s_impose_timer = 0u;
+}
 
 static void impose_init_once(void) {
     if (s_impose_inited) return;
@@ -2044,6 +2056,8 @@ void sr_hle_loadexec_reset_guest_state(void) {
     s_main_module_uid = 0u;
     sr_hle_power_loadexec_reset();
     sr_hle_umd_loadexec_reset();         /* no UMD callback; the drive at its entry state */
+    hle_display_loadexec_reset();
+    impose_loadexec_reset();
     hle_font_loadexec_reset();           /* no sceFont library or font of the old program */
 
     hle_fd_init();

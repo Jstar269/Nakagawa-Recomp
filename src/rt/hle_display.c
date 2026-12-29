@@ -1467,6 +1467,12 @@ void hle_display_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_setfb);
 }
 
+/* sceKernelLoadExec starts the PSP's system anew. A program that set neither reads resume mode 0
+ * (pspautotests display/pointers) and a line count without the last program's offset. */
+void hle_display_loadexec_reset(void) {
+    s_hcount_offset = s_resume_mode = 0u;
+}
+
 void hle_display_state_present(void) {
     if (s_display_configured && s_display_active.addr)
         vramdump_after_present(s_vcount, &s_display_active, display_present_active(0));

@@ -39530,6 +39530,7 @@ static void test_loadexec_drops_umd_and_ge_callbacks(void) {
         NID_GE_LIST_ENQUEUE = 0xab49e76au,
         NID_GE_LIST_SYNC = 0x03444eb4u,
         NID_GE_DRAW_SYNC = 0xb287bd61u,
+        NID_DISPLAY_ACCUMULATED_HCOUNT = 0x210eab3au,
     };
     extern void sr_hle_test_ge_lists_reset(void);
     const uint32_t ge_info = 0x09034000u;
@@ -39578,10 +39579,22 @@ static void test_loadexec_drops_umd_and_ge_callbacks(void) {
     cpu.r[4] = 1u;
     expect((old_list & 0xff000000u) == 0x35000000u && sr_syscall(&cpu, NID_GE_DRAW_SYNC) == 3u,
            "LoadExec fixture: the old program leaves a list stalled on the GE");
+    /* It moves the line count, and sets the mode after sleep, the UMD popup and the backlight time. */
+    memset(&cpu, 0, sizeof(cpu));
+    const uint32_t mode_at = ge_info + 0x40u, lines = sr_syscall(&cpu, NID_DISPLAY_ACCUMULATED_HCOUNT);
+    expect(td24b_dispatch4(0xa83ef139u, lines + 1000u, 0, 0, 0) == 0u && td24b_dispatch4(0xa544c486u, 1, 0, 0, 0) == 0u &&
+               td24b_dispatch4(0x72189c48u, 1, 0, 0, 0) == 0u && td24b_dispatch4(0x967f6d4au, 30, 0, 0, 0) == 0u,
+           "LoadExec fixture: the old program sets the display's line count and mode, and sceImpose's two values");
 
     sr_hle_loadexec_reset_guest_state();
 
-    /* The next program. */
+    /* The next program. MUTANT: keep one of the four. */
+    MEM_W32(mode_at, 99u);
+    memset(&cpu, 0, sizeof(cpu));
+    expect(sr_syscall(&cpu, NID_DISPLAY_ACCUMULATED_HCOUNT) == lines &&
+               td24b_dispatch4(0xbf79f646u, mode_at, 0, 0, 0) == 0u && MEM_R32(mode_at) == 0u &&
+               td24b_dispatch4(0xe0887bc8u, 0, 0, 0, 0) == 0u && td24b_dispatch4(0x8f6e3518u, 0, 0, 0, 0) == 0u,
+           "after LoadExec the line count, the mode after sleep, the UMD popup and the backlight time are as at a start");
     memset(&cpu, 0, sizeof(cpu));
     expect(sr_syscall(&cpu, NID_UMD_GET_DRIVE_STAT) == 0x32u,
            "after LoadExec the drive reads its program-entry state 0x32, not the old program's "
@@ -89574,10 +89587,18 @@ typedef struct {
     int returned;
 } TlsWaiterCtx;
 
+/* Where the waiters' kernel call writes the address, and its timeout or 0; 0 for sceKernelGetTlsAddr. */
+static uint32_t s_tls_kernel_out, s_tls_kernel_timeout;
+
 static void tls_waiter_body(void *arg) {
     TlsWaiterCtx *w = (TlsWaiterCtx *)arg;
-    w->ret = selftest_tlspl_get_addr(w->pool);
-    w->first_word = w->ret ? MEM_R32(w->ret) : 0xffffffffu;
+    if (s_tls_kernel_out) {
+        w->ret = td24b_dispatch4(0x65f54ffbu, w->pool, s_tls_kernel_out, s_tls_kernel_timeout, 0);
+        w->first_word = w->ret ? 0xffffffffu : MEM_R32(MEM_R32(s_tls_kernel_out));
+    } else {
+        w->ret = selftest_tlspl_get_addr(w->pool);
+        w->first_word = w->ret ? MEM_R32(w->ret) : 0xffffffffu;
+    }
     w->returned = 1;
     s_pool_parks++;
     selftest_park_on_scheduler();
@@ -89735,6 +89756,87 @@ static void test_tlspl_full_pool_waits(void) {
     s_cur = -1;
 }
 
+/* The kernel call behind sceKernelGetTlsAddr, _sceKernelAllocateTlspl(pool, address, timeout), on a pool whose one
+ * block is held: pspautotests at 59f23c0475926067c3605a05d9e58ec7d13904f8, tests/threads/tls/allocate.expected, recorded
+ * on a PSP. "Waiting": the freed block is the waiter's, cleared, and no thread waits any more. "Timeout": 0x800201a8 with
+ * 0 left. "Release": 0x800201aa. "Delete" by the thread that holds the block: 0x800201b5. The last three leave the
+ * address alone. The time that is left after a delete is the other pools' rule, and after a release it is not recorded.
+ *
+ * MUTANT: end a wait that is not over -- the call returns before the free. MUTANT: write no time left after a delete.
+ * MUTANT: keep the timed-out waiter in the queue -- the status still counts it. */
+static void test_tlspl_kernel_call_waits(void) {
+    extern void sr_hle_test_partition_reset(void);
+    enum { FREE, TIMEOUT, RELEASE, DELETE_POOL, ENDS };
+    static const char *const what[ENDS] = {"the holder's free", "the timeout", "a release", "a delete"};
+    static const uint32_t answers[ENDS] = {0u, 0x800201a8u, 0x800201aau, 0x800201b5u};
+    static const int priority[1] = {0x30};
+    const uint32_t out = TLSPL_INFO + 0x80u, timeout = out + 4u;
+    char msg[192];
+    for (int timed = 0; timed < 2; timed++) {
+        for (int end = 0; end < ENDS; end++) {
+            if (end == TIMEOUT && !timed) continue;
+            const char *how = timed ? "with a timeout" : "without a timeout";
+            TlsWaiterCtx w[1];
+            CpuState cpu;
+            reset_fixture();
+            sr_hle_test_partition_reset();
+            sr_hle_init();
+            TCB *owner = fixture_thread(0x1b0u, TH_RUNNING, 32);
+            owner->started = 1;
+            s_cur = (int)(owner - s_tcb);
+            const uint32_t pool = selftest_tlspl_create(FPL_NAMEBUF, 2u, 0u, 0x100u, 1u, 0u);
+            const uint32_t block = selftest_tlspl_get_addr(pool);
+            if (block) MEM_W32(block, 0xccccccccu);
+            MEM_W32(out, 99u);
+            MEM_W32(timeout, 10000u);
+            s_tls_kernel_out = out;
+            s_tls_kernel_timeout = timed ? timeout : 0u;
+            const int parked = tls_waiters_start(w, 1, 0x1b1u, priority, pool, owner);
+            snprintf(msg, sizeof msg, "tls kernel call %s: a full pool makes it wait", how);
+            expect(block != 0u && parked && tls_status_is(pool, 0u, 1u) && MEM_R32(out) == 99u, msg);
+            s_vtime_us += end == TIMEOUT ? 11000u : 1500u;
+            uint32_t rc = 0u;
+            memset(&cpu, 0, sizeof cpu);
+            cpu.r[4] = w[0].tcb->uid;
+            if (end == FREE) rc = selftest_tlspl_simple(pool, NID_TLSPL_FREE);
+            else if (end == RELEASE) rc = sr_syscall(&cpu, NID_WCR_RELEASE_WAIT);
+            else if (end == DELETE_POOL) rc = selftest_tlspl_simple(pool, NID_TLSPL_DELETE);
+            else w[0].tcb->state = TH_READY;         /* the timer's part, as in the other pools' tests */
+            snprintf(msg, sizeof msg, "tls kernel call %s: %s makes the waiter ready", how, what[end]);
+            expect(rc == 0u && w[0].tcb->state == TH_READY && !w[0].returned, msg);
+            if (w[0].tcb->state == TH_READY) kernel_nested_resume(w[0].tcb);
+            s_cur = (int)(owner - s_tcb);
+            snprintf(msg, sizeof msg, "tls kernel call %s: after %s it answers 0x%08x, not 0x%08x", how, what[end],
+                     answers[end], w[0].ret);
+            expect(w[0].returned && w[0].ret == answers[end] && MEM_R32(out) == (end == FREE ? block : 99u) &&
+                       (end != FREE || w[0].first_word == 0u), msg);
+            const uint32_t left = MEM_R32(timeout);
+            snprintf(msg, sizeof msg, "tls kernel call %s: %u us are left after %s", how, left, what[end]);
+            expect(left == (!timed || end == RELEASE ? 10000u : end == TIMEOUT ? 0u : 8500u), msg);
+            if (end != DELETE_POOL) {
+                snprintf(msg, sizeof msg, "tls kernel call %s: after %s nobody waits for the block", how, what[end]);
+                expect(tls_status_is(pool, 0u, 0u), msg);
+            }
+            tls_waiters_end(w, 1);
+            s_cur = (int)(owner - s_tcb);
+            expect(selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == (end == DELETE_POOL ? 0x800201d0u : 0u),
+                   "tls kernel call: the pool deletes once");
+        }
+    }
+    s_tls_kernel_out = s_tls_kernel_timeout = 0u;
+    /* A NULL or unmapped address and timeout have no recording: the call names itself and writes nothing. */
+    const uint32_t pool = selftest_tlspl_create(FPL_NAMEBUF, 2u, 0u, 0x100u, 1u, 0u);
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    MEM_W32(out, 99u);
+    (void)td24b_dispatch4(0x65f54ffbu, pool, 0u, 0u, 0);
+    (void)td24b_dispatch4(0x65f54ffbu, pool, SR_GUEST_RAM_END - 2u, 0u, 0);
+    (void)td24b_dispatch4(0x65f54ffbu, pool, out, SR_GUEST_RAM_END - 2u, 0);
+    expect(sr_hle_test_unmodelled_stops() == stops + 3u && MEM_R32(out) == 99u && tls_status_is(pool, 1u, 0u),
+           "tls kernel call: an address or a timeout outside RAM stops by name and takes no block");
+    expect(selftest_tlspl_simple(pool, NID_TLSPL_DELETE) == 0u, "tls kernel call: that pool deletes");
+    s_cur = -1;
+}
+
 /* Audit 2026-11-17 (F-9d16eaf3): the FPL create and allocate paths print only under
  * SR_ALLOC_TRACE; they wrote a stderr line on every sceKernelTryAllocateFpl. */
 static void test_fpl_calls_are_quiet_without_trace(void) {
@@ -89756,8 +89858,11 @@ static void test_fpl_calls_are_quiet_without_trace(void) {
 }
 
 /* hle-async-pools, pool-alarm. */
-static uint32_t s_alarm_fpl, s_alarm_vpl;
+static uint32_t s_alarm_fpl, s_alarm_vpl, s_alarm_tls;
 static void pool_alarm(CpuState *s) {
+    /* INFERRED from the calls below: the thread-local pool's kernel call has no recording in a handler. */
+    expect(td24b_dispatch4(0x65f54ffbu, s_alarm_tls, FPL_OUTPTR, 0u, 0u) == 0x80020064u,
+           "pool alarm: _sceKernelAllocateTlspl is illegal");
     expect(selftest_fpl_allocate(s_alarm_fpl, FPL_OUTPTR, 0u) == 0x80020064u,
            "pool alarm: AllocateFpl is illegal");
     expect(selftest_vpl_allocate(s_alarm_vpl, 8u, VPL_OUTPTR, 0u) == 0x80020064u,
@@ -89962,6 +90067,7 @@ static void test_kernel_pool_bounds_measured(void) {
     sr_test_register_guest_fn(ALM_HANDLER_ENTRY, pool_alarm);
     s_alarm_fpl = selftest_fpl_create(4u, 1u);
     s_alarm_vpl = selftest_vpl_create(0x400u);
+    s_alarm_tls = selftest_tlspl_create(FPL_NAMEBUF, 2u, 0u, 0x10u, 1u, 0u);
     (void)alm_set(500u, ALM_HANDLER_ENTRY, 0u);
     s_vtime_us += 500u;
     scheduler_service_pending();
@@ -89970,6 +90076,8 @@ static void test_kernel_pool_bounds_measured(void) {
            "pool alarm: both blocks are still held");
     (void)selftest_fpl_delete(s_alarm_fpl);
     (void)selftest_vpl_delete(s_alarm_vpl);
+    expect(tls_status_is(s_alarm_tls, 1u, 0u) && selftest_tlspl_simple(s_alarm_tls, NID_TLSPL_DELETE) == 0u,
+           "pool alarm: the thread-local pool still has its block");
     sr_test_guest_fn_reset();
 }
 
@@ -91669,12 +91777,23 @@ static void test_rtc_parse_rfc3339(void) {
         {"1969-12-31T23:30:00.123456-00:30", 62135596800123456ull},
         {"1970-01-01t00:00:00z", 62135596800000000ull},
     };
+    /* The log names the fraction that no recording has, once in a run, and says nothing about the others. */
+    static int named;
     reset_fixture();
     sr_hle_init();
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
         fd_guest_copy(text, cases[i].text, strlen(cases[i].text) + 1);
-        expect(td24b_dispatch4(nid, out, text, 0, 0) == 0 && MEM_R32(out) == (uint32_t)cases[i].tick &&
-               MEM_R32(out + 4) == cases[i].tick >> 32, cases[i].text);
+        for (int again = 0; again < 2; again++) {
+            MEM_W32(out, 99);
+            rt_capture_begin();
+            const uint32_t rc = td24b_dispatch4(nid, out, text, 0, 0);
+            const int note = strstr(rt_capture_end(), "sceRtcParseRFC3339 with a fraction") != NULL;
+            expect(rc == 0 && MEM_R32(out) == (uint32_t)cases[i].tick &&
+                   MEM_R32(out + 4) == cases[i].tick >> 32, cases[i].text);
+            const int fraction = i == 3;
+            expect(note == (fraction && !named), "only an unmeasured fraction is named, and only once");
+            named |= fraction;
+        }
     }
     const char *bad[] = {"Mon, 30 Jan 2012 02:12:15 +0000", "2010-09-20T07:12:15", "2010-09-20T07:12:15.Z",
                          "2010-02-29T07:12:15Z", "2010-09-20T07:12:15+24:00", "2010-09-20T07:12:15+00:60"};
@@ -97883,17 +98002,21 @@ static uint32_t s_selfstop_guest_result;
 static uint32_t s_selfstop_guest_pc;
 static int s_selfstop_guest_in_scheduler;
 static uint32_t s_selfstop_guest_args[3] = {0u, 4u, SELFSTOP_ARG_ADDR};
+static uint32_t s_selfstop_guest_nid = NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE;
 static void selfstop_guest_entry(CpuState *s) {
     s->pc = LIFECYCLE_MOD_B_BASE + LIFECYCLE_START_OFF;
     s->r[28] = s_selfstop_guest_gp;
     s_selfstop_guest_pc = s->pc;
     s_selfstop_guest_in_scheduler = sched_guest_thread_running();
-    s->r[4] = s_selfstop_guest_args[0]; /* unnamed in the public PSPSDK declaration */
-    s->r[5] = s_selfstop_guest_args[1];
-    s->r[6] = s_selfstop_guest_args[2];
+    /* sceKernelStopUnloadSelfModule(arglen, argp, status address, option) has no first argument. */
+    const int four = s_selfstop_guest_nid == 0xcc1d3699u;
+    s->r[4] = s_selfstop_guest_args[four ? 1 : 0]; /* unnamed in the public PSPSDK declaration */
+    s->r[5] = s_selfstop_guest_args[four ? 2 : 1];
+    s->r[6] = four ? 0u : s_selfstop_guest_args[2];
+    s->r[7] = 0u;
     /* In compact memory, creating this thread clears the last word of RAM in its k0 block. */
-    if (s->r[6] == SR_GUEST_RAM_END - 4u) MEM_W32(s->r[6], 0x11223344u);
-    s_selfstop_guest_result = sr_syscall(s, NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE);
+    if (s_selfstop_guest_args[2] == SR_GUEST_RAM_END - 4u) MEM_W32(s_selfstop_guest_args[2], 0x11223344u);
+    s_selfstop_guest_result = sr_syscall(s, s_selfstop_guest_nid);
     s_selfstop_guest_returned = 1u; /* the API is terminal on the modeled success path */
 }
 
@@ -98492,7 +98615,13 @@ static void test_self_stop_unload_measured_forms(void) {
         return;
     }
     hle_test_setenv("SR_REAL_MODULE_START", "1");
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    /* Every block for both calls: sceKernelStopUnloadSelfModule runs the same part (uOFW start-stopModule.c).
+     * MUTANT: refuse its block that RAM does not hold whole -- the call returns and module_stop never runs. */
+    const size_t n = sizeof(cases) / sizeof(cases[0]);
+    for (size_t round = 0; round < 2u * n; round++) {
+        const size_t i = round % n;
+        if (round >= n && cases[i].first) continue;     /* that call has no first argument */
+        s_selfstop_guest_nid = round < n ? NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE : 0xcc1d3699u;
         reset_fixture();
         sr_hle_init();
         sr_test_guest_fn_reset();
@@ -98546,6 +98675,7 @@ static void test_self_stop_unload_measured_forms(void) {
                    sr_hle_resolve_late_import(LIFECYCLE_EXPORT_B) == 0u,
                "self-stop: module, image and export retired and address lookup no longer finds the module");
     }
+    s_selfstop_guest_nid = NID_SCE_KERNEL_SELF_STOP_UNLOAD_MODULE;
     s_selfstop_guest_args[0] = 0u;
     s_selfstop_guest_args[1] = 4u;
     s_selfstop_guest_args[2] = SELFSTOP_ARG_ADDR;
@@ -114083,6 +114213,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_pool_priority_attribute_orders_waiters();
         test_pool_blocks_are_given_out_in_turn();
         test_tlspl_full_pool_waits();
+        test_tlspl_kernel_call_waits();
         fprintf(stderr, "pool-waiters: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -114940,6 +115071,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_pool_priority_attribute_orders_waiters();
     test_pool_blocks_are_given_out_in_turn();
     test_tlspl_full_pool_waits();
+    test_tlspl_kernel_call_waits();
     test_fpl_calls_are_quiet_without_trace();
     test_guest_log_framing();
     test_std_handles_measured();

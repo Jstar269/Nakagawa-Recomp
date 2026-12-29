@@ -2841,10 +2841,12 @@ static int module_is_main_program(const LoadedModule *mod) {
     return !mod || (s_loadexec_program_path[0] && strcmp(mod->path, s_loadexec_program_path) == 0);
 }
 
-/* pspautotests modules/selfunload. The four-argument form ends the caller with 0. */
+/* pspautotests modules/selfunload. The four-argument form ends the caller with 0. It is the WithStatus form
+ * without a status (uOFW start-stopModule.c, _StopUnloadSelfModuleWithStatus), so only a kernel address refuses
+ * the argument block: self_stop_args() makes module_stop's copy of one that crosses the end of RAM. */
 static uint32_t h_StopUnloadSelfModule(CpuState *s) {
     if (sched_is_intr_context()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
-    if ((A1 && !module_user_buffer(A1, A0)) ||
+    if ((A1 && ((A1 | A0 | (A1 + A0)) & 0x80000000u)) ||
         (A2 && ((A2 & 0x80000000u) || !sr_guest_span_writable(A2, 4u))))
         return MODULE_MGR_ILLEGAL_ADDR;
     ModuleEntryThread thread = MODULE_STOP_THREAD_DEFAULT;

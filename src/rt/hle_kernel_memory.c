@@ -1629,16 +1629,23 @@ static uint32_t h_GetTlsAddr(CpuState *s) {
 }
 
 /* pspautotests threads/tls/allocate and timeout. Unlike GetTlsAddr, the kernel
- * call checks dispatch even for an existing block and returns the wait error. */
+ * call checks dispatch even for an existing block and returns the wait error.
+ * INFERRED: an interrupt handler gets what the other waits answer there (hle_wait_refused), and a delete leaves the
+ * time that was left, as the fixed and variable pools' delete.expected record it. A release is not recorded for any
+ * pool and leaves the timeout alone, as there. An address that is NULL or not mapped stops the run by name. */
 static uint32_t h_AllocateTlspl(CpuState *s) {
     const uint32_t uid = A0, out = A1, timeout = A2;
-    if (!out || ((out | timeout) & 0x80000000u) || !sr_guest_span_writable(out, 4u) ||
+    if ((out | timeout) & 0x80000000u) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    if (!out || !sr_guest_span_writable(out, 4u) ||
         (timeout && (!sr_guest_span_readable(timeout, 4u) || !sr_guest_span_writable(timeout, 4u))))
-        return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+        return hle_unmodelled_stop("_sceKernelAllocateTlspl",
+                                   "with the address 0x%08x and the timeout 0x%08x is not measured", out, timeout);
     TlsplPool *p = tlspl_find(uid);
     if (!p) return TLSPL_UNKNOWN_ID;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     const uint32_t owner = sched_current_uid();
-    if (!owner || !sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (!owner) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     uint32_t addr = tlspl_held_addr(p, owner);
     if (!addr && p->free_blocks) {
         addr = tlspl_take_block(p, owner);
@@ -1678,6 +1685,8 @@ static uint32_t h_AllocateTlspl(CpuState *s) {
         }
     } else if (timeout && result == SCE_KERNEL_ERROR_WAIT_TIMEOUT) {
         MEM_W32(timeout, 0);
+    } else if (timeout && result == SCE_KERNEL_ERROR_WAIT_DELETE) {
+        MEM_W32(timeout, sched_wait_time_left(wait));
     }
     return sched_wait_finish(wait) ? sched_preempt_answer(result) : result;
 }

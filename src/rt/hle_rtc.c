@@ -779,8 +779,10 @@ static int rtc_parse_rfc3339(const char *p, RtcDateTime *date, int *minutes, int
     return rtc_parse_zone(p, 1, minutes, strict);
 }
 /* PSPSDK psprtc.h and RFC 3339 section 5.6. ParseDateTime's recorded errors and
- * permissive zones do not establish how this separate entry handles bad text. */
+ * permissive zones do not establish how this separate entry handles bad text. A fraction other than .00 is
+ * unmeasured in both, and named once in the log. */
 static uint32_t h_RtcParseRFC3339(CpuState *s) {
+    static int noted;
     char text[64];
     RtcDateTime date = {0};
     int minutes = 0, derived = 0;
@@ -794,6 +796,11 @@ static uint32_t h_RtcParseRFC3339(CpuState *s) {
     const uint64_t local = rtc_datetime_to_tick(&date);
     if (minutes > 0 && local < (uint64_t)minutes * 60000000u)
         return hle_unmodelled_stop("sceRtcParseRFC3339", "the time falls before year 1");
+    if (derived && !noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: not PSP-measured: sceRtcParseRFC3339 with a fraction other than .00, read as RFC 3339 "
+                        "has it\n");
+    }
     uint64_t utc;
     rtc_add_offset_wrap(local, -(int64_t)minutes, &utc);
     return rtc_write_u64(A0, utc) ? 0u : RTC_ILLEGAL_ADDR;
