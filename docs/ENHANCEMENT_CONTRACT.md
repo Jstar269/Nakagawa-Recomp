@@ -754,6 +754,18 @@ that a player turns on or off apart from the 60 FPS game logic. The field is an 
 
 ### 9.9. A Code-Hook Package Beside the Timing Package
 
+**Ace at the game's own rate (#3522).** A Wider culling package can stand alone. To submit one,
+use schema 1, category `guest_memory_code_hook`, capability `widen_visibility` and symbolic
+`clip_x_widen` sites (section 11.3.6). Set `target_title_id`, `game_version` (the disc version)
+and `executable_sha256`. Leave out `rng_policy` and `update_boundary`. Check with
+`python tools/enhancement_package.py <file>`, then publish as in section 5.1 and submit only
+`assets/enhancements/<lowercase disc id>-cull.json`. Use section 5.2 for an Experimental
+declaration. The player leaves it off and shows its reason.
+
+The hook and the file patches of section 9.6.1 share one build slot. A file patch cannot offer
+Wider culling. The `load` and `soft_shadows` declarations in section 9.8 still need a timing
+package. A hook cannot carry arbitrary `ace_parts`.
+
 A build carries one enhancement package and, beside it, at most one `guest_memory_code_hook` package (section 2.3),
 so a title's Ace items that change guest memory build together with its 60 FPS game logic. The code-hook package
 stays a package of its own: the rule of section 9.2 holds as it is, and a timing package still refuses a code-hook
@@ -1190,9 +1202,9 @@ The player offers three play modes per game (#2055):
   graphics preset sets crisp system text and sharper enlarging, and Ultra also full 32-bit colour (section 10.1); finer
   patches and smooth far textures are in no preset. Each one is a *part* that can be turned off for the library or for
   a single game.
-- **Ace:** "Improvements made for this one game." It is Enhanced plus the improvements made for that game alone. Today
-  that is the title's 60 FPS game logic package (section 9). The player offers Ace only for a title with a usable
-  package; its own parts can be turned off for that game too.
+- **Ace:** "Improvements made for this one game." It adds the game's own parts to Enhanced.
+  The player offers Ace with a timing package, a Wider culling package or both (section 9.9).
+  Each part can be turned off for that game.
 
 The three sentences in quotes are the owner's words of 25 December 2026. A page that says what a mode is uses them as
 they are. The owner also approved ", by us or by the community" before the full stop of the Ace sentence, for when
@@ -1207,8 +1219,8 @@ The owner's rules for the modes, of the same day. "Today" says where the code do
    fast-forward keys (section 10.15), and Loading speed on Automatic, which lets the game's clock run faster during
    silent disc loads (section 10.15.1).
 3. **Ace has everything of Enhanced, plus parts for one game.** They may change how it plays, its camera, controls and
-   options included, and each such part is labelled as one. *Today* the Ace parts have the tag "Ace only", but no label
-   that says that one changes how the game plays, and Smooth motion is off while 60 FPS game logic runs (section 10.5).
+   options included. The switches for 60 FPS game logic, Wider culling, Stick dead zone, Short waits and
+   Late pad sampling warn about gameplay. Smooth motion is off while 60 FPS game logic runs (section 10.5).
 4. **All modes use the same saves.** One made with cheats, or with a part that changes the game, is marked. *Today*
    nothing marks one.
 5. **In an online room everybody plays by the same rules.** 60 FPS game logic and cheats are refused there; fast
@@ -1218,8 +1230,8 @@ The owner's rules for the modes, of the same day. "Today" says where the code do
    only in Enhanced and Ace, for 3 seconds at the start, and that badge can be turned off; the pause menu names Enhanced
    and Ace. Authentic shows nothing.
 
-**The goal for Ace packs made by the community** (#4965, and #3522 for Ace without 60 FPS game logic). None of this
-is built. A pack holds data and artwork only, never a program, and no file of the game. It is made for an exact version
+**The goal for Ace packs made by the community** (#4965). A pack holds data and artwork only,
+never a program, and no file of the game. It is made for an exact version
 of the game and refused by name for any other. Nakagawa shows its author and marks it as made by the community. A part
 that changes how the game plays is labelled, and an online room refuses it. A template and a check make one possible for
 somebody who does not program.
@@ -1461,14 +1473,13 @@ with resolves in this order:
    logic included, and the line is `off`.
 2. **Each Enhanced part, for Enhanced and Ace alike.** The title's own value where it has one, else the library's. So
    Ace includes Enhanced, with the title's own choices first.
-3. **Ace's parts.** The title's 60 FPS game logic is on unless the title turned it off. A title whose package has gone
-   is blocked, not quietly played without it, until the package is back or the part or Ace is turned off.
+3. **Ace's parts.** Choosing Ace with only a culling package saves `"logic_60": "off"`.
+   Wider culling starts off and needs Widescreen. With a timing package, 60 FPS game logic is on
+   unless turned off. A saved request for missing timing still blocks Play until the package is
+   back or the part or Ace is turned off.
 
-A title whose published package ships in `assets/enhancements/` (section 5.1) is offered Ace with nothing to install:
-choosing Ace for it runs its 60 FPS game logic, as item 3 says. Ace stays a per-title choice; shipping a package never
-changes the library's default or a title that follows it. The player offers Ace from the package's title alone; the
-build then checks the disc's revision and its executable against the package, and a disc they do not match is
-refused there, with nothing built and nothing launched in its place.
+A shipped package in `assets/enhancements/` (section 5.1) needs no installation. It leaves the library's
+default alone. The build checks the disc's revision and executable and refuses a mismatch before launch.
 
 A launch with a timing package has smooth motion off (#4292). Whenever a title runs its 60 FPS game logic, through
 Ace or the session flag below, the player runs it as Ace and its launch line carries `smooth=off`, whatever the library
@@ -1521,7 +1532,7 @@ player's setting, and a run on a real display.
 What stays refused is a second interpolator: one interpolation mode runs at a time, so `smooth=match` and `smooth=x2`
 are never both on, and a launch line that names a mode this build does not carry is refused whole (section 10.1).
 
-The session flag `--experimental-60hz` makes every title with a usable package that resolves to Enhanced or Ace run as
+The session flag `--experimental-60hz` makes every title with a usable timing package that resolves to Enhanced or Ace run as
 Ace for that session, with its 60 FPS game logic and `tier=ace`; a title that resolves to Authentic stays Authentic.
 
 A part is one row of the player's part table (`src/player/player_state.c`): its key, its values (each part has an off
@@ -4638,8 +4649,9 @@ The Layer 2 mechanism of section 10.8, for a title that skips objects outside it
   selects the culling build exactly when the launch line carries `cull=on`: an Ace launch with the part on,
   including a title on Enhanced that the session's `--experimental-60hz` runs as Ace. It then builds and launches
   `<timing id>+<hook id>` when the 60 FPS game logic is on, else the culling package alone, which exports
-  `SR_EXPERIMENTAL_60HZ=0`. Authentic and Enhanced never do. The title page offers Ace only to a title with a usable
-  timing package, so the culling package alone is the build of such a title with its 60 FPS game logic turned off.
+  `SR_EXPERIMENTAL_60HZ=0`. Authentic and Enhanced never do. To offer Ace on its own, the hook needs
+  a matching game version, a SHA-256 digest and one or more `clip_x_widen` sites. A published hook
+  must also match the disc ID and revision. The build checks the executable and each site.
   A title without a usable culling package keeps its other build; when its culling file exists but cannot be used,
   the title page's play line names the reason while the part is on. The player checks only these fields:
   `build-package` checks the rest (section 9.9) and names any refusal in the build's own error. The row's text says the part acts only in games that have a culling build, and a run without

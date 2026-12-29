@@ -3858,6 +3858,7 @@ def _select_enhancement_package(
             f"Enhancement package executable_sha256 {package['executable_sha256']} "
             f"does not match selected executable SHA-256 {executable_sha256}."
         )
+    _check_hook_revision(package, disc_version)
     return package_path, user_root / "packages" / f"{disc_id}-enhanced-{package['id']}"
 
 
@@ -3899,6 +3900,14 @@ def _planner_package_args(enhancement_package_path: Path | None, code_hook_packa
     if code_hook_package_path is not None:
         args += ["--code-hook-package", str(code_hook_package_path)]
     return args
+
+
+def _check_hook_revision(package: Mapping[str, Any], disc_version: str | None) -> None:
+    if (package["category"] == "guest_memory_code_hook" and package.get("sites")
+            and package["game_version"] != disc_version):
+        raise PackageBuildError(
+            f"Ace package refused (other_revision): {package['id']} needs disc version "
+            f"{package['game_version']}, got {disc_version or 'unknown'}.")
 
 
 def _select_code_hook_package(
@@ -3970,6 +3979,7 @@ def _select_code_hook_package(
             f"Code-hook package executable_sha256 {package['executable_sha256']} "
             f"does not match selected executable SHA-256 {executable_sha256}."
         )
+    _check_hook_revision(package, disc_version)
     return package_path
 
 
