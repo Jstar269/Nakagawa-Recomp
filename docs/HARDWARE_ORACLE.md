@@ -2147,6 +2147,248 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   Init and Finish can follow each other as often as the program likes. Unloading the module ends the state too: loaded
   again, the library is not initialised.
+- **PSP-3000 run of `ge-time-vertex` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 464, case 275
+  in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `c935766ddc4f`. Complete and acceptance-eligible: 80 records and
+  the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TIME-001` | `setup`, `c-*`, `fan`, `i*`, `col*`, `uv*`, `nrm*`, `p*`, `w*`, `lights*`, `dir-*`, `spot*`, `morph*`, `bez-*`, `spl-*`, `clocks-back`, `ge-time-vertex-done` (boot 464) | clipped or large primitives; a mix of light kinds; other sizes of a patch; 333/166 MHz; the XMB context; another console | MEASURED: 80 records and the done record, all PASS |
+
+  What it establishes (#6092): the GE's time for transformed vertices and for patches, in GE clocks as in
+  `PSP-GE-TIMING-001`, at 222/111 MHz. A value is the difference between a list with four times the work and one with
+  the work once, each the median of five runs, divided by the units more. So it holds the PRIM and its three or four
+  command words, spread over 768 vertices. The triangles are about two pixels large. The 13 cells that
+  `PSP-GE-TIMING-001` has too (boot 46) come out 0.1 to 3.5 % higher here.
+
+  | A transformed vertex | GE clocks |
+  | --- | --- |
+  | position float, 16-bit, 8-bit | 6.21, 5.06, 9.46; a strip 6.30, a fan 6.21 |
+  | float position and one more: colour 8888, 5650, 5551, 4444 | 8.20, 8.19, 8.33, 8.20 |
+  | float position and uv float, 16-bit, 8-bit | 10.24, 8.31, 7.72 |
+  | float position and normal float, 16-bit, 8-bit | 12.51, 9.80, 8.25 |
+  | 16-bit position and colour 5650; uv 16-bit; normal 8-bit | 5.20; 5.86; 5.86 |
+  | 16-bit position, 16-bit uv, and colour 5650 or an 8-bit normal | 6.17, 7.24; 8-bit uv and an 8-bit normal 6.42 |
+  | 8-bit position and 8-bit uv | 5.05 |
+  | float position, uv, and colour 8888 or a normal | 12.06, 16.39 |
+  | 16-bit indices, float position | 38.9; every index below 255 39.0; three vertices over and over 38.6; a strip 38.4 |
+  | 8-bit and 32-bit indices, float position | 37.4 and 41.3; three vertices over and over with 8-bit ones 37.1 |
+  | 16-bit indices, 16-bit and 8-bit position | 36.4 and 35.0; with 8-bit indices 34.6 and 33.8 |
+  | 16-bit indices and a vertex of 16 bytes (`p16-all16-i16`) | 39.8 |
+  | weights, float position: 1, 2, 3, 4, 8 | 10.72, 17.58, 24.31, 31.30, 59.43 (8 weights: 16-bit) |
+  | the same weights as 16-bit or 8-bit numbers | equal within 0.2 % |
+  | 4 weights and an 8-bit normal; 8 weights, an 8-bit normal and uv | 43.30; 83.58 |
+  | lighting with 0, 1, 2, 3, 4 directional lights | 12.51, 12.24, 12.34, 12.82, 13.43 |
+  | directional with specular, 1 and 4 lights; type word 2, 4 lights | 12.37 and 16.61; 13.14 |
+  | point light, 1 and 4; spot light, 1 and 4; spot with specular, 4 | 22.22 and 55.32; 22.21 and 55.36; 87.53 |
+  | morphing between 2, 4 and 8 float positions | 12.56, 24.59, 49.39; 2 of 16 bits 7.85; 2 with normals 24.48 |
+
+  | A patch of 30 x 16 pixels | GE clocks |
+  | --- | --- |
+  | bezier, 4 x 4 control points, division 1, 2, 4, 8, 16 | 229, 253, 319, 869, 2869 |
+  | the same, division 4, with 16-bit positions; with uv and colour | 308; 482 |
+  | bezier, 7 x 7 control points, division 4 | 1256 |
+  | spline, 4 x 4 control points, division 4 and 8 | 332, 871 |
+  | spline, 7 x 7 control points, division 4 | 4875 |
+
+  - Colours of 16 and 32 bits cost the same with a float position. So do weights of 8, 16 and 32 bits.
+  - Using the same three vertices again and again is not cheaper than 768 different ones.
+  - Each further point light or spot light costs 11 clocks.
+  - A bezier of 7 x 7 points costs four times one of 4 x 4 and a bit less, 314 clocks for each of its 4 sections. The
+    spline of 7 x 7 has 16 sections, 305 clocks each.
+
+  *Interpretation, not measured as such.* A vertex without index, weight or point light costs the time to read it:
+  `max(5.05, 0.512 x bytes of one vertex)`, all morph targets counted. 25 formats of 5 to 96 bytes fit within 5.8 %;
+  the two of 10 bytes are 14 % above it, and a lone 8-bit position (3 bytes, 9.46) and the 16-bit morph (12 bytes,
+  7.85) do not follow it. Weights fit `3.6 + 6.95 n`, and 3 more a weight with a normal, within 0.4 clocks. A patch
+  section fits `80 + 9.65 x (division + 1)^2` within 5.1 % from division 4 on, and costs more than that at 1 and 2.
+
+  The case can't tell why the 8-bit position is dear, what patches of another size on the screen cost, or how vertex
+  time and the drawing of larger primitives overlap.
+- **PSP-3000 run of `ge-time-through` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 472, case 276
+  in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `c935766ddc4f`. Complete and acceptance-eligible: 66 records and
+  the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TIME-002` | `setup`, `c-*`, `line*`, `point*`, `spr*`, `strip*`, `thru*`, `tri*`, `clocks-back`, `ge-time-through-done` (boot 472) | textured pixels; triangles that are not right-angled; tiles that do not stand at multiples of their size; 5650 targets; 333/166 MHz; the XMB context; another console | MEASURED: 66 records and the done record, all PASS |
+
+  What it establishes (#6092): the GE's time in through mode on an 8888 target, in GE clocks at 222/111 MHz, taken as
+  in `ge-time-vertex`. The control, `c-tri-p16-c8888`, is 18.72 clocks a triangle against 18.38 in `PSP-GE-TIMING-001`
+  (boot 46). The 64 cells agree with `ge-time-all` (boot 448) to a median of 0.20 % and at worst 4.1 %.
+
+  | Small primitives, by the vertex | Bytes | GE clocks a vertex |
+  | --- | --- | --- |
+  | triangle: 16-bit position alone, with colour 5650, with colour 4444 | 6, 8, 8 | 5.07, 5.03, 5.14 |
+  | 16-bit position and uv: triangle, sprite | 10 | 5.95, 5.89 |
+  | 16-bit position and colour 8888: triangle, strip, fan, sprite, point | 12 | 6.24, 6.17, 6.19, 6.11, 6.20 |
+  | float position alone, triangle | 12 | 6.17 |
+  | 16-bit position, uv, colour 8888, triangle | 16 | 8.21 |
+  | float position and colour 8888, point | 16 | 8.19 |
+  | float position and uv: triangle, sprite | 20 | 9.90, 10.41 |
+  | float position, uv, colour 8888, triangle | 24 | 12.29 |
+
+  The strip and the fan are counted per triangle, which is one vertex more each. So a sprite of a few pixels costs its
+  two vertices, a triangle its three, and the kind of primitive makes no difference.
+
+  *Interpretation:* these follow the rule of `ge-time-vertex`, `max(5.05, 0.512 x bytes)`: 14 of the 16 rows within
+  3.3 %, the two of 10 bytes 15 and 16 % above it.
+
+  | Tile, width x height | Sprite, clocks a pixel | Two triangles, clocks a pixel | Triangles / sprite |
+  | --- | --- | --- | --- |
+  | 2 x 16 | 1.00 | 1.39 | 1.39 |
+  | 4 x 16 | 0.51 | 0.78 | 1.54 |
+  | 8 x 16, 8 x 128 | 0.38, 0.38 | 0.49, 0.55 | 1.29, 1.44 |
+  | 16 x 16 | 0.32 | 0.35 | 1.12 |
+  | 32 x 2, 32 x 16, 32 x 128 | 0.41, 0.29, 0.29 | 0.58, 0.33, 0.33 | 1.41, 1.17, 1.15 |
+  | 40 x 16 | 0.70 | 0.55 | 0.79 |
+  | 48 x 16 | 0.62 | 0.51 | 0.81 |
+  | 60 x 16 | 0.60 | 0.60 | 1.00 |
+  | 80 x 16 | 0.58 | 0.56 | 0.97 |
+  | 160 x 16 | 0.50 | 0.55 | 1.10 |
+  | 480 x 4, 480 x 16, 480 x 128 | 0.51, 0.50, 0.51 | 0.53, 0.53, 0.52 | 1.05, 1.04, 1.04 |
+
+  - A row of a sprite costs 9.1 clocks at 32 pixels and 27.9 at 40. The jump is in `ge-time-fill` too.
+  - A row of 2 pixels costs as much as one of 4: 2.0 clocks.
+
+  | Line, dx x dy | GE clocks |
+  | --- | --- |
+  | 1 x 0, 8 x 0, 32 x 0, 128 x 0, 400 x 0 | 13.2, 13.1, 21.3, 71.3, 211.0 |
+  | 0 x 8, 0 x 32, 0 x 128 | 16.7, 69.3, 264.1 |
+  | 8 x 8, 32 x 32, 128 x 128 | 17.9, 65.7, 254.8 |
+  | 128 x 32, 32 x 128 | 68.9, 260.3 |
+  | strip there and back, a segment: 8 x 0, 128 x 0, 32 x 32 | 9.2, 65.9, 59.6 |
+
+  - A steep line costs 1.86 to 2.10 clocks for each row it crosses (dy + 1). A flat one costs 0.53 to 0.55 a pixel
+    from 128 pixels on, and the 128 x 32 one 0.53 a pixel too. Below about 8 pixels a line costs its two vertices.
+
+  The case can't tell how the place of a tile matters: the tiles stand side by side, so a width of 40 also means
+  starts at 0, 40, 80 and so on. It does not show which part of a triangle's time is its edges.
+- **PSP-3000 run of `ge-time-texture` (2026-12-28 UTC), captured, not measured**: one PSP-3000, game context, one
+  launch on boot 474, case 277 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `c935766ddc4f`. The stream is
+  complete: 80 records and the done record, 59 PASS (the done record included), 1 TIMEOUT and 21 SKIP. The TIMEOUT is
+  `8888-512-x4`, and the 21 cells after it were never run, so the run is not acceptance-eligible. The raw log stays
+  private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TIME-003` | the 56 PASS cells, `c-565-64` to `8888-512-x2` (boot 474) | `8888-512-x4` but for its small list; the 21 skipped cells: a swizzled texture at half, two or four texels a pixel, every texture in eDRAM, DXT1, DXT3 and DXT5; 333/166 MHz; the XMB context; another console | CAPTURED: 59 PASS, 1 TIMEOUT, 21 SKIP |
+
+  *Why it stopped.* The probe waits at most 1 s for a list. The small list of `8888-512-x4` took 0.26 s in all five
+  runs. The large one has four times the work, which is 1.04 s. So the limit was too short; nothing here shows a GE
+  that hangs. The probe reset the GE and skipped the rest.
+
+  What the 56 cells show (#6092): GE clocks per pixel at 222/111 MHz, taken as in `ge-time-vertex`, for eight sprites
+  of 60 x 256 pixels on an 8888 target, textures in main RAM, one texel a pixel and nearest filtering unless it says
+  otherwise. They agree with `ge-time-all` (boot 448) to a median of 0.30 %, at worst 6.8 %; 7 of the 56 differ by more
+  than 3 %.
+
+  | Texture | GE clocks a pixel |
+  | --- | --- |
+  | 8888: 8, 16, 32 square; 64 x 32; 32 x 64 | 0.60 to 0.61, the rate of an untextured sprite of this width |
+  | 8888: 64, 512 square | 6.01, 7.86 |
+  | 8888: 128 x 256, 256 x 128, 64 x 512, 512 x 64 | 6.59, 7.01, 6.31, 7.50 |
+  | 8888 swizzled: 32, 512 | 0.60, 2.18 |
+  | 5650: 16, 32, 64; 512 | 0.60 to 0.61; 4.00 |
+  | 5650: 128 x 64, 512 x 64, 64 x 512 | 1.31, 1.40, 3.39 |
+  | 5650 swizzled: 128, 256 | 1.43, 1.44 |
+  | 5551, 4444, CLUT16: 64; 512 | 0.61, 0.60, 0.60; 4.01, 4.01, 4.01 |
+  | 5551, 4444 swizzled, 512 | 1.44, 1.43 |
+  | CLUT32: 64, 512 | 6.00, 7.86 |
+  | CLUT8: 32, 128 x 64; 512 | 0.60, 0.60; 2.34 |
+  | CLUT8: 512 x 64, 64 x 512 | 0.95, 1.97 |
+  | CLUT8 swizzled: 64, 128, 256, 512 x 256 | 0.60, 0.85, 1.06, 1.03 |
+  | CLUT4: 128, 256, 512 x 256; swizzled 128, 256 | 0.60, 1.51, 1.54; 0.60, 0.85 |
+  | 8888, 512: linear for both, for magnifying only, for minifying only | 8.59, 8.59, 7.85 |
+  | linear for both: CLUT8 swizzled 256, 4444 swizzled 256, 5650 64, 8888 swizzled 64 | 1.11, 1.52, 0.61, 2.25 |
+  | 8888, 512, half a texel a pixel: nearest, linear | 2.52, 3.03 |
+  | 8888, 512, two texels a pixel | 29.8 |
+
+  - Every one of the 17 textures of at most 8 KiB is drawn at the untextured rate. Every one of the 29 larger ones,
+    from 16 KiB on, costs more. *Interpretation:* the texture cache holds 8 KiB of such a texture.
+  - 5551, 4444 and CLUT16 cost what 5650 costs within 0.4 %, and CLUT32 what 8888 costs within 0.1 %.
+  - At one texel a pixel the magnifying filter counts: linear there alone costs what linear for both costs.
+  - Skipping texels is dear: two texels a pixel cost 3.8 times one. From its small list alone, four cost about 236
+    clocks a pixel.
+
+  The six cells that `PSP-GE-TIMING-001` has too (boot 46) come out 1.01 to 1.27 times as high here, the 5650 one of
+  64 most. That case draws strips of 64 pixels that start at multiples of 64, this one strips of 60, and
+  `ge-time-fill` shows that the untextured rate differs in the same way. The two tables do not mix.
+- **PSP-3000 run of `ge-time-fill` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 476, case 278 in
+  `tests/fixtures/psp_oracle/probe_ge_sample.c` at `c935766ddc4f`. Complete and acceptance-eligible: 128 records and
+  the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TIME-004` | `setup`, `w*`, `base-*`, `blend-*`, `atest-*`, `dither-*`, `ctest-*`, `mask-*`, `sten-*`, `z*`, `fog-*`, `logic-*`, `clr-*`, `aa-*`, `clocks-back`, `ge-time-fill-done` (boot 476) | textured pixels; triangles; sprites that do not stand at multiples of their width; states on 5551 and 4444; 333/166 MHz; the XMB context; another console | MEASURED: 128 records and the done record, all PASS |
+
+  What it establishes (#6092): the GE's time to fill sprites, in GE clocks at 222/111 MHz, taken as in
+  `ge-time-vertex`. The 126 cells agree with `ge-time-all` (boot 448) to a median of 0.17 % and at worst 1.8 %.
+
+  Clocks a row of a sprite 16 pixels high (the clocks a pixel times the width):
+
+  | Width | 8888 | 5650 | 8888, depth test and write | 5650, depth test and write |
+  | --- | --- | --- | --- | --- |
+  | 4 | 2.0 | 2.0 | 2.1 | 2.0 |
+  | 8 | 3.0 | 3.1 | 3.0 | 3.0 |
+  | 16 | 5.1 | 5.0 | 5.2 | 5.1 |
+  | 24 | 7.1 | 7.1 | | |
+  | 32 | 9.1 | 9.2 | 21.5 | 9.2 |
+  | 33 | 26.9 | 9.4 | | |
+  | 34 | 26.8 | 9.7 | | |
+  | 36 | 26.9 | 10.1 | | |
+  | 40 | 27.9 | 11.2 | | |
+  | 47 | 29.8 | 18.8 | | |
+  | 48 | 29.9 | 13.1 | 39.9 | 13.8 |
+  | 56 | 30.9 | 21.8 | | |
+  | 60 | 36.2 | 26.4 | | |
+  | 63 | 41.2 | 29.5 | | |
+  | 64 | 31.5 | 17.4 | 48.8 | 17.9 |
+  | 96 | 47.7 | 39.4 | | |
+
+  - Up to 32 pixels a row costs `1 + 0.253 w` in both formats. For 8888 it jumps at 33 pixels, from 9.1 to 26.9
+    clocks. For 5650 the same line also holds at 33 to 40, 48 and 64 pixels, and the widths 47, 56, 60, 63 and 96 lie
+    43 to 74 % above it.
+  - 5551 and 4444 cost what 5650 costs within 0.9 % (widths 4, 32, 40 and 60).
+  - *States,* sprites of 60 x 256 pixels: 24 of the 31 rows, the plain fill among them, cost the same, 0.601 to 0.604
+    clocks a pixel on 8888 and 0.444 to 0.446 on 5650. They are blending (three ways), alpha, colour and stencil tests
+    that pass or fail, dither, fog, logic operations, masks, antialiasing, and a clear of colour or alpha.
+  - The seven with depth cost the same as each other, whether the test passes, fails or writes, and so does a clear of
+    depth, alone or with colour: 0.890 to 0.892 on 8888, 1.48 times the plain fill, and 0.456 to 0.457 on 5650, 1.03
+    times.
+  - On 8888 the depth test costs next to nothing up to 16 pixels and more than doubles the row at 32. A clear of
+    colour costs what a plain sprite costs at every width, within 1.0 %.
+
+  The case can't tell a sprite's width from its place: the sprites stand side by side, so those of 60 pixels start at
+  0, 60, 120 and so on. No rule in the width alone explains 5650: 34 and 36 lie on the line, 56 and 96 off it.
+- **PSP-3000 run of `ge-time-misc` (2026-12-28 UTC), captured, not complete**: one PSP-3000, game context, one launch
+  on boot 466, case 279 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `c935766ddc4f`. 19 records, all PASS, then
+  nothing: the console stopped answering, and the last step written is `sw-tex-clut-8888`. The cause is open. The PC's
+  side of the USB link (usbhostfs_pc) can lose a message and leave the console waiting, so this does not show that the
+  GE or the list of that step hung. Not acceptance-eligible. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TIME-005` | `setup`, `clut32-*`, `clut16-*`, `sw-none-*`, `sw-flush-*`, `sw-tex-*` without `sw-tex-clut-*` (boot 466) | what was not reached: a texture switch with a palette, TEXSYNC, a blend change, transformed triangles by size, every block transfer; another console | CAPTURED: 19 records, no done record |
+
+  What the 18 cells show (#6092), in GE clocks at 222/111 MHz, taken as in `ge-time-vertex`:
+
+  | One palette load, its command word included | 1 block | 2 | 4 | 8 | 16 | 32 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 32-bit entries, 8 a block | 65 | 61 | 72 | 89 | 136 | 201 |
+  | 16-bit entries, 16 a block | 65 | 61 | 72 | 89 | 136 | 201 |
+
+  - A palette load costs by its blocks of 32 bytes, not by its entries: the two formats agree within 0.4 %.
+    `55 + 4.7 x blocks` fits within 8 %.
+
+  | One sprite of 16 x 16 pixels, texture of 64 x 64 | 8888 | CLUT8 |
+  | --- | --- | --- |
+  | nothing before it | 281 | 79 |
+  | a TEXFLUSH before it | 1696 | 473 |
+  | another texture address and a TEXFLUSH before it | 1710 | 474 |
+
+  - A TEXFLUSH before each sprite adds 1414 clocks with 8888 and 394 with CLUT8. Another texture address on top of it
+    adds next to nothing. *Interpretation:* what costs is reading the texels again, not the command.
 - **PSP-3000 run of `ge-exact-prims` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 452, case 290 in
   `tests/fixtures/psp_oracle/probe_ge_sample.c` at `06475bfa4f91`. Complete and acceptance-eligible: 991 records with
   the done record, all PASS. Each picture was drawn until two draws with no menu frame between them were the same. The
@@ -2676,6 +2918,30 @@ One console is one data point; see §11. Nothing here closes issue #70
   choice and not measured: several timers before one VBLANK, a GE completion that waited in the window running after its
   VBLANK and so after those timers, and a timer's handler reading the VCOUNT that the resume has already credited.
 
+- **PSP-3000 run of `ge-time-all` (2026-12-26 UTC), captured, not complete**: one PSP-3000, game context, one launch
+  on boot 448, case 1275 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `969cd62103ff`. It runs the five
+  `ge-time` cases in one launch. It wrote 250 records and the done record: 249 PASS (the done record included), 1
+  TIMEOUT (`8888-512-x4`) and 1 SKIP (`skipped`), and stopped there. Not acceptance-eligible: the registered list has
+  no row `skipped`, and the cells after it are missing. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TIME-006` | the 246 PASS cells of fill, through mode and textures up to `8888-512-x2` (boot 448) | what was not reached: the textures after `8888-512-x4`, all vertex and patch cells, palettes, texture switches, transformed triangles and block transfers; another console | CAPTURED: 249 PASS, 1 TIMEOUT, 1 SKIP |
+
+  *Why it stopped.* This probe waited at most 0.2 s for a list, and the small list of `8888-512-x4` takes 0.26 s (boot
+  474). So the limit was too short, as in `ge-time-texture`.
+
+  What it is good for (#6092): it repeats every cell that the later single cases measured in these three groups. The
+  two runs are on two boots, two days apart.
+
+  | Cells in both | Number | Median difference | Largest |
+  | --- | --- | --- | --- |
+  | fill, against boot 476 | 126 | 0.17 % | 1.8 % (`w4-8888`) |
+  | through mode, against boot 472 | 64 | 0.20 % | 4.1 % (`tri-pf-uvf`) |
+  | textures, against boot 474 | 56 | 0.30 % | 6.8 % (`8888s-64-lin`) |
+
+  Of all 246 cells 208 agree within 1 % and 9 differ by more than 3 %, seven of them textures of more than 8 KiB. The
+  values are those under `ge-time-fill`, `ge-time-through` and `ge-time-texture`.
 - **PSP-3000 run of `thread-costs` (2026-12-26), captured, not measured**: one PSP-3000, game context, one launch on
   boot 400 of `ba5ee0973e03` (case 286, `tests/fixtures/psp_oracle/probe_hle_issues.c`, #6092): 80 records and the
   done record, all PASS. The runner did not count it as acceptance-eligible, only because the case had no registered
@@ -6167,12 +6433,12 @@ not expected PSP values.
 | `ge-exact-raster` | `PSP-GE-EXACT-005` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
 | `ge-tex-cache-2` | `PSP-GE-TEXCACHE-002` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 434, game context, `f8c129fac6b0`; 215 records, all PASS; built as case 281; single launch) | #5676, #3311: how much the texture cache holds and what leaves it first, its lines in each format, the same bytes read in another format, GE contexts, and a TEXFLUSH behind a block transfer |
 | `ge-transfer-mirror` | `PSP-GE-XFER-MIRROR-001` | `MEASURED` (2026-12-09 UTC, PSP-3000, system software 6.61, boot 314, game context, `beabf427d`; 14 records, all PASS; built as case 201; single launch, not in the campaign queue) | #3578: where a GE block transfer reads and writes when its rectangle lies in or crosses the `0x04200000` and `0x04600000` VRAM views, RAM to VRAM and VRAM to RAM, after two controls that touch no VRAM |
-| `ge-time-vertex` | `PSP-GE-TIME-001` | `NOT_RUN` | #6092, case 275: transformed vertices, lights and patches. |
-| `ge-time-through` | `PSP-GE-TIME-002` | `NOT_RUN` | #6092, case 276: through-mode primitives. |
-| `ge-time-texture` | `PSP-GE-TIME-003` | `NOT_RUN` | #6092, case 277: texture formats, dimensions and filtering. |
-| `ge-time-fill` | `PSP-GE-TIME-004` | `NOT_RUN` | #6092, case 278: fill, clears and pixel operations. |
-| `ge-time-misc` | `PSP-GE-TIME-005` | `NOT_RUN` | #6092, case 279: palette loads, state changes and transfers. |
-| `ge-time-all` | `PSP-GE-TIME-006` | `NOT_RUN` | #6092, case 1275: all five groups, with transfers last. |
+| `ge-time-vertex` | `PSP-GE-TIME-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 464, game context, `c935766ddc4f`; 80 records and the done record, all PASS, acceptance-eligible) | #6092, case 275: transformed vertices, lights and patches. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-time-through` | `PSP-GE-TIME-002` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 472, game context, `c935766ddc4f`; 66 records and the done record, all PASS, acceptance-eligible) | #6092, case 276: through-mode primitives. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-time-texture` | `PSP-GE-TIME-003` | `CAPTURED` (2026-12-28 UTC, PSP-3000, boot 474, game context, `c935766ddc4f`; 80 records and the done record: 59 PASS, 1 TIMEOUT (8888-512-x4, whose list needs longer than the probe waits) and 21 SKIP after it, not acceptance-eligible) | #6092, case 277: texture formats, dimensions and filtering. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-time-fill` | `PSP-GE-TIME-004` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 476, game context, `c935766ddc4f`; 128 records and the done record, all PASS, acceptance-eligible) | #6092, case 278: fill, clears and pixel operations. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-time-misc` | `PSP-GE-TIME-005` | `CAPTURED` (2026-12-28 UTC, PSP-3000, boot 466, game context, `c935766ddc4f`; 19 records, all PASS, and no done record: the console stopped answering in step sw-tex-clut-8888, not acceptance-eligible) | #6092, case 279: palette loads, state changes and transfers. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `ge-time-all` | `PSP-GE-TIME-006` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 448, game context, `969cd62103ff`; 250 records and the done record: 249 PASS, 1 TIMEOUT (8888-512-x4) and 1 SKIP (skipped), after which the case stopped, not acceptance-eligible) | #6092, case 1275: all five groups, with transfers last. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `hle-thread-time-calls` | `PSP-HLE-THREAD-TIME-001` | `MEASURED` (2026-12-26 UTC, boot 438, one run) | #6094: `sceKernelGetThreadCurrentPriority`, `sceKernelWaitThreadEndCB` (result, rest of the timeout, who is woken, when callbacks run), `sceKernelRegisterExitCallback` (good, repeated, deleted and wrong uids; HOME is never pressed), `sceKernelDcacheWritebackInvalidateAll`, `sceKernelGetGPI` and the three libc clocks; the calls from an alarm handler, with dispatch off and with interrupts off come last. Case 240, 58 records and the done record. |
 | `hle-module-calls` | `PSP-HLE-MODULE-CALLS-001` | `MEASURED` (2026-12-26 UTC, boot 440, one run) | #6094: the module manager on a module of our own that has a `module_start` and a `module_stop`: `sceKernelGetModuleId`, `sceKernelGetModuleIdByAddress`, and load, start, stop and unload with options, wrong uids, wrong states and results other than 0. Case 241, 56 records and the done record. The helper module is case 242, `hle-module-calls-helper` (`probe_hle_nostart_helper.c`), beside the probe on host0. |
 | `hle-module-calls-edge` | `PSP-HLE-MODULE-CALLS-002` | `MEASURED` (2026-12-26 UTC, boot 412, one run) | #6094: the same calls while another thread is inside `module_start` or `module_stop`, cut-off module files, kernel addresses as inputs, the probe's own module, an unload while the module's thread lives, and last of all `sceKernelStopUnloadSelfModuleWithStatus` from the helper's thread. Case 243, 13 records and the done record. The helper module is case 242, `hle-module-calls-helper` (`probe_hle_nostart_helper.c`), beside the probe on host0. |

@@ -5480,6 +5480,12 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-CPU-COSTS-001", "PSP-WAIT-KINDS-001",
                 # The 2026-12-28 (UTC) hle-libc-pointers run of ff69de1c469a (#6094, boot 451, XMB context).
                 "PSP-HLE-LIBC-PTR-001",
+                # The 2026-12-28 (UTC) ge-time-fill run of c935766ddc4f (#6092, boot 476, game context).
+                "PSP-GE-TIME-004",
+                # The 2026-12-28 (UTC) ge-time-through run of c935766ddc4f (#6092, boot 472, game context).
+                "PSP-GE-TIME-002",
+                # The 2026-12-28 (UTC) ge-time-vertex run of c935766ddc4f (#6092, boot 464, game context).
+                "PSP-GE-TIME-001",
                 # The 2026-12-29 (UTC) vfpu-prefix-rest run of 66c2337765be (#326, boot 504, XMB context).
                 "PSP-VFPU-PREFIX-004",
                 # The 2026-12-28 (UTC) hle-mpeg-lifecycle run of c935766ddc4f (#6094, boot 470, game context).
@@ -5587,6 +5593,12 @@ class PspDmacProbeTests(unittest.TestCase):
                 # 2026-12-26: vcodec-words (a45e344a5, boot 414, game context): complete, but the decoder refused
                 # the made-up pictures, so 881 of its 977 records are SKIP.
                 "PSP-VCODEC-001",
+                # 2026-12-26: ge-time-all (969cd62103ff, boot 448, game context): it stopped at the cell 8888-512-x4.
+                "PSP-GE-TIME-006",
+                # 2026-12-28: ge-time-misc (c935766ddc4f, boot 466, game context): 19 records and no done record.
+                "PSP-GE-TIME-005",
+                # 2026-12-28: ge-time-texture (c935766ddc4f, boot 474, game context): 21 cells after 8888-512-x4 are SKIP.
+                "PSP-GE-TIME-003",
                 # 2026-12-28: at3-starts (68858000bf8a, boot 458, XMB context): complete, with rows that skip in the menu.
                 "PSP-AT3-005",
                 # 2026-12-28: ge-depth-views (32809c9d22d0, boot 457, XMB context): complete, with rows that skip in the menu.
@@ -26119,7 +26131,8 @@ class Record20261015Tests(unittest.TestCase):
                 self.assertEqual(row["diagnostic_case_ids"], [case])
                 self.assertEqual(row["prx"], case.replace("-", "_") + ".prx")
                 self.assertEqual(_manifest_pattern_problems(case, row["case_ids"], spec.ordered_cases), [])
-                status = {"hle-psmf-player": "CAPTURED", "hle-mpeg-lifecycle": "MEASURED"}.get(case, "NOT_RUN")
+                captured = {"hle-psmf-player", "ge-time-texture", "ge-time-misc", "ge-time-all"}
+                status = "CAPTURED" if case in captured else "MEASURED"
                 self.assertEqual(row["hardware_evidence"], status)
                 self.assertIn(f"| `{case}` | `{spec.test_id}` | `{status}`", self.doc)
 
