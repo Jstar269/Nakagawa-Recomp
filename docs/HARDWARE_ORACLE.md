@@ -1937,7 +1937,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   `sceFontGetCharGlyphImage`, 8 bits a pixel:
 
   - **The letter is added to what the buffer holds**, byte by byte, and stops at 255. Where the letter has no ink the
-    buffer stays as it was. A second letter over the first and a buffer filled with 0x5A give this to the last byte.
+    buffer stays as it was. A buffer filled with 0x5A and rows that run into each other give this to the last byte.
   - The formats 0 and 2 draw; 1, 3 and 4 answer 0 and draw nothing.
   - A row is cut at the buffer's width, not at its bytes per line: with fewer bytes per line rows run into each other,
     and with 0 all of them are added on top of each other.
@@ -2483,6 +2483,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   | the second output while a thread waits in it | the output `0x80260002`, the release `0x80268002`, `ChangeLength` 0 |
   | `sceAudioSRCChReserve` | 4 channels `0x80000003`, any other number than 2 `0x80000104`; the samples as Output2; the rates 44101 and 64000 `0x8026000A`, 0 and 8000 are taken |
   | the two families on one output | `sceAudioSRCChRelease` ends an Output2 reservation, and the Output2 calls work on an SRC one |
+
 - **PSP-3000 run of `ge-exact-prims` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 452, case 290 in
   `tests/fixtures/psp_oracle/probe_ge_sample.c` at `06475bfa4f91`. Complete and acceptance-eligible: 991 records with
   the done record, all PASS. Each picture was drawn until two draws with no menu frame between them were the same. The
@@ -6251,8 +6252,8 @@ Refused by name in both lanes. These need a PSP read:
 - a prefix on a size no assembler writes: `vmmov.s`, `vmscl.s`, and a transform of a size other than its own two;
 - an integer unpack or a pair pack whose S swizzle leaves the width (it replays an earlier word of the prefix unit).
 
-A prefix on `vmscl` or `vmmov` whose destination holds a lane of the source or the scalar is refused too.
-`PSP-VFPU-PREFIX-004` has recorded what it does ([VFPU prefix forms](#vfpu-prefix-forms)).
+What a prefix does on `vmscl` or `vmmov` whose destination holds a lane of the source or the scalar is recorded in
+`PSP-VFPU-PREFIX-004` ([VFPU prefix forms](#vfpu-prefix-forms)).
 
 Extended by rule and not recorded. `check_lane_past_width_is_zero`, `check_prefix_constants_a_form_selects` and
 `check_transform_lane_past_width` pin these rules in both lanes:
@@ -6265,8 +6266,8 @@ Extended by rule and not recorded. `check_lane_past_width_is_zero`, `check_prefi
 - `vqmul.q` with a destination that overlaps T without being it.
 
 A constant in T of `vscl`, or of the last column of `vmscl`, is the one that the scalar's own row selects, also with the
-scalar in rows 1 to 3. `PSP-VFPU-PREFIX-004` measured that. The runtime took it from PPSSPP (hrydgard/ppsspp
-`bbdc8a8f9847ba777056e8f11f9406cc1c8e18c0`, `Int_VScl` and `Int_Vmscl`), and its log still says so at the first use.
+scalar in rows 1 to 3. `PSP-VFPU-PREFIX-004` measured that, and PPSSPP does the same (hrydgard/ppsspp
+`bbdc8a8f9847ba777056e8f11f9406cc1c8e18c0`, `Int_VScl` and `Int_Vmscl`).
 
 PPSSPP `e454d4986d547aa8d6ac6a52cd858a0d49ff00c9` is no second source for these recorded cells, where it gives another
 result: a lane past the width in `vneg` (-0), a `vcmov` lane where only the operand it does not take is past the width
@@ -6447,9 +6448,7 @@ all its 16 conditions, and `vsbz.s` and `vlgb.s` over 32 words. The rows `-m` ho
 - **`vlgb.s`** gives the exponent less 127 as a float: -infinity for a zero or a denormal, an infinity as it is, and for
   a NaN its sign, `0x7F800000` and the lowest seven bits of its mantissa in bits 16 to 22.
 
-The other cells confirm what the runtime extended by a rule, the constant in T of `vscl` and `vmscl` too. The runtime
-does not follow the four points above yet: it still refuses `vsbz.s`, `vlgb.s` and those cells of `vmscl` and `vmmov`,
-and gives another result in the others.
+The other cells confirm what the runtime extended by a rule, the constant in T of `vscl` and `vmscl` too.
 
 ```text
 prefixes-st prefixes-d operands-float operands-compare operands-word
