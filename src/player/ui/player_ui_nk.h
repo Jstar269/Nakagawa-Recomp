@@ -980,6 +980,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE,         /* notices: open bundled LICENSE in-app (#4642) */
     PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE,          /* notices: open bundled NOTICE.md in-app */
     PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS,         /* notices: open bundled CREDITS.md in-app */
+    PLAYER_UI_SETTINGS_COPY_INVITE, PLAYER_UI_SETTINGS_COPY_HOME,
+    PLAYER_UI_SETTINGS_PASTE_INVITE, PLAYER_UI_SETTINGS_REGISTER_INVITES,
+    PLAYER_UI_SETTINGS_INVITE_YES, PLAYER_UI_SETTINGS_INVITE_NO,
     PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY         /* Play with PSP and PPSSPP players (#4952) */
 } PlayerUiSettingsOp;
 
@@ -1296,6 +1299,8 @@ typedef struct {
     bool cross_play_waits;                /* a game runs: a change counts from the next one */
     bool local_play_card_already_on;      /* on for that address by an answer to an older card */
     /* The card: the exact server it names and the nickname it sends. */
+    bool portable_windows, handles_invites, copy_home;
+    const char *invite_title, *invite_info, *invite_yes, *invite_warning;
     const char *online_play_card_server;
     const char *online_play_card_count_host; /* the host the card's server publishes its player count on; NULL: none */
     bool online_play_card_already_on;     /* on for that server by an answer to an older card */
@@ -2121,6 +2126,9 @@ enum {
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,
     PLAYER_UI_ID_DEVELOPER_LOG_CLOSE = 0x4703u,
     PLAYER_UI_ID_DEVELOPER_LOG_INSPECT = 0x4704u,
+    PLAYER_UI_ID_COPY_INVITE = 0x4730u, PLAYER_UI_ID_PASTE_INVITE = 0x4731u,
+    PLAYER_UI_ID_REGISTER_INVITES = 0x4732u, PLAYER_UI_ID_INVITE_NO = 0x4733u,
+    PLAYER_UI_ID_INVITE_YES = 0x4734u,
     PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE = 0x4710u, /* Online play page: Local play switch */
     PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE = 0x4711u,       /* the Local play card's HOST HERE */
     PLAYER_UI_ID_LOCAL_PLAY_JOIN = 0x4712u,            /* its JOIN ANOTHER DEVICE */

@@ -211,7 +211,7 @@ ed25519-verify-selftest:
 # The ad hoc relay's wire format (src/core/nk_adhoc_relay.c, #1139): every lobby and relay packet
 # byte by byte, PPSSPP's login checks, partial and refused input, and the port offset. No socket
 # and no network.
-RELAY_CODEC_SELFTEST_SRCS := src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_relay.c
+RELAY_CODEC_SELFTEST_SRCS := src/core/nk_invite.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_relay.c
 define RELAY_CODEC_SELFTEST_CMD
 	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/core $(RELAY_CODEC_SELFTEST_SRCS) \
 		-o $(BUILD_ROOT)/test_nk_adhoc_relay$(EXE_EXT)

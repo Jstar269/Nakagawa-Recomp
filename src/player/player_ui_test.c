@@ -272,11 +272,30 @@ static SDL_AtomicInt s_ui_test_build_disc_released;
    never printed. Empty until a script sets it: then a paste finds no text. */
 static char s_ui_test_clipboard[512];
 static bool s_ui_test_clipboard_set;
+/* The oversized paste in #5830 exceeds the host's argument limit. */
+#define UI_TEST_BIG_PASTE (1024u * 1024u)
+static bool s_ui_test_big_paste;
+
+bool player_ui_test_copy_invite(const char *text) {
+    if (strlen(text) >= sizeof(s_ui_test_clipboard)) return false;
+    s_ui_test_big_paste = false;
+    strcpy(s_ui_test_clipboard, text);
+    s_ui_test_clipboard_set = true;
+    return true;
+}
 
 /* player_ui_nk.c's clipboard in a UI regression run: an SDL_malloc'd copy the caller wipes
    and frees, as it does SDL_GetClipboardText's, or NULL while the script has set none. */
 char *player_ui_test_clipboard_text(void);
 char *player_ui_test_clipboard_text(void) {
+    if (s_ui_test_big_paste) {
+        char *text = SDL_malloc(UI_TEST_BIG_PASTE + 1u);
+        if (text) {
+            memset(text, 'x', UI_TEST_BIG_PASTE);
+            text[UI_TEST_BIG_PASTE] = '\0';
+        }
+        return text;
+    }
     return s_ui_test_clipboard_set ? SDL_strdup(s_ui_test_clipboard) : NULL;
 }
 
@@ -1137,6 +1156,13 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_CONTENT_RELEASE;
         return 1;
     }
+    if (strcmp(token, "CLIPBOARD_MIB") == 0) {
+        s_ui_test_big_paste = true;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_CLIPBOARD;
+        event->user.windowID = UI_TEST_BIG_PASTE;
+        return 1;
+    }
     if (strncmp(token, "CLIPBOARD_HEX=", 14) == 0) {
         /* The harness's clipboard (player_ui_test_clipboard_text). A NUL byte, an odd
            count or more than the buffer holds is a script error. */
@@ -1150,6 +1176,7 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             s_ui_test_clipboard[i] = (char)((high << 4) | low);
         }
         s_ui_test_clipboard[bytes] = '\0';
+        s_ui_test_big_paste = false;
         s_ui_test_clipboard_set = true;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_CLIPBOARD;

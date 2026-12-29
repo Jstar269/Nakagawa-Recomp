@@ -32,8 +32,12 @@
 #include <stdlib.h>
 
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
+char *player_ui_test_clipboard_text(void);
+bool player_ui_test_copy_invite(const char *text);
 #define PLAYER_UI_TEST_BUILD 1
 #else
+static inline char *player_ui_test_clipboard_text(void) { return SDL_GetClipboardText(); }
+static inline bool player_ui_test_copy_invite(const char *text) { return SDL_SetClipboardText(text); }
 #define PLAYER_UI_TEST_BUILD 0
 #endif
 

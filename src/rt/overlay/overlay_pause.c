@@ -81,6 +81,7 @@ static float menu_full_height(NkUi *ui, const NkOverlayModel *model, float inner
     float entries = (model->developer ? 5.0f : 3.0f) + (model->can_mark ? 1.0f : 0.0f);
     const NkUiDialogSpace card = nk_ui_dialog_space(nk_overlay_card_room(model));
     if (model->cheat_count) entries++;
+    if (model->invite) entries++;
     if (nonempty(model->disc_id) != NULL) head += NK_UI_SPACE_1 + nk_ui_line_height(ui, &data);
     if (foot != NULL) head += card.gap + 2.0f * nk_ui_type(NK_UI_TYPE_FOOTNOTE, 0u).line_height;
     if (ace_lines > 0) {
@@ -198,6 +199,17 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
             if (!model->running && model->cheat_count && nk_ui_button(ui, NK_OVERLAY_ID_CHEATS, NK_UI_STR(TITLE_CHEATS),
                                                     NK_UI_BUTTON_GROW | entry_size)) {
                 nk_overlay_go(state, NK_OVERLAY_SCREEN_CHEATS, 0u);
+            }
+            if (model->invite) {
+                if (model->invite_home)
+                    nk_ui_text_role(ui, NK_OVERLAY_ID(0x000109u), NK_UI_STR(INVITE_HOME),
+                                    NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->warning);
+                if (nk_ui_button(ui, NK_OVERLAY_ID(0x00010Au), NK_UI_STR(INVITE_COPY),
+                                 NK_UI_BUTTON_GROW | entry_size))
+                    result = nk_overlay_action(NK_OVERLAY_ACT_COPY_INVITE, 0);
+                if (model->invite_note)
+                    nk_ui_text_role(ui, NK_OVERLAY_ID(0x00010Bu), model->invite_note,
+                                    NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->paper);
             }
             if (model->can_mark && nk_ui_button(ui, NK_OVERLAY_ID_MARK, NK_UI_STR(OVERLAY_MENU_MARK),
                                                 NK_UI_BUTTON_GROW | entry_size)) {

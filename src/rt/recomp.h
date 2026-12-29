@@ -3058,6 +3058,7 @@ int      sr_net_refuses_during_session(const char *what);
  * it leaves or the lobby is lost: the others would wait for a game that stops (#5853). 0 for a game
  * that only looks for rooms, and for an ad hoc group with neither feature on. */
 int      sr_net_in_room(void);
+const uint8_t *sr_net_room_group(void); /* eight bytes after the lobby confirms, else NULL */
 /* 1 once no room can follow the last one: the online session is over, or its lobby is lost. 0 in a
  * room and between two: a game leaves the lobby's group for the match's by itself, and the others wait
  * for it there. */

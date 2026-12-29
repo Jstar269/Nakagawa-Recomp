@@ -3278,6 +3278,10 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             return tuple(name for name in names if not name.endswith((".json", ".md")))
 
         self.assertEqual(quoted_hosts(rows[0].split("|")[2]), ADHOC_RELAY_PRESETS)
+        invite, = (line for line in setup.splitlines() if line.startswith("| Invite links (Experimental) |"))
+        self.assertEqual(quoted_hosts(invite.split("|")[2]), ())
+        self.assertIn("Only after **Play once**", invite)
+        self.assertIn("**Go offline**", invite)
         features = (REPO_ROOT / "docs" / "ONLINE_FEATURES.md").read_text(encoding="utf-8")
         servers = re.search(r"^- \*\*Servers\.\*\*(.*?)(?=^- \*\*)", features, re.DOTALL | re.MULTILINE)
         self.assertIsNotNone(servers)

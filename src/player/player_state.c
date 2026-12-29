@@ -12562,6 +12562,7 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
                  app->launch_leave_out_saves);
     }
     const bool online = have_key && strcmp(app->launch_online, game_key) == 0;
+    const NkInvite invite = app->launch_invite;
     snprintf(app->started_online, sizeof(app->started_online), "%s", online ? game_key : "");
     player_app_discard_launch_request(app);
     /* Empty until the recovery writes its reason, so a refusal that writes none never shows
@@ -12641,6 +12642,26 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
     }
     work->settings = app->settings;
     /* From here on this game can go online, or have a room, whatever the switches say later. */
+    if (invite.disc[0]) {
+        if (!online || strcmp(game->disc_id, invite.disc) || nk_offline()) {
+            player_app_invite(app, NULL);
+            app->invite.problem = "The game or network choice changed. Open the invite again.";
+            return false;
+        }
+        PlayerSettings *s = &work->settings;
+        s->local_play = invite.home;
+        s->online_play = !invite.home;
+        if (invite.home) {
+            strcpy(s->local_play_address, invite.server);
+            strcpy(s->local_play_consent, invite.server);
+            s->local_play_consent_card = PLAYER_LOCAL_PLAY_CARD;
+        } else {
+            strcpy(s->online_play_server, invite.server);
+            strcpy(s->online_play_consent, invite.server);
+            s->online_play_consent_card = PLAYER_ONLINE_PLAY_CARD;
+        }
+        strcpy(work->invite_build, invite.build);
+    }
     app->running_online_play = player_app_online_play_consented(&work->settings);
     app->running_local_play = player_app_local_play_consented(&work->settings);
     /* Automatic is answered here, on the launcher's own thread, for a game that cannot ask the
@@ -13216,6 +13237,7 @@ void player_launch_work_run(PlayerLaunchWork *work) {
 
     /* Apply user settings via typed runtime configuration */
     player_app_apply_settings_to_session(&work->settings, &session->config);
+    strcpy(session->config.invite_build, work->invite_build);
     if (work->input_profile_path[0]) {
         snprintf(session->config.input_profile_path,
                  sizeof(session->config.input_profile_path), "%s",
@@ -14030,6 +14052,7 @@ bool player_app_launch_game(PlayerApp *app, int game_index) {
 }
 
 void player_app_discard_launch_request(PlayerApp *app) {
+    memset(&app->launch_invite, 0, sizeof(app->launch_invite));
     app->request_launch = false;
     app->online_start.phase = PLAYER_ONLINE_START_NONE;
     app->launch_without_pack[0] = '\0';
@@ -14227,6 +14250,91 @@ static void player_app_queue_launch(PlayerApp *app, int game_index) {
     app->request_launch = true;
     app->request_launch_index = game_index;
     app->request_launch_game = player_game_identity(&app->games[game_index]);
+}
+
+/* Only library records supply a path or title. Read the original package, even
+   on an Ace page. No inbox import, build or update check belongs to an invite. */
+static const char *invite_game(PlayerApp *app, bool copying, int *index) {
+    NkInvite *v = &app->invite.link;
+    for (int i = 0; i < app->game_count; ++i) {
+        const GameRecord *g = &app->games[i];
+        if (g->is_sample || g->is_showcase_package ||
+            (copying ? i != app->selected_game_index : strcmp(g->disc_id, v->disc))) continue;
+        snprintf(app->invite.title, sizeof(app->invite.title), "%s", g->title_name);
+        if (app->is_game_running || app->launch_pending) return "A game is running. Close it first.";
+        if (nk_offline()) return "Go offline is on.";
+        if (app->request_launch || player_app_record_next(app, i) ||
+            player_app_game_build_running(app, g)) return "This game is busy.";
+        char build[sizeof(v->build)];
+        char root[NK_MAX_PATH];
+        if (!player_app_data_root(app, root, sizeof(root)) ||
+            !nk_launch_adhoc_build(root, g->disc_id, "", build))
+            return "Build the original game first.";
+        if (copying) {
+            if (strlen(g->disc_id) != NK_RELAY_PRODUCT_LEN) return "The disc ID is invalid.";
+            strcpy(v->disc, g->disc_id);
+            strcpy(v->build, build);
+        } else if (strcmp(build, v->build)) return "Your game has a different build.";
+        *index = i;
+        return NULL;
+    }
+    return copying ? "Select a game first." : "This game is missing from your library.";
+}
+
+void player_app_invite(PlayerApp *app, const char *text) {
+    if (app->invite.open || app->launch_headless || app->headless_accept_presented_frames) return;
+    memset(&app->invite, 0, sizeof(app->invite));
+    app->invite.open = app->invite.first = true;
+    app->invite.problem = nk_invite_parse(text, &app->invite.link);
+    int index;
+    if (!app->invite.problem) app->invite.problem = invite_game(app, false, &index);
+}
+
+void player_app_copy_invite(PlayerApp *app, bool home) {
+    if (app->invite.open || app->launch_headless || app->headless_accept_presented_frames) return;
+    memset(&app->invite, 0, sizeof(app->invite));
+    app->invite.open = app->invite.first = app->invite.copying = true;
+    NkInvite *v = &app->invite.link;
+    v->home = home;
+    int index;
+    app->invite.problem = invite_game(app, true, &index);
+    if (app->invite.problem) return;
+    const PlayerSettings *s = &app->settings;
+    if (home) {
+        const char *slash = strchr(s->local_play_address, '/');
+        if (!slash || !player_app_local_play_consented(s) || app->local_play_address_gone) {
+            app->invite.problem = "Host a room on this device first.";
+            return;
+        }
+        snprintf(v->server, sizeof(v->server), "%.*s", (int)(slash - s->local_play_address),
+                 s->local_play_address);
+    } else {
+        if (!player_app_online_play_consented(s)) {
+            app->invite.problem = "Online play is off.";
+            return;
+        }
+        strcpy(v->server, s->online_play_server);
+    }
+    if (strcmp(s->nickname, NK_NICKNAME_DEFAULT)) strcpy(v->sender, s->nickname);
+    char text[NK_INVITE_CAP];
+    app->invite.problem = nk_invite_write(v, text);
+}
+
+bool player_app_accept_invite(PlayerApp *app) {
+    int index;
+    if (!app->invite.open || app->invite.first || app->invite.copying ||
+        app->invite.register_links || app->invite.problem) return false;
+    app->invite.problem = invite_game(app, false, &index);
+    if (app->invite.problem) return false;
+    player_app_queue_launch(app, index);
+    if (!app->request_launch) return false;
+    player_disc_id_key(app->games[index].disc_id, app->launch_online);
+    app->launch_invite = app->invite.link;
+    if (app->launch_invite.home || player_online_play_server_at_home(app->launch_invite.server))
+        app->local_network_ask = true;
+    app->online_start.phase = PLAYER_ONLINE_START_CLEARED;
+    app->invite.open = false;
+    return true;
 }
 
 static bool player_copy_bounded_text(char *destination, size_t destination_size,

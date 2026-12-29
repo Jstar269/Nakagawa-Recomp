@@ -5042,6 +5042,42 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
                 player_app_set_view(app, VIEW_CONFIRM_FACTORY_RESET);
             } else player_app_set_view(app, VIEW_SETTINGS);
             break;
+        case PLAYER_UI_SETTINGS_COPY_INVITE:
+        case PLAYER_UI_SETTINGS_COPY_HOME:
+            player_app_copy_invite(app, op == PLAYER_UI_SETTINGS_COPY_HOME);
+            break;
+        case PLAYER_UI_SETTINGS_PASTE_INVITE: {
+            char *text = player_ui_test_clipboard_text();
+            player_app_invite(app, text);
+            SDL_free(text);
+            break;
+        }
+        case PLAYER_UI_SETTINGS_REGISTER_INVITES:
+            if (!player_host_can_register_invites() || app->invite.open) break;
+            memset(&app->invite, 0, sizeof(app->invite));
+            app->invite.first = app->invite.open = true;
+            if (player_host_handles_invites())
+                app->invite.problem = player_host_register_invites(false);
+            else app->invite.register_links = true;
+            break;
+        case PLAYER_UI_SETTINGS_INVITE_NO:
+            app->invite.open = false;
+            break;
+        case PLAYER_UI_SETTINGS_INVITE_YES:
+            if (!app->invite.open || app->invite.first || app->invite.problem) break;
+            if (app->invite.register_links) {
+                app->invite.register_links = false;
+                app->invite.problem = player_host_register_invites(true);
+            } else if (app->invite.copying) {
+                char link[NK_INVITE_CAP];
+                app->invite.problem = nk_invite_write(&app->invite.link, link);
+                if (!app->invite.problem)
+                    app->invite.problem = player_ui_test_copy_invite(link)
+                        ? "Invite copied." : "Could not copy the invite.";
+            } else {
+                player_app_accept_invite(app);
+            }
+            break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY: player_online_play_open_page(app); break;
         case PLAYER_UI_SETTINGS_TOGGLE_ONLINE_PLAY:
             /* Off: the card for the server in use. On: off at once. */
@@ -5767,7 +5803,8 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
     player_ui_nk_set_window_seen(next_ui, player_run_window_seen(run));
     /* The sign-in form's SIGN IN waits while a sign-in is on its way (#1316). */
     app->achievements_sign_in_pending = player_run_sign_in_pending(run);
-    player_run_ask_cover_art(run);
+    const bool asking = app->invite.open;
+    if (!asking) player_run_ask_cover_art(run);
     /* The Account row waits only when sign-out would discard no queued unlocks and
      * complete at once. Give its button the current queue count before drawing. */
     size_t unsent_unlocks = player_run_unsent_unlocks(run);
@@ -5785,9 +5822,9 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
     }
     /* Settings can cover About without popping its route. Require an About
      * frame that is still visible after applying the action. */
-    if (drawn && player_view_is_library(app->active_view) && player_ui_nk_about_open(next_ui))
+    if (!asking && drawn && player_view_is_library(app->active_view) && player_ui_nk_about_open(next_ui))
         player_news_start(app);
-    if (drawn && player_view_is_library(app->active_view) && player_run_window_seen(run) &&
+    if (!asking && drawn && player_view_is_library(app->active_view) && player_run_window_seen(run) &&
         player_ui_nk_player_counts_open(next_ui)) {
         player_counts_page(app);
     }
@@ -8984,6 +9021,7 @@ struct PlayerRun {
     const char *test_view;
     const char *manifest_overlay_path;
     const char *initial_iso_path;
+    const char *invite;
     const char *runtime_root_path;
     bool launch_now;
     bool stage_initial_iso;
@@ -10799,7 +10837,16 @@ static void player_note_data_layout(PlayerApp *app) {
 }
 
 static void player_run_init(PlayerRun *run) {
-    player_app_init_data(&run->app);
+    if (run->invite) {
+        /* A link may read the library, but must not recover or finish an import. */
+        PlayerApp *app = &run->app;
+        nk_library_init(&app->library);
+        NkResult result = nk_library_load(&app->library, NULL);
+        if (result == NK_OK && app->library.count) player_app_sync_library(app);
+        player_app_note_library_load(app, result);
+        input_settings_init(&app->input_settings);
+        input_settings_load(&app->input_settings, NULL);
+    } else player_app_init_data(&run->app);
     /* Here, because a shortcut starts its game without opening the window. */
     SDL_Locale **locales = SDL_GetPreferredLocales(NULL);
     if (locales && locales[0])
@@ -11032,8 +11079,10 @@ static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
         return PLAYER_RUN_CONTINUE;
     }
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) return PLAYER_RUN_CONTINUE;
+    if (!run->invite) (void)player_host_invite_forward(data_root, NULL);
     switch (nk_platform_single_instance_acquire(&run->instance, data_root)) {
     case NK_INSTANCE_ACQUIRED:
+        if (run->invite) return PLAYER_RUN_CONTINUE;
         /* No other launcher uses this folder and this one has started nothing yet, so a staging
            folder in it is an interrupted import's (#5414), and one in the inbox an interrupted
            unpack's (#5085). The same holds for the private ZIP of a copy of saves. */
@@ -11142,7 +11191,7 @@ static int player_load_library(PlayerRun *run) {
     }
     /* An experimental entry saved with no selected executable recovers the
        one its profile binds, without a hand edit of library.json (#1276). */
-    for (int i = 0; i < app->game_count; i++) {
+    for (int i = 0; !run->invite && i < app->game_count; i++) {
         (void)player_app_adopt_profile_executable(app, i);
     }
 
@@ -12541,12 +12590,12 @@ static void player_loop_start(PlayerRun *run) {
 
     /* A Rebuild all queue the last session left resumes, and a scan says which
        games an older Nakagawa built (the prompt follows it once per update). */
-    (void)player_app_rebuild_queue_load(app);
+    if (!run->invite) (void)player_app_rebuild_queue_load(app);
     app->outdated.scan_requested = true;
     app->enable_focus_handoff = run->interactive_window;
     player_ui_test_apply_update_settings(app);
     /* The one check at start, only when the user turned it on (off by default). */
-    if (app->update_check_available && app->settings.check_updates_at_start && !nk_offline()) {
+    if (!run->invite && app->update_check_available && app->settings.check_updates_at_start && !nk_offline()) {
         app->update.from_start = true;
         player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
     }
@@ -13192,7 +13241,7 @@ static void player_frame_requests(PlayerRun *run) {
             player_app_refresh_cover_art(app);
         }
     }
-    if (!app->request_cover_art_refresh && !player_app_factory_reset_asked(app)) {
+    if (!app->invite.open && !app->request_cover_art_refresh && !player_app_factory_reset_asked(app)) {
         player_cover_art_tick(app, &run->cover_art, run->next_ui);
     } else {
         player_cover_art_reap(&run->cover_art);
@@ -13375,7 +13424,7 @@ static void player_frame_game_session(PlayerRun *run) {
     player_app_achievements_start_over(app);
     /* Discord status (#2259), when the user turned it on: shows the running game and
        clears it once the game has exited. Never waits; quiet when Discord is not running. */
-    player_app_discord_tick(app, SDL_GetTicks());
+    if (!app->invite.open) player_app_discord_tick(app, SDL_GetTicks());
     /* The launcher stays open behind the game (#1298): minimizing it
        unasked surprised users. When the game ends, it comes back to the
        front, and a later launch gets its own handoff. */
@@ -13670,7 +13719,8 @@ static int player_shutdown(PlayerRun *run) {
 
     /* After a factory reset nothing is saved: the settings would bring the
        config folder back. */
-    if (run->interactive_window && !app->factory_reset_done) {
+    /* A link did not choose this window size or ask to rewrite settings. */
+    if (run->interactive_window && !app->factory_reset_done && !run->invite) {
         player_capture_window_settings(app, run->window);
         /* The window is going, so only the log can say it now. */
         (void)player_app_persist_settings(app);
@@ -13787,6 +13837,27 @@ int main(int argc, char *argv[]) {
     player_host_startup("nativeMainStarted");
     /* The command line is checked once, here; the data root and the rest of startup read the
        canonical result. A refusal is printed below, once the output streams exist. */
+    /* Consume the entire protocol command before even the data-root parser.
+       A plain Linux menu start omits %u, leaving the marker alone. */
+    const char *invite = NULL;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--invite")) continue;
+        if (i != 1 || argc > 3) {
+            fprintf(stderr, "[PLAYER] Pass one invite link on its own.\n");
+            return 2;
+        }
+        if (argc == 3) {
+            NkInvite checked;
+            const char *why = nk_invite_parse(argv[2], &checked);
+            if (why) {
+                fprintf(stderr, "[PLAYER] %s\n", why);
+                return 2;
+            }
+            invite = argv[2];
+        }
+        argc = 1;
+        break;
+    }
     PlayerCli cli;
     const bool background_hashes = argc == 1 && !player_host_dialogs_hidden();
     const bool cli_good = player_cli_normalize(&cli, argc, argv);
@@ -13848,6 +13919,12 @@ int main(int argc, char *argv[]) {
 
     static PlayerRun run;
     memset(&run, 0, sizeof(run));
+    char incoming[NK_INVITE_CAP];
+    if (invite) {
+        char root[NK_MAX_PATH];
+        if (!nk_platform_get_app_data_dir(root, sizeof(root))) return 2;
+        if (player_host_invite_forward(root, invite)) return 0;
+    }
     player_app_init_profile(&run.app);
     player_ui_test_init(&run.ui_test);
     /* LauncherActivity passes no arguments. Show the mark before recovery and discovery.
@@ -13861,6 +13938,8 @@ int main(int argc, char *argv[]) {
         opening->start = opening->loading = true;
         player_render_active_ui(&run, run.next_ui, &run.app, run.renderer, run.window);
     }
+    if (early && player_host_invite_take(incoming, false)) invite = incoming;
+    run.invite = invite;
     player_run_init(&run);
     run.app.runtime_check = pending;
 
@@ -13907,6 +13986,7 @@ int main(int argc, char *argv[]) {
             !run.app.settings.welcome_done)
             opening->welcome = true;
     }
+    if (code == PLAYER_RUN_CONTINUE && run.invite) player_app_invite(&run.app, run.invite);
     if (code == PLAYER_RUN_CONTINUE) code = player_capture_screenshot(&run);
     if (code != PLAYER_RUN_CONTINUE) {
         if (early) {
@@ -13928,9 +14008,11 @@ int main(int argc, char *argv[]) {
        run, only the persisted, user-approved switch may start the RA client. */
     if (run.interactive_window && run.screenshot_path == NULL && run.test_view == NULL &&
         !player_ui_test_active(&run.ui_test)) {
-        player_update_clean_up(&run.app);
-        player_achievements_start(&run);
-        if (run.app.settings.steam_artwork) player_steam_art_load_key(&run);
+        if (!run.invite) {
+            player_update_clean_up(&run.app);
+            player_achievements_start(&run);
+        }
+        if (!run.invite && run.app.settings.steam_artwork) player_steam_art_load_key(&run);
     }
 
     player_loop_start(&run);
@@ -13945,9 +14027,15 @@ int main(int argc, char *argv[]) {
     }
     while (run.running && !run.app.should_quit) {
         if (player_app_runtime_refused(&run.app, false, runtime_error, sizeof(runtime_error))) break;
+        if (run.interactive_window && !run.test_view && !player_ui_test_active(&run.ui_test) &&
+            player_host_invite_take(incoming, run.app.invite.open)) {
+            player_app_invite(&run.app, incoming);
+            player_ui_nk_request_present(run.next_ui);
+            player_window_to_front(run.window);
+        }
         player_frame_begin(&run);
         player_frame_events(&run);
-        player_frame_requests(&run);
+        if (!run.invite || !run.app.invite.open) player_frame_requests(&run);
         player_frame_game_session(&run);
         player_frame_render(&run);
     }
@@ -13956,6 +14044,7 @@ int main(int argc, char *argv[]) {
         player_app_runtime_refused(&run.app, true, runtime_error, sizeof(runtime_error));
     if (runtime_error[0]) player_start_refused(&cli, runtime_error);
     code = player_shutdown(&run);
+    player_host_invite_close();
     nk_platform_single_instance_release(&run.instance);
     return runtime_error[0] ? 2 : code;
 }

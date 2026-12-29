@@ -67,6 +67,7 @@ typedef enum {
     NK_OVERLAY_ACT_VRAM_VIEW,    /* the VRAM viewer's window moved: decode it again */
     NK_OVERLAY_ACT_SET_TEXDUMP,  /* value: 1 starts the texture dump, 0 stops it */
     NK_OVERLAY_ACT_SET_RENDER_SCALE, /* value: the new render scale, 1 to NK_OVERLAY_RENDER_SCALE_MAX */
+    NK_OVERLAY_ACT_COPY_INVITE,
     NK_OVERLAY_ACT_MARK_PROBLEM  /* value: what went wrong (NK_OVERLAY_MARK_*) */
 } NkOverlayActionKind;
 
@@ -290,6 +291,8 @@ typedef struct {
        over the game's moving picture themselves, say that the game runs, and what needs a paused
        game (the VRAM viewer) is off, with the reason. False: the game is paused. */
     bool running;
+    bool invite, invite_home;
+    const char *invite_note;
     /* "Mark a problem here" (#3404): the menu has the entry only where a problem report can list
        the mark. After an NK_OVERLAY_ACT_MARK_PROBLEM, whether the host wrote that mark. */
     bool can_mark;

@@ -60,6 +60,8 @@
 #if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
 #include "overlay/overlay_host.h" /* the pause overlay's pages (C9c) */
 #include <SDL3/SDL_events.h>
+#include <SDL3/SDL_clipboard.h>
+#include "../core/nk_invite.h"
 #include <SDL3/SDL_render.h>
 /* The per-user data folder the launcher named (hle_host.c): the player's badge folder is in it. */
 void flash0_user_data_root(char *dst, size_t capacity);
@@ -4845,9 +4847,42 @@ static void gui_texdump_at_start(void) {
 #define PAUSE_CAN_MARK true
 #endif
 
+#ifndef SR_LITE_PROFILE
+static const char *invite_note;
+
+static const char *copy_room(void) {
+    const uint8_t *group = sr_net_room_group();
+    if (!group || s_headless_accept_requested) return "The room closed.";
+    NkInvite v = {0};
+    const char *disc = getenv("SR_DISC_ID"), *server = getenv("SR_ADHOC_SERVER");
+    const char *build = getenv("SR_ADHOC_BUILD"), *name = getenv("SR_NICKNAME");
+    if (!disc || strlen(disc) >= sizeof(v.disc) || !server || strlen(server) >= sizeof(v.server) ||
+        !build || strlen(build) >= sizeof(v.build) || (name && strlen(name) >= sizeof(v.sender)))
+        return "The game has no usable invite details.";
+    strcpy(v.disc, disc);
+    strcpy(v.server, server);
+    strcpy(v.build, build);
+    if (name && strcmp(name, NK_NICKNAME_DEFAULT)) strcpy(v.sender, name);
+    memcpy(v.room, group, NK_RELAY_GROUP_LEN);
+    uint32_t ip;
+    v.home = nk_relay_parse_ipv4(server, &ip) && nk_relay_lan_join_ok(ip);
+    char link[NK_INVITE_CAP];
+    const char *why = nk_invite_write(&v, link);
+    if (why) return why;
+    return SDL_SetClipboardText(link) ? "Invite copied." : "Could not copy the invite.";
+}
+
+#endif
+
 /* Carries out what the person chose on a page. */
 static void gui_pause_act(NkOverlayAction action) {
     switch (action.kind) {
+#ifndef SR_LITE_PROFILE
+    case NK_OVERLAY_ACT_COPY_INVITE:
+        invite_note = copy_room();
+        s_pause_dirty = 1;
+        break;
+#endif
     case NK_OVERLAY_ACT_RESUME:
         s_pause_resume = 1;
         break;
@@ -4963,6 +4998,18 @@ static NkOverlayModel gui_pause_model(void) {
     model.can_mark = PAUSE_CAN_MARK;
     model.mark_written = s_pause_mark_written != 0;
     model.running = s_running_menu != 0;
+#ifndef SR_LITE_PROFILE
+    model.invite = model.running && !s_headless_accept_requested && sr_net_room_group();
+    if (model.invite) {
+        const char *host = getenv("SR_ADHOC_SERVER");
+        uint32_t ip;
+        const char *here = getenv("SR_LOCAL_PLAY_HOST");
+        model.invite_home = here && *here;
+        if (!model.invite_home && host && nk_relay_parse_ipv4(host, &ip) && nk_relay_lan_join_ok(ip))
+            model.invite = false; /* Only the host may share its address. */
+        model.invite_note = invite_note;
+    } else invite_note = NULL;
+#endif
     if (!model.running) {
         model.cheat_count = sr_cheats_count();
         model.cheat_info = sr_cheats_info;
@@ -5658,6 +5705,9 @@ int gui_running_menu_open(SrPauseSource source) {
         return 0;
     }
     s_running_menu = 1;
+#if !defined(SR_GUI_PRESENT_SELFTEST) && !defined(SR_LITE_PROFILE)
+    invite_note = NULL;
+#endif
     s_rooms_deadline_ns = UINT64_MAX;   /* the game is in a room */
     gui_render_notice_dismiss();   /* as a pause does (#2151) */
     s_pause_render_scale_note = NULL;

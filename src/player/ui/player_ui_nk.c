@@ -598,6 +598,7 @@ struct PlayerUiNk {
     bool online_update_pushed;
     bool online_update_focus_pending;
     bool online_start_waiting;
+    bool invite_visible, invite_back;
     bool online_start_back;
     /* The older-build prompt or launch reminder (PLAYER_UI_ROUTE_REBUILD) is
        open; Back closing it answers with the second choice. */
@@ -2003,6 +2004,8 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
     model->local_play_sentence = player->settings_local_play_sentence;
     model->local_play_card = app->local_play_card;
     model->hosting_room = player_app_can_show_room(app);
+    model->copy_home = model->local_play && !app->is_game_running &&
+                       strchr(app->settings.local_play_address, '/') != NULL;
     model->discovery = &app->discovery;
     model->discovery_status = app->discovery_status;
     model->local_play_card_ready = false;
@@ -2048,6 +2051,78 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
 /* NK_UI_TEST_ONLINE_ROWS_ALL (player_ui_test.c): Discord status and Achievements both on offer. */
 bool player_ui_test_online_rows_all(void);
 #endif
+
+/* The usual consent text, without the persistent switch, picker, discovery
+   or background checks. No route under the question can take its input. */
+static PlayerUiAction invite_card(PlayerUiNk *player, PlayerApp *app, float w, float h) {
+    const NkInvite *v = &app->invite.link;
+    PlayerUiSettingsModel m = {0};
+    m.page = PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD;
+    m.logical_width = w;
+    m.logical_height = h;
+    m.nickname = app->settings.nickname;
+    m.cross_play = app->settings.multiplayer_cross_play;
+    char info[NK_MAX_TITLE_LEN + NK_INVITE_CAP], address[NK_INVITE_CAP];
+    if (app->invite.register_links) {
+        m.invite_info = NK_UI_STR(INVITE_REGISTER);
+        m.invite_yes = NK_UI_STR(SETTINGS_TURN_ON);
+    } else if (app->invite.problem && (app->invite.copying || !v->disc[0])) {
+        m.invite_info = app->invite.problem;
+    } else if (app->invite.copying) {
+        snprintf(info, sizeof(info), "%s\n%s\n%s", app->invite.title, v->server,
+                 v->home ? NK_UI_STR(INVITE_HOME) : NK_UI_STR(INVITE_COPY));
+        m.invite_info = nk_ui_frame_text(player->ui, info);
+        m.invite_yes = NK_UI_STR(INVITE_COPY);
+    } else {
+        char from[NK_NICKNAME_MAX_BYTES + sizeof(NK_UI_STR(INVITE_FROM))] = "";
+        char room[NK_RELAY_GROUP_LEN + sizeof(NK_UI_STR(INVITE_ROOM))] = "";
+        if (*v->sender) snprintf(from, sizeof(from), NK_UI_STR(INVITE_FROM), v->sender);
+        if (*v->room) snprintf(room, sizeof(room), NK_UI_STR(INVITE_ROOM), v->room);
+        const char *off = "";
+        if (v->home) {
+            m.local_play_card = m.local_play_card_ready = true;
+            snprintf(address, sizeof(address), NK_UI_STR(SETTINGS_LOCAL_CONSENT_JOIN_FORMAT), v->server);
+            m.local_play_card_line = nk_ui_frame_text(player->ui, address);
+            if (!player_app_local_play_consented(&app->settings)) off = NK_UI_STR(INVITE_LOCAL_OFF);
+        } else {
+            m.online_play_card_server = v->server;
+            uint16_t lobby, data;
+            if (nk_adhoc_relay_parse_server(v->server, address, sizeof(address), &lobby, &data)) {
+                m.online_play_card_host = nk_ui_frame_text(player->ui, address);
+                m.online_play_card_lobby_port = lobby;
+                m.online_play_card_data_port = data;
+            }
+            m.invite_warning = NK_UI_STR(INVITE_OTHER);
+            for (size_t i = 0; i < nk_adhoc_server_preset_count(); ++i)
+                if (!strcmp(v->server, nk_adhoc_server_preset(i)->host)) m.invite_warning = NULL;
+            if (!player_app_online_play_consented(&app->settings)) off = NK_UI_STR(INVITE_ONLINE_OFF);
+        }
+        const char *problem = app->invite.problem;
+        snprintf(info, sizeof(info), "%s\n%s\n%s\n%s\n%s\n%s", app->invite.title, v->server,
+                 from, room, problem ? "" : off, problem ? problem : NK_UI_STR(INVITE_ASK));
+        m.invite_info = nk_ui_frame_text(player->ui, info);
+        if (!problem) m.invite_title = app->invite.title;
+    }
+    bool first = app->invite.first;
+    if (first) {
+        nk_ui_focus(player->ui, m.invite_title ? PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW : PLAYER_UI_ID_INVITE_NO);
+        app->invite.first = false;
+    }
+    PlayerUiAction a = player_ui_screen_settings(player->ui, &m);
+    if (first) {
+        a.kind = PLAYER_UI_ACTION_NONE;
+        player->invite_back = false;
+        return a;
+    }
+    if (player->invite_back || a.kind == PLAYER_UI_ACTION_SETTINGS) {
+        bool yes = !player->invite_back && ((unsigned)a.primary == PLAYER_UI_SETTINGS_INVITE_YES ||
+                                            (unsigned)a.primary == PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON);
+        a.kind = PLAYER_UI_ACTION_SETTINGS;
+        a.primary = (PlayerUiPrimaryAction)(yes ? PLAYER_UI_SETTINGS_INVITE_YES : PLAYER_UI_SETTINGS_INVITE_NO);
+        player->invite_back = false;
+    }
+    return a;
+}
 
 static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *app,
                                                 NkUiScale scale) {
@@ -2318,6 +2393,9 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         }
 #endif
         model.update_check_available = app->update_check_available;
+        model.portable_windows = model.page == PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY &&
+                                 player_host_can_register_invites();
+        model.handles_invites = model.portable_windows && player_host_handles_invites();
         model.online_play_card_server = app->online_play_card_server;
         {
             const NkAdhocStatusSource *status =
@@ -5193,6 +5271,7 @@ bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app
 }
 
 bool player_ui_nk_save_pick_waits(const PlayerUiNk *player, const PlayerApp *app) {
+    if (app->invite.open) return true;
     return (app->active_view == VIEW_ERROR || app->active_view == VIEW_PREREQ_CONSENT ||
             app->active_view == VIEW_PREREQ_PROGRESS) &&
            player_ui_saves_page_has_pick(player, app);
@@ -5201,7 +5280,7 @@ bool player_ui_nk_save_pick_waits(const PlayerUiNk *player, const PlayerApp *app
 bool player_ui_nk_question_open(const PlayerUiNk *player, const PlayerApp *app) {
     /* Back takes "Tell me when a newer version is out?" down before the next frame notes the answer:
        a card opened in between would lose it, and the question would come back. */
-    return player && (nk_ui_route_is_question(nk_ui_router_current(player->router)) ||
+    return player && (app->invite.open || nk_ui_route_is_question(nk_ui_router_current(player->router)) ||
                       player->update_question_pushed || player_app_add_build_asked(app));
 }
 
@@ -6316,6 +6395,13 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
                                      translated,
                                      sizeof(translated) / sizeof(translated[0]));
     for (size_t i = 0u; i < count; ++i) {
+        if (player->invite_visible) {
+            if (translated[i].type == NK_UI_EV_BACK) {
+                if (translated[i].down) player->invite_back = true;
+            } else if (translated[i].type != NK_UI_EV_TAB && translated[i].type != NK_UI_EV_MENU)
+                nk_ui_push_event(player->ui, &translated[i]);
+            continue;
+        }
         if (stay && (translated[i].type == NK_UI_EV_TAB || translated[i].type == NK_UI_EV_MENU ||
                      translated[i].type == NK_UI_EV_BACK)) {
             continue;
@@ -8279,6 +8365,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             ? PLAYER_OPEN_LIBRARY : PLAYER_OPEN_OTHER;
     player_ui_opening_frame(opening, player->ui, scale, now_s, player_app_reduce_motion(app), destination);
     bool intro = opening->page == PLAYER_OPEN_START || opening->page == PLAYER_OPEN_WELCOME;
+    if (app->invite.open && app->invite.first) nk_ui_drop_input(player->ui);
     nk_ui_begin(player->ui, now_s);
     if (player->online_start_back) {
         player->online_start_back = false;
@@ -8397,7 +8484,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
     /* The question about newer versions (#5840) follows player_state the same way, over the
        library only. Another view, a game or a build takes it down unanswered. */
-    const bool update_question = !intro && !leaving_intro && !opening->moving &&
+    const bool update_question = !app->invite.open && !intro && !leaving_intro && !opening->moving &&
                                  !opening->welcomed && player_app_update_question_visible(app);
     if (player->update_question_pushed && route != PLAYER_UI_ROUTE_UPDATE_QUESTION) {
         player->update_question_pushed = false;
@@ -8454,14 +8541,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
     /* The nickname editor (#2197) draws over every screen while it is open: the
        first-launch prompt until it is answered, or Settings > Nickname. */
-    if (!player->nickname_open && player_app_nickname_prompt_visible(app)) {
+    if (!app->invite.open && !player->nickname_open && player_app_nickname_prompt_visible(app)) {
         player->nickname_return_focus = nk_ui_focused(player->ui);
         player_ui_nickname_open(player, true, false);
     } else if (!player->nickname_open && player->nickname_return_focus != 0u) {
         nk_ui_focus_return(player->ui, player->nickname_return_focus);
         player->nickname_return_focus = 0u;
     }
-    if (route == PLAYER_UI_ROUTE_QUEUE) {
+    player->invite_visible = app->invite.open;
+    if (app->invite.open) {
+        action = invite_card(player, app, scale.logical_w, scale.logical_h);
+    } else if (route == PLAYER_UI_ROUTE_QUEUE) {
         action = player_ui_render_queue(player, app, scale);
         if (action.kind == PLAYER_UI_ACTION_BACK) {
             (void)nk_ui_router_pop(player->router);
@@ -9950,7 +10040,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             action.kind = PLAYER_UI_ACTION_NONE;
         }
     }
-    if (action.kind == PLAYER_UI_ACTION_NONE) action = rebuild_answer;
+    if (!app->invite.open && action.kind == PLAYER_UI_ACTION_NONE) action = rebuild_answer;
     if (out_action != NULL && action.kind != PLAYER_UI_ACTION_NONE) {
         *out_action = action;
     }
@@ -9962,10 +10052,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player->test_draw = draw_list;
 #endif
     if (nk_ui_take_prompt_back(player->ui)) {
-        /* Back closes a card over the Saves page, not the pick under it. */
-        if (player->saves_waiting_pick && !player_ui_nk_save_pick_waits(player, app))
-            player_ui_nk_cancel_save_pick(player, app);
-        player_ui_push_system_back(player);
+        if (app->invite.open) player->invite_back = true;
+        else {
+            /* Back closes a card over the Saves page, not the pick under it. */
+            if (player->saves_waiting_pick && !player_ui_nk_save_pick_waits(player, app))
+                player_ui_nk_cancel_save_pick(player, app);
+            player_ui_push_system_back(player);
+        }
     } else if (app->saves_pick_ready && !player_ui_nk_save_pick_waits(player, app)) {
         /* Consume a completed save only after the card and prompt bar have both
            handled this frame's input. Back must beat a simultaneous completion,

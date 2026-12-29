@@ -105,6 +105,7 @@ set(CORE_SOURCES
     src/core/nk_zip.c
     src/core/nk_steam_shortcuts.c
     src/core/nk_data_migrate.c
+    src/core/nk_invite.c
     src/core/nk_adhoc_relay.c
     src/core/nk_memstick_layout.c
     src/core/generated/nk_title_catalog.c
@@ -1480,6 +1481,7 @@ set(NK_RUNTIME_SOURCES
     src/core/nk_xb.c
     src/core/nk_adhoc_relay.c
     src/core/nk_adhoc_net.c
+    src/core/nk_invite.c
     src/core/nk_adhoc_relay_client.c
     src/core/nk_adhoc_lan_host.c
     src/rt/prx_loader.c

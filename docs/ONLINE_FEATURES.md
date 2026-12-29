@@ -773,6 +773,29 @@ holds no ID and says only that the program is Nakagawa.
 - **Not verified:** a login to a real server, the status list it then shows, and a match with PPSSPP or a PSP. What a
   host really runs can differ from its public source.
 
+### Invite links (Experimental)
+
+Select your game. In **Settings > Online and developer**, choose **Copy invite link** beside Local play
+when you host, or open **Online play** and choose **Copy invite link**. You can also copy from the
+menu while in a room. A home link shares the host's address. Send it only to someone on that network.
+
+Open the link or choose **Paste invite link** on the Online play page. Check the game from your library,
+the exact server or home address and the name the link gives. Anyone can write that name. A warning marks
+servers outside the built-in list. **Not now** has focus. **Play once** on the consent card starts the
+original game with that address for one start. Your settings stay as they were. Pick the room in the game's
+own menu. If the game has given a room name, the card shows it. A link cannot join a room for you.
+
+A version 1 link carries the disc ID, the same build ID described below, one server or home address,
+room text and the sender's nickname. It carries no game files or console ID. A missing game, different
+build, running game or **Go offline** blocks the start. Opening a link never gets a game or turns on a service.
+Only one question can be open. Other links are dropped.
+
+The Windows installer registers `nakagawa://` and removes the entry on uninstall. With the Windows ZIP,
+use **Open invite links with this copy** or **Stop opening invite links** on the Online play page.
+Linux uses the installed application entry and Android uses the launcher. The command is
+`nakagawa_player --invite "<link>"`. A second start hands one link to the same user's launcher through
+shared memory. It opens no listening port.
+
 ### Same game in a room
 
 Online play and Local play share one rule ([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)):

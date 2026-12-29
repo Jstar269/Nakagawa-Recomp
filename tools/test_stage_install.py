@@ -1398,7 +1398,7 @@ class LinuxInstallTests(unittest.TestCase):
         section = desktop_entry_section(entry)
         player = str((dest / "bin" / "nakagawa_player").resolve())
         self.assertEqual(section["Type"], "Application")
-        self.assertEqual(desktop_exec_words(section["Exec"]), [player])
+        self.assertEqual(desktop_exec_words(section["Exec"]), [player, "--invite", "%u"])
         self.assertEqual(desktop_string(section["TryExec"]), player)
         self.assertTrue(Path(desktop_string(section["TryExec"])).is_file())
         self.assertEqual(Path(desktop_string(section["Path"])), (dest / "bin").resolve())
@@ -1428,7 +1428,7 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertTrue(staged.is_file())
         entry = self.data / "applications" / stage_install.DESKTOP_ENTRY_NAME
         section = desktop_entry_section(entry)
-        self.assertEqual(desktop_exec_words(section["Exec"]), [str(staged)])
+        self.assertEqual(desktop_exec_words(section["Exec"]), [str(staged), "--invite", "%u"])
         self.assertEqual(desktop_string(section["TryExec"]), str(staged))
 
     def test_a_player_name_with_a_line_break_is_refused_before_staging(self):
@@ -1589,6 +1589,14 @@ class LinuxInstallTests(unittest.TestCase):
         summary = stage_install.uninstall(dest)
         self.assertEqual(summary["removed_integration"], [str(entry), str(icon)])
         self.assertFalse(entry.exists() or icon.exists())
+
+    def test_invite_is_one_url_argument(self):
+        dest = self.root / "install"
+        self.assertEqual(self._stage_main(dest)[0], 0)
+        stage_install.write_desktop_entry(dest)
+        lines = self._entry().read_text(encoding="utf-8").splitlines()
+        self.assertIn("MimeType=x-scheme-handler/nakagawa;", lines)
+        self.assertIn(f'Exec="{dest.resolve()}/bin/nakagawa_player" --invite %u', lines)
 
     def test_an_install_of_v0_0_4_uninstalls_with_its_entry_and_icon(self):
         """v0.0.4 recorded the same paths and wrote nakagawa_player in the entry whatever the player's name."""
@@ -2040,13 +2048,14 @@ class LinuxInstallTests(unittest.TestCase):
         with mock.patch.object(Path, "resolve", lambda self, strict=False: self):
             entry, _icon = stage_install.write_desktop_entry(dest)
         section = desktop_entry_section(entry)
-        self.assertEqual(desktop_exec_words(section["Exec"]), [str(player)])
+        self.assertEqual(desktop_exec_words(section["Exec"]), [str(player), "--invite", "%u"])
         self.assertEqual(desktop_string(section["TryExec"]), str(player))
         self.assertEqual(desktop_string(section["Path"]), str(dest / "bin"))
         # The entry writes each value through the two escaping layers below, whatever the host's
         # path separator: Exec is the string rule over the quoted command line, TryExec the
         # string rule alone.
-        self.assertEqual(section["Exec"], stage_install._entry_string(stage_install._exec_quote(str(player))))
+        self.assertEqual(section["Exec"], stage_install._entry_string(stage_install._exec_quote(str(player)))
+                         + " --invite %u")
         self.assertEqual(section["TryExec"], stage_install._entry_string(str(player)))
         # The layers, spelled out for one backslash, on a literal path every interpreter keeps
         # as written (#5348): on Windows the path above holds a separator where the backslash

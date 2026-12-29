@@ -52,14 +52,14 @@
     X("SR_ACE_SHADOW_CANDIDATES", "string", "off (nothing listed)", "gpu_sdl3vk/ge_gpu.c", "Exactly 1, with shadow=soft declared, prints a SOFT_SHADOW: candidate line (size, keyed digest) per distinct texture hashed.") \
     X("SR_ACE_SMOOTH_DEPTH", "string", "on", "gpu_sdl3vk/ace_hud.c", "Exactly 0 stops Ace Smooth reading the GE's depth for its in-betweens.") \
     X("SR_ACE_SMOOTH_HUD", "string", "on", "gpu_sdl3vk/ace_hud.c", "Exactly 0 stops Ace Smooth reading the HUD mask of through-mode draws for its in-betweens.") \
-    X("SR_ADHOC_BUILD", "string", "unset (the build is not known)", "hle_network.c", "Online play and Local play: the game's build as 16 hex digits; Nakagawa players see only those with the same one. Any other value is no build.") \
+    X("SR_ADHOC_BUILD", "string", "unset (the build is not known)", "gui.c,hle_network.c", "Online play and Local play: the game's build as 16 hex digits; Nakagawa players see only those with the same one. Any other value is no build.") \
     X("SR_ADHOC_CROSS_PLAY", "string", "1 (on)", "hle_network.c", "Online play and Local play: exactly 0 hides every player without a room tag (a PSP, PPSSPP, an older Nakagawa) from the game.") \
     X("SR_ADHOC_ENABLED", "string", "0 (off)", "hle_network.c", "Enables opt-in online ad hoc play only when set to 1; any other value keeps all host network sockets closed and online APIs refused.") \
     X("SR_ADHOC_NAME_MARK", "string", "0 (off)", "hle_network.c", "Exactly 1 ends the nickname sent to the ad hoc server with Nakagawa's mark, two spaces. The launcher sets it for Online play only.") \
     X("SR_ADHOC_OFF_FILE", "path", "unset (Online play stays on for the run)", "hle_network.c", "File the launcher creates when Online play is turned off during a run; once it exists, every relay connection ends and none is made again.") \
     X("SR_ADHOC_PORT_OFFSET", "number", "10000", "hle_network.c", "Optional port offset added to relay data ports for PPSSPP and community server compatibility (default 10000).") \
     X("SR_ADHOC_ROOM_TAG", "string", "0 (off)", "hle_network.c", "Exactly 1 sends the game's build (SR_ADHOC_BUILD) in the ad hoc login. The launcher sets it only when a card that names the build was answered.") \
-    X("SR_ADHOC_SERVER", "string", "unset (off)", "hle_network.c", "Community ad hoc server address (host, host:lobby, or host:lobby,data) used when SR_ADHOC_ENABLED is on.") \
+    X("SR_ADHOC_SERVER", "string", "unset (off)", "gui.c,hle_network.c", "Community ad hoc server address (host, host:lobby, or host:lobby,data) used when SR_ADHOC_ENABLED is on.") \
     X("SR_ALLOC_GUARD", "flag-nonzero", "on (refusal lines printed when unset)", "hle.c", "A value starting with 0 silences the allocator's refusal lines; a request the user partition cannot hold is refused either way.") \
     X("SR_ALLOC_MAX", "number", "0xFFFFFFFF (no extra cap)", "hle.c", "Hexadecimal optional stricter cap on the size of a user-partition allocation request.") \
     X("SR_ALLOC_TRACE", "flag-presence", "off", "hle.c,recomp.c", "When set, prints a trace line for guest memory allocations and partition frees to stderr.") \
@@ -209,7 +209,7 @@
     X("SR_IOLOG", "flag-presence", "off", "debug.h,hle_data.c,hle_io.c", "When set, logs file I/O operations to stderr and enables the file-system debug category.") \
     X("SR_LAUNCHER_DISPLAY_BOUNDS", "list", "unset (primary display)", "gpu_sdl3vk/sdl3vk.c,gui.c", "Display bounds as x,y,w,h used to open the launcher window on a chosen display.") \
     X("SR_LOADSTATE", "path", "unset (no state is loaded)", "cheats.c,replay_checkpoint.c", "Loads a save state (#2146): the run replays it, checks the guest state at its frame, prints a LOADSTATE_ verdict and goes live; needs SR_DETERMINISTIC_CLOCK=1.") \
-    X("SR_LOCAL_PLAY_HOST", "string", "unset (not hosting)", "hle_network.c", "Local play: address/prefix this game hosts on (the address in SR_ADHOC_SERVER); empty: nothing listens.") \
+    X("SR_LOCAL_PLAY_HOST", "string", "unset (not hosting)", "gui.c,hle_network.c", "Local play: address/prefix this game hosts on (the address in SR_ADHOC_SERVER); empty: nothing listens.") \
     X("SR_LOOSE_CONTENT_ROOTS", "list", "unset (no loose content roots)", "hle_thread_selftest.c", "Serialized list of extra loose-content root directories bound alongside the primary root.") \
     X("SR_LOW_LATENCY", "string", "off", "gpu_sdl3vk/sdl3vk.c", "Low latency: on skips a frame when frames stay queued for a VSync display (Enhanced and Ace only, VK_KHR_present_wait); measure only counts them; off.") \
     X("SR_MASTER_VOLUME", "number", "100", "audio_sdl3.c", "Master audio volume as a percentage, converted to a gain by the audio backend.") \
@@ -227,7 +227,7 @@
     X("SR_MUSIC_PACK", "string", "unset", "music_pack.c", "1 plays the title's Ogg Vorbis pack in Enhanced or Ace. Off for recordings and the deterministic clock.") \
     X("SR_NAN_TRAP_CONTEXT", "flag-nonzero", "off", "debug.c", "Dumps scheduler CPU state and guest memory context when a NaN trap fires.") \
     X("SR_NAN_TRAP_LIMIT", "number", "SR_NAN_TRAP_DEFAULT_LIMIT", "debug.c", "Limit for the NaN trap, accepted from 0 to 1000000; invalid values are rejected.") \
-    X("SR_NICKNAME", "string", "unset: the neutral Player", "hle.c", "Player-chosen console nickname, served as /CONFIG/SYSTEM/owner_name if valid (1 to 32 UTF-8 bytes, no control characters, not all spaces), else Player, logged.") \
+    X("SR_NICKNAME", "string", "unset: the neutral Player", "gui.c,hle.c", "Player-chosen console nickname, served as /CONFIG/SYSTEM/owner_name if valid (1 to 32 UTF-8 bytes, no control characters, not all spaces), else Player, logged.") \
     X("SR_NIDLOG", "flag-presence", "off", "debug.h,hle.c", "Logs each HLE call by NID; read once per process.") \
     X("SR_NO2DZ", "flag-presence", "off", "ge.c", "When set, disables the depth test for through-mode (2D) primitives.") \
     X("SR_NOATEST", "flag-presence", "off", "ge.c", "Skips the GE alpha test so every fragment passes.") \

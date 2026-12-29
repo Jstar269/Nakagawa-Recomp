@@ -833,7 +833,11 @@ def write_desktop_entry(dest: Path, arguments: str = DEFAULT_ARGUMENTS,
         "Type=Application",
         f"Name={_entry_string(APP_NAME)}",
         f"Comment={_entry_string(APP_NAME + ' player')}",
-        f"Exec={_entry_string(command)}",
+        # Custom shortcuts can already have a file argument. Only the plain entry handles URLs.
+        *([f"Exec={_entry_string(command)}"] if arguments.strip() else [
+            f"Exec={_entry_string(command)} --invite %u",
+            "MimeType=x-scheme-handler/nakagawa;",
+        ]),
         f"TryExec={_entry_string(str(player))}",
         f"Path={_entry_string(str(dest / 'bin'))}",
         f"Icon={_entry_string(str(icon))}",

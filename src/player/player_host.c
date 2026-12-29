@@ -13,6 +13,13 @@
 #include "nk_zip.h"
 #include "nk_ui_widgets.h"
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sys/mman.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +27,8 @@
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
+#include <sddl.h>
+#include <aclapi.h>
 #include <shellapi.h>
 #include <shobjidl.h>  /* SetCurrentProcessExplicitAppUserModelID */
 #include <roapi.h>
@@ -584,6 +593,211 @@ static jmethodID player_host_launcher_method(JNIEnv *env, jint capacity, const c
     return method;
 }
 #endif
+
+/* A single slot, never a queue. Keep it closed through the answer, even
+ * if another process starts while the question is being drawn. */
+enum { EMPTY, WRITING, READY, ASKING };
+typedef struct {
+    SDL_AtomicInt state;
+    char text[NK_INVITE_CAP];
+} InviteSlot;
+static InviteSlot *slot;
+
+#if defined(_WIN32)
+static HANDLE invite_map;
+#define SCHEME L"Software\\Classes\\nakagawa"
+#define COMMAND SCHEME L"\\shell\\open\\command"
+static bool invite_command(WCHAR *out, size_t count) {
+    WCHAR exe[NK_MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, NK_MAX_PATH);
+    return n && n < NK_MAX_PATH && !wcschr(exe, L'%') &&
+           swprintf(out, count, L"\"%ls\" --invite \"%%1\"", exe) > 0;
+}
+
+/* Only this token's user, even in a shared sign-in session. Check the
+ * owner too, since another user could have created the name first. */
+static bool invite_mapping(unsigned long long key, bool *first) {
+    HANDLE token;
+    union { TOKEN_USER user; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } u;
+    DWORD n;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    bool ok = GetTokenInformation(token, TokenUser, &u, sizeof(u), &n) != 0;
+    CloseHandle(token);
+    LPWSTR sid;
+    if (!ok || !ConvertSidToStringSidW(u.user.User.Sid, &sid)) return false;
+    WCHAR name[64], acl[512];
+    swprintf(name, 64, L"Local\\Nakagawa.Invite.%016llx", key);
+    swprintf(acl, 512, L"O:%lsD:P(A;;GA;;;%ls)", sid, sid);
+    LocalFree(sid);
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, FALSE};
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, SDDL_REVISION_1,
+                                                               &sa.lpSecurityDescriptor, NULL)) return false;
+    invite_map = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(*slot), name);
+    *first = GetLastError() != ERROR_ALREADY_EXISTS;
+    LocalFree(sa.lpSecurityDescriptor);
+    if (!invite_map) return false;
+    PSID owner;
+    PSECURITY_DESCRIPTOR sd;
+    if (GetSecurityInfo(invite_map, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner,
+                        NULL, NULL, NULL, &sd) != ERROR_SUCCESS) return false;
+    if (EqualSid(owner, u.user.User.Sid))
+        slot = MapViewOfFile(invite_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(*slot));
+    LocalFree(sd);
+    return slot != NULL;
+}
+#elif defined(__linux__) && !defined(__ANDROID__)
+static int invite_fd = -1;
+static char invite_name[96]; /* prefix, decimal uid and 16 hex digits of the root hash */
+static pid_t invite_owner;
+static bool invite_mapping(unsigned long long key, bool *first) {
+    snprintf(invite_name, sizeof(invite_name), "/nakagawa-%lu-%016llx", (unsigned long)geteuid(), key);
+    invite_fd = shm_open(invite_name, O_RDWR | O_CREAT, 0600);
+    struct stat st;
+    if (invite_fd < 0 || fstat(invite_fd, &st) || st.st_uid != geteuid() ||
+        !S_ISREG(st.st_mode) || (st.st_mode & 077) || st.st_nlink != 1) return false;
+    *first = flock(invite_fd, LOCK_EX | LOCK_NB) == 0;
+    if (!*first && errno != EWOULDBLOCK) return false;
+    if (*first ? ftruncate(invite_fd, sizeof(*slot)) != 0 : st.st_size != sizeof(*slot)) return false;
+    void *p = mmap(NULL, sizeof(*slot), PROT_READ | PROT_WRITE, MAP_SHARED, invite_fd, 0);
+    if (p == MAP_FAILED) return false;
+    slot = p;
+    if (*first) invite_owner = getpid();
+    return true;
+}
+#endif
+
+bool player_host_handles_invites(void) {
+#ifdef _WIN32
+    WCHAR want[NK_MAX_PATH + 32], actual[NK_MAX_PATH + 32];
+    DWORD bytes = sizeof(actual);
+    return invite_command(want, NK_MAX_PATH + 32) &&
+           RegGetValueW(HKEY_CURRENT_USER, COMMAND, NULL, RRF_RT_REG_SZ, NULL, actual, &bytes) == ERROR_SUCCESS &&
+           !wcscmp(want, actual);
+#else
+    return false;
+#endif
+}
+
+/* A ZIP can use the normal data folder too. Only offer an unclaimed
+ * scheme or this copy's own opt-in entry. Setup names its entry. */
+bool player_host_can_register_invites(void) {
+#ifdef _WIN32
+    HKEY key;
+    LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, SCHEME, 0, KEY_QUERY_VALUE, &key);
+    if (status == ERROR_FILE_NOT_FOUND) return true;
+    if (status != ERROR_SUCCESS) return false;
+    status = RegQueryValueExW(key, NULL, NULL, NULL, NULL, NULL);
+    RegCloseKey(key);
+    return status == ERROR_FILE_NOT_FOUND && player_host_handles_invites();
+#else
+    return false;
+#endif
+}
+
+const char *player_host_register_invites(bool enable) {
+#ifdef _WIN32
+    if (!player_host_can_register_invites()) return "Another copy handles invite links.";
+    if (!enable) {
+        if (player_host_handles_invites() &&
+            RegDeleteTreeW(HKEY_CURRENT_USER, SCHEME) == ERROR_SUCCESS) return "Invite links are off.";
+    } else {
+        WCHAR cmd[NK_MAX_PATH + 32];
+        HKEY key;
+        DWORD made;
+        if (invite_command(cmd, NK_MAX_PATH + 32) &&
+            RegCreateKeyExW(HKEY_CURRENT_USER, SCHEME, 0, NULL, 0, KEY_WRITE, NULL, &key, &made) == ERROR_SUCCESS) {
+            bool ok = made == REG_CREATED_NEW_KEY &&
+                      RegSetValueExW(key, L"URL Protocol", 0, REG_SZ, (BYTE *)L"", sizeof(WCHAR)) == ERROR_SUCCESS &&
+                      RegSetKeyValueW(key, L"shell\\open\\command", NULL, REG_SZ, cmd,
+                                      (DWORD)((wcslen(cmd) + 1) * sizeof(WCHAR))) == ERROR_SUCCESS;
+            RegCloseKey(key);
+            if (ok) return "Invite links are on.";
+            if (made == REG_CREATED_NEW_KEY) RegDeleteTreeW(HKEY_CURRENT_USER, SCHEME);
+        }
+    }
+#else
+    (void)enable;
+#endif
+    return "Could not change how invite links open.";
+}
+
+bool player_host_invite_forward(const char *root, const char *text) {
+    NkInvite checked;
+    if (text && nk_invite_parse(text, &checked)) return true;
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+    /* FNV-1a over the data root separates portable copies. */
+    unsigned long long key = 14695981039346656037ULL;
+    for (; *root; ++root) key = (key ^ (unsigned char)*root) * 1099511628211ULL;
+    bool first;
+    if (!invite_mapping(key, &first)) {
+        fprintf(stderr, "[PLAYER] Invite handoff is unavailable.\n");
+        return false;
+    }
+    if (first) {
+        memset(slot, 0, sizeof(*slot));
+        if (text) SDL_SetAtomicInt(&slot->state, ASKING);
+    } else if (text) {
+        if (SDL_CompareAndSwapAtomicInt(&slot->state, EMPTY, WRITING)) {
+            SDL_strlcpy(slot->text, text, sizeof(slot->text));
+            SDL_SetAtomicInt(&slot->state, READY);
+        }
+        return true;
+    } else player_host_invite_close();
+#else
+    (void)root;
+    (void)text;
+#endif
+    return false;
+}
+
+bool player_host_invite_take(char *text, bool busy) {
+#ifdef __ANDROID__
+    JNIEnv *env = SDL_GetAndroidJNIEnv();
+    jobject activity;
+    jmethodID method = player_host_launcher_method(env, 3, "takeInvite", "(Z)Ljava/lang/String;", &activity);
+    if (!method) return false;
+    jstring value = (*env)->CallObjectMethod(env, activity, method, (jboolean)busy);
+    if (value) {
+        jsize n = (*env)->GetStringLength(env, value);
+        if (n >= NK_INVITE_CAP || (*env)->GetStringUTFLength(env, value) != n) n = 0;
+        if (n) (*env)->GetStringUTFRegion(env, value, 0, n, text);
+        text[n] = 0;
+    }
+    bool ok = value && !(*env)->ExceptionCheck(env);
+    (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return ok;
+#else
+    if (!slot) return false;
+    if (busy) {
+        SDL_CompareAndSwapAtomicInt(&slot->state, EMPTY, ASKING);
+        SDL_CompareAndSwapAtomicInt(&slot->state, READY, ASKING);
+    } else if (SDL_CompareAndSwapAtomicInt(&slot->state, READY, ASKING)) {
+        memcpy(text, slot->text, NK_INVITE_CAP);
+        if (!memchr(text, 0, NK_INVITE_CAP)) text[0] = 0;
+        return true;
+    } else if (SDL_GetAtomicInt(&slot->state) == ASKING) {
+        memset(slot->text, 0, sizeof(slot->text));
+        SDL_SetAtomicInt(&slot->state, EMPTY);
+    }
+    return false;
+#endif
+}
+
+void player_host_invite_close(void) {
+#ifdef _WIN32
+    if (slot) UnmapViewOfFile(slot);
+    if (invite_map) CloseHandle(invite_map);
+    invite_map = NULL;
+#elif defined(__linux__) && !defined(__ANDROID__)
+    if (invite_owner == getpid()) shm_unlink(invite_name);
+    invite_owner = 0;
+    if (slot) munmap(slot, sizeof(*slot));
+    if (invite_fd >= 0) close(invite_fd);
+    invite_fd = -1;
+#endif
+    slot = NULL;
+}
 
 void player_host_startup(const char *stage) {
 #if defined(__ANDROID__)

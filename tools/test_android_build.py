@@ -2491,6 +2491,44 @@ int main(int argc, char **argv) {
         # A disc, fonts, program files, an exported file, a texture pack and a cheat file: no other caller.
         self.assertEqual(source.count("player_host_import_content_uri("), 6)
 
+    def test_invite_handoff_takes_only_one_text(self) -> None:
+        """#5830: run the activity's handoff with synthetic intents, without SDL or a device."""
+        if not shutil.which("javac") or not shutil.which("java"):
+            self.skipTest("a JDK is required")
+        java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
+                ).read_text(encoding="utf-8")
+        slot = java[java.index("private static final int INVITE_CAP"):java.index("protected void onNewIntent")]
+        probe = r"""
+class InviteProbe {
+    static class Intent {
+        static final String ACTION_VIEW = "view";
+        String text;
+        Intent(String s) { text = s; }
+        String getAction() { return ACTION_VIEW; }
+        String getScheme() { return "nakagawa"; }
+        String getDataString() { return text; }
+    }
+    """ + slot.split("@Override")[0] + r"""
+    public static void main(String[] args) {
+        InviteProbe launcher = new InviteProbe();
+        for (String input : new String[]{"--help", "a b", "\"", "\n", "x".repeat(1024 * 1024)}) {
+            launcher.receiveInvite(new Intent(input));
+            for (int i = 0; i < 100; i++) launcher.receiveInvite(new Intent("later"));
+            String value = launcher.takeInvite(false);
+            assert (input.length() >= INVITE_CAP || input.contains("\n") ? "" : input).equals(value);
+            launcher.receiveInvite(new Intent("again"));
+            assert launcher.takeInvite(true) == null;
+            assert launcher.takeInvite(false) == null;
+        }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "InviteProbe.java"
+            source.write_text(probe, encoding="utf-8")
+            subprocess.run(["javac", str(source)], check=True, timeout=90)
+            subprocess.run(["java", "-ea", "-cp", folder, "InviteProbe"], check=True, timeout=90)
+
     def test_the_launcher_opens_no_file_from_its_start(self) -> None:
         """SDLActivity.onCreate (SDL3 3.4.22) hands the path of the start intent's data to
         onNativeDropFile, and the player opens a dropped file. The launcher clears that data before
@@ -2500,7 +2538,11 @@ int main(int argc, char **argv) {
         java = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/LauncherActivity.java"
                 ).read_text(encoding="utf-8")
         create = java.split("protected void onCreate(Bundle savedInstanceState) {", 1)[1].split("\n    }\n", 1)[0]
-        clear = "        Intent start = getIntent();\n        if (start != null) start.setData(null);\n"
+        clear = ("        Intent start = getIntent();\n        receiveInvite(start);\n"
+                 "        if (start != null) start.setData(null);\n")
+        warm = java.split("protected void onNewIntent(Intent intent) {", 1)[1].split("\n    }", 1)[0]
+        self.assertLess(warm.index("receiveInvite(intent)"), warm.index("intent.setData(null)"))
+        self.assertLess(warm.index("intent.setData(null)"), warm.index("super.onNewIntent(intent)"))
         self.assertIn(clear, create)
         self.assertLess(create.index(clear), create.index("super.onCreate(savedInstanceState);"))
         self.assertNotIn("setIntent(", java)
@@ -11487,10 +11529,14 @@ class AndroidPermissionTests(unittest.TestCase):
         for other in ("NakagawaHost.java", "TitleActivity.java", "TitleLibrary.java",
                       "ToolchainArchive.java", "BuildService.java"):
             self.assertNotIn("requestPermissions(", self._java(other), other)
-        # Only TURN ON and the discovery buttons ask for the network. The
+        # Only TURN ON, Play once and the discovery buttons ask for the network. The
         # build's state goes to the host from the frame loop only when it changed.
         state = (ROOT / "src/player/player_state.c").read_text(encoding="utf-8")
-        self.assertEqual(state.count("app->local_network_ask = true;"), 3)
+        self.assertEqual(state.count("app->local_network_ask = true;"), 4)
+        accept = state.split("bool player_app_accept_invite(PlayerApp *app) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (app->launch_invite.home || player_online_play_server_at_home(app->launch_invite.server))"
+                      "\n        app->local_network_ask = true;", accept)
+        self.assertLess(accept.index("player_app_queue_launch("), accept.index("app->local_network_ask"))
         for turn_on, asks in (
                 ("void player_app_discovery_request(PlayerApp *app) {", "    app->local_network_ask = true;"),
                 ("bool player_app_local_play_turn_on(PlayerApp *app) {", "    app->local_network_ask = true;"),

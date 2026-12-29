@@ -14403,6 +14403,68 @@ static void test_play_online_play_anyway(PlayerApp *app, const char *user_root, 
     assert(player_app_online_play_consented(&app->settings));
     app->active_view = VIEW_LIBRARY;
 
+    /* #5830 uses the original package's #4952 tag, even with cheats selected.
+       This fixture starts no child. The transport lives only in that child. */
+    char link[NK_INVITE_CAP];
+    app->selected_game_index = 0;
+    player_app_copy_invite(app, false);
+    assert(!app->invite.problem && app->invite.copying);
+    NkInvite v = app->invite.link;
+    app->invite.open = false;
+    strcpy(v.server, "other.example:1234,5678");
+    assert(!nk_invite_write(&v, link));
+    const PlayerSettings before = app->settings;
+    player_app_invite(app, link);
+    assert(app->invite.open && !app->invite.problem && !player_app_accept_invite(app));
+    assert(!strcmp(app->invite.title, game->title_name));
+    for (int i = 0; i < 100; ++i) player_app_invite(app, i % 2 ? link : "--launch-now");
+    assert(!app->request_launch && !app->invite.problem && !memcmp(&before, &app->settings, sizeof(before)));
+    app->invite.first = false;
+    assert(player_app_accept_invite(app) && !player_app_accept_invite(app));
+    assert(player_app_online_start_step(app, 0) == PLAYER_ONLINE_START_GO);
+    assert(player_app_take_launch_request(app, false) == 0 && player_app_launch_begin(app, 0, work));
+    assert(!work->settings.cheats && !strcmp(work->invite_build, v.build));
+    assert(!strcmp(work->settings.online_play_server, v.server));
+    assert(!memcmp(&before, &app->settings, sizeof(before)));
+    player_launch_work_release(work);
+    app->is_game_running = true;
+    player_app_invite(app, link);
+    app->is_game_running = false;
+    assert(app->invite.problem && strstr(app->invite.problem, "running") && !player_app_accept_invite(app));
+    app->invite.open = false;
+    nk_offline_force_for_test(true);
+    player_app_invite(app, link);
+    assert(app->invite.problem && strstr(app->invite.problem, "offline"));
+    nk_offline_force_for_test(false);
+    app->invite.open = false;
+    app->settings.online_play = false;
+    const PlayerSettings off = app->settings;
+    v.home = true;
+    strcpy(v.server, "192.168.1.3");
+    assert(!nk_invite_write(&v, link));
+    player_app_invite(app, link);
+    assert(app->invite.open && !app->request_launch);
+    app->invite.first = false;
+    assert(player_app_accept_invite(app));
+    assert(player_app_take_launch_request(app, false) == 0 && player_app_launch_begin(app, 0, work));
+    assert(!work->settings.online_play && player_app_local_play_consented(&work->settings));
+    assert(!strcmp(work->settings.local_play_address, v.server));
+    assert(player_app_take_local_network_ask(app) && !player_app_take_local_network_ask(app));
+    assert(!memcmp(&off, &app->settings, sizeof(off)));
+    player_launch_work_release(work);
+    app->settings = before;
+    v.build[0] = v.build[0] == '0' ? '1' : '0';
+    assert(!nk_invite_write(&v, link));
+    player_app_invite(app, link);
+    assert(app->invite.problem && strstr(app->invite.problem, "different"));
+    app->invite.open = false;
+    strcpy(v.disc, "NONE12345");
+    assert(!nk_invite_write(&v, link));
+    player_app_invite(app, link);
+    assert(app->invite.problem && strstr(app->invite.problem, "missing"));
+    app->invite.open = false;
+    assert(!app->request_launch && !memcmp(&before, &app->settings, sizeof(before)));
+
     for (int online = 1; online >= 0; --online) {
         app->outdated.played_anyway_count = 0;
         app->request_launch = false;
@@ -14413,6 +14475,7 @@ static void test_play_online_play_anyway(PlayerApp *app, const char *user_root, 
         assert(player_app_take_launch_request(app, false) == 0);
         assert(player_app_launch_begin(app, 0, work));
         assert(work->settings.cheats == !online && "Play anyway keeps what was pressed");
+        assert(!work->invite_build[0] && !strcmp(work->settings.online_play_server, NK_ADHOC_DEFAULT_SERVER));
         player_launch_work_release(work);
     }
 
@@ -48122,6 +48185,17 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
     char *fresh = authentic_start(&w);
     authentic_expect(fresh, "SR_GAME_LANGUAGE", "1");
     authentic_stop(&w);
+    /* An acceptance start cannot take an invite. The real synthetic child
+       sees the same environment except for its per-run boot marker. */
+    player_app_invite(w.app, "nakagawa://invite/v1?disc=TEST00001&build=0123456789abcdef"
+                             "&server=socom.cc&room=&from=");
+    assert(!w.app->invite.open && !w.app->request_launch);
+    char *same = authentic_start(&w);
+    assert(!authentic_unlisted(same, fresh, used));
+    for (size_t i = 0; i < SETTINGS; ++i) assert(!used[i]);
+    free(same);
+    authentic_stop(&w);
+    puts("[PLAYER_STATE_TEST] Authentic environment ignores an invite PASS");
     for (int round = 0; round < 3; round++) {
         NkDiscordActivity activity;
         authentic_changed_settings(&w, round != 0, round != 0, false, round == 2);

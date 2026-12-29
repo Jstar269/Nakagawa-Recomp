@@ -8403,6 +8403,56 @@ class NativePlayerUiTests(unittest.TestCase):
                          "a second press of the player's own opens the card")
         self.assert_nothing_on(second)
 
+    def test_invite_argument_is_never_an_option(self) -> None:
+        for args in (["--help"], ["--version"], ['" --launch-now'], ["a b"], ["x\ny"],
+                     ["nakagawa://invite/v1", "--help"]):
+            with self.subTest(args=args):
+                result = subprocess.run([str(PLAYER_EXE), "--invite", *args],
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 2)
+
+    def test_invite_consent(self) -> None:
+        """A matching package gets the real card, with the safe answer focused (#5830)."""
+        tag = hashlib.sha256("".join(current_build_identity().values()).encode()).hexdigest()[:16]
+        for target in ("server=other.example", "home=192.168.1.2"):
+            with self.subTest(target=target):
+                link = f"nakagawa://invite/v1?disc=TEST00006&build={tag}&{target}&room=BLUE&from=Kai"
+                run = self.next_ui_run(
+                    "online-play-settings",
+                    ("WAIT_LAID_OUT=5000", "CLIPBOARD_HEX=" + link.encode().hex(),
+                     f"MOUSE_ON={0x4731}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
+                     "WAIT_MS=400", "WAIT_LAID_OUT=5000"),
+                    library_titles=1, library_first_disc_id="TEST00006", library_first_title_name="My game",
+                    post_build_ready=True, package_built_by="current", ad_hoc_play=3,
+                    env_extra={"NK_UI_TEST_PAGE_TEXT": "1"}, **self.TALL)
+                page = " ".join(str(run["stdout"]).rsplit("[PLAYER_UI_TEST] page_text ", 1)[1].splitlines()[0].split())
+                for text in ("My game", "Kai", "BLUE", target.split("=")[1], "is off", "Play once"):
+                    self.assertIn(text, page)
+                self.assertEqual("outside the usual list" in page, target.startswith("server="))
+                self.assertEqual(self.focus_trail(run)[-1], self.ONLINE_PLAY_NOT_NOW)
+                self.assertEqual(self.ONLINE_REQUEST.findall(str(run["stdout"])), [])
+                self.assert_nothing_on(run)
+
+    def test_invite_paste(self) -> None:
+        """#5830: the real paste button opens one question. No service gets a request."""
+        for text, reason in (
+            ("nakagawa://invite/v1?disc=NONE12345&build=0123456789abcdef"
+             "&server=socom.cc&room=&from=", "This game is missing"),
+            ('--launch "game file"\n', "Expected a version 1"),
+            ("", "The invite is too long."),
+        ):
+            with self.subTest(reason=reason):
+                run = self.next_ui_run(
+                    "online-play-settings",
+                    ("WAIT_LAID_OUT=5000", "CLIPBOARD_HEX=" + text.encode().hex() if text else "CLIPBOARD_MIB",
+                     f"MOUSE_ON={0x4731}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
+                     "WAIT_MS=400", "WAIT_LAID_OUT=5000"),
+                    env_extra={"NK_UI_TEST_PAGE_TEXT": "1"}, **self.TALL)
+                self.assertIn(reason, str(run["stdout"]))
+                self.assertEqual(self.focus_trail(run)[-1], str(0x4733))
+                self.assertEqual(self.ONLINE_REQUEST.findall(str(run["stdout"])), [])
+                self.assert_nothing_on(run)
+
     def test_next_ui_online_play_settings(self) -> None:
         """#1139: Settings > Online and developer > Online play stays off by default and opens
         its page. The consent card is the only way to turn it on: the switch opens the card,

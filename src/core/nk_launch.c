@@ -2234,14 +2234,13 @@ NkResult nk_launch_prepare_session_with_declarations(
 /* The build an online or Local play room compares (#4952): 16 hex digits of the SHA-256 of the package's build
    identity, the four values that say which Nakagawa built it, so PC and Android packages of one
    version agree. "unknown" for a game that is no package or whose package does not record them. */
-static void launch_adhoc_build(const NkLaunchSession *session, char out[17]) {
+bool nk_launch_adhoc_build(const char *root, const char *disc, const char *enhancement, char out[17]) {
     NkPackageBuildIdentity built;
     NkSha256 ctx;
     uint8_t digest[32];
     snprintf(out, 17u, "unknown");
-    if (!session->package_launch ||
-        !nk_title_manifest_aot_package_build_identity(session->package_root, session->disc_id,
-                                                      session->enhancement_package_id, &built)) return;
+    if (!root || !nk_title_manifest_aot_package_build_identity(root, disc, enhancement, &built))
+        return false;
     nk_sha256_init(&ctx);
     nk_sha256_update(&ctx, (const uint8_t *)built.runtime_source_digest, 64u);
     nk_sha256_update(&ctx, (const uint8_t *)built.analyzer_sha256, 64u);
@@ -2249,6 +2248,7 @@ static void launch_adhoc_build(const NkLaunchSession *session, char out[17]) {
     nk_sha256_update(&ctx, (const uint8_t *)built.planner_sha256, 64u);
     nk_sha256_finish(&ctx, digest);
     for (size_t i = 0u; i < 8u; i++) snprintf(out + 2u * i, 3u, "%02x", (unsigned)digest[i]);
+    return true;
 }
 
 /* The package owns its runtime. Separate a single complete Automatic token
@@ -3922,7 +3922,15 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         envp[env_count++] = env_adhoc_off_file;
         envp[env_count++] = env_local_play_host;
         char build[17] = "";
-        if (adhoc_ok) launch_adhoc_build(session, build);
+        if (adhoc_ok)
+            nk_launch_adhoc_build(session->package_launch ? session->package_root : NULL,
+                                  session->disc_id, session->enhancement_package_id, build);
+        if (session->config.invite_build[0] &&
+            (!adhoc_ok || nk_offline() || strcmp(build, session->config.invite_build))) {
+            snprintf(session->last_error, sizeof(session->last_error),
+                     "The game build or network choice changed. Open the invite again.");
+            return NK_ERROR_GENERIC;
+        }
         snprintf(env_adhoc_build, sizeof(env_adhoc_build), "SR_ADHOC_BUILD=%s", build);
         envp[env_count++] = env_adhoc_build;
         envp[env_count++] = adhoc_ok && session->config.adhoc_room_tag ? "SR_ADHOC_ROOM_TAG=1"

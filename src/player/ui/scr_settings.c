@@ -3504,45 +3504,53 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
                  NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_NO_CROSS_PLAY_FORMAT),
                  safe_text(model->nickname, NK_NICKNAME_DEFAULT));
     }
-    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_LOCAL_CONSENT_EYEBROW), theme->info);
-    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_LOCAL_PLAY), NK_UI_TYPE_TITLE, theme->paper);
-    nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_LOCAL_CONSENT_LEAD), NK_UI_TYPE_BODY_S,
-                    theme->paper);
+    if (!model->invite_info) {
+        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_LOCAL_CONSENT_EYEBROW), theme->info);
+        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_LOCAL_PLAY), NK_UI_TYPE_TITLE, theme->paper);
+        nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_LOCAL_CONSENT_LEAD), NK_UI_TYPE_BODY_S,
+                        theme->paper);
+    }
     if (scr_wizard_box_begin(ui, 0u)) {
+        if (model->invite_info)
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x7B0u,
+                            nk_ui_text_break(ui, model->invite_info, &line_style, inner - 32.0f),
+                            NK_UI_TYPE_BODY_S, theme->paper);
         nk_ui_text_role(ui, SET_ID_TEXT + 0x780u,
                         nk_ui_text_break(ui, safe_text(model->local_play_card_line, ""), &line_style,
                                          inner - 32.0f),
                         NK_UI_TYPE_BODY_S, model->local_play_card_ready ? theme->paper : theme->warning);
-        if (!model->hosting_room) {
-            NkUiLayout pick = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
-            if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x790u, &pick, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE, NK_UI_STR(SETTINGS_HOST_HERE),
-                                 0u)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE);
+        if (!model->invite_info) {
+            if (!model->hosting_room) {
+                NkUiLayout pick = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+                if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x790u, &pick, NULL)) {
+                    if (nk_ui_button(ui, PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE, NK_UI_STR(SETTINGS_HOST_HERE),
+                                     0u)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE);
+                    }
+                    if (nk_ui_button(ui, PLAYER_UI_ID_LOCAL_PLAY_JOIN,
+                                     NK_UI_STR(SETTINGS_JOIN_ANOTHER_DEVICE), 0u)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN);
+                    }
+                    nk_ui_end_container(ui);
                 }
-                if (nk_ui_button(ui, PLAYER_UI_ID_LOCAL_PLAY_JOIN,
-                                 NK_UI_STR(SETTINGS_JOIN_ANOTHER_DEVICE), 0u)) {
-                    *result = settings_op(PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN);
-                }
-                nk_ui_end_container(ui);
             }
-        }
-        const NkLanDiscovery *d = model->discovery;
-        nk_ui_text_role(ui, SET_ID_TEXT + 0x791u, NK_UI_STR(SETTINGS_ROOM_CONSENT),
-                        NK_UI_TYPE_BODY_S, theme->paper);
-        if (nk_ui_button(ui, PLAYER_UI_ID_DISCOVER, model->hosting_room ? NK_UI_STR(SETTINGS_ROOM_SHOW)
-                                                                      : NK_UI_STR(SETTINGS_ROOM_FIND),
-                         d && d->open ? NK_UI_BUTTON_DISABLED : 0u))
-            *result = settings_op(PLAYER_UI_SETTINGS_DISCOVER);
-        if (model->discovery_status)
-            nk_ui_text_role(ui, SET_ID_TEXT + 0x792u, model->discovery_status, NK_UI_TYPE_BODY_S, theme->info);
-        for (unsigned i = 0; d && i < d->count; i++) {
-            nk_ui_text_role(ui, SET_ID_TEXT + 0x793u + i,
-                            nk_ui_text_break(ui, d->rooms[i].label, &line_style, inner - 32.0f),
+            const NkLanDiscovery *d = model->discovery;
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x791u, NK_UI_STR(SETTINGS_ROOM_CONSENT),
                             NK_UI_TYPE_BODY_S, theme->paper);
-            if (nk_ui_button(ui, PLAYER_UI_ID_ROOM_FIRST + i, d->rooms[i].address, 0u)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_PICK_ROOM);
-                result->choice_index = (int)i;
+            if (nk_ui_button(ui, PLAYER_UI_ID_DISCOVER, model->hosting_room ? NK_UI_STR(SETTINGS_ROOM_SHOW)
+                                                                          : NK_UI_STR(SETTINGS_ROOM_FIND),
+                             d && d->open ? NK_UI_BUTTON_DISABLED : 0u))
+                *result = settings_op(PLAYER_UI_SETTINGS_DISCOVER);
+            if (model->discovery_status)
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x792u, model->discovery_status, NK_UI_TYPE_BODY_S, theme->info);
+            for (unsigned i = 0; d && i < d->count; i++) {
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x793u + i,
+                                nk_ui_text_break(ui, d->rooms[i].label, &line_style, inner - 32.0f),
+                                NK_UI_TYPE_BODY_S, theme->paper);
+                if (nk_ui_button(ui, PLAYER_UI_ID_ROOM_FIRST + i, d->rooms[i].address, 0u)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_PICK_ROOM);
+                    result->choice_index = (int)i;
+                }
             }
         }
         nk_ui_text_role(ui, SET_ID_TEXT + 0x782u, data_line, NK_UI_TYPE_BODY_S, theme->paper);
@@ -3550,7 +3558,7 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
                         NK_UI_TYPE_BODY_S, theme->paper);
         nk_ui_text_role(ui, SET_ID_TEXT + 0x788u, NK_UI_STR(SETTINGS_LOCAL_CONSENT_PAUSE),
                         NK_UI_TYPE_BODY_S, theme->paper);
-        if (!model->hosting_room)
+        if (!model->hosting_room && !model->invite_info)
             nk_ui_text_role(ui, SET_ID_TEXT + 0x78Cu,
                         model->local_play_card_already_on ? NK_UI_STR(SETTINGS_LOCAL_CONSENT_ALREADY_ON)
                                                           : NK_UI_STR(SETTINGS_LOCAL_CONSENT_OPT_IN),
@@ -3566,8 +3574,9 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
             if (!model->hosting_room &&
-                nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON, NK_UI_STR(SETTINGS_TURN_ON),
-                             NK_UI_BUTTON_PRIMARY |
+                nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
+                             model->invite_info ? NK_UI_STR(INVITE_ONCE) : NK_UI_STR(SETTINGS_TURN_ON),
+                             (model->invite_info ? NK_UI_BUTTON_NOT_DEFAULT : NK_UI_BUTTON_PRIMARY) |
                                  (model->local_play_card_ready ? 0u : NK_UI_BUTTON_DISABLED))) {
                 *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON);
             }
@@ -3586,7 +3595,7 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
    past rows the box has clipped away, and a move down must reach each row in turn. `after` is
    the control under the last row (Developer log while it shows, else BACK). */
 typedef struct {
-    NkUiId order[16];   /* at most 15 rows are on the page together */
+    NkUiId order[17];   /* all rows, including Room details and Copy invite link */
     size_t count;
     NkUiId after;
 } SettingsOnlineNav;
@@ -3663,7 +3672,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         : model->page == PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD
             ? PLAYER_UI_ID_ACHIEVEMENTS_CONSENT_TEXT
         : model->page == PLAYER_UI_SETTINGS_PAGE_STEAM_ART ? PLAYER_UI_ID_STEAM_ART_CONSENT_TEXT
-        : model->page == PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD && !model->local_play_card
+        : model->page == PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD && !model->local_play_card &&
+          (!model->invite_info || model->invite_title)
             ? PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT : 0u;
     /* Enhanced, the picker and a licence text size a list of their own to the window; every
        other page keeps its buttons in the card's foot. */
@@ -3855,6 +3865,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CROSS_PLAY;
                 nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
+                if (model->copy_home) nav.order[nav.count++] = PLAYER_UI_ID_COPY_INVITE;
                 if (model->hosting_room) nav.order[nav.count++] = PLAYER_UI_ID_ROOM_DETAILS;
                 if (cover_art_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
                 if (steam_art_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_STEAM_ART;
@@ -3936,6 +3947,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                   NK_UI_STR(SETTINGS_LOCAL_PLAY), local_play_sentence,
                                   model->local_play, false, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY);
+            }
+            if (model->copy_home && open) {
+                column.down = settings_online_down(&nav, PLAYER_UI_ID_COPY_INVITE);
+                if (scr_wizard_value(ui, PLAYER_UI_ID_COPY_INVITE, SET_ID_TEXT + 0x7A0u,
+                                     NK_UI_STR(SETTINGS_LOCAL_PLAY), NK_UI_STR(INVITE_COPY),
+                                     NK_UI_STR(INVITE_HOME), false, inner - 32.0f, &column))
+                    *result = settings_op(PLAYER_UI_SETTINGS_COPY_HOME);
             }
             if (model->hosting_room) {
                 column.down = settings_online_down(&nav, PLAYER_UI_ID_ROOM_DETAILS);
@@ -4414,6 +4432,14 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                  SCR_ONLINE_PLAY_PORT_SENTENCE, false, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_EDIT_ONLINE_PLAY_PORT);
             }
+            if (nk_ui_button(ui, PLAYER_UI_ID_COPY_INVITE, NK_UI_STR(INVITE_COPY), 0u))
+                *result = settings_op(PLAYER_UI_SETTINGS_COPY_INVITE);
+            if (nk_ui_button(ui, PLAYER_UI_ID_PASTE_INVITE, NK_UI_STR(INVITE_PASTE), 0u))
+                *result = settings_op(PLAYER_UI_SETTINGS_PASTE_INVITE);
+            if (model->portable_windows &&
+                nk_ui_button(ui, PLAYER_UI_ID_REGISTER_INVITES,
+                             model->handles_invites ? NK_UI_STR(INVITE_REMOVE) : NK_UI_STR(INVITE_REGISTER), 0u))
+                *result = settings_op(PLAYER_UI_SETTINGS_REGISTER_INVITES);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x614u, console_line, NK_UI_TYPE_BODY_S,
                             theme->muted);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x60Cu,
@@ -4452,6 +4478,26 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         break;
     }
     case PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD: {
+        const bool invite = model->invite_info != NULL;
+        if (invite) {
+            const NkUiTextStyle style = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+            nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(INVITE_TITLE), NK_UI_TYPE_TITLE, theme->paper);
+            if (model->invite_warning)
+                nk_ui_text_role(ui, FLOW_ID_LEAD, model->invite_warning, NK_UI_TYPE_BODY_S, theme->warning);
+            if (!model->invite_title) {
+                nk_ui_text(ui, SET_ID_TEXT + 0x7B0u,
+                           nk_ui_text_break(ui, model->invite_info, &style, inner), &style);
+                if (scr_flow_foot(ui)) {
+                    if (nk_ui_button(ui, PLAYER_UI_ID_INVITE_NO, NK_UI_STR(SETTINGS_NOT_NOW), 0u))
+                        *result = settings_op(PLAYER_UI_SETTINGS_INVITE_NO);
+                    if (model->invite_yes && nk_ui_button(ui, PLAYER_UI_ID_INVITE_YES,
+                            model->invite_yes, NK_UI_BUTTON_NOT_DEFAULT))
+                        *result = settings_op(PLAYER_UI_SETTINGS_INVITE_YES);
+                    nk_ui_end_container(ui);
+                }
+                break;
+            }
+        }
         if (model->local_play_card) {
             settings_local_play_card(ui, model, inner, result);
             break;
@@ -4488,7 +4534,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
         }
         /* A standing warning heads the card too (settings_dialog). */
-        compact = settings_online_play_card_compact(
+        compact = invite || settings_online_play_card_compact(
             ui, server_line, height, inner,
             model->notice != NULL && model->notice[0] != '\0'
                 ? settings_enhanced_text_height(ui, model->notice, NK_UI_TYPE_BODY_S, inner) +
@@ -4502,18 +4548,20 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         /* The eyebrow names the server where it fits on its one line; a host too long for it
            (a player's own) is named whole in the card's first line, broken inside the host
            where it is wider than the box. */
-        scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
-                         nk_ui_text_width(ui, nk_ui_caps(ui, server), &eyebrow_style) +
-                                 2.0f * NK_UI_SPACE_5 <= inner
-                             ? server : NK_UI_STR(SETTINGS_ONLINE_PLAY),
-                         theme->info);
-        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_ONLINE_PLAY), NK_UI_TYPE_TITLE, theme->paper);
-        /* The first lines say what TURN ON does, which server and who can see you; the full list
-           follows in its own scrolling box (#4756), so these lines and the buttons show without
-           scrolling and the focus on a button never moves the text. */
-        nk_ui_text_role(ui, FLOW_ID_LEAD,
-                        NK_UI_STR(SETTINGS_ONLINE_CONSENT_LEAD),
-                        NK_UI_TYPE_BODY_S, theme->paper);
+        if (!invite) {
+            scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
+                             nk_ui_text_width(ui, nk_ui_caps(ui, server), &eyebrow_style) +
+                                     2.0f * NK_UI_SPACE_5 <= inner
+                                 ? server : NK_UI_STR(SETTINGS_ONLINE_PLAY),
+                             theme->info);
+            nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_ONLINE_PLAY), NK_UI_TYPE_TITLE, theme->paper);
+            /* The first lines say what TURN ON does, which server and who can see you; the full list
+               follows in its own scrolling box (#4756), so these lines and the buttons show without
+               scrolling and the focus on a button never moves the text. */
+            nk_ui_text_role(ui, FLOW_ID_LEAD,
+                            NK_UI_STR(SETTINGS_ONLINE_CONSENT_LEAD),
+                            NK_UI_TYPE_BODY_S, theme->paper);
+        }
         if (!compact) {
             settings_online_play_card_sees(ui, server_line, &line_style, inner, theme->paper);
         }
@@ -4526,6 +4574,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_TYPE_CAPTION, theme->muted);
         }
         if (scr_wizard_box_begin(ui, 0u)) {
+            if (invite)
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x7B0u,
+                                nk_ui_text_break(ui, model->invite_info, &line_style, inner - 32.0f),
+                                NK_UI_TYPE_BODY_S, theme->paper);
             /* Never both (player_app_online_play_turn_on): said first, and only to a player who
                has Local play on (#5842). */
             if (model->local_play) {
@@ -4577,11 +4629,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_PLAINTEXT),
                             NK_UI_TYPE_BODY_S, theme->paper);
             /* The host is named only where the list is downloaded from it (#4954). */
-            nk_ui_text_role(ui, SET_ID_TEXT + 0x78Fu,
-                            model->online_play_list_downloadable
-                                ? NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_FETCH)
-                                : NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_SHIPPED),
-                            NK_UI_TYPE_BODY_S, theme->paper);
+            if (!invite)
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x78Fu,
+                                model->online_play_list_downloadable
+                                    ? NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_FETCH)
+                                    : NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_SHIPPED),
+                                NK_UI_TYPE_BODY_S, theme->paper);
             /* Who is asked: the host on which this card's server publishes its player count. Also
                where this player can't ask now (no libcurl, say): the answer still holds on the
                day it can (#5842). A server that publishes none is not asked. */
@@ -4601,11 +4654,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nk_ui_text_role(ui, SET_ID_TEXT + 0x78Bu,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_UNSHARED_DATA),
                             NK_UI_TYPE_BODY_S, theme->paper);
-            nk_ui_text_role(ui, SET_ID_TEXT + 0x78Cu,
-                            model->online_play_card_already_on
-                                ? NK_UI_STR(SETTINGS_ONLINE_CONSENT_ALREADY_ON)
-                                : NK_UI_STR(SETTINGS_ONLINE_CONSENT_OPT_IN),
-                            NK_UI_TYPE_BODY_S, theme->paper);
+            if (!invite)
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x78Cu,
+                                model->online_play_card_already_on
+                                    ? NK_UI_STR(SETTINGS_ONLINE_CONSENT_ALREADY_ON)
+                                    : NK_UI_STR(SETTINGS_ONLINE_CONSENT_OPT_IN),
+                                NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_end_container(ui);
         }
         nk_ui_end_container(ui); /* consent_text */
@@ -4614,14 +4668,15 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                          NK_UI_SPACE_3);
             row.padding_top = NK_UI_SPACE_1;
             if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON, NK_UI_STR(SETTINGS_TURN_ON),
-                                 NK_UI_BUTTON_PRIMARY)) {
+                if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
+                                 invite ? NK_UI_STR(INVITE_ONCE) : NK_UI_STR(SETTINGS_TURN_ON),
+                                 invite ? NK_UI_BUTTON_NOT_DEFAULT : NK_UI_BUTTON_PRIMARY)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW, NK_UI_STR(SETTINGS_NOT_NOW), 0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW);
                 }
-                if (nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_CHANGE_SERVER, NK_UI_STR(SETTINGS_CHANGE_SERVER),
+                if (!invite && nk_ui_button(ui, PLAYER_UI_ID_ONLINE_PLAY_CHANGE_SERVER, NK_UI_STR(SETTINGS_CHANGE_SERVER),
                                  0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_ONLINE_PLAY_CHANGE_SERVER);
                 }

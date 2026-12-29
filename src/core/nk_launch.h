@@ -158,6 +158,7 @@ typedef struct {
     /* Opt-in ad hoc online play (#1139): off by default. Always exported as SR_ADHOC_ENABLED and
        SR_ADHOC_SERVER (0 and empty when off) so inherited values never enable online play. */
     bool online_play;
+    char invite_build[17]; /* #4952 build required for this start, or empty */
     char online_play_server[128]; /* NK_ADHOC_SERVER_MAX_LEN + 1 */
     /* The port offset the relay adds to the game's ports (SR_ADHOC_PORT_OFFSET): 0-65535,
        NK_RELAY_PORT_OFFSET (10000, PPSSPP's) as prepare_session leaves it. A value past 65535
@@ -779,6 +780,7 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
    boot event file with ".online-off" added, exported as SR_ADHOC_OFF_FILE. False, with out
    empty, when there is no boot event file or the result does not fit. */
 bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out_size);
+bool nk_launch_adhoc_build(const char *root, const char *disc, const char *enhancement, char out[17]);
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_LAUNCH_TEST_SEAMS)
 #define NK_RELAY_TEST_SEAMS

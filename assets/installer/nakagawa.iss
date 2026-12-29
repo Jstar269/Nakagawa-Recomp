@@ -90,7 +90,7 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 CloseApplications=yes
 RestartApplications=no
-ChangesAssociations=no
+ChangesAssociations=yes
 ChangesEnvironment=no
 ; Deterministic file times inside the installer: the release commit's time, never the clock.
 TimeStampsInUTC=yes
@@ -111,6 +111,11 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
 ; install's list in place, so the next run still knows which files to clean up (CurStepChanged).
 Source: "{#PackageDir}\*"; DestDir: "{app}"; Excludes: "\SHA256SUMS.txt"; Flags: recursesubdirs createallsubdirs ignoreversion touch
 Source: "{#PackageDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion touch
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\nakagawa"; ValueType: string; ValueData: "URL:Nakagawa invite"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\nakagawa"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\nakagawa\shell\open\command"; ValueType: string; ValueData: """{app}\bin\{#AppExe}"" --invite ""%1"""
 
 [Icons]
 Name: "{userprograms}\{#ShortcutName}"; Filename: "{app}\bin\{#AppExe}"; WorkingDir: "{app}\bin"; AppUserModelID: "{#AppUserModelID}"

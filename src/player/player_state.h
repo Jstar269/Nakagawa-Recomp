@@ -17,6 +17,7 @@
 #include "nk_psp_psar_fonts.h"
 #include "nk_nickname.h"
 #include "nk_adhoc_relay.h"
+#include "nk_invite.h"
 #include "nk_adhoc_lan_host.h"
 #include "nk_shared_helpers.h"
 #include "input_settings.h"
@@ -2115,6 +2116,13 @@ struct PlayerApp {
        that launch alone (player_app_launch_begin), whether it starts or not. A new request clears
        it, and so does the event loop when it drops the request without a launch. */
     char launch_without_pack[PLAYER_DISC_ID_KEY_LEN];
+    struct {
+        bool open, first, copying, register_links;
+        const char *problem;
+        NkInvite link;
+        char title[NK_MAX_TITLE_LEN];
+    } invite;
+    NkInvite launch_invite; /* consumed or discarded with launch_online */
     /* Play online (#5842): this launch starts the original game, taken like
        launch_without_pack. started_online keeps it for the latest launch, so an error card's
        Restart game starts the same thing. */
@@ -4553,6 +4561,7 @@ typedef struct {
     bool has_package_root;
     NkLaunchEnhancementSources enhancement_sources;
     PlayerSettings settings;
+    char invite_build[17];
     bool launch_headless;
     uint32_t headless_accept_presented_frames;
     /* --cheats or --cheats-file for this session (#2639), and the file it named, if any. */
@@ -5948,6 +5957,9 @@ PlayerPlayOnline player_app_play_online_offer(const PlayerApp *app, int game_ind
    with Ace as Enhanced, for this launch only. Without that package it is built, as BUILD GAME
    builds one. False when nothing was done. */
 bool player_app_play_online(PlayerApp *app, int game_index);
+void player_app_invite(PlayerApp *app, const char *text);
+void player_app_copy_invite(PlayerApp *app, bool home);
+bool player_app_accept_invite(PlayerApp *app);
 /* `settings` for such a start: cheats off, and the title's Ace mode as Enhanced, which keeps
    every presentation part. */
 void player_settings_original_game(PlayerSettings *settings, const char *disc_id);

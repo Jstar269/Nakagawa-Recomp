@@ -110,6 +110,12 @@ void player_host_set_window_icon(SDL_Window *window);
 void player_host_set_app_identity(void);
 /* Notify LauncherActivity on SDL's thread. */
 void player_host_startup(const char *stage);
+bool player_host_can_register_invites(void);
+bool player_host_handles_invites(void);
+const char *player_host_register_invites(bool enable);
+bool player_host_invite_forward(const char *root, const char *text);
+bool player_host_invite_take(char *text, bool busy);
+void player_host_invite_close(void);
 
 /* Windows.Gaming.Input's complete list of hardware IDs, or zero if unavailable,
  * incomplete or too large. Read and close it on the event loop's thread (#4312). */

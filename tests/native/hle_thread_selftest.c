@@ -18907,12 +18907,16 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
     /* The next room, in the same session. */
     expect(adh(ADH_NID_CREATE, adh_name(0, "NKLOOP02"), 0u, 0u) == 0u, "adhoc loopnet: Create of the next group starts");
     adh_p2_wait_state(cpu, 1u, 4u);
+    /* The lobby CONNECT_BSSID answer, hle_network.c. A group can fill all eight bytes. */
+    expect(sr_net_room_group() && !memcmp(sr_net_room_group(), "NKLOOP02", 8),
+           "invite names the new group");
     expect(adh_state() == 1u && sr_net_in_room() && !sr_net_rooms_over(), "adhoc loopnet: the game is in the next room");
     adh_p2_ask_for_menu(cpu, 1, "leaves a game in its next room running");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
            "adhoc loopnet: AdhocctlTerm + NetTerm succeed");
     expect(!sr_hle_net_online_session() && sr_net_rooms_over(),
            "adhoc loopnet: Term ends the online session, and no room can follow (#5865, #5853)");
+    expect(!sr_net_room_group(), "no invite after Term");
     s_adh_p2_loop_done = 1;
 }
 
@@ -113901,6 +113905,17 @@ static int hle_selftest_main(int argc, char **argv) {
         test_net_inet_lifecycle_without_network(0);
         test_net_offline_utilities();
         fprintf(stderr, "inet-offline: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--invite") == 0) {
+        expect(!sr_net_room_group(), "no invite at startup");
+        test_route_sample_reads_vram_not_the_ge_status_port();
+        test_edram_image_reads_vram_not_the_ge_status_port();
+        test_sas_core_mix_preserves_caller_pcm();
+        test_adhocctl_switch_off();
+        test_adhoc_online_loopnet_e2e();
+        fprintf(stderr, "invite: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
     }

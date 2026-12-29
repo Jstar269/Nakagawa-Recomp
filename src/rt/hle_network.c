@@ -2102,6 +2102,9 @@ int sr_net_refuses_during_session(const char *what) {
 
 /* recomp.h. adhocctl_set_lobby_group is the one place that changes it. */
 int sr_net_in_room(void) { return s_adhocctl.lobby_group; }
+const uint8_t *sr_net_room_group(void) {
+    return sr_net_in_room() && s_adhocctl.state == 1 ? s_adhocctl.group : NULL;
+}
 
 /* recomp.h. A lost lobby leaves the session open, but nothing joins a room until the next Init. */
 int sr_net_rooms_over(void) { return !s_adhocctl.online_active || s_adhocctl.lobby_lost; }

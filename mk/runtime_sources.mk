@@ -146,6 +146,7 @@ RT_SRCS    := src/rt/recomp.c \
               $(HLE_SRCS) $(MUSIC_SRCS) src/rt/audio_resample.c src/rt/flash0_font.c \
               src/rt/mp3_bridge.c src/rt/nk_jpeg.c \
               src/core/nk_xb.c \
+              src/core/nk_invite.c \
               src/core/nk_adhoc_relay.c \
               src/core/nk_adhoc_net.c \
               src/core/nk_adhoc_relay_client.c \

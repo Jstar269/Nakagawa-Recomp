@@ -84,13 +84,21 @@ class InstallerScriptTests(unittest.TestCase):
         self.assertEqual(_directive(self.text, "DefaultDirName"), r"{autopf}\{#AppName}")
         self.assertIn("x64compatible", _directive(self.text, "ArchitecturesAllowed") or "")
 
-    def test_it_writes_nothing_all_users_and_no_registry_values_of_its_own(self):
+    def test_it_writes_nothing_all_users_and_only_the_user_invite_handler(self):
         lowered = _code(self.text).lower()
+        registry = lowered.split("[registry]")[1].split("[icons]")[0].strip().splitlines()
+        self.assertEqual(len(registry), 3)
+        for row in registry:
+            self.assertTrue(row.startswith(r'root: hkcu; subkey: "software\classes\nakagawa'))
+        self.assertIn("uninsdeletekey", registry[0])
+        self.assertIn('"url protocol"', registry[1])
+        self.assertIn(r'""{app}\bin\{#appexe}"" --invite ""%1""', registry[2])
+        lowered = lowered.replace("[registry]", "", 1)
         for forbidden in ("hklm", "{commonpf", "{commonappdata}", "{commondesktop", "{commonprograms",
                           "{sys}", "{win}", "{cf", "[registry]", "[ini]", "[services]", "{pf}", "{pf32}", "{pf64}"):
             self.assertNotIn(forbidden, lowered, forbidden)
         self.assertEqual(_directive(self.text, "ChangesEnvironment"), "no")
-        self.assertEqual(_directive(self.text, "ChangesAssociations"), "no")
+        self.assertEqual(_directive(self.text, "ChangesAssociations"), "yes")
 
     def test_it_uses_no_network(self):
         self.assertEqual(verify_installer.egress_findings(_code(self.text)), [])

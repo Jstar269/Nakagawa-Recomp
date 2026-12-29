@@ -11,6 +11,7 @@
  * network. MACs, names and IDs are synthetic. */
 
 #include "nk_adhoc_relay.h"
+#include "nk_invite.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -651,7 +652,74 @@ static void test_own_server_forms_and_reasons(void) {
           "NULL and a 128-byte host are refused, the long one as too long");
 }
 
+/* Launcher protocol #5830. The ID and group widths and build tag come from
+ * nk_adhoc_relay.h and docs/ONLINE_FEATURES.md, Same game in a room. */
+static void test_invite(void) {
+    static const char good[] = "nakagawa://invite/v1?disc=ULUS12345&build=0123456789abcdef"
+                               "&server=socom.cc&room=ABC&from=A%20B";
+    static const char *bad[] = {
+        "--launch", "\" --launch", "a b", "a\nb", "nakagawa://invite/v2?",
+        "&server=user:password@host", "&server=example.org:65536", "&server=x:0",
+        "&server=x:01", "&server=x:27312", "&server=X", "&home=127.0.0.1",
+        "&home=8.8.8.8", "&home=192.168.1.2/24", "&room=123456789", "&room=../",
+        "&from=%", "&from=%0", "&from=%00", "&from=%0A", "&from=%7F", "&from=%C2%80",
+        "&from=%E2%80%AE", "&from=%D8%9C", "&from=%E2%81%A6", "&from=%FF",
+        "&from=%41", "&from=%2F", "&from=A&from=B", "&extra=y", "&from=a b",
+        "&from=123456789012345678901234567890123"
+    };
+    NkInvite in;
+    char link[NK_INVITE_CAP], out[NK_INVITE_CAP];
+    CHECK(!nk_invite_parse(good, &in) && !strcmp(in.sender, "A B"), "decode");
+    CHECK(!nk_invite_write(&in, out) && !strcmp(out, good), "encode");
+    for (size_t cut = 0; cut < sizeof(good) - 1; ++cut) {
+        memcpy(link, good, cut);
+        link[cut] = 0;
+        /* The sender is optional. Even an empty one keeps its field. */
+        if (cut < (size_t)(strstr(good, "&from=") - good) + strlen("&from="))
+            CHECK(nk_invite_parse(link, &in), "short invite %zu", cut);
+    }
+    in.disc[0] = '1';
+    CHECK(!strcmp(nk_invite_write(&in, out), "The disc ID is invalid."), "disc");
+    in.disc[0] = 'U';
+    in.build[15] = 0;
+    CHECK(!strcmp(nk_invite_write(&in, out), "The build ID is invalid."), "build");
+    CHECK(!nk_invite_parse(good, &in), "restore");
+    in.home = true;
+    strcpy(in.server, "192.168.1.2");
+    strcpy(in.sender, "Zo\xc3\xab");
+    CHECK(!nk_invite_write(&in, out) && strstr(out, "&home=192.168.1.2&room=ABC&from=Zo%C3%AB")
+          && !nk_invite_parse(out, &in) && in.home, "home and UTF-8");
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        const char *start = good;
+        const char *end = "";
+        if (*bad[i] == '&') {
+            start = strstr(good, !strncmp(bad[i], "&room", 5) ? "&room" :
+                                 !strncmp(bad[i], "&from", 5) ? "&from" : "&server");
+            end = strstr(start + 1, "&");
+        }
+        snprintf(link, sizeof(link), "%.*s%s%s", (int)(start - good), good, bad[i], end ? end : "");
+        CHECK(nk_invite_parse(link, &in), "refuse %zu", i);
+    }
+    static char huge[1024 * 1024 + 1];
+    memset(huge, 'x', sizeof(huge) - 1);
+    CHECK(nk_invite_parse(huge, &in), "too long");
+    unsigned seed = 1;
+    for (int i = 0; i < 1000000; ++i) {
+        memcpy(link, good, sizeof(good));
+        seed = seed * 1664525u + 1013904223u;
+        size_t n = i % 2 ? seed % sizeof(link) : 1;
+        for (size_t j = 0; j < n; ++j) {
+            seed = seed * 1664525u + 1013904223u;
+            link[i % 2 ? j : seed % sizeof(good)] = (char)(seed >> 24);
+        }
+        link[i % 2 ? n : sizeof(good)] = 0;
+        if (!nk_invite_parse(link, &in))
+            CHECK(!nk_invite_write(&in, out) && !strcmp(out, link), "unique spelling");
+    }
+}
+
 int main(void) {
+    test_invite();
     test_sizes();
     test_login();
     test_room_tag();

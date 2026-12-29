@@ -1111,6 +1111,32 @@ public class LauncherActivity extends SDLActivity {
         super.messageboxCreateAndShow(args);
     }
 
+    // One ASCII URL, never a file drop. NK_INVITE_CAP includes the final zero.
+    private static final int INVITE_CAP = 512;
+    private String invite;
+    private boolean askingInvite;
+
+    private synchronized void receiveInvite(Intent intent) {
+        if (intent == null || askingInvite || invite != null ||
+                !Intent.ACTION_VIEW.equals(intent.getAction()) || !"nakagawa".equals(intent.getScheme())) return;
+        String text = intent.getDataString();
+        invite = text != null && text.length() < INVITE_CAP && text.matches("[ -~]+") ? text : "";
+    }
+
+    public synchronized String takeInvite(boolean busy) {
+        String value = busy ? null : invite;
+        invite = null;
+        askingInvite = busy || value != null;
+        return value;
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        receiveInvite(intent);
+        intent.setData(null);
+        super.onNewIntent(intent);
+    }
+
     private UnpackPanel mUnpackPanel;
 
     @Override
@@ -1145,13 +1171,14 @@ public class LauncherActivity extends SDLActivity {
         // open it. A file comes in through the launcher's own pickers only (onActivityResult), so the
         // data is dropped first. SDL reads it nowhere else.
         Intent start = getIntent();
+        receiveInvite(start);
         if (start != null) start.setData(null);
         super.onCreate(savedInstanceState);
         String unpackFailure = NakagawaHost.bundledFilesError();
         if (unpackFailure != null && !mBrokenLibraries) showBundledFilesFailure(unpackFailure);
         if (!mBrokenLibraries) NakagawaHost.sendBackToSdl(this);
         // Before onResume, where SDL starts its thread and so main().
-        ToolchainArchive.Install install = NakagawaHost.startToolchain(this);
+        ToolchainArchive.Install install = invite == null ? NakagawaHost.startToolchain(this) : null;
         sToolchain = install;
         if (mBrokenLibraries || unpackFailure != null || install != null) {
             finishSplash();
