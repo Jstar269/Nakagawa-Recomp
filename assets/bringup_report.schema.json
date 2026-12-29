@@ -20,6 +20,7 @@
     "exit_classification"
   ],
   "properties": {
+    "seeded": { "type": "boolean" },
     "build_evidence": {
       "type": "object", "additionalProperties": false,
       "required": ["source_revision", "command", "title_id", "artifact_sha256", "compiler_identity", "compile_result"],

@@ -654,6 +654,34 @@ not matched yet. The list is derived from a title's code, so keep it with the ti
 build inputs and out of the repository. A changed list is not a Makefile prerequisite, so
 rebuild the title's `_recomp.c` after merging.
 
+**Learn from play (#4008).** On a PC, turn this on for one game under **Session recording**.
+It starts off. The game's `learn_from_play` switch lives in `library.json`. Each run writes only
+miss addresses and counts under `<user data>/cache/bringup/<DISC_ID>`. After exit the player
+renames `miss-*.part` to `miss-*.txt`. Steam and command-line launches end there.
+
+The launcher checks pending games in the background at startup and after play, one at a time.
+It takes over a leftover `.part` only once the game has released its locks. Starting a game or
+build or closing the launcher stops the check. Unchecked files wait for the next scan. At eight
+pending files per game, recording pauses. Each run has at most 2,048 addresses. The check refuses
+a run over 32 KiB or a merged list over 2 MiB or 65,536 addresses. Under the game's build lock,
+it merges finished runs into a sorted `seeds.txt` with one entry per address. The check runs
+offline. Nothing is sent. Code captures follow their separate rules below.
+
+The private `review.json` lists executable ranges, the analysis result for each address and the
+result for each capture. A known entry, an unaligned or out-of-range address, a continuation in
+another frame or code the emitter cannot translate earns no offer. A new entry that passes the
+checks or a new translatable capture sets the `rebuild` flag. Choose **REBUILD GAME** or **Add to
+queue** on the game page. Play stays available. A failed build keeps the previous verified package
+and the offer. A successful PC build clears the flag. Turning learning off stops recording and
+using the address list. Clearing the build cache removes the files and keeps the switch.
+Removing the game removes both.
+
+The cache key uses the sorted addresses and capture contents. The file names and run order do
+not enter it. In `build-report.json`, `cache.codegen_options` counts the inputs under `miss_seeds`
+and `code_captures`. For each present input kind, `coverage.static` counts applied, known and
+ignored entries. The private lists stay out of the package. The bring-up report's `seeded` flag
+says whether the package it launched used either input.
+
 **Seeds from an executable's symbols (#3912).** A few discs carry an executable with its symbol table.
 `miss_seeds.py symbols` adds that table's function symbols to a seed list and keeps the seeds the list
 already holds. The build takes and judges the list through `--miss-seeds` as above:
@@ -707,8 +735,8 @@ The player's launcher sets `SR_CODE_CAPTURE` for every title it starts, to the t
 `<user data>/cache/bringup/<DISC_ID>/captures` (created on launch, removed with the title's build
 cache). A value you set yourself is kept, and an empty one turns the capture off where the platform
 keeps empty variables. The player's BUILD GAME and REBUILD GAME (`nk_cli.py build-package`)
-translate every capture that folder holds, so a rebuild takes the call the last run stopped at
-(#4010). This translation in the player's build is Experimental: it is shown on synthetic captures
+try to translate each capture in that folder (#4010). The next run can take the call once
+instruction-cache maintenance binds a translation with matching words. This translation in the player's build is Experimental: it is shown on synthetic captures
 only, not yet measured on a retail title (#1933). Each capture must parse and carry the name the
 runtime gives its bytes. The build's preflight refuses a damaged or misnamed file as
 `PACKAGE_CODE_CAPTURE_INVALID` before anything is built, and the player shows the refusal on its

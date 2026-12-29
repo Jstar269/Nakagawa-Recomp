@@ -1805,9 +1805,16 @@ def package_codegen_user_args(environment: Mapping[str, str]) -> str:
     return _package_make_variable(environment, "CODEGEN_USER_ARGS")
 
 
+def capture_key(captures) -> str:
+    import code_capture
+
+    digests = [sha256_bytes(code_capture.capture_bytes(capture)) for capture in captures]
+    return f"--code-capture-sha256={_digest(digests)}"
+
+
 def code_capture_options(codegen_user_args: str, *, repository_root: Path) -> dict[str, str | int]:
-    """Project capture arguments onto content digests for the cache and package metadata."""
-    if "--code-capture" not in codegen_user_args:
+    """Project capture and seed arguments onto content digests for the cache and package metadata."""
+    if "--code-capture" not in codegen_user_args and "--miss-seeds" not in codegen_user_args:
         return {}
 
     import code_capture
@@ -1820,8 +1827,17 @@ def code_capture_options(codegen_user_args: str, *, repository_root: Path) -> di
 
     args: list[str] = []
     count = 0
+    options: dict[str, str | int] = {}
     try:
         for token in lexer:
+            if token == "--miss-seeds" or token.startswith("--miss-seeds="):
+                import miss_seeds
+
+                path = next(lexer) if token == "--miss-seeds" else token.partition("=")[2]
+                seeds = sorted(miss_seeds.read_seed_file(repository_root / path).seeds)
+                options["miss_seeds"] = len(seeds)
+                args.append(f"--miss-seeds-sha256={_digest(seeds)}")
+                continue
             if token == "--code-capture":
                 capture_path = next(lexer)
             elif token.startswith("--code-capture="):
@@ -1832,15 +1848,16 @@ def code_capture_options(codegen_user_args: str, *, repository_root: Path) -> di
             if not capture_path or capture_path.startswith("--"):
                 raise ValueError("missing capture path")
             captures = code_capture.read_captures([repository_root / capture_path])
-            digests = [sha256_bytes(code_capture.capture_bytes(capture)) for capture in captures]
-            args.append(f"--code-capture-sha256={_digest(digests)}")
+            args.append(capture_key(captures))
             count += 1
     except (OSError, ValueError, StopIteration) as exc:
         raise CodeCaptureCacheError("Could not read a code capture named in the build options.") from exc
 
-    if not count:
-        return {}
-    return {"codegen_user_args": shlex.join(args), "code_captures": count}
+    if count:
+        options["code_captures"] = count
+    if options:
+        options["codegen_user_args"] = shlex.join(args)
+    return options
 
 
 def explicit_symbol_map_path(environment: Mapping[str, str]) -> Path | None:

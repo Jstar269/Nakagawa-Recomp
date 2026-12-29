@@ -158,6 +158,7 @@ typedef enum {
     PLAYER_UI_ACTION_REPORT_PROBLEM,   /* the title page's Report a problem */
     PLAYER_UI_ACTION_CHECK_INPUT_AGAIN, /* the title page checks its files again (#308) */
     PLAYER_UI_ACTION_TOGGLE_60FPS,     /* the title page's 60 FPS game logic switch */
+    PLAYER_UI_ACTION_TOGGLE_LEARN,
     PLAYER_UI_ACTION_TOGGLE_RECORD_NEXT, /* the title page's Record the next session (#4969) */
     PLAYER_UI_ACTION_CYCLE_PLAY_MODE,  /* the title page's play mode: library default,
                                           Authentic, Enhanced, Ace (#2055) */
@@ -1743,6 +1744,7 @@ typedef struct {
        is on ("Cheats (2 on)"); NULL reads "Cheats". */
     bool cheats_shown;
     const char *cheats_label;
+    bool learning, play_offer;
     /* Session recording (#4969): the card is there for a game with a disc ID on a PC. The switch
        is off while a game starts or runs. `record_space` is the space free for the recording while
        the switch is on, NULL when it is off or cannot be measured. `record_line` is what became of
@@ -1882,6 +1884,7 @@ enum {
     PLAYER_UI_ID_STEAM_ART_ROW_BASE = 0x44A0u,      /* + a game's or a picture's row */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
     PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
+    PLAYER_UI_ID_TITLE_LEARN = 0x2028u,
     PLAYER_UI_ID_TITLE_RECORD = 0x2026u,            /* Record the next session (#4969) */
     PLAYER_UI_ID_TITLE_CHOOSE_INPUT = 0x2027u,      /* Choose files (#4871) */
     PLAYER_UI_ID_TITLE_PLAY_ONLINE = 0x2031u,       /* Play online (#5842) */

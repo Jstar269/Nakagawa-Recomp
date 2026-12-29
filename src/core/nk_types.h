@@ -99,6 +99,7 @@ typedef struct {
     uint64_t iso_size_bytes;
     NkGameSupportStatus status;
     bool is_experimental;
+    bool learn_from_play;
     uint32_t executable_eboot_kind;
     uint32_t executable_boot_kind;
     uint32_t executable_selection;

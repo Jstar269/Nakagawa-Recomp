@@ -17655,6 +17655,17 @@ static void test_screen_actions(void) {
     /* Session recording (#4969): the switch asks for its change, and does nothing while the game
        starts or runs. */
     detail.record_shown = detail.record_enabled = true;
+    detail.play_offer = true;
+    action = activate_title_button(PLAYER_UI_ID_TITLE_REBUILD, &detail);
+    CHECK(action.kind == PLAYER_UI_ACTION_PRIMARY && action.primary == PLAYER_UI_PRIMARY_BUILD,
+          "a discovery uses the usual build without replacing Play");
+    action = activate_title_button(PLAYER_UI_ID_TITLE_QUEUE, &detail);
+    CHECK(action.kind == PLAYER_UI_ACTION_QUEUE && (int)action.primary == PLAYER_UI_QUEUE_ADD,
+          "a discovery can wait in the queue");
+    detail.play_offer = false;
+    action = activate_title_button(PLAYER_UI_ID_TITLE_LEARN, &detail);
+    CHECK(action.kind == PLAYER_UI_ACTION_TOGGLE_LEARN && action.title_index == 0u,
+          "Learn from play asks to change only this game");
     action = activate_title_button(PLAYER_UI_ID_TITLE_RECORD, &detail);
     CHECK(action.kind == PLAYER_UI_ACTION_TOGGLE_RECORD_NEXT && action.title_index == 0u,
           "Record the next session asks to change that game's switch");

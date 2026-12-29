@@ -5329,6 +5329,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop("CODEGEN_USER_ARGS", None)
+        self.entry = {}
 
     def _build(self, **extra: Any) -> dict[str, Any]:
         import argparse
@@ -5341,6 +5342,7 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         def preflight(st: Any) -> None:
             # The real preflight's last check (_package_preflight); the rest needs a disc image.
             st.code_captures = nk_cli._package_code_captures(st, user_root)
+            st.entry = self.entry
             st.user_root = user_root
 
         def cache_check(st: Any) -> int:
@@ -5377,6 +5379,64 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
     @staticmethod
     def _codegen_args(paths: list[Path]) -> str:
         return " ".join(f"--code-capture={path.as_posix()}" for path in paths)
+
+    def test_play_seeds_are_private_sorted_and_opt_in(self):
+        folder = self.folder.parent
+        folder.mkdir(parents=True)
+        run = folder / "miss-1.txt"
+        run.write_text("0x10028\n0x10000\n0x10028\n")
+        self.assertIsNone(self._build()["user_args"])
+        self.entry["learn_from_play"] = True
+        first = self._build()
+        self.assertIn("--miss-seeds=", first["user_args"])
+        self.assertEqual(first["options"]["miss_seeds"], 2)
+        self.assertNotIn(str(folder), str(first["options"]))
+        run.write_text("0x10000\n")
+        self.assertEqual(self._build()["options"], first["options"])
+        run.write_text("0x10004\n")
+        self.assertNotEqual(self._build()["options"], first["options"])
+        run.write_text("broken\n")
+        self.assertEqual(self._build()["cache_checks"], 0)
+        run.write_text("# miss_targets=2 entry_points_overflow=0\n0x10000\n")
+        self.assertEqual(self._build()["cache_checks"], 0)
+        self.assertTrue(run.exists())
+        run.write_bytes(b" " * 32769)
+        self.assertEqual(self._build()["cache_checks"], 0)
+        self.entry["learn_from_play"] = False
+        self.assertIsNone(self._build()["user_args"])
+
+    def test_only_new_proved_entries_offer_a_rebuild(self):
+        # The frame and closure contract of docs/DEBUGGING.md, on our synthetic ELF.
+        from test_miss_seeds import ENTRY, TARGET, WORDS, _synthetic_elf
+
+        folder = self.folder.parent
+        folder.mkdir(parents=True)
+        self.entry["learn_from_play"] = True
+        cache = self.user_root / "cache" / "packages" / self.DISC
+        cache.mkdir(parents=True)
+        (cache / "manifest.json").write_text(json.dumps({"executable": {"base": ENTRY}}))
+        (cache / "selected.elf").write_bytes(_synthetic_elf(WORDS, ENTRY))
+        run = folder / "miss-1.txt"
+        bad = _write_synthetic_capture(self.folder, 0x08A10000, (0x4C000000, 0))
+        run.write_text("0x10000\n0x10014\n0x10029\n0x20000\n")
+        nk_cli._review_play(self.user_root, self.DISC)
+        self.assertFalse((folder / "rebuild").exists())
+        run.write_text(f"0x{TARGET:x}\n")
+        nk_cli._review_play(self.user_root, self.DISC)
+        self.assertTrue((folder / "rebuild").is_file())
+        evidence = json.loads((folder / "review.json").read_bytes())
+        self.assertEqual(evidence["code_captures"][bad.name], "no-translation")
+        self.assertEqual(evidence["executable_ranges"], [[ENTRY, ENTRY + 4 * len(WORDS)]])
+        review = evidence["miss_seeds"]
+        self.assertEqual(review["0x00010000"], "known")
+        self.assertIn("not-callable", review["0x00010014"])
+        self.assertEqual(review["0x00010029"], "unaligned")
+        self.assertEqual(review["0x00020000"], "outside-executable-ranges")
+        self.assertEqual(review["0x00010028"], "applied")
+        self.assertEqual(self._build()["status"], 0)
+        run.write_text(f"0x{TARGET:x}\n")
+        nk_cli._review_play(self.user_root, self.DISC)
+        self.assertFalse((folder / "rebuild").exists())
 
     def test_build_package_translates_the_titles_recorded_captures_in_name_order(self) -> None:
         later = _write_synthetic_capture(self.folder, 0x08A20000, (0x03E00008, 0))

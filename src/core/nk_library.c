@@ -376,6 +376,7 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
         write_json_string_field(f, "title_id", g->title_id);
         fprintf(f, "      \"iso_size_bytes\": %llu,\n", (unsigned long long)g->iso_size_bytes);
         fprintf(f, "      \"status\": %d,\n", (int)g->status);
+        if (g->learn_from_play) fprintf(f, "      \"learn_from_play\": true,\n");
         fprintf(f, "      \"is_experimental\": %s,\n", g->is_experimental ? "true" : "false");
         fprintf(f, "      \"executable_eboot_kind\": %u,\n", (unsigned)g->executable_eboot_kind);
         fprintf(f, "      \"executable_boot_kind\": %u,\n", (unsigned)g->executable_boot_kind);
@@ -799,7 +800,8 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                     next_p = parse_bool_val(p, &entry.is_prepared);
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
-                } else if (strcmp(key, "is_experimental") == 0 ||
+                } else if (strcmp(key, "learn_from_play") == 0 ||
+                           strcmp(key, "is_experimental") == 0 ||
                            strcmp(key, "executable_boot_fallback") == 0) {
                     bool value;
                     next_p = parse_bool_val(p, &value);
@@ -807,6 +809,8 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                     p = next_p;
                     if (strcmp(key, "is_experimental") == 0) {
                         entry.is_experimental = value;
+                    } else if (strcmp(key, "learn_from_play") == 0) {
+                        entry.learn_from_play = value;
                     } else {
                         entry.executable_boot_fallback = value;
                     }

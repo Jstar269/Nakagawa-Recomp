@@ -5573,14 +5573,137 @@ def _build_package(args: argparse.Namespace, stage_observer,
         return exc.status if isinstance(exc, PackageBuildError) else 1
 
 
+def _play_seeds(folder: Path, review=None) -> Path | None:
+    """Under the title build lock, keep runs pending until the check finishes."""
+    import miss_seeds
+
+    path = folder / "seeds.txt"
+    runs = []
+    for run in folder.glob("miss-*.txt"):
+        if len(runs) >= 8:
+            raise PackageBuildError("Too many code path lists.")
+        runs.append(run)
+    for item in [path, *runs]:
+        if item.is_symlink() or (item.exists() and not item.is_file()):
+            raise PackageBuildError("The code path list must be a regular file.")
+        if item.exists() and item.stat().st_size > (2097152 if item == path else 32768):
+            raise PackageBuildError("The code path list is too large.")
+
+    def read_run(run):
+        text = run.read_text(encoding="ascii")
+        found = miss_seeds.parse_seed_text(text)
+        count = re.search(r"^# miss_targets=(\d+) ", text, re.MULTILINE)
+        if not text.endswith("\n") or (count and int(count[1]) != len(found.seeds)):
+            raise PackageBuildError("The code path list is incomplete.")
+        return found
+
+    try:
+        old = miss_seeds.read_seed_file(path) if path.exists() else miss_seeds.SeedFile()
+        seeds, added, _, overflow = miss_seeds.merge(old, map(read_run, sorted(runs)), "play")
+    except (UnicodeError, miss_seeds.SeedFileError) as exc:
+        raise PackageBuildError("Could not read the saved code addresses.") from exc
+    if len(seeds) > 65536:
+        raise PackageBuildError("The code path list is full.")
+    if review:
+        review(set(seeds), set(added))
+    if runs:
+        if added or overflow != old.overflow:
+            _write_private_file(path, miss_seeds.format_seed_file(seeds, overflow).encode("ascii"))
+        for run in runs:
+            run.unlink()
+    return path if seeds else None
+
+
+def _review_play(root: Path, disc: str) -> None:
+    folder = _require_package_directory(root, bringup_capture_dir(root, disc).parent, "Play cache")
+    _play_seeds(folder, lambda seeds, added: _check_play(root, disc, folder, seeds, added))
+
+
+def _check_play(root: Path, disc: str, folder: Path, seeds: set[int], added: set[int]) -> None:
+    """Compare new observations with the emitter without changing the package."""
+    import analyze
+    import code_capture
+    import codegen
+
+    captures = code_capture.read_captures(title_code_captures(root, disc))
+    installed = root / "packages" / disc / "package.json"
+    built = ""
+    if installed.is_file():
+        options = package_cache.read_bounded_json(installed).get("cache", {}).get("codegen_options", {})
+        built = options.get("codegen_user_args", "")
+    new = {c.source for c in captures if package_cache.capture_key([c]) not in built.split()}
+    if not added and not new:
+        return
+    cache = _require_package_directory(root, root / "cache" / "packages" / disc, "Package cache")
+    manifest = package_cache.read_bounded_json(cache / "manifest.json")
+    profile = manifest.get("codegen_profile", "none")
+    useful = False
+    outcomes = {}
+    ranges = []
+    if seeds:
+        exe = manifest["executable"]
+        elf = analyze.Elf(cache / "selected.elf", base=exe["base"])
+        spans = [(s["start"], s["end"]) for s in exe.get("extra_executable_spans", [])]
+        report: dict = {}
+        _, ranges = analyze.analyze(
+            elf, extra_spans=spans, seeds=seeds,
+            report=report, seed_check=codegen.emitter_seed_check(elf, profile))
+        outcomes = report["miss_seeds"]
+        useful = any(outcomes[a] == analyze.SEED_APPLIED for a in added)
+    targets = {c.source: c.target for c in captures}
+    recorded = {}
+    for i, image in enumerate(code_capture.group_captures(captures)):
+        module = codegen.translate_code_capture(i, image, profile=profile)
+        if isinstance(module, int):
+            raise PackageBuildError("Could not check the recorded code.")
+        status = codegen.capture_outcomes(image, module)
+        for name in image.sources:
+            recorded[name] = status[targets[name]]
+            if name in new and recorded[name] == "applied":
+                useful = True
+    review = {"miss_seeds": {f"0x{a:08x}": status for a, status in outcomes.items()},
+              "executable_ranges": ranges, "code_captures": recorded}
+    _write_private_file(folder / "review.json", json.dumps(review, sort_keys=True).encode("ascii"))
+    if useful:
+        _write_private_file(folder / "rebuild", b"")
+
+
+def cmd_review_play(args: argparse.Namespace) -> int:
+    import title_codegen_plan
+
+    root = _user_data_root(args.user_data_root)
+    disc = args.disc_id.upper()
+    try:
+        if not re.fullmatch(r"[A-Z]{4}[0-9]{5}", disc):
+            raise ValueError("Invalid disc ID.")
+        with _package_build_lock(root, disc) as acquired:
+            if not acquired:
+                raise PackageBuildError(PACKAGE_BUILD_LOCKED_MESSAGE.format(disc_id=disc))
+            if _load_library_entry(root, disc, args.iso_path).get("learn_from_play") is True:
+                _review_play(root, disc)
+    except (OSError, ValueError, KeyError, title_codegen_plan.PackageRouteError) as exc:
+        print(f"Could not check new code paths: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _run_package_stages(st: Any) -> int:
     """The stages of one package build, in order; the first that finishes the build returns."""
     _package_preflight(st)
+    seeds = None
+    folder = None
+    if (st.entry or {}).get("learn_from_play") is True:
+        folder = _require_package_directory(st.user_root, bringup_capture_dir(st.user_root, st.disc_id).parent,
+                                            "Play cache")
+        seeds = _play_seeds(folder)
     with _stopped_work_folders_removed(st.user_root):
         _package_extract(st)
         _package_identity(st)
-        with _code_captures_in_codegen_args(st.code_captures):
-            return _run_package_build_stages(st)
+        with _code_captures_in_codegen_args(st.code_captures, seeds):
+            status = _run_package_build_stages(st)
+        if status == 0 and _package_target(st.args) == "host" and folder is not None:
+            (folder / "rebuild").unlink(missing_ok=True)
+        return status
 
 
 def _package_code_captures(st: Any, user_root: Path) -> list[Path]:
@@ -8656,6 +8779,8 @@ def _bringup_launch(st):
     package_dir = user_root / "packages" / metadata.disc_id.upper()
     try:
         package = json.loads((package_dir / "package.json").read_text(encoding="utf-8"))
+        options = package.get("cache", {}).get("codegen_options", {})
+        report["seeded"] = bool(options.get("miss_seeds") or options.get("code_captures"))
         executable = _package_executable_path(package_dir, package["executable"]["path"])
         if not executable.is_file():
             raise PackageBuildError("The generated package executable is missing.")
@@ -9049,20 +9174,25 @@ def title_code_captures(user_root: Path, disc_id: str) -> list[Path]:
 
 
 @contextlib.contextmanager
-def _code_captures_in_codegen_args(captures: list[Path]):
-    """Translate ``captures`` in the package build: each one is a ``--code-capture`` codegen
-    option in CODEGEN_USER_ARGS, the codegen argument route every package build reads and its
-    cache key names. Each file is named, not the folder, so the key changes with the set of
-    captures (a capture's name carries its target and a hash of its bytes) and a build of a
-    larger set is never served from the cache of a smaller one. A name with a space is quoted
-    for the recipe's shell. A value the caller set is kept, and it is restored afterwards."""
-    if not captures:
+def _code_captures_in_codegen_args(captures: list[Path], seeds: Path | None = None):
+    """Pass private files to codegen. The cache key uses their contents.
+    Quote spaces for Make and restore the caller's options after the build."""
+    if not captures and not seeds:
         yield
         return
     previous = os.environ.get("CODEGEN_USER_ARGS")
     names = [path.as_posix() for path in captures]
     added = " ".join(f'--code-capture="{name}"' if " " in name else f"--code-capture={name}"
                      for name in names)
+    if seeds:
+        import title_codegen_plan
+
+        try:
+            name = _bringup_make_safe_captures([seeds])[0].as_posix()
+        except title_codegen_plan.PackageRouteError as exc:
+            raise PackageBuildError(f"{exc.code}: {exc}") from exc
+        option = f'--miss-seeds="{name}"' if " " in name else f"--miss-seeds={name}"
+        added = f"{added} {option}" if added else option
     os.environ["CODEGEN_USER_ARGS"] = f"{previous} {added}" if previous else added
     try:
         yield
@@ -9388,6 +9518,12 @@ def main() -> int:
     p_launch.add_argument("--user-data-root", type=Path,
                           help="Override player per-user data directory (the imported fonts live under it)")
     p_launch.set_defaults(func=cmd_launch)
+
+    review = subparsers.add_parser("review-play", help="Check new code paths without rebuilding")
+    review.add_argument("disc_id", help="The PSP disc ID of the game you played")
+    review.add_argument("--user-data-root", type=Path, required=True, help="The player data folder")
+    review.add_argument("--iso-path", type=Path, help="The game image in the library")
+    review.set_defaults(func=cmd_review_play)
 
     p_build = subparsers.add_parser(
         "build-package", help="Build the generated runtime package for a library disc ID"
