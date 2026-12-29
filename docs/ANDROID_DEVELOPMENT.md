@@ -1504,7 +1504,8 @@ checks the list below, where each one is asked for, and what a refusal leaves wo
 
 | Permission | What uses it | When Android asks | If it is refused |
 | --- | --- | --- | --- |
-| `INTERNET` | Online play ([above](#online-play-experimental)) and Local play | Never: granted at install | Not applicable |
+| `INTERNET` | Online play ([above](#online-play-experimental)), Local play, and the launcher's own requests: the update check and download, news, cover art and the cheat database | Never: granted at install | Not applicable |
+| `REQUEST_INSTALL_PACKAGES` | **Settings > Updates**: **Install** hands the checked download to Android's installer (`AppUpdate`) | At the first **Install**, on Android's own page for apps that may install others | The update isn't installed. The download stays, and the page says what to do |
 | `ACCESS_NETWORK_STATE` | **Settings > Updates**: whether the connection may charge for data (`AppUpdate.connectionMayCharge`), so **Download** asks first there | Never: granted at install | Not applicable; when Android can't say, **Download** asks |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `BuildService`, while a package build runs on the device | Never: granted at install | Not applicable |
 | `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when a build on the device starts (not on its later progress) | The build runs as before; Android lists the service in its task manager instead of showing the notification |
@@ -1556,9 +1557,8 @@ behind a VPN can have such an address too. Android doesn't block that connection
 launcher asks there as well and says only that Online play *may* not reach the server.
 
 The launcher's own requests, the update check, news, cover art and the cheat database among them, go over the system's
-HTTPS client (`HttpsGet`), each only once the player chooses it or turned it on. The update check's install permission
-(`REQUEST_INSTALL_PACKAGES`, asked for only when the player presses Install) is part of
-[#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102). Vibration and Wi-Fi multicast, which #5103 also
+HTTPS client (`HttpsGet`), each only once the player chooses it or turned it on
+([#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102)). Vibration and Wi-Fi multicast, which #5103 also
 names, are not declared: nothing uses them yet, and vibration belongs with a rumble feature, which no platform has.
 
 ## What the device and the stores read

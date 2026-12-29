@@ -28279,11 +28279,6 @@ static void test_update_page_linux_words(void) {
           "Windows: the downloaded text is unchanged");
 }
 
-/* #4583: a portable copy keeps its data in bin\data beside it, and a copy started with
-   --user-data-root in that folder; the new version's own folder has neither. Before and
-   after Install the page names the data folder and the step to take, and never says the
-   data carries over. The per-user copy's text is unchanged. The checks look for single
-   words: the text wraps, and each line is a run of its own. */
 static void test_android_update_retry_card(void) {
     /* `end`: the message's own last words, so none of it was cut off. */
     static const struct {
@@ -28540,6 +28535,11 @@ static void test_android_refused_install_offers_release_page(void) {
     }
 }
 
+/* #4583: a portable copy keeps its data in bin\data beside it, and a copy started with
+   --user-data-root in that folder; the new version's own folder has neither. Before and
+   after Install the page names the data folder and the step to take, and never says the
+   data carries over. The per-user copy's text is unchanged. The checks look for single
+   words: the text wraps, and each line is a run of its own. */
 static void test_update_page_names_the_data_that_stays(void) {
     static char dump[CASE_DUMP_CAP];
     static const char folder[] = "E:/Games/nakagawa_recomp-0.0.6-windows-x64";
