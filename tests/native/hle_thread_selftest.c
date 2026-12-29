@@ -26599,7 +26599,8 @@ static void test_utility_dialog_single_slot(void) {
         expect(utility_poll_to_finished(&cpu, dialogs[i].update, dialogs[i].status), what);
         /* The zeroed block asks for action 0, an access point connection. With no infrastructure
          * network behind it, netconf must not finish with result 0, which a caller reads as a
-         * connection that was made (audit 2026-11-17): it finishes CANCEL (1). */
+         * connection that was made (audit 2026-11-17): it finishes CANCEL (1), as a PSP's did when
+         * the person pressed Circle (PSP-HLE-UTILITY-DIALOG-003, 2026-12-01). */
         expect(MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
                "sceUtilityNetconf with no network finishes CANCEL, not 0 (connected)");
         expect(utility_call(&cpu, dialogs[i].shutdown, 0u) == 0u &&
@@ -26611,10 +26612,11 @@ static void test_utility_dialog_single_slot(void) {
 }
 
 /* ---- Game Sharing never reports a program sent (#3365). The dialog has no receiver to send to
- * and Nakagawa never shares anything built from a user's game (AGENTS.md section 5): it finishes
- * the way a person backing out does, CANCEL (1) in the common result word, never 0, and leaves
- * the sharing result word (+0x4c) as the game set it, since Hot Shots Tennis starts its disc file
- * transfer when that word reads 1. Before #3365 the dialog finished with 0. */
+ * and Nakagawa never shares anything built from a user's game (AGENTS.md section 5): it finishes as
+ * a PSP's did with no receiver, 0x80110703 in the common result word and in the sharing result word
+ * (+0x4c) (PSP-HLE-UTILITY-DIALOG-004, 2026-12-01, #1386), and writes neither before FINISHED. Hot
+ * Shots Tennis starts its disc file transfer when +0x4c reads 1. Before #3365 the dialog finished
+ * with 0; until #1386's run it finished CANCEL (1) and left +0x4c alone. */
 static void test_game_sharing_dialog_refused(void) {
     static const uint32_t sizes[] = {0x50u, 0x54u, 0x64u};
     CpuState cpu;
@@ -26624,12 +26626,16 @@ static void test_game_sharing_dialog_refused(void) {
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         utility_param_block(UTILITY_OTHER_PARAM_ADDR, sizes[i]);
         MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x4cu, UTILITY_RESULT_UNTOUCHED);
-        snprintf(what, sizeof(what), "sceUtilityGameSharing (0x%x block) finishes CANCEL (1), not 0 "
-                 "(sent), and leaves the sharing result word alone", (unsigned)sizes[i]);
+        MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x50u, UTILITY_RESULT_UNTOUCHED);
         expect(utility_call(&cpu, NID_SHARING_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
-                   utility_poll_to_finished(&cpu, NID_SHARING_DIALOG_UPDATE, NID_SHARING_DIALOG_STATUS) &&
-                   MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u &&
                    MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x4cu) == UTILITY_RESULT_UNTOUCHED,
+               "sceUtilityGameSharingInitStart leaves the sharing result word as the game set it");
+        snprintf(what, sizeof(what), "sceUtilityGameSharing (0x%x block) finishes with 0x80110703 in both "
+                 "result words, as a PSP with no receiver does", (unsigned)sizes[i]);
+        expect(utility_poll_to_finished(&cpu, NID_SHARING_DIALOG_UPDATE, NID_SHARING_DIALOG_STATUS) &&
+                   MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 0x80110703u &&
+                   MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x4cu) == 0x80110703u &&
+                   MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x50u) == UTILITY_RESULT_UNTOUCHED,
                what);
         expect(utility_call(&cpu, NID_SHARING_DIALOG_SHUTDOWN, 0u) == 0u &&
                    utility_status(&cpu, NID_SHARING_DIALOG_STATUS) == 4u &&
