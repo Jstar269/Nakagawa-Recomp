@@ -121,7 +121,10 @@ final class HttpsGet {
             mAnswer.get(waitMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             return false;
-        } catch (InterruptedException | ExecutionException | RuntimeException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            status = NO_ANSWER;
+        } catch (ExecutionException | RuntimeException e) {
             status = NO_ANSWER;
         }
         return true;
@@ -142,7 +145,10 @@ final class HttpsGet {
             return count;
         } catch (TimeoutException e) {
             return WAITING;
-        } catch (InterruptedException | ExecutionException | RuntimeException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return -1;
+        } catch (ExecutionException | RuntimeException e) {
             return -1;
         }
     }

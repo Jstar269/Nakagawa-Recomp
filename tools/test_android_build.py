@@ -6878,7 +6878,8 @@ public final class HttpsGetProbe {
     public static void main(String[] args) throws Exception {
         // args: url status location length body failConnect failRead readSize
         int[] opened = {0};
-        boolean cancel = args[7].equals("0");   // given up while the server is silent
+        boolean interrupt = args[7].equals("-1");   // the waiting thread is interrupted meanwhile
+        boolean cancel = interrupt || args[7].equals("0");   // given up while the server is silent
         HttpsGet get = HttpsGet.open(args[0], "NakagawaRecomp/Test", url -> {
             opened[0]++;
             Fake fake = new Fake(url, Integer.parseInt(args[1]), args[2].isEmpty() ? null : args[2],
@@ -6889,6 +6890,15 @@ public final class HttpsGetProbe {
         });
         if (cancel) {
             asked.await();
+            if (interrupt) {
+                Thread.currentThread().interrupt();
+                boolean answered = get.answered(10000);
+                System.out.println("answered=" + answered + " status=" + get.status
+                                   + " interrupted=" + Thread.interrupted());
+                Thread.currentThread().interrupt();
+                int count = get.read(new byte[8], 8, 10000);
+                System.out.println("read=" + count + " interrupted=" + Thread.interrupted());
+            }
             get.close();
             ended();
             for (Thread thread : Thread.getAllStackTraces().keySet()) {
@@ -7542,6 +7552,12 @@ class AndroidHttpsGetTests(unittest.TestCase):
         free before disconnect() is back. Failing before: it disconnected the same connection too."""
         out = self._get("https://api.github.com/r", read_size=0)
         self.assertEqual(out.count("disconnect"), 1, out)
+
+    def test_an_interrupted_wait_keeps_the_threads_mark(self) -> None:
+        """A wait that an interrupt ends still counts as no answer or a failed read, and the thread
+        stays marked as interrupted (#5211). Failing before: both waits took the mark away."""
+        out = self._get("https://api.github.com/r", read_size=-1)
+        self.assertEqual(out[:2], ["answered=true status=-1 interrupted=true", "read=-1 interrupted=true"])
 
     def test_only_https_is_asked_for(self) -> None:
         for url in ("http://api.github.com/r", "ftp://api.github.com/r", "not a url"):

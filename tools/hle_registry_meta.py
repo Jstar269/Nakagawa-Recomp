@@ -1064,9 +1064,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): stacks under 0xC00 0x80410B13, priorities 0 and 0x80 0x80020193, a NULL id or type 3 0x80410B04, a second init 0x80410B07",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-init)",
+            "issue #6232 (PSP-HLE-NET-ARGS-001 on a PSP-3000, system software 6.61): id type 1 answers 0, type -1 0x80410B04; the stack is checked first, then the type, then the priority",
             "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
         ],
-        "limitation": "the recorded results are reproduced; the order of the argument checks and the other id types are not measured, and an unmeasured form stops by name",
+        "limitation": "the recorded results are reproduced, except that id type 2 (Game Sharing), which a PSP accepts, stops by name on purpose: Nakagawa never sends a program from the game disc to another console; whether type 1 differs from type 0 after init is not measured, and the id types that no recording has stop by name",
     },
     "h_NetAdhocctlTerm": {
         "status": "partial",
@@ -1092,9 +1093,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "PSPAutotests tests/net/adhoc/adhocctl.expected (e37443a6, recorded on a PSP): 0 for a registered id, 0x80410B06 for 100 and -1, 0x80410B08 when not initialized",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-ADHOCCTL-SWITCH-001: adhocsw-term)",
+            "issue #6232 (PSP-HLE-NET-ARGS-001 on a PSP-3000, system software 6.61): 0x80410B06 for an id from 0 to 3 that holds no handler",
             "tests/native/hle_thread_selftest.c:test_adhocctl_lone_console",
         ],
-        "limitation": "the recorded results are reproduced; an id from 0 to 3 that holds no handler is not measured and stops by name",
+        "limitation": "the recorded results are reproduced",
     },
     "h_NetAdhocctlGetState": {
         "status": "partial",
@@ -1723,8 +1725,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
             "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
             "PSPAutotests tests/net/primary/ether.expected (49ed32cd, recorded on a PSP)",
+            "issue #6232 (PSP-HLE-NET-ARGS-001 on a PSP-3000, system software 6.61): ten texts and the rule that gives all ten answers",
         ],
-        "limitation": "six pairs of hex digits with one character between them; other text, for which the PSP writes bytes read past the string, stops by name",
+        "limitation": "any text follows the rule of the ten recorded ones, which reads 17 characters behind the end of the text too; a text that runs out of guest memory or an unwritable output stops by name",
     },
     "h_NetInetInetAddr": {
         "status": "partial",
