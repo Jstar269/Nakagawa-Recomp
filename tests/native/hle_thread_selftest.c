@@ -16171,13 +16171,13 @@ static uint32_t net_call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, ui
     return sr_syscall(&cpu, nid);
 }
 
-/* #2968: only the public offline lifecycle is modelled. All cells go
+/* #2968: the public offline lifecycle. All cells go
  * through the dispatcher, including the two spellings of utility IO. */
 static void test_net_inet_lifecycle_without_network(int stop_at_socket) {
     enum {
         NID_NET_INIT = 0x39af39a6u, NID_NET_TERM = 0x281928a9u,
         NID_INET_INIT = 0x17943399u, NID_INET_TERM = 0xa9ed66b9u,
-        NID_INET_SOCKET = 0x8b7b220fu,
+        NID_INET_RECVFROM = 0xc91142e4u,
         NID_LOAD_NET = 0x1579a159u, NID_UNLOAD_NET = 0x64d50c56u,
         NID_LOAD_MODULE = 0x2a2b3de0u, NID_UNLOAD_MODULE = 0xe49bfe92u,
         NET_COMMON = 1u, NET_INET = 3u, MODULE_INET = 0x102u,
@@ -16192,7 +16192,7 @@ static void test_net_inet_lifecycle_without_network(int stop_at_socket) {
     const int term_registered = sr_hle_test_is_registered(NID_INET_TERM);
     expect(init_registered, "Inet lifecycle registers the fresh Init NID");
     expect(term_registered, "Inet lifecycle registers the active Term NID");
-    expect(!sr_hle_test_is_registered(NID_INET_SOCKET), "Inet lifecycle leaves sceNetInetSocket unsupported");
+    expect(!sr_hle_test_is_registered(NID_INET_RECVFROM), "Inet lifecycle leaves sceNetInetRecvfrom unsupported");
     if (!init_registered || !term_registered) return;
 
     s_fixture_loaded_end = 0x08a00000u;
@@ -16219,9 +16219,9 @@ static void test_net_inet_lifecycle_without_network(int stop_at_socket) {
     if (stop_at_socket) {
         /* The child must use the normal named-stop path. Never invoke a socket
          * handler if a future change registers one for this NID. */
-        if (inet_started && !sr_hle_test_is_registered(NID_INET_SOCKET)) {
+        if (inet_started && !sr_hle_test_is_registered(NID_INET_RECVFROM)) {
             sr_sched_on = 1;
-            (void)net_call(NID_INET_SOCKET, 2u, 2u, 0, 0, 0);
+            (void)net_call(NID_INET_RECVFROM, 2u, 2u, 0, 0, 0);
         }
         return;
     }
@@ -16279,7 +16279,7 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_socket) {
     enum {
         NID_NET_TERM = 0x281928a9u, NID_INET_TERM = 0xa9ed66b9u,
         NID_RESOLVER_INIT = 0xf3370e61u, NID_RESOLVER_TERM = 0x6138194au,
-        NID_RESOLVER_CREATE = 0x244172afu, NID_RESOLVER_LOOKUP = 0x224c5f44u, NID_INET_SOCKET = 0x8b7b220fu,
+        NID_RESOLVER_CREATE = 0x244172afu, NID_RESOLVER_LOOKUP = 0x224c5f44u, NID_INET_RECVFROM = 0xc91142e4u,
         NID_UNLOAD_NET = 0x64d50c56u,
         NET_COMMON = 1u, NET_INET = 3u,
     };
@@ -16292,12 +16292,12 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_socket) {
     sr_hle_init();
     const int init_registered = sr_hle_test_is_registered(NID_RESOLVER_INIT);
     const int term_registered = sr_hle_test_is_registered(NID_RESOLVER_TERM);
-    const int socket_registered = sr_hle_test_is_registered(NID_INET_SOCKET);
+    const int recvfrom_registered = sr_hle_test_is_registered(NID_INET_RECVFROM);
     expect(init_registered, "Resolver lifecycle registers the Init NID");
     expect(term_registered, "Resolver lifecycle registers the Term NID");
     expect(sr_hle_test_is_registered(NID_RESOLVER_CREATE) && sr_hle_test_is_registered(NID_RESOLVER_LOOKUP) &&
-               !socket_registered,
-           "Resolver lifecycle registers object creation and lookup, and leaves sockets unregistered (#4323)");
+               !recvfrom_registered,
+           "Resolver lifecycle registers object creation and lookup, and leaves Recvfrom unregistered (#4323)");
     if (!init_registered || !term_registered) return;
 
     s_fixture_loaded_end = 0x08a00000u;
@@ -16334,9 +16334,9 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_socket) {
            "Resolver lifecycle: initial Init without prior object operations preserves the Net pool");
     if (stop_at_socket) {
         /* Never exercise a socket if a future change registers this import. */
-        if (inet_ready && resolver_ready && !socket_registered && s_failures == initial_failures) {
+        if (inet_ready && resolver_ready && !recvfrom_registered && s_failures == initial_failures) {
             sr_sched_on = 1;
-            (void)net_call(NID_INET_SOCKET, 2u, 2u, 0, 0, 0);
+            (void)net_call(NID_INET_RECVFROM, 2u, 2u, 0, 0, 0);
         }
         return;
     }
@@ -16488,6 +16488,11 @@ static void test_net_apctl_lifecycle_without_network(void) {
     expect(get_state && net_call(NID_APCTL_GET_STATE, STATE, 0, 0, 0, 0) == 0u &&
                sr_r32(STATE) == 0u && sr_r32(STATE + 4u) == 0x55667788u,
            "Apctl: GetState returns 0 and writes disconnected state 0");
+    /* PSPAutotests tests/net/inet/offline.expected (49ed32cd), Scan without the User suffix. */
+    expect(net_call(0xb3cf6849u, 0, 0, 0, 0, 0) == 0x8002013au &&
+               net_call(0x0c7ffa5cu, STATE, 0, 0, 0, 0) == 0x8002013au &&
+               net_call(0x96beb231u, 1, 0, STATE, 0, 0) == 0x8002013au && sr_r32(STATE) == 0u,
+           "Apctl: Scan, list and entry are unlinked and write nothing");
     static const uint32_t info_codes[] = { 0u, 1u, 2u, 8u, 10u, 11u, 20u };
     int info_ok = 1;
     for (size_t i = 0; i < sizeof info_codes / sizeof info_codes[0]; i++)
@@ -16611,6 +16616,75 @@ static void test_net_apctl_lifecycle_without_network(void) {
     sr_hle_test_partition_reset();
 }
 
+/* #4323. PSPAutotests 49ed32cd, tests/net/inet/{errors,states,errnothread,blocking,offline}.expected.
+ * A closed loopback port has a recorded answer. An internet address does not. */
+static void test_inet_sockets(void) {
+    enum { SOCKET_NID = 0x8b7b220fu, CLOSE = 0x8d7284eau, ERROR_NID = 0xfbabe411u, PSP_ERROR = 0x8ca3a97eu,
+           BIND = 0x1a33f9aeu, CONNECT = 0x410b34aau, SEND = 0x7aa671bcu, RECV = 0xcda85c99u,
+           SELECT_NID = 0x5be8d595u, ADDR = 0x08944000u, DATA = 0x08944100u };
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    sr_w32(ADDR, 0x245e0210u); /* sockaddr_in, port 24100 */
+    sr_w32(ADDR + 4u, 0x0100007fu);
+    sr_w32(ADDR + 8u, 0);
+    sr_w32(ADDR + 12u, 0);
+    sr_w32(DATA, 0xccccccccu);
+    expect(net_call(0xcc393e48u, 0, 0, 0, 0, 0) == 0x80410103u, "Net: NULL malloc status");
+    expect(net_call(CLOSE, 200, 0, 0, 0, 0) == UINT32_MAX && net_call(ERROR_NID, 0, 0, 0, 0, 0) == 9u &&
+               net_call(PSP_ERROR, 0, 0, 0, 0, 0) == 0x80010009u, "Inet: bad descriptor");
+    const int first = s_cur;
+    s_cur = (int)(fixture_thread(0x33c3u, TH_RUNNING, 32) - s_tcb);
+    expect(net_call(ERROR_NID, 0, 0, 0, 0, 0) == 0x80410001u && net_call(PSP_ERROR, 0, 0, 0, 0, 0) == 0x80010001u,
+           "Inet: a new thread has no error record");
+    const uint32_t udp = net_call(SOCKET_NID, 2, 2, 0, 0, 0);
+    expect(udp > 0 && udp <= 255 && net_call(ERROR_NID, 0, 0, 0, 0, 0) == 0u &&
+               net_call(SOCKET_NID, 0, 1, 0, 0, 0) == UINT32_MAX && net_call(ERROR_NID, 0, 0, 0, 0, 0) == 123u,
+           "Inet: UDP succeeds and domain zero fails");
+    s_tcb[s_cur].stack_size = 0x1000u;
+    CpuState small = {0};
+    small.r[29] = s_tcb[s_cur].stack_base + 0xeb0u;
+    small.r[4] = small.r[5] = 2;
+    expect(sr_syscall(&small, ERROR_NID) == 0x80410005u && sr_syscall(&small, PSP_ERROR) == 0x80410005u &&
+               sr_syscall(&small, SOCKET_NID) == UINT32_MAX, "Inet: a short stack cannot create a socket");
+    s_cur = first;
+    expect(net_call(ERROR_NID, 0, 0, 0, 0, 0) == 9u, "Inet: another thread keeps its own error");
+    const uint32_t tcp = net_call(SOCKET_NID, 2, 1, 6, 0, 0);
+    expect(tcp == udp + 1u && net_call(SEND, tcp, DATA, 1, 0, 0) == UINT32_MAX &&
+               net_call(ERROR_NID, 0, 0, 0, 0, 0) == 128u && net_call(RECV, tcp, DATA, 64, 0x80, 0) == UINT32_MAX &&
+               net_call(ERROR_NID, 0, 0, 0, 0, 0) == 128u && sr_r32(DATA) == 0xccccccccu, "Inet: TCP has no peer");
+    expect(net_call(SEND, udp, DATA, 1, 0, 0) == UINT32_MAX && net_call(ERROR_NID, 0, 0, 0, 0, 0) == 121u &&
+               net_call(BIND, udp, ADDR, 16, 0, 0) == 0u, "Inet: UDP needs a destination and can bind locally");
+    const uint32_t other = net_call(SOCKET_NID, 2, 2, 17, 0, 0);
+    expect(net_call(BIND, other, ADDR, 16, 0, 0) == UINT32_MAX && net_call(ERROR_NID, 0, 0, 0, 0, 0) == 112u &&
+               net_call(CLOSE, udp, 0, 0, 0, 0) == 0u && net_call(BIND, other, ADDR, 16, 0, 0) == 0u &&
+               net_call(CLOSE, other, 0, 0, 0, 0) == 0u, "Inet: Close frees the port");
+    sr_w32(ADDR + 4u, 0x0d0c0b0au);
+    expect(net_call(CONNECT, tcp, ADDR, 16, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == stops + 1u, "Inet: no recorded result for an external connection");
+    sr_w32(ADDR + 4u, 0x0100007fu);
+    expect(net_call(CONNECT, tcp, ADDR, 16, 0, 0) == UINT32_MAX && net_call(ERROR_NID, 0, 0, 0, 0, 0) == 111u &&
+               net_call(CONNECT, tcp, ADDR, 16, 0, 0) == UINT32_MAX && net_call(ERROR_NID, 0, 0, 0, 0, 0) == 22u,
+           "Inet: TCP to a closed loopback port and a retry");
+    memset(SR_HOST(DATA), 0, 32);
+    sr_w32(DATA, 1u << (tcp & 31u));
+    sr_w32(ADDR, 0);
+    sr_w32(ADDR + 4u, 1000000);
+    expect(net_call(SELECT_NID, tcp + 1, DATA, 0, 0, ADDR) == UINT32_MAX &&
+               net_call(ERROR_NID, 0, 0, 0, 0, 0) == 22u && sr_r32(DATA) == (1u << (tcp & 31u)), "Inet: invalid Select timeout");
+    expect(net_call(CLOSE, tcp, 0, 0, 0, 0) == 0u && net_call(CLOSE, tcp, 0, 0, 0, 0) == UINT32_MAX &&
+               net_call(ERROR_NID, 0, 0, 0, 0, 0) == 9u, "Inet: closing twice fails");
+    int sequence = 1;
+    for (uint32_t i = 1; i <= 255; i++)
+        if (net_call(SOCKET_NID, 2, 2, 0, 0, 0) != (other + i - 1) % 255 + 1) sequence = 0;
+    expect(sequence && net_call(SOCKET_NID, 2, 2, 0, 0, 0) == UINT32_MAX &&
+               net_call(ERROR_NID, 0, 0, 0, 0, 0) == 24u, "Inet: descriptors wrap and stop at 255 live sockets");
+    expect(net_call(0xa9ed66b9u, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == stops + 2u, "Inet: Term with live sockets stops by name");
+    for (uint32_t i = 1; i <= 255; i++)
+        expect(net_call(CLOSE, i, 0, 0, 0, 0) == 0u, "Inet: each live descriptor closes once");
+    expect(net_call(0xa9ed66b9u, 0, 0, 0, 0, 0) == 0 && net_call(0x17943399u, 0, 0, 0, 0, 0) == 0 &&
+               net_call(ERROR_NID, 0, 0, 0, 0, 0) == 0x80410001u, "Inet: a new lifetime starts without old errors");
+}
+
 /* #4323: the resolver's objects and the sceNet and sceNetInet utilities with no access point, against
  * PSPAutotests tests/net/inet/offline.expected, tests/net/inet/addr.expected and
  * tests/net/primary/ether.expected (49ed32cd, recorded on a PSP). Each was an import with no handler. */
@@ -16639,6 +16713,7 @@ static void test_net_offline_utilities(void) {
                sr_hle_test_unmodelled_stops() == stops + 2u,
            "Net utilities: without core Net the resolver and ThreadAbort stop by name");
     expect(resolver_test_start_inet_stack(), "Net utilities: the offline Net and Inet start");
+    test_inet_sockets();
     stops = sr_hle_test_unmodelled_stops();
     fd_guest_copy(TEXT, "www.ppsspp.org", 15u);
     sr_w32(EMPTY, 0u);
@@ -16770,6 +16845,12 @@ static void test_net_offline_utilities(void) {
     sr_w32(TEXT, 0xffffffffu);
     expect(net_call(NID_INET_NTOP, 2u, TEXT, ANSWER, 16u, 0) == ANSWER && strcmp((const char *)SR_HOST(ANSWER), "255.255.255.255") == 0,
            "sceNetInetInetNtop writes 255.255.255.255 into 16 bytes and returns the buffer");
+    sr_w32(TEXT, 0x1401a8c0u);
+    sr_w32(ANSWER, 0x58585858u);
+    expect(net_call(NID_INET_NTOP, 2, TEXT, ANSWER, 8, 0) == 0 && net_call(0xfbabe411u, 0, 0, 0, 0, 0) == 28u &&
+               net_call(NID_INET_NTOP, 0, TEXT, ANSWER, 16, 0) == 0 && net_call(0xfbabe411u, 0, 0, 0, 0, 0) == 106u &&
+               net_call(NID_INET_PTON, 23, TEXT, ANSWER, 0, 0) == UINT32_MAX && net_call(0xfbabe411u, 0, 0, 0, 0, 0) == 106u &&
+               sr_r32(ANSWER) == 0x58585858u, "addr.expected: short buffer and IPv6 leave the output alone");
     expect(sr_hle_test_unmodelled_stops() == stops, "Net utilities: no recorded call stops the run");
 
     /* One byte later the last character lies behind guest memory: nothing is stored. */
@@ -16782,8 +16863,8 @@ static void test_net_offline_utilities(void) {
     memcpy(SR_HOST(SR_GUEST_RAM_END - 17u), ram_end, sizeof ram_end);
     fd_guest_copy(TEXT, "4294967296", 11u);
     (void)net_call(NID_INET_ADDR, TEXT, 0, 0, 0, 0);
-    (void)net_call(NID_INET_PTON, 23u, TEXT, ANSWER, 0, 0);
-    (void)net_call(NID_INET_NTOP, 2u, TEXT, ANSWER, 8u, 0);
+    (void)net_call(NID_INET_PTON, 99u, TEXT, ANSWER, 0, 0);
+    (void)net_call(NID_INET_NTOP, 2u, TEXT, 0, 8u, 0);
     (void)net_call(NID_ATON, sr_r32(RID), 0, ANSWER, 16u, 1u);
     expect(sr_hle_test_unmodelled_stops() == stops + 5u, "Net utilities: what no recording covers stops by name");
     sr_hle_loadexec_reset_guest_state();
@@ -17217,9 +17298,6 @@ static void test_unregistered_batch_refusals(void) {
          * test_display_set_hold_mode covers it. */
         /* test_impose_language_mode_pair now checks the UMD popup setter and getter. */
         {0x8c943191u, 0x80010086u, "sceImposeGetBatteryIconStatus"},
-        {0x2255551eu, 0x80010086u, "sceHttpGetNetworkPspError"},
-        /* The other sceHttp calls left this list when the offline library was modelled (#5679);
-         * test_http_without_network covers them. */
         /* sceAudiocodec's four calls left this list when hle_videocodec.c made them live
          * (#286); videocodec_selftest.c covers them. */
     };
@@ -17233,6 +17311,9 @@ static void test_unregistered_batch_refusals(void) {
         expect(sr_syscall(&cpu, refused[i].nid) == refused[i].error,
                "unregistered-import batch refusal returns its named refusal code");
     }
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    expect(net_call(0x2255551eu, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               sr_hle_test_unmodelled_stops() == stops + 1u, "sceHttpGetNetworkPspError stops by name");
     expect(!sr_hle_test_is_registered(0x8ada38d3u),
            "LoadExecForUser 0x8ada38d3 stays unregistered because no public name is confirmed");
     expect(!sr_hle_test_is_registered(0x3dd7ee1au),
@@ -114217,6 +114298,7 @@ static int hle_selftest_main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--inet-offline") == 0) {
         test_net_inet_lifecycle_without_network(0);
+        test_net_offline_utilities();
         fprintf(stderr, "inet-offline: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;

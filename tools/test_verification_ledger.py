@@ -53,6 +53,20 @@ class LedgerTests(unittest.TestCase):
                 for entry in masks:
                     self.assertNotEqual(word & entry["mask"], entry["match"], row["form_id"])
 
+    def test_offline_imports_have_evidence_or_a_named_stop(self) -> None:
+        page = ledger_mod.render_markdown(self.ledger)
+        names = {e["name"] for e in json.loads((ROOT / "tools/nid_corpus.json").read_text())["entries"]}
+        registered = {r["name"] for r in self.ledger["hle"]}
+        self.assertFalse(registered.intersection(ledger_mod.meta.OFFLINE_STOPS))
+        for name in sorted(names):
+            if name.startswith(("sceNet", "sceHttp", "sceSsl", "sceWlan")) and not name.startswith("sceNetAdhoc"):
+                if name in registered:
+                    self.assertRegex(page, rf"(?m)^\| `{name}` \| .+ \| .+ \|$", name)
+                else:
+                    self.assertRegex(page, rf"(?m)^\| `{name}` \| [^|\n]+ \|$", name)
+        self.assertIn("tests/net/inet/errors.expected", page)
+        self.assertIn("PSP #4323 case 205", page)
+
     def test_committed_outputs_are_current(self) -> None:
         for path, text in (
             (ledger_mod.DOC, ledger_mod.render_markdown(self.ledger)),
