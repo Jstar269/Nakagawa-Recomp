@@ -1341,6 +1341,43 @@ class ShowcaseRuntimeOnlyPackageTests(unittest.TestCase):
             self.assertEqual(outside.read_bytes(), b"keep")
 
 
+class PrivateViewTests(unittest.TestCase):
+    """Where an ordinary program may not hide the system's SDL3, only a GitHub job does it as root (#5731)."""
+
+    def _unresolved(self, github: str) -> tuple[list[list[str]], list[str] | None]:
+        """The commands run when the first way is refused, and what came of it (None: refused)."""
+        calls: list[list[str]] = []
+
+        def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(command)
+            if command[0] == "sudo":
+                return subprocess.CompletedProcess(command, 0, "libSDL3.so.0 => not found\n", "")
+            return subprocess.CompletedProcess(
+                command, 1, "", "unshare: write failed /proc/self/uid_map: Operation not permitted")
+
+        with (mock.patch.object(showcase, "system_library_files", return_value=[]),
+              mock.patch.object(showcase.subprocess, "run", side_effect=run),
+              mock.patch.object(showcase.os, "getuid", return_value=1001, create=True),
+              mock.patch.object(showcase.os, "getgid", return_value=1002, create=True),
+              mock.patch.dict(os.environ, {"GITHUB_ACTIONS": github})):
+            try:
+                return calls, showcase.unresolved_libraries(Path("demo"))
+            except showcase.ShowcaseError:
+                return calls, None
+
+    def test_a_github_job_makes_the_view_as_root_and_looks_as_itself(self) -> None:
+        calls, found = self._unresolved("true")
+        self.assertEqual(found, ["libSDL3.so.0 => not found"])
+        self.assertEqual([call[0] for call in calls], ["unshare", "sudo"])
+        self.assertEqual(calls[1][1], "-n", "it never asks for a password")
+        self.assertIn("setpriv --reuid=1001 --regid=1002 --clear-groups", calls[1])
+
+    def test_nothing_else_uses_root(self) -> None:
+        calls, found = self._unresolved("")
+        self.assertIsNone(found)
+        self.assertEqual([call[0] for call in calls], ["unshare"])
+
+
 @unittest.skipUnless(ON_LINUX, "the relocation check runs a Linux install")
 @unittest.skipUnless(_has_system_sdl3(), "needs a system SDL3")
 @unittest.skipUnless(HAS_GCC, "TOOLCHAIN_MISSING: no gcc on PATH to build the showcase")
@@ -1351,8 +1388,8 @@ class ShowcaseRelocationTests(unittest.TestCase):
     `make showcase-linux`, which runs the build, `showcase.py audit` and the smoke, but not this
     test), or are built here when NK_SHOWCASE_RELOCATION_BUILD=1 and PSPDEV is installed.
     Without either the test skips: a PSPDEV build takes minutes and is not started by an
-    ordinary test run, and no hosted job runs it. What a hosted job holds for the demo link
-    is `showcase.py audit` (the run-path tests above and the audit in `make showcase-linux`).
+    ordinary test run. In hosted CI native_tools' step "Run the built showcase demos from another
+    folder" runs it on the demos the step before it built (#5731).
     """
 
     def _built_demos(self, root: Path) -> tuple[Path, Path]:

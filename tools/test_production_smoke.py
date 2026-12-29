@@ -1820,7 +1820,10 @@ class TestProductionSmokePackage(unittest.TestCase):
         required = ("mingw32-make", "gcc", "pwsh")
         if not all(shutil.which(name) for name in required):
             self.skipTest("WINDOWS_ONLY: the production package route requires mingw32-make, gcc, and pwsh")
-        if os.name == "nt" and not Path("C:/msys64/ucrt64/bin/SDL3.dll").is_file():
+        # The package route takes the DLL from the toolchain on PATH, then from the default folder, which a
+        # hosted runner's MSYS2 does not use (#5734).
+        toolchains = [Path(shutil.which("gcc") or "").resolve().parent, Path("C:/msys64/ucrt64/bin")]
+        if os.name == "nt" and not any((folder / "SDL3.dll").is_file() for folder in toolchains):
             self.skipTest("the player package route requires the SDL3 runtime DLL")
 
         user_root = self.root / "cli-user-data"

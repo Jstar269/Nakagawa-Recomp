@@ -2581,34 +2581,45 @@ static void test_host_hold_moves_push_marks(void) {
  * refused restart in the middle) or for 1.5 s, the queue plays out, and the next push comes 25 ms
  * after the device found the channel dry. Both report one dropout, and its silence is the time
  * after the queue ran out, not the stop: before the fix the 0.5 s hold read about 525 ms starved
- * and the 1.5 s one read as a stream that stopped (no dropout at all). 250 ms leaves room for the
- * dummy device's pull size and a busy host. */
+ * and the 1.5 s one read as a stream that stopped (no dropout at all). The silence must be shorter
+ * than the time the device was running, the 100 ms it had to play included. A busy host makes both
+ * longer (#6218), and a stop that is counted is at least 400 ms too much. A host so slow that the
+ * pause itself passes the second of a stream that stopped tries again. */
 static void test_host_hold_is_not_starvation(void) {
     static int16_t block[4410 * 2];
     for (int i = 0; i < 4410 * 2; i++) block[i] = (int16_t)(1000 + (i & 63));
     static const Uint32 holds_ms[2] = { 500u, 1500u };
+    int slow = 0;
     for (int k = 0; k < 2; k++) {
         test_reset();
         SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
         assert(sr_audio_init() == 0);
+        uint64_t ran_ns = 0u - SDL_GetTicksNS();   /* how long the device ran, both times together */
         sr_audio_push(0, block, 4410, 0x8000, 0x8000);
         assert(sr_audio_host_hold() == 1);
+        ran_ns += SDL_GetTicksNS();
         SDL_Delay(holds_ms[k] / 2u);
         if (k == 0) {
             s_test_fail_host_resume = 1;
             assert(sr_audio_host_release() == 0 && sr_audio_host_hold() == 1);
         }
         SDL_Delay(holds_ms[k] - holds_ms[k] / 2u);
+        ran_ns -= SDL_GetTicksNS();
         assert(sr_audio_host_release() == 1);
         const Uint64 deadline = SDL_GetTicks() + 5000;
         while (!sr_audio_played_dry(0) && SDL_GetTicks() < deadline) SDL_Delay(1);
         assert(sr_audio_played_dry(0));
         SDL_Delay(25);
         sr_audio_push(0, block, 441, 0x8000, 0x8000);
-        printf("  hold %u ms: underrun=%d starved_ms=%.3f\n", (unsigned)holds_ms[k], s_test_last_underrun,
-               (double)s_test_last_starved_ns / 1e6);
-        assert(s_test_last_underrun == 1 && s_test_last_starved_ns > 0u &&
-               s_test_last_starved_ns < 250000000ull);
+        ran_ns += SDL_GetTicksNS();
+        printf("  hold %u ms: underrun=%d starved_ms=%.3f, the device ran %.3f ms\n", (unsigned)holds_ms[k],
+               s_test_last_underrun, (double)s_test_last_starved_ns / 1e6, (double)ran_ns / 1e6);
+        if (ran_ns >= 1000000000ull) {
+            assert(++slow < 20);
+            k--;
+            continue;
+        }
+        assert(s_test_last_underrun == 1 && s_test_last_starved_ns > 0u && s_test_last_starved_ns < ran_ns);
     }
     test_reset();
     printf("test_host_hold_is_not_starvation: PASS\n");
