@@ -272,16 +272,30 @@ def unresolved_libraries(executable: Path, prefix: str = "libSDL3.so") -> list[s
     The system copies are hidden by binding an empty file over each of them inside a private
     mount namespace (no privileges needed, nothing outside the namespace changes), and the
     run starts with no LD_LIBRARY_PATH, so what resolves is what the executable's own run
-    path reaches: the library installed beside it, or nothing. Returns the lines `ldd` could
-    not resolve; raises ShowcaseError where the namespace cannot be made.
+    path reaches: the library installed beside it, or nothing. GitHub's own machines refuse
+    such a namespace to an ordinary program but give the job root without a password, so a
+    GitHub job, and nothing else, makes the namespace as root and runs `ldd` as itself again.
+    Returns the lines `ldd` could not resolve; raises ShowcaseError where the namespace cannot
+    be made.
     """
     hidden = [str(path) for path in system_library_files(prefix)]
-    script = ('for f in "$@"; do mount --bind /dev/null "$f" || exit 97; done; '
-              'ldd "$NK_AUDITED" 2>&1')
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "NK_AUDITED": str(executable)}
-    run = subprocess.run(["unshare", "-rm", "sh", "-c", script, "sh", *hidden], check=False,
-                         capture_output=True, text=True, env=env)
-    if run.returncode == 97 or "unshare:" in run.stderr:
+    script = ('target="$1"; as_user="$2"; shift 2; '
+              'for f in "$@"; do mount --bind /dev/null "$f" || exit 97; done; '
+              '$as_user ldd "$target" 2>&1')
+    path = os.environ.get("PATH", "/usr/bin:/bin")
+
+    def attempt(namespace: list[str], as_user: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([*namespace, "sh", "-c", script, "sh", str(executable), as_user, *hidden],
+                              check=False, capture_output=True, text=True, env={"PATH": path})
+
+    def refused(run: subprocess.CompletedProcess[str]) -> bool:
+        return run.returncode == 97 or any(name in run.stderr for name in ("unshare:", "sudo:", "setpriv:"))
+
+    run = attempt(["unshare", "-rm"], "")
+    if refused(run) and os.environ.get("GITHUB_ACTIONS") == "true":
+        run = attempt(["sudo", "-n", "env", "-i", f"PATH={path}", "unshare", "-m"],
+                      f"setpriv --reuid={os.getuid()} --regid={os.getgid()} --clear-groups")
+    if refused(run):
         raise ShowcaseError(f"a private mount namespace is not available: {run.stderr.strip()}")
     return [line.strip() for line in run.stdout.splitlines()
             if "not found" in line or "file too short" in line or "cannot open" in line
