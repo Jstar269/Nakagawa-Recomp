@@ -957,9 +957,10 @@ names (`j`, branches, running on) and a call that returns, for the registers tha
 preserves. A jump through a register names no target. When a chain takes one while it is still away,
 after a move of a word that an earlier body loaded, the build tells every piece of a function in the
 image: an entry that moves a register into `$sp` which it did not set, or that frees stack which it
-did not make. Nothing else is followed: not a word past a jump through a register, nor a body that
-goes to the other stack by `lw sp` or with a word it loaded itself, because the free of an alloca
-looks the same. The body after one of those knows only what it does to `$sp` itself.
+did not make. What it does not follow is a loaded word past a jump through a register, a chain past
+one when the body that left had loaded the word itself, and a body that goes to the other stack by
+`lw sp`, because the free of an alloca looks the same. The body after one of those knows only what
+it does to `$sp` itself.
 
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still
