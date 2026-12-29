@@ -7220,6 +7220,7 @@ int main(int argc, char **argv) {
     for (long i = 0; i < lines; ++i) {
         if (i % every == 0) printf("BOOT_EVENT phase=probe n=%ld\n", i);
         else if (i % every == every / 2) printf("[hle] %0600d SEMANTIC_BOUNDARY: n=%ld\n", 0, i);
+        else if (i % every == every / 3) printf("SR_MARK: problem=other n=%ld\n", i);
         else printf("line %09ld .....................................................\n", i);
     }
     printf("the last line");
@@ -7285,14 +7286,17 @@ class AndroidRunLogBoundTests(unittest.TestCase):
                 return f"BOOT_EVENT phase=probe n={i}\n"
             if i % every == every // 2:
                 return f"[hle] {0:0600d} SEMANTIC_BOUNDARY: n={i}\n"
+            if i % every == every // 3:
+                return f"SR_MARK: problem=other n={i}\n"
             return f"line {i:09d} " + "." * 53 + "\n"
         return "".join(map(line, range(lines))).encode() + b"the last line\n"
 
     @staticmethod
     def _taken(data: bytes) -> list[bytes]:
-        """The event lines the launcher's reader takes: a line with a zero byte is none."""
+        """The event and mark lines the launcher's reader takes: a line with a zero byte is none."""
         return [line for line in data.split(b"\n")
-                if b"\0" not in line and (b"BOOT_EVENT" in line or b"SEMANTIC_BOUNDARY: " in line)]
+                if b"\0" not in line and (b"BOOT_EVENT" in line or b"SEMANTIC_BOUNDARY: " in line
+                                          or line.startswith(b"SR_MARK: "))]
 
     def test_a_short_run_is_kept_byte_for_byte(self) -> None:
         data, _, said = self._run(0, 200000, 5000)

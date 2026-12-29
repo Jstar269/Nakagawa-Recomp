@@ -763,9 +763,9 @@ that still runs holds open, and never through a link.
 Android has no relay: its game writes the run log itself, and gives the blocks
 between the first 1 MiB and the last 16 MiB back to the file system while it
 runs. Those parts read as zeros and the file's length and offsets stay as they
-were. Blocks with a `BOOT_EVENT` or `SEMANTIC_BOUNDARY` line stay too, up to
-4 MiB of them, so the file takes about 21 MiB at most. The kept log is the last
-16 MiB, as before. Where the file system refuses, the file ends with an
+were. Blocks with a `BOOT_EVENT`, `SEMANTIC_BOUNDARY` or `SR_MARK` line stay
+too, up to 4 MiB of them, so the file takes about 21 MiB at most. The kept log
+is the last 16 MiB, as before. Where the file system refuses, the file ends with an
 `OUTPUT_STOPPED` line and the rest is only in the system log
 ([#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)).
 

@@ -4202,8 +4202,9 @@ static bool s_android_log_thread_running;
    by offset while the game appends to it, but not on the disk: beyond its first
    NK_ANDROID_RUN_LOG_HEAD_BYTES and its last NK_ANDROID_RUN_LOG_TAIL_BYTES (what
    nk_launch_keep_run_log keeps: NK_LAUNCH_RUN_LOG_MAX_BYTES) its blocks are given back and read
-   as zeros. Blocks with a line the launcher takes (BOOT_EVENT, SEMANTIC_BOUNDARY) stay, up to
-   NK_ANDROID_RUN_LOG_EVENT_BLOCKS of them, since the launcher may read only once the game ends. */
+   as zeros. Blocks with a line the launcher takes (BOOT_EVENT, SEMANTIC_BOUNDARY, a player's
+   SR_MARK) stay, up to NK_ANDROID_RUN_LOG_EVENT_BLOCKS of them, since the launcher may read only
+   once the game ends. */
 #define NK_ANDROID_RUN_LOG_HEAD_BYTES ((int64_t)1 << 20)
 #define NK_ANDROID_RUN_LOG_TAIL_BYTES ((int64_t)16 << 20)
 #define NK_ANDROID_RUN_LOG_EVENT_BLOCKS 1024u
@@ -4221,7 +4222,7 @@ static bool s_android_run_log_events_dropped;
    it (the launcher's reader needs that newline: a line it joins after zeros is no line). The
    launcher takes no line longer than 1023 bytes, so one block on either side is enough. */
 static void android_run_log_mark_events(const char *data, size_t size, bool *keep) {
-    static const char *const marks[] = { "BOOT_EVENT", "SEMANTIC_BOUNDARY: " };
+    static const char *const marks[] = { "BOOT_EVENT", "SEMANTIC_BOUNDARY: ", "SR_MARK: " };
     const size_t block = (size_t)NK_ANDROID_RUN_LOG_BLOCK;
     const size_t blocks = (size_t)(NK_ANDROID_RUN_LOG_STEP_BYTES / NK_ANDROID_RUN_LOG_BLOCK);
     for (size_t m = 0; m < sizeof(marks) / sizeof(marks[0]); ++m) {
