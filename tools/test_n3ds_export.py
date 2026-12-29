@@ -764,8 +764,9 @@ class SdFolderTests(TemporaryFolderCase):
                 self.assertIn((seen.st_dev, seen.st_ino), at_delete[0], folder)
 
     def test_every_flush_that_fails_keeps_the_old_export(self) -> None:
-        """Each folder on the way to the user's file is flushed, the mark's last, and whichever
-        flush fails, the old export stays, and this build and the next one name it."""
+        """Each folder on the way to the user's file is flushed, then the mark. While the new export
+        is not whole on the drive the old one stays, and this build and the next one name it. When
+        only the mark's flush fails, nothing is promised, and the next build deletes it."""
         save = "sd/3ds/title/ms0/save"
         content = self.content()
 
@@ -800,6 +801,11 @@ class SdFolderTests(TemporaryFolderCase):
                 self.assertTrue((previous / save).is_file())
                 self.assertTrue((destination / save).is_file())
                 n3ds_export.write_sd_folder(content, destination, log=log.append)
+                self.assertTrue((destination / save).is_file())
+                if fail_at == len(seen):
+                    self.assertEqual(log, [])
+                    self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
+                    continue
                 self.assertEqual(len(log), 2)
                 self.assertEqual(log[0], log[1])
                 self.assertIn(f"An earlier export was kept in {previous} (", log[0])
