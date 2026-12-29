@@ -1733,7 +1733,7 @@ int main(void) {
                 '\t@echo gcc >> "$(BUILD_DIR)/calls"\n'
                 '\t@"$(PYTHON)" -c "sum(range(30000000))"\n'
                 '\tgcc "$(BUILD_DIR)/../child.c" -o "$(BUILD_DIR)/audio_selftest"\n'
-                '\t"$(BUILD_DIR)/audio_selftest"\n', encoding="utf-8")
+                '\tcd "$(BUILD_DIR)" && ./audio_selftest\n', encoding="utf-8")
             with mock.patch.object(bench, "WORKLOADS", (("audio", ("audio-selftest",)),)), \
                     contextlib.redirect_stdout(io.StringIO()):
                 status = bench.main(["--make", make, "--make-arg=-f" + recipe.as_posix(),
