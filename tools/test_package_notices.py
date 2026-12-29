@@ -832,6 +832,22 @@ class TestPackageNotices(unittest.TestCase):
         self.assertNotIn("Tag:", clean)
         self.assertNotIn("local changes", clean)
 
+    def test_source_reference_names_a_version_tag_and_never_the_moving_nightly(self) -> None:
+        # `nightly` moves every night (#5104): a package that named it would soon point at other source.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            def git(*arguments: str) -> None:
+                subprocess.run(["git", "-C", temporary, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "-c", "commit.gpgsign=false", *arguments], check=True, capture_output=True)
+
+            git("init", "-q")
+            git("commit", "-q", "--allow-empty", "-m", "test")
+            for tag, named in (("nightly", None), ("v9.8.7", "v9.8.7")):
+                with self.subTest(tag=tag):
+                    git("update-ref", f"refs/tags/{tag}", "HEAD")
+                    self.assertEqual(package_notices.source_reference(root)["tag"], named)
+
     def test_package_licence_statements_name_the_gpl3_only_parts(self) -> None:
         """The project-output row and the package texts do not call the whole package
         GPL-3.0-or-later: they name the project's own code and the GPL-3.0-only parts
