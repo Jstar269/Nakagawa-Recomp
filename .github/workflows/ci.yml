@@ -2946,7 +2946,7 @@ jobs:
           needs.classify.outputs.allow_substantive == 'true' &&
           needs.classify.outputs.run_native == 'true' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    timeout-minutes: 35
+    timeout-minutes: 75
     # The display smoke's flight step needs the commit as its build identity
     # (mk/runtime_sources.mk). The job runs as root in the container and the checkout belongs to
     # the runner's user, so until the safe.directory step below git refuses the repository
@@ -3014,7 +3014,7 @@ jobs:
           needs.classify.outputs.allow_substantive == 'true' &&
           needs.classify.outputs.run_native == 'true' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    timeout-minutes: 35
+    timeout-minutes: 75
     # As linux_gcc16: the display smoke's build identity, which git cannot give as root here.
     env:
       SR_SOURCE_COMMIT: ${{ github.sha }}

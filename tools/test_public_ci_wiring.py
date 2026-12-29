@@ -1671,8 +1671,8 @@ class JobTimeLimitTests(unittest.TestCase):
     JOB_LIMITS: ClassVar[dict[str, int]] = {
         "quick_checks": 20,
         "native_tools": 60,
-        "linux_gcc16": 35,
-        "linux_arm64": 35,
+        "linux_gcc16": 75,
+        "linux_arm64": 75,
         "c_coverage": 105,
         "windows_vulkan": 75,
         "static_analysis": 60,

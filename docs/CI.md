@@ -1439,6 +1439,9 @@ Until 28 December 2026 both canaries ran on full pull request runs that routed t
 merge, and each held one of the account's 20 runners: 15.1 and 16.4 minutes, medians of the 20 newest
 successful full runs. The nightly run checks the default branch, so it can catch a regression only after
 the change lands. To check a change earlier, follow the [manual run guidance](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit).
+On both kinds of run the display smoke saves and loads the direct save states at every point of its list instead of
+three. That took 8 minutes on the arm64 runner and more than 11 on this one on 29 December 2026, so each canary has
+75 minutes.
 
 - **Image and packages.** No hosted Ubuntu image ships GCC 16, so the job runs in the
   `fedora:45` container, pinned by digest, on a hosted `ubuntu-26.04` runner. The image comes
