@@ -1267,6 +1267,26 @@ def render_markdown(ledger: dict) -> str:
         out.append(f"| `{r['nid']}` | `{r['name']}` | {r['subsystem'] or '-'} | `{r['class']}` | {_cell(basis)} |")
     out += [
         "",
+        "## Offline infrastructure (#4323)",
+        "",
+        "WLAN is on with no access point connected. No call opens a host connection.",
+        "These are public import names. The private Elite Squadron menu route still needs two tries.",
+        "The sources below apply only to the cases they cover. They do not change the evidence classes above.",
+        "",
+        "| Import | Sources | Limits |",
+        "| --- | --- | --- |",
+    ]
+    for row in sorted(ledger["hle"], key=lambda r: r["name"]):
+        name = row["name"]
+        if name.startswith(("sceNet", "sceHttp", "sceSsl", "sceWlan")) and not name.startswith("sceNetAdhoc"):
+            handler = row["handler"]
+            sources = " ".join(meta.HANDLER_EVIDENCE.get(handler, []))
+            limit = meta.HANDLER_LIMITATIONS.get(handler) or meta.HANDLER_METADATA[handler]["description"]
+            out.append(f"| `{name}` | {_cell(sources) or '-'} | {_cell(limit)} |")
+    out += ["", "| Import | Why it stops by name |", "| --- | --- |"]
+    out += [f"| `{name}` | {reason} |" for name, reason in sorted(meta.OFFLINE_STOPS.items())]
+    out += [
+        "",
         "## VFPU forms",
         "",
         "| Form | Opcode | Word | Size | Disposition | Class | Basis |",

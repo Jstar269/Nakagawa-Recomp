@@ -1206,13 +1206,44 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "frees the pool and clears the library state; sceNetTerm before sceNetInit returns 0 as PPSSPP does (UNMEASURED); core Term while Inet is active stops by name",
     },
+    **{
+        "h_" + name: {
+            "status": "partial",
+            "evidence": [
+                "tests/native/hle_thread_selftest.c:" + (
+                    "test_net_apctl_lifecycle_without_network" if name.startswith("NetApctl") else "test_inet_sockets"
+                ),
+                *(f"PSPAutotests tests/net/inet/{case}.expected (49ed32cd, recorded on a PSP)" for case in cases.split()),
+            ],
+            "limitation": limit,
+        }
+        for name, cases, limit in (
+            ("NetInetSocket", "errors states errnothread", "IPv4 TCP and UDP only. Descriptors 1 to 255 stay in guest state."),
+            ("NetInetClose", "errors", "Frees the descriptor and its port. A bad descriptor sets errno 9."),
+            ("NetInetBind", "errors bind reuse", "Fixed ports on ANY or loopback. Port zero needs a PSP port allocator."),
+            ("NetInetConnect", "errors", "Only TCP to a closed loopback port. No offline result for an internet host."),
+            ("NetInetSend", "errors", "Unconnected TCP or UDP without flags. No data leaves the guest."),
+            ("NetInetRecv", "errors", "Unconnected TCP with MSG_DONTWAIT. Other reads need a queue or a wait."),
+            ("NetInetSelect", "blocking", "Invalid timeout of 1000000 microseconds. Other calls need readiness and waits."),
+            ("NetInetGetErrno", "errnothread", "Per guest thread. A short stack returns 0x80410005."),
+            ("NetInetGetPspError", "errnothread errors", "Fresh thread, success, bad descriptor and short stack only."),
+            ("NetApctlScan", "offline", "Unlinked while disconnected. ScanUser is a separate import."),
+            ("NetApctlGetBSSDescIDList", "offline", "Unlinked while disconnected. No list is written."),
+            ("NetApctlGetBSSDescEntry", "offline", "Unlinked while disconnected. No entry is written."),
+            ("NetGetMallocStat", "offline", "NULL returns 0x80410103. The recording gives no exact peak or free size."),
+        )
+    },
+    "h_HttpGetNetworkPspError": {
+        "status": "controlled_unsupported",
+        "description": "Named stop. No recorded error word after an offline HTTP request.",
+    },
     "h_NetInetInit": {
         "status": "partial",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_net_inet_lifecycle_without_network",
             "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/apscan (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): fresh sceNetInetInit returns 0 after utility module and core Net setup",
         ],
-        "limitation": "models only Inet lifecycle state after core Net and both COMMON and INET modules are ready; duplicate Init and unmet setup stop by name; guest pool and thread effects beyond core Net are unmeasured, and sockets, access-point control, DNS, and host transport are not enabled",
+        "limitation": "models only Inet lifecycle state after core Net and both COMMON and INET modules are ready; duplicate Init and unmet setup stop by name; guest pool and thread effects beyond core Net are unmeasured. Socket descriptors are local to this Inet lifetime",
     },
     "h_NetInetTerm": {
         "status": "partial",
@@ -1220,7 +1251,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_net_inet_lifecycle_without_network",
             "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/apscan (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): active sceNetInetTerm returns 0 before core Net Term and module unload",
         ],
-        "limitation": "clears active Inet state before core Net teardown; early or repeated Term and Term while Resolver is active stop by name; LoadExec clears Inet with the process's core Net and module state",
+        "limitation": "clears active Inet state before core Net teardown; early or repeated Term and Term with open sockets or active Resolver or Apctl stop by name; LoadExec clears Inet with the process's core Net and module state",
     },
     "h_HttpInit": {
         "status": "partial",
@@ -1715,7 +1746,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
             "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
         ],
-        "limitation": "0 for a live or ended thread and 0x80410104 for an unknown id (recorded); there is no per-thread network state to free",
+        "limitation": "0 for a live or ended thread and 0x80410104 for an unknown id (recorded); the model discards the thread's Inet error record",
     },
     "h_NetEtherStrton": {
         "status": "partial",
@@ -1748,7 +1779,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
             "PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)",
         ],
-        "limitation": "family 2 only; another family stops by name, because its error is read with sceNetInetGetErrno, which has no handler",
+        "limitation": "IPv4 only. Families 0 and 23 fail with errno 106. Other families stop by name",
     },
     "h_NetInetInetNtop": {
         "status": "partial",
@@ -1756,7 +1787,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_net_offline_utilities",
             "PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)",
         ],
-        "limitation": "family 2 only; another family or a buffer that is too small stops by name, because its error is read with sceNetInetGetErrno, which has no handler",
+        "limitation": "IPv4 only. Family 0 and short buffers fail with errno 106 and 28. Other families and invalid buffers stop by name",
     },
     "h_NetApctlInit": {
         "status": "partial",
@@ -1775,7 +1806,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): Term before the first Init returns 0",
             "PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added",
         ],
-        "limitation": "disconnected Inet with WLAN on only. Term with handlers still added drops them, which is PPSSPP-derived and logs once. Term in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers",
+        "limitation": "disconnected Inet with WLAN on only. Term with handlers still added drops them, which is PPSSPP-derived and logs once. Term before Init in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers",
     },
     "h_NetApctlGetState": {
         "status": "partial",
@@ -6146,6 +6177,42 @@ for _adhoc_handler in _ADHOC_ONLINE_HANDLERS:
             "unless SR_ADHOC_ENABLED=1 (#1139)"
         ),
     }
+
+# The public NID corpus covers more games than the private route in #4323.
+OFFLINE_STOPS = {
+    prefix + suffix: reason
+    for prefix, suffixes, reason in (
+        ("sceNetInet", "Accept Listen", "No guest listener or pending connection queue."),
+        ("sceNetInet", "Shutdown CloseWithRST", "No half-close or peer reset state."),
+        ("sceNetInet", "SocketAbort", "No blocked socket wait to interrupt."),
+        ("sceNetInet", "Getpeername Getsockname", "No peer or full local address record."),
+        ("sceNetInet", "Getsockopt Setsockopt", "Socket options and their effects are not modelled."),
+        ("sceNetInet", "GetTcpcbstat GetUdpcbstat", "No guest protocol control block list."),
+        ("sceNetInet", "Poll", "Socket readiness and timed waits are not modelled."),
+        ("sceNetInet", "Sendto Recvfrom", "No datagram delivery or source address queue."),
+        ("sceNetInet", "Sendmsg Recvmsg", "No message queues or scatter and gather support."),
+        ("sceNetApctl", "ScanUser ScanSSID2", "No scan events or nearby access point data."),
+        ("sceNetApctl", "GetBSSDescEntryUser GetBSSDescEntry2 GetBSSDescIDListUser GetBSSDescIDList2",
+         "No access point scan results."),
+        ("sceNetApctl", "AddInternalHandler DelInternalHandler", "No recorded internal callback rules."),
+        ("sceNetApctl", "_6F5D2981 _A7BB73DF _lib2_4C19731F _lib2_69745F0A _lib2_C20A144C",
+         "No confirmed call signature."),
+        ("sceHttp", "AbortRequest GetNetworkErrno", "No recorded result after a failed host lookup."),
+        ("sceHttp", "AddCookie GetProxy SetProxy", "No cookie store or proxy settings."),
+        ("sceHttp", "SetAuthInfoCB SetAuthInfoCallback SetMallocFunction SetRedirectCallback",
+         "No measured callback contract."),
+        ("sceHttps", "EnableOption GetSslError SetSslCallback", "No recorded offline TLS result."),
+        ("sceSsl", "GetUsedMemoryCurrent GetUsedMemoryMax", "SSL heap use is unknown."),
+        ("sceSsl", "GetIssuerName GetKeyUsage GetNameEntryCount GetNameEntryInfo GetNotAfter GetNotBefore "
+         "GetSerialNumber GetSubjectName", "No guest certificate data."),
+        ("sceNet", "GetDropRate SetDropRate", "No packet loss settings."),
+        ("sceNet", "Memcmp Memmove Rand Sprintf Strcasecmp Strchr Strcmp Strcpy Strlen Strncmp Strncpy Strtoul",
+         "No verified PSP library contract for this helper."),
+        ("sceNetUpnp", "GetNatInfo Init Start Stop Term", "No offline router discovery record."),
+        ("sceNetplayDialog", "GetStatus InitStart ShutdownStart Update", "No recorded offline dialog sequence."),
+    )
+    for suffix in suffixes.split()
+}
 
 # handler name -> status mapping. Preserved for direct consumers and gate checks.
 HANDLER_STATUS: dict[str, str] = {h: meta["status"] for h, meta in HANDLER_METADATA.items()}

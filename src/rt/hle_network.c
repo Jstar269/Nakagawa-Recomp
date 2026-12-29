@@ -188,7 +188,13 @@ static uint32_t h_NetTerm(CpuState *s) {
  * and Term before core teardown returns 0. The disconnected apctlinit case
  * does not connect to an access point. This model owns only Inet's lifecycle
  * state. Guest pool or thread effects beyond core Net and other call orders
- * are unmeasured. Socket operations do not acquire support from Init. */
+ * are unmeasured. */
+static struct {
+    struct { uint32_t type, port, refused; } fd[256];
+    uint32_t last;
+    struct { uint32_t uid, error; } thread[128]; /* scheduler MAXTHREADS */
+} s_inet;
+
 static uint32_t h_NetInetInit(CpuState *s) {
     (void)s;
     if (s_netinet_inited)
@@ -196,6 +202,7 @@ static uint32_t h_NetInetInit(CpuState *s) {
     if (!s_netlib.inited || !hle_utility_inet_modules_loaded())
         return hle_unmodelled_stop("sceNetInetInit", "without core Net initialized and COMMON and INET "
                                    "modules loaded (UNMEASURED)");
+    memset(&s_inet, 0, sizeof s_inet);
     s_netinet_inited = 1;
     return 0u;
 }
@@ -208,6 +215,8 @@ static uint32_t h_NetInetTerm(CpuState *s) {
         return hle_unmodelled_stop("sceNetInetTerm", "while sceNetResolver is initialized (UNMEASURED teardown order)");
     if (s_netapctl_state == NET_APCTL_ACTIVE)
         return hle_unmodelled_stop("sceNetInetTerm", "while sceNetApctl is initialized (UNMEASURED teardown order)");
+    for (unsigned i = 1; i < 256; i++)
+        if (s_inet.fd[i].type) return hle_unmodelled_stop("sceNetInetTerm", "with open sockets is not measured");
     if (s_netresolver_state == NET_RESOLVER_TERMINATED)
         s_netresolver_state = NET_RESOLVER_INET_ENDED;
     if (s_netapctl_state == NET_APCTL_TERMINATED)
@@ -233,6 +242,152 @@ static int net_offline_inet_stack_ready(CpuState *s) {
     return s_netinet_inited && !adhocctl_inited() && h_WlanOn(s);
 }
 
+static uint32_t resolver_no_stack(const char *name) {
+    return hle_unmodelled_stop(name, "outside the disconnected Inet stack with WLAN on (UNMEASURED)");
+}
+
+/* PSPAutotests 49ed32cd, tests/net/inet/errors, states and errnothread. Descriptors
+ * run from 1 to 255. Only the guest owns them. No listener or transport exists here. */
+static uint32_t *inet_error(CpuState *s) {
+    const uint32_t uid = sched_current_uid();
+    if (!uid || !net_offline_inet_stack_ready(s)) return NULL;
+    SrThreadRunStatus status;
+    for (unsigned i = 0; i < 128; i++)
+        if (s_inet.thread[i].uid == uid) return &s_inet.thread[i].error;
+    for (unsigned i = 0; i < 128; i++) {
+        if (s_inet.thread[i].uid && !sched_thread_run_status(s_inet.thread[i].uid, &status)) continue;
+        s_inet.thread[i].uid = uid;
+        s_inet.thread[i].error = 0x80410001u;
+        return &s_inet.thread[i].error;
+    }
+    return NULL;
+}
+
+static uint32_t inet_fail(const char *name, uint32_t *error, uint32_t code) {
+    *error = code;
+    fprintf(stderr, "HLE: %s failed with errno %u\n", name, code);
+    return UINT32_MAX;
+}
+
+/* errnothread.c checks for 0xff0 free bytes. Its 4 KiB thread fails before
+ * it can create a socket or read the thread's error record. */
+static int inet_short_stack(CpuState *s) {
+    uint32_t base;
+    if (!sched_current_thread_stack_range(&base, NULL) || s->r[29] - base >= 0xff0u) return 0;
+    fprintf(stderr, "HLE: sceNetInet needs more stack space (0x80410005)\n");
+    return 1;
+}
+
+static uint32_t h_NetInetGetErrno(CpuState *s) {
+    uint32_t *error = inet_error(s);
+    if (!error) return resolver_no_stack("sceNetInetGetErrno");
+    return inet_short_stack(s) ? 0x80410005u : *error;
+}
+
+static uint32_t h_NetInetGetPspError(CpuState *s) {
+    uint32_t *error = inet_error(s);
+    if (!error) return resolver_no_stack("sceNetInetGetPspError");
+    if (inet_short_stack(s)) return 0x80410005u;
+    if (*error == 0x80410001u) return 0x80010001u;
+    if (*error == 9u) return 0x80010009u;
+    if (!*error) return 0u;
+    return hle_unmodelled_stop("sceNetInetGetPspError", "for errno %u is not measured", *error);
+}
+
+static uint32_t h_NetInetSocket(CpuState *s) {
+    const char *name = "sceNetInetSocket";
+    uint32_t *error = inet_error(s);
+    if (!error) return resolver_no_stack(name);
+    if (inet_short_stack(s)) return UINT32_MAX;
+    if (((A0 == 0 || A0 == 23) && A1 == 1 && !A2) ||
+        (A0 == 2 && ((!A1 && !A2) || (A1 == 99 && !A2) || (A1 == 1 && (A2 == 17 || A2 == 99)))))
+        return inet_fail(name, error, 123);
+    if (A0 != 2 || !((A1 == 1 && (!A2 || A2 == 6)) || (A1 == 2 && (!A2 || A2 == 17))))
+        return hle_unmodelled_stop(name, "for domain %u, type %u and protocol %u is not modelled", A0, A1, A2);
+    for (unsigned i = 0; i < 255; i++) {
+        uint32_t fd = (s_inet.last + i) % 255 + 1;
+        if (s_inet.fd[fd].type) continue;
+        s_inet.last = fd;
+        s_inet.fd[fd].type = A1;
+        *error = 0;
+        return fd;
+    }
+    return inet_fail(name, error, 24);
+}
+
+static int inet_open(uint32_t fd) { return fd < 256 && s_inet.fd[fd].type; }
+
+static uint32_t h_NetInetClose(CpuState *s) {
+    const char *name = "sceNetInetClose";
+    uint32_t *error = inet_error(s);
+    if (!error) return resolver_no_stack(name);
+    if (!inet_open(A0)) return inet_fail(name, error, 9);
+    memset(&s_inet.fd[A0], 0, sizeof s_inet.fd[A0]);
+    *error = 0;
+    return 0;
+}
+
+/* bind.expected and reuse.expected: without reuse options, ANY and loopback
+ * conflict on the same port. TCP and UDP have separate port spaces. */
+static uint32_t h_NetInetBind(CpuState *s) {
+    const char *name = "sceNetInetBind";
+    uint32_t *error = inet_error(s);
+    if (!error) return resolver_no_stack(name);
+    if (!inet_open(A0) || !A1 || !sr_guest_span_readable(A1, 16) || s_inet.fd[A0].refused)
+        return hle_unmodelled_stop(name, "with this socket or address is not measured");
+    if (!A2 || A2 == 4 || s_inet.fd[A0].port) return inet_fail(name, error, 22);
+    if (A2 != 16) return hle_unmodelled_stop(name, "with length %u is not measured", A2);
+    uint32_t port = MEM_R16(A1 + 2), addr = MEM_R32(A1 + 4);
+    if (MEM_R8(A1 + 1) == 1) return inet_fail(name, error, 125);
+    if (MEM_R8(A1 + 1) != 2) return hle_unmodelled_stop(name, "outside IPv4");
+    if (addr && addr != 0x0100007fu) return inet_fail(name, error, 125);
+    if (!port) return hle_unmodelled_stop(name, "needs a PSP port number for port zero");
+    for (unsigned i = 1; i < 256; i++)
+        if (s_inet.fd[i].type == s_inet.fd[A0].type && s_inet.fd[i].port == port)
+            return inet_fail(name, error, 112);
+    s_inet.fd[A0].port = port;
+    *error = 0;
+    return 0;
+}
+
+static uint32_t h_NetInetConnect(CpuState *s) {
+    const char *name = "sceNetInetConnect";
+    uint32_t *error = inet_error(s);
+    if (!error) return resolver_no_stack(name);
+    if (!inet_open(A0) || s_inet.fd[A0].type != 1 || s_inet.fd[A0].port || !A1 || A2 != 16 ||
+        !sr_guest_span_readable(A1, 16) || MEM_R8(A1 + 1) != 2 || !MEM_R16(A1 + 2) || MEM_R32(A1 + 4) != 0x0100007fu)
+        return hle_unmodelled_stop(name, "only covers TCP to a closed loopback port");
+    if (s_inet.fd[A0].refused) return inet_fail(name, error, 22);
+    s_inet.fd[A0].refused = 1;
+    return inet_fail(name, error, 111);
+}
+
+static uint32_t inet_transfer(CpuState *s, const char *name, int send) {
+    uint32_t *error = inet_error(s);
+    if (!error) return resolver_no_stack(name);
+    if (!inet_open(A0)) return inet_fail(name, error, 9);
+    if (s_inet.fd[A0].refused || !A1 || !A2 ||
+        (send ? A3 || !sr_guest_span_readable(A1, A2) : A3 != 0x80 || !sr_guest_span_writable(A1, A2)))
+        return hle_unmodelled_stop(name, "outside the recorded unconnected calls");
+    if (s_inet.fd[A0].type == 1) return inet_fail(name, error, 128);
+    if (send) return inet_fail(name, error, 121);
+    return hle_unmodelled_stop(name, "needs a UDP receive queue");
+}
+static uint32_t h_NetInetSend(CpuState *s) { return inet_transfer(s, "sceNetInetSend", 1); }
+static uint32_t h_NetInetRecv(CpuState *s) { return inet_transfer(s, "sceNetInetRecv", 0); }
+
+/* blocking.expected: invalid microseconds leave the read set intact. */
+static uint32_t h_NetInetSelect(CpuState *s) {
+    const char *name = "sceNetInetSelect";
+    uint32_t *error = inet_error(s);
+    if (!error) return resolver_no_stack(name);
+    uint32_t tv = stack_arg(s, 0);
+    if (A0 <= 256 && A1 && sr_guest_span_readable(A1, 32) && !A2 && !A3 && tv &&
+        sr_guest_span_readable(tv, 8) && !MEM_R32(tv) && MEM_R32(tv + 4) == 1000000)
+        return inet_fail(name, error, 22);
+    return hle_unmodelled_stop(name, "needs socket readiness and wait handling");
+}
+
 /* ---- Resolver objects with no network (#4323). PSPAutotests
  * 49ed32cd5890d3817d18d253fa7ea95b7faa8279, tests/net/inet/offline.expected, recorded on a PSP with the
  * WLAN switch on and no access point: Create needs no sceNetResolverInit; it takes a buffer of 1 byte or
@@ -251,10 +406,6 @@ static int net_offline_inet_stack_ready(CpuState *s) {
 static struct { int used, pending; } s_resolver[RESOLVER_MAX];
 
 static int resolver_live(uint32_t rid) { return rid >= 1u && rid <= RESOLVER_MAX && s_resolver[rid - 1u].used; }
-
-static uint32_t resolver_no_stack(const char *name) {
-    return hle_unmodelled_stop(name, "outside the disconnected Inet stack with WLAN on (UNMEASURED)");
-}
 
 static uint32_t h_NetResolverCreate(CpuState *s) {
     static const char name[] = "sceNetResolverCreate";
@@ -595,6 +746,26 @@ static uint32_t h_NetApctlDisconnect(CpuState *s) {
     return 0u;
 }
 
+/* PSPAutotests tests/net/inet/offline.expected (49ed32cd). The plain scan
+ * imports are unlinked. ScanUser is a different call that starts a real scan. */
+static uint32_t apctl_unlinked(CpuState *s, const char *name) {
+    if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)
+        return hle_unmodelled_stop(name, "outside an initialized sceNetApctl");
+    fprintf(stderr, "HLE: %s is not linked (0x8002013a)\n", name);
+    return SCE_KERNEL_ERROR_LIBRARY_NOT_YET_LINKED;
+}
+static uint32_t h_NetApctlScan(CpuState *s) { return apctl_unlinked(s, "sceNetApctlScan"); }
+static uint32_t h_NetApctlGetBSSDescIDList(CpuState *s) { return apctl_unlinked(s, "sceNetApctlGetBSSDescIDList"); }
+static uint32_t h_NetApctlGetBSSDescEntry(CpuState *s) { return apctl_unlinked(s, "sceNetApctlGetBSSDescEntry"); }
+
+static uint32_t h_NetGetMallocStat(CpuState *s) {
+    if (net_offline_inet_stack_ready(s) && !A0) {
+        fprintf(stderr, "HLE: sceNetGetMallocStat needs an output buffer (0x80410103)\n");
+        return 0x80410103u;
+    }
+    return hle_unmodelled_stop("sceNetGetMallocStat", "the PSP pool usage is unknown");
+}
+
 /* sceNetThreadAbort(thid) and sceNetFreeThreadinfo(thid), in the same recording: 0 for the current thread
  * and, for FreeThreadinfo, an ended one; 0 and an unknown id are 0x80410104. An abort ends a socket call a
  * thread waits in; no call modelled here waits offline, so there is nothing to end. With ad hoc play on
@@ -609,6 +780,9 @@ static uint32_t net_thread_call(CpuState *s, const char *name, int abort_wait) {
     uint32_t wanted = A0;
     if (!wanted) return 0x80410104u;
     (void)sched_visit_threadman_ids(SR_TMID_THREAD, net_thread_match, &wanted);
+    if (!wanted && !abort_wait)
+        for (unsigned i = 0; i < 128; i++)
+            if (s_inet.thread[i].uid == A0) s_inet.thread[i].uid = 0;
     return wanted ? 0x80410104u : 0u;
 }
 static uint32_t h_NetThreadAbort(CpuState *s) { return net_thread_call(s, "sceNetThreadAbort", 1); }
@@ -650,8 +824,7 @@ static uint32_t h_NetEtherStrton(CpuState *s) {
  * tests/net/inet/addr.expected (49ed32cd, recorded on a PSP), 18 texts: InetAddr and InetAton take one to
  * four parts, each decimal, octal (0) or hex (0x), the last filling the bytes that are left; InetPton
  * takes four decimal parts without a leading 0; all three allow a space behind. A failure is -1, 0 and 0
- * with nothing written. A part past 32 bits, another family, and an InetNtop buffer that is too small
- * (their error is read with sceNetInetGetErrno, which has no handler) stop the run by name. */
+ * with nothing written. A part past 32 bits stops by name. */
 enum { INET_TEXT_BAD, INET_TEXT_OK, INET_TEXT_UNMEASURED };
 static int inet_parse(const char *text, int strict, uint32_t *out) {
     uint32_t part[4] = { 0 };
@@ -710,16 +883,29 @@ static uint32_t inet_text_to(const char *name, uint32_t text, uint32_t out, int 
 }
 static uint32_t h_NetInetInetAton(CpuState *s) { return inet_text_to("sceNetInetInetAton", A0, A1, 0); }
 static uint32_t h_NetInetInetPton(CpuState *s) {
-    if (A0 != 2u) return hle_unmodelled_stop("sceNetInetInetPton", "with family %u needs sceNetInetGetErrno", A0);
+    if (A0 != 2u) {
+        uint32_t *error = inet_error(s);
+        if (error && (A0 == 0 || A0 == 23)) return inet_fail("sceNetInetInetPton", error, 106);
+        return hle_unmodelled_stop("sceNetInetInetPton", "with family %u is not modelled", A0);
+    }
     return inet_text_to("sceNetInetInetPton", A1, A2, 1);
 }
 static uint32_t h_NetInetInetNtop(CpuState *s) {
     static const char name[] = "sceNetInetInetNtop";
     char text[16];
+    uint32_t *error = inet_error(s);
+    if (error && !A0) {
+        inet_fail(name, error, 106);
+        return 0;
+    }
     if (A0 != 2u || !A1 || !sr_guest_span_readable(A1, 4u))
         return hle_unmodelled_stop(name, "with family %u and address 0x%08x is not modelled", A0, A1);
     const uint32_t n = (uint32_t)snprintf(text, sizeof text, "%u.%u.%u.%u", MEM_R8(A1), MEM_R8(A1 + 1u),
                                           MEM_R8(A1 + 2u), MEM_R8(A1 + 3u)) + 1u;
+    if (error && A2 && A3 && A3 < n && sr_guest_span_writable(A2, A3)) {
+        inet_fail(name, error, 28);
+        return 0;
+    }
     if (!A2 || A3 < n || !sr_guest_span_writable(A2, n))
         return hle_unmodelled_stop(name, "with buffer 0x%08x of size %u is not modelled", A2, A3);
     for (uint32_t i = 0; i < n; i++) MEM_W8(A2 + i, (uint8_t)text[i]);
@@ -5259,7 +5445,7 @@ static uint32_t h_NetAdhocMatchingGetPoolStat(CpuState *s) {
  * a connection would use, and none is ever made, so nothing a game sees later depends on them.
  * sceHttpsEnableOption has no public reference and stays a named stop.
  *
- * sceHttpGetNetworkPspError stays a registered refusal. The rest of both libraries has no handler and stops
+ * sceHttpGetNetworkPspError stops by name. The rest of both libraries has no handler and stops
  * the run by name. */
 #define HTTP_INVALID_ID 0x80431100u
 #define HTTP_NOT_FOUND 0x80431025u
@@ -5474,6 +5660,11 @@ static uint32_t http_header(CpuState *s, const char *call, int add) {
 static uint32_t h_HttpAddExtraHeader(CpuState *s) { return http_header(s, "sceHttpAddExtraHeader", 1); }
 static uint32_t h_HttpDeleteHeader(CpuState *s) { return http_header(s, "sceHttpDeleteHeader", 0); }
 
+static uint32_t h_HttpGetNetworkPspError(CpuState *s) {
+    (void)s;
+    return hle_unmodelled_stop("sceHttpGetNetworkPspError", "the offline error word is not measured");
+}
+
 static uint32_t h_HttpSendRequest(CpuState *s) {
     static const char name[] = "sceHttpSendRequest";
     if (!s_http_inited) return http_before_init(name);
@@ -5663,10 +5854,19 @@ void hle_register_unregistered_import_network_1(void) {
     sr_hle_register(0x1bdf5d13u, "sceNetInetInetAton", h_NetInetInetAton);
     sr_hle_register(0xe30b8c19u, "sceNetInetInetPton", h_NetInetInetPton);
     sr_hle_register(0xd0792666u, "sceNetInetInetNtop", h_NetInetInetNtop);
-    /* The net stack's memory bookkeeping, and ad hoc discovery, which has no peers to
-     * find, stay refused with the offline network code 0x80010086 (SCE_KERNEL_ERROR_ERRNO_
-     * FUNCTION_NOT_SUPPORTED): their answers with no network are not modelled yet. */
-    sr_hle_register_unsupported(0xcc393e48u, "sceNetGetMallocStat", 0x80010086u);
+    sr_hle_register(0x8b7b220fu, "sceNetInetSocket", h_NetInetSocket);
+    sr_hle_register(0x8d7284eau, "sceNetInetClose", h_NetInetClose);
+    sr_hle_register(0x1a33f9aeu, "sceNetInetBind", h_NetInetBind);
+    sr_hle_register(0x410b34aau, "sceNetInetConnect", h_NetInetConnect);
+    sr_hle_register(0x7aa671bcu, "sceNetInetSend", h_NetInetSend);
+    sr_hle_register(0xcda85c99u, "sceNetInetRecv", h_NetInetRecv);
+    sr_hle_register(0x5be8d595u, "sceNetInetSelect", h_NetInetSelect);
+    sr_hle_register(0xfbabe411u, "sceNetInetGetErrno", h_NetInetGetErrno);
+    sr_hle_register(0x8ca3a97eu, "sceNetInetGetPspError", h_NetInetGetPspError);
+    sr_hle_register(0xb3cf6849u, "sceNetApctlScan", h_NetApctlScan);
+    sr_hle_register(0x0c7ffa5cu, "sceNetApctlGetBSSDescIDList", h_NetApctlGetBSSDescIDList);
+    sr_hle_register(0x96beb231u, "sceNetApctlGetBSSDescEntry", h_NetApctlGetBSSDescEntry);
+    sr_hle_register(0xcc393e48u, "sceNetGetMallocStat", h_NetGetMallocStat);
     sr_hle_register_unsupported(0x941b3877u, "sceNetAdhocDiscoverInitStart", 0x80010086u);
     sr_hle_register_unsupported(0x52de1b97u, "sceNetAdhocDiscoverUpdate", 0x80010086u);
     sr_hle_register_unsupported(0x944ddbc6u, "sceNetAdhocDiscoverGetStatus", 0x80010086u);
@@ -5791,5 +5991,5 @@ void hle_register_unregistered_import_network_2(void) {
     sr_hle_register(0xf9d8eb63u, "sceHttpsEnd", h_HttpsEnd);
     sr_hle_register(0x87797bddu, "sceHttpsLoadDefaultCert", h_HttpsLoadDefaultCert);
     sr_hle_register(0xb3faf831u, "sceHttpsDisableOption", h_HttpsDisableOption);
-    sr_hle_register_unsupported(0x2255551eu, "sceHttpGetNetworkPspError", 0x80010086u);
+    sr_hle_register(0x2255551eu, "sceHttpGetNetworkPspError", h_HttpGetNetworkPspError);
 }
