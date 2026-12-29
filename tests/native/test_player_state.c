@@ -35110,7 +35110,7 @@ static void test_semicolon_data_folder_downloaded_tools_refused(const char *self
     size_t root_len = strlen(root);
     snprintf(root + root_len, sizeof(root) - root_len, "%csemicolon-tools", sep);
     if (nk_platform_dir_exists(root)) assert(native_test_remove_tree(root));
-    snprintf(data_root, sizeof(data_root), "%s%cdata;with;semicolon", root, sep);
+    snprintf(data_root, sizeof(data_root), "%s%ca;b;c", root, sep);
     snprintf(install_root, sizeof(install_root), "%s%crelease%cbin", root, sep, sep);
     snprintf(prereqs, sizeof(prereqs), "%s%crelease%cprereqs", root, sep, sep);
     snprintf(iso_path, sizeof(iso_path), "%s%csemicolon.iso", root, sep);
@@ -60860,7 +60860,7 @@ static int run_player_state_test(int argc, char **argv) {
     }
     if (argc == 2 && strcmp(argv[1], "--blocked-python-card") == 0) {
         char self[NK_MAX_PATH];
-        native_test_create_root("blocked-python-card");
+        native_test_create_root("py");  /* short on purpose, as "ps" below */
         native_test_isolate_user_data_roots();
         assert(nk_platform_absolute_path(argv[0], self, sizeof(self)));
         test_blocked_python_is_not_a_missing_one(self);
@@ -60940,7 +60940,7 @@ static int run_player_state_test(int argc, char **argv) {
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--build-tools") == 0) {
-        native_test_create_root("build-tools");
+        native_test_create_root("bt");  /* short on purpose, as "ps" below */
         native_test_isolate_user_data_roots();
         char self[NK_MAX_PATH];
         assert(nk_platform_get_executable_path(self, sizeof(self)));
@@ -60968,7 +60968,7 @@ static int run_player_state_test(int argc, char **argv) {
         return s_cases_not_run > 0 ? 77 : focused_run_status();
     }
     if (argc == 2 && strcmp(argv[1], "--build-cancel") == 0) {
-        native_test_create_root("build-cancel");
+        native_test_create_root("bc");  /* short on purpose, as "ps" below */
         native_test_isolate_user_data_roots();
         test_cancel_after_package_pass();
         test_download_cancel_question();
@@ -61224,7 +61224,8 @@ static int run_player_state_test(int argc, char **argv) {
     /* Per-run cache isolation (#735 item 8): every fixture below resolves its
      * cache, save and boot-event paths inside a temporary root, never inside
      * the developer's real per-user directories. */
-    native_test_create_root("player-state");
+    /* Short on purpose: a Windows build refuses a data folder of over 104 characters (#6050). */
+    native_test_create_root("ps");
     char self_executable[NK_MAX_PATH];
     if (!nk_platform_absolute_path(argv[0], self_executable,
                                    sizeof(self_executable))) {

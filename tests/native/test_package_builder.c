@@ -7298,7 +7298,8 @@ int main(int argc, char *argv[]) {
     /* Per-run cache isolation (#735 item 8): the fixtures below resolve their
      * cache paths inside a temporary root. The modes above return before any
      * fixture is written, and their child processes inherit this isolation. */
-    native_test_create_root("package-builder");
+    /* Short on purpose: a Windows build refuses a data folder of over 104 characters (#6050). */
+    native_test_create_root("pb");
     native_test_isolate_user_data_roots();
     native_test_assert_cache_root_isolated();
     native_test_assert_config_root_isolated();
