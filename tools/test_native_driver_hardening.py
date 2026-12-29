@@ -61,6 +61,10 @@ class TestNativeDriverHardening(unittest.TestCase):
                     "AUTHENTIC: The GE follows host time unless SR_GE_TIMING=1.",
                     "AUTHENTIC: Memory Stick reads are immediate. Disc read times are estimates.",
                 ])
+        run = subprocess.run([str(exe), "image_valid", str(image)], capture_output=True, text=True,
+                             env=dict(os.environ, SR_ACE="off", TEST_TIMING_PACKAGE="1"))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("AUTHENTIC:", run.stderr, "60 FPS game logic is not Authentic")
 
     def check_vsh_launch(self, desktop, compact, directory):
         # PSP Developer Wiki, https://www.psdevwiki.com/psp/Hardware (RAM Memory).
@@ -284,7 +288,10 @@ uint32_t sched_current_uid(void) {{ return 0; }}
 void sr_debug_init_watches(void) {{}}
 int sr_debug_streams_init(void) {{ return 0; }}
 void sr_profile_init(void) {{}}
-void sr_register_all(void) {{ g_registrations++; }}
+void sr_register_all(void) {{
+    g_registrations++;
+    if (getenv("TEST_TIMING_PACKAGE")) g_timing_package_on = 1;  /* as a build with a timing package does */
+}}
 /* The package's file patches (contract 9.6.1): HARNESS_FILE_PATCHES is what checking them answers. */
 int sr_file_patches_start(int wanted) {{
     const char *answer = getenv("HARNESS_FILE_PATCHES");

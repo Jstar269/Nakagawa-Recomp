@@ -29666,7 +29666,7 @@ static int coherence_fallback_log(void) {
     tif_capture_end(&capture, log, sizeof log);
     unsigned expected = 0;
     for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) {
-        if (g_ace_on || !fallback_reason_given(r)) continue;
+        if (g_ace_on || g_timing_package_on || !fallback_reason_given(r)) continue;
         char line[96];
         snprintf(line, sizeof line, "AUTHENTIC: software fallback: %s\n", gegpu_fallback_token(r));
         if (tif_count(log, line) != 1) ok = 0;
@@ -32775,6 +32775,10 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "rtt-1x-reads") == 0) return coherence_run_rtt_1x_reads();
         if (strcmp(only, "rtt-own-format") == 0) return coherence_run_rtt_own_format();
         if (strcmp(only, "fallback-counts") == 0) return coherence_fallback_log();
+        if (strcmp(only, "fallback-counts-timing") == 0) {
+            g_timing_package_on = 1;   /* 60 FPS game logic is not Authentic: the log names no limit */
+            return coherence_fallback_log();
+        }
         if (strcmp(only, "fallback-notice") == 0) return coherence_run_fallback_notice();
         if (strcmp(only, "host-depth") == 0) return coherence_run_host_depth();
         if (strcmp(only, "live-scale") == 0) return coherence_run_live_scale();
