@@ -785,10 +785,11 @@ the title "The saves couldn't be backed up.", why in `muted`, "Delete them anywa
 (first focus) and DELETE WITHOUT A BACKUP (`DANGER`). Back returns to the card with its boxes as they were. The
 question comes every time, and no setting answers it. A save that can't be read, or a Memory Stick in use, is no such
 case: nothing is removed and the error card says why. Before anything is deleted, every save is tried (#4947): it moves
-aside and straight back, by a rename that a full drive has room for too. When one can't move, because a program has a
-file in it open or the drive has no room even for the rename, nothing is removed and the error card names it. The saves
-themselves go last, together or not at all. One opened since the try sends them all back: they and the game stay, and
-the card says that what Nakagawa made for the game is already deleted. When Nakagawa or the PC stops while a save is on
+aside and straight back. When one can't move, because a program has a file in it open or the drive has no room even for
+the rename, nothing is removed and the error card names it. On a drive too full for the small record that a move needs,
+the try moves nothing: what Nakagawa made for the game goes first, which can free the room (#5807). The saves themselves
+go last, together or not at all. One that can't move then, or was opened since the try, sends them all back: they and
+the game stay, and the card says that what Nakagawa made for the game is already deleted. When Nakagawa or the PC stops while a save is on
 its way, the next start puts it back. When it stops while they are deleted, the next start deletes the rest, only
 those the removal named and only with the backup it made still there and whole, and the library says once that they are
 deleted and that the backup is on the Saves page, or that there is none (#6038). With anything unclear, another image

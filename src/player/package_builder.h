@@ -607,10 +607,11 @@ typedef enum {
 /* Unpacks the tools of a packed install, on the calling thread. The folder gets its name only
  * once every file in it matches the list and is on the disk, so a stop, a full disk or a power
  * cut leaves nothing a build would use, and the next call starts anew. One window unpacks at a
- * time; the others wait and then find the folder ready. The folders of other releases go last,
- * unless a build runs. Error codes: DISK_FULL (also before anything is written, when the drive
- * has too little room), PATH_TOO_LONG, DISK_WRITE_FAILED, and PREREQUISITE_BUNDLE_INVALID when
- * the ZIP's own files differ from the list. */
+ * time; the others wait and then find the folder ready. The folders of other releases go last, or
+ * first when the drive has no room beside them, and stay while a build runs. Error codes:
+ * DISK_FULL (also before anything is written, when the drive has too little room), PATH_TOO_LONG,
+ * DISK_WRITE_FAILED, and PREREQUISITE_BUNDLE_INVALID when the ZIP's own files differ from the
+ * list. */
 PackageUnpackResult package_builder_unpack_tools(const char *install_root, const char *data_root,
                                                  PackageUnpackProgress progress, void *context,
                                                  char *error_code, size_t error_code_size,

@@ -2469,7 +2469,8 @@ itself. A build that the setup wizard or the build queue starts unpacks them beh
   is refused with `PREREQUISITE_BUNDLE_INVALID`.
 - A second window waits for the first one's unpacking and uses its result.
 - After an update the first build unpacks the new release's tools. The old folder is deleted once the
-  new one is checked, unless a build runs.
+  new one is checked, or before the unpacking when the drive has no room for both. It stays while a
+  build runs.
 - The tools take about 270 MB there. **Remove build tools** deletes them; the next build unpacks them
   again.
 

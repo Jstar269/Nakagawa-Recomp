@@ -3680,7 +3680,8 @@ static void test_packed_tools_update_and_older_data_folder(void) {
     packed_create(&next, "packed-next", "next", data);
     assert(strcmp(old.folder, next.folder) != 0);
 
-    /* The old folder stays until the new one is checked: a failed or stopped update costs nothing. */
+    /* With room for both, the old folder stays until the new one is checked: a failed or stopped
+       update costs nothing. */
     PackedWatch stopped = {0};
     stopped.must_exist = old.folder;
     stopped.stop_at = PACKED_GENERATED;
