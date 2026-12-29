@@ -86,7 +86,7 @@ BUILD_FAILURES = frozenset({"BUILD_FAILED", "TIMED_OUT", "NO_REPORT"})
 NOT_RUN_YET = frozenset({"PENDING", "RUNNING"})
 # The open issue that has a named cause: the list of missing system functions, and the work on
 # instructions the generated code does not cover. The other causes have no issue of their own.
-CAUSE_ISSUES = {"UNSUPPORTED_IMPORT": 5680, "UNSUPPORTED_INSTRUCTION": 326}
+CAUSE_ISSUES = {"UNSUPPORTED_IMPORT": 6266, "UNSUPPORTED_INSTRUCTION": 326}
 # A cause name outside the failure-code taxonomy is never printed: it is counted as this.
 OTHER_CAUSE = "OTHER"
 NO_CAUSE = "NONE"

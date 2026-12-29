@@ -3365,7 +3365,7 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
 ## Game imports without handlers
 
 A game that calls a system function we don't have stops with its name, or with its number if no name is known.
-This command lists every call that PPSSPP has and we don't, with its number and source file (#5680):
+This command lists every call that PPSSPP has and we don't, with its number and source file (#6266):
 
 ```bash
 python tools/hle_manifest.py --ppsspp-gaps /path/to/ppsspp

@@ -101,7 +101,7 @@ class TierRuleTests(unittest.TestCase):
         causes = {(row["tier"], row["cause"]): (row["discs"], row["issue"])
                   for row in summary["causes"]}
         self.assertEqual(causes[(compat_table.NOT_BUILT, "COMPILE_FAILED")], (1, None))
-        self.assertEqual(causes[(compat_table.NO_FRAME, "UNSUPPORTED_IMPORT")], (1, 5680))
+        self.assertEqual(causes[(compat_table.NO_FRAME, "UNSUPPORTED_IMPORT")], (1, 6266))
         # A cause outside the failure-code taxonomy is never printed by name.
         self.assertEqual(causes[(compat_table.DRAWS_FRAMES, compat_table.OTHER_CAUSE)], (1, None))
         self.assertEqual(summary["settings"], [{"title_timeout_seconds": 2400,
@@ -975,8 +975,8 @@ class UnguardedRenderTests(unittest.TestCase):
         self.assertIn("[#326](https://github.com/Jstar269/nakagawa-recomp/issues/326)",
                       self.render(manifest([record("TEST75001", "Link Probe", "BUILD_FAILED",
                                                    failure="UNSUPPORTED_INSTRUCTION")])))
-        self.assertIn("| `UNSUPPORTED_IMPORT` | 1 | [#5680](https://github.com/Jstar269/"
-                      "nakagawa-recomp/issues/5680) |", block)
+        self.assertIn("| `UNSUPPORTED_IMPORT` | 1 | [#6266](https://github.com/Jstar269/"
+                      "nakagawa-recomp/issues/6266) |", block)
         self.assertIn("| `COMPILE_FAILED` | 1 | none |", block)
         self.assertTrue(block.startswith(compat_table.DOC_BEGIN + "\n"))
         self.assertTrue(block.endswith(f"\n\n{compat_table.DOC_END}\n"))

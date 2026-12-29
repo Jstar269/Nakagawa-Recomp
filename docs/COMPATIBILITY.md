@@ -409,7 +409,7 @@ Where they stop, by named cause ([`FAILURE_CODES.md`](FAILURE_CODES.md)):
 | Does not build | `ANALYZER_VARIABLE_IMPORTS_UNSUPPORTED` | 1 | none |
 | Does not build | `GUEST_MODULE_FORMAT_UNSUPPORTED` | 1 | none |
 | Builds, no frame in its first launch | `LAUNCH_TIMEOUT` (still running when its first launch ended) | 186 | none |
-| Builds, no frame in its first launch | `UNSUPPORTED_IMPORT` | 119 | [#5680](https://github.com/Jstar269/nakagawa-recomp/issues/5680) |
+| Builds, no frame in its first launch | `UNSUPPORTED_IMPORT` | 119 | [#6266](https://github.com/Jstar269/nakagawa-recomp/issues/6266) |
 | Builds, no frame in its first launch | `LAUNCH_FAILED` | 36 | none |
 | Builds, no frame in its first launch | `UNRESOLVED_DISPATCH_TARGET` | 25 | none |
 | Builds, no frame in its first launch | `UNSUPPORTED_INSTRUCTION` | 15 | [#326](https://github.com/Jstar269/nakagawa-recomp/issues/326) |
@@ -417,7 +417,7 @@ Where they stop, by named cause ([`FAILURE_CODES.md`](FAILURE_CODES.md)):
 | Builds, no frame in its first launch | `EXITED_ZERO_BEFORE_FRAMEBUFFER_SETUP` | 6 | none |
 | Builds, no frame in its first launch | `NO_FRAME_SUBMISSIONS` | 1 | none |
 | Draws frames | `LAUNCH_TIMEOUT` (still running when its first launch ended) | 203 | none |
-| Draws frames | `UNSUPPORTED_IMPORT` | 71 | [#5680](https://github.com/Jstar269/nakagawa-recomp/issues/5680) |
+| Draws frames | `UNSUPPORTED_IMPORT` | 71 | [#6266](https://github.com/Jstar269/nakagawa-recomp/issues/6266) |
 | Draws frames | `LAUNCH_FAILED` | 42 | none |
 | Draws frames | `UNRESOLVED_DISPATCH_TARGET` | 15 | none |
 | Draws frames | `UNSUPPORTED_INSTRUCTION` | 14 | [#326](https://github.com/Jstar269/nakagawa-recomp/issues/326) |
