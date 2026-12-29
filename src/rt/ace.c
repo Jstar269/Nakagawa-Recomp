@@ -582,6 +582,7 @@ static uint64_t s_limited_ns;       /* wall time of the windows judged DEVICE LI
 static uint64_t s_gpu_limited_ns;   /* of that, GPU LIMITED */
 static int s_ff_running;   /* ace_note_fast_forward: set by the scheduler, not by a run reset */
 static int s_online_room;   /* ace_online_room: set by the network code, not by a run reset */
+uint64_t (*ace_match_pump)(uint64_t now_ns);
 static AcePace s_pace;
 static AcePaceStats s_pace_stats;
 static uint32_t s_pace_vcount;
@@ -623,6 +624,7 @@ static void observation_reset(void) {
     memset(s_rate_vblanks, 0, sizeof(s_rate_vblanks));
     s_limited_ns = 0;
     s_gpu_limited_ns = 0;
+    ace_match_pump = NULL;
     ace_pace_reset(&s_pace);
     memset(&s_pace_stats, 0, sizeof(s_pace_stats));
     s_pace_vcount = 0;
@@ -1728,6 +1730,11 @@ void ace_note_vram_write(uint32_t off, uint32_t bytes) {
 void ace_pause_readout(void) {
     if (!g_ace_on) return;
     ace_step_break(&s_step);
+    if (s_eff.smooth == ACE_SMOOTH_MATCH) {
+        ace_match_pump = NULL;
+        ace_pace_held_missed(&s_pace, 0);
+        ace_pace_untake(&s_pace);
+    }
     s_have_view = 0;
     s_win_started = 0;
 }
@@ -1804,6 +1811,29 @@ static int step_flip(int new_frame, int hold, uint64_t now_ns) {
     return s_display_host_paced;
 }
 
+static int match_safe(void) {
+    return s_display_host_paced && !s_ff_running && !g_timing_package_on &&
+           (s_det.stable == ACE_RATE_K1 || ace_det_holds(&s_det)) &&
+           s_det.last_gap == (uint32_t)s_det.stable;
+}
+
+const char *ace_match_configure(AceMatch *m, uint64_t refresh_ns) {
+    if (g_timing_package_on) return "60 FPS game logic is on";
+    if (!refresh_ns) return "The display refresh rate is unknown.";
+    if (!match_safe()) return "This needs steady 30 or 60 FPS.";
+    const uint64_t pair = ACE_VBLANK_NS * s_det.stable;
+    const uint32_t full = ace_match_most(refresh_ns, pair);
+    if (!full) return "The display needs to be faster than the game.";
+    if (s_step.full != full || s_step.pair_ns != pair) {
+        ace_step_break(&s_step);
+        if (s_step.now == s_step.full || s_step.now > full) s_step.now = full;
+        s_step.full = full;
+        s_step.pair_ns = pair;
+    }
+    ace_match_rates(m, refresh_ns, pair, s_step.now);
+    return NULL;
+}
+
 int ace_flip(uint32_t fb, uint32_t bytes, uint32_t vcount, uint64_t now_ns) {
     if (!g_ace_on) return 0;
     AceTarget *t = target_touch(fb);
@@ -1832,10 +1862,11 @@ int ace_flip(uint32_t fb, uint32_t bytes, uint32_t vcount, uint64_t now_ns) {
         s_pace.held = 0;
         s_pace.owed = 0;
     }
-    /* A frame is held only when the detector gives it a VBLANK of its own (ace_det_holds): at a
-     * stable 30, and not when it runs ahead of that pace. A title that flips on every VBLANK
-     * replaces a held frame before its present. */
-    const int hold = !s_ff_running && ace_det_holds(&s_det);
+    /* x2 needs a spare VBLANK. Match display can also hold a 60 FPS frame. */
+    const int match = s_eff.smooth == ACE_SMOOTH_MATCH;
+    const int hold = match ? match_safe() : !s_ff_running && ace_det_holds(&s_det);
+    /* An early arrival uses its present for the older real picture. */
+    if (match && new_frame && s_pace.held) s_pace.owed = 1;
     /* Stepped aside, each frame is shown as it comes. A frame still held or owed is shown first,
      * through the pace as always: a real frame is never dropped for stepping aside. */
     const int aside = step_flip(new_frame, hold, now_ns);
@@ -1999,7 +2030,8 @@ void ace_pace_flip(AcePace *p, int new_frame, AceRate rate, int smooth, uint64_t
         p->owed = 0;
     }
     if (!smooth) p->show = ACE_SHOW_REAL;
-    else p->show = rate == ACE_RATE_K2 ? ACE_SHOW_BETWEEN : ACE_SHOW_KEEP;
+    else p->show = rate == ACE_RATE_K2 || (smooth == ACE_SMOOTH_MATCH && rate == ACE_RATE_K1)
+                 ? ACE_SHOW_BETWEEN : ACE_SHOW_KEEP;
 }
 
 void ace_pace_aside(AcePace *p, int new_frame, uint64_t now_ns) {
@@ -2119,7 +2151,7 @@ int ace_smooth_holds_newest(void) {
 }
 
 int ace_smooth_vblank(uint32_t vcount) {
-    return g_ace_on && ace_pace_vblank(&s_pace, vcount);
+    return g_ace_on && s_eff.smooth != ACE_SMOOTH_MATCH && ace_pace_vblank(&s_pace, vcount);
 }
 
 void ace_smooth_held_missed(int retry) {
@@ -2168,7 +2200,7 @@ void ace_smooth_note_present(AcePresentKind kind, uint64_t now_ns) {
         s_pace_stats.hold_count++;
         s_pace_stats.hold_sum_ns += ns;
         if (ns > s_pace_stats.hold_max_ns) s_pace_stats.hold_max_ns = ns;
-        if (ns > ACE_STEP_LATE_NS) s_step_trouble++;
+        if (ns > (s_eff.smooth == ACE_SMOOTH_MATCH ? s_step.pair_ns : ACE_STEP_LATE_NS)) s_step_trouble++;
     }
 }
 

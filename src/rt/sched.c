@@ -3009,13 +3009,28 @@ void sr_hle_refresh(void) {
     scheduler_latch_due_events();
 }
 
+/* Split an existing wait at a host refresh. After a present the caller reads the clock
+ * again against the same guest deadline, so the work comes out of idle time. */
+static void pace_wait_ns(uint64_t ns) {
+    if (ace_match_pump) {
+        uint64_t now = host_now_ns();
+        uint64_t next = ace_match_pump(now);
+        uint64_t end = now + ns;
+        if (next && next < end) end = next;
+        now = host_now_ns();
+        if (now >= end) return;
+        ns = end - now;
+    }
+    sched_host_delay_ns(ns);
+}
+
 /* Sleep (host) until the virtual clock reaches target_us. Real-time mode only. */
 static void sleep_until_us(uint64_t target_us) {
     sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
     for (;;) {
         uint64_t now = host_us();
         if (now >= target_us) break;
-        sched_host_delay_ns(pace_to_host_ns((target_us - now) * 1000u));
+        pace_wait_ns(pace_to_host_ns((target_us - now) * 1000u));
     }
     sr_rt_phase = SR_RT_PHASE_SCHED;
     vtime_refresh();
@@ -3050,12 +3065,14 @@ static void vblank_pace(void) {
         sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
         /* Round up: at 3x, one nanosecond short on the host can leave
          * the source unlatched while the pacer advances a whole frame. */
-        const uint64_t left = s_vbl_next_ns - now;
-        sched_host_delay_ns(1u + pace_to_host_ns(left - 1u));
+        do {
+            const uint64_t left = s_vbl_next_ns - now;
+            pace_wait_ns(1u + pace_to_host_ns(left - 1u));
+            now = pace_ns();
+        } while (ace_match_pump && now < s_vbl_next_ns);
         sr_perf_guest_idle_wait(wait_started);
         sr_exec_idle(exec_wait_started);
         sr_rt_phase = SR_RT_PHASE_SCHED;
-        now = pace_ns();
         if (now < s_vbl_next_ns) {
             vtime_refresh();
             return;
@@ -3140,6 +3157,7 @@ static int s_host_pump_valid;
 static void sched_pump_host_window(void) {
     if (!gui_on()) return;
     uint64_t now = host_now_ns();
+    if (ace_match_pump) ace_match_pump(now);
     if (s_host_pump_valid && now - s_host_pump_ns < SCHED_HOST_PUMP_PERIOD_NS) {
 #if defined(__ANDROID__) && defined(SR_SDL3VK)
         if (!sdl3vk_touch_pending()) return;

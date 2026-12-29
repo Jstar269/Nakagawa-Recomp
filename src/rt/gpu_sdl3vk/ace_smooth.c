@@ -67,6 +67,7 @@ typedef struct {
     int32_t size[2];
     uint32_t cut_blocks;
     uint32_t aux;
+    float position;
 } ComposePush;
 typedef char ace_push_fits[sizeof(ComposePush) <= sizeof(MatchPush) ? 1 : -1];
 
@@ -94,7 +95,7 @@ typedef struct {
 typedef struct {
     int valid;
     uint32_t epoch;                /* AceBetween.epoch when the images part was kept */
-    int cur;
+    int cur, searched;
     int have[2], have_mask[2], have_depth[2];
     VkImageLayout frame[2], depth[2], field[LEVELS], out;
     uint64_t pairs, pairs_mask, pairs_depth, depth_refused, serial;
@@ -107,6 +108,7 @@ struct AceBetween {
     int fail_w, fail_h;      /* the size whose images could not be made: not tried again */
     uint32_t max_dim;        /* the device's maxImageDimension2D */
     int cur;                 /* the newest frame */
+    int searched;            /* the field and cut count belong to this pair */
     int have[2];
     Img frame[2];
     Img field[LEVELS];
@@ -311,6 +313,7 @@ static void undo_keep_images(AceBetween *s) {
     AceUndo *u = &s->undo;
     u->epoch = s->epoch;
     u->cur = s->cur;
+    u->searched = s->searched;
     for (int i = 0; i < 2; i++) {
         u->have[i] = s->have[i];
         u->have_mask[i] = s->have_mask[i];
@@ -612,17 +615,15 @@ VkImage ace_smooth_record_aux(AceBetween *s, VkCommandBuffer cmd, VkImage src, i
     copy_frame(s, cmd, src, w, h, &s->frame[cur]);
     aux_store(s, cmd, cur, aux, w, h);
     s->cur = cur;
+    s->searched = 0;
     int have_old = s->have[old];
     s->have[cur] = 1;
     if (!between || !have_old) return VK_NULL_HANDLE;
+    return ace_smooth_compose(s, cmd, 0.5f);
+}
 
-    /* The start time is written once everything before it has finished: the game's drawing, and the
-     * copy above, which waits for the swapchain image. So neither is counted. */
-    const uint32_t slot = (uint32_t)((s->serial + 1u) % ACE_SMOOTH_MOTION_RING);
-    if (s->times) {
-        s->CmdResetQueryPool(cmd, s->times, slot * 2u, 2u);
-        s->CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->times, slot * 2u);
-    }
+static void search_pair(AceBetween *s, VkCommandBuffer cmd, int32_t pair_aux) {
+    const int old = !s->cur, w = s->w, h = s->h;
     for (int i = 0; i < 2; i++)
         img_barrier(s, cmd, &s->frame[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
@@ -630,15 +631,11 @@ VkImage ace_smooth_record_aux(AceBetween *s, VkCommandBuffer cmd, VkImage src, i
         img_barrier(s, cmd, &s->field[i], VK_IMAGE_LAYOUT_GENERAL,
                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1);
-    img_barrier(s, cmd, &s->out, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1);
     /* Both depth copies are bound whatever the pair uses; one never written is only made valid. */
     for (int i = 0; i < 2; i++)
         if (s->depth[i].layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             img_barrier(s, cmd, &s->depth[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, s->depth[i].layout == VK_IMAGE_LAYOUT_UNDEFINED);
-    int32_t pair_aux = (s->have_mask[old] && s->have_mask[cur] ? AUX_HUD : 0) |
-                       (s->have_depth[old] && s->have_depth[cur] ? AUX_DEPTH : 0);
     s->pairs++;
     if (pair_aux & AUX_HUD) s->pairs_mask++;
     if (pair_aux & AUX_DEPTH) s->pairs_depth++;
@@ -673,11 +670,31 @@ VkImage ace_smooth_record_aux(AceBetween *s, VkCommandBuffer cmd, VkImage src, i
     stats_barrier(s, cmd, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
+    s->searched = 1;
+}
+
+VkImage ace_smooth_compose(AceBetween *s, VkCommandBuffer cmd, float position) {
+    if (!s || !cmd || !s->have[0] || !s->have[1] || !(position > 0 && position < 1)) return VK_NULL_HANDLE;
+    const int cur = s->cur, old = !cur, w = s->w, h = s->h;
+
+    /* The start time is written once everything before it has finished: the game's drawing, and the
+     * copy above, which waits for the swapchain image. So neither is counted. */
+    const uint32_t slot = (uint32_t)((s->serial + 1u) % ACE_SMOOTH_MOTION_RING);
+    if (s->times) {
+        s->CmdResetQueryPool(cmd, s->times, slot * 2u, 2u);
+        s->CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->times, slot * 2u);
+    }
+    int32_t pair_aux = (s->have_mask[old] && s->have_mask[cur] ? AUX_HUD : 0) |
+                       (s->have_depth[old] && s->have_depth[cur] ? AUX_DEPTH : 0);
+    if (!s->searched) search_pair(s, cmd, pair_aux);
+    img_barrier(s, cmd, &s->out, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 1);
     ComposePush cp;
     cp.size[0] = w;
     cp.size[1] = h;
     cp.cut_blocks = (uint32_t)(k_level[CUT_LEVEL].cols * k_level[CUT_LEVEL].rows) * CUT_NUM / CUT_DEN;
     cp.aux = (uint32_t)pair_aux;
+    cp.position = position;
     s->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->compose);
     s->CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->layout, 0, 1,
                              &s->sets[old][LEVELS], 0, NULL);
@@ -774,6 +791,7 @@ void ace_smooth_discard(AceBetween *s) {
     /* The images were freed since (a size that could not be made): they hold nothing to undo. */
     if (u->epoch != s->epoch) return;
     s->cur = u->cur;
+    s->searched = u->searched;
     for (int i = 0; i < 2; i++) {
         s->have[i] = u->have[i];
         s->have_mask[i] = u->have_mask[i];

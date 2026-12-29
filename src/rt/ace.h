@@ -21,7 +21,7 @@
  * glyphs=on (sharp game text, #2110), mips=on and texpack=on (the title's texture pack, 11.3.4) do
  * not. Every other
  * key is required in v1, in any order, each once. A key or value for a feature this build
- * does not carry (smooth=match) is still parsed and refused. Anything else (an unknown version, key
+ * does not carry is still parsed and refused. Anything else (an unknown version, key
  * or value, a duplicate, a missing key, an empty field) refuses the whole line: Ace is off for
  * the run and one "ACE_MODE: refused (<reason>)" line says why. Unset is off and says nothing.
  * pad (late or off, 11.3.9) may be left out too: a missing pad or pad=off is off, pad=late needs
@@ -72,7 +72,7 @@
 /* Features that are part of this build. A feature that is not must be off in SR_ACE. */
 #define ACE_HAS_WIDE 1          /* wide=fill: widescreen Fill (#1881), the 3D scene in wings */
 #define ACE_HAS_SMOOTH 1        /* smooth=x2: one in-between per 30 Hz frame */
-#define ACE_HAS_SMOOTH_MATCH 0  /* smooth=match: the monitor's rate */
+#define ACE_HAS_SMOOTH_MATCH 1  /* smooth=match: the monitor's rate */
 #define ACE_HAS_SAS 1           /* sas=sinc: band-limited SAS voice resampling (#2054) */
 #define ACE_HAS_TESS 1          /* tess=2..4: finer Bezier and spline patches (#2053) */
 #define ACE_HAS_SHADOW 1        /* shadow=soft: soft edges on a title's declared blob shadows (11.3.13) */
@@ -650,13 +650,12 @@ int64_t ace_work_limit_present(AceWorkLimit *l, AceRate rate, int smooth, uint64
  * the guest. Host side only: these presents read private copies (gpu_sdl3vk/ace_smooth.h), and
  * the flip's own present still gives the capture and guest VRAM the real frame.
  *
- * Only the detector's stable 30 Hz class interpolates, and only a frame that does not run ahead
- * of that pace (ace_det_holds). Anything else shows each frame as it comes
- * (and keeps a copy, so the first frame of a 30 Hz stretch has a predecessor). */
+ * x2 needs steady 30 FPS. Match display also accepts steady 60 FPS.
+ * Outside those rates, show each frame and keep a copy for the next pair. */
 typedef enum {
     ACE_SHOW_REAL = 0,     /* no new frame, or smooth off: this present is today's */
-    ACE_SHOW_KEEP,         /* a new frame outside 30 Hz: show it and keep a copy */
-    ACE_SHOW_BETWEEN,      /* a new 30 Hz frame: show the in-between, hold the frame */
+    ACE_SHOW_KEEP,         /* show the new frame and keep a copy */
+    ACE_SHOW_BETWEEN,      /* show an in-between and hold the real frame */
     ACE_SHOW_OWED          /* a new frame while the one before it is owed: show that one, hold
                             * this one */
 } AceShow;
@@ -868,8 +867,7 @@ uint64_t ace_step_share_ns(const AceStep *s);
 
 /* ---- smooth motion at the display's own rate: which picture each refresh shows (#5196) -------- */
 
-/* The first stage of smooth=match, which no build offers yet (ACE_HAS_SMOOTH_MATCH): the pace alone,
- * for any refresh rate, tested with a fake clock. Nothing calls it in a run.
+/* The presenter also serves refreshes between guest VBLANKs.
  *
  * Real frames are numbered from 1 as they arrive. A point x runs through them by the same step at
  * each refresh: the refresh over the time between two real frames, or 1/n exactly when the display
@@ -911,6 +909,10 @@ typedef struct {
     uint64_t lost;         /* real frames never shown: several came within one refresh */
 } AceMatch;
 
+/* Optional host work on the scheduler thread. Returns the next host deadline, or zero. */
+extern uint64_t (*ace_match_pump)(uint64_t now_ns);
+/* Set the live pair rate and load budget. A reason means to show real frames alone. */
+const char *ace_match_configure(AceMatch *m, uint64_t refresh_ns);
 void ace_match_reset(AceMatch *m);
 /* The most in-betweens two real frames `pair_ns` apart have room for on this display. */
 uint32_t ace_match_most(uint64_t refresh_ns, uint64_t pair_ns);

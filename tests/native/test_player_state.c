@@ -43522,6 +43522,11 @@ static void test_play_mode_smooth_motion(void) {
     assert(r.part[PLAYER_PART_SMOOTH] == 0 && r.on && r.part[PLAYER_PART_FILTERING] == 16 &&
            r.part[PLAYER_PART_TEXT] == 1 && r.part[PLAYER_PART_NOTICE] == 1);
     assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "smooth=off") != NULL);
+    settings.enhanced.part[PLAYER_PART_SMOOTH] = 2;
+    player_play_resolve(&settings, "TEST90001", &r);
+    assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, ";smooth=match;"));
+    player_play_apply_logic_60(&r, true);
+    assert(!r.part[PLAYER_PART_SMOOTH] && settings.enhanced.part[PLAYER_PART_SMOOTH] == 2);
     /* The longest line the parts can make fits the runtime's buffer (src/rt/ace.h ACE_SPEC_MAX):
        each part takes the value that lengthens the line most, in Enhanced and in Ace, with the
        largest stick dead zone, so a new part or word without room fails here. */
@@ -43676,7 +43681,8 @@ static void expect_line_parses_in_runtime(const PlayerPlayResolved *r) {
     assert(c.notice == r->part[PLAYER_PART_NOTICE]);
     assert(c.wide == (r->part[PLAYER_PART_WIDE] ? ACE_WIDE_FILL : ACE_WIDE_OFF));
     assert(c.wide_shape == (r->part[PLAYER_PART_WIDE] ? r->part[PLAYER_PART_WIDE_SHAPE] : 0));
-    assert(c.smooth == (r->part[PLAYER_PART_SMOOTH] ? ACE_SMOOTH_X2 : ACE_SMOOTH_OFF));
+    assert(c.smooth == (r->part[PLAYER_PART_SMOOTH] == 2 ? ACE_SMOOTH_MATCH :
+                        r->part[PLAYER_PART_SMOOTH] ? ACE_SMOOTH_X2 : ACE_SMOOTH_OFF));
     assert(c.sas == (r->part[PLAYER_PART_SAS] ? ACE_SAS_SINC : ACE_SAS_OFF));
     assert(c.twin == (r->part[PLAYER_PART_TWIN] ? 1 : 0));
     assert(c.texpack == r->part[PLAYER_PART_TEXPACK]);

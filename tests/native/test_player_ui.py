@@ -21664,8 +21664,7 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIn(words, enhanced)
         ace = self.every_part_play_line({"mode": "ace"})
         self.assertTrue(ace.startswith(self.ACE_IS + "Ace for this game: 60 FPS game logic, "), ace)
-        self.assertTrue(ace.endswith("Smooth motion is off while it runs at 60 FPS: this build "
-                                     "smooths only 30 FPS games."), ace)
+        self.assertTrue(ace.endswith("Smooth motion is off while it runs at 60 FPS."), ace)
         for words in self.EVERY_PART_WORDS:
             self.assertIn(words, ace)
 

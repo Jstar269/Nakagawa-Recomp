@@ -11601,6 +11601,33 @@ static void test_compact_display_math(void) {
     expect(1, "compact display arithmetic matches wide time, deadlines and phase");
 }
 
+static uint64_t match_test_due;
+static unsigned match_test_pictures;
+
+static uint64_t match_test_pump(uint64_t now) {
+    if (now >= match_test_due) {
+        match_test_pictures++;
+        match_test_due += 1000000000u / 360u;
+        g_test_host_ns += 500000u;  /* half a millisecond to present */
+    }
+    return match_test_due;
+}
+
+/* sched.c's 60000/1001 clock. Present work inside a wait must not move either edge. */
+static void test_match_pacing(void) {
+    reset_sched();
+    begin_clock_fixture(1, 0);
+    vblank_pace();
+    match_test_due = 1000000u;
+    match_test_pictures = 0;
+    ace_match_pump = match_test_pump;
+    vblank_pace();
+    expect(match_test_pictures == 6 && g_test_host_ns == 16683333u && s_vbl_next_ns == 33366666u,
+           "six host refreshes leave the guest VBLANK grid alone");
+    ace_match_pump = NULL;
+    s_host_ns_fn = NULL;
+}
+
 /* ---- frame pacing bench (the player's frame limiter) ------------------------------------
  * vblank_pace() is the limiter: it sleeps the guest to the next 60000/1001 Hz edge and
  * advances the grid by exactly one period, skipping the edges a stall covered. The host clock
@@ -11847,6 +11874,7 @@ int main(int argc, char **argv) {
     test_deadlock_records_the_boot_event();
     test_module_start_thread_create_failure_stops_by_name();
     test_module_start_thread_is_deleted_on_return();
+    test_match_pacing();
     test_paced_vtime_is_host_anchored();
     test_idle_edge_order();
     test_idle_edge_cadence();
