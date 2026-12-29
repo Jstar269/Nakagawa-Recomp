@@ -4814,6 +4814,35 @@ class TestRuntimeDllStaging(unittest.TestCase):
                     else:
                         self.assertEqual(stage, [])
 
+    def test_one_call_makes_the_player_before_its_ui_test(self) -> None:
+        """#6229: on Windows both are staged into the build folder, so one call that makes both
+        makes one after the other. A call for the UI test alone does not make the player."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("GNU Make is unavailable")
+        assert make is not None
+        environment = os.environ.copy()
+        for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES"):
+            environment.pop(key, None)
+        with tempfile.TemporaryDirectory() as tmp:
+            build_root = Path(tmp).as_posix()
+            ui_test = f"{build_root}/nakagawa_player_ui_test.exe"
+            for goals, player_first in (([ui_test, "player"], True), ([ui_test, "display-smoke-player"], True),
+                                        ([ui_test, "showcase-smoke"], True), ([ui_test], False)):
+                with self.subTest(goals=[Path(goal).name for goal in goals]):
+                    completed = subprocess.run(
+                        [make, "--no-print-directory", "-n", "-p", "help", f"MAKECMDGOALS={' '.join(goals)}",
+                         "NK_INFO_ONLY=1", f"BUILD_ROOT={build_root}", "OS=Windows_NT"],
+                        cwd=ROOT, env=environment, capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", timeout=300, check=False)
+                    self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
+                    rule = re.search(rf"(?m)^{re.escape(ui_test)}: (?!export|[A-Z_]+ :?=)(.*)$", completed.stdout)
+                    self.assertIsNotNone(rule, "the database has no rule for the UI test")
+                    assert rule is not None
+                    needed, _, order_only = rule.group(1).partition(" | ")
+                    self.assertEqual("player" in order_only.split(), player_first)
+                    self.assertNotIn("player", needed.split(), "a finished UI test would be linked again")
+
     def test_staging_copies_ttf_closure_and_licence_files(self) -> None:
         import stage_runtime_dlls
 

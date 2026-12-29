@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -1639,6 +1640,171 @@ class LinuxPackageNoticeTests(unittest.TestCase):
         with self.assertRaisesRegex(PackageRouteError, r"PROJECT_OUTPUT_IS_THIRD_PARTY: libSDL3\.so\.0 named"):
             package_notices.generate_package_notices(
                 self.pkg_dir, repo_root=ROOT, toolchain_root=self.no_toolchain, project_outputs=("libSDL3.so.0",))
+
+
+#: One staging step in a process of its own, as each launcher's build runs it, with made-up DLLs
+#: and with stops at chosen places so that two steps meet in the worst order every time.
+_STAGING_STEP = '''
+import sys
+import time
+from pathlib import Path
+
+tools, package, dlls, marks, role = sys.argv[1:]
+sys.path.insert(0, tools)
+import package_notices
+import stage_runtime_dlls
+
+GRAPH = {"SDL3_ttf.dll": ["SDL3.dll", "libfreetype-6.dll"], "libfreetype-6.dll": ["zlib1.dll"]}
+
+
+def mark(name):
+    (Path(marks) / name).touch()
+
+
+def wait_for(names, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if any((Path(marks) / name).exists() for name in names):
+            return
+        time.sleep(0.01)
+
+
+move = Path.rename
+
+
+def stop_between(self, target):
+    """The first step stops after the old notices are away and before its own are there."""
+    if Path(target).name == "THIRD_PARTY_NOTICES" and Path(target).parent.name == "package":
+        mark("between")
+        if role == "killed":
+            time.sleep(600)
+        wait_for(["second-waits", "second-ended"], 120)
+        # A lock that locks nothing lets the second step end now.
+        wait_for(["second-ended"], 1)
+    return move(self, target)
+
+
+if role in ("first", "killed"):
+    Path.rename = stop_between
+if role == "second":
+    wait_for(["between"], 120)
+    lock = getattr(package_notices, "_sole_writer", None)
+    if lock is not None:
+        def told(folder):
+            mark("second-waits")
+            return lock(folder)
+        package_notices._sole_writer = told
+try:
+    stage_runtime_dlls.stage_runtime_dlls(
+        Path(package), search_dirs=[Path(dlls)], env={}, imports_of=lambda path: GRAPH.get(path.name, []),
+        is_system=lambda name: False, toolchain_root=Path(dlls) / "missing-toolchain",
+        include_ui_fonts=True, refresh=True)
+finally:
+    mark(f"{role}-ended")
+'''
+
+
+class TwoStagingStepsTests(unittest.TestCase):
+    """#6229: the normal launcher and the one for the tests are staged into one folder, by one make
+    call or by two builds in two windows, and each step replaces the same notices."""
+
+    DLLS = ("SDL3.dll", "SDL3_ttf.dll", "libfreetype-6.dll", "zlib1.dll")
+
+    def setUp(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.tmp = Path(tmpdir.name).resolve()
+        self.dlls = self.tmp / "dlls"
+        self.dlls.mkdir()
+        for name in self.DLLS:
+            (self.dlls / name).write_bytes(b"MZ\0\0synthetic-" + name.encode() * 50_000)
+
+    def _folder(self, name: str) -> Path:
+        package = self.tmp / name / "package"
+        package.mkdir(parents=True)
+        for launcher in ("nakagawa_player.exe", "nakagawa_player_ui_test.exe"):
+            (package / launcher).write_bytes(b"MZ\0\0synthetic launcher")
+        return package
+
+    def _start(self, package: str | Path, marks: Path, role: str) -> subprocess.Popen[str]:
+        marks.mkdir(exist_ok=True)
+        step = subprocess.Popen(
+            [sys.executable, "-B", "-c", _STAGING_STEP, str(ROOT / "tools"), str(package), str(self.dlls),
+             str(marks), role],
+            cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+            errors="replace")
+
+        def stop() -> None:
+            if step.poll() is None:
+                step.kill()
+            if step.stdout is not None and not step.stdout.closed:
+                step.communicate()
+
+        self.addCleanup(stop)
+        return step
+
+    def _ends_well(self, step: subprocess.Popen[str], what: str) -> None:
+        output, _ = step.communicate(timeout=300)
+        self.assertEqual(step.returncode, 0, f"{what} failed:\n{output}")
+
+    def _wait_for(self, mark: Path, step: subprocess.Popen[str]) -> None:
+        end = time.monotonic() + 120
+        while not mark.exists():
+            if step.poll() is not None:
+                self.fail(f"the step ended and never came to {mark.name!r}:\n{step.communicate()[0]}")
+            if time.monotonic() > end:
+                self.fail(f"the step did not come to {mark.name!r} in two minutes")
+            time.sleep(0.01)
+
+    def _tree(self, package: Path) -> dict[str, str]:
+        return {path.relative_to(package).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in self.tmp.rglob("*") if path.is_relative_to(package) and path.is_file()}
+
+    def _alone(self) -> dict[str, str]:
+        """Every file that one step on its own leaves."""
+        package = self._folder("alone")
+        self._ends_well(self._start(package, self.tmp / "marks-alone", "alone"), "one step alone")
+        tree = self._tree(package)
+        for name in (*self.DLLS, "THIRD_PARTY_NOTICES/index.json", "THIRD_PARTY_NOTICES.txt", "SOURCE.txt",
+                     "RELINK.md", *package_notices.PROJECT_NOTICE_FILES):
+            self.assertIn(name, tree)
+        return tree
+
+    def test_two_steps_on_one_folder_both_end_well(self) -> None:
+        alone = self._alone()
+        package = self._folder("shared")
+        # The first round starts without notices, the others replace the ones of the round before.
+        for number in range(3):
+            with self.subTest(round=number):
+                marks = self.tmp / f"marks-{number}"
+                first = self._start(package, marks, "first")
+                # Make names the folder relative to its own; another window can name it in full.
+                second = self._start(Path("shared") / "package", marks, "second")
+                self._ends_well(first, "the first step")
+                self._ends_well(second, "the second step")
+                self.assertEqual(self._tree(package), alone)
+
+    def test_a_killed_step_blocks_no_other(self) -> None:
+        alone = self._alone()
+        package = self._folder("shared")
+        marks = self.tmp / "marks"
+        killed = self._start(package, marks, "killed")
+        self._wait_for(marks / "between", killed)
+
+        elsewhere = self._folder("elsewhere")
+        self._ends_well(self._start(elsewhere, self.tmp / "marks-elsewhere", "alone"),
+                        "a step on another folder")
+        self.assertEqual(self._tree(elsewhere), alone)
+
+        second = self._start(package, marks, "second")
+        self._wait_for(marks / "second-waits", second)
+        killed.kill()
+        killed.wait(timeout=60)
+        self._ends_well(second, "the step that waited for the killed one")
+        # The killed step can't take its own unfinished copy away.
+        left = {name: digest for name, digest in self._tree(package).items()
+                if not name.startswith(".package-notices-")}
+        self.assertEqual(left, alone)
 
 
 if __name__ == "__main__":
