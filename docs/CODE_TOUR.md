@@ -151,10 +151,15 @@ is the exact contract.
 PSP games run several threads at once. The scheduler runs each guest thread on its own coroutine
 (`src/rt/sr_coro.c`: Win32 fibers on Windows, `ucontext` on Linux, and its own small assembly switch on Android, macOS and the New 3DS) and switches between them: the
 highest-priority ready thread runs, and threads of equal priority run in the order they became
-ready, as recorded on a PSP. Translated code calls
-`SR_YIELD` at function entries and loop back-edges, which uses up the running thread's time slice
-and lets the scheduler switch; the interpreter does the same at a taken backward jump. Threads that wait on a semaphore, an event flag or a delay block
-until the scheduler wakes them.
+ready, as recorded on a PSP. A higher-priority thread can interrupt the running thread.
+Afterwards the interrupted thread goes first among its peers.
+
+Translated code calls `SR_YIELD` at function entries and loop back-edges. The interpreter does
+the same at a taken backward jump. When the count runs out, the scheduler advances guest time,
+delivers interrupts and checks for higher-priority work. Equal threads keep their places until
+one waits, exits or gives way. This lets a startup loop see the work of a VBLANK handler even
+while it keeps the CPU. The private startup run and a longer spin on a PSP still need checking
+(#5644).
 
 ## 10. System calls: `src/rt/hle.c` and the subsystem files
 

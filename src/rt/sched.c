@@ -6,19 +6,14 @@
 // See NOTICE.md for upstream lineage and modification provenance.
 
 /* *
- * PSP threads are priority-scheduled and a busy-waiting thread is preempted by its timeslice
- * so a sibling can run. The recompiled code is straight C, so to suspend a thread mid-call-
+ * PSP threads run in priority order. Only a higher-priority thread can preempt a busy one.
+ * The recompiled code is straight C, so to suspend a thread mid-call-
  * stack we run each guest thread on its own coroutine (sr_coro: Win32 fibers on Windows,
  * ucontext on POSIX) and switch between them. All threads
  * share one CpuState; on a switch its contents are saved into the outgoing thread's control
  * block and the incoming thread's are loaded, so the single register file follows whichever
- * thread is running. SR_YIELD (emitted by codegen at function entry and loop back-edges) burns
- * the timeslice and switches when it reaches zero, giving preemption without a real timer.
- *
- * The highest-priority ready thread runs; ready threads of one priority run in the order they
- * became ready (pick_next), and one whose slice ends goes behind the others;
- * sceKernelDelayThread blocks until enough yields have elapsed. It is enough to interleave the
- * boot threads the way the game's startup expects, not a cycle-accurate kernel.
+ * thread is running. SR_YIELD at function entries and loop back-edges lets the scheduler
+ * advance time and deliver interrupts even when the same thread keeps running.
  */
 
 /* Without a thread adapter the host clock and sleep are POSIX clock_gettime and
@@ -170,7 +165,7 @@ atomic_int_least32_t sr_preempt_due = 0;
  * sees more time pass, and one that does the same work sees the same time, whatever the host
  * did. It decides guest results, so a picture-gate reference records it. */
 #define SCHED_DET_SLICE_US_DEFAULT 100u
-#define TIMESLICE 1000           /* yields per thread run before preemption (smaller = more frequent vblank delivery, fixes UMD-init spin) */
+#define TIMESLICE 1000           /* yield points between scheduler checks */
 #define MAXTHREADS 128
 
 enum { TH_DORMANT = 0, TH_READY, TH_RUNNING, TH_WAIT_DELAY, TH_WAIT_OBJ };
@@ -5563,15 +5558,12 @@ void sr_yield(CpuState *s) {
         if (i != s_cur && !s_tcb[i].suspended && (s_tcb[i].state == TH_READY ||
             ((s_tcb[i].state == TH_WAIT_DELAY || s_tcb[i].state == TH_WAIT_OBJ) &&
              s_vtime_us >= s_tcb[i].wake))) { other = 1; break; }
-    /* A pending player pause is a scheduler rendezvous even when this is the only
-     * runnable guest. It uses the same legal switch path as an ordinary peer; the
-     * interrupt, handler-context and dispatch-suspended gates above still defer it. */
-    if (sched_pause_pending()) other = 1;
-    if (sr_sched_state_due && sr_sched_state_due()) other = 1;   /* so is a save state asked for */
-    /* So is a stop request (the player quit, #1377): the scheduler loop sees it and returns
-     * before resuming anyone, where a lone runner would otherwise keep the CPU. */
+    /* Pause and save requests need the scheduler even if the same thread will resume. */
+    const int pause = sched_pause_pending();
+    const int saving = sr_sched_state_due && sr_sched_state_due();
+    /* A stop request must also reach the scheduler when only one thread runs. */
     const int stopping = sr_sched_stop_requested && sr_sched_stop_requested();
-    if (stopping) other = 1;
+    const int requested = pause || saving || stopping;
     /* If no other thread is runnable AND nothing is sleeping on a small timer, TURBO mode
      * advances virtual time so PSP timers (UMD-Ready, callback-drive, etc.) fire. uid 0x115
      * spinning in critically-fast SuspendIntr/ResumeIntr would otherwise burn CPU without
@@ -5589,7 +5581,7 @@ void sr_yield(CpuState *s) {
      *
      * Paced mode needs no spur: real time reaches the waiter's deadline on its own, and
      * scheduler_progress_time() at the top of every sr_yield samples it. */
-    if (!other) {
+    if (!other && !requested) {
         /* Phase 2.1-follow v3: BOUND vtime advancement tightly to real wake deadlines.
          * Recomp-emitted SR_YIELD on every backward branch (codegen.py lines 832/837)
          * means tight recomp loops (e.g. cache-flush emulator f_00025a18 yielding once
@@ -5691,9 +5683,19 @@ void sr_yield(CpuState *s) {
      * dispatch suspended too, and a guest spinning in sceKernelSuspendDispatchThread can still be
      * closed. */
     if (!s_dispatch_enabled && !stopping) { sched_preempt_timer_arm(); return; }
+    /* A slice ends without rotating the ready queue (#5644). Avoid even switching
+     * back to ourselves, since a context load would clear the guest's LL bit. */
+    if (!requested && t->state == TH_RUNNING && !t->suspended && !t->to_back) {
+        sched_promote_expired_waits();
+        sched_transfer_window_step();
+        const int head = sched_ready_head(-1);
+        if (head < 0 || s_tcb[head].priority >= t->priority) {
+            sched_preempt_timer_arm();
+            return;
+        }
+    }
     memcpy(&t->saved, s, sizeof(CpuState));
-    /* The slice is over: behind the ready threads of this priority. */
-    if (t->state == TH_RUNNING) sched_ready_at_back(t);
+    if (t->state == TH_RUNNING) sched_ready_at_front(t);
     s_pause_switch_from_yield = 1;
     t->yield_switched = 1;
     switch_to_scheduler();

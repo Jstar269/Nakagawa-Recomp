@@ -206,10 +206,11 @@ becomes non-runnable loses the CPU at the next boundary [C5], [C7]. An
 expired timed wait promotes its thread into strict-priority contention
 rather than granting the CPU directly [C5]. Retail firmware's allocator
 mutations assume interrupt suspension also suppresses preemption on the
-single CPU [C1]. The timeslice quantum itself is a project decision
-(internal pacing, not PSP truth); what is normative is fairness (no ready
-thread starves while a lower-or-equal peer spins) and the inert-when-off
-rule from §1 [C1], [C5].
+single CPU [C1]. How often to check time and deliver interrupts is a
+project decision. A check alone never rotates equal threads [C5]. A busy
+thread keeps its place until it waits, exits or gives way. The zero-delay
+call is measured (HARDWARE_ORACLE.md, `delay-thread-zero`). A longer spin
+remains unmeasured (#5644). The inert-when-off rule from §1 still applies [C1].
 
 ### 3.3 UIDs
 

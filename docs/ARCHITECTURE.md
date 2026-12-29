@@ -612,10 +612,9 @@ and at the interpreter's taken backward transfers. An `ll .. sc` window that con
 backward branch and no syscall -- the shape of every retry loop `L: ll; ...; sc; beqz L` -- has
 no clearing point inside it, so its `sc` succeeds on the first pass after any earlier failure.
 The retry branch's own `SR_YIELD` runs after the failed `sc` and before the next `ll`, outside
-the window. A window that does contain a yield point fails only when the time slice expires
-inside it and another thread is runnable or an interrupt is pending; `sr_yield()` then grants a
-fresh slice of `TIMESLICE` yield points, so the next pass succeeds unless the window itself holds
-that many. A window that contains an HLE syscall fails on every pass, as it would on hardware for
+the window. A yield point inside the window breaks the link if it delivers an interrupt or
+reloads the thread context. A ready thread of equal priority alone causes neither.
+A window that contains an HLE syscall fails on every pass, as it would on hardware for
 a kernel call.
 
 ## Build System

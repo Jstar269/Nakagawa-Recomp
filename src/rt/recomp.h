@@ -3313,7 +3313,7 @@ uint32_t sr_hle_resolve_late_import(uint32_t nid);
 
 /* Cooperative scheduler with preemptive yield points (src/rt/sched.c). The recompiled code
  * calls SR_YIELD at function entry and loop back-edges; when the scheduler is active and the
- * thread's timeslice runs out, it switches to another ready thread (Windows fibers). When the
+ * count runs out, it services interrupts and checks for higher-priority threads. When the
  * scheduler is off (per-function differential, plain driver) SR_YIELD is a cheap no-op that
  * changes nothing, so it does not affect the existing trace verification. */
 extern int     sr_sched_on;

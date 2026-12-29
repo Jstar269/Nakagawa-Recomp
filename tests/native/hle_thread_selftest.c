@@ -53753,9 +53753,10 @@ static void test_callback_wakeup_resumes_delay_wait_in_slot_order(void) {
     sr_test_guest_fn_reset();
 }
 
-static volatile uint32_t s_delay_zero_loop_iterations;
+/* docs/HARDWARE_ORACLE.md, CASE=delay-zero, delay-thread-zero: the call leaves
+ * an equal worker ready. Repeating it across three slices is a regression test. */
 static volatile uint32_t s_delay_zero_loop_peer_runs;
-static volatile uint32_t s_delay_zero_loop_last_ret;
+static volatile uint32_t s_delay_zero_loop_errors;
 static volatile uint32_t s_delay_zero_loop_peer_equal_ready;
 
 enum {
@@ -53780,23 +53781,22 @@ static void delay_zero_loop_guest_fn(CpuState *cpu) {
     s_delay_zero_loop_peer_equal_ready =
         peer && peer->state == TH_READY && peer->priority == priority;
 
-    for (uint32_t i = 0; i < (uint32_t)TIMESLICE * 2u &&
-                         s_delay_zero_loop_peer_runs == 0u; i++) {
+    for (int i = 0; i < 3 * TIMESLICE; i++) {
         cpu->r[4] = 0u;
-        s_delay_zero_loop_last_ret = sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
-        s_delay_zero_loop_iterations++;
+        if (sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD) != 0u) s_delay_zero_loop_errors++;
         SR_YIELD(cpu, DELAY_ZERO_LOOP_ENTRY);
     }
+    expect(s_delay_zero_loop_peer_runs == 0u && peer && peer->state == TH_READY,
+           "delay-zero-timeslice: the peer waits through three slices");
     cpu->r[2] = 0u;
 }
 
-static void test_delay_thread_zero_loop_still_preempts_at_timeslice(void) {
+static void test_delay_thread_zero_loop_keeps_the_cpu(void) {
     reset_fixture();
     sr_hle_init();
     sr_test_guest_fn_reset();
-    s_delay_zero_loop_iterations = 0u;
     s_delay_zero_loop_peer_runs = 0u;
-    s_delay_zero_loop_last_ret = UINT32_MAX;
+    s_delay_zero_loop_errors = 0u;
     s_delay_zero_loop_peer_equal_ready = 0u;
     sr_test_register_guest_fn(DELAY_ZERO_LOOP_ENTRY, delay_zero_loop_guest_fn);
     sr_test_register_guest_fn(DELAY_ZERO_LOOP_PEER_ENTRY, delay_zero_loop_peer_guest_fn);
@@ -53808,14 +53808,10 @@ static void test_delay_thread_zero_loop_still_preempts_at_timeslice(void) {
 
     expect(s_delay_zero_loop_peer_equal_ready,
            "delay-zero-timeslice: peer was ready at the caller's priority");
-    expect(s_delay_zero_loop_last_ret == 0u,
+    expect(s_delay_zero_loop_errors == 0u,
            "delay-zero-timeslice: each sceKernelDelayThread(0) result is success");
     expect(s_delay_zero_loop_peer_runs == 1u,
-           "delay-zero-timeslice: equal-priority peer ran during the loop");
-    expect(s_delay_zero_loop_iterations >= (uint32_t)TIMESLICE,
-           "delay-zero-timeslice: peer did not run before SR_YIELD timeslice expiration");
-    expect(s_delay_zero_loop_iterations <= (uint32_t)TIMESLICE * 2u,
-           "delay-zero-timeslice: peer ran within the bounded loop window");
+           "delay-zero-timeslice: the peer runs once the caller exits");
     sr_test_guest_fn_reset();
 }
 
@@ -55284,7 +55280,7 @@ static void test_nested_frames_isolate_concurrent_threads(void) {
     s_vbl_event_period_rem = 0;
 
     TCB *a = fixture_thread(0x1e0u, TH_READY, 32);
-    TCB *b = fixture_thread(0x1e1u, TH_READY, 32);
+    TCB *b = fixture_thread(0x1e1u, TH_READY, 31);
     a->started = 1;
     b->started = 1;
     a->coro = sr_coro_create(nfi_thread_a_body, NULL, (size_t)4 << 20);
@@ -55332,7 +55328,7 @@ static void test_nested_frames_isolate_concurrent_threads(void) {
     s_cur = -1;
 }
 
-/* #5640: a thread that waits in an interpreted loop gives the CPU to the thread it waits for.
+/* #5640: a higher-priority thread can preempt an interpreted loop.
  * Thread A runs the real interpreter over a loop that makes no call; the real sr_yield, reached
  * from the loop's backward branch, switches it out in the middle; thread B writes the word; and
  * A goes on in the same interpreter frame with its registers as they were. The loop gives up
@@ -55390,7 +55386,7 @@ static void test_an_interpreted_loop_lets_another_thread_run(void) {
     memset(&s_interp_spin_end, 0, sizeof s_interp_spin_end);
 
     TCB *a = fixture_thread(0x1e8u, TH_READY, 32);
-    TCB *b = fixture_thread(0x1e9u, TH_READY, 32);
+    TCB *b = fixture_thread(0x1e9u, TH_READY, 31);
     a->started = 1;
     b->started = 1;
     a->coro = sr_coro_create(interp_spin_body, NULL, (size_t)4 << 20);
@@ -113321,7 +113317,7 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--delay-zero-selftest") == 0) {
         test_delay_zero_probe_semantics();
-        test_delay_thread_zero_loop_still_preempts_at_timeslice();
+        test_delay_thread_zero_loop_keeps_the_cpu();
         test_delay_threadcb_zero_bounds_a_self_renotifying_callback();
         fprintf(stderr, "delay-zero-selftest: %d checks, %d failures\n",
                 s_checks, s_failures);
@@ -113768,7 +113764,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_rtc_epoch_is_fixed_in_a_deterministic_run();
     test_libc_gettimeofday_counts_on_over_midnight();
     test_delay_zero_probe_semantics();
-    test_delay_thread_zero_loop_still_preempts_at_timeslice();
+    test_delay_thread_zero_loop_keeps_the_cpu();
     test_delay_threadcb_zero_bounds_a_self_renotifying_callback();
     test_callback_check_pump_services_pending_in_slot_order();
     test_callback_check_inside_a_callback_is_refused();

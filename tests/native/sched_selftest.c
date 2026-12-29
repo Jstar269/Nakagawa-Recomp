@@ -1430,8 +1430,7 @@ static void test_determinism(void) {
  *
  * MUTANT: drop the sched_preempt_timer_arm() call at the switch-in in sched_run -- nothing
  *   is published, the slice runs to its count, and the stronger thread runs TIMESLICE
- *   yields late. MUTANT: compare priorities with <= in sched_preempt_timer_target_us() --
- *   the equal-priority waiter takes the CPU early and the second cell fails. */
+ *   yields late. An equal waiter stays ready even after the count expires (#5644). */
 enum {
     PT_WEAK_ENTRY = 0x09300000u,
     PT_WAITER_ENTRY = 0x09300100u,
@@ -1455,6 +1454,8 @@ static void preempt_timer_body(CpuState *s) {
     uint32_t waiter = sched_create_thread(PT_WAITER_ENTRY, g_pt_waiter_priority, 0);
     sched_start_thread(waiter, 0, 0);
     sched_yield_current_behind_peers();    /* the waiter runs first and parks in its delay */
+    if (g_pt_waiter_priority == 32)
+        expect(s_preempt_timer_at_ns == UINT64_MAX, "an equal waiter sets no preemption timer");
     for (g_pt_yield = 0; g_pt_yield < PT_YIELDS; g_pt_yield++) {
         if (g_pt_yield == PT_DUE_AT_YIELD) {
             set_host_us(PT_START_US + PT_DELAY_US + 1u);   /* the delay has run out */
@@ -1468,6 +1469,7 @@ static void preempt_timer_body(CpuState *s) {
         }
         SR_YIELD(s, PT_YIELD_PC);
     }
+    if (g_pt_waiter_priority == 32) sched_yield_current_behind_peers();
     g_pt_done = 1;
 }
 
@@ -1658,7 +1660,7 @@ static void test_stop_request_returns_a_lone_runner_to_the_scheduler(void) {
 /* The COSIM guest lane holds the scheduler (#2201). A cosim call's guest lane runs the game's
  * own export and refuses any import it reaches; its refusal and memory rollback are
  * process-wide, so no other thread or interrupt handler may run inside it. Here the lane's
- * thread has an equal-priority peer ready and VBLANK periods elapse at each yield. While held,
+ * thread has a higher-priority peer ready and VBLANK periods elapse at each yield. While held,
  * sr_yield switches to no other fiber and delivers no VBLANK, but guest time still follows the
  * host clock; the first yield after the lane switches to the peer and delivers what came due.
  *
@@ -1676,7 +1678,7 @@ static void guest_lane_body(CpuState *s) {
         g_gl_peer_ran++;
         return;
     }
-    const uint32_t peer = sched_create_thread(GL_PEER, 32, 0x4000u);
+    const uint32_t peer = sched_create_thread(GL_PEER, 31, 0x4000u);
     sched_start_thread(peer, 0u, 0u);
     const unsigned vblank_before = g_test_vblank_delivered;
     uint64_t host_us = GL_START_US;
@@ -2676,9 +2678,8 @@ static void test_slice_tick_ends_the_slice_at_its_count(void) {
 static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
     expect(preempt_timer_run(16, 0, 0) == PT_DUE_AT_YIELD,
            "a stronger thread whose delay ran out runs at the weak thread's next yield point");
-    const unsigned equal = preempt_timer_run(32, 0, 0);
-    expect(equal != UINT32_MAX && equal > PT_DUE_AT_YIELD,
-           "an equal-priority waiter whose delay ran out does not take the CPU early");
+    expect(preempt_timer_run(32, 0, 0) == PT_YIELDS,
+           "an equal waiter runs when the busy thread gives way after three slices");
     /* The weak thread's slice ends by its count before the timer fires, and the stronger
      * thread it switches to has no stronger waiter of its own: the weak thread's deadline is
      * spent with the slice and must not stay armed to end the new thread's slices.
@@ -7474,6 +7475,63 @@ static void vtj_service_one(uint32_t uid) {
     g_vtj_deadline = SCHED_WAIT_FOREVER;
     sched_wake(VTJ_OBJ);
 }
+
+/* #5644. PSP records in pspautotests tests/threads/scheduling at 49ed32cd
+ * include readyqueue.expected (FIFO, mixed, AMCB) and preemptuser.expected
+ * (Delay and Alarm, main spinning). The 20 ms startup spin here is synthetic. */
+enum { SPIN_MAIN = 0x09380000u, SPIN_HIGH = 0x09380100u, SPIN_PEER = 0x09380200u };
+static void spin_body(CpuState *s) {
+    if (s_cur < 0) {
+        win_put('A');
+        s->r[2] = 0u;
+        return;
+    }
+    if (s_tcb[s_cur].entry == SPIN_PEER) {
+        win_put('P');
+        return;
+    }
+    if (s_tcb[s_cur].entry == SPIN_HIGH) {
+        win_put('H');
+        sched_block_on(END_OBJECT);
+        win_put('V');
+        return;
+    }
+    sched_start_thread(sched_create_thread(SPIN_PEER, 32, 0), 0, 0);
+    sched_start_thread(sched_create_thread(SPIN_HIGH, 16, 0), 0, 0);
+    sched_alarm_set(5000u, ALARM_HANDLER, 0u);
+    for (int i = 0; i < 200 * TIMESLICE; i++) {
+        SR_YIELD(s, SPIN_MAIN);
+        if (i == TIMESLICE - 1) win_put('M');
+        if (i == 167 * TIMESLICE - 1)
+            expect(g_test_handler_calls == 1u && g_test_handler_wake_obj == 0u,
+                   "the startup loop sees the VBLANK handler at the first check past its deadline");
+    }
+    expect(s_vtime_us == 20000u && g_vtj_calls == 1u && g_test_handler_calls == 1u,
+           "the spin advances guest time and serves the VTimer and VBLANK");
+    win_put('D');
+}
+
+static void test_spin_keeps_its_place_across_interrupts(void) {
+    reset_sched();
+    s_det_clock = 1;
+    s_det_slice_us = 100u;
+    s_vbl_next_us = 16683u;
+    g_test_vblank_handler = VHW_HANDLER;
+    g_test_handler_wake_obj = END_OBJECT;
+    g_vtj_deadline = 10000u;
+    g_vtj_calls = 0;
+    sched_set_vtimer_hooks(vtj_next_deadline, vtj_list_due, vtj_service_one);
+    g_win_len = 0;
+    memset(g_win_log, 0, sizeof g_win_log);
+    g_test_body = spin_body;
+    expect(sched_run(SPIN_MAIN, 0u, 0u) == 0, "the spin and both workers finish");
+    expect(strcmp(g_win_log, "HMAVDP") == 0,
+           "main resumes first after both preemptions and sees the alarm and VBLANK wake");
+    sched_set_vtimer_hooks(NULL, NULL, NULL);
+    s_det_clock = 0;
+    s_det_slice_us = SCHED_DET_SLICE_US_DEFAULT;
+}
+
 static void vtimer_jump_body(CpuState *s) {
     (void)s;
     g_vtj_deadline = s_vtime_us + 50000u;   /* three display periods ahead */
@@ -7697,7 +7755,7 @@ static void test_llsc_context_switch_breaks_the_window(void) {
     llsc_reset();
     g_llsc_yield_in_window = 1;
     g_llsc_a_uid = sched_create_thread(0x4000u, 32, 0);
-    g_llsc_b_uid = sched_create_thread(0x4100u, 32, 0);
+    g_llsc_b_uid = sched_create_thread(0x4100u, 31, 0);
     int ia = index_of_uid(g_llsc_a_uid), ib = index_of_uid(g_llsc_b_uid);
     sched_start_thread(g_llsc_a_uid, 0, 0);
     sched_start_thread(g_llsc_b_uid, 0, 0);
@@ -7731,6 +7789,15 @@ static void test_llsc_yield_without_switch_keeps_the_window(void) {
     expect(g_llsc_a_attempts == 1u && g_llsc_a_results[0] == 1u,
            "a yield with no other runnable thread and no interrupt leaves the link set");
     expect(MEM_R32(LLSC_LOCK) == 1u, "the uncontended increment committed once");
+
+    llsc_reset();
+    g_llsc_a_uid = sched_create_thread(0x4000u, 32, 0);
+    g_llsc_b_uid = sched_create_thread(0x4100u, 32, 0);
+    sched_start_thread(g_llsc_a_uid, 0, 0);
+    sched_start_thread(g_llsc_b_uid, 0, 0);
+    run_one_slice(index_of_uid(g_llsc_a_uid));
+    expect(g_llsc_a_results[0] == 1u && MEM_R32(LLSC_LOCK) == 1u,
+           "an equal ready thread causes no switch that would break the link");
 }
 
 /* Interrupt delivery between ll and sc ends the window even without a thread switch:
@@ -11925,6 +11992,7 @@ int main(int argc, char **argv) {
     test_alarms_of_a_masked_window_run_before_its_vblank();
     test_a_masked_window_runs_hundreds_of_alarms();
     test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank();
+    test_spin_keeps_its_place_across_interrupts();
     test_alarm_is_a_wake_source_for_the_idle_scheduler();
     test_ge_timing_completion_is_an_interrupt_source();
     test_ge_timing_completion_is_an_idle_wake_source();
