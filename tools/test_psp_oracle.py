@@ -17903,6 +17903,12 @@ class GeOneOverWProbeTests(unittest.TestCase):
         self.assertEqual(16 * self._number("OW_DOTS"), 32768)
         self.assertIn("m = g->kind == OW_TEX ? 2u * n : 32u * n;", self.section)
         self.assertEqual(32769 + 2 * (16 * self._number("OW_TRIS") - 1), 65535)
+        # With w rounded, not cut, the first 15 bits of 1/w are those of the number asked for, in every cell.
+        self.assertIn("(float)((0x80000000u + d / 2u) / d) / 32768.0f", self.section)
+        for d in range(32769, 65536, 2):
+            w = (0x80000000 + d // 2) // d
+            quotient = (32768 << 16) // w               # 1/w in 65536ths, cut
+            self.assertEqual(quotient >> 1, d >> 1)
 
     def test_it_draws_only_where_no_picture_is_shown_and_inside_its_two_blocks(self) -> None:
         refusal = self.probe.index("gs_scanout_refusal(")
@@ -17916,7 +17922,13 @@ class GeOneOverWProbeTests(unittest.TestCase):
         # A list that would not hold its own end isn't sent, and after one that did not end nothing more is drawn.
         submit = _c_function_bodies(_c_code(self.section))["ow_submit"]
         self.assertLess(submit.index("if (s_gq_n + 2u > GQ_LIST_WORDS)"), submit.index("gq_submit(name)"))
-        self.assertIn("return go_on && s_gq_out[4] <= GQ_WAIT_FREED;", submit)
+        self.assertIn("return go_on && s_gq_out[4] <= GQ_WAIT_FREED && s_gq_out[2] == PSP_GE_LIST_DONE;", submit)
+        makefile = (Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/Makefile").read_text(encoding="utf-8")
+        gate = makefile.split("\nifeq ($(CASE),ge-one-over-w)\nUSER", 1)[1].split("\nendif\n", 1)[0]
+        self.assertEqual([lib.split("=")[0] for lib in re.findall(r"--exact-library (\S+)", gate)],
+                         ["sceGe_user", "sceDisplay", "UtilsForUser"])
+        self.assertEqual(sorted(re.findall(r"--forbid-library (\w+)", gate)), [
+            "InterruptManager", "KUBridge", "SystemCtrlForUser", "scePower", "sceReg", "sceUmdUser"])
 
 
 class GeTimeProbeTests(unittest.TestCase):
@@ -20171,9 +20183,9 @@ class IoTimesProbeTests(unittest.TestCase):
             self.assertTrue(name.endswith(f"-{size}"), name)
         rows = CAMPAIGN_PROBE_CASES["io-times"][0].semantic_cases
         self.assertEqual(len(rows), 43)
+        twice = {"card", "share", "wait-state", "remove"}
         for name in rows:
-            self.assertEqual(self.section.count(f'"{name}"'), 2 if name in {"card", "share", "wait-state", "two-readers",
-                                                                            "remove"} else 1, name)
+            self.assertEqual(self.section.count(f'"{name}"'), 3 if name == "two-readers" else 2 if name in twice else 1, name)
         self.assertTrue(parse_campaign_probe_output(_campaign_stream("io-times"), "io-times").complete)
         self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "io-times").name, "io_times_log.txt")
 
@@ -20205,6 +20217,7 @@ class DiscTimesProbeTests(unittest.TestCase):
 
     makefile: ClassVar[str]
     section: ClassVar[str]
+    stop: ClassVar[str]
     bodies: ClassVar[dict[str, str]]
 
     @classmethod
@@ -20212,6 +20225,7 @@ class DiscTimesProbeTests(unittest.TestCase):
         fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         probe = probe_source(fixture / "probe_hle_issues.c")
+        cls.stop = _c_function_bodies(_c_code(probe))["module_stop"]
         assert "#define HLE_CASE_DISC_TIMES 307\n" in probe
         assert ('#define HLE_CAMPAIGN_ID "disc-times"\n#define HLE_TEST_ID "PSP-DISC-TIMES-001"\n'
                 '#define HLE_LOG "host0:/disc_times_log.txt"') in probe
@@ -20280,16 +20294,36 @@ class DiscTimesProbeTests(unittest.TestCase):
         order = [run.index(part) for part in ('io_clock("clock-333", 333, 166)', 'io_clock("clock-restored", cpu, bus)',
                                               "sceIoClose(fd)", 'sceUmdDeactivate(1, "disc0:")')]
         self.assertEqual(order, sorted(order))
-        self.assertIn('started == 1 || started == -2 ? (uint32_t)sceUmdDeactivate(1, "disc0:") : 1u', run)
-        self.assertIn("return ready ? started : started ? -2 : -1;", self.bodies["dt_drive"])
+        # Only a drive that this program started is stopped again, and not under a read.
+        self.assertIn('if (s_dt_activated && !s_io_stuck) w[0] = (uint32_t)sceUmdDeactivate(1, "disc0:");', run)
+        self.assertIn("s_dt_activated = started && (int)w[2] >= 0;", self.bodies["dt_drive"])
+        self.assertEqual(self.section.count("s_dt_activated = "), 1)
+
+    def test_nothing_is_read_after_the_time_is_up_after_three_failures_or_beside_a_stuck_reader(self) -> None:
+        why = self.bodies["io_why"]
+        for line in ("if (s_io_stuck) return IO_STUCK;", "if (s_io_failed >= 3u) return IO_FAILED;",
+                     "if (sceKernelGetSystemTimeLow() - s_dt_started >= DT_RUN_US) return IO_TOO_LATE;"):
+            self.assertIn(line, why)
+        self.assertIn("const int stop = io_why();", self.bodies["dt_why"])
+        for name, check in (("io_calls", "io_why()"), ("io_async", "io_why()"), ("io_skipped", "io_why()"),
+                            ("io_threads", "io_why()"), ("dt_file", "io_why()"), ("dt_row", "dt_why("),
+                            ("dt_distance", "dt_why("), ("dt_rest", "dt_why(")):
+            body = self.bodies[name]
+            first = min(body.index(call) for call in ("sceIoOpen(", "dt_read(", "return why") if call in body)
+            self.assertLess(body.index(check), first, name)
+        for name in ("io_share", "io_wait_state", "io_two_readers"):
+            self.assertLess(self.bodies[name].index("if (io_skipped("), self.bodies[name].index("io_big_read("))
+        # A reader that doesn't end is left alone, and the program stays loaded for it.
+        end = " ".join(self.bodies["io_end"].split())
+        self.assertIn("(void)sceKernelDeleteThread(thread); return; } s_io_stuck = 1; s_hle_main_thread = -1;", end)
+        self.assertNotIn("sceKernelTerminate", self.section)
+        self.assertIn("if (main_thread < 0) { return 1; }", " ".join(self.stop.split()))
 
     def test_only_user_mode_and_bounded_waits(self) -> None:
         self.assertNotRegex(self.section, r"kuKernelCall|CpuSuspendIntr|\bmfc0\b|\bmtc0\b|\bcache\b")
         self.assertEqual(re.findall(r"\bwhile \((.*?)\) ", self.section), ["!s_io_stop"])
         self.assertIn("sceUmdWaitDriveStatWithTimer(PSP_UMD_READY, DT_WAIT_US)", self.bodies["dt_drive"])
         self.assertNotRegex(self.section, r"sceUmdWaitDriveStat\(|sceUmdRegister|sceUmdReplace")
-        for name in ("dt_row", "dt_distance", "dt_rest", "dt_file"):
-            self.assertIn("dt_late()", self.bodies[name])
         self.assertIn("else ifeq ($(CASE),disc-times)\nCASE_ID = 307\n", self.makefile)
         gate = self.makefile.split("ifeq ($(CASE),disc-times)\nLIBS", 1)[1].split("\nendif\n", 1)[0]
         self.assertEqual([lib.split("=")[0] for lib in re.findall(r"--exact-library (\S+)", gate)],

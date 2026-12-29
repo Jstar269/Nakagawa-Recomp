@@ -1621,6 +1621,13 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library IoFileMgrForUser=0x109F50BC,0x27EB
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg
 endif
+# ge-one-over-w: the GE's calls, the picture on the screen and the cache, and no call of the clocks, the drive or the registry.
+ifeq ($(CASE),ge-one-over-w)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceGe_user=0x03444EB4,0xAB49E76A,0xB287BD61,0xB448EC0D,0xE47E40E4
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceDisplay=0xEEDA2E54 --exact-library UtilsForUser=0x79D1C3FA
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library scePower --forbid-library sceUmdUser
+endif
 # disc-times: the same clock calls, five of the drive's, and of the file calls none that removes or controls a device. It
 # writes only its log.
 ifeq ($(CASE),disc-times)

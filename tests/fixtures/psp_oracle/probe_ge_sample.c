@@ -8517,10 +8517,11 @@ static int hle_run(void)
  * the 64x64 grid gq_edge x gq_edge, four pixels to a word, row by row, while the case's budget of raw records lasts.
  * A raw cell: `<cell>`: the first eight words above, then `<cell>-N`: 64 pixels a record.
  *
- * Every list is queued with a GE context, its step line is written before it, the wait polls the list's own state for
- * at most half a second, and after a list that did not end the GE is reset once and every later cell is skipped
+ * Every list is queued with a GE context, its step line is written before it, the wait polls the list's own state
+ * GQ_POLLS times (about 1.3 s), and after a list that did not end the GE is reset once and every later cell is skipped
  * (one record `skipped`, result: why; also after four minutes, 0xfffffffe). The case draws only when no framebuffer is scanned out (gs_scanout_refusal,
- * the game context) and writes only VRAM 0x100000 to 0x17ffff and its own RAM. No SIGNAL, no flash, no stored settings. */
+ * the game context) and writes only VRAM 0x100000 to 0x17ffff (ge-one-over-w also 0x180000 to 0x181fff) and its own RAM.
+ * No SIGNAL, no flash, no stored settings. */
 
 #define GQ_PART(c) (PSP_ORACLE_CASE == (c) || PSP_ORACLE_CASE == GE_CASE_EXACT_REST)
 #define GQ_RUN_US 240000000u       /* no new cell after this long */
@@ -10390,8 +10391,9 @@ static int rg_run(void)
  *   wide     every 64th w of all, one cell of 256 pixels a row, code 128 the exact number: in case 16 are too few
  *   sub      every 128th w or so, S = 4096: the place in sixteenths of a pixel, from 16 points moved a sixteenth each
  *   depth    w as in neg, the point at a place of its own: its depth, 65536 / w, from the depth buffer
- *   tex      a small triangle with one w and one texture coordinate everywhere; 65536 / w from 32769 to 65535 in steps
- *            of 2, the middle of each number of 15 significant bits: the texel's number less the exact one, u and v
+ *   tex      a small triangle with one w and one texture coordinate everywhere; w is 65536 / d rounded to 16 significant
+ *            bits, d from 32769 to 65535 in steps of 2, so that 1/w lies near the middle of each number of 15
+ *            significant bits: the texel's number less the exact one, u and v
  *   texe     as tex, with w times 2^p, p = i % 16 - 8
  *   dot      as tex, a point in the triangle's place
  *
@@ -10462,7 +10464,8 @@ static void ow_input(uint32_t kind, uint32_t i, struct ow_in *in)
     } else if (kind == OW_SUB) {
         in->half = 4096.0f; in->want = 134217728u / w;
     }
-    if (in->want > (kind == OW_NEG ? 63000u : 65535u)) in->want &= ~1u;     /* the centre's 16 significant bits */
+    /* The centre has 16 significant bits; in neg it is the cell's place (ow_places) and the number together. */
+    if (in->want > (kind == OW_NEG ? 63479u - 16u * (i % 16u) : 65535u)) in->want &= ~1u;
 }
 
 static void ow_word(float value)
@@ -10549,7 +10552,7 @@ static int ow_submit(const char *name)
     s_ow.wait = s_gq_out[4];
     s_ow.words = s_gq_out[5];
     if (s_gq_out[3] > s_ow.longest) s_ow.longest = s_gq_out[3];
-    return go_on && s_gq_out[4] <= GQ_WAIT_FREED;
+    return go_on && s_gq_out[4] <= GQ_WAIT_FREED && s_gq_out[2] == PSP_GE_LIST_DONE;    /* the drawing has ended too */
 }
 
 /* A list of the groups that measure a place: 2048 points, in wide 128, in sub 16 for each of 128 values of w. */
@@ -10571,9 +10574,9 @@ static int ow_places(const struct ow_group *g, uint32_t list)
             const uint32_t first = s_gq_v;
             if (sub) gq_w(0x4cu, (2048u << 4) - 256u * k - k);
             if (down) {                              /* the same with x and y changed over */
-                ow_word((((float)across + 0.5f) / 128.0f - 1.0f) * in.w); ow_word(in.x); ow_word(in.w);
+                ow_word((((float)across + 0.25f) / 128.0f - 1.0f) * in.w); ow_word(in.x); ow_word(in.w);
             } else {
-                ow_vertex(in.x, (float)across + 0.5f, in.w, 1);
+                ow_vertex(in.x, (float)across + 0.25f, in.w, 1);
             }
             ow_prim(0u, 1u, first);
         }
@@ -10615,7 +10618,7 @@ static int ow_depths(const struct ow_group *g)
     gq_w(0x9eu, OW_ZB); gq_w(0x9fu, GQ_STRIDE); gq_w(0x23u, 1u); gq_w(0xdeu, 1u); gq_w(0xe7u, 0u);
     for (uint32_t i = 0; i < OW_DOTS; i++) {
         ow_input(OW_DEPTH, i, &in);
-        ow_vertex((float)(2u * (i % 128u)) + 0.5f, (float)(i / 128u) + 0.5f, in.w, 0);
+        ow_vertex((float)(2u * (i % 128u)) + 0.25f, (float)(i / 128u) + 0.25f, in.w, 0);
     }
     ow_prim(0u, OW_DOTS, 0u);
     if (!ow_submit(g->name)) return 0;
@@ -10634,12 +10637,13 @@ static int ow_texels(const struct ow_group *g, uint32_t list)
     for (uint32_t i = 0; i < OW_TRIS; i++) {
         const uint32_t n = list * OW_TRIS + i, m = g->kind == OW_TEX ? 2u * n : 32u * n;
         const int up = g->kind == OW_TEXE ? (int)(i % 16u) - 8 : 0;
-        const float w = ow_power((float)(0x80000000u / (32769u + m)) / 32768.0f, up);
+        const uint32_t d = 32769u + m;
+        const float w = ow_power((float)((0x80000000u + d / 2u) / d) / 32768.0f, up);     /* 65536 / d in 16 bits */
         const float x = (float)(4u * (i % 64u)), y = (float)(4u * (i / 64u));
         for (uint32_t k = 0; k < corners; k++) {
             ow_word((float)OW_U2 / 512.0f); ow_word((float)OW_V2 / 512.0f);
-            ow_vertex(x + (corners == 1u ? 1.5f : k == 1u ? 3.5f : 0.5f),
-                      y + (corners == 1u ? 1.5f : k == 2u ? 3.5f : 0.5f), w, 0);
+            ow_vertex(x + (corners == 1u ? 1.25f : k == 1u ? 3.5f : 0.5f),
+                      y + (corners == 1u ? 1.25f : k == 2u ? 3.5f : 0.5f), w, 0);
         }
     }
     ow_prim(g->kind == OW_DOT ? 0u : 3u, corners * OW_TRIS, 0u);

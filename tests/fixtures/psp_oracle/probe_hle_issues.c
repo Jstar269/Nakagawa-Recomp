@@ -8395,7 +8395,7 @@ static int hle_run(void)
    the drive does not get ready, it stops with a step line, no more records and COMPLETE FAIL.
 
    A row of times is as in io-times, 8 words, and then the times themselves, in order, 24 words. A row ends at the first
-   read that fails; a row that the disc is too small for, or that would begin after DT_RUN_US, is SKIP.
+   read that fails. A row that is not measured is SKIP and its result says why (IO_TOO_SMALL to IO_FAILED).
    - drive: sceUmdCheckMedium, sceUmdGetDriveStat, sceUmdActivate's answer (1 when the drive was ready already), the time
      until it was ready, its state then, the disc's sectors divided by 1,024, the CPU and bus clocks.
    - row-<n>: 24 reads of n sectors, one after the other, from a quarter of the disc on.
@@ -8417,15 +8417,18 @@ static int hle_run(void)
 #define IO_UNIT 2048u
 #define IO_START s_dt_quarter
 #define DT_WAIT_US 10000000u
-#define DT_RUN_US 240000000u
-static uint32_t s_dt_quarter;
+#define DT_RUN_US 240000000u        /* no row or round begins later than this */
+static uint32_t s_dt_quarter, s_dt_started;     /* a quarter of the disc, in sectors; when the run began */
 #endif
 
 #define IO_BIG (256u * 1024u)
 #define IO_ROUNDS 24u
 #define IO_GRID 32768u
-#define IO_WAIT_US 5000000u
+#define IO_WAIT_US 20000000u
 
+/* Why a row is SKIP, its result: the disc is too small for it, the time is up, no descriptor, a helper thread is still
+   reading, or three rows failed before it. */
+enum { IO_TOO_SMALL = 1, IO_TOO_LATE, IO_NO_FILE, IO_STUCK, IO_FAILED };
 typedef struct {
     uint32_t n, bad, total, first, v[IO_ROUNDS];
 } IoRow;
@@ -8443,10 +8446,23 @@ static volatile uint32_t s_io_count;
 static volatile int s_io_stop;
 static SceUID s_io_go = -1;
 static uint32_t s_io_seen[8];
+static uint32_t s_io_failed;        /* rows so far */
+static int s_io_stuck;              /* a helper thread did not end: it may still read into this program's memory */
 static struct {
     volatile uint32_t start, end;
-    volatile int got;
+    volatile int got, open;
 } s_io_reader[2];
+
+/* Why no more is read, 0 when it is. */
+static int io_why(void)
+{
+    if (s_io_stuck) return IO_STUCK;
+#if PSP_ORACLE_CASE == HLE_CASE_DISC_TIMES
+    if (s_io_failed >= 3u) return IO_FAILED;
+    if (sceKernelGetSystemTimeLow() - s_dt_started >= DT_RUN_US) return IO_TOO_LATE;
+#endif
+    return 0;
+}
 
 /* `from`: the clock before the call whose outcome is `ok`. */
 static void io_add(IoRow *row, uint32_t from, int ok)
@@ -8462,13 +8478,21 @@ static void io_add(IoRow *row, uint32_t from, int ok)
     row->total += us;
 }
 
-static void io_record(const char *name, const IoRow *row, uint32_t bytes, int there)
+static void io_result(const char *name, int ok, uint32_t result, const uint32_t *w, uint32_t words)
+{
+    s_io_failed += !ok;
+    hle_record(name, ok ? "PASS" : "FAIL", result, w, words);
+}
+
+/* `why`: 0, or why the row was not measured. */
+static void io_record(const char *name, const IoRow *row, uint32_t bytes, int why)
 {
     uint32_t w[8u + IO_ROUNDS] = {row->n, row->bad, row->v[0], row->v[row->n / 2u], row->n ? row->v[row->n - 1u] : 0u,
                                   row->total, row->first, bytes};
+    const uint32_t words = PSP_ORACLE_CASE == HLE_CASE_IO_TIMES ? 8u : 8u + IO_ROUNDS;
     memcpy(&w[8], row->v, sizeof(row->v));
-    hle_record(name, !there ? "SKIP" : row->n != 0u && row->bad == 0u ? "PASS" : "FAIL", w[2], w,
-               PSP_ORACLE_CASE == HLE_CASE_IO_TIMES ? 8u : 8u + IO_ROUNDS);
+    if (why) hle_record(name, "SKIP", (uint32_t)why, w, words);
+    else io_result(name, row->n != 0u && row->bad == 0u, w[2], w, words);
 }
 
 #if PSP_ORACLE_CASE == HLE_CASE_IO_TIMES
@@ -8496,7 +8520,7 @@ static void io_reads(const IoReads *c)
         at = place + c->bytes;
     }
     if (fd >= 0) (void)sceIoClose(fd);
-    io_record(c->name, &row, c->bytes, fd >= 0);
+    io_record(c->name, &row, c->bytes, fd < 0 ? IO_NO_FILE : 0);
 }
 
 static void io_card(void)
@@ -8536,9 +8560,9 @@ static void io_writes(void)
         const int closed = sceIoClose(fd);
         io_add(&rows[4], from, closed >= 0);
     }
-    io_record("write-open", &rows[0], 0u, 1);
-    for (uint32_t s = 0; s < 3u; s++) io_record(names[s], &rows[1u + s], sizes[s], 1);
-    io_record("write-close", &rows[4], 0u, 1);
+    io_record("write-open", &rows[0], 0u, 0);
+    for (uint32_t s = 0; s < 3u; s++) io_record(names[s], &rows[1u + s], sizes[s], 0);
+    io_record("write-close", &rows[4], 0u, 0);
 }
 
 #endif
@@ -8547,9 +8571,11 @@ static void io_calls(const char *path, const char *const *names)
 {
     static IoRow rows[5];
     SceIoStat st;
+    int why = 0;
     memset(rows, 0, sizeof(rows));
     hle_step("calls");
-    for (uint32_t i = 0; i < IO_ROUNDS; i++) {
+    for (uint32_t i = 0; i < IO_ROUNDS && rows[0].bad + rows[1].bad + rows[2].bad + rows[3].bad == 0u; i++) {
+        if ((why = io_why()) != 0) break;
         uint32_t from = sceKernelGetSystemTimeLow();
         SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0);
         io_add(&rows[0], from, fd >= 0);
@@ -8569,16 +8595,18 @@ static void io_calls(const char *path, const char *const *names)
         io_add(&rows[4], from, fd < 0);
         if (fd >= 0) (void)sceIoClose(fd);
     }
-    for (uint32_t k = 0; k < 5u; k++) io_record(names[k], &rows[k], 0u, 1);
+    for (uint32_t k = 0; k < 5u; k++) io_record(names[k], &rows[k], 0u, rows[k].n == 0u ? why : 0);
 }
 
 static void io_async(void)
 {
     static IoRow rows[2];
+    int why = io_why();
     memset(rows, 0, sizeof(rows));
     hle_step("async");
-    const SceUID fd = sceIoOpen(IO_FILE, PSP_O_RDONLY, 0);
-    for (uint32_t i = 0; fd >= 0 && i < IO_ROUNDS; i++) {
+    const SceUID fd = why ? -1 : sceIoOpen(IO_FILE, PSP_O_RDONLY, 0);
+    if (why == 0 && fd < 0) why = IO_NO_FILE;
+    for (uint32_t i = 0; why == 0 && i < IO_ROUNDS && rows[1].bad == 0u && io_why() == 0; i++) {
         SceInt64 got = 0;
         if (i == 0u) (void)sceIoLseek32(fd, (int)IO_START, PSP_SEEK_SET);
         const uint32_t from = sceKernelGetSystemTimeLow();
@@ -8589,8 +8617,8 @@ static void io_async(void)
         io_add(&rows[1], from, waited >= 0 && got == 65536 / (int)IO_UNIT);
     }
     if (fd >= 0) (void)sceIoClose(fd);
-    io_record("async-call-65536", &rows[0], 65536u, fd >= 0);
-    io_record("async-done-65536", &rows[1], 65536u, fd >= 0);
+    io_record("async-call-65536", &rows[0], 65536u, why);
+    io_record("async-done-65536", &rows[1], 65536u, why);
 }
 
 static int io_counter(SceSize args, void *argp)
@@ -8625,6 +8653,7 @@ static int io_reader(SceSize args, void *argp)
     if (fd >= 0) (void)sceIoLseek32(fd, (int)(IO_START + slot * 4u * IO_BIG / IO_UNIT), PSP_SEEK_SET);
     SceUInt limit = IO_WAIT_US;
     (void)sceKernelWaitSema(s_io_go, 1, &limit);
+    s_io_reader[slot].open = fd >= 0;
     s_io_reader[slot].start = sceKernelGetSystemTimeLow();
     s_io_reader[slot].got = fd < 0 ? fd : sceIoRead(fd, s_io_buffer[slot], IO_BIG / IO_UNIT);
     s_io_reader[slot].end = sceKernelGetSystemTimeLow();
@@ -8643,8 +8672,12 @@ static void io_end(SceUID thread)
 {
     SceUInt limit = IO_WAIT_US;
     if (thread < 0) return;
-    if (sceKernelWaitThreadEnd(thread, &limit) < 0) (void)sceKernelTerminateDeleteThread(thread);
-    else (void)sceKernelDeleteThread(thread);
+    if (sceKernelWaitThreadEnd(thread, &limit) >= 0) {
+        (void)sceKernelDeleteThread(thread);
+        return;
+    }
+    s_io_stuck = 1;                 /* left alone: it may be inside a read */
+    s_hle_main_thread = -1;         /* module_stop refuses: the program stays loaded for it */
 }
 
 /* One read of 256 KiB from IO_START on; its time. */
@@ -8656,19 +8689,22 @@ static uint32_t io_big_read(SceUID fd, int *got)
     return sceKernelGetSystemTimeLow() - from;
 }
 
-/* SKIP: a descriptor of its own was refused, so there was nothing to measure. */
-static const char *io_status(int there, int ok)
+/* Whether nothing more is read, or the file did not open; the row is written then. */
+static int io_skipped(const char *name, SceUID fd, uint32_t words)
 {
-    return !there ? "SKIP" : ok ? "PASS" : "FAIL";
+    static const uint32_t none[9];
+    const int stop = io_why(), why = stop ? stop : fd < 0 ? IO_NO_FILE : 0;
+    hle_step(name);
+    if (why) hle_record(name, "SKIP", (uint32_t)why, none, words);
+    return why != 0;
 }
 
-static void io_threads(void)
+/* What a weaker thread gets done during a read, and during as long a sleep. */
+static void io_share(SceUID fd, int priority)
 {
-    const int priority = sceKernelGetThreadCurrentPriority();
-    const SceUID fd = sceIoOpen(IO_FILE, PSP_O_RDONLY, 0);
-    uint32_t w[9];
+    uint32_t w[4];
     int got = 0;
-    hle_step("share");
+    if (io_skipped("share", fd, 4u)) return;
     s_io_stop = 0;
     const SceUID counter = io_start("nk_io_counter", io_counter, priority + 1, 0u);
     uint32_t count = s_io_count;
@@ -8681,16 +8717,26 @@ static void io_threads(void)
     w[3] = s_io_count - count;
     s_io_stop = 1;
     io_end(counter);
-    hle_record("share", io_status(fd >= 0, counter >= 0 && got == (int)(IO_BIG / IO_UNIT)), (uint32_t)got, w, 4u);
+    io_result("share", counter >= 0 && got == (int)(IO_BIG / IO_UNIT), (uint32_t)got, w, 4u);
+}
 
-    hle_step("wait-state");
+static void io_wait_state(SceUID fd, int priority)
+{
+    uint32_t w[9];
+    int got = 0;
+    if (io_skipped("wait-state", fd, 9u)) return;
     const SceUID observer = io_start("nk_io_observer", io_observer, priority - 1, 0u);
     w[0] = io_big_read(fd, &got);
     io_end(observer);
     memcpy(&w[1], s_io_seen, sizeof(s_io_seen));
-    hle_record("wait-state", io_status(fd >= 0, observer >= 0 && got == (int)(IO_BIG / IO_UNIT)), (uint32_t)got, w, 9u);
+    io_result("wait-state", observer >= 0 && got == (int)(IO_BIG / IO_UNIT), (uint32_t)got, w, 9u);
+}
 
-    hle_step("two-readers");
+static void io_two_readers(SceUID fd, int priority)
+{
+    uint32_t w[7];
+    int got = 0;
+    if (io_skipped("two-readers", fd, 7u)) return;
     w[0] = io_big_read(fd, &got);
     s_io_go = sceKernelCreateSema("nk_io_go", 0, 0, 2, NULL);
     const SceUID first = io_start("nk_io_reader0", io_reader, priority, 0u);
@@ -8706,9 +8752,18 @@ static void io_threads(void)
         w[3u + 3u * k] = (uint32_t)s_io_reader[k].got;
     }
     (void)sceKernelDeleteSema(s_io_go);
-    hle_record("two-readers", io_status((int)w[3] >= 0 && (int)w[6] >= 0, w[3] == IO_BIG / IO_UNIT && w[6] == IO_BIG / IO_UNIT),
-               (uint32_t)got, w, 7u);
-    if (fd >= 0) (void)sceIoClose(fd);
+    if (!s_io_stuck && !(s_io_reader[0].open && s_io_reader[1].open)) hle_record("two-readers", "SKIP", IO_NO_FILE, w, 7u);
+    else io_result("two-readers", w[3] == IO_BIG / IO_UNIT && w[6] == IO_BIG / IO_UNIT, (uint32_t)got, w, 7u);
+}
+
+static void io_threads(void)
+{
+    const int priority = sceKernelGetThreadCurrentPriority();
+    const SceUID fd = io_why() ? -1 : sceIoOpen(IO_FILE, PSP_O_RDONLY, 0);
+    io_share(fd, priority);
+    io_wait_state(fd, priority);
+    io_two_readers(fd, priority);
+    if (fd >= 0 && !s_io_stuck) (void)sceIoClose(fd);
 }
 
 static int io_clock(const char *name, int cpu, int bus)
@@ -8774,11 +8829,13 @@ typedef struct {
     uint32_t sectors;
 } DtReads;
 
-static uint32_t s_dt_last, s_dt_started;    /* the disc's last sector; when the run began */
+static uint32_t s_dt_last;          /* the disc's last sector */
+static int s_dt_activated;          /* this program started the drive */
 
-static int dt_late(void)
+static int dt_why(int fits)
 {
-    return sceKernelGetSystemTimeLow() - s_dt_started >= DT_RUN_US;
+    const int stop = io_why();
+    return stop ? stop : fits ? 0 : IO_TOO_SMALL;
 }
 
 /* Read `sectors` (at most 128) from sector `place` on; whether all came. */
@@ -8793,15 +8850,15 @@ static int dt_read(SceUID fd, uint32_t place, uint32_t sectors)
 static void dt_row(const char *name, SceUID fd, uint32_t place, uint32_t sectors, uint32_t step, uint32_t rounds)
 {
     IoRow row;
-    const int there = !dt_late() && place + rounds * step + sectors <= s_dt_last;
+    const int why = dt_why(place + rounds * step + sectors <= s_dt_last);
     memset(&row, 0, sizeof(row));
     hle_step(name);
-    for (uint32_t i = 0; there && i < rounds && row.bad == 0u; i++) {
+    for (uint32_t i = 0; why == 0 && i < rounds && row.bad == 0u; i++) {
         const uint32_t from = sceKernelGetSystemTimeLow();
         const int ok = dt_read(fd, place + i * step, sectors);
         io_add(&row, from, ok);
     }
-    io_record(name, &row, sectors * IO_UNIT, there);
+    io_record(name, &row, sectors * IO_UNIT, why);
 }
 
 /* How long one sector takes that lies `far` sectors after the 16 just read, or before them. */
@@ -8810,11 +8867,11 @@ static void dt_distance(SceUID fd, uint32_t far, int back)
     static char name[24];
     IoRow row;
     const uint32_t span = far + 32u, room = s_dt_last > span ? s_dt_last - span : 0u;
-    const int there = !dt_late() && room >= 8u * 1024u;
+    const int why = dt_why(room >= 8u * 1024u);
     memset(&row, 0, sizeof(row));
     snprintf(name, sizeof(name), "%s-%u", back ? "back" : "on", (unsigned int)far);
     hle_step(name);
-    for (uint32_t i = 0; there && i < 8u && row.bad == 0u; i++) {
+    for (uint32_t i = 0; why == 0 && i < 8u && row.bad == 0u; i++) {
         const uint32_t low = room / 8u * i;              /* the lowest sector of this round */
         const uint32_t first = back ? low + far + 1u : low;
         int ok = dt_read(fd, first, 16u);
@@ -8822,36 +8879,38 @@ static void dt_distance(SceUID fd, uint32_t far, int back)
         ok = ok && dt_read(fd, back ? first - far - 1u : first + 16u + far, 1u);
         io_add(&row, from, ok);
     }
-    io_record(name, &row, far, there);
+    io_record(name, &row, far, why);
 }
 
 static void dt_rest(SceUID fd, uint32_t seconds, uint32_t place)
 {
     static char name[16];
     IoRow row;
-    const int there = !dt_late() && place + 129u <= s_dt_last;
+    const int why = dt_why(place + 129u <= s_dt_last);
     memset(&row, 0, sizeof(row));
     snprintf(name, sizeof(name), "rest-%u", (unsigned int)seconds);
     hle_step(name);
-    if (there) (void)sceKernelDelayThread(seconds * 1000000u);
-    for (uint32_t i = 0; there && i < 3u && row.bad == 0u; i++) {
+    if (why == 0) (void)sceKernelDelayThread(seconds * 1000000u);
+    for (uint32_t i = 0; why == 0 && i < 3u && row.bad == 0u; i++) {
         const uint32_t from = sceKernelGetSystemTimeLow();
         const int ok = dt_read(fd, place + 64u * i, 1u);
         io_add(&row, from, ok);
     }
-    io_record(name, &row, IO_UNIT, there);
+    io_record(name, &row, IO_UNIT, why);
 }
 
 /* Reads of the game's own program file, one after the other and again from the start at its end. */
 static void dt_file(const char *name, uint32_t bytes, uint32_t odd)
 {
     IoRow row;
+    int why = io_why();
     memset(&row, 0, sizeof(row));
     hle_step(name);
-    const SceUID fd = dt_late() ? -1 : sceIoOpen(IO_PROGRAM, PSP_O_RDONLY, 0);
+    const SceUID fd = why ? -1 : sceIoOpen(IO_PROGRAM, PSP_O_RDONLY, 0);
     const int size = fd < 0 ? 0 : sceIoLseek32(fd, 0, PSP_SEEK_END);
+    if (why == 0 && size <= (int)(bytes + odd)) why = fd < 0 ? IO_NO_FILE : IO_TOO_SMALL;
     uint32_t at = 0xffffffffu;
-    for (uint32_t i = 0; size > (int)(bytes + odd) && i < IO_ROUNDS && row.bad == 0u; i++) {
+    for (uint32_t i = 0; why == 0 && i < IO_ROUNDS && row.bad == 0u; i++) {
         if (at > (uint32_t)size - bytes) {
             at = odd;
             (void)sceIoLseek32(fd, (int)at, PSP_SEEK_SET);
@@ -8862,10 +8921,10 @@ static void dt_file(const char *name, uint32_t bytes, uint32_t odd)
         at += bytes;
     }
     if (fd >= 0) (void)sceIoClose(fd);
-    io_record(name, &row, bytes, row.n != 0u);
+    io_record(name, &row, bytes, why);
 }
 
-/* Start the drive when it is not ready yet. Returns whether the program did, or -1 without a disc it can read. */
+/* Start the drive when it is not ready yet. Returns whether there is a disc that can be read. */
 static int dt_drive(void)
 {
     uint32_t w[8];
@@ -8875,7 +8934,8 @@ static int dt_drive(void)
     const int started = w[0] != 0u && (w[1] & PSP_UMD_READY) == 0u;
     const uint32_t from = sceKernelGetSystemTimeLow();
     w[2] = started ? (uint32_t)sceUmdActivate(1, "disc0:") : 1u;
-    if (started && (int)w[2] >= 0) (void)sceUmdWaitDriveStatWithTimer(PSP_UMD_READY, DT_WAIT_US);
+    s_dt_activated = started && (int)w[2] >= 0;
+    if (s_dt_activated) (void)sceUmdWaitDriveStatWithTimer(PSP_UMD_READY, DT_WAIT_US);
     w[3] = sceKernelGetSystemTimeLow() - from;
     w[4] = (uint32_t)sceUmdGetDriveStat();
     const SceUID fd = (w[4] & PSP_UMD_READY) != 0u ? sceIoOpen(IO_FILE, PSP_O_RDONLY, 0) : -1;
@@ -8888,7 +8948,7 @@ static int dt_drive(void)
     w[7] = (uint32_t)scePowerGetBusClockFrequencyInt();
     const int ready = s_dt_last >= 16u * 1024u;          /* 32 MiB: room for the shared reads */
     hle_record("drive", ready ? "PASS" : "FAIL", w[4], w, 8u);
-    return ready ? started : started ? -2 : -1;
+    return ready;
 }
 
 static int hle_run(void)
@@ -8900,8 +8960,7 @@ static int hle_run(void)
     static const char *const calls[5] = {"file-open", "file-lseek", "file-close", "file-getstat", "file-open-missing"};
     static char name[16];
     s_dt_started = sceKernelGetSystemTimeLow();
-    const int started = dt_drive();
-    const SceUID fd = started < 0 ? -1 : sceIoOpen(IO_FILE, PSP_O_RDONLY, 0);
+    const SceUID fd = dt_drive() ? sceIoOpen(IO_FILE, PSP_O_RDONLY, 0) : -1;
     int restored = 1;
     if (fd < 0) {
         hle_step("refused-no-disc");
@@ -8929,14 +8988,14 @@ static int hle_run(void)
         dt_row("row-333-1", fd, s_dt_quarter, 1u, 1u, IO_ROUNDS);
         dt_row("row-333-32", fd, s_dt_quarter, 32u, 32u, IO_ROUNDS);
         restored = io_clock("clock-restored", cpu, bus);
-        (void)sceIoClose(fd);
+        if (!s_io_stuck) (void)sceIoClose(fd);
     }
-    uint32_t w[2];
+    uint32_t w[2] = {1u, 0u};
     hle_step("drive-end");
-    w[0] = started == 1 || started == -2 ? (uint32_t)sceUmdDeactivate(1, "disc0:") : 1u;
+    if (s_dt_activated && !s_io_stuck) w[0] = (uint32_t)sceUmdDeactivate(1, "disc0:");
     w[1] = (uint32_t)sceUmdGetDriveStat();
     hle_record("drive-end", (int)w[0] >= 0 ? "PASS" : "FAIL", w[0], w, 2u);
-    return fd >= 0 && restored;
+    return fd >= 0 && restored && !s_io_stuck;
 }
 #endif
 #endif /* HLE_CASE_IO_TIMES, HLE_CASE_DISC_TIMES */
