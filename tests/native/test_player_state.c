@@ -14848,6 +14848,13 @@ static void test_rebuild_now_keeps_its_image(PlayerApp *app, const char *user_ro
     assert(nk_remove_utf8(second_iso) == 0);
 }
 
+/* The clock is past the file's last change, so the next one gets a new time. */
+static bool file_time_is_past(const char *path) {
+    uint64_t changed = 0;
+    nk_platform_file_change_identity(path, &changed, NULL, NULL);
+    return nk_platform_file_clock_past(changed);
+}
+
 /* The image the queue's first entry takes at its turn when several share its disc ID: the disc
    check's answer, as an index, -1 for none. Its session ends there, and the queue is emptied:
    nothing is built. */
@@ -14975,36 +14982,49 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
                                      "Add the disc again to rebuild it.";
     write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", false);
 
-    /* Review 2026-12-29: the package's own disc is added while the answer about the other two
-       waits, so the queue looks again. Failing before: the entry left the queue for want of it. */
-    memset(queue, 0, sizeof(*queue));
-    assert(player_app_rebuild_packages(app, NULL, NULL) && queue->count == 1);
-    (player_app_rebuild_queue_step)(app);
-    PlayerBuildDiscRequest request;
-    PlayerBuildDiscAnswer answer;
-    assert(player_app_build_disc_check_take(app, &request) && request.choose);
-    player_build_disc_read(&request, NULL, NULL, &answer);
-    player_build_disc_request_free(&request);
-    assert(answer.result == PLAYER_BUILD_DISC_DIFFERS);
+    /* Review 2026-12-29: the package's own disc comes while the answer about the other two waits,
+       so the queue looks again. Failing before: the entry left the queue for want of it, or took
+       the image that is gone. */
     char third[NATIVE_TEST_PATH_MAX + 128];
     const GameRecord saved_third = app->games[2];
     int length = snprintf(third, sizeof(third), "%s%cshared-id-all-2.iso", user_root, sep);
     assert(length > 0 && (size_t)length < sizeof(app->games[2].iso_path));
-    write_player_package_preflight_iso(third, disc, "Rebuild fixture", true);
-    app->games[2] = app->games[second];
-    memcpy(app->games[2].iso_path, third, (size_t)length + 1u);
-    app->game_count = 3;
-    player_app_runtime_package_cache_invalidate(app);
-    assert(player_app_build_disc_check_finish(app, &answer));
-    printf("[PLAYER_STATE_TEST] the disc added during the queue's check: state=%d, expected %d\n",
-           (int)queue->entries[0].state, (int)PLAYER_REBUILD_PENDING);
-    assert(queue->active && queue->entries[0].state == PLAYER_REBUILD_PENDING &&
-           !app->build_session.is_building);
-    assert(queued_disc_choice(app, &result) == 2 && result == PLAYER_BUILD_DISC_MATCHES);
-    app->games[2] = saved_third;
-    app->game_count = second + 1;
-    player_app_runtime_package_cache_invalidate(app);
-    assert(nk_remove_utf8(third) == 0);
+    enum { ADDED, ADDED_FOR_ONE_GONE, REPLACED, COMES };
+    for (int how = ADDED; how < COMES; how++) {
+        if (how == ADDED_FOR_ONE_GONE) assert(nk_remove_utf8(isos[0]) == 0);
+        memset(queue, 0, sizeof(*queue));
+        assert(player_app_rebuild_packages(app, NULL, NULL) && queue->count == 1);
+        (player_app_rebuild_queue_step)(app);
+        PlayerBuildDiscRequest request;
+        PlayerBuildDiscAnswer answer;
+        assert(player_app_build_disc_check_take(app, &request) && request.choose);
+        player_build_disc_read(&request, NULL, NULL, &answer);
+        player_build_disc_request_free(&request);
+        assert(answer.result == (how == ADDED_FOR_ONE_GONE ? PLAYER_BUILD_DISC_GONE
+                                                           : PLAYER_BUILD_DISC_DIFFERS));
+        if (how == REPLACED) {      /* in place: the library knows nothing of it */
+            assert(file_time_is_past(isos[0]));
+            write_player_package_preflight_iso(isos[0], disc, "Rebuild fixture", true);
+        } else {
+            write_player_package_preflight_iso(third, disc, "Rebuild fixture", true);
+            app->games[2] = app->games[second];
+            memcpy(app->games[2].iso_path, third, (size_t)length + 1u);
+            app->game_count = 3;
+            player_app_runtime_package_cache_invalidate(app);
+        }
+        assert(player_app_build_disc_check_finish(app, &answer));
+        printf("[PLAYER_STATE_TEST] the disc that comes during the queue's check, %d: state=%d, "
+               "expected %d\n", how, (int)queue->entries[0].state, (int)PLAYER_REBUILD_PENDING);
+        assert(queue->active && queue->entries[0].state == PLAYER_REBUILD_PENDING &&
+               !app->build_session.is_building);
+        assert(queued_disc_choice(app, &result) == (how == REPLACED ? 0 : 2) &&
+               result == PLAYER_BUILD_DISC_MATCHES);
+        app->games[2] = saved_third;
+        app->game_count = second + 1;
+        if (how != REPLACED) assert(nk_remove_utf8(third) == 0);
+        write_player_package_preflight_iso(isos[0], disc, "Rebuild fixture", false);
+        player_app_runtime_package_cache_invalidate(app);
+    }
     for (int all = 0; all < 2; all++) {
         memset(queue, 0, sizeof(*queue));
         assert(all ? player_app_rebuild_all(app) : player_app_rebuild_packages(app, NULL, NULL));
@@ -15351,7 +15371,7 @@ static void test_disc_check_before_a_rebuild(PlayerApp *app, const char *user_ro
     app->active_view = VIEW_LIBRARY;
     assert((player_app_start_package_build)(app, 0));
     answer = read_blocked_disc(app, frames_while_disc_is_read);
-    assert(answer.result == PLAYER_BUILD_DISC_MATCHES && nk_platform_file_clock_past(answer.changed));
+    assert(answer.result == PLAYER_BUILD_DISC_MATCHES && file_time_is_past(iso));
     write_player_package_preflight_iso(iso, disc, "Rebuild fixture", false);
     assert(player_app_build_disc_check_finish(app, &answer));
     printf("[PLAYER_STATE_TEST] a disc replaced after its check: building=%d, expected 0\n",

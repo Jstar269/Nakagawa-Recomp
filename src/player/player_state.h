@@ -1686,8 +1686,9 @@ typedef struct {
     uint64_t session_generation;
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     char iso_path[MAX_PATH_LEN];
-    /* The file at iso_path before it was compared (nk_platform_file_change_identity). */
-    uint64_t changed, volume, file_id;
+    /* What the files it rests on were before they were read (player_build_disc_file): the one at
+       iso_path, or all of the disc ID's, added up, when none of several is the package's. */
+    uint64_t files;
     PlayerBuildDiscResult result;
 } PlayerBuildDiscAnswer;
 

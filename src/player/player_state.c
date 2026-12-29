@@ -32390,13 +32390,18 @@ static bool player_build_image_there(const PlayerBuildDiscImage *image) {
     return image->iso_path[0] && nk_platform_file_exists(image->iso_path);
 }
 
-/* Whether the package was built from `image`, in `matches`; false when it records no disc. What
-   file it is is kept from before the read, so that one replaced since shows
-   (player_build_disc_answer_stands). */
+/* What the file at iso_path is, in one number: another one once it is replaced, added or gone.
+   Taken before a read, so that a change since then shows (player_build_disc_answer_stands). */
+static uint64_t player_build_disc_file(const char *iso_path) {
+    uint64_t part[3], file = 0;
+    nk_platform_file_change_identity(iso_path, &part[0], &part[1], &part[2]);
+    for (int i = 0; i < 3; i++) file = (file ^ part[i]) * 0x100000001b3ull;
+    return file;
+}
+
+/* Whether the package was built from `image`, in `matches`; false when it records no disc. */
 static bool player_build_disc_compare(const PlayerBuildDiscRequest *request,
-                                      const PlayerBuildDiscImage *image,
-                                      PlayerBuildDiscAnswer *out, bool *matches) {
-    nk_platform_file_change_identity(image->iso_path, &out->changed, &out->volume, &out->file_id);
+                                      const PlayerBuildDiscImage *image, bool *matches) {
     return nk_title_manifest_aot_package_source_disc(request->root, request->disc_id,
                                                      request->variant, image->iso_path, matches);
 }
@@ -32416,10 +32421,13 @@ static const PlayerBuildDiscImage *player_build_disc_choose(
         const PlayerBuildDiscImage *image = &request->images[i];
         bool matches = false;
         if (cancelled && cancelled(user)) return NULL;
+        const uint64_t file = player_build_disc_file(image->iso_path);
+        out->files += file;
         if (!player_build_image_there(image)) {
             if (!gone) gone = image;
-        } else if (player_build_disc_compare(request, image, out, &matches)) {
+        } else if (player_build_disc_compare(request, image, &matches)) {
             if (matches) {
+                out->files = file;
                 *result = PLAYER_BUILD_DISC_MATCHES;
                 return image;
             }
@@ -32457,7 +32465,8 @@ void player_build_disc_read(const PlayerBuildDiscRequest *request,
         image = player_build_disc_choose(request, cancelled, user, out, &result);
     } else {
         bool matches = false;
-        if (player_build_disc_compare(request, image, out, &matches)) {
+        out->files = player_build_disc_file(image->iso_path);
+        if (player_build_disc_compare(request, image, &matches)) {
             result = matches ? PLAYER_BUILD_DISC_MATCHES : PLAYER_BUILD_DISC_DIFFERS;
         }
     }
@@ -32470,20 +32479,27 @@ void player_build_disc_read(const PlayerBuildDiscRequest *request,
 }
 
 /* Whether the answer is about what is here now. main.c can hold it back, for a removal or a launch
-   (player_build_disc_tick): an image replaced since was never compared, and one added since can be
-   the queue's when none of the others was. */
+   (player_build_disc_tick): an image replaced since was never compared, and when none was the
+   package's, one replaced, put back or added since can be. */
 static bool player_build_disc_answer_stands(const PlayerApp *app, const PlayerBuildDiscCheck *check,
                                             const PlayerBuildDiscAnswer *answer) {
-    const bool differs = answer->result == PLAYER_BUILD_DISC_DIFFERS;
-    if (differs && check->from_queue && check->library != app->runtime_package_cache_generation) {
+    const bool none = answer->result == PLAYER_BUILD_DISC_DIFFERS ||
+                      answer->result == PLAYER_BUILD_DISC_GONE;
+    if (!none && answer->result != PLAYER_BUILD_DISC_MATCHES) return true;  /* rests on no file */
+    if (none && check->from_queue && check->library != app->runtime_package_cache_generation) {
         return false;
     }
-    if ((!differs && answer->result != PLAYER_BUILD_DISC_MATCHES) || !answer->iso_path[0]) {
-        return true;    /* it rests on no image's bytes, or on those of several */
+    uint64_t files = 0;
+    if (!none || !check->choose) {
+        files = player_build_disc_file(answer->iso_path);
+    } else {
+        for (int i = 0; i < app->game_count; i++) {
+            if (strcmp(app->games[i].disc_id, app->build_session.disc_id) == 0) {
+                files += player_build_disc_file(app->games[i].iso_path);
+            }
+        }
     }
-    uint64_t changed = 0, volume = 0, file_id = 0;
-    nk_platform_file_change_identity(answer->iso_path, &changed, &volume, &file_id);
-    return changed == answer->changed && volume == answer->volume && file_id == answer->file_id;
+    return files == answer->files;
 }
 
 /* The queue's entry goes on from its disc check's answer, or is skipped as for a missing disc.
