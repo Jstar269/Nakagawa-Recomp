@@ -20066,6 +20066,13 @@ class FontCallsProbeTests(unittest.TestCase):
         closed = source.split("static void fnt_closed_group(void)", 1)[1].split("\n}\n", 1)[0]
         self.assertEqual(re.findall(r"\b(sceFont\w+|fnt_\w+_row)\(", closed), ["sceFontClose", "fnt_info_row", "sceFontClose"])
         self.assertIn("#define FNT_HANGS_MAX 3u\n", self.section)
+        # No library is ended with a font open, and only a new library is refused its memory: nobody has recorded the rest.
+        self.assertEqual(len(re.findall(r"s_fnt_refuse_at = 0u;\s+fnt_begin\(\);\s+const uint32_t lib = fnt_newlib\(", source)), 1)
+        self.assertEqual(sorted(re.findall(r"s_fnt_refuse_at = ([^;]+);", source)), ["0u", "FNT_NEVER", "FNT_NEVER"])
+        for before, end in re.findall(r"([^\n]+)\n[^\n]*(sceFontDoneLib\(\w+\))", source):
+            self.assertTrue("sceFontClose(" in before or "fnt_begin();" in before, (before, end))
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["hle-font-calls"], 60)
+        self.assertIn("} else if (sceKernelTerminateDeleteThread(thread) < 0) {", self.section)
 
     def test_the_case_that_hung_the_console_is_not_built(self) -> None:
         self.assertIn("else ifeq ($(CASE),hle-font-faults)\nCASE_ID = 251\n", self.makefile)
@@ -20894,6 +20901,30 @@ class HleArgProbeTests(unittest.TestCase):
                           ("nkUtilSavedataInitStart", "s_ub_block")])
         self.assertIn("s_ub_block[0x30u / 4u] = 22u;", busy)
         self.assertIn("if (n >= 2u && (int)w[2] <= 0) {", busy)
+
+    def test_a_call_that_never_returns_leaves_the_program_parked(self) -> None:
+        """Nothing is ended or unloaded under a call that has not come back: a dialog may still read its block, a net
+        library may still run. The worker is weaker than the main thread, or a call that loops would keep the timeout away."""
+        worker = self.probe.split("static int hle_arg_worker(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("sceKernelCreateThread(name, entry, 0x30, 0x8000, THREAD_ATTR_USER, NULL)", worker)
+        self.assertLess(worker.index("sceKernelWaitThreadEnd("), worker.index("s_arg_cut = 1;"))
+        self.assertLess(worker.index("s_arg_cut = 1;"), worker.index("sceKernelTerminateDeleteThread("))
+        for macro, condition in (("HLE_CASE_UTILITY_ARGS", "measured < 0 || s_arg_cut || (s_ua_opened && s_ua_last_status != 0u)"),
+                                 ("HLE_CASE_UTILITY_BUSY", "measured < 0 || s_arg_cut || s_ub_active || s_ub_opened"),
+                                 ("HLE_CASE_NET_ARGS", "torn_down != 1 || !s_net_down")):
+            with self.subTest(case=macro):
+                run = self._section(macro).split("static int hle_run(void)", 1)[1]
+                self.assertIn(f"if ({condition}) {{", run)
+        net = self._section("HLE_CASE_NET_ARGS")
+        self.assertIn("measured < 0 || s_arg_cut ? -1", net)
+        down = net.split("static int hle_net_teardown(", 1)[1].split("\n}\n", 1)[0]
+        self.assertEqual(re.findall(r"if \(down && (\w+)\)|= \(uint32_t\)(sce\w+)\(|down = \(int\)(w\[\d\]) >= 0;", down), [
+            ("s_net_adhoc_inited", "", ""), ("", "sceNetAdhocTerm", ""), ("", "", "w[0]"),
+            ("s_net_inited", "", ""), ("", "sceNetTerm", ""), ("", "", "w[1]"),
+            ("s_net_adhoc", "", ""), ("", "sceUtilityUnloadNetModule", ""), ("", "", "w[2]"),
+            ("s_net_common", "", ""), ("", "sceUtilityUnloadNetModule", ""), ("", "", "w[3]")])
+        # One Init at a time: a second one on a live library takes it down (PSPAutotests adhocctl).
+        self.assertEqual(net.count("sceNetAdhocctlInit("), 1)
 
     def test_a_kernel_address_always_names_the_probes_own_memory(self) -> None:
         section = self._section("HLE_CASE_LIBC_POINTERS")

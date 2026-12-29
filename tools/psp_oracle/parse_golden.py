@@ -2206,7 +2206,7 @@ HLE_NET_ARGS_ROWS = (
     ("netarg-ether-0", 3), ("netarg-ether-1", 3), ("netarg-ether-2", 3), ("netarg-ether-3", 3),
     ("netarg-ether-4", 3), ("netarg-ether-5", 3), ("netarg-ether-6", 3), ("netarg-ether-7", 3),
     ("netarg-ether-8", 3), ("netarg-ether-9", 3), ("netarg-ntostr", 7), ("netarg-before-init", 4),
-    ("netarg-initargs", 11), ("netarg-init-twice", 2), ("netarg-handlers", 6), ("netarg-delete", 9),
+    ("netarg-initargs", 11), ("netarg-ctl-init", 1), ("netarg-handlers", 6), ("netarg-delete", 9),
     ("netarg-term-held", 6), ("netarg-reinit", 5), ("netarg-types", 6), ("netarg-teardown", 4),
     ("netarg-switch-end", 2),
 )
@@ -3366,16 +3366,10 @@ HLE_FONT_CALLS_ROWS = (
     ("font-open-index1-mode1", 9), ("font-open-index1-again", 9), ("font-open-index1-mode0", 9),
     ("font-open-index2", 9), ("font-open-index18", 9), ("font-open-index-minus1", 9), ("font-close-index1", 6),
     ("font-close-index1-again", 6), ("font-info-after-closes", 9), ("font-info-index2", 9),
-    ("font-donelib-open-fonts", 6),
     # limit
     ("font-limit1-open1", 9), ("font-limit1-open2", 9), ("font-limit1-memory", 9),
     ("font-limit1-after-close", 9), ("font-limit2-memory1", 9), ("font-limit2-memory2", 9),
     ("font-limit2-memory3", 9), ("font-limit9-same1", 10),
-    # refused
-    ("font-open-refused-0", 9), ("font-open-refused-1", 9), ("font-open-after-refusal", 9),
-    ("font-memory-refused-0", 9),
-    # done
-    ("font-done-with-font", 6),
     # closed
     ("font-closed-close", 6), ("font-closed-info", 9), ("font-closed-close-again", 6),
     ("font-hangs", 2),

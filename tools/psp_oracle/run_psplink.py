@@ -355,6 +355,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "hle-utility-args": 60,
     "hle-impose-language": 60,
     "hle-utility-busy": 120,
+    "hle-font-calls": 90,               # a group that stalls is ended after 3 s, three at most
     "hle-libc-pointers": 60,
     "hle-async-pools": 90,              # its watchdog allows 60 s
     "vfpu-prefix-forms": 120,           # 489 records

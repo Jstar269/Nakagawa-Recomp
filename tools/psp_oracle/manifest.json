@@ -11267,7 +11267,7 @@
         "netarg-ntostr",
         "netarg-before-init",
         "netarg-initargs",
-        "netarg-init-twice",
+        "netarg-ctl-init",
         "netarg-handlers",
         "netarg-delete",
         "netarg-term-held",
@@ -12123,7 +12123,7 @@
       "case_ids": ["font-*"],
       "invariant": "Return codes, sizes, counts, metric numbers and checksums only: no byte of a console font, no glyph picture and no font's name; flash0: is only read, and the only write is the host0 log.",
       "issues": [6094],
-      "risk": "medium; the font library is asked for the info and a second close of a closed font and gets an allocator that refuses, each group in a thread that is ended when it stalls; it stops after three; a library that stops the thread switching can still hang the console",
+      "risk": "low to medium; valid libraries and fonts, and the info and a second close of a closed font; each group in a thread that is ended when it stalls, three at most; a library that stops the thread switching could still hang the console",
       "reset": "one PRX launch in game context with a game's font library resident; a Nakagawa Link restart before the next launch"
     },
     {

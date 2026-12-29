@@ -8785,7 +8785,6 @@ static const FntRow k_fnt_open_rows[] = {
     {"font-open-index18", FNT_OPEN_WORDS}, {"font-open-index-minus1", FNT_OPEN_WORDS},
     {"font-close-index1", FNT_CODE_WORDS}, {"font-close-index1-again", FNT_CODE_WORDS},
     {"font-info-after-closes", FNT_INFO_WORDS}, {"font-info-index2", FNT_INFO_WORDS},
-    {"font-donelib-open-fonts", FNT_CODE_WORDS},
 };
 static void fnt_open_row(uint32_t lib, int index, uint32_t mode, uint32_t *font)
 {
@@ -8816,11 +8815,7 @@ static void fnt_open_group(void)
     fnt_end_code(sceFontClose(again));
     /* One open of index 1 is left when mode 0 answered the same handle, none when it did not. */
     fnt_info_row(first);
-    if (!second) return;
-    fnt_info_row(second);
-    fnt_recount();
-    fnt_begin();
-    fnt_end_code(sceFontDoneLib(lib));
+    if (second) fnt_info_row(second);
 }
 
 /* The library's number of fonts: how many opens one library answers. */
@@ -8867,32 +8862,6 @@ static void fnt_limit_group(void)
         s_fnt_progress++;
     }
     fnt_end(w[9], w);
-}
-
-/* An allocator that refuses the first or the second request of an open. */
-static const FntRow k_fnt_refused_rows[] = {
-    {"font-open-refused-0", FNT_OPEN_WORDS}, {"font-open-refused-1", FNT_OPEN_WORDS},
-    {"font-open-after-refusal", FNT_OPEN_WORDS}, {"font-memory-refused-0", FNT_OPEN_WORDS},
-};
-static void fnt_refused_group(void)
-{
-    uint32_t error, font;
-    fnt_reset();
-    const uint32_t lib = fnt_newlib(4u, &error);
-    if (!lib) return;
-    for (unsigned i = 0; i < 2u; i++) {
-        fnt_recount();
-        s_fnt_refuse_at = i;
-        fnt_begin();
-        font = fnt_open(lib, 1, 1u, &error);
-        fnt_end_open(font, error);
-    }
-    fnt_open_row(lib, 1, 1u, &font);
-    fnt_recount();
-    s_fnt_refuse_at = 0u;
-    fnt_begin();
-    font = fnt_open_memory(lib, &error);
-    fnt_end_open(font, error);
 }
 
 /* The font from memory: info, characters it has and lacks. */
@@ -8997,21 +8966,14 @@ static void fnt_closed_group(void)
     fnt_begin();
     fnt_end_code(sceFontClose(s_fnt_font));
 }
-/* A library finished with a font open. No call is made on a library that is NULL, finished or not a
-   library: sceFontOpenUserMemory with a font as the library stopped every user thread of a PSP-3000, the
-   stronger guard thread included, until a power cycle (hle-font-faults, 2026-12-26, boot 408). */
-static const FntRow k_fnt_done_rows[] = {{"font-done-with-font", FNT_CODE_WORDS}};
-static void fnt_done_group(void)
-{
-    if (!fnt_fixture()) return;
-    fnt_begin();
-    fnt_end_code(sceFontDoneLib(s_fnt_lib));
-}
+/* No call is made on a library that is NULL, finished or not a library: sceFontOpenUserMemory with a font
+   as the library stopped every user thread of a PSP-3000, the stronger guard thread included, until a power
+   cycle (hle-font-faults, 2026-12-26, boot 408). For the same reason nothing here ends a library that has a
+   font open or refuses the memory an open asks for: nobody has recorded either on a PSP. */
 
 #define FNT_GROUP(name) {fnt_##name##_group, k_fnt_##name##_rows, sizeof(k_fnt_##name##_rows) / sizeof(k_fnt_##name##_rows[0])}
 static const FntGroup k_fnt_groups[] = {
-    FNT_GROUP(newlib), FNT_GROUP(char), FNT_GROUP(image), FNT_GROUP(open), FNT_GROUP(limit),
-    FNT_GROUP(refused), FNT_GROUP(done), FNT_GROUP(closed),
+    FNT_GROUP(newlib), FNT_GROUP(char), FNT_GROUP(image), FNT_GROUP(open), FNT_GROUP(limit), FNT_GROUP(closed),
 };
 
 #else /* HLE_CASE_FONT_FAULTS */
@@ -9213,8 +9175,14 @@ static int fnt_run_group(const FntGroup *group, int allowed)
         if (still >= FNT_STALL_US) break;
     }
     const int hung = !s_fnt_finished;
-    if (hung) (void)sceKernelTerminateDeleteThread(thread);
-    else (void)sceKernelDeleteThread(thread);
+    if (!hung) {
+        (void)sceKernelDeleteThread(thread);
+    } else if (sceKernelTerminateDeleteThread(thread) < 0) {
+        /* Code of this module could still run after an unload: module_stop refuses, nothing more is asked. */
+        s_hle_main_thread = -1;
+        hle_step("font-unsafe-thread-still-runs");
+        for (;;) (void)sceKernelSleepThread();
+    }
     fnt_fill(!hung ? "SKIP" : s_fnt_begun ? "HANG" : "TIMEOUT", "SKIP");
     return hung;
 }
@@ -11337,6 +11305,7 @@ typedef struct HleArgRow {
 
 static volatile uint32_t s_arg_next;     /* rows written so far */
 static volatile int s_arg_stop;          /* the worker found a state it must not go on from */
+static volatile int s_arg_cut;           /* a worker was ended from outside: a call it made never returned */
 
 static void hle_arg_row(const HleArgRow *rows, uint32_t result, const uint32_t *out)
 {
@@ -11368,11 +11337,12 @@ __attribute__((unused)) static void hle_arg_fill(uint32_t *out, uint32_t words)
     }
 }
 
-/* 1 when the worker ended by itself within `wait_us`, 0 when it did not and is gone now, -1 when it
-   could not be ended. */
+/* 1 when the worker ended by itself within `wait_us`, 0 when it did not (s_arg_cut: it ran and is gone now),
+   -1 when it could not be ended. It is weaker than the main thread (0x20): a PSP does not switch between
+   equal priorities, so a call that loops without waiting would keep the main thread's timeout from running. */
 static int hle_arg_worker(const char *name, SceKernelThreadEntry entry, uint32_t wait_us)
 {
-    const SceUID worker = sceKernelCreateThread(name, entry, 0x20, 0x8000, THREAD_ATTR_USER, NULL);
+    const SceUID worker = sceKernelCreateThread(name, entry, 0x30, 0x8000, THREAD_ATTR_USER, NULL);
     if (worker < 0) {
         return 0;
     }
@@ -11385,6 +11355,7 @@ static int hle_arg_worker(const char *name, SceKernelThreadEntry entry, uint32_t
         (void)sceKernelDeleteThread(worker);
         return 1;
     }
+    s_arg_cut = 1;
     hle_step("worker-timeout");
     return sceKernelTerminateDeleteThread(worker) >= 0 ? 0 : -1;
 }
@@ -11420,7 +11391,8 @@ __attribute__((unused)) static void hle_arg_unsafe(const char *step)
    - netarg-before-init (4): AddHandler, DelHandler(0), GetState and Term before sceNetAdhocctlInit.
    - netarg-initargs (11): sceNetAdhocctlInit(stack, priority, id type) for k_net_init's sets; one that
      returns 0 is ended again at once.
-   - netarg-init-twice (2): a right Init, and a second one.
+   - netarg-ctl-init (1): a right Init. A second one is not asked: PSPAutotests recorded 0x80410B07 for it, and
+     that it takes the library down (GetState answers 0x80410B08 after it).
    - netarg-handlers (6): AddHandler five times, and once with a NULL handler.
    - netarg-delete (9): DelHandler of 100, -1 and 4; of 1, and of 1 again; AddHandler; DelHandler of 0
      and 2; AddHandler.
@@ -11428,7 +11400,8 @@ __attribute__((unused)) static void hle_arg_unsafe(const char *step)
      with its state word after it.
    - netarg-reinit (5): Init again; DelHandler(0); AddHandler; DelHandler of what it gave; Term.
    - netarg-types (6): Init and Term with id type 1, with 2 and with -1.
-   - netarg-teardown (4): sceNetAdhocTerm, sceNetTerm, unload ADHOC, unload COMMON. */
+   - netarg-teardown (4): sceNetAdhocTerm, sceNetTerm, unload ADHOC, unload COMMON, each only when the one
+     before it worked. After a call that never returned nothing is ended: its library's code could still run. */
 
 #include <pspnet.h>
 #include <pspnet_adhoc.h>
@@ -11449,7 +11422,7 @@ static const HleArgRow k_net_rows[] = {
     {"netarg-ether-4", 3u}, {"netarg-ether-5", 3u}, {"netarg-ether-6", 3u}, {"netarg-ether-7", 3u},
     {"netarg-ether-8", 3u}, {"netarg-ether-9", 3u},
     {"netarg-ntostr", 7u}, {"netarg-before-init", 4u}, {"netarg-initargs", HLE_NET_INITS},
-    {"netarg-init-twice", 2u}, {"netarg-handlers", 6u}, {"netarg-delete", 9u},
+    {"netarg-ctl-init", 1u}, {"netarg-handlers", 6u}, {"netarg-delete", 9u},
     {"netarg-term-held", 6u}, {"netarg-reinit", 5u}, {"netarg-types", 6u},
     {"netarg-teardown", 4u}, {"netarg-switch-end", 2u},
 };
@@ -11482,6 +11455,7 @@ static const HleNetInit k_net_init[HLE_NET_INITS] = {
 };
 
 static volatile int s_net_common, s_net_adhoc, s_net_inited, s_net_adhoc_inited, s_net_ctl;
+static volatile int s_net_down;          /* everything that was begun is ended and unloaded */
 static struct productStruct s_net_product;
 
 /* The PSPSDK declares both as returning nothing; what they leave in $v0 is what this case records. */
@@ -11521,6 +11495,7 @@ static uint32_t hle_net_ctl_term(const char *step)
     const uint32_t rc = (uint32_t)sceNetAdhocctlTerm();
     if (rc == 0u) {
         s_net_ctl = 0;
+        (void)sceKernelDelayThread(100000);   /* it returns before the library's own thread has ended */
     }
     return rc;
 }
@@ -11628,12 +11603,7 @@ static int hle_net_measure(SceSize args, void *argp)
     }
     hle_arg_row(k_net_rows, w[0], w);
 
-    hle_arg_fill(w, 2u);
     w[0] = hle_net_ctl_init("netarg-ctl-init", HLE_NET_STACK, HLE_NET_PRIORITY, 0);
-    if (s_net_ctl) {
-        hle_step("netarg-ctl-init-again");
-        w[1] = (uint32_t)sceNetAdhocctlInit(HLE_NET_STACK, HLE_NET_PRIORITY, &s_net_product);
-    }
     hle_arg_row(k_net_rows, w[0], w);
     if (!s_net_ctl) {
         return 0;
@@ -11718,24 +11688,28 @@ static int hle_net_teardown(SceSize args, void *argp)
     if (s_net_ctl) {
         (void)hle_net_ctl_term("netarg-teardown-ctl");
     }
-    if (!s_net_ctl) {
-        if (s_net_adhoc_inited) {
-            hle_step("netarg-adhoc-term");
-            w[0] = (uint32_t)sceNetAdhocTerm();
-        }
-        if (s_net_inited) {
-            hle_step("netarg-net-term");
-            w[1] = (uint32_t)sceNetTerm();
-        }
-        if (s_net_adhoc) {
-            hle_step("netarg-unload-adhoc");
-            w[2] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_ADHOC);
-        }
-        if (s_net_common) {
-            hle_step("netarg-unload-common");
-            w[3] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
-        }
+    int down = !s_net_ctl;
+    if (down && s_net_adhoc_inited) {
+        hle_step("netarg-adhoc-term");
+        w[0] = (uint32_t)sceNetAdhocTerm();
+        down = (int)w[0] >= 0;
     }
+    if (down && s_net_inited) {
+        hle_step("netarg-net-term");
+        w[1] = (uint32_t)sceNetTerm();
+        down = (int)w[1] >= 0;
+    }
+    if (down && s_net_adhoc) {
+        hle_step("netarg-unload-adhoc");
+        w[2] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_ADHOC);
+        down = (int)w[2] >= 0;
+    }
+    if (down && s_net_common) {
+        hle_step("netarg-unload-common");
+        w[3] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
+        down = (int)w[3] >= 0;
+    }
+    s_net_down = down;
     hle_arg_row(k_net_rows, w[0], w);
     hle_net_switch("netarg-switch-end");
     return 0;
@@ -11745,10 +11719,11 @@ static int hle_run(void)
 {
     const int measured = hle_arg_worker("nk_net_measure", hle_net_measure, HLE_NET_MEASURE_WAIT_US);
     hle_arg_skip_to(k_net_rows, HLE_NET_MEASURE_ROWS);
-    const int torn_down = measured < 0 ? -1
+    /* No library is ended under a call that has not come back. */
+    const int torn_down = measured < 0 || s_arg_cut ? -1
         : hle_arg_worker("nk_net_teardown", hle_net_teardown, HLE_NET_TEARDOWN_WAIT_US);
     hle_arg_skip_to(k_net_rows, HLE_NET_ROWS);
-    if (measured < 0 || torn_down < 0 || s_net_ctl) {
+    if (torn_down != 1 || !s_net_down) {
         hle_arg_unsafe("netarg-unsafe-library-still-runs");
     }
     return measured == 1 && torn_down == 1;
@@ -12200,8 +12175,8 @@ static int hle_run(void)
     hle_arg_skip_to(k_ua_rows, HLE_UA_ROWS - 1u);
     uint32_t w[2] = {s_ua_opened, s_ua_last_status};
     hle_arg_row(k_ua_rows, w[0], w);
-    if (measured < 0 || (s_ua_opened && s_ua_last_status != 0u && (int)s_ua_last_status > 0)) {
-        /* The dialog may still read s_ua_block. */
+    if (measured < 0 || s_arg_cut || (s_ua_opened && s_ua_last_status != 0u)) {
+        /* A dialog, one that a call that never returned had begun included, may still read s_ua_block. */
         hle_arg_unsafe("utilarg-unsafe-dialog-still-open");
     }
     return measured == 1 && !s_ua_opened;
@@ -12426,8 +12401,8 @@ static int hle_run(void)
     const int measured = hle_arg_worker("nk_ub_measure", hle_ub_measure, HLE_UB_WAIT_US);
     hle_arg_skip_to(k_ub_rows, HLE_UB_ROWS - 1u);
     hle_arg_row(k_ub_rows, s_ub_dialog[1], s_ub_dialog);
-    if (measured < 0 || s_ub_active || s_ub_opened) {
-        /* A dialog may still read one of the blocks. */
+    if (measured < 0 || s_arg_cut || s_ub_active || s_ub_opened) {
+        /* A dialog, one that a call that never returned had begun included, may still read one of the blocks. */
         hle_arg_unsafe("utilbusy-unsafe-dialog-still-open");
     }
     return measured == 1 && s_ub_dialog[1] == 0u;
