@@ -726,11 +726,15 @@ class CorpusRecordsTests(unittest.TestCase):
     def test_a_recorded_pass_names_a_step_hosted_ci_still_runs(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         page = COMPATIBILITY.read_text(encoding="utf-8")
+        measured = set()
         for program in self.corpus["programs"]:
             if program["expected"]["status"] == "PASS":
                 evidence = program["expected"]["evidence"]
                 self.assertIn(f"      - name: {evidence['gate']}\n", workflow)
                 self.assertIn(evidence["run"], page)
+                measured.add(program["id"])
+        # Three hosted programs are what #2144 asks for.
+        self.assertLessEqual({"gu-cube", "controller-basic", "audio-polyphonic"}, measured)
 
     def test_every_copyright_holder_is_credited(self) -> None:
         for program in self.corpus["programs"]:

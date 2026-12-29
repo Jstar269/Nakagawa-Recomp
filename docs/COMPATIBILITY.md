@@ -218,8 +218,8 @@ The table shows the results recorded in the corpus manifest.
 | :--- | :--- | :--- | :--- |
 | `gu-cube` | `gu/cube` | first_frame, nonblank_frame | pass |
 | `sdl-rect` | [`sdl-rect`](../tests/fixtures/homebrew_corpus/sdl-rect/main.c) (project) | first_frame, nonblank_frame | unmeasured |
-| `controller-basic` | `controller/basic` | first_frame, scripted_input | unmeasured |
-| `audio-polyphonic` | `audio/polyphonic` | first_frame, audio_output | unmeasured |
+| `controller-basic` | `controller/basic` | first_frame, scripted_input | pass |
+| `audio-polyphonic` | `audio/polyphonic` | first_frame, audio_output | pass |
 | `savedata-utility` | `savedata/utility` | first_frame, scripted_input, save_round_trip | unmeasured |
 | `utility-osk` | `utility/osk` | first_frame, nonblank_frame | unmeasured |
 
@@ -231,8 +231,12 @@ A local `controller-basic` run at `753fa4bb` showed the expected neutral and hel
 presents in each case ([controller run in PR #2997](https://github.com/Jstar269/nakagawa-recomp/pull/2997)).
 On 2026-12-23, all five programs passed `smoke` in a local Ubuntu 24.04 container with a software Vulkan device
 (lavapipe). A local run doesn't make a pass. A pass needs a hosted run, named in the manifest with its commit,
-its environment, its checks and the CI step that repeats it. Only `gu-cube` has one: the nightly run at `7edfd673c`
+its environment, its checks and the CI step that repeats it. `gu-cube` passed the nightly run at `7edfd673c`
 ([CI job](https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/51032626811/job/157560599655)).
+On 2026-12-29, `controller-basic` and `audio-polyphonic` passed the
+[hosted run](https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/52426503635/job/162175516472) at `ec112982f`.
+Both ran for 240 VBlanks. In `controller-basic`, all 10 pictures changed while the button was held.
+The audio mix contained 3.89 seconds of sound with a peak of 21683.
 
 ## Title compatibility
 
