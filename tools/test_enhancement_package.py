@@ -4788,10 +4788,13 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
             select("2.00", disc_id="UCES99999")
 
     def test_published_package_needs_the_disc_identity(self) -> None:
-        for sfo_disc_id, disc_version in ((None, "1.01"), (self.DISC, None), ("", "")):
+        for sfo_disc_id, disc_version in ((None, "1.01"), ("", "")):
             with self.subTest(sfo_disc_id=sfo_disc_id, disc_version=disc_version):
                 with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "DISC_ID and DISC_VERSION"):
                     self._select_published(sfo_disc_id, disc_version)
+        for none in (None, ""):
+            self._assert_other_revision(functools.partial(self._select_published, self.DISC, none),
+                                        "synth.timing.60hz", "1.01", none)
 
     # The code-hook package beside the timing package (contract section 9.9).
 

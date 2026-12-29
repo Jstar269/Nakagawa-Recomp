@@ -4046,7 +4046,7 @@ def _check_published_package_disc(package: Mapping[str, Any], sfo_disc_id: str |
         raise PackageBuildError(f"Enhancement package refused ({code}): {message}. "
                                 "Nothing was built; the authentic package is unchanged.")
 
-    if not sfo_disc_id or not disc_version:
+    if not sfo_disc_id:
         raise PackageBuildError("Enhancement package refused: a published package needs the disc's "
                                 "PARAM.SFO DISC_ID and DISC_VERSION, and this disc does not give both.")
     if sfo_disc_id.upper() != package["disc_id"]:
