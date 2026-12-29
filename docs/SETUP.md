@@ -498,6 +498,9 @@ While the game builds, choose how games look, set up a connected controller, cho
 language, and decide whether to hear about newer versions ([Network use](#network-use)). You can play
 when ready or go to the library and let the build finish. See [`FIRST_GAME.md`](FIRST_GAME.md) for a demo.
 
+On Windows, the picture and sound pause while you move or resize the game window.
+When you let go, the game picks up where it stopped.
+
 **Game language** in Settings beside Nickname sets the language many PSP games start in. In
 `settings.json`, `"game_language": "auto"` uses the device language if the PSP supports it and English
 otherwise. A number from 0 to 11 selects a PSP language. The player passes the number in

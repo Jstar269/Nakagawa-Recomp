@@ -150,6 +150,25 @@ After the package step in [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md#recreate-the
    the trusted comment `nakagawa-recomp <version> linux-x64 tar.gz checksum`, and attach its three files next
    to the archive.
 
+### Check the v0.1.1 update on Windows
+
+For v0.1.1 the owner signs `nakagawa-recomp-0.1.1-windows-x64.zip.sha256` with both release keys
+offline as above. Keep both private keys out of CI.
+
+1. After publication, start the player from the v0.1.0 ZIP on Windows 11 x64. In **Settings > Updates**,
+   choose **Check for updates**, then **DOWNLOAD**. The player must verify both signatures with its
+   built-in keys, download the v0.1.1 ZIP and check its SHA-256 against the signed file.
+2. Choose **INSTALL**. Start `bin\nakagawa_player.exe` from the new folder. Check that
+   **Settings > Updates** shows 0.1.1 as the running version.
+3. Test refusals offline with the v0.1.0 Windows UI test build. Point `NK_UI_TEST_UPDATE_DIR` at a
+   folder with GitHub's `releases/latest` response saved as `releases.json`, the v0.1.1 ZIP, its
+   checksum and both signatures. Leave out key files so the player uses its built-in keys. Repeat
+   the download with intact copies first, then change one file at a time. A changed checksum or a
+   wrong signature of either kind must stop the download before the player requests the ZIP.
+   A changed ZIP must fail the checksum check. In each case the player must refuse to install.
+4. Post the v0.1.1 release record on [#4978](https://github.com/Jstar269/Nakagawa-Recomp/issues/4978).
+   Give the Windows version, both player versions and the result of each step, including each refusal.
+
 ## Replace a key
 
 Both public keys are compiled into each player, so a player trusts exactly the keys it was built with. These

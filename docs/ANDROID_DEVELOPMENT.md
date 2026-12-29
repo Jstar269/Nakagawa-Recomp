@@ -1397,7 +1397,8 @@ system answered once per change (the `nakagawa-title` lines of the capture above
   as such a picture, so with Ace off it keeps 16.68 ms. Not known, because nothing here was measured
   on a device: what the longer period does to the clocks. A 30 FPS game that always needs more than
   16.68 ms keeps the shorter period, and a 60 FPS game that waits for the GPU can get the longer
-  one. The log says once whether the session was granted, and names each new period.
+  one. Some 30 FPS games may use more battery than they need.
+  The log says once whether the session was granted, and names each new period.
   The scheduler's own raise to high priority also says, once per thread, the nice value it got
   (`sched: the host granted high priority`).
 
