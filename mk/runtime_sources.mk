@@ -116,6 +116,7 @@ HLE_SRCS   := src/rt/hle.c src/rt/hle_audio.c src/rt/hle_audio_codec.c src/rt/hl
 HLE_HDRS   := src/rt/hle_internal.h src/rt/hle_power.h
 HLE_OBJS   := $(addprefix $(BUILD_DIR)/,$(notdir $(HLE_SRCS:.c=.o)))
 
+MUSIC_SRCS := src/rt/music_pack.c src/player/ui/player_ui_vorbis.c
 RT_SRCS    := src/rt/recomp.c \
               src/rt/flight_recorder.c \
               src/rt/ace.c \
@@ -142,7 +143,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/ge_capture.c \
               src/rt/ge_thread.c \
               src/rt/vfpu_interp.c \
-              $(HLE_SRCS) src/rt/audio_resample.c src/rt/flash0_font.c \
+              $(HLE_SRCS) $(MUSIC_SRCS) src/rt/audio_resample.c src/rt/flash0_font.c \
               src/rt/mp3_bridge.c src/rt/nk_jpeg.c \
               src/core/nk_xb.c \
               src/core/nk_adhoc_relay.c \

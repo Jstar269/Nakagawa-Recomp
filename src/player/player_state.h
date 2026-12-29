@@ -620,6 +620,7 @@ typedef struct {
     int render_scale;              /* the scale its Enhanced and Ace sessions draw at, 1 to 4, set on
                                       its page or kept from its pause menu (#3391); 0 follows the
                                       library (player_settings_enhanced_render_scale) */
+    bool music_pack;
     PlayerAceOffer ace_offer;
 } PlayerTitlePlay;
 
@@ -4309,6 +4310,7 @@ void player_app_open_title_enhanced(PlayerApp *app, int game_index);
 /* The index of the game whose Settings > Enhanced is shown, found again by its disc; -1 for the
  * library's page, another view, or a title's page whose game is no longer listed. */
 int player_app_enhanced_page_title(const PlayerApp *app);
+void player_app_toggle_music_pack(PlayerApp *app);
 /* Leaves Settings > Enhanced: back to the library's title page when it is a title's page,
  * else to Settings. */
 void player_app_close_enhanced_page(PlayerApp *app);

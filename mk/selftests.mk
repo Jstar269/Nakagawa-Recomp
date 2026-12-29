@@ -1066,7 +1066,7 @@ hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
 
 # The shared inputs, in link order: every runtime source, then the objects other rules build.
 HLE_SELFTEST_LINK_INPUTS := $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
-	src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/nk_jpeg.c src/rt/vfpu_tables.c \
+	$(MUSIC_SRCS) src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/nk_jpeg.c src/rt/vfpu_tables.c \
 	src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 	src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c src/rt/ge_thread.c
 HLE_SELFTEST_CODE_FLAGS := -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function
@@ -1143,6 +1143,14 @@ $(HLE_THREAD_SELFTEST_BIN): $(HLE_THREAD_SELFTEST_LINK_OBJS)
 $(HLE_THREAD_SELFTEST_BIN).recorded: $(HLE_THREAD_SELFTEST_BIN)
 	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).link-record,HLE_THREAD_SELFTEST_RECORDED,$(HLE_THREAD_SELFTEST_SIGNATURE))
 	$(call nk_record_command,$(HLE_THREAD_SELFTEST_BIN).recorded,HLE_THREAD_SELFTEST_LINKED,$(HLE_THREAD_SELFTEST_SIGNATURE))
+
+# Original test tones only. FFmpeg is a fixture writer for this target.
+MUSIC_TEST_DIR := $(BUILD_ROOT)/hle_selftest_cwd/music/TEST90001
+music-pack-selftest: hle-thread-selftest-build
+	"$(PYTHON)" -c "import os; os.makedirs('$(MUSIC_TEST_DIR)', exist_ok=True)"
+	ffmpeg -loglevel error -y -f lavfi -i sine=duration=0.1 -metadata LOOPSTART=17 -metadata LOOPLENGTH=53 -c:a libvorbis $(MUSIC_TEST_DIR)/tone.ogg
+	ffmpeg -loglevel error -y -f lavfi -i sine=sample_rate=22050:duration=0.1 -ac 2 -c:a libvorbis $(MUSIC_TEST_DIR)/stereo.ogg
+	$(HLE_THREAD_SELFTEST_BIN) --music-pack
 
 hle-thread-selftest: hle-thread-selftest-build
 	$(call nk_run,$(BUILD_DIR)/hle_thread_selftest.exe)
@@ -1263,7 +1271,7 @@ $(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE
 		-I"$(PSP_ORACLE_SMOKE_DIR)" $(LDFLAGS) \
 		$(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o "$(PSP_ORACLE_SMOKE_EXE)" \
 		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
-		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/nk_jpeg.c src/rt/vfpu_tables.c \
+		$(MUSIC_SRCS) src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/nk_jpeg.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c src/rt/ge_thread.c \
 		"$(PSP_ORACLE_SMOKE_DIR)/smoke_entry.c" "$(PSP_ORACLE_SMOKE_DIR)/smoke_recomp_0.c" $(LIBS)

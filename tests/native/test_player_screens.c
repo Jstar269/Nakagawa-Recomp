@@ -6444,6 +6444,8 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_STEP_RENDER_SCALE, "a game's Render scale row steps its own scale"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE,
          PLAYER_UI_SETTINGS_CHOOSE_TEXPACK, "Texture pack folder opens its picker"},
+        {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_MUSIC_PACK,
+         PLAYER_UI_SETTINGS_TOGGLE_MUSIC_PACK, "Music pack switches for this game (#5872)"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TEXPACK_ZIP,
          PLAYER_UI_SETTINGS_ADD_TEXPACK_ZIP, "Add a texture pack (.zip) opens its picker (#4081)"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
@@ -11826,6 +11828,8 @@ static void test_enhanced_walk_at_every_text_size(void) {
                     names[count++] = "Texture pack folder (Experimental)";
                     stops[count] = PLAYER_UI_ID_SETTINGS_TEXPACK_ZIP;
                     names[count++] = "Add a texture pack (.zip)";
+                    stops[count] = PLAYER_UI_ID_SETTINGS_MUSIC_PACK;
+                    names[count++] = "Music pack (Experimental)";
                 }
                 stops[count] = PLAYER_UI_ID_SETTINGS_BACK;
                 names[count++] = "Back";

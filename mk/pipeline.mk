@@ -128,6 +128,9 @@ $(BUILD_DIR)/nk_lib_%.o: $(BUILD_DIR)/nk_lib_%.c src/rt/recomp.h $(TRACE_STAMP) 
 	$(CC) $(RECOMP_FLAGS) $(RECOMP_UNIT_OPT) -Isrc/rt -DSR_SDL3VK $(DEPFLAGS) -c $< -o $@
 
 # Compile runtime sources.
+$(BUILD_DIR)/player_ui_vorbis.o: src/player/ui/player_ui_vorbis.c $(RUNTIME_PROFILE_STAMP)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/%.o: src/rt/%.c src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 

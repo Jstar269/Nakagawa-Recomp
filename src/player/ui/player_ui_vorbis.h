@@ -12,9 +12,9 @@
 extern "C" {
 #endif
 
-/* The launcher music's decoder: Ogg Vorbis from memory to 16-bit PCM, through
-   the vendored stb_vorbis (third_party/stb/stb_vorbis.c, built only into the
-   player by player_ui_vorbis.c). The whole stream is decoded at once, so the
+/* The launcher and runtime music decoder. It reads Ogg Vorbis from memory
+   through the vendored stb_vorbis (third_party/stb/stb_vorbis.c) and returns
+   16-bit PCM. The whole stream is decoded at once, so the
    loop can wrap on an exact frame. */
 
 typedef enum {

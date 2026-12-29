@@ -2621,6 +2621,46 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   the launcher masks an inherited `SR_TEX_DUMP=1`; and `display-smoke-run`'s offscreen run asks for a dump with
   no Vulkan renderer and requires the `TEX_DUMP: refused` line with the renderer's reason.
 
+#### Music packs (Experimental, #5872)
+
+On a game's **Enhanced** page, choose **Enhanced** or **Ace**, then **Picture** >
+**Music pack (Experimental)** > **Turn on** below the texture pack controls. This choice is
+for one game and starts off. Authentic hides it and removes both music variables at launch.
+Online follows the texture pack rule. Lite, acceptance, recording, replay and the deterministic
+clock leave packs off. Only sceAtrac ATRAC3 and ATRAC3+ are covered. SAS voices, raw PCM and
+movies keep their sound.
+
+Start the runtime by hand in Enhanced or Ace with `SR_MUSIC_DUMP=1`. Each track setup lists
+its fingerprint, codec, length and game loop in samples. No audio or game bytes are saved.
+The dump takes priority over playback. The key is lowercase SHA-256 of the codec number and
+sample count (two little-endian 32-bit words), then the first two complete coded frames from
+the data chunk. This includes the usual warm-up frame and the next frame. A whole file and a
+ring start with those same bytes before any refill. A shorter initial read stays original.
+Two tracks with the same prefix, codec and length share a key. Leave that key out if they need
+different songs.
+
+Put your own files under `music/<disc ID>` in your data folder. Use only music you have the
+right to play. In `music.ini`, write `fingerprint = song.ogg` or `fingerprint = song.ogg, 17, 70`.
+Use letters A to Z, digits, hyphens and underscores for the stem. Use one line per key.
+A line starting with `#` is a comment. Limits are 256 lines, 256 bytes a line, 64 KiB total
+and 127 bytes per file name. The player sets `SR_MUSIC_PACK=1` only for enabled sessions.
+
+Use one Ogg Vorbis stream, mono or stereo at 8 to 192 kHz, up to 32 MiB and 600 seconds.
+Keep comments on the second page, at most 256 tags. Loop points count source frames from
+zero. The end is exclusive. Without points in the file list, use `LOOPSTART` with either
+`LOOPEND` or `LOOPLENGTH`. Other rates go through the runtime resampler. Points round down
+to 44,100 Hz frames. A short song without a loop ends in silence. Each game seek or rewind
+cuts playback to the game's new position, applying the song's loop there. The game decides
+when to stop. No cursor is saved.
+
+The worker reads each match on track setup. It uses the launcher's decoder with its own
+8 MiB arena and at most 64 MiB each for decoded and converted PCM. Each of the eight IDs
+holds at most one converted song. Files must stay unchanged during loading and between
+uses. Restart after editing. The runtime keeps decoding the original and changes only the
+samples written to the game. Bad files leave the original playing. So does a late worker
+for each missed block, counted at exit. Run `make music-pack-selftest` with FFmpeg and
+libvorbis to test synthetic tracks.
+
 ### 10.13. Sharp Game Text
 
 At a render scale above 1x a game's text looks soft or blocky: it draws small rectangles cut from a glyph page that

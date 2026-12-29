@@ -114,7 +114,7 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   [#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639) reads. Its README states no licence and credits the PPSSPP forum,
   GameHacking, LunaMoo and others as its sources. The database is never committed or shipped with the project.
 - **stb_vorbis 1.24 — Sean Barrett** — public domain (Unlicense), the alternative to MIT that upstream offers. The Ogg
-  Vorbis decoder for the optional launcher music, in [`third_party/stb/`](third_party/stb/PROVENANCE.md).
+  Vorbis decoder for launcher music and in-game music packs, in [`third_party/stb/`](third_party/stb/PROVENANCE.md).
 - **"Chill lofi inspired" — omfgdude ([OpenGameArt](https://opengameart.org/content/chill-lofi-inspired))** — CC0-1.0.
   The optional launcher music, `ChillLofi.ogg` as its author uploaded it, in
   [`assets/music/launcher/`](assets/music/launcher/PROVENANCE.md).

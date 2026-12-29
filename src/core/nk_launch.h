@@ -145,6 +145,7 @@ typedef struct {
        only while ace_spec carries texpack=on, and empty otherwise, so an inherited folder can
        never reach a launch. */
     char texpack_dir[NK_MAX_PATH];
+    bool music_pack;   /* music/<disc ID> under the user data root */
     /* The console nickname the player chose (#2197, src/core/nk_nickname.h), always exported as
        SR_NICKNAME so an inherited value cannot name the console. The runtime re-validates it
        and serves NK_NICKNAME_DEFAULT, with a log line, for an empty or invalid value. */

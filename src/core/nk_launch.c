@@ -3717,7 +3717,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
 
     char env_mods[sizeof(session->config.mods) + sizeof("SR_MODS=")];
     char env_mods_dir[NK_MAX_PATH + sizeof("SR_MODS_DIR=")];
-    const char *envp[100];
+    const char *envp[102];
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
@@ -3985,6 +3985,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         snprintf(env_texpack, sizeof(env_texpack), "SR_TEX_REPLACE=%s",
                  ace_on && strstr(ace, ";texpack=on") ? session->config.texpack_dir : "");
         envp[env_count++] = env_texpack;
+        envp[env_count++] = ace_on && session->config.music_pack && !session->config.record_path[0]
+            ? "SR_MUSIC_PACK=1" : "SR_MUSIC_PACK";
+        envp[env_count++] = "SR_MUSIC_DUMP";
         /* The texture dump (#1880) is started by the player, from the pause menu, in the run it
            is for: always exported empty, so an SR_TEX_DUMP=1 left in the environment never makes
            every game the library starts write its textures. A runtime started by hand still

@@ -88,6 +88,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "../core/nk_font.h"    /* owner font import/cache path */
 #include "../core/nk_memstick_layout.h" /* the saves claims record the runtime writes (#2744) */
 #include "nk_platform.h"        /* per-user data directory override for the font cache */
+#include "music_pack.h"
 #include "atrac3p_bridge.h"    /* the ATRAC tests decode their own reference */
 #include "audio_resample.h"
 #include "vfpu_tables.h"        /* sr_vfpu_sha256: enhancement data-file digests */
@@ -113458,6 +113459,213 @@ static void test_ge_suite_on_the_ge_thread(void) {
                 s_failures - before);
 }
 
+#if !defined(SR_LITE_PROFILE) && !defined(__3DS__)
+/* #5872. HOST_TESTED. The synthetic stream above follows pspautotests 49ed32cd,
+ * audio/atrac/stream.expected. The first 955 plain ATRAC3 samples are PSP-AT3-003. */
+#define MUSIC_DIR "music/TEST90001/"
+#define MUSIC_KEY "8ea9e418cbb88c254748f339ef686f2999659d2c2bb41086a5867a96eae18cc0"
+
+static void music_write(const char *file, const void *data, size_t size) {
+    FILE *f = fopen(file, "wb");
+    expect(f && fwrite(data, 1, size, f) == size && fclose(f) == 0, "music: write fixture");
+}
+
+/* Use the worker's reader before the worker starts. All bytes are test tones or synthetic. */
+static void music_bad_inputs(void) {
+    static const char *bad[] = {"../x.ogg", "C:x.ogg", "/x.ogg", "NUL.ogg", "Lpt1.ogg",
+                                "tone.ogg,0,0", "tone.ogg,2,4294967296", "missing.ogg"};
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        char line[256];
+        snprintf(line, sizeof(line), MUSIC_KEY "=%s", bad[i]);
+        music_write(MUSIC_DIR "music.ini", line, strlen(line));
+        expect(!sr_music_test_load(MUSIC_KEY), "music: refuse unsafe, missing or bad entry");
+    }
+    const char map[] = MUSIC_KEY "=bad.ogg";
+    music_write(MUSIC_DIR "music.ini", map, sizeof(map) - 1);
+    unsigned char *p = NULL;
+    size_t size = 0;
+    if (nk_read_file_bounded(MUSIC_DIR "tone.ogg", 65536, &p, &size) != NK_READ_FILE_OK) {
+        expect(0, "music: read test tone");
+        return;
+    }
+    music_write(MUSIC_DIR "bad.ogg", p, size);
+    expect(sr_music_test_load(MUSIC_KEY) == 71, "music: loop end from the length tag");
+    const char override[] = MUSIC_KEY "=bad.ogg,11,52";
+    music_write(MUSIC_DIR "music.ini", override, sizeof(override) - 1);
+    expect(sr_music_test_load(MUSIC_KEY) == 53, "music: ini loop wins over tags");
+    music_write(MUSIC_DIR "music.ini", map, sizeof(map) - 1);
+    for (size_t i = 0; i + 27 <= size; i++) {
+        if (memcmp(p + i, "OggS", 4)) continue;
+        music_write(MUSIC_DIR "bad.ogg", p, i + 26);
+        expect(!sr_music_test_load(MUSIC_KEY), "music: cut page");
+        uint8_t segments = p[i + 26];
+        p[i + 26] = 0;
+        music_write(MUSIC_DIR "bad.ogg", p, size);
+        expect(!sr_music_test_load(MUSIC_KEY), "music: empty page");
+        p[i + 26] = segments;
+    }
+    for (size_t i = 1; i + 11 < size; i++) {
+        if (memcmp(p + i, "vorbis", 6)) continue;
+        if (p[i - 1] == 1 || p[i - 1] == 3) {
+            size_t at = i + (p[i - 1] == 1 ? 10 : 6);
+            uint8_t saved[4];
+            memcpy(saved, p + at, 4);
+            memset(p + at, 255, 4);
+            music_write(MUSIC_DIR "bad.ogg", p, size);
+            expect(!sr_music_test_load(MUSIC_KEY), "music: 255 channels or huge comment");
+            memcpy(p + at, saved, 4);
+        }
+    }
+    uint32_t seed = 5872;
+    for (size_t i = 0; i < size; i++) p[i] = (uint8_t)((seed = seed * 1664525u + 1013904223u) >> 24);
+    music_write(MUSIC_DIR "bad.ogg", p, size);
+    free(p);
+    expect(!sr_music_test_load(MUSIC_KEY), "music: random bytes");
+    FILE *f = fopen(MUSIC_DIR "bad.ogg", "wb");
+    expect(f && !fseek(f, 32 << 20, SEEK_SET) && fputc(0, f) == 0 && !fclose(f) &&
+           !sr_music_test_load(MUSIC_KEY), "music: oversized file");
+#ifndef _WIN32
+    expect(!remove(MUSIC_DIR "bad.ogg") && !symlink("tone.ogg", MUSIC_DIR "bad.ogg") &&
+           !sr_music_test_load(MUSIC_KEY) && !remove(MUSIC_DIR "bad.ogg"), "music: link refused");
+#endif
+}
+
+static void music_fade(void) {
+    CpuState cpu;
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0, 64, 0) == 0, "music: reserve");
+    for (int vol = 0x8000; vol >= 0; vol -= 0x4000)
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0, vol, TK_PCM) == 64 &&
+               s_audio_push_vol_l == vol && s_audio_push_vol_r == vol &&
+               s_audio_push_capture[50] == (int16_t)MEM_R16(TK_PCM + 100), "music: game fades the same PCM");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 0, 0, 0) == 0 && s_audio_push_calls == 3,
+           "music: stop releases the channel");
+}
+
+static void music_run(int streamed, int replace) {
+    /* stream.expected has 234 calls through one loop including the last short block. */
+    enum { CALLS = 234, INTRO = 17, PERIOD = 53 };
+    static uint32_t original[CALLS][21];
+    static int16_t first[INTRO + PERIOD];
+    const uint32_t size = tk_add_loop(tk_build_at3p(0x800u), 88u, 22784u, 249548u);
+    uint32_t id = tk_open(streamed ? 0x4000u : size);
+    expect(id < 8 && !tk_call(TK_SET_LOOP, id, 1, 0, 0), "music: set loop");
+    if (replace) expect(sr_music_test_wait(0), "music: worker ran");
+    else if (!streamed) expect(!sr_music_test_wait(0), "music: disabled run never started the file reader");
+    for (unsigned call = 0; call < CALLS; call++) {
+        uint32_t row[21] = {id};
+        const uint32_t queries[] = {NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, NID_SCE_ATRAC_GET_NEXT_SAMPLE,
+            TK_REMAIN, NID_SCE_ATRAC_GET_INTERNAL_ERROR, NID_SCE_ATRAC_GET_OUTPUT_CHANNEL};
+        for (int j = 0; j < 5; j++) row[1 + j] = tk_word(queries[j], id);
+        row[6] = tk_call(NID_SCE_ATRAC_GET_LOOP_STATUS_322, id, TK_OUT, TK_OUT + 4, 0);
+        row[7] = MEM_R32(TK_OUT);
+        row[8] = MEM_R32(TK_OUT + 4);
+        row[9] = tk_call(NID_SCE_ATRAC_GET_SOUND_SAMPLE, id, TK_OUT, TK_OUT + 4, TK_OUT + 8);
+        for (int j = 0; j < 3; j++) row[10 + j] = MEM_R32(TK_OUT + 4 * j);
+        row[13] = td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4, TK_OUT + 8);
+        uint32_t n = row[14] = MEM_R32(TK_OUT);
+        row[15] = MEM_R32(TK_OUT + 4);
+        row[16] = MEM_R32(TK_OUT + 8);
+        expect(!row[13] && n && n <= 2048 && n == row[2] && row[15] == (call == CALLS - 1),
+               "music: samples and end");
+        if (row[13] || n > 2048) break;
+        if (!call && replace) {
+            for (unsigned i = 0; i < INTRO + PERIOD; i++) first[i] = (int16_t)MEM_R16(TK_PCM + 4 * i);
+            expect(n == 1680 && first[25] && first[17] != first[69],
+                   "music: the player's tone replaces silent ATRAC3+");
+            music_fade();
+        }
+        int same = 1;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t pos = row[1] + i;
+            unsigned at = pos < INTRO ? pos : INTRO + (pos - INTRO) % PERIOD;
+            int16_t want = replace ? first[at] : 0;
+            if ((int16_t)MEM_R16(TK_PCM + 4 * i) != want ||
+                (int16_t)MEM_R16(TK_PCM + 4 * i + 2) != want) same = 0;
+        }
+        expect(same, "music: both channels match at every loop and game rewind");
+        if (streamed && !row[15] && row[16] < 32) {
+            row[17] = tk_feed(id);
+            for (int j = 0; j < 3; j++) row[18 + j] = MEM_R32(TK_OUT + 12 + 4 * j);
+            expect(row[17], "music: ring refill");
+        }
+        if (!replace) memcpy(original[call], row, sizeof(row));
+        else expect(!memcmp(original[call], row, sizeof(row)), "music: all game answers match");
+    }
+    MEM_W32(TK_PCM, 123);
+    expect(td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4, TK_OUT + 8) == ATRAC_ERROR_DECODE_DATA_AFTER_END &&
+           !MEM_R32(TK_OUT) && MEM_R32(TK_OUT + 4) == 1 && MEM_R32(TK_OUT + 8) == 0xdeadbeefu &&
+           MEM_R32(TK_PCM) == 123, "music: after end no PCM is written");
+    uint32_t end;
+    if (!streamed)
+        expect(!tk_call(TK_RESET, id, 71, 0, 0) && tk_decode(id, &end) == 1609 &&
+               (int16_t)MEM_R16(TK_PCM) == (replace ? first[18] : 0), "music: seek into loop");
+    tk_close(id);
+}
+
+static void test_music_pack(void) {
+    char root[MAX_PATH], ini[1024];
+    const char *line = "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off";
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    expect(getcwd(root, sizeof(root)) && hle_test_setenv("SR_USER_DATA_ROOT", root) &&
+           hle_test_setenv("SR_DISC_ID", "TEST90001") && hle_test_setenv("SR_MUSIC_PACK", "1"),
+           "music: test folder");
+    music_bad_inputs();
+    uint32_t size = tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES);
+    NkSha256 hash;
+    uint8_t data[8], digest[32];
+    fixture_wr32(data, ATRAC_CODEC_AT3);
+    fixture_wr32(data + 4, TK_AT3_SAMPLES);
+    nk_sha256_init(&hash);
+    nk_sha256_update(&hash, data, sizeof(data));
+    nk_sha256_update(&hash, &g_mem[TK_FILE - 0x08000000u + TD1096_HEADER], 2 * TD_MONO_FRAME);
+    nk_sha256_finish(&hash, digest);
+    for (unsigned i = 0; i < 32; i++) snprintf(ini + 2 * i, 3, "%02x", digest[i]);
+    strcat(ini, " = stereo.ogg\n" MUSIC_KEY " = tone.ogg\n");
+    music_write(MUSIC_DIR "music.ini", ini, strlen(ini));
+    ace_init_spec("off", NULL);
+    music_run(0, 0);
+    expect(ace_init_spec(line, NULL), "music: Enhanced");
+    const char *blocked[] = {"SR_DETERMINISTIC_CLOCK", "SR_RECORD", "SR_REPLAY", "SR_VIDEOREC_DIR",
+                             "SR_AUDIODUMP", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "SR_MUSIC_DUMP"};
+    for (unsigned i = 0; i < sizeof(blocked) / sizeof(*blocked); i++) {
+        hle_test_setenv(blocked[i], "1");
+        uint32_t id = tk_open(tk_build_at3p(0x800u));
+        uint32_t finish;
+        expect(!sr_music_test_wait(0) && tk_decode(id, &finish) == 1680 && !MEM_R32(TK_PCM + 100),
+               "music: blocked run reads no files and plays original sound");
+        tk_close(id);
+        hle_test_setenv(blocked[i], NULL);
+    }
+    music_run(0, 1);
+    hle_test_setenv("SR_MUSIC_PACK", NULL);
+    music_run(1, 0);
+    hle_test_setenv("SR_MUSIC_PACK", "1");
+    music_run(1, 1);
+    expect(size == tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES), "music: rebuild ATRAC3");
+    uint32_t end, id = tk_open(size);
+    sr_music_test_wait(0);
+    expect(tk_decode(id, &end) == 955 && MEM_R16(TK_PCM + 800) != 0, "music: resampled stereo");
+    expect(!tk_call(TK_RESET, id, 5000, 0, 0) && tk_decode(id, &end) == 51 &&
+           !MEM_R32(TK_PCM) && !MEM_R32(TK_PCM + 50 * 4), "music: silence after a short replacement");
+    tk_close(id);
+    sr_music_test_wait(1);
+    id = tk_open(tk_build_at3p(0x800u));
+    expect(tk_decode(id, &end) == 1680 && !MEM_R32(TK_PCM + 100), "music: late worker leaves original");
+    sr_music_test_wait(0);
+    expect(tk_decode(id, &end) == 2048 && MEM_R16(TK_PCM + 100), "music: worker caught up");
+    tk_close(id);
+    music_write(MUSIC_DIR "tone.ogg", "changed", 7);
+    id = tk_open(tk_build_at3p(0x800u));
+    sr_music_test_wait(0);
+    expect(tk_decode(id, &end) == 1680 && !MEM_R32(TK_PCM + 100), "music: changed file refused");
+    tk_close(id);
+}
+#endif
+
 static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--psp-oracle") == 0)
         return run_psp_oracle(argc, argv);
@@ -113498,6 +113706,15 @@ static int hle_selftest_main(int argc, char **argv) {
     expect(sr_coro_current() == s_sched_coro,
            "the adopted scheduler coroutine is the one currently running");
 
+#if !defined(SR_LITE_PROFILE) && !defined(__3DS__)
+    if (argc > 1 && strcmp(argv[1], "--music-pack") == 0) {
+        test_music_pack();
+        fprintf(stderr, "music-pack: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+
+#endif
     if (argc > 1 && strncmp(argv[1], TEXDUMP_STOP_CHILD, strlen(TEXDUMP_STOP_CHILD)) == 0) {
         int rc = run_texdump_stop_child(argv[1] + strlen(TEXDUMP_STOP_CHILD));
         free(g_mem_base);

@@ -2220,13 +2220,14 @@ static void title_play_blank(PlayerTitlePlay *entry) {
     memset(entry->key, 0, sizeof(entry->key));
     entry->mode = PLAYER_PLAY_LIBRARY;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) entry->part[p] = -1;
+    entry->music_pack = false;
     entry->logic_60 = -1;
     entry->render_scale = 0;
     entry->ace_offer = PLAYER_ACE_OFFER_NONE;
 }
 
 static bool title_play_differs(const PlayerTitlePlay *t) {
-    if (t->mode != PLAYER_PLAY_LIBRARY || t->logic_60 >= 0 || t->render_scale || t->ace_offer) return true;
+    if (t->mode != PLAYER_PLAY_LIBRARY || t->logic_60 >= 0 || t->render_scale || t->ace_offer || t->music_pack) return true;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         if (t->part[p] >= 0) return true;
     }
@@ -2361,6 +2362,8 @@ static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode
             continue;
         }
         entry.mode = play_mode_from_word(nk_json_get_string(nk_json_obj_get(member->val, "mode")));
+        const char *music = nk_json_get_string(nk_json_obj_get(member->val, "music_pack"));
+        entry.music_pack = music && strcmp(music, "on") == 0;
         const char *offer = nk_json_get_string(nk_json_obj_get(member->val, "ace_offer"));
         if (offer && strcmp(offer, "pending") == 0) entry.ace_offer = PLAYER_ACE_OFFER_PENDING;
         if (offer && strcmp(offer, "shown") == 0) entry.ace_offer = PLAYER_ACE_OFFER_SHOWN;
@@ -3097,6 +3100,7 @@ static void play_settings_write(FILE *f, const PlayerSettings *settings) {
                         enhanced_part_word(p, t->part[p]));
             }
         }
+        if (t->music_pack) fprintf(f, ", \"music_pack\": \"on\"");
         if (t->logic_60 >= 0) fprintf(f, ", \"logic_60\": \"off\"");
         if (t->render_scale) fprintf(f, ", \"render_scale\": %d", t->render_scale);
         if (t->ace_offer) {
@@ -6167,6 +6171,8 @@ void player_play_config_session(const PlayerSettings *settings, const char *disc
     /* Low latency (#2299): SR_LOW_LATENCY. */
     config->low_latency = play.on && play.part[PLAYER_PART_LATENCY] == 1;
     config->fast_forward_speed = player_play_fast_forward_speed(&play);
+    const PlayerTitlePlay *title = player_settings_title_play(settings, disc_id);
+    config->music_pack = play.on && title && title->music_pack;
     /* The texture pack (11.3.4): its folder, which nk_launch exports as SR_TEX_REPLACE only while
        the line carries texpack=on. */
     {
@@ -6946,6 +6952,17 @@ const char *player_app_title_part_missing(const PlayerApp *app, int game_index, 
     }
     return enhancement->cull_conflict && player_app_title_60hz_on(app, game_index)
         ? NK_UI_STR(ADAPTER_PACKAGES_CLASH) : "";
+}
+
+void player_app_toggle_music_pack(PlayerApp *app) {
+    int title = player_app_enhanced_page_title(app);
+    PlayerTitlePlay entry;
+    PlayerPlayResolved play;
+    if (title < 0 || !title_play_entry(app, title, &entry)) return;
+    player_play_resolve(&app->settings, entry.key, &play);
+    if (!play.on) return;
+    entry.music_pack = !entry.music_pack;
+    if (player_app_title_play_store(app, &entry)) maybe_persist_settings(app);
 }
 
 void player_app_cycle_title_part(PlayerApp *app, int game_index, int part) {

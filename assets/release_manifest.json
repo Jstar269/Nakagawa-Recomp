@@ -166,7 +166,7 @@
       "revision": "v1.24 / 9f755b604db3492df2cbeb39bf84b81e3e3932e3",
       "notice_path": "third_party/stb/stb_vorbis.c",
       "evidence_path": "third_party/stb/PROVENANCE.md",
-      "disposition": "vendored_source; MIT OR Unlicense upstream, used under Unlicense; linked into the player (launcher music)"
+      "disposition": "vendored_source; MIT OR Unlicense upstream, used under Unlicense; linked into the player (launcher music) and runtime (music packs)"
     },
     {
       "id": "rcheevos",

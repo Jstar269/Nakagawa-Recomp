@@ -21,8 +21,8 @@ inputs; 2026-11-20: the badges added; 2026-12-24: the Steam artwork added).
 
 `stb_vorbis.c`, the Ogg Vorbis decoder from the same repository, is vendored for the player's optional launcher
 music ([#2207](https://github.com/Jstar269/nakagawa-recomp/issues/2207)): `src/player/ui/player_ui_vorbis.c` builds
-it, into the player only, to decode the one track the player ships (`assets/music/launcher/`, see its
-`PROVENANCE.md`) from memory.
+it to decode the one track the player ships (`assets/music/launcher/`, see its
+`PROVENANCE.md`) from memory. The runtime links the same decoder for the player’s local music packs (#5872).
 
 ## Upstream source
 
@@ -99,7 +99,7 @@ a side applies there. It is not part of the player or the runtime (corrected 202
 `src/player/ui/player_ui_vorbis.c` is the only translation unit that includes `stb_vorbis.c`. It defines
 `STB_VORBIS_NO_STDIO` (the player reads the file itself and hands the decoder memory) and
 `STB_VORBIS_NO_PUSHDATA_API` (only the pull API is used), and silences, around the include only, the warnings the
-project's flags raise in the upstream code. It is compiled into the player and its tests, nowhere else. A stream is
+project's flags raise in the upstream code. The player and runtime each use a separate arena per decode. A stream is
 decoded only when it is mono or stereo at 8 to 192 kHz and declares 1 frame to 600 seconds, so the decoded buffer has
 a fixed upper size. The declared length is the 64-bit `stb_vorbis_stream_length_in_samples64`, checked before it is
 narrowed: the 32-bit `stb_vorbis_stream_length_in_samples` keeps only the low 32 bits of a last-page granule of 2^63

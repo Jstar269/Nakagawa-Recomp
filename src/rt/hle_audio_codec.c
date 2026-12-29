@@ -11,6 +11,7 @@
 /* Audio decoders: sceAtrac, sceAudiocodec and sceMp3. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "music_pack.h"
 #include "state_direct.h" /* direct save states: the ATRAC tracks and their decoders (#2146) */
 
 /* sceAtrac3plus: control-flow model with the real streaming contract. The game feeds a track in
@@ -640,6 +641,18 @@ static int atrac_set_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t bufSi
     a->decodeFailureReported = 0;
     atrac_stream_window_free(a);
     if (a->size > a->fileSize) a->size = a->fileSize;
+#if !defined(__3DS__) && !defined(SR_LITE_PROFILE)
+    if (sr_music_enabled()) {
+        /* The first two coded frames, before the ring can overwrite them. A short
+         * initial read leaves this ID on its own sound for the whole track. */
+        uint32_t bytes = 2u * a->bytesPerFrame;
+        uint32_t addr;
+        if (!sr_size_add_ok(buf, a->dataByteOffset, &addr) || a->dataByteOffset > a->size ||
+            bytes > a->size - a->dataByteOffset || !sr_guest_span_readable(addr, bytes)) bytes = 0;
+        sr_music_track((unsigned)(a - s_atrac), a->codecType, a->endSample,
+                       a->loopStartSample, a->loopEndSample, bytes ? addr : 0, bytes);
+    }
+#endif
     if (a->bytesPerFrame == 0u) {
         /* No frame size (an ATRAC3+ track with no fmt chunk): the ring cannot be
          * sized, so treat the track as linear all-data; the call that needs its
@@ -1655,6 +1668,13 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
      * without a MOut call is written as stereo, each sample on both channels
      * (atrac_output_channels). */
     if (out) {
+#if !defined(__3DS__) && !defined(SR_LITE_PROFILE)
+        const int16_t *music = sr_music_samples((unsigned)(a - s_atrac), a->posSample, kept, out_ch);
+        if (music) {
+            for (int i = 0; i < kept * out_ch; i++)
+                MEM_W16(out + (uint32_t)i * 2u, (uint16_t)music[i]);
+        } else
+#endif
         if (out_ch == a->channels) {
             for (int i = 0; i < kept * a->channels; i++)
                 MEM_W16(out + (uint32_t)i * 2u, (uint16_t)pcm[i]);

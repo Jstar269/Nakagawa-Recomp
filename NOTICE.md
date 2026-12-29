@@ -299,8 +299,8 @@ We aim to respond promptly and will remove material where appropriate.
 - **stb_vorbis 1.24** — Sean Barrett; upstream offers `MIT OR Unlicense`, and the
   project uses it under the public-domain (Unlicense) alternative. The byte-identical
   source, with both licence texts at its end, and the pinned manifest are under
-  `third_party/stb/`. It is built into the player only, where it decodes the optional
-  launcher music.
+  `third_party/stb/`. It decodes the optional launcher music in the player and the
+  player's own music packs in the runtime.
 - **"Chill lofi inspired" (`ChillLofi.ogg`)** — CC0-1.0, by omfgdude, from OpenGameArt
   (`https://opengameart.org/content/chill-lofi-inspired`). The optional launcher music,
   byte-identical to the upload, under `assets/music/launcher/` with its manifest; it ships

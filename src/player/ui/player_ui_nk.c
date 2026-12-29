@@ -1703,6 +1703,8 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
            read when the page opened or the pack changed. */
         const char *pack = player_settings_title_pack(settings, game->disc_id);
         const PlayerTexturePackInfo *info = player_app_title_pack_info(app, title);
+        const PlayerTitlePlay *title_play = player_settings_title_play(settings, game->disc_id);
+        model->music_pack = play.on && title_play && title_play->music_pack;
         model->texpack_row = true;
         model->texpack_chosen = pack != NULL;
         if (!pack) {

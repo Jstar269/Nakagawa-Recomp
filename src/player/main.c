@@ -5132,6 +5132,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_toggle_build_when_added(app);
             break;
         case PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED: player_app_cycle_build_speed(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_MUSIC_PACK: player_app_toggle_music_pack(app); break;
         case PLAYER_UI_SETTINGS_CHOOSE_TEXPACK: player_app_begin_texpack_pick(app); break;
         case PLAYER_UI_SETTINGS_REMOVE_TEXPACK: player_app_clear_enhanced_page_pack(app); break;
         case PLAYER_UI_SETTINGS_STEP_RENDER_SCALE:

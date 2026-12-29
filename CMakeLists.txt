@@ -1472,6 +1472,8 @@ set(NK_RUNTIME_SOURCES
     src/rt/hle_utility.c
     src/rt/hle_videocodec.c
     src/rt/audio_resample.c
+    src/rt/music_pack.c
+    src/player/ui/player_ui_vorbis.c
     src/rt/flash0_font.c
     src/rt/mp3_bridge.c
     src/rt/nk_jpeg.c

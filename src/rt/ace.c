@@ -812,6 +812,8 @@ static const struct { const char *name, *value; } k_ace_lite_fixed[] = {
     {"SR_RESOLUTION_SCALE", "1"},
     {"SR_FPS_CAP", "native"},          /* the guest's own frame rate */
     {"SR_NOVBPACE", ""},               /* paced: a normal launch removes the turbo switch (#643) */
+    {"SR_MUSIC_DUMP", ""},
+    {"SR_MUSIC_PACK", ""},
     {"SR_TEX_DUMP", ""},
     {"SR_TEX_REPLACE", ""},
     {"SR_GLYPHS", ""},                 /* the retired part switches (k_ace_retired_env) */

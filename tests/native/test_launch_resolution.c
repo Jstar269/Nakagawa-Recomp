@@ -383,6 +383,8 @@ static int write_launch_environment_probe(void) {
     const char *ff_speed = getenv("SR_FAST_FORWARD_SPEED");
     const char *ace_report = getenv("SR_ACE_REPORT");
     const char *texpack = getenv("SR_TEX_REPLACE");
+    const char *music = getenv("SR_MUSIC_PACK");
+    const char *dump = getenv("SR_MUSIC_DUMP");
     const char *texdump = getenv("SR_TEX_DUMP");
     const char *retired_glyphs = getenv("SR_GLYPHS");
     const char *retired_tex_scale = getenv("SR_TEX_SCALE");
@@ -440,6 +442,7 @@ static int write_launch_environment_probe(void) {
                      "SR_FAST_FORWARD_SPEED=%s\n"
                      "SR_ACE_REPORT=%s\n"
                      "SR_TEX_REPLACE=%s\n"
+                     "SR_MUSIC_PACK=%s\nSR_MUSIC_DUMP=%s\n"
                      "SR_TEX_DUMP=%s\n"
                      "SR_GLYPHS=%s\n"
                      "SR_TEX_SCALE=%s\n"
@@ -493,6 +496,7 @@ static int write_launch_environment_probe(void) {
                      ff_speed ? ff_speed : "<unset>",
                      ace_report ? ace_report : "<unset>",
                      texpack ? texpack : "<unset>",
+                     music ? music : "<unset>", dump ? dump : "<unset>",
                      texdump ? texdump : "<unset>",
                      retired_glyphs ? retired_glyphs : "<unset>",
                      retired_tex_scale ? retired_tex_scale : "<unset>",
@@ -801,6 +805,11 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_texdump;
     char *old_texdump = capture_environment_value("SR_TEX_DUMP", &had_texdump);
     set_environment_value("SR_TEX_DUMP", "1");
+    bool had_music, had_dump;
+    char *old_music = capture_environment_value("SR_MUSIC_PACK", &had_music);
+    char *old_dump = capture_environment_value("SR_MUSIC_DUMP", &had_dump);
+    set_environment_value("SR_MUSIC_PACK", "1");
+    set_environment_value("SR_MUSIC_DUMP", "1");
     /* Nor a variable a launch-line key retired: the runtime refuses to start while one is set
        (src/rt/ace.c), so one left in the player's environment would stop every game it starts. */
     bool had_glyphs, had_tex_scale, had_smart_2d;
@@ -1099,6 +1108,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_ACE_REPORT=\n") != NULL);   /* the parent's path is masked */
     assert(strstr(observed, "poisoned-parent-report") == NULL);
     assert(strstr(observed, "SR_TEX_REPLACE=\n") != NULL);  /* and the parent's pack */
+    assert(strstr(observed, "SR_MUSIC_PACK=<unset>\nSR_MUSIC_DUMP=<unset>\n"));
     assert(strstr(observed, "SR_TEX_DUMP=\n") != NULL);     /* and the parent's dump switch */
     assert(strstr(observed, "poisoned-parent-pack") == NULL);
     /* The host's local time zone for the runtime's first-run seed (#1382): "<minutes>,<0|1>"
@@ -1715,6 +1725,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     session.enhancement_package_id[0] = '\0';
     session.enhancement_hook_only = false;
 
+    session.config.music_pack = true;
     /* A line with texpack=on exports the title's pack folder (contract section 10.12). */
     snprintf(session.config.ace_spec, sizeof(session.config.ace_spec),
              "v1;af=8;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off;texpack=on");
@@ -1729,6 +1740,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(!ferror(report));
     assert(fclose(report) == 0);
     assert(strstr(observed, ";tess=off;twin=off;texpack=on\n") != NULL);
+    assert(strstr(observed, "SR_MUSIC_PACK=1\nSR_MUSIC_DUMP=<unset>\n"));
+    session.config.music_pack = false;
     assert(strstr(observed, "SR_TEX_REPLACE=fixture-pack-folder\n") != NULL);
     assert(strstr(observed, "SR_TEX_DUMP=\n") != NULL);   /* masked in an Ace session too */
     assert(strstr(observed, "poisoned-parent-pack") == NULL);
@@ -2328,6 +2341,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     free(old_captions);
     restore_environment_value("SR_TEX_REPLACE", old_texpack, had_texpack);
     free(old_texpack);
+    restore_environment_value("SR_MUSIC_PACK", old_music, had_music);
+    restore_environment_value("SR_MUSIC_DUMP", old_dump, had_dump);
     restore_environment_value("SR_TEX_DUMP", old_texdump, had_texdump);
     free(old_texdump);
     restore_environment_value("SR_GLYPHS", old_glyphs, had_glyphs);

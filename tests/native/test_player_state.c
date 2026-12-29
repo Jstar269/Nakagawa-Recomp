@@ -45772,6 +45772,29 @@ static void test_play_mode_texpack_settings(void) {
         assert(shown && !shown->ok && shown->error[0]);
         assert(player_app_title_pack_info(app, 1) == NULL);
     }
+    /* Music is per game. A damaged choice is off, like an older file. */
+    {
+        NkRuntimeConfig config = {0};
+        player_play_config_session(&app->settings, "TEST95001", false, false, &config, NULL);
+        assert(!config.music_pack);
+        player_app_toggle_music_pack(app);
+        assert(player_app_save_settings(app, path) == NK_OK);
+        assert(player_app_load_settings(back, path) == NK_OK);
+        player_play_config_session(&back->settings, "TEST95001", false, false, &config, NULL);
+        assert(config.music_pack);
+        player_play_config_session(&back->settings, "TEST95002", false, false, &config, NULL);
+        assert(!config.music_pack);
+        player_play_config_session(&back->settings, "TEST95001", false, true, &config, NULL);
+        assert(!config.music_pack);
+        player_app_toggle_music_pack(app);
+        assert(player_app_save_settings(app, path) == NK_OK);
+        assert(player_app_load_settings(back, path) == NK_OK);
+        assert(!player_settings_title_play(&back->settings, "TEST95001")->music_pack);
+        write_text_file(path, "{\"schema_version\":2,\"title_play\":{\"TEST95001\":"
+                              "{\"mode\":\"enhanced\",\"music_pack\":\"yes\"}}}");
+        assert(player_app_load_settings(back, path) == NK_OK);
+        assert(!player_settings_title_play(&back->settings, "TEST95001")->music_pack);
+    }
     /* Removing forgets the folder (the folder stays) and returns the part to the library. */
     player_app_clear_enhanced_page_pack(app);
     assert(player_settings_title_pack(&app->settings, "TEST95001") == NULL);
@@ -58708,6 +58731,12 @@ static int run_player_state_test(int argc, char **argv) {
         return 0;
     }
 #endif
+    if (argc == 2 && strcmp(argv[1], "--music-pack") == 0) {
+        native_test_create_root("music-pack");
+        native_test_isolate_user_data_roots();
+        test_play_mode_texpack_settings();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--texture-pack-paths") == 0) {
         native_test_create_root("texture-pack-paths");
         native_test_isolate_user_data_roots();

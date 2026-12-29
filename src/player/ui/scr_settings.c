@@ -2676,6 +2676,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
     ++tab_rows[PLAYER_UI_ENHANCED_GROUP_MOTION];
     if (model->render_scale_value != NULL) ++tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE];
     if (model->texpack_row) {
+        if (model->enhanced_on) ++tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE];
         tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE] +=
             (settings_texpack_choosable(model) ? 1 : 0) + 1 + (model->texpack_chosen ? 1 : 0);
     }
@@ -2962,6 +2963,24 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                                             ? NK_UI_STR(SETTINGS_TEXTURE_PACK_ZIP_REMOVAL_EXPLANATION)
                                             : NK_UI_STR(SETTINGS_TEXTURE_PACK_REMOVAL_EXPLANATION),
                                         NULL, NK_UI_STR(SETTINGS_THIS_GAME));
+                                    have_detail = true;
+                                }
+                                settings_enhanced_list_added(&placed, id, focused);
+                            }
+                            if (model->enhanced_on) {
+                                id = PLAYER_UI_ID_SETTINGS_MUSIC_PACK;
+                                const char *value = model->music_pack ? NK_UI_STR(SETTINGS_ON) : NK_UI_STR(SETTINGS_OFF);
+                                settings_enhanced_list_divider(ui, &placed);
+                                focused = settings_enhanced_action_row(
+                                    ui, id, NK_UI_STR(SETTINGS_MUSIC_PACK), value,
+                                    model->music_pack ? NK_UI_STR(SETTINGS_TURN_OFF) : NK_UI_STR(SETTINGS_TURN_ON),
+                                    row_width, row_height, 0u,
+                                    settings_enhanced_row_blank(ui, &window, placed.listed, id, -1),
+                                    result, PLAYER_UI_SETTINGS_TOGGLE_MUSIC_PACK);
+                                if (focused) {
+                                    settings_enhanced_control_detail(
+                                        &detail, NK_UI_STR(SETTINGS_MUSIC_PACK), value,
+                                        NK_UI_STR(SETTINGS_MUSIC_PACK_HELP), NULL, NK_UI_STR(SETTINGS_THIS_GAME));
                                     have_detail = true;
                                 }
                                 settings_enhanced_list_added(&placed, id, focused);

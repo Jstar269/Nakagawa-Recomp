@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
-/* The one translation unit that builds stb_vorbis (third_party/stb/stb_vorbis.c,
+/* The player and runtime share this build of stb_vorbis (third_party/stb/stb_vorbis.c,
    imported byte-identical; see third_party/stb/PROVENANCE.md). It decodes from
    memory only: no stdio, no push-data API. The warnings the project's flags
    raise in upstream code are silenced here, around the include, rather than by

@@ -223,6 +223,8 @@
     X("SR_MPEGAV", "flag-presence", "off", "hle.c", "Enables MPEG/PSMF audio-video sync logging (also enabled by SR_MPEGLOG).") \
     X("SR_MPEGLOG", "flag-presence", "off", "debug.h,h264_ffmpeg.c,h264_mf.c,hle.c,hle_mpeg.c,mpeg.c", "Enables MPEG and H.264 decoder diagnostic logging in the video and MPEG HLE code.") \
     X("SR_MSGLOG", "flag-presence", "off", "hle_kernel_sync.c", "When set, logs message pipe creation and calls to stderr.") \
+    X("SR_MUSIC_DUMP", "string", "unset", "music_pack.c", "1 lists sceAtrac fingerprints, lengths and loops in a hand-started Enhanced or Ace run.") \
+    X("SR_MUSIC_PACK", "string", "unset", "music_pack.c", "1 plays the title's Ogg Vorbis pack in Enhanced or Ace. Off for recordings and the deterministic clock.") \
     X("SR_NAN_TRAP_CONTEXT", "flag-nonzero", "off", "debug.c", "Dumps scheduler CPU state and guest memory context when a NaN trap fires.") \
     X("SR_NAN_TRAP_LIMIT", "number", "SR_NAN_TRAP_DEFAULT_LIMIT", "debug.c", "Limit for the NaN trap, accepted from 0 to 1000000; invalid values are rejected.") \
     X("SR_NICKNAME", "string", "unset: the neutral Player", "hle.c", "Player-chosen console nickname, served as /CONFIG/SYSTEM/owner_name if valid (1 to 32 UTF-8 bytes, no control characters, not all spaces), else Player, logged.") \
