@@ -7447,7 +7447,9 @@ static void ptp_transform_setup(StpList *l, int outside) {
  * differ in coverage at a pixel on a triangle's edge, which one renderer draws and the other leaves
  * black: those few are counted apart. The random meshes hold triangles of every shape, slivers included, whose
  * spans start at a left edge or at the scissor's, and whose 1/w differs from vertex to vertex; the
- * huge triangle nearly fills the GE's 4096-pixel grid, where psp.frag's edge functions pass 2^31.
+ * huge triangle nearly fills the GE's 4096-pixel grid, where psp.frag's edge functions pass 2^31. The
+ * through-off cell is the through cell with each triangle's second corner 0.7 of a sixteenth past the
+ * grid, which ge.c rounds down (ge_corner16, #5832): a level taken from a corner rounded up differs.
  * Above 1x a device pixel by an edge can belong to a triangle that does not hold the guest pixel's
  * centre, so only the wall runs there: one triangle whose 1/w changes along x alone, compared inside
  * its left part, where the device pixel read back must show the 1x level. Software/Vulkan agreement
@@ -7457,7 +7459,7 @@ static void ptp_transform_setup(StpList *l, int outside) {
 #define MSP_FB    0x04160000u
 #define MSP_TRIS  160u
 
-enum { MSP_RANDOM, MSP_WALL, MSP_HUGE, MSP_THROUGH };
+enum { MSP_RANDOM, MSP_WALL, MSP_HUGE, MSP_THROUGH, MSP_THROUGH_OFF };
 typedef struct MspCell {
     const char *name;
     int mesh;
@@ -7471,6 +7473,7 @@ typedef struct MspCell {
 static uint32_t msp_level_colour(unsigned level) { return 0xFF000000u | (0x3C3C3Cu * level + 0x101010u); }
 
 static uint32_t msp_list(const MspCell *c) {
+    const int through = c->mesh == MSP_THROUGH || c->mesh == MSP_THROUGH_OFF;
     for (unsigned level = 0; level < 4u; level++) {
         const unsigned size = 64u >> level;
         uint32_t *t = (uint32_t *)SR_HOST(MSP_TEX + level * 0x4000u);
@@ -7523,14 +7526,15 @@ static uint32_t msp_list(const MspCell *c) {
             z = i == 0u ? -1.2f : i == 1u ? 3.6f : 1.0f;
             tu = i == 0u ? 0.0f : i == 1u ? 300.0f : 500.0f; tv = i == 2u ? 60.0f : 0.0f;
         }
-        if (c->mesh == MSP_THROUGH) {
+        if (c->mesh == MSP_THROUGH_OFF && i % 3u == 1u) x += 0.7f / 16.0f;
+        if (through) {
             v[i] = (RawSpriteVtx){ tu * 16.0f, tv * 16.0f, x, y, 0.0f };
         } else {
             const float w = 0.5f * z + 2.0f;
             v[i] = (RawSpriteVtx){ tu, tv, (x - 240.0f) / 240.0f * w, (136.0f - y) / 136.0f * w, z };
         }
     }
-    stp_emit(&l, 0x12, 3u | (3u << 7) | (c->mesh == MSP_THROUGH ? 1u << 23 : 0u));
+    stp_emit(&l, 0x12, 3u | (3u << 7) | (through ? 1u << 23 : 0u));
     stp_emit(&l, 0x01, MSP_VERTS & 0x00FFFFFFu);
     stp_emit(&l, 0x04, (3u << 16) | n);
     stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC6, 0); stp_emit(&l, 0xC8, 0);
@@ -7730,6 +7734,7 @@ static int coherence_run_mip_span(void) {
         { "huge",          MSP_HUGE,    0u, 0u,    0x006u, 0.0f,  0, 0u,   1 },
         { "huge-slope",    MSP_HUGE,    2u, 0u,    0x006u, 0.75f, 0, 0u,   1 },
         { "through",       MSP_THROUGH, 0u, 0u,    0x006u, 0.0f,  0, 0u,   1 },
+        { "through-off",   MSP_THROUGH_OFF, 0u, 0u, 0x006u, 0.0f, 0, 0u,   1 },
         { "wall",          MSP_WALL,    0u, 0u,    0x006u, 0.0f,  0, 0u,   1 },
         { "wall-slope",    MSP_WALL,    2u, 0u,    0x006u, 0.75f, 0, 0u,   1 },
         { "wall-matrix",   MSP_WALL,    0u, 0x10u, 0x006u, 0.0f,  1, 0u,   1 },

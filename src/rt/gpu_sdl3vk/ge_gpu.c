@@ -10020,9 +10020,9 @@ static void tri_uv_edge_box(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
  * high end of a free axis, below a larger low end that keeps the axis free. A triangle clamped on both
  * axes has u along x and v along y alone, where the fragment's own footprint is the same value. */
 static void tri_lod_box(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp, int scissor_x) {
-    long long ax = (long long)floorf(A->x * 16.0f + 0.375f), ay = (long long)floorf(A->y * 16.0f + 0.375f);
-    long long bx = (long long)floorf(B->x * 16.0f + 0.375f), by = (long long)floorf(B->y * 16.0f + 0.375f);
-    long long cx = (long long)floorf(C->x * 16.0f + 0.375f), cy = (long long)floorf(C->y * 16.0f + 0.375f);
+    long long ax = (long long)ge_corner16(A->x, A->rw), ay = (long long)ge_corner16(A->y, A->rw);
+    long long bx = (long long)ge_corner16(B->x, B->rw), by = (long long)ge_corner16(B->y, B->rw);
+    long long cx = (long long)ge_corner16(C->x, C->rw), cy = (long long)ge_corner16(C->y, C->rw);
     long long area2 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
     if (area2 == 0) return;   /* covers no pixel */
     /* The weights' steps with raster_tri's own operations and winding, so both round alike. */
