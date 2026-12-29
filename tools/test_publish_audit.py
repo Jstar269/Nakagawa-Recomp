@@ -17,6 +17,7 @@ import os
 import random
 import struct
 import tarfile
+import time
 import unittest
 from unittest import mock
 import warnings
@@ -1046,6 +1047,15 @@ class TestPublishAudit(unittest.TestCase):
         self.assertEqual(publish_audit.private_key_assignment_lines(short, "src/x.c"), [])
         lut = "static const u8 lut_rows[2][16] = {{%s}, {%s}};\n" % (plain, plain)
         self.assertEqual(publish_audit.private_key_assignment_lines(lut, "src/x.c"), [])
+
+    def test_c_key_scan_stays_quick_on_a_long_blank_stretch(self):
+        # A package's joined licence notices are one file, and their blanked comments leave
+        # 458,699 blanks in a row. The scan of that file alone took more than ten minutes.
+        row = ", ".join("0x%02X" % i for i in range(16))
+        text = "kirk_key" + " " * 200_000 + ";\nstatic const u8 kirk_keys [2] [16] = {{%s}, {%s}};\n" % (row, row)
+        started = time.monotonic()
+        self.assertEqual(publish_audit.private_key_assignment_lines(text, "src/x.c"), [2])
+        self.assertLess(time.monotonic() - started, 10)
 
     def test_key_literal_in_any_tracked_text_file_fails_the_audit(self):
         # Only .c/.h/.py/.json reached the key-literal scan, so a key array in an .inc,

@@ -2361,7 +2361,7 @@ def _c_key_assignment_lines(code: str) -> list[int]:
     # a struct initializer nests its byte groups, so every innermost brace group of the
     # initializer is checked, not only the text up to the first closing brace.
     var_pat = re.compile(
-        r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\[[^\]]*\])*\s*=\s*(?:(?:"
+        r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\[[^\]]*\]\s*)*=\s*(?:(?:"
         r'"([0-9a-fA-F]{32})"'
         r")|(\{))",
         re.MULTILINE,
