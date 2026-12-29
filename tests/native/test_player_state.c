@@ -21942,6 +21942,33 @@ static void test_removal_row_with_an_unreadable_folder(void) {
     free(app);
     printf("PASS: a folder that fails part way leaves nothing of itself in its row\n");
 }
+
+static bool listing_test_count(const char *name, void *ctx) {
+    (void)name;
+    ++*(int *)ctx;
+    return true;
+}
+
+/* A listing that breaks off has shown only some of the files. The answer is false, and the title
+   manifests in the folder are reported instead of some of them loading without a word. */
+static void test_a_listing_that_breaks_is_no_answer(void) {
+    char folder[NK_MAX_PATH * 2], report[1024];
+    int seen = 0;
+    removal_test_path(folder, sizeof(folder), run_scratch_root(), "broken", NULL, NULL);
+    removal_test_tree(folder, "one.json", 1u);
+    removal_test_tree(folder, "two.json", 1u);
+    assert(nk_platform_list_files(folder, listing_test_count, &seen) && seen == 2);
+    seen = 0;
+    nk_platform_test_break_listing("broken");
+    assert(!nk_platform_list_files(folder, listing_test_count, &seen) && seen == 1);
+    assert(nk_title_manifest_load_overlay_dir(folder, report, sizeof(report)) == 0 &&
+           strstr(report, "manifests: the folder could not be read") && !strstr(report, ".json"));
+    nk_platform_test_break_listing(NULL);
+    assert(nk_title_manifest_load_overlay_dir(folder, report, sizeof(report)) == 0 &&
+           strstr(report, "one.json") && strstr(report, "two.json"));
+    assert(nk_platform_remove_tree(folder, NULL));
+    printf("PASS: a folder listing that breaks off is no answer\n");
+}
 #endif
 
 /* Each file the tally reports was met by walk 0 alone, under every name it has. */
@@ -62456,8 +62483,10 @@ static int run_player_state_test(int argc, char **argv) {
     test_hard_links_count_once();
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     test_removal_row_with_an_unreadable_folder();
+    test_a_listing_that_breaks_is_no_answer();
 #else
     note_case_not_run("a removal row with an unreadable folder needs NK_PLAYER_STATE_TEST_SEAMS");
+    note_case_not_run("a folder listing that breaks off needs NK_PLAYER_STATE_TEST_SEAMS");
 #endif
     test_tree_tally_keeps_what_it_can_read();
     test_saves_not_read_whole_are_not_missing();

@@ -1071,27 +1071,6 @@ bool nk_platform_remove_empty_dir(const char *path) {
     return path && *path && rmdir(path) == 0;
 }
 
-bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
-    if (!dir || !*dir || !fn) return false;
-    DIR *handle = opendir(dir);
-    if (!handle) return false;
-    struct dirent *item;
-    while ((item = readdir(handle)) != NULL) {
-        /* Only "." and ".." are left out by name (lstat below would skip them as
-           directories anyway): a name that starts with a dot is listed, as the Win32
-           backend lists it. */
-        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0) continue;
-        char path[4096];
-        int written = snprintf(path, sizeof(path), "%s/%s", dir, item->d_name);
-        if (written < 0 || (size_t)written >= sizeof(path)) continue;
-        struct stat st;
-        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        if (!fn(item->d_name, ctx)) break;
-    }
-    closedir(handle);
-    return true;
-}
-
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 static char s_test_broken_listing[256];
 
@@ -1123,6 +1102,26 @@ static struct dirent *listing_next(DIR *handle, const char *dir, size_t *listed)
     } while (item && (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0));
     if (item) ++*listed;
     return item;
+}
+
+bool nk_platform_list_files(const char *dir, NkDirFileFn fn, void *ctx) {
+    if (!dir || !*dir || !fn) return false;
+    DIR *handle = opendir(dir);
+    if (!handle) return false;
+    size_t listed = 0u;
+    struct dirent *item;
+    /* A name that starts with a dot is listed, as the Win32 backend lists it. */
+    while ((item = listing_next(handle, dir, &listed)) != NULL) {
+        char path[4096];
+        int written = snprintf(path, sizeof(path), "%s/%s", dir, item->d_name);
+        if (written < 0 || (size_t)written >= sizeof(path)) continue;
+        struct stat st;
+        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (!fn(item->d_name, ctx)) break;
+    }
+    const bool whole = item || errno == 0;
+    closedir(handle);
+    return whole;
 }
 
 /* Count or report skipped entries only for strict walks. */
