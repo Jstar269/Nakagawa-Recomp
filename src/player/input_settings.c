@@ -32,13 +32,34 @@ static const char *kControlDisplayNames[INPUT_CONTROL_TOTAL_COUNT] = {
     "Stick right"
 };
 
-const char *input_settings_controller_name(const char *name, uint16_t vendor, uint16_t product) {
-    /* Some SDL gamepad mappings name only the family, including the
-       Bluetooth Elite mapping in SDL 3.4.22's SDL_gamepad_db.h. */
-    if (name && name[0] && strcmp(name, "Xbox One Controller") != 0 &&
-        strcmp(name, "Xbox Elite Wireless Controller") != 0) {
-        return name;
+/* The two family names measured on Windows (#4312) and SDL 3.4.22's Bluetooth mapping. */
+static bool controller_name_is_generic(const char *name) {
+    return !name || !name[0] || strcmp(name, "Xbox One Controller") == 0 ||
+           strcmp(name, "Xbox One Game Controller") == 0 ||
+           strcmp(name, "Xbox Elite Wireless Controller") == 0;
+}
+
+bool input_settings_needs_pad_model(const char *name, uint16_t vendor, uint16_t product) {
+    return vendor == 0x045e && product == 0x02ff && controller_name_is_generic(name);
+}
+
+uint16_t input_settings_listed_product(uint16_t vendor, uint16_t product,
+                                       const uint16_t *vendors, const uint16_t *products,
+                                       size_t listed, size_t pads) {
+    if (!input_settings_needs_pad_model(NULL, vendor, product) || pads != 1 || !vendors || !products)
+        return product;
+    uint16_t found = 0;
+    for (size_t i = 0; i < listed; ++i) {
+        if (!vendors[i] || !products[i]) return product;
+        if (vendors[i] != vendor) continue;
+        if (found) return product;
+        found = products[i];
     }
+    return found ? found : product;
+}
+
+const char *input_settings_controller_name(const char *name, uint16_t vendor, uint16_t product) {
+    if (!controller_name_is_generic(name)) return name;
 
     /* SDL 3.4.22 controller_list.h identifies these Microsoft products as
        Elite Series 2 (USB, Bluetooth and BLE). The IDs do not distinguish Core. */

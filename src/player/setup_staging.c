@@ -28,7 +28,7 @@
 #endif
 
 #if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
+#include "nk_win32_path.h"
 #include <wchar.h>
 #else
 #include <dirent.h>
@@ -218,11 +218,6 @@ static bool staging_root_name_is_safe(const char *staging_root) {
 }
 
 #if defined(_WIN32) || defined(_WIN64)
-static bool stage_utf8_to_wide(const char *utf8, WCHAR *wide, int wide_count) {
-    return utf8 && wide && wide_count > 0 &&
-           MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, wide, wide_count) > 0;
-}
-
 static bool discard_missing_error_wide(DWORD error) {
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ||
            error == ERROR_DELETE_PENDING;
@@ -528,7 +523,7 @@ bool player_stage_discard(const char *staging_root) {
     if (!staging_root_name_is_safe(staging_root)) return false;
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR wide[32768];
-    if (!stage_utf8_to_wide(staging_root, wide, (int)(sizeof(wide) / sizeof(wide[0])))) return false;
+    if (!nk_win32_path(staging_root, wide, 32768) || !nk_win32_extend(wide, 32768, true)) return false;
     return discard_tree_wide(wide);
 #else
     return discard_tree_posix(staging_root);
@@ -979,7 +974,7 @@ static int stage_lock_acquire(const char *games_root, const char *path,
 #if defined(_WIN32) || defined(_WIN64)
     (void)games_root;
     WCHAR wide[32768];
-    if (!stage_utf8_to_wide(path, wide, (int)(sizeof(wide) / sizeof(wide[0])))) return -1;
+    if (!nk_win32_path(path, wide, 32768)) return -1;
     /* No sharing: a second open of the same lock file fails while this handle
      * is open, in this process or any other. */
     /* Delete-on-close: the lock file goes when its handle does, on a crash

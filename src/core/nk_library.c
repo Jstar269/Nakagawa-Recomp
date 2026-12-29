@@ -15,7 +15,7 @@
 #include <string.h>
 
 #if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
+#include "nk_win32_path.h"
 #include <io.h>
 #else
 #include <unistd.h>
@@ -322,6 +322,7 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
     /* A library a newer player wrote is never replaced, and an older one is kept
        as library.json.v<N>.bak first (nk_user_data_schema.h). The .bak rotation
        below copies the primary over the .bak, so a newer .bak is refused too. */
+    if (strlen(target) >= NK_MAX_PATH) return NK_ERROR_PATH_TOO_LONG;
     char bak_path[NK_MAX_PATH + 8];
     snprintf(bak_path, sizeof(bak_path), "%s.bak", target);
     long backup = nk_user_data_file_version(bak_path, (size_t)NK_LIBRARY_MAX_BYTES);
@@ -415,14 +416,21 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
     WCHAR wtmp[32768];
     WCHAR wtarget[32768];
     WCHAR wbak[32768];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, tmp_path, -1, wtmp, 32768) <= 0 ||
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, target, -1, wtarget, 32768) <= 0 ||
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bak_path, -1, wbak, 32768) <= 0) {
+    if (!nk_win32_path(tmp_path, wtmp, 32768) ||
+        !nk_win32_path(target, wtarget, 32768) ||
+        !nk_win32_path(bak_path, wbak, 32768)) {
         return NK_ERROR_IO;
     }
 
     if (nk_platform_file_exists(target)) {
-        CopyFileW(wtarget, wbak, FALSE);
+        /* As below: the copy takes the backup's place only when it is whole. A copy that fails
+           leaves the last backup as it was, and the library is still saved. */
+        WCHAR copy[32768];
+        int n = swprintf(copy, 32768, L"%ls.new", wbak);
+        if (n > 0 && n < 32768 &&
+            (!CopyFileW(wtarget, copy, FALSE) ||
+             !MoveFileExW(copy, wbak, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)))
+            DeleteFileW(copy);
         if (!ReplaceFileW(wtarget, wtmp, NULL, REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL)) {
             if (!MoveFileExW(wtmp, wtarget, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                 DeleteFileW(wtmp);

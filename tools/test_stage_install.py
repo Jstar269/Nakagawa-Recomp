@@ -34,7 +34,9 @@ if str(TOOLS) not in sys.path:
 import package_notices  # noqa: E402
 import stage_install  # noqa: E402
 import stage_runtime_dlls  # noqa: E402
+from ci_test_shards import nightly_tier  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
+from nk_core.prereq_fetcher import stage_bundle, stage_sources  # noqa: E402
 from test_package_notices import synthetic_elf  # noqa: E402
 
 
@@ -2798,6 +2800,170 @@ def _reference_pins(fixture: Path, pins: Path) -> Path:
                   for rel, path in files if rel != "SHA256SUMS.txt"],
     }), encoding="utf-8")
     return pins
+
+
+@unittest.skipUnless(sys.platform == "linux", "NOT_RUN: the offline rebuild needs Linux seccomp")
+class OfflineRebuildTests(unittest.TestCase):
+    """#6170. The guest and its PSP records (PSP-A1-01 and others) are in tests/native/cpu_lle_selftest.c."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.stage = self.root / "stage"
+        self.source = self.stage / "source"
+        self.original = self.root / "original"
+        self.original.write_bytes(random.Random(6170).randbytes(256))
+
+    def _stage(self, *, full=False, recipe="cpu-lle-selftest:\n", omit=None, change=None, prerequisite=None):
+        if full:
+            commit = stage_install.export_source(stage_install.ROOT, self.source)
+        else:
+            commit = _STAGE_COMMIT
+            (self.source / "docs").mkdir(parents=True)
+            (self.source / "assets").mkdir()
+            shutil.copyfile(stage_install.ROOT / "docs/LINUX_DEVELOPMENT.md", self.source / "docs/LINUX_DEVELOPMENT.md")
+            (self.source / "Makefile").write_text(recipe, encoding="utf-8")
+
+        # Fill the download cache with synthetic inputs. None of these tools can run.
+        cache = self.root / "cache"
+
+        def pin(path):
+            return {"id": path.parent.name, "version": "1", "filename": path.name,
+                    "url": f"https://example.invalid/{path.name}", "allowed_hosts": ["example.invalid"],
+                    "size_bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+        cached = cache / "sources/example/example.c"
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(prerequisite or b"/* synthetic prerequisite */\n")
+        artifacts = []
+        for tree, files in (("python", ["python.exe"]),
+                            ("msys64", ["ucrt64/bin/gcc.exe", "ucrt64/bin/mingw32-make.exe"])):
+            path = cache / tree / f"{tree}.zip"
+            path.parent.mkdir()
+            with zipfile.ZipFile(path, "w") as archive:
+                for name in files:
+                    archive.writestr(name, b"synthetic tool\n")
+            artifacts.append({**pin(path), "install_subdir": tree, "archive_format": "zip",
+                              "license": "GPL-3.0-or-later", "source": "example"})
+        manifest = self.source / "assets/prereq_manifest.json"
+        manifest.write_text(json.dumps({"sources": [pin(cached)], "artifacts": artifacts}), encoding="utf-8")
+        stage_bundle(manifest, self.stage / "prereqs", cache)
+        sources = stage_sources(manifest, self.root / "sources.zip", cache)
+        (self.root / "sources.json").write_text(json.dumps(sources), encoding="utf-8")
+        (self.stage / "toolchain.json").write_text(json.dumps({"candidate": {"commit": commit}}), encoding="utf-8")
+        binary = self.stage / "bin"
+        (binary / "THIRD_PARTY_NOTICES").mkdir(parents=True)
+        index = {"source": {"commit": commit}, "components": []}
+        (binary / "THIRD_PARTY_NOTICES/index.json").write_text(json.dumps(index), encoding="utf-8")
+        (binary / "nakagawa_player").write_bytes(synthetic_elf())
+        stage_runtime_dlls.write_runtime_manifest(binary)
+        (binary / "SOURCE.txt").write_text(package_notices.render_source_notice({"commit": commit}), encoding="utf-8")
+        (binary / "RELINK.md").write_text(package_notices.render_relink_guide(), encoding="utf-8")
+        for name in ("LICENSE", "NOTICE.md"):
+            shutil.copyfile(stage_install.ROOT / name, self.stage / name)
+        if omit:
+            (self.stage / omit).unlink()
+        if change:
+            name, data = change
+            (self.stage / name).write_bytes(data)
+        pins = _reference_pins(self.stage, self.root / "pins.json")
+        summary = stage_install.write_portable_zip(self.stage, self.root / "portable.zip", source_date_epoch=_EPOCH,
+                                                   expected_commit=commit, artifact_reference=pins)
+        (self.root / "record.json").write_bytes(stage_install.portable_zip_record(summary))
+        return commit
+
+    def _check(self, commit, problem=None):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", str(TOOLS / "verify_offline_rebuild.py"), "portable.zip",
+             "--revision", commit, "--artifact-reference", "pins.json", "--record", "record.json",
+             "--source-archive", "sources.zip", "--source-record", "sources.json", "--original-bytes", "original"],
+            cwd=self.root, env={**os.environ, "MAKEFLAGS": "-n", "CC": "missing", "PYTHONPATH": str(TOOLS)},
+            capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        if problem:
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn(problem, output)
+        else:
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("cpu-lle selftest: OK", output)
+            self.assertIn(commit, output)
+
+    @nightly_tier
+    def test_rebuild_and_launch_from_the_committed_export(self):
+        self._check(self._stage(full=True))
+
+    def test_wrong_pin_and_changed_receipts(self):
+        commit = self._stage()
+        self._check("a" * 40, "REBUILD_SOURCE_MISMATCH")
+        for name, key, problem in (("record.json", "sha256sums_sha256", "REBUILD_RECORD_MISMATCH"),
+                                   ("sources.json", "manifest_sha256", "REBUILD_SOURCES_MISMATCH")):
+            with self.subTest(name=name):
+                path = self.root / name
+                saved = path.read_bytes()
+                path.write_text(json.dumps({**json.loads(saved), key: "0" * 64}), encoding="utf-8")
+                self._check(commit, problem)
+                path.write_bytes(saved)
+
+    def test_missing_notice_even_when_omitted_from_the_pins(self):
+        self._check(self._stage(omit="NOTICE.md"), "REBUILD_MISSING: NOTICE.md")
+
+    def test_missing_prerequisite_notice(self):
+        commit = self._stage()
+        with zipfile.ZipFile(self.root / "sources.zip", "w") as archive:
+            archive.writestr("sources/example.c", b"/* synthetic prerequisite */\n")
+        self._check(commit, "SOURCES.txt is missing")
+
+    def test_wrong_source_bytes_with_the_right_notice(self):
+        commit = self._stage()
+        path = self.root / "sources.zip"
+        with zipfile.ZipFile(path) as archive:
+            notice = archive.read("sources/SOURCES.txt")
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("sources/SOURCES.txt", notice)
+            archive.writestr("sources/example.c", b"wrong source")
+        self._check(commit, "does not match its pinned size and SHA-256")
+
+    def test_wrong_bundle_receipt(self):
+        self._check(self._stage(change=("prereqs/installed.json", b"{}")), "BUNDLE_INVALID")
+
+    def test_synthetic_retail_bytes_inside_a_pinned_file(self):
+        self._check(self._stage(change=("source/notes.dat", self.original.read_bytes()[7:100])), "ORIGINAL_BYTES_FOUND")
+
+    def test_synthetic_firmware_inside_a_pinned_prerequisite(self):
+        self._check(self._stage(prerequisite=self.original.read_bytes()[9:105]), "ORIGINAL_BYTES_FOUND")
+
+    def test_guest_header_under_a_source_name(self):
+        commit = self._stage()
+        path = self.root / "portable.zip"
+        with zipfile.ZipFile(path) as archive:
+            files = [(info, archive.read(info)) for info in archive.infolist()]
+        with zipfile.ZipFile(path, "w") as archive:
+            for info, data in files:
+                if info.filename == "source/Makefile":
+                    data = b"~PSP" + data[4:]
+                archive.writestr(info, data)
+        self._check(commit, "ARTIFACT_GUEST_CONTENT: source/Makefile")
+
+    def test_archived_build_output_is_refused(self):
+        (self.source / "build").mkdir(parents=True)
+        self._check(self._stage(), "REBUILD_NOT_CLEAN")
+
+    def test_wrong_commit_in_source_notice(self):
+        self._check(self._stage(change=("bin/SOURCE.txt", b"  Commit:     other\n")), "REBUILD_SOURCE_MISMATCH")
+
+    def test_missing_manifest(self):
+        self._check(self._stage(omit="source/assets/prereq_manifest.json"), "REBUILD_MISSING: source/assets")
+
+    def test_wrong_build_instructions(self):
+        self._check(self._stage(change=("source/docs/LINUX_DEVELOPMENT.md", b"make player\n")), "REBUILD_INSTRUCTIONS")
+
+    def test_make_success_without_launch_is_not_a_pass(self):
+        self._check(self._stage(), "REBUILD_FAILED")
+
+    def test_network_attempt_in_a_make_child_fails(self):
+        recipe = 'cpu-lle-selftest:\n\tpython -c "import socket; socket.create_connection((\'127.0.0.1\', 1))"\n'
+        self._check(self._stage(recipe=recipe), "PermissionError: [Errno 1] Operation not permitted")
 
 
 class OriginalBytesTests(unittest.TestCase):

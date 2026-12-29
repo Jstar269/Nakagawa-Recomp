@@ -32,7 +32,7 @@
     X("HOME", "system", "set by the host", "core/nk_platform_posix.c", "POSIX home folder: the base of the default per-user folders when no XDG home is set, and of the desktop and personal folders.") \
     X("NK_ANDROID_APP_DIR", "path", "unset (set by the Android activity)", "core/nk_platform_posix.c", "Android only: the folder the app unpacked its bundled files to; host startup makes it the working directory.") \
     X("NK_ANDROID_DATA_DIR", "path", "unset (set by the Android activity)", "core/nk_platform_posix.c", "Android only: the app's private files folder, under which the per-user settings, data, saves, cache and logs are laid out.") \
-    X("NK_ANDROID_DEVICE_FORM", "string", "unset (a phone or tablet)", "core/nk_platform_posix.c", "Android only: tv when the launcher reports a TV, which nk_platform_device_form then names (#5109); any other value is a phone or tablet.") \
+    X("NK_ANDROID_DEVICE_FORM", "string", "unset (a phone or tablet)", "core/nk_platform_posix.c", "The Android launcher sets tv for a TV, handheld for a touch screen with a built-in gamepad and touch for a phone or tablet (#5109).") \
     X("NK_ANDROID_DISC", "string", "unset (the launcher sets it for the builder)", "core/nk_platform_posix.c", "Android only: the inherited descriptor of the disc document the builder reads, then a colon and its library key (#5867).") \
     X("NK_ANDROID_LOG_FILE", "path", "unset (logcat only)", "core/nk_platform_posix.c", "Android only: file the host appends each stdout and stderr line to, beside logcat.") \
     X("NK_ANDROID_PACKAGE_INBOX", "path", "unset (set by the Android launcher)", "core/nk_platform_posix.c", "Arm64 Android only: the app-specific external inbox for PC-built packages and title input identities.") \

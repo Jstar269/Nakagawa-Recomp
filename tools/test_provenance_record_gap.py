@@ -32,6 +32,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import provenance_attest_verify as verifier  # noqa: E402
 import provenance_ledger  # noqa: E402
 import provenance_record_gap as gap  # noqa: E402
+from test_policy_sync import merge_from_main  # noqa: E402
 
 LEDGER = ROOT / "assets" / "public_provenance_ledger.json"
 
@@ -635,6 +636,24 @@ class AdmissionPendingTests(unittest.TestCase):
             rc, text = self.check(*self.option)
             self.assertEqual(rc, 1, text)
             self.assertIn(f"  {risky} (no record", text)
+
+    def test_merge_uses_the_incoming_ledger_for_missing_records_and_copies(self) -> None:
+        incoming, copy = "tools/nk_probe_incoming.py", "tools/nk_probe_copy.py"
+        source = "from_main = 123\n"
+        self.add(incoming, source)
+        self.publish(self.OLD, self.UPSTREAM, incoming)
+        self.record((self.OLD, self.PROJECT), (self.UPSTREAM, self.DERIVED), (incoming, self.DERIVED))
+        merge_from_main(self, self.repo)
+        # The resolution drops the incoming record and copies the file under a new name.
+        self.record((self.OLD, self.PROJECT), (self.UPSTREAM, self.DERIVED))
+        self.publish(self.OLD, self.UPSTREAM, incoming, copy)
+        self.add(copy, source)
+        self.git("add", "-A")
+        rc, text = self.check("--admission-pending-base", "origin/main")
+        self.assertEqual(rc, 1, text)
+        self.assertIn(f"  {incoming} (no record", text)
+        self.assertIn(f"  {copy} (copied from {incoming}", text)
+        self.assertNotIn("ADMISSION_PENDING", text)
 
     def test_an_upstream_file_under_a_new_name_is_no_new_file(self) -> None:
         """Failing before (review of #6052's first round): each of these passed as "new on this branch"."""

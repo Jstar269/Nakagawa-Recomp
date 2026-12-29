@@ -62,6 +62,7 @@ static void test_controller_name(void) {
         const char *expected;
     } cases[] = {
         {"Xbox One Controller", 0x045e, 0x0b00, "Xbox Elite Series 2"},
+        {"Xbox One Game Controller", 0x045e, 0x0b00, "Xbox Elite Series 2"},
         {"Xbox One Controller", 0x045e, 0x0b05, "Xbox Elite Series 2"},
         {"Xbox One Controller", 0x045e, 0x0b22, "Xbox Elite Series 2"},
         {"Xbox Elite Wireless Controller", 0x045e, 0x0b05, "Xbox Elite Series 2"},
@@ -95,6 +96,46 @@ static void test_controller_name(void) {
                                                           cases[i].product);
         assert(strcmp(name, cases[i].expected) == 0);
     }
+}
+
+/* #4312, the owner's USB measurement: XInput gave 045e:02ff and Windows.Gaming.Input
+   gave 045e:0b00. The other lists are synthetic. */
+static void test_controller_name_from_listed_ids(void) {
+    static const struct {
+        uint16_t vendor, product;
+        uint16_t vendors[2], products[2];
+        size_t listed, pads;
+        uint16_t expected;
+    } cases[] = {
+        {0x045e, 0x02ff, {0x045e}, {0x0b00}, 1, 1, 0x0b00},
+        {0x045e, 0x02ff, {0x054c, 0x045e}, {0x0ce6, 0x0b05}, 2, 1, 0x0b05},
+        {0x045e, 0x02ff, {0x045e}, {0x0b12}, 1, 1, 0x0b12},
+        {0x045e, 0x02ff, {0x045e}, {0x0b00}, 1, 2, 0x02ff},
+        {0x045e, 0x02ff, {0x045e}, {0x0b00}, 1, 0, 0x02ff},
+        {0x045e, 0x02ff, {0x045e, 0x045e}, {0x0b00, 0x0b12}, 2, 1, 0x02ff},
+        {0x045e, 0x02ff, {0x045e, 0x045e}, {0x0b00, 0x0b00}, 2, 1, 0x02ff},
+        {0x045e, 0x02ff, {0}, {0}, 0, 1, 0x02ff},
+        {0x045e, 0x02ff, {0x24c6}, {0x543a}, 1, 1, 0x02ff},
+        {0x045e, 0x02ff, {0x045e}, {0}, 1, 1, 0x02ff},
+        {0x045e, 0x02ff, {0, 0x045e}, {0, 0x0b00}, 2, 1, 0x02ff},
+        {0x045e, 0x0b12, {0x045e}, {0x0b00}, 1, 1, 0x0b12},
+        {0x045e, 0x0b05, {0x045e}, {0x0b12}, 1, 0, 0x0b05},
+        {0x1234, 0x02ff, {0x045e}, {0x0b00}, 1, 1, 0x02ff},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        uint16_t product = input_settings_listed_product(
+            cases[i].vendor, cases[i].product, cases[i].vendors, cases[i].products,
+            cases[i].listed, cases[i].pads);
+        assert(product == cases[i].expected);
+        const char *name = input_settings_controller_name("Xbox One Controller", cases[i].vendor,
+                                                          product);
+        bool elite = product == 0x0b00 || product == 0x0b05;
+        assert(strcmp(name, elite ? "Xbox Elite Series 2" : "Xbox One Controller") == 0);
+    }
+    assert(input_settings_listed_product(0x045e, 0x02ff, NULL, NULL, 1, 1) == 0x02ff);
+    assert(!input_settings_needs_pad_model("Studio Pad", 0x045e, 0x02ff));
+    assert(!input_settings_needs_pad_model("Xbox One Controller", 0x045e, 0x0b12));
+    assert(input_settings_needs_pad_model("Xbox One Controller", 0x045e, 0x02ff));
 }
 
 /* -----------------------------------------------------------------------------
@@ -3335,6 +3376,7 @@ int main(void) {
     printf("=================================================================\n");
 
     test_controller_name();
+    test_controller_name_from_listed_ids();
     test_default_load();
     test_binding_words_fit();
     test_binding_words_follow_the_pad();

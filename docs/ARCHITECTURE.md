@@ -1813,6 +1813,9 @@ and every value a sceGe call returns stay on the runtime thread (`src/rt/hle_ge.
   reads or changes them, and returns once the GE thread has stopped. While it owns the GE,
   `g_sr_vram_read_pending` stays set, so every CPU access to VRAM takes the checked path, where the
   gates are.
+- **Data cache.** A valid range or inline cache line waits for the GE once (`cache`). For RAM the
+  renderer then gets one write notice. If the range touches VRAM, even through an uncached alias,
+  it gets none. The stores already reported those writes.
 - **Order.** One list is in flight at a time. A sync call, a new enqueue, break, continue, dequeue,
   unset callback and `sceGeGetCmd` first wait for it and do everything the synchronous path does
   after a run (`ge_async_collect`). A list no call asks about is collected by the scheduler as a GE
@@ -1820,11 +1823,11 @@ and every value a sceGe call returns stay on the runtime thread (`src/rt/hle_ge.
   callbacks run in list order. A stall address for the list in flight joins a queue instead: the
   thread runs to each address in turn, as the synchronous calls would. The queue holds 64; a call that
   finds it full waits for room, and stronger guest threads run meanwhile.
-- **What differs.** A finish callback runs after the call that enqueued its list, not inside it. Main
-  RAM has no gate: a guest that rewrites a list's vertices, texels or commands, or reads what a
-  transfer writes to RAM, without a sync races the GE, as it presumably does on a PSP (inferred, not
-  measured). A list held at a SIGNAL for its handler has drawn only up to there when a VRAM access's
-  wait ends.
+- **What differs.** A finish callback runs after the call that enqueued its list, not inside it.
+  Ordinary RAM loads and stores have no gate. Without a sync, a guest that rewrites a list's vertices,
+  texels or commands or reads what a transfer writes to RAM races the GE, as it presumably does on a
+  PSP (inferred, not measured). A list held at a SIGNAL for its handler has drawn only up to there
+  when a VRAM access's wait ends.
 - **Where it stays off.** The turbo and deterministic clocks, so replays and recordings keep the
   synchronous path, and the diagnostics [DEBUGGING.md](DEBUGGING.md) names. A build without SDL3 has no
   host thread and says so.

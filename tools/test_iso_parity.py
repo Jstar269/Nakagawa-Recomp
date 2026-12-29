@@ -4453,7 +4453,6 @@ int main(int argc, char **argv) {
                     "backends": "public" if public else "private",
                     "limits": [
                         "Fonts: import your own PSP fonts; the public PGF reader is available for supported inputs.",
-                        "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
                     ] if public else [],
                 }),
                 encoding="utf-8",
@@ -4482,7 +4481,6 @@ int main(int argc, char **argv) {
             self.assertEqual(completion.get("backends"), "public")
             self.assertEqual(completion.get("limits"), [
                 "Fonts: import your own PSP fonts; the public PGF reader is available for supported inputs.",
-                "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
             ])
 
 

@@ -1180,6 +1180,11 @@ needs route B.
 ### What to try
 
 - **Launcher start.** It opens, draws the library screen and responds to touch or a gamepad.
+- **First text size** ([device form](PLATFORM_PORTABILITY.md#device-form-5109)). With no settings file a handheld
+  starts at **Large** (125%), and a phone at **Standard** (100%) even with a pad connected before launch. If a handheld
+  starts at **Standard**, two facts say why: the log's `HANDHELD_LANDSCAPE` line reads `-1`, and in
+  `adb shell dumpsys input`, under Input Reader State, its own pad reads `IsExternal: true`.
+  Change the size in Settings, reconnect the pad and restart. The chosen size stays.
 - **A showcase demo** (route B). The library lists both demos, and **Play** starts one; it
   animates, with sound, and returning leaves no "Game couldn't start" message. If the library is empty, the log says why
   (`Showcase <disc> (<id>) skipped: ...`).

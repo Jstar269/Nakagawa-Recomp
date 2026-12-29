@@ -1041,7 +1041,7 @@ static double waves_phase_at(double clock_s) {
 static int test_waves_rest_without_input(void) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
     NkUiConfig config;
-    NkUiEvent press, device;
+    NkUiEvent press, device, scroll = {0};
     NkUi *ui;
     bool wakes = false;
     double wake = 0.0, phase;
@@ -1080,6 +1080,13 @@ static int test_waves_rest_without_input(void) {
     phase = waves_rest_frame(ui, 990.0, NULL, &wakes, &wake);
     CHECK(phase == waves_phase_at(185.0) && !wakes,
           "#4027: 30 s after the last press they rest again");
+    scroll.type = NK_UI_EV_SCROLL;
+    scroll.y = 0.5f;
+    phase = waves_rest_frame(ui, 1000.0, &scroll, &wakes, &wake);
+    CHECK(phase == waves_phase_at(185.0) && wakes, "#4027: a right stick push wakes the waves");
+    scroll.y = 0.0f;
+    phase = waves_rest_frame(ui, 1030.0, &scroll, &wakes, &wake);
+    CHECK(phase == waves_phase_at(215.0) && !wakes, "#4027: letting go does not wake the waves");
     nk_ui_destroy(ui);
     return 1;
 }

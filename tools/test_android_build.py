@@ -2537,13 +2537,13 @@ int main(int argc, char **argv) {
         self.assertLess(launcher.index(f'NakagawaHost.setenv("{name}", NakagawaHost.vulkanAnswer(this));'),
                         launcher.index("super.onCreate(savedInstanceState);"))
         self.assertIn(f'getenv("{name}")', (ROOT / "src/player/main.c").read_text(encoding="utf-8"))
-        # #5109: a TV is told apart in both processes, by its mode or its TV home screen.
-        self.assertRegex(_java_method(host, "    static String deviceForm(int uiMode, boolean leanback)"),
-                         r'uiMode == Configuration\.UI_MODE_TYPE_TELEVISION \|\| leanback \? "tv" : "touch";')
+        # #5109: both processes pass the mode and TV home screen to the rule run in HandheldProbe.
         self.assertRegex(_java_method(host, "    static void prepare(Context context)"),
                          r'setenv\("NK_ANDROID_DEVICE_FORM", deviceForm\(\s*modes == null \? Configuration\.'
                          r"UI_MODE_TYPE_UNDEFINED : modes\.getCurrentModeType\(\),\s*context\.getPackageManager\(\)"
-                         r"\.hasSystemFeature\(PackageManager\.FEATURE_LEANBACK\)\)\);")
+                         r"\.hasSystemFeature\(PackageManager\.FEATURE_LEANBACK\),\s*deviceLandscape\(context\) != "
+                         r"ActivityInfo\.SCREEN_ORIENTATION_UNSPECIFIED,\s*context\.getPackageManager\(\)"
+                         r"\.hasSystemFeature\(PackageManager\.FEATURE_TOUCHSCREEN\)\)\);")
         save_tree = launcher[launcher.index("    static final class SaveTree {"):
                              launcher.index("    static final class SaveCopy {")]
         checks = set(re.findall(r'Refused\("([a-z-]+)"', save_tree))
@@ -6820,6 +6820,7 @@ _HTTPS_GET_PROBE = """package io.github.jstar269.nakagawa;
 import java.io.*;
 import java.net.*;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 
 public final class HttpsGetProbe {
     static final List<String> log = Collections.synchronizedList(new ArrayList<>());
@@ -6850,6 +6851,7 @@ public final class HttpsGetProbe {
         @Override public boolean usingProxy() { return false; }
         @Override public void setRequestProperty(String key, String value) { log.add("header " + key + "=" + value); }
         @Override public int getResponseCode() throws IOException {
+            log.add("getResponseCode");
             log.add("follow=" + getInstanceFollowRedirects() + " cache=" + getUseCaches()
                     + " connect=" + getConnectTimeout() + " read=" + getReadTimeout()
                     + " method=" + getRequestMethod());
@@ -6872,14 +6874,18 @@ public final class HttpsGetProbe {
     }
 
     public static void main(String[] args) throws Exception {
-        // args: url status location length body failConnect failRead readSize
+        // args: url status location length body failConnect failRead readSize closeEarly
         int[] opened = {0};
+        boolean closeEarly = args[8].equals("1");
+        CompletableFuture<HttpsGet> request = new CompletableFuture<>();
         HttpsGet get = HttpsGet.open(args[0], "NakagawaRecomp/Test", url -> {
             opened[0]++;
+            if (closeEarly) request.join().close();
             return new Fake(url, Integer.parseInt(args[1]), args[2].isEmpty() ? null : args[2],
                             Long.parseLong(args[3]), args[4].getBytes("UTF-8"),
                             args[5].equals("1"), args[6].equals("1"));
         });
+        request.complete(get);
         boolean answered = get != null && get.answered(10000) && get.status != HttpsGet.NO_ANSWER;
         System.out.println("opened=" + opened[0]);
         if (!answered) {
@@ -6892,7 +6898,7 @@ public final class HttpsGetProbe {
             for (int n; (n = get.read(buffer, size, 10000)) > 0; ) text.append(new String(buffer, 0, n, "UTF-8")).append('|');
             System.out.println("read=" + text + " last=" + get.read(buffer, size, 10000));
         }
-        if (get != null) get.close();
+        if (get != null && !closeEarly) get.close();
         ended();
         for (String line : log) System.out.println(line);
     }
@@ -7502,9 +7508,10 @@ class AndroidHttpsGetTests(unittest.TestCase):
 
     def _get(self, url: str, status: int = 200, location: str = "", length: int = -1,
              body: str = "", fail_connect: bool = False, fail_read: bool = False,
-             read_size: int = 8) -> list[str]:
+             read_size: int = 8, close_early: bool = False) -> list[str]:
         run = subprocess.run([*self.java, url, str(status), location, str(length), body,
-                              "1" if fail_connect else "0", "1" if fail_read else "0", str(read_size)],
+                              "1" if fail_connect else "0", "1" if fail_read else "0", str(read_size),
+                              "1" if close_early else "0"],
                              check=True, capture_output=True, text=True, timeout=120)
         return run.stdout.splitlines()
 
@@ -7519,6 +7526,13 @@ class AndroidHttpsGetTests(unittest.TestCase):
         self.assertEqual([line for line in out if line.startswith("header ")],
                          ["header User-Agent=NakagawaRecomp/Test", "header Accept-Encoding=identity"])
         self.assertEqual(out[-1], "disconnect")
+
+    def test_closed_before_send(self) -> None:
+        out = self._get("https://api.github.com/r", close_early=True)
+        self.assertIn("opened=1", out)
+        self.assertNotIn("getResponseCode", out)
+        self.assertIn("answer=none", out)
+        self.assertIn("disconnect", out)
 
     def test_a_redirect_comes_back_with_its_location(self) -> None:
         out = self._get("https://github.com/x/y/releases/download/v1/a.apk", status=302,
@@ -11079,7 +11093,7 @@ _HANDHELD_LANDSCAPE_PROBE = """
     }
 
     /** The device the stand-ins below describe. */
-    static boolean sPad, sStick, sTelephony;
+    static boolean sTelephony;
     static int sWidthDp;
     static int[] sHomes = {};
 
@@ -11087,7 +11101,10 @@ _HANDHELD_LANDSCAPE_PROBE = """
         static Resources getSystem() { return new Resources(); }
         Configuration getConfiguration() { return new Configuration(); }
     }
-    static final class Configuration { int smallestScreenWidthDp = sWidthDp; }
+    static final class Configuration {
+        static final int UI_MODE_TYPE_TELEVISION = 4;
+        int smallestScreenWidthDp = sWidthDp;
+    }
     static final class Log { static void i(String tag, String text) { } }
     static final String TAG = "";
     static final class Intent {
@@ -11127,18 +11144,43 @@ _HANDHELD_LANDSCAPE_PROBE = """
             return found;
         }
     }
-    /** One device with buttons and no stick, one with a stick and no buttons, and the pad. */
-    static final class InputDevice {
-        static final int SOURCE_GAMEPAD = 1, SOURCE_JOYSTICK = 2;
-        final boolean pad, stick;
-        InputDevice(boolean pad, boolean stick) { this.pad = pad; this.stick = stick; }
-        static int[] getDeviceIds() { return new int[] {7, 8}; }
-        static InputDevice getDevice(int id) { return id == 7 ? null : new InputDevice(sPad, sStick); }
-        boolean supportsSource(int source) { return source == SOURCE_GAMEPAD ? pad : stick; }
+    // Android InputDevice and Handle controller actions. AOSP EventHub uses device.internal
+    // or, by default, marks USB and Bluetooth pads external even at startup.
+    static final class KeyEvent {
+        static final int KEYCODE_BUTTON_A = 96, KEYCODE_BUTTON_B = 97, KEYCODE_BUTTON_X = 99,
+                KEYCODE_BUTTON_Y = 100;
     }
-    static final class Activity {
-        final java.util.List<Integer> asked = new java.util.ArrayList<>();
+    static final class InputDevice {
+        static final int SOURCE_GAMEPAD = 0x401, SOURCE_JOYSTICK = 0x1000010, SOURCE_DPAD = 0x201;
+        static InputDevice[] devices;
+        final int sources, key;
+        final boolean external, virtual;
+        InputDevice(int sources, int key, boolean external, boolean virtual) {
+            this.sources = sources;
+            this.key = key;
+            this.external = external;
+            this.virtual = virtual;
+        }
+        static void setPad(boolean pad, boolean stick) {
+            int sources = (pad ? SOURCE_GAMEPAD : 0) | (stick ? SOURCE_JOYSTICK : 0);
+            devices = new InputDevice[] {null, new InputDevice(sources, KeyEvent.KEYCODE_BUTTON_A, false, false)};
+        }
+        static int[] getDeviceIds() { return java.util.stream.IntStream.range(0, devices.length).toArray(); }
+        static InputDevice getDevice(int id) { return devices[id]; }
+        boolean supportsSource(int source) { return (sources & source) == source; }
+        boolean isExternal() { return external; }
+        boolean isVirtual() { return virtual; }
+        boolean[] hasKeys(int... keys) {
+            boolean[] found = new boolean[keys.length];
+            for (int i = 0; i < keys.length; ++i) found[i] = keys[i] == key;
+            return found;
+        }
+    }
+    static class Context {
         PackageManager getPackageManager() { return new PackageManager(); }
+    }
+    static final class Activity extends Context {
+        final java.util.List<Integer> asked = new java.util.ArrayList<>();
         void setRequestedOrientation(int orientation) { asked.add(orientation); }
     }
 
@@ -11148,8 +11190,7 @@ _HANDHELD_LANDSCAPE_PROBE = """
      */
     static void ask(String device, int want, boolean pad, boolean stick, boolean telephony, int widthDp,
                     int... homes) {
-        sPad = pad;
-        sStick = stick;
+        InputDevice.setPad(pad, stick);
         sTelephony = telephony;
         sWidthDp = widthDp;
         sHomes = homes;
@@ -11161,8 +11202,7 @@ _HANDHELD_LANDSCAPE_PROBE = """
             throw new AssertionError(device + ": held " + held + ", asked for " + activity.asked);
         }
         // A pad connected or removed later never changes the answer.
-        sPad = !pad;
-        sStick = !stick;
+        InputDevice.setPad(!pad, !stick);
         if (holdHandheldLandscape(new Activity()) != held) throw new AssertionError(device + ": a later pad");
     }
 
@@ -11171,7 +11211,34 @@ _HANDHELD_LANDSCAPE_PROBE = """
         if (got != want) throw new AssertionError(device + ": " + got + ", want " + want);
     }
 
+    static void form(String want, int mode, boolean leanback, InputDevice... devices) {
+        InputDevice.devices = devices;
+        String got = deviceForm(mode, leanback, false, true);
+        if (!want.equals(got)) throw new AssertionError("got " + got + ", want " + want);
+    }
+
     public static void main(String[] args) {
+        int pad = InputDevice.SOURCE_GAMEPAD, stick = InputDevice.SOURCE_JOYSTICK, dpad = InputDevice.SOURCE_DPAD;
+        int a = KeyEvent.KEYCODE_BUTTON_A;
+        InputDevice builtIn = new InputDevice(pad | stick, a, false, false);
+        InputDevice attached = new InputDevice(pad | stick, a, true, false);
+        form("touch", 1, false);
+        form("touch", 1, false, attached);
+        form("touch", 1, false, new InputDevice(pad | dpad, a, true, false));
+        form("touch", 1, false, new InputDevice(pad | stick, a, false, true));
+        form("touch", 1, false, new InputDevice(pad | dpad, 0, false, false));
+        form("touch", 1, false, new InputDevice(pad, a, false, false), new InputDevice(stick, a, false, false));
+        form("touch", 1, false, new InputDevice(dpad, a, false, false));
+        form("tv", 4, false, builtIn);
+        form("tv", 1, true, builtIn);
+        form("handheld", 1, false, null, attached, builtIn);
+        if (!deviceForm(1, false, false, false).equals("touch")) throw new AssertionError("no touch screen");
+        // A Retroid Pocket Duo's own pad reads as external: the landscape it is held in tells.
+        InputDevice.devices = new InputDevice[] {attached};
+        if (!deviceForm(1, false, true, true).equals("handheld")) throw new AssertionError("held one way up");
+        if (!deviceForm(4, false, true, true).equals("tv")) throw new AssertionError("a TV with a landscape home");
+        form("handheld", 1, false, new InputDevice(pad | dpad, KeyEvent.KEYCODE_BUTTON_Y, false, false));
+
         final int turns = -1, landscape = 0, portrait = 1, nosensor = 5, sensorLandscape = 6,
                 reverse = 8, fullUser = 13, userLandscape = 11;
         // Measured on a Retroid Pocket Duo: its home screen, and the maker's second one.
@@ -11231,6 +11298,7 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
                  "    private static Integer sHandheldLandscape;\n"
                  + "".join(_java_method(host, name) for name in (
                      "    static int handheldLandscape(", "    static synchronized int deviceLandscape(",
+                     "    static String deviceForm(",
                      "    static boolean holdHandheldLandscape(",
                      "    private static int[] systemHomes(", "    private static boolean hasGamepad()"))
                  + _HANDHELD_LANDSCAPE_PROBE)

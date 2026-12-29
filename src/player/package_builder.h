@@ -1012,6 +1012,9 @@ bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
 bool package_builder_compose_build_path(const char *toolchain_bin, const char *path_env,
                                         char *out, size_t out_size);
 
+/* NULL if the build tools can use the package folder. */
+const char *package_builder_path_problem(const char *root, const char *disc_id);
+
 /* Start the package build as a child process with nk_platform_spawn_tool (on
  * Android only a tool in the app's native library folder can start). A verified
  * release bundle (#4199) or a per-user download selected to lead PATH on Windows

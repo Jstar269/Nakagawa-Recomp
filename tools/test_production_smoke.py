@@ -1892,7 +1892,8 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertEqual(report.get("optimization"),
                          {"recomp_opt": package_cache.PACKAGE_RECOMP_OPT, "fallback_units": []})
         self.assertIn("fonts: import your own PSP fonts; the public PGF reader is available for supported inputs (#474)", report.get("limits", []))
-        self.assertIn("PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)", report.get("limits", []))
+        # #5096: the runtime reads PGD-protected files of the disc by itself, so nothing about them is a limit.
+        self.assertNotIn("PGD", " ".join(report.get("limits", [])))
 
     def test_bad_executable_is_rejected_with_a_named_reason(self):
         bad_elf = self.root / "bad.elf"
@@ -7199,9 +7200,9 @@ class TestProductStatusCopy(unittest.TestCase):
     The player builds runtime packages from the library (#465/#469) and the
     clean-room public PGF reader landed in #474, closing #349, so wizard,
     checklist and completion-manifest text that still described those as
-    missing was a false product claim. Boundaries that really are unavailable
-    stay named with their tracking issue: PGD-protected data, and encrypted
-    executables the built-in tables cannot decrypt (#308).
+    missing was a false product claim. A boundary that really is unavailable
+    stays named with its tracking issue: encrypted executables the built-in
+    tables cannot decrypt (#308).
     """
 
     def _source(self, relative: str) -> str:
@@ -7281,20 +7282,14 @@ class TestProductStatusCopy(unittest.TestCase):
             "available for supported inputs.",
             cli_source,
         )
-        self.assertIn(
-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
-            cli_source,
-        )
+        self.assertNotIn("PGD-protected data: unavailable", cli_source)
         report_source = self._source("tools/title_codegen_plan.py")
         self.assertIn(
             "fonts: import your own PSP fonts; the public PGF reader is "
             "available for supported inputs (#474)",
             report_source,
         )
-        self.assertIn(
-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)",
-            report_source,
-        )
+        self.assertNotIn("PGD-protected data: unavailable", report_source)
         self.assertNotIn("public font reader in the works (#349)", report_source)
 
 
@@ -7452,6 +7447,48 @@ class DisplaySmokeRecordingTests(unittest.TestCase):
             captured.unlink()
             with self.assertRaisesRegex(RuntimeError, "do not match the accepted VBLANKs"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
+
+    def test_offscreen_smoke_compares_a_second_recording(self):
+        """#6109: the raw run changes one sample without changing the length of the sound."""
+        g = display_generator
+        pixels = [g._expected_present_pixels(i) for i in range(2)]
+        video = b"".join(map(self._bgrx, pixels))
+        audio = bytes(44 + 4 * (2 * 44144100 // 60000))
+        bundle = flight_bundle_fixture([
+            flight_event_fixture(i, "present", g.FLIGHT_KIND_PRESENT_SET_FRAMEBUF,
+                                 arg0=buffer, arg3=i, version=4)
+            for i, buffer in enumerate((g.FRAMEBUFFER, g.BACK_BUFFER), 1)
+        ], version=4)
+
+        def run(build, *, flight_output, extra_env, **kwargs):
+            flight_output.write_text(json.dumps(bundle), encoding="utf-8")
+            (flight_output.parent / "frame_first.ppm").write_bytes(b"P6\n480 272\n255\n" + pixels[0])
+            if "SR_VIDEOREC_DIR" not in extra_env:
+                return
+            out = Path(extra_env["SR_VIDEOREC_DIR"])
+            out.mkdir()
+            (out / "frames.csv").write_bytes(b"frame,vblank,time,kind,flips\n0,1,0,new,1\n1,2,1,new,1\n")
+            if extra_env["SR_VIDEOREC_CODEC"] == "raw":
+                (out / "video.bgr0").write_bytes(video)
+                (out / "audio.wav").write_bytes(audio[:-1] + b"\1")
+                return
+            (out / "audio.wav").write_bytes(audio)
+            (out / "video.mkv").write_bytes(video)
+            (out / "recording.mkv").write_bytes(video)
+            (out / "record.json").write_text(json.dumps({
+                "status": "PASS", "encoder": "ffv1", "muxed": True, "clock": "deterministic",
+                "run_end": "the run returned to the driver", "exit_status": 0, "width": 480,
+                "height": 272, "frames": 2, "encoder_write_ms": 80, "new_frames": 2, "guest_flips": 2,
+            }), encoding="utf-8")
+            (build / f"{g.ARTIFACT_STEM}.gui-offscreen.stderr.log").write_text("VIDEOREC: PASS", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(g, "run", run), \
+                mock.patch.object(g, "_videorec_stalls", return_value=(2, 2, 80)):
+            build = Path(temporary)
+            (build / "fixture").mkdir()
+            (build / "fixture/manifest.json").write_text('{"frames":2,"back_buffer":1}', encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, r"two recordings of one run differ .* \(audio.wav\)"):
+                g.videorec_smoke(build, Path(__file__))
 
     def test_two_recordings_of_one_run_must_hold_the_same_bytes(self):
         """#6109: a picture written one VBLANK late in one of two recordings is named by its frame."""

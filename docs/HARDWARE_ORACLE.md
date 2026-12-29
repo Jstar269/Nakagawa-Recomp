@@ -1911,16 +1911,18 @@ One console is one data point; see §11. Nothing here closes issue #70
   | fog on or off, flat or smooth shading | no effect: the strip goes on as it began |
   | texture on or off | no effect. After "off" the new vertices have the texture coordinate of the last one before it |
 
-  *A pixel whose centre lies exactly on the border of two texels* (#6088), in 2D pictures of 20 on 30, 4 on 6, 8 on 12,
-  16 on 12, 12 on 14 and 8 on 4 texels on pixels, at eight places on the screen and in the texture, in u and in v, in
-  through and in transform mode:
-  - it shows the texel that comes first from left to right or from top to bottom: the lower one when the picture is not
-    mirrored, the higher one when it is. Only 8 on 4 shows the higher one both ways. The order of the corners changes
-    nothing.
-  - One rule gives every pixel: `u(p) = u_left + (u_right - u_left) * c * (p + 1/2)` for the pixel `p` from the left,
-    `c` being 1/width cut to 20 bits. It is a fit; 1/4 is exact, so 8 on 4 falls on the border itself.
-  - In a pair of triangles each steps from its own leftmost corner. With one pair of a sprite's corners swapped, u runs
-    down the screen and v across, by the same rule.
+  *A pixel whose centre lies exactly on the border of two texels* (#6088). The probe drew 20 on 30, 4 on 6, 8 on 12,
+  16 on 12, 12 on 14 and 8 on 4 texels on pixels in through mode. It also drew 20 on 30 and 16 on 12 in transform
+  mode with w = 1. It tried eight places on the screen and eight in the texture. The corners were on whole pixels
+  and texels, with nearest filtering and no mip levels.
+  - A sprite shows the first texel from the left or top, the lower one going forward and the higher one when
+    mirrored. Only 8 on 4 shows the higher one both ways. Reversing the corners changes nothing. Swapping only
+    the x corners makes u run down the screen and v across.
+  - One fit for a sprite is `u(p) = u_left + (u_right - u_left) * c * (p + 1/2)` for pixel `p` from the left,
+    with `c` equal to 1/width cut to 20 bits. For 8 on 4 the step is exact.
+  - Each triangle in a strip steps from the left end of its horizontal edge with the step cut towards zero.
+    Both read u like a sprite. The lower triangle reads v from the bottom left. In the mirrored 20 on 30 column
+    it shows the lower texel on rows 16, 19, 22, 25 and 28, counting from zero.
 
   *Which pixels a line gets* (`ln-*`, #6057), 80 lines and strips at 45 degrees and close to it, in through and in
   transform mode:

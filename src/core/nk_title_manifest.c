@@ -25,7 +25,7 @@
 #include <time.h>
 
 #if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
+#include "nk_win32_path.h"
 #else
 #include <pthread.h>
 #endif
@@ -2445,10 +2445,8 @@ static bool nk_manifest_hash_iso_executable(const char *iso_path,
 static bool nk_manifest_replace_file(const char *temporary, const char *target) {
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR w_temporary[32768], w_target[32768];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, temporary, -1,
-                            w_temporary, (int)(sizeof(w_temporary) / sizeof(w_temporary[0]))) <= 0 ||
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, target, -1,
-                            w_target, (int)(sizeof(w_target) / sizeof(w_target[0]))) <= 0) return false;
+    if (!nk_win32_path(temporary, w_temporary, 32768) ||
+        !nk_win32_path(target, w_target, 32768)) return false;
     return MoveFileExW(w_temporary, w_target,
                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
@@ -2459,8 +2457,7 @@ static bool nk_manifest_replace_file(const char *temporary, const char *target) 
 static void nk_manifest_remove_file(const char *path) {
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR w_path[32768];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                            w_path, (int)(sizeof(w_path) / sizeof(w_path[0]))) > 0) {
+    if (nk_win32_path(path, w_path, 32768)) {
         DeleteFileW(w_path);
     }
 #else
@@ -3028,8 +3025,7 @@ static bool package_resolved_path(const char *path, char *out, size_t out_size) 
     if (!input) return false;
     WCHAR *resolved = input + WIDE_PATH_CHARS;
     bool ok = false;
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                            input, WIDE_PATH_CHARS) > 0) {
+    if (nk_win32_path(path, input, WIDE_PATH_CHARS)) {
         HANDLE handle = CreateFileW(input, FILE_READ_ATTRIBUTES,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                     NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -3078,8 +3074,7 @@ static bool package_path_is_symlink(const char *path) {
     if (!path || !*path) return true;
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR wide[32768];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                           wide, 32768) <= 0) return true;
+    if (!nk_win32_path(path, wide, 32768)) return true;
     DWORD attributes = GetFileAttributesW(wide);
     return attributes == INVALID_FILE_ATTRIBUTES ||
            (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
@@ -3285,8 +3280,7 @@ static bool package_file_identity(const char *path, PackageFileIdentity *identit
     memset(identity, 0, sizeof(*identity));
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR wide[32768];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
-                           wide, 32768) <= 0) return false;
+    if (!nk_win32_path(path, wide, 32768)) return false;
     WIN32_FILE_ATTRIBUTE_DATA data;
     if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &data) ||
         (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;

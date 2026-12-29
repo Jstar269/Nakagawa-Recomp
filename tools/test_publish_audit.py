@@ -25,6 +25,7 @@ import publication_policy
 import public_export
 import publish_audit
 from nk_core.git_isolation import isolated_git_env, run_git
+from test_policy_sync import merge_from_main
 
 LF = bytes([10])
 CRLF = bytes([13, 10])
@@ -4411,10 +4412,13 @@ class PendingBinaryTests(unittest.TestCase):
     def _local(self, files: dict[str, bytes], components: list[dict]) -> tuple[int, dict[str, set[str]]]:
         """Commit the branch's tree and run the local hook's audit on it: the codes per path."""
         self._commit(files, components)
+        return self._audit_index()
+
+    def _audit_index(self, *extra: str) -> tuple[int, dict[str, set[str]]]:
         listing = run_git(["ls-files"], cwd=self.repo, check=True, capture_output=True, text=True).stdout.split()
         policy, export = hermetic_policy(self.outside, listing)
         argv = ["--repo-root", str(self.repo), "--tracked-only", "--policy", str(policy), "--export",
-                str(export), "--admission-pending-base", self.base]
+                str(export), "--admission-pending-base", self.base, *extra]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = publish_audit.main(argv)
@@ -4428,6 +4432,74 @@ class PendingBinaryTests(unittest.TestCase):
     def _with(self, path: str, data: bytes) -> tuple[int, dict[str, set[str]]]:
         return self._local({**self.base_files, path: data},
                            [*self.base_components, self._component(path, data)])
+
+    def test_open_merge_trusts_only_the_binary_main_supplied(self) -> None:
+        font, data = "assets/incoming.otf", BinaryWaiverPinTests.OPAQUE
+        other = "assets/extra.otf"
+
+        def pin(*files: tuple[str, bytes]) -> None:
+            components = [*self.base_components, *(self._component(path, raw) for path, raw in files)]
+            (self.repo / self.MANIFEST).write_bytes((json.dumps({"components": components}) + "\n").encode())
+            for path, raw in files:
+                (self.repo / path).write_bytes(raw)
+
+        def git(*args: str) -> str:
+            return run_git(args, cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
+
+        def refused(reason: str, *extra: str) -> None:
+            code, codes = self._audit_index(*extra)
+            self.assertEqual(code, 1, codes)
+            self.assertIn(reason, codes.get(font, set()), codes)
+
+        for name in ("LICENSE", "NOTICE.md", "README.md", "AGENTS.md"):
+            (self.repo / name).write_bytes(b"fixture\n")
+        pin((font, data))
+        own = {"components": [*self.base_components, self._component(other, data)]}
+        merge_from_main(self, self.repo, topic={self.MANIFEST: (json.dumps(own) + "\n").encode()})
+        git("checkout", "origin/main", "--", self.MANIFEST)
+        with self.subTest("off main"):
+            refused("BINARY_NOT_ADMITTED")
+        self.base = "origin/main"
+        with self.subTest("main"):
+            self.assertEqual(self._audit_index(), (0, {}))
+            self.assertEqual(self._audit_index("--worktree"), (0, {}))
+        later = git("commit-tree", "HEAD^{tree}", "-p", "origin/main", "-m", "later")
+        git("update-ref", "refs/remotes/origin/main", later)
+        with self.subTest("older main"):
+            self.assertEqual(self._audit_index(), (0, {}))
+        head = self.repo / ".git/MERGE_HEAD"
+        incoming = head.read_bytes()
+        for invalid in (incoming + later.encode() + b"\n", b"broken\n", b""):
+            with self.subTest(merge_head=invalid):
+                head.write_bytes(invalid)
+                refused("BINARY_NOT_ADMITTED")
+        with self.subTest("unreadable merge head"):
+            head.unlink()
+            head.mkdir()
+            refused("BINARY_NOT_ADMITTED")
+            head.rmdir()
+        head.write_bytes(incoming)
+
+        pin((font, data), (other, data))
+        git("add", "-A")
+        with self.subTest("the resolution keeps the topic's waiver too"):
+            code, codes = self._audit_index()
+            self.assertEqual(code, 1)
+            self.assertIn("BINARY_NOT_ADMITTED", codes[other])
+            self.assertNotIn(font, codes)
+
+        git("rm", "-q", "-f", other)
+        git("checkout", "MERGE_HEAD", "--", self.MANIFEST)
+        changed = data[:-1] + b"x"
+        pin((font, changed))
+        with self.subTest("re-pinned on disk"):
+            refused("APPROVED_BINARY_CHANGED", "--worktree")
+        git("add", "-A")
+        with self.subTest("re-pinned in the index"):
+            refused("APPROVED_BINARY_CHANGED")
+        pin((font, data))
+        with self.subTest("only the disk copy matches"):
+            refused("APPROVED_BINARY_CHANGED", "--worktree")
 
     def test_a_re_pinned_replacement_of_an_approved_png_is_refused_locally(self) -> None:
         code, codes = self._local({self.SHOT: self.OTHER_PNG},

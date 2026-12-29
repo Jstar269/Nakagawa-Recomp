@@ -1150,6 +1150,39 @@ layout. Nothing in it is written at run time, so it can sit in a read-only folde
 The image never holds a game, decrypted module, generated title code, save, key or firmware
 font: the release script's forbidden-file and private-path scans refuse them.
 
+### Offline source rebuild
+
+The portable ZIP carries Nakagawa's buildable tree in `source/`. The separate
+`prerequisite-sources.zip` carries the upstream sources for `prereqs/`. Keep the
+approved commit and [artifact pin JSON](PREVIEW_RELEASE.md#recreate-the-package)
+outside the ZIPs. Save the packer's `--record` and the JSON printed by the
+fetcher's `--source-archive` step.
+
+Run the check on Linux with CPython 3.14 or 3.15 and the packer's zlib version.
+It needs libseccomp.so.2, a POSIX shell, GNU Make, GCC, binutils, libc headers,
+pkg-config, uname and mkdir. The synthetic test also needs Git to export HEAD.
+
+~~~bash
+NK_TEST_TIER=full python -m unittest tools.test_stage_install.OfflineRebuildTests
+
+python -I -S tools/verify_offline_rebuild.py portable.zip --revision "$commit" \
+  --artifact-reference pins.json --record record.json \
+  --source-archive prerequisite-sources.zip --source-record sources.json \
+  --original-bytes "$local_inputs"
+~~~
+
+Use the ZIP's recorded file name. The verifier blocks sockets before unpacking.
+It checks the archive against the pins, then checks the notices, runtime manifest,
+prerequisite inventory and both receipts. Both ZIPs get the
+[original byte scan](PREVIEW_RELEASE.md#recreate-the-package) with its usual limits.
+Keep the inputs local. The tests use only synthetic bytes.
+
+In an empty temporary folder the verifier runs the
+[`cpu-lle-selftest` recipe](LINUX_DEVELOPMENT.md#makefile) from the extracted tree.
+It checks the build stamp against the commit and requires the generated guest C,
+the native program and its success line. This checks a headless guest build and
+launch. It does not rebuild the player or the upstream tools.
+
 ### Runtime identity manifest
 
 `bin/runtime-manifest.json` (format `nakagawa-runtime-manifest`, schema 1) lists every

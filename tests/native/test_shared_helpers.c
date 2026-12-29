@@ -1640,6 +1640,10 @@ static void test_device_form(void) {
     CHECK(nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET, "nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET");
     facts.android_form = "tv";
     CHECK(nk_device_form_from(&facts) == NK_DEVICE_TV, "nk_device_form_from(&facts) == NK_DEVICE_TV");
+    facts.android_form = "handheld";
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_HANDHELD, "Android with a built-in gamepad");
+    facts.android_form = "touch";
+    CHECK(nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET, "Android without a built-in gamepad");
     facts.android_form = "TV";                           /* the launcher's word, exactly */
     CHECK(nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET, "nk_device_form_from(&facts) == NK_DEVICE_PHONE_OR_TABLET");
     facts.steam_deck = "1";                              /* not an Android signal */

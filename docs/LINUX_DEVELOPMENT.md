@@ -304,6 +304,24 @@ Do not treat the source build steps above as download instructions.
 Steam Deck is unverified. Before switching an existing profile, read
 [where your data lives](SETUP.md#switching-to-the-new-data-folder) and back up its saves.
 
+### Building for glibc 2.35 (#5866)
+
+The release package is built on Ubuntu 24.04 and needs glibc 2.39. A build that also starts on Ubuntu 22.04
+(glibc 2.35) and Debian 12 (2.36) has to be made on Ubuntu 22.04, x86-64, from an empty build folder:
+
+1. Its GCC 11, G++ 11 and GNU Make 4.3 are new enough. Install the [desktop packages](#prerequisites) before
+   configuring SDL. Its Python isn't: install CPython 3.14 or 3.15 beside it, for example with
+   [uv](https://docs.astral.sh/uv/) (`uv python install 3.14`), and make a virtual environment of it.
+2. Build both pinned SDL libraries there, with the vendored FreeType and HarfBuzz, then the player and the
+   showcase games.
+3. Check the staged folder: `python tools/linux_portable.py --check-bin dist/bin`.
+
+The check prints the newest version of each family that every ELF file needs, and fails above `GLIBC_2.35`,
+`GLIBCXX_3.4.30`, `CXXABI_1.3.13` or `GCC_12.0.0`, the versions that both systems have. It reads the version
+references of `objdump -p`, so it also sees what only the loader needs; `objdump -T FILE` names the single symbols
+marked `*UND*`. glibc, its loader, libstdc++ and libgcc stay the system's own. A build made on Debian 12 can still
+need more than Ubuntu 22.04 has.
+
 ### Run paths and moving an install (#306)
 
 The player and the showcase demos record their SDL3 search as `$ORIGIN`-relative run paths, never

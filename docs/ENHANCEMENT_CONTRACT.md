@@ -3787,6 +3787,16 @@ top-left device pixel of each guest pixel, so the guest reads what the device dr
   linear sprite or triangle the value moves by up to 0.375 of the step between neighbouring texels, and a minified
   nearest sprite can return a different texel. The exception is the left and top edge pixels of a clamped primitive
   (next bullet): there the top-left device sample lies in the clamped band, so the readback returns the PSP's value.
+- Above 1x, a through-mode sprite can reach out to its snapped corner to close a gap with a triangle.
+  The triangle must face away from the sprite and its edge must span the full side. This also works for a
+  rectangle drawn as two triangles. Only consecutive triangles before or after the sprite in the same Vulkan
+  batch qualify. Triangle vertices never move. The sprite keeps every 1x pixel. In the added strip, even a
+  top-left sample in the next pixel can now show the sprite instead of the background.
+  Gaps across batches, partial matches, rebuilt glyphs and projected draws stay open. A strip too narrow
+  to put a sprite at its far end in a different pixel also stays as drawn. An existing overlap can stay.
+  At 2x a triangle ending at 10.5 and a sprite starting there both need sample 10.25 if the triangle
+  keeps its edge and the sprite keeps its first readback sample. The software renderer draws at 1x.
+  `sprite-scaled` counts hits in both orders at 1x, 2x, 3x and 4x and scales the ring vertices for 2.5x.
 - At the edges of an axis-aligned through-mode primitive (a sprite, or a strip or quad drawn as screen-aligned
   rectangles, flipped or not), no device pixel samples outside the texture range the primitive's 1x pixel centres
   cover. Those centres follow the rasteriser's top-left rule. A device pixel in the outer part of an edge pixel shows

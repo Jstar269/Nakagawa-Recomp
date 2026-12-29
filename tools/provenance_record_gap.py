@@ -42,7 +42,7 @@ Three modes, with different exit behaviour:
   baseline (or the baseline holds a stale entry).
 
 With ``--check``, ``--admission-pending-base REF`` (the local commit and push hooks)
-reports a path that has no record at all, that ``merge-base(HEAD, REF)`` does not
+reports a path that has no record at all, that the admission base does not
 carry, and whose name is not high-risk, as awaiting the maintainer's admission
 instead of failing: a branch may be pushed before it (rules relief, owner decision
 2026-12-01, as in ``policy_sync.py``). A path that the ledger calls upstream-derived
@@ -602,7 +602,7 @@ def paths_without_record(gaps: list[dict[str, object]]) -> set[str]:
 def from_upstream_since(repo: Path, ref: str) -> dict[str, tuple[str, str]] | None:
     """New path -> (``renamed`` or ``copied``, the upstream-derived path it comes from), since the merge base.
 
-    The index is compared with ``merge-base(HEAD, ref)``, so a rename counts whether it is staged, committed or
+    The index is compared with the admission base, so a rename counts whether it is staged, committed or
     spread over several commits. Whether the old path is derived from upstream is read from the merge base's own
     ledger: the branch's may have dropped the old path with the rename. ``None`` when the base, its ledger or the
     comparison cannot be read. Git calls two files alike from half of their lines on; ``--find-copies-harder``
@@ -612,10 +612,10 @@ def from_upstream_since(repo: Path, ref: str) -> dict[str, tuple[str, str]] | No
         run = subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False)
         return run.stdout if run.returncode == 0 else None
 
-    if not ref.strip() or ref.startswith("-"):
+    base = policy_sync.admission_base(repo, ref)
+    if base is None:
         return None
-    base = (git("merge-base", "HEAD", ref) or b"").decode("ascii", errors="replace").strip()
-    ledger = git("show", f"{base}:{LEDGER_PATH}") if base else None
+    ledger = git("show", f"{base}:{LEDGER_PATH}")
     changes = git("diff", "--cached", "--no-ext-diff", "--no-relative", "--name-status", "-z", "--diff-filter=CR",
                   "--find-renames", "--find-copies-harder", "-l0", base) if ledger is not None else None
     if ledger is None or changes is None:
@@ -670,7 +670,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--admission-pending-base", metavar="REF", default=None,
-        help="local hooks, with --check: a path without any record, absent from merge-base(HEAD, REF), with a "
+        help="local hooks, with --check: a path without any record, absent from the admission base, with a "
              "name that is not high-risk and not a renamed or copied upstream-derived file, awaits admission and "
              "does not fail the check; ignored on a hosted runner (GITHUB_ACTIONS=true)",
     )
