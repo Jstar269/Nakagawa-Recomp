@@ -174,13 +174,6 @@ static uint32_t (*s_module_export)(uint32_t);
 static int s_called;
 static unsigned s_missing;
 
-void sr_cosim_finish(void) {
-    if (s_module_nid && !s_called) {
-        fprintf(stderr, "SR_COSIM_NOT_COMPARED: nid 0x%08x never called\n", s_module_nid);
-        s_called = 1;
-    }
-}
-
 void sr_import_module_started(uint32_t (*resolve)(uint32_t)) {
     static int registered;
     const char *value = getenv("SR_COSIM_NID");
@@ -712,6 +705,15 @@ void sr_cosim_thread_exit(uint32_t uid) {
         s_cosim_active = 0;
         sr_cosim_not_compared(SR_COSIM_REASON_HLE_FLOW);
     }
+}
+
+/* The run ends. A handler that waited until then never came back to be compared. */
+void sr_cosim_finish(void) {
+    if (s_module_nid && !s_called) {
+        fprintf(stderr, "SR_COSIM_NOT_COMPARED: nid 0x%08x never called\n", s_module_nid);
+        s_called = 1;
+    }
+    sr_cosim_thread_exit(s_cosim_owner);
 }
 
 /* The COSIM arm. Returns the HLE lane's handler value, as SR_MODE_HLE does. */

@@ -132,6 +132,9 @@ static uint32_t s_hle_write_addr;
 static uint8_t s_hle_write_value;
 static uint32_t s_hle_reenter_nid;
 static int s_hle_fail_flow;   /* the HLE stand-in's guest callback fails */
+static int s_hle_run_end;     /* the run ends while the HLE stand-in waits */
+static SrCosimResult s_run_end_result;
+static uint32_t s_run_end_n;
 static uint32_t s_hle_wrong_v0;   /* bits a control flips in the HLE stand-in's return value */
 
 int sr_import_call(CpuState *s, uint32_t nid, uint32_t stub_pc);
@@ -149,6 +152,12 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         s_hle_reenter_nid = 0u;
         (void)sr_import_call(s, inner, 0x08813100u);
         s_syscall_last_nid = nid;
+    }
+    if (s_hle_run_end) {
+        sr_cosim_finish();   /* sr_run_end's call */
+        sr_cosim_finish();   /* the exit handler's */
+        sr_domain_cosim_last_result(&s_run_end_result);
+        s_run_end_n = sr_domain_cosim_not_compared_count();
     }
     if (s_hle_fail_flow) {
         s->flow_kind = SR_FLOW_FATAL;
@@ -189,6 +198,7 @@ static void fresh_state(CpuState *s) {
     s_hle_write_value = 0u;
     s_hle_reenter_nid = 0u;
     s_hle_fail_flow = 0;
+    s_hle_run_end = 0;
     g_sr_vram_read_pending = 0;
     s_vram_truth_addr = 0u;
     s_vram_readbacks = 0u;
@@ -749,6 +759,15 @@ static void test_cosim_dual_run(void) {
           "an HLE lane with a pending flow is NOT_COMPARED (outcome %d reason %d)",
           (int)r.outcome, (int)r.reason);
     CHECK(s.flow_kind == SR_FLOW_FATAL, "the HLE lane's flow is what the caller sees");
+
+    /* A run that ends while the host's handler waits names the open call, once. */
+    cosim_fixture(&s, EXP_SAME);
+    s_hle_run_end = 1;
+    (void)sr_import_call(&s, NID_PAIR, STUB_PC);
+    CHECK(s_run_end_n == 1u && s_run_end_result.outcome == SR_COSIM_OUTCOME_NOT_COMPARED &&
+              s_run_end_result.reason == SR_COSIM_REASON_HLE_FLOW && s_run_end_result.nid == NID_PAIR,
+          "a run that ends inside a compared handler names the call once (%u, outcome %d reason %d)",
+          s_run_end_n, (int)s_run_end_result.outcome, (int)s_run_end_result.reason);
 
     /* Without guest memory there is nothing to compare. The call still gets its answer, and the
      * next one is compared again. */

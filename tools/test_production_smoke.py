@@ -4780,6 +4780,8 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertEqual(list(profile_dir.glob("module-stage-*")), [])
                 if error is full:  # its reason, without the path (#6165)
                     self.assertIn("No space left on device", printed)
+                    self.assertIn("Nakagawa couldn't set up the game's program files.",
+                                  nk_cli._bringup_human_summary(report))
 
     def test_disc_whose_modules_the_runtime_serves_translates_no_guest_module(self):
         """A disc module the runtime replaces completely is left out of translation.

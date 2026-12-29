@@ -106,7 +106,7 @@ int sr_import_lookup_export(uint32_t nid, uint32_t *guest_addr_out);
 void sr_import_module_started(uint32_t (*resolve)(uint32_t));
 int sr_import_host_only(const struct CpuState *s, uint32_t nid);
 void sr_cosim_thread_exit(uint32_t uid);
-void sr_cosim_finish(void);   /* names a selected call that never ran, once */
+void sr_cosim_finish(void);   /* names a selected call that never ran, or never came back, once */
 
 /* Import seam (spec section 4). Return contract:
  *   0  the import was handled (HLE executed, COSIM recorded plus HLE,
