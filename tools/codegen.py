@@ -2415,11 +2415,10 @@ def handed_sp_state(elf, ranges, entries):
     ways the code names (_static_ways). Backwards from each move into $sp they give the registers
     that decide one (``wanted``); forwards, from the loads of such a register, what may arrive where.
     A copy of $sp that a body takes on another stack counts as a loaded word too. A chain leaves its
-    frame by such a move. One that leaves by a `lw sp` is not followed to its next body: the free of
-    an alloca looks the same, and the pieces after it are right without this. A register jump names
-    no way, so nothing is found behind one (docs/ARCHITECTURE.md). A branch into an entry counts: a
-    body that is not split there holds that code itself, but the interpreter hands over to the
-    entry's body.
+    frame by such a move. A `lw sp` is not followed to the next body: the free of an alloca looks
+    the same, and the pieces after one are right as they are. A register jump names no way, so
+    nothing is found behind one (docs/ARCHITECTURE.md). A branch into an entry counts: a body that is
+    not split there holds that code itself, but the interpreter hands over to the entry's body.
     """
     moves = [addr for addr, w in _iter_code_words(elf, ranges) if _moves_into_sp(w)]
     if not moves:

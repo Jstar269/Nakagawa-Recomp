@@ -1923,9 +1923,9 @@ static int sets_sp(const CpuState *s, uint32_t opcode, SrRegisterSpWrite write, 
  * before it ran, and `left_sp` where $sp was when the run left its frame, 0 while it is in it.
  * Away from its frame a write that sets $sp may bring the run back (sr_sp_set_away_in in recomp.h,
  * generated code's rule too), anywhere up to `chain_sp`, the entry $sp of the frame that the run
- * shares with those before it in its chain. In it, downward loads and register replacements release every
- * frame, and at or above the entry $sp they release the restores at or below the new $sp. A move
- * above the entry $sp from a register the run did not load is an ordinary adjustment and
+ * shares with those before it in its chain. In it, downward loads and register replacements release
+ * every frame, and at or above the entry $sp they release the restores at or below the new $sp. A
+ * move above the entry $sp from a register the run did not load is an ordinary adjustment and
  * releases nothing, but the run is away until it comes back. */
 static void note_sp_load(const CpuState *s, uint32_t opcode, int loads, uint32_t before,
                          const uint32_t *frame_sp, uint32_t chain_sp, int *loaded_sp,

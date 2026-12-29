@@ -2458,13 +2458,13 @@ static inline void sr_resume_unpark(CpuState *s) {
  * of $sp, and the word may be loaded in one body and moved in the next (`lw a1, 0x10(t9); j X`,
  * and `move sp, a1` at X). A body may also leave its frame and hand on before it comes back. So a
  * transfer hands on what the body knows of its $sp (sr_tail_hand_on): the registers that hold a
- * loaded word, and where it left its frame. The code it enters goes on from there (sr_tail_take):
- * its frame is then the one that the chain gives back, which starts above its own entry SP when it
- * was handed on live. With neither to hand on, a body judges by its own entry SP. A computed step,
- * and a body that an interpreted caller goes on in, run chains of their own, which get the frame
- * from around them (sr_tail_drain_within). The interpreter hands on and takes at every transfer. A
- * generated body does so only where the build found code that needs it (handed_sp_state in
- * tools/codegen.py). */
+ * loaded word, and where it left its frame. The code it enters goes on from there (sr_tail_take). A
+ * piece entered in the frame judges by its own entry SP, as every body does, and learns how far up
+ * the chain's frame goes. A body entered away from the frame goes on for the one that left it. A
+ * computed step, and a body that an interpreted caller goes on in, run chains of their own, which
+ * get the frame from around them (sr_tail_drain_within). The interpreter hands on and takes at every
+ * transfer. A generated body does so only where the build found code that needs it (handed_sp_state
+ * in tools/codegen.py). */
 typedef struct {
     RecompFn fn;            /* native body of a known target, or NULL to dispatch by address */
     CpuState *state;        /* the CpuState that recorded the transfer */

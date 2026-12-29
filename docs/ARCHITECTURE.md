@@ -931,30 +931,31 @@ in its destination register before the delay slot can read it. Where only some w
 loaded the word, generated code keeps a mark of the loaded registers while the body runs, as the
 interpreter does, and the move is a load only when the way taken loaded it (#5961).
 
-**A chain of bodies (#5961).** Loading another stack's pointer, moving it into `$sp` and coming back may each
-lie in a body of its own: `lw a1, ...; j X`, then `move sp, a1; jal G; j Y` at X, and `move sp, s0` at
-Y. The bodies that a chain of TAIL transfers joins therefore judge `$sp` as one body would. A
-transfer hands on what the body knows of its `$sp` (`sr_tail_hand_on`): which registers hold a loaded
-word and, once the frame was left, from where, that frame's entry `$sp` and the bound of the release.
-The code it enters takes that before anything else, once (`sr_tail_take`), and a call hands nothing
-on. A piece entered in the frame judges by its own entry `$sp`, as every body does, and learns how far
-up the chain's frame goes, so it is back anywhere in that frame, the entry `$sp` that the chain gives
-back included. A body entered away from the frame goes on for the one that left it: it judges by that
-one's entry `$sp`, starts with its release, and owes its restore again when it comes back. A computed
-step, and a body that an interpreted caller goes on in, run a chain of their own, so they are told
-the frame around it (`sr_tail_drain_within`).
+**A chain of bodies (#5961).** Loading another stack's pointer, moving it into `$sp` and coming back
+may each lie in a body of its own: `lw a1, ...; j X`, then `move sp, a1; jal G; j Y` at X, and `move
+sp, s0` at Y. The bodies that a chain of TAIL transfers joins therefore judge `$sp` as one body
+would. A transfer hands on what the body knows of its `$sp` (`sr_tail_hand_on`): which registers
+hold a loaded word and, once the frame was left, from where, that frame's entry `$sp` and the bound
+of the release. The code it enters takes that before anything else, once (`sr_tail_take`), and a
+call hands nothing on. A piece entered in the frame judges by its own entry `$sp`, as every body
+does, and learns how far up the chain's frame goes, so it is back anywhere in that frame, the entry
+`$sp` that the chain gives back included. A body entered away from the frame goes on for the one
+that left it: it judges by that one's entry `$sp`, starts with its release, and owes its restore
+again when it comes back. A computed step, and a body that an interpreted caller goes on in, run a
+chain of their own, so they are told the frame around it (`sr_tail_drain_within`).
 
-The interpreter hands on and takes at every transfer. Generated code does so only in the bodies that the
-build finds to need it (`handed_sp_state` in `tools/codegen.py`): an entry that a loaded word may reach
-which is moved into `$sp` later, an entry that a chain may reach after such a move while a word that
-sets `$sp` or frees stack is still ahead, and the bodies that hand on to either. What `$sp` becomes is
-decided as such a body runs, and each of its exits leaves `$sp` to the guest. It walks its frame alone,
-although entries that run into the same code share one walk otherwise, it gets no resume point, and the
-LLVM backend leaves it in C. Every other body is generated as if there were no such analysis. The build
-follows, within one image, the transfers whose target the code names (`j`, branches, running on) and a
-call that returns, for the registers that a callee preserves. It does not follow a jump through a
-register, or a body that goes to the other stack by `lw sp` itself, because the free of an alloca looks
-the same: the body after one of those knows only what it does to `$sp` itself.
+The interpreter hands on and takes at every transfer. Generated code does so only in the bodies that
+the build finds to need it (`handed_sp_state` in `tools/codegen.py`): an entry that a loaded word
+may reach which is moved into `$sp` later, an entry that a chain may reach after such a move while a
+word that sets `$sp` or frees stack is still ahead, and the bodies that hand on to either. What
+`$sp` becomes is decided as such a body runs, and each of its exits leaves `$sp` to the guest. It
+walks its frame alone, although entries that run into the same code share one walk otherwise, it
+gets no resume point, and the LLVM backend leaves it in C. Every other body is generated as if there
+were no such analysis. The build follows, within one image, the transfers whose target the code
+names (`j`, branches, running on) and a call that returns, for the registers that a callee
+preserves. It does not follow a jump through a register, or a body that goes to the other stack by
+`lw sp` itself, because the free of an alloca looks the same: the body after one of those knows only
+what it does to `$sp` itself.
 
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still
