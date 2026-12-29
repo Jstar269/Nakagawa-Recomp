@@ -1184,6 +1184,19 @@ class ExperimentalModuleIntakeError(PackageBuildError):
         super().__init__(f"{boundary_code}: {detail}")
 
 
+def _module_stage_reason(exc: BaseException) -> str:
+    """Why the modules couldn't be set up. An OSError's own text names the user's folders."""
+    if isinstance(exc, OSError):
+        return exc.strerror or type(exc).__name__
+    return str(exc)
+
+
+def _module_stage_error(exc: BaseException) -> ExperimentalModuleIntakeError:
+    code = "GUEST_MODULE_STAGE_FAILED"
+    return ExperimentalModuleIntakeError(code, str(exc), lines=(_module_stage_reason(exc),),
+                                         log_lines=(f"{code}: {exc}",))
+
+
 def _disc_module_name_ok(name: str) -> bool:
     """Whether a disc file name may name a file in the per-title folder.
 
@@ -1283,7 +1296,7 @@ def _declare_experimental_disc_modules(
             [candidate for candidate, source, _copy in module_sources if source == "iso"],
         )
     except (OSError, IsoInspectionError, PackageBuildError) as exc:
-        raise ExperimentalModuleIntakeError("GUEST_MODULE_STAGE_FAILED", str(exc)) from exc
+        raise _module_stage_error(exc) from exc
     # From here every failure removes the staged folder before it stops by name.
     try:
         for candidate, source, folder_copy in module_sources:
@@ -1292,7 +1305,7 @@ def _declare_experimental_disc_modules(
     except BaseException as exc:
         _remove_module_stage(module_dir)
         if isinstance(exc, (OSError, PackageBuildError)):
-            raise ExperimentalModuleIntakeError("GUEST_MODULE_STAGE_FAILED", str(exc)) from exc
+            raise _module_stage_error(exc) from exc
         raise
     try:
         module_inputs = [
@@ -6497,7 +6510,7 @@ _BRINGUP_FAILURE_MESSAGES = {
     "EXPERIMENTAL_IMPORT_FAILED": "Nakagawa couldn't import this game.",
     "GUEST_MODULE_DISCOVERY_FAILED": "Nakagawa couldn't list the game's program files on the disc.",
     "GUEST_MODULE_STAGE_FAILED": (
-        "Nakagawa couldn't set up the game's program files. Check the free space on your drive."
+        "Nakagawa couldn't set up the game's program files. The reason is above."
     ),
     "RELOCATABLE_ELF_LOAD_BINDING_REQUIRED": (
         "Nakagawa needs to know where to load this game in memory."
@@ -8525,7 +8538,8 @@ def _bringup_prepare_import(st):
                     manifest = _write_experimental_module_bindings(
                         profile_path, profile, module_bindings
                     )
-                except (OSError, KeyError, ValueError):
+                except (OSError, KeyError, ValueError) as exc:
+                    print(_module_stage_reason(exc))
                     fail_stage(
                         report, "prepare_import", "GUEST_MODULE_STAGE_FAILED",
                         [308], int((time.perf_counter() - started) * 1000),

@@ -1293,6 +1293,20 @@ int main(int argc, char **argv) {
             )
         self.assertEqual(ctx.exception.boundary_code, "GUEST_MODULE_FORMAT_UNSUPPORTED")
 
+    def test_a_module_that_cannot_be_copied_names_the_cause_without_a_path(self) -> None:
+        """#6165: a full drive is one cause of several. Bring-up prints the lines, the log keeps the path."""
+        path = str(self.temp_dir / "private")
+        for error, reason in ((OSError(28, "No space left on device", path), "No space left on device"),
+                              (nk_cli.IsoInspectionError("The disc ends too early."), "The disc ends too early.")):
+            with self.subTest(reason=reason), patch.object(nk_cli, "_stage_iso_modules", side_effect=error):
+                with self.assertRaises(nk_cli.ExperimentalModuleIntakeError) as ctx:
+                    nk_cli._declare_experimental_disc_modules(
+                        self.temp_dir / "disc.iso", self.temp_dir, "TEST00083",
+                        [{"name": "game.prx", "kind": "plain-elf"}], self.temp_dir / "selected.elf", {})
+                self.assertEqual(ctx.exception.boundary_code, "GUEST_MODULE_STAGE_FAILED")
+                self.assertEqual(ctx.exception.lines, (reason,))
+                self.assertIn(str(error), ctx.exception.log_lines[0])
+
     def test_container_with_an_empty_data_segment_is_an_encrypted_module(self) -> None:
         # Small user libraries declare two segments in their ~PSP header, the second
         # (data) of size 0 when they have no data. That is a container the decryption
