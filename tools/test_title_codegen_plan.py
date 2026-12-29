@@ -2976,6 +2976,10 @@ class FolderNamesTests(unittest.TestCase):
                         "PYTHON": Path(sys.executable).as_posix()}
                 if text:
                     here["ANDROID_SDL3_TTF_INCLUDE"] = (home / "SDL_ttf" / "include").as_posix()
+                if not windows:
+                    # WSL adds Windows' folders to the PATH. Only Windows has other names for them.
+                    here["PATH"] = os.pathsep.join(folder for folder in os.environ["PATH"].split(os.pathsep)
+                                                   if folder.isascii() and plain_names._SPECIAL.isdisjoint(folder))
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch.dict(
                         os.environ, {**_isolated_make_environment(os.environ), **here}, clear=True))
