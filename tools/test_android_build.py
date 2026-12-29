@@ -7579,11 +7579,14 @@ _APP_UPDATE_STUBS = {
             public void registerReceiver(BroadcastReceiver r, IntentFilter f, int flags) { receiver = r; }
             public void unregisterReceiver(BroadcastReceiver r) {}
             public static int refusedPages, openedPages;
+            /** Set: the first page is refused only once this is let go. */
+            public static java.util.concurrent.CountDownLatch slowPage;
             public static String connection = "free";
             public <T> T getSystemService(Class<T> type) {
                 return connection.equals("none") ? null : type.cast(new android.net.ConnectivityManager());
             }
             public void startActivity(Intent i) {
+                try { if (slowPage != null) slowPage.await(); } catch (InterruptedException e) { throw new AssertionError(e); }
                 if (refusedPages > 0) { refusedPages--; throw new ActivityNotFoundException(); }
                 openedPages++;
             }
@@ -7752,15 +7755,25 @@ _APP_UPDATE_STUBS = {
         import android.content.*;
         import android.content.pm.PackageManager;
         public class LauncherActivity extends Context {
-            public static LauncherActivity current() {
-                return connection.equals("closed") ? null : new LauncherActivity();
-            }
+            private static final LauncherActivity window = new LauncherActivity();
+            public static LauncherActivity current() { return connection.equals("closed") ? null : window; }
             public PackageManager getPackageManager() { return new PackageManager(); }
             public String getPackageName() { return "nakagawa"; }
-            /** A busy UI thread takes what it is given later: the probe runs it then. */
-            public static boolean busy;
+            /** The UI thread takes what it is given at once, later ("busy": the probe runs it then),
+                on a thread that Install does not wait for ("slow"), or after the window closed. */
+            public static String ui = "";
             public static Runnable waiting;
-            public void runOnUiThread(Runnable r) { if (busy) waiting = r; else r.run(); }
+            public void runOnUiThread(Runnable r) {
+                if (ui.equals("busy")) { waiting = r; return; }
+                if (ui.equals("closed")) connection = "closed";
+                if (!ui.equals("slow")) { r.run(); return; }
+                Thread thread = new Thread(r);
+                thread.start();
+                waiting = () -> {
+                    slowPage.countDown();
+                    try { thread.join(); } catch (InterruptedException e) { throw new AssertionError(e); }
+                };
+            }
         }""",
     "io/github/jstar269/nakagawa/NakagawaHost": """
         class NakagawaHost { static final String TAG = "Nakagawa"; }""",
@@ -7787,11 +7800,12 @@ _APP_UPDATE_STUBS = {
                     PackageInstaller.asks = true;
                     PackageInstaller.answer = Integer.parseInt(mode.substring(7));
                 }
-                Context.refusedPages = mode.equals("permission-one-page") ? 1
+                Context.refusedPages = mode.equals("permission-one-page") || mode.equals("permission-slow") ? 1
                     : mode.equals("permission-no-page") ? 2 : 0;
                 AppUpdate.answerTimeoutMillis = 200;
                 AppUpdate.pageTimeoutMillis = 200;
-                LauncherActivity.busy = mode.equals("permission-busy");
+                if (mode.startsWith("permission-")) LauncherActivity.ui = mode.substring("permission-".length());
+                if (LauncherActivity.ui.equals("slow")) Context.slowPage = new java.util.concurrent.CountDownLatch(1);
                 Method install = AppUpdate.class.getDeclaredMethods()[0];
                 for (Method method : AppUpdate.class.getDeclaredMethods()) {
                     if (method.getName().equals("install")) install = method;
@@ -7894,10 +7908,13 @@ class AndroidAppUpdateTests(unittest.TestCase):
                          "result=4 commits=0 explicit=false abandoned=false pages=0")
 
     def test_a_permission_page_never_opens_late(self) -> None:
-        """Install gave up on a UI thread that was too busy to open the page: when the thread gets
-        to it after all, the page stays closed. The player is doing something else by then."""
-        self.assertEqual(self._install(29, "permission-busy"),
-                         "result=4 commits=0 explicit=false abandoned=false pages=0")
+        """Install gave up on a UI thread that was too busy to open the page, or whose first page
+        was refused only then: no page opens after that. The player is doing something else by
+        then. Nor does one open for a launcher window that has closed."""
+        for ui in ("busy", "slow", "closed"):
+            with self.subTest(ui=ui):
+                self.assertEqual(self._install(29, f"permission-{ui}"),
+                                 "result=4 commits=0 explicit=false abandoned=false pages=0")
 
     def test_a_file_that_is_not_this_app_never_reaches_android(self) -> None:
         """Another app, another certificate, one more signer, or no signature to compare: Install

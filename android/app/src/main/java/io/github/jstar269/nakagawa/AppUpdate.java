@@ -29,6 +29,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -156,12 +157,15 @@ final class AppUpdate {
      * get to it in {@link #pageTimeoutMillis}, the install is reported refused.
      */
     private static boolean openInstallPermission(LauncherActivity launcher, String self) {
+        AtomicBoolean over = new AtomicBoolean();   // nobody waits for the page any more
         FutureTask<Boolean> open = new FutureTask<>(() -> {
             Intent[] pages = {
                 new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + self)),
                 new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES),
             };
             for (Intent page : pages) {
+                // It must not come up later, over what the player does then.
+                if (over.get() || LauncherActivity.current() != launcher) return false;
                 try {
                     launcher.startActivity(page);
                     return true;
@@ -174,18 +178,17 @@ final class AppUpdate {
         launcher.runOnUiThread(open);
         try {
             return open.get(pageTimeoutMillis, TimeUnit.MILLISECONDS);
-        } catch (TimeoutException e) {
-            // The UI thread is busy. The page must not come up later, over what the player does then.
-            open.cancel(false);
+        } catch (TimeoutException e) {   // the UI thread is busy
             Log.i(NakagawaHost.TAG, "UPDATE_INSTALL_PERMISSION_PAGE_TIMEOUT");
             return false;
         } catch (InterruptedException e) {
-            open.cancel(false);
             Thread.currentThread().interrupt();
             return false;
         } catch (ExecutionException e) {
             Log.e(NakagawaHost.TAG, "UPDATE_INSTALL_PERMISSION_PAGE_FAILED", e);
             return false;
+        } finally {
+            over.set(true);
         }
     }
 
