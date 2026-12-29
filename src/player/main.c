@@ -2990,6 +2990,7 @@ typedef struct {
     NkUpdateError error;
     uint64_t ended_ms;           /* on the job's own thread */
     PlayerUpdatePhase before;    /* what a failed check of a launch goes back to */
+    bool went_offline;           /* Go offline ended it, even if that is off again by now */
 } PlayerUpdateJob;
 
 static PlayerUpdateJob *s_update_job;
@@ -3226,7 +3227,7 @@ static void player_update_poll(PlayerApp *app) {
         app->update.phase = PLAYER_UPDATE_DOWNLOADED;
         player_dev_log_add(app, "update", "the download of %s is kept", job->release.tag);
     } else if (!job->ok) {
-        if (nk_offline() && job->kind != PLAYER_UPDATE_JOB_INSTALL) {
+        if ((job->went_offline || nk_offline()) && job->kind != PLAYER_UPDATE_JOB_INSTALL) {
             /* Ended by Go offline: no failure, and the page is as it was before the click, or
                before the check that a game's start began. */
             app->update.phase = player_update_phase_after_go_offline(
@@ -10753,7 +10754,8 @@ static void player_follow_go_offline(PlayerRun *run) {
     player_online_check_shutdown();
     app->online_check.running = false;
     player_app_online_check_reset(app);
-    if (s_update_job && s_update_job->kind != PLAYER_UPDATE_JOB_INSTALL)
+    if (s_update_job && s_update_job->kind != PLAYER_UPDATE_JOB_INSTALL) {
+        s_update_job->went_offline = true;
         player_update_cancel(s_update_job);
     if (app->news_state == NK_NEWS_LOADING) player_news_clear(app);
     if (s_cheat_db_job && s_cheat_db_job->kind != PLAYER_CHEAT_DB_IMPORT)

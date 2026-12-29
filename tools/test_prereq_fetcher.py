@@ -2545,8 +2545,9 @@ def android_network_code(root: Path) -> list[str]:
 
 class TestGoOffline(unittest.TestCase):
     def test_the_switch_ends_what_the_launcher_has_under_way(self) -> None:
-        """What runs when the switch goes on. Most of it is a web request, which package_http_end_all ends;
-        the check of Online play waits for a connection of its own, which only its shutdown ends."""
+        """What runs when the switch goes on. package_http_end_all ends every web request on Windows and
+        does nothing elsewhere, so each job's own cancel ends its request too; the check of Online play
+        waits for a connection of its own, which only its shutdown ends."""
         main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
         follow = main.split("static void player_follow_go_offline(PlayerRun *run) {\n", 1)[1].split("\n}\n", 1)[0]
         turned_on = follow.split("        return;\n    }\n", 1)[1]
@@ -2554,6 +2555,11 @@ class TestGoOffline(unittest.TestCase):
                      "player_update_cancel(s_update_job);", "player_cheat_db_cancel_job(s_cheat_db_job);",
                      "player_app_prereq_cancel(app);", "nk_ach_set_online(run->achievements, false);"):
             self.assertIn(call, turned_on)
+        # An update's request ends for good, and says so though the switch is off again by then.
+        cancel = main.split("static void player_update_cancel(PlayerUpdateJob *job) {\n", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("SDL_SetAtomicInt(&job->cancel, 1);\n    package_http_cancel(job->http.cancel);", cancel)
+        self.assertIn("s_update_job->went_offline = true;\n", turned_on)
+        self.assertIn("if ((job->went_offline || nk_offline()) && job->kind != PLAYER_UPDATE_JOB_INSTALL) {", main)
 
     def test_every_connection_asks_the_one_check_first(self) -> None:
         unchecked: list[str] = []
