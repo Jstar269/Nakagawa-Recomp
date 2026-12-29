@@ -2902,6 +2902,8 @@ static void test_mpeg_ycbcr_modes_2_and_3(void) {
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
         CHECK(guest_mpeg_import(NID_QUERY_YCBCR, M2_DESC, 3u, sizes[i].w, sizes[i].h, M2_INIT) == 0u &&
                   MEM_R32(M2_INIT) == sizes[i].size, "ycbcr-m3: the size matches yc-qsize-m3");
+    CHECK(guest_mpeg_import(NID_QUERY_YCBCR, M2_DESC, 3u, 720u, 272u, M2_INIT) == 0x806101FEu &&
+              MEM_R32(M2_INIT) == 0u, "ycbcr-m3: only the measured height goes with 720");
     ctx->streamWidth = 64u;
     ctx->streamHeight = 64u;
     memset(SR_HOST(M2_BUF), 0xa5, 256u);

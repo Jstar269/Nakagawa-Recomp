@@ -5493,6 +5493,45 @@ static void test_ge_clear_prims(void) {
     expect(aal_px(11, 0) == 0x6F6F6F6Fu && aal_px(9, 1) == 0x2F2F2F2Fu, "clear_prims", "wrong smooth colour");
 }
 
+/* #2808. Rules of the patch code that the public recordings do not tell apart. */
+static void test_patch_points_and_colours(void) {
+    /* Points of two patches, one above the other, added up: the row they share is drawn once. */
+    s_aal_transform = 0;
+    for (int spline = 0; spline < 2; spline++) {
+        aal_begin(0);
+        aal_fill(aal_black, 64);
+        W(0x21, 1u); W(0xE0, 0xFFFFFFu); W(0xE1, 0xFFFFFFu);
+        W(0xDF, 0xAAu);
+        const uint32_t at = s_wide_vc;
+        const int rows = spline ? 5 : 7;
+        for (int j = 0; j < rows; j++)
+            for (int i = 0; i < 4; i++) aal_vtx(0xFF101010u, 0, 0, 10.0f + 10.0f * i, 4.0f + 6.0f * j);
+        W(0x36, 0x0202u); W(0x37, 2u); W(0x01, at & 0x00FFFFFFu);
+        W(spline ? 0x06 : 0x05, (spline ? 15u << 16 : 0u) | (uint32_t)rows << 8 | 4u);
+        aal_end("patch points");
+        unsigned drawn = 0, wrong = 0;
+        for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) {
+            const uint32_t got = aal_px(x, y) & 0xFFFFFFu;
+            drawn += got != 0; wrong += got != 0 && got != 0x101010u;
+        }
+        expect(drawn == 15 && !wrong, "patch points", "a shared point is drawn twice, or one is missing");
+    }
+    /* Colours round up, so a sum of weights a hair above 1 must not raise a constant one. */
+    for (int div = 3; div < 32; div += 4) {
+        aal_begin(0);
+        aal_fill(aal_black, 64);
+        const uint32_t at = s_wide_vc;
+        for (int j = 0; j < 4; j++)
+            for (int i = 0; i < 4; i++) aal_vtx(0xFF64C864u, 0, 0, 10.0f * i, 10.0f * j);
+        W(0x36, (uint32_t)(div << 8 | div)); W(0x37, 0u); W(0x01, at & 0x00FFFFFFu);
+        W(0x05, 0x0404u);
+        aal_end("patch colour");
+        unsigned wrong = 0;
+        for (int y = 0; y < 30; y++) for (int x = 0; x < 30; x++) wrong += (aal_px(x, y) & 0xFFFFFFu) != 0x64C864u;
+        expect(!wrong, "patch colour", "a constant colour changes across a patch");
+    }
+}
+
 /* #6088, unchanged outside PSP-GE-EXACT-008. At pixels 1 and 10 of 12,
  * 8 texels land on 1 and 7. Keep one axis on those ties when moving the other.
  * Set the unused linear filter so the sampled texel still has a number. */
@@ -5562,6 +5601,7 @@ static void test_ge_texel_borders(void) {
     };
     aal_textures();
     test_picture_unchanged();
+    test_patch_points_and_colours();
     for (int mode = 0; mode < 8; mode++) {
         s_aal_transform = mode & 1;
         const int turn = mode & 2, back = mode & 4;

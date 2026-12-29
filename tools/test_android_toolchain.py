@@ -1578,6 +1578,18 @@ class StampTests(unittest.TestCase):
             self.assertTrue(toolchain._done(cfg.build / "rt", cfg.identities()["runtimes"]))
             self.assertTrue((cfg.sysroot / "usr" / "include" / "c++" / "v1" / "vector").is_file())
 
+    def test_the_runtimes_take_the_headers_of_the_compiler_in_use(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            cfg = dataclasses.replace(_config(Path(tmp)), host_prebuilt=Path(tmp) / "llvm.tar.xz")
+            headers = Path("lib") / "clang" / toolchain.CLANG_MAJOR / "include"
+            for folder, text in ((cfg.host_bin.parent, "release"), (cfg.build / "host", "built here")):
+                (folder / headers).mkdir(parents=True)
+                (folder / headers / "stddef.h").write_text(text)
+            with mock.patch.object(toolchain, "_run", side_effect=toolchain.ToolchainError("stop")), \
+                    self.assertRaises(toolchain.ToolchainError):
+                toolchain.stage_runtimes(cfg, cfg.identities())
+            self.assertEqual((cfg.resource / "include" / "stddef.h").read_text(), "release")
+
 
 NOTHING: frozenset[str] = frozenset()
 FROM_PYTHON = frozenset({"python"})

@@ -1578,6 +1578,20 @@ class RuntimeWorkloadRunnerTests(unittest.TestCase):
             } for name, targets in bench.WORKLOADS],
         }
 
+    def test_a_matrix_with_a_sample_or_a_workload_missing_fails(self) -> None:
+        short, fewer = self._matrix(), self._matrix()
+        short["runs"][0]["samples"] = short["runs"][0]["samples"][:2]
+        del fewer["runs"][-1]
+        for matrix, detail in ((short, "incomplete runtime samples"), (fewer, "incomplete workload matrix")):
+            with self.subTest(detail), tempfile.TemporaryDirectory() as temp, \
+                    mock.patch.object(compiler_compare, "_run", self._run_with_matrix(matrix, [])):
+                result = compiler_compare._workload_measurements(
+                    "gcc", "make", sys.executable,
+                    {"CFLAGS": "-O2", "LDFLAGS": "-lm", "RECOMP_CC_IS_CLANG_OVERRIDE": "", "LINKER_SELECTION": ""},
+                    Path(temp) / "perf", Path(temp) / "build", env={})
+                self.assertEqual(result["status"], compiler_compare.GATE_FAIL)
+                self.assertIn(detail, result["detail"])
+
     def test_runtime_matrix_inherits_compiler_flags_and_keeps_workload_times(self) -> None:
         captured: list[dict[str, Any]] = []
         with tempfile.TemporaryDirectory() as temp:
