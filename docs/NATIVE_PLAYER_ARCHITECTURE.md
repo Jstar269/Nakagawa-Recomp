@@ -239,8 +239,12 @@ A game that already has a package is built again only from an image that holds t
 records. They are hashed in full on a worker of `src/player/main.c`, as the first part of the build session
 (`PackageBuildSession.checking_disc`), so Cancel, the queue's Pause and the refusal of a second build are the build's
 own ([#6154](https://github.com/Jstar269/nakagawa-recomp/issues/6154)). When several images share the disc ID, the same
-worker finds the one a **Rebuild all** entry was built from. Its answer names the session, the package variant and the
-image; one that nothing waits for any more starts no build (`player_app_build_disc_check_finish`).
+worker finds the one a **Rebuild all** entry was built from. It checks the chosen image's program and modules against
+the player's decrypted copies. Its answer names the session, package variant and image. A late answer starts no build
+(`player_app_build_disc_check_finish`).
+
+Cancel ends the request at once. If a network drive stops answering, the read still holds the one worker.
+Later rebuilds show **Checking the disc** until the drive answers.
 
 ### Transactional Integrity
 

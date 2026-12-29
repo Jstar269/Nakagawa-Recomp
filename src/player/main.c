@@ -8084,7 +8084,7 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
     snprintf(line, sizeof(line), "Building %s for this device. This can take a while.", what);
     player_prepare_progress(last_fraction, line);
     bool started = player_app_start_package_build(app, index);
-    if (app->build_session.checking_disc) {
+    while (app->build_session.checking_disc) {
         player_app_build_disc_check_run(app);   /* no window to keep drawing */
         started = app->build_session.is_building || app->active_view != VIEW_ERROR;
     }

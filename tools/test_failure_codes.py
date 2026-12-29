@@ -899,7 +899,7 @@ def _additional_player_codes() -> set[str]:
     for function in (
         "player_scan_module_entry", "player_assign_module_host_names",
         "player_scan_disc_modules", "player_check_guest_modules",
-        "player_build_compatibility_preflight_for_game", "player_app_build_package_preflight",
+        "player_build_compatibility_preflight_for_game", "player_package_preflight_for_game",
     ):
         codes |= _c_details(_c_body(source, function, relative), function)
     loader = "package_builder_load_prerequisites"
