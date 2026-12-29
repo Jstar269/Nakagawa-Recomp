@@ -1404,6 +1404,8 @@ def pending_binary_refusal(rel: str, data: bytes | None) -> str | None:
 # Where the maintainer's detailed ledger is, for the local hooks (#6157). It is the variable that
 # ``make provenance-refresh`` and ``make readiness`` already read.
 TRUSTED_LEDGER_ENV = "NK_TRUSTED_LEDGER"
+# The font endings under ``assets/fonts/ui``: the only high-risk endings an admission clears locally.
+ADMITTED_FONT_SUFFIXES = (".ttf", ".otf")
 
 
 def load_admitted_binaries(ledger: Path, repo_root: Path) -> frozenset[tuple[str, str]]:
@@ -1451,16 +1453,22 @@ def _ledger_admits(entry: GitEntry, sha256: str, content_source: str, base: Trus
     """Whether the trusted ledger admits exactly these bytes at this path new to ``base`` (#6157).
 
     Only for a regular file read from the index: a worktree audit reads bytes that may not be the ones
-    a commit or a push carries. A high-risk name, a font included, is never accepted here.
+    a commit or a push carries. A high-risk name is never accepted here, except a font that is one only
+    by its ending: the rest of its path is held to the same list.
     """
     from policy_sync import is_high_risk  # noqa: PLC0415  (only a named ledger needs it)
 
+    name = entry.path
+    for suffix in ADMITTED_FONT_SUFFIXES:
+        if name.endswith(suffix):
+            name = name[:-len(suffix)]
+            break
     return (
         (entry.path, sha256) in base.admitted
         and not base.unavailable
         and content_source == CONTENT_INDEX
         and entry.mode in ("100644", "100755")
-        and not is_high_risk(entry.path)
+        and not is_high_risk(name)
     )
 
 

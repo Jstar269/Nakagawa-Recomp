@@ -4766,12 +4766,28 @@ class AdmittedBinaryTests(_LocalHookFixture):
                     os.environ[publish_audit.TRUSTED_LEDGER_ENV] = value
                 self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA))
 
-    def test_a_high_risk_name_is_refused_although_admitted(self) -> None:
-        path = "assets/fonts/new.otf"
+    def _admit_alone(self, path: str) -> None:
         record = {**self.RECORD, "paths": [path]}
         self._write_ledger({"records": [record]})
         self._admit(path, self.DATA, record)
-        self._assert_not_admitted(path, self._with(path, self.DATA))
+
+    def test_an_admitted_font_passes_with_exactly_its_bytes(self) -> None:
+        for path in ("assets/fonts/ui/new.otf", "assets/fonts/ui/new.ttf"):
+            with self.subTest(path=path):
+                self._admit_alone(path)
+                self.assertEqual(self._with(path, self.DATA), (0, {path: {"BINARY_ADMITTED"}}))
+                self._assert_not_admitted(path, self._with(path, self.DATA[:-1] + b"x"))
+
+    def test_a_high_risk_name_is_refused_although_admitted(self) -> None:
+        for path in (
+            "assets/new.pgf", "assets/new.bin", "assets/new.dat", "assets/new.prx", "assets/new.elf",
+            "assets/new.iso", "assets/token.png",
+            # A font that is high-risk by more than its ending.
+            "x/font/a.ttf", "assets/token.ttf", "assets/keys/a.otf", "oracle/a.ttf", "assets/a.pgf.ttf",
+        ):
+            with self.subTest(path=path):
+                self._admit_alone(path)
+                self._assert_not_admitted(path, self._with(path, self.DATA))
 
     def test_a_path_the_base_has_is_held_to_the_base(self) -> None:
         record = {**self.RECORD, "paths": [self.SHOT]}

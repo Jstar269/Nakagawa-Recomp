@@ -1159,10 +1159,12 @@ newly admitted binary like this:
 2. Set `NK_TRUSTED_LEDGER` to the path of that ledger, outside this repository, then commit and push as usual.
 
 The hook then accepts the file only at the admitted path with the admitted SHA-256, and prints it as
-`BINARY_ADMITTED`. A name in the high-risk list above, a font for example, is still refused until `main` has the file.
-A ledger that is missing, unreadable or malformed, or that has no `policy-deltas-v4/` folder beside it, stops the hook
-with an error. Only `tools/publish_audit.py` with `--admission-pending-base` uses the ledger this way, and a hosted run
-ignores it.
+`BINARY_ADMITTED`. A `.ttf` or `.otf` font is accepted in the same way, but its branch must also carry the refreshed
+profile and public ledger that list it, because a font never counts as awaiting admission. Every other name in the
+high-risk list above is still refused until `main` has the file, and so is a font whose path has another part that
+the list names, such as a `font/` folder or the word `token`. A ledger that is missing, unreadable or malformed, or
+that has no `policy-deltas-v4/` folder beside it, stops the hook with an error. Only `tools/publish_audit.py` with
+`--admission-pending-base` uses the ledger this way, and a hosted run ignores it.
 
 ### V4 policy deltas
 
