@@ -4811,6 +4811,15 @@ class PendingBinaryTests(unittest.TestCase):
         with self.subTest("only the disk copy matches"):
             refused("APPROVED_BINARY_CHANGED", "--worktree")
 
+    def test_the_staged_bytes_are_compared_only_when_the_audit_reads_the_disk(self) -> None:
+        """#6178: the commit hook reads the staged bytes and judges them as they are, so an approved
+        binary may become a file that needs no waiver. An audit that reads the disk copy did not see
+        what is staged, so there the two must be the same bytes."""
+        _, codes = self._local({self.SHOT: b"The picture is gone.\n"}, [])
+        self.assertNotIn(self.SHOT, codes)
+        code, codes = self._audit_index("--worktree")
+        self.assertEqual((code, codes.get(self.SHOT)), (1, {"APPROVED_BINARY_CHANGED"}))
+
     def test_a_re_pinned_replacement_of_an_approved_png_is_refused_locally(self) -> None:
         code, codes = self._local({self.SHOT: self.OTHER_PNG},
                                   [self._component(self.SHOT, self.OTHER_PNG)])
