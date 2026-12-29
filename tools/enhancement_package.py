@@ -924,7 +924,8 @@ def validate_package(data: Any) -> dict[str, Any]:
         if not GAME_VERSION_RE.match(game_ver):
             fail("game_version", f"game_version {quoted(game_ver)} does not match required pattern")
         if ace_hook and not DISC_VERSION_RE.fullmatch(game_ver):
-            fail("game_version", "An Ace hook must name the exact SFO DISC_VERSION")
+            fail("game_version", "An Ace package must give the exact version of the disc, such as 1.01 "
+                                 "(DISC_VERSION in the disc's PARAM.SFO).")
 
         # Validate executable_sha256
         exe_sha = data["executable_sha256"]
@@ -2687,7 +2688,7 @@ def _validate_published_package(data: dict[str, Any]) -> dict[str, Any]:
     declaration = validate_package({k: v for k, v in data.items() if k not in PUBLISHED_KEYS})
     ace_hook = declaration["category"] == "guest_memory_code_hook" and "ace_parts" in declaration
     if ace_hook and declaration["game_version"] != data["disc_version"]:
-        fail("disc_version", "An Ace hook's disc_version must match game_version")
+        fail("disc_version", "disc_version and game_version must be the same in an Ace package.")
     if is_file_patch_package(declaration):
         fail("data_files", "a package of file patches has no published form yet (section 9.6.1)")
     if "executable_sha256" not in declaration:

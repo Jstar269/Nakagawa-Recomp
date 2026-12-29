@@ -11425,6 +11425,10 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
         for changes in ({"disc_version": "1.01"}, {"site_map": {}}):
             with self.subTest(fields=list(changes)), self.assertRaises(EnhancementPackageError):
                 validate_package({**published, **changes})
+        with self.assertRaisesRegex(EnhancementPackageError, "disc_version and game_version must be the same in an Ace"):
+            validate_package({**published, "disc_version": "1.01"})
+        with self.assertRaisesRegex(EnhancementPackageError, r"such as 1\.01 \(DISC_VERSION in the disc's PARAM\.SFO\)\."):
+            validate_package({**pkg, "game_version": "latest"})
         shadows = self._publish(self._stock_rate(load=False))
         with self.assertRaisesRegex(EnhancementPackageError, "no site uses"):
             validate_package(dict(shadows, site_map=self.symbols()))
