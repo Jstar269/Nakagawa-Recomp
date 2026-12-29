@@ -3898,10 +3898,9 @@ static void test_discovery_loss(void) {
           "a reset costs a read and leaves the invitation open");
     CHECK(nk_lan_discovery_start(&find, net, false, 0), "another player looks for the room");
     CHECK(nk_lan_discovery_tick(&find, 0, NULL, NULL), "another player asks");
-    host.fail_send_for_test = true;
-    CHECK(nk_lan_discovery_tick(&host, 2, "Tennis", "Sam") && host.open,
+    host.fail_sends_for_test = 2u;   /* an answer is tried twice */
+    CHECK(nk_lan_discovery_tick(&host, 2, "Tennis", "Sam") && host.open && !host.fail_sends_for_test,
           "one failed reply leaves the invitation open");
-    host.fail_send_for_test = false;
     find.recv_error_for_test = refused;
     CHECK(nk_lan_discovery_tick(&find, 3, NULL, NULL) && !find.count && find.reads == 1,
           "a refusal costs a read and leaves the search open");
@@ -3914,12 +3913,11 @@ static void test_discovery_loss(void) {
     to.sin_addr.s_addr = htonl(LOOPBACK_IP);
     to.sin_port = htons(27314);
     for (unsigned i = 0; i < 10; i++) {
-        host.fail_send_for_test = i != 4;
+        host.fail_sends_for_test = i == 4 ? 1u : 2u;   /* the second try of the fifth answer gets out */
         CHECK(sendto((TSock)find.fd, "NKQ1", 4, 0, (struct sockaddr *)&to, sizeof to) == 4, "ask again");
         CHECK(nk_lan_discovery_tick(&host, 2000u + i, "Tennis", "Sam") == (i < 9) && host.open == (i < 9),
               "one answer that gets out keeps the room, five in a row that don't end it (question %u)", i);
     }
-    host.fail_send_for_test = false;
     CHECK(nk_lan_discovery_start(&host, net, true, 3000), "show the room again");
 
     nk_offline_force_for_test(true);
@@ -3928,7 +3926,7 @@ static void test_discovery_loss(void) {
     nk_offline_force_for_test(false);
     nk_lan_discovery_close(&host);
     CHECK(nk_lan_discovery_start(&find, net, false, 0), "start a new search");
-    find.fail_send_for_test = true;
+    find.fail_sends_for_test = 1u;
     CHECK(!nk_lan_discovery_tick(&find, 0, NULL, NULL) && !find.open, "report a failed broadcast");
     nk_lan_discovery_close(&find);
 }

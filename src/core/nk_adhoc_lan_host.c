@@ -538,7 +538,10 @@ static bool discovery_send(NkLanDiscovery *d, uint32_t ip, const char *data, int
     to.sin_family = AF_INET;
     to.sin_port = htons(d->hosting ? FIND_PORT : ROOM_PORT);
 #ifdef NK_LAN_HOST_TEST_HOOKS
-    if (d->fail_send_for_test) return false;
+    if (d->fail_sends_for_test) {
+        d->fail_sends_for_test--;
+        return false;
+    }
 #endif
     to.sin_addr.s_addr = htonl(ip);
     return !nk_offline() && sendto((HostSock)d->fd, data, size, 0,

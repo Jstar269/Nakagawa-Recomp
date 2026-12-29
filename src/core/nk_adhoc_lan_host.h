@@ -189,7 +189,7 @@ typedef struct NkLanDiscovery {
     struct { char address[16], label[68]; } rooms[8];
 #ifdef NK_LAN_HOST_TEST_HOOKS
     int recv_error_for_test;
-    bool fail_send_for_test;
+    unsigned fail_sends_for_test;   /* this many of the next sends fail */
 #endif
 } NkLanDiscovery;
 

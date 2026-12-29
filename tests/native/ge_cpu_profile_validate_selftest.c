@@ -2998,7 +2998,8 @@ static void test_ge_wide_fill(void) {
 enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16, SM_MASK = 32, SM_TRI = 64, SM_XFORM = 128, SM_SHOWN = 256,
        SM_LOW = 512, SM_SMALL = 1024, SM_OTHER = 2048, SM_TEST = 4096, SM_LINE = 8192,
        SM_TALL = 16384, SM_PICTURE = 32768, SM_BAR = 65536, SM_TILE = 131072,
-       SM_POINT = 1 << 18, SM_COPY = 1 << 19, SM_NAN = 1 << 20, SM_OFF = 1 << 21, SM_HIGH = 1 << 22, SM_MIP = 1 << 23 };
+       SM_POINT = 1 << 18, SM_COPY = 1 << 19, SM_NAN = 1 << 20, SM_OFF = 1 << 21, SM_HIGH = 1 << 22, SM_MIP = 1 << 23,
+       SM_ROW = 1 << 24, SM_COLUMN = 1 << 25 };
 typedef struct { float x0, x1; int s0, s1; uint32_t c; int mode; } WideStrip;   /* s0..s1: its clip columns */
 typedef struct { const char *name; uint32_t left, right; int n; WideStrip s[8]; } WideStripCase;
 static const WideStripCase k_wide_strip_cases[] = {
@@ -3126,6 +3127,10 @@ static const WideStripCase k_wide_strip_cases[] = {
     { "one textured whole-screen sprite",
       0u, 0u, 1, {
       { 0.0f, 480.0f, 0, 479, STRIP_C, SM_TEX } } },
+    { "a texture 128 texels wide and 4 high", 0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_TEX | SM_ROW } } },
+    { "a texture 4 texels wide and 128 high", 0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_TEX | SM_COLUMN } } },
     { "a panel over the left edge, full height",
       0u, 0u, 1, {
       { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },
@@ -3287,7 +3292,8 @@ static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, 
                 for (int j = 0; j < 128 * 128; j++) ((uint32_t *)SR_HOST(tex))[j] = STRIP_C;
             W(0xA0, tex & 0xFFFFFFu);
             W(0xA8, ((tex >> 8) & 0xFF0000u) | ((s[i].mode & SM_SMALL) ? 4u : 128u));
-            W(0xB8, (s[i].mode & SM_SMALL) ? 0x202u : 0x707u);
+            W(0xB8, (s[i].mode & SM_SMALL) ? 0x202u : (s[i].mode & SM_ROW) ? 0x207u :
+                    (s[i].mode & SM_COLUMN) ? 0x702u : 0x707u);
             W(0xC2, (s[i].mode & SM_MIP) ? 1u << 16 : 0u); W(0xC3, 3u);
             W(0xC6, (s[i].mode & SM_MIP) ? 4u : 0u); W(0xC7, 0u);
             W(0xA1, tex & 0xFFFFFFu); W(0xA9, ((tex >> 8) & 0xFF0000u) | 4u); W(0xB9, 0x101u);
