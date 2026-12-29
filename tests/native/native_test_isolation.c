@@ -47,8 +47,7 @@
 #include <string.h>
 
 #if defined(_WIN32) || defined(_WIN64)
-#include <windows.h>
-#include <wchar.h>
+#include "nk_win32_path.h"
 #else
 #include <dirent.h>
 #include <fcntl.h>
@@ -208,9 +207,10 @@ static bool remove_test_tree_wide(const WCHAR *dir) {
 
 bool native_test_remove_tree(const char *path) {
     if (!path || !*path) return false;
+    /* The long form: a test may leave folders deeper than Windows' usual limit (#6040). */
     WCHAR wide[NATIVE_TEST_PATH_MAX];
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
-                            (int)(sizeof(wide) / sizeof(wide[0]))) <= 0) {
+    const size_t cap = sizeof(wide) / sizeof(wide[0]);
+    if (!nk_win32_path(path, wide, cap) || !nk_win32_extend(wide, cap, true)) {
         fprintf(stderr,
                 "NATIVE_TEST_ERROR: native_test_remove_tree failed to convert path '%s' to UTF-16 (error %lu)\n",
                 path, (unsigned long)GetLastError());
