@@ -891,7 +891,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REMOVE_SAVES_UNITS_MORE_FORMAT "and %lu more"
 #define NK_UI_EN_REMOVE_SAVES_UNCLAIMED_FORMAT "The shared Memory Stick also holds %lu saves that belong " "to no game in your library."
 #define NK_UI_EN_REMOVE_SAVES_RECORD_MISSING_FORMAT "The file nakagawa-saves.json is missing from your saves. Put it back, or copy the whole saves folder again. It belongs in this folder: %s"
-#define NK_UI_EN_REMOVE_SAVES_UNSURE_FORMAT "Saves on the shared Memory Stick with no known game: %lu. Some may be this game's."
+#define NK_UI_EN_REMOVE_SAVES_UNSURE_FORMAT "Saves on the shared Memory Stick with no known game: %lu. Look there for missing saves."
 #define NK_UI_EN_REMOVE_SAVES_LEFT_OUT_FORMAT "%sSkipped on the shared Memory Stick: %s."
 #define NK_UI_EN_REMOVE_SAVES_LEFT_OUT_MORE_FORMAT "%sSkipped on the shared Memory Stick: %s and %lu more."
 #define NK_UI_EN_REMOVE_SAVES_UNCLAIMED_ONE "The shared Memory Stick also holds 1 save that belongs to no game in your library."
