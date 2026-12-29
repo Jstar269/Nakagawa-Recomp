@@ -8661,6 +8661,20 @@ class AndroidBundledDemoTests(unittest.TestCase):
     cmake = (ANDROID / "app" / "CMakeLists.txt").read_text(encoding="utf-8")
     docs = (ROOT / "docs" / "ANDROID_DEVELOPMENT.md").read_text(encoding="utf-8")
 
+    def test_the_reviewer_exports_an_importable_showcase_disc(self) -> None:
+        # player_game_takes_android_package excludes the bundled showcase IDs.
+        from nk_core.synthetic_disc_ids import SYNTHETIC_TEST_DISC_IDS
+
+        guide = self.docs.partition("## Try the free showcase demo")[2].partition("\n## ")[0]
+        match = re.search(r"build-package (TEST\d{5}) --target android --android-apk", guide)
+        self.assertIsNotNone(match)
+        assert match is not None
+        disc = match.group(1)
+        self.assertIn(disc, SYNTHETIC_TEST_DISC_IDS)
+        self.assertNotIn(disc, self._demo_discs().values())
+        self.assertIn(f'"{disc}.iso", "{disc}"', guide)
+        self.assertIn(f"{disc}.nkandroid", guide)
+
     def test_native_build_maps_host_paths_before_creating_targets(self) -> None:
         """ELF stripping leaves source locations in diagnostic strings."""
         before_dependencies = self.cmake.split('add_subdirectory("${NK_SDL3_DIR}"', 1)[0]

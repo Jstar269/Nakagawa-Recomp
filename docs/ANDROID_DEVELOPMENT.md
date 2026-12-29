@@ -133,6 +133,39 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
      folder that contains `PARAM.SFO`. A real PSP doesn't read these files, so don't copy them over the saves on
      your PSP's Memory Stick ([Saves and a real PSP](SETUP.md#install-update-and-uninstall-windows)).
 
+## Try the free showcase demo
+
+F-Droid reviewers can try the [3D showcase](SHOWCASE.md) without a commercial game or firmware.
+On a Linux PC with [PSPDEV](SETUP.md#linux-headless-showcase), the desktop player and the
+[Android build tools](#build-the-package-on-the-pc-experimental), run this from the checkout.
+Use a separate test disc ID because the app reserves `TEST00007` for the bundled demo and
+doesn't accept an imported package for it.
+
+```bash
+python tests/fixtures/showcase/showcase.py build-prx --out-dir build/review
+PYTHONPATH=tests/fixtures/showcase python - <<'PY'
+from pathlib import Path
+import showcase
+
+out = Path("build/review")
+scene = showcase.DEMOS[0]
+showcase.write_iso(out / "TEST80006.iso", "TEST80006", scene["display_name"],
+                   showcase.make_icon_png(scene["palette"]), (out / "showcase_scene_app.prx").read_bytes(),
+                   (out / showcase.PSPSDK_LICENSE_NAME).read_bytes())
+PY
+```
+
+1. Add `build/review/TEST80006.iso` to the PC player's library. Expect **Not tested yet** for this test ID.
+   Replace `app.apk` with the path to the arm64 APK you installed on the device and run
+   `python tools/nk_cli.py build-package TEST80006 --target android --android-apk app.apk`.
+2. Find `exports/android/TEST80006/TEST80006.nkandroid` in the PC's Nakagawa data folder.
+   Copy that file and the ISO from step 1 to Downloads on the device over USB. In the app, select
+   **Choose a disc image**, pick the ISO and choose **Add to library**.
+3. On the game's page, select **Choose exported file**, pick the `.nkandroid` file you built, confirm
+   **Add** and choose **Import and play**.
+4. Look for a lit, checkered cube turning on a dark background. Move the stick to turn it, press
+   **Cross** for a tone and **Start** to exit. This import route still needs a device check.
+
 ## What runs where
 
 - **The launcher** is the player (`src/player/`), built as `libmain.so` and started by
