@@ -1724,7 +1724,11 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   It takes the matcher's pairs and cut flags. It turns each basis along the shortest arc, changes scale and
   position linearly and mixes the active bones and texture matrix the same way. It mixes one view and one
   projection (by entry for the projection) for the frame. More than half the paired 3D draws must agree on
-  both cameras. Other views, cuts, missing pairs, clears, 2D draws and unsafe matrices stay unmixed.
+  both cameras; it counts the draws of the frame's first 32 cameras. Other views, cuts, missing pairs, clears,
+  2D draws and unsafe matrices stay unmixed.
+  A world, bone or texture matrix that stays the same and is finite keeps its exact bytes, even with shear
+  or reflection. The draw can still follow the camera. A refused draw keeps all of B's matrices, including
+  its view, except at the start of a paired draw where it gets A's matrices.
   - The caller supplies each object's diameter in world units from its geometry. Unknown size holds the draw.
     Use the smaller of the two diameters. Allow 16 diameters of travel for a fast ball, or four times the
     lower median world step of draws sharing the camera if larger. Use the median only with at least three steps

@@ -292,7 +292,7 @@ ace-selftest:
 # frame cut, plus matrix interpolation (#1272) on synthetic scene records.
 native-core-tests: motion-match-selftest
 motion-match-selftest:
-	$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt \
+	$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt -DGE_INTERP_SELFTEST \
 		-o $(BUILD_DIR)/motion_match_selftest$(EXE_EXT) tests/native/motion_match_selftest.c \
 		src/rt/motion_match.c src/rt/ge_interp.c -lm
 	$(BUILD_DIR)/motion_match_selftest$(EXE_EXT)

@@ -1,14 +1,25 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
-/* Host matrix interpolation (#1272). Camera agreement and guarding a draw's
- * own movement follow ideas from TeamGDB/Yakumo, frame_interpolation
- * at 14f14d2ae33c1066c7ec445b781f5eadab26787d. No code imported. */
+/* Host matrix interpolation (#1272), written for this project. The files
+ * frame_interpolation.cpp and .hpp of TeamGDB/Yakumo (MIT, at
+ * 14f14d2ae33c1066c7ec445b781f5eadab26787d) were read for it. Two ideas follow
+ * them: one camera for the frame, the one most draws share, and a limit on how
+ * far a draw may move on its own. No line was imported. */
 #include "ge_interp.h"
 
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef GE_INTERP_SELFTEST
+extern uint64_t ge_interp_steps;
+extern void *ge_interp_alloc(size_t bytes);
+#define COUNT_STEP() (ge_interp_steps++)
+#else
+#define COUNT_STEP() ((void)0)
+#define ge_interp_alloc malloc
+#endif
 
 int ge_interp_capture(GeInterpDraw *out, const GeSceneRecord *rec, float diameter) {
     if (!out || !rec || rec->version != GE_SCENE_RECORD_VERSION || rec->size < sizeof *rec ||
@@ -70,14 +81,23 @@ static int split(const float *m, double *scale, double *q) {
     return 1;
 }
 
-static int affine(const float *a, const float *b, double t, float *out) {
+static int affine(const float *a, const float *b, double t, float *out, int view) {
     double sa[3], sb[3], u[4], v[4], q[4];
-    if (!split(a, sa, u)) return 0;
     if (!memcmp(a, b, 12 * sizeof *a)) {
+        /* A fixed object can follow the camera even with a sheared basis. */
+        if (view && !split(a, sa, u)) return 0;
+        for (int k = 0; k < 12; k++)
+            if (!isfinite(a[k])) return 0;
         memcpy(out, a, 12 * sizeof *a);
         return 1;
     }
-    if (!split(b, sb, v)) return 0;
+    if (!split(a, sa, u) || !split(b, sb, v)) return 0;
+    if (!memcmp(a, b, 9 * sizeof *a)) {
+        /* A pan leaves the basis alone, including signed zeros. */
+        memcpy(out, a, 9 * sizeof *a);
+        for (int i = 9; i < 12; i++) out[i] = (float)linear(a[i], b[i], t);
+        return 1;
+    }
     double dot = 0;
     for (int i = 0; i < 4; i++) dot += u[i] * v[i];
     /* Shortest arc. Normalising below also handles coincident rotations. */
@@ -115,11 +135,13 @@ static int projection(const float *p) {
 }
 
 static int same_camera(const GeInterpDraw *x, const GeInterpDraw *y) {
+    COUNT_STEP();
     return !memcmp(x->m.view, y->m.view, sizeof x->m.view) &&
            !memcmp(x->m.proj, y->m.proj, sizeof x->m.proj);
 }
 
 static double travel(const GeInterpDraw *x, const GeInterpDraw *y) {
+    COUNT_STEP();
     double d2 = 0;
     for (int k = 9; k < 12; k++) {
         double d = (double)y->m.world[k] - x->m.world[k];
@@ -129,6 +151,7 @@ static double travel(const GeInterpDraw *x, const GeInterpDraw *y) {
 }
 
 static int compare_step(const void *a, const void *b) {
+    COUNT_STEP();
     double x = *(const double *)a, y = *(const double *)b;
     return (x > y) - (x < y);
 }
@@ -138,11 +161,15 @@ static int mix_object(const GeInterpDraw *x, const GeInterpDraw *y, double media
     double limit = fmin(64 * size, fmax(16 * size, 4 * median));
     if (!(size > 0 && travel(x, y) <= limit) || x->weights != y->weights ||
         x->weights > GE_SCENE_MAX_WEIGHTS || x->texgen != y->texgen) return 0;
-    if (!affine(x->m.world, y->m.world, t, m->world)) return 0;
+    if (!affine(x->m.world, y->m.world, t, m->world, 0)) return 0;
     for (uint32_t k = 0; k < x->weights * 12; k += 12)
-        if (!affine(x->m.bone + k, y->m.bone + k, t, m->bone + k)) return 0;
-    return !x->texgen || affine(x->m.tgen, y->m.tgen, t, m->tgen);
+        if (!affine(x->m.bone + k, y->m.bone + k, t, m->bone + k, 0)) return 0;
+    return !x->texgen || affine(x->m.tgen, y->m.tgen, t, m->tgen, 0);
 }
+
+/* Cameras counted in one frame. A draw whose camera comes later than so many
+ * others isn't counted for it, which keeps the work linear. */
+enum { MAX_CAMERAS = 32 };
 
 int ge_interp(const GeInterpDraw *a, uint32_t na, const GeInterpDraw *b, uint32_t nb,
               const int32_t *pair_a, const MotionMatchResult *match, float t, GeInterpResult *out) {
@@ -150,39 +177,45 @@ int ge_interp(const GeInterpDraw *a, uint32_t na, const GeInterpDraw *b, uint32_
         na > MOTION_MATCH_MAX_PRIMS || nb > MOTION_MATCH_MAX_PRIMS ||
         (na && !a) || (nb && (!b || !pair_a || !out))) return 0;
 
-    /* Vote on the two cameras together. Verify the majority before using it. */
-    const GeInterpDraw *ca = NULL, *cb = NULL;
-    uint32_t votes = 0, eligible = 0;
+    /* How many draws use each camera, which is its matrices in both frames. */
+    struct { const GeInterpDraw *a, *b; uint32_t draws; } camera[MAX_CAMERAS];
+    uint32_t cameras = 0, most = 0, eligible = 0;
     for (uint32_t j = 0; j < nb; j++) {
         int32_t i = pair_a[j];
         if (i < -1 || i >= (int32_t)na) return 0;
         if (i < 0 || a[i].skip || b[j].skip) continue;
         eligible++;
-        if (!votes) {
-            ca = &a[i];
-            cb = &b[j];
+        uint32_t c = 0;
+        while (c < cameras && !(same_camera(camera[c].a, &a[i]) && same_camera(camera[c].b, &b[j]))) c++;
+        if (c == MAX_CAMERAS) continue;
+        if (c == cameras) {
+            camera[c].a = &a[i];
+            camera[c].b = &b[j];
+            camera[c].draws = 0;
+            cameras++;
         }
-        if (same_camera(ca, &a[i]) && same_camera(cb, &b[j])) votes++;
-        else votes--;
+        camera[c].draws++;
+        if (camera[c].draws > camera[most].draws) most = c;
     }
 
+    const GeInterpDraw *ca = cameras ? camera[most].a : NULL, *cb = cameras ? camera[most].b : NULL;
     float view[12], proj[16];
-    int mix = votes && !(match->flags & (MOTION_MATCH_CUT | MOTION_MATCH_NO_PREVIOUS)) &&
-              affine(ca->m.view, cb->m.view, t, view) && projection(ca->m.proj) && projection(cb->m.proj);
+    int mix = cameras && camera[most].draws > eligible / 2 &&
+              !(match->flags & (MOTION_MATCH_CUT | MOTION_MATCH_NO_PREVIOUS)) &&
+              affine(ca->m.view, cb->m.view, t, view, 1) && projection(ca->m.proj) && projection(cb->m.proj);
     double median = 0;
     if (mix) {
         for (int k = 0; k < 16; k++) proj[k] = (float)linear(ca->m.proj[k], cb->m.proj[k], t);
-        double *steps = malloc(eligible * sizeof *steps);
+        double *steps = ge_interp_alloc(eligible * sizeof *steps);
         if (!steps) return 0;
-        uint32_t agree = 0, n = 0;
+        uint32_t n = 0;
         for (uint32_t j = 0; j < nb; j++) {
             int32_t i = pair_a[j];
             if (i < 0 || a[i].skip || b[j].skip || !same_camera(ca, &a[i]) || !same_camera(cb, &b[j])) continue;
-            agree++;
             double step = travel(&a[i], &b[j]);
             if (isfinite(step)) steps[n++] = step;
         }
-        mix = agree > eligible / 2 && projection(proj);
+        mix = projection(proj);
         if (n >= 3) {
             qsort(steps, n, sizeof *steps, compare_step);
             median = steps[(n - 1) / 2];
