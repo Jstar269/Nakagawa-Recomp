@@ -16,6 +16,7 @@ Tests fail-closed boundaries:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
 import copy
 import decimal
@@ -5096,25 +5097,68 @@ class TestEnhancementRateComparison(unittest.TestCase):
         self.assertEqual(rc, 1, text)
         self.assertGreater(data["report"]["unresolved"], 0)
 
+    @staticmethod
+    def _rolls(hz: int, rolls_at: Callable[[float], int]) -> dict[str, Any]:
+        """240 s of a generator that rolls rolls_at(second) times in an update, and "wait", whether that is not 1."""
+        a, c = 214013, 2531011
+        seeds, second = [7], [0]
+        for n in range(240 * hz + hz):
+            x, rolls = seeds[-1], rolls_at(n / hz)
+            for _ in range(rolls):
+                x = (a * x + c) & 0xFFFFFFFF
+            seeds.append(x)
+            second.append(int(rolls != 1))
+        return {"seed": lambda n, v: str(seeds[n]), "wait": lambda n, v: str(second[n])}
+
+    ROLLS = "lcg:seed:214013:2531011=2"
+
+    def test_a_package_is_not_excused_by_its_own_bursts(self) -> None:
+        """#1732: a fault that comes in one burst makes the enhanced run uneven, and that is no excuse."""
+        stock = self._rolls(30, lambda t: 1)
+        burst = self._rolls(60, lambda t: 41 if 100 <= t < 105 else 1)
+        rc, text, data = self._run(stock, burst, "--event", self.ROLLS, seconds=240)
+        ev = data["report"]["phases"][0]["events"][0]
+        self.assertEqual((rc, ev["verdict"], ev["spread"]), (1, "FAIL", 1.0), text)
+        self.assertGreater(ev["ratio"], 3.5)
+        rc, text, _ = self._run(stock, burst, "--event", self.ROLLS, "--phase", "wait", seconds=240)
+        self.assertEqual(rc, 1, text)
+
+    def test_a_package_that_rolls_twice_as_often_never_passes(self) -> None:
+        """#1732: the rolls come in eight waits, or only in the first half. For the waits the wider interval
+        holds the expected ratio even when the package doubles every roll."""
+        def waits(rolls: int) -> Callable[[float], int]:
+            return lambda t: rolls * (t % 30 < 2)
+
+        def first_half(rolls: int) -> Callable[[float], int]:
+            return lambda t: rolls * (t < 120)
+
+        for rolls_at, expected in ((waits, (2, "NOT_JUDGED")), (first_half, (1, "FAIL"))):
+            with self.subTest(rolls_at.__name__):
+                stock = self._rolls(30, rolls_at(1))
+                rc, text, data = self._run(stock, self._rolls(60, rolls_at(2)), "--event", self.ROLLS, seconds=240)
+                self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["verdict"]), expected, text)
+                rc, text, _ = self._run(stock, self._rolls(60, rolls_at(1)), "--event", self.ROLLS, seconds=240)
+                self.assertEqual(rc, 0, text)
+
+    def test_the_spread_weighs_both_runs_over_blocks_of_game_time(self) -> None:
+        # The stock run's own 3, and 1 + 2 * (3 - 1) = 5 for the enhanced run: (3 * 400 + 5 * 100) / 500.
+        self.assertAlmostEqual(enhancement_package.compare_event_rate(100, 240, 400, 240, 2.0, 3.0)["spread"], 3.4)
+        rolls = [self._rolls(hz, lambda t: 1) for hz in (30, 60)]
+        _, _, data = self._run(rolls[0], rolls[1], "--event", self.ROLLS, seconds=240)
+        for side in ("stock", "enhanced"):
+            self.assertEqual(len(data[side]["phases"]["all"]["blocks"][self.ROLLS]), 24, side)
+
     def test_rolls_that_come_in_stretches_are_not_independent_events(self) -> None:
         # One roll per update, and a second one in every update of a wait. The package keeps both; only the waits of
         # this run are longer, because the scripted player pressed later. As independent events, the counts would put
         # the expected ratio of 2 outside the 99 % interval.
-        a, c = 214013, 2531011
-
-        def rolls(hz: int, waits: tuple[tuple[int, float], ...], per_update: int = 1) -> Any:
-            seeds = [7]
-            for n in range(240 * hz + hz):
-                x = seeds[-1]
-                for _ in range(per_update + any(s <= n / hz < s + length for s, length in waits)):
-                    x = (a * x + c) & 0xFFFFFFFF
-                seeds.append(x)
-            return {"seed": lambda n, v: str(seeds[n])}
+        def rolls(hz: int, waits: tuple[tuple[int, float], ...], per_update: int = 1) -> dict[str, Any]:
+            return self._rolls(hz, lambda t: per_update + any(s <= t < s + length for s, length in waits))
 
         starts = (10, 35, 60, 85, 110, 135, 160, 185)
         stock = rolls(30, tuple(zip(starts, (2.0, 0.5, 3.0, 1.0, 0.6, 2.4, 0.7, 0.3), strict=True)))
         waits = tuple(zip(starts, (3.0, 0.6, 5.5, 2.0, 1.8, 2.9, 1.2, 4.0), strict=True))
-        event = ("--event", f"lcg:seed:{a}:{c}=2")
+        event = ("--event", self.ROLLS)
         rc, text, data = self._run(stock, rolls(60, waits), *event, seconds=240)
         ev = data["report"]["phases"][0]["events"][0]
         self.assertEqual((rc, ev["verdict"]), (0, "PASS"), text)
@@ -10234,11 +10278,11 @@ class _AcePartsFixture(unittest.TestCase):
             disc_id="ULUS99998", disc_version="1.00", read_words_fn=read_words, read_data_fn=read_data)
         return published
 
-    def _codegen_with_hook(self, tmp: Path, offset: int, site_id: str,
-                           pkg: dict[str, Any] | None = None) -> tuple[int, str, dict[str, str]]:
-        """Codegen with the load package (or `pkg`) and a code-hook package whose clip_x_widen site is
-        the jal at synth_loader+offset (contract section 9.9)."""
-        hook = {
+    def _codegen_with_hook(self, tmp: Path, offset: int, site_id: str, pkg: dict[str, Any] | None = None,
+                           hook: dict[str, Any] | None = None) -> tuple[int, str, dict[str, str]]:
+        """Codegen with the load package (or `pkg`) and a code-hook package (or `hook`) whose
+        clip_x_widen site is the jal at synth_loader+offset (contract section 9.9)."""
+        hook = hook or {
             "schema_version": 1, "id": "synth.widen.clip", "display_name": "Synthetic clip widen",
             "version": "1.0.0", "category": "guest_memory_code_hook", "target_title_id": "synthetic-allegrex-v1",
             "game_version": "1.00", "executable_sha256": hashlib.sha256(self.elf).hexdigest(),
@@ -11305,6 +11349,11 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
             select("1.00")
             with self.assertRaisesRegex(nk_cli.PackageBuildError, "other_revision"):
                 select("1.01")
+            # A private package has no disc_version. Its game_version is as exact without culling sites.
+            path.write_text(json.dumps(self._stock_rate(load=False)), encoding="utf-8")
+            select("1.00")
+            with self.assertRaisesRegex(nk_cli.PackageBuildError, "other_revision"):
+                select("1.01")
 
     def test_stock_rate_refusals(self) -> None:
         pkg = self._stock_rate(clip=True)
@@ -11338,6 +11387,12 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
             self.assertEqual(rc, 1, log)
             self.assertIn("at most one", log)
             self.assertFalse(files)
+        for second in (self._stock_rate(clip=True), self._stock_rate(load=False, clip=True)):
+            with self.subTest(second=list(second["ace_parts"])), tempfile.TemporaryDirectory() as folder:
+                rc, log, files = self._codegen_with_hook(Path(folder), 24, "SECOND", hook=second)
+                self.assertEqual(rc, 1, log)
+                self.assertIn(f"its ace_parts ({', '.join(sorted(second['ace_parts']))}) work only", log)
+                self.assertFalse(files)
 
     def test_stock_rate_schema(self) -> None:
         try:
@@ -11354,6 +11409,9 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
                         dict(pkg, ace_parts={"other": {}}), dict(shadows, update_boundary=pkg["update_boundary"]),
                         dict(shadows, ace_parts=pkg["ace_parts"]), dict(shadows, sites=self.package()["sites"])):
             self.assertFalse(checker.is_valid(invalid), invalid)
+        for name, field in (("target_title_id", "*"), ("data_sites", [{}]), ("data_files", [{}])):
+            errors = [list(e.absolute_path) or e.validator for e in checker.iter_errors(dict(pkg, **{name: field}))]
+            self.assertTrue(errors, name)
         checker.validate(self._publish(shadows))
         self.assertFalse(checker.is_valid(dict(self._publish(self.shadow_package()), site_map={})))
         self.assertFalse(checker.is_valid(dict(self._publish(pkg), site_map={})))

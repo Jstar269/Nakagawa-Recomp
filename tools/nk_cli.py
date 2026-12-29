@@ -3903,7 +3903,8 @@ def _planner_package_args(enhancement_package_path: Path | None, code_hook_packa
 
 
 def _check_hook_revision(package: Mapping[str, Any], disc_version: str | None) -> None:
-    if (package["category"] == "guest_memory_code_hook" and package.get("sites")
+    if (package["category"] == "guest_memory_code_hook"
+            and (package.get("sites") or "ace_parts" in package)
             and package["game_version"] != disc_version):
         raise PackageBuildError(
             f"Ace package refused (other_revision): {package['id']} needs disc version "

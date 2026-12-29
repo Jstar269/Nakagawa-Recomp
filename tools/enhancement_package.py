@@ -6404,7 +6404,7 @@ def rate_spread(blocks: Mapping[int, Sequence[int]]) -> float:
 
 
 def compare_event_rate(n_stock: int, t_stock: float, n_enh: int, t_enh: float, ratio: float,
-                       spread_stock: float = 1.0, spread_enh: float = 1.0) -> dict[str, Any]:
+                       spread_stock: float = 1.0) -> dict[str, Any]:
     """Compare two event counts over game time against an expected rate ratio.
 
     Given both counts, the enhanced share of the events is binomial with p = R*t2 / (t1 + R*t2) for
@@ -6412,30 +6412,44 @@ def compare_event_rate(n_stock: int, t_stock: float, n_enh: int, t_enh: float, r
     PASS when the expected ratio lies inside it, FAIL when it does not, and NOT_JUDGED with fewer
     than RATE_MIN_EVENTS events or no game time on one side: a rare event is not a pass.
 
-    Events that come in bursts say less than as many independent ones. ``spread_stock`` and
-    ``spread_enh`` (rate_spread) give the variance of each count in units of the count; the interval
-    and the minimum take the two counts as that many times fewer events.
+    Events that come in bursts say less than as many independent ones. ``spread_stock`` (rate_spread
+    of the stock run) gives the variance of its count in units of the count. The same bursts with
+    ``ratio`` times the events exceed 1 by ``ratio`` times as much, and the enhanced run is allowed
+    that and no more: where it is less even, the package may be the cause (#1732). The interval and
+    the minimum take the two counts as that many times fewer events. When only this wider interval
+    holds the expected ratio, it must stay clear of half and twice that ratio. One that reaches them
+    could not have found a rate that wrong, so the event is NOT_JUDGED.
     """
     total: float = n_stock + n_enh
+    spread_enh = 1 + ratio * (spread_stock - 1)
     spread = ((spread_stock * n_enh + spread_enh * n_stock) / total if n_stock and n_enh
               else max(spread_stock, spread_enh))
     result: dict[str, Any] = {"stock": n_stock, "enhanced": n_enh, "expected_ratio": ratio, "spread": spread}
-    total /= spread
-    if total < RATE_MIN_EVENTS or t_stock <= 0 or t_enh <= 0:
+    if total / spread < RATE_MIN_EVENTS or t_stock <= 0 or t_enh <= 0:
         result.update(verdict="NOT_JUDGED", ratio=None, low=None, high=None)
         return result
-    p = n_enh / (n_stock + n_enh)
+    p = n_enh / total
     z2 = RATE_Z * RATE_Z
-    centre = (p + z2 / (2 * total)) / (1 + z2 / total)
-    half = RATE_Z * math.sqrt(p * (1 - p) / total + z2 / (4 * total * total)) / (1 + z2 / total)
     scale = t_stock / t_enh
 
     def to_ratio(share: float) -> float:
         return math.inf if share >= 1.0 else share / (1.0 - share) * scale
 
-    low, high = to_ratio(max(0.0, centre - half)), to_ratio(min(1.0, centre + half))
+    def interval(events: float) -> tuple[float, float]:
+        centre = (p + z2 / (2 * events)) / (1 + z2 / events)
+        half = RATE_Z * math.sqrt(p * (1 - p) / events + z2 / (4 * events * events)) / (1 + z2 / events)
+        return to_ratio(max(0.0, centre - half)), to_ratio(min(1.0, centre + half))
+
+    low, high = interval(total / spread)
+    plain_low, plain_high = interval(total)
+    if not low <= ratio <= high:
+        verdict = "FAIL"
+    elif plain_low <= ratio <= plain_high or ratio / 2 < low <= high < ratio * 2:
+        verdict = "PASS"
+    else:
+        verdict = "NOT_JUDGED"
     measured = (n_enh / t_enh) / (n_stock / t_stock) if n_stock else math.inf
-    result.update(ratio=measured, low=low, high=high, verdict="PASS" if low <= ratio <= high else "FAIL")
+    result.update(ratio=measured, low=low, high=high, verdict=verdict)
     return result
 
 
@@ -6493,8 +6507,7 @@ def compare_rates(stock: Mapping[str, Any], enhanced: Mapping[str, Any],
             spec = ev["spec"]
             cmp = compare_event_rate(s["events"][spec] if s else 0, s["event_game_seconds"][spec] if s else 0.0,
                                      e["events"][spec] if e else 0, e["event_game_seconds"][spec] if e else 0.0,
-                                     ev["ratio"], rate_spread(s["blocks"][spec]) if s else 1.0,
-                                     rate_spread(e["blocks"][spec]) if e else 1.0)
+                                     ev["ratio"], rate_spread(s["blocks"][spec]) if s else 1.0)
             cmp["event"] = spec
             cmp["unresolved"] = (s["unresolved"][spec] if s else 0) + (e["unresolved"][spec] if e else 0)
             entry["events"].append(cmp)
