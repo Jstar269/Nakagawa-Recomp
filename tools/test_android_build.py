@@ -6801,6 +6801,7 @@ _HTTPS_GET_PROBE = """package io.github.jstar269.nakagawa;
 import java.io.*;
 import java.net.*;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 
 public final class HttpsGetProbe {
     static final List<String> log = Collections.synchronizedList(new ArrayList<>());
@@ -6831,6 +6832,7 @@ public final class HttpsGetProbe {
         @Override public boolean usingProxy() { return false; }
         @Override public void setRequestProperty(String key, String value) { log.add("header " + key + "=" + value); }
         @Override public int getResponseCode() throws IOException {
+            log.add("getResponseCode");
             log.add("follow=" + getInstanceFollowRedirects() + " cache=" + getUseCaches()
                     + " connect=" + getConnectTimeout() + " read=" + getReadTimeout()
                     + " method=" + getRequestMethod());
@@ -6853,14 +6855,18 @@ public final class HttpsGetProbe {
     }
 
     public static void main(String[] args) throws Exception {
-        // args: url status location length body failConnect failRead readSize
+        // args: url status location length body failConnect failRead readSize closeEarly
         int[] opened = {0};
+        boolean closeEarly = args[8].equals("1");
+        CompletableFuture<HttpsGet> request = new CompletableFuture<>();
         HttpsGet get = HttpsGet.open(args[0], "NakagawaRecomp/Test", url -> {
             opened[0]++;
+            if (closeEarly) request.join().close();
             return new Fake(url, Integer.parseInt(args[1]), args[2].isEmpty() ? null : args[2],
                             Long.parseLong(args[3]), args[4].getBytes("UTF-8"),
                             args[5].equals("1"), args[6].equals("1"));
         });
+        request.complete(get);
         boolean answered = get != null && get.answered(10000) && get.status != HttpsGet.NO_ANSWER;
         System.out.println("opened=" + opened[0]);
         if (!answered) {
@@ -6873,7 +6879,7 @@ public final class HttpsGetProbe {
             for (int n; (n = get.read(buffer, size, 10000)) > 0; ) text.append(new String(buffer, 0, n, "UTF-8")).append('|');
             System.out.println("read=" + text + " last=" + get.read(buffer, size, 10000));
         }
-        if (get != null) get.close();
+        if (get != null && !closeEarly) get.close();
         ended();
         for (String line : log) System.out.println(line);
     }
@@ -7211,10 +7217,20 @@ static int g_refuse;
 #include "nk_platform_posix.c"
 #undef syscall
 
-/* probe <refuse 0|1> <lines> <every n-th line is an event>: a title's output through the pump. */
+/* probe <refuse 0|1> <lines> <every n-th line is an event> [probe]: a title's output through the pump. */
 int main(int argc, char **argv) {
-    (void)argc;
     g_refuse = atoi(argv[1]);
+    if (argc == 5 && strcmp(argv[4], "probe") == 0) {
+        /* Try the same folder before the pump runs. Use the host's own flags and call. */
+        const char *path = getenv("NK_ANDROID_LOG_FILE");
+        int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+        char block[4096] = {1};
+        if (fd < 0 || write(fd, block, sizeof block) != sizeof block) return 3;
+        int rc = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, sizeof block);
+        int error = errno;
+        if (close(fd) || unlink(path)) return 4;
+        if (rc != 0) return error == EOPNOTSUPP || error == ENOSYS || error == EPERM ? 77 : 5;
+    }
     const long lines = atol(argv[2]), every = atol(argv[3]);
     if (!nk_platform_host_startup("nakagawa-title")) return 2;
     for (long i = 0; i < lines; ++i) {
@@ -7265,18 +7281,20 @@ class AndroidRunLogBoundTests(unittest.TestCase):
                         str(core / "nk_shared_helpers.c"), "-Wl,--gc-sections", "-pthread", "-ldl", "-lm",
                         "-o", str(cls.probe)], check=True, timeout=300)
 
-    def _run(self, *arguments: int) -> tuple[bytes, int, str]:
+    def _run(self, *arguments: int, punch: bool = False) -> tuple[bytes, int, str]:
         """The run log's bytes, what it takes on the disk, and the system log's warnings."""
         with tempfile.TemporaryDirectory(prefix="nk-run-log-", dir=self.probe.parent) as folder:
             log, system = Path(folder) / "player-boot-1-1.events", Path(folder) / "system.log"
             environment = {**os.environ, "NK_ANDROID_LOG_FILE": str(log), "NK_ANDROID_APP_DIR": folder,
                            "PROBE_SYSTEM_LOG": str(system)}
-            ran = subprocess.run([str(self.probe), *map(str, arguments)], env=environment, check=False,
-                                 capture_output=True, timeout=120)
+            command = [str(self.probe), *map(str, arguments)]
+            if punch:
+                command.append("probe")
+            ran = subprocess.run(command, env=environment, check=False, capture_output=True, timeout=120)
+            if punch and ran.returncode == 77:
+                self.skipTest("this file system gives no blocks back")
             self.assertEqual(ran.returncode, 0, ran.stderr)
             said = system.read_text(encoding="utf-8") if system.exists() else ""
-            if not arguments[0] and "NK_RUN_LOG_STOPPED" in said:
-                self.skipTest("this file system gives no blocks back")
             return log.read_bytes(), log.stat().st_blocks * 512, said
 
     @staticmethod
@@ -7305,7 +7323,7 @@ class AndroidRunLogBoundTests(unittest.TestCase):
 
     def test_a_long_run_gives_its_middle_back_but_no_event(self) -> None:
         whole = self._whole(1000000, 4001)
-        data, on_disk, said = self._run(0, 1000000, 4001)
+        data, on_disk, said = self._run(0, 1000000, 4001, punch=True)
         self.assertEqual(said, "")
         # Offsets stay what they were: the launcher reads this file by offset while it grows.
         self.assertEqual(len(data), len(whole))
@@ -7321,7 +7339,7 @@ class AndroidRunLogBoundTests(unittest.TestCase):
             self.assertTrue(block == whole[at:at + 4096] or not block.strip(b"\0"), at)
 
     def test_a_flood_of_events_is_bounded_too(self) -> None:
-        data, on_disk, said = self._run(0, 1000000, 20)
+        data, on_disk, said = self._run(0, 1000000, 20, punch=True)
         self.assertEqual(len(data), len(self._whole(1000000, 20)))
         self.assertLess(on_disk, 23 << 20)
         self.assertEqual(said.count("NK_RUN_LOG_EVENTS_DROPPED"), 1)
@@ -7372,9 +7390,10 @@ class AndroidHttpsGetTests(unittest.TestCase):
 
     def _get(self, url: str, status: int = 200, location: str = "", length: int = -1,
              body: str = "", fail_connect: bool = False, fail_read: bool = False,
-             read_size: int = 8) -> list[str]:
+             read_size: int = 8, close_early: bool = False) -> list[str]:
         run = subprocess.run([*self.java, url, str(status), location, str(length), body,
-                              "1" if fail_connect else "0", "1" if fail_read else "0", str(read_size)],
+                              "1" if fail_connect else "0", "1" if fail_read else "0", str(read_size),
+                              "1" if close_early else "0"],
                              check=True, capture_output=True, text=True, timeout=120)
         return run.stdout.splitlines()
 
@@ -7389,6 +7408,13 @@ class AndroidHttpsGetTests(unittest.TestCase):
         self.assertEqual([line for line in out if line.startswith("header ")],
                          ["header User-Agent=NakagawaRecomp/Test", "header Accept-Encoding=identity"])
         self.assertEqual(out[-1], "disconnect")
+
+    def test_closed_before_send(self) -> None:
+        out = self._get("https://api.github.com/r", close_early=True)
+        self.assertIn("opened=1", out)
+        self.assertNotIn("getResponseCode", out)
+        self.assertIn("answer=none", out)
+        self.assertIn("disconnect", out)
 
     def test_a_redirect_comes_back_with_its_location(self) -> None:
         out = self._get("https://github.com/x/y/releases/download/v1/a.apk", status=302,
