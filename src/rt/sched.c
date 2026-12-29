@@ -5952,6 +5952,24 @@ static void sched_state_walk_thread(SrStateIo *io, TCB *t) {
     SR_STATE_FIELD(io, t->active_wait);
 }
 
+/* The record that a thread's call goes on with, once it runs again, is there and its own
+ * (sched_finish_parked_wait_block; of a call that is in no block, SR_PARK_VPL_GRANTED, its words name it). */
+static int sched_state_wait_ok(const TCB *t) {
+    SrWaitHandle handle = t->active_wait;
+    if (t->started && t->state != TH_DORMANT) {   /* one that was ended in its wait keeps park_wait */
+        const int wait = t->park_wait;
+        if (wait == SR_PARK_VPL_GRANTED) {
+            if (handle) return 0;
+            handle = t->park_words[1];
+        }
+        if (!handle && (wait == SR_PARK_JOIN || wait == SR_PARK_PIPE || wait == SR_PARK_VPL || wait == SR_PARK_VPL_GRANTED ||
+                        wait == SR_PARK_VOLATILE || wait == SR_PARK_MUTEX || wait == SR_PARK_TLSPL))
+            return 0;
+    }
+    const WaitInvocation *w = handle ? sched_wait_find(handle) : NULL;
+    return !handle || (w && w->owner == t);
+}
+
 /* The wait records, in list order: a thread that ends completes its waiters in that order. */
 static void sched_state_walk_waits(SrStateIo *io) {
     uint32_t count = 0u;
@@ -5999,8 +6017,7 @@ static void sched_state_walk_waits(SrStateIo *io) {
         link = &w->next;
     }
     for (int i = 0; i < s_ntcb && !io->failed; i++)
-        if (s_tcb[i].active_wait && !sched_wait_find(s_tcb[i].active_wait))
-            sr_state_fail(io, "a thread waits in a record that is not there");
+        if (!sched_state_wait_ok(&s_tcb[i])) sr_state_fail(io, "a thread waits in a record that is not there");
 }
 
 void sched_state_walk(SrStateIo *io) {

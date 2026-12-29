@@ -2427,26 +2427,14 @@ static int atrac_state_ok(const Atrac *v, int window, int decoder) {
     if (decoder != 0 && decoder != (int)ATRAC_CODEC_AT3PLUS && decoder != (int)ATRAC_CODEC_AT3) return 0;
     if (v->channels < 0 || v->channels > 8) return 0;
     if (v->at3Primed != 0 && v->at3Primed != 1) return 0;   /* the frames that SetData has decoded */
+    /* The decoder is the track's: the calls that set a track replace another one (atrac_ensure_decoder), and a
+     * decode counts by the track in buffers of the decoder's size. */
+    if (decoder && (v->codecType != v->dec_codec_type || v->channels != v->dec_channels ||
+                    v->bytesPerFrame != (uint32_t)v->dec_align))
+        return 0;
     return decoder ? v->dec_codec_type == (uint32_t)decoder && v->dec_channels >= 1 && v->dec_channels <= 8 &&
                          v->dec_align > 0 && v->dec_align <= 0x10000 && v->host_frame_cap == v->dec_align
                    : v->host_frame_cap == 0;
-}
-
-/* The decoder a loaded track had, made anew from its configuration; the history follows. The track may
- * have a new configuration already: the decoder is then replaced at its next use, as it would have been. */
-static int atrac_state_make_decoder(Atrac *a, const Atrac *v) {
-    a->codecType = v->dec_codec_type;
-    a->channels = v->dec_channels;
-    a->bytesPerFrame = (uint32_t)v->dec_align;
-    memcpy(a->at3Extradata, v->dec_at3_extradata, sizeof a->at3Extradata);
-    atrac_ensure_decoder(a);
-    const int made = atrac_decoder_ready(a);
-    a->codecType = v->codecType;
-    a->channels = v->channels;
-    a->bytesPerFrame = v->bytesPerFrame;
-    memcpy(a->at3Extradata, v->at3Extradata, sizeof a->at3Extradata);
-    memcpy(a->dec_at3_extradata, v->dec_at3_extradata, sizeof a->dec_at3_extradata);
-    return made;
 }
 
 static void atrac_track_state_walk(SrStateIo *io, Atrac *a) {
@@ -2473,8 +2461,8 @@ static void atrac_track_state_walk(SrStateIo *io, Atrac *a) {
         atrac_release_decoder(a);
         v.streamWindow = window ? (uint8_t *)malloc(v.streamWindowSize) : NULL;
         *a = v;
-        if ((window && !a->streamWindow) ||
-            (decoder && !atrac_state_make_decoder(a, &v))) {
+        if (decoder) atrac_ensure_decoder(a);   /* made anew from the track; its history follows */
+        if ((window && !a->streamWindow) || (decoder && !atrac_decoder_ready(a))) {
             sr_state_fail(io, "ATRAC ID %u: its decoder cannot be made", (unsigned)(a - s_atrac));
             return;
         }
@@ -2521,6 +2509,29 @@ int sr_hle_test_atrac_pointers_loaded(void) {
         atrac_track_state_walk(&loaded, &s_atrac[7]);
         taken += !loaded.failed;
         free(saved.out);
+    }
+    s_atrac[7] = before;
+    return taken;
+}
+/* How many of three changed records a load takes: a mono track's with another codec, a second channel or a
+ * larger frame than its decoder was made for. -1: not even the unchanged one. */
+int sr_hle_test_atrac_misfits_loaded(void) {
+    static const size_t at[] = {offsetof(Atrac, codecType), offsetof(Atrac, channels), offsetof(Atrac, bytesPerFrame)};
+    enum { CHANGES = sizeof at / sizeof at[0] };
+    const Atrac before = s_atrac[7];
+    int taken = 0;
+    for (size_t i = 0; i <= CHANGES; i++) {
+        SrStateIo saved = {0};
+        s_atrac[7] = (Atrac){.codecType = ATRAC_CODEC_AT3PLUS, .channels = 1, .bytesPerFrame = 0x178u};
+        atrac_ensure_decoder(&s_atrac[7]);
+        atrac_track_state_walk(&saved, &s_atrac[7]);
+        if (i < CHANGES) saved.out[at[i]]++;   /* the record comes first; ATRAC3 is the next codec */
+        SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+        atrac_track_state_walk(&loaded, &s_atrac[7]);
+        if (i < CHANGES) taken += !loaded.failed;
+        else if (loaded.failed) taken = -1;
+        free(saved.out);
+        atrac_release_decoder(&s_atrac[7]);
     }
     s_atrac[7] = before;
     return taken;
