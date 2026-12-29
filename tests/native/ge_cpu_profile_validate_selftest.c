@@ -5459,6 +5459,62 @@ static void test_ge_clear_prims(void) {
     expect(aal_px(11, 0) == 0x6F6F6F6Fu && aal_px(9, 1) == 0x2F2F2F2Fu, "clear_prims", "wrong smooth colour");
 }
 
+/* #6088, unchanged outside PSP-GE-EXACT-008. At pixels 1 and 10 of 12,
+ * 8 texels land on 1 and 7. Keep one axis on those ties when moving the other.
+ * Set the unused linear filter so the sampled texel still has a number. */
+static void test_picture_unchanged(void) {
+    enum { MAG, MINIFY, MIP, REGION, X, Y, U, V, TURN, SKEW_X, SKEW_Y, SKEW_U, SKEW_V, FLAT_U, FLAT_V };
+    static const char *const names[] = {
+        "mag", "min", "mip", "region", "x", "y", "u", "v", "turn", "skew-x", "skew-y", "skew-u", "skew-v",
+        "flat-u", "flat-v"
+    };
+    /* Through lists always supply rw = 1. Exercise the guard at its own boundary. */
+    GeState g = {0};
+    GeVtx a = { .rw = 1 }, b = a, c = a;
+    b.x = c.y = 12;
+    b.u = c.v = 8;
+    c.rw = 0.5f;
+    const int accepted = ge_picture_triangle(&g, &a, &b, &c) || ge_picture_triangle(&g, &b, &c, &a) ||
+                         ge_picture_triangle(&g, &c, &a, &b);
+    s_aal_transform = 0;
+    expect(!accepted, "picture unchanged", "accepted rw = 0.5");
+    for (int k = MAG; k <= FLAT_V; k++) {
+        const int t = k == MAG ? 16 : 8, start = k == REGION ? 4 : 0;
+        const unsigned filter = k == MAG ? 0x100 : k == MINIFY ? 1 : k == MIP ? 4 : 0;
+        aal_begin(0);
+        memset(SR_HOST(AAL_FB), 0, 64 * 32 * 4);
+        aal_texture(AAL_COORD, 9, 9, filter, 3);
+        W(0x9D, 0x040040); W(0xD5, (31 << 10) | 63); W(0x15, start);
+        W(0xA1, AAL_COORD & 0xFFFFFFu); W(0xA9, 0x090200); W(0xB9, 0x808);
+        W(0xC2, k == MIP ? 1 << 16 : 0); W(0xC8, 1);
+        for (int mirror = 0; mirror < 2; mirror++) {
+            const uint32_t at = s_wide_vc;
+            for (int i = 0; i < 4; i++) {
+                const int r = i & 1, d = i >> 1;
+                const float x = 8 + 24 * mirror + 12 * r + (k == X ? 0.25f : k == SKEW_X ? d : 0);
+                const float y = 8 + 12 * d + (k == Y ? 0.25f : k == SKEW_Y ? r : 0);
+                const int col = mirror ^ (k == TURN ? d : r), row = mirror ^ (k == TURN ? 1 - r : d);
+                const float u = 32 + (k == FLAT_U ? 0 : t * col) + (k == U ? 0.25f : k == SKEW_U ? d : 0);
+                const float v = 32 + (k == FLAT_V ? 0 : t * row) + (k == V ? 0.25f : k == SKEW_V ? r : 0);
+                aal_vtx(0, u, v, x, y);
+            }
+            prim(4, 4, at);
+        }
+        aal_end("picture unchanged");
+        for (int mirror = 0; mirror < 2; mirror++) for (int j = 0; j < 2; j++) {
+            const int x = 9 + 24 * mirror + 9 * j - start, y = 9 + 9 * j;
+            const unsigned n = 32 + (mirror ^ j ? 7 : 1) * (t / 8);
+            const unsigned u = k == FLAT_U ? 32 : n - ((k == X || k == SKEW_X) && !mirror);
+            const unsigned v = k == FLAT_V ? 32 : k == TURN ? 72 - n : n - ((k == Y || k == SKEW_Y) && !mirror);
+            const uint32_t got = MEM_R32(AAL_FB + (64 * y + x) * 4) & 0xFFFFFFu;
+            if (got != (u | (v << 8))) {
+                fprintf(stderr, "picture unchanged %s (%d,%d): %06x want (%u,%u)\n", names[k], x, y, got, u, v);
+                expect(0, "picture unchanged", "wrong texel");
+            }
+        }
+    }
+}
+
 /* PSP-3000 6.61, boot 452, ge-exact-prims (#6088). Read both axes, including turned sprites. */
 static void test_ge_texel_borders(void) {
     static const struct { int texels, width, forward[30], mirror[30]; } cases[] = {
@@ -5471,6 +5527,7 @@ static void test_ge_texel_borders(void) {
         {8, 4, {1,3,5,7}, {7,5,3,1}},
     };
     aal_textures();
+    test_picture_unchanged();
     for (int mode = 0; mode < 8; mode++) {
         s_aal_transform = mode & 1;
         const int turn = mode & 2, back = mode & 4;

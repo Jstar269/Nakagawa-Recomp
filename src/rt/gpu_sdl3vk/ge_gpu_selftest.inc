@@ -2543,6 +2543,126 @@ static int seam_picture(uint32_t *dev, uint32_t base, size_t bytes, int shape, i
     return !bad;
 }
 
+/* #6175. Use sprite-scaled's numbered texture. The triangles sample black.
+ * Across the middle of each sprite, count 1.5 texels per pixel, even after a join.
+ * PSP-GE-FAMILY-003 gives the 1x coverage. The joins above 1x are host behaviour. */
+static int seam_textures(uint32_t *dev, uint32_t base, size_t bytes) {
+    enum { FLUSH, GAP, OTHER, CULL, SWAP, TURN, DOWN, SIDE, BEFORE, CULL_QUAD };
+    static const struct {
+        const char *name;
+        int kind;
+        float edge, tip, lo, hi, from, to;  /* triangle edge and tip, triangle span, sprite span */
+        float first, end;                  /* expected sprite coverage above 1x */
+    } cases[] = {
+        { "flush",     FLUSH, 24.5, 28, 16, 24, 16, 24, 16, 24 },
+        { "gap",       GAP,   24.5, 28, 16, 24, 16, 24, 16, 24 },
+        { "new image", OTHER, 24.5, 28, 16, 24, 16, 24, 16, 24 },
+        { "cull",      CULL,  24.5, 28, 16, 24, 16, 24, 16, 24 },
+        { "right",     SIDE,  24.5, 28, 16, 24, 16, 24, 16, 24.5 },
+        { "swapped",   SWAP,  24.5, 28, 16, 24, 16, 24, 16, 24.5 },
+        { "turned",    TURN,  24.5, 28, 16, 24, 16, 24, 16, 24.5 },
+        { "bottom",    DOWN,  24.5, 28, 16, 24, 16, 24, 16, 24.5 },
+        { "left",      SIDE,  16.625, 12, 16, 24, 16, 24, 16.625, 24 },
+        { "short lo",  SIDE,  24.5, 28, 16, 24, 15.75, 24, 16, 24 },
+        { "short hi",  SIDE,  24.5, 28, 16, 24, 16, 24.25, 16, 24 },
+        { "quad lo",   SIDE,  24.5, 28, 16.25, 24, 16.25, 24, 16, 24 },
+        { "quad hi",   SIDE,  24.5, 28, 16, 23.75, 16, 23.75, 16, 24 },
+        { "keep hi",   BEFORE,  24.625, 28, 16, 24, 16, 24, 16, 25 },
+        { "keep lo",   BEFORE,  16.375, 12, 16, 24, 16, 24, 16, 24 },
+        { "tip x",     SIDE,  24.5, 24.5625, 16, 24, 16, 24, 16, 24 },
+        { "tip y",     DOWN,  24.375, 24.5, 16, 24, 16, 24, 16, 24 },
+        { "tip left",  SIDE,  16.625, 16.5625, 16, 24, 16, 24, 17, 24 },
+        { "cull quad", CULL_QUAD, 24.5, 28, 16, 24, 16, 24, 16, 24 },
+    };
+    const int count = (int)(sizeof cases / sizeof cases[0]), s = s_scale;
+    coherence_reset_targets();
+    memset(SR_HOST(base), 0, bytes);
+    sr_gpu_vram_dirty(base, (uint32_t)bytes);
+    const uint32_t other = COH_SAMPLE_TEX + 1024;
+    for (unsigned i = 0; i < 256; i++) MEM_W32(other + i * 4, 0xff000000u | (i << 8));
+    sr_gpu_vram_dirty(other, 1024);
+    s_ge->tex_enable = 1;
+    s_ge->blend_enable = 0;
+    for (int k = 0; k < count; k++) {
+        const int kind = cases[k].kind, down = kind == DOWN;
+        const float off = 20 * k, edge = cases[k].edge;
+        const float left = edge < 20 ? edge : 16, right = edge < 20 ? 24 : edge;
+        GeVtx p = seam_vertex(left, cases[k].from, 1), q = seam_vertex(right, cases[k].to, 1);
+        GeVtx a = seam_vertex(edge, cases[k].lo, 1), b = seam_vertex(edge, cases[k].hi, 1);
+        GeVtx c = seam_vertex(cases[k].tip, 20, 1);
+        p.u = 1 + (left - 16) * 1.5f; q.u = 1 + (right - 16) * 1.5f;
+        p.v = q.v = 5;
+        if (kind == TURN) { p.y = 24; q.y = 16; }
+        if (down || kind == TURN) {
+            p.v = p.u; q.v = q.u; p.u = q.u = 5;
+        }
+        GeVtx *v[] = { &p, &q, &a, &b, &c };
+        for (int i = 0; i < 5; i++) {
+            if (down) { float x = v[i]->x; v[i]->x = v[i]->y; v[i]->y = x; }
+            v[i]->x += off;
+        }
+        s_ge->tex_addr = COH_SAMPLE_TEX;
+        s_ge->cull_enable = kind == CULL || kind == CULL_QUAD;
+        ge_state_note_external_write();
+        /* Reuse the same six vertex slots after a flush. The integer sprite
+         * skips sprite_neighbours, leaving the old next index unchanged. */
+        if (kind == FLUSH) {
+            if (!hook_sprite(&p, &q, 0) || !submit_pending()) return 0;
+            q.x = 24; q.u = 13;
+        }
+        /* Sprites disable culling, so they cannot share a batch with culled
+         * triangles. Test the guard directly on a quad of two such triangles.
+         * Offer it the same corners as a sprite, then a back-facing neighbour. */
+        if (kind == CULL_QUAD) {
+            const float xs[] = { p.x, q.x }, ys[] = { p.y, q.y };
+            q.x = off + 24; q.u = 13;
+            GeVtx r = q, t = p;
+            r.y = p.y; t.y = q.y;
+            if (!hook_tri(&p, &r, &t, 0) || !hook_tri(&r, &q, &t, 0)) return 0;
+            if (!s_nbatch || s_batch[s_nbatch - 1].count < 6) return 0;
+            if (s > 1) sprite_neighbours(s_nverts - 6, xs, ys);
+            if (!hook_tri(&a, &b, &c, 0)) return 0;
+            continue;
+        }
+        const int before = kind == SWAP || kind == BEFORE;
+        if (before && !hook_tri(&a, &b, &c, 0)) return 0;
+        if (!(kind == SWAP ? hook_sprite(&q, &p, 0) : hook_sprite(&p, &q, 0))) return 0;
+        if (kind == GAP) {
+            GeVtx r = p, t = q;
+            r.y += 16; t.y += 16; t.x = off + 24;
+            if (!hook_sprite(&r, &t, 0)) return 0;
+        }
+        if (kind == OTHER) {
+            s_ge->tex_addr = other;
+            ge_state_note_external_write();
+        }
+        if (!before && !hook_tri(&a, &b, &c, 0)) return 0;
+    }
+    if (!s_cur || !submit_pending() ||
+        !coherence_read_device(s_cur->img, VK_IMAGE_ASPECT_COLOR_BIT, &s_cur->layout,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 4u, dev)) return 0;
+    int bad = 0;
+    for (int k = 0; k < count; k++) {
+        const int down = cases[k].kind == DOWN;
+        const float lo = cases[k].first, hi = cases[k].end;
+        for (int i = 16 * s; i < 25 * s; i++) {
+            const int x = 20 * k * s + (down ? 20 * s : i), y = down ? i : 20 * s;
+            const float at = (i + 0.5f) / s;
+            const float sample = fminf(fmaxf(at, ceilf(lo - 0.5f) + 0.5f), ceilf(hi - 0.5f) - 0.5f);
+            const unsigned n = (unsigned)(1 + (sample - 16) * 1.5f);
+            const unsigned texel = down || cases[k].kind == TURN ? 5 + (n << 8) : n + (5 << 8);
+            const unsigned want = at >= lo && at < hi ? 16 * texel : 0;
+            const unsigned got = dev[(size_t)y * SCL_W + x] & 0xFFFFFFu;
+            if (got != want) {
+                fprintf(stderr, "texture seam %s %dx (%d,%d): %06x want %06x\n", cases[k].name, s, x, y, got, want);
+                bad++;
+                break;
+            }
+        }
+    }
+    return !bad;
+}
+
 static int seam_pictures(uint32_t base, size_t bytes) {
     uint32_t *dev = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);
     if (!dev) return 0;
@@ -2559,6 +2679,7 @@ static int seam_pictures(uint32_t base, size_t bytes) {
             if (!seam_picture(dev, base, bytes, shape, order, (float)s_scale)) bad++;
             if (s_scale == 2 && shape == SEAM_RING && !seam_picture(dev, base, bytes, shape, order, 2.5f)) bad++;
         }
+    if (!seam_textures(dev, base, bytes)) bad++;
     *s_ge = saved;
     ge_state_note_external_write();
     free(dev);
@@ -9358,6 +9479,103 @@ static int pri_clear(uint32_t base, uint8_t *out) {
     return 1;
 }
 
+/* #6088, unchanged outside PSP-GE-EXACT-008. At pixels 1 and 10 of 12,
+ * 8 texels land on 1 and 7. Keep one axis on those ties when moving the other.
+ * Set the unused linear filter so the sampled texel still has a number. */
+static int pri_picture_unchanged(uint32_t base) {
+    enum { MAG, MINIFY, MIP, REGION, X, Y, U, V, TURN, SKEW_X, SKEW_Y, SKEW_U, SKEW_V, FLAT_U, FLAT_V };
+    static const char *const names[] = {
+        "mag", "min", "mip", "region", "x", "y", "u", "v", "turn", "skew-x", "skew-y", "skew-u", "skew-v",
+        "flat-u", "flat-v"
+    };
+    /* Through lists always supply rw = 1. Exercise the guard at its own boundary. */
+    GeState g = {0};
+    GeVtx a = { .rw = 1 }, b = a, c = a;
+    b.x = c.y = 12;
+    b.u = c.v = 8;
+    c.rw = 0.5f;
+    const int accepted = ge_picture_triangle(&g, &a, &b, &c) || ge_picture_triangle(&g, &b, &c, &a) ||
+                         ge_picture_triangle(&g, &c, &a, &b);
+    if (accepted) {
+        fprintf(stderr, "picture unchanged: accepted rw = 0.5\n");
+        return 0;
+    }
+    /* hook_tri also excludes a region start at tri_uvq. */
+    c.rw = 1;
+    g.fbw = 64; g.fbfmt = 3; g.region_start = 4;
+    if (ge_picture_triangle(&g, &a, &b, &c)) {
+        fprintf(stderr, "picture unchanged: accepted region start\n");
+        return 0;
+    }
+    uint32_t *tex = (uint32_t *)SR_HOST(CTP_TEX);
+    for (unsigned i = 0; i < 4096; i++) tex[i] = (i & 63u) | (i >> 6) << 8;
+    const GeGpuFbDescriptor desc = { .addr = base, .format = 3, .stride = 64, .width = 64, .height = 32 };
+    int ok = 1;
+    for (int k = MAG; k <= FLAT_V; k++) {
+        const int t = k == MAG ? 16 : 8, start = k == REGION ? 4 : 0;
+        const unsigned filter = k == MAG ? 0x100 : k == MINIFY ? 1 : k == MIP ? 4 : 0;
+        PriList p;
+        pri_begin(&p, base, 0);
+        StpList *l = &p.l;
+        stp_emit(l, 0x9D, 0x040040); stp_emit(l, 0xD5, (31 << 10) | 63); stp_emit(l, 0x15, start);
+        stp_emit(l, 0xA0, CTP_TEX & 0xFFFFFFu); stp_emit(l, 0xA8, 0x080040); stp_emit(l, 0xB8, 0x606);
+        stp_emit(l, 0xA1, CTP_TEX & 0xFFFFFFu); stp_emit(l, 0xA9, 0x080040); stp_emit(l, 0xB9, 0x505);
+        stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, k == MIP ? 1 << 16 : 0); stp_emit(l, 0xC3, 3);
+        stp_emit(l, 0xC6, filter); stp_emit(l, 0xC7, 0x101); stp_emit(l, 0xC8, 1);
+        stp_emit(l, 0xC9, 3); stp_emit(l, 0xCB, 0); stp_emit(l, 0x1E, 1);
+        for (int mirror = 0; mirror < 2; mirror++) {
+            const uint32_t at = p.vaddr;
+            for (int i = 0; i < 4; i++) {
+                const int r = i & 1, d = i >> 1;
+                const float x = 8 + 24 * mirror + 12 * r + (k == X ? 0.25f : k == SKEW_X ? d : 0);
+                const float y = 8 + 12 * d + (k == Y ? 0.25f : k == SKEW_Y ? r : 0);
+                const int col = mirror ^ (k == TURN ? d : r), row = mirror ^ (k == TURN ? 1 - r : d);
+                const float u = 32 + (k == FLAT_U ? 0 : t * col) + (k == U ? 0.25f : k == SKEW_U ? d : 0);
+                const float v = 32 + (k == FLAT_V ? 0 : t * row) + (k == V ? 0.25f : k == SKEW_V ? r : 0);
+                pri_vtx(&p, 0, u, v, x, y);
+            }
+            pri_prim(&p, 4, 4, at);
+        }
+        stp_end(l);
+        uint32_t ref[64 * 32];
+        const unsigned long long fell = s_replay_stats.fallback_prims;
+        for (int gpu = 0; gpu < 2; gpu++) {
+            coherence_reset_targets();
+            memset(SR_HOST(base), 0, sizeof ref);
+            sr_gpu_vram_dirty(base, sizeof ref);
+            ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+            if (ge_run_list(0x08040000u, 0) != 0) {
+                fprintf(stderr, "picture unchanged %s: list failed\n", names[k]);
+                ok = 0;
+            }
+            if (!gpu) memcpy(ref, SR_HOST(base), sizeof ref);
+        }
+        if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK || s_replay_stats.fallback_prims != fell) {
+            fprintf(stderr, "picture unchanged %s: GPU draw failed\n", names[k]);
+            return 0;
+        }
+        for (int i = 0; i < 64 * 32; i++) {
+            const uint32_t got = MEM_R32(base + 4 * i);
+            if (got == ref[i]) continue;
+            fprintf(stderr, "picture unchanged %s (%d,%d): GPU %08x ge.c %08x\n", names[k], i % 64, i / 64, got, ref[i]);
+            ok = 0;
+            break;
+        }
+        for (int mirror = 0; mirror < 2; mirror++) for (int j = 0; j < 2; j++) {
+            const int x = 9 + 24 * mirror + 9 * j - start, y = 9 + 9 * j;
+            const unsigned n = 32 + (mirror ^ j ? 7 : 1) * (t / 8);
+            const unsigned u = k == FLAT_U ? 32 : n - ((k == X || k == SKEW_X) && !mirror);
+            const unsigned v = k == FLAT_V ? 32 : k == TURN ? 72 - n : n - ((k == Y || k == SKEW_Y) && !mirror);
+            const uint32_t got = MEM_R32(base + (64 * y + x) * 4) & 0xFFFFFFu;
+            if (got != (u | (v << 8))) {
+                fprintf(stderr, "picture unchanged %s (%d,%d): %06x want (%u,%u)\n", names[k], x, y, got, u, v);
+                ok = 0;
+            }
+        }
+    }
+    return ok;
+}
+
 /* PSP-3000 6.61, boot 452, ge-exact-prims (#6088). Red gives u, green gives v. */
 static int pri_scene_borders(PriList *p, PriMark *m) {
     static const struct { int texels, width, forward[30], mirror[30]; } cases[] = {
@@ -9486,6 +9704,7 @@ static int coherence_run_primitives(void) {
     int ok = out[0] && out[1];
     const GeState saved = *s_ge;
     if (ok) ok = pri_clear(base, out[1]);
+    if (ok && s_scale == 1) ok = pri_picture_unchanged(base);
     unsigned lists = 0, marks = 0, edges = 0;
     for (unsigned c = 0; ok && c < 2u * (unsigned)(sizeof scenes / sizeof scenes[0]); c++) {
         const char *name = scenes[c / 2u].name, *mode = c & 1u ? "transform" : "through";
