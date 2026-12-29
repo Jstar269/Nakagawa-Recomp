@@ -5493,12 +5493,19 @@ static void mat33_mul(const float *m, float ix, float iy, float iz, float *ox, f
     *oz = m[2]*ix + m[5]*iy + m[8]*iz;
 }
 
+/* pspautotests gpu/depth/precision: the projection adds z times a coefficient
+ * to a constant w. Align before adding, as for viewport depth. A small negative
+ * product can disappear too. Rows with x or y terms are unmeasured. */
+static int translated_w(const float *m) {
+    return !g_ge_whole_depth && m[15] != 0 && m[11] != 0 && m[3] == 0 && m[7] == 0;
+}
+
 /* Multiply 4×4 column-major matrix by vec3, returning vec4 (clip space). (Proj transform) */
 static void mat44_mul(const float *m, float ix, float iy, float iz, float *ox, float *oy, float *oz, float *ow) {
     *ox = m[0]*ix + m[4]*iy + m[8]*iz  + m[12];
     *oy = m[1]*ix + m[5]*iy + m[9]*iz  + m[13];
     *oz = m[2]*ix + m[6]*iy + m[10]*iz + m[14];
-    *ow = m[3]*ix + m[7]*iy + m[11]*iz + m[15];
+    *ow = translated_w(m) ? ge_f24_add(m[11]*iz, m[15]) : m[3]*ix + m[7]*iy + m[11]*iz + m[15];
 }
 
 static float c8f(uint32_t col, int chan) { return (float)((col >> (chan*8)) & 0xFF) * (1.0f/255.0f); }
@@ -7419,18 +7426,23 @@ static void spline_weight(int patch,int tile,int tess,int patches,int type,Patch
 
 static void patch_eval(const ModelVtx *cp,int row_stride,const PatchWeight *wu,
                        const PatchWeight *wv,int gen_uv,float gu,float gv,ModelVtx *m) {
+    /* The PSP rounds patch RGB up before rasterization. See pspautotests c7536502
+     * primitives/bezier and spline, patches 6 and 7 (147.42 -> 148, 223.125 -> 224).
+     * Sum differences so a constant channel stays exact even when the weights drift. */
     float p[7]={0},du[3]={0},dv[3]={0};memset(m,0,sizeof(*m));
     for(int v=0;v<4;v++)for(int u=0;u<4;u++){
         const ModelVtx *q=&cp[v*row_stride+u];float k=wu->basis[u]*wv->basis[v];
-        p[0]+=q->x*k;p[1]+=q->y*k;p[2]+=q->z*k;p[3]+=(float)q->r*k;
-        p[4]+=(float)q->g*k;p[5]+=(float)q->b*k;p[6]+=(float)q->a*k;
+        p[0]+=q->x*k;p[1]+=q->y*k;p[2]+=q->z*k;p[3]+=(float)(q->r-cp->r)*k;
+        p[4]+=(float)(q->g-cp->g)*k;p[5]+=(float)(q->b-cp->b)*k;p[6]+=(float)q->a*k;
         if(!gen_uv){m->u+=q->u*k;m->v+=q->v*k;}
         float ku=wu->deriv[u]*wv->basis[v],kv=wu->basis[u]*wv->deriv[v];
         du[0]+=q->x*ku;du[1]+=q->y*ku;du[2]+=q->z*ku;
         dv[0]+=q->x*kv;dv[1]+=q->y*kv;dv[2]+=q->z*kv;
     }
-    m->x=p[0];m->y=p[1];m->z=p[2];m->r=clamp8((int)p[3]);m->g=clamp8((int)p[4]);
-    m->b=clamp8((int)p[5]);m->a=clamp8((int)p[6]);if(gen_uv){m->u=gu;m->v=gv;}
+    m->x=p[0];m->y=p[1];m->z=p[2];
+    m->r=clamp8(cp->r+(int)ceilf(p[3]));m->g=clamp8(cp->g+(int)ceilf(p[4]));
+    m->b=clamp8(cp->b+(int)ceilf(p[5]));m->a=clamp8((int)p[6]);
+    if(gen_uv){m->u=gu;m->v=gv;}
     m->nx=du[1]*dv[2]-du[2]*dv[1];m->ny=du[2]*dv[0]-du[0]*dv[2];m->nz=du[0]*dv[1]-du[1]*dv[0];
     float nl=sqrtf(m->nx*m->nx+m->ny*m->ny+m->nz*m->nz);
     if(nl>0.0f){m->nx/=nl;m->ny/=nl;m->nz/=nl;}else{m->nx=0;m->ny=0;m->nz=1;}
@@ -7654,11 +7666,17 @@ static void draw_patch(uint32_t op,int spline){
             if(spline)spline_weight(py,y+1,tv,pv,typev,&vy);else bezier_weight((float)(y+1)/tv,&vy);
             for(int x=0;x<=tu;x++)
                 patch_eval(all+base,nu,&wu[x],&vy,gen,(float)px+(float)x/tu,(float)py+(float)(y+1)/tv,&bottom[x]);
-            for(int x=0;x<tu;x++){
+            /* pspautotests c7536502 primitives/{bezier,spline}, patches 6 and 7:
+             * four divisions give five points on each axis. Visit shared edges once. */
+            if(prim>=2){
+                int width=tu+(px==pu-1);
+                for(int x=0;x<width;x++)submit_model_point(&top[x],vf.through);
+                if(y==tv-1&&py==pv-1)
+                    for(int x=0;x<width;x++)submit_model_point(&bottom[x],vf.through);
+            }else for(int x=0;x<tu;x++){
                 const ModelVtx *q0=&top[x],*q1=&top[x+1],*q2=&bottom[x],*q3=&bottom[x+1];
                 if(prim==0){submit_model_triangle(q0,q2,q1,vf.through);submit_model_triangle(q1,q2,q3,vf.through);}
-                else if(prim==1){submit_model_line(q0,q2,vf.through);submit_model_line(q1,q3,vf.through);submit_model_line(q1,q2,vf.through);}
-                else submit_model_point(q0,vf.through);
+                else{submit_model_line(q0,q2,vf.through);submit_model_line(q1,q3,vf.through);submit_model_line(q1,q2,vf.through);}
             }
             ModelVtx *t=top;top=bottom;bottom=t;
         }
@@ -7771,6 +7789,8 @@ static int tnl_state_why(int type, const VFmt *vf) {
     if (!ge.shade_gouraud) return GE_TNL_WHY_FLAT;
     if (s_ge_timing_model || s_texcache_on || s_rtrace > 0 || s_primitive_profile > 0) return GE_TNL_WHY_DIAGNOSTIC;
     if (ge.tex_enable && (ge.tex_map_mode & 3u) != 0u) return GE_TNL_WHY_TEXGEN;
+    /* The optional vertex shader adds w at full precision. Transform these on the CPU. */
+    if (translated_w(ge.proj)) return GE_TNL_WHY_MATRIX_RANGE;
     if (!tnl_nums_ok(ge.world, 12) || !tnl_nums_ok(ge.view, 12) || !tnl_nums_ok(ge.proj, 16))
         return GE_TNL_WHY_MATRIX_RANGE;
     if (vf->w_n && !tnl_nums_ok(ge.bone, 12 * vf->w_n)) return GE_TNL_WHY_MATRIX_RANGE;

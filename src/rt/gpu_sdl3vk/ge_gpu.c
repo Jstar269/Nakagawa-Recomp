@@ -13219,7 +13219,8 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
      * below it. Only an edge matched by sprite_neighbours can reach out past this rectangle.
      * At 1x a sprite with a corner off the pixel grid (frac) keeps its quad on the snapped corners,
      * with their own coordinates: the pixel-centre, top-left coverage gives the same pixels. A transform-mode
-     * one with w 1 runs its texture from edge to edge of the pixels, so its quad is always the rectangle. */
+     * one with w 1 always uses the rectangle. On a shrinking axis ge_sprite_span adjusts
+     * the texture coordinates at its edges to keep the corner offset. */
     int ixa, ixb, iya, iyb;
     float ul, ur, vt, vbm;
     ge_sprite_span(p0->x, p0->rw, p1->x, p1->rw, persp, 1, u0, u1, &ixa, &ixb, &ul, &ur);
@@ -13293,7 +13294,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         sprite_nearest_axis(&va, &vb, yb - ya);
     }
 
-    float z = p1->z, fog = p1->fog;
+    /* pspautotests gpu/depth/precision: a sprite compares the whole part
+     * of its depth. D16 would round a half up. Keep the optional full depth. */
+    float z = s_depth32 ? p1->z : truncf(p1->z), fog = p1->fog;
     /* One factor for the whole sprite: under the color test, the middle of its 1/256 step, which
      * psp.frag truncates back whatever the interpolation adds (as a line's pixels carry it). */
     if (persp && s_ge->fog_enable && color_test_active(s_ge))

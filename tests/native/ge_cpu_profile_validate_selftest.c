@@ -7898,12 +7898,12 @@ static void test_ge_motion_tap(void) {
     /* Frame B again, with the Bezier patch drawn as triangles, lines and points, then with an
      * immediate-mode triangle, line and point: ge.c draws them with no PRIM, so nothing places
      * them in the frame between, and the plan refuses it. The patch is one quad: two
-     * triangles, three lines or one point. */
+     * triangles, three lines or four points. */
     static const struct { int flags; const char *what; uint32_t unnamed; } legs[6] = {
         { MS_PATCH, "a Bezier patch", 2u },
         { MS_IMMEDIATE, "an immediate-mode triangle", 1u },
         { MS_PATCH_LINES, "a Bezier patch drawn as lines", 3u },
-        { MS_PATCH_POINTS, "a Bezier patch drawn as points", 1u },
+        { MS_PATCH_POINTS, "a Bezier patch drawn as points", 4u },
         { MS_IMM_LINE, "an immediate-mode line", 1u },
         { MS_IMM_POINT, "an immediate-mode point", 1u },
     };
@@ -9271,6 +9271,18 @@ static void test_ge_vertex_cache_benchmark(void) {
     remove(path);
 }
 
+#include "ge_public_recordings.h"
+
+static int dc_submit(uint32_t list, int depth) {
+    (void)depth;
+    return ge_run_list(list, 0) == 0;
+}
+
+static int tr_submit(unsigned format) {
+    (void)format;
+    return ge_run_list(TR_LIST, 0) == 0;
+}
+
 int main(int argc, char **argv) {
     int strip_cache = 1;
     if (argc == 3 && strcmp(argv[1], "--bench") == 0) {
@@ -9506,6 +9518,8 @@ int main(int argc, char **argv) {
     test_ge_light_recording();
     test_ge_separate_highlight();
     test_ge_highlight_shapes();
+    if (!dc_recordings()) s_failures++;
+    if (!tr_recordings()) s_failures++;
 
     printf("ge_cpu_profile_validate_selftest: strip_cache=%s vertex_cache=%s scenarios=%u faults=%u "
            "failures=%d\n", strip_cache ? "on" : "off", vertex_cache ? "on" : "off", s_scenarios,

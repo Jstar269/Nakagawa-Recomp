@@ -84,25 +84,104 @@ render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the `ge-raster` e
 colour field of it (most differ by 1 or 2, depending on the driver), and 3 are drawn by the software fallback. Other pixel evidence measured on a
 PSP but not in `ge_corpus.json`: PSP-GE-SAMPLE-001, PSP-GE-THROUGHZ-001, PSP-GE-MIP-001, PSP-GE-MIP-002,
 PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, PSP-GE-EXACT-001, -002 and -006, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003
-and PSP-GE-RASTER-004 (their entries below). Not measured at all:
+and PSP-GE-RASTER-004 (their entries below). Outside this project's PSP runs:
 
 - the command-word case above (`NOT_RUN`);
-- the depth the GE stores for a fractional z in transform mode: every `ge-raster` depth is an integer, so
-  the transform-mode depth rounding and depth range mapping are not pinned (PSP-GE-RASTER-003's pass masks
-  read "truncate or reduced precision", not truncation alone). For a through-mode float z the stored word is
+- depth rounding and mapping outside the [public depth tests](#depth-and-clipping).
+  PSP-GE-RASTER-003's pass masks alone do not settle how a fractional depth is rounded.
+  For a through-mode float z the stored word is
   measured for PSP-GE-THROUGHZ-001's eleven values (its 2026-11-20 run: clamped to 0..65535, fraction dropped);
 - depth writes and the depth test at columns at or past the depth buffer width, and a depth-only clear under
   a scissor, outside PSP-GE-RASTER-004's cells (PSP-GE-RASTER-002's own depth cells stay UNDECIDED: its depth
   view read 0 for every word);
 - clipping, the guard band, back-face culling, scissor and region rectangles, index buffers, vertex formats,
   and swizzled, DXT and 16- and 32-bit-index CLUT textures outside the cells of PSP-GE-FAMILY-001 and
-  PSP-GE-FAMILY-002 (their entry below);
-- lighting beyond the cells of PSP-GE-LIGHT-001 and PSP-GE-FAMILY-001 (other light types and colours, several
-  lights), texture projection and texture-coordinate generation, and splines and patches. Public recordings of
-  a PSP cover much of this; #2808 names them;
+  PSP-GE-FAMILY-002 and the [public recordings below](#public-psp-recordings);
+- lighting, shade mapping and patches outside PSP-GE-LIGHT-001, PSP-GE-FAMILY-001 and those
+  recordings, and other texture projection and texture-coordinate generation;
 - on Vulkan: render scales above 1, the 23 fallback cells (no Vulkan claim), the 20 rounding cells
   (a known gap, tracked on #343), and the `ge-weight` and `ge-rtt` cells, which no Vulkan case
   draws.
+
+## Public PSP recordings
+
+These are the `.expected` files in
+[pspautotests tests/gpu at c7536502](https://github.com/hrydgard/pspautotests/tree/c7536502bdaacb085d696e89ecfc079a9d508050/tests/gpu):
+results that others recorded on a PSP, apart from our own hardware runs (#2808). The tests write their own GE
+lists and draw them at 1x with both renderers.
+
+The jobs under `exact/` have random vertices or texels, which are not in this repository. Set `PSPAUTOTESTS_GPU`
+to that revision's local `tests/gpu` folder to run them. The tests check its job tables first, read numbers from
+them and never run a list of theirs. Without the folder these jobs report SKIP. Each compares one CRC32 of the
+480 visible pixels per row, colour or depth, so a difference does not say where the PSP rounds.
+
+A result that differs from the PSP has its own expected value, and any change to it fails the test. On Vulkan
+these values are lavapipe's (Mesa 25.0.7). A real card rounds its own way, so there the `exact/` jobs only report
+what differs.
+
+### Depth and clipping
+
+`tests/native/ge_public_recordings.h` holds the lists for `ge-cpu-profile-validate-selftest` and
+`gpu_coherence_selftest --case psp-depth-clip`, which needs a 16-bit depth buffer. The software checks for
+`depth/transformprecision` are in `hle-thread-selftest`. A cell is one logged result, the first guard band check
+included; a pair of index samples counts as one.
+
+| Recording | Cells | Software matches | Vulkan matches (lavapipe) |
+| --- | ---: | ---: | ---: |
+| `depth/precision`, `depth/transformprecision` | 117 + 24 | 141 | 141 |
+| `clipping/homogeneous`, `clipping/guardband`, `clipping/xycull` | 46 + 19 + 126 | 191 | 191 |
+| `commands/cull`, `primitives/indices32` | 32 + 4 | 36 | 36 |
+| `exact/planes` | 16 | 8 | 7 |
+| `exact/nearclip` | 16 | 6 | 6 |
+| `exact/transform` | 16 | 9 | 9 |
+
+- The depth comparisons tell two rules apart: a small negative projection term is lost when it is added to 1, and
+  a sprite depth of 4659.5 is compared as 4659. They do not settle general matrix sums.
+- The software renderer steps depth and fog in floats and colours in fixed point; Vulkan leaves all three to the
+  card.
+- Both share the projection and the near-plane cut. With the corners of `exact/transform` jobs 5 and 8 moved one
+  sixteenth inward, the recorded CRC comes out. Cutting every clip x and y to 16 significant bits also moves other
+  edges and breaks `sprite_transform_corners`, so the rule for that cut is open.
+
+### Textures
+
+The same header holds the lists for `gpu_coherence_selftest --case psp-textures`: 2,618 draws or jobs with printed
+results, without the first screen fills. Both renderers give every printed word of `textures/size`,
+`texcolors/dxt1`, `dxt3` and `dxt5`, `clut/shifts`, `clut/masks`, `texmtx/source`, `uvs` and `normals`.
+
+- A 256-row sprite that starts 1/16 pixel below the top reads texel 7 of 4096 in its first row. Both renderers now
+  keep that offset when an axis shrinks. Other fractional starts are not measured here.
+- The DXT tests read RGB twice, the second time blended over white. They do not read the alpha of DXT1's black
+  texel. The two rows called "Reversed" leave normal reversal off.
+
+The software renderer gives 15 of the 16 jobs of `exact/texture`. Job 0 of experiment 93 gives 4413d502 on both
+renderers, where the PSP gives 1b5092a1: one CRC for twelve triangles cannot tell coverage from the choice of the
+mip level. On Vulkan three more jobs may be one step off per channel: job 0 of experiment 52, job 1 of experiment 53
+and job 1 of experiment 114 multiply or blend two colours, which every card rounds its own way.
+
+### Lighting and patches
+
+`python -m unittest tools.test_ge_light_curves` draws these in software. Set `GE_VULKAN_TEST` to the built
+`gpu_coherence_selftest.exe` for Vulkan; a missing input gives a named skip. Its Vulkan values are lavapipe's.
+
+| Recording | Cells | Software matches | Vulkan matches (lavapipe) |
+| --- | ---: | ---: | ---: |
+| `commands/light` | 201 | 174 | 174 |
+| `lighting/specular` | 32 | 32 | 32 |
+| `lighting/shademap` | 32 | 32 | 32 |
+| `exact/lighting` | 9 | 2 | 2 |
+| `exact/curves` | 16 | 2 | 2 |
+| `primitives/spline` | 28 | 24 | 15 |
+| `primitives/bezier` | 22 | 19 | 13 |
+
+- The first three read one pixel per box, and the specular one reports steps of four. With spot cutoff 1 the PSP
+  lights part of the box, while our float calculation leaves it dark. The other 24 light differences are one step
+  per channel.
+- A picture cell is a tile of 40 by 40 pixels. With four divisions the PSP draws five points across and five down,
+  both edges included. Rounding a patch vertex's RGB up fits the point colours and the flat and indexed examples.
+  Patch alpha, and how often a shared edge is drawn, are not measured.
+- What still differs is colour interpolation, line coverage and the end weights of splines, and in the `exact` jobs
+  the light vectors, spot power, patch positions, depth and normals.
 
 ## Measured to date (index — exact cells only, do not generalize)
 

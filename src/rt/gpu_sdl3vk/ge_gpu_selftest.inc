@@ -11842,6 +11842,31 @@ static int coherence_run_highlight_shapes(void) {
     return ok;
 }
 
+/* tools/test_ge_light_curves.py checks this 1x readback against pspautotests c7536502. */
+static int coherence_run_light_curves(void) {
+    FILE *in = fopen("light-curves.bin", "rb");
+    if (!in) return 0;
+    int ok = fread(SR_HOST(0x08100000u), 1, 524288, in) == 524288;
+    if (fclose(in) || !ok || s_scale != 1) return 0;
+    coherence_reset_targets();
+    GeGpuFbDescriptor fb = { .addr = 0x04000000u, .format = 3, .stride = 512, .width = 480, .height = FB_H };
+    memset(SR_HOST(fb.addr), 0, 512 * FB_H * 6);
+    sr_gpu_vram_dirty(fb.addr, 512 * FB_H * 6);
+    const unsigned long long draws = s_replay_stats.draws, fell = s_replay_stats.fallback_prims;
+    if (ge_run_list(0x08100000u, 0) || gegpu_sync_guest_fb(&fb) != GEGPU_SYNC_OK ||
+        s_replay_stats.draws == draws || s_replay_stats.fallback_prims != fell) {
+        fprintf(stderr, "light-curves: draw or sync failed, or a primitive fell back to software\n");
+        return 0;
+    }
+    Target *t = target_find_by_fba(0);
+    if (!t || (t->dep && !depth_to_cpu(t->dep))) return 0;
+    FILE *out = fopen("frame.bin", "wbx");
+    if (!out) return 0;
+    ok = fwrite(SR_HOST(fb.addr), 4, 512 * FB_H, out) == 512 * FB_H &&
+         fwrite(ge_zbuf_ptr(), 2, 512 * FB_H, out) == 512 * FB_H;
+    return fclose(out) == 0 && ok;
+}
+
 static int coherence_run_lighting(void) {
     static const LitCell cells[] = {
         /* Material colours, MEASURED on a PSP-3000 (#5669). */
@@ -23566,6 +23591,33 @@ static int coherence_run_psp_dxt(void) {
     return ok;
 }
 
+#include "../../../tests/native/ge_public_recordings.h"
+
+static int tr_submit(unsigned format) {
+    GeGpuFbDescriptor desc = { .addr = TR_FB, .format = format, .stride = 512,
+                               .width = 480, .height = 272 };
+    coherence_reset_targets();
+    sr_gpu_vram_dirty(TR_FB, 512*272*4);
+    unsigned long long before = s_replay_stats.fallback_prims;
+    if (ge_run_list(TR_LIST, 0) != 0) return 0;
+    int sync = gegpu_sync_guest_fb(&desc);
+    return sync == GEGPU_SYNC_OK && before == s_replay_stats.fallback_prims;
+}
+
+static int coherence_run_psp_textures(void) {
+    if (s_scale != 1) {
+        fprintf(stderr, "gpu coherence selftest [psp-textures]: PSP pixels require scale 1\n");
+        return 0;
+    }
+    GeState saved = *s_ge;
+    int ok = tr_recordings();
+    coherence_reset_targets();
+    *s_ge = saved;
+    if (ok && tr_skipped) printf("gpu coherence selftest: SKIP psp-textures random inputs\n");
+    else if (ok) printf("gpu coherence selftest: PASS psp-textures\n");
+    return ok;
+}
+
 /* ---- psp-family: PSP-GE-FAMILY-001, -002 and -003 on Vulkan (#2808 acceptance: a PSP result, not only ge.c) ----
  *
  * Both blocks and both digest tables are hle_thread_selftest.c's, which carries them from the probe
@@ -24705,6 +24757,37 @@ static int gf_vk_is_psp(uint32_t k, const uint32_t px[GF_STRIDE * GF_ROWS]) {
         else outside += px[i] != 0u;
     }
     return gf_digest(window) == s_gf_psp[k].psp && outside == s_gf_psp[k].outside;
+}
+
+static int dc_submit(uint32_t list, int depth) {
+    sr_gpu_vram_dirty(DC_FB, DC_N * 6);
+    const unsigned long long before = s_replay_stats.fallback_prims;
+    const unsigned long long draws = s_replay_stats.draws;
+    if (ge_run_list(list, 0) != 0) return 0;
+    GeGpuFbDescriptor fb = { .addr = DC_FB, .format = 3, .stride = 512, .width = 512, .height = 272 };
+    int sync = gegpu_sync_guest_fb(&fb);
+    if (s_replay_stats.fallback_prims != before) {
+        fprintf(stderr, "psp-depth-clip: software fallback\n");
+        return 0;
+    }
+    /* The shared clipper can reject every primitive before a target exists. */
+    if (sync == GEGPU_SYNC_NO_TARGET) return s_replay_stats.draws == draws;
+    if (sync != GEGPU_SYNC_OK) return 0;
+    Target *target = target_find_by_fba(0);
+    return !depth || (target && target->dep && depth_to_cpu(target->dep));
+}
+
+static int coherence_run_psp_depth_clip(void) {
+    if (s_scale != 1 || s_depth32) {
+        fprintf(stderr, "psp-depth-clip needs scale 1 and 16-bit depth\n");
+        return 0;
+    }
+    const GeState saved = *s_ge;
+    ge_set_gpu_hooks(&k_hooks);
+    int ok = dc_recordings();
+    coherence_reset_depths();
+    *s_ge = saved;
+    return ok;
 }
 
 static int coherence_run_psp_family(void) {
@@ -32442,6 +32525,7 @@ static int coherence_selftest_cases(void) {
         if (strncmp(only, "dst-read-", 9) == 0) return coherence_run_dst_read_one(only);
         if (strcmp(only, "stencil-once") == 0) return coherence_run_stencil_once();
         if (strcmp(only, "tnl-parity") == 0) return coherence_run_tnl_parity();
+        if (strcmp(only, "light-curves") == 0) return coherence_run_light_curves();
         if (strcmp(only, "lighting") == 0) return coherence_run_lighting();
         if (strcmp(only, "stencil-order") == 0) return coherence_run_stencil_order();
         if (strcmp(only, "stencil-own-texture") == 0) return coherence_run_stencil_own_texture();
@@ -32491,7 +32575,9 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "movie-forms") == 0) return coherence_run_movie_forms();
         if (strcmp(only, "psp-raster") == 0) return coherence_run_psp_raster();
         if (strcmp(only, "corner-grid") == 0) return coherence_run_corner_grid();
+        if (strcmp(only, "psp-textures") == 0) return coherence_run_psp_textures();
         if (strcmp(only, "psp-dxt") == 0) return coherence_run_psp_dxt();
+        if (strcmp(only, "psp-depth-clip") == 0) return coherence_run_psp_depth_clip();
         if (strcmp(only, "psp-family") == 0) return coherence_run_psp_family();
         if (strcmp(only, "clear-masks") == 0) return coherence_run_clear_masks();
         if (strcmp(only, "soft-shadow") == 0) return coherence_run_soft_shadow();
@@ -32658,7 +32744,9 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_psp_raster()) ok = 0;
     if (!coherence_run_corner_grid()) ok = 0;
     if (!coherence_run_psp_dxt()) ok = 0;
+    if (!coherence_run_psp_textures()) ok = 0;
     if (!coherence_run_psp_family()) ok = 0;
+    if (!s_depth32 && !coherence_run_psp_depth_clip()) ok = 0;
     if (!coherence_run_kill_variants()) ok = 0;   /* #2578 */
     if (!coherence_run_startup_check()) ok = 0;
     if (!coherence_run_clear_masks()) ok = 0;
