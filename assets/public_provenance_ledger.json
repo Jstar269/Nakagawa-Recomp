@@ -317,6 +317,17 @@
       }
     },
     {
+      "path": ".github/workflows/nightly.yml",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "nightly_dev_build_5104_20261229",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": ".github/workflows/osv-scanner.yml",
       "classification": "project_authored_attested",
       "evidence": {
@@ -22523,6 +22534,14 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_nightly_workflow.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {
