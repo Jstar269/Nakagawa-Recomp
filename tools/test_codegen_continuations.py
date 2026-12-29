@@ -295,14 +295,13 @@ class ContinuationFlowTests(unittest.TestCase):
         self.assertIn("if (_c) { goto L_00001008; } }", text)
         self.assertNotIn("dispatch_call", text)
 
-    def test_branch_likely_linked_forms_stay_refused(self):
-        # bltzall/bgezall have no cond_expr case; #968 adds no opcode support.
+    def test_linked_likely_guards_slot_and_call_but_not_link(self):
         for selector in (0x12, 0x13):
-            with self.subTest(selector=hex(selector)):
-                with self.assertRaises(codegen.Unsupported):
-                    self._linked_site(regimm(selector, 4, 0x1000, 0x2000), {0x1000})
-                with self.assertRaises(codegen.Unsupported):
-                    self._in_body_site(regimm(selector, 4, 0x1000, 0x1010), {0x1000, 0x1010})
+            for lines in (self._linked_site(regimm(selector, 4, 0x1000, 0x2000), {0x1000}),
+                          self._in_body_site(regimm(selector, 4, 0x1000, 0x1010), {0x1000, 0x1010})):
+                text = "\n".join(lines)
+                self.assertLess(text.index("s->r[31] = "), text.index("if (_c)"))
+                self.assertIn("if (_c) { sr_begin(s, 0x00001004u", text)
 
     # #968 in the body: the target lies inside the caller's own span. function_flow used
     # to make it a label and the taken path a `goto`, so the callee's `jr $ra` was the

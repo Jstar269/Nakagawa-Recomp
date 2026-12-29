@@ -1141,7 +1141,7 @@ static int aligned_for(uint32_t address, unsigned width) {
  * code passes -- keeping both execution lanes' instruction traces in the one
  * canonical format. */
 static SrGuestInterpResult execute_noncontrol(
-    CpuState *s,
+    CpuState *s, uint32_t visible_cc,
     uint32_t pc,
     uint32_t opcode,
     uint32_t *store_address,
@@ -1692,6 +1692,18 @@ static SrGuestInterpResult execute_noncontrol(
         return SR_GUEST_INTERP_AOT_HANDOFF;
     }
 
+    /* Only the condition transfers, vcmp and the measured prefix barriers. */
+    if ((opcode & 0xffe0ffffu) == 0x48600083u) {
+        write_gpr(s, rt, visible_cc);
+        return SR_GUEST_INTERP_AOT_HANDOFF;
+    }
+    if ((opcode & 0xffe0ffffu) == 0x48e00083u || (opcode & 0xff800000u) == 0x6c000000u ||
+        opcode == 0xffff0000u || opcode == 0xffff0320u || opcode == 0xffff040du) {
+        if (sr_vfpu_interp(s, opcode) != SR_VFPU_OTHER) return SR_GUEST_INTERP_AOT_HANDOFF;
+        set_fault(fault, pc, opcode, pc, 1);
+        return SR_GUEST_INTERP_UNSUPPORTED;
+    }
+
     /* VFPU loads and stores under --lle-cpu (runs PSP-A3-08..15). Widths mirror
      * the codegen guard: lv.s/sv.s width 4, lv.q/sv.q width 16, lvl/lvr/svl/svr
      * width 0 (never guarded, like lwl/lwr/swl/swr). With the gate off this
@@ -1806,7 +1818,7 @@ typedef enum SrGuestInterpCtl {
 } SrGuestInterpCtl;
 
 static SrGuestInterpCtl classify_control(
-    const CpuState *s,
+    const CpuState *s, uint32_t fcc, uint32_t cc,
     uint32_t pc,
     uint32_t opcode,
     SrGuestInterpTransfer *out) {
@@ -1897,13 +1909,14 @@ static SrGuestInterpCtl classify_control(
         return SR_CTL_TRANSFER;
     }
 
-    if (primary == 0x01u && (rt == 0u || rt == 1u || rt == 0x10u || rt == 0x11u)) {
+    if (primary == 0x01u && (rt <= 3u || (rt >= 0x10u && rt <= 0x13u))) {
         /* bltz / bgez, and bltzal / bgezal, which link $ra = pc + 8 whether or not
          * they are taken, exactly as generated code writes it. */
         const int32_t value = sr_u32_as_s32(read_gpr(s, rs));
         out->target = pc + 4u + (sign_extend_16(opcode) << 2);
         out->taken = (rt & 1u) == 0u ? value < 0 : value >= 0;
         out->link_register = rt >= 0x10u ? 31 : -1;
+        out->likely = (rt & 2u) != 0u;
         return SR_CTL_TRANSFER;
     }
 
@@ -1917,17 +1930,9 @@ static SrGuestInterpCtl classify_control(
         return SR_CTL_TRANSFER;
     }
 
-    if (primary == 0x01u && (rt == 2u || rt == 3u)) { /* bltzl / bgezl */
-        const int32_t value = sr_u32_as_s32(read_gpr(s, rs));
-        out->target = pc + 4u + (sign_extend_16(opcode) << 2);
-        out->taken = rt == 2u ? value < 0 : value >= 0;
-        out->likely = 1;
-        return SR_CTL_TRANSFER;
-    }
-
-    if (primary == 0x11u && rs == 8u) { /* bc1f/t and branch-likely forms */
+    if ((primary == 0x11u || primary == 0x12u) && rs == 8u) {
         const uint32_t tf = (opcode >> 16) & 1u;
-        const uint32_t condition = s->fpcond != 0u;
+        const uint32_t condition = primary == 0x11u ? fcc : (cc >> (rt >> 2)) & 1u;
         out->target = pc + 4u + (sign_extend_16(opcode) << 2);
         out->taken = tf != 0u ? condition : !condition;
         out->likely = ((opcode >> 17) & 1u) != 0u;
@@ -2191,6 +2196,8 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
     SrGuestInterpFault *fault) {
     uint32_t pc = entry;
     unsigned long long instruction_count = 0u;
+    uint32_t previous = 0u, old_fcc = 0u, old_cc = 0u;
+    unsigned mtvc_age = 0u;
     const int log_dispatch = guest_interp_displog();
     /* Whether this run has loaded $sp out of the stack its frame allocated (#1935), and has not
      * come back to it. */
@@ -2356,7 +2363,25 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
         }
 
         SrGuestInterpTransfer transfer;
-        const SrGuestInterpCtl control = classify_control(s, pc, opcode, &transfer);
+        /* pspautotests fpu_branch_hazard and vbranch_hazard. A compare is
+         * immediately visible to cfc1 and bv, but not to bc1 and mfvc. */
+        const int after_vcmp = (previous & 0xff800000u) == 0x6c000000u;
+        const uint32_t fcc = (previous & 0xffe00030u) == 0x46000030u ? old_fcc : s->fpcond;
+        if (mtvc_age > 3u && opcode >> 21 == 0x248u) {
+            set_fault(fault, pc, opcode, pc, 1);
+            return SR_GUEST_INTERP_UNSUPPORTED;
+        }
+        const SrGuestInterpCtl control = classify_control(
+            s, fcc, mtvc_age ? old_cc : s->vfpuCtrl[3], pc, opcode, &transfer);
+        const uint32_t visible_cc = after_vcmp ? old_cc : s->vfpuCtrl[3];
+        old_fcc = s->fpcond;
+        if ((opcode & 0xff800000u) == 0x6c000000u || (opcode & 0xffe0ffffu) == 0x48e00083u) {
+            old_cc = s->vfpuCtrl[3];
+            mtvc_age = (opcode >> 26 == 0x12u && !after_vcmp) ? 1u : 0u;
+        } else if (mtvc_age) {
+            mtvc_age = mtvc_age == 6u || control == SR_CTL_TRANSFER ? 0u : mtvc_age + 1u;
+        }
+        previous = opcode;
         if (control == SR_CTL_REJECT) {
             set_fault(fault, pc, opcode, pc, 1);
             return SR_GUEST_INTERP_UNSUPPORTED;
@@ -2410,6 +2435,10 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                 /* A not-taken branch-likely nullifies pc+4 completely: do not
                  * fetch it, trace it, or apply any store/register/FPU effect. */
                 sr_begin(s, pc, opcode);
+                if (transfer.link_register == 31) {
+                    write_gpr(s, 31u, pc + 8u);
+                    loaded_words.mask &= ~(1u << 31);
+                }
                 sr_end(s, 0u, 0);
                 instruction_count++;
                 if (sr_perf_enabled) sr_perf_interp_instruction();
@@ -2455,7 +2484,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
             const int delay_source_loaded =
                 copies_loaded_word(s, delay_opcode, &loaded_words, frame_sp, loaded_sp, release_sp);
             SrGuestInterpResult delay_result = execute_noncontrol(
-                s, pc + 4u, delay_opcode, &delay_store_address, &delay_store_size, fault);
+                s, s->vfpuCtrl[3], pc + 4u, delay_opcode, &delay_store_address, &delay_store_size, fault);
             note_sp_load(s, delay_opcode, delay_loads_sp, delay_sp, frame_sp,
                          &loaded_sp, &release_sp, &left_sp);
             note_loaded_words(&loaded_words, s, delay_opcode, delay_source_loaded);
@@ -2574,7 +2603,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
         const int step_source_loaded =
             copies_loaded_word(s, opcode, &loaded_words, frame_sp, loaded_sp, release_sp);
         SrGuestInterpResult result = execute_noncontrol(
-            s, pc, opcode, &store_address, &store_size, fault);
+            s, visible_cc, pc, opcode, &store_address, &store_size, fault);
         note_sp_load(s, opcode, step_loads_sp, sp_before, frame_sp,
                      &loaded_sp, &release_sp, &left_sp);
         note_loaded_words(&loaded_words, s, opcode, step_source_loaded);

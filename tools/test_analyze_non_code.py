@@ -39,7 +39,7 @@ BLOB_WORDS = 34000
 PROLOGUE = 0x27BDFFE0          # addiu sp, sp, -32
 RESERVED = 0x68000000          # opcode 0x1a: a reserved opcode
 JR_RA = 0x03E00008
-VSBZ_S = 0xD0364C10            # vsbz.s: valid; the emitter has no native form for it
+VCRS_S = 0x66800000            # vcrs.s: valid; the emitter has no native form for it
 VTABLE = 0x08C10000            # 64 KiB aligned: the sweep's vtable rule reads `lui` alone
 JUMP_TABLE = 0x08C20000
 
@@ -65,8 +65,8 @@ def real_function(rng, call=None):
 
 def unsupported_function():
     """A real function reached only by a call: its `bne $a0, $zero` is not taken in any run, and the
-    `vsbz.s` it would reach is a valid instruction the emitter does not support."""
-    return [PROLOGUE, 0x14800004, 0, 0x8FBF001C, JR_RA, 0x27BD0020, VSBZ_S, JR_RA, 0]
+    `vcrs.s` it would reach is a valid instruction the emitter does not support."""
+    return [PROLOGUE, 0x14800004, 0, 0x8FBF001C, JR_RA, 0x27BD0020, VCRS_S, JR_RA, 0]
 
 
 class Overlay:
@@ -190,7 +190,7 @@ class ReservedEncodingTest(unittest.TestCase):
         for rt in (0x00, 0x01, 0x02, 0x03, 0x10, 0x11, 0x12, 0x13):
             self.assertIsNone(analyze.reserved_encoding((1 << 26) | (rt << 16)), hex(rt))
         # COP3 and jalx are named by the PSP toolchain's disassembler: never judged.
-        for word in (0x18000000, 0x4C000000, 0x74000000, VSBZ_S, PROLOGUE, JR_RA):
+        for word in (0x18000000, 0x4C000000, 0x74000000, VCRS_S, PROLOGUE, JR_RA):
             self.assertIsNone(analyze.reserved_encoding(word))
 
 
@@ -277,12 +277,12 @@ class NonCodeOverlayTest(unittest.TestCase):
         callee = self.overlay.unsupported
         self.assertIn(callee, self.entries(self.module))
         self.assertNotIn(callee, {a for a, *_ in self.module.non_code})
-        # The emitter hands vsbz.s to the VFPU interpreter at run time: the body is translated,
+        # The emitter hands vcrs.s to the VFPU interpreter at run time: the body is translated,
         # word for word as without the change.
         self.assertNotIn(callee, dict(self.module.stubbed))
         text = dict(zip((a for a, _ in self.module.functions), self.module.texts, strict=True))[callee]
         stock = dict(zip((a for a, _ in self.stock.functions), self.stock.texts, strict=True))[callee]
-        self.assertIn(f"sr_vfpu_interp(s,0x{VSBZ_S:08x}u)", text)
+        self.assertIn(f"sr_vfpu_interp(s,0x{VCRS_S:08x}u)", text)
         self.assertEqual(str(text), str(stock))
 
     def test_body_sizes_and_codegen_are_bounded_by_the_code(self):
@@ -1360,9 +1360,10 @@ class PublicFixtureTest(unittest.TestCase):
     # #2172's cells for a resume behind a tail transfer (`rs_frame` and those after it) and their
     # entry calls move the other cells. They come with no change to this output: on the old and on
     # the expanded inputs main's codegen and this one write identical files.
+    # #5706 adds a nop before each predicate check and models the adjacent bc1 in cosim.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "2d5e94ce7a1bca78536c957b384c09b454ffde2e89f69245fb8542713f943af5",
-        ("cosim", "exec"): "c11d17e54beacde1632c666006aa453a891b1590732e222de87bc1997ebf1a1c",
+        ("cosim", "prx"): "79ef80f6557aa489a506b99ef5cb0cf4a5d5a9e2b73265894a7104cb8c0a6642",
+        ("cosim", "exec"): "637a0343393faf611875a4a7369fadb11884f480ea1fa9ca2e0d2224e50a1c49",
         ("display_smoke", "prx"): "410e07d306cb8638788e556a7f77835834ac686b039718c45b6a266a149a6ab3",
         ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
         ("production_smoke", "prx"): "4540e104212f0ee2ff2ef6d10e129c48e61f85edbeb3d8aa06497be3254402b0",

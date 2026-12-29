@@ -259,6 +259,9 @@ static void vfpu_vmscl(CpuState *s, int vd, int vs, int scalar_reg, int side) {
 int sr_vfpu_interp(CpuState *s, uint32_t w) {
     uint32_t op = w >> 26;
 
+    /* PSP-VFPU-PREFIX-001: vnop, vsync and vflush leave the prefixes pending. */
+    if (w == 0xffff0000u || w == 0xffff0320u || w == 0xffff040du) return SR_VFPU_STATE;
+
     /* COP2 register transfers (issue G-25): mfv/mfvc (sub 3) and mtv/mtvc
      * (sub 7) are the differential oracle for the op-0x12 codegen emitter.
      * The seven-bit VFPU register number uses the same scalar physical-register
@@ -332,6 +335,8 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 return SR_VFPU_OTHER;
             }
         }
+        /* A signed offset from $zero is below the scratchpad or outside the arena. */
+        if (!base) return SR_VFPU_ACCESS_REFUSED;
         uint8_t idx[1];vreg_idx(vt,1,idx);
         if(op==0x32){s->vi[idx[0]]=MEM_R32(addr);return SR_VFPU_COMPUTE;}
         MEM_W32_PC(addr,s->vi[idx[0]],s->pc);return SR_VFPU_STATE;
@@ -355,6 +360,7 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
                 return SR_VFPU_OTHER;
             }
         }
+        if (!base && (op == 0x36 || op == 0x3e)) return SR_VFPU_ACCESS_REFUSED;
         /* Quad memory ops are all-or-nothing (issue #184): a span that is not
          * entirely guest-readable (loads) or guest-writable (stores) rejects the
          * whole op BEFORE any destination lane or guest word is committed, so a

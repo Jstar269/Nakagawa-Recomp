@@ -42,7 +42,7 @@ from analyze import (
     canonical_cfg_gate, canonical_cfg_json, canonical_cfg_report,
     check_code_overlay, code_overlay_elf, code_overlay_layout, data_section_words,
     ends_in_padding, is_code_overlay, is_fixed_overlay, static_coverage, branch_kind,
-    BRANCH_UNCOND, is_cond_branch, is_jal_pc_read, leaves_named_code, merge_spans,
+    BRANCH_UNCOND, REGIMM_LINK_RT, is_cond_branch, is_jal_pc_read, leaves_named_code, merge_spans,
     reserved_encoding, seeds_in_analysis, spans_without, _gpr_writes,
 )
 from codegen_hst_stubs import HST_CUSTOM_STUBS
@@ -1827,9 +1827,7 @@ def _walk_writes(w):
     """The GPRs ``w`` writes, as the frame walk counts them."""
     written = _gpr_writes(w)
     if written is None:
-        # A transfer the walk does not model: bltzall/bgezall, which is_control() leaves out, or
-        # any transfer stepped as a delay slot. effect() refuses each by name later; here no
-        # register value survives it.
+        # A transfer in a delay slot. effect() refuses it later.
         return frozenset(range(32))
     if written == "unknown":
         op = w >> 26
@@ -2247,7 +2245,7 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
         if link_reg in notes.sources:
             regs = {**regs, _UNLOADED + link_reg: 0}
             notes.links[addr] = link_reg
-        if (pc_read or linked_branch) and (31 in regs or _KNOWN + 31 in regs):
+        if (pc_read or linked_branch or (is_link(w) and is_likely(w))) and (31 in regs or _KNOWN + 31 in regs):
             # The link write precedes any read in the slot.
             regs = {reg: offset for reg, offset in regs.items() if reg not in (31, _KNOWN + 31)}
         slot = read32(elf, addr + 4)
@@ -2287,6 +2285,8 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
                         reg not in _CALL_SAVED_GPRS or not undecided(after[0], reg)):
                     kept[_UNLOADED + reg] = 0
             run_on(addr, 8, kept, after[1])
+            if is_link(w) and is_likely(w):
+                run_on(addr, 8, regs, slots)  # annulled slot, no call
         else:
             reach(branch_target(addr, w), *after, exit_at=addr)
             # The `b` idiom still reaches the word after its slot here, as before #3585.
@@ -3276,8 +3276,13 @@ def _effect_cache(addr, w, options, delay_branch_pc):
     return " ".join(stmts) or "(void)0;", None, 0
 
 
+VFPU_BARRIERS = (0xFFFF0000, 0xFFFF0320, 0xFFFF040D)
+
+
 def _effect_vflush(addr, w, options, delay_branch_pc):
-    return f"if ((0x{w:08x}u & 0xFFFF0000u) != 0xFFFF0000u) {{ s->vfpuCtrl[0]=0xe4u; s->vfpuCtrl[1]=0xe4u; s->vfpuCtrl[2]=0u; }}", None, 0
+    if w not in VFPU_BARRIERS:
+        raise Unsupported(f"VFPU control at 0x{addr:08x}")
+    return "/* vnop, vsync or vflush */", None, 0
 
 
 def _effect_vfpu(addr, w, options, delay_branch_pc):
@@ -3664,6 +3669,16 @@ def vfpu_effect(addr, w, lle_cpu=None, delay_branch_pc=None, *, options=None):
     handler = _VFPU_OPCODE_FORM_TABLE.get((op, selector))
     if handler is None:
         raise Unsupported(f"VFPU opcode 0x{op:02x} sub 0x{sub:x} at 0x{addr:08x}")
+    if op in (0x32, 0x36, 0x3a, 0x3e) and rs(w) == 0:
+        # A signed offset from $zero cannot reach PSP RAM. Check LLE faults first.
+        guard = ""
+        if options.lle_cpu:
+            width = 16 if op in (0x36, 0x3e) else 4
+            branch = G(delay_branch_pc) if delay_branch_pc is not None else "0u"
+            guard = (f"if (sr_cpu_guard_access(s, {simm(w & ~3)}, {width}u, {int(op >= 0x3a)}, "
+                     f"{G(addr)}, {branch}, {int(delay_branch_pc is not None)}u)) "
+                     "{ sr_end(s, 0u, 0); return; } ")
+        return guard + _vfpu_mem_interp_stmt(addr, w), None, 0
     return handler(addr, w, options, delay_branch_pc)
 
 def _vfpu_control_immediate(addr, w, options, delay_branch_pc):
@@ -4737,8 +4752,8 @@ def cond_expr(w):
     if op == 23 and rt(w) == 0: return f"((int32_t){R(rs(w))} > 0)"   # bgtzl
     if op == 1:
         sub = rt(w)
-        if sub in (0, 2, 0x10): return f"((int32_t){R(rs(w))} < 0)"   # bltz/bltzl/bltzal
-        if sub in (1, 3, 0x11): return f"((int32_t){R(rs(w))} >= 0)"  # bgez/bgezl/bgezal
+        if sub in (0, 2, 0x10, 0x12): return f"((int32_t){R(rs(w))} < 0)"   # bltz/bltzl/bltzal
+        if sub in (1, 3, 0x11, 0x13): return f"((int32_t){R(rs(w))} >= 0)"  # bgez/bgezl/bgezal
     if op == 0x11 and rs(w) == 8:
         tf = (w >> 16) & 1
         return f"(s->fpcond {'!=' if tf else '=='} 0)"        # bc1t/bc1f
@@ -4750,10 +4765,10 @@ def cond_expr(w):
 
 def is_likely(w):
     op = w >> 26
-    return op in (20, 21, 22, 23) or (op == 1 and rt(w) in (2, 3)) or (op == 0x11 and rs(w) == 8 and ((w >> 17) & 1)) or (op == 0x12 and rs(w) == 8 and ((w >> 17) & 1))
+    return op in (20, 21, 22, 23) or (op == 1 and rt(w) in (2, 3, 0x12, 0x13)) or (op == 0x11 and rs(w) == 8 and ((w >> 17) & 1)) or (op == 0x12 and rs(w) == 8 and ((w >> 17) & 1))
 
 def is_link(w):  # branch that also writes $ra
-    return (w >> 26) == 1 and rt(w) in (0x10, 0x11)
+    return (w >> 26) == 1 and rt(w) in REGIMM_LINK_RT
 
 def is_linked_call(elf, addr, w, ranges):
     """#968: is the linking branch ``w`` at ``addr`` a CALL of its target?
@@ -4920,6 +4935,7 @@ class _Region:
         self.refusal = None
         self.code = None
         self.calls_body = None
+        self.delayed = None
         self.skips = None
         self.slots_checked = False
         self.counted = []
@@ -5858,6 +5874,9 @@ class _BodyContext:
     guest_continuations: frozenset
     sp_kept: bool = False
     sp_checks: frozenset = frozenset()
+    delayed: dict = dataclass_field(default_factory=dict)
+    cc_reads: dict = dataclass_field(default_factory=dict)
+    after_vcmp: set = dataclass_field(default_factory=set)
     options: CodegenOptions | None = None
 
 
@@ -5918,10 +5937,59 @@ def _dup_slot_skips(elf, insns, labels):
 # run does not end on its own; SR_WATCHDOG_EXIT=<N> ends it after N vblanks with no new frame.
 
 
+def _condition_delays(elf, insns):
+    """Straight-line hazards in pspautotests fpu_branch_hazard and vbranch_hazard.
+    Save a value only on the path that ran the writer. A jump to the reader
+    sees the live register. The reader clears the saved value before any loop.
+    """
+    if isinstance(insns, _RegionWords):
+        if insns.region.delayed is None:
+            insns.region.delayed = _condition_delays(elf, insns.region.words)
+        return insns.region.delayed | _condition_delays(elf, insns.head)
+    delayed = {}
+    for pc in insns:
+        w = read32(elf, pc)
+        if w is None:
+            continue
+        fpu = w & 0xffe00030 == 0x46000030
+        vcmp = w & 0xff800000 == 0x6c000000
+        mtvc = w & 0xffe0ffff == 0x48e00083
+        if not (fpu or vcmp or mtvc):
+            continue
+        for gap in range(6 if mtvc else 1):
+            reader = pc + 4 * (gap + 1)
+            if reader not in insns:
+                break
+            word = read32(elf, reader)
+            if word is None:
+                break
+            if ((fpu and word >> 21 == 0x228) or (mtvc and word >> 21 == 0x248)
+                    or (vcmp and word & 0xffe0ffff == 0x48600083 and rt(word))):
+                delayed[pc] = (reader, "s->fpcond" if fpu else "s->vfpuCtrl[3]", gap)
+                break
+            if is_control(word) or word & 0xff800000 == 0x6c000000 or word & 0xffe0ffff == 0x48e00083:
+                break
+    return delayed
+
+
 def _emit_non_control_word(ctx, out, addr, w, sv_points):
     """One word that is not a control transfer, with its static checks and continuation edge."""
     continuations = ctx.continuations
     line = normal_line(addr, w, options=ctx.options)
+    if addr + 4 in ctx.after_vcmp:
+        out.append(f"    _cmp_{addr:08x} = 1;")
+    if addr in ctx.delayed:
+        reader, source, _ = ctx.delayed[addr]
+        if addr in ctx.after_vcmp:
+            # vcmp then mtvc: the branch sees the last write, unless a jump skipped vcmp.
+            flag = f"_cmp_{addr - 4:08x}"
+            out.append(f"    _old_{reader:08x} = {flag} ? -1 : (int){source}; {flag} = 0;")
+        else:
+            out.append(f"    _old_{reader:08x} = {source};")
+    if addr in ctx.cc_reads:  # mfvc immediately after vcmp
+        old = f"_old_{addr:08x}"
+        line = line.replace("s->vfpuCtrl[3]", f"({old} < 0 ? s->vfpuCtrl[3] : (uint32_t){old})")
+        line += f" {old} = -1;"
     out.append(_sp_checked_line(addr, w, line) if addr in ctx.sp_checks else line)
     if _is_cop0_move(w):
         # MFC0/MTC0 can raise (privilege/reserved encoding): propagate
@@ -6259,6 +6327,14 @@ def _emit_conditional_branch(ctx, out, addr, w, ds, dsw):
     link = f"s->r[31] = {G((addr + 8) & 0xFFFFFFFF)}; " if is_link(w) else ""
     cond = cond_expr(w)
     inject_stmt = ""
+    if addr in ctx.cc_reads:
+        source, gap = ctx.cc_reads[addr]
+        old = f"_old_{addr:08x}"
+        if gap >= 3:
+            out.append(f'    if ({old} >= 0) {{ sr_unimplemented({G(addr)}, "Unknown branch timing after mtvc"); return; }}')
+        else:
+            cond = cond.replace(source, f"({old} < 0 ? {source} : (uint32_t){old})")
+        inject_stmt = f" {old} = -1;"
     if hst_profile and addr in GUEST_PATCHES:
         p = GUEST_PATCHES[addr]
         if p["kind"] == "cond":
@@ -6280,9 +6356,8 @@ def _emit_conditional_branch(ctx, out, addr, w, ds, dsw):
         # (known target) or `jalr rd` (dispatch with the resume PC) does, so the
         # callee's `jr $ra` returns here and both paths continue at addr + 8.
         # function_flow never labels the target for this site; another branch may
-        # still label it, so this test comes before the label test. The link and
-        # the delay slot above run once on either path; cond_expr refuses the
-        # branch-likely linked forms, so no annulled slot reaches this point.
+        # still label it, so this test comes before the label test. Both paths
+        # write the link. Only a taken likely branch runs its slot.
         if target in known or target in resume_owners:
             call = emit_checked_body_call(
                 ADDRESS_SPACE.symbol(target, resume_owners), addr
@@ -6291,7 +6366,10 @@ def _emit_conditional_branch(ctx, out, addr, w, ds, dsw):
                 call += f" {_flow_return()}"
         else:
             call = emit_checked_dispatch_call(G(target), G((addr + 8) & 0xFFFFFFFF))
-        out.extend("   " + line for line in _delay)
+        if is_likely(w):
+            call = f"{_delay_inline} {call}"
+        else:
+            out.extend("   " + line for line in _delay)
         out.append(f"      if (_c) {{ {call} }} }}")
         _emit_slot_exit(ctx, out, addr)
         return
@@ -6566,6 +6644,14 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
                        dup_slot_skips, hst_profile, lle_cpu, resumable, stack_census, start, guest_exits,
                        guest_continuations, sp_kept,
                        notes.words(elf, insns) if sp_kept else frozenset(), options=options)
+    ctx.delayed.update(_condition_delays(elf, insns))
+    for pc, (reader, source, gap) in sorted(ctx.delayed.items()):
+        if ((read32(elf, pc) or 0) & 0xffe0ffff == 0x48e00083 and pc - 4 in insns
+                and (read32(elf, pc - 4) or 0) & 0xff800000 == 0x6c000000):
+            ctx.after_vcmp.add(pc)
+            out.insert(1, f"    int _cmp_{pc - 4:08x} = 0;")
+        ctx.cc_reads[reader] = (source, gap)
+        out.insert(1, f"    int _old_{reader:08x} = -1;")
     _BODY_SP_CHECKS.clear()
     _BODY_SP_CHECKS.update(ctx.sp_checks)
     _BODY_SP_NOTES = notes if sp_kept and (notes.again or notes.mixed) else None

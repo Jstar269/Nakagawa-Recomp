@@ -4,6 +4,7 @@
 import copy
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -42,7 +43,7 @@ class VfpuCoverageCensusTests(unittest.TestCase):
         independent_sites = sum(
             " ".join(line.split()).count(f"return SR_VFPU_{kind};")
             for line in source.splitlines()
-            for kind in ("OTHER", "COMPUTE", "STATE")
+            for kind in ("OTHER", "COMPUTE", "STATE", "ACCESS_REFUSED")
         )
         self.assertGreater(independent_sites, 0)
         self.assertEqual(
@@ -319,21 +320,11 @@ class VfpuCoverageCensusTests(unittest.TestCase):
     # fails this test until it gains evidence (add its word to the overlap-diff, fuzz
     # or interpreter-selftest paths) or is added here deliberately (issue #326).
     EXPECTED_UNVERIFIED = (
-        # lv.s/sv.s/lv.q/sv.q rows visited only with base register r0: the fuzz harness
-        # refuses r0 (it cannot relocate the address), so these decode paths have no
-        # cross-check of their own; their rs != 0 neighbours are verified.
-        ("0x32", "0xc8000000"), ("0x32", "0xc801810f"), ("0x32", "0xc805010f"),
-        ("0x32", "0xc8050101"), ("0x32", "0xc8058181"), ("0x32", "0xc80a8010"),
+        # All r0 forms now route to a span refusal. This gives no arithmetic credit.
+        ("0x32", "0xc8000000"), ("0x32", "0xc801810f"), ("0x32", "0xc8050101"),
         ("0x36", "0xd8000000"), ("0x36", "0xd801810f"), ("0x36", "0xd8050101"),
-        ("0x3a", "0xe8000000"), ("0x3a", "0xe801810f"), ("0x3a", "0xe805010f"),
-        ("0x3a", "0xe8050101"), ("0x3a", "0xe8058181"), ("0x3a", "0xe80a8010"),
+        ("0x3a", "0xe8000000"), ("0x3a", "0xe801810f"), ("0x3a", "0xe8050101"),
         ("0x3e", "0xf8000000"), ("0x3e", "0xf801810f"), ("0x3e", "0xf8050101"),
-        # VFPU4 forms the AOT routes to sr_vfpu_interp: both lanes are one implementation,
-        # so a cross-check would compare the interpreter with itself, and no PSP oracle row
-        # pins these widths (vsgn.p/.q, vt4444 other than .q).
-        ("0x34", "0xd04a0000"), ("0x34", "0xd04a80ff"), ("0x34", "0xd0598090"),
-        # vflush (AOT-owned control).
-        ("0x3f", "0xfc000000"),
     )
 
     def test_supported_forms_without_verification_are_listed_and_pinned(self):
@@ -575,7 +566,7 @@ class VfpuCoverageCensusTests(unittest.TestCase):
 
     def test_alias_edge_sweep_covers_every_direct_form(self):
         # Issue #326: every census form the AOT emits directly and the interpreter
-        # supports (memory forms and the 0x3F prefix reset aside) is run by
+        # supports (memory forms and barriers aside) is run by
         # check_alias_edge_sweep, and its row names that check.
         import vfpu_overlap_diff_gen as gen
 
@@ -601,6 +592,18 @@ class VfpuCoverageCensusTests(unittest.TestCase):
         signatures = {signature for _, _, signature in cases}
         for relation in ("d=s", "d~s", "d|s", "d=t", "d~t", "s=t", "s~t"):
             self.assertTrue(any(relation in signature for signature in signatures), relation)
+
+    def test_alias_fuzz_header_covers_the_sweep(self):
+        import vfpu_fuzz_gen as fuzz
+        import vfpu_overlap_diff_gen as gen
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "aliases.h"
+            self.assertEqual(fuzz.main(["fuzz", "--synthetic", "--aliases", str(path)]), 0)
+            words = {int(w, 16) for w in re.findall(r"\{0x([0-9a-f]{8})u,", path.read_text())}
+            self.assertEqual(words, gen.sweep_words())
+            # Four overlap signatures missed by the old sample of 600 encodings.
+            self.assertTrue({0x608203E0, 0x670021A1, 0x6F836083, 0xF0802100} <= words)
 
     def test_sweep_words_is_built_once_for_the_whole_census(self):
         # _differential_tests looks every census record up in sweep_words(); the set is
@@ -757,6 +760,13 @@ class VfpuRouteCensusTests(unittest.TestCase):
         vscmp = forms[entries[f"0x{vscmp_measured:08x}"]["form_id"]]
         self.assertEqual(vscmp["psp"], "measured-cells")
         self.assertEqual(vscmp["psp_evidence"], ["PSP-VFPU-CMP-001"])
+
+    def test_residual_boundaries(self):
+        import vfpu_overlap_diff_gen as replay
+
+        rc, report = self._run_route([*replay.ZERO_BASE, *replay.REFUSED, *replay.BARRIERS, *replay.ROUTED, *ROUTE_TAIL])
+        self.assertEqual(rc, 1)
+        self.assertEqual(set(report["failures"]), {f"0x{w:08x}" for w in replay.ZERO_BASE + replay.REFUSED})
 
     def test_route_census_fails_closed_on_other_word(self):
         rc, report = self._run_route(

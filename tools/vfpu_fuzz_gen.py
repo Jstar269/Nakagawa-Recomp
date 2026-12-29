@@ -11,7 +11,8 @@
 Two operating modes:
 
   PUBLIC SYNTHETIC MODE (no private inputs required):
-    vfpu_fuzz_gen.py --synthetic <out.h>
+    vfpu_fuzz_gen.py --synthetic [--aliases] <out.h>
+    With --aliases, run the encoding-derived register overlaps from the census instead.
     Uses tools/vfpu_synth_gen.py to generate a deterministic set of VFPU
     instruction words from public encoding knowledge.  This is the mode used
     in CI and must not require the game ELF.
@@ -198,7 +199,12 @@ def main(argv: list[str]) -> int:
         # and an interpreter oracle. Memory-op trials read/write a harness-
         # owned scratch page, so stores cannot corrupt other cases' state.
         extended = generate_memory_cop2_corpus()
-        corpus = generate_synthetic_corpus() + extended
+        if "--aliases" in opts:
+            from vfpu_overlap_diff_gen import sweep_words
+
+            corpus = sorted(sweep_words())
+        else:
+            corpus = generate_synthetic_corpus() + extended
         # Assign synthetic addresses starting at 0x08900000 (typical MIPS text base)
         words = {w: 0x08900000 + 4 * i for i, w in enumerate(corpus)}
         mode_label = "SYNTHETIC"

@@ -1879,11 +1879,7 @@ def is_cond_branch(w):
     if op in (6, 7, 22, 23):
         return (w >> 16) & 0x1F == 0
     if op == 1:
-        # REGIMM trap-immediates (tgei..tnei) are not branches. BLTZALL/BGEZALL
-        # (rt 0x12/0x13) are left out too: no codegen semantics test pins their link
-        # and nullify behaviour, so they reach effect() and are refused there, as on
-        # origin/main.
-        return (w >> 16) & 0x1F in (0, 1, 2, 3, 0x10, 0x11)
+        return (w >> 16) & 0x1F in _REGIMM_RTS
     if op in (0x11, 0x12) and (w >> 21) & 0x1F == 8:
         return True
     return False

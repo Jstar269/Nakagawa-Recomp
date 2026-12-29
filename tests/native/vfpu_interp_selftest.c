@@ -303,6 +303,52 @@ static int check_quad_wb_measured(void) {
     return bad;
 }
 
+/* #326. PSP-VFPU-PREFIX-001 preserves pending prefixes across all three barriers.
+ * vsgn and vt4444 follow HARDWARE_ORACLE (2026-10-24) and PSP-VFPU-VUS2I-001.
+ * The reserved forms lack a general rule. A bad span tests refusal only. */
+static int check_census_boundaries(void) {
+    int bad = 0;
+    for (unsigned i = 0; i < sizeof residual_words / sizeof residual_words[0]; i++) {
+        const uint32_t w = residual_words[i], op = w >> 26;
+        CpuState want;
+        setup_identity_compute(&want);
+        want.pc = GENERATED_VFPU_MEMORY_PC;
+        for (int j = 0; j < 128; j++) want.vi[j] = 0xc0000000u;
+        if (op == 0x3f) {
+            want.vfpuCtrl[0] = 0x100e4u;
+            want.vfpuCtrl[2] = 1u;
+        }
+        if (w == 0xd0598090u) {
+            want.vi[0] = 0x12345678u;
+            want.vi[1] = 0x9abcdef0u;
+        }
+        CpuState aot = want, interp = want;
+        const int rc = sr_vfpu_interp(&interp, w);
+        residual_run(&aot, w);
+        int kind = SR_VFPU_OTHER;
+        if (op == 0x32 || op == 0x36 || op == 0x3a || op == 0x3e) {
+            kind = SR_VFPU_ACCESS_REFUSED;
+        } else if (w == 0xffff0000u || w == 0xffff0320u || w == 0xffff040du) {
+            kind = SR_VFPU_STATE;
+        } else if (w == 0xd04a0000u || w == 0xd04a80ffu) {
+            kind = SR_VFPU_COMPUTE;
+            if (w == 0xd04a0000u) want.vi[0] = 0xbf800000u;
+            else want.vi[123] = want.vi[127] = want.vi[115] = want.vi[119] = 0xbf800000u;
+        } else if (w == 0xd0598090u) {
+            kind = SR_VFPU_COMPUTE;
+            want.vi[64] = 0x9bdf1357u;
+            want.vi[65] = 0xc000c000u;
+        }
+        const int stop = kind == SR_VFPU_OTHER || kind == SR_VFPU_ACCESS_REFUSED;
+        int ok = rc == kind && !memcmp(&interp, &want, sizeof want);
+        want.r[7] = !stop;
+        ok &= sweep_stopped == stop && !memcmp(&aot, &want, sizeof want);
+        if (!ok) fprintf(stderr, "census word %08x: result %d, stop %d\n", w, rc, sweep_stopped);
+        CHECKB(bad, ok, "census result and following instruction");
+    }
+    return bad;
+}
+
 static int check_generated_vfpu_memory(void) {
     const uint32_t base = 0x08001000u;
     /* The scalar trace field cannot describe partial quads. The write observer
@@ -6083,6 +6129,7 @@ int main(void) {
     bad |= check_vcmp_special_operands();
     bad |= check_quad_memops();
     bad |= check_generated_vfpu_memory();
+    bad |= check_census_boundaries();
     bad |= check_generated_svq_alignment();
     bad |= check_quad_wb_measured();
     bad |= check_vcrs_widths();

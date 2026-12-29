@@ -802,6 +802,15 @@ generated chunk policy.
 the areas it names. Re-check live source before changing these; PR numbers are navigation, not evidence.
 
 - **PR #118:** the interpreter is a fail-closed floor: only analyzer-owned spans run, unsupported forms fail closed; not an all-Allegrex interpreter.
+- **Issue #5706:** both paths link before the slot even when a likely branch annuls it. The interpreter also
+  accepts VFPU condition branches, CC transfers, `vcmp` and the three prefix barriers. On straight-line paths
+  a compare leaves the old condition visible to the next `bc1` or `mfvc`, respectively. After an isolated
+  `mtvc` to CC, a VFPU branch reads the old value after zero to two intervening words and the new one after
+  six. Gaps of three to five stop. Adding or subtracting a zero and a denormal preserves the tiny result
+  even with FS set. See the pspautotests replays in `tools/test_codegen_pairs.py`.
+- **Issue #326:** `tools/vfpu_fuzz_gen.py --synthetic --aliases` feeds the direct forms and their register
+  overlaps to the differential fuzzer. The public profile-zero PRX at `--base=8800000` emits 140,567 words,
+  including no VFPU words. Its two stubs are outside the VFPU. The second-title route remains unverified.
 - **Issue #5640:** a taken backward transfer in the interpreter is a yield point, after its delay slot, as a loop edge of generated code is; it adds no instruction form and names no resume point.
 - **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
 - **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.

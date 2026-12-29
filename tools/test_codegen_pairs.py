@@ -7,9 +7,8 @@
 offset. Each case is a small guest function that the production pipeline translates. The
 translated body and the production interpreter run it from the same state, and both must
 report the same instruction trace, registers and memory. The path itself is also checked
-against a table in this file, so a mistake the two lanes share is still a failure. The
-interpreter floor has no VFPU condition branch and refuses it by name, so those forms are
-checked against the table alone.
+against a table in this file, so a mistake the two lanes share is still a failure.
+The PSP recordings below check the observed condition delays.
 
 ``RoutinePairTests`` runs three routines of the C library kind (memcpy, strlen, strtol) the
 same way, over all guest RAM, and against an independent MIPS implementation when the
@@ -22,6 +21,7 @@ built from source here (``PSPSDK_SOURCE``) where PSPDEV is installed.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import importlib
 import os
 import shutil
@@ -282,7 +282,8 @@ def _kinds() -> list[Kind]:
             ("blezl", 22, 0, "lez", True, False), ("bgtzl", 23, 0, "gtz", True, False),
             ("bltz", 1, 0, "ltz", False, False), ("bgez", 1, 1, "gez", False, False),
             ("bltzl", 1, 2, "ltz", True, False), ("bgezl", 1, 3, "gez", True, False),
-            ("bltzal", 1, 16, "ltz", False, True), ("bgezal", 1, 17, "gez", False, True)):
+            ("bltzal", 1, 16, "ltz", False, True), ("bgezal", 1, 17, "gez", False, True),
+            ("bltzall", 1, 18, "ltz", True, True), ("bgezall", 1, 19, "gez", True, True)):
         for rs in (4, 0):
             def one(a0, _a1, _fcc, _cc, rs=rs, check=signs[sign]):
                 return check(_signed(a0) if rs else 0)
@@ -418,9 +419,6 @@ class BranchPairTests(unittest.TestCase):
             got = [record.split(" ", 1)[0] for record in trace]
             if got != path:
                 found.append((case.kind, f"{label}: path {got}, expected {path}"))
-            elif case.kind.unit == "vfpu":
-                if not other.startswith("rc=-"):
-                    found.append((case.kind, f"{label}: the interpreter floor ran a VFPU branch"))
             elif trace != other_trace or state != other:
                 pairs = zip([*trace, *state.split()], [*other_trace, *other.split()], strict=False)
                 first = next((pair for pair in pairs if pair[0] != pair[1]), ("length", "length"))
@@ -451,10 +449,99 @@ class BranchPairTests(unittest.TestCase):
                 found, _ = self._divergences(f"fault{index}", chosen, mutant)
                 self.assertEqual({kind.name for kind, _ in found}, {name})
 
-    def test_linking_likely_branches_are_refused(self):
-        for word in (0x04920001, 0x04930001):   # bltzall, bgezall $a0
-            with self.assertRaises(codegen.Unsupported):
-                codegen.cond_expr(word)
+    def test_psp_condition_reads(self):
+        # pspautotests a9b26db tests/cpu/{fpu/fpu_branch_hazard,vfpu/vbranch_hazard}.expected
+        cases = []
+
+        def branch(setup, word, taken):
+            # Count the slot in v0 and the fall-through in v1.
+            cases.append((old, [*setup, word | 2, FELL, 0x24030001],
+                          int(taken or not word & 0x20000), 0xA5A50003 if taken else 1))
+
+        for old in (0, 1):
+            compare = 0x46000032 | old << 16  # f0 == f0 / f0 == f1
+            for kind in range(4):
+                branch([compare], 0x45000000 | kind << 16, (kind & 1) == old)
+            for tf in (0, 1):
+                branch([0x44C4F800], 0x45000000 | tf << 16, tf != old)
+            cases.append((old, [compare, 0x4442F800, NOP, 0x4443F800], (1 - old) << 23, (1 - old) << 23))
+            # Set f1 to 1. Replace f0 with the opposite value just before the compare.
+            move = [0x3C083F80, 0x44880800, 0x3C084000 if not old else 0x3C083F80, 0x44880000, 0x44860000]
+            cases.append((old, [*move, 0x46010032, 0x4442F800], (1 - old) << 23, 0xA5A50003))
+            mtvc, vcmp = 0x48E50083, 0x6C000001  # mtvc a1, CC / vcmp.s EQ, S000, S000
+            for gap in (0, 1, 2, 6):
+                branch([mtvc] + [NOP] * gap, 0x49010000, old if gap < 3 else 1 - old)
+            for gap in (0, 1):
+                branch([vcmp ^ old] + [NOP] * gap, 0x49010000, 1 - old)
+            # A jump directly to mtvc must not inherit the skipped vcmp.
+            branch([0x1CC00002, NOP, vcmp, mtvc], 0x49010000, old)
+            branch([mtvc, vcmp ^ 1], 0x49010000, False)
+            branch([vcmp, 0x48E00083], 0x49010000, False)
+            # PSP-VFPU-CCCMOV-001 also checks vsync and vflush before mfvc.
+            for gap in ([], [NOP], [NOP] * 3, [0xFFFF0320], [0xFFFF040D]):
+                cases.append((old, [vcmp, *gap, 0x48620083], 0x31 if gap else old, 0xA5A50003))
+        fixture = Fixture(self.runtime, "conditions", [[*words, JR_RA, NOP] for _, words, _, _ in cases])
+        runs = [(entry, old, old, (1 - old) << 23, 1 - old, 0x40000000 if old else 0x3F800000)
+                for entry, (old, *_) in zip(fixture.entries, cases, strict=True)]
+        for lane in ("aot", "interp"):
+            for (line, _), (_, words, v0, v1) in zip(fixture.lane(lane, runs), cases, strict=True):
+                with self.subTest(lane=lane, words=list(map(hex, words))):
+                    state = _state(line)
+                    self.assertEqual((state["rc"], state["r2"], state["r3"]), (0, v0, v1))
+
+    def test_mtvc_unrecorded_gaps_stop(self):
+        bodies = [[0x48E50083] + [NOP] * gap + [0x49010002, FELL, TOOK, JR_RA, NOP] for gap in (3, 4, 5)]
+        fixture = Fixture(self.runtime, "unknown", bodies)
+        for entry in fixture.entries:
+            run = [(entry, 0, 0, 0, 1, 0)]
+            with self.assertRaisesRegex(AssertionError, "Unknown branch timing after mtvc"):
+                fixture.lane("aot", run)
+            self.assertEqual(_state(fixture.lane("interp", run)[0][0])["rc"], -4)
+
+    def test_psp_denormal(self):
+        # pspautotests a9b26db tests/cpu/fpu/denormal.expected, both FS settings and every RM.
+        setup = [0x44C6F800, 0x44840000, 0x44850800]
+        binary = [0x46010080 + 65 * i for i in range(4)]
+        unary = [0x46000080 + 64 * i + fn for i, fn in enumerate((4, 5, 7, 6, 36, 14, 15))]
+        cmp = [w for i in range(16) for w in (0x46010030 + i, 0x4448F800 + (i << 16))]
+        fixture = Fixture(self.runtime, "denormal", [[*setup, *body, JR_RA, NOP] for body in (binary, unary, cmp)])
+        tiny, neg, high, low = 0x400000, 0x80000001, 0x7FFFFF, 0x800000
+        one, half = 0x3F800000, 0x3F000000
+        pairs = [(1, 0), (neg, 0), (1, neg - 1), (high, 1), (tiny, tiny), (tiny, 0x80400000),
+                 (low, 1), (low + 1, low), (tiny, one), (0x80400000, one), (tiny, 0x4B800000),
+                 *((x, half) for x in (low, 0x80800000, 0xFFFFFF, 0x80FFFFFF, 0xFFFFFE, low + 1, low + 3)),
+                 (one, 0x7F000000), (one + 1, 0x7E800000), (one - 1, 0x7E800000), (one, tiny), (0, tiny)]
+        inputs = (pairs, [(x, 0) for x in (1, neg, tiny, high, 0x807FFFFF, low, 0x80800000)],
+                  [(1, 0), (1, neg - 1), (neg, 0), (1, neg), (1, high), (high, low)])
+        for lane in ("aot", "interp"):
+            digest = hashlib.sha256()
+            for i, rows in enumerate(inputs):
+                runs = [(fixture.entries[i], 0, 0, a, b, fs | rm) for fs in (0, 0x1000000)
+                        for rm in range(4 if i == 0 else 1) for a, b in rows]
+                for line, _ in fixture.lane(lane, runs):
+                    state = _state(line)
+                    self.assertEqual(state["rc"], 0, lane)
+                    if i == 2:
+                        mask = sum((state[f"r{8+j}"] >> 23 & 1) << j for j in range(16))
+                        digest.update(struct.pack(">H", mask))
+                    else:
+                        for j in range(4 if i == 0 else 7):
+                            digest.update(struct.pack(">I", state[f"f{2+j}"]))
+            # Big-endian result words in file order within arithmetic, unary, then 16-bit compare masks.
+            self.assertEqual(digest.hexdigest(), "e1db0d5316793758be956386ad7e81ed3b06b5cc82b7148dd041f19e80a4619c", lane)
+
+    def test_psp_link_ra(self):
+        # pspautotests a9b26db tests/cpu/cpu_alu/{branch_link_ra,cpu_branch2}.expected
+        bodies = [[SAVE_RA, 0x0080F821, 0x07E00005 | rt << 16, FELL, 0x03E01821,
+                   RESTORE_RA, JR_RA, NOP, TOOK, JR_RA, NOP] for rt in range(16, 20)]
+        fixture = Fixture(self.runtime, "link", bodies)
+        runs = [(entry, 0, 0, sign, 0, 0) for entry in fixture.entries for sign in (0xFFFFFFFF, 1)]
+        for lane in ("aot", "interp"):
+            for i, (line, _) in enumerate(fixture.lane(lane, runs)):
+                state = _state(line)
+                taken = i % 4 in (0, 3)
+                self.assertEqual((state["rc"], state["r2"], state["r3"]),
+                                 (0, 3 if taken else int(i < 4), runs[i][0] + 16), (lane, i))
 
     def test_every_offset_field_names_its_word(self):
         for offset in range(0x10000):

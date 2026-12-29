@@ -42,10 +42,10 @@ Record = dict[str, Any]
 CENSUS_SCHEMA = 1
 TRACKING_ISSUE = 326
 ACCELERATED_FORMS: tuple[str, ...] = ()
-INTERPRETER_KINDS = {0: "unsupported", 1: "compute", 2: "state"}
+INTERPRETER_KINDS = {0: "unsupported", 1: "compute", 2: "state", 3: "access-refused"}
 MEMORY_OPS = {0x32, 0x35, 0x36, 0x3A, 0x3D, 0x3E}
 VECTOR_SIZE_OPS = {0x18, 0x19, 0x1B, 0x34, 0x3C}
-RETURN_PATTERN = re.compile(r"return\s+(SR_VFPU_(?:OTHER|COMPUTE|STATE));")
+RETURN_PATTERN = re.compile(r"return\s+(SR_VFPU_(?:OTHER|COMPUTE|STATE|ACCESS_REFUSED));")
 PAYLOAD_VALUES = tuple(
     sorted(
         {
@@ -74,7 +74,7 @@ ROUTE_SR_BEGIN_PATTERN = re.compile(
 )
 ROUTE_FAIL_RULE = (
     "route census exits nonzero when any emitted VFPU word is AOT Unsupported "
-    "or interpreter SR_VFPU_OTHER"
+    "or the interpreter refuses the word or its address"
 )
 
 
@@ -111,14 +111,14 @@ def production_vfpu_opcodes() -> tuple[tuple[int, ...], tuple[int, ...]]:
         codegen.vfpu_effect = traced
         try:
             try:
-                body, _, _ = codegen.effect(0x1000, op << 26)
+                codegen.effect(0x1000, op << 26)
             except codegen.Unsupported:
-                body = ""
+                pass
         finally:
             codegen.vfpu_effect = original
         if called:
             routed.add(op)
-        elif "s->vfpuCtrl[0]=0xe4u" in body and "s->vfpuCtrl[1]=0xe4u" in body:
+        elif codegen._EFFECT_OPCODE_FORMS.get(op) is codegen._effect_vflush:
             direct_controls.add(op)
     if not routed:
         raise CensusError("production effect() routed no VFPU opcodes to vfpu_effect()")
@@ -153,6 +153,7 @@ def systematic_words() -> tuple[int, ...]:
     words.update(generate_synthetic_corpus())
     words.update(generate_memory_cop2_corpus())
     words.update(MEASURED_PROBE_WORDS)
+    words.update(codegen.VFPU_BARRIERS)
     return tuple(sorted(words))
 
 
@@ -455,7 +456,7 @@ def _classify_aot(word: int, *, lle_cpu: bool = False, route: bool = False) -> R
             "aot_reason": "",
             "aot_emitted": codegen.cond_expr(word),
         }
-    if op in controls:
+    if op in controls and word in codegen.VFPU_BARRIERS:
         body, _, _ = codegen.effect(0x1000, word)
         return {
             "aot_disposition": "aot-direct",
@@ -463,7 +464,7 @@ def _classify_aot(word: int, *, lle_cpu: bool = False, route: bool = False) -> R
             "aot_reason": "",
             "aot_emitted": body,
         }
-    if op not in routed:
+    if op not in routed and op not in controls:
         return {
             "aot_disposition": "not-vfpu-decoder-opcode",
             "aot_source": None,
@@ -471,7 +472,8 @@ def _classify_aot(word: int, *, lle_cpu: bool = False, route: bool = False) -> R
             "aot_emitted": "",
         }
     try:
-        body, _, _ = codegen.vfpu_effect(0x1000, word, lle_cpu=lle_cpu)
+        emitter = codegen.effect if op in controls else codegen.vfpu_effect
+        body, _, _ = emitter(0x1000, word, lle_cpu=lle_cpu)
     except codegen.Unsupported as exc:
         reason = _reason_template(exc)
         return {
@@ -519,6 +521,8 @@ def agreement_status(record: Record) -> str:
     aot = record["aot_disposition"]
     supported = bool(record["interpreter_supported"])
     if record["aot_source"] == "effect-direct-control":
+        if record["opcode"] == 0x3F and not supported:
+            return "disagreement"
         return "explicit-aot-direct-control"
     if aot == "aot-direct" and supported:
         return "agree-supported-direct"
@@ -605,6 +609,8 @@ def sweep_words() -> frozenset[int]:
 def _differential_tests(record: Record, synthetic_words: set[int]) -> list[str]:
     word = int(record["word"])
     tests: list[str] = []
+    if word in codegen.VFPU_BARRIERS or word in (0xD04A0000, 0xD04A80FF, 0xD0598090):
+        tests.append("vfpu-interp-selftest:check_census_boundaries")
     if word in overlap_diff_words() and record["interpreter_supported"]:
         tests.append("vfpu-interp-selftest:check_overlap_diff")
     if word in sweep_words() and record["interpreter_supported"]:
@@ -949,10 +955,7 @@ def _make_rows(records: list[Record]) -> list[Record]:
         )
         hardware = _hardware_evidence(group[0], vector_size)
         agreement = next(iter(agreements))
-        hardware_sensitive = (
-            agreement != "explicit-aot-direct-control"
-            and disposition not in REFUSED_DISPOSITIONS
-        )
+        hardware_sensitive = disposition not in REFUSED_DISPOSITIONS
         evidence_tier = _evidence_tier(disposition, differential, hardware)
         row: Record = {
             "form_id": form_id,
@@ -1142,7 +1145,7 @@ def render_markdown(census: Record) -> str:
         [
             "",
             "AOT/interpreter support-disposition agreement is a fail-closed gate. Unknown or unmodeled forms stop through the named issue #326 unimplemented boundary before the next guest instruction; semantic equivalence remains separate differential evidence.",
-            "The AOT-owned `vflush` control is listed explicitly and is not a fallback eligibility claim.",
+            "Both paths preserve prefixes across `vnop`, `vsync` and `vflush`.",
             "",
             "## Evidence",
             "",
@@ -1433,9 +1436,7 @@ def build_route_report(
     """Classify every VFPU word a route's AOT emits with the census decoders.
 
     A word fails the route when its census disposition is a named boundary:
-    the AOT raised Unsupported and/or the production interpreter answers
-    SR_VFPU_OTHER. AOT-owned direct controls (vflush) never reach the
-    interpreter and stay pass.
+    the AOT raised Unsupported or the interpreter refused the word or its address.
     """
     route_args = list(route_args)
     counts, emitted, stubbed = _route_words(Path(path), route_args)
@@ -1453,7 +1454,7 @@ def build_route_report(
         validate_agreement(records)
     for record in records:
         disposition = compatibility_disposition(record)
-        boundary = disposition in BOUNDARY_DISPOSITIONS
+        boundary = disposition in BOUNDARY_DISPOSITIONS or record["interpreter_kind"] == "access-refused"
         word = f"0x{int(record['word']):08x}"
         entries.append(
             {
