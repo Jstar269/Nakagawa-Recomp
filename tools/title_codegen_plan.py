@@ -2157,14 +2157,15 @@ def _required_local_assets(
                 "name": "SDL3.dll",
                 "required": True,
                 "bundled": (output_dir / "SDL3.dll").is_file(),
-                "resolution": "package directory or host PATH",
+                "resolution": "package directory",
             },
             {
+                # Only a title built with text support needs it (src/core/nk_sdl_startup_win32.c, #6168).
                 "kind": "host-runtime-library",
                 "name": "SDL3_ttf.dll",
                 "required": False,
                 "bundled": (output_dir / "SDL3_ttf.dll").is_file(),
-                "resolution": "package directory or host PATH",
+                "resolution": "package directory",
             },
             {
                 "kind": "host-runtime-library",

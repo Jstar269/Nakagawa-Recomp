@@ -1047,6 +1047,10 @@ class VerifierPureTests(unittest.TestCase):
             code, output = self._working_player(exe, arguments)
             return code, output.replace("SDL3.dll", "SDL3_ttf.dll")
 
+        def ends_otherwise(exe, arguments):
+            code, output = self._working_player(exe, arguments)
+            return 11 if code else code, output
+
         def hangs(exe, arguments):
             code, output = self._working_player(exe, arguments)
             if code:
@@ -1055,6 +1059,7 @@ class VerifierPureTests(unittest.TestCase):
 
         for answer, ended in ((crashes, r"exit code 0xC0000005 \(STATUS_ACCESS_VIOLATION: .*\): no output"),
                               (names_another, r"exit code 0x0000000A: .*SDL3_ttf\.dll.*"),
+                              (ends_otherwise, r"exit code 0x0000000B: .*SDL3\.dll.*"),
                               (hangs, "it did not end in time: no output")):
             with self.subTest(ended=ended):
                 result, _ = self._starts(answer)

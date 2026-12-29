@@ -30,8 +30,9 @@ With ``--start-disc`` (a synthetic disc image), the installed player is also sta
 person's is beside it (#5733): ``--version``, ``--help`` and ``--stage-only``, in the install folder and in a copy
 of it below a name with a space and accented letters. Its environment is made from nothing, with only Windows' own
 folders on ``PATH``, so a DLL missing from the package is missing there too. The copy then loses its ``SDL3.dll``
-and must fail to start, which proves that no other folder supplies one. ``--start-only <folder>`` runs that part
-alone on any folder that holds ``bin/``, such as an unzipped release: it installs nothing and touches no user data.
+and must refuse to start by the player's own check (#6168), which shows that this check sees a failed start.
+``--start-only <folder>`` runs that part alone on any folder that holds ``bin/``, such as an unzipped release: it
+installs nothing and touches no user data.
 
 WARNING: it plants and removes marker files in the real ``%LOCALAPPDATA%\\Nakagawa`` folders, and writes the real
 per-user uninstall entry, Start-menu shortcut and Desktop shortcut while it runs, because the installer uses those
@@ -586,8 +587,9 @@ def check_player_starts(folder: Path, disc: Path, temp: Path) -> list[str]:
         problems = start_problems(folder, disc, plain_home) + start_problems(copy, accented_disc, accented_home)
         if problems:
             raise build_installer.InstallerError("INSTALLER_PLAYER_DOES_NOT_START: " + "; ".join(problems))
-        # The control: without one DLL the same start must fail, for that reason. If it does not, the player
-        # finds that DLL outside its folder and the starts above prove nothing about the package.
+        # The control: without SDL3.dll the same start must fail, by the player's own check and with its exit
+        # code. If it does not, this check can't tell a failed start and the starts above prove nothing. The
+        # player looks for that file only beside itself, so the control says nothing about other folders.
         (copy / "bin" / CONTROL_DLL).rename(copy / "bin" / f"{CONTROL_DLL}.away")
         code, output = _start_player(copy, ["--version"], accented_home)
         if code != CONTROL_EXIT or CONTROL_DLL not in output:
