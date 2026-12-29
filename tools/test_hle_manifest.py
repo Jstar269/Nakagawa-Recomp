@@ -2263,6 +2263,8 @@ class LiveManifestTests(unittest.TestCase):
 
     def test_every_unreviewed_handler_names_what_its_review_needs(self) -> None:
         """#2807: a dedicated handler has a reviewed status, or a named reason it has none."""
+        rows = json.loads(hle_manifest.PSP_ORACLE_MANIFEST.read_text(encoding="utf-8"))["tests"]
+        called = {api for row in rows if row["hardware_evidence"] == "MEASURED" for api in row["apis"]}
         unreviewed = {
             registration["handler"]
             for registration in self.regs.values()
@@ -2272,6 +2274,9 @@ class LiveManifestTests(unittest.TestCase):
         for handler, reason in meta.UNREVIEWED_REASONS.items():
             with self.subTest(handler=handler):
                 self.assertGreater(len(reason.split()), 5)
+                if re.search(r"\bno record", reason):
+                    calls = {r["name"] for r in self.regs.values() if r["handler"] == handler}
+                    self.assertFalse(calls & called, "a run measured on a PSP calls it")
 
     def test_public_abi_evidence_is_never_passed_off_as_a_psp_result(self) -> None:
         """#2807: a partial status with no PSP recording behind it says so in its limitation."""
@@ -3631,7 +3636,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-UMDIO-001", "PSP-VFPU-BASICARITH-001", "PSP-VFPU-CCCMOV-001", "PSP-VFPU-CMP-001",
                 "PSP-VFPU-CONSTANTS-001", "PSP-VFPU-CONVERT-001", "PSP-VFPU-FORMS-001",
                 "PSP-VFPU-FORMS2-001", "PSP-VFPU-FUNNEL-001", "PSP-VFPU-MFVMTV-001", "PSP-VFPU-PREFIX-001",
-                "PSP-VFPU-PREFIX-002", "PSP-VFPU-PREFIX-003",
+                "PSP-VFPU-PREFIX-002", "PSP-VFPU-PREFIX-003", "PSP-VFPU-PREFIX-004",
                 "PSP-VFPU-QUADWB-001", "PSP-VFPU-RESERVED-001", "PSP-VFPU-ROUNDSEP-001", "PSP-VFPU-SORT-001",
                 "PSP-VFPU-TRANSCENDENTAL-001", "PSP-VFPU-UNMODELED-001", "PSP-VFPU-VUS2I-001", "PSP-VFPU-WIDEDOT-001",
                 "PSP-VFPU-WIDEROPS-001", "PSP-VRAM-MIRROR-001", "PSP-WAIT-001", "PSP-WAIT-KINDS-001",
@@ -3703,6 +3708,13 @@ class LiveEvidenceChainTests(unittest.TestCase):
         self.assertEqual(
             sum(self.chain["summary"]["by_tier"].values()), len(self.chain["entries"])
         )
+
+    def test_only_a_handler_that_always_stops_counts_as_a_stop(self) -> None:
+        # sceKernelCreateVTimer stops for one unmeasured argument and works for every other.
+        stops = {e["canonical_name"]: e["registration"]["stop_only"] for e in self.chain["entries"]}
+        self.assertTrue(stops["sceKernelCreateNotifyCallback"])
+        self.assertFalse(stops["sceKernelCreateVTimer"])
+        self.assertTrue(self.by_nid["0x20fff560"]["exercised"]["hle_selftest_dispatch"])
 
     def test_a_label_whose_nid_is_not_reproducible_carries_a_shape(self) -> None:
         for entry in self.chain["entries"]:
@@ -4324,14 +4336,17 @@ class CensusTests(unittest.TestCase):
         self.assertIn("cites no evidence", str(ctx.exception))
 
     def test_ratchet_entry_that_gained_evidence_is_rejected(self) -> None:
-        self.assertIn("h_DmacMemcpy", meta.PARTIAL_WITHOUT_EVIDENCE)
-        with mock.patch.dict(meta.HANDLER_EVIDENCE, {"h_DmacMemcpy": ["tools/hle_manifest.py"]}):
+        self.assertTrue(meta.HANDLER_EVIDENCE["h_DmacMemcpy"])
+        with mock.patch.object(meta, "PARTIAL_WITHOUT_EVIDENCE", meta.PARTIAL_WITHOUT_EVIDENCE | {"h_DmacMemcpy"}):
             with self.assertRaises(ManifestError) as ctx:
                 hle_manifest.validate_meta(self.raw_regs)
         self.assertIn("now cites evidence", str(ctx.exception))
 
     def test_ratchet_entry_that_left_partial_is_rejected(self) -> None:
-        with mock.patch.dict(meta.HANDLER_STATUS, {"h_DmacMemcpy": "unreviewed"}):
+        with mock.patch.object(meta, "PARTIAL_WITHOUT_EVIDENCE", meta.PARTIAL_WITHOUT_EVIDENCE | {"h_DmacMemcpy"}), \
+                mock.patch.dict(meta.HANDLER_EVIDENCE), \
+                mock.patch.dict(meta.HANDLER_STATUS, {"h_DmacMemcpy": "unreviewed"}):
+            del meta.HANDLER_EVIDENCE["h_DmacMemcpy"]
             with self.assertRaises(ManifestError) as ctx:
                 hle_manifest.validate_meta(self.raw_regs)
         self.assertIn("no longer a partial or compatibility handler", str(ctx.exception))

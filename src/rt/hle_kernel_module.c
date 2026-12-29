@@ -3073,6 +3073,7 @@ void hle_module_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_deferred_self_stop_thread_uid);
     SR_STATE_FIELD(io, s_psmfplayer_lib_version);
     SR_STATE_FIELD(io, s_main_module_uid);
+    if (io->loading && !io->failed) sr_import_module_started(hle_cosim_export);
 }
 
 /* sceKernelLoadModule(path, flags, option). The PSP's module manager opens the path with

@@ -2164,7 +2164,13 @@ def build_evidence_chain(manifest: dict | None = None, imports_path: Path | None
     if manifest is None:
         manifest = build_manifest()
     # hle_power.c owns scePower/sceKernelPower registrations (issue #307); read it with hle.c.
-    scopes = registration_scopes(runtime_hle_source())
+    source = runtime_hle_source()
+    scopes = registration_scopes(source)
+    # A dispatch into an unconditional stop exercises no part of the PSP contract.
+    stops = {
+        name for name, body in _handler_bodies(active_source(source)).items()
+        if re.fullmatch(r"\s*(?:\(void\)\s*\w+\s*;\s*)?return\s+hle_unmodelled_stop\([^;]*\);\s*", body)
+    }
     cells = conformance_cells(_read_optional(INTR_CONFORMANCE_H))
     dispatched = selftest_dispatched_nids(_read_optional(SELFTEST_C))
     raw_oracle = _read_optional(PSP_ORACLE_MANIFEST)
@@ -2218,12 +2224,13 @@ def build_evidence_chain(manifest: dict | None = None, imports_path: Path | None
                 "origin": reg["origin"],
                 "classification": reg["classification"],
                 "status": reg["status"],
+                "stop_only": reg["handler"] in stops,
                 "declared_in": scope["declared_in"],
                 "reachable_from": scope["reachable_from"],
             },
             "exercised": {
                 "conformance_cells": cells.get(nid, []),
-                "hle_selftest_dispatch": nid in dispatched,
+                "hle_selftest_dispatch": nid in dispatched and reg["handler"] not in stops,
                 "psp_oracle_probes": oracle.get(reg["name"], []),
                 "psp_oracle_cells": oracle_cells.get(reg["name"], []),
             },

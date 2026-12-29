@@ -3626,7 +3626,27 @@ static void savedata_dialog_work_abandoned(uint32_t result) {
     dialog_unlock();
 }
 
+/* Distinct unmeasured arguments, bounded even for a guest that varies them every call. */
+uint32_t hle_note_error(const char *name, uint32_t value, uint32_t error) {
+    static struct { const char *name; uint32_t value; } seen[16];
+    static unsigned count;
+    const unsigned cap = sizeof(seen) / sizeof(seen[0]);
+    if (count > cap) return error;
+    for (unsigned i = 0; i < count; i++)
+        if (seen[i].value == value && !strcmp(seen[i].name, name)) return error;
+    if (count == cap) {
+        fprintf(stderr, "HLE_UNMEASURED: argument table full\n");
+    } else {
+        seen[count].name = name;
+        seen[count].value = value;
+        fprintf(stderr, "HLE_UNMEASURED: %s=0x%08x result=0x%08x\n", name, value, error);
+    }
+    count++;
+    return error;
+}
+
 void sr_hle_release_thread_resources(uint32_t thread_uid) {
+    sr_cosim_thread_exit(thread_uid);
     sr_mutex_release_thread(thread_uid);
     if (thread_uid) {
         ge_finish_release_owner(thread_uid);
@@ -5096,6 +5116,7 @@ void sr_hle_init(void) {
         while (atomic_load_explicit(&s_hle_init_state, memory_order_acquire) != 2) { }
         return;
     }
+    sr_import_module_started(hle_cosim_export);
     sched_set_thread_exit_hook(hle_module_thread_exit);
     sched_set_wait_expired_hook(sr_hle_object_waiter_left);
     sched_set_watchdog_describers(hle_describe_wait_object, hle_watchdog_nid_name);
@@ -5458,7 +5479,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
     }
     sr_last_nid = nid;
     if (hle_nidlog_on()) hle_nidlog_note(nid);
-    if (!sr_import_host_only(nid) && link_started_export(s, nid)) {
+    if (!sr_import_host_only(s, nid) && link_started_export(s, nid)) {
         uint32_t ret = s->r[2];
         if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
         if (service.open) hle_service_close(&service, ret);

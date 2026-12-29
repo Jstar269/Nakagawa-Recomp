@@ -2866,7 +2866,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain",
             "tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init",
         ],
-        "limitation": "One bad argument at a time. In-range grains divisible by 32 but not 64 stop pending measurement. Error order is unknown. A second core replaces the first here",
+        "limitation": "One bad argument at a time. In-range grains divisible by 32 but not 64 return 0x80420001 pending measurement. Error order is unknown. A second core replaces the first here",
     },
     "h_SasSetNoise": {
         "status": "partial",
@@ -2930,7 +2930,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PPSSPP caa91b54b53585811b0fd84405ea04aec72a952b Core/HLE/sceSas.cpp sceSasSetGrain, the bounds of the init; derived, not PSP-measured",
             "tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain",
         ],
-        "limitation": "The size check follows the recorded Init cases. Both calls stop for in-range multiples of 32 between multiples of 64. SetGrain itself is unmeasured.",
+        "limitation": "The size check follows the recorded Init cases. Both calls report 0x80420001 for in-range multiples of 32 between multiples of 64. SetGrain itself is unmeasured.",
     },
     "h_SasGetGrain": {
         "status": "partial",
@@ -5121,7 +5121,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "probe case hle-user-misc, row misc-printf (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): 0 for a plain text, for one with a number and a string, and for an empty one",
             "tests/native/hle_thread_selftest.c:test_guest_log_framing",
         ],
-        "limitation": "the text goes to the host log; an unreadable format stops by name. Its PSP result and a debug console are unmeasured",
+        "limitation": "the text goes to the host log; an unreadable format returns 0x80000103. Its PSP result and a debug console are unmeasured",
     },
     "h_LibcClock": {
         "status": "partial",

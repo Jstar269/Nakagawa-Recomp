@@ -376,16 +376,19 @@ two can be compared call by call (#2148). The check is the `SR_MODE_COSIM` lane 
   flag, not the guest-visible interrupt state, which the lane leaves untouched.
 - **HLE lane.** Guest memory and CPU state go back to the input state and the handler runs as in
   `SR_MODE_HLE`. Its result is what the guest keeps, so a difference never changes a run.
-- **Compared.** `v0`, `v1`, the raw bits of `f0` through `f31`, saved registers (`s0` through `s7`,
-  `gp`, `sp`, `fp`), scratch registers (`at`, `a0` through `a3`, `t0` through `t9`, `hi`, `lo`) and every
-  byte of scratchpad, eDRAM and RAM except the dead stack below the caller's `$sp` (64 KiB by default).
-  HLE writes 0xdeadbeef to scratch registers. A difference there alone need not mean a bug.
+- **Compared.** `v0`, saved registers (`s0` through `s7`, `gp`, `sp`, `fp`, `f20` through `f31`)
+  and scratchpad, eDRAM and RAM outside the dead stack below `$sp` (64 KiB by default).
+  Only known wide returns (seek and clocks) count `v1`. Only known float returns (display,
+  power and font conversions) count `f0`. FPRs compare by bits. Other changes to `v1`,
+  `f0` through `f19`, `at`, arguments, temporaries, `hi`, `lo` and vector registers are notes.
+  They never affect the verdict, counters or first difference. HLE poisons scratch registers.
 - **Report.** `SR_COSIM_DIFF` names the call, `a0`-`a3`, both `v0` values, the first differing
-  register or byte with both values, and the number of differing bytes. `SR_COSIM_NOT_COMPARED`
-  names the reason: no guest export, the guest lane reached an import, dispatch refused the
+  register and the first differing byte with both values, and the number of differing bytes. `SR_COSIM_NOT_COMPARED`
+  names the reason: no guest and host pair, the guest lane reached an import, dispatch refused the
   export, a cosim call inside another, no snapshot memory, or an HLE lane that did not end
   normally (its guest callback failed or it left a transfer pending). `SR_COSIM_MATCH` is logged
-  once per NID. None of these is ever counted as another.
+  once per NID. A selected call outside the seam or without a live pair is reported once.
+  If the selected NID never runs, shutdown reports it.
 - **VRAM.** The eDRAM window is VRAM. The snapshot first reads back what the renderer holds, and
   every VRAM page the rollback restores is committed to the renderer, so a COSIM call leaves the
   renderer and the host copy in agreement.
@@ -399,10 +402,10 @@ two can be compared call by call (#2148). The check is the `SR_MODE_COSIM` lane 
   compared.
 - **Scope.** COSIM is off by default. Build the caller and module with `--lle-import-seam`.
   Set `SR_COSIM_NID` to eight hex digits before module start. Choose a leaf whose host handler
-  keeps no private state. A successful start registers a lookup in the live export table.
+  keeps no private state. Module start and state load register the live export lookup.
   Only a translated module export with a host handler can pair. Unload drops its address
   and exposes any previous provider. The host lane skips the usual guest link for this call.
-  Every selftest case that must match first runs with a wrong HLE return value and a wrong HLE
+  Every selftest case that must match first runs with a wrong return value and a wrong
   store. Both must be reported as differences, and the output says so (`cosim control`);
   `tools/test_domain_mode.py` refuses a match accepted without them (#3911).
   A match proves only the compared call with those inputs. A difference is evidence for fixing the

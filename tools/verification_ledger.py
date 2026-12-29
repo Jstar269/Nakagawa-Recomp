@@ -73,7 +73,7 @@ CLASS_SOURCES = {
     "game-route": "No public, title-free record of the NIDs or forms a qualified title route exercised exists.",
     "synthetic": (
         "HLE: an executable host test enters the NID (`src/rt/intr_conformance.h` cells or "
-        "`tests/native/hle_thread_selftest.c` dispatch), or the handler's notes cite a `tools/test_*.py` "
+        "`tests/native/hle_thread_selftest.c` dispatch beyond an unconditional stop), or the handler's notes cite a `tools/test_*.py` "
         "module, a Makefile target, a synthetic fixture or a `tests/native` selftest function that "
         "enters that NID in a call an assertion checks, in a file a Makefile selftest target builds "
         "(see Limits). VFPU: the census lists a differential test (synthetic corpus, fuzz or interpreter "
@@ -941,7 +941,7 @@ def classify_hle(
                 raise LedgerError(f"{e['canonical_name']} ({e['nid']}) is HOST_TESTED with no conformance "
                                   "cell or selftest dispatch recorded")
             cls, basis = "synthetic", " and ".join(parts)
-        elif tests:
+        elif tests and not reg.get("stop_only"):
             cls, basis = "synthetic", "registry evidence `" + tests[0].split(" ", 1)[0] + "`"
         else:
             cls, basis = "unverified", "no recorded evidence"

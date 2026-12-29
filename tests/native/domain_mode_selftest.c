@@ -413,7 +413,8 @@ static void exp_same(CpuState *s) {
     s_export_ran++;
     MEM_W8(COSIM_DATA, 0xA5u);
     MEM_W8(s->r[29] - 16u, 0x77u);
-    if (s->r[4] != COSIM_A0) s->r[4] = 0xDEADBEEFu;
+    s->r[4] = 0xDEADBEEFu;
+    s->fi[0] = s->r[3] = 0x80000000u;
     s->r[2] = s_syscall_canned;
 }
 
@@ -682,14 +683,20 @@ static void test_cosim_dual_run(void) {
     CHECK(s.r[4] == COSIM_A0 && s.r[29] == COSIM_SP && s.flow_kind == SR_FLOW_NONE,
           "CpuState after COSIM is the HLE lane's, flow clear");
 
-    /* A caller-saved clobber is visible even when the return word agrees. */
-    cosim_fixture(&s, EXP_SAME);
-    s.r[4] = 7u;
-    sr_import_call(&s, NID_PAIR, STUB_PC);
-    sr_domain_cosim_last_result(&r);
-    CHECK(r.outcome == SR_COSIM_OUTCOME_DIFF && r.first_kind == SR_COSIM_DIFF_REGISTER &&
-              r.diff_reg == 4u && r.guest_reg == 0xDEADBEEFu && r.hle_reg == 7u &&
-              s_syscall_last_a0 == 7u && s.r[4] == 7u, "report the clobber and restore the HLE input");
+    CHECK(r.scratch_gpr == ((1u << 4) | (1u << 3)) && r.scratch_fpr == 1u,
+          "the clobber and unused return registers are notes");
+    /* sceKernelUSec2SysClockWide and sceDisplayGetFramePerSec write v1 and f0 respectively. */
+    const uint32_t returns[] = {0xc8cd158cu, 0xdba6c4c4u};
+    for (unsigned i = 0; i < 2; i++) {
+        cosim_fixture(&s, EXP_SAME);
+        CHECK(sr_domain_bind_nid(SR_DOMAIN_MEDIA, returns[i]) == 0 &&
+              sr_import_register_export(returns[i], EXP_SAME) == 0, "bind a typed return");
+        sr_import_call(&s, returns[i], STUB_PC);
+        sr_domain_cosim_last_result(&r);
+        CHECK(r.outcome == SR_COSIM_OUTCOME_DIFF && r.guest_reg == 0x80000000u && r.hle_reg == 0 &&
+              r.first_kind == (i ? SR_COSIM_DIFF_FPR : SR_COSIM_DIFF_REGISTER) &&
+              r.diff_reg == (i ? 0u : 3u), "typed return %u must count", i);
+    }
 
     /* The dead-stack window is the only exclusion: with it off, the guest
      * lane's frame byte below $sp is a difference. */

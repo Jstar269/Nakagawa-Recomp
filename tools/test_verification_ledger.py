@@ -103,6 +103,11 @@ class LedgerTests(unittest.TestCase):
             if row["nid"] in fake:
                 self.assertEqual(row["class"], "unverified", row)
 
+    def test_a_named_stop_alone_is_not_evidence(self) -> None:
+        classes = {int(row["nid"], 16): row["class"] for row in self.ledger["hle"]}
+        for nid in (0x9F9B46B9, 0x0ED48FE2, 0x2255551E, 0x7D1FBED3):
+            self.assertEqual(classes[nid], "unverified", hex(nid))
+
     def test_game_route_has_no_public_source(self) -> None:
         self.assertEqual(self.ledger["summary"]["hle"]["game-route"], 0)
         self.assertEqual(self.ledger["summary"]["vfpu"]["game-route"], 0)

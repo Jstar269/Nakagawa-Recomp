@@ -104,7 +104,8 @@ SrDomain sr_domain_lookup_nid(uint32_t nid);
 int sr_import_register_export(uint32_t nid, uint32_t guest_addr);
 int sr_import_lookup_export(uint32_t nid, uint32_t *guest_addr_out);
 void sr_import_module_started(uint32_t (*resolve)(uint32_t));
-int sr_import_host_only(uint32_t nid);
+int sr_import_host_only(const struct CpuState *s, uint32_t nid);
+void sr_cosim_thread_exit(uint32_t uid);
 
 /* Import seam (spec section 4). Return contract:
  *   0  the import was handled (HLE executed, COSIM recorded plus HLE,
@@ -138,9 +139,9 @@ uint32_t sr_domain_last_cosim_nid(void);
  *   2. Guest memory and CpuState go back to the input state, and the HLE lane
  *      runs exactly as SR_MODE_HLE does. Its result is what the guest keeps:
  *      a difference never changes what the guest sees.
- * Compare v0, v1, all 32 FPRs by bits, saved and scratch registers, then
+ * Compare v0, known v1/f0 returns and saved registers (including f20-f31), then
  * scratchpad, eDRAM and RAM except the dead stack below the caller's $sp
- * (sr_domain_cosim_set_dead_stack). Scratch differences include HLE poison.
+ * (sr_domain_cosim_set_dead_stack). Scratch and VFPU differences are notes only.
  * The eDRAM window is VRAM: the snapshot first reads back what the
  * renderer holds, and each rolled-back VRAM page is committed to it.
  *
@@ -152,7 +153,7 @@ uint32_t sr_domain_last_cosim_nid(void);
  *     reached an import, dispatch rejected the export, a cosim call nested in
  *     another, no guest arena, no snapshot memory, the HLE lane did not end
  *     normally).
- * MATCH is logged once per NID; DIFF and NOT_COMPARED every time. A match
+ * MATCH and a missing runtime pair are logged once per NID. A match
  * proves only the compared call with those inputs. The snapshot is taken
  * only in COSIM mode, which nothing enables by default. */
 typedef enum SrCosimOutcome {
@@ -170,7 +171,8 @@ typedef enum SrCosimReason {
     SR_COSIM_REASON_REENTRY = 4,         /* cosim call inside another's lane */
     SR_COSIM_REASON_NO_ARENA = 5,        /* guest memory not initialised */
     SR_COSIM_REASON_NO_MEMORY = 6,       /* snapshot allocation failed */
-    SR_COSIM_REASON_HLE_FLOW = 7         /* HLE lane left a pending flow */
+    SR_COSIM_REASON_HLE_FLOW = 7,        /* HLE lane left a pending flow */
+    SR_COSIM_REASON_NO_SEAM = 8
 } SrCosimReason;
 
 /* Where the first difference was found. */
@@ -179,9 +181,7 @@ typedef enum SrCosimDiffKind {
     SR_COSIM_DIFF_V0 = 1,
     SR_COSIM_DIFF_REGISTER = 2,
     SR_COSIM_DIFF_MEMORY = 3,
-    SR_COSIM_DIFF_FPR = 4,
-    SR_COSIM_DIFF_HI = 5,
-    SR_COSIM_DIFF_LO = 6
+    SR_COSIM_DIFF_FPR = 4
 } SrCosimDiffKind;
 
 typedef struct SrCosimResult {
@@ -194,6 +194,8 @@ typedef struct SrCosimResult {
     uint32_t hle_v0;
     SrCosimDiffKind first_kind;
     uint32_t diff_reg;           /* GPR or FPR number */
+    uint32_t scratch_gpr, scratch_fpr, scratch_v[4]; /* one bit per differing register */
+    int hi_diff, lo_diff;
     uint32_t guest_reg;
     uint32_t hle_reg;
     uint32_t first_addr;         /* guest physical address of the first byte */

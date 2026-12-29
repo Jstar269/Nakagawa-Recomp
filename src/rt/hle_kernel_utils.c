@@ -160,12 +160,12 @@ static int guest_printf_to_log(CpuState *s) {
 /* sceKernelPrintf returns 0 and not a length: PSP-measured (PSP-HLE-USER-MISC-001 misc-printf) for
  * "nk\n", for "%d %s\n" and for an empty text, from a user program with no debug console. */
 static uint32_t h_KernelPrintf(CpuState *s) {
-    return guest_printf_to_log(s) < 0 ? hle_unmodelled_stop("sceKernelPrintf", "unreadable format") : 0u;
+    return guest_printf_to_log(s) < 0 ? hle_note_error("sceKernelPrintf format", A0, SCE_KERNEL_ERROR_ILLEGAL_ADDR) : 0u;
 }
 /* The kernel's own printf returns the length here; no PSP was asked for this one. */
 static uint32_t h_KernelStdioPrintf(CpuState *s) {
     const int written = guest_printf_to_log(s);
-    if (written < 0) return hle_unmodelled_stop("printf", "unreadable format");
+    if (written < 0) return hle_note_error("printf format", A0, SCE_KERNEL_ERROR_ILLEGAL_ADDR);
     static int noted;
     if (!noted) {
         noted = 1;
