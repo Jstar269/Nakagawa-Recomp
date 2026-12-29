@@ -856,6 +856,8 @@ typedef struct Sdl3VkInfo {
     int      device_features, device_features2;
     int      present_ids;            /* VK_KHR_present_id and VK_KHR_present_wait are on */
     int      portability_subset;
+    int      dynamic_state;          /* VK_EXT_extended_dynamic_state and _state3 are on, with the features
+                                      * for blend, culling and depth set while recording (#4076) */
 } Sdl3VkInfo;
 int sdl3vk_get_vk(Sdl3VkInfo *out);
 

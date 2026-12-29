@@ -1012,6 +1012,16 @@ totals by reason and cause.
   device is made. Unset, the interlock is taken where the device has it; an unknown value says
   so once and gets the same default. A forced path the device lacks is refused with its reason,
   and the snapshot path runs.
+- `SR_GPU_DYNAMIC_STATE=0|1` — one pipeline for each PSP state, or one that all of them share (#4076); read
+  before the device is made. With `1`, a device with `VK_EXT_extended_dynamic_state`,
+  `VK_EXT_extended_dynamic_state3` and their features for the blend enable, the blend equation and the write
+  mask gets blend, culling and depth while the batches are recorded. A game then needs three pipelines at
+  most, one for ordinary draws and two for the interlock's (depth tested by the pipeline or by the shader),
+  and the renderer makes them at its start, so the first draw of a new state has nothing to compile. Unset,
+  it is on for NVIDIA's driver and Mesa's software driver, where the self-test draws the same pictures both
+  ways (`gpu-coherence-selftest`, `pipe-shared`; the legs over a pipeline cache or a list of pipelines run
+  with one for each state). To add a driver, run `gpu_coherence_selftest --dynamic-state 1` on it and name it
+  in `sdl3vk.c`, `dynamic_state_wanted`. `gegpu: pipelines:` says at the start which way the run takes.
 - `SR_GPU_READBACK_FULL=1` — copy the whole scaled target on a readback to guest memory, the
   reference path for the default copy of the rows guest memory keeps (#323).
 - `SR_GPU_PIPELINE_CACHE=0` — run without the pipeline cache in `<data root>/cache/gegpu`

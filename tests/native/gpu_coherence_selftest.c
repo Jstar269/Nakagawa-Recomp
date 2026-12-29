@@ -197,6 +197,8 @@ static int validation_clean(void) {
  * selftest never reads or writes the user's cache folder.
  * `--dst-read snapshot|interlock` sets SR_GPU_DST_READ (#2109), which sdl3vk_init reads before it
  * makes the device. `--kill-variants 1` sets SR_GPU_KILL_VARIANTS (the discard-free pipelines, #2578).
+ * `--dynamic-state 0|1` sets SR_GPU_DYNAMIC_STATE: with 0 a pipeline per PSP state, as on a device without the
+ * extensions of the shared ones (#4076).
  * `--startup-check 1|fail` sets SR_GPU_STARTUP_CHECK; with fail the run checks only that the failed
  * check left it to the software renderer.
  * `--prewarm 1`, with `--pipeline-cache DIR`, sets SR_GPU_PREWARM (pipelines made ahead from DIR's list).
@@ -373,6 +375,7 @@ int main(int argc, char **argv) {
                          : strcmp(argv[i], "--live-scale-ref") == 0 ? "SR_GPU_LIVE_SCALE_REF"
                          : strcmp(argv[i], "--dst-read") == 0 ? "SR_GPU_DST_READ"
                          : strcmp(argv[i], "--kill-variants") == 0 ? "SR_GPU_KILL_VARIANTS"
+                         : strcmp(argv[i], "--dynamic-state") == 0 ? "SR_GPU_DYNAMIC_STATE"
                          : strcmp(argv[i], "--startup-check") == 0 ? "SR_GPU_STARTUP_CHECK"
                          : strcmp(argv[i], "--prewarm") == 0 ? "SR_GPU_PREWARM"
                          : strcmp(argv[i], "--ace") == 0 ? "SR_ACE" : NULL;

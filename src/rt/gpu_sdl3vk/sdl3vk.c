@@ -283,6 +283,7 @@ static unsigned s_terminal_lines = 0;
 static int      s_denorm_preserve_f32 = 0;   /* see sdl3vk_init: VK_KHR_shader_float_controls */
 static int      s_portability_subset = 0;    /* see sdl3vk_init: VK_KHR_portability_subset */
 static int      s_dst_read = SDL3VK_DST_READ_SNAPSHOT;   /* see sdl3vk_init: SR_GPU_DST_READ */
+static int      s_dynamic_state = 0;         /* see dynamic_state_wanted: SR_GPU_DYNAMIC_STATE */
 static uint32_t s_dev_extensions = 0;        /* what vkCreateDevice was given (sdl3vk_get_vk) */
 static int      s_dev_features = 0, s_dev_features2 = 0;
 static VkInstanceCreateFlags s_inst_flags = 0;   /* what vkCreateInstance was given (sdl3vk_get_vk) */
@@ -2417,6 +2418,28 @@ static int device_type_rank(VkPhysicalDeviceType type) {
     }
 }
 
+/* Blend, culling and depth state set while recording instead of fixed in a pipeline (#4076): ge_gpu.c
+ * then needs one pipeline per shader, not one per state a game uses, so a state's first draw has nothing to
+ * compile. It takes both extensions (`listed`) and these four features. Unasked, only the drivers get it on
+ * which gpu_coherence_selftest drew the same pictures both ways: NVIDIA's and Mesa's software one, which
+ * hosted CI draws with. Another emulator had to turn the blend state off on AMD's. SR_GPU_DYNAMIC_STATE=1
+ * takes it on every device that has it, 0 on none. */
+static int dynamic_state_wanted(int listed) {
+    const char *env = getenv("SR_GPU_DYNAMIC_STATE");
+    if (!listed || (env && strcmp(env, "0") == 0)) return 0;
+    VkPhysicalDeviceProperties pp;
+    vkGetPhysicalDeviceProperties(s_pdev, &pp);
+    if (!(env && strcmp(env, "1") == 0) && pp.vendorID != 0x10DEu && pp.vendorID != VK_VENDOR_ID_MESA) return 0;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT d3 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT };
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT d1 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, .pNext = &d3 };
+    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &d1 };
+    vkGetPhysicalDeviceFeatures2(s_pdev, &f2);
+    return d1.extendedDynamicState && d3.extendedDynamicState3ColorBlendEnable &&
+           d3.extendedDynamicState3ColorBlendEquation && d3.extendedDynamicState3ColorWriteMask;
+}
+
 /* The index of the device init takes among `n` presentable candidates of the given types, in
  * enumeration order: the lowest rank, and the earliest of equal rank. -1 when `n` is 0. */
 static int pick_device_index(const VkPhysicalDeviceType *types, uint32_t n) {
@@ -2997,12 +3020,15 @@ static int vulkan_start(void) {
             else extensions_known = 1;
         }
         int have = 0, have_interlock = 0, have_present_id = 0, have_present_wait = 0;
+        int have_dyn1 = 0, have_dyn3 = 0;
         if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS) {
             extensions_known = 1;
             for (uint32_t i = 0; i < nx; i++) {
                 if (strcmp(xs[i].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME) == 0) have = 1;
                 if (strcmp(xs[i].extensionName, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == 0)
                     have_interlock = 1;
+                if (strcmp(xs[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) == 0) have_dyn1 = 1;
+                if (strcmp(xs[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) == 0) have_dyn3 = 1;
                 if (strcmp(xs[i].extensionName, VK_KHR_PRESENT_ID_EXTENSION_NAME) == 0) have_present_id = 1;
                 if (strcmp(xs[i].extensionName, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0)
                     have_present_wait = 1;
@@ -3064,6 +3090,7 @@ static int vulkan_start(void) {
         }
         fprintf(stderr, "sdl3vk: destination reads: %s\n",
                 s_dst_read == SDL3VK_DST_READ_INTERLOCK ? "interlock" : "snapshot");
+        s_dynamic_state = dynamic_state_wanted(have_dyn1 && have_dyn3);
         if (have) {
             VkPhysicalDeviceFloatControlsPropertiesKHR fc = {
                 .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES_KHR };
@@ -3074,7 +3101,7 @@ static int vulkan_start(void) {
             s_feature_support.denorm_preserve_f32 = s_denorm_preserve_f32 != 0;
         }
     }
-    const char *dev_ext[7] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    const char *dev_ext[9] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     uint32_t dev_ext_n = 1u;
     if (s_portability_subset) dev_ext[dev_ext_n++] = "VK_KHR_portability_subset";
     if (s_denorm_preserve_f32) dev_ext[dev_ext_n++] = VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME;
@@ -3085,6 +3112,10 @@ static int vulkan_start(void) {
         dev_ext[dev_ext_n++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
     }
     if (s_hdr_metadata) dev_ext[dev_ext_n++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
+    if (s_dynamic_state) {
+        dev_ext[dev_ext_n++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
+        dev_ext[dev_ext_n++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
+    }
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
@@ -3136,6 +3167,17 @@ static int vulkan_start(void) {
     if (s_present_ids) {
         present_id_on.pNext = (void *)dci.pNext;
         dci.pNext = &present_wait_on;
+    }
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT dyn1_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
+        .extendedDynamicState = VK_TRUE };
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT dyn3_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, .pNext = &dyn1_on,
+        .extendedDynamicState3ColorBlendEnable = VK_TRUE, .extendedDynamicState3ColorBlendEquation = VK_TRUE,
+        .extendedDynamicState3ColorWriteMask = VK_TRUE };
+    if (s_dynamic_state) {
+        dyn1_on.pNext = (void *)dci.pNext;
+        dci.pNext = &dyn3_on;
     }
     s_dev_extensions = dci.enabledExtensionCount;
     s_dev_features = dci.pEnabledFeatures != NULL;
@@ -5197,6 +5239,7 @@ int sdl3vk_get_vk(Sdl3VkInfo *out) {
     out->device_features2 = s_dev_features2;
     out->present_ids = s_present_ids;
     out->portability_subset = s_portability_subset;
+    out->dynamic_state = s_dynamic_state;
     return 1;
 }
 
