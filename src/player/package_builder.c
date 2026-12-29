@@ -319,6 +319,16 @@ bool (*package_builder_folder_read_only)(const char *path) = nk_platform_folder_
 #define package_builder_folder_read_only nk_platform_folder_is_read_only
 #endif
 
+/* What the unpacking of a packed ZIP asks for the free space, and what puts a written file on
+   the disk. */
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+bool (*package_builder_unpack_free_space)(const char *, uint64_t *) = nk_platform_available_disk_bytes;
+bool (*package_builder_unpack_flush)(FILE *) = nk_platform_sync_file;
+#else
+#define package_builder_unpack_free_space nk_platform_available_disk_bytes
+#define package_builder_unpack_flush nk_platform_sync_file
+#endif
+
 /* The default MSYS2 UCRT64 install (docs/SETUP.md, "PATH order"): on Windows the build
    and its preflight look in it after MSYS_PATH. Only their Windows branches read it. A test's
    own build of the player may define it, as NULL for none; no released build does (#5505). */
@@ -3444,8 +3454,9 @@ static PackageBuildLockScan package_build_scan_locks(const char *data_root) {
 /* The digits of the list's SHA-256 that name its folder: few, since they lengthen every path. */
 #define UNPACK_NAME_DIGITS 12u
 /* Files are put on the disk this many at a time, side by side: one after the other each waits
-   for the drive. */
-#define UNPACK_SYNC_FILES 128u
+   for the drive. They stay open until then, so it is far below the 512 streams of the Windows C
+   library and the 256 descriptors a macOS program starts with. */
+#define UNPACK_SYNC_FILES 64u
 #define UNPACK_SYNC_THREADS 8u
 /* What a file takes on the drive beyond its size, at most: the rest of its last cluster. */
 #define UNPACK_CLUSTER_BYTES 4096u
@@ -3695,7 +3706,7 @@ typedef struct {
     PackageUnpackProgress progress;
     void *context;
     char part[NK_MAX_PATH];              /* the folder written to, <name>.part */
-    size_t unsynced[UNPACK_SYNC_FILES];  /* files written and not yet put on the disk */
+    FILE *unsynced[UNPACK_SYNC_FILES];   /* files written, open until they are on the disk */
     size_t unsynced_count;
     size_t first_folder;                 /* of the folders being put on the disk */
     int sync_errors[UNPACK_SYNC_FILES];  /* by slot, as sync_failed */
@@ -3735,16 +3746,18 @@ static bool unpack_go_on(UnpackJob *job) {
     return false;
 }
 
+/* Puts a written file on the disk, then closes it. It is not closed before: a virus scanner can
+   hold a closed file without sharing it for writing, and it could not be opened again. */
 static void unpack_sync_file(void *ctx, size_t slot) {
     UnpackJob *job = (UnpackJob *)ctx;
-    char path[NK_MAX_PATH];
-    job->sync_failed[slot] = true;
-    if (!bundle_join(path, sizeof(path), job->part, job->list->files[job->unsynced[slot]].path)) return;
+    FILE *file = job->unsynced[slot];
     nk_platform_clear_stream_error();
-    FILE *file = nk_fopen_utf8(path, "r+b");
-    bool synced = file && nk_platform_sync_file(file);
-    if (file && fclose(file) != 0) synced = false;
+    bool synced = package_builder_unpack_flush(file);
     if (!synced) job->sync_errors[slot] = nk_platform_last_stream_error();
+    if (fclose(file) != 0 && synced) {
+        job->sync_errors[slot] = nk_platform_last_stream_error();
+        synced = false;
+    }
     job->sync_failed[slot] = !synced;
 }
 
@@ -3760,6 +3773,11 @@ static bool unpack_sync_files(UnpackJob *job) {
     const size_t count = job->unsynced_count;
     job->unsynced_count = 0;
     return unpack_sync(job, count, unpack_sync_file);
+}
+
+/* What a stop or a failure left open. Windows removes no file that is. */
+static void unpack_close_files(UnpackJob *job) {
+    while (job->unsynced_count > 0u) (void)fclose(job->unsynced[--job->unsynced_count]);
 }
 
 /* Whether these are the bytes the list names. */
@@ -3791,12 +3809,15 @@ static bool unpack_put(UnpackJob *job, UnpackFile *file, const unsigned char *da
     }
     nk_platform_clear_stream_error();
     FILE *out = nk_fopen_utf8(path, "wb");
-    bool written = out && fwrite(data, 1u, size, out) == size;
-    if (out && fclose(out) != 0) written = false;
-    if (!written) return unpack_fail(job, nk_platform_last_stream_error());
+    /* Flushed here, so a full disk is found at the file it stops. */
+    if (!out || fwrite(data, 1u, size, out) != size || fflush(out) != 0) {
+        const int error = nk_platform_last_stream_error();
+        if (out) (void)fclose(out);
+        return unpack_fail(job, error);
+    }
     file->written = true;
     job->done_bytes += size;
-    job->unsynced[job->unsynced_count++] = (size_t)(file - job->list->files);
+    job->unsynced[job->unsynced_count++] = out;
     if (job->unsynced_count == UNPACK_SYNC_FILES && !unpack_sync_files(job)) return false;
     return unpack_go_on(job);
 }
@@ -3982,7 +4003,7 @@ static bool unpack_has_room(UnpackJob *job, const char *tools) {
     uint64_t available = 0;
     uint64_t needed = job->list->total_bytes +
         (uint64_t)(job->list->count + job->list->folder_count) * UNPACK_CLUSTER_BYTES;
-    if (!nk_platform_available_disk_bytes(tools, &available) || available >= needed) return true;
+    if (!package_builder_unpack_free_space(tools, &available) || available >= needed) return true;
     return unpack_fail_errno(job, ENOSPC);
 }
 
@@ -4006,6 +4027,7 @@ static void unpack_locked(UnpackJob *job, const char *data_root, const char *too
         (void)unpack_fail(job, nk_platform_last_os_error());
     }
     if (job->result != PACKAGE_UNPACK_DONE) {
+        unpack_close_files(job);
         (void)bootstrap_remove_tree(job->part);
         return;
     }

@@ -14,6 +14,7 @@ from typing import Literal
 import hashlib
 import os
 import random
+import struct
 import tarfile
 import unittest
 from unittest import mock
@@ -25,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import publication_policy
 import public_export
 import publish_audit
+import stage_install
 from nk_core import package_cache
 from nk_core.git_isolation import isolated_git_env, run_git
 
@@ -392,6 +394,82 @@ class ReleaseArtifactTests(unittest.TestCase):
             warnings.simplefilter("ignore", UserWarning)
             archive.writestr("source.zip", again)
         self.assertIn("ARTIFACT_MEMBER_UNEXPECTED: source.zip", self._refused(twice))
+
+    @staticmethod
+    def _hide(archive: bytes, where: str, hidden: bytes) -> bytes:
+        """``archive`` with ``hidden`` in it where no reader of its files looks; every offset still fits."""
+        if where == "before the first entry":
+            return hidden + archive
+        if where in ("an extra field", "an entry comment", "the archive comment"):
+            out = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(archive)) as old, zipfile.ZipFile(out, "w") as new:
+                for number, info in enumerate(old.infolist()):
+                    data = old.read(info)
+                    if number == 0 and where == "an extra field":
+                        info.extra = struct.pack("<HH", 0x9999, len(hidden)) + hidden
+                    elif number == 0 and where == "an entry comment":
+                        info.comment = hidden
+                    new.writestr(info, data)
+                if where == "the archive comment":
+                    new.comment = hidden
+            return out.getvalue()
+        # The last entry ends where the directory starts, so the rest goes there.
+        with zipfile.ZipFile(io.BytesIO(archive)) as old:
+            last = old.infolist()[-1]
+        changed = bytearray(archive)
+        directory, = struct.unpack_from("<I", changed, len(changed) - 6)
+        record = changed.rindex(b"PK\x01\x02")
+        at = directory
+        if where == "the last local header":
+            at = last.header_offset + 30 + len(last.filename.encode())
+            struct.pack_into("<H", changed, last.header_offset + 28, len(hidden))
+        elif where == "the last packed data":
+            struct.pack_into("<I", changed, last.header_offset + 18, last.compress_size + len(hidden))
+            struct.pack_into("<I", changed, record + 20, last.compress_size + len(hidden))
+        struct.pack_into("<I", changed, len(changed) - 6, directory + len(hidden))
+        changed[at:at] = hidden
+        return bytes(changed)
+
+    def test_an_inner_archive_holds_nothing_but_its_entries(self):
+        files = self._packed_reference()
+        with zipfile.ZipFile(self._packed_zip(files)) as archive:
+            packs = {name: archive.read(name) for name in publish_audit.ARTIFACT_PACKS}
+        hidden = bytes(14000)
+        for pack, data in packs.items():
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                first, last = archive.namelist()[0], archive.namelist()[-1]
+            for where, problem in (
+                    ("before the first entry", f"holds other bytes before {first}"),
+                    ("between the last entry and the directory", "holds other bytes after its entries"),
+                    ("an extra field", f"gives {first} an extra field"),
+                    ("an entry comment", f"gives {first} a comment"),
+                    ("the archive comment", "has an archive comment"),
+                    ("the last local header", f"gives {last} an extra field"),
+                    ("the last packed data", f"holds other bytes in the packed data of {last}")):
+                with self.subTest(pack=pack, where=where):
+                    changed = self._hide(data, where, hidden)
+                    # Its files still read whole, so only the archive's own bytes can tell.
+                    with zipfile.ZipFile(io.BytesIO(changed)) as archive:
+                        self.assertIsNone(archive.testzip())
+                    self.assertEqual(self._refused(self._packed_zip(files, change={pack: changed})),
+                                     f"artifact audit: FAIL: ARTIFACT_PACK_BYTES: {pack} {problem}\n")
+
+    def test_the_archives_of_the_release_packer_pass(self):
+        self.members.update({"source/src/rt/\u00e9t\u00e9.c": b"int accent;\n", "source/src/rt/empty.h": b"",
+                             "source/src/rt/big.c": b"int big;\n" * 20000})
+        files = self._packed_reference()
+        with zipfile.ZipFile(self._packed_zip(files)) as archive:
+            held = {name: zipfile.ZipFile(io.BytesIO(archive.read(name))).namelist()
+                    for name in publish_audit.ARTIFACT_PACKS}
+        packs = {}
+        for pack, names in held.items():
+            staged = []
+            for name in names:
+                (self.root / "stage" / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / "stage" / name).write_bytes(files[name])
+                staged.append((name, self.root / "stage" / name))
+            packs[pack] = stage_install._packed_zip(staged, (2026, 1, 2, 3, 4, 6))
+        self.assertEqual(self._audit(self._packed_zip(files, change=packs))[0], 0)
 
     def _refused(self, artifact: Path) -> str:
         status, problem = self._audit(artifact)

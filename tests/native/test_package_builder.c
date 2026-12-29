@@ -3023,7 +3023,45 @@ typedef struct {
     const char *finished;    /* the folder that window puts in place just before */
     uint64_t last_done;
     uint64_t total;
+    bool scanner;            /* packed_scan looks at each call */
+#if defined(_WIN32) || defined(_WIN64)
+    HANDLE taken[PACKED_GENERATED + 16];  /* by the fixture's files */
+#else
+    bool taken[PACKED_GENERATED + 16];
+#endif
 } PackedWatch;
+
+/* A virus scanner on a file that was just written: it takes each one as soon as it can, and no
+   one opens it again. Windows: a handle that shares only reading, which a file still open for
+   writing refuses. Elsewhere there is no such handle, so a folder takes the file's name, which
+   no open gets past, root's neither. After the last file all must be there to take, and each
+   gets its name back before the folder is moved. */
+static void packed_scan(PackedWatch *watch) {
+    const PackedFixture *fx = watch->fx;
+    const bool last = watch->calls > (int)fx->count;
+    char part[NATIVE_TEST_PATH_MAX];
+    packed_folder(fx, ".part", part, sizeof(part));
+    for (size_t i = 0; i < fx->count; i++) {
+        char path[NATIVE_TEST_PATH_MAX];
+        bundle_test_path(path, sizeof(path), part, fx->files[i].path);
+#if defined(_WIN32) || defined(_WIN64)
+        if (!watch->taken[i]) {
+            HANDLE taken = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            if (taken != INVALID_HANDLE_VALUE) watch->taken[i] = taken;
+        }
+        if (last) assert(watch->taken[i] && CloseHandle(watch->taken[i]));
+#else
+        char aside[NATIVE_TEST_PATH_MAX];
+        int n = snprintf(aside, sizeof(aside), "%s.taken", path);
+        assert(n > 0 && (size_t)n < sizeof(aside));
+        if (!watch->taken[i] && nk_rename_utf8(path, aside) == 0) {
+            assert(nk_platform_mkdir_p(path));
+            watch->taken[i] = true;
+        }
+        if (last) assert(watch->taken[i] && nk_platform_remove_empty_dir(path) && nk_rename_utf8(aside, path) == 0);
+#endif
+    }
+}
 
 static bool packed_progress(void *context, uint64_t done, uint64_t total) {
     PackedWatch *watch = (PackedWatch *)context;
@@ -3047,6 +3085,7 @@ static bool packed_progress(void *context, uint64_t done, uint64_t total) {
         if (nk_platform_path_missing(path)) assert(symlink("/dev/full", path) == 0);
     }
 #endif
+    if (watch->scanner) packed_scan(watch);
     return watch->stop_at == 0 || watch->calls < watch->stop_at;
 }
 
@@ -3072,10 +3111,32 @@ static PackageUnpackState packed_state(const PackedFixture *fx, char *root, size
     return state;
 }
 
+/* No file of the unpacked tree is left open. Windows shows it by itself: it removes no open
+   file, so its folder would still be there. */
+static void assert_packed_none_open(const PackedFixture *fx) {
+#if defined(__linux__)
+    DIR *open_files = opendir("/proc/self/fd");
+    assert(open_files != NULL);
+    for (struct dirent *entry = readdir(open_files); entry; entry = readdir(open_files)) {
+        char link[64 + sizeof(entry->d_name)];
+        char target[NATIVE_TEST_PATH_MAX];
+        snprintf(link, sizeof(link), "/proc/self/fd/%s", entry->d_name);
+        ssize_t length = readlink(link, target, sizeof(target) - 1u);
+        if (length < 0) continue;
+        target[length] = '\0';
+        assert(strstr(target, fx->folder + strlen(fx->data)) == NULL);  /* "/tools/<name>" */
+    }
+    closedir(open_files);
+#else
+    (void)fx;
+#endif
+}
+
 static void assert_packed_nothing_left(const PackedFixture *fx) {
     char part[NATIVE_TEST_PATH_MAX];
     char root[NK_MAX_PATH];
     packed_folder(fx, ".part", part, sizeof(part));
+    assert_packed_none_open(fx);
     assert(nk_platform_path_missing(fx->folder) && nk_platform_path_missing(part));
     assert(packed_state(fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
 }
@@ -3180,7 +3241,7 @@ static void test_packed_tools_unpack_once_and_the_finders_use_them(void) {
 }
 
 static void test_packed_tools_stopped_anywhere_leave_nothing(void) {
-    static const int stops[] = {1, 2, 5, 127, 128, 129, 200, PACKED_GENERATED + 9, PACKED_GENERATED + 10,
+    static const int stops[] = {1, 2, 5, 63, 64, 65, 200, PACKED_GENERATED + 9, PACKED_GENERATED + 10,
                                 PACKED_GENERATED + 11};
     PackedFixture fx;
     char part[NATIVE_TEST_PATH_MAX];
@@ -3270,6 +3331,86 @@ static void test_packed_tools_stopped_anywhere_leave_nothing(void) {
     fx.data[500] = '\0';
     assert(packed_unpack(&fx, &blocked, code, message) == PACKAGE_UNPACK_FAILED);
     assert(strcmp(code, "PATH_TOO_LONG") == 0);
+    free(fx.list);
+}
+
+static void test_packed_tools_written_files_are_not_opened_again(void) {
+    PackedFixture fx;
+    char code[48];
+    char message[512];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: a virus scanner takes each written file\n");
+    packed_create(&fx, "packed-scan", "one", NULL);
+    PackedWatch watch = {0};
+    watch.scanner = true;
+    assert(packed_unpack(&fx, &watch, code, message) == PACKAGE_UNPACK_DONE);
+    assert_packed_whole(&fx);
+    assert_packed_none_open(&fx);
+    free(fx.list);
+}
+
+/* The flush of every file of this many bytes fails, as on a full disk. */
+static long s_packed_flush_fails;
+
+static bool packed_flush(FILE *file) {
+    if (ftell(file) != s_packed_flush_fails) return nk_platform_sync_file(file);
+    errno = ENOSPC;
+    return false;
+}
+
+static void test_packed_tools_a_failed_flush_leaves_nothing(void) {
+    /* Files of the first batch, one in the middle and one in the last. */
+    static const char *const fail[] = {"source/src/gen/f000.c", "source/src/rt.c", "source/docs/SETUP.md"};
+    PackedFixture fx;
+    printf("[PACKAGE_BUILDER_TEST] packed tools: a file that cannot be put on the disk\n");
+    packed_create(&fx, "packed-flush", "one", NULL);
+    package_builder_unpack_flush = packed_flush;
+    for (size_t i = 0; i < sizeof(fail) / sizeof(fail[0]); i++) {
+        char code[48];
+        char message[512];
+        PackedWatch watch = {0};
+        s_packed_flush_fails = (long)strlen(packed_file(&fx, fail[i])->text);
+        assert(packed_unpack(&fx, &watch, code, message) == PACKAGE_UNPACK_FAILED);
+        assert(strcmp(code, "DISK_FULL") == 0 && strstr(message, "unpack the build tools") != NULL);
+        assert_packed_nothing_left(&fx);
+    }
+    package_builder_unpack_flush = nk_platform_sync_file;
+    packed_unpacks(&fx);
+    free(fx.list);
+}
+
+/* What is left of a crash is gone before the free space is measured: it may be what fills the
+   disk. */
+static const PackedFixture *s_packed_measured;
+static int s_packed_measures;
+
+static bool packed_free_space(const char *path, uint64_t *available) {
+    char part[NATIVE_TEST_PATH_MAX];
+    char other[NATIVE_TEST_PATH_MAX];
+    packed_folder(s_packed_measured, ".part", part, sizeof(part));
+    assert(nk_platform_path_missing(part));
+    bundle_test_path(other, sizeof(other), s_packed_measured->data, "tools/0123456789ab.part");
+    assert(nk_platform_path_missing(other));
+    bundle_test_path(other, sizeof(other), s_packed_measured->data, "tools/0123456789ab.old");
+    assert(nk_platform_path_missing(other));
+    s_packed_measures++;
+    return nk_platform_available_disk_bytes(path, available);
+}
+
+static void test_packed_tools_leftovers_go_before_the_space_is_measured(void) {
+    PackedFixture fx;
+    char part[NATIVE_TEST_PATH_MAX];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: a crashed unpack goes before the space is measured\n");
+    packed_create(&fx, "packed-leftovers", "one", NULL);
+    packed_folder(&fx, ".part", part, sizeof(part));
+    bundle_test_write(part, "source/tools/nk_cli.py", "half");
+    bundle_test_write(fx.data, "tools/0123456789ab.part/a.txt", "another release's crashed unpack");
+    bundle_test_write(fx.data, "tools/0123456789ab.old/a.txt", "a release half removed");
+    s_packed_measured = &fx;
+    s_packed_measures = 0;
+    package_builder_unpack_free_space = packed_free_space;
+    packed_unpacks(&fx);
+    package_builder_unpack_free_space = nk_platform_available_disk_bytes;
+    assert(s_packed_measures == 1);
     free(fx.list);
 }
 
@@ -3588,6 +3729,9 @@ static void test_packed_tools_over_an_older_release(void) {
 static void test_packed_tools(void) {
     test_packed_tools_unpack_once_and_the_finders_use_them();
     test_packed_tools_stopped_anywhere_leave_nothing();
+    test_packed_tools_written_files_are_not_opened_again();
+    test_packed_tools_a_failed_flush_leaves_nothing();
+    test_packed_tools_leftovers_go_before_the_space_is_measured();
     test_packed_tools_changed_files_are_refused();
     test_packed_tools_damaged_list_is_refused();
     test_packed_tools_two_windows_at_once();

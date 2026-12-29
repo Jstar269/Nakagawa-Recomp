@@ -1517,6 +1517,8 @@ settings, create an empty file named `portable.txt` in the same folder as `nakag
 - The data root is then `data` in that folder (`<program folder>\data`, made on first start); the
   config, cache, logs and saves folders sit inside it, exactly as with
   `--user-data-root=<folder>`.
+- While Win32 long paths are off (the Windows default), keep the path of the folder that holds `bin` to 67
+  characters or fewer: in a deeper one the first build stops with `PATH_TOO_LONG`.
 - The decision is made once, in `src/core/nk_portable.h`, and handed to the platform's one
   override (`nk_platform_set_app_data_dir_override`), so the library, packages, fonts, settings,
   saves, logs and the folders the player hands to the build tools and the game all follow it.

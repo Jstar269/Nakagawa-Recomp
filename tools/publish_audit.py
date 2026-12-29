@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import IO, Callable, Iterable, Literal, Mapping, Sequence, overload
+from typing import IO, Callable, Iterable, Literal, Mapping, NoReturn, Sequence, overload
 import unicodedata
 import zipfile
 import zlib
@@ -2051,6 +2051,45 @@ def _artifact_build_identity(members: Iterable[ArtifactMember]) -> tuple[str, ..
         return package_cache.source_build_identity(Path(folder, "source"))
 
 
+def _artifact_check_pack_bytes(name: str, data: bytes, archive: zipfile.ZipFile) -> None:
+    """Refuse an inner archive that holds anything but its entries: no byte of it may go unread (#4266).
+
+    ``data`` must be, without a gap, each entry's local header, name and packed bytes, then each entry's directory
+    record and name, then the end record. So it has no extra field, no comment and nothing before, between or after
+    these, and each packed stream ends where its entry does.
+    """
+    def refuse(problem: str) -> NoReturn:
+        raise ArtifactAuditError(f"ARTIFACT_PACK_BYTES: {name} {problem}")
+
+    if archive.comment:
+        refuse("has an archive comment")
+    position = directory = 0
+    for info in archive.infolist():
+        entry = info.orig_filename
+        length = len(entry.encode("utf-8" if info.flag_bits & 0x800 else "cp437"))
+        if info.comment:
+            refuse(f"gives {entry} a comment")
+        if info.header_offset != position:
+            refuse(f"holds other bytes before {entry}")
+        # The local header ends with the lengths of its name and of its extra field.
+        if info.extra or data[position + 26:position + 30] != struct.pack("<HH", length, 0):
+            refuse(f"gives {entry} an extra field")
+        start = position + 30 + length
+        position = start + info.compress_size
+        directory += 46 + length
+        packed = data[start:position]
+        if info.compress_type == zipfile.ZIP_STORED:
+            whole = info.compress_size == info.file_size
+        else:
+            inflate = zlib.decompressobj(-zlib.MAX_WBITS)
+            inflate.decompress(packed, info.file_size + 1)
+            whole = inflate.eof and not inflate.unused_data
+        if not whole:
+            refuse(f"holds other bytes in the packed data of {entry}")
+    if len(data) != position + directory + 22:
+        refuse("holds other bytes after its entries")
+
+
 def _audit_packed_members(members: Iterable[ArtifactMember], reference: ArtifactReference) -> None:
     """Audit a package that holds its source tree and build tools packed (#4266).
 
@@ -2073,7 +2112,9 @@ def _audit_packed_members(members: Iterable[ArtifactMember], reference: Artifact
             raise ArtifactAuditError(f"ARTIFACT_MEMBER_MISSING: {name}")
     files = {name: pin for name, pin in reference.files.items() if name != ARTIFACT_SUMS}
     for name, folder in ARTIFACT_PACKS.items():
-        for member in _artifact_zip_members(zipfile.ZipFile(io.BytesIO(own[name]))):
+        archive = zipfile.ZipFile(io.BytesIO(own[name]))
+        _artifact_check_pack_bytes(name, own[name], archive)
+        for member in _artifact_zip_members(archive):
             if member.open_bytes is None or not member.path.startswith(folder):
                 raise ArtifactAuditError(f"ARTIFACT_PACK_MEMBER: {name} holds {member.path}, not a file of {folder}")
             inside.append(member)
