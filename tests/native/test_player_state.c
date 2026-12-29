@@ -22290,8 +22290,82 @@ static void test_removal_takes_no_folder_for_a_disc_id_that_is_no_name(void) {
     printf("PASS: remove game and data refuses a disc ID that is no folder name\n");
 }
 
+#if defined(__linux__) && !defined(__ANDROID__) && defined(NK_PLAYER_STATE_TEST_SEAMS)
+static void stick_test_file(const char *root, const char *relative, const char *text);
+
+/* NakagawaHost.prepare owns files/Nakagawa. A desktop override can have the same names. */
+static void test_android_factory_reset(void) {
+    char files[NK_MAX_PATH], data[NK_MAX_PATH], config[NK_MAX_PATH], path[NK_MAX_PATH];
+    const char *stamp = "20261228-010203";
+    removal_test_path(files, sizeof(files), native_test_get_root(), "files", NULL, NULL);
+    removal_test_path(data, sizeof(data), files, "Nakagawa", NULL, NULL);
+    removal_test_path(config, sizeof(config), data, "config", NULL, NULL);
+    assert(nk_platform_mkdir_p(data) && nk_platform_set_app_data_dir_override(data));
+    NkHostKind host = nk_platform_host_kind();
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    char old_files[NK_MAX_PATH], old_data[NK_MAX_PATH];
+    nk_ps_copy_env("NK_ANDROID_APP_DIR", old_files, sizeof(old_files));
+    nk_ps_copy_env("NK_ANDROID_DATA_DIR", old_data, sizeof(old_data));
+    nk_ps_set_env("NK_ANDROID_APP_DIR", files);
+    nk_ps_set_env("NK_ANDROID_DATA_DIR", data);
+    assert(nk_platform_mkdir_p(config));
+    assert(!player_app_factory_reset(app, stamp));
+    assert(!strcmp(app->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT"));
+    nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+    assert(nk_platform_set_app_data_dir_override(files));
+    assert(!player_app_factory_delete(app, stamp, true));
+    assert(nk_platform_set_app_data_dir_override(data));
+    /* Even a link within data passes the nesting check. */
+    stick_test_file(data, "other/keep", "untouched");
+    assert(nk_platform_remove_empty_dir(config) && symlink("other", config) == 0);
+    assert(!player_app_factory_reset(app, stamp) && !player_app_factory_delete(app, stamp, true));
+    assert(unlink(config) == 0);
+    removal_test_path(path, sizeof(path), files, "outside", NULL, NULL);
+    stick_test_file(path, "keep", "untouched");
+    assert(nk_platform_remove_tree(data, NULL) && symlink(path, data) == 0);
+    assert(!player_app_factory_reset(app, stamp) && !player_app_factory_delete(app, stamp, true));
+    assert(unlink(data) == 0 && nk_platform_mkdir_p(data));
+    removal_test_path(path, sizeof(path), data, "library.json", NULL, NULL);
+    assert(symlink("../outside/keep", path) == 0);
+    assert(!player_app_factory_delete(app, stamp, false));
+    assert(!strcmp(app->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT"));
+    assert(unlink(path) == 0);
+
+    const char *names[] = {"config/settings.json", "saves/slot", "games/build", "imports/game.iso",
+                           "logs/run.log"};
+    for (int mode = 0; mode < 3; ++mode) {
+        memset(app, 0, sizeof(*app));
+        for (size_t i = 0; i < 5; ++i) stick_test_file(data, names[i], "kept");
+        player_app_open_factory_reset(app);
+        assert(app->active_view == VIEW_CONFIRM_FACTORY_RESET);
+        assert(player_app_factory_reset_folders(app, NULL, PLAYER_FACTORY_RESET_FOLDERS) == 1u);
+        assert(mode ? player_app_factory_delete(app, stamp, mode == 2)
+                    : player_app_factory_reset(app, stamp));
+        assert(app->factory_reset_done && app->should_quit && !app->factory_reset_leftover[0]);
+        for (size_t i = 0; i < 5; ++i) {
+            removal_test_path(path, sizeof(path), data, names[i], NULL, NULL);
+            assert(nk_platform_file_exists(path) == (mode == 0 ? i == 4 : mode == 1 && i >= 3));
+            removal_test_path(path, sizeof(path), files, "Nakagawa-backup-20261228-010203", names[i], NULL);
+            assert(nk_platform_file_exists(path) == (i != 4));
+        }
+    }
+    free(app);
+    nk_platform_test_set_host_kind(host);
+    assert(nk_platform_set_app_data_dir_override(NULL));
+    removal_test_path(path, sizeof(path), files, "outside", "keep", NULL);
+    assert(run_log_contains(path, "untouched"));
+    nk_ps_set_env("NK_ANDROID_DATA_DIR", *old_data ? old_data : NULL);
+    nk_ps_set_env("NK_ANDROID_APP_DIR", *old_files ? old_files : NULL);
+    puts("PASS: Android reset keeps the chosen files inside the app");
+}
+#endif
+
 /* The cases of the review, one at a time (--delete-safety <number of the finding>) or all. */
 static void test_delete_safety(const char *only) {
+#if defined(__linux__) && !defined(__ANDROID__) && defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (!only || strcmp(only, "android") == 0) test_android_factory_reset();
+#endif
 #if !defined(_WIN32) && !defined(_WIN64)
     if (!only || strcmp(only, "4") == 0) test_factory_reset_keeps_an_image_named_with_a_backslash();
 #endif
@@ -57884,6 +57958,60 @@ static void memstick_move_cost_is_linear(const NkGameEntry *game, const char *ro
 }
 #endif
 
+#if defined(SAVES_TEST_PLAIN_DRIVE) && defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Android's private layout (NakagawaHost.prepare), with no old saves or hard links. */
+static void test_android_first_move(const char *root, const NkGameEntry *game) {
+    char data[NK_MAX_PATH], marker[NK_MAX_PATH], alias[NK_MAX_PATH];
+    /* Model two names for one folder with a link. Android 11 uses a bind mount
+       for this pair (AOSP system/core, android-11.0.0_r1, rootdir/init.rc). */
+    memstick_join(data, sizeof(data), root, "data/data");
+    assert(nk_platform_mkdir_p(data));
+    memstick_join(alias, sizeof(alias), root, "data/user");
+    assert(nk_platform_mkdir_p(alias));
+    memstick_join(alias, sizeof(alias), root, "data/user/0");
+    assert(symlink(data, alias) == 0);
+    memstick_join(data, sizeof(data), alias, "app/files/Nakagawa");
+    assert(nk_platform_mkdir_p(data) && nk_platform_set_app_data_dir_override(data));
+    NkHostKind host = nk_platform_host_kind();
+    nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+    s_saves_test_plain_drive = true;
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_resolve_paths(&paths) && nk_platform_path_missing(paths.saves));
+    NkLaunchSession session;
+    memstick_stock_prepare(&session, game, root);
+    assert(strcmp(session.shared_stick_saves, paths.saves) != 0);
+    memstick_stock_steps(0u);
+    assert(nk_launch_start(&session) == NK_OK);
+    memstick_restart_end(&session, &paths);
+    memstick_assert_ready(paths.saves);
+    memstick_join(marker, sizeof(marker), paths.migration, "psp-savedata/plan.json");
+    assert(run_log_contains(marker, "\"units\":[]"));
+    memstick_join(marker, sizeof(marker), paths.migration, "psp-savedata/promotion.json");
+    assert(run_log_contains(marker, "\"next_unit\":0"));
+    PlayerMovePage page = {0};
+    assert(player_review_move(&page, PLAYER_MOVE_SHOW));
+    assert(!page.restart && !page.review.groups && !page.review.folders && !page.review.choices);
+    assert(!page.review.kept && !page.review.skipped && page.review.hash[0]);
+    assert(strstr(page.summary, "Save groups 0"));
+    memstick_join(data, sizeof(data), root, "data/data/app/files/Nakagawa");
+    assert(nk_platform_set_app_data_dir_override(data));
+    assert(player_review_move(&page, PLAYER_MOVE_SHOW));
+    write_text_file(marker, "{}");
+    assert(!player_review_move(&page, PLAYER_MOVE_SHOW));
+    assert(strstr(page.summary, "MIGRATION_JOURNAL_DAMAGED"));
+    assert(unlink(marker) == 0 && !player_review_move(&page, PLAYER_MOVE_SHOW));
+    assert(strstr(page.summary, "MIGRATION_JOURNAL_MISSING"));
+    write_text_file(paths.record, "{}");
+    assert(!player_review_move(&page, PLAYER_MOVE_SHOW));
+    assert(strstr(page.summary, "SAVES_LAYOUT_DAMAGED"));
+    assert(unlink(alias) == 0);
+    s_saves_test_plain_drive = false;
+    nk_platform_test_set_host_kind(host);
+    assert(nk_platform_set_app_data_dir_override(NULL));
+    puts("PASS: Android first move with no saves or hard links");
+}
+#endif
+
 static void test_memstick_stock_restart(const char *self) {
     native_test_create_root("memstick-stock-restart");
     native_test_isolate_user_data_roots();
@@ -57916,6 +58044,9 @@ static void test_memstick_stock_restart(const char *self) {
     MemstickOldFile old[3], added;
     NkLaunchSession session;
 
+#if defined(SAVES_TEST_PLAIN_DRIVE) && defined(NK_PLAYER_STATE_TEST_SEAMS)
+    test_android_first_move(root, &game);
+#endif
 #if defined(_WIN32) || defined(_WIN64)
     memstick_move_waits_for_an_open_record(&game, root, saves, &paths);
     memstick_move_waits_for_an_open_file(&game, root, saves, &paths);

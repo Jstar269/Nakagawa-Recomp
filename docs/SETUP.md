@@ -397,6 +397,7 @@ The next start copies from the old folders. An existing `Memory Stick` stays in 
 restart fails, leave everything intact and use **Copy details** on the launch error.
 
 After the move, this page shows counts from the first copy and how many old folders remain.
+If there was nothing to move, the page shows zero save groups.
 Use **Next** to browse different versions by path and source folder. **Use the other copy**
 checks the selected version against the move record. Confirming changes the whole save for all
 games. The previous version stays in `Kept copies/Move-add-<date>`. A file that conflicts with
@@ -689,10 +690,11 @@ behind a link are never deleted: the reset names their folder instead. If anothe
 the reset works, the reset deletes none of the folders it moved and names them.
 
 Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
-data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,
-the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_UNVERIFIED_ROOT` and leaves the
-folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
-`--user-data-root` set to a new empty folder.
+data name the same existing Nakagawa folder directly. On Android, the app moves its private `files/Nakagawa`
+folder as a whole. A backup stays beside it in the app's private storage. In portable mode or with
+`--user-data-root`, the folder you chose may hold other files. Nakagawa stops with
+`FACTORY_RESET_UNVERIFIED_ROOT` and leaves it in place. On desktop, you can start with a fresh profile by
+closing the player and launching it with `--user-data-root` set to a new empty folder.
 
 ## Linux x64 archive (Experimental)
 
