@@ -786,8 +786,11 @@ def build_l4(plan: Plan) -> Asm:
     a.bc1f("nt_taken")
     a.nop()
     a.i(0x09, 0, 10, 0)
+    a.beq(0, 0, "fold2")
+    a.nop()
     a.label("nt_taken")
     a.i(0x0D, 0, 10, 0x0020)
+    a.label("fold2")
     a.rr(9, 10, 9, 0, 0x25)
     store_word(3, 9)
 
