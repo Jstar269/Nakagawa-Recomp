@@ -198,7 +198,7 @@ and many games still stop at a named limit ([whole library](COMPATIBILITY.md#who
      retail it names each file to supply (`EBOOT.elf`, or the module's own name) with the disc file it is a copy of
      and the per-title folder `titles/<DISC_ID>/decrypted`. The game-found card, the wizard's Verify step and the
      title page show that list with OPEN FOLDER and CHECK AGAIN, which checks the same disc again without a new
-     import ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)); the title page's check also runs again
+     import; the title page's check also runs again
      by itself when a listed file appears or changes. The disc check decrypts local copies with
      the built-in tables (#1494) and reads no user-supplied or console key; the staging step itself
      does not decrypt.

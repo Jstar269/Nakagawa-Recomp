@@ -1138,7 +1138,7 @@ lead's second line and the card offers CHOOSE ANOTHER DISC and BACK. While the d
 an indeterminate bar and CANCEL. The card scrolls in a short window.
 
 A disc whose program files are encrypted, and that only needs decrypted copies the user makes from their own disc,
-is not a dead end ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). Its pill reads NEEDS YOUR FILES
+is not a dead end. Its pill reads NEEDS YOUR FILES
 (`warning` triangle), the lead says the game needs files from the user's own disc, and a FILES TO ADD box takes the
 place of the check rows: one sentence that Nakagawa couldn't decrypt some files and can use decrypted copies, one row per
 file (NEEDED in `warning` or REPLACE in `error`, the file name to put in the folder in `DATA`, and "copy of" the disc
