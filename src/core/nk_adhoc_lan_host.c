@@ -551,6 +551,22 @@ static bool discovery_text(const char *s) {
     return true;
 }
 
+/* The title in an answer: 32 bytes at most, never half a letter. A disc's title may hold line breaks
+ * and tabs, which discovery_text() refuses, so each control character becomes a space. */
+static void discovery_title(char *out, const char *game) {
+    size_t bytes = strlen(game);
+    if (bytes > 32) {
+        bytes = 32;
+        while (bytes && (game[bytes] & 0xc0) == 0x80) bytes--;
+    }
+    for (size_t i = 0; i < bytes; i++) {
+        const unsigned char c = (unsigned char)game[i];
+        const bool c1 = c == 0xc2u && (unsigned char)game[i + 1] < 0xa0u; /* U+0080 to U+009F, two bytes */
+        out[i] = c < 0x20u || c == 0x7fu || c1 ? ' ' : game[i];
+        if (c1 && i + 1 < bytes) out[++i] = ' ';
+    }
+}
+
 bool nk_lan_discovery_tick(NkLanDiscovery *d, uint64_t now, const char *game, const char *name) {
     if (!d->open) return false;
     if (nk_offline() || (d->hosting && (!game || !nk_nickname_valid(name)))) goto failed;
@@ -604,15 +620,16 @@ bool nk_lan_discovery_tick(NkLanDiscovery *d, uint64_t now, const char *game, co
             memcpy(reply + 4, &addr, 4);
             memcpy(reply + 8, &port, 2);
             memcpy(reply + 10, name, strlen(name));
-            size_t bytes = strlen(game);
-            if (bytes > 32) {
-                bytes = 32;
-                while (bytes && (game[bytes] & 0xc0) == 0x80) bytes--;
-            }
-            memcpy(reply + 43, game, bytes);
+            discovery_title(reply + 43, game);
             if (!discovery_text(reply + 43)) goto failed;
-            /* Losing one answer must not hide the room from other players. */
-            if (!discovery_send(d, ip, reply, sizeof reply) && nk_offline()) goto failed;
+            /* Losing one answer must not hide the room from other players. The second try is for an
+             * error that an earlier answer left on the socket. Five answers in a row that can't be
+             * sent mean that nobody sees this room (a firewall, for example). */
+            if (discovery_send(d, ip, reply, sizeof reply) || discovery_send(d, ip, reply, sizeof reply)) {
+                d->unsent = 0;
+            } else if (nk_offline() || ++d->unsent >= 5) {
+                goto failed;
+            }
         } else {
             if (n != REPLY_SIZE || memcmp(msg, "NKR1", 4) ||
                 memcmp(msg + 4, &from.sin_addr.s_addr, 4) || memcmp(msg + 8, &port, 2) ||

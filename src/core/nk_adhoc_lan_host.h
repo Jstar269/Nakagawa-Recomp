@@ -184,6 +184,7 @@ typedef struct NkLanDiscovery {
     uint32_t broadcast;
     uint64_t start, next;
     unsigned reads, count;
+    unsigned unsent; /* answers in a row that couldn't be sent */
     bool open, hosting;
     struct { char address[16], label[68]; } rooms[8];
 #ifdef NK_LAN_HOST_TEST_HOOKS

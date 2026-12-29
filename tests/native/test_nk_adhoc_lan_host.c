@@ -3908,6 +3908,20 @@ static void test_discovery_loss(void) {
     CHECK(nk_lan_discovery_tick(&find, 1000, NULL, NULL) &&
           nk_lan_discovery_tick(&host, 1000, "Tennis", "Sam") &&
           nk_lan_discovery_tick(&find, 1001, NULL, NULL) && find.count == 1, "the next reply arrives");
+
+    struct sockaddr_in to = {0};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(LOOPBACK_IP);
+    to.sin_port = htons(27314);
+    for (unsigned i = 0; i < 10; i++) {
+        host.fail_send_for_test = i != 4;
+        CHECK(sendto((TSock)find.fd, "NKQ1", 4, 0, (struct sockaddr *)&to, sizeof to) == 4, "ask again");
+        CHECK(nk_lan_discovery_tick(&host, 2000u + i, "Tennis", "Sam") == (i < 9) && host.open == (i < 9),
+              "one answer that gets out keeps the room, five in a row that don't end it (question %u)", i);
+    }
+    host.fail_send_for_test = false;
+    CHECK(nk_lan_discovery_start(&host, net, true, 3000), "show the room again");
+
     nk_offline_force_for_test(true);
     CHECK(!nk_lan_discovery_tick(&find, 1002, NULL, NULL) && !find.open, "offline ends a search");
     CHECK(!nk_lan_discovery_tick(&host, 1002, "Tennis", "Sam") && !host.open, "offline ends an invitation");
@@ -3932,6 +3946,19 @@ static void test_discovery_packets(void) {
           nk_lan_discovery_tick(&find, 1, NULL, NULL) && find.count == 1 &&
           !strcmp(find.rooms[0].label, "123456789012345678901234567890\xc3\xa9 / 1234567890123456789012345678901"),
           "keep a 32-byte nickname and cut the title before a split letter");
+    const char *const titles[][2] = {
+        {"Ten\nnis", "Sam / Ten nis"}, {"Ten\tnis\x7f", "Sam / Ten nis "}, {"Ten\xc2\x85nis", "Sam / Ten  nis"},
+        {"123456789012345678901234567890\n\xc2\x85", "Sam / 123456789012345678901234567890 "},
+    };
+    for (unsigned i = 0; i < sizeof titles / sizeof titles[0]; i++) {
+        find.count = 0;
+        const uint64_t now = 1000u * (i + 1u);
+        CHECK(nk_lan_discovery_tick(&find, now, NULL, NULL) &&
+              nk_lan_discovery_tick(&host, now, titles[i][0], "Sam") && host.open &&
+              nk_lan_discovery_tick(&find, now + 1u, NULL, NULL) && find.count == 1 &&
+              !strcmp(find.rooms[0].label, titles[i][1]),
+              "a control character in the title is a space in the answer (title %u)", i);
+    }
 
     struct sockaddr_in to = {0};
     to.sin_family = AF_INET;
