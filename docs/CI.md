@@ -1406,14 +1406,14 @@ revision, so a newer one leaves a warning in the run summary that names both, an
 
 **When.** It runs on the nightly schedule and on a manual run, which the classifier gives the full matrix
 whatever changed, never on a pull request, a merge group or a push, and `ci_required` doesn't read it. It has
-no `continue-on-error`, so a failure shows red on the job and on the nightly run. Its limit is 45 minutes, and the
-play step's own 35, so the logs of a run that hangs are kept. Its
+no `continue-on-error`, so a failure shows red on the job and on the nightly run. Its limit is 105 minutes, the
+play step's own 35 and the picker step's 60, so the logs of a run that hangs are kept. Its
 [first run](https://github.com/Jstar269/nakagawa-recomp/actions/runs/51866814523), on 2026-12-26, failed in the play step: the
 game's page offered no build. Until then, Android had started within half a minute, and the packages took about
 9 GB of 86 free. It has no green run yet, so the times of its later steps, and whether it is steady enough to be
 more than informational, are unmeasured. The install step prints the free space before and after.
 
-**Document picker.** After a clean game exit the job removes the app from the throwaway emulator
+**Document picker.** After a clean game exit the next step removes the app from the throwaway emulator
 and runs `python tools/android_test_runner.py picker-smoke --apk APP --test-apk TEST --payload GAME --artifacts DIR`.
 The [local commands](ANDROID_DEVELOPMENT.md#run-in-the-emulator) build both debug APKs and the payload.
 Only the test APK provides the export. Android's `UiAutomation` selects it in DocumentsUI. Cancel,

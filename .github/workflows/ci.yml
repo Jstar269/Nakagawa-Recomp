@@ -4109,7 +4109,7 @@ jobs:
           needs.classify.outputs.run_native == 'true' &&
           needs.android_build.result == 'success' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-    timeout-minutes: 45
+    timeout-minutes: 105
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -4177,7 +4177,8 @@ jobs:
             disk.dataPartition.size=4G >> "$config"
           df -h "$HOME" "$ANDROID_HOME"
 
-      # Both routes share one limit so the next step can keep the logs on a timeout.
+      # Each smoke has its own limit, a minute above what the program's waits add up to: past the job's,
+      # the last step would not run and the logs would be lost. The emulator runs on for the second.
       - name: Import and play the test game in the app
         timeout-minutes: 35
         run: |
@@ -4191,18 +4192,21 @@ jobs:
           NK_ADB="$ANDROID_HOME/platform-tools/adb" python3 tools/android_test_runner.py app-smoke \
             --apk "$RUNNER_TEMP/apk/app-debug.apk" --payload "$RUNNER_TEMP/android-smoke" \
             --artifacts "$RUNNER_TEMP/smoke-evidence" || status=$?
-          if [ "$status" -eq 0 ]; then
-            "$ANDROID_HOME/platform-tools/adb" uninstall io.github.jstar269.nakagawa
-            NK_ADB="$ANDROID_HOME/platform-tools/adb" python3 tools/android_test_runner.py picker-smoke \
-              --apk "$RUNNER_TEMP/apk/app-debug.apk" --payload "$RUNNER_TEMP/android-smoke" \
-              --test-apk "$RUNNER_TEMP/android-smoke/picker.apk" \
-              --artifacts "$RUNNER_TEMP/smoke-evidence/picker" || status=$?
-          fi
           if [ "$status" -ne 0 ]; then
             echo "the emulator's own last lines:" >&2
             tail -n 40 "$RUNNER_TEMP/smoke-evidence/emulator.txt" >&2
           fi
           exit "$status"
+
+      - name: Add the build through Android's file picker
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/platform-tools/adb" uninstall io.github.jstar269.nakagawa
+          NK_ADB="$ANDROID_HOME/platform-tools/adb" python3 tools/android_test_runner.py picker-smoke \
+            --apk "$RUNNER_TEMP/apk/app-debug.apk" --payload "$RUNNER_TEMP/android-smoke" \
+            --test-apk "$RUNNER_TEMP/android-smoke/picker.apk" \
+            --artifacts "$RUNNER_TEMP/smoke-evidence/picker"
 
       # The emulator's log, the system log and the screens: a throwaway emulator with the synthetic
       # test game, so nothing private is in them.

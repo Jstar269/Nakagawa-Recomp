@@ -2944,7 +2944,6 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertEqual(_job_if(smoke), f"{_job_if(build)} && needs.android_build.result == 'success' && {nightly}")
         self.assertIn("    needs: [classify, android_build]", smoke)
         self.assertIn("    runs-on: ubuntu-26.04", smoke)
-        self.assertIn("    timeout-minutes: 45", smoke)
         self.assertNotIn("continue-on-error", text)
         for reader in ("\n".join(blocks["ci_required"]), "\n".join(blocks["ci_quick"]),
                        (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8")):
@@ -2972,17 +2971,54 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertIn('KERNEL=="kvm", GROUP="kvm", MODE="0666"', kvm)
         self.assertIn("| sudo tee /etc/udev/rules.d/", kvm)
         self.assertLess(kvm.index("udevadm control --reload-rules"), kvm.index("udevadm trigger --name-match=kvm"))
-        play = _step_script(_named_step(text, "Import and play the test game in the app"))
         self.assertLess(text.index(kvm), text.index("Import and play the test game in the app"))
-        self.assertIn("tools/android_test_runner.py app-smoke", play)
         self.assertIn("assembleDebugAndroidTest", route)
-        self.assertIn("tools/android_test_runner.py picker-smoke", play)
-        self.assertIn('--test-apk "$RUNNER_TEMP/android-smoke/picker.apk"', play)
-        self.assertIn('exit "$status"', play)
-        # Its limit ends before the job's, so the log and the screens are kept then too.
-        self.assertIn("        timeout-minutes: 35\n", _named_step(text, "Import and play the test game in the app"))
-        # The log and the screens are kept from a failed run too.
+        # The steps' limits end before the job's, so the log and the screens are kept then too
+        # (tools/test_android_build.py holds each to its smoke's waits); so they are from a failed run.
+        limit = re.compile(r"(?m)^ +timeout-minutes: (\d+)$")
+        own = [int(_matched(limit.search(_named_step(text, name))).group(1)) for name in self._SMOKES]
+        self.assertGreaterEqual(int(_matched(limit.search(text)).group(1)), sum(own) + 10)
         self.assertIn("if: ${{ !cancelled() }}", _named_step(text, "Keep the smoke's logs and screens"))
+
+    _SMOKES = {"Import and play the test game in the app": "app-smoke",
+               "Add the build through Android's file picker": "picker-smoke"}
+
+    def test_each_smoke_ends_its_step_with_its_own_exit_code(self) -> None:
+        """The two steps run with stand-ins for the emulator, adb and Python. The second runs only after a
+        green first one, on an emulator without the app.
+
+        Mutants killed: the first step's status dropped (|| true), and a failed uninstall passed over."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        text = "\n".join(_ci_job_blocks()["android_emulator"])
+        first, second = (_named_step(text, name) for name in self._SMOKES)
+        self.assertLess(text.index(first), text.index(second))
+        self.assertNotIn("if", _step_fields(second))
+        for step, smoke in zip((first, second), self._SMOKES.values(), strict=True):
+            for uninstall, status in ((0, 0), (0, 2), *([(1, 0)] if step is second else [])):
+                with self.subTest(smoke=smoke, uninstall=uninstall, status=status), \
+                        tempfile.TemporaryDirectory(prefix="smoke step ") as tmp:
+                    root = Path(tmp)
+                    for tool, body in (("emulator/emulator", "echo the emulator speaks"),
+                                       ("platform-tools/adb", f'echo "adb $*" >> "$RUNNER_TEMP/calls"\nexit {uninstall}')):
+                        (root / tool).parent.mkdir()
+                        (root / tool).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8", newline="\n")
+                        (root / tool).chmod(0o755)
+                    stub = f'python3() {{ echo "$*" >> "$RUNNER_TEMP/calls"; return {status}; }}\n'
+                    done = subprocess.run(
+                        [bash, "--noprofile", "--norc", "-e", "-c", stub + _step_script(step)], capture_output=True,
+                        text=True, env={**os.environ, "RUNNER_TEMP": _bash_path(tmp), "ANDROID_HOME": _bash_path(tmp)},
+                        timeout=60)
+                    self.assertEqual(done.returncode, uninstall or status, done.stdout + done.stderr)
+                    calls = (root / "calls").read_text(encoding="utf-8").splitlines()
+                    if step is second:
+                        self.assertEqual(calls.pop(0), "adb uninstall io.github.jstar269.nakagawa")
+                    evidence = "smoke-evidence" + ("/picker" if step is second else "")
+                    test = f' --test-apk {_bash_path(tmp)}/android-smoke/picker.apk' if step is second else ""
+                    self.assertEqual(calls, [] if uninstall else [
+                        f"tools/android_test_runner.py {smoke} --apk {_bash_path(tmp)}/apk/app-debug.apk "
+                        f"--payload {_bash_path(tmp)}/android-smoke{test} --artifacts {_bash_path(tmp)}/{evidence}"])
 
     def test_the_emulator_image_runs_the_apps_android_and_its_pins_are_documented(self) -> None:
         """The image is the Android version the app is compiled for, a Google APIs one, since only
@@ -3337,6 +3373,12 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
                       self.build)
         self.assertIn("id: android-build", self.build)
         job = "\n".join(self.block)
+        # The picker's test app (#4972) is built by a second call, which checks the sums too.
+        calls = re.findall(r"gradle --no-daemon -p android (\w+)((?:[^\n]*\\\n)*[^\n]*)", job)
+        self.assertEqual([task for task, _ in calls], ["assembleDebug", "assembleDebugAndroidTest"])
+        for task, options in calls:
+            with self.subTest(task=task):
+                self.assertIn(" --dependency-verification strict ", options)
         # CI only checks the committed sums: it never writes them, and never relaxes the check.
         for banned in ("--write-verification-metadata", "lenient", "dependency-verification off",
                        "dependency-verification=off", "org.gradle.dependency.verification"):

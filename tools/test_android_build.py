@@ -4831,10 +4831,11 @@ class FakeEmulator:
 
     def __init__(self, *, boots: bool = True, abis: str = "x86_64,arm64-v8a", installed: bool = False,
                  tar_loses: str = "", tar_fails: bool = False, launcher: str = "", title: str = "", deaf_presses: int = 0,
+                 test_left: bool = False,
                  covered: bool = False, adb_hangs: bool = False, picture_fails: int = 0, early_tabs: int = 0) -> None:
         self.boots, self.abis, self.installed, self.tar_loses = boots, abis, installed, tar_loses
         self.launcher, self.title, self.deaf_presses, self.covered = launcher, title, deaf_presses, covered
-        self.adb_hangs, self.tar_fails = adb_hangs, tar_fails
+        self.adb_hangs, self.tar_fails, self.test_left = adb_hangs, tar_fails, test_left
         self.picture_fails, self.early_tabs = picture_fails, early_tabs
         self.late: tuple[float, dict[str, bytes]] = (0.0, {})  # what exec-in was fed, and when it is written
         self.now = 0.0
@@ -5017,7 +5018,8 @@ class FakeEmulator:
             return 0, {"sys.boot_completed": "1" if self.boots else "", "ro.product.cpu.abilist": self.abis}.get(
                 words[1], "17") + "\n"
         if words[0] == "pm":
-            listed = ["package:android"] + ([f"package:{runner.APP_ID}"] if self.installed else [])
+            listed = (["package:android"] + [f"package:{runner.APP_ID}"] * self.installed
+                      + [f"package:{runner.APP_ID}.test"] * self.test_left)
             return 0, "\n".join(name for name in listed if words[-1] in name) + "\n"
         if words[:3] == ["run-as", runner.APP_ID, "sha256sum"]:
             if self.now >= self.late[0]:
@@ -5036,6 +5038,8 @@ class FakeEmulator:
                 return 0, "INSTRUMENTATION_FAILED: process crashed"
             if self.launcher == "no verdict":
                 return 0, "INSTRUMENTATION_CODE: -1"
+            if self.launcher == "ended early":   # a verdict, but another code than Activity.RESULT_OK
+                return 0, f"INSTRUMENTATION_RESULT: passed={case}\nINSTRUMENTATION_CODE: 0\n"
             if case == "add" and self.launcher != "no unpack":
                 self.pushed = ["packages", "title-input-identities"]
             return 0, f"INSTRUMENTATION_RESULT: passed={case}\nINSTRUMENTATION_CODE: -1\n"
@@ -5252,6 +5256,7 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
             ({"boots": False}, "no started Android within 600 s"),
             ({"abis": "x86_64"}, "this device runs x86_64, not the APK's arm64-v8a"),
             ({"installed": True}, "is already installed"),
+            ({"test_left": True}, "is already installed"),
             ({"tar_loses": "Nakagawa/game.iso"}, "Nakagawa/game.iso did not reach the app's folder whole"),
             ({"tar_fails": True}, "failed (1): tar: write error: No space left on device"),
             ({"launcher": "silent"}, "no line of the launcher within 180 s"),
@@ -5306,21 +5311,26 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
         self.assertEqual(device.starts, 1)
         self.assertTrue((self.tmp / "artifacts" / "revoked.txt").is_file())
         for failure, reason in (("instrument crash", "process crashed"), ("instrument timeout", "gave no answer"),
-                                ("no verdict", "picker cancel failed"), ("no unpack", "empty")):
+                                ("no verdict", "picker cancel failed"), ("ended early", "picker cancel failed"),
+                                ("no unpack", "empty")):
             with self.subTest(failure):
                 status, _, err = self._smoke(FakeEmulator(launcher=failure), payload, picker=True)
                 self.assertEqual(status, 2)
                 self.assertIn(reason, err)
 
-    def test_the_smokes_waits_fit_the_limit_of_its_step(self) -> None:
-        """Its step in ci.yml ends it at a limit, and would take the reason and the pictures with it."""
-        waits = (runner.BOOT_SECONDS + runner.INSTALL_SECONDS + 2 * runner.START_SECONDS + 6 * runner.PRESS_SECONDS
-                 + 3 * runner.PAGE_SECONDS + runner.IMPORT_SECONDS + runner.FRAME_SECONDS + runner.END_SECONDS)
+    def test_the_smokes_waits_fit_the_limits_of_their_steps(self) -> None:
+        """A step of ci.yml ends its smoke at a limit, and would take the reason and the pictures with it."""
+        both = (runner.BOOT_SECONDS + runner.INSTALL_SECONDS + runner.START_SECONDS + 4 * runner.PRESS_SECONDS
+                + 3 * runner.PAGE_SECONDS + runner.IMPORT_SECONDS + runner.FRAME_SECONDS + runner.END_SECONDS)
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        step = workflow.split("- name: Import and play the test game in the app\n", 1)[1]
-        limit = re.match(r"\s+timeout-minutes: (\d+)\n", step)
-        assert limit is not None
-        self.assertLessEqual(waits, (int(limit[1]) - 1) * 60)
+        for name, more in (
+                ("Import and play the test game in the app", runner.START_SECONDS + 2 * runner.PRESS_SECONDS),
+                ("Add the build through Android's file picker",
+                 runner.INSTALL_SECONDS + 4 * (runner.START_SECONDS + runner.IMPORT_SECONDS))):
+            with self.subTest(step=name):
+                limit = re.match(r"\s+timeout-minutes: (\d+)\n", workflow.split(f"- name: {name}\n", 1)[1])
+                assert limit is not None
+                self.assertLessEqual(both + more, (int(limit[1]) - 1) * 60)
 
     def test_a_flat_or_malformed_screen_is_no_picture(self) -> None:
         self.assertTrue(runner.flat_picture(FakeEmulator.picture(drawn=False)))
