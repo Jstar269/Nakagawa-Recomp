@@ -12413,7 +12413,8 @@ static void test_launcher_layout(void) {
         bool compact = player_ui_compact(cases[i].form, v.pixel_w / v.display_scale,
                                          v.pixel_h / v.display_scale);
         CHECK(compact == cases[i].compact, "layout follows the device and available dp");
-        player_ui_fit_viewport(&v, compact);
+        CHECK(player_ui_fit_viewport(&v, compact) == (int)(cases[i].scale * 100 + 0.5f),
+              "#6189: Accessibility keeps the display scale after fitting the page");
         NkUiScale scale = nk_ui_scale_for_viewport(&v);
         if (compact) {
             size_t cols, want = v.pixel_w == 2400 ? 5 : v.pixel_w * 3 <= v.pixel_h * 4 ? 3 : 4;
@@ -15040,6 +15041,37 @@ static void test_settings_notice_on_every_page(void) {
             CHECK(draw_shows(draw, "Settings file is corrupt") &&
                       draw_runs_holding(draw, "Settings file is corrupt") == 1u,
                   message);
+            /* #6190: follow player_go_back and player_app_close_notices. */
+            bool direct = page == PLAYER_UI_SETTINGS_PAGE_ONLINE ||
+                          page == PLAYER_UI_SETTINGS_PAGE_NOTICES ||
+                          page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE ||
+                          page == PLAYER_UI_SETTINGS_PAGE_FONTS ||
+                          page == PLAYER_UI_SETTINGS_PAGE_UPDATES ||
+                          page == PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET ||
+                          page == PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY ||
+                          page == PLAYER_UI_SETTINGS_PAGE_SAVES ||
+                          page == PLAYER_UI_SETTINGS_PAGE_PERFORMANCE ||
+                          page == PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT;
+            CHECK(draw_shows(draw, "BACK TO SETTINGS") == direct, "Back names only a direct return");
+            if (page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC) {
+                char label[32];
+                NkUiId item = nk_ui_child_id(FLOW_ID_PROMPTS, 24u);
+                CHECK(draw_text_of(draw, nk_ui_child_id(item, 2u), label, sizeof(label)) &&
+                          strcmp(label, "BACK") == 0, "the document bar says Back");
+            }
+            if (page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC || page == PLAYER_UI_SETTINGS_PAGE_NOTICES ||
+                page == PLAYER_UI_SETTINGS_PAGE_FONTS || page == PLAYER_UI_SETTINGS_PAGE_UPDATES) {
+                nk_ui_destroy(ui);
+                model.notices_from_about = page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC ||
+                                           page == PLAYER_UI_SETTINGS_PAGE_NOTICES;
+                model.fonts_from_title = page == PLAYER_UI_SETTINGS_PAGE_FONTS;
+                model.update_charge_question = page == PLAYER_UI_SETTINGS_PAGE_UPDATES;
+                model.update_step = PLAYER_UI_UPDATE_AVAILABLE;
+                draw = settings_model_layout(&model, &ui);
+                CHECK(draw_shows(draw, model.update_charge_question ? "CANCEL" : "BACK") &&
+                          !draw_shows(draw, "BACK TO SETTINGS"),
+                      "Back goes up one step");
+            }
         }
         if (ui != NULL) nk_ui_destroy(ui);
     }
@@ -24854,7 +24886,7 @@ static void test_cheats_lead_bounds_the_file_name(void) {
         const char *name = lead + (at != NULL ? (size_t)(at - formats[has_file]) : 0u);
         const char *mark;
         memset(lead, 'x', sizeof(lead));
-        CHECK(!player_ui_cheats_lead(lead, sizeof(lead), path, has_file != 0u),
+        CHECK(!player_ui_cheats_lead(lead, sizeof(lead), path, has_file != 0u, NK_HOST_WINDOWS),
               "a 511-byte cheat file name is reported as shortened");
         CHECK(at != NULL && strlen(lead) < sizeof(lead) && after[0] != '\0' && ends_with(lead, after),
               "a 511-byte cheat file name leaves the lead's sentence after it whole");
@@ -24872,18 +24904,22 @@ static void test_cheats_lead_bounds_the_file_name(void) {
         CHECK(utf8_whole(lead), "the shortened name cuts no character");
     }
 
+    CHECK(player_ui_cheats_lead(lead, sizeof(lead), "/data/cheats/TEST.ini", false, NK_HOST_ANDROID) &&
+              strstr(lead, "Settings > Online and developer > Cheat database") && !strstr(lead, "cheats/"),
+          "Android points to the database, not the private folder");
+
     /* A launch's own name is shown whole, exactly as the format places it. */
-    CHECK(player_ui_cheats_lead(lead, sizeof(lead), "/data/cheats/ULUS10001.ini", true),
+    CHECK(player_ui_cheats_lead(lead, sizeof(lead), "/data/cheats/ULUS10001.ini", true, NK_HOST_WINDOWS),
           "a disc's own cheat file name is whole");
     CHECK(snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), "ULUS10001.ini") <
               (int)sizeof(expected),
           "the expected lead fits its buffer");
     CHECK(strcmp(lead, expected) == 0, "a disc's own cheat file name is in the lead unchanged");
-    CHECK(player_ui_cheats_lead(lead, sizeof(lead), "", false) && lead[0] == '\0',
+    CHECK(player_ui_cheats_lead(lead, sizeof(lead), "", false, NK_HOST_WINDOWS) && lead[0] == '\0',
           "no cheat file path gives no lead");
 
     /* A buffer too small for the sentence: it ends in an ellipsis, on a character boundary. */
-    CHECK(!player_ui_cheats_lead(small, sizeof(small), path, true) && strlen(small) < sizeof(small) &&
+    CHECK(!player_ui_cheats_lead(small, sizeof(small), path, true, NK_HOST_WINDOWS) && strlen(small) < sizeof(small) &&
               ends_with(small, ellipsis) && utf8_whole(small),
           "a lead that does not fit ends in an ellipsis and cuts no character");
 }
@@ -26891,6 +26927,32 @@ static void test_android_pages_offer_only_what_works(void) {
     CHECK(dump_flow_case(FLOW_SETTINGS_REPORT, dump, sizeof(dump)) &&
               strstr(dump, "\"CREATE THE REPORT\"") != NULL,
           "a PC keeps its Problem report");
+    CHECK(settings_main_move_on(true, 960, 540, 100, PLAYER_UI_ID_SETTINGS_VSYNC, NK_UI_DIR_RIGHT) ==
+              PLAYER_UI_ID_SETTINGS_ACCESSIBILITY, "Right skips the missing fullscreen rows");
+    /* #6189: use the window before safe insets, as player_apply_launcher_fullscreen does. */
+    static const struct { int form, w, h; float scale; bool choice; } windows[] = {
+        {NK_DEVICE_PHONE_OR_TABLET, 1920, 1080, 369 / 160.f, false},
+        {NK_DEVICE_PHONE_OR_TABLET, 2560, 1600, 2, true},
+        {NK_DEVICE_PHONE_OR_TABLET, 1280, 1600, 2, false},
+        {NK_DEVICE_DESKTOP, 960, 540, 1, true},
+        {NK_DEVICE_DESKTOP, 960, 960, 1, false}
+    };
+    for (size_t i = 0; i < sizeof(windows) / sizeof(windows[0]); ++i) {
+        int w = windows[i].w, h = windows[i].h;
+        bool compact = player_ui_compact(windows[i].form, w / windows[i].scale, h / windows[i].scale);
+        PlayerUiSettingsModel model = {0};
+        model.host = NK_HOST_ANDROID;
+        model.logical_width = 1280;
+        model.logical_height = 900;
+        model.launcher_fullscreen_choice = player_ui_launcher_fullscreen_choice(w, h, compact);
+        model.saves_folder = "/private/saves";
+        const NkUiDrawList *draw = settings_model_layout(&model, &ui);
+        CHECK(!draw_shows(draw, "/private") && !draw_shows(draw, "F11") &&
+                  !nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_FULLSCREEN, &rect) &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN, &rect) == windows[i].choice,
+              "Android shows only useful fullscreen choices and no private path");
+        nk_ui_destroy(ui);
+    }
     /* Settings' Open data folder and Open logs ended in an error card on every press there. */
     static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS, NK_HOST_LINUX};
     for (size_t h = 0u; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {

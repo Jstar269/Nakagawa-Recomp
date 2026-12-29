@@ -1368,7 +1368,8 @@ static size_t cheats_utf8_floor(const char *text, size_t limit) {
     return limit;
 }
 
-bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file) {
+bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file,
+                           NkHostKind host) {
     static const char ellipsis[] = NK_UI_STR(FORM_ELLIPSIS);
     const size_t mark = sizeof(ellipsis) - 1u;
     char name[PLAYER_UI_CHEATS_NAME_SHOWN];
@@ -1397,8 +1398,13 @@ bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool ha
         memcpy(name + head + mark, base + from, length - from + 1u);
         whole = false;
     }
-    written = has_file ? snprintf(out, out_size, NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), name)
-                       : snprintf(out, out_size, NK_UI_STR(ADAPTER_CHEATS_NO_FILE_FORMAT), name);
+    if (!has_file && host == NK_HOST_ANDROID) {
+        written = snprintf(out, out_size, "%s", NK_UI_STR(ADAPTER_CHEATS_NO_FILE_ANDROID));
+        whole = true;  /* No file name in this sentence. */
+    } else {
+        written = has_file ? snprintf(out, out_size, NK_UI_STR(ADAPTER_CHEATS_LEAD_OWN_FORMAT), name)
+                           : snprintf(out, out_size, NK_UI_STR(ADAPTER_CHEATS_NO_FILE_FORMAT), name);
+    }
     if (written < 0) {
         out[0] = '\0';
         return false;

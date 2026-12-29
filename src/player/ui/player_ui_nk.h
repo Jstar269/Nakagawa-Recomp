@@ -1100,6 +1100,7 @@ typedef struct {
     bool move_restart, move_use, move_next, move_remove;
     bool game_music;          /* Game page music: the open page's own clip */
     bool launcher_fullscreen;
+    bool launcher_fullscreen_choice;  /* Android landscape outside compact mode */
     /* Performance mode (#5339): whether it is on, so a row whose choice it holds says so, and
        what its page lists: the names of the Enhanced parts it turns off, by what that saves. */
     bool performance_mode;
@@ -1323,6 +1324,7 @@ typedef struct {
     /* Bundled project licence documents present on disk (LICENSE, NOTICE.md, CREDITS.md),
        and the open document's lines when page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642). */
     bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    bool fonts_from_title;
     bool notices_from_about;    /* Back leaves the notices for About, not Settings */
     PlayerUiLicenseDoc license_doc_kind;
     const char *const *license_doc_lines;
@@ -2202,7 +2204,9 @@ size_t player_ui_library_page_size(float logical_width, float logical_height,
    height from the grid's. */
 size_t player_ui_library_page_size_with_demos(float logical_width, float logical_height,
                                               size_t demo_count, size_t *columns_out);
-void player_ui_fit_viewport(NkUiViewport *viewport, bool compact);
+bool player_ui_launcher_fullscreen_choice(int w, int h, bool compact);
+/* Returns the display scale in percent for Accessibility. */
+int player_ui_fit_viewport(NkUiViewport *viewport, bool compact);
 bool player_ui_compact(int form, float width_dp, float height_dp);
 
 /* Any of those at a text scale (nk_ui_text_scale_for_viewport): the functions
@@ -2584,7 +2588,8 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
    False when anything was shortened. */
 #define PLAYER_UI_CHEATS_NAME_SHOWN 48u
 #define PLAYER_UI_CHEATS_LEAD_SIZE 320u
-bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file);
+bool player_ui_cheats_lead(char *out, size_t out_size, const char *path, bool has_file,
+                           NkHostKind host);
 /* The older-build prompt (model->title NULL: Rebuild all, Later) and the launch
    reminder (Rebuild now, Play anyway). Back is the second choice. */
 PlayerUiAction player_ui_screen_rebuild(NkUi *ui, const PlayerUiRebuildModel *model);

@@ -436,6 +436,16 @@ size_t nk_ui_input_pointer(NkUiInput *input, float x, float y, bool down,
 
 size_t nk_ui_input_touch(NkUiInput *input, float x, float y, bool down,
                          NkUiEvent *out, size_t cap) {
+    size_t n = nk_ui_input_pointer_from(input, x, y, down, true, out, cap);
+    if (n && out[n - 1u].type == NK_UI_EV_POINTER) {
+        out[n - 1u].finger = true;
+        input->have_pointer = down;
+    }
+    return n;
+}
+
+size_t nk_ui_input_pen(NkUiInput *input, float x, float y, bool down,
+                       NkUiEvent *out, size_t cap) {
     return nk_ui_input_pointer_from(input, x, y, down, true, out, cap);
 }
 

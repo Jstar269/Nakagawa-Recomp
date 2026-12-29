@@ -396,6 +396,8 @@ typedef struct {
        clock: when the last frame began, or nk_ui_input_read said that nothing waited. A click
        began when the button went down, not when it came up. */
     double after_s;
+    bool finger;     /* the pointer leaves after release */
+    bool cancelled;  /* this release cannot click */
 } NkUiEvent;
 
 enum {
@@ -455,7 +457,7 @@ void nk_ui_push_event(NkUi *ui, const NkUiEvent *event);
    looked for input, or NK_UI_BUTTON_FINAL would date a press by a frame long past. */
 void nk_ui_input_read(NkUi *ui, double now_s);
 /* Drops every queued event, the input a screen's first frame held for its laid-out graph
-   included (nk_ui_end puts that back in the queue), and a push of the right stick: a host
+   included (nk_ui_end puts that back in the queue), a finger and a right stick push: a host
    that stops passing events on never hears it let go. Called between frames. */
 void nk_ui_drop_input(NkUi *ui);
 /* A pointer press activates nothing by itself: the release does, when it lands

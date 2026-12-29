@@ -3010,7 +3010,8 @@ static int test_sdl_translation(void) {
                   "a tap presses the pointer");
             tap.type = SDL_EVENT_MOUSE_BUTTON_UP;
             tap.button.down = false;
-            (void)tr(&s, &tap, 3.845 + 0.01 * (double)m);
+            n = tr(&s, &tap, 3.845 + 0.01 * (double)m);
+            CHECK(n && g_out[n - 1].finger == (m == 0), "only a pen can hover after release");
             CHECK(nk_ui_input_touch_active(&s.input), "a tap or a pen press is touch input");
             e = key_event(SDLK_AC_BACK, true, false, 0);
             (void)tr(&s, &e, 3.846 + 0.01 * (double)m);
@@ -3022,6 +3023,29 @@ static int test_sdl_translation(void) {
             e = key_event(SDLK_SPACE, false, false, 0);
             (void)tr(&s, &e, 3.849 + 0.01 * (double)m);
         }
+    }
+    {
+        /* SDL 3.4.22 SDL_SendTouch sends mouse-up before FINGER_CANCELED (#6188). */
+        SDL_Event tap = {0}, finger = {0};
+        tap.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        tap.button.which = SDL_TOUCH_MOUSEID;
+        tap.button.button = SDL_BUTTON_LEFT;
+        tap.button.down = true;
+        (void)tr(&s, &tap, 3.86);
+        finger.type = SDL_EVENT_FINGER_DOWN;
+        finger.tfinger.fingerID = 1;
+        (void)tr(&s, &finger, 3.86);
+        finger.tfinger.fingerID = 2;
+        (void)tr(&s, &finger, 3.86);
+        finger.type = SDL_EVENT_FINGER_CANCELED;
+        CHECK(tr(&s, &finger, 3.86) == 0 && s.input.pointer_down, "second finger leaves the press alone");
+        tap.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        tap.button.down = false;
+        CHECK(tr(&s, &tap, 3.86) == 0, "wait for the finger that owns the press");
+        finger.tfinger.fingerID = 1;
+        n = tr(&s, &finger, 3.86);
+        CHECK(n && g_out[n - 1].cancelled && !s.input.pointer_down && !s.input.have_pointer,
+              "cancel leaves no pointer");
     }
     {
         /* #4629: a press the player answers itself, before the UI sees it, ends touch. */

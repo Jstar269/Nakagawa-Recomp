@@ -2744,6 +2744,7 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     case SDL_EVENT_FINGER_MOTION:
     case SDL_EVENT_FINGER_DOWN:
     case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED:
     case SDL_EVENT_PEN_MOTION:
     case SDL_EVENT_PEN_DOWN:
     case SDL_EVENT_PEN_UP:
