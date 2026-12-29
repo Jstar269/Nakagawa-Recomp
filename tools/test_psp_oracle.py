@@ -5480,6 +5480,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-CPU-COSTS-001", "PSP-WAIT-KINDS-001",
                 # The 2026-12-28 (UTC) hle-libc-pointers run of ff69de1c469a (#6094, boot 451, XMB context).
                 "PSP-HLE-LIBC-PTR-001",
+                # The 2026-12-26 (UTC) ge-exact-steps run of 3ed18538d26b (#6099, #5832, boot 446, game context).
+                "PSP-GE-EXACT-007",
                 # The 2026-12-28 (UTC) at3-starts run of 68858000bf8a (#5634, #5685, boot 482, game context).
                 "PSP-AT3-005",
                 # The 2026-12-28 (UTC) ge-depth-views run of 32809c9d22d0 (#2279, boot 480, game context).
@@ -26242,7 +26244,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-exact-blend", "PSP-GE-EXACT-001", "MEASURED"),
             ("ge-exact-texfunc", "PSP-GE-EXACT-002", "MEASURED"),
             ("ge-exact-rest", "PSP-GE-EXACT-006", "MEASURED"),
-            ("ge-exact-steps", "PSP-GE-EXACT-007", "NOT_RUN"),
+            ("ge-exact-steps", "PSP-GE-EXACT-007", "MEASURED"),
             ("ge-exact-prims", "PSP-GE-EXACT-008", "MEASURED"),
             ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "MEASURED"),
             ("ge-region", "PSP-GE-REGION-001", "NOT_RUN"),

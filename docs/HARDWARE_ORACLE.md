@@ -1839,6 +1839,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   steps 11 bits finer, and the corner with w 3 lies a sixteenth of a pixel nearer to the viewport's centre in x and y. That gives all of
   `persp0` and `persp1` but for 12 of its 8,192 texel numbers, one texel off, for which no rule is known. Three corners, or eight in
   `persp*`, don't show where the rule ends: the leftmost corner of `gour-tri*` is its upper one too, and w differs by at most 4 times.
+  `ge-exact-steps` goes on from there (`PSP-GE-EXACT-007`).
 
   *What this does not say.*
 
@@ -2891,8 +2892,9 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   Runtime comparison: both renderers follow these rules (`ge_corner_snap`, `line_end_grid` and `ge_sprite_columns` in
   `src/rt/ge_shared.h`). A corner with a w other than 1 follows them too, with 1/w to 17 significant bits
-  (`ge_corner_rw`). For that there are eight corners, of `ge-exact-rest`'s `persp0` and `persp1`: the one with w 3 lands
-  a sixteenth beside its pixel, the others on it (#5832, #6099).
+  (`ge_corner_rw`). That fits the eight corners of `ge-exact-rest`'s `persp0` and `persp1`: the one with w 3 lands a
+  sixteenth beside its pixel, the others on it (#5832, #6099). It does not fit 25 of the 64 corners of
+  `ge-exact-steps`.
 
   The native selftest runs the 221 lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer, which
   draws all of them as the PSP does. `gpu_coherence_selftest --case psp-family` runs them through the Vulkan renderer
@@ -3059,6 +3061,39 @@ One console is one data point; see §11. Nothing here closes issue #70
   from a user program with `0x80020191`. So `scratch-thread-222` is HANG and `scratch-thread-333` SKIP, and the run is
   not acceptance-eligible. The clocks and the two rows of loads from cached RAM ran. The case has to be asked again
   from a thread without that attribute. The raw log stays private.
+- **PSP-3000 run of `ge-exact-steps` (2026-12-26 UTC)**: one PSP-3000, game context, one launch on boot 446, case 289
+  in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `3ed18538d26b`. Complete and acceptance-eligible: 1,195 records
+  and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-EXACT-007` | `pw-*`, `pu-*`, `pa-*`, `gt-*`, `gl-*`, `pc*`, `ge-exact-steps-done` (boot 446) | projected textures; smoothing and smaller texture levels; what 1/w is for any other w; another console | MEASURED: 1,195 records and the done record, all PASS |
+
+  What it establishes (#6099): how far the steps under `ge-exact-rest` (`PSP-GE-EXACT-006`) hold. The pictures are raw
+  and were compared with the rule afterwards.
+
+  - *Smooth triangles,* `gt-*`. All 3,763 pixels are as the rule says, and no other pixel is drawn. The colours do not
+    start from the leftmost corner, but from an end of the edge that joins the top corner and the bottom one: its left
+    end when the third corner lies right of that edge, its right end when it lies left. Only `gt-0` has it on the left.
+    From the leftmost corner 155 of its 1,375 pixels would be one step off.
+  - *Lines,* `gl-*`. To the left, down, up and sloped, 741 of 745 pixels have the colour of the same step along the longer
+    axis. In each of the two steep ones red is one lower than that in 2 pixels.
+  - *Textures in perspective,* `pw-*`, `pu-*`, `pa-1`, `pa-3`: 11 pictures, 45,056 pixels. The 15-bit values hold for a
+    w that differs 1000 times, for a w of 1/64, for one w everywhere, and for coordinates below 0 and 100 repeats
+    out. With the corners where the last point puts them, the rule misses 1,093 pixels with a 1/(1/w) of 16 bits and
+    1,505 with an exact one. With values of 14 or 16 bits it would miss 5,681 or 4,304; steps of 10 or 12 bits instead
+    of 11 change less than 1 %. Of the 1,093, 730 lie in `pu-100`, by up to four texels, and 333 in `pu-narrow` and
+    `pu-8`, by one.
+  - *A coordinate is cut to a sixteenth of a texel towards 0* before it is rounded down, in through mode too. Without
+    that cut `pu-neg` misses 278 pixels instead of 4, and `pa-thru-neg` 256 instead of none.
+  - *Corners with a w other than 1,* `pc`: 64 squares, each with a corner at a pixel's centre. The pixel is drawn when the
+    corner stays there, and is not when it moves a sixteenth towards the viewport's centre. Of w = 3, 5, 7 to 129 it stays
+    for 13: 5, 11, 15, 29, 43, 53, 59, 71, 95, 105, 109, 111 and 113. So the PSP's 1/w is not the quotient rounded to a
+    fixed number of bits: for 8 to 24 bits at least 17 of the 64 squares come out wrong. The textures fit the same
+    places: the corner moves for w 3, 37, 83, 701 and 1000, and stays for 2.5, 5, 11, 16, 30 and 64.
+
+  Runtime comparison: `src/rt/ge_shared.h` follows the first four points, with an exact 1/(1/w). It rounds a corner's 1/w to
+  17 bits (`ge_corner_rw`), which puts 25 of the 64 squares a sixteenth of a pixel beside the PSP's (#5832).
 - **PSP-3000 run of `thread-costs` (2026-12-26), captured, not measured**: one PSP-3000, game context, one launch on
   boot 400 of `ba5ee0973e03` (case 286, `tests/fixtures/psp_oracle/probe_hle_issues.c`, #6092): 80 records and the
   done record, all PASS. The runner did not count it as acceptance-eligible, only because the case had no registered
@@ -6542,7 +6577,7 @@ not expected PSP values.
 | `ge-exact-blend` | `PSP-GE-EXACT-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 394, game context, `11784b9a4a3b`; 68 records, all PASS, acceptance-eligible; single launch, not in the campaign queue) | #2808: every blend factor, FIX value and equation in an 8888 target, 67 rules of 65,536 input pairs each: `ge.c` equals the PSP in every pixel |
 | `ge-exact-texfunc` | `PSP-GE-EXACT-002` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 396, game context, `11784b9a4a3b`; 69 records, all PASS, acceptance-eligible; single launch, not in the campaign queue) | #2808: texture functions, colour doubling, decal over every alpha, 16-bit texels and vertex colours, 68 rules: `ge.c` equals the PSP in every pixel |
 | `ge-exact-rest` | `PSP-GE-EXACT-006` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 398, game context, `11784b9a4a3b`; 1110 records, all PASS, acceptance-eligible; single launch, not in the campaign queue) | #2808: 16-bit targets, dither, fog, bilinear filtering, and raw interpolation. 87 of 95 rules equal; bilinear in both directions is cut twice on a PSP (#6099) |
-| `ge-exact-steps` | `PSP-GE-EXACT-007` | `NOT_RUN` | #6099: how a colour and a texture in perspective step over a triangle and a line, where `ge-exact-rest` leaves it open: large ratios of w, coordinates outside 0 to 1, the corner the steps start from, other line directions, the rounding of 1/w |
+| `ge-exact-steps` | `PSP-GE-EXACT-007` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 446, game context, `3ed18538d26b`; 1,195 records and the done record, all PASS, acceptance-eligible) | #6099: how a colour and a texture in perspective step over a triangle and a line, where `ge-exact-rest` leaves it open: large ratios of w, coordinates outside 0 to 1, the corner the steps start from, other line directions, the rounding of 1/w. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `ge-exact-prims` | `PSP-GE-EXACT-008` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 452, XMB context, `06475bfa4f91`; 991 records, all PASS, acceptance-eligible) | #5776, #6088, #6057, #3249: what a strip does that goes on after a light, material, fog, texture or shade change; which texels mirrored 2D pictures show; the pixels of lines at 45 degrees; lines and points in clear mode. It also runs in the menu. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `ge-depth-views` | `PSP-GE-DEPTHMAP-001` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 457, XMB context, with 7 SKIP, and boot 480, game context, `32809c9d22d0`; 68 records and the done record, all PASS, acceptance-eligible) | Where the GE keeps each depth value beside a 5650, 5551, 4444 and 8888 picture, and which bytes its texture unit, a picture address and a depth address reach through the views `0x04200000`, `0x04400000` and `0x04600000`. It also runs in the menu. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `ge-region` | `PSP-GE-REGION-001` | `NOT_RUN` | #5717: where a drawing region that does not start at 0 puts pixels and their depth, in the picture widths and formats that `PSP-GE-FAMILY-002` does not have, and what a blend and the depth test read there. Case 304, 58 cells; it draws only in the game context. No hardware result is claimed. |

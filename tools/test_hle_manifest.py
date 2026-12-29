@@ -3570,7 +3570,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-DMAC-002", "PSP-DMAC-003",
                 "PSP-EXCEPTION-001", "PSP-FPU-001", "PSP-FPU-CC-001", "PSP-GE-001",
                 "PSP-GE-CONTROL-001",
-                "PSP-GE-DEPTHMAP-001", "PSP-GE-EXACT-001", "PSP-GE-EXACT-002", "PSP-GE-EXACT-006",
+                "PSP-GE-DEPTHMAP-001", "PSP-GE-EXACT-001", "PSP-GE-EXACT-002", "PSP-GE-EXACT-006", "PSP-GE-EXACT-007",
                 "PSP-GE-EXACT-008", "PSP-GE-FAMILY-001", "PSP-GE-FAMILY-002", "PSP-GE-FAMILY-003",
                 "PSP-GE-LIGHT-001", "PSP-GE-MIP-001", "PSP-GE-MIP-002",
                 "PSP-GE-OVERLAP-001", "PSP-GE-RASTER-001", "PSP-GE-RASTER-002",

@@ -404,7 +404,8 @@ static inline float line_end_grid(float from_centre, float centre) {
 
 /* Screen placement, PSP-GE-EXACT-006. Only the w = 3 corner moves a sixteenth towards
  * the centre. Rounding 1/w to 17 bits reproduces those eight corners, as do 21 bits.
- * The PSP's reciprocal table has not been measured. */
+ * It misplaces 25 of the 64 corners of PSP-GE-EXACT-007 (`pc`) by a sixteenth, and no other
+ * number of bits fits them. The PSP's reciprocal table has not been measured. */
 static inline float ge_corner_rw(float w) {
     return ge_bits_float((ge_float_bits(1.0f / w) + 0x40u) & ~0x7Fu);
 }
@@ -438,9 +439,8 @@ static inline float ge_whole_depth(float z, float w, float scale, float centre) 
  *     steps have 11 bits more, cut towards 0. The value at a pixel is cut to the 15 bits again, and 1/w is inverted before
  *     it multiplies. Case 289 reaches equal w, ratios up to 1000 and coordinates 100 textures outside [0,1].
  * Beyond that and for projected textures we keep the floating-point interpolation.
- * Case 289 is the probe ge-exact-steps, PSP-GE-EXACT-007. Its record is not in docs/HARDWARE_ORACLE.md, so what rests on it
- * alone counts as not measured: which end of the long edge a plane starts at, this wider range, and the cut of a coordinate
- * to sixteenths towards 0 (ge.c raster_tri). */
+ * Case 289 is the probe ge-exact-steps, PSP-GE-EXACT-007. It measured which end of the long edge a plane starts at, this
+ * wider range, and the cut of a coordinate to sixteenths towards 0 (ge.c raster_tri). */
 typedef struct GePlane { uint64_t at, dx, dy; } GePlane;   /* two's complement: a product may wrap, the sum does not */
 typedef struct GeTriGrid { long long x[3], y[3], area2; double inv; int first; } GeTriGrid;   /* area2 > 0 */
 

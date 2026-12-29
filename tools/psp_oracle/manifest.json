@@ -5367,8 +5367,10 @@
       {
         "id": "PSP-GE-EXACT-007",
         "status": "implemented",
-        "hardware_evidence": "NOT_RUN",
-        "evidence_note": "Built as case 289: 19 raw pictures on how a colour and a texture in perspective step over a triangle and a line. No hardware run is cited.",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": ["pw-*", "pu-*", "pa-*", "gt-*", "gl-*", "pc*", "ge-exact-steps-done"],
+        "measurement_note": "Measured by one 2026-12-26 (UTC) PSP-3000 launch (boot 446, game context) of commit 3ed18538d26b, case ge-exact-steps: 1,195 records and the done record, all PASS, acceptance-eligible. One console. The whole-number steps of colours and of u/w, v/w and 1/w hold for w up to 1000 times apart, one w everywhere and coordinates below 0 or 100 repeats out. They start from an end of the edge between the top and the bottom corner. A coordinate is cut to a sixteenth of a texel towards 0. 1/w is not the quotient rounded to a fixed number of bits. docs/HARDWARE_ORACLE.md has the values.",
         "group": "ge",
         "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
         "prx": "ge_exact_steps.prx",
