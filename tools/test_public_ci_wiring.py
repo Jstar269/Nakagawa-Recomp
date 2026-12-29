@@ -4083,6 +4083,7 @@ class PublicExportJobTests(unittest.TestCase):
     FIXTURE_JOB = "guest_fixtures"
     #: The jobs that download a fixture artifact, and the artifact steps they run.
     FIXTURE_CONSUMERS = {
+        "linux_arm64": ("Fetch the profile-zero fixture built from source",),
         "python_tools": ("Fetch the profile-zero fixture built from source",),
         "windows_runtime": ("Fetch the profile-zero fixture built from source",
                             "Fetch the homebrew fixtures built from source"),
@@ -4569,7 +4570,7 @@ class PublicExportJobTests(unittest.TestCase):
         # Apart again, each job has its former limit: 15 here, 15 in public_export.
         self.assertIn("    timeout-minutes: 15", block)
         self.assertIn("    timeout-minutes: 15", self.blocks["public_export"])
-        for job in ("python_tools", "windows_runtime"):
+        for job in self.FIXTURE_CONSUMERS:
             with self.subTest(job=job):
                 consumer = "\n".join(self.blocks[job])
                 self.assertIn("needs.guest_fixtures.result == 'success'", consumer)
@@ -7215,7 +7216,8 @@ def _assert_nightly_native_job(case: unittest.TestCase, block: list[str]) -> Non
     for event in ("schedule", "workflow_dispatch", "pull_request", "merge_group", "push"):
         for outputs in (routed, routed | {"run_native": "false"}, routed | {"allow_substantive": "false"}):
             context = {"github": {"event_name": event, "event": {}},
-                       "needs": {"classify": {"result": "success", "outputs": outputs}}}
+                       "needs": {"classify": {"result": "success", "outputs": outputs},
+                                 "guest_fixtures": {"result": "success"}}}
             with case.subTest(event=event, **outputs):
                 case.assertEqual(_actions_eval(condition, context),
                                  event in ("schedule", "workflow_dispatch") and outputs == routed)
@@ -7391,8 +7393,32 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
 
     def test_runs_only_on_the_nightly_schedule_and_a_manual_run(self) -> None:
         """It blocks nothing, so on a pull request it only held a runner (owner decision, 2026-12-28)."""
-        self.assertIn("    needs: [classify]", self.text)
+        self.assertIn("    needs: [classify, guest_fixtures]", self.block)
+        self.assertIn("needs.guest_fixtures.result == 'success'", _job_if(self.block))
         _assert_nightly_native_job(self, self.block)
+
+    def test_builds_and_runs_both_profile_zero_packages_on_arm64(self) -> None:
+        fetch = "Fetch the profile-zero fixture built from source"
+        install = "Install the locked Python tools for profile-zero"
+        route = "Build and run the profile-zero production route on arm64"
+        fixture = self._step_text(fetch)
+        self.assertIn("uses: actions/download-artifact@", fixture)
+        self.assertIn("name: profile-zero-fixture", fixture)
+        self.assertIn("path: tests/fixtures/profile_zero/prebuilt", fixture)
+        tools = self._step_text(install)
+        self.assertIn('python -m venv "$RUNNER_TEMP/profile-zero-venv"', tools)
+        self.assertIn('"$RUNNER_TEMP/profile-zero-venv/bin/python" -m pip install '
+                      '--disable-pip-version-check --only-binary=:all: --require-hashes -r tools/requirements-lock.txt',
+                      tools)
+        self.assertIn('echo "$RUNNER_TEMP/profile-zero-venv/bin" >> "$GITHUB_PATH"', tools)
+        step = self._step_text(route)
+        self.assertIn('NK_PROFILE_ZERO_REQUIRED: "1"', step)
+        self.assertIn("NK_PROFILE_ZERO_EXPECT_MACHINE: aarch64", step)
+        self.assertEqual(_inline_runs(step), ["run: make --no-print-directory CC=gcc profile-zero-e2e"])
+        for name in (fetch, install, route):
+            self.assertNotIn("        if:", self._step_text(name))
+            if name != route:
+                self.assertLess(_ci_step_index(self.block, name), _ci_step_index(self.block, route))
 
     def test_has_the_gcc16_build_identity_and_safe_directory(self) -> None:
         self.assertIn("    env:\n      SR_SOURCE_COMMIT: ${{ github.sha }}\n    steps:", self.text)
@@ -7428,6 +7454,7 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
                                     "### Linux arm64 canary")
         for fact in ("`linux_arm64`", "`ubuntu-26.04-arm`", "multi-architecture index", "`aarch64`",
                      "`coro-selftest-asm`", "`fp-convert-selftest`", "`profile-zero-e2e`", "Not required",
+                     "`profile-zero-fixture`", "`NK_PROFILE_ZERO_EXPECT_MACHINE`",
                      "no `continue-on-error`", "#3444", "does not prove the run is native"):
             with self.subTest(fact=fact):
                 self.assertIn(fact, section)

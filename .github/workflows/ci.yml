@@ -2992,8 +2992,8 @@ jobs:
     # #3444 stage 2: the AArch64 host paths (the FPCR rounding and flush path of
     # src/rt/fp_convert.h, the asm coroutine switch of src/rt/sr_coro.c) had run only in an
     # Android emulator under ARM translation and on one Android device, never in hosted CI. This
-    # job runs the native core suite, the FPU conversion selftest and the headless display smoke
-    # on a hosted arm64 runner, in linux_gcc16's image and packages: the digest below is a
+    # job runs the native tests, the display smoke and the profile-zero packages on a hosted
+    # arm64 runner with linux_gcc16's image and native packages. The digest below is a
     # multi-architecture index, so this runner takes its linux/arm64 image, and Fedora 45's GA
     # repository carries every pinned version for aarch64. It is not required: ci_required does
     # not need it, so a failure shows red on this job and on the run without blocking a merge
@@ -3007,9 +3007,10 @@ jobs:
       options: --init
     permissions:
       contents: read
-    needs: [classify]
+    needs: [classify, guest_fixtures]
     if: >-
       ${{ always() && needs.classify.result == 'success' &&
+          needs.guest_fixtures.result == 'success' &&
           needs.classify.outputs.allow_substantive == 'true' &&
           needs.classify.outputs.run_native == 'true' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
@@ -3059,6 +3060,24 @@ jobs:
 
       - name: Run the headless display smoke on arm64
         run: make -j2 CC=gcc display-smoke-run
+
+      - name: Fetch the profile-zero fixture built from source
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: profile-zero-fixture
+          path: tests/fixtures/profile_zero/prebuilt
+
+      - name: Install the locked Python tools for profile-zero
+        run: |
+          python -m venv "$RUNNER_TEMP/profile-zero-venv"
+          "$RUNNER_TEMP/profile-zero-venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r tools/requirements-lock.txt
+          echo "$RUNNER_TEMP/profile-zero-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Build and run the profile-zero production route on arm64
+        env:
+          NK_PROFILE_ZERO_REQUIRED: "1"
+          NK_PROFILE_ZERO_EXPECT_MACHINE: aarch64
+        run: make --no-print-directory CC=gcc profile-zero-e2e
 
   c_coverage:
     name: C coverage (informational)

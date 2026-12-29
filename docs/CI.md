@@ -151,7 +151,7 @@ The jobs:
   this job's artifacts. Its checkout is the default single commit: the full history
   `public_export` fetches is for the export's history audit. Its limit is the former job's 15
   minutes.
-  The Python and Windows jobs wait for it, because they download its artifacts; native no longer
+  The Python, Windows and Linux arm64 jobs wait for its artifacts. The `native_tools` job no longer
   waits for the fixture builds (about 25 seconds for the profile-zero fixture, plus a few seconds
   for the two homebrew programs, 3 seconds locally in WSL).
 - **Python.** Six shards over the full suite, and five over the Makefile-coupled subset
@@ -610,9 +610,9 @@ the page's status text in step with `README.md`, `docs/COMPATIBILITY.md` and the
 ### Hygiene beside the substantive gates
 
 The native job, the GCC 16 canary, the Android launcher build and the C coverage job wait
-only for `classify` (`needs: [classify]`). The Python and Windows jobs also wait for
-`guest_fixtures` (`needs: [classify, guest_fixtures]`) and require its success, because they
-download the profile-zero and homebrew fixtures it builds. None of them waits for `hygiene`
+only for `classify` (`needs: [classify]`). The Python, Windows and Linux arm64 jobs also wait for
+`guest_fixtures` (`needs: [classify, guest_fixtures]`) and require its success. All three
+download the profile-zero fixture. Windows also downloads the homebrew fixtures. None waits for `hygiene`
 or the public-export audit, which run beside them. `CI required` still requires the hygiene
 result (`HYGIENE_RESULT`), the public-export result (`PUBLIC_EXPORT_RESULT`) and, whenever
 its condition holds, the fixture job's (`GUEST_FIXTURES_RESULT`), so no failure is hidden.
@@ -1508,7 +1508,8 @@ the names are the ones in the ruleset snapshot `tools/test_public_ci_wiring.py` 
 The `linux_arm64` job ("Linux arm64 canary") runs the native core suite (`native-core-tests`),
 the FPU conversion selftest (`fp-convert-selftest`), the vendored FFmpeg H.264 media selftest
 (`psmf-media-selftest` with `H264_FFMPEG=1`, plain C on every host as the Android app carries it)
-and the headless display smoke (`display-smoke-run`) on a hosted `ubuntu-26.04-arm` runner,
+and the headless display smoke (`display-smoke-run`). It also builds and runs both profile-zero
+packages. All these checks run on a hosted `ubuntu-26.04-arm` runner,
 on the nightly schedule and on a manual run, as the [GCC 16 canary](#gcc-16-canary) does. It is stage 2 of
 [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444): the AArch64 host paths, the
 FPCR rounding and flush path of `src/rt/fp_convert.h` and the asm coroutine switch of
@@ -1526,10 +1527,14 @@ CI.
   `aarch64`, so a run whose container sees x86-64 fails instead of passing for the wrong
   architecture. The check does not prove the run is native: an AArch64 process under QEMU's
   user-mode emulation also reports `aarch64`.
-- **Not covered yet.** The profile-zero production route (`profile-zero-e2e`) and the Python
-  route tests do not run here: they need the pinned Python tool closure, which this container
-  does not install. The Android title libraries are AArch64 too, but they link Bionic, not
-  glibc; `android_build` checks them as a device loads them.
+- **Package and launch.** The job downloads `profile-zero-fixture` after `guest_fixtures` checks
+  its digests. It installs the wheels pinned in `tools/requirements-lock.txt` in a virtual
+  environment with hash checks. The `profile-zero-e2e` route checks the guest bytes again and
+  builds both packages. With `NK_PROFILE_ZERO_EXPECT_MACHINE` set to `aarch64`, it checks each
+  executable's ELF machine before launch. It runs each title twice and checks the result,
+  save and first frame on the deterministic clock. `NK_PROFILE_ZERO_REQUIRED=1` makes a skip
+  fail the route. This covers Linux with glibc. `android_build` checks the Android libraries
+  linked against Bionic.
 - **Not required.** `ci_required` does not need the job; a failure shows red on this job and on
   the nightly run without blocking a merge, and the job has no `continue-on-error`.
   `tools/test_public_ci_wiring.py` (`LinuxArm64CanaryWiringTests`) pins this. Making it
@@ -3501,7 +3506,8 @@ developer runs locally, without private inputs:
   The make target runs the route case at the full test tier, and the step sets
   `NK_PROFILE_ZERO_REQUIRED=1`, so a missing Vulkan SDK or SDL3 fails it rather than
   skipping it. The `routes` part of `native_tools` runs the same gate on Linux, where
-  PSPDEV is installed and the guest is rebuilt from source. On both hosts the gate also
+  PSPDEV is installed and the guest is rebuilt from source. The [Linux arm64 canary](#linux-arm64-canary)
+  uses the same artifact as Windows. On all three runners the gate also
   runs each package on the deterministic guest clock and compares digests of its
   result file, save and first rasterized frame with the values pinned in
   `tools/test_profile_zero_e2e.py` (`CROSS_HOST_DIGESTS`), so Windows and Linux must
