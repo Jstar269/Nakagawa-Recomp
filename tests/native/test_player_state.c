@@ -17069,8 +17069,29 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_PREREQ_CONSENT);
     player_app_prereq_cancel(app);
+    /* Review 2026-12-29: the queue's file can't be written (a folder has its temporary name), and
+       the refusal is kept all the same. Failing before: the next start asked again. */
+    char blocker[MAX_PATH_LEN], blocked[MAX_PATH_LEN + 8];
+    assert(player_app_rebuild_queue_path(app, blocker, sizeof(blocker)));
+    snprintf(blocked, sizeof(blocked), "%s.tmp", blocker);
+    assert(nk_platform_mkdir_p(blocked));
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_LIBRARY && queue->paused);
+    assert(!player_app_rebuild_queue_save(app));
+    assert(nk_platform_remove_empty_dir(blocked));
+#if !defined(_WIN32)
+    /* Nor does a full drive take the refusal that is there. */
+    struct rlimit room, none;
+    void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+    assert(getrlimit(RLIMIT_FSIZE, &room) == 0);
+    none = room;
+    none.rlim_cur = 0;
+    assert(setrlimit(RLIMIT_FSIZE, &none) == 0);
+    const bool saved_without_room = player_app_rebuild_queue_save(app);
+    assert(setrlimit(RLIMIT_FSIZE, &room) == 0);
+    (void)signal(SIGXFSZ, handler);
+    assert(!saved_without_room);
+#endif
     /* Refused once, it is not asked again at the next start. */
     assert(player_app_rebuild_queue_load(app) && queue->paused && !queue->held);
     player_app_rebuild_queue_step(app);

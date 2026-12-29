@@ -31415,25 +31415,20 @@ static bool player_rebuild_queue_sync_paused(const PlayerApp *app) {
     if (!queue->active || (!queue->held && !queue->paused)) {
         return !nk_platform_file_exists(marker) || nk_remove_utf8(marker) == 0;
     }
-    FILE *f = nk_fopen_utf8(marker, "wb");
+    /* Swapped in whole: when it can't be written, the marker of an earlier save stays. */
+    char tmp[MAX_PATH_LEN + 8];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", marker);
+    FILE *f = nk_fopen_utf8(tmp, "wb");
     if (!f) return false;
     bool ok = fputs(queue->held ? "paused\n" : PLAYER_REBUILD_QUEUE_NOT_STARTED, f) >= 0;
     ok = fclose(f) == 0 && ok;
-    if (!ok) nk_remove_utf8(marker);
+    ok = ok && nk_rename_utf8(tmp, marker) == 0;
+    if (!ok) nk_remove_utf8(tmp);
     return ok;
 }
 
-bool player_app_rebuild_queue_save(const PlayerApp *app) {
-    char path[MAX_PATH_LEN];
+static bool player_rebuild_queue_write(const PlayerApp *app, const char *path) {
     char tmp_path[MAX_PATH_LEN + 8];
-    if (!app || !player_app_rebuild_queue_path(app, path, sizeof(path))) return false;
-    /* A newer Nakagawa's queue is neither replaced nor removed. */
-    if (app->rebuild_queue.file_is_newer) return false;
-    if (!app->rebuild_queue.active) {
-        /* Nothing is pending: there is nothing to resume, nor to pause. */
-        bool removed = !nk_platform_file_exists(path) || nk_remove_utf8(path) == 0;
-        return player_rebuild_queue_sync_paused(app) && removed;
-    }
     char folder[MAX_PATH_LEN];
     if (player_path_parent_folder(path, folder, sizeof(folder)) &&
         !nk_platform_dir_exists(folder)) {
@@ -31472,7 +31467,20 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
         nk_remove_utf8(tmp_path);
         return false;
     }
-    return player_rebuild_queue_sync_paused(app);
+    return true;
+}
+
+bool player_app_rebuild_queue_save(const PlayerApp *app) {
+    char path[MAX_PATH_LEN];
+    if (!app || !player_app_rebuild_queue_path(app, path, sizeof(path))) return false;
+    /* A newer Nakagawa's queue is neither replaced nor removed. */
+    if (app->rebuild_queue.file_is_newer) return false;
+    /* With nothing pending there is nothing to resume, nor to pause. The marker is written though
+       the queue could not be: a refusal must hold, whichever list the next start reads. */
+    const bool saved = app->rebuild_queue.active
+        ? player_rebuild_queue_write(app, path)
+        : !nk_platform_file_exists(path) || nk_remove_utf8(path) == 0;
+    return player_rebuild_queue_sync_paused(app) && saved;
 }
 
 static uint64_t player_rebuild_read_image(const NkJsonNode *node) {
@@ -31596,7 +31604,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
     queue->paused = queue->active && not_started;
     queue->held = queue->active && marked && !not_started;
     player_dev_log_add(app, "rebuild", "build queue %s with %d titles%s",
-                       queue->held ? "loaded, paused," : "resumed", count,
+                       queue->held || queue->paused ? "loaded, paused," : "resumed", count,
                        schema == 1 ? " (from a schema 1 rebuild queue)" : "");
     /* Legacy entries still follow PLAY when their turn comes. */
     if (schema < PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION && !player_app_rebuild_queue_save(app)) {
