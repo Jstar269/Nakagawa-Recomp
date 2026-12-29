@@ -1151,12 +1151,26 @@ static int s_swap_rotated_by_compositor = 0;
  * window resized under a rotated swapchain does. One-shot; 0 in production. */
 static int s_swap_want_wider_fault = 0;
 
+/* The same for a surface that is late with its new size, as Android's is after a move to another
+ * screen (#6222): for this many looks it still has s_swap_old_size, and takes images of any size
+ * up to its own. A swapchain made meanwhile counts as one of the old size. Its images have the
+ * surface's true size, which every host's driver takes, so the old size must fit in it. 0 in
+ * production. */
+static int        s_swap_old_size_looks = 0;
+static VkExtent2D s_swap_old_size;
+
 /* The extent create_swapchain would pick now, clamped as it clamps, to compare with the clamped
  * extent the swapchain has: a surface whose largest image is smaller than its current extent must
- * not look changed on every frame. 0 when the surface does not answer. */
-static int swap_wanted_extent(unsigned *w, unsigned *h) {
+ * not look changed on every frame. *has_window_size (may be NULL) is whether that is the window's
+ * own size (sdl3vk_surface_has_window_size). 0 when the surface does not answer. */
+static int swap_wanted_extent(unsigned *w, unsigned *h, int *has_window_size) {
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps) != VK_SUCCESS) return 0;
+    if (s_swap_old_size_looks) {
+        s_swap_old_size_looks--;
+        caps.currentExtent = s_swap_old_size;
+        caps.minImageExtent = (VkExtent2D){ 1u, 1u };
+    }
     int win_w = 0, win_h = 0;
     if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, &win_w, &win_h);
     (void)sdl3vk_swap_extent((int)caps.supportedTransforms, (int)caps.currentTransform,
@@ -1164,6 +1178,11 @@ static int swap_wanted_extent(unsigned *w, unsigned *h) {
                              (unsigned)win_w, (unsigned)win_h,
                              caps.minImageExtent.width, caps.minImageExtent.height,
                              caps.maxImageExtent.width, caps.maxImageExtent.height, w, h);
+    if (has_window_size)
+        *has_window_size = sdl3vk_surface_has_window_size(
+            (int)caps.supportedTransforms, (int)caps.currentTransform, caps.currentExtent.width,
+            caps.currentExtent.height, (unsigned)win_w, (unsigned)win_h, caps.minImageExtent.width,
+            caps.minImageExtent.height, caps.maxImageExtent.width, caps.maxImageExtent.height);
     if (s_swap_want_wider_fault) { s_swap_want_wider_fault = 0; *w += 1u; }
     return 1;
 }
@@ -1174,7 +1193,7 @@ static int swap_wanted_extent(unsigned *w, unsigned *h) {
  * is not made. Everywhere else a suboptimal result rebuilds. */
 static int swap_suboptimal_needs_rebuild(void) {
     unsigned w = 0, h = 0;
-    if (!s_swap_rotated_by_compositor || !swap_wanted_extent(&w, &h)) return 1;
+    if (!s_swap_rotated_by_compositor || !swap_wanted_extent(&w, &h, NULL)) return 1;
     return sdl3vk_suboptimal_needs_rebuild(1, w, h, s_swap_ext.width, s_swap_ext.height);
 }
 
@@ -1185,31 +1204,62 @@ static int swap_suboptimal_needs_rebuild(void) {
  * or overlay query rebuilds it. */
 static int s_swapchain_resize_pending = 0;
 
-/* Rebuilds the swapchain for a window size change SDL reported. 0 when the renderer can go on
- * (rebuilt, kept as it was because the window is minimized, or the surface was lost and the
- * present replaces it); -1 when the rebuild made the renderer terminal. */
+/* Whether the surface can still have its old size when SDL reports the window's new one, as on
+ * Android (#6222). The swapchain made for the event may then have the old size too, and nothing
+ * need say so later. So each present and overlay query after it looks at the surface again
+ * (s_resize_looking) until it has the window's size, or until about two seconds have passed since
+ * the event was taken (sdl3vk_resize_look). The selftest sets it on a PC. */
+#if defined(__ANDROID__)
+static int s_surface_size_late = 1;
+#else
+static int s_surface_size_late = 0;
+#endif
+static int      s_resize_looking = 0;
+static uint64_t s_resize_look_from_ns = 0;
+static uint64_t resize_clock_ns_default(void) { return SDL_GetTicksNS(); }
+static uint64_t (*s_resize_clock_ns)(void) = resize_clock_ns_default;   /* test seam */
+
+/* Rebuilds the swapchain for a window size change SDL reported, and again when the surface takes
+ * its new size later. 0 when the renderer can go on (rebuilt, nothing to rebuild, kept as it was
+ * because the window is minimized, or the surface was lost and the present replaces it); -1 when
+ * the rebuild made the renderer terminal. */
 static int create_swapchain(void);
 static void touch_apply_setting(void);
 static void focus_pause_apply_setting(void);
 static void touch_pad_follow_pad(void);
 static int apply_pending_resize(void) {
-    if (!sdl3vk_resize_rebuild_due(s_swapchain_resize_pending, s_swap != VK_NULL_HANDLE,
-                                   s_app_background, s_surface_lost)) return 0;
-#if !defined(__ANDROID__)
-    /* The driver may have reported the resize first (Windows, X11), and the swapchain then has
-     * the new size already. A minimized window has no size: the event waits until it has one.
-     * Android always rebuilds: its event can also be a turn of the display at the same size. */
+    if (!sdl3vk_resize_rebuild_due(s_swapchain_resize_pending || s_resize_looking,
+                                   s_swap != VK_NULL_HANDLE, s_app_background,
+                                   s_surface_lost)) return 0;
     unsigned w = 0, h = 0;
-    if (swap_wanted_extent(&w, &h)) {
-        if (!w || !h) return 0;
-        if (w == s_swap_ext.width && h == s_swap_ext.height) {
-            s_swapchain_resize_pending = 0;
-            return 0;
+    if (s_swapchain_resize_pending) {
+        /* The driver may have reported the resize first (Windows, X11), and the swapchain then
+         * has the new size already. A minimized window has no size: the event waits until it has
+         * one. Android always rebuilds: its event can also be a turn of the display at the same
+         * size. */
+        if (!s_surface_size_late && swap_wanted_extent(&w, &h, NULL)) {
+            if (!w || !h) return 0;
+            if (w == s_swap_ext.width && h == s_swap_ext.height) {
+                s_swapchain_resize_pending = 0;
+                return 0;
+            }
         }
+        s_swapchain_resize_pending = 0;
+        s_resize_looking = s_surface_size_late;
+        s_resize_look_from_ns = s_resize_clock_ns();
+        fprintf(stderr, "sdl3vk: the window changed size; the swapchain is rebuilt\n");
+    } else {
+        int has_window_size = 0;
+        const int answered = swap_wanted_extent(&w, &h, &has_window_size);
+        const int changed = answered && w && h &&
+                            (w != s_swap_ext.width || h != s_swap_ext.height);
+        const int look = sdl3vk_resize_look(changed, has_window_size,
+                                            s_resize_clock_ns() - s_resize_look_from_ns);
+        s_resize_looking = (look & SDL3VK_RESIZE_LOOK_AGAIN) != 0;
+        if (!(look & SDL3VK_RESIZE_REBUILD)) return 0;
+        fprintf(stderr, "sdl3vk: the surface took its new size after the window; the swapchain is "
+                        "rebuilt\n");
     }
-#endif
-    s_swapchain_resize_pending = 0;
-    fprintf(stderr, "sdl3vk: the window changed size; the swapchain is rebuilt\n");
     if (!create_swapchain() && s_renderer_terminal) return -1;
     return 0;
 }
@@ -1605,7 +1655,7 @@ static int create_swapchain(void) {
     s_hdr_on = hdr >= 0;
     s_swap_fmt = s_hdr_on ? HDR_PICTURE_FORMAT : pick.format;
     s_swap_color_space = pick.colorSpace;
-    s_swap_ext = ext;
+    s_swap_ext = s_swap_old_size_looks ? s_swap_old_size : ext;
 
     uint32_t n = caps.minImageCount + 1;
     if (caps.maxImageCount && n > caps.maxImageCount) n = caps.maxImageCount;
@@ -2133,6 +2183,31 @@ int sdl3vk_suboptimal_needs_rebuild(int rotated_by_compositor, unsigned want_w, 
 int sdl3vk_resize_rebuild_due(int pending, int have_swapchain, int in_background,
                               int surface_lost) {
     return pending && have_swapchain && !in_background && !surface_lost;
+}
+
+int sdl3vk_surface_has_window_size(int supported, int current, unsigned cur_w, unsigned cur_h,
+                                   unsigned win_w, unsigned win_h, unsigned min_w, unsigned min_h,
+                                   unsigned max_w, unsigned max_h) {
+    const int turned = 2 | 8 | 32 | 128;   /* as in sdl3vk_pick_swap_transform */
+    unsigned w = 0, h = 0, ww = 0, wh = 0;
+    const int pre = sdl3vk_swap_extent(supported, current, cur_w, cur_h, win_w, win_h, min_w, min_h,
+                                       max_w, max_h, &w, &h);
+    /* The window's size, clamped as an extent is: what a surface without a size of its own gets. */
+    (void)sdl3vk_swap_extent(supported, current, UINT32_MAX, UINT32_MAX, win_w, win_h, min_w, min_h,
+                             max_w, max_h, &ww, &wh);
+    if (w == ww && h == wh) return 1;
+    if (!(pre & turned)) return 0;
+    /* Made with the surface's own turn, the extent can be in the display's orientation. */
+    (void)sdl3vk_swap_extent(supported, current, UINT32_MAX, UINT32_MAX, win_h, win_w, min_w, min_h,
+                             max_w, max_h, &ww, &wh);
+    return w == ww && h == wh;
+}
+
+int sdl3vk_resize_look(int changed, int has_window_size, uint64_t since_event_ns) {
+    int todo = changed ? SDL3VK_RESIZE_REBUILD : 0;
+    if ((changed || !has_window_size) && since_event_ns < SDL3VK_RESIZE_LOOK_NS)
+        todo |= SDL3VK_RESIZE_LOOK_AGAIN;
+    return todo;
 }
 
 /* Guard the Vulkan values the surface-format pick compares against (passed as plain ints, see
@@ -8536,8 +8611,10 @@ static void shutdown_on_this_stack(void *unused) {
     s_restart_try_ns = s_restart_done_ns = 0;
     s_swap_extent_zero_fault = 0;
     s_swap_want_wider_fault = 0;
+    s_swap_old_size_looks = 0;
     s_surface_lost = 0;
     s_swapchain_resize_pending = 0;
+    s_resize_looking = 0;
     s_app_background = 0;
     s_app_away_since_ns = 0;
     app_edges_reset();

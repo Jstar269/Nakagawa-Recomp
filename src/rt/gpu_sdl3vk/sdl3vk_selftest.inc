@@ -8800,6 +8800,143 @@ static int sdl3vk_window_resize_selftest(void) {
     return ok;
 }
 
+static uint64_t s_resize_test_ns;
+static uint64_t resize_test_clock(void) { return s_resize_test_ns; }
+
+/* A picture shown (0) or the pause menu's size question (1): both take a size change. */
+static int resize_test_step(const uint32_t *px, int query) {
+    int w = 0, h = 0, rgba = 0;
+    return query ? sdl3vk_overlay_extent(&w, &h, &rgba) : sdl3vk_present_rgba(px);
+}
+
+/* A surface that takes the window's new size only after SDL reported it, as on Android after a
+ * move to a screen of another shape (#6222). s_surface_size_late gives this host Android's rule,
+ * and s_swap_old_size_looks holds the surface at the old size. The clock is the test's own.
+ *
+ * MUTANT: end the looks with the rebuild for the event (s_resize_looking = 0) -- the swapchain
+ *   keeps the old size, and "late surface" fails.
+ * MUTANT: drop the time from sdl3vk_resize_look -- the looks go on after two seconds, and "never
+ *   agrees" fails.
+ * MUTANT: rebuild at every look -- "late surface" and "never agrees" count too many swapchains. */
+static int resize_late_surface_selftest(const uint32_t *px) {
+    enum { LATE = 3, MANY = 1000 };
+    const uint64_t second = 1000000000ull;
+    const VkExtent2D full = s_swap_ext;
+    const int late_here = s_surface_size_late;
+    int ok = 1;
+    s_resize_clock_ns = resize_test_clock;
+    s_resize_test_ns = 5u * second;
+    s_surface_size_late = 1;
+    s_swap_old_size = (VkExtent2D){ full.width / 2u, full.height };
+    for (int query = 0; query < 2; query++) {
+        const char *by = query ? "overlay query" : "present";
+        /* Late surface: one rebuild for the event, at the old size. None while the surface keeps
+         * that size. One when it has the new size, and then the looks are over. */
+        uint64_t gen = sdl3vk_swapchain_generation();
+        s_swap_old_size_looks = LATE;
+        s_swapchain_resize_pending = 1;
+        for (int i = 0; i <= LATE; i++) {
+            const int shown = resize_test_step(px, query);
+            const uint64_t made = sdl3vk_swapchain_generation() - gen;
+            if (shown != 1 || made != 1u || s_swap_ext.width != full.width / 2u) {
+                fprintf(stderr, "late surface, %s %d after the event: result=%d (want 1), %llu "
+                                "swapchain(s) made (want 1), width %u (want the old %u)\n", by, i,
+                        shown, (unsigned long long)made, s_swap_ext.width, full.width / 2u);
+                ok = 0;
+            }
+            s_resize_test_ns += second / 60u;
+        }
+        for (int i = 0; i < 4; i++) {
+            const int shown = resize_test_step(px, query);
+            const uint64_t made = sdl3vk_swapchain_generation() - gen;
+            if (shown != 1 || made != 2u || s_swap_ext.width != full.width ||
+                s_swap_ext.height != full.height) {
+                fprintf(stderr, "late surface, %s %d after it took its new size: result=%d (want "
+                                "1), %llu swapchain(s) made (want 2), %ux%u (want %ux%u)\n", by, i,
+                        shown, (unsigned long long)made, s_swap_ext.width, s_swap_ext.height,
+                        full.width, full.height);
+                ok = 0;
+            }
+        }
+        if (s_resize_looking) {
+            fprintf(stderr, "late surface, %s: the looks go on at the window's size\n", by);
+            ok = 0;
+        }
+
+        /* A surface that never agrees: looked at until two seconds have passed and once after,
+         * then no more, not even when it has the new size at last. */
+        gen = sdl3vk_swapchain_generation();
+        s_swap_old_size_looks = MANY;
+        s_swapchain_resize_pending = 1;
+        int shown = resize_test_step(px, query);
+        for (int i = 0; i < 5; i++) {
+            s_resize_test_ns += second * 2u / 5u - (i == 4);   /* the last is just inside the time */
+            shown &= resize_test_step(px, query);
+        }
+        const int inside = MANY - s_swap_old_size_looks;
+        s_resize_test_ns += 1u;
+        for (int i = 0; i < 3; i++) shown &= resize_test_step(px, query);
+        const int all_looks = MANY - s_swap_old_size_looks;
+        s_swap_old_size_looks = 0;
+        s_resize_test_ns += 60u * second;
+        shown &= resize_test_step(px, query);
+        const uint64_t made = sdl3vk_swapchain_generation() - gen;
+        if (shown != 1 || inside != 5 || all_looks != 6 || made != 1u || s_resize_looking) {
+            fprintf(stderr, "a surface that never agrees, %s: result=%d (want 1), %d look(s) in two "
+                            "seconds (want 5), %d in all (want 6), %llu swapchain(s) made (want 1), "
+                            "still looking=%d (want 0)\n", by, shown, inside, all_looks,
+                    (unsigned long long)made, s_resize_looking);
+            ok = 0;
+        }
+
+        /* The next picture comes long after the event: it still gets its look. */
+        gen = sdl3vk_swapchain_generation();
+        s_swap_old_size_looks = 1;
+        s_swapchain_resize_pending = 1;
+        shown = resize_test_step(px, query);
+        s_swap_old_size_looks = 0;
+        s_resize_test_ns += 60u * second;
+        shown &= resize_test_step(px, query);
+        if (shown != 1 || sdl3vk_swapchain_generation() - gen != 2u ||
+            s_swap_ext.width != full.width || s_resize_looking) {
+            fprintf(stderr, "the %s long after the event: result=%d (want 1), %llu swapchain(s) made "
+                            "(want 2), width %u (want %u), still looking=%d (want 0)\n", by, shown,
+                    (unsigned long long)(sdl3vk_swapchain_generation() - gen), s_swap_ext.width,
+                    full.width, s_resize_looking);
+            ok = 0;
+        }
+
+        /* An event at the size the swapchain has (a turn of the display): one rebuild. */
+        gen = sdl3vk_swapchain_generation();
+        s_swapchain_resize_pending = 1;
+        for (int i = 0; i < 4; i++) shown &= resize_test_step(px, query);
+        if (shown != 1 || sdl3vk_swapchain_generation() - gen != 1u || s_resize_looking) {
+            fprintf(stderr, "an event at the same size, %s: result=%d (want 1), %llu swapchain(s) "
+                            "made (want 1), still looking=%d (want 0)\n", by, shown,
+                    (unsigned long long)(sdl3vk_swapchain_generation() - gen), s_resize_looking);
+            ok = 0;
+        }
+    }
+    /* A host whose surface is not late looks once, at the event, and never again. */
+    s_surface_size_late = 0;
+    s_swap_old_size_looks = MANY;
+    s_swapchain_resize_pending = 1;
+    for (int i = 0; i < 4; i++) (void)resize_test_step(px, 0);
+    if (MANY - s_swap_old_size_looks != 1 || s_resize_looking) {
+        fprintf(stderr, "a host whose surface is not late: %d look(s) (want 1), still looking=%d "
+                        "(want 0)\n", MANY - s_swap_old_size_looks, s_resize_looking);
+        ok = 0;
+    }
+    s_swap_old_size_looks = 0;
+    s_resize_looking = 0;
+    s_surface_size_late = late_here;
+    s_resize_clock_ns = resize_clock_ns_default;
+    if ((s_swap_ext.width != full.width || s_swap_ext.height != full.height) &&
+        !create_swapchain()) ok = 0;
+    sdl3vk_overlay_release();
+    return ok;
+}
+
 static int sdl3vk_capture_selftest_body(void) {
     int ok = 1;
     int surface_failed = 0;
@@ -11062,6 +11199,7 @@ static int sdl3vk_capture_selftest_body(void) {
             s_swapchain_resize_pending = 0;
             s_swap_rotated_by_compositor = 0;
         }
+        if (!resize_late_surface_selftest(px)) ok = 0;
 
         /* Test 2: VK_ERROR_OUT_OF_DATE_KHR (enqueued present / stale swapchain) */
         sc0 = sdl3vk_swapchain_generation();
