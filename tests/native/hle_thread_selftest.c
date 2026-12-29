@@ -108848,7 +108848,16 @@ static void test_jpeg(void) {
     MEM_W8(src + 75, 12);
     JPEG(rgb, src, n, out, 0, 0, 0x80650004);
     MEM_W8(src + 75, 8);
+    MEM_W8(src + 7, 0);   /* a quantizer of 0 */
+    JPEG(rgb, src, n, out, 0, 0, 0x80650004);
+    MEM_W8(src + 7, 8);
     MEM_W8(src + 95, 2);
+    JPEG(rgb, src, n, out, 0, 0, 0x80650004);
+    /* Two one-bit DC codes and data that uses only the first: the second, all ones, is reserved. */
+    MEM_W8(src + 96, 0);
+    MEM_W8(src + 146, 0x0f);
+    MEM_W8(src + 147, 255);
+    MEM_W8(src + 148, 217);
     JPEG(rgb, src, n, out, 0, 0, 0x80650004);
     expect(MEM_R32(out) == 0xcccccccc, "jpeg: no output on bad input");
 

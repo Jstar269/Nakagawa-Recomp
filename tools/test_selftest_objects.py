@@ -101,7 +101,8 @@ class SelftestObjectTests(unittest.TestCase):
         build_root.mkdir(exist_ok=True)
         log = self.tmp / f"{tree}.log"
         log.write_text("", encoding="utf-8")
-        env = {**os.environ, "NK_STUB_LOG": str(log), "NK_STUB_VERSION": version,
+        # One job, whatever make this runs under: the log's order is the order of the compiles.
+        env = {**os.environ, "MAKEFLAGS": "", "NK_STUB_LOG": str(log), "NK_STUB_VERSION": version,
                "NK_STUB_HEADER": self.header.as_posix(), "NK_STUB_HEADER_FOR": HEADER_READER.name}
         # A path with spaces would split in the recipe, so fall back to the `python` the build itself uses.
         python = Path(sys.executable).as_posix() if " " not in sys.executable else "python"
