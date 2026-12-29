@@ -1058,6 +1058,19 @@ class EnvironmentContractTests(unittest.TestCase):
                 self.assertIn(named, failures[0].summary + " " + (failures[0].detail or ""))
                 self.assertTrue(failures[0].remediation)
 
+    def test_linux_distribution_tools(self) -> None:
+        # Ubuntu 22.04 and Debian 12 amd64 package versions. See docs/SETUP.md.
+        for gcc, python in (("11.2.0", "3.10.4"), ("12.2.0", "3.11.2")):
+            versions = {"gcc": (0, f"gcc (distribution) {gcc}"), "make": (0, "GNU Make 4.3"),
+                        "python": (0, f"Python {python}")}
+            report = self.linux_build_report(self.LINUX_TOOLS, versions)
+            self.assertEqual([item.code for item in report.results if item.status == "FAIL"], ["TOOL_PYTHON"])
+        for tool, old in (("gcc", "gcc (GNU) 4.8.5"), ("make", "GNU Make 3.82")):
+            versions = {name: (0, text) for name, text in self.LINUX_VERSIONS.items()}
+            report = self.linux_build_report(self.LINUX_TOOLS, {**versions, tool: (0, old)})
+            self.assertEqual([item.code for item in report.results if item.status == "FAIL"],
+                             ["TOOL_" + tool.upper()])
+
     def test_mac_build_scope_wants_a_current_make_and_python(self) -> None:
         """A Mac's own `make` is GNU Make 3.81, and it has no `python` (#3390)."""
         versions = {"/usr/bin/clang": "Apple clang version 21.0.0", "/usr/bin/make": "GNU Make 3.81",

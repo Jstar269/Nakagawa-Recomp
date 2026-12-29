@@ -964,8 +964,8 @@ make CC=gcc linux-portable   # writes build/linux-portable/nakagawa-recomp-porta
 `tools/stage_install.py` in a temporary folder and packs it under one top-level folder that holds:
 
 - the launcher script, `nakagawa-recomp`;
-- `bin/`, with `nakagawa_player`, `libSDL3.so.0`, `libSDL3_ttf.so.0`, the UI fonts, `THIRD_PARTY_NOTICES/`
-  and `runtime-manifest.json`;
+- `bin/`, with `nakagawa_player`, `libSDL3.so.0`, `libSDL3_ttf.so.0`, SDL3's headers, the UI fonts,
+  `THIRD_PARTY_NOTICES/` and `runtime-manifest.json`;
 - `source/`, the source of the commit the player was built from;
 - `LICENSE`, `NOTICE.md`, `CREDITS.md`, a short `README.txt` and `SHA256SUMS.txt`, every other file's SHA-256.
 

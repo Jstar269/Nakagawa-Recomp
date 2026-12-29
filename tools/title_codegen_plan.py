@@ -3092,6 +3092,12 @@ def build_package(
                 raise PackageRouteError("PACKAGE_TOOLCHAIN_MISSING", str(exc)) from exc
         make_display_name, make_identity = _version_identity(make_executable, "Make")
         cc_display_name, cc_identity = _version_identity(cc_executable, "C compiler")
+        if target == "host" and _linux_host():
+            import nk_doctor_checks
+
+            for code, banner in (("TOOL_MAKE", make_identity), ("TOOL_GCC", cc_identity)):
+                if gap := nk_doctor_checks.linux_tool_version_gap(code, banner):
+                    raise PackageRouteError("PACKAGE_TOOLCHAIN_MISSING", gap)
         try:
             cache_key, cache_options, tool_digests = _cache_key_for_build(
                 input_hashes=input_hashes,
