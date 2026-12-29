@@ -1680,7 +1680,9 @@ class TestSourceFileTestSelection(unittest.TestCase):
         for path in ("src/rt/zz_new_unit.c", "src/player/zz_new.c", "src/core/sub/zz_new.h"):
             with self.subTest(path=path):
                 self.assertLessEqual(guards, set(contrib_check.python_test_modules([path])))
-        self.assertFalse(guards & set(contrib_check.python_test_modules(["tests/native/zz_new_selftest.c"])))
+        # Of these only tools.test_failure_codes reads the native tests: the PSP records they cite have a row.
+        self.assertEqual(guards & set(contrib_check.python_test_modules(["tests/native/zz_new_selftest.c"])),
+                         {"tools.test_failure_codes"})
         # tools/test_dispatch_fatal_policy.py walks src/rt and src/core through one loop name, and names
         # neither new file (second review of #3706: only its flat src/rt/*.c glob was seen).
         for path in ("src/core/zz_new.c", "src/core/sub/zz_new.h", "src/rt/zz_new.h", "src/rt/sub/zz_new.c"):

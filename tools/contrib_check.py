@@ -602,7 +602,7 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
                    "tools.test_nkstate"),
     "src/rt/*.h": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp"),
     "src/rt/hle*.c": ("tools.test_hle_sources",),
-    "tests/native/": ("tools.test_debug",),
+    "tests/native/": ("tools.test_debug", "tools.test_failure_codes"),
     "tests/native/*_selftest.c": ("tools.test_env_registry",),
 }
 
@@ -676,8 +676,6 @@ TREE_READER_HOSTED_ONLY: dict[str, str] = {
     "tools.test_cpu_lle": "rglobs src/**/*.c for a few of its tests; 12 s hosted",
     "tools.test_domain_mode": "rglobs src and tests for one of its tests; 6.4 s hosted",
     "tools.test_enhancement_package": "globs src/rt/*.c for a few of its tests; 8.5 s hosted",
-    "tools.test_hle_manifest": (
-        "rglobs src and tests/native for one of its tests, the record behind every cited PSP case; 32 s hosted"),
     "tools.test_native_driver_hardening": (
         "globs src/rt/*.[ch] in its TestRuntimeSetjmp class (in TREE_READER_TESTS); the rest compiles and runs "
         "the native driver (~29 s locally); 3.5 s hosted"),
