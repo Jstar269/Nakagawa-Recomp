@@ -6916,6 +6916,7 @@ class AndroidNativeHttpsTests(unittest.TestCase):
             work = Path(tmp)
             harness = work / "probe.c"
             harness.write_text(r'''
+#include "package_builder.c"
 #include "cheat_db.h"
 #include "news.h"
 #include "nk_platform.h"
@@ -6989,11 +6990,14 @@ int main(int argc, char **argv) {
     /* Only the feature's own host is asked, and no key leaves on this client. */
     package_http_cancel_destroy(options.cancel);
     options.cancel = NULL;
-    /* Go offline refuses it by its own name. */
+    /* Go offline refuses it by its own name, also when the switch went on after the first look. */
     nk_offline_force_for_test(true);
     assert(!package_builder_native_transport_request(&options, url, host, "GET", NULL, NULL, 0,
                                                       &response));
     assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+    PackageHttpHop hop;
+    assert(!android_get_once(NULL, url, options.user_agent, &hop) && opened == 1);
+    assert(hop.refused && strcmp(hop.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
     nk_offline_force_for_test(false);
     assert(!package_builder_native_transport_request(&options, url, "other.example", "GET", NULL,
                                                       NULL, 0, &response));
@@ -7007,8 +7011,7 @@ int main(int argc, char **argv) {
             program = work / "probe"
             subprocess.run(["cc", "-std=gnu11", "-Werror=incompatible-pointer-types", "-D__ANDROID__",
                             "-ffunction-sections", "-fdata-sections", "-I", str(ROOT / "src" / "core"),
-                            "-I", str(player), str(player / "package_builder.c"),
-                            str(ROOT / "src" / "core" / "nk_shared_helpers.c"), str(harness),
+                            "-I", str(player), str(ROOT / "src" / "core" / "nk_shared_helpers.c"), str(harness),
                             "-Wl,--gc-sections", "-o", str(program)], check=True, timeout=60)
             for feature in ("news", "cheat-db"):
                 with self.subTest(feature=feature):
