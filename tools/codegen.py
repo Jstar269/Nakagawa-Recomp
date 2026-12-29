@@ -8636,8 +8636,8 @@ def _load_code_hook_package(elf, known, symbols, code_hook_pkg_path, symbol_map_
             "is a code-hook package too, and a build carries at most one (fail-closed refusal)")
     if "ace_parts" in pkg:
         raise enhancement_package.EnhancementPackageError(
-            f"code-hook package {pkg['id']!r}: its ace_parts ({', '.join(sorted(pkg['ace_parts']))}) work only "
-            "in the enhancement package, and beside another one they would be left out (fail-closed refusal)")
+            f"Package {pkg['id']} has Ace parts ({', '.join(sorted(pkg['ace_parts']))}). They work only when it is "
+            "the main package. Pass it with --enhancement-package, not with --code-hook-package.")
     if pkg["target_title_id"] != enhancement_pkg["target_title_id"]:
         raise enhancement_package.EnhancementPackageError(
             f"code-hook package {pkg['id']!r}: target_title_id {pkg['target_title_id']!r} is not "

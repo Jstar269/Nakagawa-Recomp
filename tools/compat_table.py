@@ -253,6 +253,10 @@ def _settings_sentence(settings: list[dict[str, Any]]) -> str:
         # The count is every disc run with these settings, whatever its outcome: "built" would
         # count the ones in Does not build as built too (#4090).
         noun = "disc" if row["discs"] == 1 else "discs"
+        if not row["source_commit"] and not decrypt and "unrecorded" in budget and "unrecorded" in launch:
+            parts.append(f"for {_number(row['discs'])} of them, the Nakagawa version, the time limit and the "
+                         "launch time weren't recorded")
+            continue
         parts.append(f"{_number(row['discs'])} {noun} run at {commit}, with {budget} and {launch}"
                      f"{decrypt}")
     sentence = "; ".join(parts) + "."

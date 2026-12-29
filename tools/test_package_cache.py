@@ -5546,6 +5546,34 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         self.entry["learn_from_play"] = False
         self.assertIsNone(self._build()["user_args"])
 
+    def test_unusable_play_notes_name_the_setting_and_keep_the_cause_in_the_log(self):
+        """Five causes, one thing to do. The build's log says which it was."""
+        folder = self.folder.parent
+        folder.mkdir(parents=True)
+        self.entry["learn_from_play"] = True
+        seeds, run = folder / "seeds.txt", folder / "miss-1.txt"
+
+        def many() -> None:
+            for i in range(9):
+                (folder / f"miss-{i}.txt").write_text("0x10000\n")
+
+        for cause, arrange in (
+                ("Too many code path lists.", many),
+                ("The code path list must be a regular file.", run.mkdir),
+                ("The code path list is too large.", lambda: seeds.write_bytes(bytes(2097153))),
+                ("Could not read the saved code addresses.", lambda: seeds.write_text("broken\n")),
+                ("The code path list is full.", lambda: seeds.write_text(
+                    "".join(f"0x{0x10000 + 4 * i:x}\n" for i in range(65537))))):
+            with self.subTest(cause=cause):
+                for old in folder.glob("*.txt"):
+                    old.rmdir() if old.is_dir() else old.unlink()
+                arrange()
+                seen = self._build()
+                self.assertEqual(seen["status"], 1)
+                self.assertIn(f"{cause}\n", seen["stderr"])
+                self.assertIn("Package build refused: Nakagawa can't use the notes it kept while you played this game. "
+                              "Turn off Learn from play on the game's page, then build again.\n", seen["stderr"])
+
     def test_only_new_proved_entries_offer_a_rebuild(self):
         # The frame and closure contract of docs/DEBUGGING.md, on our synthetic ELF.
         from test_miss_seeds import ENTRY, TARGET, WORDS, _synthetic_elf

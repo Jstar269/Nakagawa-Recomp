@@ -1341,8 +1341,7 @@ _EXPERIMENTAL_MODULE_SENTENCES = {
         "One of the game's own program files on the disc is still encrypted. Check the "
         "disc again so Nakagawa can decrypt it from your copy, then build again.",
     "GUEST_MODULE_STAGE_FAILED":
-        "The game's own program files couldn't be copied for the build. Check the free "
-        "space in your user data folder, then build again.",
+        "Nakagawa couldn't set up the game's program files. The build log says why.",
 }
 _EXPERIMENTAL_MODULE_UNSUPPORTED_SENTENCE = (
     "One of the game's own program files on the disc isn't in a form this version of "
@@ -3919,9 +3918,11 @@ def _check_hook_revision(package: Mapping[str, Any], disc_version: str | None) -
     if (package["category"] == "guest_memory_code_hook"
             and (package.get("sites") or "ace_parts" in package)
             and package["game_version"] != disc_version):
+        print(f"Ace package refused (other_revision): {package['id']} needs disc version "
+              f"{package['game_version']}, got {disc_version or 'unknown'}.", file=sys.stderr)
+        yours = f"Your disc is version {disc_version}." if disc_version else "Your disc doesn't name its version."
         raise PackageBuildError(
-            f"Ace package refused (other_revision): {package['id']} needs disc version "
-            f"{package['game_version']}, got {disc_version or 'unknown'}.")
+            f"This Ace package is for version {package['game_version']} of the game. {yours}")
 
 
 def _select_code_hook_package(
@@ -5592,17 +5593,24 @@ def _play_seeds(folder: Path, review=None) -> Path | None:
     """Under the title build lock, keep runs pending until the check finishes."""
     import miss_seeds
 
+    def unusable(cause: str) -> PackageBuildError:
+        """The log has the cause. The failed build says what to do."""
+        print(cause, file=sys.stderr)
+        return PackageBuildError(
+            "Nakagawa can't use the notes it kept while you played this game. "
+            "Turn off Learn from play on the game's page, then build again.")
+
     path = folder / "seeds.txt"
     runs = []
     for run in folder.glob("miss-*.txt"):
         if len(runs) >= 8:
-            raise PackageBuildError("Too many code path lists.")
+            raise unusable("Too many code path lists.")
         runs.append(run)
     for item in [path, *runs]:
         if item.is_symlink() or (item.exists() and not item.is_file()):
-            raise PackageBuildError("The code path list must be a regular file.")
+            raise unusable("The code path list must be a regular file.")
     if path.exists() and path.stat().st_size > 2097152:
-        raise PackageBuildError("The code path list is too large.")
+        raise unusable("The code path list is too large.")
 
     def read_run(run: Path) -> tuple[miss_seeds.SeedFile | None, str]:
         """One play's list, or why it doesn't count."""
@@ -5623,7 +5631,7 @@ def _play_seeds(folder: Path, review=None) -> Path | None:
     try:
         old = miss_seeds.read_seed_file(path) if path.exists() else miss_seeds.SeedFile()
     except (OSError, UnicodeError, miss_seeds.SeedFileError) as exc:
-        raise PackageBuildError("Could not read the saved code addresses.") from exc
+        raise unusable("Could not read the saved code addresses.") from exc
     found = []
     held = set()
     for run in sorted(runs):
@@ -5641,7 +5649,7 @@ def _play_seeds(folder: Path, review=None) -> Path | None:
             found.append(one)
     seeds, added, _, overflow = miss_seeds.merge(old, found, "play")
     if len(seeds) > 65536:
-        raise PackageBuildError("The code path list is full.")
+        raise unusable("The code path list is full.")
     if review:
         review(set(seeds), set(added))
     if runs:

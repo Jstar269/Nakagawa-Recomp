@@ -4834,10 +4834,14 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
 
     def test_ace_hook_needs_the_disc_revision(self) -> None:
         hook = self._hook_pkg("hook.json")
-        for version in (None, "1.01"):
-            with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "other_revision"):
+        for version, yours in ((None, "Your disc doesn't name its version."), ("1.01", "Your disc is version 1.01.")):
+            log = StringIO()
+            with contextlib.redirect_stderr(log), self.assertRaises(self.nk_cli.PackageBuildError) as refused:
                 self._select_hook(hook, disc_version=version)
-        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "other_revision"):
+            self.assertEqual(str(refused.exception), f"This Ace package is for version 1.00 of the game. {yours}")
+            self.assertIn("(other_revision): synth.widen.clip needs disc version 1.00", log.getvalue())
+        with contextlib.redirect_stderr(StringIO()), \
+                self.assertRaisesRegex(self.nk_cli.PackageBuildError, "This Ace package is for version"):
             self._select(hook)
         self.assertEqual(self._select_hook(hook), hook.resolve())
 
@@ -11392,12 +11396,13 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
                 self.assertEqual(selected, path.resolve())
 
             select("1.00")
-            with self.assertRaisesRegex(nk_cli.PackageBuildError, "other_revision"):
+            with self.assertRaisesRegex(nk_cli.PackageBuildError, "other_revision"):   # a published package's own words
                 select("1.01")
             # A private package has no disc_version. Its game_version is as exact without culling sites.
             path.write_text(json.dumps(self._stock_rate(load=False)), encoding="utf-8")
             select("1.00")
-            with self.assertRaisesRegex(nk_cli.PackageBuildError, "other_revision"):
+            with contextlib.redirect_stderr(StringIO()), \
+                    self.assertRaisesRegex(nk_cli.PackageBuildError, "for version 1.00 of the game"):
                 select("1.01")
 
     def test_stock_rate_refusals(self) -> None:
@@ -11436,7 +11441,9 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
             with self.subTest(second=list(second["ace_parts"])), tempfile.TemporaryDirectory() as folder:
                 rc, log, files = self._codegen_with_hook(Path(folder), 24, "SECOND", hook=second)
                 self.assertEqual(rc, 1, log)
-                self.assertIn(f"its ace_parts ({', '.join(sorted(second['ace_parts']))}) work only", log)
+                self.assertIn(f"Package {second['id']} has Ace parts ({', '.join(sorted(second['ace_parts']))}). They work "
+                              "only when it is the main package. Pass it with --enhancement-package, not with "
+                              "--code-hook-package.", log)
                 self.assertFalse(files)
 
     def test_stock_rate_schema(self) -> None:

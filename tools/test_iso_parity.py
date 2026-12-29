@@ -1306,6 +1306,20 @@ int main(int argc, char **argv) {
                 self.assertEqual(ctx.exception.boundary_code, "GUEST_MODULE_STAGE_FAILED")
                 self.assertEqual(ctx.exception.lines, (reason,))
                 self.assertIn(str(error), ctx.exception.log_lines[0])
+        # A build in the player says the same of every cause: a copy that failed and a damaged settings file of the game.
+        profile = self.temp_dir / "profile.json"
+        profile.write_text("[]", encoding="utf-8")
+        failed = nk_cli.ExperimentalModuleIntakeError("GUEST_MODULE_STAGE_FAILED", "The disc ends too early.")
+        for declared, reason in ((failed, "The disc ends too early."), ([([], [], None)], "not an object")):
+            with self.subTest(build=reason), patch.object(nk_cli, "_discover_iso_module_candidates", return_value=[]), \
+                    patch.object(nk_cli, "_declare_experimental_disc_modules", side_effect=declared), \
+                    self.assertRaises(nk_cli.ExperimentalProfileBuildError) as refused:
+                nk_cli._experimental_build_modules(
+                    self.temp_dir / "disc.iso", self.temp_dir, "TEST00083", "EBOOT.BIN",
+                    self.temp_dir / "selected.elf", profile, {})
+            self.assertEqual(refused.exception.user_message,
+                             "Nakagawa couldn't set up the game's program files. The build log says why.")
+            self.assertIn(reason, refused.exception.detail)
         # The same for a decrypted copy out of the game's own folder.
         folder, stage = self.temp_dir / "decrypted", self.temp_dir / "stage"
         folder.mkdir()

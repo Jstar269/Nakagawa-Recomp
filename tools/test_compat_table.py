@@ -256,6 +256,8 @@ class PrivacyTests(unittest.TestCase):
         rows = compat_table.summarize(odd)["settings"]
         self.assertIn({"title_timeout_seconds": None, "launch_timeout_seconds": None,
                        "source_commit": None, "decrypt": None, "discs": 1}, rows)
+        self.assertIn("or 1 of them, the Nakagawa version, the time limit and the launch time weren't recorded",
+                      compat_table.render_markdown(compat_table.summarize(odd), "2026-10-31"))
         # A disc named like part of a cause name is not a leak by itself.
         named_exit = manifest([record("TEST71007", "EXIT", "BUILT", failure="EXITED_ZERO_BEFORE_HLE")])
         compat_table.check_public(

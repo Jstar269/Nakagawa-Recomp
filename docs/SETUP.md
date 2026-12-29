@@ -107,10 +107,10 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   1x and a scale you pick while you play lasts until you close the game. If the graphics card cannot make the larger
   pictures, the scale stays as it was and the row says to try a lower one. An Authentic game has no such row
   ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
-- **Loading speed.** Enhanced and Ace default to **Automatic** for silent disc loads. Authentic keeps the PSP's
-  loading times. Choose **Off** under **Settings > Enhanced > Advanced** or on a game's page to keep normal speed.
-  Saved choices stay in effect. Rebuild older game packages to enable Automatic. They keep
-  their other enhancements when launched. Sound, player input or a pause returns the game to normal speed.
+- **Loading speed.** Enhanced and Ace speed up disc loading while the game is silent. Authentic keeps the PSP's
+  loading times. To keep normal speed, choose **Off** under **Settings > Enhanced > Advanced** or on a game's page.
+  Choices you already made stay. A game you built with an older Nakagawa needs a rebuild for this. Its other
+  enhancements work without one. Sound, a button press or a pause brings back normal speed.
   **Short waits (Ace)** uses the loading waits declared by a game's Ace package.
 - **Fast forward speed.** Under **Settings > Enhanced > Advanced**, choose how fast a game runs while you hold `Tab` or
   turn fast forward on with `F9`: 2x, 3x (the default), 4x, 5x, 6x or 8x, for the library or for one game. Fast forward
@@ -263,8 +263,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   A packaged game can still copy old saves to the shared Memory Stick inside the active profile. If the new
   `Nakagawa` folder exists too, the library screen and the log
   name both and point to [Switching to the new data folder](#switching-to-the-new-data-folder),
-  which has the steps and two known limits. When `tools/nk_cli.py` uses the default data folder,
-  it also names both folders once on standard error. Windows and Android have one data folder
+  which has the steps and two known limits. The command-line tool also names both folders when it
+  uses the default one. Windows and Android have one data folder
   and nothing to switch.
 
 ### Switching to the new data folder
@@ -398,7 +398,7 @@ The next start copies from the old folders. An existing `Memory Stick` stays in 
 restart fails, leave everything intact and use **Copy details** on the launch error.
 
 After the move, this page shows counts from the first copy and how many old folders remain.
-If there was nothing to move, the page shows zero save groups.
+If there were no old saves to move, the page shows zero save groups.
 Use **Next** to browse different versions by path and source folder. **Use the other copy**
 checks the selected version against the move record. Confirming changes the whole save for all
 games. The previous version stays in `Kept copies/Move-add-<date>`. A file that conflicts with
@@ -691,10 +691,10 @@ behind a link are never deleted: the reset names their folder instead. If anothe
 the reset works, the reset deletes none of the folders it moved and names them.
 
 Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
-data name the same existing Nakagawa folder directly. On Android, the app moves its private `files/Nakagawa`
-folder as a whole. A backup stays beside it in the app's private storage. In portable mode or with
-`--user-data-root`, the folder you chose may hold other files. Nakagawa stops with
-`FACTORY_RESET_UNVERIFIED_ROOT` and leaves it in place. On desktop, you can start with a fresh profile by
+data name the same existing Nakagawa folder directly. On Android, a reset moves all of the app's data at once.
+The backup stays in the app's private storage. If you chose the data folder yourself (portable mode or
+`--user-data-root`), it may hold other files. Nakagawa then leaves it alone and stops with
+`FACTORY_RESET_UNVERIFIED_ROOT`. On desktop, you can start with a fresh profile by
 closing the player and launching it with `--user-data-root` set to a new empty folder.
 
 ## Linux x64 archive (Experimental)
@@ -2106,10 +2106,11 @@ The full `make verify` command needs external trace data that is not in the repo
 ### Cheats (CWCheat files)
 
 **Experimental.** Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
-You can use your own CWCheat files offline. No project cheats ship yet.
-Only cheats made here can go in the built-in list. Each needs a review of its source,
-the right to share it and the [exact game build](ENHANCEMENT_CONTRACT.md#51-published-site-data).
-The optional community download is separate. Each download needs your consent twice.
+Nakagawa doesn't come with cheats yet. You can use your own CWCheat files offline, or download a
+community list. Each download starts only after you choose **Download** and confirm the source.
+
+We add only cheats made for this project. Each needs a check of where it comes from, the right to share
+it and the [exact game build](ENHANCEMENT_CONTRACT.md#51-published-site-data).
 
 **Where the file goes.** One file per game, named by the disc ID without its hyphen, in the
 `cheats` folder of the user data folder (create the folder if it is not there):
@@ -2178,8 +2179,8 @@ your own cheat file and one for the database, and your cheat file is never rewri
 - Older versions kept one file for both, `<DISC_ID>.choices`. A list without a file of its own
   still reads it. It is never changed, and an older version you go back to reads only that file, so
   it has the choices it saved last.
-- Until you save a choice, your own `.ini` uses `_C0` for off and `_C1` for on.
-  In `cheat.db` all cheats start off, even if you copy the file by hand.
+- Until you choose for yourself, your own `.ini` file decides: `_C0` is off and `_C1` is on.
+  In `cheat.db`, all cheats start off, even if you copied the file there yourself.
 - Once it exists, a cheat is on only when the file names it, whatever its `_C` line says. A
   choice names a cheat by its name and its code lines, so a cheat whose codes you edit is a
   new cheat and starts off. Delete the file, and an older version's `<DISC_ID>.choices` if there
@@ -2189,7 +2190,7 @@ your own cheat file and one for the database, and your cheat file is never rewri
   rather than guess which were on; the panel says so and saves new choices at your next change.
 - A package built before the panel existed would ignore your choices, so the launcher refuses to
   start it with cheats on and choices saved, and says to rebuild the package.
-- `--cheats-file=<path>` ignores saved choices. A file named `cheat.db` still starts with all cheats off.
+- `--cheats-file=<path>` ignores the choices you saved. In a file named `cheat.db`, all cheats still start off.
 
 **While playing.** Start with Cheats on and a file for this game. Pause and choose **Cheats**.
 Use **Next** and **Previous** to check each entry. The page shows the line and reason for a
@@ -2598,13 +2599,13 @@ developer) stops all of them at once and keeps your choices ([details](ONLINE_FE
 | Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default), or when you start a game with Online play on after its [newest card allows the check](ONLINE_FEATURES.md#update-check), at most once an hour while Nakagawa is open. **Yes** to "Tell me when a newer version is out?" turns it on and checks right away. No answer leaves it off. Android skips this question during setup. | That button, that switch, that question, and the Online play card, which names the check |
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
-| Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), up to four requests per disc matched in Redump without a cached cover, or per matched disc on **Refresh cover art** | That switch, and **Refresh cover art** (Settings > Build tools and cache), which asks for nothing while the switch is off |
+| Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default): up to four requests for each game that Redump lists and that has no cover yet. **Refresh cover art** asks again for every such game. | That switch, and **Refresh cover art** (Settings > Build tools and cache), which asks for nothing while the switch is off |
 | Steam artwork | `www.steamgriddb.com` for the search and the lists, `cdn2.steamgriddb.com` for a picture (HTTPS) | Only while **Get Steam artwork from SteamGridDB** is on with your own API key, and then one request for each press on the **Find artwork** page of **Add to Steam**: **Search**, a game, a picture | **Settings > Online and developer > Get Steam artwork from SteamGridDB**, off by default |
 | Show news | `raw.githubusercontent.com` (HTTPS) | The first time you open About after turning **Show news** on or starting with it on, and when you select **Refresh** in the News card | **Settings > Online and developer > Show news**, off by default |
 | Online play (ad hoc relay, Experimental) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play (Experimental)** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
 | Online player count | The selected server's public status address, HTTPS only, where the player ships one: `www.socom.cc`, `po.mgn.pub`, `adhoc.eahub.eu`, `relay-sa.arenaanywhere.site`, `relay.arenaanywhere.site`, `relay-asia.arenaanywhere.site`, `adhoc.gamesnexus.ovh`, `adhoc.cvn-play.top`, `cat.wjg.jp`, `status-brazil-01.sprawl-relay.link`, `pspbrasil.duckdns.org` or `132.226.189.224` | Only after **TURN ON** on the [newest Online play card](ONLINE_FEATURES.md#update-check), while Online play is on and the library or a game's page is open, at most once every 5 minutes, and 10 minutes after a failed answer | The Online play card, which says so; turning Online play off stops it |
-| Find or show rooms (Experimental) | One home network. **Find rooms** broadcasts a four-byte question to the subnet on UDP 27314. **Show room** replies to the sender on UDP 27315 with the host address, lobby port, game and nickname. Devices can see the sender's address. | Only after you press that button on the Local play card. Search lasts ten seconds. Only a running host can reply. | Leave the card or choose **Go offline**. Neither choice is saved. |
+| Find or show rooms (Experimental) | Your home network only. **Find rooms** asks all devices on it for rooms (UDP 27314). **Show room** answers with your device's address, the port, the game and your nickname (UDP 27315). Other devices see the address of the device that asks. | Only after you press one of these buttons. A search lasts ten seconds, and only a device that is hosting can answer. | Leave the page or choose **Go offline**. Nakagawa saves neither choice. |
 | Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed or picked, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
 | Check online features (Experimental) | No host of its own: for each feature that is on, the host that feature already uses in this table | Only when you select **CHECK NOW** on **Check online features** (Settings > Online and developer); a feature that is off is not contacted | That button, per check, and each feature's own switch |
 | Download cheat database | `raw.githubusercontent.com` (HTTPS) | Only when you select **DOWNLOAD** on **Cheat database** (Settings > Online and developer): one request for the project's list of sources, then, after you confirm the source it names, one for that database | That button and its confirmation, per download |
@@ -2739,11 +2740,11 @@ shipped with the player has no count.
 Online play, off by default; [#4085](https://github.com/Jstar269/nakagawa-recomp/issues/4085)) plays the
 same ad hoc multiplayer between devices on one home network, with no server on the internet. One
 device hosts the room: its game serves the lobby and data relay (`src/core/nk_adhoc_lan_host.c`) on
-the one address its card names, and its own game joins it there; the others choose **Join another
-device** and type that address or use **Find rooms** and pick an address. Either way, check it
+the one address its card names, and its own game joins it there. The others choose **Join another
+device** and type the address, or use **Find rooms** and pick one. Either way, check the address
 before you choose **TURN ON**. To let others find you, start hosting in the game, then open
-**Settings > Online and developer > Room details** and choose **Show room**. Keep that card open.
-[Finding rooms](ONLINE_FEATURES.md#local-play) sends unencrypted messages on your home network.
+**Settings > Online and developer > Room details** and choose **Show room**. Keep that page open.
+These messages go over your home network [without encryption](ONLINE_FEATURES.md#local-play).
 The card is the only way to turn Local play on. It names the
 exact address and role (host, with the subnet it accepts, or join), what the other players'
 devices receive (the same items Online play sends a server), and that the traffic is unencrypted
@@ -2914,10 +2915,10 @@ with a synchronous DNS resolver it can also exceed the connection timeout. The s
 transport carries **Download cover art**, Steam artwork, the Online play server list and player count, **Download cheat database** and
 **Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
 
-Nakagawa looks up covers by disc hash first. If neither hash is listed, it uses the disc number only
-when it points to one game. This does not change the disc check. Only the picture address is sent.
-If the site says a picture is missing, Nakagawa tries other names for the same game in Redump's list.
-It tries the same region first and stops after four requests in all.
+Nakagawa finds a cover by the disc's checksum. If the checksum isn't in Redump's list, it goes by the disc
+number, but only if that number belongs to one game. This doesn't change the result of the disc check.
+Nakagawa sends only the address of the picture. If the site doesn't have it, Nakagawa tries the game's other
+names in Redump's list, those of the same region first, and stops after four requests.
 
 Covers are kept in `cache/cover-art` in the data folder, each as `<SHA-1 of the disc>.png`. **Refresh cover art**
 downloads every cover again and replaces an old one only when a whole, undamaged picture has arrived, so a refresh

@@ -366,9 +366,9 @@ choose. Turn HDR on in your system's display settings first; without it the opti
 follows your input sooner. It needs **VSync** and a graphics driver that tells when a frame was shown; after a game has run without one,
 the option's panel says that it has no effect.
 
-In Enhanced and Ace, **Advanced > Loading speed** defaults to **Automatic** for silent disc reads.
-Choose **Off** for the library or for one game to keep normal speed.
-Older game packages keep their other enhancements and need a rebuild to use Automatic.
+In Enhanced and Ace, **Advanced > Loading speed** starts at **Automatic**, which speeds up disc loading while
+the game is silent. Choose **Off** for the library or for one game to keep normal speed. A game you built with
+an older Nakagawa needs a rebuild for this. Its other enhancements work without one.
 The older **Short loads** setting appears here as **Short waits (Ace)** and keeps its saved value.
 
 **Advanced > Fast forward speed** sets how fast a game runs while you hold `Tab` or turn fast forward on with `F9` in
@@ -487,7 +487,7 @@ The details, including what a pack made for an emulator cannot match here, are i
 The player can apply a CWCheat file you supply for a game, such as one you already use with
 PPSSPP. Cheats are **Experimental** and off until you turn them on. A game with them on isn't called Authentic, its
 window marks a run that applies one, and the pause menu lets you change data cheats.
-The game refuses code writes by name. They need a [separate build](TITLE_CODEGEN_PLAN.md#private-code-patches).
+Cheats that change the game's code need a [separate build](TITLE_CODEGEN_PLAN.md#private-code-patches).
 See [Setup](SETUP.md#cheats-cwcheat-files) for file names, code types and limits.
 
 ## Keep it to your own games

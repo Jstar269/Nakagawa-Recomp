@@ -35,7 +35,7 @@
 - **Higher resolution and widescreen.** Enhanced mode draws a game at up to 1920x1088, takes texture packs
   (Experimental), and can show more of a 3D scene on an ultrawide screen
   ([options and limits](docs/YOUR_OWN_GAMES.md#graphics-presets)).
-- **Loading speed.** On main, Enhanced and Ace fast-forward silent disc loads by default.
+- **Loading speed.** Enhanced and Ace speed up disc loading while the game is silent.
   Experimental, and not measured yet ([the setting](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 
 You choose how a game plays. It plays in Authentic until you pick another mode
