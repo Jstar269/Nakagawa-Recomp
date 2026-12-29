@@ -1928,6 +1928,7 @@ done:
     if (!verified && snapshot) fclose(snapshot);
     return verified ? snapshot : NULL;
 }
+#endif
 
 typedef struct {
     NkSemver running;
@@ -1980,7 +1981,6 @@ size_t nk_update_remove_installed_apks(const char *downloads_dir, const char *ru
         removed++;
     }
 }
-#endif
 
 bool nk_update_android_install_outcome(int outcome, NkUpdateError *error) {
     clear_error(error);
