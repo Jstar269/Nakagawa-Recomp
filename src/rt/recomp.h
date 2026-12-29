@@ -2324,6 +2324,10 @@ uint64_t sr_aot_return_unwind_count(void);
 void sr_aot_return_boundaries_reset(void);
 void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other);
 void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack);
+/* 1 when a live call of a fiber returns into [start, end). `stack` holds the calls of one that is
+ * switched out; NULL names the running fiber. */
+int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, uint32_t start,
+                                        uint32_t end);
 void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope);
 int sr_aot_return_boundary_scope_end(CpuState *s,
                                      const SrAotReturnBoundaryScope *scope,

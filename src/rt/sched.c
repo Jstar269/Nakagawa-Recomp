@@ -7291,7 +7291,8 @@ static int sched_pc_in_module(uint32_t pc, uint32_t start, uint32_t end) {
  * caller of this check among them, still shows where its last slice ended. That can be the
  * image: a title that deletes its player and unloads the module from its own code was refused
  * for a pc it had left, and its next load of the player failed for good (#286). Such a thread
- * goes on at $ra, the check that stays.
+ * goes on at $ra, the check that stays. The callers further out are in its live calls: a thread
+ * that went from this image into another, and there called on, names the image only there (#3974).
  */
 int sched_module_range_busy(uint32_t start, uint32_t end, uint32_t ignored_uid) {
     if (start >= end) return 0;
@@ -7303,7 +7304,9 @@ int sched_module_range_busy(uint32_t start, uint32_t end, uint32_t ignored_uid) 
                               ? s_cpu : &t->saved;
         int pc_stale = i == s_cur || t->pc_stale;
         if ((!pc_stale && sched_pc_in_module(state->pc, start, end)) ||
-            sched_pc_in_module(state->r[31], start, end))
+            sched_pc_in_module(state->r[31], start, end) ||
+            sr_aot_return_boundary_returns_into(
+                i == s_cur ? NULL : &t->aot_return_boundary_stack, start, end))
             return 1;
     }
     return 0;

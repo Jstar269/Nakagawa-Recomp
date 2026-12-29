@@ -1566,6 +1566,11 @@ void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *stack) {
 void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack) {
     if (stack) memset(stack, 0, sizeof(*stack));
 }
+int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, uint32_t start,
+                                        uint32_t end) {
+    (void)stack; (void)start; (void)end;
+    return 0;
+}
 void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
     if (scope) memset(scope, 0, sizeof(*scope));
 }
@@ -108066,6 +108071,48 @@ static void test_aot_return_boundary_tail_return(void) {
     sr_aot_return_boundaries_reset();
 }
 
+/* A thread that called from one module's image into another, and there called on, goes back into the
+ * first through an older return alone: neither its pc nor its $ra names it. An unload of the first
+ * would leave that return nowhere to go, so the image is busy, whether the thread runs or is
+ * switched out (#3974). A waiting thread does not hold it (#1106).
+ * MUTANT: look at pc and $ra alone -- the image is free under a running and under a ready thread. */
+static void test_module_range_busy_through_an_older_return(void) {
+    enum { IMAGE = 0x088b0000u, OTHER = 0x088b1000u, SPAN = 0x100u };
+    reset_fixture();
+    TCB *t = fixture_thread(0x6f2u, TH_RUNNING, 20);
+    t->started = 1;
+    s_cur = (int)(t - s_tcb);
+    expect(sr_aot_return_boundary_begin(s_cpu, IMAGE + 8u, IMAGE, 1u) == 0 &&
+               sr_aot_return_boundary_begin(s_cpu, OTHER + 8u, OTHER, 1u) == 0,
+           "older return: a call out of the image and one further begin");
+    s_cpu->r[31] = t->saved.r[31] = OTHER + 8u;
+    expect(sched_module_range_busy(IMAGE, IMAGE + SPAN, 0u) &&
+               !sched_module_range_busy(IMAGE, IMAGE + SPAN, t->uid) &&
+               !sched_module_range_busy(IMAGE, IMAGE + 8u, 0u) &&
+               !sched_module_range_busy(IMAGE + 9u, OTHER, 0u),
+           "older return: the running thread holds the image it returns to, and no other");
+    sr_aot_return_boundary_top[-1].unwinding = 1u;
+    expect(!sched_module_range_busy(IMAGE, IMAGE + SPAN, 0u),
+           "older return: a call that is being left does not return any more");
+    sr_aot_return_boundary_top[-1].unwinding = 0u;
+
+    /* Switched out, its calls are kept with it, as sched_run does. */
+    sr_aot_return_boundary_stack_swap(&t->aot_return_boundary_stack);
+    s_cur = -1;
+    t->state = TH_READY;
+    t->pc_stale = 1;
+    expect(sched_module_range_busy(IMAGE, IMAGE + SPAN, 0u),
+           "older return: a ready thread holds the image it returns to");
+    t->state = TH_WAIT_OBJ;
+    expect(!sched_module_range_busy(IMAGE, IMAGE + SPAN, 0u),
+           "older return: a waiting thread does not");
+    t->state = TH_READY;
+    sr_aot_return_boundary_stack_destroy(&t->aot_return_boundary_stack);
+    expect(!sched_module_range_busy(IMAGE, IMAGE + SPAN, 0u),
+           "older return: with its calls gone the image is free");
+    reset_fixture();
+}
+
 static void test_aot_return_boundary_thread_isolation(void) {
     reset_fixture();
     sr_hle_init();
@@ -113218,6 +113265,7 @@ static int hle_selftest_main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--aot-return-boundary") == 0) {
         test_aot_return_boundary_thread_isolation();
+        test_module_range_busy_through_an_older_return();
         test_aot_null_thread_entry(argv[0]);
         fprintf(stderr, "aot-return-boundary-selftest: %d checks, %d failures\n",
                 s_checks, s_failures);

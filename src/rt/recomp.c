@@ -2714,6 +2714,17 @@ void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack) {
     memset(stack, 0, sizeof(*stack));
 }
 
+int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, uint32_t start,
+                                        uint32_t end) {
+    const SrAotReturnBoundary *records = stack ? stack->boundaries : sr_aot_return_boundaries;
+    const size_t depth = stack ? stack->depth : sr_aot_return_boundary_depth;
+    for (size_t k = 0; k < depth; k++)
+        if (records[k].has_resume_pc && !records[k].unwinding && records[k].resume_pc >= start &&
+            records[k].resume_pc < end)
+            return 1;
+    return 0;
+}
+
 void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
     if (!scope) return;
 #ifdef SR_VERIFY
