@@ -8719,87 +8719,6 @@ static int selftest_readback_overlay_comp(uint32_t w, uint32_t h, uint32_t *out)
     return got;
 }
 
-/* A resized window whose surface has no size of its own (#5667), as on Wayland: the driver lets
- * the swapchain choose its size and never reports a resize. The offscreen video driver's surface
- * is such a one, so the cell needs no compositor; the hint overrides a driver the environment
- * names. SDL's own event asks for the new swapchain, and one that says what the swapchain has
- * already asks for none. Returns 1 when every check holds, or, with a line that says so, when
- * this host's Vulkan has no such surface.
- *
- * MUTANT: take SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED on Android only -- the swapchain keeps the
- *   first size, and this fails.
- * MUTANT: drop the size comparison in apply_pending_resize -- the repeated event makes a second
- *   swapchain, and this fails. */
-static int sdl3vk_window_resize_selftest(void) {
-    static const uint32_t px[PSP_W * PSP_H];
-    int ok = 1;
-    const char *driver = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
-    char saved[64];
-    (void)snprintf(saved, sizeof saved, "%s", driver ? driver : "");
-    (void)SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_OVERRIDE);
-    const int up = sdl3vk_init("Nakagawa window resize selftest");
-    const int found_device = s_init_found_device;
-    (void)SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);   /* back to the environment's, if it names one */
-    if (saved[0]) (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, saved);
-    VkSurfaceCapabilitiesKHR caps = { 0 };
-    if (!up && !found_device) {
-        fprintf(stderr, "window_resize_selftest: SKIP (no Vulkan surface on the offscreen video "
-                        "driver)\n");
-        return 1;
-    }
-    if (!up) {
-        fprintf(stderr, "window_resize_selftest: sdl3vk_init failed after it found a device\n");
-        return 0;
-    }
-    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps) != VK_SUCCESS ||
-        caps.currentExtent.width != UINT32_MAX) {
-        fprintf(stderr, "window_resize_selftest: SKIP (this surface has a size of its own, %ux%u)\n",
-                caps.currentExtent.width, caps.currentExtent.height);
-        sdl3vk_shutdown();
-        return 1;
-    }
-    static const struct { int w, h; } sizes[] = { { 1100, 500 }, { 640, 700 } };
-    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
-        int pw = 0, ph = 0;
-        (void)sdl3vk_present_rgba(px);   /* events from before the resize are taken here */
-        const uint64_t sc0 = sdl3vk_swapchain_generation();
-        const bool sized = SDL_SetWindowSize(s_win, sizes[i].w, sizes[i].h);
-        const int presented = sdl3vk_present_rgba(px);
-        (void)SDL_GetWindowSizeInPixels(s_win, &pw, &ph);
-        const uint64_t sc1 = sdl3vk_swapchain_generation();
-        if (!sized || presented != 1 || sc1 != sc0 + 1u || pw != sizes[i].w || ph != sizes[i].h ||
-            s_swap_ext.width != (uint32_t)pw || s_swap_ext.height != (uint32_t)ph) {
-            fprintf(stderr, "window_resize_selftest: resized to %dx%d (the window has %dx%d): "
-                            "present=%d (want 1), %llu new swapchain(s) (want 1), its size %ux%u\n",
-                    sizes[i].w, sizes[i].h, pw, ph, presented, (unsigned long long)(sc1 - sc0),
-                    s_swap_ext.width, s_swap_ext.height);
-            ok = 0;
-        }
-        SDL_Event again;
-        SDL_zero(again);
-        again.window.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
-        again.window.windowID = SDL_GetWindowID(s_win);
-        again.window.data1 = pw;
-        again.window.data2 = ph;
-        if (!SDL_PushEvent(&again) || sdl3vk_present_rgba(px) != 1 ||
-            sdl3vk_swapchain_generation() != sc1 || s_swapchain_resize_pending) {
-            fprintf(stderr, "window_resize_selftest: an event with the swapchain's own size made "
-                            "%llu new swapchain(s) (want 0), still pending=%d (want 0)\n",
-                    (unsigned long long)(sdl3vk_swapchain_generation() - sc1),
-                    s_swapchain_resize_pending);
-            ok = 0;
-        }
-    }
-    if (sdl3vk_validation_error_count() != 0) {
-        fprintf(stderr, "window_resize_selftest: %d validation error(s)\n",
-                sdl3vk_validation_error_count());
-        ok = 0;
-    }
-    sdl3vk_shutdown();
-    if (ok) printf("window_resize_selftest: OK\n");
-    return ok;
-}
-
 static uint64_t s_resize_test_ns;
 static uint64_t resize_test_clock(void) { return s_resize_test_ns; }
 
@@ -8934,6 +8853,87 @@ static int resize_late_surface_selftest(const uint32_t *px) {
     if ((s_swap_ext.width != full.width || s_swap_ext.height != full.height) &&
         !create_swapchain()) ok = 0;
     sdl3vk_overlay_release();
+    return ok;
+}
+
+/* A resized window whose surface has no size of its own (#5667), as on Wayland: the driver lets
+ * the swapchain choose its size and never reports a resize. The offscreen video driver's surface
+ * is such a one, so the cell needs no compositor; the hint overrides a driver the environment
+ * names. SDL's own event asks for the new swapchain, and one that says what the swapchain has
+ * already asks for none. Returns 1 when every check holds, or, with a line that says so, when
+ * this host's Vulkan has no such surface.
+ *
+ * MUTANT: take SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED on Android only -- the swapchain keeps the
+ *   first size, and this fails.
+ * MUTANT: drop the size comparison in apply_pending_resize -- the repeated event makes a second
+ *   swapchain, and this fails. */
+static int sdl3vk_window_resize_selftest(void) {
+    static const uint32_t px[PSP_W * PSP_H];
+    int ok = 1;
+    const char *driver = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
+    char saved[64];
+    (void)snprintf(saved, sizeof saved, "%s", driver ? driver : "");
+    (void)SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_OVERRIDE);
+    const int up = sdl3vk_init("Nakagawa window resize selftest");
+    const int found_device = s_init_found_device;
+    (void)SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);   /* back to the environment's, if it names one */
+    if (saved[0]) (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, saved);
+    VkSurfaceCapabilitiesKHR caps = { 0 };
+    if (!up && !found_device) {
+        fprintf(stderr, "window_resize_selftest: SKIP (no Vulkan surface on the offscreen video "
+                        "driver)\n");
+        return 1;
+    }
+    if (!up) {
+        fprintf(stderr, "window_resize_selftest: sdl3vk_init failed after it found a device\n");
+        return 0;
+    }
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps) != VK_SUCCESS ||
+        caps.currentExtent.width != UINT32_MAX) {
+        fprintf(stderr, "window_resize_selftest: SKIP (this surface has a size of its own, %ux%u)\n",
+                caps.currentExtent.width, caps.currentExtent.height);
+        sdl3vk_shutdown();
+        return 1;
+    }
+    static const struct { int w, h; } sizes[] = { { 1100, 500 }, { 640, 700 } };
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        int pw = 0, ph = 0;
+        (void)sdl3vk_present_rgba(px);   /* events from before the resize are taken here */
+        const uint64_t sc0 = sdl3vk_swapchain_generation();
+        const bool sized = SDL_SetWindowSize(s_win, sizes[i].w, sizes[i].h);
+        const int presented = sdl3vk_present_rgba(px);
+        (void)SDL_GetWindowSizeInPixels(s_win, &pw, &ph);
+        const uint64_t sc1 = sdl3vk_swapchain_generation();
+        if (!sized || presented != 1 || sc1 != sc0 + 1u || pw != sizes[i].w || ph != sizes[i].h ||
+            s_swap_ext.width != (uint32_t)pw || s_swap_ext.height != (uint32_t)ph) {
+            fprintf(stderr, "window_resize_selftest: resized to %dx%d (the window has %dx%d): "
+                            "present=%d (want 1), %llu new swapchain(s) (want 1), its size %ux%u\n",
+                    sizes[i].w, sizes[i].h, pw, ph, presented, (unsigned long long)(sc1 - sc0),
+                    s_swap_ext.width, s_swap_ext.height);
+            ok = 0;
+        }
+        SDL_Event again;
+        SDL_zero(again);
+        again.window.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+        again.window.windowID = SDL_GetWindowID(s_win);
+        again.window.data1 = pw;
+        again.window.data2 = ph;
+        if (!SDL_PushEvent(&again) || sdl3vk_present_rgba(px) != 1 ||
+            sdl3vk_swapchain_generation() != sc1 || s_swapchain_resize_pending) {
+            fprintf(stderr, "window_resize_selftest: an event with the swapchain's own size made "
+                            "%llu new swapchain(s) (want 0), still pending=%d (want 0)\n",
+                    (unsigned long long)(sdl3vk_swapchain_generation() - sc1),
+                    s_swapchain_resize_pending);
+            ok = 0;
+        }
+    }
+    if (sdl3vk_validation_error_count() != 0) {
+        fprintf(stderr, "window_resize_selftest: %d validation error(s)\n",
+                sdl3vk_validation_error_count());
+        ok = 0;
+    }
+    sdl3vk_shutdown();
+    if (ok) printf("window_resize_selftest: OK\n");
     return ok;
 }
 
