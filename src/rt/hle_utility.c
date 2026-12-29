@@ -673,15 +673,14 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
  * RUNNING returns INVALID_STATUS and changes nothing (utility_shutdown_refused). */
 #define UTILITY_SAVEDATA_SHUTDOWN_PRIORITY 0x20
 /* ShutdownStart outside FINISHED (#1386). A message dialog refuses it during INIT and while
- * RUNNING with INVALID_STATUS (PSPAutotests tests/utility/dialog/status.expected, measured). The
- * PSP-3000 captures of 2026-11-12 (PSP-HLE-UTILITY-DIALOG-001, boots 204 and 206, game context;
- * captured, not acceptance-eligible, docs/HARDWARE_ORACLE.md) recorded four ShutdownStarts while
- * RUNNING, two of savedata, one of netconf and one of gamedata install, and each returned
- * 0x80110001. So every type refuses it the same way. Netconf and game sharing at SHUTDOWN and at
- * NONE refuse it with 0x80110001 and accept it at FINISHED (measured, PSP-HLE-UTILITY-DIALOG-003 and
- * -004, 2026-12-01). Savedata, netconf, gamedata and game sharing during INIT, and game sharing while
- * RUNNING, are UNMEASURED and follow the message dialog's measured rule: an answer of 0 would let a
- * dialog the PSP keeps running give up the slot. Caller holds dialog_lock. */
+ * RUNNING with INVALID_STATUS (PSPAutotests tests/utility/dialog/status.expected, measured).
+ * PSP-3000 captures only (docs/HARDWARE_ORACLE.md, PSP-HLE-UTILITY-DIALOG-001 and -002):
+ * while RUNNING, savedata and netconf on boot 204, savedata and gamedata install on boot 206
+ * and Game Sharing on boot 211 returned 0x80110001. On boot 276 netconf ShutdownStart never
+ * returned and the PSP powered itself off. The runtime uses the message dialog's refusal for
+ * all four types while RUNNING and during INIT (unmeasured). Netconf and Game Sharing refuse
+ * ShutdownStart at SHUTDOWN and NONE and accept it at FINISHED (measured, -003 and -004).
+ * Caller holds dialog_lock. */
 static int utility_shutdown_refused(int type, int status, uint32_t generation) {
     if (status == 0 || status == 4) return 1;  /* at NONE, and again once shutdown has begun */
     if (status == 3) return 0;                 /* FINISHED */

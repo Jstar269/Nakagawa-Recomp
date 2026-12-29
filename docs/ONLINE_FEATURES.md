@@ -658,9 +658,10 @@ default 10000).
     The network dialog's ad hoc actions (`sceUtilityNetconf` connect, create and join, in `src/rt/hle_utility.c`)
     run that library on the online tier as PPSSPP's dialog does (`Core/Dialog/PSPNetconfDialog.cpp`, PPSSPP-derived,
     not PSP-measured) and finish with result 0 once the console is in the group; with Online play and Local play
-    both off, or for an access point action, the dialog is refused by name and finishes cancelled. Game Sharing is
-    refused by name whatever either switch says: its dialog finishes cancelled and `sceNetAdhocctlInit` with its
-    system id (type 2) stops the run, since it would send a program from the game disc to another console
+    both off, or for an access point action, the dialog is refused by name and finishes cancelled.
+    Neither switch turns on Game Sharing. Nakagawa never sends a program from your disc to another PSP.
+    The dialog ends with a communication error (`0x80110703`).
+    A call to `sceNetAdhocctlInit` with the Game Sharing ID (type 2) stops the game
     ([#3365](https://github.com/Jstar269/nakagawa-recomp/issues/3365)).
     The ad hoc game-mode and discovery calls (`sceNetAdhocGameMode*`, `sceNetAdhocDiscover*`) are registered
     refusals: they return `0x80010086` to the game and log one line naming the call. `sceNetApctl` runs with no
