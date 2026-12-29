@@ -182,6 +182,10 @@ make CC=gcc GAME_NAME=ci BUILD_DIR=build/slt-check \
   psmf-media-selftest atrac3p-selftest atrac3p-bridge-selftest cosim-selftest
 ```
 
+A change to native code is built on Linux before its first push
+([AGENTS.md section 9](../AGENTS.md#9-validation-and-gate-routing)). Two of the commands above do that:
+`portable-core-objects` builds without SDL3, and `native-core-tests` with it when SDL3 is installed.
+
 When Make finds no SDL3 on Linux, the same `native-core-tests` command runs the **Linux no-SDL3
 subset**. It prints `SKIP psmf-media-focused-selftest` because that test links the runtime's SDL3
 audio backend. The core, player and other selftests still run. `tex-scale-selftest`,
