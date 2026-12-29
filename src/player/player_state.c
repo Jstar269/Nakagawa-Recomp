@@ -18618,6 +18618,7 @@ static size_t s_saves_record_room;
 void player_saves_test_record_room(size_t bytes) { s_saves_record_room = bytes; }
 
 static bool s_saves_swap_finish_fails;
+static bool s_saves_plan_held;  /* another program has a restore's plan open */
 static bool s_saves_stop;       /* a rename that fails is a stop: no record goes after it */
 static bool s_saves_stop_at_remove;
 static bool s_saves_stopped;
@@ -18637,6 +18638,8 @@ void player_saves_test_stop_at_remove(unsigned nth) {
 void player_saves_test_fail_swap_finish(bool fails) {
     s_saves_swap_finish_fails = fails;
 }
+
+void player_saves_test_hold_plan(bool holds) { s_saves_plan_held = holds; }
 
 void (*g_player_saves_test_before_move)(const char *from);
 
@@ -21682,15 +21685,17 @@ static bool player_work_named(const char *root, char *line, char *out, size_t si
 }
 
 /* An unfinished copy goes, or as much of it as can. A restore's plan goes first: with it, what stays of
-   the copy would read like a restore that was cut off. */
+   the copy would read like a restore that was cut off. While another program has the plan open, the
+   whole copy stays with it, for the next start. */
 static bool player_work_remove_copy(const char *copy) {
     char plan[NK_MAX_PATH * 2];
-    bool stopped = false;
+    bool stopped = false, held = false;
 #if defined(NK_SAVES_TEST_SEAMS)
     stopped = s_saves_stopped;
+    held = s_saves_plan_held;
 #endif
-    if (!stopped && player_stick_join(copy, PLAYER_RESTORE_PLAN, plan, sizeof(plan)))
-        (void)nk_remove_utf8(plan);
+    if (!stopped && player_stick_join(copy, PLAYER_RESTORE_PLAN, plan, sizeof(plan)) &&
+        !nk_platform_path_missing(plan) && (held || nk_remove_utf8(plan) != 0)) return false;
     return player_saves_remove_tree(copy);
 }
 

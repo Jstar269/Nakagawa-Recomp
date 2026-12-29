@@ -2870,6 +2870,8 @@ extern bool (*g_player_saves_test_refuse_record_file)(PlayerRecordStep step);
 void player_saves_test_record_room(size_t bytes);
 /* While set, the swap record stays when a swap ends, as a stop before its removal leaves it. */
 void player_saves_test_fail_swap_finish(bool fails);
+/* While set, a restore's plan can't be removed, as while another program has it open. */
+void player_saves_test_hold_plan(bool holds);
 /* What becomes of the system's words in the middle of a sentence. */
 void player_saves_test_drop_full_stop(char *text);
 /* As if Nakagawa stopped at the nth rename: it and every later one fail, and the record of the

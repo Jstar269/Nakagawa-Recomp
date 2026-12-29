@@ -36482,12 +36482,17 @@ static bool homebrew_start_says_cut_off(void) {
     return said;
 }
 
+static void homebrew_copy_folder(char *out, size_t size, const char *key, const char *stamp) {
+    char saves[NK_MAX_PATH];
+    assert(nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)));
+    snprintf(out, size, "%s%c.%s-restore-%s", saves, nk_platform_path_separator(), key, stamp);
+}
+
 /* One file of the restore's copy goes, as when Windows removes a part of the copy and then meets a file
    that another program has open. Whether it was there. */
 static bool homebrew_copy_loses(const char *key, const char *stamp, const char *file) {
-    char saves[NK_MAX_PATH], copy[NK_MAX_PATH * 2], path[NK_MAX_PATH * 3];
-    assert(nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)));
-    snprintf(copy, sizeof(copy), "%s%c.%s-restore-%s", saves, nk_platform_path_separator(), key, stamp);
+    char copy[NK_MAX_PATH * 2], path[NK_MAX_PATH * 3];
+    homebrew_copy_folder(copy, sizeof(copy), key, stamp);
     stick_test_path(path, sizeof(path), copy, file);
     return nk_remove_utf8(path) == 0;
 }
@@ -36581,15 +36586,16 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
        back. It says nothing when none or all of them are. First the restore replaces them, then they were
        gone (#6212). In the third round nothing stops: a move fails, and the restore itself says it.
        The copy of each can't be removed as a whole at first. Failing before: with a part of it gone, the
-       next start took that part for restored. In a game's own folder a save can have any name, also the
-       word that ends the restore's plan. */
+       next start took that part for restored. In the fourth round a move fails too, and another program
+       has the restore's plan open: then nothing else of the copy goes either, so what the next start reads
+       is still true. In a game's own folder a save can have any name, also the word that ends the plan. */
     const char *const files[] = {save, small, "end"}, *const texts[] = {"100 hours", "DATA00.BIN", "the last page"};
     const unsigned total = shared ? 2u : 3u;
     if (!shared) stick_test_file(root, "end", "the last page");
     assert(player_app_back_up_saves(app, game, "20261229-100350", PLAYER_SAVE_BACKUP_MANUAL, second,
                                     sizeof(second), error, sizeof(error)) == PLAYER_SAVES_DONE);
-    unsigned halves[3] = {0u, 0u, 0u}, parts[3] = {0u, 0u, 0u};
-    for (unsigned round = 0u, stop_at = 1u; round < 3u; ++stop_at) {
+    unsigned halves[4] = {0u, 0u, 0u, 0u}, parts[4] = {0u, 0u, 0u, 0u};
+    for (unsigned round = 0u, stop_at = 1u; round < 4u; ++stop_at) {
         PlayerSavesWatch watch;   /* the Saves page's: with it the work notes its unfinished copy */
         char stamp[16];
         assert(stop_at < 30u);
@@ -36603,9 +36609,11 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
         app->saves_watch = &watch;
         if (round < 2u) player_saves_test_stop_at_rename(stop_at);
         else player_saves_test_fail_rename(stop_at);
-        player_saves_test_fail_removes_from(1u);   /* nothing is tidied up after a stop */
+        if (round < 3u) player_saves_test_fail_removes_from(1u);   /* nothing is tidied up after a stop */
+        else player_saves_test_hold_plan(true);
         result = player_app_restore_saves(app, game, second, stamp, kept, sizeof(kept), error,
                                           sizeof(error));
+        player_saves_test_hold_plan(false);
         player_saves_test_stop_at_rename(0u);
         app->saves_watch = NULL;
         if (result == PLAYER_SAVES_DONE) {
@@ -36617,11 +36625,17 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
             continue;
         }
         if (round == 2u) parts[round] += homebrew_copy_loses(key, stamp, small);
+        homebrew_copy_folder(view, sizeof(view), key, stamp);
+        if (round == 3u && nk_platform_dir_exists(view)) {
+            for (unsigned i = 0u; i < total; ++i)
+                assert(stick_test_has_text(root, files[i], texts[i]) || stick_test_has_text(view, files[i], texts[i]));
+            ++parts[round];
+        }
         for (unsigned start = 0u; start < 2u; ++start) {
             const bool said = homebrew_start_says_cut_off();
             unsigned back = 0u;
             for (unsigned i = 0u; i < total; ++i) back += stick_test_has_text(root, files[i], texts[i]);
-            const bool half = round < 2u && start == 0u && back > 0u && back < total;
+            const bool half = round != 2u && start == 0u && back > 0u && back < total;
             if (said != half)
                 fprintf(stderr, "round %u, stop %u, start %u: %u of %u back, said %d\n", round, stop_at, start,
                         back, total, said);
@@ -36631,7 +36645,8 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
             player_saves_test_fail_removes_from(0u);
         }
     }
-    assert(halves[0] > 0u && halves[1] > 0u && parts[0] > 0u && parts[1] > 0u && parts[2] > 0u);
+    assert(halves[0] > 0u && halves[1] > 0u && halves[3] > 0u);
+    assert(parts[0] > 0u && parts[1] > 0u && parts[2] > 0u && parts[3] > 0u);
     stick_test_path(path, sizeof(path), root, "end");
     assert(shared || nk_remove_utf8(path) == 0);
 #else
