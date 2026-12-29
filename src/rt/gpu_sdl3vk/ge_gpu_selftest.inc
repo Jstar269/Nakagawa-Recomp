@@ -19792,6 +19792,17 @@ static void blx_texture(StpList *l, uint32_t at, uint32_t bufw, uint32_t lw, uin
     stp_emit(l, 0xC6, filter); stp_emit(l, 0xC7, 0x101u); stp_emit(l, 0xC8, 0); stp_emit(l, 0xC9, 0x103u); stp_emit(l, 0xCB, 0);
     stp_emit(l, 0x12, 3u | (3u << 7) | (1u << 23));
 }
+/* Draw the list at 0x08040000 with the renderer, which may leave none of it to ge.c, or with `gpu` 0 with ge.c alone. The
+ * picture's first `rows` rows are then in guest memory. */
+static int exact_run(int gpu, uint32_t rows) {
+    const unsigned long long before = s_replay_stats.fallback_prims;
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    const int ran = ge_run_list(0x08040000u, 0) == 0;
+    ge_set_gpu_hooks(&k_hooks);
+    const unsigned long long fell = s_replay_stats.fallback_prims - before;
+    if (fell) fprintf(stderr, "gpu coherence selftest: FAIL ge.c drew %llu primitives of a picture that tests the renderer\n", fell);
+    return ran && !fell && (!gpu || hook_vram_read(0x04000000u, 512u * rows * 4u));
+}
 /* The digest of picture `k` of the table; `drawn`: its texture is a picture the GPU drew. */
 static int blx_picture(int k, int gpu, int drawn, uint64_t *digest) {
     static const uint32_t format[4] = { 3u, 2u, 1u, 0u };
@@ -19808,7 +19819,6 @@ static int blx_picture(int k, int gpu, int drawn, uint64_t *digest) {
         else ((uint16_t *)SR_HOST(BLX_TEX))[i] = (uint16_t)(t >> 16);
     }
     sr_gpu_vram_dirty(BLX_TEX, 512u * 256u * 4u);
-    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
     stp_begin(&l, 0x04000000u | (drawn ? BLX_DRAWN : 0u), 3u, 0);
     stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0);
     if (drawn) {
@@ -19826,9 +19836,7 @@ static int blx_picture(int k, int gpu, int drawn, uint64_t *digest) {
     stp_emit(&l, 0x01, vaddr & 0xFFFFFFu); stp_emit(&l, 0x04, (6u << 16) | 512u);
     stp_emit(&l, 0x1E, 0);
     stp_end(&l);
-    int ok = ge_run_list(0x08040000u, 0) == 0;
-    ge_set_gpu_hooks(&k_hooks);
-    if (gpu) ok = ok && hook_vram_read(0x04000000u, 512u * 256u * 4u);
+    const int ok = exact_run(gpu, 256u);
     *digest = 0xCBF29CE484222325ull;
     for (uint32_t y = 0; y < 256u; y++)
         for (uint32_t x = 0; x < 256u; x++)
@@ -19842,7 +19850,6 @@ static int blx_levels(int automatic, int gpu, uint32_t *out) {
     coherence_reset_targets();
     memset(SR_HOST(0x04000000u), 0, 512u * 256u * 4u);
     sr_gpu_vram_dirty(0x04000000u, 512u * 256u * 4u);
-    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
     stp_begin(&l, 0x04000000u, 3u, 0);
     stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0);
     blx_texture(&l, BLX_TEX, 64u, 6u, 6u, 3u, 0x107u | (3u << 16));    /* linear, between levels too; four levels */
@@ -19864,9 +19871,7 @@ static int blx_levels(int automatic, int gpu, uint32_t *out) {
     }
     stp_emit(&l, 0xC6, 0u); stp_emit(&l, 0xC2, 0u); stp_emit(&l, 0xC8, 0u); stp_emit(&l, 0x1E, 0);
     stp_end(&l);
-    int ok = ge_run_list(0x08040000u, 0) == 0;
-    ge_set_gpu_hooks(&k_hooks);
-    if (gpu) ok = ok && hook_vram_read(0x04000000u, 512u * 256u * 4u);
+    const int ok = exact_run(gpu, 64u);
     for (uint32_t y = 0; y < 64u; y++) memcpy(out + y * 256u, (const uint32_t *)SR_HOST(0x04000000u) + y * 512u, 1024u);
     return ok;
 }
@@ -19879,7 +19884,6 @@ static int blx_onetoone(uint32_t filter, uint32_t wrap, int gpu, uint32_t *out) 
     sr_gpu_vram_dirty(0x04000000u, 512u * 256u * 4u);
     for (uint32_t i = 0; i < 512u * 256u; i++) ((uint32_t *)SR_HOST(BLX_TEX))[i] = blx_hash(i + 0x5000000u);
     sr_gpu_vram_dirty(BLX_TEX, 512u * 256u * 4u);
-    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
     stp_begin(&l, 0x04000000u, 3u, 0);
     stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0);
     blx_texture(&l, BLX_TEX, 512u, 9u, 8u, 3u, filter);
@@ -19893,9 +19897,7 @@ static int blx_onetoone(uint32_t filter, uint32_t wrap, int gpu, uint32_t *out) 
     stp_emit(&l, 0x01, vaddr & 0xFFFFFFu); stp_emit(&l, 0x04, (6u << 16) | 256u);
     stp_emit(&l, 0xC6, 0u); stp_emit(&l, 0xC7, 0x101u); stp_emit(&l, 0x1E, 0);
     stp_end(&l);
-    int ok = ge_run_list(0x08040000u, 0) == 0;
-    ge_set_gpu_hooks(&k_hooks);
-    if (gpu) ok = ok && hook_vram_read(0x04000000u, 512u * 256u * 4u);
+    const int ok = exact_run(gpu, 128u);
     for (uint32_t y = 0; y < 128u; y++) memcpy(out + y * 256u, (const uint32_t *)SR_HOST(0x04000000u) + y * 512u, 1024u);
     return ok;
 }
@@ -19929,7 +19931,7 @@ static int exact_modes_greys(int way) {
     stp_emit(&l, 0x01, vaddr & 0xFFFFFFu); stp_emit(&l, 0x04, (6u << 16) | 2u);
     stp_emit(&l, 0xC2, 0u); stp_emit(&l, 0xC6, 0u); stp_emit(&l, 0xC8, 0u); stp_emit(&l, 0x1E, 0);
     stp_end(&l);
-    if (ge_run_list(0x08040000u, 0) != 0 || !hook_vram_read(0x04000000u, 512u * 16u * 4u)) return -1;
+    if (!exact_run(1, 16u)) return -1;
     for (uint32_t x = 0; x < 256u; x++) greys += !seen[((const uint32_t *)SR_HOST(0x04000000u))[8u * 512u + x] & 255u]++;
     return greys;
 }
@@ -19998,17 +20000,14 @@ static int coherence_run_bilinear_exact(void) {
         }
     for (int automatic = 0; ok && automatic < 2; automatic++) {
         unsigned wrong = 0, drawn = 0;
-        const unsigned long long sw0 = s_replay_stats.fallback_prims;
-        ok = blx_levels(automatic, 1, px[0]);
-        const unsigned long long fell = s_replay_stats.fallback_prims - sw0;
-        ok = ok && blx_levels(automatic, 0, px[1]);
-        for (uint32_t i = 0; i < 256u * 64u; i++) {
+        ok = blx_levels(automatic, 1, px[0]) && blx_levels(automatic, 0, px[1]);
+        for (uint32_t i = 0; ok && i < 256u * 64u; i++) {
             drawn += px[1][i] != 0u;
             wrong += ((px[0][i] ^ px[1][i]) & 0xFFFFFFu) != 0u;
         }
-        if (!ok || wrong || fell || drawn < 16000u) {
-            fprintf(stderr, "gpu coherence selftest [%s]: FAIL four levels, %s mode: %u of %u pixels are not ge.c's, %llu primitives on "
-                    "ge.c\n", name, automatic ? "automatic" : "constant", wrong, drawn, fell);
+        if (!ok || wrong || drawn < 16000u) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL four levels, %s mode: %u of %u pixels are not ge.c's\n", name,
+                    automatic ? "automatic" : "constant", wrong, drawn);
             ok = 0;
         }
     }
@@ -20016,7 +20015,7 @@ static int coherence_run_bilinear_exact(void) {
         static const uint32_t filter[3] = { 0x001u, 0x100u, 0x101u }, wrap[2] = { 0x001u, 0x100u };
         unsigned wrong = 0;
         ok = blx_onetoone(filter[c / 2u], wrap[c % 2u], 1, px[0]) && blx_onetoone(filter[c / 2u], wrap[c % 2u], 0, px[1]);
-        for (uint32_t i = 0; i < 256u * 128u; i++) wrong += ((px[0][i] ^ px[1][i]) & 0xFFFFFFu) != 0u;
+        for (uint32_t i = 0; ok && i < 256u * 128u; i++) wrong += ((px[0][i] ^ px[1][i]) & 0xFFFFFFu) != 0u;
         if (ok && !wrong) continue;
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL a texel to a pixel, TEXFILTER %03x, TEXWRAP %03x: %u of 32768 pixels are not "
                 "ge.c's\n", name, filter[c / 2u], wrap[c % 2u], wrong);
@@ -20079,7 +20078,6 @@ static int vtc_draw(int gpu, uint32_t *out) {
     coherence_reset_targets();
     memset(SR_HOST(0x04000000u), 0, 512u * FB_H * 4u);
     sr_gpu_vram_dirty(0x04000000u, 512u * FB_H * 4u);
-    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
     stp_begin(&l, 0x04000000u, 3u, 0);
     stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x25, 0); stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0); stp_emit(&l, 0x50, 1);
     vtc_target(&l, 128u);
@@ -20116,9 +20114,7 @@ static int vtc_draw(int gpu, uint32_t *out) {
     const ParityGuestVtx w[4] = { { VTC_LEFT, -1, y0, 1 }, { VTC_RIGHT, 4, 4 * y0, 4 }, { VTC_LEFT, -1, y1, 1 }, { VTC_RIGHT, 4, 4 * y1, 4 } };
     vtc_prim(&l, &vaddr, 4u, w, 4u);
     stp_end(&l);
-    int ok = ge_run_list(0x08040000u, 0) == 0;
-    ge_set_gpu_hooks(&k_hooks);
-    if (gpu) ok = ok && hook_vram_read(0x04000000u, 512u * VTC_ROWS * 4u);
+    const int ok = exact_run(gpu, VTC_ROWS);
     for (uint32_t y = 0; y < VTC_ROWS; y++) memcpy(out + y * 256u, (const uint32_t *)SR_HOST(0x04000000u) + y * 512u, 1024u);
     return ok;
 }
@@ -20188,7 +20184,7 @@ static int coherence_run_colour_modes(void) {
         stp_emit(&l, 0x01, 0x060000u); stp_emit(&l, 0x04, (4u << 16) | 4u);
         stp_emit(&l, 0xC9, 0); stp_emit(&l, 0x50, 0); stp_emit(&l, 0x1E, 0);
         stp_end(&l);
-        ok = ge_run_list(0x08040000u, 0) == 0 && hook_vram_read(0x04000000u, 512u * 16u * 4u);
+        ok = exact_run(1, 16u);
         for (uint32_t x = 0; x < 256u; x++) {
             const uint32_t c = ((const uint32_t *)SR_HOST(0x04000000u))[8u * 512u + x] & 255u;
             greys[enhanced] += !seen[c]++;
