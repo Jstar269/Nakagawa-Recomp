@@ -7724,6 +7724,32 @@ static int coherence_run_mip_sheet(void) {
     return ok;
 }
 
+/* The through-off cell moves one corner; this moves each coordinate of a triangle in turn. In through mode a corner is cut
+ * down to a sixteenth (ge_corner16), so 0.7 of a sixteenth more leaves the triangle and its level of detail as they are.
+ * Rounded like a corner with another 1/w, each of the six would change it (#5832). */
+static int msp_lod_box_corners(void) {
+    static const char *const names[7] = { "none", "A.x", "A.y", "B.x", "B.y", "C.x", "C.y" };
+    float on_grid = 0.0f;
+    int ok = 1;
+    for (int moved = 0; moved < 7; moved++) {
+        GeVtx v[3] = { { .x = 4.0f, .y = 5.0f, .rw = 1.0f, .rq = 1.0f },
+                       { .x = 14.0f, .y = 8.0f, .u = 20.0f, .v = 1.0f, .rw = 1.0f, .rq = 1.0f },
+                       { .x = 8.0f, .y = 16.0f, .u = 3.0f, .v = 17.0f, .rw = 1.0f, .rq = 1.0f } };
+        if (moved) *(moved & 1 ? &v[(moved - 1) / 2].x : &v[(moved - 1) / 2].y) += 0.7f / 16.0f;
+        memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
+        tri_lod_box(&v[0], &v[1], &v[2], 0, 0);
+        const float rho = s_uv_box[2];   /* through mode puts it below the free u axis */
+        if (!moved) on_grid = rho;
+        if (s_uv_box[0] == FLT_MAX && rho > 1.0f && rho == on_grid) continue;
+        fprintf(stderr, "gpu coherence selftest [mip-span]: FAIL tri_lod_box with corner %s past the grid: %.5f texels a pixel, %.5f on it\n",
+                names[moved], rho, on_grid);
+        ok = 0;
+    }
+    memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
+    if (ok) printf("gpu coherence selftest: PASS mip-span corners        each of six coordinates past the grid keeps %.5f texels a pixel\n", on_grid);
+    return ok;
+}
+
 static int coherence_run_mip_span(void) {
     static const MspCell cells[] = {
         { "auto",          MSP_RANDOM,  0u, 0u,    0x004u, 0.0f,  0, 0u,   0 },
@@ -7743,7 +7769,7 @@ static int coherence_run_mip_span(void) {
     uint32_t *fb = (uint32_t *)SR_HOST(MSP_FB), *gpu = (uint32_t *)malloc(bytes);
     if (!gpu) { fprintf(stderr, "gpu coherence selftest [mip-span]: no reference buffer\n"); return 0; }
     const GeState saved = *s_ge;
-    int ok = 1;
+    int ok = msp_lod_box_corners();
     for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
         const MspCell *c = &cells[i];
         if (s_scale > 1 && c->mesh != MSP_WALL) continue;
