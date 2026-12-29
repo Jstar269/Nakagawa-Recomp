@@ -1354,8 +1354,8 @@ Keep crash logs local. Check `adb logcat -b crash -d` for the title process too.
 
    The first duration includes the ten seconds. A normal drawn dialog does not test this path.
 5. **Decode and memory.** With an arm64 build of the [media selftest](PLATFORM_PORTABILITY.md#ffmpeg-h264-selftest)
-   and its SDL library in `/data/local/tmp/nk-media`, run
-   `adb shell 'cd /data/local/tmp/nk-media && LD_LIBRARY_PATH=. ./psmf_media_selftest.exe'`,
+   and its SDL library in a folder `nk-media` under `/data/local/tmp`, run
+   `adb shell 'cd /data/local/tmp && cd nk-media && LD_LIBRARY_PATH=. ./psmf_media_selftest.exe'`,
    then repeat with `--hold-groups`. Require `psmf_media_selftest: <n> checks, 0 failures, 0 skipped`
    for both runs. This binary is separate from CTest. During each demo and movie playback,
    sample `adb shell dumpsys meminfo io.github.jstar269.nakagawa:title`. Record peak observed
