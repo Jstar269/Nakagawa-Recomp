@@ -2948,6 +2948,7 @@ class NativePlayerUiTests(unittest.TestCase):
         library_damaged: bool = False,
         settings_unwritable: bool = False,
         config_files: dict[str, str] | None = None,
+        seed_mods: Callable[[Path], None] | None = None,
         cheat_db_seed: bytes | None = None,
         shared_library_cache: bool = False,
         extra_args: tuple[str, ...] = (),
@@ -3007,6 +3008,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 font_file = data_folder / "fonts" / "v2" / "nkjpn.pgf"
                 font_file.parent.mkdir(parents=True, exist_ok=True)
                 font_file.write_bytes(b"synthetic PGF stand-in, not a font")
+            if seed_mods:
+                seed_mods(data_folder / "mods" / "TEST00005")
             if cheat_db_seed is not None:
                 cheat_db.parent.mkdir(parents=True)
                 cheat_db.write_bytes(cheat_db_seed)
@@ -10026,12 +10029,12 @@ class NativePlayerUiTests(unittest.TestCase):
                       "WAIT_MS=100", "WAIT_LAID_OUT=5000")
     OPEN_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
     # Tab follows declaration order at every text size. Before an Ace package is found,
-    # SAVES, CHEATS and BACK precede Play mode: four Tabs from PLAY. With Ace, those three and
+    # SAVES, CHEATS, MODS and BACK precede Play mode: five Tabs from PLAY. With Ace, those four and
     # Build for Android (#4915) come between Play mode and Enhanced options on a ready title.
     # The FONTS card, which a game in Authentic shows while PSP fonts are missing, adds two stops
     # after BACK: Get fonts and Hide.
-    TITLE_TO_PLAY_MODE = ("KEY_TAB", "WAIT_MS=80") * 4
-    ACE_TO_OPTIONS = ("KEY_TAB", "WAIT_MS=80") * 5
+    TITLE_TO_PLAY_MODE = ("KEY_TAB", "WAIT_MS=80") * 5
+    ACE_TO_OPTIONS = ("KEY_TAB", "WAIT_MS=80") * 6
     # The packaged TEST00006's page with Ace chosen on it, so its 60 FPS game-logic package is
     # what it would launch: Play mode steps Authentic, Enhanced, Ace (as the Enhanced walks do).
     # Authentic shows Get fonts and Hide between the actions and Play mode.
@@ -13407,6 +13410,52 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual([view for view, _ in self.screens(ended)][-4:],
                          ["online_settings", "cheat_db", "online_settings", "cheat_db"])
         self.assertEqual(visits(ended), [False, True, False], "on the first visit only")
+
+    def test_next_ui_mods(self) -> None:
+        """#6047, SETUP.md. Turn both on, then move the first down and follow its focus."""
+        import test_disc_mods as disc
+
+        disc.setUpModule()
+        disc.DiscModsTests.setUpClass()
+        self.addCleanup(disc.DiscModsTests.tearDownClass)
+        accepted = []
+
+        def seed(root: Path) -> None:
+            for name in ("Alpha", "Beta", "Broken"):
+                folder = root / name / disc.DATA
+                folder.mkdir(parents=True)
+                (folder / "one.bin").write_bytes(b"~PSP" if name == "Broken" else b"data")
+                reader = disc.Reader(disc.DiscModsTests.program, disc.DiscModsTests.disc, root, name, {})
+                try:
+                    reader.ask("init")
+                    if reader.ask("state").split()[3] == "1":
+                        accepted.append(name)
+                finally:
+                    reader.close()
+
+        run = self.next_ui_run(
+            "library", (*self.OPEN_TITLE, *self.news_click(0x2032), self.FINAL_WAIT,
+                        "KEY_TAB", "WAIT_LAID_OUT=5000", "PAD_SOUTH",
+                        "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x44C3}", "TOUCH_DOWN", "TOUCH_UP",
+                        "FOCUS_LOST", "FOCUS_GAINED", self.FINAL_WAIT,
+                        *self.news_click(0x44C6), *self.news_click(0x44C2), "WAIT_LAID_OUT=5000",
+                        "KEY_LEFT", "WAIT_LAID_OUT=5000", "KEY_RETURN", self.FINAL_WAIT,
+                        "PAD_SOUTH", self.FINAL_WAIT),
+            seed_mods=seed, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"}, **self.TALL)
+        page = [line for line in str(run["stdout"]).splitlines()
+                if line.startswith("[PLAYER_UI_TEST] page_text ")][-1]
+        self.assertLess(page.index("Beta"), page.index("Alpha"))
+        self.assertEqual(page.count("Same file"), 2)
+        self.assertIn("program", page)
+        self.assertEqual(self.screens(run)[-1], ("library", "19"))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["next_focus"], str(0x44C5))
+        saved = run["settings_json"]
+        assert isinstance(saved, bytes)
+        choices = json.loads(saved)["mods"]["TEST00005"]
+        self.assertEqual(choices, ["+Beta", "+Alpha", "-Broken"])
+        self.assertEqual(sorted(v[1:] for v in choices if v.startswith("+")), accepted)
 
     def test_next_ui_game_page_counts_cheats_again_after_a_new_database(self) -> None:
         """#5920: the seeded database has one cheat on; the downloaded one replaces it with every

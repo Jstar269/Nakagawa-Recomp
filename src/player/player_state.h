@@ -633,6 +633,22 @@ typedef struct {
     char path[NK_MAX_PATH];
 } PlayerTitlePack;
 
+typedef struct {
+    char name[MODS_NAME_MAX + 1];
+    const char *reason;
+    bool on;
+    size_t slot;
+} PlayerMod;
+
+typedef struct {
+    char key[PLAYER_DISC_ID_KEY_LEN], folder[NK_MAX_PATH];
+    PlayerMod rows[MODS_MAX];
+    bool overlap[MODS_MAX][MODS_MAX];
+    size_t saved, count;
+    bool inherited;
+    const char *error;
+} PlayerMods;
+
 /* What a pack holds, as the title's page shows it, from reading it the way the runtime does
    (src/rt/texrepl.h). A pack that fails that reading is refused whole, never half-applied. */
 typedef struct {
@@ -770,6 +786,8 @@ typedef struct {
     PlayerEnhancedSettings enhanced;
     PlayerTitlePlay title_play[MAX_LIBRARY_GAMES];
     int title_play_count;
+    /* Shared space for one full run of maximum-length names or many shorter lists. */
+    char mods[MODS_MAX * (PLAYER_DISC_ID_KEY_LEN + MODS_NAME_MAX + 1u) + 1u];
     PlayerTitlePack title_packs[PLAYER_MAX_TITLE_PACKS];
     int title_pack_count;
     /* The games whose page no longer shows the font note (player_app_font_note), by disc ID:
@@ -4064,6 +4082,11 @@ enum {
     PLAYER_RUN_CHEATS = 1u << 0,   /* the Cheats switch, or this session's --cheats */
     PLAYER_RUN_MODS = 1u << 1      /* SR_MODS names the game's mods (#6047, src/rt/iso_mods.c) */
 };
+void player_mods_init(PlayerMods *list, const PlayerSettings *s, const char *disc);
+void player_mods_scan(PlayerMods *list, bool launching);
+bool player_mods_save(PlayerApp *app, const PlayerMods *list);
+bool player_mods_open(PlayerApp *app, PlayerMods *list, const char *picked);
+unsigned player_title_changes(const PlayerApp *app, int index);
 unsigned player_run_changes(const NkRuntimeConfig *config);       /* of a session as it starts */
 unsigned player_app_run_changes(const PlayerApp *app);            /* of a launch made now */
 /* True when a run in `mode` with those changes may be called Authentic. */

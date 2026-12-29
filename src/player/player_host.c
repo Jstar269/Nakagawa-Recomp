@@ -365,8 +365,7 @@ PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperatio
         if (!answer) {
             result = PLAYER_SAVE_PENDING;
         } else {
-            /* Only ASCII status words, "unreadable:<check>" among them, or an app-private path
-               with an ASCII save name. */
+            /* Status words are ASCII. A mod path needs UTF-8, not JNI's modified UTF-8. */
             const char *text = (*env)->GetStringUTFChars(env, answer, NULL);
             if (text) {
                 if (strcmp(text, "cancelled") == 0) result = PLAYER_SAVE_CANCELLED;
@@ -377,9 +376,14 @@ PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperatio
                         (void)snprintf(path, capacity, "%s",
                                        text[0] != '/' && check ? check + 1 : "");
                     }
-                    if (text[0] == '/' && path && strlen(text) < capacity) {
-                        (void)snprintf(path, capacity, "%s", text);
-                        result = PLAYER_SAVE_PREPARED;
+                    if (text[0] == '/' && path) {
+                        jsize n = (*env)->GetStringLength(env, answer);
+                        jchar units[NK_MAX_PATH];
+                        if (n < NK_MAX_PATH) {
+                            (*env)->GetStringRegion(env, answer, 0, n, units);
+                            if (!(*env)->ExceptionCheck(env) && nk_utf16_to_utf8(units, (size_t)n, path, capacity))
+                                result = PLAYER_SAVE_PREPARED;
+                        }
                     }
                 }
                 (*env)->ReleaseStringUTFChars(env, answer, text);

@@ -2311,9 +2311,21 @@ PSP, and the log says so once per run, at the first VBLANK that applies a cheat.
 ### Mods: your own files in place of the disc's
 
 A mod or a fan translation can replace a game's data files without a change to the disc image
-([#6047](https://github.com/Jstar269/nakagawa-recomp/issues/6047)). This is Experimental, and the launcher has no list of
-mods yet: two environment variables, set before the launcher or the game starts, turn mods on. With `SR_MODS` unset
-or empty, nothing here runs and the disc is read as before.
+([#6047](https://github.com/Jstar269/nakagawa-recomp/issues/6047)). This is Experimental.
+
+On the game's page, choose **Mods** beside **Cheats**, then **Open mods folder**. This makes
+`mods/<disc ID>` in the data folder. Put one folder per mod there. On Android, choose **Add mod folder**
+and pick the folder that holds `PSP_GAME`. The app copies it with the same folder picker and copy limits as
+for saves. It won't replace a folder.
+
+The page checks again when you return. New mods start off. Use the switch beside a name and **Up** or **Down**.
+If two mods that are on hold the same file, both say so. The upper one wins. The order and switches are saved
+by disc ID in `settings.json`. A missing folder keeps its place and switch. A new name starts off.
+The list holds up to 256 mods. Don't use links, hidden folders or device names. The game checks each file
+against the disc at start. Online play and Local play leave mods off.
+
+Setting either variable before starting Nakagawa takes the place of the list. With no mods on and neither
+variable set, the game reads the original disc as before.
 
 - `SR_MODS_DIR` is the folder that holds the game's mods.
 - `SR_MODS` names the mods that are on, by folder name, with `/` between them and the uppermost first:

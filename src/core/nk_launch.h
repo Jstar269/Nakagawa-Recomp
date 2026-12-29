@@ -5,6 +5,7 @@
 #define NK_LAUNCH_H
 
 #include "nk_types.h"
+#include "nk_mod_rules.h"
 #include "nk_platform.h"
 #include "nk_title_manifest.h"
 #include "nk_nickname.h"
@@ -187,6 +188,9 @@ typedef struct {
        launch with cheats on. */
     bool cheats;
     char cheats_file[NK_MAX_PATH];
+    /* Only this child receives the ordered names and their parent folder. */
+    char mods[MODS_MAX * (MODS_NAME_MAX + 1u)];
+    char mods_dir[NK_MAX_PATH];
     /* The file this run is recorded to while a person plays it (#4969, SR_RECORD_PLAYED in
        src/rt/replay_checkpoint.h), or "" as prepare_session leaves it. A recording has to replay
        without a cheat file or another console, so nk_launch_start refuses it with cheats or

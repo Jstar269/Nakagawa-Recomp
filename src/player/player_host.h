@@ -55,7 +55,7 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
 /* A document tree cannot be passed to the native save writer. The host owns
  * the prepared copy until RELEASE, including while the player asks Replace. */
 typedef enum {
-    PLAYER_SAVE_POLL = 0, PLAYER_SAVE_OPEN = 1, PLAYER_SAVE_RELEASE = 2
+    PLAYER_SAVE_POLL = 0, PLAYER_SAVE_OPEN = 1, PLAYER_SAVE_RELEASE = 2, PLAYER_MOD_OPEN = 3
 } PlayerSaveOperation;
 typedef enum {
     PLAYER_SAVE_PENDING, PLAYER_SAVE_PREPARED, PLAYER_SAVE_CANCELLED,

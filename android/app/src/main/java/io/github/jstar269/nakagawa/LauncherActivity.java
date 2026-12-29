@@ -190,6 +190,8 @@ public class LauncherActivity extends SDLActivity {
             }
         }
 
+        private static final int MOD_NAME_BYTES = 255; // MODS_NAME_MAX in nk_mod_rules.h
+        boolean mod;
         private final int maxDepth;
         private int remainingEntries;
         private long remainingBytes;
@@ -244,8 +246,13 @@ public class LauncherActivity extends SDLActivity {
             try {
                 check();
                 Entry root = source.root();
-                if (!root.directory || root.name == null || !root.name.matches("[A-Za-z0-9_-]{1,64}")) {
-                    throw new Refused("folder-name", "Select one save folder");
+                if (!root.directory || root.name == null || (mod
+                        ? root.name.isEmpty() || root.name.startsWith(".") || root.name.contains("/")
+                          || root.name.contains("\\") || root.name.contains(":") || root.name.indexOf('\0') >= 0
+                          || root.name.length() > MOD_NAME_BYTES || !StandardCharsets.UTF_8.newEncoder().canEncode(root.name)
+                          || root.name.getBytes(StandardCharsets.UTF_8).length > MOD_NAME_BYTES
+                        : !root.name.matches("[A-Za-z0-9_-]{1,64}"))) {
+                    throw new Refused("folder-name", mod ? "Bad mod folder name" : "Select one save folder");
                 }
                 seen.add(root.id);
                 try {
@@ -256,7 +263,7 @@ public class LauncherActivity extends SDLActivity {
                 }
                 File save = new File(work, root.name);
                 copyDirectory(source, root, save, 1);
-                if (!new File(save, "PARAM.SFO").isFile()) {
+                if (!mod && !new File(save, "PARAM.SFO").isFile()) {
                     throw new Refused("param-sfo", "Missing PARAM.SFO");
                 }
                 synchronized (this) {
@@ -268,7 +275,7 @@ public class LauncherActivity extends SDLActivity {
             } catch (IOException | RuntimeException e) {
                 if (!cancelled) {
                     String check = e instanceof Refused ? ((Refused) e).check : "read";
-                    Log.w(NakagawaHost.TAG, "SAVE_NOT_COPIED check=" + check + " "
+                    Log.w(NakagawaHost.TAG, (mod ? "MOD_NOT_COPIED check=" : "SAVE_NOT_COPIED check=") + check + " "
                             + NakagawaHost.reason(e));
                     failed("unreadable:" + check);
                 }
@@ -744,9 +751,10 @@ public class LauncherActivity extends SDLActivity {
      * A prepared path stays valid across both native questions until release. */
     private String saveFolder(long id, int action, int depth, int entries, long bytes) {
         synchronized (mSaveLock) {
-            if (action == 1) {
+            if (action == 1 || action == 3) { // PLAYER_SAVE_OPEN or PLAYER_MOD_OPEN
                 if (mSave != null || sCurrent != this) return "unavailable";
                 SaveRequest request = new SaveRequest(id, depth, entries, bytes);
+                request.copy.mod = action == 3;
                 mSave = request;
                 runOnUiThread(() -> startSavePicker(request));
             }

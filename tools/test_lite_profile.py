@@ -94,6 +94,7 @@ LEFT_ALONE = {
                                       "SR_ADHOC_ROOM_TAG", "SR_ADHOC_SERVER",
                                       "SR_CHEATS_CHOICES", "SR_CHEATS_FILE",
                                       "SR_LOCAL_PLAY_HOST", "SR_OFFLINE_FILE"),
+    "unused while SR_MODS is empty": ("SR_MODS_DIR",),
     # Neither setting is read while the table fixes SR_ACE=off.
     "play mode details": ("SR_FAST_FORWARD_SPEED", "SR_MOVIE_CAPTIONS"),
     # The game a Lite build is, and the folders and files it runs from and writes to.
@@ -114,8 +115,7 @@ LEFT_ALONE = {
 
 # Fixed although the launcher never writes it: the runtime reads SR_GPU_SCALE before
 # SR_RESOLUTION_SCALE, so an inherited one would undo native resolution.
-# SR_MODS (#6047) is read by hand-started runs only: the launcher has no list of mods yet.
-FIXED_BEYOND_LAUNCHER = ("SR_GPU_SCALE", "SR_MODS")
+FIXED_BEYOND_LAUNCHER = ("SR_GPU_SCALE",)
 
 # A "NAME=..." literal or format names an export; a bare "NAME" written into envp removes it.
 EXPORT_RE = re.compile(r'"(SR_[A-Z0-9_]+)=')
@@ -134,6 +134,7 @@ INHERITED = {
     "SR_NOVBPACE": "1",
     "SR_PRESENT_UPSCALE": "fsr1",
     "SR_CHEATS": "1",
+    "SR_MODS": "text",
     "SR_ADHOC_ENABLED": "1",
 }
 

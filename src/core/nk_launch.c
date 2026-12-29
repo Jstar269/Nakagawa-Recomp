@@ -3715,7 +3715,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
-    const char *envp[98];
+    char env_mods[sizeof(session->config.mods) + sizeof("SR_MODS=")];
+    char env_mods_dir[NK_MAX_PATH + sizeof("SR_MODS_DIR=")];
+    const char *envp[100];
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
@@ -4055,6 +4057,12 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     snprintf(env_guest_memory_channel, sizeof env_guest_memory_channel,
              "SR_GUEST_MEMORY_CHANNEL=%s", session->config.guest_memory_channel);
     envp[env_count++] = env_guest_memory_channel;
+    if (session->config.mods[0] && !session->config.headless_accept_presented_frames) {
+        snprintf(env_mods, sizeof(env_mods), "SR_MODS=%s", session->config.mods);
+        snprintf(env_mods_dir, sizeof(env_mods_dir), "SR_MODS_DIR=%s", session->config.mods_dir);
+        envp[env_count++] = env_mods;
+        envp[env_count++] = env_mods_dir;
+    }
     /* Cheats (#2639, src/rt/cheats.h): the switch, the file and the saved choices, all always
        exported so an inherited value cannot turn them on or name a file. The acceptance checkpoint is evidence
        of the game as it is, so a session with one refuses to launch with cheats on. */

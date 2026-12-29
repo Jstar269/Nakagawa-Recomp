@@ -134,6 +134,16 @@ typedef char player_ui_saves_lines_match[PLAYER_UI_SAVES_UNIT_CAP == PLAYER_SAVE
 /* The graphics preset's note: room for both refusal paragraphs (player_app_graphics_preset_note). */
 #define PLAYER_UI_PRESET_NOTE_CAP 512
 
+typedef struct {
+    PlayerMods list;
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    bool refresh, picking;
+    NkUiId focus;
+    size_t first;
+    const char *message;
+} PlayerUiMods;
+
 /* One title-page inbox check (#4498): its own copy of the game and its own stop. */
 typedef struct PlayerUiInboxJob {
     SDL_Thread *thread;
@@ -534,6 +544,7 @@ struct PlayerUiNk {
        applies; that count is read when the page shows another game or the panel was opened,
        never every frame. */
     NkCheatPanel cheats;
+    PlayerUiMods mods;
     size_t cheats_first;
     NkUiId cheats_focus;                /* focus to give next frame, or 0 */
     PlayerUiCheatsRow cheats_rows[PLAYER_UI_CHEATS_ROW_CAP];
@@ -1029,6 +1040,8 @@ static void player_ui_remove_sizes_end(PlayerUiNk *player);
 
 void player_ui_nk_destroy(PlayerUiNk *player) {
     if (player == NULL) return;
+    if (player->mods.picking) (void)player_host_save_folder(UINT64_MAX, PLAYER_SAVE_RELEASE, NULL, 0);
+    if (player->mods.thread) SDL_WaitThread(player->mods.thread, NULL);
     if (player->inbox_check.job) {
         /* Bounded: the cancel stops the check's hashing within one read (32 KiB for a
            package file, 1 MiB for a disc member). */
@@ -1680,9 +1693,9 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             : play.mode == PLAYER_PLAY_ENHANCED
                 ? (ace_offered ? NK_UI_STR(ADAPTER_MODE_ENHANCED_DESCRIPTION)
                                : NK_UI_STR(ADAPTER_MODE_ENHANCED_NO_ACE_DESCRIPTION))
-            : !player_run_is_authentic(play.mode, player_app_run_changes(app))
+            : !player_run_is_authentic(play.mode, player_title_changes(app, title))
                 /* No words are decided for a game with mods alone. */
-                ? (player_app_run_changes(app) & PLAYER_RUN_CHEATS
+                ? (player_title_changes(app, title) & PLAYER_RUN_CHEATS
                        ? NK_UI_STR(ADAPTER_TITLE_CHEATS_DESCRIPTION) : "")
             : ace_offered ? NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION)
                           : NK_UI_STR(ADAPTER_MODE_AUTHENTIC_NO_ACE_DESCRIPTION);
@@ -4821,6 +4834,124 @@ static void player_ui_open_saves(PlayerUiNk *player, PlayerApp *app) {
 
 /* ---- Cheats (#2639): the title page's panel over cheat_db.h's list ---- */
 
+static int SDLCALL mods_worker(void *data) {
+    PlayerUiMods *mods = data;
+    player_mods_scan(&mods->list, false);
+    SDL_SetAtomicInt(&mods->done, 1);
+    return 0;
+}
+
+static void mods_update(PlayerUiNk *player, PlayerApp *app, int index, PlayerUiCheatsModel *model) {
+    PlayerUiMods *m = &player->mods;
+    PlayerMods *list = &m->list;
+    model->mods = true;
+    model->android = player_ui_host() == NK_HOST_ANDROID;
+    if (m->picking) {
+        char picked[NK_MAX_PATH];
+        PlayerSaveSelection result = player_host_save_folder(UINT64_MAX, PLAYER_SAVE_POLL, picked, sizeof(picked));
+        if (result == PLAYER_SAVE_PENDING) {
+            model->busy = true;
+            model->lead = NK_UI_STR(MODS_READING);
+            return;
+        }
+        if (result != PLAYER_SAVE_CANCELLED &&
+            (result != PLAYER_SAVE_PREPARED || !player_mods_open(app, list, picked)))
+            m->message = NK_UI_STR(MODS_COPY_FAILED);
+        (void)player_host_save_folder(UINT64_MAX, PLAYER_SAVE_RELEASE, NULL, 0);
+        m->picking = false;
+        m->refresh = true;
+        player_ui_nk_request_present(player);
+    }
+    if (m->thread && SDL_GetAtomicInt(&m->done)) {
+        SDL_WaitThread(m->thread, NULL);
+        m->thread = NULL;
+        player_ui_nk_request_present(player);
+    }
+    if (!m->thread && m->refresh) {
+        m->refresh = false;
+        player_mods_init(list, &app->settings, app->games[index].disc_id);
+        SDL_SetAtomicInt(&m->done, 0);
+        m->thread = SDL_CreateThread(mods_worker, NULL, m);
+        if (!m->thread) list->error = NK_UI_STR(MODS_FAILED);
+    }
+    if (m->thread) {
+        model->busy = true;
+        model->lead = NK_UI_STR(MODS_READING);
+        return;
+    }
+    model->problem = list->error;
+    model->note = list->inherited ? NK_UI_STR(MODS_ENV) :
+        player_app_online_play_consented(&app->settings) || player_app_local_play_consented(&app->settings)
+        ? NK_UI_STR(RUNTIME_MODS_OFF_ONLINE) : NULL;
+    model->note_kind = PLAYER_UI_NOTE_WARNING;
+    if (list->error) return;
+    if (list->count) model->lead = NK_UI_STR(MODS_FIRST);
+    else {
+        snprintf(player->cheats_lead, sizeof(player->cheats_lead), NK_UI_STR(MODS_EMPTY), list->key);
+        model->lead = player->cheats_lead;
+    }
+    if (model->android) model->status = NK_UI_STR(MODS_ANDROID);
+    if (m->message) model->status = m->message;
+    if (m->first >= list->count) m->first = 0;
+    model->first_row = m->first;
+    model->total = list->count;
+    model->rows = player->cheats_rows;
+    for (size_t i = m->first; i < list->count && model->row_count < PLAYER_UI_CHEATS_ROW_CAP; i++) {
+        const PlayerMod *mod = &list->rows[i];
+        PlayerUiCheatsRow *row = &player->cheats_rows[model->row_count++];
+        *row = (PlayerUiCheatsRow){.name = mod->name, .reason = mod->reason, .on = mod->on,
+                                  .can_turn_on = !mod->reason};
+        if (!mod->on || mod->reason) continue;
+        for (size_t j = 0; j < list->count; j++) {
+            const PlayerMod *other = &list->rows[j];
+            if (other->on && !other->reason && list->overlap[mod->slot][other->slot])
+                row->reason = NK_UI_STR(MODS_SHARED);
+        }
+    }
+}
+
+static void mods_op(PlayerUiNk *player, PlayerApp *app, unsigned op) {
+    PlayerUiMods *m = &player->mods;
+    PlayerMods *list = &m->list;
+    const size_t page = PLAYER_UI_CHEATS_ROW_CAP;
+    if (m->thread) return;
+    m->message = NULL;
+    if (op == PLAYER_UI_MODS_FOLDER) {
+        if (player_ui_host() == NK_HOST_ANDROID) {
+            /* The save picker uses increasing serials. Reserve the last for Mods. */
+            m->picking = player_host_save_folder(UINT64_MAX, PLAYER_MOD_OPEN, NULL, 0) == PLAYER_SAVE_PENDING;
+            if (!m->picking) m->message = NK_UI_STR(MODS_COPY_FAILED);
+        } else if (!player_mods_open(app, list, NULL)) m->message = NK_UI_STR(MODS_FAILED);
+    } else if (op == PLAYER_UI_CHEATS_NEXT || op == PLAYER_UI_CHEATS_PREVIOUS) {
+        if (op == PLAYER_UI_CHEATS_NEXT && m->first + page < list->count) m->first += page;
+        if (op == PLAYER_UI_CHEATS_PREVIOUS && m->first >= page) m->first -= page;
+        m->focus = m->first ? PLAYER_UI_ID_CHEATS_PREVIOUS : PLAYER_UI_ID_CHEATS_NEXT;
+    } else if (op >= PLAYER_UI_CHEATS_ROW_BASE) {
+        unsigned control = op - PLAYER_UI_CHEATS_ROW_BASE;
+        size_t i = m->first + control / 3u;
+        if (i >= list->count) return;
+        PlayerMod *mod = &list->rows[i];
+        if (control % 3u == 0) {
+            if (!mod->on && mod->reason) return;
+            mod->on = !mod->on;
+        } else {
+            size_t to = control % 3u == 1 ? i - 1 : i + 1;
+            if (to >= list->count) return;
+            PlayerMod moving = *mod;
+            *mod = list->rows[to];
+            list->rows[to] = moving;
+            m->first = to / page * page;
+            unsigned button = !to ? 2 : to + 1 == list->count ? 1 : control % 3u;
+            m->focus = PLAYER_UI_ID_MODS_ROW_BASE + (NkUiId)(to % page) * 3u + button;
+        }
+        if (!player_mods_save(app, list)) {
+            m->message = NK_UI_STR(MODS_FULL);
+            m->refresh = true;
+        }
+    }
+    player_ui_nk_request_present(player);
+}
+
 static void player_ui_cheats_status(PlayerUiNk *player, PlayerUiNoteKind kind, const char *text) {
     player->cheats_status_kind = kind;
     (void)snprintf(player->cheats_status, sizeof(player->cheats_status), "%s", text);
@@ -4961,6 +5092,9 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
                                    PlayerUiTitleModel *title) {
     const GameRecord *game = &app->games[index];
     title->cheats_shown = game->disc_id[0] != '\0' && !game->is_showcase_package;
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    title->mods_shown = title->cheats_shown &&
+        nk_title_manifest_package_dir_name(game->disc_id, NULL, key, sizeof(key));
     title->cheats_label = NK_UI_STR(TITLE_CHEATS);
     player->cheats_offered = title->cheats_shown;
     if (!title->cheats_shown || !(app->settings.cheats || app->cheats_session) ||
@@ -6270,6 +6404,7 @@ static void player_ui_push_system_back(const PlayerUiNk *player) {
 void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused) {
     if (player == NULL) return;
     player->window_unfocused = !focused;
+    if (focused) player->mods.refresh = true;
     /* Someone who comes back to "Add this game build?" starts at Cancel again. */
     if (!focused && player->add_build_pushed) player->add_build_focus_pending = true;
 }
@@ -6549,7 +6684,7 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     player_play_apply_logic_60(&play, out->enhancement_on);
     /* A start with cheats or mods on isn't Authentic, and the page doesn't call it that (#6091). No words
        are decided for mods alone: the button is just "Play mode" then, with no sentence under it. */
-    const unsigned changes = player_app_run_changes(app);
+    const unsigned changes = player_title_changes(app, index);
     const bool altered = play.mode == PLAYER_PLAY_AUTHENTIC && !player_run_is_authentic(play.mode, changes);
     out->with_cheats = (changes & PLAYER_RUN_CHEATS) != 0u;
     out->with_mods = (changes & PLAYER_RUN_MODS) != 0u;
@@ -8287,6 +8422,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player->update_question_pushed = false;
         route = nk_ui_router_current(player->router);
     }
+    if (route != PLAYER_UI_ROUTE_MODS && player->mods.picking) {
+        (void)player_host_save_folder(UINT64_MAX, PLAYER_SAVE_RELEASE, NULL, 0);
+        player->mods.picking = false;
+    }
     if (route != PLAYER_UI_ROUTE_REMOVE) player_ui_remove_sizes_end(player);
     if (route != PLAYER_UI_ROUTE_ANDROID &&
         player->android_shown == PLAYER_ANDROID_EXPORT_NDK_MISSING) {
@@ -9171,6 +9310,15 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                         player_ui_open_saves(player, app); /* it reads for the page that is open */
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_OPEN_MODS) {
+                nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+                if (nk_ui_router_push(player->router, PLAYER_UI_ROUTE_MODS)) {
+                    player->mods.first = 0;
+                    player->mods.message = NULL;
+                    player->mods.refresh = true;
+                    player->mods.focus = PLAYER_UI_ID_CHEATS_BACK;
+                }
+                action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_OPEN_CHEATS) {
                 if (player->cheats_offered) {
                     player_ui_open_cheats(player, app, index);
@@ -9661,21 +9809,26 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }
-    } else if (route == PLAYER_UI_ROUTE_CHEATS) {
+    } else if (route == PLAYER_UI_ROUTE_CHEATS || route == PLAYER_UI_ROUTE_MODS) {
+        const bool mods = route == PLAYER_UI_ROUTE_MODS;
         int index = player_app_resolve_game(app, &player->title_game);
         /* The panel closes if its title left the library. */
         if (index < 0) {
             (void)nk_ui_router_pop(player->router);
         } else {
             PlayerUiCheatsModel model;
-            if (player->cheats_focus != 0u) {
+            if (mods && player->mods.focus) {
+                nk_ui_focus(player->ui, player->mods.focus);
+                player->mods.focus = 0;
+            } else if (!mods && player->cheats_focus != 0u) {
                 nk_ui_focus(player->ui, player->cheats_focus);
                 player->cheats_focus = 0u;
             }
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.title_index = (size_t)index;
-            player_ui_cheats_fill(player, app, &model);
+            if (mods) mods_update(player, app, index, &model);
+            else player_ui_cheats_fill(player, app, &model);
             model.logical_width = scale.logical_w;
             model.logical_height = scale.logical_h;
             action = player_ui_screen_cheats(player->ui, &model);
@@ -9683,7 +9836,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 (void)nk_ui_router_pop(player->router);
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_CHEATS) {
-                player_ui_cheats_op(player, app, (unsigned)action.primary);
+                if (mods) mods_op(player, app, (unsigned)action.primary);
+                else player_ui_cheats_op(player, app, (unsigned)action.primary);
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }

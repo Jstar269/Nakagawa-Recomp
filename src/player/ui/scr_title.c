@@ -1206,6 +1206,15 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
                     }
+                    if (model->mods_shown) {
+                        const char *mods = NK_UI_STR(TITLE_MODS);
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, mods, NK_UI_BUTTON_LARGE));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_MODS, mods,
+                                         NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
+                            result = action(PLAYER_UI_ACTION_OPEN_MODS, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                    }
                     nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_BACK), NK_UI_BUTTON_LARGE));
                     if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_BACK, NK_UI_STR(TITLE_BACK), NK_UI_BUTTON_LARGE)) {
                         result = action(PLAYER_UI_ACTION_BACK, model->title_index,

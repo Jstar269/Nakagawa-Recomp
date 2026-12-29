@@ -187,7 +187,6 @@ bool nk_shared_text_copy(char *out, size_t out_capacity, const char *text,
     return true;
 }
 
-#if defined(_WIN32) || defined(_WIN64)
 /* Whether the first `len` bytes of `s` equal the upper-case ASCII `upper`, ignoring ASCII
    case. Stops at the first mismatch, so it never reads past a terminator in `s`. */
 static bool win32_ascii_iequal(const char *s, size_t len, const char *upper) {
@@ -219,7 +218,7 @@ static bool win32_is_reserved_device_stem(const char *s, size_t len) {
    the text before the first '.' or ':' less trailing spaces, is one of the names above. So
    "NUL", "nul.txt", "LPT1. ", "CON :x" are devices and "CONSOLE", "COM10", "aux_data",
    ".nul" and "CON foo" are not. */
-static bool win32_component_is_reserved_device(const char *comp, size_t len) {
+bool nk_shared_device_component(const char *comp, size_t len) {
     size_t stem_len = 0u;
     while (stem_len < len && comp[stem_len] != '.' && comp[stem_len] != ':') {
         stem_len++;
@@ -229,7 +228,6 @@ static bool win32_component_is_reserved_device(const char *comp, size_t len) {
     }
     return win32_is_reserved_device_stem(comp, stem_len);
 }
-#endif
 
 bool nk_shared_path_is_device(const char *path) {
 #if defined(_WIN32) || defined(_WIN64)
@@ -280,7 +278,7 @@ bool nk_shared_path_is_device(const char *path) {
         if (*p == '\0') return false;
         const char *comp = p;
         while (*p != '\0' && !path_separator_byte(*p)) p++;
-        if (win32_component_is_reserved_device(comp, (size_t)(p - comp))) return true;
+        if (nk_shared_device_component(comp, (size_t)(p - comp))) return true;
     }
 #else
     /* POSIX has no Win32 device namespace or reserved DOS device path names. */

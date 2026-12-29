@@ -31,6 +31,8 @@ bool nk_shared_posix_stat_times_ns(const char *path, bool require_regular,
  * here so the readers linked without a platform layer (the disc reader in nk_iso.c, which the
  * runtime's PSP_ISO reader compiles in) refuse the same paths. POSIX: always false. */
 bool nk_shared_path_is_device(const char *path);
+/* A Windows device name, also for files shared between hosts. */
+bool nk_shared_device_component(const char *comp, size_t len);
 
 /* Tell the open file from another at its path, and from itself after a change, across the library's check of a
  * disc image and the run that mounts it: 64 hex digits, a SHA-256 of the file's identity, its size and the times

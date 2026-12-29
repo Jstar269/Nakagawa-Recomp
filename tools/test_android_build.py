@@ -716,9 +716,9 @@ _SAVE_TREE_PROBE = r"""
         }
         public void children(String id, SaveTree.Visitor visitor) throws IOException {
             if (id.equals("opaque:root/42")) {
-                if (!mode.equals("missing")) visitor.visit(new SaveTree.Entry("a", "PARAM.SFO", false, 2, 1600000000000L));
+                if (!mode.equals("missing") && !mode.equals("mod")) visitor.visit(new SaveTree.Entry("a", "PARAM.SFO", false, 2, 1600000000000L));
                 visitor.visit(new SaveTree.Entry("b", "empty.bin", false, 0, 0));
-                visitor.visit(new SaveTree.Entry("c", "nested", true, -1, 0));
+                visitor.visit(new SaveTree.Entry("c", mode.equals("mod") ? "PSP_GAME" : "nested", true, -1, 0));
                 if (mode.equals("listing")) throw new IOException("incomplete listing");
                 if (mode.equals("duplicate")) visitor.visit(new SaveTree.Entry("e", "empty.bin", false, 0, 0));
                 if (mode.equals("invalid")) visitor.visit(new SaveTree.Entry("f", "../other", false, 0, 0));
@@ -843,6 +843,11 @@ _SAVE_TREE_PROBE = r"""
             assert tree.cancel() == null : mode;
             assert !inbox.exists() || inbox.list().length == 0 : mode;
         }
+        SaveTree mod = new SaveTree(2, 4, 5);
+        mod.mod = true;
+        mod.prepare(new Provider("mod", mod), inbox);
+        assert new File(mod.poll(), "PSP_GAME/file.bin").isFile() : mod.poll();
+        SaveTree.remove(mod.cancel());
         // A provider can block after opening its stream. Back must retire the old result
         // even if its final read returns successfully after the same title's retry.
         ExecutorService copies = saveWorkers();

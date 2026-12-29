@@ -58,12 +58,8 @@
 #include <unistd.h>
 #endif
 
-#define MODS_MAX 256u             /* mods in one run */
-#define MODS_NAME_MAX 255u        /* bytes of a mod's folder name */
-#define MODS_PATH_MAX 511u        /* bytes of a disc path, as iso_lookup takes them */
-#define MODS_DEPTH_MAX 16u
-#define MODS_FILES_MAX 65536u     /* files of all mods together */
-#define MODS_FILE_BYTES_MAX 0x7fffffffu /* a guest reads sizes and positions as signed words */
+#include "../core/nk_mod_rules.h"
+
 #define MODS_OPEN_MAX 16u         /* host files kept open */
 
 int iso_mods_active;
@@ -210,7 +206,7 @@ typedef struct {
 
 typedef struct {
     ModFile *items;
-    size_t count, capacity;
+    size_t count, capacity, entries;
 } ModFiles;
 
 typedef struct {
@@ -504,28 +500,6 @@ static const char *mods_off_words(IsoModsOff off) {
     }
 }
 
-/* What a file manager leaves in a folder, never part of a mod. */
-static bool mods_host_litter(const char *name) {
-    return name[0] == '.' || !strcasecmp(name, "Thumbs.db") || !strcasecmp(name, "desktop.ini");
-}
-
-/* A host name that would mean something else inside a disc path. */
-static bool mods_name_usable(const char *name) {
-    if (!name[0]) return false;
-    for (const unsigned char *c = (const unsigned char *)name; *c; c++)
-        if (*c < 0x20u || *c == 0x7fu || strchr("/\\:;", *c)) return false;
-    return true;
-}
-
-static bool mods_starts(const uint8_t *data, size_t size, const char *magic) {
-    return size >= 4u && memcmp(data, magic, 4u) == 0;
-}
-
-static bool mods_is_program(const uint8_t *data, size_t size) {
-    return mods_starts(data, size, "\177ELF") || mods_starts(data, size, "~PSP") ||
-           mods_starts(data, size, "~SCE") || (size >= 4u && memcmp(data, "\0PBP", 4u) == 0);
-}
-
 static bool mods_is_protected(const uint8_t *data, size_t size) { return size >= 4u && memcmp(data, "\0PGD", 4u) == 0; }
 
 static bool mods_ends_with(const char *path, const char *tail) {
@@ -626,9 +600,8 @@ static bool mods_second_long_name(const IsoMember *disc) {
 
 /* One file of a mod against the disc's. The first bytes of both tell a program and a protected file. */
 static bool mods_check_file(ModFile *f, ModFault *fault) {
-    const char *below = f->path + strlen("PSP_GAME/");
-    if (!strchr(below, '/') || !strncasecmp(below, "SYSDIR/", 7u))
-        return mods_fault(fault, "it replaces the game's program or its description, not its data", f->path);
+    const char *reason = mods_path_reason(f->path);
+    if (reason) return mods_fault(fault, reason, f->path);
     IsoMember disc;
     if (!iso_find_file(f->path, &disc))
         return mods_fault(fault, "the disc has no such file", f->path);
@@ -666,7 +639,7 @@ static bool mods_check_file(ModFile *f, ModFault *fault) {
 }
 
 static bool mods_add_file(ModFiles *files, const char *mod, const char *host, const char *path, ModFault *fault) {
-    if (files->count >= MODS_FILES_MAX) return mods_fault(fault, "it holds too many files", path);
+    if (files->count + s_files.count >= MODS_FILES_MAX) return mods_fault(fault, "it holds too many files", path);
     if (strlen(path) > MODS_PATH_MAX) return mods_fault(fault, "the path is too long", path);
     if (!mods_grow((void **)&files->items, files->count, &files->capacity, sizeof(ModFile)))
         return mods_fault(fault, MODS_NO_MEMORY, path);
@@ -685,6 +658,7 @@ static bool mods_walk(ModFiles *files, const char *mod, const char *host, const 
 
 static bool mods_walk_entry(ModFiles *files, const char *mod, const char *host_dir, const char *path,
                             const char *name, ModEntryKind kind, unsigned depth, ModFault *fault) {
+    if (++files->entries > MODS_ENTRIES_MAX) return mods_fault(fault, "too many entries", path);
     if (mods_host_litter(name)) return true;
     /* At the mod's root only the disc's own folder counts: a read-me or a picture stays beside it. */
     if (!depth && strcasecmp(name, "PSP_GAME") != 0) return true;
@@ -734,7 +708,7 @@ static bool mods_walk(ModFiles *files, const char *mod, const char *host, const 
     do {
         char name[1024];
         if (!wcscmp(found.cFileName, L".") || !wcscmp(found.cFileName, L"..")) continue;
-        if (WideCharToMultiByte(CP_UTF8, 0, found.cFileName, -1, name, (int)sizeof(name), NULL, NULL) <= 0)
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, found.cFileName, -1, name, (int)sizeof(name), NULL, NULL) <= 0)
             ok = mods_fault(fault, "no disc file can have this name", path);
         else
             ok = mods_walk_entry(files, mod, host, path, name,
@@ -808,7 +782,7 @@ static int mods_by_position(const void *a, const void *b) {
 /* The files of one mod, or its fault. Two host names that mean one disc file ("a.bin" and
  * "A.BIN" on a file system that tells them apart) are a fault: which one is meant is not known. */
 static bool mods_read_mod(ModFiles *files, const char *root, const char *mod, ModFault *fault) {
-    if (!mods_name_usable(mod) || strlen(mod) > MODS_NAME_MAX || !strcmp(mod, ".") || !strcmp(mod, ".."))
+    if (!mods_name_usable(mod) || strlen(mod) > MODS_NAME_MAX)
         return mods_fault(fault, "it is not a folder's name", "");
     char *host = mods_join(root, mod);
     if (!host) return mods_fault(fault, MODS_NO_MEMORY, "");

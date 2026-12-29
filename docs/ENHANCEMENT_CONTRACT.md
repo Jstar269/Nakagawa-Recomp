@@ -1215,7 +1215,7 @@ What each mode may change (#6091):
 | Parts the game itself can notice (the list below) | No | Each can be on | As Enhanced, and this game's own |
 | The game's own program and files | No | No | Its 60 FPS game logic, Wider culling and patched files, from its package |
 | Cheats | Allowed, but the run isn't called Authentic | Allowed | Allowed |
-| Mods (`SR_MODS`, #6047; the player has no list of them yet) | As cheats | Allowed | Allowed |
+| [Mods](SETUP.md#mods-your-own-files-in-place-of-the-discs) (Experimental, #6047) | As cheats | Allowed | Allowed |
 | Saves (rule 4) | The same saves in every mode | The same | The same |
 
 A game can notice a part when it can read back a changed picture or sound, or measure a changed time (section 11.1).
@@ -1232,7 +1232,8 @@ A correction that makes every run more like a PSP is no enhancement. It belongs 
 **The name.** A run with cheats on is not called Authentic: its game's page says "With cheats", Discord status leaves
 the mode out and the launcher's log says "with cheats, so not Authentic". The Cheats switch decides it, before the
 start and without looking for a cheat that fits the game. The game starts as before. A run with mods on isn't called
-Authentic either: `SR_MODS` decides it, Discord status leaves the mode out and the log says "with mods, so not
+Authentic either. The game's Mods list supplies `SR_MODS` for that start unless the environment sets
+`SR_MODS` or `SR_MODS_DIR`. Discord status leaves the mode out and the log says "with mods, so not
 Authentic". No words for the game's page are decided for mods, so its button is just "Play mode" then, with no sentence
 under it. `player_run_changes` and `player_app_run_changes` in `src/player/player_state.c` are the one place that knows
 what takes the name away. `tools/boot_gate.py` goes by what happened in the run (section 10.4).

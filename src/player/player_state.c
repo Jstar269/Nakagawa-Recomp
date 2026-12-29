@@ -2071,19 +2071,31 @@ const char *player_play_mode_name(PlayerPlayMode mode) {
     }
 }
 
-/* A game started from here inherits this environment, and SR_MODS turns its mods on (#6047, src/rt/iso_mods.c). */
+static bool mod_choices_on(const PlayerSettings *s, const char *disc);
+
+static bool title_mods_on(const PlayerSettings *s, const GameRecord *game) {
+    return game && !game->is_showcase_package && !getenv("SR_MODS") && !getenv("SR_MODS_DIR") &&
+           mod_choices_on(s, game->disc_id);
+}
+
 static bool environment_mods_on(void) {
     const char *mods = getenv("SR_MODS");
     return mods && mods[0];
 }
 
 unsigned player_run_changes(const NkRuntimeConfig *config) {
-    return (config && config->cheats ? PLAYER_RUN_CHEATS : 0u) | (environment_mods_on() ? PLAYER_RUN_MODS : 0u);
+    return (config && config->cheats ? PLAYER_RUN_CHEATS : 0u) |
+           ((environment_mods_on() || (config && config->mods[0])) ? PLAYER_RUN_MODS : 0u);
+}
+
+unsigned player_title_changes(const PlayerApp *app, int index) {
+    const GameRecord *game = app && index >= 0 && index < app->game_count ? &app->games[index] : NULL;
+    return (app && (app->settings.cheats || app->cheats_session) ? PLAYER_RUN_CHEATS : 0u) |
+           ((environment_mods_on() || (game && title_mods_on(&app->settings, game))) ? PLAYER_RUN_MODS : 0u);
 }
 
 unsigned player_app_run_changes(const PlayerApp *app) {
-    return (app && (app->settings.cheats || app->cheats_session) ? PLAYER_RUN_CHEATS : 0u) |
-           (environment_mods_on() ? PLAYER_RUN_MODS : 0u);
+    return player_title_changes(app, app ? app->selected_game_index : -1);
 }
 
 bool player_run_is_authentic(PlayerPlayMode mode, unsigned changes) {
@@ -2172,6 +2184,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
        is not chosen. */
     player_enhanced_defaults(&settings->enhanced);
     memset(settings->title_play, 0, sizeof(settings->title_play));
+    settings->mods[0] = 0;
     settings->title_play_count = 0;
     memset(settings->title_packs, 0, sizeof(settings->title_packs));
     settings->title_pack_count = 0;
@@ -2749,6 +2762,321 @@ static int font_note_hidden_read(PlayerSettings *settings, const NkJsonNode *lis
     return dropped;
 }
 
+/* Each disc's choices are consecutive strings: nine bytes of disc ID, '+' or '-', then the name.
+   A launch takes a value copy of settings. Keep the table sparse and free of pointers. */
+#define MOD_KEY (PLAYER_DISC_ID_KEY_LEN - 1u)
+static const char *mod_group(const PlayerSettings *s, const char *key) {
+    const char *p = s->mods;
+    while (*p && strncmp(p, key, MOD_KEY)) p += strlen(p) + 1;
+    return p;
+}
+
+static bool mod_choices_on(const PlayerSettings *s, const char *disc) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    if (!s->mods[0] || !player_disc_id_key(disc, key)) return false;
+    for (const char *p = mod_group(s, key); !strncmp(p, key, MOD_KEY); p += strlen(p) + 1)
+        if (p[MOD_KEY] == '+') return true;
+    return false;
+}
+
+static void read_mods(PlayerSettings *s, const NkJsonNode *map) {
+    s->mods[0] = 0;
+    if (!nk_json_is_object(map) || map->u.obj.count > MAX_LIBRARY_GAMES) return;
+    size_t used = 0;
+    for (size_t i = 0; i < map->u.obj.count; i++) {
+        const NkJsonMember *m = &map->u.obj.members[i];
+        char key[PLAYER_DISC_ID_KEY_LEN];
+        if (!player_disc_id_key(m->key, key) || !nk_json_is_array(m->val) ||
+            nk_json_array_count(m->val) > MODS_MAX || *mod_group(s, key)) continue;
+        size_t start = used;
+        for (size_t j = 0; j < nk_json_array_count(m->val); j++) {
+            const char *v = nk_json_get_string(nk_json_array_get(m->val, j));
+            bool ok = v && (*v == '+' || *v == '-') && strlen(v + 1) <= MODS_NAME_MAX &&
+                      mods_name_usable(v + 1) && used + MOD_KEY + strlen(v) + 1 < sizeof(s->mods);
+            for (const char *p = s->mods + start; ok && *p; p += strlen(p) + 1)
+                ok = nk_platform_compare_file_names(p + MOD_KEY + 1, v + 1) != 0;
+            if (!ok) {
+                used = start;   /* a damaged list turns nothing on */
+                s->mods[used] = 0;
+                break;
+            }
+            used += (size_t)snprintf(s->mods + used, sizeof(s->mods) - used, "%s%s", key, v) + 1;
+            s->mods[used] = 0;
+        }
+    }
+}
+
+static void write_mods(FILE *f, const PlayerSettings *s) {
+    if (!s->mods[0]) return;
+    fprintf(f, "  \"mods\": {");
+    for (const char *p = s->mods; *p;) {
+        const char *start = p;
+        fprintf(f, "%s\"%.*s\": [", p == s->mods ? "" : ", ", (int)MOD_KEY, p);
+        do {
+            if (p != start) fprintf(f, ", ");
+            settings_write_json_string(f, p + MOD_KEY);
+            p += strlen(p) + 1;
+        } while (!strncmp(p, start, MOD_KEY));
+        fprintf(f, "]");
+    }
+    fprintf(f, "},\n");
+}
+
+bool player_mods_save(PlayerApp *app, const PlayerMods *list) {
+    PlayerSettings *s = &app->settings;
+    if (!list->key[0] || list->count > MODS_MAX || list->error) return false;
+    char *first = s->mods + (mod_group(s, list->key) - s->mods), *end = first;
+    while (!strncmp(end, list->key, MOD_KEY)) end += strlen(end) + 1;
+    char *tail = end;
+    while (*tail) tail += strlen(tail) + 1;
+    size_t need = 0;
+    bool changed = false;
+    for (size_t i = 0; i < list->count; i++) {
+        const PlayerMod *m = &list->rows[i];
+        if (m->on || (i && strcmp(list->rows[i - 1].name, m->name) > 0) ||
+            (i < list->saved && m->reason)) changed = true;
+        if (mods_name_usable(m->name)) need += MOD_KEY + 2 + strlen(m->name);
+    }
+    if (!changed) need = 0;
+    if ((size_t)(first - s->mods) + need + (size_t)(tail - end) >= sizeof(s->mods)) return false;
+    memmove(first + need, end, (size_t)(tail - end) + 1);
+    for (size_t i = 0; changed && i < list->count; i++) {
+        const PlayerMod *m = &list->rows[i];
+        if (mods_name_usable(m->name))
+            first += snprintf(first, sizeof(s->mods) - (size_t)(first - s->mods), "%s%c%s",
+                              list->key, m->on ? '+' : '-', m->name) + 1;
+    }
+    if (app->settings_path[0]) (void)player_app_persist_settings(app);
+    return true;
+}
+
+static bool mods_directory(const char *path, bool create, PlayerMods *list) {
+    uint64_t size;
+    NkEntryKind kind = nk_platform_inspect_entry(path, &size);
+    if (kind == NK_ENTRY_DIRECTORY) return true;
+    if (kind == NK_ENTRY_MISSING) {
+        if (!create) return false;
+        if (!nk_platform_mkdir_exclusive_private(path)) return true;
+    }
+    list->error = "The mods folder is a link or can't be opened.";
+    return false;
+}
+
+static bool mods_root(PlayerMods *list, bool create) {
+    char root[NK_MAX_PATH], parent[NK_MAX_PATH];
+    const char sep = nk_platform_path_separator();
+    int n;
+    if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
+        (n = snprintf(parent, sizeof(parent), "%s%cmods", root, sep)) < 0 || (size_t)n >= sizeof(parent) ||
+        (n = snprintf(list->folder, sizeof(list->folder), "%s%c%s", parent, sep, list->key)) < 0 ||
+        (size_t)n >= sizeof(list->folder)) {
+        list->error = "Can't find the data folder.";
+        return false;
+    }
+    return mods_directory(parent, create, list) && mods_directory(list->folder, create, list);
+}
+
+bool player_mods_open(PlayerApp *app, PlayerMods *list, const char *picked) {
+    if (!list->key[0] || !mods_root(list, true)) return false;
+    if (!picked) return player_app_request_open_folder(app, list->folder);
+    const char *name = strrchr(picked, '/');
+    if (!name) return false;
+    name++;
+    if (strlen(name) > MODS_NAME_MAX || !mods_name_usable(name)) return false;
+    char target[NK_MAX_PATH + MODS_NAME_MAX + 1];
+    snprintf(target, sizeof(target), "%s/%s", list->folder, name);
+    return nk_rename_noreplace_utf8(picked, target) == 0;
+}
+
+void player_mods_init(PlayerMods *list, const PlayerSettings *s, const char *disc) {
+    memset(list, 0, sizeof(*list));
+    if (!player_disc_id_key(disc, list->key)) {
+        list->error = "This game has no disc ID.";
+        return;
+    }
+    for (const char *p = mod_group(s, list->key); !strncmp(p, list->key, MOD_KEY); p += strlen(p) + 1) {
+        PlayerMod *m = &list->rows[list->count++];
+        strcpy(m->name, p + MOD_KEY + 1);
+        m->on = p[MOD_KEY] == '+';
+        m->reason = "Missing";
+    }
+    list->saved = list->count;
+    list->inherited = getenv("SR_MODS") || getenv("SR_MODS_DIR");
+}
+
+typedef struct {
+    char *path;
+    size_t row;
+} ModPath;
+
+typedef struct {
+    PlayerMods *list;
+    PlayerMod *mod;
+    ModPath *paths;
+    size_t entries, count, capacity;
+    unsigned depth;
+    char host[NK_MAX_PATH + MODS_NAME_MAX + MODS_PATH_MAX + 3];
+    char *path;
+} ModWalk;
+
+static bool mod_fault(ModWalk *w, const char *why) {
+    if (w->mod) w->mod->reason = why;
+    else w->list->error = why;
+    return false;
+}
+
+static bool mod_skipped(const char *name, void *ctx) {
+    ModWalk *w = ctx;
+    if (++w->entries > MODS_ENTRIES_MAX) return mod_fault(w, "Too many entries.");
+    if (name && w->mod && (mods_host_litter(name) || (!w->depth && nk_ascii_casecmp(name, "PSP_GAME"))))
+        return true;
+    return mod_fault(w, "Can't read this file.");
+}
+
+static bool mod_item(const NkDirSizedEntry *e, void *ctx) {
+    ModWalk *w = ctx;
+    if (++w->entries > MODS_ENTRIES_MAX) return mod_fault(w, "Too many entries.");
+    if (mods_host_litter(e->name) || (!w->depth && nk_ascii_casecmp(e->name, "PSP_GAME"))) return true;
+    if (!mods_name_usable(e->name)) return mod_fault(w, "Bad file name.");
+    if (e->kind == NK_DIR_ENTRY_LINK) return mod_fault(w, "Contains a link.");
+    size_t len = strlen(w->host);
+    int n = snprintf(w->host + len, sizeof(w->host) - len, "/%s", e->name);
+    if (n < 0 || (size_t)n >= sizeof(w->host) - len || strlen(w->path) > MODS_PATH_MAX)
+        return mod_fault(w, "The path is too long.");
+    if (e->kind == NK_DIR_ENTRY_DIR) {
+        if (++w->depth > MODS_DEPTH_MAX) return mod_fault(w, "Folders are too deep.");
+        bool ok = nk_platform_list_dir_sized(w->host, mod_item, mod_skipped, w);
+        w->depth--;
+        w->host[len] = 0;
+        return (ok || mod_fault(w, "Can't read this folder.")) && !w->mod->reason;
+    }
+    if (!w->depth) return mod_fault(w, "PSP_GAME must be a folder.");
+    const char *why = mods_path_reason(w->path);
+    if (why) return mod_fault(w, why);
+    if (e->bytes > MODS_FILE_BYTES_MAX) return mod_fault(w, "A file is 2 GiB or larger.");
+    if (w->count == MODS_FILES_MAX) return mod_fault(w, "Too many files.");
+    FILE *f = nk_platform_open_regular_file_shared(w->host);
+    uint8_t head[4];
+    size_t bytes = e->bytes < sizeof(head) ? (size_t)e->bytes : sizeof(head);
+    bool read = f && fread(head, 1, bytes, f) == bytes;
+    if (f) fclose(f);
+    if (!read) return mod_fault(w, "Can't read this file.");
+    if (mods_is_program(head, bytes)) return mod_fault(w, "Contains a program.");
+    if (w->count == w->capacity) {
+        size_t cap = w->capacity ? w->capacity * 2 : MODS_MAX;
+        ModPath *p = realloc(w->paths, cap * sizeof(*p));
+        if (!p) return mod_fault(w, "Not enough memory.");
+        w->paths = p;
+        w->capacity = cap;
+    }
+    char *copy = malloc(strlen(w->path) + 1);
+    if (!copy) return mod_fault(w, "Not enough memory.");
+    w->paths[w->count++] = (ModPath){strcpy(copy, w->path), w->mod->slot};
+    w->host[len] = 0;
+    return true;
+}
+
+static bool mod_folder(const NkDirSizedEntry *e, void *ctx) {
+    ModWalk *w = ctx;
+    PlayerMods *list = w->list;
+    if (++w->entries > MODS_ENTRIES_MAX) return mod_fault(w, "Too many entries.");
+    if (e->kind == NK_DIR_ENTRY_FILE) return true;
+    bool valid = strlen(e->name) <= MODS_NAME_MAX && mods_name_usable(e->name);
+    size_t i = 0;
+    while (i < list->count && (!valid || nk_platform_compare_file_names(e->name, list->rows[i].name))) i++;
+    if (i == list->count) {
+        if (i == MODS_MAX) return mod_fault(w, "Too many mods.");
+        list->count++;
+    }
+    PlayerMod *m = &list->rows[i];
+    if (!valid) {
+        /* Keep a visible clue without showing control codes or saving the substitute. */
+        m->name[0] = '.';
+        size_t n = e->name[0] == '.' ? 0 : 1;
+        for (const unsigned char *c = (const unsigned char *)e->name; *c && n < MODS_NAME_MAX; c++)
+            m->name[n++] = *c >= 32 && *c < 127 ? (char)*c : '?';
+        m->name[n] = 0;
+        m->reason = "Bad folder name.";
+    } else {
+        strcpy(m->name, e->name);
+        m->reason = e->kind == NK_DIR_ENTRY_LINK ? "This folder is a link." : NULL;
+    }
+    return true;
+}
+
+static int mod_order(const void *a, const void *b) {
+    return strcmp(((const PlayerMod *)a)->name, ((const PlayerMod *)b)->name);
+}
+
+static int mod_path_order(const void *a, const void *b) {
+    const ModPath *x = a, *y = b;
+    int order = nk_ascii_casecmp(x->path, y->path);
+    return order ? order : (x->row > y->row) - (x->row < y->row);
+}
+
+/* A worker owns the walk. Only the small table of overlaps survives it. */
+void player_mods_scan(PlayerMods *list, bool launching) {
+    ModWalk w = {.list = list};
+    if (list->error || !mods_root(list, false)) return;
+    if (!nk_platform_list_dir_sized(list->folder, mod_folder, mod_skipped, &w) && !list->error)
+        list->error = "Can't read the mods folder.";
+    if (list->error) return;
+    qsort(list->rows + list->saved, list->count - list->saved, sizeof(PlayerMod), mod_order);
+    for (size_t i = 0; i < list->count; i++) {
+        PlayerMod *m = w.mod = &list->rows[i];
+        m->slot = i;
+        if (m->reason || (launching && !m->on)) continue;
+        size_t start = w.count;
+        w.depth = 0;
+        w.path = w.host + snprintf(w.host, sizeof(w.host), "%s/%s", list->folder, m->name) + 1;
+        if (!nk_platform_list_dir_sized(w.host, mod_item, mod_skipped, &w))
+            m->reason = "Can't read this folder.";
+        if (!m->reason && w.count == start) m->reason = "No files under PSP_GAME.";
+        if (m->reason) while (w.count > start) free(w.paths[--w.count].path);
+    }
+    if (w.count) qsort(w.paths, w.count, sizeof(*w.paths), mod_path_order);
+    for (size_t i = 0; i < w.count; i++) {
+        if (i + 1 < w.count && !mod_path_order(&w.paths[i], &w.paths[i + 1])) {
+            list->rows[w.paths[i].row].reason = "Holds the same file twice.";
+            free(w.paths[i].path);
+            continue;
+        }
+        for (size_t j = i + 1; j < w.count && !nk_ascii_casecmp(w.paths[i].path, w.paths[j].path); j++) {
+            size_t a = w.paths[i].row, b = w.paths[j].row;
+            list->overlap[a][b] = list->overlap[b][a] = true;
+        }
+        free(w.paths[i].path);
+    }
+    free(w.paths);
+}
+
+static void launch_mods(const PlayerSettings *s, const char *disc, NkRuntimeConfig *config) {
+    if (config->headless_accept_presented_frames || getenv("SR_MODS") || getenv("SR_MODS_DIR") ||
+        !mod_choices_on(s, disc)) return;
+    if (config->online_play) {
+        fprintf(stderr, "DISC_MODS: %s\n", NK_UI_STR(RUNTIME_MODS_OFF_ONLINE));
+        return;
+    }
+    PlayerMods *list = malloc(sizeof(*list));
+    if (!list) {
+        fprintf(stderr, "DISC_MODS: Not enough memory.\n");
+        return;
+    }
+    player_mods_init(list, s, disc);
+    player_mods_scan(list, true);
+    if (list->error) fprintf(stderr, "DISC_MODS: %s\n", list->error);
+    size_t used = 0;
+    for (size_t i = 0; !list->error && i < list->count; i++) {
+        PlayerMod *m = &list->rows[i];
+        if (!m->on) continue;
+        if (m->reason) fprintf(stderr, "DISC_MODS: %s: %s\n", m->name, m->reason);
+        else used += (size_t)snprintf(config->mods + used, sizeof(config->mods) - used,
+                                      "%s%s", used ? "/" : "", m->name);
+    }
+    if (used) strcpy(config->mods_dir, list->folder);
+    free(list);
+}
+
 static void play_settings_write(FILE *f, const PlayerSettings *settings) {
     fprintf(f, "  \"enhanced\": {\"default\": \"%s\"",
             settings->enhanced.library == PLAYER_PLAY_ENHANCED ? "enhanced" : "authentic");
@@ -2778,6 +3106,7 @@ static void play_settings_write(FILE *f, const PlayerSettings *settings) {
         fprintf(f, "}");
     }
     fprintf(f, "},\n");
+    write_mods(f, settings);
     fprintf(f, "  \"texture_packs\": {");
     for (int i = 0; i < settings->title_pack_count; i++) {
         fprintf(f, "%s\"%s\": ", i ? ", " : "", settings->title_packs[i].key);
@@ -3109,6 +3438,7 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
         }
     }
 
+    read_mods(&app->settings, nk_json_obj_get(root, "mods"));
     /* Older players stored online_news before the feature asked for consent. */
     {
         uint32_t news_area_version;
@@ -6921,12 +7251,12 @@ static bool achievements_game_moved(const GameRecord *game) {
 }
 
 /* The game's layout comes first: turning cheats or 60 FPS game logic off would not help there. */
-static const char *achievements_block_reason(bool moved, bool cheats, bool timing_package) {
+static const char *achievements_block_reason(bool moved, bool cheats, bool timing_package, bool mods) {
     if (moved)
         return "Achievements don't work in this game yet.";
     if (cheats)
         return "Cheats are on, and a changed game earns nothing.";
-    if (environment_mods_on())
+    if (environment_mods_on() || mods)
         return "Mods are on, and a changed game earns nothing.";
     if (timing_package)
         return "60 FPS game logic changes the game's speed, so it earns nothing.";
@@ -6939,7 +7269,8 @@ const char *player_app_achievements_block(const PlayerApp *app, int game_index) 
         ? &app->games[game_index] : NULL;
     return achievements_block_reason(achievements_game_moved(game),
                                      app->settings.cheats || app->cheats_session,
-                                     player_app_title_60hz_on(app, game_index));
+                                     player_app_title_60hz_on(app, game_index),
+                                     title_mods_on(&app->settings, game));
 }
 
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index) {
@@ -6974,7 +7305,7 @@ const char *player_launch_achievements_block(const PlayerLaunchWork *work) {
     if (!work) return NULL;
     return achievements_block_reason(achievements_game_moved(&work->game),
                                      work->settings.cheats || work->cheats_session,
-                                     work->timing_enabled);
+                                     work->timing_enabled, title_mods_on(&work->settings, &work->game));
 }
 
 void player_app_set_achievements_start_status(PlayerApp *app, const char *text) {
@@ -12927,6 +13258,7 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                    "Rebuild the game to use them.\n", game->disc_id);
         }
         work->play_mode = ace.on ? ace.mode : PLAYER_PLAY_AUTHENTIC;
+        if (!game->is_showcase_package) launch_mods(&work->settings, game->disc_id, &session->config);
         work->run_changes = player_run_changes(&session->config);
         printf("[PLAYER] Play mode: %s\n", player_run_log_name(work->play_mode, work->run_changes));
         if (ace.on && ace.ssaa_lowered) {

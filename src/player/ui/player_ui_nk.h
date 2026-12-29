@@ -56,7 +56,8 @@ typedef enum {
     PLAYER_UI_ROUTE_ADD_BUILD = 15, /* "Add this game build?" before a build from the inbox */
     PLAYER_UI_ROUTE_UPDATE_QUESTION = 16, /* "Tell me when a newer version is out?" (#5840) */
     PLAYER_UI_ROUTE_STEAM_ART = 17, /* Add to Steam's Find artwork (#2810) */
-    PLAYER_UI_ROUTE_ONLINE_UPDATE = 18 /* "Nakagawa 0.1.2 is out" before an online game (#5839) */
+    PLAYER_UI_ROUTE_ONLINE_UPDATE = 18, /* "Nakagawa 0.1.2 is out" before an online game (#5839) */
+    PLAYER_UI_ROUTE_MODS = 19
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -179,6 +180,7 @@ typedef enum {
     PLAYER_UI_ACTION_OPEN_SAVES,        /* the title page's Saves (#1883) */
     PLAYER_UI_ACTION_SAVES,             /* a Saves dialog control; .primary carries the
                                            op (PlayerUiSavesOp) */
+    PLAYER_UI_ACTION_OPEN_MODS,
     PLAYER_UI_ACTION_OPEN_CHEATS,       /* the title page's Cheats (#2639) */
     PLAYER_UI_ACTION_CHEATS,            /* a Cheats panel control; .primary carries the op
                                            (PlayerUiCheatsOp) */
@@ -224,6 +226,7 @@ typedef enum {
 typedef enum {
     PLAYER_UI_CHEATS_NONE = 0,
     PLAYER_UI_CHEATS_SWITCH,         /* the Cheats setting, on or off */
+    PLAYER_UI_MODS_FOLDER,
     PLAYER_UI_CHEATS_PREVIOUS,       /* the list's previous page */
     PLAYER_UI_CHEATS_NEXT,           /* the list's next page */
     PLAYER_UI_CHEATS_ROW_BASE = 0x100 /* + the cheat's row: turn it on or off */
@@ -1732,6 +1735,7 @@ typedef struct {
     /* Cheats (#2639) is offered: one of the user's own games with a disc ID, never a showcase
        demo. The button's words say how many cheats a start applies while the Cheats setting
        is on ("Cheats (2 on)"); NULL reads "Cheats". */
+    bool mods_shown;
     bool cheats_shown;
     const char *cheats_label;
     bool learning, play_offer;
@@ -1887,6 +1891,9 @@ enum {
     PLAYER_UI_ID_ANDROID_OPEN_FOLDER = 0x4485u,
     PLAYER_UI_ID_ANDROID_CHECK_AGAIN = 0x4486u,
     PLAYER_UI_ID_ANDROID_MORE = 0x4487u,            /* Show more: the export's folder */
+    PLAYER_UI_ID_TITLE_MODS = 0x2032u,
+    PLAYER_UI_ID_MODS_FOLDER = 0x44B0u,
+    PLAYER_UI_ID_MODS_ROW_BASE = 0x44C0u, /* switch, up and down per row */
     PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
     PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
     PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
@@ -2127,6 +2134,7 @@ enum {
 #define PLAYER_UI_ID_STEAM_ACCOUNT_BASE_SPAN 0x10u     /* NK_STEAM_ACCOUNT_CAP */
 #define PLAYER_UI_ID_STEAM_ART_KIND_BASE_SPAN 0x08u    /* PLAYER_UI_STEAM_ART_KINDS */
 #define PLAYER_UI_ID_STEAM_ART_ROW_BASE_SPAN 0x10u     /* NK_STEAM_ART_PICTURES_MAX */
+#define PLAYER_UI_ID_MODS_ROW_BASE_SPAN 0x0Cu
 #define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x10u        /* a page of cheats */
 #define PLAYER_UI_ID_QUEUE_UP_BASE_SPAN 0x10u          /* a page of the build queue */
 #define PLAYER_UI_ID_QUEUE_DOWN_BASE_SPAN 0x10u
@@ -2565,6 +2573,8 @@ typedef struct {
     const char *title;          /* the game */
     size_t title_index;
     bool switch_on;             /* the Cheats setting */
+    bool mods, android, busy;   /* Mods shares the paged list and Back */
+
     const char *lead;           /* which file the list is from, or where to put one */
     const char *note;           /* what a launch applies */
     PlayerUiNoteKind note_kind;

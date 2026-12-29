@@ -47918,20 +47918,10 @@ static unsigned authentic_unlisted(const char *env, const char *fresh, bool *use
     return unlisted;
 }
 
-static void test_authentic_run_takes_only_what_is_listed(const char *self_executable) {
-    static const struct { const char *name, *kind, *files; } k_switches[] = {
-#define X(name, kind, fallback, files, purpose) {name, kind, files},
-        NK_ENV_REGISTRY(X)
-#undef X
-    };
-    enum { SWITCHES = sizeof(k_switches) / sizeof(k_switches[0]),
-           SETTINGS = sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0]) };
+static AuthenticWalk authentic_fixture(const char *self_executable) {
     const char sep = nk_platform_path_separator();
     char root[NK_MAX_PATH], iso[NK_MAX_PATH], data_root[NK_MAX_PATH + 64], media[256];
     AuthenticWalk w;
-    bool used[SETTINGS] = {false};
-    bool inherited[sizeof(k_authentic_switches) / sizeof(k_authentic_switches[0])] = {false};
-    unsigned unlisted = 0u;
     memset(&w, 0, sizeof(w));
     snprintf(root, sizeof(root), "%s%cauthentic-walk", native_test_get_root(), sep);
     snprintf(iso, sizeof(iso), "%s%cauthentic-walk.iso", native_test_get_root(), sep);
@@ -47964,6 +47954,146 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
     native_test_set_env("NK_REPEAT_LAUNCH_ENV_FILE", w.env);
     assert(player_app_save_settings(w.app, w.settings) == NK_OK);
 
+    return w;
+}
+
+static void test_mods(const char *self_executable) {
+    const char sep = nk_platform_path_separator();
+    AuthenticWalk w = authentic_fixture(self_executable);
+    char *fresh = authentic_start(&w);
+    authentic_stop(&w);
+    /* #6047. The disc overlay contract in SETUP.md, through a real child of this launcher. */
+    authentic_expect(fresh, "SR_MODS", NULL);
+    authentic_expect(fresh, "SR_MODS_DIR", NULL);
+    char user[NK_MAX_PATH], folder[NK_MAX_PATH + 32], path[NK_MAX_PATH + 96];
+    assert(nk_platform_get_app_data_dir(user, sizeof(user)));
+    snprintf(folder, sizeof(folder), "%s%cmods%cTEST00001", user, sep, sep);
+    assert(nk_platform_path_missing(folder));
+    PlayerMods *list = malloc(sizeof(*list));
+    assert(list);
+    player_mods_init(list, &w.app->settings, "TEST00001");
+    player_mods_scan(list, false);
+    assert(!list->error && !list->count && nk_platform_path_missing(folder));
+    assert(player_mods_open(w.app, list, NULL) && w.app->request_open_folder);
+    assert(strcmp(w.app->requested_open_path, folder) == 0);
+    for (char name = 'A'; name <= 'B'; name++) {
+        snprintf(path, sizeof(path), "%s/%c/PSP_GAME/USRDIR", folder, name);
+        assert(nk_platform_mkdir_p(path));
+        strcat(path, "/one.bin");
+        write_text_file(path, "data");
+    }
+    static const struct { const char *choices, *names; } cases[] = {
+        {"\"+A\"", "A"}, {"\"+A\",\"+B\"", "A/B"}, {"\"+B\",\"+A\"", "B/A"},
+        {"\"-A\",\"+B\"", "B"}, {"\"+Gone\",\"+A\"", "A"}, {"\"-A\",\"-B\"", NULL},
+        {"\"+A\",\"+../B\"", NULL}, {"\"+A\",42", NULL}, {"\"+A\",\"+A\"", NULL}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char json[256], file[NK_MAX_PATH + 8];
+        snprintf(file, sizeof(file), "%s.mods", w.settings);
+        snprintf(json, sizeof(json), "{\"schema_version\":2,\"mods\":{\"TEST00001\":[%s],"
+                 "\"TEST00002\":[\"+B\"]}}", cases[i].choices);
+        write_text_file(file, json);
+        assert(player_app_load_settings(w.app, file) == NK_OK);
+        assert(player_app_save_settings(w.app, file) == NK_OK);
+        assert(player_app_load_settings(w.app, file) == NK_OK);
+        char *child = authentic_start(&w);
+        authentic_expect(child, "SR_MODS", cases[i].names);
+        authentic_expect(child, "SR_MODS_DIR", cases[i].names ? folder : NULL);
+        authentic_expect(child, "SR_ACE", "off");
+        if (!cases[i].names) {
+            bool used[sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0])] = {false};
+            assert(!authentic_unlisted(child, fresh, used));
+            authentic_expect(child, "SR_RESOLUTION_SCALE", "1");
+            authentic_expect(child, "SR_MASTER_VOLUME", "80");
+        }
+        assert(w.app->running_changes == (cases[i].names ? PLAYER_RUN_MODS : 0u));
+        assert(!getenv("SR_MODS") && !getenv("SR_MODS_DIR"));
+        authentic_stop(&w);
+        free(child);
+    }
+
+    player_mods_init(list, &w.app->settings, "TEST00001");
+    player_mods_scan(list, false);
+    assert(!list->error && list->count == 2 && list->overlap[0][1]);
+    assert(player_mods_save(w.app, list) && player_app_run_changes(w.app) == 0);
+    list->rows[0].on = true;
+    for (int local = 0; local < 2; local++) {
+        authentic_changed_settings(&w, true, local != 0, false, false);
+        assert(player_mods_save(w.app, list));
+        assert(player_app_run_changes(w.app) == PLAYER_RUN_MODS);
+        assert(player_app_achievements_block(w.app, 0));
+        char *env = authentic_start(&w);
+        authentic_expect(env, "SR_ADHOC_ENABLED", "1");
+        authentic_expect(env, "SR_MODS", NULL);
+        authentic_expect(env, "SR_MODS_DIR", NULL);
+        authentic_stop(&w);
+        free(env);
+    }
+    player_app_settings_init_default(&w.app->settings);
+    assert(player_mods_save(w.app, list));
+    native_test_set_env("SR_MODS", "outside");
+    char *env = authentic_start(&w);
+    authentic_expect(env, "SR_MODS", "outside");
+    authentic_expect(env, "SR_MODS_DIR", NULL);
+    authentic_stop(&w);
+    native_test_set_env("SR_MODS", NULL);
+    free(env);
+
+    static const char *bad[] = {"..", ".hidden", "a/b", "C:x", "Nul.txt", "a\\b", "\n", "\177",
+                                "\xC0\x80", "\xe2\x80", "a\xe2\x80\xae", "\xe2\x81\xa6"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) assert(!mods_name_usable(bad[i]));
+#ifndef _WIN32
+    snprintf(path, sizeof(path), "%s/A/PSP_GAME/USRDIR/link", folder);
+    assert(symlink(w.settings, path) == 0);
+    player_mods_init(list, &w.app->settings, "TEST00001");
+    player_mods_scan(list, false);
+    assert(list->rows[0].reason && strstr(list->rows[0].reason, "link"));
+    env = authentic_start(&w);
+    authentic_expect(env, "SR_MODS", NULL);
+    authentic_stop(&w);
+    free(env);
+    char long_name[MODS_NAME_MAX + 1];
+    memset(long_name, 'a', MODS_NAME_MAX);
+    long_name[MODS_NAME_MAX] = 0;
+    char long_path[NK_MAX_PATH + MODS_NAME_MAX + 96];
+    snprintf(long_path, sizeof(long_path), "%s/%s/PSP_GAME/USRDIR", folder, long_name);
+    assert(nk_platform_mkdir_p(long_path));
+    strcat(long_path, "/large");
+    FILE *large = fopen(long_path, "wb");
+    assert(large && ftruncate(fileno(large), (off_t)MODS_FILE_BYTES_MAX + 1) == 0);
+    fclose(large);
+    player_mods_init(list, &w.app->settings, "TEST00001");
+    player_mods_scan(list, false);
+    assert(!strcmp(list->rows[2].name, long_name) && strstr(list->rows[2].reason, "2 GiB"));
+    for (unsigned i = 0; i < 10000; i++) {
+        snprintf(path, sizeof(path), "%s/%u", folder, i);
+        assert(nk_platform_mkdir_p(path));
+    }
+    player_mods_init(list, &w.app->settings, "TEST00001");
+    player_mods_scan(list, false);
+    assert(list->error && list->count == MODS_MAX);
+#endif
+    free(list);
+    free(fresh);
+    native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", NULL);
+    native_test_set_env("NK_REPEAT_LAUNCH_ENV_FILE", NULL);
+    player_app_free_older_saves(w.app);
+    free(w.app);
+    puts("PASS: Mods choices and game environments");
+}
+
+static void test_authentic_run_takes_only_what_is_listed(const char *self_executable) {
+    static const struct { const char *name, *kind, *files; } k_switches[] = {
+#define X(name, kind, fallback, files, purpose) {name, kind, files},
+        NK_ENV_REGISTRY(X)
+#undef X
+    };
+    enum { SWITCHES = sizeof(k_switches) / sizeof(k_switches[0]),
+           SETTINGS = sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0]) };
+    bool used[SETTINGS] = {false};
+    bool inherited[sizeof(k_authentic_switches) / sizeof(k_authentic_switches[0])] = {false};
+    unsigned unlisted = 0u;
+    AuthenticWalk w = authentic_fixture(self_executable);
     /* The settings: the library's Authentic and the game's own, with online play and local play, then
        the game's own once more in Performance mode. */
     char *fresh = authentic_start(&w);
@@ -58551,6 +58681,14 @@ static int run_player_state_test(int argc, char **argv) {
         printf("PACKAGE_STATUS=%s\nPACKAGE_REASON=%s\n",
                runtime_package_status_name(status), reason);
         free(probe);
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--mods") == 0) {
+        char self[NK_MAX_PATH];
+        native_test_create_root("mods");
+        native_test_isolate_user_data_roots();
+        assert(nk_platform_absolute_path(argv[0], self, sizeof(self)));
+        test_mods(self);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--preset-fsr1-refusal") == 0) {
