@@ -21541,6 +21541,9 @@ static char *player_swap_next_hiding(const char *root, const char *marker, unsig
 #define PLAYER_WORK_RECORD ".nakagawa-save-work"
 #define PLAYER_WORK_NEW ".new"
 #define PLAYER_WORK_ASIDE ".unused"
+/* In a restore's copy, from before the first save goes in: each path of the copy that it puts in place,
+   one a line, then "end". One that is gone from the copy is in its place (player_restore_note_plan). */
+#define PLAYER_RESTORE_PLAN ".nakagawa-restore-plan"
 
 static bool player_work_path(const char *root, const char *ending, char *out, size_t size) {
     char name[64];
@@ -21676,27 +21679,30 @@ static bool player_work_named(const char *root, char *line, char *out, size_t si
 }
 
 /* The game whose restore, stopped with its copy at `staging`, had put some of the saves back and not the
-   rest: files are left in the copy, and there are ones that it replaced. "" for any other. */
-static void player_work_half_restored(const char *root, const char *staging, char *disc_id, size_t size) {
-    static const char restore[] = "-restore-";
+   rest, by the plan in the copy. "" for any other: also for a restore that ended and only could not
+   remove its copy, which may still hold what it left out. */
+static void player_work_half_restored(const char *staging, char *disc_id, size_t size) {
+    char path[NK_MAX_PATH * 2], line[NK_MAX_PATH + 2];
     const char *name = staging + strlen(staging);
-    uint64_t left = 0u, replaced = 0u;
+    bool left = false, back = false, whole = false;
     while (name > staging && !nk_platform_is_path_separator(name[-1])) --name;
-    const char *at = strstr(name, restore);
+    const char *at = strstr(name, "-restore-");
     disc_id[0] = '\0';
-    if (name[0] != '.' || !at || (size_t)(at - name) > size) return;
-    const int length = (int)(at - name) - 1;
-    (void)player_app_measure_saves(staging, &left);
-    for (int own = 0; left > 0u && own < 2 && replaced == 0u; ++own) {
-        char kept[NK_MAX_PATH], folder[NK_MAX_PATH * 2];
-        const int n = own
-            ? snprintf(kept, sizeof(kept), "%.*s" PLAYER_SET_ASIDE "%s", length, name + 1,
-                       at + sizeof(restore) - 1u)
-            : snprintf(kept, sizeof(kept), "%s/%s", NK_MEMSTICK_KEPT_COPIES_NAME, name + 1);
-        if (n > 0 && (size_t)n < sizeof(kept) && player_stick_join(root, kept, folder, sizeof(folder)))
-            (void)player_app_measure_saves(folder, &replaced);
+    if (name[0] != '.' || !at || (size_t)(at - name) > size ||
+        !player_stick_join(staging, PLAYER_RESTORE_PLAN, path, sizeof(path))) return;
+    FILE *file = nk_fopen_utf8(path, "rb");
+    while (file && !whole && fgets(line, sizeof(line), file)) {
+        const size_t length = strcspn(line, "\n");
+        if (line[length] != '\n') break;
+        line[length] = '\0';
+        whole = strcmp(line, "end") == 0;
+        if (whole) continue;
+        if (!player_stick_join(staging, line, path, sizeof(path))) break;
+        if (nk_platform_path_missing(path)) back = true;
+        else left = true;
     }
-    if (replaced > 0u) snprintf(disc_id, size, "%.*s", length, name + 1);
+    if (file) fclose(file);
+    if (whole && left && back) snprintf(disc_id, size, "%.*s", (int)(at - name) - 1, name + 1);
 }
 
 /* Under the stick's lock, with no swap open, which is when every save is in its place: removes the
@@ -21745,7 +21751,7 @@ static void player_work_recover_locked(const char *root, PlayerSaveUnitSummary *
         ok = kind == (file ? NK_ENTRY_FILE : NK_ENTRY_DIRECTORY);
         if (ok) {
             if (summary && !file)
-                player_work_half_restored(root, path, summary->half_restored, sizeof(summary->half_restored));
+                player_work_half_restored(path, summary->half_restored, sizeof(summary->half_restored));
             const bool gone = file ? nk_remove_utf8(path) == 0 : nk_platform_remove_tree(path, NULL);
             fprintf(stderr, "[PLAYER] An unfinished copy of saves %s: %s\n",
                     gone ? "was removed" : "could not be removed yet", path);
@@ -23101,6 +23107,9 @@ static bool player_stick_backup_paths(PlayerApp *app, PlayerStick *stick, const 
         free(paths);
         return false;
     }
+    /* A backup without the program's files says nothing of the program: Restore, which takes the ones that
+       an archive leaves out for the import's, then lets its folder be. */
+    if (stick->written && stick->left_out[stick->program]) player_stick_unsplit(stick);
     /* Back into stick order, which a backup's digest follows. */
     size_t kept = 0u;
     bool whole = true;
@@ -24717,12 +24726,31 @@ static bool player_restore_stage_program(PlayerApp *app, const GameRecord *game,
                                           program->version, unit->path + unit->folder + 1u, from, error,
                                           error_size)) return false;
         } else if (player_files_same(from, to)) {
-            (void)nk_remove_utf8(from);   /* what is left in the copy is still to go */
             unit->write = false;
             --*to_write;
         }
     }
     return true;
+}
+
+/* PLAYER_RESTORE_PLAN, on the disk before the first save goes in. Only the start after a stop reads it, by
+   the work's record: without a record there is none, and one that can't be written is left out. */
+static void player_restore_note_plan(PlayerApp *app, const char *staging, const PlayerRestoreUnit *units,
+                                     size_t count) {
+    const PlayerSavesWatch *watch = app ? app->saves_watch : NULL;
+    char path[NK_MAX_PATH * 2];
+    if (!watch || !watch->noted ||
+        !player_stick_join(staging, PLAYER_RESTORE_PLAN, path, sizeof(path))) return;
+    FILE *file = nk_fopen_utf8(path, "wbx");
+    if (!file) return;
+    bool ok = true;
+    for (size_t i = 0u; ok && i < count; ++i) {
+        if (units[i].write)
+            ok = !strpbrk(units[i].path, "\r\n") && fprintf(file, "%s\n", units[i].path) > 0;
+    }
+    ok = ok && fprintf(file, "end\n") > 0 && nk_platform_sync_file(file);
+    if (fclose(file) != 0) ok = false;
+    if (!ok || !player_saves_sync_dir(staging)) (void)nk_remove_utf8(path);
 }
 
 /* The unit on the stick that says whose this is. */
@@ -25207,6 +25235,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         goto done;
     }
     const size_t kept_fresh = player_saves_missing_from(kept_dir);
+    player_restore_note_plan(app, staging, units, count);
     for (size_t i = 0; i < count; ++i) {
         PlayerRestoreUnit *unit = &units[i];
         char from[NK_MAX_PATH * 2];

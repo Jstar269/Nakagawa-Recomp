@@ -36471,6 +36471,18 @@ static int homebrew_big_value(const char *root, const char *relative) {
     return value;
 }
 
+#if defined(NK_SAVES_TEST_SEAMS)
+/* The next start, and whether it says that a restore was cut off. */
+static bool homebrew_start_says_cut_off(void) {
+    PlayerApp *next = (PlayerApp *)calloc(1u, sizeof(*next));
+    assert(next);
+    player_app_init(next);
+    const bool said = strstr(next->library_notice, "only some of them are back") != NULL;
+    free(next);
+    return said;
+}
+#endif
+
 /* A homebrew program that came with saves in its folder, as one copied from a PSP does. `root` is the
    stick or the game's own folder. */
 static void homebrew_came_with_saves(PlayerApp *app, const char *root, const char *source,
@@ -36556,18 +36568,25 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
     homebrew_big_file(root, world, 1u, HOMEBREW_BIG);
 
     /* Two files, and the stop comes between them: the next start says once that only some of the saves are
-       back. It says nothing when none or all of them are. */
-    unsigned halves = 0u;
-    for (stop = 1u;; ++stop) {
+       back. It says nothing when none or all of them are. First the restore replaces both, then both
+       were gone (#6212). */
+    unsigned halves[2] = {0u, 0u};
+    for (unsigned gone = 0u, stop_at = 1u; gone < 2u; ++stop_at) {
         PlayerSavesWatch watch;   /* the Saves page's: with it the work notes its unfinished copy */
         char stamp[16];
-        assert(stop < 20u);
+        assert(stop_at < 20u);
         memset(&watch, 0, sizeof(watch));
-        snprintf(stamp, sizeof(stamp), "20261229-12%02u00", stop);
+        snprintf(stamp, sizeof(stamp), "20261229-1%u%02u00", 2u + gone, stop_at);
         stick_test_file(root, save, "new game");
         stick_test_file(root, small, "changed");
+        if (gone) {
+            stick_test_path(path, sizeof(path), root, save);
+            assert(nk_remove_utf8(path) == 0);
+            stick_test_path(path, sizeof(path), root, small);
+            assert(nk_remove_utf8(path) == 0);
+        }
         app->saves_watch = &watch;
-        player_saves_test_stop_at_rename(stop);
+        player_saves_test_stop_at_rename(stop_at);
         player_saves_test_fail_removes_from(1u);   /* nothing is tidied up after a stop */
         result = player_app_restore_saves(app, game, first, stamp, kept, sizeof(kept), error,
                                           sizeof(error));
@@ -36576,29 +36595,23 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
         app->saves_watch = NULL;
         if (result == PLAYER_SAVES_DONE) {
             /* All of them are back, and only the empty copy is left. */
-            PlayerApp *next = (PlayerApp *)calloc(1u, sizeof(*next));
-            assert(next);
-            player_app_init(next);
-            assert(strstr(next->library_notice, "only some of them are back") == NULL);
-            free(next);
-            break;
+            assert(!homebrew_start_says_cut_off());
+            ++gone;
+            stop_at = 0u;
+            continue;
         }
         for (unsigned start = 0u; start < 2u; ++start) {
-            PlayerApp *next = (PlayerApp *)calloc(1u, sizeof(*next));
-            assert(next);
-            player_app_init(next);
-            const bool said = strstr(next->library_notice, "only some of them are back") != NULL;
+            const bool said = homebrew_start_says_cut_off();
             const bool one_back = stick_test_has_text(root, save, "100 hours");
             const bool other_back = stick_test_has_text(root, small, "DATA00.BIN");
             if (said != (start == 0u && one_back != other_back))
-                fprintf(stderr, "stop %u, start %u: %d and %d, notice \"%s\"\n", stop, start, one_back,
-                        other_back, next->library_notice);
-            free(next);
+                fprintf(stderr, "gone %u, stop %u, start %u: %d and %d, said %d\n", gone, stop_at, start,
+                        one_back, other_back, said);
             assert(said == (start == 0u && one_back != other_back));
-            halves += said;
+            halves[gone] += said;
         }
     }
-    assert(halves > 0u);
+    assert(halves[0] > 0u && halves[1] > 0u);
 #else
     homebrew_big_file(root, world, 1u, HOMEBREW_BIG);
     stick_test_file(root, small, "DATA00.BIN");
@@ -36618,6 +36631,24 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
                                     sizeof(error)) == PLAYER_SAVES_DONE);
     assert(strcmp(error, expected) == 0 && stick_test_has_text(root, savedata, "a save of its own"));
     assert(stick_test_has_text(root, played, "played again") && stick_test_missing(kept, "PSP/GAME"));
+#if defined(NK_SAVES_TEST_SEAMS)
+    /* Once more, and its copy, which still has the files that stay out, can't be removed at the end. The
+       restore was not cut off, and the next start doesn't say so. */
+    {
+        PlayerSavesWatch watch;
+        memset(&watch, 0, sizeof(watch));
+        stick_test_file(root, savedata, "changed");
+        app->saves_watch = &watch;
+        player_saves_test_fail_removes_from(1u);
+        result = player_app_restore_saves(app, game, second, "20261229-100510", kept, sizeof(kept), error,
+                                          sizeof(error));
+        player_saves_test_fail_removes_from(0u);
+        app->saves_watch = NULL;
+        assert(result == PLAYER_SAVES_DONE && strcmp(error, expected) == 0);
+        assert(stick_test_has_text(root, savedata, "a save of its own"));
+        assert(!homebrew_start_says_cut_off());
+    }
+#endif
     assert(stick_test_has_text(path, "A.SAV", "in a folder") && nk_platform_remove_tree(path, NULL));
     stick_test_file(root, save, "100 hours");
 
@@ -36660,6 +36691,20 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
     assert(error[0] == '\0' && stick_test_zip_text(second, save, "changed too"));
     assert(stick_test_zip_count(second, "PSP/GAME/COOL/DATA") == 0u);
     assert(stick_test_zip_count(first, "PSP/GAME/COOL/DATA") == HOMEBREW_SMALL_FILES);
+    /* Too many for a backup: the program's folder stays out of it, and a restore of the other save leaves
+       the folder alone. Failing before: the save that came with the program replaced the player's. */
+    stick_test_many_files(root, "PSP/GAME/COOL/many", NK_ZIP_MAX_ENTRIES - 30u, 40u);
+    stick_test_file(root, savedata, "a save of its own");
+    assert(player_app_back_up_saves(app, game, "20261229-100910", PLAYER_SAVE_BACKUP_MANUAL, second,
+                                    sizeof(second), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(strstr(error, "PSP/GAME/COOL") != NULL && stick_test_zip_count(second, "PSP/GAME") == 0u);
+    assert(stick_test_zip_text(second, savedata, "a save of its own"));
+    stick_test_file(root, savedata, "changed");
+    kept[0] = '\0';
+    assert(player_app_restore_saves(app, game, second, "20261229-100920", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(error[0] == '\0' && stick_test_has_text(root, savedata, "a save of its own"));
+    assert(stick_test_has_text(root, save, "changed too") && stick_test_missing(kept, "PSP/GAME"));
     stick_test_path(path, sizeof(path), root, "PSP/GAME/COOL/many");
     assert(nk_platform_remove_tree(path, NULL));
 #endif

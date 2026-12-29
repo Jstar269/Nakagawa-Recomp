@@ -3357,7 +3357,12 @@ static long s_packed_flush_fails;
 
 static bool packed_flush(FILE *file) {
     if (ftell(file) != s_packed_flush_fails) return nk_platform_sync_file(file);
+    /* As a full disk fails nk_platform_sync_file. */
+#if defined(_WIN32) || defined(_WIN64)
+    nk_platform_set_last_os_error(ERROR_DISK_FULL);
+#else
     errno = ENOSPC;
+#endif
     return false;
 }
 

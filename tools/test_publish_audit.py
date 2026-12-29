@@ -65,12 +65,17 @@ class ReleaseArtifactTests(unittest.TestCase):
         sums = "".join(f"{self._digest(files[name])}  {name}\n" for name in sorted(files))
         return {**files, "SHA256SUMS.txt": sums.encode()}
 
+    @staticmethod
+    def _entry(name: str) -> zipfile.ZipInfo:
+        """An entry in the form the release packer gives it."""
+        return stage_install._zip_info(name, (2026, 1, 2, 3, 4, 6), directory=name.endswith("/"))
+
     def _zip(self, files: dict[str, bytes]) -> Path:
         out = self.root / "package.zip"
         with zipfile.ZipFile(out, "w") as archive:
-            archive.writestr("bin/empty/", b"")
+            archive.writestr(self._entry("bin/empty/"), b"")
             for name, data in files.items():
-                archive.writestr(name, data)
+                archive.writestr(self._entry(name), data)
         return out
 
     def _audit(self, artifact: Path) -> tuple[int, str]:
@@ -298,12 +303,12 @@ class ReleaseArtifactTests(unittest.TestCase):
                 or name in ("source/README.md", "prereqs/installed.json")}
         for pack, prefix in publish_audit.ARTIFACT_PACKS.items():
             packed = io.BytesIO()
-            with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+            with zipfile.ZipFile(packed, "w") as archive:
                 for name, data in files.items():
                     if name.startswith(prefix) and name not in held:
-                        archive.writestr(name, data)
+                        archive.writestr(self._entry(name), data)
                 for name, data in (inner or {}).get(pack, {}).items():
-                    archive.writestr(name, data)
+                    archive.writestr(self._entry(name), data)
             held[pack] = packed.getvalue()
         source = self.root / "identity"
         for name, data in self.members.items():
@@ -430,10 +435,20 @@ class ReleaseArtifactTests(unittest.TestCase):
         changed[at:at] = hidden
         return bytes(changed)
 
-    def test_an_inner_archive_holds_nothing_but_its_entries(self):
+    def _changed(self, files: dict[str, bytes], pack: str, changed: bytes) -> Path:
+        """The release ZIP with ``changed`` as its inner archive ``pack``, or as itself."""
+        if pack != "the ZIP":
+            return self._packed_zip(files, change={pack: changed})
+        whole = self.root / "changed.zip"
+        whole.write_bytes(changed)
+        return whole
+
+    def test_a_zip_holds_nothing_but_its_entries(self):
         files = self._packed_reference()
-        with zipfile.ZipFile(self._packed_zip(files)) as archive:
+        whole = self._packed_zip(files)
+        with zipfile.ZipFile(whole) as archive:
             packs = {name: archive.read(name) for name in publish_audit.ARTIFACT_PACKS}
+        packs["the ZIP"] = whole.read_bytes()
         hidden = bytes(14000)
         for pack, data in packs.items():
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -451,8 +466,43 @@ class ReleaseArtifactTests(unittest.TestCase):
                     # Its files still read whole, so only the archive's own bytes can tell.
                     with zipfile.ZipFile(io.BytesIO(changed)) as archive:
                         self.assertIsNone(archive.testzip())
-                    self.assertEqual(self._refused(self._packed_zip(files, change={pack: changed})),
-                                     f"artifact audit: FAIL: ARTIFACT_PACK_BYTES: {pack} {problem}\n")
+                    self.assertEqual(self._refused(self._changed(files, pack, changed)),
+                                     f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: {pack} {problem}\n")
+
+    def test_every_header_byte_of_a_zip_is_the_packers(self):
+        """Failing-before: both readers of the files skip most of these fields, so foreign bytes passed there. And
+        where only an entry's first header was changed, the audit passed an archive that the launcher refuses."""
+        files = self._packed_reference()
+        whole = self._packed_zip(files)
+        with zipfile.ZipFile(whole) as archive:
+            source = archive.read("source.zip")
+        for pack, data in (("source.zip", source), ("the ZIP", whole.read_bytes())):
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                publish_audit._artifact_check_zip_bytes(pack, data, archive)
+                first, second, last = *archive.infolist()[:2], archive.infolist()[-1]
+            directory, = struct.unpack_from("<I", data, len(data) - 6)
+            for where, start, size in (
+                    ("the first header", first.header_offset, 30), ("the last header", last.header_offset, 30),
+                    ("the first record", directory, 46), ("the last record", data.rindex(b"PK\x01\x02"), 46),
+                    ("the end record", len(data) - 22, 22)):
+                for at in range(start, start + size):
+                    changed = bytearray(data)
+                    changed[at] ^= 1
+                    # What audit_artifact turns into a refusal.
+                    with self.subTest(pack=pack, where=where, byte=at - start), \
+                            self.assertRaises((publish_audit.ArtifactAuditError, zipfile.BadZipFile, RuntimeError)), \
+                            zipfile.ZipFile(io.BytesIO(changed)) as archive:
+                        publish_audit._artifact_check_zip_bytes(pack, bytes(changed), archive)
+            for where, at, problem in (
+                    ("a date", first.header_offset + 10, f"gives {second.filename} a header the packer does not write"),
+                    ("a CRC-32 in the first header only", last.header_offset + 14,
+                     f"gives {last.filename} a directory record that does not fit it"),
+                    ("the end record's count", len(data) - 14, "has an end record that does not fit it")):
+                with self.subTest(pack=pack, where=where):
+                    changed = bytearray(data)
+                    changed[at] ^= 1
+                    self.assertEqual(self._refused(self._changed(files, pack, bytes(changed))),
+                                     f"artifact audit: FAIL: ARTIFACT_ZIP_BYTES: {pack} {problem}\n")
 
     def test_the_archives_of_the_release_packer_pass(self):
         self.members.update({"source/src/rt/\u00e9t\u00e9.c": b"int accent;\n", "source/src/rt/empty.h": b"",

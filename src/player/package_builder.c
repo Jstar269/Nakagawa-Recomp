@@ -3753,7 +3753,11 @@ static void unpack_sync_file(void *ctx, size_t slot) {
     FILE *file = job->unsynced[slot];
     nk_platform_clear_stream_error();
     bool synced = package_builder_unpack_flush(file);
-    if (!synced) job->sync_errors[slot] = nk_platform_last_stream_error();
+    if (!synced) {
+        /* Windows gives the reason of a refused flush as its own last error, never in errno. */
+        const int error = nk_platform_last_stream_error();
+        job->sync_errors[slot] = error ? error : nk_platform_last_os_error();
+    }
     if (fclose(file) != 0 && synced) {
         job->sync_errors[slot] = nk_platform_last_stream_error();
         synced = false;

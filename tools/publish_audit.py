@@ -2052,19 +2052,26 @@ def _artifact_build_identity(members: Iterable[ArtifactMember]) -> tuple[str, ..
         return identity
 
 
-def _artifact_check_pack_bytes(name: str, data: bytes, archive: zipfile.ZipFile) -> None:
-    """Refuse an inner archive that holds anything but its entries: no byte of it may go unread (#4266).
+#: The attributes in a directory record of the release ZIP and of the archives in it (stage_install._zip_info).
+_ARTIFACT_ZIP_FILE = (stat.S_IFREG | 0o644) << 16
+_ARTIFACT_ZIP_FOLDER = (stat.S_IFDIR | 0o755) << 16 | 0x10
+
+
+def _artifact_check_zip_bytes(name: str, data: bytes, archive: zipfile.ZipFile) -> None:
+    """Refuse a ZIP that holds anything but its entries: no byte of it may go unread (#4266).
 
     ``data`` must be, without a gap, each entry's local header, name and packed bytes, then each entry's directory
-    record and name, then the end record. So it has no extra field, no comment and nothing before, between or after
-    these, and each packed stream ends where its entry does.
+    record and name, then the end record, all in the one form the release packer writes. So it has no extra field, no
+    comment, nothing before, between or after these and one date for every entry, each packed stream ends where its
+    entry does, and an entry's two headers agree (the launcher unpacks no archive where they don't).
     """
     def refuse(problem: str) -> NoReturn:
-        raise ArtifactAuditError(f"ARTIFACT_PACK_BYTES: {name} {problem}")
+        raise ArtifactAuditError(f"ARTIFACT_ZIP_BYTES: {name} {problem}")
 
     if archive.comment:
         refuse("has an archive comment")
-    position = directory = 0
+    position = 0
+    records: list[tuple[str, bytes]] = []
     for info in archive.infolist():
         entry = info.orig_filename
         length = len(entry.encode("utf-8" if info.flag_bits & 0x800 else "cp437"))
@@ -2072,12 +2079,18 @@ def _artifact_check_pack_bytes(name: str, data: bytes, archive: zipfile.ZipFile)
             refuse(f"gives {entry} a comment")
         if info.header_offset != position:
             refuse(f"holds other bytes before {entry}")
+        header = data[position:position + 30]
         # The local header ends with the lengths of its name and of its extra field.
-        if info.extra or data[position + 26:position + 30] != struct.pack("<HH", length, 0):
+        if info.extra or header[26:] != struct.pack("<HH", length, 0):
             refuse(f"gives {entry} an extra field")
+        # Version 2.0, no flag but the one for a UTF-8 name, and the date of the first entry.
+        if header[:8] != struct.pack("<4s2H", b"PK\3\4", 20, info.flag_bits & 0x800) or header[10:14] != data[10:14]:
+            refuse(f"gives {entry} a header the packer does not write")
         start = position + 30 + length
+        records.append((entry, struct.pack("<4s2B", b"PK\1\2", 20, 3) + header[4:] + struct.pack(
+            "<3H2L", 0, 0, 0, _ARTIFACT_ZIP_FOLDER if info.is_dir() else _ARTIFACT_ZIP_FILE, position) +
+            data[position + 30:start]))
         position = start + info.compress_size
-        directory += 46 + length
         packed = data[start:position]
         if info.compress_type == zipfile.ZIP_STORED:
             whole = info.compress_size == info.file_size
@@ -2087,8 +2100,16 @@ def _artifact_check_pack_bytes(name: str, data: bytes, archive: zipfile.ZipFile)
             whole = inflate.eof and not inflate.unused_data
         if not whole:
             refuse(f"holds other bytes in the packed data of {entry}")
-    if len(data) != position + directory + 22:
+    end = position + sum(len(record) for _, record in records)
+    if len(data) != end + 22:
         refuse("holds other bytes after its entries")
+    at = position
+    for entry, record in records:
+        if data[at:at + len(record)] != record:
+            refuse(f"gives {entry} a directory record that does not fit it")
+        at += len(record)
+    if data[end:] != struct.pack("<4s4H2LH", b"PK\5\6", 0, 0, len(records), len(records), end - position, position, 0):
+        refuse("has an end record that does not fit it")
 
 
 def _audit_packed_members(members: Iterable[ArtifactMember], reference: ArtifactReference) -> None:
@@ -2114,7 +2135,7 @@ def _audit_packed_members(members: Iterable[ArtifactMember], reference: Artifact
     files = {name: pin for name, pin in reference.files.items() if name != ARTIFACT_SUMS}
     for name, folder in ARTIFACT_PACKS.items():
         archive = zipfile.ZipFile(io.BytesIO(own[name]))
-        _artifact_check_pack_bytes(name, own[name], archive)
+        _artifact_check_zip_bytes(name, own[name], archive)
         for member in _artifact_zip_members(archive):
             if member.open_bytes is None or not member.path.startswith(folder):
                 raise ArtifactAuditError(f"ARTIFACT_PACK_MEMBER: {name} holds {member.path}, not a file of {folder}")
@@ -2159,6 +2180,7 @@ def audit_artifact(path: Path, reference: ArtifactReference, *, tar_root: str | 
         else:
             with zipfile.ZipFile(path) as archive:
                 _audit_artifact_layout(_artifact_zip_members(archive), reference)
+                _artifact_check_zip_bytes("the ZIP", path.read_bytes(), archive)
     except (OSError, zipfile.BadZipFile, tarfile.TarError, zlib.error, EOFError, RuntimeError,
             UnicodeDecodeError) as exc:
         raise ArtifactAuditError(f"ARTIFACT_UNREADABLE: {exc}") from exc
