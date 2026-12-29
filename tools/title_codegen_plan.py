@@ -1003,13 +1003,7 @@ def _span_environment(manifest: dict[str, Any]) -> dict[str, str]:
     executable = manifest["executable"]
     base = executable["base"]
     spans = executable["extra_executable_spans"]
-    if len(spans) > 1:
-        raise TitleCodegenPlanError(
-            "the current analyzer accepts at most one explicit extra executable span"
-        )
-    rendered = ""
-    if spans:
-        rendered = f"{_hex(spans[0]['start'])},{_hex(spans[0]['end'])}"
+    rendered = ":".join(f"{_hex(span['start'])},{_hex(span['end'])}" for span in spans)
     return {
         "GAME_BASE": _hex(base),
         "GAME_ENTRY": _hex(executable["entry"]),
@@ -2442,6 +2436,7 @@ def _cache_key_for_build(
     code_hook_package_path: Path | None = None,
     staged_symbol_map: Path | None = None,
     target: str = "host",
+    stock_digest: str | None = None,
 ) -> tuple[PackageCacheKey, dict[str, Any], dict[str, str]]:
     # Imported lazily: planning (--manager-plan) must not depend on the package cache.
     if TYPE_CHECKING:
@@ -2462,6 +2457,8 @@ def _cache_key_for_build(
         "analyzer": package_cache.analyzer_sources_sha256(ROOT),
         "codegen": package_cache.sha256_file(ROOT / "tools" / "codegen.py"),
     }
+    if stock_digest:
+        options["cheat_stock_sha256"] = stock_digest
     options["planner_sha256"] = tool_digests["planner"]
     key = package_cache.build_cache_key(
         input_hashes=input_hashes,
@@ -2584,12 +2581,80 @@ def package_image_name(executable_name: str) -> str:
     return f"{Path(executable_name).stem}_image.bin"
 
 
+def _patch_code(path: Path, patch: Path, executable: dict, stage: Path) -> tuple[Path, str]:
+    """One private CWCheat entry. Check every guard against the untouched image."""
+    import analyze
+
+    def refusal(reason: str) -> PackageRouteError:
+        return PackageRouteError("PACKAGE_CHEAT_REFUSED", reason)
+
+    base = executable["base"]
+    elf = analyze.Elf(path, base)
+    digest = hashlib.sha256(elf.data).hexdigest()
+    with patch.open("rb") as source:
+        text = source.read(64 * 1024 * 1024 + 1)
+    if len(text) > 64 * 1024 * 1024:
+        raise refusal("patch exceeds 64 MiB")
+    if text.count(b"\n") > 262144 or b"\0" in text:
+        raise refusal("too many lines or invalid patch text")
+    lines = text.decode("utf-8-sig").splitlines()
+    if not lines or lines[0] != f"# sha256 {digest}":
+        raise refusal("stock executable digest mismatch")
+    spans = [(s["start"], s["end"]) for s in executable["extra_executable_spans"]]
+    ranges = analyze.exec_ranges(elf, spans)
+    data = bytearray(elf.data)
+    writes: dict[int, int] = {}
+    name = ""
+    for number, line in enumerate(lines[1:], 2):
+        line = line.strip()
+        if not line or line.startswith(("#", "//")):
+            continue
+        if not name and line.startswith("_C1 "):
+            name = line[4:].strip()
+            continue
+        where = f"{name or 'patch'}, line {number}"
+        match = re.fullmatch(r"_L\s+0x([2Cc])([0-9A-Fa-f]{7})\s+0x([0-9A-Fa-f]{8})", line)
+        if not name or not match:
+            raise refusal(f"{where}: unsupported patch line")
+        kind, offset, value = match.groups()
+        addr = 0x08800000 + int(offset, 16)
+        if addr >= 0x0C000000:
+            raise refusal(f"{where}: outside user memory")
+        if not base and elf.reloc is not None:
+            addr -= 0x08804000
+        if addr % 4 or not any(lo <= addr and addr + 4 <= hi for lo, hi in ranges):
+            raise refusal(f"{where}: not an aligned code word")
+        offsets = [s["off"] + addr - s["vaddr"] for s in elf.segments if s["type"] == 1
+                   and s["vaddr"] <= addr and addr + 4 <= s["vaddr"] + s["filesz"]]
+        if len(offsets) != 1:
+            raise refusal(f"{where}: code word has no unique file location")
+        word = int(value, 16)
+        if kind != "2":
+            if elf.read_mapped_span(addr, 4) != word.to_bytes(4, "little"):
+                raise refusal(f"{where}: stock word mismatch")
+        else:
+            if addr in writes or (elf.reloc and addr in elf.reloc.relocated):
+                raise refusal(f"{where}: repeated or relocated write")
+            writes[addr] = word
+            data[offsets[0]:offsets[0] + 4] = word.to_bytes(4, "little")
+    if not writes or data == elf.data:
+        raise refusal("no code change")
+    changed = analyze.Elf(data, base)
+    for addr, word in writes.items():
+        if changed.read_mapped_span(addr, 4) != word.to_bytes(4, "little"):
+            raise refusal("patched word changed during loading")
+    target = stage / "patched.elf"
+    target.write_bytes(data)
+    return target, digest
+
+
 def build_package(
     manifest: dict[str, Any],
     *,
     manifest_path: Path,
     game_elf: Path,
     output_dir: Path,
+    cheat_patch: Path | None = None,
     game_name: str | None = None,
     module_dir: Path | None = None,
     psp_header: Path | None = None,
@@ -2704,14 +2769,17 @@ def build_package(
     output_dir = _absolute_path(output_dir, "output-dir", make_safe=False)
     _ensure_private_identity_output(normalized, output_dir)
     _ensure_untracked_output(output_dir)
-    if aot_stage and (output_dir.is_symlink() or (output_dir.exists() and (
+    if cheat_patch and (enhancement_package_path or title_input_identity_file or reuse_aot_from
+                        or reuse_aot_stage or target != "host"):
+        raise PackageRouteError("PACKAGE_CHEAT_REFUSED", "use a fresh standalone host build")
+    if (aot_stage or cheat_patch) and (output_dir.is_symlink() or (output_dir.exists() and (
         not output_dir.is_dir() or any(output_dir.iterdir())
     ))):
         # Generation never removes a chunk it did not write, so a stage recorded over
         # an earlier one would record that run's leftovers as its own output.
         raise PackageRouteError(
             "PACKAGE_OUTPUT_CONFLICT",
-            "a generated-code stage needs an empty dedicated output directory",
+            "a generated-code stage or cheat variant needs an empty dedicated output directory",
         )
     output_rendered = output_dir.as_posix()
     # On Windows a folder above it gets another name (plain_names).
@@ -2765,6 +2833,16 @@ def build_package(
         game_elf = _stage_for_make(game_elf, stage_dir, "executable ELF")
         if psp_header is not None:
             psp_header = _stage_for_make(psp_header, stage_dir, "PSP header")
+        stock_digest = None
+        if cheat_patch:
+            build_workspace.parent.mkdir(parents=True, exist_ok=True)
+            ace_stage_dir = Path(tempfile.mkdtemp(prefix=".cheat-", dir=build_workspace.parent))
+            own_ace_stage = os.path.realpath(ace_stage_dir)
+            try:
+                game_elf, stock_digest = _patch_code(
+                    game_elf, cheat_patch, normalized["executable"], ace_stage_dir)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise PackageRouteError("PACKAGE_CHEAT_REFUSED", str(exc)) from exc
         if enhancement_package_path is not None:
             try:
                 explicit_symbol_map = package_cache.explicit_symbol_map_path(os.environ)
@@ -2973,6 +3051,7 @@ def build_package(
                 enhancement_package_path=enhancement_package_path,
                 code_hook_package_path=code_hook_package_path,
                 staged_symbol_map=staged_symbol_map,
+                stock_digest=stock_digest,
                 target=target,
             )
         except package_cache.CodeCaptureCacheError as exc:
@@ -3019,6 +3098,8 @@ def build_package(
         build_environment = nk_powershell.powershell_env(os.environ)
         _make_safe_shared_root(build_environment, shared_cleanup, data_root)
         codegen_user_args = user_codegen_args
+        if stock_digest:
+            codegen_user_args = f"{codegen_user_args} --cheat-variant".strip()
         # The AOT cache key already binds this independently verified title input identity.
         if title_input_identity_file is not None:
             disc = title_input_identity["disc"]
@@ -3076,6 +3157,8 @@ def build_package(
             build_environment, package_cache.SHARED_LIBRARY_CACHE_DIR_ENV
         )
         make_overrides: tuple[str, ...] = ()
+        if stock_digest:
+            make_overrides = (f"CODEGEN_USER_ARGS={codegen_user_args}", f"GAME_ELF={game_elf.as_posix()}")
         if staged_symbol_map is not None:
             snapshot = staged_symbol_map.as_posix()
             # Use the final argument string after the package has added its own options.
@@ -3366,6 +3449,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--game-name")
     parser.add_argument("--game-elf", type=Path)
+    parser.add_argument("--cheat-patch", type=Path, help="private CWCheat code patch for --package")
     parser.add_argument("--build-dir", type=Path)
     parser.add_argument("--package", action="store_true", help="build and describe a runnable AOT package")
     parser.add_argument("--output-dir", type=Path, help="dedicated untracked package/build directory")
@@ -3426,6 +3510,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--funcs-per-chunk", type=int, default=2000)
     parser.add_argument("--python-command", default="python")
     args = parser.parse_args(argv)
+    if args.cheat_patch and not args.package:
+        parser.error("--cheat-patch requires --package")
     try:
         manifest = title_manifest.load_manifest(args.manifest)
     except (OSError, ValueError) as exc:
@@ -3447,6 +3533,7 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error(f"--package requires {', '.join(missing)}")
             build_package(
                 manifest,
+                cheat_patch=args.cheat_patch,
                 manifest_path=args.manifest,
                 game_elf=args.game_elf,
                 output_dir=args.output_dir,

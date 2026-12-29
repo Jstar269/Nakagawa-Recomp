@@ -43,6 +43,7 @@
 #include "nk_platform.h"
 
 #if defined(__ANDROID__)
+#include "../rt/iso.h"
 #include <SDL3/SDL_system.h>   /* SDL_GetAndroidJNIEnv */
 #else
 /* This file is also built on Linux, without SDL, by its host test (tools/test_android_build.py),
@@ -239,5 +240,9 @@ __attribute__((visibility("default"))) int nk_android_title_main(int argc, char 
     (void)nk_platform_host_startup("nakagawa-title");
     if (!imported) report_failed_import();
     set_perf_counters_default();
+#if defined(__ANDROID__)
+    /* Open the document on SDL's Java thread before a guest coroutine can ask for it. */
+    if (nk_disc_document(getenv("PSP_ISO")) && iso_init() != 0) __wrap_exit(1);
+#endif
     __wrap_exit(main(argc, argv));
 }

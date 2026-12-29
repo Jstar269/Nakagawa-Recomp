@@ -20,6 +20,8 @@
 /* The emulated bus clock in MHz: the boot clock until scePowerSetClockFrequency changes it.
  * The GE runs on this clock (issue #1296, CASE=ge-timing). */
 uint32_t sr_power_bus_clock_mhz(void);
+/* The emulated CPU clock in MHz, by the same calls. */
+uint32_t sr_power_cpu_clock_mhz(void);
 
 uint32_t h_PowerGetBatteryLifePercent(CpuState *s);
 uint32_t h_PowerIsBatteryCharging(CpuState *s);

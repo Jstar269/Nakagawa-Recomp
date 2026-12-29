@@ -2553,7 +2553,7 @@ static void cell_readout_smooth(void) {
     w = window(26u, 52u);
     w.smooth = 1;
     ace_readout_judge(&w, &v);
-    CHECK(strcmp(v.text, "\xE2\x96\xB2 86%  26 FPS  PC LIMITED  SMOOTH OFF") == 0,
+    CHECK(strcmp(v.text, "\xE2\x96\xB2 86%  26 FPS  DEVICE LIMITED  SMOOTH OFF") == 0,
           "PC limited: '%s'", v.text);
     /* Part of a second engaged: the count is what reached the screen. */
     w = window(30, 60u);
@@ -2676,7 +2676,7 @@ static void cell_readout(void) {
     w.display_vblanks = 42u;
     ace_readout_judge(&w, &v);
     CHECK(v.pc_limited && v.speed_pct == 70 &&
-          strcmp(v.text, "\xE2\x96\xB2 70%  20 FPS  PC LIMITED") == 0,
+          strcmp(v.text, "\xE2\x96\xB2 70%  20 FPS  DEVICE LIMITED") == 0,
           "delay on the display clock with the same game FPS: '%s'", v.text);
     w.display_clock_valid = 0;
     ace_readout_judge(&w, &v);
@@ -2730,19 +2730,8 @@ static void cell_readout_gpu_limited(void) {
     w.gpu_wait_ns = behind - 1u;
     ace_readout_judge(&w, &v);
     CHECK(v.pc_limited && !v.gpu_limited &&
-          strcmp(v.text, "\xE2\x96\xB2 70%  20 FPS  PC LIMITED") == 0,
-          "waits one nanosecond short leave PC LIMITED: '%s'", v.text);
-    /* Android is no PC. MUTANT: the word ignores the host. */
-    ace_set_host_device(1);
-    ace_readout_judge(&w, &v);
-    CHECK(v.pc_limited && !v.gpu_limited &&
           strcmp(v.text, "\xE2\x96\xB2 70%  20 FPS  DEVICE LIMITED") == 0,
-          "a host that is no PC reads DEVICE LIMITED: '%s'", v.text);
-    w.gpu_wait_ns = behind;
-    ace_readout_judge(&w, &v);
-    CHECK(strcmp(v.text, "\xE2\x96\xB2 70%  20 FPS  GPU LIMITED") == 0,
-          "GPU LIMITED is the same on every host: '%s'", v.text);
-    ace_set_host_device(0);
+          "waits one nanosecond short leave DEVICE LIMITED: '%s'", v.text);
 
     w.display_vblanks = 60u;
     w.gpu_wait_ns = 600000000ull;
@@ -2754,7 +2743,7 @@ static void cell_readout_gpu_limited(void) {
 /* The feed: ace_note_gpu_wait reaches the window ace_flip judges, and the report counts the second
  * among both gpu_limited_seconds and pc_limited_seconds. With Enhanced off it counts nothing.
  *
- * MUTANT: ace_note_gpu_wait adds nothing -- the slow second reads PC LIMITED and the report 0.
+ * MUTANT: ace_note_gpu_wait adds nothing -- the slow second reads DEVICE LIMITED and the report 0.
  * MUTANT: the window keeps its GPU waits after it is judged -- the on-time second after it,
  *   with no waits of its own, still carries 300 ms and the counter grows on. */
 /* The number the report gives `key` ("key": N), or -1 when the key is not there. */
@@ -2823,7 +2812,7 @@ static void cell_readout_gpu_feed(void) {
 static void cell_limited_seconds_cover_long_windows(void) {
     static const struct { uint64_t window_ns, gpu_wait_ns; long long gpu, pc; const char *what; } want[] = {
         { 3000000000ull, 3000000000ull, 3, 3, "one GPU LIMITED window of three seconds" },
-        { 3000000000ull, 0ull, 3, 6, "then one PC LIMITED window of three seconds" },
+        { 3000000000ull, 0ull, 3, 6, "then one DEVICE LIMITED window of three seconds" },
         { 1400000000ull, 0ull, 3, 7, "then one of 1.4 seconds (7.4 in all)" },
         { 1200000000ull, 1200000000ull, 4, 9, "then a GPU LIMITED one of 1.2 seconds (4.2 and 8.6)" },
     };
@@ -2896,7 +2885,7 @@ static void cell_fast_forward(void) {
     CHECK(ace_readout_view(&v) && strcmp(v.text, "100%  30 FPS") == 0,
           "a full second at normal speed brings the readout back: '%s'", v.text);
     CHECK(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"pc_limited_seconds\": 0\n"),
-          "fast forward adds no PC LIMITED second to the report:\n%s", json);
+          "fast forward adds no DEVICE LIMITED second to the report:\n%s", json);
 }
 
 /* Smooth motion under fast forward (ENHANCEMENT_CONTRACT 10.6, 10.15): no in-between is made
@@ -3105,36 +3094,38 @@ static void cell_captions(void) {
     static const char *const want[14] = {NULL, NULL, "One line", "One line", "One line", "Two\nlines \\ \xc3\xa9",
                                          NULL, NULL, NULL, "Last", "Last", "Last", "Last", NULL};
     static const uint32_t starts[14] = {0, 0, 1, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0};
-    uint64_t now = 1000u;
+    uint64_t held = 0;
     for (int run = 0; run < 2; run++) {
         ace_captions_movie(0x100u, a);
         for (uint32_t i = 0; i < 14u; i++) {
             const uint32_t started = ace_captions_picture(0x100u, &picture);
-            const char *words = ace_captions_words(now += 33000000u);
+            const char *words = ace_captions_words(ace_captions_current(0x100u));
             CHECK(started == starts[i] && picture == i, "picture %u starts cue %u, want %u", (unsigned)picture,
                   (unsigned)started, (unsigned)starts[i]);
             CHECK(want[i] ? words && strcmp(words, want[i]) == 0 : !words, "picture %u shows \"%s\"", (unsigned)i,
                   words ? words : "nothing");
-            if (i == 3u) {
-                /* The game stops the movie here for a while: the words go, and come back with it. */
-                CHECK(ace_captions_words(now + ACE_CAPTION_STALE_NS) &&
-                          !ace_captions_words(now + ACE_CAPTION_STALE_NS + 1u), "a stopped movie loses its caption");
-            }
+            if (i == 3u) held = ace_captions_current(0x100u);
         }
+        const char *paused = ace_captions_words(held);
+        CHECK(paused && !strcmp(paused, "One line"), "a paused movie keeps its caption");
     }
     /* Its decoder starts over: the pictures are counted from 0 again. */
     ace_captions_rewind(0x100u);
+    CHECK(!ace_captions_words(held), "rewind clears the held picture");
     CHECK(ace_captions_picture(0x100u, &picture) == 0u && picture == 0u, "a rewound movie counts from 0");
     /* Another decoder, another movie; a movie the file does not name; a decoder that is gone. */
     ace_captions_movie(0x200u, b);
-    CHECK(ace_captions_picture(0x200u, NULL) == 4u && ace_captions_words(now), "the second movie has its own cues");
+    CHECK(ace_captions_picture(0x200u, NULL) == 4u, "the second movie has its own cues");
+    held = ace_captions_current(0x200u);
+    CHECK(ace_captions_words(held), "the second movie shows its cue");
     ace_captions_forget(0x200u);
-    CHECK(!ace_captions_words(now) && ace_captions_picture(0x200u, NULL) == 0u, "a closed decoder shows nothing");
+    CHECK(!ace_captions_words(held) && ace_captions_picture(0x200u, NULL) == 0u, "a closed decoder shows nothing");
     ace_captions_movie(0x100u, other);
-    CHECK(ace_captions_picture(0x100u, NULL) == 0u && !ace_captions_words(now), "an unnamed movie shows nothing");
+    CHECK(ace_captions_picture(0x100u, NULL) == 0u && !ace_captions_current(0x100u), "an unnamed movie shows nothing");
     CHECK(ace_captions_load(NULL, 0u, NULL, 0u) == 0 && !ace_captions_on(), "no file, no captions");
 
     /* The run's side: read only with captions=on, and a missing file turns the part off by name. */
+    CHECK(ace_captions_load(good, sizeof(good) - 1u, why, sizeof(why)), "previous run had captions");
     CHECK(ace_init_spec("off", NULL) == 0, "off");
     ace_captions_init("no-such-caption-file.txt");
     CHECK(!ace_captions_on(), "an authentic run reads no caption file");

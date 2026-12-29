@@ -329,6 +329,8 @@ Sdl3VkPresentPlan sdl3vk_present_plan_inset(int mode, int srcw, int srch, int dw
 /* The game window's cutout insets in a dw x dh image of it, as the last input poll read them
  * from Android; all zero on other hosts and before the first poll. */
 Sdl3VkInsets sdl3vk_present_inset(int dw, int dh);
+/* The live and frozen game picture, above the pad in Android portrait (#5862). */
+Sdl3VkPresentPlan sdl3vk_window_plan(int srcw, int srch, int dw, int dh);
 
 /* Whether the game window is made fullscreen (#4001), for the SR_FULLSCREEN value (Settings >
  * Fullscreen) and whether the host is Android. On a desktop the setting chooses: set and not 0
@@ -695,6 +697,8 @@ int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out);
 /* Whether fingers reach the game at all this run (Android, SR_TOUCH_PAD not off; read when the
  * window opens), so the pad may show. */
 int sdl3vk_touch_routed(void);
+/* Whether a finger's event waits for the next poll (#5861). Any thread may ask. */
+bool sdl3vk_touch_pending(void);
 /* SR_TOUCH_PAD (pure): 0 for "0" or "off" (any case), which turns the pad off, routing and
  * drawing both; 1 for anything else, unset included. */
 int sdl3vk_touch_pad_setting(const char *value);
@@ -749,11 +753,14 @@ int  sdl3vk_input_claimed(void);
  * and -1 when the renderer is terminal, as when the lost window surface it replaces first
  * cannot be replaced (#360), or until a lost device is made again (sdl3vk_device_restart). */
 int  sdl3vk_overlay_extent(int *w, int *h, int *rgba);
+#define SDL3VK_OVERLAY_BUSY 3
 /* Shows the overlay image. px (w*h pixels of `pitch` bytes per row, at the current extent)
  * replaces the uploaded image; NULL shows the last one again. These presents are not game
  * frames: no frame capture, perf count or HUD. Returns 1 when presented; 2 when the image must be
  * composed again (the extent changed, or a lost window surface was replaced with a new swapchain,
- * #360); 0 when the window was closed; -1 when nothing was shown: a presentation failure, or no
+ * #360); 0 when the window was closed; SDL3VK_OVERLAY_BUSY when the display or the GPU still holds
+ * what the picture needs, so nothing was shown and the same pixels are due again on a later pass
+ * (#5042: it never waits for them); -1 when nothing was shown: a presentation failure, or no
  * window surface now (the app in the background), which is not one. sdl3vk_renderer_terminal()
  * tells a failure the renderer cannot go on from. */
 int  sdl3vk_present_overlay(const void *px, int pitch);
@@ -770,7 +777,8 @@ int  sdl3vk_present_overlay_scaled(const void *px, int pitch, int w, int h);
  * (ONE / ONE_MINUS_SRC_ALPHA) at canvas size and then copies or linearly blits the composite to
  * the swapchain. Returns match sdl3vk_present_overlay: 1 presented, 2 compose/upload again
  * (extent/format/swapchain changed, canvas larger than extent, or a reused layer is missing),
- * 0 window closed, -1 failure or no window surface now. */
+ * SDL3VK_OVERLAY_BUSY both layers again later, 0 window closed, -1 failure or no window surface
+ * now. */
 int  sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
                                    const void *menu_px, int menu_pitch,
                                    int w, int h);

@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h> /* memcpy, memset: the SHA-256 below */
+#if defined(_WIN32) || defined(_WIN64)
+#include <io.h> /* _write: an event line in one write */
+#endif
 
 /* Shared file-open primitive also declared by nk_platform.h for platform callers. */
 FILE *nk_fopen_utf8(const char *path, const char *mode);
@@ -184,17 +187,8 @@ bool nk_run_log_line_is_mark(const char *line);
  * signal exists, nor when the output is not relayed. */
 void nk_shared_output_relay_prepare(void);
 
-/* Before a boot event written to a relayed stream (#3750): a line end, so the event starts a
-   line of its own even after output that did not end one (a game's text with no newline, or
-   another stream's partial flush). The launcher's reader takes only a line that starts with
-   BOOT_EVENT as an event, and a line too long for it as no line at all, so without this an
-   event after such output would be lost. The empty line it may leave is part of the log. */
-static inline void nk_shared_relayed_event_begin(FILE *stream) {
-    (void)fputc('\n', stream);
-}
-/* The same test for the runtime's own named-stop writers (recomp.c, hle.c,
- * hle_kernel_module.c, sched.c), which some selftests link without this file's definitions:
- * relayed, each writes its stop line to stderr instead of appending it to the file. */
+/* Keep the relay check and line writer here for runtime selftests that link the
+ * semantic stop writers without nk_shared_helpers.c. */
 static inline bool nk_shared_output_relayed_env(void) {
     const char *value = getenv(NK_OUTPUT_RELAY_ENV);
     return value && strcmp(value, NK_OUTPUT_RELAY_VERSION) == 0;
@@ -214,8 +208,79 @@ static inline bool nk_shared_output_relayed_env(void) {
  * silence: the line is then
  *   BOOT_EVENT phase=event_not_written reason=too_long bytes=<n> limit=1023 event=<its start>
  * (reason=format when the text cannot be formatted at all). */
-size_t nk_shared_event_line_format(char *out, size_t out_capacity, bool fresh_line,
-                                   uint64_t timestamp_ns, const char *format, va_list args);
+static inline size_t nk_shared_event_line_format(
+    char *out, size_t out_capacity, bool fresh_line,
+    uint64_t timestamp_ns, const char *format, va_list args) {
+    static const char prefix[] = "BOOT_EVENT ";
+    const size_t start = fresh_line ? 1u : 0u;
+    char stamp[32] = "";
+    va_list copy;
+    if (!out || out_capacity < NK_EVENT_LINE_BUFFER_BYTES) return 0u;
+    if (fresh_line) out[0] = '\n';
+    if (timestamp_ns != 0u) {
+        snprintf(stamp, sizeof(stamp), " t_ns=%llu", (unsigned long long)timestamp_ns);
+    }
+    va_copy(copy, args);
+    int length = vsnprintf(out + start, NK_EVENT_LINE_MAX + 1u, format, copy);
+    va_end(copy);
+    if (length < 0) {
+        length = snprintf(out + start, NK_EVENT_LINE_MAX + 1u,
+                          "BOOT_EVENT phase=event_not_written reason=format");
+    } else if ((size_t)length + strlen(stamp) > NK_EVENT_LINE_MAX) {
+        /* The start of the refused event says which one it was. Its own "BOOT_EVENT " is left
+           out, so no reader takes this line for the event it stands for. */
+        char head[NK_EVENT_LINE_HEAD_BYTES + 1u];
+        const char *text = out + start;
+        if (strncmp(text, prefix, sizeof(prefix) - 1u) == 0) text += sizeof(prefix) - 1u;
+        size_t kept = strcspn(text, "\r\n");
+        if (kept > NK_EVENT_LINE_HEAD_BYTES) kept = NK_EVENT_LINE_HEAD_BYTES;
+        memcpy(head, text, kept);
+        head[kept] = '\0';
+        length = snprintf(out + start, NK_EVENT_LINE_MAX + 1u,
+                          "BOOT_EVENT phase=event_not_written reason=too_long bytes=%llu "
+                          "limit=%u event=%s",
+                          (unsigned long long)((size_t)length + strlen(stamp)),
+                          (unsigned)NK_EVENT_LINE_MAX, head);
+    }
+    size_t used = start + (size_t)length;
+    memcpy(out + used, stamp, strlen(stamp));
+    used += strlen(stamp);
+    out[used++] = '\n';
+    out[used] = '\0';
+    return used;
+}
+
+/* One line, one write. What the stream still holds goes out first, so a buffered stream has
+   room for the whole line and its flush is one write too. The Windows C runtime sends the last
+   byte of an odd length, here the line end, on its own when the stream is unbuffered, and another
+   thread's output could land before it: there the line goes to the stream's descriptor, under the
+   stream's lock. A closed stream has no descriptor. */
+static inline void nk_shared_event_line_put(FILE *stream, const char *line, size_t length) {
+#if defined(_WIN32) || defined(_WIN64)
+    _lock_file(stream);
+    (void)fflush(stream);
+    if (_fileno(stream) >= 0) (void)_write(_fileno(stream), line, (unsigned)length);
+    _unlock_file(stream);
+#else
+    (void)fflush(stream);
+    (void)fwrite(line, 1u, length, stream);
+    (void)fflush(stream);
+#endif
+}
+
+static inline void nk_shared_event_write(FILE *stream, bool fresh_line, const char *format, ...) {
+    char line[NK_EVENT_LINE_BUFFER_BYTES];
+    va_list args;
+    va_start(args, format);
+    size_t length = nk_shared_event_line_format(line, sizeof(line), fresh_line, 0, format, args);
+    va_end(args);
+    if (length) nk_shared_event_line_put(stream, line, length);
+}
+
+static inline void nk_shared_relayed_stop(const char *boundary, unsigned issue) {
+    nk_shared_event_write(stderr, true,
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u", boundary, issue);
+}
 
 /* Writes the formatted line to stderr_stream and, when SR_BOOT_EVENT_FILE names a file and the
  * output is not relayed, also appends it to that file, each in one write, so no other thread's

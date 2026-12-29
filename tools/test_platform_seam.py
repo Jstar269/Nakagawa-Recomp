@@ -53,8 +53,8 @@ ALLOWLIST: Mapping[str, tuple[int, str]] = {
     "src/core/nk_adhoc_relay_client.c": (
         12, "ad hoc relay TCP client (#1139): non-blocking Winsock2 / POSIX socket seam"),
     "src/core/nk_platform.h": (
-        1, "declares the Win32-only data-base selector and drive-type mapping its unit tests "
-           "call"),
+        2, "declares the Win32-only data-base selector and drive-type mapping its unit tests "
+           "call, and the picked disc image that only Android has (#5867)"),
     "src/core/nk_decrypt_main.c": (
         3, "the decrypt tool links no platform layer: its own UTF-16 argv and the private "
            "temp-file write of the decrypted output"),
@@ -72,6 +72,9 @@ ALLOWLIST: Mapping[str, tuple[int, str]] = {
         2, "the random source (BCrypt or getrandom); PR #1666 changes the glibc test for bionic"),
     "src/core/nk_psp_npumdimg.c": (
         7, "linked into the decrypt tool; its remove/replace calls remain local"),
+    "src/core/nk_shared_helpers.h": (
+        2, "the one write of an event line (#4253): the Windows C library sends an odd length to an "
+           "unbuffered stream in two; inline, because programs that link no platform layer use it"),
     "src/core/nk_steam_shortcuts.c": (
         2, "Add to Steam (#2152): Windows registry discovery/probe; Linux folder discovery and "
            "PID checking live behind nk_platform"),

@@ -63,7 +63,7 @@ def _seam_backend(macro):
 
 
 _POSIX_FILE_IO_EXTENSIONS = ("sr_cd_mkdir_leaf", "sr_cd_rename_file_ex", "sr_cd_rename_leaf",
-                             "sr_cd_delete_file")
+                             "sr_cd_delete_file_ex")
 
 
 def _c_function(code, name):
@@ -878,7 +878,7 @@ class TestPortableContainedDeleteArchitecture(unittest.TestCase):
                                  f"{name} may only probe relative to a walked descriptor")
             _assert_absent(self, ("unlink", "rename", "mkdir", "stat", "lstat", "remove"),
                            body, name)
-        remove = _strip_c_comments(_c_function(posix, "sr_cd_delete_file"))
+        remove = _strip_c_comments(_c_function(posix, "sr_cd_delete_file_ex"))
         self.assertLess(remove.index("S_ISLNK"), remove.index("unlinkat("),
                         "sceIoRemove refuses a planted link before it deletes anything")
 

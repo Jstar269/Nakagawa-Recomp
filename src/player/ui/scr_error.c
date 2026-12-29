@@ -52,7 +52,7 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
     theme = nk_ui_theme(ui);
     /* A details box (a path list, a boundary, a build failure's reason) gets a wider card. */
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
-                       height, has_details ? 880.0f : 700.0f);
+                       height, nk_ui_bar_status(ui)->compact ? 1120.0f : has_details ? 880.0f : 700.0f);
     if (inner <= 0.0f) return result;
     /* Only the Details box can give way: a card without one scrolls as a whole. */
     const bool fit = has_details && scr_flow_fit_begin(ui, FLOW_ID_DETAILS + 4u, height);

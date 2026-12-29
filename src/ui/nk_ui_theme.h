@@ -18,6 +18,8 @@
 struct NkUiTheme {
     uint32_t ink;            /* #10151C text and icons on an accent fill */
     uint32_t paper;          /* #F5F7FA primary text */
+    uint32_t welcome_intro;
+    uint32_t welcome_edge;
     uint32_t surface;        /* #0B0F14 window ground (page) */
     uint32_t surface_raised; /* #121821 bars, cards, panels */
     uint32_t surface_high;   /* #18202B controls, focused rows, chips */
@@ -166,6 +168,10 @@ typedef enum {
     NK_UI_TYPE_EYEBROW,        /* Geist Mono 500 11, caps, +0.12em: section headers */
     NK_UI_TYPE_MICRO,          /* Geist Mono 500 10, caps, +0.08em: art badges */
     NK_UI_TYPE_DATA,           /* Geist Mono 400 12/16: disc IDs, figures */
+    NK_UI_TYPE_TAB,
+    NK_UI_TYPE_TAB_WIDE,
+    NK_UI_TYPE_BRAND,
+    NK_UI_TYPE_BRAND_WIDE,
     NK_UI_TYPE_COUNT
 } NkUiTypeRole;
 

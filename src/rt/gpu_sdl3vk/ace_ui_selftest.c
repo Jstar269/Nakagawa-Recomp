@@ -181,7 +181,7 @@ static AceUiFrame frame_full(int w, int h, float scale) {
     f.notice_head = "Enhanced";
     f.notice ="16x filtering \xC2\xB7 crisp keyboard \xC2\xB7 speed readout";
     f.notice_alpha = 1.0f;
-    f.readout = "\xE2\x96\xB2 87%  26 FPS  PC LIMITED";
+    f.readout = "\xE2\x96\xB2 87%  26 FPS  DEVICE LIMITED";
     f.readout_warning = 1;
     f.keyboard = &s_keyboard;
     return f;
@@ -1883,7 +1883,7 @@ static const char k_pad_caption[] = "A short line of a caption\nand the other ha
 /* The notes in `mask` (bits of k_notes), at the longest their texts get. */
 static AceUiFrame frame_notes(const TouchPadCase *c, NkTouchPadView *view, unsigned mask) {
     AceUiFrame f = frame_touch_pad(c, view, 0u, 128, 128);
-    if (mask & 1u) f.readout = "\xE2\x96\xB2 87%  26 FPS  PC LIMITED";
+    if (mask & 1u) f.readout = "\xE2\x96\xB2 87%  26 FPS  DEVICE LIMITED";
     if (mask & 2u) f.logic_notice = k_logic;
     if (mask & 4u) f.cheats_marker = k_cheats;
     if (mask & 8u) {

@@ -42,8 +42,6 @@ except ImportError:
     from nk_powershell import powershell_env, powershell_exe  # type: ignore[no-redef]
 
 SCHEMA_VERSION = 1
-#: "PC", or "device" on Android: player texts say "this PC" only on one.
-_HOST_WORD = "device" if sys.platform == "android" else "PC"
 
 #: The tail of a log kept when the log is longer, from its first whole line.
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -70,7 +68,7 @@ EXCLUDED_SUFFIXES = frozenset({
     ".mdmp", ".dump", ".trace", ".tr", ".etl", ".key", ".keys", ".pem", ".pfx", ".p12", ".der",
     ".sav", ".dat", ".sfo", ".pgf", ".at3", ".atrac", ".pmf", ".mp4", ".wav", ".zip", ".7z",
     ".rar", ".gz", ".exe", ".dll", ".o", ".obj", ".so", ".psarc", ".db", ".sqlite", ".ghidra",
-    ".gzf", ".rep",
+    ".gzf", ".rep", ".nkrec",
 })
 #: Words in a file name that mark console-bound or key material.
 EXCLUDED_NAME_WORDS = ("fuseid", "fuse_id", "secure_install", "secureinstall", "idstorage",
@@ -541,6 +539,10 @@ def _read_allowed(path: Path, limit: int, plan: BundlePlan, label: str,
     if not looks_like_text(text.encode("utf-8") if encoding else raw):
         plan.skipped.append((label, "is not plain text"))
         return None
+    # A replay is text. Refuse it even under a log name or with its header outside the tail.
+    if re.search(r"^(?:NKREC|NKPAD|NKANSW|NKDLG|NKCLK|NKCKPT|NKREC_END) ", text, re.MULTILINE):
+        plan.skipped.append((label, "contains replay data"))
+        return None
     if identity is not None:
         text = redact_text(text, identity)
     note = f"first {cut} bytes left out" if cut else ""
@@ -923,8 +925,8 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
     ram = memory()
     lines = [
         "Nakagawa Recomp problem report",
-        f"Made: {now.strftime('%Y-%m-%d %H:%M:%SZ')} on this {_HOST_WORD}. Nothing was uploaded.",
-        f"Redacted: your home folder is shown as ~, your account name as <user> and this {_HOST_WORD}'s",
+        f"Made: {now.strftime('%Y-%m-%d %H:%M:%SZ')} on this device. Nothing was uploaded.",
+        "Redacted: your home folder is shown as ~, your account name as <user> and this device's",
         "name as <host>. Game files, saves, dumps, traces and keys are never included.",
         "",
     ]

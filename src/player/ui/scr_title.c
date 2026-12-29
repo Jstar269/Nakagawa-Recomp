@@ -133,6 +133,7 @@
 #define TITLE_ID_RECORD_LAST TITLE_ID(0x0000E5u)
 #define TITLE_ID_RECORD_PATH TITLE_ID(0x0000E6u)
 #define TITLE_ID_RECORD_PRIVATE TITLE_ID(0x0000E7u)
+#define TITLE_ID_RECORD_SPACE TITLE_ID(0x0000E8u)
 #define TITLE_ID_PROMPTS TITLE_ID(0x000040u)
 #define TITLE_ID_WAVES TITLE_ID(0x000050u)
 
@@ -223,9 +224,7 @@ void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePac
 /* The package card's sentence for each package state (#1297). */
 static const char *package_state_text(const PlayerUiTitleModel *model) {
     switch (model->title->package_state) {
-        case PLAYER_UI_PACKAGE_READY:
-            return nk_device_is_pc(model->host, model->form) ? NK_UI_STR(TITLE_PACKAGE_READY)
-                                                             : NK_UI_STR(TITLE_PACKAGE_READY_DEVICE);
+        case PLAYER_UI_PACKAGE_READY: return NK_UI_STR(TITLE_PACKAGE_READY);
         case PLAYER_UI_PACKAGE_CHECKING: return NK_UI_STR(TITLE_PACKAGE_CHECKING);
         case PLAYER_UI_PACKAGE_BUILDING: return NK_UI_STR(TITLE_PACKAGE_BUILDING);
         case PLAYER_UI_PACKAGE_CHECK_FAILED: return NK_UI_STR(TITLE_PACKAGE_CHECK_FAILED);
@@ -795,6 +794,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     gutter = width < NK_UI_NARROW_WIDTH ? NK_UI_GUTTER_NARROW : NK_UI_GUTTER;
     aside = (width - 2.0f * gutter - NK_UI_DETAIL_GAP) * 0.45f;
+    if (nk_ui_bar_status(ui)->compact && aside > 320.0f) aside = 320.0f;
     if (aside > NK_UI_DETAIL_ASIDE_WIDTH) aside = NK_UI_DETAIL_ASIDE_WIDTH;
     aside = (float)(int)aside;
 
@@ -1657,6 +1657,12 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                 model->record_next ? NK_UI_STR(TITLE_RECORD_ON_DETAIL)
                                                    : NK_UI_STR(TITLE_RECORD_OFF_DETAIL),
                                 NK_UI_TYPE_BODY_S, theme->paper);
+                if (model->record_space != NULL) {
+                    char space[96];
+                    (void)snprintf(space, sizeof(space), NK_UI_STR(TITLE_RECORD_SPACE_FORMAT),
+                                   model->record_space);
+                    nk_ui_text_role(ui, TITLE_ID_RECORD_SPACE, space, NK_UI_TYPE_BODY_S, theme->paper);
+                }
                 if (model->record_line != NULL) {
                     nk_ui_text_role(ui, TITLE_ID_RECORD_LAST, model->record_line, NK_UI_TYPE_BODY_S,
                                     theme->paper);

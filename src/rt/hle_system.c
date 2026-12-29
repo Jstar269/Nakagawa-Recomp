@@ -52,7 +52,7 @@
  *    sceUtilityGetSystemParamInt shares take their values from systemparam_int_value(), and the
  *    getter reads the registry back through sreg_systemparam_int(), so the two surfaces agree after
  *    a game writes a setting. The nickname, owner_name, is user-chosen (#2197): SR_NICKNAME, else
- *    the neutral "Player", and never derived from the operating system. Every other key holds a
+ *    empty for VSH or "Player" for games. Every other key holds a
  *    neutral placeholder (INT 0, an empty string, or zero bytes); the other personal keys
  *    (passwords, network and account keys) never hold a real value. Reading a placeholder logs
  *    once, naming the key. RegParam regtype and name are
@@ -490,8 +490,7 @@ static uint32_t h_RegGetKeys(CpuState *s) {
 static uint32_t h_OpenPSIDGetOpenPSID(CpuState *s) {
     if (!A0 || !sr_guest_span_writable(A0, 16u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (!console_profile_identity())
-        return hle_unmodelled_stop("sceOpenPSIDGetOpenPSID", "has no OpenPSID: the host's random "
-                                   "source is unavailable");
+        return hle_unmodelled_stop("sceOpenPSIDGetOpenPSID", "has no OpenPSID: %s", console_identity_error());
     for (int i = 0; i < 16; i++) MEM_W8(A0 + (uint32_t)i, s_console.psid[i]);
     return 0;
 }

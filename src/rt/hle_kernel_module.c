@@ -1296,13 +1296,7 @@ static uint32_t hle_libfont_startup_stop(const char *reason) {
                     "stops at %s\n", reason, HLE_LIBFONT_STARTUP_BOUNDARY);
     const char *path = getenv("SR_BOOT_EVENT_FILE");
     if (nk_shared_output_relayed_env()) {
-        /* The launcher relays this process's output (#3750): the line goes to stderr, in
-           order with the rest, and the launcher writes the file. It starts a line of its own
-           (nk_shared_relayed_event_begin). */
-        nk_shared_relayed_event_begin(stderr);
-        fprintf(stderr, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
-                HLE_LIBFONT_STARTUP_BOUNDARY, 299u);
-        fflush(stderr);
+        nk_shared_relayed_stop(HLE_LIBFONT_STARTUP_BOUNDARY, 299u);
     } else if (path && path[0]) {
         FILE *events = fopen(path, "ab");
         if (events) {

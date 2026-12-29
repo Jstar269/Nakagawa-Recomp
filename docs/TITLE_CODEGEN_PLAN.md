@@ -56,10 +56,29 @@ Executable spans follow the same rule. `analyze.py` has no built-in span: an ext
 executable span is title configuration and reaches the analyzer only as an explicit
 argument. `TITLE_EXTRA_SPANS` is read at CLI entry points only, and only for the
 primary image, so a rebased extra guest module can never inherit another module's
-span. Make passes the span as `--extra-span=LO,HI` rather
+span. Make passes sorted pairs as `--extra-span=LO,HI:LO,HI` rather
 than a recipe environment prefix, which keeps the binding working when Make falls
 back to `cmd.exe`. If both an option and an environment value are present and they
 disagree, the run fails closed.
+
+## Private code patches
+
+For a separate host build, add `--cheat-patch patch.ini` to
+`python tools/title_codegen_plan.py manifest.json --package --game-elf selected.elf --output-dir build/variant`.
+Use an empty output folder. Keep the file and the build private. Start the resulting runtime
+with `SR_CHEATS=1`. The patch counts as one cheat for the whole run. Use the original package
+to play without it. The player refuses a patched package in the authentic folder.
+
+Start line one with `# sha256`, a space and the 64 lowercase hex digits of the decrypted ELF's SHA-256.
+Follow it with one `_C1 name` and its CWCheat `_L 0xAAAAAAAA 0xBBBBBBBB` lines. Type C checks
+a stock word for equality. Type 2 replaces a word. The low 28 address bits count from
+`0x08800000`. All checks read the original loaded words. A mismatch, button condition,
+unsupported form or ambiguous write refuses the build with `PACKAGE_CHEAT_REFUSED`.
+
+Only aligned, file-backed code words qualify. Declare each cave outside the text section in
+the manifest's `executable.extra_executable_spans` as a `start` and an exclusive `end`.
+The planner patches a private copy before analysis and image generation. The cache key covers
+the original and patched digests and the spans. The original file stays unchanged.
 
 ## Protected digest
 
@@ -128,7 +147,7 @@ report SKIP with the printed reason, while a missing PSPDEV toolchain does not.
 
 Current fail-closed limits are deliberate:
 
-- the analyzer accepts at most one explicit extra executable span;
+- the manifest accepts up to 64 disjoint extra executable spans with exclusive ends;
 - an explicit span is written in guest addresses, and the analyzer refuses one for an
   image that `GAME_BASE` relocates (a fixed-address or base-zero image takes it as
   written); and

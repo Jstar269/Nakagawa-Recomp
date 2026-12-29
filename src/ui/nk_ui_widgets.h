@@ -115,6 +115,17 @@ typedef struct {
     size_t count;
 } NkUiShapeArt;
 
+/* One top bar per frame. The host supplies the readings and consumes the build button. */
+typedef struct {
+    bool compact, battery, charging, open_queue;
+    int charge, progress; /* negative when the percentage is unknown */
+    NkUiId build;
+    char clock[32];
+    NkUiShape ring[48], cell[5];
+} NkUiBarStatus;
+
+NkUiBarStatus *nk_ui_bar_status(NkUi *ui);
+
 bool nk_ui_shapes(NkUi *ui, NkUiId id, NkUiSizing width, NkUiSizing height,
                   const NkUiShapeArt *art);
 
@@ -321,6 +332,7 @@ typedef struct {
     const char *note_badge;   /* a badge at the art's top right, before badge_right, naming a
                                  note the title's page explains; NULL: none. The card keeps
                                  its size either way. */
+    float height;            /* compact card with a one-line name, or zero */
 } NkUiTileSpec;
 
 /* A focusable game card: art panel with badge, two-line title, status and disc

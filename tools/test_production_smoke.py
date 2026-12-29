@@ -1744,10 +1744,11 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertNotRegex(result.stderr, r"#[0-9]+")
         self.assertNotIn("key file", result.stderr)
         self.assertNotIn("automatic decryption is in the works", result.stderr.lower())
-        # Nothing of the game is cached: at most the decryption tool the disc check built (#5697).
+        # Nothing of the game is cached: at most the decryption tool the disc check built (#5697), with
+        # the record of its folder (package_cache.make_folder_once).
         cached = {path.relative_to(user_root / "cache").parts[:2] + (path.stem,)
                   for path in (user_root / "cache").rglob("*") if path.is_file()}
-        self.assertLessEqual(cached, {("build-shared", "tools", "nk_decrypt")})
+        self.assertLessEqual(cached, {("build-shared", "tools", name) for name in ("nk_decrypt", ".complete")})
 
     def test_library_cli_extracts_plaintext_elf_before_named_build_boundary(self):
         required = ("mingw32-make", "gcc", "pwsh")
@@ -7156,28 +7157,25 @@ class TestProductStatusCopy(unittest.TestCase):
             "PSP is a trademark of its owner. No game data is included.", english,
         )
 
+    def test_first_start_choices(self):
+        english = launcher_english_catalog(ROOT)
+        self.assertEqual(english.get("WELCOME_HEADING"), '"Welcome to Nakagawa"')
+        welcome = launcher_c_source(ROOT / "src/player/ui/scr_welcome.c")
+        for key in ("WELCOME_HEADING", "ABOUT_INTRO", "WELCOME_ADD", "WELCOME_DEMO", "WELCOME_LOOK"):
+            self.assertIn(f"NK_UI_STR({key})", welcome)
+
     def test_wizard_states_the_open_boundaries(self):
         wizard = launcher_c_source(ROOT / "src/player/ui/scr_wizard.c")
         english = launcher_english_catalog(ROOT)
-        # The note names the machine: "this PC" on a desktop, "this device" on Android and a handheld.
-        self.assertEqual(
-            english["WIZARD_PRIVACY_NOTE"],
-            '"Your games stay on this PC. Offline by default."',
-        )
-        self._assert_ui_copy(
-            wizard, r"\bwizard_text\(ui,\s*6u,\s*says_pc\s*\?\s*NK_UI_STR\(WIZARD_PRIVACY_NOTE\)\s*:",
-            "WIZARD_PRIVACY_NOTE_DEVICE",
-            "Your games stay on this device. Offline by default.", english,
-        )
-        # The opt-in network features upload and download more than build tools (docs/SETUP.md,
-        # "Network use"), so the privacy promise names what holds in every configuration (#4089).
-        # About keeps only the one-line opening and the Welcome page carries the promise (#4754).
-        for key in ("ABOUT_INTRO", "WIZARD_PRIVACY_NOTE", "WIZARD_PRIVACY_NOTE_DEVICE"):
+        # The disc card explains what happens to a picked file and a local disc.
+        disc = launcher_c_source(ROOT / "src/player/ui/scr_disc.c")
+        for key in ("DISC_PRIVACY_NOTE", "DISC_COPY_NOTE", "DISC_COPY_NOTE_FORMAT"):
+            self.assertIn(f"NK_UI_STR({key})", disc)
+            self.assertIn("Nothing is uploaded.", english[key])
+        for key in ("ABOUT_INTRO", "WIZARD_CHOOSE_DISC_INTRO"):
             with self.subTest(key=key):
                 self.assertNotIn("never uploads", english[key])
                 self.assertNotIn("only the build tools", english[key])
-                if key != "ABOUT_INTRO":
-                    self.assertIn("Offline by default", english[key])
         wizard_copy = re.sub(r"\bNK_UI_STR\((\w+)\)", lambda match: english[match[1]], wizard)
         self.assertNotIn("key file", wizard_copy)
         self.assertNotIn("or create runtime packages", wizard_copy)
@@ -7357,7 +7355,10 @@ class DisplaySmokeRecordingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "VBLANK 3 does not match"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
             captured.write_bytes(hdr + previous)
-            with self.assertRaisesRegex(RuntimeError, "not an exact partial draw"):
+            with self.assertRaisesRegex(RuntimeError, "no submitted picture is a partial draw"):
+                g._recorded_present_images(video, [2, 3, 4], folder, bundle)
+            captured.write_bytes(hdr + partial[:-3] + upcoming[-3:])
+            with self.assertRaisesRegex(RuntimeError, "VBLANK 3 capture is not an exact partial draw"):
                 g._recorded_present_images(video, [2, 3, 4], folder, bundle)
             captured.unlink()
             with self.assertRaisesRegex(RuntimeError, "do not match the accepted VBLANKs"):

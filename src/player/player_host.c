@@ -26,6 +26,9 @@
 
 #if defined(__ANDROID__)
 #include <jni.h>
+#include <strings.h>
+#include <unistd.h>
+#include "nk_shared_helpers.h"
 #include <SDL3/SDL_system.h>
 #endif
 
@@ -534,13 +537,48 @@ bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *
 #endif
 }
 
-void player_host_build_state(bool running, const char *title, int percent, int process_id) {
+bool player_host_disc_document(const char *uri, char *path, size_t capacity) {
+#if defined(__ANDROID__)
+    char name[256];
+    int64_t size = -1;
+    int refused = 0;
+    char *display = player_host_document_metadata(uri, &size, &refused);
+    PlayerStageImportOptions options = {0};
+    bool named = !refused && player_stage_prepare_document(uri, display, size, false, &options,
+                                                            name, sizeof(name), NULL, 0);
+    free(display);
+    const char *suffix = named ? strrchr(name, '.') : NULL;
+    if (!suffix || strcasecmp(suffix, ".iso") != 0) return false;
+
+    /* A URI can exceed the library's path limit. A display name can name several discs. */
+    NkSha256 hash;
+    uint8_t digest[32];
+    char hex[65];
+    nk_sha256_init(&hash);
+    nk_sha256_update(&hash, (const uint8_t *)uri, strlen(uri));
+    nk_sha256_finish(&hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    int n = snprintf(path, capacity, NK_DISC_DOCUMENT "%s.iso", hex);
+    if (n < 0 || (size_t)n >= capacity) return false;
+    int fd = nk_android_open_disc(path, uri, size);
+    if (fd < 0) return false;
+    close(fd);
+    return true;
+#else
+    (void)uri;
+    (void)path;
+    (void)capacity;
+    return false;
+#endif
+}
+
+void player_host_build_state(bool running, const char *title, int percent, int process_id, bool setup) {
 #if defined(__ANDROID__)
     /* The title goes as UTF-8 bytes: a disc's title need not be valid modified UTF-8, which
        NewStringUTF requires. */
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     jobject activity = NULL;
-    jmethodID method = player_host_launcher_method(env, 4, "buildState", "(Z[BII)V", &activity);
+    jmethodID method = player_host_launcher_method(env, 4, "buildState", "(Z[BIIZ)V", &activity);
     if (!method) {
         fprintf(stderr, "[PLAYER] BUILD_SERVICE_UNAVAILABLE: the launcher has no buildState\n");
         return;
@@ -550,7 +588,7 @@ void player_host_build_state(bool running, const char *title, int percent, int p
     if (bytes) {
         if (length) (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)length, (const jbyte *)title);
         (*env)->CallVoidMethod(env, activity, method, (jboolean)running, bytes, (jint)percent,
-                               (jint)process_id);
+                               (jint)process_id, (jboolean)setup);
     }
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
@@ -562,6 +600,26 @@ void player_host_build_state(bool running, const char *title, int percent, int p
     (void)title;
     (void)percent;
     (void)process_id;
+    (void)setup;
+#endif
+}
+
+bool player_host_setup_notifications(bool show) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, "setupNotifications", "(Z)Z", &activity);
+    if (!method) return false;
+    jboolean needed = (*env)->CallBooleanMethod(env, activity, method, (jboolean)show);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        needed = JNI_FALSE;
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return needed;
+#else
+    (void)show;
+    return false;
 #endif
 }
 

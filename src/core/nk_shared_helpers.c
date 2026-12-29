@@ -302,6 +302,10 @@ FILE *nk_fopen_utf8(const char *path, const char *mode) {
     }
     return _wfopen(wide_path, wide_mode);
 #else
+#if defined(__ANDROID__)
+    if (nk_disc_document(path))
+        return strcmp(mode, "rb") == 0 ? nk_platform_open_regular_file(path) : NULL;
+#endif
     return fopen(path, mode);
 #endif
 }
@@ -491,55 +495,6 @@ void nk_shared_format_size(char *out, size_t out_capacity, uint64_t bytes) {
     }
 }
 
-size_t nk_shared_event_line_format(char *out, size_t out_capacity, bool fresh_line,
-                                   uint64_t timestamp_ns, const char *format, va_list args) {
-    static const char prefix[] = "BOOT_EVENT ";
-    const size_t start = fresh_line ? 1u : 0u;
-    char stamp[32] = "";
-    va_list copy;
-    if (!out || out_capacity < NK_EVENT_LINE_BUFFER_BYTES) return 0u;
-    if (fresh_line) out[0] = '\n';
-    if (timestamp_ns != 0u) {
-        snprintf(stamp, sizeof(stamp), " t_ns=%llu", (unsigned long long)timestamp_ns);
-    }
-    va_copy(copy, args);
-    int length = vsnprintf(out + start, NK_EVENT_LINE_MAX + 1u, format, copy);
-    va_end(copy);
-    if (length < 0) {
-        length = snprintf(out + start, NK_EVENT_LINE_MAX + 1u,
-                          "BOOT_EVENT phase=event_not_written reason=format");
-    } else if ((size_t)length + strlen(stamp) > NK_EVENT_LINE_MAX) {
-        /* The start of the refused event says which one it was. Its own "BOOT_EVENT " is left
-           out, so no reader takes this line for the event it stands for. */
-        char head[NK_EVENT_LINE_HEAD_BYTES + 1u];
-        const char *text = out + start;
-        if (strncmp(text, prefix, sizeof(prefix) - 1u) == 0) text += sizeof(prefix) - 1u;
-        size_t kept = strcspn(text, "\r\n");
-        if (kept > NK_EVENT_LINE_HEAD_BYTES) kept = NK_EVENT_LINE_HEAD_BYTES;
-        memcpy(head, text, kept);
-        head[kept] = '\0';
-        length = snprintf(out + start, NK_EVENT_LINE_MAX + 1u,
-                          "BOOT_EVENT phase=event_not_written reason=too_long bytes=%llu "
-                          "limit=%u event=%s",
-                          (unsigned long long)((size_t)length + strlen(stamp)),
-                          (unsigned)NK_EVENT_LINE_MAX, head);
-    }
-    size_t used = start + (size_t)length;
-    memcpy(out + used, stamp, strlen(stamp));
-    used += strlen(stamp);
-    out[used++] = '\n';
-    out[used] = '\0';
-    return used;
-}
-
-/* One line, one fwrite. What the stream still holds goes out first, so a buffered stream has
-   room for the whole line and its flush is one write too. */
-static void event_line_put(FILE *stream, const char *line, size_t length) {
-    (void)fflush(stream);
-    (void)fwrite(line, 1u, length, stream);
-    (void)fflush(stream);
-}
-
 /* The version text is the capability a launcher looks for in the runtime's executable, so it
    is kept in the data as a whole: read through a volatile pointer, no compiler can fold the
    comparison into instructions and drop the text. */
@@ -580,14 +535,13 @@ void nk_shared_boot_event_vwrite(FILE *stderr_stream, uint64_t timestamp_ns,
                                  const char *format,
                                  va_list args) {
     char line[NK_EVENT_LINE_BUFFER_BYTES];
-    /* Relayed, the event starts a line of its own (nk_shared_relayed_event_begin). */
     size_t length = nk_shared_event_line_format(line, sizeof(line), nk_shared_output_relayed(),
                                                 timestamp_ns, format, args);
     if (length == 0u) return;
-    event_line_put(stderr_stream ? stderr_stream : stderr, line, length);
+    nk_shared_event_line_put(stderr_stream ? stderr_stream : stderr, line, length);
     FILE *file = open_boot_event_file();
     if (!file) return;
-    event_line_put(file, line, length);
+    nk_shared_event_line_put(file, line, length);
     fclose(file);
 }
 
@@ -597,14 +551,12 @@ void nk_shared_timing_run_observed(bool timing, const char *disc_id, const char 
     /* The player routes stderr to the boot file (relayed or not). Write this record once
        so it remains distinguishable from multiple launches in the same file. */
     FILE *file = open_boot_event_file();
-    FILE *stream = file ? file : stderr;
-    if (!file && nk_shared_output_relayed()) nk_shared_relayed_event_begin(stream);
-    fprintf(stream, "BOOT_EVENT phase=timing_package mode=%s disc_id=%s disc_version=%s "
-                    "executable_sha256=%s declaration_id=%s declaration_sha256=%s symbol_map_sha256=%s\n",
-            timing ? "timing" : "stock", disc_id, disc_version, executable_sha256,
-            declaration_id, declaration_sha256, symbol_map_sha256);
+    nk_shared_event_write(file ? file : stderr, nk_shared_output_relayed(),
+        "BOOT_EVENT phase=timing_package mode=%s disc_id=%s disc_version=%s "
+        "executable_sha256=%s declaration_id=%s declaration_sha256=%s symbol_map_sha256=%s",
+        timing ? "timing" : "stock", disc_id, disc_version, executable_sha256,
+        declaration_id, declaration_sha256, symbol_map_sha256);
     if (file) fclose(file);
-    else fflush(stream);
 }
 
 static const char *const k_render_fallback_names[NK_RENDER_FALLBACK_COUNT] = {
@@ -1193,8 +1145,14 @@ bool nk_shared_posix_stat_times_ns(const char *path, bool require_regular,
     return false;
 #else
     struct stat data;
-    if (!path || !*path || stat(path, &data) != 0) return false;
-    if (require_regular && !S_ISREG(data.st_mode)) return false;
+    if (!path || !*path) return false;
+#if defined(__ANDROID__)
+    /* A picked disc image is its provider's descriptor: there is no file of that name to look up. */
+    if (nk_disc_document(path)) {
+        if (nk_android_disc_stat(path, &data) != 0) return false;
+    } else
+#endif
+    if (stat(path, &data) != 0 || (require_regular && !S_ISREG(data.st_mode))) return false;
     if (out_size) *out_size = (uint64_t)data.st_size;
 #if defined(__APPLE__)
     if (out_mtime_ns) {

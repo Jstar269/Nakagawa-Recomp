@@ -434,6 +434,7 @@ typedef struct {
     /* Movie frames (#2111): the sequence number of the noted movie picture this entry's content was
      * uploaded from (tex_movie_match), 0 when it is not one. */
     uint64_t movie_seq;
+    uint64_t movie_caption;
     uint64_t movie_clock;                  /* sr_movie_clock() when it was last matched */
     /* Host mip chain (tex_mips.h, Enhanced mips=on): `img` has hm_levels levels, 1.. built on the
      * host from level 0 by the first bind after a decode that the chain applies to, and hm_set
@@ -600,6 +601,7 @@ typedef struct Target {
     int mv_x0, mv_y0, mv_x1, mv_y1;
     unsigned int mv_pixels;
     uint64_t mv_clock;
+    uint64_t mv_caption;                  /* kept even if the decoder reuses its texture */
     int mv_closed;
 } Target;
 
@@ -9469,7 +9471,7 @@ static void tex_xs_retry(TexEnt *e, uint32_t levels) {
  * format, or that starts with a byte-exact copy of one (a game that copies the decoded picture into
  * VRAM itself, as Hot Shots Tennis does for its opening movie), the picture unchanged since it was
  * noted. A render target read back through the cache is not one. */
-static uint64_t tex_movie_match(uint32_t levels) {
+static uint64_t tex_movie_match(TexEnt *e, uint32_t levels) {
     if (!sr_movie_tracking() || s_tex_noscale || levels != 1u || s_ge->tex_fmt > 3u || s_ge->tex_swizzle)
         return 0;
 #ifdef NK_MOVIE_MUTANT_NO_MATCH   /* the selftest's mutant: no texture is ever a movie picture */
@@ -9482,6 +9484,7 @@ static uint64_t tex_movie_match(uint32_t levels) {
                             (uint32_t)ge_tex_fetch_size(s_ge->tex_h), &pic))
         return 0;
     s_cnt_movie_tex++;
+    e->movie_caption = pic.caption;
     return pic.seq;
 #endif
 }
@@ -9492,13 +9495,13 @@ static uint64_t tex_movie_match(uint32_t levels) {
 static void tex_movie_refresh(TexEnt *e, uint32_t levels) {
     if (!sr_movie_tracking()) { e->movie_seq = 0; return; }
     if (e->movie_clock == sr_movie_clock() && (!e->movie_seq || sr_movie_alive(e->movie_seq))) return;
-    e->movie_seq = tex_movie_match(levels);
+    e->movie_seq = tex_movie_match(e, levels);
     e->movie_clock = sr_movie_clock();
 }
 
 /* Whether draw `b` samples the cache entry tex_get last bound, and that entry was uploaded from a
  * noted picture that is still held. */
-static int movie_draw_samples(const Batch *b) {
+static const TexEnt *movie_draw_samples(const Batch *b) {
     const uint32_t flags = (uint32_t)b->pc.cfg[0] >> 8;
     const TexEnt *e = s_tex_cur;
     if (!(flags & F_TEX) || (flags & F_CLEAR) || b->tsrc || b->tsnap || !e || !e->movie_seq) return 0;
@@ -9507,7 +9510,7 @@ static int movie_draw_samples(const Batch *b) {
     if (!b->dset || (b->dset != e->set && b->dset != e->set_af && b->dset != e->xs.set &&
                      b->dset != e->xs.set_af && !(e->hm_set && b->dset == e->hm_set)))
         return 0;
-    return sr_movie_alive(e->movie_seq);
+    return sr_movie_alive(e->movie_seq) ? e : NULL;
 }
 
 /* Count each pixel of the clipped draw rectangles once. After half the screen is covered only
@@ -9542,7 +9545,7 @@ static void movie_add_coverage(Target *t, int x0, int y0, int x1, int y1) {
 /* A GE write to target `t`: a draw (movie = movie_draw_samples), a block transfer (scissored = 0:
  * the scissor does not limit it) or a software-drawn primitive, over [x0, x1) x [y0, y1) in guest
  * pixels (an empty box when it is not known). Nothing happens with tracking off. */
-static void movie_note_write(Target *t, int movie, int scissored, float x0, float y0, float x1,
+static void movie_note_write(Target *t, const TexEnt *movie, int scissored, float x0, float y0, float x1,
                              float y1) {
     if (!t || !sr_movie_tracking() || !target_in_slots(t)) return;
     if (t->mv_closed) {
@@ -9560,6 +9563,10 @@ static void movie_note_write(Target *t, int movie, int scissored, float x0, floa
     const int ix0 = (int)floorf(x0), iy0 = (int)floorf(y0), ix1 = (int)ceilf(x1), iy1 = (int)ceilf(y1);
     const int have = t->mv_x0 < t->mv_x1 && t->mv_y0 < t->mv_y1;
     if (movie) {
+        if (!have || (ix0 <= t->mv_x0 && iy0 <= t->mv_y0 && ix1 >= t->mv_x1 && iy1 >= t->mv_y1))
+            t->mv_caption = movie->movie_caption;
+        else if (t->mv_caption != movie->movie_caption)
+            t->mv_caption = 0;
         movie_add_coverage(t, ix0, iy0, ix1, iy1);
         if (!have) {
             t->mv_x0 = ix0; t->mv_y0 = iy0; t->mv_x1 = ix1; t->mv_y1 = iy1;
@@ -9580,6 +9587,7 @@ static void movie_note_write(Target *t, int movie, int scissored, float x0, floa
  * closes the frame: the target's next write starts a new movie box, and presenting it again before
  * then decides the same way. */
 static int movie_frame(Target *t) {
+    g_ace_frame_caption = 0;
     if (!sr_movie_tracking()) return 0;
     int kind = t->mv_pixels >= MOVIE_HALF_PIXELS ? 1 : 0;
     SrMoviePicture pic;
@@ -9598,6 +9606,7 @@ static int movie_frame(Target *t) {
         if (px < x1 && py < y1 && (x1 - px) * (y1 - py) >= MOVIE_HALF_PIXELS) kind = 2;
     }
     t->mv_closed = 1;
+    if (kind) g_ace_frame_caption = kind == 1 ? t->mv_caption : pic.caption;
     if (!kind && sr_movie_held()) s_cnt_movie_present_ge++;
     if (kind == 1) s_cnt_movie_present_tex++;
     if (kind == 2) s_cnt_movie_present_target++;
@@ -9773,7 +9782,7 @@ static VkDescriptorSet tex_get(void) {
         e->hash = hash;
         e->gen = ++s_tex_gen;
         e->content_valid = 1;
-        e->movie_seq = tex_movie_match(levels);
+        e->movie_seq = tex_movie_match(e, levels);
         e->movie_clock = sr_movie_clock();
         tex_note_valid();
         tex_shadow_store(e);
@@ -9825,7 +9834,7 @@ static VkDescriptorSet tex_get(void) {
     tex_ent_set_ranges(e);
     tex_clean_forget(e);
     e->content_valid = 1;
-    e->movie_seq = tex_movie_match(levels);
+    e->movie_seq = tex_movie_match(e, levels);
     e->movie_clock = sr_movie_clock();
     tex_note_valid();
     tex_shadow_store(e);
@@ -12747,7 +12756,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     }
     /* After a rebind above, which starts from the state's own filter. */
     if (ctest_on && ctest_filter_mixed()) ctest_filter_pick(&b, tri_minified(A, B, C, persp));
-    const int movie = movie_draw_samples(&b);   /* before smart 2D or a 1:1 draw rebinds the set */
+    const TexEnt *movie = movie_draw_samples(&b);   /* before smart 2D or a 1:1 draw rebinds the set */
     int onetoone = -1;   /* tri_onetoone's verdict, taken once: unknown until a candidate needs it */
     if (hm_level0_candidate(&b)) {
         onetoone = tri_onetoone(A, B, C);
@@ -13016,7 +13025,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         const float u_dir = (ur - ul) / (xb - xa), v_dir = (vbm - vt) / (yb - ya);
         ctest_filter_pick(&b, fmaxf(u_dir * u_dir, v_dir * v_dir) > 1.0f);
     }
-    const int movie = movie_draw_samples(&b);   /* before smart 2D, a 1:1 draw or a glyph rebinds the set */
+    const TexEnt *movie = movie_draw_samples(&b);   /* before smart 2D, a 1:1 draw or a glyph rebinds the set */
     if (hm_level0_candidate(&b) &&
         (nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm) ||
          (fabsf(ur - ul) <= fabsf(xb - xa) && fabsf(vbm - vt) <= fabsf(yb - ya))))

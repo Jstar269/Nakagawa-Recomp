@@ -417,8 +417,8 @@ class RepositoryInventoryTests(unittest.TestCase):
         self.assertTrue(by_name["sr_lwl"]["emitter_direct"])
         self.assertEqual(by_name["sched_init"]["defined_in"], ["src/rt/sched.c"])
         self.assertEqual(by_name["sched_init"]["reach"], "production-runtime-only")
-        self.assertEqual(by_name["SDL_GetTicksNS"]["defined_in"], [])
-        self.assertEqual(by_name["SDL_GetTicksNS"]["home_class"], rhi.DECLARED_ONLY)
+        self.assertEqual(by_name["SR_HOST_CLOCK"]["defined_in"], [])
+        self.assertEqual(by_name["SR_HOST_CLOCK"]["home_class"], rhi.DECLARED_ONLY)
         self.assertEqual(by_name["sr_nan_trap_dump_context"]["reach"], "address-only")
 
     def test_helpers_a_generated_vfpu_body_calls_are_emitter_reached(self) -> None:

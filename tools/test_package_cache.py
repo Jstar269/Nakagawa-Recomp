@@ -2556,7 +2556,7 @@ class PackageCacheTests(unittest.TestCase):
             suffix = ".exe" if os.name == "nt" else ""
             for tool, folder in folders.items():
                 # No object file stays beside the tool.
-                self.assertEqual({path.name for path in folder.iterdir()}, {tool + suffix})
+                self.assertEqual({path.name for path in folder.iterdir()}, {tool + suffix, ".complete"})
 
     def test_a_folder_in_use_is_kept_when_whole_and_passed_over_when_not(self) -> None:
         """#5958: Windows refuses to replace a folder or a file that somebody has open."""
@@ -3462,6 +3462,23 @@ class PackageCacheTests(unittest.TestCase):
         prune.assert_not_called()
         self.assertIn("CACHE_PRUNE_SKIPPED", output.getvalue())
 
+    def test_cheat_variant_is_never_authentic(self) -> None:
+        folder, _, _ = self._runtime_v3_package("patched")
+        options = {"cheat_stock_sha256": "a" * 64}
+        key = self.key(codegen_options=options)
+        cache = package_cache.cache_metadata(key, options)
+        path = folder / "package.json"
+        package = json.loads(path.read_text(encoding="utf-8"))
+        package["cache"] = cache
+        path.write_text(package_cache.canonical_json(package), encoding="utf-8")
+        (folder / "build-report.json").write_text(_aot_gap_report(cache, 0), encoding="utf-8")
+        package_cache.write_completion_manifest(folder, key, title_input_identity=self.identity)
+        valid, reason = package_cache.validate_package_cache(folder)
+        self.assertTrue(valid, reason)
+        valid, reason = package_cache.validate_package_cache(folder, require_authentic=True)
+        self.assertFalse(valid)
+        self.assertIn("authentic", reason)
+
     def test_runtime_package_v3_validates_without_generated_objects(self) -> None:
         package_dir, key, cache = self._new_package_dir("runtime-v3")
         package_path = package_dir / "package.json"
@@ -4302,6 +4319,19 @@ class NanTrapCacheKeyTests(unittest.TestCase):
                     self.assertNotIn("nan_trap", cli)
                     self.assertNotIn("nan_trap", planner)
 
+    def test_both_option_builders_write_several_spans_alike(self):
+        # Failing before: the CLI joined the spans with commas and the planner with colons, so a
+        # finished build of a title with two spans never matched the key the launcher looks for.
+        spans = [{"start": 0x08810000, "end": 0x08810100}, {"start": 0x08820000, "end": 0x08820040}]
+        for count, expected in ((0, ""), (1, "0x08810000,0x08810100"),
+                                (2, "0x08810000,0x08810100:0x08820000,0x08820040")):
+            with self.subTest(spans=count):
+                executable = {**self.MANIFEST["executable"], "extra_executable_spans": spans[:count]}
+                cli = nk_cli._package_codegen_options({"executable": executable}, {})
+                rendered = title_codegen_plan._span_environment({"executable": executable})
+                self.assertEqual(rendered["TITLE_EXTRA_SPANS"], expected)
+                self.assertEqual(cli["title_extra_spans"], expected)
+
     def test_ace_mode_never_changes_codegen_or_the_package_key(self):
         # Ace Mode (src/rt/ace.h) is a runtime launch line only: no codegen option, native
         # flag or package cache key may read it (invariant A6).
@@ -4711,7 +4741,7 @@ class HelperToolTests(unittest.TestCase):
         return tool
 
     def finished(self) -> list[Path]:
-        return sorted(path for path in self.tools.glob("*/*") if path.is_file())
+        return sorted(path for path in self.tools.glob("nk_tool-*/*") if path.name != ".complete")
 
     def test_a_tool_is_built_once_in_the_data_folder_and_appears_whole(self) -> None:
         tool = self.find(user=self.user)
@@ -4719,12 +4749,93 @@ class HelperToolTests(unittest.TestCase):
         self.assertEqual(tool.read_bytes(), b"tool")
         self.assertEqual(self.find(user=self.user), tool)
         self.assertEqual(self.builds, 1)
-        self.assertEqual(list(self.tools.glob("*/*")), [tool], "only the finished tool stays")
+        self.assertCountEqual(self.tools.glob("*/*"), [tool, tool.parent / ".complete"])
         self.assertFalse(self.program.exists())
         # Other sources make another tool; the first may still be running.
         other = self.find("b" * 64, self.user)
         self.assertNotEqual(other, tool)
         self.assertEqual(self.finished(), sorted([tool, other]))
+
+    def test_damaged_tools_are_rebuilt_once(self) -> None:
+        tool = self.find(user=self.user)
+        for damage in (b"", b"to", b"bad!"):
+            with self.subTest(damage=damage):
+                tool.write_bytes(damage)
+                builds = self.builds
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    self.assertEqual(self.find(user=self.user).read_bytes(), b"tool")
+                self.assertIn("Rebuilding nk_tool", log.getvalue())
+                self.assertEqual(self.find(user=self.user), tool)
+                self.assertEqual(self.builds, builds + 1)
+
+    def test_a_missing_record_or_wrong_size_cannot_bless_a_tool(self) -> None:
+        tool = self.find(user=self.user)
+        record = tool.parent / ".complete"
+        digest = package_cache.sha256_file(tool)
+        self.assertEqual(record.read_bytes(), f"4 {digest}".encode("ascii"))
+        record.unlink()
+        self.assertEqual(self.find(user=self.user), tool)
+        record.write_bytes(f"5 {digest}".encode("ascii"))
+        self.assertEqual(self.find(user=self.user), tool)
+        self.assertEqual(self.builds, 3)
+
+    def test_bad_program_copy_is_left_alone(self) -> None:
+        packaged = self.find()
+        packaged.write_bytes(b"")
+        tool = self.find(user=self.user)
+        self.assertEqual(tool.parent.parent, self.tools)
+        self.assertEqual(tool.read_bytes(), b"tool")
+        self.assertEqual(packaged.read_bytes(), b"")
+        self.assertEqual(self.find(user=self.user), tool)
+        self.assertEqual(self.builds, 2)
+
+    def test_directory_in_place_of_tool_is_not_replaced(self) -> None:
+        tool = self.find(user=self.user)
+        tool.unlink()
+        tool.mkdir()
+        with self.assertRaises(IsADirectoryError):
+            self.find(user=self.user)
+        self.assertTrue(tool.is_dir())
+        self.assertEqual(self.builds, 1)
+
+    def test_start_failure_rebuilds_once_but_an_exit_status_does_not(self) -> None:
+        launch = mock.Mock()
+        for module in (decrypt_tool, disc_expand_tool):
+            with self.subTest(module=module.__name__), \
+                    mock.patch.object(module, "_compiler", return_value="synthetic-cc"), \
+                    mock.patch.object(subprocess, "run") as run:
+                def compile_or_run(command, **options):
+                    if command[0] == "synthetic-cc":
+                        if "-c" not in command:
+                            self.builds += 1
+                        return _slow_compiler(command)
+                    return launch(command)
+
+                run.side_effect = compile_or_run
+                self.builds = 0
+                tool = module.find_or_build_tool(ROOT, self.user)
+                refused = subprocess.CompletedProcess([], 1, "", "refused")
+                launch.side_effect = [refused]
+                self.assertIs(package_cache.run_helper_tool(tool, [], mock.Mock()), refused)
+                launch.reset_mock()
+                launch.side_effect = [PermissionError("blocked"), refused]
+                with contextlib.redirect_stderr(io.StringIO()) as log:
+                    if module is disc_expand_tool:
+                        with self.assertRaisesRegex(RuntimeError, "exit 1.*refused"):
+                            module.run_tool("probe", data_root=self.user)
+                    else:
+                        self.assertEqual(decrypt_tool._run_tool_member(
+                            tool, self.program, "member", self.user, self.user), (1, "refused"))
+                self.assertIn("Rebuilding nk_", log.getvalue())
+                self.assertEqual((self.builds, launch.call_count), (2, 2))
+                launch.reset_mock()
+                launch.side_effect = OSError("still blocked")
+                with self.assertRaisesRegex(OSError, "still blocked"):
+                    if module is disc_expand_tool:
+                        module.run_tool("probe", data_root=self.user)
+                    else:
+                        decrypt_tool._run_tool_member(tool, self.program, "member", self.user, self.user)
+                self.assertEqual((self.builds, launch.call_count), (3, 2))
 
     def test_a_tool_the_program_already_has_is_used(self) -> None:
         tool = self.find()
@@ -4747,13 +4858,20 @@ class HelperToolTests(unittest.TestCase):
         rename = os.rename
 
         def another_was_first(source, target):
-            Path(target).write_bytes(b"theirs")
+            target.mkdir()
+            winner = target / next(p.name for p in source.iterdir() if p.name != ".complete")
+            winner.write_bytes(b"theirs")
+            (target / ".complete").write_text("6 " + package_cache.sha256_file(winner), encoding="ascii")
+            if damaged:
+                winner.write_bytes(b"broken")
             raise refusal
 
-        for key, refusal in (("a", PermissionError), ("d", FileExistsError)):
-            with self.subTest(refusal=refusal), \
+        for key, refusal, damaged in (("a", PermissionError, False), ("d", FileExistsError, False),
+                                     ("e", PermissionError, True), ("f", FileExistsError, True)):
+            with self.subTest(refusal=refusal, damaged=damaged), \
                     mock.patch.object(package_cache.os, "rename", side_effect=another_was_first):
-                self.assertEqual(self.find(key * 64, self.user).read_bytes(), b"theirs")
+                self.assertEqual(self.find(key * 64, self.user).read_bytes(),
+                                 b"tool" if damaged else b"theirs")
         with mock.patch.object(package_cache.time, "sleep"):
             with mock.patch.object(package_cache.os, "rename",
                                    side_effect=[PermissionError, mock.DEFAULT], wraps=rename):
@@ -4761,7 +4879,7 @@ class HelperToolTests(unittest.TestCase):
             with mock.patch.object(package_cache.os, "rename", side_effect=PermissionError):
                 with self.assertRaises(PermissionError):
                     self.find("c" * 64, self.user)
-        self.assertEqual(len(list(self.tools.glob("*/*"))), 3)
+        self.assertEqual(len(list(self.tools.glob("*/*"))), 10)
 
 
 class PackageOptimizationTests(unittest.TestCase):

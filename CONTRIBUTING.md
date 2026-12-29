@@ -46,7 +46,8 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    `PUBLIC_EXPORT.json`, `assets/public_provenance_ledger.json` and `assets/public_source_profile.json`. A new test file the [test-file class rule](#new-test-files) covers,
    or a deleted one the ledger lists under that rule, needs nothing more: the tool publishes it (or drops it) and
    stages the profile and the ledger. So does a new page the [documentation class rule](#new-documentation-pages)
-   covers. Adding or removing any other file is a new public path: the tool refuses it,
+   covers and a qualifying [issue form, title or Ace package](#new-forms-titles-and-ace-packages).
+   The tool refuses other additions and removals,
    so say so in the pull request and a maintainer admits it. The table below lists each refusal.
 7. **Disclose AI help.** End each commit an AI tool helped produce with one `Assisted-by:` line per tool
    ([how](docs/AI_USAGE.md#disclosing-ai-help-in-commits)), and say so in the pull request. If you work
@@ -87,7 +88,8 @@ note), credited in `CREDITS.md`, and admitted.
 Run `make contrib-refresh`, or leave this to a maintainer. Never edit the three provenance controls by hand. Two of
 them, `PUBLIC_EXPORT.json` and `assets/public_provenance_ledger.json`, are generated from a private trusted ledger
 that contributors don't have; the third, `assets/public_source_profile.json`, changes only through an admission or the
-[test-file](#new-test-files) and [documentation](#new-documentation-pages) class rules. For each published file, the
+[test-file](#new-test-files), [documentation](#new-documentation-pages),
+[form, title and Ace](#new-forms-titles-and-ace-packages) class rules. For each published file, the
 ledger records where it came from and the evidence for that (its classification and evidence). It
 carries no content hash: the maintainer's **Trusted provenance attestation** regenerates every file's
 SHA-256 from the private authority at landing and compares the committed claims with it, so editing an
@@ -186,15 +188,21 @@ public path, which a maintainer admits. A page the rule refuses (one that discus
 from, for example) keeps the per-path route, and `contrib-refresh` names the reason. The
 [full rule](docs/PUBLICATION_READINESS.md#the-documentation-class-rule) lists each condition exactly.
 
+### New forms, titles and Ace packages
+
+Stage the new file and run `make contrib-refresh`. A qualifying issue form, game description or Ace package
+needs no admission. The [rules](docs/PUBLICATION_READINESS.md#issue-forms-title-manifests-and-ace-packages)
+give the file names, formats and limits. Deleting or renaming a file still needs a maintainer.
+
 **If the tool refuses, say so in the pull request.** It exits non-zero, prints a code, and writes
 nothing. A maintainer then admits, withdraws or resolves the path; you never need to work around the
 refusal.
 
 | Refusal | What it means | What to put in the pull request |
 | --- | --- | --- |
-| `NEW_PUBLIC_PATH` | Your change adds a path with no public entry that neither the [test-file class rule](#new-test-files) nor the [documentation class rule](#new-documentation-pages) covers; the message says why. | Where the file came from: written by you, or derived from which project, at which revision, and under which license. |
+| `NEW_PUBLIC_PATH` | No class rule covers the new path. The message says why. | Where the file came from: written by you, or derived from which project, at which revision, and under which license. |
 | `REMOVED_PUBLIC_PATH` | Your change deletes a path that has a public entry other than a test the ledger lists under the rule (one with no record of its own). | That the path is gone and why; a maintainer withdraws the record. |
-| `POLICY_CHANGED` | The source policy profile itself changed (`assets/public_source_profile.json`) beyond the tests and pages the rules cover. | That you changed the profile and why; profile edits are a maintainer decision. |
+| `POLICY_CHANGED` | The source policy profile (`assets/public_source_profile.json`) changed beyond what the class rules cover. | That you changed the profile and why; profile edits are a maintainer decision. |
 | `UNRESOLVED_ENTRY` | A changed path's public entry still carries no resolved claim. | Which path it is; a maintainer resolves the record. |
 | `CHANGED_PATH_NOT_PUBLIC` | A changed path has no committed public entry in either direction. | Which path it is and where its content came from. |
 
@@ -238,7 +246,7 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; the tracked-tree reference ratchet (`tools/tree_lint.py --check`), the core runtime purity gate (`tools/purity_gate.py`), a Betterleaks scan of the commits the pull request adds, and the Betterleaks canaries; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the ratchet or purity step, `python tools/tree_lint.py --check` or `python tools/purity_gate.py`; for the Markdown step, `make contrib-check`, or the [documentation check](#the-full-gates) with `--no-globs <file>` |
 | Python tooling gates (0–5) | The `tools/` unit tests, split into six shards (five for a recipe-only `Makefile` edit) | Run the failing test module with `python -m unittest tools.<module>` |
 | Native and translation gates | Strict C builds (`-std=c99`/`c11 -Werror`) and runtime selftests on Linux | Compile the changed C file with the flags shown in the log |
-| Linux GCC 16 canary, Linux arm64 canary | When the native gates run: the native core suite and the display smoke built with GCC 16 in a pinned Fedora container, and the native core suite, the FPU conversion and media selftests and the display smoke on an arm64 runner. Neither is required, so a red canary does not block a merge | Read the failing step; [GCC 16 canary](docs/CI.md#gcc-16-canary) and [Linux arm64 canary](docs/CI.md#linux-arm64-canary) say what each runs |
+| Linux GCC 16 canary, Linux arm64 canary | Both run nightly and on manual runs. Pull requests show both as skipped. GCC 16 builds the native core suite and the display smoke in a pinned Fedora container. The arm64 runner also runs the FPU conversion and media selftests. Neither is required, so a red canary does not block a merge | Read the failing step; [GCC 16 canary](docs/CI.md#gcc-16-canary) and [Linux arm64 canary](docs/CI.md#linux-arm64-canary) say what each runs |
 | Windows runtime compile gate (smoke-ladder-fuzz, player, homebrew, routes, cosim, selftests) | The runtime builds with MSYS2 UCRT64 on Windows; each of the six jobs runs its parts one after another | Check Windows-only APIs and headers; the failing step names the part |
 | Windows installer build and install check | When the change routes the installer and the Windows runtime gate passed: the installer tests with a hash-pinned Inno Setup, then the installer built twice from the Windows player package, verified, and checked byte-identical | Read the failing step; `python -m unittest tools.test_installer` runs the installer tests locally |
 | Trusted provenance attestation | Your change against the private trusted ledger | Provenance mismatches are handled by a maintainer |
@@ -250,6 +258,7 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check. They run on pushes to `main`, manual runs and merge-queue groups, and are skipped on pull requests | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
 | Android launcher build | The Android launcher builds into an APK with Gradle and the pinned NDK, and the APK carries its native libraries | Read the failing step in the log; [`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md) has the local build |
 | C coverage (informational), Upload coverage to Codecov (informational) | Coverage measurement only: the upload sends the Python tooling gates' coverage to Codecov when they ran; C coverage runs only nightly and on a manual run, so a pull request shows it skipped. Neither is required, and an upload failure or a Codecov outage never fails a gate | Nothing in your change to fix ([Coverage](docs/CI.md#coverage)) |
+| Static analysis (informational) | On a manual run only, so a pull request shows it skipped: cppcheck and a small set of clang-tidy's checks read the project's own C sources and list what they find. Not required | Nothing in your change to fix ([Static analysis on request](docs/CI.md#static-analysis-on-request)) |
 | nk_json parser (AddressSanitizer) | Only when the change touches `src/core/nk_json.c`, `src/core/nk_json.h`, `tests/fuzzers/`, `.clusterfuzzlite/` or its workflow: ClusterFuzzLite fuzzes the changed parser code under AddressSanitizer. Not required | Read the crash in the log ([ClusterFuzzLite C fuzzing](docs/CI.md#clusterfuzzlite-c-fuzzing)) |
 | Build site | Only when the change touches the project website (`docs/index.html`, its share card, screenshots or clip, `tools/test_site_mobile.py`) or its workflow: the site is assembled and rendered at phone and desktop widths | Run `python -m unittest tools.test_site_mobile` (its browser half reports SKIP without Playwright and its Chromium) |
 | Generated files and repository lints | On a quick run: every generated file is current, the documentation lints and the README image tests pass, format specifiers in the portable core are 32-bit clean, and the tools mypy baseline holds | Run `python tools/regen_all.py --check`, `python -m unittest tools.test_lint_docs`, `python -m unittest tools.test_readme_images`, `python tools/format_portability_check.py` or `python tools/mypy_baseline.py`, whichever the log names |
@@ -626,8 +635,9 @@ a pass.
 ### What admission means for your pull request
 
 A new file is a new public path, and only the maintainer can admit one: the provenance record that covers it is
-private. The exceptions are a test the [test-file class rule](#new-test-files) covers and a page the
-[documentation class rule](#new-documentation-pages) covers, which need no admission. In your pull request, say who wrote each new file (and with which AI tool, if any) or, for code from
+private. Qualifying [tests](#new-test-files), [pages](#new-documentation-pages),
+[issue forms, titles and Ace packages](#new-forms-titles-and-ace-packages) need no admission.
+In your pull request, say who wrote each new file (and with which AI tool, if any) or, for code from
 another project, the project, exact revision and licence. List the new files in the pull request; do not edit `PUBLIC_EXPORT.json` or the ledger to make the check pass. The maintainer admits each new
 file's origin: its class and, for imported code, the upstream project, revision and licence. Your later edits to
 a file you wrote need no new admission, as long as that claim still holds. The exception is a file imported

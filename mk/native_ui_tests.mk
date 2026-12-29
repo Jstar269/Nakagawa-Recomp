@@ -26,6 +26,7 @@ native-core-objects-player:
 # Test-binary recipes, shared by the standalone *-test-bin targets and native-core-tests.
 define PLAYER_STATE_TEST_BIN_CMD
 $(CC) -std=c99 -Wall -Wextra -DNK_TITLE_MANIFEST_TEST_SEAMS -DNK_SAVES_TEST_SEAMS -DNK_PLAYER_STATE_TEST_SEAMS -DPYTHON_VERSION_PROBE_TIMEOUT_MS=120000 -Isrc/core -Isrc/core/generated -Isrc/rt -Isrc/player -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
+	$(if $(NK_SESSION_RUNTIME),-DNK_SESSION_RUNTIME=\"$(abspath $(NK_SESSION_RUNTIME))\") \
 	$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/player/input_settings.c src/player/player_state.c src/player/discord_presence.c src/player/cover_art.c src/player/iso_reader.c src/player/package_builder.c src/player/setup_staging.c \
 	src/core/nk_adhoc_lan_host.c src/player/cheat_db.c tests/native/native_test_isolation.c tests/native/test_player_state.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_player_state$(EXE_EXT)
 endef
@@ -649,6 +650,8 @@ shared-helpers-selftest:
 		-o $(BUILD_ROOT)/test_shared_helpers$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_shared_helpers$(EXE_EXT)
 
+# The real recorder, for the player's recorded session and its replay (check_recording_replay, #4969).
+native-core-tests: private NK_SESSION_RUNTIME = $(BUILD_DIR)/nkstate_selftest.exe
 native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native-core-objects-core native-core-objects-player $(LIBCHDR_LIB) clay-layout-selftest nk-ui-core-selftest nk-ui-player-screens-selftest nk-ui-overlay-screens-selftest nk-ui-overlay-host-selftest nk-ui-sdlr-selftest nk-ui-vk-selftest nk-ui-focus-selftest shared-helpers-selftest
 	$(NK_REQUIRE_POSIX_SHELL)
 	@$(if $(NATIVE_CORE_NO_SDL3),echo "native-core-tests (Linux no-SDL3 subset): SKIP psmf-media-focused-selftest (SDL3 not found by build discovery)")

@@ -87,15 +87,15 @@ LEFT_ALONE = {
                          "SR_HIGH_CONTRAST_FOCUS", "SR_PAUSE_IN_BACKGROUND", "SR_PRESENT_SCALING", "SR_REDUCE_MOTION",
                          "SR_VSYNC"),
     # What a PSP's owner sets on the console itself.
-    "console settings": ("SR_HOST_TIME_ZONE", "SR_NICKNAME"),
+    "console settings": ("SR_GAME_LANGUAGE", "SR_HOST_TIME_ZONE", "SR_NICKNAME"),
     # Inert while the table fixes SR_ADHOC_ENABLED=0 and SR_CHEATS=0.
     "online-play and cheat details": ("SR_ADHOC_BUILD", "SR_ADHOC_CROSS_PLAY", "SR_ADHOC_NAME_MARK",
                                       "SR_ADHOC_OFF_FILE", "SR_ADHOC_PORT_OFFSET",
                                       "SR_ADHOC_ROOM_TAG", "SR_ADHOC_SERVER",
                                       "SR_CHEATS_CHOICES", "SR_CHEATS_FILE",
                                       "SR_LOCAL_PLAY_HOST", "SR_OFFLINE_FILE"),
-    # Inert while the table fixes SR_ACE=off: an Authentic run has no fast forward.
-    "fast forward": ("SR_FAST_FORWARD_SPEED",),
+    # Neither setting is read while the table fixes SR_ACE=off.
+    "play mode details": ("SR_FAST_FORWARD_SPEED", "SR_MOVIE_CAPTIONS"),
     # The game a Lite build is, and the folders and files it runs from and writes to.
     "the game and its paths": ("SR_BOOT_EVENT_FILE", "SR_BOOT_PATH", "SR_CODE_CAPTURE", "SR_DATAROOT",
                                "SR_DISC_ID", "SR_FONTDIR", "SR_FSDIR", "SR_GAME_TITLE",

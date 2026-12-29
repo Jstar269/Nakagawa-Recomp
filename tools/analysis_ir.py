@@ -22,6 +22,7 @@ an annotation never adds, removes or renames an analyzer fact.
     python tools/analysis_ir.py annotate --ir ir.json --annotations notes.json --out report.json
     python tools/analysis_ir.py export-annotations --ir ir.json --out notes.json
     python tools/analysis_ir.py explain --ir ir.json 0x08804068
+    python tools/analysis_ir.py pseudocode --ir ir.json 0x08804068
 """
 
 from __future__ import annotations
@@ -39,13 +40,50 @@ ANNOTATION_REPORT_SCHEMA = "nakagawa-analysis-annotation-report-v1"
 CFG_SCHEMA_VERSION = 2
 
 ANNOTATION_KINDS = ("function-start", "not-function-start", "function-name", "indirect-targets",
-                    "switch-table", "no-return")
+                    "switch-table", "no-return", "constant", "stack-variable")
 EVIDENCE_CLASSES = ("analyzer", "decompiler", "manual", "runtime", "hardware")
 CONFIDENCES = ("low", "medium", "high")
 # Edge kinds that end a basic block at their source (after the delay slot).
 _TRANSFER_KINDS = frozenset({"call", "branch", "direct-branch", "direct-jump", "tail-call",
                              "unresolved-indirect"})
 _FUNCTION_CLASSES = ("callable", "resume")
+
+# Public PSPSDK import assembly and matching headers at the pinned revision.
+# Expand the scalar aliases from pspkerneltypes.h so the declarations stand alone.
+_SDK = "pspdev/pspsdk@6958d673dc3f52e90c52e8f45ab079ec2941a04a"
+_PROTOTYPES = {
+    ("IoFileMgrForUser", 0x109F50BC): "int sceIoOpen(const char *, int, int);",
+    ("IoFileMgrForUser", 0x27EB27B8): "long long sceIoLseek(int, long long, int);",
+    ("IoFileMgrForUser", 0x42EC03AC): "int sceIoWrite(int, const void *, unsigned int);",
+    ("IoFileMgrForUser", 0x6A638D83): "int sceIoRead(int, void *, unsigned int);",
+    ("IoFileMgrForUser", 0x810C4BC3): "int sceIoClose(int);",
+    ("LoadExecForUser", 0x05572A5F): "void sceKernelExitGame(void);",
+    ("ThreadManForUser", 0x293B45B8): "int sceKernelGetThreadId(void);",
+    ("ThreadManForUser", 0x9ACE131E): "int sceKernelSleepThread(void);",
+    ("ThreadManForUser", 0xAA73C935): "int sceKernelExitThread(int);",
+    ("ThreadManForUser", 0xCEADEB47): "int sceKernelDelayThread(unsigned int);",
+    ("ThreadManForUser", 0xF475845D): "int sceKernelStartThread(int, unsigned int, void *);",
+    ("UtilsForUser", 0x79D1C3FA): "void sceKernelDcacheWritebackAll(void);",
+    ("sceAudio", 0x13F592BC): "int sceAudioOutputPannedBlocking(int, int, int, void *);",
+    ("sceAudio", 0x5EC81C55): "int sceAudioChReserve(int, int, int);",
+    ("sceCtrl", 0x1F4011E6): "int sceCtrlSetSamplingMode(int);",
+    ("sceCtrl", 0x6A2774F3): "int sceCtrlSetSamplingCycle(int);",
+    ("sceDisplay", 0x0E20F177): "int sceDisplaySetMode(int, int, int);",
+    ("sceDisplay", 0x289D82FE): "int sceDisplaySetFrameBuf(void *, int, int, int);",
+    ("sceDisplay", 0x36CDFADE): "int sceDisplayWaitVblank(void);",
+    ("sceDisplay", 0x984C27E7): "int sceDisplayWaitVblankStart(void);",
+    ("sceDisplay", 0x9C6EAAD7): "unsigned int sceDisplayGetVcount(void);",
+    ("sceUtility", 0x8874DBE0): "int sceUtilitySavedataGetStatus(void);",
+    ("sceUtility", 0x9790B33C): "int sceUtilitySavedataShutdownStart(void);",
+    ("sceUtility", 0xD4B95FFB): "void sceUtilitySavedataUpdate(int);",
+}
+
+
+def import_fact(address: int, library: str, nid: int) -> dict:
+    """A module stub and the public declaration, if this exact import is known."""
+    prototype = _PROTOTYPES.get((library, nid))
+    return {"address": address, "library": library, "nid": nid, "prototype": prototype,
+            "source": _SDK if prototype else None, "confidence": "high" if prototype else "unknown"}
 
 
 class IRError(ValueError):
@@ -333,6 +371,9 @@ def build_ir(report: dict) -> dict:
         "blocks": blocks,
         "instructions": instructions,
         "callgraph": callgraph,
+        "imports": [import_fact(row["address"], row["library"], row["nid"])
+                    for row in report.get("imports", ())],
+        "exports": report.get("exports", []),
         "xrefs": [{"target": target, "refs": refs} for target, refs in sorted(xrefs.items())],
         "interior_entries": report["interior_entries"],
         "continuations": report["continuation_edges"],
@@ -432,10 +473,14 @@ def load_annotations(document) -> list[dict]:
             raise IRError("ANNOTATION_ROW", f"{where}: evidence_class must be one of {', '.join(EVIDENCE_CLASSES)}")
         if row.get("confidence") not in CONFIDENCES:
             raise IRError("ANNOTATION_ROW", f"{where}: confidence must be one of {', '.join(CONFIDENCES)}")
-        if row["kind"] == "function-name":
+        if row["kind"] in ("function-name", "stack-variable"):
             name = row.get("name")
             if not isinstance(name, str) or not name.strip():
-                raise IRError("ANNOTATION_ROW", f"{where}: function-name needs a non-empty name")
+                raise IRError("ANNOTATION_ROW", f"{where}: {row['kind']} needs a non-empty name")
+        if row["kind"] == "stack-variable" and type(row.get("offset")) is not int:
+            raise IRError("ANNOTATION_ROW", f"{where}: stack-variable needs an integer offset")
+        if row["kind"] == "constant" and type(row.get("value")) is not int:
+            raise IRError("ANNOTATION_ROW", f"{where}: constant needs an integer value")
         if row["kind"] in ("indirect-targets", "switch-table"):
             targets = row.get("targets")
             if not isinstance(targets, list) or not targets or any(type(t) is not int for t in targets):
@@ -505,6 +550,12 @@ def apply_annotations(ir: dict, annotations: list[dict]) -> dict:
                     verdict(agreements, row, "resolved transfer", "every annotated target is an analyzer edge")
                 else:
                     verdict(advisories, row, "resolved transfer", "extra targets are advice only")
+        elif kind in ("constant", "stack-variable"):
+            if insn is None:
+                verdict(disagreements, row, "not analyzed code", "the address is not an analyzed instruction")
+            else:
+                note = f"value {row['value']}" if kind == "constant" else f"{row['name']} at sp{row['offset']:+d}"
+                verdict(advisories, row, "no inferred variable or constant", note)
         elif kind == "no-return":
             callers = [ref for ref in incoming.get(address, ()) if ref["kind"] == "call"]
             if function is None:
@@ -545,6 +596,10 @@ def explain(ir: dict, address: int, annotation_report: dict | None = None) -> li
     insns = {i["address"]: i for i in ir["instructions"]}
     functions = {f["entry"]: f for f in ir["functions"]}
     lines = [f"0x{address:08x}"]
+    for stub in ir.get("imports", ()):
+        if stub["address"] == address:
+            lines.append(f"  import {stub['library']} 0x{stub['nid']:08x} "
+                         f"{stub['prototype'] or 'unknown signature'} [{stub['confidence']}]")
     insn = insns.get(address)
     if insn is None:
         lines.append("  not an analyzed instruction")
@@ -595,6 +650,72 @@ def explain(ir: dict, address: int, annotation_report: dict | None = None) -> li
 
 
 # ---------------------------------------------------------------------------
+# Advisory expressions
+# ---------------------------------------------------------------------------
+
+def _expression(insn: dict, transfer: dict | None) -> str:
+    word = insn["word"]
+    op, rs, rt, rd = word >> 26, (word >> 21) & 31, (word >> 16) & 31, (word >> 11) & 31
+    left, right = (f"r{r}" if r else "0" for r in (rs, rt))
+    if transfer:
+        kind, target = transfer["kind"], transfer["target"]
+        if target is None:
+            return f"{kind} via {left}"
+        if op in (4, 5, 20, 21):
+            condition = f"{left} {'==' if op in (4, 20) else '!='} {right}"
+        elif op in (1, 6, 7, 22, 23):  # the rt field of opcode 1 says which test it is
+            test = {6: "<=", 7: ">", 22: "<=", 23: ">"}.get(op, ">=" if rt & 1 else "<")
+            condition = f"{left} {test} 0"
+        elif op in (17, 18):
+            condition = f"unknown condition (0x{word:08x})"
+        else:
+            return f"{kind} 0x{target:08x}"
+        return f"if {condition} {'call' if kind == 'call' else 'goto'} 0x{target:08x}"
+    offset = (word & 0x7fff) - (word & 0x8000)
+    address = f"{left} {'-' if offset < 0 else '+'} {abs(offset)}"
+    if word == 0:
+        return "nop"
+    if op == 9 and rt:
+        return f"{right} = {address if rs else offset}"
+    if op == 15 and not rs and rt:
+        return f"{right} = 0x{word & 0xffff:04x}0000"
+    if op == 0 and (word & 0x7ff) == 0x21 and rd:
+        return f"r{rd} = {left} + {right}"
+    if op == 0 and not rs and (word & 63) == 0 and rd:
+        return f"r{rd} = {right} << {(word >> 6) & 31}"
+    if op == 0x0b and rt:
+        return f"{right} = {left} <u {offset & 0xffffffff}"
+    if op == 0x23 and rt:
+        return f"{right} = load32({address})"
+    if op == 0x2b:
+        return f"store32({address}, {right})"
+    return f"unknown expression (0x{word:08x})"
+
+
+def pseudocode(ir: dict, entry: int) -> list[str]:
+    """Show only blocks the IR attributes to this entry, including shared blocks."""
+    if not any(f["entry"] == entry for f in ir["functions"]):
+        raise IRError("IR_ENTRY", f"no entry at 0x{entry:08x}")
+    transfers = {edge["source"]: edge for block in ir["blocks"] for edge in block["successors"]
+                 if edge["kind"] in _TRANSFER_KINDS or edge["kind"] == "return"}
+    lines = [f"Advisory pseudocode for 0x{entry:08x} (32-bit words, transfers after delay slots)"]
+    for insn in ir["instructions"]:
+        if entry not in insn["owners"]:
+            continue
+        pc = insn["address"]
+        slot = ""
+        if insn["delay_slot_of"] is not None:
+            annul = insn.get("delay_slot_annulled_when_not_taken")
+            slot = " [delay, taken only]" if annul else " [delay]"
+            if annul is None:
+                slot = " [delay, annulment unknown]"
+        lines.append(f"0x{pc:08x}  {_expression(insn, transfers.get(pc))}{slot}")
+    if len(lines) == 1:
+        raise IRError("IR_ENTRY", f"no instructions owned by 0x{entry:08x}")
+    return lines
+
+
+# ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
 
@@ -632,6 +753,9 @@ def main(argv: list[str] | None = None) -> int:
     x.add_argument("--ir", required=True)
     x.add_argument("--annotation-report")
     x.add_argument("address")
+    p = sub.add_parser("pseudocode", help="show advisory expressions for one entry")
+    p.add_argument("--ir", required=True)
+    p.add_argument("entry", type=lambda s: int(s, 0))
     args = parser.parse_args(argv)
     try:
         if args.command == "build":
@@ -660,6 +784,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "export-annotations":
             ir = load_ir(Path(args.ir).read_text(encoding="utf-8"))
             _write(args.out, canonical_json(export_annotations(ir)))
+        elif args.command == "pseudocode":
+            ir = load_ir(Path(args.ir).read_text(encoding="utf-8"))
+            sys.stdout.write("\n".join(pseudocode(ir, args.entry)) + "\n")
         elif args.command == "explain":
             ir = load_ir(Path(args.ir).read_text(encoding="utf-8"))
             annotation_report = _read_json(args.annotation_report) if args.annotation_report else None
@@ -671,7 +798,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 __all__ = ["IRError", "apply_annotations", "build_ir", "canonical_json", "explain", "export_annotations",
-           "gpr_effects", "load_annotations", "load_ir", "ownership_parity"]
+           "gpr_effects", "import_fact", "load_annotations", "load_ir", "ownership_parity", "pseudocode"]
 
 if __name__ == "__main__":
     raise SystemExit(main())

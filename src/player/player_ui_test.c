@@ -1529,12 +1529,13 @@ const char *player_ui_test_view_name(PlayerView view) {
 
 static const char *player_ui_test_wizard_step_name(WizardStep step) {
     switch (step) {
-    case WIZARD_STEP_WELCOME: return "welcome";
     case WIZARD_STEP_SELECT_GAME: return "select_game";
     case WIZARD_STEP_INSPECT_VERIFY: return "inspect_verify";
-    case WIZARD_STEP_SYSTEM_FONTS: return "system_fonts";
-    case WIZARD_STEP_ONLINE_OPTIONS: return "online_options";
-    case WIZARD_STEP_READY_LAUNCH: return "ready_launch";
+    case WIZARD_STEP_LOOK: return "look";
+    case WIZARD_STEP_CONTROLS: return "controls";
+    case WIZARD_STEP_NAME: return "name";
+    case WIZARD_STEP_UPDATES: return "updates";
+    case WIZARD_STEP_PLAY: return "play";
     default: return "unknown";
     }
 }
@@ -1684,7 +1685,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
     printf("[PLAYER_UI_TEST] frame=%d ticks_ms=%llu view=%s "
            "selected=%d selected_disc=%s selected_title_id=%s "
            "wizard_step=%s "
-           "font_confirmed=%d extracting=%d extraction_percent=%d extraction_cancel=%d error=%s "
+           "extracting=%d extraction_percent=%d extraction_cancel=%d error=%s "
            "bad_disc_notice=%d "
            "picker=%d package_building=%d package_cancelled=%d download_cancel=%d profile_fallback=%d "
            "controller_capturing=%d controller_conflicts=%d calibrating=%d "
@@ -1726,7 +1727,6 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            selected ? selected->disc_id : "NONE",
            selected ? selected->title_id : "NONE",
            player_ui_test_wizard_step_name(app->wizard.step),
-           app->wizard.font_confirmed ? 1 : 0,
            app->wizard.is_extracting ? 1 : 0, app->wizard.extraction_percent,
            player_app_wizard_cancel_requested(app) ? 1 : 0,
            app->last_error.error_code[0] ? app->last_error.error_code : "NONE",
@@ -2039,6 +2039,13 @@ static bool player_ui_test_write_enhancement(const PlayerApp *app, const char *d
 
 void player_ui_test_init(PlayerUiTest *t) {
     memset(t, 0, sizeof(*t));
+    const char *port = getenv("NK_UI_TEST_HTTP_PORT");
+    if (port && getenv("NK_UI_TEST_NATIVE_HTTP")) {
+        char *end;
+        long number = strtol(port, &end, 10);
+        if (*end == '\0' && number > 0 && number <= 65535)
+            package_builder_test_http_loopback((unsigned short)number);
+    }
     s_ui_test_main_thread = SDL_GetCurrentThreadID();
     t->events = "";
     t->wait_package_status_target = NK_RUNTIME_PACKAGE_UNKNOWN;
@@ -4252,6 +4259,10 @@ void player_ui_test_begin_removal(void) {
     SDL_SetAtomicInt(&s_ui_test_removal_released, 0);
 }
 
+void player_ui_test_removal_ended(bool stopped) {
+    printf("[PLAYER_UI_TEST] removal_ended stopped=%d\n", stopped);
+}
+
 void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
     const char *hold = getenv("NK_UI_TEST_REMOVE_HOLD_MS");
     if (!hold || !hold[0]) return;
@@ -5028,9 +5039,12 @@ static bool player_ach_test_request(void *options, const char *url, const char *
         }
     }
     if (!dir || !dir[0] || !name[0]) return false;
-    if (getenv("NK_UI_TEST_HTTP_PORT"))
-        return package_http_test_loopback(http, url, allowed_hosts, method, content_type,
-                                          body, body_size, out);
+    if (getenv("NK_UI_TEST_HTTP_PORT")) {
+        if (!package_http_test_loopback(options, url, allowed_hosts, method, content_type,
+                                        body, body_size, out)) return false;
+        if (!post && final_url && final_url[0]) out->final_url = final_url;
+        return true;
+    }
     const int written = snprintf(path, sizeof(path), "%s%c%s%s", dir,
                                  nk_platform_path_separator(), name, post ? ".json" : "");
     if (written <= 0 || (size_t)written >= sizeof(path) ||

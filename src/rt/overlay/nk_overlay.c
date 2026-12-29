@@ -275,6 +275,9 @@ NkOverlayAction nk_overlay_frame(NkUi *ui, NkOverlayState *state, const NkOverla
     case NK_OVERLAY_SCREEN_SETTINGS:
         result = nk_overlay_page_settings(ui, state, model);
         break;
+    case NK_OVERLAY_SCREEN_CHEATS:
+        result = nk_overlay_page_cheats(ui, state, model);
+        break;
     case NK_OVERLAY_SCREEN_CONTROLS:
         result = nk_overlay_page_controls(ui, state, model);
         break;

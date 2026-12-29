@@ -2674,11 +2674,17 @@ Sdl3VkInsets sdl3vk_present_inset(int dw, int dh) {
     return in;
 }
 
-/* Where the window's picture goes in a dw x dh swapchain image: the present scaling's fit, clear
- * of a display cutout (#4038). */
-static Sdl3VkPresentPlan sdl3vk_window_plan(int srcw, int srch, int dw, int dh) {
-    return sdl3vk_present_plan_inset(s_scaling, srcw, srch, dw, dh, sdl3vk_present_inset(dw, dh),
-                                     (int)s_max_image_dim);
+/* Keep the picture at the top even while the pause menu or a controller hides the pad. */
+static Sdl3VkPresentPlan window_picture(int mode, int srcw, int srch, int dw, int dh) {
+    const Sdl3VkInsets in = sdl3vk_present_inset(dw, dh);
+    Sdl3VkPresentPlan p = sdl3vk_present_plan_inset(mode, srcw, srch, dw, dh, in, (int)s_max_image_dim);
+    if (s_host_android && dh > dw && p.h > 0)
+        p.y = in.top <= dh - p.h ? in.top : 0;
+    return p;
+}
+
+Sdl3VkPresentPlan sdl3vk_window_plan(int srcw, int srch, int dw, int dh) {
+    return window_picture(s_scaling, srcw, srch, dw, dh);
 }
 
 /* The game window, created centred on the launcher's display so it never appears on
@@ -3294,6 +3300,9 @@ int sdl3vk_init(const char *title) {
         (void)pad_mappings_load(mappings);
     pad_rescan(0);
     touch_pad_follow_pad();
+#ifdef SDL_PLATFORM_ANDROID
+    sdl3vk_set_play_paused(0);
+#endif
     fprintf(stderr, "sdl3vk: init ok (%ux%u swapchain, fmt %d, gamepad=%s)\n",
             s_swap_ext.width, s_swap_ext.height, (int)s_swap_fmt, s_pad ? "yes" : "no");
     return 1;
@@ -4084,7 +4093,7 @@ static void touch_apply_setting(void) {
  * system's gesture strips), so no zone lies where the system takes the touches. The display's
  * scale says how large the area is on the glass (nk_touch_per_mm, #5859). With no window, the PSP
  * screen's shape at unit height, no strips and no known size. */
-static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
+static void touch_safe_area(float *win_w, float *win_h, NkTouchArea *area) {
     int pw = 0, ph = 0, w = 0, h = 0;
     SDL_Rect safe;
     if (s_touch_test_window.w > 0.0f) {
@@ -4115,19 +4124,41 @@ static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
     }
 }
 
-/* A finger's position in the pad's area, and the area's shape, for the touch controls. SDL
- * divides an Android position, which has a fraction, by the window's size less one and does not
- * clamp it, so a finger inside the last pixel comes a little past 1 (#5951): it is on the edge. */
-static void touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, NkTouchShape *shape) {
+/* The pad's area: the safe area, and on a device held upright only what is below the picture. */
+static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
+    touch_safe_area(win_w, win_h, area);
+    if (!s_host_android || *win_h <= *win_w) return;
+    /* Reserve the full PSP fit. Integer and wider sources can leave more room. */
+    const int w = (int)*win_w, h = (int)*win_h;
+    const Sdl3VkPresentPlan p = window_picture(SDL3VK_SCALING_BILINEAR, PSP_W, PSP_H, w, h);
+    const float bottom = area->y + area->h;
+    if (area->y < p.y + p.h) area->y = (float)(p.y + p.h);
+    /* Zones are sized in pad heights. Keep the stick clear of Select on tall phones. */
+    if (bottom - area->y > 0.75f * area->w) area->y = bottom - 0.75f * area->w;
+    area->h = bottom - area->y;
+}
+
+/* A finger's position in the pad's area, and the area's shape, for the touch controls; false when
+ * the picture leaves the pad no room. SDL divides an Android position, which has a fraction, by
+ * the window's size less one and does not clamp it, so a finger inside the last pixel comes a
+ * little past 1 (#5951): it is on the edge. */
+static bool touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, NkTouchShape *shape) {
     float ww = 0.0f, wh = 0.0f;
     NkTouchArea area;
     touch_window_area(&ww, &wh, &area);
+    if (area.h <= 0.0f) return false;
     nk_touch_area_point(&area, ww, wh, SDL_clamp(t->x, 0.0f, 1.0f), SDL_clamp(t->y, 0.0f, 1.0f),
                         x, y, shape);
+    return true;
 }
 
 int sdl3vk_touch_routed(void) {
     return s_touch_routed && !sdl3vk_get_input_profile()->touch_pad_off;
+}
+
+static int touch_pad_active(void) {
+    return sdl3vk_touch_routed() && !s_touch_pad_yields && !s_text_claim && !s_claim_sink &&
+           !s_app_background;
 }
 
 int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
@@ -4136,8 +4167,7 @@ int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
     if (!out || pixel_w <= 0 || pixel_h <= 0) return 0;
     /* Drawn only where fingers reach the game: not while a controller was used last, nor while
      * the overlay or the on-screen keyboard has the input, nor in the background. */
-    if (!sdl3vk_touch_routed() || s_touch_pad_yields || s_text_claim || s_claim_sink || s_app_background)
-        return 0;
+    if (!touch_pad_active()) return 0;
     touch_window_area(&ww, &wh, &area);
     if (ww <= 0.0f || wh <= 0.0f || area.w <= 0.0f || area.h <= 0.0f) return 0;
     const float sx = (float)pixel_w / ww, sy = (float)pixel_h / wh;
@@ -4167,7 +4197,7 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
         uint32_t before = 0, after = 0;
         float x = 0.0f, y = 0.0f;
         NkTouchShape shape;
-        touch_area_point(t, &x, &y, &shape);
+        if (!touch_area_point(t, &x, &y, &shape)) return;
         nk_touch_controls_sample(&s_touch, &before, NULL, NULL);
         if (nk_touch_controls_finger_down(&s_touch, (int64_t)t->fingerID, x, y, shape)) {
             pause_request_latch(SDL3VK_PAUSE_REQUEST_USER);
@@ -4180,8 +4210,10 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
     case SDL_EVENT_FINGER_MOTION: {
         float x = 0.0f, y = 0.0f;
         NkTouchShape shape;
-        touch_area_point(t, &x, &y, &shape);
-        nk_touch_controls_finger_motion(&s_touch, (int64_t)t->fingerID, x, y, shape);
+        if (touch_area_point(t, &x, &y, &shape))
+            nk_touch_controls_finger_motion(&s_touch, (int64_t)t->fingerID, x, y, shape);
+        else
+            nk_touch_controls_finger_up(&s_touch, (int64_t)t->fingerID);
         break;
     }
     default:   /* SDL_EVENT_FINGER_UP, SDL_EVENT_FINGER_CANCELED */
@@ -4470,8 +4502,15 @@ static void app_edges_reset(void) {
     s_app_edge_taken_ns = 0;
 }
 
+/* The Android UI thread can wake the next scheduler pump. Only that pump routes the event. */
+static atomic_bool s_touch_pending;
+
+bool sdl3vk_touch_pending(void) { return atomic_load(&s_touch_pending); }
+
 static bool SDLCALL pump_hold_watch(void *userdata, SDL_Event *ev) {
     (void)userdata;
+    if (ev->type >= SDL_EVENT_FINGER_DOWN && ev->type <= SDL_EVENT_FINGER_CANCELED)
+        atomic_store(&s_touch_pending, true);
     if (app_edge_watch(ev)) return true;
     if (SDL_GetCurrentThreadID() != s_pump_thread) return true;
     if (ev->type == SDL_EVENT_WINDOW_EXPOSED && ev->window.data1 == 1 && s_win &&
@@ -4641,11 +4680,15 @@ static void poll_input_on_this_stack(void *arg) {
     SDL_Event ev;
     pump_begin();
     sdl3vk_refresh_cutout();
+    atomic_store(&s_touch_pending, false);
     while (SDL_PollEvent(&ev)) {
         last_input_note(&ev);   /* before Android's Back reads as Esc */
         app_edges_apply(ev.common.timestamp);   /* the edges before this event, so it meets the right state */
         back_key_as_escape(&ev);
         if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) osk_key_reset();
+        if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || ev.type == SDL_EVENT_WINDOW_SAFE_AREA_CHANGED ||
+            ev.type == SDL_EVENT_DISPLAY_ORIENTATION)
+            nk_touch_controls_init(&s_touch);
         /* Device bookkeeping and quit are the window's own, claimed or not. */
         switch (ev.type) {
         case SDL_EVENT_QUIT: s_quit_requested = 1; break;
@@ -4979,6 +5022,63 @@ static void poll_input_on_this_stack(void *arg) {
 static int s_play_paused;
 static int s_display_kept_awake = -1;   /* what SDL was last told: 1 awake, 0 may sleep, -1 not yet */
 
+/* Project only the outer controls' vertical spans to their edge. SDL's safe area
+ * starts inside the gesture strip, so the buttons alone would miss it. */
+enum { TOUCH_EDGE_INTS = 5 * 4 };
+static int touch_edges(int edges[TOUCH_EDGE_INTS]) {
+    static const int ids[] = { NK_TOUCH_ZONE_L, NK_TOUCH_ZONE_R, NK_TOUCH_ZONE_CIRCLE,
+                               NK_TOUCH_ZONE_DPAD, NK_TOUCH_ZONE_STICK };
+    float w, h;
+    NkTouchArea area;
+    NkTouchZone zones[NK_TOUCH_ZONE_COUNT];
+    if (!touch_pad_active() || padscript_active()) return 0;
+    touch_window_area(&w, &h, &area);
+    nk_touch_zones(&area, zones);
+    int n = 0;
+    for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++) {
+        const NkTouchZone z = zones[ids[i]];
+        const int left = ids[i] != NK_TOUCH_ZONE_R && ids[i] != NK_TOUCH_ZONE_CIRCLE;
+        edges[n++] = left ? 0 : (int)floorf(z.x);
+        edges[n++] = (int)floorf(z.y);
+        edges[n++] = left ? (int)ceilf(z.x + z.w) : (int)w;
+        edges[n++] = (int)ceilf(z.y + z.h);
+    }
+    return n;
+}
+
+#ifdef SDL_PLATFORM_ANDROID
+static void android_play_state(void *arg) {
+    static int last_playing = -1, last_count, last_edges[TOUCH_EDGE_INTS];
+    const int playing = *(int *)arg;
+    int edges[TOUCH_EDGE_INTS];
+    const int count = playing ? touch_edges(edges) : 0;
+    if (playing == last_playing && count == last_count &&
+        !memcmp(edges, last_edges, count * sizeof(int))) return;
+    JNIEnv *env = SDL_GetAndroidJNIEnv();
+    if (!env) return;
+    jobject activity = SDL_GetAndroidActivity();
+    if (!activity) return;
+    jclass cls = (*env)->GetObjectClass(env, activity);
+    jmethodID set = cls ? (*env)->GetMethodID(env, cls, "setPlayState", "(Z[I)V") : NULL;
+    jintArray rects = set ? (*env)->NewIntArray(env, count) : NULL;
+    if (rects) {
+        if (count) (*env)->SetIntArrayRegion(env, rects, 0, count, edges);
+        if (!(*env)->ExceptionCheck(env))
+            (*env)->CallVoidMethod(env, activity, set, playing, rects);
+    }
+    if (!rects || (*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "sdl3vk: could not send play state to TitleActivity\n");
+    }
+    if (rects) (*env)->DeleteLocalRef(env, rects);
+    if (cls) (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, activity);
+    last_playing = playing;
+    last_count = count;
+    memcpy(last_edges, edges, count * sizeof(int));
+}
+#endif
+
 /* Run on the thread's own stack (sr_coro_call_on_thread_stack): on Android the setting goes
  * through Java. */
 static void display_awake_on_this_stack(void *arg) {
@@ -4989,6 +5089,10 @@ static void display_awake_on_this_stack(void *arg) {
 static void display_awake_sync(void) {
     if (!SDL_WasInit(SDL_INIT_VIDEO)) return;
     const int awake = !s_play_paused && !sdl3vk_window_minimized();
+#ifdef SDL_PLATFORM_ANDROID
+    int playing = awake && !s_quit_requested;
+    if (s_win) sr_coro_call_on_thread_stack(android_play_state, &playing);
+#endif
     if (awake == s_display_kept_awake) return;
     int result = awake;
     sr_coro_call_on_thread_stack(display_awake_on_this_stack, &result);
@@ -7184,8 +7288,30 @@ int sdl3vk_overlay_extent(int *w, int *h, int *rgba) {
     return 1;
 }
 
+/* Uploads and draws share a queue. The transfer barriers order the draw, so only reuse
+ * or destruction of the staging memory and command buffer needs a host wait. */
+static int s_overlay_upload_pending;
+
+static int overlay_upload_ready(uint64_t timeout) {
+    if (!s_overlay_upload_pending) return 1;
+    VkResult r = PSTEP_VK(PSTEP_OVL_WAIT, vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, timeout));
+    if (r == VK_TIMEOUT) return SDL3VK_OVERLAY_BUSY;
+    if (vk_failed(r, "the pause menu upload's vkWaitForFences")) {
+        /* The upload may still be running: s_cmd and s_fence cannot be reused (#1377). */
+        if (!sdl3vk_device_lost())
+            fprintf(stderr, "sdl3vk: pause overlay upload fence wait failed: %d; the renderer is terminal\n",
+                    (int)r);
+        s_renderer_terminal = 1;
+        return -1;
+    }
+    s_overlay_upload_pending = 0;
+    return 1;
+}
+
 void sdl3vk_overlay_release(void) {
     if (!s_dev) return;
+    if (!sdl3vk_device_lost()) (void)overlay_upload_ready(UINT64_MAX);
+    s_overlay_upload_pending = 0;
     if (s_ovl_img || s_ovl_buf || s_ovl_layer_base_img || s_ovl_layer_menu_img ||
         s_ovl_layer_comp_img || s_ovl_layer_base_buf || s_ovl_layer_menu_buf ||
         s_ovl_layer_vbuf || s_ovl_layer_pipe || s_ovl_layer_pass)
@@ -7310,17 +7436,8 @@ static int overlay_upload_submit(void) {
         return 0;
     }
     sdl3vk_note_gpu_work("a pause menu upload", 1u);
-    r = PSTEP_VK(PSTEP_OVL_WAIT, vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX));
-    if (r != VK_SUCCESS) {
-        /* The upload may still be running: s_cmd and s_fence cannot be reused (#1377). */
-        (void)vk_failed(r, "the pause menu upload's vkWaitForFences");
-        if (!sdl3vk_device_lost())
-            fprintf(stderr, "sdl3vk: pause overlay upload fence wait failed: %d; the renderer is terminal\n",
-                    (int)r);
-        s_renderer_terminal = 1;
-        return 0;
-    }
-    return 1;
+    s_overlay_upload_pending = 1;
+    return overlay_upload_ready(0) >= 0;
 }
 
 static int overlay_ensure(uint32_t w, uint32_t h) {
@@ -7367,12 +7484,10 @@ fail:
     return 0;
 }
 
-/* Copies the composed pixels into the overlay image. It runs once per change, so a blocking
- * one-off submission is fine; every present that read the old image has finished first. */
+/* Every present that read the old image has finished first. */
 static int overlay_upload(const void *px, int pitch) {
     const size_t row = (size_t)s_ovl_w * 4u;
     if (pitch < 0 || (size_t)pitch < row) return 0;
-    if (!wait_all_present_frames()) return 0;
     if ((size_t)pitch == row)
         memcpy(s_ovl_buf_map, px, row * s_ovl_h);   /* rows without padding: one copy */
     else
@@ -7423,33 +7538,19 @@ static VkFilter overlay_scale_blit(VkImageBlit *ib) {
     return overlay_scale_blit_for(s_ovl_w, s_ovl_h, ib);
 }
 
-int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
-    if (s_renderer_terminal || !s_dev) return -1;
-    if (s_quit_requested) return 0;
-    /* A window surface replaced here means a new swapchain: the image is composed again. None
-     * now (the app is in the background) shows nothing, and the renderer goes on (#360). */
-    if (s_app_background || s_surface_lost || !s_swap) return surface_ready() > 0 ? 2 : -1;
-    int order = 0;
-    const uint32_t w = s_swap_ext.width, h = s_swap_ext.height;
-    if (!overlay_format_order(s_swap_fmt, &order)) return -1;
-    if (px) {
-        /* An image larger than the extent was composed for another one: composed again. */
-        if (iw <= 0 || ih <= 0) return -1;
-        if ((uint32_t)iw > w || (uint32_t)ih > h) return 2;
-        if (!overlay_ensure((uint32_t)iw, (uint32_t)ih) || !overlay_upload(px, pitch)) {
-            s_ovl_valid = 0;
-            return -1;
-        }
-        s_ovl_for_w = w;
-        s_ovl_for_h = h;
+/* A new upload can replace both layers, so check all readers before changing either. */
+static int overlay_ready(int upload) {
+    for (uint32_t i = 0; i < PRESENT_FRAMES; i++) {
+        if (!upload && i != s_frame_cursor) continue;
+        int ready = poll_present_frame(&s_frame[i]);
+        if (ready <= 0) return ready < 0 ? -1 : SDL3VK_OVERLAY_BUSY;
     }
-    if (!s_ovl_valid || s_ovl_for_w != w || s_ovl_for_h != h || s_ovl_fmt != s_swap_fmt) return 2;
+    return upload ? overlay_upload_ready(0) : 1;
+}
 
-    PresentFrame *f = &s_frame[s_frame_cursor];
-    if (!wait_present_frame(f)) return -1;
-    uint32_t idx = 0;
-    VkResult ar = PSTEP_VK(PSTEP_ACQUIRE, vkAcquireNextImageKHR(s_dev, s_swap, UINT64_MAX, f->sem_acq,
-                                                                VK_NULL_HANDLE, &idx));
+static int overlay_acquire(PresentFrame *f, uint32_t *idx) {
+    VkResult ar = PSTEP_VK(PSTEP_ACQUIRE, present_acquire(0, f->sem_acq, idx));
+    if (ar == VK_NOT_READY || ar == VK_TIMEOUT) return SDL3VK_OVERLAY_BUSY;
     if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
         return overlay_rebuild_swapchain(0);
     }
@@ -7464,14 +7565,47 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
         return overlay_step_failed("the acquire", ar);
     }
-    /* From here to the submit a failure leaves the image acquired and f->sem_acq to be
-     * signalled, as in present_common: the renderer is terminal (#1377). */
+    /* As in present_common, sem_acq orders the previous use of this image. Never
+     * abandon an acquired image or its semaphore just because that fence is pending. */
+    const VkFence fence = present_image_claim(*idx, f);
+    if (fence) {
+        VkResult r = PSTEP_VK(PSTEP_IMAGE_WAIT, vkGetFenceStatus(s_dev, fence));
+        if (r != VK_NOT_READY && vk_failed(r, "the pause menu's swapchain image vkGetFenceStatus")) {
+            if (!sdl3vk_device_lost())
+                terminal_line("sdl3vk: pause image fence status failed: %d\n", (int)r);
+            s_renderer_terminal = 1;
+            return -1;
+        }
+    }
+    return 1;
+}
+
+int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
+    if (s_renderer_terminal || !s_dev) return -1;
+    if (s_quit_requested) return 0;
+    if (s_app_background || s_surface_lost || !s_swap) return surface_ready() > 0 ? 2 : -1;
+    int order = 0;
+    const uint32_t w = s_swap_ext.width, h = s_swap_ext.height;
+    if (!overlay_format_order(s_swap_fmt, &order)) return -1;
+    int ready = overlay_ready(px != NULL);
+    if (ready != 1) return ready;
+    if (px) {
+        if (iw <= 0 || ih <= 0) return -1;
+        if ((uint32_t)iw > w || (uint32_t)ih > h) return 2;
+        if (!overlay_ensure((uint32_t)iw, (uint32_t)ih) || !overlay_upload(px, pitch)) {
+            s_ovl_valid = 0;
+            return -1;
+        }
+        s_ovl_for_w = w;
+        s_ovl_for_h = h;
+    }
+    if (!s_ovl_valid || s_ovl_for_w != w || s_ovl_for_h != h || s_ovl_fmt != s_swap_fmt) return 2;
+
+    PresentFrame *f = &s_frame[s_frame_cursor];
+    uint32_t idx = 0;
+    ready = overlay_acquire(f, &idx);
+    if (ready != 1) return ready;
     const char *fail_why = NULL;
-    const VkFence image_fence = present_image_claim(idx, f);
-    if (image_fence &&
-        vk_failed(PSTEP_VK(PSTEP_IMAGE_WAIT, vkWaitForFences(s_dev, 1, &image_fence, VK_TRUE, UINT64_MAX)),
-                  "the pause menu's swapchain image vkWaitForFences"))
-        fail_why = "swapchain image fence wait failed";
 
     VkCommandBuffer cmd = f->cmd;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -7903,7 +8037,6 @@ static int overlay_upload_layers(const void *base_px, int base_pitch,
     const size_t row = (size_t)s_ovl_layer_w * 4u;
     if (base_px && (base_pitch < 0 || (size_t)base_pitch < row)) return 0;
     if (menu_px && (menu_pitch < 0 || (size_t)menu_pitch < row)) return 0;
-    if (!wait_all_present_frames()) return 0;
     if (base_px)
         overlay_copy_rows(s_ovl_layer_base_buf_map, base_px, base_pitch, s_ovl_layer_w, s_ovl_layer_h);
     if (menu_px)
@@ -7991,6 +8124,8 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
     int order = 0;
     const uint32_t w = s_swap_ext.width, h = s_swap_ext.height;
     if (!overlay_format_order(s_swap_fmt, &order)) return -1;
+    int ready = overlay_ready(base_px || menu_px);
+    if (ready != 1) return ready;
     if (base_px || menu_px) {
         if (iw <= 0 || ih <= 0) return -1;
         if ((uint32_t)iw > w || (uint32_t)ih > h) return 2;
@@ -8013,26 +8148,10 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
         return 2;
 
     PresentFrame *f = &s_frame[s_frame_cursor];
-    if (!wait_present_frame(f)) return -1;
     uint32_t idx = 0;
-    VkResult ar = PSTEP_VK(PSTEP_ACQUIRE, vkAcquireNextImageKHR(s_dev, s_swap, UINT64_MAX, f->sem_acq,
-                                                                VK_NULL_HANDLE, &idx));
-    if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
-        return overlay_rebuild_swapchain(0);
-    }
-    if (ar == VK_ERROR_SURFACE_LOST_KHR) {
-        s_surface_lost = 1;
-        return surface_ready() > 0 ? 2 : -1;
-    }
-    if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
-        return overlay_step_failed("the acquire", ar);
-    }
+    ready = overlay_acquire(f, &idx);
+    if (ready != 1) return ready;
     const char *fail_why = NULL;
-    const VkFence image_fence = present_image_claim(idx, f);
-    if (image_fence &&
-        vk_failed(PSTEP_VK(PSTEP_IMAGE_WAIT, vkWaitForFences(s_dev, 1, &image_fence, VK_TRUE, UINT64_MAX)),
-                  "the pause menu's swapchain image vkWaitForFences"))
-        fail_why = "swapchain image fence wait failed";
 
     VkCommandBuffer cmd = f->cmd;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -8359,6 +8478,10 @@ void sdl3vk_shutdown(void) {
 
 static void shutdown_on_this_stack(void *unused) {
     (void)unused;
+#ifdef SDL_PLATFORM_ANDROID
+    int playing = 0;
+    if (s_win) android_play_state(&playing);
+#endif
     if (s_present_busy_image || s_present_busy_slot) {
         fprintf(stderr, "sdl3vk: %llu game frame(s) not shown rather than waited for: %llu with "
                         "every swapchain image still held by the presentation engine, %llu with "

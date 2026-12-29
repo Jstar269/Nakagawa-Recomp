@@ -3,7 +3,8 @@
 Status: CURRENT. This guide takes you from the Windows download to a first session of Hot Shots Tennis: check the
 download, try a demo, add your disc, build, play and find your saves.
 
-See the [v0.1.0 release notes](RELEASE_NOTES_v0.1.0.md) for changes and known limits.
+The steps are for the current release, v0.1.0 ([release notes](RELEASE_NOTES_v0.1.0.md)). A newer build has other first
+pages: see [In a newer build](#in-a-newer-build).
 
 ## 1. What you need
 
@@ -87,11 +88,10 @@ one. **About** shows the data folder in use and says when it is the portable one
 
 ## 4. Try a demo before you add a disc
 
-This guide writes player labels in mixed case. Buttons and some headings appear in capitals, so **Test this PC**
-appears as **TEST THIS PC**.
-For example, **Choose a disc image** appears as CHOOSE A DISC IMAGE on the empty library.
-The library opens after the first-start questions, if they appeared. In **Test this PC**, open **Nakagawa 3D Showcase**
-or **Nakagawa Breakout Showcase**. Choose **Play** on the demo's page. The Windows release ZIP includes both demos
+This guide writes player labels in mixed case. Buttons and some headings appear in capitals, so
+**Choose a disc image** appears as **CHOOSE A DISC IMAGE** on the empty library.
+The library opens after the first-start questions, if they appeared. In **Test this PC** (**Test this device** in newer
+builds), open **Nakagawa 3D Showcase** or **Nakagawa Breakout Showcase**. Choose **Play** on the demo's page. The Windows release ZIP includes both demos
 and they need no game ([`SHOWCASE.md`](SHOWCASE.md)). If you opened the wizard instead, choose **Skip to library**
 on its first page.
 
@@ -134,6 +134,19 @@ disc, on your PC. You do not need to extract the ISO or supply an `EBOOT.elf` fo
 cannot decrypt, stop and keep the message
 ([what the player does](YOUR_OWN_GAMES.md#what-the-player-does-automatically)). This disc check is separate from the
 ZIP checksum in section 2.
+
+### In a newer build
+
+A build made after v0.1.0 opens **Welcome to Nakagawa** at its very first start. **Try a demo** opens the library at the
+two demos, **Look around** opens the library, and **Add a game** starts the setup:
+
+1. Choose your disc image, then check its title and disc ID as in steps 4 and 5 above.
+2. Choose **Build game**. **Skip** adds the game without building it.
+3. While the game builds, choose how your games look, press the button you want to confirm with if a controller is
+   connected, choose a nickname and the games' language, and say whether you want to hear about newer versions.
+4. On the last page, choose **Play** when the build is ready, or **Go to library** and let it finish there.
+
+In an empty library, **Start setup wizard** opens the same setup.
 
 ## 6. Build, play and use the controls
 

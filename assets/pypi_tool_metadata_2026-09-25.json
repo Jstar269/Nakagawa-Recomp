@@ -34,6 +34,90 @@
       ]
     },
     {
+      "url": "https://pypi.org/pypi/cmake/4.5.2/json",
+      "name": "cmake",
+      "version": "4.5.2",
+      "retrieved_utc": "2026-12-28",
+      "artifacts": [
+        {
+          "filename": "cmake-4.5.2-py3-none-macosx_10_10_universal2.whl",
+          "sha256": "3babd61f17ad99759fc0f1a3a2ad44bf1afd710bee360874d5c9533ee2af22f8"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+          "sha256": "604b73941c2aea0996cdde82b60aaf010fc2b2af20a576d0ad1c60aa8f0accc2"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-manylinux2014_i686.manylinux_2_17_i686.whl",
+          "sha256": "a5d95c7c3e42490fa2efdb835c52881afbb1efa1976452ccb63817956ffb0960"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-manylinux2014_ppc64le.manylinux_2_17_ppc64le.whl",
+          "sha256": "b473b5d1c3eec9791e670931f244979941013520e1a7f48400a53bb240bbc3e7"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-manylinux2014_s390x.manylinux_2_17_s390x.whl",
+          "sha256": "1e96d9064e61e9ac07c3fcb508a53d5943c5217f057d820a17c561e7e94fdf37"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "sha256": "5e0d6b0a0e2a1feef1d9e6d5b902cc50778adffd5f1b0117981a50da08cb01cb"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-manylinux_2_31_armv7l.whl",
+          "sha256": "55f2c5604e9cf640b9ce36815041a122a82c97fa9fba3fe78158a79de3d1229e"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-manylinux_2_31_riscv64.whl",
+          "sha256": "9773ad588824e7b1e9fe17ba93261097631ecda18f1e7c0c2c460354bdea9db4"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-musllinux_1_2_aarch64.whl",
+          "sha256": "58f55365c275d5f748795314c9054f996829705afdd7c87a9fb9ec708d5eba47"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-musllinux_1_2_armv7l.whl",
+          "sha256": "593b8a854dbcbd3a88995a0379c3fbd319409b5081027dfe3b9cdf5525ee97d0"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-musllinux_1_2_i686.whl",
+          "sha256": "ef8357cc14522daa16f21baf2da53789fa0c19526482360a1d65b062e7ea3f37"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-musllinux_1_2_ppc64le.whl",
+          "sha256": "15746e9dbce18c1599eda298b9eb6ea153dc27d1668c22f678699a1de33cb8c3"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-musllinux_1_2_riscv64.whl",
+          "sha256": "3eb56832484f3177d6517d921a57884078220800da64aa1714577d410be7fac4"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-musllinux_1_2_s390x.whl",
+          "sha256": "ec64b390f23f64a2adf953407019ba4b79bf210ccc5c94f7e2dfb68dfbc495ad"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-musllinux_1_2_x86_64.whl",
+          "sha256": "7c479c90c70b71c1424aa4b035d492043c170b1255a1599fda35e3fc3c07ad8a"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-win32.whl",
+          "sha256": "7acc96beed383e70cb0270d2e32eb011c265fa1d3b1079243c664c04ba72a27c"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-win_amd64.whl",
+          "sha256": "e09c9d6a270c6c2dbf3cc281003c2e9b99d6675a17256b6ea8bbf27be88c88e4"
+        },
+        {
+          "filename": "cmake-4.5.2-py3-none-win_arm64.whl",
+          "sha256": "fe997101cd13bbe3f0ac0f7a344916b61bf8dc84191e6badda27a5cd2cd2512a"
+        },
+        {
+          "filename": "cmake-4.5.2.tar.gz",
+          "sha256": "6b4515cbc8b51d587a55470c84b2780c91ea4026bdaf6d60cb9e52af767f7de7"
+        }
+      ]
+    },
+    {
       "url": "https://pypi.org/pypi/compiledb/0.10.7/json",
       "name": "compiledb",
       "version": "0.10.7",

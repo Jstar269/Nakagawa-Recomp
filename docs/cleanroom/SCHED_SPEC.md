@@ -236,16 +236,11 @@ guest-time arithmetic [C1]. The local-time offset is the console's time
 zone setting, owned outside the scheduler and never the host's (#1382).
 In turbo mode time is fully
 deterministic at scheduler boundaries and never host-dependent [C1].
-On a virtual clock (turbo or deterministic) a scheduler with nothing to run first charges its
-boundary slice, as at any boundary. A thread whose wait that charge reaches runs at once. While
-some thread waits, a due transfer window, and with interrupts enabled a due alarm, GE completion
-or VTimer, is served at once too. Otherwise the clock
-advances to the earliest deadline still ahead when that deadline comes before the next VBLANK,
-and by one display period when it does not. So a wait whose deadline comes before the next
-VBLANK ends late by at most the slice (100 us on the deterministic clock, 10 ms on turbo); one
-whose deadline is at or past the next VBLANK can still end up to a display period late, because
-that step is a whole period and not a move to the VBLANK's edge (project decision, #1296: a
-100 us device wait used to cost a whole display period whenever its thread was the only one).
+With no runnable thread, a virtual clock (turbo or deterministic) advances to the earliest
+finite wait, timed source or VBLANK. Only running work is charged a slice. Each intervening
+VBLANK is serviced before the next pick when interrupts permit, including an edge at the
+deadline. The display source owns the fractional carry. A paced run samples host time and
+may wake late. These are project scheduling choices (#1296, #6101).
 A step can reach a deadline that readies nobody, such as a timer whose handler wakes no thread. The
 scheduler then goes round again, as on the paced clock, while a wake-up is still ahead (project
 decision, #4083: it used to end the run there).

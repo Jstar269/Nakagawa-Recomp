@@ -14,7 +14,7 @@ You can send your results with the [Smoke Test Report issue template](https://gi
 - The player: build it with `mingw32-make player` (which makes `build/nakagawa_player.exe`), or use the packaged `bin/nakagawa_player.exe` with the `SDL3.dll` beside it.
 - One of the project's synthetic test ISOs or a showcase demo ISO ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309)). The release ZIP carries the two demo images as `bin/demos/images/TEST00007.iso` and `TEST00008.iso`; a source build writes them to `build/demos/images/` ([`SHOWCASE.md`](SHOWCASE.md#build-and-package)).
 - For **BUILD GAME**, one of: the release ZIP's `prereqs/` folder, which the player uses with no consent card and no download ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)); the package's prerequisite consent and download, with an internet connection; or Python, GCC and GNU Make already on `PATH`. Step 8 starts with a clean `PATH`: from the release ZIP it uses the bundled tools, and from a source build it goes through the consent route ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)).
-- For Step 11, a package to start: a showcase demo from the release's **Test this PC** row, or from a source checkout the display smoke fixture (`mingw32-make display-smoke`).
+- For Step 11, a package to start: a showcase demo from the release's **Test this device** row, or from a source checkout the display smoke fixture (`mingw32-make display-smoke`).
 
 ---
 
@@ -41,12 +41,15 @@ moves or deletes it.
 
 **Expected result:** Pass if the window opens with the title "Nakagawa Recomp" on a dark background (`#0B0F14`), at 1280x720 (larger when the Windows display scale is above 100%, and never larger than the screen), without crashing or printing assertion errors in the console.
 
-### Step 3: Empty-library first run
+### Step 3: First run and the empty library
 
-1. Look at the first screen, with no games added.
-2. Check the empty-library card and the tabs at the top.
+1. Look at the first screen, with no games added and no settings saved. The Nakagawa mark opens it for a moment.
+   A key or a click skips the mark.
+2. On **Welcome to Nakagawa**, check the three buttons **ADD A GAME**, **TRY A DEMO** and **LOOK AROUND**, then choose
+   **LOOK AROUND**.
+3. Check the empty-library card and the tabs at the top.
 
-**Expected result:** Pass if the **LIBRARY** heading says "No games yet", and the card says "Add your first game" with a **START SETUP WIZARD** button, a **CHOOSE A DISC IMAGE** button and the note "Or drop a disc image onto this window." (The `O` key also adds a disc image.)
+**Expected result:** Pass if **Welcome to Nakagawa** opens after the mark with its three buttons, **LOOK AROUND** opens the library, the **LIBRARY** heading says "No games yet", and the card says "Add your first game" with a **START SETUP WIZARD** button, a **CHOOSE A DISC IMAGE** button and the note "Or drop a disc image onto this window." (The `O` key also adds a disc image.)
 
 ### Step 4: Settings persist across a restart
 
@@ -106,7 +109,7 @@ moves or deletes it.
 
 ### Step 11: F3 overlay and pause in a running package
 
-1. Start a package (such as the display smoke fixture, with `mingw32-make display-smoke-player` from a source checkout, or a showcase demo ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309))). The release archive includes the two showcase demos, in the library's **Test this PC** row; it doesn't include the display smoke fixture.
+1. Start a package (such as the display smoke fixture, with `mingw32-make display-smoke-player` from a source checkout, or a showcase demo ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309))). The release archive includes the two showcase demos, in the library's **Test this device** row; it doesn't include the display smoke fixture.
 2. In the running game window, press `F3`.
 3. Look at the performance overlay.
 4. Press `F3` again.

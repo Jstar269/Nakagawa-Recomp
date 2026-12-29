@@ -148,6 +148,8 @@ typedef struct {
        SR_NICKNAME so an inherited value cannot name the console. The runtime re-validates it
        and serves NK_NICKNAME_DEFAULT, with a log line, for an empty or invalid value. */
     char nickname[NK_NICKNAME_MAX_BYTES + 1u];
+    int game_language;
+    bool timing_enabled;
     /* Go offline (#4959) was on when the game was started: it gets no server and no room, whatever
        the fields below say, also when the switch goes off before the game looks for its file. */
     bool offline;
@@ -256,14 +258,14 @@ typedef struct {
        first move and set SR_SAVES_CLAIMS. */
     char shared_stick_saves[NK_MAX_PATH];
     /* A package launch on a platform where the game cannot keep the stick's lock once its
-       launcher ends (nk_platform_title_holds_launch_lock false: Android): the game keeps its
+       launcher ends (nk_platform_title_holds_launch_lock false): the game keeps its
        own save folder, as before the shared stick, with the named note SHARED_STICK_DEFERRED,
        so no game ever runs on the shared stick unheld. */
     bool shared_stick_deferred;
     /* <saves>/.nakagawa-stick.lock, held from nk_launch_start until nk_launch_is_running,
        nk_launch_wait_status or nk_launch_stop sees the child end (a stop alone does not free
        it: stop_pending), and dropped on every start
-       failure. On POSIX desktop the child also holds it (nk_platform_spawn_locked_process). */
+       failure. On POSIX the game also holds it (nk_platform_spawn_locked_process). */
     NkFileLock shared_stick_lock;
     /* The player's version, recorded as written_by when the first move writes the layout
        record; "" records "unknown". */
@@ -767,8 +769,20 @@ bool nk_launch_describe_spawn_block(int os_error, const char *program,
    empty, when there is no boot event file or the result does not fit. */
 bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out_size);
 
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
-/* Player-state test builds only: bytes the running game writes, given to the relay of the live
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_LAUNCH_TEST_SEAMS)
+#define NK_RELAY_TEST_SEAMS
+/* Test builds only: the nth file operation of this kind that the output relay makes fails once
+   with this error (#4178). Set before one game starts, cleared once its output is finished. */
+typedef struct {
+    enum { NK_RUN_OPEN, NK_RUN_SEEK, NK_RUN_WRITE, NK_RUN_TRUNCATE } operation;
+    unsigned nth;
+    int error;
+    unsigned calls, opens, after_failure;
+} NkLaunchTestFileFault;
+extern NkLaunchTestFileFault *nk_launch_test_file_fault;
+/* Wait until the relay has read everything the ended game wrote. */
+void nk_launch_test_join_output(NkLaunchSession *session);
+/* Test builds only: bytes the running game writes, given to the relay of the live
    run whose file is run_file_path as if read from the game's output, for tests that write a
    runtime's event after the game has started or ended. False when no live run has that file.
    Not while the game itself is writing. */

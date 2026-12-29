@@ -5442,6 +5442,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 # vfpu-wider-ops (boot 176) and vfpu-constants (boot 178, both 9426722a) runs (#326).
                 "PSP-VFPU-PREFIX-001", "PSP-VFPU-WIDEROPS-001", "PSP-VFPU-CONSTANTS-001",
                 "PSP-VFPU-PREFIX-002",  # PSP-3000, 2026-12-27, vfpu-prefix-forms
+                "PSP-VFPU-PREFIX-003",  # PSP-3000, 2026-12-28 (UTC), vfpu-prefix-widths
                 # The 2026-11-10 acceptance-eligible ge-through-z (boot 180, e4e6a3a2) and
                 # vfpu-reserved-widths (#326, boot 182, c6abab53) runs.
                 "PSP-GE-THROUGHZ-001", "PSP-VFPU-RESERVED-001",
@@ -14148,7 +14149,7 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
     probe_hle_issues.c: the #326 forms that vfpu-prefix-state left out and their other widths, each under vpfxs, vpfxt
     and vpfxd. The tables, the parser and the manifest name the
     same rows in the same order; every word is one the runtime already runs without a prefix; each cell sets all three
-    prefixes right before its word and has the caches told of the new code. Only case 293 was measured."""
+    prefixes right before its word and has the caches told of the new code. Both cases are measured."""
 
     makefile: ClassVar[str]
     probe: ClassVar[str]
@@ -14207,7 +14208,7 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
                     codegen.vfpu_effect(0x08804000, word)   # raises Unsupported for a word it does not know
                 except codegen.Unsupported:
                     # Known to run, with no rule read so far: issues #326 and #5706.
-                    self.assertIn(name, ("vsbz-s", "vlgb-s", "vcrsp-t-dt"))
+                    self.assertIn(name, ("vsbz-s", "vlgb-s"))
                 # vhtfm and vtfm differ in the size bits alone, so vhtfm carries those of one lane less.
                 lanes = name.split("-")[1]
                 self.assertEqual(word & 0x8080, size["sspt"["sptq".index(lanes)] if "vhtfm" in name else lanes])
@@ -14265,10 +14266,8 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
                 self.assertEqual((counts[f"{first}-n"], counts[f"{first}-s0"], counts[f"{last}-d1"],
                                   counts["prefixes-st"]), (14, 34, 34, 8))
                 self.assertEqual(self.rows[test_id]["case_ids"], [*spec.semantic_cases, spec.terminal_case])
-                expected = "MEASURED" if case == "vfpu-prefix-forms" else "NOT_RUN"
-                self.assertEqual(self.rows[test_id]["hardware_evidence"], expected)
-                if expected == "MEASURED":
-                    self.assertEqual(self.rows[test_id]["evidence_cases"], self.rows[test_id]["case_ids"])
+                self.assertEqual(self.rows[test_id]["hardware_evidence"], "MEASURED")
+                self.assertEqual(self.rows[test_id]["evidence_cases"], self.rows[test_id]["case_ids"])
                 self.assertEqual(self.rows[test_id]["issues"], [326])
 
 
@@ -25817,7 +25816,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-through-z", "PSP-GE-THROUGHZ-001", "MEASURED"),
             ("vfpu-reserved-widths", "PSP-VFPU-RESERVED-001", "MEASURED"),
             ("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", "MEASURED"),
-            ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", "NOT_RUN"),
+            ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", "MEASURED"),
             ("hle-savedata-nodata", "PSP-HLE-SAVEDATA-NODATA-001", "CAPTURED"),
             ("sas-adsr", "PSP-SAS-002", "MEASURED"),
             ("sas-mix", "PSP-SAS-003", "MEASURED"),

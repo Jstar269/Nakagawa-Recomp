@@ -647,7 +647,7 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
         in_the_way.append("the installer's uninstall entry")
     if in_the_way:
         raise build_installer.InstallerError(
-            f"INSTALLER_VERIFY_REFUSED: already on this PC: {', '.join(in_the_way)}; the check, or the Setup it runs, "
+            f"INSTALLER_VERIFY_REFUSED: already on this device: {', '.join(in_the_way)}; the check, or the Setup it runs, "
             "would replace or remove it. Run it in a throwaway Windows user account, Windows Sandbox or a virtual "
             "machine with no installed copy")
     local = os.environ.get("LOCALAPPDATA")

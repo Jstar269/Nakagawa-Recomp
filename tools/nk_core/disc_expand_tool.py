@@ -116,7 +116,7 @@ def _platform_source() -> str:
 
 
 def find_or_build_tool(root: Union[Path, str] = ROOT,
-                       data_root: Union[Path, str, None] = None) -> Path:
+                       data_root: Union[Path, str, None] = None, *, failed: Path | None = None) -> Path:
     """Return the built ``nk_disc_expand`` binary, building it when its sources change.
 
     It is built below ``data_root``, or in ``root``'s ``build`` folder without one.
@@ -161,14 +161,15 @@ def find_or_build_tool(root: Union[Path, str] = ROOT,
             raise RuntimeError("failed to build nk_disc_expand:\n" + proc.stdout + proc.stderr)
 
     return package_cache.find_or_build_helper_tool(
-        "nk_disc_expand", digest.hexdigest(), root, data_root, build)
+        "nk_disc_expand", digest.hexdigest(), root, data_root, build, failed=failed)
 
 
 def run_tool(*args: str, root: Union[Path, str] = ROOT,
              data_root: Union[Path, str, None] = None) -> dict:
     """Run the wrapper and return its JSON result; a refusal raises DiscImageRefused."""
     tool = find_or_build_tool(root, data_root)
-    proc = subprocess.run([str(tool), *args], capture_output=True, text=True, encoding="utf-8")
+    proc = package_cache.run_helper_tool(
+        tool, list(args), lambda: find_or_build_tool(root, data_root, failed=tool), encoding="utf-8")
     try:
         result = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else None
     except (ValueError, IndexError):

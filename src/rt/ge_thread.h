@@ -31,6 +31,7 @@ typedef struct GeRunOutcome {
     uint32_t next;               /* what ge_run_list returned: 0 at the END, else where it stopped */
     int stopped;                 /* it stopped early (ge_run_list_until), not at a stall address */
     int suspended;               /* it stopped after a SIGNAL whose handler comes first */
+    GeSignalState signal;
     int faulted;                 /* `fault` names why it cannot go on */
     unsigned dispatches;         /* signal handler calls owed, in list order */
     GeSignalDispatch dispatch[GE_SIGNAL_DISPATCH_MAX];
@@ -52,6 +53,7 @@ typedef struct GeThreadList {
     int resume;                  /* as ge_run_list's */
     uint32_t signal_stacks;      /* g_ge_signal_stack_limit */
     uint32_t signal_handler;     /* g_ge_signal_handler */
+    GeSignalState signal;
     int timing;                  /* the SR_GE_TIMING model is on */
     uint64_t busy_until_ns;      /* its timeline when the list was handed over */
     GeThreadFence first;

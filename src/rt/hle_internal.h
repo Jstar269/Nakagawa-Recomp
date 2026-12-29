@@ -525,6 +525,7 @@ typedef struct {
     uint32_t arg;
     uint32_t owner_thread_uid;
     int used;
+    int rtc_registered;
     int pending;
     uint32_t notify_count;
     uint32_t notify_arg;
@@ -821,6 +822,7 @@ typedef enum {
     FD_KIND_FILE = 2,
     FD_KIND_RAW_DEVICE = 3,
     FD_KIND_DIRECTORY = 4,
+    FD_KIND_FAILED_OPEN = 5, /* reserved until the async error is collected */
 } FdKind;
 
 typedef struct {
@@ -1053,7 +1055,7 @@ typedef struct {
  *   GE_LIST_STALLED    the active head, waiting at its stall address.
  *   GE_LIST_COMPLETED  ran to its END. Its slot is free for reuse already, and a
  *                      sceGeDrawSync(0) turns it FREE (uofw sceGeDrawSync).
- *   GE_LIST_PAUSED     the head, paused by sceGeBreak(0).
+ *   GE_LIST_PAUSED     the head, paused by sceGeBreak(0) or SIGNAL PAUSE.
  *   GE_LIST_DRAWING    reached its END; the opt-in timing model has not completed it yet.
  *   GE_LIST_QUEUED     enqueued behind the head; it has not started.
  * The blocking sceGeListSync waits on a completion bit per slot, as the driver waits on an
@@ -1087,7 +1089,7 @@ typedef struct {
     uint32_t driver_addr;
     uint32_t stall_addr;
     uint32_t cbid;
-    uint32_t cbarg;
+    GeSignalState signal;
     uint32_t signal_stacks; // SIGNAL CALLs it may nest: SceGeListArgs.numStacks or the SDK default
     int status; // GE_LIST_*
     int executed; // the GE ran this list to its END; a later stall address must not re-run it
@@ -1475,6 +1477,9 @@ void dialog_unlock(void);
 extern int s_utility_slot;
 uint64_t rtc_now_tick(void);
 uint64_t rtc_start_midnight_tick(void);
+int rtc_read_file_time(uint32_t addr, int64_t *seconds);
+void rtc_write_file_time(uint32_t addr, int64_t seconds, int date_only);
+int io_memstick_open_denied(const char *path, int writing);
 int64_t psp_profile_local_offset_minutes(int32_t *zone_out, uint32_t *daylight_out);
 extern int s_dlg_status;
 extern uint32_t s_dlg_param , s_dlg_param_size , s_dlg_result , s_dlg_generation;
@@ -1493,6 +1498,9 @@ extern int s_osk_field;
 void osk_abandon_request(void);
 void hle_register_utility_dialog_handlers(void);
 int console_profile_identity(void);
+static inline const char *console_identity_error(void) {
+    return sr_vsh_model ? "the VSH profile has no console identity" : "the host's random source is unavailable";
+}
 extern int s_volatile_locked;
 void hle_register_umd_callback_handlers(void);
 extern size_t s_callbacks_cap;
@@ -1506,7 +1514,14 @@ extern VTimer s_vtimers[VTIMER_MAX];
 VTimer *vtimer_lookup(uint32_t uid);
 extern uint32_t s_vtimer_in_handler;
 uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity);
+uint32_t io_guest_path_mode(uint32_t guest_addr, char *out, size_t capacity, bool chdir);
 extern Fd s_fds[64];
+/* #5868: completion frees the worker. Collection frees the descriptor for another request.
+ * Write, ioctl and 64-bit seek share this rule by inference. */
+static inline int io_async_busy(uint32_t fd) {
+    return s_fds[fd].async.state != IO_ASYNC_IDLE;
+}
+
 extern DirFd s_dirfds[64];
 extern int64_t s_closed_res[64];
 extern IoAsyncState s_closed_async_state[64];
@@ -1657,6 +1672,8 @@ void hle_debug_commands_vblank(uint32_t vcount);
 void hle_enhancement_speed_vblank(uint32_t vcount);
 extern GeCallback s_ge_cb[16];
 void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg);
+int ge_signal_masked_pending(void);
+void ge_signal_deliver_masked(CpuState *s);
 void ge_finish_release_owner(uint32_t owner);
 /* GE signal handlers (hle_route.c): run the signal function of callback `cbid` as
  * signal_func(id, signal_arg, a2), or stop the run by name where this runtime cannot take it.
@@ -1665,6 +1682,7 @@ void ge_finish_release_owner(uint32_t owner);
  * after it: the caller makes that switch (hle_ge.c ge_signal_take_switch). */
 int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2);
 int ge_signal_handler_running(void);
+int ge_signal_old_suspend(void);
 /* 1 while the caller is inside an interrupt handler, a GE finish or signal handler included. */
 int hle_in_interrupt_handler(void);
 int ge_finish_masked_pending(void);
@@ -1692,6 +1710,10 @@ int ge_timing_on(void);
  * something to do about the list in flight (0: now, UINT64_MAX: nothing), and doing it. */
 uint64_t ge_async_next_deadline_us(void);
 void ge_async_service_due(CpuState *s);
+/* Fitted deadlines (#6101). Off preserves the request, zero stays zero. */
+int wait_timing_on(void);
+uint64_t wait_timing_delay_us(uint64_t usec);
+uint64_t wait_timing_timeout_us(uint64_t usec);
 void hle_sas_guest_reset(void);
 extern MsgPipe s_msg_pipes[MSG_PIPE_MAX];
 MsgPipe *msg_pipe_find(uint32_t uid);

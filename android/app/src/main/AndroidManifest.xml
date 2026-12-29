@@ -46,7 +46,7 @@
     <!-- NoActionBar: the activities draw only SDL's surface, so the default theme's title bar
          ("Nakagawa", about 270 px on a phone) would only cover the top of the player.
          appCategory="game": the system groups the app with games, and on Android 16 and later a
-         game keeps TitleActivity's landscape on a large screen (smallest width 600 dp or more),
+         game keeps its orientation request on a large screen (smallest width 600 dp or more),
          where the orientation of an app targeting API 36 or later is otherwise ignored
          (developer.android.com, Android 16 behavior changes, "Exceptions"). isGame is the older
          flag with the same meaning.
@@ -92,13 +92,13 @@
         <!-- One title's runtime, in its own process, as the desktop runs one child process per
              title (src/core/nk_platform_posix.c, Android section). singleTask: a second start
              while a title runs brings that run to the front instead of starting another
-             runtime in the same process. Landscape, as the PSP's screen is. -->
+             runtime in the same process. Fixed handhelds keep their own rotation. -->
         <activity
             android:name=".TitleActivity"
             android:process=":title"
             android:exported="false"
             android:launchMode="singleTask"
-            android:screenOrientation="sensorLandscape"
+            android:screenOrientation="fullUser"
             android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
             android:preferMinimalPostProcessing="true" />
 

@@ -1935,7 +1935,7 @@ def rule_test_split(
     trusted_policy,
     candidate_policy,
 ) -> RuleTestSplit:
-    """Apply the trusted class rules (test files, documentation pages) to one profile change
+    """Apply the trusted class rules to one profile change
     (``split_rule_test_files``).
 
     A profile that is not in canonical form gets no split, so its whole change still needs an
@@ -2090,7 +2090,7 @@ def generate_ephemeral_controls(
     )
     candidate_policy_matches_trusted = candidate_policy_raw == base_policy_bytes
     policy_delta: dict | None = None
-    # The trusted class rules take the test files and documentation pages they admit out of the
+    # The trusted class rules take the files they admit out of the
     # profile change before any authority is consulted; a V1/V2 authority binds the whole blessed
     # profile, so it gets no split.
     split = RuleTestSplit((), (), None)
@@ -3538,8 +3538,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--policy-delta-key-v4-residual", action="store_true",
         help=(
-            "print the V4 name of what the test-file class rule leaves of the profile change from "
-            "--base to --candidate, or 'none' when the rule leaves nothing, and exit; reads both trees"
+            "print the V4 name of what the class rules leave of the profile change from "
+            "--base to --candidate, or 'none' when the rules leave nothing, and exit. Reads both trees"
         ),
     )
     parser.add_argument("--workdir", type=Path, default=None,

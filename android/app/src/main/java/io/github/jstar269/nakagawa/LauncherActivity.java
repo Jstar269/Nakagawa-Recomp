@@ -13,9 +13,15 @@ import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
 import android.graphics.Color;
+import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
+import android.os.IBinder;
+import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
+import android.os.Process;
+import android.os.RemoteException;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.OpenableColumns;
@@ -984,18 +990,26 @@ public class LauncherActivity extends SDLActivity {
 
     /**
      * Called by player_host_build_state on SDL's thread (#5103) when a package build starts,
-     * moves or ends: BuildService keeps it going with the screen off. A build's start, not its
-     * later steps, asks for notifications, for the service's progress; the build runs whatever
-     * the answer.
+     * moves or ends. Setup asks for notifications after the other choices.
      */
-    private void buildState(boolean running, byte[] title, int percent, int process) {
+    private void buildState(boolean running, byte[] title, int percent, int process, boolean setup) {
         String name = new String(title, StandardCharsets.UTF_8);
         runOnUiThread(() -> {
             boolean starts = buildStarts(mBuildRunning, running);
             mBuildRunning = running;
-            if (starts && sCurrent == this) ask(NOTIFICATIONS);
+            if (starts && !setup) askBuildNotifications();
             BuildService.update(getApplicationContext(), running, name, percent, process);
         });
+    }
+
+    private void askBuildNotifications() {
+        if (mBuildRunning && sCurrent == this) ask(NOTIFICATIONS);
+    }
+
+    private boolean setupNotifications(boolean show) {
+        if (allowed(NOTIFICATIONS)) return false;
+        if (show) runOnUiThread(this::askBuildNotifications);
+        return true;
     }
 
     /** Called by player_host_ask_local_network on SDL's thread when Local play, or Online play
@@ -1165,10 +1179,11 @@ public class LauncherActivity extends SDLActivity {
      * Starts one title's runtime in the ":title" process (TitleActivity). Called from native code
      * (nk_platform_spawn_process) with what a desktop launch passes to its child: the runtime's
      * library path in place of the executable, the arguments after argv[0], KEY=VALUE environment
-     * entries, the working directory and the run-log path (either may be null).
+     * entries, the working directory and the run-log path (either may be null). {@code launch} is
+     * this launch's number when the title needs the shared Memory Stick's lock, 0 when it does not.
      */
     public static boolean startTitle(String library, String[] args, String[] env, String cwd,
-                                     String logPath) {
+                                     String logPath, int launch) {
         LauncherActivity launcher = sCurrent;
         if (launcher == null) return false;
         Intent intent = new Intent(launcher, TitleActivity.class);
@@ -1177,9 +1192,49 @@ public class LauncherActivity extends SDLActivity {
         intent.putExtra(TitleActivity.EXTRA_ENV, env);
         if (cwd != null) intent.putExtra(TitleActivity.EXTRA_CWD, cwd);
         if (logPath != null) intent.putExtra(TitleActivity.EXTRA_LOG, logPath);
+        if (launch != 0) {
+            Bundle lock = new Bundle();
+            lock.putBinder(StickLock.KEY, new StickLock(launch));
+            intent.setAction(StickLock.KEY).putExtras(lock);
+        }
         Log.i(NakagawaHost.TAG, "TITLE_START library=" + library + " args=" + args.length);
         launcher.runOnUiThread(() -> launcher.startActivity(intent));
         return true;
+    }
+
+    /** The locked descriptor kept for the title of this launch, now the caller's to close, or -1. */
+    private static native int takeStickLock(int launch);
+
+    /**
+     * Hands the shared Memory Stick's lock to the title of one launch (#3919). Android refuses a
+     * file descriptor in an activity's intent, so the intent carries this Binder, and the title
+     * asks it for the descriptor, once, before it loads any game code. The stick stays held until
+     * the title's process ends too, even if Android ends the launcher's first.
+     */
+    static final class StickLock extends Binder {
+        static final int TAKE = IBinder.FIRST_CALL_TRANSACTION;
+        /** Also the intent's action, so a title that lost the Binder still knows it needs the lock. */
+        static final String KEY = "io.github.jstar269.nakagawa.STICK_LOCK";
+        private final int mLaunch;
+
+        StickLock(int launch) {
+            mLaunch = launch;
+        }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                throws RemoteException {
+            if (code != TAKE) return super.onTransact(code, data, reply, flags);
+            if (reply == null || getCallingUid() != Process.myUid()) return false;
+            int fd = takeStickLock(mLaunch);
+            if (fd < 0) return false;
+            try (ParcelFileDescriptor lock = ParcelFileDescriptor.adoptFd(fd)) {
+                reply.writeFileDescriptor(lock.getFileDescriptor());   // the reply has its own duplicate
+            } catch (IOException e) {
+                Log.w(NakagawaHost.TAG, "The stick lock's descriptor did not close", e);
+            }
+            return true;
+        }
     }
 
     /**

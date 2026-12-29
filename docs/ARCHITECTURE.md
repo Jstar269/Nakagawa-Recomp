@@ -166,6 +166,11 @@ removes or renames an analyzer fact. `export-annotations` writes the analyzer's 
 same format, and importing it back gives only agreements. `explain <address>` prints why a word is
 owned, how control reaches it and what annotations say about it.
 
+The main image's function imports and named library function exports travel with the ownership
+map. The IR joins stub addresses to the [public prototype table](DECOMPME_INTEGRATION.md#the-exporter--toolsdecompme_exportpy)
+by library and NID. Older reports lack these lists. Rebuild them to inspect imports.
+The optional [pseudocode view](GHIDRA_WORKFLOW.md#3-build-the-analysis-ir) reads only the IR.
+
 ### Native title recognition projection
 
 `python tools/title_manifest.py --print-public-catalog` emits an immutable C99
@@ -270,6 +275,14 @@ These tools run on the development host before the native compiler.
   after the return's delay slot. When that word is `nop` padding, the first instruction after the
   padding is an entry too (#5708), because a computed jump to it names that instruction. A bare
   `jr $ra` there is not one, nor is a word that known code already owns.
+- **Code outside the named sections:** `.text` and `.sceStub.text` name an image's code, but its
+  executable segment may hold more. The build of the executable owns such code only where a
+  pointer names it or known code reaches it: by a call, a jump or a branch (#5961), or by a
+  straight line that runs on past the last word of the section. The first word reached there is an
+  entry (`trace_function` in `tools/analyze.py`). Padding (`is_padding_word`: `nop`, `break` or
+  erased bytes) that ends a section is no such line unless something reaches it, and padding alone
+  after a section is no code (`runs_on_into_code`). The build of a guest module owns no code outside
+  its named sections but its import stubs, so any other transfer out of them stops by name.
 - **Non-code in an image without relocation evidence:** when the analyzer has no relocation
   evidence for an image (`relocated_words` is `None`), it cannot tell a word that holds a code
   address from any other. That is an overlay or an `ET_EXEC` executable loaded at a fixed address,
@@ -880,9 +893,9 @@ still unowned or null once cleared stops by that name. A dispatch entered at a m
 by any other route stays the named `misaligned-control-target` stop.
 
 A guest TAIL transfer (`j`, `jr` on a register other than `$ra`, `jalr $zero`, a non-calling
-branch out of the body, or a fall-through into another entry) does not nest (#855). The body records the
-transfer in one runtime slot (`sr_tail_record`) and returns, and whoever invoked that body
-drains it:
+branch out of the body, or a fall-through into another entry or off the named code) does not nest
+(#855). The body records the transfer in one runtime slot (`sr_tail_record`) and returns, and
+whoever invoked that body drains it:
 
 - the generated CALL site (`SR_TAIL_DRAIN`);
 - the dispatcher, right after the body returns (`dispatch_call_aot`);
@@ -923,16 +936,12 @@ runs at the live SP. An interpreted body entered by a computed step leaves the s
 entry-SP restore a native body entered there would record, so both tiers give the chain the same
 restore (#1935). A body whose `$sp` load left its frame, a context switch or a longjmp, may have
 moved the guest out of frames entered before it: its record releases them (`SR_TAIL_RELEASES`),
-bounded by the `$sp` it loaded. A load below where `$sp` was leaves every frame. A load at or
-above the body's entry `$sp` leaves only the frames whose restore is at or below that `$sp`, so an
-alloca free in a piece keeps the restore of the body that handed it the frame. A body that left for
-a lower address, another stack, and then loads or moves `$sp` back between where it left and its
-entry `$sp` is in its own live frame again, and owes its restore as if it had never left (#5961).
-Generated code (`_SP_RETURNS`) and the interpreter (`sp_returns_to_frame`) decide this alike. A
-copy of `$sp` taken on that other stack (`move s2, sp`, `addiu s2, sp, imm`) counts as a loaded
-word, so a move of it into `$sp` after the return leaves the frame again. A body that comes back
-from a higher address still releases: from there neither can tell another stack from a longjmp,
-which ends the frame. A write of `$sp`
+bounded by the `$sp` it loaded. A load below where `$sp` was, and below the body's entry `$sp`,
+leaves every frame. A load at or above that entry `$sp` leaves only the frames whose restore is at
+or below where it landed, so an
+alloca free in a piece keeps the restore of the body that handed it the frame. An
+`addiu $sp, reg, -n` from a loaded word that points into the frame, or above it, moves down on the
+body's own stack and leaves nothing: a constant does not reach from one stack to another. A write of `$sp`
 from two other registers gets the same verdict as a load. A write that moves `$sp` by a
 register, `addu sp, sp, reg` or `add`, leaves the frame only when it lands at or above the
 body's entry `$sp`, as GCC's `eh_return` epilogue `addu sp, sp, v1` does (#3576), and its
@@ -956,6 +965,51 @@ a restore is void, the first restore recorded after the release is the chain's. 
 that way by returning tells the drain that ran it (`sr_tail_note_exit`), and so does a computed step's chain, for the enclosing drain and for an
 interpreted caller's continuation.
 
+**Coming back to a frame (#5961, #5992).** A body that left its frame for another stack, below it or
+above, is back when it sets `$sp` again, by a load, a move or a sum of other registers, and that
+move starts in, lands in or crosses the part of the frame it kept: from where `$sp` was when it left
+up to its entry `$sp`. It then owes its restore as if it had never left. Its frame was live all
+along, so no other stack holds those addresses, and one move may bring it back and lower or raise
+`$sp` (`addiu $sp, s1, -0x20`, or `addu $sp, s1, t0`, which starts from the operand nearer to where
+it lands). Generated code and the interpreter call the same function for it, `sr_sp_set_away` in
+`src/rt/recomp.h`. It also says where a body that is still away stands: at or above its entry `$sp`
+its release reaches the restores at or below `$sp`, and on a stack below it reaches every one. A
+copy of `$sp` taken away from the frame (`move s2, sp`, `addiu s2, sp, imm`) counts as a loaded
+word, so a move of it into `$sp` after the return leaves the frame again. A body that went above its
+entry `$sp` and has pushed its way back below it is on its own stack, and its copies are ordinary
+registers (`sr_sp_may_be_away`). Generated code asks only at a write from which the body can still
+hand on by a TAIL transfer: a return leaves `$sp` as the guest set it, whether the body came back or
+not.
+
+A longjmp to an outer frame ends the frame instead, and the outer function's next frames take its
+addresses, so there such a write can read as a return to a frame that is gone. That changes no
+result. The outer function returns past this body's call, and that return gives its caller the
+`$sp` of the call it ends (`sr_aot_return_boundary_end`), whatever this body owes; and if the outer
+function makes the same call again, its callee owes the same `$sp`.
+
+Where nothing in the code tells two cases apart, the rule keeps the plainer reading. Both tiers then
+end at the same wrong `$sp` for:
+
+- a copy of `$sp` that points below where the body left (`addiu s3, sp, -0x300`) and is moved into
+  `$sp` later: it may as well be a stack of its own in the free space there, so it is no way back;
+- a body that hands on while it is away, to one that comes back: that one has an entry `$sp` of its
+  own and cannot give the first one's back;
+- a translated piece that frees a frame which the body that switched for good left on the new stack:
+  it ends at the `$sp` it was entered at, as any callable body does (the `spleak` cell).
+
+A switch for good that the body makes without a load looks like a frame adjustment, and there the
+tiers can also differ: one gives the entry `$sp` back where the other stays on the new stack. That
+is a switch through a register the body did not load (an argument), which reads as an alloca through
+a register or its free, and a switch by a sum of two registers with an alloca after it through a
+third (`subu a3, sp, t0`, `move sp, a3`), which the frame walk reads as the end of the body's own
+adjustment (#3576).
+
+**Leaving for code the body also holds (#5991).** A branch into another entry carries a body into
+that entry's code, so a body can hold the word where both ways of an `if` join although that word
+is an entry. A `j` to it, or a call or a straight line that runs on into it, still leaves by a TAIL
+transfer. The frame walk takes each such edge as an exit (`_BodyEdges` in `tools/codegen.py`), so
+its record carries the same verdict as any other TAIL's.
+
 The slot is never live across a yield, syscall, dispatch entry or unwind; each of those refuses a
 live transfer with a named `TAIL_TRANSFER_FAULT`.
 
@@ -974,6 +1028,14 @@ jumps over the labelled copy. The body's own entry counts as such a label when i
 body's lowest address (#3163): a body entered at the delay slot of a branch or call it loops back
 to runs that word once as its entry and then only as the slot (`eslot`, `eslot_likely`,
 `eslot_call`).
+
+A straight line may also run off the end of the named code: past a plain word, a call that
+returns, or a branch not taken. Where code goes on there, the body ends with a TAIL to the next
+word, as a `j` to it does, so it runs on or stops by name, translated and interpreted alike. The
+words after the section are no part of the body, unless a branch of the body goes there: whatever
+they hold, they cannot make it untranslatable. Where no code follows (a data section, or the end of
+the segment), the interpreter stops with `incomplete-executable-span`, but generated code still
+goes on without a message: it returns to its caller, or runs into the body's next block.
 
 **Entry splitting.** A body owns the code it reaches from its entry. Straight-line fall-through and
 `j` into another entry already leave through TAIL transfers, but a conditional branch, taken or not
@@ -1195,25 +1257,22 @@ At a PSP import/HLE boundary:
 Do not infer PSP correctness merely because a handler returns zero or because a route advances.
 Behavioral side effects, waits, wakeups, callbacks, outputs, and error values are part of the ABI.
 
-The source-owned PSP DMAC matrix also keeps the copy boundary explicit. Fully valid RAM/VRAM
-requests are copied at their requested size through 1 MiB; the measured `0xC000` prefix is an
-allocator-boundary observation, not an API-wide size cap. A source or destination span that runs
-past the end of the guest arena, or wraps, is refused whole with nothing copied; that is a runtime
-safety boundary, since the PSP's answer past the end of RAM is unmeasured. A guest thread
-that starts a channel transfer stays blocked in the call for the transfer's measured duration
-(a timing table by size and by main-RAM/VRAM source and destination, with surcharges when source
-and destination differ modulo 16); meanwhile another thread's `sceDmacTryMemcpy` returns BUSY
-(`0x80000021`) and its blocking `sceDmacMemcpy` queues, and queued callers get the channel in
-arrival order. A body of at most 0x100 bytes whose source and destination share their phase
-modulo 16 bypasses the channel. A copy into VRAM tells the GPU about every byte it writes: one dirty
-notification covers the whole destination range, whatever the size (the selftest pins this for
-RAM-to-VRAM copies of `0xC001`, `0x10000` and `0x100000` bytes; other directions are pinned at 64
-bytes). A VRAM-source copy that crosses the end of VRAM goes through a 4 KiB bounce buffer and
-dirties its destination one piece at a time instead. All of this was measured on a PSP-3000 (#303,
-`PSP-DMAC-001` and `PSP-DMAC-002`); the unmeasured choices are listed above the DMAC handlers in
-`src/rt/hle_cache_dma.c`. `make dmac-mutants` shows the selftest is load-bearing: it builds
-`hle-thread-selftest` against copies of that file with one defect each (a `0xC000` ceiling, a clamped
-dirty range, a wrong BUSY copy, ...) and requires every one to fail the assertion it names.
+On a PSP-3000 both DMA calls copied valid spans in full through 1 MiB in RAM and VRAM and
+through 8 MiB in main RAM (#303, `PSP-DMAC-001` to `PSP-DMAC-003`). There is no `0xC000` cap.
+The caller blocks for the transfer. The runtime models its duration by size, memory pair,
+alignment and bus clock. Blocking callers queue in arrival order. When the addresses match
+modulo 16, a body of at most `0x100` bytes bypasses the channel. Otherwise a competing
+`sceDmacTryMemcpy` returns BUSY (`0x80000021`). It copies only the head and tail outside
+the whole 16-byte blocks when the addresses match modulo 16, and nothing when they differ.
+
+The runtime checks both spans without asking the renderer for pixels. A span that wraps or
+leaves the arena fails in full. The PSP result there is unmeasured. At copy time, each piece
+reads back pending VRAM and prepares the destination in physical VRAM. The dirty notice keeps
+the destination's guest address. A direct copy sends one dirty notice, a partial BUSY copy
+one per nonempty piece, and a rejected request that moves no bytes sends none. A source
+crossing into a VRAM mirror uses a 4 KiB bounce buffer and reports each piece separately.
+`make dmac-mutants` builds `hle-thread-selftest` against copies of `src/rt/hle_cache_dma.c`
+with one defect each and checks that each fails its named assertion.
 
 ### Scheduler / coroutines
 
@@ -1396,8 +1455,9 @@ Clock ownership:
   the reason once per reason. While paused the window shows the frame the guest last had
   displayed under the overlay scrim. A still menu presents nothing and waits on events: a picture
   is drawn when something on it changed, when the window may have lost the last one (exposed,
-  resized, back from the background, a new swapchain) and once a second as a refresh
-  (`PAUSE_REFRESH_NS`). These presents are never guest presents, captures or
+  resized, back from the background, a new swapchain) or when a held direction repeats.
+  Once a second it checks motion, contrast and the visible texture dump counts. A busy
+  frame or image leaves the canvas ready to retry. These presents are never guest presents, captures or
   headless-acceptance frames.
   The overlay owns all input: the guest reads a released pad and a centred stick, and a button
   or stick still held as the overlay closes stays hidden from the guest until it is let go, so
@@ -1460,11 +1520,10 @@ turbo virtual clock charged at the rate of the guest's work: a scheduler boundar
 `SR_DETERMINISTIC_SLICE_US` (default 100 µs, 1000 yield points at 10 million yield points per
 second; an estimate of about 33 cycles per yield point, not a measurement, and it decides guest
 results), a sleeper's deadline is reached by that work, an idle scheduler (no thread can run)
-charges its slice, runs a sleeper that charge reaches (or serves an alarm, GE completion, VTimer or
-transfer window it reaches, while some thread waits), and otherwise goes to the earliest deadline
-still ahead when it comes before the next VBLANK or advances one display period when it does not,
-as turbo's does, so a sleeper whose deadline is at or past the next VBLANK can wake up to 16.7 ms
-late but identically on every run, and no vblank watchdog reads the host clock. The
+charges nothing and goes to the earliest deadline still ahead (a sleeper's or, while some thread
+waits, an alarm's, a GE completion's, a VTimer's or a transfer window's) or to the next VBLANK,
+whichever comes first and the VBLANK when they are equal, as turbo's does, so a wait that ends
+while no thread runs ends at its own deadline, and no vblank watchdog reads the host clock. The
 RTC starts at 2012-01-01 00:00:00 UTC instead of the host's date, and the audio queue the guest
 paces against (`sceAudioOutput*Blocking`, `sceAudioGetChannelRestLength`, the PSMF player's audio
 lead) is a model that plays 44100 frames a second of guest time from the first push, not the host

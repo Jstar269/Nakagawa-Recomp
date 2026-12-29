@@ -12,6 +12,15 @@
 extern "C" {
 #endif
 
+/* Profiling always needs the raw clock, including when perf counters are off. */
+#ifndef SR_HOST_CLOCK
+#ifdef SR_SOFTWARE_ONLY
+#define SR_HOST_CLOCK sr_exec_now_ns
+#else
+#define SR_HOST_CLOCK SDL_GetTicksNS
+#endif
+#endif
+
 /* One PSP display period in microseconds (60000/1001 Hz, rounded down): the one definition the
  * scheduler, perf, video recording and audio code share. It lives here because recomp.h already
  * includes this header. The scheduler itself carries each period's 1/3 us remainder

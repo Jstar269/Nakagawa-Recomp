@@ -637,6 +637,21 @@ typedef struct {
     char claims[NK_MAX_PATH];
 } NkMemstickPaths;
 
+typedef struct {
+    char hash[65];
+    size_t groups, folders, skipped, kept, choices, index;
+    char slot[NK_MAX_PATH], name[NK_MAX_PATH];
+} NkMemstickMoveReview;
+
+typedef struct {
+    char live[NK_MAX_PATH], scratch[NK_MAX_PATH], copy[NK_MAX_PATH];
+} NkMemstickReplacement;
+
+/* Under the stick lock, read the promoted plan. With a previous review, remove
+   verified originals or stage the selected save for the player's recorded swap. */
+bool nk_memstick_review_move(const NkMemstickPaths *paths, NkMemstickMoveReview *review,
+                             bool remove_old, NkMemstickReplacement *swap);
+
 /* The named code of a result ("SAVES_LAYOUT_NEWER", ...), never NULL. */
 const char *nk_memstick_layout_result_code(NkMemstickLayoutResult result);
 /* The record's spelling of a state or status ("moving", "changed-after-move", ...), never NULL. */

@@ -1357,7 +1357,14 @@ static uint32_t systemparam_int_value(uint32_t id) {
         case 5:  return 1;   /* TIME_FORMAT: measured (1 = 12-hour in the PSPSDK enumeration) */
         case 6:  return 0xfffffed4u; /* TIMEZONE minutes from UTC: measured -300 on the oracle, 2026-10-10 */
         case 7:  return 1;   /* DAYLIGHTSAVINGS: measured 1 (PSPSDK SAVING) */
-        case 8:  return 1;   /* LANGUAGE: measured (English) */
+        case 8: { /* LANGUAGE: measured English unless the launcher supplies a default. */
+            const char *lang = getenv("SR_GAME_LANGUAGE");
+            if (lang && lang[0] >= '0' && lang[0] <= '9' && !lang[1]) return lang[0] - '0';
+            if (lang && !strcmp(lang, "10")) return 10;
+            if (lang && !strcmp(lang, "11")) return 11;
+            if (lang) fprintf(stderr, "sceReg: invalid SR_GAME_LANGUAGE, using English\n");
+            return 1;
+        }
         case 9:  return 1;   /* BUTTON_PREFERENCE: measured */
         case 10: return 9;   /* LOCK_PARENTAL_LEVEL: measured 9 (off) on the oracle, 2026-10-10 */
         default: return 1;   /* unreachable through the getter, which refuses ids outside 2..10 */
@@ -1904,7 +1911,7 @@ void flash0_font_sources(Flash0Sources *out);
  * nickname the user chose in the player, when it passes nk_nickname_valid, else the neutral
  * NK_NICKNAME_DEFAULT. It is never taken from the operating system or its user name. Read once per
  * process; a missing, empty or invalid SR_NICKNAME is named on stderr that once, each in its own
- * words, and "Player" is served. */
+ * words, and "Player" is served, or the empty placeholder to VSH. */
 static char s_sreg_owner_name[NK_NICKNAME_MAX_BYTES + 1u];
 static int s_sreg_owner_name_ready;
 
@@ -1918,8 +1925,9 @@ static const char *sreg_owner_name_default(void) {
     if (read && present && nk_nickname_valid(env)) {
         memcpy(s_sreg_owner_name, env, strlen(env) + 1u);
     } else {
+        const char *fallback = sr_vsh_model ? "" : NK_NICKNAME_DEFAULT;
         char why[96];
-        memcpy(s_sreg_owner_name, NK_NICKNAME_DEFAULT, sizeof(NK_NICKNAME_DEFAULT));
+        memcpy(s_sreg_owner_name, fallback, strlen(fallback) + 1u);
         if (read && !present) {
             snprintf(why, sizeof(why), "is not set");
         } else if (read && env != NULL && env[0] == '\0') {
@@ -1930,7 +1938,7 @@ static const char *sreg_owner_name_default(void) {
                      (unsigned)NK_NICKNAME_MAX_BYTES);
         }
         fprintf(stderr, "sceReg: SR_NICKNAME %s; the nickname (/CONFIG/SYSTEM/owner_name) is the "
-                        "neutral default \"%s\"\n", why, NK_NICKNAME_DEFAULT);
+                        "neutral default \"%s\"\n", why, fallback);
     }
     free(env);
     return s_sreg_owner_name;
@@ -1940,6 +1948,7 @@ static const char *sreg_owner_name_default(void) {
 static void sreg_seed_owner_name(void) {
     int node = sreg_find_path("/CONFIG/SYSTEM/owner_name");
     const char *nickname = sreg_owner_name_default();
+    if (!nickname[0]) return;
     uint32_t size = (uint32_t)strlen(nickname) + 1u;
     uint8_t *value;
     if (node < 0 || s_sreg_nodes[node].type != SREG_TYPE_STR) return;
@@ -2323,7 +2332,7 @@ void sreg_ensure_loaded(void) {
      * the host's, never from the oracle console's seed (audit 2026-11-17, F-e01db03a; owner
      * decision 2026-11-20). The persist that seeding does moves the invalid file to
      * <file>.corrupt first. An overlay that could not be read is neither. */
-    if (got == SREG_READ_ABSENT || invalid) sreg_seed_host_time_zone();
+    if (!sr_vsh_model && (got == SREG_READ_ABSENT || invalid)) sreg_seed_host_time_zone();
 }
 
 typedef struct {
@@ -3353,11 +3362,11 @@ void sr_hle_test_osk_slot_reset(void) {
     dialog_unlock();
 }
 
-/* The console profile's identity, generated and persisted on first use (see PspConsoleProfile).
- * Returns 0 only when the host has no random source, which leaves the caller nothing to report. */
+/* Games generate an identity on first use. VSH needs an explicit profile. */
 int console_profile_identity(void) {
     sreg_ensure_loaded();
     if (s_console.have_identity) return 1;
+    if (sr_vsh_model) return 0;
     PspConsoleProfile next;
     memset(&next, 0, sizeof(next));
     if (sched_clock_deterministic()) {
@@ -4012,6 +4021,48 @@ static void io_cwd_release_thread(uint32_t thread_uid) {
     }
 }
 
+/* #5619 (PSP-3000, hle-io-names): ms0: resolves .. as text, even after a missing name or a
+ * file. Open and getstat reject doubled slashes. Chdir accepts them (PSPAutotests io/cwd).
+ * Disc paths are unmeasured. Use the same dot rules, keep the disc's separator handling and
+ * refuse to climb above either root. The VFS still checks every surviving name. */
+static uint32_t io_resolve_path(char *path, bool chdir) {
+    uint32_t rc = hle_io_assign_path_check(path);
+    if (rc != 0u) return rc;
+    const int ms = sr_ms0_device_path(path);
+    if (!chdir && !ms && sr_vfs_strnicmp(path, "disc0:", 6u) != 0) return 0u;
+
+    char *colon = strchr(path, ':');
+    char *base = colon ? colon + 1 : path;
+    const char *p = base;
+    if (*p == '/' || *p == '\\') *base++ = '/';
+    char *out = base;
+    while (*p) {
+        const char *sep = p;
+        while (*p == '/' || *p == '\\') p++;
+        if (ms && !chdir && p - sep > 1) return 0x80010016u;
+        if (!*p) {
+            /* Keep a trailing slash for the file calls. Getstat distinguishes it from a bare name. */
+            if (!chdir && out > base) *out++ = '/';
+            break;
+        }
+        const char *part = p;
+        while (*p && *p != '/' && *p != '\\') p += sr_vfs_sjis_pair(p) ? 2 : 1;
+        const size_t length = (size_t)(p - part);
+        if (length == 1u && part[0] == '.') continue;
+        if (length == 2u && part[0] == '.' && part[1] == '.') {
+            if (out == base) return 0x80010002u;
+            while (out > base && out[-1] != '/') out--;
+            if (out > base) out--;
+            continue;
+        }
+        if (out > base) *out++ = '/';
+        memmove(out, part, length);
+        out += length;
+    }
+    *out = '\0';
+    return 0u;
+}
+
 /* PSP relative file-manager paths resolve against the calling thread's CWD. A path that starts
  * with a slash and names no device is taken to be on the CWD's device, so it never reaches another
  * device's file of that name (#5928). A PSP does that for sceIoChdir (PSPAutotests io/cwd: from
@@ -4022,7 +4073,7 @@ static void io_cwd_release_thread(uint32_t thread_uid) {
  * Device-qualified paths keep their explicit device and never pass through the
  * host filesystem before the existing contained VFS validates them. A resolved path
  * on a device the game unassigned is NO_SUCH_DEVICE (hle_io_assign_path_check). */
-uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity) {
+uint32_t io_guest_path_mode(uint32_t guest_addr, char *out, size_t capacity, bool chdir) {
     char input[512];
     if (!out || capacity == 0u || !guest_cstr(guest_addr, input, (int)sizeof(input)))
         return 0x80010016u;
@@ -4034,12 +4085,12 @@ uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity) {
         if (device + len >= capacity) return 0x80010024u;
         if (device) memcpy(out, at->path, device);
         memcpy(out + device, input, len + 1u);
-        return hle_io_assign_path_check(out);
+        return io_resolve_path(out, chdir);
     }
     IoCwd *cwd = io_cwd_find(sched_current_uid(), 1);
     if (!cwd) return 0x8001000cu;
     size_t cwd_len = strlen(cwd->path), input_len = strlen(input);
-    /* sceIoChdir stores its path with '/' only (io_chdir_resolve), so a '\\' at its end is the
+    /* sceIoChdir stores its path with '/' only, so a '\\' at its end is the
      * second byte of a Shift-JIS pair in the folder's name and separates nothing. */
     int separator = cwd_len != 0u && cwd->path[cwd_len - 1u] != '/';
     if (cwd_len + (size_t)separator + input_len + 1u > capacity)
@@ -4048,7 +4099,11 @@ uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity) {
     size_t at = cwd_len;
     if (separator) out[at++] = '/';
     memcpy(out + at, input, input_len + 1u);
-    return hle_io_assign_path_check(out);
+    return io_resolve_path(out, chdir);
+}
+
+uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity) {
+    return io_guest_path_mode(guest_addr, out, capacity, false);
 }
 
 void hle_fd_init(void) {
@@ -4408,7 +4463,7 @@ static void ge_timing_service_due(void) {
             fprintf(stderr, "GE_TIMING: list_id=0x%08x completed at %llu us (modelled %llu us)\n",
                     l->uid, (unsigned long long)now, (unsigned long long)l->done_us);
         ge_finish_from_ge_interrupt();   /* this is the GE finish interrupt: its callback runs now */
-        ge_finish_callback(s_cpu, l->cbid, l->finish_id, l->cbarg);
+        ge_finish_callback(s_cpu, l->cbid, l->finish_id, l->signal.after_end);
     }
 }
 
@@ -5039,6 +5094,7 @@ void sr_hle_init(void) {
     sched_set_ge_timing_hooks(ge_timing_next_deadline_us, ge_timing_service_due);
     sched_set_ge_waiting_hook(ge_finish_deliver_waiting);
     (void)ge_timing_on();
+    (void)wait_timing_on();
     sched_set_vtimer_hooks(vtimer_next_deadline_us, vtimer_list_due, vtimer_service_one);
 #endif
     if (s_hle_registry_full) {
@@ -5104,13 +5160,7 @@ static void hle_record_unsupported_import_stop(uint32_t nid, const char *name) {
         snprintf(boundary + at, sizeof(boundary) - at, "0x%08x", nid);
     }
     if (nk_shared_output_relayed_env()) {
-        /* The launcher relays this process's output (#3750): the line goes to stderr, in
-           order with the rest, and the launcher writes the file. It starts a line of its own
-           (nk_shared_relayed_event_begin). */
-        nk_shared_relayed_event_begin(stderr);
-        fprintf(stderr, "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
-                boundary, hle_import_stop_issue(name && name[0] ? name : NULL));
-        fflush(stderr);
+        nk_shared_relayed_stop(boundary, hle_import_stop_issue(name && name[0] ? name : NULL));
         return;
     }
     FILE *events = fopen(path, "ab");

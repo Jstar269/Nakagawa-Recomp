@@ -173,6 +173,8 @@ PLAYER_NOT_CODES = {
     # preflight check names (the bring-up report's preflight_checks[].code)
     "AUDIO_OUTPUT", "DATA_ROOT", "DISC_SFO", "GAME_BUILD", "GUEST_MODULES", "RUNTIME_PACKAGE", "SYSTEM_FONTS",
     "TITLE_PROFILE",
+    # countries that write Traditional Chinese (player_device_language)
+    "HK", "MO", "TW",
     # PARAM.SFO keys, disc folders and placeholders
     "DISC_ID", "DISC_VERSION", "PSP_GAME", "SAVEDATA_PARAMS",
     # the success status of a decrypt (nk_psp_status_name for NK_PSP_OK)
@@ -227,6 +229,9 @@ PLAYER_NOT_CODES = {
     "FILE", "CHOICES", "CROSS_PLAY",
     # the word the launcher's output relay looks for in a game's output line (#3750)
     "BOOT_EVENT",
+    # why a game's process on Android ended before the game ran, recorded beside its exit status 127
+    # (TitleLibrary.StartFailure); the card shows a sentence for each (player_early_exit_details)
+    "LIBRARY", "ENTRY", "PROCESS", "STICK",
     # disc folders, PARAM.SFO keys, module and folder names, file magic and disc-format names
     "EXTRACTED", "KMODULE", "PPSSPP", "SYSDIR", "TEST", "TITLE", "USRDIR", "CD001", "CISO", "CSO",
     "ELF", "IHDR", "ZISO", "ZSO",
@@ -1637,7 +1642,8 @@ class StopBoundaryTests(unittest.TestCase):
         # The scheduler names a deadlock end the same way, with its issue (#3382).
         sched = (ROOT / "src" / "rt" / "sched.c").read_text(encoding="utf-8")
         deadlock = re.findall(r'#define SCHED_GUEST_DEADLOCK_BOUNDARY\s+"([a-z0-9-]+)"', sched)
-        deadlock_issue = re.findall(r'SCHED_GUEST_DEADLOCK_BOUNDARY, (\d+)u\);', sched)
+        # Its relayed form (#4253) and the event file's carry the same number.
+        deadlock_issue = sorted(set(re.findall(r'SCHED_GUEST_DEADLOCK_BOUNDARY, (\d+)u\);', sched)))
         self.assertEqual((len(deadlock), len(deadlock_issue)), (1, 1))
         recorded[deadlock[0]] = deadlock_issue[0]
         names |= set(recorded)

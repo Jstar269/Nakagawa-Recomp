@@ -578,7 +578,7 @@ static struct {
 static uint32_t s_last_flip_vcount, s_last_flip_fb;
 static int s_have_flip;
 static uint64_t s_rate_vblanks[ACE_RATE_COUNT];
-static uint64_t s_limited_ns;       /* wall time of the windows judged PC LIMITED or GPU LIMITED */
+static uint64_t s_limited_ns;       /* wall time of the windows judged DEVICE LIMITED or GPU LIMITED */
 static uint64_t s_gpu_limited_ns;   /* of that, GPU LIMITED */
 static int s_ff_running;   /* ace_note_fast_forward: set by the scheduler, not by a run reset */
 static int s_online_room;   /* ace_online_room: set by the network code, not by a run reset */
@@ -640,10 +640,13 @@ static void observation_reset(void) {
     s_target_clock = 0;
 }
 
+static void captions_drop(void);
+
 static int ace_init_line(const char *spec, const char *report_path, int automatic_load) {
     char why[64];
     int explicit_load;
     g_ace_on = 0;
+    captions_drop();
     memset(&s_req, 0, sizeof(s_req));
     memset(&s_eff, 0, sizeof(s_eff));
     memset(s_unavailable, 0, sizeof(s_unavailable));
@@ -926,7 +929,7 @@ void ace_feature_unavailable(AceFeature feature, const char *reason) {
     if (!g_ace_on || (unsigned)feature >= ACE_FEATURE_COUNT) return;
     if (s_unavailable[feature][0]) return;     /* named once */
     snprintf(s_unavailable[feature], sizeof(s_unavailable[feature]), "%s",
-             reason && reason[0] ? reason : "not available on this PC");
+             reason && reason[0] ? reason : "not available on this device");
     switch (feature) {
     case ACE_FEATURE_AF: s_eff.af = 0; break;
     case ACE_FEATURE_TEXT: s_eff.text = 0; break;
@@ -962,18 +965,15 @@ void ace_feature_unavailable(AceFeature feature, const char *reason) {
 
 typedef struct { uint32_t first, last, words; } AceCue;          /* words: offset in s_cap_text */
 typedef struct { uint8_t digest[32]; uint32_t cue, count; } AceCueMovie;
-typedef struct { uint32_t owner, movie, next; } AceCuePlay;      /* movie: index + 1, 0 = none */
+typedef struct { uint32_t owner, movie, next, run, cue; } AceCuePlay; /* movie and cue count from 1 */
 
 static AceCue *s_cap_cues;
 static AceCueMovie *s_cap_movies;
 static char *s_cap_text;
 static uint32_t s_cap_movie_count;
 static AceCuePlay s_cap_play[8];
-/* What the presenter reads: the cue on show (index + 1, 0 = none) in the low half and a count of
- * delivered pictures in the high half, so a picture that keeps the cue is still news. */
-static uint64_t s_cap_shown;
-static uint64_t s_cap_seen;          /* the presenter's: the last value of s_cap_shown it saw */
-static uint64_t s_cap_seen_ns;       /* ... and when that value was new */
+static uint32_t s_cap_run;   /* A restart invalidates even pictures already drawn to a target. */
+uint64_t g_ace_frame_caption;
 
 static void captions_drop(void) {
     free(s_cap_cues);
@@ -984,7 +984,7 @@ static void captions_drop(void) {
     s_cap_text = NULL;
     s_cap_movie_count = 0u;
     memset(s_cap_play, 0, sizeof(s_cap_play));
-    s_cap_shown = s_cap_seen = s_cap_seen_ns = 0u;
+    g_ace_frame_caption = 0;
 }
 
 int ace_captions_on(void) { return s_cap_movie_count != 0u; }
@@ -1175,8 +1175,9 @@ static AceCuePlay *captions_play(uint32_t owner) {
     return NULL;
 }
 
-static void captions_show(uint32_t cue) {
-    s_cap_shown = ((s_cap_shown >> 32) + 1u) << 32 | cue;
+uint64_t ace_captions_current(uint32_t owner) {
+    const AceCuePlay *play = ace_captions_on() ? captions_play(owner) : NULL;
+    return play && play->cue ? ((uint64_t)play->run << 32) | play->cue : 0;
 }
 
 void ace_captions_movie(uint32_t owner, const uint8_t header_sha256[32]) {
@@ -1192,7 +1193,7 @@ void ace_captions_movie(uint32_t owner, const uint8_t header_sha256[32]) {
     if (!found) return;
     for (size_t i = 0; i < sizeof(s_cap_play) / sizeof(s_cap_play[0]); i++)
         if (!s_cap_play[i].movie) {
-            s_cap_play[i] = (AceCuePlay){owner, found, 0u};
+            s_cap_play[i] = (AceCuePlay){owner, found, 0u, ++s_cap_run, 0u};
             return;
         }
     fprintf(stderr, "MOVIE_CAPTIONS: too many movies are open at once; this one has no captions\n");
@@ -1203,7 +1204,7 @@ uint32_t ace_captions_picture(uint32_t owner, uint32_t *picture) {
     if (picture) *picture = play ? play->next : 0u;
     if (!play) return 0u;
     const AceCueMovie *movie = &s_cap_movies[play->movie - 1u];
-    const uint32_t at = play->next, before = (uint32_t)s_cap_shown;
+    const uint32_t at = play->next, before = play->cue;
     uint32_t lo = 0, hi = movie->count, cue = 0;
     if (play->next != UINT32_MAX) play->next++;
     while (lo < hi) {                       /* the first cue that ends at `at` or later */
@@ -1212,8 +1213,7 @@ uint32_t ace_captions_picture(uint32_t owner, uint32_t *picture) {
         else lo = mid + 1u;
     }
     if (lo < movie->count && s_cap_cues[movie->cue + lo].first <= at) cue = movie->cue + lo + 1u;
-    captions_show(cue);
-    if (cue) ace_confirm(ACE_FEATURE_CAPTIONS);
+    play->cue = cue;
     return cue && cue != before ? cue : 0u;
 }
 
@@ -1221,24 +1221,28 @@ void ace_captions_rewind(uint32_t owner) {
     AceCuePlay *play = captions_play(owner);
     if (!play) return;
     play->next = 0u;
-    captions_show(0u);
+    play->run = ++s_cap_run;
+    play->cue = 0;
 }
 
 void ace_captions_forget(uint32_t owner) {
     AceCuePlay *play = captions_play(owner);
     if (!play) return;
     play->movie = 0u;
-    captions_show(0u);
 }
 
-const char *ace_captions_words(uint64_t now_ns) {
-    const uint32_t cue = (uint32_t)s_cap_shown;
-    if (s_cap_shown != s_cap_seen) {
-        s_cap_seen = s_cap_shown;
-        s_cap_seen_ns = now_ns;
+const char *ace_captions_words(uint64_t caption) {
+    const uint32_t cue = (uint32_t)caption;
+    if (!cue) return NULL;
+    for (size_t i = 0; i < sizeof(s_cap_play) / sizeof(s_cap_play[0]); i++) {
+        const AceCuePlay *play = &s_cap_play[i];
+        if (!play->movie || play->run != caption >> 32) continue;
+        const AceCueMovie *movie = &s_cap_movies[play->movie - 1u];
+        if (cue - 1u - movie->cue >= movie->count) return NULL;
+        ace_confirm(ACE_FEATURE_CAPTIONS);
+        return s_cap_text + s_cap_cues[cue - 1u].words;
     }
-    if (!ace_captions_on() || !cue || now_ns - s_cap_seen_ns > ACE_CAPTION_STALE_NS) return NULL;
-    return s_cap_text + s_cap_cues[cue - 1u].words;
+    return NULL;
 }
 
 int nk_ace_soft_shadows_declare(const uint8_t key[32], const uint8_t (*digests)[32], uint32_t count,
@@ -1629,8 +1633,6 @@ uint64_t ace_readout_behind_ns(const AceWindow *w) {
     return w->wall_ns > covered ? w->wall_ns - covered : 0u;
 }
 
-static int s_host_device;   /* the host is no PC */
-void ace_set_host_device(int device) { s_host_device = device != 0; }
 
 void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
     AceReadoutView v;
@@ -1650,8 +1652,7 @@ void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
         if (v.pc_limited) {
             v.speed_pct = (int)(100.0 * (double)(w->wall_ns - behind) / (double)w->wall_ns);
             const char *limit = v.gpu_limited ? NK_UI_STR(RUNTIME_READOUT_GPU_LIMITED)
-                                              : s_host_device ? NK_UI_STR(RUNTIME_READOUT_DEVICE_LIMITED)
-                                                              : NK_UI_STR(RUNTIME_READOUT_PC_LIMITED);
+                                              : NK_UI_STR(RUNTIME_READOUT_DEVICE_LIMITED);
             snprintf(v.text, sizeof(v.text), NK_UI_STR(RUNTIME_READOUT_LIMITED),
                      v.speed_pct, fps_shown, limit);
         } else {

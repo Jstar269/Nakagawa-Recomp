@@ -49,7 +49,7 @@ Importing a disc doesn't change its status. On the library card and the title pa
 
 Before you add a game, you can check that Nakagawa runs on your PC. When the
 showcase demos come with your copy of the player, the library lists them in
-their own **Test this PC** row, apart from your games. On Windows,
+their own **Test this device** row, apart from your games. On Windows,
 [Your first game](FIRST_GAME.md) checks the download and tests the demos, with
 the keyboard and controller controls; [`SHOWCASE.md`](SHOWCASE.md) has the demos' own detail.
 
@@ -227,7 +227,7 @@ A plain copy you put in the folder yourself is always used and never replaced.
 
 A PSN release of a UMD game (an `EBOOT.PBP` from the PlayStation Store whose
 game is a disc image inside the package) can be added like a disc: pick the
-`EBOOT.PBP`. The player turns it back into its disc image once, on this PC, in
+`EBOOT.PBP`. The player turns it back into its disc image once, on this device, in
 `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`, checks that the result is a valid
 disc image whose disc ID matches the package, and then adds that image exactly as
 if you had picked it. The conversion shows progress and can be cancelled. Reusing
@@ -245,7 +245,7 @@ aren't supported.
 PSP homebrew (programs the community wrote, with no game from a shop in them) is added the same way: pick its
 `EBOOT.PBP`. The player accepts unencrypted homebrew, which needs no keys, and signed homebrew, whose encrypted
 program it decrypts with the built-in game tables as it does a disc's. The player writes a small disc image
-from the package once, on this PC, in `<user data>/discs/<key>/<key>.iso`, holding the program and its icon, and
+from the package once, on this device, in `<user data>/discs/<key>/<key>.iso`, holding the program and its icon, and
 adds that image as if you had picked it. The folder the `EBOOT.PBP` is in comes with it, copied beside the image
 (`<key>.ms0`): the program runs from `ms0:/PSP/GAME/<folder>/` on the launch's Memory Stick, so it finds its files.
 Desktop packages normally use the [shared Memory Stick](SETUP.md#your-saves-the-shared-memory-stick).

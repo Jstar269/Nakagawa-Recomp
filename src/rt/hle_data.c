@@ -124,6 +124,7 @@ char *sreg_overlay_path(void) {
     if (!sr_utf8_env_alloc(L"SR_SYSTEM_REGISTRY", &env, &present)) return NULL;
     if (present && env && env[0]) return env;
     free(env);
+    if (sr_vsh_model) return NULL;  /* Never inherit a game's generated identity. */
     if (!sr_wide_env_alloc(L"SR_USER_DATA_ROOT", &configured, &root_present)) return NULL;
     if (root_present && configured && configured[0]) {
         int valid = sr_wide_configured_root_wide_alloc(configured, &root) &&
@@ -888,7 +889,7 @@ static int data_walk(const wchar_t *root, const char *mount,
     data_probe_free(&probes);
     return ok;
 }
-#elif defined(SR_CD_BACKEND_3DS)
+#elif defined(SR_CD_BACKEND_3DS) && !defined(SR_CD_FAT)
 static int data_walk(const wchar_t *root, const char *mount, const wchar_t *skip_top_name,
                      const char exclude_paths[][241], size_t exclude_count,
                      SrAssetIndex *index, uint32_t precedence) {
@@ -983,7 +984,14 @@ static int data_walk(const wchar_t *root, const char *mount,
                 struct stat st;
                 /* Classify and probe the entry relative to the open directory, so no path is
                  * re-resolved between the check and the open. */
-                if (fstatat(dirfd(dir), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+#ifdef SR_CD_FAT
+                const bool classified = sr_cd_rel_is_acceptable(child_rel) &&
+                                        sr_cd__fat_inspect(child_utf8, &st) == SR_CD_OK;
+#else
+                const bool classified =
+                    fstatat(dirfd(dir), entry->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0;
+#endif
+                if (!classified) {
                     fprintf(stderr, "host_data: entry could not be classified (errno=%d)\n", errno);
                     ok = 0;
                 } else if (data_loose_path_excluded(child_rel, exclude_paths,
@@ -1016,8 +1024,12 @@ static int data_walk(const wchar_t *root, const char *mount,
 #ifdef SR_HLE_THREAD_SELFTEST
                     s_data_test_scan_probes++;
 #endif
+#ifdef SR_CD_FAT
+                    int probe_fd = open(child_utf8, O_RDONLY);
+#else
                     int probe_fd = openat(dirfd(dir), entry->d_name,
                                           O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+#endif
                     struct stat probe_st;
                     int probe_ok = probe_fd >= 0 && fstat(probe_fd, &probe_st) == 0 &&
                                    S_ISREG(probe_st.st_mode) &&
@@ -2050,6 +2062,31 @@ static int data_file_open_below(const char *root_utf8, const char *path,
     if (size_out) *size_out = size;
     return SR_DATA_OPEN_OK;
 }
+#elif defined(SR_CD_FAT)
+static int data_file_open_below(const char *root_utf8, const char *path,
+                                FILE **file_out, uint32_t *size_out) {
+    sr_cd_root root;
+    char parent[SR_CD_REL_MAX], leaf[SR_CD_NAME_MAX];
+    size_t n = strlen(root_utf8);
+    if (!n || n >= sizeof(root.path) || strncmp(path, root_utf8, n) ||
+        (root_utf8[n - 1] != '/' && path[n++] != '/') ||
+        !sr_cd_rel_split(path + n, parent, sizeof(parent), leaf, sizeof(leaf)))
+        return SR_DATA_OPEN_REFUSED;
+    strcpy(root.path, root_utf8);
+    FILE *file = NULL;
+    sr_cd_status st = sr_cd_open_file(&root, parent, leaf, SR_CD_FILE_READ, &file);
+    if (st == SR_CD_NOT_FOUND) return SR_DATA_OPEN_MISSING;
+    if (st != SR_CD_OK) return SR_DATA_OPEN_REFUSED;
+    uint32_t size;
+    if (!sr_stream_size_u32(file, &size)) {
+        fclose(file);
+        return SR_DATA_OPEN_NO_SIZE;
+    }
+    if (file_out) *file_out = file;
+    else fclose(file);
+    if (size_out) *size_out = size;
+    return SR_DATA_OPEN_OK;
+}
 #elif defined(SR_CD_BACKEND_3DS)
 static int data_file_open_below(const char *root_utf8, const char *path,
                                 FILE **file_out, uint32_t *size_out) {
@@ -2390,7 +2427,7 @@ int sr_host_data_prepare(void) {
                         "to disc/VFS\n");
         return SR_DATA_STATE_DISABLED;
     }
-#ifdef SR_CD_BACKEND_3DS
+#if defined(SR_CD_BACKEND_3DS) && !defined(SR_CD_FAT)
     /* A directory census needs descriptor-relative probes. Reject the
      * configured census before inspecting any names on the SD card. */
     free(configured_root);
@@ -2865,7 +2902,7 @@ int data_archive_guest_path_allowed(const char *guest_path) {
  * (SAVES_CLAIMS_NAME_REFUSED, SAVES_CLAIMS_FULL). A write that fails (SAVES_CLAIMS_WRITE_FAILED,
  * with the error number) is tried again with the game's next save and the next Memory Stick file
  * it opens for writing, whatever their names, until the record is written (#5945). */
-#ifdef __3DS__
+#if defined(__3DS__) || defined(NK_NEWLIB_DATA)
 /* The Lite 3DS build (mk/lite_3ds.mk) links neither the claims record
  * (src/core/nk_memstick_layout.c) nor the file platform it needs, and nothing there sets
  * SR_SAVES_CLAIMS. A value set anyway is refused by name, once a run (SAVES_CLAIMS_UNSUPPORTED),
@@ -3452,6 +3489,8 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
         }
         free(hp);
         if (exclusive_found) return io_open_exclusive_existing(path);
+        if (!fp && writing && memstick_device && io_memstick_open_denied(path, 1))
+            return 0x8001000du;
         /* For ordinary writable files, count accepted bytes at fwrite. Keep
          * append and read-only streams on their existing policy. */
         const int write_counted = fp && (writing || creating) && !(flags & 0x0100u);
@@ -4151,7 +4190,7 @@ static uint32_t io_ioctl_args_mode(uint32_t fd, uint32_t cmd, uint32_t in, uint3
     if (raw_error != 0u) return raw_error;
     if (!hle_fd_is_file(fd)) return SCE_ERROR_KERNEL_BAD_FILE_DESCRIPTOR;
     Fd *f = &s_fds[fd];
-    if (f->async.state == IO_ASYNC_PENDING) return SCE_ERROR_KERNEL_ASYNC_BUSY;
+    if (io_async_busy(fd)) return SCE_ERROR_KERNEL_ASYNC_BUSY;
     if (io_ms0_file_ioctl_refused(f, cmd)) return 0x80020325u;
     if (data_io_log_on())
         fprintf(stderr, "Ioctl fd=%u cmd=0x%08x in=0x%08x/%u out=0x%08x/%u\n",
@@ -4450,8 +4489,8 @@ uint32_t io_async_complete_fd(uint32_t fd) {
                                                                request.a3, request.stack0,
                                                                request.stack1);
         } else if (request.op == IO_ASYNC_OPEN) {
-            /* The host open ran at submission; its result is the descriptor. */
-            result = (int64_t)fd;
+            /* The host lookup ran at submission. Deliver the descriptor or its signed error. */
+            result = io_async_result_u32(request.a1);
         }
         entry = &s_fds[fd];
         entry->async.state = IO_ASYNC_COMPLETE;

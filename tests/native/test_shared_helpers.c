@@ -334,7 +334,7 @@ static void test_boot_events(void) {
           "a longer event is refused by name on stderr");
     fclose(console);
 
-    char contents[2300];
+    char contents[2300] = "";
     FILE *file = nk_fopen_utf8(path, "rb");
     CHECK(file != NULL, "boot event writer creates append file");
     if (file) {
@@ -348,6 +348,20 @@ static void test_boot_events(void) {
                   strncmp(longest + NK_EVENT_LINE_MAX + 1u, refused_start,
                           sizeof(refused_start) - 1u) == 0,
               "the event file has the longest record whole and the longer one refused by name");
+    }
+    /* #4253: direct timing appends once without a blank line. */
+    nk_shared_timing_run_observed(false, "TEST", "1", "a", "b", "c", "d");
+    nk_shared_timing_run_observed(true, long_message, "1", "a", "b", "c", "d");
+    file = nk_fopen_utf8(path, "rb");
+    CHECK(file != NULL, "read the appended timing records");
+    if (file) {
+        char line[NK_EVENT_LINE_BUFFER_BYTES];
+        CHECK(fseek(file, (long)strlen(contents), SEEK_SET) == 0 &&
+                  fgets(line, sizeof(line), file) && strstr(line, "BOOT_EVENT phase=timing_package") == line &&
+                  fgets(line, sizeof(line), file) && strstr(line, "BOOT_EVENT phase=event_not_written "
+                      "reason=too_long") == line && fgetc(file) == EOF,
+              "direct timing and an oversized record each take one line");
+        fclose(file);
     }
     CHECK(remove_test_file(path) == 0, "boot event test file cleanup succeeds");
     clear_boot_event_path();
@@ -438,11 +452,56 @@ static void test_event_line_format(void) {
           "the refused event's line cannot be read as that event");
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+/* The next message waiting in the pipe is exactly this text. */
+static bool pipe_message_is(HANDLE reader, const char *expected) {
+    char record[256];
+    DWORD waiting = 0;
+    DWORD got = 0;
+    return PeekNamedPipe(reader, NULL, 0, NULL, &waiting, NULL) && waiting > 0 &&
+           ReadFile(reader, record, sizeof(record), &got, NULL) && got == strlen(expected) &&
+           memcmp(record, expected, got) == 0;
+}
+#endif
+
 /* #4253: an event reaches its stream in one write, so nothing another writer sends to the same
    pipe lands inside it. */
 static void test_boot_event_is_one_write(void) {
 #if defined(_WIN32) || defined(_WIN64)
-    printf("SKIP: the one-write boot event cases need a datagram pair and fork\n");
+    /* A message pipe keeps every write apart. Both an even and an odd length: failing before, the
+       Windows C runtime sent an unbuffered stream's odd last byte, the line end, on its own. */
+    char name[64];
+    snprintf(name, sizeof(name), "\\\\.\\pipe\\nk-one-write-%lu", test_process_id());
+    HANDLE reader = CreateNamedPipeA(name, PIPE_ACCESS_INBOUND,
+                                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE |
+                                         PIPE_REJECT_REMOTE_CLIENTS,
+                                     1, 0, 65536, 0, NULL);
+    HANDLE writer = CreateFileA(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(reader != INVALID_HANDLE_VALUE && writer != INVALID_HANDLE_VALUE, "message pipe opens");
+    if (reader == INVALID_HANDLE_VALUE || writer == INVALID_HANDLE_VALUE) return;
+    FILE *stream = _fdopen(_open_osfhandle((intptr_t)writer, _O_BINARY), "wb");
+    CHECK(stream != NULL, "message stream opens");
+    clear_boot_event_path();
+    for (int buffered = 0; stream && buffered < 2; buffered++) {
+        CHECK(setvbuf(stream, NULL, buffered ? _IOFBF : _IONBF, buffered ? 4096u : 0u) == 0,
+              "stream buffering is set");
+        for (int odd = 0; odd < 2; odd++) {
+            if (buffered) (void)fputs("held text", stream);
+            emit_boot_event(stream, 17u, "BOOT_EVENT phase=%s", odd ? "one_write" : "one_writes");
+            if (buffered) {
+                CHECK(pipe_message_is(reader, "held text"),
+                      "what the stream held is written before the event");
+            }
+            CHECK(pipe_message_is(reader, odd ? "BOOT_EVENT phase=one_write t_ns=17\n"
+                                              : "BOOT_EVENT phase=one_writes t_ns=17\n"),
+                  "the event, its timestamp and its line end are one write");
+            DWORD waiting = 1;
+            CHECK(PeekNamedPipe(reader, NULL, 0, NULL, &waiting, NULL) && waiting == 0,
+                  "nothing follows the event");
+        }
+    }
+    if (stream) fclose(stream);
+    CloseHandle(reader);
 #else
     enum { EVENTS = 2000 };
     int pair[2];
@@ -470,6 +529,20 @@ static void test_boot_event_is_one_write(void) {
               "nothing follows the event");
         fclose(stream);
     }
+    /* Timing goes straight to stderr. One datagram must include both line ends. */
+    int saved = dup(STDERR_FILENO);
+    CHECK(saved >= 0 && dup2(pair[1], STDERR_FILENO) >= 0, "capture timing writes");
+    setenv(NK_OUTPUT_RELAY_ENV, NK_OUTPUT_RELAY_VERSION, 1);
+    nk_shared_timing_run_observed(false, "TEST", "1", "a", "b", "c", "d");
+    unsetenv(NK_OUTPUT_RELAY_ENV);
+    CHECK(dup2(saved, STDERR_FILENO) >= 0, "restore stderr");
+    close(saved);
+    static const char timing[] = "\nBOOT_EVENT phase=timing_package mode=stock disc_id=TEST "
+        "disc_version=1 executable_sha256=a declaration_id=b declaration_sha256=c symbol_map_sha256=d\n";
+    char packet[sizeof(timing)];
+    CHECK(recv(pair[0], packet, sizeof(packet), MSG_DONTWAIT) == (ssize_t)sizeof(timing) - 1 &&
+              memcmp(packet, timing, sizeof(timing) - 1u) == 0,
+          "relayed timing is one write including the leading newline");
     close(pair[0]);
     close(pair[1]);
 
@@ -1579,21 +1652,6 @@ static void test_device_form(void) {
     CHECK(strcmp(nk_device_form_name(NK_DEVICE_TV), "TV") == 0, "strcmp(nk_device_form_name(NK_DEVICE_TV), \"TV\") == 0");
     CHECK(strcmp(nk_device_form_name(99), "unknown") == 0, "strcmp(nk_device_form_name(99), \"unknown\") == 0");
 
-    /* The words for the machine: "this PC" only on a desktop, and an unknown form goes by the
-       host alone, as before the form existed. */
-    static const NkHostKind hosts[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_MACOS,
-                                       NK_HOST_ANDROID, NK_HOST_OTHER_POSIX};
-    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
-        const bool pc = hosts[i] != NK_HOST_ANDROID;
-        CHECK(nk_device_is_pc(hosts[i], NK_DEVICE_UNKNOWN) == pc, "an unknown form goes by the host");
-        CHECK(nk_device_is_pc(hosts[i], NK_DEVICE_DESKTOP) == pc, "a desktop is a PC, Android never");
-        CHECK(!nk_device_is_pc(hosts[i], NK_DEVICE_HANDHELD), "a handheld is not called a PC");
-        CHECK(!nk_device_is_pc(hosts[i], NK_DEVICE_PHONE_OR_TABLET), "a phone is not called a PC");
-        CHECK(!nk_device_is_pc(hosts[i], NK_DEVICE_TV), "a TV is not called a PC");
-    }
-    CHECK(strcmp(nk_device_word(NK_HOST_LINUX, NK_DEVICE_DESKTOP), "PC") == 0, "a desktop is a PC");
-    CHECK(strcmp(nk_device_word(NK_HOST_LINUX, NK_DEVICE_HANDHELD), "device") == 0,
-          "a handheld is a device");
 }
 
 /* Go offline (#4959): the switch is a file, and each process looks for it itself. */

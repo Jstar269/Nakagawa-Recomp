@@ -181,7 +181,8 @@ typedef struct {
     /* Frames it applied on, and frames it was held on, since the load. */
     uint64_t applied_frames;
     uint64_t held_frames;
-    bool held;              /* held on the last frame */
+    bool held;              /* held on the last frame, with the cause in reason */
+    uint32_t held_line;
     bool over_frame_limit;  /* refused because the file's cheats together pass the frame limit */
     uint64_t key;           /* what a saved choice names it by: its name and its code lines */
 } NkCheatInfo;
@@ -264,6 +265,7 @@ void nk_cheats_free(NkCheatSet *set);
 
 size_t nk_cheats_count(const NkCheatSet *set);
 bool nk_cheats_info(const NkCheatSet *set, size_t index, NkCheatInfo *out);
+bool nk_cheats_toggle(NkCheatSet *set, size_t index);
 void nk_cheats_summary(const NkCheatSet *set, NkCheatSummary *out);
 /* File notes ("line 12: a code line before any _C line"), at most NK_CHEATS_MAX_NOTES kept. */
 size_t nk_cheats_note_count(const NkCheatSet *set);

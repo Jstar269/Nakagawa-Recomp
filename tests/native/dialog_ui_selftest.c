@@ -1030,7 +1030,64 @@ static void test_host_that_draws_nothing(void) {
     sr_dialog_ui_reset_draw_failed();
 }
 
+#ifdef SR_GDI_DIALOG_SELFTEST
+#include "recomp.h"
+#include <windows.h>
+
+/* The window runs without a scheduler, cheats or performance counters. */
+int g_ace_on, g_timing_package_on, sr_perf_enabled;
+void sr_cheats_init(void) {}
+void sr_cheats_marker_unavailable(const char *why) { (void)why; }
+void sr_perf_shutdown(void) {}
+uint64_t sr_perf_now_ns_impl(void) { abort(); }
+int sched_auto_load_enabled(void) { return 0; }
+void sched_auto_load_host_input(uint32_t buttons, uint8_t lx, uint8_t ly) {
+    (void)buttons; (void)lx; (void)ly;
+    abort();
+}
+int sr_exit_request_stop_due(void) { return 1; }
+
+/* #5899. PSPSDK psputility_msgdialog.h gives Yes/No option 0x10 and No button 2.
+ * The synthetic game asks before its first framebuffer. The window is host policy.
+ * SR_DIALOG_UI=1 shows the question in a hidden window too, and the test then presses the keys
+ * itself (tools/test_native_host_backends.py runs that). Without it a person answers.
+ * MUTANT: gui_pump draws nothing before the first frame -- the question is never shown. */
+static void test_gdi_question(void) {
+    char title[64];
+    snprintf(title, sizeof title, "Synthetic GDI dialog %lu", (unsigned long)GetCurrentProcessId());
+    gui_init(title);
+    CHECK(gui_on() && gui_interactive(), "GDI window opened");
+    const int host = gui_dialog_host();
+    const char *const show = getenv("SR_DIALOG_UI");
+    const int typed = show && strcmp(show, "1") == 0;
+    if (!typed && (dialog_ui_window_hidden_env() || dialog_ui_automation_env())) {
+        CHECK(!host && !sr_dialog_ui_draw_failed(), "unattended GDI keeps the immediate default");
+        return;
+    }
+    sr_msgdialog_overlay_set_host(host);
+    CHECK(sr_dialog_ui_msg_open(units("Overwrite?"), 0, 0, 0x10u, 0), "GDI question opened");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    gui_pump();
+    CHECK(sr_msgdialog_overlay_active() && !sr_dialog_ui_awaiting_draw(),
+          "GDI showed the question before the first frame and ignored early Enter");
+    if (typed) {
+        const HWND window = FindWindowA("psp_recomp", title);
+        CHECK(window && PostMessageW(window, WM_KEYDOWN, VK_RIGHT, 0) &&
+                  PostMessageW(window, WM_KEYDOWN, VK_RETURN, 0), "the window took the test's keys");
+    }
+    while (!s_failures && sr_dialog_ui_active() && !gui_quit_requested()) {
+        WaitMessage();
+        gui_pump();
+    }
+    CHECK(sr_msgdialog_overlay_poll() == 2, "the player chose No over the default Yes");
+    CHECK(!sr_dialog_ui_awaiting_draw(), "the answered question left the window");
+}
+#endif
+
 int main(void) {
+#ifdef SR_GDI_DIALOG_SELFTEST
+    test_gdi_question();
+#endif
     rows_build();
     test_policy();
     test_host_that_draws_nothing();

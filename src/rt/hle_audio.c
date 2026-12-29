@@ -266,7 +266,7 @@ static void audio_vq_drain(uint32_t slot) {
  *
  * So the queue holds one device pull and a margin for late wakes, P + W frames, where the guest's view
  * of it is one period: P is the block the device was seen to take at once
- * (sr_audio_host_pull_frames) and W at first one VBLANK period, the longest the scheduler ordinarily runs
+ * (sr_audio_host_pull_frames) and W the backend window or by default one VBLANK period, the longest the scheduler ordinarily runs
  * without reaching a boundary, which is how late a wait can end (#67). That covers the blocking
  * output as it waits now: for as long as the frames it sees above one period take to play. Say
  * y of them are left when the pull comes that takes its view to one period or under. That pull
@@ -311,14 +311,25 @@ static uint32_t audio_mixer_period(uint32_t ch) {
     return (uint32_t)(((uint64_t)n * 44100u + s_audio_src_freq - 1u) / s_audio_src_freq);
 }
 
-/* W above: how late a blocking output's wait may end without running the host dry. It starts at one display
- * period and grows by whole ones, in every channel's hold, when a wait ends later than it covers, up to
+/* W above: how late a blocking output's wait may end without running the host dry. The observed margin
+ * grows by whole display periods, in every channel's hold, when a wait ends later than it covers, up to
  * AUDIO_LATE_WAKE_MAX. A wake later than that gives every channel a second block (audio_late_cover): with
  * blocks of 1024 frames and more that is the longer cover, and small channels are not held deeper for it.
  * A halt (a file read or a graphics pipeline built on the scheduler's thread took up to 604 ms, #2361) does
- * the same: it is not covered, but costs no more sound than with two blocks. Neither shrinks in a run. */
+ * the same: the observed margin and the second block persist across device changes. */
 #define AUDIO_LATE_WAKE_MAX (3u * AUDIO_LATE_WAKE_FRAMES)
-static uint32_t s_audio_late_frames = AUDIO_LATE_WAKE_FRAMES;
+static atomic_uint s_audio_window;
+static uint32_t s_audio_late_frames;  /* observed lower bound, independent of device changes */
+
+void sr_audio_set_latency_frames(uint16_t frames) {
+    atomic_store(&s_audio_window, frames);
+}
+
+static uint32_t audio_window(void) {
+    uint32_t frames = atomic_load(&s_audio_window);
+    if (!frames) frames = AUDIO_LATE_WAKE_FRAMES;
+    return frames > s_audio_late_frames ? frames : s_audio_late_frames;
+}
 static int s_audio_second_block;
 /* A late wake that a channel's queue did not outlast leaves a gap. The hold is not put behind it as silence then:
  * the guest's next output returns at once too, and its block fills the hold, up to one block, so that the gap is no
@@ -328,7 +339,8 @@ static uint32_t s_audio_owed[9];    /* frames of its hold that the guest's next 
 
 static void audio_note_late_wake(uint32_t ch, uint64_t late_us) {
     const uint64_t late = (late_us * 44100u + 999999u) / 1000000u;
-    if (late <= s_audio_late_frames) return;
+    const uint32_t before = audio_window();
+    if (late <= before) return;
     s_audio_hitch[ch] = 1;
     if (late > AUDIO_LATE_WAKE_MAX) {
         if (!s_audio_second_block)
@@ -337,7 +349,6 @@ static void audio_note_late_wake(uint32_t ch, uint64_t late_us) {
         s_audio_second_block = 1;
         return;
     }
-    const uint32_t before = s_audio_late_frames;
     s_audio_late_frames = (uint32_t)((late + AUDIO_LATE_WAKE_FRAMES - 1u) / AUDIO_LATE_WAKE_FRAMES) *
                           AUDIO_LATE_WAKE_FRAMES;
     fprintf(stderr, "AUDIO_RESERVE: a sound thread woke %u ms late; the sound now keeps %u ms in reserve for that, "
@@ -358,7 +369,8 @@ static uint32_t audio_taken_frames(int ch) { return ch < (int)AUDIO_OUTPUT2_CHAN
  * pull, if that is more. */
 static uint32_t audio_late_cover(uint32_t n, uint32_t pull) {
     const uint64_t two = 2u * (uint64_t)n;
-    if (!s_audio_second_block || two <= (uint64_t)pull + s_audio_late_frames) return s_audio_late_frames;
+    const uint32_t window = audio_window();
+    if (!s_audio_second_block || two <= (uint64_t)pull + window) return window;
     return (uint32_t)(two - pull);
 }
 
@@ -661,12 +673,12 @@ void sr_hle_test_audio_second_block(void) { s_audio_second_block = 1; }
 /* The margin for late wakes in mixer frames, and back to its start. */
 uint32_t sr_hle_test_audio_late_frames(int reset) {
     if (reset) {
-        s_audio_late_frames = AUDIO_LATE_WAKE_FRAMES;
+        s_audio_late_frames = 0;
         s_audio_second_block = 0;
         memset(s_audio_hitch, 0, sizeof(s_audio_hitch));
         memset(s_audio_owed, 0, sizeof(s_audio_owed));
     }
-    return s_audio_late_frames;
+    return audio_window();
 }
 static uint64_t s_audio_wait_late_us;
 /* How late the fixture ended the wait it was just given. */

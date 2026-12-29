@@ -2713,7 +2713,11 @@ static int repeat_launch_child_mode(void) {
         if (all) FreeEnvironmentStringsW(all);
 #else
         extern char **environ;
-        for (char **one = environ; *one; one++) fprintf(env, "%s\n", *one);
+        /* One variable a line, so a line break inside a value is written as a space. */
+        for (char **one = environ; *one; one++) {
+            for (const char *at = *one; *at; at++) fputc(*at == '\n' ? ' ' : *at, env);
+            fputc('\n', env);
+        }
 #endif
         if (fclose(env) != 0) return 9;
     }
@@ -2768,7 +2772,7 @@ static int repeat_launch_child_mode(void) {
     }
     if (fclose(report) != 0) ok = 0;
     /* A recorded session (#4969): what the launch exported for it, as the recording's own text. A
-       run that ends well writes the end line, as the runtime does; a scripted failure has none. */
+       run that ends well writes the end line, as the runtime does; a scripted failure is cut inside it. */
     const char *record = getenv("SR_RECORD");
     if (record && *record) {
         const char *played = getenv("SR_RECORD_PLAYED"), *clock = getenv("SR_DETERMINISTIC_CLOCK");
@@ -2777,7 +2781,7 @@ static int repeat_launch_child_mode(void) {
         if (!recording) return 4;
         if (fprintf(recording, "NKREC played=%s clock=%s cheats=%s online=%s\n%s", played ? played : "",
                     clock ? clock : "", cheats ? cheats : "", online ? online : "",
-                    exit_code == 0 ? "NKREC_END frame=9\n" : "NKPAD cut\n") < 0) ok = 0;
+                    exit_code == 0 ? "NKREC_END frame=9\n" : "NKREC_END frame=9") < 0) ok = 0;
         if (fclose(recording) != 0) ok = 0;
     }
     if (!ok || nk_rename_utf8(pending_report, report_path) != 0) {
@@ -3756,7 +3760,7 @@ static void test_report_this_game(void) {
     PlayerReportFacts facts = {
         "Synthetic & Co. #1 + \xE3\x83\x86\xE3\x83\x8B\xE3\x82\xB9", "TEST00042", "1.01",
         "v0.0.2-dev (commit 3efc890)", "Windows (x86-64)",
-        "stopped at unsupported-import-scenetadhocinit"
+        "stopped at unsupported-import-scenetadhocinit", NULL
     };
     assert(player_report_discussion_url(&facts, RP_HOME, user, NULL, url, sizeof(url)));
     assert(strncmp(url, "https://github.com/Jstar269/nakagawa-recomp/discussions/new"
@@ -3790,6 +3794,7 @@ static void test_report_this_game(void) {
         PlayerReportFacts big = facts;
         big.title_name = long_title;
         big.problem = long_title;
+        big.recording = "complete, 18446744073709551615 bytes, end frame 4294967295";
         assert(player_report_discussion_url(&big, RP_HOME, user, NULL, url, sizeof(url)));
         assert(strlen(url) <= PLAYER_REPORT_URL_MAX);
         assert(report_url_is_encoded(url));
@@ -3836,7 +3841,7 @@ static void test_report_this_game(void) {
         assert(strcmp(value, "stopped at unsupported-import-scenetadhocinit") == 0);
         PlayerReportFacts from_card = {
             app->games[0].title_name, app->games[0].disc_id, app->games[0].disc_version,
-            "v0.0.2-dev", player_platform_name(), value
+            "v0.0.2-dev", player_platform_name(), value, NULL
         };
         assert(player_report_discussion_url(&from_card, RP_HOME, user, NULL, url, sizeof(url)));
         assert(strstr(url, "Synthetic") == NULL && strstr(url, "synthetic") == NULL);
@@ -4223,7 +4228,7 @@ static void test_report_this_game(void) {
                 assert(strstr(report, "alice") == NULL);
 
                 PlayerReportFacts named = {"alice 1", "alice 2", "alice 3",
-                                           "alice 4", "alice 5", "alice 6"};
+                                           "alice 4", "alice 5", "alice 6", NULL};
                 assert(player_report_discussion_url(&named, NULL, "alice", NULL, url,
                                                     sizeof(url)));
                 assert(strstr(url, "alice") == NULL);
@@ -4646,11 +4651,19 @@ static void test_library_change_the_file_refused_is_undone(void) {
     assert(app->library.count == 1);
     assert(player_app_find_game_by_disc_id(app, "TEST00061") >= 0);
 
-    /* The setup wizard's Ready step says the title was not saved. */
+    /* #6152: a copy without a staged folder cannot finish setup. */
+    player_app_start_setup_wizard(app);
+    player_app_wizard_begin_extraction(app);
+    player_app_wizard_finish_extraction(app, NK_OK, NULL);
+    assert(app->wizard.extraction_failed && !app->wizard.extraction_complete);
+    assert(app->wizard.extraction_result == NK_ERROR_IO && app->wizard.extraction_error[0]);
+    assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+
+    /* Verify reports an unsaved game before setup can queue a build. */
     seed_entry(&app->inspecting_game, "TEST00062", "Synthetic Wizard Title");
-    app->wizard.step = WIZARD_STEP_READY_LAUNCH;
-    app->active_view = VIEW_SETUP_WIZARD;
-    player_app_wizard_next(app);
+    app->inspecting_game.is_experimental = true;
+    player_app_wizard_add_experimental(app);
+    assert(!app->rebuild_queue.active);
     assert(player_app_find_game_by_disc_id(app, "TEST00062") == -1);
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "LIBRARY_WRITE_FAILED") == 0);
@@ -5095,7 +5108,8 @@ static void test_play_online_starts_the_original_game(void) {
     /* That launch, and only its own copies. */
     assert(player_app_take_launch_request(app, false) == 0);
     assert(player_app_launch_begin(app, 0, work));
-    assert(!work->game.enhancement_package_id[0] && !player_game_has_timing_package(&work->game));
+    assert(!work->game.enhancement_package_id[0] && !player_game_has_timing_package(&work->game) &&
+           !work->timing_enabled);
     assert(!work->settings.cheats && !work->cheats_session && !work->cheats_file[0]);
     player_play_resolve(&work->settings, game->disc_id, &play);
     assert(play.on && play.mode == PLAYER_PLAY_ENHANCED && !play.logic_60 &&
@@ -6717,7 +6731,7 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     {
         static const char fix[] =
             "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
-            "this computer's own disk, such as a new folder in your Documents.";
+            "this device's own disk, such as a new folder in your Documents.";
         static const char profile[] = "/synthetic/profile-of-the-player";
         char reason[1200];
         char folder[640];
@@ -7070,7 +7084,7 @@ static bool text_names_file_kind(const char *text, const char *ext) {
     return false;
 }
 
-/* #5075: the wizard's requirement line and the drop refusal name every kind of file the
+/* #5075: the drop refusal names every kind of file the
    player takes as a game: a plain .iso, each compressed kind nk_disc_expand knows (read
    from its own list, so a new kind can't be left out of the words) and a PSN EBOOT.PBP. */
 static void test_disc_sentences_name_every_accepted_format(void) {
@@ -7078,7 +7092,6 @@ static void test_disc_sentences_name_every_accepted_format(void) {
     char dir[NK_MAX_PATH - 16];
     char iso[NK_MAX_PATH], text[NK_MAX_PATH];
     const char sep = nk_platform_path_separator();
-    const char *requirement = NK_UI_STR(WIZARD_DISC_REQUIREMENT);
     const char *kinds[8];
     size_t kind_count = 0;
     int format;
@@ -7107,11 +7120,6 @@ static void test_disc_sentences_name_every_accepted_format(void) {
     player_app_drop_finish(app);
     assert(strstr(app->drop_notice, "None is a disc image") != NULL);
     for (size_t i = 0; i < kind_count; i++) {
-        if (!text_names_file_kind(requirement, kinds[i])) {
-            fprintf(stderr, "the wizard's requirement line does not name .%s: %s\n", kinds[i],
-                    requirement);
-            assert(!"the requirement line names every accepted kind of file");
-        }
         assert(text_names_file_kind(app->drop_notice, kinds[i]));
     }
     /* The check itself: a word that only starts with the kind does not count. */
@@ -10751,6 +10759,27 @@ static bool android_staging_count_entry(const char *name, bool is_dir, void *ctx
     return true;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* The lines player_app_report_android_start prints, or "". */
+static void android_start_lines(const PlayerApp *app, bool android, bool welcome, char *out,
+                                size_t out_size) {
+    char path[NK_MAX_PATH * 2];
+    snprintf(path, sizeof(path), "%s/android-start.log", native_test_get_root());
+    FILE *log = nk_fopen_utf8(path, "wb");
+    assert(log && fflush(stdout) == 0);
+    const int console = test_dup(test_fileno(stdout));
+    assert(console >= 0 && test_dup2(test_fileno(log), test_fileno(stdout)) >= 0);
+    player_app_report_android_start(app, android, welcome);
+    assert(fflush(stdout) == 0 && test_dup2(console, test_fileno(stdout)) >= 0);
+    assert(test_close(console) == 0 && fclose(log) == 0);
+    log = nk_fopen_utf8(path, "rb");
+    assert(log);
+    size_t used = fread(out, 1u, out_size - 1u, log);
+    out[used] = '\0';
+    assert(fclose(log) == 0);
+}
+#endif
+
 /* The import staging folders left in the library's root: each can hold a whole package. */
 static int android_staging_left(const char *destination) {
     int count = 0;
@@ -11109,6 +11138,49 @@ static void test_android_inbox_replace_and_play(void) {
     assert(!player_app_request_replace_and_play(app, 0)); /* no inbox on this host */
     assert(!app->launch_replace_package[0]);
     g_player_state_test_android_inbox = inbox;
+    /* What the emulator smoke reads before its first key (#4972): the page, and each game's build. */
+    {
+        char text[512], wanted[128], empty_root[NK_MAX_PATH + 32], blocked[NK_MAX_PATH + 64];
+        app->settings.nickname_asked = app->settings.update_question_asked = true;
+        app->active_view = VIEW_LIBRARY;
+        android_start_lines(app, true, false, text, sizeof(text));
+        /* The game whose build is installed is counted, not named. */
+        assert(strcmp(text, "[PLAYER] ANDROID_START page=library games=2 installed=1\n"
+                            "[PLAYER] ANDROID_GAME disc_id=ULUS99997 build=empty\n") == 0);
+        app->settings.nickname_asked = false;
+        android_start_lines(app, true, false, text, sizeof(text));
+        assert(strncmp(text, "[PLAYER] ANDROID_START page=nickname_question games=2 ", 54u) == 0);
+        /* The very first start's page is over the library and asks before any question does. */
+        android_start_lines(app, true, true, text, sizeof(text));
+        assert(strncmp(text, "[PLAYER] ANDROID_START page=welcome games=2 ", 44u) == 0);
+        app->settings.nickname_asked = true;
+        app->active_view = VIEW_SETUP_WIZARD;
+        android_start_lines(app, true, false, text, sizeof(text));
+        assert(strncmp(text, "[PLAYER] ANDROID_START page=setup games=2 ", 42u) == 0);
+        app->active_view = VIEW_LIBRARY;
+        /* In a data folder without the installed build, the inbox's one is ready. */
+        snprintf(empty_root, sizeof(empty_root), "%s/replace-empty", root);
+        assert(nk_platform_mkdir_p(empty_root));
+        player_app_set_runtime_root(app, empty_root);
+        android_start_lines(app, true, false, text, sizeof(text));
+        snprintf(wanted, sizeof(wanted), "[PLAYER] ANDROID_GAME disc_id=%s build=ready\n", disc);
+        assert(strstr(text, wanted));
+        /* Something is there that the app can't use as the game's folder, as one it may not enter. */
+        snprintf(blocked, sizeof(blocked), "%s/packages/ULUS99997", inbox);
+        write_text_file(blocked, "not a folder");
+        android_start_lines(app, true, false, text, sizeof(text));
+        assert(strstr(text, "[PLAYER] ANDROID_GAME disc_id=ULUS99997 build=unreadable\n"));
+        assert(nk_remove_utf8(blocked) == 0);
+        /* Android gave the app no folder: the launcher still says that it has started. */
+        g_player_state_test_android_inbox = NULL;
+        android_start_lines(app, true, false, text, sizeof(text));
+        assert(strstr(text, "[PLAYER] ANDROID_START page=library games=2 installed=0\n") == text &&
+               strstr(text, "[PLAYER] ANDROID_GAME disc_id=ULUS99997 build=no_folder\n"));
+        android_start_lines(app, false, false, text, sizeof(text));
+        assert(!text[0]); /* another host says nothing */
+        g_player_state_test_android_inbox = inbox;
+        player_app_set_runtime_root(app, destination);
+    }
     PlayerLaunchWork *work = calloc(1u, sizeof(*work));
     assert(work);
     /* A plain Play leaves the installed build alone. */
@@ -13068,7 +13140,15 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
     assert(app->build_session.is_building && player_app_rebuild_queue_owns_build(app));
     assert(strcmp(app->build_session.disc_id, "ULUS99998") == 0);
     player_app_start_setup_wizard(app);
-    player_app_wizard_begin_extraction(app);
+    app->inspecting_game = app->games[0];
+    if (download) {
+        player_app_wizard_begin_extraction(app);
+    } else {
+        app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
+        app->inspecting_game.status = NK_STATUS_VERIFIED;
+        app->wizard.skip_build = true;
+        player_app_wizard_next(app);
+    }
     assert(player_app_wizard_take_extraction_request(app));
     player_app_wizard_set_extraction_progress(app, 30, 3, 10, "synthetic.bin");
     poll_player_package_build_to_terminal(app);
@@ -13117,17 +13197,17 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
         assert(queue->entries[1].state == PLAYER_REBUILD_ACTIVE);
     }
 
-    /* Simulate the worker's promoted root on one route, the Fonts step on the other. */
-    if (download) {
-        app->inspecting_game.assets_staged = true;
-        snprintf(app->inspecting_game.prepared_root, sizeof(app->inspecting_game.prepared_root),
-                 "%s", user_root);
-    }
+    /* The library copy opens the library. A setup copy continues through Look and Play. */
+    app->inspecting_game.assets_staged = true;
+    snprintf(app->inspecting_game.prepared_root, sizeof(app->inspecting_game.prepared_root),
+             "%s", user_root);
     player_app_wizard_finish_extraction(app, NK_OK, NULL);
     if (!download) {
         player_app_rebuild_queue_step(app);
-        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SYSTEM_FONTS);
-        player_app_wizard_next(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+        assert(queue->count == 2);
+        while (app->wizard.step != WIZARD_STEP_PLAY) player_app_wizard_next(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && queue->count == 2);
         player_app_wizard_next(app);
     }
     assert(app->active_view == (download ? PLAYER_VIEW_READY_LIBRARY : VIEW_LIBRARY));
@@ -16472,6 +16552,29 @@ static void test_queue_case_tools_try_again(const char *root) {
     assert(queue_case_builds(app, 1));
     queue_case_finish_build(app, true);
     assert(!queue->active);
+    queue_case_end(app);
+
+    /* The setup's own build that can't start: the card's Back leads to the setup, and so does
+       Try again, which starts that build there. */
+    app = queue_case_begin(root, 1);
+    write_tree_file(root, "assets/prereq_manifest.json", queue_case_manifest);
+    write_text_file(tools, "a file where the tools folder belongs");
+    player_app_start_setup_wizard(app);
+    app->inspecting_game = app->games[0];
+    player_app_wizard_added(app);
+    assert(app->active_view == VIEW_ERROR &&
+           strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+    assert(strcmp(app->last_error.recovery_action_label, "Back") == 0);
+    player_app_rebuild_queue_step(app);
+    label = player_error_retry_label(&app->last_error);
+    assert(label && strcmp(label, "Try again") == 0);
+    assert(nk_remove_utf8(tools) == 0);
+    write_tree_file(root, "assets/prereq_manifest.json", "{}");
+    assert(player_app_retry_from_error(app));
+    assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 0) && app->active_view == VIEW_SETUP_WIZARD);
+    queue_case_finish_build(app, true);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     package_builder_test_download_available = false;
 #endif
@@ -16540,6 +16643,86 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     player_app_prereq_cancel(app);
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_LIBRARY && queue->paused);
+    assert(player_app_build_queue_remove(app, app->games[0].disc_id));
+    player_app_start_setup_wizard(app);
+    app->inspecting_game = app->games[0];
+    player_app_wizard_added(app);
+    assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
+    player_app_prereq_cancel(app);
+    assert(!queue->active && app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+    /* A queue's download goes on behind a card. One that ends there, done or canceled, leaves the
+       card open, and its Back leads to the setup that waited. */
+    player_app_start_setup_wizard(app);
+    app->inspecting_game = app->games[0];
+    player_app_wizard_added(app);
+    assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
+    for (int canceled = 0; canceled < 2; ++canceled) {
+        app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+        app->wizard.waiting_tools = true;
+        player_app_set_error(app, "CARD_FIXTURE", "Fixture", "Fixture", "Back to library",
+                             VIEW_LIBRARY);
+        if (canceled) player_app_prereq_finish_cancel(app);
+        else player_app_prereq_complete(app);
+        assert(app->active_view == VIEW_ERROR && !app->wizard.waiting_tools);
+        assert(strcmp(app->last_error.recovery_action_label, "Back") == 0);
+        player_app_error_back(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+        assert(queue->active == !canceled && app->prerequisites.resume_build_pending == !canceled);
+    }
+    /* A download that fails has its own card. Retry download asks again, and Back goes on with
+       the setup, whose build leaves the queue, as after Cancel. So does Back on the card of a
+       Python that Windows won't start (elsewhere it is a missing one). */
+    enum { FAILED_BACK, FAILED_RETRY, FAILED_PYTHON };
+    const PackagePythonCheck no_python = {
+        .status = PACKAGE_PYTHON_BLOCKED, .spawn_error = 5, .path = "C:/tools/python.exe"};
+    for (int way = FAILED_BACK; way <= FAILED_PYTHON; ++way) {
+        player_app_start_setup_wizard(app);
+        app->inspecting_game = app->games[0];
+        player_app_wizard_added(app);
+        assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
+        app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+        app->active_view = VIEW_PREREQ_PROGRESS;
+        if (way == FAILED_PYTHON) player_app_prereq_no_python(app, &no_python);
+        else player_app_prereq_fail(app, "PREREQUISITE_DOWNLOAD_FAILED", "Fixture");
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_ERROR && queue->paused);
+        assert(strcmp(app->last_error.recovery_action_label, "Back to library") != 0);
+        if (way == FAILED_RETRY) {
+            player_app_error_recover(app);
+            assert(app->active_view == VIEW_PREREQ_CONSENT && app->wizard.waiting_tools);
+            player_app_prereq_cancel(app);
+        } else {
+            player_app_error_back(app);
+        }
+        assert(app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_LOOK);
+        assert(!app->wizard.waiting_tools && !queue->active);
+    }
+    /* One that fails behind another card leaves that card open. Its Back leads to the setup, and
+       the download's own card waits for the library. */
+    for (int way = FAILED_BACK; way <= FAILED_PYTHON; way += FAILED_PYTHON - FAILED_BACK) {
+        player_app_start_setup_wizard(app);
+        app->inspecting_game = app->games[0];
+        player_app_wizard_added(app);
+        app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+        player_app_set_error(app, "CARD_FIXTURE", "Fixture", "Fixture", "Back to library", VIEW_LIBRARY);
+        if (way == FAILED_PYTHON) player_app_prereq_no_python(app, &no_python);
+        else player_app_prereq_fail(app, "PREREQUISITE_DOWNLOAD_FAILED", "Fixture");
+        char failed[sizeof(app->prerequisites.error_code)];
+        snprintf(failed, sizeof(failed), "%s", app->prerequisites.error_code);
+        assert(app->active_view == VIEW_ERROR &&
+               strcmp(app->last_error.error_code, "CARD_FIXTURE") == 0);
+        assert(strcmp(app->last_error.recovery_action_label, "Back") == 0);
+        player_app_error_back(app);
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD && !app->wizard.waiting_tools);
+        player_app_wizard_cancel(app);
+        player_app_rebuild_queue_step(app);
+        assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, failed) == 0);
+        player_app_error_back(app);
+        assert(app->active_view == VIEW_LIBRARY);
+    }
+    assert(player_app_build_queue_add(app, 0));
+    player_app_build_queue_pause(app);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     package_builder_test_download_available = false;
 #endif
@@ -16551,6 +16734,30 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_SETUP_WIZARD && queue_case_builds(app, 0));
     queue_case_finish_build(app, true);
+    queue_case_end(app);
+    /* The wizard's own game goes into the durable queue once. */
+    app = queue_case_begin(root, 1);
+    app->inspecting_game = app->games[0];
+    player_app_start_setup_wizard(app);
+    app->wizard.skip_build = true;
+    player_app_wizard_added(app);
+    assert(app->wizard.step == WIZARD_STEP_LOOK && !app->rebuild_queue.active);
+    player_app_start_setup_wizard(app);
+    player_app_wizard_added(app);
+    assert(queue_case_builds(app, 0));
+    player_app_wizard_back(app);
+    player_app_wizard_next(app);
+    assert(app->rebuild_queue.count == 1 && queue_case_builds(app, 0));
+    PlayerApp *restart = calloc(1, sizeof(*restart));
+    assert(restart);
+    snprintf(restart->runtime_root, sizeof(restart->runtime_root), "%s", root);
+    snprintf(restart->settings_path, sizeof(restart->settings_path), "%s", app->settings_path);
+    assert(player_app_rebuild_queue_load(restart) && restart->rebuild_queue.count == 1);
+    assert(restart->rebuild_queue.entries[0].state == PLAYER_REBUILD_PENDING);
+    free(restart);
+    queue_case_finish_build(app, false);
+    while (app->wizard.step != WIZARD_STEP_PLAY) player_app_wizard_next(app);
+    assert(app->active_view == VIEW_ERROR && app->last_error.error_code[0]);
     queue_case_end(app);
     puts("[PLAYER_STATE_TEST] the queue's build tools question waits for a disc setup PASS");
 }
@@ -21780,6 +21987,12 @@ static void test_save_copy_failure_names_its_check(void) {
     free(app);
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static NkHostKind g_test_run_host;
+
+static NkHostKind test_run_host(void) { return g_test_run_host; }
+#endif
+
 /* #4872: the exit codes the title's process gives on Android are named in the details; another
  * system's 126 and 127, and any other code, stay a number.
  *
@@ -21788,23 +22001,42 @@ static void test_early_exit_details_name_android_codes(void) {
     printf("[PLAYER_STATE_TEST] Subtest: an early exit's details name Android's codes\n");
     fflush(stdout);
     char out[128];
-    player_early_exit_details(NK_HOST_ANDROID, 126, 300u, out, sizeof(out));
+    player_early_exit_details(NK_HOST_ANDROID, 126, NULL, 300u, out, sizeof(out));
     assert(strcmp(out, "The game's files were refused. Exit code 126 after 300 ms.") == 0);
-    player_early_exit_details(NK_HOST_ANDROID, 127, 300u, out, sizeof(out));
+    player_early_exit_details(NK_HOST_ANDROID, 127, NULL, 300u, out, sizeof(out));
     assert(strcmp(out, "The game didn't start. Exit code 127 after 300 ms.") == 0);
-    player_early_exit_details(NK_HOST_ANDROID, 1, 300u, out, sizeof(out));
+    player_early_exit_details(NK_HOST_ANDROID, 1, "LIBRARY", 300u, out, sizeof(out));
     assert(strcmp(out, "Exit code 1 after 300 ms.") == 0);
-    player_early_exit_details(NK_HOST_LINUX, 127, 300u, out, sizeof(out));
+    player_early_exit_details(NK_HOST_LINUX, 127, "LIBRARY", 300u, out, sizeof(out));
     assert(strcmp(out, "Exit code 127 after 300 ms.") == 0);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* TitleActivity and TitleLibrary supply a reason only for a failed Android start. */
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    g_player_state_test_run_host = test_run_host;
+    g_test_run_host = NK_HOST_ANDROID;
+    static const struct { const char *reason, *details; } cases[] = {
+        {"LIBRARY", "The game's library didn't load. Exit code 127 after 300 ms."},
+        {"ENTRY", "The game's start function didn't run. Exit code 127 after 300 ms."},
+        {"PROCESS", "Nakagawa couldn't record the game's process ID. Exit code 127 after 300 ms."},
+        {"STICK", "Nakagawa couldn't reserve the shared Memory Stick for the game. Exit code 127 "
+                  "after 300 ms."},
+        {"OTHER", "The game didn't start. Exit code 127 after 300 ms."},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        player_app_set_game_stop_error(app, "RUNTIME_PREMATURE_EXIT", cases[i].reason,
+                                       0, 127, 300u, "", "");
+        assert(strcmp(app->last_error.details, cases[i].details) == 0);
+    }
+    g_player_state_test_run_host = NULL;
+    free(app);
+#endif
 }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
-static NkHostKind g_test_run_host;
-
-static NkHostKind test_run_host(void) { return g_test_run_host; }
-
-/* #4872: the card itself, for a run whose child ended after `elapsed_ms` with `exit_code`. */
-static void check_run_exit_card(PlayerApp *app, NkHostKind host, int exit_code,
+/* #4872: the card itself, for a run whose child ended after `elapsed_ms` with `exit_code`, and on
+ * Android recorded `reason` with it. */
+static void check_run_exit_card(PlayerApp *app, NkHostKind host, int exit_code, const char *reason,
                                 const char *boot_phase, uint64_t elapsed_ms, const char *error_code,
                                 const char *title, const char *details) {
     char code[8];
@@ -21816,6 +22048,8 @@ static void check_run_exit_card(PlayerApp *app, NkHostKind host, int exit_code,
     assert(player_app_launch_game(app, 0));
     app->launch_time_ms = 1000u;
     assert(nk_launch_wait(&app->launch_session, 10000) == exit_code);
+    snprintf(app->launch_session.process.android_start_failure,
+             sizeof(app->launch_session.process.android_start_failure), "%s", reason);
     g_test_run_host = host;
     g_player_state_test_run_host = test_run_host;
     assert(player_app_monitor_game_session(app, 1000u + elapsed_ms));
@@ -23771,6 +24005,31 @@ static void test_backup_open_save_names_in_use(void) {
     stick_fixture_free(&s);
 }
 #endif
+/* #5891: use the runtime's record, then read the finished manual backup. */
+static void test_renamed_save_backup(const char *hle) {
+    StickFixture s;
+    NkMemstickClaims claims;
+    NkProcessHandle child;
+    char folder[NK_MAX_PATH * 2], record[NK_MAX_PATH], backup[NK_MAX_PATH], error[512];
+    stick_fixture_make(&s, "SVR05891");
+    stick_test_path(folder, sizeof(folder), s.paths.stick, "PSP/COMMON");
+    assert(nk_platform_mkdir_p(folder));
+    assert(nk_memstick_claims_file(s.paths.saves, "SVR05891", record));
+    const char *args[] = {hle, "--write-renamed-save", s.paths.stick, record, NULL};
+    assert(nk_platform_spawn_process(hle, args, NULL, NULL, NULL, &child));
+    int code = nk_platform_wait_process(&child, 300000);
+    nk_platform_close_process(&child);
+    assert(code == 0 && stick_test_has_text(s.paths.stick, "PSP/COMMON/SAVE.DAT", "progress"));
+    assert(nk_memstick_claims_read_file(record, &claims, NULL, 0u) == NK_MEMSTICK_CLAIMS_OK);
+    assert(player_app_back_up_saves(s.app, 0, "20261223-100000", PLAYER_SAVE_BACKUP_MANUAL,
+                                    backup, sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_zip_text(backup, "PSP/COMMON/SAVE.DAT", "progress"));
+    assert(stick_test_zip_count(backup, "PSP/COMMON/SAVE.TMP") == 0u);
+    assert(claims.path_count == 1u && !strcmp(claims.paths[0], "PSP/COMMON/SAVE.DAT"));
+    nk_memstick_claims_free(&claims);
+    stick_fixture_free(&s);
+    puts("PASS: Back up saves includes the file the game renamed (#5891)");
+}
 
 /* #4886: every Bring in result but success says what to do, on a PC and on Android, where there is
    no folder to open and no drive to connect. The code is in the sentence only where the step is
@@ -30945,7 +31204,7 @@ static void test_home_behind_a_link_is_hidden(void) {
     assert(strstr(report, name) == NULL);
     snprintf(text, sizeof(text), "stopped at %s%cx", real, sep);
     PlayerReportFacts facts = {"Synthetic", "TEST00042", "1.00", "v0.0.0-test",
-                               player_platform_name(), text};
+                               player_platform_name(), text, NULL};
     assert(player_report_discussion_url(&facts, home, NULL, NULL, url, sizeof(url)));
     assert(strstr(url, name) == NULL);
     free(app);
@@ -31307,7 +31566,7 @@ static void test_remove_tools_waits_for_package_build(void) {
                   "A package build you cancelled has not stopped yet, so it may still be "
                   "using the build tools. Wait a moment, then try again. If it does not "
                   "stop, end process 4242 in your system's task manager or restart the "
-                  "computer, then remove the build tools.") == 0);
+                  "device, then remove the build tools.") == 0);
     assert(app->last_error.return_view == VIEW_SETTINGS);
     assert(!app->settings_notice[0]);
     assert(app->build_session.stop_pending);
@@ -35966,15 +36225,12 @@ static void test_setup_text_by_host(void) {
         NkHostKind host = hosts[i];
         PlayerPsnPackage package = {0};
         PlayerPreflightCheck check = {0};
-        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_DEVICE_UNKNOWN, NK_ERROR_IO),
+        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_IO),
             NK_UI_EN_WIZARD_STORAGE_IO, NK_UI_EN_WIZARD_STORAGE_IO_DEVICE);
-        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_DEVICE_UNKNOWN, NK_ERROR_OUT_OF_MEMORY),
-            "[STAGE_MEMORY] The computer ran out of memory while setting up the game. "
-            "Close other programs and try again.",
+        /* #4319: every system calls it this device. */
+        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_OUT_OF_MEMORY),
+            "[STAGE_MEMORY] This device ran out of memory during setup. Close other apps and try again.",
             "[STAGE_MEMORY] This device ran out of memory during setup. Close other apps and try again.");
-        /* #5109: a handheld is called a device on every system. */
-        ok &= strcmp(player_stage_extraction_text(host, NK_DEVICE_HANDHELD, NK_ERROR_OUT_OF_MEMORY),
-                     NK_UI_EN_WIZARD_MEMORY_DEVICE) == 0;
 
         strcpy(check.code, "RUNTIME_PACKAGE");
         check.status = PREFLIGHT_MISSING;
@@ -36003,13 +36259,11 @@ static void test_setup_text_by_host(void) {
         package.homebrew = true;
         player_app_psn_conversion_begin_for_host(app, &package, host);
         snprintf(desktop_text, sizeof(desktop_text), NK_UI_EN_WIZARD_HOMEBREW_FORMAT, "Sample");
-        snprintf(phone_text, sizeof(phone_text), NK_UI_EN_WIZARD_HOMEBREW_DEVICE_FORMAT, "Sample");
-        ok &= setup_text_matches(host, app->wizard.status_message, desktop_text, phone_text);
+        ok &= setup_text_matches(host, app->wizard.status_message, desktop_text, desktop_text);
         package.homebrew = false;
         player_app_psn_conversion_begin_for_host(app, &package, host);
         snprintf(desktop_text, sizeof(desktop_text), NK_UI_EN_WIZARD_PSN_FORMAT, "Sample", "TEST00001");
-        snprintf(phone_text, sizeof(phone_text), NK_UI_EN_WIZARD_PSN_DEVICE_FORMAT, "Sample", "TEST00001");
-        ok &= setup_text_matches(host, app->wizard.status_message, desktop_text, phone_text);
+        ok &= setup_text_matches(host, app->wizard.status_message, desktop_text, desktop_text);
     }
     free(app);
     assert(ok);
@@ -37941,7 +38195,7 @@ static void assert_cull_build_matches_line(const PlayerApp *app, int index) {
     memset(&config, 0, sizeof(config));
     PlayerPlayResolved play;
     player_play_config_session(&app->settings, game->disc_id,
-                               player_game_has_timing_package(game), false, &config, &play);
+                               player_app_title_60hz_on(app, index), false, &config, &play);
     bool line_cull = strstr(config.ace_spec, ";cull=on") != NULL;
     bool usable = app->title_enhancements[index].cull_available;
     if (with_hook != (line_cull && usable)) {
@@ -38000,12 +38254,11 @@ static void test_play_mode_settings(void) {
         assert(info->ace_only == (strncmp(info->sentence, "Ace only", 8) == 0));
         /* #5067 (owner decision): an Experimental part says so by the tag beside its row's name
            (player_enhanced_part_experimental), not in its name or at the start of its sentence.
-           Loading speed, the library's Texture pack switch, Sharp game text, Sharper movies, Low
-           latency and HDR output are the Experimental parts; the screen test's fixture tags the
-           same six. */
+           The screen test's fixture tags the same Experimental parts. */
         assert(player_enhanced_part_experimental(p) ==
                (p == PLAYER_PART_LOAD || p == PLAYER_PART_TEXPACK || p == PLAYER_PART_GLYPHS ||
-                p == PLAYER_PART_MOVIE || p == PLAYER_PART_LATENCY || p == PLAYER_PART_HDR));
+                p == PLAYER_PART_MOVIE || p == PLAYER_PART_CAPTIONS || p == PLAYER_PART_LATENCY ||
+                p == PLAYER_PART_HDR));
         assert(strstr(info->name, "Experimental") == NULL &&
                strncmp(info->sentence, "Experimental", 12) != 0);
     }
@@ -38298,15 +38551,20 @@ static void test_play_mode_settings(void) {
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_LIBRARY &&
                app->settings.enhanced.library == PLAYER_PLAY_ENHANCED);
         assert(!player_app_title_cull_on(app, 2));
-        assert(!app->games[2].enhancement_package_id[0] && !app->games[2].enhancement_hook_only);
+        /* The first build is the timing package, which runs the stock code too: Ace later needs
+           no second one (#6152). */
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+               !app->games[2].enhancement_hook_only);
         assert_cull_build_matches_line(app, 2);
         player_app_cycle_title_play_mode(app, 2);                     /* -> Authentic */
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_AUTHENTIC);
-        assert(!player_app_title_cull_on(app, 2) && !app->games[2].enhancement_package_id[0]);
+        assert(!player_app_title_cull_on(app, 2) &&
+               strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
         assert_cull_build_matches_line(app, 2);
         player_app_cycle_title_play_mode(app, 2);                     /* -> Enhanced */
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_ENHANCED);
-        assert(!player_app_title_cull_on(app, 2) && !app->games[2].enhancement_package_id[0]);
+        assert(!player_app_title_cull_on(app, 2) &&
+               strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
         assert_cull_build_matches_line(app, 2);
         /* The session's 60 FPS switch runs a title on Enhanced as Ace (player_play_apply_logic_60),
            so its line carries the title's cull=on and the build carries the culling package
@@ -38318,7 +38576,7 @@ static void test_play_mode_settings(void) {
                !app->games[2].enhancement_hook_only);
         assert_cull_build_matches_line(app, 2);
         player_app_set_experimental_60hz_session(app, false);
-        assert(!app->games[2].enhancement_package_id[0]);
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
         player_app_cycle_title_play_mode(app, 2);                     /* -> Ace */
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_ACE);
         assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz+fixture-cull") == 0);
@@ -38426,7 +38684,8 @@ static void test_play_mode_settings(void) {
         assert(app->settings.enhanced.part[PLAYER_PART_CULL] == 0);
         player_app_cycle_title_play_mode(app, 2);                     /* Ace -> library */
         assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_LIBRARY);
-        assert(!app->games[2].enhancement_package_id[0]);
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+               !player_app_title_60hz_on(app, 2));
         /* The library's play mode reselects every title's build: with the session's 60 FPS
            switch, a title following the library on Enhanced runs its timing package, and the
            library turned to Authentic runs none. Failing before: the toggle kept the timing
@@ -38436,13 +38695,14 @@ static void test_play_mode_settings(void) {
         assert(player_game_has_timing_package(&app->games[2]));
         player_app_toggle_library_play_mode(app);                     /* Enhanced -> Authentic */
         assert(app->settings.enhanced.library == PLAYER_PLAY_AUTHENTIC);
-        assert(!app->games[2].enhancement_package_id[0] &&
-               !player_game_has_timing_package(&app->games[2]));
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+               !player_app_title_60hz_on(app, 2));
         player_app_toggle_library_play_mode(app);                     /* Authentic -> Enhanced */
         assert(app->settings.enhanced.library == PLAYER_PLAY_ENHANCED);
         assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
         player_app_set_experimental_60hz_session(app, false);
-        assert(!app->games[2].enhancement_package_id[0]);
+        assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+               !player_app_title_60hz_on(app, 2));
         /* The culling package alone carries no timing package. */
         GameRecord hook_only = app->games[2];
         snprintf(hook_only.enhancement_package_id, sizeof(hook_only.enhancement_package_id),
@@ -38498,9 +38758,10 @@ static void test_play_mode_settings(void) {
     app->settings.enhanced.library = PLAYER_PLAY_AUTHENTIC;
     player_app_set_experimental_60hz_session(app, true);
     assert(!player_app_title_60hz_on(app, 2));
-    assert(app->games[2].enhancement_package_id[0] == '\0');
+    assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+           !player_app_title_60hz_on(app, 2));
     player_play_resolve(&app->settings, "TEST90003", &r);
-    player_play_apply_logic_60(&r, app->games[2].enhancement_package_id[0] != '\0');
+    player_play_apply_logic_60(&r, player_app_title_60hz_on(app, 2));
     assert(!r.on && r.mode == PLAYER_PLAY_AUTHENTIC && !r.logic_60);
     assert(player_play_launch_line(&r, line, sizeof(line)) && strcmp(line, "off") == 0);
     player_app_set_experimental_60hz_session(app, false);
@@ -38512,14 +38773,15 @@ static void test_play_mode_settings(void) {
     assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0);
     player_play_resolve(&app->settings, "TEST90003", &r);
     assert(r.mode == PLAYER_PLAY_ENHANCED && !r.logic_60);
-    player_play_apply_logic_60(&r, app->games[2].enhancement_package_id[0] != '\0');
+    player_play_apply_logic_60(&r, player_app_title_60hz_on(app, 2));
     assert(r.on && r.mode == PLAYER_PLAY_ACE && r.logic_60 && r.part[PLAYER_PART_SMOOTH] == 0);
     assert(player_play_launch_line(&r, line, sizeof(line)) &&
            strcmp(line, "v1;tier=ace;af=16;text=off;readout=on;notice=on;wide=off;"
                         "smooth=off;sas=off;tess=off;twin=off") == 0);
     assert(!player_app_title_60hz_on(app, 1) && app->games[1].enhancement_package_id[0] == '\0');
     player_app_set_experimental_60hz_session(app, false);
-    assert(app->games[2].enhancement_package_id[0] == '\0');
+    assert(strcmp(app->games[2].enhancement_package_id, "fixture-60hz") == 0 &&
+           !player_app_title_60hz_on(app, 2));
     /* Ace's own off switch on a title that follows the library is an entry of its own: it is
        kept and saved (section 10.9), and holds once the title chooses Ace. */
     player_app_set_title_60hz(app, 1, false);
@@ -39070,13 +39332,14 @@ static void test_play_mode_lines_settings(void) {
            strstr(info->sentence, "Save pictures show it too.") != NULL);
     player_app_settings_init_default(&app->settings);
     assert(app->settings.enhanced.part[PLAYER_PART_LINES] == 0);
+    assert(app->settings.enhanced.part[PLAYER_PART_CAPTIONS] == 0);
     for (int preset = PLAYER_PRESET_CUSTOM + 1; preset < PLAYER_PRESET_COUNT; preset++)
         assert(player_graphics_preset_row(preset)->part[PLAYER_PART_LINES] == -1);
 
     write_text_file(path,
         "{\"schema_version\": 2,"
-        " \"enhanced\": {\"default\": \"enhanced\", \"lines\": \"smooth\"},"
-        " \"title_play\": {\"TEST93001\": {\"mode\": \"ace\", \"lines\": \"off\"},"
+        " \"enhanced\": {\"default\": \"enhanced\", \"lines\": \"smooth\", \"captions\": \"on\"},"
+        " \"title_play\": {\"TEST93001\": {\"mode\": \"ace\", \"lines\": \"off\", \"captions\": \"off\"},"
         " \"TEST93002\": {\"mode\": \"ace\", \"cull\": \"on\"}}}");
     for (int round = 0; round < 2; round++) {                    /* as written, then as saved */
         memset(app, 0, sizeof(*app));
@@ -39085,12 +39348,15 @@ static void test_play_mode_lines_settings(void) {
         player_play_resolve(&app->settings, "TEST93001", &r);
         assert(r.on && r.part[PLAYER_PART_LINES] == 0);
         assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "lines") == NULL);
+        assert(!strstr(line, "captions"));
         player_play_resolve(&app->settings, "TEST93002", &r);   /* follows the library */
         assert(player_play_launch_line(&r, line, sizeof(line)) &&
                strcmp(line + strlen(line) - 21, ";lines=smooth;cull=on") == 0);
+        assert(strstr(line, ";captions=on"));
         player_play_resolve(&app->settings, "TEST93003", &r);   /* Enhanced: read, never launched */
         assert(r.on && r.mode == PLAYER_PLAY_ENHANCED && r.part[PLAYER_PART_LINES] == 1);
         assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "lines") == NULL);
+        assert(strstr(line, ";captions=on"));
         assert(player_app_save_settings(app, path) == NK_OK);
     }
     write_text_file(path, "{\"schema_version\": 2, \"enhanced\": {\"default\": \"enhanced\", \"lines\": \"on\"}}");
@@ -42965,6 +43231,7 @@ static void expect_line_parses_in_runtime(const PlayerPlayResolved *r) {
        either tier: the factor the player chose is the factor the renderer is handed. */
     assert(c.texscale == r->part[PLAYER_PART_TEXSCALE]);
     assert(c.smart2d == r->part[PLAYER_PART_SMART2D]);
+    assert(c.captions == r->part[PLAYER_PART_CAPTIONS]);
     /* 32-bit depth (11.3.12) is an Enhanced part: depth=32 in either tier when the part is on. */
     assert(c.depth == (r->part[PLAYER_PART_DEPTH] == 1 ? 32 : 0));
     /* So is sharp game text (11.3.5): glyphs=on in either tier when the part is on. */
@@ -43052,10 +43319,10 @@ static void test_play_mode_line_parses_in_runtime(void) {
             assert(player_play_launch_line(&r, line, sizeof(line)));
             const size_t n = strlen(line);
             static const char ace_tail[] =
-                ";ssaa=4;peak=limit;glyphs=on;texpack=on;pad=late;shadow=soft;texscale=6;smart2d=on;wideshape=32:9;lines=smooth;"
-                "cull=on";
+                ";ssaa=4;peak=limit;glyphs=on;texpack=on;pad=late;shadow=soft;texscale=6;smart2d=on;captions=on;"
+                "wideshape=32:9;lines=smooth;cull=on";
             static const char enhanced_tail[] =
-                ";ssaa=4;peak=limit;glyphs=on;texpack=on;texscale=6;smart2d=on;wideshape=32:9";
+                ";ssaa=4;peak=limit;glyphs=on;texpack=on;texscale=6;smart2d=on;captions=on;wideshape=32:9";
             const size_t ace_n = sizeof(ace_tail) - 1u;
             const size_t enhanced_n = sizeof(enhanced_tail) - 1u;
             if (modes[m] == PLAYER_PLAY_ACE)
@@ -44324,6 +44591,11 @@ static void test_play_mode_texpack_settings(void) {
     assert(strcmp(app->texpack_pick_disc, "TEST95002") == 0);
     player_app_cancel_texpack_pick(app);
     assert(app->texpack_pick_disc[0] == '\0');
+    /* #4651: a reply after Cancel is ignored, even in the developer log. */
+    size_t before = player_dev_log_count(app);
+    assert(!player_app_take_texpack_pick(app, good));
+    assert(player_dev_log_count(app) == before);
+    assert(player_settings_title_pack(&app->settings, "TEST95002") == NULL);
     app->request_texpack_folder_picker = false;
     player_app_begin_texpack_pick(app);
     assert(strcmp(app->texpack_pick_disc, "TEST95002") == 0);
@@ -44331,6 +44603,8 @@ static void test_play_mode_texpack_settings(void) {
     app->game_count = 1;
     assert(!player_app_take_texpack_pick(app, good));
     assert(player_settings_title_pack(&app->settings, "TEST95002") == NULL);
+    assert(dev_log_contains(app, "texture pack picked for TEST95002, which is no longer"));
+    assert(app->texpack_pick_disc[0] == '\0');
     app->game_count = 3;
     player_app_open_title_enhanced(app, 0);
 
@@ -45342,7 +45616,8 @@ static void test_play_mode_title_page(void) {
 }
 
 /* #5911: the play mode is kept by disc ID, so both cards of a game and its fan translation
- * start the package it selects, at once and whichever page it was changed on.
+ * start the package it selects, at once and whichever page it was changed on. Without Wider
+ * culling that is the timing package in every mode: it runs the stock code too (#6152).
  *
  * Failing before: only the card the change named was given the other package. */
 static void test_play_mode_reaches_every_card_of_the_disc(void) {
@@ -45372,7 +45647,7 @@ static void test_play_mode_reaches_every_card_of_the_disc(void) {
         assert(strcmp(app->games[2].enhancement_package_id, (expected)) == 0);             \
         assert(app->games[1].enhancement_package_id[0] == '\0');                           \
     } while (0)
-    SHARED_CARDS_ARE("");
+    SHARED_CARDS_ARE(timing);
     app->selected_game_index = 2;
     /* The second card's Play mode button, to Ace. */
     while (player_app_title_play_mode(app, 2) != PLAYER_PLAY_ACE) {
@@ -45381,7 +45656,7 @@ static void test_play_mode_reaches_every_card_of_the_disc(void) {
     SHARED_CARDS_ARE(timing);
     assert(app->request_package_status_retry); /* the open page's new package is looked at */
     player_app_set_title_60hz(app, 0, false);
-    SHARED_CARDS_ARE("");
+    SHARED_CARDS_ARE(timing);
     player_app_set_title_60hz(app, 2, true);
     SHARED_CARDS_ARE(timing);
     /* The Enhanced options page of the second card. */
@@ -45391,7 +45666,7 @@ static void test_play_mode_reaches_every_card_of_the_disc(void) {
     SHARED_CARDS_ARE("shared-60hz+shared-cull");
     assert(app->request_package_status_retry);
     player_app_enhanced_page_set_mode(app, 1); /* Authentic */
-    SHARED_CARDS_ARE("");
+    SHARED_CARDS_ARE(timing);
     player_app_enhanced_page_set_mode(app, 3); /* Ace */
     SHARED_CARDS_ARE("shared-60hz+shared-cull");
     player_app_cycle_title_part(app, 0, PLAYER_PART_CULL); /* to Off */
@@ -45591,6 +45866,16 @@ static void test_enhanced_package_variants(void) {
         root, disc_id, "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
         "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL, NULL, 0, false,
         NULL, "fixture-60hz");
+    assert(nk_launch_validate_runtime_package(root, &stock, &info, reason,
+                                              sizeof(reason)) == NK_RUNTIME_PACKAGE_STALE);
+    assert(strstr(reason, "authentic package folder is an enhanced build") != NULL);
+    /* So is a build with a private code patch (#2639). */
+    g_fixture_codegen_options_written = "{\"cheat_stock_sha256\":\"00\"}";
+    g_fixture_codegen_options_canonical = g_fixture_codegen_options_written;
+    write_runtime_package_fixture_variant(
+        root, disc_id, "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
+        "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL, NULL, 0, false, NULL, NULL);
+    g_fixture_codegen_options_written = g_fixture_codegen_options_canonical = NULL;
     assert(nk_launch_validate_runtime_package(root, &stock, &info, reason,
                                               sizeof(reason)) == NK_RUNTIME_PACKAGE_STALE);
     assert(strstr(reason, "authentic package folder is an enhanced build") != NULL);
@@ -46033,7 +46318,7 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
         assert(!app->is_game_running);
     }
 
-    /* The valid timing package must never answer a missing stock package. */
+    /* The headless acceptance checkpoint still requires the stock executable. */
     write_text_file(declaration, timing_declaration);
     player_app_refresh_title_enhancements(app);
     assert(strcmp(app->games[0].enhancement_package_id, timing_id) == 0);
@@ -46047,6 +46332,24 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
     assert(nk_platform_path_missing(report_path) && !app->is_game_running);
     assert(player_app_title_60hz_saved(app, disc_id));
 
+    /* With only the timing package, all three modes use its executable. */
+    app->headless_accept_presented_frames = 0;
+    for (int mode = 0; mode < 3; mode++) {
+        app->inspecting_game = app->games[0];
+        player_app_wizard_look(app, mode != 0, mode == 2);
+        player_app_refresh_title_enhancements(app);
+        assert(strcmp(app->games[0].enhancement_package_id, timing_id) == 0);
+        assert(player_app_launch_game(app, 0));
+        assert(strstr(app->launch_session.executable_path, "-enhanced-fixture-60hz"));
+        assert(nk_launch_wait(&app->launch_session, 10000) == 0);
+        RepeatLaunchReport report = read_repeat_launch_report(report_path);
+        assert(report.valid && remove(report_path) == 0);
+        assert(strcmp(report.logic_60, mode == 2 ? "1" : "0") == 0);
+        assert(mode == 0 ? strcmp(report.ace, "off") == 0 :
+               strstr(report.ace, mode == 2 ? "tier=ace" : "tier=enhanced") != NULL);
+        app->launch_time_ms = 1000u;
+        assert(player_app_monitor_game_session(app, 1600u));
+    }
     native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", NULL);
     native_test_set_env("SR_EXPERIMENTAL_60HZ", NULL);
     native_test_set_env("SR_ACE", NULL);
@@ -46068,6 +46371,7 @@ static const struct { const char *name, *why; } k_authentic_settings[] = {
     {"SR_PRESENT_SCALING", "how the finished picture is fitted to the window"},
     {"SR_VSYNC", "how the finished picture is shown"},
     {"SR_MASTER_VOLUME", "the volume, as on a PSP"},
+    {"SR_GAME_LANGUAGE", "the PSP system language"},
     {"SR_NICKNAME", "the PSP's own setting"},
     {"SR_REDUCE_MOTION", "Nakagawa's menus over the game"},
     {"SR_RENDER_SCALE_NOT_KEPT", "Performance mode: what a row of Nakagawa's pause menu says"},
@@ -46128,6 +46432,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_VBLANK_Q_US", "a log's limit; the clock doesn't use it"},
     {"SR_GE_THREAD", "a paced run can draw display lists on a separate host thread (#4276)"},
     {"SR_GE_TIMING", "the PSP's measured drawing time, closer to the PSP than without"},
+    {"SR_WAIT_TIMING", "the PSP's measured waits, closer to the PSP than without"},
     /* The PC. */
     {"SR_AUDIO_*", "the PC's sound output"}, {"SR_HEADLESS", "no window and no sound"},
     {"NK_ANDROID_*", "Android's own folders and names; the app sets them"},
@@ -46137,7 +46442,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_EXE_DIR", "where Nakagawa's files are"},
     {"SR_SYSTEM_REGISTRY", "where the PSP's settings are kept"},
     /* They act only in Enhanced or Ace. */
-    {"SR_ACE_*", "Enhanced only"}, {"SR_MOVIE_CAPTIONS", "Enhanced only: read with captions=on"}, {"SR_GPU_TWIN_*", "Enhanced only"}, {"SR_TEX_*_MB", "Enhanced only"},
+    {"SR_ACE_*", "Enhanced only"}, {"SR_GPU_TWIN_*", "Enhanced only"}, {"SR_TEX_*_MB", "Enhanced only"},
     /* They change the game, and nothing calls such a run Authentic (player_run_changes). */
     {"SR_MODS*", "the game's mods, as cheats"},
     /* The project's test programs. */
@@ -46191,9 +46496,10 @@ static const struct { const char *key, *value; } k_every_setting[] = {
     {"launcher_music_volume", "30"}, {"save_backup_keep", "2"}, {"launcher_game_music", "false"},
     {"launcher_theme", "\"walk-theme\""}, {"theme_unlocks", "[\"walk-theme\"]"},
     {"library_sort", "\"name\""}, {"share_system_libraries", "false"}, {"build_speed", "\"fastest\""},
+    {"welcome_done", "true"},
     {"check_updates_at_start", "true"}, {"update_question_asked", "true"}, {"discord_presence", "true"},
     {"achievements_enabled", "true"}, {"download_cover_art", "true"}, {"cheats", "true"},
-    {"rebuild_prompt_version", "\"0.1.0\""}, {"nickname", "\"Walker\""}, {"nickname_asked", "true"},
+    {"rebuild_prompt_version", "\"0.1.0\""}, {"game_language", "7"}, {"nickname", "\"Walker\""}, {"nickname_asked", "true"},
     {"master_volume", "35"}, {"pause_in_background", "true"}, {"confirm_button", "\"east\""},
     {"steam_artwork", "true"}, {"online_play_update_question_asked", "true"},
     {"online_play_update_check", "true"}, {"multiplayer_cross_play", "false"}, {"cheat_db_downloaded", "true"},
@@ -46310,6 +46616,16 @@ static void authentic_expect(const char *env, const char *name, const char *valu
     assert(same);
 }
 
+/* Whether `env` has this whole line. A variable of the host may hold several lines, as a CI script does. */
+static bool authentic_has_line(const char *env, const char *line, size_t length) {
+    while (env && *env) {
+        const char *end = strchr(env, '\n');
+        if ((end ? (size_t)(end - env) : strlen(env)) == length && memcmp(env, line, length) == 0) return true;
+        env = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
 /* Every variable of `env` that differs from `fresh`, or is only in one of them, is on the list. */
 static unsigned authentic_unlisted(const char *env, const char *fresh, bool *used) {
     unsigned unlisted = 0u;
@@ -46319,14 +46635,11 @@ static unsigned authentic_unlisted(const char *env, const char *fresh, bool *use
             const char *end = strchr(line, '\n'), *equals = strchr(line, '=');
             const size_t all = end ? (size_t)(end - line) : strlen(line);
             char name[128];
-            size_t length = 0u, k = 0u;
-            const char *other;
+            size_t k = 0u;
             if (equals && (size_t)(equals - line) < sizeof(name) && equals > line && equals < line + all) {
                 snprintf(name, sizeof(name), "%.*s", (int)(equals - line), line);
-                other = authentic_env_line(there, name, &length);
-                /* A new file for each start. */
-                if (strcmp(name, "SR_BOOT_EVENT_FILE") == 0) other = NULL;
-                else if (!other || length != all - (size_t)(equals - line) - 1u || strncmp(other, equals + 1, length) != 0) {
+                /* The file of the boot events is a new one for each start. */
+                if (strcmp(name, "SR_BOOT_EVENT_FILE") != 0 && !authentic_has_line(there, line, all)) {
                     while (k < sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0]) &&
                            strcmp(k_authentic_settings[k].name, name) != 0) k++;
                     if (k < sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0])) {
@@ -46393,6 +46706,7 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
     /* The settings: the library's Authentic and the game's own, with online play and local play, then
        the game's own once more in Performance mode. */
     char *fresh = authentic_start(&w);
+    authentic_expect(fresh, "SR_GAME_LANGUAGE", "1");
     authentic_stop(&w);
     for (int round = 0; round < 3; round++) {
         NkDiscordActivity activity;
@@ -46403,6 +46717,7 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
         assert(dev_log_contains(w.app, "started TEST00001 (Synthetic walk), Authentic"));
         authentic_expect(env, "SR_RESOLUTION_SCALE", "1");
         authentic_expect(env, "SR_ACE", "off");
+        authentic_expect(env, "SR_GAME_LANGUAGE", "7");
         authentic_expect(env, "SR_TEX_REPLACE", "");
         authentic_expect(env, "SR_CHEATS", "0");
         authentic_expect(env, "SR_FAST_FORWARD_SPEED", "3");
@@ -46864,6 +47179,12 @@ static void test_player_nickname(void) {
     assert(player_app_load_settings(app, path) == NK_OK);
     assert(strcmp(app->settings.nickname, "Player") == 0 && app->settings.nickname_asked);
 
+    assert(player_device_language("zh", "HK") == 10 && player_device_language("zh", "CN") == 11);
+    assert(player_device_language("ja", NULL) == 0 && player_device_language("xx", NULL) == 1);
+    assert(app->settings.game_language == 0);
+    player_app_cycle_language(app);
+    assert(player_app_load_settings(back, path) == NK_OK && back->settings.game_language == 1);
+
     /* A true first run, with no settings.json at all: "Player", and the prompt asks. */
     nk_remove_utf8(path);
     player_app_init(app);
@@ -46928,11 +47249,21 @@ static void test_player_update_question(void) {
         *blockers[i] = false;
         assert(player_app_update_question_visible(app));
     }
+    /* Go offline (#4959) keeps it down here and in the setup, which has a step for it (#6152). */
+    for (int offline = 1; offline >= 0; offline--) {
+        nk_offline_force_for_test(offline != 0);
+        app->active_view = VIEW_LIBRARY;
+        assert(player_app_update_question_visible(app) == (offline == 0));
+        player_app_start_setup_wizard(app);
+        assert(app->wizard.updates == (offline == 0));
+    }
+    app->active_view = VIEW_LIBRARY;
 
     player_app_update_question_answer(app, false);
     assert(!player_app_update_question_visible(app) && !app->settings.check_updates_at_start);
     saved = read_text_file(path);
     assert(saved && strstr(saved, "\"update_question_asked\": true") != NULL &&
+           strstr(saved, "\"welcome_done\": true") != NULL &&
            strstr(saved, "\"check_updates_at_start\": false") != NULL);
     free(saved);
     player_app_init(app);
@@ -48098,14 +48429,9 @@ static void test_add_to_steam_artwork_per_title(void) {
     free(app);
 }
 
-/* Audit 2026-11-17 (F-e7f8730a): the setup wizard's Ready step threw away
- * player_app_add_game's result and went on to the library, so a title library.json
- * did not take was reported nowhere and was gone on the next start.
- *
- * Failing before: the Ready step showed the library with no error card. Here the
- * library's folder is a file, so the library write fails. */
-static void test_wizard_ready_step_reports_a_title_not_saved(void) {
-    printf("[PLAYER_STATE_TEST] Subtest: the wizard's Ready step reports a title not saved\n");
+/* A library write fails when the library's folder is a file. */
+static void test_wizard_verify_reports_a_title_not_saved(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: Verify reports a title not saved\n");
     char sep = nk_platform_path_separator();
     char blocker[1024];
     char path[1100];
@@ -48121,16 +48447,19 @@ static void test_wizard_ready_step_reports_a_title_not_saved(void) {
     strcpy(app->library.library_path, path);
 
     seed_entry(&app->inspecting_game, "TEST00063", "Synthetic Wizard Title");
-    app->wizard.step = WIZARD_STEP_READY_LAUNCH;
-    app->active_view = VIEW_SETUP_WIZARD;
-    player_app_wizard_next(app);
+    player_app_start_setup_wizard(app);
+    app->inspecting_game.is_experimental = true;
+    app->wizard.step = WIZARD_STEP_INSPECT_VERIFY;
+    app->wizard.skip_build = true;
+    player_app_wizard_add_experimental(app);
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "LIBRARY_WRITE_FAILED") == 0);
-    assert(app->wizard.step == WIZARD_STEP_READY_LAUNCH);
+    assert(app->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+    assert(!app->wizard.extraction_complete && !app->rebuild_queue.active);
 
     assert(nk_remove_utf8(blocker) == 0);
     free(app);
-    printf("[PLAYER_STATE_TEST] the wizard's Ready step reports a title not saved PASS\n");
+    printf("[PLAYER_STATE_TEST] Verify reports a title not saved PASS\n");
 }
 
 static void prereq_resume_set_game(GameRecord *game, const char *disc_id, const char *iso) {
@@ -50560,7 +50889,7 @@ static void test_missing_file_to_add_says_so(void) {
     assert(!app->wizard.extraction_requested && !app->wizard.extraction_cancel_requested);
     player_app_wizard_reset_extraction(app);
     player_app_start_setup_wizard(app);
-    assert(app->wizard.step == WIZARD_STEP_WELCOME && !app->wizard.is_extracting);
+    assert(app->wizard.step == WIZARD_STEP_SELECT_GAME && !app->wizard.is_extracting);
 
     /* A file that is there, a folder and no path at all are not missing. */
     (void)snprintf(kept, sizeof(kept), "%s", "player_state_missing_file_kept.iso");
@@ -51043,6 +51372,13 @@ static void test_disc_copy_line_and_place(void) {
         player_app_content_import_line_end(app, false, true, left != 0);
         assert(app->content_import_notice[0] == '\0');
         assert(strcmp(app->wizard.status_message, said) == 0);
+        /* Back from the disc step leaves the setup: the next one says it, once. */
+        app->active_view = VIEW_LIBRARY;
+        player_app_content_import_line_end(app, false, true, left != 0);
+        player_app_start_setup_wizard(app);
+        assert(strcmp(app->wizard.status_message, said) == 0);
+        player_app_start_setup_wizard(app);
+        assert(app->wizard.status_message[0] == '\0');
         app->active_view = VIEW_PSP_FONTS;
         player_app_content_import_progress(app, true, 42);
         assert(strstr(app->wizard.font_message, "42%"));
@@ -51058,7 +51394,7 @@ static void test_disc_copy_line_and_place(void) {
        a question or a running setup. */
     app->active_view = VIEW_LIBRARY;
     const unsigned flow = app->content_flow_serial;
-#define PLACE() player_app_content_import_place(app, VIEW_LIBRARY, WIZARD_STEP_WELCOME, flow)
+#define PLACE() player_app_content_import_place(app, VIEW_LIBRARY, WIZARD_STEP_SELECT_GAME, flow)
     assert(PLACE() == PLAYER_IMPORT_OPENS);
     player_app_set_view(app, VIEW_SETTINGS);
     assert(PLACE() == PLAYER_IMPORT_WAITS && player_app_card_may_open(app));
@@ -51085,7 +51421,7 @@ static void test_disc_copy_line_and_place(void) {
     assert(player_app_failure_may_open(app));
     for (size_t i = 0; i < sizeof(cards) / sizeof(cards[0]); ++i) {
         player_app_set_view(app, cards[i]);
-        assert(player_app_content_import_place(app, cards[i], WIZARD_STEP_WELCOME,
+        assert(player_app_content_import_place(app, cards[i], WIZARD_STEP_SELECT_GAME,
                                                app->content_flow_serial) == PLAYER_IMPORT_OPENS);
         assert(!player_app_failure_may_open(app));
     }
@@ -51921,7 +52257,7 @@ static void test_memstick_stock_entry(const char *self) {
            nk_platform_path_missing(paths.lock));
     assert(!first.shared_stick_deferred);
 
-    /* Where the game runs in a process of its own that cannot hold the stick's lock (Android),
+    /* Where the game runs in a process of its own that cannot hold the stick's lock,
        a package launch keeps the game's own folder, says so by name, and takes neither the
        stick nor its lock. */
 #if defined(NK_SAVES_TEST_SEAMS)
@@ -52289,7 +52625,8 @@ static void memstick_set_aside_name(const NkMemstickPaths *paths, char out[NK_MA
 
 static void memstick_join(char *out, size_t size, const char *base, const char *relative) {
     const char sep = nk_platform_path_separator();
-    snprintf(out, size, "%s%c%s", base, sep, relative);
+    const int written = snprintf(out, size, "%s%c%s", base, sep, relative);
+    assert(written > 0 && (size_t)written < size);
     for (char *at = out + strlen(base) + 1u; *at; ++at) {
         if (*at == '/') *at = sep;
     }
@@ -53990,6 +54327,82 @@ static void test_memstick_stock_restart(const char *self) {
     assert(!aside[0]);
     assert(run_log_contains(file, "damaged"));
 
+    /* #3511, host recovery. The refused attempt and an orphaned stage both survive. */
+    PlayerApp *review = calloc(1u, sizeof(*review));
+    assert(review);
+    for (int orphan = 0; orphan < 2; ++orphan) {
+        if (orphan) {
+            memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);
+            memstick_restart_cancel(&game, root, &paths);
+            memstick_join(file, sizeof(file), paths.migration, "psp-savedata");
+            assert(nk_platform_remove_tree(file, NULL));
+            memstick_join(file, sizeof(file), paths.staging, "LOOSE.BIN");
+            write_text_file(file, "only staged");
+            memstick_stock_prepare(&session, &game, root);
+            assert(nk_launch_start(&session) != NK_OK);
+            assert(strstr(session.last_error, "MIGRATION_DESTINATION_CONFLICT"));
+        }
+        assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
+        assert(review->move.restart);
+        NkFileLock busy;
+        assert(nk_platform_file_lock_acquire(&busy, paths.lock, 0u));
+        assert(player_review_move(&review->move, PLAYER_MOVE_RESTART));
+        assert(!player_review_move(&review->move, PLAYER_MOVE_CONFIRM));
+        assert(strstr(review->move.summary, "STICK_IN_USE"));
+        nk_platform_file_lock_release(&busy);
+        assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
+        assert(player_review_move(&review->move, PLAYER_MOVE_RESTART));
+        memstick_set_aside_name(&paths, aside);
+        assert(!aside[0]); /* Back before confirmation leaves the attempt alone. */
+        player_app_set_view(review, VIEW_SETTINGS);
+        assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
+        assert(player_review_move(&review->move, PLAYER_MOVE_RESTART));
+        assert(player_review_move(&review->move, PLAYER_MOVE_CONFIRM));
+        memstick_set_aside_name(&paths, aside);
+        assert(aside[0] && nk_platform_path_missing(paths.staging));
+        char kept[NK_MAX_PATH];
+        memstick_join(kept, sizeof(kept), paths.migration, aside);
+        memstick_join(file, sizeof(file), kept, "Memory Stick.moving/LOOSE.BIN");
+        assert(run_log_contains(file, orphan ? "only staged" : "retired game's loose save"));
+        if (!orphan) {
+            memstick_join(file, sizeof(file), kept, "psp-savedata/progress.json");
+            assert(run_log_contains(file, "damaged"));
+        }
+        memstick_stock_prepare(&session, &game, root);
+        memstick_stock_steps(0u);
+        assert(nk_launch_start(&session) == NK_OK);
+        memstick_restart_end(&session, &paths);
+        memstick_join(file, sizeof(file), paths.stick, "LOOSE.BIN");
+        assert(run_log_contains(file, "retired game's loose save"));
+        memstick_old_files_unchanged(old, 3u);
+        assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
+        assert(!player_review_move(&review->move, PLAYER_MOVE_RESTART));
+        assert(player_review_move(&review->move, PLAYER_MOVE_REMOVE));
+        /* A game that saved again: the first version goes to Kept copies before its folder goes.
+           Other bytes under that name stop the removal, and nothing is deleted. */
+        if (!orphan) write_text_file(file, "changed on the stick");
+        memstick_join(kept, sizeof(kept), paths.kept_copies, "TEST01234");
+        assert(nk_platform_mkdir_p(kept));
+        memstick_join(kept, sizeof(kept), paths.kept_copies, "TEST01234/LOOSE.BIN");
+        write_text_file(kept, "something else");
+        assert(player_review_move(&review->move, PLAYER_MOVE_CONFIRM) == (orphan != 0));
+        if (!orphan) {
+            memstick_old_files_unchanged(old, 3u);
+            assert(nk_remove_utf8(kept) == 0);
+            assert(player_review_move(&review->move, PLAYER_MOVE_SHOW));
+            assert(player_review_move(&review->move, PLAYER_MOVE_REMOVE));
+            assert(player_review_move(&review->move, PLAYER_MOVE_CONFIRM));
+        }
+        assert(nk_platform_path_missing(own) && nk_platform_path_missing(retired));
+        assert(run_log_contains(kept, orphan ? "something else" : "retired game's loose save"));
+        assert(run_log_contains(file, orphan ? "retired game's loose save" : "changed on the stick"));
+        /* The next start needs no old folder. */
+        memstick_stock_prepare(&session, &game, root);
+        assert(nk_launch_start(&session) == NK_OK);
+        memstick_restart_end(&session, &paths);
+    }
+    free(review);
+
     /* 5. A set-aside stopped after each of its renames, through the launcher and through the
        layout calls: the next start finishes it and moves the saves, losing and doubling nothing
        (the review of 07b5797aa reproduced a stick that refused every later start). */
@@ -54219,6 +54632,36 @@ static void test_memstick_stock_restart(const char *self) {
     memstick_old_files_unchanged(common, 2u);
     memstick_restart_end(&app->launch_session, &paths);
     app->is_game_running = false;
+
+    /* Settings checks the kept version against the plan before replacing the live one. */
+    assert(player_review_move(&app->move, PLAYER_MOVE_SHOW));
+    assert(app->move.review.groups == 4u && app->move.review.kept == 1u && app->move.review.folders == 3u);
+    assert(strstr(app->move.summary, "COMMON01"));
+    write_text_file(file, "damaged");
+    assert(player_review_move(&app->move, PLAYER_MOVE_USE));
+    assert(!player_review_move(&app->move, PLAYER_MOVE_CONFIRM));
+    memstick_join(expected, sizeof(expected), paths.kept_copies, "TEST05555");
+    assert(nk_platform_path_missing(expected));
+    write_text_file(file, "this game's copy");
+    assert(player_review_move(&app->move, PLAYER_MOVE_SHOW));
+    assert(player_review_move(&app->move, PLAYER_MOVE_USE));
+    assert(player_review_move(&app->move, PLAYER_MOVE_CONFIRM));
+    assert(run_log_contains(file, "this game's copy"));
+    memstick_join(file, sizeof(file), paths.stick, "PSP/SAVEDATA/COMMON01/DATA.BIN");
+    assert(run_log_contains(file, "this game's copy"));
+    assert(player_review_move(&app->move, PLAYER_MOVE_SHOW));
+    assert(app->move.review.choices == 2u && player_review_move(&app->move, PLAYER_MOVE_NEXT));
+    assert(strstr(app->move.summary, "TEST05555"));
+    assert(player_review_move(&app->move, PLAYER_MOVE_USE));
+    assert(player_review_move(&app->move, PLAYER_MOVE_CONFIRM));
+    assert(run_log_contains(file, "the newer copy"));
+    memstick_old_files_unchanged(common, 2u);
+    memstick_old_file(&added, own, "EXTRA.BIN", "not copied");
+    assert(player_review_move(&app->move, PLAYER_MOVE_SHOW));
+    assert(player_review_move(&app->move, PLAYER_MOVE_REMOVE));
+    assert(!player_review_move(&app->move, PLAYER_MOVE_CONFIRM));
+    memstick_old_files_unchanged(common, 2u);
+    memstick_old_files_unchanged(&added, 1u);
 
     /* #5946: a third old folder holds this game's losing version too, and its copy, the later one,
        is the one kept. The notice names both folders, and this game's Saves card lists the copy. */
@@ -54834,6 +55277,8 @@ static void test_memstick_refusal_cards(const char *self) {
         /* Only the conflict card keeps its code and steps off the card; every other stick card
            shows its code in the Details box as before and has no Steps line. */
         const bool conflict = strstr(refusals[i].raw, "MIGRATION_DESTINATION_CONFLICT") != NULL;
+        if (conflict || strstr(refusals[i].raw, "MIGRATION_JOURNAL_DAMAGED"))
+            assert(strstr(app->last_error.message, "Settings > Saves"));
         assert(app->last_error.card_without_details == conflict);
         assert((app->last_error.report_steps[0] != '\0') == conflict);
         assert(strcmp(player_error_card_details(&app->last_error),
@@ -55192,7 +55637,7 @@ static void test_automatic_launch_save_backups(const char *self) {
     set_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", child_log);
     set_environment_value("SR_MEMSTICK", "");
     /* The game's own save folder, as where its process cannot hold the shared stick's lock
-       (Android, #2744); test_automatic_launch_save_backups_shared_stick covers the stick. */
+       (#2744); test_automatic_launch_save_backups_shared_stick covers the stick. */
 #if defined(NK_SAVES_TEST_SEAMS)
     nk_launch_test_set_title_holds_lock(0);
 #endif
@@ -55598,6 +56043,13 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     const PlayerSettings settings = app->settings;
     assert(nk_platform_get_path(NK_PATH_LOGS, logs, sizeof(logs)));
 
+    /* The space is there to read before the folder is, and reading it makes none. */
+    char folder[NK_MAX_PATH], url[PLAYER_REPORT_URL_MAX + 1], body[2048];
+    uint64_t free_bytes = 0u;
+    removal_test_path(folder, sizeof(folder), logs, "recordings", NULL, NULL);
+    assert(player_app_recording_space(&free_bytes) && free_bytes > 0u);
+    assert(nk_platform_path_missing(folder));
+
     /* Off: nothing is recorded, and nothing is named. */
     assert(!player_app_record_next(app, index));
     recording_test_session(app, index, "0");
@@ -55636,7 +56088,26 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     assert(player_app_recording_state(app, other) == PLAYER_RECORDING_NONE);
     memcpy(app->games[other].disc_id, other_id, sizeof(other_id));
 
-    /* The same with Local play on, which reaches the launch as online play. */
+    assert(player_app_recording_space(&free_bytes) && free_bytes > 0u);
+    snprintf(first, sizeof(first), "%s", app->recording_path);
+    assert(player_app_report_url(app, index, NULL, "test", url, sizeof(url)));
+    assert(report_query_value(url, "body", body, sizeof(body)));
+    snprintf(text, sizeof(text), "- Last recording: complete, %llu bytes, end frame 9\n",
+             (unsigned long long)app->recording_bytes);
+    assert(strstr(body, text) && !strstr(body, "nkrec"));
+
+    /* The same with Local play on, which reaches the launch as online play. Every name of the next
+       minute is taken: this recording gets a numbered one, and those files stay.
+       MUTANT: player_recording_new_file takes the name as it is -- a file of that name is lost. */
+    const int stem = (int)(strlen(first) - strlen("20261224-120000.nkrec"));
+    const time_t start = time(NULL);
+    char stamp[16], taken[NK_MAX_PATH];
+    for (int s = 0; s < 60; s++) {
+        const time_t when = start + s;
+        assert(strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime(&when)) == 15u);
+        snprintf(taken, sizeof(taken), "%.*s%s.nkrec", stem, first, stamp);
+        if (strcmp(taken, first) != 0) write_text_file(taken, "kept");
+    }
     player_app_set_record_next(app, index, true);
     app->settings.online_play = false;
     app->settings.local_play = true;
@@ -55648,6 +56119,19 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     app->settings = settings;
     assert(player_app_recording_state(app, index) == PLAYER_RECORDING_WHOLE);
     assert(player_app_recording_state(app, other) == PLAYER_RECORDING_NONE);
+    assert(player_app_report_url(app, other, NULL, "test", url, sizeof(url)));
+    assert(report_query_value(url, "body", body, sizeof(body)) && !strstr(body, "Last recording"));
+    assert(strstr(app->recording_path, "-2.nkrec") && nk_platform_file_exists(first));
+    for (int s = 0; s < 60; s++) {
+        const time_t when = start + s;
+        assert(strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", localtime(&when)) == 15u);
+        snprintf(taken, sizeof(taken), "%.*s%s.nkrec", stem, first, stamp);
+        if (strcmp(taken, first) == 0) continue;
+        char *kept = read_file_contents(taken, &size);
+        assert(kept && size == 4u && memcmp(kept, "kept", 4u) == 0);
+        free(kept);
+        assert(nk_remove_utf8(taken) == 0);
+    }
     snprintf(first, sizeof(first), "%s", app->recording_path);
     assert(strncmp(first, logs, strlen(logs)) == 0 && strstr(first, "recordings") != NULL);
     char *held = read_file_contents(first, &size);
@@ -55667,16 +56151,19 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     recording_test_session(app, index, "3");
     assert(player_app_recording_state(app, index) == PLAYER_RECORDING_CUT_SHORT && app->recording_bytes > 0u);
     assert(dev_log_contains(app, ".nkrec: cut short, "));
+    assert(player_app_report_url(app, index, NULL, "test", url, sizeof(url)));
+    assert(report_query_value(url, "body", body, sizeof(body)));
+    assert(strstr(body, "- Last recording: cut short, ") && !strstr(body, "end frame"));
 
     for (int how = 0; how < 3; how++) recording_test_stopped_session(app, index, how);
 
     /* A folder that cannot be used: the game does not start, the switch stays on, and turning it
        off plays without a recording. */
-    char folder[NK_MAX_PATH], aside[NK_MAX_PATH];
-    removal_test_path(folder, sizeof(folder), logs, "recordings", NULL, NULL);
+    char aside[NK_MAX_PATH];
     removal_test_path(aside, sizeof(aside), logs, "recordings-aside", NULL, NULL);
     assert(rename(folder, aside) == 0);
     write_text_file(folder, "a file in the folder's place");
+    assert(!player_app_recording_space(&free_bytes));
     player_app_set_record_next(app, index, true);
     assert(!player_app_launch_game(app, index) && !app->is_game_running);
     assert(strcmp(app->last_error.error_code, "RECORDING_FOLDER_UNAVAILABLE") == 0);
@@ -55709,6 +56196,51 @@ static void check_session_recording(PlayerApp *app, int index, int other, const 
     free(old_code);
     puts("SESSION_RECORDING one start, then off, and what each session left PASS");
 }
+
+#ifdef NK_SESSION_RUNTIME
+/* #4969, docs/DEBUGGING.md, "A run a person plays": the launcher's recorded session with the real
+   recorder, then its replay with other live input and no window for the dialogs. */
+static void check_recording_replay(PlayerApp *app, int index, const char *root, const char *source) {
+    const GameRecord *game = &app->games[index];
+    char executable_name[sizeof(game->title_id) + sizeof(".exe")];
+    snprintf(executable_name, sizeof(executable_name), "%s.exe", game->title_id);
+    write_runtime_package_fixture_with_source_media(
+        root, game->disc_id, game->title_id, SR_CPUSTATE_ABI_VERSION, executable_name,
+        FIXTURE_SHA256, NK_SESSION_RUNTIME, source);
+    player_app_set_record_next(app, index, true);
+    recording_test_session(app, index, "0");
+    assert(player_app_recording_state(app, index) == PLAYER_RECORDING_WHOLE);
+    assert(dev_log_contains(app, "CHILD_HOST paced=1 "));
+    char state[160] = "";
+    for (size_t i = 0; i < player_dev_log_count(app); ++i) {
+        const char *start = strstr(player_dev_log_line(app, i), "CHILD_FINAL ");
+        if (!start) continue;
+        const char *end = strstr(start, " live_polls=");
+        assert(end && (size_t)(end - start) < sizeof(state));
+        memcpy(state, start, (size_t)(end - start));
+    }
+    assert(state[0]);
+    set_environment_value("SR_REPLAY", app->recording_path);
+    set_environment_value("SR_DETERMINISTIC_CLOCK", "1");
+    recording_test_session(app, index, "0");
+    set_environment_value("SR_REPLAY", "");
+    set_environment_value("SR_DETERMINISTIC_CLOCK", "");
+    assert(dev_log_contains(app, "REPLAY_COMPLETE frame=23 checkpoints=1 "));
+    assert(dev_log_contains(app, "CHILD_HOST paced=0 dialog_calls=0 dialogs=6"));
+    assert(dev_log_count(app, state) == 2u);
+
+    char url[PLAYER_REPORT_URL_MAX + 1], body[2048], expected[96];
+    assert(player_app_report_url(app, index, NULL, "test", url, sizeof(url)));
+    assert(report_query_value(url, "body", body, sizeof(body)));
+    snprintf(expected, sizeof(expected), "- Last recording: complete, %llu bytes, end frame 23\n",
+             (unsigned long long)app->recording_bytes);
+    assert(strstr(body, expected));
+    assert(!strstr(body, ".nkrec") && !strstr(body, "NKPAD") && !strstr(body, "NKANSW") &&
+           !strstr(body, "NKDLG") && !strstr(body, "SLOT-2") && !strstr(body, "SAVEDATA") &&
+           !strstr(body, "DATA.BIN") && !strstr(body, root) && !strpbrk(body, "/\\"));
+    puts("SESSION_RECORDING synthetic replay and public report PASS");
+}
+#endif
 
 /* #3951: a package launch on the shared Memory Stick backs up the title's units before Play, as
    Back up on the Saves page takes them: a change to them makes a snapshot, an unchanged stick or
@@ -55999,6 +56531,9 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     }
 
     check_session_recording(app, index, 1, scratch, self, source);
+#ifdef NK_SESSION_RUNTIME
+    check_recording_replay(app, index, scratch, source);
+#endif
 
     restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
     restore_environment_value("NK_REPEAT_LAUNCH_REPORT_FILE", old_report_env, had_report_env);
@@ -56504,6 +57039,14 @@ static int run_player_state_test(int argc, char **argv) {
         char self[NK_MAX_PATH];
         assert(nk_platform_get_executable_path(self, sizeof(self)));
         test_queue_removed_during_check(self);
+        return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--renamed-save-backup") == 0) {
+        char hle[NK_MAX_PATH];
+        assert(nk_platform_absolute_path(argv[2], hle, sizeof(hle)));
+        native_test_create_root("renamed-save-backup");
+        native_test_isolate_user_data_roots();
+        test_renamed_save_backup(hle);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--automatic-save-backups") == 0) {
@@ -57925,16 +58468,11 @@ static int run_player_state_test(int argc, char **argv) {
 
         player_app_start_setup_wizard(wiz);
         assert(wiz->active_view == VIEW_SETUP_WIZARD);
-        assert(wiz->wizard.step == WIZARD_STEP_WELCOME);
+        assert(wiz->wizard.step == WIZARD_STEP_SELECT_GAME);
         /* The Game step draws the status line as the reason no disc is chosen:
            a new wizard has nothing to report (the walkthrough saw a welcome
            sentence there in the warning colour). */
         assert(wiz->wizard.status_message[0] == '\0');
-
-        player_app_wizard_next(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_wizard_next(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_SELECT_GAME);
 
         /* Moving next without selected ISO requests file picker */
         wiz->request_file_picker = false;
@@ -57982,18 +58520,23 @@ static int run_player_state_test(int argc, char **argv) {
         assert(strlen(staged_library_path) < sizeof(wiz->library.library_path));
         memcpy(wiz->library.library_path, staged_library_path,
                strlen(staged_library_path) + 1);
-        assert(player_app_register_staged_game(wiz) == true);
+        assert(player_app_register_staged_game(wiz, PLAYER_STAGE_TITLE_STAGED));
+        assert(wiz->wizard.files_copied);
         assert(wiz->game_count == 1);
         assert(player_app_find_game_by_disc_id(wiz, "UCUS98701") == 0);
         assert(wiz->games[0].extracted_asset_count == 4);
-        assert(wiz->active_view == PLAYER_VIEW_READY_LIBRARY);
-        /* The setup wizard's own copy ends on the library; a copy that Add to library on the
-           disc card started opens the game's page (#4917). */
-        assert(!wiz->open_added_title);
+        assert(wiz->active_view == VIEW_SETUP_WIZARD);
+        /* The setup's own copy goes on in the setup; a copy that Add to library on the disc card
+           started opens the game's page (#4917). */
+        assert(wiz->wizard.setup_copy && !wiz->open_added_title);
+        wiz->wizard.setup_copy = false;
         wiz->wizard.from_disc_card = true;
-        assert(player_app_register_staged_game(wiz) && wiz->game_count == 1);
+        assert(player_app_register_staged_game(wiz, PLAYER_STAGE_TITLE_STAGED) && wiz->game_count == 1);
         assert(wiz->open_added_title && strcmp(wiz->added_title.disc_id, "UCUS98701") == 0);
         assert(wiz->active_view == PLAYER_VIEW_READY_LIBRARY);
+        wiz->open_added_title = wiz->wizard.from_disc_card = false;
+        wiz->wizard.setup_copy = true;
+        wiz->active_view = VIEW_SETUP_WIZARD;
         static NkLibrary persisted;  /* too large for the stack (NK_MAX_GAMES) */
         assert(nk_library_load(&persisted, staged_library_path) == NK_OK);
         const NkGameEntry *persisted_game = nk_library_find_by_disc_id(&persisted, "UCUS98701");
@@ -58001,23 +58544,43 @@ static int run_player_state_test(int argc, char **argv) {
         assert(persisted_game->assets_staged == true);
         assert(persisted_game->extracted_audio_count == 1);
         player_app_wizard_finish_extraction(wiz, NK_OK, NULL);
-        assert(wiz->wizard.step == WIZARD_STEP_READY_LAUNCH);
-        assert(wiz->wizard.extraction_complete == true);
-        assert(wiz->active_view == PLAYER_VIEW_READY_LIBRARY);
-
-        /* Back navigation */
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_SYSTEM_FONTS);
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_SELECT_GAME);
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_wizard_back(wiz);
-        assert(wiz->wizard.step == WIZARD_STEP_WELCOME);
-        player_app_wizard_back(wiz);
+        assert(wiz->wizard.step == WIZARD_STEP_LOOK && wiz->wizard.extraction_complete);
+        assert(wiz->active_view == VIEW_SETUP_WIZARD);
+        for (int mask = 0; mask < 8; mask++) {
+            wiz->wizard.controls = (mask & 1) != 0;
+            wiz->wizard.name = (mask & 2) != 0;
+            wiz->wizard.updates = (mask & 4) != 0;
+            for (int bit = 0; bit < 3; bit++) {
+                if (!(mask & (1 << bit))) continue;
+                player_app_wizard_next(wiz);
+                assert(wiz->wizard.step == (WizardStep)(WIZARD_STEP_CONTROLS + bit));
+                /* The setup draws the name's page itself, and passing it answers the question. */
+                assert(!player_app_nickname_prompt_visible(wiz));
+                if (wiz->wizard.step == WIZARD_STEP_NAME) wiz->settings.nickname_asked = false;
+            }
+            player_app_wizard_next(wiz);
+            assert(wiz->wizard.step == WIZARD_STEP_PLAY && (!wiz->wizard.name || wiz->settings.nickname_asked));
+            if (wiz->wizard.updates) {
+                /* Back passes a question by that was answered; its chip stays. */
+                wiz->wizard.updates_answered = true;
+                player_app_wizard_back(wiz);
+                assert(wiz->wizard.step < WIZARD_STEP_UPDATES && wiz->wizard.updates);
+                wiz->wizard.updates_answered = false;
+            }
+            while (wiz->wizard.step > WIZARD_STEP_LOOK) player_app_wizard_back(wiz);
+            player_app_wizard_back(wiz);
+            assert(wiz->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+            player_app_wizard_next(wiz);
+            assert(wiz->wizard.step == WIZARD_STEP_LOOK && !wiz->wizard.extraction_requested);
+        }
+        player_app_wizard_cancel(wiz);
         assert(wiz->active_view == VIEW_LIBRARY);
+        player_app_start_setup_wizard(wiz);
+        player_app_wizard_begin_extraction(wiz);
+        assert(player_app_register_staged_game(wiz, PLAYER_STAGE_TITLE_REUSED));
+        player_app_wizard_finish_extraction(wiz, NK_OK, NULL);
+        assert(wiz->wizard.extraction_complete && !wiz->wizard.files_copied);
+        assert(!wiz->wizard.status_message[0]);
         remove(staged_library_path);
         {
             char staged_library_bak[720];
@@ -59635,36 +60198,31 @@ static int run_player_state_test(int argc, char **argv) {
         nk_library_init(&psp_app->library);
         player_app_set_runtime_root(psp_app, per_user);
 
+        player_app_set_view(psp_app, VIEW_PSP_FONTS);
         player_app_refresh_font_status(psp_app);
         assert(psp_app->wizard.font_own_count == 0);
-        assert(strstr(psp_app->wizard.font_summary,
-                      "None of the 18 PSP fonts is your PSP's original yet") != NULL);
 
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots, 2) == false);
-        assert(strstr(psp_app->wizard.font_message, "No PSP fonts were found on this PC's drives. "
+        assert(strstr(psp_app->wizard.font_message, "No PSP fonts were found on this device's drives. "
                                                     "Connect your PSP by USB") != NULL);
         assert(psp_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
-        /* #4034: Android cannot see a PSP connected by USB, so its words name no PC and no USB
-           and send the user to Choose font files; every PC keeps the USB route. */
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "this device") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "Choose font files") !=
-               NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "PC") == NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "USB") == NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_WINDOWS, NK_DEVICE_UNKNOWN), "by USB") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_LINUX, NK_DEVICE_UNKNOWN), "by USB") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_MACOS, NK_DEVICE_UNKNOWN), "by USB") != NULL);
-        /* #5109: a handheld still looks for a PSP by USB, but it is not called a PC. */
-        const char *deck = player_psp_fonts_not_found_text(NK_HOST_LINUX, NK_DEVICE_HANDHELD);
-        assert(strstr(deck, "this device's drives") != NULL && strstr(deck, "by USB") != NULL &&
-               strstr(deck, "PC") == NULL);
+        /* #4034: Android cannot see a PSP connected by USB, so its words name no USB and
+           send the user to Choose font files; every other system keeps the USB route. */
+        const char *phone = player_psp_fonts_not_found_text(NK_HOST_ANDROID);
+        assert(strstr(phone, "this device") != NULL && strstr(phone, "Choose font files") != NULL);
+        assert(strstr(phone, "PC") == NULL && strstr(phone, "USB") == NULL);
+        static const NkHostKind usb[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_MACOS};
+        for (size_t i = 0u; i < sizeof(usb) / sizeof(usb[0]); ++i) {
+            const char *words = player_psp_fonts_not_found_text(usb[i]);
+            assert(strstr(words, "this device's drives") != NULL && strstr(words, "by USB") != NULL);
+        }
         assert(strcmp(psp_app->wizard.font_message,
-                      player_psp_fonts_not_found_text(nk_platform_host_kind(),
-                                                      nk_platform_device_form())) == 0);
+                      player_psp_fonts_not_found_text(nk_platform_host_kind())) == 0);
 
         /* The message names the storage and the drive's own name, never the folder's path: a
            Linux mount point such as /media/<user>/<drive> holds the user's name (#1630). */
         assert(player_app_fonts_import_from_psp_roots(psp_app, roots, 4));
+        assert(psp_app->active_view == VIEW_PSP_FONTS);
         assert(strncmp(psp_app->wizard.font_message,
                        "From your PSP's Memory Stick (drive2), the first of several drives with "
                        "PSP fonts: Imported 3 PSP font file(s)", 110) == 0);
@@ -59685,8 +60243,6 @@ static int run_player_state_test(int argc, char **argv) {
             nk_font_latin_index_states(per_user, own_font_dir, own_latin);
             assert(nk_font_own_font_count_from_states(own_states, own_latin) == 3);
         }
-        assert(strstr(psp_app->wizard.font_summary,
-                      "3 of the 18 PSP fonts are your PSP's originals") != NULL);
         assert(strcmp(psp_app->wizard.font_latin_index_detail[0], "L1 exact ltn0.pgf") == 0);
         assert(strncmp(psp_app->wizard.font_latin_index_detail[1], "L2 missing; fallback ", 21) == 0);
 
@@ -59729,7 +60285,6 @@ static int run_player_state_test(int argc, char **argv) {
         assert(strstr(psp_app->wizard.font_message, "Imported 18 PSP font file(s)") != NULL);
         assert(strstr(psp_app->wizard.font_message, "several drives") == NULL);
         assert(psp_app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
-        assert(strcmp(psp_app->wizard.font_summary, "All 18 PSP fonts are your PSP's originals.") == 0);
 
         /* Replacement fonts and the game page's font note (owner request 2026-11-19). */
         printf("[PLAYER_STATE_TEST] Subtest: replacement fonts are stand-ins; the font note\n");
@@ -59781,7 +60336,6 @@ static int run_player_state_test(int argc, char **argv) {
             assert(strcmp(psp_app->wizard.font_slot_detail[NK_FONT_SLOT_JAPANESE],
                           "Japanese: a replacement font.") == 0);
             assert(strcmp(psp_app->wizard.font_latin_index_detail[0], "L1 replacement ltn0.pgf") == 0);
-            assert(strstr(psp_app->wizard.font_summary, "None of the 18 PSP fonts") != NULL);
 
             /* The launch check names them as replacements, and still does not block. */
             snprintf(psp_app->inspecting_game.disc_id, sizeof(psp_app->inspecting_game.disc_id),
@@ -61332,7 +61886,7 @@ static int run_player_state_test(int argc, char **argv) {
             assert(!x_app->title_enhancements[1].available);
             assert(x_app->title_enhancements[1].problem[0] == '\0');
             assert(!player_app_title_60hz_on(x_app, 0));
-            assert(x_app->games[0].enhancement_package_id[0] == '\0');
+            assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
             assert(x_app->games[1].enhancement_package_id[0] == '\0');
             /* Remove from library also plans the title's enhanced build. */
             {
@@ -61362,7 +61916,7 @@ static int run_player_state_test(int argc, char **argv) {
                Authentic, and never saved. With the library's default Authentic it selects
                nothing (docs/ENHANCEMENT_CONTRACT.md section 10.5); on Enhanced, it does. */
             player_app_set_experimental_60hz_session(x_app, true);
-            assert(x_app->games[0].enhancement_package_id[0] == '\0');
+            assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
             x_app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
             player_app_set_experimental_60hz_session(x_app, true);
             assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
@@ -61375,7 +61929,7 @@ static int run_player_state_test(int argc, char **argv) {
             assert(x_reload->settings.vsync == x_app->settings.vsync);
             assert(x_reload->settings.title_play_count == 0);
             player_app_set_experimental_60hz_session(x_app, false);
-            assert(x_app->games[0].enhancement_package_id[0] == '\0');
+            assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
             x_app->settings.enhanced.library = PLAYER_PLAY_AUTHENTIC;
 
             /* The per-title switch: Ace with its 60 FPS game logic, saved,
@@ -61452,7 +62006,7 @@ static int run_player_state_test(int argc, char **argv) {
 
             /* Off again: the authentic package, and Ace saved with that part off. */
             player_app_set_title_60hz(x_app, 0, false);
-            assert(x_app->games[0].enhancement_package_id[0] == '\0');
+            assert(strcmp(x_app->games[0].enhancement_package_id, "fixture-60hz") == 0);
             memset(x_reload, 0, sizeof(*x_reload));
             assert(player_app_load_settings(x_reload, test_settings_path) == NK_OK);
             assert(!player_app_title_60hz_saved(x_reload, "TEST80001"));
@@ -63186,10 +63740,13 @@ static int run_player_state_test(int argc, char **argv) {
             block_work.game.enhancement_hook_only = true;
             assert(player_launch_achievements_block(&block_work) == NULL);
             block_work.game.enhancement_hook_only = false;
+            assert(player_launch_achievements_block(&block_work) == NULL);
+            block_work.timing_enabled = true;
             assert(player_launch_achievements_block(&block_work) != NULL &&
                    strstr(player_launch_achievements_block(&block_work), "60 FPS") != NULL);
             assert(player_launch_achievements_block(NULL) == NULL);
             block_work.game.enhancement_package_id[0] = '\0';
+            block_work.timing_enabled = false;
 
             /* #5659: a title file that loads its game at address 0 (Hot Shots Tennis is the one
                here) keeps the game's memory outside the PSP addresses the achievements read, so
@@ -63239,6 +63796,7 @@ static int run_player_state_test(int argc, char **argv) {
                 } else {
                     snprintf(block_work.game.enhancement_package_id,
                              sizeof(block_work.game.enhancement_package_id), "synthetic-60");
+                    block_work.timing_enabled = true;
                 }
                 const char *why = player_launch_achievements_block(&block_work);
                 assert(why != NULL);
@@ -63810,19 +64368,10 @@ static int run_player_state_test(int argc, char **argv) {
         dev->settings.developer_mode = true;
         dev->active_view = VIEW_ONLINE_SETTINGS;
 
-        /* The wizard step: Welcome -> Developer -> Select game, and skipping
-           turns developer mode off. Every first run passes through it: it needs no game. */
-        dev->active_view = VIEW_SETUP_WIZARD;
-        dev->wizard.step = WIZARD_STEP_WELCOME;
-        player_app_wizard_next(dev);
-        assert(dev->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_wizard_skip_options(dev);
-        assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME);
-        assert(!dev->settings.developer_mode);
+        player_app_start_setup_wizard(dev);
+        assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME && dev->settings.developer_mode);
         player_app_wizard_back(dev);
-        assert(dev->wizard.step == WIZARD_STEP_ONLINE_OPTIONS);
-        player_app_wizard_next(dev);
-        assert(dev->wizard.step == WIZARD_STEP_SELECT_GAME);
+        assert(dev->active_view == VIEW_LIBRARY && dev->settings.developer_mode);
         assert(dev->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
         free(dev);
     }
@@ -65056,6 +65605,34 @@ static int run_player_state_test(int argc, char **argv) {
         /* The pre-existing per-disc slot survives both launches. */
         assert(nk_platform_file_exists(slot_sentinel));
 
+        /* #4178: a run file that cannot be written is named in the developer log and on stderr. */
+        {
+            NkLaunchTestFileFault fault = {NK_RUN_WRITE, 1, ENOSPC, 0, 0, 0};
+            char expected[NK_MAX_PATH + 128], line[NK_MAX_PATH + 256];
+            unsigned count = 0;
+            nk_launch_test_file_fault = &fault;
+            assert(player_app_launch_game(rep, 0));
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 0);
+            snprintf(expected, sizeof(expected), "game output could not all be written to %s "
+                     "(OS error %d)", rep->boot_event_file_path, ENOSPC);
+            FILE *said = tmpfile();
+            const int errors = test_dup(test_fileno(stderr));
+            assert(said && errors >= 0 && fflush(stderr) == 0);
+            assert(test_dup2(test_fileno(said), test_fileno(stderr)) >= 0);
+            rep->launch_time_ms = 3000;
+            const bool changed = player_app_monitor_game_session(rep, 3500);
+            assert(fflush(stderr) == 0 && test_dup2(errors, test_fileno(stderr)) >= 0);
+            assert(test_close(errors) == 0);
+            nk_launch_test_file_fault = NULL;
+            assert(changed);
+            rewind(said);
+            while (fgets(line, sizeof(line), said)) count += strstr(line, expected) != NULL;
+            assert(fclose(said) == 0 && count == 1);
+            snprintf(expected, sizeof(expected), "game output could not all be written to the "
+                     "run file (OS error %d)", ENOSPC);
+            assert(dev_log_count(rep, expected) == 1u);
+        }
+
         /* #4450: a game that ends on its own while its output cannot be kept in the logs
            folder (a folder that is not empty at the -last name here) keeps its cache file,
            the run's only output, and the developer log says so. */
@@ -65408,24 +65985,24 @@ static int run_player_state_test(int argc, char **argv) {
         /* #4872: Android's two codes for a title that never ran are a failed start with their
            meaning in the details, however long its process took to give them.
            Failing before: from 500 ms on, "Game closed unexpectedly" and the bare number. */
-        static const struct { int code; uint64_t ms; const char *details; } failed_starts[] = {
-            {126, 499u, "The game's files were refused. Exit code 126 after 499 ms."},
-            {126, 900u, "The game's files were refused. Exit code 126 after 900 ms."},
-            {127, 499u, "The game didn't start. Exit code 127 after 499 ms."},
-            {127, 500u, "The game didn't start. Exit code 127 after 500 ms."},
-            {127, 20000u, "The game didn't start. Exit code 127 after 20000 ms."},
+        static const struct { int code; const char *reason; uint64_t ms; const char *details; } failed_starts[] = {
+            {126, "", 499u, "The game's files were refused. Exit code 126 after 499 ms."},
+            {126, "", 900u, "The game's files were refused. Exit code 126 after 900 ms."},
+            {127, "", 499u, "The game didn't start. Exit code 127 after 499 ms."},
+            {127, "", 500u, "The game didn't start. Exit code 127 after 500 ms."},
+            {127, "LIBRARY", 20000u, "The game's library didn't load. Exit code 127 after 20000 ms."},
         };
         for (size_t i = 0u; i < sizeof(failed_starts) / sizeof(failed_starts[0]); ++i) {
-            check_run_exit_card(rep, NK_HOST_ANDROID, failed_starts[i].code, "",
+            check_run_exit_card(rep, NK_HOST_ANDROID, failed_starts[i].code, failed_starts[i].reason, "",
                                 failed_starts[i].ms, "RUNTIME_PREMATURE_EXIT",
                                 "Game couldn't start", failed_starts[i].details);
         }
         /* A runtime that ran, another code and another system keep the ordinary card. */
-        check_run_exit_card(rep, NK_HOST_ANDROID, 127, "window_ready", 900u, "RUNTIME_ERROR_EXIT",
+        check_run_exit_card(rep, NK_HOST_ANDROID, 127, "", "window_ready", 900u, "RUNTIME_ERROR_EXIT",
                             "Game closed unexpectedly", "Exit code 127 after 900 ms.");
-        check_run_exit_card(rep, NK_HOST_ANDROID, 1, "", 900u, "RUNTIME_ERROR_EXIT",
+        check_run_exit_card(rep, NK_HOST_ANDROID, 1, "", "", 900u, "RUNTIME_ERROR_EXIT",
                             "Game closed unexpectedly", "Exit code 1 after 900 ms.");
-        check_run_exit_card(rep, NK_HOST_LINUX, 127, "", 900u, "RUNTIME_ERROR_EXIT",
+        check_run_exit_card(rep, NK_HOST_LINUX, 127, "", "", 900u, "RUNTIME_ERROR_EXIT",
                             "Game closed unexpectedly", "Exit code 127 after 900 ms.");
 #else
         note_case_left_out("a first frame written between the live read and the exit check", "NK_PLAYER_STATE_TEST_SEAMS");
@@ -68492,7 +69069,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_prototype_expansion_follows_its_entry_key();
     test_prototype_old_key_keeps_its_catalog_entry();
     test_game_build_check_names_the_executable_build();
-    test_wizard_ready_step_reports_a_title_not_saved();
+    test_wizard_verify_reports_a_title_not_saved();
     test_prerequisite_resume_follows_the_title();
     test_picker_reply_must_match_its_request();
     test_only_the_players_move_cancels_a_pick();

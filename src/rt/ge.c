@@ -68,7 +68,7 @@
 #include <stdlib.h>
 #include <time.h>
 
-extern uint64_t SDL_GetTicksNS(void);
+extern uint64_t SR_HOST_CLOCK(void);
 
 /* The GE's own 32-bit load. sr_r32 answers a CPU load of the word at 0x04084000 with the GE
  * status value (recomp.h sr_r32_slow), a CPU-side shim; the GE reads the VRAM bytes there (a
@@ -157,10 +157,10 @@ static uint32_t ge_vram_cli_read32(uint32_t addr) {
 #define MEM_W32(a, v) (g_ge_capture_active ? ge_capture_w32((a), (uint32_t)(v)) : sr_w32((a), (uint32_t)(v)))
 #endif
 
-/* Wall-clock ms for GESTAT, from SDL's monotonic clock. clock() is wall time only on MinGW;
+/* Wall-clock ms for GESTAT, from the host's monotonic clock. clock() is wall time only on MinGW;
  * on glibc it is the process's CPU time over all threads, so a Linux run reported worker time
  * and missed sleeps. */
-static unsigned long wall_ms(void) { return (unsigned long)(SDL_GetTicksNS() / 1000000u); }
+static unsigned long wall_ms(void) { return (unsigned long)(SR_HOST_CLOCK() / 1000000u); }
 
 /* ---- command numbers (subset) ---- */
 enum {
@@ -262,8 +262,8 @@ static uint64_t primitive_profile_timer_overhead(void) {
     volatile uint64_t sink = 0;
     uint64_t total = 0;
     for (int i = 0; i < CALIBRATION_PAIRS; i++) {
-        uint64_t begin = SDL_GetTicksNS();
-        uint64_t end = SDL_GetTicksNS();
+        uint64_t begin = SR_HOST_CLOCK();
+        uint64_t end = SR_HOST_CLOCK();
         sink += end - begin;
         total += end - begin;
     }
@@ -306,18 +306,18 @@ static void ge_cpu_profile_configure(void) {
 
 static uint64_t ge_cpu_profile_begin(void) {
     ge_cpu_profile_configure();
-    return s_cpu_profile ? SDL_GetTicksNS() : 0;
+    return s_cpu_profile ? SR_HOST_CLOCK() : 0;
 }
 
 static void ge_cpu_profile_end(GeCpuPhase phase, uint64_t started) {
     if (!s_cpu_profile) return;
     s_cpu_profile_stats.phase[phase].calls++;
-    s_cpu_profile_stats.phase[phase].ns += SDL_GetTicksNS() - started;
+    s_cpu_profile_stats.phase[phase].ns += SR_HOST_CLOCK() - started;
 }
 
 static void primitive_profile_end_stats(GeCpuPhaseStats *stats, uint64_t started) {
     if (!s_primitive_profile || !stats || !started) return;
-    uint64_t elapsed = SDL_GetTicksNS() - started;
+    uint64_t elapsed = SR_HOST_CLOCK() - started;
     uint64_t overhead = s_cpu_profile_stats.primitive_profile_timer_pair_ns;
     if (elapsed > overhead) elapsed -= overhead;
     else elapsed = 0;
@@ -331,7 +331,7 @@ static void primitive_profile_end_control(uint64_t started) {
     if (!s_primitive_profile || !started) return;
     GeCpuPhaseStats *stats = &s_cpu_profile_stats.primitive_profile_empty_control;
     stats->calls++;
-    stats->ns += SDL_GetTicksNS() - started;
+    stats->ns += SR_HOST_CLOCK() - started;
 }
 
 static void primitive_profile_end(GePrimitiveProfilePhase phase, uint64_t started) {
@@ -344,7 +344,7 @@ static uint64_t primitive_profile_draw_setup_begin(void) {
     uint32_t stride = s_cpu_profile_stats.primitive_profile_stride;
     uint64_t ordinal = s_primitive_profile_draw_counter++;
     if (!stride || (ordinal % stride) != 0) return 0;
-    return SDL_GetTicksNS();
+    return SR_HOST_CLOCK();
 }
 
 static void primitive_profile_draw_setup_end(uint64_t started) {
@@ -376,7 +376,7 @@ static int primitive_profile_claim_vertex(void) {
     if (!stride || (ordinal % stride) != 0) return -1;
     /* Empty control: selection plus the same timestamp/stat accounting, with
      * no vertex or triangle frontend work in the interval. */
-    uint64_t control_started = s_primitive_profile_calibration ? SDL_GetTicksNS() : 0;
+    uint64_t control_started = s_primitive_profile_calibration ? SR_HOST_CLOCK() : 0;
     int slot = (int)((ordinal / stride) % 3u);
     int phase;
     if (s_primitive_profile_through)
@@ -396,11 +396,11 @@ static int primitive_profile_claim_triangle(void) {
     uint64_t ordinal = s_primitive_profile_triangle_counter++;
     uint32_t stride = s_cpu_profile_stats.primitive_profile_stride;
     if (!stride || (ordinal % stride) != 0) return -1;
-    uint64_t control_started = s_primitive_profile_calibration ? SDL_GetTicksNS() : 0;
+    uint64_t control_started = s_primitive_profile_calibration ? SR_HOST_CLOCK() : 0;
     int slot = (int)((ordinal / stride) & 1u);
     if (control_started) {
         primitive_profile_end_control(control_started);
-        s_primitive_profile_total_pending_started = SDL_GetTicksNS();
+        s_primitive_profile_total_pending_started = SR_HOST_CLOCK();
     }
     return slot;
 }
@@ -808,6 +808,7 @@ static int s_stalled_signal = 0;
 static uint32_t s_stalled_signal_op = 0;
 uint32_t g_ge_signal_stack_limit = 32u;
 uint32_t g_ge_signal_handler = 0u;
+GeSignalState g_ge_signal_state;
 static char s_ge_signal_fault[160];
 /* SIGNAL HANDLER_SUSPEND and HANDLER_CONTINUE whose list has a signal callback: the calls the
  * run owes, in list order, for hle_ge.c to make once the run returns (ge_take_signal_dispatches).
@@ -1094,11 +1095,11 @@ uint64_t sr_movie_clock(void) { return s_movie_clock; }
 
 void sr_movie_note_picture(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
                            uint32_t width, uint32_t height) {
-    sr_movie_note_strip(owner, addr, stride, fmt, width, height, NULL);
+    sr_movie_note_strip(owner, addr, stride, fmt, width, height, NULL, ace_captions_current(owner));
 }
 
 void sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
-                         uint32_t width, uint32_t height, const SrMovieRows *rows) {
+                         uint32_t width, uint32_t height, const SrMovieRows *rows, uint64_t caption) {
     if (!s_movie_tracking) return;
     ge_thread_gate(GE_THREAD_WAIT_STATE);
     uint32_t canon, bytes;
@@ -1124,6 +1125,8 @@ void sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_
         slot->hash = movie_hash_rows(canon, stride, fmt, width, height, slot->hash);
         slot->height += height;
         slot->below = rows->below;
+        /* The first strip's caption is the picture's. A strip that names another cue leaves none. */
+        if (caption && caption != slot->caption) slot->caption = 0;
         slot->seq = ++s_movie_clock;
         return;
     }
@@ -1145,6 +1148,7 @@ void sr_movie_note_strip(uint32_t owner, uint32_t addr, uint32_t stride, uint32_
     slot->one_colour = movie_one_colour(canon, stride, fmt, width, height, canon);
     slot->hash = movie_hash_rows(canon, stride, fmt, width, height, 0u);
     slot->seq = slot->first = ++s_movie_clock;
+    slot->caption = caption;
 }
 
 void sr_movie_forget_owner(uint32_t owner) {
@@ -1216,6 +1220,7 @@ static uint64_t movie_mutant_fold(uint32_t addr, uint32_t stride, uint32_t fmt, 
 int sr_movie_find_copy(uint32_t addr, uint32_t stride, uint32_t fmt, uint32_t max_w, uint32_t max_h,
                        SrMoviePicture *out) {
     if (!s_movie_tracking) return 0;
+    int ambiguous = 0;
     SrMoviePicture *best = NULL;
     for (int i = 0; i < SR_MOVIE_NOTES; i++) {
         SrMoviePicture *n = &s_movie_notes[i];
@@ -1224,7 +1229,7 @@ int sr_movie_find_copy(uint32_t addr, uint32_t stride, uint32_t fmt, uint32_t ma
 #ifndef NK_MOVIE_MUTANT_ONE_COLOUR   /* the selftest's mutant: a black picture is found in any black texture */
         if (n->one_colour) continue;
 #endif
-        if (best && best->seq > n->seq) continue;
+        if (best && best->seq > n->seq && !ace_captions_on()) continue;
         uint32_t canon, bytes;
         if (!movie_span(addr, stride, fmt, n->width, n->height, &canon, &bytes) || canon == n->addr) continue;
         /* Both spans are checked (not prepared, as movie_row says), then the rows compared byte for
@@ -1244,11 +1249,27 @@ int sr_movie_find_copy(uint32_t addr, uint32_t stride, uint32_t fmt, uint32_t ma
         if (y != n->height) continue;
 #endif
         if (!movie_note_unchanged(n)) continue;
-        best = n;
+        /* Identical copies with different cues cannot be told apart. */
+        if (best && best->caption != n->caption) ambiguous = 1;
+        if (!best || best->seq < n->seq) best = n;
     }
     if (!best) return 0;
     if (out) *out = *best;
+    if (out && ambiguous) out->caption = 0;
     return 1;
+}
+
+/* CPU scanout, including a picture letterboxed inside the framebuffer. */
+uint64_t sr_movie_frame_caption(uint32_t addr, uint32_t stride, uint32_t fmt) {
+    SrMoviePicture pic;
+    if (!ace_captions_on() || !stride || stride > 1024u || fmt > 3u ||
+        sr_guest_span_hits_swizzled_vram_mirror(addr, 1u)) return 0;
+    const uint32_t lo = sr_vram_cpu_address(addr);
+    if (sr_movie_find_pixel(lo, stride, fmt, &pic, NULL, NULL) ||
+        sr_movie_find_in(lo, lo + stride * movie_bpp(fmt) * 272u, stride, fmt, 0, &pic) ||
+        sr_movie_find_copy(lo, stride, fmt, 480u, 272u, &pic))
+        return pic.caption;
+    return 0;
 }
 
 int sr_movie_find_in(uint32_t lo, uint32_t hi, uint32_t stride, uint32_t fmt, uint64_t after,
@@ -4226,12 +4247,18 @@ typedef GeVtx Vtx;
  * which draw nothing (read_pos_one). Only triangles were measured. */
 static int through_points_drawn(void) { return ((ge.vtype >> 7) & 3u) != 1u; }
 
+/* Texture off during a textured continuation leaves the last coordinate in use (#5776). */
+static struct { int held, proj; float u, v, q; } s_prim_uv;
+
 static void load_vtx(uint32_t addr, const VFmt *vf, Vtx *o) {
     vtx_linear_begin(addr, vf);
     float pz; read_pos(addr, vf, &o->x, &o->y, &pz);
     o->z = pz; o->rw = 1.0f; o->fog = 1.0f;
     o->proj = 0; o->rq = 1.0f; o->highlight = 0u;
-    read_tc(addr, vf, &o->u, &o->v);
+    if (s_prim_uv.held) {
+        o->u = s_prim_uv.u; o->v = s_prim_uv.v;
+        if (s_prim_uv.proj) ge_tex_divide(1, s_prim_uv.q, ge.tex_w, ge.tex_h, &o->u, &o->v);
+    } else read_tc(addr, vf, &o->u, &o->v);
     read_color(addr, vf, &o->r, &o->g, &o->b, &o->a);
     vtx_linear_end();
     if (s_primitive_profile_counting) {
@@ -4257,7 +4284,7 @@ static void primitive_profile_begin_vertex(void) {
         int phase = primitive_profile_claim_vertex();
         s_primitive_profile_pending_phase = phase;
         s_primitive_profile_pending_started =
-            phase == GE_PRIM_PROFILE_VERTEX_FETCH_DECODE ? SDL_GetTicksNS() : 0;
+            phase == GE_PRIM_PROFILE_VERTEX_FETCH_DECODE ? SR_HOST_CLOCK() : 0;
     }
 }
 
@@ -5785,7 +5812,7 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
     o->nf = 0;
     int profile_phase = s_primitive_profile_current_phase;
     uint64_t transform_started = profile_phase == GE_PRIM_PROFILE_TRANSFORM
-        ? SDL_GetTicksNS() : 0;
+        ? SR_HOST_CLOCK() : 0;
     float mx=m->x, my=m->y, mz=m->z;
 
     /* World transform (model -> world) */
@@ -5830,7 +5857,10 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
     o->q = 1.0f;
     o->proj = 0;
     uint32_t tmm = ge.tex_map_mode & 3;
-    if (tmm == 1) {
+    if (s_prim_uv.held) {
+        u = s_prim_uv.u; fv = s_prim_uv.v;
+        o->q = s_prim_uv.q; o->proj = s_prim_uv.proj;
+    } else if (tmm == 1) {
         float sx, sy, sz2;
         switch ((ge.tex_map_mode >> 8) & 3) {
         case 0:  sx = mx; sy = my; sz2 = mz; break;
@@ -5902,7 +5932,7 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
 
     if (ge.lighting_enable && !ge_env_nolight()) {
         uint64_t lighting_started = profile_phase == GE_PRIM_PROFILE_LIGHTING
-            ? SDL_GetTicksNS() : 0;
+            ? SR_HOST_CLOCK() : 0;
         float nx=m->nx, ny=m->ny, nz=m->nz;
         float wnx, wny, wnz;
         mat33_mul(ge.world, nx, ny, nz, &wnx, &wny, &wnz);
@@ -7042,15 +7072,15 @@ static void wide_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         }
         return;
     }
-    const int rows = ya <= 0 && yb >= 272;
-    if (w && (ge.clear || (!ge.tex_enable && rows && xa <= 0 && xb >= 480))) {
+    const int full_height = ya <= 0 && yb >= 272 && ge.scis_y1 <= 0 && ge.scis_y2 >= 271;
+    if (w && (ge.clear || (!ge.tex_enable && full_height && xa <= 0 && xb >= 480))) {
         s_wide_run.open = 0;
         if (xa <= 0) wide_stretch(w, p0, p1, 0);
         if (xb >= 480) wide_stretch(w, p0, p1, 1);
         return;
     }
     w = wide_slot_for(ge_fb_addr());
-    if (w && rows && ge.scis_y1 <= 0 && ge.scis_y2 >= 271 && (ge.clear || !ge.tex_enable))
+    if (w && full_height && (ge.clear || !ge.tex_enable))
         wide_strip(w, p0, p1, xa, xb);
     else
         s_wide_run.open = 0;
@@ -8405,30 +8435,22 @@ typedef struct {
  * gpu/primitives/continue (every type, in through and transform mode, with VADDR sent again and with
  * VADDR left to go on; #5672).
  *
- * The vertices are kept transformed: a state change before the type 7 reaches its new vertices only.
- * Measured on a PSP-3000 (6.61, #5776): the world and view matrix, the viewport centre, the offset, the
- * texture scale, the vertex format and the end of the list. It also goes on from transform to through
- * mode and back as if nothing had changed, and a strip that began flat stays flat.
+ * Measured on a PSP-3000 (6.61, #5776). Even across lists and changes of vertex format or through
+ * mode, kept vertices retain their position, lit colour, fog factor and texture coordinates.
+ * Shading, fog enable and texture enable stay as the primitive began. Fog colour, texture address
+ * and texture size apply to the whole new part.
  *
- * Not measured:
- * - the other matrices, the viewport scale and the texture offset and map mode follow the same rule;
- * - a light, material or fog command: the kept vertex has its colour and fog already (prim_resume says so);
- * - a texture size: a kept transform-mode coordinate is a fraction of the new size, as a new one is;
- * - a strip that began smooth takes flat shading from the state at the type 7;
- * - a type 7 before any PRIM, or in through mode after a vertex with no place on the screen: not drawn. */
+ * Not measured: a change of viewport scale, or a type 7 before any PRIM or in through mode after a
+ * vertex with no place on the screen, which draws nothing. */
 static struct {
     int type;                      /* 0 to 6, or -1 before the first PRIM */
     int n, odd;
-    int flat;                      /* the primitive began with flat shading */
+    int flat, fog_enable, tex_enable;   /* how the primitive began */
     PrimKept v[2];
     /* The state the vertices were kept under. */
     uint32_t viewport_raw[6], offsetx, offsety;
     int tex_w, tex_h;
-    int fog_enable;
-    float fog[2];
-    uint32_t light_serial;
 } s_prim_tail = { .type = -1 };
-static uint32_t s_prim_light_serial;   /* bumped by every light and material command */
 
 /* The two vertices a strip or fan of this PRIM would leave, as its loop transformed them. */
 static struct { int n; CVtx clip[2]; Vtx vtx[2]; } s_prim_last;
@@ -8473,9 +8495,8 @@ static int prim_resume(DrawPrimCtx *c) {
     const int moved = memcmp(s_prim_tail.viewport_raw, ge.viewport_raw, sizeof s_prim_tail.viewport_raw) != 0 ||
                       s_prim_tail.offsetx != ge.offsetx || s_prim_tail.offsety != ge.offsety;
     const int resized = s_prim_tail.tex_w != ge.tex_w || s_prim_tail.tex_h != ge.tex_h;
-    const float fog[2] = { ge.fog_end, ge.fog_slope };
-    const int relit = s_prim_tail.light_serial != s_prim_light_serial || s_prim_tail.fog_enable != ge.fog_enable ||
-                      memcmp(s_prim_tail.fog, fog, sizeof fog) != 0;
+    if (s_prim_tail.n && memcmp(s_prim_tail.viewport_raw, ge.viewport_raw, 3 * sizeof ge.viewport_raw[0]))
+        prim_resume_note(4u, "viewport scale changed (not measured), keeping the earlier screen positions");
     for (int i = 0; i < s_prim_tail.n; i++) {
         PrimKept *k = &c->pend[i];
         *k = s_prim_tail.v[i];
@@ -8493,9 +8514,6 @@ static int prim_resume(DrawPrimCtx *c) {
             k->clip.u *= ru; k->screen.u *= ru;
             k->clip.v *= rv; k->screen.v *= rv;
         }
-        if (relit || resized)
-            prim_resume_note(4u, "a light, material, fog or texture size command came between, which is not measured; "
-                                 "the earlier vertices keep their colour, their fog and their place in the texture");
     }
     c->type = s_prim_tail.type;
     c->npend = s_prim_tail.n;
@@ -8579,9 +8597,6 @@ static void prim_keep_tail(const DrawPrimCtx *c) {
     memcpy(s_prim_tail.viewport_raw, ge.viewport_raw, sizeof s_prim_tail.viewport_raw);
     s_prim_tail.offsetx = ge.offsetx; s_prim_tail.offsety = ge.offsety;
     s_prim_tail.tex_w = ge.tex_w; s_prim_tail.tex_h = ge.tex_h;
-    s_prim_tail.fog_enable = ge.fog_enable;
-    s_prim_tail.fog[0] = ge.fog_end; s_prim_tail.fog[1] = ge.fog_slope;
-    s_prim_tail.light_serial = s_prim_light_serial;
 }
 
 /* The profiles count every vertex use of a draw as a decode (primitive_profile_note_draw,
@@ -8726,7 +8741,7 @@ static void draw_prim_through(const DrawPrimCtx *cx) {
                 s_prim_last.vtx[0] = type == 5 ? a : b;
                 s_prim_last.vtx[1] = c;
             }
-            uint64_t assembly_started = tri_profile_slot == 1 ? SDL_GetTicksNS() : 0;
+            uint64_t assembly_started = tri_profile_slot == 1 ? SR_HOST_CLOCK() : 0;
             /* Same submission-order culling as transform mode (the GE culls in through
              * mode too); strips alternate, provoking vertex stays last. */
             if (ge.cull_enable && !ge.clear) {
@@ -9034,7 +9049,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
             s_prim_last.clip[1] = cv[2];
         }
 
-        uint64_t acceptance_started = tri_profile_slot == 0 ? SDL_GetTicksNS() : 0;
+        uint64_t acceptance_started = tri_profile_slot == 0 ? SR_HOST_CLOCK() : 0;
 
         /* Culling via submission order (PPSSPP TransformUnit::SendTriangle): the
          * rasterizer keeps only positive-winding triangles, so cull mode 0 (CW front)
@@ -9133,7 +9148,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
 
         if (dec == D_DRAW) {
             Vtx a, b, c;
-            uint64_t assembly_started = tri_profile_slot == 1 ? SDL_GetTicksNS() : 0;
+            uint64_t assembly_started = tri_profile_slot == 1 ? SR_HOST_CLOCK() : 0;
 #ifdef SR_GE_FRONTEND_PROFILE
             primitive_profile_note_assembly();
 #endif
@@ -9152,7 +9167,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
                  * the rest of the fan still draws. */
                 Vtx p[4];
                 int bad[4];
-                uint64_t assembly_started = tri_profile_slot == 1 ? SDL_GetTicksNS() : 0;
+                uint64_t assembly_started = tri_profile_slot == 1 ? SR_HOST_CLOCK() : 0;
 #ifdef SR_GE_FRONTEND_PROFILE
                 primitive_profile_note_assembly();
 #endif
@@ -9306,9 +9321,22 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
     const int resumed = prim_resume(&c);     /* type 7: the type and the vertices it goes on with */
     const int type = c.type;
     const VFmt vf = c.vf;
-    const int gouraud = ge.shade_gouraud;
-    if (op_type != 7) s_prim_tail.flat = !gouraud;
-    else if (resumed && s_prim_tail.flat) ge.shade_gouraud = 0;   /* restored below, as ge_imm_draw does */
+    const int gouraud = ge.shade_gouraud, fog = ge.fog_enable, tex = ge.tex_enable;
+    if (op_type != 7) {
+        s_prim_tail.flat = !gouraud;
+        s_prim_tail.fog_enable = fog;
+        s_prim_tail.tex_enable = tex;
+    } else if (resumed) {
+        ge.shade_gouraud = !s_prim_tail.flat;
+        ge.fog_enable = s_prim_tail.fog_enable;
+        ge.tex_enable = s_prim_tail.tex_enable;
+        if (ge.tex_enable && !tex && c.npend) {
+            const CVtx *last = &c.pend[c.npend - 1].clip;
+            s_prim_uv.held = 1;
+            s_prim_uv.u = last->u; s_prim_uv.v = last->v;
+            s_prim_uv.q = last->q; s_prim_uv.proj = last->proj;
+        }
+    }
     draw_prim_note_profile(type, c.total);
     primitive_profile_note_draw(type, c.total, &vf);
     draw_prim_count_list(type, count, c.total, &vf);
@@ -9358,7 +9386,10 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
     if (vf.through) draw_prim_through(&c);
     else draw_prim_transform(&c);
     if (resumed) prim_keep_tail(&c);
+    s_prim_uv.held = 0;
     ge.shade_gouraud = gouraud;
+    ge.fog_enable = fog;
+    ge.tex_enable = tex;
 }
 
 /* Immediate-mode vertex submission (GE commands 0xF0-0xF9). These commands are
@@ -9698,7 +9729,7 @@ uint32_t ge_run_list(uint32_t addr, int resume) {
     }
     s_ge_ms_acc += wall_ms() - t0;
     if (s_cpu_profile) {
-        uint64_t total = SDL_GetTicksNS() - profile_started;
+        uint64_t total = SR_HOST_CLOCK() - profile_started;
         uint64_t nested_after = 0;
         nested_after = s_cpu_profile_stats.phase[GE_CPU_PRIMITIVE].ns +
                        s_cpu_profile_stats.phase[GE_CPU_BLOCK_TRANSFER].ns +
@@ -10234,10 +10265,7 @@ static int ge_cmd_blend_transfer(uint32_t cmd, uint32_t data) {
 static int ge_exec_state_cmd(uint32_t cmd, uint32_t data, uint32_t addr) {
     if (ge_cmd_pipeline_state(cmd, data, addr)) return 1;
     if (ge_cmd_matrices_viewport(cmd, data)) return 1;
-    if (ge_cmd_lighting(cmd, data)) {
-        if (cmd != GE_SHADEMODE) s_prim_light_serial++;
-        return 1;
-    }
+    if (ge_cmd_lighting(cmd, data)) return 1;
     return ge_cmd_texture(cmd, data) ||
            ge_cmd_blend_transfer(cmd, data);
 }
@@ -10327,57 +10355,50 @@ static int ge_signal_fail(const char *name, uint32_t signal_pc, const char *why)
  * A JUMP or CALL to an address that is not word-aligned or not readable, a CALL with the
  * list's stack full and a RET with it empty return -1 with the fault recorded: the GE
  * driver reports each, and stops the game on an SDK 2.00 or later title, so the list stops
- * at the SIGNAL. The handler behaviours HANDLER_SUSPEND and HANDLER_CONTINUE (0x01, 0x02)
- * call the list's signal callback (g_ge_signal_handler). With one, the call is queued for the
- * caller (ge_take_signal_dispatches) with the SIGNAL's 16-bit argument and the address after
- * the END. HANDLER_SUSPEND returns 2: the run stops at the word after the END, so the list
- * waits there while the handler runs and resumes after it returns (PSP-GE-SIGNAL-001 b01,
- * CAPTURED, not accepted: only the marker before the SIGNAL had run when the handler ran).
- * HANDLER_CONTINUE returns 0 and the list runs on; its handler runs when the run returns, before
- * the list's finish callback (b02 and b02-block, CAPTURED: the marker after the SIGNAL had run
- * at the handler's entry, and the finish callback came after the handler returned; PSP-GE-
- * TIMING-001 c4, MEASURED: the list continues). A CONTINUE that fills the queue returns 2 as
- * well, a bound of this runtime's. With no signal callback they return 0 after a
- * once-per-behaviour note and the list runs on after the END, as PSP-GE-SIGNAL-001 b01-nocb
- * and b02-nocb (CAPTURED, not accepted) showed both completing without a sceGeContinue. Every
- * other behaviour returns -1 with a named fault: HANDLER_PAUSE (0x03) parks the list until
- * sceGeContinue, with or without a handler (b03-nocb), which is not modelled, and the
- * undefined 0x00 and 0x04 left the GE busy in the same capture. */
+ * at the SIGNAL. PSP-GE-SIGNAL-002: SUSPEND stops after this END,
+ * CONTINUE before the next SIGNAL, FINISH or END. PAUSE and SYNC act at the next
+ * FINISH's END, even if this run ends at a stall first. */
 static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, uint32_t *next) {
     static const char *const names[] = {"JUMP", "CALL", "RET", "RJUMP", "RCALL", "OJUMP", "OCALL"};
-    static const char *const handlers[] = {"HANDLER_SUSPEND", "HANDLER_CONTINUE", "HANDLER_PAUSE"};
+    static const char *const handlers[] = {"HANDLER_SUSPEND", "HANDLER_CONTINUE"};
     const unsigned behavior = (signal_op >> 16) & 0xFFu;
     const uint32_t signal_pc = addr - 8u;
     if (behavior < 0x10u || behavior > 0x16u) {
-        const int handler = behavior >= 0x01u && behavior <= 0x03u;
-        if (behavior != 0x03u && handler && g_ge_signal_handler != 0u) {
+        if (behavior == 0x03u || behavior == 0x08u) {
+            if (g_ge_signal_state.pending)
+                return ge_signal_fail("PAUSE/SYNC", signal_pc, "another request before FINISH");
+            g_ge_signal_state.pending = signal_op;
+            return 0;
+        }
+        const int handler = behavior == 0x01u || behavior == 0x02u;
+        if (handler && g_ge_signal_handler != 0u) {
             if (s_ge_signal_dispatch_count >= GE_SIGNAL_DISPATCH_MAX)   /* never: a full queue stops */
                 return ge_signal_fail(handlers[behavior - 1u], signal_pc, "signal dispatch queue full");
             GeSignalDispatch *d = &s_ge_signal_dispatch[s_ge_signal_dispatch_count++];
             d->id = signal_op & 0xFFFFu;
             d->behaviour = behavior;
             d->after_end = addr;
-            if (behavior == 0x01u || s_ge_signal_dispatch_count == GE_SIGNAL_DISPATCH_MAX) {
+            if (behavior == 0x01u) {
                 s_ge_signal_suspended = 1;
                 return 2;
             }
             return 0;
         }
-        if (behavior != 0x03u && handler && g_ge_signal_handler == 0u) {
+        if (handler) {
             static unsigned char reported[3];
             if (!reported[behavior]) {
                 reported[behavior] = 1;
                 fprintf(stderr, "GE: SIGNAL %s at 0x%08" PRIx32 " with no signal callback runs on "
-                        "after its END (PSP-GE-SIGNAL-001 b0%u-nocb, CAPTURED, not accepted) "
-                        "[reported once]\n", handlers[behavior - 1u], signal_pc, behavior);
+                        "after its END (PSP-GE-SIGNAL-002) [reported once]\n",
+                        handlers[behavior - 1u], signal_pc);
             }
             return 0;
         }
         char other[24];
         snprintf(other, sizeof other, "behaviour 0x%02x", behavior);
-        const char *why = !handler ? "this SIGNAL behaviour is not modelled"
-                                   : "the pause until sceGeContinue is not modelled";
-        return ge_signal_fail(handler ? handlers[behavior - 1u] : other, signal_pc, why);
+        g_ge_signal_state.standing = behavior == 0x00u || behavior == 0x04u;
+        return ge_signal_fail(other, signal_pc, g_ge_signal_state.standing ?
+                              "list stays busy until reset" : "this SIGNAL behaviour is not modelled");
     }
     const char *name = names[behavior - 0x10u];
     if (behavior == 0x12u) {
@@ -10638,6 +10659,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
         s_sig_sp = 0;
         s_hw_floor = 0;
         s_stalled_signal = 0;
+        g_ge_signal_state = (GeSignalState){0};
         s_ge_signal_fault[0] = '\0';
         s_ge_signal_dispatch_count = 0u;
         s_ge_signal_suspended = 0;
@@ -10690,6 +10712,12 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
             return addr;
         }
         uint32_t op=ge_list_word(&lw, addr);
+        if (s_ge_signal_dispatch_count &&
+            ((op >> 24) == GE_SIGNAL || (op >> 24) == GE_FINISH || (op >> 24) == GE_END)) {
+            s_ge_signal_suspended = (op >> 24) == GE_SIGNAL ? 1 : GE_SIGNAL_BEFORE_FINISH;
+            ge_run_close(sig, prims);
+            return addr;
+        }
         /* A draw observer may stop the run before a draw command: nothing of it has run. */
         if (s_draw_observer && ge_draw_observed(op, addr, list_addr)) return addr;
         addr+=4;
@@ -10766,6 +10794,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
             case GE_FINISH:
                 s_ge_run_tail_words++;   /* FINISH and the END after it are part of T0 */
                 s_ge_finish_id = data & 0xFFFFu;
+                g_ge_signal_state.finish_seen = g_ge_signal_state.pending != 0;
                 if (flight_ge_enabled)
                     sr_flight_record(SR_FLIGHT_CLASS_GE, SR_FLIGHT_KIND_GE_FINISH_COMMAND,
                                      list_addr, addr - 4u, data, 0u);
@@ -10788,6 +10817,26 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
                     if (flow > 0) addr = signal_next;
                     break;
                 }
+                if (g_ge_signal_state.pending) {
+                    const uint32_t signal = g_ge_signal_state.pending;
+                    if (!g_ge_signal_state.finish_seen) {
+                        ge_list_fail(list_addr, addr - 4u, "SIGNAL PAUSE/SYNC reached END without FINISH");
+                        ge_run_close(sig, prims);
+                        return addr - 4u;
+                    }
+                    g_ge_signal_state.pending = 0;
+                    g_ge_signal_state.finish_seen = 0;
+                    s_ge_finish_id = 0;
+                    s_ge_run_tail_words++;
+                    if (((signal >> 16) & 0xffu) == 0x08u) break;
+                    /* Even a NULL handler leaves a pause for the queue to honour. */
+                    s_ge_signal_dispatch[0] = (GeSignalDispatch){signal & 0xffffu, 0x03u, addr};
+                    s_ge_signal_dispatch_count = 1;
+                    s_ge_signal_suspended = 1;
+                    ge_run_close(sig, prims);
+                    return addr;
+                }
+                g_ge_signal_state.after_end = addr;
                 ge_list_end(list_addr, sig, prims, s_list_prims + prims, snap, start_nz);
                 s_list_sig = 0;
                 s_list_prims = 0;
