@@ -66,16 +66,34 @@
     "name": "sceHttpSetResolveRetry",
     "status": "partial"
   },
+  "0x0425b986": {
+    "classification": "controlled_unsupported",
+    "handler": "h_JpegUnknown",
+    "name": "sceJpegDecompressAllImage",
+    "status": "controlled_unsupported"
+  },
   "0x0498fb3c": {
     "classification": "dedicated",
     "handler": "h_RtcFormatRFC3339",
     "name": "sceRtcFormatRFC3339",
     "status": "partial"
   },
+  "0x04b5ae02": {
+    "classification": "dedicated",
+    "handler": "h_JpegCsc",
+    "name": "sceJpegMJpegCsc",
+    "status": "partial"
+  },
   "0x04b7766e": {
     "classification": "dedicated",
     "handler": "h_PowerRegisterCallback",
     "name": "scePowerRegisterCallback",
+    "status": "partial"
+  },
+  "0x04b93cef": {
+    "classification": "dedicated",
+    "handler": "h_JpegDecode",
+    "name": "sceJpegDecodeMJpeg",
     "status": "partial"
   },
   "0x0530be4e": {
@@ -689,6 +707,12 @@
     "name": "sceHttpGetNetworkPspError",
     "refusal_error": "0x80010086",
     "status": "controlled_unsupported"
+  },
+  "0x227662d7": {
+    "classification": "dedicated",
+    "handler": "h_JpegDecode",
+    "name": "sceJpegDecodeMJpegYCbCrSuccessively",
+    "status": "partial"
   },
   "0x231fc6b7": {
     "classification": "dedicated",
@@ -1532,6 +1556,12 @@
     "name": "sceFontSetResolution",
     "status": "partial"
   },
+  "0x48b602b7": {
+    "classification": "dedicated",
+    "handler": "h_JpegDeleteMJpeg",
+    "name": "sceJpegDeleteMJpeg",
+    "status": "complete"
+  },
   "0x4928bd96": {
     "classification": "dedicated",
     "handler": "h_MsgDialogAbort",
@@ -2050,6 +2080,12 @@
     "name": "sceAudioOutput2GetRestSample",
     "status": "partial"
   },
+  "0x64b6f978": {
+    "classification": "dedicated",
+    "handler": "h_JpegDecode",
+    "name": "sceJpegDecodeMJpegSuccessively",
+    "status": "partial"
+  },
   "0x64d4540e": {
     "classification": "fake_success",
     "handler": "h_ReferProfilerNull",
@@ -2084,6 +2120,12 @@
     "classification": "dedicated",
     "handler": "h_MsgDialogShutdown",
     "name": "sceUtilityMsgDialogShutdownStart",
+    "status": "partial"
+  },
+  "0x67f0ed84": {
+    "classification": "dedicated",
+    "handler": "h_JpegCsc",
+    "name": "sceJpegCsc",
     "status": "partial"
   },
   "0x67f17ed7": {
@@ -2484,6 +2526,12 @@
     "name": "sceRtcSetAlarmTick",
     "status": "partial"
   },
+  "0x7d2f3d7f": {
+    "classification": "dedicated",
+    "handler": "h_JpegFinishMJpeg",
+    "name": "sceJpegFinishMJpeg",
+    "status": "complete"
+  },
   "0x7db31251": {
     "classification": "dedicated",
     "handler": "h_AtracAddStreamData",
@@ -2835,6 +2883,12 @@
     "name": "scePowerGetBatteryLifeTime",
     "status": "partial"
   },
+  "0x8f2bb012": {
+    "classification": "dedicated",
+    "handler": "h_JpegDecode",
+    "name": "sceJpegGetOutputInfo",
+    "status": "partial"
+  },
   "0x8f2df740": {
     "classification": "dedicated",
     "handler": "h_StopUnloadSelfModuleWithStatus",
@@ -2893,6 +2947,12 @@
     "classification": "dedicated",
     "handler": "h_NetDialogUpdate",
     "name": "sceUtilityNetconfUpdate",
+    "status": "partial"
+  },
+  "0x91eed83c": {
+    "classification": "dedicated",
+    "handler": "h_JpegDecode",
+    "name": "sceJpegDecodeMJpegYCbCr",
     "status": "partial"
   },
   "0x920f104a": {
@@ -3066,6 +3126,12 @@
     "name": "sceHttpCreateTemplate",
     "status": "partial"
   },
+  "0x9b36444c": {
+    "classification": "controlled_unsupported",
+    "handler": "h_JpegUnknown",
+    "name": "sceJpeg_9B36444C",
+    "status": "controlled_unsupported"
+  },
   "0x9b71a274": {
     "classification": "dedicated",
     "handler": "h_PsmfDelete",
@@ -3107,6 +3173,12 @@
     "handler": "h_AudiocodecCheckNeedMem",
     "name": "sceAudiocodecCheckNeedMem",
     "status": "partial"
+  },
+  "0x9d47469c": {
+    "classification": "dedicated",
+    "handler": "h_JpegCreateMJpeg",
+    "name": "sceJpegCreateMJpeg",
+    "status": "complete"
   },
   "0x9d689e13": {
     "classification": "dedicated",
@@ -3174,6 +3246,12 @@
     "name": "sceNetAdhocGameModeDeleteMaster",
     "refusal_error": "0x80010086",
     "status": "controlled_unsupported"
+  },
+  "0xa06a75c4": {
+    "classification": "dedicated",
+    "handler": "h_JpegCsc",
+    "name": "sceJpegMJpegCscWithColorOption",
+    "status": "partial"
   },
   "0xa089eca4": {
     "classification": "dedicated",
@@ -3423,6 +3501,12 @@
     "handler": "h_NetAdhocPdpSend",
     "name": "sceNetAdhocPdpSend",
     "status": "partial"
+  },
+  "0xac9e70e6": {
+    "classification": "dedicated",
+    "handler": "h_JpegInitMJpeg",
+    "name": "sceJpegInitMJpeg",
+    "status": "complete"
   },
   "0xace946e8": {
     "classification": "dedicated",
@@ -4887,11 +4971,10 @@
     "status": "partial"
   },
   "0xf9275d98": {
-    "classification": "controlled_unsupported",
-    "handler": "h_ControlledUnsupported",
+    "classification": "dedicated",
+    "handler": "h_LoadModuleBufferUsbWlan",
     "name": "sceKernelLoadModuleBufferUsbWlan",
-    "refusal_error": "0x80020002",
-    "status": "controlled_unsupported"
+    "status": "partial"
   },
   "0xf983b186": {
     "classification": "dedicated",

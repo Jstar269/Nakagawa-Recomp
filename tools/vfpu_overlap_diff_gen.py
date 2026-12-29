@@ -335,6 +335,8 @@ def build_cases() -> tuple[list[tuple[int, str, int]], int, tuple[int, int]]:
         (_vv2_word(7, 4, 4, 0), "vone-q-masked", 4),
         (_vv2_word(3, 4, 2, 0), "vidt-q-lane2", 4),
         (0xF3A405A4, "vrot-p-transposed-sine-alias", 2),
+        (0xF3A00020, "vrot-s-beside-the-angle", 1),
+        (0xF3A02121, "vrot-s-on-the-angle", 1),
         (0xD03D8883, "vi2c-q-byte-order", 4),
         (0xD03E8884, "vi2us-q-clamp", 4),
         (0xD03F8884, "vi2s-q-two-words", 4),

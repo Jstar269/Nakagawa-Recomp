@@ -1499,13 +1499,13 @@ _WINDOWS_GROUP_TIMEOUTS = {
     "smoke-ladder-fuzz": 75,
     "player": 60,
     "homebrew": 85,
-    "routes": 50,
+    "routes": 85,
     "cosim": 35,
     "selftests": 45,
 }
 #: Minutes a group's limit holds beyond its parts' 25 and their steps' own limits (#4694): about
 #: twice the group's slowest successful hosted run, so a slow runner does not cancel it.
-_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 35, "routes": 25, "cosim": 10}
+_WINDOWS_GROUP_EXTRA_LIMIT = {"player": 35, "routes": 60, "cosim": 10}
 
 #: Every step each Windows part runs, in the workflow's order (#3166). A step outside
 #: _WINDOWS_EVERY_PART and _WINDOWS_MAIN_SAVE runs in exactly the one part listed here.

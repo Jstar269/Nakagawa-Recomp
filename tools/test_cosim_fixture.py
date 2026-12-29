@@ -397,8 +397,8 @@ class FixtureLayoutTests(unittest.TestCase):
         Anything else without a defined exit has no synchronization point in
         either lane.
         """
-        register_tail = {"jrtail", "jrlowtail", "xtail", "xsibtail"}
-        jump_tail = {"xtailmid", "jthunk", "xsibmid", "rs_tail"}
+        register_tail = {"jrtail", "jrlowtail", "xtail", "xsibtail", "rs_jump", "rs_leap", "rs_dive", "rs_skip", "rs_deep"}
+        jump_tail = {"xtailmid", "jthunk", "xsibmid", "rs_tail", "rs_frame", "rs_hop"}
         for name, (_offset, words) in self.layout.items():
             if name in cosim.NON_PROGRAM_CELLS or name in cosim.AOT_ORACLE_ONLY_CELLS:
                 continue
@@ -455,6 +455,40 @@ class FixtureLayoutTests(unittest.TestCase):
         and the two lanes would stop at different things.
         """
         self.assertIn("ret", cosim.UNDISCOVERED_CELLS)
+
+    def test_a_body_entered_by_a_direct_jump_sets_no_loop_counter_in_its_first_word(self):
+        """The `wrong-jump-target` mutant lands every `j` and `jal` one word late.
+
+        A loop whose counter only that word sets would start from the seeded register and
+        run about 2.8 billion times: the campaign would time out instead of locating the
+        divergence, and a timeout is not a kill.
+        """
+        head = 4 * len(cosim.entry_words(self.layout))
+        direct = {(word & 0x03FFFFFF) << 2
+                  for index, (word,) in enumerate(struct.iter_unpack("<I", self.text))
+                  if 4 * index >= head and (word >> 26) in (0x02, 0x03)}
+        looped = []
+        for name, (offset, words) in self.layout.items():
+            counters = set()
+            for index, word in enumerate(words):
+                # beq, bne, blez and bgtz with their likely forms.
+                if (word >> 26) in (4, 5, 6, 7, 20, 21, 22, 23) and branch_target_index(index, word) <= index:
+                    counters |= {(word >> 21) & 31, (word >> 16) & 31}
+            if offset not in direct or not counters:
+                continue
+            looped.append(name)
+            first = words[0]
+            # An R-type word writes rd, an immediate one and a load rt; one that reads the register
+            # it writes (a counter's own step) sets nothing.
+            sources = {(first >> 21) & 31}
+            sets = (first >> 16) & 31 if 8 <= first >> 26 <= 15 or 32 <= first >> 26 <= 38 else 0
+            if first >> 26 == 0:
+                sources.add((first >> 16) & 31)
+                sets = (first >> 11) & 31
+            self.assertFalse(sets and sets in counters and sets not in sources,
+                             f"cell {name} sets its loop counter in its first word")
+        self.assertIn("rs_unframe", looped)
+        self.assertIn("rs_inner", looped)
 
     def test_r0_cell_does_not_end_with_an_instruction_that_writes_r0(self):
         """Regression for a defect the mutation campaign found.

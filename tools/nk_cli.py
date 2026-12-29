@@ -191,9 +191,9 @@ def _write_rgba_png(path: Path, width: int, height: int, rgba: bytes) -> None:
 
 
 def _build_vram_decoder(temp_dir: Path) -> Path:
-    compiler = shutil.which("gcc")
+    compiler = shutil.which("gcc") or (shutil.which("clang") if sys.platform == "darwin" else None)
     if compiler is None:
-        raise ValueError("vram decoder requires GCC on PATH (UCRT64 GCC on Windows)")
+        raise ValueError("vram decoder requires GCC on PATH (UCRT64 GCC on Windows, clang/gcc on macOS)")
     sources = [ROOT / "src" / "rt" / "ge.c", ROOT / "src" / "rt" / "ge_vram_cli.c"]
     # One unit for the whole program, so the compiler itself drops the parts of ge.c that call what
     # this program lacks. The build tools in a release have no link-time optimiser to do it (#5987).
@@ -2222,7 +2222,11 @@ def _android_sdl3_from_apk(apk: Path, user_root: Path) -> Path:
 
 # Where a Linux or macOS distribution puts SDL3's development headers.
 _SYSTEM_INCLUDE_DIRS: tuple[Path, ...] = (
-    () if os.name == "nt" else (Path("/usr/local/include"), Path("/usr/include"))
+    ()
+    if os.name == "nt"
+    else (Path("/opt/homebrew/include"), Path("/usr/local/include"), Path("/usr/include"))
+    if sys.platform == "darwin"
+    else (Path("/usr/local/include"), Path("/usr/include"))
 )
 
 
@@ -2945,7 +2949,12 @@ def _current_package_cache_key(
         analyzer_sha256=package_cache.analyzer_sources_sha256(ROOT),
         codegen_sha256=package_cache.sha256_file(ROOT / "tools" / "codegen.py"),
         compiler=package_cache.compiler_identity(
-            environment.get("CC", "gcc"), repository_root=ROOT, environment=environment
+            environment.get(
+                "CC",
+                ("gcc" if shutil.which("gcc") else "clang") if sys.platform == "darwin" else "gcc",
+            ),
+            repository_root=ROOT,
+            environment=environment,
         ),
         target=package_cache.compiler_target(environment, repository_root=ROOT),
         runtime_source_digest=package_cache.source_tree_digest(ROOT),
@@ -5712,12 +5721,8 @@ def _run_n3ds_export(st: Any) -> int:
     title_manifest.write_text_if_changed(title_file, title_manifest.canonical_json(manifest) + "\n")
 
     environment = n3ds_export.child_environment(toolchain, build_environment)
-    make_name = "mingw32-make" if _windows_host() else "make"
     # The project's own make, looked up before devkitPro's tools go on the child's path.
-    make = shutil.which(make_name, path=build_environment.get("PATH"))
-    if make is None:
-        raise title_codegen_plan.PackageRouteError(
-            "PACKAGE_TOOLCHAIN_MISSING", f"{make_name} is not available on PATH")
+    make = title_codegen_plan.find_make(path=build_environment.get("PATH"))
     plan = title_codegen_plan.package_build_plan(
         cpu_count=os.process_cpu_count(),
         available_bytes=title_codegen_plan.available_physical_memory(),
@@ -8028,7 +8033,8 @@ def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
 
     ``renew`` is for a route that builds: copies decrypted from another disc with the same ID
     are made again from this one (#5583). One that can't be replaced raises
-    ``StaleDecryptedCopyError``, so the build never uses it.
+    ``StaleDecryptedCopyError``, so the build never uses it. Without it (``inspect``) such a copy
+    stays, and a program is named, because what follows describes the other disc's (#6207).
 
     The copies belong to every dump with this disc ID, and a build reads them while it holds
     the title's build lock. So they are renewed and written only under that lock: the build's
@@ -8082,6 +8088,17 @@ def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
                      if kept else "")
         say(f"The disc check decrypted {len(rows) - len(refused) - kept} of {len(rows)} "
             f"encrypted file(s) on this disc{kept_text}.")
+    if not renew:
+        # A disc whose own program is plain has no row above, and the copy still goes first.
+        try:
+            decrypt_tool.renew_decrypted_copies(iso_path, user_root, disc_id, check_only=True)
+        except decrypt_tool.OtherDiscCopyError as exc:
+            # The program is compared first, so here it is this disc's own when a module is named.
+            if exc.name == "EBOOT.elf":
+                say("A file kept there was decrypted from another disc image with this disc ID, so what "
+                    "follows describes that image's program. Building from this image decrypts its own.")
+        except decrypt_tool.StaleDecryptedCopyError as exc:
+            say(str(exc))
 
 
 def _bringup_inspect(st, locks=None):

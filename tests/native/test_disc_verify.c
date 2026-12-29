@@ -824,6 +824,9 @@ static void test_hash_file(void) {
     CHECK(strcmp(digest.sha1, hex) == 0);
     CHECK(strcmp(digest.crc32, crc) == 0);
     CHECK(digest.size_bytes == size);
+#if defined(_WIN32) || defined(__linux__)
+    CHECK(strlen(digest.stamp) == 64);
+#endif
     CHECK(progress.last_done == size && progress.total == size && progress.calls == 4);
     CHECK(status.code[0] == '\0');
 
@@ -1153,6 +1156,7 @@ static void test_verify_image_for_an_add_worker(void) {
     memset(&entry, 0, sizeof(entry));
     CHECK(nk_disc_verify_image(retail, root, NULL, "TEST70001", false, NULL, &check));
     nk_disc_verification_to_entry(&check, &entry);
+    CHECK(strcmp(entry.disc_stamp, check.digest.stamp) == 0);
     CHECK(strcmp(entry.content_sha1, g_retail_digest.sha1) == 0 &&
           strcmp(entry.content_crc32, g_retail_digest.crc32) == 0 &&
           entry.disc_verification == NK_DISC_TIER_VERIFIED_RETAIL);
@@ -1347,7 +1351,7 @@ static void test_bundled_list(void) {
     CHECK(dat.games == BUNDLED_DISCS && dat.rom_count == BUNDLED_DISCS && dat.rejected_roms == 0);
     CHECK(dat.serial_count == BUNDLED_SERIALS);
     /* A known entry: its SHA-1, CRC-32 and size verify; anything else does not. */
-    NkDiscDigest known = {"3ba8af1354c8ae1e5119dbff19730793c21ad56e", "b71764f4", 1207468032u};
+    NkDiscDigest known = {"3ba8af1354c8ae1e5119dbff19730793c21ad56e", "b71764f4", 1207468032u, ""};
     CHECK(nk_disc_classify(&dat, "ULJM06340", &known, false) == NK_DISC_TIER_VERIFIED_RETAIL);
     NkDiscDigest changed = known;
     snprintf(changed.crc32, sizeof(changed.crc32), "%s", "b71764f5");
@@ -1856,7 +1860,8 @@ static void test_library_keys_by_disc_id_and_hash(void) {
               nk_library_find_by_key(&fresh, "TEST70001", g_retail_digest.sha1) == NULL);
     }
 
-    /* Saved and read back: both records, their hashes and tiers. */
+    /* Saved and read back: both records, their hashes, stamps and tiers. */
+    memset(g_lib.entries[0].disc_stamp, 'a', 64);
     char path[NATIVE_TEST_PATH_MAX];
     path_in(path, sizeof(path), "keyed_library.json");
     CHECK(nk_library_save(&g_lib, path) == NK_OK);

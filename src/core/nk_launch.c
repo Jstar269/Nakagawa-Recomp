@@ -2134,6 +2134,8 @@ NkResult nk_launch_prepare_session_with_declarations(
     /* 6. Resolve ISO path */
     if (nk_platform_file_exists(game->iso_path)) {
         snprintf(session->iso_path, sizeof(session->iso_path), "%s", game->iso_path);
+        snprintf(session->disc_digest, sizeof(session->disc_digest), "%.64s%.40s%.8s",
+                 game->disc_stamp, game->content_sha1, game->content_crc32);
     } else if (nk_disc_document(game->iso_path)) {
         const char *problem = nk_android_disc_error(game->iso_path);
         snprintf(session->last_error, sizeof(session->last_error), "%s",
@@ -3661,11 +3663,14 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
-    const char *envp[96];
+    const char *envp[97];
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
     envp[env_count++] = env_iso;
+    char env_digest[sizeof(session->disc_digest) + 16];
+    snprintf(env_digest, sizeof(env_digest), "SR_DISC_DIGEST=%.112s", session->disc_digest);
+    envp[env_count++] = env_digest;
     snprintf(env_boot_path, sizeof(env_boot_path), "SR_BOOT_PATH=");
     const char *boot_executable = session->boot_executable[0]
         ? session->boot_executable : session->selected_executable;

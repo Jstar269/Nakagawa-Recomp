@@ -43,6 +43,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import scratch_dir  # noqa: E402
 import hle_sources  # noqa: E402
+from makefile_text import read_makefile  # noqa: E402
 
 #: The host platform backend, chosen the same way the Makefile chooses it.
 _WINDOWS = os.name == "nt"
@@ -85,6 +86,30 @@ CORE_SOURCES = [
     "src/core/nk_memstick_layout.c",
     "src/core/generated/nk_title_catalog.c",
 ]
+#: The PGF reader and its host stubs: the reader's own test brings its own (_build_and_run).
+PGF_SOURCES = ("src/rt/pgf_public.c", "src/core/nk_pgf_host.c")
+#: What test_player_state needs besides. All of them together are what Make builds it from
+#: (SourceListTests), so a file that the player starts to need belongs here too. The names stand here,
+#: not only in the Makefile, because contrib-check picks this module for a change to a file it names.
+PLAYER_STATE_SOURCES = (
+    "src/player/player_state.c",
+    "src/player/discord_presence.c",
+    "src/player/cover_art.c",
+    "src/player/input_settings.c",
+    "src/player/iso_reader.c",
+    "src/player/package_builder.c",
+    "src/player/setup_staging.c",
+    # The cheat database: the test opens a Cheats panel on a file that is held.
+    "src/player/cheat_db.c",
+    "src/core/nk_cheats.c",
+    # Local play's LAN host (#4085): the player lists this device's home-network addresses with it
+    # for the Local play card.
+    "src/core/nk_adhoc_lan_host.c",
+    # The texture pack reader: the player reads a title's pack as the runtime will
+    # (player_texture_pack_inspect).
+    "src/rt/texrepl.c",
+    "src/rt/texrepl_dds.c",
+)
 
 
 def _compile_object(
@@ -140,8 +165,7 @@ def _build_and_run(
     if "src/rt/pgf_public.c" not in extra_sources:
         # nk_font.c calls the reader's validator. A caller that supplies the reader itself (the
         # reader's own test defines the guest globals it needs) gets no second copy or host stub.
-        link_cmd.append(str(owner._objects["src/rt/pgf_public.c"]))
-        link_cmd.append(str(owner._objects["src/core/nk_pgf_host.c"]))
+        link_cmd.extend(str(owner._objects[source]) for source in PGF_SOURCES)
     link_cmd.append(str(owner._objects[test_source]))
     if _WINDOWS:
         # The same host libraries the player links (Makefile PLAYER_EXTRA_LIBS):
@@ -269,8 +293,8 @@ def _function_body(source: str, head: str) -> str:
 #: gui.c's GDI window functions, run hidden and read back (test_gdi_window_shows_the_whole_title).
 _GDI_CAPTION_HARNESS = r'''
 #include "recomp.h"
-#include "dialog_ui.h"
 #include <windows.h>
+#include "dialog_ui.h"   /* the dialog's keys, DIALOG_UI_WINDOW_MIN_W and _H */
 #include <wchar.h>
 static void gui_render_notice_dismiss(void) {}
 @FUNCTIONS@
@@ -630,6 +654,24 @@ int main(int argc, char **argv) {
             self.assertIn("done (hit_hle=0)", run.stderr)
 
 
+class SourceListTests(unittest.TestCase):
+    """The C files that this module builds test_player_state from are the ones Make builds it from."""
+
+    def test_player_state_is_built_from_the_makefiles_sources(self) -> None:
+        # Without this a source that the player starts to need ended in "undefined reference".
+        makefile = read_makefile(ROOT)
+        core = re.search(r"^PLAYER_CORE_SOURCES := (.+)$", makefile, re.MULTILINE)
+        recipe = re.search(r"^define PLAYER_STATE_TEST_BIN_CMD\n(.+?)^endef$", makefile, re.MULTILINE | re.DOTALL)
+        if core is None or recipe is None:
+            self.fail("the Makefile has no PLAYER_CORE_SOURCES or no PLAYER_STATE_TEST_BIN_CMD")
+        self.assertIn("$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES)", recipe[1])
+        make = {*core[1].split(), *re.findall(r"(?<!\S)src/\S+\.c", recipe[1])}
+        here = {*CORE_SOURCES, *PGF_SOURCES, *PLAYER_STATE_SOURCES}
+        self.assertEqual(
+            (sorted(make - here), sorted(here - make)), ([], []),
+            "add the first list to CORE_SOURCES or PLAYER_STATE_SOURCES of this module and take the second one out")
+
+
 class NativeHostBackendTests(unittest.TestCase):
     _object_dir: ClassVar[Path]
     _objects: ClassVar[dict[str, Path]]
@@ -655,7 +697,7 @@ class NativeHostBackendTests(unittest.TestCase):
         # would leave this directory behind; a class cleanup runs either way.
         cls.addClassCleanup(shutil.rmtree, cls._object_dir, ignore_errors=True)
         cls._objects = {}
-        common_sources = [*CORE_SOURCES, PLATFORM_SRC, "src/rt/pgf_public.c", "src/core/nk_pgf_host.c"]
+        common_sources = [*CORE_SOURCES, PLATFORM_SRC, *PGF_SOURCES]
         for source in common_sources:
             cls._objects[source] = _compile_object(
                 cls, source, f"{Path(source).stem}.o"
@@ -666,48 +708,11 @@ class NativeHostBackendTests(unittest.TestCase):
         cls._objects[ISOLATION_SRC] = _compile_object(
             cls, ISOLATION_SRC, "native_test_isolation.o", ("-Itests/native",)
         )
-        cls._objects["src/player/player_state.c"] = _compile_object(
-            cls, "src/player/player_state.c", "player_state.o", ("-Isrc/player",)
-        )
-        cls._objects["src/player/cheat_db.c"] = _compile_object(
-            cls, "src/player/cheat_db.c", "cheat_db.o", ("-Isrc/player",)
-        )
-        cls._objects["src/core/nk_cheats.c"] = _compile_object(cls, "src/core/nk_cheats.c", "nk_cheats.o")
-        cls._objects["src/player/discord_presence.c"] = _compile_object(
-            cls, "src/player/discord_presence.c", "discord_presence.o", ("-Isrc/player",)
-        )
-        cls._objects["src/player/cover_art.c"] = _compile_object(
-            cls, "src/player/cover_art.c", "cover_art.o", ("-Isrc/player",)
-        )
-        cls._objects["src/player/input_settings.c"] = _compile_object(
-            cls, "src/player/input_settings.c", "input_settings.o", ("-Isrc/player",)
-        )
-        cls._objects["src/player/iso_reader.c"] = _compile_object(
-            cls, "src/player/iso_reader.c", "iso_reader.o", ("-Isrc/player",)
-        )
-        cls._objects["src/player/package_builder.c"] = _compile_object(
-            cls,
-            "src/player/package_builder.c",
-            "package_builder.o",
-            ("-Isrc/player", "-DNK_PLAYER_UI_REGRESSION_TEST"),
-        )
-        cls._objects["src/player/setup_staging.c"] = _compile_object(
-            cls, "src/player/setup_staging.c", "setup_staging.o", ("-Isrc/player",)
-        )
-        # The cheat database: test_player_state opens a Cheats panel on a file that is held.
-        # Local play's LAN host (#4085): the player lists this device's home-network
-        # addresses with it for the Local play card.
-        cls._objects["src/core/nk_adhoc_lan_host.c"] = _compile_object(
-            cls, "src/core/nk_adhoc_lan_host.c", "nk_adhoc_lan_host.o"
-        )
-        # The texture pack reader: the player reads a title's pack as the runtime will
-        # (player_texture_pack_inspect), so player_state.c links against it.
-        cls._objects["src/rt/texrepl.c"] = _compile_object(
-            cls, "src/rt/texrepl.c", "texrepl.o"
-        )
-        cls._objects["src/rt/texrepl_dds.c"] = _compile_object(
-            cls, "src/rt/texrepl_dds.c", "texrepl_dds.o"
-        )
+        for source in PLAYER_STATE_SOURCES:
+            flags: tuple[str, ...] = ("-Isrc/player",) if source.startswith("src/player/") else ()
+            if source == "src/player/package_builder.c":
+                flags += ("-DNK_PLAYER_UI_REGRESSION_TEST",)
+            cls._objects[source] = _compile_object(cls, source, f"{Path(source).stem}.o", flags)
         harnesses = {
             "tests/native/test_launch_resolution.c": (),
             "tests/native/test_player_state.c": ("-Isrc/player",),
@@ -759,20 +764,7 @@ class NativeHostBackendTests(unittest.TestCase):
             "test_player_state left files in its scratch folder"))
         stdout = _build_and_run(
             self, "tests/native/test_player_state.c", "test_player_state",
-            extra_sources=(
-                "src/player/player_state.c",
-                "src/player/cheat_db.c",
-                "src/core/nk_cheats.c",
-                "src/player/discord_presence.c",
-                "src/player/cover_art.c",
-                "src/player/input_settings.c",
-                "src/player/iso_reader.c",
-                "src/player/package_builder.c",
-                "src/player/setup_staging.c",
-                "src/core/nk_adhoc_lan_host.c",
-                "src/rt/texrepl.c",
-                "src/rt/texrepl_dds.c",
-            ),
+            extra_sources=PLAYER_STATE_SOURCES,
             extra_runs=(
                 ("--fonts-disc-action", str(disc)),
                 ("--validate-package", runtime_root, "ULUS99998", "SYNTH00001", "1",

@@ -18,6 +18,7 @@
 #define GE_SHARED_H
 
 #include <math.h>
+#include <string.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -107,7 +108,29 @@ typedef struct {
      * PPSSPP's accessor masks. The GPU backend reads these on flush("xfersrc") to know
      * which guest range is about to be read. */
     uint32_t xf_src, xf_srcw, xf_dst, xf_dstw, xf_spos, xf_dpos, xf_size;
+    float last_uv[2], last_normal[3];   /* vertex inputs before scaling, reversal or skinning */
+    uint32_t region_start;                   /* REGION1, before the destination shift */
 } GeState;
+
+/* PSP-GE-FAMILY-002 measured colour draws into a 64x32 8888 target. */
+static inline uint32_t ge_region_start(const GeState *g) {
+    if (!g->region_start || g->fbw != 64 || g->fbfmt != 3 || g->scis_y2 >= 32) return 0;
+    if (g->clear ? (g->clear_mode & 0x400u) != 0 : g->ztest_enable) return 0;
+    return g->region_start;
+}
+
+static inline void ge_region_clip(uint32_t start, int *x, int *y) {
+    if (*x < (int)(start & 1023u)) *x = (int)(start & 1023u);
+    if (*y < (int)(start >> 10)) *y = (int)(start >> 10);
+}
+
+/* After clipping against the start, mirror groups of four for odd starts. The partial
+ * group wraps to the right edge 15 rows down. Keep writes inside the measured target. */
+static inline int ge_region_column(uint32_t start, int x, int *dy) {
+    const int sx = (int)(start & 1023u), left = (sx + 3) & ~3;
+    *dy = -(int)(start >> 10) + (x < left ? 15 : 0);
+    return ((x ^ (sx & 1 ? 3 : 0)) - left) & 63;
+}
 
 /* Mip levels are sampled (#1373) when TEXFILTER's minification field names a mipmap filter
  * (bit 2: GU_{NEAREST,LINEAR}_MIPMAP_{NEAREST,LINEAR}) and TEXMODE's highest level is above
@@ -169,6 +192,15 @@ static inline void ge_tex_level_pick(int detail16, uint32_t tex_filter, uint32_t
         *level = max;
         *frac = 0;
     }
+}
+
+/* The PSP's bilinear filter on one channel: the four texels a (left) and b of the upper row, c and d of the
+ * lower, at the weights fx and fy of the right and the lower ones in 1/16. Each row's pair is mixed and
+ * truncated to 8 bits first, then the two results are mixed and truncated again (PSP-GE-EXACT-006 quad-*, #6099:
+ * eight pictures of 65536 pixels; one truncation at the end is up to 1 too bright). */
+static inline int ge_bilinear_mix(int a, int b, int c, int d, int fx, int fy) {
+    const int top = (a * (16 - fx) + b * fx) >> 4, bottom = (c * (16 - fx) + d * fx) >> 4;
+    return (top * (16 - fy) + bottom * fy) >> 4;
 }
 
 /* The texture function (TEXFUNC, 0xC9): a textured fragment's colour from the vertex colour
@@ -329,13 +361,13 @@ static inline int ge_vtx_finite(const GeVtx *v) {
  * and bottom edges, triangles and sprites, through mode and transform mode with w 1, viewport centres 1000,
  * 2048 and 3000 and a negative scale.
  *   - Through mode: a corner is rounded down to a sixteenth (ge_corner_snap).
- *   - Transform mode: line_end_grid, once for x and once for y.
+ *   - Transform mode: line_end_grid, once for x and once for y, with 1/w from ge_corner_rw.
  *   - A pixel is lit when its centre is not before the left or top edge and lies before the right or bottom
  *     one, except that the left edge of a sprite still lights a pixel whose centre it is one sixteenth past
  *     (ge_sprite_columns).
  * Not measured:
- *   - a corner with a w other than 1. It keeps floor(16 x + 0.375), taken from PPSSPP, and such a sprite keeps
- *     its whole-pixel corners;
+ *   - a corner with a w other than 1, but for the eight of PSP-GE-EXACT-006's persp0 and persp1 (ge_corner_rw), of
+ *     which one lands beside its pixel. Before them it took floor(16 x + 0.375) from PPSSPP;
  *   - the corners of a curved patch, drawn here as triangles with this rule;
  *   - 2D drawn as transform-mode triangles through an orthographic projection. A PSP's matrix product and the
  *     texel it samples there are not in the record. Here about half of the whole-pixel corners fall a hair
@@ -352,19 +384,173 @@ static inline int ge_sprite_turned(const GeVtx *p0, const GeVtx *p1) {
     return (p0->x < p1->x && p0->y > p1->y) || (p0->x > p1->x && p0->y < p1->y);
 }
 
+static inline uint32_t ge_float_bits(float f) { uint32_t b; memcpy(&b, &f, sizeof b); return b; }
+static inline float ge_bits_float(uint32_t b) { float f; memcpy(&f, &b, sizeof f); return f; }
+/* frexpf's exponent e of f >= 0, which lies in [2^(e-1), 2^e), kept from -100 to 100; and 2^e. Cheaper than libm's. */
+static inline int ge_exponent(float f) {
+    const int e = (int)(ge_float_bits(f) >> 23) - 126;
+    return e < -100 ? -100 : e > 100 ? 100 : e;
+}
+static inline float ge_pow2(int e) { return ge_bits_float((uint32_t)(e + 127) << 23); }
+
 /* `from_centre`, the position times the viewport's scale, is added to the viewport's centre with 16
  * significant bits, which cuts it off (towards the centre) at the last bit of the larger of the two, and the
  * sum is rounded down to a sixteenth. With a centre from 2048 to 4095 that bit is a sixteenth itself. */
 static inline float line_end_grid(float from_centre, float centre) {
     const float larger = fmaxf(fabsf(from_centre), fabsf(centre));
-    int e = 0;
-    (void)frexpf(larger, &e);                       /* larger is in [2^(e-1), 2^e) */
-    const float bit = ldexpf(1.0f, e - 16);
+    const float bit = ge_pow2(ge_exponent(larger) - 16);
     return floorf((truncf(from_centre / bit) * bit + centre) * 16.0f) / 16.0f;
 }
 
+/* Screen placement, PSP-GE-EXACT-006. Only the w = 3 corner moves a sixteenth towards
+ * the centre. Rounding 1/w to 17 bits reproduces those eight corners, as do 21 bits.
+ * The PSP's reciprocal table has not been measured. */
+static inline float ge_corner_rw(float w) {
+    return ge_bits_float((ge_float_bits(1.0f / w) + 0x40u) & ~0x7Fu);
+}
+
+/* pspautotests gpu/depth/transformprecision. Keep 16 significant bits at each step.
+ * The viewport add aligns both operands before cancellation (ge_float24.c). The
+ * truncated reciprocal matches w = 1 and 3. Other divisors are not measured here. */
+static inline float ge_f24(float x) {
+    return ge_bits_float(ge_float_bits(x) & ~255u);
+}
+
+static inline float ge_mapped_depth(float z, float w, float scale, float centre) {
+    const float ndc = ge_f24(ge_f24(z) * ge_f24(1.0f / ge_f24(w)));
+    const float scaled = ge_f24(ndc * scale);
+    const float bit = ge_pow2(ge_exponent(fmaxf(fabsf(scaled), fabsf(centre))) - 16);
+    return ge_f24((truncf(scaled / bit) + truncf(centre / bit)) * bit);
+}
+
+/* The depth with all that the PSP cuts off, for a renderer that compares it (g_ge_whole_depth). */
+static inline float ge_whole_depth(float z, float w, float scale, float centre) {
+    const float inv_w = 1.0f / w, ndc = z * inv_w, scaled = ndc * scale;
+    return scaled + centre;
+}
+
+/* ---- What a PSP interpolates over a triangle, in whole numbers (PSP-GE-EXACT-006, #6099) ----
+ * Positions are in sixteenths of a pixel. Each attribute starts at an end of the long edge and takes
+ * one step per pixel across and one down. A step is not exact, so a pixel far from that corner can be one lower.
+ *   - A colour's steps are rounded down to 1/1024. All 1,567 pixels of the measured triangle, wound both ways, and the six
+ *     ramps agree. A value below 0 is 0.
+ *   - u/w, v/w and 1/w are held in 15 bits, counted from the top bit of the largest of the three corners, and cut off; their
+ *     steps have 11 bits more, cut towards 0. The value at a pixel is cut to the 15 bits again, and 1/w is inverted before
+ *     it multiplies. Case 289 reaches equal w, ratios up to 1000 and coordinates 100 textures outside [0,1].
+ * Beyond that and for projected textures we keep the floating-point interpolation.
+ * Case 289 is the probe ge-exact-steps, PSP-GE-EXACT-007. Its record is not in docs/HARDWARE_ORACLE.md, so what rests on it
+ * alone counts as not measured: which end of the long edge a plane starts at, this wider range, and the cut of a coordinate
+ * to sixteenths towards 0 (ge.c raster_tri). */
+typedef struct GePlane { uint64_t at, dx, dy; } GePlane;   /* two's complement: a product may wrap, the sum does not */
+typedef struct GeTriGrid { long long x[3], y[3], area2; double inv; int first; } GeTriGrid;   /* area2 > 0 */
+
+/* Case 289. Start at the left end if the middle corner is on the right. Only one measured triangle
+ * has it on the left. For a horizontal edge take its left corner. */
+static inline GeTriGrid ge_tri_grid(long long ax, long long ay, long long bx, long long by, long long cx, long long cy, long long area2) {
+    GeTriGrid g = { { ax, bx, cx }, { ay, by, cy }, area2, 1.0 / (double)area2, 0 };
+    int top = 0, bottom = 0;
+    for (int i = 1; i < 3; i++) {
+        if (g.y[i] < g.y[top]) top = i;
+        if (g.y[i] > g.y[bottom]) bottom = i;
+    }
+    const int mid = 3 - top - bottom;
+    if (g.y[mid] == g.y[top]) g.first = g.x[mid] < g.x[top] ? mid : top;
+    else if (g.y[mid] == g.y[bottom]) g.first = g.x[mid] < g.x[bottom] ? mid : bottom;
+    else {
+        /* Positive winding puts the middle corner on the right if it follows the top. */
+        const int right = (top + 1) % 3 == mid;
+        g.first = (right ? g.x[top] <= g.x[bottom] : g.x[top] >= g.x[bottom]) ? top : bottom;
+    }
+    return g;
+}
+
+/* n / area2 in whole numbers, rounded down or towards 0. The product can miss the quotient by one at a whole number, and
+ * the remainder settles it: this is exact, and faster than a division for each step. */
+static inline long long ge_plane_step(const GeTriGrid *g, long long n, int down) {
+    long long d = (long long)((double)n * g->inv);
+    const long long left = n - d * g->area2;
+    d += (left >= g->area2) - (left < 0);
+    return d + (!down && n < 0 && d * g->area2 != n);
+}
+
+/* The plane through v[0..2] at the grid's corners. A step has `bits` bits below the value's last, the plane's numbers four
+ * more (sixteenths). `down`: a step is rounded down, else towards 0. */
+static inline GePlane ge_plane(const GeTriGrid *g, const int v[3], int bits, int down) {
+    const long long b = v[1] - v[0], c = v[2] - v[0], one = 16ll << bits;
+    GePlane p = { (uint64_t)((long long)v[g->first] * one), 0u, 0u };
+    if (!(b | c)) return p;
+    p.dx = (uint64_t)ge_plane_step(g, (b * (g->y[2] - g->y[0]) - c * (g->y[1] - g->y[0])) * one, down);
+    p.dy = (uint64_t)ge_plane_step(g, (c * (g->x[1] - g->x[0]) - b * (g->x[2] - g->x[0])) * one, down);
+    p.at -= p.dx * (uint64_t)g->x[g->first] + p.dy * (uint64_t)g->y[g->first];
+    return p;
+}
+static inline long long ge_plane_at(const GePlane *p, long long x16, long long y16, int bits) {
+    return (long long)(p->at + p->dx * (uint64_t)x16 + p->dy * (uint64_t)y16) >> (bits + 4);
+}
+#define GE_COLOUR_STEP_BITS 10
+static inline int ge_colour_at(const GePlane *p, long long x16, long long y16) {
+    const long long c = ge_plane_at(p, x16, y16, GE_COLOUR_STEP_BITS);
+    return c < 0 ? 0 : c > 255 ? 255 : (int)c;
+}
+
+/* A colour `along` sixteenths of a pixel from the first end of a line `length` sixteenths long, both on its longer axis:
+ * the same step. Measured with two level lines that run right; other directions are taken to be alike. */
+static inline int ge_line_colour(int from, int to, long long along, long long length) {
+    if (length <= 0 || along <= 0) return from;
+    if (along >= length) return to;
+    const long long n = (to - from) * (16ll << GE_COLOUR_STEP_BITS);
+    long long step = n / length;
+    step -= step * length > n;
+    const long long c = (from * (16ll << GE_COLOUR_STEP_BITS) + step * along) >> (GE_COLOUR_STEP_BITS + 4);
+    return c < 0 ? 0 : (int)c;
+}
+
+/* u/w, v/w and 1/w of a triangle, and the texel coordinates u and v they give at a pixel's centre. */
+#define GE_UVQ_STEP_BITS 11
+typedef struct GeUvq { GePlane u, v, q; double su, sv; } GeUvq;
+static inline GePlane ge_uvq_plane(const GeTriGrid *g, float a, float b, float c, int *e) {
+    *e = ge_exponent(fmaxf(fabsf(a), fmaxf(fabsf(b), fabsf(c))));
+    const float scale = ge_pow2(15 - *e);
+    const int v[3] = { (int)(a * scale), (int)(b * scale), (int)(c * scale) };
+    return ge_plane(g, v, GE_UVQ_STEP_BITS, 0);
+}
+static inline int ge_uvq_measured(const GeVtx *a, const GeVtx *b, const GeVtx *c, float tex_w, float tex_h) {
+    const GeVtx *v[3] = { a, b, c };
+    const float lo = fminf(a->rw, fminf(b->rw, c->rw)), hi = fmaxf(a->rw, fmaxf(b->rw, c->rw));
+    if (hi > 1000.0f * lo) return 0;
+    for (int i = 0; i < 3; i++) {
+        /* Keep the plane inputs within ge_exponent's range before converting to integers. */
+        if (!(v[i]->rw >= 0x1p-101f && v[i]->rw < 0x1p100f) ||
+            fabsf(v[i]->u) >= 0x1p100f || fabsf(v[i]->v) >= 0x1p100f) return 0;
+        /* Case 289's pu-100 runs from 100 to 101 repeats. */
+        const float low = -100.0f * v[i]->rw, high = 101.0f * v[i]->rw;
+        if (v[i]->proj || !(v[i]->u >= tex_w * low && v[i]->u <= tex_w * high) ||
+            !(v[i]->v >= tex_h * low && v[i]->v <= tex_h * high)) return 0;
+    }
+    return 1;
+}
+static inline GeUvq ge_uvq(const GeTriGrid *g, const GeVtx *a, const GeVtx *b, const GeVtx *c) {
+    GeUvq r;
+    int eu, ev, eq;
+    r.u = ge_uvq_plane(g, a->u, b->u, c->u, &eu);
+    r.v = ge_uvq_plane(g, a->v, b->v, c->v, &ev);
+    r.q = ge_uvq_plane(g, a->rw, b->rw, c->rw, &eq);
+    r.su = ldexp(1.0, eu - eq - 24);
+    r.sv = ldexp(1.0, ev - eq - 24);
+    return r;
+}
+/* Case 289 indicates a 16-bit texture reciprocal. Rounding to nearest trades five
+ * known misses in persp1 for five others. Keep the previous division until measured. */
+static inline void ge_uvq_at(const GeUvq *p, long long x16, long long y16, float *u, float *v) {
+    const long long q = ge_plane_at(&p->q, x16, y16, GE_UVQ_STEP_BITS);
+    /* The quotient of whole numbers this small never rounds up to a whole number in a double. */
+    const double inv = (double)(long long)((double)(1ll << 36) / (double)(q < 1 ? 1 : q));
+    *u = (float)(long long)((double)ge_plane_at(&p->u, x16, y16, GE_UVQ_STEP_BITS) * inv * p->su) * (1.0f / 4096.0f);
+    *v = (float)(long long)((double)ge_plane_at(&p->v, x16, y16, GE_UVQ_STEP_BITS) * inv * p->sv) * (1.0f / 4096.0f);
+}
+
 /* A corner's screen position, in whole sixteenths and in pixels. `rw` is the vertex's 1/w: through mode has
- * 1, and a transform-mode corner with 1 is on the grid already (line_end_grid). */
+ * 1, and a transform-mode corner is on the grid already (line_end_grid), where 0.375 changes nothing. */
 static inline float ge_corner16(float v, float rw) { return floorf(v * 16.0f + (rw == 1.0f ? 0.0f : 0.375f)); }
 static inline float ge_corner_snap(float v, float rw) { return ge_corner16(v, rw) * (1.0f / 16.0f); }
 
@@ -446,42 +632,47 @@ static inline void ge_sprite_span(float a, float rwa, float b, float rwb, int pe
     }
 }
 
+/* #6088, PSP-GE-EXACT-008. The five fractional mappings favour the starting texel
+ * at ties, 8 on 4 takes the higher one. A 20-bit reciprocal fits those samples but
+ * can also move non-ties. Keep exact whole steps on the existing centre rule.
+ * `bias` is what the Vulkan renderer adds to the coordinate instead, a quarter of a pixel's step away from a tie. psp.frag
+ * takes a coordinate within 1/16384 of a texel border, more above 512, for the border itself. So the bias is lost in a sprite
+ * 4096 pixels wide: it takes the higher texel at such a border there. */
+typedef struct { int64_t delta, span; float bias; } GeSpriteStep;
+
+static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, const GeVtx *b, int persp,
+                                         int width, int height, float left, float right, float top, float bottom,
+                                         int columns) {
+    const float from = columns ? left : top, to = columns ? right : bottom;
+    const float x0 = columns ? a->x : a->y, x1 = columns ? b->x : b->y;
+    const int span = columns ? width : height;
+    const int minify = fabsf(right - left) > width || fabsf(bottom - top) > height;
+    if (!g->tex_enable || g->clear || ge_tex_mip_active(g) || (g->tex_filter & (minify ? 1u : 0x100u)) ||
+        (persp && !ge_sprite_on_grid(a, b)) || x0 != floorf(x0) || x1 != floorf(x1) ||
+        span <= 0 || from == to || from != floorf(from) || to != floorf(to) ||
+        fabsf(from) > 16777216.0f || fabsf(to) > 16777216.0f)
+        return (GeSpriteStep){0};
+    const int64_t delta = (int64_t)to - (int64_t)from;
+    if (delta == span || delta == -span) return (GeSpriteStep){0};
+    const float bias = (delta > 0 && delta % span ? -0.25f : 0.25f) / span;   /* below 0: a tie takes the lower texel */
+    return (GeSpriteStep){delta, span, bias};
+}
+
 /* ---- Which pixels a line segment draws (#3340) ----
  * A segment draws pixel (x, y) exactly when it leaves the pixel's diamond
  * |X - (x + 0.5)| + |Y - (y + 0.5)| < 1/2 before its end: the exit point lies on the segment, past
  * its start and strictly before its end. Exact ties are broken as if both vertices sat an
- * infinitesimal step toward +x and +y; a tie that step leaves a tie (a diamond edge parallel to that
- * step) is broken by a second, infinitely smaller step toward +x (#5935). A strip draws each segment
- * on its own.
+ * infinitesimal step toward +y for a segment longer in x, +x otherwise (including 45 degrees).
+ * Each segment of a strip stands alone (PSP-GE-EXACT-008, #6057).
+ * NOT MEASURED: a strip that joins a 45-degree segment to a flatter or steeper one. Its two tie steps can both leave out the
+ * corner's pixel, a gap (the selftest's strip-turn, and 5 corners of the 1000 strips of the Vulkan line-ties case). A
+ * probe settles it with the strips (48, 6.5), (44, 10.5), (36, 13) and (3.5, 17.5), (14.5, 12), (18, 15.5), blended so
+ * that a pixel drawn twice shows.
  * PSP measurement (PSP-3000, system software 6.61; #3340, issuecomments 7290360090 and 7291340849):
  * the rule predicts every marked draw of the ge-aa-line probe (lines, strips, end pixels by direction
  * and end fraction, short and zero-length segments) and the e-line cells of PSP-GE-RASTER-001. The
  * vertices of those draws lie on the 1/16 grid, so taking a position to the nearest 1/16 (ge.c
  * ge_line_aa_grid) is this file's choice, not a measurement.
- *
- * What is known of the second step, which only a tie of the first one needs:
- *   - Two measured segments decide one. The probe's line py13 ends on a lower left edge and leaves the
- *     pixel out: the step toward +x gives that, one toward -x does not. A horizontal line that runs left from
- *     exactly a pixel's left corner leaves that pixel out too (ln-long-back of
- *     PSP-GE-FAMILY-001): the step would draw it, so ge_line_draws makes that case an exception.
- *   - UNMEASURED, each chosen so that segments that share a corner leave no gap, whichever way they run:
- *     1. The side a segment at exactly 45 degrees falls on when it runs between two pixels at every step,
- *        (100.5, 100) to (140.5, 140).
- *     2. Whether a segment that runs left draws the pixel whose left corner it ends on. Here it does.
- *     3. Whether a segment that starts on a lower left edge and leaves across it, to the left or down, draws
- *        that pixel. Here it does, because a segment that ends there leaves the pixel out (py13). But
- *        ln-long-back starts on the corner at the end of that edge and leaves its pixel out, so a PSP may do
- *        that along the whole edge.
- *     4. Whether a segment that ends on an upper right edge, coming across it from the left or from below,
- *        draws that pixel. Here it does, because a segment that starts there leaves the pixel out.
- *     3 and 4 need no special slope: they add a pixel to ordinary segments, horizontal and vertical ones too.
- *     A probe settles all four, vertices as drawn here, each segment blended so that a pixel drawn twice
- *     shows. In both directions: (4.5, 4) to (12.5, 12) and (4, 4.5) to (12, 12.5) for 1; (12, 6.5) to
- *     (4, 6.5), (12, 4.5) to (4, 12.5) and (12, 6.5) to (4, 9) for 2 and the exception's slopes;
- *     (12.25, 6.75) to (4, 6.75) and (6.25, 4.75) to (6.25, 13) for 3; (4, 6.25) to (12.75, 6.25) and
- *     (6.75, 13) to (6.75, 4.25) for 4.
- *     Then the strips (12, 6.5), (8, 6.5), (4, 6.5); (15, 6.75), (12.25, 6.75), (4, 6.75); and
- *     (4, 6.25), (12.75, 6.25), (15, 6.25).
  *
  * Along its major axis a segment draws one pixel per pixel column (or row) it crosses, and only
  * the first and last can be left out, so the rule reduces to a first pixel and a count. All
@@ -493,20 +684,17 @@ static inline int64_t ge_line_floordiv(int64_t a, int64_t b) {   /* b > 0 */
     return (a % b != 0 && a < 0) ? q - 1 : q;
 }
 
-/* v + v1 * eps + v2 * delta > 0 for infinitesimal eps > 0 and, infinitely smaller, delta > 0: the first
- * step and the second. */
-static inline int ge_line_lexpos(int64_t v, int64_t v1, int64_t v2) {
-    return v > 0 || (v == 0 && (v1 > 0 || (v1 == 0 && v2 > 0)));
+/* v + v1 * eps > 0 for infinitesimal eps > 0. */
+static inline int ge_line_lexpos(int64_t v, int64_t v1) {
+    return v > 0 || (v == 0 && v1 > 0);
 }
 
-/* Does the exit (v + v1 * eps + v2 * delta before the end) lie strictly before the end?
- * SR_GE_AA_LINE_MUTANT 14 (ge-aa-line-mutants, ge.c) counts a tie the first step leaves a tie as before
- * the end. */
-static inline int ge_line_before_end(int64_t v, int64_t v1, int64_t v2) {
+/* Mutant 14 counts every exit exactly at the endpoint as before it. */
+static inline int ge_line_before_end(int64_t v, int64_t v1) {
 #if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 14
-    if (v == 0 && v1 == 0) return 1;
+    if (v == 0) return 1;
 #endif
-    return ge_line_lexpos(v, v1, v2);
+    return ge_line_lexpos(v, v1);
 }
 
 /* The position on the 1/16 grid (nearest), in 1/32 pixel. */
@@ -514,16 +702,15 @@ static inline int64_t ge_line_grid32(float v) { return 2 * (int64_t)floorf(v * 1
 
 /* The minor index of the pixel the segment passes through at the centre of major index p (see
  * ge_line_draws for the arguments), and in *E its offset there from that pixel's centre, times L. */
-static inline int64_t ge_line_minor(int64_t am, int64_t an, int64_t bm, int64_t bn, int xmajor, int64_t p,
-                                    int64_t *E) {
+static inline int64_t ge_line_minor(int64_t am, int64_t an, int64_t bm, int64_t bn, int64_t p, int64_t *E) {
     const int64_t dm = bm - am, dn = bn - an;
     const int64_t s = dm > 0 ? 1 : -1, L = dm > 0 ? dm : -dm;
     const int64_t a = s * (am - (32 * p + 16)), b = s * (bm - (32 * p + 16));
     /* The minor coordinate at the centre, times L, from the nearer vertex (smaller products). */
     const int64_t fn = (a > -b) ? an * L - dn * a : bn * L - dn * b;
     int64_t n = ge_line_floordiv(fn, 32 * L);
-    /* Exactly between two pixels: the one the steps move it into. */
-    if (!ge_line_lexpos(fn - 32 * n * L, L - s * dn, xmajor ? -s * dn : L)) n--;
+    /* Only a rising minor coordinate at 45 degrees moves below an exact boundary under +x. */
+    if (dn == dm && fn == 32 * n * L) n--;
     *E = fn - (32 * n + 16) * L;
     return n;
 }
@@ -534,34 +721,25 @@ static inline int64_t ge_line_minor(int64_t am, int64_t an, int64_t bm, int64_t 
  * minor offset from the diamond's centre is e(u) = e0 + (dn / L) u at major offset u from the
  * centre, and it leaves the diamond at u = min((R - e0) / (1 + dn / L), (R + e0) / (1 - dn / L)),
  * R = 1/2: so it draws p when it meets the diamond (|e0| < R), that exit lies past the start
- * (both terms above it) and before the end (either term below it). E is e0 * L, and each *1 and *2
- * term is a step's coefficient: the vertices move by +eps on both axes, so a and b move by s * eps and
- * E by (L - s * dn) * eps, and then by +delta along x, so a and b move by a2 * delta and E by
- * E2 * delta. */
-static inline int ge_line_draws(int64_t am, int64_t an, int64_t bm, int64_t bn, int xmajor, int64_t p) {
+ * (both terms above it) and before the end (either term below it). E is e0 * L. The step moves
+ * E by L * eps, except at 45 degrees where it moves a and b by s * eps and E by -s * dn * eps. */
+static inline int ge_line_draws(int64_t am, int64_t an, int64_t bm, int64_t bn, int64_t p) {
     const int64_t dm = bm - am, dn = bn - an;
     const int64_t s = dm > 0 ? 1 : -1, L = dm > 0 ? dm : -dm, RL = 16 * L;
     const int64_t cm = 32 * p + 16;
     const int64_t a = s * (am - cm), b = s * (bm - cm);
     int64_t E;
-    const int64_t cn = 32 * ge_line_minor(am, an, bm, bn, xmajor, p, &E) + 16;
-    const int64_t E1 = L - s * dn, a2 = xmajor ? s : 0, E2 = xmajor ? -s * dn : L;
-    if (!ge_line_lexpos(RL - E, -E1, -E2) || !ge_line_lexpos(RL + E, E1, E2)) return 0;
+    ge_line_minor(am, an, bm, bn, p, &E);
+    const int64_t a1 = dn == L || dn == -L ? s : 0, E1 = a1 ? -s * dn : L;
+    if (!ge_line_lexpos(RL - E, -E1) || !ge_line_lexpos(RL + E, E1)) return 0;
     int after_start = 1, before_end = 0;
-    /* The left corner of the pixel's diamond, for an x-major segment that runs left: it starts there
-     * outside the diamond (measured for a horizontal line, taken for every slope below 45 degrees), and so
-     * has left the diamond when it ends there (not measured; without it a strip would have a gap). */
-    if (xmajor && s < 0) {
-        if (a == 16 && an == cn && dn != L && dn != -L) return 0;
-        before_end = b == 16 && bn == cn;
-    }
     if (L + dn > 0) {
-        after_start &= ge_line_lexpos(RL - E - a * (L + dn), -E1 - s * (L + dn), -E2 - a2 * (L + dn));
-        before_end |= ge_line_before_end(b * (L + dn) - (RL - E), s * (L + dn) + E1, a2 * (L + dn) + E2);
+        after_start &= ge_line_lexpos(RL - E - a * (L + dn), -E1 - a1 * (L + dn));
+        before_end |= ge_line_before_end(b * (L + dn) - (RL - E), a1 * (L + dn) + E1);
     }
     if (L - dn > 0) {
-        after_start &= ge_line_lexpos(RL + E - a * (L - dn), E1 - s * (L - dn), E2 - a2 * (L - dn));
-        before_end |= ge_line_before_end(b * (L - dn) - (RL + E), s * (L - dn) - E1, a2 * (L - dn) - E2);
+        after_start &= ge_line_lexpos(RL + E - a * (L - dn), E1 - a1 * (L - dn));
+        before_end |= ge_line_before_end(b * (L - dn) - (RL + E), a1 * (L - dn) - E1);
     }
     return after_start && before_end;
 }
@@ -574,12 +752,10 @@ static inline int ge_line_row(float ax, float ay, float bx, float by, int xmajor
     int64_t bm = ge_line_grid32(xmajor ? bx : by), bn = ge_line_grid32(xmajor ? by : bx), E;
     const int64_t pm = ge_line_floordiv(am, 32), pn = ge_line_floordiv(an, 32);
     if (bm == am) return (int)pn;
-    return (int)(pn + ge_line_minor(am - 32 * pm, an - 32 * pn, bm - 32 * pm, bn - 32 * pn, xmajor, p - pm, &E));
+    return (int)(pn + ge_line_minor(am - 32 * pm, an - 32 * pn, bm - 32 * pm, bn - 32 * pn, p - pm, &E));
 }
 
-/* Is the segment x-major? Its length on the 1/16 grid decides, and a 45-degree segment steps along
- * x. For such a segment the axis decides the antialiased texel step, and the pixels only when it runs
- * left and ends on a pixel's left corner, an exception ge_line_draws makes for x-major segments. */
+/* On the 1/16 grid a 45-degree segment steps along x, including for antialiased texels. */
 static inline int ge_line_xmajor(float ax, float ay, float bx, float by) {
     const int64_t dx = ge_line_grid32(bx) - ge_line_grid32(ax), dy = ge_line_grid32(by) - ge_line_grid32(ay);
     return (dx < 0 ? -dx : dx) >= (dy < 0 ? -dy : dy);
@@ -599,9 +775,9 @@ static inline void ge_line_span(float ax, float ay, float bx, float by, int xmaj
     if (bm == am) return;
     const int64_t dir = bm > am ? 1 : -1, last = ge_line_floordiv(bm, 32);
     int64_t lo = 0, hi = last;
-    while (lo != hi && !ge_line_draws(am, an, bm, bn, xmajor, lo)) lo += dir;
-    if (!ge_line_draws(am, an, bm, bn, xmajor, lo)) return;
-    while (hi != lo && !ge_line_draws(am, an, bm, bn, xmajor, hi)) hi -= dir;
+    while (lo != hi && !ge_line_draws(am, an, bm, bn, lo)) lo += dir;
+    if (!ge_line_draws(am, an, bm, bn, lo)) return;
+    while (hi != lo && !ge_line_draws(am, an, bm, bn, hi)) hi -= dir;
     *first = (int)(pm + lo);
     *count = (int)((hi - lo) * dir + 1);
 }
@@ -860,6 +1036,9 @@ typedef struct GeGpuHooks {
 /* The span of physical RAM addresses [lo, hi) that holds a backend's colour targets in main RAM:
  * empty (hi 0) when it has none. Only the thread that runs GE lists reads or writes it. */
 extern uint32_t g_ge_ram_lo, g_ge_ram_hi;
+/* 1 while the backend's depth buffer keeps more than the PSP's 16 bits (depth=32, ENHANCEMENT_CONTRACT.md 10.20): a 3D
+ * vertex then has ge_whole_depth, else ge_mapped_depth. The backend sets it. */
+extern int g_ge_whole_depth;
 
 /* ---- GPU transform and lighting (#318) ----------------------------------------------------
  *
@@ -918,6 +1097,7 @@ typedef struct GeTnlParams {
     float spec_exp;                        /* the specular power, as light_vertex uses it */
     uint32_t separate;                     /* 1: the highlight is added after the texture */
     GeTnlLight light[GE_TNL_LIGHTS];
+    uint32_t whole_depth;                  /* g_ge_whole_depth */
 } GeTnlParams;
 
 /* A PRIM for tnl_prim: `refs` holds `nrefs` vertex references in PRIM order, `tri` holds
@@ -1023,9 +1203,10 @@ typedef struct GeMotionVtx {
 /* GeMotionPrim.flags */
 #define GE_MOTION_PRIM_DEPTH_CLIP 0x01u   /* GE_CLIPENABLE is on */
 #define GE_MOTION_PRIM_CULL       0x02u   /* back faces are culled (never in clear mode) */
-#define GE_MOTION_PRIM_FLAT       0x04u   /* a triangle takes its last vertex's colour: flat shading or clear mode */
+#define GE_MOTION_PRIM_FLAT       0x04u   /* a triangle takes its last vertex's colour: flat shading. A clear sprite has it too */
 #define GE_MOTION_PRIM_FOG        0x08u   /* fog is on */
 #define GE_MOTION_PRIM_INDEXED    0x10u   /* the vertex type has an index format */
+#define GE_MOTION_PRIM_WHOLE_DEPTH 0x20u  /* depth is ge_whole_depth, not ge_mapped_depth */
 
 /* GeMotionPrim.state_class: clear mode alone, or the fragment units that are on. */
 #define GE_MOTION_CLASS_BLEND     0x01u

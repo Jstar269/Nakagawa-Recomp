@@ -77,28 +77,32 @@ def cb_gated_dispatch_failures(body):
 
 class CallbackCorrectnessTests(unittest.TestCase):
     def test_callback_waits_pump_callbacks(self):
-        for source, name in (
-            (HLE_SOURCE, "h_DelayThreadCBForUsec"),
-            (HLE_SOURCE, "h_WaitSemaCB"),
-            (HLE_SOURCE, "h_WaitEventFlagCB"),
-            (HLE_SOURCE, "h_WaitThreadEndCB"),
-            (HLE_SOURCE, "h_IoWaitAsyncCB"),
-            (SCHED_SOURCE, "sched_thread_sleep_cb"),
+        # Each wait with the call that hands it to the function its loop is in, where that is another
+        # one: a direct save state enters the loop from there too.
+        for source, name, call, loop in (
+            (HLE_SOURCE, "h_DelayThreadCBForUsec", "return delay_thread_cb_until(", "delay_thread_cb_until"),
+            (HLE_SOURCE, "h_WaitSemaCB", "return sema_wait_cb(", "sema_wait_cb"),
+            (HLE_SOURCE, "h_WaitEventFlagCB", "return evf_wait_cb(", "evf_wait_cb"),
+            (HLE_SOURCE, "h_WaitThreadEndCB", "h_WaitThreadEnd_impl(s, 1)", "thread_end_wait"),
+            (HLE_SOURCE, "h_IoWaitAsyncCB", "", "h_IoWaitAsyncCB"),
+            (SCHED_SOURCE, "sched_thread_sleep_cb", "return sched_thread_sleep_cb_loop(", "sched_thread_sleep_cb_loop"),
         ):
-            body = strip_comments(function_body(source, name))
-            if name == "h_WaitThreadEndCB":
-                self.assertIn("h_WaitThreadEnd_impl(s, 1)", body)
-                body = strip_comments(function_body(HLE_SOURCE, "h_WaitThreadEnd_impl"))
-            self.assertIn("sr_thread_dispatch_callbacks", body)
+            with self.subTest(wait=name):
+                self.assertIn(call, strip_comments(function_body(source, name)))
+                self.assertIn("sr_thread_dispatch_callbacks(", strip_comments(function_body(source, loop)))
 
     def test_shared_wait_thread_end_pumps_callbacks_only_for_the_cb_variant(self):
         # h_WaitThreadEnd (is_cb=0) and module stop share this impl with the CB
         # variant: every pump must sit in a block entered only when is_cb holds, so
         # a non-CB wait never runs a callback and the CB wait always can.
         self.assertIn("h_WaitThreadEnd_impl(s, 0)", HLE_SOURCE)
-        body = strip_comments(function_body(HLE_SOURCE, "h_WaitThreadEnd_impl"))
-        self.assertEqual(cb_gated_dispatch_failures(body), [])
-        self.assertGreater(body.count("sr_thread_dispatch_callbacks("), 0)
+        # Its checks and its loop, which a direct save state enters too, are two functions.
+        self.assertIn("return thread_end_wait(s, invocation, deadline, is_cb, 0);", HLE_SOURCE)
+        for name in ("h_WaitThreadEnd_impl", "thread_end_wait"):
+            with self.subTest(function=name):
+                body = strip_comments(function_body(HLE_SOURCE, name))
+                self.assertEqual(cb_gated_dispatch_failures(body), [])
+                self.assertGreater(body.count("sr_thread_dispatch_callbacks("), 0)
 
     def test_cb_gate_check_rejects_an_ungated_or_inverted_pump(self):
         gated = "{ if (is_cb && pending(self)) { sr_thread_dispatch_callbacks(); } }"
@@ -251,6 +255,7 @@ class CallbackCorrectnessTests(unittest.TestCase):
             self.assertIn(f"h_WaitThreadEnd_impl(s, {callback_flag})", body)
 
         impl = strip_comments(function_body(HLE_SOURCE, "h_WaitThreadEnd_impl"))
+        impl += strip_comments(function_body(HLE_SOURCE, "thread_end_wait"))
         self.assertIn("0x80020197u", impl)
         self.assertIn("sched_thread_exit_status(uid)", impl)
         self.assertIn("SCE_KERNEL_ERROR_WAIT_TIMEOUT", impl)

@@ -194,10 +194,21 @@ reference parks twice too, because a park writes `s->pc`.
 | `rs` | `rs` calls `rs_mid` in a loop, `rs_mid` calls `rs_inner` from two call sites, `rs_inner` calls leaf A in a loop: parks at an entry four frames deep, at a loop edge three deep, and at a loop edge in the outermost frame. `rs + 0x14` is a call's return PC and that loop's target, so both kinds of point exist at one PC |
 | `link` | a direct call in a conventional frame |
 | `zlink` | a direct call behind a taken linked branch: the point's label sits inside the branch's block |
-| `rs_tail` | its own entry resumes; `rs_inner` then runs under a tail drain and every park there must be refused as `tail-chain-live` |
-| `linkr` | its own entry resumes; its `jalr` goes through the dispatcher and every park under it must be refused as `frame-not-described` |
+| `rs_tail` | a body that leaves by a tail transfer: `rs_inner`, and the leaf below it, run in the call's own drain, and every park there resumes in that drain |
+| `rs_frame` | the same with a live frame handed on, which `rs_unframe` frees: a resumed drain that forgot what the chain owes returns 16 bytes too low |
+| `rs_jump` | that frame handed on by a computed jump to `rs_hop`, which ends in a direct one to `rs_unframe`: two drains are on the host stack |
+| `rs_dive` / `rs_skip` | a computed jump to a body that calls, and the same with a direct jump in between: a thread parks with a call above the computed jump |
+| `rs_deep` / `rs_over` | a computed jump to a frame that calls `rs_dive`: such a frame above another |
+| `rs_far` | `rs_inner` by a `jalr`: a second run leaves its loop to the interpreter, and a thread parked there has to be refused by that body's name |
+| `rs_leap` | a computed jump to `rs_frame` from a body that loads its `$sp`: only the inner of the two drains owes a restore, and without it the call returns 16 bytes too low |
+| `linkr` | a `jalr` through the dispatcher: the park at the dispatcher's own yield point must be refused as `frame-not-described`, because the callee is not entered yet, and the park in the callee resumes under the call |
 | `xtailmid` | entered by the host with no translation of its own (lane `MIXED`): the interpreter runs it and hands the frame to `xread`, whose park must be refused as `root-not-host-entry` in every build |
 | `flow-again` | the host enters the harness's trampoline, which leaves exception flow to `rs`; the dispatcher dispatches `rs` under the same call, and every park in it and under it must be refused as `root-not-host-entry` in every build |
+
+Then every other cell is parked at each of its yield points once: what can be described has to go on
+exactly as the uninterrupted run, and at least one thread per cell has to. A call or a tail step that no
+record describes, or a body with no points, may be refused. `rarewrite` is left out: it ends its process
+by a named stop in every tier.
 
 The first yield point of every case is the dispatcher's own, before any call record exists, and
 must be refused as `no-frames`; `xtailmid` and `flow-again` meet two of them.
@@ -227,14 +238,17 @@ refused, and a hand-written frame for `rs` must be refused as `body-not-resumabl
 The resume cases run last, and only when the phases before them reported no divergence: a resumed
 run is compared with the uninterrupted one, which means nothing once the lanes disagree, and a run
 that has already failed keeps its `cosim: FAIL` verdict instead of entering resumed runs, which
-have no step bound of their own.
+have no step bound of their own. For the same reason the first divergence of a resumed run ends the
+resume cases: a later run could stop the process by name before the harness gives its verdict.
 
 The three frames of the `rs` chain run nested in lane INTERP during the cell comparison, so they
 are written to end under every interpreter mutant the campaign has: the loop counter of `rs` steps outside a delay
 slot, after the loop head and before the call, and the three frames pop their stack before
 `jr $ra` instead of in its slot. With the counter in a `jal` slot and the pops in the return
 slots, the `skip-delay-slot` mutant never left the `rs` chain (a callee that keeps its frame hands its caller
-the callee's saved `$ra`), and the mutation gate could not count the run as a kill.
+the callee's saved `$ra`), and the mutation gate could not count the run as a kill. `rs_unframe` is
+entered by `j` and sets its loop counter in its second word, because the `wrong-jump-target` mutant
+drops the first.
 
 What this does not prove: the harness's park is a stub and it has one thread, so nothing here
 runs the real `sr_yield` or describes another fiber's records, and the uninterrupted run and the
@@ -242,8 +256,8 @@ snapshot come from one process. `mingw32-make aot-return-boundary-thread-selftes
 first two with the real scheduler (`test_resume_describe_from_the_scheduler` in
 `tests/native/hle_thread_selftest.c`): a thread whose yield services an alarm and then switches to
 a peer is refused from the alarm handler and described from the peer, on call records the test
-begins by hand, since that harness has no generated bodies. A thread parked in a blocking import,
-under a dispatched call or under a tail drain is refused, not resumed.
+begins by hand, since that harness has no generated bodies. A thread parked in a blocking import
+is refused, not resumed; the direct-state gate (`display-smoke-direct-state`) has those.
 
 ## Fail-closed negative corpus
 
@@ -327,7 +341,7 @@ returns through its callee's `jr $ra` instead.
 | `fpu_moves` | raw `mtc1`/`mov.s`/`mfc1` and `swc1`/`lwc1` traffic for NaNs, denormals, negative zero and integer aliases |
 | `fpu_compare` | all `c.cond.s` predicates with quiet/signaling NaNs on either operand side; checks FCC0 results |
 | `fpu_aot` | AOT-only instruction inventory checked against the independent scalar-FPU reference |
-| `rs` / `rs_mid` / `rs_inner` / `rs_tail` | **resume at a PC**: a three-deep call chain whose loops park, and a TAIL transfer into a body that parks (see above) |
+| `rs` / `rs_mid` / `rs_inner` / `rs_tail` / `rs_frame` / `rs_unframe` / `rs_jump` / `rs_hop` / `rs_leap` / `rs_far` / `rs_dive` / `rs_skip` / `rs_deep` / `rs_over` | **resume at a PC**: a three-deep call chain whose loops park, and a TAIL transfer into a body that parks (see above) |
 | `xcall` / `xtail` / `xnest` | **cross-tier** — a returning call and a tail transfer that each drop into the interpreter mid-run and hand back, and an interpreted caller that calls back into a registered body |
 | `spleak` | **positive control** — an unbalanced `$sp` epilogue |
 
@@ -461,13 +475,14 @@ runs the slot once more; `eslot`, `eslot_likely` and `eslot_call` must diverge.
 Making `beql $zero, $zero` a terminator too would be an equivalent mutant (its slot
 and target are the same either way when taken) and is not claimed.
 
-Six more generator mutants damage the pass that writes resume points, and run in a lane of
+Seven more generator mutants damage the pass that writes resume points, and run in a lane of
 their own against the resume lane (`--state-resume`): a call point that continues without running
 the frame above it, a loop edge that parks naming its own PC instead of its target (killed as a
 description the build then refuses), a loop point that runs the body from its entry (a point that
 exists and validates, killed by the comparison), an entry that
 counts its yield point again when it is resumed, a resumed body that takes the live `$sp` for its
-entry `$sp`, and a call whose resume label sits after its drain and end check. The entry mutant
+entry `$sp`, a call whose resume label sits after its drain and end check, and a call through the
+dispatcher that skips the rest of its dispatch. The entry mutant
 changes no register and no byte of memory: only the yield-point count and the second park catch it.
 The rule that a point's label sits at function scope has no mutant: the fixture has no body it
 would change, so `StateResumeTests` in `tools/test_codegen_continuations.py` pins it on constructed

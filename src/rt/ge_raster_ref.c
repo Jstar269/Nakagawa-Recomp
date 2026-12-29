@@ -362,9 +362,21 @@ uint32_t sr_ge_plane_setup_anchored(const SrGeRasterParams* params, const SrGeSe
 
 uint32_t sr_ge_plane_setup(const SrGeRasterParams* params, const SrGeSetupRecipTable* table, const SrGeVertex tri[3],
                            const int32_t attr[3], SrGePlane* out) {
-    int anchor = sr_ge_plane_anchor_leftmost(params, tri);
-    if (anchor < 0) {
-        return SR_GE_RASTER_FLAG_INVALID;
+    int top = 0, bottom = 0, anchor;
+    if (!sr_ge_raster_params_valid(params) || !tri) return SR_GE_RASTER_FLAG_INVALID;
+    for (int i = 1; i < 3; ++i) {
+        if (tri[i].y < tri[top].y) top = i;
+        if (tri[i].y > tri[bottom].y) bottom = i;
+    }
+    if (top == bottom) return sr_ge_plane_setup_anchored(params, table, tri, attr, 0, out);
+    const int mid = 3 - top - bottom;
+    if (tri[mid].y == tri[top].y) anchor = tri[mid].x < tri[top].x ? mid : top;
+    else if (tri[mid].y == tri[bottom].y) anchor = tri[mid].x < tri[bottom].x ? mid : bottom;
+    else if (tri[top].x == tri[bottom].x)
+        anchor = params->anchor_tie == SR_GE_ANCHOR_TIE_FIRST && bottom < top ? bottom : top;
+    else {
+        const int right = sr_ge_area2(&tri[top], &tri[mid], &tri[bottom]) > 0;
+        anchor = (tri[top].x < tri[bottom].x) == right ? top : bottom;
     }
     return sr_ge_plane_setup_anchored(params, table, tri, attr, anchor, out);
 }

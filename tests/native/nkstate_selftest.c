@@ -54,6 +54,7 @@
 #include <unistd.h>
 #endif
 #include <wchar.h>
+#include <dirent.h>
 
 /* No GE renderer is linked by this harness. A test may stand one in: while it holds VRAM
  * bytes not yet written back (g_sr_vram_read_pending), a CPU read first materializes them,
@@ -582,6 +583,11 @@ static void test_refusals(void) {
     nkstate_buf_free(&good);
 }
 
+static NkStateStatus changing_save(void *ctx, NkStateBuf *out, char *detail, size_t cap) {
+    (void)detail; (void)cap;
+    return nkstate_buf_put_u32(out, ++*(uint32_t *)ctx) ? NKSTATE_OK : NKSTATE_NO_MEMORY;
+}
+
 static void test_capture_refusals(void) {
     NkStateIdentity self = test_identity();
     NkStateBuf out = {0};
@@ -607,6 +613,13 @@ static void test_capture_refusals(void) {
     CHECK(st == NKSTATE_NOT_QUIET && strstr(detail, "mid-execution") != NULL && strstr(detail, "'ge'") != NULL,
           "a busy subsystem gave %s (%s)", nkstate_status_name(st), detail);
     CHECK(out.data == NULL, "a not-quiet capture produced bytes");
+
+    uint32_t calls = 0;
+    NkStateExporter changing = {"TEST", "changing", 1u, changing_save, never_load, &calls};
+    st = nkstate_capture(&self, NULL, 0u, &changing, 1u, &out, detail, sizeof detail);
+    CHECK(st == NKSTATE_NOT_HELD && calls == 2 && !out.data && strstr(detail, "TEST"),
+          "a segment changed between saves: %s (%s)", nkstate_status_name(st), detail);
+    nkstate_buf_free(&out);
 
     NkStateIdentity anon = self;
     memset(anon.runtime, 0, sizeof anon.runtime);
@@ -678,6 +691,51 @@ static void test_segment_payload_refusals(void) {
     nkstate_buf_free(&out);
 }
 
+/* ---- "PAGE": the guest arena, only its pages that hold anything ------------------------ */
+
+static void test_pages_segment(void) {
+    enum { PAGES = 5 };
+    static uint8_t src[PAGES * NKSTATE_PAGE_BYTES], dst[sizeof src], before[sizeof src];
+    const size_t entry = 4u + (size_t)NKSTATE_PAGE_BYTES;
+    NkStateBuf seg = {0}, back = {0};
+    char detail[256] = "";
+    memset(src, 0, sizeof src);
+    src[1u * NKSTATE_PAGE_BYTES] = 1u;                        /* a page's first byte */
+    src[4u * NKSTATE_PAGE_BYTES + NKSTATE_PAGE_BYTES - 1u] = 2u; /* the arena's last byte */
+    memset(dst, 0xA5, sizeof dst);
+    memcpy(before, dst, sizeof dst);
+    CHECK(nkstate_pages_save(src, sizeof src, &seg, detail, sizeof detail) == NKSTATE_OK, "pages save: %s", detail);
+    CHECK(seg.len == 12u + 2u * entry, "two held pages make a segment of %zu bytes", seg.len);
+
+    /* Every refusal comes before a byte is written. */
+    CHECK(nkstate_pages_load(dst, sizeof dst - NKSTATE_PAGE_BYTES, seg.data, seg.len, detail, sizeof detail) ==
+              NKSTATE_SEGMENT_PAYLOAD, "an arena of another size was loaded");
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, seg.len - 1u, detail, sizeof detail) ==
+              NKSTATE_SEGMENT_PAYLOAD, "a short segment was loaded");
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, 11u, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
+          "a segment with no whole header was loaded");
+    const uint8_t second = seg.data[12u + entry];
+    seg.data[12u + entry] = 1u;   /* the first held page again */
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, seg.len, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
+          "a page named twice was loaded");
+    seg.data[12u + entry] = PAGES;
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, seg.len, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
+          "a page past the arena was loaded");
+    seg.data[12u + entry] = second;
+    CHECK(memcmp(dst, before, sizeof dst) == 0, "a refused pages load wrote bytes");
+
+    /* A page the segment does not hold is zero, whatever was there. */
+    CHECK(nkstate_pages_load(dst, sizeof dst, seg.data, seg.len, detail, sizeof detail) == NKSTATE_OK,
+          "pages load: %s", detail);
+    CHECK(memcmp(src, dst, sizeof src) == 0, "the loaded arena differs");
+    CHECK(nkstate_pages_save(dst, sizeof dst, &back, detail, sizeof detail) == NKSTATE_OK && back.len == seg.len &&
+              memcmp(back.data, seg.data, seg.len) == 0, "the loaded arena saves back differently");
+    CHECK(nkstate_pages_save(src, sizeof src - 1u, &back, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
+          "an arena of a page and a part was saved");
+    nkstate_buf_free(&seg);
+    nkstate_buf_free(&back);
+}
+
 /* ---- "FRMS": resume frames are bound to the build that wrote them (#2172) ------------- */
 
 typedef struct {
@@ -698,11 +756,13 @@ static NkStateStatus frames_load(void *ctx, const uint8_t *p, size_t len, char *
 static void test_frames_segment(void) {
     /* Two threads: one three frames deep, parked at a loop edge; one parked at its entry. */
     SrResumeFrame deep[3] = {
-        {0x08804000u, 0x08804020u, SR_RESUME_POINT_CALL, 0x09fff000u},
-        {0x08804100u, 0x08804118u, SR_RESUME_POINT_CALL, 0x09ffefe0u},
-        {0x08804200u, 0x08804210u, SR_RESUME_POINT_YIELD, 0x09ffefc0u},
+        {0x08804000u, 0x08804020u, SR_RESUME_POINT_CALL, 0x09fff000u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
+        /* This body was reached by a tail transfer. */
+        {0x08804100u, 0x08804118u, SR_RESUME_POINT_CALL, 0x09ffefe0u, SR_RESUME_TAIL | SR_RESUME_TAIL_COMPUTED | 3u,
+         0x09ffefe8u, 0x09ffeff0u, 0x09ffefd0u, SR_RESUME_TAIL | 3u, 0x09ffefe4u, 0x09ffefd4u},
+        {0x08804200u, 0x08804210u, SR_RESUME_POINT_YIELD, 0x09ffefc0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
     };
-    SrResumeFrame shallow[1] = {{0x08804300u, 0x08804300u, SR_RESUME_POINT_ENTRY, 0x09ffd000u}};
+    SrResumeFrame shallow[1] = {{0x08804300u, 0x08804300u, SR_RESUME_POINT_ENTRY, 0x09ffd000u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}};
     FramesCtx saved = {{{0x101u, 3u, 3u, deep}, {0x102u, 1u, 1u, shallow}}, 0u};
     SrResumeFrame got_deep[4], got_shallow[4];
     FramesCtx loaded = {{{0x101u, 0u, 4u, got_deep}, {0x102u, 0u, 4u, got_shallow}}, 0u};
@@ -756,7 +816,7 @@ static void test_frames_segment(void) {
      * Each is refused whole. */
     NkStateBuf seg = {0};
     CHECK(nkstate_frames_save(saved.threads, 2u, &seg, detail, sizeof detail) == NKSTATE_OK, "frames save");
-    CHECK(seg.len == 4u + (8u + 3u * 16u) + (8u + 16u), "FRMS segment is %zu bytes", seg.len);
+    CHECK(seg.len == 4u + (8u + 3u * 44u) + (8u + 44u), "FRMS segment is %zu bytes", seg.len);
     NkStateThreadFrames wrong_uid[2] = {{0x101u, 0u, 4u, got_deep}, {0x1ffu, 0u, 4u, got_shallow}};
     memset(got_deep, 0, sizeof got_deep);
     CHECK(nkstate_frames_load(wrong_uid, 2u, seg.data, seg.len, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,
@@ -1038,6 +1098,10 @@ static void test_checkpoint_stream(void) {
 #define RR_SCRATCH (DATA_BASE + 0x3000u)
 #define RR_PERTURB (DATA_BASE + 0x2000u)
 
+/* Stand in for the HLE library in the replay child. */
+static int g_jpeg_open;
+int sr_jpeg_initialized(void) { return g_jpeg_open; }
+
 static unsigned g_live_polls, g_live_abandons, g_live_request, g_live_request_polls;
 
 typedef struct {
@@ -1086,6 +1150,7 @@ static int parse_child_options(const char *arg) {
         else if (strncmp(opt, "quit=", 5) == 0) g_child.quit = atoi(opt + 5);
         else if (strncmp(opt, "filemax=", 8) == 0) g_child.file_max = (unsigned)atoi(opt + 8);
         else if (strncmp(opt, "fulldisk=", 9) == 0) g_child.full_disk = atoi(opt + 9);
+        else if (strcmp(opt, "jpeg") == 0) g_jpeg_open = 1;
         else if (strcmp(opt, "extra") == 0) g_child.osk_extra = 1;
         else if (strcmp(opt, "osk-unavailable") == 0) g_child.osk_unavailable = 1;
         else if (strncmp(opt, "pad=", 4) == 0) g_child.pad_seed = (unsigned)atoi(opt + 4);
@@ -2029,8 +2094,20 @@ static void test_played_recording(void) {
     rr_env("", "");
 }
 
+static void check_temporaries(const char *live) {
+    const char prefix[] = "nkstate_selftest_replace.nkstate.tmp.";
+    DIR *dir = opendir(SR_SELFTEST_BUILD_ROOT);
+    CHECK(dir != NULL, "cannot check temporary files");
+    if (!dir) return;
+    struct dirent *entry;
+    while ((entry = readdir(dir)))
+        if (!strncmp(entry->d_name, prefix, strlen(prefix)))
+            CHECK(!strcmp(entry->d_name, live), "left temporary file %s", entry->d_name);
+    closedir(dir);
+}
+
 /* A failed write never truncates a good state (audit F-243a2741): the writer goes through
- * "<path>.tmp" and replaces the target only after the write, flush, flush to the disk and close
+ * an exclusive temporary and replaces the target only after the write, flush, flush to the disk and close
  * succeed. A write that stops part way, or a failed flush to the disk, is NKSTATE_IO_ERROR, the
  * earlier state stays byte for byte, and no temp file is left; a later good write replaces the
  * state whole. */
@@ -2045,7 +2122,21 @@ static void test_write_file_keeps_a_good_state(void) {
               nkstate_buf_put(&next, next_bytes, sizeof next_bytes - 1u),
           "replace: buffers");
     (void)remove(path);
-    (void)remove(tmp);
+    char live[192], owner[128];
+#ifdef _WIN32
+    unsigned long pid = GetCurrentProcessId();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    snprintf(owner, sizeof owner, "nkstate_selftest_replace.nkstate.tmp.%lu.123", pid);
+    snprintf(live, sizeof live, "%s/%s", SR_SELFTEST_BUILD_ROOT, owner);
+    const char *stale = SR_SELFTEST_BUILD_ROOT "/nkstate_selftest_replace.nkstate.tmp.2147483647.123";
+    const char *files[] = {tmp, live, stale};
+    for (unsigned i = 0; i < 3; ++i) {
+        FILE *f = fopen(files[i], "wb");
+        CHECK(f != NULL, "seed temporary");
+        if (f) { fputc('X', f); fclose(f); }
+    }
 
     NkStateStatus st = nkstate_write_file(path, &good, detail, sizeof detail);
     CHECK(st == NKSTATE_OK, "replace: first write: %s %s", nkstate_status_name(st), detail);
@@ -2060,9 +2151,7 @@ static void test_write_file_keeps_a_good_state(void) {
           "replace: the good state did not survive a failed write (%s, %zu bytes, want %zu)",
           nkstate_status_name(st), read.len, good.len);
     nkstate_buf_free(&read);
-    FILE *left = fopen(tmp, "rb");
-    CHECK(left == NULL, "replace: a failed write left %s", tmp);
-    if (left) fclose(left);
+    check_temporaries(owner);
 
     /* Every byte written, but the flush to the disk fails: still no replace. */
     nkstate_test_set_sync_fault(1);
@@ -2075,22 +2164,25 @@ static void test_write_file_keeps_a_good_state(void) {
           "replace: the good state did not survive a failed flush to the disk (%s, %zu bytes, want %zu)",
           nkstate_status_name(st), read.len, good.len);
     nkstate_buf_free(&read);
-    left = fopen(tmp, "rb");
-    CHECK(left == NULL, "replace: a failed flush to the disk left %s", tmp);
-    if (left) fclose(left);
+    check_temporaries(owner);
 
     st = nkstate_write_file(path, &next, detail, sizeof detail);
     CHECK(st == NKSTATE_OK, "replace: the second write: %s %s", nkstate_status_name(st), detail);
     st = nkstate_read_file(path, &read, detail, sizeof detail);
     CHECK(st == NKSTATE_OK && read.len == next.len && memcmp(read.data, next.data, next.len) == 0,
           "replace: a good write did not replace the state whole (%zu bytes, want %zu)", read.len, next.len);
-    left = fopen(tmp, "rb");
-    CHECK(left == NULL, "replace: a good write left %s", tmp);
-    if (left) fclose(left);
+    check_temporaries(owner);
 
     nkstate_buf_free(&read);
     nkstate_buf_free(&good);
     nkstate_buf_free(&next);
+    for (unsigned i = 0; i < 2; ++i) {
+        FILE *f = fopen(files[i], "rb");
+        CHECK(f && fgetc(f) == 'X', "another writer lost its temporary");
+        if (f) fclose(f);
+        (void)remove(files[i]);
+    }
+    (void)remove(stale);
     (void)remove(path);
 }
 
@@ -2475,6 +2567,18 @@ static void test_save_load(void) {
         (void)remove(SS_FILE);
     }
 
+    /* The replay checkpoint cannot verify an open JPEG library. */
+    rr_env("", "");
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    set_env("SR_SAVESTATE_AT", "12");
+    rr_opt("jpeg");
+    log = rr_run(&st);
+    final_state(log, got, sizeof got);
+    CHECK(st == 0 && strstr(log, "SAVESTATE_REFUSED reason=not-quiet frame=12 detail=sceJpeg is open") != NULL &&
+              strstr(log, "SAVESTATE_SAVED") == NULL && strcmp(got, want) == 0,
+          "save with sceJpeg open: exit %d: %.400s", st, log);
+    free(log);
+
     /* A folder that is not there: io-error, named, and the run goes on. */
     rr_env("", "");
     set_env("SR_SAVESTATE_DIR", SS_MISSING_DIR);
@@ -2730,6 +2834,7 @@ int main(int argc, char **argv) {
     test_capture_refusals();
     test_capture_writes_required_first();
     test_segment_payload_refusals();
+    test_pages_segment();
     test_frames_segment();
     test_golden();
     test_checkpoints();

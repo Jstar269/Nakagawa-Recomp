@@ -566,7 +566,7 @@ static void test_planes(void) {
         CHECK(v - v0 == pl.dx, "one subpixel step adds dx");
     }
 
-    /* R4 anchoring: leftmost vertex, start equals the anchor attribute. */
+    /* A4: the middle vertex is left of the long edge. */
     tri[0] = vtx(300, 10);
     tri[1] = vtx(20, 200);
     tri[2] = vtx(500, 400);
@@ -575,9 +575,9 @@ static void test_planes(void) {
     attr[1] = 77;
     attr[2] = -9;
     sr_ge_plane_setup(&p, &t, tri, attr, &pl);
-    CHECK(pl.ax == 20 && pl.ay == 200 && pl.start == 77 * 256, "plane anchored at the leftmost vertex");
-    sr_ge_plane_eval(&pl, 20, 200, &v);
-    CHECK(v == 77 * 256, "anchor value is exact");
+    CHECK(pl.ax == 500 && pl.ay == 400 && pl.start == -9 * 256, "plane starts at the right end");
+    sr_ge_plane_eval(&pl, 500, 400, &v);
+    CHECK(v == -9 * 256, "anchor value is exact");
     /* A3 ties */
     tri[2] = vtx(20, 50);
     CHECK(sr_ge_plane_anchor_leftmost(&p, tri) == 2, "TOPMOST tie picks the smaller y");

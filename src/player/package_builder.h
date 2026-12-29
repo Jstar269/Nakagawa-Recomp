@@ -302,6 +302,9 @@ typedef struct {
     uint64_t start_time_ms;
     uint32_t elapsed_ms;
     bool is_building;
+    /* The disc is checked before the builder starts (package_builder_begin_disc_check):
+       is_building is true and there is no child yet. */
+    bool checking_disc;
     bool is_complete;
     bool is_failed;
     bool is_cancelled;
@@ -356,6 +359,13 @@ void package_builder_init_session(
     const char *disc_id,
     const char *title_name
 );
+
+/* The build's first part, before package_builder_start (#6154): the caller checks the disc on a
+ * worker. The session counts as building, so no other build starts and Cancel ends it.
+ * package_builder_end_disc_check leaves it ready for package_builder_start; it does nothing once
+ * the check was cancelled. */
+void package_builder_begin_disc_check(PackageBuildSession *session);
+void package_builder_end_disc_check(PackageBuildSession *session);
 
 /* Fraction of the compile parts finished, or -1 when no part count is known
  * (the build card then shows an indeterminate bar). */
@@ -716,10 +726,10 @@ typedef struct {
 
 /* The native HTTPS transport, redirects followed only within the allowed hosts: WinHTTP on
  * Windows, the system's libcurl on Linux (loaded at the first request, never at start; where
- * it is missing every request is refused with PACKAGE_HTTP_REFUSED_NO_CLIENT), NULL where
- * there is none (Android's is the player host's, built on package_http_open_following). Its
- * context is NULL or a PackageHttpOptions. A status other than 200 fails, and the response
- * then carries it in http_status. */
+ * it is missing every request is refused with PACKAGE_HTTP_REFUSED_NO_CLIENT), the system's own
+ * client on Android (HttpsGet.java, built on package_http_open_following), NULL where there is
+ * none. Its context is NULL or a PackageHttpOptions. A status other than 200 fails, and the
+ * response then carries it in http_status. */
 PackageHttpOpen package_builder_native_transport(void);
 /* Whether that transport can send a request on this device: there is one and, on Linux, the
  * system's libcurl loads (package_http_curl_system). The first call loads it, so ask when the
@@ -728,8 +738,8 @@ bool package_builder_can_download(void);
 
 /* One HTTPS request through the same native implementation used by the download
  * transport. The caller supplies an exact allowed-host set; redirects are refused, and
- * non-200 HTTP responses are returned for the caller to parse. The libcurl transport sends
- * GET only: any other method fails there with nothing sent. */
+ * non-200 HTTP responses are returned for the caller to parse. The libcurl and Android
+ * transports send GET only: any other method fails there with nothing sent. */
 bool package_builder_native_transport_request(
     void *options, const char *url, const char *allowed_hosts,
     const char *method, const char *content_type,

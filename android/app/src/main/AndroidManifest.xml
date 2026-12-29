@@ -5,6 +5,13 @@
 
     <!-- Online play is off by default. The :title process connects to the selected relay. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Settings > Updates' Install hands a downloaded and verified APK to the system installer,
+         which asks the player to confirm (AppUpdate.java, #5102). Android asks for this
+         permission only when the player presses Install. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Settings > Updates' Download asks first on a connection that may charge for data
+         (AppUpdate.connectionMayCharge, #5103). Granted at install; it never connects. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <uses-feature android:glEsVersion="0x00020000" />
     <!-- Vulkan 1.1 is required: the game presenter creates a Vulkan 1.1 instance and its shaders are
@@ -89,6 +96,11 @@
             </intent-filter>
         </activity>
 
+        <!-- PackageInstaller holds the explicit PendingIntent to this app-private receiver. -->
+        <receiver
+            android:name=".AppUpdate$StatusReceiver"
+            android:exported="false" />
+
         <!-- One title's runtime, in its own process, as the desktop runs one child process per
              title (src/core/nk_platform_posix.c, Android section). singleTask: a second start
              while a title runs brings that run to the front instead of starting another
@@ -99,6 +111,26 @@
             android:exported="false"
             android:launchMode="singleTask"
             android:screenOrientation="fullUser"
+            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
+            android:preferMinimalPostProcessing="true" />
+
+        <!-- The same activity for a handheld held one way up (TitleActivity.entry, #6103): Android
+             turns the screen to this entry's orientation before the game's process exists. The
+             launcher starts one of the three, the same one each time on a device. -->
+        <activity
+            android:name=".TitleActivity$Landscape"
+            android:process=":title"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="landscape"
+            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
+            android:preferMinimalPostProcessing="true" />
+        <activity
+            android:name=".TitleActivity$ReverseLandscape"
+            android:process=":title"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="reverseLandscape"
             android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
             android:preferMinimalPostProcessing="true" />
 

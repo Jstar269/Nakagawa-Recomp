@@ -16,6 +16,7 @@ need explicit private-title opt-in and the real decrypted EBOOT.
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -316,27 +317,30 @@ class TestCodeThatRunsOffTheNamedSections(unittest.TestCase):
 
     LEAF = (0x24420001, 0x03E00008, 0)  # addiu $v0, $v0, 1; jr $ra; nop
 
-    def _analyzed(self, named, after, section=None, report=None):
-        words = {0x1000 + 4 * i: word for i, word in enumerate((*named, *after))}
+    def _analyzed(self, named, after, section=None, report=None, padding=()):
+        words = {0x1000 + 4 * i: word for i, word in enumerate((*named, *padding, *after))}
         elf = FakeElf(words)
         elf.sections[0]["size"] = 4 * len(named)
         if section is not None:
-            elf.sections.append({"nm": section, "typ": 1, "flags": 2, "addr": 0x1000 + 4 * len(named),
-                                 "off": 4 * len(named), "size": 4 * len(after)})
+            start = 4 * len((*named, *padding))
+            elf.sections.append({"nm": section, "typ": 1, "flags": 2, "addr": 0x1000 + start,
+                                 "off": start, "size": 4 * len(after)})
         return analyze.analyze(elf, report=report)
 
     def test_every_straight_line_makes_the_next_word_an_entry(self):
         load = 0x24020001  # addiu $v0, $zero, 1
         for name, named in (("word", (load,)), ("call", (_jal(0x1000), 0)),
                             ("call in the last word", (_jal(0x1000),)),
-                            ("jalr", (0x0080F809, 0)), ("bne", (0x1480FFFF, 0)),
+                            ("jalr", (0x0080F809, 0)), ("jalr in the last word", (0x0080F809,)),
+                            ("bne", (0x1480FFFF, 0)),
                             ("bnel", (0x5480FFFF, 0)), ("bal", (0x0411FFFF, 0))):
             with self.subTest(name):
                 # The slot of a transfer in the last word stands after the section.
-                slot = (0,) if name == "call in the last word" else ()
+                slot = (0,) if name.endswith("in the last word") else ()
                 entry = 0x1000 + 4 * len((*named, *slot))
                 starts, ranges = self._analyzed(named, (*slot, *self.LEAF, load, load))
                 self.assertIn(entry, starts)
+                self.assertNotIn(entry - 4, starts - {0x1000})  # a slot belongs to its transfer
                 self.assertEqual(ranges, [(0x1000, entry + 12)])  # only what it reaches
 
     def test_a_line_that_a_transfer_ends_makes_none(self):
@@ -374,6 +378,60 @@ class TestCodeThatRunsOffTheNamedSections(unittest.TestCase):
                 self.assertEqual(starts, {0x1000, 0x1010, 0x1018})
         starts, _ranges = self._analyzed((0x03E00008, 0, 0, 0x24020001), self.LEAF)
         self.assertEqual(starts, {0x1000, 0x1008, 0x100C, 0x1010})
+
+    def test_which_words_are_the_padding_that_ends_a_span(self):
+        elf = FakeElf({0x1000 + 4 * i: word for i, word in enumerate(
+            (0x24020001, 0, 0, 0x24020001, 0, BREAK, 0xFFFFFFFF))})
+        for ranges, padding in (([(0x1000, 0x101C)], {0x1010, 0x1014, 0x1018}),
+                                ([(0x1000, 0x100C), (0x1010, 0x1018)], {0x1004, 0x1008, 0x1010, 0x1014}),
+                                ([(0x1004, 0x1008)], {0x1004}), ([(0x1000, 0x1010)], set())):
+            with self.subTest(ranges=ranges):
+                self.assertEqual({a for a in range(0xFFC, 0x1024, 4)
+                                  if analyze.ends_in_padding(elf, a, ranges)}, padding)
+        # Asked for each word of a long tail, it reads the tail once, not once per word.
+        tail = FakeElf({0x1000 + 4 * i: 0 for i in range(500)})
+        with mock.patch.object(tail, "read_at_vaddr", wraps=tail.read_at_vaddr) as read:
+            self.assertTrue(all(analyze.ends_in_padding(tail, a, [(0x1000, 0x17D0)])
+                                for a in range(0x1000, 0x17D0, 4)))
+        self.assertLessEqual(read.call_count, 501)
+
+    def test_the_ends_of_the_code_that_something_runs_off_are_reported(self):
+        # By them code generation tells padding that runs from padding that does not: a pointer in
+        # the data makes it an entry either way.
+        load, ret, branch = 0x24020001, 0x03E00008, 0x14800004            # bne $a0, $zero, 0x1014
+        for name, named, padding, entries, ends in (
+                ("nothing", (ret, 0, 0, 0), (), (0x1008,), set()),
+                ("nothing, two entries", (ret, 0, 0, 0), (), (0x1008, 0x100C), set()),
+                ("nothing, behind the section", (ret, 0), (0, 0), (0x1008,), set()),
+                ("line", (load, load, 0, 0), (), (0x1008,), {0x1010}),
+                ("line into its second word", (load, load, 0, 0), (), (0x100C,), {0x1010}),
+                ("line, behind the section", (load, load), (0, 0), (0x1008,), {0x1008, 0x1010}),
+                ("line, no padding", (load, load), (), (), {0x1008}),
+                ("call that returns", (_jal(0x1000), 0, 0), (), (0x1008,), {0x100C}),
+                ("call to it", (_jal(0x1010), 0, ret, 0, 0, 0), (), (), {0x1018}),
+                ("call to it, behind the section", (_jal(0x1010), 0, ret, 0), (0, 0), (0x1010,), {0x1018}),
+                ("jump to it", (0x08000404, 0, ret, 0, 0, 0), (), (), {0x1018}),
+                ("the image starts in it", (0, 0), (), (), {0x1008}),
+                ("branch between two entries", (branch, 0, ret, 0, 0, 0, 0), (), (0x1010, 0x1018),
+                 {0x101C})):
+            with self.subTest(name):
+                report = {}
+                starts, _ranges = self._analyzed(named, entries, ".rodata" if entries else None,
+                                                 report, padding)
+                self.assertLessEqual({0x1000, *entries}, starts)
+                self.assertEqual(report["run_off"], ends)
+        # With code behind the section: the build of a guest module owns .text alone, so its end counts too.
+        report = {}
+        self._analyzed((_jal(0x1010), 0, ret, 0, 0, 0), self.LEAF, report=report)
+        self.assertEqual(report["run_off"], {0x1018})
+
+    def test_a_discovery_that_is_undone_forgets_the_ends_it_ran_off(self):
+        d = analyze._Discovery(FakeElf({0x1000: 0x24020001, 0x1004: 0}), None, False, True)
+        before = analyze._discovery_state(d)
+        d.trace(0x1000, d.ranges)
+        self.assertEqual(d.run_off, {0x1008})
+        analyze._restore_discovery(d, before)
+        self.assertEqual(d.run_off, set())
 
 
 class TestPaddingAfterAReturn(unittest.TestCase):

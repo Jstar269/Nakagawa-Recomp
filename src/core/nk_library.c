@@ -187,6 +187,7 @@ static NkResult library_put(NkLibrary *lib, const NkGameEntry *entry, bool fresh
              existing->iso_size_bytes == 0 || merged.iso_size_bytes == 0)) {
             memcpy(merged.content_sha1, existing->content_sha1, sizeof(merged.content_sha1));
             memcpy(merged.content_crc32, existing->content_crc32, sizeof(merged.content_crc32));
+            memcpy(merged.disc_stamp, existing->disc_stamp, sizeof(merged.disc_stamp));
             merged.disc_verification = existing->disc_verification;
         }
         *existing = merged;
@@ -361,6 +362,7 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
         if (g->content_sha1[0]) {
             write_json_string_field(f, "content_sha1", g->content_sha1);
             write_json_string_field(f, "content_crc32", g->content_crc32);
+            if (g->disc_stamp[0]) write_json_string_field(f, "disc_stamp", g->disc_stamp);
         }
         if (g->disc_key_version != 0u) {
             fprintf(f, "      \"disc_key_version\": %u,\n", (unsigned)g->disc_key_version);
@@ -729,6 +731,10 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                         break;
                     }
                     memcpy(field, value, field_size);
+                    p = next_p;
+                } else if (strcmp(key, "disc_stamp") == 0) {
+                    next_p = parse_string_val(p, entry.disc_stamp, sizeof(entry.disc_stamp));
+                    if (!next_p || !library_hex_field(entry.disc_stamp, 64)) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "disc_verification") == 0) {
                     /* A tier name this build does not know reads as not

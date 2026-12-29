@@ -85,6 +85,7 @@ typedef struct {
        share a disc ID and stay two records (nk_library.h). */
     char content_sha1[41];
     char content_crc32[9];
+    char disc_stamp[65]; /* file identity and change times at verification, or empty */
     /* Which key disc_id is (NkIsoMetadata.disc_key_version): 1 or 2 for a content
        key, 0 for a disc's own ID or an entry written before versions were recorded.
        An entry keeps the key it was made with (nk_iso_library_key_match). */

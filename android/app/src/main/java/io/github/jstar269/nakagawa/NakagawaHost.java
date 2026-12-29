@@ -4,6 +4,7 @@
 package io.github.jstar269.nakagawa;
 
 import android.app.Activity;
+import android.app.UiModeManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -11,6 +12,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.AssetManager;
+import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.hardware.Sensor;
 import android.net.Uri;
@@ -219,12 +221,10 @@ final class NakagawaHost {
     }
 
     /**
-     * Asks for the handheld's own landscape and returns true, or returns false where the activity
-     * follows the user's rotation setting, including portrait. Decided once per process so a controller
-     * connected or removed later never turns the screen. Each activity calls it before SDL starts
-     * and again in place of SDL's own request, which would let the sensor turn the window.
+     * This device's {@link #handheldLandscape(int[], boolean, boolean, int)}. Decided once in each
+     * process, so a controller connected or removed later never turns the screen.
      */
-    static synchronized boolean holdHandheldLandscape(Activity activity) {
+    static synchronized int deviceLandscape(Activity activity) {
         if (sHandheldLandscape == null) {
             PackageManager packages = activity.getPackageManager();
             sHandheldLandscape = handheldLandscape(systemHomes(packages), hasGamepad(),
@@ -232,8 +232,18 @@ final class NakagawaHost {
                     Resources.getSystem().getConfiguration().smallestScreenWidthDp);
             Log.i(TAG, "HANDHELD_LANDSCAPE " + sHandheldLandscape);
         }
-        if (sHandheldLandscape == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) return false;
-        activity.setRequestedOrientation(sHandheldLandscape);
+        return sHandheldLandscape;
+    }
+
+    /**
+     * Asks for the handheld's own landscape and returns true, or returns false where the activity
+     * follows the user's rotation setting, including portrait. Each activity calls it before SDL
+     * starts and again in place of SDL's own request, which would let the sensor turn the window.
+     */
+    static boolean holdHandheldLandscape(Activity activity) {
+        int landscape = deviceLandscape(activity);
+        if (landscape == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) return false;
+        activity.setRequestedOrientation(landscape);
         return true;
     }
 
@@ -399,6 +409,14 @@ final class NakagawaHost {
     }
 
     /**
+     * What nk_platform_device_form() is told (#5109): "tv" on a TV, by the mode it runs in or, for
+     * a box that doesn't report the mode, by its TV home screen, else "touch".
+     */
+    static String deviceForm(int uiMode, boolean leanback) {
+        return uiMode == Configuration.UI_MODE_TYPE_TELEVISION || leanback ? "tv" : "touch";
+    }
+
+    /**
      * Sets the environment and unpacks the bundled app files when this APK version has not yet.
      * The toolchain is not unpacked here, on the UI thread: the launcher starts that
      * ({@link #startToolchain}) and its variables are set once it is complete.
@@ -418,6 +436,10 @@ final class NakagawaHost {
         setenv("NK_ANDROID_DATA_DIR", data.getAbsolutePath());
         setenv("NK_ANDROID_APP_DIR", app.getAbsolutePath());
         setenv("NK_ANDROID_NATIVE_LIB_DIR", context.getApplicationInfo().nativeLibraryDir);
+        UiModeManager modes = context.getSystemService(UiModeManager.class);
+        setenv("NK_ANDROID_DEVICE_FORM", deviceForm(
+                modes == null ? Configuration.UI_MODE_TYPE_UNDEFINED : modes.getCurrentModeType(),
+                context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)));
         String apk = apkStamp(context);
         String stamp = apk != null ? apk : "unknown";
         File stampFile = new File(app, ".unpacked");
