@@ -21710,6 +21710,7 @@ static void test_title_enhancement_card(void) {
     /* The sentence wraps; its lines are dumped one by one. */
     CHECK(dump_says(dump, NK_UI_EN_TITLE_ENHANCEMENT_60HZ_DETAIL),
           "the card says it is Ace's improvement for this game and that off is the original");
+    CHECK(dump_says(dump, "Changes gameplay."), "the switch warns about gameplay");
     CHECK(strstr(dump, "Experimental") != NULL || strstr(dump, "EXPERIMENTAL") != NULL,
           "the card is tagged experimental unless its package is released");
     CHECK(strstr(dump, "Optional") == NULL && strstr(dump, "OPTIONAL") == NULL,

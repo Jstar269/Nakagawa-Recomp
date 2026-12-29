@@ -459,6 +459,7 @@ typedef struct {
        timing package's, and its target_title_id is the title's own. An Ace
        launch with Wider culling on builds and launches with it (section 9.9). */
     bool cull_available;
+    bool cull_offers_ace; /* A versioned hook with a switch the player knows. */
     char cull_package_id[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool cull_shipped;
     char cull_problem[160];
@@ -3944,11 +3945,8 @@ bool player_app_set_launcher_theme(PlayerApp *app, const char *id);
 void player_app_cycle_library_sort(PlayerApp *app);
 /* "Recently played", "Name A to Z" or "Recently added". */
 const char *player_library_sort_label(PlayerLibrarySort sort);
-/* A title's 60 FPS game-logic enhancement package (docs/ENHANCEMENT_CONTRACT.md section 9) is
- * Ace's part for that title. A title launches its enhanced build only when it has a usable
- * package and its 60 FPS game logic is on: Ace chosen with that part on, or the session flag.
- * Otherwise it launches the authentic package. GameRecord.enhancement_package_id carries the
- * choice to package checks, builds and launches. */
+/* Either package offers Ace. Only the timing package offers 60 FPS game logic. */
+bool player_app_title_has_ace(const PlayerApp *app, int game_index);
 
 /* Reads <user_root>/enhancements/<disc ID, lowercase>-60hz.json for `game` with
  * nk_json; when that file does not exist, the same name in `shipped_root` (the
@@ -4231,6 +4229,7 @@ void player_app_cycle_enhanced_part(PlayerApp *app, int part);
  * package), then Library default again. Authentic also takes the title's 60 FPS game logic
  * off for as long as it is chosen. */
 void player_app_cycle_title_play_mode(PlayerApp *app, int game_index);
+void player_app_set_title_play_mode(PlayerApp *app, int game_index, PlayerPlayMode mode);
 PlayerPlayMode player_app_title_play_mode(const PlayerApp *app, int game_index);
 /* Whether the title's Ace offer waits to be seen (a clean play recorded it, #4263). */
 bool player_app_ace_offer_pending(const PlayerApp *app, int game_index);

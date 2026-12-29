@@ -1848,7 +1848,7 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* A guest-visible item (contract 11.3.6): off by default; it matters only for a title whose own
        package carries the culling hook, and only with Widescreen on. */
     {"cull", "Wider culling",
-     "Ace only, with Widescreen, in games that have a culling build. The game's memory changes.",
+     "Ace only, with Widescreen and a culling build. Changes gameplay. The game's memory changes.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, true},
     /* Presentation only (contract section 2.2): the window and its recording, never the guest. */
     {"upscale", "Sharper enlarging",
@@ -1857,7 +1857,7 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* A guest-visible item (contract 11.3.11): off by default; it acts only for a title whose
        catalog entry declares the stick dead zone the game ignores. */
     {"stick", "Stick dead zone",
-     "Ace only, in games that ignore part of the stick. Small pushes count; the feel changes.",
+     "Ace only, in games that ignore part of the stick. Changes gameplay. Small pushes count.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, true},
     /* The legacy fast value still selects the declared waits of an Ace package. Auto
        has no package dependency. Both values change guest timing and stay out of presets. */
@@ -1886,7 +1886,7 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* A guest-visible item (contract 11.3.9): it moves when each logic update starts, so it is off
        by default, in no preset, and matters only for a title running its 60 FPS game logic package. */
     {"pad", "Late pad sampling",
-     "Ace only, with 60 FPS logic. Reads the pad later in each frame; the game's timing changes.",
+     "Ace only, with 60 FPS logic. Changes gameplay. Reads the pad later, so the game's timing changes.",
      2, k_part_switch_values, k_part_switch_labels, k_part_pad_words, 0, true},
     /* A guest-visible item (contract 11.3.13): off by default and in no preset; it matters only for a
        title whose own package declares its shadow textures, and only in Ace. The softened shadows
@@ -4895,6 +4895,9 @@ static bool player_read_title_package_file(const char *user_root, const char *sh
         ? nk_json_get_string(nk_json_obj_get(package, "target_title_id")) : NULL;
     const char *own_category = package && nk_json_is_object(package)
         ? nk_json_get_string(nk_json_obj_get(package, "category")) : NULL;
+    const char *version = nk_json_get_string(nk_json_obj_get(package, "game_version"));
+    const char *disc = nk_json_get_string(nk_json_obj_get(package, "disc_id"));
+    const char *revision = nk_json_get_string(nk_json_obj_get(package, "disc_version"));
     bool usable = false;
     if (!package || !nk_json_is_object(package)) {
         snprintf(problem, problem_cap, "Its %s is not valid JSON.", noun);
@@ -4903,10 +4906,17 @@ static bool player_read_title_package_file(const char *user_root, const char *sh
     } else if (!target || strcmp(target, game->title_id) != 0) {
         snprintf(problem, problem_cap, "Its %s is for another game.", noun);
     } else if (nk_json_obj_get(package, "status")) {
-        snprintf(problem, problem_cap, "Its %s declares a status. The Experimental lane cannot be enabled here.",
-                 noun);
+        const char *reason = nk_json_get_string(nk_json_obj_get(package, "experimental_reason"));
+        snprintf(problem, problem_cap, "The Experimental lane is off here.%s%s",
+                 reason ? " " : "", reason && !strpbrk(reason, "\r\n") ? reason : "");
     } else if (category && (!own_category || strcmp(own_category, category) != 0)) {
         snprintf(problem, problem_cap, "Its %s is not a %s package.", noun, category);
+    } else if (code_hook && nk_json_obj_get(package, "data_files")) {
+        snprintf(problem, problem_cap, "A file patch cannot turn on Wider culling.");
+    } else if (code_hook && ((version && strcmp(version, game->disc_version)) ||
+               (nk_json_obj_get(package, "published_package") &&
+                (!revision || strcmp(revision, game->disc_version) || !disc || strcmp(disc, game->disc_id))))) {
+        snprintf(problem, problem_cap, "Its %s is for another game version.", noun);
     } else {
         snprintf(id_out, id_cap, "%s", id);
         usable = true;
@@ -5024,7 +5034,20 @@ bool player_read_title_enhancement(const char *user_root, const char *shipped_ro
         out->cull_conflict = out->cull_available && player_packages_clash(timing, cull);
         nk_json_free(timing);
     }
-    if (cull) nk_json_free(cull);
+    if (cull) {
+        /* The build checks the actual executable and all stock words. A header alone
+           must not offer Ace for a game that has no timing package. */
+        const char *version = nk_json_get_string(nk_json_obj_get(cull, "game_version"));
+        const char *hash = nk_json_get_string(nk_json_obj_get(cull, "executable_sha256"));
+        const NkJsonNode *sites = nk_json_obj_get(cull, "sites");
+        out->cull_offers_ace = out->cull_available && version && *version && hash &&
+            strlen(hash) == 64 && strspn(hash, "0123456789abcdef") == 64 && nk_json_array_count(sites);
+        for (size_t i = 0; out->cull_offers_ace && i < nk_json_array_count(sites); i++) {
+            const char *kind = nk_json_get_string(nk_json_obj_get(nk_json_array_get(sites, i), "transform"));
+            out->cull_offers_ace = kind && !strcmp(kind, "clip_x_widen");
+        }
+        nk_json_free(cull);
+    }
     return out->available;
 }
 
@@ -5098,6 +5121,12 @@ static void player_scan_unread_packages(const char *user_root, const GameRecord 
         /* No folder is the usual case: nothing was added. */
         (void)nk_platform_list_files(folder, player_unread_package_file, &scan);
     }
+}
+
+bool player_app_title_has_ace(const PlayerApp *app, int game_index) {
+    if (!app || game_index < 0 || game_index >= app->game_count) return false;
+    const PlayerTitleEnhancement *packages = &app->title_enhancements[game_index];
+    return packages->available || packages->cull_offers_ace;
 }
 
 /* Section 11.2 item 5 of docs/ENHANCEMENT_CONTRACT.md, a per-title off switch carried in a
@@ -6409,23 +6438,29 @@ PlayerPlayMode player_app_title_play_mode(const PlayerApp *app, int game_index) 
     return title ? title->mode : PLAYER_PLAY_LIBRARY;
 }
 
-void player_app_cycle_title_play_mode(PlayerApp *app, int game_index) {
-    if (!app || game_index < 0 || game_index >= app->game_count) return;
+void player_app_set_title_play_mode(PlayerApp *app, int game_index, PlayerPlayMode mode) {
+    if (!app || game_index < 0 || game_index >= app->game_count ||
+        mode < PLAYER_PLAY_LIBRARY || mode > PLAYER_PLAY_ACE ||
+        (mode == PLAYER_PLAY_ACE && !player_app_title_has_ace(app, game_index))) return;
     PlayerTitlePlay entry;
-    if (!title_play_entry(app, game_index, &entry)) return;
-    /* Ace is offered only for a title with a usable package; a saved Ace whose package has
-       gone is stepped past like the others. */
-    bool ace = app->title_enhancements[game_index].available;
-    entry.mode = entry.mode == PLAYER_PLAY_LIBRARY ? PLAYER_PLAY_AUTHENTIC
-               : entry.mode == PLAYER_PLAY_AUTHENTIC ? PLAYER_PLAY_ENHANCED
-               : entry.mode == PLAYER_PLAY_ENHANCED && ace ? PLAYER_PLAY_ACE
-               : PLAYER_PLAY_LIBRARY;
+    if (!title_play_entry(app, game_index, &entry) || entry.mode == mode) return;
+    entry.mode = mode;
+    /* A saved Ace otherwise requests timing even on the next start. */
+    if (mode == PLAYER_PLAY_ACE && !app->title_enhancements[game_index].available) entry.logic_60 = 0;
     if (!player_app_title_play_store(app, &entry)) return;
     player_dev_log_add(app, "settings", "play mode for %s: %s", entry.key,
                        player_play_mode_name(entry.mode));
     maybe_persist_settings(app);
-    /* Ace and Authentic turn 60 FPS game logic on and off, which selects the other variant. */
     player_app_title_play_changed(app, game_index);
+}
+
+void player_app_cycle_title_play_mode(PlayerApp *app, int game_index) {
+    PlayerPlayMode mode = player_app_title_play_mode(app, game_index);
+    player_app_set_title_play_mode(app, game_index,
+        mode == PLAYER_PLAY_LIBRARY ? PLAYER_PLAY_AUTHENTIC
+        : mode == PLAYER_PLAY_AUTHENTIC ? PLAYER_PLAY_ENHANCED
+        : mode == PLAYER_PLAY_ENHANCED && player_app_title_has_ace(app, game_index) ? PLAYER_PLAY_ACE
+        : PLAYER_PLAY_LIBRARY);
 }
 
 int player_app_title_part(const PlayerApp *app, int game_index, int part) {
@@ -6491,7 +6526,7 @@ const char *player_app_title_part_missing(const PlayerApp *app, int game_index, 
         return "";
     }
     const PlayerTitleEnhancement *enhancement = &app->title_enhancements[game_index];
-    if (!enhancement->available) return "";
+    if (!player_app_title_has_ace(app, game_index)) return "";
     if (part == PLAYER_PART_SHADOW && !enhancement->has_soft_shadows) {
         return NK_UI_STR(ADAPTER_PART_SHADOW_NOT_IN_GAME);
     }
@@ -6619,17 +6654,8 @@ void player_app_enhanced_page_set_mode(PlayerApp *app, int choice_index) {
         static const PlayerPlayMode modes[] = {
             PLAYER_PLAY_LIBRARY, PLAYER_PLAY_AUTHENTIC, PLAYER_PLAY_ENHANCED, PLAYER_PLAY_ACE
         };
-        PlayerTitlePlay entry;
-        if (choice_index < 0 || choice_index >= (int)(sizeof(modes) / sizeof(modes[0])) ||
-            (modes[choice_index] == PLAYER_PLAY_ACE &&
-             !app->title_enhancements[title].available) ||
-            !title_play_entry(app, title, &entry) || entry.mode == modes[choice_index]) return;
-        entry.mode = modes[choice_index];
-        title_play_store(&app->settings, &entry);
-        player_dev_log_add(app, "settings", "play mode for %s: %s", entry.key,
-                           player_play_mode_name(entry.mode));
-        maybe_persist_settings(app);
-        player_app_title_play_changed(app, title);
+        if (choice_index >= 0 && choice_index < (int)(sizeof(modes) / sizeof(modes[0])))
+            player_app_set_title_play_mode(app, title, modes[choice_index]);
     } else if (player_app_enhanced_page_is_title(app)) {
         player_app_close_enhanced_page(app);
     } else if (choice_index == 0 || choice_index == 1) {
@@ -15118,7 +15144,7 @@ static void player_offer_ace_after_play(PlayerApp *app) {
     PlayerAceOffer offer = entry.ace_offer;
     if (offer == PLAYER_ACE_OFFER_NONE) {
         /* A declaration is needed to create an offer, not to retire a pending one. */
-        if (!app->title_enhancements[index].available) return;
+        if (!player_app_title_has_ace(app, index)) return;
         offer = played_ace ? PLAYER_ACE_OFFER_SHOWN : PLAYER_ACE_OFFER_PENDING;
     } else if (offer == PLAYER_ACE_OFFER_PENDING && played_ace) {
         offer = PLAYER_ACE_OFFER_SHOWN;
@@ -15131,7 +15157,7 @@ static void player_offer_ace_after_play(PlayerApp *app) {
 bool player_app_ace_offer_pending(const PlayerApp *app, int game_index) {
     PlayerTitlePlay entry;
     return app && game_index >= 0 && game_index < app->game_count &&
-           app->title_enhancements[game_index].available &&
+           player_app_title_has_ace(app, game_index) &&
            title_play_entry(app, game_index, &entry) &&
            entry.ace_offer == PLAYER_ACE_OFFER_PENDING;
 }
@@ -25563,14 +25589,8 @@ void player_app_wizard_look(PlayerApp *app, bool enhanced, bool ace) {
     if (i < 0) return;
     if ((app->settings.enhanced.library == PLAYER_PLAY_ENHANCED) != enhanced)
         player_app_toggle_library_play_mode(app);
-    PlayerTitlePlay entry;
-    if (app->title_enhancements[i].available && title_play_entry(app, i, &entry)) {
-        entry.mode = enhanced && ace ? PLAYER_PLAY_ACE : PLAYER_PLAY_LIBRARY;
-        if (player_app_title_play_store(app, &entry)) {
-            maybe_persist_settings(app);
-            player_app_title_play_changed(app, i);
-        }
-    }
+    if (player_app_title_has_ace(app, i))
+        player_app_set_title_play_mode(app, i, enhanced && ace ? PLAYER_PLAY_ACE : PLAYER_PLAY_LIBRARY);
 }
 
 void player_app_wizard_add_experimental(PlayerApp *app) {

@@ -1321,7 +1321,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
         case WIZARD_STEP_LOOK: {
             int i = player_app_find_added_game(app, game);
             model.enhanced = app->settings.enhanced.library == PLAYER_PLAY_ENHANCED;
-            model.ace_available = i >= 0 && app->title_enhancements[i].available;
+            model.ace_available = player_app_title_has_ace(app, i);
             model.ace = model.ace_available && player_app_title_play_mode(app, i) == PLAYER_PLAY_ACE;
             model.text_size = player_text_size_label(app->settings.text_size_pct);
             break;
@@ -1667,13 +1667,13 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         player->enhanced_modes[1] = player_ui_play_mode_name(PLAYER_PLAY_AUTHENTIC);
         player->enhanced_modes[2] = player_ui_play_mode_name(PLAYER_PLAY_ENHANCED);
         player->enhanced_modes[3] = player_ui_play_mode_name(PLAYER_PLAY_ACE);
-        model->enhanced_mode_count = app->title_enhancements[title].available ? 4 : 3;
+        const bool ace_offered = player_app_title_has_ace(app, title);
+        model->enhanced_mode_count = ace_offered ? 4 : 3;
         /* This stepper follows PlayerPlayMode order, beginning at Library. */
         model->enhanced_mode_index = chosen >= PLAYER_PLAY_LIBRARY &&
             (int)chosen < model->enhanced_mode_count
             ? (int)chosen : -1;
         /* What the mode in effect is, and, without a package, what Ace would need. */
-        const bool ace_offered = app->title_enhancements[title].available;
         model->enhanced_mode_sentence =
             play.mode == PLAYER_PLAY_ACE ? NK_UI_STR(ADAPTER_MODE_ACE_DESCRIPTION)
             : play.mode == PLAYER_PLAY_ENHANCED
@@ -1848,10 +1848,10 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             row->disabled = true;
             row->disabled_reason = NK_UI_STR(ADAPTER_PART_AUTHENTIC_DISABLES);
         } else if (title >= 0 && row->tag != NULL &&
-                   (chosen != PLAYER_PLAY_ACE || !app->title_enhancements[title].available)) {
+                   (chosen != PLAYER_PLAY_ACE || !player_app_title_has_ace(app, title))) {
             /* A saved Ace whose package has gone is no Ace: its Ace-only rows stay dimmed. */
             row->disabled = true;
-            row->disabled_reason = app->title_enhancements[title].available
+            row->disabled_reason = player_app_title_has_ace(app, title)
                 ? NK_UI_STR(ADAPTER_PART_ACE_REQUIRED)
                 : PLAYER_UI_ACE_NEEDS_PACKAGE;
         } else if (p == PLAYER_PART_SMOOTH && title >= 0 && logic_60) {
@@ -8960,7 +8960,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)player_app_render_notice(app, app->games[index].disc_id,
                                            &model.render_notice_heading,
                                            &model.render_notice_text);
-            model.mode_by_play = app->title_enhancements[index].available;
+            model.mode_by_play = player_app_title_has_ace(app, index);
             if (model.mode_by_play && model.title->ace_enabled && !app->build_session.is_building &&
                 player_app_title_play_mode(app, index) != PLAYER_PLAY_ACE) {
                 /* A pending offer is drawn until the player has seen it (the frame's end,
@@ -9089,8 +9089,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     player->ace_offer_disc[0] = '\0';
                     nk_ui_focus(player->ui, PLAYER_UI_ID_TITLE_PRIMARY);
                     if (action.kind == PLAYER_UI_ACTION_TURN_ON_ACE) {
-                        player_app_set_title_60hz(app, index, true);
-                        if (player_game_has_timing_package(game)) player->ace_build = *game;
+                        if (app->title_enhancements[index].available)
+                            player_app_set_title_60hz(app, index, true);
+                        else
+                            player_app_set_title_play_mode(app, index, PLAYER_PLAY_ACE);
+                        if (game->enhancement_package_id[0]) player->ace_build = *game;
                     }
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;

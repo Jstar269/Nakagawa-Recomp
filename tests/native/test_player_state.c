@@ -40481,6 +40481,49 @@ static void test_title_package_switches_and_notices(void) {
                         " \"soft_shadows\": {\"textures\": []}}");
     write_title_package(folder, "test96002-60hz.json", "two-60hz", "");
     player_app_refresh_title_enhancements(app);
+    /* #3522, contract 9.9. A title with only a hook offers Ace at its stock rate. */
+    GameRecord *game = &app->games[2];
+    snprintf(game->disc_version, sizeof(game->disc_version), "1.00");
+    write_title_package(folder, "test96003-cull.json", "three-ace",
+        ", \"category\":\"guest_memory_code_hook\",\"game_version\":\"1.00\","
+        "\"executable_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+        "\"sites\":[{\"id\":\"C1\",\"transform\":\"clip_x_widen\"}]");
+    player_app_refresh_title_enhancements(app);
+    for (int mode = PLAYER_PLAY_AUTHENTIC; mode <= PLAYER_PLAY_ACE; mode++) {
+        player_app_cycle_title_play_mode(app, 2);
+        assert((int)player_app_title_play_mode(app, 2) == mode);
+        assert(!game->enhancement_package_id[0] && !player_app_title_60hz_on(app, 2));
+    }
+    assert(!player_app_title_60hz_blocked(app, 2) && !player_app_title_can_choose_short_waits(app, 2));
+    assert(player_app_title_part_missing(app, 2, PLAYER_PART_SHADOW)[0]);
+    assert(!player_app_title_part_missing(app, 2, PLAYER_PART_CULL)[0]);
+    player_app_cycle_title_part(app, 2, PLAYER_PART_CULL);
+    assert(game->enhancement_hook_only && !strcmp(game->enhancement_package_id, "three-ace"));
+    assert_cull_build_matches_line(app, 2);
+    player_app_set_experimental_60hz_session(app, true);
+    assert(!player_app_title_60hz_on(app, 2) && !player_game_has_timing_package(game));
+    player_app_set_experimental_60hz_session(app, false);
+    player_app_cycle_title_part(app, 2, PLAYER_PART_CULL);
+    assert(!game->enhancement_package_id[0]);
+    player_app_open_title_enhanced(app, 2);
+    player_app_enhanced_page_set_mode(app, PLAYER_PLAY_ENHANCED);
+    assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_ENHANCED);
+    player_app_enhanced_page_set_mode(app, PLAYER_PLAY_ACE);
+    assert(player_app_title_play_mode(app, 2) == PLAYER_PLAY_ACE && !player_app_title_60hz_saved(app, game->disc_id));
+    player_app_close_enhanced_page(app);
+    assert(strstr(player_enhanced_part(PLAYER_PART_CULL)->sentence, "Changes gameplay."));
+    assert(strstr(player_enhanced_part(PLAYER_PART_STICK)->sentence, "Changes gameplay."));
+    assert(strstr(player_enhanced_part(PLAYER_PART_PAD)->sentence, "Changes gameplay."));
+    assert(strstr(player_enhanced_part(PLAYER_PART_LOAD)->sentence, "changes gameplay"));
+    snprintf(game->disc_version, sizeof(game->disc_version), "1.01");
+    player_app_refresh_title_enhancements(app);
+    assert(!app->title_enhancements[2].cull_available && app->title_enhancements[2].cull_problem[0]);
+    write_title_package(folder, "test96003-cull.json", "three-files",
+        ", \"category\":\"guest_memory_code_hook\",\"sites\":[],\"data_files\":[{}]");
+    player_app_refresh_title_enhancements(app);
+    assert(!player_app_title_has_ace(app, 2) && strstr(app->title_enhancements[2].cull_problem, "file patch"));
+    remove_title_package(folder, "test96003-cull.json");
+    player_app_cycle_title_play_mode(app, 2);
     /* Outside Ace the page already says "Available only in Ace". */
     assert(!player_app_title_part_missing(app, 1, PLAYER_PART_SHADOW)[0]);
     for (int i = 0; i < 2; i++) {
@@ -40502,6 +40545,8 @@ static void test_title_package_switches_and_notices(void) {
     const PlayerTitlePlay *one = player_settings_title_play(&back->settings, "TEST96001");
     const PlayerTitlePlay *two = player_settings_title_play(&back->settings, "TEST96002");
     assert(one && one->part[PLAYER_PART_SHADOW] == 1 && two && two->part[PLAYER_PART_SHADOW] == -1);
+    const PlayerTitlePlay *three = player_settings_title_play(&back->settings, "TEST96003");
+    assert(three && three->logic_60 == 0 && three->part[PLAYER_PART_CULL] == 0);
 
     /* The culling package beside the timing package: usable together, or not together when they
        name one site id or one instruction. */
@@ -46763,6 +46808,7 @@ static void test_live_ace_declarations(void) {
     assert(!selection.cull_available && !selection.cull_package_id[0]);
     assert(strstr(selection.problem, "Experimental lane"));
     assert(strstr(selection.cull_problem, "Experimental lane"));
+    assert(strstr(selection.cull_problem, "Camera site is still raw."));
     assert(nk_platform_remove_tree(root, NULL));
     printf("[PLAYER_STATE_TEST] live Ace declarations: warm reuse, long numeric spelling, "
            "legacy rebuild, timing/hook and symbol changes blocked before spawn, "
@@ -57864,6 +57910,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_outside_python_is_told_apart();
 #endif
     if (ace_declarations_only) {
+        test_title_package_switches_and_notices();
         test_live_ace_declarations();
         return 0;
     }
