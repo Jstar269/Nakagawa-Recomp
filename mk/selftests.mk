@@ -2017,6 +2017,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_exit --prewarm 1 --case pipeline-prewarm-exit
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-cold
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-warm
+	$(GPU_COHERENCE_RUN) --special 2 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/special --case special-cache
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
 	$(GPU_COHERENCE_RUN) --special 2 --dynamic-state 0 --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
 	$(GPU_COHERENCE_RUN) --validation --case target-image-fail

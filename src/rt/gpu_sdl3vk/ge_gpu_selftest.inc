@@ -23090,6 +23090,8 @@ static int coherence_run_prewarm_exit(void) {
  *                    state that no pipeline draws yet. On a driver that takes long for each general pipeline (s_general_dear) the game makes
  *                    the state's own and waits for that, never for a general one, which the worker makes. A later new state starts with
  *                    that one, without waiting. On any other driver the game makes the general one and never waits for a special one.
+ *   special-cache    (`--special 2` with `--pipeline-cache` and an empty folder) a title's own cache file: written at the end, taken at the
+ *                    next start, left alone when nothing is new, and refused when it is damaged. The pictures stay.
  *   special-exit     exit() while the worker stands before a pipeline: it is joined before older exit handlers run. */
 enum { SPT_FIRST = 605, SPT_STEP = 7, SPT_STATES = 8, SPT_END = SPT_FIRST + SPT_STEP * SPT_STATES };   /* |s - d|, which only psp.frag blends */
 
@@ -23421,6 +23423,48 @@ static int coherence_run_special_first(void) {
     }
     printf("gpu coherence selftest: PASS %-22s %lu states made their own pipeline first, in %.1f ms; the worker made the general one, and "
            "the next new state drew with it at once\n", name, waits, (double)s_special_wait_ns / 1e6);
+    return 1;
+}
+
+/* Ends the special pipelines and starts them again, as two runs would. */
+static void special_restart(void) {
+    (void)cmd_drain(GEGPU_BOUNDARY_LIFETIME);
+    (void)vkDeviceWaitIdle(s_dev);
+    special_close(1);
+    special_open();
+}
+
+static int coherence_run_special_cache(void) {
+    const char *name = "special-cache";
+    uint64_t want = 0, got[3] = { 0 };
+    size_t loaded[4] = { s_special_loaded_n, 0, 0, 0 };
+    if (s_special_mode != 2 || !s_special_cache || !s_special_path[0] || loaded[0]) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL mode %d, cache %d, %zu bytes loaded (run with --special 2 and a --pipeline-cache "
+                "folder no run has used)\n", name, s_special_mode, s_special_cache != VK_NULL_HANDLE, loaded[0]);
+        return 0;
+    }
+    int ok = blend_frames(SPT_FIRST, SPT_END, SPT_STEP, &want);
+    const unsigned long discards = s_special_draws;
+    char file[sizeof s_special_path];
+    memcpy(file, s_special_path, sizeof file);
+    for (int run = 0; ok && run < 3; run++) {
+        if (run == 2) {                        /* one byte of the driver's data */
+            FILE *f = nk_fopen_utf8(file, "r+b");
+            ok = f && fseek(f, (long)(NK_PCACHE_HEADER + 40u), SEEK_SET) == 0 && fputc(0x5A, f) != EOF;
+            if (f) ok = fclose(f) == 0 && ok;
+        }
+        special_restart();
+        loaded[run + 1] = s_special_loaded_n;
+        ok = ok && blend_frames(SPT_FIRST, SPT_END, SPT_STEP, &got[run]);
+    }
+    if (!ok || !discards || !loaded[1] || loaded[2] != loaded[1] || loaded[3] || got[0] != want || got[1] != want || got[2] != want) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL ran %d; bytes loaded %zu, %zu and, damaged, %zu; frames %016llx %016llx %016llx, "
+                "want %016llx\n", name, ok, loaded[1], loaded[2], loaded[3], (unsigned long long)got[0], (unsigned long long)got[1],
+                (unsigned long long)got[2], (unsigned long long)want);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %-22s %zu bytes written, taken at two starts, refused with one byte changed; the pictures "
+           "stay\n", name, loaded[1]);
     return 1;
 }
 
@@ -32917,6 +32961,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "special-mixed") == 0) return coherence_run_special_mixed();
         if (strcmp(only, "special-worker") == 0) return coherence_run_special_worker();
         if (strcmp(only, "special-first") == 0) return coherence_run_special_first();
+        if (strcmp(only, "special-cache") == 0) return coherence_run_special_cache();
         if (strcmp(only, "special-exit") == 0) return coherence_run_special_exit();
         fprintf(stderr, "gpu coherence selftest: unknown SR_GPU_COHERENCE_CASE '%s'\n", only);
         return 0;

@@ -198,6 +198,8 @@ int main(int argc, char **argv) {
         char a[96], b[96];
         const int names = nk_pkeys_file_name(&key, "TEST-00007", a, sizeof a) &&
                           strcmp(a, "gegpu-000010de-00002206-TEST00007.vkpk") == 0 &&
+                          nk_pcache_title_file_name(&key, "TEST-00007", "vkps", a, sizeof a) &&
+                          strcmp(a, "gegpu-000010de-00002206-TEST00007.vkps") == 0 &&
                           nk_pkeys_file_name(&key, "../../x", a, sizeof a) && !strchr(a, '/') && !strstr(a, "..") &&
                           nk_pkeys_file_name(&key, NULL, a, sizeof a) && nk_pkeys_file_name(&key, "", b, sizeof b) &&
                           strcmp(a, b) == 0 && !nk_pkeys_file_name(&key, "TEST00007", a, 12);

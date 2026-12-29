@@ -710,8 +710,9 @@ one more word says what the batch's primitives use: sprites, triangles with or w
 a mask, still comes from the push constants, so states that differ only in it share a pipeline.
 
 Nothing waits for one. The first draw of a state goes on with the general pipeline, a worker with low priority makes the special one, the most drawn
-state first, and the draws after that take it. The pixels are the same, so the change shows nowhere. The pipeline cache keeps them for the
-next start. At most 1,024 states of a run get one.
+state first, and the draws after that take it. The pixels are the same, so the change shows nowhere. A cache file for each title
+(`gegpu-<vendor>-<device>-<disc ID>.vkps`, with the pipeline cache's header and checks) keeps them for its next start: they take up to 50 KB
+each, too much for the one file that all titles share. At most 1,024 states of a run get one.
 
 On a device that keeps the blending in its pipelines, a state may have no general pipeline yet (#4076), and the game must wait for one.
 Drivers differ in what that costs, so the renderer makes a second general pipeline before the game starts and takes the time. Where that is quick
@@ -720,7 +721,8 @@ general one is compiled again (Intel's Windows driver: a second), the game makes
 which later states that blend alike start with (`special_first`). A line at the start says which.
 
 The self-test draws whole suites with them (`--special 2`: each made at its first draw), and `gpu-special-faults` leaves one thing after the other out of
-the keys and wants a picture to change each time. `special-worker` and `special-exit` hold the worker, `special-first` a state that no pipeline draws yet.
+the keys and wants a picture to change each time. `special-worker` and `special-exit` hold the worker, `special-first` a state that no pipeline draws
+yet, and `special-cache` the file.
 
 ## Render scale and render targets read as textures (#2052)
 

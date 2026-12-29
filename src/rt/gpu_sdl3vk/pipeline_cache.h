@@ -93,18 +93,21 @@ static int nk_pcache_file_name(const NkPcacheKey *k, char *out, size_t n) {
     return w > 0 && (size_t)w < n;
 }
 
-/* The key list's file name: one per device and title. `disc` is the launcher's SR_DISC_ID, cut to its
- * letters and digits; a run without one keeps a list of its own. */
-static int nk_pkeys_file_name(const NkPcacheKey *k, const char *disc, char *out, size_t n) {
+/* The name of a file for one device and title. `disc` is the launcher's SR_DISC_ID, cut to its letters and digits; a run without
+ * one keeps files of its own. `ending`: vkps for the cache of a title's special pipelines, vkpk for its key list. */
+static int nk_pcache_title_file_name(const NkPcacheKey *k, const char *disc, const char *ending, char *out, size_t n) {
     char id[17];
     size_t len = 0;
     for (; disc && *disc && len < sizeof id - 1u; disc++)
         if ((*disc >= '0' && *disc <= '9') || (*disc >= 'A' && *disc <= 'Z') || (*disc >= 'a' && *disc <= 'z'))
             id[len++] = *disc;
     id[len] = 0;
-    int w = snprintf(out, n, "gegpu-%08x-%08x-%s.vkpk", (unsigned)k->vendor_id, (unsigned)k->device_id,
-                     len ? id : "nodisc");
+    int w = snprintf(out, n, "gegpu-%08x-%08x-%s.%s", (unsigned)k->vendor_id, (unsigned)k->device_id,
+                     len ? id : "nodisc", ending);
     return w > 0 && (size_t)w < n;
+}
+static int nk_pkeys_file_name(const NkPcacheKey *k, const char *disc, char *out, size_t n) {
+    return nk_pcache_title_file_name(k, disc, "vkpk", out, n);
 }
 
 /* A file image of either kind: the header above, then the data. */

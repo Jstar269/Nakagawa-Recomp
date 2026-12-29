@@ -3122,8 +3122,10 @@ static void dyn_state_init(int device_sets) {
 /* The key of the pipeline that draws `k`. `rmw` is pipe_make's. What rmw_pc hands over is in none of them. Fixed-function
  * MIN and MAX ignore both RGB factors, so those draws share a pipeline; alpha still uses the separate ADD state. */
 static PipeKey pipe_shared_key(const PipeKey *k, int rmw) {
-    if (s_dyn_state == 2) return (PipeKey){ .tnl = k->tnl, .zbias = k->zbias != 0, .nokill = k->nokill, .dyn = 2 };
+    /* The interlock's shader has no discard-free form (kill_variant_key never sets it for one). */
+    if (s_dyn_state == 2) return (PipeKey){ .tnl = k->tnl, .zbias = k->zbias != 0, .nokill = rmw ? 0 : k->nokill, .dyn = 2 };
     PipeKey d = *k;
+    if (rmw) d.nokill = 0;
     if (d.blend_on && (d.eq == VK_BLEND_OP_MIN || d.eq == VK_BLEND_OP_MAX)) d.srcf = d.dstf = VK_BLEND_FACTOR_ONE;
     if (rmw) d.cmask = 0;
     if (rmw == 2 || s_dyn_state) d.ztest = d.zwrite = d.zfunc = 0;
@@ -3636,6 +3638,9 @@ static void prewarm_close(int save) {
  *   SR_GPU_SPECIAL_PIPELINES  0: none. Unset or 1: as above. 2: the first draw makes it and waits (the self-tests, so that a
  *                             run doesn't depend on the worker's speed).
  *
+ * They have a pipeline cache of their own, one file for each title (vkps, beside the renderer's file and in its format): a title
+ * uses a few hundred, at up to 50 KB each, and the one file that all titles share would carry every title's through every start.
+ *
  * The hand-over: the recording thread fills an entry, publishes it by the count (release) and posts the semaphore once for it. Whoever
  * takes the entry from QUEUED to MAKING makes its pipeline, writes it and then the state (release). A state whose pipeline cannot be
  * made keeps the general one. What the worker reads of the driver's objects, and why it is joined before they go: prewarm_worker. */
@@ -3660,6 +3665,9 @@ static SDL_Semaphore *s_special_wake = NULL;   /* one post for each queued entry
 static atomic_int s_special_stop;
 static uint64_t s_special_ns = 0;          /* the worker's: read after the join */
 static unsigned long s_special_draws = 0, s_special_early = 0;   /* batches that took theirs, and that came before it */
+static VkPipelineCache s_special_cache = VK_NULL_HANDLE;
+static char s_special_path[4096];          /* its file; "" without one */
+static size_t s_special_loaded_n = 0;      /* the data it started from */
 static unsigned long s_special_waits = 0;  /* states the game waited for (special_first), */
 static uint64_t s_special_wait_ns = 0;     /* and how long */
 #ifdef SR_GPU_COHERENCE_SELFTEST
@@ -3756,7 +3764,8 @@ static uint64_t special_make(SpecialPipe *s) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
     if (s_selftest_special_fail) ok = s_selftest_special_fail = 0;
 #endif
-    ok = ok && pipe_make(&s->key.key, s->key.rmw, s->key.general ? NULL : s->key.word, s_pcache, &p) == VK_SUCCESS;
+    ok = ok && pipe_make(&s->key.key, s->key.rmw, s->key.general ? NULL : s->key.word,
+                         s->key.general ? s_pcache : s_special_cache, &p) == VK_SUCCESS;
     s->pipe = ok ? p : VK_NULL_HANDLE;
     atomic_store_explicit(&s->state, ok ? SPECIAL_READY : SPECIAL_FAILED, memory_order_release);
     return SDL_GetTicksNS() - started;
@@ -3896,6 +3905,61 @@ static void special_stop(void) {
     s_special_thread = NULL;
 }
 
+/* Opens the title's cache, from its file where that passes the checks of the renderer's own (pcache_open). */
+static void special_cache_open(void) {
+    char name[96];
+    s_special_path[0] = 0;
+    s_special_loaded_n = 0;
+    if (!s_pcache) return;   /* the switch is off, or there is no folder */
+    const size_t dir = strlen(s_pcache_path) - strlen(s_pcache_name);
+    if (!nk_pcache_title_file_name(&s_pcache_key, getenv("SR_DISC_ID"), "vkps", name, sizeof name) ||
+        snprintf(s_special_path, sizeof s_special_path, "%.*s%s", (int)dir, s_pcache_path, name) >= (int)sizeof s_special_path)
+        s_special_path[0] = 0;
+    uint8_t *buf = NULL;
+    const uint8_t *data = NULL;
+    size_t n = 0, dn = 0;
+    const char *why = "its path is too long";
+    int have = s_special_path[0] && nk_pcache_read_file(s_special_path, &buf, &n, &why) &&
+               nk_pcache_check(buf, n, &s_pcache_key, &data, &dn, &why);
+    VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = dn, .pInitialData = data };
+    if (have && vkCreatePipelineCache(s_dev, &ci, NULL, &s_special_cache) != VK_SUCCESS) {
+        s_special_cache = VK_NULL_HANDLE;
+        have = 0;
+        why = "the driver refused its data";
+    }
+    if (have) {
+        s_special_loaded_n = dn;
+    } else {
+        ci.initialDataSize = 0; ci.pInitialData = NULL;
+        if (vkCreatePipelineCache(s_dev, &ci, NULL, &s_special_cache) != VK_SUCCESS) s_special_cache = VK_NULL_HANDLE;
+        if (strcmp(why, "none yet") != 0) fprintf(stderr, "gegpu: special pipelines: discarded %s (%s): starting empty\n", name, why);
+    }
+    free(buf);
+}
+
+/* Writes the cache back when `save` and it holds more than its file, and destroys it. `said` gets the exit line's words. */
+static void special_cache_close(int save, char *said, size_t said_n) {
+    snprintf(said, said_n, "%s", s_special_cache ? "cache not saved" : "no cache");
+    if (!s_special_cache) return;
+    size_t sz = 0, fn = 0;
+    void *data = NULL;
+    if (save && s_special_path[0] && vkGetPipelineCacheData(s_dev, s_special_cache, &sz, NULL) == VK_SUCCESS && sz) data = malloc(sz);
+    if (data && vkGetPipelineCacheData(s_dev, s_special_cache, &sz, data) == VK_SUCCESS) {
+        const char *why = "out of memory or too large";
+        uint8_t *file = NULL;
+        if (sz <= s_special_loaded_n)   /* nothing new; Intel's driver gives the same pipelines in another order each time */
+            snprintf(said, said_n, "cache unchanged, %zu bytes", s_special_loaded_n);
+        else if ((file = nk_pcache_pack(&s_pcache_key, data, sz, &fn)) != NULL && nk_pcache_write_file(s_special_path, file, fn, &why))
+            snprintf(said, said_n, "cache saved, %zu bytes", sz);
+        else
+            snprintf(said, said_n, "cache not saved: %s", why);
+        free(file);
+    }
+    free(data);
+    vkDestroyPipelineCache(s_dev, s_special_cache, NULL);
+    s_special_cache = VK_NULL_HANDLE;
+}
+
 static VkPipeline pipe_get(const PipeKey *k);
 static void special_open(void) {
     const char *mode = getenv("SR_GPU_SPECIAL_PIPELINES");
@@ -3903,6 +3967,7 @@ static void special_open(void) {
     s_special_last = s_special_full = 0;
     s_special_ns = s_special_wait_ns = 0;
     s_special_draws = s_special_early = s_special_waits = 0;
+    if (s_special_mode) special_cache_open();
     if (s_special_mode != 1) return;
     if (s_dyn_state != 2) {   /* a second pipeline with gegpu_init's shader, for the state that nearly every game draws with */
         const PipeKey blend = pipe_shared_key(&(PipeKey){ .blend_on = 1, .srcf = VK_BLEND_FACTOR_SRC_ALPHA, .dstf = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
@@ -3924,9 +3989,11 @@ static void special_open(void) {
     s_special_mode = 0;
 }
 
-/* Joins the worker, prints the exit line and frees the pipelines. The device must be idle. */
-static void special_close(void) {
+/* Joins the worker, writes the cache back when `save`, prints the exit line and frees the pipelines. The device must be idle. */
+static void special_close(int save) {
+    char cache[160];
     special_stop();
+    special_cache_close(save, cache, sizeof cache);
     if (s_special_wake) SDL_DestroySemaphore(s_special_wake);
     s_special_wake = NULL;
     const int n = atomic_load(&s_special_n);
@@ -3938,8 +4005,8 @@ static void special_close(void) {
     }
     if (s_special_mode)
         fprintf(stderr, "gegpu: special pipelines: exit (%d of %d states got one; %.1f ms of making beside the game, which waited %.1f ms "
-                "for %lu first ones; %lu batches took theirs, %lu came before it)\n", made, states, (double)s_special_ns / 1e6,
-                (double)s_special_wait_ns / 1e6, s_special_waits, s_special_draws, s_special_early);
+                "for %lu first ones; %lu batches took theirs, %lu came before it; %s)\n", made, states, (double)s_special_ns / 1e6,
+                (double)s_special_wait_ns / 1e6, s_special_waits, s_special_draws, s_special_early, cache);
     atomic_store(&s_special_n, 0);
     memset(s_special_slot, 0, sizeof s_special_slot);
     s_special_mode = 0;
@@ -16907,10 +16974,15 @@ static int gegpu_init_parts(void) {
     if (!pipe_get(&clear_key))
         fprintf(stderr, "gegpu: clear pipeline warmup failed; first use will retry\n");
     /* Where that one serves every ordinary draw, the interlock's two are the only others a game can ask for (#4076). They hold no
-     * blending, so they serve a device that sets culling and depth alone as well. */
-    for (int zshader = 0; s_dyn_state && s_dst_interlock && zshader < (s_depth32 ? 1 : 2); zshader++)
-        if (!pipe_get_rmw(&clear_key, zshader))
-            fprintf(stderr, "gegpu: interlock pipeline warmup failed; first use will retry\n");
+     * blending, so they serve a device that sets culling and depth alone as well. With depth=32 a leaning depth test (PipeKey.zbias) is a
+     * second kind of each. */
+    for (int lean = 0; s_dyn_state && lean <= s_depth32; lean++) {
+        PipeKey key = clear_key;
+        key.zbias = (uint8_t)lean;
+        int made = !lean || s_dyn_state != 2 || pipe_get(&key);
+        for (int zshader = 0; s_dst_interlock && zshader < (s_depth32 ? 1 : 2); zshader++) made = pipe_get_rmw(&key, zshader) && made;
+        if (!made) fprintf(stderr, "gegpu: pipeline warmup failed; first use will retry\n");
+    }
     s_readback_commit_failures = 0;
     /* Registered only now, after the last step that can fail: a failed init registers nothing
      * (ge_gpu.h), so the Ace report never confirms a part the software rasterizer stood in for. */
@@ -17006,7 +17078,7 @@ void gegpu_shutdown(void) {
                 (unsigned long long)sr_movie_dropped());
     /* The device is idle: every pipeline this run made is in the cache. A lost device's cache and key
      * list are not kept, as the pipelines that lost it may be in them; the files stay as they were. */
-    special_close();       /* first: the workers use the cache */
+    special_close(!lost);  /* first: the workers use the caches */
     prewarm_close(!lost);
     pcache_close(!lost);
     if (s_ts_on) {
