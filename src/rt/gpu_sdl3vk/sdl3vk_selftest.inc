@@ -4640,7 +4640,7 @@ static int touch_controls_run(void) {
             if (fold) s_cutout = (Sdl3VkInsets){ 0 };
             s_touch_test_window.w = (float)w;
             s_touch_test_window.h = (float)h;
-            s_touch_test_window.area = (NkTouchArea){ 20, 80, w - 40, h - 140 };
+            s_touch_test_window.area = (NkTouchArea){ 20, 80, w - 40, h - 140, 0 };
             p = sdl3vk_window_plan(480, 272, w, h);
             TOUCH_CHECK(p.x == 0 && p.y == (fold ? 0 : 80) && p.w == w && p.h == (fold ? 1020 : 612),
                         "wrong portrait picture at %dx%d", w, h);
