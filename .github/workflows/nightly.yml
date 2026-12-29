@@ -294,7 +294,10 @@ env:
     fi
     grep -Fq "PREPARE_RESULT status=PASS disc_id=$disc" prepare.log
     test -s "$package/bin/data/packages/$disc/package.json"
-    test -f "$package/source/tools/nk_cli.py"
+    if [ -f "$package/source.zip" ]; then
+      # Where the player unpacks the two archives (docs/RUNTIME_PACKAGING_ARCHITECTURE.md).
+      ls "$package"/bin/data/tools/*/source/tools/nk_cli.py
+    fi
     written="$(find "$work/user" -iname '*nakagawa*')"
     if [ -n "$written" ]; then
       printf 'NIGHTLY_NOT_PORTABLE: %s\n' "$written" >&2
