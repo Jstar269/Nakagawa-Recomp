@@ -60187,7 +60187,8 @@ static void test_ge_region_start_cells_match_psp(void) {
     const struct rg_cell beyond = {RG_SPRITE, 3, 64, 0, 64, 48, 0, 0};
     rg_draw(&beyond, 1023u);
     uint32_t wrong = 0;
-    for (uint32_t i = 0; i < RG_N; i++) wrong += MEM_R32(0x04000000u + RG_FB + 4u * i) != rg_colour(i + 1u);
+    for (uint32_t i = 0; i < RG_N; i++)      /* a draw leaves the top byte, the stencil, at 0 */
+        wrong += MEM_R32(0x04000000u + RG_FB + 4u * i) != (rg_colour(i + 1u) & 0x00ffffffu);
     expect(wrong == 0u, "a region start brings a picture from outside a narrow buffer into it");
 }
 
@@ -62105,15 +62106,18 @@ static void test_ge_region_end_beside_bounding_box_and_replay(void) {
     expect(ge_state_ptr()->scis_x2 == 63 && ge_state_ptr()->scis_y2 == 31,
            "a wide scissor in a replay is not held to the live run's region end");
 
-    /* PSP-GE-FAMILY-002: clip before the shift. Check a clear across the wrapped edge
-     * and guard the row past the measured buffer. */
+    /* PSP-GE-FAMILY-002: clip before the shift. A clear across the wrapped edge: column 19 moves to 1020, which at
+     * this width is column 60 of the row 15 further down (PSP-GE-REGION-001). So its last pixel lies in row 32, past
+     * the 32 rows counted, and row 33 stays as it was. */
     gpc_vertex(0, 0xff00ff00u, 16, 8, 0);
     gpc_vertex(1, 0xff00ff00u, 21, 26, 0);
     const uint32_t start[] = {0x12000000u | GPC_THROUGH | GPC_VC, 0x15002011u, 0xd4002013u, 0xd3000301u};
     const uint32_t guard = GPC_FB + (32u * 64u + 60u) * 4u;
     MEM_W32(guard, 0x12345678u);
+    MEM_W32(guard + 64u * 4u, 0x12345678u);
     expect(GPC_DRAW(start, GPC_SPRITE) == 17u + 18u, "only columns 19 and 20 survive the scissor");
-    expect(MEM_R32(guard) == 0x12345678u, "the wrapped column stays inside the target");
+    expect(MEM_R32(guard) == 0xff00ff00u, "a wrapped column's last pixel lies in the row past the target, as on a PSP");
+    expect(MEM_R32(guard + 64u * 4u) == 0x12345678u, "nothing is drawn below a wrapped column's last pixel");
     const GeState shifted = *ge_state_ptr();
     MEM_W32(list, 0x15000000u);
     expect(ge_run_list(list, 0) == 0 && !ge_state_ptr()->region_start, "REGION1 resets to zero");
