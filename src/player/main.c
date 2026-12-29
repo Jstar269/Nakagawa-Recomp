@@ -3106,7 +3106,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
         player_update_job_free(job);
-        player_update_fail(app, step, "DATA_DIR_UNAVAILABLE", "Couldn't start",
+        player_update_fail(app, step, "DATA_DIR_UNAVAILABLE", NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND_TITLE),
                            "Nakagawa's data folder isn't available, so the download can't be saved.");
         return;
     }

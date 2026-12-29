@@ -1636,6 +1636,23 @@ class ErrorCodeSourceTests(unittest.TestCase):
         r"\s*\"([A-Z][A-Z0-9_]+)\"")
     CHOSEN = re.compile(r"\berr_code\s*=\s*\"([A-Z][A-Z0-9_]+)\"")
 
+    def test_folder_failure_titles(self) -> None:
+        """#4307: distinguish the Windows path check, log creation and update download."""
+        build = _c_function_body(_c_code("src/player/player_state.c"), "player_app_run_package_build")
+        update = _c_function_body(_c_code("src/player/main.c"), "player_update_start")
+        for body, check, code, key, title in (
+            (build, "package_builder_download_path_not_one_entry", "BUILD_TOOLCHAIN_MISSING",
+             "ERROR_BUILD_PATH_TITLE", "Data folder path not usable for building"),
+            (build, "player_app_logs_dir", "DATA_DIR_UNAVAILABLE",
+             "ERROR_LOGS_FOLDER_TITLE", "Couldn't make the logs folder"),
+            (update, "NK_PATH_DATA", "DATA_DIR_UNAVAILABLE",
+             "ERROR_DATA_FOLDER_NOT_FOUND_TITLE", "Data folder not found"),
+        ):
+            with self.subTest(check=check):
+                branch = body[body.index(check):].split("}", 1)[0]
+                self.assertIn(f'"{code}", NK_UI_STR({key})', " ".join(branch.split()))
+                self.assertEqual(catalog_text(key), title)
+
     def test_every_literal_error_code_has_a_badge(self) -> None:
         state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
         table = state[state.index("k_error_badges[]"):state.index("const char *player_error_badge")]

@@ -10027,8 +10027,8 @@ void player_app_set_folder_open_error(PlayerApp *app, const char *path, const ch
     (void)snprintf(message, sizeof(message),
                    "Nakagawa couldn't show this folder in a file manager. %s Open it "
                    "yourself; its path is in the details.", how);
-    player_app_set_error(app, "FOLDER_OPEN_FAILED", "Couldn't open the folder", message,
-                         "Back", back);
+    player_app_set_error(app, "FOLDER_OPEN_FAILED", NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR_TITLE),
+                         message, "Back", back);
     /* The path and the host's reason are kept apart (#4647): Copy details masks a path
        outside the profile to the end of its line, which would take a reason beside it. */
     (void)snprintf(app->last_error.details, sizeof(app->last_error.details), "%s",
@@ -15630,7 +15630,7 @@ static bool player_build_places(PlayerApp *app, const GameRecord *game,
         snprintf(unavailable, sizeof(unavailable),
                  "%s before building the package or installing tools.",
                  player_data_dir_unavailable_text(nk_platform_host_kind()));
-        player_app_set_error(app, "DATA_DIR_UNAVAILABLE", "Data folder not found",
+        player_app_set_error(app, "DATA_DIR_UNAVAILABLE", NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND_TITLE),
                              unavailable, "Back to library", VIEW_LIBRARY);
         return false;
     }
@@ -15829,7 +15829,7 @@ static bool player_app_run_package_build(PlayerApp *app, int game_index, bool sh
         package_builder_download_path_not_one_entry(user_data_root) &&
         (!have_gcc || !have_make)) {
         player_app_set_error(
-            app, "BUILD_TOOLCHAIN_MISSING", "Build tools not found",
+            app, "BUILD_TOOLCHAIN_MISSING", NK_UI_STR(ERROR_BUILD_PATH_TITLE),
             "Your data folder's path contains a semicolon (';'), so Nakagawa cannot use "
             "build tools downloaded into it: that folder cannot be one PATH entry. No other "
             "gcc and make were found. Start Nakagawa in portable mode from a folder "
@@ -15850,7 +15850,7 @@ static bool player_app_run_package_build(PlayerApp *app, int game_index, bool sh
                                                 missing_message, sizeof(missing_message));
         const char *text = player_build_tool_missing_text(nk_platform_host_kind(), missing_tool,
                                                           read_only);
-        player_app_set_error_with_details(app, "BUILD_TOOLCHAIN_MISSING", "Build tools not found",
+        player_app_set_error_with_details(app, "BUILD_TOOLCHAIN_MISSING", NK_UI_STR(ERROR_BUILD_TOOL_TITLE),
                                           text ? text : missing_message,
                                           text ? missing_message : "",
                                           "Back to library", VIEW_LIBRARY);
@@ -15896,7 +15896,7 @@ static bool player_app_run_package_build(PlayerApp *app, int game_index, bool sh
        to the one logs folder with the player's and the games' (#2003). */
     char log_dir[NK_MAX_PATH];
     if (!player_app_logs_dir(log_dir, sizeof(log_dir))) {
-        player_app_set_error(app, "DATA_DIR_UNAVAILABLE", "The logs folder could not be made",
+        player_app_set_error(app, "DATA_DIR_UNAVAILABLE", NK_UI_STR(ERROR_LOGS_FOLDER_TITLE),
                              "Nakagawa could not create its logs folder, so the build did not "
                              "start. Free some disk space or check the folder's permissions, "
                              "then try again.",
@@ -16760,7 +16760,7 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
         char unavailable[256];
         snprintf(unavailable, sizeof(unavailable), "%s before inspecting installed tools.",
                  player_data_dir_unavailable_text(nk_platform_host_kind()));
-        player_app_set_error(app, "DATA_DIR_UNAVAILABLE", "Data folder not found",
+        player_app_set_error(app, "DATA_DIR_UNAVAILABLE", NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND_TITLE),
                              unavailable, "Back to settings", VIEW_SETTINGS);
         return false;
     }
@@ -17090,7 +17090,7 @@ bool player_app_request_user_folder(PlayerApp *app, NkPathType kind) {
         char unavailable[256];
         (void)snprintf(unavailable, sizeof(unavailable), "%s before showing this folder.",
                        player_data_dir_unavailable_text(nk_platform_host_kind()));
-        player_app_set_error(app, "DATA_DIR_UNAVAILABLE", "Data folder not found",
+        player_app_set_error(app, "DATA_DIR_UNAVAILABLE", NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND_TITLE),
                              unavailable, "Back to settings", VIEW_SETTINGS);
         return false;
     }
@@ -18259,9 +18259,7 @@ PlayerFactoryResetStep player_app_factory_reset_step(PlayerApp *app, bool busy, 
     /* A worker may still have a file in the user data open. */
     player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
                          deletes ? NK_UI_STR(ERROR_FACTORY_DELETE_WORKING_MESSAGE)
-                                 : "Nakagawa Recomp is still checking or setting up a "
-                                   "game, or writing a problem report. Wait a moment, "
-                                   "then reset again. Nothing was moved.",
+                                 : NK_UI_STR(ERROR_FACTORY_RESET_BUSY_MESSAGE),
                          "Back to settings", VIEW_SETTINGS);
     return PLAYER_FACTORY_RESET_NONE;
 }
@@ -18293,8 +18291,7 @@ static bool player_factory_reset_idle(PlayerApp *app, bool deletes) {
         app->save_copy.state != PLAYER_SAVE_COPY_IDLE) {
         player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
                              deletes ? NK_UI_STR(ERROR_FACTORY_DELETE_BUSY_MESSAGE)
-                                     : "Stop the game, and let any build, tool download, update or "
-                                       "problem report finish, then reset again. Nothing was moved.",
+                                     : NK_UI_STR(ERROR_FACTORY_RESET_BUSY_MESSAGE),
                              "Back to settings", VIEW_SETTINGS);
         return false;
     }
@@ -23442,8 +23439,8 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
     if (!player_saves_recover(error, error_size)) return false;
     place = player_app_saves_place(&code);
     if (place == PLAYER_SAVES_REFUSED) {
-        player_saves_place_refusal(place, code, "The save folder was not opened.", error,
-                                   error_size);
+        player_saves_place_refusal(place, code, NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR_TITLE) ".",
+                                   error, error_size);
         return false;
     }
     if (place == PLAYER_SAVES_SHARED_STICK) {
@@ -23466,7 +23463,7 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
             player_saves_error(error, error_size,
                                "%s: Nakagawa couldn't verify the shared Memory Stick or its save "
                                "record. Leave your save folders in place and use Copy details for "
-                               "help. The save folder was not opened.",
+                               "help. " NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR_TITLE) ".",
                                nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_DAMAGED));
             out[0] = '\0';
             return false;
@@ -23496,8 +23493,8 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
     }
     /* While the move runs, making a folder there would change what it planned to copy. */
     if (place == PLAYER_SAVES_MOVING && !nk_platform_dir_exists(out)) {
-        player_saves_place_refusal(place, code, "The save folder was not opened.", error,
-                                   error_size);
+        player_saves_place_refusal(place, code, NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR_TITLE) ".",
+                                   error, error_size);
         out[0] = '\0';
         return false;
     }
