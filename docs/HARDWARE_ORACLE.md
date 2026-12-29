@@ -37,8 +37,8 @@ its runner commit, model, firmware and PRX digest, and its `RESULT_RECORD` names
 stream.
 
 `cases` holds command-word cases. The first is an untextured solid triangle in a 16×16 8888
-framebuffer. Its selected pixels and full framebuffer digest are deliberately unset until a
-qualified PSP run records them. The case uses the PSP GE command word layout; address operands are
+framebuffer. On boot 265, 66 pixels read `0x000000ff`. The draw left the cleared stencil byte
+alone. The case uses the PSP GE command word layout. Address operands are
 explicit relocations to its source-owned vertex words. `solid-triangle-8888-v1` has a dedicated
 `PSP-GE-PIXEL-001` producer. Its build binds the fixed declaration and separate initial GE setup
 digests and the parser checks both digests, the guard record, the restore and all 16 raw rows.
@@ -49,9 +49,15 @@ draws only when the EDRAM is the 2 MiB block at `0x04000000`, the GE is idle, th
 the LCD's 480 by 272, and both slots either hold no framebuffer (what standalone PSPLink reports:
 PSP-CPU-TIMING-001) or hold a known buffer that starts after the 1 KiB target; it sets no display
 buffer of its own. The parser derives the verdict again from the recorded values.
-The corpus gate derives `framebuffer_sha256` over exactly 1,024 little-endian bytes and compares the
+With a raw record the gate derives `framebuffer_sha256` over 1,024 little-endian bytes and compares the
 three selected packed values from that same readback. The existing `PSP-GE-001` NaN probe has its own
-unchanged route. The triangle remains `NOT_RUN`.
+unchanged route. `test_ge_solid_triangle_matches_psp` replays the setup and command words through
+the software GE and checks the same SHA-256 and three pixels.
+
+`test_ge_rtt_cpu_patch_synthetic` checks the software GE alone. After a 16×4 draw, the CPU
+patches four pixels in each of two rows. A second draw samples the result. The test checks both
+surfaces and their row padding, including a run that drops the other 24 pixels in those rows.
+This case has no PSP measurement.
 
 `python tools/psp_oracle/run_psplink.py --ge-corpus-write RUN_REPORT...` writes a probe run from
 the runner's report of a `ge-raster`, `ge-weight` or `ge-rtt` launch. It takes only a qualified,
@@ -67,14 +73,15 @@ Run `python tools/psp_oracle/run_psplink.py --ge-corpus-gate` to validate the co
 case and probe run. A case is `MEASURED` only when its source tier is `PSP_HARDWARE`, the oracle
 envelope is acceptance-eligible, and the raw result protocol identifies `source=psp`; a probe run
 is `MEASURED` only when its raw result, identity included, gives every one of its cells exactly. The
-public corpus never inlines raw hardware result text: its envelope's `RESULT_RECORD` names a file
+public corpus never inlines raw hardware result text. A private `RESULT_RECORD` names a file
 under the private results directory (`--results-directory`, default `oracle/hardware-results/`) by
 relative path and SHA-256, and the gate verifies that file. Without that directory a hardware
 claim reports `NOT_RUN`, never `MEASURED`; the public checks (cell names and order, record names,
 window digests) still run. Software, Vulkan, or PPSSPP data cannot be promoted by setting a
-hardware label. The current command-word case reports `NOT_RUN`.
+hardware label. The triangle's `RESULT_RECORD` links to the published summary. It gives no hash
+of the private stream, so the gate reports `NOT_RUN` for that verification.
 
-**GE raster pixel conformance is partial (#343, open).** In the corpus and measured: the 189
+**GE raster pixel conformance is partial.** The corpus holds the measured triangle and the 189
 `ge-raster`, 16 `ge-weight` and 9 `ge-rtt` cells, each for its exact states only. The software GE
 gives every `ge-raster` cell (`test_ge_raster_cells_match_psp`), every `ge-weight` cell
 (`test_ge_weight_cells_match_psp`) and six of the nine `ge-rtt` cells (`test_ge_rtt_cells_match_psp`). The other
@@ -86,7 +93,6 @@ PSP but not in `ge_corpus.json`: PSP-GE-SAMPLE-001, PSP-GE-THROUGHZ-001, PSP-GE-
 PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, PSP-GE-EXACT-001, -002 and -006, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003
 and PSP-GE-RASTER-004 (their entries below). Not measured at all:
 
-- the command-word case above (`NOT_RUN`);
 - the depth the GE stores for a fractional z in transform mode: every `ge-raster` depth is an integer, so
   the transform-mode depth rounding and depth range mapping are not pinned (PSP-GE-RASTER-003's pass masks
   read "truncate or reduced precision", not truncation alone). For a through-mode float z the stored word is
@@ -100,9 +106,8 @@ and PSP-GE-RASTER-004 (their entries below). Not measured at all:
 - lighting beyond the cells of PSP-GE-LIGHT-001 and PSP-GE-FAMILY-001 (other light types and colours, several
   lights), texture projection and texture-coordinate generation, and splines and patches. Public recordings of
   a PSP cover much of this; #2808 names them;
-- on Vulkan: render scales above 1, the 23 fallback cells (no Vulkan claim), the 20 rounding cells
-  (a known gap, tracked on #343), and the `ge-weight` and `ge-rtt` cells, which no Vulkan case
-  draws.
+- on Vulkan (#2808), render scales above 1, fallback coverage, exact rounding for the 20 cells
+  above and comparisons with PSP results for `ge-weight` and `ge-rtt`.
 
 ## Measured to date (index — exact cells only, do not generalize)
 
@@ -3637,6 +3642,14 @@ One console is one data point; see §11. Nothing here closes issue #70
     texels old in each of eight runs, all in the first 20 columns of rows 1 to 7. With a TEXSYNC before the TEXFLUSH or behind
     it, or 256 NOPs before it, none in eight runs each.
 
+- **PSP-3000 triangle on boot 265 (2026-11-30)**. Case 193 ran in standalone PSPLink with no
+  framebuffer on display. The GE finished the list and went idle. The probe restored the context
+  and all 256 words. Issue #343, comment 7289343145, gives the build and PRX in the corpus.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-11-30, `b553caffd`) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-PIXEL-001` | `solid-triangle-8888-v1-guard`, `solid-triangle-8888-v1-input`, `solid-triangle-8888-v1-draw`, `solid-triangle-8888-v1-restore`, `solid-triangle-8888-v1-r*`, `solid-triangle-8888-v1-done` | other triangles or scanout states | MEASURED (`solid-triangle-8888-v1`) |
+
 - **PSP-3000 single-case run of the `ge-rtt` probe on commit `cb3702cf` (2026-11-06)**: system software 6.61,
   ARK-5.1.0 (owner); `pspver` 6.6.0, the firmware declared to the runner. PSPLink 3.2.1, operator-declared model
   PSP-3000, XMB context. `ge-rtt` (case 158, `tests/fixtures/psp_oracle/probe_ge_sample.c`) on boot 137, after the
@@ -5831,6 +5844,7 @@ not expected PSP values.
 | `memory-edge` | `PSP-MEMEDGE-001` | `CAPTURED` (2026-11-02, `bb3f36e4`, boot 104, game context, firmware 6.6.1; single launch, not in the campaign queue; 33 PASS and 42 intentional SKIP, so not acceptance-eligible) | #303, #1380: the top of user RAM from the partition allocator and the end of VRAM from the DMA engine; `sceIoWrite`, `sceIoRead`, `sceDmacMemcpy` and `sceDmacTryMemcpy` with a buffer whose last 0x100 bytes sit at the edge and lengths 0x100 plus 0, 1, 4 and 0x1000. See [PSP-MEMEDGE-001 capture 2026-11-02](#psp-memedge-001-capture-2026-11-02). |
 | `ge-clut-mip` | `PSP-GE-MIP-002` | `MEASURED` (2026-11-06, PSP-3000, boot 134, `2795f150`; 94 records) | Multi-CLUT mip sampling cells across palette formats, banks and level selection. |
 | `ge-weight` | `PSP-GE-WEIGHT-001` | `MEASURED` (2026-11-06, PSP-3000, boot 136, `d5fed0ba`; 288 records) | Weighted-vertex format and count combinations with raw GE output windows. |
+| `solid-triangle-8888-v1` | `PSP-GE-PIXEL-001` | `MEASURED` (2026-11-30, PSP-3000, firmware 6.6.1, boot 265, game context, `b553caffd`) | All 20 records and the done record passed. The corpus holds the 16×16 window hash and three pixels. |
 | `ge-rtt` | `PSP-GE-RTT-001` | `MEASURED` (2026-11-06, PSP-3000, boot 137, `cb3702cf`; 126 records) | Render-to-texture CPU reads, flush variants and output pixels. |
 | `hle-std-handles` | `PSP-HLE-STDIO-001` | `MEASURED` (2026-11-06, PSP-3000, boot 135, `d5fed0ba`, XMB context; again 2026-11-12, boot 200, `3872796c`, game context; again 2026-11-17 UTC, boot 222, `3872796c`, XMB context; 4 records each) | Standard-handle write and close results; the probe does not read stdin. The close of Stdout answered `0x800200d1` in the XMB context on boot 135 (ARK-5 5.1.0) and on boot 222 (ARK-5 5.2.0), and `0x80020325` in the game context on boot 200 (ARK-5 5.2.0): for these launches the launch context decides it, not the ARK-5 version. The game context under ARK-5 5.1.0 is not measured. |
 | `hle-audio-rest` | `PSP-HLE-AUDIO-REST-001` | `MEASURED` (2026-11-06, PSP-3000, boot 138, `8db3ec9d`; 102 records) | RestLen and RestLength after 32 blocking-output calls at 1024, 2048 and 4096 frames. |

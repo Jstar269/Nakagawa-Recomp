@@ -59663,10 +59663,25 @@ static uint64_t grt_digest(const uint32_t *px) {
     return h;
 }
 
+static int grt_submit(void) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = GRT_LIST;
+    const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = qid;
+    return (qid & 0xFF000000u) == 0x35000000u && sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u;
+}
+
+static int grt_draw_cell(const struct grt_cell *c, uint32_t t) {
+    s_grt_vtx = (uint32_t *)SR_HOST(GRT_VERTS);
+    const uint32_t words = grt_list(c, GRT_VERTS, t, (uint32_t *)SR_HOST(GRT_LIST));
+    return words <= GRT_LIST_WORDS && grt_submit();
+}
+
 /* One cell: the probe's grt_prepare, the list, and the window (B's x 16..31, y 8..19) and T's first
  * texel read back. Returns 1 when the list is accepted and completes. */
 static int grt_run_cell(const struct grt_cell *c, uint32_t px[GRT_N], uint32_t *t0) {
-    CpuState cpu;
     const uint32_t b = 0x04000000u + GRT_B_OFFSET, t = 0x04000000u + GRT_T_OFFSET;
     memset(SR_HOST(b), 0, GRT_STRIDE * GRT_B_ROWS * 4u);
     for (uint32_t y = 0; y < 4u; y++) {
@@ -59676,15 +59691,7 @@ static int grt_run_cell(const struct grt_cell *c, uint32_t px[GRT_N], uint32_t *
                          0xff000000u | (0x11u << 16) | ((16u * y) << 8) | (4u * x));
         }
     }
-    s_grt_vtx = (uint32_t *)SR_HOST(GRT_VERTS);
-    const uint32_t words = grt_list(c, GRT_VERTS, t, (uint32_t *)SR_HOST(GRT_LIST));
-    memset(&cpu, 0, sizeof(cpu));
-    cpu.r[4] = GRT_LIST;
-    const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
-    memset(&cpu, 0, sizeof(cpu));
-    cpu.r[4] = qid;
-    const int ok = words <= GRT_LIST_WORDS && (qid & 0xFF000000u) == 0x35000000u &&
-                   sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u;
+    const int ok = grt_draw_cell(c, t);
     for (uint32_t i = 0; i < GRT_N; i++)
         px[i] = MEM_R32(b + ((GRT_WY + i / GRT_WW) * GRT_STRIDE + GRT_WX + i % GRT_WW) * 4u);
     *t0 = c->t565 ? MEM_R16(t) : MEM_R32(t);
@@ -59724,6 +59731,88 @@ static void test_ge_rtt_cells_match_psp(void) {
                windows[WARM_565][0] == 0x000000ffu &&
                windows[WARM_565][1] == 0x000800ffu,
            "ge-rtt: the 5650 warm fetch shows the pattern first and then the drawn colour");
+}
+
+/* PSP-GE-PIXEL-001, #343 comment 7289343145, PSP-3000 boot 265. The probe's setup
+ * precedes the twenty corpus words. Only BASE and VADDR need relocation. */
+static void test_ge_solid_triangle_matches_psp(void) {
+    static const uint32_t setup[] = {
+        0x13000000, 0x4c000000, 0x4d000000, 0x15000000, 0x16003c0f, 0xd4000000, 0xd5003c0f,
+        0x1c000000, 0x25000000, 0x50000000, 0xd3000000, 0xe7000001, 0xe8000000, 0xe9000000,
+    };
+    static const uint32_t commands[] = {
+        0x9c000000, 0x9d000010, 0xd2000003, 0x17000000, 0x1d000000,
+        0x1e000000, 0x1f000000, 0x20000000, 0x21000000, 0x22000000,
+        0x23000000, 0x24000000, 0x27000000, 0x28000000, 0x1280019c,
+        0x10000000, 0x01000000, 0x04030003, 0x0f000000, 0x0c000000,
+    };
+    static const uint32_t vertices[] = {
+        0xff0000ff, 0x40000000, 0x40000000, 0,
+        0xff0000ff, 0x41600000, 0x40000000, 0,
+        0xff0000ff, 0x40000000, 0x41600000, 0,
+    };
+    const uint32_t fb = 0x04000000u;
+    char digest[65];
+    reset_fixture();
+    sr_hle_init();
+    memset(SR_HOST(fb), 0, 1024);
+    memcpy(SR_HOST(GRT_VERTS), vertices, sizeof vertices);
+    memcpy(SR_HOST(GRT_LIST), setup, sizeof setup);
+    uint32_t *words = (uint32_t *)SR_HOST(GRT_LIST + sizeof setup);
+    memcpy(words, commands, sizeof commands);
+    words[15] |= (GRT_VERTS >> 24) << 16;
+    words[16] |= GRT_VERTS & 0x00ffffffu;
+    expect(grt_submit(), "PSP-GE-PIXEL-001 triangle completes");
+    sr_module_code_sha256(SR_HOST(fb), 1024, digest);
+    expect(strcmp(digest, "e798dcdf500464a5d33008db8083f7fe71c2ed3425c7a18e672ee00e89f4bb38") == 0,
+           "PSP-GE-PIXEL-001 matches all 1024 bytes");
+    expect(MEM_R32(fb) == 0 && MEM_R32(fb + 4 * (4 * 16 + 4)) == 0x000000ffu &&
+               MEM_R32(fb + 4 * (12 * 16 + 12)) == 0,
+           "PSP-GE-PIXEL-001 matches the three pixels and keeps stencil zero");
+}
+
+/* Synthetic software GE contract (#343), separate from the nine PSP measurements.
+ * A CPU patch to two rows must leave the other texels in those rows intact. */
+static void test_ge_rtt_cpu_patch_synthetic(void) {
+    const struct grt_cell render = {"render", 0, {GRT_RENDER}};
+    const struct grt_cell sample = {"sample", 0, {GRT_SAMPLE8}};
+    const uint32_t t = 0x04000000u + GRT_T_OFFSET, b = 0x04000000u + GRT_B_OFFSET;
+    const uint32_t guard = 0xa5a5a5a5u, patch = 0xff123400u;
+    reset_fixture();
+    sr_hle_init();
+    for (int discard = 0; discard <= 1; discard++) {
+        memset(SR_HOST(t), 0xa5, GRT_STRIDE * GRT_T_ROWS * 4u);
+        memset(SR_HOST(b), 0xa5, GRT_STRIDE * GRT_B_ROWS * 4u);
+        expect(grt_draw_cell(&render, t), "synthetic RTT render completes");
+        for (unsigned y = 1; y <= 2; y++) {
+            const uint32_t row = t + y * GRT_STRIDE * 4u;
+            /* Mutant drops the rendered part of both rows before the CPU writes. */
+            if (discard) memset(SR_HOST(row), 0xa5, GRT_WW * 4u);
+            for (unsigned x = 5; x < 9; x++) MEM_W32(row + x * 4u, patch + y * 16 + x);
+        }
+        expect(grt_draw_cell(&sample, t), "synthetic RTT sampling draw completes");
+        unsigned lost = 0, missed = 0, damaged = 0;
+        for (unsigned y = 0; y < GRT_B_ROWS; y++) {
+            for (unsigned x = 0; x < GRT_STRIDE; x++) {
+                const unsigned i = y * GRT_STRIDE + x;
+                if (y < 4 && x < GRT_WW) {
+                    const int patched = y >= 1 && y <= 2 && x >= 5 && x < 9;
+                    const uint32_t want = patched ? patch + y * 16 + x : 0xa52080e0u;
+                    const uint32_t out = b + ((GRT_WY + y) * GRT_STRIDE + GRT_WX + x) * 4u;
+                    const int dropped = discard && (y == 1 || y == 2) && !patched;
+                    lost += (MEM_R32(t + i * 4u) != want) != dropped;
+                    missed += (MEM_R32(out) != ((want & 0xffffffu) | 0xa5000000u)) != dropped;
+                } else if (y < GRT_T_ROWS) {
+                    damaged += MEM_R32(t + i * 4u) != guard;
+                }
+                if (y < GRT_WY || y >= GRT_WY + 4 || x < GRT_WX || x >= GRT_WX + GRT_WW)
+                    damaged += MEM_R32(b + i * 4u) != guard;
+            }
+        }
+        expect(!damaged, "synthetic RTT keeps both surfaces' guards");
+        expect(!lost, "synthetic RTT reads back the patch and uncovered pixels");
+        expect(!missed, "synthetic RTT samples every pixel and catches discarded rows");
+    }
 }
 
 /* ==== GE weight cells (PSP-GE-WEIGHT-001, #343) ====
@@ -112928,6 +113017,7 @@ static void test_ge_suite_on_the_ge_thread(void) {
         test_ge_consumed_list_ignores_late_stall_address, test_ge_stall_alias_across_call_return,
         test_ge_stall_alias_linear_from_uncached_list, test_ge_linear_filter_stays_inside_region,
         test_ge_raster_cells_match_psp, test_ge_rtt_cells_match_psp, test_ge_weight_cells_match_psp,
+        test_ge_solid_triangle_matches_psp, test_ge_rtt_cpu_patch_synthetic,
         test_ge_alpha_only_clear_keeps_colour_under_dither,
         test_ge_depth_bounds_and_through_z_match_psp, test_ge_mip_cells_software_contract,
         test_ge_mip_cells_match_psp, test_ge_clut_mip_cells_match_psp,
@@ -113723,6 +113813,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_line_ends_on_the_grid();
     test_dxt_blocks_match_psp();
     test_ge_rtt_cells_match_psp();
+    test_ge_solid_triangle_matches_psp();
+    test_ge_rtt_cpu_patch_synthetic();
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();
     test_ge_depth_bounds_and_through_z_match_psp();
