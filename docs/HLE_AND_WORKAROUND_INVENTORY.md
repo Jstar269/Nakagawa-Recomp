@@ -1077,7 +1077,7 @@ Semantic handler census: **779** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
   - Evidence: tests/native/hle_thread_selftest.c:test_io_memory_stick_cells_through_syscall
 - **`h_JpegCsc`** (`sceJpeg`): `sceJpegMJpegCsc` (0x04b5ae02), `sceJpegCsc` (0x67f0ed84), `sceJpegMJpegCscWithColorOption` (0xa06a75c4)
-  - Limitation: Planar full-range conversion. MJpeg edge writes and rounding are approximate. ColorOption formats 0 through 3 are unmeasured. Other options stop by name.
+  - Limitation: Planar full-range conversion. MJpeg edge writes and rounding are approximate. A width of 0 stops by name: which pixels a PSP writes then is unmeasured. ColorOption formats 0 through 3 are unmeasured. Other options stop by name.
   - Evidence: pspautotests 59f23c04 tests/jpeg csc.expected and mjpegcsc.expected
   - Evidence: xerpi, sceJpegMJpegCscWithColorOption, <https://pastebin.com/u846zvbK> (signature and formats)
 - **`h_JpegDecode`** (`sceJpeg`): `sceJpegDecodeMJpeg` (0x04b93cef), `sceJpegDecodeMJpegYCbCrSuccessively` (0x227662d7), `sceJpegDecodeMJpegSuccessively` (0x64b6f978), `sceJpegGetOutputInfo` (0x8f2bb012), `sceJpegDecodeMJpegYCbCr` (0x91eed83c)

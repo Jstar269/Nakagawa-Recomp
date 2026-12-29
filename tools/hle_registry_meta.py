@@ -190,7 +190,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "pspautotests 59f23c04 tests/jpeg csc.expected and mjpegcsc.expected",
             "xerpi, sceJpegMJpegCscWithColorOption, <https://pastebin.com/u846zvbK> (signature and formats)",
         ],
-        "limitation": "Planar full-range conversion. MJpeg edge writes and rounding are approximate. ColorOption formats 0 through 3 are unmeasured. Other options stop by name.",
+        "limitation": "Planar full-range conversion. MJpeg edge writes and rounding are approximate. A width of 0 stops by name: which pixels a PSP writes then is unmeasured. ColorOption formats 0 through 3 are unmeasured. Other options stop by name.",
     },
     "h_JpegUnknown": {
         "status": "controlled_unsupported",

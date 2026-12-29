@@ -108935,7 +108935,6 @@ static void test_jpeg(void) {
     JPEG(csc, out, planes, size, 16, 0xfffa0202, 0x80650013);
     JPEG(csc, out, planes, 0x80000, 8, 0x20202, -1);
     JPEG(mj, 0, planes, size, 16, 0, 0x80000103);
-    JPEG(mj, out, planes, 0x10, 16, 0, 0);   /* mjpegcsc.expected, "Zero width" */
     JPEG(mj, out, planes, 721 << 16 | 1, 16, 0, bounds);
     JPEG(mj, out, planes, 8 << 16 | 481, 8, 0, bounds);
     JPEG(mj, out, planes, size, 1025, 0, bounds);
@@ -108961,7 +108960,9 @@ static void test_jpeg(void) {
     JPEG(0xa06a75c4, out, planes, size, 16, 4, 0x80020002);
     JPEG(0x0425b986, 0, 0, 0, 0, 0, 0x80020002);
     JPEG(0x9b36444c, 0, 0, 0, 0, 0, 0x80020002);
-    expect(sr_hle_test_unmodelled_stops() == stops + 3, "jpeg: unknown calls stop");
+    /* A PSP answers 0 and writes 5,056 bytes (mjpegcsc.expected, "Zero width"), which nothing here does. */
+    JPEG(mj, out, planes, 0x10, 16, 0, 0x80020002);
+    expect(sr_hle_test_unmodelled_stops() == stops + 4, "jpeg: unknown calls and a width of 0 stop");
     JPEG(finish, 0, 0, 0, 0, 0, 0);
     expect(!sr_jpeg_initialized(), "jpeg: Finish releases the save restriction");
     JPEG(finish, 0, 0, 0, 0, 0, state);
