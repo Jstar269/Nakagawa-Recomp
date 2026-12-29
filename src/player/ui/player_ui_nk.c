@@ -9955,9 +9955,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
 #endif
     {
         NkUiId focus_now = nk_ui_focused(player->ui);
-#if (defined(__ANDROID__) && !defined(NDEBUG)) || defined(NK_PLAYER_UI_REGRESSION_TEST)
-        /* Android sees one SDL surface. Tell the picker test which button would take Enter. */
-        if (focus_now != player->sound_focus)
+#if !defined(NDEBUG) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+        /* Android sees one SDL surface. A debug build there tells the picker test which button
+           would take Enter (#4972). */
+        if (focus_now != player->sound_focus && player_ui_host() == NK_HOST_ANDROID)
             printf("[PLAYER] ANDROID_FOCUS %x\n", (unsigned)focus_now);
 #endif
         if (player->pending_sound < 0 && player->sound_focus != 0u && focus_now != 0u &&
