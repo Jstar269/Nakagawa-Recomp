@@ -36,6 +36,9 @@
  *   4   4   how many records follow
  *   8   ... the records, opaque here: ge_gpu.c checks every field of a key before it uses it
  *
+ * A third kind says that this driver takes long for every general pipeline (nk_pdear_*), so that the next start need not find
+ * out again, when a cache would hide it. The same header with the magic "NKGEPD\0\0"; its data is the time of one, 4 bytes in milliseconds.
+ *
  * The data is compile results only: it holds no game bytes and changes no rendered pixel. It
  * lives in the per-user cache folder, never in a package or the repository.
  */
@@ -66,6 +69,7 @@ typedef struct NkPcacheKey {
 
 static const uint8_t k_nk_pcache_magic[8] = { 'N', 'K', 'G', 'E', 'P', 'C', 0, 0 };
 static const uint8_t k_nk_pkeys_magic[8]  = { 'N', 'K', 'G', 'E', 'P', 'K', 0, 0 };
+static const uint8_t k_nk_pdear_magic[8]  = { 'N', 'K', 'G', 'E', 'P', 'D', 0, 0 };
 
 static uint64_t nk_pcache_fnv1a64(uint64_t h, const void *p, size_t n) {
     const uint8_t *b = (const uint8_t *)p;
@@ -215,6 +219,19 @@ static int nk_pkeys_check(const uint8_t *buf, size_t n, const NkPcacheKey *k, ui
     if (cnt > NK_PKEYS_MAX || size != 8u + (size_t)rec * cnt) { *why = "its count does not match its size"; return 0; }
     *records = d + 8; *count = cnt;
     return 1;
+}
+
+/* The file image that says a general pipeline takes `ms`, and the time a checked one names, 0 for any other file. */
+static uint8_t *nk_pdear_pack(const NkPcacheKey *k, uint32_t ms, size_t *out_n) {
+    uint8_t data[4];
+    nk_pcache_put32(data, ms);
+    return nk_pcache_pack_kind(k_nk_pdear_magic, 1u, k, data, sizeof data, out_n);
+}
+static uint32_t nk_pdear_check(const uint8_t *buf, size_t n, const NkPcacheKey *k) {
+    const uint8_t *d = NULL;
+    const char *why = NULL;
+    size_t size = 0;
+    return nk_pcache_check_kind(buf, n, k, k_nk_pdear_magic, 1u, 4u, "another file", &d, &size, &why) && size == 4u ? nk_pcache_get32(d) : 0u;
 }
 
 /* Reads a whole file. 1: *buf (malloc'd) and *n. 0: *why; "none yet" when there is no file. */

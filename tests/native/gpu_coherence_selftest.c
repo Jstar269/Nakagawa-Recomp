@@ -201,7 +201,7 @@ static int validation_clean(void) {
  * extensions of the shared ones (#4076), with depth culling and depth alone, as on one that has only the first of them.
  * `--special 0|1|2` sets SR_GPU_SPECIAL_PIPELINES: 2 draws every state with a pipeline of psp.frag made for it at once,
  * 1 has a worker make them, as a game does. Without it the harness turns them off, so that no picture depends on when
- * the worker was done. With `--special 2`, `--special-fault N` plants a fault in what such a pipeline is made for (gpu-special-faults).
+ * the worker was done. With `--special 2`, `--special-fault N` plants a fault in what such a pipeline is made for (gpu-special-mutants).
  * `--startup-check 1|fail` sets SR_GPU_STARTUP_CHECK; with fail the run checks only that the failed
  * check left it to the software renderer.
  * `--prewarm 1`, with `--pipeline-cache DIR`, sets SR_GPU_PREWARM (pipelines made ahead from DIR's list).

@@ -1223,14 +1223,18 @@ pipeline cache (#2149) runs next, as three processes over one empty data root: c
 target-image-fail (#3783) then runs once more, under the validation layer (`--validation`): the case finds a Vulkan
 object left in a slot, but only the layer's count of objects left at device destroy finds an image a failed
 allocation did not free. The legs over a pipeline cache or a list of keys draw with one pipeline for each PSP state
-(`--dynamic-state 0`, #4076); the others take the pipelines that all states share where the driver has them on, and
+(`--dynamic-state 0`, #4076), except for `pipeline-clear-prewarm-cold`, `-warm` and `special-cache`; the others take the pipelines that all states share where the driver has them on, and
 `pipe-shared` draws every blend state both ways and compares the frames, then draws that each change one state and must
 be `ge.c`'s. A software driver compiles the shader again for every state it draws, so there the case takes one or two
 states of each kind. Without `--special` the legs draw with the general pipelines. With `--special 2`, every state gets a pipeline
-made for it at its first draw: a plain suite, one with supersampling and one with the discard-free pipelines run so. `special-mixed`
-draws batches that mix kinds of primitives, checks what their keys name, and plants fifteen faults, each of which must show in a
-picture. `special-worker` holds the worker that makes these pipelines beside a game, also under the validation layer, and
-`special-exit` ends its process by `exit()` while it works. Seven mutant targets follow, and each broken variant must fail its case with its own message:
+made for it at its first draw: one whole suite runs so, and single cases above 1x, with `depth=32`, with the host twin and with the
+discard-free pipelines. `special-mixed`
+draws batches that mix kinds of primitives, checks what their keys name, and plants fifteen faults: fourteen must show in a
+picture, one of them only where the interlock is, and one in the key. `special-worker` holds the worker that makes these pipelines beside a
+game, also under the validation layer, and
+`special-exit` ends its process by `exit()` while it works. `special-first` draws states that no pipeline draws yet, `general-dear` and
+`general-dear-warm` hold how two starts of the renderer find out what another general pipeline costs their driver, and `special-cache` the
+file of a title's own pipelines. Seven mutant targets follow, and each broken variant must fail its case with its own message:
 `gpu-coherence-selftest-snapbar-mutants` breaks the destination-snapshot copy's barriers three ways
 (`SR_GPU_SNAPBAR_MUTANT`, the submit-batch case), `gpu-coherence-pcache-mutant` makes pipelines bypass the
 pipeline cache (pipeline-cache-cold), and `gpu-dst-read-mutants` breaks the destination-read paths sixteen ways
@@ -1253,7 +1257,7 @@ texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and i
 texel path, the footprint's threshold at exactly one texel per pixel, an antialiased line's coverage alpha and
 its texel point, and clear-mode lines sent back to `ge.c`). `gpu-special-mutants` breaks the key of the pipelines made for one state
 in five more ways (`--special-fault`: a bound render target, a highlight, an edge clamp or the render scale left out, and the host twin's
-pass taking the authentic image's state).
+pass taking the authentic image's state), and makes these pipelines without the title's cache (`special-cache`).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.

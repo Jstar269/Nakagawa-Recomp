@@ -718,11 +718,17 @@ On a device that keeps the blending in its pipelines, a state may have no genera
 Drivers differ in what that costs, so the renderer makes a second general pipeline before the game starts and takes the time. Where that is quick
 (Qualcomm's driver keeps the compiled shader: 1 ms), the game makes the general one and the worker the special one. Where each
 general one is compiled again (Intel's Windows driver: a second), the game makes the special one, which takes a fifth of the time, and the worker the general one,
-which later states that blend alike start with (`special_first`). A line at the start says which.
+which later states that blend alike start with (`special_first`). Once the waits for one general pipeline add up to the time that one takes,
+the game makes nothing more itself and goes on with whichever is ready first. A line at the start says which way the run takes.
 
-The self-test draws whole suites with them (`--special 2`: each made at its first draw), and `gpu-special-faults` leaves one thing after the other out of
-the keys and wants a picture to change each time. `special-worker` and `special-exit` hold the worker, `special-first` a state that no pipeline draws
-yet, and `special-cache` the file.
+A quick creation proves nothing, because a cache may have answered. So it takes two slow ones in a row, each of a shader the driver had compiled
+before and with no worker in the driver, and then `gegpu-<vendor>-<device>.vkpd` beside the pipeline cache keeps the time for later starts,
+under the cache's header: another driver version or shader finds out again (`general_timed`, `general_load`).
+
+The self-test draws a whole suite with them (`--special 2`: each made at its first draw). `special-mixed` and `gpu-special-mutants` leave one
+thing after the other out of the keys, and a picture must change; for the mark of a triangle past the target, which some devices don't need, it is
+the key. `special-worker` and `special-exit` hold the worker, `special-first` a state that no pipeline draws
+yet, `general-dear` what another general pipeline costs, and `special-cache` the file.
 
 ## Render scale and render targets read as textures (#2052)
 

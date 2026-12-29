@@ -2421,16 +2421,25 @@ static int device_type_rank(VkPhysicalDeviceType type) {
 /* Blend, culling and depth state set while recording instead of fixed in a pipeline (#4076). With both extensions (`have1`, `have3`)
  * and these four features ge_gpu.c needs one pipeline per shader, not one per state a game uses, so a state's first draw has
  * nothing to compile: 2. A device without the second (Intel's Windows driver, phones) still sets culling and depth: 1, and needs a pipeline for
- * each way to blend. Unasked, only the drivers get it on which gpu_coherence_selftest drew the same pictures both ways:
- * NVIDIA's, Mesa's software one, which hosted CI draws with, and Intel's. Another emulator had to turn the blend state off on AMD's.
- * SR_GPU_DYNAMIC_STATE=1 takes all that a device has, `depth` culling and depth alone, 0 nothing. */
-static int dynamic_state_wanted(int have1, int have3) {
-    const char *env = getenv("SR_GPU_DYNAMIC_STATE");
-    const int all = env && strcmp(env, "1") == 0, depth = env && strcmp(env, "depth") == 0;
-    if (!have1 || (env && strcmp(env, "0") == 0)) return 0;
-    VkPhysicalDeviceProperties pp;
-    vkGetPhysicalDeviceProperties(s_pdev, &pp);
-    if (!all && !depth && pp.vendorID != 0x10DEu && pp.vendorID != VK_VENDOR_ID_MESA && pp.vendorID != 0x8086u) return 0;
+ * each way to blend. SR_GPU_DYNAMIC_STATE=1 takes all that a device has, `depth` culling and depth alone, 0 nothing. Unasked, a driver gets
+ * no more than gpu_coherence_selftest has drawn with on it, the same pictures both ways: NVIDIA's and Mesa's software one, which hosted
+ * CI draws with, all of it, Intel's Windows driver culling and depth. A vendor's other drivers (Mesa has one for each) are other
+ * programs. Another emulator had to turn the blend state off on AMD's. */
+static int dynamic_state_most(const char *env, uint32_t driver) {
+    if (env && strcmp(env, "1") == 0) return 2;
+    if (env && strcmp(env, "depth") == 0) return 1;
+    if (env && strcmp(env, "0") == 0) return 0;
+    if (driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY || driver == VK_DRIVER_ID_MESA_LLVMPIPE) return 2;
+    return driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+}
+
+/* What this run uses of it. `have1`, `have3`: the two extensions; `have_driver`: the one that names the driver. */
+static int dynamic_state_wanted(int have1, int have3, int have_driver) {
+    VkPhysicalDeviceDriverPropertiesKHR dp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES_KHR };
+    VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &dp };
+    if (have_driver) vkGetPhysicalDeviceProperties2(s_pdev, &p2);
+    const int most = dynamic_state_most(getenv("SR_GPU_DYNAMIC_STATE"), (uint32_t)dp.driverID);
+    if (!have1 || !most) return 0;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT d3 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT };
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT d1 = {
@@ -2438,7 +2447,7 @@ static int dynamic_state_wanted(int have1, int have3) {
     VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &d1 };
     vkGetPhysicalDeviceFeatures2(s_pdev, &f2);
     if (!d1.extendedDynamicState) return 0;
-    return !depth && d3.extendedDynamicState3ColorBlendEnable && d3.extendedDynamicState3ColorBlendEquation &&
+    return most == 2 && d3.extendedDynamicState3ColorBlendEnable && d3.extendedDynamicState3ColorBlendEquation &&
            d3.extendedDynamicState3ColorWriteMask ? 2 : 1;
 }
 
@@ -3022,7 +3031,7 @@ static int vulkan_start(void) {
             else extensions_known = 1;
         }
         int have = 0, have_interlock = 0, have_present_id = 0, have_present_wait = 0;
-        int have_dyn1 = 0, have_dyn3 = 0;
+        int have_dyn1 = 0, have_dyn3 = 0, have_driver = 0;
         if (xs && vkEnumerateDeviceExtensionProperties(s_pdev, NULL, &nx, xs) == VK_SUCCESS) {
             extensions_known = 1;
             for (uint32_t i = 0; i < nx; i++) {
@@ -3031,6 +3040,7 @@ static int vulkan_start(void) {
                     have_interlock = 1;
                 if (strcmp(xs[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) == 0) have_dyn1 = 1;
                 if (strcmp(xs[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) == 0) have_dyn3 = 1;
+                if (strcmp(xs[i].extensionName, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME) == 0) have_driver = 1;
                 if (strcmp(xs[i].extensionName, VK_KHR_PRESENT_ID_EXTENSION_NAME) == 0) have_present_id = 1;
                 if (strcmp(xs[i].extensionName, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0)
                     have_present_wait = 1;
@@ -3092,7 +3102,7 @@ static int vulkan_start(void) {
         }
         fprintf(stderr, "sdl3vk: destination reads: %s\n",
                 s_dst_read == SDL3VK_DST_READ_INTERLOCK ? "interlock" : "snapshot");
-        s_dynamic_state = dynamic_state_wanted(have_dyn1, have_dyn3);
+        s_dynamic_state = dynamic_state_wanted(have_dyn1, have_dyn3, have_driver);
         if (have) {
             VkPhysicalDeviceFloatControlsPropertiesKHR fc = {
                 .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES_KHR };

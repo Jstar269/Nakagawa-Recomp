@@ -1576,15 +1576,18 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # data root, and pipeline-prewarm-exit ends its process by exit() while the worker makes a pipeline.
 # Over the same list kill-variants runs on the other destination-read path, where the interlock's keys must be left
 # out, and device-lost, live-scale and live-scale-lost run with the worker at work.
-# Every leg over a pipeline cache or a list draws with a pipeline for each PSP state (`--dynamic-state 0`), as a device
+# Every leg over a pipeline cache or a list, but for pipeline-clear-prewarm-cold and -warm and special-cache, draws with a pipeline for each
+# PSP state (`--dynamic-state 0`), as a device
 # without the extensions of #4076 does; the others take the shared pipelines on the drivers that have them on, and
 # pipe-shared compares the two ways, once more with them asked for.
 # Without `--special` every leg draws with the general pipelines. With `--special 2` each state gets a pipeline of psp.frag made for it
-# (README.md, Special pipelines): three whole suites run so, plain, with supersampling, and with the discard-free pipelines.
+# (README.md, Special pipelines): one whole suite runs so, and the cases whose pictures hang on what such a pipeline leaves out, above 1x, with
+# depth=32, with the host twin and with the discard-free pipelines.
 # special-mixed holds the keys of batches that mix kinds of primitives and plants a fault for most of what a key holds, on both
 # destination-read paths. special-worker and special-exit hold the worker that makes these pipelines beside a game, and device-lost
 # runs with it at work. special-first draws a new state on a device that keeps the blending in its pipelines (`--dynamic-state 0`, and
-# `depth` for one that sets culling and depth alone): the game waits for the state's own pipeline, never for a general one.
+# `depth` for one that sets culling and depth alone): the game waits for the state's own pipeline, never for a general one. general-dear
+# and general-dear-warm, two starts over one folder, hold how the renderer finds out on which drivers that is the better way.
 # startup-check holds the start-up check's pictures to ge.c's and to the
 # device's on both destination-read paths, and `--startup-check fail` its way back to the software
 # renderer. The pipeline
@@ -1916,7 +1919,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --ssaa 2 --case twin-scene --twin-ref $(BUILD_DIR)/twin_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --ssaa 4 --twin 1 --scale 2 --case twin-scene --twin-ref $(BUILD_DIR)/twin_ref_s2.txt
 	$(GPU_COHERENCE_RUN) --ssaa 2
-	$(GPU_COHERENCE_RUN) --special 2 --ssaa 4
+	$(GPU_COHERENCE_RUN) --ssaa 4
 	$(GPU_COHERENCE_RUN) --ssaa 2 --case ssaa-sprite
 	$(GPU_COHERENCE_RUN) --ssaa 4 --case ssaa-sprite
 	$(GPU_COHERENCE_RUN) --ssaa 4 --scale 2 --case ssaa-sprite
@@ -1987,6 +1990,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --special 2 --dst-read snapshot --case special-mixed
 	$(GPU_COHERENCE_RUN) --special 2 --case kill-variants
 	$(GPU_COHERENCE_RUN) --special 2 --scale 2 --case uv-edge-clamp
+	$(GPU_COHERENCE_RUN) --special 2 --depth 32 --case host-depth
 	$(GPU_COHERENCE_RUN) --special 2 --twin 1 --case twin-scene
 	$(GPU_COHERENCE_RUN) --special 1 --case special-worker
 	$(GPU_COHERENCE_RUN) --validation --special 1 --case special-worker
@@ -2018,8 +2022,10 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-cold
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-warm
 	$(GPU_COHERENCE_RUN) --special 2 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/special --case special-cache
+	$(GPU_COHERENCE_RUN) --special 1 --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/dear --case general-dear
+	$(GPU_COHERENCE_RUN) --special 1 --dynamic-state 0 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/dear --case general-dear-warm
 	$(GPU_COHERENCE_RUN) --dynamic-state 0 --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
-	$(GPU_COHERENCE_RUN) --special 2 --dynamic-state 0 --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
+	$(GPU_COHERENCE_RUN) --dynamic-state 0 --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1
 	$(GPU_COHERENCE_RUN) --validation --case target-image-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-bound
 	$(GPU_COHERENCE_RUN) --validation --case tex-evict-draw
@@ -2413,17 +2419,19 @@ gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 
 # gpu-special-mutants — the faults of a special pipeline's key (ge_gpu.c s_selftest_special_fault, special_key) that need another case than
 # special-mixed, which plants the other ones itself: 1 leaves out that a render target is bound, 3 the highlight, 4 the edge clamp, 15 the
-# render scale, and 20 takes the authentic image's state in the host twin's pass. `--special-fault` plants each into the selftest's own
+# render scale, 20 takes the authentic image's state in the host twin's pass, and 22 makes them without the title's cache, whose file would
+# then hold nothing. `--special-fault` plants each into the selftest's own
 # binary, and its case must fail with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the target with status 77.
 gpu-special-mutants: $(GPU_COHERENCE_BIN)
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for m in 1 3 4 15 20; do \
+	@for m in 1 3 4 15 20 22; do \
 		case $$m in \
 			1) args="--case rtt-1x-reads"; kill="rtt-1x-reads\]: CLUT32 read: guest pixel";; \
 			3) args="--case lighting"; kill="lighting/highlight-separate\]: FAIL";; \
 			4) args="--scale 2 --case uv-edge-clamp"; kill="uv-edge-clamp/[a-z-]*\]: scale=2 device pixel";; \
 			15) args="--scale 2 --case rtt-edge"; kill="rtt-edge\]: clamp linear: guest pixel";; \
 			20) args="--twin 1 --case twin-scene"; kill="twin-scene\]: FAIL the shown gradient is not full colour";; \
+			22) args="--pipeline-cache $(BUILD_DIR)/pipeline_cache_mutant --case special-cache"; kill="0 of [0-9]* pipelines were made with the title's cache";; \
 		esac; \
 		log=$(BUILD_DIR)/gpu_coherence_special_mutant$$m.log; \
 		$(GPU_COHERENCE_BIN) --special 2 --special-fault $$m $$args > $$log 2>&1; result=$$?; \
