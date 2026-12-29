@@ -5838,6 +5838,11 @@ static void test_disc_check_after_add(void) {
         char imported[NK_MAX_PATH];
         assert(nk_disc_dat_path(data_root, imported, sizeof(imported)));
         assert(!nk_platform_file_exists(imported) && nk_platform_file_exists(dat_path));
+        /* The copy may be deleted by hand while the launcher runs: back to the built-in list too. */
+        assert(player_app_disc_list_change(other, dat_path));
+        assert(other->disc_list_source == NK_DISC_LIST_IMPORTED && nk_remove_utf8(imported) == 0);
+        assert(player_app_disc_list_change(other, NULL));
+        assert(other->disc_list_source == NK_DISC_LIST_BUNDLED && !other->disc_list_note[0]);
         memcpy(hash, retail.sha1, 40);
         write_text_file(dat_path, dat);
         assert(player_app_disc_list_change(other, dat_path));

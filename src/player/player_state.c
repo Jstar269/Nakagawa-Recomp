@@ -1713,8 +1713,9 @@ bool player_app_disc_list_change(PlayerApp *app, const char *file) {
         player_disc_list_error(app, &status);
         return false;
     }
+    /* A copy that somebody deleted by hand is gone already. */
     if (!file && (!nk_disc_dat_path(root, imported, sizeof(imported)) ||
-                  nk_remove_utf8(imported) != 0)) {
+                  (nk_remove_utf8(imported) != 0 && !nk_platform_path_missing(imported)))) {
         nk_disc_dat_free(&next);
         snprintf(app->disc_list_note, sizeof(app->disc_list_note), "%s",
                  NK_UI_STR(SETTINGS_DISC_KEEP));
