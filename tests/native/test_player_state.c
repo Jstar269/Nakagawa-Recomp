@@ -17146,6 +17146,12 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_LIBRARY && queue->paused);
     assert(!player_app_rebuild_queue_save(app));
+    /* Nor does a refusal end while the list it was about is still the file's. */
+    char marker[MAX_PATH_LEN];
+    assert(player_app_rebuild_queue_paused_path(app, marker, sizeof(marker)));
+    queue->paused = false;
+    assert(!player_app_rebuild_queue_save(app) && nk_platform_file_exists(marker));
+    queue->paused = true;
     assert(nk_platform_remove_empty_dir(blocked));
 #if !defined(_WIN32)
     /* Nor does a full drive take the refusal that is there. */
@@ -17164,6 +17170,14 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     assert(player_app_rebuild_queue_load(app) && queue->paused && !queue->held);
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_LIBRARY && queue->paused);
+#if defined(_WIN32)
+    /* Another program has the list open when its last game is removed, so the file stays, and
+       the refusal with it. */
+    FILE *list = nk_fopen_utf8(blocker, "rb");
+    assert(list && player_app_build_queue_remove(app, app->games[0].disc_id) && !queue->active);
+    fclose(list);
+    assert(nk_platform_file_exists(blocker) && player_app_rebuild_queue_load(app) && queue->paused);
+#endif
     assert(player_app_build_queue_remove(app, app->games[0].disc_id));
     player_app_start_setup_wizard(app);
     app->inspecting_game = app->games[0];

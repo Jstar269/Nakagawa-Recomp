@@ -31475,11 +31475,13 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
     if (!app || !player_app_rebuild_queue_path(app, path, sizeof(path))) return false;
     /* A newer Nakagawa's queue is neither replaced nor removed. */
     if (app->rebuild_queue.file_is_newer) return false;
-    /* With nothing pending there is nothing to resume, nor to pause. The marker is written though
-       the queue could not be: a refusal must hold, whichever list the next start reads. */
-    const bool saved = app->rebuild_queue.active
-        ? player_rebuild_queue_write(app, path)
-        : !nk_platform_file_exists(path) || nk_remove_utf8(path) == 0;
+    /* With nothing pending there is nothing to resume, nor to pause. A refusal must hold whichever
+       list the next start reads: the marker is written though the queue could not be, and it stays
+       with a list that could be neither replaced nor removed. */
+    const PlayerRebuildQueue *queue = &app->rebuild_queue;
+    const bool saved = queue->active ? player_rebuild_queue_write(app, path)
+                                     : !nk_platform_file_exists(path) || nk_remove_utf8(path) == 0;
+    if (!saved && !queue->held && !queue->paused) return false;
     return player_rebuild_queue_sync_paused(app) && saved;
 }
 
