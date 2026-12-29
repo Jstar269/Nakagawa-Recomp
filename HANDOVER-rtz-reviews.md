@@ -153,6 +153,8 @@ patch file for it here is no longer needed.
 | Pull request 6153 at 5d8e307c6e8d | Its parts were reviewed as single commits, the joined tree was not | Take the two patches, then review what the join changed |
 | claude/homebrew-saves-5625-20261228 | Findings with proposed repairs, none written here: the laptop asked for that | Two repairs, a refit on main, then a look at the repairs |
 | claude/unpack-on-first-build-4266-20261228 | Approved at 3f1866a93981, before the refit | Refit on main, then run the tests that the review names for the two silent merges |
+| claude/relaxed-bohr-xgsh7p | Its author finished a runtime round at 7d06556cbdfd while this lane closed. Not reviewed here | An independent review |
+| claude/ecstatic-babbage-dmmnxc | The test bench approved its code at d3287d61da9b (report on claude/lucid-newton-yhuuc0) | One comment to correct, named in that report |
 
 No work of this lane is missing from this branch.
 
