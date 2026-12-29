@@ -763,6 +763,36 @@ class RareShapeTests(unittest.TestCase):
                 text_words = len(words) - 1
                 self._assert_stops_at(pad + 8, words, text_words, (text_words, 1))
 
+    def test_computed_transfers_to_final_nops_stop_at_the_same_word(self) -> None:
+        # #6200. The reference is the fetch boundary in src/rt/guest_interp.c. Omit the
+        # destination too so the interpreter runs the nops even if F hands off to dispatch.
+        # Place .rodata above the null page (SR_PSP_UNMAPPED_END).
+        pad, table = 0x1030, 0x10000
+        base = boundary._i(0x0F, 0, _T0, table >> 16)
+        load = boundary._lw(_T8, 0, _T0)
+        jump = [base, load, boundary._jr(_T8), _NOP]
+        call = [boundary._addu(_T9, _RA, 0), base, load, boundary._jalr(_T8), _NOP,
+                boundary._addu(_RA, _T9, 0), boundary._jr(_RA), _NOP]
+        for name, body, pointers in (
+                ("jr", [*jump, _NOP, _NOP, boundary._jr(_RA), _NOP], (pad,)),
+                ("jalr", call, (pad,)),
+                ("table", [_NOP, _NOP, base, boundary._addiu(_T1, 0, 4),
+                           boundary._addu(_T0, _T0, _T1), load,
+                           boundary._jr(_T8), _NOP], (0x1000, pad + 4))):
+            with self.subTest(transfer=name):
+                text = boundary._probe_program([*body, _NOP, _NOP])
+                data = (table - boundary._PROBE_BASE) // 4
+                words = text + (_NOP,) * (data - len(text)) + pointers
+                self._assert_stops_at(pad + 8, words, len(text), (data, len(pointers)),
+                                      (_F, f"--omit-aot=0x{pointers[-1]:08x}"))
+        # No pointer names the second nop here. Dispatch still misses and interprets it.
+        words = boundary._probe_program([boundary._ori(_T8, 0, 0x1020), boundary._jr(_T8),
+                                         _NOP, _NOP, _NOP])
+        rc, output, _fields = self._run(words, 0)
+        self.assertNotEqual(rc, 0, output)
+        self.assertIn("DISPATCH_MISS_NEW[1]: target=0x00001020", output)
+        self.assertIn("SEMANTIC_BOUNDARY: incomplete-executable-span", output)
+
     def test_a_guest_module_that_runs_off_its_named_sections_stops_as_a_jump_there_does(self) -> None:
         # A build owns only the named code of a guest module, so a `j` out of it stops by name.
         base = 0x2000
