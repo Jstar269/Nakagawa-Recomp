@@ -24582,6 +24582,20 @@ static int coherence_run_psp_family(void) {
         fprintf(stderr, "gpu coherence selftest [psp-family]: a texture under region start %06x: the renderers %s, %u pixels\n",
                 starts[i] & 0xFFFFFFu, same ? "agree" : "differ", lit);
     }
+    /* Nor one with mip levels, whose pixels psp.frag would look for at the edges the start moved them from: they were
+     * discarded. */
+    {
+        const struct gf_cell c = { "rs-mip", GF_K_QUAD, GF_XF | GF_TEX, 0, 3, 1, GF_VT,
+                                   { 0x15000008u, 0xC2010000u, 0xC6000004u, 0xA1610000u, 0xA9080008u, 0xB9000203u } };
+        unsigned long long fell = 0, ref_fell = 0;
+        int sync = 0, ref_sync = 0;
+        if (!gf_vk_draw(&c, NULL, 0, ref, &ref_fell, &ref_sync) || !gf_vk_draw(&c, NULL, 1, px, &fell, &sync) ||
+            ref[9 * GF_STRIDE + 9] == 0u || memcmp(px, ref, sizeof px) != 0) {
+            ok = 0;
+            fprintf(stderr, "gpu coherence selftest [psp-family]: mip levels under a region start: pixel (9,9) %08x, "
+                            "ge.c %08x\n", px[9 * GF_STRIDE + 9], ref[9 * GF_STRIDE + 9]);
+        }
+    }
     *s_ge = saved;
     coherence_reset_targets();
     ge_set_gpu_hooks(&k_hooks);

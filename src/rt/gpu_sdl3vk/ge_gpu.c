@@ -12365,6 +12365,13 @@ static int tex_own_forced(int persp, int sprite, float x0, float y0, float x1, f
     return -1;
 }
 
+/* psp.frag takes a transform-mode triangle's level of detail, and its cover at 1x, from the triangle's
+ * edges in drawing coordinates (lod_span_q). Under a region start the pixels are drawn elsewhere: ge.c
+ * draws such a triangle. */
+static int tri_lod_moved(int persp) {
+    return persp && ge_region_start(s_ge) && s_ge->tex_enable && !s_ge->clear && ge_tex_mip_active(s_ge);
+}
+
 /* tex_own_forced for a triangle. u / rw and v / rw are monotone along every line where rw > 0, so over the
  * triangle's pixel centres they lie between their values at its vertices, and between those at the
  * corners of the box of those centres. */
@@ -12856,7 +12863,8 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     int own = -1;
     if (!soft_ctest && proj_reason < 0 && !s_wing_dst) {
         const int varying = A->highlight != C->highlight || B->highlight != C->highlight;
-        own = varying && highlight_mask_partial() ? GEGPU_FALLBACK_WRITE_MASK : tri_own_forced(A, B, C, persp);
+        own = varying && highlight_mask_partial() ? GEGPU_FALLBACK_WRITE_MASK
+            : tri_lod_moved(persp) ? GEGPU_FALLBACK_TEXTURE : tri_own_forced(A, B, C, persp);
     }
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 0, soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : proj_reason, &prim, &b)) return cpu_profile_hook_leave(1);
