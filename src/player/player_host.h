@@ -31,6 +31,7 @@ typedef enum {
     PLAYER_HOST_PICK_SAVE,      /* Add a save (#1883): one save's folder, a folder picker */
     PLAYER_HOST_PICK_TEXPACK,   /* a title's texture pack: its folder, a folder picker */
     PLAYER_HOST_PICK_CHEAT_DB,  /* one CWCheat database */
+    PLAYER_HOST_PICK_DISC_LIST, /* one Redump PSP .dat or .zip */
     PLAYER_HOST_PICK_APK,       /* Build for Android (#3956): the Nakagawa APK; one file */
     PLAYER_HOST_PICK_ANDROID_FILE, /* an Android game's exported file (#4212); one file */
     PLAYER_HOST_PICK_TEXPACK_ZIP, /* a title's texture pack as a .zip (#4081); one file */

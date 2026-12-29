@@ -3060,6 +3060,7 @@ class NativePlayerUiTests(unittest.TestCase):
         settings: dict[str, object] | None = None,
         package_built_by: str | None = None,
         disc_list: str | None = None,
+        bundle_disc_list: bool = False,
         enhancement_packages: dict[str, str] | None = None,
         enhancement_package_fields: dict[str, object] | None = None,
         culling_packages: dict[str, dict[str, object]] | None = None,
@@ -3107,6 +3108,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 shutil.copy2(PLAYER_EXE, player_exe)
                 for runtime_dll in PLAYER_EXE.parent.glob("*.dll"):
                     shutil.copy2(runtime_dll, portable_bin / runtime_dll.name)
+                if bundle_disc_list:
+                    shutil.copytree(ROOT / "assets" / "redump", portable_bin / "assets" / "redump")
                 if portable_layout == "setup":
                     (scratch / "Nakagawa" / "unins000.exe").write_bytes(b"")
                 if portable_layout not in ("copy", "setup"):
@@ -7797,6 +7800,55 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn(self.FONT_SUMMARY, drawn)
                 self.assertIn("Sound plays through your default audio device. With no device, "
                               "the game runs silently.", drawn)
+
+    def test_redump_picker(self) -> None:
+        """#1731. The PSP header is from assets/redump/redump-psp.zip. All rows are synthetic."""
+        dat = ('<datafile><header><name>Sony - PlayStation Portable</name>'
+               '<date>2027-01-02</date></header><game name="Test">'
+               f'<rom size="2048" crc="00000000" sha1="{"a" * 40}"/></game></datafile>')
+        wait = ("WAIT_LAID_OUT=5000",)
+        env = {"NK_UI_TEST_PAGE_TEXT": "1"}
+        yours = ("Your list stays on this device. It's never part of an export, problem report or "
+                 "package.")
+        built_in = "Nakagawa checks your discs against this list. You can import a newer one."
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "list.dat"
+            path.write_text(dat, encoding="utf-8")
+            archive = path.with_suffix(".zip")
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
+                package.write(path, "list.dat")
+            for source, down, choose, width, pct in (
+                (path, "KEY_DOWN", "KEY_RETURN", 1280, 100),
+                (archive, "PAD_DPAD_DOWN", "PAD_SOUTH", 640, 150),
+            ):
+                with self.subTest(source=source):
+                    events = (*wait, *((down, *wait) * 6), choose, f"PICK_FILE={source}", *wait, *wait)
+                    run = self.next_ui_run("build-cache", events, width=width, height=540,
+                                           settings={"text_size": pct}, env_extra=env)
+                    self.assertIn("verification/redump.dat", run["data_folder_files"])
+                    self.assertIn("2027-01-02", str(run["stdout"]))
+                    self.assertIn("Discs: 1", str(run["stdout"]))
+                    self.assertIn(yours, str(run["stdout"]))
+            path.write_text(dat[:-12], encoding="utf-8")
+            refused = self.next_ui_run(
+                "build-cache", (*self.news_click(0x4903), f"PICK_FILE={path}", *wait, *wait),
+                height=1080, disc_list=dat, env_extra=env)
+            self.assertIn("DISC_DAT_NOT_DATAFILE", str(refused["stdout"]))
+            self.assertIn("verification/redump.dat", refused["data_folder_files"])
+            reset = self.next_ui_run(
+                "build-cache", (*self.news_click(0x4904), *wait), height=1080,
+                portable_layout="copy", bundle_disc_list=True, disc_list=dat, env_extra=env)
+            self.assertNotIn("verification/redump.dat", reset["data_folder_files"])
+            self.assertIn("Built-in Redump list", str(reset["stdout"]))
+            self.assertIn(built_in, str(reset["stdout"]))
+            cancelled = self.next_ui_run(
+                "build-cache", (*self.news_click(0x4903), "PICK_CANCEL", *wait, *wait),
+                height=1080, disc_list=dat, env_extra=env)
+            self.assertIn("verification/redump.dat", cancelled["data_folder_files"])
+            self.assertNotIn("DISC_DAT_", str(cancelled["stdout"]))
+            android = self.next_ui_run("build-cache", wait, height=1080,
+                                       env_extra={**env, "NK_UI_TEST_ANDROID_HOST": "1"})
+            self.assertNotIn("Import disc list", str(android["stdout"]))
 
     def test_next_ui_checks_an_added_disc_once_on_a_worker(self) -> None:
         """#1731: a disc added from the game-found card is hashed once after the add, on the

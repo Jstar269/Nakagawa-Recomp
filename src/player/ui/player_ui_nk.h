@@ -922,6 +922,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS, /* asks first while unlocks are not sent yet */
     PLAYER_UI_SETTINGS_TOGGLE_COVER_ART,     /* Settings > Online and developer (#2632) */
     PLAYER_UI_SETTINGS_REFRESH_COVER_ART,    /* Settings > Build tools and cache (#2632) */
+    PLAYER_UI_SETTINGS_IMPORT_DISC_LIST,
+    PLAYER_UI_SETTINGS_RESET_DISC_LIST,
     PLAYER_UI_SETTINGS_OPEN_STEAM_ART,       /* Steam artwork's page (#2810) */
     PLAYER_UI_SETTINGS_EDIT_STEAM_ART_KEY,   /* its API key: the editor, masked */
     PLAYER_UI_SETTINGS_TAKE_STEAM_ART_KEY,   /* the editor's Done: the player takes the key */
@@ -1203,6 +1205,10 @@ typedef struct {
     const char *tools_size;
     bool tools_packed;           /* this copy unpacks its tools again (#4266) */
     const char *cover_art_cache_size;
+    bool disc_list_imported;
+    const char *disc_list_date;
+    size_t disc_list_count;
+    const char *disc_list_note;
     /* Cheats (#2639): the stored switch, off by default. */
     bool cheats;
     const char *cheat_db_status;
@@ -2118,6 +2124,8 @@ enum {
 /* Disc verification's controls and lines, in PLAYER_UI_ID_DISC_VERIFY_BASE's family. */
 #define PLAYER_UI_ID_DISC_VERIFY_CANCEL ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x01u))
 #define PLAYER_UI_ID_DISC_VERIFY_HIDE ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x02u))
+#define PLAYER_UI_ID_DISC_LIST_IMPORT ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x03u))
+#define PLAYER_UI_ID_DISC_LIST_RESET ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x04u))
 #define PLAYER_UI_ID_DISC_VERIFY_TITLE_NOTE ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x10u))
 
 #define PLAYER_UI_ID_CONTROLLER_BUTTON(control) \

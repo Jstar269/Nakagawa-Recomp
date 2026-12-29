@@ -1087,6 +1087,7 @@ typedef enum {
     PLAYER_PICK_SAVE,          /* Saves > Add a save, on a desktop (#4824) */
     PLAYER_PICK_TEXPACK_ZIP,   /* a game's Enhanced page > Add a texture pack (.zip) (#4081) */
     PLAYER_PICK_INPUT_FILES,   /* Choose files, for a disc that needs decrypted files (#4871) */
+    PLAYER_PICK_DISC_LIST,
     PLAYER_PICK_KIND_COUNT
 } PlayerPickKind;
 
@@ -2501,6 +2502,11 @@ struct PlayerApp {
 
     /* The added images waiting for their disc check, and the one running. */
     PlayerDiscCheckState disc_check;
+    NkDiscDat disc_list;
+    NkDiscListSource disc_list_source;
+    bool disc_list_loaded;
+    char disc_list_note[512];
+    bool request_disc_list_picker;
 
     /* The library image the running game was started from (its card's iso_path):
        a card raised when it stops names that image, not only its disc ID. */
@@ -2532,6 +2538,10 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game);
  * prepared root and last-played time so re-adding never discards a completed
  * extraction. Returns true when anything was carried over. */
 bool player_merge_readded_game(const GameRecord *existing, GameRecord *incoming);
+
+void player_app_disc_list_load(PlayerApp *app);
+/* A NULL file switches back to the bundled list. */
+bool player_app_disc_list_change(PlayerApp *app, const char *file);
 
 /* Disc verification (PlayerDiscCheckState). Queue the image of a game in the
  * library for a check: a disc the user added (not a sample or a showcase demo)

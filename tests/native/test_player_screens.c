@@ -1162,6 +1162,10 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.system_name = "Windows";
     settings.system_scale_pct = 150;
     if (which == FLOW_SETTINGS_BUILD_CACHE) {
+        settings.disc_list_imported = true;
+        settings.disc_list_count = 3546;
+        settings.disc_list_date = "2026-11-12 16-02-53";
+        settings.disc_list_note = "DISC_DAT_NOT_DATAFILE: This list isn't for the PSP. Choose the Redump list for PSP.";
         settings.notice = g_build_cache_notice != NULL
             ? g_build_cache_notice
             : "Shared library cache cleared. The next build compiles its libraries again.";
@@ -9376,6 +9380,7 @@ static void test_build_cache_up_down_reach_every_control(void) {
         PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES, PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED,
         PLAYER_UI_ID_SETTINGS_BUILD_SPEED, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
         PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
+        PLAYER_UI_ID_DISC_LIST_IMPORT, PLAYER_UI_ID_DISC_LIST_RESET,
         PLAYER_UI_ID_SETTINGS_BACK
     };
     static const NkUiNavDir down[] = {NK_UI_DIR_DOWN};
@@ -9396,7 +9401,8 @@ static void test_build_cache_up_down_reach_every_control(void) {
             }
             CHECK(below == order[i + 1u] && above == order[i],
                   "Build tools and cache: Up and Down do not walk Share libraries, Build games when "
-                  "added, Build speed, Clear shared library cache, Remove build tools, Refresh cover art and Back "
+                  "added, Build speed, Clear shared library cache, Remove build tools, Refresh cover art, "
+                  "Import disc list, Use built-in list and Back "
                   "in order");
         }
     }
@@ -18973,7 +18979,8 @@ static void test_settings_switch_slides(int w, int h, int pct) {
    switch, the developer log and Settings > Enhanced (the library's rows on every tab), each
    switch, and the card it sits in, keeps the top and bottom that origin/main gave the button
    or row there, at four window and text sizes. The numbers are origin/main's own (b903b0e6f):
-   except Build tools and cache, measured after Build games when added got its row (#4009), the
+   except Build tools and cache, measured after Build games when added (#4009) and the disc
+   list controls (#1731) brought the card to its full scroll height, the
    Cheats and Achievements rows, measured after #5548 made the Cheats sentence shorter, and
    Settings > Online, whose rows moved down one row when Go offline came first (#4959).
    The probes used this file's flow cases and this selftest's flags (-O2: at -O0 one
@@ -19014,8 +19021,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_UPDATES, -1, 1280, 720, 100, 0x004522u, 304, 437, 524, 481},
     {FLOW_SETTINGS_UPDATES, -1, 1280, 720, 100, 0x60000021u, 260, 149, 1020, 579},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x00451Bu, 204, 253, 435, 297},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x60000021u, 160, 87, 1120, 642},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x00451Bu, 204, 246, 435, 290},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 1280, 720, 100, 0x60000021u, 160, 80, 1120, 648},
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004461u, 308, 288, 428, 332},
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004470u, 871, 458, 958, 492},
     {FLOW_PAGE_CHEATS, -1, 1280, 720, 100, 0x004471u, 879, 496, 958, 530},
@@ -19065,8 +19072,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 100, 0x004522u, 228, 328, 393, 361},
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 100, 0x60000021u, 195, 112, 765, 434},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x00451Bu, 153, 189, 332, 222},
-    {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x60000021u, 120, 65, 840, 481},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x00451Bu, 153, 185, 332, 218},
+    {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 100, 0x60000021u, 120, 60, 840, 486},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004461u, 231, 216, 324, 249},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004470u, 661, 344, 718, 369},
     {FLOW_PAGE_CHEATS, -1, 960, 540, 100, 0x004471u, 666, 372, 719, 398},

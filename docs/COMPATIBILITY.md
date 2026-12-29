@@ -532,18 +532,29 @@ it adds too, after the add and on a worker, and shows the result as the card's b
 
 ### Updating the disc list
 
-To use a newer list than the bundled one, download Redump's PSP datfile from
-<https://redump.info/datfile/PSP> and import it, the zip as downloaded or the `.dat` inside it:
+On a PC, open **Settings > Build tools and cache > Import disc list**.
+Choose the ZIP you got from [Redump](https://redump.info/datfile/PSP) or the `.dat` inside it.
+The player checks the file offline. Its header must name **Sony - PlayStation Portable**.
+The page shows the active list's date (or version) and disc count. If the file fails a check,
+you see the reason and its `DISC_DAT_*` code. Your list and disc results stay as they were.
+Android has no list picker.
+
+Your copy stays in `verification/redump.dat` in the player data folder. Exports, problem reports
+and packages leave it out. **Use built-in list** checks the bundled list before removing the
+copy. The file you picked stays where you put it.
+
+When you change lists or start the player, it compares saved image hashes and sizes with the
+active list. Add an image again to read it from disc and check it again.
+
+You can also import the ZIP or DAT from the command line:
 
 ```text
 python tools/nk_cli.py redump-import "Sony - PlayStation Portable - Datfile (....).zip"
 ```
 
-The list is checked, then kept in your player data folder (`verification/redump.dat`), and discs added from then
-on are checked against it instead of the bundled list. A file that is not a Redump datafile is refused with a
-`DISC_DAT_*` code ([FAILURE_CODES.md](FAILURE_CODES.md)) and the earlier list stays. To go back to the bundled
-list, delete `verification/redump.dat` from the data folder. An import stays in use after an update brings a
-newer bundled list, since you chose it; each check then says so, with both lists' dates.
+Both use the same copy. Close the player before changing it from the command line.
+An import stays in use after an update brings a newer bundled list. Each disc check then
+names both dates. See [failure codes](FAILURE_CODES.md) for file errors.
 
 #### What a list must look like
 

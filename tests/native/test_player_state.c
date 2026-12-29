@@ -5649,7 +5649,8 @@ static void test_disc_check_after_add(void) {
     char dat[1024];
     snprintf(dat, sizeof(dat),
              "<?xml version=\"1.0\"?>\n<datafile>\n"
-             "\t<header>\n\t\t<name>Synthetic</name>\n\t\t<version>1</version>\n\t</header>\n"
+             "\t<header>\n\t\t<name>Sony - PlayStation Portable</name>\n"
+             "\t\t<version>1</version>\n\t</header>\n"
              "\t<game name=\"Retail\">\n"
              "\t\t<rom name=\"Retail.iso\" size=\"%u\" crc=\"%s\" sha1=\"%s\"/>\n"
              "\t</game>\n</datafile>\n",
@@ -5763,6 +5764,77 @@ static void test_disc_check_after_add(void) {
     int translated_index = player_app_find_added_game(app, &translated);
     assert(translated_index >= 0 &&
            app->games[translated_index].disc_verification == NK_DISC_TIER_MODIFIED);
+
+    /* #1731. Redump's PSP header is in assets/redump/redump-psp.zip. Two
+       synthetic lists with the same version disagree about this image. */
+    {
+        PlayerApp *other = calloc(1, sizeof(*other));
+        assert(other && nk_platform_set_app_data_dir_override(data_root));
+        other->library = loaded;
+        player_app_disc_list_load(other);
+        int index = player_app_find_added_game(other, &retail_game);
+        assert(index >= 0 && other->games[index].disc_verification == NK_DISC_TIER_VERIFIED_RETAIL);
+        char *before = read_text_file(path);
+        PlayerSettings settings = other->settings;
+        write_text_file(dat_path, "<datafile>");
+        assert(!player_app_disc_list_change(other, dat_path));
+        assert(strstr(other->disc_list_note, NK_DISC_DAT_NOT_DATAFILE));
+        assert(!player_app_disc_list_change(other, NULL)); /* no bundled file here */
+        assert(other->games[index].disc_verification == NK_DISC_TIER_VERIFIED_RETAIL);
+        assert(other->disc_list_source == NK_DISC_LIST_IMPORTED);
+        assert(memcmp(&other->settings, &settings, sizeof(settings)) == 0);
+        char *after = read_text_file(path);
+        assert(strcmp(before, after) == 0);
+        free(after);
+        free(before);
+
+        char *hash = strstr(dat, retail.sha1);
+        assert(hash);
+        hash[0] = hash[0] == 'a' ? 'b' : 'a';
+        write_text_file(dat_path, dat);
+        assert(player_app_disc_list_change(other, dat_path));
+        assert(!other->disc_list_note[0] && other->disc_list.rom_count == 1);
+        assert(other->games[index].disc_verification == NK_DISC_TIER_UNKNOWN);
+        assert(other->games[translated_index].disc_verification == NK_DISC_TIER_UNKNOWN);
+        other->library = loaded; /* the old verdicts on disk, after a restart */
+        player_app_disc_list_load(other);
+        assert(other->games[index].disc_verification == NK_DISC_TIER_UNKNOWN);
+        assert(player_app_disc_check_queue(other, &other->games[index]));
+        assert(player_app_disc_check_take(other, &item, &verified_elsewhere) && !verified_elsewhere);
+        assert(!player_app_disc_list_change(other, dat_path));
+        assert(nk_disc_verify_image(item.iso_path, data_root, NULL, item.disc_id,
+                                    verified_elsewhere, NULL, &check));
+        assert(check.list == NK_DISC_LIST_IMPORTED && check.tier == NK_DISC_TIER_UNKNOWN);
+        player_app_disc_check_finish(other, &check);
+        assert(other->games[translated_index].disc_verification == NK_DISC_TIER_UNKNOWN);
+
+        player_app_set_install_root(other, ".");
+        assert(player_app_disc_list_change(other, NULL));
+        assert(other->disc_list_source == NK_DISC_LIST_BUNDLED);
+        char imported[NK_MAX_PATH];
+        assert(nk_disc_dat_path(data_root, imported, sizeof(imported)));
+        assert(!nk_platform_file_exists(imported) && nk_platform_file_exists(dat_path));
+        memcpy(hash, retail.sha1, 40);
+        write_text_file(dat_path, dat);
+        assert(player_app_disc_list_change(other, dat_path));
+        assert(other->games[index].disc_verification == NK_DISC_TIER_VERIFIED_RETAIL);
+        assert(other->games[translated_index].disc_verification == NK_DISC_TIER_MODIFIED);
+        /* Nothing to compare: a record without a size keeps its label, and so does every
+           record while no list can be read. */
+        for (int no_list = 0; no_list < 2; no_list++) {
+            for (int i = 0; i < other->library.count; i++) {
+                other->library.entries[i].disc_verification = NK_DISC_TIER_MODIFIED;
+                other->library.entries[i].iso_size_bytes = no_list ? 1u : 0u;
+            }
+            if (no_list) nk_disc_dat_free(&other->disc_list);
+            player_app_sync_library(other);
+            assert(other->games[index].disc_verification == NK_DISC_TIER_MODIFIED);
+        }
+        nk_disc_dat_free(&other->disc_list);
+        free(other);
+        assert(nk_platform_set_app_data_dir_override(NULL));
+        assert(nk_library_save(&loaded, path) == NK_OK);
+    }
 
     /* Checked again now that its disc ID is known, it is an unlisted copy. The developer
        log holds the whole reason, the advice at its end included, and then the card's

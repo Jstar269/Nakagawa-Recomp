@@ -5273,7 +5273,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         }
         break;
     }
-    case PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE:
+    case PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE: {
+        const bool pc = player_ui_host_is_pc(model->host);
+        const NkUiId last_cache = model->go_offline ? PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS
+                                                    : PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART;
+        const NkUiId after_cache = pc ? PLAYER_UI_ID_DISC_LIST_IMPORT : PLAYER_UI_ID_SETTINGS_BACK;
+        const NkUiId last = !pc ? last_cache : model->disc_list_imported
+            ? PLAYER_UI_ID_DISC_LIST_RESET : PLAYER_UI_ID_DISC_LIST_IMPORT;
         /* #1306: the shared library switch, its clear button and tool removal. */
         scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
         nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_BUILD_TOOLS_AND_CACHE), NK_UI_TYPE_TITLE,
@@ -5327,7 +5333,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                                          : NK_UI_STR(SETTINGS_TOOLS_SIZE_FORMAT),
                                      model->tools_size, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS), 0u,
                                      PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
-                                     model->go_offline ? PLAYER_UI_ID_SETTINGS_BACK
+                                     model->go_offline ? after_cache
                                                        : PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
                                      NULL, 0.0f)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS);
@@ -5337,7 +5343,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                      model->cover_art_cache_size, NK_UI_STR(SETTINGS_REFRESH_COVER_ART),
                                      model->go_offline ? NK_UI_BUTTON_DISABLED : 0u,
                                      PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
-                                     PLAYER_UI_ID_SETTINGS_BACK, NULL, 0.0f)) {
+                                     after_cache, NULL, 0.0f)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_REFRESH_COVER_ART);
             }
             if (model->notice != NULL && model->notice[0] != '\0') {
@@ -5349,6 +5355,41 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 nk_ui_text(ui, SET_ID_TEXT + 0xCCu,
                            nk_ui_text_break(ui, model->notice, &text, inner - 32.0f), &text);
             }
+            if (pc) {
+                const float width = inner - 32.0f;
+                if (model->disc_list_count) {
+                    char summary[256];
+                    snprintf(summary, sizeof(summary), NK_UI_STR(SETTINGS_DISC_SUMMARY),
+                             model->disc_list_imported ? NK_UI_STR(SETTINGS_DISC_IMPORTED)
+                                                       : NK_UI_STR(SETTINGS_DISC_BUNDLED),
+                             safe_text(model->disc_list_date, NK_UI_STR(SETTINGS_UNKNOWN)),
+                             model->disc_list_count);
+                    settings_update_text(ui, SET_ID_TEXT + 0x230u, summary,
+                                         nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper), width);
+                }
+                if (model->disc_list_count) {
+                    settings_update_text(ui, SET_ID_TEXT + 0x231u, model->disc_list_imported
+                                             ? NK_UI_STR(SETTINGS_DISC_YOURS)
+                                             : NK_UI_STR(SETTINGS_DISC_BUILT_IN),
+                                         nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted), width);
+                }
+                if (model->disc_list_note && model->disc_list_note[0]) {
+                    settings_update_text(ui, SET_ID_TEXT + 0x232u, model->disc_list_note,
+                                         nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning), width);
+                }
+                if (nk_ui_button_between(ui, PLAYER_UI_ID_DISC_LIST_IMPORT,
+                                         NK_UI_STR(SETTINGS_DISC_IMPORT), NK_UI_BUTTON_SMALL, last_cache,
+                                         model->disc_list_imported ? PLAYER_UI_ID_DISC_LIST_RESET
+                                                                   : PLAYER_UI_ID_SETTINGS_BACK)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_IMPORT_DISC_LIST);
+                }
+                if (model->disc_list_imported &&
+                    nk_ui_button_between(ui, PLAYER_UI_ID_DISC_LIST_RESET,
+                                         NK_UI_STR(SETTINGS_DISC_RESET), NK_UI_BUTTON_SMALL,
+                                         PLAYER_UI_ID_DISC_LIST_IMPORT, PLAYER_UI_ID_SETTINGS_BACK)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_RESET_DISC_LIST);
+                }
+            }
             nk_ui_end_container(ui);
         }
         if (scr_flow_foot(ui)) {
@@ -5357,10 +5398,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             row.padding_top = NK_UI_SPACE_1;
             if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
                 if (nk_ui_button_between(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
-                                         NK_UI_BUTTON_PRIMARY,
-                                         model->go_offline ? PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS
-                                                           : PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
-                                         0u)) {
+                                         NK_UI_BUTTON_PRIMARY, last, 0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_BACK);
                 }
                 nk_ui_end_container(ui);
@@ -5368,6 +5406,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nk_ui_end_container(ui); /* the foot */
         }
         break;
+    }
     case PLAYER_UI_SETTINGS_PAGE_UPDATES:
         settings_updates(ui, model, inner, result);
         break;

@@ -12,6 +12,7 @@
 #include "nk_platform.h"
 #include "nk_zip.h"
 #include "nk_ui_widgets.h"
+#include "nk_ui_text.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -52,6 +53,9 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
         { "CWCheat database (*.db, *.ini)", "db;ini" },
         { "All Files (*.*)", "*" }
     };
+    static const SDL_DialogFileFilter disc_list_filters[] = {
+        { NK_UI_STR(SETTINGS_DISC_FILE), "dat;zip" }
+    };
     static const SDL_DialogFileFilter apk_filters[] = {
         { "Android app (*.apk)", "apk" }
     };
@@ -80,6 +84,9 @@ void player_host_show_picker(PlayerHostPick what, SDL_Window *window,
                                start_folder, true);
     } else if (what == PLAYER_HOST_PICK_CHEAT_DB) {
         SDL_ShowOpenFileDialog(callback, userdata, window, cheat_db_filters, 2,
+                               start_folder, false);
+    } else if (what == PLAYER_HOST_PICK_DISC_LIST) {
+        SDL_ShowOpenFileDialog(callback, userdata, window, disc_list_filters, 1,
                                start_folder, false);
     } else if (what == PLAYER_HOST_PICK_APK) {
         SDL_ShowOpenFileDialog(callback, userdata, window, apk_filters, 1,

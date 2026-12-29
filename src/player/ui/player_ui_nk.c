@@ -2482,6 +2482,10 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                      ? app->cover_art_cache_size_label
                                      : NK_UI_STR(SETTINGS_MEASURING);
     model.build_stopping = player_app_build_stopping_text(app);
+    model.disc_list_imported = app->disc_list_source == NK_DISC_LIST_IMPORTED;
+    model.disc_list_date = app->disc_list.date[0] ? app->disc_list.date : app->disc_list.version;
+    model.disc_list_count = app->disc_list.rom_count;
+    model.disc_list_note = app->disc_list_note;
     model.reset_waiting = player_app_factory_reset_asked(app);
     model.share_system_libraries = app->settings.share_system_libraries;
     model.build_when_added = app->settings.build_when_added;

@@ -924,8 +924,35 @@ static GameRecord *player_games_with_a_stop(const PlayerApp *app, int *count) {
     return kept;
 }
 
+/* A library commit reads other records back from disk. Their stored tiers
+   can be from any list, even one with the same date as the current list.
+   A record without a hash or a size, and every record while no list could be
+   read, keeps the tier it has: there is nothing to compare. */
+static void player_disc_list_compare(PlayerApp *app) {
+    NkLibrary *lib = &app->library;
+    if (!app->disc_list.rom_count) return;
+    for (int i = 0; i < lib->count; i++) {
+        GameRecord *game = &lib->entries[i];
+        NkDiscDigest digest = {0};
+        if (!game->content_sha1[0] || !game->iso_size_bytes) continue;
+        memcpy(digest.sha1, game->content_sha1, sizeof(digest.sha1));
+        memcpy(digest.crc32, game->content_crc32, sizeof(digest.crc32));
+        digest.size_bytes = game->iso_size_bytes;
+        game->disc_verification = nk_disc_classify(&app->disc_list, game->disc_id, &digest, false);
+    }
+    /* Only a match against this list can establish another copy's disc ID. */
+    for (int i = 0; i < lib->count; i++) {
+        GameRecord *game = &lib->entries[i];
+        if (game->disc_verification == NK_DISC_TIER_UNKNOWN &&
+            nk_library_has_verified_disc_id(lib, game->disc_id)) {
+            game->disc_verification = NK_DISC_TIER_MODIFIED;
+        }
+    }
+}
+
 void player_app_sync_library(PlayerApp *app) {
     if (!app) return;
+    if (app->disc_list_loaded) player_disc_list_compare(app);
     player_app_runtime_package_cache_invalidate(app);
     memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
     int stopped_count = 0;
@@ -1611,6 +1638,65 @@ static int player_library_index_of_image(const PlayerApp *app, const char *disc_
     return -1;
 }
 
+static void player_disc_list_error(PlayerApp *app, const NkDiscExpandStatus *status) {
+    if (status->code[0]) {
+        snprintf(app->disc_list_note, sizeof(app->disc_list_note), "%s: %s",
+                 status->code, status->message);
+    } else {
+        snprintf(app->disc_list_note, sizeof(app->disc_list_note), "%s",
+                 NK_UI_STR(SETTINGS_DISC_MISSING));
+    }
+}
+
+void player_app_disc_list_load(PlayerApp *app) {
+    char root[NK_MAX_PATH], bundled[NK_MAX_PATH] = "";
+    NkDiscExpandStatus status = {0};
+    nk_disc_dat_free(&app->disc_list);
+    app->disc_list_source = NK_DISC_LIST_NONE;
+    app->disc_list_note[0] = '\0';
+    if (!nk_disc_bundled_dat_path(app->install_root, bundled, sizeof(bundled))) bundled[0] = '\0';
+    if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
+        !nk_disc_dat_load_active(root, bundled, &app->disc_list, &app->disc_list_source, &status)) {
+        player_disc_list_error(app, &status);
+    }
+    app->disc_list_loaded = true;
+    player_app_sync_library(app);
+}
+
+bool player_app_disc_list_change(PlayerApp *app, const char *file) {
+    char root[NK_MAX_PATH], bundled[NK_MAX_PATH], imported[NK_MAX_PATH];
+    NkDiscDat next;
+    NkDiscExpandStatus status = {0};
+    if (app->disc_check.running) {
+        snprintf(app->disc_list_note, sizeof(app->disc_list_note), "%s",
+                 NK_UI_STR(SETTINGS_DISC_WAIT));
+        return false;
+    }
+    /* Validate the replacement before touching the active file in either direction. */
+    if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
+        !(file ? nk_disc_dat_import(file, root, &next, &status)
+               : nk_disc_bundled_dat_path(app->install_root, bundled, sizeof(bundled)) &&
+                 nk_disc_dat_load(bundled, &next, &status))) {
+        player_disc_list_error(app, &status);
+        return false;
+    }
+    if (!file && (!nk_disc_dat_path(root, imported, sizeof(imported)) ||
+                  nk_remove_utf8(imported) != 0)) {
+        nk_disc_dat_free(&next);
+        snprintf(app->disc_list_note, sizeof(app->disc_list_note), "%s",
+                 NK_UI_STR(SETTINGS_DISC_KEEP));
+        return false;
+    }
+    nk_disc_dat_free(&app->disc_list);
+    app->disc_list = next;
+    app->disc_list_source = file ? NK_DISC_LIST_IMPORTED : NK_DISC_LIST_BUNDLED;
+    app->disc_list_loaded = true;
+    app->disc_list_note[0] = '\0';
+    player_app_disc_check_hide_note(app);
+    player_app_sync_library(app);
+    return true;
+}
+
 bool player_app_disc_check_queue(PlayerApp *app, const GameRecord *game) {
     if (!app || !game || !game->disc_id[0] || !game->iso_path[0]) return false;
     if (game->is_sample || player_game_is_showcase(game)) return false;
@@ -1670,6 +1756,7 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
     }
     GameRecord updated = app->library.entries[index];
     nk_disc_verification_to_entry(result, &updated);
+    updated.iso_size_bytes = result->digest.size_bytes;
     /* The same image may have a record of another file (it moved, then was
        added again): that record now names this file, so it keeps what a
        re-added disc keeps. */
@@ -27193,6 +27280,7 @@ bool player_app_pick_hold(PlayerApp *app, PlayerPickKind kind, unsigned serial,
 
 void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why) {
     const char *name = kind == PLAYER_PICK_APK ? "APK file"
+                       : kind == PLAYER_PICK_DISC_LIST ? "disc list"
                        : kind == PLAYER_PICK_ANDROID_FILE ? "exported file"
                        : kind == PLAYER_PICK_INPUT_FILES ? "program file"
                        : kind == PLAYER_PICK_FONTS ? "font"

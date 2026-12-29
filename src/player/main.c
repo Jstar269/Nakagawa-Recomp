@@ -1373,27 +1373,60 @@ static void player_take_texpack_folder_pick(PlayerApp *app) {
    is the dialog's userdata and comes back with the reply (player_pick_reply_put). */
 static PlayerPickReply s_apk_reply;
 static SDL_SpinLock s_apk_reply_lock;
+static PlayerPickReply s_disc_list_reply;
+static SDL_SpinLock s_disc_list_lock;
 
-static void SDLCALL on_apk_dialog_callback(void *userdata, const char *const *filelist,
-                                           int filter) {
+static bool player_single_file_reply(PlayerPickReply *reply, SDL_SpinLock *lock,
+                                     void *userdata, const char *const *filelist) {
     const unsigned serial = (unsigned)(uintptr_t)userdata;
     PlayerPickReplyState state = PLAYER_PICK_REPLY_PICKED;
     const char *text = NULL;
-    (void)filter;
     if (!filelist) {
         state = PLAYER_PICK_REPLY_FAILED;
         text = SDL_GetError();
     } else if (!filelist[0]) {
         state = PLAYER_PICK_REPLY_CANCELLED;
-    } else if (strlen(filelist[0]) >= sizeof(s_apk_reply.path)) {
+    } else if (strlen(filelist[0]) >= sizeof(reply->path)) {
         state = PLAYER_PICK_REPLY_TOO_LONG;
     } else {
         text = filelist[0];
     }
-    SDL_LockSpinlock(&s_apk_reply_lock);
-    const bool kept = player_pick_reply_put(&s_apk_reply, serial, state, text);
-    SDL_UnlockSpinlock(&s_apk_reply_lock);
-    if (!kept) {
+    SDL_LockSpinlock(lock);
+    const bool kept = player_pick_reply_put(reply, serial, state, text);
+    SDL_UnlockSpinlock(lock);
+    return kept;
+}
+
+static void SDLCALL on_disc_list_dialog(void *userdata, const char *const *files, int filter) {
+    (void)filter;
+    if (!player_single_file_reply(&s_disc_list_reply, &s_disc_list_lock, userdata, files)) {
+        player_app_pick_dropped(NULL, PLAYER_PICK_DISC_LIST, "a newer request replaced it");
+    }
+}
+
+static void player_take_disc_list(const PlayerUiNk *ui, PlayerApp *app) {
+    unsigned serial;
+    char path[NK_MAX_PATH];
+    if (player_pick_waits(ui, app, PLAYER_PICK_DISC_LIST)) return;
+    SDL_LockSpinlock(&s_disc_list_lock);
+    PlayerPickReplyState state = player_pick_reply_take(&s_disc_list_reply, &serial, path,
+                                                        sizeof(path));
+    SDL_UnlockSpinlock(&s_disc_list_lock);
+    if (state == PLAYER_PICK_REPLY_NONE ||
+        !player_app_pick_accept(app, PLAYER_PICK_DISC_LIST, serial, player_ui_nk_nav_serial(ui))) return;
+    if (state == PLAYER_PICK_REPLY_PICKED) {
+        player_app_disc_list_change(app, path);
+    } else if (state == PLAYER_PICK_REPLY_FAILED || state == PLAYER_PICK_REPLY_TOO_LONG) {
+        snprintf(app->disc_list_note, sizeof(app->disc_list_note), "%s",
+                 state == PLAYER_PICK_REPLY_FAILED ? NK_UI_STR(ANDROID_FILE_PICKER_BODY)
+                                                   : NK_UI_STR(ANDROID_FILE_TOO_LONG_BODY));
+    }
+}
+
+static void SDLCALL on_apk_dialog_callback(void *userdata, const char *const *filelist,
+                                           int filter) {
+    (void)filter;
+    if (!player_single_file_reply(&s_apk_reply, &s_apk_reply_lock, userdata, filelist)) {
         fprintf(stderr, "[PLAYER] PICK_DROPPED: a late APK file picker reply was not used (a newer "
                         "request replaced it).\n");
     }
@@ -4906,6 +4939,12 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
                 player_cheat_db_start(app, app->cheat_db.import_path[0]
                     ? PLAYER_CHEAT_DB_IMPORT : PLAYER_CHEAT_DB_DOWNLOAD);
             }
+            break;
+        case PLAYER_UI_SETTINGS_IMPORT_DISC_LIST:
+            if (app->active_view == VIEW_BUILD_CACHE) app->request_disc_list_picker = true;
+            break;
+        case PLAYER_UI_SETTINGS_RESET_DISC_LIST:
+            if (app->active_view == VIEW_BUILD_CACHE) player_app_disc_list_change(app, NULL);
             break;
         case PLAYER_UI_SETTINGS_REFRESH_COVER_ART:
             /* Offline, the covers it deletes could not come back. */
@@ -13163,6 +13202,22 @@ static void player_frame_requests(PlayerRun *run) {
     }
     player_take_save_folder_pick(run->next_ui, app);
     player_poll_save_copy(run->next_ui, app, run->running && !app->should_quit);
+    if (app->request_disc_list_picker) {
+        app->request_disc_list_picker = false;
+        unsigned serial = player_app_pick_begin(app, PLAYER_PICK_DISC_LIST,
+                                                 player_ui_nk_nav_serial(run->next_ui));
+        SDL_LockSpinlock(&s_disc_list_lock);
+        bool older = player_pick_reply_begin(&s_disc_list_reply, serial);
+        SDL_UnlockSpinlock(&s_disc_list_lock);
+        if (older) player_app_pick_dropped(app, PLAYER_PICK_DISC_LIST, "a newer request replaced it");
+        if (player_ui_test_active(&run->ui_test)) {
+            player_ui_test_open_picker(on_disc_list_dialog, (void *)(uintptr_t)serial, false);
+        } else {
+            player_host_show_picker(PLAYER_HOST_PICK_DISC_LIST, run->window, player_picker_start(app),
+                                    on_disc_list_dialog, (void *)(uintptr_t)serial);
+        }
+    }
+    player_take_disc_list(run->next_ui, app);
     if (app->android_export.request_apk_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->android_export.request_apk_picker = false;
@@ -13958,6 +14013,7 @@ int main(int argc, char *argv[]) {
     if (code == PLAYER_RUN_CONTINUE) code = player_claim_single_instance(&run, &cli);
     if (code == PLAYER_RUN_CONTINUE) code = player_load_library(&run);
     if (code == PLAYER_RUN_CONTINUE) {
+        player_app_disc_list_load(&run.app);
         player_apply_test_view(&run.app, run.test_view);
         player_ui_test_prepare_app(&run.ui_test, &run.app);
         player_ui_test_apply_motion(&run.ui_test, &run.app);
@@ -13994,6 +14050,7 @@ int main(int argc, char *argv[]) {
     }
     if (code == PLAYER_RUN_CONTINUE) code = player_capture_screenshot(&run);
     if (code != PLAYER_RUN_CONTINUE) {
+        nk_disc_dat_free(&run.app.disc_list);
         nk_platform_single_instance_release(&run.instance);
         return code;
     }
@@ -14026,6 +14083,7 @@ int main(int argc, char *argv[]) {
         player_frame_render(&run);
     }
     code = player_shutdown(&run);
+    nk_disc_dat_free(&run.app.disc_list);
     nk_platform_single_instance_release(&run.instance);
     return code;
 }

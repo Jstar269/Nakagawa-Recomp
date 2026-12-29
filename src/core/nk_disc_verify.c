@@ -1405,7 +1405,7 @@ bool nk_disc_dat_import(const char *source, const char *data_root, NkDiscDat *ou
     char *owned = NULL;
     char target[NK_MAX_PATH];
     char dir[NK_MAX_PATH];
-    char tmp[NK_MAX_PATH + 8];
+    char tmp[NK_MAX_PATH + 24];
     NkDiscDat parsed;
     verify_status_clear(status);
     if (out) memset(out, 0, sizeof(*out));
@@ -1420,20 +1420,30 @@ bool nk_disc_dat_import(const char *source, const char *data_root, NkDiscDat *ou
         free(bytes);
         return false;
     }
+    /* A Logiqx file for another console has the same shape as the PSP list. */
+    if (strcmp(parsed.name, "Sony - PlayStation Portable") != 0) {
+        nk_disc_dat_free(&parsed);
+        free(owned);
+        free(bytes);
+        return verify_fail(status, NK_DISC_DAT_NOT_DATAFILE,
+                           "This list isn't for the PSP. Choose the Redump list for PSP.");
+    }
     int n = snprintf(dir, sizeof(dir), "%s%c%s", data_root, nk_platform_path_separator(),
                      NK_DISC_DAT_DIR);
-    int m = snprintf(tmp, sizeof(tmp), "%s.tmp", target);
-    bool ok = n > 0 && (size_t)n < sizeof(dir) && m > 0 && (size_t)m < sizeof(tmp) &&
-              nk_platform_mkdir_p_private(dir);
+    /* Never reuse a partial file or share a writer with another import. */
+    uint64_t nonce;
+    bool ok = n > 0 && (size_t)n < sizeof(dir) && nk_platform_mkdir_p_private(dir) &&
+              nk_platform_random_bytes(&nonce, sizeof(nonce));
     if (ok) {
-        FILE *f = nk_platform_fopen_private(tmp, "wb");
+        snprintf(tmp, sizeof(tmp), "%s.%016llx.tmp", target, (unsigned long long)nonce);
+        FILE *f = nk_platform_fopen_private(tmp, "wbx");
         ok = f != NULL;
         if (ok) {
-            ok = fwrite(text, 1, text_length, f) == text_length;
+            ok = fwrite(text, 1, text_length, f) == text_length && nk_platform_sync_file(f);
             ok = (fclose(f) == 0) && ok;
+            if (ok) ok = nk_rename_utf8(tmp, target) == 0;
+            if (!ok) (void)nk_remove_utf8(tmp);
         }
-        if (ok) ok = nk_rename_utf8(tmp, target) == 0;
-        if (!ok) (void)nk_remove_utf8(tmp);
     }
     free(owned);
     free(bytes);

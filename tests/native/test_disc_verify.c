@@ -887,7 +887,7 @@ static void build_images(void) {
 
 /* A datafile in Redump's layout naming the retail image (with serials) and
    another disc, plus a rom with a malformed hash and a repeated SHA-1. */
-static char *build_dat(bool with_serials) {
+static char *build_named_dat(bool with_serials, const char *name) {
     char *dat = (char *)malloc(8192);
     CHECK(dat != NULL);
     snprintf(dat, 8192,
@@ -895,7 +895,7 @@ static char *build_dat(bool with_serials) {
              "<!DOCTYPE datafile PUBLIC \"-//Logiqx//DTD ROM Management Datafile//EN\" "
              "\"http://www.logiqx.com/Dats/datafile.dtd\">\n"
              "<datafile>\n"
-             "\t<header>\n\t\t<name>Synthetic &amp; Test</name>\n"
+             "\t<header>\n\t\t<name>%s</name>\n"
              "\t\t<version>2026-10-31</version>\n\t</header>\n"
              "\t<game name=\"Retail Disc (USA)\">\n"
              "\t\t<category>Games</category>\n%s"
@@ -912,16 +912,20 @@ static char *build_dat(bool with_serials) {
              "sha1=\"00112233445566778899aabbccddeeff00112233\"/>\n"
              "\t</game>\n"
              "</datafile>\n",
-             with_serials ? "\t\t<serial>TEST-70001, TEST-70001GA</serial>\n" : "",
+             name, with_serials ? "\t\t<serial>TEST-70001, TEST-70001GA</serial>\n" : "",
              IMAGE_BYTES, g_retail_digest.crc32, g_retail_digest.sha1, IMAGE_BYTES,
              g_retail_digest.crc32, g_retail_digest.sha1);
     return dat;
 }
 
+static char *build_dat(bool with_serials) {
+    return build_named_dat(with_serials, "Sony - PlayStation Portable");
+}
+
 static void test_dat_reader_and_tiers(void) {
     NkDiscExpandStatus status;
     NkDiscDat dat;
-    char *text = build_dat(true);
+    char *text = build_named_dat(true, "Synthetic &amp; Test");
     CHECK(nk_disc_dat_parse(text, strlen(text), &dat, &status));
     CHECK(strcmp(dat.name, "Synthetic & Test") == 0);
     CHECK(strcmp(dat.version, "2026-10-31") == 0);
@@ -1062,7 +1066,38 @@ static void test_dat_import(void) {
     copy = read_text(imported);
     CHECK(strcmp(copy, text) == 0);
     free(copy);
+
+    /* The console name comes from assets/redump/redump-psp.zip. Keep a complete
+       rom in both the cut and the other console's file. */
+    write_bytes(bad, text, strlen(text) - 3u);
+    CHECK(!nk_disc_dat_import(bad, data_root, NULL, &status));
+    CHECK(strcmp(status.code, NK_DISC_DAT_NOT_DATAFILE) == 0);
+    char *large = calloc(NK_DISC_DAT_MAX_BYTES + 1u, 1u);
+    CHECK(large != NULL);
+    write_bytes(bad, large, NK_DISC_DAT_MAX_BYTES + 1u);
+    free(large);
+    CHECK(!nk_disc_dat_import(bad, data_root, NULL, &status));
+    CHECK(strcmp(status.code, NK_DISC_DAT_TOO_LARGE) == 0);
+    char *other = build_named_dat(true, "Sony - PlayStation 2");
+    write_bytes(bad, other, strlen(other));
+    free(other);
+    CHECK(!nk_disc_dat_import(bad, data_root, NULL, &status));
+    CHECK(strcmp(status.code, NK_DISC_DAT_NOT_DATAFILE) == 0);
+    CHECK(strcmp(status.message,
+                 "This list isn't for the PSP. Choose the Redump list for PSP.") == 0);
+    copy = read_text(imported);
+    CHECK(strcmp(copy, text) == 0);
+    free(copy);
     free(text);
+
+    /* An interrupted write beside the active file is never used or overwritten. */
+    char partial[NATIVE_TEST_PATH_MAX + 8];
+    snprintf(partial, sizeof(partial), "%s.tmp", imported);
+    write_bytes(partial, "<datafile>", 10);
+    NkDiscListSource which;
+    CHECK(nk_disc_dat_load_active(data_root, NULL, &dat, &which, &status));
+    CHECK(which == NK_DISC_LIST_IMPORTED && dat.serial_count == 1);
+    nk_disc_dat_free(&dat);
 
     /* A later import replaces the list whole. */
     text = build_dat(false);
@@ -1070,6 +1105,9 @@ static void test_dat_import(void) {
     CHECK(nk_disc_dat_import(source, data_root, NULL, &status));
     CHECK(nk_disc_dat_load(imported, &dat, &status) && dat.serial_count == 0);
     nk_disc_dat_free(&dat);
+    copy = read_text(partial);
+    CHECK(strcmp(copy, "<datafile>") == 0);
+    free(copy);
     free(text);
     printf("PASS datafile import into the data folder\n");
 }

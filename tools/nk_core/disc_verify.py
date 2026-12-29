@@ -181,6 +181,8 @@ DAT_RELATIVE_PATH = Path("verification") / "redump.dat"
 # tools/stage_runtime_dlls.py; nk_disc_verify.h has the same path).
 BUNDLED_DAT_RELATIVE_PATH = Path("assets") / "redump" / "redump-psp.zip"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# The console a list of PSP discs names in its header (nk_disc_dat_import has the same rule).
+PSP_DAT_NAME = "Sony - PlayStation Portable"
 # Which list a check used.
 LIST_IMPORTED = "imported"
 LIST_BUNDLED = "bundled"
@@ -883,6 +885,9 @@ def import_dat(source: Path | str, user_data_root: Path | str) -> RedumpDat:
     """
     data = _dat_text(_read_file(source))
     dat = parse_dat_bytes(data)
+    if dat.name != PSP_DAT_NAME:   # another console's list has the same form
+        raise DiscVerifyError("This list isn't for the PSP. Choose the Redump list for PSP.",
+                              boundary_code="DISC_DAT_NOT_DATAFILE")
     dat.source = LIST_IMPORTED
     target = imported_dat_path(user_data_root)
     temporary: Path | None = None
