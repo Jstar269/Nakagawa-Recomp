@@ -366,6 +366,7 @@ typedef struct {
 typedef struct {
     uint64_t key, hash;                    /* state key + content hash; 0,0 = empty */
     VkImage img; VkDeviceMemory mem; VkImageView view; VkSampler smp;
+    VkImageView words;                     /* the same levels as words (psp.frag u_words); a sheet has none */
     VkDescriptorSet set;
     /* Ace Mode's texture filtering (ace.h): the same sampler with anisotropy, and its set,
      * made the first time a qualifying draw binds this entry. Never made in an authentic run. */
@@ -418,7 +419,7 @@ typedef struct {
         uint64_t last_bound;               /* the present the copy was last bound or stored in */
         int min_linear, mag_linear, clamp_u, clamp_v;   /* the entry's sampler, for the copy's */
         uint64_t bytes;                    /* budget the scaled image holds */
-        VkImage img; VkDeviceMemory mem; VkImageView view; VkSampler smp;
+        VkImage img; VkDeviceMemory mem; VkImageView view, words; VkSampler smp;
         VkDescriptorSet set;
         VkSampler smp_af; VkDescriptorSet set_af;
     } xs;
@@ -869,6 +870,8 @@ static uint64_t s_tex_gen = 0;             /* texture cache content generations 
 static uint64_t s_xs_serial = 0;          /* content generations handed out */
 static int s_tex_bound_scale = 1;          /* factor of the set tex_get last returned */
 static int s_tex_bound_cover[2];           /* the guest texels its image stands for; 0, 0: the texture's size */
+static int s_tex_words[2];                 /* the size of the image a draw reads as words (psp.frag whole_level) when it binds
+                                            * neither a scaled copy nor a host chain; 0, 0: none */
 static TexEnt *s_tex_cur;                  /* the cache entry tex_bind_set last handled (glyph_apply checks its set) */
 static int s_glyphs = 0;                   /* sharp game text is on and the render scale is above 1 (#2110) */
 static int s_glyphs_asked = 0;             /* glyphs=on was on this Ace run's line: the exit lines print */
@@ -1068,7 +1071,7 @@ static void tex_clean_forget(const TexEnt *e) {
                           (e->range_hi[i] - 1u) >> TEX_CLEAN_PAGE_SHIFT, 0);
 }
 static VkImage s_white; static VkDeviceMemory s_white_mem;
-static VkImageView s_white_view; static VkSampler s_white_smp;
+static VkImageView s_white_view, s_white_words; static VkSampler s_white_smp;
 static VkDescriptorSet s_white_set;
 
 /* snapshot copy of a target for self-sampling (feedback) draws and the shader-blend dst read */
@@ -1541,6 +1544,12 @@ static int make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *bu
 /* Why make_image_quiet failed: the call that failed and its result. */
 typedef struct { const char *call; VkResult vr; } ImageFail;
 
+/* Can psp.frag read the image's texels as 32-bit words too (u_words)? One that is only uploaded and sampled: a texture. A render
+ * target can't, because a second format costs some GPUs its colour compression. */
+static int image_has_words(VkFormat fmt, VkImageUsageFlags usage) {
+    return fmt == VK_FORMAT_R8G8B8A8_UNORM && usage == (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+}
+
 /* An image with memory of its own, bound. A failure frees what was made, leaves no handle behind
  * (a failed vkAllocateMemory's output is undefined, so it is never freed) and says nothing: its
  * caller says it from `fail` (make_image_levels, target_image_failed) and counts it. */
@@ -1552,6 +1561,7 @@ static int make_image_quiet(uint32_t w, uint32_t h, uint32_t levels, VkFormat fm
     ici.mipLevels = levels; ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT; ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage; ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (image_has_words(fmt, usage)) ici.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     const VkResult vr_create = vkCreateImage(s_dev, &ici, NULL, img);
     if (vr_create != VK_SUCCESS) {
         *img = VK_NULL_HANDLE;
@@ -3550,20 +3560,25 @@ static VkPipeline pipe_get_rmw(const PipeKey *k, int zshader) {
 
 /* ---- descriptors ------------------------------------------------------------------------ */
 
-/* Point a set's one binding at `view` through `smp`. Nothing the GPU has yet to run names the set. */
-static void descriptor_point(VkDescriptorSet set, VkImageView view, VkSampler smp) {
+/* Point a set's sampled binding `at` at `view` through `smp`. Nothing the GPU has yet to run names the set. */
+static void descriptor_point(VkDescriptorSet set, uint32_t at, VkImageView view, VkSampler smp) {
     VkDescriptorImageInfo dii = { smp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkWriteDescriptorSet wr = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-    wr.dstSet = set; wr.dstBinding = 0; wr.descriptorCount = 1;
+    wr.dstSet = set; wr.dstBinding = at; wr.descriptorCount = 1;
     wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     wr.pImageInfo = &dii;
     vkUpdateDescriptorSets(s_dev, 1, &wr, 0, NULL);
 }
 
-/* Every set carries two bindings: 0 = the texture this set is for, 1 = the shared
- * destination-snapshot image (shader blending reads it; refreshed before such draws).
- * s_snap_view is created before the first make_descriptor call in gegpu_init. */
-static VkDescriptorSet make_descriptor(VkImageView view, VkSampler smp, VkDescriptorPool pool) {
+/* The words' samplers (psp.frag whole_quad), by wrap mode: bit 0 clamps U, bit 1 V. */
+static VkSampler s_words_smp[4];
+static VkSampler words_sampler(int clamp_u, int clamp_v) { return s_words_smp[(clamp_u ? 1 : 0) | (clamp_v ? 2 : 0)]; }
+
+/* A set 0 (or 3, a palette): binding 0 is the image, binding 1 its texels as words for psp.frag's whole-number filter. No draw
+ * reads the words of any other image (build_state), so there the white texture's stand in: s_white_words is made before the first
+ * such set (gegpu_init). */
+static VkDescriptorSet make_texture_descriptor(VkImageView view, VkSampler smp, VkImageView words, VkSampler words_smp,
+                                               VkDescriptorPool pool) {
     VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     dai.descriptorPool = pool; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_dlayout;
     VkDescriptorSet set = VK_NULL_HANDLE;
@@ -3575,12 +3590,16 @@ static VkDescriptorSet make_descriptor(VkImageView view, VkSampler smp, VkDescri
     }
     if (alloc_result != VK_SUCCESS) return VK_NULL_HANDLE;
     uint64_t update_started = cpu_profile_now();
-    descriptor_point(set, view, smp);
+    descriptor_point(set, 0u, view, smp);
+    descriptor_point(set, 1u, words, words_smp);
     if (s_cpu_profile) {
         cpu_profile_add(GEGPU_CPU_DESCRIPTOR_UPDATE, update_started);
         s_cpu_profile_stats.descriptor_updates += 1;
     }
     return set;
+}
+static VkDescriptorSet make_descriptor(VkImageView view, VkSampler smp, VkDescriptorPool pool) {
+    return make_texture_descriptor(view, smp, s_white_words, s_words_smp[3], pool);
 }
 
 /* A set-2 (u_dst) set holding `view`. */
@@ -3589,7 +3608,7 @@ static VkDescriptorSet make_dst_descriptor(VkImageView view, VkDescriptorPool po
     dai.descriptorPool = pool; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_dst_dlayout;
     VkDescriptorSet set = VK_NULL_HANDLE;
     if (vkAllocateDescriptorSets(s_dev, &dai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
-    descriptor_point(set, view, s_smp[0]);
+    descriptor_point(set, 0u, view, s_smp[0]);
     return set;
 }
 
@@ -7109,6 +7128,7 @@ static void tex_xs_free(TexEnt *e) {
     if (e->xs.smp_af) vkDestroySampler(s_dev, e->xs.smp_af, NULL);
     if (e->xs.set) vkFreeDescriptorSets(s_dev, s_dpool_tex, 1, &e->xs.set);
     if (e->xs.smp) vkDestroySampler(s_dev, e->xs.smp, NULL);
+    if (e->xs.words) vkDestroyImageView(s_dev, e->xs.words, NULL);
     if (e->xs.view) vkDestroyImageView(s_dev, e->xs.view, NULL);
     if (e->xs.img) vkDestroyImage(s_dev, e->xs.img, NULL);
     if (e->xs.mem) vkFreeMemory(s_dev, e->xs.mem, NULL);
@@ -7124,7 +7144,7 @@ static void tex_xs_free(TexEnt *e) {
  * (s_xs_retired_bytes) is gone a few submissions later. */
 typedef struct {
     uint64_t after, bytes;
-    VkImage img; VkDeviceMemory mem; VkImageView view;
+    VkImage img; VkDeviceMemory mem; VkImageView view, words;
     VkSampler smp, smp_af;
     VkDescriptorSet set, set_af;
 } XsRetired;
@@ -7141,6 +7161,7 @@ static void xs_retired_destroy(const XsRetired *r) {
     if (r->smp_af) vkDestroySampler(s_dev, r->smp_af, NULL);
     if (r->set) vkFreeDescriptorSets(s_dev, s_dpool_tex, 1, &r->set);
     if (r->smp) vkDestroySampler(s_dev, r->smp, NULL);
+    if (r->words) vkDestroyImageView(s_dev, r->words, NULL);
     if (r->view) vkDestroyImageView(s_dev, r->view, NULL);
     if (r->img) vkDestroyImage(s_dev, r->img, NULL);
     if (r->mem) vkFreeMemory(s_dev, r->mem, NULL);
@@ -7178,7 +7199,7 @@ static int tex_xs_retire(TexEnt *e) {
     XsRetired *r = &s_xs_retired[s_xs_retired_n++];
     r->after = s_submit_serial + (s_cmd_slot ? 1u : 0u);   /* the open recording is submitted next */
     r->bytes = e->xs.bytes;
-    r->img = e->xs.img; r->mem = e->xs.mem; r->view = e->xs.view;
+    r->img = e->xs.img; r->mem = e->xs.mem; r->view = e->xs.view; r->words = e->xs.words;
     r->smp = e->xs.smp; r->smp_af = e->xs.smp_af;
     r->set = e->xs.set; r->set_af = e->xs.set_af;
     s_xs_retired_bytes += r->bytes;
@@ -7376,6 +7397,7 @@ static void tex_entry_free(TexEnt *e) {
     if (e->set_af) vkFreeDescriptorSets(s_dev, s_dpool_tex, 1, &e->set_af);
     if (e->smp_af) vkDestroySampler(s_dev, e->smp_af, NULL);
     tex_hm_free(e);
+    if (e->words) vkDestroyImageView(s_dev, e->words, NULL);
     if (e->view) vkDestroyImageView(s_dev, e->view, NULL);
     if (e->img) vkDestroyImage(s_dev, e->img, NULL);
     if (e->mem) vkFreeMemory(s_dev, e->mem, NULL);
@@ -7921,10 +7943,11 @@ static void tex_sampler_info(int min_linear, int mag_linear, int clamp_u, int cl
     sci->addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 }
 
-/* `img_levels`: the image's levels, above `levels` (the view's) only for a host chain. */
+/* `img_levels`: the image's levels, above `levels` (the view's) only for a host chain. `words` gets the view of the same levels
+ * as words, or is NULL. */
 static int tex_make(int w, int h, uint32_t levels, uint32_t img_levels, int min_linear, int mag_linear,
                     int clamp_u, int clamp_v, const TexMipKey *mip,
-                    VkImage *img, VkDeviceMemory *mem, VkImageView *view, VkSampler *smp) {
+                    VkImage *img, VkDeviceMemory *mem, VkImageView *view, VkImageView *words, VkSampler *smp) {
     if (!make_image_levels((uint32_t)w, (uint32_t)h, img_levels > levels ? img_levels : levels,
                            VK_FORMAT_R8G8B8A8_UNORM,
                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, img, mem))
@@ -7932,9 +7955,16 @@ static int tex_make(int w, int h, uint32_t levels, uint32_t img_levels, int min_
     /* Nothing the GPU uses yet: a failure frees what was made, and leaves no handle behind. */
     VkSamplerCreateInfo sci;
     tex_sampler_info(min_linear, mag_linear, clamp_u, clamp_v, mip, &sci);
+    VkImageView worded = VK_NULL_HANDLE;
     const int viewed = make_view_levels(*img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, levels, view);
-    if (viewed && vkCreateSampler(s_dev, &sci, NULL, smp) == VK_SUCCESS) return 1;
-    fprintf(stderr, "gegpu: a texture's %s could not be made\n", viewed ? "sampler" : "view");
+    const int both = viewed && (!words || make_view_levels(*img, VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, levels, &worded));
+    if (words) *words = VK_NULL_HANDLE;
+    if (both && vkCreateSampler(s_dev, &sci, NULL, smp) == VK_SUCCESS) {
+        if (words) *words = worded;
+        return 1;
+    }
+    fprintf(stderr, "gegpu: a texture's %s could not be made\n", both ? "sampler" : "view");
+    if (both && words) vkDestroyImageView(s_dev, worded, NULL);
     if (viewed) vkDestroyImageView(s_dev, *view, NULL);
     vkDestroyImage(s_dev, *img, NULL);
     vkFreeMemory(s_dev, *mem, NULL);
@@ -9185,8 +9215,10 @@ static int tex_xs_store(TexEnt *e, const NkTexScaleResult *r) {
                                &e->xs.img, &e->xs.mem) ||
             !make_view_levels(e->xs.img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, levels,
                               &e->xs.view) ||
+            !make_view_levels(e->xs.img, VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, levels, &e->xs.words) ||
             vkCreateSampler(s_dev, &sci, NULL, &e->xs.smp) != VK_SUCCESS ||
-            !(e->xs.set = make_descriptor(e->xs.view, e->xs.smp, s_dpool_tex))) {
+            !(e->xs.set = make_texture_descriptor(e->xs.view, e->xs.smp, e->xs.words,
+                                                  words_sampler(e->xs.clamp_u, e->xs.clamp_v), s_dpool_tex))) {
             /* Nothing recorded references the half-made image yet. */
             tex_xs_free(e);
             return 0;
@@ -9470,6 +9502,7 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
     s_tex_bound_cover[0] = s_tex_bound_cover[1] = 0;
     s_tex_bound_hm = 0;
     s_tex_cur = e;
+    s_tex_words[0] = e->words ? e->w : 0; s_tex_words[1] = e->words ? e->h : 0;
     if (!xs_enabled() || color_test_active(s_ge) || !tex_xs_bindable(e) || !tex_xs_eligible(e, levels))
         return tex_hm_or_entry_set(e);
     VkDescriptorSet set = e->xs.set;
@@ -9501,6 +9534,7 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
         s_tex_bound_cover[0] = e->xs.repl.cover_w;
         s_tex_bound_cover[1] = e->xs.repl.cover_h;
         s_tex_bound_hm = e->xs.repl.chain;
+        s_tex_words[0] = e->xs.repl.w; s_tex_words[1] = e->xs.repl.h;
     }
     e->xs.last_bound = xs_now();
     s_cnt_xs_bound++;
@@ -9711,13 +9745,16 @@ void gegpu_movie_counts(unsigned long *tex_matches, unsigned long *tex_frames, u
  * clears and eviction overwrites, until a drain succeeds (tex_left_retire, at the next miss) or
  * the device is idle (gegpu_release). tex_get retires them before it makes a texture, so this
  * holds one texture's objects at most. */
-static struct { VkSampler smp; VkImageView view; VkImage img; VkDeviceMemory mem; } s_tex_left;
+static struct { VkSampler smp; VkImageView view, words; VkImage img; VkDeviceMemory mem; } s_tex_left;
 
-static int tex_left_held(void) { return s_tex_left.smp || s_tex_left.view || s_tex_left.img || s_tex_left.mem; }
+static int tex_left_held(void) {
+    return s_tex_left.smp || s_tex_left.view || s_tex_left.words || s_tex_left.img || s_tex_left.mem;
+}
 
 /* Frees what s_tex_left holds, with no drain: the caller has retired the GPU's work. */
 static void tex_left_destroy(void) {
     if (s_tex_left.smp) vkDestroySampler(s_dev, s_tex_left.smp, NULL);
+    if (s_tex_left.words) vkDestroyImageView(s_dev, s_tex_left.words, NULL);
     if (s_tex_left.view) vkDestroyImageView(s_dev, s_tex_left.view, NULL);
     if (s_tex_left.img) vkDestroyImage(s_dev, s_tex_left.img, NULL);
     if (s_tex_left.mem) vkFreeMemory(s_dev, s_tex_left.mem, NULL);
@@ -9739,13 +9776,15 @@ static int tex_left_retire(void) {
 static void tex_slot_unmake(TexEnt *e) {
     if (slot_drain()) {
         if (e->smp) vkDestroySampler(s_dev, e->smp, NULL);
+        if (e->words) vkDestroyImageView(s_dev, e->words, NULL);
         if (e->view) vkDestroyImageView(s_dev, e->view, NULL);
         if (e->img) vkDestroyImage(s_dev, e->img, NULL);
         if (e->mem) vkFreeMemory(s_dev, e->mem, NULL);
     } else {
-        s_tex_left.smp = e->smp; s_tex_left.view = e->view; s_tex_left.img = e->img; s_tex_left.mem = e->mem;
+        s_tex_left.smp = e->smp; s_tex_left.words = e->words; s_tex_left.view = e->view; s_tex_left.img = e->img;
+        s_tex_left.mem = e->mem;
     }
-    e->smp = VK_NULL_HANDLE; e->view = VK_NULL_HANDLE; e->img = VK_NULL_HANDLE; e->mem = VK_NULL_HANDLE;
+    e->smp = VK_NULL_HANDLE; e->words = VK_NULL_HANDLE; e->view = VK_NULL_HANDLE; e->img = VK_NULL_HANDLE; e->mem = VK_NULL_HANDLE;
 }
 
 static const char *tex_capture_cached_source(const TexEnt *e) {
@@ -9793,6 +9832,7 @@ static VkDescriptorSet tex_get(void) {
     s_tex_bound_cover[0] = s_tex_bound_cover[1] = 0;
     s_tex_bound_hm = 0;
     s_tex_cur = NULL;
+    s_tex_words[0] = s_tex_words[1] = 0;
     s_hm_scratch = NULL;
     tex_xs_collect();
     /* A side declared above 512 holds its first 512 texels, sampled with the declared size's
@@ -9903,12 +9943,13 @@ static VkDescriptorSet tex_get(void) {
     int iw = w, ih = h;
     if (e->sheet) tex_sheet_size(levels, &iw, &ih);
     if (!tex_make(iw, ih, e->sheet ? 1u : levels, e->hm_levels, min_linear, mag_linear, clamp_u, clamp_v, &mip,
-                  &e->img, &e->mem, &e->view, &e->smp))
+                  &e->img, &e->mem, &e->view, e->sheet ? NULL : &e->words, &e->smp))
         return s_white_set;
     e->w = w; e->h = h;
     if (e->hm_levels > 1u) tex_hm_note(e, mag_linear, clamp_u, clamp_v);
     if (!tex_decode_upload(e->img, w, h, levels, e)) { tex_hm_free(e); tex_slot_unmake(e); return s_white_set; }
-    e->set = make_descriptor(e->view, e->smp, s_dpool_tex);
+    e->set = e->words ? make_texture_descriptor(e->view, e->smp, e->words, words_sampler(clamp_u, clamp_v), s_dpool_tex)
+                      : make_descriptor(e->view, e->smp, s_dpool_tex);
     if (!e->set) { tex_hm_free(e); tex_slot_unmake(e); return s_white_set; }
     e->key = key; e->hash = hash;
     e->gen = ++s_tex_gen;
@@ -10009,7 +10050,7 @@ static void tri_uv_edge_box(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
  *
  * Transform mode draws no edge clamp, so the whole box is free. It holds, as integers:
  *   box[0]  B.x (17 bits, 1/16 pixel) | the numerator's logarithm << 17 (12 bits, ge_lod_log16 + 2032)
- *   box[1]  B.y (17 bits) | the scissor's first column << 17 (9 bits) | C.y's top 2 bits << 26 | 1 << 31
+ *   box[1]  B.y (17 bits) | the scissor's first column << 17 (9 bits) | C.y's top 2 bits << 26 | past the target << 30 | 1 << 31
  *   box[2]  C.x (17 bits) | C.y's low 15 bits << 17
  *   box[3]  the change of 1/w per pixel along a row, a float
  * Bit 31 of box[1] marks it: a free box has that bit clear. A is the provoking vertex, whose position
@@ -10053,7 +10094,13 @@ static void tri_lod_box(const GeVtx *A, const GeVtx *B, const GeVtx *C, int pers
     const float q_dx = w0_dx * (A->rw - C->rw) + w1_dx * (B->rw - C->rw);
     uint32_t w[4];
     w[0] = pbx | (uint32_t)(ge_lod_log16(rho) + 127 * 16) << 17;
-    w[1] = pby | (uint32_t)(scissor_x & 0x1FF) << 17 | (pcy >> 15) << 26 | 1u << 31;
+    /* A GPU may clip one that reaches past the target or the depth range, and round the corners that makes. psp.frag checks such a
+     * triangle's pixels against its own edges. */
+    const long long right = 16ll * FB_W, low = 16ll * FB_H;
+    const int past = ax < 0 || bx < 0 || cx < 0 || ay < 0 || by < 0 || cy < 0 || ax > right || bx > right || cx > right ||
+                     ay > low || by > low || cy > low || !(A->z >= 0.0f && A->z <= 65535.0f) ||
+                     !(B->z >= 0.0f && B->z <= 65535.0f) || !(C->z >= 0.0f && C->z <= 65535.0f);
+    w[1] = pby | (uint32_t)(scissor_x & 0x1FF) << 17 | (pcy >> 15) << 26 | (uint32_t)past << 30 | 1u << 31;
     w[2] = pcx | (pcy & 0x7FFFu) << 17;
     memcpy(&w[3], &q_dx, 4);
     memcpy(s_uv_box, w, sizeof w);
@@ -10701,7 +10748,7 @@ static VkDescriptorSet pal_get(const GeState *g) {
         memcpy(&table[v], &g->clutram[(((v & mask) | start) & 0xFFu) * 4u], 4);
     if (!e->img) {
         static const TexMipKey no_mip;
-        if (!tex_make(256, 1, 1u, 0u, 0, 0, 1, 1, &no_mip, &e->img, &e->mem, &e->view, &e->smp)) return VK_NULL_HANDLE;
+        if (!tex_make(256, 1, 1u, 0u, 0, 0, 1, 1, &no_mip, &e->img, &e->mem, &e->view, NULL, &e->smp)) return VK_NULL_HANDLE;
         e->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         e->set = make_descriptor(e->view, e->smp, s_dpool_fix);
         if (!e->set) {
@@ -11418,11 +11465,13 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
         if (s_cpu_profile) s_cpu_profile_stats.snapshot_requests++;
         if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
     }
-    /* A texture from the cache: psp.frag's exact filter wraps or clamps and picks the filter itself (exact_level).
-     * A direct bind has its texture's size in texenv.a, and its bits elsewhere. Texture filtering (tex_entry_set) is the
-     * sampler's work, so such a draw keeps the sampler. A sheet has the same bits (cfgx_mid) and a filter of its own. */
+    /* A texture from the cache whose image has the size psp.frag addresses: it is read and filtered in whole numbers there, which wraps
+     * or clamps and picks the filter itself (whole_level). A direct bind has its texture's size in texenv.a, and its bits elsewhere.
+     * Texture filtering (tex_entry_set) is the sampler's work, so such a draw keeps the sampler. A sheet has the same bits
+     * (cfgx_mid) and a filter of its own. */
     uint32_t exact = 0u;
     if (textured && !(lodcfg & LODCFG_SHEET) && !tex_af_applies() && ((flags & F_LODFRAG) || b->pc.texenv[3] == 0.0f) &&
+        s_tex_words[0] == (int)fminf(b->pc.texsize[0], 512.0f) && s_tex_words[1] == (int)fminf(b->pc.texsize[1], 512.0f) &&
         pc_tex_wraps(&b->pc))
         exact = 1u << 7 | (g->tex_wrap & 1u) << 3 | ((g->tex_wrap >> 8) & 1u) << 4 | (g->tex_filter & 1u) << 5 |
                 ((g->tex_filter >> 8) & 1u) << 6;
@@ -12819,6 +12868,7 @@ static int highlight_mask_partial(void) {
  * plus 15 fractional bits fit in a word, so the shader can do the plane arithmetic modulo 2^32. */
 static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
     out[2].plane[3] = 1u;   /* cut to sixteenths, even in through mode */
+    if (s_scale != 1 && !(s_tvcpu && s_tscale == 1)) return;   /* only a picture at 1x reads the planes (texel_place) */
     if (!persp || !ge_uvq_measured(a, b, c, (float)s_ge->tex_w, (float)s_ge->tex_h)) return;
     const long long ax = (long long)(out[0].x * 16), ay = (long long)(out[0].y * 16);
     const long long bx = (long long)(out[1].x * 16), by = (long long)(out[1].y * 16);
@@ -12836,7 +12886,11 @@ static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c
     }
     out[0].plane[3] = (uint32_t)-ilogb(p.su);
     out[1].plane[3] = (uint32_t)-ilogb(p.sv);
-    out[2].plane[3] = 2u;
+    /* psp.frag planes16 holds a place in whole sixteenths. From 4096 texels on ge.c's float rounds it, which triangle_uv repeats. A
+     * coordinate in between lies between two of its corners' but for the planes' own steps, so 4000 leaves room for them. */
+    const float far_u = fmaxf(fabsf(a->u / a->rw), fmaxf(fabsf(b->u / b->rw), fabsf(c->u / c->rw)));
+    const float far_v = fmaxf(fabsf(a->v / a->rw), fmaxf(fabsf(b->v / b->rw), fabsf(c->v / c->rw)));
+    out[2].plane[3] = far_u < 4000.0f && far_v < 4000.0f ? 2u : 3u;
 }
 
 static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
@@ -15295,12 +15349,12 @@ static void scale_set_exchange(ScaleSet *n) {
         r->map = (uint32_t *)map;
     }
     SCALE_SWAP_IMAGE(n->snap, s_snapimg, s_snapimg_mem, s_snap_view, s_snap_layout);
-    for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(s_snap_set[v], s_snap_view, s_smp[v]);
-    descriptor_point(s_dst_set, s_snap_view, s_smp[0]);
+    for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(s_snap_set[v], 0u, s_snap_view, s_smp[v]);
+    descriptor_point(s_dst_set, 0u, s_snap_view, s_smp[0]);
     if (s_twin) {
         SCALE_SWAP_IMAGE(n->tsnap, s_tsnapimg, s_tsnapimg_mem, s_tsnap_view, s_tsnap_layout);
-        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(s_tsnap_set[v], s_tsnap_view, s_smp[v]);
-        descriptor_point(s_tdst_set, s_tsnap_view, s_smp[0]);
+        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(s_tsnap_set[v], 0u, s_tsnap_view, s_smp[v]);
+        descriptor_point(s_tdst_set, 0u, s_tsnap_view, s_smp[0]);
         SCALE_SWAP_IMAGE(n->ssmid, s_ssmid, s_ssmid_mem, no_view, s_ssmid_layout);
     }
     for (int i = 0; i < MAX_DEP; i++) {
@@ -15319,12 +15373,12 @@ static void scale_set_exchange(ScaleSet *n) {
         t->fb = t->tfb = t->fb_rmw = t->tfb_rmw = VK_NULL_HANDLE;
         t->tshow = 0;
         SCALE_SWAP_IMAGE(n->color[i], t->img, t->mem, t->view, t->layout);
-        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(t->set[v], t->view, s_smp[v]);
+        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(t->set[v], 0u, t->view, s_smp[v]);
         if (t->rmw_set) rmw_descriptor_point(t->rmw_set, t->view);
         if (!t->timg) continue;
         SCALE_SWAP_IMAGE(n->tcolor[i], t->timg, t->tmem, t->tview, t->tlayout);
         SCALE_SWAP_IMAGE(n->resolve[i], t->rimg, t->rmem, no_view, t->rlayout);
-        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(t->tset[v], t->tview, s_smp[v]);
+        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(t->tset[v], 0u, t->tview, s_smp[v]);
         if (t->trmw_set) rmw_descriptor_point(t->trmw_set, t->tview);
     }
     for (int i = 0; i < MAX_WING; i++) {
@@ -15814,10 +15868,10 @@ static int twin_init(int color) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
     if (s_selftest_twin_refusal == 2) return 0;
 #endif
-    VkDescriptorPoolSize dpst = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                  TEX_FILTER_VARIANTS * (MAX_TGT + 1u) + 1u };
+    const uint32_t twin_sets = TEX_FILTER_VARIANTS * (MAX_TGT + 1u) + 1u;
+    VkDescriptorPoolSize dpst = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, twin_sets * 2u };
     VkDescriptorPoolCreateInfo dpc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dpc.maxSets = dpst.descriptorCount; dpc.poolSizeCount = 1; dpc.pPoolSizes = &dpst;
+    dpc.maxSets = twin_sets; dpc.poolSizeCount = 1; dpc.pPoolSizes = &dpst;
     dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     if (vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_twin) != VK_SUCCESS) return 0;
     if (!make_image(TSCL_W, TSCL_H, VK_FORMAT_R8G8B8A8_UNORM,
@@ -16127,14 +16181,16 @@ static int gegpu_init_parts(void) {
 
     /* Set 0: the draw's own texture. Set 2: the destination snapshot (shader blending and the
      * stencil read), bound once per render op, so that the host twin's pass can bind its own. */
-    VkDescriptorSetLayoutBinding db = {0};
-    db.binding = 0; db.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    db.descriptorCount = 1; db.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutBinding db[2] = { {0}, {0} };
+    for (uint32_t i = 0; i < 2u; i++) {
+        db[i].binding = i; db[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        db[i].descriptorCount = 1; db[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
     VkDescriptorSetLayoutCreateInfo dlc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dlc.bindingCount = 1; dlc.pBindings = &db;
+    dlc.bindingCount = 2; dlc.pBindings = db;   /* the image, and its texels as words */
     VKC(vkCreateDescriptorSetLayout(s_dev, &dlc, NULL, &s_dlayout));
+    dlc.bindingCount = 1;
     VKC(vkCreateDescriptorSetLayout(s_dev, &dlc, NULL, &s_dst_dlayout));
-
 
     /* Ace Mode's texture filtering (ace.h) can give every entry a second, anisotropic set; the
      * pool doubles for it then, and only then. */
@@ -16194,15 +16250,15 @@ static int gegpu_init_parts(void) {
                                (s_hm ? 1u : 0u);
     const uint32_t tex_sets = (MAX_TEX + TEX_RETIRE_MAX) * per_entry + (xs_enabled() ? XS_RETIRE_MAX * (s_ace_af ? 2u : 1u) : 0u);
     s_tex_pool_sets = tex_sets;
-    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, tex_sets };
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, tex_sets * 2u };   /* a set has two */
     VkDescriptorPoolCreateInfo dpc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dpc.maxSets = tex_sets; dpc.poolSizeCount = 1; dpc.pPoolSizes = &dps;
     dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;   /* LRU eviction */
     VKC(vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_tex));
     /* the targets' and snapshot's sets, the white set, s_dst_set, and the palettes' sets */
-    VkDescriptorPoolSize dpsf = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                  FIXED_FILTER_DESCRIPTOR_SETS + 1u + PAL_SLOTS + SPAN_IMAGES * TEX_FILTER_VARIANTS };
-    dpc.maxSets = dpsf.descriptorCount; dpc.pPoolSizes = &dpsf;
+    const uint32_t fixed_sets = FIXED_FILTER_DESCRIPTOR_SETS + 1u + PAL_SLOTS + SPAN_IMAGES * TEX_FILTER_VARIANTS;
+    VkDescriptorPoolSize dpsf = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, fixed_sets * 2u };
+    dpc.maxSets = fixed_sets; dpc.pPoolSizes = &dpsf;
     dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     VKC(vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_fix));
 
@@ -16286,6 +16342,28 @@ static int gegpu_init_parts(void) {
         }
     }
 
+    /* 1x1 white texture for untextured draws. Its words stand in every set whose image is not read as words, so it comes before the
+     * first of them. */
+    {
+        VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };   /* nearest: a whole number has no other filter */
+        sci.maxLod = VK_LOD_CLAMP_NONE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        for (unsigned i = 0; i < 4u; i++) {
+            sci.addressModeU = (i & 1u) ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            sci.addressModeV = (i & 2u) ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            VKC(vkCreateSampler(s_dev, &sci, NULL, &s_words_smp[i]));
+        }
+        uint32_t white = 0xFFFFFFFFu;
+        static const TexMipKey no_mip;
+        VkImageLayout white_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (!tex_make(1, 1, 1u, 0u, 0, 0, 1, 1, &no_mip,
+                      &s_white, &s_white_mem, &s_white_view, &s_white_words, &s_white_smp) ||
+            !tex_upload_level(s_white, &white_layout, 0u, 1, &white, 1, 1))
+            return 0;
+        s_white_set = make_descriptor(s_white_view, s_white_smp, s_dpool_fix);
+        if (!s_white_set) return 0;
+    }
+
     /* snapshot image for feedback (self-sampling) draws and the shader-blend dst read (set 2,
      * s_dst_set) */
     if (!make_image(SCL_W, SCL_H, VK_FORMAT_R8G8B8A8_UNORM,
@@ -16344,19 +16422,6 @@ static int gegpu_init_parts(void) {
 #if !defined(SR_TWIN_SELFTEST_GPU_KEY_CONFIRM) && !defined(SR_TWIN_SELFTEST_GPU_TWIN_REPORT)
         ace_set_twin_running();
 #endif
-    }
-
-    /* 1x1 white texture for untextured draws */
-    {
-        uint32_t white = 0xFFFFFFFFu;
-        static const TexMipKey no_mip;
-        VkImageLayout white_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (!tex_make(1, 1, 1u, 0u, 0, 0, 1, 1, &no_mip,
-                      &s_white, &s_white_mem, &s_white_view, &s_white_smp) ||
-            !tex_upload_level(s_white, &white_layout, 0u, 1, &white, 1, 1))
-            return 0;
-        s_white_set = make_descriptor(s_white_view, s_white_smp, s_dpool_fix);
-        if (!s_white_set) return 0;
     }
 
 #ifdef SR_GPU_COHERENCE_SELFTEST
@@ -16571,6 +16636,9 @@ static void gegpu_release(void) {
     twin_release();
 
     if (s_white_smp) vkDestroySampler(s_dev, s_white_smp, NULL);
+    for (unsigned i = 0; i < 4u; i++)
+        if (s_words_smp[i]) vkDestroySampler(s_dev, s_words_smp[i], NULL);
+    if (s_white_words) vkDestroyImageView(s_dev, s_white_words, NULL);
     if (s_white_view) vkDestroyImageView(s_dev, s_white_view, NULL);
     if (s_white) vkDestroyImage(s_dev, s_white, NULL);
     if (s_white_mem) vkFreeMemory(s_dev, s_white_mem, NULL);
@@ -16639,7 +16707,8 @@ static void gegpu_release(void) {
     s_dpool_tex = VK_NULL_HANDLE; s_dpool_fix = VK_NULL_HANDLE; s_white_set = VK_NULL_HANDLE;
     memset(s_snap_set, 0, sizeof s_snap_set);
     s_vs = VK_NULL_HANDLE; s_fs = VK_NULL_HANDLE;
-    s_white_smp = VK_NULL_HANDLE; s_white_view = VK_NULL_HANDLE; s_white = VK_NULL_HANDLE;
+    memset(s_words_smp, 0, sizeof s_words_smp);
+    s_white_smp = VK_NULL_HANDLE; s_white_view = VK_NULL_HANDLE; s_white_words = VK_NULL_HANDLE; s_white = VK_NULL_HANDLE;
     s_white_mem = VK_NULL_HANDLE;
     s_snap_view = VK_NULL_HANDLE; s_snapimg = VK_NULL_HANDLE; s_snapimg_mem = VK_NULL_HANDLE;
     memset(s_smp, 0, sizeof s_smp);
