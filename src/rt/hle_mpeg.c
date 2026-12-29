@@ -11,7 +11,9 @@
 /* Video: sceMpeg and scePsmf (the PSMF player). Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "nk_jpeg.h"
 #include "nk_port.h"
+#include "replay_checkpoint.h"
 
 #define PSMF_STATUS_INIT 1u
 #define PSMF_STATUS_STANDBY 2u
@@ -1691,7 +1693,214 @@ int sr_hle_test_mp4_is_inited(void) {
 }
 #endif
 
+/* sceJpeg, pspautotests tests/jpeg (59f23c04). Delete releases the slot
+ * but RGB decode still uses its pitch and height, even after Finish. */
+static struct {
+    int initialized, created;
+    int32_t width, height;
+    int csc_noted[3];
+} jpeg;
+
+int sr_jpeg_initialized(void) {
+    return jpeg.initialized;
+}
+
+void hle_jpeg_guest_reset(void) {
+    memset(&jpeg, 0, sizeof(jpeg));
+}
+
+static uint32_t jpeg_error(uint32_t code, const char *why) {
+    fprintf(stderr, "%s: %s (0x%08x)\n", hle_import_name(sr_import_nid), why, code);
+    return code;
+}
+
+static uint32_t h_JpegInitMJpeg(CpuState *s) {
+    (void)s;
+    if (jpeg.initialized) return jpeg_error(0x80650042, "already initialized");
+    jpeg.initialized = 1;
+    return 0;
+}
+
+static uint32_t h_JpegFinishMJpeg(CpuState *s) {
+    (void)s;
+    if (!jpeg.initialized || jpeg.created) return jpeg_error(0x80650039, "cannot finish");
+    jpeg.initialized = 0;
+    return 0;
+}
+
+static uint32_t h_JpegCreateMJpeg(CpuState *s) {
+    if (!jpeg.initialized || jpeg.created) return jpeg_error(0x80650039, "cannot create");
+    if ((int32_t)A0 > 1024) return jpeg_error(0x80650020, "width exceeds 1024");
+    jpeg.created = 1;
+    jpeg.width = (int32_t)A0;
+    jpeg.height = (int32_t)A1;
+    return 0;
+}
+
+static uint32_t h_JpegDeleteMJpeg(CpuState *s) {
+    (void)s;
+    if (!jpeg.created) return jpeg_error(0x80650039, "no frame to delete");
+    jpeg.created = 0;
+    return 0;
+}
+
+static unsigned jpeg_clip(int v) {
+    return v < 0 ? 0 : v > 255 ? 255 : (unsigned)v;
+}
+
+/* Full-range JFIF conversion. csc.expected and mjpegcsc.expected differ
+ * at the chroma endpoints. The PSP leaves the high byte clear. */
+static void jpeg_rgb(uint32_t dst, const uint8_t *src, unsigned w, unsigned h,
+                     unsigned stride, unsigned sx, unsigned sy, unsigned fmt, int mj) {
+    unsigned cw = (w+sx-1)/sx, ch = (h+sy-1)/sy;
+    for (unsigned y = 0; y < h; y++)
+        for (unsigned x = 0; x < w; x++) {
+            unsigned i = w*h + y/sy*cw + x/sx;
+            int l = src ? src[y*w+x] : 0;
+            int u = src ? src[i] : 0, v = src ? src[i+cw*ch] : 0;
+            if (mj) {
+                if (!u) u = 1;
+                if (!v) v = 1;
+                if (v == 255) v = 254;
+            }
+            u -= 128;
+            v -= 128;
+            int base = l * 65536 + 32768;
+            unsigned r = jpeg_clip((base + 91881*v) / 65536);
+            unsigned g = jpeg_clip((base - 22554*u - 46802*v) / 65536);
+            unsigned b = jpeg_clip((base + 116130*u) / 65536);
+            unsigned pos = y*stride + x;
+            if (fmt == 3) {
+                MEM_W32(dst + pos*4, r | g<<8 | b<<16);
+            } else {
+                unsigned pixel = fmt == 0 ? (r>>3) | (g>>2)<<5 | (b>>3)<<11 :
+                                 fmt == 1 ? (r>>3) | (g>>3)<<5 | (b>>3)<<10 | 0x8000 :
+                                            (r>>4) | (g>>4)<<4 | (b>>4)<<8 | 0xf000;
+                MEM_W16(dst + pos*2, pixel);
+            }
+        }
+}
+
+static uint32_t h_JpegCsc(CpuState *s) {
+    unsigned w = A2 >> 16, h = A2 & 65535, stride = A3;
+    unsigned sx = 2, sy = 2, fmt = 3;
+    int mj = sr_import_nid != 0x67f0ed84;
+    if (mj) {
+        if (!jpeg.initialized) return jpeg_error(0x80000001, "not initialized");
+        if (w > 720 || h > 480 || (int32_t)stride > 1024)
+            return jpeg_error(0x80650020, "unsupported dimensions or pitch");
+        if (!A0) return jpeg_error(0x80000103, "null output");
+        /* xerpi, sceJpegMJpegCscWithColorOption (u846zvbK), display
+         * format in argument five. No PSP recording of the option bits. */
+        if (sr_import_nid == 0xa06a75c4) {
+            fmt = stack_arg(s, 0);
+            if (fmt > 3) return hle_unmodelled_stop("sceJpegMJpegCscWithColorOption",
+                                                     "unknown option 0x%x", fmt);
+        }
+        if ((int32_t)stride < 0) stride &= 1023;
+    } else {
+        if (!A0 || !A1) return jpeg_error(0x80650051, "null buffer");
+        unsigned color = stack_arg(s, 0) & 0xfffff;
+        if (color != 0x20202 && color != 0x20201 && color != 0x20101)
+            return jpeg_error(0x80650013, "unsupported sampling");
+        sx = (color >> 8) & 255;
+        sy = color & 255;
+        if (stride == 0x80000000) stride = 0;
+    }
+    if (!w) return hle_unmodelled_stop(hle_import_name(sr_import_nid), "zero width");
+    unsigned rows = h ? h : 1;
+    uint64_t bytes = (uint64_t)w*rows + 2ull*((w+sx-1)/sx)*((rows+sy-1)/sy);
+    if (bytes > UINT32_MAX || !sr_guest_rect_writable(A0, 0, 0, stride, w, rows,
+                                                      fmt == 3 ? 4 : 2, NULL) ||
+        (A1 && !sr_guest_span_readable_current(A1, (uint32_t)bytes)))
+        return jpeg_error(0x80000023, "invalid conversion span");
+    /* The recordings give write extents, not a layout for the extra pixels. */
+    unsigned variant = !mj ? 0 : sr_import_nid == 0x04b5ae02 ? 1 : 2;
+    if (!jpeg.csc_noted[variant]) {
+        fprintf(stderr, "%s: using planar conversion. PSP edge writes may differ.\n",
+                hle_import_name(sr_import_nid));
+        jpeg.csc_noted[variant] = 1;
+    }
+    jpeg_rgb(A0, A1 ? SR_HOST(A1) : NULL, w, rows, stride, sx, sy, fmt, mj);
+    if (!mj && !h) return jpeg_error(UINT32_MAX, "zero height");
+    return 0;
+}
+
+/* All recorded DHT modes accept the same self-contained JPEG. Validate
+ * the entropy data before publishing even the first row or colour word. */
+static uint32_t h_JpegDecode(CpuState *s) {
+    int info = sr_import_nid == 0x8f2bb012;
+    int planar = sr_import_nid == 0x91eed83c || sr_import_nid == 0x227662d7;
+    if (!A0) return jpeg_error(sr_import_nid == 0x91eed83c ? 0x80650051 : 0x80650023, "null input");
+    if (!A1) return jpeg_error(0x80650004, "empty span");
+    if (!sr_guest_span_readable_current(A0, A1)) return jpeg_error(0x80000023, "invalid input span");
+    const uint8_t *data = SR_HOST(A0);
+    if (A1 < 2 || data[0] != 255 || data[1] != 216) return jpeg_error(0x80650023, "missing SOI");
+    NkJpeg im;
+    switch (nk_jpeg_decode(data, A1, &im, NULL, 0)) {
+    case NK_JPEG_OK: break;
+    case NK_JPEG_SAMPLING: return jpeg_error(0x80650016, "requires YCbCr 4:2:0");
+    case NK_JPEG_SIZE: return jpeg_error(0x80650020, "invalid dimensions");
+    case NK_JPEG_PROGRESSIVE: return jpeg_error(0x80650004, "progressive JPEG");
+    case NK_JPEG_PRECISION: return jpeg_error(0x80650004, "12-bit or other non-8-bit JPEG");
+    case NK_JPEG_UNSUPPORTED: return jpeg_error(0x80650004, "unsupported JPEG marker");
+    default: return jpeg_error(0x80650004, "damaged baseline JPEG");
+    }
+    if (info) {
+        if (A2 && !sr_guest_span_writable(A2, 4)) return jpeg_error(0x80000023, "invalid info word");
+        if (A2) MEM_W32(A2, 0x20202);
+        return im.bytes;
+    }
+    if (planar) {
+        if ((int32_t)A3 < 0) return jpeg_error(0x80000023, "negative capacity");
+        if (A3 < im.bytes) return jpeg_error(0x80650041, "short YCbCr buffer");
+        if (!A2 && sr_import_nid == 0x227662d7) return jpeg_error(0x80650010, "null output");
+        if (A2 && !sr_guest_span_writable(A2, A3)) return jpeg_error(0x80000023, "invalid output span");
+    } else {
+        if (jpeg.width < (int)im.width || jpeg.height < (int)im.height)
+            return jpeg_error(0x80650020, "frame too small");
+        if (!jpeg.initialized) return jpeg_error(0x80000001, "not initialized");
+        if (!A2 || !sr_guest_rect_writable(A2, 0, 0, jpeg.width, im.width, im.height, 4, NULL))
+            return jpeg_error(0x80000103, "invalid RGB output");
+    }
+    uint8_t *buf = malloc(im.bytes);
+    if (!buf) return hle_unmodelled_stop(hle_import_name(sr_import_nid), "out of JPEG memory");
+    uint32_t result = im.width << 16 | im.height;
+    NkJpeg decoded;
+    if (nk_jpeg_decode(data, A1, &decoded, buf, im.bytes) != NK_JPEG_OK ||
+        decoded.width != im.width || decoded.height != im.height)
+        result = jpeg_error(0x80650004, "decode failed");
+    else if (!planar)
+        jpeg_rgb(A2, buf, im.width, im.height, jpeg.width, 2, 2, 3, 1);
+    else if (!A2)
+        fprintf(stderr, "sceJpegDecodeMJpegYCbCr: null destination, PSP stray writes not modelled\n");
+    else if (!sr_guest_copy_out(A2, buf, im.bytes))
+        result = jpeg_error(0x80000023, "YCbCr write failed");
+    free(buf);
+    return result;
+}
+
+static uint32_t h_JpegUnknown(CpuState *s) {
+    (void)s;
+    return hle_unmodelled_stop(hle_import_name(sr_import_nid), "no recorded JPEG contract");
+}
+
 void hle_register_mpeg_shared_handlers(void) {
+    sr_hle_register(0xac9e70e6u, "sceJpegInitMJpeg", h_JpegInitMJpeg);
+    sr_hle_register(0x7d2f3d7fu, "sceJpegFinishMJpeg", h_JpegFinishMJpeg);
+    sr_hle_register(0x9d47469cu, "sceJpegCreateMJpeg", h_JpegCreateMJpeg);
+    sr_hle_register(0x48b602b7u, "sceJpegDeleteMJpeg", h_JpegDeleteMJpeg);
+    sr_hle_register(0x8f2bb012u, "sceJpegGetOutputInfo", h_JpegDecode);
+    sr_hle_register(0x04b93cefu, "sceJpegDecodeMJpeg", h_JpegDecode);
+    sr_hle_register(0x64b6f978u, "sceJpegDecodeMJpegSuccessively", h_JpegDecode);
+    sr_hle_register(0x91eed83cu, "sceJpegDecodeMJpegYCbCr", h_JpegDecode);
+    sr_hle_register(0x227662d7u, "sceJpegDecodeMJpegYCbCrSuccessively", h_JpegDecode);
+    sr_hle_register(0x67f0ed84u, "sceJpegCsc", h_JpegCsc);
+    sr_hle_register(0x04b5ae02u, "sceJpegMJpegCsc", h_JpegCsc);
+    sr_hle_register(0xa06a75c4u, "sceJpegMJpegCscWithColorOption", h_JpegCsc);
+    sr_hle_register(0x0425b986u, "sceJpegDecompressAllImage", h_JpegUnknown);
+    sr_hle_register(0x9b36444cu, "sceJpeg_9B36444C", h_JpegUnknown);
+
     /* MPEG flush/destruct family: shared between selftest harness and production. */
     sr_hle_register(0x13407f13, "sceMpegRingbufferDestruct", h_MpegRingbufferDestruct);
     sr_hle_register(0x707b7629, "sceMpegFlushAllStream", h_MpegFlushAllStream);

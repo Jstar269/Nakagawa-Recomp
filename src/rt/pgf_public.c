@@ -823,6 +823,11 @@ void pgf_close(PGF *p) {
     free(p);
 }
 
+const uint8_t *pgf_image(const PGF *p, size_t *size) {
+    *size = p->size;
+    return p->image;
+}
+
 static int pgf_guest_span(uint32_t address, size_t size, int write_access) {
     uint64_t end = (uint64_t)address + size;
     if (size > UINT32_MAX || end > 0x100000000ULL || g_mem == NULL) return 0;

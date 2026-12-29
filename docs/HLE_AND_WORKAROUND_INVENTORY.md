@@ -46,15 +46,15 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **832** (dedicated **797**, fake_success **2**, controlled_unsupported **33**).
-Semantic handler census: **771** handlers across **33** API families, covering **801** handler-associated NID registrations.
+Registered NIDs: **846** (dedicated **810**, fake_success **2**, controlled_unsupported **34**).
+Semantic handler census: **779** handlers across **34** API families, covering **816** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
-| `complete` | 14 | 25 |
-| `partial` | 731 | 748 |
+| `complete` | 18 | 29 |
+| `partial` | 734 | 757 |
 | `compatibility` | 1 | 1 |
-| `controlled_unsupported` | 3 | 4 |
+| `controlled_unsupported` | 4 | 6 |
 | `unreviewed` | 22 | 23 |
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
@@ -73,7 +73,8 @@ Semantic handler census: **771** handlers across **33** API families, covering *
 | `sceHttps` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
 | `sceImpose` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceIo` | 2 | 32 | 0 | 0 | 0 | 34 | 34 |
-| `sceKernel` | 3 | 198 | 0 | 0 | 6 | 207 | 227 |
+| `sceJpeg` | 4 | 2 | 0 | 1 | 0 | 7 | 14 |
+| `sceKernel` | 3 | 199 | 0 | 0 | 6 | 208 | 228 |
 | `sceMp3` | 0 | 22 | 0 | 0 | 0 | 22 | 22 |
 | `sceMp4` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceMpeg` | 0 | 33 | 0 | 2 | 5 | 40 | 40 |
@@ -92,7 +93,7 @@ Semantic handler census: **771** handlers across **33** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **14** | **731** | **1** | **3** | **22** | **771** | **801** |
+| **Total** | **18** | **734** | **1** | **4** | **22** | **779** | **816** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -120,6 +121,18 @@ Semantic handler census: **771** handlers across **33** API families, covering *
 - **`h_IoRemove`** (`sceIo`): `sceIoRemove` (0xf27a9c51)
   - Evidence: tests/native/hle_thread_selftest.c:test_ms0_unified_namespace
   - Evidence: src/rt/hle_io.c:h_IoRemove
+- **`h_JpegCreateMJpeg`** (`sceJpeg`): `sceJpegCreateMJpeg` (0x9d47469c)
+  - Evidence: pspautotests 59f23c04 tests/jpeg/create.expected
+  - Evidence: tests/native/hle_thread_selftest.c:test_jpeg
+- **`h_JpegDeleteMJpeg`** (`sceJpeg`): `sceJpegDeleteMJpeg` (0x48b602b7)
+  - Evidence: pspautotests 59f23c04 tests/jpeg/delete.expected
+  - Evidence: tests/native/hle_thread_selftest.c:test_jpeg
+- **`h_JpegFinishMJpeg`** (`sceJpeg`): `sceJpegFinishMJpeg` (0x7d2f3d7f)
+  - Evidence: pspautotests 59f23c04 tests/jpeg/finish.expected
+  - Evidence: tests/native/hle_thread_selftest.c:test_jpeg
+- **`h_JpegInitMJpeg`** (`sceJpeg`): `sceJpegInitMJpeg` (0xac9e70e6)
+  - Evidence: pspautotests 59f23c04 tests/jpeg/init.expected
+  - Evidence: tests/native/hle_thread_selftest.c:test_jpeg
 - **`h_CpuIsIntrEnable`** (`sceKernel`): `sceKernelIsCpuIntrEnable` (0xb55249d2)
   - Evidence: tests/native/hle_thread_selftest.c:test_interrupt_nid_semantics
 - **`h_Memset`** (`sceKernel`): `memset` (0x10f3bb61), `sceKernelMemset` (0xa089eca4)
@@ -1060,6 +1073,14 @@ Semantic handler census: **771** handlers across **33** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-IO-OPEN-001: io-write-async-fat)
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
   - Evidence: tests/native/hle_thread_selftest.c:test_io_memory_stick_cells_through_syscall
+- **`h_JpegCsc`** (`sceJpeg`): `sceJpegMJpegCsc` (0x04b5ae02), `sceJpegCsc` (0x67f0ed84), `sceJpegMJpegCscWithColorOption` (0xa06a75c4)
+  - Limitation: Planar full-range conversion. MJpeg edge writes and rounding are approximate. ColorOption formats 0 through 3 are unmeasured. Other options stop by name.
+  - Evidence: pspautotests 59f23c04 tests/jpeg csc.expected and mjpegcsc.expected
+  - Evidence: xerpi, sceJpegMJpegCscWithColorOption, <https://pastebin.com/u846zvbK> (signature and formats)
+- **`h_JpegDecode`** (`sceJpeg`): `sceJpegDecodeMJpeg` (0x04b93cef), `sceJpegDecodeMJpegYCbCrSuccessively` (0x227662d7), `sceJpegDecodeMJpegSuccessively` (0x64b6f978), `sceJpegGetOutputInfo` (0x8f2bb012), `sceJpegDecodeMJpegYCbCr` (0x91eed83c)
+  - Limitation: One interleaved 8-bit baseline 4:2:0 scan with tables. Odd edges, damaged streams and exact RGB rounding are unmeasured. Null YCbCr output does not reproduce stray writes.
+  - Evidence: pspautotests 59f23c04 tests/jpeg getoutputinfo, decode, decodes, decodeycbcr and decodeycbcrs
+  - Evidence: ITU-T T.81 Annexes A, B, C and F
 - **`h_AllocMemoryBlock`** (`sceKernel`): `sceKernelAllocMemoryBlock` (0xfe707fdf)
   - Limitation: types 0 (Low, the partition's bump and free-list path) and 1 (High, from the top of the arena thread stacks share, 0x100 granularity) allocate, and the type, size, option-size and NULL-name codes are pspautotests-recorded; in a partition based below the runtime stacks a High block lies above the bump region, so the free sizes, which measure that region, do not count it (#2640); the code for an unmapped name or option pointer is uOFW's 0x800200D3, not measured; memory-block UIDs are separate from partition-block UIDs here, while the PSP shares them (memblock.expected Partition usage); the runtime records at most 4096 live blocks, and a request past that stops by name because how many blocks a PSP allows is not measured (#4614)
   - Evidence: tests/native/hle_thread_selftest.c:test_kernel_import_sweep_memory_blocks_and_sdk_alias
@@ -1305,14 +1326,18 @@ Semantic handler census: **771** handlers across **33** API families, covering *
   - Limitation: valid deletion with allocated blocks is covered; deletion with blocked waiters, unknown IDs, arbitrary fragmentation, and invalid-free precedence are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: valid VPL deletion while blocks are held)
 - **`h_DisableSubIntr`** (`sceKernel`): `sceKernelDisableSubIntr` (0x8a389411)
-  - Limitation: as sceKernelEnableSubIntr; whether a Disable during the VBLANK being delivered stops that delivery is not measured (#341)
+  - Limitation: as sceKernelEnableSubIntr
   - Evidence: PSPAutotests tests/intr/enablesub.expected at f573fe8c (Disable answers as Enable does; a disabled handler is not delivered)
+  - Evidence: PSPAutotests tests/intr/disablepending.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38 (a handler that disables a later number inside the interrupt: 0, and that one does not run in the same VBLANK)
   - Evidence: tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes
+  - Evidence: tests/native/hle_thread_selftest.c:test_vblank_subintr_changed_inside_the_interrupt
   - Evidence: tests/native/hle_thread_selftest.c:test_td24b_cheap_hle_batch
 - **`h_EnableSubIntr`** (`sceKernel`): `sceKernelEnableSubIntr` (0xfb8e22ec)
   - Limitation: VBLANK (line 30) sub-interrupts follow the recorded cells; lines other than 30 that the cells do not record stop the run by name (#341)
   - Evidence: PSPAutotests tests/intr/enablesub.expected at f573fe8c (0 for a registered number, a second time and a number with no handler; Enable before Register delivers once the handler is registered; an invalid line or sub-interrupt answers ILLEGAL_INTRCODE)
+  - Evidence: PSPAutotests tests/intr/disablepending.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38 (a handler that enables a later number inside the interrupt: 0, and that one runs in the same VBLANK)
   - Evidence: tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes
+  - Evidence: tests/native/hle_thread_selftest.c:test_vblank_subintr_changed_inside_the_interrupt
 - **`h_ExitDeleteThread`** (`sceKernel`): `sceKernelExitDeleteThread` (0x809ce29b)
   - Limitation: worker ExitDeleteThread status, joiner result, and post-exit UID/delete behavior are covered for four values; main/launcher teardown is not covered by these cells and PSP-TEARDOWN-001 remains captured-only
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-THREAD-EXIT-001: ED-D77, ED-D00, ED-DNEG, and ED-DERR)
@@ -1489,13 +1514,24 @@ Semantic handler census: **771** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
   - Evidence: tests/native/hle_thread_selftest.c:test_libc_clocks_refuse_kernel_addresses
 - **`h_LoadModule`** (`sceKernel`): `sceKernelLoadModule` (0x977de386)
-  - Limitation: a file that opens and is declared or host-served answers a module UID; a path that opens nothing, an unknown device, partition 9 and position 9 are refused as measured; an undeclared module is served by the host or named, not executed, and its file is not read, so one that is empty, cut off or no module loads here where the PSP recorded 0x80020130 and 0x80020148; an option of another size than 20 is refused with SDK 6.06 and loads with no version, as measured, and is refused from 2.08 on by uOFW, which is not measured; the refusal to load from the Memory Stick in a disc game is not measured
+  - Limitation: a file that opens and is declared or host-served answers a module UID; a path that opens nothing, an unknown device, partition 9 and position 9 are refused as measured; an undeclared module is served by the host or named, not executed, and its file is not read, so one that is empty, cut off or no module loads here where the PSP recorded 0x80020130 and 0x80020148; an option of another size than 20 is refused with SDK 6.06 and loads with no version, as measured, and is refused from 2.08 on by uOFW, which is not measured; the refusal of a second load by a single-load module (0x80020139, uOFW) and the refusal to load from the Memory Stick in a disc game are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-load-missing, mc-load-no-device, mc-load-empty-path, mc-load-no-colon, mc-load-opt-partition-9, mc-load-opt-position-9)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-003: mc-load-opt-size-0, mc-load-opt-size-16)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-RESULT-001: a second load of the same file gets a UID of its own)
   - Evidence: uOFW src/kd/modulemgr/loadModuleChecks_inline.h (_checkLMOptionConditions: the option's size counts from SDK 2.08 on)
-  - Evidence: uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)
+  - Evidence: uOFW src/kd/modulemgr/loadModule.c (the interrupt context, the path pointer and the option are checked first; the path is opened in the caller's context, then the device is asked whether a module may load)
   - Evidence: tests/native/hle_thread_selftest.c:test_guest_module_load_binding
+  - Evidence: uOFW src/kd/loadcore/module.c sceKernelAssignModule (f7b0623168842f02cddbdbf9437ac0c2380c51c8): attribute exactly 0x0002 refuses another load of the same internal name with 0x80020139
+  - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_second_instance
+  - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_library_holder
+  - Evidence: tests/native/hle_thread_selftest.c:test_module_load_call_order
+- **`h_LoadModuleBufferUsbWlan`** (`sceKernel`): `sceKernelLoadModuleBufferUsbWlan` (0xf9275d98)
+  - Limitation: PPSSPP-derived, not PSP-measured. Loads only a buffer that holds exactly the bytes of a module file the build translated; any other one, a module still encrypted as on the disc included, is refused by name with 0x80020002. PSPSDK's pspmodulemgr.h lets only Memory Stick and USB/WLAN programs call it, which is not checked.
+  - Evidence: PPSSPP 65181eea1deb7361beb3be6062ea98e8427f2786 Core/HLE/sceKernelModule.cpp sceKernelLoadModuleBufferUsbWlan, a module loaded from a guest buffer checked whole first, 0x800200D3 for one that is not guest memory, and the new module's UID
+  - Evidence: JPCSP 00ac4d6daedd89c0492093ae83fb0d3d819af414 src/jpcsp/HLE/modules/ModuleMgrForUser.java sceKernelLoadModuleBufferUsbWlan, a load of the buffer's module too
+  - Evidence: uOFW f7b0623168842f02cddbdbf9437ac0c2380c51c8 src/kd/modulemgr/loadModule.c and loadModuleChecks_inline.h (interrupt context, user spans and SDK option size, not PSP-measured)
+  - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_module_buffer
 - **`h_LockLwMutex`** (`sceKernel`): `_sceKernelLockLwMutex` (0x7cff8cf3), `sceKernelLockLwMutex` (0xbea46419)
   - Limitation: uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait and several-waiter ordering are not measured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 LwMutex cells: an owner's unlock hands ownership directly to the waiter; a self-held non-recursive timed Lock fails immediately with 0x800201CF)
@@ -1639,9 +1675,11 @@ Semantic handler census: **771** handlers across **33** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-KERNEL-SEM-001: VBLANK sub-interrupt handlers run in number order with their own (no, arg), #1287)
   - Evidence: tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes
 - **`h_ReleaseSubIntr`** (`sceKernel`): `sceKernelReleaseSubIntrHandler` (0xd61e6961)
-  - Limitation: the recorded codes are reproduced; the GE interrupt (line 25) stops the run by name, and a Release from inside the handler being released is not measured (#341)
+  - Limitation: the recorded codes are reproduced; the GE interrupt (line 25) stops the run by name
   - Evidence: PSPAutotests tests/intr/releasesub.expected and enablesub.expected at f573fe8c (the code for every line and VBLANK sub-interrupt -2 to 69; NOTFOUND_HANDLER for a number never registered, released or NULL-registered; Release clears the enable state)
+  - Evidence: PSPAutotests tests/intr/releaseself.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38 (a handler that releases itself or a later number inside the interrupt: 0, and the released one does not run again, in that VBLANK either)
   - Evidence: tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes
+  - Evidence: tests/native/hle_thread_selftest.c:test_vblank_subintr_changed_inside_the_interrupt
 - **`h_ReleaseWaitThread`** (`sceKernel`): `sceKernelReleaseWaitThread` (0x2c34e053)
   - Limitation: the cited cells cover releasing one blocked target and the waiter's WAIT_RELEASE result, and NOT_WAIT for a dormant target; multiple-waiter ordering is not established; a DelayThread wait is released with WAIT_RELEASE, and a ready or runtime-internally delayed target answers NOT_WAIT, as PPSSPP does (PPSSPP-derived, not PSP-measured); the thread an interrupt handler interrupted stops by name
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B3-01: ReleaseWaitThread wakes a blocked target with WAIT_RELEASE)
@@ -1728,13 +1766,15 @@ Semantic handler census: **771** handlers across **33** API families, covering *
   - Evidence: PSPAutotests tests/threads/callbacks/releasewait.expected (e37443a6, recorded on a PSP): a thread asleep here with no callback returns 0x800201AA when released, and 0 when the release comes while its callback waits
   - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
 - **`h_StartModule`** (`sceKernel`): `sceKernelStartModule` (0x50f0c1ec)
-  - Limitation: a start answers the module UID, a second one 0x80020001 and one of an unloaded module 0x8002012E; where module_start returns something other than 0 the module goes, as recorded; a start while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured
+  - Limitation: a start answers the module UID, a second one 0x80020001 and one of an unloaded module 0x8002012E; where module_start returns something other than 0 the module goes, as recorded; a start while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured; the refusal of a held library name (0x8002013B) is read from uOFW, not measured, and applies to two instances of one module only
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-start, nostart-start-twice)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-start-own, me-busy-stop, me-args-kernel)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-start-again, mc-start-unloaded, mc-start-opt-stack-0x10, mc-start-opt-priority-5, mc-start-opt-priority-0x7f, mc-start-opt-partition-9)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-003: mc-start-opt-size-0, mc-start-opt-size-16)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)
   - Evidence: PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_start returning 0 answers the module id and writes status 0
+  - Evidence: uOFW src/kd/modulemgr/modulemgr.c ModuleRegisterLibraries and src/kd/loadcore/loadcore.c doRegisterLibrary (f7b0623168842f02cddbdbf9437ac0c2380c51c8): a start registers the module's libraries, and a name a started module holds is refused with 0x8002013B, or passed over when it is weak
+  - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_library_holder
   - Evidence: tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle
   - Evidence: tests/native/hle_thread_selftest.c:test_prx_stop_entry_boundaries
 - **`h_StartThread`** (`sceKernel`): `sceKernelStartThread` (0xf475845d)
@@ -3370,6 +3410,7 @@ Semantic handler census: **771** handlers across **33** API families, covering *
 
 #### Controlled Unsupported Dedicated Handlers
 
+- **`h_JpegUnknown`** (`sceJpeg`): `sceJpegDecompressAllImage` (0x0425b986), `sceJpeg_9B36444C` (0x9b36444c)
 - **`h_MpegGetPcmAu`** (`sceMpeg`): `sceMpegGetPcmAu` (0x8c1e027d)
 - **`h_MpegGetUserdataAu`** (`sceMpeg`): `sceMpegGetUserdataAu` (0x01977054)
 - **`h_SasUnsupportedVoice`** (`sceSas`): `__sceSasSetTrianglarWave` (0xa232cbe6), `__sceSasSetSteepWave` (0xd5ebbbcd)

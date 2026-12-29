@@ -327,6 +327,66 @@ class TestProductionSmoke(unittest.TestCase):
              generator.STUB_GET: (generator.LIBRARY, generator.NID_GET)},
         )
 
+    def test_the_display_generator_defines_no_dataclass(self):
+        # This module, test_player_package_route and picture_gate load the generator by path and do not
+        # register it in sys.modules. A dataclass there ends the import before Python 3.15.
+        self.assertNotIn(display_generator.__name__, sys.modules)
+        self.assertNotRegex(DISPLAY_GENERATOR_PATH.read_text(encoding="utf-8"), r"(?m)^\s*@(dataclasses\.)?dataclass")
+
+    def test_direct_damage_always_changes_bytes_and_requires_an_outcome(self):
+        for seed in range(240):
+            _, changed, _ = display_generator.direct_changed_segments([("TEST", bytes(4))], seed)
+            self.assertNotEqual(changed, bytes(4), seed)
+        check = display_generator._direct_changed_load
+        with self.assertRaisesRegex(RuntimeError, "seed 17"):
+            check("seed 17", mock.Mock(side_effect=subprocess.TimeoutExpired("load", 30)))
+        for code, out in ((0, ""), (7, "DIRECTSTATE_LOADED frame=1"), (1, "unrelated")):
+            with self.assertRaises(RuntimeError):
+                check("seed", lambda code=code, out=out: (code, out))
+        self.assertTrue(check("seed", lambda: (0, "DIRECTSTATE_LOADED frame=1")))
+        self.assertFalse(check("seed", lambda: (1, "DIRECTSTATE_LOAD_REFUSED reason=segment-payload")))
+
+    def test_the_direct_state_guest_declares_the_imports_it_has(self):
+        prx, psp_header, settings = display_generator.build_direct_prx()
+        with tempfile.TemporaryDirectory(prefix="display-smoke-direct-fixture-") as temp_dir:
+            path = Path(temp_dir) / "guest.prx"
+            path.write_bytes(prx)
+            found = {nid for _, nid in imports_tool.parse_imports(
+                analyze.Elf(path, base=display_generator.BASE)).values()}
+        # The runtime's functions, and those of the modules it loads while it runs.
+        declared = display_generator.DIRECT_IMPORTS + display_generator.DIRECT_MODULE_IMPORTS
+        self.assertEqual(found, {nid for _, functions in declared for _, nid in functions})
+        self.assertEqual(psp_header[:4], b"~PSP")
+        self.assertEqual(sorted(settings), ["frames", "mode"])
+
+    def test_the_comparison_of_two_processes_reports_a_forgotten_variable(self):
+        """What the direct-state gate reads the two images for, on images made here: 128 thread records of 32
+        bytes whose last 8 are the host's, that number, a counter and an address."""
+        symbols = [(0, 128 * 32, "sched.c:s_tcb"), (4096, 4, "sched_state_thread_host_bytes"),
+                   (4104, 8, "hle.c:counter"), (4112, 8, "hle.c:pointer")]
+
+        def image(counter=7, pointer=0x7F0000001000, thread=(1, 5, 9)):
+            uid, register, host = thread
+            data = bytearray(4120)
+            struct.pack_into("<I4xQ8xQ", data, 32, uid, register, host)
+            struct.pack_into("<I", data, 4096, 8)
+            struct.pack_into("<2Q", data, 4104, counter, pointer)
+            return bytes(data)
+
+        def found(loaded, same=None, gone=()):
+            same = image(pointer=0x7F0000002000) if same is None else same
+            return display_generator.direct_image_differences(symbols, image(), same, loaded, lambda uid: uid in gone)
+
+        self.assertEqual(found(image(pointer=0x7F0000003000, thread=(1, 5, 0))), [])
+        self.assertEqual(found(image(counter=8, pointer=0x7F0000003000)), ["hle.c:counter+0"])
+        self.assertEqual(found(image(counter=8), same=image(counter=6)), [])    # a clock
+        self.assertEqual(found(image(pointer=0)), ["hle.c:pointer+0"])          # an address that is not there
+        self.assertEqual(found(image(thread=(1, 6, 9))), ["sched.c:s_tcb+40"])
+        self.assertEqual(found(image(thread=(1, 6, 9)), gone=(1,)), [])
+        for reason, names in display_generator.DIRECT_HOST_ONLY.items():
+            with self.subTest(reason=reason):
+                self.assertTrue(reason and names.split())
+
     def test_plain_elf_without_section_names_keeps_imports_as_hle_stubs(self):
         image = bytearray(build_synthetic_original_elf())
         entry = 0x08804000
@@ -3483,6 +3543,27 @@ class TestPresenterContract(unittest.TestCase):
         recomp_h = (ROOT / "src" / "rt" / "recomp.h").read_text(encoding="utf-8")
         self.assertIn("#define SR_HEADLESS_ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE "
                       f"{gen.ACCEPTANCE_EXIT_PRESENTER_UNAVAILABLE}\n", recomp_h)
+
+    def test_display_smoke_run_includes_the_direct_state_route(self):
+        # #2146: hosted CI runs display-smoke-run, so the direct save state route is part of it, on a
+        # guest with resume points and against the display-smoke build, which has none.
+        makefile = read_makefile(ROOT)
+        self.assertIn(f"DISPLAY_SMOKE_DIRECT_NAME    := {display_generator.DIRECT_BUILD_STEM}\n", makefile)
+        run_recipe = makefile.split("\ndisplay-smoke-run: display-smoke\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("\t$(MAKE) display-smoke-direct-state-run\n", run_recipe)
+        recipe = makefile.split("\ndisplay-smoke-direct-state-run:\n", 1)[1].split("\n\n", 1)[0]
+        for part in (
+            "generate-direct --out-dir $(DISPLAY_SMOKE_DIRECT_FIXTURE)",
+            "GAME_ELF=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/guest.prx",
+            "BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR)",
+            "CODEGEN_USER_ARGS=--state-resume",
+            "direct-state --build-dir $(DISPLAY_SMOKE_DIRECT_DIR)",
+            "--plain-build-dir $(DISPLAY_SMOKE_DIR)",
+        ):
+            self.assertIn(part, recipe)
+        self.assertIn("\tdisplay-smoke-direct-state \\\n", makefile)
+        clean = makefile.split("\ndisplay-smoke-clean:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR) clean", clean)
 
     def test_timing_package_fixture_is_a_valid_timing_package_for_the_guest(self):
         gen = display_generator

@@ -3249,8 +3249,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   second time and gets a UID of its own. Once `module_stop` returns 0, the stop and the unload work.
 
   The runtime gives the same answers. It links an import by its NID and does not write the stub's words, so only the
-  call shows the unlinked state. A second load of the same file is still refused with `0x80020002`; that is the
-  runtime's own limit ([#704](https://github.com/Jstar269/nakagawa-recomp/issues/704)), not a PSP answer.
+  call shows the unlinked state. A second load of the same file gets a UID and an image of its own here too. A
+  module with a fixed link address has no second place, so its second load is still refused with `0x80020002`; that
+  is the runtime's own limit ([#704](https://github.com/Jstar269/nakagawa-recomp/issues/704)), not a PSP answer.
 
 - **PSP-3000 single-case run of `hle-module-nostart` (2026-12-08)**: PSP-3000 6.61 measurement. Firmware 6.61
   (`pspver` reports 6.6.0 in the XMB context), PSPLink v3.2.1, operator-declared model PSP-3000, XMB context, one

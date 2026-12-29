@@ -107,6 +107,7 @@ display-smoke-run: display-smoke
 		--fake-ffmpeg $(DISPLAY_SMOKE_DIR)/videorec_fake_ffmpeg.exe
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) videorec --build-dir $(DISPLAY_SMOKE_DIR) --in-place \
 		--fake-ffmpeg $(DISPLAY_SMOKE_DIR)/videorec_fake_ffmpeg.exe
+	$(MAKE) display-smoke-direct-state-run
 	$(MAKE) display-smoke-timing-package
 	$(MAKE) display-smoke-cheats-base0
 	$(MAKE) display-smoke-twin-refusal-run
@@ -223,6 +224,31 @@ display-smoke-scene-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atr
 	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) -o $(BUILD_DIR)/ge-scene-title$(EXE_EXT) \
 		$(BUILD_DIR)/ge-scene-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
 
+# display-smoke-direct-state builds a guest of its own, translated with
+# --state-resume, and saves it in the middle of a run (SR_DIRECT_STATE=1, #2146, #2172): a fresh
+# process loads the state, replays nothing, and every later checkpoint equals the uninterrupted
+# run's. Each load and each save that must be refused is refused by name, the display-smoke build,
+# which has no resume points, among them. No window, GPU or game is needed, and display-smoke-run
+# runs it, so hosted CI runs it wherever it runs the display smoke.
+display-smoke-direct-state: display-smoke
+	$(MAKE) display-smoke-direct-state-run
+
+display-smoke-direct-state-run:
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) generate-direct --out-dir $(DISPLAY_SMOKE_DIRECT_FIXTURE)
+	$(MAKE) all \
+		GAME_NAME=$(DISPLAY_SMOKE_DIRECT_NAME) \
+		GAME_ELF=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/guest.prx \
+		GAME_BASE=$(DISPLAY_SMOKE_BASE) \
+		GAME_ENTRY=$(DISPLAY_SMOKE_BASE) \
+		GAME_PSP_HEADER=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/guest.psp \
+		GAME_EXTRA_ELFS="$(DISPLAY_SMOKE_DIRECT_FIXTURE)/one.prx@runtime $(DISPLAY_SMOKE_DIRECT_FIXTURE)/two.prx@runtime" \
+		TITLE_MANIFEST=$(DISPLAY_SMOKE_DIRECT_FIXTURE)/title.json \
+		BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR) \
+		FUNCS_PER_CHUNK=1 PUBLIC_SAFE=1 \
+		CODEGEN_USER_ARGS=--state-resume
+	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) direct-state --build-dir $(DISPLAY_SMOKE_DIRECT_DIR) \
+		--plain-build-dir $(DISPLAY_SMOKE_DIR)
+
 # display-smoke-timing-package builds the same guest with a synthetic timing package (category
 # timing_frame_presentation) and runs the full runtime on the no-window presenter (#3946). A run
 # with the package on (SR_EXPERIMENTAL_60HZ=1) executes rewritten game logic, so it is never
@@ -331,6 +357,7 @@ display-smoke-clean:
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_RECORD_DIR) clean
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_BASE0_DIR) clean
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_TIMING_DIR) clean
+	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_DIRECT_DIR) clean
 
 # Public title qualification (issue #699). title-qualification validates the checked-in
 # public manifests, input profiles and staging declarations without building or launching.
@@ -394,8 +421,10 @@ PL_TITLE2_BASE := 0x08A40000
 PL_TITLE2_NEGATIVE_BASE := 0x08A80000
 PL_OVERLAY_BASE := 0x08804000
 PL_OVERLAY_FIXTURE := $(PLATFORM_LADDER_DIR)/ladder-overlay/fixture
+PL_TWINS_BASE := 0x08B00000
+PL_TWINS_FIXTURE := $(PLATFORM_LADDER_DIR)/ladder-twins/fixture
 
-platform-ladder: platform-ladder-zero platform-ladder-reloc platform-ladder-gap platform-ladder-sched platform-ladder-fpu platform-ladder-fs platform-ladder-fs-negative platform-ladder-title2 platform-ladder-title2-negative platform-ladder-overlay
+platform-ladder: platform-ladder-zero platform-ladder-reloc platform-ladder-gap platform-ladder-sched platform-ladder-fpu platform-ladder-fs platform-ladder-fs-negative platform-ladder-title2 platform-ladder-title2-negative platform-ladder-overlay platform-ladder-twins
 
 platform-ladder-zero:
 	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) generate --workload ladder-zero --out-dir $(PLATFORM_LADDER_DIR)/ladder-zero/fixture
@@ -538,6 +567,22 @@ platform-ladder-overlay:
 		FUNCS_PER_CHUNK=2 PUBLIC_SAFE=1
 	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) verify --workload ladder-overlay --build-dir $(PLATFORM_LADDER_DIR)/ladder-overlay
 	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) run --workload ladder-overlay --build-dir $(PLATFORM_LADDER_DIR)/ladder-overlay
+
+# One module with several live instances (#3974), the last one loaded from guest memory (#2640).
+platform-ladder-twins:
+	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) generate --workload ladder-twins --out-dir $(PL_TWINS_FIXTURE)
+	$(MAKE) all \
+		GAME_NAME=pl_twins \
+		GAME_ELF=$(PL_TWINS_FIXTURE)/guest.prx \
+		GAME_PSP_HEADER=$(PL_TWINS_FIXTURE)/guest.psp \
+		GAME_BASE=$(PL_TWINS_BASE) \
+		GAME_ENTRY=0x08B00010 \
+		GAME_EXTRA_ELFS="$(PL_TWINS_FIXTURE)/twin.prx@runtime" \
+		TITLE_MANIFEST=$(PL_TWINS_FIXTURE)/title.json \
+		BUILD_DIR=$(PLATFORM_LADDER_DIR)/ladder-twins \
+		FUNCS_PER_CHUNK=2 PUBLIC_SAFE=1
+	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) verify --workload ladder-twins --build-dir $(PLATFORM_LADDER_DIR)/ladder-twins
+	"$(PYTHON)" $(PLATFORM_LADDER_GENERATOR) run --workload ladder-twins --build-dir $(PLATFORM_LADDER_DIR)/ladder-twins
 
 platform-ladder-clean:
 	$(MAKE) BUILD_DIR=$(PLATFORM_LADDER_DIR) clean

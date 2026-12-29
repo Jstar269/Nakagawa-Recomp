@@ -363,6 +363,39 @@ static void stream_vblank(uint32_t vcount) {
     fflush(s_stream_fp);
 }
 
+/* ---- SR_DIRECT_STATE_IMAGE: the process's own variables, for a test --------------------------- */
+
+#if defined(__linux__) && !defined(__ANDROID__)
+extern char __data_start[], _end[];   /* the linker's */
+static int image_write(FILE *fp) {
+    const size_t len = (size_t)((uintptr_t)_end - (uintptr_t)__data_start);
+    return fwrite(__data_start, 1u, len, fp) == len;
+}
+#else
+static int image_write(FILE *fp) { (void)fp; return 0; }
+#endif
+
+/* "<file>": this executable's .data and .bss as they stand when a direct state was just taken, or was
+ * just loaded and no guest instruction has run since. "stop:<file>" also ends the run there. The gate of
+ * direct states compares the two, variable by variable (display_smoke/generate.py): a field a walk forgot
+ * has not been set again yet. */
+void sr_direct_state_image(void) {
+    static int written_once;   /* a loaded run that saves again keeps the image of its load */
+    const char *path = getenv("SR_DIRECT_STATE_IMAGE");
+    if (!path || !path[0] || written_once) return;
+    written_once = 1;
+    const int stop = strncmp(path, "stop:", 5u) == 0;
+    if (stop) path += 5;
+    FILE *fp = fopen(path, "wb");
+    const int written = fp != NULL && image_write(fp);
+    if ((fp && fclose(fp) != 0) || !written) {
+        fprintf(stderr, "SR_DIRECT_STATE_IMAGE: cannot write '%s' on this system\n", path);
+        fflush(stderr);
+        exit(1);
+    }
+    if (stop) exit(0);
+}
+
 /* ---- SR_RECORD / SR_REPLAY ------------------------------------------------------------- */
 
 #define REC_DISC_LEN 16u /* the nkstate disc ID field: 15 characters and a terminator */
@@ -438,6 +471,7 @@ static FILE *s_rec_fp;
 static uint64_t s_rec_len;   /* the file's length up to its last whole line */
 static int s_rec_played;     /* SR_RECORD_PLAYED: a person plays the recorded run */
 static int s_ss_on;          /* SR_SAVESTATE_DIR: the run keeps its recording in memory */
+static int s_direct;         /* SR_DIRECT_STATE=1: state_direct.c saves and loads, nothing here does */
 static RecBuf s_ss_rec;      /* that recording, every line since boot */
 static int s_ss_rec_failed;  /* it ran out of memory: no state can be written from this run */
 
@@ -1143,6 +1177,51 @@ static void loadstate_setup(const char *path) {
 
 /* ---- the mode ------------------------------------------------------------------------------ */
 
+/* SR_DIRECT_STATE: unset, empty and 0 are off, 1 is on; another value stops the run. */
+static int direct_asked(void) {
+    const char *v = getenv("SR_DIRECT_STATE");
+    if (!v || !v[0] || strcmp(v, "0") == 0) return 0;
+    if (strcmp(v, "1") == 0) return 1;
+    fprintf(stderr, "SR_DIRECT_STATE: invalid value '%s'; must be unset, empty, '0' or '1'\n", v);
+    fflush(stderr);
+    exit(1);
+}
+
+static char *s_direct_path;        /* the file a direct state is saved to, or NULL */
+static const char *s_direct_load;  /* the one to load, or NULL */
+
+/* Direct states (state_direct.h) use the same variables and the same identity, and none of the
+ * recording: the scheduler's hooks do the work. */
+static void direct_setup(const char *dir, const char *load, const char *at) {
+    if (at && at[0] && !dir) die("SR_SAVESTATE_AT needs SR_SAVESTATE_DIR, the folder states are saved to");
+    if (!dir && !load) die("SR_DIRECT_STATE=1 needs SR_SAVESTATE_DIR (save) or SR_LOADSTATE (load)");
+    if (!sched_clock_deterministic())
+        die("DIRECTSTATE_REFUSED reason=clock-not-deterministic frame=start detail=set "
+            "SR_DETERMINISTIC_CLOCK=1: a direct state holds the guest's clock, not the host's");
+    const char *why = self_identity();
+    if (!why && !s_self.runtime[0]) why = "no-runtime-identity";
+    if (why) {
+        fprintf(stderr, "DIRECTSTATE_REFUSED reason=%s frame=start detail=this build cannot be told from "
+                        "another\n", why);
+        fflush(stderr);
+        exit(1);
+    }
+    s_direct_load = load;
+    if (dir) {
+        static const char suffix[] = "-direct.nkstate";
+        const char *disc = strcmp(s_self_disc, "-") != 0 ? s_self_disc : "NODISC";
+        const size_t n = strlen(dir);
+        const int slash = n && dir[n - 1u] != '/' && dir[n - 1u] != '\\';
+        const size_t cap = n + 1u + strlen(disc) + sizeof suffix;
+        savestate_parse_at(at);
+        s_direct_path = (char *)malloc(cap);
+        if (!s_direct_path) die("DIRECTSTATE_REFUSED reason=out-of-memory frame=start detail=the file's name");
+        snprintf(s_direct_path, cap, "%s%s%s%s", dir, slash ? "/" : "", disc, suffix);
+    }
+    s_direct = 1;
+    sched_set_savestate_host_paced(1);
+}
+
 static void rr_setup(void) {
     const char *rec = getenv("SR_RECORD");
     const char *rep = getenv("SR_REPLAY");
@@ -1159,6 +1238,12 @@ static void rr_setup(void) {
         if (strcmp(played, "1") != 0) die("SR_RECORD_PLAYED: invalid value; must be unset, empty, '0' or '1'");
         if (!recording_file) die("SR_RECORD_PLAYED needs SR_RECORD, the file the played run is recorded to");
         s_rec_played = 1;
+    }
+    if (direct_asked()) {
+        if (recording_file || replaying)
+            die("SR_DIRECT_STATE=1 cannot be combined with SR_RECORD or SR_REPLAY");
+        direct_setup(saving ? dir : NULL, loading ? load : NULL, at);
+        return;
     }
     if (at && at[0] && !saving) die("SR_SAVESTATE_AT needs SR_SAVESTATE_DIR, the folder states are saved to");
     if (!recording_file && !replaying && !saving && !loading) return;
@@ -1400,6 +1485,10 @@ static void ss_save(uint32_t vcount) {
         ss_refused("not-quiet", vcount, "a dialog is open");
         return;
     }
+    if (sr_jpeg_initialized()) {
+        ss_refused("not-quiet", vcount, "sceJpeg is open");
+        return;
+    }
     if (s_ss_wrote) {
         snprintf(detail, sizeof detail,
                  "the game wrote the Memory Stick or a user file (%s) at frame %" PRIu32 "; a load would "
@@ -1454,7 +1543,8 @@ static void ss_save(uint32_t vcount) {
     free(path);
 }
 
-static void ss_vblank(uint32_t vcount) {
+/* The save key or SR_SAVESTATE_AT asks for a state at this VBLANK. */
+static int ss_asked(uint32_t vcount) {
     int want = 0;
     if (s_ss_key) {
         s_ss_key = 0;
@@ -1464,7 +1554,26 @@ static void ss_vblank(uint32_t vcount) {
         s_ss_at_next++;
         want = 1;
     }
-    if (want) ss_save(vcount);
+    return want;
+}
+
+static void ss_vblank(uint32_t vcount) {
+    if (ss_asked(vcount)) ss_save(vcount);
+}
+
+int sr_direct_state_config(SrDirectStateConfig *out) {
+    if (s_rr == RR_UNREAD) rr_setup();
+    if (!s_direct) return 0;
+    out->save_path = s_direct_path;
+    out->load_path = s_direct_load;
+    out->self = s_self;
+    return 1;
+}
+
+int sr_direct_state_asked(uint32_t vcount) { return s_direct_path != NULL && ss_asked(vcount); }
+
+uint32_t sr_direct_state_unreached(void) {
+    return s_direct_path != NULL && s_ss_at_next < s_ss_at_count ? s_ss_at[s_ss_at_next] : 0u;
 }
 
 #if defined(SR_HLE_THREAD_SELFTEST)
@@ -1501,7 +1610,7 @@ void sr_savestate_user_write(const char *what) {
 
 void sr_savestate_request(void) {
     if (s_rr == RR_UNREAD) rr_setup();
-    if (!s_ss_on) {
+    if (!s_ss_on && !s_direct_path) {
         static int told;
         if (!told) {
             told = 1;
@@ -1515,7 +1624,7 @@ void sr_savestate_request(void) {
 
 int sr_savestate_mode(void) {
     if (s_rr == RR_UNREAD) rr_setup();
-    return s_ss_on || s_rep_state;
+    return s_ss_on || s_rep_state || s_direct;
 }
 
 void sr_replay_checkpoint_vblank(uint32_t vcount) {

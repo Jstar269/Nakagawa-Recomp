@@ -11,6 +11,7 @@
  * mailboxes. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the objects and their waits (#2146) */
 
 /* Message-pipe waiter attributes are independent for send and receive waits. */
 #define PSP_MPP_ATTR_SEND_PRIORITY     0x0100u
@@ -194,7 +195,7 @@ static int msg_pipe_settle(MsgPipe *p) {
 }
 
 /* Every finish and abandon of a wait comes here, with or without its bytes. */
-static int msg_pipe_detach_invocation(SrWaitHandle invocation, uint32_t object) {
+int hle_msg_pipe_detach(SrWaitHandle invocation, uint32_t object) {
     MsgPipe *p = msg_pipe_find(object);
     if (!p) return 0;
     msg_pipe_remove_waiter(p, invocation);
@@ -204,6 +205,11 @@ void sr_hle_object_waiter_left(uint32_t object) {
     MsgPipe *p = msg_pipe_find(object);
     if (p) (void)msg_pipe_settle(p);
     else sema_waiter_left(object);
+}
+
+/* The last act of a call that may have woken a stronger thread. */
+static uint32_t msg_pipe_answer(int woke, uint32_t result) {
+    return woke ? sched_preempt_answer(result) : result;
 }
 
 /* SR_MSGLOG is read once: the Try* paths test it on every message (HST's worker
@@ -239,7 +245,7 @@ static uint32_t h_CreateMsgPipe(CpuState *s) {
     if (partition <= 0 || partition >= 7) return 0x800200d2u;
     if (A2 & ~0x51ffu) return 0x80020191u;
     if (A3 > MSG_PIPE_MAX_CAPACITY) return 0x80020190u; /* NO_MEMORY, as recorded for 0xFFFFFFFF and 0x04000000 */
-    char name[32];
+    char name[32] = {0};   /* copied whole into the object, and so into a save state */
     if (!guest_cstr(A0, name, sizeof(name))) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     /* A3 <= MSG_PIPE_MAX_CAPACITY (1 MiB), so the allocation is bounded and
      * size_t conversion cannot truncate. */
@@ -247,7 +253,8 @@ static uint32_t h_CreateMsgPipe(CpuState *s) {
     for (int i = 0; i < MSG_PIPE_MAX; i++) {
         MsgPipe *p = &s_msg_pipes[i];
         if (p->used) continue;
-        uint8_t *data = capacity ? (uint8_t *)malloc(capacity) : NULL;
+        /* Zeroed: a save state holds the whole buffer, and no leftovers of the host's heap. */
+        uint8_t *data = capacity ? (uint8_t *)calloc(1u, capacity) : NULL;
         if (capacity && !data) return 0x80020190u; /* SCE_KERNEL_ERROR_NO_MEMORY */
         memset(p, 0, sizeof(*p));
         p->used = 1;
@@ -274,8 +281,7 @@ static uint32_t h_DeleteMsgPipe(CpuState *s) {
     free(p->waiters);
     memset(p, 0, sizeof(*p));
     sched_wait_cancel_object(A0, SCE_KERNEL_ERROR_WAIT_DELETE);
-    sched_preempt();
-    return 0;
+    return sched_preempt_answer(0u);
 }
 
 static MsgPipeWaiter *msg_pipe_waiter_by_handle(MsgPipe *p, SrWaitHandle handle) {
@@ -283,6 +289,73 @@ static MsgPipeWaiter *msg_pipe_waiter_by_handle(MsgPipe *p, SrWaitHandle handle)
         if (p->waiters[i].invocation == handle) return &p->waiters[i];
     return NULL;
 }
+/* A blocked pipe call's second parked word (SR_PARK_PIPE); the first is its deadline. */
+enum { PIPE_PARK_WOKE = 1u, PIPE_PARK_DIRECT = 2u };
+
+/* The wait of a call on a pipe without a buffer. `restored`: a direct save state put the thread back
+ * inside the block, which has just ended. */
+static uint32_t msg_pipe_rendezvous_wait(CpuState *s, SrWaitHandle handle, uint64_t deadline, int woke,
+                                         int is_send, int is_cb, int restored) {
+    const uint32_t uid = A0, buffer = A1, size = A2, mode = A3, resultp = stack_arg(s, 0);
+    uint32_t toptr = stack_arg(s, 1);
+    MsgPipe *p = msg_pipe_find(uid);
+    uint32_t progress;
+    uint32_t result = 0u;
+    for (;;) {
+        int timed_out;
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            timed_out = sched_finish_parked_wait_block(toptr != 0u, words, &handle);
+            deadline = words[0];
+            woke = (words[1] & PIPE_PARK_WOKE) != 0u;
+            restored = 0;
+        } else {
+            if (sched_wait_take_result(handle, &result)) break;
+            if (is_cb && sr_thread_has_pending_callbacks(sched_current_uid())) {
+                sched_wait_callback(handle, 1);
+                sr_thread_dispatch_callbacks();
+                sched_wait_callback(handle, 0);
+                if (sched_wait_take_result(handle, &result)) break;
+                p = msg_pipe_find(uid);
+                if (!p) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
+            }
+            MsgPipeWaiter *self = msg_pipe_waiter_by_handle(p, handle);
+            if (!self) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
+            progress = self->progress;
+            msg_pipe_direct(p, is_send, buffer, size, &progress, &woke);
+            self = msg_pipe_waiter_by_handle(p, handle);
+            if (!self) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
+            self->progress = progress;
+            if (resultp) MEM_W32(resultp, progress);
+            if (progress == size || (mode == 1u && progress)) { result = 0u; break; }
+            uint32_t remaining = 0u;
+            if (toptr) {
+                sched_vtime_refresh();
+                uint64_t now = sched_vtime_us();
+                if (now >= deadline) { MEM_W32(toptr, 0u); result = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
+                remaining = (uint32_t)(deadline - now);
+            }
+            sched_park_next_block(SR_PARK_PIPE, deadline, PIPE_PARK_DIRECT | (woke ? PIPE_PARK_WOKE : 0u));
+            timed_out = sched_wait_block(handle, remaining, toptr != 0u);
+        }
+        if (sched_wait_take_result(handle, &result)) {
+            /* On success msg_pipe_waiter_moved already wrote the time left at transfer. */
+            if (!result) toptr = 0u;
+            break;
+        }
+        p = msg_pipe_find(uid);
+        if (!p) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
+        if (timed_out) { if (toptr) MEM_W32(toptr, 0u); result = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
+    }
+    if (toptr && result != SCE_KERNEL_ERROR_WAIT_TIMEOUT) {
+        sched_vtime_refresh();
+        uint64_t now = sched_vtime_us();
+        MEM_W32(toptr, now < deadline ? (uint32_t)(deadline - now) : 0u);
+    }
+    if (sched_wait_finish(handle)) woke = 1;
+    return msg_pipe_answer(woke, result);
+}
+
 /* A zero-buffer pipe transfers bytes only between a call and the opposite wait queue. */
 static uint32_t msg_pipe_rendezvous(CpuState *s, MsgPipe *p, int is_send, int is_cb, int poll) {
     uint32_t uid = A0, buffer = A1, size = A2, mode = A3;
@@ -301,77 +374,30 @@ static uint32_t msg_pipe_rendezvous(CpuState *s, MsgPipe *p, int is_send, int is
     msg_pipe_direct(p, is_send, buffer, size, &progress, &woke);
     if (progress == size || (mode == 1u && progress)) {
         if (resultp) MEM_W32(resultp, progress);
-        if (woke) sched_preempt();
-        return 0u;
+        return msg_pipe_answer(woke, 0u);
     }
     if (poll) {
         /* An ASAP poll that found nobody writes its count of 0 beside the error: as PPSSPP v2.0 does
          * (sceKernelMsgPipe.cpp, buffer size 0), not measured. */
         if (resultp && mode == 1u) MEM_W32(resultp, progress);
-        if (woke) sched_preempt();
-        return is_send ? SCE_KERNEL_ERROR_MPP_FULL : SCE_KERNEL_ERROR_MPP_EMPTY;
+        return msg_pipe_answer(woke, is_send ? SCE_KERNEL_ERROR_MPP_FULL : SCE_KERNEL_ERROR_MPP_EMPTY);
     }
     /* Whatever ends the call from here on, the bytes that moved are reported. */
     if (resultp) MEM_W32(resultp, progress);
     uint64_t deadline = 0u;
     if (toptr) {
         uint32_t timeout = MEM_R32(toptr);
-        if (!timeout) { if (woke) sched_preempt(); return SCE_KERNEL_ERROR_WAIT_TIMEOUT; }
+        if (!timeout) return msg_pipe_answer(woke, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
         sched_vtime_refresh();
         deadline = sched_vtime_deadline_after(timeout);
     }
-    SrWaitHandle handle = sched_wait_begin(uid, deadline, is_cb, msg_pipe_detach_invocation);
-    if (!handle) { if (woke) sched_preempt(); return 0x80020190u; }
+    SrWaitHandle handle = sched_wait_begin(uid, deadline, is_cb, hle_msg_pipe_detach);
+    if (!handle) return msg_pipe_answer(woke, 0x80020190u);
     if (!msg_pipe_add_waiter(p, handle, is_send, size, mode, buffer, resultp, progress, toptr, deadline)) {
         (void)sched_wait_finish(handle);
-        if (woke) sched_preempt();
-        return 0x80020190u;
+        return msg_pipe_answer(woke, 0x80020190u);
     }
-    uint32_t result = 0u;
-    for (;;) {
-        if (sched_wait_take_result(handle, &result)) break;
-        if (is_cb && sr_thread_has_pending_callbacks(sched_current_uid())) {
-            sched_wait_callback(handle, 1);
-            sr_thread_dispatch_callbacks();
-            sched_wait_callback(handle, 0);
-            if (sched_wait_take_result(handle, &result)) break;
-            p = msg_pipe_find(uid);
-            if (!p) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
-        }
-        MsgPipeWaiter *self = msg_pipe_waiter_by_handle(p, handle);
-        if (!self) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
-        progress = self->progress;
-        msg_pipe_direct(p, is_send, buffer, size, &progress, &woke);
-        self = msg_pipe_waiter_by_handle(p, handle);
-        if (!self) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
-        self->progress = progress;
-        if (resultp) MEM_W32(resultp, progress);
-        if (progress == size || (mode == 1u && progress)) { result = 0u; break; }
-        uint32_t remaining = 0u;
-        if (toptr) {
-            sched_vtime_refresh();
-            uint64_t now = sched_vtime_us();
-            if (now >= deadline) { MEM_W32(toptr, 0u); result = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
-            remaining = (uint32_t)(deadline - now);
-        }
-        int timed_out = sched_wait_block(handle, remaining, toptr != 0u);
-        if (sched_wait_take_result(handle, &result)) {
-            /* On success msg_pipe_waiter_moved already wrote the time left at transfer. */
-            if (!result) toptr = 0u;
-            break;
-        }
-        p = msg_pipe_find(uid);
-        if (!p) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
-        if (timed_out) { if (toptr) MEM_W32(toptr, 0u); result = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
-    }
-    if (toptr && result != SCE_KERNEL_ERROR_WAIT_TIMEOUT) {
-        sched_vtime_refresh();
-        uint64_t now = sched_vtime_us();
-        MEM_W32(toptr, now < deadline ? (uint32_t)(deadline - now) : 0u);
-    }
-    if (sched_wait_finish(handle)) woke = 1;
-    if (woke) sched_preempt();
-    return result;
+    return msg_pipe_rendezvous_wait(s, handle, deadline, woke, is_send, is_cb, 0);
 }
 
 /* How many of `size` bytes a call on a buffered pipe can move now: with the buffer and the threads
@@ -478,8 +504,7 @@ static uint32_t h_TrySendMsgPipe(CpuState *s) {
     if (msg_pipe_trace_call(p->send_calls))
         fprintf(stderr, "MSGPIPE: send uid=0x%x thread=0x%x call=%u requested=%u transferred=%u queued=%u\n",
                 p->uid, sched_current_uid(), p->send_calls, A2, amount, p->count);
-    if (woke) sched_preempt();
-    return 0;
+    return msg_pipe_answer(woke, 0u);
 }
 
 static uint32_t h_TryReceiveMsgPipe(CpuState *s) {
@@ -528,8 +553,7 @@ static uint32_t h_TryReceiveMsgPipe(CpuState *s) {
     if (msg_pipe_trace_call(p->receive_calls))
         fprintf(stderr, "MSGPIPE: receive uid=0x%x thread=0x%x call=%u requested=%u transferred=%u queued=%u\n",
                 p->uid, sched_current_uid(), p->receive_calls, A2, amount, p->count);
-    if (woke) sched_preempt();
-    return 0;
+    return msg_pipe_answer(woke, 0u);
 }
 
 static int msg_pipe_waiter_waiting(const MsgPipeWaiter *waiter);
@@ -549,6 +573,92 @@ static int msg_pipe_waiting_ahead(const MsgPipe *p, int is_send, SrWaitHandle se
         if (p->waiters[i].is_send == is_send && msg_pipe_waiter_waiting(&p->waiters[i])) return 1;
     }
     return 0;
+}
+
+/* The wait of a call on a pipe with a buffer; `restored` as in msg_pipe_rendezvous_wait. */
+static uint32_t msg_pipe_wait(CpuState *s, SrWaitHandle waiter_scope, uint64_t end_time, int is_send,
+                              int is_cb, int restored) {
+    const uint32_t uid = A0, buffer = A1, size = A2, wait_mode = A3;
+    const uint32_t toptr = stack_arg(s, 1);
+    const uint32_t cur_thid = sched_current_uid();
+    MsgPipe *p = msg_pipe_find(uid);
+    int woke = 0;   /* set only on the way out, so a block has nothing of it to keep */
+    uint32_t result;
+    for (;;) {
+        int timed_out;
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            timed_out = sched_finish_parked_wait_block(toptr != 0u, words, &waiter_scope);
+            end_time = words[0];
+            restored = 0;
+        } else {
+            if (sched_wait_take_result(waiter_scope, &result)) break;
+            if (is_cb && sr_thread_has_pending_callbacks(cur_thid)) {
+                /* The preceding block has detached and captured its result before
+                 * recursive HLE can install an inner active scheduler wait. */
+                sched_wait_callback(waiter_scope, 1);
+                sr_thread_dispatch_callbacks();
+                sched_wait_callback(waiter_scope, 0);
+                /* Consume the parent's retained outcome before reconstructing an
+                 * object error; an unrelated child cannot own this result. */
+                if (sched_wait_take_result(waiter_scope, &result)) break;
+                p = msg_pipe_find(uid);
+                if (!p) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
+                continue;
+            }
+
+            uint32_t remaining = 0u;
+            if (toptr) {
+                sched_vtime_refresh();
+                uint64_t now = sched_vtime_us();
+                if (now >= end_time) {
+                    MEM_W32(toptr, 0u);
+                    result = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                    break;
+                }
+                remaining = (uint32_t)(end_time - now);
+            }
+
+            /* While this call ran callbacks it was not waiting, so nobody served it. Look at the
+             * pipe before it waits (again): what can move now needs no further call. It keeps its
+             * place, and the bytes it had already moved. */
+            MsgPipeWaiter *self = msg_pipe_waiter_by_handle(p, waiter_scope);
+            if (!self) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
+            if (!msg_pipe_waiting_ahead(p, is_send, waiter_scope)) {
+                const uint32_t amount = msg_pipe_movable(p, is_send, size - self->progress, wait_mode);
+                if (amount) {
+                    result = msg_pipe_transfer(p, is_send, buffer + self->progress, amount, &woke);
+                    if (result == 0u) (void)msg_pipe_waiter_moved(self, amount);
+                    (void)sched_wait_take_result(waiter_scope, &result);
+                    break;
+                }
+            }
+
+            sched_park_next_block(SR_PARK_PIPE, end_time, 0u);
+            timed_out = sched_wait_block(waiter_scope, remaining, toptr != 0u);
+        }
+        if (sched_wait_take_result(waiter_scope, &result)) break;
+        p = msg_pipe_find(uid);
+        if (!p) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
+
+        if (timed_out) {
+            if (toptr) MEM_W32(toptr, 0u);
+            result = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+            break;
+        }
+    }
+    /* A cancelled or deleted timed wait reports its remaining timeout, as the
+     * public PSPAutotests threads/msgpipe cancel and delete cases show
+     * (reference output, not measured here). */
+    if (toptr && (result == SCE_KERNEL_ERROR_WAIT_CANCEL ||
+                  result == SCE_KERNEL_ERROR_WAIT_DELETE)) {
+        sched_vtime_refresh();
+        uint64_t now = sched_vtime_us();
+        MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
+    }
+    /* All departures detach/reconsider through the same object hook. Only the
+     * normal syscall boundary may preempt; owner abandonment never does here. */
+    return msg_pipe_answer(sched_wait_finish(waiter_scope) || woke, result);
 }
 
 static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
@@ -589,8 +699,7 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
             uint32_t transfer_rc = msg_pipe_transfer(p, is_send, buffer, amount, &woke);
             if (transfer_rc != 0u) return transfer_rc;
             if (resultp) MEM_W32(resultp, amount);
-            if (woke) sched_preempt();
-            return 0u;
+            return msg_pipe_answer(woke, 0u);
         }
     }
     /* Other calls copy to or from this buffer while the thread waits, so it is checked here, as
@@ -599,93 +708,30 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
 
     uint64_t end_time = 0u;
-    int has_timeout = 0;
     if (toptr) {
         uint32_t timeout_us = MEM_R32(toptr);
         if (timeout_us == 0u) return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
         sched_vtime_refresh();
         end_time = sched_vtime_deadline_after((uint64_t)timeout_us);
-        has_timeout = 1;
     }
 
     uint32_t cur_thid = sched_current_uid();
     if (!cur_thid) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     SrWaitHandle waiter_scope = sched_wait_begin(uid, end_time, is_cb,
-                                                 msg_pipe_detach_invocation);
+                                                 hle_msg_pipe_detach);
     if (!waiter_scope) return 0x80020190u;
     if (!msg_pipe_add_waiter(p, waiter_scope, is_send, size, wait_mode, buffer, resultp, 0u, toptr, end_time)) {
-        if (sched_wait_finish(waiter_scope)) sched_preempt();
-        return 0x80020190u;
+        return msg_pipe_answer(sched_wait_finish(waiter_scope), 0x80020190u);
     }
 
-    uint32_t result;
-    for (;;) {
-        if (sched_wait_take_result(waiter_scope, &result)) break;
-        if (is_cb && sr_thread_has_pending_callbacks(cur_thid)) {
-            /* The preceding block has detached and captured its result before
-             * recursive HLE can install an inner active scheduler wait. */
-            sched_wait_callback(waiter_scope, 1);
-            sr_thread_dispatch_callbacks();
-            sched_wait_callback(waiter_scope, 0);
-            /* Consume the parent's retained outcome before reconstructing an
-             * object error; an unrelated child cannot own this result. */
-            if (sched_wait_take_result(waiter_scope, &result)) break;
-            p = msg_pipe_find(uid);
-            if (!p) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
-            continue;
-        }
+    return msg_pipe_wait(s, waiter_scope, end_time, is_send, is_cb, 0);
+}
 
-        uint32_t remaining = 0u;
-        if (has_timeout) {
-            sched_vtime_refresh();
-            uint64_t now = sched_vtime_us();
-            if (now >= end_time) {
-                MEM_W32(toptr, 0u);
-                result = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-                break;
-            }
-            remaining = (uint32_t)(end_time - now);
-        }
-
-        /* While this call ran callbacks it was not waiting, so nobody served it. Look at the
-         * pipe before it waits (again): what can move now needs no further call. It keeps its
-         * place, and the bytes it had already moved. */
-        MsgPipeWaiter *self = msg_pipe_waiter_by_handle(p, waiter_scope);
-        if (!self) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
-        if (!msg_pipe_waiting_ahead(p, is_send, waiter_scope)) {
-            const uint32_t amount = msg_pipe_movable(p, is_send, size - self->progress, wait_mode);
-            if (amount) {
-                result = msg_pipe_transfer(p, is_send, buffer + self->progress, amount, &woke);
-                if (result == 0u) (void)msg_pipe_waiter_moved(self, amount);
-                (void)sched_wait_take_result(waiter_scope, &result);
-                break;
-            }
-        }
-
-        int timed_out = sched_wait_block(waiter_scope, remaining, has_timeout);
-        if (sched_wait_take_result(waiter_scope, &result)) break;
-        p = msg_pipe_find(uid);
-        if (!p) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
-
-        if (timed_out) {
-            if (toptr) MEM_W32(toptr, 0u);
-            result = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-            break;
-        }
-    }
-    /* A cancelled or deleted timed wait reports its remaining timeout, as the
-     * public PSPAutotests threads/msgpipe cancel and delete cases show
-     * (reference output, not measured here). */
-    if (has_timeout && (result == SCE_KERNEL_ERROR_WAIT_CANCEL ||
-                        result == SCE_KERNEL_ERROR_WAIT_DELETE)) {
-        sched_vtime_refresh();
-        uint64_t now = sched_vtime_us();
-        MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
-    }
-    /* All departures detach/reconsider through the same object hook. Only the
-     * normal syscall boundary may preempt; owner abandonment never does here. */
-    if (sched_wait_finish(waiter_scope) || woke) sched_preempt();
-    return result;
+uint32_t hle_msg_pipe_restored(CpuState *s, int is_send, int is_cb) {
+    uint64_t words[SR_PARK_WORDS];
+    sched_parked_words(words);
+    return (words[1] & PIPE_PARK_DIRECT) ? msg_pipe_rendezvous_wait(s, 0u, 0u, 0, is_send, is_cb, 1)
+                                         : msg_pipe_wait(s, 0u, 0u, is_send, is_cb, 1);
 }
 
 static uint32_t h_SendMsgPipe(CpuState *s) {
@@ -765,7 +811,7 @@ static uint32_t h_CancelMsgPipe(CpuState *s) {
             if (msg_pipe_waiter_waiting(&p->waiters[i]))
                 (void)sched_wait_complete(p->waiters[i].invocation,
                                           SCE_KERNEL_ERROR_WAIT_CANCEL);
-        sched_preempt();
+        return sched_preempt_answer(0u);
     }
     return 0;
 }
@@ -925,7 +971,7 @@ static uint32_t mbx_dequeue(Mbx *m) {
 static uint32_t h_CreateMbx(CpuState *s) {
     /* a0=name, a1=attr, a2=option (PSPSDK SceKernelMbxOptParam, unused). */
     (void)A2;
-    char name[32];
+    char name[32] = {0};   /* as in h_CreateMsgPipe */
     name[0] = '\0';
     if (A0) {
         if (!guest_cstr(A0, name, sizeof(name))) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
@@ -946,7 +992,7 @@ static uint32_t h_DeleteMbx(CpuState *s) {
     mbx_release(m);
     if (waiters) {
         sched_wake_with_result(A0, SCE_KERNEL_ERROR_WAIT_DELETE);
-        sched_preempt();
+        return sched_preempt_answer(0u);
     }
     return 0;
 }
@@ -1034,8 +1080,7 @@ static uint32_t h_SendMbx(CpuState *s) {
         readied = handed = 1;
     }
     if (!handed) mbx_enqueue(m, msg);
-    if (readied) sched_preempt();
-    return 0;
+    return readied ? sched_preempt_answer(0u) : 0u;
 }
 
 static uint32_t h_PollMbx(CpuState *s) {
@@ -1047,6 +1092,114 @@ static uint32_t h_PollMbx(CpuState *s) {
     MEM_W32(pmsg, mbx_dequeue(m));
     return 0;
 }
+
+/* The wait of sceKernelReceiveMbx[CB] once the thread is queued. `restored`: a direct save state put the
+ * thread back inside the block, which has just ended. */
+static uint32_t mbx_wait(CpuState *s, uint64_t end_time, int is_cb, int restored) {
+    const uint32_t uid = A0, pmsg = A1, toptr = A2;
+    const uint32_t cur_thid = sched_current_uid();
+    Mbx *m;
+    for (;;) {
+        int timed_out = 0;
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            timed_out = sched_finish_parked_block(toptr != 0u, words);
+            end_time = words[0];
+            restored = 0;
+        } else {
+            if (is_cb && sr_thread_has_pending_callbacks(cur_thid)) {
+                sr_thread_dispatch_callbacks();
+                m = mbx_find(uid);
+                if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;
+                sched_vtime_refresh();
+                /* A message sent while the callbacks ran (by a callback, or by a thread that ran
+                 * while one blocked) is this receiver's: the sender found it not blocked and passed
+                 * its wake on. Take it now rather than block with a message queued. */
+                if (m->nmsgs > 0) {
+                    mbx_remove_waiter(m, cur_thid);
+                    MEM_W32(pmsg, mbx_dequeue(m));
+                    if (toptr) {
+                        uint64_t now_us = sched_vtime_us();
+                        MEM_W32(toptr, now_us < end_time ? (uint32_t)(end_time - now_us) : 0u);
+                    }
+                    return 0;
+                }
+                /* A sender may have taken this receiver off the queue meanwhile: it waits again
+                 * at the head, keeping its turn. So may a ReceiveMbx one of the callbacks made on
+                 * this mailbox, which waited on this thread's entry with its own packet address:
+                 * this call's address goes back on. */
+                uint32_t stop = mbx_add_waiter(m, cur_thid, pmsg, 1);
+                if (stop) return stop;
+                continue;
+            }
+
+            sched_set_current_wait_kind(5); /* PSP waitType 5 = mailbox */
+
+            uint32_t remaining = 0u;
+            if (toptr) {
+                sched_vtime_refresh();
+                uint64_t now = sched_vtime_us();
+                if (now >= end_time) {
+                    m = mbx_find(uid);
+                    if (m) mbx_remove_waiter(m, cur_thid);
+                    MEM_W32(toptr, 0u);
+                    return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                }
+                remaining = (uint32_t)(end_time - now);
+            }
+            if (is_cb) sched_set_current_cb_wait(1);
+            sched_park_next_block(SR_PARK_MBX, end_time, 0u);
+            if (toptr) timed_out = sched_block_on_timeout(uid, remaining);
+            else sched_block_on(uid);
+        }
+        if (is_cb) sched_set_current_cb_wait(0);
+
+        /* Result 0 is SendMbx's handoff: the packet is already at pmsg (h_SendMbx). */
+        uint32_t woken = 0;
+        if (sched_take_wake_result(&woken)) {
+            m = mbx_find(uid);
+            if (m) mbx_remove_waiter(m, cur_thid);
+            if (toptr && (woken == 0u || woken == SCE_KERNEL_ERROR_WAIT_DELETE)) {
+                /* PSP-measured 2026-10-15 (PSP-3000, 6.61): a timed waiter woken by DeleteMbx
+                 * rewrites its timeout word to the remaining time (499950 of 500000 us).
+                 * Result 0 is SendMbx's handoff (h_SendMbx): the sender stored the packet at
+                 * pmsg and took this receiver off the queue, and the time left is written as
+                 * it is below when a receiver takes a queued message itself. The other wake
+                 * results (cancel, release) are not measured for this word and leave it
+                 * unchanged. */
+                sched_vtime_refresh();
+                uint64_t now_us = sched_vtime_us();
+                MEM_W32(toptr, now_us < end_time ? (uint32_t)(end_time - now_us) : 0u);
+            }
+            return woken;
+        }
+
+        m = mbx_find(uid);
+        if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;
+
+        if (m->nmsgs > 0) {
+            mbx_remove_waiter(m, cur_thid);
+            MEM_W32(pmsg, mbx_dequeue(m));
+            if (toptr) {
+                sched_vtime_refresh();
+                uint64_t now = sched_vtime_us();
+                MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
+            }
+            return 0;
+        }
+
+        if (timed_out) {
+            mbx_remove_waiter(m, cur_thid);
+            MEM_W32(toptr, 0u);
+            return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+        }
+        /* Spurious wake: requeue at head so FIFO order is preserved. */
+        mbx_remove_waiter(m, cur_thid);
+        const uint32_t stop = mbx_add_waiter(m, cur_thid, pmsg, 1);
+        if (stop) return stop;
+    }
+}
+uint32_t hle_mbx_wait_restored(CpuState *s, int is_cb) { return mbx_wait(s, 0u, is_cb, 1); }
 
 static uint32_t receive_mbx_common(CpuState *s, int is_cb) {
     const uint32_t refused = hle_wait_refused();
@@ -1062,7 +1215,6 @@ static uint32_t receive_mbx_common(CpuState *s, int is_cb) {
     }
 
     uint64_t end_time = 0;
-    int has_timeout = 0;
     if (toptr) {
         if (!sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
         uint32_t usec = MEM_R32(toptr);
@@ -1072,7 +1224,6 @@ static uint32_t receive_mbx_common(CpuState *s, int is_cb) {
         }
         sched_vtime_refresh();
         end_time = sched_vtime_deadline_after((uint64_t)usec);
-        has_timeout = 1;
     }
 
     uint32_t cur_thid = sched_current_uid();
@@ -1081,122 +1232,7 @@ static uint32_t receive_mbx_common(CpuState *s, int is_cb) {
         uint32_t stop = mbx_add_waiter(m, cur_thid, pmsg, 0);
         if (stop) return stop;
     }
-
-    for (;;) {
-        if (is_cb && sr_thread_has_pending_callbacks(cur_thid)) {
-            sr_thread_dispatch_callbacks();
-            m = mbx_find(uid);
-            if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;
-            sched_vtime_refresh();
-            /* A message sent while the callbacks ran (by a callback, or by a thread that ran
-             * while one blocked) is this receiver's: the sender found it not blocked and passed
-             * its wake on. Take it now rather than block with a message queued. */
-            if (m->nmsgs > 0) {
-                mbx_remove_waiter(m, cur_thid);
-                MEM_W32(pmsg, mbx_dequeue(m));
-                if (has_timeout) {
-                    uint64_t now_us = sched_vtime_us();
-                    MEM_W32(toptr, now_us < end_time ? (uint32_t)(end_time - now_us) : 0u);
-                }
-                return 0;
-            }
-            /* A sender may have taken this receiver off the queue meanwhile: it waits again
-             * at the head, keeping its turn. So may a ReceiveMbx one of the callbacks made on
-             * this mailbox, which waited on this thread's entry with its own packet address:
-             * this call's address goes back on. */
-            uint32_t stop = mbx_add_waiter(m, cur_thid, pmsg, 1);
-            if (stop) return stop;
-            continue;
-        }
-
-        sched_set_current_wait_kind(5); /* PSP waitType 5 = mailbox */
-
-        if (has_timeout) {
-            sched_vtime_refresh();
-            uint64_t now = sched_vtime_us();
-            if (now >= end_time) {
-                m = mbx_find(uid);
-                if (m) mbx_remove_waiter(m, cur_thid);
-                MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-            }
-            uint32_t remaining = (uint32_t)(end_time - now);
-            if (is_cb) sched_set_current_cb_wait(1);
-            int timed_out = sched_block_on_timeout(uid, remaining);
-            if (is_cb) sched_set_current_cb_wait(0);
-
-            uint32_t woken = 0;
-            if (sched_take_wake_result(&woken)) {
-                m = mbx_find(uid);
-                if (m) mbx_remove_waiter(m, cur_thid);
-                if (woken == 0u || woken == SCE_KERNEL_ERROR_WAIT_DELETE) {
-                    /* PSP-measured 2026-10-15 (PSP-3000, 6.61): a timed waiter woken by DeleteMbx
-                     * rewrites its timeout word to the remaining time (499950 of 500000 us).
-                     * Result 0 is SendMbx's handoff (h_SendMbx): the sender stored the packet at
-                     * pmsg and took this receiver off the queue, and the time left is written as
-                     * it is below when a receiver takes a queued message itself. The other wake
-                     * results (cancel, release) are not measured for this word and leave it
-                     * unchanged. */
-                    sched_vtime_refresh();
-                    uint64_t now_us = sched_vtime_us();
-                    MEM_W32(toptr, now_us < end_time ? (uint32_t)(end_time - now_us) : 0u);
-                }
-                return woken;
-            }
-
-            m = mbx_find(uid);
-            if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;
-
-            if (m->nmsgs > 0) {
-                mbx_remove_waiter(m, cur_thid);
-                MEM_W32(pmsg, mbx_dequeue(m));
-                sched_vtime_refresh();
-                now = sched_vtime_us();
-                uint32_t rem = (now < end_time) ? (uint32_t)(end_time - now) : 0u;
-                MEM_W32(toptr, rem);
-                return 0;
-            }
-
-            if (timed_out) {
-                mbx_remove_waiter(m, cur_thid);
-                MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-            }
-            /* Spurious wake: requeue at head so FIFO order is preserved. */
-            mbx_remove_waiter(m, cur_thid);
-            {
-                uint32_t stop = mbx_add_waiter(m, cur_thid, pmsg, 1);
-                if (stop) return stop;
-            }
-        } else {
-            if (is_cb) sched_set_current_cb_wait(1);
-            sched_block_on(uid);
-            if (is_cb) sched_set_current_cb_wait(0);
-
-            /* Result 0 is SendMbx's handoff: the packet is already at pmsg (h_SendMbx). */
-            uint32_t woken = 0;
-            if (sched_take_wake_result(&woken)) {
-                m = mbx_find(uid);
-                if (m) mbx_remove_waiter(m, cur_thid);
-                return woken;
-            }
-
-            m = mbx_find(uid);
-            if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;
-
-            if (m->nmsgs > 0) {
-                mbx_remove_waiter(m, cur_thid);
-                MEM_W32(pmsg, mbx_dequeue(m));
-                return 0;
-            }
-
-            mbx_remove_waiter(m, cur_thid);
-            {
-                uint32_t stop = mbx_add_waiter(m, cur_thid, pmsg, 1);
-                if (stop) return stop;
-            }
-        }
-    }
+    return mbx_wait(s, end_time, is_cb, 0);
 }
 
 static uint32_t h_ReceiveMbx(CpuState *s) { return receive_mbx_common(s, 0); }
@@ -1212,7 +1248,7 @@ static uint32_t h_CancelReceiveMbx(CpuState *s) {
     if (nump) MEM_W32(nump, (uint32_t)waiters);
     if (waiters) {
         sched_wake_with_result(A0, SCE_KERNEL_ERROR_WAIT_CANCEL);
-        sched_preempt();
+        return sched_preempt_answer(0u);
     }
     return 0;
 }
@@ -1316,7 +1352,7 @@ static uint32_t h_DeleteSema(CpuState *s) {
     m->used = 0;
     if (waiters) {
         sched_wake_with_result(A0, 0x800201b5u);
-        sched_preempt();
+        return sched_preempt_answer(0u);
     }
     return 0;
 }
@@ -1468,8 +1504,7 @@ void sr_hle_sema_release_thread(uint32_t thread_uid) {
 }
 /* The caller's own wait ended with an error: the same, from its call. */
 static uint32_t sema_wait_left(uint32_t sema, uint32_t result) {
-    if (sema_serve_head(sema)) sched_preempt();
-    return result;
+    return sema_serve_head(sema) ? sched_preempt_answer(result) : result;
 }
 
 /* Entry contract shared by sceKernelWaitSema and sceKernelWaitSemaCB.
@@ -1576,6 +1611,98 @@ static uint32_t sema_wait_gone(uint32_t uid, const char *call) {
     return SCE_KERNEL_ERROR_WAIT_DELETE;
 }
 
+/* What sceKernelWaitSema[CB] keeps over a block beside its arguments, which are in the thread's
+ * registers. A direct save state holds it with the thread (sema_wait_park). */
+typedef struct {
+    uint64_t end;    /* the deadline of a timed wait */
+    uint64_t asked;  /* the end the caller asked for, which the time left counts to; SR_WAIT_TIMING moves `end` */
+    uint64_t order;  /* its place in the queue: 0 before its first block (sema_waiter_begin) */
+    int blocked;     /* a timed wait has blocked once: `end` is set, and the time left is written back */
+} SemaWait;
+static void sema_wait_park(const SemaWait *w) {
+    sched_park_next_block(SR_PARK_SEMA, w->end, w->order << 1 | (uint64_t)(w->blocked != 0));
+    sched_park_next_third(w->asked);
+}
+/* The block of a restored wait has ended: what it kept, and whether its time was up. */
+static int sema_wait_unpark(SemaWait *w, uint32_t toptr) {
+    uint64_t words[SR_PARK_WORDS];
+    const int timed_out = sched_finish_parked_block(toptr != 0u, words);
+    *w = (SemaWait){.end = words[0], .asked = words[2], .order = words[1] >> 1, .blocked = (int)(words[1] & 1u)};
+    return timed_out;
+}
+
+/* The wait of sceKernelWaitSema once its arguments are checked. `restored`: a direct save state put
+ * the thread back inside the block, which has just ended. */
+static uint32_t sema_wait(CpuState *s, SemaWait w, int restored) {
+    const uint32_t uid = A0, toptr = A2;
+    const int need = (int)A1;
+    Sync *m = sync_find(uid, SYNC_KIND_SEMA);
+    /* The deadline is fixed by the first block; a wake that finds the count taken
+     * by another thread re-waits only for what is left, and a released waiter that
+     * resumes after the deadline times out instead of starting a fresh full wait.
+     * With SR_WAIT_TIMING the fitted timeout also bounds signal eligibility
+     * (project choice, unmeasured). Report time left on the original request. */
+    while (restored || m->count < need || sema_waiting_ahead(m, w.order)) {
+        int timed_out = 0;
+        if (restored) {
+            timed_out = sema_wait_unpark(&w, toptr);
+            restored = 0;
+        } else {
+            uint32_t usec = 0u;
+            /* Measured (PSP-B3-01): ReferThreadStatus reports sema waits as
+             * waitType 3 with waitId = the semaphore UID. */
+            sched_set_current_wait_kind(3);
+            if (toptr) {
+                usec = MEM_R32(toptr);
+                sched_vtime_refresh();
+                if (!w.blocked) {
+                    w.asked = sched_vtime_deadline_after((uint64_t)usec);
+                    const uint64_t length = wait_timing_timeout_us(usec);
+                    usec = length > UINT32_MAX ? UINT32_MAX : (uint32_t)length;
+                    w.end = sched_vtime_deadline_after((uint64_t)usec);
+                    w.blocked = 1;
+                } else {
+                    uint64_t now = sched_vtime_us();
+                    usec = now >= w.end ? 0u : (uint32_t)(w.end - now);
+                    if (usec == 0u) {
+                        MEM_W32(toptr, 0u);
+                        return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+                    }
+                }
+            }
+            sema_waiter_begin(uid, need, &w.order, SEMA_WAITER_WAITING);
+            sema_wait_park(&w);
+            if (toptr) timed_out = sched_block_on_timeout(uid, usec);
+            else sched_block_on(uid);
+        }
+        sema_waiter_end(w.order);
+        if (timed_out) {
+            /* Measured (PSP-B2-01): an expired timed wait writes the
+             * remaining time (0 at the deadline) to *timeout and answers
+             * WAIT_TIMEOUT. */
+            MEM_W32(toptr, 0u);
+            return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+        }
+        /* Measured (PSP-B2-01): a cancelled/deleted/released wait answers
+         * its wake result instead of resuming into a satisfied count. A
+         * SignalSema that released this waiter already took its count
+         * (sema_hand_over) and answers 0 the same way. */
+        {
+            uint32_t woken = 0;
+            if (sched_take_wake_result(&woken)) {
+                if (woken == 0u) sema_write_timeout_left(toptr, w.blocked, w.asked);
+                return woken ? sema_wait_left(uid, woken) : 0u;
+            }
+        }
+        /* Gone without a wake result: sema_wait_gone above (PPSSPP-derived). */
+        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSema");
+    }
+    m->count -= need;
+    sema_write_timeout_left(toptr, w.blocked, w.asked);
+    return 0;
+}
+
+/* PPSSPP-derived, not PSP-measured: what the wait answers when the semaphore is gone (sema_wait_gone). */
 static uint32_t h_WaitSema(CpuState *s) {
     /* a0=semaid, a1=signal, a2=timeout ptr (0=infinite, else *a2 = microseconds). */
     uint32_t uid = A0; int need = (int)A1; uint32_t toptr = A2;
@@ -1587,69 +1714,80 @@ static uint32_t h_WaitSema(CpuState *s) {
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (hle_log_on())
         fprintf(stderr, "HLE: WaitSema uid=0x%x count=%d need=%d (from 0x%x)\n", uid, m->count, need, sched_current_uid());
-    /* The deadline is fixed by the first block; a wake that finds the count taken
-     * by another thread re-waits only for what is left, and a released waiter that
-     * resumes after the deadline times out instead of starting a fresh full wait.
-     * With SR_WAIT_TIMING the fitted timeout also bounds signal eligibility
-     * (project choice, unmeasured). Report time left on the original request. */
-    uint64_t wait_end = 0, asked_end = 0;
-    int wait_end_set = 0;
-    uint64_t order = 0;
-    while (m->count < need || sema_waiting_ahead(m, order)) {
-        /* Measured (PSP-B3-01): ReferThreadStatus reports sema waits as
-         * waitType 3 with waitId = the semaphore UID. */
-        sched_set_current_wait_kind(3);
-        if (toptr) {
-            uint32_t usec = MEM_R32(toptr);
-            if (!wait_end_set) {
+    return sema_wait(s, (SemaWait){0}, 0);
+}
+
+/* The wait of sceKernelWaitSemaCB, as sema_wait. */
+static uint32_t sema_wait_cb(CpuState *s, SemaWait w, int restored) {
+    const uint32_t uid = A0, toptr = A2;
+    const int need = (int)A1;
+    Sync *m = sync_find(uid, SYNC_KIND_SEMA);
+    /* A callback that ended a block runs before the count is taken, also when the count came
+     * after it: tests/threads/callbacks/combos.expected, "Notify, then signal" (PSP-recorded). */
+    while (restored || sr_thread_has_pending_callbacks(sched_current_uid()) || m->count < need ||
+           sema_waiting_ahead(m, w.order)) {
+        int timed_out = 0;
+        if (restored) {
+            timed_out = sema_wait_unpark(&w, toptr);
+            restored = 0;
+        } else {
+            uint32_t remaining = 0u;
+            if (sr_thread_has_pending_callbacks(sched_current_uid())) {
+                /* If the thread ends in a callback, the threads queued behind this call are served
+                 * (sr_hle_sema_release_thread). */
+                if (w.order) sema_waiter_begin(uid, need, &w.order, SEMA_WAITER_IN_CALLBACKS);
+                sr_thread_dispatch_callbacks();
+                if (w.order) sema_waiter_end(w.order);
+                m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
                 sched_vtime_refresh();
-                asked_end = sched_vtime_deadline_after((uint64_t)usec);
-                const uint64_t length = wait_timing_timeout_us(usec);
-                usec = length > UINT32_MAX ? UINT32_MAX : (uint32_t)length;
-                wait_end = sched_vtime_deadline_after((uint64_t)usec);
-                wait_end_set = 1;
-            } else {
+                continue;
+            }
+            if (toptr) {
                 sched_vtime_refresh();
-                uint64_t now = sched_vtime_us();
-                usec = now >= wait_end ? 0u : (uint32_t)(wait_end - now);
-                if (usec == 0u) {
+                if (sched_vtime_us() >= w.end) {
+                    /* Measured (PSP-B2-01): the expired wait reports its
+                     * remaining timeout (0), it does not leave the caller's word. */
                     MEM_W32(toptr, 0u);
                     return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
                 }
+                remaining = (uint32_t)(w.end - sched_vtime_us());
+                MEM_W32(toptr, remaining);
+                w.blocked = 1;
             }
-            sema_waiter_begin(uid, need, &order, SEMA_WAITER_WAITING);
-            const int timed_out = sched_block_on_timeout(uid, usec);
-            sema_waiter_end(order);
-            if (timed_out) {
-                /* Measured (PSP-B2-01): an expired timed wait writes the
-                 * remaining time (0 at the deadline) to *timeout and answers
-                 * WAIT_TIMEOUT. */
-                MEM_W32(toptr, 0u);
-                return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
-            }
-        } else {
-            sema_waiter_begin(uid, need, &order, SEMA_WAITER_WAITING);
-            sched_block_on(uid);
-            sema_waiter_end(order);
+            sched_set_current_cb_wait(1);
+            /* Measured (PSP-B3-01): sema CB waits report waitType 3. */
+            sched_set_current_wait_kind(3);
+            sema_waiter_begin(uid, need, &w.order, SEMA_WAITER_WAITING);
+            sema_wait_park(&w);
+            if (toptr) timed_out = sched_block_on_timeout(uid, remaining);
+            else sched_block_on(uid);
+        }
+        sema_waiter_end(w.order);
+        sched_set_current_cb_wait(0);
+        if (timed_out) {
+            /* Measured (PSP-B2-01): same remaining-0 contract after
+             * a real timed block. */
+            MEM_W32(toptr, 0u);
+            return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
         }
         /* Measured (PSP-B2-01): a cancelled/deleted/released wait answers
-         * its wake result instead of resuming into a satisfied count. A
-         * SignalSema that released this waiter already took its count
-         * (sema_hand_over) and answers 0 the same way. */
+         * its wake result instead of resuming into a satisfied count; a
+         * SignalSema hand-over (sema_hand_over) answers 0 the same way. */
         {
             uint32_t woken = 0;
             if (sched_take_wake_result(&woken)) {
-                if (woken == 0u) sema_write_timeout_left(toptr, wait_end_set, asked_end);
+                if (woken == 0u) sema_write_timeout_left(toptr, w.blocked, w.end);
                 return woken ? sema_wait_left(uid, woken) : 0u;
             }
         }
-        /* Gone without a wake result: sema_wait_gone above (PPSSPP-derived). */
-        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSema");
+        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
+        sched_vtime_refresh();
     }
     m->count -= need;
-    sema_write_timeout_left(toptr, wait_end_set, asked_end);
+    sema_write_timeout_left(toptr, w.blocked, w.end);
     return 0;
 }
+
 static uint32_t h_WaitSemaCB(CpuState *s) {
     uint32_t uid = A0; int need = (int)A1; uint32_t toptr = A2;
     Sync *m = NULL;
@@ -1660,12 +1798,9 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (hle_log_on())
         fprintf(stderr, "HLE: WaitSemaCB uid=0x%x count=%d need=%d (from 0x%x)\n", uid, m->count, need, sched_current_uid());
-
     sched_vtime_refresh();
-    uint64_t start = sched_vtime_us();
-    uint64_t end = start + (toptr ? MEM_R32(toptr) : 0);
-    int blocked = 0;
-    uint64_t order = 0;
+    const uint64_t end = sched_vtime_us() + (toptr ? MEM_R32(toptr) : 0u);
+    const SemaWait w = {.end = end, .asked = end};
 
     /* A pending callback runs first even when the count is there already: pspautotests
      * tests/threads/callbacks/afterwait.expected, "sceKernelWaitSemaCB (available)"
@@ -1673,73 +1808,17 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
     if (sr_thread_has_pending_callbacks(sched_current_uid())) {
         sr_thread_dispatch_callbacks();
         m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
-        if ((m->count < need || sema_waiting_ahead(m, order)) && !sched_wait_permitted())
+        if ((m->count < need || sema_waiting_ahead(m, 0u)) && !sched_wait_permitted())
             return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
         sched_vtime_refresh();
     }
-    /* A callback that ended a block runs before the count is taken, also when the count came
-     * after it: tests/threads/callbacks/combos.expected, "Notify, then signal" (PSP-recorded). */
-    while (sr_thread_has_pending_callbacks(sched_current_uid()) || m->count < need ||
-           sema_waiting_ahead(m, order)) {
-        if (sr_thread_has_pending_callbacks(sched_current_uid())) {
-            /* If the thread ends in a callback, the threads queued behind this call are served
-             * (sr_hle_sema_release_thread). */
-            if (order) sema_waiter_begin(uid, need, &order, SEMA_WAITER_IN_CALLBACKS);
-            sr_thread_dispatch_callbacks();
-            if (order) sema_waiter_end(order);
-            m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
-            sched_vtime_refresh();
-            continue;
-        }
-        if (toptr) {
-            sched_vtime_refresh();
-            if (sched_vtime_us() >= end) {
-                /* Measured (PSP-B2-01): the expired wait reports its
-                 * remaining timeout (0), it does not leave the caller's word. */
-                MEM_W32(toptr, 0u);
-                return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
-            }
-            uint32_t remaining = (uint32_t)(end - sched_vtime_us());
-            MEM_W32(toptr, remaining);
-            sched_set_current_cb_wait(1);
-            /* Measured (PSP-B3-01): sema CB waits report waitType 3. */
-            sched_set_current_wait_kind(3);
-            sema_waiter_begin(uid, need, &order, SEMA_WAITER_WAITING);
-            blocked = 1;
-            int timed_out = sched_block_on_timeout(uid, remaining);
-            sema_waiter_end(order);
-            sched_set_current_cb_wait(0);
-            if (timed_out) {
-                /* Measured (PSP-B2-01): same remaining-0 contract after
-                 * a real timed block. */
-                MEM_W32(toptr, 0u);
-                return sema_wait_left(uid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
-            }
-        } else {
-            sched_set_current_cb_wait(1);
-            sched_set_current_wait_kind(3);
-            sema_waiter_begin(uid, need, &order, SEMA_WAITER_WAITING);
-            sched_block_on(uid);
-            sema_waiter_end(order);
-            sched_set_current_cb_wait(0);
-        }
-        /* Measured (PSP-B2-01): a cancelled/deleted/released wait answers
-         * its wake result instead of resuming into a satisfied count; a
-         * SignalSema hand-over (sema_hand_over) answers 0 the same way. */
-        {
-            uint32_t woken = 0;
-            if (sched_take_wake_result(&woken)) {
-                if (woken == 0u) sema_write_timeout_left(toptr, blocked, end);
-                return woken ? sema_wait_left(uid, woken) : 0u;
-            }
-        }
-        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
-        sched_vtime_refresh();
-    }
-    m->count -= need;
-    sema_write_timeout_left(toptr, blocked, end);
-    return 0;
+    return sema_wait_cb(s, w, 0);
 }
+
+uint32_t hle_sema_wait_restored(CpuState *s, int is_cb) {
+    return is_cb ? sema_wait_cb(s, (SemaWait){0}, 1) : sema_wait(s, (SemaWait){0}, 1);
+}
+
 static uint32_t h_SignalSema(CpuState *s) {
     /* Measured (PSP-B1-01): unknown or deleted semaphore id is
      * UNKNOWN_SEMID, replacing the generic 0x80020000 seam. */
@@ -1755,8 +1834,7 @@ static uint32_t h_SignalSema(CpuState *s) {
      * above the maximum; with none left, each has taken at least 1. */
     if (new_count - sema_live_waiters(m->uid) > m->maxc) return 0x800201aeu;
     (void)sema_hand_over(m, new_count, 0);
-    sched_preempt();    /* a woken higher-priority waiter runs immediately */
-    return 0;
+    return sched_preempt_answer(0u);    /* a woken higher-priority waiter runs immediately */
 }
 /* Unchanged behavior: the two literals below are now the same named constants the
  * blocking forms use, so the family cannot drift to two different spellings of
@@ -2031,8 +2109,7 @@ static uint32_t h_DeleteLwMutex(CpuState *s) {
     MEM_W32(wa + LWMUTEX_UID, LWMUTEX_DELETED_WORD);
     /* pspautotests tests/threads/lwmutex/delete.expected "Delete same" (PSP-recorded):
      * a released waiter of higher priority runs before the delete returns. */
-    if (waiters) sched_preempt();
-    return 0;
+    return waiters ? sched_preempt_answer(0u) : 0u;
 }
 
 /* SceKernelLwMutexInfo (64 bytes): public reference pspthreadman.h and PPSSPP
@@ -2113,27 +2190,37 @@ enum {
     LWMUTEX_OVERFLOW,        /* a self-held recursive level would pass INT_MAX */
 };
 static int lwmutex_acquire_timeout(uint32_t wa, int count, int blocking, uint32_t toptr,
-                                   uint32_t *wake_out, int is_cb);
+                                   uint32_t *wake_out, int is_cb, int restored);
 static int lwmutex_acquire(uint32_t wa, int count, int blocking) {
-    return lwmutex_acquire_timeout(wa, count, blocking, 0u, NULL, 0);
+    return lwmutex_acquire_timeout(wa, count, blocking, 0u, NULL, 0, 0);
 }
 /* is_cb: LockLwMutexCB. Its wait runs the thread's callbacks: those pending when it would
  * block run first, and a callback notified while it waits ends the block, runs, and the lock
- * is tried again. */
+ * is tried again.
+ * restored: a direct save state put the thread back inside the block, which has just ended. */
 static int lwmutex_acquire_timeout(uint32_t wa, int count, int blocking, uint32_t toptr,
-                                   uint32_t *wake_out, int is_cb) {
+                                   uint32_t *wake_out, int is_cb, int restored) {
     uint32_t cur = sched_current_uid();
     uint64_t end = 0;
-    int has_timeout = 0;
-    if (blocking && toptr) {
+    const int has_timeout = blocking && toptr;
+    if (has_timeout && !restored) {
         if (!sr_guest_span_writable(toptr, 4)) return LWMUTEX_GONE;
         uint32_t usec = MEM_R32(toptr);
         if (usec == 0) return LWMUTEX_TIMEOUT;
         sched_vtime_refresh();
         end = sched_vtime_deadline_after((uint64_t)usec);
-        has_timeout = 1;
     }
     for (;;) {
+        uint32_t uid;
+        int timed_out = 0;
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            timed_out = sched_finish_parked_block(has_timeout, words);
+            end = words[0];
+            uid = (uint32_t)words[1];
+            restored = 0;
+            goto block_ended;
+        }
         if (!sync_find(MEM_R32(wa + LWMUTEX_UID), SYNC_KIND_LWMUTEX)) return LWMUTEX_GONE;
         int level = (int)MEM_R32(wa + LWMUTEX_LOCK_LEVEL);
         uint32_t owner = MEM_R32(wa + LWMUTEX_LOCK_THREAD);
@@ -2172,12 +2259,11 @@ static int lwmutex_acquire_timeout(uint32_t wa, int count, int blocking, uint32_
                 fprintf(stderr, "LWMUTEX_CONTENDED n=%lu wa=0x%08x owner=0x%x waiter=0x%x level=%d\n",
                         blocks, wa, owner, cur, level);
         }
-        uint32_t uid = MEM_R32(wa + LWMUTEX_UID);
+        uid = MEM_R32(wa + LWMUTEX_UID);
         lww_enqueue(uid, wa, cur, count);
         /* Measured (PSP-B3-01): LwMutex waits report waitType 13 with
          * waitId = the workarea's uid. */
         sched_set_current_wait_kind(13);
-        int timed_out = 0;
         if (is_cb) sched_set_current_cb_wait(1);
         if (has_timeout) {
             sched_vtime_refresh();
@@ -2187,11 +2273,14 @@ static int lwmutex_acquire_timeout(uint32_t wa, int count, int blocking, uint32_
             } else {
                 uint32_t remaining = (uint32_t)(end - now);
                 MEM_W32(toptr, remaining);
+                sched_park_next_block(SR_PARK_LWMUTEX, end, uid);
                 timed_out = sched_block_on_timeout(uid, remaining);
             }
         } else {
+            sched_park_next_block(SR_PARK_LWMUTEX, end, uid);
             sched_block_on(uid);
         }
+block_ended:
         if (is_cb) sched_set_current_cb_wait(0);
         lww_finish(cur);
         if (!sync_find(uid, SYNC_KIND_LWMUTEX)) return LWMUTEX_GONE;
@@ -2223,6 +2312,25 @@ static int lwmutex_acquire_timeout(uint32_t wa, int count, int blocking, uint32_
     }
 }
 
+static uint32_t lwmutex_lock_wait(CpuState *s, int is_cb, int restored) {
+    const uint32_t wa = A0, toptr = A2;
+    const int count = (int)A1;
+    uint32_t woken = 0;
+    int rc = lwmutex_acquire_timeout(wa, count, 1, toptr, &woken, is_cb, restored);
+    switch (rc) {
+    case LWMUTEX_TAKEN: return 0u;
+    case LWMUTEX_NOT_RECURSIVE: return SCE_KERNEL_ERROR_LWMUTEX_RECURSIVE_NOT_ALLOWED;
+    case LWMUTEX_TIMEOUT: return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+    case LWMUTEX_WAKE_RESULT: return woken;
+    /* lock.expected "Lock 1 => INT_MAX (recursive)" and "Lock INT_MAX => INT_MAX
+     * (recursive)": 0x800201CD (LOCK_OVERFLOW), the level unchanged; it never wraps
+     * negative, where no Unlock could release it. */
+    case LWMUTEX_OVERFLOW: return 0x800201cdu;
+    default: return 0x800201b5u;   /* WAIT_DELETE */
+    }
+}
+uint32_t hle_lwmutex_wait_restored(CpuState *s, int is_cb) { return lwmutex_lock_wait(s, is_cb, 1); }
+
 static uint32_t h_lwmutex_lock_common(CpuState *s, int is_cb) {
     /* a0=workarea, a1=lockCount, a2=timeout ptr. */
     uint32_t wa = A0;
@@ -2240,19 +2348,7 @@ static uint32_t h_lwmutex_lock_common(CpuState *s, int is_cb) {
         return 0x800201bdu;   /* ILLEGAL_COUNT */
     uint32_t toptr = A2;
     if (toptr && !sr_guest_span_writable(toptr, 4)) return 0x80000103u;
-    uint32_t woken = 0;
-    int rc = lwmutex_acquire_timeout(wa, count, 1, toptr, &woken, is_cb);
-    switch (rc) {
-    case LWMUTEX_TAKEN: return 0u;
-    case LWMUTEX_NOT_RECURSIVE: return SCE_KERNEL_ERROR_LWMUTEX_RECURSIVE_NOT_ALLOWED;
-    case LWMUTEX_TIMEOUT: return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-    case LWMUTEX_WAKE_RESULT: return woken;
-    /* lock.expected "Lock 1 => INT_MAX (recursive)" and "Lock INT_MAX => INT_MAX
-     * (recursive)": 0x800201CD (LOCK_OVERFLOW), the level unchanged; it never wraps
-     * negative, where no Unlock could release it. */
-    case LWMUTEX_OVERFLOW: return 0x800201cdu;
-    default: return 0x800201b5u;   /* WAIT_DELETE */
-    }
+    return lwmutex_lock_wait(s, is_cb, 0);
 }
 
 static uint32_t h_LockLwMutex(CpuState *s) {
@@ -2341,11 +2437,11 @@ static uint32_t h_UnlockLwMutex(CpuState *s) {
             MEM_W32(wa + LWMUTEX_LOCK_LEVEL, (uint32_t)next_count);
             MEM_W32(wa + LWMUTEX_LOCK_THREAD, next_thread);
             sched_wake_one_object_waiter(muid, next_thread);
-            sched_preempt();
+            return sched_preempt_answer(0u);
         } else {
             MEM_W32(wa + LWMUTEX_LOCK_THREAD, 0u);
             sched_wake(muid);
-            sched_preempt();
+            return sched_preempt_answer(0u);
         }
     }
     return 0;
@@ -2387,7 +2483,7 @@ static uint32_t h_CancelSema(CpuState *s) {
      * misattributed to the next waiter). */
     if (waiters) {
         sched_wake_with_result(A0, SCE_KERNEL_ERROR_WAIT_CANCEL);
-        sched_preempt();
+        return sched_preempt_answer(0u);
     }
     return 0;
 }
@@ -2406,7 +2502,7 @@ static uint32_t h_CancelEventFlag(CpuState *s) {
     if (waiters) {
         evf_cancel_outputs(A0, m->pattern);
         sched_wake_with_result(A0, SCE_KERNEL_ERROR_WAIT_CANCEL);
-        sched_preempt();
+        return sched_preempt_answer(0u);
     }
     return 0;
 }
@@ -2483,6 +2579,7 @@ static int mutex_enqueue_waiter(Mutex *m, uint32_t thread_uid,
         m->waiters = grown;
         m->wait_cap = next;
     }
+    memset(&m->waiters[m->wait_count], 0, sizeof *m->waiters);   /* its padding too: a state holds the bytes */
     m->waiters[m->wait_count].thread_uid = thread_uid;
     m->waiters[m->wait_count].invocation = invocation;
     m->waiters[m->wait_count].requested_count = requested_count;
@@ -2547,7 +2644,7 @@ int mutex_grant_next(Mutex *m) {
     return 1;
 }
 
-static int mutex_detach_invocation(SrWaitHandle invocation, uint32_t uid) {
+int hle_mutex_detach(SrWaitHandle invocation, uint32_t uid) {
     Mutex *m = mutex_find(uid);
     if (!m) return 0;
     mutex_remove_waiter(m, invocation);
@@ -2609,9 +2706,62 @@ static uint32_t h_DeleteMutex(CpuState *s) {
     mutex_free(m);
     /* pspautotests tests/threads/mutex/delete.expected "Delete same" (PSP-recorded):
      * a released waiter of higher priority runs before the delete returns. */
-    if (waiters) sched_preempt();
-    return 0;
+    return waiters ? sched_preempt_answer(0u) : 0u;
 }
+
+/* The wait of sceKernelLockMutex[CB] once its record is queued. `restored`: a direct save state put the
+ * thread back inside the block, which has just ended. */
+static uint32_t mutex_wait(CpuState *s, SrWaitHandle invocation, uint64_t end_time, int is_cb, int restored) {
+    const uint32_t uid = A0, toptr = A2;
+    const int count = (int)A1;
+    const uint32_t cur_thid = sched_current_uid();
+    uint32_t result;
+    int expired = 0;
+    if (restored) {
+        uint64_t words[SR_PARK_WORDS];
+        expired = sched_finish_parked_wait_block(toptr != 0u, words, &invocation);
+        end_time = words[0];
+    }
+    for (;;) {
+        /* Only this invocation's grant completes this queued request. */
+        if (sched_wait_take_result(invocation, &result)) break;
+        if (expired) { result = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
+        if (is_cb && sr_thread_has_pending_callbacks(cur_thid)) {
+            sched_wait_callback(invocation, 1);
+            sr_thread_dispatch_callbacks();
+            sched_wait_callback(invocation, 0);
+            if (sched_wait_take_result(invocation, &result)) break;
+        }
+        Mutex *m = mutex_find(uid);
+        if (!m) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
+        /* A parked parent may have established thread ownership. That is not
+         * this child's grant: apply the ordinary recursive-lock policy anew. */
+        if (m->current_count > 0 && m->lock_thread == cur_thid) {
+            if (!(m->attr & PSP_MUTEX_ATTR_ALLOW_RECURSIVE))
+                result = SCE_KERNEL_ERROR_MUTEX_RECURSIVE_NOT_ALLOWED;
+            else if ((uint64_t)m->current_count + (uint64_t)count > INT_MAX)
+                result = SCE_KERNEL_ERROR_MUTEX_LOCK_OVERFLOW;
+            else { m->current_count += count; result = 0u; }
+            break;
+        }
+        uint32_t remaining = 0u;
+        if (toptr) {
+            sched_vtime_refresh();
+            uint64_t now = sched_vtime_us();
+            if (now >= end_time) { result = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
+            remaining = (uint32_t)(end_time - now);
+        }
+        sched_park_next_block(SR_PARK_MUTEX, end_time, 0u);
+        expired = sched_wait_block(invocation, remaining, toptr != 0u);
+    }
+    if (toptr && (result == 0u || result == SCE_KERNEL_ERROR_WAIT_TIMEOUT)) {
+        sched_vtime_refresh();
+        uint64_t now = sched_vtime_us();
+        MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
+    }
+    return sched_wait_finish(invocation) ? sched_preempt_answer(result) : result;
+}
+uint32_t hle_mutex_wait_restored(CpuState *s, int is_cb) { return mutex_wait(s, 0u, 0u, is_cb, 1); }
 
 static uint32_t h_LockMutex_impl(CpuState *s, int is_cb) {
     uint32_t uid = A0;
@@ -2661,7 +2811,6 @@ static uint32_t h_LockMutex_impl(CpuState *s, int is_cb) {
     }
 
     uint64_t end_time = 0;
-    int has_timeout = 0;
     if (toptr) {
         if (!sr_guest_span_writable(toptr, 4)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
         uint32_t usec = MEM_R32(toptr);
@@ -2670,57 +2819,16 @@ static uint32_t h_LockMutex_impl(CpuState *s, int is_cb) {
         }
         sched_vtime_refresh();
         end_time = sched_vtime_deadline_after((uint64_t)usec);
-        has_timeout = 1;
     }
 
     SrWaitHandle invocation = sched_wait_begin(uid, end_time, is_cb,
-                                                mutex_detach_invocation);
+                                                hle_mutex_detach);
     if (!invocation) return SCE_KERNEL_ERROR_NO_MEMORY;
     if (!mutex_enqueue_waiter(m, cur_thid, invocation, count)) {
         (void)sched_wait_finish(invocation);
         return SCE_KERNEL_ERROR_NO_MEMORY;
     }
-
-    uint32_t result;
-    for (;;) {
-        /* Only this invocation's grant completes this queued request. */
-        if (sched_wait_take_result(invocation, &result)) break;
-        if (is_cb && sr_thread_has_pending_callbacks(cur_thid)) {
-            sched_wait_callback(invocation, 1);
-            sr_thread_dispatch_callbacks();
-            sched_wait_callback(invocation, 0);
-            if (sched_wait_take_result(invocation, &result)) break;
-        }
-        m = mutex_find(uid);
-        if (!m) { result = SCE_KERNEL_ERROR_WAIT_DELETE; break; }
-        /* A parked parent may have established thread ownership. That is not
-         * this child's grant: apply the ordinary recursive-lock policy anew. */
-        if (m->current_count > 0 && m->lock_thread == cur_thid) {
-            if (!(m->attr & PSP_MUTEX_ATTR_ALLOW_RECURSIVE))
-                result = SCE_KERNEL_ERROR_MUTEX_RECURSIVE_NOT_ALLOWED;
-            else if ((uint64_t)m->current_count + (uint64_t)count > INT_MAX)
-                result = SCE_KERNEL_ERROR_MUTEX_LOCK_OVERFLOW;
-            else { m->current_count += count; result = 0u; }
-            break;
-        }
-        uint32_t remaining = 0u;
-        if (has_timeout) {
-            sched_vtime_refresh();
-            uint64_t now = sched_vtime_us();
-            if (now >= end_time) { result = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
-            remaining = (uint32_t)(end_time - now);
-        }
-        int expired = sched_wait_block(invocation, remaining, has_timeout);
-        if (sched_wait_take_result(invocation, &result)) break;
-        if (expired) { result = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
-    }
-    if (has_timeout && (result == 0u || result == SCE_KERNEL_ERROR_WAIT_TIMEOUT)) {
-        sched_vtime_refresh();
-        uint64_t now = sched_vtime_us();
-        MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
-    }
-    if (sched_wait_finish(invocation)) sched_preempt();
-    return result;
+    return mutex_wait(s, invocation, end_time, is_cb, 0);
 }
 
 static uint32_t h_LockMutex(CpuState *s) {
@@ -2796,8 +2904,7 @@ static uint32_t h_UnlockMutex(CpuState *s) {
         return 0;
     }
 
-    if (mutex_grant_next(m)) sched_preempt();
-    return 0;
+    return mutex_grant_next(m) ? sched_preempt_answer(0u) : 0u;
 }
 
 static uint32_t h_CancelMutex(CpuState *s) {
@@ -2835,8 +2942,7 @@ static uint32_t h_CancelMutex(CpuState *s) {
     sched_wait_cancel_object(uid, SCE_KERNEL_ERROR_WAIT_CANCEL);
     /* pspautotests tests/threads/mutex/cancel.expected "Cancel waited" (PSP-recorded):
      * a released waiter of higher priority runs before the cancel returns. */
-    if (waiters) sched_preempt();
-    return 0;
+    return waiters ? sched_preempt_answer(0u) : 0u;
 }
 
 static uint32_t h_ReferMutexStatus(CpuState *s) {
@@ -2969,7 +3075,7 @@ static uint32_t h_DeleteEventFlag(CpuState *s) {
     /* No waiter: no wake result to latch (see h_DeleteSema). */
     if (sched_count_waiters(uid)) {
         sched_wake_with_result(uid, SCE_KERNEL_ERROR_WAIT_DELETE);
-        sched_preempt();   /* delete.expected L6: a stronger waiter runs at once */
+        return sched_preempt_answer(0u);   /* delete.expected L6: a stronger waiter runs at once */
     }
     return 0;
 }
@@ -2994,8 +3100,7 @@ static uint32_t h_SetEventFlag(CpuState *s) {
         m->pattern = sr_evf_consume(m->pattern, next->bits, next->mode);
         woke |= sched_wake_one_object_waiter_with_result(next->thread, 0u);
     }
-    if (woke) sched_preempt();
-    return 0;
+    return woke ? sched_preempt_answer(0u) : 0u;
 }
 static uint32_t h_ClearEventFlag(CpuState *s) {
     /* sceKernelClearEventFlag(evfid, bits): A1 is the mask of bits to KEEP
@@ -3015,61 +3120,58 @@ static uint32_t evf_wait_entry(uint32_t bits, uint32_t mode) {
     return rc ? rc : hle_wait_refused();
 }
 
-static uint32_t h_WaitEventFlag(CpuState *s) {
-    /* a0=uid, a1=bits, a2=mode, a3=outBits, [sp+16]=timeout. */
-    uint32_t uid = A0, bits = A1, mode = A2, outp = A3, toptr = stack_arg(s, 0);
-    const uint32_t rc = evf_wait_entry(bits, mode);
-    if (rc) return rc;
-    Sync *m = evf_find(uid); if (!m) return SCE_KERNEL_ERROR_UNKNOWN_EVFID;
-    if (hle_log_on())
-        fprintf(stderr, "HLE: WaitEventFlag uid=0x%x bits=0x%x pattern=0x%x (from 0x%x)\n", uid, bits, m->pattern, sched_current_uid());
-    /* Measured (PSP-B2-01): a second waiter on a single-wait flag
-     * (attr without 0x200) is rejected at once with 0x800201B0, leaving its
-     * timeout and outBits untouched. */
-    if (!sr_evf_matches(m->pattern, bits, mode) && !(m->attr & 0x200u) &&
-        sched_count_waiters(uid) > 0)
-        return 0x800201b0u;
-    /* As h_WaitSema: an unwritable timeout word is refused before any wait. */
-    if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    uint64_t wait_end = 0;      /* fixed by the first block; see h_WaitSema */
-    int wait_end_set = 0;
+/* The wait of sceKernelWaitEventFlag once its arguments are checked. `restored`: a direct save state
+ * put the thread back inside the block, which has just ended; `end`, and whether the timeout was 0,
+ * are then kept with the thread. */
+static uint32_t evf_wait(CpuState *s, uint64_t end, int restored) {
+    const uint32_t uid = A0, bits = A1, mode = A2, outp = A3, toptr = stack_arg(s, 0);
+    Sync *m = evf_find(uid);
+    int blocked = 0;            /* `end` is fixed by the first block; see sema_wait */
     /* pspautotests tests/threads/events/wait, as read in issue #5681: a timeout of 0 that expires
      * leaves outBits alone. The CB form is not in that reading and still writes them. */
-    const uint32_t expired_outp = toptr && MEM_R32(toptr) == 0u ? 0u : outp;
-    while (!sr_evf_matches(m->pattern, bits, mode)) {
-        /* Measured (PSP-B3-01): evf waits report waitType 4. */
-        sched_set_current_wait_kind(4);
-        if (toptr) {
-            uint32_t usec = MEM_R32(toptr);
-            if (!wait_end_set) {
+    int timeout_zero = !restored && toptr && MEM_R32(toptr) == 0u;
+    while (restored || !sr_evf_matches(m->pattern, bits, mode)) {
+        int timed_out = 0;
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            timed_out = sched_finish_parked_block(toptr != 0u, words);
+            end = words[0];
+            timeout_zero = (int)words[1];
+            blocked = 1;
+            restored = 0;
+        } else {
+            uint32_t usec = 0u;
+            /* Measured (PSP-B3-01): evf waits report waitType 4. */
+            sched_set_current_wait_kind(4);
+            if (toptr) {
+                usec = MEM_R32(toptr);
                 sched_vtime_refresh();
-                wait_end = sched_vtime_deadline_after((uint64_t)usec);
-                wait_end_set = 1;
-            } else {
-                sched_vtime_refresh();
-                uint64_t now = sched_vtime_us();
-                usec = now >= wait_end ? 0u : (uint32_t)(wait_end - now);
-                if (usec == 0u) {
-                    MEM_W32(toptr, 0u);
-                    if (expired_outp) MEM_W32(expired_outp, m->pattern);
-                    return 0x800201A8;
+                if (!blocked) {
+                    end = sched_vtime_deadline_after((uint64_t)usec);
+                    blocked = 1;
+                } else {
+                    uint64_t now = sched_vtime_us();
+                    usec = now >= end ? 0u : (uint32_t)(end - now);
+                    if (usec == 0u) {
+                        MEM_W32(toptr, 0u);
+                        if (outp && !timeout_zero) MEM_W32(outp, m->pattern);
+                        return 0x800201A8;
+                    }
                 }
             }
-            evf_waiter_begin(uid, outp, bits, mode, toptr, wait_end);
-            int timed_out = sched_block_on_timeout(uid, usec);
-            evf_waiter_end();
-            if (timed_out) {
-                /* Measured (PSP-B2-01): an expired wait writes the
-                 * remaining timeout (0) and reports the current pattern. */
-                MEM_W32(toptr, 0u);
-                m = evf_find(uid);
-                if (expired_outp && m) MEM_W32(expired_outp, m->pattern);
-                return 0x800201A8;
-            }
-        } else {
-            evf_waiter_begin(uid, outp, bits, mode, toptr, wait_end);
-            sched_block_on(uid);
-            evf_waiter_end();
+            evf_waiter_begin(uid, outp, bits, mode, toptr, end);
+            sched_park_next_block(SR_PARK_EVF, end, (uint64_t)timeout_zero);
+            if (toptr) timed_out = sched_block_on_timeout(uid, usec);
+            else sched_block_on(uid);
+        }
+        evf_waiter_end();
+        if (timed_out) {
+            /* Measured (PSP-B2-01): an expired wait writes the
+             * remaining timeout (0) and reports the current pattern. */
+            MEM_W32(toptr, 0u);
+            m = evf_find(uid);
+            if (outp && !timeout_zero && m) MEM_W32(outp, m->pattern);
+            return 0x800201A8;
         }
         /* Measured (PSP-B2-01): a cancelled wait answers WAIT_CANCEL
          * (0x800201A9) with outBits = the canceller's new pattern. */
@@ -3088,9 +3190,98 @@ static uint32_t h_WaitEventFlag(CpuState *s) {
     m->pattern = sr_evf_consume(m->pattern, bits, mode);
     return 0;
 }
+static uint32_t h_WaitEventFlag(CpuState *s) {
+    /* a0=uid, a1=bits, a2=mode, a3=outBits, [sp+16]=timeout. */
+    uint32_t uid = A0, bits = A1, mode = A2, toptr = stack_arg(s, 0);
+    const uint32_t rc = evf_wait_entry(bits, mode);
+    if (rc) return rc;
+    Sync *m = evf_find(uid); if (!m) return SCE_KERNEL_ERROR_UNKNOWN_EVFID;
+    if (hle_log_on())
+        fprintf(stderr, "HLE: WaitEventFlag uid=0x%x bits=0x%x pattern=0x%x (from 0x%x)\n", uid, bits, m->pattern, sched_current_uid());
+    /* Measured (PSP-B2-01): a second waiter on a single-wait flag
+     * (attr without 0x200) is rejected at once with 0x800201B0, leaving its
+     * timeout and outBits untouched. */
+    if (!sr_evf_matches(m->pattern, bits, mode) && !(m->attr & 0x200u) &&
+        sched_count_waiters(uid) > 0)
+        return 0x800201b0u;
+    /* As h_WaitSema: an unwritable timeout word is refused before any wait. */
+    if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    return evf_wait(s, 0u, 0);
+}
+/* The wait of sceKernelWaitEventFlagCB, as evf_wait. */
+static uint32_t evf_wait_cb(CpuState *s, uint64_t end, int restored) {
+    const uint32_t uid = A0, bits = A1, mode = A2, outp = A3, toptr = stack_arg(s, 0);
+    Sync *m = evf_find(uid);
+    /* A callback that ended a block runs before the pattern is taken, as in sema_wait_cb (the
+     * recording there is of a semaphore). */
+    while (restored || sr_thread_has_pending_callbacks(sched_current_uid()) ||
+           !sr_evf_matches(m->pattern, bits, mode)) {
+        int timed_out = 0;
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            timed_out = sched_finish_parked_block(toptr != 0u, words);
+            end = words[0];
+            restored = 0;
+        } else {
+            uint32_t remaining = 0u;
+            if (sr_thread_has_pending_callbacks(sched_current_uid())) {
+                sr_thread_dispatch_callbacks();
+                /* Deleted while this waiter ran its callbacks: the wait ends as a
+                 * deleted one, as PPSSPP ends it (unmeasured on hardware). */
+                m = evf_find(uid); if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;
+                sched_vtime_refresh();
+                continue;
+            }
+            if (toptr) {
+                sched_vtime_refresh();
+                if (sched_vtime_us() >= end) {
+                    /* Measured (PSP-B2-01): the expired wait reports its
+                     * remaining timeout (0), it does not leave the caller's word. */
+                    MEM_W32(toptr, 0u);
+                    if (outp) MEM_W32(outp, m->pattern);
+                    return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                }
+                remaining = (uint32_t)(end - sched_vtime_us());
+                MEM_W32(toptr, remaining);
+            }
+            sched_set_current_cb_wait(1);
+            /* Measured (PSP-B3-01): evf CB waits report waitType 4. */
+            sched_set_current_wait_kind(4);
+            evf_waiter_begin(uid, outp, bits, mode, toptr, end);
+            sched_park_next_block(SR_PARK_EVF, end, 0u);
+            if (toptr) timed_out = sched_block_on_timeout(uid, remaining);
+            else sched_block_on(uid);
+        }
+        evf_waiter_end();
+        sched_set_current_cb_wait(0);
+        if (timed_out) {
+            /* Measured (PSP-B2-01): same remaining-0 contract after
+             * a real timed block. */
+            MEM_W32(toptr, 0u);
+            m = evf_find(uid);
+            if (outp && m) MEM_W32(outp, m->pattern);
+            return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+        }
+        /* Measured (PSP-B2-01): a cancelled wait answers WAIT_CANCEL
+         * (0x800201A9) with outBits = the canceller's new pattern. */
+        {
+            uint32_t woken = 0;
+            if (sched_take_wake_result(&woken)) {
+                return woken;
+            }
+        }
+        m = evf_find(uid); if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;   /* as in h_WaitEventFlag */
+        sched_vtime_refresh();
+    }
+    if (outp) MEM_W32(outp, m->pattern);
+    m->pattern = sr_evf_consume(m->pattern, bits, mode);
+    return 0;
+}
+/* PPSSPP-derived, not PSP-measured: a flag deleted while this waiter ran its callbacks ends the wait as a
+ * deleted one (evf_wait_cb). */
 static uint32_t h_WaitEventFlagCB(CpuState *s) {
     /* a0=uid, a1=bits, a2=mode, a3=outBits, [sp+16]=timeout. */
-    uint32_t uid = A0, bits = A1, mode = A2, outp = A3, toptr = stack_arg(s, 0);
+    uint32_t uid = A0, bits = A1, mode = A2, toptr = stack_arg(s, 0);
     /* Ahead of the clock sample and the callback loop, so a refused call leaves both alone. */
     const uint32_t rc = evf_wait_entry(bits, mode);
     if (rc) return rc;
@@ -3116,70 +3307,185 @@ static uint32_t h_WaitEventFlagCB(CpuState *s) {
             return 0x800201b0u;
     }
     sched_vtime_refresh();
-    uint64_t start = sched_vtime_us();
-    uint64_t end = start + (toptr ? MEM_R32(toptr) : 0);
-
-    /* A callback that ended a block runs before the pattern is taken, as in h_WaitSemaCB (the
-     * recording there is of a semaphore). */
-    while (sr_thread_has_pending_callbacks(sched_current_uid()) ||
-           !sr_evf_matches(m->pattern, bits, mode)) {
-        if (sr_thread_has_pending_callbacks(sched_current_uid())) {
-            sr_thread_dispatch_callbacks();
-            /* Deleted while this waiter ran its callbacks: the wait ends as a
-             * deleted one, as PPSSPP ends it (unmeasured on hardware). */
-            m = evf_find(uid); if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;
-            sched_vtime_refresh();
-            continue;
-        }
-        if (toptr) {
-            sched_vtime_refresh();
-            if (sched_vtime_us() >= end) {
-                /* Measured (PSP-B2-01): the expired wait reports its
-                 * remaining timeout (0), it does not leave the caller's word. */
-                MEM_W32(toptr, 0u);
-                if (outp) MEM_W32(outp, m->pattern);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-            }
-            uint32_t remaining = (uint32_t)(end - sched_vtime_us());
-            MEM_W32(toptr, remaining);
-            sched_set_current_cb_wait(1);
-            /* Measured (PSP-B3-01): evf CB waits report waitType 4. */
-            sched_set_current_wait_kind(4);
-            evf_waiter_begin(uid, outp, bits, mode, toptr, end);
-            int timed_out = sched_block_on_timeout(uid, remaining);
-            evf_waiter_end();
-            sched_set_current_cb_wait(0);
-            if (timed_out) {
-                /* Measured (PSP-B2-01): same remaining-0 contract after
-                 * a real timed block. */
-                MEM_W32(toptr, 0u);
-                m = evf_find(uid);
-                if (outp && m) MEM_W32(outp, m->pattern);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-            }
-        } else {
-            sched_set_current_cb_wait(1);
-            sched_set_current_wait_kind(4);
-            evf_waiter_begin(uid, outp, bits, mode, toptr, end);
-            sched_block_on(uid);
-            evf_waiter_end();
-            sched_set_current_cb_wait(0);
-        }
-        /* Measured (PSP-B2-01): a cancelled wait answers WAIT_CANCEL
-         * (0x800201A9) with outBits = the canceller's new pattern. */
-        {
-            uint32_t woken = 0;
-            if (sched_take_wake_result(&woken)) {
-                return woken;
-            }
-        }
-        m = evf_find(uid); if (!m) return SCE_KERNEL_ERROR_WAIT_DELETE;   /* as in h_WaitEventFlag */
-        sched_vtime_refresh();
-    }
-    if (outp) MEM_W32(outp, m->pattern);
-    m->pattern = sr_evf_consume(m->pattern, bits, mode);
-    return 0;
+    return evf_wait_cb(s, sched_vtime_us() + (toptr ? MEM_R32(toptr) : 0u), 0);
 }
+uint32_t hle_event_flag_wait_restored(CpuState *s, int is_cb) {
+    return is_cb ? evf_wait_cb(s, 0u, 1) : evf_wait(s, 0u, 1);
+}
+/* Direct save states (state_direct.h). What was said once on stderr is the host's. */
+static void msg_pipe_state_walk(SrStateIo *io, MsgPipe *p) {
+    if (io->loading) {
+        free(p->data);
+        free(p->waiters);
+        memset(p, 0, sizeof(*p));
+    }
+    SR_STATE_FIELD(io, p->used);
+    if (io->failed || !p->used) return;
+    SR_STATE_FIELD(io, p->uid);
+    SR_STATE_FIELD(io, p->attr);
+    SR_STATE_FIELD(io, p->capacity);
+    SR_STATE_FIELD(io, p->read_pos);
+    SR_STATE_FIELD(io, p->write_pos);
+    SR_STATE_FIELD(io, p->count);
+    SR_STATE_FIELD(io, p->send_calls);
+    SR_STATE_FIELD(io, p->receive_calls);
+    SR_STATE_FIELD(io, p->name);
+    int waiters = p->nwaiters;
+    SR_STATE_FIELD(io, waiters);
+    SR_STATE_FIELD(io, p->wait_cap);
+    if (io->failed) return;
+    if (p->capacity > MSG_PIPE_MAX_CAPACITY || p->count > p->capacity ||
+        p->read_pos > p->capacity || p->write_pos > p->capacity ||
+        (p->capacity && (p->read_pos == p->capacity || p->write_pos == p->capacity)) ||
+        waiters < 0 || p->wait_cap > 4 * (int)SR_STATE_MAX_THREADS || waiters > p->wait_cap ||
+        memchr(p->name, 0, sizeof p->name) == NULL) {
+        sr_state_fail(io, "a message pipe's sizes or name are not one's");
+        return;
+    }
+    if (io->loading && ((p->capacity && !(p->data = (uint8_t *)malloc(p->capacity))) ||
+                        (p->wait_cap && !(p->waiters = (MsgPipeWaiter *)malloc((size_t)p->wait_cap * sizeof(*p->waiters)))))) {
+        sr_state_fail(io, "out of memory");
+        return;
+    }
+    sr_state_bytes(io, p->data, p->capacity);
+    for (int i = 0; i < waiters && !io->failed; i++) {
+        MsgPipeWaiter w = {0};
+        if (!io->loading) w = p->waiters[i];
+        SR_STATE_FIELD(io, w.invocation);
+        SR_STATE_FIELD(io, w.is_send);
+        SR_STATE_FIELD(io, w.size);
+        SR_STATE_FIELD(io, w.wait_mode);
+        SR_STATE_FIELD(io, w.buffer);
+        SR_STATE_FIELD(io, w.resultp);
+        SR_STATE_FIELD(io, w.progress);
+        SR_STATE_FIELD(io, w.toptr);
+        SR_STATE_FIELD(io, w.deadline);
+        if (io->failed || !io->loading) continue;
+        SrWaitState state;
+        uint32_t owner;
+        if (!sched_wait_state(w.invocation, &state, &owner) || w.progress > w.size)
+            sr_state_fail(io, "a message pipe's waiter is not waiting");
+        else if (!msg_pipe_add_waiter(p, w.invocation, w.is_send, w.size, w.wait_mode, w.buffer, w.resultp,
+                                      w.progress, w.toptr, w.deadline))
+            sr_state_fail(io, "out of memory");
+    }
+}
+
+static int sync_state_waits(SrWaitHandle invocation) {
+    SrWaitState state;
+    uint32_t owner;
+    return sched_wait_state(invocation, &state, &owner);
+}
+
+/* The table of mutexes, each on the host's heap with its waiters. */
+static void mutexes_state_walk(SrStateIo *io) {
+    uint64_t count = s_mutex_len, room = s_mutex_cap;
+    SR_STATE_FIELD(io, count);
+    SR_STATE_FIELD(io, room);
+    if (io->failed) return;
+    if (io->loading) {
+        mutex_reset_all();
+        if (count > room || count > (io->in_len - io->in_pos) / sizeof(Mutex) || room > SIZE_MAX / 2u / sizeof(Mutex *) ||
+            (room && !(s_mutexes = (Mutex **)calloc((size_t)room, sizeof(*s_mutexes))))) {
+            sr_state_fail(io, "a table of %llu mutexes cannot be made", (unsigned long long)count);
+            return;
+        }
+        s_mutex_cap = (size_t)room;
+    }
+    for (size_t i = 0; i < count && !io->failed; i++) {
+        Mutex v = {0};
+        if (!io->loading) v = *s_mutexes[i];
+        v.waiters = NULL;
+        SR_STATE_FIELD(io, v);
+        if (io->failed) return;
+        if (v.uid == 0u || v.wait_count < 0 || v.wait_count > v.wait_cap || v.wait_cap > (int)(4u * SR_STATE_MAX_THREADS) ||
+            memchr(v.name, 0, sizeof v.name) == NULL) {
+            sr_state_fail(io, "a mutex's counts or name are not one's");
+            return;
+        }
+        if (io->loading) {
+            if (!(s_mutexes[i] = (Mutex *)malloc(sizeof(Mutex)))) {
+                sr_state_fail(io, "out of memory");
+                return;
+            }
+            *s_mutexes[i] = v;
+            s_mutex_len = i + 1u;
+        }
+        Mutex *m = s_mutexes[i];
+        m->waiters = (MutexWaiter *)hle_state_array(io, m->waiters, (uint32_t)v.wait_count, (uint32_t)v.wait_cap,
+                                                    sizeof(*m->waiters));
+        for (int k = 0; k < v.wait_count && !io->failed; k++)
+            if (!sync_state_waits(m->waiters[k].invocation)) sr_state_fail(io, "a thread queued for a mutex does not wait");
+    }
+}
+
+static void mailboxes_state_walk(SrStateIo *io) {
+    uint64_t slots = mbx_slot_count();
+    SR_STATE_FIELD(io, slots);
+    if (io->failed) return;
+    if (io->loading) {
+        if (slots > (io->in_len - io->in_pos) / sizeof(Mbx)) {
+            sr_state_fail(io, "%llu mailboxes do not fit the segment", (unsigned long long)slots);
+            return;
+        }
+        mbx_table_reset();
+        while (mbx_slot_count() < slots) mbx_new_slot()->used = 1;   /* it grows once no slot is free */
+        if (mbx_slot_count() != slots) {
+            sr_state_fail(io, "a table of %llu mailboxes is not one", (unsigned long long)slots);
+            return;
+        }
+    }
+    for (size_t i = 0; i < slots && !io->failed; i++) {
+        Mbx *m = mbx_slot(i);
+        Mbx v = *m;
+        v.msgs = NULL;
+        SR_STATE_FIELD(io, v);
+        if (io->failed) return;
+        if (v.nmsgs < 0 || v.nmsgs > v.msg_cap || v.nwaiters < 0 || v.nwaiters > MBX_MAX_WAITERS ||
+            memchr(v.name, 0, sizeof v.name) == NULL) {
+            sr_state_fail(io, "a mailbox's counts or name are not one's");
+            return;
+        }
+        if (io->loading) *m = v;
+        m->msgs = (uint32_t *)hle_state_array(io, m->msgs, (uint32_t)v.nmsgs, (uint32_t)v.msg_cap, sizeof(*m->msgs));
+    }
+}
+
+void hle_sync_state_walk(SrStateIo *io) {
+    uint64_t slots = hle_sync_slot_count();
+    SR_STATE_FIELD(io, slots);
+    if (io->failed) return;
+    if (io->loading) {
+        if (slots > (io->in_len - io->in_pos) / sizeof(Sync)) {
+            sr_state_fail(io, "%llu kernel objects do not fit the segment", (unsigned long long)slots);
+            return;
+        }
+        hle_sync_reset();
+        while (hle_sync_slot_count() < slots && hle_sync_grow() != NULL) { }
+        if (hle_sync_slot_count() != slots) {
+            sr_state_fail(io, "a table of %llu kernel objects cannot be made", (unsigned long long)slots);
+            return;
+        }
+    }
+    for (size_t i = 0; i < slots; i++) {
+        Sync *slot = hle_sync_slot(i);
+        SR_STATE_FIELD(io, *slot);
+        if (!io->failed && slot->used &&
+            (slot->kind < SYNC_KIND_SEMA || slot->kind > SYNC_KIND_LWMUTEX ||
+             memchr(slot->name, 0, sizeof slot->name) == NULL))
+            sr_state_fail(io, "a kernel object's kind or name is not one");
+    }
+    SR_STATE_FIELD(io, s_sema_waiters);
+    SR_STATE_FIELD(io, s_sema_wait_order);
+    for (int i = 0; i < EVF_WAITER_MAX; i++) SR_STATE_FIELD(io, s_evf_waiters[i]);
+    SR_STATE_FIELD(io, s_evf_wait_order);
+    for (int i = 0; i < MSG_PIPE_MAX && !io->failed; i++) msg_pipe_state_walk(io, &s_msg_pipes[i]);
+    SR_STATE_FIELD(io, s_lwwait);
+    SR_STATE_FIELD(io, s_lwwait_order);
+    if (!io->failed) mutexes_state_walk(io);
+    if (!io->failed) mailboxes_state_walk(io);
+}
+
 static uint32_t h_PollEventFlag(CpuState *s) {
     uint32_t uid = A0, bits = A1, mode = A2, outp = A3;
     uint32_t rc = sr_evf_check_poll_args(bits, mode);

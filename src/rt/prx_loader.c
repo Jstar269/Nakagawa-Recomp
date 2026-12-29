@@ -1258,6 +1258,7 @@ static int do_load(const unsigned char *data, size_t size, uint32_t base,
                     e.nid = nids ? nids[k] : 0;
                     e.addr = addrs ? addrs[k] : 0;
                     e.is_func = (k < nfunc) ? 1 : 0;
+                    e.lib_attr = rd16le(h + 6);
                     if (nexp >= exps_cap) {
                         uint32_t ncap = exps_cap ? exps_cap * 2 : 16;
                         SrPrxExport *ng = (SrPrxExport *)realloc(

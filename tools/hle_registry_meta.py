@@ -166,6 +166,36 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "PSP-KERNEL-MISC-001 measures by-value 1234567890 us with valid outputs: it returns 0 and writes seconds 1234 and remaining microseconds 567890. PSP-3000 measured, case sysclock-null: one NULL output returns 0 and writes the other. With NULL seconds the microseconds output receives the clock's low 32 bits, measured in boot 292 at 2^32, 0x8000000000000001 and all-ones us; the split at 2^32, 0x8000000000000001 and all-ones us. Other clocks are PPSSPP-derived, not PSP-measured. The Wide both-NULL case was not run after the pointer form hung the PSP. Both outputs NULL stops the run by name. Unwritable outputs are refused by runtime policy. Ordered alias writes are runtime policy.",
     },
+    **{
+        "h_Jpeg" + name + "MJpeg": {
+            "status": "complete",
+            "evidence": [
+                f"pspautotests 59f23c04 tests/jpeg/{name.lower()}.expected",
+                "tests/native/hle_thread_selftest.c:test_jpeg",
+            ],
+        }
+        for name in ("Init", "Finish", "Create", "Delete")
+    },
+    "h_JpegDecode": {
+        "status": "partial",
+        "evidence": [
+            "pspautotests 59f23c04 tests/jpeg getoutputinfo, decode, decodes, decodeycbcr and decodeycbcrs",
+            "ITU-T T.81 Annexes A, B, C and F",
+        ],
+        "limitation": "One interleaved 8-bit baseline 4:2:0 scan with tables. Odd edges, damaged streams and exact RGB rounding are unmeasured. Null YCbCr output does not reproduce stray writes.",
+    },
+    "h_JpegCsc": {
+        "status": "partial",
+        "evidence": [
+            "pspautotests 59f23c04 tests/jpeg csc.expected and mjpegcsc.expected",
+            "xerpi, sceJpegMJpegCscWithColorOption, <https://pastebin.com/u846zvbK> (signature and formats)",
+        ],
+        "limitation": "Planar full-range conversion. MJpeg edge writes and rounding are approximate. ColorOption formats 0 through 3 are unmeasured. Other options stop by name.",
+    },
+    "h_JpegUnknown": {
+        "status": "controlled_unsupported",
+        "description": "DecompressAllImage and 9B36444C stop by name. Neither has a recorded contract.",
+    },
     # sceMp3 low-level pair (#2640): the second tier of AGENTS.md section 7.
     "h_Mp3LowLevelInit": {
         "status": "partial",
@@ -3946,11 +3976,26 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-load-missing, mc-load-no-device, mc-load-empty-path, mc-load-no-colon, mc-load-opt-partition-9, mc-load-opt-position-9)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-003: mc-load-opt-size-0, mc-load-opt-size-16)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-RESULT-001: a second load of the same file gets a UID of its own)",
             "uOFW src/kd/modulemgr/loadModuleChecks_inline.h (_checkLMOptionConditions: the option's size counts from SDK 2.08 on)",
-            "uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)",
+            "uOFW src/kd/modulemgr/loadModule.c (the interrupt context, the path pointer and the option are checked first; the path is opened in the caller's context, then the device is asked whether a module may load)",
             "tests/native/hle_thread_selftest.c:test_guest_module_load_binding",
+            "uOFW src/kd/loadcore/module.c sceKernelAssignModule (f7b0623168842f02cddbdbf9437ac0c2380c51c8): attribute exactly 0x0002 refuses another load of the same internal name with 0x80020139",
+            "tests/native/hle_thread_selftest.c:test_runtime_placed_second_instance",
+            "tests/native/hle_thread_selftest.c:test_runtime_placed_library_holder",
+            "tests/native/hle_thread_selftest.c:test_module_load_call_order",
         ],
-        "limitation": "a file that opens and is declared or host-served answers a module UID; a path that opens nothing, an unknown device, partition 9 and position 9 are refused as measured; an undeclared module is served by the host or named, not executed, and its file is not read, so one that is empty, cut off or no module loads here where the PSP recorded 0x80020130 and 0x80020148; an option of another size than 20 is refused with SDK 6.06 and loads with no version, as measured, and is refused from 2.08 on by uOFW, which is not measured; the refusal to load from the Memory Stick in a disc game is not measured",
+        "limitation": "a file that opens and is declared or host-served answers a module UID; a path that opens nothing, an unknown device, partition 9 and position 9 are refused as measured; an undeclared module is served by the host or named, not executed, and its file is not read, so one that is empty, cut off or no module loads here where the PSP recorded 0x80020130 and 0x80020148; an option of another size than 20 is refused with SDK 6.06 and loads with no version, as measured, and is refused from 2.08 on by uOFW, which is not measured; the refusal of a second load by a single-load module (0x80020139, uOFW) and the refusal to load from the Memory Stick in a disc game are not measured",
+    },
+    "h_LoadModuleBufferUsbWlan": {
+        "status": "partial",
+        "evidence": [
+            "PPSSPP 65181eea1deb7361beb3be6062ea98e8427f2786 Core/HLE/sceKernelModule.cpp sceKernelLoadModuleBufferUsbWlan, a module loaded from a guest buffer checked whole first, 0x800200D3 for one that is not guest memory, and the new module's UID",
+            "JPCSP 00ac4d6daedd89c0492093ae83fb0d3d819af414 src/jpcsp/HLE/modules/ModuleMgrForUser.java sceKernelLoadModuleBufferUsbWlan, a load of the buffer's module too",
+            "uOFW f7b0623168842f02cddbdbf9437ac0c2380c51c8 src/kd/modulemgr/loadModule.c and loadModuleChecks_inline.h (interrupt context, user spans and SDK option size, not PSP-measured)",
+            "tests/native/hle_thread_selftest.c:test_runtime_placed_module_buffer",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured. Loads only a buffer that holds exactly the bytes of a module file the build translated; any other one, a module still encrypted as on the disc included, is refused by name with 0x80020002. PSPSDK's pspmodulemgr.h lets only Memory Stick and USB/WLAN programs call it, which is not checked.",
     },
     "h_StartModule": {
         "status": "partial",
@@ -3961,10 +4006,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-003: mc-start-opt-size-0, mc-start-opt-size-16)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
             "PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_start returning 0 answers the module id and writes status 0",
+            "uOFW src/kd/modulemgr/modulemgr.c ModuleRegisterLibraries and src/kd/loadcore/loadcore.c doRegisterLibrary (f7b0623168842f02cddbdbf9437ac0c2380c51c8): a start registers the module's libraries, and a name a started module holds is refused with 0x8002013B, or passed over when it is weak",
+            "tests/native/hle_thread_selftest.c:test_runtime_placed_library_holder",
             "tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle",
             "tests/native/hle_thread_selftest.c:test_prx_stop_entry_boundaries",
         ],
-        "limitation": "a start answers the module UID, a second one 0x80020001 and one of an unloaded module 0x8002012E; where module_start returns something other than 0 the module goes, as recorded; a start while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured",
+        "limitation": "a start answers the module UID, a second one 0x80020001 and one of an unloaded module 0x8002012E; where module_start returns something other than 0 the module goes, as recorded; a start while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured; the refusal of a held library name (0x8002013B) is read from uOFW, not measured, and applies to two instances of one module only",
     },
     "h_StopModule_Trace": {
         "status": "partial",
@@ -5383,15 +5430,19 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/intr/releasesub.expected and enablesub.expected at f573fe8c (the code for every line and VBLANK sub-interrupt -2 to 69; NOTFOUND_HANDLER for a number never registered, released or NULL-registered; Release clears the enable state)",
+            "PSPAutotests tests/intr/releaseself.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38 (a handler that releases itself or a later number inside the interrupt: 0, and the released one does not run again, in that VBLANK either)",
             "tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes",
+            "tests/native/hle_thread_selftest.c:test_vblank_subintr_changed_inside_the_interrupt",
         ],
-        "limitation": "the recorded codes are reproduced; the GE interrupt (line 25) stops the run by name, and a Release from inside the handler being released is not measured (#341)",
+        "limitation": "the recorded codes are reproduced; the GE interrupt (line 25) stops the run by name",
     },
     "h_EnableSubIntr": {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/intr/enablesub.expected at f573fe8c (0 for a registered number, a second time and a number with no handler; Enable before Register delivers once the handler is registered; an invalid line or sub-interrupt answers ILLEGAL_INTRCODE)",
+            "PSPAutotests tests/intr/disablepending.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38 (a handler that enables a later number inside the interrupt: 0, and that one runs in the same VBLANK)",
             "tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes",
+            "tests/native/hle_thread_selftest.c:test_vblank_subintr_changed_inside_the_interrupt",
         ],
         "limitation": "VBLANK (line 30) sub-interrupts follow the recorded cells; lines other than 30 that the cells do not record stop the run by name (#341)",
     },
@@ -5399,10 +5450,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/intr/enablesub.expected at f573fe8c (Disable answers as Enable does; a disabled handler is not delivered)",
+            "PSPAutotests tests/intr/disablepending.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38 (a handler that disables a later number inside the interrupt: 0, and that one does not run in the same VBLANK)",
             "tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes",
+            "tests/native/hle_thread_selftest.c:test_vblank_subintr_changed_inside_the_interrupt",
             "tests/native/hle_thread_selftest.c:test_td24b_cheap_hle_batch",
         ],
-        "limitation": "as sceKernelEnableSubIntr; whether a Disable during the VBLANK being delivered stops that delivery is not measured (#341)",
+        "limitation": "as sceKernelEnableSubIntr",
     },
     "h_CheckCallback": {
         "status": "partial",
@@ -6289,7 +6342,7 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_DeleteNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
     "h_KernelStdioPrintf": "answers the length of the text; the return value needs a PSP measurement",
     "h_LoadExec": "the refusals and what the next program receives need a PSP measurement",
-    "h_LoadModuleByID": "no recorded cell and no test enters it through its NID; a load by descriptor needs both",
+    "h_LoadModuleByID": "the descriptor load has a synthetic NID test in test_runtime_placed_modules but still needs a PSP recording",
     "h_ModuleLogPrint": "one game's own log call, not a PSP function; #5787 checked it against that game, and its status as a stand-in for one title is still to be decided",
     "h_MpegAvcDecode": "its picture and wait come from the host decoder and PPSSPP; the call must be compared with mpeg/basic.expected and avcdetail.expected on a movie the project owns",
     "h_MpegAvcDecodeFlush": "only its 0 is recorded; what the decoder drops needs a PSP measurement",
@@ -6384,6 +6437,7 @@ SUBSYSTEM_BY_PREFIX = {
     # --- file I/O ---
     "sceIo": "io",
     # --- video and stream demux ---
+    "sceJpeg": "mpeg",
     "sceMpeg": "mpeg",
     "scePsmf": "mpeg",
     "sceMp4": "mpeg",
