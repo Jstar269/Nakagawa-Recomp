@@ -194,6 +194,11 @@ VFPU_MEASURED_SELFTESTS = {
         "reason": "replays cells of the PSP-3000 vfpu-wide-dot-matrix run (vdot, vhdp, vcrsp, vqmul, vtfm4, "
                   "vhtfm4, vmmul, vmmov, vrot and the constant fills) through the AOT body and the interpreter",
     },
+    "vfpu-interp-selftest:check_vfpu_prefix_rest_measured": {
+        "oracle_id": "PSP-VFPU-PREFIX-004",
+        "reason": "replays the PSP-3000 vfpu-prefix-rest run through the AOT body and the interpreter: 52 forms with "
+                  "and without prefixes, 15 of them over an operand, and vsbz.s and vlgb.s of 32 values",
+    },
     "vfpu-interp-selftest:check_vocp_vcrs_measured": {
         "oracle_id": "PSP-VFPU-WIDEROPS-001",
         "reason": "runs vocp.s/.q over the 20 measured specials and the vcrs.t finite, NaN, inf and denormal "

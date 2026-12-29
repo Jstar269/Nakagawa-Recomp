@@ -189,8 +189,10 @@ static const uint32_t sr_cst_bits[32] = {
     0x3f060a92,0x3e9a209b,0x40549a78,0x3f5db3d7,0,0,0,0,0,0,0,0,0,0,0,0,
 };
 
-/* PSP-VFPU-PREFIX-004: vmmov and vmscl read one column at a time, last first.
- * Only that column uses the prefixes. Read the scalar again for every column. */
+/* vmmov and vmscl read one column at a time, last first. Only that column uses the prefixes. Read the scalar again for
+ * every column. Recorded with the destination over an operand: vmscl.p/.t/.q and vmmov.p/.t without a prefix (issue #40),
+ * vmscl.q, vmmov.q and vmmov.t also under one (PSP-VFPU-PREFIX-004). The other widths under a prefix and vmscl's second
+ * encoding follow by extension. */
 static void vfpu_columns(CpuState *s, int vd, int vs, int scalar_reg, int side) {
     uint8_t src[4], dst[4], sc[1];
     if (scalar_reg >= 0) vreg_idx(scalar_reg, 1, sc);
@@ -941,7 +943,8 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         vreg_idx(vs, n, si);
         if (optype >= 16) sr_vread(v + n - 1, s, si + n - 1, 1, sp);
         else sr_vread(v, s, si, n, optype == 1 ? sr_vfpu_abs_prefix(sp) : optype == 2 ? sr_vfpu_neg_prefix(sp) : sp);
-        /* PSP-VFPU-PREFIX-004 measured vrcp and vdiv. Extend their order to the other last-lane forms. */
+        /* PSP-VFPU-PREFIX-004 records this order for vrcp.q and vdiv.q. Their other widths and the other last-lane
+         * forms follow by extension. */
         for (int i = n - 1; i >= 0; i--) {
             if (optype >= 16 && i != n - 1) v[i] = s->v[si[i]];
             switch (optype) {
@@ -1086,7 +1089,8 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
     if (op == 0x3c && sub == 0) {  /* vmmul */
         int side = n;
         float r[16];
-        /* PSP-VFPU-PREFIX-004 fits both descending column-first and descending lane-first order. */
+        /* The last lane of every column first, the last column before the others: so the overlap cells of issue #40 (.p,
+         * .t and .q without a prefix). PSP-VFPU-PREFIX-004 fits it for .q under a prefix; .p and .t follow by extension. */
 #ifdef SR_NAN_TRAP
         float _nt_in[32]; int _nt_n = 0;
         for (int a = 0; a < side; a++)
@@ -1094,8 +1098,8 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
         for (int a = 0; a < side; a++)
             for (int b = 0; b < side; b++) _nt_in[_nt_n++] = s->v[mreg_idx(vt, side, a, b)];
 #endif
-        for (int a = side - 1; a >= 0; a--)
-            for (int b = side - 1; b >= 0; b--) {
+        for (int b = side - 1; b >= 0; b--)
+            for (int a = side - 1; a >= 0; a--) {
                 float ta[4], tb[4];
                 const int i = a * side + b;
                 for (int c = 0; c < side; c++) {
@@ -1133,7 +1137,8 @@ int sr_vfpu_interp(CpuState *s, uint32_t w) {
             for (int b = 0; b < side; b++) _nt_mat[a * side + b] = s->v[mreg_idx(vs, side, a, b)];
         for (int k = 0; k < tn; k++) _nt_vec[k] = s->v[ti[k]];
 #endif
-        /* PSP-VFPU-PREFIX-004 measured vtfm4. Extend its order to vtfm2, vtfm3 and vhtfm. */
+        /* The last lane first: vtfm2.p, vtfm3.t and vtfm4.q without a prefix (issue #40), vtfm4.q also under one
+         * (PSP-VFPU-PREFIX-004). vhtfm, and the smaller ones under a prefix, follow by extension. */
         if (prefixed) {
             float sa[4], ta[4];
             for (int k = 0; k < side; k++) si[k] = (uint8_t)mreg_idx(vs, side, ins, k);

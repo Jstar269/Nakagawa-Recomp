@@ -545,6 +545,55 @@ int main(void) {{
                 self.assertEqual(effect.count(f"float _sc = s->v[{scalar}];"), 3)
                 self.assertLess(effect.index("{2,6,10}"), effect.index("{0,4,8}"))
                 self.assertEqual(effect.count("_d[0] = sr_vfpu_mul(_s[0], _sc);"), 3)
+        # The scalar alone under the destination, then no overlap: one read.
+        self.assertEqual(codegen.vfpu_effect(0x5300, 0xF2040084)[0].count("float _sc = s->v[16];"), 2)
+        self.assertEqual(codegen.vfpu_effect(0x5300, 0xF2080084)[0].count("float _sc = s->v[32];"), 1)
+
+    def test_vmmul_and_vtfm_write_each_lane_before_they_read_the_next(self):
+        # The overlap cells of issue #40: the last lane of every column first, the last column before the others.
+        def steps(word):
+            effect = codegen.vfpu_effect(0x5300, word)[0]
+            return re.findall(r"float (_[mv][0-9_]+)=sr_vfpu_sop\([^;]*\);(?: s->v\[\d+\]=(_[mv][0-9_]+);)?", effect)
+
+        for n, over, apart in ((2, 0xF0080080, 0xF0080084), (3, 0xF008C040, 0xF008C004), (4, 0xF008C0C0, 0xF008C084)):
+            lanes = [f"_m{a}_{b}" for b in reversed(range(n)) for a in reversed(range(n))]
+            with self.subTest(form="vmmul", n=n):
+                self.assertEqual(steps(over), [(lane, lane) for lane in lanes])
+                self.assertEqual(steps(apart), [(lane, "") for lane in sorted(lanes)])
+        for form, n, over, apart in (("vtfm2.p", 2, 0xF0880080, 0xF0880084), ("vtfm3.t", 3, 0xF108C040, 0xF108C004),
+                                     ("vtfm4.q", 4, 0xF188C0C0, 0xF188C084), ("vhtfm4.q", 4, 0xF1898001, 0xF1848008)):
+            lanes = [f"_v{i}" for i in range(n)]
+            with self.subTest(form=form):
+                self.assertEqual(steps(over), [(lane, lane) for lane in reversed(lanes)])
+                self.assertEqual(steps(apart), [(lane, "") for lane in lanes])
+
+    def test_vmmov_and_the_last_lane_forms_follow_the_destination(self):
+        # PSP-VFPU-PREFIX-004: vmmov a column at a time, vrcp and vdiv a lane at a time, the last one first.
+        moved = codegen.vfpu_effect(0x5300, 0xF380A000)[0]
+        at = [moved.index(piece) for piece in ("{2,6,10},3", "{8,9,10},_s", "{1,5,9},3", "{4,5,6},_s", "{0,4,8},3", "{0,1,2},_s")]
+        self.assertEqual(at, sorted(at))
+        self.assertNotIn("s->v[0] = ", moved)
+        for form, n, over, apart in (("vrcp.p", 2, 0xD0102180, 0xD0100088), ("vrcp.t", 3, 0xD010A200, 0xD0108008),
+                                     ("vrcp.q", 4, 0xD010A380, 0xD0108088), ("vdiv.q over S", 4, 0x6384A380, 0x63818088),
+                                     ("vdiv.q over T", 4, 0x63A38480, 0x63818088), ("vsin.q", 4, 0xD012A380, 0xD0128088)):
+            with self.subTest(form=form):
+                effect = codegen.vfpu_effect(0x5300, over)[0]
+                loop = f"for(int _i={n - 1};_i>=0;_i--){{"
+                self.assertIn(loop, effect)
+                body = effect[effect.index(loop):effect.index("sr_vwrite(") + 10]
+                self.assertIn("sr_vread(_s+_i,", body)
+                self.assertIn("_d[_i]=", body)
+                self.assertNotIn("sr_vfpu_last_lane_read(", effect)
+                self.assertIn("sr_vfpu_last_lane_read(", codegen.vfpu_effect(0x5300, apart)[0])
+
+    def test_vcmp_without_a_lane_and_the_exponent_forms(self):
+        # PSP-VFPU-PREFIX-004. vcmp leaves VFPU_CC alone when no lane has both operands; .q always has four.
+        for word in (0x6C010001, 0x6C010081, 0x6C018001):
+            with self.subTest(word=f"0x{word:08x}"):
+                self.assertIn("if(_lanes) s->vfpuCtrl[3]=", codegen.vfpu_effect(0x5300, word)[0])
+        self.assertNotIn("_lanes", codegen.vfpu_effect(0x5300, 0x6C018081)[0])
+        self.assertIn("sr_vfpu_exponent(s,0,16,0);", codegen.vfpu_effect(0x5300, 0xD0360400)[0])  # vsbz.s
+        self.assertIn("sr_vfpu_exponent(s,0,16,1);", codegen.vfpu_effect(0x5300, 0xD0370400)[0])  # vlgb.s
 
     def test_lane_arithmetic_goes_through_the_nan_rule_helpers(self):
         # Issue #326: C leaves the NaN a NaN-producing + - * / returns to the host, and an

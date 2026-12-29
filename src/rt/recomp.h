@@ -1414,7 +1414,9 @@ static inline void sr_vfpu_const_read(float *r, const CpuState *s, int n, uint32
 
 /* The T operand of vscl and of vmscl's last column: one register in every lane, under the prefix's abs, constant and
  * negate bits. The swizzle is the scalar's own row, not the prefix's, so a constant lane is entry `row` of the table:
- * 0 (3 with abs) in row 0, then 1 (1/3), 2 (1/4) and 1/2 (1/6). PSP-VFPU-PREFIX-002 and -003 record row 0, -004 rows 1 to 3. */
+ * 0 (3 with abs) in row 0, then 1 (1/3), 2 (1/4) and 1/2 (1/6). PSP-VFPU-PREFIX-002 and -003 record row 0, -004 rows
+ * 1 to 3. Rows 1 to 3 are derived from hrydgard/ppsspp bbdc8a8f9847ba777056e8f11f9406cc1c8e18c0,
+ * Core/MIPS/MIPSIntVFPU.cpp Int_VScl and Int_Vmscl. */
 static inline void sr_vfpu_scalar_read(float *r, const CpuState *s, uint8_t idx, int n, uint32_t prefix) {
     const uint8_t lanes[4] = {idx, idx, idx, idx};
     const uint32_t row = idx & 3u, constants = (prefix >> 12) & ((1u << n) - 1u);

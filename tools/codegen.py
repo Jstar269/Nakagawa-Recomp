@@ -4005,7 +4005,8 @@ def _vfpu4_vv2op_basic(addr, w, options, delay_branch_pc):
 
 
 def _ordered_lanes(addr, name, vd, di, si, expr, sp, options, ti=None):
-    # PSP-VFPU-PREFIX-004: vrcp and vdiv. Extend to the other last-lane functions.
+    # PSP-VFPU-PREFIX-004 records this order for vrcp.q and vdiv.q. Their other widths and the other
+    # last-lane functions follow by extension.
     n = len(di)
     tp = "s->vfpuCtrl[1]" if ti else "0xe4u"
     body = (f"float _s[4],_d[4]; " + ("float _t[4]; " if ti else "")
@@ -4618,11 +4619,12 @@ def _vfpu_cross_effect(addr, w, options, delay_branch_pc):
             + _nanv(addr, "vcrs.t", vd, "_d", n, "_s", n, "_t", n, options=options)
             + f"sr_vwrite(s,{_arr(di)},_d,{n},s->vfpuCtrl[2]);{_EAT}")
     return "{ " + body + " }", None, 0
-def _matrix_product(addr, w, name, vd, lines, dst, results, overlap, inputs, options, vector=()):
+def _matrix_product(addr, w, name, vd, lines, dst, results, order, inputs, options, vector=()):
+    # `order` is empty when no operand lies under the destination. Otherwise every lane is written
+    # before the next one in it is computed.
     writes = [f"s->v[{d}]={r};" for d, r in zip(dst, results, strict=True)]
-    if overlap:
-        # Both descending orders fit vmmul. Use columns first, as in the interpreter.
-        compute = " ".join(f"{line} {write}" for line, write in reversed(list(zip(lines, writes, strict=True))))
+    if order:
+        compute = " ".join(f"{lines[i]} {writes[i]}" for i in order)
         body = _nan_matrix(addr, name, vd, results, inputs, vector, options, compute)
     else:
         trap = _nan_matrix(addr, name, vd, results, inputs, vector, options)
@@ -4648,9 +4650,11 @@ def _vfpu_matrix_multiply_effect(addr, w, options, delay_branch_pc):
             vb = ",".join(f"s->v[{mreg_index(vt, side, a, c)}]" for c in range(side))
             lines.append(f"float _m{a}_{b}=sr_vfpu_sop((const float[]){{{va}}},(const float[]){{{vb}}},{side});")
     dst = [mreg_index(vd, side, a, b) for a in range(side) for b in range(side)]
+    # The last lane of every column first, the last column before the others (the overlap cells of issue #40).
     overlap = set(dst) & (_matrix_lanes(vs, side) | _matrix_lanes(vt, side))
+    order = [a * side + b for b in reversed(range(side)) for a in reversed(range(side))] if overlap else []
     return _matrix_product(addr, w, "vmmul", vd, lines, dst,
-        [f"_m{a}_{b}" for a in range(side) for b in range(side)], overlap,
+        [f"_m{a}_{b}" for a in range(side) for b in range(side)], order,
         [f"s->v[{mreg_index(vs, side, b, a)}]" for a in range(side) for b in range(side)]
         + [f"s->v[{mreg_index(vt, side, a, b)}]" for a in range(side) for b in range(side)], options)
 
@@ -4676,10 +4680,11 @@ def _vfpu_matrix_transform_effect(addr, w, options, delay_branch_pc):
             vb.append("1.0f")
         lines.append(f"float _v{i}=sr_vfpu_sop((const float[]){{{','.join(va)}}},"
                      f"(const float[]){{{','.join(vb)}}},{len(va)});")
-    # Extend vtfm4's order to vtfm2, vtfm3 and vhtfm.
+    # Last lane first (issue #40: vtfm2.p, vtfm3.t and vtfm4.q). vhtfm follows by extension.
     columns = set(range(tn)) | {ins}
     overlap = set(di) & ({mreg_index(vs, side, i, k) for i in range(side) for k in columns} | set(ti[:tn]))
-    return _matrix_product(addr, w, "vtfm", vd, lines, di, [f"_v{i}" for i in range(side)], overlap,
+    order = list(reversed(range(side))) if overlap else []
+    return _matrix_product(addr, w, "vtfm", vd, lines, di, [f"_v{i}" for i in range(side)], order,
         [f"s->v[{mreg_index(vs, side, i, k)}]" for i in range(side) for k in range(side)], options,
         [f"s->v[{ti[k]}]" for k in range(tn)])
 
