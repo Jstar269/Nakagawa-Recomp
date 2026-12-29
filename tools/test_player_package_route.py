@@ -2456,7 +2456,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
         import stage_install
         import stage_runtime_dlls
 
-        stage = self.root / "stage"
+        stage: Path = self.root / "stage"
         stage_install.export_source(ROOT, stage / "source")
         stage_runtime_dlls.stage_runtime_dlls(stage / "bin", roots=[], search_dirs=[], env={}, notices=False,
                                               include_ui_fonts=True, repo_root=stage / "source")
@@ -2480,7 +2480,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
             else:
                 shutil.copyfile(content, path)
         listed = (release / "prereqs" / "unpack-list.txt").read_bytes()
-        return self.user_root / "tools" / hashlib.sha256(listed).hexdigest()[:12]
+        unpacked: Path = self.user_root / "tools" / hashlib.sha256(listed).hexdigest()[:12]
+        return unpacked
 
     def test_the_players_unpacking_gives_back_the_whole_source_and_tools(self):
         """The packer's ZIP and the player's own unpacking agree on the real source tree (#4266).

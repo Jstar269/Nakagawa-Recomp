@@ -3610,6 +3610,45 @@ static void test_packed_tools_two_windows_at_once(void) {
     free(fx.list);
 }
 
+/* A drive with room for one release's tools only: there is none while the other's folder is there. */
+static bool packed_room_for_one(const char *path, uint64_t *available) {
+    char other[NATIVE_TEST_PATH_MAX];
+    (void)path;
+    bundle_test_path(other, sizeof(other), s_packed_measured->data, "tools/0123456789ab");
+    *available = nk_platform_path_missing(other) ? (uint64_t)1 << 40 : 0u;
+    return true;
+}
+
+/* After an update on a full drive, what the older release unpacked goes first, as it goes anyway once the
+   new folder is whole. It stays while a build may use it, and then the card says that the disk is full. */
+static void test_packed_tools_of_another_release_make_room(void) {
+    static const char others[] = "tools/0123456789ab/a.txt";
+    PackedFixture fx;
+    PackedWatch watch = {0};
+    NkFileLock build;
+    char path[NATIVE_TEST_PATH_MAX];
+    char code[48];
+    char message[512];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: another release's folder makes room\n");
+    packed_create(&fx, "packed-room", "one", NULL);
+    bundle_test_write(fx.data, others, "the tools of an older release");
+    s_packed_measured = &fx;
+    package_builder_unpack_free_space = packed_room_for_one;
+    packed_lock_path(&fx, "build-package-UCUS00001.lock", path, sizeof(path));
+    memset(&build, 0, sizeof(build));
+    assert(nk_platform_file_lock_acquire(&build, path, 0u));
+    assert(packed_unpack(&fx, &watch, code, message) == PACKAGE_UNPACK_FAILED);
+    assert(strcmp(code, "DISK_FULL") == 0);
+    assert_packed_nothing_left(&fx);
+    nk_platform_file_lock_release(&build);
+    bundle_test_path(path, sizeof(path), fx.data, others);
+    assert(nk_platform_file_exists(path));
+    packed_unpacks(&fx);
+    assert(nk_platform_path_missing(path));
+    package_builder_unpack_free_space = nk_platform_available_disk_bytes;
+    free(fx.list);
+}
+
 static void test_packed_tools_update_and_older_data_folder(void) {
     PackedFixture old;
     PackedFixture next;
@@ -3735,6 +3774,7 @@ static void test_packed_tools(void) {
     test_packed_tools_changed_files_are_refused();
     test_packed_tools_damaged_list_is_refused();
     test_packed_tools_two_windows_at_once();
+    test_packed_tools_of_another_release_make_room();
     test_packed_tools_update_and_older_data_folder();
     test_packed_tools_over_an_older_release();
     puts("[PACKAGE_BUILDER_TEST] packed tools PASS");

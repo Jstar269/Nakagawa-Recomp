@@ -2048,7 +2048,8 @@ def _artifact_build_identity(members: Iterable[ArtifactMember]) -> tuple[str, ..
                 copy.parent.mkdir(parents=True, exist_ok=True)
                 with member.open_bytes() as stream, copy.open("xb") as output:
                     shutil.copyfileobj(stream, output)
-        return package_cache.source_build_identity(Path(folder, "source"))
+        identity: tuple[str, ...] = package_cache.source_build_identity(Path(folder, "source"))
+        return identity
 
 
 def _artifact_check_pack_bytes(name: str, data: bytes, archive: zipfile.ZipFile) -> None:

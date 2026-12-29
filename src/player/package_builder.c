@@ -3999,12 +3999,18 @@ static bool unpack_clean(const char *data_root, const char *keep, bool others) {
     return clean;
 }
 
-static bool unpack_has_room(UnpackJob *job, const char *tools) {
+/* The folders of other releases go, while no build runs that may use one. */
+static void unpack_drop_others(const UnpackJob *job, const char *data_root) {
+    PackageBuildLockScan scan = package_build_scan_locks(data_root);
+    if (!scan.held && scan.problem == PACKAGE_LOCK_SCAN_CLEAR)
+        (void)unpack_clean(data_root, job->list->name, true);
+}
+
+static bool unpack_has_room(const UnpackJob *job, const char *tools) {
     uint64_t available = 0;
     uint64_t needed = job->list->total_bytes +
         (uint64_t)(job->list->count + job->list->folder_count) * UNPACK_CLUSTER_BYTES;
-    if (!package_builder_unpack_free_space(tools, &available) || available >= needed) return true;
-    return unpack_fail_errno(job, ENOSPC);
+    return !package_builder_unpack_free_space(tools, &available) || available >= needed;
 }
 
 static void unpack_locked(UnpackJob *job, const char *data_root, const char *tools) {
@@ -4018,7 +4024,16 @@ static void unpack_locked(UnpackJob *job, const char *data_root, const char *too
     /* Another window finished it while this one waited. */
     if (unpack_whole(folder, job->list, false, NULL)) return;
     (void)unpack_clean(data_root, job->list->name, false);
-    if (!unpack_has_room(job, tools)) return;
+    bool room = unpack_has_room(job, tools);
+    if (!room) {
+        /* On a full drive they make room now, and not once this release is whole. */
+        unpack_drop_others(job, data_root);
+        room = unpack_has_room(job, tools);
+    }
+    if (!room) {
+        (void)unpack_fail_errno(job, ENOSPC);
+        return;
+    }
     if (!bootstrap_remove_tree(job->part)) {
         (void)unpack_fail(job, nk_platform_last_os_error());
         return;
@@ -4032,10 +4047,7 @@ static void unpack_locked(UnpackJob *job, const char *data_root, const char *too
         return;
     }
     (void)nk_platform_sync_dir(tools);
-    PackageBuildLockScan scan = package_build_scan_locks(data_root);
-    if (!scan.held && scan.problem == PACKAGE_LOCK_SCAN_CLEAR) {
-        (void)unpack_clean(data_root, job->list->name, true);
-    }
+    unpack_drop_others(job, data_root);
 }
 
 PackageUnpackResult package_builder_unpack_tools(const char *install_root, const char *data_root,
