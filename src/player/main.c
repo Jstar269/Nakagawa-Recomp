@@ -2331,6 +2331,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
                            bool from_keyboard) {
     if (player_app_asking_remove_fonts(app)) {
         player_app_answer_remove_fonts(app, false);
+    } else if (app->active_view == VIEW_UPDATES && app->update.charge_question) {
+        app->update.charge_question = false;   /* Back answers the question with Cancel */
     } else if (app->active_view == VIEW_SETUP_WIZARD) {
         player_app_wizard_back(app);
     } else if (app->active_view == VIEW_CONTROLLER_SETTINGS) {
@@ -2974,6 +2976,20 @@ typedef struct {
 
 static PlayerUpdateJob *s_update_job;
 
+/* Android ends the player to install an update, and its downloads folder is the app's own, where
+   nobody else can clear up. So the new version removes the APK it came from when it starts.
+   Elsewhere the download is the user's file and stays. */
+static void player_update_clean_up(const PlayerApp *app) {
+    char data_dir[NK_MAX_PATH];
+    char downloads_dir[NK_MAX_PATH];
+    if (nk_platform_host_kind() != NK_HOST_ANDROID ||
+        !nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
+        snprintf(downloads_dir, sizeof(downloads_dir), "%s%cdownloads", data_dir,
+                 nk_platform_path_separator()) >= (int)sizeof(downloads_dir)) {
+        return;
+    }
+    (void)nk_update_remove_installed_apks(downloads_dir, app->player_version);
+}
 
 /* The two keys update signatures are checked with: the ones built into this player
    (update_check.h). The regression build takes TEST-ONLY keys from
@@ -3078,7 +3094,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     /* A download that is unpacked is done with: a check does not keep it, or the page would offer
        an Install that ends in "Already unpacked". */
     if (kind != PLAYER_UPDATE_JOB_CHECK || !app->update.install_dir[0]) {
-        snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
+        memcpy(job->zip_path, app->update.zip_path, sizeof(job->zip_path));
         job->archive_identity = app->update.archive_identity;
     }
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
@@ -3094,9 +3110,11 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                  nk_platform_path_separator()) >= (int)sizeof(job->log_path)) {
         job->log_path[0] = '\0';   /* the unpacker's output then goes nowhere */
     }
+    /* Android installs through the system installer, which needs no folder of its own. */
+    const bool unpacks = nk_platform_host_kind() != NK_HOST_ANDROID;
     /* A portable copy's downloads folder is inside the data the player copies into the
        new version, so that version goes beside this copy instead (#4583). */
-    if (kind == PLAYER_UPDATE_JOB_INSTALL && player_app_uses_portable_data(app) &&
+    if (unpacks && kind == PLAYER_UPDATE_JOB_INSTALL && player_app_uses_portable_data(app) &&
         !nk_update_portable_install_folder(app->install_root, job->release.zip_name,
                                            job->install_dir, sizeof(job->install_dir))) {
         player_update_job_free(job);
@@ -3110,7 +3128,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                                  "copy's data folder.");
         return;
     }
-    if (kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
+    if (unpacks && kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
         !nk_update_install_folder(app->install_root, job->downloads_dir,
                                   job->release.zip_name, job->install_dir,
                                   sizeof(job->install_dir))) {
@@ -3133,6 +3151,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     s_update_job = job;
     job->before = app->update.phase;
     app->update.phase = step;
+    memset(&app->update.error, 0, sizeof(app->update.error));
     app->update.received_bytes = 0;
     app->update.notice = false;
     if (kind == PLAYER_UPDATE_JOB_CHECK) {
@@ -3215,7 +3234,8 @@ static void player_update_poll(PlayerApp *app) {
                 ? PLAYER_UPDATE_CHECKING
                 : job->kind == PLAYER_UPDATE_JOB_DOWNLOAD ? PLAYER_UPDATE_DOWNLOADING
                                                           : PLAYER_UPDATE_INSTALLING;
-            app->update.phase = PLAYER_UPDATE_FAILED;
+            app->update.phase = job->kind == PLAYER_UPDATE_JOB_INSTALL && job->error.retry_install
+                ? PLAYER_UPDATE_DOWNLOADED : PLAYER_UPDATE_FAILED;
         }
     } else if (job->kind == PLAYER_UPDATE_JOB_CHECK) {
         app->update.check = job->check;
@@ -3225,7 +3245,7 @@ static void player_update_poll(PlayerApp *app) {
                            job->check.newest.tag, NK_PLAYER_VERSION);
     } else if (job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
         app->update.refused_tag[0] = '\0';
-        snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
+        memcpy(app->update.zip_path, job->zip_path, sizeof(app->update.zip_path));
         app->update.archive_identity = job->archive_identity;
         app->update.received_bytes = job->release.zip_size;
         app->update.phase = PLAYER_UPDATE_DOWNLOADED;
@@ -4872,11 +4892,13 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             if (!nk_offline()) app->request_cover_art_refresh = true;
             break;
         case PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE:
-            if (app->update.phase == PLAYER_UPDATE_AVAILABLE) {
+            if (player_update_download_chosen(&app->update, nk_platform_connection_may_charge() ||
+                                              player_ui_test_connection_may_charge())) {
                 player_update_start(app, PLAYER_UPDATE_JOB_DOWNLOAD);
             }
             break;
         case PLAYER_UI_SETTINGS_CANCEL_UPDATE:
+            app->update.charge_question = false;
             if (s_update_job && s_update_job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
                 player_update_cancel(s_update_job);
             }
@@ -5089,6 +5111,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE: player_app_set_view(app, VIEW_BUILD_CACHE); break;
         case PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES:
             player_app_toggle_share_system_libraries(app);
+            break;
+        case PLAYER_UI_SETTINGS_TOGGLE_BUILD_WHEN_ADDED:
+            player_app_toggle_build_when_added(app);
             break;
         case PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED: player_app_cycle_build_speed(app); break;
         case PLAYER_UI_SETTINGS_CHOOSE_TEXPACK: player_app_begin_texpack_pick(app); break;
@@ -6843,6 +6868,81 @@ static void destroy_disc_check_job(PlayerDiscCheckJob **job_slot) {
     *job_slot = NULL;
 }
 
+/* The disc check before a build (PlayerBuildDiscCheck, #6154): the image is read whole on this
+   worker. The frame takes its answer; a session that no longer waits cancels it, and an answer
+   that comes all the same starts nothing (player_app_build_disc_check_finish). */
+enum { PLAYER_BUILD_DISC_EVENT_CODE = 0x42444953 };
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt cancel;
+    SDL_AtomicInt finished;
+    PlayerBuildDiscRequest request;
+    PlayerBuildDiscAnswer answer;   /* the worker's until finished */
+} PlayerBuildDiscJob;
+
+static bool build_disc_job_cancelled(void *userdata) {
+    return SDL_GetAtomicInt(&((PlayerBuildDiscJob *)userdata)->cancel) != 0;
+}
+
+static int SDLCALL build_disc_thread_main(void *userdata) {
+    PlayerBuildDiscJob *job = (PlayerBuildDiscJob *)userdata;
+    player_ui_test_hold_build_disc_check();
+    player_build_disc_read(&job->request, build_disc_job_cancelled, job, &job->answer);
+    SDL_SetAtomicInt(&job->finished, 1);
+    /* Only wakes the frame loop: the job may be gone when this is read, so it isn't named. */
+    SDL_Event event;
+    memset(&event, 0, sizeof(event));
+    event.type = SDL_EVENT_USER;
+    event.user.code = PLAYER_BUILD_DISC_EVENT_CODE;
+    SDL_PushEvent(&event);
+    return 0;
+}
+
+static void destroy_build_disc_job(PlayerBuildDiscJob **job_slot) {
+    PlayerBuildDiscJob *job = *job_slot;
+    if (!job) return;
+    SDL_SetAtomicInt(&job->cancel, 1);
+    SDL_WaitThread(job->thread, NULL);
+    player_build_disc_request_free(&job->request);
+    free(job);
+    *job_slot = NULL;
+}
+
+/* One worker at a time: a cancelled one that still waits for its drive holds the next check, not
+   the window. */
+static void player_build_disc_tick(PlayerApp *app, PlayerBuildDiscJob **job_slot) {
+    PlayerBuildDiscJob *job = *job_slot;
+    if (job) {
+        const bool waits =
+            player_app_build_disc_check_waits(app, job->request.session_generation);
+        if (!waits) SDL_SetAtomicInt(&job->cancel, 1);
+        /* The answer starts a build from the library, which a removal is changing and a launch
+           is reading: it waits for both. */
+        if (!SDL_GetAtomicInt(&job->finished) ||
+            (waits && (player_app_removal_running(app) || app->launch_pending))) return;
+        const PlayerBuildDiscAnswer answer = job->answer;
+        destroy_build_disc_job(job_slot);
+        (void)player_app_build_disc_check_finish(app, &answer);
+    }
+    PlayerBuildDiscRequest request;
+    if (!player_app_build_disc_check_take(app, &request)) return;
+    job = (PlayerBuildDiscJob *)calloc(1, sizeof(*job));
+    if (job) {
+        job->request = request;
+        job->thread = SDL_CreateThread(build_disc_thread_main, "nakagawa-build-disc", job);
+        if (job->thread) {
+            *job_slot = job;
+            return;
+        }
+        free(job);
+    }
+    /* No thread to be had: the window waits for the check, which is never left out. */
+    PlayerBuildDiscAnswer answer;
+    player_build_disc_read(&request, NULL, NULL, &answer);
+    player_build_disc_request_free(&request);
+    (void)player_app_build_disc_check_finish(app, &answer);
+}
+
 /* Size labels are snapshots, never work for a draw or an expose. Each tree
    gets its own budget so a large tools folder cannot hide the other sizes. */
 typedef struct {
@@ -7815,7 +7915,12 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
 
     snprintf(line, sizeof(line), "Building %s for this device. This can take a while.", what);
     player_prepare_progress(base, line);
-    if (!player_app_start_package_build(app, index)) {
+    bool started = player_app_start_package_build(app, index);
+    if (app->build_session.checking_disc) {
+        player_app_build_disc_check_run(app);   /* no window to keep drawing */
+        started = app->build_session.is_building || app->active_view != VIEW_ERROR;
+    }
+    if (!started) {
         fprintf(stderr, "[PLAYER] The build did not start: %s\n",
                 app->last_error.message[0] ? app->last_error.message
                                            : "no reason was given.");
@@ -8981,6 +9086,7 @@ struct PlayerRun {
     PlayerStagingJob *staging_job;
     PlayerPsnJob *psn_job;
     PlayerDiscCheckJob *disc_check_job;
+    PlayerBuildDiscJob *build_disc_job;
     PlayerCoverArt cover_art;
     PlayerSteamArtJob *steam_art_job;
     char steam_art_key[NK_STEAM_ART_KEY_MAX + 1u];   /* the user's own; wiped at shutdown */
@@ -13108,6 +13214,7 @@ static void player_frame_requests(PlayerRun *run) {
     /* Rebuild all: the next title starts once nothing else is building,
        and which games an older Nakagawa built is read again when asked. */
     player_app_rebuild_queue_step(app);
+    player_build_disc_tick(app, &run->build_disc_job);
     player_app_update_build_awake(app);
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, false);
 
@@ -13310,7 +13417,7 @@ static bool player_factory_reset_settling(PlayerRun *run) {
         settling = true;
     }
     /* The package checks end by themselves, as the reads for the library's pictures do. */
-    return settling || run->package_status_job || run->outdated_scan_job ||
+    return settling || run->package_status_job || run->outdated_scan_job || run->build_disc_job ||
            player_ui_nk_reading_files(run->next_ui);
 }
 
@@ -13523,6 +13630,7 @@ static int player_shutdown(PlayerRun *run) {
     player_app_finish_content_import(app, false);
     content_import_discard_shutdown(app);
     destroy_disc_check_job(&run->disc_check_job);
+    destroy_build_disc_job(&run->build_disc_job);
     /* Closing waits for the measurement to end, and frees the reset question's folders. */
     if (run->storage.thread) {
         SDL_SetAtomicInt(&run->storage.cancel, 1);
@@ -13681,6 +13789,7 @@ int main(int argc, char *argv[]) {
        run, only the persisted, user-approved switch may start the RA client. */
     if (run.interactive_window && run.screenshot_path == NULL && run.test_view == NULL &&
         !player_ui_test_active(&run.ui_test)) {
+        player_update_clean_up(&run.app);
         player_achievements_start(&run);
         if (run.app.settings.steam_artwork) player_steam_art_load_key(&run);
     }

@@ -1004,6 +1004,86 @@ static int test_overlay_rejects_waves(void) {
     return 1;
 }
 
+/* One launcher frame with the waves at `now_s`, after `input` was pushed (NULL: none). Gives the
+   phase of their first ribbon, or -1 when no waves were drawn, and whether a wave wake is set. */
+static double waves_rest_frame(NkUi *ui, double now_s, const NkUiEvent *input, bool *wakes,
+                               double *wake_at) {
+    const NkUiDrawList *list;
+    double phase = -1.0;
+    size_t i;
+    if (input != NULL) nk_ui_push_event(ui, input);
+    nk_ui_begin(ui, now_s);
+    (void)nk_ui_waves_element(ui, 9u, (NkUiRect){0.0f, 0.0f, 64.0f, 64.0f}, 0u);
+    list = nk_ui_end(ui);
+    for (i = 0u; list != NULL && i < list->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &list->cmd[i];
+        if (cmd->kind == NK_UI_DRAW_CUSTOM && cmd->custom_kind == NK_UI_CUSTOM_WAVES) {
+            phase = ((const NkUiWavesCommand *)cmd->custom)->phase[0][0];
+        }
+    }
+    *wakes = nk_ui_next_wake(ui, wake_at);
+    return phase;
+}
+
+static double waves_phase_at(double clock_s) {
+    NkUiWavePalette palette;
+    NkUiWavesCommand command;
+    memset(&command, 0, sizeof(command));
+    if (!nk_ui_waves_palette(0u, &palette)) return -2.0;
+    nk_ui_waves_command(floor(clock_s / NK_UI_MOTION_WAVE_FRAME) * NK_UI_MOTION_WAVE_FRAME,
+                        64.0f, 64.0f, &palette, &command);
+    return command.phase[0][0];
+}
+
+/* #4027 (the owner's decision of 2026-12-28): the waves behind the launcher stop after 30
+   seconds without input, schedule no wake while they rest, and move on from where they stopped
+   at the next press. A gamepad that is plugged in is no press. */
+static int test_waves_rest_without_input(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUiEvent press, device;
+    NkUi *ui;
+    bool wakes = false;
+    double wake = 0.0, phase;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    memset(&press, 0, sizeof(press));
+    press.type = NK_UI_EV_NAV;
+    press.dir = NK_UI_DIR_DOWN;
+    press.down = true;
+    memset(&device, 0, sizeof(device));
+    device.type = NK_UI_EV_DEVICE;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create launcher context for the waves' rest");
+    phase = waves_rest_frame(ui, 100.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(100.0) && wakes, "#4027: the waves move from the first frame");
+    phase = waves_rest_frame(ui, 129.5, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(129.5) && wakes && wake <= 130.0 + 1e-9,
+          "#4027: 29.5 s without input, the waves still move and wake for their last step");
+    phase = waves_rest_frame(ui, 130.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(130.0) && !wakes,
+          "#4027: at 30 s without input the waves stop and set no wake");
+    phase = waves_rest_frame(ui, 500.0, &device, &wakes, &wake);
+    CHECK(phase == waves_phase_at(130.0) && !wakes,
+          "#4027: resting, they hold where they stopped, and a device plugged in is no press");
+    phase = waves_rest_frame(ui, 900.0, &press, &wakes, &wake);
+    CHECK(phase == waves_phase_at(130.0) && wakes,
+          "#4027: the next press moves them on from where they stopped, with no jump");
+    phase = waves_rest_frame(ui, 910.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(140.0) && wakes,
+          "#4027: after the press they move again on their own clock");
+    (void)waves_rest_frame(ui, 925.0, &press, &wakes, &wake);
+    phase = waves_rest_frame(ui, 950.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(180.0) && wakes,
+          "#4027: each press starts the 30 s anew");
+    phase = waves_rest_frame(ui, 990.0, NULL, &wakes, &wake);
+    CHECK(phase == waves_phase_at(185.0) && !wakes,
+          "#4027: 30 s after the last press they rest again");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 static int test_container_return_contract(void) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
     NkUiConfig config;
@@ -5226,6 +5306,7 @@ int main(int argc, char **argv) {
         !test_word_measure_reads_a_bounded_context() ||
         !test_explicit_ui_scale_values() || !test_typed_prefs_and_events() ||
         !test_theme_access() || !test_overlay_rejects_waves() ||
+        !test_waves_rest_without_input() ||
         !test_container_return_contract() || !test_backend_declarations() ||
         !test_rounding_edges() || !test_progress_sweep() || !test_focused_button_activation() ||
         !test_input_waits_for_a_new_screen_layout() ||

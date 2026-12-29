@@ -644,7 +644,12 @@ What the player does (it suggests a rebuild and never forces one):
   card and the queue moves on.
 * The same queue takes first builds: a game with no package offers Add to
   queue beside BUILD GAME on its page, and Remove from queue while it
-  waits. The library line's Queue opens the queue: the game building first,
+  waits. A game just added joins the queue by itself, once its setup has ended and its package
+  check has found no package (Settings > Build tools and cache > **Build games when added**, on by
+  default, #4009; `build_when_added` in `settings.json`). It is not queued when its own files stop the
+  build, which its page explains. The build tools download still asks first, and a
+  queue that paused because it was refused, or that the user paused, stays paused.
+  The library line's Queue opens the queue: the game building first,
   then the ones that wait, each with Up, Down and Remove, and one Pause button
   that becomes Resume while the queue is paused. Pause lets the build that
   runs finish (a build cannot be suspended halfway; Cancel build stops one),
@@ -753,8 +758,16 @@ The game program writes its events to stderr only when the launcher relays its
 output (`SR_OUTPUT_RELAY`), so they are in the stream, in order. A launcher that
 was ended without a stop (a crash, a killed process) leaves its run file behind;
 the next start removes such files from the cache folder, never one a launcher
-that still runs holds open, and never through a link. Android has no relay yet:
-its game writes the run log itself (#3750 tracks it).
+that still runs holds open, and never through a link.
+
+Android has no relay: its game writes the run log itself, and gives the blocks
+between the first 1 MiB and the last 16 MiB back to the file system while it
+runs. Those parts read as zeros and the file's length and offsets stay as they
+were. Blocks with a `BOOT_EVENT` or `SEMANTIC_BOUNDARY` line stay too, up to
+4 MiB of them, so the file takes about 21 MiB at most. The kept log is the last
+16 MiB, as before. Where the file system refuses, the file ends with an
+`OUTPUT_STOPPED` line and the rest is only in the system log
+([#3750](https://github.com/Jstar269/nakagawa-recomp/issues/3750)).
 
 ### Generated-code stage reuse (bring-up)
 

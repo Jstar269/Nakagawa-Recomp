@@ -609,6 +609,10 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             for (size_t i = 0u; i < sizeof(actions) / sizeof(actions[0]); ++i) {
                 if (actions[i].op == PLAYER_UI_SETTINGS_OPEN_BUILD_CACHE &&
                     model->build_unavailable) continue;
+                /* A device has no file manager that opens the app's own folders (#5924). */
+                if ((actions[i].op == PLAYER_UI_SETTINGS_OPEN_DATA_FOLDER ||
+                     actions[i].op == PLAYER_UI_SETTINGS_OPEN_LOGS) &&
+                    !player_ui_host_is_pc(model->host)) continue;
                 nk_ui_flow_item(ui, &flow,
                                 nk_ui_button_width(ui, actions[i].label, actions[i].flags));
                 /* Up from the first line of buttons, where one sits under the GAME card, is that
@@ -925,6 +929,11 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
     const NkUiTheme *theme = nk_ui_theme(ui);
     PlayerUiUpdateStep step = model->update_step;
     const char *version = safe_text(model->update_version, "");
+    /* Android installs through its own installer: no folder to open, nothing unpacked. */
+    const bool device = !player_ui_host_is_pc(model->host);
+    const bool retry_install = device && step == PLAYER_UI_UPDATE_DOWNLOADED &&
+                               model->update_error_title && model->update_error_title[0];
+    const bool asks = step == PLAYER_UI_UPDATE_AVAILABLE && model->update_charge_question;
     bool busy = step == PLAYER_UI_UPDATE_CHECKING || step == PLAYER_UI_UPDATE_DOWNLOADING ||
                 step == PLAYER_UI_UPDATE_INSTALLING;
     char lead[192];
@@ -943,6 +952,11 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             lead_rgba = theme->ready;
             break;
         case PLAYER_UI_UPDATE_AVAILABLE:
+            if (asks) {
+                (void)snprintf(lead, sizeof(lead), "%s", NK_UI_STR(SETTINGS_UPDATE_CHARGE_QUESTION));
+                lead_rgba = theme->warning;
+                break;
+            }
             (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_AVAILABLE_FORMAT), version);
             lead_rgba = theme->ready;
             break;
@@ -950,11 +964,19 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_DOWNLOADING_FORMAT), version);
             break;
         case PLAYER_UI_UPDATE_DOWNLOADED:
-            (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_VERIFIED_FORMAT), version);
-            lead_rgba = theme->ready;
+            if (retry_install) {
+                (void)snprintf(lead, sizeof(lead), "%s", model->update_error_title);
+                lead_rgba = theme->warning;
+            } else {
+                (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_VERIFIED_FORMAT), version);
+                lead_rgba = theme->ready;
+            }
             break;
         case PLAYER_UI_UPDATE_INSTALLING:
-            (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_INSTALLING_FORMAT), version);
+            (void)snprintf(lead, sizeof(lead),
+                           device ? NK_UI_STR(SETTINGS_UPDATE_INSTALLING_DEVICE_FORMAT)
+                                  : NK_UI_STR(SETTINGS_UPDATE_INSTALLING_FORMAT),
+                           version);
             break;
         case PLAYER_UI_UPDATE_INSTALLED:
             (void)snprintf(lead, sizeof(lead), NK_UI_STR(SETTINGS_UPDATE_INSTALLED_FORMAT), version);
@@ -1063,14 +1085,20 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                              sizeof(NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_ONLY_COMPLETE_FORMAT))];
                 settings_shorten_words(ui, safe_text(model->update_folder, NK_UI_STR(SETTINGS_THE_DOWNLOADS_FOLDER)),
                                        folder, sizeof(folder), 72u);
-                /* Install has not yet run on a real Linux desktop: Experimental there (#5102). */
-                (void)snprintf(summary, sizeof(summary),
-                               model->update_download_only
-                                   ? NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_ONLY_COMPLETE_FORMAT)
-                               : model->host == NK_HOST_LINUX
-                                   ? NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_LINUX_FORMAT)
-                                   : NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT),
-                               folder);
+                if (device) {
+                    (void)snprintf(summary, sizeof(summary), "%s", retry_install
+                                   ? safe_text(model->update_error_message, "")
+                                   : NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_DEVICE));
+                } else {
+                    /* Install has not yet run on a real Linux desktop: Experimental there (#5102). */
+                    (void)snprintf(summary, sizeof(summary),
+                                   model->update_download_only
+                                       ? NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_ONLY_COMPLETE_FORMAT)
+                                   : model->host == NK_HOST_LINUX
+                                       ? NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_LINUX_FORMAT)
+                                       : NK_UI_STR(SETTINGS_UPDATE_DOWNLOAD_COMPLETE_FORMAT),
+                                   folder);
+                }
                 nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
                            nk_ui_text_clamp(ui, summary, &text, inner - 32.0f, 4), &text);
                 /* The notes below are about Install: without it the player unpacks by hand. */
@@ -1104,7 +1132,12 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                 const char *program = model->host == NK_HOST_WINDOWS
                                           ? NK_UI_STR(SETTINGS_UPDATE_PLAYER_PROGRAM)
                                           : NK_UI_STR(SETTINGS_UPDATE_PLAYER_PROGRAM_LINUX);
-                if (settings_update_data_stays(model)) {
+                if (device) {
+                    nk_ui_text(ui, SET_ID_TEXT + 0xD2u,
+                               nk_ui_text_clamp(ui, NK_UI_STR(SETTINGS_UPDATE_INSTALL_COMPLETE_DEVICE), &text,
+                                                inner - 32.0f, 5),
+                               &text);
+                } else if (settings_update_data_stays(model)) {
                     /* After Install: the step that brings the data along, in place of the
                        per-user copy's "carry over". Both folders whole, never shortened:
                        a path wider than the card breaks across lines (#4583). */
@@ -1152,7 +1185,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             default:
                 break;
         }
-        if (!busy &&
+        if (!busy && !asks &&
             scr_wizard_switch(ui, PLAYER_UI_ID_UPDATE_AT_START, SET_ID_TEXT + 0xE0u,
                           NK_UI_STR(SETTINGS_CHECK_AT_START),
                           NK_UI_STR(SETTINGS_UPDATE_CHECK_AT_START_EXPLANATION),
@@ -1168,9 +1201,18 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             switch (step) {
                 case PLAYER_UI_UPDATE_AVAILABLE:
                     if (model->update_can_download &&
-                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_DOWNLOAD, NK_UI_STR(SETTINGS_DOWNLOAD),
+                        /* The question's Download is a button of its own, so NK_UI_BUTTON_FINAL's
+                           second starts with the question: a double click doesn't answer it. */
+                        nk_ui_button(ui, asks ? PLAYER_UI_ID_UPDATE_DOWNLOAD_ANYWAY : PLAYER_UI_ID_UPDATE_DOWNLOAD,
+                                     NK_UI_STR(SETTINGS_DOWNLOAD),
                                      NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL | connects)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE);
+                    }
+                    if (asks) {
+                        if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CANCEL, NK_UI_STR(SETTINGS_CANCEL), 0u)) {
+                            *result = settings_op(PLAYER_UI_SETTINGS_CANCEL_UPDATE);
+                        }
+                        break;
                     }
                     if (!model->update_distrusted &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_PAGE, NK_UI_STR(SETTINGS_OPEN_RELEASE_PAGE),
@@ -1190,13 +1232,15 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                      NK_UI_BUTTON_PRIMARY)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_INSTALL_UPDATE);
                     }
-                    if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER),
+                    if (!device &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER),
                                      model->update_download_only ? NK_UI_BUTTON_PRIMARY : 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_UPDATE_FOLDER);
                     }
                     break;
                 case PLAYER_UI_UPDATE_INSTALLED:
-                    if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER),
+                    if (!device &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER),
                                      NK_UI_BUTTON_PRIMARY)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_UPDATE_FOLDER);
                     }
@@ -1218,14 +1262,17 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                         *result = settings_op(PLAYER_UI_SETTINGS_CHECK_UPDATES);
                     }
                     /* A refused download still has its release page, where the
-                       user can download it by hand, unless its files were refused. */
+                       user can download it by hand, unless its files were refused. On a
+                       device a refused install says to get it from that page too. */
                     if (step == PLAYER_UI_UPDATE_FAILED && !model->update_distrusted &&
-                        model->update_failed_step == PLAYER_UI_UPDATE_DOWNLOADING &&
+                        (model->update_failed_step == PLAYER_UI_UPDATE_DOWNLOADING ||
+                         (device && model->update_failed_step == PLAYER_UI_UPDATE_INSTALLING)) &&
                         model->update_page_url && model->update_page_url[0] &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_PAGE, NK_UI_STR(SETTINGS_OPEN_RELEASE_PAGE), 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE);
                     }
-                    if (install_again &&
+                    /* A device has no folder to open: Android keeps the APK itself. */
+                    if (install_again && !device &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER), 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_UPDATE_FOLDER);
                     }
@@ -1234,7 +1281,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                 default:
                     break;
             }
-            if (step != PLAYER_UI_UPDATE_DOWNLOADING &&
+            if (step != PLAYER_UI_UPDATE_DOWNLOADING && !asks &&
                 nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
                              busy ? NK_UI_BUTTON_PRIMARY : 0u)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_BACK);
@@ -5227,10 +5274,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             const WizardRow rows[] = {
                 {NK_UI_STR(SETTINGS_SHARE_LIBRARIES), settings_on_off(model->share_system_libraries),
                  NK_UI_STR(SETTINGS_BUILD_CACHE_SHARE_LIBRARIES_EXPLANATION)},
+                {NK_UI_STR(SETTINGS_BUILD_WHEN_ADDED), settings_on_off(model->build_when_added),
+                 NK_UI_STR(SETTINGS_BUILD_WHEN_ADDED_EXPLANATION)},
                 {NK_UI_STR(SETTINGS_BUILD_SPEED), safe_text(model->build_speed, NK_UI_STR(SETTINGS_BALANCED)),
                  safe_text(model->build_speed_sentence, "")}
             };
-            /* The two buttons line up on one column at every text size. */
+            /* The buttons line up on one column at every text size. */
             WizardColumn column = scr_wizard_column(ui, rows, sizeof(rows) / sizeof(rows[0]),
                                                     inner - 32.0f, false);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES, SET_ID_TEXT + 0xC0u,
@@ -5238,13 +5287,18 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                               model->share_system_libraries, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_SHARE_LIBRARIES);
             }
+            if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_BUILD_WHEN_ADDED, SET_ID_TEXT + 0xD8u,
+                              rows[1].name, rows[1].sentence,
+                              model->build_when_added, inner - 32.0f, &column)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_BUILD_WHEN_ADDED);
+            }
             /* How much of the PC a game build takes: Background keeps a game smooth. Up and
                Down then walk the three buttons at the right edge in reading order, down to
                Back and up again (#4764). */
             WizardColumn speed_column = column;
             speed_column.down = PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES;
             if (scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_BUILD_SPEED, SET_ID_TEXT + 0xC4u,
-                                 rows[1].name, rows[1].value, rows[1].sentence, false,
+                                 rows[2].name, rows[2].value, rows[2].sentence, false,
                                  inner - 32.0f, &speed_column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED);
             }

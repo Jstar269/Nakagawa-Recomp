@@ -402,7 +402,9 @@ is painted over.
 
 Tokens are in seconds (`NK_UI_MOTION_*`): fast 0.12 (focus, press), base 0.20 (toast, tab rule), slow 0.50 (art
 crossfade); art appears after a 0.6 s rest. The preview-music tokens (after 1.1 s, fading in over 1.0 s and out
-over 0.45 s) are reserved: the player has no preview music. The waves step at 30 Hz. Reduce motion (the setting, or
+over 0.45 s) are reserved: the player has no preview music. The waves step at 30 Hz. After 30 seconds without input
+(`NK_UI_WAVES_REST_S`) they stop where they are and the launcher sets no wake for them; the next press, pointer move or
+push of the stick moves them on from there, with no jump (#4027, `test_waves_rest_without_input`). Reduce motion (the setting, or
 with it on Automatic, Windows' Animation effects turned off or Android's Remove animations on) makes every duration a cut and holds the waves on one
 frame. Nothing ever needs motion to be understood.
 
@@ -1191,7 +1193,8 @@ one that is not its control's in the catalog, and for a row the line pushes out 
 
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
-REMOVE BUILD TOOLS); the online options, the notices, build tools and cache and the removal check are dialog cards.
+REMOVE BUILD TOOLS; #4009: the build games when added switch, on by default); the online options, the notices, build
+tools and cache and the removal check are dialog cards.
 REMOVE IMPORTED FONTS (#5592) on PSP fonts opens a question that says which fonts it removes and how to
 import them again. CANCEL has focus beside REMOVE FONTS. Back cancels. Both answers return to PSP fonts.
 The button is disabled while there is no import to remove.

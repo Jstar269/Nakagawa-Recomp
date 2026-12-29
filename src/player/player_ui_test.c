@@ -264,6 +264,7 @@ static SDL_AtomicInt s_ui_test_start_frames;
 static SDL_AtomicInt s_ui_test_disc_check_frames;
 static SDL_AtomicInt s_ui_test_disc_check_unseen;
 static SDL_AtomicInt s_ui_test_removal_released;
+static SDL_AtomicInt s_ui_test_build_disc_released;
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -614,6 +615,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     if (strcmp(token, "RELEASE_REMOVAL") == 0) {
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL;
+        return 1;
+    }
+    if (strcmp(token, "RELEASE_BUILD_DISC") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_BUILD_DISC;
         return 1;
     }
     /* WAIT_MS=<ms>: at least that long, and until the launcher's work that started by itself has
@@ -1720,7 +1726,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
            "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu "
            "online_play_consented=%d cover_art=%d cheats=%d achievements=%d "
-           "news=%d news_count=%zu no_start_note=%d started_ms=%llu\n",
+           "news=%d news_count=%zu no_start_note=%d started_ms=%llu build_disc_check=%d\n",
            frame_number, (unsigned long long)SDL_GetTicks(),
            player_ui_test_view_name(app->active_view),
            app->selected_game_index,
@@ -1831,7 +1837,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            app->settings.download_cover_art ? 1 : 0, app->settings.cheats ? 1 : 0,
            app->settings.achievements_enabled ? 1 : 0, app->settings.online_news ? 1 : 0,
            app->news_feed.count,
-           no_start_note ? 1 : 0, (unsigned long long)(started_ns / 1000000u));
+           no_start_note ? 1 : 0, (unsigned long long)(started_ns / 1000000u),
+           app->build_session.checking_disc ? 1 : 0);
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
        reads back exactly. A UI regression run refuses the feature's actions unless
@@ -2536,8 +2543,15 @@ void player_ui_test_apply_motion(const PlayerUiTest *t, PlayerApp *app) {
     }
 }
 
+bool player_ui_test_connection_may_charge(void) {
+    return getenv("NK_UI_TEST_CONNECTION_MAY_CHARGE") != NULL;
+}
+
 void player_ui_test_apply_update_settings(PlayerApp *app) {
     if (getenv("NK_UI_TEST_CHECK_AT_START") != NULL) app->settings.check_updates_at_start = true;
+    /* A scripted run that adds a game looks at its page: no build starts by itself, unless the
+       test is about that (#4009). */
+    if (getenv("NK_UI_TEST_BUILD_WHEN_ADDED") == NULL) app->settings.build_when_added = false;
 }
 
 void player_ui_test_set_next_ui(const PlayerUiNk *next_ui) {
@@ -3370,6 +3384,9 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                 *running = false;
             }
             SDL_SetAtomicInt(&s_ui_test_removal_released, 1);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_BUILD_DISC) {
+            SDL_SetAtomicInt(&s_ui_test_build_disc_released, 1);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK) {
             t->wait_layout_frame = t->frame;
@@ -4252,6 +4269,20 @@ void player_ui_test_hold_disc_check(void) {
         return;
     }
     if (hold && hold[0]) SDL_Delay((Uint32)strtoul(hold, NULL, 10));
+}
+
+void player_ui_test_hold_build_disc_check(void) {
+    const char *hold = getenv("NK_UI_TEST_BUILD_DISC_HOLD");
+    if (!hold || !hold[0]) return;
+    printf("[PLAYER_UI_TEST] build_disc_check held main_thread=%d\n",
+           SDL_GetCurrentThreadID() == s_ui_test_main_thread ? 1 : 0);
+    fflush(stdout);
+    /* The bound only keeps a script without the release from hanging. */
+    const uint64_t expired = SDL_GetTicks() + 60000u;
+    while (!SDL_GetAtomicInt(&s_ui_test_build_disc_released) && SDL_GetTicks() < expired)
+        SDL_Delay(1u);
+    printf("[PLAYER_UI_TEST] build_disc_check released\n");
+    fflush(stdout);
 }
 
 /* A package can hand off after the removal before this one was let go: that release is not this one's. */

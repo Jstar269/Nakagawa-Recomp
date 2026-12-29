@@ -244,6 +244,12 @@ struct NkUi {
     } backdrop;
     double now_s;
     double input_read_s;        /* nk_ui_input_read's last */
+    /* The waves' rest (NK_UI_WAVES_REST_S): the frame time of the last input, the seconds they
+       have rested in all, and an input pushed since the last frame. */
+    double waves_input_s;
+    double waves_rested_s;
+    bool waves_input_pending;
+    bool waves_clock_started;
     double final_wait_s;        /* how long a NK_UI_BUTTON_FINAL button takes no press */
     double frame_delta_s;       /* seconds since the previous frame; 0 on the first */
     double frame_period_s;      /* the display's own frame (nk_ui_set_frame_period); 0 unset */
@@ -800,6 +806,10 @@ void nk_ui_push_event(NkUi *ui, const NkUiEvent *event) {
     if (ui == NULL || event == NULL) {
         return;
     }
+    if (event->type != NK_UI_EV_DEVICE &&
+        (event->type != NK_UI_EV_SCROLL || (isfinite(event->y) && event->y != 0.0f))) {
+        ui->waves_input_pending = true;   /* a press, a move or a push of the stick (#4027) */
+    }
     if (event->type == NK_UI_EV_SCROLL) {
         /* A state, not a press: only the newest counts, so none waits in the queue. */
         ui->stick_push = isfinite(event->y) ? fmaxf(-1.0f, fminf(1.0f, event->y)) : 0.0f;
@@ -971,6 +981,18 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     ui->frame_delta_s = ui->frame_clock_started && now_s > ui->now_s ? now_s - ui->now_s : 0.0;
     ui->frame_clock_started = true;
     ui->now_s = now_s;
+    /* The waves count their rest from the first frame and from each frame after an input; the
+       time they rested is left out of their clock, so they move on from where they stopped. */
+    if (!ui->waves_clock_started) {
+        ui->waves_clock_started = true;
+        ui->waves_input_s = now_s;
+    } else if (ui->waves_input_pending && now_s >= ui->waves_input_s) {
+        if (now_s - ui->waves_input_s > NK_UI_WAVES_REST_S) {
+            ui->waves_rested_s += now_s - ui->waves_input_s - NK_UI_WAVES_REST_S;
+        }
+        ui->waves_input_s = now_s;
+    }
+    ui->waves_input_pending = false;
     nk_ui_final_frame(ui, now_s);
     /* Once a frame, as Clay's lifecycle asks: the layout under a still pointer
        may have moved. A frame whose events told Clay already keeps that state,
@@ -2794,6 +2816,19 @@ static bool nk_ui_paint_custom(void *user, void *data, NkUiRect rect, float dens
     return true;
 }
 
+/* The waves' own clock: the frame time less the time they rested, held while they rest. */
+static double nk_ui_waves_clock(const NkUi *ui) {
+    double at = ui->now_s;
+    if (ui->waves_clock_started && at - ui->waves_input_s > NK_UI_WAVES_REST_S) {
+        at = ui->waves_input_s + NK_UI_WAVES_REST_S;
+    }
+    return at - ui->waves_rested_s;
+}
+
+static bool nk_ui_waves_resting(const NkUi *ui) {
+    return ui->waves_clock_started && ui->now_s - ui->waves_input_s >= NK_UI_WAVES_REST_S;
+}
+
 void nk_ui_pages(NkUi *ui, bool change, NkUiPage out, NkUiPage in, NkUiRect mark_from,
                  float glide, float level) {
     if (change) {
@@ -2841,7 +2876,8 @@ bool nk_ui_waves_element(NkUi *ui, NkUiId id, NkUiRect rect, unsigned tint_index
     /* The waves step at 30 Hz (NK_UI_MOTION_WAVE_FRAME), so a backend can keep
        the last frame for every UI redraw in between. */
     nk_ui_waves_command(ui->prefs.reduce_motion ? NK_UI_STILL_TIME_S :
-                            floor(ui->now_s / NK_UI_MOTION_WAVE_FRAME) * NK_UI_MOTION_WAVE_FRAME,
+                            floor(nk_ui_waves_clock(ui) / NK_UI_MOTION_WAVE_FRAME) *
+                                NK_UI_MOTION_WAVE_FRAME,
                         (float)(bounds.x1 - bounds.x0), (float)(bounds.y1 - bounds.y0),
                         &ui->wave_palette, &ui->waves.command);
     ui->waves.command.level = ui->wave_level;
@@ -3110,19 +3146,24 @@ bool nk_ui_laid_out(const NkUi *ui) {
 bool nk_ui_next_wake(const NkUi *ui, double *at_s) {
     /* The waves' step rate (NK_UI_MOTION_WAVE_FRAME); 1 / (1 / 30.0) is 30.0 exactly. */
     const double rate = 1.0 / NK_UI_MOTION_WAVE_FRAME;
-    double frame;
-    if (ui == NULL || !ui->waves.active || ui->prefs.reduce_motion) {
+    double frame, at, rest_at;
+    if (ui == NULL || !ui->waves.active || ui->prefs.reduce_motion || nk_ui_waves_resting(ui)) {
         return false;
     }
-    if (!isfinite(ui->now_s * rate)) {
+    if (!isfinite(nk_ui_waves_clock(ui) * rate)) {
         return false;
     }
-    frame = floor(ui->now_s * rate) + 1.0;
+    frame = floor(nk_ui_waves_clock(ui) * rate) + 1.0;
     if (!isfinite(frame)) {
         return false;
     }
+    /* The next step on the waves' clock, but no later than their rest begins, so that the
+       picture they hold is drawn. */
+    at = frame / rate + ui->waves_rested_s;
+    rest_at = ui->waves_input_s + NK_UI_WAVES_REST_S;
+    if (at > rest_at) at = rest_at;
     if (at_s != NULL) {
-        *at_s = frame / rate;
+        *at_s = at;
     }
     return true;
 }

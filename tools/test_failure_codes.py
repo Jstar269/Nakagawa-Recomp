@@ -193,6 +193,7 @@ PLAYER_NOT_CODES = {
     "DISPLAY_SCALE_CHANGED", "KEY_DOWN", "KEY_UP", "PAD_DPAD_DOWN", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
     "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
     "END_OTHER_PACKAGE_BUILD", "FINISH_ORIGINAL_BUILD", "PICK_HOLD", "PICK_HELD", "RELEASE_REMOVAL",
+    "RELEASE_BUILD_DISC",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
@@ -1099,13 +1100,13 @@ def _cards_without_a_step(text: str, ui_text: dict[str, str]) -> dict[tuple[str,
 _CARD_STEP_ELSEWHERE = {
     ("player_app_launch_finish", "block.code"):
         "nk_launch_describe_spawn_block says what to check, whom to ask and where to report",
-    ("player_app_start_package_build_view", "block.code"):
+    ("player_app_run_package_build", "block.code"):
         "nk_launch_describe_spawn_block, as above",
     ("player_python_blocked", "block.code"):
         "nk_launch_describe_spawn_block, as above",
-    ("player_app_start_package_build_view", "BUILD_TOOLCHAIN_MISSING"):
+    ("player_app_run_package_build", "BUILD_TOOLCHAIN_MISSING"):
         "package_builder_toolchain_missing names what to install",
-    ("player_app_start_package_build_view", "DATA_DIR_UNAVAILABLE"):
+    ("player_build_places", "DATA_DIR_UNAVAILABLE"):
         "player_data_dir_unavailable_text says what to set or how to start Nakagawa",
     ("player_app_open_prerequisite_about", "DATA_DIR_UNAVAILABLE"):
         "player_data_dir_unavailable_text, as above",

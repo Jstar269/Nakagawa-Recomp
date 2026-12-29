@@ -1696,6 +1696,7 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         main = _c_code("src/player/main.c")
         self.assert_has(_c_function_body(main, "player_frame_requests"),
                         r"player_app_rebuild_queue_step\(app\);\s*"
+                        r"player_build_disc_tick\(app, &run->build_disc_job\);\s*"
                         r"player_app_update_build_awake\(app\);",
                         "the launcher's loop no longer follows the build after the queue's step")
         self.assert_has(_c_function_body(main, "player_shutdown"),
@@ -3774,11 +3775,11 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_build_cache_page_leads_to_tool_removal_and_back(self) -> None:
         """#1306: Settings > Build tools and cache holds the shared-library switch, the
         clear button and tool removal; cancelling a removal returns to the page."""
-        # Build speed sits between the switch and the clear button, one more Tab before
-        # Remove build tools.
+        # Build games when added and Build speed sit beside the switch, before the clear button,
+        # which is one Tab before Remove build tools.
         run = self.run_player(
             "build-cache",
-            ("KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "KEY_ESCAPE", "KEY_ESCAPE"),
+            ("KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "KEY_ESCAPE", "KEY_ESCAPE"),
         )
         frames = run["frames"]
         assert isinstance(frames, list)
@@ -3809,11 +3810,11 @@ class NativePlayerUiTests(unittest.TestCase):
         too)."""
         reopen = ("KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_RETURN",
                   "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000", "WAIT_MS=200")
-        # Share libraries, Build speed, Clear: two Tabs, Return. Opened from Settings.
+        # The two switches, Build speed, Clear: three Tabs, Return. Opened from Settings.
         to_page = ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS + (
             "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000")
         cleared = self.next_ui_run(
-            "settings", to_page + ("KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
+            "settings", to_page + ("KEY_TAB", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
                                    "WAIT_MS=200") + reopen)
         notices = self.cache_page_notices(cleared)
         self.assertEqual(
@@ -3823,7 +3824,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         removed = self.next_ui_run(
             "settings",
-            to_page + ("KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+            to_page + ("KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                        "WAIT_VIEW=confirm_remove_tools,5000", "WAIT_LAID_OUT=5000",
                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
                        "WAIT_MS=200")
@@ -3857,7 +3858,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     "settings",
                     ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS
                     + ("KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
-                       "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
+                       "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
                        "WAIT_MS=200"),
                     settings=settings,
                 )
@@ -5828,7 +5829,7 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: the measurement still ran when the folder was deleted, which Windows
         refuses for a folder being listed."""
         run = self.run_player(
-            "build-cache", ("WAIT_ONLY_MS=200", "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB",
+            "build-cache", ("WAIT_ONLY_MS=200", "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", "KEY_TAB",
                             "WAIT_ONLY_MS=1300", "KEY_RETURN", "WAIT_MS=300"),
             env_extra={"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": "20000"},
         )
@@ -11877,7 +11878,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # Right comes straight after the removal card opens, before its buttons are
         # laid out; nk_ui holds it a frame instead of losing it (a slow CI runner did).
         to_removal = ("KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
-                      "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN")
+                      "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN")
         removal = self.next_ui_run(
             "settings",
             ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS + to_removal +
@@ -11932,7 +11933,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_build_cache_sizes_follow_their_folders_and_actions(self) -> None:
         """#4313: settings measures nested files at the same roots the actions use."""
         run = self.next_ui_run(
-            "build-cache", ("WAIT_MS=400", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
+            "build-cache", ("WAIT_MS=400", "KEY_TAB", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
                             "WAIT_MS=400", "KEY_TAB", "KEY_RETURN",
                             "WAIT_VIEW=confirm_remove_tools,5000", "KEY_RIGHT", self.FINAL_WAIT,
                             "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
@@ -12190,6 +12191,26 @@ class NativePlayerUiTests(unittest.TestCase):
         )
         return iso, sha1, cover_png, cover_dir, disc_list
 
+    def test_a_game_just_added_goes_into_the_build_queue(self) -> None:
+        """#4009: with "Build games when added" on, as it is by default, a disc added to the
+        library is in the build queue with no further press; off, it waits on its page for BUILD
+        GAME. Whether the build then runs, asks for the tools or says they are missing is up to
+        the host. Failing before: every added game waited."""
+        with tempfile.TemporaryDirectory(prefix=".build-added-", dir=ROOT) as tmp:
+            iso, _, _, _, disc_list = self.verified_cover_disc(Path(tmp))
+        events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
+                  "KEY_RETURN", "WAIT_VIEW=library|error|prereq_consent|building_package,5000",
+                  "WAIT_MS=2500")
+        for settings, queued in ((None, True), ({"build_when_added": False}, False)):
+            with self.subTest(settings=settings):
+                run = self.next_ui_run(
+                    "library", events, drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
+                    settings=settings, env_extra={"NK_UI_TEST_BUILD_WHEN_ADDED": "1"})
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["games"], "3", "the two synthetic games and the added one")
+                self.assertEqual("1" in {frame["rebuild_queue"] for frame in frames}, queued)
+
     def test_next_ui_cover_art_opt_in_and_refresh(self) -> None:
         """#2632: cover art download is off by default, opt-in via Settings > Online and
         developer (naming thumbnails.libretro.com), matched by exact Redump name with
@@ -12307,7 +12328,7 @@ class NativePlayerUiTests(unittest.TestCase):
                             "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
                             *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
                             "WAIT_VIEW=build_cache,5000", "WAIT_MS=400",
-                            "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                            "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                             "WAIT_COVER_ART=15000", "KEY_ESCAPE", "WAIT_VIEW=settings,5000",
                             "WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000",
                             "WAIT_COVER_ART=15000"),
@@ -12331,7 +12352,7 @@ class NativePlayerUiTests(unittest.TestCase):
                             "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
                             *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
                             "WAIT_VIEW=build_cache,5000", "WAIT_MS=400",
-                            "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                            "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                             "WAIT_MS=1000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
                 settings={"download_cover_art": True},
@@ -12417,7 +12438,7 @@ class NativePlayerUiTests(unittest.TestCase):
                          f"crc=\"{index:08x}\" sha1=\"{sha1}\"/></game>\n"
                          for index, sha1 in enumerate(sha1s)) + "</datafile>\n")
         own = png_pixel(200, 100, 50)
-        refresh = ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+        refresh = ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                    "WAIT_MS=1200")
 
         def run(server: Path | None, covers: dict[str, bytes]) -> tuple[dict[str, bytes], str]:
@@ -12489,7 +12510,7 @@ class NativePlayerUiTests(unittest.TestCase):
             (Path(tmp) / "Cover 0.png").write_bytes(png_pixel(0, 2, 2))
             result = self.next_ui_run(
                 "build-cache",
-                ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                  "WAIT_MS=1200"),
                 library_titles=3, library_verified_sha1s=(sha1,), disc_list=disc_list,
                 settings={"download_cover_art": True, "performance_mode": True},
@@ -15632,6 +15653,34 @@ class NativePlayerUiTests(unittest.TestCase):
         f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_ESCAPE",
         "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200")
 
+    def test_update_download_asks_first_on_a_connection_that_may_charge(self) -> None:
+        """#5103: on a connection that may charge for data, Download first puts the question on
+        the page with Cancel focused, so a press held or repeated downloads nothing. Cancel and
+        Back both close it, and only Download, pressed on the question, fetches the release.
+        Failing before: the first press downloaded at once."""
+        download, cancel = str(0x4523), str(0x4524)   # PLAYER_UI_ID_UPDATE_DOWNLOAD, _CANCEL
+        asks = self.UPDATE_TO_DOWNLOAD + ("WAIT_MS=300",)
+        for case, events in (("asked", asks),
+                             ("Cancel", asks + ("KEY_RETURN", "WAIT_MS=300")),
+                             ("Back", asks + ("KEY_ESCAPE", "WAIT_MS=300"))):
+            with self.subTest(case=case):
+                run, steps, requests = self.update_run(
+                    "updates", events, {}, env_extra={"NK_UI_TEST_CONNECTION_MAY_CHARGE": "1"})
+                self.assertEqual([step["update"] for step in steps], ["available"])
+                self.assertEqual(requests, [UPDATE_RELEASES_URL], "no file was asked for")
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["view"], "updates")
+                focus = [key for key, _ in itertools.groupby(frame["next_focus"] for frame in frames)]
+                expected = [download, cancel] + ([] if case == "asked" else [download])
+                self.assertEqual(focus[-len(expected):], expected, "the question opens on Cancel")
+        _, steps, requests = self.update_run(
+            "updates", asks + ("WAIT_MS=1200", "KEY_LEFT", "KEY_RETURN",
+                               f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}"),
+            {}, env_extra={"NK_UI_TEST_CONNECTION_MAY_CHARGE": "1"})
+        self.assertEqual([step["update"] for step in steps], ["available", "downloaded"])
+        self.assertEqual(len(requests), 5, "the release's four files, each once")
+
     def test_update_download_is_kept_when_the_page_is_left(self) -> None:
         """#5920: a finished download is still there, with Install focused, when the page is left
         and opened again: the check finds the same release, or cannot ask, and the file is as it
@@ -17580,6 +17629,76 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert isinstance(frames, list)
                 self.assertEqual(frames[-1]["error"], error)
                 self.assertEqual(frames[-1]["drop_pending"], "0")
+
+    # #6154: the disc check before a build. Its reader is held in its first read, as on a drive
+    # that does not answer, until the script's RELEASE_BUILD_DISC.
+    HOLD_BUILD_DISC = {**CLI_INSTALL_ROOT, "NK_UI_TEST_BUILD_DISC_HOLD": "1"}
+    CLICK = ("WAIT_ONLY_MS=60", "MOUSE_DOWN", "WAIT_ONLY_MS=60", "MOUSE_UP", "WAIT_ONLY_MS=300")
+
+    def disc_check_frames(self, run: dict[str, object]) -> tuple[list[dict[str, str]],
+                                                                 list[dict[str, str]]]:
+        """The frames while the disc was checked, and those after."""
+        self.assert_next_ui_active(run["stdout"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        held = [index for index, frame in enumerate(frames) if frame["build_disc_check"] == "1"]
+        self.assertTrue(held, run["stdout"])
+        self.assertIn("build_disc_check held main_thread=0", str(run["stdout"]))
+        self.assertEqual(held, list(range(held[0], held[-1] + 1)), "one check, never started again")
+        return frames[held[0]:held[-1] + 1], frames[held[-1] + 1:]
+
+    def test_rebuild_all_keeps_drawing_while_the_disc_is_checked(self) -> None:
+        """#6154: the rebuild's disc check runs on a worker. While its reader waits for the drive
+        the launcher draws, and the game's card says what goes on; the build starts after it.
+        Failing before: the disc was read by the thread that draws."""
+        run = self.next_ui_run(
+            "ready", (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
+                      "KEY_RETURN", "WAIT_ONLY_MS=700", "RELEASE_BUILD_DISC", "WAIT_ONLY_MS=700"),
+            rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
+            env_extra=self.HOLD_BUILD_DISC)
+        held, after = self.disc_check_frames(run)
+        self.assertGreater(int(held[-1]["ticks_ms"]) - int(held[0]["ticks_ms"]), 400)
+        self.assertGreater(len(held), 5, "frames were drawn while the reader waited")
+        self.assertEqual({frame["package_building"] for frame in held}, {"1"})
+        self.assertIn("next_ui_library_status index=0 status=Checking the disc", str(run["stdout"]))
+        self.assertTrue(after, "the reader's answer ended the check")
+        # The build itself, or the card or question about the tools this host does not have.
+        self.assertTrue(after[0]["package_building"] == "1" or
+                        after[0]["view"] in ("error", "prereq_consent"), after[0])
+
+    def test_cancel_works_while_the_disc_is_checked(self) -> None:
+        """#6154: Cancel build ends the check at once, though its reader still waits; the answer
+        that comes later starts nothing."""
+        run = self.next_ui_run(
+            "ready", (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
+                      "KEY_ESCAPE", "WAIT_MS=300", "KEY_RETURN", "WAIT_LAID_OUT=5000",
+                      f"MOUSE_ON={0x2021}", *self.CLICK,                    # the page's Rebuild
+                      "KEY_ESCAPE", "KEY_RIGHT", "KEY_RETURN", "WAIT_ONLY_MS=300",
+                      "RELEASE_BUILD_DISC", "WAIT_ONLY_MS=700"),
+            rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
+            env_extra=self.HOLD_BUILD_DISC)
+        held, after = self.disc_check_frames(run)
+        self.assertEqual({frame["view"] for frame in held}, {"building_package"})
+        self.assertTrue(after, "Cancel ended the check")
+        self.assertIn("build_disc_check released", str(run["stdout"]))
+        self.assertEqual({(frame["view"], frame["package_building"], frame["package_cancelled"])
+                          for frame in after}, {("library", "0", "1")})
+
+    def test_queue_page_removes_a_game_whose_disc_is_checked(self) -> None:
+        """#6154: nothing is built yet while the disc is checked, so the queue page still offers
+        Remove for that game, and says what it waits for."""
+        run = self.next_ui_run(
+            "ready", (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
+                      "KEY_RETURN", "WAIT_ONLY_MS=300", f"MOUSE_ON={0x4A01}", *self.CLICK,
+                      f"MOUSE_ON={0x4A30}", *self.CLICK, "RELEASE_BUILD_DISC", "WAIT_ONLY_MS=700"),
+            rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
+            env_extra=self.HOLD_BUILD_DISC)
+        _, after = self.disc_check_frames(run)
+        texts = [text.upper() for _, _, text in self.queue_texts(run)]
+        self.assertTrue(texts and "CHECKING THE DISC" in texts[0], run["stdout"])
+        self.assertTrue(after, "Remove ended the check")
+        self.assertEqual({(frame["package_building"], frame["rebuild_queue"]) for frame in after},
+                         {("0", "0")})
 
     def test_wizard_controls_east_button_selects_east(self) -> None:
         """The pad's physical east button chooses East even when South currently confirms."""
