@@ -56,7 +56,7 @@ EXPECTED_PRX_SHA256 = {
     "ladder-reloc": "7ea700a4af56737e6f6f61dd3c211d402118d3a6db40726395db72d4ba6513a2",
     "ladder-gap": "f8004a6f62babb4d819337c41fbb9feb0963beb6056413837e6f6bf7866bb55f",
     "ladder-sched": "00fd299577c9cc11f53c5402e794916c3d659e6a11320327120c34a299247373",
-    "ladder-fpu": "a4bae6e8b8e0f6ce2064fb9ed249dd32f2a00f666fab3300f04e87ee91aaa986",
+    "ladder-fpu": "41597caf85d54c45153ec8f935bd3afacc522a91b80dbbcfce86b67828755cb0",
     "ladder-fs": "08c03b1b17693e943554be1e3d3a611ce139d87f07bfa734783de1ef95d1e76e",
     "ladder-title2": "db7b7b26b7b0283f13fc8fd1db540a94011fdc17ccf868cab83678a5249304da",
     "ladder-title2-negative": "a35dffbda426acf3e2faa0a366be98bb181cca57c94521d9512ebec73054b219",
