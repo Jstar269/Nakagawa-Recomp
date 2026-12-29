@@ -4116,7 +4116,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
-                         | {270, 271, 272, 273, 274, 290, 294, 296, 1272}
+                         | {270, 271, 272, 273, 274, 290, 294, 296, 303, 1272}
                          | {285, 286, 287, 288, 293, 298, 299}
                          | {260, 261, 262, 263}
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292}
@@ -5658,6 +5658,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-CPU-COSTS-001", "PSP-WAIT-KINDS-001",
                 # The 2026-12-28 (UTC) hle-libc-pointers run of ff69de1c469a (#6094, boot 451, XMB context).
                 "PSP-HLE-LIBC-PTR-001",
+                # The 2026-12-29 (UTC) vfpu-prefix-rest run of 66c2337765be (#326, boot 504, XMB context).
+                "PSP-VFPU-PREFIX-004",
                 # The 2026-12-26 (UTC) thread-time and module-calls runs (#6094, boots 438, 442, 440, 412 and 450).
                 "PSP-HLE-THREAD-TIME-001", "PSP-HLE-THREAD-TIME-002", "PSP-HLE-MODULE-CALLS-001",
                 "PSP-HLE-MODULE-CALLS-002", "PSP-HLE-MODULE-CALLS-003",
@@ -6683,6 +6685,11 @@ class ProbeInspectionTests(unittest.TestCase):
                                   "--session-id", "test-inspection"])
         self.assertEqual(stopped.exception.code, 2)
         self.assertIn("probe inspection: smoke: device paths: unlisted 'ms0:/copy.txt'", error.getvalue())
+
+    def test_the_link_reads_without_a_time_limit_unless_told_otherwise(self) -> None:
+        with patch("psp_oracle.run_psplink.run_campaign_plan", return_value=(0, {})) as run, redirect_stdout(io.StringIO()):
+            self.assertEqual(run_psplink_main(["--campaign-plan", "plan.json", "--dry-run"]), 0)
+        self.assertEqual(run.call_args.kwargs["usbhostfs_argv"], ["usbhostfs_pc", "-t", "0", "{host0_root}"])
 
 
 class RawRecordReaderTests(unittest.TestCase):
@@ -10638,7 +10645,7 @@ class HleIssuesProbeTests(unittest.TestCase):
         for section in [("HLE_CASE_VFPU_FORMS",), ("HLE_CASE_INTR_CAUSE",), ("HLE_CASE_CPU_EDGES",),
                         ("HLE_CASE_INTR_ORDER",),
                         ("HLE_CASE_CPU_LOOPS",), ("HLE_CASE_IO_TIMES",),
-                        ("HLE_CASE_VFPU_PREFIX_FORMS", "HLE_CASE_VFPU_PREFIX_WIDTHS"),
+                        ("HLE_CASE_VFPU_PREFIX_FORMS", "HLE_CASE_VFPU_PREFIX_WIDTHS", "HLE_CASE_VFPU_PREFIX_REST"),
                         *((macro,) for macro in [*new_macros, *reversed(macros)])]:
             start = text.rindex(f"#if {' || '.join(f'PSP_ORACLE_CASE == {macro}' for macro in section)}\n")
             closing = f"#endif /* {', '.join(section)} */"
@@ -10817,6 +10824,7 @@ class HleIssuesProbeTests(unittest.TestCase):
                 "|| PSP_ORACLE_CASE == 184 "
                 "|| PSP_ORACLE_CASE == 293 "
                 "|| PSP_ORACLE_CASE == 298 "
+                "|| PSP_ORACLE_CASE == 303 "
                 "|| PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286 || PSP_ORACLE_CASE == 287 "
                 "|| PSP_ORACLE_CASE == 248\n")
         self.assertIn(head, self.probe)
@@ -14345,17 +14353,18 @@ class VfpuReservedWidthsProbeTests(unittest.TestCase):
 
 
 class VfpuPrefixFormsProbeTests(unittest.TestCase):
-    """CASE=vfpu-prefix-forms (293, PSP-VFPU-PREFIX-002) and vfpu-prefix-widths (298, PSP-VFPU-PREFIX-003) in
-    probe_hle_issues.c: the #326 forms that vfpu-prefix-state left out and their other widths, each under vpfxs, vpfxt
-    and vpfxd. The tables, the parser and the manifest name the
-    same rows in the same order; every word is one the runtime already runs without a prefix; each cell sets all three
-    prefixes right before its word and has the caches told of the new code. Both cases are measured."""
+    """CASE=vfpu-prefix-forms (293, PSP-VFPU-PREFIX-002), vfpu-prefix-widths (298, PSP-VFPU-PREFIX-003) and
+    vfpu-prefix-rest (303, PSP-VFPU-PREFIX-004) in probe_hle_issues.c: the #326 forms that vfpu-prefix-state left out,
+    their other widths and the cells those two left open, each under vpfxs, vpfxt and vpfxd. The tables, the parser and
+    the manifest name the same rows in the same order; every word is one the runtime already runs without a prefix; each
+    cell sets all three prefixes right before its word and has the caches told of the new code. All three are measured."""
 
     makefile: ClassVar[str]
     probe: ClassVar[str]
     section: ClassVar[str]
     forms: ClassVar[list[tuple[str, int, str, str]]]
     widths: ClassVar[list[tuple[str, int, str, str]]]
+    rest: ClassVar[list[tuple[str, int, str, str]]]
     rows: ClassVar[dict[str, dict[str, Any]]]
 
     @classmethod
@@ -14365,19 +14374,21 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
         cls.probe = probe_source(fixture / "probe_hle_issues.c")
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         start = cls.probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_FORMS || "
-                                 "PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS\n")
+                                 "PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_WIDTHS || "
+                                 "PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST\n")
         cls.section = _c_code(cls.probe[start:cls.probe.index("#endif /* HLE_CASE_VFPU_PREFIX_FORMS, ", start)])
         table = cls.section[cls.section.index("s_pf_forms[PF_FORMS] = {"):]
-        cls.widths, cls.forms = ([
+        cls.widths, cls.rest, cls.forms = ([
             (name, int(word, 16), operands, result) for name, word, operands, result in re.findall(
                 r'\{"([\w-]+)", 0x([0-9a-f]{8})u, (PF_\w+), (PF_\w+)\},', part)]
-            for part in table[:table.index("};")].split("#else\n"))
+            for part in re.split(r"#(?:elif [^\n]*|else)\n", table[:table.index("};")]))
         manifest = json.loads((root / "tools" / "psp_oracle" / "manifest.json").read_text(encoding="utf-8"))
         cls.rows = {test["id"]: test for test in manifest["tests"]}
 
     def test_route_and_log(self) -> None:
         for case, test_id, number in (("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", 293),
-                                      ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", 298)):
+                                      ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", 298),
+                                      ("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", 303)):
             with self.subTest(case=case):
                 file = case.replace("-", "_")
                 self.assertIn(f"else ifeq ($(CASE),{case})\nCASE_ID = {number}\n", self.makefile)
@@ -14392,29 +14403,68 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
     def test_every_form_is_one_the_runtime_runs_without_a_prefix(self) -> None:
         self.assertEqual([name for name, *_rest in self.forms], list(parse_golden.VFPU_PREFIX_FORMS))
         self.assertEqual([name for name, *_rest in self.widths], list(parse_golden.VFPU_PREFIX_WIDTHS))
-        self.assertIn(f"HLE_CASE_VFPU_PREFIX_WIDTHS\n#define PF_FORMS {len(self.widths)}u\n#else\n"
+        self.assertEqual([name for name, *_rest in self.rest], list(parse_golden.VFPU_PREFIX_REST))
+        self.assertIn(f"HLE_CASE_VFPU_PREFIX_WIDTHS\n#define PF_FORMS {len(self.widths)}u\n"
+                      f"#elif PSP_ORACLE_CASE == HLE_CASE_VFPU_PREFIX_REST\n#define PF_FORMS {len(self.rest)}u\n#else\n"
                       f"#define PF_FORMS {len(self.forms)}u\n", self.section)
         self.assertEqual(len({word for _name, word, *_rest in self.forms}), 69)
         self.assertEqual(len({word for _name, word, *_rest in self.widths}), 66)
+        self.assertEqual(len({word for _name, word, *_rest in self.rest}), 52)
         # vsbn.s runs again with operands whose low byte is not 0.
         self.assertEqual({word for _name, word, *_rest in self.forms} & {word for _name, word, *_rest in self.widths},
                          {0x61010008})
         size = {"s": 0x0000, "p": 0x0080, "t": 0x8000, "q": 0x8080}
-        # C200, S200 or M200; S000 for the seed; the first or the second operand.
-        dest = {"PF_PLAIN": 0x08, "PF_MATRIX": 0x08, "PF_SEED": 0x00, "PF_ON_S": 0x00, "PF_ON_T": 0x01}
-        for name, word, operands, result in self.forms + self.widths:
+        # C200, S200 or M200; S000 for the seed; C000, C010 or C030, and M000, which hold operands; vcmp's condition 0.
+        dest = {"PF_PLAIN": (0x08,), "PF_MATRIX": (0x08,), "PF_SEED": (0x00,), "PF_OVER": (0x00, 0x01, 0x03),
+                "PF_OVER_M": (0x00,), "PF_CC": (0x00,)}
+        for name, word, operands, result in self.forms + self.widths + self.rest:
             with self.subTest(form=name):
                 codegen.vfpu_effect(0x08804000, word)  # PSP-VFPU-PREFIX-004 adds vsbz.s and vlgb.s
                 # vhtfm and vtfm differ in the size bits alone, so vhtfm carries those of one lane less.
                 lanes = name.split("-")[1]
                 self.assertEqual(word & 0x8080, size["sspt"["sptq".index(lanes)] if "vhtfm" in name else lanes])
-                self.assertEqual(word & 0x7F, dest[result])
-                self.assertEqual(result == "PF_MATRIX", word >> 26 == 0x3C and name.startswith("vm"))
+                self.assertIn(word & 0x7F, dest[result])
+                self.assertEqual(result in ("PF_MATRIX", "PF_OVER_M"), word >> 26 == 0x3C and name.startswith("vm"))
+                self.assertEqual(result == "PF_CC", word >> 23 == 0xD8)
                 self.assertIn(operands, ("PF_FLOAT", "PF_COMPARE", "PF_WORD"))
         # What changes the most comes last.
         for forms, count in ((self.forms, 4), (self.widths, 12)):
             self.assertEqual([name for name, _w, _o, result in forms if result == "PF_MATRIX"],
                              [name for name, *_rest in forms[-count:]])
+
+    def test_the_last_case_reads_and_writes_the_registers_its_names_say(self) -> None:
+        s000, s011, s012, s013, s033, s102 = 0x00, 0x21, 0x41, 0x61, 0x63, 0x44
+        c000, c030, r000, r002, r003, c100 = 0x00, 0x03, 0x20, 0x22, 0x23, 0x04
+        m000, e000, m100, m200, c200 = 0x00, 0x20, 0x04, 0x08, 0x08     # vmmul's S field holds the turned matrix
+        fields = {name: (word & 0x7F, word >> 8 & 0x7F, word >> 16 & 0x7F) for name, word, *_rest in self.rest}
+        for name, expected in {
+                "vscl-t-r1": (c200, c000, s011), "vscl-q-r1": (c200, c000, s011), "vscl-q-r2": (c200, c000, s012),
+                "vscl-q-r3": (c200, c000, s013), "vmscl-q-r2": (m200, m000, s102), "vmscl-t-inf": (m200, m100, s011),
+                "vrcp-q-03": (c000, r003), "vrcp-q-30": (c030, r000), "vdiv-q-s03": (c000, r003, c100),
+                "vdiv-q-s30": (c030, r000, c100), "vdiv-q-t03": (c000, c100, r003), "vqmul-q-s03": (c000, r003, c100),
+                "vcrsp-t-t02": (c000, c100, r002), "vtfm4-q-dt": (c000, m100, c000), "vtfm4-q-ds": (c000, m000, c100),
+                "vmmul-q-ds": (m000, m000 | e000, c100), "vmmul-q-dt": (m000, m100 | e000, m000),
+                "vmscl-q-e": (m000, e000, c100), "vmscl-q-k00": (m000, m100, s000), "vmscl-q-k33": (m000, m100, s033),
+                "vmmov-q-e": (m000, e000), "vmmov-t-e": (m000, e000)}.items():
+            with self.subTest(form=name):
+                self.assertEqual(fields[name][:len(expected)], expected)
+        whole = [name for name, _w, _o, result in self.rest if result == "PF_OVER_M"]
+        self.assertEqual(whole, list(parse_golden.VFPU_PREFIX_REST[-7:]))
+        self.assertEqual([name for name, _count in parse_golden.VFPU_PREFIX_REST_ROWS if name.endswith("-m")],
+                         [f"{name}-m" for name in whole])
+        def words(table: str) -> list[int]:
+            found = _matched(re.search(re.escape(table) + r" = \{(.*?)\n\};", self.section, re.DOTALL))
+            return [int(value, 16) for value in re.findall(r"0x([0-9a-f]{8})u", found.group(1))]
+        # S011 is -infinity in set 1 of PF_FLOAT, so that 0 times the scalar of vscl-t-r1 and vmscl-t-inf is no zero.
+        self.assertEqual(words("s_pf_sets[3][PF_SETS][8]")[8 + 5], 0xFF800000)
+        values = words("s_pf_values[PF_VALUES]")
+        self.assertEqual((len(values), len(set(values))), (32, 32))
+        for low, high in ((0, 0), (1, 0x7FFFFF), (0x800000, 0x7F7FFFFF), (0x7F800000, 0x7F800000),
+                          (0x7F800001, 0x7FBFFFFF), (0x7FC00000, 0x7FFFFFFF)):
+            self.assertEqual({value >> 31 for value in values if low <= value & 0x7FFFFFFF <= high}, {0, 1})
+        note = _c_function_bodies(self.section)["pf_note_cc"]
+        self.assertIn("cond < 16u", note)
+        self.assertIn("f->word | cond", note)
 
     def test_a_cell_sets_all_three_prefixes_right_before_its_word(self) -> None:
         bodies = _c_function_bodies(self.section)
@@ -14435,36 +14485,63 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
                          {"sceKernelDcacheWritebackAll", "sceKernelIcacheInvalidateAll"})
         for banned in ("while (", "do {", "goto ", "malloc(", "kuKernel", "sctrl"):
             self.assertNotIn(banned, self.section)
-        self.assertLess(bodies["pf_row"].index("hle_step(name);"), bodies["pf_row"].index("pf_run("))
+        for body in (bodies["pf_row"], bodies["pf_whole"]):
+            self.assertLess(body.index("hle_step(name);"), body.index("pf_run("))
 
     def test_the_prefix_words(self) -> None:
-        def table(name: str) -> list[int]:
+        def table(name: str) -> list[list[int]]:
             found = _matched(re.search(rf"{name}\[PF_CELLS\](?:\[3\])? = \{{(.*?)\n\}};", self.section, re.DOTALL))
-            return [int(value, 16) for value in re.findall(r"0x([0-9a-f]+)u", re.sub(r"\b0u", "0x0u", found.group(1)))]
-        source, dest = table("s_pf_source"), table("s_pf_dest")
-        self.assertEqual((len(source), len(set(source)), len(dest)), (8, 8, 24))
-        for word in source + dest[0::3] + dest[1::3]:
-            self.assertEqual(word & ~0xFFFFF, 0)
-        for word in dest[2::3]:
-            # Saturation is 0, 1 or 3 a lane; only the four mask bits stand above it.
-            self.assertEqual(word & ~0xFFF, 0)
-            self.assertNotIn(2, [word >> 2 * lane & 3 for lane in range(4)])
+            return [[int(value, 16) for value in re.findall(r"0x([0-9a-f]+)u", re.sub(r"\b0u", "0x0u", part))]
+                    for part in re.split(r"\n#[^\n]*", found.group(1))]
+        [source], [both, rest, old, _end] = table("s_pf_source"), table("s_pf_dest")
+        self.assertEqual((len(source), len(set(source))), (8, 8))
         self.assertNotIn(0xE4, source)
+        for dest in (both + old, both + rest):
+            self.assertEqual(len(dest), 24)
+            for word in source + dest[0::3] + dest[1::3]:
+                self.assertEqual(word & ~0xFFFFF, 0)
+            for word in dest[2::3]:
+                # Saturation is 0, 1 or 3 a lane; only the four mask bits stand above it.
+                self.assertEqual(word & ~0xFFF, 0)
+                self.assertNotIn(2, [word >> 2 * lane & 3 for lane in range(4)])
+        # Case 303: constants in both operands whose product counts in lanes 2 and 3; then w first, which no width but
+        # .q has, in both, and negated in the first and in the second alone.
+        constant = (0.0, 1.0, 2.0, 0.5)
+        self.assertEqual([word & 0xFF00 for word in rest[:2]], [0xF000, 0xF000])
+        for lane in (2, 3):
+            self.assertNotEqual(constant[rest[0] >> 2 * lane & 3] * constant[rest[1] >> 2 * lane & 3], 0.0)
+        self.assertEqual(rest[3:], [0x1B, 0x1B, 0, 0xF001B, 0xE4, 0, 0xE4, 0xF001B, 0])
 
     def test_stream_shape_and_manifest(self) -> None:
         for case, test_id, first, last, forms in (
                 ("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", "vsgn-q", "vmmul-q", 69),
-                ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", "vdiv-t", "vmmul-t", 66)):
+                ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", "vdiv-t", "vmmul-t", 66),
+                ("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", "vcmp-s", "vmmov-t-e", 52)):
             with self.subTest(case=case):
                 spec, counts = CAMPAIGN_PROBE_CASES[case]
                 self.assertEqual(spec.terminal_case, f"{case}-done")
-                self.assertEqual(len(spec.semantic_cases), 5 + 7 * forms)
+                # The third has a table of values with its two rows, and a whole matrix for each of its last seven forms.
+                more = 3 + 7 if case == "vfpu-prefix-rest" else 0
+                self.assertEqual(len(spec.semantic_cases), 5 + 7 * forms + more)
                 self.assertEqual((counts[f"{first}-n"], counts[f"{first}-s0"], counts[f"{last}-d1"],
                                   counts["prefixes-st"]), (14, 34, 34, 8))
                 self.assertEqual(self.rows[test_id]["case_ids"], [*spec.semantic_cases, spec.terminal_case])
                 self.assertEqual(self.rows[test_id]["hardware_evidence"], "MEASURED")
                 self.assertEqual(self.rows[test_id]["evidence_cases"], self.rows[test_id]["case_ids"])
                 self.assertEqual(self.rows[test_id]["issues"], [326])
+
+    def test_the_rest_has_time_and_its_row_and_page_name_the_same_run(self) -> None:
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["vfpu-prefix-rest"], 120)
+        note = self.rows["PSP-VFPU-PREFIX-004"]["measurement_note"]
+        run = re.fullmatch(r"Measured by one (\S+) \(UTC\) PSP-3000 launch \((boot \d+, XMB context)\) of commit "
+                           r"(\w{12}), case vfpu-prefix-rest: (\d+) records .*", note)
+        assert run is not None
+        date, launch, commit, count = run.groups()
+        self.assertEqual(int(count), len(self.rows["PSP-VFPU-PREFIX-004"]["case_ids"]) - 1)
+        page = (Path(__file__).resolve().parents[1] / "docs" / "HARDWARE_ORACLE.md").read_text(encoding="utf-8")
+        self.assertIn(f"| `vfpu-prefix-rest` | `PSP-VFPU-PREFIX-004` | `MEASURED` ({date} UTC, PSP-3000, {launch}, "
+                      f"`{commit}`; {count} records and the done record, ", page)
+        self.assertIn(f"`PSP-VFPU-PREFIX-004` (PSP-3000, {date} UTC, {launch.split(',')[0]}, ", page)
 
 
 class VfpuCcCmovProbeTests(unittest.TestCase):
@@ -26261,6 +26338,7 @@ class Record20261015Tests(unittest.TestCase):
             ("vfpu-reserved-widths", "PSP-VFPU-RESERVED-001", "MEASURED"),
             ("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", "MEASURED"),
             ("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", "MEASURED"),
+            ("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", "MEASURED"),
             ("hle-savedata-nodata", "PSP-HLE-SAVEDATA-NODATA-001", "CAPTURED"),
             ("sas-adsr", "PSP-SAS-002", "MEASURED"),
             ("sas-mix", "PSP-SAS-003", "MEASURED"),

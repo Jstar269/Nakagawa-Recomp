@@ -3094,6 +3094,17 @@ VFPU_PREFIX_WIDTHS = (
     "vhtfm3-t", "vcrsp-t-ds", "vcrsp-t-dt", "vqmul-q-ds", "vqmul-q-dt", "vmmov-p", "vmmov-t", "vmidt-p",
     "vmidt-t", "vmzero-t", "vmzero-q", "vmone-p", "vmone-q", "vmscl-p", "vmscl-t", "vmmul-p", "vmmul-t",
 )
+# vfpu-prefix-rest (303): the cells that docs/HARDWARE_ORACLE.md called extended by rule or refused. The last seven write
+# a matrix over an operand and have a row <form>-m, that matrix as a whole; `values` are the operands of the two rows
+# after it.
+VFPU_PREFIX_REST = (
+    "vcmp-s", "vcmp-p", "vcmp-t", "vcmp-q", "vsub-p", "vmul-t", "vscl-p", "vmov-p", "vneg-s", "vneg-p", "vabs-s",
+    "vabs-p", "vsat1-p", "vmax-s", "vmin-p", "vsge-s", "vsge-p", "vslt-p", "vscmp-s", "vcmovt-s-0", "vcmovt-s-1",
+    "vcmovt-p-6", "vcmovt-t-0", "vcmovf-t-1", "vcmovf-t-6", "vtfm2-p", "vhtfm2-p", "vtfm3-t", "vhtfm3-t",
+    "vscl-t-r1", "vscl-q-r1", "vscl-q-r2", "vscl-q-r3", "vrcp-q-03", "vrcp-q-30", "vdiv-q-s03", "vdiv-q-s30",
+    "vdiv-q-t03", "vqmul-q-s03", "vcrsp-t-t02", "vtfm4-q-dt", "vtfm4-q-ds", "vmscl-q-r2", "vmscl-t-inf", "vmmov-t",
+    "vmmul-q-ds", "vmmul-q-dt", "vmscl-q-e", "vmscl-q-k00", "vmscl-q-k33", "vmmov-q-e", "vmmov-t-e",
+)
 _VFPU_PREFIX_TABLES = (
     ("prefixes-st", 8), ("prefixes-d", 24), ("operands-float", 24), ("operands-compare", 24), ("operands-word", 24))
 VFPU_PREFIX_FORMS_ROWS, VFPU_PREFIX_WIDTHS_ROWS = (
@@ -3102,6 +3113,11 @@ VFPU_PREFIX_FORMS_ROWS, VFPU_PREFIX_WIDTHS_ROWS = (
     for forms in (VFPU_PREFIX_FORMS, VFPU_PREFIX_WIDTHS))
 _register_campaign_probe("vfpu-prefix-forms", "PSP-VFPU-PREFIX-002", VFPU_PREFIX_FORMS_ROWS)
 _register_campaign_probe("vfpu-prefix-widths", "PSP-VFPU-PREFIX-003", VFPU_PREFIX_WIDTHS_ROWS)
+VFPU_PREFIX_REST_ROWS = (
+    *_VFPU_PREFIX_TABLES, ("values", 32), ("vsbz-s-values", 32), ("vlgb-s-values", 32),
+    *((f"{form}-{row}", 14 if row == "n" else 34) for form in VFPU_PREFIX_REST
+      for row in ("n", "s0", "s1", "t0", "t1", "d0", "d1", *(("m",) if form in VFPU_PREFIX_REST[-7:] else ()))))
+_register_campaign_probe("vfpu-prefix-rest", "PSP-VFPU-PREFIX-004", VFPU_PREFIX_REST_ROWS)
 
 # ge-sample (109, probe_ge_sample.c): the #282 GE texture sample-point cells. Every draw is
 # emitted on every run, so the stream is fixed-shape: per mapping, primitive (triangle pair
@@ -5212,7 +5228,7 @@ HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause
                                    "vfpu-prefix-state",
                                    "vfpu-wider-ops",
                                    "vfpu-reserved-widths",
-                                   "vfpu-prefix-forms", "vfpu-prefix-widths"})
+                                   "vfpu-prefix-forms", "vfpu-prefix-widths", "vfpu-prefix-rest"})
 
 #: hle-kernel-pool-bounds fixed-pool (create, delete) cell pairs.
 HLE_POOL_BOUNDS_FPL_PAIRS = (
