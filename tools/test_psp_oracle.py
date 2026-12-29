@@ -20058,6 +20058,15 @@ class FontCallsProbeTests(unittest.TestCase):
         self.assertTrue(made)
         self.assertEqual([value for value in made if not value.startswith(("fnt_newlib(", "sceFontNewLib(")) and value != "0u"], [])
 
+    def test_the_case_that_runs_asks_nothing_that_stopped_a_thread(self) -> None:
+        """On boot 408 a character and a picture of a font whose memory was zeros stopped the thread that asked. 250
+        gives no call a NULL font, and a closed one only to the info and the close, which answered."""
+        source = self.section.split("#if PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS", 1)[1].split("#else", 1)[0]
+        self.assertNotRegex(source, r"(?:sceFontClose|fnt_info_row|fnt_char_row|fnt_image_row)\((?:0u?|NULL)\b")
+        closed = source.split("static void fnt_closed_group(void)", 1)[1].split("\n}\n", 1)[0]
+        self.assertEqual(re.findall(r"\b(sceFont\w+|fnt_\w+_row)\(", closed), ["sceFontClose", "fnt_info_row", "sceFontClose"])
+        self.assertIn("#define FNT_HANGS_MAX 3u\n", self.section)
+
     def test_the_case_that_hung_the_console_is_not_built(self) -> None:
         self.assertIn("else ifeq ($(CASE),hle-font-faults)\nCASE_ID = 251\n", self.makefile)
         before_sdk = self.probe.split("#include", 1)[0]
@@ -20869,6 +20878,13 @@ class HleArgProbeTests(unittest.TestCase):
         self.assertFalse(set(sizes) & set(self.ACCEPTED_SIZES))
         self.assertLessEqual(max(sizes), block)  # the whole size it names is the probe's own memory
         self.assertEqual(re.findall(r"init\((\w+)\)", section), ["s_ua_block"])
+        # A dialog that opened all the same is shut down when it is finished, never while it runs: on boot 276 that call
+        # never returned and the console switched itself off.
+        close = section.split("static void hle_ua_close(", 1)[1].split("\n}\n", 1)[0]
+        self.assertEqual(re.findall(r"if \((status [^)]*)\) \{\s+(?:\(void\)d->(\w+)\([^)]*\)|return);", close),
+                         [("status <= 0", ""), ("status == 2", "update"), ("status == 3", "shutdown")])
+        self.assertEqual(close.count("d->shutdown("), 1)
+        self.assertIn("if ((int)w[6] > 0) {\n                hle_ua_close(d);", section)
         busy = self._section("HLE_CASE_UTILITY_BUSY")
         self.assertIn("s_ub_refused[0] = 0x10u;", busy)
         self.assertNotIn(0x10, self.ACCEPTED_SIZES)
@@ -20877,6 +20893,7 @@ class HleArgProbeTests(unittest.TestCase):
                          [("init", "s_ub_refused"), ("nkUtilSavedataInitStart", "s_ub_refused"),
                           ("nkUtilSavedataInitStart", "s_ub_block")])
         self.assertIn("s_ub_block[0x30u / 4u] = 22u;", busy)
+        self.assertIn("if (n >= 2u && (int)w[2] <= 0) {", busy)
 
     def test_a_kernel_address_always_names_the_probes_own_memory(self) -> None:
         section = self._section("HLE_CASE_LIBC_POINTERS")

@@ -8461,7 +8461,7 @@ int sceFontGetCharGlyphImage(uint32_t font, uint32_t code, FntImage *image);
 #define FNT_NOT_RESIDENT 0x8002013au    /* the import has no library behind it */
 #define FNT_STALL_US 3000000u
 #define FNT_POLL_US 50000u
-#define FNT_HANGS_MAX 14u
+#define FNT_HANGS_MAX 3u
 #define FNT_WAIT_TIMEOUT 0x800201a8u
 #define FNT_CANVAS 32768u               /* the image buffer lies in the middle of this */
 #define FNT_CANVAS_AT 12288u
@@ -8979,45 +8979,20 @@ static void fnt_image_group(void)
     (void)sceFontDoneLib(s_fnt_lib);
 }
 
-/* NULL handles, each in a thread of its own: the ordinary wrong argument. */
-static const FntRow k_fnt_null_close_rows[] = {{"font-null-close", FNT_CODE_WORDS}};
-static void fnt_null_close_group(void)
-{
-    if (!fnt_fixture()) return;
-    fnt_begin();
-    fnt_end_code(sceFontClose(0u));
-}
-static const FntRow k_fnt_null_info_rows[] = {{"font-null-info", FNT_INFO_WORDS}};
-static void fnt_null_info_group(void)
-{
-    if (fnt_fixture()) fnt_info_row(0u);
-}
-static const FntRow k_fnt_null_char_rows[] = {{"font-null-char", FNT_CHAR_WORDS}};
-static void fnt_null_char_group(void)
-{
-    if (fnt_fixture()) fnt_char_row(0u, 0x41u);
-}
-static const FntRow k_fnt_null_image_rows[] = {{"font-null-image", FNT_IMAGE_WORDS}};
-static void fnt_null_image_group(void)
-{
-    static const FntDraw draw = {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0};
-    if (fnt_fixture()) fnt_image_row(0u, &draw);
-}
-/* A closed font whose memory still holds what it held. */
+/* A closed font whose memory still holds what it held: its info and a second close. The run of
+   hle-font-faults answered both for a font whose memory was cleared (0x8046000b and 0), while a character
+   and a picture of such a font, or of one that is only zeros, stopped the thread that asked. So no
+   character and no picture is asked of a closed font here, and nothing of a NULL one. */
 static const FntRow k_fnt_closed_rows[] = {
     {"font-closed-close", FNT_CODE_WORDS}, {"font-closed-info", FNT_INFO_WORDS},
-    {"font-closed-char", FNT_CHAR_WORDS}, {"font-closed-image", FNT_IMAGE_WORDS},
     {"font-closed-close-again", FNT_CODE_WORDS},
 };
 static void fnt_closed_group(void)
 {
-    static const FntDraw draw = {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0};
     if (!fnt_fixture()) return;
     fnt_begin();
     fnt_end_code(sceFontClose(s_fnt_font));
     fnt_info_row(s_fnt_font);
-    fnt_char_row(s_fnt_font, 0x41u);
-    fnt_image_row(s_fnt_font, &draw);
     fnt_recount();
     fnt_begin();
     fnt_end_code(sceFontClose(s_fnt_font));
@@ -9036,8 +9011,7 @@ static void fnt_done_group(void)
 #define FNT_GROUP(name) {fnt_##name##_group, k_fnt_##name##_rows, sizeof(k_fnt_##name##_rows) / sizeof(k_fnt_##name##_rows[0])}
 static const FntGroup k_fnt_groups[] = {
     FNT_GROUP(newlib), FNT_GROUP(char), FNT_GROUP(image), FNT_GROUP(open), FNT_GROUP(limit),
-    FNT_GROUP(refused), FNT_GROUP(done), FNT_GROUP(null_close), FNT_GROUP(null_info),
-    FNT_GROUP(null_char), FNT_GROUP(null_image), FNT_GROUP(closed),
+    FNT_GROUP(refused), FNT_GROUP(done), FNT_GROUP(closed),
 };
 
 #else /* HLE_CASE_FONT_FAULTS */
@@ -12152,7 +12126,9 @@ static uint32_t s_ua_block[HLE_UA_BLOCK_BYTES / 4u] __attribute__((aligned(64)))
 static volatile uint32_t s_ua_opened;
 static volatile uint32_t s_ua_last_status = HLE_SENTINEL;
 
-/* A dialog that should not be there: ask it to end, one Update a vblank. Its status is recorded. */
+/* A dialog that should not be there: one Update a vblank, and ShutdownStart only once it is finished.
+   While a dialog runs, that call never returned on a PSP-3000 (boot 276), and the console switched itself
+   off. A dialog that stays open is left open: hle_run says so. Its status is recorded. */
 static void hle_ua_close(const HleUaDialog *d)
 {
     s_ua_opened++;
@@ -12166,8 +12142,7 @@ static void hle_ua_close(const HleUaDialog *d)
         }
         if (status == 2) {
             (void)d->update(1);
-        }
-        if (status == 2 || status == 3) {
+        } else if (status == 3) {
             (void)d->shutdown();
         }
         (void)sceDisplayWaitVblankStart();
@@ -12207,8 +12182,12 @@ static int hle_ua_measure(SceSize args, void *argp)
         }
         if (!s_arg_stop) {
             w[6] = (uint32_t)d->get_status();
-            w[7] = (uint32_t)d->shutdown();
-            w[8] = (uint32_t)d->get_status();
+            if ((int)w[6] > 0) {
+                hle_ua_close(d);   /* refused, and there all the same */
+            } else {
+                w[7] = (uint32_t)d->shutdown();
+                w[8] = (uint32_t)d->get_status();
+            }
         }
         hle_arg_row(k_ua_rows, w[0], w);
     }
@@ -12246,7 +12225,7 @@ static int hle_run(void)
    Rows, for the states init, running, finished and after, each the first time it is seen:
    - utilbusy-<state>-<dialog> (6), for msg, osk, netconf, gamedata and sharing: savedata's GetStatus;
      the dialog's InitStart, GetStatus, Update(1) and ShutdownStart (the last two only in finished and
-     after, HLE_SENTINEL before); savedata's GetStatus again.
+     after and with no dialog of that kind there, HLE_SENTINEL else); savedata's GetStatus again.
    - utilbusy-<state>-savedata (3): savedata's GetStatus, a second InitStart with the size 0x10, and
      GetStatus.
    A state that was not seen, or was over before its rows, is SKIP.
@@ -12342,7 +12321,7 @@ static void hle_ub_state(uint32_t n)
             s_ub_opened = 1;
         } else {
             w[2] = (uint32_t)d->get_status();
-            if (n >= 2u) {
+            if (n >= 2u && (int)w[2] <= 0) {   /* never to a dialog that runs */
                 w[3] = (uint32_t)d->update(1);
                 w[4] = (uint32_t)d->shutdown();
             }

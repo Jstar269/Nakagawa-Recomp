@@ -12114,7 +12114,7 @@
       "id": "PSP-HLE-FONT-CALLS-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 250. The calls Hot Shots Tennis makes, on a game's font library that the operator loads: libraries, opens and their limits, characters it has and lacks, images whose buffer is too small, and NULL and closed fonts. No run is recorded. It calls nothing on a library that is NULL, finished or not a library (see PSP-HLE-FONT-CALLS-002).",
+      "evidence_note": "Built as case 250. The calls Hot Shots Tennis makes, on a game's font library that the operator loads: libraries, opens and their limits, characters it has and lacks, images whose buffer is too small, and a closed font's info and second close. No run is recorded. It calls nothing on a library that is NULL, finished or not a library, nothing on a NULL font, and asks no character or picture of a closed one (see PSP-HLE-FONT-CALLS-002).",
       "group": "system",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
       "prx": "hle_font_calls.prx",
@@ -12123,7 +12123,7 @@
       "case_ids": ["font-*"],
       "invariant": "Return codes, sizes, counts, metric numbers and checksums only: no byte of a console font, no glyph picture and no font's name; flash0: is only read, and the only write is the host0 log.",
       "issues": [6094],
-      "risk": "medium; the font library is given NULL and closed fonts, each group in a thread that is ended when it stalls; a library that stops the thread switching can still hang the console",
+      "risk": "medium; the font library is asked for the info and a second close of a closed font and gets an allocator that refuses, each group in a thread that is ended when it stalls; it stops after three; a library that stops the thread switching can still hang the console",
       "reset": "one PRX launch in game context with a game's font library resident; a Nakagawa Link restart before the next launch"
     },
     {

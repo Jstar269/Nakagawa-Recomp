@@ -3376,17 +3376,8 @@ HLE_FONT_CALLS_ROWS = (
     ("font-memory-refused-0", 9),
     # done
     ("font-done-with-font", 6),
-    # null_close
-    ("font-null-close", 6),
-    # null_info
-    ("font-null-info", 9),
-    # null_char
-    ("font-null-char", 9),
-    # null_image
-    ("font-null-image", 10),
     # closed
-    ("font-closed-close", 6), ("font-closed-info", 9), ("font-closed-char", 9), ("font-closed-image", 10),
-    ("font-closed-close-again", 6),
+    ("font-closed-close", 6), ("font-closed-info", 9), ("font-closed-close-again", 6),
     ("font-hangs", 2),
 )
 HLE_FONT_FAULTS_ROWS = (
