@@ -975,6 +975,7 @@ static void test_mouse_aim_page(void) {
     assert(input_settings_toggle_aim_invert(&state, NK_PSP_AXIS_ANALOG_X));
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_START, left_stick));
     /* The Android touch pad (#4239) is no device's mapping: neither reset turns it back on. */
+    state.profile.touch[1].button[NK_TOUCH_ZONE_R] = (NkTouchButton){800, 300, 120};
     input_settings_toggle_touch_pad(&state);
     assert(state.profile.touch_pad_off);
     input_settings_set_device(&state, INPUT_DEVICE_CONTROLLER);
@@ -991,6 +992,7 @@ static void test_mouse_aim_page(void) {
     assert(!state.profile.aim.mouse && state.profile.aim.sensitivity == NK_AIM_SENSITIVITY_DEFAULT &&
            state.profile.aim.smoothing == 0 && !state.profile.aim.invert_x);
     assert(state.profile.touch_pad_off && "resetting the keyboard turned the touch pad back on");
+    assert(state.profile.touch[1].button[NK_TOUCH_ZONE_R].size == 120);
     input_settings_toggle_touch_pad(&state);
     assert(state.profile.psp_buttons[INPUT_CONTROL_BTN_START].primary.index ==
            NK_HOST_BUTTON_LEFT_STICK);
@@ -1846,6 +1848,8 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(input_settings_assign_binding(&state, INPUT_CONTROL_BTN_CROSS, rebind));
     input_settings_set_deadzone(&state, NK_PSP_AXIS_ANALOG_X, 5000);
     input_settings_toggle_touch_pad(&state);
+    state.profile.touch[0].button[NK_TOUCH_ZONE_CROSS] = (NkTouchButton){500, 500, 150};
+    state.profile.touch[1].button[NK_TOUCH_ZONE_CROSS] = (NkTouchButton){400, 300, 80};
     assert(input_settings_save(&state, file_path) == NK_OK);
     assert(input_settings_save(&state, file_path) == NK_OK); /* atomic overwrite */
 
@@ -1861,9 +1865,12 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(resolved->psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_LEFT_STICK);
     assert(resolved->axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 5000);
     assert(resolved->touch_pad_off && "this game's touch pad Off did not round-trip");
+    assert(resolved->touch[0].button[NK_TOUCH_ZONE_CROSS].size == 150);
+    assert(resolved->touch[1].button[NK_TOUCH_ZONE_CROSS].x == 400);
     resolved = input_settings_resolve_for_disc(&reloaded, "TEST80001", diag, sizeof(diag));
     assert(resolved == &reloaded.file.global);
     assert(!resolved->touch_pad_off && "another game must keep the global On");
+    assert(!resolved->touch[0].button[NK_TOUCH_ZONE_CROSS].size);
 
     /* An interrupted write leaves the previous file intact: the temporary file
      * cannot be opened, so the rename never happens and the saved document on
@@ -1910,6 +1917,15 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(handed.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_LEFT_STICK);
     assert(handed.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 1234);
     assert(handed.touch_pad_off && "the file handed to the runtime must carry this game's Off");
+    assert(handed.touch[1].button[NK_TOUCH_ZONE_CROSS].size == 80);
+    assert(handed.touch[0].button[NK_TOUCH_ZONE_CROSS].y == 500);
+    assert(input_settings_set_scope(&reloaded, "UCUS98701"));
+    reloaded.profile.touch[1] = (NkTouchLayout){0};
+    assert(input_settings_save(&reloaded, file_path) == NK_OK);
+    assert(input_settings_load(&reloaded, file_path) == NK_OK);
+    resolved = input_settings_resolve_for_disc(&reloaded, "UCUS98701", diag, sizeof(diag));
+    assert(resolved && !resolved->touch[1].button[NK_TOUCH_ZONE_CROSS].size);
+    assert(resolved->touch[0].button[NK_TOUCH_ZONE_CROSS].size == 150 && resolved->touch_pad_off);
 
     /* An unsafe disc ID never produces a path at all. */
     char bad_path[NK_MAX_PATH];
@@ -3247,6 +3263,40 @@ static void test_touch_sizes(void) {
                                   screens[s].h - screens[s].top - screens[s].bottom, mm};
         NkTouchZone z[NK_TOUCH_ZONE_COUNT];
         nk_touch_zones(&area, z);
+        /* Host controls only (#6169), using the same safe areas as #5859. */
+        NkTouchLayout layout = {0};
+        NkTouchZone edited[NK_TOUCH_ZONE_COUNT];
+        nk_touch_layout_zones(&area, &layout, edited);
+        assert(touch_zones_equal(z, edited));
+        const NkTouchZone *pause = &z[NK_TOUCH_ZONE_PAUSE];
+        const NkTouchButton places[] = {
+            {0, 0, 150}, {1000, 1000, 150},
+            {(int)(1000 * (pause->cx - area.x) / area.w),
+             (int)(1000 * (pause->cy - area.y) / area.h), 150}
+        };
+        for (int i = 0; i < NK_TOUCH_ZONE_PAUSE; ++i) {
+            for (size_t p = 0; p < sizeof(places) / sizeof(places[0]); ++p) {
+                layout.button[i] = places[p];
+                nk_touch_layout_zones(&area, &layout, edited);
+                const NkTouchZone q = edited[i];
+                assert(q.x >= area.x - 0.01f && q.y >= area.y - 0.01f &&
+                       q.x + q.w <= area.x + area.w + 0.01f && q.y + q.h <= area.y + area.h + 0.01f);
+                assert(!touch_zones_meet(&q, pause, 0.0f));
+                assert(touch_abs(q.w - 1.5f * z[i].w) < 0.01f);
+            }
+            layout.button[i] = (NkTouchButton){0};
+        }
+        layout.button[NK_TOUCH_ZONE_CROSS] = (NkTouchButton){500, 500, 150};
+        nk_touch_layout_zones(&area, &layout, edited);
+        const NkTouchZone cross = edited[NK_TOUCH_ZONE_CROSS];
+        NkTouchShape shape = {area.w / area.h, area.h / mm};
+        NkTouchControls tc = {0};
+        tc.layout = &layout;
+        nk_touch_controls_finger_down(&tc, 1, 0.5f + 0.9f * cross.r / area.w, 0.5f, shape);
+        touch_expect(&tc, NK_PSP_BTN_CROSS_BIT, 128, 128, "enlarged Cross");
+        nk_touch_controls_finger_motion(&tc, 1, (z[NK_TOUCH_ZONE_CROSS].cx - area.x) / area.w,
+                                        (z[NK_TOUCH_ZONE_CROSS].cy - area.y) / area.h, shape);
+        touch_expect(&tc, 0, 128, 128, "old place of Cross");
         const float unit = z[NK_TOUCH_ZONE_CROSS].r / 0.075f / mm;
         const float up = 45.0f * mm < 0.5f * area.h ? 45.0f * mm : 0.5f * area.h;
         const float thumb_y = area.y + area.h - up;

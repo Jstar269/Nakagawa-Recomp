@@ -1161,7 +1161,7 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
     s.out = out;
     s.n = 0;
     s.max = max;
-    nk_touch_zones(&view->area, z);
+    nk_touch_layout_zones(&view->area, view->layout, z);
     const int stick_held = view->stick_down || view->lx != 128 || view->ly != 128;
     /* A held stick is where the thumb put it (#5858); let go, it is back in its zone. */
     if (view->stick_down) {
@@ -1294,7 +1294,7 @@ static void touch_pad_layout(NkUi *ui, const AceUiFrame *f, const NkUiScale *sca
         nk_ui_end_container(ui);
     }
     NkTouchZone z[NK_TOUCH_ZONE_COUNT];
-    nk_touch_zones(&view->area, z);
+    nk_touch_layout_zones(&view->area, view->layout, z);
     static const struct {
         int zone;
         const char *words;
@@ -1313,6 +1313,11 @@ static void touch_pad_layout(NkUi *ui, const AceUiFrame *f, const NkUiScale *sca
         if (labels[i].zone == NK_TOUCH_ZONE_L || labels[i].zone == NK_TOUCH_ZONE_R) {
             const int shoulder_px = (int)(ACE_UI_TOUCH_PAD_SHOULDER_TYPE * q->h / density + 0.5f);
             if (shoulder_px > size_px) size_px = shoulder_px;
+        }
+        if (view->layout) {
+            int percent = view->layout->button[labels[i].zone].size;
+            if (percent && percent < 100 && size_px == ACE_UI_TOUCH_PAD_LABEL_PX)
+                size_px = (size_px * percent + 50) / 100;
         }
         touch_pad_label(ui, q, labels[i].zone, labels[i].words, ink, size_px, scale->logical_w,
                         scale->logical_h, density);
@@ -1665,7 +1670,7 @@ static void note_plan(NkUi *ui, const AceUiFrame *f, const NkUiScale *scale, con
     }
     const NoteBox bounds = {left, top, right - left, bottom - top};
     room.bounds = bounds;
-    nk_touch_zones(area, z);
+    nk_touch_layout_zones(area, f->touch_pad->layout, z);
     for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
         const NoteBox zone = {z[i].x / density, z[i].y / density, z[i].w / density, z[i].h / density};
         room.taken[room.count++] = zone;

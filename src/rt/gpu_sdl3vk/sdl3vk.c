@@ -4242,6 +4242,7 @@ static bool touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, 
     NkTouchArea area;
     touch_window_area(&ww, &wh, &area);
     if (area.h <= 0.0f) return false;
+    s_touch.layout = &sdl3vk_get_input_profile()->touch[wh > ww];
     nk_touch_area_point(&area, ww, wh, SDL_clamp(t->x, 0.0f, 1.0f), SDL_clamp(t->y, 0.0f, 1.0f),
                         x, y, shape);
     return true;
@@ -4271,6 +4272,7 @@ int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
     out->area.w = area.w * sx;
     out->area.h = area.h * sy;
     out->area.per_mm = area.per_mm * sy;
+    out->layout = &sdl3vk_get_input_profile()->touch[wh > ww];
     nk_touch_controls_sample(&s_touch, &out->pressed, &out->lx, &out->ly);
     float cx = 0.0f, cy = 0.0f;
     out->stick_down = nk_touch_controls_stick_centre(&s_touch, &cx, &cy);
@@ -5128,11 +5130,11 @@ static int touch_edges(int edges[TOUCH_EDGE_INTS]) {
     NkTouchZone zones[NK_TOUCH_ZONE_COUNT];
     if (!touch_pad_active() || padscript_active()) return 0;
     touch_window_area(&w, &h, &area);
-    nk_touch_zones(&area, zones);
+    nk_touch_layout_zones(&area, &sdl3vk_get_input_profile()->touch[h > w], zones);
     int n = 0;
     for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++) {
         const NkTouchZone z = zones[ids[i]];
-        const int left = ids[i] != NK_TOUCH_ZONE_R && ids[i] != NK_TOUCH_ZONE_CIRCLE;
+        const int left = z.cx < area.x + area.w * 0.5f;
         edges[n++] = left ? 0 : (int)floorf(z.x);
         edges[n++] = (int)floorf(z.y);
         edges[n++] = left ? (int)ceilf(z.x + z.w) : (int)w;

@@ -2375,6 +2375,7 @@ static bool player_controls_buttons_shown(const PlayerApp *app) {
            !input_settings_is_capturing(&app->input_settings) &&
            !input_settings_is_calibrating(&app->input_settings) &&
            !input_settings_aim_is_open(&app->input_settings) &&
+           !app->input_settings.touch_open &&
            !input_settings_second_stick_is_open(&app->input_settings) &&
            !input_settings_pad_setup_active(&app->input_settings);
 }
@@ -2398,6 +2399,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
             input_settings_pad_setup_cancel(&app->input_settings);
         } else if (input_settings_is_calibrating(&app->input_settings)) {
             input_settings_cancel_calibration(&app->input_settings);
+        } else if (app->input_settings.touch_open) {
+            app->input_settings.touch_open = false;
         } else if (input_settings_second_stick_is_open(&app->input_settings)) {
             input_settings_close_second_stick(&app->input_settings);
         } else if (input_settings_aim_is_open(&app->input_settings)) {
@@ -5315,6 +5318,12 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
         case PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD:
             input_settings_toggle_touch_pad(input);
             break;
+        case PLAYER_UI_CONTROLLER_LAYOUT_OPEN:
+            input_settings_cancel_capture(input);
+            input->touch_open = true;
+            break;
+        case PLAYER_UI_CONTROLLER_LAYOUT_CHANGED: input->dirty = true; break;
+        case PLAYER_UI_CONTROLLER_LAYOUT_DONE: input->touch_open = false; break;
         case PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM:
             player_app_toggle_confirm_button(app);
             /* The button held for Back is the other one now. */

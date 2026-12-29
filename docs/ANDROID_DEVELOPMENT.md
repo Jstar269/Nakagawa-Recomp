@@ -79,14 +79,22 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 
 6. **Play and pause.** Hold your phone upright to put the picture above the controls.
    The game follows your screen rotation setting.
-   On the touch pad, L and R are above, the D-pad and stick on the left, the face buttons on the right, and
+   By default, L and R are above, the D-pad and stick on the left, the face buttons on the right, and
    Select and Start below. The stick starts where your thumb lands, on it or beside it, and comes along if the
    thumb slides past its edge.
    The touch pad hides when you connect a game controller, press one of its buttons or move its stick. Touch
    the screen to bring it back: the first touch only shows it, the next one presses. If the controller you are
    playing with disconnects, the game pauses; if you are playing by touch, it goes on.
-   In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it and stop its buttons from
+   In **Settings → Controls**, set **Touch pad** to **Off** to hide it and stop its buttons from
    responding to touch, for all games or just the game whose mapping you're editing.
+   Choose **Layout** to change that same mapping.
+   Tap **Sideways** or **Upright** to switch layouts.
+   Drag a button to move it.
+   Tap **Drag to move** to switch to **Drag to resize**, then drag up to grow or down to shrink.
+   With a keyboard or controller, use **Next button**, then choose a direction, **+** or **-**.
+   Changes save when you let go or take a step.
+   **Reset layout** restores just the view shown.
+   Pause stays fixed.
    When a game asks a question or shows its saves, tap the answer or the save. Drag a long list to see the rest.
    Music from another app stops while you play and comes back when you pause.
    To pause, tap the two bars between L and R, or beside L on a tablet. Android’s **Back** button or gesture
@@ -1757,6 +1765,12 @@ release that has this updater and both update keys. Note the version, library, s
   the website's share card before v0.1.0).
 
 ## Limits
+
+The input row describes the default layout. The input profile also accepts `touch_sideways` and
+`touch_upright` in each mapping (#6169). Each entry holds the button number, its centre in thousandths
+of the safe pad area and its size as a percentage (60 to 150). Older builds ignore these lists and
+drop them if they save. The editor, drawing and touch input use `nk_touch_layout_zones` to fit each
+change around Pause. In portrait the pad area is below the picture.
 
 | Area | Status |
 | --- | --- |

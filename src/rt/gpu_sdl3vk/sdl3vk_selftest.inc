@@ -4662,6 +4662,16 @@ static int touch_controls_run(void) {
             TOUCH_CHECK(mbtn_test_sample(&lx, &ly) == 0, "Cross stayed down after a resize");
             touch_test_finger(SDL_EVENT_FINGER_UP, screen, 20, 0, 0);
             (void)mbtn_test_sample(&lx, &ly);
+            /* #6169: the window is upright even though the pad below the picture is wide. */
+            s_input_profile.touch[1].button[NK_TOUCH_ZONE_CROSS] = (NkTouchButton){500, 500, 150};
+            TOUCH_CHECK(sdl3vk_touch_pad_view(w, h, &view) && view.layout == &s_input_profile.touch[1],
+                        "portrait view has the wrong layout");
+            nk_touch_layout_zones(&view.area, view.layout, z);
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 20, (c->cx + 0.9f * c->r) / w, c->cy / h);
+            TOUCH_CHECK(mbtn_test_sample(&lx, &ly) == cross, "moved Cross missed in portrait");
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 20, 0, 0);
+            (void)mbtn_test_sample(&lx, &ly);
+            s_input_profile.touch[1] = (NkTouchLayout){0};
         }
         s_cutout = (Sdl3VkInsets){ 80, 0, 0, 0 };
         p = sdl3vk_window_plan(480, 272, 1920, 1080);
