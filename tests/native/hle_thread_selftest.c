@@ -27374,11 +27374,12 @@ static void test_msg_dialog_abort_without_update(void) {
 }
 
 /* #1386 cancel: a game that gives up on a dialog may call ShutdownStart while it is still INIT or
- * RUNNING. Every type refuses it with INVALID_STATUS and changes nothing (utility_shutdown_refused,
- * src/rt/hle_utility.c): the message dialog's measured rule (tests/utility/dialog/status.expected),
- * and what the PSP-3000 captures of 2026-11-12 (PSP-HLE-UTILITY-DIALOG-001, not acceptance-eligible)
- * recorded for savedata, netconf and gamedata install while RUNNING. INIT for those three and game
- * sharing in any state are UNMEASURED. The dialog keeps the slot and moves on as before: no other
+ * RUNNING. The runtime applies the message dialog's measured refusal (INVALID_STATUS,
+ * tests/utility/dialog/status.expected) to every type and changes nothing. During RUNNING,
+ * PSP-3000 captures recorded 0x80110001 for savedata, netconf and gamedata install (boots 204
+ * and 206) and Game Sharing (boot 211). These are captures only. On boot 276 netconf never
+ * returned and the PSP powered itself off. INIT for these four types is unmeasured.
+ * The dialog keeps the slot and moves on as before: no other
  * InitStart takes the slot, and a dialog that does its work runs to FINISHED, shuts down, and the
  * next InitStart of its type starts from INIT with a cleared result word. Gamedata and sharing get
  * no Update (their own tests cover it: test_gamedata_install_declines_and_run_goes_on,
@@ -72521,7 +72522,7 @@ static int tk_at3_call(uint32_t id, uint32_t pos, uint32_t offset, uint32_t coun
     }
     return 1;
 }
-/* PSP-AT3-006, boot 462. Applying the same frame rule to a ring is inferred. */
+/* Maintainer report, boot 462. Applying the same frame rule to a ring is inferred. */
 static void test_at3_refusals(void) {
     tks_reset();
     const uint32_t size = TD1096_HEADER + 10u * TD1096_FRAME;
@@ -72756,7 +72757,7 @@ static void test_atrac_every_loop_sample_5634(void) {
 /* A loop count set after the end flag. An ATRAC3+ track without a loop refuses it with 0x80630021 and
  * stays at its end: recorded for a count of 2 on a whole track (atractest.expected) and of 0 on a stream
  * (stream.expected, replay.expected), INFERRED for the -1 here. A track with a loop refuses it with the same
- * code and stays at its end too: MEASURED for a whole ATRAC3 track and a count of 1 (PSP-AT3-006, #6158),
+ * code and stays at its end too (maintainer report, boot 462, whole ATRAC3 track, count 1, #6158),
  * INFERRED for the rest. A seek starts it again, and then it takes the count.
  * Failing before: the call answered 0, and the next decode started with the loop. */
 static void test_atrac_loop_after_end_6158(void) {
@@ -73771,7 +73772,7 @@ static int at5930_play(uint32_t id, uint32_t samples, int compare) {
            td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_DECODE_DATA_AFTER_END;
 }
 
-/* Boot 462: the data size determines playback, including frames past the RIFF size. */
+/* Maintainer report, boot 462: the data size determines playback, including frames past the RIFF size. */
 static void test_atrac_riff_size_too_small_5930(void) {
     static const uint32_t delays[] = {1024u, 1387u, 1400u, 1854u, 1855u};
     reset_fixture();
@@ -73886,10 +73887,11 @@ static void test_atrac3plus_riff_size_too_small_ends_5930(void) {
 }
 
 /* A first piece that ends before the header of the data chunk is refused with 0x80630011 by every Set
- * call, and with it no ID is given and an ID keeps its track. Below 44 bytes MEASURED for ATRAC3 with the
- * four calls that are not MOut (PSP-AT3-006, #6158); the rest INFERRED from setdata.expected, which has this
- * code for no bytes at all. A track that is there whole and has no data chunk, or a broken one, cannot be
- * read: 0x80630006, INFERRED from the same file's zeroed data.
+ * call. It gives no new ID and leaves an existing ID's track in place. For fewer than 44 bytes,
+ * the four ATRAC3 calls other than MOut follow the maintainer report, boot 462 (#6158).
+ * The rest are INFERRED from setdata.expected, which gives this code for zero bytes.
+ * A complete track with a missing or broken data chunk gives 0x80630006, INFERRED from
+ * the same file's zeroed data.
  * Failing before: the four calls that give an ID answered 0x80630006 to fewer than 44 bytes.
  * MUTANT: the piece is measured with the RIFF size; MUTANT: only pieces after the fmt chunk count. */
 static void test_atrac_first_piece_too_short_5930(void) {

@@ -132,9 +132,11 @@ class SemanticOutputTests(unittest.TestCase):
                 compiler_compare._compiler_wrapper(["--_compiler-wrapper", "--compiler", "cc", "--", *arguments])
         self.assertEqual([call.args[0][1:].count("-fuse-ld=lld") for call in popen.call_args_list], [1, 1, 0])
 
-    def test_the_shell_s_complaint_about_the_quoted_wrapper_is_left_out(self) -> None:
-        text = "cosim: OK\n/bin/sh: 1: python -I compiler_compare.py --_compiler-wrapper --compiler /x/gcc --: not found\n"
-        self.assertEqual(compiler_compare._normalise_semantic_output(text, Path("unused")), "cosim: OK\n")
+    def test_a_result_without_a_final_newline_counts_even_before_a_diagnostic(self) -> None:
+        diagnostic = "/bin/sh: 1: python -I compiler_compare.py --_compiler-wrapper --compiler /x/gcc --: not found"
+        first, second = (compiler_compare._semantic_digest([("cosim", result + diagnostic)], Path("unused"))
+                         for result in ("acc=0x00000001", "acc=0xdeadbeef"))
+        self.assertNotEqual(first, second)
 
     def _wrap(self, work: Path, code: str) -> subprocess.CompletedProcess[str]:
         # A stand-in compiler: the wrapper's `--compiler` is Python, and its first argument the code.

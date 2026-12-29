@@ -30,7 +30,7 @@
 #define ATRAC3_SAMPLES_PER_FRAME 1024
 #define ATRAC_CODEC_AT3PLUS 0x1000u
 #define ATRAC_CODEC_AT3 0x1001u
-/* Boot 462: ATRAC3 frame without sound units. The old #1096 stream returned
+/* Maintainer report, boot 462: ATRAC3 frame without sound units. The old #1096 stream returned
  * this at offset 500. A bad first frame there is inferred, not confirmed. */
 #define ATRAC_ERROR_API_FAIL 0x80630002u
 #define ATRAC_ERROR_NO_ATRACID 0x80630003u
@@ -93,10 +93,10 @@ static int atrac_samples_per_frame(const Atrac *a) {
  * delay with those of another, so its numbers are relative: with the sas row above, its frame 0 is
  * file frame 1, and its table (one frame more from 1979, two from 3003) is the rule here.
  *
- * PSP-3000, boots 458 and 462: the offset is fact word 3 when present, else word 2.
+ * PSP-3000 capture, boot 458: the offset is fact word 3 when present, else word 2.
  * Missing or zero means 1024. A decodable frame 0 plays at offsets 1 .. 954 (455 samples
- * at 500). With no sound units it fails at decode there, or during SetData priming at
- * 955 and 1024. ATRAC3+ was skipped on boot 458. */
+ * at 500). ATRAC3+ was skipped on boot 458. With no sound units, frame 0 fails at
+ * decode there, or during SetData priming at 955 and 1024 (maintainer report, boot 462). */
 #define ATRAC3PLUS_DECODER_DELAY 368u
 static uint32_t atrac_decoder_delay(const Atrac *a) {
     return a->codecType == ATRAC_CODEC_AT3 ? 69u : ATRAC3PLUS_DECODER_DELAY;
@@ -232,9 +232,9 @@ static void atrac_stream_window_consume(Atrac *a, uint32_t bytes) {
     a->streamWindowQueued -= bytes;
 }
 #define ATRAC_ERROR_BAD_CODEC_PARAMS 0x80630008u
-/* A first piece below 44 bytes is refused with 0x80630011 by the calls that take an ID and by those that
- * give one.  MEASURED for ATRAC3 with sceAtracSetData, SetDataAndGetID, SetHalfwayBuffer and
- * SetHalfwayBufferAndGetID (PSP-AT3-006, #6158); ATRAC3+ and the MOut calls follow, INFERRED. */
+/* ATRAC3, maintainer report, boot 462 (#6158): sceAtracSetData, SetDataAndGetID,
+ * SetHalfwayBuffer and SetHalfwayBufferAndGetID refuse a first piece below 44 bytes
+ * with 0x80630011. INFERRED for ATRAC3+ and the MOut calls. */
 #define ATRAC_FIRST_PIECE_MIN 44u
 /* Whether a track's first piece, of 44 bytes or more, ends before the header of its data chunk, though the
  * file goes on: the Set calls refuse it with 0x80630011 (#5930).  INFERRED: setdata.expected has that code
@@ -414,7 +414,7 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t cap
             }
         } else if (at3) return 0;
     }
-    /* PSP-AT3-006, boot 462: the data chunk determines the playable extent.
+    /* Maintainer report, boot 462: the data chunk determines the playable extent.
      * Keep the previous recovery rule for ATRAC3+, which was not measured. */
     const uint64_t dataEnd = (uint64_t)dataByteOffset + dataChunkSize;
     if (at3) {
@@ -773,7 +773,7 @@ static int atrac_decode_to_host(Atrac *a, int *decoded) {
         : atrac3p_bridge_decode(a->dec, frame, (int)a->bytesPerFrame, a->host_pcm, &n);
     if (decoded) *decoded = n;
     if (ret >= 0 && n != atrac_samples_per_frame(a)) ret = -1;
-    /* Boot 462 measured absent sound units. Other AT3 decode errors are inferred. */
+    /* Maintainer report, boot 462: 386 for missing sound units. INFERRED for other AT3 errors. */
     if (ret < 0 && a->codecType == ATRAC_CODEC_AT3) a->internalError = 386;
     return ret;
 }
@@ -1392,7 +1392,7 @@ static uint32_t atrac_set_existing_body(uint32_t id, uint32_t buf, uint32_t read
 static uint32_t atrac_set_existing(uint32_t id, uint32_t buf, uint32_t readSize,
                                    uint32_t bufSize, int mono, const char *call) {
     uint32_t ret = atrac_set_existing_body(id, buf, readSize, bufSize, mono, call);
-    /* Boot 462: a refused sample count rewinds the previous track. SAS and
+    /* Maintainer report, boot 462: a refused sample count rewinds the previous track. SAS and
      * streaming are inferred. Leave SAS alone and request overwritten ring bytes again. */
     if (ret == ATRAC_ERROR_BAD_CODEC_PARAMS && !atrac_sas_state(id)) {
         Atrac *a = &s_atrac[id];
@@ -1950,7 +1950,7 @@ static uint32_t h_AtracGetBitrate(CpuState *s) {
     MEM_W32(A1, (uint32_t)((uint64_t)a->avgBytesPerSec * 8u / 1000u));
     return 0;
 }
-/* PSP-AT3-006: a frame without sound units leaves 386. */
+/* Maintainer report, boot 462: a frame without sound units leaves 386. */
 static uint32_t h_AtracGetInternalErrorInfo(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
     if (!A1 || !sr_guest_span_writable(A1, 4u)) return 0x80000103u;   /* ILLEGAL_ADDR */
@@ -2130,8 +2130,8 @@ static uint32_t h_AtracGetLoopStatus(CpuState *s) {
  * PSP-recorded for ATRAC3+: pspautotests 49ed32cd, tests/audio/atrac/stream.expected, replay.expected
  * (count 0, streamed and halfway) and atractest.expected (count 2, loaded whole).  MEASURED for ATRAC3 with
  * count 0 (PSP-AT3-004); every other count follows, INFERRED.  Tracks with a loop take their count while they
- * play.  After the end the call answers 0x80630021 for them too, and the track stays ended.  MEASURED for a
- * whole ATRAC3 track and count 1 (PSP-AT3-006, #6158); streams, ATRAC3+ and other counts follow, INFERRED. */
+ * play. After the end they too give 0x80630021 and stay ended (maintainer report, boot 462,
+ * whole ATRAC3 track, count 1, #6158). INFERRED for streams, ATRAC3+ and other counts. */
 #define ATRAC_ERROR_NO_LOOP_INFORMATION 0x80630021u
 static uint32_t h_AtracSetLoopNum(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;

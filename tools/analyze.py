@@ -2431,8 +2431,10 @@ def _seed_module_exports(d):
             idx += size * 4
 
 
-def _seed_import_stubs(d):
-    elf, ranges, file_exec_ranges, hc = d.elf, d.ranges, d.file_exec_ranges, d.hc
+def _seed_import_stubs(d, hc=None):
+    elf, ranges, file_exec_ranges = d.elf, d.ranges, d.file_exec_ranges
+    if hc is None:
+        hc = d.hc
     # Reconstruct stubs from .sceStub.text or imports
     stubs_sec = elf.sec(".sceStub.text")
     if has_import_table(elf):
@@ -3024,11 +3026,13 @@ def _owned_spans(d):
 
 
 def _run_off_ends(d, owned):
-    """The ends of the image's code, named or owned, that traced code runs off, by a line or by a
-    call or a jump to the padding before one."""
+    """Ends of named or owned code reached by a line, a direct transfer or a code pointer."""
     ends = set(d.run_off)
+    # A computed jump can reach a pointer's entry without adding it to calls (#6200).
+    # A materialized address counts only where it already has a body.
+    targets = d.calls | (d.functions & (d.pointers | d.materialized.keys()))
     for spans in (span_index(d.ranges), span_index(owned)):
-        ends.update(spans.end_of(a) for a in d.calls if ends_in_padding(d.elf, a, spans))
+        ends.update(spans.end_of(a) for a in targets if ends_in_padding(d.elf, a, spans))
     return ends
 
 
@@ -3404,11 +3408,14 @@ def _discover(elf, extra_spans, cfg_gate, trace_memo, entry_hints, mixed_code_da
     _seed_entry_point(d)
     _seed_prologues_and_terminators(d)
     _seed_module_exports(d)
-    _seed_import_stubs(d)
     structural = set(d.hc)
+    _seed_import_stubs(d, structural)
     _seed_function_pointer_tables(d, entry_hints)
     _seed_computed_goto_pads(d)
     _seed_address_materializations(d)
+    # Neither the eight-byte stub sweep nor a gap kept across a withdrawal is a pointer.
+    d.pointers = d.hc
+    d.hc = structural | d.pointers
     if mixed_code_data:
         _keep_prologue_seeds(d)
     if entries is not None:

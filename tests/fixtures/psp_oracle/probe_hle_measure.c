@@ -5588,9 +5588,9 @@ static int hle_run(void)
      cannot lose an earlier record.
      Every record is written as soon as its cell ends.
    - Nothing presses a button. A dialog only ever gets GetStatus, Update(1) and ShutdownStart,
-     and the matrix calls below. A run still RUNNING after HLE_UD_CANCEL_POLLS polls is
-     cancelled with ShutdownStart; one still at INIT after HLE_UD_INIT_CANCEL_POLLS polls gets one
-     ShutdownStart too. Every wait is a vblank-counted bound.
+     and the matrix calls below. After HLE_UD_CANCEL_POLLS polls in RUNNING or
+     HLE_UD_INIT_CANCEL_POLLS polls in INIT the probe tries ShutdownStart. The poll
+     count is bounded, but a call can hang.
    - The probe joins, creates and scans for no network and writes no setting or profile (a
      RUNNING game sharing dialog may still use the radio on its own): netconf runs action 0
      (connect to an access point) with hotspot 0 and wifisp 0 and is never answered, so it can
@@ -5598,7 +5598,7 @@ static int hle_run(void)
      library's Init and Term (the Makefile pins every net library to exactly that pair). No apctl
      connect, ad hoc connect, create or join, scan or registry call is made or linked.
    - Game sharing shares HLE_UD_GS_DATA_BYTES of project-written pattern bytes in memory mode
-     (no file, no game data) under a synthetic ad hoc product code, and is cancelled like netconf.
+     (no file, no game data) under a synthetic ad hoc product code.
    - The gamedata install dialog (mode 0, no prompt) reads disc0:/PSP_GAME/INSDIR and writes under
      HLE_UD_GD_DIR. Its cells run only when sceUmdCheckMedium reports no disc (so nothing on a
      disc can be copied) and the directory is absent (Dopen fails and Getstat answers
@@ -5633,12 +5633,12 @@ static int hle_run(void)
    PSP-HLE-UTILITY-DIALOG-001 captures 2026-11-12, neither capture acceptance-eligible): on boot
    204 the netconf dialog this case runs, same block and calls, stayed RUNNING to the 600-poll cap,
    a ShutdownStart while RUNNING returned 0x80110001, and PSPLink then went silent until the
-   owner power-cycled the console; on boot 206 the gamedata install dialog did the same. Nothing
-   in this probe presses a button, and ShutdownStart is its only way to end a RUNNING dialog, so
-   netconf-timing is expected to stick here as it did on boot 204. Game sharing has never run on
-   a console (on both boots it was SKIP 5) and has no expectation. A stuck dialog makes every
-   later dialog cell SKIP 5, so whichever dialog runs first is the one measured: case 166 runs
-   game sharing first and netconf last. (No record was lost on boot 204 or 206: each stream was
+   owner power-cycled the console. On boot 206 the gamedata install dialog did the same.
+   On boot 211 Game Sharing returned 0x80110001 for ShutdownStart while RUNNING and stayed
+   RUNNING (capture only). A stuck dialog makes every later dialog cell SKIP 5, so case 166
+   never reached netconf that time. Cases 161 and 166 still call ShutdownStart on a RUNNING
+   netconf dialog. On boot 276 (early case 189) that call never returned and the PSP
+   powered itself off. (No record was lost on boot 204 or 206: each stream was
    complete and PSPLink went silent only after the done record; every record is written to host0,
    opened, written and closed, as soon as its cell ends.) The one launch is meant to measure the
    sharing cells, and to show whether netconf sticks as on boot 204 when no savedata dialog has

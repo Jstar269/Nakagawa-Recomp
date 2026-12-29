@@ -4430,7 +4430,7 @@ def _vfpu_rotation_effect(addr, w, options, delay_branch_pc):
         lines.append(f"_d[{sine_lane}]=_si;")
     # With the angle in a destination register, the PSP writes the sine and zero lanes first and
     # takes the cosine of what that register then holds (pspautotests 49ed32cd
-    # tests/cpu/vfpu/vrot.expected, recorded on a PSP, all 32 immediates at .p/.t/.q).
+    # tests/cpu/vfpu/vrot.expected, all 32 immediates at .p/.t/.q). INFERRED for .s.
     if ((vd >> 2) & 7) == ((vs >> 2) & 7):
         dnames=vreg_names(vd,n)
         if vs in dnames:
@@ -5068,8 +5068,8 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
     # it or stops by name, never a return to the caller or the body's next block.
     #
     # The padding that ends a section can be an entry of its own: the word after the last return,
-    # or one that a pointer names. Its body leaves only where the analysis found something that
-    # runs it; elsewhere it falls off its end, so a program that runs off nowhere has no exit.
+    # or one that a pointer names. A pointer counts even without a direct transfer (#6200).
+    # Padding found only because it follows a return needs no exit.
     # The words that entries share (region) are never such a body: a transfer leads there.
     idle = (region is None and ends_in_padding(elf, start, ranges)
             and ranges.end_of(start) not in ADDRESS_SPACE.run_off)

@@ -61,7 +61,7 @@
 #include <process.h>
 #include <fcntl.h>
 #include <io.h>
-#include <windows.h>
+#include "nk_win32_path.h"
 #include <psapi.h>
 #include <wchar.h>
 #define test_rmdir _rmdir
@@ -216,7 +216,7 @@ static void assert_file_text(const char *path, const char *expected) {
 
 /* The whole file as text (NUL-terminated), or NULL when it cannot be read. */
 static char *read_text_file(const char *path) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = nk_fopen_utf8(path, "rb");
     char *text;
     long size;
     if (!f) return NULL;
@@ -6461,8 +6461,8 @@ static void test_memstick_first_move_names_a_too_long_path(const char *base) {
 static void memstick_write_aged_file(const char *path, const char *bytes, uint32_t seconds) {
     write_file_utf8(path, bytes);
 #if defined(_WIN32) || defined(_WIN64)
-    WCHAR wide[NK_MAX_PATH];
-    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, NK_MAX_PATH) > 0);
+    WCHAR wide[NK_MAX_PATH + 8];
+    assert(nk_win32_path(path, wide, sizeof(wide) / sizeof(wide[0])));
     HANDLE file = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     assert(file != INVALID_HANDLE_VALUE);
