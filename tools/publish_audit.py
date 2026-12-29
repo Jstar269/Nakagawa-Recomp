@@ -1518,9 +1518,26 @@ def is_keystore_content(rel: str, text: str | None) -> bool:
     return PurePosixPath(rel).suffix.lower() not in KEYSTORE_MARKER_TEXT_EXEMPT
 
 
+def _guest_header_kind(prefix: bytes) -> str | None:
+    if prefix.startswith(b"\0PSF"):
+        return "PSP PSF"
+    if prefix.startswith(b"\0PBP"):
+        return "PSP PBP"
+    if prefix.startswith((b"~PSP", b"~SCE")):
+        return "encrypted PSP module"
+    if prefix.startswith(b"\x7fELF") and len(prefix) >= 20 and prefix[5] in (1, 2):
+        byte_order: Literal["little", "big"] = "little" if prefix[5] == 1 else "big"
+        if int.from_bytes(prefix[18:20], byte_order) == 8:  # EM_MIPS
+            return "MIPS ELF"
+    return None
+
+
 def _magic_kind(data: bytes | None, path: str = "") -> str | None:
     if not data:
         return None
+    guest = _guest_header_kind(data)
+    if guest:
+        return guest
     if data.startswith(b"\x7fELF"):
         return "ELF executable"
     if data.startswith(b"MZ"):
@@ -1529,10 +1546,6 @@ def _magic_kind(data: bytes | None, path: str = "") -> str | None:
         return "ZIP archive"
     if data.startswith(b"SQLite format 3\0"):
         return "SQLite database"
-    if data.startswith(b"\0PBP"):
-        return "PSP PBP"
-    if data.startswith((b"~PSP", b"~SCE")):
-        return "encrypted PSP module"
     if data.startswith(b"\x03\x02\x23\x07") or data.startswith(b"\x07\x23\x02\x03"):
         return "SPIR-V shader bytecode"
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -1632,15 +1645,10 @@ def _artifact_role(path: str) -> str:
 
 
 def _artifact_guest_kind(prefix: bytes) -> str | None:
-    if prefix.startswith(b"\0PSF"):
-        return "PSP PSF"
-    if prefix.startswith(b"\x7fELF") and len(prefix) >= 20 and prefix[5] in (1, 2):
-        byte_order: Literal["little", "big"] = "little" if prefix[5] == 1 else "big"
-        if int.from_bytes(prefix[18:20], byte_order) == 8:  # EM_MIPS
-            return "MIPS ELF"
-    if prefix.startswith((b"\0PBP", b"~PSP", b"~SCE")) or prefix[0x8001:0x8006] == b"CD001":
+    # A disc marker must not hide another format at the start of a showcase image.
+    if prefix[0x8001:0x8006] == b"CD001":
         return _magic_kind(prefix)
-    return None
+    return _guest_header_kind(prefix)
 
 
 def _artifact_is_pe(prefix: bytes) -> bool:

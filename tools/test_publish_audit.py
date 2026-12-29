@@ -1580,6 +1580,35 @@ class TestPublishAudit(unittest.TestCase):
         kind_png = publish_audit._magic_kind(b"\x89PNG\r\n\x1a\n\x00\x00")
         self.assertEqual(kind_png, "PNG image")
 
+    def test_renamed_headers_in_the_source_tree(self):
+        # src/core/nk_iso.c (SFO and volume descriptor), System V ABI (EI_DATA and e_machine).
+        little = b"\x7fELF\x01\x01" + bytes(12)
+        big = b"\x7fELF\x01\x02" + bytes(12)
+        cases = (
+            (b"\0PSF", "PSP PSF"),
+            (little + b"\x08\0", "MIPS ELF"),
+            (big + b"\0\x08", "MIPS ELF"),
+            (little + b"\x3e\0", "ELF executable"),
+            (little + b"\x08", "ELF executable"),
+            (b"\x7fELF", "ELF executable"),
+            (b"\x7fELF\x01\0" + bytes(12) + b"\0\x08", "ELF executable"),
+            (bytes(0x8001) + b"CD001", "ISO9660 image"),
+            (b"\0PS", None),
+            (bytes(0x8001) + b"CD00", None),
+            (bytes(0x8000) + b"CD001", None),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            entry = publish_audit.GitEntry("100644", "", "0", "note.txt", "file")
+            for data, kind in cases:
+                with self.subTest(kind=kind, header=data[:20]):
+                    (repo / entry.path).write_bytes(data)
+                    findings = publish_audit.audit_entries([entry], repo_root=repo, exhaustive=True, is_candidate_root=True)
+                    magic = [f.detail for f in findings if f.path == entry.path and f.code == "MAGIC"]
+                    self.assertEqual(magic, [kind] if kind else [])
+                    if kind is None:
+                        self.assertTrue(any(f.path == entry.path and f.code == "MAGIC_UNKNOWN" for f in findings))
+
     def test_unknown_renamed_binary_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp_dir_raw:
             repo = Path(tmp_dir_raw).resolve()
