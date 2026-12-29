@@ -28,8 +28,8 @@ toward v0.1.1, and its builds call themselves `0.1.1-dev`.
   did not try this pair.
 - Public-source safeguards: exact-tree, provenance, history, security, and
   export gates remain required for proposed changes and release candidates.
-- Unified PSP clocks, waits, and interrupt delivery remain source-owned
-  runtime work ([#325](https://github.com/Jstar269/nakagawa-recomp/issues/325)).
+- In Authentic mode, short waits still end earlier than on a PSP
+  ([#6101](https://github.com/Jstar269/nakagawa-recomp/issues/6101)).
 - Direct XB archive/VFS tooling is documented in
   [`docs/ARCHIVE_VFS.md`](ARCHIVE_VFS.md); title inputs
   remain local-only.

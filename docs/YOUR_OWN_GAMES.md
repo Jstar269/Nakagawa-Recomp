@@ -62,8 +62,8 @@ player first decrypts the game's program from your own disc, on your PC. Buildin
 toolchain: CPython, GCC and GNU Make. The full Windows release ZIP carries its pinned tools.
 On Windows, a build that supports the optional tool download can ask for consent when tools are missing.
 Linux uses the system tools instead ([`SETUP.md`](SETUP.md)). Many games still stop at a
-named limit, when the package is built or when the game first starts ([whole library](COMPATIBILITY.md#whole-library),
-[#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)).
+named limit, when the package is built or when the game first starts
+([whole library](COMPATIBILITY.md#whole-library)).
 
 ## What the player does automatically
 
@@ -561,7 +561,7 @@ with stereo output have their reverb.
   The card says compatibility is unknown, the checklist shows what is missing,
   and **PLAY** stays unavailable until a matching runtime package exists.
   Most games stop early, usually at a named limit
-  ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). A disc image
+  ([whole library](COMPATIBILITY.md#whole-library)). A disc image
   with no `PSP_GAME` folder isn't a PSP game disc and is refused as `DISC_NOT_PSP`.
 - **Compressed disc image:** a `.cso`, `.zso` or `.chd` file is expanded once,
   when you add it, into a plain `.iso` in Nakagawa's data folder, so it needs
@@ -627,9 +627,9 @@ every part of the PSP, with the issues that track them.
 
 | Area | Today | Tracking |
 | --- | --- | --- |
-| Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A homebrew `EBOOT.PBP` whose program is encrypted (signed homebrew) is decrypted the same way. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. PGD-protected data files on your disc are read in memory while the game runs, with no setting. Other PSN packages aren't decrypted. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+| Encrypted programs and PRX modules | The player decrypts UMD disc images (`.iso`) with built-in tables, and turns PSN releases of UMD games (`EBOOT.PBP`) into their disc image first. A homebrew `EBOOT.PBP` whose program is encrypted (signed homebrew) is decrypted the same way. A file it can't decrypt is named, and a decrypted copy from your own disc can stand in. PGD-protected data files on your disc are read in memory while the game runs, with no setting. Other PSN packages aren't decrypted. | [Encrypted executables](SETUP.md#encrypted-executables) |
 | Commercial-game packages in public builds | Packages build with the public runtime, and public builds draw imported PGF fonts through the project-authored reader for supported inputs (PR [#474](https://github.com/Jstar269/nakagawa-recomp/pull/474)). The reader draws supported composite glyphs and uses ranges for glyph lookup when the first compressed character-map subtable has ranges ([#521](https://github.com/Jstar269/nakagawa-recomp/issues/521)). A populated shadow map requires 16-bit entries. An empty shadow map allows a declared entry width of 0 or 16 bits. | [PGF_SPEC.md §4](cleanroom/PGF_SPEC.md#4-non-requirements-and-named-boundaries) |
-| Games other than the maintainer-tested ones | Other games import as **UNTESTED**, and read **EXPERIMENTAL** only once someone has seen them start. | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
+| Games other than the maintainer-tested ones | Other games import as **UNTESTED**, and read **EXPERIMENTAL** only once someone has seen them start. | [Whole library](COMPATIBILITY.md#whole-library) |
 
 See [`SETUP.md`](SETUP.md) for developer setup and the command-line tools.
 

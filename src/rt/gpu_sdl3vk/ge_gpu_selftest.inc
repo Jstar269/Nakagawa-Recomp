@@ -23815,7 +23815,8 @@ static int coherence_run_psp_dxt(void) {
     coherence_reset_targets();
     ge_set_gpu_hooks(&k_hooks);
     if (ok)
-        printf("gpu coherence selftest: PASS %-22s %u DXT windows equal the PSP's in ge.c and on the GPU\n",
+        printf("gpu coherence selftest: PASS %-22s %u DXT windows equal the PSP's in ge.c; the GPU's do too, "
+               "the blended ones within the raster cells' rounding\n",
                "psp-dxt", (unsigned)(sizeof(k_rows) / sizeof(k_rows[0])));
     return ok;
 }

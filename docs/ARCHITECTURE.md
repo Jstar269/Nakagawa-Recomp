@@ -142,8 +142,8 @@ report is an optimizing IR or a production HST switch.
 `tests/fixtures/profile_zero`; each acceptance case names `profile-zero-e2e` as its
 proving gate and retains its declared evidence class. That gate drives both
 manifests through ProgramImage, analyzer/AOT package generation, and the headless
-production runtime. The fixtures cover the public source route only; broader
-title intake is tracked in [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308).
+production runtime. The fixtures cover the public source route only. How far games
+get is in [`COMPATIBILITY.md`](COMPATIBILITY.md#whole-library).
 Generated output from a source-owned profile may be public in principle, but retail
 or private-input-derived AOT remains local, ignored, and outside publication.
 
