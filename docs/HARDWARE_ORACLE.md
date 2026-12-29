@@ -114,8 +114,9 @@ scene needs to be the recorded one, but none of that project's code.
 The jobs under `exact/` have random vertices or texels, and `lighting/specular` and `lighting/shademap` have 64
 chosen normals. Neither is in this repository. Set `PSPAUTOTESTS_GPU` to that revision's local `tests/gpu` folder to
 run them. The tests check its tables first, read numbers from them and never run a list of theirs. Without the
-folder they report SKIP. An `exact/` job compares one CRC32 of the 480 visible pixels per row, colour or depth, so a
-difference does not say where the PSP rounds.
+folder the graphics self-test reports SKIP for them, and `tools.test_ge_light_curves` says NOT_RUN.
+An `exact/` job compares one CRC32 of the 480 visible pixels per row, colour or depth, so a difference does not say
+where the PSP rounds.
 
 A result that differs from the PSP has its own expected value, and any change to it fails the test. On Vulkan
 these values are lavapipe's (Mesa 25.0.7). A real card rounds its own way, so there the `exact/` jobs only report
@@ -164,7 +165,7 @@ and job 1 of experiment 114 multiply or blend two colours, which every card roun
 ### Lighting and patches
 
 `python -m unittest tools.test_ge_light_curves` draws these in software. Set `GE_VULKAN_TEST` to the built
-`gpu_coherence_selftest.exe` for Vulkan; a missing input gives a named skip. Its Vulkan values are lavapipe's.
+`gpu_coherence_selftest.exe` for Vulkan as well. Its Vulkan values are lavapipe's.
 
 | Recording | Cells | Software matches | Vulkan matches (lavapipe) |
 | --- | ---: | ---: | ---: |

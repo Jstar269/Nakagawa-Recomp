@@ -5,9 +5,9 @@
 That project names no licence yet (its LICENSE.txt is a placeholder). Here are the results a PSP gave,
 as numbers, and the values that each scene needs to be the recorded one. The lists are written here.
 Set PSPAUTOTESTS_GPU to that directory for the numeric inputs of the exact jobs and of the two
-box pictures; without it their tests are skipped.
-Set GE_VULKAN_TEST to gpu_coherence_selftest.exe to check the same lists on Vulkan. The Vulkan
-values below are lavapipe's (Mesa 25.0.7); a real card may round another way.
+box pictures. Set GE_VULKAN_TEST to gpu_coherence_selftest.exe to check the same lists on Vulkan. The
+Vulkan values below are lavapipe's (Mesa 25.0.7); a real card may round another way.
+A run without one of the two says NOT_RUN for what needs it and checks the rest.
 GeLightPowSharedTextTests needs none of this: it holds ge.c and the shader to one text of the lights' power.
 """
 
@@ -553,13 +553,7 @@ class LightCurves(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.cpu = [compile_ge_harness(Path(tmp.name), HARNESS, "light_curves")]
 
-    def recordings(self):
-        if "PSPAUTOTESTS_GPU" not in os.environ:
-            self.skipTest("Set PSPAUTOTESTS_GPU to tests/gpu at c7536502")
-        return Path(os.environ["PSPAUTOTESTS_GPU"])
-
-    def check_boxes(self, command):
-        root = self.recordings()
+    def check_boxes(self, command, root):
         for shade in (False, True):
             recorded = SHADE if shade else SPECULAR
             normals = case_normals(root, shade)
@@ -590,8 +584,7 @@ class LightCurves(unittest.TestCase):
                     psp = recording[i-1]
                     self.assertEqual(f"{zlib.crc32(tile):08x}", diff.get(i, psp), f"PSP {psp}")
 
-    def check_exact(self, command):
-        root = self.recordings()
+    def check_exact(self, command, root):
         for name, build in (("lighting", exact_light), ("curves", exact_curve)):
             jobs = list(exact_inputs(root, name))
             self.assertEqual(len(jobs), len(EXACT[name]))
@@ -601,25 +594,18 @@ class LightCurves(unittest.TestCase):
                     frame = render(command, build(i, job, refs))
                     self.assertEqual(f"{checksum(frame, depth):08x}", difference or psp)
 
-    def vulkan(self):
-        if "GE_VULKAN_TEST" not in os.environ:
-            self.skipTest("Set GE_VULKAN_TEST to the Vulkan coherence binary")
-        return [Path(os.environ["GE_VULKAN_TEST"]).resolve(), "--case", "light-curves"]
-
-    def test_software(self):
-        self.check_scene(self.cpu, False)
-
-    def test_vulkan(self):
-        self.check_scene(self.vulkan(), True)
-
-    def test_boxes_software(self):
-        self.check_boxes(self.cpu)
-
-    def test_boxes_vulkan(self):
-        self.check_boxes(self.vulkan())
-
-    def test_exact_software(self):
-        self.check_exact(self.cpu)
-
-    def test_exact_vulkan(self):
-        self.check_exact(self.vulkan())
+    def test_recordings(self):
+        renderers = [("software", self.cpu)]
+        if "GE_VULKAN_TEST" in os.environ:
+            renderers.append(("Vulkan", [Path(os.environ["GE_VULKAN_TEST"]).resolve(), "--case", "light-curves"]))
+        else:
+            print("NOT_RUN: Vulkan, because GE_VULKAN_TEST is not set", file=sys.stderr)
+        root = os.environ.get("PSPAUTOTESTS_GPU")
+        if root is None:
+            print("NOT_RUN: the box pictures and exact jobs, because PSPAUTOTESTS_GPU is not set", file=sys.stderr)
+        for name, command in renderers:
+            with self.subTest(renderer=name):
+                self.check_scene(command, name == "Vulkan")
+                if root is not None:
+                    self.check_boxes(command, Path(root))
+                    self.check_exact(command, Path(root))

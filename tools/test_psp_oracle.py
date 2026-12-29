@@ -4694,11 +4694,24 @@ int main(void) {
                                                     2: "different bytes from case 262"}.get(result.returncode))
         return [bytes.fromhex(line) for line in result.stdout.decode("ascii").split()]
 
-    @unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "needs cc and FFmpeg")
+    # The four streams that FFmpeg 9.1 decoded to the pictures below. With these a computer without FFmpeg, such
+    # as GitHub's, can tell that a stream is still the one that was decoded.
+    VCODEC_STREAMS: ClassVar[tuple[str, ...]] = (
+        "dfd28eec636b2ece2c341b94e955ed9ee9c8759af28c26446d3fdc908f0cc3f3",
+        "3d39822385d981a34c78e4b7cfd3e173f70715b11c1d65eb4fd5f1fabbf3c408",
+        "8ede58730370e9bb613bcb1dc68161d9a14123d3c84811e275cefedeea16acca",
+        "b8d883fabc43fc67d102497ccdac58b002fefb4c01da7164e35f67255df0e733",
+    )
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
     def test_vcodec_streams_decode(self) -> None:
         units = self._vcodec_units()
         for mode, width in enumerate((480, 480, 480, 464)):
             stream = b"".join(units[mode * 3:mode * 3 + 3])
+            self.assertEqual(hashlib.sha256(stream).hexdigest(), self.VCODEC_STREAMS[mode],
+                             "a new stream: run this test where FFmpeg is installed, then put its checksum here")
+            if shutil.which("ffmpeg") is None:
+                continue
             frames = subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-err_detect", "explode", "-f", "h264",
                                      "-i", "-", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"],
                                     input=stream, stdout=subprocess.PIPE, timeout=15, check=True).stdout
