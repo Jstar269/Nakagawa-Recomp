@@ -627,7 +627,7 @@ bool nk_lan_discovery_tick(NkLanDiscovery *d, uint64_t now, const char *game, co
              * sent mean that nobody sees this room (a firewall, for example). */
             if (discovery_send(d, ip, reply, sizeof reply) || discovery_send(d, ip, reply, sizeof reply)) {
                 d->unsent = 0;
-            } else if (nk_offline() || ++d->unsent >= 5) {
+            } else if (++d->unsent >= 5) {
                 goto failed;
             }
         } else {

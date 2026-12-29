@@ -750,6 +750,23 @@ static void test_cosim_dual_run(void) {
           (int)r.outcome, (int)r.reason);
     CHECK(s.flow_kind == SR_FLOW_FATAL, "the HLE lane's flow is what the caller sees");
 
+    /* Without guest memory there is nothing to compare. The call still gets its answer, and the
+     * next one is compared again. */
+    cosim_fixture(&s, EXP_V0);
+    s_hle_write_addr = 0u;
+    uint8_t *const arena = g_mem;
+    g_mem = NULL;
+    rc = sr_import_call(&s, NID_PAIR, STUB_PC);
+    g_mem = arena;
+    sr_domain_cosim_last_result(&r);
+    CHECK(rc == (int)s_syscall_canned && r.outcome == SR_COSIM_OUTCOME_NOT_COMPARED &&
+              r.reason == SR_COSIM_REASON_NO_ARENA,
+          "a call without guest memory is NOT_COMPARED (outcome %d reason %d)", (int)r.outcome, (int)r.reason);
+    (void)sr_import_call(&s, NID_PAIR, STUB_PC);
+    sr_domain_cosim_last_result(&r);
+    CHECK(r.outcome == SR_COSIM_OUTCOME_DIFF && r.first_kind == SR_COSIM_DIFF_V0,
+          "the call after it is compared again (outcome %d reason %d)", (int)r.outcome, (int)r.reason);
+
     /* A v0 difference with equal memory. */
     cosim_fixture(&s, EXP_V0);
     s_hle_write_addr = 0u;

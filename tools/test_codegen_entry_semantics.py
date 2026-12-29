@@ -1094,6 +1094,24 @@ class FrameWalkEdgeTests(unittest.TestCase):
                 self.assertEqual("sr_sp_set_away(" in body, checked)
                 self.assertEqual("_sp_left" in body, checked)
 
+    def test_a_likely_call_that_is_not_taken_skips_its_slot(self) -> None:
+        """bltzall and bgezall (#5706) run their slot only on the way that calls. $sp saved there is
+        not in the frame on the other way, so the load after the call may bring the guest's own."""
+        leaf = self.F + 0x1C
+        for name, form, guest_owned in (("bltzall", 0x12, True), ("bgezall", 0x13, True),
+                                        ("bltzal", 0x10, False), ("bgezal", 0x11, False)):
+            with self.subTest(name):
+                call = 1 << 26 | 4 << 21 | form << 16 | (leaf - self.F - 0xC) >> 2
+                words = (0x27BDFFF0, 0x03A0F021, call, 0xAFDD0000,    # addiu sp,sp,-16; move fp,sp; sw sp,0(fp)
+                         0x8FDD0000, self._JR_RA, 0, self._JR_RA, 0)                    # lw sp,0(fp)
+                elf = _MapElf({self.F + 4 * i: word for i, word in enumerate(words)})
+                ranges = [(self.F, self.F + 4 * len(words))]
+                insns, labels, _ = codegen.function_flow(elf, self.F, ranges, {self.F, leaf})
+                guest, exits, loads = codegen._sp_exit_walk(elf, self.F, insns, labels, ranges=ranges)
+                self.assertEqual(exits, {self.F + 0x14})
+                self.assertEqual(guest, exits if guest_owned else set())
+                self.assertEqual(loads, {self.F + 0x10} if guest_owned else set())
+
 
 class FrameStoreOverlapTests(unittest.TestCase):
     """A partial VFPU store must forget every saved-SP slot it can overwrite (#3628)."""
