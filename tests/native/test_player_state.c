@@ -31385,6 +31385,13 @@ static void test_long_player_paths(void) {
     assert(session->is_failed && !session->is_building && nk_platform_path_missing(dir));
     assert(!strcmp(session->failure_boundary, "The path to your data folder is too long to build a game. "
                    "Use a shorter one, such as C:\\Nakagawa."));
+    /* The longest name that a build makes counts, not only its folder. */
+    char data[106] = "C:/";
+    memset(data + 3, 'd', sizeof(data) - 4u);
+    data[sizeof(data) - 1u] = '\0';
+    assert(package_builder_path_problem(data, "TEST00001") != NULL);
+    data[104] = '\0';
+    assert(package_builder_path_problem(data, "TEST00001") == NULL);
     /* A log folder of 511 bytes leaves no room for a log's name. The example is a Windows folder. */
     char logs[NK_MAX_PATH];
     memset(logs, 'l', sizeof(logs) - 1u);

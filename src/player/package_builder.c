@@ -6037,12 +6037,18 @@ static void package_builder_reset_run_state(PackageBuildSession *session) {
 }
 
 /* Make and the compiler run in their own processes. Include the package cache
-   folder (nk_core/package_cache.py, 16 hex digits) before any tool starts. */
+   folder (nk_core/package_cache.py, 16 hex digits) before any tool starts. The longest
+   name in it is the stamp of the title's settings (mk/title_config.mk), which Python copies
+   into a folder of its own there first (_promote_package in title_codegen_plan.py). */
 const char *package_builder_path_problem(const char *root, const char *disc_id) {
-    char build[NK_MAX_PATH * 2];
+    char build[NK_MAX_PATH * 2], name[NK_MAX_PATH * 2];
     int n = snprintf(build, sizeof(build), "%s/cache/packages/%s/entries/0000000000000000/package",
                      root, disc_id);
-    if (n < 0 || (size_t)n >= sizeof(build) || nk_platform_external_path_too_long(build, true))
+    int longest = snprintf(name, sizeof(name), "%s/cache/packages/%s/entries/0000000000000000/"
+                           ".package.staging-00000000/.title-config-%064d", root, disc_id, 0);
+    if (n < 0 || longest < 0 || (size_t)longest >= sizeof(name) ||
+        nk_platform_external_path_too_long(build, true) ||
+        nk_platform_external_path_too_long(name, false))
         return "The path to your data folder is too long to build a game. "
                "Use a shorter one, such as C:\\Nakagawa.";
     return NULL;

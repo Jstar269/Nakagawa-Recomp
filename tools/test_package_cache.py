@@ -3282,6 +3282,25 @@ class PackageCacheTests(unittest.TestCase):
         other = {"aot": {"digest": "a" * 64}, "native": {"digest": "c" * 64}}
         self.assertNotEqual(package_cache.cache_entry_key(other), entry.name)
 
+    def test_the_launcher_checks_the_longest_name_of_a_build(self) -> None:
+        """#6040: package_builder_path_problem (src/player/package_builder.c) refuses a data folder before any
+        tool starts. It spells the longest name itself: the settings stamp in the folder that
+        _promote_package fills beside the package."""
+        check = (ROOT / "src/player/package_builder.c").read_text(encoding="utf-8").split(
+            "const char *package_builder_path_problem(", 1)[1].split("int longest = ", 1)[1].split(";", 1)[0]
+        with mock.patch.object(tempfile, "mkdtemp", side_effect=InterruptedError) as made, \
+                self.assertRaises(InterruptedError):
+            title_codegen_plan._promote_package(self.root / "work", self.root / "package")
+        self.assertIn("TITLE_CONFIG_STAMP := $(TITLE_CONFIG_DIR)/.title-config-$(TITLE_CONFIG_IDENTITY)\n",
+                      read_makefile(ROOT))
+        key = {"aot": {"digest": "a" * 64}, "native": {"digest": "b" * 64}}
+        root = self.root.resolve()
+        entry = package_cache.cache_entry_root(package_cache.cache_root(root, "TEST00001"), key)
+        longest = entry.parent / ("0" * len(entry.name)) / (made.call_args.kwargs["prefix"] + "0" * 8) / (
+            ".title-config-" + "0" * hashlib.sha256().digest_size * 2)
+        self.assertEqual("".join(re.findall(r'"([^"]*)"', check)) % (root.as_posix(), "TEST00001", 0),
+                         longest.as_posix())
+
     def test_cache_cleanup_is_bounded_and_preserves_protected_entry(self) -> None:
         cache_root = package_cache.cache_root(self.root / "user-data", "TEST00001")
         entries_root = cache_root / "entries"

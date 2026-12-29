@@ -3179,8 +3179,8 @@ newest log lines, and **Copy details** puts them on the clipboard with the versi
 The player and game use long Windows paths for saves even when **Enable Win32 long paths** is off.
 Leave room for save names and backups within the player's 511-byte UTF-8 path limit.
 For example, a backup can add 71 characters to the data folder path.
-The build tools need a build folder path of at most 247 characters.
-With long paths off, keep the game program path within 259 characters too.
+With long paths off, building a game needs a data folder path of at most 104 characters.
+A game's program needs a path of at most 259 characters then.
 Choose a data folder near the top of a drive to leave more room.
 
 | Symptom | Cause | Fix |
