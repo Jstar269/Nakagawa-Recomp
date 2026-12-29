@@ -2354,6 +2354,32 @@ _register_campaign_probe(
     "hle-mpeg-csc16", "PSP-MPEG-CSC16-001", HLE_MPEG_CSC16_ROWS,
 )
 
+# hle-mpeg-rest (301, probe_hle_measure.c): #302's calls that no PSP had answered. A sceMpegGetAvcAu row starts
+# with the access unit's size, which names the picture; a picture row with what was written over 0x5A5A.
+HLE_MPEG_REST_ROWS = (
+    ("mr-load", 4), ("mr-init", 0), ("mr-memory", 2), ("mr-open", 7), ("mr-pcm-size", 2),
+    ("mr-pcm-regist", 0), ("mr-data-regist", 0), ("mr-pcm-empty", 8), ("mr-data-empty", 8), ("mr-au-empty", 7),
+    ("mr-fill", 4), ("mr-pcm-none", 8), ("mr-data-none", 8), ("mr-au-1", 7), ("mr-au-2", 7),
+    ("mr-pcm-unregist", 0), ("mr-data-unregist", 0),
+    ("mr-skip-on", 0), ("mr-skip-1", 7), ("mr-skip-2", 7), ("mr-skip-3", 7),
+    ("mr-skip-off", 0), ("mr-shown-1", 7), ("mr-shown-2", 7),
+    ("mr-mode-2", 0), ("mr-mode-2-au", 7), ("mr-mode-neg", 0), ("mr-mode-neg-au", 7), ("mr-mode-0", 0), ("mr-mode-0-au", 7),
+    ("mr-flush-one", 8), ("mr-one-1", 7), ("mr-one-fill", 4), ("mr-one-2", 7), ("mr-one-3", 7),
+    ("mr-flush-all", 8), ("mr-all-1", 7), ("mr-all-fill", 4), ("mr-all-2", 7), ("mr-all-3", 7), ("mr-close", 4),
+    ("mr-open-2", 7), ("mr-init-1", 2), ("mr-decode-1", 6), ("mr-decode-2", 6), ("mr-decode-3", 6), ("mr-init-2", 0),
+    ("mr-copy", 10), ("mr-copied", 22), ("mr-copy-swapped", 10), ("mr-swapped", 22), ("mr-copy-same", 10),
+    ("mr-format-5650", 0), ("mr-5650-whole", 22),
+    *((f"mr-{name}", 22) for name in ("w16", "w32", "w48", "w96", "w128", "w256", "x16", "x32", "y16", "fw480", "fw1024")),
+    ("mr-format-5551", 0), ("mr-5551-whole", 22), ("mr-format-4444", 0), ("mr-4444-whole", 22),
+    ("mr-stop", 1), ("mr-direct-first", 6),
+    *(row for name in ("5650", "5551", "4444")
+      for row in ((f"mr-decode-{name}", 0), (f"mr-direct-{name}", 6), (f"mr-direct-{name}-to", 22))),
+    ("mr-decoder-flush", 0), ("mr-direct-stop", 1), ("mr-close-2", 4), ("mr-finish", 0), ("mr-unload", 2),
+)
+_register_campaign_probe(
+    "hle-mpeg-rest", "PSP-MPEG-REST-001", HLE_MPEG_REST_ROWS,
+)
+
 # hle-utility-attended-netconf, -sharing and -gamedata (189-191, probe_hle_measure.c): #1386's
 # ATTENDED runs, one dialog type per launch. A person at the console dismisses the dialog by hand,
 # so the run can reach FINISHED, which no unattended run did (boots 204, 206 and 211 each stuck
@@ -5206,6 +5232,7 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-unload-armed", "hle-rtc-callback",
     # The movie cases: SKIP where a library is not there or a call before did not return.
     "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr", "hle-mpeg-csc16",
+    "hle-mpeg-rest",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
     # a pool or the second thread was not obtained.
     "safe-scalar",

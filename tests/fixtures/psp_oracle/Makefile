@@ -349,6 +349,10 @@ CASE_ID = 262
 # (probe_hle_measure.c, PSP-MPEG-CSC16-001). Writes each destination to host0.
 else ifeq ($(CASE),hle-mpeg-csc16)
 CASE_ID = 305
+# 301: #302's calls that no PSP had answered: PCM and data streams, skipping, flushes, the YCbCr copy and 16-bit
+# pictures, on the same movie (probe_hle_measure.c, PSP-MPEG-REST-001).
+else ifeq ($(CASE),hle-mpeg-rest)
+CASE_ID = 301
 # 230-232: #6094's user calls (probe_hle_measure.c): sceNet's address text and the ad hoc control
 # library's Init, handlers and Term with no connection; small user calls; and the dialogs' refusals.
 # 233: the HOME menu's language and button, set and put back.
@@ -972,6 +976,9 @@ TARGET = $(BUILD_DIR)/hle_mpeg_ycbcr
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-mpeg-csc16)
 TARGET = $(BUILD_DIR)/hle_mpeg_csc16
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-mpeg-rest)
+TARGET = $(BUILD_DIR)/hle_mpeg_rest
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-psmf-player)
 TARGET = $(BUILD_DIR)/hle_psmf_player
@@ -1632,6 +1639,11 @@ endif
 ifneq ($(filter hle-mpeg-ycbcr hle-mpeg-csc16,$(CASE)),)
 LIBS += -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649,0xB240A59E,0xB5F6DC87,0x21FF80E4,0x611E9E11,0x42560F23,0x591A4AA2,0xA780CF7E,0xCEB870B1,0x167AFD9E,0xFE246728,0xA11C7026,0x0E3C2E9D,0x740FCCD1,0x0F6C18D7,0x211A057C,0x67179B1B,0xF0EB1125,0xF2930C9C,0x31BD0272
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
+endif
+ifeq ($(CASE),hle-mpeg-rest)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649,0xB240A59E,0xB5F6DC87,0x21FF80E4,0x611E9E11,0x42560F23,0x591A4AA2,0xA780CF7E,0xCEB870B1,0x167AFD9E,0xFE246728,0xA11C7026,0x0E3C2E9D,0x740FCCD1,0x0F6C18D7,0x211A057C,0x67179B1B,0xF0EB1125,0xF2930C9C,0x31BD0272,0xC02CF6B5,0x8C1E027D,0x01977054,0x9DCFB7EA,0x500F0429,0x707B7629,0x0558B075,0x4571CC64
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
 endif
 ifeq ($(CASE),hle-psmf-player)

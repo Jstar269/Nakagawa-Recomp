@@ -4077,7 +4077,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299, 303}
-                         | {260, 261, 262}
+                         | {260, 261, 262, 301, 304, 305}
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
@@ -8151,6 +8151,8 @@ class HleMeasureProbeTests(unittest.TestCase):
          "HLE_CASE_MPEG_YCBCR", "PSP-MPEG-YCBCR-001"),
         ("hle-mpeg-csc16", 305, "hle_mpeg_csc16", None,
          "HLE_CASE_MPEG_CSC16", "PSP-MPEG-CSC16-001"),
+        ("hle-mpeg-rest", 301, "hle_mpeg_rest", None,
+         "HLE_CASE_MPEG_REST", "PSP-MPEG-REST-001"),
         # #6094: rows written through hle_arg_row; HleArgProbeTests checks them.
         ("hle-net-args", 230, "hle_net_args", "hle_utility_imports.S",
          "HLE_CASE_NET_ARGS", "PSP-HLE-NET-ARGS-001"),
@@ -19572,14 +19574,15 @@ class HleHprmKeysProbeTests(unittest.TestCase):
 
 
 class HleMovieProbeTests(unittest.TestCase):
-    """CASE=hle-mpeg-lifecycle (260), hle-psmf-player (261), hle-mpeg-ycbcr (262) and hle-mpeg-csc16 (305) in
-    probe_hle_measure.c (#6094, #302)."""
+    """CASE=hle-mpeg-lifecycle (260), hle-psmf-player (261), hle-mpeg-ycbcr (262), hle-mpeg-csc16 (305) and
+    hle-mpeg-rest (301) in probe_hle_measure.c (#6094, #302)."""
 
     shared: ClassVar[str]
     mpeg: ClassVar[str]
     player: ClassVar[str]
     ycbcr: ClassVar[str]
     csc16: ClassVar[str]
+    rest: ClassVar[str]
     probe: ClassVar[str]
     makefile: ClassVar[str]
 
@@ -19590,11 +19593,13 @@ class HleMovieProbeTests(unittest.TestCase):
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         shared = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || ")
         mpeg = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE\n", shared)
-        ycbcr = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16\n\n", mpeg)
+        ycbcr = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || ", mpeg)
         csc16 = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16\n\n", ycbcr)
         player = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER\n\n", ycbcr)
         cls.ycbcr = _c_code(cls.probe[ycbcr:cls.probe.index("#endif /* HLE_CASE_MPEG_YCBCR */", ycbcr)])
         cls.csc16 = _c_code(cls.probe[csc16:cls.probe.index("#endif /* HLE_CASE_MPEG_CSC16 */", csc16)])
+        rest = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_REST\n\n", csc16)
+        cls.rest = _c_code(cls.probe[rest:cls.probe.index("#endif /* HLE_CASE_MPEG_REST */", rest)])
         cls.shared = _c_code(cls.probe[shared:mpeg])
         cls.mpeg = _c_code(cls.probe[mpeg:cls.probe.index("#endif /* HLE_CASE_MPEG_LIFECYCLE */", mpeg)])
         cls.player = _c_code(cls.probe[player:cls.probe.index("#endif /* HLE_CASE_PSMF_PLAYER */", player)])
@@ -19622,7 +19627,7 @@ class HleMovieProbeTests(unittest.TestCase):
         self.assertEqual(call.count("timeout = MV_CALL_LIMIT_US;"), 2)
         self.assertLess(call.index("if (s_mv_blocked)"), call.index("sceKernelCreateThread("))
         self.assertLess(call.index("hle_step(step)"), call.index("sceKernelStartThread("))
-        for section in (self.mpeg, self.player, self.ycbcr, self.csc16):
+        for section in (self.mpeg, self.player, self.ycbcr, self.csc16, self.rest):
             for name, body in _c_function_bodies(section).items():
                 if re.search(r"\bnk(?:Mpeg|Player)[A-Za-z]+\(", body):
                     self.assertRegex(section, rf"static uint32_t {name}\(const uint32_t \*a\)", name)
@@ -19679,6 +19684,41 @@ class HleMovieProbeTests(unittest.TestCase):
         self.assertLessEqual(number("CV_VIDEO") + number("CV_AREA"), 0x04200000)
         self.assertNotRegex(self.csc16, r"yc_prepare\([^)]*, [23]\)")
 
+    def test_the_rest_rows_are_the_runs_in_order(self) -> None:
+        bodies = _c_function_bodies(self.rest)
+        run = bodies["hle_run"].replace("mr_streams();", bodies["mr_streams"]).replace("mr_pictures();", bodies["mr_pictures"])
+        run = re.sub(r"static const char \*const \w+\[\] = \{[^}]*\};", "", run)
+        ranges = re.search(r"k_mr_ranges\[\] = \{(.*?)\n\};", self.rest, re.DOTALL)
+        more = re.findall(r'\{"(mr-[a-z0-9-]+)"', _matched(ranges).group(1))
+        whole = run.index("for (uint32_t f = 0u; f < 3u; f++) {")
+        direct = run.index("for (uint32_t f = 0u; f < 3u; f++) {", whole + 1)
+        formats = ("5650", "5551", "4444")
+        tables = {
+            whole: [name for n in formats for name in (f"mr-format-{n}", f"mr-{n}-whole", *(more if n == "5650" else ()))],
+            direct: [name for n in formats for name in (f"mr-decode-{n}", f"mr-direct-{n}", f"mr-direct-{n}-to")],
+        }
+        rows: list[str] = []
+        for match in re.finditer(r'"(mr-[a-z0-9-]+)"|k_mr_copied\[(\d)\]|for \(uint32_t f = 0u; f < 3u; f\+\+\)', run):
+            names = tables.get(match.start(), [])
+            if match.group(1):
+                names = [match.group(1)]
+            elif match.group(2):
+                names = [("mr-copied", "mr-swapped")[int(match.group(2))]]
+            rows += [name for name in names if name not in rows]
+        self.assertEqual((*rows, "hle-mpeg-rest-done"), CAMPAIGN_PROBE_CASES["hle-mpeg-rest"][0].ordered_cases)
+        for name in rows:
+            self.assertIn(f'"{name}"', self.rest)
+
+    def test_the_rest_copies_only_between_two_prepared_buffers(self) -> None:
+        """sceMpegAvcCopyYCbCr follows the plane pointers of a header, so each one it gets was written by
+        sceMpegAvcInitYCbCr in mode 1; mode 3, whose second decode never returned, is not used at all."""
+        bodies = _c_function_bodies(self.rest)
+        self.assertEqual(re.findall(r"mr_copy_row\(\"[a-z-]+\", ok, (\w+), (\w+)\);", bodies["mr_pictures"]),
+                         [("s_yc_buffer", "s_yc_copy"), ("s_yc_copy", "s_yc_buffer"), ("s_yc_buffer", "s_yc_buffer")])
+        self.assertEqual(re.findall(r'yc_prepare\("[a-z0-9-]+", (\d)\)', self.rest), ["1"])
+        self.assertIn("nkMpegAvcInitYCbCr(&s_yc_mpeg, 1, YC_W, YC_H, s_yc_copy)", bodies["mr_init_copy"])
+        self.assertNotIn("sceIo", self.rest)
+
     def test_mode_three_decodes_once_and_reads_no_file(self) -> None:
         """Its second decode never returned on three boots, and the run then could not count."""
         run = _c_function_bodies(self.ycbcr)["hle_run"]
@@ -19695,7 +19735,13 @@ class HleMovieProbeTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
     def test_the_movie_is_sixty_packs_of_one_stream(self) -> None:
+        for case, names in ((262, 1), (301, 60)):
+            with self.subTest(case=case):
+                self._check_movie(case, names)
+
+    def _check_movie(self, case: int, different_sizes: int) -> None:
         source = self.probe[self.probe.index("/* PP_MOVIE_BEGIN"):self.probe.index("/* PP_MOVIE_END */")]
+        source = f"#define PSP_ORACLE_CASE {case}\n#define HLE_CASE_MPEG_REST 301\n" + source
         with tempfile.TemporaryDirectory(prefix="nk-movie-") as tmp:
             program = Path(tmp) / "movie"
             Path(tmp, "movie.c").write_text(
@@ -19713,11 +19759,14 @@ class HleMovieProbeTests(unittest.TestCase):
         packs = [movie[at:at + 2048] for at in range(2048, len(movie), 2048)]
         firsts = [n for n, pack in enumerate(packs) if pack[14:18] == b"\x00\x00\x01\xbb"]
         self.assertEqual(len(firsts), 4)
+        sizes: list[int] = []
         for group, (first, end) in enumerate(zip(firsts, [*firsts[1:], len(packs)], strict=True)):
             with self.subTest(group=group):
-                self._check_group(packs[first:end], 90000 + group * 15 * 3003)
+                sizes += self._check_group(packs[first:end], 90000 + group * 15 * 3003)
+        # In 301 the size of an access unit tells which one it is.
+        self.assertEqual(len(set(sizes)), different_sizes)
 
-    def _check_group(self, packs: list[bytes], pts: int) -> None:
+    def _check_group(self, packs: list[bytes], pts: int) -> list[int]:
         """sceMpegGetAvcAu takes each picture's size from the group's table (private stream 2): without it a
         PSP found no whole picture in the movie (case 262, boot 404)."""
         stream, owner, table = b"", [], b""
@@ -19746,6 +19795,7 @@ class HleMovieProbeTests(unittest.TestCase):
         expected += (2 + 4 * 15).to_bytes(2, "big") + (15).to_bytes(2, "big")
         expected += b"".join((size | (0x800000 if n < 14 else 0)).to_bytes(4, "big") for n, size in enumerate(sizes))
         self.assertEqual(table, expected)
+        return sizes
 
     @staticmethod
     def _stamp(field: bytes) -> int:
@@ -26138,6 +26188,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),
             ("hle-mpeg-ycbcr", "PSP-MPEG-YCBCR-001", "MEASURED"),
             ("hle-mpeg-csc16", "PSP-MPEG-CSC16-001", "NOT_RUN"),
+            ("hle-mpeg-rest", "PSP-MPEG-REST-001", "NOT_RUN"),
             ("hle-io-trunc", "PSP-HLE-IO-TRUNC-001", "MEASURED"),
             ("safe-scalar", "PSP-SAFE-SCALAR-001", "MEASURED"),
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),

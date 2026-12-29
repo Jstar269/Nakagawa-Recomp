@@ -119,6 +119,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_PSMF_PLAYER 261
 #define HLE_CASE_MPEG_YCBCR 262
 #define HLE_CASE_MPEG_CSC16 305
+#define HLE_CASE_MPEG_REST 301
 #define HLE_CASE_NET_ARGS 230
 #define HLE_CASE_USER_MISC 231
 #define HLE_CASE_UTILITY_ARGS 232
@@ -296,6 +297,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-mpeg-csc16"
 #define HLE_TEST_ID "PSP-MPEG-CSC16-001"
 #define HLE_LOG "host0:/hle_mpeg_csc16_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
+#define HLE_CAMPAIGN_ID "hle-mpeg-rest"
+#define HLE_TEST_ID "PSP-MPEG-REST-001"
+#define HLE_LOG "host0:/hle_mpeg_rest_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NET_ARGS
 #define HLE_CAMPAIGN_ID "hle-net-args"
 #define HLE_TEST_ID "PSP-HLE-NET-ARGS-001"
@@ -9743,12 +9748,14 @@ static int hle_run(void)
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER || \
-    PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || \
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
 
 /* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
    wrong order, with a live handle and before the first Init of a freshly loaded library.
    hle-psmf-player (261) walks one scePsmfPlayer from Create to Delete and reads its status after
-   every call. hle-mpeg-ycbcr (262) and hle-mpeg-csc16 (305) are described at their own sections.
+   every call. hle-mpeg-ycbcr (262), hle-mpeg-csc16 (305) and hle-mpeg-rest (301) are
+   described at their own sections.
 
    scePsmfPlayer is an SDK library that games carry on their own disc; no PSPSDK header names a
    console module that exports it. The case therefore first asks which utility module, if any, brings
@@ -9786,9 +9793,9 @@ static int hle_run(void)
 #define MV_WAIT_TIMEOUT 0x800201a8u
 #define MV_NOT_CALLED 0xffffffffu
 #define MV_CALL_LIMIT_US 5000000u
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
 /* The helper thread of a call. From case 305 on it is weaker than the main thread (0x20), so that a call that
    loops without waiting can't keep the main thread's timeout from running; the cases before it have run as they are. */
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
 #define MV_CALL_PRIORITY 0x28
 #else
 #define MV_CALL_PRIORITY 0x20
@@ -9882,8 +9889,23 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
     return 2u;
 }
 
-/* sceMpeg: every case loads it; 260, 262 and 305 call it, 262 and 305 with the calls below the first eight. */
-#if PSP_ORACLE_CASE != HLE_CASE_MPEG_YCBCR && PSP_ORACLE_CASE != HLE_CASE_MPEG_CSC16
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
+/* sceMpeg: every case loads it; 260, 262, 301 and 305 call it, the last three with the calls below the first eight,
+   and 301 with eight more. */
+#define MV_REST_STUBS \
+        MV_STUB("mv_sceMpeg", 0xC02CF6B5, nkMpegQueryPcmEsSize) \
+        MV_STUB("mv_sceMpeg", 0x8C1E027D, nkMpegGetPcmAu) \
+        MV_STUB("mv_sceMpeg", 0x01977054, nkMpegGetUserdataAu) \
+        MV_STUB("mv_sceMpeg", 0x9DCFB7EA, nkMpegChangeGetAuMode) \
+        MV_STUB("mv_sceMpeg", 0x500F0429, nkMpegFlushStream) \
+        MV_STUB("mv_sceMpeg", 0x707B7629, nkMpegFlushAllStream) \
+        MV_STUB("mv_sceMpeg", 0x0558B075, nkMpegAvcCopyYCbCr) \
+        MV_STUB("mv_sceMpeg", 0x4571CC64, nkMpegAvcDecodeFlush)
+#else
+#define MV_REST_STUBS
+#endif
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_YCBCR && PSP_ORACLE_CASE != HLE_CASE_MPEG_CSC16 && \
+    PSP_ORACLE_CASE != HLE_CASE_MPEG_REST
 #define MV_MORE_STUBS
 #else
 #define MV_MORE_STUBS \
@@ -9905,7 +9927,8 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
         MV_STUB("mv_sceMpeg", 0x67179B1B, nkMpegAvcInitYCbCr) \
         MV_STUB("mv_sceMpeg", 0xF0EB1125, nkMpegAvcDecodeYCbCr) \
         MV_STUB("mv_sceMpeg", 0xF2930C9C, nkMpegAvcDecodeStopYCbCr) \
-        MV_STUB("mv_sceMpeg", 0x31BD0272, nkMpegAvcCsc)
+        MV_STUB("mv_sceMpeg", 0x31BD0272, nkMpegAvcCsc) \
+        MV_REST_STUBS
 #endif
 __asm__(MV_LIBRARY("mv_sceMpeg", "sceMpeg")
         MV_STUB("mv_sceMpeg", 0x682A619B, nkMpegInit)
@@ -10074,6 +10097,16 @@ static uint32_t mv_access_unit(uint8_t *to, uint32_t number)
     mv_ue(&b, 0u);
     mv_bits(&b, 4u, 3u);
     mv_end_unit(&b);
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
+    /* A note of a length of its own, so that an access unit's size names it. */
+    mv_unit(&b, 0x06);
+    mv_bits(&b, 5u, 8u);
+    mv_bits(&b, 16u + 2u * number, 8u);
+    for (uint32_t i = 0u; i < 16u + 2u * number; i++) {
+        mv_bits(&b, 0xA5u, 8u);
+    }
+    mv_end_unit(&b);
+#endif
     mv_unit(&b, 0x25);              /* IDR slice */
     mv_ue(&b, 0u);
     mv_ue(&b, 7u);
@@ -10397,10 +10430,11 @@ static int hle_run(void)
 #endif /* HLE_CASE_MPEG_LIFECYCLE */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || \
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
 
-/* What hle-mpeg-ycbcr (262) and hle-mpeg-csc16 (305) share: the ring, the handle, the stream, the YCbCr
-   buffer and the decode of the project's own movie. */
+/* What hle-mpeg-ycbcr (262), hle-mpeg-csc16 (305) and hle-mpeg-rest (301) share: the ring, the handle, the stream,
+   the YCbCr buffer and the decode of the project's own movie. */
 uint32_t nkMpegFinish(void);
 uint32_t nkMpegRingbufferQueryMemSize(int packets);
 uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size, void *callback, void *arg);
@@ -11227,6 +11261,432 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_MPEG_CSC16 */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
+
+/* #302, PSP-MPEG-REST-001: the movie calls that no PSP had answered, on the project's own movie. Its
+   access units have a size of their own each (mv_access_unit), so a row's out0 names the picture.
+
+   Part 1, one handle: the sizes for PCM sound; the PCM and the data getter on streams that the movie does
+   not have; the video getter while its stream is set to skip, and after it; a flush of one stream and of
+   all. Part 2, a second handle: a copy between two YCbCr buffers in both orders of the arguments; the
+   conversion into 16 bits for wider ranges, other origins and frame widths; the direct decode into 16 bits;
+   a decoder flush with one picture still inside.
+
+   Left out: a NULL or foreign pointer, a copy of a mode 2 or an empty buffer (the call follows the plane
+   pointers of a header), and mode 3, whose second decode never returned. */
+uint32_t nkMpegQueryPcmEsSize(void **mpeg, uint32_t *es_size, uint32_t *out_size);
+uint32_t nkMpegGetPcmAu(void **mpeg, void *stream, uint32_t *au, uint32_t *attribute);
+uint32_t nkMpegGetUserdataAu(void **mpeg, void *stream, uint32_t *au, uint32_t *attribute);
+uint32_t nkMpegChangeGetAuMode(void **mpeg, void *stream, int mode);
+uint32_t nkMpegFlushStream(void **mpeg, void *stream);
+uint32_t nkMpegFlushAllStream(void **mpeg);
+uint32_t nkMpegAvcCopyYCbCr(void **mpeg, void *first, void *second);
+uint32_t nkMpegAvcDecodeFlush(void **mpeg);
+
+#define MR_YCBCR_BYTES 0x2FD80u         /* 480x272 in mode 1 (case 262) */
+#define MR_TO_WORDS (1024u * 288u)      /* room for a frame width of 1024 at four bytes a pixel */
+#define MR_HASHED (1024u * 272u * 2u)
+#define MR_FILL 0x5A5Au
+
+static uint32_t s_mr_to[MR_TO_WORDS] __attribute__((aligned(64)));
+static uint8_t s_mr_was[2][MR_YCBCR_BYTES] __attribute__((aligned(64)));
+static uint8_t s_yc_copy[256u << 10] __attribute__((aligned(64)));
+static uint8_t s_mr_es[4096] __attribute__((aligned(64)));
+static uint32_t s_mr_au[16] __attribute__((aligned(64)));
+static uint32_t s_mr_words[16] __attribute__((aligned(64)));
+static void *s_mr_stream[2];            /* PCM and data */
+
+static uint32_t mr_pcm_size(const uint32_t *a) { (void)a; return nkMpegQueryPcmEsSize(&s_yc_mpeg, &s_mr_words[0], &s_mr_words[1]); }
+static uint32_t mr_regist(const uint32_t *a)
+{
+    s_mr_stream[a[0]] = nkMpegRegistStream(&s_yc_mpeg, (int)a[0] + 2, 0);
+    return s_mr_stream[a[0]] != NULL ? 0u : 1u;
+}
+static uint32_t mr_unregist(const uint32_t *a) { return nkMpegUnRegistStream(&s_yc_mpeg, s_mr_stream[a[0]]); }
+static uint32_t mr_init_au(const uint32_t *a) { (void)a; return nkMpegInitAu(&s_yc_mpeg, s_mr_es, s_mr_au); }
+static uint32_t mr_get_pcm(const uint32_t *a) { (void)a; return nkMpegGetPcmAu(&s_yc_mpeg, s_mr_stream[0], s_mr_au, s_mr_words); }
+static uint32_t mr_get_data(const uint32_t *a) { (void)a; return nkMpegGetUserdataAu(&s_yc_mpeg, s_mr_stream[1], s_mr_au, s_mr_words); }
+static uint32_t mr_mode(const uint32_t *a) { return nkMpegChangeGetAuMode(&s_yc_mpeg, s_yc_stream, (int)a[0]); }
+static uint32_t mr_flush_one(const uint32_t *a) { (void)a; return nkMpegFlushStream(&s_yc_mpeg, s_yc_stream); }
+static uint32_t mr_flush_all(const uint32_t *a) { (void)a; return nkMpegFlushAllStream(&s_yc_mpeg); }
+static uint32_t mr_init_copy(const uint32_t *a) { (void)a; return nkMpegAvcInitYCbCr(&s_yc_mpeg, 1, YC_W, YC_H, s_yc_copy); }
+static uint32_t mr_copy(const uint32_t *a) { return nkMpegAvcCopyYCbCr(&s_yc_mpeg, (void *)a[0], (void *)a[1]); }
+static uint32_t mr_csc(const uint32_t *a) { return nkMpegAvcCsc(&s_yc_mpeg, (void *)a[1], s_yc_range, (int)a[0], s_mr_to); }
+static uint32_t mr_decoder_flush(const uint32_t *a) { (void)a; return nkMpegAvcDecodeFlush(&s_yc_mpeg); }
+
+/* A call whose row has nothing but its result. */
+static uint32_t mr_call(const char *case_id, int usable, uint32_t (*fn)(const uint32_t *a), uint32_t a0)
+{
+    const int made = usable && !s_mv_blocked && s_yc_ready == 5;
+    const uint32_t rc = made ? yc_do(case_id, fn, a0, 0, 0) : 0u;
+    mv_row(case_id, made, rc, NULL, 0);
+    return made ? rc : MV_NOT_CALLED;
+}
+
+/* Fills the ring. out0: the packets put, out1, out2: the free packets before and after, out3: how far the
+   movie is read. */
+static void mr_fill(const char *case_id)
+{
+    uint32_t out[4] = {0, 0, 0, 0};
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        out[1] = yc_do(case_id, yc_available, 0, 0, 0);
+        if (out[1] > 0u && out[1] <= (uint32_t)YC_PACKETS) {
+            out[0] = yc_do(NULL, yc_put, out[1], 0, 0);
+        }
+        out[2] = yc_do(NULL, yc_available, 0, 0, 0);
+        out[3] = s_yc_cursor;
+    }
+    mv_row(case_id, made, 0u, out, 4);
+}
+
+/* One sceMpegGetAvcAu, nothing put before it. out0: the access unit's size, out1: its time, out2: the
+   attribute, out3: the free packets after it, out4 to out6: the ring's words 1 to 3. The size reads 0, the
+   time and the attribute 0xCAFE000n when the call left them alone. */
+static void mr_au(const char *case_id)
+{
+    uint32_t out[7] = {0, 0, 0, 0, 0, 0, 0}, rc = 0;
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_yc_au[0] = s_yc_au[1] = 0xCAFE0001u;
+        s_yc_au[2] = s_yc_au[3] = 0xCAFE0002u;
+        s_yc_au[5] = 0u;            /* no pattern: a size could be read as one */
+        s_yc_value = (int)0xCAFE0003u;
+        rc = yc_do(case_id, yc_get_au, 0, 0, 0);
+        out[0] = s_yc_au[5];
+        out[1] = s_yc_au[1];
+        out[2] = (uint32_t)s_yc_value;
+        out[3] = yc_do(NULL, yc_available, 0, 0, 0);
+        memcpy(out + 4, s_yc_ring + 1, 12);
+    }
+    mv_row(case_id, made, rc, out, 7);
+}
+
+/* A getter on a stream that the movie does not have. out0, out1: the first two attribute words, out2 to
+   out7: the access unit's six words, the first four filled with 0xCAFE000n before; out6 is 1 when the
+   buffer (word 4) is still the one it was set up with. */
+static void mr_absent(const char *case_id, uint32_t which)
+{
+    uint32_t out[8] = {0, 0, 0, 0, 0, 0, 0, 0}, rc = 0;
+    const int made = !s_mv_blocked && s_yc_ready == 5 && s_mr_stream[which] != NULL;
+    if (made) {
+        for (uint32_t i = 0u; i < 16u; i++) {
+            s_mr_words[i] = 0xCAFE0010u + i;
+        }
+        rc = yc_do(case_id, mr_init_au, 0, 0, 0);
+        for (uint32_t i = 0u; i < 4u; i++) {
+            s_mr_au[i] = 0xCAFE0000u + i;
+        }
+        const uint32_t buffer = s_mr_au[4];
+        rc = rc == 0u ? yc_do(NULL, which == 0u ? mr_get_pcm : mr_get_data, 0, 0, 0) : MV_NOT_CALLED;
+        memcpy(out, s_mr_words, 8);
+        memcpy(out + 2, s_mr_au, 24);
+        out[6] = s_mr_au[4] == buffer ? 1u : s_mr_au[4];
+    }
+    mv_row(case_id, made, rc, out, 8);
+}
+
+/* A flush. out0, out1: the free packets before and after, out2 to out4, out5 to out7: the ring's words 1 to
+   3 before and after. */
+static void mr_flush(const char *case_id, uint32_t (*fn)(const uint32_t *a))
+{
+    uint32_t out[8] = {0, 0, 0, 0, 0, 0, 0, 0}, rc = 0;
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        out[0] = yc_do(case_id, yc_available, 0, 0, 0);
+        memcpy(out + 2, s_yc_ring + 1, 12);
+        rc = yc_do(NULL, fn, 0, 0, 0);
+        memcpy(out + 5, s_yc_ring + 1, 12);
+        out[1] = yc_do(NULL, yc_available, 0, 0, 0);
+    }
+    mv_row(case_id, made, rc, out, 8);
+}
+
+/* Where group `number` of the movie starts: the pack with its system header. */
+static uint32_t mr_group_start(uint32_t number)
+{
+    for (uint32_t at = MV_PACK; at < s_mv_movie_bytes; at += MV_PACK) {
+        if (s_mv_movie[at + 17u] == 0xBBu && s_mv_movie[at + 14u] == 0u && number-- == 0u) {
+            return at;
+        }
+    }
+    return MV_PACK;
+}
+
+static void mr_streams(void)
+{
+    uint32_t out[2] = {0, 0}, rc = 0;
+    yc_open("mr-open");
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_mr_words[0] = 0xCAFE0000u;
+        s_mr_words[1] = 0xCAFE0001u;
+        rc = yc_do("mr-pcm-size", mr_pcm_size, 0, 0, 0);
+        memcpy(out, s_mr_words, sizeof(out));
+    }
+    mv_row("mr-pcm-size", made, rc, out, 2);
+    (void)mr_call("mr-pcm-regist", 1, mr_regist, 0u);
+    (void)mr_call("mr-data-regist", 1, mr_regist, 1u);
+    mr_absent("mr-pcm-empty", 0u);
+    mr_absent("mr-data-empty", 1u);
+    mr_au("mr-au-empty");
+    mr_fill("mr-fill");
+    mr_absent("mr-pcm-none", 0u);
+    mr_absent("mr-data-none", 1u);
+    mr_au("mr-au-1");
+    mr_au("mr-au-2");
+    (void)mr_call("mr-pcm-unregist", s_mr_stream[0] != NULL, mr_unregist, 0u);
+    (void)mr_call("mr-data-unregist", s_mr_stream[1] != NULL, mr_unregist, 1u);
+
+    (void)mr_call("mr-skip-on", 1, mr_mode, 1u);
+    mr_au("mr-skip-1");
+    mr_au("mr-skip-2");
+    mr_au("mr-skip-3");
+    (void)mr_call("mr-skip-off", 1, mr_mode, 0u);
+    mr_au("mr-shown-1");
+    mr_au("mr-shown-2");
+    (void)mr_call("mr-mode-2", 1, mr_mode, 2u);
+    mr_au("mr-mode-2-au");
+    (void)mr_call("mr-mode-neg", 1, mr_mode, 0xFFFFFFFFu);
+    mr_au("mr-mode-neg-au");
+    (void)mr_call("mr-mode-0", 1, mr_mode, 0u);
+    mr_au("mr-mode-0-au");
+
+    mr_flush("mr-flush-one", mr_flush_one);
+    mr_au("mr-one-1");
+    mr_fill("mr-one-fill");
+    mr_au("mr-one-2");
+    mr_au("mr-one-3");
+    mr_flush("mr-flush-all", mr_flush_all);
+    mr_au("mr-all-1");
+    s_yc_cursor = mr_group_start(2u);   /* where a player goes on after a jump */
+    mr_fill("mr-all-fill");
+    mr_au("mr-all-2");
+    mr_au("mr-all-3");
+    yc_close("mr-close");
+}
+
+/* How many bytes changed since the copy in `was`, and the first and the last of them. */
+static void mr_changed(const uint8_t *was, const uint8_t *now, uint32_t *out)
+{
+    out[0] = out[1] = out[2] = 0u;
+    for (uint32_t i = 0u; i < MR_YCBCR_BYTES; i++) {
+        if (was[i] != now[i]) {
+            if (out[0]++ == 0u) {
+                out[1] = i;
+            }
+            out[2] = i;
+        }
+    }
+}
+
+/* One copy. The first buffer holds a picture, the second a fresh header over planes of 0x33. out0 to out2:
+   what changed in the buffer with the picture, out3 to out5: in the other one, out6, out7: the hashes of
+   their bytes from 128 on, out8, out9: the other one's words 0 and 1. */
+static void mr_copy_row(const char *case_id, int made, uint8_t *first, uint8_t *second)
+{
+    uint32_t out[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, rc = 0;
+    made = made && !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        memcpy(s_yc_buffer, s_mr_was[0], MR_YCBCR_BYTES);
+        memcpy(s_yc_copy, s_mr_was[1], MR_YCBCR_BYTES);
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = yc_do(case_id, mr_copy, (uint32_t)first, (uint32_t)second, 0);
+        sceKernelDcacheWritebackInvalidateAll();
+        mr_changed(s_mr_was[0], s_yc_buffer, out);
+        mr_changed(s_mr_was[1], s_yc_copy, out + 3);
+        out[6] = yc_hash(s_yc_buffer + 128, MR_YCBCR_BYTES - 128u);
+        out[7] = yc_hash(s_yc_copy + 128, MR_YCBCR_BYTES - 128u);
+        memcpy(out + 8, s_yc_copy, 8);
+    }
+    mv_row(case_id, made, rc, out, 10);
+}
+
+/* The runs of changed halfwords in one row: how many, and where the first three start and how long they are. */
+static void mr_runs(const uint16_t *line, uint32_t width, uint32_t *out)
+{
+    memset(out, 0, 28);
+    for (uint32_t x = 0u; x < width; x++) {
+        if (line[x] == MR_FILL || (x != 0u && line[x - 1u] != MR_FILL)) {
+            continue;
+        }
+        const uint32_t run = out[0]++;
+        if (run < 3u) {
+            uint32_t end = x;
+            for (; end < width && line[end] != MR_FILL; end++) {
+            }
+            out[1u + 2u * run] = x;
+            out[2u + 2u * run] = end - x;
+        }
+    }
+}
+
+/* What a conversion or a direct decode wrote over 0x5A5A. out0: how many halfwords, out1, out2: the first
+   and the last, out3: the hash of the first MR_HASHED bytes, out4 to out10: the runs of row 0 (how many,
+   then start and length of three), out11 to out17: those of row 17, out18 to out21: the words at (0, 0),
+   (0, 1), (16, 17) and (192, 97), where a row has `frame_width` halfwords. */
+static void mr_picture(uint32_t frame_width, uint32_t *out)
+{
+    const uint16_t *to = (const uint16_t *)s_mr_to;
+    sceKernelDcacheWritebackInvalidateAll();
+    for (uint32_t i = 0u; i < MR_TO_WORDS * 2u; i++) {
+        if (to[i] != MR_FILL) {
+            if (out[0]++ == 0u) {
+                out[1] = i;
+            }
+            out[2] = i;
+        }
+    }
+    out[3] = yc_hash(s_mr_to, MR_HASHED);
+    mr_runs(to, frame_width, out + 4);
+    mr_runs(to + 17u * frame_width, frame_width, out + 11);
+    memcpy(out + 18, to, 4);
+    memcpy(out + 19, to + frame_width, 4);
+    memcpy(out + 20, to + 17u * frame_width + 16u, 4);
+    memcpy(out + 21, to + 97u * frame_width + 192u, 4);
+}
+
+static void mr_blank(void)
+{
+    for (uint32_t i = 0u; i < MR_TO_WORDS; i++) {
+        s_mr_to[i] = MR_FILL * 0x10001u;
+    }
+    sceKernelDcacheWritebackInvalidateAll();
+}
+
+typedef struct MrRange {
+    const char *case_id;
+    int x, y, w, h, frame_width;
+} MrRange;
+
+static void mr_convert(const MrRange *r, int made, uint8_t *from)
+{
+    uint32_t out[22], rc = 0;
+    memset(out, 0, sizeof(out));
+    made = made && !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_yc_range[0] = r->x;
+        s_yc_range[1] = r->y;
+        s_yc_range[2] = r->w;
+        s_yc_range[3] = r->h;
+        mr_blank();
+        rc = yc_do(r->case_id, mr_csc, (uint32_t)r->frame_width, (uint32_t)from, 0);
+        mr_picture((uint32_t)r->frame_width, out);
+    }
+    mv_row(r->case_id, made, rc, out, 22);
+}
+
+static const MrRange k_mr_whole[] = {
+    {"mr-5650-whole", 0, 0, 480, 272, 512}, {"mr-5551-whole", 0, 0, 480, 272, 512}, {"mr-4444-whole", 0, 0, 480, 272, 512},
+};
+static const char *const k_mr_formats[] = {"mr-format-5650", "mr-format-5551", "mr-format-4444"};
+/* 5650 only: widths, origins and frame widths. */
+static const MrRange k_mr_ranges[] = {
+    {"mr-w16", 0, 0, 16, 64, 512},     {"mr-w32", 0, 0, 32, 64, 512},     {"mr-w48", 0, 0, 48, 64, 512},
+    {"mr-w96", 0, 0, 96, 64, 512},     {"mr-w128", 0, 0, 128, 64, 512},   {"mr-w256", 0, 0, 256, 64, 512},
+    {"mr-x16", 16, 0, 64, 64, 512},    {"mr-x32", 32, 0, 64, 64, 512},    {"mr-y16", 0, 16, 64, 64, 512},
+    {"mr-fw480", 0, 0, 480, 272, 480}, {"mr-fw1024", 0, 0, 480, 272, 1024},
+};
+static const MrRange k_mr_copied[] = {
+    {"mr-copied", 0, 0, 480, 272, 512}, {"mr-swapped", 0, 0, 480, 272, 512},
+};
+
+/* A direct decode into 16 bits and what it wrote. */
+static int mr_direct(const char *decode_id, const char *picture_id)
+{
+    uint32_t out[22];
+    memset(out, 0, sizeof(out));
+    mr_blank();
+    s_yc_pointer = s_mr_to;
+    const int ok = yc_decode(decode_id, yc_decode_direct);
+    if (ok) {
+        mr_picture(YC_STRIDE, out);
+    }
+    hle_record(picture_id, ok ? "PASS" : "SKIP", 0u, out, 22);
+    return ok;
+}
+
+static void mr_pictures(void)
+{
+    static const char *const decodes[] = {"mr-direct-5650", "mr-direct-5551", "mr-direct-4444"};
+    static const char *const pictures[] = {"mr-direct-5650-to", "mr-direct-5551-to", "mr-direct-4444-to"};
+    static const char *const formats[] = {"mr-decode-5650", "mr-decode-5551", "mr-decode-4444"};
+    yc_open("mr-open-2");
+    int ok = yc_prepare("mr-init-1", 1) == MR_YCBCR_BYTES;
+    ok = yc_decode("mr-decode-1", yc_decode_ycbcr) && ok;
+    ok = yc_decode("mr-decode-2", yc_decode_ycbcr) && ok;
+    ok = yc_decode("mr-decode-3", yc_decode_ycbcr) && ok && s_yc_pictures > 0;
+    if (ok) {
+        memset(s_yc_copy, 0x33, sizeof(s_yc_copy));
+        sceKernelDcacheWritebackInvalidateAll();
+    }
+    ok = mr_call("mr-init-2", ok, mr_init_copy, 0u) == 0u && ok;
+    if (ok) {
+        sceKernelDcacheWritebackInvalidateAll();
+        memcpy(s_mr_was[0], s_yc_buffer, MR_YCBCR_BYTES);
+        memcpy(s_mr_was[1], s_yc_copy, MR_YCBCR_BYTES);
+    }
+    mr_copy_row("mr-copy", ok, s_yc_buffer, s_yc_copy);
+    mr_convert(&k_mr_copied[0], ok, s_yc_copy);
+    mr_copy_row("mr-copy-swapped", ok, s_yc_copy, s_yc_buffer);
+    mr_convert(&k_mr_copied[1], ok, s_yc_copy);
+    mr_copy_row("mr-copy-same", ok, s_yc_buffer, s_yc_buffer);
+
+    if (ok) {
+        memcpy(s_yc_buffer, s_mr_was[0], MR_YCBCR_BYTES);
+        sceKernelDcacheWritebackInvalidateAll();
+    }
+    for (uint32_t f = 0u; f < 3u; f++) {
+        const int able = mr_call(k_mr_formats[f], ok, yc_decode_mode, f) == 0u;
+        mr_convert(&k_mr_whole[f], able, s_yc_buffer);
+        for (uint32_t i = 0u; f == 0u && i < sizeof(k_mr_ranges) / sizeof(k_mr_ranges[0]); i++) {
+            mr_convert(&k_mr_ranges[i], able, s_yc_buffer);
+        }
+    }
+
+    yc_stop("mr-stop", ok, yc_stop_ycbcr);
+    s_yc_pointer = s_mr_to;
+    ok = yc_decode("mr-direct-first", yc_decode_direct) && ok;
+    for (uint32_t f = 0u; f < 3u; f++) {
+        ok = mr_call(formats[f], ok, yc_decode_mode, f) == 0u && ok;
+        ok = mr_direct(decodes[f], pictures[f]) && ok;
+    }
+    (void)mr_call("mr-decoder-flush", ok, mr_decoder_flush, 0u);
+    s_yc_pointer = s_mr_to;
+    yc_stop("mr-direct-stop", ok, yc_stop_direct);
+    yc_close("mr-close-2");
+}
+
+static int hle_run(void)
+{
+    mv_build_movie();
+    const int linked = mv_load_mpeg("mr-load") && mv_linked((const void *)nkMpegAvcCopyYCbCr, 0x0558B075u) == 1u &&
+                       mv_linked((const void *)nkMpegGetPcmAu, 0x8C1E027Du) == 1u &&
+                       mv_linked((const void *)nkMpegAvcDecodeFlush, 0x4571CC64u) == 1u;
+    const uint32_t started = linked ? yc_do("mr-init", yc_init, 0, 0, 0) : 0u;
+    mv_row("mr-init", linked, started, NULL, 0);
+    uint32_t out[2] = {0, 0};
+    const int ready = linked && started == 0u && !s_mv_blocked;
+    if (ready) {
+        out[0] = yc_do("mr-memory", yc_ring_query, YC_PACKETS, 0, 0);
+        out[1] = yc_do(NULL, yc_query, 0, 0, 0);
+        if (out[0] > 0u && out[0] <= YC_RING_CAP && out[1] > 0u && out[1] <= YC_MPEG_CAP) {
+            s_yc_ring_size = out[0];
+            s_yc_mpeg_size = out[1];
+        }
+    }
+    mv_row("mr-memory", ready, 0u, out, 2);
+    mr_streams();
+    mr_pictures();
+    const int able = ready && !s_mv_blocked;
+    mv_row("mr-finish", able, able ? yc_do("mr-finish", yc_finish, 0, 0, 0) : 0u, NULL, 0);
+    mv_unload_mpeg("mr-unload");
+    return !s_mv_blocked;
+}
+
+#endif /* HLE_CASE_MPEG_REST */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER
