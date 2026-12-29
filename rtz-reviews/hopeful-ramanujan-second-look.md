@@ -161,7 +161,7 @@ Survived (5): N1 (really wrong) and the four of N3 (no wrong result found).
 
 ## Later: the head f01b39e3c1c3
 
-While this review ran, the author pushed five more commits. They got no review of their own. The two tables of this review
+While this review ran, the author pushed four more commits. They got no review of their own. The two tables of this review
 ran again on that head, on Linux with gcc:
 
 | Table | Right to wrong at 0c5e386fa7d5 | Right to wrong at f01b39e3c1c3 |

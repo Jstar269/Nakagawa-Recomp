@@ -86,7 +86,7 @@ patch file for it here is no longer needed.
 - The author pushed f01b39e3c1c3 meanwhile. The review's two tables ran again on it: the fault with register jumps (B1) is
   gone, **the frame that a body leaves on the new stack (B2) is still given back**. The caller's `$sp` ends 0x10 too high
   where main has it right. The review has the shortest input.
-- Its last five commits have no review of their own. Before it lands: repair B2 with a test, take the `Claude-Session:` lines
+- Its last four commits have no review of their own. Before it lands: repair B2 with a test, take the `Claude-Session:` lines
   out of the messages, and look at the diff from 0c5e386fa7d5 on.
 
 ### claude/relaxed-bohr-xgsh7p-compiler-comparison: don't merge it, take one part
@@ -149,7 +149,7 @@ patch file for it here is no longer needed.
 ## Half done, and the next step
 | What | Where it stands | Next step |
 | --- | --- | --- |
-| claude/hopeful-ramanujan-qqof2y | Reviewed at 0c5e386fa7d5, five commits newer now | Repair B2, then a review of the diff from 0c5e386fa7d5 on |
+| claude/hopeful-ramanujan-qqof2y | Reviewed at 0c5e386fa7d5, four commits newer now | Repair B2, then a review of the diff from 0c5e386fa7d5 on |
 | Pull request 6153 at 5d8e307c6e8d | Its parts were reviewed as single commits, the joined tree was not | Take the two patches, then review what the join changed |
 | claude/homebrew-saves-5625-20261228 | Findings with proposed repairs, none written here: the laptop asked for that | Two repairs, a refit on main, then a look at the repairs |
 | claude/unpack-on-first-build-4266-20261228 | Approved at 3f1866a93981, before the refit | Refit on main, then run the tests that the review names for the two silent merges |
