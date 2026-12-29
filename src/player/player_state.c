@@ -1648,18 +1648,51 @@ static void player_disc_list_error(PlayerApp *app, const NkDiscExpandStatus *sta
     }
 }
 
-void player_app_disc_list_load(PlayerApp *app) {
-    char root[NK_MAX_PATH], bundled[NK_MAX_PATH] = "";
-    NkDiscExpandStatus status = {0};
-    nk_disc_dat_free(&app->disc_list);
-    app->disc_list_source = NK_DISC_LIST_NONE;
-    app->disc_list_note[0] = '\0';
-    if (!nk_disc_bundled_dat_path(app->install_root, bundled, sizeof(bundled))) bundled[0] = '\0';
-    if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
-        !nk_disc_dat_load_active(root, bundled, &app->disc_list, &app->disc_list_source, &status)) {
-        player_disc_list_error(app, &status);
+void player_app_disc_list_paths(const PlayerApp *app, PlayerDiscListRead *read) {
+    memset(read, 0, sizeof(*read));
+    if (!nk_platform_get_app_data_dir(read->data_root, sizeof(read->data_root)))
+        read->data_root[0] = '\0';
+    if (!nk_disc_bundled_dat_path(app->install_root, read->bundled, sizeof(read->bundled)))
+        read->bundled[0] = '\0';
+}
+
+void player_disc_list_read(PlayerDiscListRead *read) {
+    if (read->data_root[0]) {
+        (void)nk_disc_dat_load_active(read->data_root, read->bundled, &read->dat, &read->source,
+                                      &read->status);
     }
+}
+
+void player_app_disc_list_take(PlayerApp *app, PlayerDiscListRead *read) {
+    if (app->disc_list_loaded) {
+        nk_disc_dat_free(&read->dat);
+        return;
+    }
+    nk_disc_dat_free(&app->disc_list);
+    app->disc_list = read->dat;
+    memset(&read->dat, 0, sizeof(read->dat));
+    app->disc_list_source = read->source;
+    app->disc_list_note[0] = '\0';
+    if (!app->disc_list.rom_count) player_disc_list_error(app, &read->status);
     app->disc_list_loaded = true;
+    player_disc_list_compare(app);
+    /* Only the labels: a full sync would check every package and load every cover again. */
+    for (int i = 0; i < app->game_count; i++) {
+        const int at = player_library_index_of_image(app, app->games[i].disc_id,
+                                                     app->games[i].iso_path);
+        if (at >= 0)
+            app->games[i].disc_verification = app->library.entries[at].disc_verification;
+    }
+}
+
+void player_app_disc_list_load(PlayerApp *app) {
+    PlayerDiscListRead *read = (PlayerDiscListRead *)malloc(sizeof(*read));
+    if (!read) return;
+    player_app_disc_list_paths(app, read);
+    player_disc_list_read(read);
+    app->disc_list_loaded = false;
+    player_app_disc_list_take(app, read);
+    free(read);
     player_app_sync_library(app);
 }
 

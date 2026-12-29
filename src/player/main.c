@@ -5887,6 +5887,43 @@ static bool player_closing(void *user) {
     return SDL_GetAtomicInt(&s_player_closing) != 0;
 }
 
+/* Unpacking and reading the Redump list takes 50 to 100 ms on a PC and longer on a handheld
+   (#1731), so an ordinary start leaves it to this worker. Until it is done the games keep the
+   disc labels of the last session. */
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    PlayerDiscListRead read;
+} PlayerDiscListJob;
+
+static int SDLCALL player_disc_list_thread_main(void *userdata) {
+    PlayerDiscListJob *job = (PlayerDiscListJob *)userdata;
+    player_disc_list_read(&job->read);
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+static PlayerDiscListJob *player_disc_list_start(PlayerApp *app) {
+    PlayerDiscListJob *job = (PlayerDiscListJob *)calloc(1, sizeof(*job));
+    if (job) {
+        player_app_disc_list_paths(app, &job->read);
+        job->thread = SDL_CreateThread(player_disc_list_thread_main, "nakagawa-disc-list", job);
+        if (job->thread) return job;
+        free(job);
+    }
+    player_app_disc_list_load(app);
+    return NULL;
+}
+
+static PlayerDiscListJob *player_disc_list_poll(PlayerApp *app, PlayerDiscListJob *job,
+                                                bool closing) {
+    if (!job || (!closing && !SDL_GetAtomicInt(&job->done))) return job;
+    SDL_WaitThread(job->thread, NULL);
+    player_app_disc_list_take(app, &job->read);
+    free(job);
+    return NULL;
+}
+
 /* Which games an older Nakagawa built (player_app_outdated_scan_*). The first
    scan of a session hashes this player's own source tree (about 20 MB), so it
    runs here; later scans only read each package.json. One at a time, polled
@@ -9298,6 +9335,7 @@ struct PlayerRun {
     PlayerStorageJob storage;
     PlayerPackageStatusJob *package_status_job;
     PlayerOutdatedScanJob *outdated_scan_job;
+    PlayerDiscListJob *disc_list_job;
     bool package_status_requested[MAX_LIBRARY_GAMES];
     bool package_status_force_requested[MAX_LIBRARY_GAMES];
     uint64_t last_package_cache_generation;
@@ -13486,6 +13524,7 @@ static void player_frame_requests(PlayerRun *run) {
     player_build_disc_tick(app, &run->build_disc_job);
     player_app_update_build_awake(app);
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, false);
+    run->disc_list_job = player_disc_list_poll(app, run->disc_list_job, false);
 
     if (!player_app_factory_reset_asked(app)) {
         (void)player_package_status_start_next(
@@ -13817,6 +13856,7 @@ static int player_shutdown(PlayerRun *run) {
     player_ui_test_package_gate_release();
     player_ui_nk_stop_older_saves(run->next_ui);
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
+    run->disc_list_job = player_disc_list_poll(app, run->disc_list_job, true);
 
     if (s_move.thread) {
         SDL_WaitThread(s_move.thread, NULL);
@@ -14015,7 +14055,10 @@ int main(int argc, char *argv[]) {
     if (code == PLAYER_RUN_CONTINUE) code = player_claim_single_instance(&run, &cli);
     if (code == PLAYER_RUN_CONTINUE) code = player_load_library(&run);
     if (code == PLAYER_RUN_CONTINUE) {
-        player_app_disc_list_load(&run.app);
+        /* A screenshot and a UI test show the list in their first frame. */
+        const bool list_first = run.screenshot_path || run.test_view ||
+                                player_ui_test_active(&run.ui_test);
+        if (list_first) player_app_disc_list_load(&run.app);
         player_apply_test_view(&run.app, run.test_view);
         player_ui_test_prepare_app(&run.ui_test, &run.app);
         player_ui_test_apply_motion(&run.ui_test, &run.app);
@@ -14067,6 +14110,7 @@ int main(int argc, char *argv[]) {
         if (run.app.settings.steam_artwork) player_steam_art_load_key(&run);
     }
 
+    if (!run.app.disc_list_loaded) run.disc_list_job = player_disc_list_start(&run.app);
     player_loop_start(&run);
     /* Removed in player_shutdown, before the window and its UI are destroyed. */
     SDL_AddEventWatch(player_window_expose_watch, &run);

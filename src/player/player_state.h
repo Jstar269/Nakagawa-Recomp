@@ -2539,6 +2539,21 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game);
  * extraction. Returns true when anything was carried over. */
 bool player_merge_readded_game(const GameRecord *existing, GameRecord *incoming);
 
+/* The Redump list the disc labels follow. The paths are filled in on the launcher's thread; the
+   read itself touches no PlayerApp, so a worker can do it. */
+typedef struct {
+    char data_root[NK_MAX_PATH];
+    char bundled[NK_MAX_PATH];
+    NkDiscDat dat;
+    NkDiscListSource source;
+    NkDiscExpandStatus status;
+} PlayerDiscListRead;
+void player_app_disc_list_paths(const PlayerApp *app, PlayerDiscListRead *read);
+void player_disc_list_read(PlayerDiscListRead *read);
+/* Takes over what was read and corrects the labels. A list that the user imported or reset
+   meanwhile stays, and the one read is freed. */
+void player_app_disc_list_take(PlayerApp *app, PlayerDiscListRead *read);
+/* All of it at once, before the first frame. */
 void player_app_disc_list_load(PlayerApp *app);
 /* A NULL file switches back to the bundled list. */
 bool player_app_disc_list_change(PlayerApp *app, const char *file);

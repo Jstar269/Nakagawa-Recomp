@@ -5799,6 +5799,30 @@ static void test_disc_check_after_add(void) {
         other->library = loaded; /* the old verdicts on disk, after a restart */
         player_app_disc_list_load(other);
         assert(other->games[index].disc_verification == NK_DISC_TIER_UNKNOWN);
+        /* An ordinary start reads the list on a worker. Until it is taken the games keep the labels
+           from disk, and taking it changes nothing but the labels. */
+        PlayerDiscListRead *read = malloc(sizeof(*read));
+        assert(read);
+        other->library = loaded;
+        other->disc_list_loaded = false;
+        player_app_sync_library(other);
+        assert(other->games[index].disc_verification == NK_DISC_TIER_VERIFIED_RETAIL);
+        const uint64_t cache = other->runtime_package_cache_generation;
+        player_app_disc_list_paths(other, read);
+        player_disc_list_read(read);
+        assert(read->dat.rom_count == 1);
+        player_app_disc_list_take(other, read);
+        assert(other->disc_list_loaded && other->disc_list.rom_count == 1 && !read->dat.roms);
+        assert(other->games[index].disc_verification == NK_DISC_TIER_UNKNOWN);
+        assert(other->games[translated_index].disc_verification == NK_DISC_TIER_UNKNOWN);
+        assert(other->runtime_package_cache_generation == cache);
+        /* One that comes after the user's own import or reset is dropped. */
+        const NkDiscDatRom *kept = other->disc_list.roms;
+        player_disc_list_read(read);
+        assert(read->dat.roms && read->dat.roms != kept);
+        player_app_disc_list_take(other, read);
+        assert(other->disc_list.roms == kept && !read->dat.roms);
+        free(read);
         assert(player_app_disc_check_queue(other, &other->games[index]));
         assert(player_app_disc_check_take(other, &item, &verified_elsewhere) && !verified_elsewhere);
         assert(!player_app_disc_list_change(other, dat_path));
