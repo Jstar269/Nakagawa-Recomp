@@ -17153,13 +17153,53 @@ static bool player_factory_reset_nesting_matches_disk(void) {
     return true;
 }
 
+/* NakagawaHost.prepare names both folders. A portable or user-chosen root can
+   have the same children, so their names alone do not establish ownership. */
+static bool player_factory_reset_android_layout(const char *data) {
+    const char *files = getenv("NK_ANDROID_APP_DIR");
+    const char *root = getenv("NK_ANDROID_DATA_DIR");
+    char path[NK_MAX_PATH];
+    uint64_t size;
+    if (!files || files[0] != '/' || strcmp(strrchr(files, '/'), "/files") != 0 ||
+        !root || strcmp(data, root) != 0 ||
+        !player_reset_parent_folder(data, path, sizeof(path)) || strcmp(path, files) != 0 ||
+        strcmp(data + strlen(files), "/" NK_APP_DATA_FOLDER) != 0 ||
+        nk_platform_inspect_entry(files, &size) != NK_ENTRY_DIRECTORY ||
+        nk_platform_inspect_entry(data, &size) != NK_ENTRY_DIRECTORY) return false;
+
+    static const struct {
+        NkPathType type;
+        const char *tail;
+    } children[] = {{NK_PATH_CONFIG, "/config"}, {NK_PATH_CACHE, "/cache"},
+                    {NK_PATH_SAVES, "/saves"}, {NK_PATH_LOGS, "/logs"}};
+    for (size_t i = 0; i < sizeof(children) / sizeof(children[0]); ++i) {
+        if (!nk_platform_resolve_path(children[i].type, path, sizeof(path)) ||
+            strncmp(path, data, strlen(data)) != 0 ||
+            strcmp(path + strlen(data), children[i].tail) != 0) return false;
+        NkEntryKind kind = nk_platform_inspect_entry(path, &size);
+        if (kind != NK_ENTRY_DIRECTORY && kind != NK_ENTRY_MISSING) return false;
+    }
+    /* Delete also reads the library and checks the folders that hold disc images. */
+    static const char *const checked[] = {"library.json", "library.json.bak", "locks", "discs", "imports"};
+    for (size_t i = 0; i < sizeof(checked) / sizeof(checked[0]); ++i) {
+        int n = snprintf(path, sizeof(path), "%s/%s", data, checked[i]);
+        if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+        NkEntryKind kind = nk_platform_inspect_entry(path, &size);
+        if (kind == NK_ENTRY_OTHER || kind == NK_ENTRY_UNKNOWN) return false;
+    }
+    return true;
+}
+
 static bool player_factory_reset_known_layout(void) {
     char data[NK_MAX_PATH];
     char config[NK_MAX_PATH];
     if (!nk_platform_resolve_path(NK_PATH_DATA, data, sizeof(data)) ||
         !nk_platform_resolve_path(NK_PATH_CONFIG, config, sizeof(config)) ||
         strcmp(data, "/") == 0 || strcmp(config, "/") == 0) return false;
+    bool android = nk_platform_host_kind() == NK_HOST_ANDROID;
+    if (android && !player_factory_reset_android_layout(data)) return false;
     if (!player_factory_reset_nesting_matches_disk()) return false;
+    if (android) return true;
     if (!player_path_within(config, data) && !player_path_within(data, config)) return true;
     if (strcmp(data, config) != 0) return false;
 
@@ -21413,7 +21453,12 @@ bool player_review_move(PlayerMovePage *page, PlayerMoveAction action) {
     bool io, ok = false;
     page->restart = false;
     const char *message = NK_UI_STR(SETTINGS_MOVE_FAILED);
-    if (!nk_memstick_layout_resolve_paths(&paths) || nk_platform_path_missing(paths.record)) {
+    /* Use the same real saves root as launch. The stick and journal below it
+       must still be plain folders even when the app folder has two names. */
+    char saves[NK_MAX_PATH], real[NK_MAX_PATH];
+    if (!nk_platform_resolve_path(NK_PATH_SAVES, saves, sizeof(saves)) ||
+        !nk_platform_real_path(saves, real, sizeof(real)) ||
+        !nk_memstick_layout_paths(real, &paths) || nk_platform_path_missing(paths.record)) {
         message = NK_UI_STR(ERROR_SAVES_NOT_READY_TITLE);
     } else if (!player_stick_take_lock(&paths, &lock, &io)) {
         if (!io) message = NK_UI_STR(REMOVE_SAVES_BRING_IN_BUSY);
@@ -21447,8 +21492,10 @@ bool player_review_move(PlayerMovePage *page, PlayerMoveAction action) {
         nk_platform_file_lock_release(&lock);
     }
     if (message) {
+        const char *code = move->error_code;
         memset(move, 0, sizeof(*move));
-        snprintf(summary, size, "%s", message);
+        if (code) snprintf(summary, size, "%s: %s", code, message);
+        else snprintf(summary, size, "%s", message);
     }
     return ok;
 }

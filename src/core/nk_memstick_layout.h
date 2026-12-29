@@ -641,6 +641,7 @@ typedef struct {
     char hash[65];
     size_t groups, folders, skipped, kept, choices, index;
     char slot[NK_MAX_PATH], name[NK_MAX_PATH];
+    const char *error_code;
 } NkMemstickMoveReview;
 
 typedef struct {
