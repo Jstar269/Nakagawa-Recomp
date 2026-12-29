@@ -19668,7 +19668,7 @@ class HleMovieProbeTests(unittest.TestCase):
         self.assertNotIn("sceIo", self.ycbcr)
 
     #: What case 263 needs of a PSP. The library holds packs, gives one picture per pack and can refuse a put of
-    #: nothing, refuse its ring, or not come back from a call. Nothing may call it after that.
+    #: nothing, every put or its ring, or not come back from a call. Nothing may call it after that.
     FEED_LIBRARY = r"""
 #include <stdint.h>
 #include <stdio.h>
@@ -19732,7 +19732,8 @@ uint32_t nkMpegRingbufferPut(void *ring, int packets, int available) {
     (void)ring;
     (void)library();
     printf("put %d %d\n", packets, available);
-    if (!packets) return mode("refuse") ? 0x80610001u : 0;
+    if (mode("no put") || (!packets && mode("refuse"))) return 0x80610001u;
+    if (!packets) return 0;
     const int got = s_feed(data, packets, NULL);
     s_held += got;
     return (uint32_t)got;
@@ -19756,9 +19757,13 @@ uint32_t nkMpegGetAvcAu(void **mpeg, void *stream, uint32_t *au, int *attribute)
     return 0;
 }
 static uint32_t picture(void **buffer, int *count) {
-    uint32_t *to = *buffer;
-    puts("picture");
-    to[0] = 0xff000000u | (uint32_t)++s_pictures;
+    uint32_t *to = *buffer, sum = 2166136261u;
+    s_pictures++;
+    for (uint32_t i = 0; i < 512u * 272u; i++) {
+        to[i] = 0xff000000u | (i * 7919u + (uint32_t)s_pictures);
+        for (uint32_t bit = 0; bit < 32u; bit += 8u) sum = (sum ^ (to[i] >> bit & 255u)) * 16777619u;
+    }
+    printf("picture %x\n", sum);
     *count = 1;
     return library();
 }
@@ -19817,16 +19822,23 @@ int main(int argc, char **argv) {
                 "mf-early-next": ("0", "0 20 0 0 0 3 20".split()), "mf-whole-put": ("4", "5 20 1 5 4 4 1c".split())})
             self.assertEqual([line for line in lines if line.startswith("put ")],
                              [f"put {asked} 32" for asked in (4, 4, 2, 2, 0, 3, 0, 5)])
-            # Each picture with its first pixel, and the caches written back and dropped on both sides of the call.
-            drawn = [row[2][8] for row in rows.values() if len(row[2]) == 11 and row[2][8] != "0"]
-            self.assertEqual(drawn, [f"ff0000{number:02x}" for number in range(1, 21)])
-            marks = [line for line in lines if line in ("flush", "picture")]
+            # Each picture with its first pixel and the checksum of all of it, and the caches written back and
+            # dropped on both sides of the call.
+            drawn = [row[2][8:10] for row in rows.values() if len(row[2]) == 11 and row[2][8] != "0"]
+            sums = [line.split()[1] for line in lines if line.startswith("picture ")]
+            self.assertEqual(drawn, [[f"ff0000{number:02x}", total] for number, total in enumerate(sums, 1)])
+            marks = [line.split()[0] for line in lines if line.startswith(("flush", "picture"))]
             self.assertEqual(marks, ["flush"] * 2 + ["flush", "picture", "flush"] * 20)
 
             _, rows = run("refuse")
             self.assertEqual([name for name, row in rows.items() if row[:2] == ("PASS", "80610001")],
                              ["mf-empty-next", "mf-early-next"])
             self.assertEqual({row[0] for row in rows.values()}, {"PASS"})
+
+            # A refused first put leaves out its getters, never the decoder's last picture.
+            _, rows = run("no put")
+            self.assertEqual({name: row[0] for name, row in rows.items()},
+                             {name: "SKIP" if re.search(r"-(?:next|get\d)$", name) else "PASS" for name in cases})
 
             lines, rows = run("mf-more-get1")
             hung = cases.index("mf-more-get1")

@@ -1631,8 +1631,8 @@ static uint32_t h_GetTlsAddr(CpuState *s) {
 /* pspautotests threads/tls/allocate and timeout. Unlike GetTlsAddr, the kernel
  * call checks dispatch even for an existing block and returns the wait error.
  * INFERRED: an interrupt handler gets what the other waits answer there (hle_wait_refused), and a delete leaves the
- * time that was left, as the fixed and variable pools' delete.expected record it. A release is not recorded for any
- * pool and leaves the timeout alone, as there. An address that is NULL or not mapped stops the run by name. */
+ * time that was left, as threads/fpl/delete.expected records it for the fixed pools. A release is not recorded for
+ * any pool and leaves the timeout alone, as there. An address that is NULL or not mapped stops the run by name. */
 static uint32_t h_AllocateTlspl(CpuState *s) {
     const uint32_t uid = A0, out = A1, timeout = A2;
     if ((out | timeout) & 0x80000000u) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;

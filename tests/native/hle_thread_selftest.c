@@ -89760,7 +89760,7 @@ static void test_tlspl_full_pool_waits(void) {
  * block is held: pspautotests at 59f23c0475926067c3605a05d9e58ec7d13904f8, tests/threads/tls/allocate.expected, recorded
  * on a PSP. "Waiting": the freed block is the waiter's, cleared, and no thread waits any more. "Timeout": 0x800201a8 with
  * 0 left. "Release": 0x800201aa. "Delete" by the thread that holds the block: 0x800201b5. The last three leave the
- * address alone. The time that is left after a delete is the other pools' rule, and after a release it is not recorded.
+ * address alone. The time that is left after a delete is the fixed pools' rule, and after a release it is not recorded.
  *
  * MUTANT: end a wait that is not over -- the call returns before the free. MUTANT: write no time left after a delete.
  * MUTANT: keep the timed-out waiter in the queue -- the status still counts it. */

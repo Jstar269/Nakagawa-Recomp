@@ -1578,6 +1578,8 @@ class StampTests(unittest.TestCase):
             self.assertTrue(toolchain._done(cfg.build / "rt", cfg.identities()["runtimes"]))
             self.assertTrue((cfg.sysroot / "usr" / "include" / "c++" / "v1" / "vector").is_file())
 
+    @mock.patch("platform.system", lambda: "Linux")   # the only system with a release of the host tools
+    @mock.patch("platform.machine", lambda: "x86_64")
     def test_the_runtimes_take_the_headers_of_the_compiler_in_use(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
             cfg = dataclasses.replace(_config(Path(tmp)), host_prebuilt=Path(tmp) / "llvm.tar.xz")
