@@ -168,10 +168,14 @@ static int snapshot_sync_ok(uint32_t fbaddr, uint32_t fmt, uint32_t stride, cons
             what, rc, fbaddr, fmt, stride);
     return 0;
 }
+/* Which frame addresses a PSP takes (pspautotests c7536502bdaacb085d696e89ecfc079a9d508050,
+ * tests/display/pointers.expected, 25 addresses): in the user and the kernel segments, cached or not,
+ * all four views of video memory and everything from 0x08000000 to 0x0fffffff, memory or not. The host
+ * shows only what display_host_span_valid takes; a present of anything else says so. */
 static int display_address_valid(uint32_t addr) {
-    uint32_t phys = (uint32_t)SR_PHYS(addr);
-    return (phys >= 0x04000000u && phys < 0x04200000u) ||
-           (phys >= SR_RAM_BASE && phys < SR_GUEST_RAM_END);
+    const uint32_t segment = addr >> 28, place = addr & 0x0fffffffu;
+    if (segment != 0u && segment != 4u && segment != 8u && segment != 0xau) return 0;
+    return (place >= 0x04000000u && place < 0x04800000u) || place >= SR_RAM_BASE;
 }
 
 /* Validate the complete host-read span before the presenter dereferences it.
@@ -194,7 +198,9 @@ static int display_host_span_valid(const DisplayFrameState *fb) {
         return 0;
     uint32_t phys = (uint32_t)SR_PHYS(fb->addr);
     if (!sr_size_add_ok(phys, bytes - 1u, &last)) return 0;
-    if (phys >= 0x04000000u && phys < 0x04200000u)
+    /* The readers take the bytes at the address itself. Those of video memory's other views lie
+     * in the first 2 MB (sr_vram_cpu_address). */
+    if (phys >= 0x04000000u && phys < 0x04800000u)
         if (last >= 0x04200000u) return 0;
     if (phys >= SR_RAM_BASE && phys < SR_GUEST_RAM_END)
         if (last >= SR_GUEST_RAM_END) return 0;
@@ -1168,10 +1174,19 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
     if (sync == 0u) display_after_present(s_vcount);
     return 0;
 }
+/* A game's pointer with bit 31 set is a kernel address. A PSP answers 0x80000023 to one and writes no
+ * output (pspautotests c7536502bdaacb085d696e89ecfc079a9d508050, tests/display/pointers.expected). */
+static int display_kernel_pointer(uint32_t a, uint32_t b, uint32_t c) {
+    return ((a | b | c) & 0x80000000u) != 0u;
+}
+
+/* The same recording: without a pointer for the address the call answers 0x80000103 and writes neither
+ * the stride nor the format. Those two pointers may be null. */
 static uint32_t h_DisplayGetFrameBuf(CpuState *s) {
     if (A3 > 1u) return 0x80000107u;
     const DisplayFrameState *fb = A3 == 1u ? &s_display_latched : &s_display_active;
-    if (A0 && !sr_guest_span_writable(A0, 4u)) return 0x80000103u;
+    if (display_kernel_pointer(A0, A1, A2)) return 0x80000023u;
+    if (!A0 || !sr_guest_span_writable(A0, 4u)) return 0x80000103u;
     if (A1 && !sr_guest_span_writable(A1, 4u)) return 0x80000103u;
     if (A2 && !sr_guest_span_writable(A2, 4u)) return 0x80000103u;
     if (A0) MEM_W32(A0, fb->addr);
@@ -1385,6 +1400,7 @@ static uint32_t display_get_mode_bad_span(uint32_t addr) {
 
 static uint32_t h_DisplayGetMode(CpuState *s) {
     /* Every output is checked before any is written. */
+    if (display_kernel_pointer(A0, A1, A2)) return 0x80000023u;
     if (A0 && !sr_guest_span_writable(A0, 4u)) return display_get_mode_bad_span(A0);
     if (A1 && !sr_guest_span_writable(A1, 4u)) return display_get_mode_bad_span(A1);
     if (A2 && !sr_guest_span_writable(A2, 4u)) return display_get_mode_bad_span(A2);
@@ -1743,7 +1759,7 @@ static uint32_t h_DisplayAdjustAccumulatedHcount(CpuState *s) {
  * sceDisplay.cpp, brightnessLevel and sceDisplayGetBrightness. */
 static uint32_t h_DisplayGetBrightness(CpuState *s) {
     static int noted;
-    if ((A0 | A1) & 0x80000000u) return 0x80000023u;
+    if (display_kernel_pointer(A0, A1, 0u)) return 0x80000023u;
     if (!A0 || !A1 || !sr_guest_span_writable(A0, 4u) || !sr_guest_span_writable(A1, 4u))
         return hle_unmodelled_stop("sceDisplayGetBrightness", "cannot write both values");
     if (!noted) {
@@ -1768,7 +1784,7 @@ static uint32_t h_DisplaySetResumeMode(CpuState *s) {
     return 0;
 }
 static uint32_t h_DisplayGetResumeMode(CpuState *s) {
-    if (A0 & 0x80000000u) return 0x80000023u;
+    if (display_kernel_pointer(A0, 0u, 0u)) return 0x80000023u;
     if (!A0 || !sr_guest_span_writable(A0, 4u))
         return hle_unmodelled_stop("sceDisplayGetResumeMode", "cannot write the mode");
     MEM_W32(A0, s_resume_mode);

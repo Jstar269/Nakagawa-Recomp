@@ -40216,6 +40216,8 @@ static void test_display_clock_reads_are_observational(void) {
         NID_DISPLAY_CURRENT_HCOUNT = 0x773dd3a3u,
         NID_DISPLAY_ACCUMULATED_HCOUNT = 0x210eab3au,
         NID_DISPLAY_IS_VBLANK = 0x4d4e10ecu,
+        NID_GET_FRAME_BUF = 0xeeda2e54u,
+        NID_GET_MODE = 0xdea197d4u,
     };
     reset_fixture();
     sr_hle_init();
@@ -40280,6 +40282,40 @@ static void test_display_clock_reads_are_observational(void) {
            MEM_R32(out) == 99 && MEM_R32(out + 4) == 98, "brightness checks both pointers first");
     expect(td24b_dispatch4(0x31c4baa8u, out, out + 4, 0, 0) == 0 &&
            MEM_R32(out) == 84 && MEM_R32(out + 4) == 0, "brightness writes both words");
+    /* The same recording for sceDisplayGetFrameBuf and sceDisplayGetMode. Each refusal leaves every
+     * output alone; a pointer through the uncached mirror is a good one. */
+    static const struct {
+        uint32_t nid, bits[3], answer;
+        int null, written;
+        const char *what;
+    } pointers[] = {
+        { NID_GET_FRAME_BUF, { 0, 0, 0 }, 0, -1, 7, "GetFrameBuf writes its three outputs" },
+        { NID_GET_FRAME_BUF, { 0x40000000u, 0x40000000u, 0x40000000u }, 0, -1, 7, "GetFrameBuf, uncached" },
+        { NID_GET_FRAME_BUF, { 0, 0, 0 }, 0x80000103u, 0, 0, "GetFrameBuf without an address pointer" },
+        { NID_GET_FRAME_BUF, { 0, 0, 0 }, 0, 1, 1, "GetFrameBuf without stride and format" },
+        { NID_GET_FRAME_BUF, { 0x80000000u, 0, 0 }, 0x80000023u, -1, 0, "GetFrameBuf, kernel address pointer" },
+        { NID_GET_FRAME_BUF, { 0, 0x80000000u, 0 }, 0x80000023u, -1, 0, "GetFrameBuf, kernel stride pointer" },
+        { NID_GET_FRAME_BUF, { 0, 0, 0x80000000u }, 0x80000023u, -1, 0, "GetFrameBuf, kernel format pointer" },
+        { NID_GET_MODE, { 0, 0, 0 }, 0, -1, 7, "GetMode writes its three outputs" },
+        { NID_GET_MODE, { 0x40000000u, 0x40000000u, 0x40000000u }, 0, -1, 7, "GetMode, uncached" },
+        { NID_GET_MODE, { 0x80000000u, 0, 0 }, 0x80000023u, -1, 0, "GetMode, kernel mode pointer" },
+        { NID_GET_MODE, { 0, 0x80000000u, 0 }, 0x80000023u, -1, 0, "GetMode, kernel width pointer" },
+        { NID_GET_MODE, { 0, 0, 0x80000000u }, 0x80000023u, -1, 0, "GetMode, kernel height pointer" },
+    };
+    for (size_t i = 0; i < sizeof pointers / sizeof pointers[0]; i++) {
+        uint32_t at[3];
+        int written = 0;
+        for (int k = 0; k < 3; k++) {
+            MEM_W32(out + 4u * (uint32_t)k, 0xa5a5a5a5u);
+            at[k] = (out + 4u * (uint32_t)k) | pointers[i].bits[k];
+        }
+        if (pointers[i].null == 0) at[0] = 0;
+        if (pointers[i].null == 1) at[1] = at[2] = 0;
+        const uint32_t answer = td24b_dispatch4(pointers[i].nid, at[0], at[1], at[2], 0);
+        for (int k = 0; k < 3; k++)
+            if (MEM_R32(out + 4u * (uint32_t)k) != 0xa5a5a5a5u) written |= 1 << k;
+        expect(answer == pointers[i].answer && written == pointers[i].written, pointers[i].what);
+    }
     MEM_W32(out, 99);
     expect(td24b_dispatch4(0xbf79f646u, out, 0, 0, 0) == 0 && MEM_R32(out) == 0, "resume mode starts at 0");
     MEM_W32(out, 99);
@@ -71680,6 +71716,30 @@ static void test_display_framebuf_latch(void) {
            "SetFrameBuf rejects a misaligned address");
     expect(display_set(0x00100000u, 512, 3, 0) == 0x80000103u,
            "SetFrameBuf rejects scratchpad addresses");
+    /* pspautotests c7536502bdaacb085d696e89ecfc079a9d508050, tests/display/pointers.expected. */
+    static const uint32_t taken[] = {
+        0x04000000u, 0x44000000u, 0x84000000u, 0xa4000000u, 0x047ffff0u, 0x04600000u, 0x08000000u, 0x48800000u,
+        0x88800000u, 0xa8800000u, 0x09fffff0u, 0x0a000000u, 0x0bfffff0u, 0x0c000000u, 0x0e000000u, 0x0ffffff0u,
+    }, refused[] = {
+        0xc4000000u, 0x24000000u, 0x14000000u, 0x04800000u, 0x05000000u, 0xc8800000u, 0x28800000u, 0x18800000u,
+        0x10000000u,
+    };
+    for (size_t i = 0; i < sizeof taken / sizeof taken[0]; i++)
+        expect(display_set(taken[i], 512, 3, 1) == 0u && display_get(out_addr, 0, 0, 1) == 0u &&
+               MEM_R32(out_addr) == taken[i], "SetFrameBuf takes every address a PSP takes");
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++)
+        expect(display_set(refused[i], 512, 3, 1) == 0x80000103u && display_get(out_addr, 0, 0, 1) == 0u &&
+               MEM_R32(out_addr) == 0x0ffffff0u, "SetFrameBuf refuses every address a PSP refuses");
+    /* The game's call holds, but no presenter reads a frame outside memory or through another view. */
+    static const uint32_t unshown[] = { 0x04400000u, 0x04600000u, 0x047ffff0u, 0x0c000000u, 0x0ffffff0u };
+    s_test_gui_on = 1;
+    s_test_gui_present_calls = 0;
+    for (size_t i = 0; i < sizeof unshown / sizeof unshown[0]; i++)
+        expect(display_set(unshown[i], 512, 3, 1) == 0u && display_set(unshown[i], 512, 3, 0) == 0u &&
+               s_test_gui_present_calls == 0u, "a frame that the host can't read is not shown");
+    s_test_gui_on = 0;
+    expect(display_set(0x04000000u, 512, 3, 1) == 0u && display_set(0x04000000u, 512, 3, 0) == 0u,
+           "SetFrameBuf goes back to the first frame");
     expect(display_get(SR_GUEST_RAM_END, 0, 0, 0) == 0x80000103u,
            "GetFrameBuf rejects an output pointer outside guest memory");
     expect(display_get(0, 0, 0, 2) == 0x80000107u,
