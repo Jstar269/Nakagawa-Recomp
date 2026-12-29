@@ -6773,10 +6773,12 @@ static int fill_rect_clear_rgb8888(int xa, int ya, int xb, int yb, const Vtx *co
  * During a wing pass (s_wing) it draws into that canvas, host-only, like raster_tri. */
 static int s_sprite_subpixel_noted;   /* fill_sprite's once-per-run note */
 
-/* Keep the half step and floor before converting the texel back to float. */
+/* The texel under pixel p's centre, in whole numbers up to the end: a tie is a whole quotient, and one
+ * less over the bar is the texel below it. */
 static float sprite_sample(GeSpriteStep step, float edge, float start, float dir, int p) {
-    if (!step.step) return start + (float)p * dir;
-    return edge + (float)ge_line_floordiv((2 * p + 1) * step.step, INT64_C(1) << 33);
+    if (!step.span) return start + (float)p * dir;
+    const int64_t over = (2 * (int64_t)p + 1) * step.delta - (step.bias < 0.0f);
+    return (float)((int64_t)edge + ge_line_floordiv(over, 2 * step.span));
 }
 
 static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {

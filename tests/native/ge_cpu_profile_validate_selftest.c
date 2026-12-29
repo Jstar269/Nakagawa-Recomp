@@ -5494,6 +5494,26 @@ static void test_ge_sprite_borders(void) {
         }
     }
     s_aal_transform = 0;
+    /* Synthetic: far beyond the measured sizes the texel under a centre is still the exact one, at 200003 / 200001 and at
+     * -16777216 + 3 * 33554429 / 4 = 8388605.75. */
+    static const struct { float x0, x1, u0, u1; int x; unsigned u; } wide[] = {
+        {-100001, 100000, 0, 2, 0, 1}, {0, 2, -16777216, 16777213, 1, 8388605u % 512u},
+    };
+    for (unsigned k = 0; k < sizeof wide / sizeof wide[0]; k++) {
+        aal_begin(0);
+        aal_texture(AAL_COORD, 9, 9, 0, 3);
+        W(0xC7, 0);   /* repeat */
+        aal_vtx(0, wide[k].u0, 0, wide[k].x0, 10);
+        aal_vtx(0, wide[k].u1, 1, wide[k].x1, 11);
+        prim(6, 2, WIDE_VERTS);
+        aal_end("sprite_borders");
+        const uint32_t c = aal_px(wide[k].x, 10);
+        const unsigned u = (c & 0xFFu) | (c >> 16 & 1u) << 8;
+        if (u != wide[k].u) {
+            fprintf(stderr, "sprite_borders: wide case %u reads texel %u, wants %u\n", k, u, wide[k].u);
+            expect(0, "sprite_borders", "wrong texel far from the edge");
+        }
+    }
 }
 
 static void test_ge_aa_lines(void) {

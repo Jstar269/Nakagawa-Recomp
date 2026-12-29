@@ -636,9 +636,9 @@ static inline void ge_sprite_span(float a, float rwa, float b, float rwb, int pe
  * at ties, 8 on 4 takes the higher one. A 20-bit reciprocal fits those samples but
  * can also move non-ties. Keep exact whole steps on the existing centre rule.
  * `bias` is what the Vulkan renderer adds to the coordinate instead, a quarter of a pixel's step away from a tie. psp.frag
- * takes a coordinate within |u| * 2^-21 of a texel border for the border itself, so the bias is lost once |u| times the
- * sprite's width passes 2^19: a sprite 2560 pixels wide takes the higher texel at such a border there. */
-typedef struct { int64_t step; float bias; } GeSpriteStep;
+ * takes a coordinate within 1/16384 of a texel border, more above 512, for the border itself. So the bias is lost in a sprite
+ * 4096 pixels wide: it takes the higher texel at such a border there. */
+typedef struct { int64_t delta, span; float bias; } GeSpriteStep;
 
 static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, const GeVtx *b, int persp,
                                          int width, int height, float left, float right, float top, float bottom,
@@ -654,11 +654,8 @@ static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, cons
         return (GeSpriteStep){0};
     const int64_t delta = (int64_t)to - (int64_t)from;
     if (delta == span || delta == -span) return (GeSpriteStep){0};
-    /* Truncate the step once. Below 32768 pixels the drift is less than
-     * span/2^32 < 1/(2 span), the distance to the nearest non-tie. */
-    const int64_t step = delta * (INT64_C(1) << 32) / span;
-    const float bias = (delta > 0 && (step & UINT32_MAX) ? -0.25f : 0.25f) / span;
-    return (GeSpriteStep){step, bias};
+    const float bias = (delta > 0 && delta % span ? -0.25f : 0.25f) / span;   /* below 0: a tie takes the lower texel */
+    return (GeSpriteStep){delta, span, bias};
 }
 
 /* ---- Which pixels a line segment draws (#3340) ----
