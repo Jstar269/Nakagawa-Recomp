@@ -62425,6 +62425,13 @@ static uint32_t claims_test_call(const char *game, uint32_t mode) {
     MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x74u, CLAIMS_DATA_ADDR);
     MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x78u, sizeof(data) - 1u);
     MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x7cu, sizeof(data) - 1u);
+    if (mode == 11u) { /* LIST, PSPSDK psputility_savedata.h */
+        fd_guest_copy(UTILITY_SAVEDATA_PARAM_ADDR + 0x4cu, "*", sizeof("*"));
+        MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x5f4u, CLAIMS_PATH_ADDR);
+        MEM_W32(CLAIMS_PATH_ADDR, 2u);
+        MEM_W32(CLAIMS_PATH_ADDR + 4u, 0u);
+        MEM_W32(CLAIMS_PATH_ADDR + 8u, CLAIMS_PATH_ADDR + 12u);
+    }
     if (utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) != 0u ||
         !utility_poll_to_finished(&cpu, NID_SAVEDATA_DIALOG_UPDATE, NID_SAVEDATA_DIALOG_STATUS))
         return 0xdeadbeefu;
@@ -62564,8 +62571,19 @@ static void test_saves_claims_record(void) {
     hle_test_setenv("SR_SAVES_CLAIMS", NULL);
     sr_hle_test_saves_claims_reset();
     uint32_t other_save = claims_test_save("NKOTHERG");
+    expect(claims_test_save("NKOTHER") == 0u, "save under the shorter game name");
     hle_test_setenv("SR_SAVES_CLAIMS", record);
     sr_hle_test_saves_claims_reset();
+    /* #3511: measure the host only. PSP-HLE-SAVEDATA-NODATA-001 in docs/HARDWARE_ORACLE.md
+       did not test overlapping game names. Neither LIST may claim a save. */
+    const uint32_t first = CLAIMS_PATH_ADDR + 12u + 52u, second = first + 72u;
+    expect(claims_test_call("NKOTHER", 11u) == 0u && MEM_R32(CLAIMS_PATH_ADDR + 4u) == 2u &&
+               ((!memcmp(SR_HOST(first), "GSLOT0", 7u) && !memcmp(SR_HOST(second), "SLOT0", 6u)) ||
+                (!memcmp(SR_HOST(first), "SLOT0", 6u) && !memcmp(SR_HOST(second), "GSLOT0", 7u))),
+           "host LIST for NKOTHER returns SLOT0 and GSLOT0");
+    expect(claims_test_call("NKOTHERG", 11u) == 0u && MEM_R32(CLAIMS_PATH_ADDR + 4u) == 1u &&
+               !memcmp(SR_HOST(first), "SLOT0", 6u),
+           "host LIST for NKOTHERG returns only SLOT0");
     uint32_t read_unrecorded = claims_test_call("NKOTHERG", 2u);      /* LOAD */
     uint32_t read_other = claims_test_call("NKCLAIMA", 2u);           /* LOAD */
     (void)claims_test_call("NKREADER", 2u);                           /* LOAD, no such save */

@@ -182,6 +182,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_SAVES_JOURNAL_DAMAGED_TITLE "Nakagawa could not resume the move"
 #define NK_UI_EN_ERROR_SAVES_JOURNAL_DAMAGED_MESSAGE "The game wasn't started: Nakagawa couldn't verify the record of the save move. Leave your save folders in place. Check Settings > Saves for recovery options."
 #define NK_UI_EN_ERROR_SAVES_CONFLICT_TITLE "The save move stopped"
+#define NK_UI_EN_ERROR_SAVES_COPY_MISMATCH_MESSAGE "The game wasn't started. Nakagawa couldn't check the new copy of your saves. Back up the whole saves folder. In Settings > Saves, choose Restart the copy if offered."
 #define NK_UI_EN_ERROR_SAVES_CONFLICT_MESSAGE "The game wasn't started: Nakagawa couldn't check where your saves would go. Leave your original save folders where they are. Check Settings > Saves for recovery options. Copy details has the steps."
 /* Copy details only, after "Steps: ": where the by-hand steps for the conflict above are. The
    card itself shows neither the page nor the code (owner's decision on #5135). */

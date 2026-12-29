@@ -13065,6 +13065,9 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
         } else if (player_stick_reason_names(reason, "MIGRATION_JOURNAL_DAMAGED")) {
             title = NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_TITLE);
             text = NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_MESSAGE);
+        } else if (player_stick_reason_names(reason, "MIGRATION_COPY_MISMATCH")) {
+            title = NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE);
+            text = NK_UI_STR(ERROR_SAVES_COPY_MISMATCH_MESSAGE);
         } else if (player_stick_reason_names(reason, "MIGRATION_DESTINATION_CONFLICT")) {
             title = NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE);
             text = NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE);
