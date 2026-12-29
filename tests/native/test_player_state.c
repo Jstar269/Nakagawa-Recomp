@@ -17190,6 +17190,25 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
 #endif
     /* Refused once, it is not asked again at the next start. */
     assert(player_app_rebuild_queue_load(app) && queue->paused && !queue->held);
+#if !defined(_WIN32)
+    /* The list is a link to a drive that is away when its last game is removed: it doesn't come
+       back with the drive. Failing before: it did, and without its refusal. */
+    char away[MAX_PATH_LEN + 8], drive[MAX_PATH_LEN + 8];
+    PlayerRebuildQueue *kept = malloc(sizeof(*kept));
+    snprintf(away, sizeof(away), "%s.off", blocker);
+    snprintf(drive, sizeof(drive), "%s.on", blocker);
+    assert(kept);
+    *kept = *queue;
+    assert(nk_rename_utf8(blocker, away) == 0 && symlink(drive, blocker) == 0);
+    assert(player_app_build_queue_remove(app, app->games[0].disc_id) && !queue->active);
+    assert(nk_rename_utf8(away, drive) == 0);
+    assert(!player_app_rebuild_queue_load(app));
+    assert(nk_rename_utf8(drive, blocker) == 0);
+    *queue = *kept;
+    free(kept);
+    assert(player_app_rebuild_queue_save(app));
+    assert(player_app_rebuild_queue_load(app) && queue->paused && !queue->held);
+#endif
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_LIBRARY && queue->paused);
 #if defined(_WIN32)

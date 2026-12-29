@@ -31480,7 +31480,7 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
        with a list that could be neither replaced nor removed. */
     const PlayerRebuildQueue *queue = &app->rebuild_queue;
     const bool saved = queue->active ? player_rebuild_queue_write(app, path)
-                                     : !nk_platform_file_exists(path) || nk_remove_utf8(path) == 0;
+                                     : nk_platform_path_missing(path) || nk_remove_utf8(path) == 0;
     if (!saved && !queue->held && !queue->paused) return false;
     return player_rebuild_queue_sync_paused(app) && saved;
 }
