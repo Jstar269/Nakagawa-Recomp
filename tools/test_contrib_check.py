@@ -283,7 +283,7 @@ class TestRouting(unittest.TestCase):
         # The Android app's files are no longer among them: ANDROID_TESTS selects their tests (#5498).
         unseen = ["Makefile", "mk/smoke_gates.mk", "tools/manager.ps1", "CMakeLists.txt",
                   ".devcontainer/Dockerfile", ".github/workflows/ci.yml",
-                  "third_party/shade.comp", "mk/test_gone.py"]
+                  "third_party/shade.comp", "third_party/gone.c", "mk/test_gone.py"]
         reported = ["docs/a.md", "PUBLIC_EXPORT.json", "assets/public_provenance_ledger.json",
                     "assets/public_source_profile.json", "src/rt/unit.c", "src/rt/unit.h"]
         with tempfile.TemporaryDirectory() as scratch:

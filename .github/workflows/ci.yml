@@ -3915,11 +3915,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # #3444 stage 1: before this, no hosted job compiled a real generated-C title for
-      # aarch64-linux-android (tools/test_android_build.py ran only `make -n` over stub files),
-      # so an x86-only or glibc-only reference in the runtime or the generated C stayed unseen
-      # until a device build. The showcase PRXs are built here from source with PSPDEV, by the
-      # same step and lock as native_tools; the packages are not kept, and nothing runs them.
       # The Android tests that skip on the Python shards: the self-hosted pool has no JDK, so a landing
       # batch compiled none of the app's Java (#5498), and no shard has the NDK's compiler. A listed test that
       # skips here fails the step. The modules' tests of the APK and the showcase build have steps of
@@ -3934,6 +3929,11 @@ jobs:
           PYTHONPATH=tools python3 -m ci_test_shards --run android_build \
             --step 'android_build: Run the Android tests that need a JDK or the NDK compiler'
 
+      # #3444 stage 1: before this, no hosted job compiled a real generated-C title for
+      # aarch64-linux-android (tools/test_android_build.py ran only `make -n` over stub files),
+      # so an x86-only or glibc-only reference in the runtime or the generated C stayed unseen
+      # until a device build. The showcase PRXs are built here from source with PSPDEV, by the
+      # same step and lock as native_tools; the packages are not kept, and nothing runs them.
       - name: Install PSPDEV from the checked-in lock
         run: |
           read -r PSPDEV_URL PSPDEV_SHA256 < <(python3 - <<'PY'

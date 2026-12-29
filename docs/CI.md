@@ -1987,9 +1987,10 @@ An entry has:
 When a step fails on a skip, give the job what the test needs, or run the test in a job that has it
 and name that step in `runs_in`. Use `why` only when no hosted job can run it, or when a step runs
 the test inside another one, as `test_miss_seeds.PspsdkRoutineTests` runs the routine pairs of
-`test_codegen_pairs`; `why` then names that step. Three listed tests run in no hosted job today: the
-cheats case of the windowed `display-smoke-player-cheats` gate, the library survey's run on a homebrew
-program (`NK_LIBRARY_SURVEY_REQUIRED=1`) and the arm64 rounding case of `test_build_system_parity`. A step can read its
+`test_codegen_pairs`; `why` then names that step. An entry with only a `why` that names no step runs in no
+hosted job, for example the cheats case of the windowed `display-smoke-player-cheats` gate, the library survey's
+run on a homebrew program (`NK_LIBRARY_SURVEY_REQUIRED=1`) and the arm64 rounding case of
+`test_build_system_parity`. A step can read its
 tests from the list by its own name (`python tools/ci_test_shards.py --runs-in '<job>: <step>'`), so
 the two cannot drift; such a step passes only on unittest's bare `OK`. A step that runs whole modules uses
 `--run <job> --step '<job>: <step>'` instead: the entries that name the step allow nothing there, and the others

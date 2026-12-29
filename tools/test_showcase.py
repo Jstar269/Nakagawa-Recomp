@@ -1320,8 +1320,8 @@ class ShowcaseRelocationTests(unittest.TestCase):
     `make showcase-linux`, which runs the build, `showcase.py audit` and the smoke, but not this
     test), or are built here when NK_SHOWCASE_RELOCATION_BUILD=1 and PSPDEV is installed.
     Without either the test skips: a PSPDEV build takes minutes and is not started by an
-    ordinary test run, and no hosted job runs it. What a hosted job holds for the demo link
-    is `showcase.py audit` (the run-path tests above and the audit in `make showcase-linux`).
+    ordinary test run. In hosted CI native_tools' step "Run the built showcase demos from another
+    folder" runs it on the demos the step before it built (#5731).
     """
 
     def _built_demos(self, root: Path) -> tuple[Path, Path]:
