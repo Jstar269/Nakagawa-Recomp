@@ -84,6 +84,7 @@
     X("SR_CODE_CAPTURE", "path", "unset (no capture written)", "recomp.c", "Folder to which a run stopped by a call into unowned RAM writes the code around the target, for tools/code_capture.py (#1933).") \
     X("SR_CONFIRM_BUTTON", "string", "south", "overlay/overlay_host.c", "The controller button that selects in the in-game menu, south or east; the other one goes back. The game's own buttons do not follow it.") \
     X("SR_CONTENT_CADENCE", "flag-nonzero", "off", "perf.c", "With the performance counters on, counts the shown frames whose picture changed, repeated or could not be sampled; never reads the GPU back.") \
+    X("SR_COSIM_NID", "string", "unset (no live comparison)", "domain_mode.c,hle_thread_selftest.c", "Eight hex digits: the NID whose started module export is compared with its host handler; the game needs --lle-import-seam (#2807).") \
     X("SR_DATAROOT", "path", "unset", "hle_thread_selftest.c", "Extracted data root directory used to serve guest files from the host; the self-test saves and restores it.") \
     X("SR_DEBUG", "list", "unset (legacy per-subsystem variables decide)", "debug.h,hle.c", "Bitmask (strtoul, base 0) selecting debug log categories; 0x08 also enables GE display-list dumping.") \
     X("SR_DEBUG_COMMANDS", "path", "unset (no commands are read)", "hle_route.c", "File of read-only debug commands, run as lines are added; results go to logs/debug_commands.txt.") \
