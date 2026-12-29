@@ -451,7 +451,12 @@ static const NkUiDrawList *broken_lines_frame(NkUi *ui, const char *text, float 
         shown = nk_ui_text_break(ui, text, &body, width);
         (void)snprintf(broken, cap, "%s", shown);
         if (nk_ui_begin_container(ui, 6u, &layout, NULL)) {
-            nk_ui_text(ui, 7u, shown, &body);
+            /* A box that fits its text is as wide as the layout counts the text's widest word. */
+            layout.width = (NkUiSizing){NK_UI_SIZE_FIT, 0.0f, 0.0f, 0.0f};
+            if (nk_ui_begin_container(ui, 8u, &layout, NULL)) {
+                nk_ui_text(ui, 7u, shown, &body);
+                nk_ui_end_container(ui);
+            }
             nk_ui_end_container(ui);
         }
         nk_ui_end_container(ui);
@@ -573,7 +578,9 @@ static int test_text_clamp_cuts_a_long_word(void) {
    at least half the line, a word with a multi-byte letter never inside that letter, words
    that fit are left whole for the layout to wrap, and text with no word too wide is given
    back as it is. In columns from 4 px (narrower than any letter: one letter a line) to
-   420 px. Failing before: the layout put the long word on one line wider than the box. */
+   420 px. Failing before: the layout put the long word on one line wider than the box; and
+   after a space ("Folder: C:/...") it counted the word's first piece a pixel wider than the
+   break did, so a page that grows with its text grew past the window. */
 static int test_text_break_keeps_every_line_in_its_box(void) {
     static const char *const texts[] = {
         "ULUS10000_Remastered_HD_Texture_Pack_v2.1_final_with_widescreen_HUD",
@@ -602,7 +609,13 @@ static int test_text_break_keeps_every_line_in_its_box(void) {
             size_t used = 0u;
             size_t wanted = 0u;
             char message[300];
-            CHECK(list != NULL, "lay out the broken text");
+            NkUiRect box;
+            CHECK(list != NULL && nk_ui_element_rect(ui, 8u, &box), "lay out the broken text");
+            (void)snprintf(message, sizeof(message),
+                           "in a %d px column the text takes %.0f px: \"%.200s\"", width,
+                           (double)box.w, broken);
+            /* One letter is the least a column shows. */
+            CHECK(box.w <= (float)width || width < 12, message);
             for (uint32_t i = 0u; i < list->ncmd; ++i) {
                 const NkUiDrawCmd *cmd = &list->cmd[i];
                 const NkUiTextRun *run = cmd->kind == NK_UI_DRAW_TEXT

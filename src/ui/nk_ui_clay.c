@@ -319,6 +319,13 @@ static float nk_ui_clay_word_width(const NkUiClay *clay, int font, int device_px
     return isfinite(grown) && grown > 0.0f ? grown : alone;
 }
 
+/* The same for `word` in a text that starts at `text`, for the code that breaks its lines. */
+float nk_ui_clay_word_px(void *opaque_clay, int font, int device_px, const char *text,
+                         const char *word, size_t length, float alone) {
+    const Clay_StringSlice slice = {.length = (int32_t)length, .chars = word, .baseChars = text};
+    return nk_ui_clay_word_width((const NkUiClay *)opaque_clay, font, device_px, slice, alone);
+}
+
 static Clay_Dimensions nk_ui_clay_measure(Clay_StringSlice text,
                                          Clay_TextElementConfig *config,
                                          void *user_data) {

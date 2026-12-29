@@ -313,6 +313,8 @@ bool nk_ui_clay_set_dimensions(void *clay, float width, float height, float dens
 int nk_ui_clay_device_px(int logical_px, float density, float text_scale);
 float nk_ui_clay_device_spacing(float spacing, float density, float text_scale);
 float nk_ui_clay_layout_spacing(float letter_spacing);
+float nk_ui_clay_word_px(void *clay, int font, int device_px, const char *text,
+                         const char *word, size_t length, float alone);
 float nk_ui_clay_line_height(float line_height, int size_px, float text_scale);
 bool nk_ui_clay_begin(void *clay);
 bool nk_ui_clay_open_floating(void *clay, NkUiId id, const NkUiLayout *layout,
@@ -1495,9 +1497,11 @@ bool nk_ui_text_covers(const NkUi *ui, int font, uint32_t codepoint) {
     return true;
 }
 
-/* A run's width in layout units as Clay lays it out: measured at its text size. */
-static float nk_ui_measure_logical(const NkUi *ui, const NkUiTextStyle *style,
-                                   const char *text, size_t length) {
+/* A run's width in layout units as Clay lays it out: measured at its text size. `whole` is the
+   text it is a part of, or NULL: after a space there, it counts as it adds to its line, which can
+   be a pixel more than alone (nk_ui_clay_word_width). */
+static float nk_ui_measure_part(const NkUi *ui, const NkUiTextStyle *style, const char *whole,
+                                const char *text, size_t length) {
     int device_px = nk_ui_clay_device_px(style->size_px, ui->scale.density, ui->text_scale);
     NkUiTextSize size;
     float spacing;
@@ -1513,8 +1517,14 @@ static float nk_ui_measure_logical(const NkUi *ui, const NkUiTextStyle *style,
     spacing = nk_ui_clay_device_spacing(nk_ui_clay_layout_spacing(style->letter_spacing),
                                         ui->scale.density, ui->text_scale);
     if (!isfinite(size.width) || size.width < 0.0f) size.width = 0.0f;
+    size.width = nk_ui_clay_word_px(ui->clay, style->font, device_px, whole, text, length, size.width);
     return (size.width + (spacing > 0.0f ? spacing * (float)count : 0.0f)) /
            ui->scale.density;
+}
+
+static float nk_ui_measure_logical(const NkUi *ui, const NkUiTextStyle *style,
+                                   const char *text, size_t length) {
+    return nk_ui_measure_part(ui, style, NULL, text, length);
 }
 
 float nk_ui_text_scale(const NkUi *ui) {
@@ -1630,13 +1640,13 @@ static bool nk_ui_cut_ok(const char *text, size_t start, size_t at, size_t end) 
     return !nk_ui_joins_before(nk_ui_utf8_next(&next, text + end));
 }
 
-/* The end of the longest piece of text[start, end) that fits max_width, at a place it may be
-   cut; `start` when not even the first letter fits. */
+/* The end of the longest piece of text[start, end) that fits max_width where it stands, at a
+   place it may be cut; `start` when not even the first letter fits. */
 static size_t nk_ui_fit_end(const NkUi *ui, const NkUiTextStyle *style, const char *text,
                             size_t start, size_t end, float max_width) {
     size_t fits = start;
     size_t over = end;
-    if (nk_ui_measure_logical(ui, style, text + start, end - start) <= max_width) return end;
+    if (nk_ui_measure_part(ui, style, text, text + start, end - start) <= max_width) return end;
     for (;;) {
         size_t mid = fits + (over - fits) / 2u;
         while (mid > fits && !nk_ui_cut_ok(text, start, mid, end)) --mid;
@@ -1645,7 +1655,7 @@ static size_t nk_ui_fit_end(const NkUi *ui, const NkUiTextStyle *style, const ch
             while (mid < over && !nk_ui_cut_ok(text, start, mid, end)) ++mid;
             if (mid >= over) return fits;
         }
-        if (nk_ui_measure_logical(ui, style, text + start, mid - start) <= max_width) {
+        if (nk_ui_measure_part(ui, style, text, text + start, mid - start) <= max_width) {
             fits = mid;
         } else {
             over = mid;
@@ -1813,14 +1823,20 @@ const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *st
     out = NULL;
     while (cursor < length) {
         size_t word_end = cursor;
-        size_t piece = cursor;
         while (word_end < length && shown[word_end] != ' ' && shown[word_end] != '\n') {
             ++word_end;
         }
-        while (word_end > piece &&
-               nk_ui_measure_logical(ui, style, shown + piece, word_end - piece) > max_width) {
-            size_t cut = nk_ui_break_point(ui, style, shown, piece, word_end, max_width);
-            if (cut >= word_end) break;
+        while (word_end > cursor) {
+            /* The word is measured where the layout will read it, in the text broken so far. */
+            const char *text_so_far = out != NULL ? out : shown;
+            const size_t start = out != NULL ? used : cursor;
+            const size_t end = start + (word_end - cursor);
+            size_t cut;
+            if (out != NULL) memcpy(out + used, shown + cursor, word_end - cursor);
+            if (nk_ui_measure_part(ui, style, text_so_far, text_so_far + start, end - start) <=
+                max_width) break;
+            cut = nk_ui_break_point(ui, style, text_so_far, start, end, max_width);
+            if (cut >= end) break;
             if (out == NULL) {
                 /* The first break: copy what came before it into the frame's storage. */
                 out = nk_ui_frame_bytes(ui, cap);
@@ -1829,18 +1845,16 @@ const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *st
                                "No memory was left for the frame's text.");
                     return "";
                 }
-                memcpy(out, shown, piece);
-                used = piece;
+                memcpy(out, shown, cut);
             }
-            memcpy(out + used, shown + piece, cut - piece);
-            used += cut - piece;
+            cursor += cut - start;
+            used = cut;
             out[used++] = '\n';
-            piece = cut;
         }
         if (word_end < length) ++word_end; /* the space or line break after it */
         if (out != NULL) {
-            memcpy(out + used, shown + piece, word_end - piece);
-            used += word_end - piece;
+            memcpy(out + used, shown + cursor, word_end - cursor);
+            used += word_end - cursor;
         }
         cursor = word_end;
     }
