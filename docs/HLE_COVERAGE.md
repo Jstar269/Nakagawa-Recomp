@@ -25,11 +25,11 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 76 |
-| `ppsspp-derived` | 248 | 88 |
+| `ppsspp-derived` | 250 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 505 | 193 |
-| `unverified` | 29 | 22 |
-| total | 846 | 379 |
+| `synthetic` | 516 | 193 |
+| `unverified` | 28 | 22 |
+| total | 858 | 379 |
 
 The VFPU census also lists 297 forms the runtime refuses at the
 issue #326 boundary (`unsupported-encoding` and `supported-opcode-form-unmodeled`). No path executes
@@ -142,6 +142,7 @@ a title that translates none has generated code unchanged.
 | `0x0bf608fb` | `sceGeRestoreContext` | ge | `synthetic` | HLE selftest dispatch |
 | `0x0c116e1b` | `sceAtracLowLevelDecode` | audio_codec | `unverified` | no recorded evidence |
 | `0x0c622081` | `sceWlanGetEtherAddr` | network | `synthetic` | HLE selftest dispatch |
+| `0x0c7ffa5c` | `sceNetApctlGetBSSDescIDList` | network | `synthetic` | HLE selftest dispatch |
 | `0x0cae832b` | `sceRegCloseCategory` | system | `synthetic` | HLE selftest dispatch |
 | `0x0d5bc6d2` | `sceUtilityLoadUsbModule` | utility | `synthetic` | HLE selftest dispatch |
 | `0x0d69bf40` | `sceRegFlushCategory` | system | `synthetic` | HLE selftest dispatch |
@@ -188,6 +189,7 @@ a title that translates none has generated code unchanged.
 | `0x191cdeff` | `sceSslEnd` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x19cff145` | `sceKernelCreateLwMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x1a0ebb69` | `sceHttpDisableRedirect` | network | `ppsspp-derived` | registry notes name PPSSPP |
+| `0x1a33f9ae` | `sceNetInetBind` | network | `synthetic` | HLE selftest dispatch |
 | `0x1b385d8f` | `sceIoLseek32Async` | io | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x1b4217bc` | `sceKernelSetCompiledSdkVersion603_605` | kernel_memory | `synthetic` | registry evidence `tools/test_sdkver_c.py` |
 | `0x1b839b83` | `sceMp3LowLevelInit` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
@@ -333,6 +335,7 @@ a title that translates none has generated code unchanged.
 | `0x40d2f9f0` | `sceHprmReadLatch` | input | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x40f1469c` | `sceDisplayWaitVblankStartMulti` | display | `synthetic` | HLE selftest dispatch |
 | `0x40f8f435` | `sceNetAdhocMatchingGetPoolMaxAlloc` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
+| `0x410b34aa` | `sceNetInetConnect` | network | `synthetic` | HLE selftest dispatch |
 | `0x41efade7` | `sceAudioOneshotOutput` | audio | `synthetic` | HLE selftest dispatch |
 | `0x42307a17` | `sceRtcIsLeapYear` | rtc | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x42560f23` | `sceMpegRegistStream` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
@@ -411,6 +414,7 @@ a title that translates none has generated code unchanged.
 | `0x59e6d16f` | `sceHttpEnableCache` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x5a014ce0` | `sceNetAdhocctlGetGameModeInfo` | network | `synthetic` | HLE selftest dispatch |
 | `0x5b37eb1d` | `sceAudiocodecInit` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_audiocodec` |
+| `0x5be8d595` | `sceNetInetSelect` | network | `synthetic` | HLE selftest dispatch |
 | `0x5bf4dd27` | `sceKernelLockMutexCB` | kernel_sync | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
 | `0x5c37c0ae` | `sceAudioSRCChRelease` | audio | `hardware-measured` | PSP oracle PSP-HLE-AUDIO-SRC-001 |
 | `0x5cf9d852` | `sceAtracSetMOutHalfwayBuffer` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
@@ -512,6 +516,7 @@ a title that translates none has generated code unchanged.
 | `0x79d1c3fa` | `sceKernelDcacheWritebackAll` | cache_dma | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x7a20e7af` | `sceAtracSetDataAndGetID` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0x7a662d6b` | `sceNetAdhocPollSocket` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
+| `0x7aa671bc` | `sceNetInetSend` | network | `synthetic` | HLE selftest dispatch |
 | `0x7ac0321a` | `sceMpegBaseYCrCbCopy` | videocodec | `synthetic` | registry evidence `tests/native/videocodec_selftest.c:test_copy_range` |
 | `0x7ace4c04` | `sceRtcSetWin32FileTime` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x7c0dc2a0` | `sceKernelCreateMsgPipe` | kernel_sync | `ppsspp-derived` | handler comment names PPSSPP |
@@ -567,10 +572,13 @@ a title that translates none has generated code unchanged.
 | `0x8ab81558` | `sceMp3StartEntry` | audio_codec | `unverified` | no recorded evidence |
 | `0x8abadd51` | `sceNetApctlAddHandler` | network | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x8acd1f73` | `sceHttpSetConnectTimeOut` | network | `synthetic` | HLE selftest dispatch |
+| `0x8b7b220f` | `sceNetInetSocket` | network | `synthetic` | HLE selftest dispatch |
 | `0x8bea2b3e` | `sceNetAdhocPtpRecv` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x8c1009b2` | `sceAudioOutput` | audio | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x8c1e027d` | `sceMpegGetPcmAu` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x8c943191` | `sceImposeGetBatteryIconStatus` | utility | `synthetic` | HLE selftest dispatch |
+| `0x8ca3a97e` | `sceNetInetGetPspError` | network | `synthetic` | HLE selftest dispatch |
+| `0x8d7284ea` | `sceNetInetClose` | network | `synthetic` | HLE selftest dispatch |
 | `0x8daff657` | `sceKernelCreateTlspl` | kernel_memory | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP; unlinked hardware note |
 | `0x8db83fdc` | `sceNetAdhocctlGetPeerInfo` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0x8eb9ec49` | `sceDisplayWaitVblankCB` | display | `synthetic` | HLE selftest dispatch |
@@ -603,6 +611,7 @@ a title that translates none has generated code unchanged.
 | `0x95a84ee5` | `scePsmfPlayerStart` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0x95fc253b` | `sceUtilityMsgDialogUpdate` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x95fd0c2d` | `sceAudioChangeChannelConfig` | audio | `synthetic` | HLE selftest dispatch |
+| `0x96beb231` | `sceNetApctlGetBSSDescEntry` | network | `synthetic` | HLE selftest dispatch |
 | `0x977de386` | `sceKernelLoadModule` | kernel_module | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x9790b33c` | `sceUtilitySavedataShutdownStart` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x980f4895` | `sceFontGetCharGlyphImage` | font | `synthetic` | HLE selftest dispatch |
@@ -698,6 +707,7 @@ a title that translates none has generated code unchanged.
 | `0xb2a628c1` | `sceIoAssign` | io | `synthetic` | HLE selftest dispatch |
 | `0xb3a59970` | `sceKernelGetVTimerBase` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-VTIMER-002 |
 | `0xb3b5d042` | `sceAtracGetOutputChannel` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
+| `0xb3cf6849` | `sceNetApctlScan` | network | `synthetic` | HLE selftest dispatch |
 | `0xb3edd0ec` | `sceNetApctlTerm` | network | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xb3edd801` | `scePowerVolatileMemUnlock` | power | `synthetic` | HLE selftest dispatch |
 | `0xb3faf831` | `sceHttpsDisableOption` | network | `ppsspp-derived` | registry notes name PPSSPP |
@@ -768,7 +778,7 @@ a title that translates none has generated code unchanged.
 | `0xc7ef2559` | `sceHttpDisableKeepAlive` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xc8186a58` | `sceKernelUtilsMd5Digest` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0xc8cd158c` | `sceKernelUSec2SysClockWide` | kernel_time | `synthetic` | HLE selftest dispatch |
-| `0xca04a2b9` | `sceKernelRegisterSubIntrHandler` | kernel_interrupt | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0xca04a2b9` | `sceKernelRegisterSubIntrHandler` | kernel_interrupt | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
 | `0xca3ca3d2` | `sceAtracGetBufferInfoForReseting` | audio_codec | `ppsspp-derived` | handler comment names PPSSPP; sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xca5eda6f` | `sceNetAdhocMatchingCreate` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0xcab439df` | `printf` | kernel_utils | `synthetic` | HLE selftest dispatch |
@@ -776,9 +786,10 @@ a title that translates none has generated code unchanged.
 | `0xcb2e439e` | `sceAudioSetChannelDataLen` | audio | `synthetic` | HLE selftest dispatch |
 | `0xcbcd4f79` | `__sceSasSetSimpleADSR` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xcbe9f02a` | `sceUmdReplacePermit` | umd | `synthetic` | HLE selftest dispatch |
-| `0xcc393e48` | `sceNetGetMallocStat` | network | `unverified` | no recorded evidence |
+| `0xcc393e48` | `sceNetGetMallocStat` | network | `synthetic` | HLE selftest dispatch |
 | `0xccbd167a` | `sceHttpDisableCache` | network | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xcd203292` | `sceKernelCancelEventFlag` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0xcda85c99` | `sceNetInetRecv` | network | `synthetic` | HLE selftest dispatch |
 | `0xcdc3aa41` | `sceUtilityHtmlViewerInitStart` | utility | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xcdf8ecb9` | `sceHttpCreateConnectionWithURL` | network | `synthetic` | HLE selftest dispatch |
 | `0xceadeb47` | `sceKernelDelayThread` | kernel_thread | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
@@ -805,7 +816,7 @@ a title that translates none has generated code unchanged.
 | `0xd5a229c9` | `__sceSasRevEVOL` | audio | `synthetic` | HLE selftest dispatch |
 | `0xd5c28cc0` | `sceAtracEndEntry` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xd5ebbbcd` | `__sceSasSetSteepWave` | audio | `synthetic` | HLE selftest dispatch |
-| `0xd61e6961` | `sceKernelReleaseSubIntrHandler` | kernel_interrupt | `synthetic` | HLE selftest dispatch |
+| `0xd61e6961` | `sceKernelReleaseSubIntrHandler` | kernel_interrupt | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xd675ebb8` | `sceKernelSelfStopUnloadModule` | kernel_module | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xd6a5f2f7` | `sceAtracGetMaxSample` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xd6da4ba1` | `sceKernelCreateSema` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -934,6 +945,7 @@ a title that translates none has generated code unchanged.
 | `0xfb3b18cd` | `sceRtcRegisterCallback` | rtc | `synthetic` | HLE selftest dispatch |
 | `0xfb6425c3` | `sceKernelSetVTimerTimeWide` | kernel_time | `synthetic` | HLE selftest dispatch |
 | `0xfb8e22ec` | `sceKernelEnableSubIntr` | kernel_interrupt | `synthetic` | HLE selftest dispatch |
+| `0xfbabe411` | `sceNetInetGetErrno` | network | `synthetic` | HLE selftest dispatch |
 | `0xfbfa697d` | `sceKernelReceiveMsgPipeCB` | kernel_sync | `synthetic` | HLE selftest dispatch |
 | `0xfc114573` | `sceKernelGetCompiledSdkVersion` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0xfc6fc07b` | `sceNetAdhocPtpConnect` | network | `ppsspp-derived` | sceNetAdhoc block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
@@ -945,6 +957,184 @@ a title that translates none has generated code unchanged.
 | `0xfee03a2f` | `scePowerGetCpuClockFrequency` | power | `hardware-measured` | PSP oracle PSP-HLE-POWER-001 |
 | `0xff5940b6` | `sceIoCloseAsync` | io | `synthetic` | HLE selftest dispatch |
 | `0xffc36a14` | `sceKernelReferThreadRunStatus` | kernel_thread | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
+
+## Offline infrastructure (#4323)
+
+WLAN is on with no access point connected. No call opens a host connection.
+These are public import names. The private Elite Squadron menu route still needs two tries.
+The sources below apply only to the cases they cover. They do not change the evidence classes above.
+
+| Import | Sources | Limits |
+| --- | --- | --- |
+| `sceHttpAddExtraHeader` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; adding a name that is already there stops, because what the mode argument does is not measured |
+| `sceHttpCreateConnection` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; an unreadable or empty host stops |
+| `sceHttpCreateConnectionWithURL` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; a URL without a scheme stops |
+| `sceHttpCreateRequest` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; any method is accepted (recorded); an unreadable path stops |
+| `sceHttpCreateRequestWithURL` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; any method is accepted (recorded); an unreadable path stops |
+| `sceHttpCreateTemplate` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) | offline only; calls before sceHttpInit stop by name; a NULL agent is PPSSPP-derived; the PSP's limit on templates is not measured and the 65th stops |
+| `sceHttpDeleteConnection` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name |
+| `sceHttpDeleteHeader` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name |
+| `sceHttpDeleteRequest` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name |
+| `sceHttpDeleteTemplate` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name |
+| `sceHttpDisableAuth` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) | PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name |
+| `sceHttpDisableCache` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) | PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name |
+| `sceHttpDisableCookie` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (psphttp.h: 0 on success) | PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name |
+| `sceHttpDisableKeepAlive` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (psphttp.h: 0 on success) | PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name |
+| `sceHttpDisableRedirect` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (psphttp.h: 0 on success) | PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name |
+| `sceHttpEnableAuth` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) | PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name |
+| `sceHttpEnableCache` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) | PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name |
+| `sceHttpEnableCookie` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (psphttp.h: 0 on success) | PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name |
+| `sceHttpEnableKeepAlive` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (psphttp.h: 0 on success) | PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name |
+| `sceHttpEnableRedirect` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (psphttp.h: 0 on success) | PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name |
+| `sceHttpEnd` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) | 0 with every id deleted is recorded; End without Init or with an id alive is PPSSPP-derived and logged once |
+| `sceHttpEndCache` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) | PPSSPP-derived, not PSP-measured, and logged once: 0; nothing is prepared or saved, because no connection is ever made |
+| `sceHttpGetAllHeader` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded |
+| `sceHttpGetContentLength` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded |
+| `sceHttpGetNetworkPspError` | - | Named stop. No recorded error word after an offline HTTP request. |
+| `sceHttpGetStatusCode` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065; after a failed send only GetContentLength is recorded |
+| `sceHttpInit` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP) PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) | 0 after sceNetInit is recorded; a second Init is PPSSPP-derived; Init without core Net, or with a size below 1, stops by name; no memory is taken; unloading its module without an End ends the library too (assumed, not measured) |
+| `sceHttpInitCache` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) | PPSSPP-derived, not PSP-measured, and logged once: 0; nothing is prepared or saved, because no connection is ever made |
+| `sceHttpLoadSystemCookie` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (psphttp.h: 0 on success) | PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made |
+| `sceHttpReadData` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; no request is ever sent, so a live one is 0x80431065 |
+| `sceHttpSaveSystemCookie` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) | PPSSPP-derived, not PSP-measured, and logged once: 0; nothing is prepared or saved, because no connection is ever made |
+| `sceHttpSendRequest` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/http.expected (49ed32cd, recorded on a PSP) | always 0x80410402 and never sent, logged each time; recorded with http and a host name; a numeric host stops by name |
+| `sceHttpSetConnectTimeOut` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup |
+| `sceHttpSetRecvTimeOut` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup |
+| `sceHttpSetResolveRetry` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup |
+| `sceHttpSetResolveTimeOut` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup |
+| `sceHttpSetSendTimeOut` | tests/native/hle_thread_selftest.c:test_http_without_network PSPAutotests tests/net/http/ids.expected (49ed32cd, recorded on a PSP) | offline only; calls before sceHttpInit stop by name; the value has no effect, because a send fails at the host lookup |
+| `sceHttpsDisableOption` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) | PPSSPP-derived, not PSP-measured, its argument included, and logged once: 0; no connection is ever made |
+| `sceHttpsEnd` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (psphttp.h: 0 on success) | PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made |
+| `sceHttpsInit` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (psphttp.h: 0 on success) | PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made |
+| `sceHttpsInitWithPath` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) | PPSSPP-derived, not PSP-measured, and logged once: 0; nothing is prepared or saved, because no connection is ever made |
+| `sceHttpsLoadDefaultCert` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (psphttp.h: 0 on success) | PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made |
+| `sceNetApctlAddHandler` | tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): the same callback gets ids 0 and 1. After deleting id 1 a distinct callback gets 1, then a third returns 0x80410a0f PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): with Apctl initialized and disconnected, a first and a second handler get ids; with those two added, the second function again and NULL return 0x80410a0f; a freed id is given again PPSSPP Core/HLE/sceNet.cpp:sceNetApctlAddHandler and NetApctl_AddHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): two handlers for a game, checked first, and the lowest free id from 0 | callbacks never run while disconnected. A full table takes precedence even over an unmapped handler (PPSSPP-derived). NULL or unmapped handlers with space available and calls outside initialized Apctl stop by name |
+| `sceNetApctlConnect` | tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | recorded for profiles 10, 11, 100 and -1, and inferred for 12 to 99; no connection is ever made; profiles 0 to 9 and any other stop by name |
+| `sceNetApctlDelHandler` | tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): ids 2 and 99 return 0x80410a82. Deleting the duplicate registration succeeds PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): DelHandler of an added id returns 0, again on the freed id 0x80410a09, and ids 100 and -1 return 0x80410a82 PPSSPP Core/HLE/sceNet.cpp:sceNetApctlDelHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): every id from the two-handler limit up returns 0x80410a82 | 0x80410a82 for ids from 2 up other than 2, 99, 100 and -1 is PPSSPP-derived. Each modelled error logs once. Outside initialized Apctl it returns 0x80010086, a project decision (UNMEASURED), and deletes nothing |
+| `sceNetApctlDisconnect` | tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | 0 while disconnected (recorded), which is the only state here; a call before Init stops by name |
+| `sceNetApctlGetBSSDescEntry` | tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | Unlinked while disconnected. No entry is written. |
+| `sceNetApctlGetBSSDescIDList` | tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | Unlinked while disconnected. No list is written. |
+| `sceNetApctlGetInfo` | tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | 0x80410a05 while disconnected, recorded for codes 0, 1, 2, 8, 10, 11 and 20 and applied to the others; a call before Init stops by name |
+| `sceNetApctlGetState` | tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): GetState returns 0 and writes state 0 | disconnected with WLAN on. 0x80410a0d before Init and after Term, NULL output included, and 0x80410a03 for NULL after Init are recorded (PSPAutotests tests/net/adhoc/apctlinit.expected, 49ed32cd). A call before core Net or the modules are ready, or an invalid output span, stops by name |
+| `sceNetApctlInit` | tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): with stack 0x1600 priorities 0x08, 0x30 and 0x77 succeed, 0x07 and 0x78 return 0x80020193. At priority 0x30 stacks 0x1ff and 0x200 return 0x80410a0e PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): after Net and Inet setup with no access point, sceNetApctlInit(0x1600, 0x30) returns 0, again 0x80410a01, and Init after Term 0 in the same Inet lifetime PPSSPP Core/HLE/sceNet.cpp:sceNetApctlInit (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): Init consults only the initialized flag, whatever its stack size and priority | disconnected Inet with WLAN on only. No thread is created. The smallest successful stack is unknown. Other successes above 0x200 within priorities 0x08-0x77 are PPSSPP-derived and log once. Init in a later Inet lifetime is PPSSPP-derived and logs once. Unsupported arguments and Inet Term while active stop by name |
+| `sceNetApctlScan` | tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | Unlinked while disconnected. ScanUser is a separate import. |
+| `sceNetApctlTerm` | tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): Term before the first Init returns 0 PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added | disconnected Inet with WLAN on only. Term with handlers still added drops them, which is PPSSPP-derived and logs once. Term before Init in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers |
+| `sceNetEtherNtostr` | tests/native/hle_thread_selftest.c:test_named_refusals | formats a readable six-byte MAC address into the bounded 18-byte lowercase text form without a network stack and returns its length, 0x11, which pspautotests net/primary/ether.expected records on a PSP (corroborative, not measured by this project); invalid pointer precedence and the complete text domain are not hardware measured |
+| `sceNetEtherStrton` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/primary/ether.expected (49ed32cd, recorded on a PSP) | six pairs of hex digits with one character between them; other text, for which the PSP writes bytes read past the string, stops by name |
+| `sceNetFreeThreadinfo` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | 0 for a live or ended thread and 0x80410104 for an unknown id (recorded); the model discards the thread's Inet error record |
+| `sceNetGetLocalEtherAddr` | tests/native/hle_thread_selftest.c:test_net_core_without_network PSPAutotests tests/net (70e72391, recorded on a PSP): 0x80410180 with the buffer untouched before, during and after sceNetApctlInit (net/adhoc/apctlinit) and before an ad hoc group (net/adhoc/adhocctl, net/adhoc/pdp) | always 0x80410180, because no ad hoc group and no access point connection ever starts with no network; the address a PSP returns once one has started is not modelled; the answer before sceNetInit is UNMEASURED |
+| `sceNetGetMallocStat` | tests/native/hle_thread_selftest.c:test_inet_sockets PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | NULL returns 0x80410103. The recording gives no exact peak or free size. |
+| `sceNetInetBind` | tests/native/hle_thread_selftest.c:test_inet_sockets PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/inet/bind.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/inet/reuse.expected (49ed32cd, recorded on a PSP) | Fixed ports on ANY or loopback. Port zero needs a PSP port allocator. |
+| `sceNetInetClose` | tests/native/hle_thread_selftest.c:test_inet_sockets PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP) | Frees the descriptor and its port. A bad descriptor sets errno 9. |
+| `sceNetInetConnect` | tests/native/hle_thread_selftest.c:test_inet_sockets PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP) | Only TCP to a closed loopback port. No offline result for an internet host. |
+| `sceNetInetGetErrno` | tests/native/hle_thread_selftest.c:test_inet_sockets PSPAutotests tests/net/inet/errnothread.expected (49ed32cd, recorded on a PSP) | Per guest thread. A short stack returns 0x80410005. |
+| `sceNetInetGetPspError` | tests/native/hle_thread_selftest.c:test_inet_sockets PSPAutotests tests/net/inet/errnothread.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP) | Fresh thread, success, bad descriptor and short stack only. |
+| `sceNetInetInetAddr` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP) | the 18 recorded texts and their rule; a part past 32 bits or an unreadable text stops by name |
+| `sceNetInetInetAton` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP) | the 18 recorded texts and their rule; a part past 32 bits or an unreadable text stops by name |
+| `sceNetInetInetNtop` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP) | IPv4 only. Family 0 and short buffers fail with errno 106 and 28. Other families and invalid buffers stop by name |
+| `sceNetInetInetPton` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP) | IPv4 only. Families 0 and 23 fail with errno 106. Other families stop by name |
+| `sceNetInetInit` | tests/native/hle_thread_selftest.c:test_net_inet_lifecycle_without_network PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/apscan (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): fresh sceNetInetInit returns 0 after utility module and core Net setup | models only Inet lifecycle state after core Net and both COMMON and INET modules are ready; duplicate Init and unmet setup stop by name; guest pool and thread effects beyond core Net are unmeasured. Socket descriptors are local to this Inet lifetime |
+| `sceNetInetRecv` | tests/native/hle_thread_selftest.c:test_inet_sockets PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP) | Unconnected TCP with MSG_DONTWAIT. Other reads need a queue or a wait. |
+| `sceNetInetSelect` | tests/native/hle_thread_selftest.c:test_inet_sockets PSPAutotests tests/net/inet/blocking.expected (49ed32cd, recorded on a PSP) | Invalid timeout of 1000000 microseconds. Other calls need readiness and waits. |
+| `sceNetInetSend` | tests/native/hle_thread_selftest.c:test_inet_sockets PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP) | Unconnected TCP or UDP without flags. No data leaves the guest. |
+| `sceNetInetSocket` | tests/native/hle_thread_selftest.c:test_inet_sockets PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/inet/states.expected (49ed32cd, recorded on a PSP) PSPAutotests tests/net/inet/errnothread.expected (49ed32cd, recorded on a PSP) | IPv4 TCP and UDP only. Descriptors 1 to 255 stay in guest state. |
+| `sceNetInetTerm` | tests/native/hle_thread_selftest.c:test_net_inet_lifecycle_without_network PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/apscan (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): active sceNetInetTerm returns 0 before core Net Term and module unload | clears active Inet state before core Net teardown; early or repeated Term and Term with open sockets or active Resolver or Apctl stop by name; LoadExec clears Inet with the process's core Net and module state |
+| `sceNetInit` | tests/native/hle_thread_selftest.c:test_net_core_without_network PSPAutotests tests/net (70e72391, recorded on a PSP): sceNetInit(0x20000, 0x20, 0x1000, 0x20, 0x1000) returns 0 in every net test with no access point connected, and again after sceNetTerm (net/adhoc/socketids) | the library's state and its pool (from the user partition) only: no network stack, no socket and no host network API; the SceNetCallout and SceNetNetintr threads are not created; the PSP results were recorded with the WLAN switch on, and with the console profile's switch off sceNetInit still returns 0 (UNMEASURED; PPSSPP does not consult the switch either); the pool-size and priority codes, the pool's placement and the Init failure codes follow PPSSPP (a behaviour reference, UNMEASURED); a second Init without Term starts over with one pool, but checks its arguments before releasing the first pool, unlike PPSSPP (the PSP's order is UNMEASURED); a pool size whose 256-byte rounding passes 4 GB is refused with NO_MEMORY; core re-Init while Inet is active stops by name |
+| `sceNetResolverCreate` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | only the disconnected Inet stack with WLAN on; any other state stops by name; ids count from 1 here, which the recording does not print; the 33rd live resolver stops |
+| `sceNetResolverDelete` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | only the disconnected Inet stack with WLAN on; any other state stops by name; with an asynchronous lookup not collected it stops |
+| `sceNetResolverInit` | tests/native/hle_thread_selftest.c:test_net_resolver_lifecycle_without_network PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): after normal Net/Inet setup, AP Term and a preceding resolver Create/lookup/Stop/Delete, first Init returns 0 and duplicate Init returns 0x80000020 PPSSPP Core/HLE/sceNetResolver.cpp:sceNetResolverInit (cdf563b85c42c275ec2835a0883f48d63a9c9406): Init consults only the initialized flag; equivalence of Init without prior resolver object operations is reference-derived | tracks only lifecycle in the disconnected Inet stack with WLAN on; first Init without prior object operations, and Init after a Term in the same or a later Inet lifetime, are PPSSPP-derived and each logs once; Init outside that stack stops by name |
+| `sceNetResolverPollAsync` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | only the disconnected Inet stack with WLAN on; any other state stops by name; a NULL status is recorded only with nothing to collect and stops otherwise |
+| `sceNetResolverStartAtoN` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | only the disconnected Inet stack with WLAN on; any other state stops by name; every lookup fails with 0x80410402 and is logged; NULL pointers stop |
+| `sceNetResolverStartAtoNAsync` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | only the disconnected Inet stack with WLAN on; any other state stops by name; the failure is ready at once; NULL pointers stop |
+| `sceNetResolverStartNtoA` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | only the disconnected Inet stack with WLAN on; any other state stops by name; every lookup fails with 0x80410402 and is logged; no query is made |
+| `sceNetResolverStartNtoAAsync` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | only the disconnected Inet stack with WLAN on; any other state stops by name; the failure is ready at once; an empty or NULL name stops |
+| `sceNetResolverStop` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | only the disconnected Inet stack with WLAN on; any other state stops by name; no lookup is ever running, so 0x8041040a; with an asynchronous lookup not collected it stops |
+| `sceNetResolverTerm` | tests/native/hle_thread_selftest.c:test_net_resolver_lifecycle_without_network PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): first and repeated Resolver Term return 0 after Init and deletion of the resolver objects | clears active Resolver and permits repeated Term in the same disconnected Inet lifetime with WLAN on; Term without successful Init in this lifetime stops by name; LoadExec resets the lifecycle state |
+| `sceNetResolverWaitAsync` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | only the disconnected Inet stack with WLAN on; any other state stops by name; never waits, because a failed lookup is ready at once; a NULL status stops |
+| `sceNetTerm` | tests/native/hle_thread_selftest.c:test_net_core_without_network PSPAutotests tests/net (70e72391, recorded on a PSP): sceNetTerm returns 0 after sceNetInit (net/adhoc/apctl, apctlinit, loopback) | frees the pool and clears the library state; sceNetTerm before sceNetInit returns 0 as PPSSPP does (UNMEASURED); core Term while Inet is active stops by name |
+| `sceNetThreadAbort` | tests/native/hle_thread_selftest.c:test_net_offline_utilities PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP) | offline only: no call modelled here waits, so an abort of a live thread returns 0 and ends nothing; with ad hoc play on it stops by name |
+| `sceSslEnd` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (pspssl.h: 0 on success) | PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken |
+| `sceSslInit` | tests/native/hle_thread_selftest.c:test_http_without_network PPSSPP Core/HLE/sceSsl.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655) public PSPSDK contract (pspssl.h: 0 on success) | PPSSPP-derived, not PSP-measured, errors included, and logged once; tracks only whether the library is started; no memory is taken; unloading its module without an End ends the library too (assumed, not measured) |
+| `sceWlanDevIsPowerOn` | docs/HARDWARE_ORACLE.md (PSP-KERNEL-SEM-001: wlan-state) tests/native/hle_thread_selftest.c:test_wlan_state_with_the_switch_on | this status covers the PSP-KERNEL-SEM-001 wlan-state cell only: sceWlanGetSwitchState (0xd7763699) and then sceWlanDevIsPowerOn (0x93440b11), the two NIDs this handler serves, each called with no argument, return 1 with the console's WLAN switch on; PSP-KERNEL-SEM-001 recorded that on one PSP-3000 (system software 6.61, ARK-5.1.0) in one acceptance-eligible launch in the game context (boot 84, the probe built from 0c3cf0da, 2026-10-31), and the selftest makes the same two calls in that order through sr_syscall with the default console profile, whose switch is on; the answer with the switch off, which the runtime takes for both calls from the console profile's wlan_switch setting, a switch moved during a run, the power state while a WLAN or network library is running, and the XMB context are not measured by the record and not reviewed here (#2807) |
+| `sceWlanGetEtherAddr` | PSPAutotests tests/net/adhoc/scanstate.expected (e37443a6, recorded on a PSP): 0 with the switch on tests/native/hle_thread_selftest.c:test_console_profile_identity | answers 0 with the profile address. VSH stops without a supplied identity. The refusal of NULL or an unwritable output is unmeasured. |
+| `sceWlanGetSwitchState` | docs/HARDWARE_ORACLE.md (PSP-KERNEL-SEM-001: wlan-state) tests/native/hle_thread_selftest.c:test_wlan_state_with_the_switch_on | this status covers the PSP-KERNEL-SEM-001 wlan-state cell only: sceWlanGetSwitchState (0xd7763699) and then sceWlanDevIsPowerOn (0x93440b11), the two NIDs this handler serves, each called with no argument, return 1 with the console's WLAN switch on; PSP-KERNEL-SEM-001 recorded that on one PSP-3000 (system software 6.61, ARK-5.1.0) in one acceptance-eligible launch in the game context (boot 84, the probe built from 0c3cf0da, 2026-10-31), and the selftest makes the same two calls in that order through sr_syscall with the default console profile, whose switch is on; the answer with the switch off, which the runtime takes for both calls from the console profile's wlan_switch setting, a switch moved during a run, the power state while a WLAN or network library is running, and the XMB context are not measured by the record and not reviewed here (#2807) |
+
+| Import | Why it stops by name |
+| --- | --- |
+| `sceHttpAbortRequest` | No recorded result after a failed host lookup. |
+| `sceHttpAddCookie` | No cookie store or proxy settings. |
+| `sceHttpGetNetworkErrno` | No recorded result after a failed host lookup. |
+| `sceHttpGetProxy` | No cookie store or proxy settings. |
+| `sceHttpSetAuthInfoCB` | No measured callback contract. |
+| `sceHttpSetAuthInfoCallback` | No measured callback contract. |
+| `sceHttpSetMallocFunction` | No measured callback contract. |
+| `sceHttpSetProxy` | No cookie store or proxy settings. |
+| `sceHttpSetRedirectCallback` | No measured callback contract. |
+| `sceHttpsEnableOption` | No recorded offline TLS result. |
+| `sceHttpsGetSslError` | No recorded offline TLS result. |
+| `sceHttpsSetSslCallback` | No recorded offline TLS result. |
+| `sceNetApctlAddInternalHandler` | No recorded internal callback rules. |
+| `sceNetApctlDelInternalHandler` | No recorded internal callback rules. |
+| `sceNetApctlGetBSSDescEntry2` | No access point scan results. |
+| `sceNetApctlGetBSSDescEntryUser` | No access point scan results. |
+| `sceNetApctlGetBSSDescIDList2` | No access point scan results. |
+| `sceNetApctlGetBSSDescIDListUser` | No access point scan results. |
+| `sceNetApctlScanSSID2` | No scan events or nearby access point data. |
+| `sceNetApctlScanUser` | No scan events or nearby access point data. |
+| `sceNetApctl_6F5D2981` | No confirmed call signature. |
+| `sceNetApctl_A7BB73DF` | No confirmed call signature. |
+| `sceNetApctl_lib2_4C19731F` | No confirmed call signature. |
+| `sceNetApctl_lib2_69745F0A` | No confirmed call signature. |
+| `sceNetApctl_lib2_C20A144C` | No confirmed call signature. |
+| `sceNetGetDropRate` | No packet loss settings. |
+| `sceNetInetAccept` | No guest listener or pending connection queue. |
+| `sceNetInetCloseWithRST` | No half-close or peer reset state. |
+| `sceNetInetGetTcpcbstat` | No guest protocol control block list. |
+| `sceNetInetGetUdpcbstat` | No guest protocol control block list. |
+| `sceNetInetGetpeername` | No peer or full local address record. |
+| `sceNetInetGetsockname` | No peer or full local address record. |
+| `sceNetInetGetsockopt` | Socket options and their effects are not modelled. |
+| `sceNetInetListen` | No guest listener or pending connection queue. |
+| `sceNetInetPoll` | Socket readiness and timed waits are not modelled. |
+| `sceNetInetRecvfrom` | No datagram delivery or source address queue. |
+| `sceNetInetRecvmsg` | No message queues or scatter and gather support. |
+| `sceNetInetSendmsg` | No message queues or scatter and gather support. |
+| `sceNetInetSendto` | No datagram delivery or source address queue. |
+| `sceNetInetSetsockopt` | Socket options and their effects are not modelled. |
+| `sceNetInetShutdown` | No half-close or peer reset state. |
+| `sceNetInetSocketAbort` | No blocked socket wait to interrupt. |
+| `sceNetMemcmp` | No verified PSP library contract for this helper. |
+| `sceNetMemmove` | No verified PSP library contract for this helper. |
+| `sceNetRand` | No verified PSP library contract for this helper. |
+| `sceNetSetDropRate` | No packet loss settings. |
+| `sceNetSprintf` | No verified PSP library contract for this helper. |
+| `sceNetStrcasecmp` | No verified PSP library contract for this helper. |
+| `sceNetStrchr` | No verified PSP library contract for this helper. |
+| `sceNetStrcmp` | No verified PSP library contract for this helper. |
+| `sceNetStrcpy` | No verified PSP library contract for this helper. |
+| `sceNetStrlen` | No verified PSP library contract for this helper. |
+| `sceNetStrncmp` | No verified PSP library contract for this helper. |
+| `sceNetStrncpy` | No verified PSP library contract for this helper. |
+| `sceNetStrtoul` | No verified PSP library contract for this helper. |
+| `sceNetUpnpGetNatInfo` | No offline router discovery record. |
+| `sceNetUpnpInit` | No offline router discovery record. |
+| `sceNetUpnpStart` | No offline router discovery record. |
+| `sceNetUpnpStop` | No offline router discovery record. |
+| `sceNetUpnpTerm` | No offline router discovery record. |
+| `sceNetplayDialogGetStatus` | No recorded offline dialog sequence. |
+| `sceNetplayDialogInitStart` | No recorded offline dialog sequence. |
+| `sceNetplayDialogShutdownStart` | No recorded offline dialog sequence. |
+| `sceNetplayDialogUpdate` | No recorded offline dialog sequence. |
+| `sceSslGetIssuerName` | No guest certificate data. |
+| `sceSslGetKeyUsage` | No guest certificate data. |
+| `sceSslGetNameEntryCount` | No guest certificate data. |
+| `sceSslGetNameEntryInfo` | No guest certificate data. |
+| `sceSslGetNotAfter` | No guest certificate data. |
+| `sceSslGetNotBefore` | No guest certificate data. |
+| `sceSslGetSerialNumber` | No guest certificate data. |
+| `sceSslGetSubjectName` | No guest certificate data. |
+| `sceSslGetUsedMemoryCurrent` | SSL heap use is unknown. |
+| `sceSslGetUsedMemoryMax` | SSL heap use is unknown. |
 
 ## VFPU forms
 

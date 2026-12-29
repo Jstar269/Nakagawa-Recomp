@@ -583,6 +583,8 @@ class PortRuntimeTests(PortFiles):
 #include "ace.h"
 #include "nk_port.h"
 int g_timing_package_on;
+static AceConfig s_ace;   /* no game switch is on (#4964) */
+const AceConfig *ace_requested(void) {{ return &s_ace; }}
 static int s_cheats;
 static int sr_cheats_used(void) {{ return s_cheats; }}
 typedef struct {{ unsigned files; }} IsoModsState;   /* no mod is on (#6047) */
@@ -595,6 +597,9 @@ int main(void) {{
     adhoc_stock_only_toast();
     g_timing_package_on = 1; s_cheats = 1;
     printf("%d\\n", adhoc_stock_only_refusal() != 0);
+    g_timing_package_on = 0; s_cheats = 0; s_ace.tweaks[0] = 'a';
+    printf("%s\\n", adhoc_stock_only_refusal());
+    adhoc_stock_only_toast();
     return 0;
 }}
 """)
@@ -608,11 +613,12 @@ int main(void) {{
         self.assertEqual(said["plain"], [
             "may go online",
             "Can't play online|Turn off 60 FPS and cheats for this game, then start it again. Online, everyone "
-            "plays the original game.", "1"])
+            "plays the original game.", "1", "a game switch is on",
+            "Can't play online|Turn off this game's switches in Ace, then start it again."])
         self.assertEqual(said["port"], [
             "this build has a port's own code",
             "Can't play online|This version of the game has its own changes. Online, everyone plays the original "
-            "game.", "1"])
+            "game.", "1", said["port"][0], said["port"][1]])
 
     def test_a_build_with_a_port_takes_no_direct_save_state(self) -> None:
         """A port keeps state of its own, which no save state holds (#2146), so a run that asks for one ends by name.

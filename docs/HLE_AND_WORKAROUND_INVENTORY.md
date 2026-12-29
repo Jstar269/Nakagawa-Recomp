@@ -46,15 +46,15 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **846** (dedicated **810**, fake_success **2**, controlled_unsupported **34**).
-Semantic handler census: **779** handlers across **34** API families, covering **816** handler-associated NID registrations.
+Registered NIDs: **858** (dedicated **823**, fake_success **2**, controlled_unsupported **33**).
+Semantic handler census: **793** handlers across **34** API families, covering **830** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 18 | 29 |
-| `partial` | 734 | 757 |
+| `partial` | 747 | 770 |
 | `compatibility` | 1 | 1 |
-| `controlled_unsupported` | 4 | 6 |
+| `controlled_unsupported` | 5 | 7 |
 | `unreviewed` | 22 | 23 |
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
@@ -69,7 +69,7 @@ Semantic handler census: **779** handlers across **34** API families, covering *
 | `sceFont` | 0 | 18 | 0 | 0 | 0 | 18 | 18 |
 | `sceGe` | 2 | 13 | 0 | 0 | 0 | 15 | 15 |
 | `sceHprm` | 0 | 5 | 0 | 0 | 0 | 5 | 6 |
-| `sceHttp` | 0 | 36 | 0 | 0 | 0 | 36 | 36 |
+| `sceHttp` | 0 | 36 | 0 | 1 | 0 | 37 | 37 |
 | `sceHttps` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
 | `sceImpose` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceIo` | 2 | 32 | 0 | 0 | 0 | 34 | 34 |
@@ -79,7 +79,7 @@ Semantic handler census: **779** handlers across **34** API families, covering *
 | `sceMp4` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceMpeg` | 0 | 33 | 0 | 2 | 5 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
-| `sceNet` | 0 | 85 | 0 | 0 | 0 | 85 | 85 |
+| `sceNet` | 0 | 98 | 0 | 0 | 0 | 98 | 98 |
 | `sceNp` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
 | `sceOpen` | 0 | 1 | 0 | 0 | 0 | 1 | 1 |
 | `scePower` | 0 | 20 | 0 | 0 | 0 | 20 | 25 |
@@ -93,7 +93,7 @@ Semantic handler census: **779** handlers across **34** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **18** | **734** | **1** | **4** | **22** | **779** | **816** |
+| **Total** | **18** | **747** | **1** | **5** | **22** | **793** | **830** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -292,7 +292,7 @@ Semantic handler census: **779** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_first_piece_too_short_5930
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_riff_size_too_small_5930
 - **`h_AtracSetDataAndGetID`** (`sceAtrac`): `sceAtracSetDataAndGetID` (0x7a20e7af)
-  - Limitation: a refused track keeps no id; tracks other than RIFF ATRAC3 and ATRAC3+ are refused; fewer than 44 bytes answer 0x80630011, as measured for ATRAC3 (#6158)
+  - Limitation: a refused track keeps no id; tracks other than RIFF ATRAC3 and ATRAC3+ are refused; fewer than 44 bytes answer 0x80630011 for ATRAC3 (maintainer report, boot 462, #6158)
   - Evidence: PSPAutotests tests/audio/atrac/setdata.expected (e37443a6, recorded on a PSP): 0x80630006 for zeroed data, an id otherwise
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_first_piece_too_short_5930
@@ -302,12 +302,12 @@ Semantic handler census: **779** handlers across **34** API families, covering *
   - Evidence: public ABI (PSPSDK pspatrac3.h)
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
 - **`h_AtracSetHalfwayBufferAndGetID`** (`sceAtrac`): `sceAtracSetHalfwayBufferAndGetID` (0x0fae370e)
-  - Limitation: six recorded halfway sizes give the recorded frames on the project's own track of the same shape; fewer than 44 bytes answer 0x80630011, as measured for ATRAC3 (#6158); the buffer's completion and its other refusals are source-tested
+  - Limitation: six recorded halfway sizes give the recorded frames on the project's own track of the same shape; fewer than 44 bytes answer 0x80630011 for ATRAC3 (maintainer report, boot 462, #6158); the buffer's completion and its other refusals are source-tested
   - Evidence: PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): the frames left for each halfway size
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_first_piece_too_short_5930
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
 - **`h_AtracSetLoopNum`** (`sceAtrac`): `sceAtracSetLoopNum` (0x868120b5)
-  - Limitation: the count drives the loop, an unused id answers 0x80630005 and a track with no loop 0x80630021, as recorded and measured; so does a track that has ended, measured for a whole ATRAC3 track (#6158) and inferred for streams and ATRAC3+
+  - Limitation: the count drives the loop, an unused id answers 0x80630005 and a track with no loop 0x80630021, as recorded and measured. A looped track that has ended also answers 0x80630021 (maintainer report, boot 462, whole ATRAC3 track, count 1, #6158). This last answer is inferred for streams, ATRAC3+ and other counts
   - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
   - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
   - Evidence: PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 0x80630021 for a track with no loop
@@ -700,12 +700,14 @@ Semantic handler census: **779** handlers across **34** API families, covering *
   - Evidence: uOFW src/kd/ge/ge.c (f7b0623168842f02cddbdbf9437ac0c2380c51c8, MIT): with all 16 IDs set, sceGeSetCallback returns 0x80000022 and registers nothing
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_guest_sentinel
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_set_callback_full_table_refuses
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_subintr
 - **`h_GeUnsetCallback`** (`sceGe`): `sceGeUnsetCallback` (0x05db22ce)
   - Limitation: unsetting a registered ID returning 0 is captured on the PSP-3000 (CAPTURED, not acceptance-eligible); an ID outside the 16-entry table is refused with 0x80000100 and an unregistered ID inside it returns 0, both following uOFW and recorded by no PSP cell (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: sceGeUnsetCallback of the ID that sceGeSetCallback returned gave 0)
   - Evidence: uOFW src/kd/ge/ge.c (f7b0623168842f02cddbdbf9437ac0c2380c51c8, MIT): an ID below 0 or at 16 or above is refused with 0x80000100 before the table is touched
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_guest_sentinel
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_unset_callback_refuses_out_of_range_ids
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_subintr
 - **`h_HprmIsHeadphoneExist`** (`sceHprm`): `sceHprmIsHeadphoneExist` (0x7e69eda4)
   - Limitation: reports the modeled accessory state, 0 by default as measured twice on the oracle console; the accessory state during that run was not recorded, so the conditions under which firmware reports 1 are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-001: hprm-headphone-first, hprm-headphone-second)
@@ -1673,16 +1675,20 @@ Semantic handler census: **779** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_quit_request_notifies_registered_exit_callback
   - Evidence: tests/native/hle_thread_selftest.c:test_imports_20261102_measured_contracts
 - **`h_RegisterSubIntr`** (`sceKernel`): `sceKernelRegisterSubIntrHandler` (0xca04a2b9)
-  - Limitation: the recorded codes and VBLANK delivery are reproduced; the GE interrupt (line 25) stops the run by name because this runtime delivers no GE sub-interrupt, and a Register from interrupt context is not measured (#341)
+  - Limitation: On GE line 25 only registration and release of slot 0 are recorded. Slots 0 to 15 share SIGNAL and FINISH handlers in pairs. Direct delivery is PPSSPP-derived, not PSP-measured. Slots 16 to 31 and changes during interrupt service or pending GE work stop by name. Order against other interrupts needs a PSP (#2807).
   - Evidence: PSPAutotests tests/intr/registersub.expected at f573fe8c (the code for every line and every VBLANK sub-interrupt -2 to 69; a NULL handler answers 0 and registers nothing; a held number answers FOUND_HANDLER and keeps the first handler)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-KERNEL-SEM-001: VBLANK sub-interrupt handlers run in number order with their own (no, arg), #1287)
   - Evidence: tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes
+  - Evidence: PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 Core/HLE/sceGe.cpp GeIntrHandler::run and sceGeSetCallback, sceKernelInterrupt.cpp sceKernelRegisterSubIntrHandler
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_subintr
 - **`h_ReleaseSubIntr`** (`sceKernel`): `sceKernelReleaseSubIntrHandler` (0xd61e6961)
-  - Limitation: the recorded codes are reproduced; the GE interrupt (line 25) stops the run by name
+  - Limitation: On GE line 25 release clears one handler and keeps the callback ID. The same limits as registration apply (#2807).
   - Evidence: PSPAutotests tests/intr/releasesub.expected and enablesub.expected at f573fe8c (the code for every line and VBLANK sub-interrupt -2 to 69; NOTFOUND_HANDLER for a number never registered, released or NULL-registered; Release clears the enable state)
   - Evidence: PSPAutotests tests/intr/releaseself.expected at 774dfddc467ae0cbb7d3d8b22fc271f74135cd38 (a handler that releases itself or a later number inside the interrupt: 0, and the released one does not run again, in that VBLANK either)
   - Evidence: tests/native/hle_thread_selftest.c:test_vblank_subintr_measured_codes
   - Evidence: tests/native/hle_thread_selftest.c:test_vblank_subintr_changed_inside_the_interrupt
+  - Evidence: PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 Core/HLE/sceGe.cpp sceGeUnsetCallback and sceKernelInterrupt.cpp sceKernelReleaseSubIntrHandler
+  - Evidence: tests/native/hle_thread_selftest.c:test_ge_subintr
 - **`h_ReleaseWaitThread`** (`sceKernel`): `sceKernelReleaseWaitThread` (0x2c34e053)
   - Limitation: the cited cells cover releasing one blocked target and the waiter's WAIT_RELEASE result, and NOT_WAIT for a dormant target; multiple-waiter ordering is not established; a DelayThread wait is released with WAIT_RELEASE, and a ready or runtime-internally delayed target answers NOT_WAIT, as PPSSPP does (PPSSPP-derived, not PSP-measured); the thread an interrupt handler interrupted stops by name
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B3-01: ReleaseWaitThread wakes a blocked target with WAIT_RELEASE)
@@ -2487,6 +2493,14 @@ Semantic handler census: **779** handlers across **34** API families, covering *
   - Limitation: 0 while disconnected (recorded), which is the only state here; a call before Init stops by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetApctlGetBSSDescEntry`** (`sceNet`): `sceNetApctlGetBSSDescEntry` (0x96beb231)
+  - Limitation: Unlinked while disconnected. No entry is written.
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetApctlGetBSSDescIDList`** (`sceNet`): `sceNetApctlGetBSSDescIDList` (0x0c7ffa5c)
+  - Limitation: Unlinked while disconnected. No list is written.
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetApctlGetInfo`** (`sceNet`): `sceNetApctlGetInfo` (0x2befdf23)
   - Limitation: 0x80410a05 while disconnected, recorded for codes 0, 1, 2, 8, 10, 11 and 20 and applied to the others; a call before Init stops by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
@@ -2501,8 +2515,12 @@ Semantic handler census: **779** handlers across **34** API families, covering *
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): with stack 0x1600 priorities 0x08, 0x30 and 0x77 succeed, 0x07 and 0x78 return 0x80020193. At priority 0x30 stacks 0x1ff and 0x200 return 0x80410a0e
   - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): after Net and Inet setup with no access point, sceNetApctlInit(0x1600, 0x30) returns 0, again 0x80410a01, and Init after Term 0 in the same Inet lifetime
   - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlInit (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): Init consults only the initialized flag, whatever its stack size and priority
+- **`h_NetApctlScan`** (`sceNet`): `sceNetApctlScan` (0xb3cf6849)
+  - Limitation: Unlinked while disconnected. ScanUser is a separate import.
+  - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetApctlTerm`** (`sceNet`): `sceNetApctlTerm` (0xb3edd0ec)
-  - Limitation: disconnected Inet with WLAN on only. Term with handlers still added drops them, which is PPSSPP-derived and logs once. Term in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers
+  - Limitation: disconnected Inet with WLAN on only. Term with handlers still added drops them, which is PPSSPP-derived and logs once. Term before Init in a later Inet lifetime stops by name. LoadExec resets Apctl and its handlers
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): Term before the first Init returns 0
   - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added
@@ -2515,13 +2533,40 @@ Semantic handler census: **779** handlers across **34** API families, covering *
   - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
   - Evidence: PSPAutotests tests/net/primary/ether.expected (49ed32cd, recorded on a PSP)
 - **`h_NetFreeThreadinfo`** (`sceNet`): `sceNetFreeThreadinfo` (0x50647530)
-  - Limitation: 0 for a live or ended thread and 0x80410104 for an unknown id (recorded); there is no per-thread network state to free
+  - Limitation: 0 for a live or ended thread and 0x80410104 for an unknown id (recorded); the model discards the thread's Inet error record
   - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
   - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetGetLocalEtherAddr`** (`sceNet`): `sceNetGetLocalEtherAddr` (0x0bf0a3ae)
   - Limitation: always 0x80410180, because no ad hoc group and no access point connection ever starts with no network; the address a PSP returns once one has started is not modelled; the answer before sceNetInit is UNMEASURED
   - Evidence: tests/native/hle_thread_selftest.c:test_net_core_without_network
   - Evidence: PSPAutotests tests/net (70e72391, recorded on a PSP): 0x80410180 with the buffer untouched before, during and after sceNetApctlInit (net/adhoc/apctlinit) and before an ad hoc group (net/adhoc/adhocctl, net/adhoc/pdp)
+- **`h_NetGetMallocStat`** (`sceNet`): `sceNetGetMallocStat` (0xcc393e48)
+  - Limitation: NULL returns 0x80410103. The recording gives no exact peak or free size.
+  - Evidence: tests/native/hle_thread_selftest.c:test_inet_sockets
+  - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetBind`** (`sceNet`): `sceNetInetBind` (0x1a33f9ae)
+  - Limitation: Fixed ports on ANY or loopback. Port zero needs a PSP port allocator.
+  - Evidence: tests/native/hle_thread_selftest.c:test_inet_sockets
+  - Evidence: PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/inet/bind.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/inet/reuse.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetClose`** (`sceNet`): `sceNetInetClose` (0x8d7284ea)
+  - Limitation: Frees the descriptor and its port. A bad descriptor sets errno 9.
+  - Evidence: tests/native/hle_thread_selftest.c:test_inet_sockets
+  - Evidence: PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetConnect`** (`sceNet`): `sceNetInetConnect` (0x410b34aa)
+  - Limitation: Only TCP to a closed loopback port. No offline result for an internet host.
+  - Evidence: tests/native/hle_thread_selftest.c:test_inet_sockets
+  - Evidence: PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetGetErrno`** (`sceNet`): `sceNetInetGetErrno` (0xfbabe411)
+  - Limitation: Per guest thread. A short stack returns 0x80410005.
+  - Evidence: tests/native/hle_thread_selftest.c:test_inet_sockets
+  - Evidence: PSPAutotests tests/net/inet/errnothread.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetGetPspError`** (`sceNet`): `sceNetInetGetPspError` (0x8ca3a97e)
+  - Limitation: Fresh thread, success, bad descriptor and short stack only.
+  - Evidence: tests/native/hle_thread_selftest.c:test_inet_sockets
+  - Evidence: PSPAutotests tests/net/inet/errnothread.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP)
 - **`h_NetInetInetAddr`** (`sceNet`): `sceNetInetInetAddr` (0xb75d5b0a)
   - Limitation: the 18 recorded texts and their rule; a part past 32 bits or an unreadable text stops by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
@@ -2531,19 +2576,37 @@ Semantic handler census: **779** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
   - Evidence: PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)
 - **`h_NetInetInetNtop`** (`sceNet`): `sceNetInetInetNtop` (0xd0792666)
-  - Limitation: family 2 only; another family or a buffer that is too small stops by name, because its error is read with sceNetInetGetErrno, which has no handler
+  - Limitation: IPv4 only. Family 0 and short buffers fail with errno 106 and 28. Other families and invalid buffers stop by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
   - Evidence: PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)
 - **`h_NetInetInetPton`** (`sceNet`): `sceNetInetInetPton` (0xe30b8c19)
-  - Limitation: family 2 only; another family stops by name, because its error is read with sceNetInetGetErrno, which has no handler
+  - Limitation: IPv4 only. Families 0 and 23 fail with errno 106. Other families stop by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_offline_utilities
   - Evidence: PSPAutotests tests/net/inet/addr.expected (49ed32cd, recorded on a PSP)
 - **`h_NetInetInit`** (`sceNet`): `sceNetInetInit` (0x17943399)
-  - Limitation: models only Inet lifecycle state after core Net and both COMMON and INET modules are ready; duplicate Init and unmet setup stop by name; guest pool and thread effects beyond core Net are unmeasured, and sockets, access-point control, DNS, and host transport are not enabled
+  - Limitation: models only Inet lifecycle state after core Net and both COMMON and INET modules are ready; duplicate Init and unmet setup stop by name; guest pool and thread effects beyond core Net are unmeasured. Socket descriptors are local to this Inet lifetime
   - Evidence: tests/native/hle_thread_selftest.c:test_net_inet_lifecycle_without_network
   - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/apscan (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): fresh sceNetInetInit returns 0 after utility module and core Net setup
+- **`h_NetInetRecv`** (`sceNet`): `sceNetInetRecv` (0xcda85c99)
+  - Limitation: Unconnected TCP with MSG_DONTWAIT. Other reads need a queue or a wait.
+  - Evidence: tests/native/hle_thread_selftest.c:test_inet_sockets
+  - Evidence: PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetSelect`** (`sceNet`): `sceNetInetSelect` (0x5be8d595)
+  - Limitation: Invalid timeout of 1000000 microseconds. Other calls need readiness and waits.
+  - Evidence: tests/native/hle_thread_selftest.c:test_inet_sockets
+  - Evidence: PSPAutotests tests/net/inet/blocking.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetSend`** (`sceNet`): `sceNetInetSend` (0x7aa671bc)
+  - Limitation: Unconnected TCP or UDP without flags. No data leaves the guest.
+  - Evidence: tests/native/hle_thread_selftest.c:test_inet_sockets
+  - Evidence: PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP)
+- **`h_NetInetSocket`** (`sceNet`): `sceNetInetSocket` (0x8b7b220f)
+  - Limitation: IPv4 TCP and UDP only. Descriptors 1 to 255 stay in guest state.
+  - Evidence: tests/native/hle_thread_selftest.c:test_inet_sockets
+  - Evidence: PSPAutotests tests/net/inet/errors.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/inet/states.expected (49ed32cd, recorded on a PSP)
+  - Evidence: PSPAutotests tests/net/inet/errnothread.expected (49ed32cd, recorded on a PSP)
 - **`h_NetInetTerm`** (`sceNet`): `sceNetInetTerm` (0xa9ed66b9)
-  - Limitation: clears active Inet state before core Net teardown; early or repeated Term and Term while Resolver is active stop by name; LoadExec clears Inet with the process's core Net and module state
+  - Limitation: clears active Inet state before core Net teardown; early or repeated Term and Term with open sockets or active Resolver or Apctl stop by name; LoadExec clears Inet with the process's core Net and module state
   - Evidence: tests/native/hle_thread_selftest.c:test_net_inet_lifecycle_without_network
   - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/apscan (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): active sceNetInetTerm returns 0 before core Net Term and module unload
 - **`h_NetInit`** (`sceNet`): `sceNetInit` (0x39af39a6)
@@ -2609,7 +2672,7 @@ Semantic handler census: **779** handlers across **34** API families, covering *
   - Limitation: PPSSPP-derived, not PSP-measured (#5124): sceIoIoctl 0x04100010, the decrypted size after sceNpDrmEdataSetupKey and the stored size of a plain file
   - Evidence: tests/native/hle_thread_selftest.c:test_npdrm_edata_setup
 - **`h_NpDrmEdataSetupKey`** (`sceNp`): `sceNpDrmEdataSetupKey` (0x08d98894)
-  - Limitation: PPSSPP-derived, not PSP-measured (#5124): decrypts a PSP-EDAT data file in memory from the game's own disc member or a read-only Memory Stick file, with the version key taken from the PGD's MAC_70; a file without the PSP-EDAT magic returns 0 unchanged; an EDAT before sceNpDrmSetLicenseeKey returns 0x80550901; console-bound PGD, an EDAT that wraps no PGD, another source and every damaged header stop by name with 0x80510204
+  - Limitation: PPSSPP-derived, not PSP-measured (#5124): decrypts a PSP-EDAT data file in memory from the game's own disc member or a read-only Memory Stick file, with the version key taken from the PGD's MAC_70; a file without the PSP-EDAT magic returns 0 unchanged; an EDAT before sceNpDrmSetLicenseeKey returns 0x80550901; console-bound PGD without your PSP's Fuse ID, an EDAT that wraps no PGD, another source and every damaged header stop by name with 0x80510204
   - Evidence: tests/native/hle_thread_selftest.c:test_npdrm_edata_setup
   - Evidence: tests/native/test_fuzz_parsers.c:test_fuzz_edata
 - **`h_NpDrmSetLicenseeKey`** (`sceNp`): `sceNpDrmSetLicenseeKey` (0xa1336091)
@@ -3416,6 +3479,7 @@ Semantic handler census: **779** handlers across **34** API families, covering *
 
 #### Controlled Unsupported Dedicated Handlers
 
+- **`h_HttpGetNetworkPspError`** (`sceHttp`): `sceHttpGetNetworkPspError` (0x2255551e)
 - **`h_JpegUnknown`** (`sceJpeg`): `sceJpegDecompressAllImage` (0x0425b986), `sceJpeg_9B36444C` (0x9b36444c)
 - **`h_MpegGetPcmAu`** (`sceMpeg`): `sceMpegGetPcmAu` (0x8c1e027d)
 - **`h_MpegGetUserdataAu`** (`sceMpeg`): `sceMpegGetUserdataAu` (0x01977054)

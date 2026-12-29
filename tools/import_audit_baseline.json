@@ -261,6 +261,12 @@
     "name": "sceWlanGetEtherAddr",
     "status": "partial"
   },
+  "0x0c7ffa5c": {
+    "classification": "dedicated",
+    "handler": "h_NetApctlGetBSSDescIDList",
+    "name": "sceNetApctlGetBSSDescIDList",
+    "status": "partial"
+  },
   "0x0cae832b": {
     "classification": "dedicated",
     "handler": "h_RegCloseCategory",
@@ -538,6 +544,12 @@
     "name": "sceHttpDisableRedirect",
     "status": "partial"
   },
+  "0x1a33f9ae": {
+    "classification": "dedicated",
+    "handler": "h_NetInetBind",
+    "name": "sceNetInetBind",
+    "status": "partial"
+  },
   "0x1b385d8f": {
     "classification": "dedicated",
     "handler": "h_IoLseek32Async",
@@ -703,9 +715,8 @@
   },
   "0x2255551e": {
     "classification": "controlled_unsupported",
-    "handler": "h_ControlledUnsupported",
+    "handler": "h_HttpGetNetworkPspError",
     "name": "sceHttpGetNetworkPspError",
-    "refusal_error": "0x80010086",
     "status": "controlled_unsupported"
   },
   "0x227662d7": {
@@ -1411,6 +1422,12 @@
     "name": "sceNetAdhocMatchingGetPoolMaxAlloc",
     "status": "partial"
   },
+  "0x410b34aa": {
+    "classification": "dedicated",
+    "handler": "h_NetInetConnect",
+    "name": "sceNetInetConnect",
+    "status": "partial"
+  },
   "0x41efade7": {
     "classification": "dedicated",
     "handler": "h_AudioOneshotOutput",
@@ -1880,6 +1897,12 @@
     "classification": "dedicated",
     "handler": "h_AudiocodecInit",
     "name": "sceAudiocodecInit",
+    "status": "partial"
+  },
+  "0x5be8d595": {
+    "classification": "dedicated",
+    "handler": "h_NetInetSelect",
+    "name": "sceNetInetSelect",
     "status": "partial"
   },
   "0x5bf4dd27": {
@@ -2490,6 +2513,12 @@
     "name": "sceNetAdhocPollSocket",
     "status": "partial"
   },
+  "0x7aa671bc": {
+    "classification": "dedicated",
+    "handler": "h_NetInetSend",
+    "name": "sceNetInetSend",
+    "status": "partial"
+  },
   "0x7ac0321a": {
     "classification": "dedicated",
     "handler": "h_MpegBaseYCrCbCopy",
@@ -2822,6 +2851,12 @@
     "name": "sceHttpSetConnectTimeOut",
     "status": "partial"
   },
+  "0x8b7b220f": {
+    "classification": "dedicated",
+    "handler": "h_NetInetSocket",
+    "name": "sceNetInetSocket",
+    "status": "partial"
+  },
   "0x8bea2b3e": {
     "classification": "dedicated",
     "handler": "h_NetAdhocPtpRecv",
@@ -2846,6 +2881,18 @@
     "name": "sceImposeGetBatteryIconStatus",
     "refusal_error": "0x80010086",
     "status": "controlled_unsupported"
+  },
+  "0x8ca3a97e": {
+    "classification": "dedicated",
+    "handler": "h_NetInetGetPspError",
+    "name": "sceNetInetGetPspError",
+    "status": "partial"
+  },
+  "0x8d7284ea": {
+    "classification": "dedicated",
+    "handler": "h_NetInetClose",
+    "name": "sceNetInetClose",
+    "status": "partial"
   },
   "0x8daff657": {
     "classification": "dedicated",
@@ -3039,6 +3086,12 @@
     "classification": "dedicated",
     "handler": "h_AudioChangeChannelConfig",
     "name": "sceAudioChangeChannelConfig",
+    "status": "partial"
+  },
+  "0x96beb231": {
+    "classification": "dedicated",
+    "handler": "h_NetApctlGetBSSDescEntry",
+    "name": "sceNetApctlGetBSSDescEntry",
     "status": "partial"
   },
   "0x977de386": {
@@ -3616,6 +3669,12 @@
     "name": "sceAtracGetOutputChannel",
     "status": "partial"
   },
+  "0xb3cf6849": {
+    "classification": "dedicated",
+    "handler": "h_NetApctlScan",
+    "name": "sceNetApctlScan",
+    "status": "partial"
+  },
   "0xb3edd0ec": {
     "classification": "dedicated",
     "handler": "h_NetApctlTerm",
@@ -4085,11 +4144,10 @@
     "status": "partial"
   },
   "0xcc393e48": {
-    "classification": "controlled_unsupported",
-    "handler": "h_ControlledUnsupported",
+    "classification": "dedicated",
+    "handler": "h_NetGetMallocStat",
     "name": "sceNetGetMallocStat",
-    "refusal_error": "0x80010086",
-    "status": "controlled_unsupported"
+    "status": "partial"
   },
   "0xccbd167a": {
     "classification": "dedicated",
@@ -4101,6 +4159,12 @@
     "classification": "dedicated",
     "handler": "h_CancelEventFlag",
     "name": "sceKernelCancelEventFlag",
+    "status": "partial"
+  },
+  "0xcda85c99": {
+    "classification": "dedicated",
+    "handler": "h_NetInetRecv",
+    "name": "sceNetInetRecv",
     "status": "partial"
   },
   "0xcdc3aa41": {
@@ -5035,6 +5099,12 @@
     "classification": "dedicated",
     "handler": "h_EnableSubIntr",
     "name": "sceKernelEnableSubIntr",
+    "status": "partial"
+  },
+  "0xfbabe411": {
+    "classification": "dedicated",
+    "handler": "h_NetInetGetErrno",
+    "name": "sceNetInetGetErrno",
     "status": "partial"
   },
   "0xfbfa697d": {

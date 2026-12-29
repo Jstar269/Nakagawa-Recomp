@@ -19,6 +19,16 @@
 #define NK_TITLE_MAX_MODULES 256
 #define NK_TITLE_MAX_LOOSE_CONTENT_ROOTS 16
 #define NK_TITLE_MAX_LOOSE_CONTENT_EXCLUDES 2
+#define NK_TITLE_MAX_TWEAKS 8
+#define NK_TWEAK_ID_CAP 16
+#define NK_TWEAK_RESERVED "af", "text", "readout", "notice", "wide", "smooth", "sas", "tess", "twin", "tier", "stick", "load", "depth", "ssaa", "peak", "glyphs", "cull", "mips", "texpack", "pad", "shadow", "texscale", "smart2d", "files", "captions", "lines", "wideshape", "tweaks"
+
+typedef struct {
+    char id[NK_TWEAK_ID_CAP];
+    char title[49];
+    char description[161];
+} NkTitleTweak;
+
 #define NK_TITLE_CATALOG_DIGEST "b6941c3e4d91c51a"
 
 typedef enum {
@@ -67,6 +77,8 @@ typedef struct {
     const NkModuleDefinition *modules;
     int module_count;
     uint8_t analog_dead_zone_counts;    /* input.analog_dead_zone.counts (square): the left-stick dead zone the title ignores, in its centred counts; 0: none declared */
+    int tweak_count;
+    NkTitleTweak tweaks[NK_TITLE_MAX_TWEAKS];
 } NkTitleEntry;
 
 /* An owned title snapshot remains valid across overlay reloads until released. */
