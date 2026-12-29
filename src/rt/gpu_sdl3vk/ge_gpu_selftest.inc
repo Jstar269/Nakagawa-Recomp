@@ -2397,6 +2397,174 @@ static void coherence_sprite_list(const SprCell *cells, int ncells, int y0, uint
 static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, const uint32_t *fb, uint32_t stride,
                                   uint32_t *dev, int ok);
 
+/* #6175. Red counts draws (ONE + ONE), green marks the first sprite. Check the
+ * silhouette alone so a crack or a second hit on any internal edge fails.
+ * PSP-GE-FAMILY-003 (docs/HARDWARE_ORACLE.md) supplies the 1x sprite rule.
+ * Above 1x these are tests of the host rasteriser's top-left rule. */
+enum { SEAM_WALL_3D, SEAM_WALL, SEAM_FAN, SEAM_GRID, SEAM_GRID_3, SEAM_GRID_45,
+       SEAM_GRID_3D, SEAM_RING, SEAM_RECT, SEAM_PAIR, SEAM_THIN, SEAM_COUNT };
+
+static GeVtx seam_vertex(float x, float y, float rw) {
+    return (GeVtx){ .x = x, .y = y, .rw = rw, .r = 1, .a = 255 };
+}
+
+static int seam_inside(const GeVtx *rim, int n, double x, double y) {
+    int inside = 0;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        const GeVtx *a = &rim[j], *b = &rim[i];
+        if ((a->y > y) != (b->y > y) && x < a->x + (y - a->y) * (b->x - a->x) / (b->y - a->y))
+            inside ^= 1;
+    }
+    return inside;
+}
+
+static int seam_mesh(int shape, GeVtx *rim, int *n) {
+    if (shape <= SEAM_WALL) {
+        const int persp = shape == SEAM_WALL_3D;
+        GeVtx a = seam_vertex(10.3f, 5.1f, persp ? 0.5f : 1), b = a;
+        GeVtx c = seam_vertex(40.6f, 12.4f, persp ? 0.25f : 1), d = c;
+        b.y = 50.7f; d.y = 44.2f;
+        rim[0] = a; rim[1] = b; rim[2] = d; rim[3] = c; *n = 4;
+        return hook_tri(&a, &b, &c, persp) && hook_tri(&c, &b, &d, persp);
+    }
+    if (shape == SEAM_FAN) {
+        const GeVtx centre = seam_vertex(30.3125f, 31.6875f, 1);
+        rim[0] = seam_vertex(centre.x, 6.125f, 1);
+        rim[1] = seam_vertex(54.375f, centre.y, 1);
+        rim[2] = seam_vertex(41.875f, 56.25f, 1);
+        rim[3] = seam_vertex(5.625f, 39.75f, 1);
+        rim[4] = seam_vertex(9.125f, 10.875f, 1);
+        *n = 5;
+        for (int i = 0; i < *n; i++)
+            if (!hook_tri(&centre, &rim[i], &rim[(i + 1) % *n], 0)) return 0;
+        return 1;
+    }
+    const int persp = shape == SEAM_GRID_3D;
+    const double angle = (shape == SEAM_GRID_3 ? 3 : shape == SEAM_GRID_45 ? 45 : 0) * (3.141592653589793 / 180);
+    const double cs = cos(angle), sn = sin(angle);
+    GeVtx v[9][9];
+    for (int j = 0; j <= 8; j++) for (int i = 0; i <= 8; i++) {
+        const double x = (i - 4) * 5, y = (j - 4) * 5;
+        const double rw = persp ? 1 / (1.5 + x / 64) : 1;
+        v[j][i] = seam_vertex((float)round((32.3125 + (x * cs - y * sn) * rw) * 16) / 16,
+                              (float)round((32.6875 + (x * sn + y * cs) * rw) * 16) / 16, (float)rw);
+    }
+    *n = 32;
+    for (int i = 0; i < 8; i++) {
+        rim[i] = v[0][i]; rim[8 + i] = v[i][8]; rim[16 + i] = v[8][8 - i]; rim[24 + i] = v[8 - i][0];
+        for (int j = 0; j < 8; j++)
+            if (!hook_tri(&v[j][i], &v[j + 1][i], &v[j][i + 1], persp) ||
+                !hook_tri(&v[j][i + 1], &v[j + 1][i], &v[j + 1][i + 1], persp)) return 0;
+    }
+    return 1;
+}
+
+static int seam_sprite(int shape, int order, GeVtx *rim, int *n) {
+    GeVtx s[4] = { seam_vertex(16.625f, 16.625f, 1), seam_vertex(24.5f, 16.625f, 1),
+                   seam_vertex(24.5f, 24.5f, 1), seam_vertex(16.625f, 24.5f, 1) };
+    if (shape != SEAM_RING) {
+        s[0].x = s[3].x = 17;
+        s[0].y = s[1].y = 17; s[2].y = s[3].y = 24;
+    }
+    GeVtx right = s[1];
+    if (shape == SEAM_THIN) s[1].x = s[2].x = 24.4375f;
+    GeVtx a = s[0], b = s[2];
+    a.g = b.g = 1;
+    if (!order && !hook_sprite(&a, &b, 0)) return 0;
+    *n = 4;
+    if (shape != SEAM_RING) {
+        rim[0] = s[0]; rim[1] = seam_vertex(32, a.y, 1);
+        rim[2] = seam_vertex(32, b.y, 1); rim[3] = s[3];
+        /* A second sprite owns pixel 24 (#5937), even with a strip from
+         * 24 7/16 to 24 8/16 between them. No sample hits it at 1x to 4x. */
+        if (shape >= SEAM_PAIR && order && !hook_sprite(&right, &rim[2], 0)) return 0;
+        if (shape != SEAM_PAIR) {
+            GeVtx c = shape == SEAM_THIN ? right : rim[1], d = c;
+            d.y = b.y;
+            if (!hook_tri(&s[1], &s[2], &c, 0) || !hook_tri(&c, &s[2], &d, 0)) return 0;
+        }
+        if (shape >= SEAM_PAIR && !order && !hook_sprite(&right, &rim[2], 0)) return 0;
+    } else {
+        /* Tile the ring. The four sides meet along diagonals at the corners. */
+        rim[0] = seam_vertex(8, 8, 1); rim[1] = seam_vertex(32, 8, 1);
+        rim[2] = seam_vertex(32, 32, 1); rim[3] = seam_vertex(8, 32, 1);
+        for (int i = 0; i < 4; i++) {
+            const int j = (i + 1) % 4;
+            if (!hook_tri(&s[i], &s[j], &rim[i], 0) || !hook_tri(&rim[i], &s[j], &rim[j], 0)) return 0;
+        }
+    }
+    return !order || hook_sprite(&b, &a, 0);
+}
+
+static int seam_picture(uint32_t *dev, uint32_t base, size_t bytes, int shape, int order, float scale) {
+    static const char *const names[SEAM_COUNT] = {
+        "wall-projected", "wall-through", "fan", "grid-0", "grid-3", "grid-45", "grid-projected",
+        "sprite-triangle", "sprite-rect", "sprite-pair", "sprite-thin"
+    };
+    coherence_reset_targets();
+    memset(SR_HOST(base), 0, bytes);
+    sr_gpu_vram_dirty(base, (uint32_t)bytes);
+    GeVtx rim[32];
+    int n = 0;
+    if (shape < SEAM_RING) {
+        if (!seam_mesh(shape, rim, &n)) return 0;
+    } else if (!seam_sprite(shape, order, rim, &n)) return 0;
+    for (int i = 0; i < n; i++) {
+        rim[i].x = scale * ge_corner_snap(rim[i].x, rim[i].rw);
+        rim[i].y = scale * ge_corner_snap(rim[i].y, rim[i].rw);
+    }
+    /* Render scales are integers. Exercise 2.5x before the 2x viewport. */
+    if (scale != s_scale) {
+        if (s_nverts != 30) return 0;
+        for (uint32_t i = 0; i < s_nverts; i++) {
+            s_vcpu[i].x *= scale / s_scale;
+            s_vcpu[i].y *= scale / s_scale;
+        }
+    }
+    if (!s_cur || !submit_pending() ||
+        !coherence_read_device(s_cur->img, VK_IMAGE_ASPECT_COLOR_BIT, &s_cur->layout,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 4u, dev)) return 0;
+    int bad = 0, holes = 0, overlaps = 0;
+    for (int y = 0; y < 64 * scale; y++) for (int x = 0; x < 64 * scale; x++) {
+        const double px = (x + 0.5) / scale, py = (y + 0.5) / scale;
+        const int sprite = shape == SEAM_RING ? px >= 16.625 && px < 24.5 && py >= 16.625 && py < 24.5
+                         : shape >= SEAM_RECT && px >= 17 && px < (shape >= SEAM_PAIR ? 24 : 24.5) &&
+                           py >= 17 && py < 24;
+        const int hit = seam_inside(rim, n, x + 0.5, y + 0.5);
+        const uint32_t got = dev[(size_t)y * SCL_W + x];
+        holes += hit && !(got & 255u);
+        overlaps += (got & 255u) > 1u;
+        if (((got & 255u) != (unsigned)hit || ((got >> 8) & 255u) != (unsigned)sprite) && !bad++)
+            fprintf(stderr, "gpu coherence selftest [%s]: scale=%g order=%d (%d,%d) draws=%u sprite=%u want %d/%d\n",
+                    names[shape], scale, order, x, y, got & 255u, (got >> 8) & 255u, hit, sprite);
+    }
+    printf("gpu coherence selftest: %s %-22s scale=%g order=%d bad=%d holes=%d overlaps=%d\n",
+           bad ? "FAIL" : "PASS", names[shape], scale, order, bad, holes, overlaps);
+    return !bad;
+}
+
+static int seam_pictures(uint32_t base, size_t bytes) {
+    uint32_t *dev = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);
+    if (!dev) return 0;
+    const GeState saved = *s_ge;
+    s_ge->blend_enable = 1;
+    s_ge->blend_mode = 0xaau;
+    s_ge->blend_fixa = s_ge->blend_fixb = 0xffffffu;
+    s_ge->ztest_enable = 0;
+    s_ge->zwrite_disable = 1;
+    ge_state_note_external_write();
+    int bad = 0;
+    for (int shape = 0; shape < SEAM_COUNT; shape++)
+        for (int order = 0; order <= (shape >= SEAM_RING); order++) {
+            if (!seam_picture(dev, base, bytes, shape, order, (float)s_scale)) bad++;
+            if (s_scale == 2 && shape == SEAM_RING && !seam_picture(dev, base, bytes, shape, order, 2.5f)) bad++;
+        }
+    *s_ge = saved;
+    ge_state_note_external_write();
+    free(dev);
+    return !bad;
+}
+
 static int coherence_run_sprite_scaled(void) {
     const uint32_t fba = 0x00160000u, base = 0x04000000u | fba, stride = 512u;
     const size_t bytes = (size_t)stride * FB_H * 4u;
@@ -2460,9 +2628,10 @@ static int coherence_run_sprite_scaled(void) {
                 fprintf(stderr, "gpu coherence selftest [sprite-scaled/untextured/ge.c]: scale=%d pixel (%u,%u) read back "
                         "%06x, want %06x\n", s_scale, x, y, got, want);
         }
+    const int seams = seam_pictures(base, bytes);
     coherence_reset_targets();
     if (bad) fprintf(stderr, "gpu coherence selftest [sprite-scaled]: %d pixel(s) differ from ge.c\n", bad);
-    return !bad;
+    return !bad && seams;
 }
 
 static void coherence_sprite_list(const SprCell *cells, int ncells, int y0, uint32_t fba, uint32_t stride) {
