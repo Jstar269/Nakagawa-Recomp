@@ -529,7 +529,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_atrac_first_piece_too_short_5930",
             "tests/native/hle_thread_selftest.c:test_atrac_stream_ring_wrap",
         ],
-        "limitation": "a refused track keeps no id; tracks other than RIFF ATRAC3 and ATRAC3+ are refused; fewer than 44 bytes answer 0x80630011, as measured for ATRAC3 (#6158)",
+        "limitation": "a refused track keeps no id; tracks other than RIFF ATRAC3 and ATRAC3+ are refused; fewer than 44 bytes answer 0x80630011 for ATRAC3 (maintainer report, boot 462, #6158)",
     },
     "h_AtracSetHalfwayBuffer": {
         "status": "partial",
@@ -546,7 +546,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_atrac_first_piece_too_short_5930",
             "tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379",
         ],
-        "limitation": "six recorded halfway sizes give the recorded frames on the project's own track of the same shape; fewer than 44 bytes answer 0x80630011, as measured for ATRAC3 (#6158); the buffer's completion and its other refusals are source-tested",
+        "limitation": "six recorded halfway sizes give the recorded frames on the project's own track of the same shape; fewer than 44 bytes answer 0x80630011 for ATRAC3 (maintainer report, boot 462, #6158); the buffer's completion and its other refusals are source-tested",
     },
     "h_AtracSetMOutData": {
         "status": "partial",
@@ -710,7 +710,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_atrac_loop_end_follows_loop_num",
             "tests/native/hle_thread_selftest.c:test_atrac_set_loop_num_bad_id",
         ],
-        "limitation": "the count drives the loop, an unused id answers 0x80630005 and a track with no loop 0x80630021, as recorded and measured; so does a track that has ended, measured for a whole ATRAC3 track (#6158) and inferred for streams and ATRAC3+",
+        "limitation": "the count drives the loop, an unused id answers 0x80630005 and a track with no loop 0x80630021, as recorded and measured. A looped track that has ended also answers 0x80630021 (maintainer report, boot 462, whole ATRAC3 track, count 1, #6158). This last answer is inferred for streams, ATRAC3+ and other counts",
     },
     "h_AtracGetContextAddress": {
         "status": "partial",
@@ -2203,7 +2203,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_npdrm_edata_setup",
             "tests/native/test_fuzz_parsers.c:test_fuzz_edata",
         ],
-        "limitation": "PPSSPP-derived, not PSP-measured (#5124): decrypts a PSP-EDAT data file in memory from the game's own disc member or a read-only Memory Stick file, with the version key taken from the PGD's MAC_70; a file without the PSP-EDAT magic returns 0 unchanged; an EDAT before sceNpDrmSetLicenseeKey returns 0x80550901; console-bound PGD, an EDAT that wraps no PGD, another source and every damaged header stop by name with 0x80510204",
+        "limitation": "PPSSPP-derived, not PSP-measured (#5124): decrypts a PSP-EDAT data file in memory from the game's own disc member or a read-only Memory Stick file, with the version key taken from the PGD's MAC_70; a file without the PSP-EDAT magic returns 0 unchanged; an EDAT before sceNpDrmSetLicenseeKey returns 0x80550901; console-bound PGD without your PSP's Fuse ID, an EDAT that wraps no PGD, another source and every damaged header stop by name with 0x80510204",
     },
     "h_NpDrmEdataGetDataSize": {
         "status": "partial",

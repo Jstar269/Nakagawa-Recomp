@@ -4430,7 +4430,7 @@ def _vfpu_rotation_effect(addr, w, options, delay_branch_pc):
         lines.append(f"_d[{sine_lane}]=_si;")
     # With the angle in a destination register, the PSP writes the sine and zero lanes first and
     # takes the cosine of what that register then holds (pspautotests 49ed32cd
-    # tests/cpu/vfpu/vrot.expected, recorded on a PSP, all 32 immediates at .p/.t/.q).
+    # tests/cpu/vfpu/vrot.expected, all 32 immediates at .p/.t/.q). INFERRED for .s.
     if ((vd >> 2) & 7) == ((vs >> 2) & 7):
         dnames=vreg_names(vd,n)
         if vs in dnames:

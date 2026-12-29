@@ -5531,10 +5531,11 @@ S, T and D are the words `vpfxs`, `vpfxt` and `vpfxd` leave pending.
 | `vdot`, `vhdp`, `vfad`, `vavg` | A constant pair in a lane past the width joins the sum; `vfad` and `vavg` keep T's abs bits and take D | `prefix_lanes`, `prefix_consume` |
 | `vuc2i.s`, `vc2i.s`, `vus2i`, `vs2i`, `vh2f`, `vf2h` | S acts on the raw word, T changes nothing, D saturates each result word as a float | `prefix_unpack`, `prefix_consume` |
 
-Three rules without a prefix come from the same files. `vrot` with the angle in a destination register writes the
-sine and zero lanes first and takes the cosine of what that register then holds (`vrot`). `vcrsp.t` whose
-destination overlaps S writes z, then y, then x, each reading S as it is by then (`overlap_vcrsp`). A product
-below the smallest normal is a zero of its sign even where rounding would reach the smallest normal (`fcr31`).
+Three rules without a prefix come from the same files. With the angle in a destination register, `vrot.p`, `vrot.t`
+and `vrot.q` write the sine and zero lanes first and take the cosine of what that register then holds (`vrot`).
+This order is inferred for `.s`. When the destination of `vcrsp.t` overlaps S, it writes z, then y, then x, each
+reading S as it is by then (`overlap_vcrsp`). A product below the smallest normal is a zero of its sign even where
+rounding would reach the smallest normal (`fcr31`).
 
 `PSP-VFPU-PREFIX-002` (69 forms, most at `.q`) and `PSP-VFPU-PREFIX-003` (64 more, the pair, triple and matrix
 widths) fix the rules of the other forms; `check_vfpu_prefix_forms_measured` holds their rows as digests. What no row
@@ -6086,9 +6087,10 @@ once.
 An earlier launch of case 189 (boot 276, `5ee0e15bb`) found two faults in the probe. A utility dialog draws only on
 top of a frame the program scans out, and standalone PSPLink scans none out, so the dialog ran behind a black screen
 where nobody could dismiss it. The probe then called ShutdownStart while the dialog was RUNNING. That call never
-returned, and the console left USB and powered itself off. This tree's probe no longer makes that call. It does not
-draw the frame yet, because the code of `52732dfa8` waits for the GE without a bound; the gamedata install case (191)
-needs that frame before it can run.
+returned, and the console left USB and powered itself off. The attended cases (189–191) now skip ShutdownStart
+while RUNNING. Cases 161 and 166 still make that call if they reach a running netconf dialog.
+The attended probe does not draw the frame yet, because the code of `52732dfa8` waits for the GE without a bound.
+The gamedata install case (191) needs that frame before it can run.
 
 ### PSP-HLE-SAVEDATA-NODATA-001 capture 2026-11-10
 
