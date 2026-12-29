@@ -876,8 +876,8 @@ def compute_effective_timeout(
 
     Scripted wait events parse as:
       - WAIT_MS=<duration_ms>: waits at least that long, and until a build check, a player
-        count or a folder's size that is on its way has come. Use it before a key or a look at
-        the page that needs their result.
+        count or a folder's size that is on its way has come and no copy of saves and no removal
+        runs. Use it before a key, the end or a look at the page that needs their result.
       - WAIT_ONLY_MS=<duration_ms>: waits that long and no longer. Use it for a step that must
         come while such work runs, or before something that time ends (a hold, an animation).
       - WAIT_VIEW=<view_mask>,<timeout_ms>: waits up to timeout_ms for view match.
@@ -7122,7 +7122,7 @@ class NativePlayerUiTests(unittest.TestCase):
         for key in ("KEY_RETURN", "KEY_ESCAPE", "PAD_EAST"):
             with self.subTest(key=key):
                 started = time.monotonic()
-                run = self.bring_in_run(60000, "WAIT_MS=300", key, "WAIT_MS=600")
+                run = self.bring_in_run(60000, "WAIT_ONLY_MS=300", key, "WAIT_MS=600")
                 self.assertLess(time.monotonic() - started, 40.0)
                 self.assertIn("SAVES_BRING_IN BRING_IN_STOPPED: Canceled. Nothing was changed.",
                               str(run["stderr"]))
@@ -7135,7 +7135,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_closing_during_the_copy_of_an_older_save_leaves_nothing_of_it(self) -> None:
         """Closing stops the copy at its next block instead of waiting for its end."""
         started = time.monotonic()
-        run = self.bring_in_run(60000, "WAIT_MS=300")
+        run = self.bring_in_run(60000, "WAIT_ONLY_MS=300")
         self.assertLess(time.monotonic() - started, 40.0)
         self.assertIn("SAVES_BRING_IN BRING_IN_STOPPED", str(run["stderr"]))
         self.assertNotIn("Closing without waiting for the copy", str(run["stderr"]))
@@ -7387,8 +7387,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_cancel_back_and_closing_stop_the_work_on_the_saves(self) -> None:
         for kind in ("back up", "restore", "add"):
-            for events in (("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=600"),
-                           ("WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=600"), ("WAIT_MS=300",)):
+            for events in (("WAIT_ONLY_MS=300", "KEY_RETURN", "WAIT_MS=600"),
+                           ("WAIT_ONLY_MS=300", "KEY_ESCAPE", "WAIT_MS=600"), ("WAIT_ONLY_MS=300",)):
                 with self.subTest(kind=kind, events=events):
                     started = time.monotonic()
                     run = self.saves_work_run(kind, 60000, *events)
@@ -7406,7 +7406,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_closing_lets_go_of_the_picked_folder_after_the_copy_has_ended(self) -> None:
         """Android deletes its copy of the picked folder once the launcher lets go of it. Failing before:
         a quit let go first and told the copy to stop afterwards, which could add what was left."""
-        stdout = str(self.saves_work_run("add", 60000, "WAIT_MS=300", "QUIT")["stdout"])
+        stdout = str(self.saves_work_run("add", 60000, "WAIT_ONLY_MS=300", "QUIT")["stdout"])
         copying = stdout.partition("[PLAYER_UI_TEST] saves copying")[2]
         self.assertIn("[PLAYER_UI_TEST] save_folder released copying=0", copying)
         self.assertNotIn("save_folder released copying=1", copying)
@@ -16062,6 +16062,19 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert named is not None, run["stderr"]
                 self.assertIn(late, named[1].split(","))
                 self.assertNotIn("wait_ms result=PASS", str(run["stdout"]))
+
+    def test_wait_ms_also_waits_for_a_copy_of_saves_and_a_removal(self) -> None:
+        """#6269: a script that ended while a save was copied or a game removed closed the launcher,
+        and closing stops that work. The wait lasts until it is done, on a slow drive too."""
+        saves = self.saves_work_run("add", 1500, "WAIT_MS=100")["save_fixture"]
+        assert isinstance(saves, dict)
+        self.assertEqual(saves.get("TEST00005/PSP/SAVEDATA/TEST00005_NEW/DATA.BIN"), b"picked save")
+        frames = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=100"),
+            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "1500"})["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(int(frames[-1]["games"]), int(frames[0]["games"]) - 1)
 
     def test_wait_package_failure_fails_on_timeout_and_refuses_bad_steps(self) -> None:
         """WAIT_PACKAGE_FAILURE is a ceiling like every other wait: a count that never comes

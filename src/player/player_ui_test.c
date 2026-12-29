@@ -622,9 +622,9 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_BUILD_DISC;
         return 1;
     }
-    /* WAIT_MS=<ms>: at least that long, and until the launcher's work that started by itself has
-       caught up (player_ui_test_wait_ms_late). WAIT_ONLY_MS=<ms>: that long and no longer. It is
-       for a step that must come while such work runs, or before something that time ends. */
+    /* WAIT_MS=<ms>: at least that long, and until the launcher's own work has caught up
+       (player_ui_test_wait_ms_late). WAIT_ONLY_MS=<ms>: that long and no longer. It is for a step
+       that must come while such work runs, or before something that time ends. */
     const bool only_time = strncmp(token, "WAIT_ONLY_MS=", 13) == 0;
     if (only_time || strncmp(token, "WAIT_MS=", 8) == 0) {
         uint64_t duration = 0;
@@ -2738,11 +2738,14 @@ static uint64_t player_ui_test_late_limit_ms(void) {
 
 /* What a WAIT_MS whose time is over still waits for: PLAYER_UI_TEST_LATE_* bits, or 0. On a busy
    computer the time alone does not mean that the launcher has caught up: a build check, a size or a
-   player count can still be on its way. */
+   player count can still be on its way. A copy of saves or a removal can still run too, and a script
+   that ends then closes the launcher, which stops it. */
 enum {
     PLAYER_UI_TEST_LATE_BUILD_CHECK = 1u,
     PLAYER_UI_TEST_LATE_PLAYER_COUNT = 2u,
-    PLAYER_UI_TEST_LATE_SIZE = 4u
+    PLAYER_UI_TEST_LATE_SIZE = 4u,
+    PLAYER_UI_TEST_LATE_SAVES = 8u,
+    PLAYER_UI_TEST_LATE_REMOVAL = 16u
 };
 static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerApp *app) {
     unsigned late = 0;
@@ -2750,6 +2753,8 @@ static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerA
     if (t->player_count_runs) late |= PLAYER_UI_TEST_LATE_PLAYER_COUNT;
     if (app->active_view == VIEW_BUILD_CACHE &&
         (app->build_storage_measuring || app->cover_storage_measuring)) late |= PLAYER_UI_TEST_LATE_SIZE;
+    if (player_ui_nk_saves_job_runs(g_ui_test_next_ui)) late |= PLAYER_UI_TEST_LATE_SAVES;
+    if (player_app_removal_running(app)) late |= PLAYER_UI_TEST_LATE_REMOVAL;
     return late;
 }
 
@@ -3054,10 +3059,12 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             printf("[PLAYER_UI_TEST] wait_ms result=PASS\n");
             t->waiting_for_time = false;
         } else if (late && ui_test_now >= t->wait_deadline + player_ui_test_late_limit_ms()) {
-            fprintf(stderr, "[PLAYER_UI_TEST] wait_ms result=FAIL late=%s%s%s frame=%d\n",
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_ms result=FAIL late=%s%s%s%s%s frame=%d\n",
                     late & PLAYER_UI_TEST_LATE_BUILD_CHECK ? "build_check," : "",
                     late & PLAYER_UI_TEST_LATE_PLAYER_COUNT ? "player_count," : "",
-                    late & PLAYER_UI_TEST_LATE_SIZE ? "size," : "", t->frame);
+                    late & PLAYER_UI_TEST_LATE_SIZE ? "size," : "",
+                    late & PLAYER_UI_TEST_LATE_SAVES ? "saves," : "",
+                    late & PLAYER_UI_TEST_LATE_REMOVAL ? "removal," : "", t->frame);
             t->failed = true;
             t->quit_queued = true;
             *running = false;
