@@ -1549,7 +1549,7 @@ class CompilerCompareTests(unittest.TestCase):
 
 
 class RuntimeWorkloadRunnerTests(unittest.TestCase):
-    def _run_with_matrix(self, matrix: dict[str, Any] | None, captured: list[dict[str, Any]]):
+    def _run_with_matrix(self, matrix: dict[str, Any] | None, captured: list[dict[str, Any]], status: int = 0):
         def fake_run(command: list[str], *, env: dict[str, str], **_kwargs):
             output_dir = Path(command[command.index("--output") + 1])
             captured.append({
@@ -1561,7 +1561,7 @@ class RuntimeWorkloadRunnerTests(unittest.TestCase):
             if matrix is not None:
                 output_dir.mkdir(parents=True, exist_ok=True)
                 (output_dir / "benchmark.json").write_text(json.dumps(matrix), encoding="utf-8")
-            return compiler_compare.Outcome(0, "fake runner output\n", 0.1)
+            return compiler_compare.Outcome(status, "fake runner output\n", 0.1)
 
         return fake_run
 
@@ -1625,6 +1625,23 @@ class RuntimeWorkloadRunnerTests(unittest.TestCase):
         self.assertEqual(result["status"], compiler_compare.GATE_FAIL)
         self.assertIn("benchmark report absent", result["detail"])
         self.assertEqual(result["workloads"], [])
+
+    def test_an_incomplete_benchmark_run_is_no_measurement(self) -> None:
+        """A run that ended with an error, one without a workload, and one with too few samples."""
+        without = self._matrix()
+        del without["runs"][1]
+        short = self._matrix()
+        short["runs"][0]["samples"] = short["runs"][0]["samples"][:2]
+        for matrix, status, reason in (
+                (self._matrix(), 1, "incomplete workload matrix or runner exit 1"),
+                (without, 0, "incomplete workload matrix or runner exit 0"),
+                (short, 0, f"{short['runs'][0]['name']}: incomplete runtime samples")):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as temp, \
+                    mock.patch.object(compiler_compare, "_run", self._run_with_matrix(matrix, [], status)):
+                result = compiler_compare._workload_measurements(
+                    "gcc", "make", sys.executable, {"CFLAGS": "-O0", "LDFLAGS": "-lm"},
+                    Path(temp) / "perf", Path(temp) / "perf-build", env={"PATH": "fake"})
+                self.assertEqual((result["status"], result["detail"]), (compiler_compare.GATE_FAIL, reason))
 
 
 class WorkloadRuntimeTests(unittest.TestCase):
@@ -1728,18 +1745,19 @@ int main(void) {
 }
 """.replace("INPUT", json.dumps(json.dumps(summary()))), encoding="utf-8")
             recipe = root / "Makefile"
+            # Make runs these lines in sh, or in cmd where Windows has no sh.
             recipe.write_text(
                 'audio-selftest:\n'
                 '\t@echo gcc >> "$(BUILD_DIR)/calls"\n'
                 '\t@"$(PYTHON)" -c "sum(range(30000000))"\n'
                 '\tgcc "$(BUILD_DIR)/../child.c" -o "$(BUILD_DIR)/audio_selftest"\n'
-                '\tcd "$(BUILD_DIR)" && ./audio_selftest\n', encoding="utf-8")
+                '\tcd "$(BUILD_DIR)" && "./audio_selftest"\n', encoding="utf-8")
             with mock.patch.object(bench, "WORKLOADS", (("audio", ("audio-selftest",)),)), \
                     contextlib.redirect_stdout(io.StringIO()):
                 status = bench.main(["--make", make, "--make-arg=-f" + recipe.as_posix(),
                                      "--output", temp, "--build-prefix", temp, "--runtime-repeats", "3"])
             self.assertEqual(status, 0)
-            self.assertEqual((build / "calls").read_text().splitlines(), ["gcc"])
+            self.assertEqual((build / "calls").read_text().split(), ["gcc"])
             row = json.loads((root / "benchmark.json").read_text())["runs"][0]
             self.assertEqual(len(row["samples"]), 3)
             for sample in row["samples"]:
