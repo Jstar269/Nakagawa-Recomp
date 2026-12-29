@@ -177,12 +177,20 @@ typedef struct {
     uint32_t listed; /* its place in the datafile, so a repeated SHA-1 keeps the first */
 } NkDiscDatRom;
 
+/* Games with a readable ROM, in file order before the SHA-1 sort. */
+typedef struct {
+    uint32_t name_offset;
+    char category[64];
+} NkDiscDatGame;
+
 /* The parts of one datafile verification uses. roms is sorted by SHA-1 and
    serials (nine-character disc IDs, "TEST71002") are sorted, both for binary
    search. Free with nk_disc_dat_free. */
 typedef struct {
     NkDiscDatRom *roms;
     size_t rom_count;
+    NkDiscDatGame *rows;
+    size_t row_count;
     char (*serials)[10];
     size_t serial_count;
     char *names;

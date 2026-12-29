@@ -399,6 +399,7 @@ static int serial_compare(const void *a, const void *b) {
 void nk_disc_dat_free(NkDiscDat *dat) {
     if (!dat) return;
     free(dat->roms);
+    free(dat->rows);
     free(dat->serials);
     free(dat->names);
     memset(dat, 0, sizeof(*dat));
@@ -672,6 +673,7 @@ typedef enum {
     KIND_VERSION,
     KIND_DATE,
     KIND_SERIAL,
+    KIND_CATEGORY,
     KIND_ROM
 } DatKind;
 
@@ -703,6 +705,8 @@ static bool dat_scan(DatScan *s, NkDiscDat *out, NkDiscExpandStatus *status) {
     char ids[NK_DISC_DAT_MAX_GAME_SERIALS + 1u][10];
     size_t id_count = 0;
     size_t rom_capacity = 0, serial_capacity = 0, names_capacity = 0;
+    size_t row_capacity = 0, first_rom = 0;
+    char category[64] = "";
     char current_game_name[NK_DISC_DAT_MAX_GAME_NAME + 1] = "";
     uint32_t current_game_offset = 0u;
     bool current_game_pushed = false;
@@ -877,6 +881,8 @@ static bool dat_scan(DatScan *s, NkDiscDat *out, NkDiscExpandStatus *status) {
                 kind = KIND_GAME;
                 game_seen = true;
                 game_serial = false;
+                first_rom = out->rom_count;
+                category[0] = '\0';
                 id_count = 0;
                 current_game_name[0] = '\0';
                 current_game_offset = 0u;
@@ -893,6 +899,8 @@ static bool dat_scan(DatScan *s, NkDiscDat *out, NkDiscExpandStatus *status) {
                 size_t field = (size_t)(kind - KIND_NAME);
                 if (header_fields[field]) return scan_fail_at(status, NK_DISC_DAT_NOT_DATAFILE, k_repeated_field, s, lt);
                 header_fields[field] = true;
+            } else if (parent == KIND_GAME && span_is(name, name_length, "category")) {
+                kind = KIND_CATEGORY;
             } else if (parent == KIND_GAME && span_is(name, name_length, "serial")) {
                 if (game_serial) return scan_fail_at(status, NK_DISC_DAT_NOT_DATAFILE, k_repeated_field, s, lt);
                 kind = KIND_SERIAL;
@@ -950,7 +958,11 @@ static bool dat_scan(DatScan *s, NkDiscDat *out, NkDiscExpandStatus *status) {
         }
         /* An element closes: its end tag, or a start tag that ends in "/>". */
         const char *raw = is_end ? field_start : lt;
-        if (kind == KIND_SERIAL) {
+        if (kind == KIND_CATEGORY) {
+            /* Optional metadata never changes which files the reader accepts. */
+            s->examined += (uint64_t)(lt - raw);
+            if (!copy_header_field(raw, lt, category)) category[0] = '\0';
+        } else if (kind == KIND_SERIAL) {
             size_t length = (size_t)(lt - raw);
             if (length > NK_DISC_DAT_MAX_SERIAL_BYTES) {
                 return verify_fail(status, NK_DISC_DAT_NOT_DATAFILE,
@@ -976,6 +988,17 @@ static bool dat_scan(DatScan *s, NkDiscDat *out, NkDiscExpandStatus *status) {
             }
         } else if (kind == KIND_GAME) {
             out->games++;
+            if (out->rom_count > first_rom) {
+                if (out->row_count == row_capacity) {
+                    row_capacity = row_capacity ? row_capacity * 2u : 256u;
+                    NkDiscDatGame *rows = realloc(out->rows, row_capacity * sizeof(*rows));
+                    if (!rows) return no_memory(status);
+                    out->rows = rows;
+                }
+                NkDiscDatGame *row = &out->rows[out->row_count++];
+                row->name_offset = current_game_offset;
+                snprintf(row->category, sizeof(row->category), "%s", category);
+            }
             current_game_name[0] = '\0';
             current_game_offset = 0u;
             current_game_pushed = false;

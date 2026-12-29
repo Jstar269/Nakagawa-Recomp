@@ -120,6 +120,8 @@ bool nk_cover_art_boxart_url(const char *redump_name, char *out_url, size_t out_
 bool nk_cover_art_cache_dir(const char *data_root, char *out_dir, size_t out_size);
 bool nk_cover_art_cache_path(const char *data_root, const char *sha1_hex,
                              char *out_path, size_t out_size);
+/* Check the disc's cache before scheduling a request. Only Refresh asks again. */
+bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh, bool *cached);
 
 /* Total bytes stored in `<data_root>/cache/cover-art` (0 if missing). */
 bool nk_cover_art_cache_size(const char *data_root, uint64_t *out_bytes);
