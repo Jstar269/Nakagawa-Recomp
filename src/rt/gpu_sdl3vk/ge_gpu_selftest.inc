@@ -2825,8 +2825,15 @@ static int coherence_run_uv_edge_clamp(void) {
             for (uint32_t dx = 0; dx < (uint32_t)n * s; dx++) {
                 const int turned = e->sprite == 2;
                 double u = coh_edge_coord(e->ul, e->ur, (uint32_t)n, turned ? dy : dx, s, separable);
-                const double v = turned ? coh_edge_coord(e->vb, e->vt, (uint32_t)n, dx, s, separable)
-                                        : coh_edge_coord(e->vt, e->vb, (uint32_t)n, dy, s, separable);
+                double v = turned ? coh_edge_coord(e->vb, e->vt, (uint32_t)n, dx, s, separable)
+                                  : coh_edge_coord(e->vt, e->vb, (uint32_t)n, dy, s, separable);
+                /* PSP-GE-EXACT-008, 16 on 12. This strip's diagonal runs from top left to bottom right.
+                 * Below it the mirrored rows count up from the bottom, above it they keep the higher texel. */
+                if (s == 1 && nearest && !e->sprite && separable) {
+                    static const int forward[] = {0,1,3,4,5,7,8,9,11,12,13,15};
+                    u = forward[dx];
+                    if (dy > dx) v = forward[n - 1 - dy];
+                }
                 if (!separable) u += (((double)dy + 0.5) / (double)s) * (double)e->shear / (double)n;
                 const float wr = coh_edge_sample(v, nearest, clampwrap);   /* red: the row */
                 const float wg = coh_edge_sample(u, nearest, clampwrap);   /* green: the column */
@@ -9217,6 +9224,30 @@ static int pri_scene_borders(PriList *p, PriMark *m) {
                 m[n++] = (PriMark){x + i, y + j, u | (v << 8)};
             }
         }
+    /* PSP-GE-EXACT-008, gp_picture: two triangles across one row or down one column.
+     * Reverse the strip and swap its middle corners to try both windings at either end. */
+    for (unsigned k = 0; k < sizeof cases / sizeof cases[0]; k++)
+        for (int mode = 0; mode < 16; mode++) {
+            const int w = cases[k].width, t = cases[k].texels;
+            const int down = mode & 8, mirror = mode & 1;
+            const int x = 100 + 32 * k + (down ? mode - 8 : 0), y = down ? 152 : 136 + mode;
+            const uint32_t start = p->vaddr;
+            for (int i = 0; i < 4; i++) {
+                int corner = mode & 2 ? 3 - i : i;
+                if ((mode & 4) && (i == 1 || i == 2)) corner = 3 - corner;
+                const int right = corner & 1, bottom = corner >> 1;
+                const int u = down ? 5 + right : 7 + (right ^ mirror) * t;
+                const int v = down ? 7 + (bottom ^ mirror) * t : 5 + bottom;
+                pri_vtx(p, 0, u * scale, v * scale, x + right * (down ? 1 : w), y + bottom * (down ? w : 1));
+            }
+            pri_prim(p, 4, 4, start);
+            for (int i = 0; i < w; i++) {
+                /* The lower triangle counts rows from the bottom left. */
+                const int up = down && i >= w / 2;
+                const unsigned texel = 7 + ((mirror ^ up) ? cases[k].mirror : cases[k].forward)[up ? w - 1 - i : i];
+                m[n++] = down ? (PriMark){x, y + i, 5u | (texel << 8)} : (PriMark){x + i, y, texel | (5u << 8)};
+            }
+        }
     /* Parity beyond boot 452. Repeat the 32 columns. 303.5 * 100/370 = 82 + 1/37. */
     stp_emit(l, 0xC7, 0);
     const uint32_t at = p->vaddr;
@@ -9274,7 +9305,7 @@ static int pri_edge_pixel(const uint8_t *sw, const uint8_t *gpu, uint32_t i) {
 static int coherence_run_primitives(void) {
     static const struct { const char *name; int (*build)(PriList *p, PriMark *m); int (*before)(PriList *p); } scenes[] = {
         { "sprite-corners", pri_scene_sprite_corners, NULL },
-        { "sprite-borders", pri_scene_borders, NULL },
+        { "texel-borders", pri_scene_borders, NULL },
         { "long-lines", pri_scene_long_lines, NULL },
         { "box-then-draw", pri_scene_box_then_draw, NULL },
         { "prim-continue", pri_scene_prim_continue, NULL },
@@ -9289,10 +9320,9 @@ static int coherence_run_primitives(void) {
     unsigned lists = 0, marks = 0, edges = 0;
     for (unsigned c = 0; ok && c < 2u * (unsigned)(sizeof scenes / sizeof scenes[0]); c++) {
         const char *name = scenes[c / 2u].name, *mode = c & 1u ? "transform" : "through";
-        /* Above 1x a sprite's device pixel samples at its own middle, not at its PSP pixel's (hook_sprite), so what
-         * the guest reads back is another place of the texture and the borders in question lie elsewhere. */
+        /* Above 1x each device pixel samples at its own centre, so the borders lie elsewhere. */
         if (s_scale > 1 && scenes[c / 2u].build == pri_scene_borders) continue;
-        PriMark m[4 * (30 + 6 + 12 + 12 + 14 + 4) + 4 + 8];
+        PriMark m[(4 + 16) * (30 + 6 + 12 + 12 + 14 + 4) + 4 + 8];
         int n = 0;
         for (int gpu = 0; gpu < 2; gpu++) {
             PriList p;
@@ -9352,7 +9382,7 @@ static int coherence_run_primitives(void) {
         printf("gpu coherence selftest: PASS %-22s lists=%u marks=%u ge.c and GPU exact\n", "primitives", lists, marks);
     else if (ok)
         printf("gpu coherence selftest: PASS %-22s lists=%u marks=%u ge.c and GPU equal but for %u pixels with an edge "
-               "through their middle (sprite-borders not run: 1x only)\n", "primitives", lists, marks, edges);
+               "through their middle (texel-borders not run: 1x only)\n", "primitives", lists, marks, edges);
     return ok;
 }
 

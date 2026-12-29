@@ -5460,7 +5460,7 @@ static void test_ge_clear_prims(void) {
 }
 
 /* PSP-3000 6.61, boot 452, ge-exact-prims (#6088). Read both axes, including turned sprites. */
-static void test_ge_sprite_borders(void) {
+static void test_ge_texel_borders(void) {
     static const struct { int texels, width, forward[30], mirror[30]; } cases[] = {
         {20, 30, {0,0,1,2,2,3,4,4,5,6,6,7,8,8,9,10,10,11,12,12,13,14,14,15,16,16,17,18,18,19},
                  {19,19,18,17,17,16,15,15,14,13,13,12,11,11,10,9,9,8,7,7,6,5,5,4,3,3,2,1,1,0}},
@@ -5490,6 +5490,30 @@ static void test_ge_sprite_borders(void) {
                 if ((aal_px(100 + i, 10 + j) & 0xFFFFu) != (u | (v << 8))) {
                     fprintf(stderr, "sprite_borders: mode %d, %d on %d, pixel %d wants (%u,%u)\n", mode, t, w, i, u, v);
                     expect(0, "sprite_borders", "wrong texel");
+                    break;
+                }
+            }
+
+            /* Apply the PSP-GE-EXACT-008 rule to both axes of a square.
+             * The lower triangle starts v at the bottom left, counting back up. */
+            aal_begin(0);
+            aal_texture(AAL_COORD, 9, 9, 0, 3);
+            for (int i = 0; i < 4; i++) {
+                const int corner = back ? 3 - i : i;
+                const int x = corner & 1, y = corner >> 1;
+                aal_vtx(0, (7 + (turn ? 1 - x : x) * t) * scale, (7 + (back ? y : 1 - y) * t) * scale,
+                        100 + x * w, 10 + y * w);
+            }
+            prim(4, 4, WIDE_VERTS);
+            aal_end("triangle_borders");
+            for (int i = 0; i < w; i++) {
+                const int lower = i >= w / 2;
+                const unsigned u = 7 + (turn ? cases[k].mirror : cases[k].forward)[i];
+                const int *rows = (!!back != lower) ? cases[k].forward : cases[k].mirror;
+                const unsigned v = 7 + rows[lower ? w - 1 - i : i];
+                if ((aal_px(100 + i, 10 + i) & 0xFFFFu) != (u | (v << 8))) {
+                    fprintf(stderr, "triangle_borders: mode %d, %d on %d, pixel %d wants (%u,%u)\n", mode, t, w, i, u, v);
+                    expect(0, "triangle_borders", "wrong texel");
                     break;
                 }
             }
@@ -9308,7 +9332,7 @@ int main(int argc, char **argv) {
     test_ge_corner_extra_column();
     test_ge_corner_whole_pixels();
     test_ge_sprite_corner_orders();
-    test_ge_sprite_borders();
+    test_ge_texel_borders();
     test_ge_clear_prims();
     test_ge_prim_continue();
     test_ge_prim_continue_nothing(0);

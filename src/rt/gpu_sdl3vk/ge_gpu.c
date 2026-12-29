@@ -12828,9 +12828,9 @@ static int highlight_mask_partial(void) {
 
 /* Flat attributes come from the first vertex. Inside the triangle the signed 15-bit values
  * plus 15 fractional bits fit in a word, so the shader can do the plane arithmetic modulo 2^32. */
-static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
+static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c, int use_planes) {
     out[2].plane[3] = 1u;   /* cut to sixteenths, even in through mode */
-    if (!persp || !ge_uvq_measured(a, b, c, (float)s_ge->tex_w, (float)s_ge->tex_h)) return;
+    if (!use_planes || !ge_uvq_measured(a, b, c, (float)s_ge->tex_w, (float)s_ge->tex_h)) return;
     const long long ax = (long long)(out[0].x * 16), ay = (long long)(out[0].y * 16);
     const long long bx = (long long)(out[1].x * 16), by = (long long)(out[1].y * 16);
     const long long cx = (long long)(out[2].x * 16), cy = (long long)(out[2].y * 16);
@@ -12948,7 +12948,9 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     }
     if (!projected && (((uint32_t)b.pc.cfg[0] >> 8) & F_TEX)) {
         /* The planes count from the pixel's place in the target, which a region start moves. */
-        tri_uvq(&s_vcpu[first], A, B, C, persp && !b.region_start);
+        const int scaled = ((uint32_t)b.pc.cfg[0] >> (8 + F_TSCALE_SHIFT)) & 7u;
+        const int planes = persp || (s_scale == 1 && !scaled && ge_picture_triangle(s_ge, A, B, C));
+        tri_uvq(&s_vcpu[first], A, B, C, planes && !b.region_start);
         if (s_tvcpu)
             for (uint32_t i = first; i < first + 3u; i++)
                 memcpy(s_tvcpu[i].plane, s_vcpu[i].plane, sizeof s_vcpu[i].plane);

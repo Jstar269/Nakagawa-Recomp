@@ -5077,7 +5077,7 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     const int proj = persp && VC->proj;
     const float div_c = proj ? VC->rq : VC->rw;
     const float div_ac = proj ? VA->rq - VC->rq : irw_ac, div_bc = proj ? VB->rq - VC->rq : irw_bc;
-    /* Colours, and in perspective u and v, step in whole numbers as a PSP's do (ge_shared.h, ge_plane). */
+    /* Colours and measured texture coordinates step in whole numbers as a PSP's do (ge_shared.h, ge_plane). */
     const GeTriGrid grid = ge_tri_grid(ax, ay, bx, by, cxx, cyy, area2);
     GePlane colour[4] = { { 0, 0, 0 } };
     if (gouraud) {
@@ -5088,7 +5088,8 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
         colour[2] = ge_plane(&grid, cb, GE_COLOUR_STEP_BITS, 1);
         colour[3] = ge_plane(&grid, ca, GE_COLOUR_STEP_BITS, 1);
     }
-    const int uvq_on = textured && persp && ge_uvq_measured(VA, VB, VC, (float)ge.tex_w, (float)ge.tex_h);
+    const int uvq_on = textured && (persp || ge_picture_triangle(&ge, VA, VB, VC)) &&
+                       ge_uvq_measured(VA, VB, VC, (float)ge.tex_w, (float)ge.tex_h);
     GeUvq uvq;
     if (uvq_on) uvq = ge_uvq(&grid, VA, VB, VC);
 
