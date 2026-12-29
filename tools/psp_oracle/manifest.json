@@ -5095,6 +5095,47 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-REGION-001",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 304: where a drawing region that does not start at 0 puts 64x48 numbered pixels and their depth, in 58 pictures of other widths and pixel formats than PSP-GE-FAMILY-002 has. No hardware run is cited.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_region.prx",
+        "apis": [
+          "sceGeEdramGetAddr",
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow",
+          "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": [
+          "ge-region"
+        ],
+        "case_ids": [
+          "8888-512-0-0", "565-512-0-0", "8888-128-0-4", "8888-128-8-0", "8888-128-17-3", "8888-128-18-0",
+          "8888-128-19-9", "8888-256-0-4", "8888-256-8-0", "8888-256-17-3", "8888-256-18-0", "8888-256-19-9",
+          "8888-512-0-4", "8888-512-8-0", "8888-512-17-3", "8888-512-18-0", "8888-512-19-9", "8888-64-18-3",
+          "8888-64-19-9", "8888-128-66-16", "8888-512-70-20", "8888-512-131-33", "8888-512-1-17", "8888-192-19-9",
+          "8888-480-18-3", "565-64-8-4", "565-64-18-0", "565-64-19-9", "565-128-8-4", "565-128-18-0",
+          "565-128-19-9", "565-256-8-4", "565-256-18-0", "565-256-19-9", "565-512-8-4", "565-512-18-0",
+          "565-512-19-9", "565-480-17-5", "5551-64-18-3", "5551-512-19-9", "4444-64-18-3", "4444-512-19-9",
+          "tri-8888-64-18-3", "tri-8888-512-19-9", "dot-8888-512-19-9", "add-8888-64-18-3", "add-8888-512-19-9", "z512-8888-512-0-0",
+          "z512-565-512-0-0", "z512-8888-512-19-9", "z512-565-512-19-9", "z512-8888-256-18-3", "z256-565-256-8-4", "z64-8888-64-18-3",
+          "c64-8888-64-18-3", "c512-8888-512-19-9", "t64-8888-64-18-3", "t512-8888-512-19-9", "ge-region-done"
+        ],
+        "invariant": "#5717: each pixel of a 64x48 picture has a number of its own as its colour, and in nine cells as its depth. The places where the numbers are found in VRAM give the way that REGION1 moves a pixel: at widths 64 to 512, in the four pixel formats, for sprites, triangles, points and clear mode, for starts past 31, and in the depth buffer. Two cells blend onto a pattern and two test depth against one, which shows the places that are read. Two cells with a start of 0 are the control.",
+        "issues": [
+          5717
+        ],
+        "risk": "low; the case draws only when no framebuffer is scanned out (the game context), and then writes all 2 MiB of VRAM; no list is held at a stall, every wait is bounded, and after a list that does not end nothing more is queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-EXACT-003",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",

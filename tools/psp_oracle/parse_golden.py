@@ -5325,6 +5325,28 @@ _register_campaign_probe(
 )
 
 
+# ge-region (304, the same file, PSP-GE-REGION-001): each cell numbers 64x48 pixels and records where they land with a
+# drawing region that does not start at 0: 31 words and a map in six records. A cell that writes depth, z* and c*, has
+# 22 words and a map for that too.
+GE_REGION_CELLS: tuple[str, ...] = (
+    "8888-512-0-0", "565-512-0-0", "8888-128-0-4", "8888-128-8-0", "8888-128-17-3", "8888-128-18-0",
+    "8888-128-19-9", "8888-256-0-4", "8888-256-8-0", "8888-256-17-3", "8888-256-18-0", "8888-256-19-9",
+    "8888-512-0-4", "8888-512-8-0", "8888-512-17-3", "8888-512-18-0", "8888-512-19-9", "8888-64-18-3",
+    "8888-64-19-9", "8888-128-66-16", "8888-512-70-20", "8888-512-131-33", "8888-512-1-17", "8888-192-19-9",
+    "8888-480-18-3", "565-64-8-4", "565-64-18-0", "565-64-19-9", "565-128-8-4", "565-128-18-0", "565-128-19-9",
+    "565-256-8-4", "565-256-18-0", "565-256-19-9", "565-512-8-4", "565-512-18-0", "565-512-19-9", "565-480-17-5",
+    "5551-64-18-3", "5551-512-19-9", "4444-64-18-3", "4444-512-19-9", "tri-8888-64-18-3", "tri-8888-512-19-9",
+    "dot-8888-512-19-9", "add-8888-64-18-3", "add-8888-512-19-9", "z512-8888-512-0-0", "z512-565-512-0-0",
+    "z512-8888-512-19-9", "z512-565-512-19-9", "z512-8888-256-18-3", "z256-565-256-8-4", "z64-8888-64-18-3",
+    "c64-8888-64-18-3", "c512-8888-512-19-9", "t64-8888-64-18-3", "t512-8888-512-19-9",
+)
+_register_campaign_probe(
+    "ge-region", "PSP-GE-REGION-001",
+    {name: count for cell in GE_REGION_CELLS for part in (("", "z") if cell[0] in "cz" else ("",))
+     for name, count in (((f"{cell}-z", 22) if part else (cell, 31)), *((f"{cell}-{part or 'm'}{i}", 64) for i in range(6)))},
+)
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},

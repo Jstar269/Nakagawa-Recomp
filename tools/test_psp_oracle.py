@@ -26055,6 +26055,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-exact-rest", "PSP-GE-EXACT-006", "MEASURED"),
             ("ge-exact-prims", "PSP-GE-EXACT-008", "MEASURED"),
             ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "CAPTURED"),
+            ("ge-region", "PSP-GE-REGION-001", "NOT_RUN"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),
