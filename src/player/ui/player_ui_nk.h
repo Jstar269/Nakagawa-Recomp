@@ -2336,7 +2336,8 @@ typedef struct {
     bool files_shared;
     const char *imported_discs[2];
     uint64_t imported_bytes;    /* what deleting those frees, in the total */
-    /* Which image leaves when another has its disc ID (#4415), else NULL. */
+    /* Which image leaves when another has its disc ID (#4415) or when it was picked on Android
+       (#6184), else NULL. */
     const char *image_label;
     /* What Remove waits for, or NULL: the button is off while it is set. */
     const char *wait;

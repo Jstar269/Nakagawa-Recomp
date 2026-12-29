@@ -1558,7 +1558,7 @@ const char *player_app_image_label(const PlayerApp *app, int index) {
         size_t apart = player_image_end_apart(path, player_game_added_image(&app->games[i]));
         if (apart < start) start = apart;
     }
-    return start == SIZE_MAX ? (game->document_name[0] ? path : NULL) : path + start;
+    return start == SIZE_MAX ? NULL : path + start;
 }
 
 typedef struct {
@@ -1583,7 +1583,7 @@ void player_app_image_labels(const PlayerApp *app, const char **labels, int coun
         return;
     }
     for (int i = 0; i < count; i++) {
-        labels[i] = app->games[i].document_name[0] ? app->games[i].document_name : NULL;
+        labels[i] = NULL;
         slots[i].disc_id = app->games[i].disc_id;
         slots[i].index = i;
     }

@@ -9377,6 +9377,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.title = app->games[index].title_name;
             model.disc_id = app->games[index].disc_id;
             model.image_label = player_app_image_label(app, index);
+            /* A file picked on Android is named here even when it is the disc's only copy (#6184). */
+            if (!model.image_label && app->games[index].document_name[0]) {
+                model.image_label = app->games[index].document_name;
+            }
             model.title_index = (size_t)index;
             model.items = player->remove_items;
             model.item_count = player->remove_item_count;
