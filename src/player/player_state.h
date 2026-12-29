@@ -1655,11 +1655,6 @@ typedef struct {
     bool choose;
 } PlayerBuildDiscCheck;
 
-typedef struct {
-    char iso_path[MAX_PATH_LEN];
-    char content_sha1[41];
-} PlayerBuildDiscImage;
-
 /* What the worker needs, so that it never reads the app. */
 typedef struct {
     uint64_t session_generation;
@@ -1668,7 +1663,7 @@ typedef struct {
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool choose;
     int image_count;                /* one, unless choose */
-    PlayerBuildDiscImage *images;   /* player_build_disc_request_free */
+    GameRecord *images;             /* player_build_disc_request_free */
 } PlayerBuildDiscRequest;
 
 typedef enum {
@@ -1685,6 +1680,7 @@ typedef struct {
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     char iso_path[MAX_PATH_LEN];
     PlayerBuildDiscResult result;
+    PlayerPackageBuildPreflight preflight;   /* for the chosen image only */
 } PlayerBuildDiscAnswer;
 
 /* Also forward-declared by ui/player_ui_nk.h; C99 allows one typedef of a name. */

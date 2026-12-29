@@ -1709,6 +1709,12 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
                         r"player_app_end_build_awake\(app\);",
                         "an unattended set-up no longer lets the PC sleep again")
 
+    def test_prepare_takes_each_disc_answer_before_it_polls_the_build(self) -> None:
+        """#6154: an answer can ask for another check. --prepare has no frame loop."""
+        self.assert_has(_c_function_body(_c_code("src/player/main.c"), "player_prepare_build_package"),
+                        r"while \(app->build_session.checking_disc\) \{\s*player_app_build_disc_check_run\(app\);",
+                        "--prepare leaves the next disc check waiting")
+
     def test_the_launcher_loop_waits_and_draws_by_its_pace(self) -> None:
         main = _c_code("src/player/main.c")
         loop = _c_function_body(main, "main")
