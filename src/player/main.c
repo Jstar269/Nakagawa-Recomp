@@ -8522,9 +8522,18 @@ static int player_run_command_line_launch(PlayerApp *app, int game_index,
     int child_code = nk_launch_wait(&app->launch_session, -1);
     player_app_finish_game_output(app);
     app->is_game_running = false;
+    const char *sdl_failure = player_app_sdl_start_failure(app, child_code);
     bool kept = player_keep_command_line_run_log(app);
     if (log_not_kept) *log_not_kept = !kept;
     printf("[PLAYER] %s child exited with code %d.\n", route, child_code);
+    if (sdl_failure) {
+        /* Windows refused the game's SDL file before the game ran (#6168). There is no launcher
+           window for the error card here, so it is reported as a game that did not start. */
+        snprintf(app->launch_session.last_error, sizeof(app->launch_session.last_error),
+                 "%s" NK_SDL_REPAIR_GAME, sdl_failure);
+        fprintf(stderr, "[PLAYER] %s failed: %s\n", route, app->launch_session.last_error);
+        if (started) *started = false;
+    }
     return child_code < 0 ? 6 : child_code;
 }
 

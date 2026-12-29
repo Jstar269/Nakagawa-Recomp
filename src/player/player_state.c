@@ -15354,6 +15354,15 @@ void player_app_finish_game_output(PlayerApp *app) {
     if (app && app->launch_session.output_relay) player_read_boot_events(app, false);
 }
 
+const char *player_app_sdl_start_failure(const PlayerApp *app, int exit_code) {
+    if (player_run_host() != NK_HOST_WINDOWS ||
+        (exit_code != NK_LAUNCH_EXIT_SDL && exit_code != NK_LAUNCH_EXIT_TTF) ||
+        app->relay_boot_event_seen || player_session_has_boot_event(app->boot_event_file_path)) {
+        return NULL;
+    }
+    return exit_code == NK_LAUNCH_EXIT_SDL ? NK_SDL_LOAD_ERROR : NK_TTF_LOAD_ERROR;
+}
+
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 void (*g_player_state_test_after_live_read)(PlayerApp *app) = NULL;
 bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total) = NULL;
@@ -15481,11 +15490,10 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
         premature_exit = true;
     }
     /* Windows can take longer than the early exit window to refuse a file. */
-    if (host == NK_HOST_WINDOWS &&
-        (code == NK_LAUNCH_EXIT_SDL || code == NK_LAUNCH_EXIT_TTF) &&
-        !player_session_has_boot_event(app->boot_event_file_path)) {
+    const char *sdl_failure = player_app_sdl_start_failure(app, code);
+    if (sdl_failure) {
         premature_exit = true;
-        start_reason = code == NK_LAUNCH_EXIT_SDL ? NK_SDL_LOAD_ERROR : NK_TTF_LOAD_ERROR;
+        start_reason = sdl_failure;
     }
     bool runtime_failed = premature_exit || code != 0 || has_semantic_stop;
     /* The run failed before its first frame without a stop event: its last diagnostic names why. */

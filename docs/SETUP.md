@@ -1149,8 +1149,8 @@ A built game needs its own copies. Windows also needs the Vulkan loader (`vulkan
 
 If Windows cannot load `SDL3.dll` (exit 10) or `SDL3_ttf.dll` (exit 11), the program names the file
 in a system message box and on standard error. With `SR_WINDOW_HIDDEN=1`, only the line on standard
-error appears. A game that you start from Nakagawa opens no box: Nakagawa's own error card names the
-file. Unpack or install Nakagawa again. If the error comes from a game, rebuild it.
+error appears. If you started the game from Nakagawa or from Steam, Nakagawa names the file instead.
+Unpack or install Nakagawa again. If the error comes from a game, rebuild it.
 
 The Windows Make build loads both files by full path from the program's folder. A copy in the
 working folder or on `PATH` cannot stand in for either one. The player and games also limit later

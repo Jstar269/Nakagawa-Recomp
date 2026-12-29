@@ -4828,6 +4828,11 @@ bool player_app_poll_game_session(PlayerApp *app, uint64_t now_ms);
  * the ended game's output, so its run file is complete and every boot event read (#3750).
  * The game must have exited or been stopped. Nothing to do when its output was not relayed. */
 void player_app_finish_game_output(PlayerApp *app);
+/* Which SDL file Windows could not load for the game that ended with exit_code, NK_SDL_LOAD_ERROR
+ * or NK_TTF_LOAD_ERROR (#6168); NULL when the game ran or ended for another reason. The game opens
+ * no box of its own when the launcher started it, so the launcher has to say it. Ask before the
+ * run's output moves to the logs folder. */
+const char *player_app_sdl_start_failure(const PlayerApp *app, int exit_code);
 
 /* Commit the inspected, successfully staged title to the persistent library
  * and open the library outside setup. Runtime readiness remains separate:

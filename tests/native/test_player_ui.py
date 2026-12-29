@@ -23985,7 +23985,8 @@ class FirstRunRouteTests(unittest.TestCase):
             self.assertIn("not both", both.stderr)
 
     # A synthetic stand-in for a game's runtime: it reads "<token> <exit code> <sleep ms>" from
-    # child-say.txt beside itself, writes the token to stdout and stderr, then exits.
+    # child-say.txt beside itself, writes the token to stdout and stderr, then exits. A token that
+    # starts with BOOTED writes a first boot event before it.
     COMMAND_LINE_CHILD_SOURCE = r"""
 #include <stdio.h>
 #include <string.h>
@@ -24012,6 +24013,7 @@ int main(int argc, char **argv) {
     int got = fscanf(say, "%127s %d %d", token, &code, &sleep_ms);
     fclose(say);
     if (got != 3) return 98;
+    if (strncmp(token, "BOOTED", 6) == 0) puts("BOOT_EVENT phase=init public_safe=1");
     printf("CHILD_STDOUT %s\n", token);
     fflush(stdout);
     fprintf(stderr, "CHILD_STDERR %s\n", token);
@@ -24117,11 +24119,11 @@ int main(int argc, char **argv) {
             # 2b. The Steam shortcut itself: a windowed --launch-title. The child's own nonzero
             #     status is the result, the new run is the last log, RUN-TWO moves to the
             #     previous one exactly once, the cache file goes and no box opens.
-            shortcut = run("RUN-SHORTCUT", 11, 0, ["--launch-title=TEST00006"], headless=False)
+            shortcut = run("RUN-SHORTCUT", 12, 0, ["--launch-title=TEST00006"], headless=False)
             output = shortcut.stdout + shortcut.stderr
-            self.assertEqual(shortcut.returncode, 11, output)
+            self.assertEqual(shortcut.returncode, 12, output)
             self.assertIn("[PLAYER] Launch argv contains --gui: yes", shortcut.stdout)
-            self.assertIn("[PLAYER] --launch-title child exited with code 11.", shortcut.stdout)
+            self.assertIn("[PLAYER] --launch-title child exited with code 12.", shortcut.stdout)
             self.assertIn("CHILD_STDOUT RUN-SHORTCUT", last.read_text(encoding="utf-8"), output)
             self.assertIn("CHILD_STDOUT RUN-TWO", prev.read_text(encoding="utf-8"), output)
             self.assertNotIn("RUN-SHORTCUT", prev.read_text(encoding="utf-8"))
@@ -24198,6 +24200,30 @@ int main(int argc, char **argv) {
             self.assertIn("Nakagawa Recomp could not keep the game's log: ", dialog[0])
             self.assertIn(boxed_file.name, dialog[0])
             self.assertEqual((last.read_bytes(), prev.read_bytes()), before)
+
+    def test_a_shortcut_names_the_sdl_file_windows_could_not_load(self) -> None:
+        """#6168: a game started by the launcher opens no box of its own about a missing SDL file,
+        and a Steam shortcut's --launch-title start has no launcher window for the error card, so
+        the launcher opens a box there. Exit code 10 or 11 says it only on Windows and only before
+        the game's first boot event. Failing before: such a start ended without a word."""
+        with tempfile.TemporaryDirectory(prefix=".cli-sdl-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            user_root, layout = self.command_line_fixture(scratch)
+            for token, code, name in (("RUN", 10, "SDL3.dll"), ("RUN", 11, "SDL3_ttf.dll"),
+                                      ("RUN", 12, None), ("BOOTED", 10, None)):
+                with self.subTest(token=token, code=code):
+                    args, env = self.command_line_args(scratch, user_root, layout, token, code, 0,
+                                                       ["--launch-title=TEST00006"], headless=False)
+                    ran = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True,
+                                         timeout=120, check=False)
+                    self.assertEqual(ran.returncode, code, ran.stdout + ran.stderr)
+                    boxes = [line for line in ran.stderr.splitlines() if "DIALOG_HIDDEN" in line]
+                    if name is None or os.name != "nt":
+                        self.assertEqual(boxes, [])
+                        continue
+                    self.assertEqual(len(boxes), 1, ran.stderr)
+                    self.assertIn("Synthetic Display Smoke could not be started. Windows couldn't "
+                                  f"load {name} for this game. Rebuild the game.", boxes[0])
 
     def test_command_line_launch_says_it_has_no_achievements(self) -> None:
         """#5660: a Steam shortcut's --launch-title start loads no achievement set, so with

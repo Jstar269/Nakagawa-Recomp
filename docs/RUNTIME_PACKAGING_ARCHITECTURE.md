@@ -384,7 +384,8 @@ It checks the functions each program uses. A load failure names the file in a
 system box and on standard error. Hidden runs print only the line, and so does a
 game that the launcher started (`SR_BOOT_EVENT_FILE` is set): the launcher
 recognizes exit 10 (SDL3) and 11 (SDL3_ttf) before the first game boot event and
-names the file on its own card.
+names the file on its own card. A start with `--launch-title`, such as a Steam
+shortcut's, has no launcher window: there the launcher opens the message box.
 
 Licence texts for every staged DLL are copied beside them as `THIRD_PARTY_NOTICES/` by `tools/package_notices.py`, driven by
 `assets/third_party_components.json`. A build on your own computer copies the
