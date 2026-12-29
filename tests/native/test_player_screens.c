@@ -13375,7 +13375,7 @@ static const NkUiDrawList *flow_case_redraw(NkUi *ui, FlowCase which, int width,
    it, and the first lines stay where they are while it scrolls. */
 static bool online_play_card_reads(int width, int height, int text_pct, bool must_scroll) {
     const bool local = g_local_play_card_line != NULL;
-    const char *lead = local ? "Play with the devices" : "Online play lets this game";
+    const char *lead = local ? "Play with others on" : "Online play lets this game";
     NkUi *ui = NULL;
     const NkUiDrawList *draw;
     NkUiEvent page;
