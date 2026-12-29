@@ -763,16 +763,46 @@ class SdFolderTests(TemporaryFolderCase):
                 seen = folder.stat()
                 self.assertIn((seen.st_dev, seen.st_ino), at_delete[0], folder)
 
-    def test_a_flush_that_fails_keeps_the_old_export(self) -> None:
-        destination = self.work / "exports" / "TEST00001"
+    def test_every_flush_that_fails_keeps_the_old_export(self) -> None:
+        """Each folder on the way to the user's file is flushed, the mark's last, and whichever
+        flush fails, the old export stays, and this build and the next one name it."""
+        save = "sd/3ds/title/ms0/save"
         content = self.content()
-        n3ds_export.write_sd_folder(content, destination)
-        write_files(destination, ["sd/save"])
-        with mock.patch.object(n3ds_export, "_flush_folder", side_effect=OSError(5, "I/O error")):
+
+        log: list[str] = []
+
+        def build(name: str, fail_at: int) -> tuple[Path, list[Path]]:
+            destination = self.work / name / "TEST00001"
             n3ds_export.write_sd_folder(content, destination)
-        previous = next(destination.parent.glob(".TEST00001.previous-*"))
-        self.assertTrue((previous / "sd/save").is_file())
-        self.assertTrue((destination / "sd/save").is_file())
+            write_files(destination, [save])
+            seen: list[Path] = []
+
+            def flush(folder: Path) -> None:
+                seen.append(folder)
+                if len(seen) == fail_at:
+                    raise OSError(5, "I/O error")
+
+            log.clear()
+            with mock.patch.object(n3ds_export, "_flush_folder", side_effect=flush):
+                n3ds_export.write_sd_folder(content, destination, log=log.append)
+            return destination, seen
+
+        destination, seen = build("whole", 0)
+        on_the_way = ["", "sd", "sd/3ds", "sd/3ds/title", "sd/3ds/title/ms0"]
+        self.assertEqual(sorted(seen[:-1]), sorted([destination.parent, *map(destination.joinpath, on_the_way)]))
+        self.assertEqual(seen[-1], destination.parent)
+        self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
+        self.assertEqual(log, [])
+        for fail_at in range(1, len(seen) + 1):
+            with self.subTest(flush=fail_at):
+                destination, _ = build(f"flush-{fail_at}", fail_at)
+                previous = next(destination.parent.glob(".TEST00001.previous-*"))
+                self.assertTrue((previous / save).is_file())
+                self.assertTrue((destination / save).is_file())
+                n3ds_export.write_sd_folder(content, destination, log=log.append)
+                self.assertEqual(len(log), 2)
+                self.assertEqual(log[0], log[1])
+                self.assertIn(f"An earlier export was kept in {previous} (", log[0])
 
     def test_a_link_in_a_leftover_is_not_gone_below(self) -> None:
         destination = self.work / "exports" / "TEST00001"
