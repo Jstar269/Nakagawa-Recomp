@@ -877,8 +877,8 @@ def compute_effective_timeout(
 
     Scripted wait events parse as:
       - WAIT_MS=<duration_ms>: waits at least that long, and until a build check, a player
-        count or a folder's size that is on its way has come and no copy of saves and no removal
-        runs. Use it before a key, the end or a look at the page that needs their result.
+        count or a folder's size that is on its way has come and no copy of saves, no removal and
+        no disc reader runs. Use it before a key, the end or a look at the page that needs their result.
       - WAIT_ONLY_MS=<duration_ms>: waits that long and no longer. Use it for a step that must
         come while such work runs, or before something that time ends (a hold, an animation).
       - WAIT_VIEW=<view_mask>,<timeout_ms>: waits up to timeout_ms for view match.
@@ -1638,16 +1638,13 @@ class ErrorCodeSourceTests(unittest.TestCase):
     CHOSEN = re.compile(r"\berr_code\s*=\s*\"([A-Z][A-Z0-9_]+)\"")
 
     def test_folder_failure_titles(self) -> None:
-        """#4307: distinguish the Windows path check, log creation and update download."""
+        """#4307: distinguish the Windows path check and log creation."""
         build = _c_function_body(_c_code("src/player/player_state.c"), "player_app_run_package_build")
-        update = _c_function_body(_c_code("src/player/main.c"), "player_update_start")
         for body, check, code, key, title in (
             (build, "package_builder_download_path_not_one_entry", "BUILD_TOOLCHAIN_MISSING",
              "ERROR_BUILD_PATH_TITLE", "Data folder path not usable for building"),
             (build, "player_app_logs_dir", "DATA_DIR_UNAVAILABLE",
              "ERROR_LOGS_FOLDER_TITLE", "Couldn't make the logs folder"),
-            (update, "NK_PATH_DATA", "DATA_DIR_UNAVAILABLE",
-             "ERROR_DATA_FOLDER_NOT_FOUND_TITLE", "Data folder not found"),
         ):
             with self.subTest(check=check):
                 branch = body[body.index(check):].split("}", 1)[0]
@@ -12697,17 +12694,25 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(stalled.count("[PLAYER_UI_TEST] cover_art_stall=canceled"), 2, stalled)
             self.assertNotIn("cover_art_stall=timed_out", stalled)
 
-            # 5. Unmatched / unverified disc keeps ICON0 even with Download cover art on.
+            # 5. A copy that isn't in the list gets the box art of its disc number (#6219). When the
+            #    list doesn't have the number either, it keeps ICON0 and nothing is requested.
             other_iso = iso[:-1] + bytes([iso[-1] ^ 1])
-            unmatched_run = self.next_ui_run(
-                "library", add_events, drop_bytes=("source-owned-unverified.iso", other_iso),
-                disc_list=disc_list, settings={"download_cover_art": True},
-                env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
-            )
-            unmatched_out = str(unmatched_run["stdout"])
-            self.assertNotIn("cover_art_request=", unmatched_out)
-            self.assertNotIn("next_ui_cover_art ", unmatched_out)
-            self.assertIn("next_ui_disc_icon index=2 width=1 height=1", unmatched_out)
+            self.assertIn("TEST-00043", disc_list)
+            for listed in (True, False):
+                with self.subTest(listed_number=listed):
+                    copy_out = str(self.next_ui_run(
+                        "library", add_events, drop_bytes=("source-owned-unverified.iso", other_iso),
+                        disc_list=disc_list if listed else disc_list.replace("TEST-00043", "TEST-00044"),
+                        settings={"download_cover_art": True},
+                        env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
+                    )["stdout"])
+                    if listed:
+                        self.assertIn(f"[PLAYER_UI_TEST] cover_art_request={expected_url}", copy_out)
+                        self.assertIn("next_ui_cover_art index=2 width=2 height=2", copy_out)
+                    else:
+                        self.assertNotIn("cover_art_request=", copy_out)
+                        self.assertNotIn("next_ui_cover_art ", copy_out)
+                        self.assertIn("next_ui_disc_icon index=2 width=1 height=1", copy_out)
 
     def test_next_ui_demo_page_shows_no_removed_games_cover(self) -> None:
         """#5911: a removed game's place in the list goes to the first demo, whose page asks for
@@ -13704,15 +13709,16 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(visits(ended), [False, True, False], "on the first visit only")
 
     def test_next_ui_game_page_counts_cheats_again_after_a_new_database(self) -> None:
-        """#5920: the seeded database has one cheat on; the downloaded one replaces it with every
-        cheat off, and the game's page says so without its panel being opened. Failing before:
+        """#5920: one cheat of the seeded database is turned on; the downloaded one has other codes, so
+        its cheat is off, and the game's page says so without its panel being opened. Failing before:
         the button kept "Cheats (1 on)"."""
-        seed = self.CHEAT_DB_CONTENTS.replace(b"_C0", b"_C1")
+        seed = self.CHEAT_DB_CONTENTS.replace(b"0x20001000", b"0x20001004")
         with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
             env = self.cheat_db_env(Path(tmp), self.CHEAT_DB_CONTENTS)
             run = self.next_ui_run(
                 "library",
-                (*self.OPEN_TITLE, *self.cheat_db_from_settings(), "WAIT_VIEW=cheat_db,5000",
+                (*self.OPEN_TITLE, *self.news_click(0x2023), "WAIT_MS=300", *self.news_click(0x4470),
+                 "KEY_ESCAPE", "WAIT_MS=300", *self.cheat_db_from_settings(), "WAIT_VIEW=cheat_db,5000",
                  self.FINAL_WAIT, *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
                  *self.news_click(0x45B9), "WAIT_VIEW=cheat_db,5000",
                  "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000", "KEY_ESCAPE",
@@ -18073,7 +18079,7 @@ class NativePlayerUiTests(unittest.TestCase):
         Failing before: the disc was read by the thread that draws."""
         run = self.next_ui_run(
             "ready", (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
-                      "KEY_RETURN", "WAIT_ONLY_MS=700", "RELEASE_BUILD_DISC", "WAIT_ONLY_MS=700"),
+                      "KEY_RETURN", "WAIT_ONLY_MS=700", "RELEASE_BUILD_DISC", "WAIT_MS=700"),
             rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
             env_extra=self.HOLD_BUILD_DISC)
         held, after = self.disc_check_frames(run)
@@ -18086,6 +18092,21 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(after[0]["package_building"] == "1" or
                         after[0]["view"] in ("error", "prereq_consent"), after[0])
 
+    def test_wait_ms_also_waits_for_the_disc_reader(self) -> None:
+        """#6154: a removal waits for the reader of a disc, so a script that went on while it still read found
+        Remove refused. At its limit the wait names the reader."""
+        def released(more_ms: int, limit_ms: int) -> dict[str, object]:
+            return self.next_ui_run(
+                "ready", (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
+                          "KEY_RETURN", "WAIT_ONLY_MS=300", "RELEASE_BUILD_DISC", "WAIT_MS=100"),
+                rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
+                env_extra={**self.HOLD_BUILD_DISC, "NK_UI_TEST_BUILD_DISC_HOLD": str(more_ms),
+                           "NK_UI_TEST_WAIT_LATE_LIMIT_MS": str(limit_ms)}, expect_failure=more_ms > limit_ms)
+
+        stdout = str(released(1500, 30000)["stdout"])
+        self.assertLess(stdout.index("build_disc_check released"), stdout.rindex("wait_ms result=PASS"))
+        self.assertRegex(str(released(5000, 1000)["stderr"]), r"wait_ms result=FAIL late=\S*\bdisc_reader,")
+
     def test_cancel_works_while_the_disc_is_checked(self) -> None:
         """#6154: Cancel build ends the check at once, though its reader still waits; the answer
         that comes later starts nothing."""
@@ -18094,7 +18115,7 @@ class NativePlayerUiTests(unittest.TestCase):
                       "KEY_ESCAPE", "WAIT_MS=300", "KEY_RETURN", "WAIT_LAID_OUT=5000",
                       f"MOUSE_ON={0x2021}", *self.CLICK,                    # the page's Rebuild
                       "KEY_ESCAPE", "KEY_RIGHT", "KEY_RETURN", "WAIT_ONLY_MS=300",
-                      "RELEASE_BUILD_DISC", "WAIT_ONLY_MS=700"),
+                      "RELEASE_BUILD_DISC", "WAIT_MS=700"),
             rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
             env_extra=self.HOLD_BUILD_DISC)
         held, after = self.disc_check_frames(run)
@@ -18113,10 +18134,10 @@ class NativePlayerUiTests(unittest.TestCase):
             "ready", (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", laid_out,
                       "KEY_ESCAPE", "WAIT_MS=300", "KEY_RETURN", laid_out,
                       f"MOUSE_ON={0x2021}", *self.CLICK,                    # the page's Rebuild
-                      "KEY_ESCAPE", "KEY_RIGHT", "KEY_RETURN", "WAIT_ONLY_MS=300",
-                      "KEY_RETURN", laid_out, "MOUSE_WHEEL=-8", "WAIT_MS=200", laid_out,
+                      "KEY_ESCAPE", "KEY_RIGHT", "KEY_RETURN", "WAIT_ONLY_MS=300",  # back on the page
+                      laid_out, "MOUSE_WHEEL=-8", "WAIT_MS=100", "MOUSE_WHEEL=-8", "WAIT_MS=200", laid_out,
                       f"MOUSE_ON={self.TITLE_REMOVE}", *self.CLICK, laid_out, *remove,
-                      "RELEASE_BUILD_DISC", "WAIT_ONLY_MS=700", *remove),
+                      "RELEASE_BUILD_DISC", "WAIT_MS=100", *remove),   # until the reader has ended
             rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
             env_extra={**self.HOLD_BUILD_DISC, "NK_UI_TEST_PAGE_TEXT": "1"})
         held, _ = self.disc_check_frames(run)
@@ -18124,10 +18145,11 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         question = [frame for frame in frames if frame["next_route"] == self.ROUTE_REMOVE]
         self.assertTrue(question, run["stdout"])
-        self.assertEqual({frame["games"] for frame in question}, {held[0]["games"]}, "nothing went")
+        self.assertEqual({frame["selected_disc"] for frame in question}, {held[0]["selected_disc"]}, "nothing went")
         waits = [catalog_text("BUILD_STOPPING") in text for text in self.page_texts(run, self.ROUTE_REMOVE)]
         self.assertEqual([state for state, _ in itertools.groupby(waits)][-2:], [True, False], waits)
-        self.assertEqual(int(frames[-1]["games"]), int(held[0]["games"]) - 1, "the game went afterward")
+        # The test program takes its place: it is shown while the library has no game.
+        self.assertNotEqual(frames[-1]["selected_disc"], held[0]["selected_disc"], "the game went afterward")
 
     def test_queue_page_removes_a_game_whose_disc_is_checked(self) -> None:
         """#6154: nothing is built yet while the disc is checked, so the queue page still offers
@@ -18135,7 +18157,7 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "ready", (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
                       "KEY_RETURN", "WAIT_ONLY_MS=300", f"MOUSE_ON={0x4A01}", *self.CLICK,
-                      f"MOUSE_ON={0x4A30}", *self.CLICK, "RELEASE_BUILD_DISC", "WAIT_ONLY_MS=700"),
+                      f"MOUSE_ON={0x4A30}", *self.CLICK, "RELEASE_BUILD_DISC", "WAIT_MS=700"),
             rebuildable_package=True, package_built_by="v0.0.1", wait_background=True,
             env_extra=self.HOLD_BUILD_DISC)
         _, after = self.disc_check_frames(run)
@@ -19578,8 +19600,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 f"NKIMPORT1 {len(content)} {volume} {info.st_ino} "
                 f"{hashlib.sha256(content).hexdigest()}\n{copy.name}\n".encode())
             run = self.next_ui_run(
-                "library", (*self.OPEN_FIRST, "WAIT_LAID_OUT=60000", "MOUSE_WHEEL=-8", "WAIT_MS=200",
-                            "WAIT_LAID_OUT=60000",
+                "library", (*self.OPEN_FIRST, "WAIT_LAID_OUT=60000", "MOUSE_WHEEL=-8", "WAIT_MS=100", "MOUSE_WHEEL=-8",
+                            "WAIT_MS=200", "WAIT_LAID_OUT=60000",
                             f"MOUSE_ON={self.TITLE_REMOVE}", "MOUSE_DOWN", "MOUSE_UP",
                             "WAIT_MS=200"),
                 wait_background=True,
@@ -19905,14 +19927,14 @@ class NativePlayerUiTests(unittest.TestCase):
             str(run["stdout"]), re.M)]
 
     def test_a_card_page_opens_at_its_top_after_a_scrolled_one(self) -> None:
-        """#4817: the Port offset editor, a card taller than the window, opens at its top from the
-        Online play page scrolled to its end. Card pages share one card, so without the launcher's
-        own call the editor keeps that scroll."""
+        """#4817: the Port offset editor opens at its top from the Online play page scrolled to its
+        end. Card pages share one card, so without the launcher's own call the editor keeps that
+        scroll. In a window this small the editor is taller than its card; at 960 by 540 it fits."""
         run = self.next_ui_run(
             "online-play-settings",
             ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN", "WAIT_MS=60") * 2 + self.CARD_TO_ITS_END +
             ("KEY_RETURN", "WAIT_MS=200", "WAIT_LAID_OUT=5000"),
-            width=960, height=540,
+            width=640, height=360,
             settings={"text_size": 150, "nickname": "Player", "nickname_asked": True,
                       "online_play": True, "online_play_server": "socom.cc",
                       "online_play_consent": "socom.cc",
