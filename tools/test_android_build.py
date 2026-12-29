@@ -6801,9 +6801,11 @@ _HTTPS_GET_PROBE = """package io.github.jstar269.nakagawa;
 import java.io.*;
 import java.net.*;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
 
 public final class HttpsGetProbe {
     static final List<String> log = Collections.synchronizedList(new ArrayList<>());
+    static final CountDownLatch asked = new CountDownLatch(1);
 
     /** Waits for the request's own thread to end, as close() does not. */
     static void ended() throws InterruptedException {
@@ -6820,6 +6822,8 @@ public final class HttpsGetProbe {
         final byte[] body;
         final boolean failConnect;
         final boolean failRead;
+        /** Set: the answer comes only when the connection is told to stop, and before that call is back. */
+        CountDownLatch stopped;
         Fake(URL url, int status, String location, long length, byte[] body,
              boolean failConnect, boolean failRead) {
             super(url);
@@ -6827,13 +6831,23 @@ public final class HttpsGetProbe {
             this.body = body; this.failConnect = failConnect; this.failRead = failRead;
         }
         @Override public void connect() {}
-        @Override public void disconnect() { log.add("disconnect"); }
+        @Override public void disconnect() {
+            log.add("disconnect");
+            if (stopped == null || stopped.getCount() == 0) return;
+            stopped.countDown();
+            try { ended(); } catch (InterruptedException e) { throw new AssertionError(e); }
+        }
         @Override public boolean usingProxy() { return false; }
         @Override public void setRequestProperty(String key, String value) { log.add("header " + key + "=" + value); }
         @Override public int getResponseCode() throws IOException {
             log.add("follow=" + getInstanceFollowRedirects() + " cache=" + getUseCaches()
                     + " connect=" + getConnectTimeout() + " read=" + getReadTimeout()
                     + " method=" + getRequestMethod());
+            if (stopped != null) {
+                asked.countDown();
+                try { stopped.await(); } catch (InterruptedException e) { throw new AssertionError(e); }
+                throw new SocketException("Socket closed");
+            }
             if (failConnect) throw new IOException("no route");
             return status;
         }
@@ -6855,12 +6869,25 @@ public final class HttpsGetProbe {
     public static void main(String[] args) throws Exception {
         // args: url status location length body failConnect failRead readSize
         int[] opened = {0};
+        boolean cancel = args[7].equals("0");   // given up while the server is silent
         HttpsGet get = HttpsGet.open(args[0], "NakagawaRecomp/Test", url -> {
             opened[0]++;
-            return new Fake(url, Integer.parseInt(args[1]), args[2].isEmpty() ? null : args[2],
-                            Long.parseLong(args[3]), args[4].getBytes("UTF-8"),
-                            args[5].equals("1"), args[6].equals("1"));
+            Fake fake = new Fake(url, Integer.parseInt(args[1]), args[2].isEmpty() ? null : args[2],
+                                 Long.parseLong(args[3]), args[4].getBytes("UTF-8"),
+                                 args[5].equals("1"), args[6].equals("1"));
+            if (cancel) fake.stopped = new CountDownLatch(1);
+            return fake;
         });
+        if (cancel) {
+            asked.await();
+            get.close();
+            ended();
+            for (Thread thread : Thread.getAllStackTraces().keySet()) {
+                if (thread.getName().equals("nakagawa-https-stop")) thread.join(10000);
+            }
+            for (String line : log) System.out.println(line);
+            return;
+        }
         boolean answered = get != null && get.answered(10000) && get.status != HttpsGet.NO_ANSWER;
         System.out.println("opened=" + opened[0]);
         if (!answered) {
@@ -7497,6 +7524,12 @@ class AndroidHttpsGetTests(unittest.TestCase):
         self.assertIn("disconnect", self._get("https://api.github.com/r", fail_connect=True))
         self.assertEqual(self._get("https://api.github.com/r", body="x", fail_read=True)[2],
                          "read= last=-1")
+
+    def test_a_cancelled_request_is_disconnected_once(self) -> None:
+        """The connection is told to stop while the network thread waits in it. That thread is then
+        free before disconnect() is back. Failing before: it disconnected the same connection too."""
+        out = self._get("https://api.github.com/r", read_size=0)
+        self.assertEqual(out.count("disconnect"), 1, out)
 
     def test_only_https_is_asked_for(self) -> None:
         for url in ("http://api.github.com/r", "ftp://api.github.com/r", "not a url"):

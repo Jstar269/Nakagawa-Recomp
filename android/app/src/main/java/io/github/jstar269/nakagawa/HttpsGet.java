@@ -163,22 +163,24 @@ final class HttpsGet {
         mClosed = true;
         HttpURLConnection connection = mConnection;
         boolean busy = !mAnswer.isDone() || (mRead != null && !mRead.isDone());
-        if (busy && connection != null) {
+        boolean told = busy && connection != null;
+        if (told) {
             Thread stop = new Thread(() -> disconnect(connection), "nakagawa-https-stop");
             stop.setDaemon(true);
             stop.start();
         }
-        mNetwork.execute(this::release);
+        mNetwork.execute(() -> release(told));
         mNetwork.shutdown();   // the release above still runs
     }
 
-    private void release() {
+    /** {@code told}: the other thread disconnects, perhaps at this moment. */
+    private void release(boolean told) {
         try {
             if (mBody != null) mBody.close();
         } catch (IOException | RuntimeException ignored) {
             // The connection is released below whatever the stream said.
         }
-        if (mConnection != null) disconnect(mConnection);
+        if (!told && mConnection != null) disconnect(mConnection);
     }
 
     private static void disconnect(HttpURLConnection connection) {
