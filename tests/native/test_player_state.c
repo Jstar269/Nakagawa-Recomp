@@ -14887,6 +14887,16 @@ static int queued_disc_choice(PlayerApp *app, PlayerBuildDiscResult *result) {
     char request_disc[MAX_DISC_ID_LEN];
     memcpy(request_disc, request.disc_id, sizeof(request_disc));
     player_build_disc_read(&request, NULL, NULL, &answer);
+    /* A match rests on that one file: with the others in it, the answer would never stand. */
+    for (int i = 0; answer.result == PLAYER_BUILD_DISC_MATCHES && i < request.image_count; i++) {
+        PlayerBuildDiscRequest alone = request;
+        PlayerBuildDiscAnswer one;
+        alone.images = &request.images[i];
+        alone.image_count = 1;
+        if (strcmp(request.images[i].iso_path, answer.iso_path) != 0) continue;
+        player_build_disc_read(&alone, NULL, NULL, &one);
+        assert(one.result == PLAYER_BUILD_DISC_MATCHES && one.files == answer.files);
+    }
     player_build_disc_request_free(&request);
     if (result) *result = answer.result;
     player_app_cancel_package_build(app);
