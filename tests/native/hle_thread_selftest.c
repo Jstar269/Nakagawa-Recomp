@@ -5023,6 +5023,44 @@ static void test_runtime_placed_module_buffer(const char *alpha_path, const char
     sr_module_code_reset();
 }
 
+/* The runtime keeps a fixed number of module records. They are none of the PSP's memory, so one
+ * load more is a named boundary from either loader (docs/LLE_FIDELITY_ARCHITECTURE.md, "Memory
+ * policy"). MUTANT: answer NO_MEMORY for a full table -- the partition would look full. */
+static void test_runtime_module_table_full(const char *alpha_guest, const char *alpha_path) {
+    extern void sr_hle_test_partition_reset(void);
+    uint32_t uid[SR_MODULE_CODE_MAX_BOUND];
+    unsigned loaded = 0u, unloaded = 0u;
+    expect(write_runtime_module_prx(alpha_path, 1u) &&
+               runtime_module_identity(alpha_path, &s_rt_alpha_code),
+           "module table: the module fixture is written");
+    sr_hle_test_module_reset();
+    sr_hle_test_partition_reset();
+    sr_module_code_reset();
+    sr_module_code_register(&s_rt_alpha_code);
+    const uint32_t size = rt_buffer_fill(alpha_path);
+    for (unsigned i = 0u; i < SR_MODULE_CODE_MAX_BOUND; i++) {
+        uid[i] = rt_load(alpha_guest, 0u);
+        loaded += uid[i] != 0u && (uid[i] & 0x80000000u) == 0u;
+    }
+    rt_capture_begin();
+    const uint32_t file = rt_load(alpha_guest, 0u);
+    const uint32_t buffer = rt_buffer_load(size, RT_BUFFER_ADDR, 0u);
+    const char *out = rt_capture_end();
+    expect(size != 0u && loaded == SR_MODULE_CODE_MAX_BOUND &&
+               file == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               buffer == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+               count_occurrences(out, "GUEST_MODULE_BOUNDARY: guest-module-table-full module=") == 2,
+           "module table: one load more is refused by name, from a file and from a buffer");
+    for (unsigned i = 0u; i < SR_MODULE_CODE_MAX_BOUND; i++)
+        unloaded += rt_lifecycle(sr_hle_test_unload_module, uid[i], 0u, 0u, 0u) == uid[i];
+    const uint32_t again = rt_load(alpha_guest, 0u);
+    expect(unloaded == SR_MODULE_CODE_MAX_BOUND && again != 0u && (again & 0x80000000u) == 0u,
+           "module table: every module unloads, and a load works again");
+    sr_hle_test_module_reset();
+    sr_hle_test_partition_reset();
+    sr_module_code_reset();
+}
+
 /* What the kernel lets a second instance do (uOFW modulemgr.c and loadcore.c, not measured). A
  * started module holds its library's name: another instance loads, but its start is refused with
  * SCE_KERNEL_ERROR_LIBRARY_FOUND until the holder stops. A module whose attribute allows a single
@@ -6314,6 +6352,7 @@ static void test_runtime_placed_modules(void) {
 
     test_runtime_placed_second_instance(alpha_guest, alpha_path);
     test_runtime_placed_module_buffer(alpha_path, delta_path);
+    test_runtime_module_table_full(alpha_guest, alpha_path);
     test_runtime_placed_library_holder(alpha_guest, alpha_path);
     test_module_link_limits(alpha_path, alpha_guest);
     test_module_load_call_order();

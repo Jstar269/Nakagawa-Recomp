@@ -1894,7 +1894,8 @@ uint32_t load_module_by_guest_path(const char *path, uint32_t option) {
     SrGuestModulePlacement placement = SR_GUEST_MODULE_FIXED;
     int declared = sr_title_config_guest_module(path, &file, &base, &required, &placement);
     LoadedModule *mod = alloc_loaded_module_slot();
-    if (!mod) return module_load_error("sceKernelLoadModule", SCE_KERNEL_ERROR_NO_MEMORY);
+    if (!mod)
+        return guest_module_boundary("guest-module-table-full", path, "every module record is in use");
     s_last_prx_entry = 0;
     s_last_prx_stop = 0;
     s_last_prx_base = 0;
@@ -3176,7 +3177,7 @@ static uint32_t h_LoadModuleBufferUsbWlan(CpuState *s) {
     LoadedModule *mod = alloc_loaded_module_slot();
     if (!mod) {
         free(bytes);
-        return module_load_error(api, SCE_KERNEL_ERROR_NO_MEMORY);
+        return guest_module_boundary("guest-module-table-full", name, "every module record is in use");
     }
     const char *path = declared_guest_module_path(code);
     error = place_guest_module(code->name, code, bytes, size, opt.position, mod);
