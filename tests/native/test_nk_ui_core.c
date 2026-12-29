@@ -3183,6 +3183,11 @@ static int test_press_during_a_glide_only_stops_it(void) {
             CHECK(nk_ui_scroll_in_motion(ui), "and the list glides on");
             g_scroll_card = false;
         }
+        /* Launcher cards share a scroll container id (#4817). */
+        nk_ui_open_page(ui);
+        (void)glide_frame(ui, &clicks);
+        CHECK(scroll_offset(ui) == 0.0f && !nk_ui_scroll_in_motion(ui),
+              "the next page opens at the top without the old page's glide");
         nk_ui_destroy(ui);
     }
     return 1;

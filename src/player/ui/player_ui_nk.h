@@ -2044,7 +2044,7 @@ enum {
     PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN_CANCEL = 0x45B3u, /* its CANCEL */
     PLAYER_UI_ID_ACHIEVEMENTS_CONSENT_TEXT = 0x45B4u, /* RA's consent card: its scrolling text */
     PLAYER_UI_ID_ACHIEVEMENTS_AGREE = 0x45B5u,        /* RA's card: AGREE AND TURN ON */
-    PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT = 0x45C0u,  /* the Online play card's scrolling text */
+    PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT = 0x45C0u,  /* Online and Local play's scrolling text */
     PLAYER_UI_ID_SETTINGS_CHEAT_DB = 0x45B6u,
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
     PLAYER_UI_ID_CHEAT_DB_IMPORT = 0x45B8u,
@@ -2146,6 +2146,7 @@ enum {
 #define PLAYER_UI_ID_CONTROLLER_BUTTON_BASE_SPAN 0x20u  /* PLAYER_UI_CONTROLLER_CONTROLS */
 #define PLAYER_UI_ID_CONTROLLER_GLYPH_BASE_SPAN 0x20u
 #define PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS_SPAN 0x08u  /* two arrows for each direction */
+#define PLAYER_UI_ID_ROOM_FIRST_SPAN 0x08u            /* NkLanDiscovery.rooms */
 #define PLAYER_UI_ID_LIBRARY_ITEM_BASE_SPAN 0x1000u    /* NK_MAX_GAMES */
 #define PLAYER_UI_ID_DISC_VERIFY_BASE_SPAN 0x100u      /* progress, cancel, results */
 #define PLAYER_UI_ID_NICKNAME_KEY_BASE_SPAN 0x40u     /* UI_KEYBOARD_KEY_COUNT */

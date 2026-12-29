@@ -4397,10 +4397,13 @@ static void test_up_shows_the_top_of_the_page(void) {
     g_flow_text_size_pct = saved_text_size_pct;
 }
 
-/* The window and text sizes the opening pages are checked at. */
+/* 200 and 225 are requests for unsupported text sizes. NkUiViewport falls back
+   to 100 for both. The launcher offers 100, 125 and 150. The toolkit also takes 90. */
 static const struct { int w, h, pct; } k_opening_sizes[] = {
-    {1280, 720, 100}, {1280, 720, 125}, {1280, 720, 150},
-    {960, 540, 100}, {960, 540, 125}, {960, 540, 150}
+    {853, 480, 90}, {853, 480, 100}, {853, 480, 125}, {853, 480, 150}, {853, 480, 200}, {853, 480, 225},
+    {960, 540, 90}, {960, 540, 100}, {960, 540, 125}, {960, 540, 150}, {960, 540, 200}, {960, 540, 225},
+    {1280, 720, 90}, {1280, 720, 100}, {1280, 720, 125}, {1280, 720, 150}, {1280, 720, 200}, {1280, 720, 225},
+    {1366, 705, 90}, {1366, 705, 100}, {1366, 705, 125}, {1366, 705, 150}, {1366, 705, 200}, {1366, 705, 225}
 };
 
 /* The part of the page `draw` shows that scrolls as a whole: a card page's card, or a page's
@@ -4422,12 +4425,20 @@ static NkUiId page_scroller(const NkUi *ui, const NkUiDrawList *draw, NkUiScroll
     return 0u;
 }
 
-/* Whether the first line `id` draws is on the window whole; true when the page has no such text. */
-static bool first_line_whole(const NkUiDrawList *draw, NkUiId id) {
+/* Check the first line after the title in draw order. On Steam artwork with a key,
+   "What is sent" comes first and FLOW_ID_LEAD comes last. */
+static bool opening_lines_whole(const NkUiDrawList *draw, NkUiId scroller) {
+    bool first = false;
+    bool title = false;
     for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
         const NkUiDrawCmd *cmd = &draw->cmd[i];
-        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id) continue;
-        return cmd->clip[1] == cmd->bounds[1] && cmd->clip[3] == cmd->bounds[3];
+        if (scroller && cmd->kind == NK_UI_DRAW_SCISSOR_START && cmd->element_id == scroller) first = true;
+        if (cmd->kind != NK_UI_DRAW_TEXT) continue;
+        if (!first && !title && cmd->element_id != FLOW_ID_EYEBROW && cmd->element_id != FLOW_ID_TITLE) continue;
+        if (cmd->clip[1] != cmd->bounds[1] || cmd->clip[3] != cmd->bounds[3]) return false;
+        if (title && cmd->element_id != FLOW_ID_TITLE) break;
+        first = false;
+        title = cmd->element_id == FLOW_ID_TITLE;
     }
     return true;
 }
@@ -4482,7 +4493,7 @@ static void test_every_page_opens_at_its_top(void) {
                     /* A running build's card follows its newest line of output instead
                        (test_build_log_follows_newest_line). */
                     else if (which != FLOW_BUILD && which != FLOW_BUILD_PARTS &&
-                             !first_line_whole(draw, FLOW_ID_TITLE)) wrong = "cuts its title";
+                             !opening_lines_whole(draw, scroller)) wrong = "cuts its first lines";
                     else if (scroller != 0u && page.max_offset > 0.5f &&
                              !draw_list_rect_for_id(draw, nk_ui_child_id(scroller,
                                                     NK_UI_SCROLLBAR_THUMB_PART), box)) {
@@ -4597,7 +4608,7 @@ static void test_refused_editor_shows_why(void) {
                                   strstr(dump, refused[e].last) == NULL)) {
                 wrong = "does not say all of why Done was refused";
             }
-            if (wrong == NULL && !first_line_whole(draw, FLOW_ID_TITLE)) wrong = "cuts its title";
+            if (wrong == NULL && !opening_lines_whole(draw, FLOW_ID_CARD)) wrong = "cuts its first lines";
             if (wrong != NULL) {
                 fprintf(stderr, "  the refused %s editor at %d x %d, %d%% text %s\n", refused[e].name, w, h,
                         k_opening_sizes[z].pct, wrong);
@@ -7492,7 +7503,8 @@ static void test_settings_pages(void) {
                   strstr(dump, "\"JOIN ANOTHER DEVICE\"") != NULL &&
                   strstr(dump, "CHANGE SERVER") == NULL,
               "the Local play card names the host's subnet and offers its four buttons at 960 x 540");
-        CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, FLOW_ID_CARD,
+        CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
+                                   PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT,
                                    (const char *const[]){"players can join."}, 1u),
               "the Local play card says to its end what everyone in the room needs (#4952)");
         g_cross_play = false;
@@ -7516,7 +7528,8 @@ static void test_settings_pages(void) {
             CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 640, 480, dump, sizeof(dump)) &&
                       dump_says(dump, "Start the game on the hosting device first.") &&
                       dump_says(dump, "the room's name, your console ID") &&
-                      flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 640, 480, FLOW_ID_CARD,
+                      flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 640, 480,
+                                           PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT,
                                            last, 3u),
                   "the Local play card's Join text can be read whole at 640 x 480 and 150% text");
             g_local_play_card_line = host_line;
@@ -7543,6 +7556,11 @@ static void test_settings_pages(void) {
         g_discovery.count = 1;
         strcpy(g_discovery.rooms[0].label, "Sam / Tennis");
         strcpy(g_discovery.rooms[0].address, "192.168.1.21");
+        for (size_t z = 0u; z < sizeof(k_opening_sizes) / sizeof(k_opening_sizes[0]); ++z) {
+            CHECK(online_play_card_reads(k_opening_sizes[z].w, k_opening_sizes[z].h,
+                                         k_opening_sizes[z].pct, true),
+                  "Local play scrolls the room list between its heading and its buttons");
+        }
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
                   dump_says(dump, "Sam / Tennis") &&
                   settings_op_is(activate_flow_button(PLAYER_UI_ID_ROOM_FIRST, FLOW_SETTINGS_ONLINE_PLAY_CARD),
@@ -7639,7 +7657,7 @@ static void test_settings_pages(void) {
         for (int pct = 100; pct <= 150 && (state & 6) == 0; pct += 50) {
             g_flow_text_size_pct = pct;
             CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 640, 480,
-                                       local ? FLOW_ID_CARD : PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, told,
+                                       PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, told,
                                        local ? 4u : 2u),
                   "who sees whom, and what a pause does, can be read whole at 640 x 480");
         }
@@ -13349,14 +13367,15 @@ static const NkUiDrawList *flow_case_redraw(NkUi *ui, FlowCase which, int width,
     return draw;
 }
 
-/* #1139, #4756: the consent card as a keyboard or pad player meets it. Its first lines (what
-   Online play does, the server, who can see you) and its buttons TURN ON, NOT NOW and CHANGE
-   SERVER show at once. The full list scrolls in its own box between them (`must_scroll`: it
+/* #1139, #4756, #4817: Online and Local play open with their first lines and buttons
+   in view. The full list scrolls in its own box between them (`must_scroll`: it
    does at the 960 x 540 minimum with Larger (150%) text), and the card says how: Page Up (the
    Page Up key, or a pad's left trigger: both arrive as NK_UI_EV_PAGE) and Page Down move the
    box a view less one line, and so does the mouse wheel over it. Focus on a button never moves
    it, and the first lines stay where they are while it scrolls. */
 static bool online_play_card_reads(int width, int height, int text_pct, bool must_scroll) {
+    const bool local = g_local_play_card_line != NULL;
+    const char *lead = local ? "Play with the devices" : "Online play lets this game";
     NkUi *ui = NULL;
     const NkUiDrawList *draw;
     NkUiEvent page;
@@ -13377,9 +13396,10 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
         }
         ok = nk_ui_scroll_state(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &state) &&
              draw_shows(draw, "TURN ON") && draw_shows(draw, "NOT NOW") &&
-             draw_shows(draw, "CHANGE SERVER") && draw_shows(draw, "Online play lets this game") &&
-             draw_shows(draw, "relay-usa.arenaanywhere.site") &&
-             (must_scroll || draw_shows(draw, "your IP address and nickname"));
+             opening_lines_whole(draw, FLOW_ID_CARD) && draw_shows(draw, lead) &&
+             (local ? draw_shows(draw, "EXPERIMENTAL") && draw_shows(draw, "Local play")
+                    : draw_shows(draw, "CHANGE SERVER") && draw_shows(draw, "relay-usa.arenaanywhere.site") &&
+                          (must_scroll || draw_shows(draw, "your IP address and nickname")));
     }
     scrolls = state.max_offset > 0.5f;
     if (ok && !scrolls) {
@@ -13395,7 +13415,7 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
             nk_ui_push_event(ui, &page);
             draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
             ok = nk_ui_scroll_state(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &state) &&
-                 state.offset > 0.5f && draw_shows(draw, "Online play lets this game") &&
+                 state.offset > 0.5f && opening_lines_whole(draw, FLOW_ID_CARD) && draw_shows(draw, lead) &&
                  draw_shows(draw, "NOT NOW");
         }
         page.dir = NK_UI_DIR_LEFT;
@@ -13405,7 +13425,7 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
             draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
         }
         ok = ok && nk_ui_scroll_state(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &state) &&
-             state.offset < 0.5f && draw_shows(draw, "Online play lets this game");
+             state.offset < 0.5f && draw_shows(draw, lead);
         if (ok) stage = "wheel";
         if (ok && nk_ui_element_rect(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &box)) {
             NkUiEvent wheel;
@@ -13422,6 +13442,14 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
         } else {
             ok = false;
         }
+    }
+    if (ok && local) {
+        stage = "Down from Join";
+        nk_ui_focus(ui, PLAYER_UI_ID_LOCAL_PLAY_JOIN);
+        (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
+        push_nav(ui, NK_UI_DIR_DOWN);
+        draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
+        ok = nk_ui_focused(ui) == PLAYER_UI_ID_DISCOVER && draw_shows(draw, "FIND ROOMS");
     }
     if (!ok) {
         fprintf(stderr, "  the card at %d x %d, %d%% text, %s: offset %.1f of %.1f\n", width, height,

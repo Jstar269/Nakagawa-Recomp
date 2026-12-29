@@ -867,6 +867,20 @@ static Clay__ScrollContainerDataInternal *nk_ui_clay_scroll_data(uint32_t id) {
     return NULL;
 }
 
+/* A flick on the old page must not move the new one when Clay reuses a container.
+   Leave the new page's requested starting offsets alone. */
+void nk_ui_clay_open_page(void *opaque_clay) {
+    NkUiClay *clay = (NkUiClay *)opaque_clay;
+    if (clay == NULL || clay->context == NULL) return;
+    Clay__ScrollContainerDataInternalArray *all = &clay->context->scrollContainerDatas;
+    for (int32_t i = 0; i < all->length; ++i) {
+        Clay__ScrollContainerDataInternal *data = &all->internalArray[i];
+        data->scrollPosition.y = 0.0f;
+        data->scrollMomentum.y = 0.0f;
+        data->pointerScrollActive = false;
+    }
+}
+
 /* Where in `over`, Clay's list of what is under the pointer, the innermost
    vertical scroll container stands that has more content than room, or -1. The
    list has each element after its ancestors. */

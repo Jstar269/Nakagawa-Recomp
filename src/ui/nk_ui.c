@@ -336,6 +336,7 @@ bool nk_ui_clay_element_rect(void *clay, NkUiId id, NkUiRect *out);
 void nk_ui_clay_set_pointer(void *clay, float x, float y, bool down);
 bool nk_ui_clay_press(void *clay);
 bool nk_ui_clay_dragged(void *clay);
+void nk_ui_clay_open_page(void *clay);
 void nk_ui_clay_scroll_to(void *clay, NkUiId id, float offset);
 bool nk_ui_clay_scroll_state(void *clay, NkUiId id, NkUiScrollState *out);
 bool nk_ui_clay_wheel_scrolls(void *clay);
@@ -794,14 +795,11 @@ void nk_ui_cancel_press(NkUi *ui) {
 }
 
 void nk_ui_open_page(NkUi *ui) {
-    size_t i;
     if (ui == NULL) return;
     ui->final_count = 0u;   /* the new page's are not on the screen yet */
     /* Pages share container ids (every card page is one card), so the old page's scroll would
        carry over. A page that keeps a scroll of its own asks for it when it is drawn. */
-    for (i = 0u; i < ui->laid_count; ++i) {
-        nk_ui_clay_scroll_to(ui->clay, ui->laid_ids[i], 0.0f);
-    }
+    nk_ui_clay_open_page(ui->clay);
     nk_ui_focus_open_page(ui->focus_graph);
 }
 

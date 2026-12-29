@@ -255,12 +255,18 @@ When the focused control itself goes (a card replaced or removed under it) or tu
 stand-in (see Focus), and that control is scrolled into view as a move would scroll it.
 
 A page opens at its top, its first line in view, whichever control its first focus is on (#4817): when the page
-changes, the player calls `nk_ui_open_page`, which puts every container at its top and leaves the first focus where
+changes, the player calls `nk_ui_open_page`, which stops any glide, puts each container at its top and leaves focus where
 it is, below the edge or not, until the user moves or presses. Coming back to a page is the exception: the control the
 user left it by is scrolled into view (`nk_ui_focus_return`). What goes on below the edge shows a scroll bar, a card
 page's card included. A card page whose buttons would lie under the edge keeps them in a foot that does not scroll
 (`scr_flow_begin_footed`, `scr_flow_foot`), and Down takes each row of the card, cut off or not, before the foot. The
-running build's card is the one page that opens elsewhere: it follows its newest line of output.
+running build follows its newest line of output, even when that moves the title out of view. Scroll away
+to read earlier lines. Scrolling back to the newest line or the end resumes following.
+
+Online play and Local play keep the heading and the decision buttons in view. The text between them scrolls
+in its own box, including the room search and its results on Local play. Page Up and Page Down or the pad's
+triggers scroll the box. On the keyboard forms at 150% text, the small label sits beside the title so the
+first line of help fits above the field, the reason for a refusal and the keys.
 
 A button whose action can't be undone carries `NK_UI_BUTTON_FINAL` (#4318): it counts only a press that began once it
 had been on the screen for a second (`NK_UI_FINAL_WAIT_S`), from the pointer, a finger, the keyboard and a controller
