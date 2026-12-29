@@ -1653,10 +1653,14 @@ void sr_ge_vram_write_prepare(uint32_t physical_addr, uint32_t width) {
     ge_thread_gate(GE_THREAD_WAIT_VRAM_WRITE);
     uint32_t canonical = sr_vram_cpu_aperture(physical_addr)
                        ? sr_vram_cpu_address(physical_addr) : SR_PHYS(physical_addr);
-    if (s_zbuf_guest_dirty && ge_zbuf_range_overlaps(canonical, width) &&
-        !ge_zbuf_materialize_current())
-        ge_vram_coherence_failure("VRAM_DEPTH_WRITEBACK_FAILED",
-                                  "the GE depth surface could not be preserved before a CPU store yet.");
+    if (ge_zbuf_range_overlaps(canonical, width)) {
+        if (!ge_zbuf_materialize_current())
+            ge_vram_coherence_failure("VRAM_DEPTH_WRITEBACK_FAILED",
+                                      "the GE depth surface could not be preserved before a CPU store yet.");
+        /* Bulk stores can finish with just sr_gpu_vram_dirty. Reload their bytes
+         * before another depth draw can write the whole surface back. */
+        s_zbuf_guest_valid = 0;
+    }
     if (s_gpu && s_gpu->vram_write_prepare &&
         !s_gpu->vram_write_prepare(canonical, width))
         ge_vram_coherence_failure("VRAM_DEPTH_WRITEBACK_FAILED",

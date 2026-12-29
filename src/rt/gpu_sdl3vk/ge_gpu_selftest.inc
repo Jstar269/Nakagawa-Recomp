@@ -21160,15 +21160,10 @@ static int rbr_scaled(const char *name) {
  * starts in: B below its 272 rows, C from its row 100 on, B's place with a stride of 256, and a 4444 picture over B; with depth
  * drawn over A or B, words the CPU writes, and rows it reads. A read is one or two sprites in M that show 100 x 60 texels of the 512 x 512
  * texture at A, or 40 rows into it, one texel to a pixel, so M must be ge.c's picture. Every operation is on whole pixels.
- * RRR_SEQS (a build flag) runs more of them; a failure names its sequence and that one's operations.
- * The sequences without depth must all be ge.c's. With depth the ones in k_rrr_known are not. In twelve of them the GPU is
- * wrong: whether depth or colour is newer in a place that both were drawn over is judged by the whole image. In 92 ge.c is:
- * it writes back every row of the depth it holds, also rows that colour was drawn over since. Any other sequence that differs
- * fails the case, and so does a listed one that no longer does: take it off the list. */
+ * RRR_SEQS (a build flag) runs more of them. Every sequence must match ge.c, with and without depth. */
 #ifndef RRR_SEQS
 #define RRR_SEQS 160u
 #endif
-static const uint8_t k_rrr_known[] = { 11, 25, 27, 34, 42, 59, 70, 91, 92, 101, 119, 132, 153 };   /* 92: ge.c */
 #define RRR_OPS 16u
 typedef struct { uint8_t what, pic; uint16_t x0, y0, x1, y1; uint32_t value; } RrrOp;
 enum { RRR_DRAW, RRR_READ, RRR_DEPTH, RRR_STORE, RRR_LOAD, RRR_WHATS };
@@ -21283,7 +21278,7 @@ static int coherence_run_rtt_rows_random(void) {
     int ok = gpu && sw && vram;
     if (vram) memcpy(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
     const unsigned long bind0 = s_cnt_span_bind, direct0 = s_cnt_rtt_direct, span0 = s_cnt_rtt_span;
-    unsigned bad[2] = { 0u, 0u }, reads = 0, known_wrong = 0;
+    unsigned bad[2] = { 0u, 0u }, reads = 0;
     for (uint32_t n = 0; ok && n < 2u * RRR_SEQS; n++) {
         const uint32_t seq = n / 2u;
         const int depth = (int)(n & 1u);
@@ -21294,14 +21289,7 @@ static int coherence_run_rtt_rows_random(void) {
         for (uint32_t i = 0; ok && i < 480u * FB_H; i++)
             if (((gpu[i] ^ sw[i]) & 0xFFFFFFu) && !wrong++) first = i;
         for (uint32_t i = 0; i < RRR_OPS; i++) reads += op[i].what == RRR_READ;
-        int known = 0;
-        for (uint32_t i = 0; depth && i < sizeof k_rrr_known; i++) known |= k_rrr_known[i] == seq;
-        if (wrong && known) known_wrong++;
-        if (ok && known && !wrong) {
-            fprintf(stderr, "gpu coherence selftest [%s]: sequence %u with depth is right now: take it off k_rrr_known\n", name, seq);
-            bad[1]++;
-        }
-        if (!wrong || known) continue;
+        if (!wrong) continue;
         bad[depth]++;
         fprintf(stderr, "gpu coherence selftest [%s]: sequence %u%s: %u pixels differ, the first in sprite %u at (%u,%u): GPU %06x, "
                 "ge.c %06x\n", name, seq, depth ? " with depth" : "", wrong, first / 480u / 64u * 4u + first % 480u / 120u,
@@ -21317,14 +21305,13 @@ static int coherence_run_rtt_rows_random(void) {
     *s_ge = saved;
     free(gpu); free(sw); free(vram);
     if (!ok || bad[0] || bad[1] || !bind || direct <= bind || !span) {
-        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u of %u sequences without depth differ from ge.c, and %u with depth are not as the %u known ones say; "
-                "%lu direct binds, %lu textures from pictures, %lu decodes\n", name, bad[0], RRR_SEQS, bad[1], known_wrong,
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u of %u sequences without depth differ from ge.c, and %u with depth. "
+                "%lu direct binds, %lu textures from pictures, %lu decodes\n", name, bad[0], RRR_SEQS, bad[1],
                 direct, bind, span);
         return 0;
     }
-    printf("gpu coherence selftest: PASS %-22s sequences=%u reads=%u: ge.c's pixels (%lu direct binds, %lu of them put together from "
-           "pictures, %lu decodes); with depth over the pictures too, %u known ones of %u differ\n", name, RRR_SEQS, reads, direct,
-           bind, span, known_wrong, RRR_SEQS);
+    printf("gpu coherence selftest: PASS %-22s sequences=%u reads=%u: ge.c's pixels with and without depth "
+           "(%lu direct binds, %lu from several pictures, %lu decodes)\n", name, 2u * RRR_SEQS, reads, direct, bind, span);
     return 1;
 }
 
@@ -31245,10 +31232,8 @@ static const OvoPlace k_ovo_place[OVO_PLACES] = {
 #define OVO_STEPS 15
 #define OVO_SHOWS 3
 typedef struct { char op; uint8_t k; int16_t x, y, w, h; uint8_t c, src; int16_t sx, sy; } OvoStep;
-/* `m_only`: 1, the pixels of M alone are compared at the end; OVO_DIRECT, all of VRAM is, and the sprite must bind
- * its picture's image, which keeps the detail of a higher render scale. */
-#define OVO_DIRECT 2
-typedef struct { const char *name; OvoStep steps[OVO_STEPS]; int m_only; } OvoCell;
+enum { OVO_PIXELS, OVO_DIRECT, OVO_BLIT };
+typedef struct { const char *name; OvoStep steps[OVO_STEPS]; int path; } OvoCell;
 typedef struct { uint32_t *shown[OVO_SHOWS], *vram; int shows; } OvoRun;
 
 static uint32_t ovo_at(uint8_t k, int x, int y) {
@@ -31298,7 +31283,7 @@ static uint32_t ovo_list(const OvoStep *s) {
         stp_emit(&l, 0x04, (6u << 16) | 2u);
     } else {
         uint32_t vaddr = 0x08060000u;
-        stp_emit(&l, 0xD3, s->op == 'z' ? 0x401u : 0x301u);        /* clear mode: depth, or colour and alpha */
+        stp_emit(&l, 0xD3, s->op == 'z' ? 0x401u : s->op == 'D' ? 0x701u : 0x301u);
         stp_emit(&l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
         stp_sprite(&l, &vaddr, tch_colour(s->c, 5u), s->x, s->y, (float)(s->x + s->w), (float)(s->y + s->h),
                    (float)(1000 * s->c + 77));
@@ -31398,10 +31383,12 @@ static int coherence_run_overlap_plain(void) {
     GeState saved = *s_ge;
     const GeGpuReplayStats before = s_replay_stats;
     const unsigned long submit0 = s_cnt_submit, back0 = s_cnt_readback, up0 = s_cnt_upload, blit0 = s_cnt_xferblit;
+    const unsigned long depth0 = s_cnt_depth_commit;
     int ok = 1;
     for (uint32_t f = 0; ok && f < OVO_PLAIN_FRAMES; f++) {
         const uint8_t back = f & 1u ? OVO_M : OVO_S;
-        const OvoStep tile = { 'd', OVO_A, 0, 0, 64, 64, (uint8_t)(f + 1u), 0, 0, 0 };
+        /* Clear the separate depth buffer too on alternate frames. It should stay on the GPU. */
+        const OvoStep tile = { f & 1u ? 'D' : 'd', OVO_A, 0, 0, 64, 64, (uint8_t)(f + 1u), 0, 0, 0 };
         ok = ovo_step(&tile, 1, NULL);
         for (uint32_t i = 0; ok && i < 300u; i++) {
             const OvoStep s = { 't', back, (int16_t)(i % 30u * 16u), (int16_t)(i / 30u * 16u), 16, 16, 0, OVO_A,
@@ -31419,6 +31406,10 @@ static int coherence_run_overlap_plain(void) {
                                         s_replay_stats.queue_submits - before.queue_submits, waits, s_cnt_upload - up0 };
     const unsigned long long want[5] = { 4, 8, s_scale > 1 ? got[2] : s_twin ? 16 : 12, s_scale > 1 ? got[3] : 4, 3 };
     const unsigned long blits = s_cnt_xferblit - blit0;
+    if (s_cnt_depth_commit != depth0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %lu extra depth write-backs\n", name, s_cnt_depth_commit - depth0);
+        ok = 0;
+    }
     *s_ge = saved;
     coherence_reset_targets();
     coherence_reset_depths();
@@ -31437,6 +31428,20 @@ static int coherence_run_overlap_plain(void) {
 
 static int coherence_run_overlap_order(void) {
     static const OvoCell cells[] = {
+        /* #6176: PSP-VRAM-MIRROR-001 puts Z's first word at P (16,100).
+         * Leave the depth queued for the display or copy. Compare with ge.c. */
+        { "show-depth", { { 'd', OVO_P, 0, 96, 64, 16, 1, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 31, 8, 9, 0, 0, 0 },
+                          { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 } } },
+        { "copy-depth", { { 'd', OVO_S, 0, 0, 64, 16, 2, 0, 0, 0 }, { 'd', OVO_P, 0, 96, 64, 16, 1, 0, 0, 0 },
+                          { 'z', OVO_Z, 0, 0, 31, 8, 9, 0, 0, 0 }, { 'x', OVO_S, 0, 0, 64, 16, 0, OVO_P, 0, 96 } }, OVO_BLIT },
+        { "alternate-depth", { { 'd', OVO_P, 0, 96, 64, 16, 1, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 32, 8, 9, 0, 0, 0 },
+                               { 'd', OVO_P, 20, 100, 8, 4, 3, 0, 0, 0 }, { 'z', OVO_Z, 20, 0, 12, 8, 7, 0, 0, 0 },
+                               { 't', OVO_S, 0, 0, 64, 16, 7, OVO_P, 0, 96 } } },
+        /* A depth read must leave a newer copy between two runs of depth rows alone. */
+        { "copy-between-depths", { { 'd', OVO_P, 0, 96, 64, 64, 1, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 32, 8, 9, 0, 0, 0 },
+                                   { 'd', OVO_S, 0, 0, 64, 8, 3, 0, 0, 0 }, { 'z', OVO_Z, 0, 96, 32, 8, 7, 0, 0, 0 },
+                                   { 'x', OVO_P, 0, 120, 64, 8, 0, OVO_S, 0, 0 },
+                                   { 'r', OVO_P, 16, 100, 0, 0, 0, 0, 0, 0 } }, OVO_BLIT },
         /* the display shows P, whose newest pixels are in A's picture: P has none of its own, then has */
         { "show-inside", { { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 }, { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 },
                            { 'd', OVO_A, 30, 50, 40, 20, 2, 0, 0, 0 }, { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 } } },
@@ -31488,27 +31493,26 @@ static int coherence_run_overlap_order(void) {
         { "colour-then-depth", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
                                  { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
                                  { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
-        /* A drawn over the depth that the texture reads, and written back into P: the colour is the newer.
-         * M alone: the depth, written back last, covers A's pixels in VRAM, as before #5936 */
+        /* A drew over depth and wrote its newer colour back into P. */
         { "depth-then-colour", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
                                  { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
                                  { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
-                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
         /* the same, and the newer colour is still found: after a second write-back of other bytes, when it
          * starts right of the texture's first texel or fills only its last columns, and after more write-backs than a picture remembers */
         { "colour-then-small", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
                                  { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
                                  { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 10, 34, 8, 8, 4, 0, 0, 0 },
                                  { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 },
-                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
         { "colour-right-of-start", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
                                      { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 4, 120, 128, 160, 1, 0, 0, 0 },
                                      { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
-                                     { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 8, 4 } }, 1 },
+                                     { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 8, 4 } } },
         { "colour-in-last-columns", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
                                       { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 40, 120, 128, 160, 1, 0, 0, 0 },
                                       { 'r', OVO_A, 42, 122, 0, 0, 0, 0, 0, 0 },
-                                      { 't', OVO_M, 100, 100, 20, 20, 6, OVO_Z, 42, 4 } }, 1 },
+                                      { 't', OVO_M, 100, 100, 20, 20, 6, OVO_Z, 42, 4 } } },
         { "colour-then-many", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
                                 { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
                                 { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 10, 34, 8, 8, 4, 0, 0, 0 },
@@ -31516,20 +31520,20 @@ static int coherence_run_overlap_order(void) {
                                 { 'r', OVO_A, 32, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 50, 34, 8, 8, 6, 0, 0, 0 },
                                 { 'r', OVO_A, 52, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 70, 34, 8, 8, 7, 0, 0, 0 },
                                 { 'r', OVO_A, 72, 36, 0, 0, 0, 0, 0, 0 },
-                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
         /* the depth is the newer in the texture: A's newer box lies right of its columns, or below its rows; A
          * was drawn before the depth and only written back after it; and write-backs of other bytes
          * follow as many older ones as a picture remembers */
         { "depth-left-of-colour", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
                                     { 'd', OVO_A, 100, 128, 8, 40, 1, 0, 0, 0 }, { 'r', OVO_A, 102, 130, 0, 0, 0, 0, 0, 0 },
-                                    { 't', OVO_M, 100, 100, 40, 20, 6, OVO_Z, 0, 0 } }, 1 },
+                                    { 't', OVO_M, 100, 100, 40, 20, 6, OVO_Z, 0, 0 } } },
         { "depth-above-colour", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
                                   { 'd', OVO_A, 0, 200, 64, 8, 1, 0, 0, 0 }, { 'r', OVO_A, 2, 202, 0, 0, 0, 0, 0, 0 },
-                                  { 't', OVO_M, 100, 100, 40, 20, 6, OVO_Z, 0, 0 } }, 1 },
+                                  { 't', OVO_M, 100, 100, 40, 20, 6, OVO_Z, 0, 0 } } },
         { "depth-over-unwritten", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
                                  { 'b', OVO_A, 0, 120, 128, 160, 1, OVO_Z, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 12, 0, 0, 0 },
                                  { 'd', OVO_S, 0, 0, 8, 8, 3, 0, 0, 0 }, { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
-                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
         { "depth-after-many", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
                                 { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 10, 34, 8, 8, 4, 0, 0, 0 },
                                 { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 30, 34, 8, 8, 5, 0, 0, 0 },
@@ -31537,7 +31541,7 @@ static int coherence_run_overlap_order(void) {
                                 { 'r', OVO_A, 52, 36, 0, 0, 0, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
                                 { 'd', OVO_A, 70, 34, 8, 8, 7, 0, 0, 0 }, { 'r', OVO_A, 72, 36, 0, 0, 0, 0, 0, 0 },
                                 { 'd', OVO_A, 90, 34, 8, 8, 8, 0, 0, 0 }, { 'r', OVO_A, 92, 36, 0, 0, 0, 0, 0, 0 },
-                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
         /* a render target P behind its own depth buffer, at A's place; 64 rows of each are used, so no byte is
          * used twice. The second pass clears the depth again and samples P. With an upload behind P's rows, and
          * without */
@@ -31583,10 +31587,10 @@ static int coherence_run_overlap_order(void) {
         { "depth-queued-with-colour", { { 'z', OVO_Z, 300, 0, 8, 8, 5, 0, 0, 0 }, { 'd', OVO_P, 0, 96, 40, 40, 1, 0, 0, 0 },
                                         { 'b', OVO_M, 0, 0, 100, 60, 3, OVO_Z, 0, 0 },
                                         { 'z', OVO_Z, 300, 0, 8, 8, 9, 0, 0, 0 } } },
-        /* P itself drawn over the depth; M alone, as in depth-then-colour */
+        /* P itself drawn over the depth */
         { "colour-drawn-last", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
                                  { 'd', OVO_P, 0, 96, 128, 100, 1, 0, 0, 0 },
-                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
     };
     uint32_t *mem = (uint32_t *)malloc(2u * (OVO_SHOWS * DRAW_W * FB_H * 4u + (size_t)GEGPU_VRAM_BYTES));
     if (!mem) return 0;
@@ -31601,21 +31605,20 @@ static int coherence_run_overlap_order(void) {
     int ok = 1;
     for (size_t c = 0; c < sizeof cells / sizeof cells[0]; c++) {
         unsigned bad = 0;
-        const uint32_t from = cells[c].m_only == 1 ? k_ovo_place[OVO_M].fba / 4u : 0u;
-        const uint32_t words = cells[c].m_only == 1 ? 512u * FB_H : GEGPU_VRAM_BYTES / 4u;
-        const unsigned long direct0 = s_cnt_rtt_direct;
+        const unsigned long direct0 = s_cnt_rtt_direct, blit0 = s_cnt_xferblit;
         const int ran = ovo_run(&cells[c], 0, &run[0]) && ovo_run(&cells[c], 1, &run[1]);
-        const int bound = cells[c].m_only != OVO_DIRECT || s_cnt_rtt_direct > direct0;
+        const int bound = cells[c].path != OVO_DIRECT || s_cnt_rtt_direct > direct0;
+        const int copied = cells[c].path != OVO_BLIT || s_cnt_xferblit > blit0;
         for (int i = 0; ran && i < run[0].shows; i++)
             bad += ovo_differ(cells[c].name, "shown picture", i + 1, run[1].shown[i], run[0].shown[i], DRAW_W * FB_H, DRAW_W);
-        if (ran) bad += ovo_differ(cells[c].name, "VRAM as words of", 512, run[1].vram + from, run[0].vram + from, words, 512u);
-        if (!ran || bad || !bound) {
+        if (ran) bad += ovo_differ(cells[c].name, "VRAM as words of", 512, run[1].vram, run[0].vram, GEGPU_VRAM_BYTES / 4u, 512u);
+        if (!ran || bad || !bound || !copied) {
             fprintf(stderr, "gpu coherence selftest [overlap-order %s]: FAIL %u pixels are not ge.c's (scale %d)%s\n",
-                    cells[c].name, bad, s_scale, bound ? "" : "; the sprite did not bind its picture");
+                    cells[c].name, bad, s_scale, !copied ? "; no GPU copy" : bound ? "" : "; the sprite did not bind its picture");
             ok = 0;
         } else {
-            printf("gpu coherence selftest: PASS overlap-order %s %d shown pictures and %s are ge.c's\n",
-                   cells[c].name, run[0].shows, cells[c].m_only == 1 ? "the sprite" : "all of VRAM");
+            printf("gpu coherence selftest: PASS overlap-order %s %d shown pictures and all of VRAM are ge.c's\n",
+                   cells[c].name, run[0].shows);
         }
     }
     free(mem);

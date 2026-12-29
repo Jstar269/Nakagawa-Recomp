@@ -1522,6 +1522,15 @@ static void test_ge_zbuf_installed_span(void) {
     expect(raw_depth_word(word_b) == 0x3490u && g_sr_vram_read_pending, scenario,
            "a read of the old owner's span flushed the rebound owner");
 
+    /* #6176, rtt-rows-random 92. A bulk colour write between depth clears owns
+     * the adjacent word (depth address XOR from PSP-VRAM-MIRROR-001). */
+    const uint16_t colour = 0xB5A3u;
+    sr_ge_vram_write_prepare(word_b + 2u, sizeof colour);
+    memcpy(SR_HOST(word_b + 2u), &colour, sizeof colour);
+    sr_gpu_vram_dirty(word_b + 2u, sizeof colour);
+    expect(ge_run_list(LIST_FB_DIRECT, 0) == 0 && MEM_R16(word_b) == 0x78B0u &&
+           MEM_R16(word_b + 2u) == colour, scenario, "depth write-back replaced newer colour");
+
     MEM_W16(b + 0x00200000u, 0x9AC0u);
     depth = ge_zbuf_ptr();
     expect(depth && depth[0] == 0x9AC0u && raw_depth_word(word_b) == 0x9AC0u, scenario,

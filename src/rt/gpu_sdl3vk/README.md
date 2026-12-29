@@ -71,14 +71,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   pre-snapped to the 28.4 grid. The first vertex carries the texture planes at 1x.
 - Targets at different addresses may share guest bytes. At most one of them owes a byte to guest VRAM, and
   among the colour targets it holds the newest pixels there (#3972). `vram_box_settle` asks who that is
-  before a box is drawn over, copied by a block transfer or shown, and writes that target back (#5936). A
-  texture read of a place that is colour and depth is a depth read when the depth was written there after the
-  colour. No register gives the height of a depth buffer or a target, so each spans 272 rows, but only what was
-  drawn counts: the box of the depth batches, the box of the target's own draws, and the pixels that a newer
-  target's write-back brought (the last four write-backs are kept; past that, one newer than the depth counts
-  wherever it lay). A guest store counts as no drawing. A depth read decodes at 1x. A depth write-back writes
-  the drawn box alone, after the older colour that shares its bytes.
-  Showing or copying a place whose newest bytes are depth still gives the colour target's pixels. The
+  before a box is drawn over, copied by a block transfer or shown, and writes that target back (#5936).
+  When colour and depth share bytes, the older writes go to VRAM first (#6176). Before a depth buffer
+  is reused, it takes any colour written there since its last use. Before drawing colour, showing a
+  picture or copying a block, the renderer submits queued depth draws over those bytes and writes back
+  the depth it still owes. Pictures that share those blocks take the updated bytes from VRAM. The
   `overlap-order` cell of `gpu-coherence-selftest` compares such orders with `ge.c`, and `overlap-plain`
   checks that frames without overlaps cost no more write-backs, submits or waits.
 - **Guest VRAM stays authoritative**: at every flush point (GE list END, framebuffer
@@ -790,16 +787,14 @@ picture is copied once. `span_image` in the `SR_GPU_STATS` line counts such bind
 row is in no such picture, or another target's pixels or depth lie over it, the whole texture is decoded
 from guest VRAM at 1x, after the pixels and depth the GPU holds in the sampled rows are written back
 (`tex_bind_span`; `rtt_span` counts these). Above 1x every row of the texture counts as sampled, as samples
-lie between the pixel centres. Depth that was ever drawn in a row keeps it out of such a copy: no image takes depth, and
-which of the two is newer is known for a whole image only. A texture that stays on the target's rows
+lie between the pixel centres. A row where depth was drawn stays out of such a copy. A texture that stays on the target's rows
 asks `target_image_settle` first: depth newer than the image on those rows makes it a decode. Another picture's
 newer pixels there are written back, which brings them into the image, for the texels each primitive reads
 (`rtt_sync_shared_rows`, #5361; `tile-texture-read-box`). The primitive goes to `ge.c` instead, for
 the `texture` reason, when the texture overlaps the draw's own colour target or a depth buffer it
 writes, or runs past the end of VRAM. `rtt-below-rows` in `gpu-coherence-selftest` compares all of
-these with `ge.c`, and `rtt-rows-random` random sequences of draws, CPU writes and reads over pictures and depth buffers that
-share bytes; no PSP measurement is involved. The latter names the sequences that still differ, all with depth and
-colour drawn over the same bytes.
+these with `ge.c`. `rtt-rows-random` checks every sequence of draws, CPU writes and reads against `ge.c`,
+with and without depth over the pictures. These tests compare renderers without a PSP.
 
 The PSP maps its 2 MiB of VRAM four times. Measured with CPU loads and stores
 (`docs/HARDWARE_ORACLE.md`, `PSP-VRAM-MIRROR-001`): the 0x04000000 and 0x04400000 views read each

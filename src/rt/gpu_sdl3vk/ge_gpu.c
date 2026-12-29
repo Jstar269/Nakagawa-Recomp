@@ -6451,12 +6451,29 @@ static int depth_readback_rows(DepthEnt *d, int y0, int y1, int cause, uint32_t 
             memcpy(SR_HOST_LINEAR(addr), &value, sizeof value);
         }
     }
+    const DepthRows previous = d->guest_has;
     depth_note_guest_has(d, y0, y1);
     d->read_back = 1;
     s_cnt_depth_commit++;
     depth_guest_rewritten(d, depth_first, depth_end - depth_first);
     tex_invalidate_span(tex_canonical(depth_first), tex_canonical(depth_first) + (depth_end - depth_first));
     depth_readback_note(cause, access, (uint32_t)readback_rows_bytes(DEPTH_BPP, (uint32_t)(y1 - y0)));
+    /* Give each picture the blocks just written. A gap between two runs of
+     * rows can hold a newer copy that has yet to reach guest VRAM. */
+    for (int y = y0; y < y1;) {
+        if (depth_rows_has(&previous, y)) { y++; continue; }
+        const int start = y++;
+        while (y < y1 && !depth_rows_has(&previous, y)) y++;
+        uint64_t lo, hi;
+        depth_guest_span(d, &(SnapRect){ 0, start, (int)width, y }, &lo, &hi);
+        if (lo < vram_off(depth_first)) lo = vram_off(depth_first);
+        if (hi > depth_end - 0x04000000u) hi = depth_end - 0x04000000u;
+        const BoxSpan span = { (uint32_t)lo, (uint32_t)hi, (uint32_t)(hi - lo), (uint32_t)(hi - lo) };
+        for (int i = 0; i < MAX_TGT; i++) {
+            Target *t = &s_tgts[i];
+            if (t->used && t->gpu_valid && !target_take_guest_bytes(t, &span, 0)) return 0;
+        }
+    }
     return 1;
 }
 
@@ -6751,6 +6768,46 @@ static Target *target_acquire(void) {
     return t;
 }
 
+/* A colour draw, display or copy needs the depth words in its rows first.
+ * Include queued depth even when the batch draws its colour elsewhere. */
+static int depth_before_colour(const VramBox *b) {
+    if (b->x0 >= b->x1 || b->y0 >= b->y1 || key_is_ram(b->fba)) return 1;
+    const uint32_t first = key_addr((uint32_t)b->fba) + (uint32_t)(b->y0 * b->row + b->x0 * b->bpp);
+    const uint32_t bytes = (uint32_t)((b->y1 - b->y0 - 1) * b->row + (b->x1 - b->x0) * b->bpp);
+    if (s_nbatch && s_cur && depth_span_overlaps(s_cur->dep, first, bytes)) {
+        for (uint32_t i = 0; i < s_nbatch; i++)
+            if (batch_moves_depth(&s_batch[i])) {
+                if (!submit_pending()) return 0;
+                break;
+            }
+    }
+    for (int i = 0; i < MAX_DEP; i++) {
+        DepthEnt *d = &s_deps[i];
+        if (depth_owes_span(d, first, bytes) && !depth_readback_rows(d, 0, FB_H, DEPTH_RB_REST, 0u)) return 0;
+    }
+    return 1;
+}
+
+/* A new depth image reads guest VRAM in depth_acquire. A reused one also
+ * needs any intervening colour, including gaps between two depth draws. */
+static int colour_before_depth(uint32_t zba, uint32_t stride) {
+    for (int i = 0; i < MAX_DEP; i++) {
+        DepthEnt *d = &s_deps[i];
+        if (!d->used || d->zba != zba || d->zstride != stride) continue;
+        const uint32_t lo = d->first - 0x04000000u, hi = d->end - 0x04000000u;
+        if (s_nbatch && s_cur && s_cur->fba < hi && lo < s_cur->fba + tgt_span_bytes(s_cur) &&
+            !submit_pending()) return 0;
+        for (int j = 0; j < MAX_TGT; j++)
+            if (vram_read_meets_drawn(&s_tgts[j], lo, hi) && !target_readback(&s_tgts[j])) return 0;
+        if (d->guest_moved) {
+            if (!depth_readback_for(d, DEPTH_RB_REST)) return 0;
+            depth_stale_but_owed(d);
+        }
+        break;
+    }
+    return 1;
+}
+
 /* Ensure s_cur points at the GE's current target, submitting pending work on a switch. */
 static int begin_target(void) {
     if (s_cpu_profile) s_cpu_profile_stats.target_calls++;
@@ -6773,10 +6830,10 @@ static int begin_target(void) {
         s_begin_past_vram_end = 1;
         return 0;
     }
-    /* What an access left owed under the target goes to guest VRAM before the batches still queued,
-     * whose depth would make it look like depth no access has seen (depth_note_drawn), are submitted. */
-    if (!depth_finish_partial(key_addr(fba), target_rows(fba, stride, s_ge->fbfmt & 3u) * stride *
-                              ((s_ge->fbfmt & 3u) == 3u ? 4u : 2u), NULL)) return 0;
+    const VramBox colour = vram_box(fba, stride, s_ge->fbfmt, 0, 0, FB_W, FB_H);
+    if (!depth_before_colour(&colour)) return 0;
+    if ((s_ge->clear ? (s_ge->clear_mode & 0x400u) != 0 : s_ge->ztest_enable) &&
+        !colour_before_depth(zba, zstride)) return 0;
     /* A depth buffer about to be loaded from guest VRAM needs what another one owes its bytes. */
     for (int i = 0; i < MAX_DEP; i++)
         if (s_deps[i].used && s_deps[i].cpu_dirty && s_deps[i].zba == zba && s_deps[i].zstride == zstride &&
@@ -10392,7 +10449,7 @@ static VramBox depth_vram_box(const DepthEnt *d, const SnapRect *b) {
 }
 
 /* May the image of `src` be bound as it is for the bound texture, as far as depth goes? Returns 0 when depth newer
- * than the image lies on the texture's rows in it, which no image takes, or when queued draws that the answer
+ * than the image lies on the texture's rows in it, or when queued draws that the answer
  * depends on did not submit: the texture is then decoded from guest VRAM. Queued draws count when the current depth
  * buffer shares the texture's bytes: their depth, and their colour, which makes the image newer. Another picture's
  * newer pixels there are not asked for here: rtt_sync_shared_rows brings them into the image, for the texels that
@@ -10526,8 +10583,8 @@ static void span_target_rows(const Target *t, uint32_t base, uint32_t stride, ui
 }
 
 /* Which target's image holds each of the rows [r0, r1), into `own`. Returns 0 when one is held by none, when
- * another target's pixels there wait to be written to guest VRAM, or when depth was ever drawn there. No image
- * takes depth (#5936), and which of the two is newer in a row is not known: `cseq` is of the whole image. */
+ * another target's pixels there wait to be written to guest VRAM, or when depth was ever drawn there.
+ * The texture then takes the guest words at 1x. */
 static int span_owners(uint32_t base, uint32_t stride, uint32_t fmt, int h, int r0, int r1, int8_t *own) {
     const uint32_t row = stride * (fmt == 3u ? 4u : 2u);
     memset(own + r0, -1, (size_t)(r1 - r0));
@@ -14472,7 +14529,7 @@ static int hook_xfer(uint32_t startdata) {
     }
     /* The copy reads the newest pixels of its source box, and grows dst's drawn box as a draw does. The
      * write-backs reach the two images as held CPU writes, which they take before the copy. */
-    if (!vram_box_settle(&from, src)) return 0;
+    if (!depth_before_colour(&from) || !depth_before_colour(&to) || !vram_box_settle(&from, src)) return 0;
     if (!depth_finish_under_target(dst)) return 0;
     if (!target_claim_box(dst, (int)dx, (int)dy, (int)(dx + w), (int)(dy + h))) return 0;
     if (!target_sync_cpu_writes(src) || !src->gpu_valid) return 0;
@@ -14851,7 +14908,8 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     /* The display shows guest bytes, so the pixels that a target at another address holds of them are
      * written back, which also brings them to this address's target. */
     const VramBox screen = vram_box(fba, stride ? stride : 512u, (uint32_t)fmt, 0, 0, DRAW_W, FB_H);
-    if ((queued_draws_meet(&screen) && !submit_pending()) || !vram_box_settle(&screen, target_find_by_fba(fba)))
+    if ((queued_draws_meet(&screen) && !submit_pending()) ||
+        !depth_before_colour(&screen) || !vram_box_settle(&screen, target_find_by_fba(fba)))
         return GEGPU_PRESENT_TARGET_FAILED;
     /* A display buffer too near the end of VRAM for 272 rows shows rows the target does not hold
      * (target_rows): the CPU presents it from guest VRAM, as before targets there were made, once
