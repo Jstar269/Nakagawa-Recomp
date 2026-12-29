@@ -185,9 +185,11 @@ static NkUiTtf *open_fonts(const char *ui_root, char *error, size_t error_size) 
     }
     if (ui_root != NULL && ui_root[0] != '\0') roots[root_count++] = ui_root;
     if (base != NULL && base[0] != '\0') roots[root_count++] = base;
-    /* SDL3_ttf beside the player (a user may drop it there), beside the runtime, then
-       the platform's default search. */
+    /* On Windows the player's folder supplies fonts only. */
     for (size_t r = 0; r < root_count; ++r) {
+#if defined(_WIN32)
+        if (roots[r] != base) continue;
+#endif
         if (library_root_usable(roots[r]) &&
             join(roots[r], OVERLAY_TTF_LIBRARY, libraries[library_count], OVERLAY_PATH_MAX)) {
             library_paths[library_count] = libraries[library_count];

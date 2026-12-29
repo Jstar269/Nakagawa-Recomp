@@ -353,15 +353,19 @@ DLLs with one mechanical step, `tools/stage_runtime_dlls.py`: `SDL3.dll` and
 `SDL3_ttf.dll` (each overridable via `SDL3_DLL` / `SDL3_TTF_DLL`, otherwise
 resolved from `C:/msys64/ucrt64/bin`), plus the SDL3_ttf dependency closure
 resolved by walking PE import tables recursively and stopping at Windows system
-DLLs. The step runs from the Makefile's `player` target (beside
-`build/nakagawa_player.exe`) and from `tools/nk_cli.py build-package` (into each
-built package). It never stages a partial closure: when an import is
-unresolved, it names it. The player target then fails. A package build still
-succeeds with its required SDL3, libiconv and Vulkan runtimes, and prints the
-unresolved import as a warning. The prerequisite installer pins SDL3_ttf and its
-closure (`assets/prereq_manifest.json`), so this happens only on a host without
-them; that player's launcher cannot start, and it says why and exits with code 4. Licence texts for
-every staged DLL are copied beside them as `THIRD_PARTY_NOTICES/` by `tools/package_notices.py`, driven by
+DLLs. The `player` target stages them beside `build/nakagawa_player.exe`. A Windows
+title built with text support stages them before the asset copy writes the notices.
+A build without the text headers can still run without the overlay. The prerequisite
+installer pins SDL3_ttf and its dependencies (`assets/prereq_manifest.json`).
+
+The MinGW player and game use a delay library for SDL3 so Windows can start them
+without it. Before the first SDL call, `src/core/nk_sdl_startup_win32.c` loads
+SDL3 and, for builds with text support, SDL3_ttf from beside the executable.
+It checks the functions each program uses. A load failure names the file in a
+system box and on standard error. Hidden runs print only the line. The launcher
+recognizes exit 10 (SDL3) and 11 (SDL3_ttf) before the first game boot event.
+
+Licence texts for every staged DLL are copied beside them as `THIRD_PARTY_NOTICES/` by `tools/package_notices.py`, driven by
 `assets/third_party_components.json`. A build on your own computer copies the
 libraries of its own MSYS2, so it also takes the licence text that came with
 them when that differs from the recorded one, or when a library has no record

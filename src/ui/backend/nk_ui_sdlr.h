@@ -116,6 +116,9 @@ bool nk_ui_sdlr_image_upload_size(uint32_t image_w, uint32_t image_h, const int 
    missing library is a create failure, not a link failure. */
 bool nk_ui_ttf_available(void);
 
+/* Required exports, terminated by NULL. NULL for builds without text support. */
+const char *const *nk_ui_ttf_symbols(void);
+
 /* Loads SDL3_ttf and starts a text engine. `library_paths` lists candidate
    shared-library paths tried in order, then the platform default. NULL and 0 try
    only the default. On Windows the default is a full path, never a bare name: the

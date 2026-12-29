@@ -3603,9 +3603,8 @@ const char *player_runtime_stop_feature(const char *boundary);
    `answer` is NK_ANDROID_VULKAN_1_1 from the launcher: "1", "0", or empty or NULL when the device
    gave no answer, which says nothing. */
 bool player_vulkan_missing(NkHostKind host, const char *answer);
-/* The details of a game that ended while it started: its exit code, and on Android what the
-   title's process meant by it (EXIT_REFUSED and EXIT_NOT_STARTED in TitleActivity.java); `reason`
-   is the word it recorded with the second (TitleLibrary.StartFailure), or NULL. */
+/* For a game that ended during startup, reason is the Windows DLL error,
+   the Android TitleLibrary.StartFailure word, or NULL. */
 void player_early_exit_details(NkHostKind host, int exit_code, const char *reason,
                                uint64_t elapsed_ms, char *out, size_t out_size);
 /* The title and message of the window-unavailable card (#5083). A PC's names a window and a
@@ -4783,7 +4782,8 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
  * is reported through the structured RUNTIME_PREMATURE_EXIT error (a clean
  * exit 0 after the first frame is a short successful run, #306). On Android
  * exit 126 or 127 without a boot event is that error at any time: the title's
- * process ended before its runtime ran (#4872). Any other later non-zero exit
+ * process ended before its runtime ran (#4872). On Windows the same rule applies
+ * to exit 10 and 11 when an SDL library could not load. Any other later non-zero exit
  * becomes RUNTIME_ERROR_EXIT. A child still running PLAYER_GAME_START_TIMEOUT_MS
  * after launch without a boot event or a named stop never started: the
  * tick stops it, reports RUNTIME_START_TIMEOUT and returns true (#1290).

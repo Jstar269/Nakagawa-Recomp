@@ -1127,9 +1127,16 @@ tree when a user-profile path or a workspace root appears in a first-party file.
 
 ### Runtime DLLs (SDL3.dll, SDL3_ttf.dll & vulkan-1.dll)
 
-The native player (`nakagawa_player.exe`) requires `SDL3.dll` and the host Vulkan loader (`vulkan-1.dll`). It also loads `SDL3_ttf.dll` at run time for the readable UI font: `mingw32-make player` stages `SDL3_ttf.dll` and its full runtime dependency closure beside `build\nakagawa_player.exe` (`tools/stage_runtime_dlls.py`, with `SDL3_TTF_DLL` as the override in the same pattern as `SDL3_DLL`), so the same TTF font path is used whether the player is started from Explorer, a plain `cmd.exe` with no MSYS2 on `PATH`, a built title package, or the release layout. In a release archive, the matching `SDL3.dll`, `SDL3_ttf.dll` and its closure are already beside `bin/nakagawa_player.exe`; leave those files in `bin/`. In a source checkout, `tools/copy_build_assets.ps1` copies SDL3 and any imported MinGW runtime DLLs beside the built game executable and generates their third-party notices; the player target stages its own typography runtime the same way. Without `SDL3_ttf.dll` the launcher cannot start: the player says why in a message box and on stderr and exits with code 4, and the workspace doctor reports it as `RUNTIME_SDL3_TTF`.
+Keep `SDL3.dll`, `SDL3_ttf.dll` and their dependencies beside `nakagawa_player.exe` in `bin/`.
+A built game needs its own copies. Windows also needs the Vulkan loader (`vulkan-1.dll`).
 
-The player and every title executable start by limiting where Windows looks for a library they load after start-up (`SetDefaultDllDirectories`): the executable's own folder and System32, so such a library in the folder they were started from or on `PATH` is not picked up. This does not change how the DLLs an executable imports are found (Windows resolves those before the program starts, beside the executable first); the staged DLLs keep loading as before. `SDL3_ttf.dll`, which the player and the in-game overlay load after start-up, must be beside the executable or beside the `SDL3.dll` in use, not only on `PATH`.
+If Windows cannot load `SDL3.dll` (exit 10) or `SDL3_ttf.dll` (exit 11), the program names the file
+in a system message box and on standard error. With `SR_WINDOW_HIDDEN=1`, only the line on standard
+error appears. Unpack or install Nakagawa again. If the error comes from a game, rebuild it.
+
+The Windows Make build loads both files by full path from the program's folder. A copy in the
+working folder or on `PATH` cannot stand in for either one. The player and games also limit later
+library searches with `SetDefaultDllDirectories`. Windows still resolves ordinary imports before startup.
 
 #### 1. SDL3.dll
 
@@ -1593,12 +1600,14 @@ Exit codes of a start from the command line (`--help` prints the same list; a co
 - `1`: The launcher window could not be created, a UI test failed, a --screenshot could not be saved, the manifest overlay could not be loaded, or a --stage-only, --prepare or --headless-launch run could not read, convert or inspect the disc image.
 - `2`: The command line, the data folder, the --launch-title name or the library entry was refused, staging needs a supported --iso, or the --prepare disc is not the one --expect-disc names.
 - `3`: The game has no runtime prepared for this device (build it in Nakagawa Recomp), or staging (--stage-only, --prepare, or --launch-now with --headless-launch) cannot set it up (not in the catalog, no profile, out of memory), or --prepare has no build tools it may use without asking.
-- `4`: The game or the launcher could not start (a missing SDL3_ttf.dll included), an experimental profile could not be made, staging (--stage-only, --prepare, or --launch-now with --headless-launch) failed, or a --prepare build failed.
+- `4`: The game or the launcher could not start, an experimental profile could not be made, staging (--stage-only, --prepare, or --launch-now with --headless-launch) failed, or a --prepare build failed.
 - `5`: The game's window request was lost.
 - `6`: The game ended abnormally (a crash), or in staging (--stage-only, --prepare, or --launch-now with --headless-launch) the game's folder path is too long for the library record.
 - `7`: A headless run timed out, or in staging (--stage-only, --prepare, or --launch-now with --headless-launch) the game could not be saved to the library.
 - `8`: A headless acceptance checkpoint was not reached, or in staging (--stage-only, --prepare, or --launch-now with --headless-launch) the game's data folder could not be checked.
 - `9`: In staging (--stage-only, --prepare, or --launch-now with --headless-launch), another run holds the game's staging, or a file takes the game's folder name.
+- `10`: Windows couldn't load SDL3.dll.
+- `11`: Windows couldn't load SDL3_ttf.dll.
 
 When a `--launch-title` start is refused, the player also shows a message box, so a front-end with no console still tells the user. With `SR_WINDOW_HIDDEN=1` (a test or scripted run) no box opens: the box's title and text go to standard error on a `[PLAYER] DIALOG_HIDDEN` line instead.
 
@@ -2551,13 +2560,6 @@ UCRT64 package set. Linux prerequisite installation is not supported
 ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)); the wider
 distribution and update contract remains tracked by [#324](https://github.com/Jstar269/nakagawa-recomp/issues/324).
 
-The player's UI typography loads `SDL3_ttf.dll` by full path from beside the
-executable, then from beside the `SDL3.dll` it runs (with that folder searched for
-the library's own dependencies); it is never searched for by name, so a copy that
-is only in the current folder or on `PATH` is not used. Placing `SDL3_ttf.dll`
-(and its dependency closure) next to `nakagawa_player.exe` is enough — no rebuild
-required.
-
 ### Network use
 
 Nakagawa works offline. The player and the runtime make no network connection unless you
@@ -3116,8 +3118,7 @@ outside the published repository.
 
 - **Preflight diagnostics:** run `.\nk.ps1 Doctor -TitleManifest C:\path\to\manifest.json -GameName game` (or `python tools/nk_doctor.py --title-manifest C:\path\to\manifest.json --game-name game`) to validate the toolchain, build dependencies, and the selected title's local inputs. Without a title selection, Doctor uses the public synthetic manifest.
 - **Missing Vulkan headers:** pass the correct `-VulkanSdk` path or `VULKAN_SDK=...` Make variable.
-- **`SDL3.dll` missing:** for the release package, keep `bin/SDL3.dll` beside `bin/nakagawa_player.exe`; for a source build, install the MSYS2 UCRT64 SDL3 package so `tools/copy_build_assets.ps1` stages it beside `build/nakagawa_player.exe`.
-- **The player says its launcher cannot start (exit code 4):** the launcher needs `SDL3_ttf.dll` and the DLLs it depends on beside `nakagawa_player.exe` (the player never searches for it by name, so a copy only on `PATH` is not used), and its UI fonts in the `assets/fonts/ui` folder beside it. The player names the missing part in its message.
+- **Windows cannot load SDL3.dll or SDL3_ttf.dll (exit 10 or 11), or the launcher cannot start (exit 4):** check the DLLs and the UI fonts in `assets/fonts/ui` beside the player.
   - **From the release ZIP:** the `bin` folder must hold `nakagawa_player.exe` together with `SDL3.dll`, `SDL3_ttf.dll` and the other `.dll` files the ZIP puts there, and the `bin/assets/fonts/ui` folder. Extract the ZIP again, keeping every folder, and start `bin\nakagawa_player.exe` from the extracted folder; do not move the executable out of `bin` on its own.
   - **From a source build:** install the MSYS2 UCRT64 `sdl3-ttf` package and re-run `mingw32-make player`, which stages the whole closure, the fonts and their licence notices beside `build/nakagawa_player.exe`; the workspace doctor reports `RUNTIME_SDL3_TTF`/`RUNTIME_SDL3_TTF_CLOSURE`.
 - **`PUBLIC_SAFE=1` active:** the runtime always compiles with `PUBLIC_SAFE=1`; the private-backend mode was retired on 2026-10-25. This mode links the public replacements — `iso_public.c` for ISO9660 lookups driven by `PSP_ISO`, `pgf_public.c` for fonts, the SDL3 audio backend and the disc PGD reader. The runtime refuses encrypted `~PSP` executables; the player decrypts them before a build (see [Encrypted executables](#encrypted-executables)).

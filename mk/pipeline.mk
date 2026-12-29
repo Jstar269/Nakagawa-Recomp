@@ -515,12 +515,28 @@ $(sort $(PLAYER_ICON_OBJ) $(TITLE_ICON_OBJ)): %/nakagawa_icon.o: %/nakagawa_icon
 	$(WINDRES) --input-format=rc --output-format=coff --include-dir=assets/brand -i $< -o $@
 endif
 
+# Only the Windows player and title links need the startup check. Selftests
+# that use SDL directly keep the normal import library.
+ifeq ($(NK_TARGET_OS),windows)
+NK_SDL_STARTUP := src/core/nk_sdl_startup_win32.c
+NK_SDL_DELAY := $(BUILD_ROOT)/nk_sdl_delay.a
+$(NK_SDL_DELAY): tools/stage_runtime_dlls.py $(subst $(nk_space),\ ,$(SDL3_DIR)/lib/libSDL3.dll.a) | sdl3-check
+	"$(PYTHON)" $< --target "$@" --sdl-delay-lib "$(SDL3_DIR)/lib/libSDL3.dll.a"
+NK_SDL_LINK := -Isrc/ui -Ithird_party/clay $(NK_SDL_STARTUP) $(NK_SDL_DELAY) -ldelayimp
+# A game has its own copies of the DLLs, so its startup text names another repair.
+NK_SDL_GAME_LINK := -DNK_SDL_STARTUP_GAME $(NK_SDL_LINK)
+$(PLAYER_EXE) compile: $(NK_SDL_STARTUP) $(NK_SDL_DELAY)
+else
+NK_SDL_LINK := -lSDL3
+NK_SDL_GAME_LINK := $(NK_SDL_LINK)
+endif
+
 $(PLAYER_EXE): | player-vulkan-check sdl3-check
 
 $(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_UI_OBJS) $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/steam_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/player/news.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS) $(PLAYER_ICON_OBJ)
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(file >$(PLAYER_LINK_RSP),$(subst \,/,$(PLAYER_UI_OBJS) $(PLAYER_LINK_SRCS)))
-	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB) $(PLAYER_GUI_LDFLAGS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) @$(PLAYER_LINK_RSP) $(PLAYER_ICON_OBJ) -lSDL3 $(LIBCHDR_LIB) $(PLAYER_EXTRA_LIBS) $(REPRODUCIBLE_LINK_FLAG) $(PLAYER_RUNPATH_FLAGS) -o $@
+	$(CC) $(RUNTIME_OPT) -Wall -Wextra $(PLAYER_NK_UI_DEFS) $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB) $(PLAYER_GUI_LDFLAGS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) @$(PLAYER_LINK_RSP) $(PLAYER_ICON_OBJ) $(NK_SDL_LINK) $(LIBCHDR_LIB) $(PLAYER_EXTRA_LIBS) $(REPRODUCIBLE_LINK_FLAG) $(PLAYER_RUNPATH_FLAGS) -o $@
 
 # Stage the SDL3/SDL3_ttf runtime DLL closure and its licence notices beside
 # the player (#421) so launches from Explorer or a plain cmd.exe (no MSYS2 on
@@ -541,12 +557,12 @@ linux-portable: player
 
 PLAYER_UI_TEST_DEPS := $(PLAYER_DISC_EXPAND_O) $(PLAYER_ATRAC_OBJS) $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_LIB) $(LIBCHDR_PUBLIC_HDRS) $(PLAYER_IDENTITY_STAMP) $(NK_APP_PLAYER_IDENTITY_STAMP) src/player/player_ui_test.h src/core/nk_disc_expand.h src/core/nk_disc_chd.h src/player/player_state.h src/player/player_host.h src/player/input_settings.h src/player/iso_reader.h src/player/setup_staging.h src/player/ui/player_ui_nk.h src/ui/nk_ui.h src/ui/nk_ui_text.h src/ui/backend/nk_ui_sdlr.h src/player/package_builder.h src/player/update_check.h src/player/discord_presence.h src/player/cover_art.h src/player/steam_art.h src/player/adhoc_servers.h src/player/cheat_db.h src/player/news.h src/core/nk_types.h src/core/nk_font.h src/core/nk_iso.h src/core/nk_library.h src/core/nk_launch.h src/core/nk_title_manifest.h src/core/nk_xb.h src/core/nk_input_profile.h src/core/nk_json.h src/core/generated/nk_title_catalog.h src/core/nk_user_data_schema.h src/core/nk_sig.h $(NK_UPDATE_KEY_DEPS)
 PLAYER_UI_TEST_LINK_FLAGS = $(NK_UPDATE_KEY_DEFS) $(PLAYER_INCLUDES) $(LDFLAGS) $(PLAYER_VULKAN_LIB)
-PLAYER_UI_TEST_SUPPORT = $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(LIBCHDR_LIB) -lSDL3 $(PLAYER_EXTRA_LIBS)
+PLAYER_UI_TEST_SUPPORT = $(PLAYER_UI_TEST_SRCS) $(PLAYER_CHD_SRCS) $(LIBCHDR_INC) $(LIBCHDR_LIB) $(NK_SDL_LINK) $(PLAYER_EXTRA_LIBS)
 PLAYER_UI_PSEUDO_EXE := $(BUILD_ROOT)/nakagawa_player_ui_pseudo_test$(EXE_EXT)
 PLAYER_UI_PSEUDO_DIR := $(BUILD_ROOT)/player-ui-pseudo
 PLAYER_UI_PSEUDO_CATALOG := $(PLAYER_UI_PSEUDO_DIR)/nk_ui_pseudo_text.h
 
-$(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE): | player-vulkan-check sdl3-check
+$(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE): $(NK_SDL_STARTUP) $(NK_SDL_DELAY) | player-vulkan-check sdl3-check
 
 $(PLAYER_UI_TEST_EXE): export NK_LOCAL_BUILD_NOTICES := 1
 $(PLAYER_UI_TEST_EXE): $(PLAYER_SRCS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_TEST_DEPS)

@@ -22,6 +22,15 @@
 extern "C" {
 #endif
 
+/* Windows startup failures, before the first boot event (nk_sdl_startup_win32.c). A text is
+ * one of the two errors and then a repair: a game has its own copies of both files. */
+#define NK_LAUNCH_EXIT_SDL 10
+#define NK_LAUNCH_EXIT_TTF 11
+#define NK_SDL_LOAD_ERROR "Windows couldn't load SDL3.dll"
+#define NK_TTF_LOAD_ERROR "Windows couldn't load SDL3_ttf.dll"
+#define NK_SDL_REPAIR ". Unpack or install Nakagawa again."
+#define NK_SDL_REPAIR_GAME " for this game. Rebuild the game."
+
 /* Child process exit codes used by the opt-in headless presentation check.
  * Ordinary guest exits keep their existing status. */
 #define NK_LAUNCH_EXIT_ACCEPTANCE_REACHED 42

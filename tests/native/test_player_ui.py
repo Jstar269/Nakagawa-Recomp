@@ -5140,6 +5140,51 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("Unknown option", completed.stderr)
         self.assertFalse((data / "library.json").exists())
 
+    def test_windows_sdl_startup(self) -> None:
+        """#6168: even with a good copy in the working folder, use only the staged DLL."""
+        wine = shutil.which("wine64") or shutil.which("wine")
+        if sys.platform != "win32" and (not wine or PLAYER_EXE.suffix != ".exe"):
+            self.skipTest("requires a staged Windows player and Windows or Wine")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "José プレイヤー"
+            folder.mkdir()
+            exe = folder / PLAYER_EXE.name
+            shutil.copy2(PLAYER_EXE, exe)
+            for dll in PLAYER_EXE.parent.glob("*.dll"):
+                shutil.copy2(dll, folder / dll.name)
+
+            def start() -> subprocess.CompletedProcess[str]:
+                command = [str(exe), "--version"]
+                if sys.platform != "win32" and wine:
+                    command.insert(0, wine)
+                return subprocess.run(command, cwd=root, env=dict(os.environ, SR_WINDOW_HIDDEN="1"),
+                                      capture_output=True, text=True, timeout=60)
+
+            normal = start()
+            self.assertEqual(normal.returncode, 0, normal.stderr)
+            self.assertIn("Nakagawa Recomp v", normal.stdout)
+            for name, code in (("SDL3.dll", 10), ("SDL3_ttf.dll", 11)):
+                dll = folder / name
+                saved = dll.rename(root / name)
+                for damage in ("missing", "broken", "wrong processor", "wrong exports"):
+                    with self.subTest(name=name, damage=damage):
+                        if damage == "broken":
+                            dll.write_bytes(b"not a DLL")
+                        elif damage == "wrong processor":
+                            data = bytearray(saved.read_bytes())
+                            machine = int.from_bytes(data[60:64], "little") + 4
+                            data[machine:machine + 2] = b"\x64\xaa"  # PE ARM64
+                            dll.write_bytes(data)
+                        elif damage == "wrong exports":
+                            shutil.copyfile(exe, dll)  # A valid PE image with no SDL exports.
+                        failed = start()
+                        self.assertEqual(failed.returncode, code, failed.stderr)
+                        self.assertEqual(failed.stderr.strip(), f"Windows couldn't load {name}. "
+                                         "Unpack or install Nakagawa again.")
+                saved.replace(dll)
+            self.assertEqual(start().returncode, 0)
+
     def test_version_prints_one_line_and_exits_zero(self) -> None:
         """--version names the version and, when the build knows it, the commit, on one line;
         it opens no window and wins over an unrelated option."""
@@ -5177,7 +5222,7 @@ class NativePlayerUiTests(unittest.TestCase):
             helped = self.run_player_args(Path(tmp), "--help").stdout
         for code, meaning in table:
             self.assertIn(f"  {code}  {meaning}\n", helped)
-        self.assertEqual(len(re.findall(r"^  \d  ", helped, re.M)), len(table))
+        self.assertEqual(len(re.findall(r"^  \d+  ", helped, re.M)), len(table))
         # (a plain `return N;`, and each arm of `return cond ? N : M;`)
         literal = {int(n) for n in re.findall(r"\breturn (\d+);", source)}
         for arms in re.findall(r"\breturn [^;\n]*\? (\d+) : (\d+);", source):
@@ -7550,8 +7595,8 @@ class NativePlayerUiTests(unittest.TestCase):
     def assert_next_ui_active(self, stdout: object) -> None:
         """Fails a run that printed no UI_NEXT_ACTIVE marker; it never skips.
 
-        A launcher that cannot start (no SDL3_ttf, no UI fonts) makes the player exit 4
-        with LAUNCHER_UNAVAILABLE, and run_player fails every nonzero exit, so a run that
+        Missing UI fonts cause exit 4 with LAUNCHER_UNAVAILABLE.
+        The harness fails every nonzero exit, so a run that
         got here drew the next UI. A missing marker is then a lost or renamed marker, or a
         launcher that failed without saying so: a failure, never "this host lacks SDL3_ttf"."""
         self.assertIn(NEXT_UI_MARKER, str(stdout),

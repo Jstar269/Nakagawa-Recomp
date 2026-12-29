@@ -70,6 +70,8 @@ ALLOWLIST: Mapping[str, tuple[int, str]] = {
         2, "the random source (BCrypt or getrandom); PR #1666 changes the glibc test for bionic"),
     "src/core/nk_psp_npumdimg.c": (
         7, "linked into the decrypt tool; its remove/replace calls remain local"),
+    "src/core/nk_sdl_startup_win32.c": (
+        1, "one guard around the Windows player and game startup check (#6168)"),
     "src/core/nk_shared_helpers.h": (
         2, "the one write of an event line (#4253): the Windows C library sends an odd length to an "
            "unbuffered stream in two; inline, because programs that link no platform layer use it"),
@@ -165,10 +167,12 @@ def tree_sources(root: Path = ROOT, scopes: Iterable[str] = SCOPES) -> dict[str,
     return sources
 
 
-# Every message box opens through player_host_show_message_box, which keeps it off the
+# The launcher's message boxes open through player_host_show_message_box, which keeps them off the
 # desktop under SR_WINDOW_HIDDEN (every test and agent run): a box opened anywhere else
 # waits on the owner's desktop until someone clicks it.
 MESSAGE_BOX_OWNER = "src/player/player_host.c"
+# Before SDL can load, both Windows programs need the system box.
+STARTUP_BOX_OWNER = "src/core/nk_sdl_startup_win32.c"
 # The runtime has one box of its own: a game's dialog that the window cannot draw, asked of a
 # person (src/rt/gui.c, gui_dialog_box_show). It refuses in every run that nobody watches.
 RUNTIME_MESSAGE_BOX_OWNER = "src/rt/gui.c"
@@ -178,9 +182,9 @@ MESSAGE_BOX_CALL = re.compile(
 
 
 def message_box_callers(sources: Mapping[str, str]) -> list[str]:
-    """Files other than the two seams that open a message box themselves."""
+    """Files outside the host, startup and game dialog code that open a box."""
     return sorted(path for path, text in sources.items()
-                  if path not in (MESSAGE_BOX_OWNER, RUNTIME_MESSAGE_BOX_OWNER)
+                  if path not in (MESSAGE_BOX_OWNER, RUNTIME_MESSAGE_BOX_OWNER, STARTUP_BOX_OWNER)
                   and MESSAGE_BOX_CALL.search(text))
 
 
@@ -255,6 +259,12 @@ class PlatformSeamTests(unittest.TestCase):
                          "open a message box with player_host_show_message_box or "
                          "player_host_show_simple_message_box (src/player/player_host.h)")
         self.assertTrue(MESSAGE_BOX_CALL.search(sources[MESSAGE_BOX_OWNER]))
+        startup = sources[STARTUP_BOX_OWNER]
+        self.assertEqual(len(MESSAGE_BOX_CALL.findall(startup)), 1)
+        body = _function_body(startup, "static void startup_error(const char *message, int status) {")
+        self.assertIn('const char *hidden = getenv("SR_WINDOW_HIDDEN");', body)
+        self.assertIn('if (!hidden || !*hidden || !strcmp(hidden, "0"))\n'
+                      '        MessageBoxA(NULL, message, NK_APP_NAME, MB_OK | MB_ICONERROR);', body)
 
     def test_the_runtime_opens_a_message_box_only_through_its_refusing_seam(self) -> None:
         """The runtime's box asks a game's dialog of a person. One call, behind

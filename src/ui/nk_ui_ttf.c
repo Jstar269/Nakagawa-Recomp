@@ -6,7 +6,7 @@
    SDL3_ttf is loaded at run time (SDL_LoadObject), so this file needs the
    SDL3_ttf headers to compile but no import library: on a host without the
    shared library nk_ui_ttf_create fails and the caller decides. The player's
-   launcher cannot start without it: the player says so and exits with code 4.
+   launcher cannot start without it.
    Shaping goes through a custom TTF_TextEngine whose CreateText callback copies
    the draw operations SDL3_ttf computed with HarfBuzz (clusters, kerning and
    per-glyph font fallback); rasterising uses TTF_GetGlyphImageForIndex.
@@ -1102,3 +1102,14 @@ NkUiTextBackend nk_ui_ttf_backend(NkUiTtf *ttf) {
 }
 
 #endif /* NK_UI_WITH_SDL_TTF */
+
+const char *const *nk_ui_ttf_symbols(void) {
+#ifdef NK_UI_WITH_SDL_TTF
+#define NK_UI_TTF_NAME(ret, name, args) #name,
+    static const char *const names[] = { NK_UI_TTF_FUNCTIONS(NK_UI_TTF_NAME) NULL };
+#undef NK_UI_TTF_NAME
+    return names;
+#else
+    return NULL;
+#endif
+}

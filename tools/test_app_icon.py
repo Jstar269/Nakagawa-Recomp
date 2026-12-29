@@ -312,10 +312,20 @@ class BuildWiringTests(unittest.TestCase):
         # The response file carries the player sources. The icon stays on the link command.
         links = [line for line in recipe if line.startswith("\t$(CC) ") and line.endswith(" -o $@")]
         self.assertEqual(len(links), 1, links)
-        self.assertIn("@$(PLAYER_LINK_RSP) $(PLAYER_ICON_OBJ) -lSDL3", links[0])
+        self.assertIn("@$(PLAYER_LINK_RSP) $(PLAYER_ICON_OBJ) $(NK_SDL_LINK)", links[0])
         link_objects = makefile.split("\nLINK_OBJECTS = ", 1)[1].split("\n", 1)[0].split()
         self.assertIn("$(TITLE_ICON_OBJ)", link_objects)
         self.assertIn("%/nakagawa_icon.o: %/nakagawa_icon.rc assets/brand/nakagawa.rc assets/brand/nakagawa.ico", makefile)
+        # When Windows can't load SDL3, the player and a game name different repairs (#6168).
+        self.assertIn("$(patsubst -lSDL3,$(NK_SDL_GAME_LINK),$(LIBS))",
+                      makefile.split("\ncompile: shader-verify ", 1)[1].split("\n\n", 1)[0])
+        self.assertIn("\nNK_SDL_GAME_LINK := -DNK_SDL_STARTUP_GAME $(NK_SDL_LINK)\n", makefile)
+        self.assertNotIn("NK_SDL_STARTUP_GAME", makefile.split("\nNK_SDL_LINK := -Isrc/ui", 1)[1].split("\n", 1)[0])
+        startup = (ROOT / "src" / "core" / "nk_sdl_startup_win32.c").read_text(encoding="utf-8")
+        self.assertIn("#ifdef NK_SDL_STARTUP_GAME\n#define STARTUP_REPAIR NK_SDL_REPAIR_GAME\n"
+                      "#else\n#define STARTUP_REPAIR NK_SDL_REPAIR\n#endif\n", startup)
+        self.assertEqual(re.findall(r"startup_error\((NK_\w+) STARTUP_REPAIR, (\w+)\)", startup),
+                         [("NK_SDL_LOAD_ERROR", "NK_LAUNCH_EXIT_SDL"), ("NK_TTF_LOAD_ERROR", "NK_LAUNCH_EXIT_TTF")])
 
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("target_sources(nakagawa_player PRIVATE assets/brand/nakagawa.rc)", cmake)

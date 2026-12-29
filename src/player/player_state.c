@@ -11647,8 +11647,11 @@ bool player_vulkan_missing(NkHostKind host, const char *answer) {
 void player_early_exit_details(NkHostKind host, int exit_code, const char *reason,
                                uint64_t elapsed_ms, char *out, size_t out_size) {
     /* Elsewhere a program's own 126 and 127 mean nothing the player knows. */
-    const char *meaning = "";
-    if (host == NK_HOST_ANDROID && exit_code == 126) {
+    const char *meaning = "", *gap = " ";
+    if (host == NK_HOST_WINDOWS && reason) {
+        meaning = reason;
+        gap = ". ";
+    } else if (host == NK_HOST_ANDROID && exit_code == 126) {
         meaning = NK_UI_STR(ERROR_EXIT_FILES_REFUSED);
     } else if (host == NK_HOST_ANDROID && exit_code == 127) {
         meaning = NK_UI_STR(ERROR_EXIT_NOT_STARTED);
@@ -11658,7 +11661,7 @@ void player_early_exit_details(NkHostKind host, int exit_code, const char *reaso
         else if (reason && !strcmp(reason, "STICK")) meaning = NK_UI_STR(ERROR_EXIT_STICK);
     }
     if (!out || out_size == 0u) return;
-    snprintf(out, out_size, "%s%sExit code %d after %llu ms.", meaning, meaning[0] ? " " : "",
+    snprintf(out, out_size, "%s%sExit code %d after %llu ms.", meaning, meaning[0] ? gap : "",
              exit_code, (unsigned long long)elapsed_ms);
 }
 
@@ -11793,11 +11796,14 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
         snprintf(app->last_error.details, sizeof(app->last_error.details), "%s",
                  where);
     } else if (strcmp(code, "RUNTIME_PREMATURE_EXIT") == 0) {
-        player_app_set_error(app, code, "Game couldn't start",
-                             "The game closed while it was starting. Press Restart game to try "
+        const char *advice = "The game closed while it was starting. Press Restart game to try "
                              "again. If it keeps happening, use Copy details and include the "
-                             "report when you ask for help.",
-                             "Back to library", VIEW_LIBRARY);
+                             "report when you ask for help.";
+        if (player_run_host() == NK_HOST_WINDOWS && boundary && *boundary) {
+            snprintf(message, sizeof(message), "%s" NK_SDL_REPAIR_GAME, boundary);
+            advice = message;
+        }
+        player_app_set_error(app, code, "Game couldn't start", advice, "Back to library", VIEW_LIBRARY);
         player_early_exit_details(player_run_host(), exit_code, boundary, elapsed_ms,
                                   app->last_error.details, sizeof(app->last_error.details));
     } else if (strcmp(code, "RUNTIME_START_TIMEOUT") == 0) {
@@ -15434,9 +15440,18 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     bool premature_exit = elapsed_ms < 500 && (code != 0 || !app->child_first_frame);
     /* On Android the title's process says itself that its runtime never ran. It may take longer
        than 500 ms to say so: the process, its activity and SDL start first (#4872). */
-    if (player_run_host() == NK_HOST_ANDROID && (code == 126 || code == 127) &&
+    const NkHostKind host = player_run_host();
+    const char *start_reason = host == NK_HOST_ANDROID ? start_failure : NULL;
+    if (host == NK_HOST_ANDROID && (code == 126 || code == 127) &&
         !player_session_has_boot_event(app->boot_event_file_path)) {
         premature_exit = true;
+    }
+    /* The Windows error box can stay open past the early exit window. */
+    if (host == NK_HOST_WINDOWS &&
+        (code == NK_LAUNCH_EXIT_SDL || code == NK_LAUNCH_EXIT_TTF) &&
+        !player_session_has_boot_event(app->boot_event_file_path)) {
+        premature_exit = true;
+        start_reason = code == NK_LAUNCH_EXIT_SDL ? NK_SDL_LOAD_ERROR : NK_TTF_LOAD_ERROR;
     }
     bool runtime_failed = premature_exit || code != 0 || has_semantic_stop;
     /* The run failed before its first frame without a stop event: its last diagnostic names why. */
@@ -15511,7 +15526,7 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
         player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", app->startup_stop,
                                        0, code, elapsed_ms, stopped_disc_id, run_log);
     } else if (premature_exit) {
-        player_app_set_game_stop_error(app, "RUNTIME_PREMATURE_EXIT", start_failure, 0, code,
+        player_app_set_game_stop_error(app, "RUNTIME_PREMATURE_EXIT", start_reason, 0, code,
                                        elapsed_ms, stopped_disc_id, run_log);
     } else if (code != 0) {
         player_app_set_game_stop_error(app, "RUNTIME_ERROR_EXIT", NULL, 0, code, elapsed_ms,

@@ -32,8 +32,9 @@ caller:
   names are not on the seam: they live in `src/ui/nk_ui_ttf.c` and `src/rt/overlay/overlay_host.c`.
 - `src/player/player_host.h` and `player_host.c` own the launcher pieces that need SDL: the file
   pickers and their filters, showing a folder in the file manager, the window icon, and every
-  message box, which `SR_WINDOW_HIDDEN` sends to standard error instead of the desktop
-  (`tools/test_platform_seam.py` refuses a message box opened anywhere else).
+  launcher message box after SDL loads. Before that, `src/core/nk_sdl_startup_win32.c`
+  reports a DLL that Windows cannot load. Both paths respect `SR_WINDOW_HIDDEN`
+  (`tools/test_platform_seam.py`).
 - `src/player/ui/player_ui_access.c` gives the launcher to the host's screen reader
   ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)): Windows' UI Automation. On every other host
   `player_ui_access_create` returns NULL and the launcher runs without it.

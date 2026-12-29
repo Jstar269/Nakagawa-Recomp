@@ -968,9 +968,9 @@ class VerifierPureTests(unittest.TestCase):
 
     @staticmethod
     def _working_player(exe, arguments):
-        """A complete package's player: Windows refuses it without its DLL, and it answers each start."""
+        """A complete package's player: it names a missing SDL3.dll itself, and it answers each start."""
         if not (exe.parent / verify_installer.CONTROL_DLL).is_file():
-            return verify_installer.DLL_NOT_FOUND, ""
+            return verify_installer.CONTROL_EXIT, "Windows couldn't load SDL3.dll. Unpack or install Nakagawa again."
         return 0, {"--version": "Nakagawa Recomp 0.0.0-test", "--help": "Usage: nakagawa_player [options]",
                    "--stage-only": "STAGING_RESULT status=PASS disc_id=TEST00007"}[arguments[-1]]
 
@@ -1000,7 +1000,8 @@ class VerifierPureTests(unittest.TestCase):
                                  "C:\\Windows\\System32\\WindowsPowerShell\\v1.0")
                 self.assertEqual(set(environment), {
                     "SystemRoot", "windir", "SystemDrive", "ComSpec", "PATH", "PATHEXT", "USERPROFILE", "APPDATA",
-                    "LOCALAPPDATA", "TEMP", "TMP", "SDL_VIDEODRIVER"})
+                    "LOCALAPPDATA", "TEMP", "TMP", "SDL_VIDEODRIVER", "SR_WINDOW_HIDDEN"})
+                self.assertEqual(environment["SR_WINDOW_HIDDEN"], "1", "a message box would wait for a click")
                 for name in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
                     self.assertTrue(Path(environment[name]).is_relative_to((self.root / "work").resolve()), name)
                 self.assertFalse(Path(kwargs["cwd"]).is_relative_to(folder), "started from its own folder")
@@ -1040,7 +1041,11 @@ class VerifierPureTests(unittest.TestCase):
         """A player that fails without its DLL for another reason does not show that the DLL was missing."""
         def crashes(exe, arguments):
             code, output = self._working_player(exe, arguments)
-            return (0xC0000005 if code else 0), output
+            return (0xC0000005, "") if code else (code, output)
+
+        def names_another(exe, arguments):
+            code, output = self._working_player(exe, arguments)
+            return code, output.replace("SDL3.dll", "SDL3_ttf.dll")
 
         def hangs(exe, arguments):
             code, output = self._working_player(exe, arguments)
@@ -1048,8 +1053,9 @@ class VerifierPureTests(unittest.TestCase):
                 raise subprocess.TimeoutExpired([str(exe)], verify_installer.START_TIMEOUT)
             return code, output
 
-        for answer, ended in ((crashes, r"exit code 0xC0000005 \(STATUS_ACCESS_VIOLATION: .*\)"),
-                              (hangs, "it did not end in time")):
+        for answer, ended in ((crashes, r"exit code 0xC0000005 \(STATUS_ACCESS_VIOLATION: .*\): no output"),
+                              (names_another, r"exit code 0x0000000A: .*SDL3_ttf\.dll.*"),
+                              (hangs, "it did not end in time: no output")):
             with self.subTest(ended=ended):
                 result, _ = self._starts(answer)
                 self.assertRegex(str(result), rf"\AINSTALLER_START_CONTROL_FAILED: .*, but: {ended}\Z")

@@ -69967,6 +69967,17 @@ static int run_player_state_test(int argc, char **argv) {
                                 failed_starts[i].ms, "RUNTIME_PREMATURE_EXIT",
                                 "Game couldn't start", failed_starts[i].details);
         }
+        /* #6168: dismissing the Windows DLL error can take longer than 500 ms. */
+        check_run_exit_card(rep, NK_HOST_WINDOWS, 10, "", "", 900u, "RUNTIME_PREMATURE_EXIT",
+                            "Game couldn't start", "Windows couldn't load SDL3.dll. Exit code 10 after 900 ms.");
+        assert(strcmp(rep->last_error.message,
+                      "Windows couldn't load SDL3.dll for this game. Rebuild the game.") == 0);
+        check_run_exit_card(rep, NK_HOST_WINDOWS, 11, "", "", 100u, "RUNTIME_PREMATURE_EXIT",
+                            "Game couldn't start", "Windows couldn't load SDL3_ttf.dll. Exit code 11 after 100 ms.");
+        assert(strcmp(rep->last_error.message,
+                      "Windows couldn't load SDL3_ttf.dll for this game. Rebuild the game.") == 0);
+        check_run_exit_card(rep, NK_HOST_WINDOWS, 10, "", "window_ready", 900u, "RUNTIME_ERROR_EXIT",
+                            "Game closed unexpectedly", "Exit code 10 after 900 ms.");
         /* A runtime that ran, another code and another system keep the ordinary card. */
         check_run_exit_card(rep, NK_HOST_ANDROID, 127, "", "window_ready", 900u, "RUNTIME_ERROR_EXIT",
                             "Game closed unexpectedly", "Exit code 127 after 900 ms.");
