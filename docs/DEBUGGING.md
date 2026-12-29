@@ -665,8 +665,10 @@ The launcher checks pending games in the background at startup and after play, o
 It takes over a leftover `.part` only once the game has released its locks. Starting a game or
 build or closing the launcher stops the check. Unchecked files wait for the next scan. At eight
 pending files per game, recording pauses. Each run has at most 2,048 addresses. A run's list that
-is cut short, can't be read or is over 32 KiB is left out, named in the log and removed; the others
-count. The check refuses a merged list over 2 MiB or 65,536 addresses. Under the game's build lock,
+is cut short, over 32 KiB or no list of addresses is left out and removed. `review.log` in the same
+folder (the last check) or the build's log names it and the reason. A list that another program
+holds open waits for the next check. The others count.
+The check refuses a merged list over 2 MiB or 65,536 addresses. Under the game's build lock,
 it merges finished runs into a sorted `seeds.txt` with one entry per address. The check runs
 offline. Nothing is sent. Code captures follow their separate rules below.
 

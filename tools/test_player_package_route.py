@@ -4245,12 +4245,21 @@ class TestPlayerPackageRoute(unittest.TestCase):
                        check=True, timeout=LAUNCH_TIMEOUT_MS / 1000)
         self.assertFalse(part.exists() or run.exists())
         self.assertTrue((folder / "rebuild").is_file())
+        # A broken list costs only that run. The check's log names it, and the offer stays.
         bad = folder / "miss-bad.txt"
         bad.write_text("broken\n")
+        subprocess.run([str(self.validator), "--review-play", str(self.user_root), str(ROOT)],
+                       check=True, timeout=LAUNCH_TIMEOUT_MS / 1000)
+        self.assertFalse(bad.exists())
+        self.assertIn("Left out miss-bad.txt: ", (folder / "review.log").read_text(encoding="utf-8"))
+        # A build that fails keeps the package and the offer.
+        seeds = folder / "seeds.txt"
+        merged = seeds.read_bytes()
+        seeds.write_text("broken\n")
         self.assertNotEqual(self.run_build_action(self.user_root).returncode, 0)
         self.assertEqual(json.loads(report.read_bytes()), first)
         self.assertTrue((folder / "rebuild").is_file())
-        bad.unlink()
+        seeds.write_bytes(merged)
         second = build()
         self.assertNotEqual(first["cache"]["key"], second["cache"]["key"])
         self.assertFalse((folder / "rebuild").exists())

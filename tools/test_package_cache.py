@@ -5507,14 +5507,33 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         run.write_text("0x10004\n")
         self.assertNotEqual(self._build()["options"], first["options"])
         kept = self._build()["options"]
-        for bad in ("", "broken\n", "# miss_targets=2 entry_points_overflow=0\n0x10008\n",
-                    "0x10008\n0x1000", "0x10008\n" * 4097):   # the last is over 32 KiB
+        short, large, other = "it is cut short", "it is over 32 KiB", "it isn't a list of code addresses"
+        for bad, why in ((b"", short), (b"# miss_targets=2 entry_points_overflow=0\n0x10008\n", short),
+                         (b"0x10008\n0x1000", short), (b"0x10008\n" * 4097, large), (b"broken\n", other),
+                         (b"\xff\n", other), (bytes(4096), other),   # the last: zeros after a power cut
+                         (b"# entry_points_overflow=" + b"9" * 5000 + b"\n", other)):
             with self.subTest(list=bad[:40]):
-                run.write_text(bad)
+                run.write_bytes(bad)
                 seen = self._build()
                 self.assertEqual(seen["options"], kept)
-                self.assertIn("Left out one play's code addresses", seen["stderr"])
+                self.assertIn(f"Left out miss-1.txt: {why}.\n", seen["stderr"])
                 self.assertFalse(run.exists())
+        # Another program holds the list: the build goes on without it, and the list waits.
+        run.write_text("0x1000c\n")
+        read = Path.read_bytes
+
+        def held(path: Path) -> bytes:
+            if path.name == run.name:
+                raise PermissionError(13, "in use", str(path))
+            return read(path)
+
+        with mock.patch.object(Path, "read_bytes", held):
+            seen = self._build()
+        self.assertEqual((seen["status"], seen["options"]), (0, kept))
+        self.assertIn("miss-1.txt can't be read now", seen["stderr"])
+        self.assertTrue(run.exists())
+        with run.open("rb"):   # Windows can read this one, not remove it
+            self.assertEqual(self._build()["options"]["miss_seeds"], kept["miss_seeds"] + 1)
         # The longest list a game can write, half of the runtime's table in Windows lines, is taken.
         table = re.search(r"#define SR_EXEC_ENTRY_POINT_SLOTS (\d+)u",
                           (ROOT / "src" / "rt" / "perf.c").read_text(encoding="utf-8"))
