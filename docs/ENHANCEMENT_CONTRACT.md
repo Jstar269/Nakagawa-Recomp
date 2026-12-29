@@ -1775,13 +1775,14 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
 - **What reaches the wings.** A transform-mode triangle or sprite that leaves the screen while it draws into a display
   framebuffer under a scissor as wide as the screen, shifted by whole pixels so it rasterizes as it would on a wider
   screen: a triangle and a sprite after the 28.4 snap, so each covers the pixel centres inside its corners. Of the
-  through-mode (2D) draws, only clear-mode sprites that reach a screen edge (`sceGuClear`'s strips) and untextured
-  whole-screen sprites (fades) are stretched across the wings. A fade must cover all 272 rows after clipping, even
-  when drawn as one sprite. A menu clipped to fewer rows stays in the centre. A fade may also come in strips, each
-  with a scissor of its own (#5870). Full-height strips drawn one after the other with the same
-  state, each beginning where the last one ended, count as one effect. The wings get it once, when the strips reach from
-  one side of the screen to the other, each wing from the strip next to it. Until then nothing shows whether an edge
-  strip is a fade's or a panel's, so a panel, a split screen's half or strips that stop short reach no wing.
+  through-mode (2D) draws, Fill stretches clear-mode sprites that reach a screen edge (`sceGuClear`'s strips) and
+  whole-screen fades. A fade can use a flat colour or a small texture. Fill treats up to 64 by 64 texels as small.
+  It leaves textures that may read either display buffer, wrap around VRAM or sample mip levels in the centre.
+  A fade must cover all 480 columns and 272 rows after clipping. The centre and wings use the same rule for
+  half-pixel corners. Strips may each have their own clip area (#5870). They must follow one another with no gap
+  or overlap and share the same top, bottom, colour, depth, texture, blend, tests and masks. Each wing gets the
+  effect once, from the strip next to it, only when the last strip completes the screen. Two equal halves could
+  be two players, so they stay in the centre. So do buttons, menus, letterbox bars and tiles that cover fewer rows.
   Full-screen blurs and glows stay in the centre for now. They sample the PSP picture, which has no pixels beyond
   its edges. [#5870](https://github.com/Jstar269/Nakagawa-Recomp/issues/5870#issuecomment-8146475455) stays open
   until these effects reach both wings. Other 2D draws, CPU writes (movies), block transfers, lines and points do
@@ -1813,7 +1814,7 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   tests of an always-NULL pointer in the software rasterizer's pixel accessors (`s_wing`) and the Vulkan backend's
   batch path (`s_wing_dst`), and a test of the wing width per present.
 - **Tests.** `gpu-coherence-selftest` (case `wide-fill`, also at render scales 2 and 4) and
-  `ge-cpu-profile-validate-selftest` run one list at 16:9, 21:9 and 32:9. Shapes with sub-pixel corners in and across
+  `ge-cpu-profile-validate-selftest` run one list at 4:3, 16:9, 21:9 and 32:9. Shapes with sub-pixel corners in and across
   each edge (flat and gouraud triangles, transform-mode sprites) are drawn a second time wholly on screen, and each wing
   pixel must equal, exactly and at every scale, the pixel of the same renderer's frame that a wider screen would show
   there. At render scale 1 the software and Vulkan wings must also agree with each other: byte for byte, except on a

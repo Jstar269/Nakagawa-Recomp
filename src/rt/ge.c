@@ -862,6 +862,11 @@ static int s_wing_x0, s_wing_x1;  /* canvas columns that pass may write, inclusi
 /* The strips of one whole-screen effect that have landed so far (wide_strip, #5870). */
 typedef struct {
     uint32_t fb, fbw, fbfmt, zbp, zbw;
+    int r, g, b, a;
+    float top, bottom, z;
+    uint32_t tex_addr, tex_bufw, tex_fmt, tex_wrap, tex_func, tex_env, tex_filter;
+    int tex_w, tex_h, tex_swizzle;
+    uint32_t clut_fmt, clut_gen;
     int clear; uint32_t clear_mode;
     int blend; uint32_t blend_mode, blend_fixa, blend_fixb;
     int atest; uint32_t atest_word;
@@ -873,7 +878,7 @@ typedef struct {
     uint32_t mask_rgb; int mask_alpha;
 } GeWideStripState;
 static struct {
-    int open;               /* a run is under way */
+    int count;              /* number of strips in the run, or zero */
     int x0, x1;             /* screen columns it covers so far, [x0, x1) */
     GeWideStripState state; /* what every strip of it was drawn with */
     GeVtx left[2], right[2]; /* the strips at its two ends */
@@ -5288,7 +5293,7 @@ static void wide_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp);
 static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     if (__builtin_expect(s_wide_d != 0, 0)) {
         wide_fresh();
-        s_wide_run.open = 0;
+        s_wide_run.count = 0;
         raster_tri(A, B, C, persp);
         if (s_motion_tap) s_motion_tap->rastered(s_motion_tap->user, A, B, C);
         wide_tri(A, B, C, persp);
@@ -5346,6 +5351,7 @@ static int line_aa_on(void) {
 /* Motion tap: every point and line raster call is reported on entry, so what the tap cannot
  * place is seen whichever path drew it (a PRIM, a patch, immediate mode). */
 static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
+    if (s_wide_d) s_wide_run.count = 0;
     if (s_motion_tap) s_motion_tap->line_point(s_motion_tap->user, 2);
     if (vtx_nonfinite(A, B, NULL)) return;
     if (s_ge_timing_model) ge_time_line(A, B);
@@ -5470,6 +5476,7 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
 }
 
 static void draw_point_vtx(const Vtx *A, int persp) {
+    if (s_wide_d) s_wide_run.count = 0;
     if (s_motion_tap) s_motion_tap->line_point(s_motion_tap->user, 1);
     if (vtx_nonfinite(A, NULL, NULL)) return;
     if (s_ge_timing_model) ge_time_point();
@@ -6996,7 +7003,7 @@ static GeWideSlot *wide_target(void) {
 }
 
 static void wide_clear_slot(GeWideSlot *w) {
-    s_wide_run.open = 0;   /* a run never crosses into a new frame or wing width */
+    s_wide_run.count = 0;   /* a run never crosses into a new frame or wing width */
     w->drawn = 0;
     w->stale = 0;
     w->epoch = ++s_wide_epochs ? s_wide_epochs : ++s_wide_epochs;   /* never 0 */
@@ -7100,8 +7107,31 @@ static void wide_stretch(GeWideSlot *w, const Vtx *p0, const Vtx *p1, int right)
     wide_pass(w, x, x + d - 1, v, 1, 0);
 }
 
-static void wide_strip_state(GeWideStripState *k) {
+/* Fill treats a texture up to one 64-pixel strip on each axis as small. Exclude views into
+ * either display buffer, even at an offset. Bound both images as 8888, with whole 4x8 tiles
+ * for the texture. A second level or a VRAM wrap would need its own overlap check. */
+static int wide_fade_texture(void) {
+    if (!ge.tex_addr || ge.tex_w < 1 || ge.tex_h < 1 || ge.tex_w > 64 || ge.tex_h > 64 ||
+        ge.tex_fmt > 10 || ge_tex_mip_active(&ge)) return 0;
+    const uint32_t pitch = ge.tex_bufw > (uint32_t)ge.tex_w ? ge.tex_bufw : (uint32_t)ge.tex_w;
+    const uint32_t bytes = ((pitch + 3u) & ~3u) * 4u * ((ge.tex_h + 7u) & ~7u);
+    const uint32_t tex = ge_wide_norm(ge.tex_addr);
+    if (!sr_inrange_n(ge.tex_addr, bytes) || (ge_is_vram_view(ge.tex_addr) &&
+        ((ge.tex_addr & 0x00200000u) || tex + bytes > 0x04200000u)))
+        return 0;
+    const uint32_t stride = ge.fbw > 512u ? ge.fbw : 512u;
+    for (int i = 0; i < GE_WIDE_SLOTS; i++) {
+        const uint32_t fb = s_wide_slot[i].fb;
+        if (fb && tex < fb + stride * 272u * 4u && fb < tex + bytes) return 0;
+    }
+    return 1;
+}
+
+static void wide_strip_state(GeWideStripState *k, const Vtx *p0, const Vtx *p1) {
     memset(k, 0, sizeof *k);   /* unused fields and padding are 0: wide_strip compares with memcmp */
+    k->top = ge_corner_snap(fminf(p0->y, p1->y), 1.0f);
+    k->bottom = ge_corner_snap(fmaxf(p0->y, p1->y), 1.0f);
+    k->r = p1->r; k->g = p1->g; k->b = p1->b; k->a = p1->a; k->z = p1->z;
     k->fb = ge_fb_addr();
     k->fbw = ge.fbw; k->fbfmt = ge.fbfmt; k->zbp = ge.zbp; k->zbw = ge.zbw;
     k->clear = ge.clear != 0;
@@ -7110,6 +7140,15 @@ static void wide_strip_state(GeWideStripState *k) {
     k->dither = ge.dither_enable;
     if (k->dither) memcpy(k->dith, ge.dith, sizeof k->dith);
     if (k->clear) { k->clear_mode = ge.clear_mode; return; }   /* it ignores the rest */
+    if (ge.tex_enable) {
+        k->tex_addr = ge.tex_addr; k->tex_bufw = ge.tex_bufw; k->tex_fmt = ge.tex_fmt;
+        k->tex_w = ge.tex_w; k->tex_h = ge.tex_h; k->tex_swizzle = ge.tex_swizzle;
+        k->tex_wrap = ge.tex_wrap; k->tex_filter = ge.tex_filter;
+        k->tex_func = ge.tex_func; k->tex_env = ge.tex_env;
+        if (ge.tex_fmt >= 4 && ge.tex_fmt <= 7) {
+            k->clut_fmt = ge.clut_fmt; k->clut_gen = ge.clut_gen;
+        }
+    }
     k->minz = ge.minz;
     k->maxz = ge.maxz;
     k->zwrite_disable = ge.zwrite_disable;
@@ -7130,10 +7169,8 @@ static void wide_strip_state(GeWideStripState *k) {
 /* One strip of a whole-screen effect (#5870): some games draw a fade in strips of 64 pixels, each
  * with its own clip area, because that is faster on a PSP. Through-mode strips count as one effect
  * when each covers the screen's full height, all are drawn into the same target with the same
- * state (the vertex colour may differ), each begins exactly where the run ends on one side, and no
- * other triangle or sprite is drawn in between. Once they reach from one side of the screen to the
- * other, each wing gets the effect once, from the strip next to it, so a gradient's wings continue
- * its two ends.
+ * state and colour, each begins where the run ends on one side, and no other draw comes between
+ * them. Once they cover the screen, each wing gets the effect once, from the strip next to it.
  *
  * Why the wings wait for the last strip: drawing the edge strip into its wing at once would need no
  * memory of earlier draws, but the first strip of a fade and a full-height panel at the edge are the
@@ -7146,10 +7183,10 @@ static void wide_strip(GeWideSlot *w, const Vtx *p0, const Vtx *p1, int x0, int 
     if (x1 > (int)ge.scis_x2 + 1) x1 = (int)ge.scis_x2 + 1;
     if (x0 < 0) x0 = 0;
     if (x1 > 480) x1 = 480;
-    if (x0 >= x1) return;   /* nothing on the screen */
+    if (x0 >= x1) { s_wide_run.count = 0; return; }
     GeWideStripState state;
-    wide_strip_state(&state);
-    const int same = s_wide_run.open && memcmp(&state, &s_wide_run.state, sizeof state) == 0;
+    wide_strip_state(&state, p0, p1);
+    const int same = s_wide_run.count && memcmp(&state, &s_wide_run.state, sizeof state) == 0;
     if (same && x0 == s_wide_run.x1) {
         s_wide_run.x1 = x1;
         s_wide_run.right[0] = *p0; s_wide_run.right[1] = *p1;
@@ -7157,15 +7194,18 @@ static void wide_strip(GeWideSlot *w, const Vtx *p0, const Vtx *p1, int x0, int 
         s_wide_run.x0 = x0;
         s_wide_run.left[0] = *p0; s_wide_run.left[1] = *p1;
     } else {
-        s_wide_run.open = 1;
+        s_wide_run.count = 0;
         s_wide_run.x0 = x0;
         s_wide_run.x1 = x1;
         memcpy(&s_wide_run.state, &state, sizeof state);
         s_wide_run.left[0] = s_wide_run.right[0] = *p0;
         s_wide_run.left[1] = s_wide_run.right[1] = *p1;
     }
+    s_wide_run.count++;
     if (s_wide_run.x0 > 0 || s_wide_run.x1 < 480) return;
-    s_wide_run.open = 0;
+    const int split = s_wide_run.count == 2 && (x0 == 240 || x1 == 240);
+    s_wide_run.count = 0;
+    if (split) return;   /* two equal halves could be two players */
     wide_stretch(w, &s_wide_run.left[0], &s_wide_run.left[1], 0);
     wide_stretch(w, &s_wide_run.right[0], &s_wide_run.right[1], 1);
 }
@@ -7173,20 +7213,19 @@ static void wide_strip(GeWideSlot *w, const Vtx *p0, const Vtx *p1, int x0, int 
 /* Sprites: a transform-mode sprite that leaves the screen is shifted like a triangle. Two
  * through-mode kinds are stretched across a wing instead, because without them the wings go
  * stale or stay bright through a fade: a clear-mode sprite that reaches that screen edge
- * (sceGuClear's 64-pixel strips reach both), and an untextured effect over the whole screen
- * (a fade, flash or tint), in one sprite or in strips (wide_strip). Every other through-mode
- * sprite stays in the centre, a textured whole-screen one too: a blur or glow samples the
- * picture it is drawn over, which has no pixels beyond the screen's edges to give a wing.
+ * (sceGuClear's 64-pixel strips reach both), and a flat or small-texture fade over the whole
+ * screen. Blurs and glows that sample the picture stay in the centre.
  * Which columns and rows a sprite covers is ge_sprite_span's answer, as in the centre. */
 static void wide_sprite(const Vtx *p0, const Vtx *p1, int persp) {
-    if (s_wing || vtx_nonfinite(p0, p1, NULL)) return;
+    if (s_wing) return;
+    if (vtx_nonfinite(p0, p1, NULL)) { s_wide_run.count = 0; return; }
     int xa, xb, ya, yb;
     float c[2];
     ge_sprite_span(p0->x, p0->rw, p1->x, p1->rw, persp, 1, 0.0f, 0.0f, &xa, &xb, &c[0], &c[1]);
     ge_sprite_span(p0->y, p0->rw, p1->y, p1->rw, persp, 0, 0.0f, 0.0f, &ya, &yb, &c[0], &c[1]);
     GeWideSlot *w = wide_target();
     if (persp) {
-        s_wide_run.open = 0;
+        s_wide_run.count = 0;
         if (!w) return;
         /* Snapped to the 28.4 grid first, as in wide_tri: the whole-pixel shift is then exact, so
          * the canvas covers and samples the columns a wider screen would. */
@@ -7204,17 +7243,18 @@ static void wide_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         return;
     }
     const int full_height = ya <= 0 && yb >= 272 && ge.scis_y1 <= 0 && ge.scis_y2 >= 271;
-    if (w && (ge.clear || (!ge.tex_enable && full_height && xa <= 0 && xb >= 480))) {
-        s_wide_run.open = 0;
+    const int fade = full_height && raster_columns() >= 480 && (!ge.tex_enable || wide_fade_texture());
+    if (w && (ge.clear || (fade && xa <= 0 && xb >= 480))) {
+        s_wide_run.count = 0;
         if (xa <= 0) wide_stretch(w, p0, p1, 0);
         if (xb >= 480) wide_stretch(w, p0, p1, 1);
         return;
     }
     w = wide_slot_for(ge_fb_addr());
-    if (w && full_height && (ge.clear || !ge.tex_enable))
+    if (w && (fade || (ge.clear && full_height)))
         wide_strip(w, p0, p1, xa, xb);
     else
-        s_wide_run.open = 0;
+        s_wide_run.count = 0;
 }
 
 int ge_wide_wing_for(int window_w, int window_h) {
@@ -9264,7 +9304,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *cx, int rt) {
                 prim_project(cx, swapped ? i0 : i1, &cv[1], &b);
                 project_corner_cvtx(&cv[2], &c);
                 wide_fresh();
-                s_wide_run.open = 0;
+                s_wide_run.count = 0;
                 wide_tri(&a, &b, &c, 1);
             }
             dec = D_OOR;
@@ -10439,6 +10479,7 @@ static int ge_cmd_blend_transfer(uint32_t cmd, uint32_t data) {
         case GE_TRANSFERDSTPOS: ge.xf_dpos = data; break;
         case GE_TRANSFERSIZE:   ge.xf_size = data; break;
         case GE_TRANSFERSTART: {
+            if (s_wide_d) s_wide_run.count = 0;
             uint64_t profile_started = ge_cpu_profile_begin();
             ge_block_transfer(data);
             if (s_cpu_profile) s_cpu_profile_stats.block_transfers++;

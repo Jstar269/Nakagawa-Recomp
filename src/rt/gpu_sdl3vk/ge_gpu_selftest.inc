@@ -13087,7 +13087,7 @@ static int wide_frames(const WideBufs *B) {
  * main cases of ge-cpu-profile-validate-selftest's test_ge_wide_strips, on both renderers, each against
  * its own whole sprite; at render scale 1 the two canvases agree within one step per channel (blending). */
 #define STRIP_C 0x80c08040u   /* half transparent, so an effect drawn twice shows */
-enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16 };
+enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16, SM_SMALL = 32 };
 typedef struct { float x0, x1; int s0, s1; uint32_t c; int mode; } WideStrip;   /* s0..s1: its clip columns */
 typedef struct { const char *name; uint32_t left, right; int n; WideStrip s[8]; } WideStripCase;
 static const WideStripCase k_wide_strip_cases[] = {
@@ -13111,8 +13111,18 @@ static const WideStripCase k_wide_strip_cases[] = {
       { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
       { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
       { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },
-    { "a gradient of eight strips",
-      0x8010e040u, 0x80b83840u, 8, {
+    /* Fill policy: ENHANCEMENT_CONTRACT.md 10.8. Pixel coverage: PSP-GE-FAMILY-003. */
+    { "a small texture replaces the vertex colour",
+      STRIP_C, STRIP_C, 3, {
+      { 0.5f, 160.0f, 0, 159, WIDE_BAR, SM_SMALL },
+      { 160.0f, 320.0f, 160, 319, WIDE_BAR, SM_SMALL },
+      { 320.0f, 479.75f, 320, 479, WIDE_BAR, SM_SMALL } } },
+    { "two players with the same tint",
+      0u, 0u, 2, {
+      { 0.0f, 240.0f, 0, 239, STRIP_C, 0 },
+      { 240.0f, 480.0f, 240, 479, STRIP_C, 0 } } },
+    { "a gradient changes colour between strips",
+      0u, 0u, 8, {
       { 0.0f, 64.0f, 0, 63, 0x8010e040u, 0 },
       { 64.0f, 128.0f, 64, 127, 0x8028c840u, 0 },
       { 128.0f, 192.0f, 128, 191, 0x8040b040u, 0 },
@@ -13205,7 +13215,17 @@ static int wide_strip_frame(int gpu, const WideStrip *s, int n, uint32_t *canvas
         TNLP_W(&L, 0xD3, (s[i].mode & SM_CLEAR) ? 0x301u : 0u);
         TNLP_W(&L, 0x21, 1u);
         TNLP_W(&L, 0xDF, (s[i].mode & SM_ADD) ? 0xA2u : 0x32u);          /* source alpha, then 1 - alpha or FIX */
-        TNLP_W(&L, 0x1E, (s[i].mode & SM_TEX) ? 1u : 0u);
+        TNLP_W(&L, 0x1E, (s[i].mode & (SM_TEX | SM_SMALL)) ? 1u : 0u);
+        if (s[i].mode & (SM_TEX | SM_SMALL)) {
+            const uint32_t tex = WIDE_VRAM + 0x180000u;
+            for (int j = 0; j < 16; j++) ((uint32_t *)SR_HOST(tex))[j] = STRIP_C;
+            TNLP_W(&L, 0xA0, tex & 0xFFFFFFu);
+            TNLP_W(&L, 0xA8, ((tex >> 8) & 0xFF0000u) | ((s[i].mode & SM_SMALL) ? 4u : 128u));
+            TNLP_W(&L, 0xB8, (s[i].mode & SM_SMALL) ? 0x202u : 0x707u);
+            TNLP_W(&L, 0xC2, 0u); TNLP_W(&L, 0xC3, 3u);
+            TNLP_W(&L, 0xC6, 0u); TNLP_W(&L, 0xC7, 0u);
+            TNLP_W(&L, 0xC9, 0x103u);   /* replace with RGBA */
+        }
         TNLP_W(&L, 0xD4, (uint32_t)s[i].s0);
         TNLP_W(&L, 0xD5, ((s[i].mode & SM_SHORT) ? 200u << 10 : 271u << 10) | (uint32_t)s[i].s1);
         at = s_wide_vc;
@@ -13251,7 +13271,7 @@ static int wide_strips(void) {
             int ran = wide_strip_frame(gpu, c->s, c->n, got[gpu]);
             for (int side = 0; side < 2; side++) {   /* one sprite over the screen, or the background alone */
                 const uint32_t colour = side ? c->right : c->left;
-                const WideStrip one = { 0.0f, 480.0f, 0, 479, colour, c->s[0].mode };
+                const WideStrip one = { 0.0f, 480.0f, 0, 479, colour, c->s[0].mode & ~SM_SMALL };
                 ran &= wide_strip_frame(gpu, &one, colour ? 1 : 0, want[side]);
             }
             size_t bad = ran ? 0 : 1;
@@ -13648,7 +13668,8 @@ static int coherence_run_wide_fill(void) {
     const WideBufs B = { buf, buf + vw, buf + 2 * vw, buf + 3 * vw, buf + 4 * vw, buf + 4 * vw + px };
     /* 480x272 is 30:17: a 16:9 window widens it by under 4 pixels, so 16:9 has no wings. */
     /* Every part runs, so one failure does not hide another's. */
-    int ok = wide_aspect("16:9", 1920, 1080, 0, &B);
+    int ok = wide_aspect("4:3", 1440, 1080, 0, &B);
+    ok &= wide_aspect("16:9", 1920, 1080, 0, &B);
     ok &= wide_aspect("21:9", 2520, 1080, WIDE_D, &B);
     ok &= wide_aspect("32:9", 3840, 1080, 240, &B);
     ok &= wide_frames(&B);

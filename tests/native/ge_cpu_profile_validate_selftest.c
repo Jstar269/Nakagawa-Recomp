@@ -2866,14 +2866,15 @@ static int wide_check_picture(int wing, const uint32_t *vram, int want_wings) {
 }
 
 static void test_ge_wide_fill(void) {
-    /* Window sizes at 16:9, 21:9 and 32:9 and the wing each gives. The PSP's 480x272 is 30:17,
+    /* Window sizes and the wing each gives. The PSP's 480x272 is 30:17,
      * which a 16:9 window widens by under 4 pixels, so 16:9 has no wings. */
     static const struct { int w, h, wing; const char *name; } aspects[] = {
-        { 1920, 1080, 0, "16:9" }, { 2520, 1080, WIDE_D, "21:9" }, { 3840, 1080, 240, "32:9" },
+        { 1440, 1080, 0, "4:3" }, { 1920, 1080, 0, "16:9" },
+        { 2520, 1080, WIDE_D, "21:9" }, { 3840, 1080, 240, "32:9" },
     };
     for (size_t i = 0; i < sizeof aspects / sizeof aspects[0]; i++)
         expect(ge_wide_wing_for(aspects[i].w, aspects[i].h) == aspects[i].wing, "wide_fill",
-               "the wing width of a 16:9, 21:9 or 32:9 window");
+               "the wing width for this window");
     expect(ge_wide_wing_for(1280, 1024) == 0, "wide_fill", "a window narrower than 30:17 has no wings");
     expect(ge_wide_wing_for(7680, 1080) == GE_WIDE_MAX_WING, "wide_fill", "the wing is capped");
     expect(ge_wide_set_wing(77) == 76 && ge_wide_set_wing(0) == 0, "wide_fill",
@@ -2916,7 +2917,7 @@ static void test_ge_wide_fill(void) {
             expect(fade || bar == WIDE_BAR, "wide_fill", "the bar is in the frame");
             if (!wing) {
                 expect(!ge_wide_canvas(WIDE_FB, NULL) && !ge_wide_drawn(WIDE_FB), "wide_fill",
-                       "a 16:9 window makes no canvas");
+                       "a 4:3 or 16:9 window makes no canvas");
                 continue;
             }
             expect(ge_wide_drawn(WIDE_FB), "wide_fill", "Fill on draws the canvas");
@@ -2986,7 +2987,8 @@ static void test_ge_wide_fill(void) {
  * where the frame was shown between two strips (SM_SHOWN), black: a new frame has begun. */
 #define STRIP_C 0x80c08040u   /* half transparent, so an effect drawn twice shows */
 enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16, SM_MASK = 32, SM_TRI = 64, SM_XFORM = 128, SM_SHOWN = 256,
-       SM_LOW = 512 };
+       SM_LOW = 512, SM_SMALL = 1024, SM_OTHER = 2048, SM_TEST = 4096, SM_LINE = 8192,
+       SM_TALL = 16384, SM_PICTURE = 32768, SM_BAR = 65536, SM_TILE = 131072 };
 typedef struct { float x0, x1; int s0, s1; uint32_t c; int mode; } WideStrip;   /* s0..s1: its clip columns */
 typedef struct { const char *name; uint32_t left, right; int n; WideStrip s[8]; } WideStripCase;
 static const WideStripCase k_wide_strip_cases[] = {
@@ -3030,8 +3032,18 @@ static const WideStripCase k_wide_strip_cases[] = {
       { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
       { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
       { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },
-    { "a gradient of eight strips",
-      0x8010e040u, 0x80b83840u, 8, {
+    /* Fill policy: ENHANCEMENT_CONTRACT.md 10.8. Pixel coverage: PSP-GE-FAMILY-003. */
+    { "a small texture replaces the vertex colour",
+      STRIP_C, STRIP_C, 3, {
+      { 0.5f, 160.0f, 0, 159, WIDE_BAR, SM_SMALL },
+      { 160.0f, 320.0f, 160, 319, WIDE_BAR, SM_SMALL },
+      { 320.0f, 479.75f, 320, 479, WIDE_BAR, SM_SMALL } } },
+    { "two players with the same tint",
+      0u, 0u, 2, {
+      { 0.0f, 240.0f, 0, 239, STRIP_C, 0 },
+      { 240.0f, 480.0f, 240, 479, STRIP_C, 0 } } },
+    { "a gradient changes colour between strips",
+      0u, 0u, 8, {
       { 0.0f, 64.0f, 0, 63, 0x8010e040u, 0 },
       { 64.0f, 128.0f, 64, 127, 0x8028c840u, 0 },
       { 128.0f, 192.0f, 128, 191, 0x8040b040u, 0 },
@@ -3069,6 +3081,26 @@ static const WideStripCase k_wide_strip_cases[] = {
     { "a full-width menu clipped to the lower part of the screen",
       0u, 0u, 1, {
       { 0.0f, 480.0f, 0, 479, STRIP_C, SM_LOW } } },
+    { "one small texture over the screen", STRIP_C, STRIP_C, 1, {
+      { 0.5f, 479.75f, 0, 479, WIDE_BAR, SM_SMALL } } },
+    { "a small view into the picture", 0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 479, STRIP_C, SM_SMALL | SM_PICTURE } } },
+    { "a different texture with the same texels", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_SMALL }, { 160, 480, 0, 479, STRIP_C, SM_SMALL | SM_OTHER } } },
+    { "a change of alpha test", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, 0 }, { 160, 480, 0, 479, STRIP_C, SM_TEST } } },
+    { "a line between strips", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_LINE }, { 160, 480, 0, 479, STRIP_C, 0 } } },
+    { "menu boxes with different bottom edges", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, 0 }, { 160, 480, 0, 479, STRIP_C, SM_TALL } } },
+    { "top and bottom letterbox bars", 0u, 0u, 2, {
+      { 0, 480, 0, 479, STRIP_C, SM_BAR }, { 0, 480, 0, 479, STRIP_C, SM_BAR | SM_LOW } } },
+    { "a map of four tiles", 0u, 0u, 4, {
+      { 0, 240, 0, 479, STRIP_C, SM_SMALL | SM_TILE }, { 240, 480, 0, 479, STRIP_C, SM_SMALL | SM_TILE },
+      { 0, 240, 0, 479, STRIP_C, SM_SMALL | SM_TILE | SM_LOW },
+      { 240, 480, 0, 479, STRIP_C, SM_SMALL | SM_TILE | SM_LOW } } },
+    { "the last textured strip never comes", 0u, 0u, 2, {
+      { 0, 160, 0, 479, STRIP_C, SM_SMALL }, { 160, 320, 0, 479, STRIP_C, SM_SMALL } } },
     { "one textured whole-screen sprite",
       0u, 0u, 1, {
       { 0.0f, 480.0f, 0, 479, STRIP_C, SM_TEX } } },
@@ -3097,7 +3129,7 @@ static const WideStripCase k_wide_strip_cases[] = {
       { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
       { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
       { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
-    { "strips that are not full height",
+    { "a row of buttons clipped to part of the height",
       0u, 0u, 8, {
       { 0.0f, 64.0f, 0, 63, STRIP_C, SM_SHORT },
       { 64.0f, 128.0f, 64, 127, STRIP_C, SM_SHORT },
@@ -3225,14 +3257,35 @@ static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, 
         W(0xD3, (s[i].mode & SM_CLEAR) ? 0x301u : 0u);
         W(0x21, 1u);
         W(0xDF, (s[i].mode & SM_ADD) ? 0xA2u : 0x32u);          /* source alpha, then 1 - alpha or FIX */
-        W(0x1E, (s[i].mode & SM_TEX) ? 1u : 0u);
+        W(0x1E, (s[i].mode & (SM_TEX | SM_SMALL)) ? 1u : 0u);
+        if (s[i].mode & (SM_TEX | SM_SMALL)) {
+            const uint32_t tex = (s[i].mode & SM_PICTURE) ? WIDE_FB + 16u :
+                                 WIDE_VRAM + ((s[i].mode & SM_OTHER) ? 0x190000u : 0x180000u);
+            if (!(s[i].mode & SM_PICTURE))
+                for (int j = 0; j < 16; j++) ((uint32_t *)SR_HOST(tex))[j] = STRIP_C;
+            W(0xA0, tex & 0xFFFFFFu);
+            W(0xA8, ((tex >> 8) & 0xFF0000u) | ((s[i].mode & SM_SMALL) ? 4u : 128u));
+            W(0xB8, (s[i].mode & SM_SMALL) ? 0x202u : 0x707u);
+            W(0xC2, 0u); W(0xC3, 3u);
+            W(0xC6, 0u); W(0xC7, 0u);
+            W(0xC9, (s[i].mode & SM_PICTURE) ? 0u : 0x103u);   /* replace with RGBA */
+        }
         W(0xD4, ((s[i].mode & SM_LOW) ? 72u << 10 : 0u) | (uint32_t)s[i].s0);
         W(0xD5, ((s[i].mode & SM_SHORT) ? 200u << 10 : 271u << 10) | (uint32_t)s[i].s1);
         at = s_wide_vc;
-        wide_vtx(s[i].c, s[i].x0, 0.0f);
-        wide_vtx(s[i].c, s[i].x1, 272.0f);
+        const float height = (s[i].mode & SM_BAR) ? 32.0f : (s[i].mode & SM_TILE) ? 136.0f :
+                             (s[i].mode & SM_TALL) ? 280.0f : 272.0f;
+        const float top = (s[i].mode & SM_LOW) ? 272.0f - height : 0.0f;
+        wide_vtx(s[i].c, s[i].x0, top);
+        wide_vtx(s[i].c, s[i].x1, top + height);
+        W(0x22, (s[i].mode & SM_TEST) ? 1u : 0u);
+        W(0xDB, 1u);   /* always pass */
         W(0x01, at & 0x00FFFFFFu);
         W(0x04, (6u << 16) | 2u);
+        if (s[i].mode & SM_LINE) {
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (1u << 16) | 2u);
+        }
         if (s[i].mode & SM_THEN) {
             at = s_wide_vc;
             wide_vtx(WIDE_BAR, 200.0f, 100.0f);
@@ -3286,13 +3339,15 @@ static void test_ge_wide_strips(void) {
         const WideStripCase *c = &k_wide_strip_cases[k];
         for (int side = 0; side < 2; side++) {   /* one sprite over the screen, or the background alone */
             const uint32_t colour = side ? c->right : c->left;
-            const WideStrip one = { 0.0f, 480.0f, 0, 479, colour, c->s[0].mode };
+            const WideStrip one = { 0.0f, 480.0f, 0, 479, colour, c->s[0].mode & ~SM_SMALL };
             run_wide_strips(WIDE_D, &one, colour ? 1 : 0, on, want[side]);
             if (c->s[3].mode & SM_SHOWN) memset(want[side], 0, px * 4u);
         }
         run_wide_strips(0, c->s, c->n, off, NULL);
         run_wide_strips(WIDE_D, c->s, c->n, on, got);
         expect(memcmp(off, on, WIDE_VRAM_SIZE) == 0, "wide_strips", "Fill leaves guest VRAM unchanged");
+        if (c->s[0].c != c->s[c->n - 1].c)
+            expect(((uint32_t *)on)[0] != ((uint32_t *)on)[479], "wide_strips", "the gradient stays in the frame");
         size_t bad = 0;
         for (size_t i = 0; i < px; i++) {
             const size_t x = i % GE_WIDE_CANVAS_W;
