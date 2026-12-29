@@ -61056,6 +61056,14 @@ static void test_ge_shape_inputs_match_psp_recordings(void) {
                               gpc_f24(0x65, 1), 0x8f000000u, 0x90ffffffu};
     (void)GPC_DRAW(light, 0x04000001u);
     expect((MEM_R32(middle) & 0xffffff) == 0xcccccc, "an unlit bare draw keeps the tilted normal");
+    /* Not from a recording: each input is carried on its own. */
+    const float facing[] = {0, 0, 1, 0, 0, 0};
+    memcpy(SR_HOST(GPC_VTX), facing, sizeof facing);
+    const uint32_t normals[] = {0x120001e0u};
+    (void)GPC_DRAW(normals, 0x04000001u);
+    gpc_vertex(0, 0xffffffffu, 0, 0, 0);
+    (void)GPC_DRAW(bare, 0x04000001u);
+    expect((MEM_R32(middle) & 255) == 4, "a draw with normals alone keeps the carried UV");
 
     /* clipping/guardband: with clipping on, a corner exactly on the near plane (z = -w) drops the
      * triangle when it lies outside the 4096-pixel grid, as one in front of the plane does. The last

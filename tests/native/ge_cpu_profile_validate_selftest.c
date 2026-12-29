@@ -3497,6 +3497,8 @@ static void test_ge_interpolation_psp(void) {
 static void test_ge_interpolation_outside(void) {
     GeVtx a = { .rw = 1.0f }, b = { .rw = 1.0f / 1000.0f }, c = { .rw = 1.0f };
     expect(ge_uvq_measured(&a, &b, &c, 256, 256), "interpolation_outside", "w from 1 to 1000");
+    const GeVtx tiny = { .rw = 0x1p-102f };
+    expect(!ge_uvq_measured(&tiny, &tiny, &tiny, 256, 256), "interpolation_outside", "1/w below the plane's range");
     b.rw = 0.0005f;
     expect(!ge_uvq_measured(&a, &b, &c, 256, 256), "interpolation_outside", "unmeasured w ratio");
     b.rw = 1.0f; b.u = -25600.0f; b.v = 25600.0f;

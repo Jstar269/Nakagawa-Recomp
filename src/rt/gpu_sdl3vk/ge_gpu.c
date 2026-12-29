@@ -11980,10 +11980,10 @@ static int gpu_state_unsupported_reason(void) {
  * TEXFILTER field linear and the other nearest, ge.c picks between them by the texel footprint: where
  * every pixel of a primitive has one footprint, the hook takes ge.c's pick and gives psp.frag that
  * filter (ctest_filter_pick). Inputs it cannot reproduce exactly stay on ge.c: a Gouraud-interpolated
- * triangle colour (ge.c interpolates it in its own float arithmetic and truncates), a fog factor that
- * changes across the primitive (interpolated the same way), mip levels, and a mixed filter on a
- * primitive whose footprint changes from pixel to pixel. The colour key turns a colour 1 away into a
- * pixel kept or dropped, so those draws stay on ge.c.
+ * triangle colour (ge.c steps it in whole numbers as a PSP does, ge_shared.h GePlane), a fog factor
+ * that changes across the primitive (ge.c interpolates it in its own float arithmetic and truncates),
+ * mip levels, and a mixed filter on a primitive whose footprint changes from pixel to pixel. The colour
+ * key turns a colour 1 away into a pixel kept or dropped, so those draws stay on ge.c.
  * `interp`: the primitive's vertex colours differ, so Gouraud shading interpolates them (a
  * triangle: tri_colours_vary; T&L, whose colours the vertex shader computes: always);
  * `fog_varies`: transform mode, and the vertices' fog factors differ (a sprite, a line pixel and a

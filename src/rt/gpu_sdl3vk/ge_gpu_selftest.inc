@@ -20033,8 +20033,9 @@ static int coherence_run_bilinear_exact(void) {
 /* vertex-colour (#2808): a smooth colour is cut, not rounded, and runs evenly over the screen, w or not. PSP-GE-EXACT-006's gour-span,
  * gourw and gour-tri cells: eight spans and lines, a span with w from 1 to 4, and a triangle in both windings. The PSP's colour is
  * the exact one at the pixel's centre, cut, but one step lower where the exact one is whole or just above it: its own steps are a
- * little short. k_vtc_low and k_vtc_tri_low list every such value. ge.c and the GPU cut the exact colour: there they may be one
- * step above the PSP, as an exact whole number lands on either side in floating point, and everywhere else they are the PSP's. */
+ * little short. k_vtc_low and k_vtc_tri_low list every such value. ge.c takes the same steps (ge_shared.h GePlane) and has the
+ * PSP's colours. The GPU cuts the exact colour: at a listed value it may be one step above the PSP, as an exact whole number lands
+ * on either side in floating point, and everywhere else it has the PSP's. */
 static const uint16_t k_vtc_low[] = {        /* span << 12 | channel << 8 | x */
         0x1219, 0x124C, 0x1259, 0x127F, 0x128C, 0x1299, 0x12B2, 0x12BF, 0x12CC, 0x12D9, 0x12E5, 0x12F2, 0x2122, 0x2136,
         0x214A, 0x215E, 0x3212, 0x3120, 0x4028, 0x4033, 0x4050, 0x405B, 0x4066, 0x4078, 0x4083, 0x408E, 0x4099, 0x40A0,
@@ -20212,7 +20213,7 @@ static int coherence_run_vertex_colour(void) {
     const unsigned listed = (unsigned)(sizeof k_vtc_low / sizeof k_vtc_low[0] + 2u * (sizeof k_vtc_tri_low / sizeof k_vtc_tri_low[0]));
     GeState saved = *s_ge;
     uint8_t *vram = (uint8_t *)malloc(GEGPU_VRAM_BYTES);
-    unsigned above[2] = { 0u, 0u };
+    unsigned above = 0u;
     int ok = vram != NULL;
     if (vram) memcpy(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
     vtc_psp(psp);
@@ -20222,11 +20223,11 @@ static int coherence_run_vertex_colour(void) {
         for (uint32_t i = 0; i < 256u * VTC_ROWS; i++)
             for (uint32_t c = 0; c < 24u; c += 8u) {
                 const int d = (int)(px[gpu][i] >> c & 255u) - (int)(psp[i] >> c & 255u);
-                const int may = (int)(psp[i] >> (24u + c / 8u) & 1u);
+                const int may = gpu && (psp[i] >> (24u + c / 8u) & 1u);
                 one += d == 1 && may;
                 wrong += d != 0 && !(d == 1 && may);
             }
-        if (ok && !wrong) { above[gpu] = one; continue; }
+        if (ok && !wrong) { above = one; continue; }
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s: %u values are not the PSP's (and %u of the %u where its step is short)\n",
                 name, gpu ? "the GPU" : "ge.c", wrong, one, listed);
         ok = 0;
@@ -20235,8 +20236,8 @@ static int coherence_run_vertex_colour(void) {
     if (vram) { memcpy(SR_HOST(0x04000000u), vram, GEGPU_VRAM_BYTES); sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES); }
     *s_ge = saved;
     free(vram);
-    if (ok) printf("gpu coherence selftest: PASS %-22s nine spans, a line pair among them, and a triangle twice: a PSP's colours, but one step "
-                   "above at %u (ge.c) and %u (GPU) of its %u short steps\n", name, above[0], above[1], listed);
+    if (ok) printf("gpu coherence selftest: PASS %-22s nine spans, a line pair among them, and a triangle twice: a PSP's colours, but on the "
+                   "GPU one step above at %u of its %u short steps\n", name, above, listed);
     return ok;
 }
 
