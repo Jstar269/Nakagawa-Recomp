@@ -18,6 +18,14 @@ toward v0.1.1, and its builds call themselves `0.1.1-dev`.
 
 ## Live work areas
 
+- **Save export to a PSP** ([#3511](https://github.com/Jstar269/nakagawa-recomp/issues/3511)) is open.
+  [#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577) covers import. Export needs a PSP-readable
+  save, a check that the target is free and a load test on a PSP. Test that a name clash leaves both saves intact.
+- **Savedata LIST on a PSP** is unmeasured for overlapping game names. With a synthetic `SLOT0` save for
+  each of `NKOTHER` and `NKOTHERG`, run mode 11 with `*` for each game and record the result, count and names.
+  The host test in `test_saves_claims_record` gets `SLOT0` and `GSLOT0` for the shorter name and only `SLOT0`
+  for the longer one. [The PSP capture](HARDWARE_ORACLE.md#psp-hle-savedata-nodata-001-capture-2026-11-10)
+  did not try this pair.
 - Public-source safeguards: exact-tree, provenance, history, security, and
   export gates remain required for proposed changes and release candidates.
 - Unified PSP clocks, waits, and interrupt delivery remain source-owned

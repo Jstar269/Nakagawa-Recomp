@@ -57592,7 +57592,7 @@ static void memstick_unlistable_save_stops_the_move(const NkGameEntry *game, con
     } cases[] = {
         {SIZE_MAX, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE"}, /* before the plan */
         {1u, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE"},
-        {4u, "MIGRATION_COPY_INCOMPLETE"}, /* after the last copy */
+        {4u, "SAVES_NOT_MOVED: MIGRATION_SOURCE_UNREADABLE"}, /* after the last copy */
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         char own[NK_MAX_PATH + 32], retired[NK_MAX_PATH + 32];
@@ -57611,7 +57611,7 @@ static void memstick_unlistable_save_stops_the_move(const NkGameEntry *game, con
         if (started == NK_OK || strcmp(session.last_error, cases[i].error) != 0)
             fprintf(stderr, "unlistable save %u: %s\n", (unsigned)i, session.last_error);
         assert(started != NK_OK && strcmp(session.last_error, cases[i].error) == 0);
-        if (i < 2u) assert(strcmp(session.stick_move_folders, "TEST01234") == 0);
+        assert(strcmp(session.stick_move_folders, "TEST01234") == 0);
         assert(nk_platform_path_missing(paths->stick) && !session.shared_stick_lock.held);
         memstick_old_files_unchanged(old, 3u);
         memstick_old_files_unchanged(broken, 2u);
@@ -57680,6 +57680,13 @@ static uint64_t memstick_move_cost(const NkGameEntry *game, const char *root, co
         assert(nk_platform_inspect_entry(path, &size) == NK_ENTRY_FILE &&
                size == MEMSTICK_COST_SAVE_BYTES);
     }
+    memstick_restart_end(&session, paths);
+    /* A prepared stick needs no further move or payload checks (#3511). */
+    memstick_stock_prepare(&session, game, root);
+    memstick_stock_steps(0u);
+    (void)nk_memstick_test_take_payload_bytes();
+    assert(nk_launch_start(&session) == NK_OK);
+    assert(s_stick_move_calls == 0u && nk_memstick_test_take_payload_bytes() == 0u);
     memstick_restart_end(&session, paths);
     return bytes;
 }
@@ -59093,6 +59100,10 @@ static void test_memstick_refusal_cards(const char *self) {
          NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_MESSAGE)},
         {"SAVES_NOT_MOVED: MIGRATION_JOURNAL_DAMAGED", NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_TITLE),
          NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_MESSAGE)},
+        {"MIGRATION_COPY_MISMATCH", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
+         NK_UI_STR(ERROR_SAVES_COPY_MISMATCH_MESSAGE)},
+        {"SAVES_NOT_MOVED: MIGRATION_COPY_MISMATCH", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
+         NK_UI_STR(ERROR_SAVES_COPY_MISMATCH_MESSAGE)},
         {"MIGRATION_DESTINATION_CONFLICT", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
          NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)},
         {"SAVES_NOT_MOVED: MIGRATION_DESTINATION_CONFLICT", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
@@ -59139,7 +59150,8 @@ static void test_memstick_refusal_cards(const char *self) {
         /* Only the conflict card keeps its code and steps off the card; every other stick card
            shows its code in the Details box as before and has no Steps line. */
         const bool conflict = strstr(refusals[i].raw, "MIGRATION_DESTINATION_CONFLICT") != NULL;
-        if (conflict || strstr(refusals[i].raw, "MIGRATION_JOURNAL_DAMAGED"))
+        if (conflict || strstr(refusals[i].raw, "MIGRATION_JOURNAL_DAMAGED") ||
+            strstr(refusals[i].raw, "MIGRATION_COPY_MISMATCH"))
             assert(strstr(app->last_error.message, "Settings > Saves"));
         assert(app->last_error.card_without_details == conflict);
         assert((app->last_error.report_steps[0] != '\0') == conflict);
