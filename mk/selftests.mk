@@ -1621,6 +1621,10 @@ $(HIDDEN_WINDOW_TARGETS) fsr3-pass-selftest hle-dialog-render-selftest: export G
 # layer 1.3.275 (Ubuntu 24.04's, which hosted CI installs) checks them by default. A machine
 # without the layer prints a SKIP line for each. The whole target runs under the layer, and fails
 # the same way, when SR_VULKAN_VALIDATION=1 is set for it (docs/DEBUGGING.md).
+# The dst-read cells also run under the layer on the interlock path, plain and with the native twin
+# (#6076). There the Vulkan SDK's layer reports WRITE_AFTER_WRITE between two draws of one render
+# pass on the target's storage image, which the fragment shader interlock orders and the layer does
+# not model. The selftest knows that one message and counts it apart; any other fails the leg.
 GPU_COHERENCE_BIN := $(BUILD_DIR)/gpu_coherence_selftest.exe
 # One leg of gpu-coherence-selftest: the binary's output as it printed it, and every SKIP line it printed (a device
 # that refuses the interlock, supersampling or the twin returns exit 0 with that line) added to GPU_COHERENCE_SKIPS
@@ -1925,6 +1929,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case dst-read
+	$(GPU_COHERENCE_RUN) --validation --dst-read interlock --case dst-read
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --depth 32 --dst-read interlock --case dst-read
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case stencil-once
@@ -1962,6 +1967,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read snapshot --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --case dst-read
+	$(GPU_COHERENCE_RUN) --validation --twin native --dst-read interlock --case dst-read
 	$(GPU_COHERENCE_RUN) --twin native --dst-read interlock --scale 4 --case dst-read
 	$(GPU_COHERENCE_RUN) --twin 1 --dst-read snapshot --case dst-read
 	$(GPU_COHERENCE_RUN) --twin 1 --dst-read snapshot --scale 4 --case dst-read
