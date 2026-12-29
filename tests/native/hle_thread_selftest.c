@@ -54570,10 +54570,12 @@ static void test_atrac_state_walk_refuses_another_priming_mark(void) {
 }
 
 /* A decode copies as many samples as the track has channels out of a buffer of its decoder's size: a changed file
- * that gave a mono track a second channel made it read past that buffer. */
+ * that gave a mono track a second channel made it read past that buffer. So did one that gave a track more bytes to
+ * play than its ring holds, once the loop count changed and the ring took back more than it had. */
 int sr_hle_test_atrac_misfits_loaded(void);
 static void test_atrac_state_walk_refuses_another_tracks_decoder(void) {
-    expect(sr_hle_test_atrac_misfits_loaded() == 0, "direct state: an ATRAC track loads with its own decoder alone");
+    expect(sr_hle_test_atrac_misfits_loaded() == 0,
+           "direct state: an ATRAC track loads with its own decoder and its ring's own count alone");
 }
 
 /* A record moves as its bytes, its host pointers with them: a changed file put its own addresses into the
@@ -108489,6 +108491,8 @@ static void check_scheduler_state_walk(void) {
                                .released_us = 45u, .state = SR_WAIT_BLOCKED, .next = s_wait_invocations};
     s_wait_invocations = record;
     waiter->active_wait = record->handle;
+    const SrWaitHandle sequence_was = s_wait_sequence;
+    s_wait_sequence = record->handle;   /* the newest wait's */
     int64_t *const ends[] = {&s_ready_back, &s_ready_front};
     uint32_t *const counts[] = {&s_dispatch_suspender, &s_vbl_handler_count, &s_vbl_handler_mark};
     const int64_t end_was[] = {s_ready_back, s_ready_front};
@@ -108541,6 +108545,16 @@ static void check_scheduler_state_walk(void) {
     SrStateIo cut = {.loading = 1, .in = saved.out, .in_len = saved.out_len - 1u};
     sched_state_walk(&cut);
     expect(cut.failed && strstr(cut.why, "ends early") != NULL, "direct state: a segment cut short is refused");
+    /* A sequence below the record's handle gave the next wait that handle too: the first one to end found the other's
+     * record, and the player closed without a word. */
+    uint8_t *const newest = saved.out + saved.out_len - sizeof s_pause_switch_from_yield - sizeof s_wait_sequence;
+    (*newest)--;
+    SrStateIo twice = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    sched_state_walk(&twice);
+    expect(s_wait_sequence == 43u && twice.failed && strstr(twice.why, "a later wait gets too") != NULL,
+           "direct state: a wait record above the last handle given is refused");
+    (*newest)++;
+    s_wait_sequence = 44u;
     const uint64_t slice = s_det_slice_us;
     s_det_slice_us = slice + 1u;
     SrStateIo other = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
@@ -108552,6 +108566,7 @@ static void check_scheduler_state_walk(void) {
     for (int i = 0; i < 2; i++) *ends[i] = end_was[i];
     for (int i = 0; i < 3; i++) *counts[i] = count_was[i];
     s_wait_order = order_was;
+    s_wait_sequence = sequence_was;
     while (s_wait_invocations) {
         WaitInvocation *const gone = s_wait_invocations;
         s_wait_invocations = gone->next;

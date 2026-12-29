@@ -2422,6 +2422,7 @@ static int atrac_state_ok(const Atrac *v, int window, int decoder) {
                    v->streamWindowSize > SR_GUEST_ARENA_SIZE || v->streamWindowRead >= v->streamWindowSize ||
                    v->streamWindowWrite >= v->streamWindowSize || v->streamWindowQueued > v->streamWindowSize))
         return 0;
+    if (window && v->bufferValidBytes != v->streamWindowQueued) return 0;   /* both count what the ring still holds */
     if (!window && (v->streamWindowSize | v->streamWindowRead | v->streamWindowWrite | v->streamWindowQueued))
         return 0;
     if (decoder != 0 && decoder != (int)ATRAC_CODEC_AT3PLUS && decoder != (int)ATRAC_CODEC_AT3) return 0;
@@ -2513,16 +2514,20 @@ int sr_hle_test_atrac_pointers_loaded(void) {
     s_atrac[7] = before;
     return taken;
 }
-/* How many of three changed records a load takes: a mono track's with another codec, a second channel or a
- * larger frame than its decoder was made for. -1: not even the unchanged one. */
+/* How many of four changed records a load takes: a mono track's with another codec, a second channel or a
+ * larger frame than its decoder was made for, or with more bytes to play than its ring holds. -1: not even the
+ * unchanged one. */
 int sr_hle_test_atrac_misfits_loaded(void) {
-    static const size_t at[] = {offsetof(Atrac, codecType), offsetof(Atrac, channels), offsetof(Atrac, bytesPerFrame)};
+    static const size_t at[] = {offsetof(Atrac, codecType), offsetof(Atrac, channels), offsetof(Atrac, bytesPerFrame),
+                                offsetof(Atrac, bufferValidBytes)};
     enum { CHANGES = sizeof at / sizeof at[0] };
     const Atrac before = s_atrac[7];
     int taken = 0;
     for (size_t i = 0; i <= CHANGES; i++) {
         SrStateIo saved = {0};
-        s_atrac[7] = (Atrac){.codecType = ATRAC_CODEC_AT3PLUS, .channels = 1, .bytesPerFrame = 0x178u};
+        s_atrac[7] = (Atrac){.codecType = ATRAC_CODEC_AT3PLUS, .channels = 1, .bytesPerFrame = 0x178u,
+                             .bufferMaxSize = 64u, .streamWindowSize = 64u};
+        s_atrac[7].streamWindow = (uint8_t *)calloc(1u, 64u);
         atrac_ensure_decoder(&s_atrac[7]);
         atrac_track_state_walk(&saved, &s_atrac[7]);
         if (i < CHANGES) saved.out[at[i]]++;   /* the record comes first; ATRAC3 is the next codec */
@@ -2532,6 +2537,7 @@ int sr_hle_test_atrac_misfits_loaded(void) {
         else if (loaded.failed) taken = -1;
         free(saved.out);
         atrac_release_decoder(&s_atrac[7]);
+        atrac_stream_window_free(&s_atrac[7]);
     }
     s_atrac[7] = before;
     return taken;

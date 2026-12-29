@@ -6079,6 +6079,8 @@ void sched_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_alarm_seq);
     if (!io->failed && s_alarm_live > SCHED_ALARM_MAX) sr_state_fail(io, "%u kernel alarms", s_alarm_live);
     SR_STATE_FIELD(io, s_wait_sequence);
+    for (const WaitInvocation *w = s_wait_invocations; w && !io->failed; w = w->next)
+        if (w->handle > s_wait_sequence) sr_state_fail(io, "a wait record has a handle that a later wait gets too");
     SR_STATE_FIELD(io, s_pause_switch_from_yield);
     if (!io->failed && (s_stack_free_count < 0 || s_stack_free_count > SR_STACK_RANGE_MAX ||
                         s_hold_expiry < -1 || s_hold_expiry >= MAXTHREADS))
