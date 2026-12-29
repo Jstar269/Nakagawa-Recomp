@@ -4580,6 +4580,9 @@ static int s_running_menu;   /* the menu is open over a game that goes on (gui_r
  * page turns the counters on when nothing else had: they collect from then on. */
 static void gui_pause_describe_profile(void) {
     NkOverlayProfile *p = &s_pause_profile;
+    /* The guest cannot enter another block during a pause. Keep the populated page
+     * until the next pause, but refresh it over a running game. */
+    if (s_pause_open && p->row_count) return;
     const SrPerfHistory *history = sr_perf_history();
     int was_on = sr_perf_enabled;
     unsigned rows, hot_rows = 0;
@@ -5048,6 +5051,7 @@ void gui_pause_enter(void) {
     ge_thread_gate(GE_THREAD_WAIT_PRESENT);
 #endif
     s_pause_open = 1;
+    s_pause_profile.row_count = 0;
     sdl3vk_set_play_paused(1);   /* the display may sleep while paused (#3750) */
     gui_render_notice_dismiss();   /* any pause hides the render notice (#2151) */
     gui_pause_show_reset();
@@ -9666,8 +9670,9 @@ unsigned sr_perf_top_transitions(unsigned direction, SrPerfTopPc *out, unsigned 
 }
 
 /* recomp.c's block counts: none until the test sets some. */
-static unsigned s_stub_hot_blocks;
+static unsigned s_stub_hot_blocks, s_stub_hot_scans;
 unsigned sr_profile_top_blocks(SrProfBlock *out, unsigned max, uint64_t *total) {
+    s_stub_hot_scans++;
     assert(max == NK_OVERLAY_PROFILE_HOT_BLOCKS && s_stub_hot_blocks <= max);
     for (unsigned i = 0; i < s_stub_hot_blocks; i++)
         out[i] = (SrProfBlock){ 0x2000u + 4u * i, 500u - 100u * i };
@@ -9711,6 +9716,32 @@ static void selftest_pause_profile(void) {
     assert(p->row_count == NK_OVERLAY_PROFILE_ROWS && strcmp(p->rows[10].label, "Picture") == 0);
     assert(strcmp(p->rows[10].value, "20 changed  39 repeated  1 not sampled") == 0);
     assert(strcmp(p->rows[11].label, "Hot block 1") == 0);
+
+    /* The scheduler stops the guest during a pause (#5042). Redrawing that page should
+     * scan the block table once. A new pause and a running menu need fresh counts. */
+    const int sdl3 = s_sdl3;
+    s_sdl3 = 1;
+    s_stub_hot_scans = 0;
+    pause_test_open(16683333ull);
+    gui_pause_describe_profile();
+    gui_pause_describe_profile();
+    assert(s_stub_hot_scans == 1u && p->row_count == NK_OVERLAY_PROFILE_ROWS);
+    assert(strcmp(p->rows[13].value, "0x00002008  30.0% of block entries") == 0);
+    gui_pause_leave();
+    s_stub_hot_blocks = 0;
+    pause_test_open(16683333ull);
+    gui_pause_describe_profile();
+    assert(s_stub_hot_scans == 2u && !strstr(p->note, "Hot blocks"));
+    gui_pause_leave();
+    s_pause_host = NULL;
+    s_pause_host_tried = 0;
+    s_sdl3 = sdl3;
+    s_running_menu = 1;
+    gui_pause_describe_profile();
+    s_stub_hot_blocks = 1;
+    gui_pause_describe_profile();
+    assert(s_stub_hot_scans == 4u && p->row_count == 12u);
+    s_running_menu = 0;
     sr_perf_enabled = was_enabled;
     fprintf(stderr, "gui-present-selftest: developer pages' profile model OK\n");
 }

@@ -255,6 +255,10 @@ static VkFormat       s_swap_fmt;
 static VkColorSpaceKHR s_swap_color_space;   /* the colour space it was made with (#4545) */
 static uint32_t       s_pdev_api_version;    /* the device's apiVersion, read at init */
 static VkExtent2D     s_swap_ext;
+#ifdef SR_WINDOW_SELFTEST
+static int s_window_readable;
+static void window_record(VkCommandBuffer cmd, VkImage image);
+#endif
 static uint32_t       s_swap_n;
 static VkImage        s_swap_img[8];
 /* HDR10 output (#2298). With s_hdr_on the swapchain is HDR10 and the window is drawn into s_hdr's
@@ -1681,6 +1685,10 @@ static int create_swapchain(void) {
     sci.imageExtent      = ext;
     sci.imageArrayLayers = 1;
     sci.imageUsage       = (VkImageUsageFlags)SDL3VK_SWAP_IMAGE_USAGE;   /* checked above */
+#ifdef SR_WINDOW_SELFTEST
+    s_window_readable = (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    if (s_window_readable) sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+#endif
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform     = (VkSurfaceTransformFlagBitsKHR)pre_xform;
     sci.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -5560,6 +5568,9 @@ static void present_canvas_finish(VkCommandBuffer cmd, uint32_t idx) {
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         hdr_encode(s_hdr, cmd, s_swap_img[idx], (float)s_hdr_nits, s_hdr_red_high);
     }
+#ifdef SR_WINDOW_SELFTEST
+    window_record(cmd, s_swap_img[idx]);
+#endif
     barrier(cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);

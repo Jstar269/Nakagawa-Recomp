@@ -3310,6 +3310,8 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   every block entry since the start. Entries are not time: a short block in a loop leads a long one that runs once.
   With `SR_CONTENT_CADENCE=1` a `Picture` row gives the last second's content counts
   ([`PERF_CONTENT`](#picture-changes-sr_content_cadence)).
+  The page reuses populated rows during a pause. Over a running game it reads them again
+  on each update. See [CPU time per redraw](NATIVE_UI_REGRESSION_MATRIX.md#developer-pages).
 
 ## Quick recipes
 

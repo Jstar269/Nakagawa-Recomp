@@ -2785,9 +2785,10 @@ GPU_CAPTURE_BIN := $(BUILD_DIR)/gpu_capture_selftest.exe
 
 $(GPU_CAPTURE_BIN): shader-verify
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		-DSR_VIDEOREC_SELFTEST \
+		-DSR_VIDEOREC_SELFTEST -DSR_WINDOW_SELFTEST $(RT_NK_UI_FLAGS) \
 		$(LDFLAGS) $(LD_GC_SECTIONS) -o $(GPU_CAPTURE_BIN) \
 		tests/native/gpu_capture_selftest.c src/rt/perf.c \
+		$(if $(filter yes,$(SDL3_TTF_AVAILABLE)),$(filter-out src/ui/backend/nk_ui_vk.c,$(RT_NK_UI_SRCS))) \
 		$(SDL3VK_SRCS) $(LIBS)
 
 # The present-fault legs gpu-capture-selftest runs after its default run: unclassified and

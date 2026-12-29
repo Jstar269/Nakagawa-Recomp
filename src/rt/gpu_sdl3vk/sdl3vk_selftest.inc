@@ -8937,7 +8937,199 @@ static int sdl3vk_window_resize_selftest(void) {
     return ok;
 }
 
-static int sdl3vk_capture_selftest_body(void) {
+#ifdef SR_WINDOW_SELFTEST
+/* The window, after every draw (#6163). The ordinary file capture reads the game alone. */
+static CapBuffer s_window_pixels;
+static int s_window_copied;
+
+static void window_record(VkCommandBuffer cmd, VkImage image) {
+    if (!s_window_pixels.buf || !s_window_readable || s_hdr_on ||
+        (uint64_t)s_swap_ext.width * s_swap_ext.height * 4 > s_window_pixels.alloc) return;
+    barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    s_window_copied = cap_record(cmd, &s_window_pixels, image, s_swap_ext.width, s_swap_ext.height);
+    barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+}
+
+static int window_pixels(int shown) {
+    const int done = wait_all_present_frames();
+    const int copied = s_window_copied;
+    s_window_copied = 0;
+    return shown == 1 && done && copied && cap_invalidate_readback(&s_window_pixels);
+}
+
+#ifdef NK_UI_WITH_SDL_TTF
+#include "overlay_host.h"
+#include "nk_ui_image.h"
+
+/* Take the same keys as test_overlay_host.c. The first frame lays out a new page,
+ * the second draws its focus. */
+static int window_key(NkOverlayHost *host, SDL_Renderer *ren, NkOverlayModel *model, SDL_Keycode key) {
+    if (key) {
+        SDL_Event e = { .type = SDL_EVENT_KEY_DOWN };
+        e.key.key = key;
+        e.key.down = true;
+        nk_overlay_host_event(host, &e, 0);
+        e.type = SDL_EVENT_KEY_UP;
+        e.key.down = false;
+        nk_overlay_host_event(host, &e, 0);
+    }
+    NkOverlayAction action;
+    for (int i = 0; i < 2; i++)
+        if (!nk_overlay_host_draw(host, ren, 1, 1, NULL, model, &action) ||
+            !SDL_RenderPresent(ren)) return 0;
+    return 1;
+}
+
+static int window_pages(const char *root, const uint8_t *game, int w, int h, int rgba) {
+    uint8_t pixels[] = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255 };
+    NkUiImage image = { 2, 2, pixels, nk_ui_image_new_serial() };
+    NkOverlayVram vram = { .image = &image, .present = { true },
+                            .sources = {{ NK_OVERLAY_VRAM_BASE, 512, 480, 272, 3 }} };
+    NkOverlayProfile profile = { .row_count = NK_OVERLAY_PROFILE_ROWS,
+                                 .bar_count = NK_OVERLAY_PROFILE_BARS };
+    for (size_t i = 0; i < profile.row_count; i++)
+        profile.rows[i] = (NkOverlayProfileRow){ "Hot block", "0x08804120  50.0% of block entries" };
+    for (size_t i = 0; i < profile.bar_count; i++)
+        profile.bars[i][NK_OVERLAY_PROFILE_CPU] = (float)(i + 1) / (float)profile.bar_count;
+    NkOverlayModel model = { .developer = true, .profile = &profile, .vram = &vram };
+    char why[256] = {0};
+    NkOverlayHost *host = nk_overlay_host_create(root, why, sizeof why);
+    SDL_Surface *menu = SDL_CreateSurface(w, h, rgba ? SDL_PIXELFORMAT_RGBA32 : SDL_PIXELFORMAT_BGRA32);
+    SDL_Renderer *ren = menu ? SDL_CreateSoftwareRenderer(menu) : NULL;
+    int ok = 0;
+    if (!host || !ren) {
+        fprintf(stderr, "window: cannot open the menu (%s)\n", host ? SDL_GetError() : why);
+        goto out;
+    }
+    if (!cap_test_setenv("SR_REDUCE_MOTION", "on")) goto out;
+    for (int page = 0; page < 2; page++) {
+        nk_overlay_host_open(host, NK_OVERLAY_OPEN_USER, 0);
+        if (!window_key(host, ren, &model, 0)) goto out;
+        for (int i = 0; i < 3 + page; i++)
+            if (!window_key(host, ren, &model, SDLK_DOWN)) goto out;
+        if (!window_key(host, ren, &model, SDLK_RETURN) ||
+            nk_overlay_host_screen(host) != (page ? NK_OVERLAY_SCREEN_PROFILE : NK_OVERLAY_SCREEN_VRAM) ||
+            !window_pixels(overlay_test_layers(game, w * 4, menu->pixels, menu->pitch, w, h))) goto out;
+
+        /* #5041: premultiplied menu over the frozen frame, in swapchain byte order.
+         * Allow one level for blend rounding. Check the background and all four edges too. */
+        const uint8_t *got = s_window_pixels.map;
+        /* At 1x the centred cards are 920 and 760 pixels wide (overlay_dev.c),
+         * with at least 16 pixels free on each side. Ignore the antialiased
+         * fringe when locating the edges. Compare every pixel below. */
+        int card = page ? 760 : 920;
+        if (card > w - 32) card = w - 32;
+        const uint8_t *middle = (const uint8_t *)menu->pixels + (h / 2) * menu->pitch;
+        int left = w, right = 0;
+        for (int x = 0; x < w; x++) {
+            if (middle[4 * x + 3] < 128) continue;
+            if (x < left) left = x;
+            right = x + 1;
+        }
+        if (right - left != card || abs(left - (w - right)) > 1) {
+            fprintf(stderr, "window: %s card spans %d..%d, want %d pixels centred\n",
+                    page ? "Profile" : "VRAM", left, right, card);
+            goto out;
+        }
+        for (int y = 0; y < h; y++) {
+            const uint8_t *p = (const uint8_t *)menu->pixels + (size_t)y * menu->pitch;
+            for (int x = 0; x < w; x++, p += 4) {
+                size_t at = ((size_t)y * w + x) * 4;
+                for (int c = 0; c < 4; c++) {
+                    int want = p[c] + (game[at + c] * (255 - p[3]) + 127) / 255;
+                    if (want > 255) want = 255;
+                    if (abs(got[at + c] - want) > 1) {
+                        fprintf(stderr, "window: %s at %d,%d channel %d got %u, want %d\n",
+                                page ? "Profile" : "VRAM", x, y, c, got[at + c], want);
+                        goto out;
+                    }
+                }
+            }
+        }
+        nk_overlay_host_close(host);
+    }
+    ok = 1;
+out:
+    if (!ok) fprintf(stderr, "window: developer pages failed\n");
+    nk_overlay_host_destroy(host);
+    SDL_DestroyRenderer(ren);
+    SDL_DestroySurface(menu);
+    return ok;
+}
+#endif
+
+static int window_selftest(const char *root, const uint32_t *px) {
+    const int saved = s_hud_enabled, developer = s_developer;
+    int w, h, rgba, ok = 0;
+    uint8_t *game = NULL;
+    if (sdl3vk_overlay_extent(&w, &h, &rgba) != 1 || w < PROFILE_HUD_W + 16 ||
+        h < PROFILE_HUD_H + 16 || !cap_ensure(&s_window_pixels, w, h)) goto out;
+    const size_t bytes = (size_t)w * h * 4;
+    game = malloc(bytes);
+    s_developer = 1;
+    hud_set_mode(SDL3VK_HUD_OFF);
+    if (!game || !window_pixels(sdl3vk_present_rgba(px))) goto out;
+    memcpy(game, s_window_pixels.map, bytes);
+    const int modes[] = { SDL3VK_HUD_PERF, SDL3VK_HUD_PROFILE, SDL3VK_HUD_OFF };
+    for (int i = 0; i < 3; i++) {
+        const int width = i == 0 ? HUD_W : PROFILE_HUD_W;
+        const int height = i == 0 ? HUD_H : PROFILE_HUD_H;
+        hud_set_mode(modes[i]);
+        if (!window_pixels(sdl3vk_present_rgba(px)) || (i < 2 &&
+            (!s_hud_surf || s_hud_surf->w != width || s_hud_surf->h != height))) goto out;
+        const uint8_t *got = s_window_pixels.map;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++, got += 4) {
+                const uint8_t *want = game + ((size_t)y * w + x) * 4;
+                if (i < 2 && x >= 16 && x < 16 + width && y >= 16 && y < 16 + height)
+                    want = (const uint8_t *)s_hud_surf->pixels + (y - 16) * s_hud_surf->pitch + (x - 16) * 4;
+                if (memcmp(got, want, 4)) {
+                    fprintf(stderr, "window: HUD mode %d differs at %d,%d\n", modes[i], x, y);
+                    goto out;
+                }
+            }
+        }
+    }
+#ifdef NK_UI_WITH_SDL_TTF
+    if (!window_pages(root, game, w, h, rgba)) goto out;
+    puts("gpu capture selftest: VRAM and Profile window pixels OK");
+#else
+    (void)root;
+    fprintf(stderr, "window: SKIP developer pages (no SDL3_ttf headers)\n");
+#endif
+    /* A smaller canvas takes the linear blit. Each corner colour must reach the
+     * outer quarter of both axes, up to the start of the filter's blend. */
+    const uint32_t tiles[] = { 0xff0000ff, 0xff00ff00, 0xffff0000, 0xffffffff };
+    if (!window_pixels(overlay_test_layers(tiles, 8, tiles, 8, 2, 2))) goto out;
+    const uint32_t *scaled = s_window_pixels.map;
+    for (int y = 0; y < h; y++) {
+        if (y >= h / 4 && y < h - h / 4) continue;
+        for (int x = 0; x < w; x++) {
+            if (x >= w / 4 && x < w - w / 4) continue;
+            if (scaled[(size_t)y * w + x] != tiles[2 * (y >= h / 2) + (x >= w / 2)]) {
+                fprintf(stderr, "window: scaled corner differs at %d,%d\n", x, y);
+                goto out;
+            }
+        }
+    }
+    ok = 1;
+out:
+    sdl3vk_overlay_release();
+    free(game);
+    cap_free_buffer(&s_window_pixels);
+    s_developer = developer;
+    hud_set_mode(saved);
+    fprintf(stderr, "gpu capture selftest: composed window %s\n", ok ? "OK" : "failed");
+    return ok;
+}
+#endif
+
+static int sdl3vk_capture_selftest_body(const char *root) {
+    (void)root;
     int ok = 1;
     int surface_failed = 0;
     int display_failed = 0;   /* set only by the SR_VIDEOREC_SELFTEST build */
@@ -9730,6 +9922,12 @@ static int sdl3vk_capture_selftest_body(void) {
         sdl3vk_set_text_area_rows(0, 0);
         sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
     }
+
+#ifdef SR_WINDOW_SELFTEST
+    if (!s_window_readable)
+        fprintf(stderr, "window: SKIP (surface lacks TRANSFER_SRC)\n");
+    else if (!window_selftest(root, px)) ok = 0;
+#endif
 
     /* ---- the F3 HUD composes over the picture (#314, LIVE_FRAME_OVERLAY) ---------------
      * The performance HUD, and in developer mode the profile HUD, are copied into a rectangle
@@ -11393,7 +11591,7 @@ int sdl3vk_capture_selftest(void) {
         fprintf(stderr, "gpu capture selftest: cannot enter scratch directory '%s'\n", scratch);
         return 1;
     }
-    int rc = sdl3vk_capture_selftest_body();
+    int rc = sdl3vk_capture_selftest_body(original);
     if (SDL3VK_TEST_CHDIR(original) != 0) {
         fprintf(stderr, "gpu capture selftest: cannot restore working directory '%s'\n", original);
         return 1;
