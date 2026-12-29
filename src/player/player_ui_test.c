@@ -646,7 +646,8 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     }
     /* WAIT_LAID_OUT=<timeout ms>: until a frame drawn after this step leaves the
        next UI's focus graph laid out, so a move or Tab that follows runs in its
-       own frame instead of waiting one with the input after it. */
+       own frame instead of waiting one with the input after it. Work on the saves
+       ends first: a script that ends during it cancels it. */
     if (strncmp(token, "WAIT_LAID_OUT=", 14) == 0) {
         uint64_t timeout = 0;
         if (!player_ui_test_parse_positive_u64(token + 14, &timeout) ||
@@ -2901,6 +2902,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         if (t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
             !(app->active_view == VIEW_ONLINE_PLAY_SERVERS && app->online_play_list_busy) &&
             !(app->active_view == VIEW_BUILD_CACHE && app->cover_art_refresh.active) &&
+            !player_ui_nk_saves_job_runs(g_ui_test_next_ui) &&
             player_ui_nk_test_laid_out(g_ui_test_next_ui)) {
             printf("[PLAYER_UI_TEST] wait_laid_out result=PASS frame=%d\n", t->frame);
             t->waiting_for_layout = false;

@@ -2628,7 +2628,8 @@ int main(int argc, char **argv) {
         # A declined copy is read whole before it goes: closing waits for that only so long (#5531).
         discard = main.split("static void content_import_discard_shutdown(PlayerApp *app) {", 1)[1]
         self.assertIn("player_wait_done(&s_import_discard->done)", discard.split("\n}", 1)[0])
-        self.assertIn("SDL_DetachThread(s_import_discard->thread);", discard.split("\n}", 1)[0])
+        self.assertIn("!player_worker_let_go(s_import_discard->thread, &s_import_discard->done)",
+                      discard.split("\n}", 1)[0])
         # A copy holds the imports lock a removal needs, so no removal starts during one (#5531).
         start = main.split("static void content_import_start(PlayerApp *app,", 1)[1].split("\n}", 1)[0]
         self.assertIn("app->disc_copy_running = !font;", start)

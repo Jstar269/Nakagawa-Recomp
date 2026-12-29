@@ -1872,7 +1872,7 @@ static void SDL_Delay(uint32_t ms) {
 static void SDL_DetachThread(SDL_Thread *of) { assert(of == &thread); detached++; }
 static void SDL_WaitThread(SDL_Thread *of, int *status) { assert(of == &thread && !status); joined++; }
 static bool player_stage_finish_import(PlayerStageImportLease *lease, bool keep) { return lease && !keep; }
-static void player_ui_test_hold_removal(SDL_AtomicInt *stop) { (void)stop; }
+static void player_ui_test_hold_removal(SDL_AtomicInt *stop) { assert(stop->value); }   /* closing asked it to stop */
 static void player_removal_work_run(PlayerRemovalWork *work) { assert(work->app); }
 static void content_import_discard_poll(PlayerApp *app) { (void)app; polled++; }
 static void player_removal_poll(PlayerRun *run) { (void)run; polled++; }
@@ -1900,12 +1900,14 @@ int main(void) {
     worker_job = discard;
     content_import_discard_shutdown(&app);
     assert(detached == 2 && polled == 1 && !s_import_discard && kept() == 0);
+    assert(ticks == PLAYER_CLOSE_WORKER_WAIT_MS);          /* it was waited for first */
 
     PlayerRun run = {removal()};
     worker = player_removal_thread_main;
     worker_job = run.removal_job;
     player_removal_shutdown(&run);
     assert(detached == 3 && polled == 1 && !run.removal_job && kept() == 0);
+    assert(ticks == 2u * PLAYER_CLOSE_WORKER_WAIT_MS);
 
     /* A worker that ended in time, or just as the wait for it did: the launcher takes the job. */
     worker = NULL;
@@ -18920,7 +18922,7 @@ class NativePlayerUiTests(unittest.TestCase):
         to leave, Return opened the next game, S opened Settings, O the file picker."""
         run = self.next_ui_run(
             "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=300",
+                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_ONLY_MS=300",
                         "KEY_RETURN", "KEY_ESCAPE", "KEY_S", "KEY_O", "PAD_SOUTH", "PAD_EAST",
                         self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "KEY_RETURN",
                         "RELEASE_REMOVAL", "WAIT_MS=1800"),
@@ -18965,13 +18967,14 @@ class NativePlayerUiTests(unittest.TestCase):
         saves that were to go are untouched here, and the removal is not finished behind it."""
         saves = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"kept"}
         started = time.monotonic()
-        # The script does not wait for background work: a package check that is running when the
-        # removal starts ends only after it, and the closing would come after the removal too.
+        # The script does not wait for background work, and its last wait is for the time alone: a
+        # package check that is running when the removal starts ends only after it, and the closing
+        # would come after the removal too.
         run = self.next_ui_run(
             "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
                         "KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=120", "KEY_DOWN",
                         "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100", "KEY_RIGHT", self.FINAL_WAIT,
-                        "KEY_RETURN", "WAIT_MS=300"),
+                        "KEY_RETURN", "WAIT_ONLY_MS=300"),
             dedicated_data_root=True, save_fixture=saves,
             env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "60000", "NK_UI_TEST_PAGE_TEXT": "1"})
         self.assertIn("Keep Nakagawa open", str(run["stdout"]), "the removal was running")
@@ -19281,7 +19284,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 f"NKIMPORT1 {len(content)} {volume} {info.st_ino} "
                 f"{hashlib.sha256(content).hexdigest()}\n{copy.name}\n".encode())
             run = self.next_ui_run(
-                "library", (*self.OPEN_FIRST, "MOUSE_WHEEL=-8", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+                "library", (*self.OPEN_FIRST, "WAIT_LAID_OUT=60000", "MOUSE_WHEEL=-8", "WAIT_MS=200",
+                            "WAIT_LAID_OUT=60000",
                             f"MOUSE_ON={self.TITLE_REMOVE}", "MOUSE_DOWN", "MOUSE_UP",
                             "WAIT_MS=200"),
                 wait_background=True,
