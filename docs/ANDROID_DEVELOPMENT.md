@@ -91,7 +91,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    Tap **Sideways** or **Upright** to switch layouts.
    Drag a button to move it.
    Tap **Drag to move** to switch to **Drag to resize**, then drag up to grow or down to shrink.
-   With a keyboard or controller, use **Next button**, then choose a direction, **+** or **-**.
+   With a keyboard or controller, use **Choose next button**, then choose a direction, **+** or **-**.
    Changes save when you let go or take a step.
    **Reset layout** restores just the view shown.
    Pause stays fixed.
@@ -230,6 +230,19 @@ We haven't tried these steps on a real device yet.
   the shared Memory Stick's lock. It writes which one beside the 127 (`TitleLibrary.StartFailure`).
   However long either takes, the card is "Game couldn't start", and its details name the code and
   the reason (`player_early_exit_details`).
+
+### The first picture
+
+The window shows the N on the launcher's usual dark ground in either Android colour mode.
+Android 12 and later keep the system splash until SDL presents the first picture. A toolchain panel,
+a question or an error takes its place immediately. The library loads after the first picture.
+`ANDROID_START_MS` in logcat gives elapsed milliseconds from process start to Java ready, native
+main, window creation, first presentation and library loaded. The line appears once both the picture
+and the library are ready.
+
+The library keeps the name of a picked disc with its internal path. The launcher shows the name
+on the disc and game pages and when asking about removal. Older entries without a name say
+"Your disc" where a file is needed. Picking the disc again supplies its name.
 
 ## Online play (Experimental)
 
@@ -958,8 +971,10 @@ tags `nakagawa-title` and `nakagawa`, at the info level. The launcher also write
 earlier file aside as `player-output.1.txt` (up to `player-output.4.txt`), and a file that reaches
 1 MiB is set aside the same way. That file has every line even on a device whose firmware keeps
 no info lines in its system log. A title started from the launcher writes to the run log the
-launcher names in the same `logs` folder. A long run's log takes about 21 MiB of storage at most:
-its middle reads as zeros (#3750).
+launcher names in the same `logs` folder. In a long run, most of the middle reads as zeros (#3750).
+The first 1 MiB, last 16 MiB and up to 1,024 event blocks take about 21 MiB with 4 KiB blocks
+or 33 MiB with 16 KiB blocks. Up to 256 problem marks can add at most two blocks each (#6197).
+The Android pause menu does not offer marks yet.
 
 `adb install --abi arm64-v8a` installs the arm64 libraries instead, which an x86_64 Google APIs
 image runs through its ARM translation layer: a functional check of the arm64 build, not a
@@ -1419,6 +1434,47 @@ adb shell run-as io.github.jstar269.nakagawa rm files/Nakagawa/perf-counters
 
 A launch that gives `SR_PERF` a number, `--esa env "SR_PERF=0"` included, keeps its own value. Both
 requests are measured, not yet proven to help: nothing here says a match is smoother.
+
+### Compare launcher frame rates (#6182)
+
+On input, scrolling or a transition, the launcher asks for the highest rate at the display's
+current size before presenting the frame. It uses Android's default compatibility and asks
+again on a new surface. After three seconds with only waves or no motion, it asks for 0 Hz
+to let Android choose. A `Launcher rate` result of 0 means Android accepted the request.
+It does not tell us which rate the display used.
+
+Use one debug or release install. Keep the same display settings and library throughout.
+Start with requests off so there is no earlier request on the surface.
+
+```bash
+adb shell am force-stop io.github.jstar269.nakagawa
+adb shell setprop debug.nakagawa.launcher_frames log,noask
+adb logcat -v time -s nakagawa:I
+```
+
+1. Open the launcher. Record Android's FrameTimeline in Perfetto for each run.
+   Steer for 20 seconds, leave it alone for 10, then steer for 20.
+2. Press Home, return and steer for another 20 seconds. Check rotation or split screen too.
+3. Stop logcat with Ctrl+C. Run the commands below and repeat steps 1 and 2.
+
+```bash
+adb shell am force-stop io.github.jstar269.nakagawa
+adb shell setprop debug.nakagawa.launcher_frames log
+adb logcat -v time -s nakagawa:I
+```
+
+The launcher reads the property on its first frame and every two seconds while drawing.
+`log,noask` sends no requests, even to clear an earlier one. `log` keeps requests on.
+Each `Launcher frames` line covers about five seconds. Divide `presented` by elapsed
+seconds (`ms` divided by 1000). Compare the longest and median times in `SDL_RenderPresent`,
+total event wait and total CPU time making wave pixels, all in milliseconds. If
+`missing_samples` is nonzero, the timings are incomplete. `asked_hz=-1` means no request
+on this surface. Check the actual mode with `adb shell dumpsys display` during each phase.
+Keep the logs private. Stop logcat and restore normal requests with the frame log off.
+
+```bash
+adb shell 'setprop debug.nakagawa.launcher_frames ""'
+```
 
 ## Native tests on a device
 

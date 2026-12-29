@@ -30,6 +30,7 @@ import android.system.Os;
 import android.system.OsConstants;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -99,6 +100,21 @@ public class LauncherActivity extends SDLActivity {
      * libc is not the one Os.setenv changes.
      */
     private static native void nativeImportEnvironment();
+
+    // SDL 3.4.22 on Android reports the current mode but no full-screen modes.
+    @SuppressWarnings("deprecation") // getDefaultDisplay also works on API 29.
+    private float launcherMaxHz() {
+        Display display = getWindowManager().getDefaultDisplay();
+        Display.Mode current = display.getMode();
+        float hz = current.getRefreshRate();
+        for (Display.Mode mode : display.getSupportedModes()) {
+            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                    && mode.getPhysicalHeight() == current.getPhysicalHeight()) {
+                hz = Math.max(hz, mode.getRefreshRate());
+            }
+        }
+        return hz;
+    }
 
     /** Called by the import worker. A document ID can be opaque, and a pipe has no seekable size. */
     private byte[][] queryImportMetadata(String uri) {

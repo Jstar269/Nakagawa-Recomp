@@ -24,6 +24,13 @@
 extern "C" {
 #endif
 
+/* Launcher frame pacing. The event watch can run on another thread. The two
+ * time counters are NULL unless the Android frame log is on. */
+void player_host_frame_event(const SDL_Event *event, bool press);
+uint64_t *player_host_wait_ns(void);
+uint64_t *player_host_launcher_frame(SDL_Window *window, bool moving);
+bool player_host_present(SDL_Renderer *renderer);
+
 /* What a file picker is for; each kind has its own filters. */
 typedef enum {
     PLAYER_HOST_PICK_DISC = 0,  /* a disc image or PSN package; one file */

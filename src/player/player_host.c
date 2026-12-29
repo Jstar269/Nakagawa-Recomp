@@ -29,8 +29,12 @@
 #endif
 
 #if defined(__ANDROID__)
+#include <android/log.h>
+#include <android/native_window.h>
+#include <dlfcn.h>
 #include <jni.h>
 #include <strings.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 #include "nk_shared_helpers.h"
 #include <SDL3/SDL_system.h>
@@ -763,4 +767,180 @@ bool player_host_local_network_allowed(void) {
 #else
     return true;
 #endif
+}
+
+#if defined(__ANDROID__)
+typedef int32_t (*PlayerSetRate)(ANativeWindow *, float, int8_t);
+
+/* One launcher window. Only the event watch writes from outside the SDL thread. */
+static SDL_AtomicInt s_input, s_surface_changed;
+static struct {
+    PlayerSetRate set_rate;
+    PlayerLauncherRate rate;
+    float highest;
+    PlayerLauncherFrames mode;
+    uint64_t poll_ms, since_ms, wait_ns, waves_ns;
+    uint64_t *samples;
+    size_t count, capacity, missed;
+} s_frames;
+
+static float player_host_highest_hz(SDL_Window *window) {
+    SDL_DisplayID display = SDL_GetDisplayForWindow(window);
+    const SDL_DisplayMode *current = SDL_GetCurrentDisplayMode(display);
+    int count = 0;
+    SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes(display, &count);
+    float hz = 0;
+    for (int i = 0; current && i < count; ++i) {
+        if (modes[i]->w == current->w && modes[i]->h == current->h && modes[i]->refresh_rate > hz)
+            hz = modes[i]->refresh_rate;
+    }
+    SDL_free(modes);
+    if (!hz) {
+        JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+        jobject activity = NULL;
+        jmethodID method = player_host_launcher_method(env, 2, "launcherMaxHz", "()F", &activity);
+        if (method) {
+            hz = (*env)->CallFloatMethod(env, activity, method);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+                hz = 0;
+            }
+            (*env)->PopLocalFrame(env, NULL);
+        }
+    }
+    return current && current->refresh_rate > hz ? current->refresh_rate : hz;
+}
+
+static int player_compare_times(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void player_host_frame_log(uint64_t now) {
+    if (now >= s_frames.poll_ms) {
+        char value[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.nakagawa.launcher_frames", value);
+        PlayerLauncherFrames mode = player_launcher_frames(value);
+        if (!s_frames.poll_ms) {
+            void *lib = dlopen("libandroid.so", RTLD_NOW);
+            if (lib) s_frames.set_rate = (PlayerSetRate)dlsym(lib, "ANativeWindow_setFrameRate");
+            if (!s_frames.set_rate)
+                __android_log_print(ANDROID_LOG_INFO, "nakagawa", "Launcher rate unavailable");
+        }
+        s_frames.poll_ms = now + 2000;
+        if (mode != s_frames.mode) {
+            s_frames.mode = mode;
+            s_frames.since_ms = now;
+            s_frames.wait_ns = s_frames.waves_ns = s_frames.count = s_frames.missed = 0;
+        }
+    }
+    if (s_frames.mode == PLAYER_FRAMES_OFF || now - s_frames.since_ms < 5000) return;
+    size_t n = s_frames.count;
+    uint64_t *times = s_frames.samples;
+    if (n) qsort(times, n, sizeof(*times), player_compare_times);
+    double median = n ? (times[(n - 1) / 2] + times[n / 2]) / 2e6 : 0;
+    __android_log_print(ANDROID_LOG_INFO, "nakagawa",
+        "Launcher frames %s ms=%llu presented=%zu present_max_ms=%.3f present_median_ms=%.3f "
+        "wait_ms=%.3f waves_ms=%.3f asked_hz=%.3f missing_samples=%zu",
+        s_frames.mode == PLAYER_FRAMES_NOASK ? "log,noask" : "log",
+        (unsigned long long)(now - s_frames.since_ms), n + s_frames.missed,
+        n ? times[n - 1] / 1e6 : 0, median, s_frames.wait_ns / 1e6, s_frames.waves_ns / 1e6,
+        s_frames.rate.asked, s_frames.missed);
+    s_frames.since_ms = now;
+    s_frames.wait_ns = s_frames.waves_ns = s_frames.count = s_frames.missed = 0;
+}
+#endif
+
+void player_host_frame_event(const SDL_Event *event, bool press) {
+#if defined(__ANDROID__)
+    if (press || event->type == SDL_EVENT_FINGER_MOTION || event->type == SDL_EVENT_FINGER_UP ||
+        event->type == SDL_EVENT_MOUSE_MOTION || event->type == SDL_EVENT_MOUSE_BUTTON_UP ||
+        event->type == SDL_EVENT_GAMEPAD_BUTTON_UP || event->type == SDL_EVENT_KEY_UP)
+        SDL_SetAtomicInt(&s_input, 1);
+    /* Foreground events reach watches only. A new surface may reuse an address. */
+    switch (event->type) {
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+    case SDL_EVENT_DISPLAY_ORIENTATION:
+    case SDL_EVENT_RENDER_DEVICE_RESET:
+        SDL_SetAtomicInt(&s_surface_changed, 1);
+        break;
+    }
+#else
+    (void)event;
+    (void)press;
+#endif
+}
+
+uint64_t *player_host_wait_ns(void) {
+#if defined(__ANDROID__)
+    if (s_frames.mode != PLAYER_FRAMES_OFF) return &s_frames.wait_ns;
+#endif
+    return NULL;
+}
+
+uint64_t *player_host_launcher_frame(SDL_Window *window, bool moving) {
+#if defined(__ANDROID__)
+    uint64_t now = SDL_GetTicks();
+    player_host_frame_log(now);
+    bool active = SDL_SetAtomicInt(&s_input, 0) || moving;
+    if (SDL_SetAtomicInt(&s_surface_changed, 0)) {
+        s_frames.rate.window = 0;
+        s_frames.highest = 0;
+    }
+    if (!s_frames.highest) {
+        s_frames.highest = player_host_highest_hz(window);
+        if (!s_frames.highest) {
+            s_frames.highest = -1;
+            __android_log_print(ANDROID_LOG_INFO, "nakagawa", "Launcher display rate unknown");
+        }
+    }
+    SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    /* SDL 3.4.22 clears this property before releasing the window on the Java
+       thread. Keep the lock from the read through the call (#5089). */
+    if (SDL_LockProperties(props)) {
+        ANativeWindow *native = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+        bool can_ask = s_frames.set_rate && s_frames.mode != PLAYER_FRAMES_NOASK;
+        float hz = player_launcher_rate(&s_frames.rate, now, active, (uintptr_t)native,
+                                        s_frames.highest, can_ask);
+        int result = 0;
+        if (hz >= 0)
+            result = s_frames.set_rate(native, hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
+        SDL_UnlockProperties(props);
+        if (hz >= 0)
+            __android_log_print(ANDROID_LOG_INFO, "nakagawa",
+                                "Launcher rate %.3f Hz returned %d", hz, result);
+    }
+    if (s_frames.mode != PLAYER_FRAMES_OFF) return &s_frames.waves_ns;
+#else
+    (void)window;
+    (void)moving;
+#endif
+    return NULL;
+}
+
+bool player_host_present(SDL_Renderer *renderer) {
+#if defined(__ANDROID__)
+    if (s_frames.mode != PLAYER_FRAMES_OFF) {
+        uint64_t start = SDL_GetTicksNS();
+        if (!SDL_RenderPresent(renderer)) return false;
+        uint64_t elapsed = SDL_GetTicksNS() - start;
+        if (s_frames.count == s_frames.capacity) {
+            size_t cap = s_frames.capacity ? 2 * s_frames.capacity : 1024;
+            uint64_t *times = realloc(s_frames.samples, cap * sizeof(*times));
+            if (!times) {
+                ++s_frames.missed;
+                return true;
+            }
+            s_frames.samples = times;
+            s_frames.capacity = cap;
+        }
+        s_frames.samples[s_frames.count++] = elapsed;
+        return true;
+    }
+#endif
+    return SDL_RenderPresent(renderer);
 }

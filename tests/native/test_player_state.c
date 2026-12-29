@@ -66855,6 +66855,33 @@ static int run_player_state_test(int argc, char **argv) {
         /* A later launch gets a fresh attempt once the loop clears the latch. */
         assert(player_app_should_attempt_window_handoff(true, true, false, true) == true);
 
+        /* #6182: Android's ANativeWindow_setFrameRate uses zero to clear a preference.
+           The launcher's wave ticks alone do not count as input or motion. */
+        {
+            PlayerLauncherRate rate = {0};
+            assert(player_launcher_frames(NULL) == PLAYER_FRAMES_OFF);
+            assert(player_launcher_frames("") == PLAYER_FRAMES_OFF);
+            assert(player_launcher_frames("log") == PLAYER_FRAMES_LOG);
+            assert(player_launcher_frames("log,noask") == PLAYER_FRAMES_NOASK);
+            assert(player_launcher_frames("noask") == PLAYER_FRAMES_OFF);
+            assert(player_launcher_frames("log,noaskx") == PLAYER_FRAMES_OFF);
+            assert(player_launcher_rate(&rate, 0, false, 1, 120, true) == 0);
+            assert(player_launcher_rate(&rate, 1, true, 1, 120, true) == 120);
+            assert(player_launcher_rate(&rate, 500, true, 1, 120, true) < 0);
+            assert(player_launcher_rate(&rate, 3499, false, 1, 120, true) < 0);
+            assert(player_launcher_rate(&rate, 3500, false, 1, 120, true) == 0);
+            assert(player_launcher_rate(&rate, 9000, false, 1, 120, true) < 0);
+            assert(player_launcher_rate(&rate, 9001, true, 1, 120, true) == 120);
+            assert(player_launcher_rate(&rate, 9010, false, 2, 120, true) == 120);
+            assert(player_launcher_rate(&rate, 9020, false, 0, 120, true) < 0);
+            assert(player_launcher_rate(&rate, 9030, false, 2, 120, true) == 120);
+            assert(player_launcher_rate(&rate, 9040, false, 2, 90, true) == 90);
+            assert(player_launcher_rate(&rate, 9050, true, 3, 120, false) < 0);
+            assert(player_launcher_rate(&rate, 9060, false, 3, 120, true) == 120);
+            assert(player_launcher_rate(&rate, 9070, true, 4, -1, true) < 0);
+            assert(player_launcher_rate(&rate, 9080, true, 4, 90, true) == 90);
+        }
+
         /* #3740: a launcher no one sees draws nothing, and one behind a running game or out
            of sight wakes no more than every 250 ms; one in use keeps the UI's own pace, and a
            screenshot or UI-test run (no interactive window) is never slowed. */
