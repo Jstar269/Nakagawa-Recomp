@@ -16,7 +16,13 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   project-written detector for silent disc loads, and its texture packs the search for a pack in the folders emulators
   keep them in and the count of its missing images. The three encryption modes of PSP saves in
   [`src/core/nk_psp_savecrypt.c`](src/core/PROVENANCE.md) are translated from its `savedata_crypto.cpp`
-  (Copyright (c) 2026 PSPRecomp contributors, Copyright (c) 2026 Yakumo contributors). Its caller-naming write
+  (Copyright (c) 2026 PSPRecomp contributors, Copyright (c) 2026 Yakumo contributors).
+  Two ideas for drawing pictures between two frames ([`src/rt/ge_interp.c`](src/rt/ge_interp.c)) come from Yakumo
+  (`frame_interpolation.cpp` and `frame_interpolation.hpp` at
+  [revision `14f14d2a`](https://github.com/TeamGDB/Yakumo/tree/14f14d2ae33c1066c7ec445b781f5eadab26787d)): use one
+  camera for the whole frame, the one most of the picture shares, and limit how far a single object may move. We wrote
+  the code ourselves and took no line.
+  Its caller-naming write
   watches, its per-entry count of interpreted instructions, its live debug commands, its confirm-button setting and its
   mapping wizard inspired Nakagawa's own; no code was taken for those. [Upstream revision `0a506b81`](https://github.com/TeamGDB/Yakumo/tree/0a506b81af44f4c70a3a197e81795891f5567968).
   Ideas for the Vulkan renderer come from the same revision, written anew for Nakagawa's own GE rules with
