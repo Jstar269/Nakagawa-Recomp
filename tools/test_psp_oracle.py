@@ -17739,6 +17739,49 @@ class GeExactPrimsProbeTests(unittest.TestCase):
         self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-depth-views"], 300)
 
 
+class GeRegionProbeTests(unittest.TestCase):
+    """CASE=ge-region (304, PSP-GE-REGION-001, #5717): its table, and that it draws only where nothing is shown."""
+
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.probe = probe_source(Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe_ge_sample.c")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_REGION\n/* ---- Where a drawing region")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* GE_CASE_REGION */", start)]
+
+    def test_the_cells_are_the_registered_ones_and_named_after_their_fields(self) -> None:
+        kinds = {"RG_SPRITE": "", "RG_TRI": "tri-", "RG_DOT": "dot-", "RG_ADD": "add-", "RG_Z": "z", "RG_CLEAR": "c",
+                 "RG_TEST": "t"}
+        formats = {"0": "565", "1": "5551", "2": "4444", "3": "8888"}
+        cells = re.findall(r'\{"([a-z0-9-]+)", (RG_[A-Z]+), (\d), (\d+), (\d+), (\d+), (\d+)\}', self.section)
+        self.assertEqual(tuple(cell[0] for cell in cells), parse_golden.GE_REGION_CELLS)
+        self.assertEqual(len({cell[0] for cell in cells}), 58)
+        self.assertIn("#define RG_CELLS 58\n", self.section)
+        for name, kind, psm, width, depth, x, y in cells:
+            with self.subTest(cell=name):
+                row = f"{depth}-" if kind in ("RG_Z", "RG_CLEAR", "RG_TEST") else ""
+                self.assertEqual(name, f"{kinds[kind]}{row}{formats[psm]}-{width}-{x}-{y}")
+                self.assertEqual(depth != "0", bool(row))
+                # The picture and the most that REGION1 can move it, 48 rows from the start's block on, stay in VRAM.
+                last = 0x100000 + (int(y) + 48 + 16) * int(width) * (4 if psm == "3" else 2)
+                self.assertLessEqual(last, 0x200000)
+
+    def test_a_full_stream_parses_and_the_time_limit_covers_its_own(self) -> None:
+        stream = parse_campaign_probe_output(_campaign_stream("ge-region"), "ge-region")
+        self.assertTrue(stream.complete)
+        self.assertEqual(len(CAMPAIGN_PROBE_CASES["ge-region"][0].semantic_cases), 58 * 7 + 9 * 7)
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-region"], 300)
+
+    def test_it_draws_only_where_no_picture_is_shown(self) -> None:
+        """It writes all of VRAM, so it is refused while a framebuffer is scanned out (the menu)."""
+        refusal = self.probe.index("gs_scanout_refusal(")
+        guard = self.probe.rindex("#if ", 0, refusal)
+        self.assertIn("GE_CASE_REGION", self.probe[guard:refusal])
+        self.assertNotIn("GQ_MENU", self.section)
+
+
 class GeTimeProbeTests(unittest.TestCase):
     """CASE=ge-time-* (275 to 279, PSP-GE-TIME-001 to -005): the registered cells are the section's."""
 

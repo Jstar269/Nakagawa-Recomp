@@ -9954,8 +9954,8 @@ static int dv_run(void)
  *   <format>-<width>-<x>-<y>    one textured sprite, its picture <width> pixels wide, REGION1 (x, y)
  *   tri-, dot-                  two textured triangles; 3072 points
  *   add-                        added one to one to a pattern (rg_hash of the place) in the low four bits of R, G and B
- *   z<w>-, c<w>-                3072 sprites of one pixel, their depth written w pixels a row: under ALWAYS; in clear mode
- *   t<w>-                       the sprite at depth 0x4000 under GEQUAL over 0 and 0x8000 (bit 0 of rg_hash), none written
+ *   z<w>-, c<w>-                3072 sprites of one pixel, w depths a row, written under ALWAYS; in clear mode
+ *   t<w>-                       the sprite at depth 0x4000 under GEQUAL over 0 and 0x8000 (bit 0 of rg_hash)
  *
  * `<cell>`: the first six words of a raw cell; the halfwords below 0xc0000 that changed, where no depth is written; for
  * add- the pixels that read the pattern where they were written, and those that read it at y * width + x; then the
