@@ -3328,10 +3328,21 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   (`VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC=true`, unless the shell set it). The Vulkan SDK's newer
   layer checks what a draw reads through its descriptors, such as a sampled render target, only with that heuristic;
   layer 1.3.275 checks those reads by default and has no such setting. A whole-target run keeps the setting the
-  shell gives: with the heuristic on, the newer layer also reports `WRITE_AFTER_WRITE` between draws on the
-  interlock destination-read path, whose fragment shaders write the target's storage image in the order the fragment
-  shader interlock gives them, which the layer does not model; the snapshot path (`--dst-read snapshot`) has no such
-  writes. The plain target already runs selected legs with `--validation`; on a machine without the layer each
+  shell gives. With the heuristic on, the newer layer also reports `WRITE_AFTER_WRITE` between two draws of one
+  render pass on the interlock destination-read path, for the storage image at set 2, binding 0: the target, which
+  each fragment loads and stores inside a `pixel_interlock_ordered` critical section. Vulkan runs those sections in
+  rasterization order for the fragments of one pixel within a subpass
+  ([Fragment Shader Interlock](https://docs.vulkan.org/spec/latest/chapters/fragops.html#fragops-shader-interlock)),
+  and the layer does not model that
+  ([its issue 4387](https://github.com/KhronosGroup/Vulkan-ValidationLayers/issues/4387)). The selftest knows this
+  one message (#6076): it prints the first as `[VulkanValidation] KNOWN`, counts them apart from the errors, and gives
+  the count in the `PASS validation` line. The message is known only for the second and later draws of an interlock
+  render pass. The same text for a pass's first draw, which only a barrier orders after the pass before, is an error,
+  and so is every other message. The layer stops reporting a message after ten of its kind, which would hide a real
+  one behind the known ones, so the selftest lifts that limit (`VK_KHRONOS_VALIDATION_ENABLE_MESSAGE_LIMIT=false`,
+  unless the shell set it). Layer 1.3.275 reports no write after a write through descriptors at all, and the
+  snapshot path (`--dst-read snapshot`) has no such writes. The plain target already runs selected legs with
+  `--validation`; on a machine without the layer each
   prints a `SKIP` line. The layer checks the calls the run makes on the device it runs on: a clean run is evidence
   for those paths, not for every driver.
 - **Capture frames unattended.** Set `SR_NOINPUT=1` so the automatic START pulse does not reach the game, bound the run

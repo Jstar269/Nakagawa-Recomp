@@ -609,6 +609,14 @@ uint64_t sdl3vk_frame_semaphore_generation(void);
  * requested but is not installed. sdl3vk_validation_error_count() returns the number of
  * ERROR-severity messages seen since init, which the capture selftest asserts is zero. */
 int  sdl3vk_validation_error_count(void);
+/* A caller that fails its run on an error may name the messages it knows and has a reason for
+ * (the coherence selftest, #6076). `known` is asked about each ERROR message as it arrives, on the
+ * thread whose Vulkan call the layer reports, and returns non-zero for one it knows. Such a
+ * message is counted by sdl3vk_validation_known_count() and not by
+ * sdl3vk_validation_error_count(), and only the first is printed, as `[VulkanValidation] KNOWN`.
+ * NULL, the default, names none, so every message counts as an error. */
+void sdl3vk_validation_set_known(int (*known)(const char *id_name, const char *message));
+int  sdl3vk_validation_known_count(void);
 
 /* Deterministic present-capture regression (issue #57): arms captures, drives the
  * production present path with synthetic pixels (CPU framebuffer and GPU render-target

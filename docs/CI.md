@@ -1144,6 +1144,10 @@ device that refuses the twin it prints a SKIP line and checks nothing, so it nev
 That SKIP line fails the hosted step, as a dst-read mutant's does, and so does a log without the leg's own
 `PASS submit-batch twin=on twin_ops=<n> scale=4` line, which the selftest prints only after the twin recorded ops:
 lavapipe provides the twin ([#3993](https://github.com/Jstar269/nakagawa-recomp/issues/3993)).
+Two more legs run the dst-read cells under the layer on the interlock path, plain and with the native twin (#6076).
+The Vulkan SDK's layer reports `WRITE_AFTER_WRITE` there between two draws of one render pass, which the fragment
+shader interlock orders; the selftest knows that one message, and any other fails the leg
+([how](DEBUGGING.md#quick-recipes)). Layer 1.3.275, which hosted CI installs, does not report it.
 The interlock dst-read, stencil-once and stencil-order cells would SKIP on a device that refuses the interlock, but the
 hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interlock` and fails without it. Its scaled-upload case then runs alone at render scales 2 and 4, where
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,

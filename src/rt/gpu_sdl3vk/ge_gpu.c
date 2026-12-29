@@ -4209,6 +4209,12 @@ static GegpuSelftestRecordCommands s_selftest_record_commands;
  * batch_source_readable recorded, and the draws recorded while the image they sample was tracked in
  * another layout than the one their set names (the coherence selftest wants none, in every case). */
 static unsigned long long s_selftest_src_transitions, s_selftest_src_unreadable_draws;
+/* The draws recorded so far in the render pass of an interlock run (RangeRec.rmw) that is being
+ * recorded, -1 outside one and on any other thread. Inside such a pass every draw loads and stores
+ * the pass's target in the interlock, so from its second draw on, the layer's WRITE_AFTER_WRITE on
+ * that image is between two draws the interlock orders (#6076, tests/native/gpu_coherence_selftest.c). */
+static _Thread_local int s_selftest_rmw_pass_draws = -1;
+int gegpu_selftest_interlock_pass_draws(void) { return s_selftest_rmw_pass_draws; }
 #endif
 
 static BatchCommandEmit batch_command_state_update(BatchCommandState *state, VkDescriptorSet descriptor,
@@ -4305,6 +4311,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
     vkCmdBeginRenderPass(s_cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
 #ifdef SR_GPU_COHERENCE_SELFTEST
     s_selftest_record_commands.render_pass_begins++;
+    s_selftest_rmw_pass_draws = rmw ? 0 : -1;
 #endif
 
     /* the vertex NDC transform is resolution-independent: scaling the viewport IS the
@@ -4407,6 +4414,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
             vkCmdDraw(s_cmd, b->count, 1, b->first - v0, 0);
 #ifdef SR_GPU_COHERENCE_SELFTEST
         if (batch_reads_dst(b)) s_selftest_record_commands.dst_read_draws++;
+        if (rmw) s_selftest_rmw_pass_draws++;
         {
             VkImageLayout *src_layout = NULL;
             if (batch_source_image(t, b, twin, &src_layout) && *src_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
@@ -4415,6 +4423,9 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
 #endif
     }
     vkCmdEndRenderPass(s_cmd);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_selftest_rmw_pass_draws = -1;
+#endif
     if (twin && !rmw) t->tlayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
