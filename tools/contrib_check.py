@@ -1203,7 +1203,8 @@ NARROWABLE_MODULES: dict[str, NarrowableModule] = {
             "TestBringupReportOpcodeNames": (
                 ("imported:analyze", "imported:nk_cli", "parse"), "uses synthetic opcode and report data"),
             "DisplaySmokeFirstFrameSidecarTests": (("parse",), "reads synthetic image sidecars"),
-            "DisplaySmokeRecordingTests": (("parse",), "uses temporary frames and a fake encoder"),
+            "DisplaySmokeRecordingTests": (
+                ("imported:test_flight_diff", "parse"), "uses temporary frames, timing fixtures and a fake encoder"),
             "DisplaySmokeVramdumpCaptureTests": (("parse",), "checks a mock capture and the runtime header"),
         },
     ),
