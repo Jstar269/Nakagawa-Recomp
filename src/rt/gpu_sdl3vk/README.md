@@ -549,7 +549,11 @@ go on decides the transition:
   finished image. A new window pixel size from SDL also rebuilds the swapchain at the next present
   or pause-overlay query, for drivers that report neither suboptimal nor out of date (a Wayland
   surface has no size of its own), unless the swapchain already has that size. On Android a new
-  display orientation does so too, and there the rebuild is made at an equal size as well. The picture is letterboxed upright in that image and is never
+  display orientation does so too, and there the rebuild is made at an equal size as well. Android's
+  surface can still have its old size when SDL reports the window's new one (#6222), so each present
+  and pause-overlay query after that rebuild looks at the surface again, and rebuilds when its size
+  has changed, until it has the window's size or two seconds have passed
+  (`sdl3vk_surface_has_window_size`, `sdl3vk_resize_look`). The picture is letterboxed upright in that image and is never
   pre-rotated, so creating the swapchain with the surface's own transform, as before, showed it on
   its side and stretched. Android reports a swapchain whose transform differs from the display's as
   suboptimal on every frame; when the compositor rotates by design, such a result rebuilds only if

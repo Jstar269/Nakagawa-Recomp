@@ -1973,6 +1973,10 @@ class AndroidAppContractTests(unittest.TestCase):
                            r"s_swapchain_resize_pending = 1;\n\s*break;\n#if defined\(__ANDROID__\)\n"
                            r"\s*case SDL_EVENT_DISPLAY_ORIENTATION:.*?#endif", source, re.S)
         self.assertIsNotNone(events, "the presenter does not follow SDL's window size events")
+        # Android's surface can take its new size after the window (#6222). The capture selftest runs
+        # that rule on a PC by setting the switch, which only Android has on by itself.
+        self.assertIn("#if defined(__ANDROID__)\nstatic int s_surface_size_late = 1;\n#else\n"
+                      "static int s_surface_size_late = 0;\n#endif\n", source)
         # The call each present makes, in present_common itself (the overlay query has its own,
         # which must not stand in for it). The decisions are the pure functions the host selftest
         # drives (tests/native/gpu_capture_selftest.c and the lifecycle legs in sdl3vk_selftest.inc).
