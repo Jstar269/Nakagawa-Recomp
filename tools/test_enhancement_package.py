@@ -5187,6 +5187,15 @@ class TestEnhancementRateComparison(unittest.TestCase):
             self.assertNotIn("own spread", text)
         self.assertGreater(above, 0, "none of these runs tests the limit")
 
+    def test_a_short_stock_run_says_less_about_the_spread(self) -> None:
+        """#1732: the allowed spread is an estimate too. One from three blocks can be several times too low."""
+        enhanced = {block: (122 if block % 2 else 78, 600) for block in range(24)}
+        self.assertAlmostEqual(enhancement_package.rate_spread(enhanced), 5.05, places=2)
+        for blocks, above in ((24, True), (3, False)):
+            with self.subTest(stock_blocks=blocks):
+                stock = {block: (50, 300) for block in range(blocks)}
+                self.assertIs(enhancement_package.spread_exceeds(stock, enhanced, 1.0), above)
+
     def test_the_spread_weighs_both_runs_over_blocks_of_game_time(self) -> None:
         # The stock run's own 3, and 1 + 2 * (3 - 1) = 5 for the enhanced run: (3 * 400 + 5 * 100) / 500.
         self.assertAlmostEqual(enhancement_package.compare_event_rate(100, 240, 400, 240, 2.0, 3.0)["spread"], 3.4)
