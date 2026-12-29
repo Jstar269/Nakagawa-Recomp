@@ -368,6 +368,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
                      model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
                      : model->steam_key_mode || model->steam_text_mode ? NK_UI_STR(STEAM_ART_TITLE)
+                     : model->sync_device ? NK_UI_STR(SYNC_TITLE)
                      : model->local_play_mode ? NK_UI_STR(FORM_LOCAL_PLAY)
                      : model->server_mode || model->port_mode ? NK_UI_STR(SETTINGS_ONLINE_PLAY) : NK_UI_STR(FORM_NICKNAME),
                      theme->info);
@@ -376,6 +377,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                     : model->ra_password_mode ? NK_UI_STR(FORM_PASSWORD)
                     : model->steam_key_mode ? NK_UI_STR(SETTINGS_STEAM_ART_KEY)
                     : model->steam_text_mode ? NK_UI_STR(STEAM_ART_TEXT)
+                    : model->sync_device ? NK_UI_STR(SYNC_DEVICE)
                     : model->port_mode ? NK_UI_STR(FORM_PORT_OFFSET)
                     : model->local_play_mode ? NK_UI_STR(FORM_HOST_ADDRESS)
                     : model->server_mode
@@ -390,6 +392,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                         ? NK_UI_STR(FORM_PASSWORD_HELP)
                     : model->steam_key_mode ? NK_UI_STR(FORM_STEAM_KEY_HELP)
                     : model->steam_text_mode ? NK_UI_STR(FORM_STEAM_TEXT_HELP)
+                    : model->sync_device ? NK_UI_STR(SYNC_HELP)
                     : model->port_mode
                         ? NK_UI_STR(FORM_PORT_OFFSET_HELP)
                         : model->local_play_mode
@@ -472,6 +475,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                             ? NK_UI_STR(FORM_PORT_OFFSET_REFUSED)
                         : model->server_mode
                             ? nk_ui_frame_text(ui, server_note)
+                        : model->sync_device ? NK_UI_STR(SYNC_HELP)
                             : NK_UI_STR(FORM_NICKNAME_REFUSED),
                         NK_UI_TYPE_BODY_S, theme->warning);
     } else if (model->paste != UI_KEYBOARD_PASTE_WHOLE) {

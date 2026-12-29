@@ -25308,6 +25308,232 @@ static void test_saves_refuse_a_stick_without_its_record(void) {
     stick_fixture_free(&s);
 }
 
+/* #3833. Two synthetic sticks. PARAM.SFO and the encrypted mode byte follow
+   src/rt/savedata.c (savedata_crypt_mode). No PSP behaviour inferred here. */
+static void sync_send(NkSync *s, const char *folder, const char *value) {
+    NkSyncPlan p;
+    stick_test_file(folder, "DATA.BIN", value);
+    assert(!nk_sync_plan(s, "SVS03833DATA00", folder, &p));
+    assert(p.action == NK_SYNC_SEND);
+    assert(!nk_sync_apply(s, folder, &p, NK_SYNC_SAME));
+}
+
+/* Two devices published while apart. A third edit must not resolve a
+   branch the player has not seen. */
+static void sync_branches(NkSync *s, const char *local, const char *dir) {
+    const char *name = "SVS03833DATA00";
+    char path[NK_MAX_PATH * 2], away[NK_MAX_PATH], last[NK_MAX_PATH];
+    NkSyncPlan p;
+    stick_test_path(away, sizeof(away), native_test_get_root(), "away");
+    stick_test_path(last, sizeof(last), s->state, name);
+    sync_send(s, local, "common");
+    assert(!nk_sync_plan(s, name, local, &p));
+    NkSyncId common;
+    strcpy(common, p.base);
+    sync_send(s, local, "A");
+    assert(!nk_sync_plan(s, name, local, &p));
+    stick_test_path(path, sizeof(path), dir, p.there.id);
+    assert(!nk_rename_noreplace_utf8(path, away));
+    write_text_file(last, common);
+    sync_send(s, local, "B");
+    assert(!nk_rename_noreplace_utf8(away, path));
+    assert(!nk_sync_plan(s, name, local, &p));
+    NkSyncId tip;
+    strcpy(tip, p.base);
+    assert(!nk_remove_utf8(last));
+    assert(!nk_sync_plan(s, name, NULL, &p) && p.action == NK_SYNC_CONFLICT);
+    assert(p.folder_pair && strcmp(p.here.content, p.there.content));
+    write_text_file(last, tip);
+    stick_test_file(local, "DATA.BIN", "C");
+    assert(!nk_sync_plan(s, name, local, &p) && p.action == NK_SYNC_CONFLICT);
+    assert(!nk_sync_apply(s, local, &p, NK_SYNC_SEND));
+    assert(!nk_sync_plan(s, name, local, &p) && p.action == NK_SYNC_CONFLICT);
+    assert(strcmp(p.here.content, p.there.content));
+    assert(!nk_sync_apply(s, local, &p, NK_SYNC_SEND));
+    assert(!nk_sync_plan(s, name, local, &p) && p.action == NK_SYNC_SAME);
+}
+
+static void test_save_sync(StickFixture *s, const char *root) {
+    const char *name = "SVS03833DATA00";
+    char second[NK_MAX_PATH], state[NK_MAX_PATH], file[NK_MAX_PATH * 2], first[NK_MAX_PATH];
+    PlayerApp *app = s->app;
+    NkSyncPlan p;
+    stick_test_path(first, sizeof(first), s->paths.stick, s->own);
+    stick_test_path(second, sizeof(second), native_test_get_root(), "second");
+    stick_test_path(state, sizeof(state), native_test_get_root(), "history");
+    assert(nk_platform_mkdir_p(state));
+    NkSync b = {root, "B", "SVS03833", state, s->paths.lock, state, NULL, NULL, NULL};
+    assert(!nk_sync_plan(&b, name, NULL, &p) && p.action == NK_SYNC_FETCH);
+    /* The same record and file digests under MinGW and POSIX. */
+    assert(!strcmp(p.there.id, "fba969c4458023ab14e9deab775ae850c46b1c4688cd387b70ae50119f0b082b"));
+    stick_test_sfo(second, "PARAM.SFO");
+    stick_test_file(second, "DATA.BIN", "no ancestor");
+    assert(!nk_sync_plan(&b, name, second, &p) && p.action == NK_SYNC_CONFLICT);
+    stick_test_file(second, "DATA.BIN", "own old");
+    assert(nk_sync_apply(&b, second, &p, NK_SYNC_SEND));
+    assert(!nk_sync_plan(&b, name, second, &p) && p.action == NK_SYNC_SAME);
+    assert(!nk_sync_apply(&b, second, &p, NK_SYNC_SAME));
+    sync_send(&b, second, "changed there");
+    nk_zip_test_fail(NK_ZIP_SEAM_SYNC_FAIL, NK_ZIP_TEST_EVERY);
+    player_sync_run(app, 0, NK_SYNC_SAME, NULL, NULL);
+    assert(nk_zip_test_calls(NK_ZIP_SEAM_SYNC_FAIL) && stick_test_has_text(first, "DATA.BIN", "own old"));
+    nk_zip_test_reset();
+    player_sync_run(app, 0, NK_SYNC_SAME, NULL, NULL);
+    assert(stick_test_has_text(first, "DATA.BIN", "changed there"));
+    size_t total = 0;
+    PlayerSaveBackup backup;
+    assert(player_app_list_save_backups(app, 0, &backup, 1, &total) == 1);
+    assert(stick_test_zip_text(backup.path, "PSP/SAVEDATA/SVS03833DATA00/DATA.BIN", "own old"));
+    /* A new, encrypted slot comes back byte for byte, including the
+       SAVEDATA_PARAMS mode from the runtime's savedata_crypt_mode. */
+    const char *extra = "SVS03833DATA01";
+    char encrypted[NK_MAX_PATH], installed[NK_MAX_PATH], expected[65], actual[65];
+    stick_test_path(encrypted, sizeof(encrypted), native_test_get_root(), "encrypted");
+    stick_test_file(encrypted, "DATA.BIN", "opaque");
+    stick_test_path(file, sizeof(file), encrypted, "PARAM.SFO");
+    saves_test_write_sfo(file, 1u);
+    fixture_sha_file(file, expected);
+    assert(!nk_sync_plan(&b, extra, encrypted, &p) && p.action == NK_SYNC_SEND);
+    assert(!nk_sync_apply(&b, encrypted, &p, NK_SYNC_SAME));
+    stick_test_path(installed, sizeof(installed), s->paths.stick, s->own_new);
+    assert(nk_platform_path_missing(installed));
+    nk_sync_interrupt = 2; /* interrupt the first file in the private stage */
+    player_sync_run(app, 0, NK_SYNC_SAME, NULL, NULL);
+    assert(!nk_sync_interrupt && nk_platform_path_missing(installed));
+    player_sync_run(app, 0, NK_SYNC_SAME, NULL, NULL);
+    assert(stick_test_has_text(installed, "DATA.BIN", "opaque"));
+    stick_test_path(file, sizeof(file), installed, "PARAM.SFO");
+    fixture_sha_file(file, actual);
+    assert(!strcmp(expected, actual));
+    sync_send(&b, second, "both B");
+    stick_test_file(first, "DATA.BIN", "both A");
+    player_sync_run(app, 0, NK_SYNC_SAME, NULL, NULL);
+    assert(app->sync_conflict.action == NK_SYNC_CONFLICT);
+    player_sync_run(app, 0, NK_SYNC_FETCH, NULL, NULL);
+    assert(stick_test_has_text(first, "DATA.BIN", "both B"));
+    sync_send(&b, second, "again B");
+    stick_test_file(first, "DATA.BIN", "again A");
+    player_sync_run(app, 0, NK_SYNC_SAME, NULL, NULL);
+    assert(app->sync_conflict.action == NK_SYNC_CONFLICT);
+    player_sync_run(app, 0, NK_SYNC_SEND, NULL, NULL);
+    assert(!nk_sync_plan(&b, name, second, &p) && p.action == NK_SYNC_FETCH);
+    assert(!nk_sync_plan(&b, name, NULL, &p) && p.action == NK_SYNC_MISSING);
+    NkFileLock held;
+    assert(nk_platform_file_lock_acquire(&held, b.lock, 0));
+    assert(nk_sync_plan(&b, name, second, &p));
+    nk_platform_file_lock_release(&held);
+    assert(!nk_sync_plan(&b, name, second, &p));
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH * 2];
+    stick_test_path(dir, sizeof(dir), root, "Nakagawa/SVS03833/SVS03833DATA00");
+    stick_test_path(path, sizeof(path), dir, p.there.id);
+    stick_test_path(file, sizeof(file), path, "files/DATA.BIN");
+    write_text_file(file, "again Z");
+    assert(nk_sync_apply(&b, second, &p, NK_SYNC_FETCH));
+    write_text_file(file, "cut");
+    assert(nk_sync_plan(&b, name, second, &p));
+    assert(!nk_remove_utf8(file));
+    assert(nk_sync_plan(&b, name, second, &p));
+#ifndef _WIN32
+    assert(!symlink(first, file));
+    assert(nk_sync_plan(&b, name, second, &p));
+    assert(!nk_remove_utf8(file));
+    stick_test_file(path, "files/data.bin", "duplicate");
+    write_text_file(file, "again A");
+    assert(nk_sync_plan(&b, name, second, &p));
+    stick_test_path(file, sizeof(file), path, "files/data.bin");
+    assert(!nk_remove_utf8(file));
+#else
+    write_text_file(file, "again A");
+#endif
+    assert(!nk_sync_plan(&b, name, second, &p));
+    stick_test_path(file, sizeof(file), path, "record");
+    assert(!nk_remove_utf8(file));
+    assert(nk_sync_plan(&b, name, second, &p));
+    write_text_file(file, "99\n");
+    assert(nk_sync_plan(&b, name, second, &p));
+    stick_test_file(root, "Nakagawa/version", "99\n");
+    assert(nk_sync_check_folder(root));
+    assert(nk_sync_plan(&b, name, second, &p));
+    NkSyncList list = {0};
+    assert(!nk_sync_include(&list, "../save") && !nk_sync_include(&list, "C:save") &&
+           !nk_sync_include(&list, "NUL.dat") && !nk_sync_include(&list, "/save"));
+    assert(nk_sync_include(&list, "save") && nk_sync_include(&list, "SAVE") && list.count == 1);
+
+    assert(nk_platform_remove_tree(root, NULL) && nk_platform_mkdir_p(root));
+    assert(nk_platform_remove_tree(state, NULL) && nk_platform_mkdir_p(state));
+    sync_branches(&b, second, dir);
+#ifndef _WIN32
+    /* Make the kernel reject a write even though the space check passed. */
+    struct rlimit old, full;
+    assert(!getrlimit(RLIMIT_FSIZE, &old));
+    full = old;
+    full.rlim_cur = 0;
+    void (*saved)(int) = signal(SIGXFSZ, SIG_IGN);
+    assert(saved != SIG_ERR);
+    stick_test_file(second, "DATA.BIN", "no room");
+    assert(!nk_sync_plan(&b, name, second, &p) && p.action == NK_SYNC_SEND);
+    assert(!setrlimit(RLIMIT_FSIZE, &full));
+    const char *refusal = nk_sync_apply(&b, second, &p, NK_SYNC_SAME);
+    assert(!setrlimit(RLIMIT_FSIZE, &old) && signal(SIGXFSZ, saved) != SIG_ERR);
+    assert(refusal && strstr(refusal, "full"));
+    assert(!nk_sync_plan(&b, name, second, &p) && p.action == NK_SYNC_SEND);
+    assert(!nk_sync_apply(&b, second, &p, NK_SYNC_SAME));
+#endif
+    /* Stop on each operation in first publication and in rotation, then reopen. */
+    for (int rotate = 0; rotate <= 1; ++rotate) {
+        for (int stop = 1;; ++stop) {
+            assert(nk_platform_remove_tree(root, NULL) && nk_platform_mkdir_p(root));
+            assert(nk_platform_remove_tree(state, NULL) && nk_platform_mkdir_p(state));
+            if (rotate) for (unsigned i = 0; i < NK_SYNC_KEEP; ++i) {
+                char value[16];
+                snprintf(value, sizeof(value), "%u", i);
+                sync_send(&b, second, value);
+            }
+            stick_test_file(second, "DATA.BIN", "new");
+            assert(!nk_sync_plan(&b, name, second, &p) && p.action == NK_SYNC_SEND);
+            nk_sync_interrupt = stop;
+            const char *err = nk_sync_apply(&b, second, &p, NK_SYNC_SAME);
+            if (!err) { nk_sync_interrupt = 0; break; }
+            assert(!nk_sync_interrupt);
+            assert(!nk_sync_plan(&b, name, second, &p));
+            assert(!nk_sync_apply(&b, second, &p, NK_SYNC_SAME));
+            assert(!nk_sync_plan(&b, name, second, &p) && p.action == NK_SYNC_SAME);
+        }
+    }
+    assert(nk_platform_remove_tree(dir, NULL));
+    assert(!nk_sync_plan(&b, name, second, &p) && p.action == NK_SYNC_MISSING);
+    b.folder = first;
+    assert(nk_sync_plan(&b, name, second, &p));
+    assert(nk_platform_remove_tree(state, NULL) && nk_platform_mkdir_p(state));
+    /* A path beyond MAX_PATH with short individual names. */
+    char deep[NK_MAX_PATH];
+    strcpy(deep, root);
+    while (strlen(deep) < 260) {
+        stick_test_path(file, sizeof(file), deep, "long-folder");
+        assert(strlen(file) < sizeof(deep));
+        strcpy(deep, file);
+    }
+    b.folder = deep;
+    assert(nk_platform_mkdir_p(deep));
+    sync_send(&b, second, "long");
+#ifndef _WIN32
+    assert(chmod(deep, 0500) == 0);
+    assert(nk_sync_plan(&b, name, second, &p));
+    assert(chmod(deep, 0700) == 0);
+    assert(!nk_sync_plan(&b, name, second, &p));
+    stick_test_path(dir, sizeof(dir), deep, "Nakagawa/SVS03833/SVS03833DATA00");
+    stick_test_path(path, sizeof(path), dir, p.there.id);
+    for (unsigned i = 0; i < 100000; ++i) {
+        char leaf[32];
+        snprintf(leaf, sizeof(leaf), "files/%u", i);
+        stick_test_path(file, sizeof(file), path, leaf);
+        FILE *empty = nk_fopen_utf8(file, "wb");
+        assert(empty && !fclose(empty));
+    }
+    assert(nk_sync_plan(&b, name, second, &p));
+#endif
+}
+
 /* #2744: on a READY shared stick each Saves action works on the title's units there. Back up
    holds exactly its units, named as on the stick; Restore writes its own and unclaimed units,
    puts the ones it replaces in Kept copies and names what it leaves (another game's, a shared
@@ -48290,6 +48516,30 @@ static void test_mods(const char *self_executable) {
     puts("PASS: Mods choices and game environments");
 }
 
+static void test_sync_off_environment(const char *self) {
+    enum { SETTINGS = sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0]) };
+    AuthenticWalk w = authentic_fixture(self);
+    char *fresh = authentic_start(&w);
+    authentic_stop(&w);
+    w.app->launch_headless = false;
+    /* #3833: a device label alone must not reach the child or enable sync.
+       Compare all variables in both directions, including the audio and video ones. */
+    assert(!w.app->settings.sync_folder[0]);
+    strcpy(w.app->settings.sync_device, "Pocket");
+    player_sync_run(w.app, 0, NK_SYNC_SAME, NULL, NULL);
+    char *off = authentic_start(&w);
+    bool differs[SETTINGS] = {false};
+    assert(!authentic_unlisted(off, fresh, differs));
+    for (size_t k = 0; k < SETTINGS; ++k) assert(!differs[k]);
+    authentic_stop(&w);
+    free(off);
+    free(fresh);
+    native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", NULL);
+    native_test_set_env("NK_REPEAT_LAUNCH_ENV_FILE", NULL);
+    player_app_free_older_saves(w.app);
+    free(w.app);
+}
+
 static void test_authentic_run_takes_only_what_is_listed(const char *self_executable) {
     static const struct { const char *name, *kind, *files; } k_switches[] = {
 #define X(name, kind, fallback, files, purpose) {name, kind, files},
@@ -58646,6 +58896,61 @@ static int run_player_state_test(int argc, char **argv) {
         test_older_saves_found_after_the_window();
         test_library_notices_all_fit();
         test_kept_copies_notice_survives_a_failed_start();
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--save-sync-authentic") == 0) {
+        char self[NK_MAX_PATH];
+        native_test_create_root("save-sync-authentic");
+        native_test_isolate_user_data_roots();
+        assert(nk_platform_absolute_path(argv[0], self, sizeof(self)));
+        test_sync_off_environment(self);
+        return focused_run_status();
+    }
+    if (argc == 2 && strcmp(argv[1], "--save-sync") == 0) {
+        native_test_create_root("save-sync");
+        native_test_isolate_user_data_roots();
+        StickFixture s;
+        stick_fixture_make(&s, "SVS03833");
+        char path[NK_MAX_PATH];
+        stick_test_path(path, sizeof(path), s.f.data_root, "settings.json");
+        write_text_file(path, "{\"schema_version\":2,\"sync_device\":\"../bad\",\"sync_folder\":\"../bad\"}");
+        assert(player_app_load_settings(s.app, path) == NK_OK);
+        assert(!strcmp(s.app->settings.sync_device, NK_SYNC_DEFAULT) && !*s.app->settings.sync_folder);
+        assert(player_app_save_settings(s.app, path) == NK_OK);
+        char *defaults = read_text_file(path);
+        assert(defaults && !strstr(defaults, "\"sync_"));
+        free(defaults);
+        write_text_file(path, "{\"schema_version\":2,\"sync_device\":\"Pocket\"}");
+        assert(player_app_load_settings(s.app, path) == NK_OK);
+        assert(player_app_save_settings(s.app, path) == NK_OK);
+        char *json = read_text_file(path);
+        assert(json && strstr(json, "\"Pocket\"") && !strstr(json, "sync_folder"));
+        free(json);
+        stick_test_sfo(s.paths.stick, "PSP/SAVEDATA/SVS03833DATA00/PARAM.SFO");
+        stick_test_path(path, sizeof(path), s.paths.stick, "PSP/SAVEDATA/SVS03833DATA00/PARAM.SFO");
+        FILE *f = nk_fopen_utf8(path, "r+b");
+        assert(f && nk_platform_set_file_write_time(f, (NkFileWriteTime){1609459200, 0}) && !fclose(f));
+        /* Off preserves every launch input, including picture and sound settings. */
+        PlayerApp *before = player_app_worker_copy(s.app);
+        player_sync_run(s.app, 0, NK_SYNC_SAME, NULL, NULL);
+        assert(before && !memcmp(before, s.app, sizeof(*before)));
+        free(before);
+        assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SVS03833DATA00/DATA.BIN", "own old"));
+        stick_test_path(path, sizeof(path), native_test_get_root(), "exchange");
+        assert(nk_sync_check_folder(path));
+        assert(nk_platform_mkdir_p(path));
+        assert(!nk_sync_check_folder(path) && stick_test_missing(path, "Nakagawa"));
+        assert(nk_sync_check_folder(s.paths.stick));
+        strcpy(s.app->settings.sync_folder, path);
+        s.app->launch_headless = true;
+        player_sync_run(s.app, 0, NK_SYNC_SAME, NULL, NULL);
+        assert(stick_test_missing(path, "Nakagawa"));
+        s.app->launch_headless = false;
+        player_sync_run(s.app, 0, NK_SYNC_SAME, NULL, NULL);
+        assert(stick_test_has_text(path, "Nakagawa/version", "1\n"));
+        test_save_sync(&s, path);
+        stick_fixture_free(&s);
+        puts("PASS: save sync");
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--saves-work") == 0) {

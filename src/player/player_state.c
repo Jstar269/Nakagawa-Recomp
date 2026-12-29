@@ -2140,6 +2140,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->ui_sounds = false;
     settings->launcher_music = false;
     settings->launcher_music_volume = 80;
+    strcpy(settings->sync_device, NK_SYNC_DEFAULT);
     settings->save_backup_keep = 5;
     settings->launcher_game_music = true;
     settings->launcher_theme[0] = '\0';
@@ -3842,6 +3843,14 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
         if (music_vol_val > 100) music_vol_val = 100;
         app->settings.launcher_music_volume = (int)music_vol_val;
     }
+    app->settings.sync_folder[0] = 0;
+    strcpy(app->settings.sync_device, NK_SYNC_DEFAULT);
+    const char *device = nk_json_get_string(nk_json_obj_get(root, "sync_device"));
+    const char *folder = nk_json_get_string(nk_json_obj_get(root, "sync_folder"));
+    if (nk_sync_device(device)) strcpy(app->settings.sync_device, device);
+    if (folder && strlen(folder) < NK_MAX_PATH && nk_platform_path_is_absolute(folder) &&
+        !nk_platform_path_is_device(folder) && !strpbrk(folder, "\r\n"))
+        strcpy(app->settings.sync_folder, folder);
     int64_t backup_keep;
     if (nk_json_get_int64(nk_json_obj_get(root, "save_backup_keep"), &backup_keep) &&
         backup_keep >= 0) {
@@ -4141,6 +4150,16 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"ui_sounds\": %s,\n", app->settings.ui_sounds ? "true" : "false");
     fprintf(f, "  \"launcher_music\": %s,\n", app->settings.launcher_music ? "true" : "false");
     fprintf(f, "  \"launcher_music_volume\": %d,\n", app->settings.launcher_music_volume);
+    if (*app->settings.sync_folder) {
+        fputs("  \"sync_folder\": ", f);
+        settings_write_json_string(f, app->settings.sync_folder);
+        fputs(",\n", f);
+    }
+    if (strcmp(app->settings.sync_device, NK_SYNC_DEFAULT)) {
+        fputs("  \"sync_device\": ", f);
+        settings_write_json_string(f, app->settings.sync_device);
+        fputs(",\n", f);
+    }
     fprintf(f, "  \"save_backup_keep\": %d,\n", app->settings.save_backup_keep);
     fprintf(f, "  \"launcher_game_music\": %s,\n",
             app->settings.launcher_game_music ? "true" : "false");
@@ -25064,7 +25083,7 @@ done:
 static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, const char *picked,
                                                 const char *name, bool replace, bool other_name,
                                                 const char *stamp, char *error,
-                                                size_t error_size) {
+                                                size_t error_size, const NkSyncPlan *sync) {
     const GameRecord *game = &app->games[game_index];
     const char sep = nk_platform_path_separator();
     PlayerStick stick;
@@ -25119,7 +25138,12 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
             goto done;
         }
     }
-    if (!other_name && !player_saves_name_is_games(name, &stick.units)) {
+    if (sync && (!player_saves_folder_name_ok(name) ||
+                 (exists && !player_stick_find(stick.units.units, stick.units.unit_count,
+                                                stick_relative)) ||
+                 !player_stick_join(stick.paths.stick, stick_relative, target, sizeof(target)) ||
+                 !nk_sync_matches(target, sync->here.content))) goto done;
+    if (!other_name && !(sync && exists) && !player_saves_name_is_games(name, &stick.units)) {
         result = PLAYER_SAVES_ASK_NAME;
         goto done;
     }
@@ -25140,6 +25164,10 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     if (exists) result = player_saves_zip_stick(app, game, &stick, stamp,
                                                 PLAYER_SAVE_BACKUP_BEFORE_ADD, safety,
                                                 sizeof(safety), NULL, sub, sizeof(sub));
+    if (exists && sync && result == PLAYER_SAVES_NOTHING) {
+        result = PLAYER_SAVES_FAILED;
+        goto done;
+    }
     if (exists && result == PLAYER_SAVES_STOPPED) goto done;
     if (exists && result == PLAYER_SAVES_FAILED) {
         player_saves_error(error, error_size, "Your saves could not be backed up first, so \"%s\" "
@@ -25166,7 +25194,9 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     }
     memset(&copy, 0, sizeof(copy));
     copy.app = app;
-    if (!player_saves_copy_tree(picked, temp, 1u, &copy) || !player_saves_commit(app)) {
+    if (!player_saves_copy_tree(picked, temp, 1u, &copy) ||
+        (sync && (!nk_sync_matches(temp, sync->there.content) ||
+                  !nk_sync_matches(target, sync->here.content))) || !player_saves_commit(app)) {
         player_saves_refused(app, temp, exists ? target : NULL, safety);
         player_saves_remove_fresh(savedata, fresh);
         if (copy.stopped || !player_saves_go_on(app, 0u)) {
@@ -25327,7 +25357,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
         PlayerSavesPlace place = player_app_saves_place(&code);
         if (place == PLAYER_SAVES_SHARED_STICK) {
             return player_saves_add_stick(app, game_index, picked, name, replace, other_name,
-                                          stamp, error, error_size);
+                                          stamp, error, error_size, NULL);
         }
         if (place != PLAYER_SAVES_OLD_FOLDER) {
             player_saves_place_refusal(place, code, "No save was added.", error, error_size);
@@ -25528,10 +25558,163 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
     return result;
 }
 
+bool player_sync_setting(PlayerApp *app, bool device, const char *value) {
+    if (app->sync_running) return false;
+    if (device) {
+        if (!nk_sync_device(value)) return false;
+        strcpy(app->settings.sync_device, value);
+    } else {
+        if (strlen(value) >= NK_MAX_PATH || (*value && !nk_platform_path_is_absolute(value)))
+            return false;
+        strcpy(app->settings.sync_folder, value);
+    }
+    app->sync_status[0] = 0;
+    memset(&app->sync_conflict, 0, sizeof(app->sync_conflict));
+    maybe_persist_settings(app);
+    return true;
+}
+
+typedef struct {
+    PlayerApp *app;
+    int index;
+    bool (*cancel)(void *);
+    void *ctx;
+} SyncGame;
+
+static bool sync_stop(void *ctx) {
+    SyncGame *g = ctx;
+    return g->cancel && g->cancel(g->ctx);
+}
+
+static bool sync_continue(void *ctx, uint64_t done, uint64_t total) {
+    (void)done;
+    (void)total;
+    return !sync_stop(ctx);
+}
+
+static bool sync_install(void *ctx, const NkSyncPlan *plan, const char *stage, const char *hash) {
+    SyncGame *g = ctx;
+    char stamp[24], error[PLAYER_ERROR_DETAILS_MAX];
+    /* Use the same cancellation point and unfinished-copy record as Add a save. */
+    PlayerSavesWatch watch = {.step = sync_continue, .context = g};
+    player_app_save_stamp_now(stamp, sizeof(stamp));
+    if (sync_stop(g) || !nk_sync_matches(stage, hash) || g->app->saves_watch) return false;
+    g->app->saves_watch = &watch;
+    PlayerSavesResult result = player_saves_add_stick(g->app, g->index, stage, plan->save, true,
+                                                      false, stamp, error, sizeof(error), plan);
+    g->app->saves_watch = NULL;
+    return result == PLAYER_SAVES_DONE;
+}
+
+static const char *sync_game(SyncGame *g, NkSyncAction choice, const NkSyncPlan *asked) {
+    PlayerApp *app = g->app;
+    const GameRecord *game = &app->games[g->index];
+    char state[NK_MAX_PATH], stage[NK_MAX_PATH], data[NK_MAX_PATH], error[512];
+    const char *why = NULL;
+    PlayerStick st;
+    if (player_app_saves_place(&why) != PLAYER_SAVES_SHARED_STICK)
+        return "Start a game to set up the Memory Stick first.";
+    if (!player_stick_open(NULL, app, g->index, true, &st, "", NULL, error, sizeof(error)))
+        return "The Memory Stick is busy or cannot be read.";
+    NkSyncList names = {0};
+    static const char prefix[] = "PSP/SAVEDATA/";
+    for (size_t i = 0; i < st.units.unit_count; ++i) {
+        const NkMemstickOwnedUnit *unit = st.units.units+i;
+        char part[sizeof(prefix)];
+        snprintf(part, sizeof(part), "%.*s", (int)sizeof(prefix)-1, unit->path);
+        if (unit->owner == NK_MEMSTICK_OWNER_OWN && !nk_ascii_casecmp(part, prefix) &&
+            !nk_sync_include(&names, unit->path + sizeof(prefix)-1))
+            why = "Check the save names on this device.";
+    }
+    const char sep = nk_platform_path_separator();
+    NkSync s = {app->settings.sync_folder, app->settings.sync_device, game->disc_id,
+                state, st.paths.lock, stage, g, sync_stop, sync_install};
+    if (!player_removal_disc_id_ok(game->disc_id) ||
+        !nk_platform_get_path(NK_PATH_DATA, data, sizeof(data)) ||
+        snprintf(state, sizeof(state), "%s%ctitles%c%s%csync", data, sep, sep, game->disc_id,
+                 sep) >= (int)sizeof(state) || !nk_platform_get_path(NK_PATH_CACHE, stage, sizeof(stage)))
+        why = "This device cannot store the sync record.";
+    nk_platform_file_lock_release(&st.lock);
+    st.locked = false;
+    if (!why) why = nk_sync_list(&s, &names);
+    NkFileLock writer;
+    char lock[NK_MAX_PATH + 16];
+    if (!why) {
+        snprintf(lock, sizeof(lock), "%s%c~lock", state, sep);
+        if (!nk_platform_mkdir_p_private(state) || !nk_platform_mkdir_p_private(stage) ||
+            !nk_platform_file_lock_acquire(&writer, lock, 0)) {
+            player_stick_close(&st);
+            return "This device cannot store the sync record.";
+        }
+    } else {
+        player_stick_close(&st);
+        return why;
+    }
+    bool found = false;
+    for (size_t i = 0; !why && i < names.count; ++i) {
+        if (sync_stop(g)) break;
+        const char *name = names.names[i];
+        if (choice && nk_ascii_casecmp(name, asked->save)) continue;
+        char rel[NK_MAX_PATH], path[NK_MAX_PATH * 2];
+        snprintf(rel, sizeof(rel), "%s%s", prefix, name);
+        const NkMemstickOwnedUnit *unit = player_stick_find(st.units.units, st.units.unit_count, rel);
+        if (!player_saves_folder_name_ok(name) || (unit && unit->owner != NK_MEMSTICK_OWNER_OWN) ||
+            (!unit && !player_saves_name_is_games(name, &st.units)) ||
+            !player_stick_join(st.paths.stick, unit ? unit->path : rel, path, sizeof(path))) {
+            why = "This save does not belong to one game.";
+            break;
+        }
+        const char *local = unit ? path : NULL;
+        NkSyncPlan p;
+        why = nk_sync_plan(&s, name, local, &p);
+        if (why) break;
+        if (choice) {
+            found = true;
+            why = nk_sync_apply(&s, local, asked, choice);
+            break;
+        }
+        if (p.action == NK_SYNC_CONFLICT) {
+            if (!app->sync_conflict.action) app->sync_conflict = p;
+        } else if (p.action == NK_SYNC_MISSING) {
+            snprintf(app->sync_status, sizeof(app->sync_status), "%s is missing %s.", name,
+                     *p.here.content ? "from the sync folder" : "on this device");
+        } else {
+            why = nk_sync_apply(&s, local, &p, NK_SYNC_SAME);
+        }
+    }
+    nk_platform_file_lock_release(&writer);
+    player_stick_close(&st);
+    return choice && !found && !why ? "The save changed. Check it again." : why;
+}
+
+void player_sync_run(PlayerApp *app, int index, NkSyncAction choice, bool (*stop)(void *), void *ctx) {
+    if (!*app->settings.sync_folder || app->launch_headless ||
+        nk_platform_host_kind() == NK_HOST_ANDROID) return;
+    if (app->is_game_running || app->saves_job.running || app->removal.running) {
+        strcpy(app->sync_status, "The Memory Stick is busy or cannot be read.");
+        return;
+    }
+    NkSyncPlan asked = app->sync_conflict;
+    app->sync_status[0] = 0;
+    memset(&app->sync_conflict, 0, sizeof(app->sync_conflict));
+    SyncGame g = {app, 0, stop, ctx};
+    const char *why = NULL;
+    for (; g.index < app->game_count && !sync_stop(&g); ++g.index) {
+        if (index >= 0 && index != g.index) continue;
+        if (choice && nk_ascii_casecmp(asked.game, app->games[g.index].disc_id)) continue;
+        why = sync_game(&g, choice, &asked);
+        if (why || choice) break;
+    }
+    if (sync_stop(&g)) why = "Sync stopped.";
+    if (why || !app->sync_status[0])
+        snprintf(app->sync_status, sizeof(app->sync_status), "%s", why ? why :
+                 app->sync_conflict.action ? "Choose which save to use." : "Sync finished.");
+}
+
 /* ---- Back up, Restore and Add a save on a worker (#6086; player_state.h) ---- */
 
 /* A worker's copy whose log holds only what the work adds, and whose list of refused saves is its own. */
-static PlayerApp *player_app_saves_copy(const PlayerApp *app) {
+PlayerApp *player_app_saves_copy(const PlayerApp *app) {
     PlayerApp *copy = player_app_worker_copy(app);
     if (!copy) return NULL;
     memset(&copy->dev_log, 0, sizeof(copy->dev_log));
@@ -25566,7 +25749,7 @@ static void player_app_saves_fold(PlayerApp *app, PlayerApp *copy) {
     }
 }
 
-static void player_app_saves_copy_free(PlayerApp *copy) {
+void player_app_saves_copy_free(PlayerApp *copy) {
     if (!copy) return;
     free(copy->save_noted);
     free(copy);

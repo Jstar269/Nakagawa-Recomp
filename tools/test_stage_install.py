@@ -1596,7 +1596,8 @@ class LinuxInstallTests(unittest.TestCase):
         stage_install.write_desktop_entry(dest)
         lines = self._entry().read_text(encoding="utf-8").splitlines()
         self.assertIn("MimeType=x-scheme-handler/nakagawa;", lines)
-        self.assertIn(f'Exec="{dest.resolve()}/bin/nakagawa_player" --invite %u', lines)
+        command = stage_install._exec_quote(str(dest.resolve() / "bin" / "nakagawa_player"))
+        self.assertIn(f"Exec={stage_install._entry_string(command)} --invite %u", lines)
 
     def test_an_install_of_v0_0_4_uninstalls_with_its_entry_and_icon(self):
         """v0.0.4 recorded the same paths and wrote nakagawa_player in the entry whatever the player's name."""

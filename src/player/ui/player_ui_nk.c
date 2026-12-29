@@ -297,6 +297,7 @@ struct PlayerUiNk {
        control focus returns to after it. */
     bool nickname_open;
     bool nickname_first_launch;
+    bool nickname_is_sync;
     bool nickname_is_server;
     bool nickname_is_port;      /* Online play's port offset (#1139) */
     bool nickname_is_local_play; /* with nickname_is_server: Local play's host address (#4085) */
@@ -2324,6 +2325,11 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                                            player_ui_music_state(player->music));
     model.music_volume = app->settings.launcher_music_volume;
     model.save_backup_keep = app->settings.save_backup_keep;
+    model.sync_folder = app->settings.sync_folder;
+    model.sync_device = app->settings.sync_device;
+    model.sync_status = app->sync_status;
+    model.sync_running = app->sync_running;
+    model.sync_conflict = &app->sync_conflict;
     model.move_summary = app->move.summary;
     model.move_restart = app->move.restart;
     model.move_use = app->move.review.choices > 0u;
@@ -6126,6 +6132,7 @@ static void player_ui_nickname_close(PlayerUiNk *player) {
     volatile char *text = player->nickname_text;
     player->text_box_press = false;
     player->nickname_open = false;
+    player->nickname_is_sync = false;
     player->nickname_is_server = false;
     player->nickname_is_local_play = false;
     player->nickname_is_port = false;
@@ -8634,6 +8641,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->nickname_focus = 0u;
         }
         model.first_launch = player->nickname_first_launch;
+        model.sync_device = player->nickname_is_sync;
         model.server_mode = player->nickname_is_server;
         model.local_play_mode = player->nickname_is_local_play;
         model.port_mode = player->nickname_is_port;
@@ -8650,6 +8658,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                             ? (app->local_play_card_address[0] &&
                                        strchr(app->local_play_card_address, '/') == NULL
                                    ? app->local_play_card_address : NULL)
+                        : player->nickname_is_sync ? app->settings.sync_device
                         : player->nickname_is_server ? app->settings.online_play_server
                                                      : app->settings.nickname;
         model.refused = player->nickname_refused;
@@ -8739,6 +8748,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 ? !save || player_app_local_play_card_join(app, chosen)
                 : player->nickname_is_server
                 ? !save || player_app_open_online_play_card(app, chosen)
+                : player->nickname_is_sync
+                ? !save || nickname_keep || player_sync_setting(app, true, chosen)
                 : player->nickname_first_launch
                     ? player_app_nickname_prompt_answer(app, save && !nickname_keep ? chosen : NULL)
                     : !save || nickname_keep || player_app_set_nickname(app, chosen);
@@ -8755,7 +8766,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     } else if (player_ui_nk_flow_view(app->active_view)) {
         action = player_ui_render_flow(player, app, scale, now_s);
         if (action.kind == PLAYER_UI_ACTION_SETTINGS &&
-            (unsigned)action.primary == PLAYER_UI_SETTINGS_EDIT_NICKNAME) {
+            (unsigned)action.primary == PLAYER_UI_SETTINGS_SYNC_DEVICE) {
+            player->nickname_return_focus = PLAYER_UI_ID_SYNC_DEVICE;
+            player_ui_nickname_open(player, false, false);
+            player->nickname_is_sync = true;
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_SETTINGS &&
+                   (unsigned)action.primary == PLAYER_UI_SETTINGS_EDIT_NICKNAME) {
             player->nickname_return_focus = PLAYER_UI_ID_SETTINGS_NICKNAME;
             player_ui_nickname_open(player, false, false);
             action.kind = PLAYER_UI_ACTION_NONE;

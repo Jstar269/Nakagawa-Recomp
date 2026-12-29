@@ -85,6 +85,7 @@ CORE_SOURCES = [
     "src/core/nk_steam_shortcuts.c",
     "src/core/nk_data_migrate.c",
     "src/core/nk_memstick_layout.c",
+    "src/core/nk_save_sync.c",
     "src/core/generated/nk_title_catalog.c",
 ]
 #: The PGF reader and its host stubs: the reader's own test brings its own (_build_and_run).
@@ -767,6 +768,8 @@ class NativeHostBackendTests(unittest.TestCase):
             self, "tests/native/test_player_state.c", "test_player_state",
             extra_sources=PLAYER_STATE_SOURCES,
             extra_runs=(
+                ("--save-sync",),
+                ("--save-sync-authentic",),
                 ("--fonts-disc-action", str(disc)),
                 ("--validate-package", runtime_root, "ULUS99998", "SYNTH00001", "1",
                  "EBOOT.BIN"),

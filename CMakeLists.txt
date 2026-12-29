@@ -108,6 +108,7 @@ set(CORE_SOURCES
     src/core/nk_invite.c
     src/core/nk_adhoc_relay.c
     src/core/nk_memstick_layout.c
+    src/core/nk_save_sync.c
     src/core/generated/nk_title_catalog.c
 )
 
@@ -389,6 +390,7 @@ add_executable(test_player_state
     src/core/nk_zip.c
     src/core/nk_launch.c
     src/core/nk_memstick_layout.c
+    src/core/nk_save_sync.c
     src/core/nk_font.c
 )
 target_include_directories(test_player_state PRIVATE

@@ -10,6 +10,7 @@
 #include "../../ui/nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
+#include "../../core/nk_save_sync.h"
 #include "../package_builder.h"
 #include "../news.h"
 #include "../steam_art.h"            /* the Find artwork page's stages and lists */
@@ -302,6 +303,7 @@ typedef enum {
    physical keyboard types into the same text (player_ui_nk.c). */
 typedef struct {
     bool first_launch;
+    bool sync_device;
     bool server_mode;       /* false: console nickname; true: custom ad hoc relay host[:port] */
     bool port_mode;         /* Online play's port offset (#1139): digits, 0 to 65535 */
     bool ra_username_mode;  /* RetroAchievements' sign-in form: the username (#1316) */
@@ -882,6 +884,13 @@ typedef enum {
     PLAYER_UI_SETTINGS_PSP_FONTS,          /* find a connected PSP's fonts and import them */
     PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY,
     PLAYER_UI_SETTINGS_OPEN_PERFORMANCE,     /* Settings > Performance mode (#5339) */
+    PLAYER_UI_SETTINGS_SYNC_PICK,
+    PLAYER_UI_SETTINGS_SYNC_OFF,
+    PLAYER_UI_SETTINGS_SYNC_NOW,
+    PLAYER_UI_SETTINGS_SYNC_HERE,
+    PLAYER_UI_SETTINGS_SYNC_THERE,
+    PLAYER_UI_SETTINGS_SYNC_CANCEL,
+    PLAYER_UI_SETTINGS_SYNC_DEVICE,
     PLAYER_UI_SETTINGS_MOVE_SHOW,
     PLAYER_UI_SETTINGS_MOVE_NEXT,
     PLAYER_UI_SETTINGS_MOVE_USE,
@@ -1109,6 +1118,9 @@ typedef struct {
     const char *launcher_music_value;
     int music_volume;
     int save_backup_keep;
+    const char *sync_folder, *sync_status, *sync_device;
+    bool sync_running;
+    const NkSyncPlan *sync_conflict;
     const char *move_summary, *move_question, *move_confirm;
     bool move_restart, move_use, move_next, move_remove;
     bool game_music;          /* Game page music: the open page's own clip */
@@ -2079,6 +2091,13 @@ enum {
     PLAYER_UI_ID_SETTINGS_MOVE_REMOVE = 0x45F3u,
     PLAYER_UI_ID_SETTINGS_MOVE_RESTART = 0x45F4u,
     PLAYER_UI_ID_SETTINGS_MOVE_CONFIRM = 0x45F5u,
+    PLAYER_UI_ID_SYNC_PICK = 0x45F6u,
+    PLAYER_UI_ID_SYNC_OFF = 0x45F7u,
+    PLAYER_UI_ID_SYNC_NOW = 0x45F8u,
+    PLAYER_UI_ID_SYNC_HERE = 0x45F9u,
+    PLAYER_UI_ID_SYNC_THERE = 0x45FAu,
+    PLAYER_UI_ID_SYNC_CANCEL = 0x45FBu,
+    PLAYER_UI_ID_SYNC_DEVICE = 0x45FCu,
     PLAYER_UI_ID_SETTINGS_PERFORMANCE = 0x45E2u,      /* Settings: opens Performance mode */
     PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE = 0x45E3u, /* that page's switch */
     PLAYER_UI_ID_REPORT_COPY = 0x45D8u,               /* Problem report on Android: Copy details */

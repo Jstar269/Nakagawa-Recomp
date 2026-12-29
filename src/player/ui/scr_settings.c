@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define SET_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, (offset))
 #define SET_ID_ROOT SET_ID(0x000001u)
@@ -5178,6 +5179,39 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY, theme->paper);
         nk_ui_text(ui, FLOW_ID_LEAD, nk_ui_text_break(ui, safe_text(model->move_summary, ""),
                                                       &body, inner), &body);
+        const bool show = player_ui_host_is_pc(model->host) && model->sync_folder;
+        const bool idle = show && !model->sync_running;
+        const bool on = idle && *model->sync_folder;
+        const NkSyncPlan *p = model->sync_conflict;
+        const bool choose = on && p && p->action == NK_SYNC_CONFLICT;
+        if (!model->move_question && show) {
+            nk_ui_eyebrow(ui, SET_ID_TEXT + 0x800u, NK_UI_STR(SYNC_TITLE));
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x801u, NK_UI_STR(SYNC_ENCRYPTED),
+                            NK_UI_TYPE_BODY_S, theme->muted);
+            char line[NK_MAX_PATH + NK_SYNC_LABEL + 8];
+            snprintf(line, sizeof(line), "%s  %s", model->sync_device, model->sync_folder);
+            nk_ui_text(ui, SET_ID_TEXT + 0x802u,
+                       nk_ui_text_break(ui, nk_ui_frame_text(ui, line), &body, inner), &body);
+            if (*model->sync_status)
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x803u, model->sync_status,
+                                NK_UI_TYPE_BODY_S, theme->warning);
+            if (choose) {
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x804u, p->save, NK_UI_TYPE_BODY, theme->paper);
+                for (unsigned i = 0; i < 2; ++i) {
+                    const NkSyncVersion *v = i ? &p->there : &p->here;
+                    time_t t = (time_t)v->date;
+                    struct tm *utc = gmtime(&t);
+                    char date[32] = "?";
+                    if (utc) strftime(date, sizeof(date), "%Y-%m-%d %H:%M UTC", utc);
+                    snprintf(line, sizeof(line), "%s  %s  %s  %s",
+                             i || p->folder_pair ? v->device : NK_UI_STR(SYNC_LOCAL), date, v->title, v->detail);
+                    nk_ui_text(ui, SET_ID_TEXT + 0x805u + i,
+                               nk_ui_text_break(ui, nk_ui_frame_text(ui, line), &body, inner), &body);
+                }
+            }
+        } else if (model->host == NK_HOST_ANDROID)
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x800u, NK_UI_STR(SYNC_ANDROID),
+                            NK_UI_TYPE_BODY_S, theme->muted);
         if (model->move_question)
             nk_ui_text_role(ui, FLOW_ID_NOTICE, model->move_question, NK_UI_TYPE_BODY, theme->warning);
         const struct {
@@ -5187,6 +5221,15 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             bool show;
         } buttons[] = {
             {PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), PLAYER_UI_SETTINGS_BACK, true},
+            {PLAYER_UI_ID_SYNC_PICK, NK_UI_STR(SYNC_PICK), PLAYER_UI_SETTINGS_SYNC_PICK, idle},
+            {PLAYER_UI_ID_SYNC_OFF, NK_UI_STR(SYNC_OFF), PLAYER_UI_SETTINGS_SYNC_OFF, on},
+            {PLAYER_UI_ID_SYNC_NOW, NK_UI_STR(SYNC_NOW), PLAYER_UI_SETTINGS_SYNC_NOW, on},
+            {PLAYER_UI_ID_SYNC_HERE, choose && p->folder_pair ? NK_UI_STR(SYNC_FIRST) : NK_UI_STR(SYNC_HERE),
+             PLAYER_UI_SETTINGS_SYNC_HERE, choose},
+            {PLAYER_UI_ID_SYNC_THERE, choose && p->folder_pair ? NK_UI_STR(SYNC_SECOND) : NK_UI_STR(SYNC_THERE),
+             PLAYER_UI_SETTINGS_SYNC_THERE, choose},
+            {PLAYER_UI_ID_SYNC_CANCEL, NK_UI_STR(SYNC_CANCEL), PLAYER_UI_SETTINGS_SYNC_CANCEL, show && !idle},
+            {PLAYER_UI_ID_SYNC_DEVICE, NK_UI_STR(SYNC_DEVICE), PLAYER_UI_SETTINGS_SYNC_DEVICE, idle},
             {PLAYER_UI_ID_SETTINGS_MOVE_CONFIRM, model->move_confirm, PLAYER_UI_SETTINGS_MOVE_CONFIRM, true},
             {PLAYER_UI_ID_SETTINGS_MOVE_NEXT, NK_UI_STR(LIBRARY_NEXT), PLAYER_UI_SETTINGS_MOVE_NEXT, model->move_next},
             {PLAYER_UI_ID_SETTINGS_MOVE_USE, NK_UI_STR(SETTINGS_MOVE_USE), PLAYER_UI_SETTINGS_MOVE_USE, model->move_use},

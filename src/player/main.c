@@ -4816,6 +4816,109 @@ static void player_move_start(PlayerApp *app) {
     snprintf(app->move.summary, sizeof(app->move.summary), "%s", message);
 }
 
+/* Folder access is on its own worker. A start gives it three seconds, then asks it to stop and
+   gives it one more, so that a copy into the Memory Stick lets go of the stick's lock before the
+   game asks for it. The folder itself is never read under that lock. Quitting waits as long, then
+   leaves a worker behind that a dead drive holds. */
+#define SYNC_WAIT_MS 3000u
+#define SYNC_STOP_MS 1000u
+static struct {
+    PlayerFolderPick picker;
+    bool pick, picking, checking, late;
+    SDL_Thread *thread;
+    SDL_AtomicInt stop, done;
+    PlayerApp *copy;
+    NkSyncAction choice;
+    int index;
+    Uint64 deadline;
+} s_sync;
+
+static bool sync_cancelled(void *unused) {
+    (void)unused;
+    return SDL_GetAtomicInt(&s_sync.stop) != 0;
+}
+
+static int SDLCALL sync_worker(void *unused) {
+    if (s_sync.checking) {
+        const char *why = nk_sync_check_folder(s_sync.picker.path);
+        strcpy(s_sync.copy->sync_status, why ? why : "");
+    } else {
+        player_sync_run(s_sync.copy, s_sync.index, s_sync.choice, sync_cancelled, unused);
+    }
+    SDL_SetAtomicInt(&s_sync.done, 1);
+    return 0;
+}
+
+static void sync_start(PlayerApp *app, int index, NkSyncAction choice) {
+    if ((!s_sync.checking && !*app->settings.sync_folder) || app->launch_headless ||
+        nk_platform_host_kind() == NK_HOST_ANDROID || s_sync.thread) return;
+    if (app->is_game_running) {
+        strcpy(app->sync_status, "Close the game and try again.");
+        return;
+    }
+    s_sync.copy = player_app_saves_copy(app);
+    s_sync.index = index;
+    s_sync.choice = choice;
+    s_sync.late = false;
+    SDL_SetAtomicInt(&s_sync.stop, 0);
+    SDL_SetAtomicInt(&s_sync.done, 0);
+    if (s_sync.copy) s_sync.thread = SDL_CreateThread(sync_worker, "save-sync", NULL);
+    app->sync_running = s_sync.thread != NULL;
+    if (!s_sync.thread) player_app_saves_copy_free(s_sync.copy);
+    strcpy(app->sync_status, !s_sync.thread ? "Sync could not start." :
+           s_sync.checking ? "Checking the folder." : "Syncing saves.");
+}
+
+static void sync_poll(PlayerApp *app, SDL_Window *window, PlayerUiNk *ui) {
+    if (s_sync.pick && !s_sync.picking) {
+        s_sync.pick = false;
+        s_sync.picking = true;
+        trigger_folder_picker(PLAYER_HOST_PICK_SAVE, &s_sync.picker, window, app);
+    }
+    int picked = SDL_GetAtomicInt(&s_sync.picker.state);
+    if (picked) {
+        s_sync.picking = false;
+        SDL_SetAtomicInt(&s_sync.picker.state, 0);
+        if (app->active_view == VIEW_SETTINGS && app->move.open && picked != 2) {
+            if (picked == 1 && !s_sync.thread) {
+                s_sync.checking = true;
+                sync_start(app, -1, NK_SYNC_SAME);
+                if (!s_sync.thread) s_sync.checking = false;
+            } else strcpy(app->sync_status, "Choose a folder this device can open.");
+        }
+        player_ui_nk_request_present(ui);
+    }
+    if (!s_sync.thread) return;
+    if (SDL_GetAtomicInt(&s_sync.done)) {
+        SDL_WaitThread(s_sync.thread, NULL);
+        app->sync_running = false;
+        if (s_sync.checking) {
+            s_sync.checking = false;
+            if (sync_cancelled(NULL)) strcpy(app->sync_status, "Sync stopped.");
+            else if (*s_sync.copy->sync_status) strcpy(app->sync_status, s_sync.copy->sync_status);
+            else if (!player_sync_setting(app, false, s_sync.picker.path))
+                strcpy(app->sync_status, "Choose a folder this device can open.");
+        } else if (!s_sync.late) {
+            app->sync_conflict = s_sync.copy->sync_conflict;
+            strcpy(app->sync_status, s_sync.copy->sync_status);
+        }
+        player_app_saves_copy_free(s_sync.copy);
+        s_sync.thread = NULL;
+        player_ui_nk_request_present(ui);
+    } else if (s_sync.deadline && SDL_GetTicks() >= s_sync.deadline) {
+        if (s_sync.late) {
+            s_sync.deadline = 0;
+            return;
+        }
+        SDL_SetAtomicInt(&s_sync.stop, 1);
+        s_sync.late = true;
+        s_sync.deadline = SDL_GetTicks() + SYNC_STOP_MS;
+        strcpy(app->sync_status, "Sync took too long. The game used the save on this device.");
+        player_ui_nk_request_present(ui);
+    }
+    if (!s_sync.thread) s_sync.deadline = 0;
+}
+
 /* The Settings controls. Each change is saved as it is made. */
 static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size_t arg,
                                      int choice_index) {
@@ -4970,6 +5073,12 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP:
             player_app_adjust_launcher_music_volume(app, 5);
             break;
+        case PLAYER_UI_SETTINGS_SYNC_PICK: s_sync.pick = true; break;
+        case PLAYER_UI_SETTINGS_SYNC_OFF: player_sync_setting(app, false, ""); break;
+        case PLAYER_UI_SETTINGS_SYNC_NOW: sync_start(app, -1, NK_SYNC_SAME); break;
+        case PLAYER_UI_SETTINGS_SYNC_HERE: sync_start(app, -1, NK_SYNC_SEND); break;
+        case PLAYER_UI_SETTINGS_SYNC_THERE: sync_start(app, -1, NK_SYNC_FETCH); break;
+        case PLAYER_UI_SETTINGS_SYNC_CANCEL: SDL_SetAtomicInt(&s_sync.stop, 1); break;
         case PLAYER_UI_SETTINGS_MOVE_SHOW:
             if (s_move.thread) app->move.open = true;
             else player_review_move(&app->move, PLAYER_MOVE_SHOW);
@@ -8229,7 +8338,11 @@ static PlayerLaunchJob *player_launch_job_start(PlayerApp *app, int game_index,
              job->work.game.disc_id);
     snprintf(app->launch_pending_iso_path, sizeof(app->launch_pending_iso_path), "%s",
              job->work.game.iso_path);
-    if (launcher_audio_closed) {
+    if (!app->launch_headless && *app->settings.sync_folder) {
+        sync_start(app, game_index, NK_SYNC_SAME);
+        if (s_sync.thread) s_sync.deadline = SDL_GetTicks() + SYNC_WAIT_MS;
+    }
+    if (launcher_audio_closed && !s_sync.deadline) {
         player_launch_job_spawn(job, true);
     } else {
         job->awaiting_audio = true;
@@ -8257,7 +8370,7 @@ static PlayerLaunchJob *player_launch_job_poll(PlayerApp *app, PlayerLaunchJob *
             free(job);
             return NULL;
         }
-        if (!launcher_audio_closed) return job;
+        if (!launcher_audio_closed || s_sync.deadline) return job;
         player_launch_job_spawn(job, true);
     }
     /* The start card follows the first move while it runs, and Cancel reaches the worker. */
@@ -11461,8 +11574,8 @@ static int player_load_library(PlayerRun *run) {
                     } else if (player_app_add_build_ask_first(app, game_idx)) {
                         /* Its build waits in the inbox: the library asks before it is added. */
                         player_app_set_view(app, VIEW_LIBRARY);
-                    } else if (app->update_check_available &&
-                               player_app_online_play_consented(&app->settings)) {
+                    } else if (*app->settings.sync_folder || (app->update_check_available &&
+                               player_app_online_play_consented(&app->settings))) {
                         /* Online play: the event loop starts it, after its version check. */
                         player_app_set_view(app, VIEW_LIBRARY);
                         player_app_request_launch(app, game_idx);
@@ -13437,6 +13550,7 @@ static void player_frame_game_session(PlayerRun *run) {
         player_ui_nk_request_present(run->next_ui);
     }
     if (!s_move.thread) player_ui_nk_update_older_saves(run->next_ui, app);
+    sync_poll(app, run->window, run->next_ui);
     /* A launch the worker finished becomes the running game, or its card. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, false,
                                              player_ui_nk_launcher_audio_closed(run->next_ui),
@@ -13444,8 +13558,12 @@ static void player_frame_game_session(PlayerRun *run) {
 
     player_removal_poll(run);
 
-    if (!player_ui_test_game_faked(&run->ui_test))
+    if (!player_ui_test_game_faked(&run->ui_test)) {
+        int played = app->is_game_running && *app->settings.sync_folder
+            ? player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path) : -1;
         (void)player_app_poll_game_session(app, SDL_GetTicks());
+        if (played >= 0 && !app->is_game_running) sync_start(app, played, NK_SYNC_SAME);
+    }
     if (!app->is_game_running && !app->launch_pending &&
         (run->guest_memory_channel_active || run->guest_memory_channel.view)) {
         player_achievements_stop_channel(run);
@@ -13638,7 +13756,7 @@ static void player_frame_render(PlayerRun *run) {
            then neither reads nor writes one, and the new epoch drops what it wanted to keep. */
         SDL_Mutex *badges = run->ach_badge_cache_lock;
         const bool badges_held = !badges || SDL_TryLockMutex(badges);
-        const bool busy = s_move.thread || player_factory_reset_busy(run);
+        const bool busy = s_move.thread || s_sync.thread || player_factory_reset_busy(run);
         const bool settling = !busy && (player_factory_reset_settling(run) || !badges_held);
         if (player_app_factory_reset_step(app, busy, settling, SDL_GetTicks()) ==
             PLAYER_FACTORY_RESET_GO) {
@@ -13720,6 +13838,18 @@ static int player_shutdown(PlayerRun *run) {
     player_ui_nk_stop_older_saves(run->next_ui);
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
 
+    if (s_sync.thread) {
+        SDL_SetAtomicInt(&s_sync.stop, 1);
+        for (Uint64 end = SDL_GetTicks() + SYNC_STOP_MS;
+             !SDL_GetAtomicInt(&s_sync.done) && SDL_GetTicks() < end;) SDL_Delay(10);
+        if (SDL_GetAtomicInt(&s_sync.done)) {
+            SDL_WaitThread(s_sync.thread, NULL);
+            player_app_saves_copy_free(s_sync.copy);
+        } else {
+            SDL_DetachThread(s_sync.thread); /* its copy stays: the worker may still read it */
+        }
+        s_sync.thread = NULL;
+    }
     if (s_move.thread) {
         SDL_WaitThread(s_move.thread, NULL);
         s_move.thread = NULL;

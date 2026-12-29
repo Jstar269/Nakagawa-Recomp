@@ -369,6 +369,32 @@ another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_US
 that is running when it can: close it, then start the other. While a game holds the stick, the Saves page does not
 change it either. A stopped game holds the stick until its program has really ended.
 
+#### Save sync (Experimental)
+
+Open **Settings > Saves > Choose sync folder**. Pick a writable folder outside Nakagawa's data and
+the Memory Stick. **Device name** sets the label on new copies. It starts as **Device 1**. Use a short name
+you want both devices to see. Nakagawa only uses files. You can copy the folder between your devices yourself
+or use a separate program. Anyone with access to it can read or change your saves.
+
+Sync is off until you pick a folder. **Sync now** checks the library. Play checks that game before and after
+it runs. If the folder takes too long, Play uses this device's save. Look here for the result or choose
+**Cancel** to stop between saves. **Turn off sync** leaves all copies in place. Android's picker gives access
+to documents without a lasting folder path, so the setting is hidden there.
+
+Only a game's own flat save folders on the shared stick take part. A first copy can go either way. After
+that, if a copy goes missing, sync says so and leaves the other alone. If both copies changed or their
+history no longer connects them, compare the save dates and details here. Choose **Use this device** or
+**Use folder save**, then check again for other conflicts. If this device has no save and two copies
+arrive, choose **Use first save** or **Use second save**. Dates never decide. Before replacing a save,
+Nakagawa backs it up even if automatic backups are off. The old save goes to **Kept copies**. Games here
+cannot load encrypted saves. Sync copies them unchanged and sends no keys or settings.
+
+Keep the whole `Nakagawa` folder together. Its version file names the format. Under each disc ID and save
+name, a folder named for the SHA-256 of its record holds the files. Sync checks their sizes and hashes.
+It keeps five active versions and sets aside the parents of resolved conflicts. A name starting with
+`~` marks unfinished work. A missing or damaged file can mean the copy is still coming in. Let it finish
+and try again.
+
 **Copying your saves to another computer.** Copy the whole `saves` folder, not only `Memory Stick`. When
 `nakagawa-saves.json` is missing beside it, no game starts and the Saves page changes nothing: both name the
 folder the file belongs in.

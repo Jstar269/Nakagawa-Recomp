@@ -10,6 +10,7 @@
 #include "nk_disc_expand.h"
 #include "nk_library.h"
 #include "nk_memstick_layout.h"
+#include "nk_save_sync.h"
 #include "nk_disc_verify.h"
 #include "nk_launch.h"
 #include "nk_steam_shortcuts.h"
@@ -730,6 +731,7 @@ typedef struct {
        from the game's volume, as the menu sounds are. */
     bool launcher_music;
     int launcher_music_volume; /* 0..100 */
+    char sync_folder[NK_MAX_PATH], sync_device[NK_SYNC_LABEL];
     int save_backup_keep;      /* before-launch backups per title, 0 switches them off */
     /* A game's own startup clip on its page (its disc's PSP_GAME/SND0.AT3), at the
        Music volume (player_ui_snd0.h): "launcher_game_music" in settings.json, on by
@@ -2500,6 +2502,9 @@ struct PlayerApp {
     int scale_session_preset;        /* only a preset that asked for more than 1x for this launch */
     int scale_session_asked;         /* the render scale it asked for */
     PlayerMovePage move;
+    NkSyncPlan sync_conflict;
+    char sync_status[160];
+    bool sync_running;
     bool performance_page;           /* VIEW_SETTINGS shows its Performance mode page (#5339) */
     uint16_t render_effects;
     char render_effects_text[384];
@@ -4358,6 +4363,11 @@ void player_app_cycle_build_speed(PlayerApp *app);
 void player_app_adjust_volume(PlayerApp *app, int delta);
 /* Steps the launcher music's level, kept within 0 to 100, and saves it. */
 void player_app_adjust_launcher_music_volume(PlayerApp *app, int delta);
+PlayerApp *player_app_saves_copy(const PlayerApp *app);
+void player_app_saves_copy_free(PlayerApp *copy);
+bool player_sync_setting(PlayerApp *app, bool device, const char *value);
+void player_sync_run(PlayerApp *copy, int index, NkSyncAction choice, bool (*stop)(void *),
+                     void *ctx);
 void player_app_adjust_save_backup_keep(PlayerApp *app, int delta);
 
 /* Index of the library entry carrying this disc ID, or -1 if there is none.
