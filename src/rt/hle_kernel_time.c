@@ -72,7 +72,7 @@ static uint32_t h_GetSystemTimeWide(CpuState *s) {
     s->r[3] = (uint32_t)(t >> 32);
     return (uint32_t)t;
 }
-#define VTIMER_BAD_ID 0x800201beu     /* deleted UID: measured except GetVTimerBase */
+#define VTIMER_BAD_ID 0x800201beu     /* deleted UID: measured, but GetVTimerBase's only by PSPAutotests (getbase.expected) */
 #define VTIMER_NO_SLOT 0x80020190u    /* UNMEASURED: no free slot, past the measured 64 */
 
 /* Guest time now. The refresh before the read is the one the timed waits make, so a running
