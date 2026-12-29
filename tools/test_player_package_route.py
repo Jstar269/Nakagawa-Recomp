@@ -2527,6 +2527,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
         A Linux player on a Windows-shaped copy: its prereqs/ holds no program, so the build takes this system's.
         No game starts, so the launcher draws without a display, as in tests/native/test_player_ui.py.
         """
+        import package_notices
+        import stage_runtime_dlls
+
         if not sys.platform.startswith("linux"):
             self.skipTest("NOT_RUN: this packed copy is for a Linux player")
         missing = [name for name in ("make", "gcc", "git", "pkg-config") if not shutil.which(name)]
@@ -2548,6 +2551,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
         release = self.root / "a release"
         unpacked = self.pack_release(self.whole_stage(), release)
         shutil.copy2(player, release / "bin" / player.name)
+        # As in a release: the player's own files, listed. What this one loads comes from the system.
+        loads = frozenset(name.lower() for name in package_notices.get_binary_imports(player))
+        stage_runtime_dlls.write_runtime_manifest(release / "bin", host_libraries=loads)
         elf = fixed_address_exec_elf(align_executable(display_smoke_generator.build_prx(FRAMES, double_buffer=True)),
                                      LOW_FIXED_ADDRESS_BASE)
         iso = self.root / "display-smoke.iso"

@@ -1073,13 +1073,14 @@ BUNDLE_INVENTORY = "bundle-inventory.txt"
 BUNDLE_TREES = ("msys64", "notices", "python")
 #: The import libraries every game build links (#5997), as files in lib/. The first row is the title's own link
 #: line (mk/), the second what makes in-game text (the SDL3_ttf probe in mk/build_common.mk) and the programs
-#: nk_cli.py compiles for itself, the third what GCC adds to each link. A test holds the list against those
-#: link lines: one library too few stops every game build.
+#: nk_cli.py compiles for itself, the third what GCC adds to each link, the last what a link that loads SDL3
+#: late needs (#6168). A test holds the list against those link lines: one library too few stops every game build.
 BUNDLE_LIBRARIES = (
     "libSDL3.dll.a", "libvulkan-1.dll.a", "libmfplat.a", "libgdi32.a", "libole32.a", "libshell32.a", "libuuid.a",
     "libwinmm.a", "libws2_32.a",
     "libSDL3_ttf.dll.a", "libwinhttp.a", "libbcrypt.a", "libm.a",
     "libmingw32.a", "libmingwex.a", "libmsvcrt.a", "libkernel32.a", "libpthread.dll.a", "libadvapi32.a", "libuser32.a",
+    "libdelayimp.a",
 )
 #: What BUILD GAME needs from the bundle, "*" for GCC's version; a bundle without one of them is refused.
 #: It runs the programs in bin/. GCC runs its own cc1 and collect2, and as and ld from its target
@@ -1090,6 +1091,11 @@ BUNDLE_REQUIRED_FILES = (
     "msys64/ucrt64/bin/mingw32-make.exe",
     "msys64/ucrt64/bin/objdump.exe",
     "msys64/ucrt64/bin/windres.exe",
+    # These make the library that loads SDL3 late (#6168). dlltool runs as, which it finds beside itself.
+    "msys64/ucrt64/bin/as.exe",
+    "msys64/ucrt64/bin/dlltool.exe",
+    "msys64/ucrt64/bin/nm.exe",
+    "msys64/ucrt64/bin/objcopy.exe",
     "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/*/cc1.exe",
     "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/*/collect2.exe",
     "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/*/liblto_plugin.dll",
@@ -1114,7 +1120,7 @@ BUNDLE_REQUIRED_FILES = (
 #: What else a bundle carries from the pinned packages: these files, the headers a build can include
 #: (_build_headers) and the DLLs its programs and the game load (_build_dlls). The rest stays out (#5987,
 #: #5997): the second names of the compiler, each a full copy because a ZIP has no links; the C++
-#: compiler, the link-time optimiser and the second binutils in bin/, which no game build runs, because
+#: compiler, the link-time optimiser and the rest of the binutils in bin/, which no game build runs, because
 #: the player, the runtime and the games are C; import libraries, headers and DLLs no build uses;
 #: translations; the libraries' own programs and data; and the GFDL manuals in share/doc, share/info and
 #: share/man (release policy, #1285). Every package's licence and copying files are in notices/, those it

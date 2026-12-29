@@ -1513,7 +1513,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         left_out = {
             # Second names, and binutils' second folder.
             "ucrt64/bin/x86_64-w64-mingw32-gcc.exe": GCC, "ucrt64/bin/ld.exe": b"linker\n",
-            "ucrt64/bin/as.exe": b"assembler\n", "ucrt64/x86_64-w64-mingw32/bin/objdump.exe": b"objdump\n",
+            "ucrt64/bin/ar.exe": b"archiver\n", "ucrt64/x86_64-w64-mingw32/bin/objdump.exe": b"objdump\n",
             "ucrt64/x86_64-w64-mingw32/bin/ld.bfd.exe": b"linker\n",
             # The C++ compiler and link-time optimisation.
             "ucrt64/bin/g++.exe": b"C++\n", f"{gcc}/cc1plus.exe": b"C++\n", f"{gcc}/lto1.exe": b"LTO\n",

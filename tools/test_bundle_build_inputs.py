@@ -84,6 +84,25 @@ class TestTitleBuild(unittest.TestCase):
                               "SDL3/SDL.h", "SDL3/SDL_version.h", "SDL3_ttf/SDL_textengine.h"}, headers)
         self.assertEqual(used - bundled, {"powershell"}, "Windows has PowerShell; the rest must be in the bundle")
 
+    def test_every_program_a_python_step_runs_is_bundled(self) -> None:
+        # Make's output names only Python for such a step, so what it runs is read from its script (#6168).
+        scripts = {command[1] for command in self.commands
+                   if command[0] == Path(sys.executable).as_posix() and command[1].endswith(".py")}
+        self.assertIn("tools/make_app_icon.py", scripts)
+        used = set()
+        for script in scripts:
+            for node in ast.walk(ast.parse((ROOT / script).read_text(encoding="utf-8"))):
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in {"run", "check_call", "check_output", "Popen"}
+                        and node.args and isinstance(node.args[0], ast.List) and node.args[0].elts):
+                    program = node.args[0].elts[0]
+                    if isinstance(program, ast.Constant) and isinstance(program.value, str):
+                        used.add(program.value)
+        if "dlltool" in used:
+            used.add("as")  # dlltool runs it from its own folder or PATH, where GCC's copy isn't
+        on_path = {Path(path).stem for path in BUNDLE_REQUIRED_FILES if path.startswith("msys64/ucrt64/bin/")}
+        self.assertEqual(used - on_path, set())
+
     def test_no_step_needs_the_link_time_optimiser(self) -> None:
         self.assertEqual([command for command in self.commands if any(word.startswith("-flto") for word in command)], [])
 
@@ -91,7 +110,7 @@ class TestTitleBuild(unittest.TestCase):
         links = [command for command in self.commands if command[0] == "gcc" and "-c" not in command]
         self.assertEqual(len(links), 1)
         title = linked(links[0])
-        self.assertIn("SDL3", title)
+        self.assertIn("vulkan-1", title)
         # The disc and decryption helpers and the vram decoder, which nk_cli.py compiles when it needs them.
         helpers = linked([node.value for module in (TOOLS / "nk_cli.py", *(TOOLS / "nk_core").glob("*.py"))
                           for node in ast.walk(ast.parse(module.read_text(encoding="utf-8")))
@@ -100,8 +119,10 @@ class TestTitleBuild(unittest.TestCase):
         names = [re.fullmatch(r"lib(.+?)(?:\.dll)?\.a", name) for name in BUNDLE_LIBRARIES]
         bundled = [match[1] for match in names if match]
         self.assertEqual(len(bundled), len(BUNDLE_LIBRARIES))
+        # A title links SDL3's library, or one made from it that loads SDL3 late and needs delayimp (#6168).
         # SDL3_ttf is loaded at run time; the test below names who asks for its library.
-        self.assertEqual(sorted(bundled), sorted(title | helpers | GCC_LIBRARIES | {"SDL3_ttf"}))
+        self.assertEqual(sorted(bundled),
+                         sorted(title | helpers | GCC_LIBRARIES | {"SDL3", "SDL3_ttf", "delayimp"}))
 
     def test_the_bundle_has_the_headers_the_generators_write_into_a_games_c(self) -> None:
         # The bundle's headers are the ones the C sources include, but a game's own C comes from Python.
