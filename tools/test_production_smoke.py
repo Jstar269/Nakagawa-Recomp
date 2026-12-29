@@ -4778,10 +4778,11 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertEqual(status, 1, report)
                 self.assertEqual(report["failure_class"], failure)
                 self.assertEqual(list(profile_dir.glob("module-stage-*")), [])
-                if error is full:  # its reason, without the path (#6165)
-                    self.assertIn("No space left on device", printed)
-                    self.assertIn("Nakagawa couldn't set up the game's program files.",
-                                  nk_cli._bringup_human_summary(report))
+                if error is full:  # its reason, without the path, and nothing after what stopped (#6165)
+                    self.assertEqual(printed[-2:], [
+                        "No space left on device",
+                        "Bring-up stopped at prepare_import: GUEST_MODULE_STAGE_FAILED; related support is in the "
+                        "works. Nakagawa couldn't set up the game's program files."])
 
     def test_disc_whose_modules_the_runtime_serves_translates_no_guest_module(self):
         """A disc module the runtime replaces completely is left out of translation.
