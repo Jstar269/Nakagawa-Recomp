@@ -385,10 +385,10 @@ two can be compared call by call (#2148). The check is the `SR_MODE_COSIM` lane 
 - **Report.** `SR_COSIM_DIFF` names the call, `a0`-`a3`, both `v0` values, the first differing
   register and the first differing byte with both values, and the number of differing bytes. `SR_COSIM_NOT_COMPARED`
   names the reason: no guest and host pair, the guest lane reached an import, dispatch refused the
-  export, a cosim call inside another, no snapshot memory, or an HLE lane that did not end
-  normally (its guest callback failed or it left a transfer pending). `SR_COSIM_MATCH` is logged
-  once per NID. A selected call outside the seam or without a live pair is reported once.
-  If the selected NID never runs, shutdown reports it.
+  export, a cosim call inside another, no snapshot memory, a guest lane that the end of the run cut
+  off, or an HLE lane that did not end normally (the run ended in it, its guest callback failed or it
+  left a transfer pending). `SR_COSIM_MATCH` is logged once per NID. A selected call outside the seam
+  or without a live pair is reported once. If the selected NID never runs, shutdown reports it.
 - **VRAM.** The eDRAM window is VRAM. The snapshot first reads back what the renderer holds, and
   every VRAM page the rollback restores is committed to the renderer, so a COSIM call leaves the
   renderer and the host copy in agreement.

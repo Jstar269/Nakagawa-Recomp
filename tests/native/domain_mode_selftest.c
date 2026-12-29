@@ -97,7 +97,8 @@ int sr_sched_on = 0;
 atomic_int_least32_t sr_timeslice;
 atomic_int_least32_t sr_preempt_due;
 
-uint32_t sched_current_uid(void) { return 0u; }
+static uint32_t s_current_uid;
+uint32_t sched_current_uid(void) { return s_current_uid; }
 void sched_exit_current(int32_t status) { (void)status; }
 void sched_exit_current_delete(int32_t status) { (void)status; }
 uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) { (void)uid; (void)arglen; (void)argp; return 0; }
@@ -135,6 +136,18 @@ static int s_hle_fail_flow;   /* the HLE stand-in's guest callback fails */
 static int s_hle_run_end;     /* the run ends while the HLE stand-in waits */
 static SrCosimResult s_run_end_result;
 static uint32_t s_run_end_n;
+
+/* The run ends while another thread than the call's runs. */
+static void run_end(void) {
+    const uint32_t caller = s_current_uid;
+    s_current_uid = caller + 1u;
+    sr_cosim_finish();   /* sr_run_end's call */
+    sr_cosim_finish();   /* the exit handler's */
+    s_current_uid = caller;
+    sr_domain_cosim_last_result(&s_run_end_result);
+    s_run_end_n = sr_domain_cosim_not_compared_count();
+}
+
 static uint32_t s_hle_wrong_v0;   /* bits a control flips in the HLE stand-in's return value */
 
 int sr_import_call(CpuState *s, uint32_t nid, uint32_t stub_pc);
@@ -153,12 +166,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         (void)sr_import_call(s, inner, 0x08813100u);
         s_syscall_last_nid = nid;
     }
-    if (s_hle_run_end) {
-        sr_cosim_finish();   /* sr_run_end's call */
-        sr_cosim_finish();   /* the exit handler's */
-        sr_domain_cosim_last_result(&s_run_end_result);
-        s_run_end_n = sr_domain_cosim_not_compared_count();
-    }
+    if (s_hle_run_end) run_end();
     if (s_hle_fail_flow) {
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = nid;
@@ -412,6 +420,7 @@ static void test_cosim_lane(void) {
 #define EXP_MARK     (TEST_EXPORT + 0xC0u)
 #define EXP_VECTOR   (TEST_EXPORT + 0xD0u)
 #define EXP_LATE     (TEST_EXPORT + 0xE0u)
+#define EXP_RUN_END  (TEST_EXPORT + 0xF0u)
 #define LATE_TARGET  0x08830000u   /* a runtime-bound stub target: no body, no span */
 #define EXP_INTERP_JAL (TEST_EXPORT + 0x200u)  /* calls EXP_HELPER, then EXP_MARK, returns */
 #define EXP_INTERP_J   (TEST_EXPORT + 0x240u)  /* j EXP_HELPER; nop */
@@ -437,6 +446,13 @@ static void exp_byte(CpuState *s) {
 static void exp_v0(CpuState *s) {
     s_export_ran++;
     s->r[2] = 0x5EED0001u;
+}
+
+/* The run ends while the game's own copy waits. */
+static void exp_run_end(CpuState *s) {
+    s_export_ran++;
+    run_end();
+    s->r[2] = s_syscall_canned;
 }
 
 static void exp_reg(CpuState *s) {
@@ -658,6 +674,7 @@ static void test_cosim_dual_run(void) {
     sr_register(EXP_SAME, exp_same);
     sr_register(EXP_BYTE, exp_byte);
     sr_register(EXP_V0, exp_v0);
+    sr_register(EXP_RUN_END, exp_run_end);
     sr_register(EXP_REG, exp_reg);
     sr_register(EXP_NESTED, exp_nested);
     sr_register(EXP_VRAM, exp_vram);
@@ -760,13 +777,24 @@ static void test_cosim_dual_run(void) {
           (int)r.outcome, (int)r.reason);
     CHECK(s.flow_kind == SR_FLOW_FATAL, "the HLE lane's flow is what the caller sees");
 
-    /* A run that ends while the host's handler waits names the open call, once. */
+    /* A run that ends while the host's handler waits names the open call, once, whichever thread is
+     * the current one then. */
+    s_current_uid = 7u;
     cosim_fixture(&s, EXP_SAME);
     s_hle_run_end = 1;
     (void)sr_import_call(&s, NID_PAIR, STUB_PC);
     CHECK(s_run_end_n == 1u && s_run_end_result.outcome == SR_COSIM_OUTCOME_NOT_COMPARED &&
               s_run_end_result.reason == SR_COSIM_REASON_HLE_FLOW && s_run_end_result.nid == NID_PAIR,
           "a run that ends inside a compared handler names the call once (%u, outcome %d reason %d)",
+          s_run_end_n, (int)s_run_end_result.outcome, (int)s_run_end_result.reason);
+
+    /* The same inside the game's own copy names that lane: the host's handler has not started. */
+    cosim_fixture(&s, EXP_RUN_END);
+    s_run_end_n = 0u;
+    (void)sr_import_call(&s, NID_PAIR, STUB_PC);
+    CHECK(s_run_end_n == 1u && s_run_end_result.outcome == SR_COSIM_OUTCOME_NOT_COMPARED &&
+              s_run_end_result.reason == SR_COSIM_REASON_GUEST_FLOW && s_run_end_result.nid == NID_PAIR,
+          "a run that ends inside the game's own copy names that lane (%u, outcome %d reason %d)",
           s_run_end_n, (int)s_run_end_result.outcome, (int)s_run_end_result.reason);
 
     /* Without guest memory there is nothing to compare. The call still gets its answer, and the
@@ -781,6 +809,15 @@ static void test_cosim_dual_run(void) {
     CHECK(rc == (int)s_syscall_canned && r.outcome == SR_COSIM_OUTCOME_NOT_COMPARED &&
               r.reason == SR_COSIM_REASON_NO_ARENA,
           "a call without guest memory is NOT_COMPARED (outcome %d reason %d)", (int)r.outcome, (int)r.reason);
+    s_hle_run_end = 1;   /* the end of the run doesn't name it again */
+    g_mem = NULL;
+    (void)sr_import_call(&s, NID_PAIR, STUB_PC);
+    g_mem = arena;
+    s_hle_run_end = 0;
+    CHECK(s_run_end_n == 2u && s_run_end_result.reason == SR_COSIM_REASON_NO_ARENA,
+          "a run that ends inside a call without guest memory names it once (%u, reason %d)",
+          s_run_end_n, (int)s_run_end_result.reason);
+    s_current_uid = 0u;
     (void)sr_import_call(&s, NID_PAIR, STUB_PC);
     sr_domain_cosim_last_result(&r);
     CHECK(r.outcome == SR_COSIM_OUTCOME_DIFF && r.first_kind == SR_COSIM_DIFF_V0,

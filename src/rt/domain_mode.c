@@ -472,6 +472,7 @@ static const char *sr_cosim_reason_text(SrCosimReason reason) {
     case SR_COSIM_REASON_NO_ARENA: return "guest memory is not initialised";
     case SR_COSIM_REASON_NO_MEMORY: return "no memory for the snapshot";
     case SR_COSIM_REASON_HLE_FLOW: return "the HLE lane did not end normally";
+    case SR_COSIM_REASON_GUEST_FLOW: return "the guest lane did not end normally";
     default: return "unknown";
     }
 }
@@ -701,13 +702,14 @@ int sr_import_host_only(const CpuState *s, uint32_t nid) {
 }
 
 void sr_cosim_thread_exit(uint32_t uid) {
-    if (s_cosim_active && s_cosim_owner == uid) {
-        s_cosim_active = 0;
-        sr_cosim_not_compared(SR_COSIM_REASON_HLE_FLOW);
-    }
+    if (!s_cosim_active || s_cosim_owner != uid) return;
+    s_cosim_active = 0;
+    /* A call without a snapshot was named before its handler ran. */
+    if (s_cosim_last.outcome != SR_COSIM_OUTCOME_NONE) return;
+    sr_cosim_not_compared(sr_guest_lane_hold.held ? SR_COSIM_REASON_GUEST_FLOW : SR_COSIM_REASON_HLE_FLOW);
 }
 
-/* The run ends. A handler that waited until then never came back to be compared. */
+/* The run ends. A lane that waited until then never came back to be compared. */
 void sr_cosim_finish(void) {
     if (s_module_nid && !s_called) {
         fprintf(stderr, "SR_COSIM_NOT_COMPARED: nid 0x%08x never called\n", s_module_nid);

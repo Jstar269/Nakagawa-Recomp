@@ -152,8 +152,8 @@ uint32_t sr_domain_last_cosim_nid(void);
  *     differing bytes;
  *   SR_COSIM_NOT_COMPARED: nid and reason (no guest export, the guest lane
  *     reached an import, dispatch rejected the export, a cosim call nested in
- *     another, no guest arena, no snapshot memory, the HLE lane did not end
- *     normally).
+ *     another, no guest arena, no snapshot memory, the guest lane or the HLE
+ *     lane did not end normally).
  * MATCH and a missing runtime pair are logged once per NID. A match
  * proves only the compared call with those inputs. The snapshot is taken
  * only in COSIM mode, which nothing enables by default. */
@@ -173,7 +173,8 @@ typedef enum SrCosimReason {
     SR_COSIM_REASON_NO_ARENA = 5,        /* guest memory not initialised */
     SR_COSIM_REASON_NO_MEMORY = 6,       /* snapshot allocation failed */
     SR_COSIM_REASON_HLE_FLOW = 7,        /* HLE lane left a pending flow */
-    SR_COSIM_REASON_NO_SEAM = 8
+    SR_COSIM_REASON_NO_SEAM = 8,
+    SR_COSIM_REASON_GUEST_FLOW = 9       /* the run or its thread ended inside the guest lane */
 } SrCosimReason;
 
 /* Where the first difference was found. */
