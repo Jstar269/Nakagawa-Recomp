@@ -261,7 +261,17 @@ SMDH icon (`default_icon.png`).
 make -j4 -f mk/lite_3ds.mk lite-3ds
 ```
 
-The PC scaler, button mapping and frame-log tests run with `python3 -m unittest tools.test_lite_3ds`.
+The cube and disc builds use `-O2` for `src/rt/ge.c` and keep `-Os` for the rest of the runtime.
+The software GE skips work that cannot change a triangle's texture level or filter.
+It converts an edge value to a float from 32 bits when it fits and from 64 bits otherwise.
+
+In the [original New 3DS test](https://github.com/Jstar269/Nakagawa-Recomp/pull/5643),
+the cube went from 3.05 to 3.92 frames per second.
+The software GE took about 239 ms per frame, down from 311 ms.
+The program grew by 53 KB.
+Those figures cover the cube on that build only.
+
+Run `python3 -m unittest tools.test_lite_3ds` on a PC to check the build flags, scaler, buttons and frame log.
 The target checks the application memory budget before creating `gu-cube.3dsx`. Copy that
 file and `gu-cube.smdh` from `build/lite-3ds/cube/` to `sdmc:/3ds/gu-cube/` and
 start the application in Homebrew Launcher on a New 3DS. START+SELECT requests exit.

@@ -4993,6 +4993,12 @@ static long long tri_corner16(float v, float rw) {
     return (long long)ge_corner16(v, rw);
 }
 
+/* ARM11 can convert a 32-bit edge to float without a library call. */
+static inline float edge_to_float(long long e) {
+    const int32_t narrow = (int32_t)e;
+    return narrow == e ? (float)narrow : (float)e;
+}
+
 /* One triangle into the current target, or, during a wing pass (s_wing), into that wing
  * canvas: a host-only draw, so it charges no GE time and leaves guest depth alone. */
 static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
@@ -5122,8 +5128,14 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
      * slope mode reads that q too. A per-fragment, perspective-correct footprint does not
      * match those two cells. A projected coordinate (GeVtx.proj) was not measured: the automatic
      * mode takes what its u and v are divided by, q/w, and the slope mode keeps 1/w. */
+    /* Only automatic and slope modes read the span. Without mip levels, shade()
+     * needs the footprint only to choose between different filters. */
+    const int mip = textured && ge_tex_mip_active(&ge);
+    const int auto_lod = mip && ge.tex_level_mode == 0u;
+    const int use_span = auto_lod || (mip && ge.tex_level_mode == 2u);
+    const int use_footprint = textured && !mip && (ge.tex_filter & 1u) != ((ge.tex_filter >> 8) & 1u);
     int lod_rho16 = 0;
-    if (textured)
+    if (auto_lod)
         lod_rho16 = ge_lod_log16(ge_tri_lod_rho(w0_dx, w1_dx, w0_dy, w1_dy, iu_ac, iu_bc, iv_ac, iv_bc));
     long long px0 = (long long)minx*16 + 8, py0 = (long long)miny*16 + 8;
     long long e0r = dx0*(py0-ay)  - dy0*(px0-ax);
@@ -5135,11 +5147,11 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
         int span_x = -1, span_ref = 0;   /* raster_tri_lod_span, per row */
         for (int x=minx; x<=maxx; x++, e0-=dy0*16, e1-=dy1*16, e2-=dy2*16) {
             if ((e0+bias0) < 0 || (e1+bias1) < 0 || (e2+bias2) < 0) continue;
-            if ((x & ~3) != span_x) {
+            if (use_span && (x & ~3) != span_x) {
                 span_x = x & ~3;
                 span_ref = x > span_x + 1 ? x : span_x + 1;
             }
-            float w0f = (float)e1*inv, w1f = (float)e2*inv;
+            float w0f = edge_to_float(e1)*inv, w1f = edge_to_float(e2)*inv;
             AT_PIX(irw, rw); AT_PIX(iz, z); AT_PIX(ifog, fog);
             if (!zrange_ok(iz, persp)) { if (s_stat_on > 0) s_stat.zrange++; continue; }
 
@@ -5166,39 +5178,49 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
             float rho2 = 0.0f, lod_q = irw;
             int auto16 = 0;
             if (textured) {
-                long long d = (long long)(span_ref - x);
-                float rw0 = (float)(e1 - dy1 * 16 * d) * inv, rw1 = (float)(e2 - dy2 * 16 * d) * inv;
-                lod_q = VC->rw + rw0 * irw_ac + rw1 * irw_bc;
-                const float lod_div = proj ? div_c + rw0 * div_ac + rw1 * div_bc : lod_q;
                 const float idiv = div_c + w0f * div_ac + w1f * div_bc;
                 /* A pixel behind the projection takes one texel, below. That is asked of the pixel: the
                  * reference pixel can lie outside a thin triangle, and behind, for a pixel in front. */
-                auto16 = proj && !(idiv > 0.0f) ? ge_lod_log16(0.0f) : lod_rho16 - ge_lod_log16(lod_div);
+                const int behind = proj && !(idiv > 0.0f);
+                if (use_span) {
+                    long long d = (long long)(span_ref - x);
+                    float rw0 = edge_to_float(e1 - dy1 * 16 * d) * inv;
+                    float rw1 = edge_to_float(e2 - dy2 * 16 * d) * inv;
+                    lod_q = VC->rw + rw0 * irw_ac + rw1 * irw_bc;
+                    if (auto_lod) {
+                        const float lod_div = proj ? div_c + rw0 * div_ac + rw1 * div_bc : lod_q;
+                        auto16 = behind ? ge_lod_log16(0.0f) : lod_rho16 - ge_lod_log16(lod_div);
+                    }
+                }
                 AT_PIX(iu, u); AT_PIX(iv, v);
-                float iu_dx = w0_dx * iu_ac + w1_dx * iu_bc;
-                float iv_dx = w0_dx * iv_ac + w1_dx * iv_bc;
-                float iu_dy = w0_dy * iu_ac + w1_dy * iu_bc;
-                float iv_dy = w0_dy * iv_ac + w1_dy * iv_bc;
-                if (proj && !(idiv > 0.0f)) {   /* behind the projection: one texel, no footprint */
+                float inv_rw = 1.0f;
+                if (behind) {
                     ge_tex_divide(1, idiv, ge.tex_w, ge.tex_h, &u, &fv);
-                    iu_dx = iv_dx = iu_dy = iv_dy = 0.0f;
                 } else if (persp) {
-                    float inv_rw = (idiv != 0.0f) ? 1.0f / idiv : 1.0f;
-                    float irw_dx = w0_dx * div_ac + w1_dx * div_bc;
-                    float irw_dy = w0_dy * div_ac + w1_dy * div_bc;
+                    if (idiv != 0.0f) inv_rw = 1.0f / idiv;
                     u = iu * inv_rw; fv = iv * inv_rw;
-                    iu_dx = (iu_dx - u * irw_dx) * inv_rw;
-                    iv_dx = (iv_dx - fv * irw_dx) * inv_rw;
-                    iu_dy = (iu_dy - u * irw_dy) * inv_rw;
-                    iv_dy = (iv_dy - fv * irw_dy) * inv_rw;
                 } else { u = iu; fv = iv; }
+                if (use_footprint && !behind) {
+                    float iu_dx = w0_dx * iu_ac + w1_dx * iu_bc;
+                    float iv_dx = w0_dx * iv_ac + w1_dx * iv_bc;
+                    float iu_dy = w0_dy * iu_ac + w1_dy * iu_bc;
+                    float iv_dy = w0_dy * iv_ac + w1_dy * iv_bc;
+                    if (persp) {
+                        float irw_dx = w0_dx * div_ac + w1_dx * div_bc;
+                        float irw_dy = w0_dy * div_ac + w1_dy * div_bc;
+                        iu_dx = (iu_dx - u * irw_dx) * inv_rw;
+                        iv_dx = (iv_dx - fv * irw_dx) * inv_rw;
+                        iu_dy = (iu_dy - u * irw_dy) * inv_rw;
+                        iv_dy = (iv_dy - fv * irw_dy) * inv_rw;
+                    }
+                    rho2 = tex_footprint_rho2(iu_dx, iv_dx, iu_dy, iv_dy);
+                }
                 if (uvq_on) ge_uvq_at(&uvq, x * 16ll + 8, y * 16ll + 8, &u, &fv);
                 /* Cut towards zero before the sampler rounds down (case 289, ge_shared.h GePlane). */
                 if (!proj) {
                     u = truncf(u * 16.0f) * (1.0f / 16.0f);
                     fv = truncf(fv * 16.0f) * (1.0f / 16.0f);
                 }
-                rho2 = tex_footprint_rho2(iu_dx, iv_dx, iu_dy, iv_dy);
             }
             uint32_t hl = C->highlight;
             if (gouraud && hl_varies) {

@@ -78,6 +78,25 @@ class LiteDialogContractTests(unittest.TestCase):
 
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
 class LiteHostTests(unittest.TestCase):
+    def test_software_ge_is_compiled_for_speed(self) -> None:
+        """Check the last -O for each object without a 3DS toolchain."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("TOOLCHAIN_MISSING: make unavailable")
+        with tempfile.TemporaryDirectory(prefix="nk-lite-flags-") as tmp:
+            root = Path(tmp).as_posix()
+            objects = [f"{root}/lite-3ds/cube/arm/src/rt/{name}.o" for name in ("ge", "sched")]
+            command = [make, "-n", "-f", "mk/lite_3ds.mk", f"BUILD_ROOT={root}",
+                       f"PYTHON={Path(sys.executable).as_posix()}", *objects]
+            builds = [subprocess.run(command + flags, cwd=ROOT, capture_output=True,
+                                     text=True, timeout=180, check=True).stdout
+                      for flags in ([], ["LITE_GE_CFLAGS=-Os"])]
+        for name, level in (("ge", "-O2"), ("sched", "-Os")):
+            line = next(line for line in builds[0].splitlines() if f'-c "src/rt/{name}.c"' in line)
+            self.assertEqual([word for word in line.split() if word.startswith("-O")][-1], level, name)
+        stamps = [re.findall(r"\.lite-compile-[0-9a-f]+", build)[0] for build in builds]
+        self.assertNotEqual(stamps[0], stamps[1])
+
     def test_virtual_pad_latch_ignores_host_pump_order(self) -> None:
         assert CC is not None
         presenter = (ROOT / "src/platform/n3ds/lite_present.c").read_text(encoding="utf-8")
