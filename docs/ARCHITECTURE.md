@@ -281,8 +281,10 @@ These tools run on the development host before the native compiler.
   straight line that runs on past the last word of the section. The first word reached there is an
   entry (`trace_function` in `tools/analyze.py`). Padding (`is_padding_word`: `nop`, `break` or
   erased bytes) that ends a section is no such line unless something reaches it, and padding alone
-  after a section is no code (`runs_on_into_code`). The build of a guest module owns no code outside
-  its named sections but its import stubs, so any other transfer out of them stops by name.
+  after a section is no code (`runs_on_into_code`). The analysis also reports which ends of the code
+  something runs off (`_run_off_ends`), since that decides how a body of such padding ends
+  ([below](#current-execution-contract)). The build of a guest module owns no code outside its named
+  sections but its import stubs, so any other transfer out of them stops by name.
 - **Non-code in an image without relocation evidence:** when the analyzer has no relocation
   evidence for an image (`relocated_words` is `None`), it cannot tell a word that holds a code
   address from any other. That is an overlay or an `ET_EXEC` executable loaded at a fixed address,
@@ -775,8 +777,9 @@ A package build compiles the runtime at `-O2` and generated code at `-O1` for ev
 `-O0/-O0`, and an explicit `RUNTIME_OPT` or `RECOMP_OPT` wins. The level was measured for #1730
 on HST and two other titles: `-O1` ran generated guest code 11-33% faster than `-O0` outside the
 GE, and `-O2` was no faster than `-O1` beyond run-to-run noise while taking up to 3.3 times the
-build CPU time. A body too large for its unit compiles alone at `-O0`
-([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)). A title bundled in the Android APK
+build CPU time. Clang and other option sets, on public code, are in
+[`COMPILER_COMPARISON.md`](COMPILER_COMPARISON.md) (#317). A body too large for its unit compiles
+alone at `-O0` ([packaging](RUNTIME_PACKAGING_ARCHITECTURE.md)). A title bundled in the Android APK
 (`nk_add_title_runtime` in `CMakeLists.txt`) reads the same two levels from `package_cache.py` and
 each unit's fallback from `<game>_recomp_opt.mk`, and compiles generated C with the Makefile's
 `RECOMP_FLAGS`, `-fno-strict-aliasing` included. Both Android title routes compile every object
@@ -897,7 +900,7 @@ still unowned or null once cleared stops by that name. A dispatch entered at a m
 by any other route stays the named `misaligned-control-target` stop.
 
 A guest TAIL transfer (`j`, `jr` on a register other than `$ra`, `jalr $zero`, a non-calling
-branch out of the body, or a fall-through into another entry or off the named code) does not nest
+branch out of the body, or a fall-through into another entry or off the build's code) does not nest
 (#855). The body records the transfer in one runtime slot (`sr_tail_record`) and returns, and
 whoever invoked that body drains it:
 
@@ -1033,13 +1036,24 @@ body's lowest address (#3163): a body entered at the delay slot of a branch or c
 to runs that word once as its entry and then only as the slot (`eslot`, `eslot_likely`,
 `eslot_call`).
 
-A straight line may also run off the end of the named code: past a plain word, a call that
-returns, or a branch not taken. Where code goes on there, the body ends with a TAIL to the next
-word, as a `j` to it does, so it runs on or stops by name, translated and interpreted alike. The
-words after the section are no part of the body, unless a branch of the body goes there: whatever
-they hold, they cannot make it untranslatable. Where no code follows (a data section, or the end of
-the segment), the interpreter stops with `incomplete-executable-span`, but generated code still
-goes on without a message: it returns to its caller, or runs into the body's next block.
+A straight line may also run off the end of the code the build owns: past a plain word, a call that
+returns, or a branch not taken. The body then ends with a TAIL to the next word, as a `j` to it
+does, never with a return to its caller or in its own next block. So the line runs on where the
+build owns code there. Where it owns none (a data section, the end of the segment, or the padding
+before either), the line stops by name: with `incomplete-executable-span`, or with
+`target-not-executable` inside the image of a runtime-placed module and where the next word does
+not touch the build's code, as after a likely branch not taken that ends the section. Translated
+and interpreted code stop alike, but for two shapes. A delay slot in the data behind the section
+runs in translated code, and the interpreter stops at it. Padding of `break` or erased words that
+ends the section is stepped over in translated code, and the interpreter stops at its first word
+with `unsupported-interpreter-form`. The words after the section are no part of the body, unless a
+branch of the body goes there: whatever they hold, they cannot make it untranslatable.
+
+The padding that ends a section can be an entry of its own: the word after the last return, or one
+that a pointer names. As a rule nothing runs it, and then its body has no such exit, so the output
+of a program that runs off nowhere holds none. Where the analysis finds a call, a jump or a line
+that comes to it, it leaves as any other code does. Only a computed jump to padding that nothing
+else reaches still returns to its caller.
 
 **Entry splitting.** A body owns the code it reaches from its entry. Straight-line fall-through and
 `j` into another entry already leave through TAIL transfers, but a conditional branch, taken or not

@@ -41,9 +41,9 @@ from analyze import (
     analyze, Elf, in_ranges, exec_ranges, import_stub_placement, resolve_extra_spans, span_index,
     canonical_cfg_gate, canonical_cfg_json, canonical_cfg_report,
     check_code_overlay, code_overlay_elf, code_overlay_layout, data_section_words,
-    is_code_overlay, is_fixed_overlay, static_coverage, branch_kind, BRANCH_UNCOND,
-    is_cond_branch, is_jal_pc_read, is_padding_word, leaves_named_code, merge_spans,
-    reserved_encoding, runs_on_into_code, seeds_in_analysis, spans_without, _gpr_writes,
+    ends_in_padding, is_code_overlay, is_fixed_overlay, static_coverage, branch_kind,
+    BRANCH_UNCOND, is_cond_branch, is_jal_pc_read, leaves_named_code, merge_spans,
+    reserved_encoding, seeds_in_analysis, spans_without, _gpr_writes,
 )
 from codegen_hst_stubs import HST_CUSTOM_STUBS
 from host_stubs import HST_SIMPLE_STUBS
@@ -585,13 +585,15 @@ class AddressSpace:
     modules that share link addresses coexist.
     """
 
-    def __init__(self, base_symbol=None, prefix=None, relocations=None, patched=None):
+    def __init__(self, base_symbol=None, prefix=None, relocations=None, patched=None, run_off=()):
         self.base_symbol = base_symbol
         self.prefix = prefix
         self.relocations = relocations
         # Variable-import reference sites, {address: kind}: words the runtime linker
         # patches with an exported variable's address (variable_import_sites).
         self.patched = dict(patched or {})
+        # The ends of the image's code that something runs off (analyze's report["run_off"]).
+        self.run_off = run_off
 
     @property
     def runtime_module(self):
@@ -5061,9 +5063,16 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
     # the data its target reads through $ra, translated as code before #3585.
     #
     # A straight line may also run off the end of the code the build owns, past a plain word,
-    # a call or a branch not taken. Where code goes on there (runs_on_into_code), the body
-    # leaves for it as a `j` there would: a TAIL that runs it or stops by name, never a return
-    # to the caller.
+    # a call or a branch not taken. Whatever follows (code that no section names, data, the end
+    # of the segment), the body leaves for the next word as a `j` there would: a TAIL that runs
+    # it or stops by name, never a return to the caller or the body's next block.
+    #
+    # The padding that ends a section can be an entry of its own: the word after the last return,
+    # or one that a pointer names. Its body leaves only where the analysis found something that
+    # runs it; elsewhere it falls off its end, so a program that runs off nowhere has no exit.
+    # The words that entries share (region) are never such a body: a transfer leads there.
+    idle = (region is None and ends_in_padding(elf, start, ranges)
+            and ranges.end_of(start) not in ADDRESS_SPACE.run_off)
     continuations = {}
     # Delay slots of transfers that never fall through (j, jr, jalr $zero, `b`). A
     # branch may also land on such a slot: on that path the slot is an ordinary
@@ -5239,12 +5248,7 @@ def _walk_body(elf, start, ranges, known, resume_owners, dispatch_boundaries,
                 break
             pc = next_pc
         else:  # no transfer ended the line
-            # A body of padding alone is what ends a section: no function runs on there, and the
-            # analysis takes it for no evidence of code (_section_end_padding). A shared region is
-            # never the whole body: a branch or a jump of each head leads there.
-            if (owner is not None and not in_ranges(pc, ranges) and runs_on_into_code(elf, pc)
-                    and (region is not None
-                         or not all(is_padding_word(read32(elf, addr) or 0) for addr in insns))):
+            if owner is not None and not idle and not in_ranges(pc, ranges):
                 leave_body(owner, pc)
     for owner, next_pc in section_ends:
         # The entry after the section keeps its words to itself: they may be no code, where the
@@ -6343,7 +6347,7 @@ def _emit_control_transfer(ctx, out, consumed, addr, w):
 
 def continuation_is_dispatched(target, known, resume_owners, dispatch_boundaries):
     """Whether a continuation of a body has no native body to go on in: an omitted or withdrawn
-    address, or code outside the build's spans that no entry owns (_walk_body)."""
+    address, or a word outside the build's spans that no entry owns (_walk_body)."""
     return bool(dispatch_boundaries and target in dispatch_boundaries) or (
         target not in known and target not in resume_owners)
 
@@ -7299,7 +7303,7 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
     is_stub = import_stub_test(elf, impmap)
 
     space = AddressSpace(base_symbol=module.base_symbol, prefix=module.prefix,
-                         relocations=relocations, patched=var_sites)
+                         relocations=relocations, patched=var_sites, run_off=discovery.get("run_off", ()))
     regions = _Regions()
     translated_words = set()
     walked_words = set()  # the body walk of every function, translated or not
@@ -9289,7 +9293,7 @@ def _translate(argv):
     except ImportTableError as e:
         sys.stderr.write(f"codegen: {format_boundary(e)}\n")
         return 1
-    ADDRESS_SPACE = AddressSpace(patched=main_var_sites)
+    ADDRESS_SPACE = AddressSpace(patched=main_var_sites, run_off=seed_args["report"].get("run_off", ()))
     is_stub = import_stub_test(elf, impmap)
     # The executable's entries are the analysis's; a stub outside its ranges is only named.
     outside, _spans, homeless = import_stub_placement(elf, impmap, ranges)
@@ -9452,6 +9456,7 @@ def _translate(argv):
         except ImportTableError as exc:
             sys.stderr.write(f"codegen: {format_boundary(exc, extra_elf_path)}\n")
             return 1
+        extra_run_off = extra_report.get("run_off", ())
         extra_known = set(extra_analyzed)
         spans = span_index(extra_ranges)
         extra_known = set(a for a in extra_known if in_ranges(a, spans))
@@ -9504,7 +9509,7 @@ def _translate(argv):
 
         # A module at a fixed base reads its own variable-import sites from memory.
         main_space = ADDRESS_SPACE
-        ADDRESS_SPACE = AddressSpace(patched=extra_var_sites)
+        ADDRESS_SPACE = AddressSpace(patched=extra_var_sites, run_off=extra_run_off)
         extra_walked = set(extra_known)
         for a in sorted(extra_known):
             if is_extra_stub(a):

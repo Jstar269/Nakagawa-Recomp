@@ -414,8 +414,10 @@ LINK_MAP_ARG = $(if $(strip $(LINK_MAP)),$(LINK_MAP_VALUE),)
 # (Linux loader). The two are NOT interchangeable, so the name is chosen per platform rather
 # than unified to one.
 # Detect Clang once so Windows COFF reproducibility and the generated-code
-# GCC-only flag share one compiler check (#317).
-RECOMP_CC_IS_CLANG := $(findstring clang version,$(shell "$(CC)" --version 2>&1))
+# GCC-only flag share one compiler check (#317). $(CC) stands here as in every
+# recipe, unquoted, so a launcher in front of it (CC="ccache clang") passes the
+# question on to the compiler.
+RECOMP_CC_IS_CLANG := $(findstring clang version,$(shell $(CC) --version 2>&1))
 
 ifeq ($(NK_TARGET_OS),windows)
 VULKAN_LIB_NAME := -lvulkan-1
