@@ -660,7 +660,6 @@ TREE_READER_HOSTED_ONLY: dict[str, str] = {
     "tools.test_cpu_lle": "rglobs src/**/*.c for a few of its tests; 12 s hosted",
     "tools.test_domain_mode": "rglobs src and tests for one of its tests; 6.4 s hosted",
     "tools.test_enhancement_package": "globs src/rt/*.c for a few of its tests; 8.5 s hosted",
-    "tools.test_lite_3ds": "globs src/rt/*.c for one of its tests; 0.5 s hosted",
     "tools.test_native_driver_hardening": (
         "globs src/rt/*.[ch] in its TestRuntimeSetjmp class (in TREE_READER_TESTS); the rest compiles and runs "
         "the native driver (~29 s locally); 3.5 s hosted"),
