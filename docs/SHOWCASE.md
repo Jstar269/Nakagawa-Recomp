@@ -53,6 +53,12 @@ it **Showcase demo**. Games you add yourself keep using your own library
 and its package folder. The launcher still gives the runtime a writable Memory Stick folder in your user data, so the
 bundled demo folder stays read-only while saving works.
 
+Choose a copy of a bundled demo and its page opens. Drop several images and the player counts
+copies of bundled demos as already in your library. The player checks the whole image by SHA-1.
+A different image with the same disc ID gets its own card. If you added a demo in v0.1.0,
+the player shows its history on the demo card and keeps your library file intact.
+Without the bundled image and a working package, you can add and build your copy like any other game.
+
 ## Smoke evidence and limits
 
 `mingw32-make showcase-smoke` starts each package with a scripted controller press and a time limit on the process.

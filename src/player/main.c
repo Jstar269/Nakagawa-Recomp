@@ -237,6 +237,7 @@ static void player_take_picked_disc_from(PlayerApp *app, const char *selected_pa
             }
             return;
         }
+        if (player_app_open_showcase_image(app, &app->inspecting_game)) return;
         player_app_build_compatibility_preflight(app, res.success,
                                                   res.param_sfo_parsed,
                                                   &res.executables);
@@ -11545,11 +11546,20 @@ static int player_load_library(PlayerRun *run) {
                         profile_error[0] ? profile_error : "unspecified profile error");
                 return 4;
             }
-            player_app_build_compatibility_preflight(app, res.success,
-                                                      res.param_sfo_parsed,
-                                                      &res.executables);
-            /* is_prepared intentionally NOT set: no preparation has run in this
-             * build; the entry keeps the inspection-reported status. */
+            bool demo = player_app_open_showcase_image(app, &app->inspecting_game);
+            if (demo && run->stage_only) {
+                const GameRecord *game = &app->inspecting_game;
+                if (!player_app_game_has_runtime(app, game)) {
+                    printf("[PLAYER] STAGING_RESULT status=FAIL disc_id=%s\n", game->disc_id);
+                    return 4;
+                }
+                printf("[PLAYER] STAGED_ROOT %s\n", game->prepared_root);
+                printf("[PLAYER] STAGING_RESULT status=PASS disc_id=%s reused=1 runtime=ready\n",
+                       game->disc_id);
+                return run->prepare ? player_prepare_build(app) : 0;
+            }
+            if (!demo) player_app_build_compatibility_preflight(
+                app, res.success, res.param_sfo_parsed, &res.executables);
 
             if (run->stage_only && !res.is_supported) {
                 /* The inspection above has already written the disc's experimental
@@ -11565,7 +11575,7 @@ static int player_load_library(PlayerRun *run) {
                 return 3;
             }
 
-            if (res.is_supported && run->stage_initial_iso) {
+            if (!demo && res.is_supported && run->stage_initial_iso) {
                 /* --stage enters the same wizard state used by the file picker,
                    while --stage-only runs the same staging transaction
                    synchronously for the command line and CI. */
@@ -11593,9 +11603,9 @@ static int player_load_library(PlayerRun *run) {
             bool should_store = res.is_supported || app->inspecting_game.is_experimental;
             bool add_before_launch = should_store && run->launch_now &&
                                      !app->inspecting_game.is_experimental;
-            int staging_exit = add_before_launch ? player_stage_for_launch_now(app) : 0;
+            int staging_exit = add_before_launch && !demo ? player_stage_for_launch_now(app) : 0;
             bool stored = add_before_launch && staging_exit == 0 &&
-                          player_app_add_game(app, &app->inspecting_game);
+                          (demo || player_app_add_game(app, &app->inspecting_game));
 
             if (run->launch_now && app->inspecting_game.is_experimental) {
                 const char *message =
@@ -11622,7 +11632,7 @@ static int player_load_library(PlayerRun *run) {
                 if (app->launch_headless) return 2;
                 player_app_set_library_write_error(app);
             } else if (should_store) {
-                player_app_set_view(app, app->inspecting_game.is_experimental
+                if (!demo) player_app_set_view(app, app->inspecting_game.is_experimental
                     ? VIEW_EXPERIMENTAL_TITLE : VIEW_SUPPORTED_TITLE);
                 if (stored) {
                     printf("[PLAYER] Launching %s now...\n", app->inspecting_game.disc_id);
@@ -11693,7 +11703,10 @@ static int player_load_library(PlayerRun *run) {
 
     /* Entries at or after this index were not loaded from library.json: they are
        the bundled demo samples (or prepared showcase demos) added below. */
-    run->user_library_count = app->library.count;
+    run->user_library_count = app->game_count;
+    while (run->user_library_count &&
+           player_game_is_showcase(&app->games[run->user_library_count - 1]))
+        run->user_library_count--;
     if (run->populate_sample) {
         player_app_populate_sample_games(app);
     }
@@ -12047,7 +12060,7 @@ static int player_command_line_launch(PlayerRun *run) {
        while the parent waits for its real exit status. A test can set
        SR_BOOT_EVENT_FILE to receive the child's window/first-frame milestones. */
     if (run->launch_index_requested) {
-        if (app->library.count == 0 && !run->populate_sample) {
+        if (run->user_library_count == 0 && !run->populate_sample) {
             fprintf(stderr, "[PLAYER] --launch-index=%d: your library is empty, so there is "
                     "nothing to launch. Add a game first, or pass --demo to launch the "
                     "bundled SAMPLE demo entries.\n", run->launch_index);

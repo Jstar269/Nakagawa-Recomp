@@ -6449,6 +6449,8 @@ static const PlayerUiCompatibilityRecord *player_ui_compatibility_record(const G
     for (size_t i = 0u;
          i < sizeof(s_compatibility_records) / sizeof(s_compatibility_records[0]);
          ++i) {
+        if (!player_game_is_showcase(game) &&
+            strncmp(s_compatibility_records[i].key, "showcase-", 9) == 0) continue;
         if ((game->title_id[0] != '\0' &&
              strcmp(game->title_id, s_compatibility_records[i].key) == 0) ||
             (game->disc_id[0] != '\0' &&
@@ -6536,7 +6538,7 @@ static bool player_ui_unrecorded_experimental(const GameRecord *game) {
 
 /* The project's own showcase demos carry project-drawn pictures. */
 static unsigned player_ui_art_kind(const GameRecord *game) {
-    if (game == NULL) return NK_UI_ART_NONE;
+    if (!player_game_is_showcase(game)) return NK_UI_ART_NONE;
     if (strcmp(game->title_id, "showcase-scene-v1") == 0) return NK_UI_ART_SHOWCASE_SCENE;
     if (strcmp(game->title_id, "showcase-breakout-v1") == 0) return NK_UI_ART_SHOWCASE_BREAKOUT;
     return NK_UI_ART_NONE;

@@ -12379,6 +12379,116 @@ static void test_android_demo_packages_use_the_desktop_discovery(void) {
     printf("[PLAYER_STATE_TEST] a launcher-only APK lists no demo and raises no error PASS\n");
 }
 
+/* #6209, docs/SHOWCASE.md: only the image shipped with a working package is a demo.
+   The two synthetic ISOs share a disc ID, size and executable. */
+static void test_showcase_disc_in_library(void) {
+    const NkTitleEntry *title = NULL;
+    for (int i = 0; i < nk_title_catalog_count; i++)
+        if (!strcmp(nk_title_catalog_entries[i].id, "showcase-breakout-v1"))
+            title = &nk_title_catalog_entries[i];
+    assert(title);
+    char base[NK_MAX_PATH - 64], package[NK_MAX_PATH], path[NK_MAX_PATH], library[NK_MAX_PATH];
+    write_android_demo_fixture("library", title, base, sizeof(base), package, sizeof(package));
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    snprintf(library, sizeof(library), "%slibrary.json", base);
+    assert(nk_library_load(&app->library, library) == NK_OK);
+    player_app_set_runtime_root(app, base);
+    snprintf(path, sizeof(path), "%sdemos/images/%s.iso", base, title->primary_disc_id);
+    write_player_package_preflight_iso(path, title->primary_disc_id, "Demo", false);
+    assert(player_app_discover_showcase(app, base));
+    GameRecord copy;
+    seed_entry(&copy, title->primary_disc_id, "Demo");
+    strcpy(copy.title_id, title->id);
+    strcpy(copy.selected_executable, "EBOOT.BIN");
+    copy.iso_size_bytes = app->games[0].iso_size_bytes;
+    snprintf(copy.iso_path, sizeof(copy.iso_path), "%scopy.iso", base);
+    write_player_package_preflight_iso(copy.iso_path, copy.disc_id, "Demo", false);
+    GameRecord own = copy;
+    snprintf(own.iso_path, sizeof(own.iso_path), "%sown.iso", base);
+    write_player_package_preflight_iso(own.iso_path, own.disc_id, "Mine", false);
+
+    /* A renamed copy from the picker or setup opens the installed card. */
+    app->settings.build_when_added = true;
+    NkHostKind host = nk_platform_host_kind();
+    for (int phone = 0; phone <= 1; phone++) {
+        nk_platform_test_set_host_kind(phone ? NK_HOST_ANDROID : host);
+        app->inspecting_game = copy;
+        app->active_view = phone ? VIEW_SETUP_WIZARD : VIEW_SUPPORTED_TITLE;
+        app->open_added_title = false;
+        assert(player_app_add_inspected_game(app));
+        assert(app->library.count == 0 && app->game_count == 1 && !app->added_game_count);
+        assert(app->open_added_title && player_app_resolve_game(app, &app->added_title) == 0);
+        assert(player_game_is_showcase(&app->games[0]) && !app->disc_check.count);
+    }
+    nk_platform_test_set_host_kind(host);
+    player_app_drop_begin(app);
+    player_app_drop_add(app, copy.iso_path);
+    player_app_drop_add(app, own.iso_path);
+    assert(player_app_drop_finish(app));
+    assert(app->drop_count == 1 && !strcmp(app->drop_paths[0], own.iso_path));
+    assert(strstr(app->drop_notice, "1 already") && !app->drop_skipped);
+
+    /* v0.1.0 skipped hashing these records. Keep the old history across a reload. */
+    strcpy(copy.last_played, "2026-12-20 12:00");
+    assert(nk_library_add_fresh(&app->library, &copy) == NK_OK);
+    assert(nk_library_add_fresh(&app->library, &own) == NK_OK);
+    assert(nk_library_save(&app->library, library) == NK_OK);
+    assert(nk_library_load(&app->library, library) == NK_OK);
+    assert(player_app_discover_showcase(app, base));
+    player_app_sync_library(app);
+    assert(app->game_count == 2 && !strcmp(app->games[0].iso_path, own.iso_path));
+    const GameRecord *demo = &app->games[1];
+    assert(player_game_is_showcase(demo) && !strcmp(demo->last_played, copy.last_played));
+    assert(player_app_game_has_runtime(app, demo) && player_app_removal_blocker(app, 1));
+    assert(!player_game_same_package(demo, &own));
+    player_app_runtime_package_cache_store(app, 1, demo, false, NULL, NK_RUNTIME_PACKAGE_OK, true, 1);
+    assert(!player_app_cached_game_has_runtime(app, &own));
+    app->build_session.is_building = true;
+    strcpy(app->build_session.disc_id, own.disc_id);
+    assert(player_app_game_build_running(app, &own) && !player_app_game_build_running(app, demo));
+    app->build_session.is_building = false;
+    app->outdated.count = 1;
+    strcpy(app->outdated.titles[0].disc_id, own.disc_id);
+    assert(player_app_game_is_outdated(app, &own) && !player_app_game_is_outdated(app, demo));
+    app->outdated.count = 0;
+    assert(!player_game_is_showcase(&app->games[0]) && player_app_android_file_can_replace(app, 0));
+    assert(!player_app_removal_blocker(app, 0) && player_app_remove_game(app, 0));
+    assert(app->game_count == 1 && player_app_game_has_runtime(app, &app->games[0]));
+    assert(player_app_add_game(app, &own) && app->game_count == 2 && app->disc_check.count);
+    assert(!strcmp(player_app_package_root(app, &app->games[0]), base));
+
+    /* Without the demos folder, the very same copy uses its own checked build. */
+    snprintf(path, sizeof(path), "%sdemos", base);
+    assert(nk_platform_remove_tree(path, NULL));
+    assert(!player_app_discover_showcase(app, base));
+    assert(app->game_count == 2 && !strcmp(app->games[0].last_played, copy.last_played));
+    app->inspecting_game = copy;
+    assert(player_app_add_inspected_game(app));
+    int index = player_app_find_added_game(app, &copy);
+    assert(index >= 0 && !player_game_is_showcase(&app->games[index]));
+    assert(!player_app_removal_blocker(app, index));
+    assert(player_app_build_package_preflight(app, index, true));
+    unsigned char elf[88];
+    char hash[65], media[256], exe[128];
+    build_synthetic_mips_elf(elf);
+    fixture_sha_bytes(elf, sizeof(elf), hash);
+    snprintf(media, sizeof(media),
+             "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\",\"sha256\":\"%s\"},\"modules\":[]}", hash);
+    snprintf(exe, sizeof(exe), "%s.exe", title->id);
+    write_runtime_package_fixture_with_source_media(base, copy.disc_id, title->id,
+        SR_CPUSTATE_ABI_VERSION, exe, hash, NULL, media);
+    assert(player_app_game_has_runtime(app, &app->games[index]));
+    NkLaunchSession *session = calloc(1, sizeof(*session));
+    assert(session && nk_launch_prepare_session(session, &app->games[index],
+        player_app_package_root(app, &app->games[index])) == NK_OK);
+    assert(session->package_launch && !session->showcase_package);
+    free(session);
+    free(app);
+    assert(nk_platform_remove_tree(base, NULL));
+    puts("[PLAYER_STATE_TEST] #6209 showcase disc in library PASS");
+}
+
 /* #1277: the main loop asks for the build outcome every frame. A failure card
    and a cancel's return to the Library are shown once per build session, so
    the card can be dismissed and the Library left. */
@@ -33233,7 +33343,9 @@ static void test_remove_from_library_deletes_what_nakagawa_built(void) {
     /* A showcase demo and a disc ID that is not a plain folder name are
        refused before anything is planned. */
     snprintf(app->games[0].title_id, sizeof(app->games[0].title_id), "showcase-scene");
+    app->games[0].is_showcase_package = true;
     assert(!player_app_plan_game_removal(app, 0, &plan));
+    app->games[0].is_showcase_package = false;
     app->games[0].title_id[0] = '\0';
     snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "..");
     assert(player_app_removal_blocker(app, 0) != NULL);
@@ -61217,6 +61329,12 @@ static int run_player_state_test(int argc, char **argv) {
     package_builder_msys_default_prefix = NULL;
 #endif
     nk_ps_set_env("MSYS_PATH", NULL);
+    if (argc == 2 && strcmp(argv[1], "--showcase") == 0) {
+        native_test_create_root("showcase");
+        native_test_isolate_user_data_roots();
+        test_showcase_disc_in_library();
+        return focused_run_status();
+    }
     if (argc == 2 && strcmp(argv[1], "--online-review") == 0) {
         native_test_create_root("online-review");
         native_test_isolate_user_data_roots();
@@ -61882,6 +62000,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_windows_block_cards_name_the_block();
     test_skipped_showcase_logs_its_reason();
     test_android_demo_packages_use_the_desktop_discovery();
+    test_showcase_disc_in_library();
     test_android_inbox_copy();
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
     test_android_exported_file_gets_past_unusable_folders();
@@ -62029,6 +62148,7 @@ static int run_player_state_test(int argc, char **argv) {
              "TEST00007");
     snprintf(app->showcase_games[0].title_id, sizeof(app->showcase_games[0].title_id),
              "showcase-scene-v1");
+    app->showcase_games[0].is_showcase_package = true;
     app->showcase_count = 1;
     player_app_sync_library(app);
     assert(app->game_count == 4 && app->library.count == 3);
