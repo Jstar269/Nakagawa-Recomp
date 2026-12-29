@@ -191,9 +191,9 @@ def _write_rgba_png(path: Path, width: int, height: int, rgba: bytes) -> None:
 
 
 def _build_vram_decoder(temp_dir: Path) -> Path:
-    compiler = shutil.which("gcc")
+    compiler = shutil.which("gcc") or (shutil.which("clang") if sys.platform == "darwin" else None)
     if compiler is None:
-        raise ValueError("vram decoder requires GCC on PATH (UCRT64 GCC on Windows)")
+        raise ValueError("vram decoder requires GCC on PATH (UCRT64 GCC on Windows, clang/gcc on macOS)")
     sources = [ROOT / "src" / "rt" / "ge.c", ROOT / "src" / "rt" / "ge_vram_cli.c"]
     executable = temp_dir / ("ge-vram-decoder.exe" if os.name == "nt" else "ge-vram-decoder")
     command = [
@@ -2218,7 +2218,11 @@ def _android_sdl3_from_apk(apk: Path, user_root: Path) -> Path:
 
 # Where a Linux or macOS distribution puts SDL3's development headers.
 _SYSTEM_INCLUDE_DIRS: tuple[Path, ...] = (
-    () if os.name == "nt" else (Path("/usr/local/include"), Path("/usr/include"))
+    ()
+    if os.name == "nt"
+    else (Path("/opt/homebrew/include"), Path("/usr/local/include"), Path("/usr/include"))
+    if sys.platform == "darwin"
+    else (Path("/usr/local/include"), Path("/usr/include"))
 )
 
 
@@ -2941,7 +2945,12 @@ def _current_package_cache_key(
         analyzer_sha256=package_cache.analyzer_sources_sha256(ROOT),
         codegen_sha256=package_cache.sha256_file(ROOT / "tools" / "codegen.py"),
         compiler=package_cache.compiler_identity(
-            environment.get("CC", "gcc"), repository_root=ROOT, environment=environment
+            environment.get(
+                "CC",
+                ("gcc" if shutil.which("gcc") else "clang") if sys.platform == "darwin" else "gcc",
+            ),
+            repository_root=ROOT,
+            environment=environment,
         ),
         target=package_cache.compiler_target(environment, repository_root=ROOT),
         runtime_source_digest=package_cache.source_tree_digest(ROOT),
@@ -5708,12 +5717,8 @@ def _run_n3ds_export(st: Any) -> int:
     title_manifest.write_text_if_changed(title_file, title_manifest.canonical_json(manifest) + "\n")
 
     environment = n3ds_export.child_environment(toolchain, build_environment)
-    make_name = "mingw32-make" if _windows_host() else "make"
     # The project's own make, looked up before devkitPro's tools go on the child's path.
-    make = shutil.which(make_name, path=build_environment.get("PATH"))
-    if make is None:
-        raise title_codegen_plan.PackageRouteError(
-            "PACKAGE_TOOLCHAIN_MISSING", f"{make_name} is not available on PATH")
+    make = title_codegen_plan.find_make(path=build_environment.get("PATH"))
     plan = title_codegen_plan.package_build_plan(
         cpu_count=os.process_cpu_count(),
         available_bytes=title_codegen_plan.available_physical_memory(),
