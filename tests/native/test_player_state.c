@@ -36486,8 +36486,9 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
     assert(error[0] == '\0' && stick_test_zip_text(first, save, "100 hours"));
     assert(stick_test_zip_count(first, boot) == 0u && stick_test_zip_count(first, world) == 0u);
 #if !defined(_WIN32) && !defined(_WIN64)
-    assert(stick_test_zip_count(first, "PSP/GAME/COOL/PART") == 4u &&
-           stick_test_zip_count(first, "PSP/GAME/COOL/PART0.BIN") == 0u);
+    if (player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK)
+        assert(stick_test_zip_count(first, "PSP/GAME/COOL/PART") == 4u &&
+               stick_test_zip_count(first, "PSP/GAME/COOL/PART0.BIN") == 0u);
 #endif
 
     /* The first session overwrites both, and Restore brings both back. */
@@ -36564,7 +36565,15 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
         player_saves_test_fail_removes_from(0u);
         player_saves_test_stop_at_rename(0u);
         app->saves_watch = NULL;
-        if (result == PLAYER_SAVES_DONE) break;
+        if (result == PLAYER_SAVES_DONE) {
+            /* All of them are back, and only the empty copy is left. */
+            PlayerApp *next = (PlayerApp *)calloc(1u, sizeof(*next));
+            assert(next);
+            player_app_init(next);
+            assert(strstr(next->library_notice, "only some of them are back") == NULL);
+            free(next);
+            break;
+        }
         for (unsigned start = 0u; start < 2u; ++start) {
             PlayerApp *next = (PlayerApp *)calloc(1u, sizeof(*next));
             assert(next);
@@ -36680,7 +36689,7 @@ static void test_homebrew_saves_that_came_with_the_program(void) {
         homebrew_big_file(source, "WORLD.BIN", 1u, HOMEBREW_BIG);
 #if !defined(_WIN32) && !defined(_WIN64)
         /* Five that are small enough, and one too many for all of them together. */
-        for (unsigned i = 0u; i < 5u; ++i) {
+        for (unsigned i = 0u; !own && i < 5u; ++i) {
             char name[24];
             snprintf(name, sizeof(name), "PART%u.BIN", i);
             homebrew_big_file(source, name, 1u, HOMEBREW_BIG - 1u - (i ? 16384u : 0u));
@@ -36692,6 +36701,12 @@ static void test_homebrew_saves_that_came_with_the_program(void) {
             stick_test_file(source, name, name);
         }
         homebrew_stick_version(app, source, titles[own], program, iso, key);
+        /* Before the first start nothing of the program is on the stick. Back up saves knows the save. */
+        assert(player_app_back_up_saves(app, player_app_find_game_by_disc_id(app, key), "20261229-090000",
+                                        PLAYER_SAVE_BACKUP_MANUAL, folder, sizeof(folder), error,
+                                        sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(error[0] == '\0' && stick_test_zip_text(folder, "PSP/GAME/COOL/SAVE.DAT", "100 hours"));
+        assert(stick_test_zip_count(folder, "PSP/GAME/COOL/EBOOT.PBP") == 0u);
         if (own) {
             assert(player_app_saves_place(NULL) == PLAYER_SAVES_OLD_FOLDER &&
                    player_app_save_folder(&app->games[player_app_find_game_by_disc_id(app, key)], folder,
@@ -59262,6 +59277,7 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     {
         static const char *const save = "PSP/GAME/AUTOCOOL/SAVE.DAT";
         static const char *const config = "PSP/GAME/AUTOCOOL/CONFIG.INI";
+        static const char *const came = "PSP/GAME/AUTOCOOL/CAME.DAT";
         char source_folder[NK_MAX_PATH * 2], hb_iso[NK_MAX_PATH], key[NK_MAX_DISC_ID_LEN];
         char title_id[64], executable[96], sha[65];
         uint8_t program[128], digest[32];
@@ -59277,6 +59293,7 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
         stick_test_path(source_folder, sizeof(source_folder), scratch, "picked/AUTOCOOL");
         stick_test_file(source_folder, "levels/ONE.BIN", "level one");
         stick_test_file(source_folder, "CONFIG.INI", "volume=5");
+        stick_test_file(source_folder, "CAME.DAT", "100 hours");
         homebrew_stick_version(app, source_folder, "Auto cool", program, hb_iso, key);
         snprintf(title_id, sizeof(title_id), "experimental-%s", key);
         for (char *c = title_id; *c; ++c) *c = (char)tolower((unsigned char)*c);
@@ -59290,21 +59307,32 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
                                                         SR_CPUSTATE_ABI_VERSION, executable, sha, self,
                                                         source);
         assert(player_app_save_backup_folder(&app->games[cool], backups, sizeof(backups)));
-        saves_test_launch_game(app, cool, paths.stick);
+        /* The first start puts the program's folder on the stick. The save that came with it is backed up
+           before that, as the first session may overwrite it. */
+        assert(stick_test_missing(paths.stick, "PSP/GAME/AUTOCOOL"));
         saves_test_launch_game(app, cool, paths.stick);
         assert(stick_test_has_text(paths.stick, config, "volume=5"));
         assert(!app->save_backup_failed);
-        assert(player_app_list_save_backups(app, cool, list, 4, NULL) == 0u);
+        assert(player_app_list_save_backups(app, cool, list, 4, NULL) == 1u);
+        assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH &&
+               stick_test_zip_text(list[0].path, came, "100 hours"));
+        saves_test_launch_game(app, cool, paths.stick); /* the same files, on the stick now */
+        assert(player_app_list_save_backups(app, cool, list, 4, NULL) == 1u);
+        stick_test_file(paths.stick, came, "new game");
+        assert(player_app_restore_saves(app, cool, list[0].path, "20260101-000004", kept, sizeof(kept),
+                                        error, sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(error[0] == '\0' && stick_test_has_text(paths.stick, came, "100 hours"));
 
         stick_test_file(paths.stick, save, "slot 1");
         stick_test_file(paths.stick, config, "volume=7");
         saves_test_launch_game(app, cool, paths.stick);
         saves_test_launch_game(app, cool, paths.stick); /* nothing changed: no other backup */
         assert(!app->save_backup_failed);
-        assert(player_app_list_save_backups(app, cool, list, 4, NULL) == 1u);
+        assert(player_app_list_save_backups(app, cool, list, 4, NULL) == 3u); /* one is Restore's */
         assert(stick_test_zip_text(list[0].path, save, "slot 1") &&
                stick_test_zip_text(list[0].path, config, "volume=7"));
-        assert(stick_test_zip_count(list[0].path, "PSP/GAME/AUTOCOOL") == 3u);
+        /* Two folders and four files: those two, and the level and the save that came along. */
+        assert(stick_test_zip_count(list[0].path, "PSP/GAME/AUTOCOOL") == 6u);
 
         stick_test_file(paths.stick, save, "slot 2");
         assert(player_app_restore_saves(app, cool, list[0].path, "20260101-000005", kept, sizeof(kept),
@@ -59318,10 +59346,11 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
         cool = saves_test_homebrew_game(app, key, title_id);
         saves_test_launch_game(app, cool, paths.stick);
         assert(!app->save_backup_failed);
-        assert(player_app_list_save_backups(app, cool, list, 4, NULL) == 3u); /* one is Restore's */
+        size_t total = 0u;
+        assert(player_app_list_save_backups(app, cool, list, 4, &total) == 4u && total == 5u);
         assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH);
         assert(stick_test_zip_text(list[0].path, save, "slot 1") &&
-               stick_test_zip_count(list[0].path, "PSP/GAME/AUTOCOOL") == 3u);
+               stick_test_zip_count(list[0].path, "PSP/GAME/AUTOCOOL/SAVE.DAT") == 1u);
         stick_test_file(paths.stick, save, "slot 2");
         assert(player_app_restore_saves(app, cool, list[0].path, "20260101-000006", kept, sizeof(kept),
                                         error, sizeof(error)) == PLAYER_SAVES_DONE);

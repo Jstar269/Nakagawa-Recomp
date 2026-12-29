@@ -609,7 +609,8 @@ A homebrew program keeps its saves among its own files, in its folder in `PSP/GA
 files from the copy it made when you added the program, so this backup and **Back up saves** hold what the
 program wrote or changed there; when that is too big for one, the library says that the automatic backup
 failed. A save that already was in the folder when you added the program looks like one of its own files, so
-the small ones go along: files of up to 2 MB, and 8 MB of them together, the smallest first. **Restore** puts
+the small ones go along: files of up to 2 MB, and 8 MB of them together, the smallest first. That holds for
+the backup before its first start too, when nothing of the program is on the Memory Stick yet. **Restore** puts
 each file back that is different now. One of the program's own files that is too big for the backup, and that
 the program changed after it, comes from Nakagawa's copy. A file that the program made after the backup stays.
 If the program was changed or removed after the backup, or one of its files has no place in the folder any

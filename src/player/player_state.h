@@ -2734,7 +2734,8 @@ typedef enum {
  *     program's own folder both hold what it wrote and its small own files, a save that came with
  *     the folder among them (nk_pbp_homebrew_written), and the archive's comment says so with the
  *     version of the program; where that can't be told, and before a removal, a restore or an added
- *     save, the folder is one unit.
+ *     save, the folder is one unit. Before the first start, when nothing of the program is on the
+ *     stick, both take those small files from its import.
  *   - Restore writes back the archive's units (an old whole-folder backup is stick-relative
  *     too), one at a time through a staged copy outside the stick, and records them as the
  *     game's in its claims record when no other rule gives them to it. A unit it replaces moves
