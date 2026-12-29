@@ -1568,6 +1568,23 @@ HTTPS client (`HttpsGet`), each only once the player chooses it or turned it on
 ([#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102)). Vibration and Wi-Fi multicast, which #5103 also
 names, are not declared: nothing uses them yet, and vibration belongs with a rumble feature, which no platform has.
 
+### Updates on a phone (Experimental)
+
+To test [#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102), use an ARM64 phone with an older
+release that has this updater and both update keys. Note the version, library, saves and a setting first.
+
+1. Leave **Check at start** off. In **Settings > Updates**, choose **Check for updates**. Expect the latest
+   full release on GitHub, with no APK download or install prompt.
+2. On a metered connection, choose **Download**, then **Cancel**. No file should arrive. Choose **Download**
+   again and confirm. Look for the signed checksum match and the Experimental label.
+3. Choose **Install**. The APK must have the same app ID and signing certificate as this copy. A release
+   cannot update a debug copy signed with another key. Never uninstall to get past a refusal.
+4. With **Install unknown apps** off for Nakagawa, leave it off and go back. The old version should still
+   run. To try again, choose **Install**, allow this source, return and choose **Install** again.
+   If Android closed the app, reopen it and repeat Check and Download.
+5. Cancel Android's prompt. Expect **Install** again without a new download. Choose it and confirm on
+   Android's prompt. Reopen Nakagawa and check the new version, library, saves and setting.
+
 ## What the device and the stores read
 
 `tools.test_android_build.AndroidDeviceFacingResourceTests` checks each of these.

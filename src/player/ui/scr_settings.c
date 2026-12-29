@@ -1033,6 +1033,11 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                              text_width);
         switch (step) {
             case PLAYER_UI_UPDATE_AVAILABLE:
+                if (device && !asks && model->update_error_message && model->update_error_message[0]) {
+                    settings_update_text(ui, SET_ID_TEXT + 0xD2u, model->update_error_message,
+                                         nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning), text_width);
+                    break;
+                }
                 if (model->update_notes && model->update_notes[0]) {
                     nk_ui_text(ui, SET_ID_TEXT + 0xD1u,
                                nk_ui_text_clamp(ui, model->update_notes, &text, inner - 32.0f, 4),

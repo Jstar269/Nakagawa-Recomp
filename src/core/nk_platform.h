@@ -1186,14 +1186,16 @@ void nk_platform_android_https_close(NkAndroidHttps *answer);
 /* What AppUpdate.install answered (AppUpdate.java): the system installed the update, the player
  * was sent to the "install unknown apps" setting, the file is not this app or another certificate
  * signed it, the player declined Android's prompt, Android refused it, or there was no launcher
- * window to ask from. The values are AppUpdate's constants. */
+ * window to ask from, or the download changed or disappeared. The values are AppUpdate's constants. */
 enum {
     NK_ANDROID_UPDATE_INSTALLED = 0,
     NK_ANDROID_UPDATE_NEEDS_PERMISSION = 1,
     NK_ANDROID_UPDATE_NOT_THIS_APP = 2,
     NK_ANDROID_UPDATE_CANCELLED = 3,
     NK_ANDROID_UPDATE_FAILED = 4,
-    NK_ANDROID_UPDATE_NO_WINDOW = 5
+    NK_ANDROID_UPDATE_NO_WINDOW = 5,
+    NK_ANDROID_UPDATE_CHANGED = 6,
+    NK_ANDROID_UPDATE_MISSING = 7
 };
 /* Android only, as above: hands the APK at apk_path to the system installer and waits for its
  * answer, one of the values above. On the update's own thread, never the UI's. */

@@ -528,7 +528,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_CHECKSUM_MISSING` | player | The release publishes no checksum for this system's download. |
 | `UPDATE_CHECKSUM_WRONG_FILE` | player | The release's checksum file is for another file than this system's download. |
 | `UPDATE_DOWNLOAD_CANCELLED` | player | The update download was cancelled. |
-| `UPDATE_DOWNLOAD_REMOVED` | player | The checked download is no longer in its folder. |
+| `UPDATE_DOWNLOAD_FAILED` | player | Nakagawa could not check the download details, such as the file size or address. |
+| `UPDATE_DOWNLOAD_REMOVED` | player | The checked download is no longer on this device. |
 | `UPDATE_GITHUB_REFUSED` | player | GitHub answered with an error, such as HTTP 403 or 429 after too many requests from one address, or a server error. Try again later. |
 | `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256, when it arrived or when it was checked again at Install. Nakagawa deletes it; when it cannot, the message does not say so. Nothing is installed. |
 | `UPDATE_INCOMPLETE_DOWNLOAD` | player | The download is not the size the release lists. |

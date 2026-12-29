@@ -7946,6 +7946,8 @@ class AndroidAppUpdateTests(unittest.TestCase):
         digest = hashlib.sha256(apk.read_bytes()).hexdigest()
         if replace:
             apk.write_bytes(b"substituted APK!!" * 8192)
+        if request == "missing":
+            apk.unlink()
         return subprocess.run([*self.java, str(sdk), str(apk), digest, request],
                               check=True, capture_output=True, text=True, timeout=15).stdout.strip()
 
@@ -8022,9 +8024,21 @@ class AndroidAppUpdateTests(unittest.TestCase):
                                      f"result={result} commits=1 explicit=true abandoned={abandoned} pages=1")
 
     def test_changed_download_is_abandoned_before_commit(self) -> None:
+        apk = self.work / "update.apk"
         self.assertEqual(self._install(29, "normal", replace=True),
-                         "result=4 commits=0 explicit=false abandoned=true")
+                         "result=6 commits=0 explicit=false abandoned=true")
+        self.assertFalse(apk.exists())
+        self.assertEqual(self._install(29, "file-unreadable", replace=True),
+                         "result=6 commits=0 explicit=false abandoned=false")
+        self.assertFalse(apk.exists())
+        for request, result in (("answer-3", 3), ("permission", 1)):
+            self.assertIn(f"result={result} ", self._install(29, request))
+            self.assertEqual(apk.read_bytes(), b"authenticated APK" * 8192)
         self.assertIn("result=0 commits=1", self._install(29, "normal"))
+
+    def test_missing_download_starts_no_session(self) -> None:
+        self.assertEqual(self._install(29, "missing"),
+                         "result=7 commits=0 explicit=false abandoned=false")
 
 
 class AndroidTitleLibraryTests(unittest.TestCase):

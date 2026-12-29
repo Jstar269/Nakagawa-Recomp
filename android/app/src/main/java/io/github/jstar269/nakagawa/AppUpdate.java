@@ -17,6 +17,7 @@ import android.os.Build;
 import android.provider.Settings;
 import android.util.Log;
 
+import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -56,6 +57,10 @@ final class AppUpdate {
     static final int FAILED = 4;
     /** No launcher window to ask from. */
     static final int NO_WINDOW = 5;
+    /** The staged bytes no longer match the checked download. */
+    static final int CHANGED = 6;
+    /** The download is gone. */
+    static final int MISSING = 7;
 
     private static final String ACTION_STATUS =
             "io.github.jstar269.nakagawa.action.UPDATE_INSTALL_STATUS";
@@ -124,9 +129,20 @@ final class AppUpdate {
         if (launcher == null || path == null) return NO_WINDOW;
         byte[] expected = parseSha256(expectedSha256);
         if (expected == null) return FAILED;
+        if (!new File(path).isFile()) return MISSING;
         PackageManager packages = launcher.getPackageManager();
         String self = launcher.getPackageName();
-        if (!sameApp(packages, self, path)) return NOT_THIS_APP;
+        if (!sameApp(packages, self, path)) {
+            // A damaged APK can fail Android's certificate check before staging.
+            boolean matches;
+            try (InputStream in = new FileInputStream(path)) {
+                matches = matchesDownload(in, null, expected);
+            } catch (IOException | NoSuchAlgorithmException | RuntimeException e) {
+                Log.e(NakagawaHost.TAG, "UPDATE_INSTALL_CHECK_FAILED", e);
+                return FAILED;
+            }
+            return matches ? NOT_THIS_APP : discardChanged(path);
+        }
         if (!packages.canRequestPackageInstalls()) {
             return openInstallPermission(launcher, self) ? NEEDS_PERMISSION : FAILED;
         }
@@ -205,6 +221,23 @@ final class AppUpdate {
                 : status.getParcelableExtra(Intent.EXTRA_INTENT);
     }
 
+    private static boolean matchesDownload(InputStream in, OutputStream out, byte[] expected)
+            throws IOException, NoSuchAlgorithmException {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] buffer = new byte[65536];
+        for (int n; (n = in.read(buffer)) > 0; ) {
+            if (out != null) out.write(buffer, 0, n);
+            digest.update(buffer, 0, n);
+        }
+        return MessageDigest.isEqual(expected, digest.digest());
+    }
+
+    private static int discardChanged(String path) {
+        Log.i(NakagawaHost.TAG, "UPDATE_INSTALL_HASH_MISMATCH");
+        if (!new File(path).delete()) Log.i(NakagawaHost.TAG, "UPDATE_DELETE_FAILED");
+        return CHANGED;
+    }
+
     /** Commits a fresh session only after its APK matches the authenticated digest. */
     private static int stageAndInstall(Context context, PackageManager packages, String self,
                                        String path, byte[] expected) {
@@ -228,20 +261,13 @@ final class AppUpdate {
         int result = FAILED;
         try {
             try (PackageInstaller.Session session = installer.openSession(id)) {
-                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                boolean matches;
                 try (InputStream in = new FileInputStream(path);
                      OutputStream out = session.openWrite("nakagawa.apk", 0, -1)) {
-                    byte[] buffer = new byte[65536];
-                    for (int n; (n = in.read(buffer)) > 0; ) {
-                        out.write(buffer, 0, n);
-                        digest.update(buffer, 0, n);
-                    }
-                    session.fsync(out);
+                    matches = matchesDownload(in, out, expected);
+                    if (matches) session.fsync(out);
                 }
-                if (!MessageDigest.isEqual(expected, digest.digest())) {
-                    Log.i(NakagawaHost.TAG, "UPDATE_INSTALL_HASH_MISMATCH");
-                    return FAILED;
-                }
+                if (!matches) return discardChanged(path);
                 if (!activeAttempt.compareAndSet(null, attempt)) return FAILED;
                 Intent status = new Intent(context, StatusReceiver.class).setAction(ACTION_STATUS)
                         .setPackage(self);

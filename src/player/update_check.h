@@ -413,7 +413,8 @@ bool nk_update_download_supported(void);
 /* The result of an Android install, one of NK_ANDROID_UPDATE_* (nk_platform.h), as
    nk_update_install reports it: true only for INSTALLED; otherwise error says what happened in
    the player's words (UPDATE_INSTALL_PERMISSION, UPDATE_INSTALL_CANCELLED,
-   UPDATE_INSTALL_NOT_THIS_APP, UPDATE_INSTALL_REFUSED). Any host, so it is tested off Android. */
+   UPDATE_INSTALL_NOT_THIS_APP, UPDATE_INSTALL_REFUSED, UPDATE_HASH_MISMATCH or
+   UPDATE_DOWNLOAD_REMOVED). Any host, so it is tested off Android. */
 bool nk_update_android_install_outcome(int outcome, NkUpdateError *error);
 
 #ifdef __cplusplus

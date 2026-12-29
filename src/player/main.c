@@ -3121,24 +3121,25 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
         memcpy(job->zip_path, app->update.zip_path, sizeof(job->zip_path));
         job->archive_identity = app->update.archive_identity;
     }
-    if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
-        snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
-                 nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
+    if (kind == PLAYER_UPDATE_JOB_DOWNLOAD &&
+        (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
+         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
+                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir))) {
         player_update_job_free(job);
-        player_update_fail(app, step, "DATA_DIR_UNAVAILABLE", "Couldn't start",
-                           "Nakagawa's data folder isn't available, so the download can't be saved.");
+        player_update_fail(app, step, "DATA_DIR_UNAVAILABLE", NK_UI_STR(UPDATE_SAVE_FAILED_TITLE),
+                           NK_UI_STR(UPDATE_SAVE_FAILED_BODY));
         return;
     }
-    if (!nk_platform_get_path(NK_PATH_LOGS, log_dir, sizeof(log_dir)) ||
-        snprintf(job->log_path, sizeof(job->log_path), "%s%cupdate-install.log", log_dir,
-                 nk_platform_path_separator()) >= (int)sizeof(job->log_path)) {
+    /* Only a desktop install needs an unpacker and a destination. */
+    const bool unpacks = kind == PLAYER_UPDATE_JOB_INSTALL && nk_platform_host_kind() != NK_HOST_ANDROID;
+    if (unpacks && (!nk_platform_get_path(NK_PATH_LOGS, log_dir, sizeof(log_dir)) ||
+                    snprintf(job->log_path, sizeof(job->log_path), "%s%cupdate-install.log", log_dir,
+                             nk_platform_path_separator()) >= (int)sizeof(job->log_path))) {
         job->log_path[0] = '\0';   /* the unpacker's output then goes nowhere */
     }
-    /* Android installs through the system installer, which needs no folder of its own. */
-    const bool unpacks = nk_platform_host_kind() != NK_HOST_ANDROID;
     /* A portable copy's downloads folder is inside the data the player copies into the
        new version, so that version goes beside this copy instead (#4583). */
-    if (unpacks && kind == PLAYER_UPDATE_JOB_INSTALL && player_app_uses_portable_data(app) &&
+    if (unpacks && player_app_uses_portable_data(app) &&
         !nk_update_portable_install_folder(app->install_root, job->release.zip_name,
                                            job->install_dir, sizeof(job->install_dir))) {
         player_update_job_free(job);
@@ -3152,10 +3153,10 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                                  "copy's data folder.");
         return;
     }
-    if (unpacks && kind == PLAYER_UPDATE_JOB_INSTALL && !player_app_uses_portable_data(app) &&
-        !nk_update_install_folder(app->install_root, job->downloads_dir,
-                                  job->release.zip_name, job->install_dir,
-                                  sizeof(job->install_dir))) {
+    if (unpacks && !player_app_uses_portable_data(app) &&
+        (!player_path_parent_folder(job->zip_path, job->downloads_dir, sizeof(job->downloads_dir)) ||
+         !nk_update_install_folder(app->install_root, job->downloads_dir, job->release.zip_name,
+                                   job->install_dir, sizeof(job->install_dir)))) {
         player_update_job_free(job);
         player_update_fail(app, step, "UPDATE_INSTALL_PATH", "Couldn't install",
                            nk_platform_host_kind() == NK_HOST_WINDOWS
@@ -3248,18 +3249,20 @@ static void player_update_poll(PlayerApp *app) {
                 snprintf(app->update.refused_tag, sizeof(app->update.refused_tag), "%s",
                          job->release.tag);
             }
-            /* A download that changed, is gone or could not be checked is not one to install or
-               to unpack by hand: the page then offers neither Install nor the folder. */
-            if (job->kind == PLAYER_UPDATE_JOB_INSTALL &&
-                !nk_update_error_leaves_checked_download(job->error.code)) {
-                app->update.zip_path[0] = '\0';
-            }
             app->update.failed_step = job->kind == PLAYER_UPDATE_JOB_CHECK
                 ? PLAYER_UPDATE_CHECKING
                 : job->kind == PLAYER_UPDATE_JOB_DOWNLOAD ? PLAYER_UPDATE_DOWNLOADING
                                                           : PLAYER_UPDATE_INSTALLING;
             app->update.phase = job->kind == PLAYER_UPDATE_JOB_INSTALL && job->error.retry_install
                 ? PLAYER_UPDATE_DOWNLOADED : PLAYER_UPDATE_FAILED;
+            if (job->kind == PLAYER_UPDATE_JOB_INSTALL &&
+                !nk_update_error_leaves_checked_download(job->error.code)) {
+                app->update.zip_path[0] = '\0';
+                memset(&app->update.archive_identity, 0, sizeof(app->update.archive_identity));
+                if (nk_platform_host_kind() == NK_HOST_ANDROID) {
+                    app->update.phase = PLAYER_UPDATE_AVAILABLE;
+                }
+            }
         }
     } else if (job->kind == PLAYER_UPDATE_JOB_CHECK) {
         app->update.check = job->check;

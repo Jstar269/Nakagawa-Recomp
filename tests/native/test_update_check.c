@@ -244,6 +244,7 @@ typedef struct {
     int http_status;         /* with reachable false: the error GitHub answered with, or 0 */
     bool misdeclared;        /* Content-Length says declared_length, not size */
     size_t declared_length;
+    const char *remove_on_close;
 } FakeAnswer;
 
 typedef struct {
@@ -268,7 +269,9 @@ static bool fake_read(void *context, unsigned char *buffer, size_t capacity, siz
 }
 
 static void fake_close(void *context) {
-    ((FakeNet *)context)->closes++;
+    FakeNet *net = (FakeNet *)context;
+    net->closes++;
+    if (net->open->remove_on_close) assert(nk_remove_utf8(net->open->remove_on_close) == 0);
 }
 
 static bool fake_open(void *context, const char *url, const char *allowed_hosts,
@@ -1517,10 +1520,24 @@ static void test_download(void) {
     /* #5411: a folder stands where the ZIP's .part file belongs, so the download cannot be
        saved. The shared download's DISK_WRITE_FAILED shows the updater's own save card, not
        the build tools sentence that comes with it. */
-    {
+    for (int full = 0; full < 2; full++) {
         char partial[NATIVE_TEST_PATH_MAX + 200];
         snprintf(partial, sizeof(partial), "%s.part", expected_zip);
-        assert(nk_platform_mkdir_p(partial));
+        if (!full) {
+            assert(nk_platform_mkdir_p(partial));
+        } else {
+            /* /dev/full answers every write as a full disk does. */
+#if defined(__linux__)
+            if (access("/dev/full", W_OK) != 0)
+#endif
+            {
+                printf("[UPDATE_CHECK_TEST] SKIP: no /dev/full for the full disk\n");
+                break;
+            }
+#if defined(__linux__)
+            assert(symlink("/dev/full", partial) == 0);
+#endif
+        }
         memset(&net, 0, sizeof(net));
         add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
         add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
@@ -1529,9 +1546,36 @@ static void test_download(void) {
         assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                    zip, sizeof(zip), NULL, &error));
         assert(strcmp(error.code, "UPDATE_SAVE_FAILED") == 0 && net.request_count == 4);
-        assert(strstr(error.message, "build tools") == NULL);
-        assert(nk_platform_remove_empty_dir(partial));
+        assert(!strcmp(error.message, full
+            ? "There isn't enough space for the update. Free some up, then try again."
+            : "Nakagawa couldn't save the update on this device. Try again, or get it from the release page."));
+        assert(full ? !nk_platform_file_exists(partial) : nk_platform_remove_empty_dir(partial));
     }
+
+    /* #5102: the file disappears as the transport closes, before Install is offered. */
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+    add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+    add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
+    add_answer(&net, release.zip_url, "hello", 5);
+    net.answers[3].remove_on_close = expected_zip;
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                               zip, sizeof(zip), NULL, &error));
+    assert(!zip[0] && strcmp(error.code, "UPDATE_DOWNLOAD_REMOVED") == 0);
+    if (nk_platform_host_kind() != NK_HOST_WINDOWS) {
+        assert(!strcmp(error.message, "The download is no longer on this device. Download it again."));
+    }
+
+    /* A bad size stops the shared downloader before it requests the file. */
+    net.request_count = 0;
+    release.zip_size = 0;
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                               zip, sizeof(zip), NULL, &error));
+    assert(!zip[0] && net.request_count == 3);
+    assert(strcmp(error.code, "UPDATE_DOWNLOAD_FAILED") == 0);
+    assert(!strcmp(error.message,
+                   "Nakagawa couldn't check the download, so nothing was installed. Try again later."));
+    release.zip_size = 5;
 
     /* The checksum file redirected off GitHub: stop before the signature. */
     memset(&net, 0, sizeof(net));
@@ -4326,14 +4370,24 @@ static void test_android_install_outcomes(void) {
         {NK_ANDROID_UPDATE_NOT_THIS_APP, false, "UPDATE_INSTALL_NOT_THIS_APP"},
         {NK_ANDROID_UPDATE_FAILED, false, "UPDATE_INSTALL_REFUSED"},
         {NK_ANDROID_UPDATE_NO_WINDOW, false, "UPDATE_INSTALL_REFUSED"},
+        {NK_ANDROID_UPDATE_CHANGED, false, "UPDATE_HASH_MISMATCH"},
+        {NK_ANDROID_UPDATE_MISSING, false, "UPDATE_DOWNLOAD_REMOVED"},
         {42, false, "UPDATE_INSTALL_REFUSED"},
         {-1, false, "UPDATE_INSTALL_REFUSED"},
     };
+    /* AppUpdateProbe checks the same numbers on the Java side of the bridge. */
+    assert(NK_ANDROID_UPDATE_CHANGED == 6 && NK_ANDROID_UPDATE_MISSING == 7);
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         NkUpdateError error;
         snprintf(error.code, sizeof(error.code), "STALE");
         assert(nk_update_android_install_outcome(cases[i].outcome, &error) == cases[i].ok);
         assert(strcmp(error.code, cases[i].code) == 0);
+        if (cases[i].outcome == NK_ANDROID_UPDATE_CHANGED || cases[i].outcome == NK_ANDROID_UPDATE_MISSING) {
+            assert(!nk_update_error_leaves_checked_download(error.code));
+            assert(!strcmp(error.message, cases[i].outcome == NK_ANDROID_UPDATE_MISSING
+                ? "The download is no longer on this device. Download it again."
+                : "The download changed after Nakagawa checked it, so it wasn't installed. Download it again."));
+        }
         assert(error.retry_install == (cases[i].outcome == NK_ANDROID_UPDATE_NEEDS_PERMISSION ||
                                        cases[i].outcome == NK_ANDROID_UPDATE_CANCELLED ||
                                        cases[i].outcome == NK_ANDROID_UPDATE_NO_WINDOW));

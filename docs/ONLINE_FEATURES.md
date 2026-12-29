@@ -112,14 +112,13 @@ already are.
 - **Check at start** is a switch on that page, off by default (`check_updates_at_start` in `settings.json`).
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
-- **The question** "Tell me when a newer version is out?" (#5840) is asked once. The setup asks it in its UPDATES
+- **The question** "Tell me when a newer version is out?" (#5840) is asked once. Desktop setup asks it in its UPDATES
   step. A player whom the setup has not asked gets it on the library, after the nickname prompt, but never in the run
   that showed the welcome page. Under it stands "Nakagawa checks GitHub when it starts. You can turn this off in
   Settings." Yes turns Check at start on and checks right away. No, Back and closing the window leave it off. Nothing
   connects before the answer.
   `update_question_asked` in `settings.json` records that it was answered, or that Check at start was used. It does
-  not open while Check at start is on, while a game or a build runs, or where the player cannot check for updates
-  (Android).
+  not open while Check at start is on, while a game or a build runs, or where the player cannot check for updates.
 - **When a game starts with Online play on** (#5839) the player makes the same request, unless any check ran in
   the last hour while Nakagawa was open. Everyone in an online room needs the same version, so a newer one is
   offered before the game starts: **Update** opens Settings > Updates, or the release page where this copy can't
@@ -142,9 +141,8 @@ already are.
   against its two minisign signatures, `.sha256.minisig` (Ed25519) and the post-quantum `.sha256.minisig2`
   (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys
   ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); both must hold. The release file for this system (the
-  Windows ZIP, or the Linux archive) is
-  fetched only after that, and kept only if its SHA-256 matches the signed checksum file and GitHub's own
-  digest of the asset; Install unpacks it into a new folder and tells the user how to start it. Nothing is
+  Windows ZIP, Linux archive or Android APK) is fetched only after that, and kept only if its SHA-256 matches
+  the signed checksum and GitHub's digest when present. On desktop, Install unpacks it into a new folder. Nothing is
   replaced and nothing runs on its own. Install hashes the file again first; on Windows it holds the ZIP open
   so that nothing can change it until it is unpacked.
 - **INSTALL on Linux** (x86-64, Experimental until it has run on a real Linux desktop,
@@ -174,19 +172,20 @@ already are.
   (#5103). INSTALL hands it to the system installer through a
   `PackageInstaller` session (`AppUpdate.java`), after checking it is signed with this app's certificate;
   Android shows its own prompt and the player confirms there. The first time, Android asks the player to allow
-  Nakagawa to install apps; refusing leaves the app as it is. A file that fails a check is refused and removed.
+  Nakagawa to install apps. Refusing it, or canceling Android's prompt, leaves the app as it is and keeps the checked
+  APK for another **Install**. A file that changed since it was checked, or isn't this app, is refused; a changed one
+  is deleted, and the page offers **Download** again.
   Android 11 closes an app that gets this permission, so the card says what to do then. Android ends the whole app to
   install, a running game with it: INSTALL waits while a game runs, and no game starts while Android installs. The
   new version removes the APK it was installed from when it starts.
 - **The keys.** The player embeds the two public keys from `assets/update_signing_key.pub` and
   `assets/update_signing_key_pq.pub` when those files are present at build time (`mk/pipeline.mk`). A build
-  without them can't verify, and so can't install, an update. Committing them is an owner step, tracked in
-  [#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743).
+  without both can check for updates but cannot download or install them. Both keys are in the tree since v0.1.0.
 - A build without the keys, a release without a signature, and a signature that does not verify all fail
   closed: no download and a plain card. The card links to the release page, except when the signature is
   wrong or made with an unknown key, the file does not match its SHA-256, or the signed checksum and GitHub's
   own disagree. After one of these four the player offers no release page for that release until a download of
-  it passes the check or the player is restarted; Download and Check again stay. The signed checksum names the ZIP, whose name
+  it passes the check or the player is restarted; Download and Check again stay. The signed checksum names the file, whose name
   carries the version, so an older signed checksum served for a newer release is refused. The ZIP itself carries no
   build-provenance attestation; the files in it do.
 

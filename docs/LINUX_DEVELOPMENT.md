@@ -252,6 +252,18 @@ rebuild with SDL3_ttf installed.
   start `bin/nakagawa_player` from there. The running copy is not touched. Without tar the page says so
   (`UPDATE_UNPACK_UNAVAILABLE`); install it from your system's packages, or unpack the archive yourself.
 
+### Test an update on a Linux desktop (Experimental)
+
+1. Start an older x86-64 release with both update keys from a writable folder. Note the version, library,
+   saves and a setting. Leave **Check at start** off.
+2. In **Settings > Updates**, choose **Check for updates**. Expect GitHub's latest full release and no
+   archive yet. Choose **Download**, then **Cancel**. Check that no partial file remains in `data/downloads`.
+3. Choose **Check again**, then **Download**. Expect a signed checksum match and the Experimental label.
+   No new program folder should exist yet.
+4. Choose **Install**. Look for a new folder beside the old one. Close the old player and start
+   `bin/nakagawa_player` in the new folder. Verify the new version, library, saves and setting.
+   For a portable copy, follow the [copy steps](SETUP.md#portable-mode-portabletxt) before starting it.
+
 ### Online play and ad hoc multiplayer on Linux
 
 **Online play** (ad hoc multiplayer through a relay server) and **Local play** (devices on one home

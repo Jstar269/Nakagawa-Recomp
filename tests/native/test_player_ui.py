@@ -15739,6 +15739,19 @@ class NativePlayerUiTests(unittest.TestCase):
                       stdout)
         self.assertIn("nk_cli.py report", stdout)
 
+    @unittest.skipUnless(sys.platform == "linux", "XDG data folder")
+    def test_update_check_needs_no_download_folder(self) -> None:
+        """#5102: the data path fits NK_MAX_PATH, but adding /downloads does not."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            base = tmp + "/" + "a" * 220 + "/"
+            root = base + "b" * (490 - len(os.fsencode(base)))
+            _, steps, requests = self.update_run(
+                "updates", self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}",),
+                {}, env_extra={"XDG_DATA_HOME": root})
+        self.assertEqual(requests, [UPDATE_RELEASES_URL])
+        self.assertEqual([step["update"] for step in steps], ["available", "failed"])
+        self.assertEqual(steps[-1]["error"], "DATA_DIR_UNAVAILABLE")
+
     def test_update_check_offline_shows_one_plain_card_and_no_retries(self) -> None:
         run, steps, requests = self.update_run(
             "updates",

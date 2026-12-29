@@ -2568,7 +2568,7 @@ developer) stops all of them at once and keeps your choices ([details](ONLINE_FE
 | What | Host | When | Controlled by |
 | --- | --- | --- | --- |
 | Build-tool download | `www.python.org`, `repo.msys2.org` (HTTPS) | Only after you select **DOWNLOAD** on the BUILD GAME consent card, which BUILD FOR ANDROID opens too when the tools are missing | That consent card, per build |
-| Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default), or when you start a game with Online play on after its [newest card allows the check](ONLINE_FEATURES.md#update-check), at most once an hour while Nakagawa is open. **Yes** to "Tell me when a newer version is out?", which the player asks once, turns it on and checks right away; no answer means off, and Android doesn't ask | That button, that switch, that question, and the Online play card, which names the check |
+| Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default), or when you start a game with Online play on after its [newest card allows the check](ONLINE_FEATURES.md#update-check), at most once an hour while Nakagawa is open. **Yes** to "Tell me when a newer version is out?" turns it on and checks right away. No answer leaves it off. Android skips this question during setup. | That button, that switch, that question, and the Online play card, which names the check |
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
 | Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached, and once for each verified disc when you select **Refresh cover art** | That switch, and **Refresh cover art** (Settings > Build tools and cache), which asks for nothing while the switch is off |
@@ -2815,21 +2815,28 @@ setting ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#reports)).
 
 The update check asks GitHub's public Releases API for the full release selected as **Latest** for
 `Jstar269/nakagawa-recomp` (`releases/latest`), and nothing else. The request is anonymous. It names itself
-`NakagawaRecomp/UpdateCheck` and carries no ID and no information about your PC or your games. The
+`NakagawaRecomp/UpdateCheck` and carries no ID and no information about your device or your games. The
 Updates page then shows this version, the selected release, the release page link and the
 first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
 `.sha256.minisig` and the post-quantum `.sha256.minisig2` (three small files from the same hosts), and checks
 both signatures with the project's two update-signing public keys ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)),
 which a build embeds from `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub` when those files
-are present at build time (committing them is an owner step, tracked in
-[#2743](https://github.com/Jstar269/nakagawa-recomp/issues/2743)). Only then does it fetch the release file for this system (the Windows ZIP, or on Linux the
-`linux-x64.tar.gz` archive), and it keeps the
+are present at build time. Only then does it fetch the Windows ZIP, the Linux `linux-x64.tar.gz` archive or
+the Android `android-arm64.apk`. It keeps the
 file in the `downloads` folder of Nakagawa's data folder (on Windows `%LOCALAPPDATA%\Nakagawa\data\downloads`) only
-if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
+if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the file when GitHub lists
 one; on any mismatch the file is deleted. A release without both signatures or a build without both signing keys
 gets no download from the player: the Updates page offers the release page instead. A signature that doesn't match
 or that was made with another key gets no download either, and the page then doesn't offer the release page.
-**INSTALL** is a separate click: it unpacks the checked file into a new folder
+
+**Android (Experimental).** Choose **Check for updates**, **Download**, then **Install**. On a connection that
+may cost money, Nakagawa asks before it downloads. The first time, Android asks you to allow Nakagawa to install
+apps: turn it on, go back and choose **Install** again. Then Android asks you to confirm the update. If you say
+no, nothing changes and **Install** stays. If Android closed Nakagawa meanwhile, open it, check and download
+again. Android takes an update only if it is signed with the same key as your copy. If it refuses for that
+reason, don't uninstall your copy to get past it: you can lose your library and saves.
+
+**Windows and Linux.** **INSTALL** unpacks the checked file into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
 tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. If it fails
 and the download is still good, **INSTALL** stays on the page to try again without another download. It never
