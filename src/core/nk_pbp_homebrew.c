@@ -2762,38 +2762,102 @@ bool nk_pbp_homebrew_seed_memstick(const char *iso_path, const char *folder,
 void nk_pbp_homebrew_written_free(NkPbpHomebrewWritten *written)
 {
     for (size_t i = 0; i < written->count; ++i) free(written->paths[i]);
+    for (size_t i = 0; i < written->own_count; ++i) free(written->own[i]);
     free(written->paths);
+    free(written->own);
     memset(written, 0, sizeof(*written));
 }
 
-/* Read the manifest beside iso_path, for the program in PSP/GAME/<folder>, and its digest. */
-static bool hb_version_read(const char *iso_path, const char *folder, HbManifest *manifest,
-                            char version[HB_HEX_LEN + 1u])
+/* A file that a system puts into any folder it shows. It says nothing about the program. */
+static bool hb_system_file(const char *rel)
 {
-    char root[HB_PATH_MAX], path[HB_PATH_MAX];
-    uint8_t digest[32];
-    int64_t size;
-    if (!nk_pbp_homebrew_view_root(iso_path, root, sizeof(root)) ||
-        !hb_join(path, sizeof(path), root, HB_MANIFEST_NAME) ||
-        (size = nk_platform_get_file_size(path)) < 0 ||
-        !hb_read_file(path, (uint64_t)size, NULL, digest, NULL, 0u) ||
-        !hb_manifest_read(root, manifest))
-        return false;
-    hb_hex(digest, version);
-    if (strcmp(manifest->folder, folder) == 0) return true;
-    hb_manifest_free(manifest);
+    static const char *const names[] = { "Thumbs.db", "desktop.ini", ".DS_Store" };
+    const char *slash = strrchr(rel, '/');
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        if (nk_ascii_casecmp(slash != NULL ? slash + 1 : rel, names[i]) == 0) return true;
+    }
     return false;
 }
 
+/* Read the manifest beside iso_path, for the program in PSP/GAME/<folder>, and which version it is. */
+static bool hb_version_read(const char *iso_path, const char *folder, HbManifest *manifest,
+                            char version[HB_HEX_LEN + 1u])
+{
+    char root[HB_PATH_MAX];
+    uint8_t digest[32];
+    NkSha256 sha;
+    if (!nk_pbp_homebrew_view_root(iso_path, root, sizeof(root)) || !hb_manifest_read(root, manifest))
+        return false;
+    if (strcmp(manifest->folder, folder) != 0) {
+        hb_manifest_free(manifest);
+        return false;
+    }
+    nk_sha256_init(&sha);
+    nk_sha256_update(&sha, (const uint8_t *)folder, strlen(folder) + 1u);
+    for (size_t i = 0; i < manifest->count; ++i) {
+        const HbEntry *entry = &manifest->items[i];
+        char line[HB_HEX_LEN + 32u];
+        if (hb_system_file(entry->rel)) continue;
+        int length = snprintf(line, sizeof(line), "%c %s %llu ", entry->kind, entry->hex,
+                              (unsigned long long)entry->size);
+        nk_sha256_update(&sha, (const uint8_t *)line, (size_t)length);
+        nk_sha256_update(&sha, (const uint8_t *)entry->rel, strlen(entry->rel) + 1u);
+    }
+    nk_sha256_finish(&sha, digest);
+    hb_hex(digest, version);
+    return true;
+}
+
+/* The program in PSP/GAME/<folder> of a Memory Stick, with its import. */
 typedef struct {
-    const HbManifest *manifest;
-    const HbPlaced *placed;  /* what launches put into the folder */
-    const char *target;      /* the program's folder on the stick */
-    const char *target_real;
+    HbManifest manifest;
+    HbPlaced placed;               /* what launches put into the folder */
+    char target[HB_PATH_MAX];      /* the folder */
+    char target_real[HB_PATH_MAX];
+} HbOnStick;
+
+static void hb_on_stick_close(HbOnStick *program)
+{
+    if (program == NULL) return;
+    hb_placed_free(&program->placed);
+    hb_manifest_free(&program->manifest);
+    free(program);
+}
+
+/* NULL when it can't be told which files are the program's own. */
+static HbOnStick *hb_on_stick_open(const char *iso_path, const char *folder, const char *memstick_root,
+                                  char version[HB_HEX_LEN + 1u])
+{
+    char path[HB_PATH_MAX];
+    HbOnStick *program = (HbOnStick *)calloc(1u, sizeof(*program));
+    if (program != NULL && iso_path && folder && memstick_root && hb_name_valid(folder, strlen(folder)) &&
+        hb_game_dir(memstick_root, path, sizeof(path)) &&
+        hb_join(program->target, sizeof(program->target), path, folder) &&
+        hb_state(program->target) == HB_FOLDER &&
+        nk_platform_real_path(memstick_root, path, sizeof(path)) &&
+        nk_platform_real_path(program->target, program->target_real, sizeof(program->target_real)) &&
+        hb_path_within(program->target_real, path) &&
+        hb_version_read(iso_path, folder, &program->manifest, version) &&
+        hb_folder_record_read(iso_path, program->target_real, &program->placed, path, sizeof(path)))
+        return program;
+    hb_on_stick_close(program);
+    return NULL;
+}
+
+typedef struct {
+    char *path;
+    uint64_t size;
+} HbOwnFile;
+
+typedef struct {
+    const HbOnStick *program;
     bool (*go_on)(void *context);
     void *context;
     size_t entries;
     size_t capacity;         /* of out->paths */
+    HbOwnFile *own;          /* the small files with the import's bytes */
+    size_t own_count;
+    size_t own_capacity;
     NkPbpHomebrewWritten *out;
     char path[HB_PATH_MAX];  /* the folder being listed, then a file in it: a worker's stack is small */
 } HbWrittenWalk;
@@ -2805,33 +2869,47 @@ typedef enum {
     HB_FILE_WRITTEN
 } HbFileOrigin;
 
+/* The import's file rel, or NULL. */
+static const HbEntry *hb_manifest_file(const HbManifest *manifest, const char *rel)
+{
+    for (size_t i = 0; i < manifest->count; ++i) {
+        if (manifest->items[i].kind == 'F' && strcmp(manifest->items[i].rel, rel) == 0)
+            return &manifest->items[i];
+    }
+    return NULL;
+}
+
 /* Where the bytes of the program's file rel, at path, come from. placed may be NULL. */
 static HbFileOrigin hb_file_origin(const HbManifest *manifest, const HbPlaced *placed, const char *rel,
                                    const char *path)
 {
     const int64_t size = nk_platform_get_file_size(path);
+    const HbEntry *entry = hb_manifest_file(manifest, rel);
+    const char *put = NULL;
+    uint8_t digest[32];
+    char hex[HB_HEX_LEN + 1u];
     if (size < 0) return HB_FILE_UNREAD;
-    for (size_t i = 0; i < manifest->count; ++i) {
-        const HbEntry *entry = &manifest->items[i];
-        const char *put = NULL;
-        uint8_t digest[32];
-        char hex[HB_HEX_LEN + 1u];
-        if (entry->kind != 'F' || strcmp(entry->rel, rel) != 0) continue;
-        if (placed != NULL) put = hb_seeded_digest(placed->lines, placed->count, rel);
-        if (put != NULL && strncmp(put, entry->hex, HB_HEX_LEN) == 0) put = NULL;
-        if (entry->size != (uint64_t)size && put == NULL) return HB_FILE_WRITTEN;
-        if (!hb_read_file(path, (uint64_t)size, NULL, digest, NULL, 0u)) return HB_FILE_UNREAD;
-        hb_hex(digest, hex);
-        return strcmp(hex, entry->hex) == 0 ? HB_FILE_OWN
-             : put != NULL && strncmp(put, hex, HB_HEX_LEN) == 0 ? HB_FILE_EARLIER
-                                                                 : HB_FILE_WRITTEN;
-    }
-    return HB_FILE_WRITTEN;
+    if (entry == NULL) return HB_FILE_WRITTEN;
+    if (placed != NULL) put = hb_seeded_digest(placed->lines, placed->count, rel);
+    if (put != NULL && strncmp(put, entry->hex, HB_HEX_LEN) == 0) put = NULL;
+    if (entry->size != (uint64_t)size && put == NULL) return HB_FILE_WRITTEN;
+    if (!hb_read_file(path, (uint64_t)size, NULL, digest, NULL, 0u)) return HB_FILE_UNREAD;
+    hb_hex(digest, hex);
+    return strcmp(hex, entry->hex) == 0 ? HB_FILE_OWN
+         : put != NULL && strncmp(put, hex, HB_HEX_LEN) == 0 ? HB_FILE_EARLIER
+                                                             : HB_FILE_WRITTEN;
+}
+
+static char *hb_text_copy(const char *text)
+{
+    const size_t size = strlen(text) + 1u;
+    char *copy = (char *)malloc(size);
+    if (copy != NULL) memcpy(copy, text, size);
+    return copy;
 }
 
 static bool hb_written_add(HbWrittenWalk *walk, const char *rel)
 {
-    const size_t size = strlen(rel) + 1u;
     char *path;
     if (walk->out->count == walk->capacity) {
         const size_t capacity = walk->capacity ? walk->capacity * 2u : 16u;
@@ -2840,9 +2918,58 @@ static bool hb_written_add(HbWrittenWalk *walk, const char *rel)
         walk->out->paths = paths;
         walk->capacity = capacity;
     }
-    if ((path = (char *)malloc(size)) == NULL) return false;
-    memcpy(path, rel, size);
+    if ((path = hb_text_copy(rel)) == NULL) return false;
     walk->out->paths[walk->out->count++] = path;
+    return true;
+}
+
+/* The file rel, which has the import's bytes, when it is small enough to be a save. */
+static bool hb_own_add(HbWrittenWalk *walk, const char *rel)
+{
+    const HbEntry *entry = hb_manifest_file(&walk->program->manifest, rel);
+    if (entry == NULL || entry->size > NK_PBP_HOMEBREW_OWN_FILE_MAX_BYTES || strcmp(rel, "EBOOT.PBP") == 0)
+        return true;
+    if (walk->own_count == walk->own_capacity) {
+        const size_t capacity = walk->own_capacity ? walk->own_capacity * 2u : 16u;
+        HbOwnFile *own = (HbOwnFile *)realloc(walk->own, capacity * sizeof(*own));
+        if (own == NULL) return false;
+        walk->own = own;
+        walk->own_capacity = capacity;
+    }
+    if ((walk->own[walk->own_count].path = hb_text_copy(rel)) == NULL) return false;
+    walk->own[walk->own_count++].size = entry->size;
+    return true;
+}
+
+static int hb_own_by_size(const void *a, const void *b)
+{
+    const HbOwnFile *left = (const HbOwnFile *)a, *right = (const HbOwnFile *)b;
+    if (left->size != right->size) return left->size < right->size ? -1 : 1;
+    return strcmp(left->path, right->path);
+}
+
+static int hb_own_by_path(const void *a, const void *b)
+{
+    return strcmp(((const HbOwnFile *)a)->path, ((const HbOwnFile *)b)->path);
+}
+
+/* The smallest of them go into out->own, as many as its limits hold. */
+static bool hb_own_choose(HbWrittenWalk *walk)
+{
+    NkPbpHomebrewWritten *out = walk->out;
+    uint64_t left = NK_PBP_HOMEBREW_OWN_MAX_BYTES;
+    size_t count = 0;
+    if (walk->own_count > 1u) qsort(walk->own, walk->own_count, sizeof(*walk->own), hb_own_by_size);
+    while (count < walk->own_count && count < NK_PBP_HOMEBREW_OWN_MAX_FILES &&
+           walk->own[count].size <= left)
+        left -= walk->own[count++].size;
+    if (count == 0u) return true;
+    qsort(walk->own, count, sizeof(*walk->own), hb_own_by_path);
+    if ((out->own = (char **)calloc(count, sizeof(*out->own))) == NULL) return false;
+    for (; out->own_count < count; ++out->own_count) {
+        out->own[out->own_count] = walk->own[out->own_count].path;
+        walk->own[out->own_count].path = NULL;
+    }
     return true;
 }
 
@@ -2858,14 +2985,15 @@ static bool hb_manifest_has_folder(const HbManifest *manifest, const char *rel)
    NK_PBP_HOMEBREW_FOLDER_MAX_DEPTH. */
 static bool hb_written_walk(HbWrittenWalk *walk, const char *rel)
 {
+    const HbOnStick *program = walk->program;
     HbList list;
     size_t skipped = 0;
     bool ok;
     memset(&list, 0, sizeof(list));
-    if ((rel[0] ? !hb_join_rel(walk->path, sizeof(walk->path), walk->target, rel)
-                : (size_t)snprintf(walk->path, sizeof(walk->path), "%s", walk->target) >=
+    if ((rel[0] ? !hb_join_rel(walk->path, sizeof(walk->path), program->target, rel)
+                : (size_t)snprintf(walk->path, sizeof(walk->path), "%s", program->target) >=
                       sizeof(walk->path)) ||
-        !hb_real_within(walk->path, walk->target_real))
+        !hb_real_within(walk->path, program->target_real))
         return false;
     ok = nk_platform_list_dir_counted(walk->path, hb_list_add, &list, &skipped) && skipped == 0u &&
          !list.failed;
@@ -2880,18 +3008,18 @@ static bool hb_written_walk(HbWrittenWalk *walk, const char *rel)
              (!walk->go_on || walk->go_on(walk->context));
         if (!ok) break;
         if (entry->folder) {
-            ok = hb_manifest_has_folder(walk->manifest, child) ? hb_written_walk(walk, child)
-                                                               : hb_written_add(walk, child);
+            ok = hb_manifest_has_folder(&program->manifest, child) ? hb_written_walk(walk, child)
+                                                                   : hb_written_add(walk, child);
             continue;
         }
-        origin = hb_join_rel(walk->path, sizeof(walk->path), walk->target, child)
-                     ? hb_file_origin(walk->manifest, walk->placed, child, walk->path)
+        origin = hb_join_rel(walk->path, sizeof(walk->path), program->target, child)
+                     ? hb_file_origin(&program->manifest, &program->placed, child, walk->path)
                      : HB_FILE_UNREAD;
         if (origin == HB_FILE_UNREAD || origin == HB_FILE_EARLIER ||
             (origin == HB_FILE_WRITTEN && strcmp(child, "EBOOT.PBP") == 0)) {
             ok = false;
-        } else if (origin == HB_FILE_WRITTEN) {
-            ok = hb_written_add(walk, child);
+        } else {
+            ok = origin == HB_FILE_WRITTEN ? hb_written_add(walk, child) : hb_own_add(walk, child);
         }
     }
     hb_list_free(&list);
@@ -2902,40 +3030,77 @@ bool nk_pbp_homebrew_written(const char *iso_path, const char *folder, const cha
                              bool (*go_on)(void *context), void *context,
                              NkPbpHomebrewWritten *out)
 {
-    char game[HB_PATH_MAX], target[HB_PATH_MAX], stick_real[HB_PATH_MAX], target_real[HB_PATH_MAX];
-    char record[HB_PATH_MAX];
-    HbManifest manifest;
-    HbPlaced placed;
+    HbOnStick *program;
     HbWrittenWalk *walk;
     bool ok;
     memset(out, 0, sizeof(*out));
-    if (!iso_path || !folder || !memstick_root || !hb_name_valid(folder, strlen(folder)) ||
-        !hb_game_dir(memstick_root, game, sizeof(game)) ||
-        !hb_join(target, sizeof(target), game, folder) || hb_state(target) != HB_FOLDER ||
-        !nk_platform_real_path(memstick_root, stick_real, sizeof(stick_real)) ||
-        !nk_platform_real_path(target, target_real, sizeof(target_real)) ||
-        !hb_path_within(target_real, stick_real) ||
-        !hb_version_read(iso_path, folder, &manifest, out->version))
-        return false;
-    if (!hb_folder_record_read(iso_path, target_real, &placed, record, sizeof(record))) {
-        hb_manifest_free(&manifest);
-        return false;
-    }
+    if ((program = hb_on_stick_open(iso_path, folder, memstick_root, out->version)) == NULL) return false;
     walk = (HbWrittenWalk *)calloc(1u, sizeof(*walk));
     if (walk != NULL) {
-        walk->manifest = &manifest;
-        walk->placed = &placed;
-        walk->target = target;
-        walk->target_real = target_real;
+        walk->program = program;
         walk->go_on = go_on;
         walk->context = context;
         walk->out = out;
     }
-    ok = walk != NULL && hb_written_walk(walk, "");
+    ok = walk != NULL && hb_written_walk(walk, "") && hb_own_choose(walk);
+    for (size_t i = 0; walk != NULL && i < walk->own_count; ++i) free(walk->own[i].path);
+    if (walk != NULL) free(walk->own);
     free(walk);
-    hb_placed_free(&placed);
-    hb_manifest_free(&manifest);
+    hb_on_stick_close(program);
     if (!ok) nk_pbp_homebrew_written_free(out);
+    return ok;
+}
+
+bool nk_pbp_homebrew_changed(const char *iso_path, const char *folder, const char *memstick_root,
+                             bool (*go_on)(void *context), void *context,
+                             NkPbpHomebrewWritten *out)
+{
+    HbOnStick *program;
+    HbWrittenWalk *walk;
+    bool ok;
+    memset(out, 0, sizeof(*out));
+    if ((program = hb_on_stick_open(iso_path, folder, memstick_root, out->version)) == NULL) return false;
+    walk = (HbWrittenWalk *)calloc(1u, sizeof(*walk));
+    if ((ok = walk != NULL)) walk->out = out;
+    for (size_t i = 0; ok && i < program->manifest.count; ++i) {
+        const HbEntry *entry = &program->manifest.items[i];
+        HbState state;
+        if (entry->kind != 'F' || strcmp(entry->rel, "EBOOT.PBP") == 0) continue;
+        ok = (!go_on || go_on(context)) &&
+             hb_join_rel(walk->path, sizeof(walk->path), program->target, entry->rel);
+        if (!ok) break;
+        state = hb_state(walk->path);
+        if (state == HB_MISSING) continue;
+        ok = state == HB_FILE && hb_real_within(walk->path, program->target_real);
+        if (!ok) break;
+        const HbFileOrigin origin =
+            hb_file_origin(&program->manifest, &program->placed, entry->rel, walk->path);
+        ok = origin != HB_FILE_UNREAD && (origin != HB_FILE_WRITTEN || hb_written_add(walk, entry->rel));
+    }
+    free(walk);
+    hb_on_stick_close(program);
+    if (!ok) nk_pbp_homebrew_written_free(out);
+    return ok;
+}
+
+bool nk_pbp_homebrew_copy_own(const char *iso_path, const char *folder, const char *version,
+                              const char *rel, const char *to, char *problem, size_t problem_size)
+{
+    char root[HB_PATH_MAX], path[HB_PATH_MAX], from[HB_PATH_MAX];
+    char now[HB_HEX_LEN + 1u], hex[HB_HEX_LEN + 1u];
+    const HbEntry *entry;
+    HbManifest manifest;
+    bool ok;
+    hb_problem(problem, problem_size, "The copy of the program's folder beside %.300s is damaged. Add the "
+               "program's EBOOT.PBP again.", iso_path);
+    if (!hb_version_read(iso_path, folder, &manifest, now)) return false;
+    entry = strcmp(now, version) == 0 ? hb_manifest_file(&manifest, rel) : NULL;
+    ok = entry != NULL && nk_pbp_homebrew_view_root(iso_path, root, sizeof(root)) &&
+         hb_game_dir(root, path, sizeof(path)) && hb_join(root, sizeof(root), path, folder) &&
+         hb_join_rel(from, sizeof(from), root, rel) &&
+         hb_copy_file(from, to, entry->size, entry->hex, hex, NULL, problem, problem_size);
+    if (ok && problem != NULL && problem_size > 0) problem[0] = '\0';
+    hb_manifest_free(&manifest);
     return ok;
 }
 

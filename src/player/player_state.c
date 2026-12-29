@@ -19358,8 +19358,8 @@ static void player_saves_drop_backup(const char *path) {
 }
 
 /* The note of a backup, its archive's comment, for Restore. PROGRAM names the program whose files it
-   holds in place of the program's whole folder: "<this><version> PSP/GAME/<folder>". A backup of a
-   game's own folder that leaves out anything has that note or UNITS; without one it is all of it. */
+   holds in place of the program's whole folder: "<this><version> PSP/GAME/<folder>". A backup that
+   leaves out anything has that note or UNITS; one of a game's own folder without either is all of it. */
 #define PLAYER_BACKUP_NOTE "nakagawa-"
 #define PLAYER_BACKUP_PROGRAM PLAYER_BACKUP_NOTE "program "
 #define PLAYER_BACKUP_UNITS PLAYER_BACKUP_NOTE "units\n"
@@ -20296,6 +20296,13 @@ static bool player_saves_copy_tree(const char *from, const char *to, unsigned de
 
 /* ---- The Saves page on the shared Memory Stick (#2744; player_state.h, PlayerSavesPlace) ---- */
 
+static bool player_saves_first_entry(const char *name, bool is_dir, void *ctx) {
+    (void)name;
+    (void)is_dir;
+    (void)ctx;
+    return false;
+}
+
 PlayerSavesPlace player_app_saves_place(const char **code) {
     char saves[NK_MAX_PATH];
     NkMemstickLayout layout;
@@ -20307,7 +20314,16 @@ PlayerSavesPlace player_app_saves_place(const char **code) {
         return PLAYER_SAVES_REFUSED;
     }
     read = nk_memstick_layout_read(saves, &layout, NULL, 0u);
-    if (read == NK_MEMSTICK_LAYOUT_ABSENT) return PLAYER_SAVES_OLD_FOLDER;
+    if (read == NK_MEMSTICK_LAYOUT_ABSENT) {
+        /* Windows says that a record isn't there also in a folder that this account may not open, and
+           then nothing tells what the folder holds (#5988). */
+        NkMemstickPaths paths;
+        if (!nk_platform_dir_exists(saves) ||
+            nk_platform_list_dir(saves, player_saves_first_entry, NULL) ||
+            !nk_memstick_layout_paths(saves, &paths) || !nk_memstick_saves_denied(&paths))
+            return PLAYER_SAVES_OLD_FOLDER;
+        read = NK_MEMSTICK_LAYOUT_IO;
+    }
     if (read != NK_MEMSTICK_LAYOUT_OK) {
         if (code) *code = nk_memstick_layout_result_code(read);
         return PLAYER_SAVES_REFUSED;
@@ -20421,12 +20437,14 @@ typedef struct PlayerStick {
        for a backup beside the saves, set by player_stick_mark_left_out. */
     bool *installs;
     bool *left_out;
-    /* A homebrew title's own folder of which a backup holds only what the program wrote (#5625): the
-       unit's index, those paths on the stick, and the archive's note, which says so. NULL and "" while
-       it is one folder like any other (player_stick_split_program). */
+    /* A homebrew title's own folder of which a backup holds only what the program wrote and, as the last
+       own_count paths, its small own files (#5625): the unit's index, those paths on the stick, and the
+       archive's note, which says so. NULL and "" while it is one folder like any other
+       (player_stick_split_program). */
     size_t program;
     char **written;
     size_t written_count;
+    size_t own_count;
     char note[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 128u];
 } PlayerStick;
 
@@ -20434,8 +20452,13 @@ static void player_stick_unsplit(PlayerStick *stick) {
     for (size_t i = 0u; stick->written && i < stick->written_count; ++i) free(stick->written[i]);
     free(stick->written);
     stick->written = NULL;
-    stick->written_count = 0u;
+    stick->written_count = stick->own_count = 0u;
     stick->note[0] = '\0';
+}
+
+/* The program's own files leave the backup: they don't fit in it beside what the program wrote. */
+static void player_stick_drop_own(PlayerStick *stick) {
+    for (; stick->own_count > 0u; --stick->own_count) free(stick->written[--stick->written_count]);
 }
 
 static void player_stick_close(PlayerStick *stick) {
@@ -20861,6 +20884,7 @@ static bool player_stick_resolve(const char *stick, const char *relative, char *
     char host[NK_MAX_PATH * 2];
     const char *at = relative;
     size_t used = 0u;
+    unsigned depth = 0u;   /* PSP, SAVEDATA or GAME, the unit; below it are a program's own files */
     bool present = !nk_platform_path_missing(stick);
     char sep = nk_platform_path_separator();
     *exists = false;
@@ -20891,8 +20915,9 @@ static bool player_stick_resolve(const char *stick, const char *relative, char *
                 return false;
             }
             /* An unmatched spelling can still be a sibling's normalized name on another
-               host. Don't create a second slot when we cannot compare the two portably. */
-            if (!lookup.found && lookup.non_ascii && player_non_ascii(part)) {
+               host. Don't create a second slot when we cannot compare the two portably. A file of a
+               program is no slot: beside one of another form of its name it replaces nothing. */
+            if (depth <= 2u && !lookup.found && lookup.non_ascii && player_non_ascii(part)) {
                 if (unsure) *unsure = true;
                 return false;
             }
@@ -20915,6 +20940,7 @@ static bool player_stick_resolve(const char *stick, const char *relative, char *
         } else {
             present = found;
         }
+        ++depth;
     }
     return used > 0u;
 }
@@ -22778,8 +22804,8 @@ static bool player_stick_still_wanted(void *app) {
 }
 
 /* A homebrew program keeps its saves in its own folder in PSP/GAME. What it wrote or changed there goes
-   into a backup; the rest is its own files, which its import has (#5625). Where that can't be told, the
-   folder stays one unit. */
+   into a backup, and so do its small own files, as a save that came with the folder looks like them; the
+   rest its import has (#5625). Where that can't be told, the folder stays one unit. */
 static void player_stick_split_program(PlayerApp *app, PlayerStick *stick, const GameRecord *game) {
     char folder[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
     char unit[sizeof(folder) + 16u];
@@ -22794,18 +22820,21 @@ static void player_stick_split_program(PlayerApp *app, PlayerStick *stick, const
     if (at == stick->units.unit_count ||
         !nk_pbp_homebrew_written(game->iso_path, folder, stick->paths.stick, player_stick_still_wanted,
                                  app, &written)) return;
-    bool ok = (stick->written = (char **)calloc(written.count + 1u, sizeof(*stick->written))) != NULL;
-    for (size_t i = 0u; ok && i < written.count; ++i) {
-        const size_t size = strlen(unit) + strlen(written.paths[i]) + 2u;
+    const size_t count = written.count + written.own_count;
+    bool ok = (stick->written = (char **)calloc(count + 1u, sizeof(*stick->written))) != NULL;
+    for (size_t i = 0u; ok && i < count; ++i) {
+        const char *rel = i < written.count ? written.paths[i] : written.own[i - written.count];
+        const size_t size = strlen(unit) + strlen(rel) + 2u;
         char *path = (char *)malloc(size);
         ok = path != NULL;
         if (!ok) break;
-        snprintf(path, size, "%s/%s", unit, written.paths[i]);
+        snprintf(path, size, "%s/%s", unit, rel);
         stick->written[stick->written_count++] = path;
     }
     if (ok) {
         stick->program = at;
-        if (written.count > 0u)
+        stick->own_count = written.own_count;
+        if (count > 0u)
             snprintf(stick->note, sizeof(stick->note), PLAYER_BACKUP_PROGRAM "%s %s\n",
                      written.version, unit);
     } else {
@@ -22872,11 +22901,15 @@ static size_t player_stick_mark_left_out(PlayerApp *app, PlayerStick *stick, boo
     const size_t first = *saves_fit ? 0u : used;
     for (size_t i = 0; installs && i < count; ++i) {
         if (!stick->installs[i]) continue;
-        const size_t with = player_stick_add_unit(stick, i, paths, used);
-        stick->left_out[i] = player_saves_past_caps(
-            nk_zip_measure_paths(stick->paths.stick, paths + first, with - first, NULL, NULL, &watch,
-                                 &zerr));
-        if (!stick->left_out[i]) used = with;
+        for (;;) {
+            const size_t with = player_stick_add_unit(stick, i, paths, used);
+            stick->left_out[i] = player_saves_past_caps(
+                nk_zip_measure_paths(stick->paths.stick, paths + first, with - first, NULL, NULL, &watch,
+                                     &zerr));
+            if (!stick->left_out[i]) used = with;
+            if (!stick->left_out[i] || i != stick->program || stick->own_count == 0u) break;
+            player_stick_drop_own(stick);
+        }
     }
     return used;
 }
@@ -22901,8 +22934,9 @@ static const char **player_stick_paths_room(PlayerApp *app, PlayerStick *stick, 
 /* The title's units that go into a backup, in stick order (#5625). The backup before play leaves out
    a disc game's installs, which nothing here deletes or replaces and whose files are on its disc, so
    it stays as small as the saves; a homebrew program keeps its saves in its PSP/GAME folder, so that
-   goes along. Of that folder this backup and Back up saves hold only what the program wrote, and
-   stick->note says so for the archive; the other kinds, made before a change, hold it whole.
+   goes along. Of that folder this backup and Back up saves hold what the program wrote and its small own
+   files; the other kinds, made before a change, hold it whole. stick->note says for the archive that it
+   holds a part of a program's folder, or that a unit is left out.
    False with the reason in error, and in *why when given, when the saves alone don't fit or memory
    runs out. Free *out_paths, whose strings are the stick's. */
 static bool player_stick_backup_paths(PlayerApp *app, PlayerStick *stick, const GameRecord *game,
@@ -22933,10 +22967,15 @@ static bool player_stick_backup_paths(PlayerApp *app, PlayerStick *stick, const 
     }
     /* Back into stick order, which a backup's digest follows. */
     size_t kept = 0u;
+    bool whole = true;
     for (size_t i = 0; i < stick->units.unit_count; ++i) {
-        if (stick->left_out[i] || (!installs && stick->installs[i])) continue;
-        kept = player_stick_add_unit(stick, i, paths, kept);
+        const size_t before = kept;
+        if (!stick->left_out[i] && (installs || !stick->installs[i]))
+            kept = player_stick_add_unit(stick, i, paths, kept);
+        whole = whole && kept > before;
     }
+    if (!whole && !stick->note[0])
+        snprintf(stick->note, sizeof(stick->note), "%s", PLAYER_BACKUP_UNITS);
     *out_paths = paths;
     *out_count = kept;
     return true;
@@ -22981,7 +23020,6 @@ static bool player_stick_backup_part(PlayerApp *app, PlayerStick *stick, const G
         *count = 0u;
         return false;
     }
-    if (!stick->note[0]) snprintf(stick->note, sizeof(stick->note), "%s", PLAYER_BACKUP_UNITS);
     return true;
 }
 
@@ -24404,12 +24442,15 @@ typedef struct {
     char unit[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 16u];   /* "PSP/GAME/<folder>", "" without a note */
 } PlayerBackupProgram;
 
-/* False when the note is damaged. A comment that another program gave the archive is no note. */
+/* False when the note is damaged, or one that only a later Nakagawa knows. A comment that another
+   program gave the archive is no note. */
 static bool player_backup_program(const NkZipReader *reader, PlayerBackupProgram *out) {
     const char *note = nk_zip_reader_comment(reader);
     const char *unit;
     memset(out, 0, sizeof(*out));
-    if (strncmp(note, PLAYER_BACKUP_PROGRAM, sizeof(PLAYER_BACKUP_PROGRAM) - 1u) != 0) return true;
+    if (strncmp(note, PLAYER_BACKUP_PROGRAM, sizeof(PLAYER_BACKUP_PROGRAM) - 1u) != 0)
+        return strncmp(note, PLAYER_BACKUP_NOTE, sizeof(PLAYER_BACKUP_NOTE) - 1u) != 0 ||
+               strcmp(note, PLAYER_BACKUP_UNITS) == 0;
     note += sizeof(PLAYER_BACKUP_PROGRAM) - 1u;
     unit = strchr(note, ' ');
     if (!unit || (size_t)(unit++ - note) != sizeof(out->version) - 1u ||
@@ -24424,6 +24465,8 @@ typedef struct {
     char stick_path[NK_MAX_PATH];  /* as the stick spells it */
     size_t folder;                 /* a file of a program's folder: the length of that unit in both
                                       paths, else 0 */
+    bool empty_folder;             /* no file: a folder with nothing in it that the program made */
+    bool from_import;              /* the archive doesn't hold it: it had the import's bytes then */
     bool write;                    /* false: another game's or a shared unit, not written */
     bool replace;                  /* the stick has it: it moves to Kept copies first */
     bool backed_up;                /* the backup made first holds the one it replaces; an unclaimed
@@ -24431,6 +24474,117 @@ typedef struct {
     bool kept;                     /* the one it replaces is in Kept copies now */
     bool written;
 } PlayerRestoreUnit;
+
+/* One more unit with that path, and nothing else set. NULL when memory runs out. */
+static PlayerRestoreUnit *player_restore_add_unit(PlayerRestoreUnit **units, size_t *count,
+                                                  size_t *capacity, const char *path) {
+    if (*count == *capacity) {
+        const size_t more = *capacity ? *capacity * 2u : 16u;
+        PlayerRestoreUnit *grown = more > 2u * (NK_ZIP_MAX_ENTRIES + NK_PBP_HOMEBREW_FOLDER_MAX_ENTRIES)
+            ? NULL : (PlayerRestoreUnit *)realloc(*units, more * sizeof(**units));
+        if (!grown) return NULL;
+        *units = grown;
+        *capacity = more;
+    }
+    PlayerRestoreUnit *unit = &(*units)[(*count)++];
+    memset(unit, 0, sizeof(*unit));
+    memcpy(unit->path, path, strlen(path) + 1u);
+    return unit;
+}
+
+/* Whether the archive has an entry below its folder entry `folder`, whose name ends in "/". */
+static bool player_restore_has_below(const NkZipReader *reader, const char *folder) {
+    const size_t length = strlen(folder);
+    for (size_t i = 0u; i < nk_zip_reader_count(reader); ++i) {
+        NkZipEntryInfo info;
+        if (nk_zip_reader_entry(reader, i, &info) && strncmp(info.name, folder, length) == 0 &&
+            info.name[length]) return true;
+    }
+    return false;
+}
+
+/* A file of the program that its import has and the archive doesn't had the import's bytes when the
+   backup was made. Each one that the program changed since then gets them back (#5625). False when it
+   can't be told which, or one of them can't be replaced. */
+static bool player_restore_add_changed(PlayerApp *app, const GameRecord *game, const PlayerStick *stick,
+                                       const PlayerBackupProgram *program, PlayerRestoreUnit **units,
+                                       size_t *count, size_t *capacity, size_t *to_write) {
+    const size_t archived = *count;
+    NkPbpHomebrewWritten changed;
+    /* Without the folder the next start puts every file of the import there. */
+    if (player_stick_is_missing(stick, program->unit)) return true;
+    if (!nk_pbp_homebrew_changed(game->iso_path, program->unit + strlen("PSP/GAME/"), stick->paths.stick,
+                                 player_stick_still_wanted, app, &changed)) return false;
+    bool ok = true;
+    for (size_t i = 0u; ok && i < changed.count; ++i) {
+        char path[NK_MAX_PATH];
+        const int length = snprintf(path, sizeof(path), "%s/%s", program->unit, changed.paths[i]);
+        bool there = false, exists, is_dir;
+        ok = length > 0 && (size_t)length < sizeof(path);
+        for (size_t at = 0u; ok && !there && at < archived; ++at) {
+            there = player_name_begins((*units)[at].path, path) &&
+                    ((*units)[at].path[length] == '\0' || (*units)[at].path[length] == '/');
+        }
+        if (!ok || there) continue;
+        PlayerRestoreUnit *unit = player_restore_add_unit(units, count, capacity, path);
+        ok = unit && player_stick_resolve(stick->paths.stick, path, unit->stick_path,
+                                          sizeof(unit->stick_path), &exists, &is_dir, NULL) &&
+             exists && !is_dir;
+        if (!ok) break;
+        unit->folder = strlen(program->unit);
+        unit->from_import = unit->write = unit->replace = true;
+        ++*to_write;
+    }
+    nk_pbp_homebrew_written_free(&changed);
+    return ok;
+}
+
+/* Whether two files have the same bytes; false also when one of them can't be read. */
+static bool player_files_same(const char *one, const char *other) {
+    unsigned char a[16384], b[sizeof(a)];
+    FILE *first = nk_platform_open_regular_file(one);
+    FILE *second = first ? nk_platform_open_regular_file_shared(other) : NULL;
+    bool same = second != NULL;
+    for (size_t got = sizeof(a); same && got == sizeof(a);) {
+        got = fread(a, 1u, sizeof(a), first);
+        same = fread(b, 1u, sizeof(b), second) == got && memcmp(a, b, got) == 0 && !ferror(first) &&
+               !ferror(second);
+    }
+    if (second) (void)fclose(second);
+    if (first) (void)fclose(first);
+    return same;
+}
+
+/* With the archive unpacked in `staging`: a file of the program that the stick has with the same bytes
+   stays, and each one that the archive doesn't hold comes from the import. False when the work was
+   stopped, or with what is wrong in error. */
+static bool player_restore_stage_program(PlayerApp *app, const GameRecord *game,
+                                         const PlayerStick *stick, const PlayerBackupProgram *program,
+                                         const char *staging, PlayerRestoreUnit *units, size_t count,
+                                         size_t *to_write, char *error, size_t error_size) {
+    for (size_t i = 0u; i < count; ++i) {
+        PlayerRestoreUnit *unit = &units[i];
+        char from[NK_MAX_PATH * 2], to[NK_MAX_PATH * 2];
+        if (!unit->write || !unit->replace || !unit->folder) continue;
+        if (!player_saves_go_on(app, 0u)) return false;
+        if (!player_stick_join(staging, unit->path, from, sizeof(from)) ||
+            !player_path_parent_folder(from, to, sizeof(to)) || !nk_platform_mkdir_p(to) ||
+            !player_stick_join(stick->paths.stick, unit->stick_path, to, sizeof(to))) {
+            player_saves_error(error, error_size, "A folder for %s could not be made, so the restore "
+                               "stopped.", unit->path);
+            return false;
+        }
+        if (unit->from_import) {
+            if (!nk_pbp_homebrew_copy_own(game->iso_path, program->unit + strlen("PSP/GAME/"),
+                                          program->version, unit->path + unit->folder + 1u, from, error,
+                                          error_size)) return false;
+        } else if (player_files_same(from, to)) {
+            unit->write = false;
+            --*to_write;
+        }
+    }
+    return true;
+}
 
 /* The unit on the stick that says whose this is. */
 static const char *player_restore_owner(const PlayerRestoreUnit *unit, char out[NK_MAX_PATH]) {
@@ -24705,8 +24859,12 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         /* Of a program's folder the archive has some files, and each goes back on its own. */
         const bool program_file = program.unit[0] && nk_ascii_casecmp(unit, program.unit) == 0;
         if (program_file) {
-            if (info.is_folder) continue;
-            snprintf(unit, sizeof(unit), "%s", info.name);
+            size_t length = strlen(info.name);
+            if (info.is_folder && player_restore_has_below(reader, info.name)) continue;
+            if (info.is_folder) --length;
+            if (length <= strlen(program.unit) || length >= sizeof(unit)) continue;
+            memcpy(unit, info.name, length);
+            unit[length] = '\0';
         }
         for (at = 0u; at < count && nk_ascii_casecmp(units[at].path, unit) != 0; ++at) {
         }
@@ -24718,22 +24876,14 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
             }
             continue;
         }
-        if (count == capacity) {
-            size_t grown_capacity = capacity ? capacity * 2u : 16u;
-            PlayerRestoreUnit *grown = grown_capacity > NK_ZIP_MAX_ENTRIES
-                ? NULL : (PlayerRestoreUnit *)realloc(units, grown_capacity * sizeof(*units));
-            if (!grown) {
-                player_saves_error(error, error_size, "There was not enough memory to restore the "
-                                   "backup. Nothing was restored.");
-                goto done;
-            }
-            units = grown;
-            capacity = grown_capacity;
+        PlayerRestoreUnit *added = player_restore_add_unit(&units, &count, &capacity, unit);
+        if (!added) {
+            player_saves_error(error, error_size, "There was not enough memory to restore the "
+                               "backup. Nothing was restored.");
+            goto done;
         }
-        memset(&units[count], 0, sizeof(units[count]));
-        memcpy(units[count].path, unit, strlen(unit) + 1u);
-        units[count].folder = program_file ? strlen(program.unit) : 0u;
-        ++count;
+        added->folder = program_file ? strlen(program.unit) : 0u;
+        added->empty_folder = program_file && info.is_folder;
     }
     /* What each unit meets on the stick: nothing (written), a unit only the title uses or an unclaimed one
        (replaced, the old one to Kept copies), or another game's or a shared one (not written). */
@@ -24748,8 +24898,17 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
             continue;
         }
         bool unsure = false;
-        if (!player_stick_resolve(stick.paths.stick, unit->path, unit->stick_path,
-                                  sizeof(unit->stick_path), &exists, &is_dir, &unsure)) {
+        const bool resolved = player_stick_resolve(stick.paths.stick, unit->path, unit->stick_path,
+                                                   sizeof(unit->stick_path), &exists, &is_dir, &unsure);
+        /* The files of a program belong together. When one has no place there, all of them stay out,
+           and the other saves go back. */
+        if (unit->folder && (!resolved || (exists && is_dir != unit->empty_folder))) {
+            program_fits = false;
+            program_changed = true;
+            continue;
+        }
+        if (unit->empty_folder && exists) continue;
+        if (!resolved) {
             if (unsure && !own_folder) {
                 player_saves_error(error, error_size, "Nakagawa couldn't tell whether %s is already "
                                    "on the shared Memory Stick. Nothing was restored.", unit->path);
@@ -24767,23 +24926,33 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         }
         mine = player_stick_find(stick.units.units, stick.units.unit_count,
                                  player_restore_owner(unit, owner));
-        if (!(unit->folder && is_dir) &&
-            ((mine && mine->owner != NK_MEMSTICK_OWNER_SHARED) ||
-             (!mine && player_stick_find(stick.units.unclaimed, stick.units.unclaimed_count,
-                                         owner)))) {
+        if ((mine && mine->owner != NK_MEMSTICK_OWNER_SHARED) ||
+            (!mine && player_stick_find(stick.units.unclaimed, stick.units.unclaimed_count, owner))) {
             unit->write = true;
             unit->replace = exists;
             ++to_write;
             continue;
         }
-        if (is_dir && (unit->folder ||
-                       (!mine && !player_restore_listed_unit_path(unit->stick_path)))) {
+        if (is_dir && !unit->folder && !mine && !player_restore_listed_unit_path(unit->stick_path)) {
             /* A folder the stick holds other units in, where the backup has a file. */
             player_restore_no_fit(&stick, unit->path, "a folder is there", error, error_size);
             goto done;
         }
         if (unit->folder) program_shared = true;
         else player_saves_name_note(skipped_note, sizeof(skipped_note), &skipped, unit->path);
+    }
+    if (program_fits && !program_shared &&
+        !player_restore_add_changed(app, game, &stick, &program, &units, &count, &capacity, &to_write)) {
+        if (!player_saves_go_on(app, 0u)) {
+            result = PLAYER_SAVES_STOPPED;
+            goto done;
+        }
+        program_changed = true;
+    }
+    for (size_t i = 0u; program_changed && i < count; ++i) {
+        to_write -= units[i].folder && units[i].write;
+        units[i].write = units[i].write && !units[i].folder;
+        units[i].replace = units[i].replace && !units[i].folder;
     }
     if (program_shared)
         player_saves_name_note(skipped_note, sizeof(skipped_note), &skipped, program.unit);
@@ -24794,6 +24963,8 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         } else if (skipped.count > 0u) {
             player_saves_error(error, error_size, "Nothing was restored: every save in the backup "
                                "is another game's or shared with one (%s).", skipped_note);
+        } else if (count > 0u) {
+            result = PLAYER_SAVES_DONE;   /* empty folders that are there already */
         } else {
             player_saves_error(error, error_size, "The backup %s holds no saves, so nothing was "
                                "restored.", name);
@@ -24851,9 +25022,24 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     status = nk_zip_reader_extract(reader, staging, &zerr);
     nk_zip_reader_close(reader);
     reader = NULL;
+    sub[0] = '\0';
+    const bool staged = status == NK_ZIP_OK &&
+                        player_restore_stage_program(app, game, &stick, &program, staging, units, count,
+                                                     &to_write, sub, sizeof(sub));
     if (status == NK_ZIP_ERR_STOPPED || (status == NK_ZIP_OK && !player_saves_commit(app))) {
         player_saves_refused(app, staging, NULL, safety);
         result = PLAYER_SAVES_STOPPED;
+        goto done;
+    }
+    if (status == NK_ZIP_OK && (!staged || to_write == 0u)) {
+        player_saves_refused(app, staging, NULL, safety);
+        if (!staged) {
+            player_saves_error(error, error_size, "%s Nothing was restored.", sub);
+        } else {
+            /* Every file of the program is as the backup has it. */
+            player_restore_say_not_restored(skipped_note, "", error, error_size);
+            result = PLAYER_SAVES_DONE;
+        }
         goto done;
     }
     if (status != NK_ZIP_OK) {
