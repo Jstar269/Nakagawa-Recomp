@@ -1244,10 +1244,13 @@ static PlayerUiAction controller_layout(NkUi *ui, const PlayerUiControllerModel 
     NkTouchArea area = {0, 0, w * fit, h * fit, model->per_mm * fit};
     NkTouchZone zones[NK_TOUCH_ZONE_COUNT];
     nk_touch_layout_zones(&area, saved, zones);
-    const bool held = nk_ui_pointer_held(ui);
     float x, y;
+    /* A drag is saved on the frame of its lift, when a finger points nowhere any more. A press
+       that follows in the same frame starts its drag in the next. */
+    const bool lifted = nk_ui_pointer_lift(ui, &x, &y);
+    const bool held = nk_ui_pointer_held(ui) && !lifted;
     NkUiRect rect;
-    if (nk_ui_element_rect(ui, PAD_ID_PREVIEW, &rect) && nk_ui_pointer_at(ui, &x, &y)) {
+    if (nk_ui_element_rect(ui, PAD_ID_PREVIEW, &rect) && (lifted || nk_ui_pointer_at(ui, &x, &y))) {
         x -= rect.x;
         y -= rect.y;
         if (held && !e->held) {

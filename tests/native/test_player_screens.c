@@ -9674,17 +9674,54 @@ static void test_controller_touch_pad(void) {
 }
 
 /* Android launcher events (#6169). Keys and a D-pad both send Nav and Activate. */
-static PlayerUiAction layout_pointer(NkUi *ui, float x, float y, bool down) {
+static void push_layout_pointer(NkUi *ui, float x, float y, bool down, bool finger, bool cancelled) {
     NkUiEvent pointer = {0};
     pointer.type = NK_UI_EV_POINTER;
     pointer.x = x;
     pointer.y = y;
     pointer.down = down;
+    pointer.finger = finger;
+    pointer.cancelled = cancelled;
     nk_ui_push_event(ui, &pointer);
+}
+
+static PlayerUiAction layout_frame(NkUi *ui) {
     nk_ui_begin(ui, 0);
     PlayerUiAction result = draw_controller_case(ui, FLOW_CONTROLLER_GAME);
     CHECK(end_frame(ui) != NULL, "layout frame");
     return result;
+}
+
+static PlayerUiAction layout_pointer(NkUi *ui, float x, float y, bool down) {
+    push_layout_pointer(ui, x, y, down, false, false);
+    return layout_frame(ui);
+}
+
+/* A finger is gone on the frame of its lift (#6188), and that frame saves the drag (#6169). */
+static void check_layout_finger(NkUi *ui, const NkUiRect *pad) {
+    NkTouchButton *l = &g_layouts[0].button[NK_TOUCH_ZONE_L];
+    const NkTouchButton before = *l;
+    const float x = pad->x + pad->w * l->x / 1000, y = pad->y + pad->h * l->y / 1000;
+    const float right = x + pad->w / 10, down = y + pad->h / 10;
+    push_layout_pointer(ui, x, y, true, true, false);
+    (void)layout_frame(ui);
+    push_layout_pointer(ui, right, y, true, true, false);
+    (void)layout_frame(ui);
+    push_layout_pointer(ui, right, y, false, true, true);
+    CHECK(!controller_op_is(layout_frame(ui), PLAYER_UI_CONTROLLER_LAYOUT_CHANGED, 0) &&
+          !memcmp(l, &before, sizeof(before)), "a cancelled touch moves nothing");
+    push_layout_pointer(ui, x, y, true, true, false);
+    (void)layout_frame(ui);
+    push_layout_pointer(ui, right, y, true, true, false);
+    (void)layout_frame(ui);
+    /* The next touch comes in the same frame, at the button's old place. */
+    push_layout_pointer(ui, right, y, false, true, false);
+    push_layout_pointer(ui, x, down, true, true, false);
+    CHECK(controller_op_is(layout_frame(ui), PLAYER_UI_CONTROLLER_LAYOUT_CHANGED, 0) &&
+          abs(l->x - before.x - 100) < 3 && l->y == before.y, "a finger's drag is saved where it was lifted");
+    push_layout_pointer(ui, x, down, false, true, false);
+    CHECK(!controller_op_is(layout_frame(ui), PLAYER_UI_CONTROLLER_LAYOUT_CHANGED, 0),
+          "a tap moves nothing");
 }
 
 static void test_controller_layout(void) {
@@ -9721,6 +9758,7 @@ static void test_controller_layout(void) {
     CHECK(nk_ui_element_rect(ui, nk_ui_child_id(NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x410u), 1u), &drawn) &&
           fabsf(drawn.x - pad.x - pad.w / 2) < 2 && fabsf(drawn.y - pad.y - pad.h / 2) < 2,
           "the preview draws L where the drag left it");
+    check_layout_finger(ui, &pad);
     (void)activate_flow_button(NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x431u), FLOW_CONTROLLER_GAME);
     float x = pad.x + pad.w * l->x / 1000, y = pad.y + pad.h * l->y / 1000;
     (void)layout_pointer(ui, x, y, true);
