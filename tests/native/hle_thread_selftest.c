@@ -74887,6 +74887,11 @@ static void test_impose_language_mode_pair(void) {
            td24b_dispatch4(0x8f6e3518u, 0, 0, 0, 0) == 30, "popup and timer are separate");
     expect(td24b_dispatch4(0x72189c48u, 0, 0, 0, 0) == 0 &&
            td24b_dispatch4(0xe0887bc8u, 0, 0, 0, 0) == 0, "the popup can be disabled");
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    (void)td24b_dispatch4(0x72189c48u, 2, 0, 0, 0);
+    (void)td24b_dispatch4(0x967f6d4au, 29, 0, 0, 0);
+    expect(sr_hle_test_unmodelled_stops() == stops + 2 && td24b_dispatch4(0xe0887bc8u, 0, 0, 0, 0) == 0 &&
+           td24b_dispatch4(0x8f6e3518u, 0, 0, 0, 0) == 30, "an unknown popup mode or time stops and changes nothing");
     enum { IMPOSE_LANG = 0x08007300u, IMPOSE_BTN = 0x08007310u };
     MEM_W32(IMPOSE_LANG, 0xdeadbeefu);
     MEM_W32(IMPOSE_BTN, 0xdeadbeefu);
@@ -85899,6 +85904,12 @@ static void test_tlspl_lifecycle_and_thread_isolation(void) {
     expect(td24b_dispatch4(0x65f54ffbu, tls, out, timeout, 0) == 0 && MEM_R32(timeout) == 100 &&
            MEM_R32(out) == selftest_tlspl_get_addr(tls), "TLS allocation shares the block and keeps the timeout");
     uint32_t first = MEM_R32(out);
+    /* allocate.expected, "Dispatch suspended, already allocated". */
+    const uint32_t dispatch = td24b_dispatch4(NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD, 0, 0, 0, 0);
+    MEM_W32(out, 99);
+    expect(td24b_dispatch4(0x65f54ffbu, tls, out, 0, 0) == 0x800201a7u && MEM_R32(out) == 99,
+           "without dispatch even the block that the thread holds is refused");
+    (void)td24b_dispatch4(NID_SCE_KERNEL_RESUME_DISPATCH_THREAD, dispatch, 0, 0, 0);
     const int writable = first >= s_fixture_loaded_end && sr_guest_span_writable(first, 32);
     expect(writable, "two TLS blocks fit in the fixture heap");
     if (writable) {
@@ -91850,6 +91861,8 @@ static void test_audio_routing(void) {
                    td24b_dispatch4(volume, 0, 0, 0, 0) == (vol ? previous : 0), "independent routing modes");
         }
     }
+    sr_hle_test_audio_reset();
+    expect(td24b_dispatch4(input, 64, 44100, buf, 0) == 0x80000001u, "a new program has no audio input yet");
 }
 
 /* pspautotests 59f23c0475926067c3605a05d9e58ec7d13904f8, threads/alarm/set and refer. */
