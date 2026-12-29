@@ -54561,6 +54561,15 @@ static void test_atrac_state_walk_refuses_another_priming_mark(void) {
                "direct state: a priming mark is 0 or 1");
 }
 
+/* A record moves as its bytes, its host pointers with them: a changed file put its own addresses into the
+ * decoder's track and into the slot of an unused pool. */
+int sr_hle_test_atrac_pointers_loaded(void);
+int sr_hle_test_pool_pointers_loaded(void);
+static void test_state_walks_take_no_host_pointer(void) {
+    expect(sr_hle_test_atrac_pointers_loaded() == 0, "direct state: no host pointer of an ATRAC track comes from the file");
+    expect(sr_hle_test_pool_pointers_loaded() == 0, "direct state: no host pointer of a pool comes from the file");
+}
+
 /* Direct save states (#2146): the buttons of the newest sample handed over are part of the pad's walk.
  * A button held across a save is up in no sample the loaded run hands over first, so without them the
  * next read of a button that never moved would count as a new press. So are the short presses that no call
@@ -113509,6 +113518,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ctrl_new_press_marks_its_logic_update();
     test_ctrl_state_walk_holds_the_handed_buttons();
     test_atrac_state_walk_refuses_another_priming_mark();
+    test_state_walks_take_no_host_pointer();
     test_sysreg_persistence_round_trip();
     test_sysreg_corrupt_overlay();
     test_deterministic_identity_is_never_flushed_to_the_overlay();

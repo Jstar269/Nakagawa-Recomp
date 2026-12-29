@@ -2416,6 +2416,7 @@ static int atrac_state_move(void *io, void *bytes, size_t size) {
 
 /* The counts and sizes a load allocates or indexes by. */
 static int atrac_state_ok(const Atrac *v, int window, int decoder) {
+    if (v->streamWindow || v->dec || v->dec_at3 || v->host_frame || v->host_pcm) return 0;   /* the host's, never a file's */
     if (window != 0 && window != 1) return 0;
     if (window && (v->streamWindowSize == 0u || v->streamWindowSize != v->bufferMaxSize ||
                    v->streamWindowSize > SR_GUEST_ARENA_SIZE || v->streamWindowRead >= v->streamWindowSize ||
@@ -2504,6 +2505,25 @@ int sr_hle_test_atrac_priming_held(int primed) {
     s_atrac[7] = before;
     free(saved.out);
     return !saved.failed;
+}
+/* How many of a track's five host pointers a load takes from the state. */
+int sr_hle_test_atrac_pointers_loaded(void) {
+    static const size_t at[] = {offsetof(Atrac, streamWindow), offsetof(Atrac, dec), offsetof(Atrac, dec_at3),
+                                offsetof(Atrac, host_frame), offsetof(Atrac, host_pcm)};
+    const Atrac before = s_atrac[7];
+    int taken = 0;
+    for (size_t i = 0; i < sizeof at / sizeof at[0]; i++) {
+        SrStateIo saved = {0};
+        memset(&s_atrac[7], 0, sizeof s_atrac[7]);
+        atrac_track_state_walk(&saved, &s_atrac[7]);
+        saved.out[at[i]] = 1u;   /* the record comes first */
+        SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+        atrac_track_state_walk(&loaded, &s_atrac[7]);
+        taken += !loaded.failed;
+        free(saved.out);
+    }
+    s_atrac[7] = before;
+    return taken;
 }
 #endif
 

@@ -1853,9 +1853,10 @@ static void fpl_state_walk(SrStateIo *io, FplPool *p) {
     v.allocated = NULL;
     SR_STATE_FIELD(io, v);
     if (io->failed) return;
-    if (v.used && (v.nblocks <= 0 || v.nfree < 0 || v.nfree > v.nblocks || v.nwaiters < 0 ||
-                   v.nwaiters > FPL_MAX_WAITERS || v.stride == 0u || v.free_head < 0 || v.free_head >= v.nblocks || v.base > v.cur || v.cur > v.end ||
-                   memchr(v.name, 0, sizeof v.name) == NULL)) {
+    if (v.free_blocks || v.allocated ||   /* the host's, never a file's */
+        (v.used && (v.nblocks <= 0 || v.nfree < 0 || v.nfree > v.nblocks || v.nwaiters < 0 ||
+                    v.nwaiters > FPL_MAX_WAITERS || v.stride == 0u || v.free_head < 0 || v.free_head >= v.nblocks || v.base > v.cur || v.cur > v.end ||
+                    memchr(v.name, 0, sizeof v.name) == NULL))) {
         sr_state_fail(io, "a fixed pool's counts, bounds or name are not one's");
         return;
     }
@@ -1873,23 +1874,47 @@ static void vpl_state_walk(SrStateIo *io, VplPool *p) {
     v.allocs = NULL;
     SR_STATE_FIELD(io, v);
     if (io->failed) return;
-    if (v.used) {
+    int good = !v.free && !v.allocs;   /* the host's, never a file's */
+    if (good && v.used) {
         const uint32_t most = 2u * (v.size / 16u + 16u);   /* what the arrays grow to (vpl_reserve) */
-        int good = v.nfree >= 0 && v.nfree <= v.free_cap && (uint32_t)v.free_cap <= most && v.nallocs >= 0 &&
-                   v.next_free >= 0 && (v.next_free == 0 || v.next_free < v.nfree) &&
-                   v.nallocs <= v.allocs_cap && (uint32_t)v.allocs_cap <= most && v.nwaiters >= 0 &&
-                   v.nwaiters <= VPL_MAX_WAITERS && memchr(v.name, 0, sizeof v.name) != NULL;
+        good = v.nfree >= 0 && v.nfree <= v.free_cap && (uint32_t)v.free_cap <= most && v.nallocs >= 0 &&
+               v.next_free >= 0 && (v.next_free == 0 || v.next_free < v.nfree) &&
+               v.nallocs <= v.allocs_cap && (uint32_t)v.allocs_cap <= most && v.nwaiters >= 0 &&
+               v.nwaiters <= VPL_MAX_WAITERS && memchr(v.name, 0, sizeof v.name) != NULL;
         for (int i = 0; good && i < v.nwaiters; i++) good = pool_state_waits(v.waiters[i].invocation);
-        if (!good) {
-            sr_state_fail(io, "a variable pool's counts, waiters or name are not one's");
-            return;
-        }
+    }
+    if (!good) {
+        sr_state_fail(io, "a variable pool's counts, waiters or name are not one's");
+        return;
     }
     if (io->loading) *p = v;
     if (!v.used) return;
     p->free = (VplSpan *)hle_state_array(io, p->free, (uint32_t)v.nfree, (uint32_t)v.free_cap, sizeof(*p->free));
     p->allocs = (VplAlloc *)hle_state_array(io, p->allocs, (uint32_t)v.nallocs, (uint32_t)v.allocs_cap,
                                              sizeof(*p->allocs));
+}
+
+static void tlspl_state_walk(SrStateIo *io, TlsplPool *p) {
+    TlsplPool v = *p;
+    v.thread_uids = NULL;
+    SR_STATE_FIELD(io, v);
+    if (io->failed) return;
+    int good = !v.thread_uids &&   /* the host's, never a file's */
+               (!v.used || (v.num_blocks != 0u && v.free_blocks <= v.num_blocks && v.next_block < v.num_blocks &&
+                            v.nwaiters >= 0 && v.nwaiters <= TLSPL_MAX_WAITERS &&
+                            memchr(v.name, 0, sizeof v.name) != NULL));
+    for (int k = 0; good && v.used && k < v.nwaiters; k++) good = pool_state_waits(v.waiters[k]);
+    if (!good) {
+        sr_state_fail(io, "a thread-local pool's counts, waiters or name are not one's");
+        return;
+    }
+    if (io->loading) {
+        free(p->thread_uids);
+        *p = v;
+    }
+    if (v.used)
+        p->thread_uids = (uint32_t *)hle_state_array(io, p->thread_uids, v.num_blocks, v.num_blocks,
+                                                     sizeof(*v.thread_uids));
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST
@@ -1903,6 +1928,32 @@ int sr_hle_test_vpl_next_free_held(uint32_t uid, int next_free) {
     p->next_free = before;
     free(saved.out);
     return !saved.failed;
+}
+/* How many of the five host pointers in the records of unused pools a load takes from the state. */
+int sr_hle_test_pool_pointers_loaded(void) {
+    static const struct { int kind; size_t at; } cell[] = {
+        {0, offsetof(FplPool, free_blocks)}, {0, offsetof(FplPool, allocated)}, {1, offsetof(VplPool, free)},
+        {1, offsetof(VplPool, allocs)}, {2, offsetof(TlsplPool, thread_uids)},
+    };
+    int taken = 0;
+    for (size_t i = 0; i < sizeof cell / sizeof cell[0]; i++) {
+        FplPool fixed = {0};
+        VplPool variable = {0};
+        TlsplPool local = {0};
+        SrStateIo io = {0};
+        for (int loading = 0; loading < 2; loading++) {
+            if (loading) {
+                io.out[cell[i].at] = 1u;
+                io = (SrStateIo){.loading = 1, .in = io.out, .in_len = io.out_len, .out = io.out};
+            }
+            if (cell[i].kind == 0) fpl_state_walk(&io, &fixed);
+            else if (cell[i].kind == 1) vpl_state_walk(&io, &variable);
+            else tlspl_state_walk(&io, &local);
+        }
+        taken += !io.failed;
+        free(io.out);
+    }
+    return taken;
 }
 #endif
 
@@ -1931,27 +1982,7 @@ void hle_pool_state_walk(SrStateIo *io) {
     }
     for (size_t i = 0; i < fpls && !io->failed; i++) fpl_state_walk(io, fpl_slot(i));
     for (size_t i = 0; i < vpls && !io->failed; i++) vpl_state_walk(io, vpl_slot(i));
-    for (int i = 0; i < TLSPL_MAX && !io->failed; i++) {
-        TlsplPool v = s_tlspls[i];
-        v.thread_uids = NULL;
-        SR_STATE_FIELD(io, v);
-        if (io->failed) return;
-        int good = !v.used || (v.num_blocks != 0u && v.free_blocks <= v.num_blocks && v.next_block < v.num_blocks &&
-                               v.nwaiters >= 0 && v.nwaiters <= TLSPL_MAX_WAITERS &&
-                               memchr(v.name, 0, sizeof v.name) != NULL);
-        for (int k = 0; good && v.used && k < v.nwaiters; k++) good = pool_state_waits(v.waiters[k]);
-        if (!good) {
-            sr_state_fail(io, "a thread-local pool's counts, waiters or name are not one's");
-            return;
-        }
-        if (io->loading) {
-            free(s_tlspls[i].thread_uids);
-            s_tlspls[i] = v;
-        }
-        if (v.used)
-            s_tlspls[i].thread_uids = (uint32_t *)hle_state_array(io, s_tlspls[i].thread_uids, v.num_blocks,
-                                                                   v.num_blocks, sizeof(*v.thread_uids));
-    }
+    for (int i = 0; i < TLSPL_MAX && !io->failed; i++) tlspl_state_walk(io, &s_tlspls[i]);
     SR_STATE_FIELD(io, s_volatile_locked);
     uint64_t waiting = s_volatile_wait_count, room = s_volatile_wait_cap;
     SR_STATE_FIELD(io, waiting);
