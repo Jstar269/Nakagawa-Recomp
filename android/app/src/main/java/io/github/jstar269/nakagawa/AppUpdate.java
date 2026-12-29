@@ -157,15 +157,17 @@ final class AppUpdate {
      * get to it in {@link #pageTimeoutMillis}, the install is reported refused.
      */
     private static boolean openInstallPermission(LauncherActivity launcher, String self) {
-        AtomicBoolean over = new AtomicBoolean();   // nobody waits for the page any more
+        // Taken once: by the page before it opens, or here when nobody waits for it any more. It
+        // must not come up later, over what the player does then.
+        AtomicBoolean taken = new AtomicBoolean();
         FutureTask<Boolean> open = new FutureTask<>(() -> {
+            if (!taken.compareAndSet(false, true)) return false;
             Intent[] pages = {
                 new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + self)),
                 new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES),
             };
             for (Intent page : pages) {
-                // It must not come up later, over what the player does then.
-                if (over.get() || LauncherActivity.current() != launcher) return false;
+                if (LauncherActivity.current() != launcher || launcher.isFinishing()) return false;
                 try {
                     launcher.startActivity(page);
                     return true;
@@ -177,10 +179,13 @@ final class AppUpdate {
         });
         launcher.runOnUiThread(open);
         try {
-            return open.get(pageTimeoutMillis, TimeUnit.MILLISECONDS);
-        } catch (TimeoutException e) {   // the UI thread is busy
-            Log.i(NakagawaHost.TAG, "UPDATE_INSTALL_PERMISSION_PAGE_TIMEOUT");
-            return false;
+            try {
+                return open.get(pageTimeoutMillis, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                if (!taken.compareAndSet(false, true)) return open.get();   // it opens just now
+                Log.i(NakagawaHost.TAG, "UPDATE_INSTALL_PERMISSION_PAGE_TIMEOUT");   // a busy UI thread
+                return false;
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return false;
@@ -188,7 +193,7 @@ final class AppUpdate {
             Log.e(NakagawaHost.TAG, "UPDATE_INSTALL_PERMISSION_PAGE_FAILED", e);
             return false;
         } finally {
-            over.set(true);
+            taken.set(true);
         }
     }
 

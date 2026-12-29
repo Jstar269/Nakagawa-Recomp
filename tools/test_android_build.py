@@ -7694,7 +7694,7 @@ _APP_UPDATE_STUBS = {
         }""",
     "android/util/Log": """
         public class Log {
-            public static void i(String tag, String text) {}
+            public static void i(String tag, String text) { io.github.jstar269.nakagawa.LauncherActivity.logged(); }
             public static void e(String tag, String text, Throwable error) {}
         }""",
     "android/content/pm/Signature": """
@@ -7793,22 +7793,29 @@ _APP_UPDATE_STUBS = {
         public class LauncherActivity extends Context {
             private static final LauncherActivity window = new LauncherActivity();
             public static LauncherActivity current() { return connection.equals("closed") ? null : window; }
+            public boolean isFinishing() { return ui.equals("finishing"); }
             public PackageManager getPackageManager() { return new PackageManager(); }
             public String getPackageName() { return "nakagawa"; }
-            /** The UI thread takes what it is given at once, later ("busy": the probe runs it then),
-                on a thread that Install does not wait for ("slow"), or after the window closed. */
+            /** The UI thread takes what it is given at once, later ("busy": the probe runs it then;
+                "ends": Install's log line runs it, right after the wait), after the window closed, or
+                with a first page that Android refuses only after Install's wait ("slow"). */
             public static String ui = "";
             public static Runnable waiting;
+            public static void logged() {
+                if (!ui.equals("ends") || waiting == null) return;
+                Runnable r = waiting;
+                waiting = null;
+                r.run();
+            }
             public void runOnUiThread(Runnable r) {
-                if (ui.equals("busy")) { waiting = r; return; }
+                if (ui.equals("busy") || ui.equals("ends")) { waiting = r; return; }
                 if (ui.equals("closed")) connection = "closed";
                 if (!ui.equals("slow")) { r.run(); return; }
-                Thread thread = new Thread(r);
-                thread.start();
-                waiting = () -> {
+                new Thread(r).start();
+                new Thread(() -> {
+                    try { Thread.sleep(600); } catch (InterruptedException e) { throw new AssertionError(e); }
                     slowPage.countDown();
-                    try { thread.join(); } catch (InterruptedException e) { throw new AssertionError(e); }
-                };
+                }).start();
             }
         }""",
     "io/github/jstar269/nakagawa/NakagawaHost": """
@@ -7944,13 +7951,19 @@ class AndroidAppUpdateTests(unittest.TestCase):
                          "result=4 commits=0 explicit=false abandoned=false pages=0")
 
     def test_a_permission_page_never_opens_late(self) -> None:
-        """Install gave up on a UI thread that was too busy to open the page, or whose first page
-        was refused only then: no page opens after that. The player is doing something else by
-        then. Nor does one open for a launcher window that has closed."""
-        for ui in ("busy", "slow", "closed"):
+        """Install gave up on a UI thread that was too busy to open the page: none opens after that,
+        not even at the moment the wait ends. The player is doing something else by then. Nor does
+        one open for a launcher window that has closed or is closing."""
+        for ui in ("busy", "ends", "closed", "finishing"):
             with self.subTest(ui=ui):
                 self.assertEqual(self._install(29, f"permission-{ui}"),
                                  "result=4 commits=0 explicit=false abandoned=false pages=0")
+
+    def test_install_waits_for_a_permission_page_that_is_opening(self) -> None:
+        """Android took longer than the wait to refuse the first page. The second one opens, and
+        Install says so, instead of a refusal with a page on the screen."""
+        self.assertEqual(self._install(29, "permission-slow"),
+                         "result=1 commits=0 explicit=false abandoned=false pages=1")
 
     def test_a_file_that_is_not_this_app_never_reaches_android(self) -> None:
         """Another app, another certificate, one more signer, or no signature to compare: Install
