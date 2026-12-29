@@ -84,7 +84,7 @@ render scale 1 (`gpu_coherence_selftest --case psp-raster`, in the `ge-raster` e
 colour field of it (most differ by 1 or 2, depending on the driver); none is drawn by the software fallback. Other pixel evidence measured on a
 PSP but not in `ge_corpus.json`: PSP-GE-SAMPLE-001, PSP-GE-THROUGHZ-001, PSP-GE-MIP-001, PSP-GE-MIP-002,
 PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, PSP-GE-EXACT-001, -002 and -006, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003
-and PSP-GE-RASTER-004 (their entries below). Outside this project's PSP runs:
+and PSP-GE-RASTER-004 (their entries below). Outside this project's PSP runs, or not checked by the gate yet:
 
 - the command-word case above (`NOT_RUN`);
 - depth rounding and mapping outside the [public depth tests](#depth-and-clipping).
@@ -99,7 +99,7 @@ and PSP-GE-RASTER-004 (their entries below). Outside this project's PSP runs:
   PSP-GE-FAMILY-002 and the [public recordings below](#public-psp-recordings);
 - lighting, shade mapping and patches outside PSP-GE-LIGHT-001, PSP-GE-FAMILY-001 and those
   recordings, and other texture projection and texture-coordinate generation;
-- on Vulkan: render scales above 1, the 20 rounding cells (a known gap, tracked on #343), and the
+- on Vulkan: render scales above 1, the 20 rounding cells (a known gap, tracked on #2808), and the
   `ge-weight` and `ge-rtt` cells, which no Vulkan case draws.
 
 ## Public PSP recordings
