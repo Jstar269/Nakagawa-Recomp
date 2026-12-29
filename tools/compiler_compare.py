@@ -694,10 +694,7 @@ def _normalise_semantic_output(text: str, build_root: Path) -> str:
     result = _TIMING_FIELD_RE.sub(r"\1=<HOST_TIME>", result)
     result = _HOST_PRESENT_RE.sub("host_present=<HOST_TIME>", result)
     result = result.replace("\r\n", "\n").replace("\r", "\n")
-    result = _BUILD_PROFILE_RE.sub(r"\1<BUILD_PROFILE>", result)
-    # The Makefile's compiler probe quotes $(CC), which the wrapper's command line does not survive;
-    # the shell's complaint names the compiler and says nothing about the guest.
-    return "".join(line for line in result.splitlines(keepends=True) if "--_compiler-wrapper" not in line)
+    return _BUILD_PROFILE_RE.sub(r"\1<BUILD_PROFILE>", result)
 
 
 def _digest_normalised_outputs(records: list[dict[str, str]]) -> str:
