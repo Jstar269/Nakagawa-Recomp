@@ -58,6 +58,7 @@ int sr_route_test_sample(uint8_t *out);
 
 /* sceDisplay: remember the framebuffer; vblank waits block until the next delivered vblank. */
 static void dump_fb_fmt(const char *path, uint32_t fbaddr, int fmt, uint32_t stride);
+static void dump_edram(const char *path);
 
 /* The PSP keeps the current scanout state separate from the next-frame
  * request.  The host presentation path is an additional, rate-limited layer;
@@ -1032,10 +1033,7 @@ static void display_after_present(uint32_t armed_vcount) {
             if (snap_ok)
                 dump_fb_fmt("fb_present.ppm", s_display_active.addr, s_display_active.fmt,
                             (uint32_t)s_display_active.stride);
-            /* Also snapshot the whole 2MB eDRAM so any rendered region can be found regardless of which
-             * buffer/stride/format the game settled on. */
-            FILE *raw = fopen("edram.bin", "wb");
-            if (raw) { for (uint32_t a = 0x04000000; a < 0x04200000; a += 4) { uint32_t w = MEM_R32(a); fwrite(&w, 4, 1, raw); } fclose(raw); }
+            dump_edram("edram.bin");
             sr_trace_close();
             fprintf(stderr, "presented frame %u: buf=0x%08x fmt=%u stride=%u ge_pixels=%lu tex_samples=%lu tex_nonzero=%lu\n",
                     armed_vcount, s_display_active.addr, s_display_active.fmt,
@@ -1181,6 +1179,22 @@ static uint32_t h_DisplayGetFrameBuf(CpuState *s) {
     if (A2) MEM_W32(A2, (uint32_t)fb->fmt);
     return 0;
 }
+
+/* The whole 2 MB eDRAM, as it is (SR_FBDUMP): any rendered region can be found in it, regardless of
+ * which buffer, stride or format the game settled on. Read as halfwords, because a 32-bit load of
+ * 0x04084000 is answered with the GE status word (fb_decode_px). */
+static void dump_edram(const char *path) {
+    FILE *raw = fopen(path, "wb");
+    if (!raw) return;
+    for (uint32_t a = 0x04000000u; a < 0x04200000u; a += 2u) {
+        const uint16_t half = MEM_R16(a);
+        fwrite(&half, sizeof half, 1, raw);
+    }
+    fclose(raw);
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_dump_edram(const char *path) { dump_edram(path); }
+#endif
 
 /* Dump a PSP framebuffer to a binary PPM. fmt: 0=5650, 1=5551, 2=4444, 3=8888. */
 static void dump_fb_fmt(const char *path, uint32_t fbaddr, int fmt, uint32_t stride) {
