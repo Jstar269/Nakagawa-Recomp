@@ -109,6 +109,19 @@ NkResult nk_library_commit_remove_by_key(NkLibrary *lib, const char *disc_id,
 NkResult nk_library_commit_remove_by_file(NkLibrary *lib, const char *disc_id,
                                           const char *iso_path, const char *file_path);
 
+/* Where the files of one record are now, when the folder they are in has another path. */
+typedef struct {
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    char was[NK_MAX_PATH];           /* the record's iso_path; with disc_id it names the record */
+    char iso_path[NK_MAX_PATH];
+    char prepared_root[NK_MAX_PATH];
+} NkLibraryMove;
+
+/* Give the records their new paths, and nothing else, in the file under the library lock, all in one
+   save. lib has them in any case; the result says whether the file does. */
+NkResult nk_library_commit_moves(NkLibrary *lib, const NkLibraryMove *moves, int count,
+                                 const char *file_path);
+
 /* The library is keyed by disc ID plus the image's content hash
    (content_sha1), so two images with one disc ID, a retail disc and a fan
    translation of it, are two records. An entry replaces the record with its

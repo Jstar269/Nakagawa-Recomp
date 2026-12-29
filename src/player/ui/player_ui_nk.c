@@ -488,7 +488,9 @@ struct PlayerUiNk {
     char saves_ask_name[72];
     bool saves_ask_other_name;          /* the save's foreign name was confirmed (#2744) */
     PlayerSavesPlace saves_place;
-    bool saves_record_missing;  /* a shared stick without its record: nothing is offered (#5943) */
+    /* The shared stick without its record, or the record without its stick: nothing is offered
+       (#5943). */
+    bool saves_part_missing;
     bool saves_read_blocked;   /* read while a game started or ran, which can change the saves */
     char saves_unit_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH + 64];
     const char *saves_units[PLAYER_UI_SAVES_UNIT_CAP];
@@ -2085,7 +2087,10 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                 }
             }
             break;
-        case VIEW_CONFIRM_REMOVE_TOOLS: model.page = PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS; break;
+        case VIEW_CONFIRM_REMOVE_TOOLS:
+            model.page = PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS;
+            model.tools_packed = app->tools_packed;
+            break;
         case VIEW_BUILD_CACHE: model.page = PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE; break;
         case VIEW_UPDATES: model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES; break;
         case VIEW_PROBLEM_REPORT: model.page = PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT; break;
@@ -3206,6 +3211,7 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
     model.tools_cancelled = model.paused && total > 0u &&
         app->prerequisites.phase == PLAYER_PREREQ_CANCELLED &&
         player_app_prereq_resume_game(app) == list_games[0];
+    model.tools_packed = app->tools_packed;
     model.held = player_app_build_queue_held(app);
     model.building = total > 0u && queue->entries[list[0]].state == PLAYER_REBUILD_ACTIVE;
     model.logical_width = scale.logical_w;
@@ -3362,6 +3368,8 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         }
         model.in_progress = app->active_view == VIEW_PREREQ_PROGRESS;
         model.asking_cancel = app->asking_cancel;
+        model.unpacking = pre->phase == PLAYER_PREREQ_UNPACK;
+        model.report_only = model.unpacking && pre->disc_id[0] == '\0';
         model.repair = pre->repair;
         model.go_offline = nk_offline();
         model.items = player->prereq_items;
@@ -4224,11 +4232,12 @@ static void player_ui_saves_fill(PlayerUiNk *player, const PlayerSavesPage *page
     player->saves_refused_more = 0u;
     /* A READY shared stick (#2744): the game's saves are its units there. */
     player->saves_place = summary->place;
-    player->saves_record_missing = summary->record_missing;
+    player->saves_part_missing = summary->record_missing || summary->stick_missing;
     if (summary->place == PLAYER_SAVES_SHARED_STICK) {
         for (size_t i = 0u; i < listed; ++i) {
             char size[24];
-            player_ui_saves_bytes(size, sizeof(size), units[i].bytes);
+            if (units[i].unread) snprintf(size, sizeof(size), "—");
+            else player_ui_saves_bytes(size, sizeof(size), units[i].bytes);
             char *text = player->saves_unit_text[i];
             size_t cap = sizeof(player->saves_unit_text[i]);
             int written = snprintf(text, cap, NK_UI_STR(REMOVE_SAVES_UNIT_FORMAT), units[i].path,
@@ -4285,10 +4294,12 @@ static void player_ui_saves_fill(PlayerUiNk *player, const PlayerSavesPage *page
                 format = NK_UI_STR(REMOVE_SAVES_RECOVERY_SHARED_FORMAT);
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
                            format, summary->recovery_path);
-        } else if (summary->record_missing &&
+        } else if (player->saves_part_missing &&
                    nk_platform_get_path(NK_PATH_SAVES, folder, sizeof(folder))) {
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
-                           NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT), folder);
+                           summary->stick_missing ? NK_UI_STR(REMOVE_SAVES_STICK_MISSING_FORMAT)
+                                                  : NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT),
+                           folder);
         } else {
             player_ui_saves_problem(player, summary->problem);
         }
@@ -4334,7 +4345,7 @@ static void player_ui_saves_list_forget(PlayerUiNk *player) {
     player->saves_part_unread = false;
     player->saves_bytes = 0u;
     player->saves_place = PLAYER_SAVES_OLD_FOLDER;
-    player->saves_record_missing = false;
+    player->saves_part_missing = false;
     player->saves_read_blocked = false;
     player->saves_unsure = false;
     player->saves_unit_count = player->saves_units_more = 0u;
@@ -4347,7 +4358,7 @@ static void player_ui_saves_list_forget(PlayerUiNk *player) {
 }
 
 static NkUiId player_ui_saves_initial_focus(const PlayerUiNk *player) {
-    if (player->saves_record_missing || !player->saves_listed) return PLAYER_UI_ID_SAVES_BACK;
+    if (player->saves_part_missing || !player->saves_listed) return PLAYER_UI_ID_SAVES_BACK;
     if (player->saves_look.offer.name[0]) return PLAYER_UI_ID_SAVES_BRING_IN;
     return player->saves_has ? PLAYER_UI_ID_SAVES_BACK_UP : PLAYER_UI_ID_SAVES_ADD;
 }
@@ -5531,7 +5542,7 @@ static void player_ui_saves_copy_out(PlayerUiNk *player, PlayerApp *app, int ind
 static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, unsigned op,
                                PlayerUiAction *out_action) {
     char path[NK_MAX_PATH];
-    bool blocked = player_app_saves_blocker(app, index) != NULL || player->saves_record_missing ||
+    bool blocked = player_app_saves_blocker(app, index) != NULL || player->saves_part_missing ||
                    !player->saves_listed;
     if (player_ui_saves_working(player, app)) {
         /* Only its Cancel is on the card: the worker stops before its next block. */
@@ -9440,7 +9451,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.kept_count = player->saves_kept_count;
             model.kept_more = player->saves_kept_more;
             model.units_problem = player->saves_units_problem;
-            model.unusable = player->saves_record_missing;
+            model.unusable = player->saves_part_missing;
             model.status = player->saves_status_now[0] != '\0' ? player->saves_status_now : player->saves_status;
             model.status_kind = player->saves_status_kind;
             model.blocked = blocked;

@@ -4493,6 +4493,7 @@ typedef struct {
     SDL_AtomicInt done;
     bool create;
     bool skip_doctor;
+    bool own_tools;          /* false: this release's own Python is not there, and no other may run */
     char install_root[NK_MAX_PATH];
     char data_root[NK_MAX_PATH];
     char logs_dir[NK_MAX_PATH];
@@ -4604,7 +4605,8 @@ static int SDLCALL player_report_thread_main(void *userdata) {
     int exit_code;
     memset(&process, 0, sizeof(process));
     player_report_command(job->game.disc_id, out->command, sizeof(out->command));
-    if (!package_builder_find_python_in_root(job->install_root, job->data_root, python_path,
+    if (!job->own_tools ||
+        !package_builder_find_python_in_root(job->install_root, job->data_root, python_path,
                                              sizeof(python_path))) {
         out->phase = PLAYER_REPORT_NO_PYTHON;
         goto finished;
@@ -4679,7 +4681,7 @@ static void player_report_start(PlayerApp *app, const PlayerReportGame *game, bo
     job = (PlayerReportJob *)calloc(1, sizeof(*job));
     if (!job) return;
     job->create = create;
-    snprintf(job->install_root, sizeof(job->install_root), "%s", app->install_root);
+    job->own_tools = player_app_report_root(app, job->install_root, sizeof(job->install_root));
     if (player_ui_test_report_data_root() != NULL) {
         job->skip_doctor = true;
         snprintf(job->data_root, sizeof(job->data_root), "%s", player_ui_test_report_data_root());
@@ -4740,8 +4742,7 @@ static void player_report_poll(PlayerApp *app) {
     if (start_next) player_report_start(app, &next, false);
 }
 
-/* Settings > Problem report. Only a PC has the Python tool that lists and writes the ZIP. */
-static void player_open_problem_report(PlayerApp *app) {
+static void player_report_show(PlayerApp *app) {
     player_app_set_view(app, VIEW_PROBLEM_REPORT);
     app->report.copied = false;
     if (player_ui_host_is_pc(player_ui_nk_host())) {
@@ -4750,6 +4751,14 @@ static void player_open_problem_report(PlayerApp *app) {
             player_report_start(app, &game, false);
         }
     }
+}
+
+/* Settings > Problem report. Only a PC has the Python tool that lists and writes the ZIP, and a
+   ZIP that holds its Python packed unpacks it first (#4266): the page opens once that is done
+   (player_unpack_poll). */
+static void player_open_problem_report(PlayerApp *app) {
+    if (s_report_job == NULL && player_app_unpack_for_report(app)) return;
+    player_report_show(app);
 }
 
 /* Copy details on Android's Problem report page: the clipboard and nowhere else. */
@@ -7069,21 +7078,21 @@ static bool player_storage_entry(const NkDirSizedEntry *entry, void *context) {
 
 /* An absent cache is empty. A redirected root or an incomplete listing has
    no reliable total. */
-static void player_storage_measure(PlayerStorageJob *job, const char *root, const char *folder,
-                                   char label[32]) {
+static bool player_storage_add(PlayerStorageJob *job, const char *root, const char *folder,
+                               uint64_t *bytes) {
     PlayerStorageWalk walk = {0};
     char resolved[NK_MAX_PATH];
     bool complete;
-    if (!root[0] || SDL_GetAtomicInt(&job->cancel)) return;
+    if (!root[0] || SDL_GetAtomicInt(&job->cancel)) return false;
     int n = snprintf(walk.path, sizeof(walk.path), "%s%c%s", root,
                      nk_platform_path_separator(), folder);
-    if (n < 0 || (size_t)n >= sizeof(walk.path)) return;
+    if (n < 0 || (size_t)n >= sizeof(walk.path)) return false;
     if (!nk_platform_path_missing(walk.path)) {
         if (!nk_platform_dir_exists(walk.path) ||
             !nk_platform_real_path(walk.path, resolved, sizeof(resolved)) ||
-            strlen(resolved) != (size_t)n) return;
+            strlen(resolved) != (size_t)n) return false;
         for (int i = 0; i < n; ++i)
-            if (!nk_platform_path_chars_equal(walk.path[i], resolved[i])) return;
+            if (!nk_platform_path_chars_equal(walk.path[i], resolved[i])) return false;
         /* Stop on the first exhausted budget and discard the subtotal. The
            deadline is checked at each entry, not inside a filesystem call. */
         walk.remaining = 100000;
@@ -7093,9 +7102,16 @@ static void player_storage_measure(PlayerStorageJob *job, const char *root, cons
                                               player_storage_skipped, &walk) &&
                    !walk.incomplete;
         free(walk.seen);
-        if (!complete) return;
+        if (!complete) return false;
     }
-    nk_cover_art_format_size(walk.bytes, label, 32);
+    *bytes += walk.bytes;
+    return true;
+}
+
+static void player_storage_measure(PlayerStorageJob *job, const char *root, const char *folder,
+                                   char label[32]) {
+    uint64_t bytes = 0;
+    if (player_storage_add(job, root, folder, &bytes)) nk_cover_art_format_size(bytes, label, 32);
 }
 
 static bool player_storage_cancelled(void *context) {
@@ -7115,7 +7131,13 @@ static int SDLCALL player_storage_worker(void *context) {
         have_data = nk_platform_real_path(job->runtime_root, root, sizeof(root));
     if (job->build && have_data) {
         player_storage_measure(job, root, "cache/shared-libraries", job->shared_size);
-        player_storage_measure(job, root, "prerequisites", job->tools_size);
+        /* The download, and what a ZIP with packed tools unpacked (#4266): Remove build tools
+           removes both. */
+        uint64_t tools = 0;
+        if (player_storage_add(job, root, "prerequisites", &tools) &&
+            player_storage_add(job, root, "tools", &tools)) {
+            nk_cover_art_format_size(tools, job->tools_size, sizeof(job->tools_size));
+        }
     }
     if (job->plan) {
         job->plan_measured = player_factory_delete_plan_measure(
@@ -7901,6 +7923,49 @@ static float player_prepare_build_fraction(const PackageBuildSession *session) {
    nothing for a long time). */
 #define PLAYER_PREPARE_HEARTBEAT_MS 30000u
 
+/* The tools of a ZIP that holds them packed (#4266), for a run without a window: unpacked on this
+   thread before the first build, with a line a second and *fraction moved on. False, the reason
+   printed, when that fails. */
+typedef struct {
+    float base;
+    float span;
+    uint64_t last_line_ms;
+} PlayerPrepareUnpack;
+
+static bool player_prepare_unpack_progress(void *context, uint64_t done, uint64_t total) {
+    PlayerPrepareUnpack *unpack = (PlayerPrepareUnpack *)context;
+    uint64_t now = SDL_GetTicks();
+    if (now - unpack->last_line_ms >= 1000u) {
+        unpack->last_line_ms = now;
+        player_prepare_progress(unpack->base + unpack->span *
+                                    (total ? (float)((double)done / (double)total) : 0.0f),
+                                NK_UI_STR(PREREQ_UNPACKING));
+    }
+    return true;
+}
+
+static bool player_prepare_unpack(PlayerApp *app, float *fraction, float span) {
+    PlayerPrepareUnpack unpack = {*fraction, span, 0u};
+    char data_root[NK_MAX_PATH];
+    char root[NK_MAX_PATH];
+    char code[48];
+    char message[512];
+    /* What else can be wrong, the build's own start says. */
+    if (!player_app_data_root(app, data_root, sizeof(data_root)) ||
+        package_builder_tools_root(app->install_root, data_root, root, sizeof(root), NULL, 0u) !=
+            PACKAGE_UNPACK_NEEDED) return true;
+    if (package_builder_unpack_tools(app->install_root, data_root, player_prepare_unpack_progress,
+                                     &unpack, code, sizeof(code), message, sizeof(message)) !=
+        PACKAGE_UNPACK_DONE) {
+        fprintf(stderr, "[PLAYER] %s\n", message);
+        return false;
+    }
+    /* When a file is gone again by then, the build's own start says so instead of asking for more. */
+    app->prerequisites.unpacked = true;
+    *fraction += span;
+    return true;
+}
+
 /* One package of --prepare: the one app->games[index] selects now (its authentic package, or
  * the Ace build its enhancement_package_id names), built through the same session as BUILD
  * PACKAGE while this thread waits for its child, and counted only once it validates. A package
@@ -7922,8 +7987,14 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
         return 0;
     }
 
+    /* Up to where the build's own first stage puts the bar (player_prepare_build_fraction). */
+    float last_fraction = base;
+    if (!player_prepare_unpack(app, &last_fraction, span * 0.02f)) {
+        printf("[PLAYER] PREPARE_RESULT status=FAIL disc_id=%s stage=tools\n", game->disc_id);
+        return 3;
+    }
     snprintf(line, sizeof(line), "Building %s for this device. This can take a while.", what);
-    player_prepare_progress(base, line);
+    player_prepare_progress(last_fraction, line);
     bool started = player_app_start_package_build(app, index);
     if (app->build_session.checking_disc) {
         player_app_build_disc_check_run(app);   /* no window to keep drawing */
@@ -7949,7 +8020,6 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
 
     player_app_update_build_awake(app);
     char last_message[sizeof(app->build_session.current_message)] = "";
-    float last_fraction = -1.0f;
     uint64_t last_line_ms = SDL_GetTicks();
     while (app->build_session.is_building) {
         SDL_Delay(200);
@@ -8762,6 +8832,86 @@ static void player_report_legacy_data_root(void) {
         "Move the old data manually; the player will not move or delete it.\n",
         legacy_root,
         has_data_root ? data_root : "unavailable; set LOCALAPPDATA or APPDATA");
+}
+
+/* ---- The packed tools of the Windows ZIP (#4266) --------------------------------------
+   package_builder_unpack_tools on a worker, while the launcher stays usable. */
+
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+    SDL_AtomicInt done_kib;
+    SDL_AtomicInt total_kib;
+    char install_root[NK_MAX_PATH];
+    char data_root[NK_MAX_PATH];
+    PackageUnpackResult result;
+    char code[48];
+    char message[512];
+} PlayerUnpackJob;
+
+static PlayerUnpackJob *s_unpack_job;
+
+static bool player_unpack_progress(void *context, uint64_t done, uint64_t total) {
+    PlayerUnpackJob *job = (PlayerUnpackJob *)context;
+    SDL_SetAtomicInt(&job->total_kib, (int)(total / 1024u));
+    SDL_SetAtomicInt(&job->done_kib, (int)(done / 1024u));
+    return SDL_GetAtomicInt(&job->cancel) == 0;
+}
+
+static int SDLCALL player_unpack_thread_main(void *userdata) {
+    PlayerUnpackJob *job = (PlayerUnpackJob *)userdata;
+    job->result = package_builder_unpack_tools(job->install_root, job->data_root,
+                                               player_unpack_progress, job, job->code,
+                                               sizeof(job->code), job->message, sizeof(job->message));
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+static void player_unpack_poll(PlayerApp *app) {
+    PlayerUnpackJob *job = s_unpack_job;
+    if (!job) {
+        if (app->prerequisites.phase != PLAYER_PREREQ_UNPACK) return;
+        job = (PlayerUnpackJob *)calloc(1, sizeof(*job));
+        if (job && player_prerequisite_data_root(app, job->data_root, sizeof(job->data_root))) {
+            snprintf(job->install_root, sizeof(job->install_root), "%s", app->install_root);
+            job->thread = SDL_CreateThread(player_unpack_thread_main, "nakagawa-unpack", job);
+        }
+        if (!job || !job->thread) {
+            free(job);
+            player_app_unpack_finished(app, PACKAGE_UNPACK_FAILED, "PREREQUISITE_INSTALL_FAILED",
+                                       "The build tools could not be installed. Check the details, "
+                                       "then try again.");
+            return;
+        }
+        s_unpack_job = job;
+        player_dev_log_add(app, "build", "unpacking the build tools");
+    }
+    if (app->prerequisites.cancel_requested) SDL_SetAtomicInt(&job->cancel, 1);
+    /* Read first: the last bytes are set before it. */
+    const bool done = SDL_GetAtomicInt(&job->done) != 0;
+    player_app_prereq_update_progress(app, "", 0, 0,
+                                      (uint64_t)SDL_GetAtomicInt(&job->done_kib) * 1024u,
+                                      (uint64_t)SDL_GetAtomicInt(&job->total_kib) * 1024u);
+    if (!done) return;
+    SDL_WaitThread(job->thread, NULL);
+    s_unpack_job = NULL;
+    player_dev_log_add(app, "build", "unpacking the build tools ended (%d) %s %s", (int)job->result,
+                       job->code, job->message);
+    player_app_unpack_finished(app, job->result, job->code, job->message);
+    free(job);
+    /* Not asked again whether the tools are there: when another program took one, the page says
+       that Python is missing, and the unpacking doesn't start over and over. */
+    if (player_app_unpack_take_report(app)) player_report_show(app);
+}
+
+/* Closing: the worker stops between two files and removes what it wrote. */
+static void player_unpack_shutdown(void) {
+    if (!s_unpack_job) return;
+    SDL_SetAtomicInt(&s_unpack_job->cancel, 1);
+    SDL_WaitThread(s_unpack_job->thread, NULL);
+    free(s_unpack_job);
+    s_unpack_job = NULL;
 }
 
 static const char *player_prerequisite_display_name(const PlayerApp *app,
@@ -13154,6 +13304,7 @@ static void player_frame_requests(PlayerRun *run) {
        waits behind the card (player_app_defer_background_result). */
     if (app->active_view != VIEW_ERROR || app->prerequisites.from_queue)
         player_update_prerequisite_operation(app);
+    player_unpack_poll(app);
     if (!player_app_removal_running(app) && player_app_prereq_take_resume(app)) {
         /* By the title's identity, not its index: the library may have changed during
            the download. On a refusal the card that says why is already open. */
@@ -13407,7 +13558,7 @@ static void player_run_stop_storage(PlayerRun *run) {
    does not wait for it. A finished staging or PSN job stays allocated until the next one. */
 static bool player_factory_reset_busy(const PlayerRun *run) {
     return run->launch_job || run->removal_job || run->app.saves_job.running || s_update_job || run->disc_check_job ||
-           s_report_job || s_cheat_db_job || s_content_import || s_import_discard ||
+           s_report_job || s_unpack_job || s_cheat_db_job || s_content_import || s_import_discard ||
            s_android_file ||
            (s_texpack_zip && SDL_GetAtomicInt(&s_texpack_zip->state) != CONTENT_IMPORT_DONE) ||
            s_android_file || run->app.android_file.busy ||
@@ -13631,6 +13782,7 @@ static int player_shutdown(PlayerRun *run) {
     player_cheat_db_shutdown();
     player_online_check_shutdown();
     player_report_shutdown();
+    player_unpack_shutdown();
     player_app_close_license_document(app);
     player_app_discord_shutdown(app);
     destroy_staging_job(&run->staging_job);

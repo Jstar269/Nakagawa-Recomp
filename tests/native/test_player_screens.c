@@ -513,7 +513,9 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_CONSENT_FULL,
                /* The offer to download installed build tools again that were found
                   incomplete (#4477). */
-               FLOW_CONSENT_REPAIR, FLOW_NICKNAME_FIRST, FLOW_NICKNAME_FULL,
+               FLOW_CONSENT_REPAIR,
+               /* A ZIP that unpacks its own tools (#4266): for a build, and for the report page. */
+               FLOW_UNPACK, FLOW_UNPACK_REPORT, FLOW_NICKNAME_FIRST, FLOW_NICKNAME_FULL,
                FLOW_NICKNAME_REFUSED,
                /* RetroAchievements' password editor with a password typed (#1316). */
                FLOW_RA_PASSWORD,
@@ -569,6 +571,7 @@ static bool g_android_file_working = false;
 static bool g_android_folder_shown = false;
 
 static NkHostKind g_notices_host = NK_HOST_WINDOWS;
+static bool g_tools_packed;          /* a ZIP that holds its tools packed (#4266) */
 /* The window size the game-found and Settings cases lay out for. */
 static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
@@ -816,6 +819,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     memset(&settings, 0, sizeof(settings));
     settings.host = g_flow_host;
     settings.build_unavailable = !title_page_can_build_here(g_flow_host);
+    settings.tools_packed = g_tools_packed;
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_DEVICE ||
                     which == FLOW_SETTINGS_ONLINE_STEAM_ART ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
@@ -2394,6 +2398,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             queue.building = false;
             queue.paused = true;
             queue.tools_cancelled = true;
+            queue.tools_packed = g_tools_packed;
         }
         queue.logical_width = g_flow_width;
         queue.logical_height = g_flow_height;
@@ -2458,6 +2463,17 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         pre.items = k_prereqs;
         pre.item_count = sizeof(k_prereqs) / sizeof(k_prereqs[0]);
         pre.total_bytes = 53481472ull;
+        pre.logical_width = g_flow_width;
+        pre.logical_height = g_flow_height;
+        return player_ui_screen_prereq(ui, &pre);
+    }
+    if (which == FLOW_UNPACK || which == FLOW_UNPACK_REPORT) {
+        PlayerUiPrereqModel pre;
+        memset(&pre, 0, sizeof(pre));
+        pre.in_progress = pre.unpacking = true;
+        pre.report_only = which == FLOW_UNPACK_REPORT;
+        pre.total_bytes = 53481472ull;
+        pre.total_received_bytes = 20971520ull;
         pre.logical_width = g_flow_width;
         pre.logical_height = g_flow_height;
         return player_ui_screen_prereq(ui, &pre);
@@ -7971,6 +7987,28 @@ static void test_settings_pages(void) {
               dump_flow_case(FLOW_CONSENT, dump, sizeof(dump)) &&
               (strstr(dump, "ne-time") || strstr(dump, "NE-TIME")),
           "the repair card says the installed tools are incomplete and will be downloaded again");
+    /* #4266: one bar for the ZIP's own tools, with Cancel, and nothing about a download. */
+    CHECK(dump_flow_case(FLOW_UNPACK, dump, sizeof(dump)) &&
+              strstr(dump, "Unpacking the build tools") != NULL &&
+              strstr(dump, "20.0 MB of 51.0 MB") != NULL &&
+              strstr(dump, "The build starts by itself once the tools are installed.") != NULL &&
+              strstr(dump, "This item") == NULL && strstr(dump, "Now:") == NULL &&
+              strstr(dump, "ownload") == NULL && strstr(dump, "OWNLOAD") == NULL &&
+              flow_case_shows(FLOW_UNPACK, 960, 540, "CANCEL"),
+          "unpacking shows one bar and Cancel, and says that the build follows by itself");
+    CHECK(dump_flow_case(FLOW_UNPACK_REPORT, dump, sizeof(dump)) &&
+              strstr(dump, "Unpacking the build tools") != NULL &&
+              strstr(dump, "The build starts by itself") == NULL,
+          "unpacking for the report page promises no build");
+    g_tools_packed = true;
+    CHECK(dump_flow_case(FLOW_SETTINGS_REMOVE, dump, sizeof(dump)) &&
+              dump_holds_words(dump, "The next build unpacks them again.") &&
+              !dump_holds_words(dump, "asks before downloading"),
+          "Remove build tools of a ZIP with packed tools says that the next build unpacks them");
+    g_tools_packed = false;
+    CHECK(dump_flow_case(FLOW_SETTINGS_REMOVE, dump, sizeof(dump)) &&
+              !dump_holds_words(dump, "unpacks") && dump_holds_words(dump, "asks before downloading"),
+          "Remove build tools of a download says that Nakagawa asks before downloading again");
     /* #4642: the notices page offers the bundled project documents (LICENSE, NOTICE.md,
        CREDITS.md) on Android and on desktop even with no downloaded tools, and opens each in
        the in-app text viewer; when tools exist, Open license texts stays as before. */
@@ -25629,6 +25667,11 @@ static void test_build_queue_screens(void) {
           "the queue explains the cancelled tools request and retry for the same game");
     CHECK(!dump_says(dump, "Resume starts the next game."),
           "the cancelled tools hint does not promise the next game");
+    g_tools_packed = true;
+    CHECK(flow_case_fits(FLOW_PAGE_QUEUE_TOOLS_CANCELLED, 960, 540, dump, sizeof(dump)) &&
+          dump_says(dump, NK_UI_EN_BUILD_QUEUE_UNPACK_CANCELLED),
+          "a copy that unpacks its own tools says that instead, and it fits");
+    g_tools_packed = false;
 
     /* Paused, on the second of three pages. */
     queue.paused = true;

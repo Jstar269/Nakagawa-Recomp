@@ -13,6 +13,7 @@ from collections import Counter
 import csv
 from dataclasses import asdict, dataclass, replace
 import hashlib
+import io
 import json
 import os
 import posixpath
@@ -27,7 +28,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import IO, Callable, Iterable, Literal, overload
+from typing import IO, Callable, Iterable, Literal, Mapping, NoReturn, Sequence, overload
 import unicodedata
 import zipfile
 import zlib
@@ -1486,6 +1487,12 @@ class ArtifactAuditError(ValueError):
 
 ARTIFACT_REFERENCE_FORMAT = "nakagawa-release-artifact-reference"
 ARTIFACT_SUMS = "SHA256SUMS.txt"
+#: The Windows ZIP holds its source tree and its build tools packed, so it is ready to use in seconds (#4266): two
+#: ZIPs inside it, each with the folder its files unpack into. The player unpacks both once, when a build first needs
+#: them, and checks every file against the list (package_builder_unpack_tools in src/player/package_builder.c).
+ARTIFACT_PACKS = {"source.zip": "source/", "prereqs/build-tools.zip": "prereqs/"}
+ARTIFACT_UNPACK_LIST = "prereqs/unpack-list.txt"
+ARTIFACT_UNPACK_LIST_FORMAT = "nakagawa-unpack-list 1"
 _ARTIFACT_SIGNING_RECORD = "signing-record.json"
 _ARTIFACT_SIGNED_EXES = ("bin/nakagawa_player.exe", "bin/production_smoke.exe")
 _ARTIFACT_RUNTIME_MANIFEST = "bin/runtime-manifest.json"
@@ -1812,10 +1819,37 @@ def _artifact_reference(commit: object, files: dict[str, ArtifactPin], directori
         raise ArtifactAuditError("ARTIFACT_REFERENCE_INVALID: expected frozen source identity and toolchain pin")
     # The writer produces this file from the same sorted member names. Derive its
     # expected bytes from the independent pins, never from the candidate's list.
-    sums = "".join(f"{files[name].sha256}  {name}\n" for name in sorted(files, key=lambda name: name.encode("utf-8")))
-    data = sums.encode("utf-8")
-    files[ARTIFACT_SUMS] = ArtifactPin("distribution", len(data), hashlib.sha256(data).hexdigest())
+    files[ARTIFACT_SUMS] = artifact_pin(ARTIFACT_SUMS, artifact_sums(files))
     return ArtifactReference(commit, files, frozenset(directories), signing_originals)
+
+
+def artifact_pin(path: str, data: bytes) -> ArtifactPin:
+    return ArtifactPin(_artifact_role(path), len(data), hashlib.sha256(data).hexdigest())
+
+
+def _artifact_ordinal(files: Mapping[str, ArtifactPin]) -> list[tuple[str, ArtifactPin]]:
+    return sorted(files.items(), key=lambda item: item[0].encode("utf-8"))
+
+
+def artifact_sums(files: Mapping[str, ArtifactPin]) -> bytes:
+    """``SHA256SUMS.txt`` over ``files``, in ordinal path order."""
+    return "".join(f"{pin.sha256}  {name}\n" for name, pin in _artifact_ordinal(files)).encode("utf-8")
+
+
+def artifact_unpack_list(files: Mapping[str, ArtifactPin], build_identity: Sequence[str]) -> bytes:
+    """The unpack list of a packed ZIP: a head line with the source tree's build identity, then every file of the
+    whole ``source/`` and ``prereqs/`` as ``<sha256> <size> <path>``, in ordinal path order.
+
+    ``files`` pins the whole layout. The few files its ``bin/assets`` holds for ``source/assets`` too
+    (``stage_install.py --assets-once``) are listed at their place in ``source/``, so the unpacked tree is complete.
+    """
+    listed = {name: pin for name, pin in files.items() if name.startswith(tuple(ARTIFACT_PACKS.values()))}
+    for name, pin in files.items():
+        if name.startswith("bin/assets/"):
+            listed.setdefault("source/" + name.removeprefix("bin/"), pin)
+    lines = [f"{ARTIFACT_UNPACK_LIST_FORMAT} {' '.join(build_identity)}\n"]
+    lines += [f"{pin.sha256} {pin.size} {name}\n" for name, pin in _artifact_ordinal(listed)]
+    return "".join(lines).encode("utf-8")
 
 
 def _artifact_check_approved(path: str, actual: ArtifactPin, approved: Path | None) -> None:
@@ -2003,6 +2037,128 @@ def _audit_artifact_members(members: Iterable[ArtifactMember], reference: Artifa
                 raise ArtifactAuditError("ARTIFACT_TOOLCHAIN_COMMIT: source identity differs from reference")
 
 
+def _artifact_build_identity(members: Iterable[ArtifactMember]) -> tuple[str, ...]:
+    """The build identity of the source tree in ``members``, computed from a copy of its files."""
+    from nk_core import package_cache  # noqa: PLC0415 - only a packed ZIP needs it
+
+    with tempfile.TemporaryDirectory(prefix="nakagawa-audit-source-") as folder:
+        for member in members:
+            if member.open_bytes is not None and member.path.startswith("source/"):
+                copy = Path(folder, member.path)
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                with member.open_bytes() as stream, copy.open("xb") as output:
+                    shutil.copyfileobj(stream, output)
+        identity: tuple[str, ...] = package_cache.source_build_identity(Path(folder, "source"))
+        return identity
+
+
+#: The attributes in a directory record of the release ZIP and of the archives in it (stage_install._zip_info).
+_ARTIFACT_ZIP_FILE = (stat.S_IFREG | 0o644) << 16
+_ARTIFACT_ZIP_FOLDER = (stat.S_IFDIR | 0o755) << 16 | 0x10
+
+
+def _artifact_check_zip_bytes(name: str, data: bytes, archive: zipfile.ZipFile) -> None:
+    """Refuse a ZIP that holds anything but its entries: no byte of it may go unread (#4266).
+
+    ``data`` must be, without a gap, each entry's local header, name and packed bytes, then each entry's directory
+    record and name, then the end record, all in the one form the release packer writes. So it has no extra field, no
+    comment, nothing before, between or after these and one date for every entry, each packed stream ends where its
+    entry does, and an entry's two headers agree (the launcher unpacks no archive where they don't).
+    """
+    def refuse(problem: str) -> NoReturn:
+        raise ArtifactAuditError(f"ARTIFACT_ZIP_BYTES: {name} {problem}")
+
+    if archive.comment:
+        refuse("has an archive comment")
+    position = 0
+    records: list[tuple[str, bytes]] = []
+    for info in archive.infolist():
+        entry = info.orig_filename
+        length = len(entry.encode("utf-8" if info.flag_bits & 0x800 else "cp437"))
+        if info.comment:
+            refuse(f"gives {entry} a comment")
+        if info.header_offset != position:
+            refuse(f"holds other bytes before {entry}")
+        header = data[position:position + 30]
+        # The local header ends with the lengths of its name and of its extra field.
+        if info.extra or header[26:] != struct.pack("<HH", length, 0):
+            refuse(f"gives {entry} an extra field")
+        # Version 2.0, no flag but the one for a name that isn't ASCII, and the date of the first entry.
+        flag = 0 if entry.isascii() else 0x800
+        if header[:8] != struct.pack("<4s2H", b"PK\3\4", 20, flag) or header[10:14] != data[10:14]:
+            refuse(f"gives {entry} a header the packer does not write")
+        start = position + 30 + length
+        records.append((entry, struct.pack("<4s2B", b"PK\1\2", 20, 3) + header[4:] + struct.pack(
+            "<3H2L", 0, 0, 0, _ARTIFACT_ZIP_FOLDER if info.is_dir() else _ARTIFACT_ZIP_FILE, position) +
+            data[position + 30:start]))
+        position = start + info.compress_size
+        packed = data[start:position]
+        if info.compress_type == zipfile.ZIP_STORED:
+            whole = info.compress_size == info.file_size
+        else:
+            inflate = zlib.decompressobj(-zlib.MAX_WBITS)
+            unpacked = len(inflate.decompress(packed, info.file_size + 1))
+            whole = unpacked == info.file_size and inflate.eof and not inflate.unused_data
+        if not whole:
+            refuse(f"holds other bytes in the packed data of {entry}")
+    end = position + sum(len(record) for _, record in records)
+    if len(data) != end + 22:
+        refuse("holds other bytes after its entries")
+    at = position
+    for entry, record in records:
+        if data[at:at + len(record)] != record:
+            refuse(f"gives {entry} a directory record that does not fit it")
+        at += len(record)
+    if data[end:] != struct.pack("<4s4H2LH", b"PK\5\6", 0, 0, len(records), len(records), end - position, position, 0):
+        refuse("has an end record that does not fit it")
+
+
+def _audit_packed_members(members: Iterable[ArtifactMember], reference: ArtifactReference) -> None:
+    """Audit a package that holds its source tree and build tools packed (#4266).
+
+    Every file inside the two archives passes the checks it would pass at the place it unpacks to, so the package
+    holds each file of the reference exactly once. The reference pins the whole layout; the unpack list and the
+    package's own ``SHA256SUMS.txt`` must be exactly what those pins and the two archives give.
+    """
+    own: dict[str, bytes] = {}
+    outside: list[ArtifactMember] = []
+    inside: list[ArtifactMember] = []
+    for member in members:
+        if (member.path in (*ARTIFACT_PACKS, ARTIFACT_UNPACK_LIST, ARTIFACT_SUMS) and member.path not in own and
+                member.open_bytes is not None):
+            with member.open_bytes() as stream:
+                own[member.path] = stream.read()
+        else:
+            outside.append(member)
+    for name in (*ARTIFACT_PACKS, ARTIFACT_UNPACK_LIST, ARTIFACT_SUMS):
+        if name not in own:
+            raise ArtifactAuditError(f"ARTIFACT_MEMBER_MISSING: {name}")
+    files = {name: pin for name, pin in reference.files.items() if name != ARTIFACT_SUMS}
+    for name, folder in ARTIFACT_PACKS.items():
+        archive = zipfile.ZipFile(io.BytesIO(own[name]))
+        _artifact_check_zip_bytes(name, own[name], archive)
+        for member in _artifact_zip_members(archive):
+            if member.open_bytes is None or not member.path.startswith(folder):
+                raise ArtifactAuditError(f"ARTIFACT_PACK_MEMBER: {name} holds {member.path}, not a file of {folder}")
+            inside.append(member)
+    members = [*outside, *inside]
+    _audit_artifact_members(members, replace(reference, files=files))
+    if own[ARTIFACT_UNPACK_LIST] != artifact_unpack_list(files, _artifact_build_identity(members)):
+        raise ArtifactAuditError(f"ARTIFACT_MEMBER_DIGEST: {ARTIFACT_UNPACK_LIST}")
+    pins = {member.path: files[member.path] for member in outside if member.open_bytes is not None}
+    pins.update((name, artifact_pin(name, data)) for name, data in own.items() if name != ARTIFACT_SUMS)
+    if own[ARTIFACT_SUMS] != artifact_sums(pins):
+        raise ArtifactAuditError(f"ARTIFACT_MEMBER_DIGEST: {ARTIFACT_SUMS}")
+
+
+def _audit_artifact_layout(members: Iterable[ArtifactMember], reference: ArtifactReference) -> None:
+    listed = list(members)
+    if any(member.path in (*ARTIFACT_PACKS, ARTIFACT_UNPACK_LIST) for member in listed):
+        _audit_packed_members(listed, reference)
+    else:
+        _audit_artifact_members(listed, reference)
+
+
 def audit_artifact(path: Path, reference: ArtifactReference, *, tar_root: str | None = None) -> None:
     """Audit the closed portable ZIP, Linux ``.tar.gz`` or regular-file directory against approved member pins.
 
@@ -2016,7 +2172,7 @@ def audit_artifact(path: Path, reference: ArtifactReference, *, tar_root: str | 
         if path.is_junction() or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
             raise ArtifactAuditError("ARTIFACT_INPUT_TYPE: expected a ZIP, a .tar.gz or a directory")
         if stat.S_ISDIR(mode):
-            _audit_artifact_members(_artifact_directory_members(path), reference)
+            _audit_artifact_layout(_artifact_directory_members(path), reference)
         elif path.name.endswith(_ARTIFACT_TAR_SUFFIX) or _artifact_is_gzip(path):
             root = _artifact_tar_root(path) if tar_root is None else tar_root
             _artifact_gzip_check(path)
@@ -2024,7 +2180,8 @@ def audit_artifact(path: Path, reference: ArtifactReference, *, tar_root: str | 
                 _audit_artifact_members(_artifact_tar_members(tar, root), reference)
         else:
             with zipfile.ZipFile(path) as archive:
-                _audit_artifact_members(_artifact_zip_members(archive), reference)
+                _audit_artifact_layout(_artifact_zip_members(archive), reference)
+                _artifact_check_zip_bytes("the ZIP", path.read_bytes(), archive)
     except (OSError, zipfile.BadZipFile, tarfile.TarError, zlib.error, EOFError, RuntimeError,
             UnicodeDecodeError) as exc:
         raise ArtifactAuditError(f"ARTIFACT_UNREADABLE: {exc}") from exc

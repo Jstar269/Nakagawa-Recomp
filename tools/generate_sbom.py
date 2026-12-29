@@ -799,6 +799,17 @@ def resolve_shipped_dlls(
     return [shipped[k] for k in sorted(shipped)]
 
 
+def components_left_out(manifest_data: dict[str, Any], package_dir: Path) -> set[str]:
+    """Omit absent optional files and site media only for a finished layout."""
+    source = package_dir.resolve().parent / "source"
+    if not source.is_dir():
+        return set()
+    return {component["id"] for component in manifest_data.get("components", [])
+            if (path := component.get("source_path"))
+            and (path.startswith("docs/media/") or component.get("relationship") == "OPTIONAL_DEPENDENCY_OF")
+            and not any((root / path).is_file() for root in (source, package_dir, source.parent))}
+
+
 class RuntimeBindingError(Exception):
     """The package's runtime manifest and the SBOM's binary inventory disagree (#324)."""
 
@@ -1215,7 +1226,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--package-dir", type=Path,
         help=("The package's bin/ folder: shipped DLLs, notices and runtime-manifest.json, whose "
-              "SHA-256 of every executable and DLL the SBOMs carry (checked against the files first)"),
+              "SHA-256 of every executable and DLL the SBOMs carry (checked against the files first). "
+              "A picture or clip that the source/ beside it leaves out is not listed"),
     )
     args = parser.parse_args(argv)
     if not args.manifest.is_file():
@@ -1251,6 +1263,9 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeBindingError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
+        absent = components_left_out(manifest_data, args.package_dir)
+        manifest_data = {**manifest_data, "components": [
+            component for component in manifest_data.get("components", []) if component.get("id") not in absent]}
     try:
         spdx23_doc = generate_spdx23(
             manifest_data, py_packages, lock_files=parsed["lock_files"],

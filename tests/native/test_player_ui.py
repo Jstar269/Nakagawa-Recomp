@@ -38,6 +38,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
+from stage_runtime_dlls import player_asset_root  # noqa: E402
 from nk_core import package_cache  # noqa: E402  (the package-layer epochs the fixture must spell)
 from test_player_package_route import (  # noqa: E402
     build_homebrew_eboot,
@@ -4768,7 +4769,7 @@ class NativePlayerUiTests(unittest.TestCase):
             shutil.copy2(PLAYER_EXE, exe)
             for runtime_dll in PLAYER_EXE.parent.glob("*.dll"):
                 shutil.copy2(runtime_dll, folder / runtime_dll.name)
-            shutil.copytree(ROOT / "assets" / "fonts" / "ui", folder / "assets" / "fonts" / "ui")
+            shutil.copytree(player_asset_root(ROOT) / "assets" / "fonts" / "ui", folder / "assets" / "fonts" / "ui")
             elsewhere = scratch / "elsewhere"
             elsewhere.mkdir()
             env = os.environ.copy()
@@ -4819,7 +4820,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=60, check=False,
             )
-        self.assertTrue((ROOT / "assets" / "fonts" / "ui").is_dir())
+        self.assertTrue((player_asset_root(ROOT) / "assets" / "fonts" / "ui").is_dir())
         self.assertEqual(completed.returncode, 4, completed.stderr)
         self.assertIn("LAUNCHER_UNAVAILABLE", completed.stderr)
         self.assertNotIn(marker, completed.stdout)
@@ -6405,15 +6406,34 @@ class NativePlayerUiTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "this host has no named pipes")
     def test_next_ui_saves_on_the_stick_that_cannot_be_read_are_not_missing(self) -> None:
-        """#5971: the same on a ready shared stick. Mutant: the stick's answer not passed to the page."""
+        """#5971: the same on a ready shared stick: the save is listed, and no size is told for it as if
+        all of it had been read. The same save without the pipe has its size. Mutant: the stick's
+        part_unread not passed to the page."""
+        unit = "PSP/SAVEDATA/TEST00005_SLOT"
+        for pipe in (f"Memory Stick/{unit}/PIPE.BIN", None):
+            with self.subTest(pipe=pipe):
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_SAVES, "WAIT_MS=300"), dedicated_data_root=True,
+                    save_fixture={**self.moved_stick_fixture(), f"Memory Stick/{unit}/EMPTY.BIN": b""},
+                    save_pipe=pipe, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                texts = self.page_texts(run, "8")
+                self.assertIn(unit, texts[-1])
+                self.assertEqual(self.UNREAD_SAVES in texts[-1], pipe is not None, texts[-1])
+                self.assertIn(f"{unit} · " + ("—" if pipe else "0 bytes"), texts[-1])
+                self.assertEqual("Saves and game data use" in texts[-1], pipe is None, texts[-1])
+                self.assertNotIn(self.NO_SAVES, " ".join(texts))
+
+    def test_next_ui_a_stick_whose_saves_nobody_can_tell_is_not_empty(self) -> None:
+        """#5971: a ready shared stick without the plan of its first move, so the page can't tell which
+        saves are the game's. Mutant: the stick's problem not passed to the page."""
         run = self.next_ui_run(
             "library", (*self.OPEN_SAVES, "WAIT_MS=300"), dedicated_data_root=True,
             save_fixture={"nakagawa-saves.json": self.ready_stick_bring_in_fixture()["nakagawa-saves.json"],
                           "Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/EMPTY.BIN": b""},
-            save_pipe="Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/PIPE.BIN",
             env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
         texts = self.page_texts(run, "8")
         self.assertIn(self.UNREAD_SAVES, texts[-1])
+        self.assertIn("could not tell which saves", texts[-1])
         self.assertNotIn(self.NO_SAVES, " ".join(texts))
 
     def test_next_ui_a_refused_saves_folder_is_not_empty(self) -> None:
@@ -6428,32 +6448,41 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("Couldn't recover your save", texts[-1])
         self.assertNotIn(self.NO_SAVES, " ".join(texts))
 
-    def test_next_ui_saves_say_when_the_stick_has_no_record(self) -> None:
-        """#5943: with a shared stick but no nakagawa-saves.json, the Saves page names the folder
-        the file goes in and does not say that there are no saves. Enter on the control it
-        opens on (Back) changes nothing."""
-        fixture = {
-            "Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"on the stick",
-            "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"older",
+    def test_next_ui_saves_say_when_the_stick_or_its_record_is_gone(self) -> None:
+        """#5943: with a shared stick but no nakagawa-saves.json, with the record but no stick, or
+        with neither once the first move put a stick in place, the Saves page says what is missing,
+        names the folder it goes in and does not say that there are no saves. Enter on the control
+        it opens on (Back) changes nothing. Failing before: without the stick nothing said that it
+        is missing, and without both the page offered the older saves of the game's own folder."""
+        cases = {
+            "record": ({"Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"on the stick"},
+                       "The file nakagawa-saves.json is missing from your saves."),
+            "stick": ({"nakagawa-saves.json": self.ready_stick_bring_in_fixture()["nakagawa-saves.json"]},
+                      "The Memory Stick folder is missing from your saves."),
+            "both": ({".nakagawa-migration/psp-savedata/promotion.json": b"{}"},
+                     "The file nakagawa-saves.json is missing from your saves."),
         }
-        run = self.next_ui_run(
-            "library",
-            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN",
-             "WAIT_MS=200"),
-            dedicated_data_root=True, save_fixture=dict(fixture),
-            env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
-        stdout = run["stdout"]
-        assert isinstance(stdout, str)
-        self.assertIn("BACK UP SAVES", stdout)
-        self.assertNotIn("No current saves found here.", stdout)
-        prefix = "[PLAYER_UI_TEST] saves_problem text="
-        drawn = {"".join(line[len(prefix):].split()) for line in stdout.splitlines()
-                 if line.startswith(prefix)}
-        self.assertEqual(len(drawn), 1, stdout)
-        shown = drawn.pop().replace("\\", "/")
-        self.assertTrue(shown.startswith("Thefilenakagawa-saves.jsonismissingfromyoursaves."), shown)
-        self.assertTrue(shown.endswith("/dedicated-data-root/saves"), shown)
-        self.assertEqual(run["save_fixture"], fixture)
+        for name, (there, sentence) in cases.items():
+            with self.subTest(gone=name):
+                fixture = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN": b"older", **there}
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN",
+                     "WAIT_MS=200"),
+                    dedicated_data_root=True, save_fixture=dict(fixture),
+                    env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                stdout = run["stdout"]
+                assert isinstance(stdout, str)
+                self.assertIn("BACK UP SAVES", stdout)
+                self.assertNotIn("No current saves found here.", stdout)
+                prefix = "[PLAYER_UI_TEST] saves_problem text="
+                drawn = {"".join(line[len(prefix):].split()) for line in stdout.splitlines()
+                         if line.startswith(prefix)}
+                self.assertEqual(len(drawn), 1, stdout)
+                shown = drawn.pop().replace("\\", "/")
+                self.assertTrue(shown.startswith("".join(sentence.split())), shown)
+                self.assertTrue(shown.endswith("/dedicated-data-root/saves"), shown)
+                self.assertEqual(run["save_fixture"], fixture)
 
     def test_next_ui_saves_reads_again_when_the_game_ends(self) -> None:
         """#5918: Saves opened while a game runs is read again when that game ends, and a record
@@ -15572,8 +15601,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(named[-1], ("4", "Synthetic Report Game"), stdout)
         self.assertEqual({game for _, game in named}, {"Synthetic Report Game"}, stdout)
 
-    JAPANESE_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
-    KOREAN_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-kr" / "NotoSansKR-Regular.otf"
+    JAPANESE_FONT = player_asset_root(ROOT) / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
+    KOREAN_FONT = player_asset_root(ROOT) / "assets" / "fonts" / "ui" / "noto-sans-kr" / "NotoSansKR-Regular.otf"
 
     def library_fonts(self, title_name: str, eager: bool) -> list[dict[str, str]]:
         """The frames of a one-title library, the Japanese and Korean faces read on first need,

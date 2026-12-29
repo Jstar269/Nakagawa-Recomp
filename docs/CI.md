@@ -232,9 +232,10 @@ The jobs:
   `repo.msys2.org` and `github.com` (whose downloads redirect to `codeload.github.com`). It then runs
   `TestPlayerPackageRoute.test_release_zip_builds_a_title_with_only_its_own_prereqs`
   (`tools/test_player_package_route.py`) with `NK_RELEASE_PREREQS_REQUIRED=1`: `bin/`, `source/` and
-  that `prereqs/` side by side, checked first by `release_layout_problems`, and the player's BUILD
-  PACKAGE route (`tests/native/test_package_builder.c --build-package`, which takes a valid
-  `prereqs/` beside its install root as the player does) with only the bundle's UCRT64 bin and Python
+  that `prereqs/` side by side, checked first by `release_layout_problems` and then packed as the ZIP
+  packs them (#4266), and the player's BUILD
+  PACKAGE route (`tests/native/test_package_builder.c --build-package`, which unpacks a packed ZIP's
+  tools and takes a valid `prereqs/` as the player does) with only the bundle's UCRT64 bin and Python
   and the Windows system folders on `PATH`. Every DLL in the package that the bundle's UCRT64 bin
   also carries, `SDL3.dll` and `libiconv-2.dll` always among them, must be the bundle's bytes
   (`bundle_dll_mismatches`), and libiconv's notice must carry the bundle record's version.
@@ -719,7 +720,9 @@ so a run that could not start and a sample recorded as `KNOWN_FAIL` both fail it
 every log. It uses no network and took 3.5 minutes on four local cores.
 It then runs `test_build_validates_and_launches_through_the_player` (`tools/test_player_package_route.py`):
 the UI-test player adds a source-owned disc, builds its package, opens it and presses Play, and the test
-checks the frames the guest presented (#4975). A skip fails the step.
+checks the frames the guest presented (#4975). With it runs
+`test_a_packed_copy_unpacks_behind_its_card_and_goes_on_by_itself`: the same player on a packed copy, as in the
+Windows ZIP, unpacks the build tools before the report page and before a build (#4266). A skip fails the step.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
 `NK_PROFILE_ZERO_REQUIRED=1`). All four build their own player and guest under a scratch build root,
 so none reads what a `player` step built.

@@ -1542,6 +1542,8 @@ size_t nk_platform_run_slots(size_t count, size_t threads, void (*run)(void *ctx
 /* The OS error code of the last failed nk_platform or nk_*_utf8 file call on this thread:
    GetLastError() on Win32, errno on POSIX. Read it straight after the failing call. */
 int nk_platform_last_os_error(void);
+/* Makes `os_error` the last one again, for a caller that reads it after a clean-up of its own. */
+void nk_platform_set_last_os_error(int os_error);
 /* The same for a C stream call (fopen, fwrite, fflush, fclose), which Win32 reports apart from
    GetLastError(); 0 when the call named none. Clear it just before the call: a call that works
    leaves an older error in place. */
@@ -1561,6 +1563,9 @@ bool nk_platform_os_error_is_held(int os_error);
 bool nk_platform_os_error_is_open_elsewhere(int os_error);
 /* Stops the calling thread for about this long: for a wait between tries, never on the UI thread. */
 void nk_platform_pause(unsigned int milliseconds);
+/* Whether it says that this account may not use the file or folder, or that it is on something
+   that cannot be written. On Windows a folder opened as a file gives the same code. */
+bool nk_platform_os_error_is_denied(int os_error);
 
 /* The first system UI font file found (Win32: the open-source fonts in the per-user fonts
    folder, then %WINDIR%\Fonts; macOS and Linux: a short table of system font paths).

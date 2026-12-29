@@ -195,15 +195,19 @@ def _build_vram_decoder(temp_dir: Path) -> Path:
     if compiler is None:
         raise ValueError("vram decoder requires GCC on PATH (UCRT64 GCC on Windows, clang/gcc on macOS)")
     sources = [ROOT / "src" / "rt" / "ge.c", ROOT / "src" / "rt" / "ge_vram_cli.c"]
+    # One unit for the whole program, so the compiler itself drops the parts of ge.c that call what
+    # this program lacks. The build tools in a release have no link-time optimiser to do it (#5987).
+    unit = "".join(f'#include "{source.relative_to(ROOT).as_posix()}"\n' for source in sources)
     executable = temp_dir / ("ge-vram-decoder.exe" if os.name == "nt" else "ge-vram-decoder")
     command = [
-        compiler, "-std=c99", "-O2", "-flto", "-ffunction-sections", "-fdata-sections",
+        compiler, "-std=c99", "-O2", "-flto" if sys.platform == "darwin" else "-fwhole-program",
+        "-ffunction-sections", "-fdata-sections",
         "-DSR_GE_VRAM_DECODER_CLI", "-Isrc/rt", "-Isrc/core", "-Isrc/core/generated",
-        "-Isrc/player", *map(str, sources),
+        "-Isrc/player", "-x", "c", "-",
         "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
         "-lm", "-o", str(executable),
     ]
-    built = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
+    built = subprocess.run(command, cwd=ROOT, input=unit, capture_output=True, text=True, check=False)
     if built.returncode:
         detail = (built.stderr or built.stdout).strip()
         raise ValueError(f"could not build the existing GE texture decoder: {detail}")

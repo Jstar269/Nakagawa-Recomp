@@ -461,6 +461,24 @@ def relocate_doc_links(text: str, prefix: str, *, keep_local: pathlib.Path | Non
     return "".join(lines)
 
 
+# How an HTML page names a picture besides src and href.
+_HTML_PICTURE_RE = re.compile(r"""(?i)\b(?:srcset|poster)\s*=\s*["']([^"']+)["']""")
+
+
+def linked_files(page: pathlib.Path) -> set[pathlib.Path]:
+    """Every local path a Markdown or HTML page links or shows. A path the text only names is not one."""
+    text = page.read_text(encoding="utf-8")
+    targets = [match.group(1) for match in _HTML_LINK_RE.finditer(text)]
+    targets += [part.split()[0] for match in _HTML_PICTURE_RE.finditer(text)
+                for part in match.group(1).split(",") if part.strip()]
+    for line in text.splitlines():
+        targets += [match.group(1) for pattern in (MARKDOWN_LINK_RE, MARKDOWN_REF_DEF_RE)
+                    for match in pattern.finditer(line)]
+    local = (target.strip("<>").partition("#")[0] for target in targets
+             if not target.strip("<>").lower().startswith(EXTERNAL_LINK_PREFIXES))
+    return {pathlib.Path(os.path.normpath(page.parent / unquote(target))) for target in local if target}
+
+
 def lint_doc_links_and_topology(
     doc_path: pathlib.Path, repo_root: pathlib.Path = ROOT
 ) -> list[str]:

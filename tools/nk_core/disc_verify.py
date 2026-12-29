@@ -863,8 +863,12 @@ def imported_dat_path(user_data_root: Path | str) -> Path:
 
 
 def bundled_dat_path(project_root: Path | str = PROJECT_ROOT) -> Path:
-    """The list bundled with the project, in a checkout or a player folder."""
-    return Path(project_root) / BUNDLED_DAT_RELATIVE_PATH
+    """The list bundled with the project, in a checkout or a player folder. A release package holds it once,
+    in its player's folder ``bin/`` beside ``source/`` (#5987)."""
+    root = Path(project_root).absolute()
+    if root.name == "source" and (root.parent / "bin/assets").is_dir():
+        root = root.parent / "bin"
+    return root / BUNDLED_DAT_RELATIVE_PATH
 
 
 def import_dat(source: Path | str, user_data_root: Path | str) -> RedumpDat:
