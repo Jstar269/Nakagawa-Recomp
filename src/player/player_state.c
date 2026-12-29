@@ -31934,25 +31934,20 @@ static bool player_rebuild_queue_sync_paused(const PlayerApp *app) {
     if (!queue->active || (!queue->held && !queue->paused)) {
         return !nk_platform_file_exists(marker) || nk_remove_utf8(marker) == 0;
     }
-    FILE *f = nk_fopen_utf8(marker, "wb");
+    /* Swapped in whole: when it can't be written, the marker of an earlier save stays. */
+    char tmp[MAX_PATH_LEN + 8];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", marker);
+    FILE *f = nk_fopen_utf8(tmp, "wb");
     if (!f) return false;
     bool ok = fputs(queue->held ? "paused\n" : PLAYER_REBUILD_QUEUE_NOT_STARTED, f) >= 0;
     ok = fclose(f) == 0 && ok;
-    if (!ok) nk_remove_utf8(marker);
+    ok = ok && nk_rename_utf8(tmp, marker) == 0;
+    if (!ok) nk_remove_utf8(tmp);
     return ok;
 }
 
-bool player_app_rebuild_queue_save(const PlayerApp *app) {
-    char path[MAX_PATH_LEN];
+static bool player_rebuild_queue_write(const PlayerApp *app, const char *path) {
     char tmp_path[MAX_PATH_LEN + 8];
-    if (!app || !player_app_rebuild_queue_path(app, path, sizeof(path))) return false;
-    /* A newer Nakagawa's queue is neither replaced nor removed. */
-    if (app->rebuild_queue.file_is_newer) return false;
-    if (!app->rebuild_queue.active) {
-        /* Nothing is pending: there is nothing to resume, nor to pause. */
-        bool removed = !nk_platform_file_exists(path) || nk_remove_utf8(path) == 0;
-        return player_rebuild_queue_sync_paused(app) && removed;
-    }
     char folder[MAX_PATH_LEN];
     if (player_path_parent_folder(path, folder, sizeof(folder)) &&
         !nk_platform_dir_exists(folder)) {
@@ -31991,7 +31986,20 @@ bool player_app_rebuild_queue_save(const PlayerApp *app) {
         nk_remove_utf8(tmp_path);
         return false;
     }
-    return player_rebuild_queue_sync_paused(app);
+    return true;
+}
+
+bool player_app_rebuild_queue_save(const PlayerApp *app) {
+    char path[MAX_PATH_LEN];
+    if (!app || !player_app_rebuild_queue_path(app, path, sizeof(path))) return false;
+    /* A newer Nakagawa's queue is neither replaced nor removed. */
+    if (app->rebuild_queue.file_is_newer) return false;
+    /* With nothing pending there is nothing to resume, nor to pause. The marker is written though
+       the queue could not be: a refusal must hold, whichever list the next start reads. */
+    const bool saved = app->rebuild_queue.active
+        ? player_rebuild_queue_write(app, path)
+        : !nk_platform_file_exists(path) || nk_remove_utf8(path) == 0;
+    return player_rebuild_queue_sync_paused(app) && saved;
 }
 
 static uint64_t player_rebuild_read_image(const NkJsonNode *node) {
@@ -32115,7 +32123,7 @@ bool player_app_rebuild_queue_load(PlayerApp *app) {
     queue->paused = queue->active && not_started;
     queue->held = queue->active && marked && !not_started;
     player_dev_log_add(app, "rebuild", "build queue %s with %d titles%s",
-                       queue->held ? "loaded, paused," : "resumed", count,
+                       queue->held || queue->paused ? "loaded, paused," : "resumed", count,
                        schema == 1 ? " (from a schema 1 rebuild queue)" : "");
     /* Legacy entries still follow PLAY when their turn comes. */
     if (schema < PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION && !player_app_rebuild_queue_save(app)) {
@@ -32310,9 +32318,8 @@ static void player_added_games_step(PlayerApp *app) {
         if (index < 0 || !app->settings.build_when_added) continue;
         const GameRecord *game = &app->games[index];
         const PlayerRuntimePackageCacheEntry *check = player_runtime_cache_for_game(app, game);
-        if (player_app_runtime_package_check_failed(app, game)) continue;
         if (!check || !check->status_valid || check->validation_pending) {
-            app->added_games[left++] = added;
+            app->added_games[left++] = added;   /* a check that failed is tried again */
             continue;
         }
         if (check->status != NK_RUNTIME_PACKAGE_MISSING) continue;
@@ -32890,18 +32897,20 @@ bool player_app_build_disc_check_take(PlayerApp *app, PlayerBuildDiscRequest *ou
     if (check->taken || !player_app_build_disc_check_waits(app, check->session_generation)) {
         return false;
     }
-    const int count = check->choose ? player_app_count_games_with_disc_id(app, build->disc_id) : 1;
-    out->images = (GameRecord *)calloc((size_t)count + 1u, sizeof(*out->images));
-    if (!out->images) return false;     /* asked again in the next frame; Cancel still works */
+    const int count = check->choose ? player_app_count_games_with_disc_id(app, build->disc_id) : 0;
+    if (check->choose) {
+        out->images = (GameRecord *)calloc((size_t)count + 1u, sizeof(*out->images));
+        if (!out->images) return false;     /* asked again in the next frame; Cancel still works */
+    }
     check->taken = true;
+    check->library = app->runtime_package_cache_generation;
     out->session_generation = build->session_generation;
     out->choose = check->choose;
     if (!player_outdated_package_root(app, out->root, sizeof(out->root))) out->root[0] = '\0';
     snprintf(out->disc_id, sizeof(out->disc_id), "%s", build->disc_id);
     snprintf(out->variant, sizeof(out->variant), "%s", build->enhancement_package_id);
     if (!check->choose) {
-        out->images[0] = app->build_check_game;
-        out->image_count = 1;
+        out->image = app->build_check_game;
         return true;
     }
     for (int i = 0; i < app->game_count && out->image_count < count; i++) {
@@ -32917,6 +32926,17 @@ void player_build_disc_request_free(PlayerBuildDiscRequest *request) {
     memset(request, 0, sizeof(*request));
 }
 
+/* Whether the package was built from `image`, in `matches`; false when it records no disc. What
+   file it is is kept from before the read, so that one replaced since shows
+   (player_build_disc_answer_stands). */
+static bool player_build_disc_compare(const PlayerBuildDiscRequest *request,
+                                      const GameRecord *image,
+                                      PlayerBuildDiscAnswer *out, bool *matches) {
+    nk_platform_file_change_identity(image->iso_path, &out->changed, &out->volume, &out->file_id);
+    return nk_title_manifest_aot_package_source_disc(request->root, request->disc_id,
+                                                     request->variant, image->iso_path, matches);
+}
+
 /* Which image of a disc ID that several share the package was built from, by the executable and
    modules the package records; the first one when it records none. When that image's file is
    gone, another one is used only if the library's checksums say that it is the same image, and
@@ -32924,7 +32944,7 @@ void player_build_disc_request_free(PlayerBuildDiscRequest *request) {
    replaced in place (#5911). Returns the image, or NULL for none. */
 static const GameRecord *player_build_disc_choose(
     const PlayerBuildDiscRequest *request, bool (*cancelled)(void *user), void *user,
-    PlayerBuildDiscResult *result) {
+    PlayerBuildDiscAnswer *out, PlayerBuildDiscResult *result) {
     const GameRecord *gone = NULL;
     bool recorded = false;
     *result = PLAYER_BUILD_DISC_DIFFERS;
@@ -32934,9 +32954,7 @@ static const GameRecord *player_build_disc_choose(
         if (cancelled && cancelled(user)) return NULL;
         if (!player_game_image_there(image)) {
             if (!gone) gone = image;
-        } else if (nk_title_manifest_aot_package_source_disc(
-                       request->root, request->disc_id, request->variant, image->iso_path,
-                       &matches)) {
+        } else if (player_build_disc_compare(request, image, out, &matches)) {
             if (matches) {
                 *result = PLAYER_BUILD_DISC_MATCHES;
                 return image;
@@ -32967,17 +32985,15 @@ void player_build_disc_read(const PlayerBuildDiscRequest *request,
                             PlayerBuildDiscAnswer *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    if (!request || !request->images) return;
+    if (!request || (request->choose && !request->images)) return;
     PlayerBuildDiscResult result = PLAYER_BUILD_DISC_UNRECORDED;
-    const GameRecord *image = &request->images[0];
+    const GameRecord *image = &request->image;
     nk_title_manifest_set_thread_cancel_check(cancelled, user);
     if (request->choose) {
-        image = player_build_disc_choose(request, cancelled, user, &result);
+        image = player_build_disc_choose(request, cancelled, user, out, &result);
     } else {
         bool matches = false;
-        if (nk_title_manifest_aot_package_source_disc(request->root, request->disc_id,
-                                                      request->variant, image->iso_path,
-                                                      &matches)) {
+        if (player_build_disc_compare(request, image, out, &matches)) {
             result = matches ? PLAYER_BUILD_DISC_MATCHES : PLAYER_BUILD_DISC_DIFFERS;
         }
     }
@@ -32993,14 +33009,32 @@ void player_build_disc_read(const PlayerBuildDiscRequest *request,
     out->result = cancelled && cancelled(user) ? PLAYER_BUILD_DISC_CANCELLED : result;
 }
 
-/* The queue's entry goes on from its disc check's answer, or is skipped as for a missing disc. */
+/* Whether the answer is about what is here now. main.c can hold it back, for a removal or a launch
+   (player_build_disc_tick): an image replaced since was never compared, and one added since can be
+   the queue's when none of the others was. */
+static bool player_build_disc_answer_stands(const PlayerApp *app, const PlayerBuildDiscCheck *check,
+                                            const PlayerBuildDiscAnswer *answer) {
+    const bool differs = answer->result == PLAYER_BUILD_DISC_DIFFERS;
+    if (differs && check->from_queue && check->library != app->runtime_package_cache_generation) {
+        return false;
+    }
+    if ((!differs && answer->result != PLAYER_BUILD_DISC_MATCHES) || !answer->iso_path[0]) {
+        return true;    /* it rests on no image's bytes, or on those of several */
+    }
+    uint64_t changed = 0, volume = 0, file_id = 0;
+    nk_platform_file_change_identity(answer->iso_path, &changed, &volume, &file_id);
+    return changed == answer->changed && volume == answer->volume && file_id == answer->file_id;
+}
+
+/* The queue's entry goes on from its disc check's answer, or is skipped as for a missing disc.
+   `stands`: player_build_disc_answer_stands. */
 static void player_build_disc_answer_queued(PlayerApp *app, const PlayerBuildDiscAnswer *answer,
-                                            bool choose) {
+                                            bool choose, bool stands) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     const int at = player_rebuild_active_index(queue);
     PlayerRebuildEntry *entry = &queue->entries[at];
     queue->build_generation = 0;
-    if (answer->result == PLAYER_BUILD_DISC_DIFFERS) {
+    if (stands && answer->result == PLAYER_BUILD_DISC_DIFFERS) {
         entry->state = PLAYER_REBUILD_NO_DISC;
         entry->image = PLAYER_REBUILD_IMAGE_NO_CARD;
         player_dev_log_add(app, "rebuild", "%s: no disc here is the one its package was built "
@@ -33010,12 +33044,13 @@ static void player_build_disc_answer_queued(PlayerApp *app, const PlayerBuildDis
     }
     int game = choose ? player_app_find_game_by_image(app, entry->disc_id, answer->iso_path)
                       : player_rebuild_entry_game(app, entry);
-    const bool same_card = game >= 0 && strcmp(app->games[game].iso_path, answer->iso_path) == 0;
+    const bool same_card = stands && game >= 0 &&
+                           strcmp(app->games[game].iso_path, answer->iso_path) == 0;
     if (choose && same_card) entry->image = player_rebuild_image_key(answer->iso_path);
     if (!same_card || answer->result == PLAYER_BUILD_DISC_GONE ||
         !player_package_preflight_is_for(&answer->preflight, &app->games[game])) {
-        /* The library changed meanwhile, or the image is not there: the queue's next step looks
-           at the entry again, and starts nothing without another check. */
+        /* The library or the file changed meanwhile, or the image is not there: the queue's next
+           step looks at the entry again, and starts nothing without another check. */
         entry->state = PLAYER_REBUILD_PENDING;
         (void)player_app_rebuild_queue_save(app);
         return;
@@ -33027,7 +33062,8 @@ static void player_build_disc_answer_queued(PlayerApp *app, const PlayerBuildDis
 }
 
 /* As above for a build that a page asked for. */
-static void player_build_disc_answer_page(PlayerApp *app, const PlayerBuildDiscAnswer *answer) {
+static void player_build_disc_answer_page(PlayerApp *app, const PlayerBuildDiscAnswer *answer,
+                                          bool stands) {
     const PackageBuildSession *build = &app->build_session;
     const bool card_open = app->active_view == VIEW_ERROR;
     ErrorState open_card;
@@ -33040,7 +33076,7 @@ static void player_build_disc_answer_page(PlayerApp *app, const PlayerBuildDiscA
     const int game = player_app_find_named_game(app, build->disc_id, build->iso_path);
     if (game < 0) {
         player_app_set_build_refusal(app, NULL, false, "This build is no longer available.");
-    } else if ((answer->result == PLAYER_BUILD_DISC_MATCHES ||
+    } else if (((stands && answer->result == PLAYER_BUILD_DISC_MATCHES) ||
                 answer->result == PLAYER_BUILD_DISC_UNRECORDED) &&
                player_package_preflight_is_for(&answer->preflight, &app->games[game])) {
         app->package_build_preflight = answer->preflight;
@@ -33074,10 +33110,11 @@ bool player_app_build_disc_check_finish(PlayerApp *app, const PlayerBuildDiscAns
         return false;
     }
     package_builder_end_disc_check(build);
+    const bool stands = player_build_disc_answer_stands(app, &check, answer);
     if (check.from_queue) {
-        player_build_disc_answer_queued(app, answer, check.choose);
+        player_build_disc_answer_queued(app, answer, check.choose, stands);
     } else {
-        player_build_disc_answer_page(app, answer);
+        player_build_disc_answer_page(app, answer, stands);
     }
     /* Back to build may have opened the build screen, or still be on the open card. */
     if (!build->is_building) {

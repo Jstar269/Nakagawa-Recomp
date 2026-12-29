@@ -293,12 +293,10 @@ def _function_body(source: str, head: str) -> str:
 #: gui.c's GDI window functions, run hidden and read back (test_gdi_window_shows_the_whole_title).
 _GDI_CAPTION_HARNESS = r'''
 #include "recomp.h"
-#include "dialog_ui.h"
 #include <windows.h>
-#include "dialog_ui.h"   /* DIALOG_UI_WINDOW_MIN_W and _H */
+#include "dialog_ui.h"   /* the dialog's keys, DIALOG_UI_WINDOW_MIN_W and _H */
 #include <wchar.h>
 static void gui_render_notice_dismiss(void) {}
-static int gui_gdi_dialog_take_key(WPARAM key, LPARAM state) { (void)key; (void)state; return 0; }
 @FUNCTIONS@
 static int check(const char *title, const wchar_t *want) {
     wchar_t got[256] = L"";

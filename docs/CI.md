@@ -269,6 +269,7 @@ limit in 7 of 17 runs (its native core suite took 13 to 22 minutes): Windows `ro
 successful run 22.9 minutes), `cosim` 35 (16.0) and `player` 30 (13.6), `native_tools` 60 (29.1), `linux_gcc16` 35
 (15.2), `linux_arm64` 35 (15.4) and `c_coverage` 105 (51.7, one run). `static_analysis` has 60, and no hosted run
 yet. Windows `player` has 60 since #6159: its 699 window tests take 22 minutes, and the job ran into its 30.
+Windows `routes` has 85 since #6195: it passed in 42.8 and 44.2 minutes with #6159, close to its 50.
 A limit still ends a hung job;
 `tools/test_public_ci_wiring.py` pins the Windows groups' numbers.
 
@@ -3363,7 +3364,7 @@ developer runs locally, without private inputs:
   validates the guest ProgramImage, generates a public AOT package, launches it
   through the headless production runtime, and checks all seven named
   guest-service cases for each manifest. It runs in the `routes` part, in the
-  `routes` group (50 minutes) of the `windows_runtime` job, and took about 123 seconds locally for both package
+  `routes` group (85 minutes) of the `windows_runtime` job, and took about 123 seconds locally for both package
   builds and runtime launches. The guest bytes are built from the fixture's own
   `main.c` and `Makefile` by the profile-zero steps of the `guest_fixtures` job (pinned PSPDEV, checked
   against the committed `tests/fixtures/profile_zero/prebuilt/SHA256SUMS`) and downloaded

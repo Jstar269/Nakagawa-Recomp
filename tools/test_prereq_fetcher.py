@@ -2505,20 +2505,23 @@ class TestNetworkListenAllowlist(unittest.TestCase):
 # every connection. Each function that opens one asks it itself, before it does, so a connection
 # added without the check fails here, whichever feature it is for. The HTTPS features share the two
 # clients in package_builder.c; the allowlists above keep every network API in the files read here.
+# Two of them are the platform layer's own functions: the local pipe, and Android's HTTPS client
+# (HttpsGet.java).
+PLATFORM_OPENERS = ("nk_platform_local_pipe_open", "nk_platform_android_https_get")
 CONNECTION_OPENERS = re.compile(
     r"(?<![\w.>])(?:socket|connect|connectx|getaddrinfo|gethostbyname\w*|bind|listen|sendto)\s*\("
     r"|(?<![\w.>])accept4?\s*\([^,()]*,\s*(?:NULL|0|\(\s*struct\s+sockaddr)"
     r"|\bWSA(?:Socket\w*|Connect\w*|Accept)\s*\(|\bWinHttp(?:Connect|OpenRequest|SendRequest|WebSocket\w*)\s*\("
     r"|\bInternet(?:Open|Connect)\w*\s*\(|\bURLDownloadToFile\w*\s*\(|(?:->|\.)easy_init\s*\(|\bcurl_easy_init\s*\("
-    r"|\bnk_platform_local_pipe_open\s*\(")
+    r"|\b(?:" + "|".join(PLATFORM_OPENERS) + r")\s*\(")
 OFFLINE_CHECK = re.compile(r"\bnk_offline\s*\(\s*\)")
 C_FUNCTION = re.compile(r"^[A-Za-z_][^;{}#=]*?\b(\w+)\s*\([^;{}#]*\)\s*\{.*?^\}", re.MULTILINE | re.DOTALL)
 # Where the name is not a connection: this one opens an unconnected socket only to ask Windows which
 # addresses this PC has, and sends nothing.
 CONNECTION_OPENER_EXEMPT = frozenset({("src/core/nk_adhoc_lan_host.c", "host_list_ipv4")})
-# The platform layer defines the local pipe; its one caller asks the check.
-LOCAL_PIPE_LAYER = frozenset({"src/core/nk_platform_win32.c", "src/core/nk_platform_posix.c",
-                              "src/core/nk_platform_n3ds.c", "src/core/nk_platform.h"})
+# The platform layer defines its two openers; the one caller of each asks the check.
+PLATFORM_LAYER = frozenset({"src/core/nk_platform_win32.c", "src/core/nk_platform_posix.c",
+                            "src/core/nk_platform_n3ds.c", "src/core/nk_platform.h"})
 
 
 def unchecked_connections(rel: str, text: str) -> list[str]:
@@ -2538,7 +2541,15 @@ def unchecked_connections(rel: str, text: str) -> list[str]:
     return unchecked
 
 
-# Android's Java and Kotlin hold no network code: a connection there would pass nk_offline() by.
+# What Android's Java and Kotlin name of the network, each file and name: a connection that starts there
+# would pass nk_offline() by. HttpsGet is the client nk_platform_android_https_get starts, one of
+# PLATFORM_OPENERS. AppUpdate asks Android whether the connection costs money and opens none (#5102).
+ANDROID_NETWORK_NAMES = [
+    "android/app/src/main/java/io/github/jstar269/nakagawa/AppUpdate.java: android.net.ConnectivityManager",
+    "android/app/src/main/java/io/github/jstar269/nakagawa/HttpsGet.java: HttpURLConnection",
+    "android/app/src/main/java/io/github/jstar269/nakagawa/HttpsGet.java: java.net",
+    "android/app/src/main/java/io/github/jstar269/nakagawa/HttpsGet.java: openConnection(",
+]
 ANDROID_NETWORK_PATTERN = re.compile(
     r"\bjava(?:x)?\.net\b|\bandroid\.net\.(?:http|ConnectivityManager|wifi|nsd|vpn)|\bHttps?URLConnection\b"
     r"|\b(?:Server|Datagram|Multicast|SSL)?Socket(?:Channel|Factory)?\s*\(|\bopenConnection\s*\("
@@ -2546,14 +2557,13 @@ ANDROID_NETWORK_PATTERN = re.compile(
 
 
 def android_network_code(root: Path) -> list[str]:
-    """Every Java or Kotlin file of the Android app that names a network API."""
+    """Each network API that a Java or Kotlin file of the Android app names, as "file: name"."""
     found = []
     for path in sorted((root / "android").rglob("*")):
         if path.suffix in (".java", ".kt") and "test" not in path.relative_to(root).as_posix().lower():
-            match = ANDROID_NETWORK_PATTERN.search(
-                _c_code_without_comments(path.read_text(encoding="utf-8", errors="replace")))
-            if match:
-                found.append(f"{path.relative_to(root).as_posix()}: {match.group(0).strip()}")
+            names = {match.group(0).strip() for match in ANDROID_NETWORK_PATTERN.finditer(
+                _c_code_without_comments(path.read_text(encoding="utf-8", errors="replace")))}
+            found += [f"{path.relative_to(root).as_posix()}: {name}" for name in sorted(names)]
     return found
 
 
@@ -2574,10 +2584,10 @@ class TestGoOffline(unittest.TestCase):
         openers = set()
         for path in sorted((REPO_ROOT / "src").rglob("*")):
             rel = path.relative_to(REPO_ROOT).as_posix()
-            if path.suffix not in NETWORK_EGRESS_SCOPES[0][1] or rel in LOCAL_PIPE_LAYER:
+            if path.suffix not in NETWORK_EGRESS_SCOPES[0][1] or rel in PLATFORM_LAYER:
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
-            if rel not in NETWORK_EGRESS_ALLOWLIST and "nk_platform_local_pipe_open" not in text:
+            if rel not in NETWORK_EGRESS_ALLOWLIST and not any(name in text for name in PLATFORM_OPENERS):
                 continue   # test_only_the_prerequisite_downloaders_use_network_apis
             if CONNECTION_OPENERS.search(_c_code_without_comments(text)):
                 openers.add(rel)
@@ -2602,6 +2612,7 @@ class TestGoOffline(unittest.TestCase):
         for call in ("getaddrinfo(host, port, &hints, &res)", "bind(fd, (struct sockaddr *)&sa, n)",
                      "WinHttpConnect(session, host, 443, 0)", "WinHttpSendRequest(request, 0, 0, 0, 0, 0, 0)",
                      "api->easy_init()", "nk_platform_local_pipe_open(&pipe, name)", "WSASocketW(2, 1, 6, 0, 0, 0)",
+                     "nk_platform_android_https_get(url, agent, go_on, cancel, &head, &answer)",
                      "accept(lfd, (struct sockaddr *)&sa, &len)", "accept(lfd, NULL, NULL)"):
             with self.subTest(call=call):
                 self.assertEqual(len(unchecked_connections(
@@ -2719,7 +2730,18 @@ class TestGoOffline(unittest.TestCase):
 
     def test_android_code_opens_no_connection(self) -> None:
         self.assertTrue(list((REPO_ROOT / "android").rglob("*.java")), "the app's Java code is read")
-        self.assertEqual(android_network_code(REPO_ROOT), [], "connect in C, behind nk_offline() (#4959)")
+        self.assertEqual(android_network_code(REPO_ROOT), ANDROID_NETWORK_NAMES,
+                         "connect in C, behind nk_offline() (#4959)")
+        with tempfile.TemporaryDirectory() as scratch:   # another file, or another API in one of the two
+            app = Path(scratch) / "android/app/src/main/java"
+            app.mkdir(parents=True)
+            (app / "Third.java").write_text("import java.net.URL;\n", encoding="utf-8")
+            (app / "AppUpdate.java").write_text(
+                "import android.net.ConnectivityManager;\nObject o = url.openConnection();\n", encoding="utf-8")
+            self.assertEqual(android_network_code(Path(scratch)), [
+                "android/app/src/main/java/AppUpdate.java: android.net.ConnectivityManager",
+                "android/app/src/main/java/AppUpdate.java: openConnection(",
+                "android/app/src/main/java/Third.java: java.net"])
         for sample in ("import java.net.URL;", "HttpURLConnection c =", "new Socket(host, 80)", "url.openConnection()",
                        "import okhttp3.OkHttpClient;", "new DatagramSocket()", "new WebView(this)"):
             self.assertIsNotNone(ANDROID_NETWORK_PATTERN.search(sample), sample)

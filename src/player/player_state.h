@@ -1652,6 +1652,7 @@ typedef struct {
    build are the build's own. */
 typedef struct {
     uint64_t session_generation;    /* the session that waits for the answer; 0 for none */
+    uint64_t library;               /* runtime_package_cache_generation when a worker took it */
     bool taken;                     /* a worker has it */
     bool from_queue;
     /* Rebuild all: several images share the disc ID, and the check says which one the package
@@ -1666,8 +1667,9 @@ typedef struct {
     char disc_id[MAX_DISC_ID_LEN];
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool choose;
-    int image_count;                /* one, unless choose */
-    GameRecord *images;             /* player_build_disc_request_free */
+    GameRecord image;     /* without choose: no memory to run out of */
+    int image_count;                /* with choose */
+    GameRecord *images;   /* player_build_disc_request_free */
 } PlayerBuildDiscRequest;
 
 typedef enum {
@@ -1683,6 +1685,8 @@ typedef struct {
     uint64_t session_generation;
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     char iso_path[MAX_PATH_LEN];
+    /* The file at iso_path before it was compared (nk_platform_file_change_identity). */
+    uint64_t changed, volume, file_id;
     PlayerBuildDiscResult result;
     PlayerPackageBuildPreflight preflight;   /* for the chosen image only */
 } PlayerBuildDiscAnswer;
@@ -5255,7 +5259,8 @@ bool player_app_start_package_build(PlayerApp *app, int game_index);
    that waits for a worker, once; false when none does. read: on the worker, all of the reading;
    `cancelled` stops it between 1 MiB reads. waits: whether that session still wants an answer;
    its worker is cancelled when not. finish: an answer for the session, package and image that
-   wait starts that build, or says why it does not; any other one starts nothing, and is false.
+   wait starts that build, or says why it does not, as when the image was replaced since; any
+   other one starts nothing, and is false.
    run does the three in turn, for a caller with no window to keep drawing. */
 bool player_app_build_disc_check_take(PlayerApp *app, PlayerBuildDiscRequest *out);
 void player_build_disc_request_free(PlayerBuildDiscRequest *request);

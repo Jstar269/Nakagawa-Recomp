@@ -804,6 +804,36 @@ class SdFolderTests(TemporaryFolderCase):
                 self.assertEqual(log[0], log[1])
                 self.assertIn(f"An earlier export was kept in {previous} (", log[0])
 
+    @staticmethod
+    def _link_folder(link: Path, target: Path) -> None:
+        if WINDOWS:
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))  # type: ignore[attr-defined,unused-ignore]
+        else:
+            link.symlink_to(target, target_is_directory=True)
+
+    def test_an_export_folder_that_is_a_link_is_moved_aside_as_one(self) -> None:
+        """The user may keep the export on another drive. A swap moves the link itself, so after a
+        stopped one the link is put back, and once it is replaced only the link is deleted."""
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        other = self.work / "other" / "TEST00001"
+        n3ds_export.write_sd_folder(content, other)
+        write_files(other, ["sd/3ds/save"])
+        destination.parent.mkdir()
+        previous = destination.with_name(".TEST00001.previous-1")
+        self._link_folder(previous, other)
+        n3ds_export.write_sd_folder(content, destination)
+        self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
+        self.assertTrue((destination / "sd/3ds/save").is_file())
+        # One whose delete was stopped goes with the next build.
+        self._link_folder(previous, other)
+        n3ds_export._replaced_mark(previous).touch()
+        n3ds_export.write_sd_folder(content, destination)
+        self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
+        self.assertTrue((other / "sd/3ds/save").is_file())
+
     def test_a_link_in_a_leftover_is_not_gone_below(self) -> None:
         destination = self.work / "exports" / "TEST00001"
         content = self.content()
@@ -814,13 +844,7 @@ class SdFolderTests(TemporaryFolderCase):
         self.addCleanup((elsewhere / "read-only").chmod, 0o644)
         leftover = destination.with_name(".TEST00001.partial-7")
         write_files(leftover, ["sd/x"])
-        link = leftover / "sd/link"
-        if WINDOWS:
-            import _winapi
-
-            _winapi.CreateJunction(str(elsewhere), str(link))  # type: ignore[attr-defined,unused-ignore]
-        else:
-            link.symlink_to(elsewhere, target_is_directory=True)
+        self._link_folder(leftover / "sd/link", elsewhere)
         n3ds_export.write_sd_folder(content, destination)
         self.assertFalse((elsewhere / "read-only").stat().st_mode & 0o200)
         self.assertTrue((elsewhere / "read-only").is_file())
