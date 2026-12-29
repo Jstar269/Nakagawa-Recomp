@@ -1922,6 +1922,23 @@ class _SynthTimingElfFixture(unittest.TestCase):
 class TestEnhancementAotCodegenAndCache(_SynthTimingElfFixture):
     """Verify authentic byte-identity, all 6 transform classes, fail-closed digest rejection, and AOT cache epoch."""
 
+    def test_media_hold_contract_precedes_admission(self) -> None:
+        """#3396 accepts the design only. The validator still refuses the field on a valid timing package."""
+        package, _ = self._make_package_and_symbols(b"synthetic")
+        validate_package(package)
+        for value in (False, True):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    EnhancementPackageError, r"Unknown properties forbidden: \['hold_during_media'\]"):
+                validate_package({**package, "hold_during_media": value})
+
+        contract = (ROOT / "docs" / "ENHANCEMENT_CONTRACT.md").read_text(encoding="utf-8")
+        entry = "#### 11.3.16. Media Hold (`hold_during_media`, Not Yet Admitted)"
+        self.assertEqual([line for line in contract.splitlines() if line.startswith("#### 11.3.16.")], [entry])
+        for heading in ("## 6.", "### 9.5.", "### 9.12."):
+            with self.subTest(heading=heading):
+                section = contract.partition("\n" + heading)[2].partition("\n#")[0]
+                self.assertIn("section 11.3.16", section)
+
     def test_timing_identity_preserves_positional_codegen_options(self) -> None:
         from codegen import CodegenOptions
 
