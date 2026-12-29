@@ -1849,6 +1849,17 @@ int main(void) {
                 name = f"s_{job}_job"
                 self.assertIn(f"if (!player_worker_left({name}->thread, &{name}->done)) {release % name};\n"
                               f"    {name} = NULL;", main)
+        for worker, release in (("cover_art_thread_main", " {\n        player_cover_art_job_free(job);\n        return 0;"),
+                                ("player_removal_thread_main", " free(job);\n    return 0;"),
+                                ("content_import_discard_worker", " free(job);\n    return 0;")):
+            with self.subTest(worker=worker):
+                self.assertIn(f"if (player_worker_ends_alone(&job->done)){release}", _c_function_body(main, worker))
+        self.assertIn("if (player_worker_left(job->thread, &job->done)) {\n            left_running = true;",
+                      _c_function_body(main, "player_cover_art_shutdown"))
+        for close in ("player_removal_shutdown", "content_import_discard_shutdown"):
+            with self.subTest(close=close):
+                self.assertRegex(_c_function_body(main, close),
+                                 r"\|\|\s+!SDL_CompareAndSwapAtomicInt\(&\w+->done, 0, -1\)\) \{")
         compiler = shutil.which("gcc") or shutil.which("cc")
         if compiler is None:
             self.skipTest("no C compiler")

@@ -436,10 +436,29 @@ typedef struct {
 
 static PlayerImportDiscard *s_import_discard;
 
+/* A worker whose job the launcher reads and frees once `done` is 1. Closing waits for none, or for
+   a bounded time: a job whose worker still runs then is the worker's to free, since on Android the
+   process can live on. */
+
+/* The worker's last step. True: the launcher has closed, and the job is freed here. */
+static bool player_worker_ends_alone(SDL_AtomicInt *done) {
+    return !SDL_CompareAndSwapAtomicInt(done, 0, 1);
+}
+
+/* Closing. True: the worker still runs, and the job is its own from here. */
+static bool player_worker_left(SDL_Thread *thread, SDL_AtomicInt *done) {
+    if (SDL_CompareAndSwapAtomicInt(done, 0, -1)) {
+        SDL_DetachThread(thread);
+        return true;
+    }
+    SDL_WaitThread(thread, NULL);
+    return false;
+}
+
 static int SDLCALL content_import_discard_worker(void *ctx) {
     PlayerImportDiscard *job = (PlayerImportDiscard *)ctx;
     job->ok = player_stage_finish_import(job->lease, false);
-    SDL_SetAtomicInt(&job->done, 1);
+    if (player_worker_ends_alone(&job->done)) free(job);
     return 0;
 }
 
@@ -482,11 +501,12 @@ static bool player_wait_done(SDL_AtomicInt *done) {
 static void content_import_discard_shutdown(PlayerApp *app) {
     content_import_discard_poll(app);
     if (!s_import_discard) return;
-    if (player_wait_done(&s_import_discard->done)) {
+    if (player_wait_done(&s_import_discard->done) ||
+        !SDL_CompareAndSwapAtomicInt(&s_import_discard->done, 0, -1)) {
         content_import_discard_poll(app);
         return;
     }
-    /* The worker keeps the job; the next start finds the pending record. */
+    /* The job is its worker's from here; the next start finds the pending record. */
     fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: Closing before the declined copy was checked. "
                     "It will be recovered.\n");
     fflush(stderr);
@@ -2936,24 +2956,6 @@ static void player_ui_disc_apply(PlayerApp *app, PlayerUiDiscOp op) {
         default:
             break;
     }
-}
-
-/* A worker whose job the launcher reads and frees once `done` is 1. Closing waits for none: a job
-   whose worker still runs is the worker's to free, since on Android the process can live on. */
-
-/* The worker's last step. True: the launcher has closed, and the job is freed here. */
-static bool player_worker_ends_alone(SDL_AtomicInt *done) {
-    return !SDL_CompareAndSwapAtomicInt(done, 0, 1);
-}
-
-/* Closing. True: the worker still runs, and the job is its own from here. */
-static bool player_worker_left(SDL_Thread *thread, SDL_AtomicInt *done) {
-    if (SDL_CompareAndSwapAtomicInt(done, 0, -1)) {
-        SDL_DetachThread(thread);
-        return true;
-    }
-    SDL_WaitThread(thread, NULL);
-    return false;
 }
 
 /* ---- Check for updates (update_check.h) -------------------------------------------
@@ -7292,6 +7294,12 @@ static bool cover_art_cancelled(void *userdata) {
            SDL_GetAtomicInt(&s_player_closing) != 0;
 }
 
+static void player_cover_art_job_free(PlayerCoverArtJob *job) {
+    if (!job) return;
+    package_http_cancel_destroy(job->http.cancel);
+    free(job);
+}
+
 static int SDLCALL cover_art_thread_main(void *userdata) {
     PlayerCoverArtJob *job = (PlayerCoverArtJob *)userdata;
     NkDiscDat dat;
@@ -7325,16 +7333,13 @@ static int SDLCALL cover_art_thread_main(void *userdata) {
             NULL, cover_art_cancelled, job, &job->cache_lock, &art_source);
     }
     if (loaded) nk_disc_dat_free(&dat);
-    SDL_SetAtomicInt(&job->done, 1);
+    if (player_worker_ends_alone(&job->done)) {
+        player_cover_art_job_free(job);
+        return 0;
+    }
     /* Nobody waits for the event once the player closes, and SDL may be gone by then. */
     if (SDL_GetAtomicInt(&s_player_closing) == 0) cover_art_push_event(job);
     return 0;
-}
-
-static void player_cover_art_job_free(PlayerCoverArtJob *job) {
-    if (!job) return;
-    package_http_cancel_destroy(job->http.cancel);
-    free(job);
 }
 
 /* Cancels the running batch and hands it to `retired` without waiting for it. */
@@ -7370,8 +7375,8 @@ static void player_cover_art_reap(PlayerCoverArt *cover_art) {
 
 /* Shutdown: cancels every batch, which ends its request, and joins it. Only a name lookup
    in the system's resolver can outlast a cancel; past PLAYER_COVER_ART_CLOSE_MS the batch is
-   left to end with the process, as the update's is, and keeps what it still uses. It
-   writes nothing any more: it is cancelled. */
+   left to its worker, as the update's is, with the mutex it still uses. It writes nothing any
+   more: it is cancelled. */
 #define PLAYER_COVER_ART_CLOSE_MS 2000u
 static void player_cover_art_shutdown(PlayerCoverArt *cover_art) {
     const uint64_t deadline = SDL_GetTicks() + PLAYER_COVER_ART_CLOSE_MS;
@@ -7382,12 +7387,10 @@ static void player_cover_art_shutdown(PlayerCoverArt *cover_art) {
         PlayerCoverArtJob *job = cover_art->retired;
         cover_art->retired = job->next_retired;
         while (SDL_GetAtomicInt(&job->done) == 0 && SDL_GetTicks() < deadline) SDL_Delay(5);
-        if (SDL_GetAtomicInt(&job->done) == 0) {
-            SDL_DetachThread(job->thread);
+        if (player_worker_left(job->thread, &job->done)) {
             left_running = true;
             continue;
         }
-        if (job->thread) SDL_WaitThread(job->thread, NULL);
         player_cover_art_job_free(job);
     }
     if (cover_art->cache_mutex && !left_running) {
@@ -9148,7 +9151,7 @@ static int SDLCALL player_removal_thread_main(void *data) {
     PlayerRemovalJob *job = (PlayerRemovalJob *)data;
     player_ui_test_hold_removal(&job->stop);
     player_removal_work_run(&job->work);
-    SDL_SetAtomicInt(&job->done, 1);
+    if (player_worker_ends_alone(&job->done)) free(job);
     return 0;
 }
 
@@ -9223,10 +9226,11 @@ static void player_removal_shutdown(PlayerRun *run) {
     PlayerRemovalJob *job = run->removal_job;
     if (!job) return;
     SDL_SetAtomicInt(&job->stop, 1);
-    if (player_wait_done(&job->done)) {
+    if (player_wait_done(&job->done) || !SDL_CompareAndSwapAtomicInt(&job->done, 0, -1)) {
         player_removal_poll(run);
         return;
     }
+    /* The job is its worker's from here. */
     fprintf(stderr, "[PLAYER] Closing without waiting for the removal. Choose Remove again to "
                     "finish it.\n");
     fflush(stderr);
@@ -10757,6 +10761,7 @@ static void player_follow_go_offline(PlayerRun *run) {
     if (s_update_job && s_update_job->kind != PLAYER_UPDATE_JOB_INSTALL) {
         s_update_job->went_offline = true;
         player_update_cancel(s_update_job);
+    }
     if (app->news_state == NK_NEWS_LOADING) player_news_clear(app);
     if (s_cheat_db_job && s_cheat_db_job->kind != PLAYER_CHEAT_DB_IMPORT)
         player_cheat_db_cancel_job(s_cheat_db_job);
