@@ -371,6 +371,9 @@ The package loader and AOT codegen hook (`tools/enhancement_package.py` and `too
 5. **Undeclared Properties:** Extra, unknown, or malformed JSON properties cause validation failure (`additionalProperties: false`).
 6. **Fallback to Authentic Baseline:** When an enhancement package fails to load or validate, the runtime and package builder do not crash or attempt a "best guess" partial patch. They refuse the package with a clear diagnostic and preserve 100% authentic execution.
 
+The optional root property `hold_during_media` (boolean) is planned for timing packages (section 11.3.16).
+Both format versions reject it today as an unknown property, even when it is `false`.
+
 ---
 
 ## 7. Project API vs. Third-Party Script Separation
@@ -544,6 +547,8 @@ A gated statement (a `gate_30hz`, `gate_30hz_hold` or `gate_30hz_store` site, an
 - A `gate_30hz_alt` site without `follows_gate` phases itself on re-entry: after at least one update in which it was not reached, it makes the stock call first, whatever the parity of the count. A `gate_30hz_phase` site counts its own state's time (section 9.2), so a state entered for the replay starts at an even phase.
 - `SR_RECORD` and `SR_REPLAY` replay a whole run from a fresh start, so the count starts at zero in both. A recording and its replay are made with the same package and the same `SR_EXPERIMENTAL_60HZ` value.
 - `TestReplayAtOddUpdateCount` in `tools/test_enhancement_package.py` compiles the generated gate, boundary count and `gate_30hz_alt` statement and starts a replay after odd and even numbers of updates.
+- Once the media hold of section 11.3.16 is implemented, use the same `SR_ENHANCEMENT_MEDIA_HOLD` value for
+  recording and replay. The recording header does not bind that value.
 
 **Checklist: logic rates above 60 Hz.** This section declares one rate: one logic update per VBLANK, twice the stock rate. A proposal for more updates per second (for a display above 60 Hz) is a new package format, not a new package (another stock rate is format version 2, section 9.11), and answers each of these first:
 
@@ -1135,6 +1140,12 @@ name, the disc ID in lowercase and the kind (`ucus12345-60hz`), before its endin
 either name, and the publication audit refuses one wherever it is in the tree, in any letter case. A file that only
 ends in `.evidence.json` or `.candidates.json` under another name is not a package's file, and neither check judges
 it.
+
+### 9.12. Media Hold (Not Yet Admitted)
+
+A game that decodes one picture per update can play a movie twice as fast when its update rate doubles.
+The proposed `hold_during_media` flag would restore the stock wait at `vblank_wait_2_to_1` sites alone.
+For the timing cost and the tests due before use, see section 11.3.16. No package ships with this flag.
 
 ## 10. Play Modes: Authentic, Enhanced and Ace
 
@@ -5148,3 +5159,92 @@ guest can observe.
   read near each edge with a file patched whole, by descriptor and by raw sector, and checks each refusal;
   `test_enhancement_package` checks the package, the payload rule and the generated tables; and
   `test_native_driver_hardening` checks that a refused patch ends the run before the guest starts.
+
+#### 11.3.16. Media Hold (`hold_during_media`, Not Yet Admitted)
+
+- **Status.** Guest-visible timing, not implemented or admitted under section 11.2. The maintainer accepted the design
+  ([#3396](https://github.com/Jstar269/Nakagawa-Recomp/issues/3396)). Implementation waits for a game that
+  needs it. The validator still refuses the field (section 6). The idea comes from Lord of Apocalypse Recompiled
+  (GPL-3.0-or-later). The decoder activity rule is project-authored. No code is imported.
+
+The rest of this entry specifies future work.
+
+- **Declaration.** An optional boolean `hold_during_media` at the root of a version 1
+  `timing_frame_presentation` package defaults to `false`. Reject other types and the field in any other
+  category or format. Version 2 uses `wait_interval` and its own boundaries (section 9.11). Require `true`
+  and the `media_hold` capability together or neither. With `true`, require an `update_boundary` and at least
+  one `vblank_wait_2_to_1` site. Allow data sites, data files and publication (section 5.1). Include the
+  declared field in the declaration digest and AOT cache key.
+- **Tier and switch.** Ace, off by default. Use the title's "60 FPS game logic" switch, including the session
+  rules of section 11.3.2. This shares that section's limit under section 11.2, item 2. There is no separate
+  player key. Authentic always disables it. Only `SR_EXPERIMENTAL_60HZ=1` with the flag true can enable a hold.
+  For comparisons, `SR_ENHANCEMENT_MEDIA_HOLD=0` disables just the hold. Unset or `1` follows the declaration.
+  Treat any other value as `0`.
+- **Authentic stays byte-identical.** Without `--enhancement-package`, keep the generated C and cache key
+  unchanged. An absent or false flag must leave the package's generated C byte-identical. With 60 FPS logic
+  off, run every timing site on its stock path and never query decoder activity.
+- **Media is live** if any decoder accepted a video access unit or wrote a picture for the guest fewer than
+  `SR_MEDIA_HOLD_VBLANKS` (16) guest VBLANKs ago. Use one provisional window until measured on two titles.
+  Observe successful backend submissions in both `pump_program_stream` and `sr_h264_submit_au_timed`, and
+  picture output from `sr_h264_frame_ex` in `src/rt/h264_null.c`. Feeding stream bytes alone need not submit
+  a unit. Idle contexts, failed calls and empty output do not count. Preserve all results and errors.
+  This covers HLE `sceMpeg` and `scePsmfPlayer` as well as game modules that call `sceVideocodecDecode`
+  and bypass the high-level handlers.
+- **At the boundary.** Sample once at `update_boundary` and keep that answer through the update's last wait.
+  Start at the first boundary with recent activity. Release at the first boundary with none. The first picture
+  can be one VBLANK short. Only `vblank_wait_2_to_1` sites take their stock path while held. Advance
+  `nk_enhancement_updates` by one on every update. Keep all gates, phase rules, scaling, stores, data and
+  launches in their 60 Hz form. A linked `vblank_wait_test_first` pre-test must respect the same bound as
+  the compare it tests (section 11.3.2.8), or it could leave the loop after one VBLANK.
+- **Guest registers and memory.** The pacing instruction uses its stock immediate 2 in place of 1. Its result
+  and the path the game takes can differ. The hold itself writes no guest memory.
+- **VRAM bytes and readbacks.** No direct change. What the game draws can change with the timing.
+- **Timing.** The target wait is two guest VBLANKs per update instead of one (about 30 updates a second at
+  normal speed). The game can see the extra time in the VBLANK count, system time and RTC. Overruns still
+  cost time. The VBLANK schedule and clock rates stay the same. At that rate rescaled logic runs at half
+  speed. This includes a menu if a movie plays in its background.
+- **I/O speed and audio.** Drive speed, media clocks, audio sample rate, blocking audio calls and SAS grain
+  size stay unchanged. Sound sequenced by rescaled logic can play at half tempo.
+- **Late pad sampling.** Drop held updates from the `pad=late` plan as for a pause (section 11.3.9).
+- **Replays and saves.** With the same settings (section 9.5), replay from boot must rebuild the last activity
+  VBLANK, the saved answer and the update count from guest calls without new recording events. This includes
+  replay-based saves. Direct saves currently refuse active timing packages (`src/rt/state_direct.c`). They
+  would need to export and restore all three.
+- **Never silent.** At startup report `ENHANCEMENT_MEDIA_HOLD: declared (window 16 vblanks)` for a declaration
+  of `true`. Log the first 16 switches (`on at update <n> vblank <v>`, `off at update <n> vblank <v> after
+  <k> updates`), then one notice that later switches are omitted. Record every switch in the flight recorder.
+  At exit print `ENHANCEMENT_MEDIA_HOLD_REPORT: episodes=<e> held_updates=<u> longest=<m>` with lengths in
+  updates. Keep the evidence checks of section 11.2, item 6.
+- **Slowdown.** Exclude each window of 60 guest VBLANKs containing a held update from the slowdown check
+  (section 9.5, item 4). Clear the slow streak and red warning as for an idle window. Show
+  `60 FPS logic: held for a movie` on the F3 HUD during a hold. Have `--compare-rates` (section 9.7)
+  distinguish held phases from `SLOWED` and keep reporting actual rates.
+- **To the player.** Add this line by "60 FPS game logic" only for a package with the flag on.
+  "Movies play at their usual speed. The game runs at about 30 updates a second while they play."
+- **Package obligations.** Show that the paced loop decodes once per update and no site gates or rescales
+  the movie path itself. A movie with its own clock needs no hold. Name the logic that slows during movies
+  in the title's section 9.10 entry. LittleBigPlanet has no `vblank_wait_2_to_1` site and keeps its own movie
+  rules (section 9.10.2).
+- **Evidence before a title ships.** Run the tests below. Run a private movie route in Authentic, with
+  60 FPS logic and the hold on, then with 60 FPS logic and `SR_ENHANCEMENT_MEDIA_HOLD=0`. Require duration within one
+  stock frame of Authentic with the hold on, one episode per movie, none elsewhere and release within
+  18 VBLANKs of the last picture. Use `SR_MPEGLOG` with decoder event VBLANKs to show that the largest gap
+  during playback is below 16. These comparisons are non-authentic evidence (section 3). The "nothing worse"
+  checks of section 11.2, item 4 remain due.
+
+**Tests owed with the code** (synthetic fixtures only)
+
+1. Use a native stub decoder. Check idle, create, start, stop and delete without input, refused submits,
+   partial input and zero or failed output. Test each activity source alone, the union of two decoders,
+   live at age 15 and expired at 16.
+2. Test every declaration refusal and valid packages with and without data. Check schema, publication,
+   audit, digest and cache key.
+3. Pin generated C and the cache key for Authentic. Pin the old C for an absent or false field. With the
+   timing toggle off, compare guest output byte for byte with Authentic. Check that disabled runs never
+   query the predicate and that the comparison switch leaves other rewrites active.
+4. Compile and run a boundary, wait, gate and value site. Flip activity mid-update in both directions.
+   Check the wait immediate changes only at boundaries (1, 2, 1), including the pre-test. Compare the count
+   and the fixture's gated and scaled state after every update with an unheld run.
+5. Four held windows at 30 updates each must raise no `ENHANCEMENT_LOGIC_SLOWED`. Four unheld windows at
+   that rate must still warn. Check the HUD, player line, late pad plan, rate report, switch log and totals.
+6. Record and replay across a hold with `SR_DETERMINISTIC_CLOCK=1`. Compare switches and checkpoints.
