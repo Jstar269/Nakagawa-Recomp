@@ -374,13 +374,24 @@ static int WINAPI test_box(HWND window, LPCSTR text, LPCSTR caption, UINT type) 
     return IDOK;
 }
 #define MessageBoxA test_box
+/* Where Windows would show its own box for a damaged file, load nothing: no test opens a window. */
+static HMODULE WINAPI test_load(LPCWSTR path, HANDLE file, DWORD flags) {
+    if (GetThreadErrorMode() & SEM_FAILCRITICALERRORS) return LoadLibraryExW(path, file, flags);
+    puts("WINDOWS BOX");
+    return NULL;
+}
+#define LoadLibraryExW test_load
 #include "core/nk_sdl_startup_win32.c"
 const char *const *nk_ui_ttf_symbols(void) {
     static const char *const names[] = {"TTF_Init", NULL};
     return getenv("TEST_TTF") ? names : NULL;
 }
 int SDL_Init(void), SDL_Alpha(void), SDL_Zulu(void);
-int main(void) { printf("%d %d %d\n", SDL_Zulu(), SDL_Init(), SDL_Alpha()); return 0; }
+int main(void) {
+    if (GetThreadErrorMode()) return 1;
+    printf("%d %d %d\n", SDL_Zulu(), SDL_Init(), SDL_Alpha());
+    return 0;
+}
 """
 
     @classmethod
@@ -401,6 +412,9 @@ int main(void) { printf("%d %d %d\n", SDL_Zulu(), SDL_Init(), SDL_Alpha()); retu
 
         build("-shared", "sdl.c", "-o", "whole.dll", "-Wl,--out-implib,whole.a")
         build("-shared", "-DINCOMPLETE", "sdl.c", "-o", "incomplete.dll")
+        whole = (folder / "whole.dll").read_bytes()
+        for name, data in (("empty.dll", b""), ("cut.dll", whole[:2048]), ("noise.dll", b"\xa5" * 4096)):
+            (folder / name).write_bytes(data)
         stage_runtime_dlls.build_sdl_delay_library(folder / "delay.a", folder / "whole.a")
         includes = [f"-I{ROOT / name}" for name in ("src", "src/core", "src/ui", "third_party/clay")]
         for name, define in (("game.exe", ["-DNK_SDL_STARTUP_GAME"]), ("player.exe", [])):
@@ -413,14 +427,23 @@ int main(void) { printf("%d %d %d\n", SDL_Zulu(), SDL_Init(), SDL_Alpha()); retu
             if library:
                 shutil.copy2(self.folder / library, Path(temp) / "SDL3.dll")
             clean = {key: value for key, value in os.environ.items() if not key.startswith(("SR_", "TEST_"))}
+            # Without the flag the program takes over whether this process asked Windows for no boxes.
             return subprocess.run([program], env={**clean, **variables}, capture_output=True, text=True,
-                                  timeout=60)
+                                  timeout=60, creationflags=subprocess.CREATE_DEFAULT_ERROR_MODE)
 
     def test_each_function_reaches_its_own_name(self) -> None:
         for name in ("game.exe", "player.exe"):
             with self.subTest(name=name):
                 done = self.start(name, "whole.dll", {})
                 self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "103 101 102\n", ""))
+
+    def test_a_damaged_file_gets_no_box_of_windows_own(self) -> None:
+        """Failing before: Windows' "Bad Image" box came first, also for a game that the launcher started."""
+        line = "Windows couldn't load SDL3.dll for this game. Rebuild the game.\n"
+        for library in ("empty.dll", "cut.dll", "noise.dll"):
+            with self.subTest(library=library):
+                done = self.start("game.exe", library, {"SR_BOOT_EVENT_FILE": "run.txt"})
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (10, "", line))
 
     def test_a_game_that_the_launcher_started_opens_no_box(self) -> None:
         """Failing before: the box waited for a click. After 15 seconds the launcher stopped the game,

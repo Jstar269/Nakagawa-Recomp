@@ -20,7 +20,12 @@ static HMODULE load_beside_program(const wchar_t *name) {
     wchar_t *leaf = wcsrchr(path, L'\\');
     if (!leaf || (size_t)(leaf + 1 - path) + wcslen(name) >= 32768) return NULL;
     wcscpy(leaf + 1, name);
-    return LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    /* For a damaged file Windows would show a box of its own first. */
+    DWORD mode = GetThreadErrorMode();
+    SetThreadErrorMode(mode | SEM_FAILCRITICALERRORS, NULL);
+    HMODULE library = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    SetThreadErrorMode(mode, NULL);
+    return library;
 }
 
 /* mk/pipeline.mk sets NK_SDL_STARTUP_GAME for a game's link. */
