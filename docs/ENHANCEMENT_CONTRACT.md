@@ -1663,8 +1663,20 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   *LittleBigPlanet* have one, section 9.10)
   gets every frame from the game itself. That is its path to 60, and the player turns smooth motion off for that
   launch (section 10.5). A 30 FPS title without a package has only smooth motion, with the limit above.
-  In-betweens drawn from the game's own draws with interpolated positions, which would follow figures and small
-  objects exactly, are not built yet (#1272).
+- **Motion from the game's draws (#1272, tests only).** `motion_match.c` pairs draws and detects cuts.
+  `motion_tap.c` records vertices and can mix clip positions. One moving triangle cut by the near plane stops
+  that whole picture. A separate path in `src/rt/ge_interp.c` copies matrices during the `GeSceneRecord` callback.
+  It takes the matcher's pairs and cut flags. It turns each basis along the shortest arc, changes scale and
+  position linearly and mixes the active bones and texture matrix the same way. It mixes one view and one
+  projection (by entry for the projection) for the frame. More than half the paired 3D draws must agree on
+  both cameras. Other views, cuts, missing pairs, clears, 2D draws and unsafe matrices stay unmixed.
+  - The caller supplies each object's diameter in world units from its geometry. Unknown size holds the draw.
+    Use the smaller of the two diameters. Allow 16 diameters of travel for a fast ball, or four times the
+    lower median world step of draws sharing the camera if larger. Use the median only with at least three steps
+    so one jump cannot set the pace. Cap travel at 64 diameters so a fast crowd cannot hide a teleport.
+    These are synthetic test limits, still to be checked in games. A pan changes the view and adds no world step.
+  - `motion-match-selftest` checks turns, camera motion, holds and exact endpoints. No game calls this path.
+    Drawing with these matrices into a separate picture, including clipping it again, is still to come.
 - **Cuts.** When a third of the blocks fit nothing or disagree with their neighbours, the two frames are different
   pictures: the in-between is the old frame, and the new one follows on its VBLANK.
 - **Where the search guesses.** In a block whose two frames differ, a vector is a guess when moving it two samples
