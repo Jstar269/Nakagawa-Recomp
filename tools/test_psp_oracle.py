@@ -26587,6 +26587,7 @@ class Record20261015Tests(unittest.TestCase):
         self.assertEqual(grid["Launch context"], ("ARK-5 5.1.0", "ARK-5 5.2.0"))
         self.assertEqual(grid["XMB"], ("0x800200d1 (boot 135, d5fed0ba)", "0x800200d1 (boot 222, 3872796c)"))
         self.assertEqual(grid["game"], ("not measured", "0x80020325 (boot 200, 3872796c)"))
+        self.assertIn("The runtime uses the game result `0x80020325`", flat)
         # The earlier game-context entry, the campaign index row and the fixtures README row no
         # longer call the deciding factor unmeasured, and each names the new launch.
         earlier = self._entry("- **PSP-3000 single-case run of `hle-std-handles` in the game context "
