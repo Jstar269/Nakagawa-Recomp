@@ -22324,9 +22324,13 @@ typedef struct {
     uint64_t heard_ms; /* host time of its last lobby byte */
 } MiniRelayPeer;
 
+enum { ADH2P_READY, ADH2P_PING, ADH2P_ECHO, ADH2P_END, ADH2P_ECHO_END, ADH2P_COUNT = 8,
+       ADH2P_PDP_PORT = 0x3100u };
+
 typedef struct {
     adh_p2_sock_t fd;
     int active, kind, partner; /* 0=PDP, 1=PTP_LISTEN, 2=PTP_CONNECT, 3=PTP_ACCEPT, 4=PAIRED */
+    unsigned numbered;
     uint8_t src_mac[6], dst_mac[6];
     uint16_t sport, dport;
     uint8_t rx[65536];
@@ -22349,6 +22353,7 @@ typedef struct {
     atomic_int pings_seen;        /* lobby PING frames */
     atomic_int drop_streams;      /* closes every PDP socket's and PTP listener's stream once */
     atomic_int stream_drops;      /* passes that did */
+    unsigned drop_every, dropped; /* numbered PDP packets only, counted per sender */
     volatile int silent_lobby;
     volatile int hold_connect_reply; /* joins the group but keeps the members and the BSSID back */
     volatile int inject_late_reply;  /* sends a member and a BSSID to a logged-in client once */
@@ -22621,7 +22626,12 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
                 if (dc->rx_len < 14u + plen) break;
                 const uint8_t *dst = dc->rx;
                 const uint16_t dp = mr_get16(dc->rx + 8);
-                for (int j = 0; j < 24; j++) {
+                const bool drop = r->drop_every && dp == nk_relay_port_out(ADH2P_PDP_PORT, NK_RELAY_PORT_OFFSET) &&
+                                  plen == 3u &&
+                                  (dc->rx[14] == ADH2P_PING || dc->rx[14] == ADH2P_ECHO) &&
+                                  ++dc->numbered % r->drop_every == 0u;
+                if (drop) r->dropped++;
+                for (int j = 0; !drop && j < 24; j++) {
                     MiniRelayConn *tc = &r->conns[j];
                     if (tc->active && tc->kind == 0 &&
                         memcmp(tc->src_mac, dst, 6u) == 0 && tc->sport == dp) {
@@ -22674,8 +22684,9 @@ static void *mr_thread_fn(void *arg) {
     }
     return 0;
 }
-static int mr_start(AdhP2MiniRelay *r) {
+static int mr_start_with_loss(AdhP2MiniRelay *r, unsigned drop_every) {
     memset(r, 0, sizeof(*r));
+    r->drop_every = drop_every;
     atomic_init(&r->drop_lobby_on_connect, 0);
     atomic_init(&r->drop_lobby_mid_session, 0);
     atomic_init(&r->joins_answered, 0);
@@ -22685,16 +22696,16 @@ static int mr_start(AdhP2MiniRelay *r) {
     atomic_init(&r->stream_drops, 0);
     r->lobby_lsn = socket(AF_INET, SOCK_STREAM, 0);
     r->data_lsn = socket(AF_INET, SOCK_STREAM, 0);
-    if (r->lobby_lsn == ADH_P2_BAD_SOCK || r->data_lsn == ADH_P2_BAD_SOCK) return 0;
+    if (r->lobby_lsn == ADH_P2_BAD_SOCK || r->data_lsn == ADH_P2_BAD_SOCK) goto failed;
     struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     socklen_t sl = sizeof(sa);
     if (bind(r->lobby_lsn, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(r->lobby_lsn, 8) != 0 ||
-        getsockname(r->lobby_lsn, (struct sockaddr *)&sa, &sl) != 0) return 0;
+        getsockname(r->lobby_lsn, (struct sockaddr *)&sa, &sl) != 0) goto failed;
     r->lobby_port = ntohs(sa.sin_port);
     sa.sin_port = 0u; sl = sizeof(sa);
     if (bind(r->data_lsn, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(r->data_lsn, 16) != 0 ||
-        getsockname(r->data_lsn, (struct sockaddr *)&sa, &sl) != 0) return 0;
+        getsockname(r->data_lsn, (struct sockaddr *)&sa, &sl) != 0) goto failed;
     r->data_port = ntohs(sa.sin_port);
     mr_nonblock(r->lobby_lsn); mr_nonblock(r->data_lsn);
     r->group_bssid[0] = 0x02u; r->group_bssid[5] = 0x77u;
@@ -22709,7 +22720,14 @@ static int mr_start(AdhP2MiniRelay *r) {
     r->pt_ok = pthread_create(&r->th, NULL, mr_thread_fn, r) == 0;
     r->running = r->pt_ok;
 #endif
-    return r->running;
+    if (r->running) return 1;
+failed:
+    if (r->lobby_lsn != ADH_P2_BAD_SOCK) adh_p2_close_sock(r->lobby_lsn);
+    if (r->data_lsn != ADH_P2_BAD_SOCK) adh_p2_close_sock(r->data_lsn);
+    return 0;
+}
+static int mr_start(AdhP2MiniRelay *r) {
+    return mr_start_with_loss(r, 0u);
 }
 static void mr_stop(AdhP2MiniRelay *r) {
     r->stop = 1;
@@ -107292,9 +107310,8 @@ static int aot_spawn_self(const char *self, const char *mode) {
  * The parent runs the test relay (the mini relay above) on 127.0.0.1 and starts this binary twice,
  * as a host and as a joiner. Each child is one console: its own registry overlay (so its own random
  * MAC), its own nickname, and the real relay client, so nothing is shared between the two but the
- * relay's sockets. Each child drives the guest calls a game makes to meet another console (Adhocctl
- * Connect to one group, sceNetAdhocMatching hello/join between a host and a client, a PDP datagram
- * each way) and checks what the guest sees: return values, the events its handlers receive, the
+ * relay's sockets and a marker for teardown. Each child drives Adhocctl Connect, matching
+ * and numbered PDP echoes in both directions. It checks return values, handler events, the
  * peer the library lists and the bytes it reads. The parent checks the exit status of each child
  * and what the relay saw. A third child with Online play off must not reach the relay at all. */
 enum {
@@ -107305,17 +107322,21 @@ enum {
     ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
     ADH2P_CHILD_MS = 90000,   /* host time the parent gives the whole run of children; the Local play cell gives it to each */
     ADH2P_PORTS_TAKEN = 75,   /* a hosting child's exit status: another program bound a port it was given */
+    ADH2P_GAPS = 76,
+    ADH2P_LEFT = 77,
+    ADH2P_DISCONNECTED = 78,
     ADH2P_PORT_TRIES = 3,     /* fresh port pairs the Local play fixture tries before it fails */
-    ADH2P_PDP_PORT = 0x3100u,
     ADH2P_MATCH_PORT = 0x5101u,
     /* Two different priorities, so the cell shows which one the matching thread takes (#4779). */
     ADH2P_EVENT_PRI = 0x12,
     ADH2P_INPUT_PRI = 0x31
 };
 static int s_adh2p_role;
+static bool s_adh2p_leave;
 static int s_adh2p_done;
 static int s_adh2p_ports_taken;
-static const char *s_adh2p_local_ready;
+static bool s_adh2p_local;
+static const char *s_adh2p_ready;
 
 static const char *adh2p_nick(int role) { return role == ADH2P_ROLE_HOST ? "NkHost" : "NkJoin"; }
 
@@ -107356,44 +107377,119 @@ static int adh2p_peer_listed(int unused) {
 
 static int s_adh2p_pdp_id;
 static uint32_t s_adh2p_sp; /* the guest thread's stack pointer, for the calls made while waiting */
-static int s_adh2p_pdp_got;
-static unsigned s_adh2p_pdp_sent;
 
-/* Sends this console's datagram to the peer every call, and reads one if one is waiting. Done
- * once the peer's datagram came in and this console has sent at least 20 after that, so the peer,
- * which may have opened its socket later, gets one too. A Local play host that has its datagram may
- * leave first, which closes the room: the joiner's send then answers DISCONNECTED (#5954), and it is
- * done as well. Whether the host got its datagram is the host's own check. */
+/* #3681 uses synthetic messages. See docs/ONLINE_FEATURES.md, "Online play", for the
+ * PPSSPP-derived peer and lost-lobby rules. No two-PSP measurement is claimed. */
+typedef struct {
+    unsigned count, last, gaps, doubles;
+} Adh2pSeries;
+
+typedef struct {
+    Adh2pSeries requests, echoes;
+    unsigned sent;
+    uint64_t start, elapsed;
+    bool peer_end, echo_end;
+    uint32_t error;
+    int result;
+} Adh2pPdp;
+static Adh2pPdp s_adh2p_pdp;
+
+static bool adh2p_send(unsigned kind, int origin, unsigned number) {
+    MEM_W8(ADH_P2_BUF, kind);
+    MEM_W8(ADH_P2_BUF + 1u, origin);
+    MEM_W8(ADH_P2_BUF + 2u, number);
+    s_adh2p_pdp.error = adh_call_full(0xabed3790u /* PdpSend */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id,
+                                      ADH_P2_PEER_MAC, ADH2P_PDP_PORT, ADH_P2_BUF, 3u, 0u, 1u, 0u);
+    return s_adh2p_pdp.error == 0u;
+}
+
+static bool adh2p_send_series(int role) {
+    const unsigned count = s_adh2p_leave ? ADH2P_COUNT / 2u : ADH2P_COUNT;
+    s_adh2p_pdp.start = sr_host_monotonic_ms();
+    for (unsigned i = 1; i <= count; i++) {
+        if (!adh2p_send(ADH2P_PING, role, i)) return false;
+        s_adh2p_pdp.sent++;
+    }
+    return s_adh2p_leave || adh2p_send(ADH2P_END, role, ADH2P_COUNT + 1u);
+}
+
+/* Only READY repeats, since the other socket may not yet be bound. The joiner sends
+ * first. Each series ends with a separate packet so a lost last number counts too. */
 static int adh2p_pdp_exchanged(int role) {
-    const char *mine = role == ADH2P_ROLE_HOST ? "FROM_HOST" : "FROM_JOIN";
-    const char *theirs = role == ADH2P_ROLE_HOST ? "FROM_JOIN" : "FROM_HOST";
-    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_P2_BUF + 256u + i, (uint8_t)mine[i]);
-    const uint32_t send_rc =
-        adh_call_full(0xabed3790u /* PdpSend */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_PEER_MAC,
-                      ADH2P_PDP_PORT, ADH_P2_BUF + 256u, 9u, 0u, 1u /* NONBLOCK */, 0u);
-    if (send_rc == 0u) s_adh2p_pdp_sent++;
-    const int room_closed = s_adh2p_local_ready && role == ADH2P_ROLE_JOIN && send_rc == 0x8041070cu;
+    Adh2pPdp *p = &s_adh2p_pdp;
+    const bool host = role == ADH2P_ROLE_HOST;
+    const int peer = host ? ADH2P_ROLE_JOIN : ADH2P_ROLE_HOST;
+    const uint32_t buf = ADH_P2_BUF + 320u;
     MEM_W32(ADH_P2_LEN, 64u);
     MEM_W16(ADH_P2_PORT, 0u);
-    if (adh_call_full(0xdfe53e03u /* PdpRecv */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_BUF + 512u,
-                      ADH_P2_PORT, ADH_P2_BUF + 320u, ADH_P2_LEN, 0u, 1u /* NONBLOCK */, 0u) == 0u &&
-        MEM_R32(ADH_P2_LEN) == 9u && MEM_R16(ADH_P2_PORT) == ADH2P_PDP_PORT) {
-        int same = 1;
-        for (uint32_t i = 0u; i < 9u; i++)
-            if (MEM_R8(ADH_P2_BUF + 320u + i) != (uint8_t)theirs[i]) same = 0;
-        for (uint32_t i = 0u; i < 6u; i++)
-            if (MEM_R8(ADH_P2_BUF + 512u + i) != MEM_R8(ADH_P2_PEER_MAC + i)) same = 0;
-        if (same && !s_adh2p_pdp_got) {
-            s_adh2p_pdp_got = 1;
-            s_adh2p_pdp_sent = 0u;
-        }
+    const uint32_t rc = adh_call_full(0xdfe53e03u /* PdpRecv */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id,
+                                      ADH_P2_BUF + 512u, ADH_P2_PORT, buf, ADH_P2_LEN, 0u, 1u, 0u);
+    if (rc == 0x80410709u /* WOULD_BLOCK */) {
+        if (host && !p->requests.count) return !adh2p_send(ADH2P_READY, role, 0u);
+        return 0;
     }
-    return s_adh2p_pdp_got && (s_adh2p_pdp_sent >= 20u || room_closed);
+    if (rc) {
+        p->error = rc;
+        if (s_adh2p_local && !host && rc == 0x8041070cu /* DISCONNECTED */ && p->echo_end &&
+            p->requests.count == ADH2P_COUNT / 2u && !p->requests.gaps && !p->echoes.gaps)
+            p->result = ADH2P_DISCONNECTED;
+        return 1;
+    }
+    if (MEM_R32(ADH_P2_LEN) != 3u || MEM_R16(ADH_P2_PORT) != ADH2P_PDP_PORT) return 1;
+    for (uint32_t i = 0u; i < 6u; i++)
+        if (MEM_R8(ADH_P2_BUF + 512u + i) != MEM_R8(ADH_P2_PEER_MAC + i)) return 1;
+    const unsigned kind = MEM_R8(buf), number = MEM_R8(buf + 2u);
+    const int origin = MEM_R8(buf + 1u);
+    if (!host && kind == ADH2P_READY && origin == peer && !number && !p->echoes.count)
+        return !p->sent && !adh2p_send_series(role);
+
+    const bool echo = host ? p->peer_end : !p->echo_end;
+    const bool end = kind == (echo ? ADH2P_ECHO_END : ADH2P_END);
+    if (origin != (echo ? role : peer) || (echo && !p->sent) ||
+        (!end && kind != (echo ? ADH2P_ECHO : ADH2P_PING)) ||
+        (end ? number != ADH2P_COUNT + 1u : !number || number > ADH2P_COUNT))
+        return 1;
+    Adh2pSeries *series = echo ? &p->echoes : &p->requests;
+    if (number <= series->last) {
+        series->doubles++;
+        return 1;
+    }
+    series->gaps += number - series->last - 1u;
+    series->last = number;
+    if (!end) series->count++;
+    if (!echo && !adh2p_send(end ? ADH2P_ECHO_END : ADH2P_ECHO, origin, number)) return 1;
+    if (echo && s_adh2p_leave && number == ADH2P_COUNT / 2u && !p->requests.gaps && !p->echoes.gaps) {
+        p->elapsed = sr_host_monotonic_ms() - p->start;
+        p->result = ADH2P_LEFT;
+        return 1;
+    }
+    if (!end) return 0;
+    if (echo) {
+        p->elapsed = sr_host_monotonic_ms() - p->start;
+        p->echo_end = true;
+    } else {
+        p->peer_end = true;
+        if (host) return !adh2p_send_series(role);
+    }
+    if (!p->peer_end || !p->echo_end) return 0;
+    if (p->requests.count == ADH2P_COUNT && p->echoes.count == ADH2P_COUNT)
+        p->result = 0;
+    /* Dropping every fourth packet removes two requests and one of the six echoes
+     * in each direction. Both end markers must still arrive. */
+    else if (p->requests.gaps == 2u && p->echoes.gaps == 3u)
+        p->result = ADH2P_GAPS;
+    return 1;
+}
+
+/* A lobby leave can overtake the last echo on the separate data stream. */
+static int adh2p_host_finished(int unused) {
+    (void)unused;
+    return !nk_platform_file_exists(s_adh2p_ready);
 }
 
 static void adh2p_main_fn(CpuState *cpu) {
     const int role = s_adh2p_role;
-    const bool local_host = s_adh2p_local_ready && role == ADH2P_ROLE_HOST;
+    const bool local_host = s_adh2p_local && role == ADH2P_ROLE_HOST;
     const unsigned listeners_before = nk_lan_host_listeners_opened();
     const char *tag = role == ADH2P_ROLE_HOST ? "two-process host" : "two-process join";
     char msg[240];
@@ -107421,18 +107517,17 @@ static void adh2p_main_fn(CpuState *cpu) {
              s_adh_events ? ADH_AT(0).event : -1, s_adh_events ? ADH_AT(0).error : 0u);
     expect(connected && ADH_AT(0).event == 1 && ADH_AT(0).error == 0u, msg);
     if (!connected) return;
-    if (s_adh2p_local_ready) {
+    if (s_adh2p_local) {
         const bool owns_listeners = nk_lan_host_listeners_opened() == listeners_before + (local_host ? 2u : 0u);
         expect(owns_listeners, local_host ? "local play host: this runtime opened both relay listeners" :
                                           "local play join: this runtime opened no relay listeners");
         if (!owns_listeners) return;
-        if (local_host) {
-            /* The joiner starts after the host receives the group's CONNECT event. */
-            FILE *ready = nk_fopen_utf8(s_adh2p_local_ready, "wb");
-            const bool published = ready && fclose(ready) == 0;
-            expect(published, "local play host: publish group readiness for the second process");
-            if (!published) return;
-        }
+    }
+    if (role == ADH2P_ROLE_HOST) {
+        FILE *ready = nk_fopen_utf8(s_adh2p_ready, "wb");
+        const bool published = ready && fclose(ready) == 0;
+        expect(published, "two-process host: mark the room open");
+        if (!published) return;
     }
     const int listed = adh2p_wait(cpu, adh2p_peer_listed, 0);
     char nick[16] = {0};
@@ -107522,15 +107617,22 @@ static void adh2p_main_fn(CpuState *cpu) {
     s_adh2p_pdp_id = (int)(int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, ADH2P_PDP_PORT, 0x1000u);
     snprintf(msg, sizeof(msg), "%s: PdpCreate on port 0x%04x returns a socket id", tag, ADH2P_PDP_PORT);
     expect(s_adh2p_pdp_id > 0, msg);
-    s_adh2p_pdp_got = 0;
-    s_adh2p_pdp_sent = 0u;
+    Adh2pPdp *p = &s_adh2p_pdp;
+    p->result = 1;
     s_adh2p_sp = cpu->r[29];
     const int exchanged = s_adh2p_pdp_id > 0 && adh2p_wait(cpu, adh2p_pdp_exchanged, role);
-    snprintf(msg, sizeof(msg), "%s: PdpRecv reads the other process's datagram from its MAC and port "
-             "(got=%d sent after=%u)", tag, s_adh2p_pdp_got, s_adh2p_pdp_sent);
-    expect(exchanged, msg);
+    fprintf(stderr, "%s: sent %u, received %u, echoes %u, gaps %u/%u, doubles %u, ends %d/%d, "
+            "round trip %llu ms, PDP 0x%08x\n", tag, p->sent, p->requests.count, p->echoes.count,
+            p->requests.gaps, p->echoes.gaps, p->requests.doubles + p->echoes.doubles, p->peer_end,
+            p->echo_end, (unsigned long long)p->elapsed, p->error);
+    expect(exchanged && p->result != 1, "two-process: valid PDP series or mid-run disconnect");
+    if (p->peer_end && p->echo_end) {
+        if (role == ADH2P_ROLE_HOST)
+            expect(nk_remove_utf8(s_adh2p_ready) == 0, "two-process: host read the last echo");
+        else
+            expect(adh2p_wait(cpu, adh2p_host_finished, 0), "two-process: host confirmed the last echo");
+    }
 
-    /* Leave in an order a game uses; the host waits a little so the joiner's last datagrams land. */
     snprintf(msg, sizeof(msg), "%s: PdpDelete, Matching Stop/Delete/Term, AdhocTerm, Disconnect, "
              "AdhocctlTerm and sceNetTerm return 0", tag);
     expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)s_adh2p_pdp_id, 0u, 0u) == 0u &&
@@ -107614,8 +107716,8 @@ static int run_adhoc_two_process_child(int role, bool local) {
     if (!hle_scratch_root(root, sizeof(root))) return 96;
     const int n = snprintf(reg, sizeof(reg), "%s/adhoc_%s_%d.json", root, local ? "local_play" : "two_process", role);
     if (n <= 0 || (size_t)n >= sizeof(reg)) return 96;
-    char *ready = local ? hle_test_env_save("NK_HLE_LOCAL_PLAY_READY") : NULL;
-    if (local && !ready) return 96;
+    char *ready = hle_test_env_save("NK_HLE_LOCAL_PLAY_READY");
+    if (role != ADH2P_ROLE_OFFLINE && !ready) return 96;
 #ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -107632,10 +107734,11 @@ static int run_adhoc_two_process_child(int role, bool local) {
     s_adh2p_role = role;
     s_adh2p_done = 0;
     s_adh2p_ports_taken = 0;
-    s_adh2p_local_ready = ready;
+    s_adh2p_local = local;
+    s_adh2p_ready = ready;
     adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE   ? adh2p_offline_fn
                          : role == ADH2P_ROLE_HIDDEN  ? adh2p_hidden_fn : adh2p_main_fn);
-    s_adh2p_local_ready = NULL;
+    s_adh2p_ready = NULL;
     free(ready);
     hle_net_reset();
     nk_remove_utf8(reg);
@@ -107643,7 +107746,7 @@ static int run_adhoc_two_process_child(int role, bool local) {
     if (!s_adh2p_done && s_adh2p_ports_taken) flow = "stopped: another program bound a port it was given";
     fprintf(stderr, "two-process child %d: %d checks, %d failures, flow %s\n", role, s_checks, s_failures, flow);
     if (s_adh2p_ports_taken && s_failures == 0) return ADH2P_PORTS_TAKEN;
-    return (s_failures == 0 && s_adh2p_done) ? 0 : 1;
+    return (s_failures == 0 && s_adh2p_done) ? s_adh2p_pdp.result : 1;
 }
 
 typedef struct {
@@ -107713,7 +107816,7 @@ static void adh2p_reap_all(Adh2pChild *cs, int *rcs, int count, uint64_t deadlin
 #else
             int status = 0;
             const pid_t got = waitpid(c->pid, &status, WNOHANG);
-            if (got == 0) continue;
+            if (got == 0 || (got < 0 && errno == EINTR)) continue;
             if (got == c->pid && WIFEXITED(status)) rcs[i] = WEXITSTATUS(status);
 #endif
             c->started = 0;
@@ -107738,7 +107841,7 @@ static void adh2p_reap_all(Adh2pChild *cs, int *rcs, int count, uint64_t deadlin
 #else
         int status = 0;
         (void)kill(c->pid, SIGKILL);
-        (void)waitpid(c->pid, &status, 0);
+        while (waitpid(c->pid, &status, 0) < 0 && errno == EINTR) {}
 #endif
         c->started = 0;
     }
@@ -107746,30 +107849,12 @@ static void adh2p_reap_all(Adh2pChild *cs, int *rcs, int count, uint64_t deadlin
 
 /* The child's exit status, or -1 when it did not start or had to be stopped after `ms`. */
 static int adh2p_reap(Adh2pChild *c, unsigned ms) {
-    if (!c->started) return -1;
-#ifdef _WIN32
-    DWORD status = 0;
-    int rc = -1;
-    if (WaitForSingleObject(c->proc, ms) == WAIT_OBJECT_0 && GetExitCodeProcess(c->proc, &status))
-        rc = (int)status;
-    else
-        (void)TerminateProcess(c->proc, 124u);
-    CloseHandle(c->proc);
-    return rc;
-#else
+#ifndef _WIN32
     if (c->exited) return c->rc; /* adh2p_exited has collected it */
-    const uint64_t deadline = sr_host_monotonic_ms() + ms;
-    int status = 0;
-    for (;;) {
-        pid_t got = waitpid(c->pid, &status, WNOHANG);
-        if (got == c->pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-        if (got < 0 || sr_host_monotonic_ms() >= deadline) break;
-        adh_p2_usleep(5000ul);
-    }
-    (void)kill(c->pid, SIGKILL);
-    (void)waitpid(c->pid, &status, 0);
-    return -1;
 #endif
+    int rc;
+    adh2p_reap_all(c, &rc, 1, sr_host_monotonic_ms() + ms);
+    return rc;
 }
 
 /* Whether the child has ended, without waiting or stopping it. Its status is kept in rc, which
@@ -107790,7 +107875,7 @@ static bool adh2p_exited(Adh2pChild *c) {
     return true;
 }
 
-static void test_adhoc_two_process_loopback(const char *self) {
+static void adh2p_relay_run(const char *self, unsigned drop_every) {
 #ifdef _WIN32
     WSADATA wsa;
     expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "two-process: WSAStartup");
@@ -107799,9 +107884,18 @@ static void test_adhoc_two_process_loopback(const char *self) {
         expect(0, "two-process: the selftest knows its own path");
         return;
     }
+    char root[MAX_PATH], marker[MAX_PATH];
+    const int n = hle_scratch_root(root, sizeof(root)) ?
+                  snprintf(marker, sizeof(marker), "%s/relay_ready_%lu", root, (unsigned long)getpid()) : -1;
+    expect(n > 0 && (size_t)n < sizeof(marker), "two-process: relay marker path");
+    if (n <= 0 || (size_t)n >= sizeof(marker)) return;
     static AdhP2MiniRelay relay;
-    expect(mr_start(&relay), "two-process: the test relay listens on 127.0.0.1");
+    expect(mr_start_with_loss(&relay, drop_every), "two-process: the test relay listens on 127.0.0.1");
     if (!relay.running) return;
+    char *saved_ready = hle_test_env_save("NK_HLE_LOCAL_PLAY_READY");
+    char *saved_host = hle_test_env_save("SR_LOCAL_PLAY_HOST");
+    expect(hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL), "two-process: only the test relay hosts");
+    expect(hle_test_setenv("NK_HLE_LOCAL_PLAY_READY", marker), "two-process: share the relay marker path");
     char server[64];
     snprintf(server, sizeof(server), "127.0.0.1:%u,%u", (unsigned)relay.lobby_port, (unsigned)relay.data_port);
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
@@ -107823,19 +107917,11 @@ static void test_adhoc_two_process_loopback(const char *self) {
     adh2p_reap_all(pair, pair_rc, 2, deadline);
     const int host_rc = pair_rc[0];
     const int join_rc = pair_rc[1];
-    /* The relay's thread reads the last DISCONNECT frames on its own time. */
-    for (int w = 0; w < 200 && relay.leaves_seen < 2; w++) {
-#ifdef _WIN32
-        Sleep(10u);
-#else
-        adh_p2_usleep(10000ul);
-#endif
-    }
     char msg[200];
-    snprintf(msg, sizeof(msg), "two-process: the host process passes every check (exit %d)", host_rc);
-    expect(host_rc == 0, msg);
-    snprintf(msg, sizeof(msg), "two-process: the joining process passes every check (exit %d)", join_rc);
-    expect(join_rc == 0, msg);
+    const int want = drop_every ? ADH2P_GAPS : 0;
+    snprintf(msg, sizeof(msg), "two-process: host exit %d, join exit %d, want %d each", host_rc, join_rc, want);
+    expect(host_rc == want, msg);
+    expect(join_rc == want, msg);
     /* Only the joins are counted: a child that exits with lobby bytes still unread closes with a
      * reset, which may take its DISCONNECT frame with it on Windows, so the leave count
      * (each child's own Disconnect returned 0 above) is timing and stays informational. */
@@ -107864,6 +107950,17 @@ static void test_adhoc_two_process_loopback(const char *self) {
     hle_test_env_restore("SR_ADHOC_BUILD", saved_build);
     hle_test_env_restore("SR_ADHOC_ROOM_TAG", saved_tag);
     mr_stop(&relay);
+    hle_test_env_restore("SR_LOCAL_PLAY_HOST", saved_host);
+    hle_test_env_restore("NK_HLE_LOCAL_PLAY_READY", saved_ready);
+    nk_remove_utf8(marker);
+    fprintf(stderr, "two-process relay: drop every %u, dropped %u, exits %d and %d\n",
+            drop_every, relay.dropped, host_rc, join_rc);
+    expect(relay.dropped == (drop_every ? 6u : 0u), "two-process: relay drop count");
+}
+
+static void test_adhoc_two_process_loopback(const char *self) {
+    adh2p_relay_run(self, 0u);
+    adh2p_relay_run(self, 4u);
 }
 
 /* Two free loopback ports: each bound to port 0, read back and closed. Another program can bind
@@ -107888,7 +107985,7 @@ static bool adh2p_free_ports(uint16_t *lobby, uint16_t *data) {
  * comes and goes unseen, and one like it joins. When
  * another program binds one of those ports before the host does, the host exits with
  * ADH2P_PORTS_TAKEN and the test starts it again on fresh ports, at most ADH2P_PORT_TRIES times. */
-static void test_local_play_two_process(const char *self) {
+static void adh2p_local_run(const char *self, bool leave) {
     char root[MAX_PATH], marker[MAX_PATH], server[64];
     const int n = hle_scratch_root(root, sizeof(root)) ?
                   snprintf(marker, sizeof(marker), "%s/local_play_ready_%lu", root, (unsigned long)getpid()) : -1;
@@ -107912,7 +108009,7 @@ static void test_local_play_two_process(const char *self) {
         for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++)
             expect(hle_test_setenv(env[i], values[i]), "local play two-process: set child environment");
         nk_remove_utf8(marker);
-        adh2p_spawn(&host, self, "--local-play-two-process-host");
+        adh2p_spawn(&host, self, leave ? "--local-play-two-process-leave" : "--local-play-two-process-host");
         const uint64_t deadline = sr_host_monotonic_ms() + ADH2P_WAIT_MS;
         while (host.started && !nk_platform_file_exists(marker) && !adh2p_exited(&host) &&
                sr_host_monotonic_ms() < deadline)
@@ -107949,11 +108046,17 @@ static void test_local_play_two_process(const char *self) {
     const int join_rc = adh2p_reap(&join, ADH2P_CHILD_MS);
     snprintf(msg, sizeof(msg), "local play two-process: the hidden runtime passes all guest checks (exit %d)", hidden_rc);
     expect(hidden_rc == 0, msg);
-    snprintf(msg, sizeof(msg), "local play two-process: the hosting runtime passes all guest checks (exit %d)", host_rc);
-    expect(host_rc == 0, msg);
-    snprintf(msg, sizeof(msg), "local play two-process: the joining runtime passes all guest checks (exit %d)", join_rc);
-    expect(join_rc == 0, msg);
+    snprintf(msg, sizeof(msg), "local play two-process: %s, host exit %d, join exit %d",
+             leave ? "host leaves halfway" : "full exchange", host_rc, join_rc);
+    fprintf(stderr, "%s\n", msg);
+    expect(host_rc == (leave ? ADH2P_LEFT : 0), msg);
+    expect(join_rc == (leave ? ADH2P_DISCONNECTED : 0), msg);
     nk_remove_utf8(marker);
+}
+
+static void test_local_play_two_process(const char *self) {
+    adh2p_local_run(self, false);
+    adh2p_local_run(self, true);
 }
 
 #ifdef SR_HLE_AOT_BOUNDARY_TEST
@@ -113469,6 +113572,10 @@ static int hle_selftest_main(int argc, char **argv) {
         return run_adhoc_two_process_child(ADH2P_ROLE_JOIN, false);
     if (argc > 1 && strcmp(argv[1], "--adhoc-two-process-offline") == 0)
         return run_adhoc_two_process_child(ADH2P_ROLE_OFFLINE, false);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process-leave") == 0) {
+        s_adh2p_leave = true;
+        return run_adhoc_two_process_child(ADH2P_ROLE_HOST, true);
+    }
     if (argc > 1 && strcmp(argv[1], "--local-play-two-process-host") == 0)
         return run_adhoc_two_process_child(ADH2P_ROLE_HOST, true);
     if (argc > 1 && strcmp(argv[1], "--local-play-two-process-join") == 0)

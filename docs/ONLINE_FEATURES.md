@@ -945,6 +945,17 @@ request. A failure is one sentence that says what to do, with its code small und
 [**Go offline**](#go-offline) is on, the page says so, **CHECK NOW** is off and each feature that is on reads
 **Offline**. Discord status and Local play are not on the page: neither uses a server on the internet.
 
+### Two processes on loopback
+
+Run `hle_thread_selftest.exe --adhoc-two-process` for [#3681](https://github.com/Jstar269/nakagawa-recomp/issues/3681).
+Two processes use the test relay, then the Local play host, on `127.0.0.1`. Each sends eight numbered PDP
+packets and echoes the other player's packets. Each logs counts and the time from its first send to the echo
+of its end marker. There is no speed target.
+
+In the loss test the relay drops every fourth numbered packet from each sender, counting requests and echoes together.
+Both players must report gaps. In a separate run the Local play host leaves after four echoes. The other player
+must get `DISCONNECTED` (`0x8041070c`) from `sceNetAdhocPdpRecv`. These are host tests with synthetic data.
+
 ### Offline timing test
 
 Run `hle_thread_selftest.exe --adhoc-timing` for [#3681](https://github.com/Jstar269/nakagawa-recomp/issues/3681).
