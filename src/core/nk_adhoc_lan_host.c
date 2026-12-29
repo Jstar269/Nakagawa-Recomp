@@ -88,6 +88,8 @@
 typedef SOCKET HostSock;
 #  define HOST_BROADCAST_BIND net.address
 #  define HOST_MSG_TOO_LONG WSAEMSGSIZE
+#  define HOST_CONN_RESET WSAECONNRESET
+#  define HOST_CONN_REFUSED WSAECONNREFUSED
 #  define HOST_BAD_SOCK INVALID_SOCKET
 #  define HOST_END_SENDING SD_SEND
 #  define HOST_SEND_FLAGS 0
@@ -165,6 +167,8 @@ static bool host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx
 typedef int HostSock;
 #  define HOST_BROADCAST_BIND broadcast
 #  define HOST_MSG_TOO_LONG EMSGSIZE
+#  define HOST_CONN_RESET ECONNRESET
+#  define HOST_CONN_REFUSED ECONNREFUSED
 #  define HOST_BAD_SOCK (-1)
 #  define HOST_END_SENDING SHUT_WR
 #  ifdef MSG_NOSIGNAL
@@ -533,6 +537,9 @@ static bool discovery_send(NkLanDiscovery *d, uint32_t ip, const char *data, int
     struct sockaddr_in to = {0};
     to.sin_family = AF_INET;
     to.sin_port = htons(d->hosting ? FIND_PORT : ROOM_PORT);
+#ifdef NK_LAN_HOST_TEST_HOOKS
+    if (d->fail_send_for_test) return false;
+#endif
     to.sin_addr.s_addr = htonl(ip);
     return !nk_offline() && sendto((HostSock)d->fd, data, size, 0,
                                     (struct sockaddr *)&to, sizeof to) == size;
@@ -565,10 +572,25 @@ bool nk_lan_discovery_tick(NkLanDiscovery *d, uint64_t now, const char *game, co
         int n = (int)recvfrom((HostSock)d->fd, msg, sizeof msg, 0, (struct sockaddr *)&from, &len);
         if (n < 0) {
             int err = host_sock_err();
+#ifdef NK_LAN_HOST_TEST_HOOKS
+            if (d->recv_error_for_test && host_would_block(err)) {
+                err = d->recv_error_for_test;
+                d->recv_error_for_test = 0;
+            }
+#endif
             if (host_would_block(err)) break;
-            if (err != HOST_MSG_TOO_LONG) goto failed;
+            /* A peer can close its UDP port before the answer arrives.
+             * Winsock reports that lost packet on a later read. */
+            if (err != HOST_MSG_TOO_LONG && err != HOST_CONN_RESET && err != HOST_CONN_REFUSED) goto failed;
+            d->reads++;
+            continue;
         }
         d->reads++;
+#ifdef NK_LAN_HOST_TEST_HOOKS
+        if (!d->hosting && s_addr_hook)
+            from.sin_addr.s_addr = htonl(s_addr_hook(ntohl(from.sin_addr.s_addr), ntohs(from.sin_port),
+                                                    s_addr_hook_ctx));
+#endif
         uint32_t ip = ntohl(from.sin_addr.s_addr);
         if (from.sin_family != AF_INET || ntohs(from.sin_port) != (d->hosting ? FIND_PORT : ROOM_PORT) ||
             ip_loopback(ip) != ip_loopback(d->net.address) ||
@@ -588,7 +610,9 @@ bool nk_lan_discovery_tick(NkLanDiscovery *d, uint64_t now, const char *game, co
                 while (bytes && (game[bytes] & 0xc0) == 0x80) bytes--;
             }
             memcpy(reply + 43, game, bytes);
-            if (!discovery_text(reply + 43) || !discovery_send(d, ip, reply, sizeof reply)) goto failed;
+            if (!discovery_text(reply + 43)) goto failed;
+            /* Losing one answer must not hide the room from other players. */
+            if (!discovery_send(d, ip, reply, sizeof reply) && nk_offline()) goto failed;
         } else {
             if (n != REPLY_SIZE || memcmp(msg, "NKR1", 4) ||
                 memcmp(msg + 4, &from.sin_addr.s_addr, 4) || memcmp(msg + 8, &port, 2) ||

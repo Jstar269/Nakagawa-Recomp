@@ -3874,6 +3874,101 @@ static void test_discovery(void) {
     nk_lan_discovery_close(&find);
 }
 
+static void test_discovery_loss(void) {
+    const NkLanHostAddress net = {LOOPBACK_IP, 8u, "127.0.0.1/8"};
+    NkLanDiscovery host = {0}, find = {0};
+    CHECK(nk_lan_discovery_start(&host, net, true, 0) &&
+          nk_lan_discovery_start(&find, net, false, 0), "open discovery for a departing player");
+    if (!host.open || !find.open) return;
+    CHECK(nk_lan_discovery_tick(&find, 0, NULL, NULL), "ask and leave");
+    nk_lan_discovery_close(&find);
+    CHECK(nk_lan_discovery_tick(&host, 0, "Tennis", "Sam") && host.reads >= 1,
+          "a player who leaves before the answer does not end the invitation");
+
+    /* Winsock reports a closed UDP port on a later read. Linux need not report it. */
+#ifdef _WIN32
+    host.recv_error_for_test = WSAECONNRESET;
+    const int refused = WSAECONNREFUSED;
+#else
+    host.recv_error_for_test = ECONNRESET;
+    const int refused = ECONNREFUSED;
+#endif
+    unsigned before = host.reads;
+    CHECK(nk_lan_discovery_tick(&host, 1, "Tennis", "Sam") && host.reads > before,
+          "a reset costs a read and leaves the invitation open");
+    CHECK(nk_lan_discovery_start(&find, net, false, 0), "another player looks for the room");
+    CHECK(nk_lan_discovery_tick(&find, 0, NULL, NULL), "another player asks");
+    host.fail_send_for_test = true;
+    CHECK(nk_lan_discovery_tick(&host, 2, "Tennis", "Sam") && host.open,
+          "one failed reply leaves the invitation open");
+    host.fail_send_for_test = false;
+    find.recv_error_for_test = refused;
+    CHECK(nk_lan_discovery_tick(&find, 3, NULL, NULL) && !find.count && find.reads == 1,
+          "a refusal costs a read and leaves the search open");
+    CHECK(nk_lan_discovery_tick(&find, 1000, NULL, NULL) &&
+          nk_lan_discovery_tick(&host, 1000, "Tennis", "Sam") &&
+          nk_lan_discovery_tick(&find, 1001, NULL, NULL) && find.count == 1, "the next reply arrives");
+    nk_offline_force_for_test(true);
+    CHECK(!nk_lan_discovery_tick(&find, 1002, NULL, NULL) && !find.open, "offline ends a search");
+    CHECK(!nk_lan_discovery_tick(&host, 1002, "Tennis", "Sam") && !host.open, "offline ends an invitation");
+    nk_offline_force_for_test(false);
+    nk_lan_discovery_close(&host);
+    CHECK(nk_lan_discovery_start(&find, net, false, 0), "start a new search");
+    find.fail_send_for_test = true;
+    CHECK(!nk_lan_discovery_tick(&find, 0, NULL, NULL) && !find.open, "report a failed broadcast");
+    nk_lan_discovery_close(&find);
+}
+
+static void test_discovery_packets(void) {
+    const NkLanHostAddress net = {LOOPBACK_IP, 8u, "127.0.0.1/8"};
+    NkLanDiscovery host = {0}, find = {0};
+    CHECK(nk_lan_discovery_start(&host, net, true, 0) &&
+          nk_lan_discovery_start(&find, net, false, 0), "open discovery for foreign packets");
+    if (!host.open || !find.open) return;
+    const char name[] = "123456789012345678901234567890\xc3\xa9";
+    const char game[] = "1234567890123456789012345678901\xc3\xa9";
+    CHECK(nk_lan_discovery_tick(&find, 0, NULL, NULL) &&
+          nk_lan_discovery_tick(&host, 0, game, name) &&
+          nk_lan_discovery_tick(&find, 1, NULL, NULL) && find.count == 1 &&
+          !strcmp(find.rooms[0].label, "123456789012345678901234567890\xc3\xa9 / 1234567890123456789012345678901"),
+          "keep a 32-byte nickname and cut the title before a split letter");
+
+    struct sockaddr_in to = {0};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(LOOPBACK_IP);
+    to.sin_port = htons(27314);
+    CHECK(sendto((TSock)find.fd, "NKQ2", 4, 0, (struct sockaddr *)&to, sizeof to) == 4 &&
+          sendto((TSock)find.fd, "NKQ1!", 5, 0, (struct sockaddr *)&to, sizeof to) == 5 &&
+          sendto((TSock)host.fd, "NKQ1", 4, 0, (struct sockaddr *)&to, sizeof to) == 4,
+          "send questions with wrong magic, length and source port");
+    CHECK(nk_lan_discovery_tick(&host, 2, game, name) && host.reads == 4 &&
+          nk_lan_discovery_tick(&find, 2, NULL, NULL) && find.reads == 1, "ignore all three questions");
+
+    /* Only the source seen by the reader changes. All sends still go to loopback. */
+    find.count = 0;
+    find.net.address = 0xc0a80101u;
+    find.net.prefix_len = 24;
+    nk_lan_host_set_peer_addr_hook_for_test(map_hook, NULL);
+    to.sin_port = htons(27315);
+    unsigned char reply[76] = {'N','K','R','1',192,168,1,2,0x6a,0xb0,'S', [43] = 'T'};
+    for (unsigned i = 0; i < 10; i++) {
+        uint32_t ip = i ? find.net.address + i : 0xc0a80202u;
+        map_port(27314, ip);
+        uint32_t addr = htonl(ip);
+        memcpy(reply + 4, &addr, 4);
+        CHECK(sendto((TSock)host.fd, (const char *)reply, sizeof reply, 0,
+                     (struct sockaddr *)&to, sizeof to) == 76, "send a room");
+        CHECK(nk_lan_discovery_tick(&find, 3, NULL, NULL) && find.count == (i > 8 ? 8 : i),
+              "ignore a foreign subnet, keep eight rooms and refuse the ninth (packet %u)", i);
+    }
+    CHECK(!nk_lan_discovery_tick(&host, 4, "Tennis", game) && !host.open,
+          "refuse a 33-byte nickname instead of cutting it");
+    map_port(27314, 0);
+    nk_lan_host_set_peer_addr_hook_for_test(NULL, NULL);
+    nk_lan_discovery_close(&find);
+    nk_lan_discovery_close(&host);
+}
+
 int main(void) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -3883,6 +3978,8 @@ int main(void) {
     }
 #endif
     test_discovery();
+    test_discovery_loss();
+    test_discovery_packets();
     test_address_rules();
     test_refused_start_opens_nothing();
     test_refused_listen_names_the_reason();
