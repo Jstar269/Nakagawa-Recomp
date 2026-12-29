@@ -331,14 +331,16 @@ class TestCodeThatRunsOffTheNamedSections(unittest.TestCase):
         load = 0x24020001  # addiu $v0, $zero, 1
         for name, named in (("word", (load,)), ("call", (_jal(0x1000), 0)),
                             ("call in the last word", (_jal(0x1000),)),
-                            ("jalr", (0x0080F809, 0)), ("bne", (0x1480FFFF, 0)),
+                            ("jalr", (0x0080F809, 0)), ("jalr in the last word", (0x0080F809,)),
+                            ("bne", (0x1480FFFF, 0)),
                             ("bnel", (0x5480FFFF, 0)), ("bal", (0x0411FFFF, 0))):
             with self.subTest(name):
                 # The slot of a transfer in the last word stands after the section.
-                slot = (0,) if name == "call in the last word" else ()
+                slot = (0,) if name.endswith("in the last word") else ()
                 entry = 0x1000 + 4 * len((*named, *slot))
                 starts, ranges = self._analyzed(named, (*slot, *self.LEAF, load, load))
                 self.assertIn(entry, starts)
+                self.assertNotIn(entry - 4, starts - {0x1000})  # a slot belongs to its transfer
                 self.assertEqual(ranges, [(0x1000, entry + 12)])  # only what it reaches
 
     def test_a_line_that_a_transfer_ends_makes_none(self):
@@ -409,6 +411,7 @@ class TestCodeThatRunsOffTheNamedSections(unittest.TestCase):
                 ("call to it", (_jal(0x1010), 0, ret, 0, 0, 0), (), (), {0x1018}),
                 ("call to it, behind the section", (_jal(0x1010), 0, ret, 0), (0, 0), (0x1010,), {0x1018}),
                 ("jump to it", (0x08000404, 0, ret, 0, 0, 0), (), (), {0x1018}),
+                ("the image starts in it", (0, 0), (), (), {0x1008}),
                 ("branch between two entries", (branch, 0, ret, 0, 0, 0, 0), (), (0x1010, 0x1018),
                  {0x101C})):
             with self.subTest(name):

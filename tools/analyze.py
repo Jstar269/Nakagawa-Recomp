@@ -1588,9 +1588,12 @@ def trace_function(elf, start, ranges, covered, calls, hc, walked=None, unreloca
                         stack.append(target)
                         break
                 break
-            if op == 0 and funct == 0x09 and rd == 0:  # jalr $zero, rs: computed tail transfer
+            if op == 0 and funct == 0x09:  # jalr: a call, or with $zero a computed tail transfer
                 covered.add(pc + 4)
-                break
+                if rd == 0:
+                    break
+                pc += 8
+                continue
             if op == 0 and funct == 0x08:  # jr (return / computed): end this path
                 covered.add(pc + 4)
                 # If the instruction after the delay slot is also jr $ra, the
@@ -3018,11 +3021,11 @@ def _owned_spans(d):
 
 
 def _run_off_ends(d, owned):
-    """The ends of the image's code, named or owned, that traced code runs off, by a line or by a
-    call or a jump to the padding before one."""
+    """The ends of the image's code, named or owned, that traced code runs off, by a line, or by a
+    call, a jump or the image's own start in the padding before one."""
     ends = set(d.run_off)
     for spans in (span_index(d.ranges), span_index(owned)):
-        ends.update(spans.end_of(a) for a in d.calls if ends_in_padding(d.elf, a, spans))
+        ends.update(spans.end_of(a) for a in d.calls | {d.elf.entry} if ends_in_padding(d.elf, a, spans))
     return ends
 
 
