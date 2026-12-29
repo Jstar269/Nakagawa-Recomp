@@ -88,6 +88,7 @@
              screens: a phone's asks for LAUNCHER, Android TV's for LEANBACK_LAUNCHER (#3897). -->
         <activity
             android:name=".LauncherActivity"
+            android:theme="@style/LauncherStart"
             android:label="@string/launcher_label"
             android:exported="true"
             android:launchMode="singleTop"

@@ -435,6 +435,7 @@ struct PlayerUiNk {
        (player_ui_nk_set_window_seen). */
     int ace_offer_unseen;
     bool window_seen;
+    bool prompts_loaded;
     NkUiPromptImages prompt_images;  /* Kenney glyphs; empty ones keep the geometry */
     PlayerUiArt *art;                /* disc ICON0 / PIC1, decoded at run time */
     PlayerUiSounds *sounds;          /* optional launcher sounds (ui_sounds) */
@@ -966,8 +967,6 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
     }
     /* Glyphs, art and sounds are extras: a failure leaves the geometric
        prompts, the placeholders and silence. */
-    (void)nk_ui_prompt_images_load(&player->prompt_images);
-    nk_ui_set_prompt_images(player->ui, &player->prompt_images);
     player->art = player_ui_art_create(player_ui_read_disc_art);
     if (!nk_platform_resolve_path(NK_PATH_DATA, player->cover_data_root,
                                   sizeof(player->cover_data_root))) {
@@ -1358,9 +1357,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
         case WIZARD_STEP_SELECT_GAME:
             model.has_iso = game->iso_path[0] != '\0';
             model.iso_selected = app->wizard.iso_selected;
-            /* A compressed image shows the file the user picked. */
-            model.iso_path = game->source_image_path[0] ? game->source_image_path
-                                                        : game->iso_path;
+            model.iso_path = player_game_added_image(game);
             player_ui_format_size(size, sizeof(size), game->iso_size_bytes);
             snprintf(player->wizard_detail, sizeof(player->wizard_detail),
                      NK_UI_STR(ADAPTER_DISC_SIZE_AND_ID), size,
@@ -1448,7 +1445,8 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
        Settings, PSP fonts (#4031). */
     model.fonts_hint = player_preflight_fonts_pointer(preflight);
     model.badge = nk_disc_id_is_non_retail_key(game->disc_id) ? NK_UI_STR(ADAPTER_BADGE_UNOFFICIAL) : NULL;
-    model.iso_path = game->source_image_path[0] ? game->source_image_path : game->iso_path;
+    model.iso_path = player_game_added_image(game);
+    model.document_name = game->document_name;
     model.copied = player_app_disc_copy_info(app, game, model.copy_size, sizeof(model.copy_size));
     if (model.kind == PLAYER_UI_DISC_BLOCKED) {
         snprintf(player->disc_reason, sizeof(player->disc_reason),
@@ -3671,7 +3669,8 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     case PLAYER_UPDATE_INSTALLING: focus = PLAYER_UI_ID_SETTINGS_BACK; break;
                     default:
                         focus = player_update_can_install(&app->update) ? PLAYER_UI_ID_UPDATE_INSTALL
-                                                                        : PLAYER_UI_ID_UPDATE_CHECK;
+                            : app->update_check_available ? PLAYER_UI_ID_UPDATE_CHECK
+                                                          : PLAYER_UI_ID_SETTINGS_BACK;
                         break;
                 }
                 if ((nk_offline() && (focus == PLAYER_UI_ID_UPDATE_CHECK ||
@@ -8146,6 +8145,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     const double refresh_hz = player_ui_display_refresh_hz(window);
     nk_ui_set_frame_period(player->ui, refresh_hz > 0.0 ? 1.0 / refresh_hz : 0.0);
     PlayerOpening *opening = &player->opening;
+    /* The first start frame needs no controller pictures. */
+    if (!player->prompts_loaded && (opening->drawn || !opening->start)) {
+        (void)nk_ui_prompt_images_load(&player->prompt_images);
+        nk_ui_set_prompt_images(player->ui, &player->prompt_images);
+        player->prompts_loaded = true;
+    }
     bool leaving_intro = opening->page == PLAYER_OPEN_START || opening->page == PLAYER_OPEN_WELCOME;
     int destination = app->active_view == VIEW_SETUP_WIZARD ? PLAYER_OPEN_SETUP + (int)app->wizard.step :
         !player_ui_nk_flow_view(app->active_view) && player_ui_nk_at_library_root(player)
@@ -8696,38 +8701,33 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         if (intro) {
             action = player_ui_screen_welcome(player->ui, scale.logical_w, scale.logical_h,
-                                              opening->page == PLAYER_OPEN_START);
+                                              opening->page == PLAYER_OPEN_START, player->titles,
+                                              app->vulkan_missing ? 0 : count);
             if (action.kind == PLAYER_UI_ACTION_WELCOME) {
                 opening->welcome = false;
                 opening->welcomed = true;
-                opening->demo = action.choice_index == 1;
             }
         } else {
-            if (opening->demo) {
-                opening->demo = false;
-                for (size_t i = 0; i < count; i++) {
-                    if (!player->titles[i].is_demo) continue;
-                    nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_ITEM(i));
-                    break;
-                }
-            }
             player_ui_library_backdrop(player, app, count, now_s, &model);
             action = player_ui_screen_library(player->ui, &model);
         }
-        if (action.kind == PLAYER_UI_ACTION_OPEN_TITLE && action.title_index < count) {
+        bool demo = action.kind == PLAYER_UI_ACTION_WELCOME && action.choice_index == 1;
+        if ((demo || action.kind == PLAYER_UI_ACTION_OPEN_TITLE) && action.title_index < count) {
             if (app->request_launch && (size_t)app->request_launch_index != action.title_index)
                 player_app_discard_launch_request(app);
             app->selected_game_index = (int)action.title_index;
             app->play_cache[action.title_index].next_ms = 0;
             player->title_game = player_game_identity(&app->games[action.title_index]);
-            nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+            nk_ui_router_set_focus(player->router, demo ? PLAYER_UI_ID_LIBRARY_ITEM(action.title_index)
+                                                        : nk_ui_focused(player->ui));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
             /* A page opened while PLAY is still off (its package check has not ended)
                puts focus on the next button; arm the refocus so PLAY takes it back
                when it turns on, unless the user moves first. */
             player->title_primary_refocus = true;
             player->title_primary_fallback = 0u;
-            action.kind = PLAYER_UI_ACTION_NONE;
+            /* Welcome still saves the choice and holds the update question. */
+            if (!demo) action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_PAGE_PREVIOUS) {
             if (player->library_page > 0u && --player->library_page == 0u) {
                 player_ui_library_focus_place(player, 0u);   /* PREVIOUS turns off */
@@ -8783,6 +8783,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             const bool can_build = title_page_can_build_here(model.host);
             model.build_unavailable = !can_build;
             model.vulkan_missing = app->vulkan_missing;
+            model.document_name = game->document_name;
             /* The page plays this game's own startup clip (player_ui_snd0.h). */
             player->snd0_index = (size_t)index;
             if (can_build && !app->launch_pending && !app->is_game_running &&

@@ -109,6 +109,8 @@ void player_host_set_window_icon(SDL_Window *window);
  * game it starts and a pinned shortcut share one taskbar group, and SDL's app metadata (the
  * Wayland app ID and X11 class elsewhere). A refusal only costs the grouping; it is logged. */
 void player_host_set_app_identity(void);
+/* Notify LauncherActivity on SDL's thread. */
+void player_host_startup(const char *stage);
 
 /* Windows.Gaming.Input's complete list of hardware IDs, or zero if unavailable,
  * incomplete or too large. Read and close it on the event loop's thread (#4312). */
@@ -121,7 +123,8 @@ void player_host_close_controllers(void);
 bool player_host_save_screenshot(SDL_Renderer *renderer, const char *path);
 
 /* Keep read access to a seekable ISO. Otherwise the worker copies it. */
-bool player_host_disc_document(const char *uri, char *path, size_t capacity);
+bool player_host_disc_document(const char *uri, char *path, size_t capacity,
+                               char *name, size_t name_size);
 
 /* Open, size and stage a Storage Access Framework document on the caller's
  * worker. The digest compares the copied bytes with the stream SDL read.

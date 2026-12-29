@@ -509,8 +509,10 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_CONTROLLER);
             }
             if (settings_row(ui, 10u, PLAYER_UI_ID_SETTINGS_UPDATES, NK_UI_STR(SETTINGS_UPDATES),
-                             NK_UI_STR(SETTINGS_HELP_UPDATES),
-                             NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES), false, rows)) {
+                             model->update_check_available ? NK_UI_STR(SETTINGS_HELP_UPDATES)
+                                                           : NK_UI_STR(UPDATE_CHECK_UNSUPPORTED_BODY),
+                             model->update_check_available ? NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES)
+                                                           : NK_UI_STR(SETTINGS_UNAVAILABLE), false, rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CHECK_UPDATES);
             }
             /* Launcher music (#2207), at the card's end so the rows above keep their
@@ -1015,6 +1017,11 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
     }
     const uint32_t installs = NK_UI_BUTTON_PRIMARY |
                               (model->update_install_wait ? NK_UI_BUTTON_DISABLED : 0u);
+    if (!model->update_check_available && (step == PLAYER_UI_UPDATE_IDLE ||
+        (step == PLAYER_UI_UPDATE_FAILED && model->update_failed_step == PLAYER_UI_UPDATE_CHECKING))) {
+        snprintf(lead, sizeof(lead), "%s", NK_UI_STR(UPDATE_CHECK_UNSUPPORTED_BODY));
+        lead_rgba = theme->warning;
+    }
     nk_ui_text_role(ui, FLOW_ID_LEAD, lead, NK_UI_TYPE_BODY_S, lead_rgba);
     if (scr_wizard_box_begin(ui, 0u)) {
         NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
@@ -1202,7 +1209,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             default:
                 break;
         }
-        if (!busy && !asks &&
+        if (model->update_check_available && !busy && !asks &&
             scr_wizard_switch(ui, PLAYER_UI_ID_UPDATE_AT_START, SET_ID_TEXT + 0xE0u,
                           NK_UI_STR(SETTINGS_CHECK_AT_START),
                           NK_UI_STR(SETTINGS_UPDATE_CHECK_AT_START_EXPLANATION),
@@ -1272,7 +1279,8 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                      installs)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_INSTALL_UPDATE);
                     }
-                    if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CHECK,
+                    if (model->update_check_available &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CHECK,
                                      step == PLAYER_UI_UPDATE_IDLE ? NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES)
                                                                    : NK_UI_STR(SETTINGS_CHECK_AGAIN),
                                      (install_again ? 0u : NK_UI_BUTTON_PRIMARY) | connects)) {
@@ -3462,15 +3470,29 @@ static bool settings_card_scroll(NkUi *ui, NkUiId scroller) {
     return known && state.max_offset > 0.5f;
 }
 
+/* Online and Local play keep the heading and the decision buttons outside this box. */
+static bool settings_play_text_begin(NkUi *ui, float height) {
+    const NkUiId id = PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT;
+    const bool scrolls = settings_card_scroll(ui, id);
+    NkUiLayout box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), NK_UI_DIALOG_GAP);
+    box.height.max = scr_flow_text_max(ui, id, height, NK_UI_TYPE_BODY_S);
+    box.scroll = true;
+    if (!nk_ui_begin_container(ui, id, &box, NULL)) return false;
+    if (scrolls) {
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Du, NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
+                        NK_UI_TYPE_CAPTION, nk_ui_theme(ui)->muted);
+    }
+    return true;
+}
+
 /* Local play's consent card (#4085, Experimental), on Online play's card page and built as its
    card is: it names the exact role and address each time, says what the others receive and
    what the network can see, and is the only way Local play turns on. JOIN ANOTHER DEVICE opens
    the address editor; HOST HERE names this device's next home-network address. */
 static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *model, float inner,
-                                     PlayerUiAction *result) {
+                                     float height, PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     const NkUiTextStyle line_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
-    const bool scrolls = settings_card_scroll(ui, FLOW_ID_CARD);
     char data_line[sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT)) +
                    sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_NO_CROSS_PLAY_FORMAT)) +
                    NK_NICKNAME_MAX_BYTES];
@@ -3486,6 +3508,7 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
     nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_LOCAL_PLAY), NK_UI_TYPE_TITLE, theme->paper);
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_LOCAL_CONSENT_LEAD), NK_UI_TYPE_BODY_S,
                     theme->paper);
+    if (!settings_play_text_begin(ui, height)) return;
     if (scr_wizard_box_begin(ui, 0u)) {
         nk_ui_text_role(ui, SET_ID_TEXT + 0x780u,
                         nk_ui_text_break(ui, safe_text(model->local_play_card_line, ""), &line_style,
@@ -3498,16 +3521,22 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
                                  0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE);
                 }
-                if (nk_ui_button(ui, PLAYER_UI_ID_LOCAL_PLAY_JOIN,
-                                 NK_UI_STR(SETTINGS_JOIN_ANOTHER_DEVICE), 0u)) {
+                if (nk_ui_button_between(ui, PLAYER_UI_ID_LOCAL_PLAY_JOIN,
+                                         NK_UI_STR(SETTINGS_JOIN_ANOTHER_DEVICE), 0u,
+                                         0u, PLAYER_UI_ID_DISCOVER)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN);
                 }
                 nk_ui_end_container(ui);
             }
         }
         const NkLanDiscovery *d = model->discovery;
-        nk_ui_text_role(ui, SET_ID_TEXT + 0x791u, NK_UI_STR(SETTINGS_ROOM_CONSENT),
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x791u,
+                        model->hosting_room ? NK_UI_STR(SETTINGS_ROOM_SHOW_DETAIL)
+                                            : NK_UI_STR(SETTINGS_ROOM_FIND_DETAIL),
                         NK_UI_TYPE_BODY_S, theme->paper);
+        if (!model->hosting_room)
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x78Fu, NK_UI_STR(SETTINGS_ROOM_FIND_HOSTS),
+                            NK_UI_TYPE_BODY_S, theme->paper);
         if (nk_ui_button(ui, PLAYER_UI_ID_DISCOVER, model->hosting_room ? NK_UI_STR(SETTINGS_ROOM_SHOW)
                                                                       : NK_UI_STR(SETTINGS_ROOM_FIND),
                          d && d->open ? NK_UI_BUTTON_DISABLED : 0u))
@@ -3535,10 +3564,7 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
                         NK_UI_TYPE_BODY_S, theme->paper);
         nk_ui_end_container(ui);
     }
-    if (scrolls) {
-        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Du, NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
-                        NK_UI_TYPE_CAPTION, theme->muted);
-    }
+    nk_ui_end_container(ui); /* consent text */
     if (scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
@@ -3641,7 +3667,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         : model->page == PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD
             ? PLAYER_UI_ID_ACHIEVEMENTS_CONSENT_TEXT
         : model->page == PLAYER_UI_SETTINGS_PAGE_STEAM_ART ? PLAYER_UI_ID_STEAM_ART_CONSENT_TEXT
-        : model->page == PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD && !model->local_play_card
+        : model->page == PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD
             ? PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT : 0u;
     /* Enhanced, the picker and a licence text size a list of their own to the window; every
        other page keeps its buttons in the card's foot. */
@@ -4431,7 +4457,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     }
     case PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD: {
         if (model->local_play_card) {
-            settings_local_play_card(ui, model, inner, result);
+            settings_local_play_card(ui, model, inner, height, result);
             break;
         }
         /* The consent card (owner's wording of 2026-11-19 and 2026-11-20): it names the exact
@@ -4440,16 +4466,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                          sizeof(NK_UI_STR(SETTINGS_ONLINE_CONSENT_EXACT_HOST_AND_PORTS_FORMAT)) + 10u];
         char nickname_line[160];
         const char *server = safe_text(model->online_play_card_server, NK_ADHOC_DEFAULT_SERVER);
-        const NkUiId consent_text = PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT;
-        const bool scrolls = settings_card_scroll(ui, consent_text);
         bool compact;
         const NkUiTextStyle eyebrow_style = nk_ui_type(NK_UI_TYPE_EYEBROW, 0u);
         const NkUiTextStyle line_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
-        NkUiLayout text_box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
-                                          NK_UI_DIALOG_GAP);
-        text_box.height.max = scr_flow_text_max(ui, consent_text, height,
-                                                NK_UI_TYPE_BODY_S);
-        text_box.scroll = true;
         {
             /* Exactly what the runtime contacts: the host and both ports, as the model read
                them with the runtime's own parser (player_ui_nk.c), the defaults written out. */
@@ -4495,14 +4514,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         if (!compact) {
             settings_online_play_card_sees(ui, server_line, &line_style, inner, theme->paper);
         }
-        if (!nk_ui_begin_container(ui, consent_text, &text_box, NULL)) break;
-        /* In the box, as on RetroAchievements' card, so it adds nothing to the card's height
-           once the box is as small as it may be. */
-        if (scrolls) {
-            nk_ui_text_role(ui, SET_ID_TEXT + 0x78Du,
-                            NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
-                            NK_UI_TYPE_CAPTION, theme->muted);
-        }
+        if (!settings_play_text_begin(ui, height)) break;
         if (scr_wizard_box_begin(ui, 0u)) {
             /* Never both (player_app_online_play_turn_on): said first, and only to a player who
                has Local play on (#5842). */
