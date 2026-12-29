@@ -7403,8 +7403,9 @@ proprietary connector), a **Memory Stick PRO Duo**, a data-capable cable, and ma
 2. **PSPLink** — extract the psplinkusb release to `ms0:/PSP/GAME`.
 3. **Windows driver** — with PSPLink running and USB connected, use Zadig: *Options → List All
    Devices*, select **`"PSP" type B`**, install the **`libusb-win32`** driver.
-4. **Connect** — run `usbhostfs_pc` and `pspsh` in two terminals, **both opened in the build
-   directory**. `pspsh` gives a `host0:/>` prompt.
+4. **Connect** — run `usbhostfs_pc -t 0` and `pspsh` in two terminals, **both opened in the build
+   directory**. `pspsh` gives a `host0:/>` prompt. Don't leave `-t 0` out:
+   [why](HARDWARE_RUNNER_AUTONOMY.md#the-usb-link-reads-without-a-time-limit).
 5. **Toolchain** — PSPSDK on the host; build homebrew as an unencrypted `.prx` with `BUILD_PRX=1`.
    Keep PSPSDK out of the native build, like the other optional tools in [SETUP.md](SETUP.md).
 

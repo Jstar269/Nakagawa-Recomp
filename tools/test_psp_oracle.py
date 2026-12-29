@@ -6500,6 +6500,11 @@ class ProbeInspectionTests(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 2)
         self.assertIn("probe inspection: smoke: device paths: unlisted 'ms0:/copy.txt'", error.getvalue())
 
+    def test_the_link_reads_without_a_time_limit_unless_told_otherwise(self) -> None:
+        with patch("psp_oracle.run_psplink.run_campaign_plan", return_value=(0, {})) as run, redirect_stdout(io.StringIO()):
+            self.assertEqual(run_psplink_main(["--campaign-plan", "plan.json", "--dry-run"]), 0)
+        self.assertEqual(run.call_args.kwargs["usbhostfs_argv"], ["usbhostfs_pc", "-t", "0", "{host0_root}"])
+
 
 class RawRecordReaderTests(unittest.TestCase):
     """The second reader of a raw record catches a fault in the first (#3914)."""
