@@ -1,6 +1,6 @@
 {
   "compiler": {
-    "name": "glslc.exe",
+    "name": "glslc.EXE",
     "options": [
       "--target-env=vulkan1.1"
     ],
@@ -20,11 +20,11 @@
     },
     {
       "embedded": "psp_frag.inc",
-      "embedded_sha256": "75e6180ce28569537ec11685a285d8266b7113b499785c1c359f3c3e7bff5978",
+      "embedded_sha256": "a760d8dbb770c87f3de78112e75faded498cbebba9e947c76b76eb2b20849422",
       "source": "shaders/psp.frag",
-      "source_sha256": "2881c54d96022bed4311d0d03c0f20119718ae04ba1de8afc295e4e5bf31db09",
-      "spirv_bytes": 111636,
-      "spirv_sha256": "e4df5f3e77df850a7db02db637e064d986660d680a7ee8aacd60de52057723b3",
+      "source_sha256": "01bdaf0c1f92fc796abae9fd1e4c6e367bd09bb34fb33c8217415548f2c19412",
+      "spirv_bytes": 111676,
+      "spirv_sha256": "68c046cf2d058368d2c7104a2ee22c3139af1255ef4a7e65b8f04cedc23b079d",
       "stage": "frag"
     },
     {
@@ -32,11 +32,11 @@
         "SR_DST_INTERLOCK"
       ],
       "embedded": "psp_frag_rmw.inc",
-      "embedded_sha256": "9a4b907871264827e5c49bda689e10a46b77701a488f5c463b173cd96678dbbf",
+      "embedded_sha256": "fcedd22d59bab550ce597eb9262f6f4e3bad132f7a50503e9aaa2b9e16e2b388",
       "source": "shaders/psp.frag",
-      "source_sha256": "2881c54d96022bed4311d0d03c0f20119718ae04ba1de8afc295e4e5bf31db09",
-      "spirv_bytes": 115856,
-      "spirv_sha256": "2ceb5a32cf827a827cc65c63fa58d6e4b6eb621e77c4a8aa133925f1def0cd44",
+      "source_sha256": "01bdaf0c1f92fc796abae9fd1e4c6e367bd09bb34fb33c8217415548f2c19412",
+      "spirv_bytes": 115896,
+      "spirv_sha256": "901049d74009e54297ad60355195806a135c22b947cc3bda9d2158c0010bf14f",
       "stage": "frag"
     },
     {
