@@ -1151,7 +1151,7 @@ path until the admission. The hosted **Trusted provenance attestation** audits w
 release audit with `--candidate-root`; both refuse the option, so the attestation stays red too and an unadmitted
 path cannot land. `make readiness` and `contrib-check` run both tools without it.
 
-A contributor's own hook refuses a new binary even after its admission, because the ledger is only on the maintainer's
+A contributor's own hook refuses such a binary even after its admission, because the ledger is only on the maintainer's
 computer. The maintainer admits the file and pushes it, like this:
 
 1. Admit the file, so that its record is in the detailed ledger and its admission in `policy-deltas-v4/` beside it
