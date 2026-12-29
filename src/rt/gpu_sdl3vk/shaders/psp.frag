@@ -406,7 +406,11 @@ void main() {
             }
             vec2 uv_raw = uv;
             vec2 uv_ct = ct_snap(uv);   /* the coordinate the color test's exact texel takes */
-            uv = (flags & (64 | 7 << 17)) == 64 ? snap_within(uv, 1.0 / 16384.0) : floor(uv * 4096.0 + vec2(0.5)) / 4096.0;
+            /* Both are computed and mix() picks one (#6291). With `?:` here NVIDIA's compiler (driver 621.47) reads a
+             * null pointer when it builds the SR_DST_INTERLOCK shader for a depth test, and the program is gone. That
+             * shows only while the driver's own shader cache is empty. */
+            vec2 uv_edge = snap_within(uv, 1.0 / 16384.0), uv_step = floor(uv * 4096.0 + vec2(0.5)) / 4096.0;
+            uv = mix(uv_step, uv_edge, bvec2((flags & (64 | 7 << 17)) == 64));
             /* Flags bits 17-19: the bound texture is a scaled copy of the guest's (texture
              * scaling, an Ace run only), factor = bits + 1. Both rules then run on the copy's
              * own texel lattice, so nearest keeps the copy's detail and linear steps in
