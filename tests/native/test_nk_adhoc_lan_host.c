@@ -3537,24 +3537,27 @@ static void test_stop_ends_everything(void) {
     rig_stop(&r);
 }
 
-/* Another device's game while this one stops hosting: a thread of its own pumps the client. */
+/* Another device's game while this one stops hosting: a thread of its own pumps the client, until its
+ * socket and its lobby have both ended. The host ends the lobby first, but one pump can read the lobby
+ * just before that and the socket just after it. */
 typedef struct Elsewhere {
-    NkAdhocTransport *t;
+    NkAdhocRelayClient *c;
     int pdp;
     uint8_t got[32];
     uint32_t len;
 } Elsewhere;
 
 static void elsewhere_run(Elsewhere *e) {
+    NkAdhocTransport *t = nk_relay_client_transport(e->c);
     const uint64_t end = test_now_ms() + 3000u;
     uint8_t mac[6];
     uint16_t port = 0u;
     int rc = NK_NET_AGAIN;
-    while (rc != NK_NET_DEAD && test_now_ms() < end) {
+    while ((rc != NK_NET_DEAD || !nk_relay_client_lobby_dead(e->c)) && test_now_ms() < end) {
         uint8_t buf[32];
         uint32_t len = 0u;
-        e->t->ops->pump(e->t);
-        rc = e->t->ops->pdp_recv(e->t, e->pdp, mac, &port, buf, sizeof buf, &len);
+        t->ops->pump(t);
+        rc = t->ops->pdp_recv(t, e->pdp, mac, &port, buf, sizeof buf, &len);
         if (rc == NK_NET_OK) {
             memcpy(e->got, buf, len);
             e->len = len;
@@ -3584,7 +3587,7 @@ static void test_stop_sends_what_waits(void) {
     const bool ready = two_with_pdp(&r, &ta, &tb, &pa, &pb);
     CHECK(ready, "stop: two players with PDP sockets");
     if (ready) {
-        Elsewhere e = {tb, pb, {0}, 0u};
+        Elsewhere e = {r.c[1], pb, {0}, 0u}; /* B */
         (void)ta->ops->pdp_send(ta, pa, MAC_B, 0x2345u, "closing", 7u);
         ta->ops->logout(ta);
 #ifdef _WIN32

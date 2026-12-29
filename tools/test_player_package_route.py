@@ -4197,10 +4197,7 @@ class TestPlayerPackageRoute(unittest.TestCase):
 
     def test_rebuild_with_play_discoveries(self):
         """Project dispatch contract (docs/ARCHITECTURE.md) and code_capture_selftest.c."""
-        if sys.platform.startswith("linux"):
-            self.build_route_binaries()
-        else:
-            self.skip_if_toolchain_unavailable()
+        self.skip_if_toolchain_unavailable()
         # Branch over an interior leaf, call it indirectly, then install jr ra in RAM.
         # Replace the GE import with sceKernelIcacheInvalidateAll (hle_cache_dma.c).
         guest = bytearray(self.executable_bytes)
@@ -4224,6 +4221,8 @@ class TestPlayerPackageRoute(unittest.TestCase):
             self.assertEqual(built.returncode, 0, self.build_failure_message(built))
             return json.loads(report.read_bytes())
 
+        # Its subject is the rebuild and the launches, not what compiles.
+        self.seed_object_cache(self.user_root)
         first = build()
         self.assertNotIn("miss_seeds", first["cache"]["codegen_options"])
         library = self.user_root / "library.json"

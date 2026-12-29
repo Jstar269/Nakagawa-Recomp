@@ -78,6 +78,7 @@ from enhancement_package import (
     verify_and_resolve_data_sites,
     verify_and_resolve_sites,
 )
+from json_schema_subset import DeclarationValidator, SchemaViolation
 from nk_core import package_cache
 
 SCHEMA_PATH = ROOT / "assets" / "enhancement_package.schema.json"
@@ -11468,26 +11469,28 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
                 self.assertFalse(files)
 
     def test_stock_rate_schema(self) -> None:
-        try:
-            import jsonschema
-        except ImportError:
-            self.skipTest("NOT_RUN: the jsonschema package is not installed")
-        checker = jsonschema.Draft202012Validator(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
+        """Checked with the project's own schema checker, so it runs on every host."""
+        checker = DeclarationValidator(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
         pkg = self._stock_rate()
         shadows = self._stock_rate(load=False)
-        for valid in (pkg, shadows, self._stock_rate(clip=True)):
+        for valid in (pkg, shadows, self._stock_rate(clip=True), self._publish(shadows)):
             checker.validate(valid)
-        invalid: dict[str, Any]
-        for invalid in (dict(pkg, game_version="any"), dict(pkg, rng_policy=self.package()["rng_policy"]),
-                        dict(pkg, ace_parts={"other": {}}), dict(shadows, update_boundary=pkg["update_boundary"]),
-                        dict(shadows, ace_parts=pkg["ace_parts"]), dict(shadows, sites=self.package()["sites"])):
-            self.assertFalse(checker.is_valid(invalid), invalid)
-        for name, field in (("target_title_id", "*"), ("data_sites", [{}]), ("data_files", [{}])):
-            errors = [list(e.absolute_path) or e.validator for e in checker.iter_errors(dict(pkg, **{name: field}))]
-            self.assertTrue(errors, name)
-        checker.validate(self._publish(shadows))
-        self.assertFalse(checker.is_valid(dict(self._publish(self.shadow_package()), site_map={})))
-        self.assertFalse(checker.is_valid(dict(self._publish(pkg), site_map={})))
+        refused: dict[str, dict[str, Any]] = {
+            "game_version": dict(pkg, game_version="any"),
+            "rng_policy": dict(pkg, rng_policy=self.package()["rng_policy"]),
+            "ace_parts": dict(pkg, ace_parts={"other": {}}),
+            "shadows with update_boundary": dict(shadows, update_boundary=pkg["update_boundary"]),
+            "shadows with other parts": dict(shadows, ace_parts=pkg["ace_parts"]),
+            "shadows with sites": dict(shadows, sites=self.package()["sites"]),
+            "target_title_id": dict(pkg, target_title_id="*"),
+            "data_sites": dict(pkg, data_sites=[{}]),
+            "data_files": dict(pkg, data_files=[{}]),
+            "published soft shadows with site_map": dict(self._publish(self.shadow_package()), site_map={}),
+            "published with site_map": dict(self._publish(pkg), site_map={}),
+        }
+        for name, package in refused.items():
+            with self.subTest(name), self.assertRaises(SchemaViolation):
+                checker.validate(package)
 
     # ---- the validator ------------------------------------------------------------------------
 
