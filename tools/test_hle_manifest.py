@@ -2857,8 +2857,10 @@ class MpegDirtyNotificationContractTests(unittest.TestCase):
         mpeg_src = (ROOT / "src" / "rt" / "mpeg.c").read_text(encoding="utf-8")
         self.assertIn("target.guest_buffer = buffer;", mpeg_src,
                       "mpeg_avc_decode must pass the guest buffer address to the H.264 backend")
-        self.assertIn("gotFrame = sr_h264_frame_ex(ctx->h264, eos, &target, &info);", mpeg_src,
+        self.assertIn("gotFrame = mpeg_direct_picture(ctx, eos, &target, &info);", mpeg_src,
                       "mpeg_avc_decode must decode through the backend-neutral frame target")
+        self.assertIn("return sr_h264_frame_ex(ctx->h264, eos, target, info);", mpeg_src,
+                      "mpeg_direct_picture must hand that same target to the decoder")
         self.assertIn("if (gotFrame <= 0 && !ctx->h264Frames) {", mpeg_src,
                       "mpeg_avc_decode must scope full-buffer dirty notification strictly to clear_video_buffer")
 
