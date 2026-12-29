@@ -2599,6 +2599,7 @@ class AdmissionPendingTests(unittest.TestCase):
         environ.start()
         self.addCleanup(environ.stop)
         os.environ.pop("GITHUB_ACTIONS", None)
+        os.environ.pop(publish_audit.TRUSTED_LEDGER_ENV, None)
         _make_publication_fixture_repo(self.repo)
         run_git(["commit", "-qm", "base"], cwd=self.repo, check=True, capture_output=True)
         self.base = run_git(["rev-parse", "HEAD"], cwd=self.repo, check=True, capture_output=True,
@@ -2738,6 +2739,11 @@ class AdmissionPendingTests(unittest.TestCase):
                 self.assertEqual((fatal, waiting), ([], findings) if pending else (findings, []))
                 # The same findings on a path the base carries are never pending.
                 self.assertEqual(publish_audit.split_admission_pending(findings, frozenset({new})), (findings, []))
+        # A font is a high-risk name: an admission clears its bytes (#6157), never these findings.
+        for font in ("assets/fonts/ui/new.ttf", "assets/fonts/ui/new.otf"):
+            with self.subTest(font=font):
+                findings = [F("POLICY_UNCLASSIFIED", font, "x"), F("UNRESOLVED_PUBLIC", font, "x")]
+                self.assertEqual(publish_audit.split_admission_pending(findings, frozenset()), (findings, []))
 
 
 class TextHygieneTests(unittest.TestCase):
@@ -4418,8 +4424,9 @@ class _LocalHookFixture(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = publish_audit.main(argv)
+        self.output = out.getvalue() + err.getvalue()
         codes: dict[str, set[str]] = {}
-        for line in (out.getvalue() + err.getvalue()).splitlines():
+        for line in self.output.splitlines():
             parts = line.split(": ", 2)
             if len(parts) == 3 and re.fullmatch(r"[A-Z_]+", parts[0]):
                 codes.setdefault(parts[1], set()).add(parts[0])
@@ -4714,17 +4721,24 @@ class AdmittedBinaryTests(_LocalHookFixture):
 
     def _admit(self, path: str, data: bytes, record: dict | None = None, binding: str = "bytes") -> Path:
         """Write the admission of ``path`` as the authority stores it, and return its file."""
-        entry = {"path": path, "binding": binding,
-                 "claim": provenance_ledger.admission_claim(path, record or self.RECORD)}
-        if binding == "bytes":
-            entry["sha256"] = hashlib.sha256(data).hexdigest()
+        return self._admit_all({path: data if binding == "bytes" else None}, record)
+
+    def _admit_all(self, files: dict[str, bytes | None], record: dict | None = None) -> Path:
+        """Write one admission of every path of ``files``; ``None`` binds the claim alone."""
+        entries = []
+        for path, data in sorted(files.items()):
+            entry = {"path": path, "binding": "claim" if data is None else "bytes",
+                     "claim": provenance_ledger.admission_claim(path, record or self.RECORD)}
+            if data is not None:
+                entry["sha256"] = hashlib.sha256(data).hexdigest()
+            entries.append(entry)
         document = {
-            "exclude_added": [], "exclude_removed": [], "include_added": [path], "include_removed": [],
+            "exclude_added": [], "exclude_removed": [], "include_added": sorted(files), "include_removed": [],
             "kind": "policy-delta-authority", "rule_changes": [], "schema_version": 4,
         }
         name = hashlib.sha256(provenance_ledger.policy_delta_v3_bytes(document)).hexdigest()
         target = self.deltas / f"{name}.json"
-        target.write_bytes(provenance_ledger.policy_delta_v3_bytes({**document, "include_added": [entry]}))
+        target.write_bytes(provenance_ledger.policy_delta_v3_bytes({**document, "include_added": entries}))
         return target
 
     def _assert_not_admitted(self, path: str, result: tuple[int, dict[str, set[str]]]) -> None:
@@ -4781,9 +4795,10 @@ class AdmittedBinaryTests(_LocalHookFixture):
     def test_a_high_risk_name_is_refused_although_admitted(self) -> None:
         for path in (
             "assets/new.pgf", "assets/new.bin", "assets/new.dat", "assets/new.prx", "assets/new.elf",
-            "assets/new.iso", "assets/token.png",
+            "assets/new.iso", "assets/token.png", "assets/new.OTF",
             # A font that is high-risk by more than its ending.
             "x/font/a.ttf", "assets/token.ttf", "assets/keys/a.otf", "oracle/a.ttf", "assets/a.pgf.ttf",
+            "assets/a.otf.ttf",
         ):
             with self.subTest(path=path):
                 self._admit_alone(path)
@@ -4808,6 +4823,42 @@ class AdmittedBinaryTests(_LocalHookFixture):
         self.assertEqual(code, 1, codes)
         self.assertIn("MAGIC", codes.get(self.ICON, set()), codes)
 
+    def test_a_wrong_or_missing_manifest_pin_is_not_overruled(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        for code, component in {
+            "APPROVED_BINARY_CHANGED": self._component(self.ICON, self.OTHER_PNG),
+            "APPROVED_BINARY_UNPINNED": self._component(self.ICON, self.DATA, pinned=False),
+        }.items():
+            with self.subTest(code):
+                result, codes = self._local({**self.base_files, self.ICON: self.DATA},
+                                            [*self.base_components, component])
+                self.assertEqual((result, codes.get(self.ICON)), (1, {code, "MAGIC"}), codes)
+
+    def test_only_a_regular_file_counts_as_admitted(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        self._with(self.ICON, self.DATA)
+        run_git(["update-index", "--chmod=+x", self.ICON], cwd=self.repo, check=True, capture_output=True)
+        self.assertEqual(self._audit_index(), (0, {self.ICON: {"BINARY_ADMITTED"}}))
+        blob = run_git(["rev-parse", f":{self.ICON}"], cwd=self.repo, check=True, capture_output=True,
+                       text=True).stdout.strip()
+        run_git(["update-index", "--cacheinfo", f"120000,{blob},{self.ICON}"], cwd=self.repo, check=True,
+                capture_output=True)
+        self._assert_not_admitted(self.ICON, self._audit_index())
+
+    def test_every_byte_binding_of_every_admission_counts(self) -> None:
+        first, second, page = "android/res/a.png", "android/res/c.png", "android/res/0-claim.xml"
+        record = {**self.RECORD, "id": "made-up-set", "paths": [page, first, second]}
+        self._write_ledger({"records": [self.RECORD, record]})
+        self._admit(self.ICON, self.DATA)
+        # The claim-bound path sorts first, so it comes before both byte bindings.
+        self._admit_all({page: None, first: self.DATA, second: self.OTHER_PNG}, record)
+        self.assertEqual(len(list(self.deltas.iterdir())), 2)
+        binaries = {self.ICON: self.DATA, first: self.DATA, second: self.OTHER_PNG}
+        self.assertEqual(
+            self._local({**self.base_files, **binaries},
+                        [*self.base_components, *(self._component(path, data) for path, data in binaries.items())]),
+            (0, {path: {"BINARY_ADMITTED"} for path in binaries}))
+
     def test_only_a_byte_binding_whose_claim_the_ledger_still_makes_counts(self) -> None:
         self._admit(self.ICON, self.DATA, binding="claim")
         self._assert_not_admitted(self.ICON, self._with(self.ICON, self.DATA))
@@ -4816,7 +4867,9 @@ class AdmittedBinaryTests(_LocalHookFixture):
             "record gone": [],
             "record of another path": [{**self.RECORD, "paths": ["android/res/other.png"]}],
             "wildcard record": [{**self.RECORD, "paths": ["android/res/*"]}],
-            "other claim": [{**self.RECORD, "id": "made-up-other"}],
+            "other record": [{**self.RECORD, "id": "made-up-other"}],
+            "other licence": [{**self.RECORD, "upstream_license": "MIT"}],
+            "other class": [{**self.RECORD, "classification": "generated-project-owned"}],
         }.items():
             with self.subTest(name):
                 self._write_ledger({"records": records})
@@ -4840,18 +4893,26 @@ class AdmittedBinaryTests(_LocalHookFixture):
         self._commit(self.base_files, self.base_components)  # no new binary: the error does not wait for one
         self.assertEqual(self._audit_index(), (0, {}))
         variable = publish_audit.TRUSTED_LEDGER_ENV
+
+        def stopped(name: str = "") -> None:
+            """The check stops with an error that has ``name`` in it and no private location."""
+            self.assertEqual(self._audit_index()[0], 2, self.output)
+            self.assertIn(name, self.output)
+            self.assertNotIn("Traceback", self.output)
+            self.assertNotIn(self.outside.parent.name, self.output)
+
         elsewhere = self.outside / "alone.json"
         elsewhere.write_bytes(self.ledger.read_bytes())
         inside = self.repo / "authority" / self.ledger.name
         shutil.copytree(self.authority, inside.parent)
-        for name, target in {
-            "missing": self.outside / "absent.json",
-            "a folder": self.authority,
-            "no admissions beside it": elsewhere,
-            "inside the audited tree": inside,
-        }.items():
+        for name, target, text in (
+            ("missing", self.outside / "absent.json", "unavailable"),
+            ("a folder", self.authority, "unavailable"),
+            ("no admissions beside it", elsewhere, "policy-deltas-v4 cannot be read"),
+            ("inside the audited tree", inside, "outside the repository"),
+        ):
             with self.subTest(name), mock.patch.dict(os.environ, {variable: str(target)}):
-                self.assertEqual(self._audit_index()[0], 2)
+                stopped(text)
         ledger, read_bytes = self.ledger.read_bytes(), Path.read_bytes
         for name, raw in {
             "empty": b"", "not JSON": b"{", "not UTF-8": b"\xff", "not an object": b"[]", "no records": b"{}",
@@ -4860,24 +4921,43 @@ class AdmittedBinaryTests(_LocalHookFixture):
         }.items():
             with self.subTest(name):
                 self.ledger.write_bytes(raw)
-                self.assertEqual(self._audit_index()[0], 2)
+                stopped("the ledger: ")
         self.ledger.write_bytes(ledger)
         for denied in (self.ledger, good):
             def refuse(path: Path, denied: Path = denied) -> bytes:
                 if path.name == denied.name:
-                    raise PermissionError(13, "denied")
+                    raise PermissionError(13, "denied", str(path))
                 return read_bytes(path)
 
             with self.subTest("unreadable", file=denied.name), mock.patch.object(Path, "read_bytes", refuse):
-                self.assertEqual(self._audit_index()[0], 2)
+                stopped(f"{denied.name} cannot be read")
         admission = good.read_bytes()
-        with self.subTest("malformed admission"):
-            good.write_bytes(b"{}")
-            self.assertEqual(self._audit_index()[0], 2)
+        for name, raw in {
+            "malformed": b"{}", "a number too long to read": b'{"schema_version": ' + b"9" * 6000 + b"}",
+            "a lone surrogate": admission.replace(b"banner.png", b"\\ud800.png"),
+        }.items():
+            with self.subTest("admission", name=name):
+                good.write_bytes(raw)
+                stopped(f"the admission {good.name}: ")
         with self.subTest("admission under another name"):
             good.write_bytes(admission)
             good.rename(self.deltas / f"{'0' * 64}.json")
-            self.assertEqual(self._audit_index()[0], 2)
+            stopped(f"the admission {'0' * 64}.json is not stored")
+
+    def test_admissions_that_lead_into_the_audited_tree_stop_the_check(self) -> None:
+        self._admit(self.ICON, self.DATA)
+        inside = self.repo / "deltas"
+        self.deltas.rename(inside)
+        if os.name == "nt":  # a junction needs no elevation
+            made = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(self.deltas), str(inside)],
+                                  capture_output=True, check=False).returncode == 0
+        else:
+            self.deltas.symlink_to(inside, target_is_directory=True)
+            made = True
+        if not made:
+            self.skipTest("no junction can be made here")
+        self.assertEqual(self._audit_index()[0], 2)
+        self.assertIn("policy-deltas-v4 leads into the repository", self.output)
 
     def test_a_hosted_run_ignores_the_variable(self) -> None:
         self._admit(self.ICON, self.DATA)

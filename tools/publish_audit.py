@@ -1415,24 +1415,28 @@ def load_admitted_binaries(ledger: Path, repo_root: Path) -> frozenset[tuple[str
     delta beside the ledger (``policy-deltas-v4/``), the document the hosted attestation asks for. An
     entry counts when it binds bytes and its claim is still the one the ledger makes for that path.
     Anything missing, unreadable or malformed raises ``RuntimeError``: a named ledger that cannot be
-    used must not count as no ledger.
+    used must not count as no ledger. The error names a file or folder without its private location.
     """
     import provenance_ledger  # noqa: PLC0415  (only the maintainer's local hooks need these two)
     import provenance_attest_verify as verifier  # noqa: PLC0415
 
     admitted: set[tuple[str, str]] = set()
+    subject = "the ledger"
     try:
         # A ledger inside the audited tree would let the branch admit its own files.
         ledger = verifier._external_input(ledger, repo=repo_root, label="trusted ledger")
         records, _patterns, _ids = verifier.load_trusted_records(ledger.read_bytes())
         # iterdir, because glob hides a folder that cannot be read.
         folder = ledger.parent / PurePosixPath(provenance_ledger.POLICY_DELTA_V4_DIR).name
+        if verifier._path_is_within(folder, repo_root):
+            raise RuntimeError(f"{folder.name} leads into the repository under verification")
         for path in sorted(item for item in folder.iterdir() if item.suffix == ".json"):
+            subject = f"the admission {path.name}"
             document = provenance_ledger._read_policy_delta_v4_document(path.read_bytes())
             selector = {**document, "include_added": [item["path"] for item in document["include_added"]]}
             key = hashlib.sha256(provenance_ledger.policy_delta_v3_bytes(selector)).hexdigest()
             if path.stem != key:
-                raise RuntimeError(f"the admission {path.name} is not stored under the name of its content")
+                raise RuntimeError(f"{subject} is not stored under the name of its content")
             for item in document["include_added"]:
                 if item["binding"] != "bytes":
                     continue
@@ -1442,10 +1446,11 @@ def load_admitted_binaries(ledger: Path, repo_root: Path) -> frozenset[tuple[str
                     continue  # the ledger no longer speaks for the path
                 if claim == item["claim"]:
                     admitted.add((item["path"], item["sha256"]))
-    except (verifier.VerifyError, provenance_ledger.RefreshError) as error:
-        raise RuntimeError(str(error)) from error
+    except (verifier.VerifyError, provenance_ledger.RefreshError, ValueError) as error:
+        raise RuntimeError(f"{subject}: {error}") from error
     except OSError as error:
-        raise RuntimeError(f"its files cannot be read: {error.strerror or type(error).__name__}") from error
+        name = Path(error.filename).name if error.filename else subject
+        raise RuntimeError(f"{name} cannot be read: {error.strerror or type(error).__name__}") from error
     return frozenset(admitted)
 
 
