@@ -7165,7 +7165,7 @@ class GuTeardownContractTests(unittest.TestCase):
         text = (self.fixture / users[0]).read_text(encoding="utf-8")
         head = text[:text.index('#include "probe_hle_harness.h"')]
         blocks = re.split(r"^#(?:el)?if PSP_ORACLE_CASE == (\w+)\n", head, flags=re.MULTILINE)
-        self.assertEqual([macro for macro, body in zip(blocks[1::2], blocks[2::2])
+        self.assertEqual([macro for macro, body in zip(blocks[1::2], blocks[2::2], strict=True)
                           if "#define NK_PROBE_DIALOG_FRAME " in body],
                          ["HLE_CASE_SAVEDATA_NODATA", "HLE_CASE_UTILITY_ATTENDED_NETCONF",
                           "HLE_CASE_UTILITY_ATTENDED_SHARING", "HLE_CASE_UTILITY_ATTENDED_GAMEDATA"])
