@@ -4807,7 +4807,7 @@ static void player_move_start(PlayerApp *app) {
     s_move.page = app->move;
     app->move = (PlayerMovePage){.open = true};
     const char *message = NK_UI_STR(REMOVE_SAVES_BRING_IN_BUSY);
-    if (!app->launch_pending && !app->is_game_running && !player_app_removal_running(app)) {
+    if (!app->launch_pending && !app->is_game_running && !app->sync_running && !player_app_removal_running(app)) {
         SDL_SetAtomicInt(&s_move.done, 0);
         s_move.thread = SDL_CreateThread(player_move_worker, "save-move", NULL);
         message = s_move.thread ? NK_UI_STR(SETTINGS_ONLINE_CHECK_WORKING)
@@ -4829,7 +4829,7 @@ static struct {
     SDL_AtomicInt stop, done;
     PlayerApp *copy;
     NkSyncAction choice;
-    int index;
+    int index, next; /* next: 1 + the game whose start waits while another check runs */
     Uint64 deadline;
 } s_sync;
 
@@ -4853,7 +4853,7 @@ static int SDLCALL sync_worker(void *unused) {
 static void sync_start(PlayerApp *app, int index, NkSyncAction choice) {
     if ((!s_sync.checking && !*app->settings.sync_folder) || app->launch_headless ||
         nk_platform_host_kind() == NK_HOST_ANDROID || s_sync.thread) return;
-    if (app->is_game_running) {
+    if (app->is_game_running || s_move.thread) {
         strcpy(app->sync_status, "Close the game and try again.");
         return;
     }
@@ -4905,6 +4905,10 @@ static void sync_poll(PlayerApp *app, SDL_Window *window, PlayerUiNk *ui) {
         }
         player_app_saves_copy_free(s_sync.copy);
         s_sync.thread = NULL;
+        /* That was another game's check: the one waiting to start gets its own in the time left. */
+        const int next = s_sync.next - 1;
+        s_sync.next = 0;
+        if (next >= 0 && s_sync.deadline && !sync_cancelled(NULL)) sync_start(app, next, NK_SYNC_SAME);
         player_ui_nk_request_present(ui);
     } else if (s_sync.deadline && SDL_GetTicks() >= s_sync.deadline) {
         if (s_sync.late) {
@@ -8340,7 +8344,9 @@ static PlayerLaunchJob *player_launch_job_start(PlayerApp *app, int game_index,
     snprintf(app->launch_pending_iso_path, sizeof(app->launch_pending_iso_path), "%s",
              job->work.game.iso_path);
     if (!app->launch_headless && *app->settings.sync_folder) {
+        const bool other = s_sync.thread && (s_sync.checking || s_sync.index != game_index);
         sync_start(app, game_index, NK_SYNC_SAME);
+        s_sync.next = other ? game_index + 1 : 0;
         if (s_sync.thread) s_sync.deadline = SDL_GetTicks() + SYNC_WAIT_MS;
     }
     if (launcher_audio_closed && !s_sync.deadline) {

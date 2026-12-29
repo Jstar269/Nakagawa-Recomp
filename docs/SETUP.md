@@ -379,7 +379,7 @@ or use a separate program. Anyone with access to it can read or change your save
 Sync is off until you pick a folder. **Sync now** checks the library. Play checks that game before and after
 it runs. Play waits up to four seconds for the folder, then uses this device's save. An invite link's **Play once**
 waits the same way, after you answer its question. Opening the link alone syncs nothing. Look here for the result or choose
-**Cancel** to stop between saves. **Turn off sync** leaves all copies in place. Android's picker gives access
+**Cancel** to stop between saves. **Turn off sync** works during a check too and leaves all copies in place. Android's picker gives access
 to documents without a lasting folder path, so the setting is hidden there.
 
 Only a game's own flat save folders on the shared stick take part. A first copy can go either way. After

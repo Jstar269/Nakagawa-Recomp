@@ -25584,7 +25584,8 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
 }
 
 bool player_sync_setting(PlayerApp *app, bool device, const char *value) {
-    if (app->sync_running) return false;
+    /* Turning it off works while a dead drive holds the worker, which has its own copy. */
+    if (app->sync_running && (device || *value)) return false;
     if (device) {
         if (!nk_sync_device(value)) return false;
         strcpy(app->settings.sync_device, value);

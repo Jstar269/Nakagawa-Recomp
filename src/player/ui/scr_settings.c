@@ -5222,7 +5222,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         } buttons[] = {
             {PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), PLAYER_UI_SETTINGS_BACK, true},
             {PLAYER_UI_ID_SYNC_PICK, NK_UI_STR(SYNC_PICK), PLAYER_UI_SETTINGS_SYNC_PICK, idle},
-            {PLAYER_UI_ID_SYNC_OFF, NK_UI_STR(SYNC_OFF), PLAYER_UI_SETTINGS_SYNC_OFF, on},
+            {PLAYER_UI_ID_SYNC_OFF, NK_UI_STR(SYNC_OFF), PLAYER_UI_SETTINGS_SYNC_OFF, show && *model->sync_folder},
             {PLAYER_UI_ID_SYNC_NOW, NK_UI_STR(SYNC_NOW), PLAYER_UI_SETTINGS_SYNC_NOW, on},
             {PLAYER_UI_ID_SYNC_HERE, choose && p->folder_pair ? NK_UI_STR(SYNC_FIRST) : NK_UI_STR(SYNC_HERE),
              PLAYER_UI_SETTINGS_SYNC_HERE, choose},
