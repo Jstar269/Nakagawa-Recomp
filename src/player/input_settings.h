@@ -286,6 +286,7 @@ typedef struct {
     /* The Controls page shows the mouse aiming settings in place of the keyboard keys
      * (#1791): input_settings_open_aim to input_settings_close_aim. */
     bool aim_open;
+    bool touch_open;
     /* It shows the second stick's buttons (#1791), opened from the controller buttons or, over
      * aim_open, from the mouse aiming settings. */
     bool second_stick_open;

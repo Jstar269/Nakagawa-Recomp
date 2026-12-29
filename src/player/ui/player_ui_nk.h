@@ -5,6 +5,7 @@
 #define PLAYER_UI_NK_H
 
 #include "../../ui/nk_ui.h"
+#include "../../core/nk_input_profile.h"
 #include "../../core/nk_title_manifest.h" /* NkRuntimePackageStatus, NkInboxCopy */
 #include "../../ui/nk_ui_input.h"  /* NkUiPromptAction: the Controls page's binding glyphs */
 #include "../../core/nk_nickname.h" /* the nickname editor's default and cap (#2197) */
@@ -1427,6 +1428,9 @@ typedef enum {
     PLAYER_UI_CONTROLLER_SECOND_PRESS_DOWN,
     PLAYER_UI_CONTROLLER_SECOND_PRESS_UP,
     PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD,
+    PLAYER_UI_CONTROLLER_LAYOUT_OPEN,
+    PLAYER_UI_CONTROLLER_LAYOUT_CHANGED,
+    PLAYER_UI_CONTROLLER_LAYOUT_DONE,
     PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM,     /* the pad button that selects in the menus (#2576) */
     /* Setting up a controller SDL has no layout for (#2576) */
     PLAYER_UI_CONTROLLER_SETUP_START,
@@ -1454,7 +1458,17 @@ typedef struct {
 } PlayerUiBindingGlyph;
 
 typedef struct {
+    int selected;
+    bool upright, resize, held, dragging;
+    float start_x, start_y;
+    NkTouchButton start;
+} PlayerUiTouchEditor;
+
+typedef struct {
     PlayerUiControllerPage page;
+    PlayerUiTouchEditor *editor;
+    NkTouchLayout *touch; /* both orientations of the mapping being edited */
+    float per_mm;
     bool keyboard;                  /* the mapping shows the keyboard keys, not the controller */
     /* Mapping: each PSP control's name and what it is bound to, in words */
     const char *names[PLAYER_UI_CONTROLLER_CONTROLS];
@@ -2062,6 +2076,8 @@ enum {
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_Y = 0x4635u,
     PLAYER_UI_ID_CONTROLLER_AIM_DONE = 0x4636u,
     PLAYER_UI_ID_CONTROLLER_TOUCH_PAD = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x34u),
+    PLAYER_UI_ID_CONTROLLER_LAYOUT = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x36u),
+    PLAYER_UI_ID_CONTROLLER_NEXT = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x37u),
     PLAYER_UI_ID_CONTROLLER_CONFIRM = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Au),
     PLAYER_UI_ID_CONTROLLER_SETUP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Bu),
     PLAYER_UI_ID_CONTROLLER_SETUP_SKIP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Cu),

@@ -1341,6 +1341,8 @@ static bool g_flow_setup_first;
 /* The Android touch pad button on the Controls page (#4239): -1 not offered (a desktop host),
    0 offered and Off, 1 offered and On. */
 static int g_flow_touch_pad = -1;
+static PlayerUiTouchEditor *g_editor;
+static NkTouchLayout g_layouts[2];
 /* FLOW_CONTROLLER_GAME while it edits the global mapping, the game keeping its own (#5648). */
 static bool g_flow_pad_global = false;
 
@@ -1477,6 +1479,8 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
 #endif
     pad.offer_touch_pad = touch_pad >= 0;
     pad.touch_pad_on = touch_pad == 1;
+    pad.editor = g_editor;
+    pad.touch = g_layouts;
     pad.confirm_east = g_flow_confirm_east;
     pad.setup_offer = g_flow_setup_offer;
     if (g_flow_setup_offer != NULL) pad.status = NK_UI_EN_ADAPTER_CONTROL_UNKNOWN_CONTROLLER;
@@ -9497,6 +9501,12 @@ static void test_controller_touch_pad(void) {
           "a desktop Controls page offers the touch pad button");
     for (int on = 0; on <= 1; ++on) {
         g_flow_touch_pad = on;
+        CHECK(flow_case_shows(FLOW_CONTROLLER_GAME, 960, 540, "LAYOUT"),
+              "Android Controls has no touch layout editor");
+        CHECK(controller_op_is(activate_flow_button(PLAYER_UI_ID_CONTROLLER_LAYOUT, FLOW_CONTROLLER_GAME),
+                               PLAYER_UI_CONTROLLER_LAYOUT_OPEN, 0u) &&
+              flow_focus_after_moves(FLOW_CONTROLLER_GAME, pad_id, right, 1u) ==
+                  PLAYER_UI_ID_CONTROLLER_LAYOUT, "Right from Touch pad opens Layout");
         CHECK(controller_op_is(activate_flow_button(pad_id, FLOW_CONTROLLER_GAME),
                                PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD, 0u),
               "the touch pad button does not return the op that flips it");
@@ -9594,6 +9604,71 @@ static void test_controller_touch_pad(void) {
     g_flow_text_size_pct = saved_text_size_pct;
     g_flow_touch_pad = -1;
     g_flow_pad_status = NULL;
+}
+
+/* Android launcher events (#6169). Keys and a D-pad both send Nav and Activate. */
+static PlayerUiAction layout_pointer(NkUi *ui, float x, float y, bool down) {
+    NkUiEvent pointer = {0};
+    pointer.type = NK_UI_EV_POINTER;
+    pointer.x = x;
+    pointer.y = y;
+    pointer.down = down;
+    nk_ui_push_event(ui, &pointer);
+    nk_ui_begin(ui, 0);
+    PlayerUiAction result = draw_controller_case(ui, FLOW_CONTROLLER_GAME);
+    CHECK(end_frame(ui) != NULL, "layout frame");
+    return result;
+}
+
+static void test_controller_layout(void) {
+    const NkUiId preview = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x400u);
+    const NkUiId left = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x420u);
+    const NkUiNavDir right[] = {NK_UI_DIR_RIGHT};
+    PlayerUiTouchEditor editor = {0};
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    NkUiRect pad = {0};
+    NkUi *ui = NULL;
+    g_editor = &editor;
+    g_flow_text_size_pct = 150;
+    CHECK(flow_case_fits(FLOW_CONTROLLER_GAME, 960, 540, NULL, 0), "layout at large text");
+    g_flow_text_size_pct = saved_text_size_pct;
+    CHECK(flow_focus_after_moves(FLOW_CONTROLLER_GAME, PLAYER_UI_ID_CONTROLLER_NEXT, right, 1) == left,
+          "Right reaches the move buttons");
+    (void)activate_flow_button(PLAYER_UI_ID_CONTROLLER_NEXT, FLOW_CONTROLLER_GAME);
+    CHECK(editor.selected == NK_TOUCH_ZONE_R, "Next selects R");
+    CHECK(controller_op_is(activate_flow_button(left, FLOW_CONTROLLER_GAME),
+                           PLAYER_UI_CONTROLLER_LAYOUT_CHANGED, 0), "move by one step");
+    (void)activate_flow_button(left + 5, FLOW_CONTROLLER_GAME);
+    NkTouchButton *r = &g_layouts[0].button[NK_TOUCH_ZONE_R];
+    CHECK(r->size == 105 && r->x < 900, "move and grow R");
+    (void)flow_case_layout(FLOW_CONTROLLER_GAME, 1280, 800, &ui);
+    CHECK(nk_ui_element_rect(ui, preview, &pad), "touch preview");
+    NkTouchButton *l = &g_layouts[0].button[NK_TOUCH_ZONE_L];
+    (void)layout_pointer(ui, pad.x + 20, pad.y + 20, true);
+    (void)layout_pointer(ui, pad.x + 20 + pad.w / 2, pad.y + 20 + pad.h / 2, true);
+    CHECK(!l->size, "a drag waits for release before saving");
+    CHECK(controller_op_is(layout_pointer(ui, pad.x + 20 + pad.w / 2, pad.y + 20 + pad.h / 2, false),
+                           PLAYER_UI_CONTROLLER_LAYOUT_CHANGED, 0) && l->x > 500 && l->y > 500,
+          "drag L to the middle");
+    NkUiRect drawn;
+    CHECK(nk_ui_element_rect(ui, nk_ui_child_id(NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x410u), 1u), &drawn) &&
+          fabsf(drawn.x - pad.x - pad.w / 2) < 2 && fabsf(drawn.y - pad.y - pad.h / 2) < 2,
+          "the preview draws L where the drag left it");
+    (void)activate_flow_button(NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x431u), FLOW_CONTROLLER_GAME);
+    float x = pad.x + pad.w * l->x / 1000, y = pad.y + pad.h * l->y / 1000;
+    (void)layout_pointer(ui, x, y, true);
+    (void)layout_pointer(ui, x, pad.y, false);
+    CHECK(l->size == NK_TOUCH_MAX_SIZE, "drag up to grow L to its limit");
+    nk_ui_destroy(ui);
+    (void)activate_flow_button(NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x430u), FLOW_CONTROLLER_GAME);
+    (void)activate_flow_button(left + 4, FLOW_CONTROLLER_GAME);
+    CHECK(g_layouts[1].button[0].size == 95 && l->size == 150, "upright has its own size");
+    CHECK(controller_op_is(activate_flow_button(PLAYER_UI_ID_CONTROLLER_RESET, FLOW_CONTROLLER_GAME),
+                           PLAYER_UI_CONTROLLER_LAYOUT_CHANGED, 0) &&
+          !g_layouts[1].button[0].size && l->size == 150, "only upright resets");
+    CHECK(controller_op_is(activate_flow_button(PLAYER_UI_ID_CONTROLLER_BACK, FLOW_CONTROLLER_GAME),
+                           PLAYER_UI_CONTROLLER_LAYOUT_DONE, 0), "Done returns to Controls");
+    g_editor = NULL;
 }
 
 /* The parts of a row of the Controls page as scr_controller.c numbers them: a row's name, and
@@ -29534,6 +29609,7 @@ int main(int argc, char **argv) {
     test_controller_confirm_button();
     test_controller_setup_page();
     test_controller_touch_pad();
+    test_controller_layout();
     test_controller_rows_read_whole();
     test_controller_long_binding_fits();
     test_controller_live_input_reads_whole();

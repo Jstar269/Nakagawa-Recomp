@@ -1462,6 +1462,10 @@ the stick's four keys (UP, DOWN, LEFT, RIGHT; I, K, J and L by default) as rows 
 pushes that axis to its edge in game, then the keys Nakagawa keeps. Under the card, beside BACK, MOUSE AIM: OFF or
 MOUSE AIM: ON says whether the mouse moves that stick too; the card has no room for it at the largest text size.
 
+On Android, LAYOUT beside TOUCH PAD opens a preview of the current mapping (#6169). NEXT BUTTON
+has focus. Drag a button or use the direction and size buttons. The two views keep separate
+positions and sizes. Reset clears the view shown. Done and Back return to LAYOUT.
+
 With CONTROLLER shown, the same row has MENU SELECT: BOTTOM or MENU SELECT: RIGHT (#2576). It
 chooses which of the pad's two buttons selects in the launcher and in the in-game menu; the other one goes back, here
 when held too. It is a setting of the launcher (`confirm_button` in `settings.json`, `south` or `east`, handed to a game

@@ -396,6 +396,8 @@ struct PlayerUiNk {
     char report_lines[PLAYER_UI_REPORT_LINES][112];
     char update_notice[96];
     char pad_bindings[PLAYER_UI_CONTROLLER_CONTROLS][128];
+    PlayerUiTouchEditor touch_editor;
+    float touch_per_mm;
     InputBindingGlyph pad_glyphs[PLAYER_UI_CONTROLLER_CONTROLS];
     char pad_scope[96];
     char pad_status[400];
@@ -2846,6 +2848,11 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     model.has_own = input_settings_has_title_mapping(input, player_app_selected_disc_id(app));
     model.offer_touch_pad = nk_platform_host_kind() == NK_HOST_ANDROID;
     model.touch_pad_on = !input->profile.touch_pad_off;
+    if (input->touch_open) {
+        model.editor = &player->touch_editor;
+        model.touch = app->input_settings.profile.touch;
+        model.per_mm = player->touch_per_mm / scale.density;
+    }
     model.confirm_east = app->settings.confirm_east;
     model.setup_offer = input->pad_setup_offer == INPUT_PAD_SETUP_OFFER_NEW
         ? NK_UI_STR(CONTROLLER_SETUP_THIS)
@@ -3418,6 +3425,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
 #define PLAYER_UI_CONTROLLER_SETUP_SCREEN 5u
 /* And the second stick's buttons (#1791). */
 #define PLAYER_UI_CONTROLLER_SECOND_SCREEN 6u
+#define PLAYER_UI_CONTROLLER_LAYOUT_SCREEN 7u
 typedef char player_ui_aim_screen_follows_the_calibration_steps[
     PLAYER_UI_CONTROLLER_AIM_SCREEN > (unsigned)CALIBRATION_STAGE_RESULT ? 1 : -1];
 
@@ -3446,6 +3454,7 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
                 ? PLAYER_UI_CONTROLLER_SETUP_SCREEN
                 : input_settings_is_calibrating(&app->input_settings)
                 ? (unsigned)input_settings_get_calibration_stage(&app->input_settings)
+                : app->input_settings.touch_open ? PLAYER_UI_CONTROLLER_LAYOUT_SCREEN
                 : input_settings_second_stick_is_open(&app->input_settings)
                     ? PLAYER_UI_CONTROLLER_SECOND_SCREEN
                 : input_settings_aim_is_open(&app->input_settings)
@@ -3568,8 +3577,15 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 const unsigned base = (unsigned)VIEW_CONTROLLER_SETTINGS * 64u + 1u;
                 bool aiming = stage == CALIBRATION_STAGE_INACTIVE &&
                               input_settings_aim_is_open(&app->input_settings);
+                if (app->input_settings.touch_open && screen != player->flow_screen) {
+                    memset(&player->touch_editor, 0, sizeof(player->touch_editor));
+                    player->touch_editor.upright = player->viewport.pixel_h > player->viewport.pixel_w;
+                }
                 focus = input_settings_pad_setup_active(&app->input_settings)
                         ? PLAYER_UI_ID_CONTROLLER_SETUP_CANCEL
+                    : app->input_settings.touch_open ? PLAYER_UI_ID_CONTROLLER_NEXT
+                    : player->flow_screen == screen + PLAYER_UI_CONTROLLER_LAYOUT_SCREEN
+                        ? PLAYER_UI_ID_CONTROLLER_LAYOUT
                     : stage == CALIBRATION_STAGE_REST ? PLAYER_UI_ID_CONTROLLER_CALIBRATION_CANCEL
                     : stage != CALIBRATION_STAGE_INACTIVE
                         ? PLAYER_UI_ID_CONTROLLER_CALIBRATION_PRIMARY
@@ -3588,6 +3604,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                         ? PLAYER_UI_ID_CONTROLLER_CALIBRATE
                         : PLAYER_UI_ID_CONTROLLER_BUTTON(0u);
                 returns = focus == PLAYER_UI_ID_CONTROLLER_AIM_OPEN ||
+                          focus == PLAYER_UI_ID_CONTROLLER_LAYOUT ||
                           focus == PLAYER_UI_ID_CONTROLLER_AIM_BUTTONS ||
                           focus == PLAYER_UI_ID_CONTROLLER_SECOND_OPEN ||
                           focus == PLAYER_UI_ID_CONTROLLER_CALIBRATE;
@@ -7968,6 +7985,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player->viewport.pixel_w = safe_px.x1 - safe_px.x0;
     player->viewport.pixel_h = safe_px.y1 - safe_px.y0;
     player->viewport.display_scale = display_scale;
+    player->touch_per_mm = nk_touch_per_mm(display_scale);
     {
         /* Prompts follow the last input device ("Match input"), and an Automatic
            accessibility setting follows the system's, read every frame so a
