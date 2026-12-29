@@ -23862,7 +23862,8 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     player_saves_test_fail_sync_dir(3u);
     assert(player_app_restore_saves(app, 0, good, "20261105-100950", kept, sizeof(kept), error,
                                     sizeof(error)) == PLAYER_SAVES_DONE);
-    assert(strstr(error, "could not be confirmed on the disk") != NULL);
+    assert(strcmp(error, "The drive didn't confirm that everything was saved. Keep the folder with your "
+                         "old saves for now.") == 0);
     assert(kept[0] != '\0' && nk_platform_dir_exists(kept));
     assert(saves_test_has_text(data_bin, "original bytes"));
     player_saves_test_fail_sync_dir(0u);

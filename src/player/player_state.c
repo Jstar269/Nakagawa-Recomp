@@ -19958,6 +19958,10 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
     return result;
 }
 
+/* A restore whose swap can't be confirmed is done, with the saves from before in a folder aside. */
+#define PLAYER_RESTORE_UNCONFIRMED_OWN \
+    "The drive didn't confirm that everything was saved. Keep the folder with your old saves for now."
+
 /* Why a restore or a removal stops when the saves it would replace or delete have no backup;
    `done` is "restored" or "removed". The caller saw saves there, so NOTHING means they went
    between that look and the backup (#4946). */
@@ -20174,9 +20178,9 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
        cannot be confirmed is still done (the saves are restored, and the old ones kept aside),
        and the user is told. */
     if (!player_saves_sync_dir(parent)) {
-        player_saves_error(error, error_size,
-                           "The change could not be confirmed on the disk%s.",
-                           had ? ", so keep the folder of your saves from before" : "");
+        player_saves_error(error, error_size, "%s",
+                           had ? PLAYER_RESTORE_UNCONFIRMED_OWN
+                               : "The change could not be confirmed on the disk.");
         player_dev_log_add(app, "saves", "restore of %s: folder sync failed", folder);
     } else if (had) player_swap_finish(marker);
     player_refused_save_settled(app, game->disc_id, NULL, NULL);
@@ -25020,8 +25024,6 @@ static bool player_restore_claim(PlayerApp *app, int game_index, const PlayerSti
     "Not restored, because another game uses them or they are shared: %s."
 #define PLAYER_RESTORE_UNCONFIRMED \
     "The change could not be confirmed on the disk, so keep the saves in Kept copies."
-#define PLAYER_RESTORE_UNCONFIRMED_OWN \
-    "The change could not be confirmed on the disk, so keep the folder of your saves from before."
 _Static_assert(sizeof(PLAYER_RESTORE_SKIPPED_FORMAT) + PLAYER_RESTORE_NAMES_MAX +
                sizeof(NK_UI_STR(ADAPTER_SAVES_RESTORE_PROGRAM_FORMAT)) + NK_MAX_PATH +
                sizeof(PLAYER_RESTORE_UNCONFIRMED_OWN) +
