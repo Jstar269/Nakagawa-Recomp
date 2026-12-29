@@ -998,7 +998,7 @@ native-core-tests: psmf-media-focused-selftest
 endif
 
 audio-selftest:
-	$(CC) $(CFLAGS) -Isrc/rt -DSR_AUDIO_SELFTEST \
+	$(CC) $(CFLAGS) $(LDFLAGS) -Isrc/rt -DSR_AUDIO_SELFTEST \
 		src/rt/audio_sdl3.c src/rt/perf.c -lSDL3 -lm \
 		-o $(BUILD_DIR)/audio_selftest$(EXE_EXT)
 	$(BUILD_DIR)/audio_selftest$(EXE_EXT)
@@ -1007,7 +1007,7 @@ audio-selftest:
 # sr_audio_resampler_* streaming converter. Uses $(CFLAGS) so RUNTIME_OPT (default -O0)
 # selects the optimisation level for both sides of a comparison.
 audio-resampler-bench:
-	$(CC) $(CFLAGS) -Isrc/rt -o $(BUILD_DIR)/audio_resampler_bench$(EXE_EXT) \
+	$(CC) $(CFLAGS) $(LDFLAGS) -Isrc/rt -o $(BUILD_DIR)/audio_resampler_bench$(EXE_EXT) \
 		tests/fixtures/audio_resampler_bench/audio_resampler_bench.c src/rt/audio_resample.c src/rt/perf.c -lm
 	$(BUILD_DIR)/audio_resampler_bench$(EXE_EXT)
 

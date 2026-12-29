@@ -54,7 +54,7 @@ title.json, which declares their modules runtime-placed.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 import hashlib
 import json
@@ -3356,7 +3356,8 @@ def hermetic_host_roots(workload: str) -> Iterator[tuple[dict[str, str], Path | 
         yield environment, fs_root
 
 
-def run(build_dir: Path, workload: str, negative: bool = False) -> int:
+def run(build_dir: Path, workload: str, negative: bool = False, *,
+        run_child: Callable[..., subprocess.CompletedProcess[str]] | None = None) -> int:
     plan = effective_plan(workload)
     stem = game_name_of(workload)
     # The runtime is spawned with cwd=ROOT, so every path handed to the child is
@@ -3423,7 +3424,7 @@ def run(build_dir: Path, workload: str, negative: bool = False) -> int:
             )
         else:
             command.append(f"--expect-u32=0x{plan.result_addr():08x}:0x{expected:08x}")
-        completed = subprocess.run(
+        completed = (run_child or subprocess.run)(
             command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=120
         )
     log_suffix = "" if not negative else ".negative"
