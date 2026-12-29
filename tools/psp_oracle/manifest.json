@@ -4718,6 +4718,7 @@
         "id": "PSP-VFPU-PREFIX-004",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 303: the prefix cells that PSP-VFPU-PREFIX-002 and -003 left open, vcmp under a prefix, and vsbz.s and vlgb.s over 32 words. No hardware run is cited.",
         "group": "cpu",
         "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
         "prx": "vfpu_prefix_rest.prx",
@@ -4797,7 +4798,7 @@
           "vmmov-t-e-n", "vmmov-t-e-s0", "vmmov-t-e-s1", "vmmov-t-e-t0", "vmmov-t-e-t1", "vmmov-t-e-d0", "vmmov-t-e-d1",
           "vmmov-t-e-m", "vfpu-prefix-rest-done"
         ],
-        "invariant": "What PSP-VFPU-PREFIX-002 and -003 left open: vcmp under vpfxs, vpfxt and vpfxd at every width and condition; a lane from outside the width at .s and .p, in vcmovf and under a negate; constants in T of vscl and vmscl with the scalar in rows 1 to 3; vrcp, vdiv, vqmul, vcrsp, vtfm4, vmmul, vmscl and vmmov written over an operand, with and without a prefix; vsbz.s and vlgb.s over 32 words. Nothing here has run on a PSP.",
+        "invariant": "What PSP-VFPU-PREFIX-002 and -003 left open: vcmp under vpfxs, vpfxt and vpfxd at every width and condition; a lane from outside the width at .s and .p, in vcmovf and under a negate; constants in T of vscl and vmscl with the scalar in rows 1 to 3; vrcp, vdiv, vqmul, vcrsp, vtfm4, vmmul, vmscl and vmmov written over an operand, with and without a prefix; vsbz.s and vlgb.s over 32 words.",
         "issues": [
           326
         ],
