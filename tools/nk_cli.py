@@ -3914,15 +3914,19 @@ def _planner_package_args(enhancement_package_path: Path | None, code_hook_packa
     return args
 
 
+def _refuse_other_revision(package_id: str, needed: str, disc_version: str | None) -> NoReturn:
+    """The refusal's name goes into the log, the plain words to the player."""
+    print(f"Ace package refused (other_revision): {package_id} needs disc version "
+          f"{needed}, got {disc_version or 'unknown'}.", file=sys.stderr)
+    yours = f"Your disc is version {disc_version}." if disc_version else "Your disc doesn't name its version."
+    raise PackageBuildError(f"This Ace package is for version {needed} of the game. {yours}")
+
+
 def _check_hook_revision(package: Mapping[str, Any], disc_version: str | None) -> None:
     if (package["category"] == "guest_memory_code_hook"
             and (package.get("sites") or "ace_parts" in package)
             and package["game_version"] != disc_version):
-        print(f"Ace package refused (other_revision): {package['id']} needs disc version "
-              f"{package['game_version']}, got {disc_version or 'unknown'}.", file=sys.stderr)
-        yours = f"Your disc is version {disc_version}." if disc_version else "Your disc doesn't name its version."
-        raise PackageBuildError(
-            f"This Ace package is for version {package['game_version']} of the game. {yours}")
+        _refuse_other_revision(package["id"], package["game_version"], disc_version)
 
 
 def _select_code_hook_package(
@@ -4049,8 +4053,7 @@ def _check_published_package_disc(package: Mapping[str, Any], sfo_disc_id: str |
         refuse("other_disc", f"the package is for {package['disc_id']}, this disc is {sfo_disc_id.upper()} "
                              "(another region or another game)")
     if disc_version != package["disc_version"]:
-        refuse("other_revision", f"the package is for {package['disc_id']} version {package['disc_version']}, "
-                                 f"this disc is version {disc_version}")
+        _refuse_other_revision(package["id"], package["disc_version"], disc_version)
     if executable_sha256 != package["executable_sha256"]:
         refuse("modified_executable", f"the disc ID and version match, but the executable's SHA-256 "
                                       f"{executable_sha256} is not {package['executable_sha256']} "

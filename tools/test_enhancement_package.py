@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import contextlib
+import functools
 import copy
 import decimal
 import difflib
@@ -4690,7 +4691,6 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
     def test_published_package_refuses_another_disc_revision_or_image_by_name(self) -> None:
         cases = {
             "other_disc": dict(sfo_disc_id="ULES99999", disc_version="1.01"),
-            "other_revision": dict(sfo_disc_id=self.DISC, disc_version="1.00"),
             "modified_executable": dict(sfo_disc_id=self.DISC, disc_version="1.01", executable_sha256="cd" * 32),
         }
         for code, kwargs in cases.items():
@@ -4698,9 +4698,20 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
                 with self.assertRaisesRegex(self.nk_cli.PackageBuildError, rf"refused \({code}\)") as ctx:
                     self._select_published(**kwargs)
                 self.assertIn("Nothing was built", str(ctx.exception))
+        self._assert_other_revision(lambda: self._select_published(self.DISC, "1.00"), "synth.timing.60hz", "1.01", "1.00")
         # The disc is named before the title: another region's disc is other_disc, not a title mismatch.
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, r"refused \(other_disc\)"):
             self._select_published("ULES99999", "1.01", target_title_id="other-title")
+
+    def _assert_other_revision(self, select: Callable[[], Any], package_id: str, needed: str, version: str | None) -> None:
+        """The player reads one plain sentence. The refusal's name and the package's id are in the log."""
+        yours = f"Your disc is version {version}." if version else "Your disc doesn't name its version."
+        log = StringIO()
+        with contextlib.redirect_stderr(log), self.assertRaises(self.nk_cli.PackageBuildError) as refused:
+            select()
+        self.assertEqual(str(refused.exception), f"This Ace package is for version {needed} of the game. {yours}")
+        self.assertEqual(log.getvalue(), f"Ace package refused (other_revision): {package_id} needs disc version "
+                                         f"{needed}, got {version or 'unknown'}.\n")
 
     def _select_shipped(self) -> Any:
         return self.nk_cli._select_enhancement_package(
@@ -4769,14 +4780,10 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         selected, target = select("2.00")
         self.assertEqual(selected, shipped.resolve())
         self.assertEqual(target, self.root / "packages" / "UCUS98744-enhanced-lbp.timing.native_60hz")
-        for code, kwargs in {
-            "other_revision": dict(disc_version="1.00"),
-            "modified_executable": dict(disc_version="2.00", executable_sha256="cd" * 32),
-        }.items():
-            with self.subTest(code):
-                with self.assertRaisesRegex(self.nk_cli.PackageBuildError, rf"refused \({code}\)") as ctx:
-                    select(**kwargs)
-                self.assertIn("Nothing was built", str(ctx.exception))
+        self._assert_other_revision(lambda: select("1.00"), package["id"], "2.00", "1.00")
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, r"refused \(modified_executable\)") as ctx:
+            select("2.00", executable_sha256="cd" * 32)
+        self.assertIn("Nothing was built", str(ctx.exception))
         with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "requires an enhancement package"):
             select("2.00", disc_id="UCES99999")
 
@@ -4834,12 +4841,9 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
 
     def test_ace_hook_needs_the_disc_revision(self) -> None:
         hook = self._hook_pkg("hook.json")
-        for version, yours in ((None, "Your disc doesn't name its version."), ("1.01", "Your disc is version 1.01.")):
-            log = StringIO()
-            with contextlib.redirect_stderr(log), self.assertRaises(self.nk_cli.PackageBuildError) as refused:
-                self._select_hook(hook, disc_version=version)
-            self.assertEqual(str(refused.exception), f"This Ace package is for version 1.00 of the game. {yours}")
-            self.assertIn("(other_revision): synth.widen.clip needs disc version 1.00", log.getvalue())
+        for version in (None, "1.01"):
+            self._assert_other_revision(functools.partial(self._select_hook, hook, disc_version=version),
+                                        "synth.widen.clip", "1.00", version)
         with contextlib.redirect_stderr(StringIO()), \
                 self.assertRaisesRegex(self.nk_cli.PackageBuildError, "This Ace package is for version"):
             self._select(hook)
@@ -11396,7 +11400,8 @@ class TestAcePartsSoftShadows(_AcePartsFixture):
                 self.assertEqual(selected, path.resolve())
 
             select("1.00")
-            with self.assertRaisesRegex(nk_cli.PackageBuildError, "other_revision"):   # a published package's own words
+            with contextlib.redirect_stderr(StringIO()), \
+                    self.assertRaisesRegex(nk_cli.PackageBuildError, "for version 1.00 of the game"):
                 select("1.01")
             # A private package has no disc_version. Its game_version is as exact without culling sites.
             path.write_text(json.dumps(self._stock_rate(load=False)), encoding="utf-8")
