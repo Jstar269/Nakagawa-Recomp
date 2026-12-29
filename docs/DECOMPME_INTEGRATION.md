@@ -113,9 +113,10 @@ selected function, and its cost grows linearly with the image's instruction coun
 small modules export in seconds, and a 2 MiB synthetic executable takes under a
 minute end to end. The function view is a projection, **not** a standalone
 canonical report accepted by `canonical_cfg_gate`. Ownership conflicts are retained
-as observations, not repaired or promoted into execution authority. This is a
-bounded step toward issue #305; typed dataflow, imported annotations, and pseudocode
-recovery remain future work. CFG output inherits the input's privacy boundary.
+as observations, not repaired or promoted into execution authority. For register
+and memory effects, annotations and advisory pseudocode, build the
+[module IR](GHIDRA_WORKFLOW.md#3-build-the-analysis-ir) from codegen's CFG report.
+CFG output inherits the input's privacy boundary.
 
 Local verification stays canonical: when a scratch reaches 100%, recompile the
 matched source with the identified PSP compiler locally and byte-compare against the
