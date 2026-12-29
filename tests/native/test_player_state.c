@@ -22910,6 +22910,7 @@ static void saves_test_file_goes(void) {
 }
 
 static bool stick_test_zip_text(const char *zip_path, const char *name, const char *text);
+static bool stick_test_zip_comment_is(const char *zip_path, const char *text);
 
 /* Only once: the second try finds nothing changed. */
 static void saves_test_file_deleted(void) {
@@ -24750,6 +24751,7 @@ static void test_saves_beside_a_big_install(void) {
     assert(player_app_back_up_saves(app, 0, "20261223-110000", PLAYER_SAVE_BACKUP_MANUAL, small,
                                     sizeof(small), error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(error[0] == '\0' && stick_test_zip_text(small, installed, "small install"));
+    assert(stick_test_zip_comment_is(small, ""));
 
     stick_test_big_file(s.paths.stick, installed);
     snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_SAVES_LEFT_OUT_FORMAT),
@@ -24762,6 +24764,7 @@ static void test_saves_beside_a_big_install(void) {
     assert(stick_test_zip_text(backup, save, "own old"));
     assert(stick_test_zip_text(backup, addon, "small add-on"));
     assert(stick_test_zip_count(backup, "PSP/GAME/SVG05625INST") == 0u);
+    assert(stick_test_zip_comment_is(backup, "nakagawa-units\n"));   /* it says that it isn't all */
 
     /* Restore puts the save back and leaves the install where it is. */
     stick_test_file(s.paths.stick, save, "changed");
@@ -36475,6 +36478,33 @@ static void test_homebrew_saves_that_came_with_the_program(void) {
         }
     }
 }
+
+#if !defined(__APPLE__)
+/* A save is on the stick under another form of its name, an e with an accent as two characters, as another
+   system can write it. Nothing tells whether it is the save in the backup, so Restore changes nothing: a
+   second save beside it would be one too many for the game. */
+static void test_restore_of_a_save_name_in_another_form(void) {
+    static const char one[] = "PSP/SAVEDATA/SVN05625\xc3\xa9", other[] = "PSP/SAVEDATA/SVN05625e\xcc\x81";
+    StickFixture s;
+    char backup[NK_MAX_PATH], kept[NK_MAX_PATH], error[NK_MAX_PATH * 2 + 512], file[96];
+    char from[NK_MAX_PATH * 3], to[NK_MAX_PATH * 3];
+    printf("[PLAYER_STATE_TEST] Subtest: a save name in another form\n");
+    stick_fixture_make(&s, "SVN05625");
+    snprintf(file, sizeof(file), "%s/DATA.BIN", one);
+    stick_test_file(s.paths.stick, file, "in the backup");
+    assert(player_app_back_up_saves(s.app, 0, "20261229-130000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_zip_text(backup, file, "in the backup"));
+    stick_test_path(from, sizeof(from), s.paths.stick, one);
+    stick_test_path(to, sizeof(to), s.paths.stick, other);
+    assert(nk_rename_utf8(from, to) == 0);
+    assert(player_app_restore_saves(s.app, 0, backup, "20261229-130100", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "couldn't tell whether ") && strstr(error, " Nothing was restored."));
+    assert(nk_platform_path_missing(from) && nk_platform_dir_exists(to) && kept[0] == '\0');
+    stick_fixture_free(&s);
+}
+#endif
 
 /* A library entry for the image at `relative` below `data`, with its size; the image is written for
    `image_id` when that is given. */
@@ -59926,6 +59956,9 @@ static int run_player_state_test(int argc, char **argv) {
     test_homebrew_backup_holds_what_the_program_wrote();
     test_homebrew_backup_in_its_own_folder();
     test_homebrew_saves_that_came_with_the_program();
+#if !defined(__APPLE__)
+    test_restore_of_a_save_name_in_another_form();
+#endif
     test_moved_copy_finds_its_discs();
     test_saves_two_games_use_and_unrecorded_ones();
 #if defined(NK_SAVES_TEST_SEAMS)
