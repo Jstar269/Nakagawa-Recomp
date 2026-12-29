@@ -661,6 +661,23 @@ static inline GeSpriteStep ge_sprite_step(const GeState *g, const GeVtx *a, cons
     return (GeSpriteStep){step, bias};
 }
 
+/* PSP-GE-EXACT-008 (#6088). A through-mode triangle that forms half a 2D picture
+ * can use the same planes as transform mode. ge_tri_grid starts at the left end
+ * of its horizontal edge and ge_uvq cuts each step towards zero. */
+static inline int ge_picture_triangle(const GeState *g, const GeVtx *a, const GeVtx *b, const GeVtx *c) {
+    if ((g->tex_filter & 0x101u) || ge_tex_mip_active(g) || ge_region_start(g)) return 0;
+    const GeVtx *v[] = { a, b, c };
+    int horizontal = 0, vertical = 0;
+    for (int i = 0; i < 3; i++) {
+        const GeVtx *p = v[i], *q = v[(i + 1) % 3];
+        if (p->rw != 1.0f || p->x != floorf(p->x) || p->y != floorf(p->y) ||
+            p->u != floorf(p->u) || p->v != floorf(p->v)) return 0;
+        if (p->y == q->y && p->v == q->v && p->u != q->u) horizontal = 1;
+        if (p->x == q->x && p->u == q->u && p->v != q->v) vertical = 1;
+    }
+    return horizontal && vertical;
+}
+
 /* ---- Which pixels a line segment draws (#3340) ----
  * A segment draws pixel (x, y) exactly when it leaves the pixel's diamond
  * |X - (x + 0.5)| + |Y - (y + 0.5)| < 1/2 before its end: the exit point lies on the segment, past
