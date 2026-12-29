@@ -1091,6 +1091,17 @@ class TestSyntheticEndToEnd(unittest.TestCase):
         self.assertIn(f"prx.tag.0x{SYNTH_TAG:08X}", combined)
         self.assertIn("this executable needs key entry", combined)
 
+    def test_a_broken_keyfile_is_refused_by_its_registered_name(self):
+        """#5059: the first word is the code that docs/FAILURE_CODES.md explains."""
+        src, keyfile, dst = self.tmp / "EBOOT_badkeys.BIN", self.tmp / "broken.json", self.tmp / "badkeys.out"
+        src.write_bytes(self._seal(self.elf, compressed=False)[0])
+        keyfile.write_text("{", encoding="utf-8")
+        out = run_bounded([str(self.exe), "decrypt", "--key-file", str(keyfile), "--in", str(src), "--out", str(dst)],
+                          capture_output=True, text=True)
+        self.assertEqual(out.returncode, 6, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.split()[0], "KEY_FILE_INVALID")
+        self.assertFalse(dst.exists())
+
     def test_incomplete_keyfile_names_the_missing_entry(self):
         container, entries, _ = self._seal(self.elf, compressed=False)
         partial = {f"prx.tag.0x{SYNTH_TAG:08X}":
