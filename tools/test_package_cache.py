@@ -3392,7 +3392,8 @@ class PackageCacheTests(unittest.TestCase):
         lstat = Path.lstat
 
         def marked(checked: Path) -> Any:
-            if checked == path:
+            # MSYS2's Python writes a resolved path with other separators.
+            if os.path.normpath(checked) == os.path.normpath(path):
                 return types.SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=JUNCTION_TAG)
             return lstat(checked)
 
@@ -3433,7 +3434,7 @@ class PackageCacheTests(unittest.TestCase):
                 # What cleanup cannot see is not read or written either, so it cannot grow.
                 self.assertFalse(objects.fetch(key, self.root / "b.o"))
                 self.assertFalse(objects.store("11" + "2" * 62, source))
-            self.assertEqual(objects.entries(), [objects.path_for(key)])
+            self.assertEqual([path.resolve() for path in objects.entries()], [objects.path_for(key).resolve()])
 
     def test_an_object_cache_moved_to_another_drive_keeps_its_limit(self) -> None:
         """The user may link the cache's own folder: reads, writes and cleanup all go through."""
@@ -3530,18 +3531,32 @@ class PackageCacheTests(unittest.TestCase):
             with self.subTest(link=link.__name__), link(folder), self.assertRaises(nk_cli.PackageBuildError):
                 nk_cli._android_sdl3_from_apk(apk, self.root)
 
-    def test_source_digest_skips_linked_folders(self) -> None:
+    def test_source_digest_follows_a_linked_source_folder_and_no_link_below(self) -> None:
+        """Make compiles through a linked src, src/rt or mk, so a changed file there makes a new package."""
         for link in (self._junction_mark, self._real_link):
             root = self.root / link.__name__
             self._digest_tree(root)
-            for relative in ("mk", "src/rt", "src", "src/rt/sub", "assets/vfpu"):
+            for relative, name, counts in (
+                ("mk", "extra.mk", True), ("src/rt", "extra.h", True), ("src", "rt/other.h", True),
+                ("third_party", "stb/extra.h", True), ("assets", "vfpu/extra.bin", True),
+                ("src/rt/sub", "extra.h", False), ("assets/vfpu", "more.bin", False),
+            ):
                 folder = root / relative
-                folder.mkdir(parents=True, exist_ok=True)
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                plain = package_cache.source_tree_digest(root)
                 with self.subTest(folder=folder), link(folder):
-                    before = package_cache.source_tree_digest(root)
-                    name = {"mk": "extra.mk", "src": "rt/other.h"}.get(relative, "extra.h")
-                    (folder / name).write_bytes(b"outside")
-                    self.assertEqual(package_cache.source_tree_digest(root), before)
+                    linked = package_cache.source_tree_digest(root)
+                    if counts:
+                        self.assertEqual(linked, plain, "the same files behind a link")
+                    (folder / name).write_bytes(b"changed")
+                    self.assertEqual(package_cache.source_tree_digest(root) != linked, counts)
+
+    def test_a_file_where_a_folder_belongs_makes_the_package_invalid(self) -> None:
+        package, _ = self._completed_package("damaged")
+        (package / "assets").rename(self.root / "moved-assets")
+        (package / "assets").write_bytes(b"a file")
+        self.assertFalse(package_cache.is_link(package / "assets" / "nested.bin"))
+        self.assertFalse(package_cache.validate_package_cache(package)[0])
 
     def test_title_identity_is_not_written_into_a_linked_folder(self) -> None:
         for link in (self._junction_mark, self._real_link):

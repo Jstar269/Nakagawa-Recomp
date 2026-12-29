@@ -856,7 +856,7 @@ def is_link(path: Path) -> bool:
     """Whether path is a symlink or a junction, which Path.is_symlink() does not report."""
     try:
         return is_link_entry(path.lstat())
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):  # the second: a file where a folder belongs
         return False
 
 
@@ -869,12 +869,16 @@ def has_link(root: Path, path: Path) -> bool:
     return False
 
 
-def tree_entries(root: Path, *, link_error: ValueError | None = None) -> Iterator[Path]:
-    """Skip links or refuse the tree before descending into a linked folder."""
+def tree_entries(root: Path, *, link_error: ValueError | None = None,
+                 follow_root: bool = False) -> Iterator[Path]:
+    """Skip links or refuse the tree before descending into a linked folder.
+
+    With follow_root, root itself may be a link.
+    """
     pending = [root]
     while pending:
         path = pending.pop()
-        if is_link(path):
+        if is_link(path) and not (follow_root and path == root):
             if link_error is not None:
                 raise link_error
             continue
@@ -1113,24 +1117,20 @@ def source_tree_digest(
 ) -> str:
     root = Path(repository_root).resolve(strict=False)
     entries: list[tuple[str, Path]] = []
+    # A checkout may keep src, src/rt or mk behind a link. Make compiles through it, so its files count.
+    # Links below a listed folder, and assets/vfpu as a link, don't. The launcher's own digest
+    # (package_runtime_source_digest in src/core/nk_title_manifest.c) follows the same rules.
     for pattern in RUNTIME_BUILD_RULE_GLOBS:
-        if has_link(root, (root / pattern).parent):
-            continue
         for rule in sorted(root.glob(pattern)):
             if rule.is_file() and not rule.is_symlink():
                 entries.append((rule.relative_to(root).as_posix(), rule))
     for directory in directories:
-        base = root / directory
-        if has_link(root, base.parent):
-            continue
-        for path in tree_entries(base):
+        for path in tree_entries(root / directory, follow_root=True):
             if path.is_file() and path.suffix.lower() in RUNTIME_SOURCE_SUFFIXES:
                 entries.append((path.relative_to(root).as_posix(), path))
-    assets_root = root / "assets" / "vfpu"
-    if not is_link(assets_root.parent):
-        for path in tree_entries(assets_root):
-            if path.is_file():
-                entries.append((path.relative_to(root).as_posix(), path))
+    for path in tree_entries(root / "assets" / "vfpu"):
+        if path.is_file():
+            entries.append((path.relative_to(root).as_posix(), path))
     digest = hashlib.sha256()
     for relative, path in sorted(entries):
         digest.update(relative.encode("utf-8"))
