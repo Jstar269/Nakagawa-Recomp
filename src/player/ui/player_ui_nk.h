@@ -2441,6 +2441,7 @@ typedef struct {
     size_t total;               /* backups found */
     size_t listed;              /* the newest of them listed, which the pages reach;
                                    0 lists all of total */
+    bool backups_unread;        /* there may be backups that were not found: never "no backups" */
     PlayerUiSavesAsk ask;
     size_t ask_row;             /* the row Restore asks about, on this page */
     const char *ask_name;       /* the save Add a save would replace, or Set aside would move */

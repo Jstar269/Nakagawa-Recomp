@@ -893,6 +893,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_OLDER_SAVE_MESSAGE_FORMAT "This game has a save from the older Nakagawa, saved on %s. To use it, open the game's Saves page and bring it in before you play."
 #define NK_UI_EN_REMOVE_SAVES_OPEN_FOLDER "Open save folder"
 #define NK_UI_EN_REMOVE_SAVES_NO_BACKUPS "No backups yet"
+#define NK_UI_EN_REMOVE_SAVES_BACKUPS_UNREAD "Couldn't read all of this game's backups."
 #define NK_UI_EN_REMOVE_SAVES_BACKUPS_PAGE_FORMAT "Backups %lu-%lu of %lu, newest first"
 #define NK_UI_EN_REMOVE_SAVES_BACKUPS_LIMIT_FORMAT "; the newest %lu are listed"
 #define NK_UI_EN_REMOVE_SAVES_BACKUPS_COUNT_FORMAT "Backups: %lu"

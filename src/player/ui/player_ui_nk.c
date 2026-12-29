@@ -484,6 +484,7 @@ struct PlayerUiNk {
     PlayerSaveBackup saves_list[PLAYER_UI_SAVES_LIST_CAP];
     size_t saves_list_count;
     size_t saves_total;
+    bool saves_backups_unread;
     size_t saves_first;
     PlayerUiSavesRow saves_rows[PLAYER_UI_SAVES_ROW_CAP];
     char saves_when[PLAYER_UI_SAVES_ROW_CAP][32];
@@ -4352,6 +4353,7 @@ static void player_ui_saves_fill(PlayerUiNk *player, const PlayerSavesPage *page
     memcpy(player->saves_list, page->backups, sizeof(player->saves_list));
     player->saves_list_count = page->backup_count;
     player->saves_total = page->backup_total;
+    player->saves_backups_unread = page->backups_unread;
     player_ui_saves_rows_fill(player);
 }
 
@@ -4385,6 +4387,7 @@ static void player_ui_saves_list_forget(PlayerUiNk *player) {
     player->saves_kept_count = player->saves_kept_more = 0u;
     player->saves_refused_count = player->saves_refused_more = 0u;
     player->saves_list_count = player->saves_total = 0u;
+    player->saves_backups_unread = false;
 }
 
 static NkUiId player_ui_saves_initial_focus(const PlayerUiNk *player) {
@@ -9472,6 +9475,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.first_row = player->saves_first;
             model.total = player->saves_total;
             model.listed = player->saves_list_count;
+            model.backups_unread = player->saves_backups_unread;
             model.ask = player->saves_ask;
             model.now_s = player_ui_nk_now_s(player);
             if (player_ui_saves_working(player, app)) {

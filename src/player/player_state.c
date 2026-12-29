@@ -19957,14 +19957,17 @@ static bool player_saves_list_one(const char *name, void *ctx) {
     return true;
 }
 
-size_t player_app_list_save_backups(const PlayerApp *app, int game_index, PlayerSaveBackup *out,
-                                    size_t cap, size_t *out_total) {
+/* player_app_list_save_backups. *unread: the folder is there and could not be listed whole, so there
+   may be backups that were not found (#6241). */
+static size_t player_saves_list_backups(const PlayerApp *app, int game_index, PlayerSaveBackup *out,
+                                        size_t cap, size_t *out_total, bool *unread) {
     char folder[NK_MAX_PATH];
     PlayerSavesListing list;
-    if (out_total) *out_total = 0;
+    *out_total = 0;
+    *unread = false;
     if (!app || game_index < 0 || game_index >= app->game_count ||
         !player_app_save_backup_folder(&app->games[game_index], folder, sizeof(folder)) ||
-        !nk_platform_dir_exists(folder)) {
+        nk_platform_path_missing(folder)) {
         return 0;
     }
     memset(&list, 0, sizeof(list));
@@ -19973,9 +19976,18 @@ size_t player_app_list_save_backups(const PlayerApp *app, int game_index, Player
     list.folder = folder;
     list.out = out;
     list.cap = out ? cap : 0;
-    (void)nk_platform_list_files(folder, player_saves_list_one, &list);
-    if (out_total) *out_total = list.total;
+    *unread = !nk_platform_list_files(folder, player_saves_list_one, &list);
+    *out_total = list.total;
     return list.count;
+}
+
+size_t player_app_list_save_backups(const PlayerApp *app, int game_index, PlayerSaveBackup *out,
+                                    size_t cap, size_t *out_total) {
+    size_t total;
+    bool unread;
+    const size_t count = player_saves_list_backups(app, game_index, out, cap, &total, &unread);
+    if (out_total) *out_total = total;
+    return count;
 }
 
 /* Whether the folder may hold anything: true unless it lists whole with nothing in it.
@@ -26792,8 +26804,8 @@ void player_saves_page_run(PlayerSavesPage *page) {
                 app, index, page->refused, PLAYER_SAVES_PAGE_LINES, &page->refused_total);
     }
     if (player_saves_go_on(app, 0u))
-        page->backup_count = player_app_list_save_backups(
-            app, index, page->backups, PLAYER_SAVES_PAGE_BACKUPS, &page->backup_total);
+        page->backup_count = player_saves_list_backups(app, index, page->backups, PLAYER_SAVES_PAGE_BACKUPS,
+                                                       &page->backup_total, &page->backups_unread);
     (void)player_saves_go_on(app, 0u);
     app->saves_watch = NULL;
 }

@@ -3374,6 +3374,7 @@ typedef struct {
     size_t refused_count, refused_total;
     PlayerSaveBackup backups[PLAYER_SAVES_PAGE_BACKUPS];
     size_t backup_count, backup_total;
+    bool backups_unread;                  /* their folder was not listed whole: there may be more */
 } PlayerSavesPage;
 /* False while a game starts, and without the memory for the copy. */
 bool player_app_saves_page_begin(PlayerApp *app, int game_index, PlayerSavesPage *page);

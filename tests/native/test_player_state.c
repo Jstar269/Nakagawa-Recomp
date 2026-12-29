@@ -27676,7 +27676,16 @@ static void test_saves_page_list(void) {
         for (size_t i = 0u; i < listed; ++i)
             assert(!strcmp(page->units[i].path, units[i].path) && page->units[i].bytes == units[i].bytes);
         assert(page->backup_count == PAGE_MANY + 1u && page->backup_total == PAGE_MANY + 1u &&
-               !strcmp(page->backups[0].path, backup.path));
+               !page->backups_unread && !strcmp(page->backups[0].path, backup.path));
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        /* #6241: the listing of the backups breaks off after the first one. */
+        nk_platform_test_break_listing("save-backups");
+        assert(player_app_saves_page_begin(app, 0, page));
+        player_saves_page_run(page);
+        nk_platform_test_break_listing(NULL);
+        assert(player_app_saves_page_finish(app, page, "SVO06100") && page->backups_unread &&
+               page->backup_count == 1u && page->backup_total == 1u);
+#endif
         if (on_stick) assert(page->summary.place == PLAYER_SAVES_SHARED_STICK && listed > 0u);
         else assert(player_app_measure_saves(s.f.saves, &bytes) && bytes > 0u &&
                     page->old_bytes == bytes && !page->old_part_unread);
@@ -27747,10 +27756,19 @@ static void test_saves_page_list(void) {
         app->launch_pending = true;
         assert(!player_app_saves_page_begin(app, 0, page) && !page->app);
         app->launch_pending = false;
-        free(page);
         char titles[NK_MAX_PATH * 2];
         stick_test_path(titles, sizeof(titles), s.f.data_root, "titles");
         (void)nk_platform_remove_tree(titles, NULL);
+        /* No folder is no backups. Something there that can't be listed is not. */
+        for (int there = 0; there < 2; ++there) {
+            if (there) stick_test_file(titles, "SVO06100/save-backups", "not a folder");
+            assert(player_app_saves_page_begin(app, 0, page));
+            player_saves_page_run(page);
+            assert(player_app_saves_page_finish(app, page, "SVO06100") && page->backup_total == 0u &&
+                   page->backups_unread == (there != 0));
+        }
+        (void)nk_platform_remove_tree(titles, NULL);
+        free(page);
         if (on_stick) {
             stick_fixture_free(&s);
         } else {

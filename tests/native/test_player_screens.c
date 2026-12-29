@@ -23778,6 +23778,19 @@ static void test_saves_dialog(void) {
         CHECK((saves_op(action) == PLAYER_UI_SAVES_BACK_UP) == (can_back_up != 0),
               "Back up saves is on for a save folder that was read in part");
     }
+    /* #6241: so are backups. Those that were found stay in the list. */
+    for (size_t found = 0u; found < 2u; ++found) {
+        PlayerUiSavesModel unread = saves;
+        unread.backups_unread = true;
+        unread.total = unread.row_count = found;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &unread);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_BACKUPS_UNREAD) && strstr(dump, "NO BACKUPS YET") == NULL &&
+                  (strstr(dump, "BACKUPS 1-1 OF 1") != NULL) == (found == 1u),
+              "backups that could not all be read are not called missing");
+    }
     check_saves_folder(ui, saves);
     nk_ui_destroy(ui);
 }
