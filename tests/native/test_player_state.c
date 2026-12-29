@@ -5856,7 +5856,9 @@ static void test_disc_check_after_add(void) {
     assert(nk_disc_verify_image(item.iso_path, data_root, NULL, item.disc_id,
                                 verified_elsewhere, NULL, &check));
     assert(check.tier == NK_DISC_TIER_UNKNOWN);
+    app->library.entries[0].iso_size_bytes = 1u;  /* the file has changed since it was added */
     player_app_disc_check_finish(app, &check);
+    assert(app->library.entries[0].iso_size_bytes == sizeof(image));
     assert(!app->disc_check.running && app->disc_check.count == 0);
     assert(!player_app_disc_check_line(app, line, sizeof(line), &offers_cancel));
     assert(app->game_count == 1 && app->games[0].content_sha1[0] != '\0' &&
