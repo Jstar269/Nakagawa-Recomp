@@ -2719,6 +2719,14 @@ static int synthetic_event_close(FILE *events) {
     return events == stderr ? fflush(stderr) : fclose(events);
 }
 
+/* Keep each variable on one line, even when its value contains a line break. */
+static bool write_launch_env_line(FILE *env, const char *line) {
+    for (; *line; line++) {
+        if (fputc(*line == '\r' || *line == '\n' ? ' ' : *line, env) == EOF) return false;
+    }
+    return fputc('\n', env) != EOF;
+}
+
 /* Fake-runtime child mode for the repeat-launch subtest (#511): spawned by
  * nk_launch_start as `--image <path> ...`. Observes the save root the session
  * handed over (SR_MEMSTICK), reports what it saw BEFORE writing, then leaves
@@ -2741,24 +2749,24 @@ static int repeat_launch_child_mode(void) {
     if (env_path && *env_path) {
         FILE *env = nk_fopen_utf8(env_path, "wb");
         if (!env) return 9;
+        bool written;
 #if defined(_WIN32) || defined(_WIN64)
         LPWCH all = GetEnvironmentStringsW();
-        for (LPWCH one = all; one && *one; one += wcslen(one) + 1u) {
-            char line[4096];
-            if (WideCharToMultiByte(CP_UTF8, 0, one, -1, line, (int)sizeof(line), NULL, NULL) > 0) {
-                fprintf(env, "%s\n", line);
-            }
+        written = all != NULL;
+        for (LPWCH one = all; written && *one; one += wcslen(one) + 1u) {
+            const int size = WideCharToMultiByte(CP_UTF8, 0, one, -1, NULL, 0, NULL, NULL);
+            char *line = size > 0 ? malloc((size_t)size) : NULL;
+            written = line && WideCharToMultiByte(CP_UTF8, 0, one, -1, line, size, NULL, NULL) == size &&
+                      write_launch_env_line(env, line);
+            free(line);
         }
         if (all) FreeEnvironmentStringsW(all);
 #else
         extern char **environ;
-        /* One variable a line, so a line break inside a value is written as a space. */
-        for (char **one = environ; *one; one++) {
-            for (const char *at = *one; *at; at++) fputc(*at == '\n' ? ' ' : *at, env);
-            fputc('\n', env);
-        }
+        written = true;
+        for (char **one = environ; written && *one; one++) written = write_launch_env_line(env, *one);
 #endif
-        if (fclose(env) != 0) return 9;
+        if (fclose(env) != 0 || !written) return 9;
     }
     const char *memstick = getenv("SR_MEMSTICK");
     char marker[NK_MAX_PATH * 2];
@@ -50127,7 +50135,18 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
            one here. */
         set_environment_value(name, strcmp(name, "SR_MEMSTICK") == 0 ? w.pack : "walked");
     }
+    /* A second line in a value must not supply a switch the launcher removed, and a long value
+       must not leave its variable out (#6194). */
+    char large[5001];
+    memset(large, 'x', sizeof(large) - 1u);
+    large[sizeof(large) - 1u] = '\0';
+    set_environment_value("NK_AUTHENTIC_LINES", "first\r\nSR_GPU_SCALE=x");
+    set_environment_value("NK_AUTHENTIC_LONG", large);
     char *env = authentic_start(&w);
+    restore_environment_value("NK_AUTHENTIC_LINES", NULL, false);
+    restore_environment_value("NK_AUTHENTIC_LONG", NULL, false);
+    authentic_expect(env, "NK_AUTHENTIC_LINES", "first  SR_GPU_SCALE=x");
+    authentic_expect(env, "NK_AUTHENTIC_LONG", large);
     for (size_t i = 0; i < SWITCHES; i++) {
         if (strcmp(k_switches[i].kind, "system") != 0)
             restore_environment_value(k_switches[i].name, before[i], had[i]);
