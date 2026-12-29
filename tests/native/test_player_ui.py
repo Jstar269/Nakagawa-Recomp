@@ -1761,6 +1761,24 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
                          "gui.c sets the play-paused state outside enter and leave")
 
 
+class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
+    """#4312: virtual pads exercise the launcher, but cannot read the Windows list."""
+
+    def test_the_chosen_pad_carries_the_recognised_name(self) -> None:
+        main = _c_code("src/player/main.c")
+        named = _c_function_body(main, "player_pad_name")
+        for call in ("SDL_GetGamepadName(gamepad)", "SDL_GetGamepadVendor(gamepad)",
+                     "SDL_GetGamepadProduct(gamepad)", "player_host_controller_ids(",
+                     "input_settings_listed_product(", "input_settings_controller_name("):
+            self.assertIn(call, named)
+        self.assertIn("player_pad_refresh_name(run,", _c_function_body(main, "player_pad_publish"))
+        self.assertIn("player_pad_refresh_name(run,", _c_function_body(main, "player_frame_events"))
+        self.assertIn("player_host_close_controllers();", _c_function_body(main, "player_shutdown"))
+        host = _c_code("src/player/player_host.c")
+        for call in ("get_RawGameControllers(", "get_HardwareVendorId(", "get_HardwareProductId("):
+            self.assertIn(call, host)
+
+
 class RemovalPackageCheckWiringSourceTests(unittest.TestCase):
     """main.c holds a package check's result while a game is removed (review of #5531)."""
 
@@ -14189,6 +14207,28 @@ class NativePlayerUiTests(unittest.TestCase):
                          ("Xbox_Elite_Series_2", "1"))
         self.assertEqual((pads[-1]["open"], pads[-1]["controller"], pads[-1]["connected"]),
                          ("-", "none", "0"))
+
+    def test_next_ui_xinput_name_follows_the_list_and_hot_plug(self) -> None:
+        """#4312: the owner's USB IDs. The fake Windows list is empty twice. A second
+        pad makes the match unsafe even when it never takes over."""
+        run = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=2600", "VPAD_ATTACH=2:dualsense", "WAIT_MS=100", "VPAD_DETACH=2",
+             "WAIT_MS=100", "VPAD_DETACH=1", "WAIT_MS=100", "VPAD_ATTACH=1:xinput", "WAIT_MS=100"),
+            env_extra=self.vpads("xinput"),
+        )
+        family, model = "Xbox_One_Controller", "Xbox_Elite_Series_2"
+        pads = self.pad_lines(run)
+        self.assertEqual([(p["open"], p["controller"]) for p in pads],
+                         [("1", family), ("1", model), ("12", family), ("1", model),
+                          ("-", "none"), ("1", model)])
+        self.assertEqual({p["prompts"] for p in pads if p["open"] != "-"}, {"letters_a_south"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertGreaterEqual(int(frames[int(pads[1]["frame"])]["ticks_ms"]), 2000)
+        self.assertEqual([line for line in self.pad_log(run) if "in use" in line],
+                         ["[PLAYER] Gamepad in use: " + name.replace("_", " ")
+                          for name in (family, model, family, model, model)])
 
     def test_next_ui_steering_with_a_controller_makes_it_the_one_in_use(self) -> None:
         """#4982: a stick pushed halfway uses its pad as a press does. With the DualSense in

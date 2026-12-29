@@ -293,9 +293,17 @@ The native player provides a dedicated Controller Settings screen (`VIEW_CONTROL
 
 ### 6.2 Xbox controllers on Windows
 
-The player and the game use SDL's default route for Xbox pads on Windows, XInput. It has no Share button and no
-paddles, and it reports the driver's stand-in ID (`045e:02ff`) for an Xbox Elite Series 2, so Settings cannot name the
-pad ([#4312](https://github.com/Jstar269/nakagawa-recomp/issues/4312)) and its paddles cannot be bound
+The player and the game use SDL's default route for Xbox pads on Windows, XInput. It can report the same ID
+(`045e:02ff`) for several models. When SDL gives only a family name or no name with that ID, the launcher checks
+Windows.Gaming.Input ([#4312](https://github.com/Jstar269/nakagawa-recomp/issues/4312)). It uses the listed ID only
+when SDL sees one pad and the complete Windows list has one Microsoft controller. An Elite Series 2 ID gives
+**Xbox Elite Series 2** in Settings and the log. The ID cannot tell a Core from the full pad.
+
+Windows can take time to list the pad. The launcher keeps the factory open and checks again once a second for up to
+five seconds while the ID is unknown. It checks again when a pad joins or leaves. If the match is unclear, SDL's
+name stays. The lookup changes only the label.
+
+XInput has no Share button or paddles, so they cannot be bound
 ([#4985](https://github.com/Jstar269/nakagawa-recomp/issues/4985)). No other route is a setting, because none gives the
 paddles and keeps the Guide button. The IDs were read from one Elite Series 2 on a USB cable. The other columns come
 from the source of SDL 3.4.22 and from the MSYS2 `SDL3.dll` that `assets/prereq_manifest.json` pins:
