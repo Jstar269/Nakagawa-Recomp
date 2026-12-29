@@ -11723,7 +11723,8 @@ static int coherence_run_lighting(void) {
                 const int d = abs((int)((got >> ch) & 255u) - (int)((c->want >> ch) & 255u));
                 if (d > off) off = d;
             }
-            const int want_tnl = mode == 2 && s_vs_tnl != VK_NULL_HANDLE;
+            /* At 1x a textured triangle keeps ge.c's T&L (hook_tnl_prim). */
+            const int want_tnl = mode == 2 && s_vs_tnl != VK_NULL_HANDLE && !(s_scale == 1 && c->tex);
             const int mismatch = c->tol == LITC_STEP4 ? (got & 0xFCFCFCu) != c->want : off > c->tol;
             if (mismatch || (taken > 0) != want_tnl) {
                 fprintf(stderr, "gpu coherence selftest [lighting/%s]: FAIL %s gives %06x, expected %06x "
