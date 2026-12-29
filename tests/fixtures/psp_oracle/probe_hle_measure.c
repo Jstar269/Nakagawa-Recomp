@@ -8980,8 +8980,8 @@ static const FntGroup k_fnt_groups[] = {
 
 /* One cell a group, so a fault costs only its own row. sceLibFont is a user-mode library, so a bad pointer
    here faults the cell's own user thread; no kernel call is given one. That was not enough for a wrong library:
-   the cell after the last one below stopped the whole program (see fnt_done_group in hle-font-calls), so it
-   and the four of its kind behind it are gone. */
+   the cell after the last one below stopped the whole program, so it and the four of its kind behind it are
+   gone, here and in hle-font-calls. */
 
 enum { FNT_DO_CLOSE, FNT_DO_INFO, FNT_DO_CHAR, FNT_DO_IMAGE, FNT_DO_OPEN,
        FNT_DO_MEMORY_SIZE, FNT_DO_IMAGE_BAD, FNT_DO_NULL_OUT, FNT_DO_NEWLIB };
@@ -9177,11 +9177,16 @@ static int fnt_run_group(const FntGroup *group, int allowed)
     const int hung = !s_fnt_finished;
     if (!hung) {
         (void)sceKernelDeleteThread(thread);
-    } else if (sceKernelTerminateDeleteThread(thread) < 0) {
-        /* Code of this module could still run after an unload: module_stop refuses, nothing more is asked. */
-        s_hle_main_thread = -1;
-        hle_step("font-unsafe-thread-still-runs");
-        for (;;) (void)sceKernelSleepThread();
+    } else {
+        const int ended = sceKernelTerminateDeleteThread(thread);
+        if (ended < 0) {
+            /* Code of this module could still run after an unload: module_stop refuses, nothing more is asked. */
+            char step[48];
+            snprintf(step, sizeof(step), "font-unsafe-thread-still-runs-%08x", (unsigned)ended);
+            s_hle_main_thread = -1;
+            hle_step(step);
+            for (;;) (void)sceKernelSleepThread();
+        }
     }
     fnt_fill(!hung ? "SKIP" : s_fnt_begun ? "HANG" : "TIMEOUT", "SKIP");
     return hung;
@@ -11495,7 +11500,8 @@ static uint32_t hle_net_ctl_term(const char *step)
     const uint32_t rc = (uint32_t)sceNetAdhocctlTerm();
     if (rc == 0u) {
         s_net_ctl = 0;
-        (void)sceKernelDelayThread(100000);   /* it returns before the library's own thread has ended */
+        hle_step("netarg-ctl-term-wait");     /* it returns before the library's own thread has ended */
+        (void)sceKernelDelayThread(100000);
     }
     return rc;
 }
@@ -12652,14 +12658,15 @@ static int hle_ap_thread(SceSize args, void *argp)
     return 0;
 }
 
-/* One call on its own thread, one step above this one. s_ap.result: what it left in the 64-bit result. */
+/* One call on its own thread, one step above this one (hle_arg_worker's 0x30) and below main, whose time
+   limit can then still end it. s_ap.result: what it left in the 64-bit result. */
 static uint32_t hle_ap_call(uint32_t call, SceUID fd)
 {
     s_ap.fd = fd;
     s_ap.call = call;
     s_ap.result = (SceInt64)(((uint64_t)HLE_SENTINEL << 32) | HLE_SENTINEL);
     s_ap_rc = HLE_AP_BLOCKED;
-    const SceUID thread = sceKernelCreateThread("nk_ap_call", hle_ap_thread, 0x1F, 0x2000, THREAD_ATTR_USER, NULL);
+    const SceUID thread = sceKernelCreateThread("nk_ap_call", hle_ap_thread, 0x2F, 0x2000, THREAD_ATTR_USER, NULL);
     if (thread < 0) {
         return (uint32_t)thread;
     }
@@ -13191,7 +13198,7 @@ static int hle_run(void)
 {
     const int measured = hle_arg_worker("nk_ap", hle_ap_measure, HLE_AP_WAIT_US);
     hle_arg_skip_to(k_ap_rows, HLE_AP_ROWS);
-    if (measured < 0) {
+    if (measured < 0 || s_arg_cut) {
         hle_arg_unsafe("ap-unsafe-worker-still-runs");
     }
     return measured == 1;

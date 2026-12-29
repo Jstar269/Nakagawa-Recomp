@@ -20072,7 +20072,7 @@ class FontCallsProbeTests(unittest.TestCase):
         for before, end in re.findall(r"([^\n]+)\n[^\n]*(sceFontDoneLib\(\w+\))", source):
             self.assertTrue("sceFontClose(" in before or "fnt_begin();" in before, (before, end))
         self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["hle-font-calls"], 60)
-        self.assertIn("} else if (sceKernelTerminateDeleteThread(thread) < 0) {", self.section)
+        self.assertIn("const int ended = sceKernelTerminateDeleteThread(thread);\n        if (ended < 0) {", self.section)
 
     def test_the_case_that_hung_the_console_is_not_built(self) -> None:
         self.assertIn("else ifeq ($(CASE),hle-font-faults)\nCASE_ID = 251\n", self.makefile)
@@ -20911,10 +20911,13 @@ class HleArgProbeTests(unittest.TestCase):
         self.assertLess(worker.index("s_arg_cut = 1;"), worker.index("sceKernelTerminateDeleteThread("))
         for macro, condition in (("HLE_CASE_UTILITY_ARGS", "measured < 0 || s_arg_cut || (s_ua_opened && s_ua_last_status != 0u)"),
                                  ("HLE_CASE_UTILITY_BUSY", "measured < 0 || s_arg_cut || s_ub_active || s_ub_opened"),
-                                 ("HLE_CASE_NET_ARGS", "torn_down != 1 || !s_net_down")):
+                                 ("HLE_CASE_NET_ARGS", "torn_down != 1 || !s_net_down"),
+                                 ("HLE_CASE_ASYNC_POOLS", "measured < 0 || s_arg_cut")):
             with self.subTest(case=macro):
                 run = self._section(macro).split("static int hle_run(void)", 1)[1]
                 self.assertIn(f"if ({condition}) {{", run)
+        # The threads that hle-async-pools gives its single calls stand between the worker and the main thread.
+        self.assertIn('("nk_ap_call", hle_ap_thread, 0x2F, ', self._section("HLE_CASE_ASYNC_POOLS"))
         net = self._section("HLE_CASE_NET_ARGS")
         self.assertIn("measured < 0 || s_arg_cut ? -1", net)
         down = net.split("static int hle_net_teardown(", 1)[1].split("\n}\n", 1)[0]
