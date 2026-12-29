@@ -22564,12 +22564,11 @@ class GeFamilyEdgeProbeTests(unittest.TestCase):
         self.assertEqual(cut(native, *first), cut(vulkan, *first))
         for table in ("s_gf_psp[GF_CELL_COUNT] = {", "s_g2_psp[G2_CELL_COUNT] = {", "s_g3_psp[G3_CELL_COUNT] = {"):
             self.assertEqual(cut(native, table, "\n};"), cut(vulkan, table, "\n};"))
-        # The Vulkan case expects ge.c to differ from the PSP in exactly the cells the native test names.
-        # It names none of the corner cells.
+        # ge.c draws every cell as the PSP does, so neither test names one it draws differently.
+        self.assertIn("    g2_run_table(g2_cells, s_g2_psp, G2_CELL_COUNT, NULL, 0u);", native)
         self.assertIn("    g2_run_table(g3_cells, s_g3_psp, G3_CELL_COUNT, NULL, 0u);", native)
-        known = [name for table in ("s_gf_known[] = {", "s_g2_known[] = {")
-                 for name in re.findall(r'"([a-z0-9-]+)"', cut(native, table, "\n};"))]
-        self.assertEqual(re.findall(r'"([a-z0-9-]+)"', cut(vulkan, "k_gf_vk_ge[] = {", "\n};")), known)
+        self.assertIn('    expect(count == 0u, "every PSP-GE-FAMILY-001 cell matches the PSP");', native)
+        self.assertNotIn("k_gf_vk_ge", vulkan)
         for call in ("    test_ge_family_edge_cells_match_psp();\n", "    test_ge_corner_grid_cells_match_psp();\n"):
             self.assertIn(call, native)
         self.assertIn("    if (!coherence_run_psp_family()) ok = 0;\n", vulkan)

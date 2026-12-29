@@ -68,8 +68,7 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   one uber fragment shader (`shaders/psp.frag`: texfunc 0-7 + RGBA/double bits, alpha
   test, fog, minz/maxz discard, clear mode), pipelines cached per
   blend/depth/cull/write-mask key, dynamic viewport/scissor/blend-constants, vertices
-  pre-snapped to the 28.4 grid, noperspective interpolation of (u·rw, v·rw, rw) to
-  match the software inner loop exactly.
+  pre-snapped to the 28.4 grid. The first vertex carries the texture planes at 1x.
 - Targets at different addresses may share guest bytes. At most one of them owes a byte to guest VRAM, and
   among the colour targets it holds the newest pixels there (#3972). `vram_box_settle` asks who that is
   before a box is drawn over, copied by a block transfer or shown, and writes that target back (#5936). A
@@ -85,10 +84,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - **Guest VRAM stays authoritative**: at every flush point (GE list END, framebuffer
   retarget, texture-from-VRAM, CLUT-from-VRAM, present, software fallback) the target
   is rendered and written back to guest VRAM + the software z-buffer in the native
-  format (16-bit round trip is lossless). Anything unsupported — clear-mode lines and
-  points, textured ones with mip levels, lines textured from the framebuffer they
-  draw — flushes and falls back to the software
-  rasterizer in correct order. Presentation/snapshot code is unchanged.
+  format (16-bit round trip is lossless). Lines and points with mip levels and lines
+  textured from their own framebuffer flush and fall back to the software rasterizer
+  in order. Presentation/snapshot code is unchanged.
 - A target is known by its address. When the GE draws at that address with another stride or format,
   as a glow pass draws its smaller 8888 copies over the 5650 back buffer several times a frame, the
   target is written back to guest VRAM, keeps its image and every Vulkan object made for it, and is
@@ -137,6 +135,13 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   texture function over a flat colour and a nearest-filtered texture. A linear-filtered or mipmapped
   texel, an interpolated vertex colour and a fog factor can still be a step away, and the mask can
   then show that as a larger difference.
+- At 1x triangles transformed on the CPU use the same integer texture planes as `ge.c`, within the range that
+  `ge_uvq_measured` in `ge_shared.h` allows. A textured draw keeps ge.c's T&L there, because the planes need a
+  triangle's three corners. Higher scales still interpolate in floating point.
+  A smooth colour can differ by one because the software renderer rounds its steps down to 1/1024.
+- A smooth vertex colour is cut to whole steps, as `ge.c` and a PSP cut it, where `psp_exact(scale)` says so: in Authentic always, in
+  Enhanced at 1x. In Enhanced above 1x it is not cut, because a texture function that doubles the colour would show every other step
+  alone (`vertex-colour`, `colour-modes`).
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function
@@ -668,6 +673,26 @@ loss leaves a working device with work on it, so `sdl3vk_device_lost_at` waits f
 and only then: from there on both look the same. A real driver restart has to be tried by hand: on
 Windows, `Win+Ctrl+Shift+B` restarts the graphics driver.
 
+## Linear filtering (#6099)
+
+`psp.frag` mixes the four texels itself, in whole numbers, as `ge.c` does: each row's pair at a weight in
+sixteenths, cut to 8 bits, then the two results, cut again (`bilinear_mix`, `ge_bilinear_mix`). That is what a
+PSP does (PSP-GE-EXACT-006: eight pictures of 65,536 pixels, compared by digest in `bilinear-exact` at 1x); a Vulkan
+sampler mixes all four at once and rounds as the GPU likes. The rule holds for every texture from the cache at the guest's own
+size, with its mip levels, and for a picture bound directly. Above 1x each device pixel mixes by it, at its own place, so there
+is no PSP picture to equal.
+
+When it holds is one question, `psp_exact(scale)`: in Authentic always, in Enhanced at 1x. In Enhanced above 1x (the host twin asks for
+its own scale) the sampler blends at the coordinate itself, not cut to a sixteenth, so a small texture shown very large is a
+smooth gradient and not 16 steps; `exact-modes` counts them. The color test keeps the PSP's texel in either mode.
+
+Where both weights are 0 one texel is fetched, else four. Two would do where one weight is 0, but on the cards measured that is
+no faster. A replacement of another size, a
+scaled copy, a host mip chain and a draw under Texture filtering (`tex_af_applies`) keep the sampler, which alone can filter
+anisotropically; `gpu-ace-selftest` holds that in pixels. `cfg.x` bits 3 to 7
+carry the wrap modes, the two filters and the switch for it. Between two mip levels each level is filtered and cut first; a PSP's
+blend of two flat levels is measured, that order is not.
+
 ## Render scale and render targets read as textures (#2052)
 
 At a render scale above 1x (`SR_GPU_SCALE`, the player's Internal Render Resolution) every render
@@ -697,8 +722,8 @@ into one target and read it back as a texture keep the scale in these cases:
     never bound directly. Each fragment picks its filter from its footprint per guest pixel, as
     `ge.c` does. With different minification and magnification filters the shader fetches every
     sample itself (for nearest the device texel at the guest texel's centre, as below; for linear
-    the four taps), since a Vulkan sampler may judge the footprint another way. A linear tap pair that straddles a repeated texture's seam is
-    fetched and blended in the shader, wrapped in device texels.
+    the four taps), since a Vulkan sampler may judge the footprint another way. The four taps are
+    mixed in the shader, wrapped in device texels, by the PSP's rule ("Linear filtering" above).
   - A texture that starts inside the target, at a pixel-aligned offset, is read through that
     offset (`texsize.zw`): `rtt-scale-offset` runs the bloom-like pass with its buffer as a
     sub-rectangle of a 512-wide target.

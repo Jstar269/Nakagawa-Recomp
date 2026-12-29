@@ -58341,25 +58341,14 @@ static unsigned gf_run_cells(unsigned *names_ok, unsigned *synced, unsigned char
     return count;
 }
 
-/* The PSP-GE-FAMILY-001 cells the software GE is known to draw differently, each with its reason. */
-static const char *const s_gf_known[] = {
-    "rg-start",    /* #5717: ge.c ignores a region start that is not 0 (rule: PSP-GE-FAMILY-002) */
-};
-
-/* Every PSP-GE-FAMILY-001 cell matches the PSP's window, and the count of pixels outside it, but for
- * exactly the known ones, so a fix removes its row here. */
+/* Every PSP-GE-FAMILY-001 cell matches the PSP's window, and the count of pixels outside it. */
 static void test_ge_family_cells_match_psp(void) {
     unsigned char diverged[GF_CELL_COUNT];
-    unsigned names_ok = 0, synced = 0, known = 0;
-    const size_t rows = sizeof(s_gf_known) / sizeof(s_gf_known[0]);
+    unsigned names_ok = 0, synced = 0;
     const unsigned count = gf_run_cells(&names_ok, &synced, diverged);
     expect(names_ok, "PSP-GE-FAMILY-001 digest table rows name the cells in table order");
     expect(synced, "every PSP-GE-FAMILY-001 list is accepted and completes");
-    for (uint32_t k = 0; k < GF_CELL_COUNT; k++)
-        for (size_t n = 0; n < rows; n++)
-            if (diverged[k] && strcmp(gf_cells[k].name, s_gf_known[n]) == 0) known++;
-    expect(count == known, "every PSP-GE-FAMILY-001 cell but the known ones matches the PSP");
-    expect(known == rows, "each known PSP-GE-FAMILY-001 difference is still there");
+    expect(count == 0u, "every PSP-GE-FAMILY-001 cell matches the PSP");
 }
 
 /* ==== GE family edge cells (PSP-GE-FAMILY-002, #2808) ====
@@ -58816,14 +58805,6 @@ static const struct g2_psp s_g3_psp[G3_CELL_COUNT] = {
     {"sn-end-spr-c1000-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
 };
 
-/* The PSP-GE-FAMILY-002 cells the software GE is known to draw differently, each with its issue. */
-static const char *const s_g2_known[] = {
-    /* #5717: REGION1 is ignored */
-    "rs-spr-1-0", "rs-spr-0-1", "rs-spr-8-0", "rs-spr-0-4", "rs-spr-19-9", "rs-spr-24-0", "rs-spr-0-10",
-    "rs-spr-17-0", "rs-spr-18-0", "rs-spr-19-0", "rs-full-8-0", "rs-full-0-4", "rs-full-16-8",
-    "rs-tri-19-9",
-};
-
 /* The software GE's buffer for each cell of one table, through production dispatch with the probe's own
  * lists, vertices and texture. Each cell matches the PSP but for exactly the known ones. */
 static void g2_run_table(const struct g2_cell *cells, const struct g2_psp *want, uint32_t cell_count,
@@ -58875,7 +58856,7 @@ static void g2_run_table(const struct g2_cell *cells, const struct g2_psp *want,
 }
 
 static void test_ge_family_edge_cells_match_psp(void) {
-    g2_run_table(g2_cells, s_g2_psp, G2_CELL_COUNT, s_g2_known, sizeof(s_g2_known) / sizeof(s_g2_known[0]));
+    g2_run_table(g2_cells, s_g2_psp, G2_CELL_COUNT, NULL, 0u);
 }
 
 /* One list of a cell, drawn: 1 when it was accepted and completed. */
@@ -58946,7 +58927,7 @@ static void test_ge_corner_grid_cells_match_psp(void) {
 
 /* The REGION1 rule that docs/HARDWARE_ORACLE.md states for PSP-GE-FAMILY-002 (#5717) is the PSP's own: put
  * on the picture that the software GE draws with REGION1 at 0, it gives the digest and the count the PSP
- * left in every rs-* cell. The software GE itself ignores REGION1, so this checks the written rule. */
+ * left in every rs-* cell. */
 static void test_ge_region_start_rule_matches_psp(void) {
     CpuState cpu;
     reset_fixture();
@@ -60436,7 +60417,7 @@ static void test_ge_region_end_and_planes_match_psp(void) {
 
     /* nf-*: `past` corners of the triangle have clip z -2 or 2 (w is 1), the others 0. The counts are
      * the cells' 64 window pixels and those the PSP counted beside them: 1540, or 832 when clipping
-     * is on and the near plane cuts the triangle (nf-near1-c, whose colour still differs). */
+     * is on and the near plane cuts the triangle (nf-near1-c). */
     static const struct { const char *cell; int past; float z; int map; uint32_t clip, lit; } plane[] = {
         {"nf-near1", 1, -2.0f, 0, 0u, 1604u}, {"nf-far1", 1, 2.0f, 0, 0u, 1604u},
         {"nf-near3", 3, -2.0f, 0, 0u, 0}, {"nf-far3", 3, 2.0f, 0, 0u, 0},
@@ -60526,9 +60507,30 @@ static void test_ge_region_end_beside_bounding_box_and_replay(void) {
     (void)ge_run_list(list, 0);
     expect(ge_state_ptr()->scis_x2 == 63 && ge_state_ptr()->scis_y2 == 31,
            "a wide scissor in a replay is not held to the live run's region end");
+
+    /* PSP-GE-FAMILY-002: clip before the shift. Check a clear across the wrapped edge
+     * and guard the row past the measured buffer. */
+    gpc_vertex(0, 0xff00ff00u, 16, 8, 0);
+    gpc_vertex(1, 0xff00ff00u, 21, 26, 0);
+    const uint32_t start[] = {0x12000000u | GPC_THROUGH | GPC_VC, 0x15002011u, 0xd4002013u, 0xd3000301u};
+    const uint32_t guard = GPC_FB + (32u * 64u + 60u) * 4u;
+    MEM_W32(guard, 0x12345678u);
+    expect(GPC_DRAW(start, GPC_SPRITE) == 17u + 18u, "only columns 19 and 20 survive the scissor");
+    expect(MEM_R32(guard) == 0x12345678u, "the wrapped column stays inside the target");
+    const GeState shifted = *ge_state_ptr();
+    MEM_W32(list, 0x15000000u);
+    expect(ge_run_list(list, 0) == 0 && !ge_state_ptr()->region_start, "REGION1 resets to zero");
+    ge_replay_restore(&shifted, blob);
+    MEM_W32(GPC_FB + 3u * 4u, 0u);
+    MEM_W32(list, 0x01000000u | (GPC_VTX & 0x00ffffffu));
+    MEM_W32(list + 4u, GPC_SPRITE);
+    MEM_W32(list + 8u, 0x0c000000u);
+    expect(ge_run_list(list, 0) == 0 && ge_get_cmd(0x15) == 0x2011u && MEM_R32(GPC_FB + 12u) == 0xff00ff00u,
+           "replay restores REGION1 for readback and drawing");
+    ge_replay_restore(&state, blob);
 }
 
-/* Four rows of #5691, each recorded on a PSP by the pspautotests recording it names. */
+/* #5691, recorded on a PSP by the pspautotests tests/gpu cases named below. */
 static void test_ge_shape_inputs_match_psp_recordings(void) {
     char msg[192];
     reset_fixture();
@@ -60573,6 +60575,41 @@ static void test_ge_shape_inputs_match_psp_recordings(void) {
         expect(wrong == 0u, msg);
     }
 
+    /* vertices/carry: a fan reads 1, 3, 0, 2, even with texturing off. The next list
+     * uses the last UV. The first row of the texture numbers its texels from 1. */
+    const uint16_t order[] = {1, 3, 0, 2};
+    memcpy(SR_HOST(GPC_IDX), order, sizeof order);
+    for (uint32_t i = 0; i < 4; i++) {
+        const float p[] = {2.0f + 4.0f * i, 0, 8, 8, 0};
+        memcpy(SR_HOST(GPC_VTX + i * sizeof p), p, sizeof p);
+    }
+    const uint32_t fan[] = {0x12801183u, 0x02000000u | (GPC_IDX & 0xffffffu)};
+    (void)GPC_DRAW(fan, 0x04050004u);
+    uint32_t bare[] = {0x1280019cu, 0x1e000001u, 0xc0000000u, 0xc2000000u, 0xc3000003u,
+                       0xa0000000u | (GPC_TEX & 0xffffffu), 0xa8080010u, 0xb8000304u, 0xc6000000u,
+                       0xc7000101u, 0xc9000103u, 0xcb000000u, gpc_f24(0x48, 0.5f), 0x4a000000u, 0x4b000000u};
+    gpc_vertex(0, 0xffffffffu, 16, 8, 0);
+    gpc_vertex(1, 0xffffffffu, 32, 12, 0);
+    (void)GPC_DRAW(bare, GPC_SPRITE);
+    expect((MEM_R32(GPC_FB + (9 * 64 + 20) * 4) & 255) == 11, "indexed fan leaves texel 10 for the next list");
+
+    /* vertices/carry and vertices/morph. Blend two targets to get the recording's
+     * 7/16 and (0, 0.6, 0.8). Scale and reverse belong to the draw that uses them. */
+    const float targets[][8] = {{0.25f, 0, 0, 1.2f, 0, 0, 0, 0}, {0.625f, 0, 0, 0, 1.6f, 0, 0, 0}};
+    memcpy(SR_HOST(GPC_VTX), targets, sizeof targets);
+    const uint32_t morph[] = {0x120401e3u, gpc_f24(0x2c, 0.5f), gpc_f24(0x2d, 0.5f), 0x51000001u};
+    (void)GPC_DRAW(morph, 0x04000001u);
+    gpc_vertex(0, 0xffffffffu, 0, 0, 0);
+    bare[0] = 0x1200019cu;
+    (void)GPC_DRAW(bare, 0x04000001u);
+    const uint32_t middle = GPC_FB + (16 * 64 + 32) * 4;
+    expect((MEM_R32(middle) & 255) == 4, "the next draw scales the carried UV to texel 3");
+    const uint32_t light[] = {0x51000000u, 0x17000001u, 0x18000001u, 0x53000000u, 0x54000000u,
+                              0x56ffffffu, 0x5c000000u, 0x5f000000u, 0x63000000u, 0x64000000u,
+                              gpc_f24(0x65, 1), 0x8f000000u, 0x90ffffffu};
+    (void)GPC_DRAW(light, 0x04000001u);
+    expect((MEM_R32(middle) & 0xffffff) == 0xcccccc, "an unlit bare draw keeps the tilted normal");
+
     /* clipping/guardband: with clipping on, a corner exactly on the near plane (z = -w) drops the
      * triangle when it lies outside the 4096-pixel grid, as one in front of the plane does. The last
      * row is not from a recording: the near plane cuts such a corner off, and the cut points lie
@@ -60593,11 +60630,72 @@ static void test_ge_shape_inputs_match_psp_recordings(void) {
         expect((lit != 0u) == band[i].drawn, msg);
     }
 
-    /* clipping/homogeneous: a corner with a w of 0.001 or less, in front of the near plane, is
-     * drawn where its projection lies. The model z becomes w here and clip z is 0. */
     static const struct { const char *what; uint32_t prim; } shape[] = {
         {"a triangle", GPC_TRI3}, {"a sprite", GPC_SPRITE}, {"a line", 0x04010002u}, {"a point", 0x04000001u},
     };
+    /* clipping/xycull: the small viewport leaves room to see an outside shape.
+     * One corner on the plane keeps the whole shape, with clipping on or off. */
+    for (int axis = 0; axis < 4; axis++) {
+        for (int mode = 0; mode < 3; mode++) {
+            const float w = mode == 2 ? 2 : 1;
+            const uint32_t xy[] = {gpc_f24(0x42, 8), gpc_f24(0x43, 8), 0x1c000000u | (mode != 0),
+                                   0x3e00000fu, gpc_f24(0x3f, w)};
+            for (int edge = 0; edge <= 1; edge++) {
+                for (int k = 0; k < 3; k++) {
+                    float a = (axis & 1 ? -w : w) * (k ? 1.5f : edge ? 1 : 1 + 1.0f / 32768);
+                    float b = k == 1 ? 0.5f * w : -0.5f * w;
+                    gpc_vertex(k, 0xffffffffu, axis < 2 ? a : b, axis < 2 ? b : a, 0);
+                }
+                for (size_t s = 0; s < sizeof shape / sizeof shape[0]; s++) {
+                    snprintf(msg, sizeof msg, "%s at plane %d, mode %d, on edge %d", shape[s].what, axis, mode, edge);
+                    expect((GPC_DRAW(xy, shape[s].prim) != 0) == edge, msg);
+                }
+            }
+        }
+    }
+
+    /* Apply the same rule to each triangle of a patch. */
+    const uint32_t patch[] = {gpc_f24(0x42, 8), 0x36000101u, 0x37000000u};
+    for (int edge = 0; edge <= 1; edge++) {
+        for (int i = 0; i < 16; i++)
+            gpc_vertex(i, 0xffffffffu, 1.25f - edge * 0.25f + (i % 4) * 0.25f, (i / 4 - 1) * 0.25f, 0);
+        expect((GPC_DRAW(patch, 0x05000404u) != 0) == edge, "a patch must reach the right plane");
+    }
+
+    /* depth/transformprecision: all three rows. 0x1234 means the point was rejected. */
+    static const int steps[][8] = {{1, 2, 3, 100, 1001, 16381, 20000, 32760},
+                                   {500, 1100, 1600, 2100, 3000, 5000, 9000, 40000}};
+    static const int depth[][8] = {{2, 4, 6, 200, 2002, 32762, 40000, 65520},
+                                   {0, 1024, 1024, 2048, 2048, 4096, 8192, 39936},
+                                   {0x1234, 0x1234, 0, 0, 1024, 3072, 7168, 37888}};
+    for (int row = 0; row < 4; row++) {
+        /* Last row: synthetic view depths from the public arithmetic in PPSSPP #12786.
+         * The map has a minimum of 16. A float32 transform gives 15.9. */
+        const int map = row == 3;
+        const float w = row == 2 ? 3 : 1, scale = 65535.0f * 1024;
+        const uint32_t z[] = {0x9e080000u, 0x9f040040u, 0x23000001u, 0xde000001u, 0xe7000000u,
+                              0xd6000000u | (map ? 16u : 0u), 0x3e00000au,
+                              gpc_f24(0x3f, map ? -1.00006103515625f : w), gpc_f24(0x3f, map ? -1 : 0),
+                              0x3e00000eu, gpc_f24(0x3f, map ? -4.0001221f : row ? 0.75f * w : 0),
+                              gpc_f24(0x3f, map ? 0 : w), gpc_f24(0x44, map ? -16375.5f : row ? scale : 131071),
+                              gpc_f24(0x47, map ? 16391.5f : row ? -0.75f * scale : -65535)};
+        for (int i = 0; i < 8; i++) {
+            float v = map ? -73011.984375f : row ? steps[1][i] / 67108864.0f : 0.5f + steps[0][i] / 65536.0f;
+            gpc_vertex(i, 0xffffffffu, (i / 32.0f) * (map ? -v : w), 0, v);
+        }
+        (void)GPC_DRAW(z, 0x04000000u);
+        uint16_t *buf = ge_zbuf_ptr();
+        for (int i = 0; i < 8; i++) buf[16 * 64 + 32 + i] = 0x1234;
+        (void)GPC_DRAW(z, 0x04000008u);
+        for (int i = 0; i < 8; i++) {
+            int actual = buf[16 * 64 + 32 + i], expected = map ? 16 : depth[row][i];
+            snprintf(msg, sizeof msg, "depth row %d point %d stored %d, want %d", row, i, actual, expected);
+            expect(actual == expected, msg);
+        }
+    }
+
+    /* clipping/homogeneous: a corner with a w of 0.001 or less, in front of the near plane, is
+     * drawn where its projection lies. The model z becomes w here and clip z is 0. */
     static const float small[] = {0.001f, 0.0001f, 1e-6f};
     uint32_t words[2 + 16] = {0x1c000001u, 0x3e000000u};
     for (uint32_t i = 0; i < 16u; i++)

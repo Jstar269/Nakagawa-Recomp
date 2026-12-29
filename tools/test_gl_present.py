@@ -550,6 +550,11 @@ static unsigned texture(int internal, int w, int h, unsigned fmt, unsigned type)
     return t;
 }
 
+/* ge_gpu.c GpuVert and PushPC, the shader's two inputs. Vulkan reads one texture plane from each vertex
+ * of a triangle; here the vertex that `flat` takes has all three. */
+typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba; float box[4]; uint32_t plane[3][4]; } GlVert;
+typedef struct { int32_t cfg[4]; float texenv[4], fogcol[4], texsize[4]; int32_t dith[4], bl[4]; float fixa[4], fixb[4]; } GlPC;
+
 static int gl_setup(const char *vs, const char *fs, const char *pvs, const char *pfs) {
 #define X(r, n, a) n = (Pfn_##n)SDL_GL_GetProcAddress(#n); if (!n) { printf("FAIL no %s\n", #n); return 0; }
     GL_LIST(X)
@@ -573,10 +578,13 @@ static int gl_setup(const char *vs, const char *fs, const char *pvs, const char 
         { 4, GE_GL_FLOAT, 0, 0 }, { 2, GE_GL_FLOAT, 0, 16 }, { 1, GE_GL_FLOAT, 0, 24 }, { 4, GE_GL_UNSIGNED_BYTE, 1, 28 } };
     for (unsigned i = 0; i < 4; i++) {
         glEnableVertexAttribArray(i);
-        glVertexAttribPointer(i, at[i].n, at[i].type, (unsigned char)at[i].norm, 48, (const void *)(uintptr_t)at[i].off);
+        glVertexAttribPointer(i, at[i].n, at[i].type, (unsigned char)at[i].norm, sizeof(GlVert), (const void *)(uintptr_t)at[i].off);
     }
-    glEnableVertexAttribArray(4);       /* in_box: raw bits */
-    glVertexAttribIPointer(4, 4, GE_GL_UNSIGNED_INT, 48, (const void *)(uintptr_t)32);
+    static const unsigned bits[4][2] = { { 4, 32 }, { 6, 48 }, { 7, 64 }, { 8, 80 } };     /* in_box, in_plane_u, _v, _q: raw bits */
+    for (unsigned i = 0; i < 4; i++) {
+        glEnableVertexAttribArray(bits[i][0]);
+        glVertexAttribIPointer(bits[i][0], 4, GE_GL_UNSIGNED_INT, sizeof(GlVert), (const void *)(uintptr_t)bits[i][1]);
+    }
     glActiveTexture(GE_GL_TEXTURE0);
     s_col = texture(GE_GL_RGBA8, FB_W, FB_H, GE_GL_RGBA, GE_GL_UNSIGNED_BYTE);
     s_dep = texture(GE_GL_DEPTH_COMPONENT16, FB_W, FB_H, GE_GL_DEPTH_COMPONENT, GE_GL_UNSIGNED_SHORT);
@@ -597,21 +605,22 @@ static int gl_setup(const char *vs, const char *fs, const char *pvs, const char 
     return glGetError() == 0u;
 }
 
-/* ge_gpu.c GpuVert and PushPC, the shader's two inputs. */
-typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba; float box[4]; } GlVert;
-typedef struct { int32_t cfg[4]; float texenv[4], fogcol[4], texsize[4]; int32_t dith[4], bl[4]; float fixa[4], fixb[4]; } GlPC;
-
 /* The box the next vertices take, and ge_gpu.c's own packing of a triangle's level of detail into it. */
 static const float k_uv_box_free[4] = { 1, 1, 0, 0 };
 static float s_uv_box[4] = { 1, 1, 0, 0 };
 @TRI_LOD_BOX@
+/* ge_gpu.c's own texture planes of a triangle, of whose vertices it reads the place and writes the plane. */
+typedef struct { float x, y; uint32_t plane[4]; } GpuVert;
+#define s_ge ge_state_ptr()
+@TRI_UVQ@
+#undef s_ge
 /* ge_gpu.c build_state's F_LODFRAG: an automatic or slope level of detail, chosen per fragment. */
 static int lod_per_fragment(const GeState *g) {
     return g->tex_enable && !g->clear && ge_tex_mip_active(g) && (g->tex_level_mode == 0u || g->tex_level_mode == 2u);
 }
 static GlVert vert(const GeVtx *p, const GeVtx *c) {
     const uint32_t rgba = (uint32_t)c->r | (uint32_t)c->g << 8 | (uint32_t)c->b << 16 | (uint32_t)c->a << 24;
-    GlVert o = { ge_corner_snap(p->x, p->rw), ge_corner_snap(p->y, p->rw), p->z, p->rw, p->u, p->v, p->fog, rgba, { 0 } };
+    GlVert o = { ge_corner_snap(p->x, p->rw), ge_corner_snap(p->y, p->rw), p->z, p->rw, p->u, p->v, p->fog, rgba, { 0 }, { { 0 } } };
     memcpy(o.box, s_uv_box, sizeof o.box);
     return o;
 }
@@ -632,7 +641,10 @@ static void draw(const GlVert *v, int n, int persp, int sprite) {
         (tex ? 1u : 0u) | (tex && (g->tex_func & 0x100u) ? 2u : 0u) | (tex && (g->tex_func & 0x10000u) ? 4u : 0u) |
         (tex && nearest ? 64u : 0u) | (g->dither_enable ? 512u : 0u) | (g->fbfmt & 3u) << 10 | (blend ? 4096u : 0u) |
         (stencil ? 8192u : 0u) | (ctest ? 1u << 20 | (g->color_test & 3u) << 21 : 0u) | (lod ? 16384u : 0u);
-    pc.cfg[0] = (int32_t)((g->tex_func & 7u) | flags << 8);
+    /* build_state's bits for psp.frag's own filter: every texture here is one of the guest's, at its size. */
+    const uint32_t exact = !tex ? 0u : 1u << 7 | (g->tex_wrap & 1u) << 3 | ((g->tex_wrap >> 8) & 1u) << 4 |
+                                       (g->tex_filter & 1u) << 5 | ((g->tex_filter >> 8) & 1u) << 6;
+    pc.cfg[0] = (int32_t)((g->tex_func & 7u) | exact | flags << 8);
     pc.cfg[1] = (int32_t)(!clear && g->atest_enable ? g->atest & 0xFFFFFFu : 1u);
     if (ctest && tex) pc.cfg[1] |= (int32_t)(((g->tex_wrap & 1u) | ((g->tex_wrap >> 8) & 1u) << 1) << 24);
     pc.cfg[2] = (int32_t)g->minz;
@@ -657,7 +669,7 @@ static void draw(const GlVert *v, int n, int persp, int sprite) {
     pc.bl[3] = (int32_t)((g->stencil_op & 0x070707u) | ((uint32_t)g->mask_alpha & 0xFFu) << 24);
 
     glBindBuffer(GE_GL_ARRAY_BUFFER, s_vbo);
-    glBufferData(GE_GL_ARRAY_BUFFER, (ptrdiff_t)n * 48, v, GE_GL_STREAM_DRAW);
+    glBufferData(GE_GL_ARRAY_BUFFER, (ptrdiff_t)n * (ptrdiff_t)sizeof *v, v, GE_GL_STREAM_DRAW);
     glBindBufferBase(GE_GL_UNIFORM_BUFFER, 0, s_ubo);
     glBufferData(GE_GL_UNIFORM_BUFFER, sizeof pc, &pc, GE_GL_STREAM_DRAW);
     if (blend || stencil || logic) {
@@ -710,11 +722,16 @@ static void draw(const GlVert *v, int n, int persp, int sprite) {
 }
 
 static int hook_tri(const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
-    const int flat = !ge_state_ptr()->shade_gouraud || ge_state_ptr()->clear;
+    const int flat = !ge_state_ptr()->shade_gouraud;
     if (lod_per_fragment(ge_state_ptr())) tri_lod_box(a, b, c, persp, ge_state_ptr()->scis_x1);
     /* A last: a flat varying is the last vertex's on GL, the first's on Vulkan, and v_vtxa is A. */
-    const GlVert v[3] = { vert(b, flat ? c : b), vert(c, c), vert(a, flat ? c : a) };
+    GlVert v[3] = { vert(b, flat ? c : b), vert(c, c), vert(a, flat ? c : a) };
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
+    if (ge_state_ptr()->tex_enable && !ge_state_ptr()->clear) {
+        GpuVert t[3] = { { v[2].x, v[2].y, { 0 } }, { v[0].x, v[0].y, { 0 } }, { v[1].x, v[1].y, { 0 } } };
+        tri_uvq(t, a, b, c, persp);
+        for (int i = 0; i < 3; i++) memcpy(v[2].plane[i], t[i].plane, sizeof t[i].plane);
+    }
     draw(v, 3, persp, 0);
     return 1;
 }
@@ -1236,33 +1253,34 @@ GE_CELL_BOUNDS: dict[str, tuple[int, int, int | None]] = {
     "texfunc0-8888": (2, 0, None),
     "texfunc1-8888": (2, 0, None),
     "texfunc2-8888": (2, 0, None),
-    "texture-linear-8888": (1, 0, None),
     "transform-gouraud-depth-8888": (1, 1, None),
     "transform-depth-range-8888": (0, 1, None),
-    # a coordinate a few ulps from a texel's edge takes the texel beside it
-    "transform-perspective-texture-8888": (255, 0, 40),
+    # where w differs too much for ge.c's integer planes, a coordinate a few ulps from a texel's edge takes
+    # the texel beside it
+    "transform-perspective-texture-8888": (255, 0, 8),
     # a driver may clip a triangle that leaves the target, and the moved edge takes or misses a pixel:
     # as many as ge_gpu_selftest.inc's mip-span cells allow on Vulkan
     "transform-lod-auto-8888": (255, 0, 8),
-    # the sampler blends two levels in its own weight steps, ge.c in truncated sixteenths
-    "transform-lod-slope-8888": (1, 0, None),
 }
 GE_CELLS = frozenset(
     [f"{name}-{fmt}" for fmt in ("5650", "5551", "4444", "8888")
      for name in ("coverage", "cull", "blend", "overlap", "logic", "stencil", "dither", "alpha-test",
                   "texture-nearest", "clear")]
     + ["edge-ties-8888", "colour-test-8888", "depth-test-8888", "texfunc3-8888", "texfunc4-8888",
-       "transform-fog-8888"]
+       "texture-linear-8888", "transform-fog-8888", "transform-lod-slope-8888"]
     + list(GE_CELL_BOUNDS))
 
 
 def ge_harness_source() -> str:
-    """The GE harness with ge_gpu.c's own tri_lod_box, so the box under test is the renderer's."""
+    """The GE harness with ge_gpu.c's own tri_lod_box and tri_uvq, so what is under test is the renderer's."""
     gpu = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu.c").read_text(encoding="utf-8")
-    found = re.findall(r"^static void tri_lod_box\(.*?^\}\n", gpu, re.MULTILINE | re.DOTALL)
-    if len(found) != 1:
-        raise AssertionError(f"ge_gpu.c has {len(found)} definitions of tri_lod_box, not 1")
-    return GE_SHADER_PRELUDE + GE_SHADER_HARNESS.replace("@TRI_LOD_BOX@\n", found[0])
+    harness = GE_SHADER_HARNESS
+    for name in ("tri_lod_box", "tri_uvq"):
+        found = re.findall(rf"^static void {name}\(.*?^\}}\n", gpu, re.MULTILINE | re.DOTALL)
+        if len(found) != 1:
+            raise AssertionError(f"ge_gpu.c has {len(found)} definitions of {name}, not 1")
+        harness = harness.replace(f"@{name.upper()}@\n", found[0])
+    return GE_SHADER_PRELUDE + harness
 
 
 def ge_harness_env(environ: Mapping[str, str], windows: bool) -> dict[str, str]:

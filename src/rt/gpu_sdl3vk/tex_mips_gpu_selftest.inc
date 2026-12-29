@@ -245,6 +245,7 @@ static int hm_movie_cell(int on) {
 }
 
 int gegpu_mips_selftest(void) {
+    if (s_xs_factor) return coherence_run_mip_scale();
     const uint32_t base = 0x04000000u | HM_FBA;
     const int on = s_hm;
     uint32_t *dev = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);

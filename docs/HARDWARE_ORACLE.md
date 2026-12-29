@@ -1252,8 +1252,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *Sample point.* Each pixel samples the texture coordinate interpolated at its centre (x + 0.5, y + 0.5);
     with s that coordinate in texels, texel i covers [i, i + 1), so its centre is at i + 0.5. Nearest
     (`TEXFILTER` 0x000) returns texel floor(s). Bilinear (0x101) takes taps floor(s - 0.5) and floor(s - 0.5) + 1
-    with the weight of the second tap equal to frac(s - 0.5) truncated to 1/16; each channel is the 16x16-weighted
-    sum divided by 256, truncated (weight 5/16 of 0 and 0xff gives 79, 15/16 gives 239).
+    with the weight of the second tap equal to frac(s - 0.5) truncated to 1/16; each channel is the weighted sum,
+    truncated (weight 5/16 of 0 and 0xff gives 79, 15/16 gives 239). These cells mix in one direction at a time in
+    each channel, so they do not show where a mix in both directions is cut. PSP-GE-EXACT-006 does (#6099): each row's
+    pair is mixed and truncated first, then the two results.
   - *1:1, integer origin* (`*-1to1-*`, `*-s16-*`: 8x8 pixels at x, y 4..12 to texels 8..16). Pixel x shows texel
     8 + (x - 4) under both filters, with no blend: bilinear at an integer origin is exact, and the last row and
     column take nothing from texel 16.
@@ -1920,6 +1922,7 @@ One console is one data point; see §11. Nothing here closes issue #70
     +x when it is longer in y or as long in both. That gives all 160 pictures and the 21 lines of earlier runs.
   - From (100.5, 100) to (140.5, 140) it draws (101, 100) to (140, 139), both ways round. In a strip no pixel is
     missing and none is drawn twice.
+  - Not drawn: a strip that joins a segment at 45 degrees to a flatter or steeper one.
 
   *Clear mode* (`cl-*`, #3249): a line, a point, a sprite and a triangle in 20 states all do the same.
   - No depth, stencil, alpha or colour test runs, and no stencil operation, blending, texture or logic operation.
@@ -2204,7 +2207,9 @@ One console is one data point; see §11. Nothing here closes issue #70
     With an x that is no multiple of 4, the drawn pixels of the group of four that x lies in land at the right edge of
     the 64 pixel wide buffer instead, 15 rows further down than the others: one to three columns (x 17, 18 and 19 were
     tried there; the sprite of `rs-spr-1-0` has no pixel in that group). The native selftest applies this rule to the
-    picture drawn with a start of 0 and gets the PSP's buffer in all 16 `rs-*` cells.
+    picture drawn with a start of 0 and gets the PSP's buffer in all 16 `rs-*` cells. Both renderers also draw
+    those lists directly. They apply the rule to 64x32 8888 colour draws without depth and keep wrapped writes
+    inside that buffer. Other layouts and depth are unmeasured. The runtime notes when it ignores REGION1.
   - *A flat triangle that the near plane cuts (#5717), with clipping on.* Let P be the last visible corner before the
     outline leaves, L the point where it leaves and E the one where it comes back. The triangle P, L, E has the colour
     interpolated at L, the rest the one at E, and the two meet along P-E. Half way between `ff` and `00` the colour is
@@ -2234,15 +2239,15 @@ One console is one data point; see §11. Nothing here closes issue #70
     rounded right or bottom one. There is one exception: the left edge of a sprite, in both modes, still lights the
     pixel when it is one sixteenth past the centre.
 
-  Runtime comparison: both renderers follow these rules where w is 1 (`ge_corner_snap`, `line_end_grid` and
-  `ge_sprite_columns` in `src/rt/ge_shared.h`). A corner with another w keeps `floor(16 x + 0.375)`, taken from PPSSPP;
-  what a PSP does there is not measured (#5832).
+  Runtime comparison: both renderers follow these rules (`ge_corner_snap`, `line_end_grid` and `ge_sprite_columns` in
+  `src/rt/ge_shared.h`). A corner with a w other than 1 follows them too, with 1/w to 17 significant bits
+  (`ge_corner_rw`). For that there are eight corners, of `ge-exact-rest`'s `persp0` and `persp1`: the one with w 3 lands
+  a sixteenth beside its pixel, the others on it (#5832, #6099).
 
-  The native selftest runs the lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer and names each cell
-  that differs from the PSP with its issue: 1 of 95, 14 of 78 and none of 48. `gpu_coherence_selftest --case psp-family`
-  runs the same 221 lists through the Vulkan renderer at render scale 1. Of the 206 that the software renderer draws as
-  the PSP does, 196 are drawn on the GPU and equal the PSP, 9 draw nothing on either, and `sp-one` is 1 off
-  in a colour field. The other 15 agree with the software renderer within 2 per field.
+  The native selftest runs the 221 lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer, which
+  draws all of them as the PSP does. `gpu_coherence_selftest --case psp-family` runs them through the Vulkan renderer
+  at render scale 1: 211 are drawn on the GPU and equal the PSP, 9 draw nothing on either, and `sp-one` is 1 off in a
+  colour field.
 
 - **PSP-3000 runs of `ge-family` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
   (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0

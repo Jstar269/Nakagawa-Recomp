@@ -363,7 +363,7 @@ static int state_valid(const GeState *g) {
     if (!texture_size_valid(g->tex_w) || !texture_size_valid(g->tex_h)) return 0;
     for (unsigned i = 0; i < 7u; i++)
         if (g->tex_mip_wlog2[i] > 15u || g->tex_mip_hlog2[i] > 15u) return 0;
-    return g->tex_max_level <= 7u && g->tex_level_mode <= 3u;
+    return g->tex_max_level <= 7u && g->tex_level_mode <= 3u && g->region_start <= 0xFFFFFu;
 }
 
 /* A run record comes from the file too. One without GE_CAPTURE_RUN_ENDED records nothing, and
@@ -387,7 +387,9 @@ int ge_capture_load(const char *path, GeCaptureFixture *out) {
     const int has_runs = ok && h.version == GE_CAPTURE_VERSION;
     ok = ok && memcmp(h.magic, has_runs ? k_magic : k_magic_no_runs, sizeof(h.magic)) == 0;
     ok = ok && (has_runs || h.version == GE_CAPTURE_VERSION_NO_RUNS) && h.header_size == sizeof(h);
-    ok = ok && h.ge_state_size == sizeof(GeState) && h.page_size == GE_CAPTURE_PAGE_SIZE;
+    /* Older captures end before the last vertex inputs and REGION1. */
+    ok = ok && (h.ge_state_size == sizeof(GeState) || h.ge_state_size == offsetof(GeState, last_uv));
+    ok = ok && h.page_size == GE_CAPTURE_PAGE_SIZE;
     ok = ok && h.zbuf_bytes == GE_CAPTURE_ZBUF_WORDS * sizeof(uint16_t);
     ok = ok && h.vram_base == GE_CAPTURE_VRAM_BASE && h.vram_bytes == GE_CAPTURE_VRAM_SIZE;
     ok = ok && h.page_count <= GE_CAPTURE_MAX_PAGES;
@@ -405,8 +407,10 @@ int ge_capture_load(const char *path, GeCaptureFixture *out) {
         out->pages = (GeCapturePage *)calloc(h.page_count, sizeof(*out->pages));
     if (!out->list_addrs || !out->runs || !out->initial_zbuf || !out->initial_vram ||
         (h.page_count && !out->pages)) ok = 0;
-    if (ok) ok = read_exact(file, &out->initial_state, sizeof(out->initial_state));
-    if (ok) ok = read_exact(file, &out->final_state, sizeof(out->final_state));
+    /* The zeroed tail gives those a region start of 0. The last vertex inputs start with their old defaults. */
+    out->initial_state.last_normal[2] = out->final_state.last_normal[2] = 1.0f;
+    if (ok) ok = read_exact(file, &out->initial_state, h.ge_state_size);
+    if (ok) ok = read_exact(file, &out->final_state, h.ge_state_size);
     ok = ok && state_valid(&out->initial_state) && state_valid(&out->final_state);
     if (ok) ok = read_exact(file, out->list_addrs, (size_t)h.list_count * sizeof(uint32_t));
     for (uint32_t i = 0; ok && i < h.list_count; i++)
