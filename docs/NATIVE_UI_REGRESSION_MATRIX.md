@@ -98,6 +98,10 @@ Notes on what the table deliberately does not claim:
 - Every automated row runs on source-owned input: the `display-smoke-v1`,
   `profile-zero` or synthetic fixture guests, or a synthetic ISO/XB tree. No row
   asserts commercial-title behaviour, PSP hardware timing, or audio playback.
+- `COMMERCIAL_TITLE_COMPATIBILITY` has a [private Windows run](https://github.com/Jstar269/nakagawa-recomp/issues/2752#issuecomment-7585186953)
+  at `8b0799229` for [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) item 2: it imported Hot Shots
+  Tennis with `--prepare`, built the package, reached gameplay and found the save on relaunch. The build used an
+  installed Vulkan SDK. Public CI has no private disc.
 - `PERF_HOT_BLOCK_COUNTERS` proves the counting table, not the readability of its
   text dump; no test parses the `PERF_PROFILE` output.
 - `tools/mem_debug.py` is not a VRAM viewer: it is private flagship-only tooling

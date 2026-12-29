@@ -1868,6 +1868,12 @@ captures and asserts zero validation-layer errors under `SR_VULKAN_VALIDATION`;
 `fbcap-selftest` (part of `native-core-tests`) byte-checks the presenter-neutral publisher
 itself, with no GPU or window.
 
+`SR_FBDUMP` also writes all 2 MiB of video memory to `edram.bin`. The GE writes
+`fb_content.ppm` when a list samples a nonblack texture and the frame has more nonblack
+pixels than the last one it saved (`SR_GEDUMP` or `SR_FBDUMP`). With `SR_GESTAT` and
+`SR_FBSNAP`, it also writes `snap_fNNNNN.ppm` at the end of a statistics window.
+All three files keep the pixel at `0x04084000`. Only a CPU word load reads GE status there.
+
 #### Headless VRAM capture and PNG export
 
 Set `SR_VRAMDUMP=<vblank>[,<vblank>...]` and `SR_VRAMDUMP_DIR=<existing-directory>` to capture at up to eight unique vblank numbers. A request is serviced only when that vblank presents a display frame; an unpresented selection is reported as `NOT_CAPTURED`. Each serviced selection writes `vram_<vblank>.bin` (the complete 2 MiB PSP VRAM image) and `vram_<vblank>.json` (display and GE draw framebuffers, depth buffer, bound texture-level registers, and loaded CLUT metadata/data). This is off by default and host-side. A GPU backend may materialize pending render-target state at the capture boundary before copying it. A texture level outside the captured VRAM image is marked `in_vram: false` and cannot be exported from that snapshot; report it as an unavailable VRAM surface under issue #314. In developer mode the pause menu's VRAM viewer also shows the captures the run wrote ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)).
