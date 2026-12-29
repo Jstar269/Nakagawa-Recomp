@@ -1057,11 +1057,11 @@ ends the section is stepped over in translated code, and the interpreter stops a
 with `unsupported-interpreter-form`. The words after the section are no part of the body, unless a
 branch of the body goes there: whatever they hold, they cannot make it untranslatable.
 
-The padding that ends a section can be an entry of its own: the word after the last return, or one
-that a pointer names. As a rule nothing runs it, and then its body has no such exit, so the output
-of a program that runs off nowhere holds none. Where the analysis finds a call, a jump or a line
-that comes to it, it leaves as any other code does. Only a computed jump to padding that nothing
-else reaches still returns to its caller.
+The word after the last return can start a body of padding. Where a line, a direct transfer or a
+code pointer reaches it, that body leaves by the same TAIL as any other (#6200). A `jr` or `jalr`
+through a pointer to the final `nop` words thus stops at the same address as in the interpreter.
+Padding found only because it follows a return keeps its old output. A computed jump to an
+address without a body still goes through runtime dispatch.
 
 **Entry splitting.** A body owns the code it reaches from its entry. Straight-line fall-through and
 `j` into another entry already leave through TAIL transfers, but a conditional branch, taken or not
