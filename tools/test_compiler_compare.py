@@ -1648,11 +1648,13 @@ class WorkloadRuntimeTests(unittest.TestCase):
     def test_both_audio_links_honor_lld(self) -> None:
         make = shutil.which("mingw32-make") or shutil.which("make")
         if not make:
-            self.skipTest("needs Make")
-        for target in ("audio-selftest", "audio-resampler-bench"):
-            command = [make, "-n", "-f", "mk/selftests.mk", "CC=gcc", "LDFLAGS=-fuse-ld=lld", target]
-            recipe = subprocess.check_output(command, cwd=compiler_compare.ROOT, text=True)
-            self.assertIn("-fuse-ld=lld", recipe.split(), target)
+            self.skipTest("TOOLCHAIN_MISSING: needs Make")
+        with tempfile.TemporaryDirectory() as scratch:
+            for target in ("audio-selftest", "audio-resampler-bench"):
+                command = [make, "-n", "-f", "mk/selftests.mk", f"BUILD_ROOT={Path(scratch).as_posix()}", "CC=gcc",
+                           "LDFLAGS=-fuse-ld=lld", target]
+                recipe = subprocess.check_output(command, cwd=compiler_compare.ROOT, text=True)
+                self.assertIn("-fuse-ld=lld", recipe.split(), target)
 
     def test_host_address_and_pass_times_change_but_guest_results_must_match(self) -> None:
         import run_perf_benchmarks as bench
@@ -1727,8 +1729,10 @@ class WorkloadRuntimeTests(unittest.TestCase):
         from test_perf_summary_diff import summary
 
         make = shutil.which("mingw32-make") or shutil.which("make")
-        if not make or not shutil.which("gcc"):
-            self.skipTest("needs Make and GCC")
+        if not make:
+            self.skipTest("TOOLCHAIN_MISSING: needs Make")
+        if not shutil.which("gcc"):
+            self.skipTest("TOOLCHAIN_MISSING: needs GCC")
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             build = root / "audio"

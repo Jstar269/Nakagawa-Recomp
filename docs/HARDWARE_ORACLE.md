@@ -158,7 +158,7 @@ results, without the first screen fills. Both renderers give every printed word 
 
 The software renderer gives 15 of the 16 jobs of `exact/texture`. Job 0 of experiment 93 gives 4413d502 on both
 renderers, where the PSP gives 1b5092a1: one CRC for twelve triangles cannot tell coverage from the choice of the
-mip level. On Vulkan three more jobs may be one step off per channel: job 0 of experiment 52, job 1 of experiment 53
+mip level. On Vulkan three more jobs may be one or two steps off per channel: job 0 of experiment 52, job 1 of experiment 53
 and job 1 of experiment 114 multiply or blend two colours, which every card rounds its own way.
 
 ### Lighting and patches

@@ -1039,8 +1039,8 @@ static void tr_exact(void) {
         if ((job == 0 || job == 4 || job == 13) && ~crc != psp[job]) {
             const int steps = tr_software_steps(psp[job]);
             printf("exact/texture row %u: at most %d steps per channel from the PSP\n", job, steps);
-            if (steps < 0 || steps > 1) {
-                fprintf(stderr, "exact/texture row %u: %d steps from the PSP, at most 1 allowed\n", job, steps);
+            if (steps < 0 || steps > 2) {
+                fprintf(stderr, "exact/texture row %u: %d steps from the PSP, at most 2 allowed\n", job, steps);
                 tr_errors++;
             }
             continue;

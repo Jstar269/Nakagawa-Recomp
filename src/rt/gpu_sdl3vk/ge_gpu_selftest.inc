@@ -13281,7 +13281,7 @@ static int wide_strips(void) {
  * pixel (`exact`, with w 2); elsewhere a readback is each pixel's top-left device sample. Nearest filter; the
  * texel names its row and column.
  * The two renderers against each other, not against a PSP. Every corner has the same `w`, 1 or 2: with 1 the
- * pixels are a PSP's (corner-grid), and the texture runs from edge to edge of them (ge_sprite_span). No
+ * pixels are a PSP's (corner-grid), and a texture that doesn't shrink runs from edge to edge of them (ge_sprite_span). No
  * cell puts a pixel's centre on a texel's edge with either: the renderers may round that apart. */
 static int xform_sprite_corners(int w) {
     static const struct { float x0, x1, y0, y1, u0, u1, v0, v1; int exact; } cells[] = {
@@ -13382,10 +13382,10 @@ static int xform_sprite_corners(int w) {
             fprintf(stderr, "gpu coherence selftest [wide-fill]: transform-mode sprite corners: w=%d scale=%d "
                             "(%u,%u) software=%08x vulkan=%08x\n", w, s_scale, i % 512u, i / 512u, (unsigned)sw[i], (unsigned)got);
     }
-    /* The first cell's own pixels: pixel k samples texel k + 1. Pixel (472, 103) of the fifth cell: with w 1 the
-     * texture runs over pixels 470 to 481 and 100 to 119, else from corner to corner. */
+    /* The first cell's own pixels: pixel k samples texel k + 1. Pixel (472, 103) of the fifth cell, which
+     * shrinks its texture: with either w it runs from corner to corner (ge_sprite_span). */
     uint32_t first = sw[0], last = sw[19u * 512u + 19u];
-    const uint32_t between = sw[103u * 512u + 472u] & 0xFFFFFFu, wanted = w == 1 ? 0x0708u : 0x0607u;
+    const uint32_t between = sw[103u * 512u + 472u] & 0xFFFFFFu, wanted = 0x0607u;
     if (between != wanted) {
         fprintf(stderr, "gpu coherence selftest [wide-fill]: transform-mode sprite corners: w=%d pixel (472,103) is "
                         "%06x in ge.c, not %06x\n", w, (unsigned)between, (unsigned)wanted);
@@ -26557,19 +26557,22 @@ static unsigned long long rof_sw_prims(void) {
     return n;
 }
 
-/* The kind "a sprite with corners off the pixel grid" in each mode, asked and not drawn. From corner to corner its
- * first pixel, 38, samples texel 39, which is under the sprite; from edge to edge of its pixels, as in transform
- * mode with w 1 (ge_sprite_span), it samples texel 41, beside it. */
+/* The kind "a sprite with corners off the pixel grid" in each mode, asked and not drawn. It shrinks its
+ * texture, so in every mode the coordinate runs from corner to corner (ge_sprite_span): its first pixel, 38, samples
+ * texel 39, which is under the sprite. A sprite of 3 texels in transform mode with w 1 runs from edge to edge of its
+ * pixels: pixel 38 samples texel 41, beside it, where through mode samples 40, under it. */
 static int rof_ask_modes(const char *name) {
-    static const struct { int persp; float rw; int forced; const char *what; } mode[] = {
-        { 0, 1.0f, 1, "through mode" }, { 1, 1.0f, 0, "transform mode, w 1" }, { 1, 0.5f, 1, "transform mode, w 2" },
+    static const struct { int persp; float rw, u0, u1; int forced; const char *what; } mode[] = {
+        { 0, 1.0f, 37.25f, 61.25f, 1, "through mode" }, { 1, 1.0f, 37.25f, 61.25f, 1, "transform mode, w 1" },
+        { 1, 0.5f, 37.25f, 61.25f, 1, "transform mode, w 2" },
+        { 0, 1.0f, 40.625f, 43.625f, 1, "through mode, 1:1" }, { 1, 1.0f, 40.625f, 43.625f, 0, "transform mode, w 1, 1:1" },
     };
     int ok = ge_run_list(rof_list(&k_rof[0]), 0) == 0;
     s_ge->tex_enable = 1;
     for (unsigned i = 0; ok && i < sizeof mode / sizeof mode[0]; i++) {
         const float rw = mode[i].rw, q = mode[i].persp ? rw : 1.0f;
-        const GeVtx a = { .x = 38.25f, .y = 10.0f, .u = 37.25f * q, .v = 5.0f * q, .rw = rw };
-        const GeVtx b = { .x = 41.25f, .y = 60.0f, .u = 61.25f * q, .v = 55.0f * q, .rw = rw };
+        const GeVtx a = { .x = 38.25f, .y = 10.0f, .u = mode[i].u0 * q, .v = 5.0f * q, .rw = rw };
+        const GeVtx b = { .x = 41.25f, .y = 60.0f, .u = mode[i].u1 * q, .v = 55.0f * q, .rw = rw };
         s_own_fba = UINT32_MAX;                /* a new decode: no earlier primitive's pixels */
         const int forced = sprite_own_forced(&a, &b, mode[i].persp) == GEGPU_FALLBACK_TEXTURE;
         if (forced == mode[i].forced) continue;
@@ -30597,7 +30600,8 @@ static int coherence_run_tile_texture_read_box(void) {
         { "device pixel centres", 16, 16, 1, 32, 80, 40, 96, 56, 144, 16, 176, 48, 1, 0, 0, 0, 80, 48,
           sc > 1 ? 0xffu : 0u },
         { "repeat seam", 380, 20, 1, 1, 120, 40, 136, 56, -8, 16, 8, 32, 0, 0, 0, 0, 124, 44, 0xffu },
-        { "corners between pixels", sc == 1 ? 24 : sc == 2 ? 20 : 18, 20, 1, 1, 160.9f, 40, 161.9f, 56, 144, 16, 160, 32, 1,
+        /* 16 texels over one pixel, from 160.875 on the 28.4 grid: a sample at 161 + d reads 144 + 16 * (0.125 + d). */
+        { "corners between pixels", 18 + 8 / sc, 20, 1, 1, 160.9f, 40, 161.9f, 56, 144, 16, 160, 32, 1,
           0, 0, 0, 161, 44, 0xffu },
         /* One pixel wide and sixteen texels of u down: taken across, u would stay 8 / scale texels inside both ends. */
         { "turned by 90 degrees", 16, 17, 1, 1, 201, 40, 200, 56, 144, 18, 160, 17, 0, 0, 0, 0, 200, 40, 0xffu, 0, 0 },
