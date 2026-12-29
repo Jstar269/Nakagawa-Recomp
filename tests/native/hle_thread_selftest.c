@@ -49405,11 +49405,9 @@ static void test_vblank_subintr_measured_codes(void) {
     for (uint32_t no = 0u; no < 16u; no++)
         (void)td24b_dispatch4(NID_SCE_KERNEL_RELEASE_SUBINTR, 30u, no, 0u, 0u);
 
-    /* "sceKernelRegisterSubIntrHandler interrupts" and the Release interrupts loop. Line 25
-     * (the GE interrupt) answers 0 to both on the PSP, but this runtime delivers no GE
-     * sub-interrupt, so both stop the run by name instead (checked below). */
+    /* Include the GE (line 25, slot 0) in both recorded loops. */
+    uint32_t stops = sr_hle_test_unmodelled_stops();
     for (int line = -2; line < 70; line++) {
-        if (line == 25) continue;
         uint32_t reg = td24b_dispatch4(NID_SCE_KERNEL_REGISTER_SUBINTR, (uint32_t)line, 0u,
                                        handler, arg);
         uint32_t rel = td24b_dispatch4(NID_SCE_KERNEL_RELEASE_SUBINTR, (uint32_t)line, 0u, 0u, 0u);
@@ -49420,12 +49418,13 @@ static void test_vblank_subintr_measured_codes(void) {
                    rel == subintr_code(k_subintr_release_lines[line + 2]),
                what);
     }
-    uint32_t stops = sr_hle_test_unmodelled_stops();
-    (void)td24b_dispatch4(NID_SCE_KERNEL_REGISTER_SUBINTR, 25u, 0u, handler, arg);
-    (void)td24b_dispatch4(NID_SCE_KERNEL_RELEASE_SUBINTR, 25u, 0u, 0u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops, "no stop for a recorded interrupt line");
+    (void)td24b_dispatch4(NID_SCE_KERNEL_REGISTER_SUBINTR, 25u, 16u, handler, arg);
+    (void)td24b_dispatch4(NID_SCE_KERNEL_RELEASE_SUBINTR, 25u, 31u, 0u, 0u);
     (void)td24b_dispatch4(NID_SCE_KERNEL_ENABLE_SUBINTR, 25u, 0u, 0u, 0u);
-    expect(sr_hle_test_unmodelled_stops() == stops + 3u,
-           "GE-interrupt sub-interrupt calls stop the run by name instead of answering 0");
+    (void)td24b_dispatch4(NID_SCE_KERNEL_DISABLE_SUBINTR, 25u, 0u, 0u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 4u,
+           "GE upper slots and explicit toggles still stop by name");
 
     /* "sceKernelRegisterSubIntrHandler sub interrupts": sub-interrupts -2 to 69 of line 30. */
     for (int no = -2; no < 70; no++) {
@@ -64233,7 +64232,7 @@ enum { GSH_MAX_CALLS = 32 };
 static unsigned s_gsh_sig_calls, s_gsh_fin_calls, s_gsh_seq;
 static uint32_t s_gsh_id[GSH_MAX_CALLS], s_gsh_arg, s_gsh_a2, s_gsh_mark_in, s_gsh_mark_out;
 static unsigned s_gsh_last_sig_seq, s_gsh_fin_seq;
-static uint32_t s_gsh_fin_id, s_gsh_fin_pc, s_gsh_first_pc;
+static uint32_t s_gsh_fin_id, s_gsh_fin_arg, s_gsh_fin_pc, s_gsh_first_pc;
 static uint32_t s_gsh_before, s_gsh_after, s_gsh_result;
 static int s_gsh_mode;              /* 0: record only; >0: the handler also calls a list API */
 static int s_gsh_fin_enqueue;       /* the finish callback enqueues GSH_LIST2 */
@@ -64288,6 +64287,7 @@ static void gsh_fin_fn(CpuState *cpu) {
     }
     s_gsh_fin_calls++;
     s_gsh_fin_id = cpu->r[4];
+    s_gsh_fin_arg = cpu->r[5];
     s_gsh_fin_pc = cpu->r[6];
     if (s_gsh_fin_calls == 1u) s_gsh_first_pc = s_gsh_fin_pc;
     s_gsh_fin_seq = ++s_gsh_seq;
@@ -64322,6 +64322,70 @@ static void gsh_reset_counts(void) {
     (void)ge_run_list(0x08948800u, 0);
 }
 
+/* #2640: pspautotests intr/registersub and releasesub record slot 0 only. The slot
+ * mapping is PPSSPP-derived (sceGe.cpp GeIntrHandler::run). PSP-GE-SIGNAL-002
+ * records the arguments and mask for sceGeSetCallback, not direct registration. */
+static void test_ge_subintr(void) {
+    const uint32_t reg = NID_SCE_KERNEL_REGISTER_SUBINTR, rel = NID_SCE_KERNEL_RELEASE_SUBINTR;
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    static int runs;
+    /* The callback table survives sr_hle_init. Start with our two pairs free. */
+    (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, 0u, 0u, 0u, 0u);
+    (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, 7u, 0u, 0u, 0u);
+    gsh_reset_counts();
+    gsh_write_list(GSH_LIST, 1u);
+    rt_capture_begin();
+    const uint32_t null_reg = gsw_call(reg, 25u, 15u, 0u, 0u);
+    const uint32_t empty = gsw_call(rel, 25u, 15u, 0u, 0u);
+    expect(count_occurrences(rt_capture_end(), "PPSSPP-derived, not PSP-measured: GE sub-interrupts") ==
+               (runs++ == 0), "GE sub-interrupts report their source once per run");
+    expect(null_reg == 0u && empty == 0x80020068u, "a null GE handler holds no slot");
+    expect(gsw_call(reg, 25u, 32u, GSH_SIG_FN, 0u) == 0x80020065u &&
+               gsw_call(rel, 25u, ~0u, 0u, 0u) == 0x80020065u,
+           "GE sub-interrupt numbers outside the table are illegal");
+    expect(gsw_call(reg, 25u, 0u, GSH_SIG_FN, GSH_SIG_ARG) == 0u &&
+               gsw_call(reg, 25u, 1u, GSH_FIN_FN, GSH_FIN_ARG) == 0u &&
+               gsw_call(reg, 25u, 0u, GSH_FIN_FN, 1u) == 0x80020067u,
+           "GE sub-interrupts keep the first handler for each slot");
+    const uint32_t flags = gsw_call(NID_SCE_KERNEL_CPU_SUSPEND_INTR, 0u, 0u, 0u, 0u);
+    (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, 0u, 0u);
+    expect(!s_gsh_sig_calls && !s_gsh_fin_calls, "GE sub-interrupts wait under the CPU mask");
+    (void)gsw_call(NID_SCE_KERNEL_CPU_RESUME_INTR, flags, 0u, 0u, 0u);
+    expect(s_gsh_sig_calls == 1u && s_gsh_id[0] == 0x1234u && s_gsh_arg == GSH_SIG_ARG &&
+               s_gsh_a2 == GSH_LIST + 12u && s_gsh_fin_calls == 1u && s_gsh_fin_id == 0x5678u &&
+               s_gsh_fin_arg == GSH_FIN_ARG && s_gsh_fin_pc == GSH_LIST + 24u &&
+               s_gsh_fin_seq > s_gsh_last_sig_seq,
+           "GE sub-interrupts run on resume with the signal and finish arguments");
+    expect(gsw_call(rel, 25u, 0u, 0u, 0u) == 0u && gsw_call(rel, 25u, 0u, 0u, 0u) == 0x80020068u,
+           "GE release removes the signal handler once");
+    (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, 0u, 0u);
+    expect(s_gsh_sig_calls == 1u && s_gsh_fin_calls == 2u, "GE release leaves finish live");
+
+    MEM_W32(GSH_CB + 12u, 1u);
+    expect(gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB, 0u, 0u, 0u) == 0u &&
+               gsw_call(reg, 25u, 0u, GSH_SIG_FN, 2u) == 0x80020067u,
+           "GE direct registration shares handlers but does not reserve a callback ID");
+    (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, 0u, 0u);
+    expect(s_gsh_sig_calls == 2u && s_gsh_fin_calls == 3u && s_gsh_fin_arg == GSH_FIN_ARG,
+           "sceGeSetCallback fills the empty slot and keeps the direct finish handler");
+    expect(gsw_call(NID_SCE_GE_UNSET_CALLBACK, 0u, 0u, 0u, 0u) == 0u &&
+               gsw_call(rel, 25u, 1u, 0u, 0u) == 0x80020068u,
+           "sceGeUnsetCallback removes both GE sub-interrupts");
+    (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, 0u, 0u);
+    expect(!sr_hle_test_ge_callback_signal_func(0u) && s_gsh_sig_calls == 2u &&
+               s_gsh_fin_calls == 3u && sr_hle_test_unmodelled_stops() == stops,
+           "the unset GE handlers never run again");
+    MEM_W32(GSH_CB + 12u, GSH_FIN_ARG);
+    expect(gsw_call(reg, 25u, 15u, GSH_FIN_FN, 42u) == 0u, "GE slot 15 registers");
+    const uint32_t mask = gsw_call(NID_SCE_KERNEL_CPU_SUSPEND_INTR, 0u, 0u, 0u, 0u);
+    (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, 7u, 0u);
+    (void)gsw_call(rel, 25u, 15u, 0u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 1u, "release during a pending finish stops by name");
+    (void)gsw_call(NID_SCE_KERNEL_CPU_RESUME_INTR, mask, 0u, 0u, 0u);
+    expect(s_gsh_fin_calls == 4u && s_gsh_fin_arg == 42u && gsw_call(rel, 25u, 15u, 0u, 0u) == 0u,
+           "GE slot 15 is the finish handler for ID 7");
+}
+
 static void test_ge_signal_handler_dispatch(void) {
     reset_fixture();
     sr_hle_init();
@@ -64333,6 +64397,7 @@ static void test_ge_signal_handler_dispatch(void) {
     MEM_W32(GSH_CB + 8u, GSH_FIN_FN);
     MEM_W32(GSH_CB + 12u, GSH_FIN_ARG);
     for (uint32_t w = 0; w < 16u; w += 4u) MEM_W32(GSH_CB_NULL + w, 0u);
+    test_ge_subintr();
     s_gsh_cbid = gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB, 0u, 0u, 0u);
     expect(s_gsh_cbid < 16u, "GE signal dispatch: the signal and finish callbacks register");
     char msg[256];
