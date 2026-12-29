@@ -201,6 +201,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-savedata-nodata"
 #define HLE_TEST_ID "PSP-HLE-SAVEDATA-NODATA-001"
 #define HLE_LOG "host0:/hle_savedata_nodata_log.txt"
+#define NK_PROBE_DIALOG_FRAME   /* a person answers its dialogs */
 #elif PSP_ORACLE_CASE == HLE_CASE_UTILITY_NONE
 #define HLE_CAMPAIGN_ID "hle-utility-none"
 #define HLE_TEST_ID "PSP-HLE-UTILITY-NONE-001"
@@ -237,14 +238,17 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-utility-attended-netconf"
 #define HLE_TEST_ID "PSP-HLE-UTILITY-DIALOG-003"
 #define HLE_LOG "host0:/hle_utility_attended_netconf_log.txt"
+#define NK_PROBE_DIALOG_FRAME   /* a person answers its dialogs */
 #elif PSP_ORACLE_CASE == HLE_CASE_UTILITY_ATTENDED_SHARING
 #define HLE_CAMPAIGN_ID "hle-utility-attended-sharing"
 #define HLE_TEST_ID "PSP-HLE-UTILITY-DIALOG-004"
 #define HLE_LOG "host0:/hle_utility_attended_sharing_log.txt"
+#define NK_PROBE_DIALOG_FRAME   /* a person answers its dialogs */
 #elif PSP_ORACLE_CASE == HLE_CASE_UTILITY_ATTENDED_GAMEDATA
 #define HLE_CAMPAIGN_ID "hle-utility-attended-gamedata"
 #define HLE_TEST_ID "PSP-HLE-UTILITY-DIALOG-005"
 #define HLE_LOG "host0:/hle_utility_attended_gamedata_log.txt"
+#define NK_PROBE_DIALOG_FRAME   /* a person answers its dialogs */
 #elif PSP_ORACLE_CASE == HLE_CASE_ADHOCCTL_SWITCH
 #define HLE_CAMPAIGN_ID "hle-adhocctl-switch"
 #define HLE_TEST_ID "PSP-HLE-ADHOCCTL-SWITCH-001"
@@ -2322,9 +2326,10 @@ static int hle_run(void)
    hle-savedata-getsize: GetStatus once a vblank, Update(1) while VISIBLE, ShutdownStart once at
    QUIT, done at NONE after an accepted ShutdownStart; at most HLE_ND_POLL_VBLANKS polls, or
    HLE_ND_DIALOG_POLL_VBLANKS (under 30 s) for the two dialog modes. A dialog not done by its
-   bound records the TIMEOUT outcome; if it was still VISIBLE the probe calls ShutdownStart once
-   and records its return. After any TIMEOUT no further savedata call is made: every later
-   dialog cell records SKIP (result 2), and the Memory Stick cleanups still run. A TIMEOUT, a
+   bound records the TIMEOUT outcome, and gets no ShutdownStart: that call never returned for a
+   dialog that was still RUNNING (2026-12-01, boot 276). After any TIMEOUT no further savedata
+   call is made: every later dialog cell records SKIP (result 2), and the Memory Stick cleanups
+   still run. The case runs over the harness's frame, or nobody would see the two dialogs. A TIMEOUT, a
    SKIP from the precheck or a probe directory left behind makes COMPLETE report FAIL. Game
    context only: under the XMB a dialog stays at INIT (PSP-HLE-UTILITY-NONE-001 note).
 
@@ -2364,6 +2369,7 @@ static int hle_run(void)
 #include <stddef.h>
 
 #define HLE_ND_PARAM_BYTES 0x600u
+#define HLE_ND_FRAME 0xFF302010u   /* dark blue, behind the dialog */
 #define HLE_ND_STATUS_NONE 0
 #define HLE_ND_STATUS_VISIBLE 2
 #define HLE_ND_STATUS_QUIT 3
@@ -2610,6 +2616,7 @@ static int hle_nd_run(const char *step, uint32_t polls, uint32_t *w)
     uint32_t outcome = init >= 0 ? HLE_ND_OUTCOME_TIMEOUT : HLE_ND_OUTCOME_INIT_REFUSED;
     const uint32_t bound = init >= 0 ? polls : 1u;
     for (uint32_t i = 0; i < bound; i++) {
+        hle_frame_begin(HLE_ND_FRAME);
         const int status = sceUtilitySavedataGetStatus();
         w[3]++;
         w[6] = (uint32_t)status;
@@ -2636,14 +2643,10 @@ static int hle_nd_run(const char *step, uint32_t polls, uint32_t *w)
             break;
         }
         (void)sceDisplayWaitVblankStart();
+        hle_frame_end();
     }
     if (outcome == HLE_ND_OUTCOME_TIMEOUT) {
-        /* No later cell makes a savedata call. A dialog still VISIBLE gets one ShutdownStart. */
-        s_nd_stuck = 1u;
-        if (last == HLE_ND_STATUS_VISIBLE && !shutdown_called) {
-            hle_step(step);
-            w[5] = (uint32_t)sceUtilitySavedataShutdownStart();
-        }
+        s_nd_stuck = 1u;   /* no later cell makes a savedata call */
     }
     w[4] = outcome;
     return init;
@@ -3058,7 +3061,7 @@ static void hle_nd_data_cleanup(void)
     hle_record("data-cleanup", "PASS", out[7], out, HLE_ND_DATA_CLEANUP_WORDS);
 }
 
-static int hle_run(void)
+static int hle_nd_cells(void)
 {
     for (uint32_t i = 0; i < HLE_ND_DATA_BYTES; i++) {
         s_nd_data[i] = (uint8_t)(i * 7u + 0x4eu);
@@ -3121,6 +3124,11 @@ static int hle_run(void)
     hle_nd_erase_cell("nodir-delete", SCE_UTILITY_SAVEDATA_DELETE, HLE_ND_NODIR, HLE_ND_DATA_FILE,
                       HLE_ND_DIALOG_POLL_VBLANKS);
     return !s_nd_skip && !s_nd_stuck && s_nd_bad == 0u;
+}
+
+static int hle_run(void)
+{
+    return hle_over_frame(hle_nd_cells);
 }
 
 #endif /* HLE_CASE_SAVEDATA_NODATA */
@@ -5753,18 +5761,18 @@ static int hle_run(void)
    - <t>-attended (24 words, the timing record's layout and meanings above; result InitStart's
      return): InitStart, then a poll every vblank for at most HLE_UD_ATTEND_POLLS polls (about
      90 s, the attended window), Update(1) on every RUNNING poll, the one ShutdownStart at
-     FINISHED, and nothing else, until the status is NONE again. A run
-     still not at NONE when the window ends is recorded as stuck (outcome 1) and makes COMPLETE
-     report FAIL. Stuck in RUNNING it gets no ShutdownStart, because on boot 276 that call never
-     returned; stuck in another status it gets one more. Either way that boot then needs a power cycle.
+     FINISHED, and nothing else, until the status is NONE again. A run still not at NONE when
+     the window ends is recorded as stuck (outcome 1) and makes COMPLETE report FAIL; that boot
+     then needs a power cycle. Every picture is drawn over the harness's frame.
    - <t>-attended-shutdown (20 words; result the run's ShutdownStart calls): the first
      ShutdownStart made in each status, NONE, INIT, RUNNING, FINISHED, SHUTDOWN in that order,
      four words each: its return, its vblank, GetStatus just before it and GetStatus just after
      it (all four HLE_SENTINEL when none was made in that status). The probe makes the FINISHED
-     one, one on the first SHUTDOWN poll, one on the poll that finds NONE again, and one in INIT
-     only when the window ends there. It makes none in RUNNING since boot 276
-     (HLE_UD_ATTEND_RUN_PROBE below), where that call never returned. A step marker precedes each,
-     and a status that moves on while the marker is written shows in the before word.
+     one, one on the first SHUTDOWN poll and one on the poll that finds NONE again. It makes none
+     in INIT or RUNNING: in RUNNING the call answered 0x80110001 on boots 204, 206 and 211, but
+     on 2026-12-01 (boot 276, a dialog on the screen) it never returned and the PSP switched
+     itself off. A step marker precedes each call, and a status that moves on while the marker is
+     written shows in the before word.
    Records, in order: netconf-setup, netconf-attended, netconf-attended-shutdown,
    netconf-teardown (189); the same for sharing (190); gamedata-precheck, gamedata-attended,
    gamedata-attended-shutdown, gamedata-cleanup (191). Setup, teardown, precheck and cleanup are
@@ -6355,14 +6363,7 @@ static void hle_ud_states(const char *init_id, const char *running_id, const cha
 
 #if HLE_UD_ATTENDED
 #define HLE_UD_ATTEND_POLLS 5400u    /* the attended window: about 90 s of vblanks */
-/* The RUNNING poll that would get a ShutdownStart while the dialog is RUNNING. 0: none. On a PSP-3000
-   (2026-12-01, boot 276, game context) netconf's at poll 30 never returned and the console powered
-   itself off, so the attended runs no longer make that call.
-   Still missing here before another attended run: a frame. A dialog draws only on top of one that the
-   program scans out, and standalone PSPLink scans none out, so on boot 276 it ran behind a black
-   screen. The runs of boots 278, 280 and 286 drew one (branch oracle/psp-night-20261130, 52732dfa8,
-   288ab7a0e); that code waits for the GE without a bound, so it is not taken over as it is. */
-#define HLE_UD_ATTEND_RUN_PROBE 0u
+#define HLE_UD_ATTEND_FRAME 0xFF302010u   /* dark blue, behind the dialog */
 #define HLE_UD_ATTEND_SLOTS 5u       /* one per status, NONE to SHUTDOWN */
 #define HLE_UD_ATTEND_SLOT_WORDS 4u
 #define HLE_UD_ATTEND_SD_WORDS 20u
@@ -6403,15 +6404,16 @@ static void hle_ud_attend_shutdown(HleUdRun *r, int status)
 }
 
 /* The attended drive: a poll every vblank for at most HLE_UD_ATTEND_POLLS polls until the dialog
-   is back at NONE. Update(1) while RUNNING; ShutdownStart at FINISHED, on the first SHUTDOWN poll
-   and at NONE again, never in RUNNING. Only the person at the console ends a RUNNING dialog. */
+   is back at NONE. Update(1) while RUNNING; ShutdownStart once at FINISHED, on the first
+   SHUTDOWN poll and at NONE again, and never while the dialog is INIT or RUNNING: only the
+   person at the console ends it, and a window that ends first leaves it up. */
 static void hle_ud_attend_drive(HleUdRun *r)
 {
-    uint32_t running = 0;
     uint32_t idle = 0;
     int shutdown_probed = 0;
     r->outcome = HLE_UD_OUT_STUCK;
     for (uint32_t i = 0; i < HLE_UD_ATTEND_POLLS; i++) {
+        hle_frame_begin(HLE_UD_ATTEND_FRAME);
         const int status = hle_ud_poll(r);
         if (status < 0) {
             r->outcome = HLE_UD_OUT_STATUS_ERROR;
@@ -6425,13 +6427,8 @@ static void hle_ud_attend_drive(HleUdRun *r)
                 return;
             }
         } else if (status == HLE_UD_STATUS_RUNNING) {
-            running++;
-            if (HLE_UD_ATTEND_RUN_PROBE != 0u && running == HLE_UD_ATTEND_RUN_PROBE && !r->accepted) {
-                hle_ud_attend_shutdown(r, status);
-            } else {
-                (void)r->t->update(1);
-                r->updates++;
-            }
+            (void)r->t->update(1);
+            r->updates++;
         } else if (status == HLE_UD_STATUS_FINISHED) {
             if (!r->accepted && !r->finish_called) {
                 r->finish_called = 1;
@@ -6444,11 +6441,7 @@ static void hle_ud_attend_drive(HleUdRun *r)
             }
         }
         (void)sceDisplayWaitVblankStart();
-    }
-    /* The window ended with the dialog still up, and the run is recorded as stuck. A RUNNING dialog
-       gets no ShutdownStart: on boot 276 that call never returned. */
-    if (r->last != HLE_UD_STATUS_RUNNING) {
-        hle_ud_attend_shutdown(r, r->last);
+        hle_frame_end();
     }
 }
 
@@ -6843,7 +6836,7 @@ static int hle_run(void)
 
 #if PSP_ORACLE_CASE == HLE_CASE_UTILITY_ATTENDED_NETCONF
 /* Attended: netconf alone (no game sharing before it), dismissed by the person at the console. */
-static int hle_run(void)
+static int hle_ud_attend_cells(void)
 {
     uint32_t stage = 0;
     const uint32_t reason = hle_ud_netconf_setup(&stage);
@@ -6855,7 +6848,7 @@ static int hle_run(void)
 
 #if PSP_ORACLE_CASE == HLE_CASE_UTILITY_ATTENDED_SHARING
 /* Attended: game sharing alone, dismissed by the person at the console. */
-static int hle_run(void)
+static int hle_ud_attend_cells(void)
 {
     uint32_t stage = 0;
     const uint32_t reason = hle_ud_sharing_setup(&stage);
@@ -6868,12 +6861,19 @@ static int hle_run(void)
 #if PSP_ORACLE_CASE == HLE_CASE_UTILITY_ATTENDED_GAMEDATA
 /* Attended: the gamedata install dialog alone, after its precheck (no disc, no directory),
    dismissed by the person at the console; the probe-owned directory is cleaned up after. */
-static int hle_run(void)
+static int hle_ud_attend_cells(void)
 {
     const uint32_t reason = hle_ud_gamedata_precheck();
     hle_ud_attended("gamedata-attended", "gamedata-attended-shutdown", &k_ud_gamedata, reason);
     hle_ud_gamedata_cleanup(reason);
     return s_ud_fail == 0u;
+}
+#endif
+
+#if HLE_UD_ATTENDED
+static int hle_run(void)
+{
+    return hle_over_frame(hle_ud_attend_cells);
 }
 #endif
 

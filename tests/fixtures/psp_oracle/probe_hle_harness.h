@@ -97,6 +97,141 @@ __asm__(
     ".text\n");
 #endif /* NK_PROBE_MODULE_CALLS */
 
+#ifdef NK_PROBE_DIALOG_FRAME
+/* A frame for a case that shows a system dialog. The dialog draws over the program's own picture,
+   with the GE, and is seen only while the program shows one. Started from the game menu, PSPLink
+   shows none: on 2026-12-01 (boot 276) a dialog ran on a black screen and nobody could answer it.
+
+   hle_over_frame() runs a case's cells over such a picture (two of 480x272, 8888, at VRAM 0 and
+   0x88000, depth at 0x110000). A dialog's poll loop calls hle_frame_begin(), then the dialog's
+   Update, the vblank and hle_frame_end(), as a game does.
+
+   No wait for the GE is without a bound, and libpspgu's GE callbacks, which are code of this
+   module, are always removed before the case returns. The three functions below are probe.c's (its
+   comments say why each step is there), and tools/test_psp_oracle.py keeps the two copies alike. */
+#include <pspdisplay.h>
+#include <pspge.h>
+#include <pspgu.h>
+
+#define GE_IDLE_DEADLINE_US 500000u
+#define GE_IDLE_POLL_US 100u
+
+typedef struct {
+    int list_state;
+    int draw_state;
+    uint32_t elapsed_us;
+    int idle;
+} GeIdleWait;
+
+typedef struct {
+    uint32_t reset_issued;
+    int reset_rc;
+    int draw_state;
+    uint32_t elapsed_us;
+    int idle;
+    uint32_t term_called;
+} GeGuTeardown;
+
+static GeIdleWait ge_wait_idle(int qid, uint32_t deadline_us) {
+    GeIdleWait w;
+    const uint32_t start = sceKernelGetSystemTimeLow();
+    for (;;) {
+        w.list_state = qid >= 0 ? sceGeListSync(qid, 1) : qid;
+        w.draw_state = sceGeDrawSync(1);
+        w.elapsed_us = (uint32_t)(sceKernelGetSystemTimeLow() - start);
+        w.idle = w.draw_state == PSP_GE_LIST_DONE;
+        if (w.idle || w.elapsed_us >= deadline_us) {
+            return w;
+        }
+        sceKernelDelayThread(GE_IDLE_POLL_US);
+    }
+}
+
+static int ge_reset_queues(GeIdleWait *after) {
+    PspGeBreakParam param;
+    memset(&param, 0, sizeof(param));
+    const int rc = sceGeBreak(1, &param);
+    *after = ge_wait_idle(-1, GE_IDLE_DEADLINE_US);
+    return rc;
+}
+
+static GeGuTeardown ge_gu_teardown(int init_rc, int own_cbid) {
+    GeGuTeardown t;
+    memset(&t, 0, sizeof(t));
+    GeIdleWait w = ge_wait_idle(-1, GE_IDLE_DEADLINE_US);
+    t.elapsed_us = w.elapsed_us;
+    if (!w.idle) {
+        t.reset_issued = 1u;
+        t.reset_rc = ge_reset_queues(&w);
+        t.elapsed_us += w.elapsed_us;
+    }
+    t.draw_state = w.draw_state;
+    t.idle = w.idle;
+    if (own_cbid >= 0) {
+        (void)sceGeUnsetCallback(own_cbid);
+    }
+    if (init_rc >= 0) {
+        sceGuTerm();
+        t.term_called = 1u;
+    }
+    return t;
+}
+
+static unsigned int __attribute__((aligned(64))) s_frame_list[1024];
+static int s_frame_on;
+
+/* The next picture, cleared to `colour` (0xAABBGGRR). */
+static void hle_frame_begin(uint32_t colour)
+{
+    if (!s_frame_on) {
+        return;
+    }
+    sceGuStart(GU_DIRECT, s_frame_list);
+    sceGuClearColor(colour);
+    sceGuClearDepth(0);
+    sceGuClear(GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT);
+    sceGuFinish();
+    (void)ge_wait_idle(-1, GE_IDLE_DEADLINE_US);
+}
+
+/* After the vblank: show it. */
+static void hle_frame_end(void)
+{
+    if (s_frame_on) {
+        (void)sceGuSwapBuffers();
+    }
+}
+
+/* `run` over the frame: what it returns, or 0 when there was no frame or the GE stayed busy. */
+static int hle_over_frame(int (*run)(void))
+{
+    const int init_rc = sceGuInit();
+    if (init_rc >= 0) {
+        sceGuStart(GU_DIRECT, s_frame_list);
+        sceGuDrawBuffer(GU_PSM_8888, (void *)0, 512);
+        sceGuDispBuffer(480, 272, (void *)0x88000, 512);
+        sceGuDepthBuffer((void *)0x110000, 512);
+        sceGuOffset(2048 - 240, 2048 - 136);
+        sceGuViewport(2048, 2048, 480, 272);
+        sceGuDepthRange(0xc350, 0x2710);
+        sceGuScissor(0, 0, 480, 272);
+        sceGuEnable(GU_SCISSOR_TEST);
+        sceGuFinish();
+        (void)ge_wait_idle(-1, GE_IDLE_DEADLINE_US);
+        (void)sceDisplayWaitVblankStart();
+        sceGuDisplay(GU_TRUE);
+        s_frame_on = 1;
+    }
+    const int ok = run();
+    if (s_frame_on) {
+        s_frame_on = 0;
+        sceGuDisplay(GU_FALSE);
+    }
+    const GeGuTeardown down = ge_gu_teardown(init_rc, -1);
+    return ok && init_rc >= 0 && down.idle;
+}
+#endif /* NK_PROBE_DIALOG_FRAME */
+
 #ifndef NK_PROBE_MODULE_CALLS_HELPER   /* the helper module writes no record */
 
 static int s_log_failed;

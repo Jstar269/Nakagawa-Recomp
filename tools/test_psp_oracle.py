@@ -159,6 +159,14 @@ def probe_source(path: Path) -> str:
     return "".join(lines[:start]) + harness + "".join(lines[at[0] + 1:])
 
 
+def dialog_frame_source(fixture: Path) -> str:
+    """The harness's NK_PROBE_DIALOG_FRAME block, which probe_source() leaves out: the frame the
+    cases with a dialog to answer run over."""
+    header = (fixture / PROBE_HARNESS_HEADER).read_text(encoding="utf-8")
+    start = header.index("#ifdef NK_PROBE_DIALOG_FRAME\n")
+    return header[start:header.index("#endif /* NK_PROBE_DIALOG_FRAME */", start)]
+
+
 def _matched(match: re.Match[str] | None) -> re.Match[str]:
     """Return a regex match at call sites that already rely on it being present."""
     return cast(re.Match[str], match)
@@ -7129,12 +7137,49 @@ class GuTeardownContractTests(unittest.TestCase):
         for source in sorted(self.fixture.glob("*.c")):
             with self.subTest(source=source.name):
                 self.assertEqual(_gu_teardown_problems(source.read_text(encoding="utf-8")), [])
+        self.assertEqual(_gu_teardown_problems(dialog_frame_source(self.fixture)), [])
         code = _c_code(self.probe)
         owners = {name for name, body in _c_function_list(code) if "sceGuInit(" in body}
         self.assertIn("run_ge_nan", owners)
         self.assertIn("run_vram_mirror", owners)
         self.assertIn("ge_run_case", {name for name, body in _c_function_list(code)
                                       if "sceGeSetCallback(" in body})
+
+    def test_the_dialog_frame_uses_probe_c_s_waits_and_teardown(self) -> None:
+        frame = _c_code(dialog_frame_source(self.fixture))
+        own = {name: body for name, body in _c_function_list(frame)}
+        probe = {name: body for name, body in _c_function_list(_c_code(self.probe))}
+        for name in ("ge_wait_idle", "ge_reset_queues", "ge_gu_teardown"):
+            self.assertEqual(own[name], probe[name], name)
+        for define in ("GE_IDLE_DEADLINE_US", "GE_IDLE_POLL_US"):
+            line = re.search(rf"^#define {define} .*$", self.probe, re.MULTILINE)
+            self.assertIn(_matched(line).group(0) + "\n", frame)
+        # A case whose frame never came up, or whose GE stayed busy, does not report PASS.
+        self.assertIn("return ok && init_rc >= 0 && down.idle;", own["hle_over_frame"])
+        self.assertEqual(_unbounded_ge_sync_problems(PROBE_HARNESS_HEADER, frame), [])
+
+    def test_only_the_cases_with_a_dialog_to_answer_run_over_the_frame(self) -> None:
+        users = [path.name for path in sorted(self.fixture.glob("*.c"))
+                 if "NK_PROBE_DIALOG_FRAME" in path.read_text(encoding="utf-8")]
+        self.assertEqual(users, ["probe_hle_measure.c"])
+        text = (self.fixture / users[0]).read_text(encoding="utf-8")
+        head = text[:text.index('#include "probe_hle_harness.h"')]
+        blocks = re.split(r"^#(?:el)?if PSP_ORACLE_CASE == (\w+)\n", head, flags=re.MULTILINE)
+        self.assertEqual([macro for macro, body in zip(blocks[1::2], blocks[2::2])
+                          if "#define NK_PROBE_DIALOG_FRAME " in body],
+                         ["HLE_CASE_SAVEDATA_NODATA", "HLE_CASE_UTILITY_ATTENDED_NETCONF",
+                          "HLE_CASE_UTILITY_ATTENDED_SHARING", "HLE_CASE_UTILITY_ATTENDED_GAMEDATA"])
+        for cells in ("hle_nd_cells", "hle_ud_attend_cells"):
+            self.assertEqual(text.count("static int hle_run(void)\n{\n    return hle_over_frame("
+                                        f"{cells});\n}}\n"), 1)
+        # Every poll loop with a dialog to answer draws the picture first and shows it after the
+        # vblank.
+        for loop in ("static int hle_nd_run(", "static void hle_ud_attend_drive("):
+            body = text[text.index(loop):]
+            body = body[:body.index("\n}\n")]
+            order = [body.index("hle_frame_begin("), body.index("(void)sceDisplayWaitVblankStart();"),
+                     body.index("hle_frame_end();")]
+            self.assertEqual(order, sorted(order), loop)
 
     def test_the_teardown_check_refuses_each_leak(self) -> None:
         helper_term = "    if (init_rc >= 0) {\n        sceGuTerm();\n        t.term_called = 1u;\n    }\n"
@@ -7966,6 +8011,8 @@ def _c_walk(name, env, functions, defines, arrays, emit, active=()):
                  _c_value(args[1], env, defines, arrays), name)
         elif callee == "hle_step":
             emit("step", None, None, name)
+        elif callee == "hle_over_frame":  # the harness's: it runs the function it is given
+            _c_walk(args[0].strip(), {}, functions, defines, arrays, emit, active + (name,))
         elif callee in functions:
             params = functions[callee][0]
             inner = {p: _c_value(a, env, defines, arrays)
@@ -22152,7 +22199,7 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
             with self.subTest(campaign=campaign):
                 own = self.section.split(f"#if PSP_ORACLE_CASE == {macro}\n")
                 self.assertEqual(len(own), 2)
-                run = own[1][:own[1].index("#endif")]
+                run = own[1][own[1].index("\n{\n"):own[1].index("#endif")]
                 self.assertEqual(re.findall(r"\b(hle_ud_\w+)\(", run), calls)
                 self.assertIn(f'hle_ud_attended("{kind}-attended", "{kind}-attended-shutdown", '
                               f"&k_ud_{kind}, reason);", run)
@@ -22170,9 +22217,6 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
     def test_the_attended_drive_waits_for_the_person_and_cancels_nothing_early(self) -> None:
         code = self._code("HLE_CASE_UTILITY_ATTENDED_NETCONF")
         self.assertIn("#define HLE_UD_ATTEND_POLLS 5400u", code)
-        # No ShutdownStart while RUNNING: on boot 276 that call never returned and the console
-        # powered itself off.
-        self.assertIn("#define HLE_UD_ATTEND_RUN_PROBE 0u", code)
         drive = self._body(code, "static void hle_ud_attend_drive(HleUdRun *r)")
         # Bounded: one poll per vblank, at most the attended window.
         self.assertIn("for (uint32_t i = 0; i < HLE_UD_ATTEND_POLLS; i++) {", drive)
@@ -22180,17 +22224,18 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
         # No cancel bound ends a RUNNING or INIT dialog inside the window.
         for gone in ("HLE_UD_CANCEL_POLLS *", "HLE_UD_INIT_CANCEL_POLLS", "HLE_UD_RUN_SHUTDOWNS"):
             self.assertNotIn(gone, drive)
-        # Update(1) on every RUNNING poll; every ShutdownStart goes through the marked helper, once
-        # in each status.
-        self.assertIn("if (HLE_UD_ATTEND_RUN_PROBE != 0u && running == HLE_UD_ATTEND_RUN_PROBE && "
-                      "!r->accepted) {", drive)
+        # Update(1) on every RUNNING poll; every ShutdownStart goes through the marked helper, at
+        # NONE, FINISHED and SHUTDOWN. In RUNNING the call never returned (2026-12-01, boot 276)
+        # and the console switched itself off, so no branch and no path after the window makes it.
         self.assertEqual(drive.count("r->t->update(1)"), 1)
         self.assertNotIn("r->t->shutdown()", drive)
-        self.assertEqual(drive.count("hle_ud_attend_shutdown(r, "), 5)
-        # Nor when the window ends with nobody there: that dialog may still be RUNNING.
-        end = " ".join(drive[drive.rindex("(void)sceDisplayWaitVblankStart();"):].split())
-        self.assertIn("if (r->last != HLE_UD_STATUS_RUNNING) { hle_ud_attend_shutdown(r, r->last); }", end)
-        self.assertEqual(end.count("hle_ud_attend_shutdown(r, "), 1)
+        self.assertEqual(drive.count("hle_ud_attend_shutdown(r, status);"), 3)
+        self.assertEqual(drive.count("hle_ud_attend_shutdown("), 3)
+        running = drive[drive.index("} else if (status == HLE_UD_STATUS_RUNNING) {"):]
+        running = running[:running.index("} else if (status == HLE_UD_STATUS_FINISHED) {")]
+        self.assertNotIn("shutdown", running)
+        self.assertNotIn("HLE_UD_STATUS_INIT", drive)
+        self.assertTrue(drive.rstrip().endswith("hle_frame_end();\n    }"))
         helper = self._body(code, "static void hle_ud_attend_shutdown(HleUdRun *r, int status)")
         self.assertLess(helper.index('hle_ud_step(r->t, "shutdown");'),
                         helper.index("const int rc = r->t->shutdown();"))
@@ -22718,7 +22763,7 @@ class HleSavedataNodataProbeTests(unittest.TestCase):
         gate = gate.split("endif", 1)[0]
         self.assertEqual(
             gate.strip(),
-            "USER_MODE_IMPORT_GATE_ARGS += --exact-library "
+            "LIBS += -lpspgu\nUSER_MODE_IMPORT_GATE_ARGS += --exact-library "
             "sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C")
 
     def test_only_probe_owned_memory_stick_paths_are_written(self) -> None:
@@ -22753,7 +22798,7 @@ class HleSavedataNodataProbeTests(unittest.TestCase):
         self.assertIn("i < HLE_ND_ROOT_READS", precheck)
         self.assertIn("s_nd_skip = (dfd < 0 || !complete || matches) ? HLE_ND_SKIP_PRESENT : 0u;",
                       " ".join(precheck.split()))
-        run = self._function("static int hle_run(void)")
+        run = self._function("static int hle_nd_cells(void)")
         self.assertLess(run.index("hle_nd_precheck();"), run.index("hle_nd_load_cell("))
         reason = self._function("static uint32_t hle_nd_reason(uint32_t save)")
         self.assertLess(reason.index("s_nd_skip"), reason.index("s_nd_stuck"))
@@ -22778,12 +22823,14 @@ class HleSavedataNodataProbeTests(unittest.TestCase):
         self.assertLess(1790 / 59.94, 30.0)
         runner = self._function("static int hle_nd_run(")
         self.assertIn("for (uint32_t i = 0; i < bound; i++) {", runner)
-        self.assertEqual(runner.count("sceUtilitySavedataShutdownStart()"), 2)
+        # One ShutdownStart, at QUIT: for a dialog still up it never returned (boot 276).
+        self.assertEqual(self.code.count("sceUtilitySavedataShutdownStart()"), 1)
+        self.assertIn("} else if (status == HLE_ND_STATUS_QUIT && !shutdown_called) {\n"
+                      "            const int rc = sceUtilitySavedataShutdownStart();", runner)
         timeout = runner[runner.index("if (outcome == HLE_ND_OUTCOME_TIMEOUT) {"):]
         self.assertIn("s_nd_stuck = 1u;", timeout)
-        self.assertIn("if (last == HLE_ND_STATUS_VISIBLE && !shutdown_called) {", timeout)
         self.assertEqual(self.code.count("sceUtilitySavedataInitStart("), 1)
-        run = self._function("static int hle_run(void)")
+        run = self._function("static int hle_nd_cells(void)")
         calls = re.findall(r'hle_nd_\w+\("([a-z-]+)"', run)
         rows = [row for row, _ in parse_golden.HLE_SAVEDATA_NODATA_ROWS]
         self.assertEqual(calls, [row for row in rows if row not in (
