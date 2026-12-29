@@ -506,7 +506,7 @@ static void test_runtime_library_open(const char *exe, bool damaged) {
     assert(!app->runtime_check && refused == damaged && app->should_quit == damaged);
     if (damaged) {
         assert(!app->request_launch && !app->is_game_running);
-        assert(strcmp(error, "Nakagawa could not verify SDL3.dll. Install Nakagawa again.") == 0);
+        assert(strcmp(error, "SDL3.dll is damaged or can't be read. Install Nakagawa again.") == 0);
     } else {
         assert(player_app_take_launch_request(app, false) == 0);
     }
@@ -42213,7 +42213,7 @@ static void test_play_mode_settings(void) {
         assert(has_off);
         /* Audit 2026-11-17, F-bf5c0482: the table's ace_only is what tags and dims a game's
            row, and the part's sentence says it (the screen test's fixture reads the sentence). */
-        assert(info->ace_only == (strncmp(info->sentence, "Ace only", 8) == 0));
+        assert(info->ace_only == (strstr(info->sentence, "Ace only") != NULL));
         /* #5067 (owner decision): an Experimental part says so by the tag beside its row's name
            (player_enhanced_part_experimental), not in its name or at the start of its sentence.
            The screen test's fixture tags the same Experimental parts. */
@@ -48176,6 +48176,26 @@ static void test_discovery_card(void) {
     player_app_discovery_tick(app, 1, true);
     assert(app->discovery.count == 1 && !strcmp(app->discovery.rooms[0].label, "S?am / Tennis"));
     nk_lan_discovery_close(&host);
+    /* A search that can't start and a room that can't be shown each say which (#4085). The search
+       has no such network. The room has this device's own, which this test build refuses before a
+       socket opens. */
+    snprintf(app->local_play_card_address, sizeof(app->local_play_card_address), "192.0.2.1/24");
+    player_app_discovery_request(app);
+    player_app_discovery_tick(app, 2, true);
+    assert(!app->discovery.open && !strcmp(app->discovery_status, NK_UI_STR(SETTINGS_ROOM_FAILED)));
+    NkLanHostAddress own;
+    snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address), "%s",
+             nk_lan_host_local_addresses(&own, 1u) ? own.text : "192.168.255.254/24");
+    snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "%s",
+             app->settings.local_play_address);
+    snprintf(app->launch_session.config.local_play_host, sizeof(app->launch_session.config.local_play_host),
+             "%s", app->settings.local_play_address);
+    app->settings.local_play = app->running_local_play = app->is_game_running = app->local_play_room_open = true;
+    player_app_discovery_request(app);
+    assert(app->discovery.hosting);
+    player_app_discovery_tick(app, 3, true);
+    assert(!app->discovery.open && !strcmp(app->discovery_status, NK_UI_STR(SETTINGS_ROOM_SHOW_FAILED)));
+    app->settings.local_play = app->running_local_play = app->is_game_running = false;
     player_app_online_play_not_now(app);
     assert(!app->discovery_requested && !app->discovery.open);
     assert(nk_lan_discovery_start(&app->discovery, net, false, 0));
@@ -59741,9 +59761,9 @@ static void test_memstick_refusal_cards(const char *self) {
         {"SAVES_NOT_MOVED: MIGRATION_JOURNAL_DAMAGED", NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_TITLE),
          NK_UI_STR(ERROR_SAVES_JOURNAL_DAMAGED_MESSAGE)},
         {"MIGRATION_COPY_MISMATCH", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
-         NK_UI_STR(ERROR_SAVES_COPY_MISMATCH_MESSAGE)},
+         NK_UI_STR(ERROR_SAVES_COPY_MISMATCH_KEEP_MESSAGE)},
         {"SAVES_NOT_MOVED: MIGRATION_COPY_MISMATCH", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
-         NK_UI_STR(ERROR_SAVES_COPY_MISMATCH_MESSAGE)},
+         NK_UI_STR(ERROR_SAVES_COPY_MISMATCH_KEEP_MESSAGE)},
         {"MIGRATION_DESTINATION_CONFLICT", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
          NK_UI_STR(ERROR_SAVES_CONFLICT_MESSAGE)},
         {"SAVES_NOT_MOVED: MIGRATION_DESTINATION_CONFLICT", NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
@@ -59790,8 +59810,7 @@ static void test_memstick_refusal_cards(const char *self) {
         /* Only the conflict card keeps its code and steps off the card; every other stick card
            shows its code in the Details box as before and has no Steps line. */
         const bool conflict = strstr(refusals[i].raw, "MIGRATION_DESTINATION_CONFLICT") != NULL;
-        if (conflict || strstr(refusals[i].raw, "MIGRATION_JOURNAL_DAMAGED") ||
-            strstr(refusals[i].raw, "MIGRATION_COPY_MISMATCH"))
+        if (conflict || strstr(refusals[i].raw, "MIGRATION_JOURNAL_DAMAGED"))
             assert(strstr(app->last_error.message, "Settings > Saves"));
         assert(app->last_error.card_without_details == conflict);
         assert((app->last_error.report_steps[0] != '\0') == conflict);
@@ -59799,6 +59818,30 @@ static void test_memstick_refusal_cards(const char *self) {
                       conflict ? "" : refusals[i].raw) == 0);
         assert(app->last_error.leave_out_saves[0] == '\0');
         assert(!strstr(app->last_error.message, "Start without"));
+    }
+
+    /* #3511: the copy card names Restart the copy only while Settings > Saves offers it: the move
+       is unfinished, and its copy was not put in place yet. */
+    memstick_restart_fresh(saves, &game, own, retired, sizeof(own), untouched);
+    memstick_restart_cancel(&game, root, &paths);
+    for (int placed = 0; placed < 2; ++placed) {
+        static const char raw[] = "SAVES_NOT_MOVED: MIGRATION_COPY_MISMATCH";
+        if (placed) assert(nk_rename_noreplace_utf8(paths.staging, paths.stick) == 0);
+        memset(work, 0, sizeof(*work));
+        work->game_index = 0;
+        work->game = app->games[0];
+        work->failed_step = PLAYER_LAUNCH_STEP_START;
+        work->result = NK_ERROR_PROCESS_SPAWN;
+        snprintf(work->session.last_error, sizeof(work->session.last_error), "%s", raw);
+        assert(!player_app_launch_finish(app, work));
+        memstick_refusal_card_is(app, raw, NK_UI_STR(ERROR_SAVES_CONFLICT_TITLE),
+                                 placed ? NK_UI_STR(ERROR_SAVES_COPY_MISMATCH_KEEP_MESSAGE)
+                                        : NK_UI_STR(ERROR_SAVES_COPY_MISMATCH_MESSAGE));
+        assert((strstr(app->last_error.message, NK_UI_STR(SETTINGS_MOVE_RESTART)) != NULL) == !placed);
+        (void)player_review_move(&app->move, PLAYER_MOVE_SHOW);
+        assert(app->move.restart == !placed);
+        memset(&app->move, 0, sizeof(app->move));
+        memstick_old_files_unchanged(untouched, 3u);
     }
 
     /* #5056: the homebrew folder card says how to clear the clash, and the folder it means is

@@ -5650,13 +5650,13 @@ class TestSanitizedBringup(unittest.TestCase):
 
     def test_each_stage_failure_is_named_in_the_report(self):
         expected = {
-            "inspect": ("INVALID_ISO", "Nakagawa could not read this PSP disc image."),
-            "prepare_import": ("EXPERIMENTAL_IMPORT_FAILED", "Nakagawa could not import this game."),
+            "inspect": ("INVALID_ISO", "Nakagawa couldn't read this PSP disc image."),
+            "prepare_import": ("EXPERIMENTAL_IMPORT_FAILED", "Nakagawa couldn't import this game."),
             "analyze": ("ANALYZER_INTERNAL_ERROR", "The analyzer stopped on an internal error."),
-            "codegen": ("CODEGEN_FAILED", "Nakagawa could not translate the game into C."),
-            "compile": ("COMPILE_FAILED", "The game code did not compile."),
-            "build_package": ("BUILD_PACKAGE_FAILED", "Nakagawa could not put the game package together."),
-            "launch": ("UNSUPPORTED_INSTRUCTION", "The game used an instruction Nakagawa cannot run."),
+            "codegen": ("CODEGEN_FAILED", "Nakagawa couldn't translate the game into C."),
+            "compile": ("COMPILE_FAILED", "The game's code didn't compile."),
+            "build_package": ("BUILD_PACKAGE_FAILED", "Nakagawa couldn't put the game package together."),
+            "launch": ("UNSUPPORTED_INSTRUCTION", "The game used an instruction Nakagawa can't run."),
         }
         self.assertEqual(tuple(expected), nk_cli.BRINGUP_STAGES)
         for stage, (failure_class, sentence) in expected.items():

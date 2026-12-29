@@ -304,7 +304,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
                         before_324 = _data_root_before_324()
                     if case["notice"] == "yes":
                         self.assertEqual(len(notice.getvalue().splitlines()), 1)
-                        self.assertIn(f"Nakagawa uses {before_324}", notice.getvalue())
+                        self.assertIn(f"Nakagawa uses your old data folder, {before_324}.", notice.getvalue())
                         self.assertIn(str(Path(new[1]).parent), notice.getvalue())
                     else:
                         self.assertEqual(notice.getvalue(), "")

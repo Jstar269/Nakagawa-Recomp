@@ -106,8 +106,8 @@ def _old_layout_in_use(platform: str, notice: bool) -> bool:
         use_old = _exists(old)
         message = ""
         if use_old and old[1] and new[1] and _exists(new):
-            message = (f"Nakagawa uses {old[1]}. It also found {Path(new[1]).parent}. "
-                       'See "Switching to the new data folder" in docs/SETUP.md.')
+            message = (f"Nakagawa uses your old data folder, {old[1]}. There's also a new one, {Path(new[1]).parent}. "
+                       'To switch, see "Switching to the new data folder" in docs/SETUP.md.')
         _LAYOUT_DECISIONS[key] = use_old, message
     use_old, message = _LAYOUT_DECISIONS[key]
     if notice and message:

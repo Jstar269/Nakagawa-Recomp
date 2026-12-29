@@ -5945,10 +5945,10 @@ static int enhanced_tab_of(int part) {
     return -1;
 }
 
-/* A part that acts only in Ace says so first in its sentence; test_player_state checks the
+/* A part that acts only in Ace says so in its sentence; test_player_state checks the
    shipped table's ace_only against the same words. */
 static bool enhanced_part_is_ace_only(int part) {
-    return strncmp(k_enhanced_parts[part].sentence, "Ace only", 8) == 0;
+    return strstr(k_enhanced_parts[part].sentence, "Ace only") != NULL;
 }
 
 /* Whether the active tab's rows scroll inside their list in a window of this size. */
@@ -7533,7 +7533,10 @@ static void test_settings_pages(void) {
                                  PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON),
               "the Local play card's HOST HERE, JOIN ANOTHER DEVICE and TURN ON ask for theirs");
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
-                  dump_says(dump, "Find rooms") && dump_says(dump, "home network"),
+                  dump_flow_case(FLOW_SETTINGS_ONLINE_PLAY_CARD, dump, sizeof(dump)) &&
+                  dump_says(dump, NK_UI_EN_SETTINGS_ROOM_FIND_DETAIL) &&
+                  dump_says(dump, NK_UI_EN_SETTINGS_ROOM_FIND_HOSTS) &&
+                  !dump_says(dump, NK_UI_EN_SETTINGS_ROOM_SHOW_DETAIL),
               "Local play offers a search and names who sees it (#4085)");
         CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_DISCOVER, FLOW_SETTINGS_ONLINE_PLAY_CARD),
                              PLAYER_UI_SETTINGS_DISCOVER), "Find rooms needs a press");
@@ -7547,7 +7550,11 @@ static void test_settings_pages(void) {
         g_discovery.count = 0;
         g_discovery.hosting = true;
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
-                  strstr(dump, "\"SHOW ROOM\"") && !strstr(dump, "\"FIND ROOMS\""),
+                  strstr(dump, "\"SHOW ROOM\"") && !strstr(dump, "\"FIND ROOMS\"") &&
+                  dump_flow_case(FLOW_SETTINGS_ONLINE_PLAY_CARD, dump, sizeof(dump)) &&
+                  dump_says(dump, NK_UI_EN_SETTINGS_ROOM_SHOW_DETAIL) &&
+                  !dump_says(dump, NK_UI_EN_SETTINGS_ROOM_FIND_DETAIL) &&
+                  !dump_says(dump, NK_UI_EN_SETTINGS_ROOM_FIND_HOSTS),
               "only the host can offer its room");
         g_discovery.hosting = false;
         g_local_play_card_line = "";

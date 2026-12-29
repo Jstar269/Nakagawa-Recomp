@@ -6464,12 +6464,12 @@ _STAGE_FAILURE_CLASS = {
 }
 
 _BRINGUP_FAILURE_MESSAGES = {
-    "INVALID_ISO": "Nakagawa could not read this PSP disc image.",
-    "EXPERIMENTAL_IMPORT_FAILED": "Nakagawa could not import this game.",
-    "CODEGEN_FAILED": "Nakagawa could not translate the game into C.",
-    "COMPILE_FAILED": "The game code did not compile.",
-    "BUILD_PACKAGE_FAILED": "Nakagawa could not put the game package together.",
-    "UNSUPPORTED_INSTRUCTION": "The game used an instruction Nakagawa cannot run.",
+    "INVALID_ISO": "Nakagawa couldn't read this PSP disc image.",
+    "EXPERIMENTAL_IMPORT_FAILED": "Nakagawa couldn't import this game.",
+    "CODEGEN_FAILED": "Nakagawa couldn't translate the game into C.",
+    "COMPILE_FAILED": "The game's code didn't compile.",
+    "BUILD_PACKAGE_FAILED": "Nakagawa couldn't put the game package together.",
+    "UNSUPPORTED_INSTRUCTION": "The game used an instruction Nakagawa can't run.",
 }
 
 _ANALYZER_BOUNDARY_MESSAGES = {
