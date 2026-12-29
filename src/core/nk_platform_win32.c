@@ -3211,10 +3211,12 @@ NkDeviceForm nk_platform_device_form(void) {
 #if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
     if (s_test_device_form >= 0) return (NkDeviceForm)s_test_device_form;
 #endif
-    /* Windows handhelds report themselves only through SMBIOS strings this backend does not
-       read yet (#5109); the rule then calls the machine a desktop, today's behaviour. */
-    NkDeviceFacts facts = {NK_HOST_WINDOWS, NULL, NULL, getenv("SteamDeck"), NULL};
-    return (NkDeviceForm)nk_device_form_from(&facts);
+    static int form = -1;
+    if (form < 0) {
+        NkDeviceFacts facts = {NK_HOST_WINDOWS, NULL, NULL, getenv("SteamDeck"), NULL};
+        form = nk_device_form_from(&facts);
+    }
+    return (NkDeviceForm)form;
 }
 
 bool nk_platform_is_path_separator(char c) {
