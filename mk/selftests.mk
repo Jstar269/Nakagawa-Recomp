@@ -1686,6 +1686,10 @@ GPU_COHERENCE_MUTANT_FNS = nk_mutant_object() { printf '%s/%s.o' "$$1" "$$(print
 		done; \
 		$(CC) $(CFLAGS) $(GPU_COHERENCE_LDFLAGS) -o "$$1" $$nk_linked $(LIBS); }
 
+# Mesa's software Vulkan driver compiles every pipeline with LLVM, which is nearly all of a leg's time there. Without LLVM's
+# optimization passes (GALLIVM_PERF=nopt) the write-mask leg took a fifth of the time and drew the same pixels. No other
+# driver reads the variable, and one set in the shell stays.
+gpu-coherence-selftest vram-view-identity-selftest: export GALLIVM_PERF ?= nopt
 gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@: > "$(GPU_COHERENCE_SKIPS)"
