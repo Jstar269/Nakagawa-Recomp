@@ -1019,11 +1019,11 @@ def run_scripted_player(
     exits; then the run stops with PlayerOutputHeldOpen (or, on a stall, the
     PlayerScriptStalled already due) and the output read so far, leaving that reader to
     end and close its pipe when the holder lets go. Bytes
-    the text encoding cannot decode are kept as backslash escapes rather than ending a
+    UTF-8 cannot decode are kept as backslash escapes rather than ending a
     reader."""
     command = list(args)
     process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True, errors="backslashreplace")
+                               stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="backslashreplace")
     lines: queue.Queue[str | None] = queue.Queue()
     stderr_parts: list[str] = []
 
