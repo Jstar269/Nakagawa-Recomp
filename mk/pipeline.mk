@@ -520,8 +520,10 @@ endif
 ifeq ($(NK_TARGET_OS),windows)
 NK_SDL_STARTUP := src/core/nk_sdl_startup_win32.c
 NK_SDL_DELAY := $(BUILD_ROOT)/nk_sdl_delay.a
-$(NK_SDL_DELAY): tools/stage_runtime_dlls.py $(subst $(nk_space),\ ,$(SDL3_DIR)/lib/libSDL3.dll.a) | sdl3-check
-	"$(PYTHON)" $< --target "$@" --sdl-delay-lib "$(SDL3_DIR)/lib/libSDL3.dll.a"
+# The library that the discovery found: an SDL3 folder can keep it in lib/x64 or call it SDL3.lib.
+# Without an SDL3 it is empty, and sdl3-check says what to install.
+$(NK_SDL_DELAY): tools/stage_runtime_dlls.py $(subst $(nk_space),\ ,$(SDL3_IMPORT_LIB)) | sdl3-check
+	"$(PYTHON)" $< --target "$@" --sdl-delay-lib "$(SDL3_IMPORT_LIB)"
 NK_SDL_LINK := -Isrc/ui -Ithird_party/clay $(NK_SDL_STARTUP) $(NK_SDL_DELAY) -ldelayimp
 # A game has its own copies of the DLLs, so its startup text names another repair.
 NK_SDL_GAME_LINK := -DNK_SDL_STARTUP_GAME $(NK_SDL_LINK)

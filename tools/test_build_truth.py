@@ -3841,6 +3841,24 @@ class MachinePortabilityTests(unittest.TestCase):
         self.assertIn("pacman -S mingw-w64-ucrt-x86_64-sdl3", combined_output)
         self.assertNotIn("fatal error: SDL3", combined_output, "Must fail at discovery phase before compiler execution")
 
+    @unittest.skipUnless(os.name == "nt", "only the Windows links use the delay library")
+    def test_the_sdl_delay_library_reads_the_library_that_was_found(self) -> None:
+        """#6168: an SDL3 folder can keep its import library in lib/x64 and call it SDL3.lib."""
+        if not self.make:
+            self.skipTest("GNU Make is required")
+        root = _scratch_build_root(self, "sdl3-delay")
+        library = root / "SDL3 dev" / "lib" / "x64" / "SDL3.lib"
+        header = root / "SDL3 dev" / "include" / "SDL3" / "SDL.h"
+        for path in (library, header):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"")
+        proc = subprocess.run(
+            [self.make, "-n", "--no-print-directory", f"{root.as_posix()}/nk_sdl_delay.a",
+             f"BUILD_ROOT={root.as_posix()}", f"SDL3_DIR={(root / 'SDL3 dev').as_posix()}"],
+            cwd=ROOT, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f'--sdl-delay-lib "{library.as_posix()}"', proc.stdout)
+
     def test_copy_build_assets_supports_explicit_sdl3_dll_path(self) -> None:
         """copy_build_assets.ps1 must declare Sdl3DllPath parameter and Makefile must pass SDL3_DLL."""
         script_text = (ROOT / "tools" / "copy_build_assets.ps1").read_text(encoding="utf-8")
@@ -4396,6 +4414,13 @@ class Sdl3MakeFragmentTests(unittest.TestCase):
             "C:/Program Files/SDL3/lib/libSDL3.dll.a"))
         self.assertEqual(values["SDL3_INC_FLAGS"], '-I"C:/Program Files/SDL3/include"')
         self.assertEqual(values["SDL3_LDFLAGS"], '-L"C:/Program Files/SDL3/lib"')
+        self.assertEqual(values["SDL3_IMPORT_LIB"], "C:/Program Files/SDL3/lib/libSDL3.dll.a")
+
+    def test_the_import_library_is_the_one_that_was_found(self) -> None:
+        """#6168: SDL's own development package for Visual C++ keeps it as lib/x64/SDL3.lib."""
+        values = self._fragment(self._provider("explicit", "D:/SDL3/include", "D:/SDL3/lib/x64/SDL3.lib"))
+        self.assertEqual(values["SDL3_IMPORT_LIB"], "D:/SDL3/lib/x64/SDL3.lib")
+        self.assertEqual(values["SDL3_LDFLAGS"], '-L"D:/SDL3/lib/x64"')
 
     def test_msys2_provider_with_a_foreign_compiler_fails_closed_without_flags(self) -> None:
         import nk_doctor_checks as ndc

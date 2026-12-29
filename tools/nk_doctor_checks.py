@@ -1823,7 +1823,7 @@ def sdl3_make_fragment(
     """
     exp = explicit if explicit and explicit.strip() else None
     values = {"SDL3_DIR": "", "SDL3_ERROR": "", "SDL3_PROVIDER": "none",
-              "SDL3_VERSION": "none", "SDL3_DLL": "",
+              "SDL3_VERSION": "none", "SDL3_DLL": "", "SDL3_IMPORT_LIB": "",
               "SDL3_INC_FLAGS": "", "SDL3_LDFLAGS": ""}
     try:
         p = discover_sdl3_provider(explicit=exp, vulkan_sdk=vulkan_sdk or None)
@@ -1834,6 +1834,7 @@ def sdl3_make_fragment(
         values["SDL3_PROVIDER"] = p.provider
         values["SDL3_VERSION"] = p.version
         values["SDL3_DLL"] = _folder_for_make(p.runtime_dll) if p.runtime_dll else ""
+        values["SDL3_IMPORT_LIB"] = _folder_for_make(p.import_lib)
         mismatch = _compiler_toolchain_mismatch(p, compiler)
         if mismatch:
             # Adding this provider's -I/-L to a different MinGW links its C runtime
