@@ -938,7 +938,10 @@ frame further out (#4301). When the continuation ends, the call's end check look
 again; a second landing in the same frame is another turn of that loop, so a guest that throws
 and catches in a loop uses no more host stack. No return, native or interpreted, lands in the code that
 a running callback or interrupt handler interrupted: that code goes on by itself after the handler, so a
-throw or a longjmp out of the handler stops the run by name. The exception to the loop is an
+throw or a longjmp out of the handler stops the run by name. This check finds the interrupted code by its
+call records. The interpreter keeps none for a function the host enters or for a call it makes inline, so
+a longjmp into such a frame, further out than the outermost record, is not stopped there: the rest of
+that frame runs inside the handler. The exception to the loop is an
 `_Unwind_Resume` that runs in the
 interpreter: the catching frame's rest then runs inside the call it left, about 2.5 KB of host stack
 for each throw, and a loop of many thousands ends as `host-fiber-stack-exhausted`. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load

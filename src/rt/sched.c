@@ -7293,6 +7293,8 @@ static int sched_pc_in_module(uint32_t pc, uint32_t start, uint32_t end) {
  * for a pc it had left, and its next load of the player failed for good (#286). Such a thread
  * goes on at $ra, the check that stays. The callers further out are in its live calls: a thread
  * that went from this image into another, and there called on, names the image only there (#3974).
+ * A call that the interpreter makes inline has no record, so a caller further out than $ra that made
+ * one does not hold the image.
  */
 int sched_module_range_busy(uint32_t start, uint32_t end, uint32_t ignored_uid) {
     if (start >= end) return 0;
