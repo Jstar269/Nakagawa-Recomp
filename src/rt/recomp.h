@@ -2345,7 +2345,9 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
 
 /* 1 when a callback or interrupt handler runs and `sp` is in a frame of the code it interrupted.
  * `entry_sp` is the $sp the handler was entered at if it has no linked call yet. That code goes on
- * by itself after the handler, so a return there, a throw's or a longjmp's, is none (#4301). */
+ * by itself after the handler, so a return there, a throw's or a longjmp's, is none (#4301).
+ * 0 also for a frame that the interpreter runs outside that code's outermost call record: the
+ * interpreter keeps none for a function the host enters or for a call it makes inline. */
 int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp);
 
 /* Record an interpreted `jr $ra` target on the innermost live linked call of `s`, as

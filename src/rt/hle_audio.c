@@ -2399,7 +2399,8 @@ int hle_sound_state_possible(char *why, size_t cap) {
 
 static void sas_voice_state_check(SrStateIo *io, const char *which, const SasVoice *v, int i) {
     /* It names its track by a host address and keeps a part of a frame in the track's own buffers. */
-    if (v->atrac.id) sr_state_fail(io, "%s %d plays an ATRAC track, which has no exporter", which, i);
+    if (v->atrac.id || v->type == SAS_VOICE_ATRAC3)
+        sr_state_fail(io, "%s %d plays an ATRAC track, which has no exporter", which, i);
     /* A voice stands at most one past its block's last sample (sas_voice_move). */
     if ((uint32_t)v->type > SAS_VOICE_ATRAC3 || (v->bufn != 0 && v->bufn != 28) || v->bufi < 0 || v->bufi > v->bufn)
         sr_state_fail(io, "%s %d: type %d, sample %d of %d", which, i, (int)v->type, v->bufi, v->bufn);
@@ -2455,6 +2456,27 @@ void hle_sound_state_walk(SrStateIo *io) {
         sas_voice_state_check(io, "fading mixer voice", &s_sas_old[i], i);
     }
 }
+#ifdef SR_HLE_THREAD_SELFTEST
+/* How many of two changed states a load refuses by name: a voice on an ATRAC track without one, then one that
+ * fades out so. The mixer has to be one that a state takes. */
+int sr_hle_test_sas_lost_tracks_refused(void) {
+    SasVoice *const voices[] = {&s_sasv[3], &s_sas_old[3]};
+    int refused = 0;
+    for (size_t i = 0; i < sizeof voices / sizeof voices[0]; i++) {
+        const SasVoice before = *voices[i];
+        SrStateIo saved = {0};
+        voices[i]->type = SAS_VOICE_ATRAC3;
+        voices[i]->on = 1;
+        hle_sound_state_walk(&saved);
+        SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+        hle_sound_state_walk(&loaded);
+        refused += loaded.failed && strstr(loaded.why, "plays an ATRAC track") != NULL;
+        free(saved.out);
+        *voices[i] = before;
+    }
+    return refused;
+}
+#endif
 
 /* An init on a core that is already initialized is a fresh init (measured on PSP-3000, firmware 6.61,
  * PSP-SAS-001, #1595): it returns 0, the new grain and output mode take effect, and every voice reads as

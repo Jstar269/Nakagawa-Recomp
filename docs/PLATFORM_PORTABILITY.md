@@ -312,7 +312,7 @@ build wrote. If the computer went off while the folder was being replaced, the n
 last one back. The last one stays beside the folder as `.<DISC_ID>.previous-<number>` in three
 cases: you made the folder anew before the next build, a build was stopped after its new folder
 was in place and before it could mark the old one as replaced, or the drive reported an error
-when the new folder was written through. No build deletes it. The
+when the new folder was written through or the old one was marked. No build deletes it. The
 build log names it and its size: "An earlier export was kept in `<folder>` (`<size>`). Check it for
 saves or other files you want before deleting it." Delete it by hand once you have what you want
 from it. An error that comes only once the old folder is marked as replaced leaves it for the next

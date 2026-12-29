@@ -346,6 +346,12 @@ class TestProductionSmoke(unittest.TestCase):
         self.assertTrue(check("seed", lambda: (0, "DIRECTSTATE_LOADED frame=1")))
         self.assertFalse(check("seed", lambda: (1, "DIRECTSTATE_LOAD_REFUSED reason=segment-payload")))
 
+    def test_the_shells_own_settings_do_not_reach_a_save_state_run(self):
+        ask = "import os; print(*sorted(name for name in os.environ if name.startswith('SR_')))"
+        with mock.patch.dict(os.environ, {"SR_STALE_DETECT": "1", "SR_NOT_KNOWN_HERE": "1"}):
+            code, output = display_generator._offscreen_run([sys.executable, "-c", ask], {"SR_DISC_ID": "NKTEST"})
+        self.assertEqual((code, output.split()), (0, ["SR_DISC_ID", "SR_VIDEO"]))
+
     def test_the_direct_state_guest_declares_the_imports_it_has(self):
         prx, psp_header, settings = display_generator.build_direct_prx()
         with tempfile.TemporaryDirectory(prefix="display-smoke-direct-fixture-") as temp_dir:

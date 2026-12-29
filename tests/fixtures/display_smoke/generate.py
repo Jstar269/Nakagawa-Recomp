@@ -3614,18 +3614,14 @@ def _savestate_env(**values: str | None) -> dict[str, str | None]:
 
 def _offscreen_run(command: list[str], env: dict[str, str | None], limit: float = 300) -> tuple[int, str]:
     """Run a guest on the no-window presenter with this environment; its exit code and output. ``limit`` is
-    the seconds after which it is stopped (subprocess.TimeoutExpired)."""
-    run_env = os.environ.copy()
+    the seconds after which it is stopped (subprocess.TimeoutExpired). Every inherited SR_ variable is dropped
+    first, so only ``env`` decides the run."""
+    run_env = {key: value for key, value in os.environ.items() if not key.startswith("SR_")}
     run_env.update({
         "SDL_VIDEO_DRIVER": "dummy", "SDL_VIDEODRIVER": "dummy",
         "SDL_AUDIO_DRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
         "SR_VIDEO": "offscreen",
     })
-    for key in ("SR_VIDEOREC_DIR", "SR_TEX_DUMP", "SR_FLIGHT", "SR_FLIGHT_OUTPUT", "SR_FLIGHT_TRIGGER",
-                "SR_CHEATS", "SR_PADSCRIPT", "SR_EXIT_AT_VBLANK", "SR_DIRECT_STATE", "SR_DETERMINISTIC_SLICE_US",
-                "SR_GE_TIMING", "SR_WAIT_TIMING", "SR_NO2DZ", "SR_ALLOC_MAX", "SR_DIRECT_STATE_SKIP",
-                "SR_DIRECT_STATE_INSIDE", "SR_DIRECT_STATE_IMAGE"):
-        run_env.pop(key, None)
     for key, value in env.items():
         if value is None:
             run_env.pop(key, None)

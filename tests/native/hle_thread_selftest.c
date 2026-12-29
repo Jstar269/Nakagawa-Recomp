@@ -54531,6 +54531,7 @@ static void test_ctrl_new_press_marks_its_logic_update(void) {
 
 /* Direct save states (#2146): a file's volumes, height, pitch, step and samples before are ones a voice can
  * have, or the mix would leave the range of an int. The volumes are found in the segment by their values. */
+int sr_hle_test_sas_lost_tracks_refused(void);
 static void check_sound_state_walk_bounds(void) {
     static const int32_t sides[4] = {0x7A5, -0x6B3, 0x5C1, -0x4D7};
     SrStateIo saved = {0};
@@ -54553,6 +54554,9 @@ static void check_sound_state_walk_bounds(void) {
     SrStateIo back = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
     hle_sound_state_walk(&back);
     free(saved.out);
+    /* Such a voice plays from its track: without one the next mix read at address 0. */
+    expect(sr_hle_test_sas_lost_tracks_refused() == 2,
+           "direct state: a mixer voice on an ATRAC track that it does not name is refused, a fading one too");
 }
 
 /* Direct save states (#2146): the mark that a track's first frame is decoded already is 0 or 1, and is added to a
@@ -54563,6 +54567,13 @@ static void test_atrac_state_walk_refuses_another_priming_mark(void) {
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
         expect(sr_hle_test_atrac_priming_held(cases[i].primed) == cases[i].good,
                "direct state: a priming mark is 0 or 1");
+}
+
+/* A decode copies as many samples as the track has channels out of a buffer of its decoder's size: a changed file
+ * that gave a mono track a second channel made it read past that buffer. */
+int sr_hle_test_atrac_misfits_loaded(void);
+static void test_atrac_state_walk_refuses_another_tracks_decoder(void) {
+    expect(sr_hle_test_atrac_misfits_loaded() == 0, "direct state: an ATRAC track loads with its own decoder alone");
 }
 
 /* A record moves as its bytes, its host pointers with them: a changed file put its own addresses into the
@@ -108401,6 +108412,51 @@ static void resume_park_body(CpuState *s) {
     }
 }
 
+/* A call that goes on with its thread's wait record needs that record: without it the process ended by itself, and
+ * without a word, once the thread ran. One that was ended in such a wait has none, and a state takes it. The
+ * thread's own record stands in the list. */
+static void check_state_walk_needs_wait_records(TCB *waiter) {
+    static const SrParkWait waits[] = {SR_PARK_JOIN, SR_PARK_PIPE, SR_PARK_VPL, SR_PARK_VPL_GRANTED,
+                                       SR_PARK_VOLATILE, SR_PARK_MUTEX, SR_PARK_TLSPL};
+    const TCB was = *waiter;
+    WaitInvocation *const records = s_wait_invocations;
+    waiter->started = 1;
+    for (size_t i = 0; i < sizeof waits / sizeof waits[0]; i++) {
+        for (int has = 0; has < 2; has++) {
+            const int granted = waits[i] == SR_PARK_VPL_GRANTED;   /* in no block: its words name the record */
+            SrStateIo saved = {0};
+            waiter->state = TH_WAIT_OBJ;
+            waiter->park_wait = waits[i];
+            waiter->active_wait = has && !granted ? was.active_wait : 0u;
+            waiter->park_words[1] = has && granted ? was.active_wait : 0u;
+            s_wait_invocations = has ? records : NULL;
+            sched_state_walk(&saved);
+            if (!has) {
+                SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+                sched_state_walk(&loaded);
+                expect(loaded.failed && strstr(loaded.why, "a record that is not there") != NULL,
+                       "direct state: a thread whose call goes on with a wait record is refused without it");
+                waiter->state = TH_DORMANT;
+                free(saved.out);
+                saved = (SrStateIo){0};
+                sched_state_walk(&saved);
+            }
+            expect(!saved.failed, has ? "direct state: such a thread with its record saves"
+                                      : "direct state: a thread that was ended in such a wait saves");
+            free(saved.out);
+        }
+    }
+    *waiter = was;
+    s_wait_invocations = records;
+    s_tcb[0].active_wait = was.active_wait;
+    SrStateIo shared = {0};
+    sched_state_walk(&shared);
+    expect(shared.failed && strstr(shared.why, "a record that is not there") != NULL,
+           "direct state: a thread in another one's wait record is refused");
+    free(shared.out);
+    s_tcb[0].active_wait = 0u;
+}
+
 /* The scheduler's walk (#2146) saves and loads through one list of fields: a load puts back what the
  * save read, saves the same bytes again, and refuses a segment cut short or made under another
  * clock setting. Called with no guest thread running and every thread ended. */
@@ -108492,6 +108548,7 @@ static void check_scheduler_state_walk(void) {
     s_det_slice_us = slice;
     expect(other.failed && strstr(other.why, "SR_DETERMINISTIC_SLICE_US") != NULL,
            "direct state: a state made under another clock setting is refused by its name");
+    check_state_walk_needs_wait_records(waiter);
     for (int i = 0; i < 2; i++) *ends[i] = end_was[i];
     for (int i = 0; i < 3; i++) *counts[i] = count_was[i];
     s_wait_order = order_was;
@@ -108935,7 +108992,6 @@ static void test_jpeg(void) {
     JPEG(csc, out, planes, size, 16, 0xfffa0202, 0x80650013);
     JPEG(csc, out, planes, 0x80000, 8, 0x20202, -1);
     JPEG(mj, 0, planes, size, 16, 0, 0x80000103);
-    JPEG(mj, out, planes, 0x10, 16, 0, 0);   /* mjpegcsc.expected, "Zero width" */
     JPEG(mj, out, planes, 721 << 16 | 1, 16, 0, bounds);
     JPEG(mj, out, planes, 8 << 16 | 481, 8, 0, bounds);
     JPEG(mj, out, planes, size, 1025, 0, bounds);
@@ -108961,7 +109017,9 @@ static void test_jpeg(void) {
     JPEG(0xa06a75c4, out, planes, size, 16, 4, 0x80020002);
     JPEG(0x0425b986, 0, 0, 0, 0, 0, 0x80020002);
     JPEG(0x9b36444c, 0, 0, 0, 0, 0, 0x80020002);
-    expect(sr_hle_test_unmodelled_stops() == stops + 3, "jpeg: unknown calls stop");
+    /* A PSP answers 0 and writes 5,056 bytes (mjpegcsc.expected, "Zero width"), which nothing here does. */
+    JPEG(mj, out, planes, 0x10, 16, 0, 0x80020002);
+    expect(sr_hle_test_unmodelled_stops() == stops + 4, "jpeg: unknown calls and a width of 0 stop");
     JPEG(finish, 0, 0, 0, 0, 0, 0);
     expect(!sr_jpeg_initialized(), "jpeg: Finish releases the save restriction");
     JPEG(finish, 0, 0, 0, 0, 0, state);
@@ -113531,6 +113589,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ctrl_state_walk_holds_the_handed_buttons();
     test_atrac_state_walk_refuses_another_priming_mark();
     test_state_walks_take_no_host_pointer();
+    test_atrac_state_walk_refuses_another_tracks_decoder();
     test_sysreg_persistence_round_trip();
     test_sysreg_corrupt_overlay();
     test_deterministic_identity_is_never_flushed_to_the_overlay();
