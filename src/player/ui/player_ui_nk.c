@@ -137,7 +137,7 @@ typedef char player_ui_saves_lines_match[PLAYER_UI_SAVES_UNIT_CAP == PLAYER_SAVE
 typedef struct {
     PlayerMods list;
     SDL_Thread *thread;
-    SDL_AtomicInt done;
+    SDL_AtomicInt done, stop;
     bool refresh, picking;
     NkUiId focus;
     size_t first;
@@ -1042,7 +1042,10 @@ static void player_ui_remove_sizes_end(PlayerUiNk *player);
 void player_ui_nk_destroy(PlayerUiNk *player) {
     if (player == NULL) return;
     if (player->mods.picking) (void)player_host_save_folder(UINT64_MAX, PLAYER_SAVE_RELEASE, NULL, 0);
-    if (player->mods.thread) SDL_WaitThread(player->mods.thread, NULL);
+    if (player->mods.thread) {
+        SDL_SetAtomicInt(&player->mods.stop, 1);
+        SDL_WaitThread(player->mods.thread, NULL);
+    }
     if (player->inbox_check.job) {
         /* Bounded: the cancel stops the check's hashing within one read (32 KiB for a
            package file, 1 MiB for a disc member). */
@@ -4914,9 +4917,28 @@ static void player_ui_open_saves(PlayerUiNk *player, PlayerApp *app) {
 
 /* ---- Cheats (#2639): the title page's panel over cheat_db.h's list ---- */
 
+static bool mods_cancelled(void *ctx) {
+    return SDL_GetAtomicInt(&((PlayerUiMods *)ctx)->stop) != 0;
+}
+
+static void mods_refresh(PlayerUiMods *m) {
+    m->refresh = true;
+    if (m->thread) SDL_SetAtomicInt(&m->stop, 1);
+}
+
+static void mods_collect(PlayerUiNk *player) {
+    PlayerUiMods *m = &player->mods;
+    if (!m->thread || !SDL_GetAtomicInt(&m->done)) return;
+    SDL_WaitThread(m->thread, NULL);
+    m->thread = NULL;
+    /* A stop can arrive after the worker's last check. */
+    if (mods_cancelled(m)) memset(&m->list, 0, sizeof(m->list));
+    else player_ui_nk_request_present(player);
+}
+
 static int SDLCALL mods_worker(void *data) {
     PlayerUiMods *mods = data;
-    player_mods_scan(&mods->list, false);
+    player_mods_scan(&mods->list, false, mods_cancelled, mods);
     SDL_SetAtomicInt(&mods->done, 1);
     return 0;
 }
@@ -4939,18 +4961,15 @@ static void mods_update(PlayerUiNk *player, PlayerApp *app, int index, PlayerUiC
             m->message = NK_UI_STR(MODS_COPY_FAILED);
         (void)player_host_save_folder(UINT64_MAX, PLAYER_SAVE_RELEASE, NULL, 0);
         m->picking = false;
-        m->refresh = true;
+        mods_refresh(m);
         player_ui_nk_request_present(player);
     }
-    if (m->thread && SDL_GetAtomicInt(&m->done)) {
-        SDL_WaitThread(m->thread, NULL);
-        m->thread = NULL;
-        player_ui_nk_request_present(player);
-    }
+    mods_collect(player);
     if (!m->thread && m->refresh) {
         m->refresh = false;
         player_mods_init(list, &app->settings, app->games[index].disc_id);
         SDL_SetAtomicInt(&m->done, 0);
+        SDL_SetAtomicInt(&m->stop, 0);
         m->thread = SDL_CreateThread(mods_worker, NULL, m);
         if (!m->thread) list->error = NK_UI_STR(MODS_FAILED);
     }
@@ -5026,7 +5045,7 @@ static void mods_op(PlayerUiNk *player, PlayerApp *app, unsigned op) {
         }
         if (!player_mods_save(app, list)) {
             m->message = NK_UI_STR(MODS_FULL);
-            m->refresh = true;
+            mods_refresh(m);
         }
     }
     player_ui_nk_request_present(player);
@@ -6492,7 +6511,7 @@ static void player_ui_push_system_back(const PlayerUiNk *player) {
 void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused) {
     if (player == NULL) return;
     player->window_unfocused = !focused;
-    if (focused) player->mods.refresh = true;
+    if (focused) mods_refresh(&player->mods);
     /* Someone who comes back to "Add this game build?" starts at Cancel again. */
     if (!focused && player->add_build_pushed) player->add_build_focus_pending = true;
 }
@@ -9407,7 +9426,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 if (nk_ui_router_push(player->router, PLAYER_UI_ROUTE_MODS)) {
                     player->mods.first = 0;
                     player->mods.message = NULL;
-                    player->mods.refresh = true;
+                    mods_refresh(&player->mods);
                     player->mods.focus = PLAYER_UI_ID_CHEATS_BACK;
                 }
                 action.kind = PLAYER_UI_ACTION_NONE;
@@ -10017,6 +10036,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         (void)nk_ui_router_replace(player->router, PLAYER_UI_ROUTE_LIBRARY);
         nk_ui_focus(player->ui, PLAYER_UI_ID_TAB_LIBRARY);
         action.kind = PLAYER_UI_ACTION_NONE;
+    }
+    if (player->mods.thread && nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_MODS) {
+        mods_refresh(&player->mods);
+        mods_collect(player);
     }
     if (app->request_launch && route == PLAYER_UI_ROUTE_TITLE &&
         nk_ui_router_current(player->router) != route)

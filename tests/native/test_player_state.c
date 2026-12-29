@@ -48043,7 +48043,15 @@ static AuthenticWalk authentic_fixture(const char *self_executable) {
     return w;
 }
 
+static bool stop_mod_scan(void *ctx) {
+    unsigned *polls = ctx;
+    /* Start, two mod folders, first mod, PSP_GAME, USRDIR, then the two files. */
+    return ++*polls == 8;
+}
+
 static void test_mods(const char *self_executable) {
+    char offline[NK_OFFLINE_FILE_MAX];
+    snprintf(offline, sizeof(offline), "%s", nk_offline_file());
     const char sep = nk_platform_path_separator();
     AuthenticWalk w = authentic_fixture(self_executable);
     char *fresh = authentic_start(&w);
@@ -48058,7 +48066,7 @@ static void test_mods(const char *self_executable) {
     PlayerMods *list = malloc(sizeof(*list));
     assert(list);
     player_mods_init(list, &w.app->settings, "TEST00001");
-    player_mods_scan(list, false);
+    player_mods_scan(list, false, NULL, NULL);
     assert(!list->error && !list->count && nk_platform_path_missing(folder));
     assert(player_mods_open(w.app, list, NULL) && w.app->request_open_folder);
     assert(strcmp(w.app->requested_open_path, folder) == 0);
@@ -48068,6 +48076,16 @@ static void test_mods(const char *self_executable) {
         strcat(path, "/one.bin");
         write_text_file(path, "data");
     }
+    snprintf(path, sizeof(path), "%s/A/PSP_GAME/USRDIR/two.bin", folder);
+    write_text_file(path, "data");
+    unsigned polls = 0;
+    player_mods_init(list, &w.app->settings, "TEST00001");
+    player_mods_scan(list, false, stop_mod_scan, &polls);
+    assert(polls == 8 && !list->count && !list->key[0] && !list->error);
+    player_mods_init(list, &w.app->settings, "TEST00001");
+    player_mods_scan(list, false, NULL, NULL);
+    assert(list->count == 2 && list->overlap[0][1] && !list->error);
+
     static const struct { const char *choices, *names; } cases[] = {
         {"\"+A\"", "A"}, {"\"+A\",\"+B\"", "A/B"}, {"\"+B\",\"+A\"", "B/A"},
         {"\"-A\",\"+B\"", "B"}, {"\"+Gone\",\"+A\"", "A"}, {"\"-A\",\"-B\"", NULL},
@@ -48099,7 +48117,7 @@ static void test_mods(const char *self_executable) {
     }
 
     player_mods_init(list, &w.app->settings, "TEST00001");
-    player_mods_scan(list, false);
+    player_mods_scan(list, false, NULL, NULL);
     assert(!list->error && list->count == 2 && list->overlap[0][1]);
     assert(player_mods_save(w.app, list) && player_app_run_changes(w.app) == 0);
     list->rows[0].on = true;
@@ -48132,7 +48150,7 @@ static void test_mods(const char *self_executable) {
     snprintf(path, sizeof(path), "%s/A/PSP_GAME/USRDIR/link", folder);
     assert(symlink(w.settings, path) == 0);
     player_mods_init(list, &w.app->settings, "TEST00001");
-    player_mods_scan(list, false);
+    player_mods_scan(list, false, NULL, NULL);
     assert(list->rows[0].reason && strstr(list->rows[0].reason, "link"));
     env = authentic_start(&w);
     authentic_expect(env, "SR_MODS", NULL);
@@ -48149,22 +48167,24 @@ static void test_mods(const char *self_executable) {
     assert(large && ftruncate(fileno(large), (off_t)MODS_FILE_BYTES_MAX + 1) == 0);
     fclose(large);
     player_mods_init(list, &w.app->settings, "TEST00001");
-    player_mods_scan(list, false);
+    player_mods_scan(list, false, NULL, NULL);
     assert(!strcmp(list->rows[2].name, long_name) && strstr(list->rows[2].reason, "2 GiB"));
     for (unsigned i = 0; i < 10000; i++) {
         snprintf(path, sizeof(path), "%s/%u", folder, i);
         assert(nk_platform_mkdir_p(path));
     }
     player_mods_init(list, &w.app->settings, "TEST00001");
-    player_mods_scan(list, false);
+    player_mods_scan(list, false, NULL, NULL);
     assert(list->error && list->count == MODS_MAX);
 #endif
+    assert(nk_platform_remove_tree(folder, NULL));
     free(list);
     free(fresh);
     native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", NULL);
     native_test_set_env("NK_REPEAT_LAUNCH_ENV_FILE", NULL);
     player_app_free_older_saves(w.app);
     free(w.app);
+    assert(nk_offline_use_file(offline));
     puts("PASS: Mods choices and game environments");
 }
 
@@ -59201,6 +59221,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_enhanced_package_variants();
     test_live_ace_declarations();
     test_acceptance_launch_uses_stock_package(self_executable);
+    test_mods(self_executable);
     test_authentic_run_takes_only_what_is_listed(self_executable);
     test_package_cache_digest_ignores_key_order();
     test_package_cache_android_sdl3_library();

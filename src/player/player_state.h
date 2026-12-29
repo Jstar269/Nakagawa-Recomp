@@ -4092,7 +4092,8 @@ enum {
     PLAYER_RUN_MODS = 1u << 1      /* SR_MODS names the game's mods (#6047, src/rt/iso_mods.c) */
 };
 void player_mods_init(PlayerMods *list, const PlayerSettings *s, const char *disc);
-void player_mods_scan(PlayerMods *list, bool launching);
+/* A cancelled scan clears the list, including its disc ID. */
+void player_mods_scan(PlayerMods *list, bool launching, bool (*cancelled)(void *ctx), void *ctx);
 bool player_mods_save(PlayerApp *app, const PlayerMods *list);
 bool player_mods_open(PlayerApp *app, PlayerMods *list, const char *picked);
 unsigned player_title_changes(const PlayerApp *app, int index);

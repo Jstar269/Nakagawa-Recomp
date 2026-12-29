@@ -2916,6 +2916,9 @@ typedef struct {
     PlayerMods *list;
     PlayerMod *mod;
     ModPath *paths;
+    bool (*cancelled)(void *ctx);
+    void *ctx;
+    bool stopped;
     size_t entries, count, capacity;
     unsigned depth;
     char host[NK_MAX_PATH + MODS_NAME_MAX + MODS_PATH_MAX + 3];
@@ -2928,9 +2931,19 @@ static bool mod_fault(ModWalk *w, const char *why) {
     return false;
 }
 
+static bool mod_stopped(ModWalk *w) {
+    if (!w->stopped && w->cancelled && w->cancelled(w->ctx)) w->stopped = true;
+    return w->stopped;
+}
+
+static bool mod_visit(ModWalk *w) {
+    if (mod_stopped(w)) return false;
+    return ++w->entries <= MODS_ENTRIES_MAX || mod_fault(w, "Too many entries.");
+}
+
 static bool mod_skipped(const char *name, void *ctx) {
     ModWalk *w = ctx;
-    if (++w->entries > MODS_ENTRIES_MAX) return mod_fault(w, "Too many entries.");
+    if (!mod_visit(w)) return false;
     if (name && w->mod && (mods_host_litter(name) || (!w->depth && nk_ascii_casecmp(name, "PSP_GAME"))))
         return true;
     return mod_fault(w, "Can't read this file.");
@@ -2938,7 +2951,7 @@ static bool mod_skipped(const char *name, void *ctx) {
 
 static bool mod_item(const NkDirSizedEntry *e, void *ctx) {
     ModWalk *w = ctx;
-    if (++w->entries > MODS_ENTRIES_MAX) return mod_fault(w, "Too many entries.");
+    if (!mod_visit(w)) return false;
     if (mods_host_litter(e->name) || (!w->depth && nk_ascii_casecmp(e->name, "PSP_GAME"))) return true;
     if (!mods_name_usable(e->name)) return mod_fault(w, "Bad file name.");
     if (e->kind == NK_DIR_ENTRY_LINK) return mod_fault(w, "Contains a link.");
@@ -2951,7 +2964,7 @@ static bool mod_item(const NkDirSizedEntry *e, void *ctx) {
         bool ok = nk_platform_list_dir_sized(w->host, mod_item, mod_skipped, w);
         w->depth--;
         w->host[len] = 0;
-        return (ok || mod_fault(w, "Can't read this folder.")) && !w->mod->reason;
+        return !w->stopped && (ok || mod_fault(w, "Can't read this folder.")) && !w->mod->reason;
     }
     if (!w->depth) return mod_fault(w, "PSP_GAME must be a folder.");
     const char *why = mods_path_reason(w->path);
@@ -2982,7 +2995,7 @@ static bool mod_item(const NkDirSizedEntry *e, void *ctx) {
 static bool mod_folder(const NkDirSizedEntry *e, void *ctx) {
     ModWalk *w = ctx;
     PlayerMods *list = w->list;
-    if (++w->entries > MODS_ENTRIES_MAX) return mod_fault(w, "Too many entries.");
+    if (!mod_visit(w)) return false;
     if (e->kind == NK_DIR_ENTRY_FILE) return true;
     bool valid = strlen(e->name) <= MODS_NAME_MAX && mods_name_usable(e->name);
     size_t i = 0;
@@ -3018,14 +3031,15 @@ static int mod_path_order(const void *a, const void *b) {
 }
 
 /* A worker owns the walk. Only the small table of overlaps survives it. */
-void player_mods_scan(PlayerMods *list, bool launching) {
-    ModWalk w = {.list = list};
-    if (list->error || !mods_root(list, false)) return;
+void player_mods_scan(PlayerMods *list, bool launching, bool (*cancelled)(void *ctx), void *ctx) {
+    ModWalk w = {.list = list, .cancelled = cancelled, .ctx = ctx};
+    if (mod_stopped(&w) || list->error || !mods_root(list, false)) goto done;
     if (!nk_platform_list_dir_sized(list->folder, mod_folder, mod_skipped, &w) && !list->error)
         list->error = "Can't read the mods folder.";
-    if (list->error) return;
+    if (w.stopped || list->error) goto done;
     qsort(list->rows + list->saved, list->count - list->saved, sizeof(PlayerMod), mod_order);
     for (size_t i = 0; i < list->count; i++) {
+        if (mod_stopped(&w)) goto done;
         PlayerMod *m = w.mod = &list->rows[i];
         m->slot = i;
         if (m->reason || (launching && !m->on)) continue;
@@ -3034,23 +3048,27 @@ void player_mods_scan(PlayerMods *list, bool launching) {
         w.path = w.host + snprintf(w.host, sizeof(w.host), "%s/%s", list->folder, m->name) + 1;
         if (!nk_platform_list_dir_sized(w.host, mod_item, mod_skipped, &w))
             m->reason = "Can't read this folder.";
+        if (w.stopped) goto done;
         if (!m->reason && w.count == start) m->reason = "No files under PSP_GAME.";
         if (m->reason) while (w.count > start) free(w.paths[--w.count].path);
     }
+    if (mod_stopped(&w)) goto done;
     if (w.count) qsort(w.paths, w.count, sizeof(*w.paths), mod_path_order);
     for (size_t i = 0; i < w.count; i++) {
+        if (mod_stopped(&w)) break;
         if (i + 1 < w.count && !mod_path_order(&w.paths[i], &w.paths[i + 1])) {
             list->rows[w.paths[i].row].reason = "Holds the same file twice.";
-            free(w.paths[i].path);
             continue;
         }
         for (size_t j = i + 1; j < w.count && !nk_ascii_casecmp(w.paths[i].path, w.paths[j].path); j++) {
             size_t a = w.paths[i].row, b = w.paths[j].row;
             list->overlap[a][b] = list->overlap[b][a] = true;
         }
-        free(w.paths[i].path);
     }
+done:
+    for (size_t i = 0; i < w.count; i++) free(w.paths[i].path);
     free(w.paths);
+    if (mod_stopped(&w)) memset(list, 0, sizeof(*list));
 }
 
 static void launch_mods(const PlayerSettings *s, const char *disc, NkRuntimeConfig *config) {
@@ -3066,7 +3084,7 @@ static void launch_mods(const PlayerSettings *s, const char *disc, NkRuntimeConf
         return;
     }
     player_mods_init(list, s, disc);
-    player_mods_scan(list, true);
+    player_mods_scan(list, true, NULL, NULL);
     if (list->error) fprintf(stderr, "DISC_MODS: %s\n", list->error);
     size_t used = 0;
     for (size_t i = 0; !list->error && i < list->count; i++) {
