@@ -9182,6 +9182,14 @@ static void test_mpeg_get_avc_au_refusals(void) {
     CHECK(mpeg_get_avc_au(GA_DESC, 0xfffffff0u, GA_AU, 0u) == SCE_MPEG_ERROR_INVALID_VALUE &&
               guest_bytes_are(GA_AU, 32u, 0xa5u),
           "mpeg-avc-au: a stream id never issued is refused and nothing is written");
+    /* The attribute word is optional, but one that can't be written refuses the call before the unit. */
+    uint32_t atrac = mpeg_regist_stream(GA_DESC, MPEG_ATRAC_STREAM, 0u);
+    static const uint32_t attributes[] = { GA_AU + 26u, SR_GUEST_RAM_END };
+    for (unsigned i = 0; i < 2u; i++)
+        CHECK(mpeg_get_avc_au(GA_DESC, avc, GA_AU, attributes[i]) == 0xffffffffu &&
+                  mpeg_get_atrac_au(GA_DESC, atrac, GA_AU, attributes[i]) == 0xffffffffu &&
+                  guest_bytes_are(GA_AU, 32u, 0xa5u),
+              "mpeg-avc-au: an attribute pointer that isn't four writable bytes is refused and nothing is written");
     CHECK(mpeg_unregist_stream(GA_DESC, avc) == 0u &&
               mpeg_get_avc_au(GA_DESC, avc, GA_AU, 0u) == SCE_MPEG_ERROR_NO_DATA,
           "mpeg-avc-au: an id this context unregistered is still answered, as ChangeGetAuMode answers it");

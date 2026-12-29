@@ -1493,6 +1493,11 @@ static int mpeg_direct_picture(Mpeg *ctx, int eos, const SrH264FrameTarget *targ
 }
 #endif
 
+/* The attribute word of a unit is optional; a pointer the game does give must reach four bytes it owns. */
+static int mpeg_attribute_pointer_ok(uint32_t attrAddr) {
+    return !attrAddr || (!(attrAddr & 3u) && sr_guest_span_writable(attrAddr, 4u));
+}
+
 uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint32_t attrAddr) {
     g_mpeg_getavc++;
     Mpeg *ctx = mpeg_find(mpegAddr);
@@ -1503,6 +1508,8 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
      * ChangeGetAuMode checks it: one this context holds, or one it unregistered. */
     if (!auAddr || (auAddr & 3u) || !sr_guest_span_writable(auAddr, 24u))
         return mpeg_contract_error("sceMpegGetAvcAu", "invalid AU pointer", (uint32_t)-1);
+    if (!mpeg_attribute_pointer_ok(attrAddr))
+        return mpeg_contract_error("sceMpegGetAvcAu", "invalid attribute pointer", (uint32_t)-1);
     if (mpeg_stream_index(ctx, sid) < 0 && !mpeg_stream_retired(ctx, sid))
         return mpeg_contract_error("sceMpegGetAvcAu", "unknown stream", SCE_MPEG_ERROR_INVALID_VALUE);
     if (ctx->h264DemuxFailed) return h264_demux_error(ctx, auAddr);
@@ -1644,6 +1651,8 @@ uint32_t mpeg_get_atrac_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uin
     if (!ring) return (uint32_t)-1;
     if (!auAddr || (auAddr & 3u) || !sr_guest_span_writable(auAddr, 24u))
         return mpeg_contract_error("sceMpegGetAtracAu", "invalid AU pointer", (uint32_t)-1);
+    if (!mpeg_attribute_pointer_ok(attrAddr))
+        return mpeg_contract_error("sceMpegGetAtracAu", "invalid attribute pointer", (uint32_t)-1);
     int num = au_stream_num(ctx, sid);
     /* PSP/PPSSPP's libmpeg clock uses the PSMF presentation origin for ATRAC AUs.  In
      * particular, PPSSPP's sceMpeg implementation documents audioFirstTimestamp as 90000,

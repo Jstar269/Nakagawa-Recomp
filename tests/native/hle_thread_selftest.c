@@ -15433,6 +15433,12 @@ static void test_sysreg_virtual_registry(void) {
     expect(!sysreg_sysparam_int_check(0u, SYSREG_VAL2) && !sysreg_sysparam_int_check(64u, SYSREG_VAL2) &&
                MEM_R32(SYSREG_VAL2) == 0xdeadbeefu,
            "unknown int ids 0 and 64 fail and leave the output word untouched (measured 0x80110103)");
+    MEM_W32(SYSREG_VAL2 + 4u, 0xdeadbeefu);
+    expect(sysreg_call(NID_SCE_UTILITY_GET_SYSTEM_PARAM_INT, 8u, SR_GUEST_RAM_END, 0u, 0u, 0u) == 0x80110103u &&
+               sysreg_call(NID_SCE_UTILITY_GET_SYSTEM_PARAM_INT, 8u, SYSREG_VAL2 + 2u, 0u, 0u, 0u) == 0x80110103u &&
+               MEM_R32(SYSREG_VAL2) == 0xdeadbeefu && MEM_R32(SYSREG_VAL2 + 4u) == 0xdeadbeefu &&
+               sysreg_call(NID_SCE_UTILITY_GET_SYSTEM_PARAM_INT, 8u, 0u, 0u, 0u, 0u) == 0u,
+           "an int setting refuses an output that isn't four aligned bytes of guest RAM");
     MEM_W32(SYSREG_TYPE, 0u);
     MEM_W32(SYSREG_SIZE, 0u);
     title_hle_write_cstr(SYSREG_NAME2, "button_assign");
