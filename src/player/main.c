@@ -9181,6 +9181,8 @@ struct PlayerRun {
        Every connected controller is open and works (#4982); SDL keeps that set. */
     SDL_Gamepad *gamepad;
     SDL_JoystickID gamepad_logged;   /* the pad the log last named as in use */
+    uint64_t gamepad_name_retry;
+    uint64_t gamepad_name_deadline;
     /* The pad a guided calibration reads, the one in use as Calibrate was chosen (0: none).
        Another pad used meanwhile never joins its samples. */
     SDL_JoystickID calibration_pad;
@@ -12280,9 +12282,34 @@ static NkPadCandidate player_pad_candidate(SDL_Gamepad *pad) {
                             joy ? SDL_GetNumJoystickHats(joy) : 0};
 }
 
-static const char *player_pad_name(SDL_Gamepad *gamepad) {
-    return input_settings_controller_name(SDL_GetGamepadName(gamepad), SDL_GetGamepadVendor(gamepad),
-                                          SDL_GetGamepadProduct(gamepad));
+/* Only the selected pad asks Windows for a model. A connection log can be for
+   another pad, and a disconnected pad no longer belongs to the list. */
+static const char *player_pad_name(SDL_Gamepad *gamepad, bool *retry) {
+    const char *name = SDL_GetGamepadName(gamepad);
+    uint16_t vendor = SDL_GetGamepadVendor(gamepad);
+    uint16_t product = SDL_GetGamepadProduct(gamepad);
+    if (retry && input_settings_needs_pad_model(name, vendor, product) &&
+        (PLAYER_UI_TEST_BUILD || nk_platform_host_kind() == NK_HOST_WINDOWS)) {
+        int count = 0;
+        SDL_JoystickID *ids = SDL_GetGamepads(&count);
+        size_t pads = 0;
+        SDL_JoystickID only = 0;
+        for (int i = 0; ids && i < count; ++i) {
+            if (!player_ui_test_pad_allowed(ids[i])) continue;
+            ++pads;
+            only = ids[i];
+        }
+        *retry = !ids;
+        SDL_free(ids);
+        if (pads == 1 && only == SDL_GetGamepadID(gamepad)) {
+            uint16_t vendors[8], products[8];
+            size_t listed = player_host_controller_ids(vendors, products,
+                                                        sizeof(vendors) / sizeof(*vendors));
+            product = input_settings_listed_product(vendor, product, vendors, products, listed, pads);
+            *retry = input_settings_needs_pad_model(name, vendor, product);
+        }
+    }
+    return input_settings_controller_name(name, vendor, product);
 }
 
 /* A failed open must leave both the working device and its Settings label intact.
@@ -12299,17 +12326,31 @@ static void player_pad_consider(PlayerRun *run, SDL_JoystickID id) {
         SDL_CloseGamepad(next);
         return;
     }
-    printf("[PLAYER] Gamepad connected: %s\n", player_pad_name(next));
+    printf("[PLAYER] Gamepad connected: %s\n", player_pad_name(next, NULL));
     if (nk_pad_should_select(current, candidate)) {
         if (run->gamepad) SDL_CloseGamepad(run->gamepad);   /* only a remote is ever replaced */
         run->gamepad = next;
     }
 }
 
-static void player_controller_connected(PlayerSettings *settings, SDL_Gamepad *gamepad) {
-    snprintf(settings->controller_name, sizeof(settings->controller_name), "%s",
-             player_pad_name(gamepad));
-    settings->controller_connected = true;
+/* Windows can fill its list after the first frame. A change of pads starts a
+   fresh lookup, even when the same pad stays in use. Leave prompts alone. */
+static void player_pad_refresh_name(PlayerRun *run, bool restart) {
+    PlayerSettings *settings = &run->app.settings;
+    uint64_t now = SDL_GetTicks();
+    bool retry = false;
+    run->gamepad_name_retry = 0;
+    if (!run->gamepad) return;
+    if (restart) run->gamepad_name_deadline = now + 5000;
+    if (now > run->gamepad_name_deadline) return;
+    const char *name = player_pad_name(run->gamepad, &retry);
+    if (retry) run->gamepad_name_retry = now + 1000;
+    if (run->gamepad_logged != SDL_GetGamepadID(run->gamepad) ||
+        strcmp(settings->controller_name, name) != 0) {
+        snprintf(settings->controller_name, sizeof(settings->controller_name), "%s", name);
+        run->gamepad_logged = SDL_GetGamepadID(run->gamepad);
+        printf("[PLAYER] Gamepad in use: %s\n", settings->controller_name);
+    }
 }
 
 /* The final selection's recognised name (#4481) labels Settings; no pad clears it. The log
@@ -12320,14 +12361,12 @@ static void player_pad_publish(PlayerRun *run) {
         settings->controller_connected = false;
         settings->controller_name[0] = '\0';
         run->gamepad_logged = 0;
+        run->gamepad_name_retry = 0;
         return;
     }
-    player_controller_connected(settings, run->gamepad);
+    settings->controller_connected = true;
+    player_pad_refresh_name(run, true);
     player_ui_nk_note_gamepad(run->next_ui, SDL_GetGamepadID(run->gamepad), true);
-    if (run->gamepad_logged != SDL_GetGamepadID(run->gamepad)) {
-        run->gamepad_logged = SDL_GetGamepadID(run->gamepad);
-        printf("[PLAYER] Gamepad in use: %s\n", settings->controller_name);
-    }
 }
 
 /* A pad still open takes over the use from the one that went, before the others are opened. */
@@ -12358,6 +12397,8 @@ static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
                 s_pad_select_held = false;
             }
             player_pad_publish(run);
+        } else {
+            player_pad_refresh_name(run, true);
         }
     } else if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
                (event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
@@ -12377,15 +12418,17 @@ static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
         SDL_Gamepad *gone = SDL_GetGamepadFromID(id);
         player_ui_nk_note_gamepad(run->next_ui, id, false);
         if (gone && gone != run->gamepad) {
-            printf("[PLAYER] Gamepad disconnected: %s\n", player_pad_name(gone));
+            printf("[PLAYER] Gamepad disconnected: %s\n", player_pad_name(gone, NULL));
             SDL_CloseGamepad(gone);
         } else if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
             s_pad_select_held = false;
-            printf("[PLAYER] Gamepad disconnected: %s\n", player_pad_name(run->gamepad));
+            printf("[PLAYER] Gamepad disconnected: %s\n", run->app.settings.controller_name);
             SDL_CloseGamepad(run->gamepad);
             run->gamepad = NULL;
             player_pad_rescan(run, id);
+            return;
         }
+        player_pad_refresh_name(run, true);
     }
 }
 
@@ -12949,6 +12992,8 @@ static void player_frame_events(PlayerRun *run) {
             player_ui_test_event_handled(&run->ui_test, &event);
         } while (SDL_PollEvent(&event));
     }
+    if (run->gamepad_name_retry && SDL_GetTicks() >= run->gamepad_name_retry)
+        player_pad_refresh_name(run, false);
 }
 
 /* Tell the host when the package build starts, moves or ends (#5103): Android keeps it going in
@@ -13819,6 +13864,7 @@ static int player_shutdown(PlayerRun *run) {
     player_ui_test_package_gate_destroy();
 
     player_pad_close_all(run);
+    player_host_close_controllers();
     player_pad_setup_close(run);
     player_ui_test_destroy_target(&run->ui_test, run->renderer);
     player_ui_nk_destroy(run->next_ui);

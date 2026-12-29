@@ -384,7 +384,7 @@ enum {
     UI_TEST_VPAD_UP,
     UI_TEST_VPAD_AXIS
 };
-static const char *const k_ui_test_vpad_kinds[] = {"dualsense", "xbox", "remote", "elite"};
+static const char *const k_ui_test_vpad_kinds[] = {"dualsense", "xbox", "remote", "elite", "xinput"};
 static SDL_JoystickID s_ui_test_vpad_id[UI_TEST_VPAD_SLOTS + 1];
 static SDL_Joystick *s_ui_test_vpad_joy[UI_TEST_VPAD_SLOTS + 1];
 static bool s_ui_test_vpads_used;
@@ -475,6 +475,7 @@ static bool player_ui_test_vpad_attach(int slot, int kind) {
         {"Nakagawa test remote", 0x0000, 0x0000, false},
         /* SDL's family name for an Elite Series 2 on Bluetooth LE (#4481). */
         {"Xbox Elite Wireless Controller", 0x045e, 0x0b22, true},
+        {"Xbox One Controller", 0x045e, 0x02ff, true},
     };
     SDL_VirtualJoystickDesc desc;
     if (s_ui_test_vpad_id[slot] != 0 || kind < 0 || kind >= (int)(sizeof(pads) / sizeof(pads[0])))
