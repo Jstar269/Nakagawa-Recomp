@@ -4875,7 +4875,7 @@ static void test_install_checks_the_zip_again(void) {
     assert(file);
     assert(!nk_update_install(archive, target, log_path, &identity, &error));
     assert(strcmp(error.code, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED") == 0);
-    assert(strstr(error.message, "could not be checked") != NULL);
+    assert(strstr(error.message, "couldn't check the download") != NULL);
     assert(nk_platform_file_exists(archive) && nk_platform_path_missing(target));
     fclose(file);
 
