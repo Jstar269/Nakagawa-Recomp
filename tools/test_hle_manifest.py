@@ -3334,6 +3334,29 @@ class EvidenceTierTests(unittest.TestCase):
         self.assertIn("Tier E", note)
         self.assertIn("measured Tier B cells", row["invariant"])
 
+    #: Cited records that have no row: older runs, a program that prints an id of its own, the host's stand-in for a
+    #: probe, and PSP-GE-EXACT-007, whose row comes with the other PSP records of 29 December 2026.
+    RECORDS_WITHOUT_ROW = frozenset({
+        "PSP-AT3-002", "PSP-AT3-003", "PSP-FONTFILES-001", "PSP-GE-EXACT-007", "PSP-HLE-MODULE-RESULT-001",
+        "PSP-MPEG-001", "PSP-REGISTRY-002", "PSP-SAS-001", "PSP-THREAD-K0-001", "PSP-VFPU-001",
+    })
+
+    def test_every_cited_record_has_a_row(self) -> None:
+        document = json.loads(hle_manifest.PSP_ORACLE_MANIFEST.read_text(encoding="utf-8"))
+        rows = {test["id"] for test in document["tests"]}
+        root = Path(__file__).resolve().parents[1]
+        cited: dict[str, str] = {}
+        for folder in ("src", "docs", "tests/native"):
+            for path in sorted((root / folder).rglob("*")):
+                if path.suffix in {".c", ".h", ".md", ".py", ".inc"}:
+                    for record in re.findall(r"\bPSP-[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d{3}\b", path.read_text(encoding="utf-8")):
+                        cited.setdefault(record, path.relative_to(root).as_posix())
+        self.assertIn("PSP-VFPU-PREFIX-004", cited)
+        self.assertEqual({record: where for record, where in cited.items()
+                          if record not in rows and record not in self.RECORDS_WITHOUT_ROW}, {})
+        self.assertEqual({record for record in self.RECORDS_WITHOUT_ROW if record in rows or record not in cited}, set(),
+                         "these have a row now, or nothing cites them: take them out of RECORDS_WITHOUT_ROW")
+
     def test_clut_mip_marks_t32_and_the_mask_order_unmeasured(self) -> None:
         """#2031 acceptance: the ge-clut-mip cells draw no T32 texture and mask no index at or
         above the per-level offset, so the manifest and the oracle doc name both unmeasured."""
