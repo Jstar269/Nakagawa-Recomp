@@ -5636,6 +5636,20 @@ static void test_image_labels(void) {
     player_app_image_labels(app, labels, 8);
     for (int i = 0; i < 8; i++) assert(labels[i] == player_app_image_label(app, i));
     assert(labels[3] == NULL && strcmp(labels[4], "Game v1.iso") == 0);
+    /* #6184: the library and removal card use names, even for two copies of a disc. */
+    set_label_game(app, 0, "ULUS99998", NK_DISC_DOCUMENT "first.iso", "");
+    strcpy(app->games[0].document_name, "First disc.iso");
+    player_app_image_labels(app, labels, 8);
+    assert(!strcmp(labels[0], "First disc.iso"));
+    assert(!strcmp(player_app_image_label(app, 0), "First disc.iso"));
+    strcpy(app->last_error.subject_disc_id, app->games[0].disc_id);
+    strcpy(app->last_error.subject_iso_path, app->games[0].iso_path);
+    strcpy(app->last_error.details, "Missing " NK_DISC_DOCUMENT "first.iso");
+    char report[4096];
+    assert(player_app_format_error_report_for(app, "test", NULL, NULL, NULL, report, sizeof(report)));
+    assert(strstr(report, "Missing First disc.iso") && !strstr(report, NK_DISC_DOCUMENT));
+    app->games[0].document_name[0] = '\0';
+    assert(!strstr(player_game_added_image(&app->games[0]), NK_DISC_DOCUMENT));
     /* Out of range, or no disc ID: no label. */
     assert(player_app_image_label(app, -1) == NULL && player_app_image_label(app, 8) == NULL);
     free(app);
@@ -58364,6 +58378,16 @@ static int run_player_state_test(int argc, char **argv) {
     native_test_assert_config_root_isolated();
     /* A developer's own Memory Stick folder would replace the one every launch below uses. */
     native_test_set_env("SR_MEMSTICK", "");
+    /* Android can present the start mark with the saved settings before reading the library. */
+    {
+        PlayerApp *start = calloc(1, sizeof(*start));
+        assert(start);
+        player_app_init_profile(start);
+        assert(start->active_view == VIEW_LIBRARY && start->window_width && !start->library.library_path[0]);
+        player_app_init_data(start);
+        assert(start->library.library_path[0]);
+        free(start);
+    }
     /* Cases further down that these two seams decide. */
 #if !defined(NK_PLAYER_STATE_TEST_SEAMS)
     note_case_left_out("the placeholder program guard", "NK_PLAYER_STATE_TEST_SEAMS");
@@ -59661,7 +59685,8 @@ static int run_player_state_test(int argc, char **argv) {
         assert(wiz->wizard.step == WIZARD_STEP_SELECT_GAME);
 
         /* Simulating ISO inspection */
-        snprintf(wiz->inspecting_game.iso_path, sizeof(wiz->inspecting_game.iso_path), "test.iso");
+        snprintf(wiz->inspecting_game.iso_path, sizeof(wiz->inspecting_game.iso_path), NK_DISC_DOCUMENT "abc.iso");
+        strcpy(wiz->inspecting_game.document_name, "My disc.iso");
         snprintf(wiz->inspecting_game.disc_id, sizeof(wiz->inspecting_game.disc_id), "UCUS98701");
         wiz->inspecting_game.status = NK_STATUS_VERIFIED;
         player_app_wizard_next(wiz);
@@ -59705,6 +59730,11 @@ static int run_player_state_test(int argc, char **argv) {
         assert(wiz->game_count == 1);
         assert(player_app_find_game_by_disc_id(wiz, "UCUS98701") == 0);
         assert(wiz->games[0].extracted_asset_count == 4);
+        NkLibrary *saved = calloc(1, sizeof(*saved));
+        assert(saved && nk_library_load(saved, staged_library_path) == NK_OK && saved->count == 1);
+        assert(!strcmp(saved->entries[0].document_name, "My disc.iso"));
+        assert(!strcmp(saved->entries[0].iso_path, NK_DISC_DOCUMENT "abc.iso"));
+        free(saved);
         assert(wiz->active_view == VIEW_SETUP_WIZARD);
         /* The setup's own copy goes on in the setup; a copy that Add to library on the disc card
            started opens the game's page (#4917). */
@@ -59753,6 +59783,12 @@ static int run_player_state_test(int argc, char **argv) {
             player_app_wizard_next(wiz);
             assert(wiz->wizard.step == WIZARD_STEP_LOOK && !wiz->wizard.extraction_requested);
         }
+        player_app_wizard_back(wiz);
+        player_app_wizard_back(wiz);
+        assert(wiz->wizard.step == WIZARD_STEP_SELECT_GAME);
+        assert(!strcmp(wiz->wizard.status_message, "The game's files are copied."));
+        assert(!strcmp(player_game_added_image(&wiz->inspecting_game), "My disc.iso"));
+        assert(!strcmp(wiz->inspecting_game.iso_path, NK_DISC_DOCUMENT "abc.iso"));
         player_app_wizard_cancel(wiz);
         assert(wiz->active_view == VIEW_LIBRARY);
         player_app_start_setup_wizard(wiz);

@@ -141,6 +141,19 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
      folder that contains `PARAM.SFO`. A real PSP doesn't read these files, so don't copy them over the saves on
      your PSP's Memory Stick ([Saves and a real PSP](SETUP.md#install-update-and-uninstall-windows)).
 
+## The first picture
+
+The window shows the N on the launcher's usual dark ground in either Android colour mode.
+Android 12 and later keep the system splash until SDL presents the first picture. A toolchain panel,
+a question or an error takes its place immediately. The library loads after the first picture.
+`ANDROID_START_MS` in logcat gives elapsed milliseconds from process start to Java ready, native
+main, window creation, first presentation and library loaded. The line appears once both the picture
+and the library are ready.
+
+The library keeps the name of a picked disc with its internal path. The launcher shows the name
+on the disc and game pages and when asking about removal. Older entries without a name say
+"Your disc" where a file is needed. Picking the disc again supplies its name.
+
 ## What runs where
 
 - **The launcher** is the player (`src/player/`), built as `libmain.so` and started by

@@ -729,6 +729,7 @@ typedef struct {
     const char *disc_id;
     const char *badge;              /* the disc's tag; NULL is "Your disc" */
     const char *iso_path;           /* checking: the file being read */
+    const char *document_name;
     bool copied;
     char copy_size[48];             /* empty when only the expanded ISO's size is known */
     const char *reason;             /* blocked: why, and what to do next */
@@ -1757,6 +1758,7 @@ typedef struct {
     /* The game has a compatibility record and its rating is Won't boot. An unrecorded game
        can show that tier from its status alone, which nobody has tried (#5355). */
     bool recorded_no_start;
+    const char *document_name;
     bool vulkan_missing;    /* PlayerApp.vulkan_missing: the page says no game runs here yet */
 } PlayerUiTitleModel;
 
@@ -2241,7 +2243,7 @@ typedef enum {
 } PlayerOpeningPage;
 
 typedef struct {
-    bool start, welcome, loading, demo, drawn, moving;
+    bool start, welcome, loading, drawn, moving;
     bool welcomed; /* this run showed the welcome page: it asks nothing over the library */
     int page, from;
     double since, tick;
@@ -2254,7 +2256,8 @@ PlayerOpening player_ui_start(bool direct, bool named, bool window, bool games, 
 bool player_ui_skip_start(PlayerOpening *opening);
 void player_ui_opening_frame(PlayerOpening *opening, NkUi *ui, NkUiScale scale, double now,
                              bool reduce, int destination);
-PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start);
+PlayerUiAction player_ui_screen_welcome(NkUi *ui, float w, float h, bool start,
+                                        const PlayerUiTitle *titles, size_t count);
 /* Which of the setup's chips (GAME is 0, PLAY the last) a wizard step belongs to. */
 int player_ui_wizard_chip(int step);
 

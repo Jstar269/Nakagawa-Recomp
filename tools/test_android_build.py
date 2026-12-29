@@ -1326,6 +1326,15 @@ int main(int argc, char **argv) {
 
 
 class AndroidAppContractTests(unittest.TestCase):
+    def test_android_start_picture_before_recovery(self):
+        source = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        main = source[source.index("int main(int argc, char *argv[])"):]
+        early = main[:main.index("player_run_init(&run)")]
+        self.assertIn("player_ui_nk_host() == NK_HOST_ANDROID", early)
+        draw = early.index("player_render_active_ui(")
+        self.assertIn("run.app.nickname_prompt_held = true", early[:draw])
+        self.assertIn("opening->start = opening->loading = true", early[:draw])
+
     # SDL calls that enter Java on Android (SDL3's src/core/android/SDL_android.c): event pumping
     # polls the input and haptic devices, a gamepad's open and close reach the HIDAPI device
     # manager, the text input shows the system keyboard, and window
@@ -2074,8 +2083,15 @@ class AndroidAppContractTests(unittest.TestCase):
         "Nakagawa" title bar, about 270 px tall on a phone, over the top of the player."""
         for manifest in sorted(ANDROID.glob("app/src/*/AndroidManifest.xml")):
             text = manifest.read_text(encoding="utf-8")
-            # No activity, in any source set, brings a theme of its own back.
-            self.assertNotRegex(text, r'<activity[^>]*android:theme=', f"{manifest} themes an activity")
+            # Only the launcher has a window background. Its theme must keep the same parent.
+            for activity in re.findall(r'<activity[^>]*android:theme=[^>]*>', text):
+                self.assertIn('android:name=".LauncherActivity"', activity)
+                self.assertIn('android:theme="@style/LauncherStart"', activity)
+        res = ANDROID / "app/src/main/res"
+        style = ET.parse(res / "values/styles.xml").find("style[@name='LauncherStart']")
+        assert style is not None
+        self.assertEqual(style.get("parent"), "@android:style/Theme.DeviceDefault.NoActionBar")
+        self.assertEqual(style.findtext("item[@name='android:windowBackground']"), "@drawable/launcher_start")
         text = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
         application = re.search(r"<application\b([^>]*)>", text, re.S)
         self.assertIsNotNone(application)
@@ -2398,11 +2414,12 @@ int nk_android_open_disc(const char *key, const char *uri, int64_t size) {
         code += r"""
 int main(int argc, char **argv) {
     source = argv[1];
-    char path[256];
+    char path[256], name[256];
     failure = -1;
-    assert(!player_host_disc_document("content://test/id", path, sizeof(path)));
+    assert(!player_host_disc_document("content://test/id", path, sizeof(path), name, sizeof(name)));
     failure = 0;
-    assert(player_host_disc_document("content://test/id", path, sizeof(path)));
+    assert(player_host_disc_document("content://test/id", path, sizeof(path), name, sizeof(name)));
+    assert(!strcmp(name, "Disc.ISO"));
     assert(nk_disc_document(path) && !strstr(path, "content:"));
     assert(!nk_fopen_utf8(path, "wb"));
     setenv("PSP_ISO", path, 1);
@@ -10813,6 +10830,7 @@ public class PermissionAskProbe extends Base {
     static final int ASK_LOCAL_NETWORK = 0x5104;
     static final String ASKED = "permissions-asked";
     static PermissionAskProbe sCurrent;
+    void finishSplash() {}
 // FIELDS
 // METHODS
     static void check(boolean ok, String what) {
@@ -11405,6 +11423,54 @@ class AndroidPermissionTests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(passed, result.stdout)
+
+    def test_start_cover(self) -> None:
+        """#6185: the Android exit callback may arrive on either side of the first frame."""
+        launcher = self._java("LauncherActivity.java")
+        manifest = (ANDROID / "app/src/main/AndroidManifest.xml").read_text()
+        self.assertRegex(manifest, r'<activity\s+android:name="\.LauncherActivity"[^>]*android:theme="@style/LauncherStart"')
+        self.assertIn("getSplashScreen().setOnExitAnimationListener", launcher)
+        self.assertIn("Build.VERSION.SDK_INT >= 31", launcher)
+        self.assertIn("mBrokenLibraries || unpackFailure != null || install != null", launcher)
+        for signature in ("private void ask(String permission)", "protected void messageboxCreateAndShow(",
+                          "private void firstPicture()", "protected void onDestroy()"):
+            self.assertIn("finishSplash()", _java_method(launcher, signature))
+        main = (ROOT / "src/player/main.c").read_text()
+        self.assertIn('player_ui_nk_presented_count(next_ui) == 1', main)
+        for stage in ("nativeMainStarted", "windowCreated", "firstPicture", "libraryLoaded"):
+            self.assertIn(f'player_host_startup("{stage}")', main)
+            self.assertIn(f"void {stage}()", launcher)
+        cover = _java_method(launcher, "private static final class StartCover")
+        log = _java_method(launcher, "private void logStart()")
+        self._run_probe("StartProbe", "public class StartProbe {\n" + cover + log + """
+    static class Process { static long getStartElapsedRealtime() { return 100; } }
+    static class NakagawaHost { static String TAG = "test"; }
+    static class Log { static void i(String tag, String msg) { output += msg; } }
+    static String output = "";
+    long mJavaReady = 110, mNativeMain = 120, mWindow = 150, mPicture = 160, mLibrary;
+    static int removed;
+    public static void main(String[] args) {
+        StartProbe probe = new StartProbe();
+        probe.logStart();
+        if (!output.isEmpty()) throw new AssertionError();
+        probe.mLibrary = 180;
+        probe.logStart();
+        if (!output.equals("ANDROID_START_MS process=0 java_ready=10 native_main=20 window=50"
+                + " first_picture=60 library_loaded=80")) throw new AssertionError(output);
+        for (boolean late : new boolean[]{false, true}) {
+            removed = 0;
+            StartCover cover = new StartCover();
+            if (late) cover.finish();
+            cover.hold(() -> removed++);
+            if (removed != (late ? 1 : 0)) throw new AssertionError();
+            cover.finish();
+            cover.finish();
+            if (removed != 1) throw new AssertionError();
+        }
+        System.out.println("OK");
+    }
+}
+""", "OK")
 
     def test_a_question_closed_without_an_answer_comes_back(self) -> None:
         """#5903: the launcher's own ask and onRequestPermissionsResult, run against stand-ins for

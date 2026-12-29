@@ -2518,6 +2518,9 @@ struct PlayerApp {
 
 /* State management API */
 void player_app_init(PlayerApp *app);
+/* Android draws the start mark between these two parts of player_app_init. */
+void player_app_init_profile(PlayerApp *app);
+void player_app_init_data(PlayerApp *app);
 /* Sets library_notice and library_not_loaded from what nk_library_load returned into
  * app->library: a newer player's library.json is named and kept, and one that could not
  * be read is said, never read as empty. */
@@ -4339,11 +4342,14 @@ int player_app_error_subject_index(const PlayerApp *app, const ErrorState *error
 int player_app_find_package_card(const PlayerApp *app, const GameRecord *game);
 /* How many cards carry disc_id (two images can share one). */
 int player_app_count_games_with_disc_id(const PlayerApp *app, const char *disc_id);
+/* Display only. Keep using the path for file access. */
+const char *player_game_added_image(const GameRecord *game);
 /* What tells a card's image apart when another card has its disc ID (#4415): the shortest
    end of the file's path, in whole names, that no other image of that disc ID ends with,
    such as "retail/Game.iso" beside "fan/Game.iso", or "Game (fan).iso" beside
    "Game.iso". It points into the card's own path (the compressed file the person added,
-   else the ISO). NULL when no other card has the disc ID. */
+   else the ISO). A picked Android document always shows its name. Other images with
+   a unique disc ID need no label and return NULL. */
 const char *player_app_image_label(const PlayerApp *app, int index);
 /* player_app_image_label for each of the first count cards, among those cards, into
    labels[0..count), with one sort instead of a scan of the library per card. */

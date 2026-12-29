@@ -378,6 +378,7 @@ typedef struct {
     char data_root[NK_MAX_PATH];
     char dir[NK_MAX_PATH];
     char path[NK_MAX_PATH];
+    char document_name[256];
     char error[256];
     NkFontImportResult font_result;
     /* A pick of decrypted program files (#4871), for the files this report names; NULL for the
@@ -579,13 +580,14 @@ static int SDLCALL content_import_worker(void *ctx) {
         job->ok = player_font_import_documents(job->fonts, content_import_font_document,
                                                content_import_cancelled, job, &job->font_result,
                                                job->error, sizeof(job->error));
-    } else if (player_host_disc_document(job->uri, job->path, sizeof(job->path))) {
+    } else if (player_host_disc_document(job->uri, job->path, sizeof(job->path),
+                                         job->document_name, sizeof(job->document_name))) {
         job->ok = true;
     } else {
         job->ok = player_host_import_content_uri(job->uri, job->dir, false,
                                                 content_import_options(job), job->path,
-                                                sizeof(job->path), NULL, NULL, 0, job->error,
-                                                sizeof(job->error));
+                                                sizeof(job->path), NULL, job->document_name,
+                                                sizeof(job->document_name), job->error, sizeof(job->error));
     }
     if (!SDL_CompareAndSwapAtomicInt(&job->state, CONTENT_IMPORT_RUNNING, CONTENT_IMPORT_DONE)) {
         content_import_release(job);
@@ -893,6 +895,9 @@ static void content_import_show_ready(PlayerApp *app, bool picker_open) {
         snprintf(app->pending_content_path, sizeof(app->pending_content_path), "%s", job->path);
         memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
         player_inspect_picked_file(app, job->path);
+        GameRecord *game = &app->inspecting_game;
+        if (!strcmp(game->iso_path, job->path) || !strcmp(game->source_image_path, job->path))
+            snprintf(game->document_name, sizeof(game->document_name), "%s", job->document_name);
         player_app_content_import_inspected(app);
     } else {
         content_import_refused(app, false, job->error);
@@ -4819,7 +4824,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_set_view(app, VIEW_UPDATES);
             app->update.from_start = false;
             app->update.from_launch = false;
-            player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
+            if (app->update_check_available) player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
             break;
         case PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT:
             player_open_problem_report(app);
@@ -5770,6 +5775,8 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
         player_app_refresh_achievements_sign_out(app, unsent_unlocks);
     bool drawn = player_ui_nk_view_active(next_ui, app) &&
                  player_ui_nk_render(next_ui, app, renderer, window, &action);
+    if (player_ui_nk_last_presented(next_ui) && player_ui_nk_presented_count(next_ui) == 1)
+        player_host_startup("firstPicture");
     /* An action the frame committed (its dialog already closed) runs even when
        the frame could not be drawn. */
     if (drawn || action.kind != PLAYER_UI_ACTION_NONE) {
@@ -10789,8 +10796,7 @@ static void player_note_data_layout(PlayerApp *app) {
 }
 
 static void player_run_init(PlayerRun *run) {
-    memset(run, 0, sizeof(*run));
-    player_app_init(&run->app);
+    player_app_init_data(&run->app);
     /* Here, because a shortcut starts its game without opening the window. */
     SDL_Locale **locales = SDL_GetPreferredLocales(NULL);
     if (locales && locales[0])
@@ -10809,13 +10815,13 @@ static void player_run_init(PlayerRun *run) {
     if (executable_directory) {
         player_app_discover_showcase(&run->app, executable_directory);
     }
-    player_ui_test_init(&run->ui_test);
     /* The transports the fetch would use (nk_adhoc_list_fetch). A build with neither uses the
        shipped list, and the card and the picker say so (#4954). */
     run->app.online_play_list_downloadable =
         !player_ui_test_adhoc_list_no_transport() &&
         nk_adhoc_list_downloadable(player_ui_test_adhoc_list_transport());
-    run->app.update_check_available = !player_ui_test_adhoc_list_no_transport() &&
+    run->app.update_check_available = !(PLAYER_UI_TEST_BUILD && getenv("NK_UI_TEST_NO_UPDATE_CHECK")) &&
+                                      !player_ui_test_adhoc_list_no_transport() &&
                                       nk_update_check_available(player_ui_test_update_transport());
     run->launch_index = -1;
     run->override_w = 1280;
@@ -11982,6 +11988,7 @@ static int player_open_window(PlayerRun *run) {
         return 1;
     }
     SDL_Window *window = run->window;
+    player_host_startup("windowCreated");
     player_host_set_window_icon(window);
     if (run->interactive_window && run->have_usable_bounds) {
         SDL_Rect usable = run->usable_bounds;
@@ -12495,7 +12502,7 @@ static void player_loop_start(PlayerRun *run) {
     app->enable_focus_handoff = run->interactive_window;
     player_ui_test_apply_update_settings(app);
     /* The one check at start, only when the user turned it on (off by default). */
-    if (app->settings.check_updates_at_start && !nk_offline()) {
+    if (app->update_check_available && app->settings.check_updates_at_start && !nk_offline()) {
         app->update.from_start = true;
         player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
     }
@@ -13730,6 +13737,7 @@ int main(int argc, char *argv[]) {
 
     /* Android: system-log streams and the unpacked-files folder (no-op elsewhere). */
     (void)nk_platform_host_startup("nakagawa");
+    player_host_startup("nativeMainStarted");
     /* The command line is checked once, here; the data root and the rest of startup read the
        canonical result. A refusal is printed below, once the output streams exist. */
     PlayerCli cli;
@@ -13792,6 +13800,20 @@ int main(int argc, char *argv[]) {
     player_report_legacy_data_root();
 
     static PlayerRun run;
+    memset(&run, 0, sizeof(run));
+    player_app_init_profile(&run.app);
+    player_ui_test_init(&run.ui_test);
+    /* LauncherActivity passes no arguments. Show the mark before recovery and discovery.
+       The library decides whether Welcome follows it. */
+    const bool early = argc == 1 && player_ui_nk_host() == NK_HOST_ANDROID;
+    if (early) {
+        int opened = player_open_window(&run);
+        if (opened != PLAYER_RUN_CONTINUE) return opened;
+        PlayerOpening *opening = player_ui_opening(run.next_ui);
+        run.app.nickname_prompt_held = true;
+        opening->start = opening->loading = true;
+        player_render_active_ui(&run, run.next_ui, &run.app, run.renderer, run.window);
+    }
     player_run_init(&run);
     run.app.runtime_check = pending;
 
@@ -13799,6 +13821,7 @@ int main(int argc, char *argv[]) {
     if (code == PLAYER_RUN_CONTINUE) code = player_claim_single_instance(&run, &cli);
     if (code == PLAYER_RUN_CONTINUE) code = player_load_library(&run);
     if (code == PLAYER_RUN_CONTINUE) {
+        player_host_startup("libraryLoaded");
         player_apply_test_view(&run.app, run.test_view);
         player_ui_test_prepare_app(&run.ui_test, &run.app);
         player_ui_test_apply_motion(&run.ui_test, &run.app);
@@ -13814,27 +13837,37 @@ int main(int argc, char *argv[]) {
                               player_host_dialogs_hidden())) ||
             !nk_update_check_supported() ||
             (PLAYER_UI_TEST_BUILD && getenv("NK_UI_TEST_NO_UPDATE_CHECK") != NULL);
-        run.app.window_width = run.override_w;
-        run.app.window_height = run.override_h;
+        if (!early) {
+            run.app.window_width = run.override_w;
+            run.app.window_height = run.override_h;
+        }
         player_cli_notice(&cli, run.app.cli_notice, sizeof(run.app.cli_notice));
         code = player_command_line_launch(&run);
     }
-    if (code == PLAYER_RUN_CONTINUE) code = player_open_window(&run);
+    if (code == PLAYER_RUN_CONTINUE && !early) code = player_open_window(&run);
     if (code == PLAYER_RUN_CONTINUE) {
         PlayerOpening *opening = player_ui_opening(run.next_ui);
-        *opening = player_ui_start(
+        PlayerOpening start = player_ui_start(
             run.launch_now || run.launch_title || run.launch_index_requested || run.app.is_game_running ||
                 run.initial_iso_path || run.deferred_pick_path[0],
             run.test_view || run.screenshot_path || player_ui_test_active(&run.ui_test),
             run.interactive_window && !run.app.launch_headless, run.user_library_count > 0,
             run.app.settings_found || run.app.settings.welcome_done,
             run.app.settings.nickname_asked || strcmp(run.app.settings.nickname, NK_NICKNAME_DEFAULT));
+        if (early && player_ui_nk_last_presented(run.next_ui)) opening->welcome = start.welcome;
+        else *opening = start;
         if (run.test_view && !strcmp(run.test_view, "first-start") && !run.app.settings.nickname_asked &&
             !run.app.settings.welcome_done)
             opening->welcome = true;
     }
     if (code == PLAYER_RUN_CONTINUE) code = player_capture_screenshot(&run);
     if (code != PLAYER_RUN_CONTINUE) {
+        if (early) {
+            player_ui_nk_destroy(run.next_ui);
+            SDL_DestroyRenderer(run.renderer);
+            SDL_DestroyWindow(run.window);
+            SDL_Quit();
+        }
         if (player_app_runtime_refused(&run.app, true, runtime_error, sizeof(runtime_error))) {
             player_start_refused(&cli, runtime_error);
             code = 2;

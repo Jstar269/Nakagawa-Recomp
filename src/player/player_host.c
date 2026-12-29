@@ -483,6 +483,26 @@ static jmethodID player_host_launcher_method(JNIEnv *env, jint capacity, const c
 }
 #endif
 
+void player_host_startup(const char *stage) {
+#if defined(__ANDROID__)
+    JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+    jobject activity = NULL;
+    jmethodID method = player_host_launcher_method(env, 2, stage, "()V", &activity);
+    if (!method) {
+        fprintf(stderr, "[PLAYER] Could not report startup step %s.\n", stage);
+        return;
+    }
+    (*env)->CallVoidMethod(env, activity, method);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "[PLAYER] Startup step %s failed.\n", stage);
+    }
+    (*env)->PopLocalFrame(env, NULL);
+#else
+    (void)stage;
+#endif
+}
+
 #if defined(__ANDROID__)
 static jbyteArray player_host_bytes(JNIEnv *env, const char *text) {
     const jsize length = (jsize)strlen(text);
@@ -541,15 +561,15 @@ bool player_host_save_copy(PlayerSaveOperation operation, const PlayerSaveCopy *
 #endif
 }
 
-bool player_host_disc_document(const char *uri, char *path, size_t capacity) {
+bool player_host_disc_document(const char *uri, char *path, size_t capacity,
+                               char *name, size_t name_size) {
 #if defined(__ANDROID__)
-    char name[256];
     int64_t size = -1;
     int refused = 0;
     char *display = player_host_document_metadata(uri, &size, &refused);
     PlayerStageImportOptions options = {0};
     bool named = !refused && player_stage_prepare_document(uri, display, size, false, &options,
-                                                            name, sizeof(name), NULL, 0);
+                                                            name, name_size, NULL, 0);
     free(display);
     const char *suffix = named ? strrchr(name, '.') : NULL;
     if (!suffix || strcasecmp(suffix, ".iso") != 0) return false;
@@ -572,6 +592,8 @@ bool player_host_disc_document(const char *uri, char *path, size_t capacity) {
     (void)uri;
     (void)path;
     (void)capacity;
+    (void)name;
+    (void)name_size;
     return false;
 #endif
 }

@@ -1118,13 +1118,13 @@ in the dialog card the wizard and error screens use, 820 px wide. A status pill 
 `muted`, CAN'T PLAY YET or NOT ON THE LIST YET `error`) with the disc ID and YOUR DISC (or BETA / UNOFFICIAL) tags; the game's name in
 `TITLE` ("PSP game" when the disc has none); one `BODY` lead saying what Nakagawa can do with it; then the checks in an
 inset box, one row each: the status word in its colour (132 px), what was checked (124 px), and the sentence in
-`muted`, two lines of it from a 680 px tall window and one below that. Verify allows two lines from 720 px.
+`muted`. Here and on Check the disc, each row grows to fit its whole sentence.
 On both screens, NOT BUILT YET, CHECKED LATER and missing or stand-in fonts use `muted`. Fonts shows the game
 page's short note. Settings > PSP fonts keeps the full list. A check the player can act on, such as an unreadable
 font import, uses `warning`. Only a check that keeps the disc out of the library uses `error`.
 A disc this version cannot use is not offered to the library: its reason replaces the
-lead's second line and the card offers CHOOSE ANOTHER DISC and BACK. While the disc is read, the card shows its path,
-an indeterminate bar and CANCEL. The whole card fits the 960 x 540 minimum window.
+lead's second line and the card offers CHOOSE ANOTHER DISC and BACK. While the disc is read, the card shows its file name on Android,
+an indeterminate bar and CANCEL. The card scrolls in a short window.
 
 A disc whose program files are encrypted, and that only needs decrypted copies the user makes from their own disc,
 is not a dead end ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). Its pill reads NEEDS YOUR FILES
@@ -1177,7 +1177,8 @@ player goes to another window, including one on a second screen. In Online or Lo
 seconds after the session ends or the lobby is lost. A new session cancels that pause (#6066).
 LAUNCHER AND SOUND contains Game volume, Launcher fullscreen,
 Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page music, then
-the controller and saves folder captions. CHECK FOR UPDATES opens the Updates card and asks GitHub
+the controller and saves folder captions. A build without update checks says so and offers no retry or
+check at start. Otherwise CHECK FOR UPDATES opens the Updates card and asks GitHub
 (see [network use](SETUP.md#network-use)). Left and Right go to the row beside in the other card, which each
 row names (`nk_ui_focus_beside`): a name that wraps at a larger text size sets the two cards' rows unevenly, and
 the page may have scrolled that row out of view, yet the move never lands on the row above or on the top bar.
@@ -1580,13 +1581,16 @@ developer mode ends. The screens keep their width, so the panel covers their rig
 
 ### First run (C7)
 
+On Android the launcher draws the start mark after reading settings, before loading the library,
+recovering files, finding demos and reading controller pictures.
 The first frame starts a one-second clock while the library checks its packages. The mark stays
 until those checks finish. A press skips it and goes no further. Direct launches, returns from a game,
 named views, captures, scripts and runs without a window skip it. Reduce motion cuts to the next
 page as soon as the library is ready.
 
 Only a profile without games, settings or a nickname sees Welcome. ADD A GAME opens the disc
-page of the setup. TRY A DEMO focuses the first demo, and LOOK AROUND opens the library. Each saves
+page of the setup. TRY A DEMO opens the first playable demo's game page in the library row's order.
+Back returns to the library. Without a playable demo the button is absent. LOOK AROUND opens the library. Each saves
 `welcome_done` in settings version 2. Nickname stays in Settings. The mark moves from 26% of the
 page height to 21% on Welcome or to the top bar's actual box in 0.65 seconds. Pages fade over
 0.45 seconds. Setup slides out 30% and in 40% over 0.6 seconds, reversing on Back.
@@ -1601,6 +1605,7 @@ GAME chooses and checks the disc. BUILD GAME and SKIP save the game and copy fil
 The game's tools question comes before LOOK. BACK never queues the same request again.
 A tools download that fails, or a build that can't start, shows its card over the setup, and the card's Back goes on
 with the setup.
+After a copy, Back to the picker shows the finished copy and the file name Android supplied.
 BACK on GAME leaves the setup and ends the copy of a picked file, and GAME says "Import canceled." when the setup
 opens again.
 LOOK sets the library default, the game's Ace switch where available and text size.
@@ -1608,7 +1613,8 @@ CONTROLS appears with a controller and offers setup for an unknown one. NAME gro
 and game language. A nickname or update question answered before this setup is left out, chip included. BACK passes
 by an update question answered in this setup. Android can ask for build notifications instead during a build. PLAY shows
 progress, the ready game or how to build later.
-Leaving for the library keeps the build running. Developer mode and PSP fonts live in Settings.
+PLAY fades to the library over 0.45 seconds. The mark glides between the two top bars. Reduce motion
+keeps the cut. The build keeps running. Developer mode and PSP fonts live in Settings.
 
 ### Error dialogs (C8)
 

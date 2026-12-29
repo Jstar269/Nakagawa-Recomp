@@ -224,6 +224,11 @@ static void player_factory_reset_note_left(PlayerApp *app);
 
 void player_app_init(PlayerApp *app) {
     if (!app) return;
+    player_app_init_profile(app);
+    player_app_init_data(app);
+}
+
+void player_app_init_profile(PlayerApp *app) {
     memset(app, 0, sizeof(*app));
     app->active_view = VIEW_LIBRARY;
     app->selected_game_index = -1;
@@ -235,6 +240,9 @@ void player_app_init(PlayerApp *app) {
        them when the file reads. */
     player_app_settings_init_default(&app->settings);
     player_app_load_settings(app, NULL);
+}
+
+void player_app_init_data(PlayerApp *app) {
     app->achievements_store_available = nk_platform_credential_store_available();
     snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
              app->achievements_store_available
@@ -1389,7 +1397,11 @@ int player_app_count_games_with_disc_id(const PlayerApp *app, const char *disc_i
 }
 
 /* The file a card stands for, as the person added it: the compressed image, else the ISO. */
-static const char *player_game_added_image(const GameRecord *game) {
+const char *player_game_added_image(const GameRecord *game) {
+    if (game->document_name[0]) return game->document_name;
+    /* Older records have only the internal key. */
+    if (!strncmp(game->iso_path, NK_DISC_DOCUMENT, sizeof(NK_DISC_DOCUMENT) - 1))
+        return NK_UI_STR(SHARED_DISC_TILE_BADGE);
     return game->source_image_path[0] ? game->source_image_path : game->iso_path;
 }
 
@@ -1435,7 +1447,7 @@ const char *player_app_image_label(const PlayerApp *app, int index) {
         size_t apart = player_image_end_apart(path, player_game_added_image(&app->games[i]));
         if (apart < start) start = apart;
     }
-    return start == SIZE_MAX ? NULL : path + start;
+    return start == SIZE_MAX ? (game->document_name[0] ? path : NULL) : path + start;
 }
 
 typedef struct {
@@ -1460,7 +1472,7 @@ void player_app_image_labels(const PlayerApp *app, const char **labels, int coun
         return;
     }
     for (int i = 0; i < count; i++) {
-        labels[i] = NULL;
+        labels[i] = app->games[i].document_name[0] ? app->games[i].document_name : NULL;
         slots[i].disc_id = app->games[i].disc_id;
         slots[i].index = i;
     }
@@ -10706,6 +10718,7 @@ static size_t player_report_match_unc_host(const char *p) {
 
 /* Matches report_bundle._OUTSIDE_PATH_START's own paths at p. */
 static size_t player_report_match_outside_start(const char *start, const char *p) {
+    if (!strncmp(p, NK_DISC_DOCUMENT, sizeof(NK_DISC_DOCUMENT) - 1)) return sizeof(NK_DISC_DOCUMENT) - 1;
     if (p > start) {
         char prev = p[-1];
         bool escaped_break = (p - start >= 2) && p[-2] == '\\' &&
@@ -11003,10 +11016,18 @@ typedef struct {
     const char *user;
     const char *host;
     bool ok;
+    const GameRecord *game;
 } PlayerReportText;
 
 static void player_report_add(PlayerReportText *report, const char *label, const char *value) {
     if (!report->ok || !value || !value[0]) return;
+    /* Substitute before redaction so the name gets the same privacy checks. */
+    char named[PLAYER_ERROR_DETAILS_MAX + 256];
+    const GameRecord *game = report->game;
+    if (game && game->document_name[0] && !strncmp(game->iso_path, NK_DISC_DOCUMENT,
+                                                   sizeof(NK_DISC_DOCUMENT) - 1) &&
+        strstr(value, game->iso_path) && player_redact_whole_word(value, game->iso_path,
+                                     game->document_name, named, sizeof(named))) value = named;
     size_t n = strlen(value);
     /* As player_report_redacted_text sizes it; the longest replacement ("<user>" for a
        two-letter name) needs three times what it replaces. */
@@ -11060,14 +11081,15 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     out[0] = '\0';
     if (!app) return 0;
     const ErrorState *error = &app->last_error;
-    PlayerReportText report = {out, out_size, 0, profile, user, host, true};
+    int index = player_app_error_subject_index(app, error);
+    PlayerReportText report = {out, out_size, 0, profile, user, host, true,
+                               index >= 0 ? &app->games[index] : NULL};
     player_report_append(out, out_size, &report.used, "", "Nakagawa Recomp problem report");
     player_report_add(&report, "Nakagawa Recomp ",
                       version && version[0] ? version : "(unknown version)");
     player_report_add(&report, "System: ", player_platform_name());
     player_report_add(&report, "Problem: ", error->title);
     player_report_add(&report, "Code: ", error->error_code);
-    int index = player_app_error_subject_index(app, error);
     if (index >= 0) {
         player_report_add(&report, "Game: ", app->games[index].title_name);
     }
@@ -12950,7 +12972,8 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                 game->disc_id, work->save_backup_left_out);
     }
 
-    printf("[PLAYER] Spawning runtime: %s (ISO: %s)\n", session->executable_path, session->iso_path);
+    printf("[PLAYER] Spawning runtime: %s (ISO: %s)\n", session->executable_path,
+           game->document_name[0] ? game->document_name : session->iso_path);
 
     /* The shared stick's first move runs inside the start, on this worker (#2744). */
     snprintf(session->stick_written_by, sizeof(session->stick_written_by), "%s",
@@ -26607,13 +26630,13 @@ void player_app_wizard_finish_extraction(PlayerApp *app, NkResult result,
     if (result == NK_OK) {
         app->wizard.extraction_failed = false;
         app->wizard.extraction_percent = 100;
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
+                 "%s", app->wizard.files_copied ? "The game's files are copied." : "");
         if (app->wizard.setup_copy) {
             player_app_wizard_added(app);
             return;
         }
         app->wizard.extraction_complete = true;
-        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message),
-                 "%s", app->wizard.files_copied ? "The game's files are copied." : "");
         app->active_view = PLAYER_VIEW_READY_LIBRARY;
     } else {
         app->wizard.extraction_complete = false;
@@ -30476,7 +30499,7 @@ bool player_app_recheck_inspected_disc(PlayerApp *app) {
             if (strcmp(check->code, "DISC_SFO") != 0) continue;
             snprintf(check->message, sizeof(check->message),
                      "SOURCE_ISO_CHANGED: %.700s no longer reads as %.16s; check again refused.",
-                     game->iso_path, game->disc_id);
+                     player_game_added_image(game), game->disc_id);
             snprintf(check->plain, sizeof(check->plain),
                      "The disc image isn't where it was, or it is now a different game. "
                      "Choose the disc again.");
@@ -30931,7 +30954,7 @@ static bool player_package_preflight_for_game(PlayerApp *app, const GameRecord *
         const char *problem = nk_android_disc_error(game->iso_path);
         snprintf(message, sizeof(message),
                  "SOURCE_ISO_MISSING: the library source ISO is unavailable at %.700s.",
-                 game->iso_path[0] ? game->iso_path : "the saved library path");
+                 game->iso_path[0] ? player_game_added_image(game) : "the saved library path");
         player_package_preflight_set_blocker(
             preflight, "DISC_SFO", message,
             problem ? problem : "The original disc image is missing. Put it back or add the disc again.");
@@ -30941,6 +30964,7 @@ static bool player_package_preflight_for_game(PlayerApp *app, const GameRecord *
     memset(&inspected, 0, sizeof(inspected));
     if (!iso_inspect_file(game->iso_path, &inspected) || !inspected.success) {
         snprintf(message, sizeof(message), "SOURCE_ISO_UNREADABLE: %.700s",
+                 game->document_name[0] ? game->document_name :
                  inspected.error_message[0] ? inspected.error_message
                                             : "the library source ISO could not be inspected");
         player_package_preflight_set_blocker(

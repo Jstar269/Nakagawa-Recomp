@@ -509,8 +509,10 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_CONTROLLER);
             }
             if (settings_row(ui, 10u, PLAYER_UI_ID_SETTINGS_UPDATES, NK_UI_STR(SETTINGS_UPDATES),
-                             NK_UI_STR(SETTINGS_HELP_UPDATES),
-                             NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES), false, rows)) {
+                             model->update_check_available ? NK_UI_STR(SETTINGS_HELP_UPDATES)
+                                                           : NK_UI_STR(UPDATE_CHECK_UNSUPPORTED_BODY),
+                             model->update_check_available ? NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES)
+                                                           : NK_UI_STR(SETTINGS_UNAVAILABLE), false, rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CHECK_UPDATES);
             }
             /* Launcher music (#2207), at the card's end so the rows above keep their
@@ -1009,6 +1011,11 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
         (void)snprintf(lead, sizeof(lead), "%s", NK_UI_STR(SHARED_OFFLINE_REASON));
         lead_rgba = theme->warning;
     }
+    if (!model->update_check_available && (step == PLAYER_UI_UPDATE_IDLE ||
+        (step == PLAYER_UI_UPDATE_FAILED && model->update_failed_step == PLAYER_UI_UPDATE_CHECKING))) {
+        snprintf(lead, sizeof(lead), "%s", NK_UI_STR(UPDATE_CHECK_UNSUPPORTED_BODY));
+        lead_rgba = theme->warning;
+    }
     nk_ui_text_role(ui, FLOW_ID_LEAD, lead, NK_UI_TYPE_BODY_S, lead_rgba);
     if (scr_wizard_box_begin(ui, 0u)) {
         NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
@@ -1191,7 +1198,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
             default:
                 break;
         }
-        if (!busy && !asks &&
+        if (model->update_check_available && !busy && !asks &&
             scr_wizard_switch(ui, PLAYER_UI_ID_UPDATE_AT_START, SET_ID_TEXT + 0xE0u,
                           NK_UI_STR(SETTINGS_CHECK_AT_START),
                           NK_UI_STR(SETTINGS_UPDATE_CHECK_AT_START_EXPLANATION),
@@ -1261,7 +1268,8 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                      NK_UI_BUTTON_PRIMARY)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_INSTALL_UPDATE);
                     }
-                    if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CHECK,
+                    if (model->update_check_available &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CHECK,
                                      step == PLAYER_UI_UPDATE_IDLE ? NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES)
                                                                    : NK_UI_STR(SETTINGS_CHECK_AGAIN),
                                      (install_again ? 0u : NK_UI_BUTTON_PRIMARY) | connects)) {

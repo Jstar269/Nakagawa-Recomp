@@ -16138,8 +16138,44 @@ class NativePlayerUiTests(unittest.TestCase):
         _, focus, requests, _ = self.update_question_run(settings=settings)
         self.assertEqual((focus, requests), ([], []), "a restart does not ask again")
 
+    def test_welcome_touch_opens_a_playable_demo_or_looks_around(self) -> None:
+        """#6187: tap the real buttons with and without the two bundled packages."""
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            exe = scratch / PLAYER_EXE.name
+            shutil.copy2(PLAYER_EXE, exe)
+            for dll in PLAYER_EXE.parent.glob("*.dll"):
+                shutil.copy2(dll, scratch / dll.name)
+            with mock.patch.object(sys.modules[__name__], "PLAYER_EXE", exe):
+                def tap(choice: int, *after: str) -> dict[str, object]:
+                    run, _, requests, _ = self.update_question_run(
+                        "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x67000010 + choice}", "TOUCH_DOWN",
+                        "TOUCH_UP", "WAIT_MS=800", *after, settings={"welcome_done": False},
+                        env_extra={"NK_UI_TEST_ANDROID_HOST": "1", "NK_UI_TEST_PAGE_TEXT": "1"})
+                    self.assertFalse(requests)
+                    self.assertTrue(run["settings"]["welcome_done"])
+                    return run
+
+                empty = tap(2)
+                self.assertNotIn("TRY A DEMO", str(empty["stdout"]))
+                self.assertEqual(self.screens(empty)[-1], self.LIBRARY_VIEW)
+                demos = scratch / "demos"
+                (demos / "images").mkdir(parents=True)
+                source = b"synthetic demo executable"
+                for disc, title in (("TEST00007", "showcase-scene-v1"), ("TEST00008", "showcase-breakout-v1")):
+                    synthetic_art_iso(demos / "images" / f"{disc}.iso", source_executable=source)
+                    synthetic_ready_package(demos, source, disc_id=disc, title_id=title)
+                self.assertNotIn(self.TITLE_VIEW, self.screens(tap(2)))
+                opened = tap(1, "KEY_AC_BACK", "WAIT_MS=300")
+                self.assertEqual(self.screens(opened)[-2:], [self.TITLE_VIEW, self.LIBRARY_VIEW])
+                log = str(opened["stdout"])
+                row = re.findall(r"next_ui_library_badge index=\d+ disc=(\S+) badge=Showcase demo", log)
+                self.assertCountEqual(row[:2], ["TEST00007", "TEST00008"])
+                self.assertIn(f"next_ui_title_page disc={row[0]} ", log)
+                self.assertIn(self.TITLE_PRIMARY, self.focus_trail(opened))
+
     def test_the_run_that_showed_welcome_asks_nothing_over_the_library(self) -> None:
-        """#6152: TRY A DEMO and LOOK AROUND, held or not, open the library without a question. The
+        """#6152: LOOK AROUND, held or repeated, opens the library without a question. The
         next start asks about newer versions, for a player whom the setup has not asked."""
         for steps in (1, 2):
             with self.subTest(steps=steps):

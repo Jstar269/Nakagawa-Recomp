@@ -170,7 +170,7 @@ static bool library_text_is_utf8(const char *text) {
 static NkResult library_put(NkLibrary *lib, const NkGameEntry *entry, bool fresh) {
     if (!lib || !entry || entry->disc_id[0] == '\0') return NK_ERROR_GENERIC;
     if (!library_text_is_utf8(entry->iso_path) || !library_text_is_utf8(entry->source_image_path) ||
-        !library_text_is_utf8(entry->prepared_root)) return NK_ERROR_IO;
+        !library_text_is_utf8(entry->document_name) || !library_text_is_utf8(entry->prepared_root)) return NK_ERROR_IO;
 
     int index = library_index_for_entry(lib, entry);
     if (index >= 0) {
@@ -356,6 +356,7 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
         write_json_string_field(f, "title_name", g->title_name);
         write_json_string_field(f, "disc_version", g->disc_version);
         write_json_string_field(f, "iso_path", g->iso_path);
+        if (g->document_name[0]) write_json_string_field(f, "document_name", g->document_name);
         if (g->source_image_path[0]) {
             write_json_string_field(f, "source_image_path", g->source_image_path);
         }
@@ -713,6 +714,10 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                 } else if (strcmp(key, "iso_path") == 0) {
                     next_p = parse_string_val(p, entry.iso_path, sizeof(entry.iso_path));
                     if (!next_p) { entry_failed = true; break; }
+                    p = next_p;
+                } else if (strcmp(key, "document_name") == 0) {
+                    next_p = parse_string_val(p, entry.document_name, sizeof(entry.document_name));
+                    if (!next_p || strpbrk(entry.document_name, "/\\")) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "source_image_path") == 0) {
                     next_p = parse_string_val(p, entry.source_image_path,

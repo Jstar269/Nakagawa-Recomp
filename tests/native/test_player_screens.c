@@ -818,6 +818,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     };
     memset(&settings, 0, sizeof(settings));
     settings.host = g_flow_host;
+    settings.update_check_available = true;
     settings.build_unavailable = !title_page_can_build_here(g_flow_host);
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_DEVICE ||
                     which == FLOW_SETTINGS_ONLINE_STEAM_ART ||
@@ -2516,7 +2517,9 @@ static FlowCase g_flow_case;
 
 static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_START || which == FLOW_WELCOME)
-        return player_ui_screen_welcome(ui, g_flow_width, g_flow_height, which == FLOW_START);
+        return player_ui_screen_welcome(ui, g_flow_width, g_flow_height, which == FLOW_START,
+            &(PlayerUiTitle){.is_demo = true, .primary_action = PLAYER_UI_PRIMARY_PLAY,
+                             .primary_action_enabled = true}, 1);
     PlayerUiAction none = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
     if (which == FLOW_FAILED_FRAME) {
         NkUiLayout open;
@@ -12493,7 +12496,48 @@ static void test_compact_library(int w, int h) {
 }
 
 /* Launcher motion from #6152. Drive the same clock and page layouts as the player. */
+/* #6187: a tap works without a focus ring. The first demo here cannot play. */
+static void test_welcome_touch(void) {
+    PlayerUiTitle titles[] = {{.is_demo = true}, {.primary_action = PLAYER_UI_PRIMARY_PLAY,
+        .primary_action_enabled = true}, {.is_demo = true, .primary_action = PLAYER_UI_PRIMARY_PLAY,
+        .primary_action_enabled = true}};
+    for (int demos = 0; demos <= 1; demos++) {
+        NkUi *ui;
+        (void)flow_case_layout(FLOW_START, 1280, 720, &ui);
+        nk_ui_set_prefs(ui, &(NkUiPrefs){.touch = true});
+        const NkUiId add = NK_UI_ID(NK_UI_ID_SCREEN_WELCOME, 16u);
+        NkUiRect box;
+        PlayerUiAction picked = {0};
+        for (int i = 0; i < 4; ++i) {
+            if (i >= 2) {
+                NkUiEvent press = {.type = NK_UI_EV_POINTER, .down = i == 2,
+                                   .x = box.x + box.w / 2, .y = box.y + box.h / 2};
+                nk_ui_push_event(ui, &press);
+            }
+            nk_ui_begin(ui, 1 + i * 0.1);
+            PlayerUiAction a = player_ui_screen_welcome(ui, 1280, 720, false, titles, demos ? 3 : 2);
+            (void)end_frame(ui);
+            if (a.kind != PLAYER_UI_ACTION_NONE) picked = a;
+            if (i != 1) continue;
+            CHECK(nk_ui_focused(ui) == add, "Add is first with or without demos");
+            CHECK(nk_ui_element_rect(ui, add + 1, &box) == demos, "only offer a playable demo");
+            CHECK(nk_ui_element_rect(ui, add + (demos ? 1 : 2), &box), "tap target exists");
+        }
+        CHECK(picked.kind == PLAYER_UI_ACTION_WELCOME && picked.choice_index == (demos ? 1 : 2),
+              "touch opens the chosen destination");
+        if (demos) CHECK(picked.title_index == 2, "skip an unavailable demo and a regular game");
+        titles[0].package_state = PLAYER_UI_PACKAGE_CHECKING;
+        nk_ui_begin(ui, 2);
+        (void)player_ui_screen_welcome(ui, 1280, 720, false, titles, 2);
+        (void)end_frame(ui);
+        CHECK(nk_ui_element_rect(ui, add + 1, &box), "a demo that is still being checked holds its button's place");
+        titles[0].package_state = PLAYER_UI_PACKAGE_MISSING;
+        nk_ui_destroy(ui);
+    }
+}
+
 static void test_opening(void) {
+    test_welcome_touch();
     static const struct {
         bool direct, named, window, games, saved, nickname, start, welcome;
     } cases[] = {
@@ -12596,6 +12640,26 @@ static void test_opening(void) {
               "each chip of the setup calms the waves, down to the library's at PLAY");
     }
     CHECK(o.level == 0, "the last step has the library's waves");
+    nk_ui_begin(ui, 17.9);
+    (void)draw_flow_case(ui, FLOW_WIZ_PLAY);
+    (void)end_frame(ui);
+    player_ui_opening_frame(&o, ui, scale, 18, false, PLAYER_OPEN_LIBRARY);
+    CHECK(o.moving && o.from == PLAYER_OPEN_SETUP + WIZARD_STEP_PLAY, "PLAY fades to the library");
+    player_ui_opening_frame(&o, ui, scale, 18.2, false, PLAYER_OPEN_LIBRARY);
+    nk_ui_begin(ui, 18.2);
+    (void)draw_flow_case(ui, FLOW_PAGE_LIBRARY);
+    const NkUiDrawList *fade = end_frame(ui);
+    unsigned marks = 0;
+    for (uint32_t i = 0; fade && i < fade->ncmd; ++i) {
+        NkUiId id = fade->cmd[i].element_id;
+        if (id == bar || id == nk_ui_child_id(FLOW_ID_TOP, 2u)) marks++;
+    }
+    CHECK(marks == nk_ui_art_n1_mark()->count, "one mark glides from PLAY into the library");
+    player_ui_opening_frame(&o, ui, scale, 18.45, false, PLAYER_OPEN_LIBRARY);
+    CHECK(!o.moving, "the library settles");
+    player_ui_opening_frame(&o, ui, scale, 19, true, PLAYER_OPEN_SETUP + WIZARD_STEP_PLAY);
+    player_ui_opening_frame(&o, ui, scale, 20, true, PLAYER_OPEN_LIBRARY);
+    CHECK(!o.moving, "Reduce motion cuts from PLAY to the library");
     nk_ui_destroy(ui);
 }
 
@@ -17863,6 +17927,7 @@ static NkUi *settings_main_ui(int w, int h, int pct, PlayerUiSettingsModel *mode
     memset(model, 0, sizeof(*model));
     model->logical_width = scale.logical_w;
     model->logical_height = scale.logical_h;
+    model->update_check_available = true;
     model->vsync = true;
     model->volume = 80;
     model->music_volume = 80;
@@ -23858,6 +23923,106 @@ static bool text_drawn_whole(const NkUiDrawList *draw, NkUiId id, const char *wa
     return true;
 }
 
+/* #6184: both the found game and its page name the picked document. */
+static void test_disc_name(void) {
+    const char *name = "My disc.iso";
+    NkUi *ui;
+    (void)flow_case_layout(FLOW_PAGE_TITLE, 1280, 720, &ui);
+    PlayerUiTitleModel title = {.host = NK_HOST_ANDROID, .title = &k_titles[0],
+        .logical_width = 1280, .logical_height = 720, .document_name = name};
+    nk_ui_begin(ui, 1);
+    (void)player_ui_screen_title(ui, &title);
+    CHECK(draw_words_are(end_frame(ui), NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0xdcu), name),
+          "game page names the disc");
+    nk_ui_destroy(ui);
+    (void)flow_case_layout(FLOW_DISC_SUPPORTED, 1280, 720, &ui);
+    PlayerUiDiscModel disc = {.kind = PLAYER_UI_DISC_SUPPORTED, .iso_path = "/nk-disc/abc.iso",
+        .logical_width = 1280, .logical_height = 720, .document_name = name};
+    nk_ui_begin(ui, 1);
+    (void)player_ui_screen_disc(ui, &disc);
+    CHECK(draw_words_are(end_frame(ui), NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x1004u), name),
+          "found game names the disc");
+    nk_ui_destroy(ui);
+}
+
+/* Retroid Pocket, 28 December 2026. Use the Android wording from player_state.c. */
+static void test_large_disc_checks(void) {
+    for (int layout = 0; layout < 4; ++layout) {
+        for (int h = 720; h <= 1080; h += 360) {
+            bool wizard = (layout & 1) != 0;
+            NkUiTextBackend text = screen_test_text_backend();
+            text.measure = screen_test_wide_measure;
+            NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui, "create the disc check screen");
+            if (!ui) return;
+            PlayerUiWizardModel w = {0};
+            PlayerUiDiscModel d = {0};
+            w.host = NK_HOST_ANDROID;
+            d.kind = PLAYER_UI_DISC_SUPPORTED;
+            NkUiViewport v = launcher_viewport(h * 16 / 9, h, 1);
+            if (layout >= 2) player_ui_fit_viewport(&v, true);
+            v.text_size_pct = 125;
+            nk_ui_set_viewport(ui, &v);
+            nk_ui_bar_status(ui)->compact = layout >= 2;
+            NkUiScale scale = nk_ui_scale_for_viewport(&v);
+            w.logical_width = d.logical_width = scale.logical_w;
+            w.logical_height = d.logical_height = scale.logical_h;
+            w.step = WIZARD_STEP_INSPECT_VERIFY;
+            w.supported = true;
+            PlayerUiCheckRow rows[] = {
+                {"Not recorded", "Program version", "Nakagawa checks this again before the game plays.", 0},
+                {"Not built yet", "Game build", NK_UI_STR(SHARED_PACKAGE_TO_PHONE), 0},
+                k_disc_rows_fonts[5]
+            };
+            w.check_count = d.check_count = sizeof(rows) / sizeof(rows[0]);
+            memcpy(w.checks, rows, sizeof(rows));
+            memcpy(d.checks, rows, sizeof(rows));
+            const NkUiDrawList *draw = NULL;
+            for (int frame = 0; frame < 3; ++frame) {
+                NkUiScrollState card;
+                if (frame && nk_ui_scroll_state(ui, FLOW_ID_CARD, &card))
+                    nk_ui_scroll_to(ui, FLOW_ID_CARD, card.max_offset);
+                nk_ui_begin(ui, 1);
+                if (wizard) (void)player_ui_screen_wizard(ui, &w);
+                else (void)player_ui_screen_disc(ui, &d);
+                draw = end_frame(ui);
+            }
+            for (unsigned i = 1; i <= 2; ++i) {
+                NkUiId row = (wizard ? NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x200u)
+                                     : NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x100u)) + 8 * i;
+                CHECK(text_drawn_whole(draw, row + 5, rows[i].name) &&
+                      text_drawn_whole(draw, row + 3, rows[i].message),
+                      "Large text keeps the label and full explanation inside the check row");
+            }
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
+static void test_updates_unavailable(void) {
+    NkUi *ui;
+    (void)flow_case_layout(FLOW_SETTINGS_UPDATE_FAILED, 1280, 720, &ui);
+    PlayerUiSettingsModel model = {0};
+    model.host = NK_HOST_ANDROID;
+    model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
+    model.logical_width = 1280;
+    model.logical_height = 720;
+    for (int failed = 0; failed <= 1; ++failed) {
+        model.update_step = failed ? PLAYER_UI_UPDATE_FAILED : PLAYER_UI_UPDATE_IDLE;
+        model.update_failed_step = PLAYER_UI_UPDATE_CHECKING;
+        nk_ui_begin(ui, 1);
+        (void)player_ui_screen_settings(ui, &model);
+        const NkUiDrawList *draw = end_frame(ui);
+        NkUiRect box;
+        CHECK(draw_words_are(draw, FLOW_ID_LEAD, NK_UI_STR(UPDATE_CHECK_UNSUPPORTED_BODY)) &&
+              !nk_ui_element_rect(ui, PLAYER_UI_ID_UPDATE_CHECK, &box) &&
+              !nk_ui_element_rect(ui, PLAYER_UI_ID_UPDATE_AT_START, &box),
+              "a build without checks offers neither check nor retry");
+    }
+    nk_ui_destroy(ui);
+}
+
 static NkUiScale steam_scale(int width, int height) {
     NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
     viewport.text_size_pct = g_flow_text_size_pct;
@@ -28401,6 +28566,7 @@ static bool dump_update_page_data(PlayerUiUpdateStep step, const char *folder, c
     memset(&settings, 0, sizeof(settings));
     settings.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
     settings.host = g_update_page_host;
+    settings.update_check_available = true;
     settings.current_version = "0.0.5";
     settings.update_step = step;
     settings.update_version = "0.0.6";
@@ -28641,6 +28807,7 @@ static void test_android_refused_install_offers_release_page(void) {
         PlayerUiSettingsModel model = {0};
         model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES;
         model.host = hosts[i];
+        model.update_check_available = true;
         model.current_version = "0.0.5";
         model.update_version = "0.0.6";
         model.update_step = PLAYER_UI_UPDATE_FAILED;
@@ -29673,6 +29840,9 @@ int main(int argc, char **argv) {
     test_error_card_hint_shows_whole();
     test_page_key_before_the_first_layout();
     test_opening();
+    test_disc_name();
+    test_large_disc_checks();
+    test_updates_unavailable();
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
     test_cheats_say_experimental();

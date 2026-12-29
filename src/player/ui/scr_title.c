@@ -41,6 +41,7 @@
 #define TITLE_ID_CRUMB TITLE_ID(0x000002u)
 #define TITLE_ID_NAME TITLE_ID(0x000003u)
 #define TITLE_ID_DISC TITLE_ID(0x000004u)
+#define TITLE_ID_DOCUMENT TITLE_ID(0x0000DCu)
 #define TITLE_ID_CHIPS TITLE_ID(0x000027u)
 #define TITLE_ID_CHIP_STATUS TITLE_ID(0x000028u)
 #define TITLE_ID_OLDER_SAVE TITLE_ID(0x0000D8u)
@@ -923,6 +924,11 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             if (title->disc_id != NULL && title->disc_id[0] != '\0') {
                 nk_ui_text_role(ui, TITLE_ID_DISC, title->disc_id, NK_UI_TYPE_DATA,
                                 theme->muted);
+            }
+            if (model->document_name && model->document_name[0]) {
+                NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
+                nk_ui_text(ui, TITLE_ID_DOCUMENT, nk_ui_text_break(ui, model->document_name, &file,
+                           width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside), &file);
             }
             row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_2);
             if (nk_ui_begin_container(ui, TITLE_ID_CHIPS, &row, NULL)) {
