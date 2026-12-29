@@ -17489,8 +17489,8 @@ static int coherence_run_dst_read_pins(void) {
     /* An Ace run on a device with VK_KHR_present_id and VK_KHR_present_wait turns on both, with
      * their features in the chain on either path. An Authentic run never does. */
     const uint32_t base_ext = 1u + (vi.portability_subset ? 1u : 0u) + (vi.denorm_preserve_f32 ? 1u : 0u) +
-                              (vi.present_ids ? 2u : 0u) + (vi.dynamic_state ? 2u : 0u);
-    const int base_chain = (vi.present_ids ? 2 : 0) + (vi.dynamic_state ? 2 : 0);   /* ... and #4076's, on both */
+                              (vi.present_ids ? 2u : 0u) + (uint32_t)vi.dynamic_state;   /* 1 or 2 of #4076's */
+    const int base_chain = (vi.present_ids ? 2 : 0) + vi.dynamic_state;
     const int storage = (s_target_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     const int objects = s_rp_rmw != VK_NULL_HANDLE || s_fs_rmw != VK_NULL_HANDLE ||
                         s_playout_rmw != VK_NULL_HANDLE || s_dpool_rmw != VK_NULL_HANDLE ||
