@@ -1361,8 +1361,8 @@ class PublicFixtureTest(unittest.TestCase):
     # entry calls move the other cells. They come with no change to this output: on the old and on
     # the expanded inputs main's codegen and this one write identical files.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "dd8c363efb11101a212c6f9f897bd287e2e8abdee5694ce9fe63c8ba50050e45",
-        ("cosim", "exec"): "570841ea164033a341a03beea5c75123a7645148802712e5d13f15ef95e1be54",
+        ("cosim", "prx"): "2d5e94ce7a1bca78536c957b384c09b454ffde2e89f69245fb8542713f943af5",
+        ("cosim", "exec"): "c11d17e54beacde1632c666006aa453a891b1590732e222de87bc1997ebf1a1c",
         ("display_smoke", "prx"): "410e07d306cb8638788e556a7f77835834ac686b039718c45b6a266a149a6ab3",
         ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
         ("production_smoke", "prx"): "4540e104212f0ee2ff2ef6d10e129c48e61f85edbeb3d8aa06497be3254402b0",

@@ -456,6 +456,33 @@ class FixtureLayoutTests(unittest.TestCase):
         """
         self.assertIn("ret", cosim.UNDISCOVERED_CELLS)
 
+    def test_a_body_entered_by_a_direct_jump_sets_no_loop_counter_in_its_first_word(self):
+        """The `wrong-jump-target` mutant lands every `j` and `jal` one word late.
+
+        A loop whose counter only that word sets would start from the seeded register and
+        run about 2.8 billion times: the campaign would time out instead of locating the
+        divergence, and a timeout is not a kill.
+        """
+        head = 4 * len(cosim.entry_words(self.layout))
+        direct = {(word & 0x03FFFFFF) << 2
+                  for index, (word,) in enumerate(struct.iter_unpack("<I", self.text))
+                  if 4 * index >= head and (word >> 26) in (0x02, 0x03)}
+        looped = []
+        for name, (offset, words) in self.layout.items():
+            counters = set()
+            for index, word in enumerate(words):
+                # beq, bne, blez and bgtz with their likely forms.
+                if (word >> 26) in (4, 5, 6, 7, 20, 21, 22, 23) and branch_target_index(index, word) <= index:
+                    counters |= {(word >> 21) & 31, (word >> 16) & 31}
+            if offset not in direct or not counters:
+                continue
+            looped.append(name)
+            first = words[0]
+            sets = ((first >> 16) & 31) if (first >> 21) == (0x09 << 5) else 0   # addiu rt, zero, n
+            self.assertFalse(sets and sets in counters, f"cell {name} sets its loop counter in its first word")
+        self.assertIn("rs_unframe", looped)
+        self.assertIn("rs_inner", looped)
+
     def test_r0_cell_does_not_end_with_an_instruction_that_writes_r0(self):
         """Regression for a defect the mutation campaign found.
 

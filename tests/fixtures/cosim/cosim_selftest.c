@@ -3356,8 +3356,10 @@ static int run_resume_cases(const char *trace_dir) {
     };
     fprintf(stderr, NEWLINE "cosim: resume at a PC (build: %s)" NEWLINE,
             resumable_build ? "state-resumable" : "ordinary; every thread must be refused");
+    /* The first divergence ends the resumed runs here too, as it ends one case's sweep: a later
+     * one can stop the process by name, and the harness would never report `cosim: FAIL`. */
     unsigned resumed = 0u;
-    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+    for (unsigned i = 0; g_resume_failures == 0 && i < sizeof cases / sizeof cases[0]; i++) {
         g_resume_stage_refusals = i == 0u;
         resumed += run_resume_case(&cases[i], ref_path, res_path, resumable_build);
     }
@@ -3365,14 +3367,16 @@ static int run_resume_cases(const char *trace_dir) {
     /* Every cell once more: whatever can be described goes on exactly as the uninterrupted run. The
      * `rarewrite` cell ends its process in every tier, by a named stop. */
     unsigned swept = 0u;
-    for (unsigned i = 0; resumable_build && i < g_case_count; i++) {
+    for (unsigned i = 0; resumable_build && g_resume_failures == 0 && i < g_case_count; i++) {
         if (strcmp(g_cases[i].name, "rarewrite") == 0) continue;
         const CosimResumeCase cell = { g_cases[i].name, g_cases[i].address, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 1u };
-        swept += run_resume_case(&cell, ref_path, res_path, resumable_build);
+        const unsigned threads = run_resume_case(&cell, ref_path, res_path, resumable_build);
+        if (threads == 0u && g_resume_failures == 0) resume_fail(cell.name, 0u, "no parked thread was resumed");
+        swept += threads;
     }
+    if (g_resume_failures != 0) return g_resume_failures;
     if (resumable_build) {
         fprintf(stderr, "cosim: %u more parked threads of all cells resumed and compared" NEWLINE, swept);
-        if (swept < g_case_count) resume_fail("all cells", 0u, "fewer threads than cells were resumed");
     }
     run_resume_nested_entry(ref_path);
     run_resume_interpreted_loop(COSIM_RS_FAR, ref_path, resumable_build);

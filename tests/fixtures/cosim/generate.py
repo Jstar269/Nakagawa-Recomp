@@ -1954,14 +1954,19 @@ def _cell_rs_frame() -> list[int]:
 
 
 def _cell_rs_unframe() -> list[int]:
-    """The rest of `rs_frame`: a loop that parks, then its frame's end."""
+    """The rest of `rs_frame`: a loop that parks, then its frame's end.
+
+    `rs_frame` and `rs_hop` enter it by `j`, and the campaign's `wrong-jump-target` mutant drops the first
+    word of a body entered so. The loop's counter is therefore set in the second word: from the seeded $t0
+    the loop would run about 2.8 billion times, and a run that never ends is not a kill.
+    """
     return [
-        _i(0x09, ZERO, T0, 3),              # 0x00 addiu t0, zero, 3
-        _i(0x09, V0, V0, 1),                # 0x04 addiu v0, v0, 1
+        _i(0x09, V0, V0, 1),                # 0x00 addiu v0, v0, 1
+        _i(0x09, ZERO, T0, 3),              # 0x04 addiu t0, zero, 3
         _i(0x2B, A0, V0, 0x2C),             # 0x08 sw    v0, 0x2c(a0)
         _i(0x09, T0, T0, -1),               # 0x0c addiu t0, t0, -1
-        _i(0x05, T0, ZERO, -4),             # 0x10 bne   t0, zero, 0x04
-        NOP,                                # 0x14 (slot)
+        _i(0x05, T0, ZERO, -3),             # 0x10 bne   t0, zero, 0x08
+        _i(0x09, V0, V0, 1),                # 0x14 addiu v0, v0, 1  (slot)
         _i(0x23, SP, RA, 12),               # 0x18 lw    ra, 12(sp)
         _i(0x09, SP, SP, 16),               # 0x1c addiu sp, sp, 16 (not in the return slot)
         JR_RA,                              # 0x20

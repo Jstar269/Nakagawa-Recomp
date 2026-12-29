@@ -238,14 +238,17 @@ refused, and a hand-written frame for `rs` must be refused as `body-not-resumabl
 The resume cases run last, and only when the phases before them reported no divergence: a resumed
 run is compared with the uninterrupted one, which means nothing once the lanes disagree, and a run
 that has already failed keeps its `cosim: FAIL` verdict instead of entering resumed runs, which
-have no step bound of their own.
+have no step bound of their own. For the same reason the first divergence of a resumed run ends the
+resume cases: a later run could stop the process by name before the harness gives its verdict.
 
 The three frames of the `rs` chain run nested in lane INTERP during the cell comparison, so they
 are written to end under every interpreter mutant the campaign has: the loop counter of `rs` steps outside a delay
 slot, after the loop head and before the call, and the three frames pop their stack before
 `jr $ra` instead of in its slot. With the counter in a `jal` slot and the pops in the return
 slots, the `skip-delay-slot` mutant never left the `rs` chain (a callee that keeps its frame hands its caller
-the callee's saved `$ra`), and the mutation gate could not count the run as a kill.
+the callee's saved `$ra`), and the mutation gate could not count the run as a kill. `rs_unframe` is
+entered by `j` and sets its loop counter in its second word, because the `wrong-jump-target` mutant
+drops the first.
 
 What this does not prove: the harness's park is a stub and it has one thread, so nothing here
 runs the real `sr_yield` or describes another fiber's records, and the uninterrupted run and the
