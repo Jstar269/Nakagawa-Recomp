@@ -49049,7 +49049,7 @@ static void test_atrac_context_abi(void) {
     g_mem[0x210] = 0; g_mem[0x211] = 0; g_mem[0x212] = 0; g_mem[0x213] = 0;  /* sz = 0 */
     cpu.r[4] = 0x08000200u;
     cpu.r[5] = 0x18u;
-    expect(sr_syscall(&cpu, NID_SCE_ATRAC_SET_DATA_AND_GET_ID) == ATRAC_ERROR_UNKNOWN_FORMAT,
+    expect(sr_syscall(&cpu, NID_SCE_ATRAC_SET_DATA_AND_GET_ID) == 0x80630011u /* fewer than 44 bytes, #6158 */,
            "sceAtracSetDataAndGetID rejects a malformed track");
     cpu.r[4] = ATRAC_CODEC_AT3PLUS;
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_GET_ID) == 1,
@@ -71595,8 +71595,6 @@ static void test_at3_loop_and_seek_model_5634(void) {
          "#5634: a loop start in the frames after the loop end plays its own frame a loop"},
         {15107u, 11272u, 0u, NO_SEEK, 2u, {{-1, 8u, 2u}, {0, 60u, 1u}},
          "#5634: a loop count of 0 takes back a refill from past the loop end"},
-        {5300u, LAST, CUT, NO_SEEK, 2u, {{0, 60u, 1u}, {2, 90u, 1u}},
-         "#5634: a track whose last frame is cut short loops after its end flag"},
         {5300u, LAST, CUT, NO_SEEK, 1u, {{2, 90u, 1u}},
          "#5634: a track whose last frame is cut short loops with the refill queued behind that frame"},
         {5300u, LAST, CUT, NO_SEEK, 1u, {{2, 90u, 0u}},
@@ -71667,10 +71665,8 @@ static void test_at3_loop_fed_late_5634(void) {
     tk_close(id);
 }
 
-/* A loop count set after the end flag. An ATRAC3+ track without a loop refuses it with 0x80630021 and
- * stays at its end: recorded for a count of 2 on a whole track (atractest.expected) and of 0 on a stream
- * (stream.expected, replay.expected), INFERRED for the -1 here. No recording has a track with a loop: its
- * next call starts with the loop, UNMEASURED. */
+/* A loop count set after the end flag of an ATRAC3+ track: see test_atrac_loop_after_end_6158. Here also
+ * where the samples fill the data exactly, and with a loop that ends with the track. */
 static void test_atrac3plus_loop_after_end_5685(void) {
     enum { FULL = TK_AT3P_FRAMES * 2048u - 2416u };   /* the samples fill the data exactly */
     reset_fixture();
@@ -71691,22 +71687,12 @@ static void test_atrac3plus_loop_after_end_5685(void) {
             if (streamed && !end) ok = ok && tk_feed(id);
         }
         const uint32_t set = tk_call(TK_SET_LOOP, id, 0xffffffffu, 0u, 0u);
-        ok = ok && end == 1u && set == (looped ? 0u : 0x80630021u);
-        if (!looped) {
-            ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
-                           ATRAC_ERROR_DECODE_DATA_AFTER_END;
-            expect(ok, r == 0u ? "#5685: a loop count set after the end of a track without a loop is refused"
-                       : r == 1u ? "#5685: the same refusal where the samples fill the data exactly"
-                                 : "#5685: the same refusal for a stream");
-            tk_close(id);
-            continue;
-        }
-        ok = ok && tk_decode(id, &end) == 1680 && end == 0u &&
-             tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == 1680u && tk_decode(id, &end) == 2048;
+        ok = ok && end == 1u && set == 0x80630021u &&
+             td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_DECODE_DATA_AFTER_END;
         expect(ok && sr_hle_test_unmodelled_stops() == stops,
-               r == 0u ? "#5685: a loop count set after the end plays the track again at once"
-               : r == 1u ? "#5685: the same where the samples fill the data exactly"
-                         : "#5685: the same for a stream");
+               r == 0u ? "#5685: a loop count set after the end is refused, with a loop in the track or without"
+               : r == 1u ? "#5685: the same refusal where the samples fill the data exactly"
+                         : "#5685: the same refusal for a stream");
         tk_close(id);
     }
     /* A loop start past the last sample names no sample: the loop goes back to the track's start. */
@@ -72246,13 +72232,55 @@ static void test_atrac_every_loop_sample_5634(void) {
             loops = 1;
             pos = seeks[s];
             heard = 0u;
-            ok = tk_call(TK_SET_LOOP, id, 1u, 0u, 0u) == 0u && tks_seek(id, &t, pos) &&
+            /* The seek first: a track at its end takes no loop count (#6158). */
+            ok = tks_seek(id, &t, pos) && tk_call(TK_SET_LOOP, id, 1u, 0u, 0u) == 0u &&
                  tks_play(id, &t, &pos, &loops, 2u, &heard);
             loops += 1;   /* one loop more, set while it plays */
             ok = ok && tk_call(TK_SET_LOOP, id, (uint32_t)loops, 0u, 0u) == 0u &&
                  tks_play(id, &t, &pos, &loops, 99u, &heard) && pos == t.samples && loops == 0;
         }
         expect(ok && s_tks_loud, what[at3][how]);
+        tk_close(id);
+    }
+}
+
+/* A loop count set after the end flag. An ATRAC3+ track without a loop refuses it with 0x80630021 and
+ * stays at its end: recorded for a count of 2 on a whole track (atractest.expected) and of 0 on a stream
+ * (stream.expected, replay.expected), INFERRED for the -1 here. A track with a loop refuses it with the same
+ * code and stays at its end too: MEASURED for a whole ATRAC3 track and a count of 1 (PSP-AT3-006, #6158),
+ * INFERRED for the rest. A seek starts it again, and then it takes the count.
+ * Failing before: the call answered 0, and the next decode started with the loop. */
+static void test_atrac_loop_after_end_6158(void) {
+    enum { START = 3000u, END = 6000u };
+    static const char *const what[2][2] = {
+        {"#6158: a looped whole ATRAC3+ track", "#6158: a looped streamed ATRAC3+ track"},
+        {"#6158: a looped whole ATRAC3 track", "#6158: a looped streamed ATRAC3 track"}};
+    tks_reset();
+    for (unsigned r = 0; r < 4u; r++) {
+        const uint32_t at3 = r & 1u, how = r / 2u ? TKS_STREAM : TKS_WHOLE;
+        TksTrack t = tks_build(at3, 2u, at3 ? 1024u : 0x800u, 700u, START, END);
+        const uint32_t id = tks_open(&t, how);
+        const uint32_t pass_end = (END + t.lead) / t.spf * t.spf + t.spf - t.lead;
+        uint32_t pos = 0u, heard = 0u;
+        int loops = 1, ok = id < 8u && tks_reference(&t, 0u);
+        if (how == TKS_STREAM) ok = ok && tk_call(TK_SECOND_SET, id, TK_FILE, t.size, 0u) == 0u;
+        ok = ok && tk_call(TK_SET_LOOP, id, 1u, 0u, 0u) == 0u && tks_play(id, &t, &pos, &loops, 99u, &heard) &&
+             pos == t.samples && heard == pass_end - START + t.samples;
+        static const uint32_t counts[] = {1u, 0u, 0xffffffffu, 3u};
+        for (unsigned c = 0; ok && c < 4u; c++)
+            ok = tk_call(TK_SET_LOOP, id, counts[c], 0u, 0u) == 0x80630021u &&
+                 tk_call(0xfaa4f89bu /* sceAtracGetLoopStatus */, id, TK_OUT, TK_OUT + 4u, 0u) == 0u &&
+                 MEM_R32(TK_OUT) == 0u && tk_word(NID_SCE_ATRAC_GET_NEXT_SAMPLE, id) == 0u &&
+                 tk_call(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id, TK_OUT, 0u, 0u) == 0x80630024u &&
+                 td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_DECODE_DATA_AFTER_END &&
+                 MEM_R32(TK_OUT) == 0u && MEM_R32(TK_OUT + 4u) == 1u;
+        /* The seek starts the track again, and one more loop is taken then. */
+        pos = 0u;
+        heard = 0u;
+        loops = 1;
+        ok = ok && tks_seek(id, &t, 0u) && tk_call(TK_SET_LOOP, id, 1u, 0u, 0u) == 0u &&
+             tks_play(id, &t, &pos, &loops, 99u, &heard) && heard == pass_end - START + t.samples;
+        expect(ok && s_tks_loud, what[at3][how == TKS_STREAM]);
         tk_close(id);
     }
 }
@@ -73348,11 +73376,12 @@ static void test_atrac3plus_riff_size_too_small_ends_5930(void) {
     tk_close(id);
 }
 
-/* A first piece of 44 bytes or more that ends before the header of the data chunk is refused with
- * 0x80630011 by every Set call, and with it no ID is given and an ID keeps its track. INFERRED from
- * setdata.expected, which has this code for no bytes at all. A shorter piece is as it was: the calls that
- * take an ID answer 0x80630011, those that give one 0x80630006; no recording tells them apart. A track that is there whole and has no data
- * chunk, or a broken one, cannot be read: 0x80630006, INFERRED from the same file's zeroed data.
+/* A first piece that ends before the header of the data chunk is refused with 0x80630011 by every Set
+ * call, and with it no ID is given and an ID keeps its track. Below 44 bytes MEASURED for ATRAC3 with the
+ * four calls that are not MOut (PSP-AT3-006, #6158); the rest INFERRED from setdata.expected, which has this
+ * code for no bytes at all. A track that is there whole and has no data chunk, or a broken one, cannot be
+ * read: 0x80630006, INFERRED from the same file's zeroed data.
+ * Failing before: the four calls that give an ID answered 0x80630006 to fewer than 44 bytes.
  * MUTANT: the piece is measured with the RIFF size; MUTANT: only pieces after the fmt chunk count. */
 static void test_atrac_first_piece_too_short_5930(void) {
     static const struct { uint32_t nid; int takes_id, halfway; } calls[] = {
@@ -73379,10 +73408,9 @@ static void test_atrac_first_piece_too_short_5930(void) {
             ok = ok && tk_call(NID_SCE_ATRAC_SET_DATA, held, TK_RING + 0x10000u, size, 0u) == 0u;
             memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], ROOM);
             for (uint32_t piece = 0u; ok && piece < header; piece++) {
-                const uint32_t want = piece < 44u && !calls[c].takes_id ? ATRAC_ERROR_UNKNOWN_FORMAT : (uint32_t)TOO_SHORT;
                 const uint32_t room = calls[c].halfway ? (uint32_t)ROOM : 0u;
                 ok = (calls[c].takes_id ? tk_call(calls[c].nid, held, TK_RING, piece, room)
-                                        : tk_call(calls[c].nid, TK_RING, piece, room, 0u)) == want;
+                                        : tk_call(calls[c].nid, TK_RING, piece, room, 0u)) == TOO_SHORT;
             }
             ok = ok && tk_decode(held, &end) == first;
             const uint32_t next = tk_call(NID_SCE_ATRAC_GET_ID, codec, 0u, 0u, 0u);
@@ -113898,6 +113926,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_at3_loop_count_change_5634();
     test_at3_loop_and_seek_model_5634();
     test_at3_loop_fed_late_5634();
+    test_atrac_loop_after_end_6158();
     test_atrac3plus_loop_after_end_5685();
     test_atrac3plus_data_overrun_5432();
     test_at3_largest_sample_count_5432();
