@@ -5,6 +5,7 @@
 #include "scr_shared.h"
 
 #include "player_state.h"
+#include "player_host.h"
 #include "../../rt/ace.h"
 #include "cover_art.h"
 #include "player_ui_art.h"
@@ -7873,7 +7874,7 @@ static bool player_ui_nk_present(SDL_Renderer *renderer) {
     }
 #endif
     if (SDL_GetRenderTarget(renderer) != NULL) return true;
-    return SDL_RenderPresent(renderer);
+    return player_host_present(renderer);
 }
 
 /* The pending Ace offer the frame now on the window showed whole (player_ui_title_offer_seen)
@@ -9985,6 +9986,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     uint64_t frame_key = player_ui_frame_key(nk_ui_draw_list_digest(draw_list), pixel_w,
                                              pixel_h, safe_px, page);
     uint64_t now_ms = SDL_GetTicks();
+    bool active = repeat_count || nk_ui_pointer_held(player->ui) ||
+                  nk_ui_in_motion(player->ui) || player->secret_animating;
+    uint64_t *waves_ns = player_host_launcher_frame(window, active);
     if (!player_launcher_present_due(&player->shown, player->present_requested, frame_key,
                                      now_ms)) {
         /* The window already shows this very frame. */
@@ -10001,7 +10005,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      ui_rect.h != pixel_h;
         bool drawn;
         if (inset) (void)SDL_SetRenderViewport(renderer, &ui_rect);
-        drawn = nk_ui_sdlr_render(player->backend, draw_list);
+        drawn = nk_ui_sdlr_render_timed(player->backend, draw_list, waves_ns);
         if (inset) (void)SDL_SetRenderViewport(renderer, NULL);
         if (!drawn) return false;
     }

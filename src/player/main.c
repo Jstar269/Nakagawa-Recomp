@@ -12716,6 +12716,7 @@ static void player_apply_expose_action(PlayerRun *run) {
 
 static bool player_window_expose_watch(void *userdata, SDL_Event *event) {
     PlayerRun *run = (PlayerRun *)userdata;
+    player_host_frame_event(event, player_event_is_press(event));
     if (event->type == SDL_EVENT_WINDOW_EXPOSED && run && run->window && run->renderer &&
         run->next_ui) {
         player_redraw_from_expose(run);
@@ -12736,8 +12737,11 @@ static void player_frame_events(PlayerRun *run) {
        PLAYER_LAUNCHER_AWAY_WAIT_MS (player_run_pace). */
     uint32_t ui_wait_ms = player_ui_nk_view_active(run->next_ui, app)
                               ? player_ui_nk_wait_ms(run->next_ui, 50u) : 50u;
+    uint64_t *wait_ns = player_host_wait_ns();
+    uint64_t start = wait_ns ? SDL_GetTicksNS() : 0;
     bool event_available = SDL_WaitEventTimeout(
         &event, (Sint32)player_run_pace(run, ui_wait_ms).wait_ms);
+    if (wait_ns) *wait_ns += SDL_GetTicksNS() - start;
     if (event_available) {
         /* Input, a window or device change, or a worker's result: this pass's frame is
            presented even if its draw list is the same (player_launcher_present_due). */

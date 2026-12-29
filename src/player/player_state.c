@@ -12020,6 +12020,26 @@ bool player_app_should_attempt_window_handoff(bool interactive_window,
            child_window_ready;
 }
 
+PlayerLauncherFrames player_launcher_frames(const char *value) {
+    if (value && strcmp(value, "log,noask") == 0) return PLAYER_FRAMES_NOASK;
+    if (value && strcmp(value, "log") == 0) return PLAYER_FRAMES_LOG;
+    return PLAYER_FRAMES_OFF;
+}
+
+float player_launcher_rate(PlayerLauncherRate *rate, uint64_t now_ms, bool active,
+                           uintptr_t window, float highest, bool can_ask) {
+    if (active) rate->active_until_ms = now_ms + 3000;
+    if (!window || window != rate->window) {
+        rate->window = window;
+        rate->asked = -1;
+    }
+    if (!window || !can_ask) return -1;
+    float hz = now_ms < rate->active_until_ms ? highest : 0;
+    if (hz < 0 || hz == rate->asked) return -1;
+    rate->asked = hz;
+    return hz;
+}
+
 PlayerLauncherPace player_launcher_pace(bool interactive_window, bool window_seen,
                                         bool window_focused, bool game_running,
                                         uint32_t ui_wait_ms) {

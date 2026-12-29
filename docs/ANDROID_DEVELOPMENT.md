@@ -1243,6 +1243,47 @@ These are raw logs, not the launcher’s redacted report. They can include app p
 local and share only relevant lines after removing
 names, private paths, credentials and game-derived details. Do not attach app data, saves or full logs.
 
+### Compare launcher frame rates (#6182)
+
+On input, scrolling or a transition, the launcher asks for the highest rate at the display's
+current size before presenting the frame. It uses Android's default compatibility and asks
+again on a new surface. After three seconds with only waves or no motion, it asks for 0 Hz
+to let Android choose. A `Launcher rate` result of 0 means Android accepted the request.
+It does not tell us which rate the display used.
+
+Use one debug or release install. Keep the same display settings and library throughout.
+Start with requests off so there is no earlier request on the surface.
+
+```bash
+adb shell am force-stop io.github.jstar269.nakagawa
+adb shell setprop debug.nakagawa.launcher_frames log,noask
+adb logcat -v time -s nakagawa:I
+```
+
+1. Open the launcher. Record Android's FrameTimeline in Perfetto for each run.
+   Steer for 20 seconds, leave it alone for 10, then steer for 20.
+2. Press Home, return and steer for another 20 seconds. Check rotation or split screen too.
+3. Stop logcat with Ctrl+C. Run the commands below and repeat steps 1 and 2.
+
+```bash
+adb shell am force-stop io.github.jstar269.nakagawa
+adb shell setprop debug.nakagawa.launcher_frames log
+adb logcat -v time -s nakagawa:I
+```
+
+The launcher reads the property on its first frame and every two seconds while drawing.
+`log,noask` sends no requests, even to clear an earlier one. `log` keeps requests on.
+Each `Launcher frames` line covers about five seconds. Divide `presented` by elapsed
+seconds (`ms` divided by 1000). Compare the longest and median times in `SDL_RenderPresent`,
+total event wait and total CPU time making wave pixels, all in milliseconds. If
+`missing_samples` is nonzero, the timings are incomplete. `asked_hz=-1` means no request
+on this surface. Check the actual mode with `adb shell dumpsys display` during each phase.
+Keep the logs private. Stop logcat and restore normal requests with the frame log off.
+
+```bash
+adb shell 'setprop debug.nakagawa.launcher_frames ""'
+```
+
 ### What the game asks Android for (#4815, #4578)
 
 On Android the presenter makes two requests, neither of which needs a permission, and logs what the

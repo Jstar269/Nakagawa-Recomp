@@ -89,6 +89,11 @@ bool nk_ui_sdlr_render(NkUiSdlr *renderer, const NkUiDrawList *list) {
     return false;
 }
 
+bool nk_ui_sdlr_render_timed(NkUiSdlr *renderer, const NkUiDrawList *list, uint64_t *waves_ns) {
+    (void)waves_ns;
+    return nk_ui_sdlr_render(renderer, list);
+}
+
 bool nk_ui_sdlr_render_changes(NkUiSdlr *renderer, const NkUiDrawList *list) {
     (void)renderer;
     (void)list;
@@ -203,6 +208,7 @@ struct NkUiSdlr {
     int waves_w;
     int waves_h;
     bool waves_valid;
+    uint64_t *waves_ns;
     NkUiWavesCommand waves_last;
     NkUiSdlrImageEntry images[NK_UI_SDLR_IMAGE_CACHE];
     SDL_FColor *outside;       /* 2.0 throughout, one for each vertex (nk_ui_sdlr_box) */
@@ -1099,9 +1105,11 @@ static bool nk_ui_sdlr_draw_waves(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
         r->waves_valid = false;
     }
     if (!r->waves_valid || memcmp(&r->waves_last, command, sizeof(*command)) != 0) {
-        if (!nk_ui_waves_render_command(command, (uint32_t)w, (uint32_t)h, r->waves_pixels,
-                                        (size_t)w * 4u) ||
-            !SDL_UpdateTexture(r->waves_texture, NULL, r->waves_pixels, w * 4)) {
+        uint64_t start = r->waves_ns ? SDL_GetTicksNS() : 0;
+        bool rendered = nk_ui_waves_render_command(command, (uint32_t)w, (uint32_t)h,
+                                                   r->waves_pixels, (size_t)w * 4u);
+        if (r->waves_ns) *r->waves_ns += SDL_GetTicksNS() - start;
+        if (!rendered || !SDL_UpdateTexture(r->waves_texture, NULL, r->waves_pixels, w * 4)) {
             return false;
         }
         r->waves_last = *command;
@@ -1353,6 +1361,14 @@ static bool nk_ui_sdlr_draw(NkUiSdlr *r, const NkUiDrawList *list, const NkUiPix
 
 bool nk_ui_sdlr_render(NkUiSdlr *r, const NkUiDrawList *list) {
     return nk_ui_sdlr_begin(r, list) && nk_ui_sdlr_draw(r, list, NULL, NULL);
+}
+
+bool nk_ui_sdlr_render_timed(NkUiSdlr *r, const NkUiDrawList *list, uint64_t *waves_ns) {
+    if (!r) return false;
+    r->waves_ns = waves_ns;
+    bool ok = nk_ui_sdlr_render(r, list);
+    r->waves_ns = NULL;
+    return ok;
 }
 
 /* ---- a kept target ---- */

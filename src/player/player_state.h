@@ -4365,6 +4365,19 @@ bool player_app_should_attempt_window_handoff(bool interactive_window,
                                               bool handoff_attempted,
                                               bool child_window_ready);
 
+typedef enum { PLAYER_FRAMES_OFF, PLAYER_FRAMES_LOG, PLAYER_FRAMES_NOASK } PlayerLauncherFrames;
+PlayerLauncherFrames player_launcher_frames(const char *value);
+
+typedef struct {
+    uintptr_t window;  /* identity only */
+    uint64_t active_until_ms;
+    float asked;
+} PlayerLauncherRate;
+
+/* Negative means no call. Zero releases the display rate after three quiet seconds. */
+float player_launcher_rate(PlayerLauncherRate *rate, uint64_t now_ms, bool active,
+                           uintptr_t window, float highest, bool can_ask);
+
 /* How the launcher's loop runs one pass (#3740): whether it draws, and the longest it waits
  * for an event before the next pass. A launcher no one can see (minimised, hidden or covered)
  * draws nothing. One that is seen but not focused while a game runs still draws, so a notice

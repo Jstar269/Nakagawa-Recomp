@@ -965,8 +965,11 @@ static int test_rounded_border_and_waves(void) {
     CHECK(nk_ui_draw_add_custom(&buffer, NK_UI_CUSTOM_WAVES, &waves,
                                 (NkUiPixelRect){0, 0, 64, 64}, 2u), "waves command");
     target_clear(&target, 0x000000FFu);
-    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render the waves");
-    CHECK(nk_ui_sdlr_render(backend, &buffer.list), "render the same waves again");
+    uint64_t wave_ns = 0;
+    CHECK(nk_ui_sdlr_render_timed(backend, &buffer.list, &wave_ns), "render the waves");
+    uint64_t first_ns = wave_ns;
+    CHECK(nk_ui_sdlr_render_timed(backend, &buffer.list, &wave_ns), "render the same waves again");
+    CHECK(first_ns > 0 && wave_ns == first_ns, "only a fresh wave picture takes CPU time");
     for (y = 0; y < 64; ++y) {
         uint32_t pixel = target_pixel(&target, 32, y);
         if ((pixel >> 16 & 0xFFu) > (brightest >> 16 & 0xFFu)) brightest = pixel;

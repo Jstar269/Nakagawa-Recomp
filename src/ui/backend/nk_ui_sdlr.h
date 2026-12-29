@@ -68,6 +68,8 @@ void nk_ui_sdlr_reset(NkUiSdlr *renderer);
    copied one-to-one. Other boxes use SDL's original draw and filtering.
    A box entirely outside the viewport is skipped. */
 bool nk_ui_sdlr_render(NkUiSdlr *renderer, const NkUiDrawList *list);
+/* As above, adding CPU wave rendering time to waves_ns when supplied. */
+bool nk_ui_sdlr_render_timed(NkUiSdlr *renderer, const NkUiDrawList *list, uint64_t *waves_ns);
 
 /* Draws the list on a transparent target that this backend alone draws into and that keeps
    its pixels between calls, as the pause menu's canvas does (#5041). The first call clears
