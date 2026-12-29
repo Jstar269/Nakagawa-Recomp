@@ -4597,7 +4597,9 @@ class ReleaseDocsTests(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(self.stage(), (0, ""))
-        kept = sorted(path.relative_to(media).as_posix() for path in media.rglob("*") if path.is_file())
+        # From self.layout: contrib_check reads what a listing covers, and another class here has a self.source too.
+        kept = sorted(path.relative_to(media).as_posix() for path in (self.layout / "source/docs/media").rglob("*")
+                      if path.is_file())
         self.assertEqual(kept, sorted(shown))
         self.assertEqual(out.getvalue().splitlines(), [
             f"stage_install: left out source/docs/media/{name}; no page in the package shows it"

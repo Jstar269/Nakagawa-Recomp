@@ -3331,9 +3331,9 @@ static void test_packed_tools_stopped_anywhere_leave_nothing(void) {
     fx.data[0] = '\0';
     assert(packed_unpack(&fx, &blocked, code, message) == PACKAGE_UNPACK_FAILED && blocked.calls == 0);
     assert(strcmp(code, "DISK_WRITE_FAILED") == 0);
-    /* One whose path leaves no room for the longest file. */
-    memset(fx.data, 'd', 500u);
-    fx.data[500] = '\0';
+    /* One so long that no path in it fits, also where Windows takes long paths. */
+    memset(fx.data, 'd', NK_MAX_PATH - 2u);
+    fx.data[NK_MAX_PATH - 2u] = '\0';
     assert(packed_unpack(&fx, &blocked, code, message) == PACKAGE_UNPACK_FAILED);
     assert(strcmp(code, "PATH_TOO_LONG") == 0);
     free(fx.list);
