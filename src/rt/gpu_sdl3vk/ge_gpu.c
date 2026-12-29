@@ -12850,6 +12850,74 @@ static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c
     out[2].plane[3] = 2u;
 }
 
+/* #6175. Only the sprite can move: another triangle can share any vertex.
+ * Reach out to a matching edge on the far side of a gap. Never cut into the
+ * sprite's 1x pixels (#5937), and require the edge to span the whole side. */
+typedef struct {
+    uint32_t first;
+    float x[2], y[2];
+} SpriteCorners;
+
+static void sprite_join_axis(GpuVert *v, int x, float edge, float tip, float lo, float hi,
+                             const float side[2], const float span[2]) {
+    const int high = tip > edge;
+    if (edge != side[high] || tip == edge || lo > span[0] || hi < span[1]) return;
+    if (lo > (x ? v[0].y : v[0].x) || hi < (x ? v[4].y : v[4].x)) return;
+    const float from = x ? v[0].x : v[0].y, to = x ? v[4].x : v[4].y;
+    const float old = high ? to : from;
+    if (high ? edge <= old : edge >= old) return;
+    /* If a sprite starting at the tip could still own this pixel, leave
+     * the strip alone. Its left edge gets an extra 1/16 (ge_sprite_columns). */
+    if (high ? tip <= old + (x ? 0.5625f : 0.5f) : tip > old - 0.5f) return;
+    /* Keep the texture slope, including on turned sprites. Vertex 1 is
+     * across from 0, vertex 2 below it. The edge clamp still uses 1x. */
+    const GpuVert *end = &v[x ? 1 : 2];
+    const float t = (edge - old) / (to - from);
+    const float du = (end->u - v->u) * t, dv = (end->v - v->v) * t;
+    for (int i = 0; i < 6; i++) {
+        float *p = x ? &v[i].x : &v[i].y;
+        if (*p != old) continue;
+        *p = edge;
+        v[i].u += du;
+        v[i].v += dv;
+    }
+}
+
+static void sprite_join(const SpriteCorners *s, const GpuVert *tri) {
+    GpuVert *v = &s_vcpu[s->first];
+    for (int i = 0; i < 3; i++) {
+        const GpuVert *a = &tri[i], *b = &tri[(i + 1) % 3], *c = &tri[(i + 2) % 3];
+        if (a->x == b->x)
+            sprite_join_axis(v, 1, a->x, c->x, fminf(a->y, b->y), fmaxf(a->y, b->y), s->x, s->y);
+        if (a->y == b->y)
+            sprite_join_axis(v, 0, a->y, c->y, fminf(a->x, b->x), fmaxf(a->x, b->x), s->y, s->x);
+    }
+}
+
+/* A through-mode hook sees one primitive. Match a fractional sprite to
+ * the consecutive triangles on either side in the same pending batch.
+ * Each triangle is visited at most twice. A new batch starts a new run. */
+static void sprite_neighbours(uint32_t first, const float *x, const float *y) {
+    static uint32_t start, next, generation;
+    static SpriteCorners sprite;
+    if (!s_nbatch) return;
+    const Batch *b = &s_batch[s_nbatch - 1];
+    if (b->first + b->count != s_nverts || b->key.cull || b->mp) return;
+    if (first != next || first == b->first || generation != s_flushgen) {
+        generation = s_flushgen;
+        start = first;
+        sprite.first = UINT32_MAX;
+    }
+    next = s_nverts;
+    if (x) {
+        sprite = (SpriteCorners){ first, { x[0], x[1] }, { y[0], y[1] } };
+        for (uint32_t i = start; i < first; i += 3) sprite_join(&sprite, &s_vcpu[i]);
+        start = next;
+    } else if (sprite.first != UINT32_MAX) {
+        sprite_join(&sprite, &s_vcpu[first]);
+    }
+}
+
 static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
@@ -12957,6 +13025,8 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     }
     cpu_profile_vertex_done(vertex_started, 3);
     append(&b, first, 3);
+    if (s_scale > 1 && !s_wing_dst && !persp && A->rw == 1 && B->rw == 1 && C->rw == 1)
+        sprite_neighbours(first, NULL, NULL);
     if (!s_wing_dst) {   /* a wing canvas draw is not the target's: no count, no HUD box */
         movie_note_write(s_cur, movie, 1, fminf(A->x, fminf(B->x, C->x)), fminf(A->y, fminf(B->y, C->y)),
                          fmaxf(A->x, fmaxf(B->x, C->x)), fmaxf(A->y, fmaxf(B->y, C->y)));
@@ -13145,7 +13215,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
      * pixels' edges, in either mode (ge_sprite_span, shared with ge.c, #1300, #5832, #5938). Above 1x its quad is that
      * rectangle, also when a corner lies between two pixels (#5937): a quad on the corners themselves
      * would leave its first pixel's top-left device sample, which the guest reads back, to what is
-     * below it. One rule for every sprite, whatever its texture, keeps two that abut there closed.
+     * below it. Only an edge matched by sprite_neighbours can reach out past this rectangle.
      * At 1x a sprite with a corner off the pixel grid (frac) keeps its quad on the snapped corners,
      * with their own coordinates: the pixel-centre, top-left coverage gives the same pixels. A transform-mode
      * one with w 1 runs its texture from edge to edge of the pixels, so its quad is always the rectangle. */
@@ -13278,6 +13348,8 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     }
     cpu_profile_vertex_done(vertex_started, 6);
     append(&b, first, 6);
+    if (s_scale > 1 && frac && !s_wing_dst && !persp && !glyph_bound && ge_sprite_on_grid(p0, p1))
+        sprite_neighbours(first, qx, qy);
     if (!s_wing_dst) {
         movie_note_write(s_cur, movie, 1, sx0, sy0, sx1, sy1);
         s_cnt_spr++;
