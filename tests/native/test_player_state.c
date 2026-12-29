@@ -7871,6 +7871,8 @@ static void test_platform_cards_name_this_platform(void) {
                                          "xdg-open failed");
         assert(folder_app->active_view == VIEW_ERROR);
         assert(strcmp(folder_app->last_error.error_code, "FOLDER_OPEN_FAILED") == 0);
+        assert(strcmp(folder_app->last_error.title, "Couldn't open the folder") == 0);
+        assert(strcmp(folder_app->last_error.title, NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR_TITLE)) == 0);
         assert(folder_app->last_error.return_view == VIEW_SETTINGS);
         assert(strstr(folder_app->last_error.message, "Open it yourself") != NULL);
         /* #4647: the path and the system's reason are kept apart. */
@@ -20370,6 +20372,7 @@ static void test_package_build_lifecycle(const char *self_executable) {
     assert(!player_app_rebuild_package(rebuild_app, 0));
     assert(rebuild_app->active_view == VIEW_ERROR);
     assert(strcmp(rebuild_app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
+    assert(strcmp(rebuild_app->last_error.title, "A build tool is missing") == 0);
     assert(strstr(rebuild_app->last_error.message, "needs GNU Make") != NULL);
     assert(strstr(rebuild_app->last_error.message, "build-essential") != NULL);
     assert(strstr(rebuild_app->last_error.message, "BUILD_TOOLCHAIN_MISSING") == NULL);
@@ -28292,6 +28295,7 @@ static void test_saves_folder_refuses_when_the_stick_is_gone(void) {
                                              sizeof(error)));
     assert(opened[0] == '\0' && nk_remove_utf8(s.paths.stick) == 0);
     assert(strstr(error, "SAVES_LAYOUT_DAMAGED: ") == error && strstr(error, said) != NULL);
+    assert(strstr(error, "help. Couldn't open the folder.") != NULL);
     assert(strstr(NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE), said) != NULL);
 
     /* Nothing tells of a stick: the game's folder is made as on a first start. */
@@ -28353,6 +28357,10 @@ static void test_saves_refuse_while_the_stick_is_moving(void) {
     assert(player_app_open_save_folder_path(app, 0, folder, sizeof(folder), error,
                                             sizeof(error)));
     assert(strcmp(folder, f.saves) == 0);
+    /* The other game has no folder yet. Opening it must not make one during the move. */
+    assert(!player_app_open_save_folder_path(app, 1, folder, sizeof(folder), error, sizeof(error)));
+    assert(strcmp(error, "SAVES_NOT_MOVED: " NK_UI_STR(ADAPTER_SAVES_MOVE_STOPPED)
+                         " Couldn't open the folder.") == 0);
     assert(player_app_restore_saves(app, 0, backup, "20261129-120100", kept, sizeof(kept), error,
                                     sizeof(error)) == PLAYER_SAVES_FAILED);
     /* #5918: nobody holds the stick lock, so nothing is moving: a start finishes the move.
@@ -28400,7 +28408,7 @@ static void test_saves_refuse_while_the_stick_is_moving(void) {
         const char *sentence = player_saves_error_split(error, named, sizeof(named));
         assert(strcmp(named, code) == 0 &&
                strcmp(sentence, "The record of the shared Memory Stick (nakagawa-saves.json) is "
-                                "damaged. The save folder was not opened.") == 0);
+                                "damaged. Couldn't open the folder.") == 0);
         player_app_set_saves_error(app, "FOLDER_OPEN_FAILED", "title", error, "Back", VIEW_LIBRARY);
         assert(strcmp(app->last_error.message, sentence) == 0 &&
                strcmp(player_error_card_details(&app->last_error), code) == 0);
@@ -35481,6 +35489,7 @@ static void semicolon_build_refused(PlayerApp *app, const char *what) {
     assert(!started);
     assert(app->active_view == VIEW_ERROR);
     assert(strcmp(app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
+    assert(strcmp(app->last_error.title, "Data folder path not usable for building") == 0);
     assert(strstr(app->last_error.message,
                   "data folder's path contains a semicolon (';')") != NULL);
     assert(strstr(app->last_error.message, "portable.txt") != NULL);
@@ -49678,6 +49687,12 @@ static void test_enhanced_package_variants(void) {
     NkRuntimePackageInfo info;
     char reason[1024];
     char name[128];
+
+    /* #4307: the rebuild card shows the whole reason, including any cache advice. */
+    assert(nk_title_manifest_validate_aot_package(root, disc_id, NULL, "other-game", false,
+               "EBOOT.BIN", "1.00", NULL, SR_CPUSTATE_ABI_VERSION, NULL, reason,
+               sizeof(reason)) == NK_RUNTIME_PACKAGE_STALE);
+    assert(strcmp(reason, "This build belongs to a different game or disc. Build the game again.") == 0);
 
     /* Folder names, and refused ids. */
     assert(nk_launch_package_dir_name(&stock, name, sizeof(name)));
@@ -73133,9 +73148,12 @@ static int run_player_state_test(int argc, char **argv) {
         }
 
         /* A running game: nothing moves. */
+        const char *busy_message = "Stop the game and let any check, build, download, update or "
+                                   "problem report finish, then reset again. Nothing was moved.";
         reset->is_game_running = true;
         assert(!player_app_factory_reset(reset, "20261029-010203"));
         assert(strcmp(reset->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
+        assert(strcmp(reset->last_error.message, busy_message) == 0);
         assert(!reset->factory_reset_done && !reset->should_quit);
         for (size_t i = 0; i < 4u; ++i) assert(nk_platform_file_exists(marks[i]));
         reset->is_game_running = false;
@@ -73200,6 +73218,7 @@ static int run_player_state_test(int argc, char **argv) {
         reset->request_factory_reset = true;
         assert(player_app_factory_reset_step(reset, true, false, 1u) == PLAYER_FACTORY_RESET_NONE);
         assert(strcmp(reset->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
+        assert(strcmp(reset->last_error.message, busy_message) == 0);
         memset(&reset->last_error, 0, sizeof(reset->last_error));
         player_app_set_view(reset, VIEW_CONFIRM_FACTORY_RESET);
         reset->request_factory_reset = true;

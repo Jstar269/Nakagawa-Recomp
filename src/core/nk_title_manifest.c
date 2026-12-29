@@ -6106,8 +6106,8 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     } else {
         if (!package_catalog_identity_matches(normalized, title_id,
                                               &catalog_epoch)) {
-            package_rebuild_reason(reason, reason_size,
-                "Package title identity does not match the catalogued disc.");
+            if (reason && reason_size)
+                snprintf(reason, reason_size, "%s", NK_UI_STR(ERROR_PACKAGE_IDENTITY));
             return NK_RUNTIME_PACKAGE_STALE;
         }
     }
