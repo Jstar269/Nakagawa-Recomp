@@ -2698,12 +2698,12 @@ class DispatchCallBoundaryMutationTests(unittest.TestCase):
             # feed the slot a nop instead of the word that was fetched for it.
             interp_old=(
                 "SrGuestInterpResult delay_result = execute_noncontrol(\n"
-                "                s, pc + 4u, delay_opcode, &delay_store_address, "
+                "                s, s->vfpuCtrl[3], pc + 4u, delay_opcode, &delay_store_address, "
                 "&delay_store_size, fault);"
             ),
             interp_new=(
                 "SrGuestInterpResult delay_result = execute_noncontrol(\n"
-                "                s, pc + 4u, 0x24000000u, &delay_store_address, "
+                "                s, s->vfpuCtrl[3], pc + 4u, 0x24000000u, &delay_store_address, "
                 "&delay_store_size, fault);"
             ),
             diagnostic="return delay slot did not execute exactly once",
@@ -2718,7 +2718,7 @@ class DispatchCallBoundaryMutationTests(unittest.TestCase):
                 "            if (sr_perf_enabled) sr_perf_interp_instruction();\n"
             ),
             interp_new=(
-                "            (void)execute_noncontrol(s, pc + 4u, delay_opcode,\n"
+                "            (void)execute_noncontrol(s, s->vfpuCtrl[3], pc + 4u, delay_opcode,\n"
                 "                                     &delay_store_address, "
                 "&delay_store_size, fault);\n"
                 "            instruction_count += 2u;\n"
