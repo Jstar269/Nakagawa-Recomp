@@ -36122,6 +36122,245 @@ static void test_homebrew_backup_holds_what_the_program_wrote(void) {
     stick_fixture_free(&s);
 }
 
+/* A homebrew program on the shared stick with PROGRESS.SAV, which it wrote. SAVE.DAT came with the
+   program's folder. */
+static int homebrew_rule_make(StickFixture *s, const char *disc, uint8_t salt, char iso[NK_MAX_PATH],
+                              char key[NK_MAX_DISC_ID_LEN]) {
+    char source[NK_MAX_PATH * 2], relative[64], error[NK_MAX_PATH * 2 + 512];
+    uint8_t program[128];
+    memset(program, 0, sizeof(program));
+    build_synthetic_mips_elf(program);
+    memset(program + 64, 0, 4); /* the program declares no module info */
+    program[84] ^= salt;
+    stick_fixture_make(s, disc);
+    snprintf(relative, sizeof(relative), "hb-rule-%s/COOL", disc);
+    stick_test_path(source, sizeof(source), native_test_get_root(), relative);
+    stick_test_file(source, "DATA.BIN", "the program's data");
+    stick_test_file(source, "SAVE.DAT", "100 hours");
+    homebrew_stick_version(s->app, source, "Cool rule", program, iso, key);
+    assert(nk_pbp_homebrew_seed_memstick(iso, "COOL", s->paths.stick, error, sizeof(error)));
+    stick_test_file(s->paths.stick, "PSP/GAME/COOL/PROGRESS.SAV", "slot 1");
+    return player_app_find_game_by_disc_id(s->app, key);
+}
+
+static void homebrew_rule_free(StickFixture *s, const char *iso, const char *key) {
+    char error[NK_MAX_PATH * 2 + 512], begins[64];
+    assert(nk_pbp_homebrew_delete_import(iso, error, sizeof(error)));
+    snprintf(begins, sizeof(begins), ".%s-", key);
+    stick_test_remove_beside(s->f.saves_root, begins);
+    stick_fixture_free(s);
+}
+
+/* Removes the link itself, never what it leads to: a junction is removed as a folder. */
+static void homebrew_rule_unlink(const char *link) {
+    assert(test_rmdir(link) == 0 || nk_remove_utf8(link) == 0);
+}
+
+/* #5625: a link in the program's folder leads to files that no backup follows it to. Back up saves
+   names it; it may not leave it out and say that the saves are backed up. */
+static void test_homebrew_backup_names_a_link_in_the_program_folder(void) {
+    StickFixture s;
+    char iso[NK_MAX_PATH], key[NK_MAX_DISC_ID_LEN], backup[NK_MAX_PATH];
+    char elsewhere[NK_MAX_PATH * 2], link[NK_MAX_PATH * 3], error[NK_MAX_PATH * 2 + 512];
+    printf("[PLAYER_STATE_TEST] Subtest: a homebrew backup names a link in the program's folder\n");
+    const int game = homebrew_rule_make(&s, "SVL05625", 11u, iso, key);
+    stick_test_path(elsewhere, sizeof(elsewhere), native_test_get_root(), "hb-rule-linked-5625");
+    stick_test_file(elsewhere, "SLOT.SAV", "kept elsewhere");
+    stick_test_path(link, sizeof(link), s.paths.stick, "PSP/GAME/COOL/more");
+    if (!delete_test_link_folder(link, elsewhere)) {
+        note_case_not_run("a homebrew backup with a link in the program's folder: this host makes "
+                          "no link");
+    } else {
+        const PlayerSavesResult result =
+            player_app_back_up_saves(s.app, game, "20261229-100000", PLAYER_SAVE_BACKUP_MANUAL,
+                                     backup, sizeof(backup), error, sizeof(error));
+        if (result != PLAYER_SAVES_FAILED) fprintf(stderr, "a link was left out: %s\n", error);
+        assert(result == PLAYER_SAVES_FAILED);
+        assert(strstr(error, "PSP/GAME/COOL/more") != NULL);
+        homebrew_rule_unlink(link);
+        assert(player_app_back_up_saves(s.app, game, "20261229-100100", PLAYER_SAVE_BACKUP_MANUAL,
+                                        backup, sizeof(backup), error,
+                                        sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(stick_test_zip_text(backup, "PSP/GAME/COOL/PROGRESS.SAV", "slot 1"));
+    }
+    homebrew_rule_free(&s, iso, key);
+}
+
+/* #5625: a save that came with the program and that it changed, at the same size, is one only its
+   bytes tell from the program's own file. While it can't be read, Back up saves fails and names it;
+   it may not leave it out and say that the saves are backed up. */
+static void test_homebrew_backup_names_an_unreadable_save(void) {
+    static const char save[] = "PSP/GAME/COOL/SAVE.DAT";
+    StickFixture s;
+    char iso[NK_MAX_PATH], key[NK_MAX_DISC_ID_LEN], backup[NK_MAX_PATH];
+    char path[NK_MAX_PATH * 3], error[NK_MAX_PATH * 2 + 512];
+    bool denied;
+    printf("[PLAYER_STATE_TEST] Subtest: a homebrew backup names a save that can't be read\n");
+    const int game = homebrew_rule_make(&s, "SVU05625", 13u, iso, key);
+    stick_test_file(s.paths.stick, save, "101 hours");
+    stick_test_path(path, sizeof(path), s.paths.stick, save);
+#if defined(_WIN32) || defined(_WIN64)
+    /* No sharing, as a program that holds the file: its size stays readable. */
+    WCHAR wide[NK_MAX_PATH * 3];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
+                               (int)(sizeof(wide) / sizeof(wide[0]))) > 0);
+    HANDLE held = CreateFileW(wide, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    assert(held != INVALID_HANDLE_VALUE);
+    denied = true;
+#else
+    /* The mode is changed and restored on one descriptor. */
+    const int held = open(path, O_RDONLY | O_NOFOLLOW);
+    assert(held >= 0);
+    denied = geteuid() != 0;
+    if (denied) assert(fchmod(held, 0) == 0);
+#endif
+    if (!denied) {
+        note_case_not_run("a homebrew backup with a save that can't be read: root reads any file");
+    } else {
+        const PlayerSavesResult result =
+            player_app_back_up_saves(s.app, game, "20261229-110000", PLAYER_SAVE_BACKUP_MANUAL,
+                                     backup, sizeof(backup), error, sizeof(error));
+        if (result != PLAYER_SAVES_FAILED) fprintf(stderr, "a save was left out: %s\n", error);
+        assert(result == PLAYER_SAVES_FAILED);
+        assert(strstr(error, save) != NULL);
+    }
+#if defined(_WIN32) || defined(_WIN64)
+    assert(CloseHandle(held));
+#else
+    if (denied) assert(fchmod(held, 0600) == 0);
+    assert(close(held) == 0);
+#endif
+    assert(player_app_back_up_saves(s.app, game, "20261229-110100", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_zip_text(backup, save, "101 hours"));
+    homebrew_rule_free(&s, iso, key);
+}
+
+/* #5625: an EBOOT.PBP that the player copied over the program's is not a file the program wrote. The
+   backup holds the whole folder, and Restore puts the saves back. Counted as written, the backup is
+   marked as the old version's and Restore refuses it from then on. */
+static void test_homebrew_backup_of_a_program_updated_by_hand(void) {
+    static const char slot[] = "PSP/GAME/COOL/PROGRESS.SAV";
+    StickFixture s;
+    char iso[NK_MAX_PATH], key[NK_MAX_DISC_ID_LEN], backup[NK_MAX_PATH], kept[NK_MAX_PATH];
+    char error[NK_MAX_PATH * 2 + 512];
+    printf("[PLAYER_STATE_TEST] Subtest: a homebrew backup after an update copied by hand\n");
+    const int game = homebrew_rule_make(&s, "SVC05625", 15u, iso, key);
+    stick_test_file(s.paths.stick, "PSP/GAME/COOL/EBOOT.PBP", "an update, copied by hand");
+    assert(player_app_back_up_saves(s.app, game, "20261229-120000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    stick_test_file(s.paths.stick, slot, "slot 2");
+    const PlayerSavesResult result = player_app_restore_saves(
+        s.app, game, backup, "20261229-120100", kept, sizeof(kept), error, sizeof(error));
+    if (result != PLAYER_SAVES_DONE || error[0]) fprintf(stderr, "restore: %s\n", error);
+    assert(result == PLAYER_SAVES_DONE && error[0] == '\0');
+    assert(stick_test_has_text(s.paths.stick, slot, "slot 1"));
+    assert(stick_test_zip_text(backup, "PSP/GAME/COOL/DATA.BIN", "the program's data"));
+    homebrew_rule_free(&s, iso, key);
+}
+
+static void moved_copy_entry(NkLibrary *library, const char *data, const char *relative,
+                             const char *disc_id, const char *image_id, size_t modules,
+                             const char *title);
+static NkGameEntry *moved_copy_find(NkLibrary *library, const char *title);
+static void moved_copy_stage(NkGameEntry *entry, const char *data);
+
+/* A moved portable copy takes the unpacked files at the same place in it only when they are of the
+   entry's own disc version. Those of another version are another game's data. */
+static void test_moved_copy_leaves_another_versions_files(void) {
+    char base[NK_MAX_PATH], one[NK_MAX_PATH * 2], two[NK_MAX_PATH * 2];
+    char from[NK_MAX_PATH * 2], to[NK_MAX_PATH * 2], path[NK_MAX_PATH * 3], was[NK_MAX_PATH];
+    printf("[PLAYER_STATE_TEST] Subtest: a moved copy leaves another disc version's unpacked files\n");
+    removal_test_path(base, sizeof(base), native_test_get_root(), "moved-version", NULL, NULL);
+    stick_test_path(one, sizeof(one), base, "one/data");
+    stick_test_path(two, sizeof(two), base, "two/data");
+    assert(nk_platform_mkdir_p(one) && nk_platform_set_app_data_dir_override(one));
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    assert(app);
+    nk_library_init(&app->library);
+    moved_copy_entry(&app->library, base, "elsewhere/same.iso", "ULES00011", "ULES00011", 0u,
+                     "Same version");
+    moved_copy_stage(moved_copy_find(&app->library, "Same version"), one);
+    moved_copy_entry(&app->library, base, "elsewhere/other.iso", "ULES00012", "ULES00012", 1u,
+                     "Other version");
+    /* The files were unpacked from version 1.00; the entry's disc is 1.01. */
+    NkGameEntry *other = moved_copy_find(&app->library, "Other version");
+    moved_copy_stage(other, one);
+    snprintf(other->disc_version, sizeof(other->disc_version), "1.01");
+    snprintf(was, sizeof(was), "%s", other->prepared_root);
+    stick_test_path(path, sizeof(path), one, "library.json");
+    assert(nk_library_save(&app->library, path) == NK_OK);
+    free(app);
+
+    stick_test_path(from, sizeof(from), base, "one");
+    stick_test_path(to, sizeof(to), base, "two");
+    assert(nk_rename_utf8(from, to) == 0 && nk_platform_set_app_data_dir_override(two));
+    app = (PlayerApp *)calloc(1, sizeof(*app));
+    assert(app);
+    player_app_init(app);
+    assert(native_test_path_within(moved_copy_find(&app->library, "Same version")->prepared_root,
+                                   two));
+    assert(strcmp(moved_copy_find(&app->library, "Other version")->prepared_root, was) == 0);
+    free(app);
+
+    assert(nk_platform_set_app_data_dir_override(NULL));
+    assert(test_remove_tree(base));
+}
+
+/* #5625: the same as a link in the program's folder, for one beside the saves in a game's own folder,
+   where a backup of a program holds only what it wrote and the saves. */
+static void test_own_folder_backup_names_a_link_beside_the_saves(void) {
+    static const char slot[] = "PSP/GAME/COOL/PROGRESS.SAV";
+    RemovalFixture f;
+    PlayerApp *app;
+    char source[NK_MAX_PATH * 2], elsewhere[NK_MAX_PATH * 2], link[NK_MAX_PATH * 3];
+    char iso[NK_MAX_PATH], key[NK_MAX_DISC_ID_LEN], folder[NK_MAX_PATH], backup[NK_MAX_PATH];
+    char error[NK_MAX_PATH * 2 + 512], savedata[64];
+    uint8_t program[128];
+    printf("[PLAYER_STATE_TEST] Subtest: an own-folder backup names a link beside the saves\n");
+    memset(program, 0, sizeof(program));
+    build_synthetic_mips_elf(program);
+    memset(program + 64, 0, 4); /* the program declares no module info */
+    program[84] ^= 17u;
+    removal_fixture_make(&f, "SVN05625");
+    app = removal_test_app(&f, "SVN05625");
+    stick_test_path(source, sizeof(source), native_test_get_root(), "hb-rule-SVN05625/COOL");
+    stick_test_file(source, "DATA.BIN", "the program's data");
+    homebrew_stick_version(app, source, "Cool link", program, iso, key);
+    const int game = player_app_find_game_by_disc_id(app, key);
+    assert(player_app_saves_place(NULL) == PLAYER_SAVES_OLD_FOLDER &&
+           player_app_save_folder(&app->games[game], folder, sizeof(folder)));
+    assert(nk_pbp_homebrew_seed_memstick(iso, "COOL", folder, error, sizeof(error)));
+    stick_test_file(folder, slot, "slot 1");
+    snprintf(savedata, sizeof(savedata), "PSP/SAVEDATA/%sS1/DATA.BIN", key);
+    stick_test_file(folder, savedata, "a save of its own");
+    stick_test_path(elsewhere, sizeof(elsewhere), native_test_get_root(), "hb-rule-beside-5625");
+    stick_test_file(elsewhere, "DATA.BIN", "kept elsewhere");
+    stick_test_path(link, sizeof(link), folder, "PSP/SAVEDATA/LINKED");
+    if (!delete_test_link_folder(link, elsewhere)) {
+        note_case_not_run("an own-folder backup with a link beside the saves: this host makes no "
+                          "link");
+    } else {
+        const PlayerSavesResult result =
+            player_app_back_up_saves(app, game, "20261229-130000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                     sizeof(backup), error, sizeof(error));
+        if (result != PLAYER_SAVES_FAILED) fprintf(stderr, "a link was left out: %s\n", error);
+        assert(result == PLAYER_SAVES_FAILED);
+        assert(strstr(error, "PSP/SAVEDATA/LINKED") != NULL);
+        homebrew_rule_unlink(link);
+        assert(player_app_back_up_saves(app, game, "20261229-130100", PLAYER_SAVE_BACKUP_MANUAL,
+                                        backup, sizeof(backup), error,
+                                        sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(stick_test_zip_text(backup, slot, "slot 1") &&
+               stick_test_zip_text(backup, savedata, "a save of its own"));
+    }
+    assert(nk_pbp_homebrew_delete_import(iso, error, sizeof(error)));
+    assert(nk_platform_remove_tree(folder, NULL) && nk_platform_remove_tree(f.saves, NULL));
+    remove(app->library.library_path);
+    free(app);
+}
+
 /* The same in the game's own folder, where a homebrew program keeps its saves until the first move and
    always on Android. Failing before: the backup and Restore were of the whole folder. */
 static void test_homebrew_backup_in_its_own_folder(void) {
@@ -36432,9 +36671,9 @@ static void test_homebrew_saves_that_came_with_the_program(void) {
         build_synthetic_mips_elf(program);
         memset(program + 64, 0, 4); /* the program declares no module info */
         program[84] ^= (uint8_t)(11u + own);
-        if (own) removal_fixture_make(&f, "SVC05625");
-        else stick_fixture_make(&s, "SVD05625");
-        app = own ? removal_test_app(&f, "SVC05625") : s.app;
+        if (own) removal_fixture_make(&f, "SVX05625");
+        else stick_fixture_make(&s, "SVY05625");
+        app = own ? removal_test_app(&f, "SVX05625") : s.app;
         stick_test_path(source, sizeof(source), native_test_get_root(),
                         own ? "hb-came-own-5625/COOL" : "hb-came-5625/COOL");
         stick_test_file(source, "SAVE.DAT", "100 hours");
@@ -36484,12 +36723,12 @@ static void test_homebrew_saves_that_came_with_the_program(void) {
    system can write it. Nothing tells whether it is the save in the backup, so Restore changes nothing: a
    second save beside it would be one too many for the game. */
 static void test_restore_of_a_save_name_in_another_form(void) {
-    static const char one[] = "PSP/SAVEDATA/SVN05625\xc3\xa9", other[] = "PSP/SAVEDATA/SVN05625e\xcc\x81";
+    static const char one[] = "PSP/SAVEDATA/SVZ05625\xc3\xa9", other[] = "PSP/SAVEDATA/SVZ05625e\xcc\x81";
     StickFixture s;
     char backup[NK_MAX_PATH], kept[NK_MAX_PATH], error[NK_MAX_PATH * 2 + 512], file[96];
     char from[NK_MAX_PATH * 3], to[NK_MAX_PATH * 3];
     printf("[PLAYER_STATE_TEST] Subtest: a save name in another form\n");
-    stick_fixture_make(&s, "SVN05625");
+    stick_fixture_make(&s, "SVZ05625");
     snprintf(file, sizeof(file), "%s/DATA.BIN", one);
     stick_test_file(s.paths.stick, file, "in the backup");
     assert(player_app_back_up_saves(s.app, 0, "20261229-130000", PLAYER_SAVE_BACKUP_MANUAL, backup,
@@ -59959,6 +60198,11 @@ static int run_player_state_test(int argc, char **argv) {
 #if !defined(__APPLE__)
     test_restore_of_a_save_name_in_another_form();
 #endif
+    test_homebrew_backup_names_a_link_in_the_program_folder();
+    test_homebrew_backup_names_an_unreadable_save();
+    test_homebrew_backup_of_a_program_updated_by_hand();
+    test_moved_copy_leaves_another_versions_files();
+    test_own_folder_backup_names_a_link_beside_the_saves();
     test_moved_copy_finds_its_discs();
     test_saves_two_games_use_and_unrecorded_ones();
 #if defined(NK_SAVES_TEST_SEAMS)
