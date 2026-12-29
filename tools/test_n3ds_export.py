@@ -9,10 +9,12 @@ the result, are other checks.
 """
 
 import contextlib
+import errno
 import io
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -762,6 +764,48 @@ class SdFolderTests(TemporaryFolderCase):
             for folder in (destination, destination.parent, destination / "sd/3ds/nakagawa-lite/TEST00001/ms0"):
                 seen = folder.stat()
                 self.assertIn((seen.st_dev, seen.st_ino), at_delete[0], folder)
+
+    @unittest.skipIf(WINDOWS, "Windows does not flush directories")
+    def test_four_builds_on_a_drive_that_refuses_folder_writes(self) -> None:
+        # #6199: a shared drive can refuse the folder operation but still flush files.
+        content = self.content()
+        for operation in ("open", "fsync", "mark"):
+            for code in sorted({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EIO}):
+                with self.subTest(operation=operation, code=code):
+                    self.check_folder_error(content, operation, code)
+
+    def check_folder_error(self, content: n3ds_export.SdContent, operation: str, code: int) -> None:
+        real_open, real_fsync = os.open, os.fsync
+        parent = self.work / f"{operation}-{code}"
+        destination = parent / "TEST00001"
+        save = destination / "sd/save"
+
+        def open_folder(path: Any, *args: Any, **kwargs: Any) -> int:
+            if operation == "open" and path == destination:
+                raise OSError(code, "folder open")
+            return real_open(path, *args, **kwargs)
+
+        def fsync(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and (
+                    operation == "fsync" or
+                    (operation == "mark" and any(parent.glob("*.replaced-*")))):
+                raise OSError(code, "folder flush")
+            real_fsync(fd)
+
+        with mock.patch.object(os, "open", open_folder), mock.patch.object(os, "fsync", fsync):
+            for build in range(4):
+                log: list[str] = []
+                n3ds_export.write_sd_folder(content, destination, log=log.append)
+                if not build:
+                    save.write_bytes(b"mine")
+                self.assertEqual(save.read_bytes(), b"mine")
+                kept = list(parent.glob("*.previous-*"))
+                self.assertEqual(len(kept), build if code == errno.EIO else 0)
+                self.assertEqual(len(log), len(kept))
+                for folder in kept:
+                    self.assertIn(str(folder), "\n".join(log))
+                    self.assertEqual((folder / "sd/save").read_bytes(), b"mine")
+                self.assertFalse(any(parent.glob("*.replaced-*")))
 
     def test_every_flush_that_fails_keeps_the_old_export(self) -> None:
         """Each folder on the way to the user's file is flushed, then the mark. While the new export

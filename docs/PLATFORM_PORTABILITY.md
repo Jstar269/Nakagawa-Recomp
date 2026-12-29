@@ -350,8 +350,9 @@ build log names it and its size: "An earlier export was kept in `<folder>` (`<si
 saves or other files you want before deleting it." Delete it by hand once you have what you want
 from it. An error that comes only once the old folder is marked as replaced leaves it for the next
 build, which deletes it. Before an old folder is deleted, the files you put in it yourself are written through
-to the drive in the new one, so a power cut seconds after a build does not lose them. On Windows
-that covers the files, and the folders' lists of names follow in the drive's own time. A link
+to the drive in the new one, so a power cut seconds after a build does not lose them. On Windows,
+and on a drive that can't confirm a folder's names, that covers the files, and the folders' lists
+of names follow in the drive's own time. A link
 or folder junction in a leftover is deleted as a link; what it points to is not touched.
 Refusals have names ([failure codes](FAILURE_CODES.md)): a missing tool, a game that asks for the 64 MB of a
 later PSP, and a game whose program is too big are all refused before a file is written for

@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterator, Mapping
 import contextlib
 from dataclasses import dataclass
+import errno
 import filecmp
 import hashlib
 import json
@@ -470,11 +471,17 @@ def _flush_folder(path: Path) -> None:
     """Have the drive hold the names in ``path``. Windows has no handle on a folder for this."""
     if os.name == "nt":
         return
-    descriptor = os.open(path, os.O_RDONLY)
+    descriptor = None
     try:
+        descriptor = os.open(path, os.O_RDONLY)
         os.fsync(descriptor)
+    except OSError as error:
+        # Some drives can flush files but cannot confirm a folder's names (#6199).
+        if error.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
     finally:
-        os.close(descriptor)
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def _size_text(size: int) -> str:
