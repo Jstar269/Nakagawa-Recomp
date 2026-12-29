@@ -33417,6 +33417,21 @@ static void test_remove_from_library_deletes_what_nakagawa_built(void) {
     assert(player_app_removal_blocker(app, 0) == NULL &&
            player_app_build_stopping_text(app) == NULL);
 
+    /* #6154: so does the worker of a cancelled build's disc check, which can be decrypting a file
+       into the title's folder. While a build runs, that build is the reason. */
+    app->build_disc_worker = true;
+    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_DISC_COPY, error,
+                                            sizeof(error)));
+    assert(strcmp(error, NK_UI_STR(BUILD_STOPPING)) == 0);
+    assert(player_app_removal_offered(app, 0) && nk_platform_dir_exists(f.decrypted));
+    app->build_session.is_building = true;
+    assert(player_app_removal_blocker(app, 0) != NULL && !player_app_removal_offered(app, 0) &&
+           player_app_build_stopping_text(app) == NULL);
+    app->build_session.is_building = false;
+    app->build_disc_worker = false;
+    assert(player_app_removal_blocker(app, 0) == NULL &&
+           player_app_build_stopping_text(app) == NULL);
+
     assert(player_app_set_learning(app, 0, true));
     write_tree_file(f.cache_bringup, "miss-1.part", "0x10000\n");
     assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
@@ -61551,6 +61566,12 @@ static void test_fonts_disc_action(const char *updater_iso) {
     puts("Player disc font action PASS");
 }
 
+/* A worker's Cancel that comes after so many of its questions. */
+static bool stop_when_asked_out(void *user) {
+    int *left = (int *)user;
+    return (*left)-- <= 0;
+}
+
 static int run_player_state_test(int argc, char **argv) {
     /* As the player does: a route test passes folders the PC's code page can't hold (#5618). */
     (void)nk_platform_init_utf8_main(&argc, &argv);
@@ -63852,6 +63873,25 @@ static int run_player_state_test(int argc, char **argv) {
             sealed_written = snprintf(staged_leftover, sizeof(staged_leftover), "%s.decrypting",
                                       decrypted_elf);
             assert(sealed_written > 0 && (size_t)sealed_written < sizeof(staged_leftover));
+
+            /* #6154: wherever a cancelled worker stops, before it opens the file, after it
+               decrypted it or while it writes down what it came from, nothing is left in the
+               title's folder. The first stop that comes too late finds the file in place. */
+            char source_note[1300];
+            sealed_written = snprintf(source_note, sizeof(source_note), "%s.source", decrypted_elf);
+            assert(sealed_written > 0 && (size_t)sealed_written < sizeof(source_note));
+            int stops = 0;
+            for (;; stops++) {
+                int asked = stops;
+                nk_title_manifest_set_thread_cancel_check(stop_when_asked_out, &asked);
+                player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
+                nk_title_manifest_set_thread_cancel_check(NULL, NULL);
+                assert(!nk_platform_file_exists(staged_leftover));
+                if (nk_platform_file_exists(decrypted_elf)) break;
+                assert(!nk_platform_file_exists(source_note));
+            }
+            assert(stops >= 4 && nk_platform_file_exists(source_note));
+            assert(remove(decrypted_elf) == 0 && remove(source_note) == 0);
 
             player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
             check = find_preflight_check(&wiz->wizard.preflight, "EXECUTABLE");

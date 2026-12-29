@@ -514,6 +514,8 @@ void nk_title_manifest_set_cancel_check(NkTitleManifestCancelFn cancelled, void 
 /* The same for what the calling thread reads, beside that check: a worker's own Cancel. A
  * worker sets it before it reads and sets NULL again after. */
 void nk_title_manifest_set_thread_cancel_check(NkTitleManifestCancelFn cancelled, void *user);
+/* Whether that check stops the calling thread's work now, for what a worker reads or writes itself. */
+bool nk_title_manifest_thread_cancelled(void);
 
 /* Build a metadata identity for package status caches. It covers package.json,
  * build-report.json, the declared executable, every artifact in the completion

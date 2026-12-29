@@ -2321,8 +2321,12 @@ void nk_title_manifest_set_thread_cancel_check(NkTitleManifestCancelFn cancelled
     s_thread_cancel_user = user;
 }
 
+bool nk_title_manifest_thread_cancelled(void) {
+    return s_thread_cancel_check != NULL && s_thread_cancel_check(s_thread_cancel_user);
+}
+
 static bool manifest_cancelled(void) {
-    if (s_thread_cancel_check != NULL && s_thread_cancel_check(s_thread_cancel_user)) return true;
+    if (nk_title_manifest_thread_cancelled()) return true;
     return s_manifest_cancel_check != NULL && s_manifest_cancel_check(s_manifest_cancel_user);
 }
 
