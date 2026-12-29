@@ -3360,6 +3360,41 @@ static void test_touch_sizes(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 16 PASSED!\n");
 }
 
+/* Host input only (#6169). Android View.setSystemGestureExclusionRects takes
+ * window rectangles here, including the gesture strip outside the safe area. */
+static void test_touch_edges(void) {
+    const NkTouchArea wide = {30, 20, 1000, 500, 0}, tall = {30, 900, 680, 500, 0};
+    NkTouchLayout layout[2] = {0};
+    int edges[NK_TOUCH_EDGE_INTS];
+    /* The five original spans, in order, rounded out to whole pixels. */
+    const int original[] = {
+        0, 20, 180, 110,  880, 20, 1080, 110,  937, 262, 1080, 338,
+        0, 185, 220, 305,  0, 340, 230, 480
+    };
+    assert(nk_touch_edges(&wide, 1080, 600, layout, edges) == 20);
+    assert(!memcmp(edges, original, sizeof original));
+    layout[0].button[NK_TOUCH_ZONE_CROSS] = (NkTouchButton){100, 500, 100};
+    assert(nk_touch_edges(&wide, 1080, 600, layout, edges) == 24);
+    assert(edges[8] == 0 && edges[9] == 232 && edges[10] == 168 && edges[11] == 308);
+    layout[0].button[NK_TOUCH_ZONE_CIRCLE] = (NkTouchButton){500, 500, 150};
+    assert(nk_touch_edges(&wide, 1080, 600, layout, edges) == 20);
+    assert(edges[8] == 0 && edges[9] == 232);
+
+    /* Only the larger Square reaches the right margin. Its centre does not move. */
+    layout[1].button[NK_TOUCH_ZONE_SQUARE] = (NkTouchButton){830, 500, 100};
+    assert(nk_touch_edges(&tall, 740, 1500, layout, edges) == 20);
+    layout[1].button[NK_TOUCH_ZONE_SQUARE].size = 150;
+    assert(nk_touch_edges(&tall, 740, 1500, layout, edges) == 24);
+    assert(edges[8] == 538 && edges[9] == 1093 && edges[10] == 740 && edges[11] == 1207);
+    layout[1].button[NK_TOUCH_ZONE_L] = (NkTouchButton){500, 500, 150};
+    assert(nk_touch_edges(&tall, 740, 1500, layout, edges) == 20);
+    for (int i = 0; i < NK_TOUCH_ZONE_PAUSE; ++i)
+        layout[1].button[i] = (NkTouchButton){0, 500, 150};
+    assert(nk_touch_edges(&tall, 740, 1500, layout, edges) == 4 * NK_TOUCH_ZONE_PAUSE);
+    const NkTouchArea hidden = {0};
+    assert(!nk_touch_edges(&hidden, 740, 1500, layout, edges));
+}
+
 int main(void) {
     /* Unbuffered: a failing case names itself on stdout, and the harness reads
      * that line even when the run aborts on the assert that follows. */
@@ -3410,6 +3445,7 @@ int main(void) {
     test_touch_controls();
     test_touch_zones();
     test_touch_sizes();
+    test_touch_edges();
 
     native_test_assert_real_config_untouched();
 

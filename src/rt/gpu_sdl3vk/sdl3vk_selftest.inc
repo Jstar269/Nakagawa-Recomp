@@ -4711,7 +4711,7 @@ static int touch_controls_run(void) {
                     (double)half.area.x, (double)half.area.y, (double)half.area.w,
                     (double)half.area.h);
         nk_touch_zones(&view.area, z);
-        int edges[TOUCH_EDGE_INTS];
+        int edges[NK_TOUCH_EDGE_INTS];
         TOUCH_CHECK(touch_edges(edges) == 20 && edges[0] == 0 && edges[2] == 416 &&
                     edges[6] == 2400 && edges[12] == 0 && edges[13] == 335 &&
                     edges[15] == 580 && edges[17] == 650 && edges[19] == 936,

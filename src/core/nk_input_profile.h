@@ -1171,9 +1171,8 @@ static inline void nk_touch_zones(const NkTouchArea *area, NkTouchZone out[NK_TO
 
 /* Apply the same limits in the editor, the painter and the finger path. The largest
  * button is 0.45 pad heights wide. There is always room to the right of Pause. */
-static inline void nk_touch_layout_zones(const NkTouchArea *a, const NkTouchLayout *layout,
-                                         NkTouchZone out[NK_TOUCH_ZONE_COUNT]) {
-    nk_touch_zones(a, out);
+static inline void nk_touch_apply_layout_(const NkTouchArea *a, const NkTouchLayout *layout,
+                                          NkTouchZone out[NK_TOUCH_ZONE_COUNT]) {
     if (!layout || !a || a->w <= 0 || a->h <= 0) return;
     const NkTouchZone *pause = &out[NK_TOUCH_ZONE_PAUSE];
     const float gap = pause->r * 0.2f;
@@ -1201,6 +1200,40 @@ static inline void nk_touch_layout_zones(const NkTouchArea *a, const NkTouchLayo
         z->cx = z->x + z->w * 0.5f;
         z->cy = z->y + z->h * 0.5f;
     }
+}
+
+static inline void nk_touch_layout_zones(const NkTouchArea *a, const NkTouchLayout *layout,
+                                         NkTouchZone out[NK_TOUCH_ZONE_COUNT]) {
+    nk_touch_zones(a, out);
+    nk_touch_apply_layout_(a, layout, out);
+}
+
+/* Android Back exclusions, four pixel coordinates per zone. The default D-pad
+ * rim is the furthest in of the old edge controls (0.14 pad heights). Measure
+ * from the safe edge, then extend across the gesture strip to the window edge.
+ * View.setSystemGestureExclusionRects waives the 200 dp height limit while
+ * SDL keeps the navigation bar hidden in sticky immersive mode. */
+enum { NK_TOUCH_EDGE_INTS = 4 * NK_TOUCH_ZONE_COUNT };
+static inline int nk_touch_edges(const NkTouchArea *a, float w, float h,
+                                 const NkTouchLayout layouts[2], int edges[NK_TOUCH_EDGE_INTS]) {
+    if (a->w <= 0 || a->h <= 0) return 0;
+    NkTouchZone zones[NK_TOUCH_ZONE_COUNT];
+    nk_touch_zones(a, zones);
+    const float left = zones[NK_TOUCH_ZONE_DPAD].x;
+    const float right = a->x + a->w - (left - a->x);
+    nk_touch_apply_layout_(a, &layouts[h > w], zones);
+    int n = 0;
+    for (int i = 0; i < NK_TOUCH_ZONE_COUNT; ++i) {
+        const NkTouchZone z = zones[i];
+        const float end = z.x + z.w, bottom = z.y + z.h;
+        if (z.x > left && end < right) continue;
+        /* Round the nonnegative bounds out to whole pixels. */
+        edges[n++] = z.x <= left ? 0 : (int)z.x;
+        edges[n++] = (int)z.y;
+        edges[n++] = end >= right ? (int)w : (int)end + (end > (int)end);
+        edges[n++] = (int)bottom + (bottom > (int)bottom);
+    }
+    return n;
 }
 
 /* A finger at (x, y) in the normalised coordinates of a window win_w x win_h (in the area's

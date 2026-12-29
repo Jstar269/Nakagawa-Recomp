@@ -5119,35 +5119,18 @@ static void poll_input_on_this_stack(void *arg) {
 static int s_play_paused;
 static int s_display_kept_awake = -1;   /* what SDL was last told: 1 awake, 0 may sleep, -1 not yet */
 
-/* Project only the outer controls' vertical spans to their edge. SDL's safe area
- * starts inside the gesture strip, so the buttons alone would miss it. */
-enum { TOUCH_EDGE_INTS = 5 * 4 };
-static int touch_edges(int edges[TOUCH_EDGE_INTS]) {
-    static const int ids[] = { NK_TOUCH_ZONE_L, NK_TOUCH_ZONE_R, NK_TOUCH_ZONE_CIRCLE,
-                               NK_TOUCH_ZONE_DPAD, NK_TOUCH_ZONE_STICK };
-    float w, h;
-    NkTouchArea area;
-    NkTouchZone zones[NK_TOUCH_ZONE_COUNT];
-    if (!touch_pad_active() || padscript_active()) return 0;
-    touch_window_area(&w, &h, &area);
-    nk_touch_layout_zones(&area, &sdl3vk_get_input_profile()->touch[h > w], zones);
-    int n = 0;
-    for (size_t i = 0; i < sizeof ids / sizeof ids[0]; i++) {
-        const NkTouchZone z = zones[ids[i]];
-        const int left = z.cx < area.x + area.w * 0.5f;
-        edges[n++] = left ? 0 : (int)floorf(z.x);
-        edges[n++] = (int)floorf(z.y);
-        edges[n++] = left ? (int)ceilf(z.x + z.w) : (int)w;
-        edges[n++] = (int)ceilf(z.y + z.h);
-    }
-    return n;
+static int touch_edges(int edges[NK_TOUCH_EDGE_INTS]) {
+    float w = 0, h = 0;
+    NkTouchArea area = {0};
+    if (touch_pad_active() && !padscript_active()) touch_window_area(&w, &h, &area);
+    return nk_touch_edges(&area, w, h, sdl3vk_get_input_profile()->touch, edges);
 }
 
 #ifdef SDL_PLATFORM_ANDROID
 static void android_play_state(void *arg) {
-    static int last_playing = -1, last_count, last_edges[TOUCH_EDGE_INTS];
+    static int last_playing = -1, last_count, last_edges[NK_TOUCH_EDGE_INTS];
     const int playing = *(int *)arg;
-    int edges[TOUCH_EDGE_INTS];
+    int edges[NK_TOUCH_EDGE_INTS];
     const int count = playing ? touch_edges(edges) : 0;
     if (playing == last_playing && count == last_count &&
         !memcmp(edges, last_edges, count * sizeof(int))) return;
