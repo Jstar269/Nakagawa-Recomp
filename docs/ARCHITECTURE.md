@@ -813,7 +813,7 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   including no VFPU words. Its two stubs are outside the VFPU. The second-title route remains unverified.
   With prefixes, `vcmp` updates only lanes supplied by both operands and leaves CC alone if none qualify.
   On overlap, `vrcp`, `vdiv`, `vtfm4` and `vmmul` write from the last lane down, and `vmscl` and `vmmov`
-  from the last column down (PSP-VFPU-PREFIX-004).
+  from the last column down, as a PSP does.
 - **Issue #5640:** a taken backward transfer in the interpreter is a yield point, after its delay slot, as a loop edge of generated code is; it adds no instruction form and names no resume point.
 - **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
 - **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
