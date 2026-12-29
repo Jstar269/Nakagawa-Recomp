@@ -1971,6 +1971,80 @@ One console is one data point; see §11. Nothing here closes issue #70
   | ended (0) | `0x80110004`, the size | GetStatus, Update and ShutdownStart `0x80110005` |
 
   No call changed the savedata dialog's status. Its own result was `0x80110327`, and it made no folder.
+- **PSP-3000 run of `sas-effect` (2026-12-29 UTC)**: one PSP-3000, game context, one launch on boot 497, case 302 in
+  `tests/fixtures/psp_oracle/probe.c` at `0b1f13fec51a`. Complete and acceptance-eligible: 505 records and the done
+  record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-29) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-013` | `sas-effect-*` (boot 497) | `__sceSasRevParam` during an effect of another type than 6; a grain other than 256; a change of type while the effect volume moves; the XMB context; another console | MEASURED: 505 records and the done record, all PASS |
+
+  What it establishes (#3413). One set of rules, run over the calls of every cell, gives all 24 cells: 21 of them to the
+  last bit over 4096 frames. In `evol-later`, `two-loud` and `send-odd` a few samples differ, by 2, 2 and 4 at most.
+
+  - **`__sceSasRevType`, `RevParam`, `RevEVOL`, `RevVON` and `__sceSasInit` only store.** The first `__sceSasCore` after
+    any of them makes one step of each effect volume and of the wet switch: `x += (target - x) * 31 >> 5`, with volumes
+    of 4096 and a wet switch of 32 for "on". Several calls before one grain make one step, and later grains none. With
+    the type -1 all of them reach their targets at once.
+  - **The effect volumes and the wet switch start at 0.**
+  - **A second `__sceSasInit` of the same core sets the targets back:** type -1, volumes 0, wet off, dry on. What plays
+    goes on until the next grain.
+  - **`__sceSasRevParam` ends an echo that sounds**, as `__sceSasRevType` does (asked with type 6).
+  - **The sends of all voices are added without a cut to 16 bits:** the effect gets `(sum * wet >> 5) >> 2` (asked with
+    two voices).
+  - **After `__sceSasSetOutputmode(1)` and an init in stereo** `__sceSasCore` still writes left and right in turn, with
+    the reverb in them.
+  - An odd send volume (0x333) follows the rule of `PSP-SAS-010`. A voice whose sample stays at 0x7000 sounds with
+    28644 from its second sample on.
+- **PSP-3000 run of `sas-end` (2026-12-28 UTC)**: one PSP-3000, game context, one launch on boot 468, case 235
+  (`run_sas_end` in `tests/fixtures/psp_oracle/probe.c`) at `c935766ddc4f`. Complete and acceptance-eligible: 11
+  records and the done record, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-28) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-011` | `sas-end-*` (boot 468) | other grains than 256 samples and other pitches; ATRAC3 and noise voices; what a call on voice 16 of a core of 16 does to the voice; the XMB context; another console | MEASURED: 11 records and the done record, all PASS |
+
+  What it establishes (#6094): when `__sceSasGetEndFlag` changes. A bit reads 1 for a voice that does not play and 0
+  for one that plays. Grain 256.
+
+  - **Only a grain changes the flags.** Key-on, key-off, a new sound and a pause leave the word as the last grain set
+    it. A voice that was just keyed on still reads as ended until the next `__sceSasCore`, also when it had ended
+    before. After `__sceSasInit` the word is `0xffffffff`, for a core of 16 voices and of 1 voice too, and a grain
+    leaves the bits above the core's voices at 1.
+  - **A key-on and a key-off with no grain between** both answer 0. The next grain then leaves the flag at 1 and the
+    height at 0: the voice never plays. A second key-off answers `0x80420016`, and so does a second key-on.
+  - **A key-off and a key-on with no grain between, on a voice that plays,** both answer 0. The height reads
+    `0x3ff00000` at once and the flag stays 0.
+  - **A pause right after the key-on, before a grain,** loses the sound. The flag is 1 after the paused grain and
+    still 1 after the resume and one more grain, and the height is 0 at the end. A key-off while it is paused answers
+    `0x80420016`.
+  - **A new PCM sound on a voice that plays** answers 0 and the flag stays 0 until the next grain, which sets it to 1.
+    The voice needs a new key-on.
+  - **`__sceSasCoreWithMix`** with a volume of `0x1001` answers `0x80420018` and does not count as a grain: the flag
+    of the voice keyed on before stays 1. With `0x1000` it answers 0 and the flag is 0.
+  - **A voice without a sound:** the first key-on answers 0 and the first key-off after it, with no grain between, 0.
+    A second key-off answers `0x80420016`. After a key-on and one grain the flag is still 1, a key-off answers
+    `0x80420016`, a key-on 0 and one more key-on `0x80420016`.
+  - **A core of 16 voices** takes a key-on and a key-off of voice 16, the first one past its voices: both answer 0.
+
+  The grain after which a sound that plays once reads as ended, and its last sample that is not 0, counted from 0:
+
+  | VAG blocks (samples) | Grain | Last sample | PCM samples | Grain | Last sample |
+  | --- | --- | --- | --- | --- | --- |
+  | 1 (28) | 1 | 59 | 128 | 1 | 158 |
+  | 7 (196) | 1 | 227 | 222 | 1 | 252 |
+  | 8 (224) | 2 | 255 | 223 | 1 | 253 |
+  | 9 (252) | 2 | 283 | 224 | 1 | 254 |
+  | 10 (280) | 2 | 311 | 255 | 2 | 285 |
+  | 17 (476) | 2 | 507 | 256 | 2 | 286 |
+  | 18 (504) | 3 | 535 | 479 | 2 | 509 |
+  | 19 (532) | 3 | 563 | 480 | 2 | 510 |
+
+  - The last sample is 31 after the length for a VAG and 30 after it for PCM. So the two kinds differ by one sample.
+  - A VAG and a PCM sound of 224 samples end differently: the VAG reads as ended after grain 2, though its last sample
+    is the last one of grain 1, the PCM sound after grain 1.
+  - *Interpretation:* the flag is set by the grain number `ceil((samples + k) / 256)`. These lengths allow k from 33
+    to 36 for a VAG and from 2 to 32 for PCM, and no value for both.
 - **PSP-3000 run of `ge-exact-prims` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 452, case 290 in
   `tests/fixtures/psp_oracle/probe_ge_sample.c` at `06475bfa4f91`. Complete and acceptance-eligible: 991 records with
   the done record, all PASS. Each picture was drawn until two draws with no menu frame between them were the same. The
@@ -5967,8 +6041,8 @@ not expected PSP values.
 | `sas-rev` | `PSP-SAS-009` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 428, game context, `fcddb5d100cc`; 1221 of 1221 records, acceptance-eligible) | #3413: a click through each SAS effect type, sample by sample. See [PSP-SAS-009 and PSP-SAS-010 captures 2026-12-26](#psp-sas-009-and-psp-sas-010-captures-2026-12-26). |
 | `sas-rev-set` | `PSP-SAS-010` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 430, game context, `fcddb5d100cc`; 771 of 771 records, acceptance-eligible) | #3413, #5864: the SAS effects with other settings and sounds, and the noise at all 64 clock values. See [PSP-SAS-009 and PSP-SAS-010 captures 2026-12-26](#psp-sas-009-and-psp-sas-010-captures-2026-12-26). |
 | `sas-voice` | `PSP-SAS-012` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 432, game context, `fd187908bd87`; 916 of 916 records, acceptance-eligible) | #1296, #5653: one SAS voice sample by sample: pitches between two samples, rounding, envelope curves, and pauses, key-offs and changes. See [PSP-SAS-012 capture 2026-12-26](#psp-sas-012-capture-2026-12-26). |
-| `sas-effect` | `PSP-SAS-013` | `NOT_RUN` | #3413: which call moves the SAS effect volume and the wet switch, the effect after an init, two voices, four-channel output and changes while it sounds; no hardware result is claimed. |
-| `sas-end` | `PSP-SAS-011` | `NOT_RUN` | #6094: whether the SAS end flags change at a key-on or at the next grain, which grain reports a short sound's end, and key-ons and key-offs with no grain between them. The runtime keeps the flags of the last grain; no hardware result is claimed. |
+| `sas-effect` | `PSP-SAS-013` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 497, game context, `0b1f13fec51a`; 505 records and the done record, all PASS, acceptance-eligible) | #3413: which call moves the SAS effect volume and the wet switch, the effect after an init, two voices, four-channel output and changes while it sounds. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
+| `sas-end` | `PSP-SAS-011` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 468, game context, `c935766ddc4f`; 11 records and the done record, all PASS, acceptance-eligible) | #6094: whether the SAS end flags change at a key-on or at the next grain, which grain reports a short sound's end, and key-ons and key-offs with no grain between them. The runtime keeps the flags of the last grain. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `vcodec-words` | `PSP-VCODEC-001` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 414, game context, `a45e344a5fce`; 977 records, 96 PASS and 881 SKIP, as the decoder refused the made-up pictures; not acceptance-eligible) | #286: Media Engine boundary words over synthetic AVC access units. The answers and words of the set-up calls are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize); no picture was decoded. |
 | `hle-self-stop-unload` | `PSP-HLE-SELFSTOP-001` | `MEASURED` (2026-11-08, PSP-3000, boot 165, `935f225d`; 6 records) | #341: sceKernelSelfStopUnloadModule from a helper PRX's own thread: the call does not return, module_stop runs once and the module is unloaded. |
 | `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |

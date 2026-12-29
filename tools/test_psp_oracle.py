@@ -5480,6 +5480,10 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-CPU-COSTS-001", "PSP-WAIT-KINDS-001",
                 # The 2026-12-28 (UTC) hle-libc-pointers run of ff69de1c469a (#6094, boot 451, XMB context).
                 "PSP-HLE-LIBC-PTR-001",
+                # The 2026-12-28 (UTC) sas-end run of c935766ddc4f (#6094, boot 468, game context).
+                "PSP-SAS-011",
+                # The 2026-12-29 (UTC) sas-effect run of 0b1f13fec51a (#3413, boot 497, game context).
+                "PSP-SAS-013",
                 # The 2026-12-29 (UTC) hle-utility-busy run of 0b1f13fec51a (#6094, #1386, boot 493, game context).
                 "PSP-HLE-UTILITY-BUSY-001",
                 # The 2026-12-29 (UTC) hle-utility-args run of 0b1f13fec51a (#6094, #1386, boot 501, game context).
@@ -26157,8 +26161,8 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-rev", "PSP-SAS-009", "MEASURED"),
             ("sas-rev-set", "PSP-SAS-010", "MEASURED"),
             ("sas-voice", "PSP-SAS-012", "MEASURED"),
-            ("sas-end", "PSP-SAS-011", "NOT_RUN"),
-            ("sas-effect", "PSP-SAS-013", "NOT_RUN"),
+            ("sas-end", "PSP-SAS-011", "MEASURED"),
+            ("sas-effect", "PSP-SAS-013", "MEASURED"),
             ("vcodec-words", "PSP-VCODEC-001", "CAPTURED"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),
