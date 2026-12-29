@@ -3262,7 +3262,7 @@ class TestPresenterContract(unittest.TestCase):
     def test_glyph_scene_route_links_the_display_smoke_runtime_and_runs_both_clocks(self):
         """#2110: the scene title is the display-smoke title's runtime, driver.o (its main) included, and
         the route runs it on the turbo and the deterministic clock, Authentic, with no glyphs key,
-        with glyphs=off and with glyphs=on."""
+        with glyphs=off and, where it does something, with glyphs=on."""
         makefile = read_makefile(ROOT)
         run = makefile.split("\ndisplay-smoke-glyphs-run: display-smoke-scene-title\n", 1)[1].split("\n\n", 1)[0]
         self.assertIn("$(DISPLAY_SMOKE_GENERATOR) glyph-scene --build-dir $(DISPLAY_SMOKE_DIR)", run)
@@ -3290,10 +3290,59 @@ class TestPresenterContract(unittest.TestCase):
         self.assertEqual(out.getvalue(),
                          "DISPLAY_SMOKE_GLYPHS status=NOT_RUN reason=no_vulkan_device_or_window\n")
         line = display_generator.GE_SCENE_ACE_LINE
-        self.assertEqual(groups, {"turbo": {
-            name: {"SR_ACE": ace, "SR_NOVBPACE": "1"} for name, ace in (
-                ("authentic", "off"), ("no-key", line), ("key-off", f"{line};glyphs=off"),
-                ("key-on", f"{line};glyphs=on"))}})
+        self.assertEqual(groups, {"turbo-1x": {
+            name: {"SR_ACE": ace, "SR_NOVBPACE": "1", "SR_RESOLUTION_SCALE": "1"} for name, ace in (
+                ("authentic", "off"), ("no-key", line), ("key-off", f"{line};glyphs=off"))}})
+
+    @staticmethod
+    def _ge_scene_run(**changes):
+        """What one run of the scene title leaves, with these parts of it changed."""
+        digests = {"frame": "8", "n": "4", "cpu.00000110": "a", "sched": "b", "ram.08800000": "c",
+                   "vram.04000000": "d", **changes.get("digests", {})}
+        events = [{"sequence": 1, "class": "hle", "kind": 1, "arg0": 7, "arg1": 0, "arg2": 0, "arg3": 0},
+                  {"sequence": 2, "class": "present", "kind": 28, "arg0": 1, "arg1": 3, "arg2": 512,
+                   "arg3": changes.get("vcount", 5)}]
+        return display_generator._GeSceneRun(
+            guest=changes.get("guest", "scene=glyphs calls=144 clock_us=5 cpu=0"),
+            picture=changes.get("picture", "11"), readbacks=changes.get("readbacks", 24),
+            checkpoints=[digests] * changes.get("vblanks", 1),
+            flight={"events": events, "recorder": {"recorded": 2, "dropped": 0}, "terminal": {"sequence": 2}},
+            log=changes.get("log", ""))
+
+    def test_glyph_scene_lets_authentic_differ_in_vram_alone_and_above_1x_alone(self):
+        """Enhanced filters finer than Authentic above 1x (#6099), which a game can read back. One pixel at 1x is a
+        fault, and one between the two Enhanced lines at any scale; so is a register, main memory or the clock."""
+        finer = {"picture": "22", "digests": {"vram.04000000": "x"}}
+        drawn = {"picture": "33", "digests": {"vram.04000000": "y"},
+                 "log": "GLYPHS: draws (bound=576, tiles_built=4, scale=4)\n"}
+        usual = {("4x", "authentic"): finer, ("4x", "key-on"): drawn}
+
+        def judged(planted):
+            def runs(_build_dir, _scene, _temp, group, env_sets):
+                scale = group.rsplit("-", 1)[1]
+                return {name: self._ge_scene_run(**{**usual, **planted}.get((scale, name), {})) for name in env_sets}
+
+            with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as out, \
+                    mock.patch.object(display_generator, "_ge_scene_runs", runs):
+                self.assertEqual(display_generator.glyph_scene(Path(temp)), 0)
+            return out.getvalue()
+
+        self.assertIn("DISPLAY_SMOKE_GLYPHS status=PASS turbo-1x[", judged({}))
+        self.assertIn("status=PASS", judged({("4x", "authentic"): {}}))   # it may differ, and need not
+        pixel = {"digests": {"vram.04000000": "x"}}
+        for where, planted, failure in (
+            (("1x", "authentic"), pixel, r"Authentic on the turbo clock at 1x .*vram\.04000000"),
+            (("1x", "authentic"), {"picture": "22"}, "at 1x changed the picture"),
+            (("1x", "key-off"), pixel, r"at 1x .*vram\.04000000"),
+            (("4x", "key-off"), pixel, r"glyphs=off on the turbo clock at 4x .*vram\.04000000"),
+            (("4x", "authentic"), {**finer, "digests": {"cpu.00000110": "x"}}, r"at 4x .*cpu\.00000110"),
+            (("4x", "authentic"), {**finer, "digests": {"ram.08800000": "x"}}, r"at 4x .*ram\.08800000"),
+            (("4x", "authentic"), {**finer, "guest": "scene=glyphs calls=144 clock_us=6 cpu=0"}, "what the guest saw"),
+            (("4x", "key-on"), {**drawn, "picture": "11"}, "did not change the picture"),
+            (("4x", "key-on"), {**drawn, "log": ""}, "drew no glyph"),
+        ):
+            with self.subTest(where=where, planted=planted), self.assertRaisesRegex(RuntimeError, failure):
+                judged({where: planted})
 
     def test_movie_scene_route_builds_the_guest_and_a_renderer_without_the_match(self):
         """#2111: the movie route runs the scene title, then the same objects with ge_gpu.c built without the
@@ -3358,19 +3407,7 @@ class TestPresenterContract(unittest.TestCase):
     def test_ge_scene_judgement_names_each_thing_a_feature_may_not_change(self):
         """What the guest saw, the readbacks, a register or RAM digest, the VBLANK count, a flight event:
         each difference fails by name. VRAM may differ only where the picture may, and there it must."""
-        def scene_run(**changes):
-            digests = {"frame": "8", "n": "4", "cpu.00000110": "a", "sched": "b", "ram.08800000": "c",
-                       "vram.04000000": "d", **changes.get("digests", {})}
-            events = [{"sequence": 1, "class": "hle", "kind": 1, "arg0": 7, "arg1": 0, "arg2": 0, "arg3": 0},
-                      {"sequence": 2, "class": "present", "kind": 28, "arg0": 1, "arg1": 3, "arg2": 512,
-                       "arg3": changes.get("vcount", 5)}]
-            return display_generator._GeSceneRun(
-                guest=changes.get("guest", "scene=glyphs calls=144 clock_us=5 cpu=0"),
-                picture=changes.get("picture", "11"), readbacks=changes.get("readbacks", 24),
-                checkpoints=[digests] * changes.get("vblanks", 1),
-                flight={"events": events, "recorder": {"recorded": 2, "dropped": 0}, "terminal": {"sequence": 2}},
-                log="")
-
+        scene_run = self._ge_scene_run
         judge = display_generator._ge_scene_same_guest
         base = scene_run()
         judge("same", base, scene_run(), True)

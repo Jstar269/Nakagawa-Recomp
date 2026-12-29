@@ -2107,11 +2107,11 @@ def _ge_scene_runs(build_dir: Path, scene: str, temp: Path, group: str, env_sets
         return {name: job.result() for name, job in jobs.items()}
 
 
-def _ge_scene_same_guest(what: str, base: _GeSceneRun, other: _GeSceneRun, picture_same: bool) -> None:
+def _ge_scene_same_guest(what: str, base: _GeSceneRun, other: _GeSceneRun, picture_same: bool | None) -> None:
     """`other` is `base` to the guest: its calls in order with their arguments and results, the clock,
     every thread's registers, the scheduler and main RAM at every checkpoint, and the renderer's
-    readbacks. With picture_same, all of VRAM too; otherwise the picture must differ, or the
-    comparison could not have seen the feature."""
+    readbacks. With picture_same, all of VRAM too; with False the picture must differ, or the
+    comparison could not have seen the feature; with None it may."""
     if other.guest != base.guest:
         raise RuntimeError(f"{what} changed what the guest saw: {base.guest} against {other.guest}")
     if other.readbacks != base.readbacks:
@@ -2129,7 +2129,7 @@ def _ge_scene_same_guest(what: str, base: _GeSceneRun, other: _GeSceneRun, pictu
                _without_host_present_events(run.flight, keep_vblank_count=True)["events"]] for run in (base, other)]
     if not events[0] or events[0] != events[1]:
         raise RuntimeError(f"{what} changed the guest's flight events ({len(events[0])} against {len(events[1])})")
-    if (other.picture == base.picture) != picture_same:
+    if picture_same is not None and (other.picture == base.picture) != picture_same:
         raise RuntimeError(f"{what} {'changed' if picture_same else 'did not change'} the picture")
 
 
@@ -2137,36 +2137,45 @@ def glyph_scene(build_dir: Path) -> int:
     """Sharp game text (#2110) through the whole runtime: glyphs=on changes the picture and nothing else.
 
     On the turbo clock (SR_NOVBPACE=1) and on the deterministic one, the glyphs scene runs Authentic,
-    in an Enhanced run without the glyphs key, with glyphs=off and with glyphs=on. The first three
-    must be the same run, VRAM included. The fourth must draw rebuilt glyphs, before and after the
-    page changes, and be the same run but for the picture (see _ge_scene_same_guest).
+    in an Enhanced run without the glyphs key and with glyphs=off. At render scale 1 the three must be
+    the same run, VRAM included. At 4x the two Enhanced ones must be, and Authentic may differ from
+    them in VRAM alone, since Enhanced filters finer there (docs/ENHANCEMENT_CONTRACT.md, section
+    11.1). With glyphs=on at 4x it must draw rebuilt glyphs, before and after the page changes, and be
+    the run without the key but for the picture (see _ge_scene_same_guest).
     """
     build_dir = build_dir.resolve()
     lines = {"authentic": "off", "no-key": GE_SCENE_ACE_LINE, "key-off": f"{GE_SCENE_ACE_LINE};glyphs=off",
              "key-on": f"{GE_SCENE_ACE_LINE};glyphs=on"}
     results = []
     with tempfile.TemporaryDirectory(prefix="display-smoke-glyphs-") as temp:
-        for clock, clock_env in (("turbo", {"SR_NOVBPACE": "1"}), ("deterministic", {"SR_DETERMINISTIC_CLOCK": "1"})):
+        for clock, scale in (("turbo", 1), ("turbo", 4), ("deterministic", 1), ("deterministic", 4)):
+            env = {"SR_NOVBPACE" if clock == "turbo" else "SR_DETERMINISTIC_CLOCK": "1",
+                   "SR_RESOLUTION_SCALE": str(scale)}
+            at = f"on the {clock} clock at {scale}x"
             try:
-                runs = _ge_scene_runs(build_dir, "glyphs", Path(temp), clock,
-                                      {name: {"SR_ACE": line, **clock_env} for name, line in lines.items()})
+                runs = _ge_scene_runs(build_dir, "glyphs", Path(temp), f"{clock}-{scale}x", {
+                    name: {"SR_ACE": line, **env} for name, line in lines.items() if name != "key-on" or scale > 1})
             except _NoVulkanGe as reason:
                 print(f"DISPLAY_SMOKE_GLYPHS status=NOT_RUN reason={reason}")
                 return 0
-            base = runs["authentic"]
-            for name in ("no-key", "key-off"):
+            base = runs["no-key"]
+            for name in ("no-key", "key-off", "authentic"):
                 if "GLYPHS:" in runs[name].log:
-                    raise RuntimeError(f"the {name} run on the {clock} clock started sharp game text")
-                _ge_scene_same_guest(f"the {name} line on the {clock} clock", base, runs[name], True)
-            drawn = re.search(r"^GLYPHS: draws \(bound=(\d+), tiles_built=(\d+), ", runs["key-on"].log, re.MULTILINE)
-            # Two glyphs, and two more once the page changed; every sprite of every frame bound one.
-            if not drawn or int(drawn.group(1)) != 24 * GE_SCENE_FRAMES or int(drawn.group(2)) != 4:
-                raise RuntimeError(f"glyphs=on on the {clock} clock drew {drawn.group(0) if drawn else 'no glyph'}")
-            _ge_scene_same_guest(f"glyphs=on on the {clock} clock", base, runs["key-on"], False)
-            results.append(f"{clock}[{base.guest.split(' ', 1)[1]} checkpoints={len(base.checkpoints)} "
-                           f"readbacks={base.readbacks} bound={drawn.group(1)}]")
-    print(f"DISPLAY_SMOKE_GLYPHS status=PASS {' '.join(results)} authentic=no-key=key-off:IDENTICAL "
-          "key-on:PICTURE_ONLY")
+                    raise RuntimeError(f"the {name} run {at} started sharp game text")
+            _ge_scene_same_guest(f"glyphs=off {at}", base, runs["key-off"], True)
+            _ge_scene_same_guest(f"Authentic {at}", base, runs["authentic"], None if scale > 1 else True)
+            result = (f"{base.guest.split(' ', 1)[1]} checkpoints={len(base.checkpoints)} "
+                      f"readbacks={base.readbacks}")
+            if scale > 1:       # sharp game text is idle at 1x
+                drawn = re.search(r"^GLYPHS: draws \(bound=(\d+), tiles_built=(\d+), ", runs["key-on"].log, re.MULTILINE)
+                # Two glyphs, and two more once the page changed; every sprite of every frame bound one.
+                if not drawn or int(drawn.group(1)) != 24 * GE_SCENE_FRAMES or int(drawn.group(2)) != 4:
+                    raise RuntimeError(f"glyphs=on {at} drew {drawn.group(0) if drawn else 'no glyph'}")
+                _ge_scene_same_guest(f"glyphs=on {at}", base, runs["key-on"], False)
+                result += f" bound={drawn.group(1)}"
+            results.append(f"{clock}-{scale}x[{result}]")
+    print(f"DISPLAY_SMOKE_GLYPHS status=PASS {' '.join(results)} 1x:authentic=no-key=key-off:IDENTICAL "
+          "4x:no-key=key-off:IDENTICAL authentic:PICTURE_AT_MOST key-on:PICTURE_ONLY")
     return 0
 
 

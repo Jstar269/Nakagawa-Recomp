@@ -184,9 +184,10 @@ display-smoke-display-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUIL
 
 # display-smoke-glyphs (#2110) links the display-smoke title's runtime objects, driver.c's main
 # included, with a C guest that draws text through the GE (generate.py ge-scene-title), and runs it
-# on the turbo and the deterministic clock Authentic, without the glyphs key, with glyphs=off and
-# with glyphs=on: the first three must be one run byte for byte, and glyphs=on may change the picture
-# and nothing else a game can tell (its calls, its registers, the clock, main RAM, the readbacks).
+# on the turbo and the deterministic clock Authentic, without the glyphs key and with glyphs=off. At 1x
+# the three must be one run byte for byte. At 4x the last two must be; Authentic may differ there in the
+# picture, which Enhanced filters finer, and glyphs=on must, and in nothing else a game can tell (its
+# calls, its registers, the clock, main RAM, the readbacks).
 # It needs a Vulkan device (NOT_RUN without one). display-smoke-run ends with it.
 DISPLAY_SMOKE_SCENE_TITLE = $(DISPLAY_SMOKE_DIR)/ge-scene-title
 display-smoke-glyphs: display-smoke

@@ -2746,11 +2746,12 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   colour guards, and builds a renderer that ignores the key, each of which must fail its own cell.
   `display-smoke-glyphs` (part of `display-smoke-run`; NOT_RUN without a Vulkan device) runs the whole runtime: a
   guest that draws text for 24 frames through the import calls a game makes, on the turbo clock (`SR_NOVBPACE=1`) and
-  on the deterministic one, at render scale 4. Authentic, a line with no `glyphs` key and `glyphs=off` must be one
-  run: every thread's registers, the scheduler, main RAM and VRAM at each checkpoint, the calls in order with their
-  arguments and results, the guest clock, the renderer's readback count and both framebuffers. `glyphs=on` must bind
-  a rebuilt glyph for all 576 sprites, build four tiles (two, and two more when the page's glyphs change places
-  halfway) and change the framebuffers and nothing else on that list.
+  on the deterministic one, at render scales 1 and 4. At 1x Authentic, a line with no `glyphs` key and `glyphs=off`
+  must be one run: every thread's registers, the scheduler, main RAM and VRAM at each checkpoint, the calls in order
+  with their arguments and results, the guest clock, the renderer's readback count and both framebuffers. At 4x the
+  last two must be one run, and Authentic may differ from them in VRAM and nothing else on that list, by Enhanced's
+  finer filter. `glyphs=on` at 4x must bind a rebuilt glyph for all 576 sprites, build four tiles (two, and two more
+  when the page's glyphs change places halfway) and change VRAM and nothing else on that list.
 
 ### 10.14. Finer Bezier and Spline Patches
 
@@ -4526,9 +4527,9 @@ The feature of section 10.13 (#2110). Its presentation is described there; this 
   Texture readbacks and render-to-texture results are unchanged: a render target is never a page, and a page in VRAM
   is never read. The feature adds no renderer readback. With the key off or missing, and in an authentic run, every
   glyph branch sits behind one switch that stays 0, and `gpu-glyph-selftest` shows the picture of a scene is the same
-  byte for byte authentic, with no key and with `glyphs=off`, and differs with `glyphs=on`. `display-smoke-glyphs`
-  shows the same of a whole run on the turbo and the deterministic clock, registers, memory, calls, guest clock and
-  readback count included (section 10.13).
+  byte for byte with no key and with `glyphs=off`, at 1x authentic too, and differs with `glyphs=on`.
+  `display-smoke-glyphs` shows the same of a whole run on the turbo and the deterministic clock, registers, memory,
+  calls, guest clock and readback count included (section 10.13).
 - **Timing:** differs. A rectangle is checked or rebuilt on the renderer thread, the thread the guest runs on, at
   most 48 per present (section 10.13), so a scene that first draws many new glyphs takes a little longer for its
   first frames. Not measured on a title. The VBLANK schedule, the GE timing model and the media clocks are unchanged,
