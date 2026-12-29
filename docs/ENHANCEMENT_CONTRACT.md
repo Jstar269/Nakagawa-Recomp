@@ -235,6 +235,37 @@ PSP titles commonly lock physics and animation loops to 30 Hz or 60 Hz VBLANK ti
 - **Guest memory:** A timing transform writes guest memory only where it replaces, at the same place, a value the stock logic itself stores there, with that value's 60 Hz image (section 9.2, "Guest memory written by a timing transform"). Any other write belongs to section 2.3.
 - **RNG Policy for 60 Hz Rescaling:** Frame-rate rescale packages must declare an explicit `rng_policy` (`rescale_probability` or `subtick_30hz`) with its rationale. Under `rescale_probability`, stateless per-update probability thresholds use `probability_per_update_x0.5` ($p_{60} = 0.5\,p_{30}$) so expected events per second remain invariant at 60 Hz, while stateful multi-roll PRNG sequences or coupled physics/particle steps use `gate_30hz` to step on alternate 60 Hz ticks (30 Hz cadence) without altering PRNG state evolution.
 
+#### Future study only — a cycle-exact host loop
+
+The [decision posted on 8 December 2026 UTC](https://github.com/Jstar269/Nakagawa-Recomp/issues/3917#issuecomment-7506289565)
+stands. Build nothing until a game needs it. This adds no package kind, hook or switch.
+A future proposal would need all of the following.
+
+1. Profile one game and revision. Identify the hot loop by a verified symbolic site and the
+   exact instructions, including delay slots. List its entries, exits, possible stops and
+   resume PCs, input bounds and cycle count on each path. Only an explicit Ace opt-in
+   could select a project-authored host routine for that site.
+2. Before the first write or cycle charge, check the site, entry state, entire input, all
+   read and write spans and the time to the next possible stop. Check sizes and address
+   arithmetic for overflow before forming host pointers. Prove access order for aliases,
+   overlap and ring wrap. Rule out unexpected faults, side effects and concurrent changes.
+   If any check is uncertain, run the ordinary translated instructions from the untouched
+   entry state. Never retry a partly written loop.
+3. Prove when control can leave the loop. A pending interrupt, callback or scheduler deadline
+   inside it must see exactly the work done up to that instruction. If that cannot be guaranteed
+   in advance, use translated code from entry. Charging the total at the end would hide a stop.
+4. Run the title's translated loop and the host routine from identical snapshots. Generate random
+   inputs with recorded seeds. Include zero and maximum lengths, malformed and truncated
+   input, overlap in both directions, ring and address wrap, and deadlines before, inside
+   and just after the loop. Check which path ran.
+   At every stop, resume and exit compare PC, all registers (including HI/LO, floating-point
+   and vector state), ordered accesses, every written byte, all untouched memory, exact guest
+   cycles and the order and timing of interrupts, callbacks and wakes. Check refusals too.
+5. Repeat the same workload on the same host. Report elapsed time with and without the routine,
+   including all checks. Require a repeatable gain and no difference in guest results. Compare
+   Authentic generated C and output byte for byte with the unchanged build on the same inputs.
+   Its package key and instruction trace must also stay unchanged.
+
 ---
 
 ## 3. Metadata, Flight Recorder, and Evidence Tracking
