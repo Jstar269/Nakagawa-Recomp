@@ -814,8 +814,11 @@ static int      s_pad_present;
 /* ---- validation layer (issue #57) --------------------------------------------------- */
 
 static int         s_validation_on;      /* SR_VULKAN_VALIDATION requested AND enabled */
-static atomic_int  s_validation_errors;  /* ERROR-severity messages since init; the layer calls back on
-                                          * the thread that called Vulkan, ge_gpu.c's nk-prewarm too */
+static atomic_int  s_validation_errors;  /* ERROR-severity messages since init, the known ones apart; the layer
+                                          * calls back on the thread that called Vulkan, ge_gpu.c's
+                                          * nk-prewarm too */
+static atomic_int  s_validation_known;   /* ERROR-severity messages s_validation_known_fn named */
+static int       (*s_validation_known_fn)(const char *id_name, const char *message);
 static VkDebugUtilsMessengerEXT s_validation_msgr;
 static PFN_vkDestroyDebugUtilsMessengerEXT s_validation_destroy;
 
@@ -824,14 +827,23 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL s_validation_cb(
     VkDebugUtilsMessageTypeFlagsEXT type,
     const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
     (void)type; (void)user;
-    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) atomic_fetch_add(&s_validation_errors, 1);
-    fprintf(stderr, "[VulkanValidation] %s: %s\n",
-            (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ? "ERROR" : "WARNING",
-            data && data->pMessage ? data->pMessage : "(no message)");
+    const int error = (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0;
+    const char *message = data && data->pMessage ? data->pMessage : "(no message)";
+    if (error && s_validation_known_fn && s_validation_known_fn(data ? data->pMessageIdName : NULL, message)) {
+        /* Only the first is printed: a run can hold thousands of them. */
+        if (atomic_fetch_add(&s_validation_known, 1) == 0) fprintf(stderr, "[VulkanValidation] KNOWN: %s\n", message);
+        return VK_FALSE;
+    }
+    if (error) atomic_fetch_add(&s_validation_errors, 1);
+    fprintf(stderr, "[VulkanValidation] %s: %s\n", error ? "ERROR" : "WARNING", message);
     return VK_FALSE;
 }
 
 int sdl3vk_validation_error_count(void) { return atomic_load(&s_validation_errors); }
+int sdl3vk_validation_known_count(void) { return atomic_load(&s_validation_known); }
+void sdl3vk_validation_set_known(int (*known)(const char *id_name, const char *message)) {
+    s_validation_known_fn = known;
+}
 
 #define VK_TRY(expr) do { VkResult vr_ = (expr); if (vr_ != VK_SUCCESS) { \
     fprintf(stderr, "sdl3vk: %s failed: %d\n", #expr, (int)vr_); return 0; } } while (0)
