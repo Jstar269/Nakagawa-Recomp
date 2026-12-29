@@ -750,7 +750,7 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         install_root = self.root / "prerequisites"
         partial = install_root / "downloads" / "python-test" / "payload.zip.part"
         leftovers = [partial, install_root / ".staging" / "python-test-abc" / "payload" / "old",
-                     install_root / ".prereq-merge-backup-abc" / "old"]
+                     install_root / ".old-abc" / "old", install_root / ".prereq-merge-backup-abc" / "old"]
         for path in leftovers:
             path.parent.mkdir(parents=True)
             path.write_bytes(b"half")
@@ -769,9 +769,17 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             install_items({"artifacts": [self.item()]}, self.root, allow_http=True)
         folders = [Path(folder).relative_to(self.root).as_posix() for folder in unpack.call_args.args[2:4]]
         self.assertEqual({len(folder) for folder in folders}, {len("prerequisites/.staging/12345678")})
+        # A second download moves each old file away before the new one takes its place.
+        install_items({"artifacts": [self.item()]}, self.root, allow_http=True)
+        with patch.object(prereq_fetcher.os, "replace", side_effect=os.replace) as moved:
+            install_items({"artifacts": [self.item()]}, self.root, allow_http=True)
+        waiting = {Path(call.args[1]).relative_to(self.root).as_posix().split("/python314/")[0]
+                   for call in moved.call_args_list if "/python/python314/" in Path(call.args[0]).as_posix()}
+        self.assertEqual(len(waiting), 1, waiting)
+        folders += waiting
         # GCC 16.2's longest header, and the longest archive of the pinned tools.
-        names = [folders[0] + "/ucrt64/include/c++/16.2.0/ext/pb_ds/detail/cc_hash_table_map_/"
-                 "constructor_destructor_no_store_hash_fn_imps.hpp"]
+        names = [folder + "/ucrt64/include/c++/16.2.0/ext/pb_ds/detail/cc_hash_table_map_/"
+                 "constructor_destructor_no_store_hash_fn_imps.hpp" for folder in folders]
         manifest = json.loads((REPO_ROOT / "assets" / "prereq_manifest.json").read_text(encoding="utf-8"))
         names += [f"prerequisites/downloads/{item['id']}/{item['filename']}" for item in manifest["artifacts"]]
         check = (REPO_ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8").split(

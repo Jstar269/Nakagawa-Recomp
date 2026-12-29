@@ -35,7 +35,10 @@ ProgressCallback = Callable[[str, int, int], None]
 CancelCheck = Callable[[], bool]
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CHUNK_SIZE = 64 * 1024
-MERGE_BACKUP_PREFIX = ".prereq-merge-backup-"
+# Where a tool's old files wait while its new ones move in. Short: package_builder_path_problem
+# (src/player/package_builder.c) counts the longest name of a download by .staging, not by this.
+MERGE_BACKUP_PREFIX = ".old-"
+LEFT_BACKUPS = (MERGE_BACKUP_PREFIX + "*", ".prereq-merge-backup-*")  # the second: before #6050
 CANCEL_POLL_SECONDS = 0.1  # how long a download that waits on the network takes to see a cancel
 
 
@@ -970,7 +973,7 @@ def _install_artifacts(
 
     # What an install that was killed had unpacked. Every file is unpacked again below, from the
     # archives that were already checked, so nothing here is needed.
-    for leftover in (staging_root, *install_root.glob(MERGE_BACKUP_PREFIX + "*")):
+    for leftover in (staging_root, *(path for name in LEFT_BACKUPS for path in install_root.glob(name))):
         shutil.rmtree(leftover, ignore_errors=True)
     if record_each:
         # Earlier fetchers used filename.part. Current downloads own hidden random names,
