@@ -2576,10 +2576,12 @@ class TestPlayerPackageRoute(unittest.TestCase):
         self.assertIn("problem_report=2 ", shown)
         self.assertEqual([path.name for path in (self.user_root / "tools").iterdir()], [unpacked.name])
 
-        # BUILD GAME: the same card; closing the window in the middle leaves nothing either.
+        # BUILD GAME: the same card; closing the window in the middle leaves nothing either. The added game's page
+        # opens by itself. Its button works once the disc and the package were checked, and one press is enough:
+        # the next one would be the card's Cancel.
         shutil.rmtree(unpacked)
         add = ("WAIT_VIEW=experimental,20000", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_VIEW=library,20000",
-               "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_RETURN", card)
+               "WAIT_DISC_CHECK=30000", "WAIT_MS=200", "KEY_RETURN", card)
         play(f"--iso={iso}", actions=add)
         self.assertEqual(list((self.user_root / "tools").iterdir()), [])
         play(f"--iso={iso}", actions=(*add, "KEY_ESCAPE", "WAIT_VIEW=library,10000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
