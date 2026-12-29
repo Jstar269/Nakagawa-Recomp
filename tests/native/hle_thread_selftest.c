@@ -2256,10 +2256,17 @@ static uint32_t libfont_start_call(CpuState *cpu, uint32_t uid) {
     return sr_hle_test_start_module(cpu);
 }
 
+typedef struct {
+    const char *name;
+    uint32_t nid;
+} FixedLibrary;
+
 /* A source-owned PRX with a real module-info/export layout. Its export pointers
  * use the loaded guest-address form consumed by prx_loader; the HLE export
  * registrar must resolve those same fields back through the ELF segments. */
-static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with_stop) {
+static int write_synthetic_fixed_prx(const char *path, uint32_t base, int with_stop,
+                                     const FixedLibrary *libs, unsigned count) {
+    if (count > 2u) return 0;
     enum { SIZE = 0x380, PHOFF = 0x34, MODOFF = 0x100, SHSTR_OFF = 0x2c0,
            SEG_SIZE = 0x200, EXPORT_VA = 0x100, TABLE_VA = 0x140,
            START_OFF = 0x70, RELOC_OFF = 0x360 };
@@ -2305,14 +2312,26 @@ static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with
     fixture_wr32(image + RELOC_OFF + 0, 0x80u + 32u);  /* module info vaddr + $gp */
     fixture_wr32(image + RELOC_OFF + 4, 2u);           /* R_MIPS_32, segments 0/0 */
 
-    memcpy(image + MODOFF + 4, "libfont", 8);
+    memcpy(image + MODOFF + 4, count ? "fixture" : "libfont", 8);
     /* The entry threads of this manifest-placed module must run with the relocated $gp,
      * not with the $gp of whoever called StartModule/StopModule. */
     fixture_wr32(image + MODOFF + 32, SYNTH_LIBFONT_GP_LINK);
     fixture_wr32(image + MODOFF + 36, base + EXPORT_VA);
-    fixture_wr32(image + MODOFF + 40, base + EXPORT_VA + 16u);
+    fixture_wr32(image + MODOFF + 40, base + EXPORT_VA + 16u * (1u + count));
     uint8_t *entry = image + 0x80 + EXPORT_VA;
     entry[8] = 4;
+    /* Each named library exports one function and no variables. */
+    for (unsigned i = 0; i < count; i++) {
+        uint8_t *lib = entry + 16u * (i + 1u);
+        uint32_t pair = 0x160u + 8u * i, name = 0x180u + 32u * i;
+        fixture_wr32(lib, base + name);
+        lib[8] = 4;
+        fixture_wr16(lib + 10, 1);
+        fixture_wr32(lib + 12, base + pair);
+        fixture_wr32(image + 0x80 + pair, libs[i].nid);
+        fixture_wr32(image + 0x80 + pair + 4u, SYNTH_LIBFONT_EXPORT_OFF);
+        snprintf((char *)image + 0x80 + name, 32u, "%s", libs[i].name);
+    }
     /* The NIDs precede the corresponding addresses. Omit the stop function entirely
      * in the no-stop image, while keeping both the start and the regular export. */
     uint16_t function_count = with_stop ? 3u : 2u;
@@ -2353,6 +2372,10 @@ static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with
     size_t written = fwrite(image, 1, sizeof(image), f);
     int close_result = fclose(f);
     return written == sizeof(image) && close_result == 0;
+}
+
+static int write_synthetic_libfont_prx(const char *path, uint32_t base, int with_stop) {
+    return write_synthetic_fixed_prx(path, base, with_stop, NULL, 0u);
 }
 
 static void test_synthetic_libfont_startup(const char *name, const char *guest_path,
@@ -4081,12 +4104,14 @@ static void test_runtime_placed_guest_owned_library(void) {
                runtime_module_identity(owned_path, &s_rt_owned_code),
            "guest-owned library: the start-less scePsmfPlayer module fixture is written");
 
-    for (int kill_switch = 0; kill_switch <= 1; kill_switch++) {
+    const char *gates[] = {NULL, "own", "0"};
+    for (unsigned i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
+        int kill_switch = gates[i] && !strcmp(gates[i], "0");
         sr_hle_test_module_reset();
         sr_hle_test_partition_reset();
         sr_module_code_reset();
         sr_module_code_register(&s_rt_owned_code);
-        hle_test_setenv("SR_REAL_MODULE_START", kill_switch ? "0" : NULL);
+        hle_test_setenv("SR_REAL_MODULE_START", gates[i]);
         unsigned stops = s_rt_stop_calls;
         uint32_t uid = rt_load(owned_guest, 0u);
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
@@ -4158,12 +4183,14 @@ static void test_runtime_placed_guest_owned_mpeg(void) {
                runtime_module_identity(owned_path, &s_rt_owned_code),
            "guest-owned sceMpeg: the start-less sceMpeg module fixture is written");
 
-    for (int kill_switch = 0; kill_switch <= 1; kill_switch++) {
+    const char *gates[] = {NULL, "own", "0"};
+    for (unsigned i = 0; i < sizeof(gates) / sizeof(gates[0]); i++) {
+        int kill_switch = gates[i] && !strcmp(gates[i], "0");
         sr_hle_test_module_reset();
         sr_hle_test_partition_reset();
         sr_module_code_reset();
         sr_module_code_register(&s_rt_owned_code);
-        hle_test_setenv("SR_REAL_MODULE_START", kill_switch ? "0" : NULL);
+        hle_test_setenv("SR_REAL_MODULE_START", gates[i]);
         unsigned stops = s_rt_stop_calls;
         uint32_t uid = rt_load(owned_guest, 0u);
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
@@ -6331,6 +6358,141 @@ static void test_runtime_placed_modules(void) {
     remove(delta_path);
 }
 
+#define NID_PSMF_PLAYER_CREATE 0x235d8787u
+#define NID_PSMF_VERIFY 0x2673646bu
+int sr_hle_test_module_host_served(uint32_t uid);
+unsigned sr_hle_test_psmf_players_used(void);
+
+static void fixed_player_create(CpuState *s) {
+    CpuState call = *s;
+    s->r[2] = sr_syscall(&call, NID_PSMF_VERIFY) + 1u;
+}
+
+static uint32_t fixed_library_load(unsigned index, const FixedLibrary *libs, unsigned count,
+                                   RecompFn body, uint32_t *base) {
+    const char *name = NULL, *guest = NULL;
+    char path[1024];
+    if (!sr_title_config_guest_module_at(index, &name, &guest, base, NULL, NULL) ||
+        !runtime_module_path(path, sizeof(path), name) ||
+        !write_synthetic_fixed_prx(path, *base, 1, libs, count))
+        return 0u;
+    if (body) {
+        sr_test_register_guest_fn(*base + 0x70u, rt_program_start);
+        sr_test_register_guest_fn(*base + SYNTH_LIBFONT_EXPORT_OFF, body);
+        sr_test_register_guest_fn(*base + SYNTH_LIBFONT_STOP_OFF, rt_alpha_stop);
+    }
+    return rt_load(guest, 0u);
+}
+
+/* #286: library selection is runtime policy. Entry results follow pspautotests
+ * tests/modules/startresult/startresult.expected and PSP-HLE-MODULE-RESULT-001.
+ * The guest returns a marker through both imports, without using a host player. */
+static void test_fixed_library_modules(int own) {
+    extern void sr_hle_test_register_mpeg_create_handlers(void);
+    static const FixedLibrary reader = {"scePsmf", NID_PSMF_VERIFY};
+    static const FixedLibrary player[] = {{"scePsmfPlayer", NID_PSMF_PLAYER_CREATE},
+                                          {"sceMp3", 0x35750070u}};
+    static const FixedLibrary mpeg = {"sceMpeg", RT_OWNED_MPEG_NID};
+    static const FixedLibrary other_lib = {"Other", RT_EXPORT_NID};
+    const char *gate = own ? "own" : NULL;
+    uint32_t base = 0, other = 0;
+    sr_hle_test_module_reset();
+    sr_test_guest_fn_reset();
+    sr_hle_test_register_mpeg_create_handlers();
+    hle_test_setenv("SR_REAL_MODULE_START", gate);
+    s_rt_start_calls = s_rt_stop_calls = 0;
+    uint32_t uid = fixed_library_load(0, &reader, 1, rt_owned_query, &base);
+    expect(uid && !sr_hle_test_module_host_served(uid) && !sr_hle_test_started_export(NID_PSMF_VERIFY),
+           "fixed reader: no link before start");
+    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0, 0, 0) == uid &&
+               s_rt_start_calls == (unsigned)own && (!own || s_rt_start_gp == base + SYNTH_LIBFONT_GP_LINK),
+           "fixed reader: only own starts the reader with its own $gp");
+    int linked = sr_hle_test_started_export(NID_PSMF_VERIFY) == base + SYNTH_LIBFONT_EXPORT_OFF;
+    expect(linked == own, "fixed reader: only own links scePsmf");
+
+    const struct {
+        const FixedLibrary *libs;
+        unsigned count;
+        RecompFn body;
+        const char *gate;
+        int host_served, runs;
+        const char *what;
+    } cases[] = {
+        {player, 1, NULL, gate, !own, 0, "untranslated player"},
+        {player, 2, fixed_player_create, gate, 1, 0, "mixed player and MP3"},
+        {player + 1, 1, rt_owned_query, gate, 1, 0, "host MP3"},
+        {player, 1, fixed_player_create, "0", 1, 0, "disabled player"},
+        {player, 1, fixed_player_create, gate, !own, own, "player"},
+        {player, 1, fixed_player_create, gate, !own, own, "reloaded player"},
+        {&mpeg, 1, rt_owned_query, gate, !own, own, "MPEG"},
+        {&other_lib, 1, rt_owned_query, gate, 0, 0, "unrelated fixed module"},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const uint32_t nid = cases[i].libs->nid;
+        const unsigned starts = s_rt_start_calls, stops = s_rt_stop_calls;
+        hle_test_setenv("SR_REAL_MODULE_START", cases[i].gate);
+        uint32_t lib = fixed_library_load(1, cases[i].libs, cases[i].count, cases[i].body, &other);
+        expect(lib && sr_hle_test_module_host_served(lib) == cases[i].host_served &&
+                   !sr_hle_test_started_export(nid), cases[i].what);
+        uint32_t target = cases[i].runs ? other + SYNTH_LIBFONT_EXPORT_OFF : 0u;
+        expect(rt_lifecycle(sr_hle_test_start_module, lib, 0, 0, 0) == lib &&
+                   s_rt_start_calls == starts + cases[i].runs &&
+                   sr_hle_test_started_export(nid) == target, cases[i].what);
+        if (nid == NID_PSMF_PLAYER_CREATE && !cases[i].runs) {
+            expect(player_library_create() == 0 && sr_hle_test_psmf_players_used() == 1u,
+                   "fixed player: the host handles Create when startup was skipped");
+        } else if (nid == NID_PSMF_PLAYER_CREATE) {
+            expect(linked && player_library_create() == RT_OWNED_MARK + 1u &&
+                       sr_hle_test_psmf_players_used() == 0u,
+                   "fixed player: guest Create calls scePsmf and leaves the host player free");
+        } else if (nid == RT_OWNED_MPEG_NID) {
+            unsigned finishes = s_mpi_finish_calls;
+            expect(rt_owned_mpeg_import() == (own ? RT_OWNED_MARK : RT_OWNED_MPEG_HOST) &&
+                       s_mpi_finish_calls == finishes + !own, "fixed MPEG: only the default calls host Finish");
+        }
+        rt_capture_begin();
+        expect(rt_lifecycle(sr_hle_test_stop_module, lib, 0, 0, 0) == 0 &&
+                   s_rt_stop_calls == stops + cases[i].runs &&
+                   sr_hle_test_started_export(nid) == target, "fixed library: stop keeps the link");
+        const char *log = rt_capture_end();
+        char skipped[192];
+        snprintf(skipped, sizeof(skipped), "PRX_MODULE_HOST_SKIPPED_STOP: sceKernelStopModule uid=0x%x "
+                 "start entry was host-skipped; stop entry not called (#280)", lib);
+        expect((strstr(log, skipped) != NULL) == !cases[i].runs &&
+                   !strstr(log, "TRACE_STOPMODULE:"), "fixed library: stop reports a skipped start");
+        expect(rt_lifecycle(sr_hle_test_unload_module, lib, 0, 0, 0) == lib &&
+                   !sr_hle_test_started_export(nid) && !sr_hle_test_psmf_players_used() &&
+                   sr_hle_resolve_late_import(nid) == (nid == RT_EXPORT_NID ? 0u : SR_HLE_LATE_BUILTIN),
+               "fixed library: unload restores the host handler");
+    }
+    if (!own) {
+        /* The default also keeps the trace-only stop of an entry started under "1". */
+        hle_test_setenv("SR_REAL_MODULE_START", "1");
+        uint32_t lib = fixed_library_load(1, &other_lib, 1, rt_owned_query, &other);
+        expect(rt_lifecycle(sr_hle_test_start_module, lib, 0, 0, 0) == lib &&
+                   sr_hle_test_started_export(RT_EXPORT_NID), "1 starts other fixed modules");
+        hle_test_setenv("SR_REAL_MODULE_START", NULL);
+        rt_capture_begin();
+        uint32_t result = rt_lifecycle(sr_hle_test_stop_module, lib, 0, 0, 0);
+        const char *log = rt_capture_end();
+        expect(!result && !s_rt_stop_calls && strstr(log, "TRACE_STOPMODULE:") &&
+                   !strstr(log, "PRX_MODULE_HOST_SKIPPED_STOP:"), "unset only traces this stop");
+        hle_test_setenv("SR_REAL_MODULE_START", "1");
+        expect(!rt_lifecycle(sr_hle_test_stop_module, lib, 0, 0, 0) && s_rt_stop_calls == 1 &&
+                   rt_lifecycle(sr_hle_test_unload_module, lib, 0, 0, 0) == lib,
+               "1 still runs the pending stop");
+        hle_test_setenv("SR_REAL_MODULE_START", NULL);
+    }
+    unsigned stops = s_rt_stop_calls;
+    expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0, 0, 0) == 0 && s_rt_stop_calls == stops + own,
+           "fixed reader: only own runs module_stop");
+    expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0, 0, 0) == uid &&
+               !sr_hle_test_started_export(NID_PSMF_VERIFY) && !sr_hle_test_image_count(),
+           "fixed reader: unload removes the last link and image");
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+}
+
 static void test_guest_module_load_binding(void) {
     const char *mode = getenv("SR_TEST_GUEST_MODULE_LOAD");
     if (!mode || !mode[0]) return;
@@ -6345,6 +6507,10 @@ static void test_guest_module_load_binding(void) {
     int required = 0;
     expect(sr_title_config_guest_module_at(0, &name, &guest_path, &base, &required, NULL),
            "synthetic manifest exposes a guest-module load binding");
+    if (strcmp(mode, "fixed-libraries") == 0 || strcmp(mode, "fixed-default") == 0) {
+        test_fixed_library_modules(strcmp(mode, "fixed-libraries") == 0);
+        return;
+    }
     if (strcmp(mode, "runtime-placement") == 0) {
         test_runtime_placed_modules();
         return;
@@ -6527,8 +6693,6 @@ static void test_prx_export_relocation_behavior(void) {
 
 int sr_hle_test_last_prx_host_served(void);
 void sr_hle_test_unregister_late_imports(uint32_t lo, uint32_t hi);
-unsigned sr_hle_test_psmf_players_used(void);   /* hle_mpeg.c (#286) */
-int sr_hle_test_module_host_served(uint32_t uid);
 
 /* Replaces the first little-endian copy of `from` in the file with `to`. */
 static int fixture_patch_u32(const char *path, uint32_t from, uint32_t to) {
@@ -6547,12 +6711,9 @@ static int fixture_patch_u32(const char *path, uint32_t from, uint32_t to) {
     return fclose(f) == 0 && done;
 }
 
-/* #1385: what the runtime knows of a module is its export table, never a substring of its
- * path. A module that exports a function host HLE implements (scePsmfPlayerCreate here, as
- * the PSMF-player library does) is host-served whatever it is called; one that exports none
- * is not. A look-alike file name loaded from a path no manifest declares (notpsmf.prx,
+/* #1385: an unnamed library exporting scePsmfPlayerCreate stays host-served.
+ * A look-alike file name loaded from a path no manifest declares (notpsmf.prx,
  * libpsmfplayer.prx.bak) is not host-served, and starting it runs no entry. */
-#define NID_PSMF_PLAYER_CREATE 0x235d8787u
 static void test_module_identity_is_its_export_table(void) {
     const char *path = HLE_BUILD_ROOT "/hle_prx_identity_fixture.bin";
     const uint32_t base = 0x30000000u;

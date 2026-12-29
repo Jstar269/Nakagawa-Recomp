@@ -330,6 +330,13 @@ typedef enum {
     MODULE_LIBRARY_STRONG
 } ModuleLibraryKind;
 
+/* Keep the old host_served values in saved module records. */
+typedef enum {
+    MODULE_EXPORTS_OTHER = 0,
+    MODULE_EXPORTS_HOST = 1,
+    MODULE_EXPORTS_MEDIA
+} ModuleExports;
+
 typedef struct {
     uint32_t uid;
     char path[256];
@@ -347,12 +354,11 @@ typedef struct {
     int in_use;
     /* A guest-placed module: laid out by the guest allocator when the game loaded it
      * and bound to its position-independent translation (`code`, NULL when the module
-     * is optional and absent, so host HLE serves it). `host_served` records that host HLE
-     * implements one of its named exports. `gp` is the module's own $gp, which its entry
+     * is optional and absent, so host HLE serves it). `gp` is the module's own $gp, which its entry
      * points run with, as the kernel starts a module; a module the manifest places at a
      * fixed address has it too, or 0 when its module info records none. */
     int runtime_placed;
-    int host_served;
+    ModuleExports exports;
     uint32_t gp;
     const SrModuleCode *code;
     /* `library_passed_over`: the last start left the weak library to the instance of this module
