@@ -411,12 +411,13 @@ def ownership_parity(ir: dict, report: dict) -> list[dict]:
     """Differences between the IR's ownership and the report it came from (empty = parity)."""
     _require_report(report)
     findings = []
-    expected = {(r["start"], r["classification"]) for r in report["emitted_ownership_map"]["regions"]
+    expected = {(r["start"], r["classification"]): r["owners"]
+                for r in report["emitted_ownership_map"]["regions"]
                 if r.get("classification") in _FUNCTION_CLASSES}
     observed = {(f["entry"], f["kind"]) for f in ir["functions"]}
-    for entry, kind in sorted(expected - observed):
+    for entry, kind in sorted(expected.keys() - observed):
         findings.append({"code": "function-missing", "address": entry, "kind": kind})
-    for entry, kind in sorted(observed - expected):
+    for entry, kind in sorted(observed - expected.keys()):
         findings.append({"code": "function-extra", "address": entry, "kind": kind})
     report_owners = {row["address"]: sorted(row.get("owners") or ()) for row in report["instructions"]}
     block_owners: dict[Any, Any] = {}
@@ -440,9 +441,18 @@ def ownership_parity(ir: dict, report: dict) -> list[dict]:
     rep_cont = sorted((c["source"], c["target"], c["owner"]) for c in report["continuation_edges"])
     if ir_cont != rep_cont:
         findings.append({"code": "continuations", "address": None})
+    by_owner: dict[int, list[tuple[int, int]]] = {}
+    for source, target, owner in rep_cont:
+        by_owner.setdefault(owner, []).append((source, target))
     for function in ir["functions"]:
-        if set(function["blocks"]) != owner_blocks.get(function["entry"], set()):
-            findings.append({"code": "function-blocks", "address": function["entry"]})
+        entry = function["entry"]
+        key = (entry, function["kind"])
+        if key in expected and [function.get("owner")] != expected[key]:
+            findings.append({"code": "function-owner", "address": entry})
+        if set(function["blocks"]) != owner_blocks.get(entry, set()):
+            findings.append({"code": "function-blocks", "address": entry})
+        if sorted((c["source"], c["target"]) for c in function["continuations"]) != by_owner.get(entry, []):
+            findings.append({"code": "function-continuations", "address": entry})
     if ir.get("source", {}).get("cfg_report_sha256") != _sha256(report):
         findings.append({"code": "source-hash", "address": None})
     return findings
@@ -593,6 +603,11 @@ def export_annotations(ir: dict, source: str = "nakagawa-analyzer") -> dict:
 # ---------------------------------------------------------------------------
 
 def explain(ir: dict, address: int, annotation_report: dict | None = None) -> list[str]:
+    if annotation_report is not None:
+        if not isinstance(annotation_report, dict) or annotation_report.get("schema") != ANNOTATION_REPORT_SCHEMA:
+            raise IRError("ANNOTATION_REPORT_SCHEMA", f"expected schema {ANNOTATION_REPORT_SCHEMA}")
+        if annotation_report.get("ir_sha256") != _sha256(ir):
+            raise IRError("ANNOTATION_IR_MISMATCH", "run annotate again for this IR")
     insns = {i["address"]: i for i in ir["instructions"]}
     functions = {f["entry"]: f for f in ir["functions"]}
     lines = [f"0x{address:08x}"]
