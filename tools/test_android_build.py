@@ -7740,7 +7740,10 @@ _APP_UPDATE_STUBS = {
             }
             public PackageManager getPackageManager() { return new PackageManager(); }
             public String getPackageName() { return "nakagawa"; }
-            public void runOnUiThread(Runnable r) { r.run(); }
+            /** A busy UI thread takes what it is given later: the probe runs it then. */
+            public static boolean busy;
+            public static Runnable waiting;
+            public void runOnUiThread(Runnable r) { if (busy) waiting = r; else r.run(); }
         }""",
     "io/github/jstar269/nakagawa/NakagawaHost": """
         class NakagawaHost { static final String TAG = "Nakagawa"; }""",
@@ -7770,12 +7773,15 @@ _APP_UPDATE_STUBS = {
                 Context.refusedPages = mode.equals("permission-one-page") ? 1
                     : mode.equals("permission-no-page") ? 2 : 0;
                 AppUpdate.answerTimeoutMillis = 200;
+                AppUpdate.pageTimeoutMillis = 200;
+                LauncherActivity.busy = mode.equals("permission-busy");
                 Method install = AppUpdate.class.getDeclaredMethods()[0];
                 for (Method method : AppUpdate.class.getDeclaredMethods()) {
                     if (method.getName().equals("install")) install = method;
                 }
                 Object result = install.getParameterCount() == 1 ? install.invoke(null, args[1])
                     : install.invoke(null, args[1], args[2]);
+                if (LauncherActivity.waiting != null) LauncherActivity.waiting.run();
                 String line = String.format("result=%d commits=%d explicit=%s abandoned=%s", result,
                     PackageInstaller.commits, PackageInstaller.explicit, PackageInstaller.abandoned);
                 if (mode.startsWith("permission") || mode.startsWith("answer-")) line += " pages=" + Context.openedPages;
@@ -7868,6 +7874,12 @@ class AndroidAppUpdateTests(unittest.TestCase):
         self.assertEqual(self._install(29, "permission-one-page"),
                          "result=1 commits=0 explicit=false abandoned=false pages=1")
         self.assertEqual(self._install(29, "permission-no-page"),
+                         "result=4 commits=0 explicit=false abandoned=false pages=0")
+
+    def test_a_permission_page_never_opens_late(self) -> None:
+        """Install gave up on a UI thread that was too busy to open the page: when the thread gets
+        to it after all, the page stays closed. The player is doing something else by then."""
+        self.assertEqual(self._install(29, "permission-busy"),
                          "result=4 commits=0 explicit=false abandoned=false pages=0")
 
     def test_a_file_that_is_not_this_app_never_reaches_android(self) -> None:

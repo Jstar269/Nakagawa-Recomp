@@ -152,7 +152,8 @@ final class AppUpdate {
     /**
      * Opens "Install unknown apps" for this app, or the list of all apps where that page is
      * missing. Android does not promise either page exists, so a refusal is caught here on the
-     * UI thread instead of stopping the app; with neither page the install is reported refused.
+     * UI thread instead of stopping the app; with neither page, or with a UI thread that does not
+     * get to it in {@link #pageTimeoutMillis}, the install is reported refused.
      */
     private static boolean openInstallPermission(LauncherActivity launcher, String self) {
         FutureTask<Boolean> open = new FutureTask<>(() -> {
@@ -174,9 +175,12 @@ final class AppUpdate {
         try {
             return open.get(pageTimeoutMillis, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
-            // The UI thread is busy; the page opens once it gets there.
-            return true;
+            // The UI thread is busy. The page must not come up later, over what the player does then.
+            open.cancel(false);
+            Log.i(NakagawaHost.TAG, "UPDATE_INSTALL_PERMISSION_PAGE_TIMEOUT");
+            return false;
         } catch (InterruptedException e) {
+            open.cancel(false);
             Thread.currentThread().interrupt();
             return false;
         } catch (ExecutionException e) {
