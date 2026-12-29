@@ -2800,6 +2800,8 @@ typedef struct {
     bool stick_missing;      /* place is REFUSED: the record says the stick is ready, but it is not there */
     PlayerSaveUnitsProblemKind problem_kind;
     char recovery_path[NK_MAX_PATH * 2]; /* the whole path of a failed swap recovery, or "" */
+    char half_restored[NK_MAX_DISC_ID_LEN]; /* the game whose restore was cut off with some of its saves
+                                               back and some not, or "" */
 } PlayerSaveUnitSummary;
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)

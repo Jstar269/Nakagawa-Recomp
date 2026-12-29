@@ -606,13 +606,17 @@ game data besides the pictures and sound, and no subfolders. It treats it as ins
 file except `PARAM.SFO` matches a file in the disc's `PSP_GAME/INSDIR` by name, size and contents.
 If the comparison fails, Nakagawa treats the folder as a save.
 A homebrew program keeps its saves among its own files, in its folder in `PSP/GAME`. Nakagawa knows those
-files from the copy it made when you added the program, so this backup and **Back up saves** hold only what
-the program wrote or changed there; when that is too big for one, the library says that the automatic backup
-failed. A save that already was in the folder when you added the program stays one of its own files, in that
-copy, until the program changes it. **Restore** puts just these files back, each in its place, and leaves the rest of the folder as it
-is, also a file that the program first changed after the backup. If the program was changed or removed after the backup, they are not restored, and the message names
-the folder; add the program again as it was, start it once, and restore then. When Nakagawa can't tell the
-files apart, because its copy is gone or another version is in the folder, the backup holds the whole folder.
+files from the copy it made when you added the program, so this backup and **Back up saves** hold what the
+program wrote or changed there; when that is too big for one, the library says that the automatic backup
+failed. A save that already was in the folder when you added the program looks like one of its own files, so
+the small ones go along: files of up to 2 MB, and 8 MB of them together, the smallest first. **Restore** puts
+each file back that is different now. One of the program's own files that is too big for the backup, and that
+the program changed after it, comes from Nakagawa's copy. A file that the program made after the backup stays.
+If the program was changed or removed after the backup, or one of its files has no place in the folder any
+more, none of its files are restored, and the message names the folder; add the program again as it was, start
+it once, and restore then. When Nakagawa can't tell the files apart, because its copy is gone or another
+version is in the folder, the backup holds the whole folder. A big file that came with the program is only in
+Nakagawa's copy, so a backup from before you removed or updated the program can't bring it back.
 A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's installed data
 when it fits beside the saves; a folder that doesn't is left out and named. **Remove from library**
 never deletes a folder on the shared stick that is left out like this, also when you chose **Delete

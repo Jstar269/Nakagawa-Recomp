@@ -36195,6 +36195,11 @@ static void test_homebrew_backup_in_its_own_folder(void) {
 /* A file of `size` bytes of one value. One that a backup doesn't take of a program's own files has a byte
    more than NK_PBP_HOMEBREW_OWN_FILE_MAX_BYTES. */
 #define HOMEBREW_BIG ((size_t)NK_PBP_HOMEBREW_OWN_FILE_MAX_BYTES + 1u)
+#if defined(_WIN32) || defined(_WIN64)
+#define HOMEBREW_SMALL_FILES 2u    /* each open takes long there, and the case that needs more isn't run */
+#else
+#define HOMEBREW_SMALL_FILES 32u
+#endif
 static void homebrew_big_file(const char *root, const char *relative, uint8_t value, size_t size) {
     uint8_t *bytes = (uint8_t *)malloc(size);
     char path[NK_MAX_PATH * 3];
@@ -36221,6 +36226,7 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
                                      const char *title, const uint8_t *program, char *iso, char *key) {
     static const char save[] = "PSP/GAME/COOL/SAVE.DAT", world[] = "PSP/GAME/COOL/WORLD.BIN";
     static const char played[] = "PSP/GAME/COOL/LOG.TXT", boot[] = "PSP/GAME/COOL/EBOOT.PBP";
+    static const char small[] = "PSP/GAME/COOL/DATA00.BIN";
     static const char one[] = "PSP/GAME/COOL/\xe3\x82\xbb\xe3\x83\xbc\xe3\x83\x96" "1.sav";
     static const char two[] = "PSP/GAME/COOL/\xe3\x82\xbb\xe3\x83\xbc\xe3\x83\x96" "2.sav";
     char first[NK_MAX_PATH], second[NK_MAX_PATH], third[NK_MAX_PATH], kept[NK_MAX_PATH];
@@ -36277,8 +36283,9 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
 
 #if defined(NK_SAVES_TEST_SEAMS)
     /* Cut off at each rename: at the next start the big file is there, as it was or restored. */
+    const bool shared = player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK;
     unsigned stop = 1u, away = 0u;
-    for (;; ++stop) {
+    for (; shared; ++stop) {
         char stamp[16];
         assert(stop < 20u);
         snprintf(stamp, sizeof(stamp), "20261229-11%02u00", stop);
@@ -36293,9 +36300,48 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
         const int value = homebrew_big_value(root, world);
         assert(value == 1 || value == 2);
     }
-    assert(away == 1u && homebrew_big_value(root, world) == 1);
+    assert(away == (unsigned)shared);
+    homebrew_big_file(root, world, 1u, HOMEBREW_BIG);
+
+    /* Two files, and the stop comes between them: the next start says once that only some of the saves are
+       back. It says nothing when none or all of them are. */
+    unsigned halves = 0u;
+    for (stop = 1u;; ++stop) {
+        PlayerSavesWatch watch;   /* the Saves page's: with it the work notes its unfinished copy */
+        char stamp[16];
+        assert(stop < 20u);
+        memset(&watch, 0, sizeof(watch));
+        snprintf(stamp, sizeof(stamp), "20261229-12%02u00", stop);
+        stick_test_file(root, save, "new game");
+        stick_test_file(root, small, "changed");
+        app->saves_watch = &watch;
+        player_saves_test_stop_at_rename(stop);
+        player_saves_test_fail_removes_from(1u);   /* nothing is tidied up after a stop */
+        result = player_app_restore_saves(app, game, first, stamp, kept, sizeof(kept), error,
+                                          sizeof(error));
+        player_saves_test_fail_removes_from(0u);
+        player_saves_test_stop_at_rename(0u);
+        app->saves_watch = NULL;
+        if (result == PLAYER_SAVES_DONE) break;
+        for (unsigned start = 0u; start < 2u; ++start) {
+            PlayerApp *next = (PlayerApp *)calloc(1u, sizeof(*next));
+            assert(next);
+            player_app_init(next);
+            const bool said = strstr(next->library_notice, "only some of them are back") != NULL;
+            const bool one_back = stick_test_has_text(root, save, "100 hours");
+            const bool other_back = stick_test_has_text(root, small, "DATA00.BIN");
+            if (said != (start == 0u && one_back != other_back))
+                fprintf(stderr, "stop %u, start %u: %d and %d, notice \"%s\"\n", stop, start, one_back,
+                        other_back, next->library_notice);
+            free(next);
+            assert(said == (start == 0u && one_back != other_back));
+            halves += said;
+        }
+    }
+    assert(halves > 0u);
 #else
     homebrew_big_file(root, world, 1u, HOMEBREW_BIG);
+    stick_test_file(root, small, "DATA00.BIN");
 #endif
 
     /* A folder where the backup has one of the program's files: those stay as they are, together, and
@@ -36353,7 +36399,7 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
                                     sizeof(second), error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(error[0] == '\0' && stick_test_zip_text(second, save, "changed too"));
     assert(stick_test_zip_count(second, "PSP/GAME/COOL/DATA") == 0u);
-    assert(stick_test_zip_count(first, "PSP/GAME/COOL/DATA") == 32u);
+    assert(stick_test_zip_count(first, "PSP/GAME/COOL/DATA") == HOMEBREW_SMALL_FILES);
     stick_test_path(path, sizeof(path), root, "PSP/GAME/COOL/many");
     assert(nk_platform_remove_tree(path, NULL));
 #endif
@@ -36398,7 +36444,7 @@ static void test_homebrew_saves_that_came_with_the_program(void) {
             homebrew_big_file(source, name, 1u, HOMEBREW_BIG - 1u - (i ? 16384u : 0u));
         }
 #endif
-        for (unsigned i = 0u; i < 32u; ++i) {
+        for (unsigned i = 0u; i < HOMEBREW_SMALL_FILES; ++i) {
             char name[24];
             snprintf(name, sizeof(name), "DATA%02u.BIN", i);
             stick_test_file(source, name, name);

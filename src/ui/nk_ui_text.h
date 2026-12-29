@@ -1980,6 +1980,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_STOPPED_COUNT_FORMAT "Saves restored: %lu of %lu."
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_STOPPED_KEPT_FORMAT "What it replaced is in %s/%s: %s."
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_STOPPED_BACKUP_FORMAT "The newest backup also has %s."
+#define NK_UI_EN_ADAPTER_SAVES_RESTORE_CUT_OFF_FORMAT "Restoring the saves of %s was interrupted, so only some of them are back. Open the game's Saves page and restore the backup again."
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_NOT_RECORDED "Nakagawa couldn't record that these saves belong to this game, so this page may not list all of them."
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_PROGRAM_FORMAT "Not restored, because the program was changed or removed after this backup: %s."
 #define NK_UI_EN_ADAPTER_SAVES_RESTORE_OTHERS_FORMAT "Restored, but this page does not list them, because another game in your library uses their names: %s."

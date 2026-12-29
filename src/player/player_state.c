@@ -210,6 +210,7 @@ void player_app_note_library_load(PlayerApp *app, NkResult load_result) {
 }
 
 static bool player_saves_recover(char *error, size_t error_size);
+static void player_app_recover_saves(PlayerApp *app);
 static void player_rebuild_queue_await_games(PlayerApp *app);
 static void player_app_finish_removal(PlayerApp *app);
 static void player_rebuild_queue_images_are_back(PlayerApp *app);
@@ -336,7 +337,7 @@ void player_app_init(PlayerApp *app) {
         }
     }
 
-    (void)player_saves_recover(NULL, 0u);
+    player_app_recover_saves(app);
     player_app_finish_removal(app);
     player_factory_reset_note_left(app);
     /* Old folders an older Nakagawa saved to after the move are looked for once the window
@@ -21599,6 +21600,9 @@ static void player_work_note_folder(PlayerApp *app, const char *folder, const ch
 static void player_work_forget(PlayerApp *app) {
     PlayerSavesWatch *watch = app ? app->saves_watch : NULL;
     char record[NK_MAX_PATH + 64];
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_saves_stopped) return;
+#endif
     if (!watch || !watch->noted) return;
     watch->noted = false;
     if (player_work_path(watch->root, "", record, sizeof(record)) && nk_remove_utf8(record) == 0)
@@ -21649,10 +21653,34 @@ static bool player_work_named(const char *root, char *line, char *out, size_t si
     return false;
 }
 
+/* The game whose restore, stopped with its copy at `staging`, had put some of the saves back and not the
+   rest: files are left in the copy, and there are ones that it replaced. "" for any other. */
+static void player_work_half_restored(const char *root, const char *staging, char *disc_id, size_t size) {
+    static const char restore[] = "-restore-";
+    const char *name = staging + strlen(staging);
+    uint64_t left = 0u, replaced = 0u;
+    while (name > staging && !nk_platform_is_path_separator(name[-1])) --name;
+    const char *at = strstr(name, restore);
+    disc_id[0] = '\0';
+    if (name[0] != '.' || !at || (size_t)(at - name) > size) return;
+    const int length = (int)(at - name) - 1;
+    (void)player_app_measure_saves(staging, &left);
+    for (int own = 0; left > 0u && own < 2 && replaced == 0u; ++own) {
+        char kept[NK_MAX_PATH], folder[NK_MAX_PATH * 2];
+        const int n = own
+            ? snprintf(kept, sizeof(kept), "%.*s" PLAYER_SET_ASIDE "%s", length, name + 1,
+                       at + sizeof(restore) - 1u)
+            : snprintf(kept, sizeof(kept), "%s/%s", NK_MEMSTICK_KEPT_COPIES_NAME, name + 1);
+        if (n > 0 && (size_t)n < sizeof(kept) && player_stick_join(root, kept, folder, sizeof(folder)))
+            (void)player_app_measure_saves(folder, &replaced);
+    }
+    if (replaced > 0u) snprintf(disc_id, size, "%.*s", length, name + 1);
+}
+
 /* Under the stick's lock, with no swap open, which is when every save is in its place: removes the
    unfinished copy a stopped work left. A record that is cut short or names anything else removes
    nothing and is put aside, so that no later start reads it. */
-static void player_work_recover_locked(const char *root) {
+static void player_work_recover_locked(const char *root, PlayerSaveUnitSummary *summary) {
     char record[NK_MAX_PATH + 64], aside[NK_MAX_PATH + 64], path[NK_MAX_PATH * 2];
     /* One that never got its name: its work had made nothing yet. */
     if (player_work_path(root, PLAYER_WORK_NEW, record, sizeof(record)) &&
@@ -21694,6 +21722,8 @@ static void player_work_recover_locked(const char *root) {
     if (ok && kind != NK_ENTRY_MISSING) {
         ok = kind == (file ? NK_ENTRY_FILE : NK_ENTRY_DIRECTORY);
         if (ok) {
+            if (summary && !file)
+                player_work_half_restored(root, path, summary->half_restored, sizeof(summary->half_restored));
             const bool gone = file ? nk_remove_utf8(path) == 0 : nk_platform_remove_tree(path, NULL);
             fprintf(stderr, "[PLAYER] An unfinished copy of saves %s: %s\n",
                     gone ? "was removed" : "could not be removed yet", path);
@@ -21733,7 +21763,7 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
     player_swap_clear(marker, PLAYER_SWAP_NEW);
     player_swap_clear(marker, PLAYER_SWAP_ENDED);
     if (nk_platform_path_missing(marker)) {
-        player_work_recover_locked(root);
+        player_work_recover_locked(root, summary);
         return true;
     }
     record = player_swap_read(marker, &damaged);
@@ -21746,7 +21776,7 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
         }
         free(record);
         player_swap_finish(marker);
-        if (nk_platform_path_missing(marker)) player_work_recover_locked(root);
+        if (nk_platform_path_missing(marker)) player_work_recover_locked(root, summary);
         return true;
     }
     bool shared = strncmp(record, NK_MEMSTICK_KEPT_COPIES_NAME "/",
@@ -21777,7 +21807,7 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
         !player_saves_sync_dir(parent)) goto failed;
     free(record);
     player_swap_finish(marker);
-    if (nk_platform_path_missing(marker)) player_work_recover_locked(root);
+    if (nk_platform_path_missing(marker)) player_work_recover_locked(root, summary);
     return true;
 failed:
     free(record);
@@ -21927,6 +21957,24 @@ static bool player_saves_recover_detail(char *error, size_t error_size, const ch
 
 static bool player_saves_recover(char *error, size_t error_size) {
     return player_saves_recover_detail(error, error_size, NULL, NULL);
+}
+
+/* At the start: what a stop left is put right, and the library says once which game has only some of
+   the saves of a restore. */
+static void player_app_recover_saves(PlayerApp *app) {
+    PlayerSaveUnitSummary *found = (PlayerSaveUnitSummary *)calloc(1u, sizeof(*found));
+    (void)player_saves_recover_detail(NULL, 0u, NULL, found);
+    if (found && found->half_restored[0]) {
+        const int game = player_app_find_game_by_disc_id(app, found->half_restored);
+        const char *name = game >= 0 && app->games[game].title_name[0] ? app->games[game].title_name
+                                                                       : found->half_restored;
+        if (!app->library_notice[0])
+            snprintf(app->library_notice, sizeof(app->library_notice),
+                     NK_UI_STR(ADAPTER_SAVES_RESTORE_CUT_OFF_FORMAT), name);
+        player_dev_log_add(app, "saves", "%s: a restore was cut off with some of the saves back",
+                           found->half_restored);
+    }
+    free(found);
 }
 
 /* Whether the backup a line of the record names is there: this title's own from before a removal,
@@ -24579,6 +24627,7 @@ static bool player_restore_stage_program(PlayerApp *app, const GameRecord *game,
                                           program->version, unit->path + unit->folder + 1u, from, error,
                                           error_size)) return false;
         } else if (player_files_same(from, to)) {
+            (void)nk_remove_utf8(from);   /* what is left in the copy is still to go */
             unit->write = false;
             --*to_write;
         }
@@ -25166,7 +25215,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     } else if (!touched) {
         player_saves_refused(app, staging, NULL, safety);
     } else {
-        (void)nk_platform_remove_tree(staging, NULL);
+        (void)player_saves_remove_tree(staging);
         player_work_end(app, staging);
     }
     if (kept && kept_size && moved_any) snprintf(kept, kept_size, "%s", kept_dir);
