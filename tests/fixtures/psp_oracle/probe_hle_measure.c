@@ -11027,7 +11027,8 @@ static int hle_run(void)
 static int feed_put(const char *id, int ready, uint32_t ask, uint32_t end)
 {
     uint32_t out[7] = {ask}, rc = MV_NOT_CALLED;
-    if (ready && !s_mv_blocked) {
+    ready = ready && !s_mv_blocked;
+    if (ready) {
         out[1] = yc_do(id, yc_available, 0, 0, 0);
         if (out[1] > 0 && out[1] <= YC_PACKETS && ask <= out[1]) {
             s_feed_end = (1u + end) * MV_PACK;
@@ -11071,7 +11072,10 @@ static void feed_picture(const char *id, int ready, int drain)
             memset(s_yc_to, 0x5A, sizeof(s_yc_to));
             s_yc_pointer = s_yc_to;
             s_yc_value = s_yc_pictures = -1;
+            /* As in case 262, so that a cache effect can't pass for an answer. */
+            sceKernelDcacheWritebackInvalidateAll();
             out[6] = yc_do(id, drain ? yc_stop_direct : yc_decode_direct, 0, 0, 0);
+            sceKernelDcacheWritebackInvalidateAll();
             if (drain) rc = out[6];
             if (!s_mv_blocked) {
                 out[7] = (uint32_t)(drain ? s_yc_value : s_yc_pictures);
@@ -11115,7 +11119,8 @@ static void feed_case(const FeedCase *c)
        in more. In early, ask once past picture three before putting zero with room. */
     for (unsigned i = 0; i < MV_PICTURES + 2u; i++) {
         if (c->next && i == (c->known ? 4u : 2u)) {
-            ready = feed_put(c->next, ready, c->refill, c->give + c->refill);
+            /* A refused second put is an answer too: the getters after it show what is left. */
+            (void)feed_put(c->next, ready, c->refill, c->give + c->refill);
         }
         feed_picture(c->get[i], ready, 0);
     }

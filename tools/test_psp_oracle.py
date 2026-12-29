@@ -4648,10 +4648,18 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(section.count("ok[0] || ok[2] || ok[3]);"), 2)
         self.assertNotIn("ok[1], ok[0]);", section)
 
-    @unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "needs cc and FFmpeg")
-    def test_vcodec_streams_decode(self) -> None:
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_vcodec_streams_are_the_bytes_case_262_decoded(self) -> None:
         # ITU-T H.264 sections 7, 9 and Annex B. Case 262, boot 416 in HARDWARE_ORACLE.md
         # decoded the reference pictures through sceMpeg. This checks the actual case 160 bytes.
+        units = self._vcodec_units()
+        self.assertEqual(len(units), 12)
+        self.assertEqual(len(units[6]), 0x6A6)
+        for unit in units:
+            self.assertEqual((unit.count(b"\0\0\0\1\x27\x4d\x40\x15"), unit.count(b"\0\0\0\1\x28")), (1, 1))
+
+    def _vcodec_units(self) -> list[bytes]:
+        """Three access units each of the grey, one-slice, 480 and 464 pixel streams."""
         fixture = self.root / "tests" / "fixtures" / "psp_oracle"
         probe = (fixture / "probe.c").read_text(encoding="utf-8")
         movie = (fixture / "probe_hle_measure.c").read_text(encoding="utf-8")
@@ -4672,7 +4680,8 @@ int main(void) {
             if (!n || n > 2048 || vcw_build_au(reference, n - 1, k, mode == 3 ? 29 : 30, 17, mode < 2 ? mode : 3))
                 return 1;
             if (mode == 2 && (n != mv_access_unit(reference, k) || memcmp(au, reference, n))) return 2;
-            if (fwrite(au, 1, n, stdout) != n) return 3;
+            for (unsigned i = 0; i < n; i++) printf("%02x", au[i]);
+            puts("");
         }
     }
     return 0;
@@ -4682,14 +4691,14 @@ int main(void) {
                             "-x", "c", "-", "-o", str(program)], input=source.encode(), check=True)
             result = subprocess.run([str(program)], stdout=subprocess.PIPE, timeout=10, check=False)
             self.assertEqual(result.returncode, 0, {1: "access unit size or short buffer",
-                                                    2: "different bytes from case 262", 3: "output failed"}.get(result.returncode))
-        units = result.stdout.split(b"\0\0\0\1\x09")
-        self.assertEqual(len(units), 13)
-        self.assertEqual(len(units[7]) + 5, 0x6A6)
+                                                    2: "different bytes from case 262"}.get(result.returncode))
+        return [bytes.fromhex(line) for line in result.stdout.decode("ascii").split()]
+
+    @unittest.skipUnless(shutil.which("cc") and shutil.which("ffmpeg"), "needs cc and FFmpeg")
+    def test_vcodec_streams_decode(self) -> None:
+        units = self._vcodec_units()
         for mode, width in enumerate((480, 480, 480, 464)):
-            stream = b"\0\0\0\1\x09".join([b"", *units[1 + mode * 3:4 + mode * 3]])
-            self.assertEqual(stream.count(b"\0\0\0\1\x27\x4d\x40\x15"), 3)
-            self.assertEqual(stream.count(b"\0\0\0\1\x28"), 3)
+            stream = b"".join(units[mode * 3:mode * 3 + 3])
             frames = subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-err_detect", "explode", "-f", "h264",
                                      "-i", "-", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"],
                                     input=stream, stdout=subprocess.PIPE, timeout=15, check=True).stdout
@@ -4698,6 +4707,53 @@ int main(void) {
             self.assertEqual(frames[::size], bytes([40, 41, 42]) if mode else bytes([128] * 3))
             if mode >= 2:
                 self.assertEqual(frames[96 * width + 96::size], bytes([40, 41, 42]))
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_vcodec_bands_are_read_only_where_a_picture_is(self) -> None:
+        """A 464-pixel picture has no last 16 pixels in four of its eight bands, and a refused decode has no bands."""
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        source = probe[probe.index("static int vcw_readable("):probe.index("/* The first picture, saved before another decode")]
+        start, end = (source.index(name) for name in ("static const volatile unsigned char *vcw_band_ptr(",
+                                                      "static uint32_t vcw_band_bytes("))
+        source = """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define VCW_MAX_OUT 48
+#define VCW_Y_BAND_BYTES 32640u
+#define VCW_C_BAND_BYTES 16320u
+static unsigned char s_band[VCW_Y_BAND_BYTES];
+static uint32_t s_vcw_ctx[1], s_vcw_b2[1], s_vcw_b3[1], s_vcw_sei[1], s_vcw_yuv[8];
+static uint32_t vcw_fnv(const volatile unsigned char *p, uint32_t n) { (void)p; return n; }
+static void vcw_step_record(int e, const char *id, int ran, int rc, uint32_t us, const uint32_t *out) {
+    (void)e; (void)id; (void)ran; (void)rc; (void)us; (void)out;
+}
+static void vcw_record(int e, const char *id, int ran, int rc, const uint32_t *out, unsigned n) {
+    (void)e; (void)ran; (void)rc; (void)n;
+    if (strstr(id, "-bands")) for (unsigned b = 0; b < 8; b++) printf("%u ", out[9 + 3 * b]);
+}
+static int s_reads;
+static const volatile unsigned char *vcw_band_ptr(uint32_t addr) { (void)addr; s_reads++; return s_band; }
+""" + source[:start] + source[end:] + """
+int main(void) {
+    static const int runs[4][3] = {{30, 1, 0}, {29, 1, 0}, {30, 1, -1}, {30, 0, 0}};
+    for (unsigned b = 0; b < 8; b++) s_vcw_yuv[b] = 0x44000000u + b * 0x8000u;
+    for (unsigned i = 0; i < 4; i++) {
+        s_reads = 0;
+        vcw_au_records(0, "x", (uint32_t)runs[i][0], 0, runs[i][1], runs[i][2], 0);
+        printf("reads %d\\n", s_reads);
+    }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp, "bands")
+            subprocess.run(["cc", "-std=c11", "-x", "c", "-", "-o", str(program)], input=source.encode(), check=True)
+            rows = subprocess.check_output([str(program)], timeout=10).decode("ascii").splitlines()
+        self.assertEqual(rows, [
+            "32640 32640 32640 32640 16320 16320 16320 16320 reads 8",
+            "32640 30464 32640 30464 16320 16320 15232 15232 reads 8",
+            "0 0 0 0 0 0 0 0 reads 0", "0 0 0 0 0 0 0 0 reads 0"])
 
     def test_vcodec_csc_geometry_fail_record_keeps_raw_dimensions_without_a_return_value(self) -> None:
         meta = META.format(source="psp", model="synthetic", firmware="test",
@@ -19611,63 +19667,193 @@ class HleMovieProbeTests(unittest.TestCase):
         self.assertNotRegex(run.split('"yc-m3-decode-1"')[1], r"yc_(?:stop|convert|decode)\(")
         self.assertNotIn("sceIo", self.ycbcr)
 
-    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
-    def test_feed_plan_and_callback(self) -> None:
-        # Run the real case table and callback with one request per put. The four packs
-        # follow case 262 (PSP-3000 boot 416), including its private stream 2 size table.
-        source = """
+    #: What case 263 needs of a PSP. The library holds packs, gives one picture per pack and can refuse a put of
+    #: nothing, refuse its ring, or not come back from a call. Nothing may call it after that.
+    FEED_LIBRARY = r"""
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define HLE_CASE_MPEG_FEED 263
 #define PSP_ORACLE_CASE 263
-"""
-        source += self.probe[self.probe.index("/* PP_MOVIE_BEGIN"):self.probe.index("/* PP_MOVIE_END")]
-        source += "static uint32_t s_feed_calls, s_feed_requests, s_feed_end, s_yc_cursor;\n"
-        source += self.probe[self.probe.index("static int yc_ring_callback"):self.probe.index("static uint32_t yc_init(")]
-        source += r"""
-static int s_yc_ready = 5;
-static void yc_open(const char *id, unsigned known) {
-    s_yc_cursor = MV_PACK;
-    printf("%s %u\n", id, known);
+#define __asm__(...)
+typedef int SceUID;
+typedef unsigned SceSize, SceUInt;
+enum { PSP_AV_MODULE_AVCODEC, PSP_AV_MODULE_MPEGBASE };
+static const char *s_mode, *s_step = "";
+static int s_hung, s_held, s_pictures;
+static int (*s_entry)(SceSize, void *);
+static int (*s_feed)(void *, int, void *);
+static const uint32_t s_linked[2] = {2u << 26, 0};
+static int mode(const char *name) { return !strcmp(s_mode, name); }
+static void hle_step(const char *id) { s_step = id; }
+static void hle_record(const char *id, const char *status, uint32_t rc, const uint32_t *out, uint32_t count) {
+    printf("%s %s %x", id, status, rc);
+    while (count--) printf(" %x", *out++);
+    puts("");
 }
-static int feed_put(const char *id, int ready, unsigned ask, unsigned end) {
-    uint8_t data[5 * MV_PACK];
-    s_feed_end = (end + 1) * MV_PACK;
-    int got = ask ? yc_ring_callback(data, ask, NULL) : 0;
-    printf("%s %u %d %u\n", id, ask, got, s_yc_cursor / MV_PACK - 1);
-    return ready;
+static SceUID sceKernelCreateThread(const char *name, int (*entry)(SceSize, void *), int priority, int stack,
+                                    int attributes, void *option) {
+    (void)name; (void)priority; (void)stack; (void)attributes; (void)option;
+    s_entry = entry;
+    return 1;
 }
-static void feed_picture(const char *id, int ready, int drain) { printf("%s %d %d\n", id, ready, drain); }
-static void yc_close(const char *id) { puts(id); }
-"""
-        self.assertTrue("static int feed_put(" in self.probe, "missing short put case")
-        section = self.probe.split("static int feed_put(")[1].split("#endif /* HLE_CASE_MPEG_FEED */")[0]
-        source += section[section.index("typedef struct"):section.index("static int hle_run")]
-        source += """
-int main(void) {
-    mv_build_movie();
-    if (s_mv_movie_bytes != 5 * MV_PACK) return 1;
-    fwrite(s_mv_movie, 1, s_mv_movie_bytes, stdout);
-    for (unsigned i = 0; i < 5; i++) feed_case(&k_feed_cases[i]);
+static int sceKernelStartThread(SceUID id, SceSize size, void *args) {
+    (void)id;
+    s_hung = s_hung || !strcmp(s_step, s_mode);
+    return s_hung ? 0 : s_entry(size, args);
+}
+static int sceKernelWaitThreadEnd(SceUID id, SceUInt *timeout) { (void)id; (void)timeout; return 0; }
+static int sceKernelDeleteThread(SceUID id) { (void)id; return 0; }
+static int sceKernelTerminateDeleteThread(SceUID id) { (void)id; puts("terminated"); return 0; }
+static void sceKernelDcacheWritebackInvalidateAll(void) { puts("flush"); }
+static uint32_t library(void) { if (s_hung) exit(9); return 0; }
+static int sceUtilityLoadAvModule(int id) { (void)id; return (int)library(); }
+static int sceUtilityUnloadAvModule(int id) { (void)id; return (int)library(); }
+uint32_t nkMpegInit(void) { return library(); }
+uint32_t nkMpegFinish(void) { return library(); }
+uint32_t nkMpegRingbufferQueryMemSize(int packets) { (void)packets; return library() + 64; }
+uint32_t nkMpegQueryMemSize(int mode) { (void)mode; return library() + 64; }
+uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size, void *callback, void *arg) {
+    (void)ring; (void)packets; (void)data; (void)size; (void)arg;
+    s_feed = (int (*)(void *, int, void *))callback;
+    s_held = 0;
+    return mode("no ring") ? 0x80610001u : library();
+}
+uint32_t nkMpegRingbufferDestruct(void *ring) { (void)ring; return library(); }
+uint32_t nkMpegCreate(void **mpeg, void *data, int size, void *ring, int width, int mode, int top) {
+    (void)mpeg; (void)data; (void)size; (void)ring; (void)width; (void)mode; (void)top;
+    return library();
+}
+uint32_t nkMpegDelete(void **mpeg) { (void)mpeg; return library(); }
+uint32_t nkMpegRingbufferAvailableSize(void *ring) { (void)ring; return library() + 32u - (uint32_t)s_held; }
+uint32_t nkMpegRingbufferPut(void *ring, int packets, int available) {
+    static uint8_t data[32 * 2048];
+    (void)ring;
+    (void)library();
+    printf("put %d %d\n", packets, available);
+    if (!packets) return mode("refuse") ? 0x80610001u : 0;
+    const int got = s_feed(data, packets, NULL);
+    s_held += got;
+    return (uint32_t)got;
+}
+uint32_t nkMpegQueryStreamOffset(void **mpeg, void *header, int *offset) {
+    (void)mpeg; (void)header;
+    *offset = 2048;
+    return library();
+}
+uint32_t nkMpegQueryStreamSize(void *header, int *size) { (void)header; *size = 4 * 2048; return library(); }
+void *nkMpegRegistStream(void **mpeg, int type, int number) { (void)type; (void)number; (void)library(); return mpeg; }
+uint32_t nkMpegUnRegistStream(void **mpeg, void *stream) { (void)mpeg; (void)stream; return library(); }
+void *nkMpegMallocAvcEsBuf(void **mpeg) { (void)library(); return mpeg; }
+uint32_t nkMpegFreeAvcEsBuf(void **mpeg, void *buffer) { (void)mpeg; (void)buffer; return library(); }
+uint32_t nkMpegInitAu(void **mpeg, void *buffer, uint32_t *au) { (void)mpeg; (void)buffer; (void)au; return library(); }
+uint32_t nkMpegAvcDecodeMode(void **mpeg, const int *mode) { (void)mpeg; (void)mode; return library(); }
+uint32_t nkMpegGetAvcAu(void **mpeg, void *stream, uint32_t *au, int *attribute) {
+    (void)mpeg; (void)stream; (void)au; (void)attribute; (void)library();
+    if (!s_held) return 0x80618001u;
+    s_held--;
+    return 0;
+}
+static uint32_t picture(void **buffer, int *count) {
+    uint32_t *to = *buffer;
+    puts("picture");
+    to[0] = 0xff000000u | (uint32_t)++s_pictures;
+    *count = 1;
+    return library();
+}
+uint32_t nkMpegAvcDecode(void **mpeg, uint32_t *au, int width, void **buffer, int *pictures) {
+    (void)mpeg; (void)au; (void)width;
+    return picture(buffer, pictures);
+}
+uint32_t nkMpegAvcDecodeStop(void **mpeg, int width, void **buffer, int *status) {
+    (void)mpeg; (void)width;
+    return picture(buffer, status);
 }
 """
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_feed_rows_against_a_library_that_answers_refuses_or_hangs(self) -> None:
+        """The section of case 263 as it stands, run on this computer.
+
+        Failing before: after a call that hung, puts that were never made were TIMEOUT too, and a refused put of
+        nothing left out the getters that the empty and early inputs are for."""
+        section = self.probe[self.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || "):
+                             self.probe.index("#endif /* direct decode cases */")] + "#endif\n"
+        section = re.sub(r"#include <psputility_\w+\.h>\n", "", section)
+        self.assertEqual(section.count("(const void *)nkMpegInit"), 4)
+        source = self.FEED_LIBRARY + section.replace("(const void *)nkMpegInit", "(const void *)s_linked") + """
+int main(int argc, char **argv) {
+    s_mode = argc > 1 ? argv[1] : "";
+    printf("run %d\\n", hle_run());
+    if (!*s_mode) for (uint32_t i = 0; i < s_mv_movie_bytes; i++) printf("%02x", s_mv_movie[i]);
+    return 0;
+}
+"""
+        cases = CAMPAIGN_PROBE_CASES["hle-mpeg-feed"][0].semantic_cases
         with tempfile.TemporaryDirectory() as tmp:
             program = Path(tmp, "feed")
             subprocess.run(["cc", "-std=c11", "-x", "c", "-", "-o", str(program)], input=source.encode(), check=True)
-            data = subprocess.check_output([str(program)], timeout=10)
-        self._check_group([data[i * 2048:(i + 1) * 2048] for i in range(1, 5)], 90000, 4)
-        rows = data[5 * 2048:].decode().splitlines()
-        self.assertEqual(tuple(line.split()[0] for line in rows), CAMPAIGN_PROBE_CASES["hle-mpeg-feed"][0].semantic_cases[3:-2])
-        self.assertEqual([r for r in rows if "-put" in r or "-next" in r], [
-            "mf-dry-put 4 2 2", "mf-more-put 4 2 2", "mf-more-next 2 2 4", "mf-empty-put 2 2 2",
-            "mf-empty-next 0 0 2", "mf-early-put 3 3 3", "mf-early-next 0 0 3", "mf-whole-put 5 4 4"])
-        self.assertEqual([r for r in rows if "-open 1" in r], ["mf-early-open 1"])
-        self.assertEqual(sum(r.endswith("-drain 1 1") for r in rows), 5)
-        self.assertIn("drain || rc == 0u", section)
-        self.assertIn("drain ? yc_stop_direct : yc_decode_direct", section)
-        self.assertNotRegex(section, r"sceIo|sceKernelDelay|ms0:|flash[0-9]:")
-        self.assertNotIn("nkMpeg", section.replace("nkMpegInit,", ""))
+
+            def run(mode: str) -> tuple[list[str], dict[str, tuple[str, str, list[str]]]]:
+                done = subprocess.run([str(program), mode], stdout=subprocess.PIPE, timeout=60, check=False)
+                self.assertEqual(done.returncode, 0, "the library was called after a call that hung")
+                lines = done.stdout.decode("ascii").splitlines()
+                rows = [line.split() for line in lines if line.startswith("mf-")]
+                self.assertEqual(tuple(row[0] for row in rows), cases)
+                return lines, {row[0]: (row[1], row[2], row[3:]) for row in rows}
+
+            lines, rows = run("")
+            movie = bytes.fromhex(lines[-1])
+            self.assertEqual(len(movie), 5 * 2048)
+            self._check_group([movie[i * 2048:(i + 1) * 2048] for i in range(1, 5)], 90000, 4)
+            self.assertEqual({row[0] for row in rows.values()}, {"PASS"})
+            self.assertIn("run 1", lines)
+            # Asked, room, calls, requests, supplied, packs so far, room after.
+            self.assertEqual({name: row[1:] for name, row in rows.items() if name.endswith(("-put", "-next"))}, {
+                "mf-dry-put": ("2", "4 20 1 4 2 2 1e".split()), "mf-more-put": ("2", "4 20 1 4 2 2 1e".split()),
+                "mf-more-next": ("2", "2 20 1 2 2 4 1e".split()), "mf-empty-put": ("2", "2 20 1 2 2 2 1e".split()),
+                "mf-empty-next": ("0", "0 20 0 0 0 2 20".split()), "mf-early-put": ("3", "3 20 1 3 3 3 1d".split()),
+                "mf-early-next": ("0", "0 20 0 0 0 3 20".split()), "mf-whole-put": ("4", "5 20 1 5 4 4 1c".split())})
+            self.assertEqual([line for line in lines if line.startswith("put ")],
+                             [f"put {asked} 32" for asked in (4, 4, 2, 2, 0, 3, 0, 5)])
+            # Each picture with its first pixel, and the caches written back and dropped on both sides of the call.
+            drawn = [row[2][8] for row in rows.values() if len(row[2]) == 11 and row[2][8] != "0"]
+            self.assertEqual(drawn, [f"ff0000{number:02x}" for number in range(1, 21)])
+            marks = [line for line in lines if line in ("flush", "picture")]
+            self.assertEqual(marks, ["flush"] * 2 + ["flush", "picture", "flush"] * 20)
+
+            _, rows = run("refuse")
+            self.assertEqual([name for name, row in rows.items() if row[:2] == ("PASS", "80610001")],
+                             ["mf-empty-next", "mf-early-next"])
+            self.assertEqual({row[0] for row in rows.values()}, {"PASS"})
+
+            lines, rows = run("mf-more-get1")
+            hung = cases.index("mf-more-get1")
+            self.assertEqual([rows[name][0] for name in cases],
+                             ["PASS"] * hung + ["TIMEOUT"] + ["SKIP"] * (len(cases) - hung - 1))
+            self.assertEqual(lines.count("terminated"), 1)
+            self.assertIn("run 0", lines)
+
+            lines, rows = run("no ring")
+            self.assertEqual({name for name, row in rows.items() if row[0] == "PASS"},
+                             {"mf-load", "mf-init", "mf-memory", "mf-finish", "mf-unload",
+                              *(name for name in cases if name.endswith("-open"))})
+            self.assertFalse([line for line in lines if line.startswith("put ")])
+        feed = section[section.index("static int feed_put("):]
+        self.assertNotRegex(feed, r"sceIo|sceKernelDelay|ms0:|flash[0-9]:")
+        self.assertNotIn("nkMpeg", feed.replace("nkMpegInit,", ""))
+
+    def test_the_feed_stream_refuses_a_call_that_hung(self) -> None:
+        meta = META.format(source="psp", model="synthetic", firmware="test", binary="0" * 64, commit="0" * 40)
+        record = ("NAKAGAWA_PSP_TEST schema=1 test_id=PSP-MPEG-FEED-001 case_id=mf-load status={} result=0x00000000 "
+                  "out0=0x00000000 out1=0x00000000 out2=0x00000000 out3=0x00000001\n")
+        parsed = parse_campaign_probe_output(meta + record.format("PASS"), "hle-mpeg-feed", require_complete=False)
+        self.assertEqual(parsed.results["mf-load"].status, "PASS")
+        with self.assertRaisesRegex(ProtocolError, "status 'TIMEOUT'"):
+            parse_campaign_probe_output(meta + record.format("TIMEOUT"), "hle-mpeg-feed", require_complete=False)
+        for case in ("hle-mpeg-feed", "vcodec-words"):
+            self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[case], 120)
 
     def test_no_game_module_is_named(self) -> None:
         self.assertEqual(re.findall(r"[a-z]+0:[^\"]*", self.player),
