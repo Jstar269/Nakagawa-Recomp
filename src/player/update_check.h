@@ -247,8 +247,9 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);
 
-/* False where nk_update_check with the native transport is UPDATE_PLATFORM_UNSUPPORTED
-   (Android), so the player does not offer the check there (#5840). Connects to nothing. */
+/* False where nk_update_check with the native transport is UPDATE_PLATFORM_UNSUPPORTED (a host
+   the player has no HTTPS client for), so the player does not offer the check there (#5840).
+   Connects to nothing. */
 bool nk_update_check_supported(void);
 
 typedef struct {

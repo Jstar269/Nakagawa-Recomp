@@ -7200,6 +7200,69 @@ class AndroidHttpsCancelTests(unittest.TestCase):
                 self.assertEqual(said["disconnected"], "true")
 
 
+_UPDATE_FILE_C = r"""
+#include "update_check.h"
+#include "nk_platform.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static void put(const char *path, const char *text) {
+    FILE *file = fopen(path, "wb");
+    assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+
+int main(void) {
+    static const char apk[] = "nakagawa-recomp-1.2.0-android-arm64.apk";
+    static const char newer[] = "nakagawa-recomp-1.3.0-android-arm64.apk";
+    NkUpdateArchiveIdentity identity = {
+        /* SHA-256 of "abc" */
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 3};
+    put(apk, "abc");
+    put(newer, "abc");
+    /* The page opened again finds the file it checked, and no other one. */
+    assert(nk_update_download_unchanged(apk, &identity));
+    put(apk, "abd");
+    assert(!nk_update_download_unchanged(apk, &identity));
+    put(apk, "abcd");
+    assert(!nk_update_download_unchanged(apk, &identity));
+    assert(!nk_update_download_unchanged("gone.apk", &identity));
+    assert(!nk_update_download_unchanged(apk, NULL));
+    /* The new version removes the APK it came from, and keeps one that is still to be installed. */
+    assert(nk_update_remove_installed_apks(".", "1.2.0") == 1);
+    assert(!nk_platform_file_exists(apk) && nk_platform_file_exists(newer));
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+class AndroidUpdateFileTests(unittest.TestCase):
+    def test_a_download_survives_a_new_check_and_goes_after_its_install(self) -> None:
+        """#5102: the updater as Android compiles it knows its own download again, so opening
+        Settings > Updates a second time keeps Install, and the version that was installed from
+        an APK removes it."""
+        with tempfile.TemporaryDirectory(prefix="nk-update-file-") as tmp:
+            work = Path(tmp)
+            (work / "probe.c").write_text(_UPDATE_FILE_C, encoding="utf-8")
+            core = ROOT / "src" / "core"
+            flags = ["-std=gnu11", "-D_GNU_SOURCE", "-ffunction-sections", "-fdata-sections",
+                     *(f"-I{ROOT / 'src' / part}" for part in ("core", "player", "ui", "rt")),
+                     f"-I{core / 'generated'}"]
+            subprocess.run(["cc", *flags, "-D__ANDROID__", "-Wall", "-Wextra", "-Werror", "-c",
+                            str(ROOT / "src" / "player" / "update_check.c"), "-o", str(work / "update.o")],
+                           check=True, timeout=120)
+            subprocess.run(["cc", *flags, "-w", str(work / "probe.c"), str(work / "update.o"),
+                            str(core / "nk_platform_posix.c"), str(core / "nk_shared_helpers.c"),
+                            "-Wl,--gc-sections", "-pthread", "-ldl", "-lm", "-o", str(work / "probe")],
+                           check=True, timeout=120)
+            files = work / "files"
+            files.mkdir()
+            ran = subprocess.run([str(work / "probe")], cwd=files, check=False, capture_output=True,
+                                 text=True, timeout=30)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+
+
 _RUN_LOG_C = r"""
 #include <unistd.h>
 #include <sys/syscall.h>
