@@ -175,11 +175,13 @@ class DisplayObservationTests(unittest.TestCase):
         self.assertLess(body.index("sched_vtime_refresh()"), body.index("return s_vcount"))
 
     def test_isvblank_refresh_does_not_advance_turbo_time(self):
-        body = strip_comments(function_body(SCHED, "sched_display_is_vblank"))
-        self.assertIn(
-            "vtime_refresh()",
+        for name in ("sched_display_is_vblank", "sched_display_is_vsync"):
+            self.assertRegex(strip_comments(function_body(SCHED, name)), r"^\{\s*return display_blank_after\(\d+\);\s*\}$")
+        body = strip_comments(function_body(SCHED, "display_blank_after"))
+        self.assertRegex(
             body,
-            "sceDisplayIsVblank must sample time and latch due display edges",
+            r"^\{\s*vtime_refresh\(\);",
+            "sceDisplayIsVblank and sceDisplayIsVsync must sample time and latch due display edges",
         )
         self.assertNotIn(
             "scheduler_progress_time()",

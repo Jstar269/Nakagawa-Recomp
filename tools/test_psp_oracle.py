@@ -12054,7 +12054,7 @@ class IntrCellsRuntimeContractTests(unittest.TestCase):
         self.assertIn("const uint64_t scheduled = a->deadline;", body)
         self.assertLess(body.index("const uint64_t scheduled = a->deadline;"),
                         body.index("a->deadline = SCHED_WAIT_FOREVER;"))
-        self.assertIn("a->deadline = period > UINT64_MAX - scheduled ? UINT64_MAX : scheduled + period;",
+        self.assertIn("a->deadline = a->schedule = period > UINT64_MAX - scheduled ? UINT64_MAX : scheduled + period;",
                       body)
         self.assertNotIn("s_vtime_us + period", body)
         self.assertNotIn("delivered_at", body)
