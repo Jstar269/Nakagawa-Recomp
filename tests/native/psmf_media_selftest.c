@@ -4129,6 +4129,99 @@ done:
 #endif
 }
 
+/* The direct calls after a sceMpegAvcDecodeStopYCbCr in mid-stream (flush 0), and after a sceMpegAvcDecodeFlush in
+ * the middle of a direct movie (flush 1), with the decoder that holds one picture. A picture that the stop dropped
+ * is owed to nobody: DecodeStop has none to give, and the direct decodes start at the unit after it. A flush leaves
+ * the picture that is owed, so that no later one comes a call further behind. */
+static void test_mpeg_direct_after_stop_and_flush(int flush) {
+    enum {
+        DS_DESC = 0x08360000u, DS_DATA = 0x08370000u, DS_AU = 0x08380000u, DS_PTR = 0x08390000u,
+        DS_INIT = 0x083a0000u, DS_FRAME = 0x083b0000u, DS_YC = 0x083c0000u, DS_BYTES = 64u * 64u * 4u,
+    };
+    static const uint8_t au[] = {0x00, 0x00, 0x01, 0x09, 0xf0};
+    const uint32_t decode = 0x0e3c2e9du, stop = 0x740fccd1u, decode_flush = 0x4571cc64u;
+    sr_hle_test_register_mpeg_es_handlers();
+    CHECK(sr_h264_select_backend_object(&s_hb_backend), "direct-after: the test decoder is selected");
+    MEM_W32(DS_DESC, 0u);
+    CHECK(mpeg_create(DS_DESC, DS_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "direct-after: a context");
+    Mpeg *ctx = mpeg_find(DS_DESC);
+    if (!ctx) { CHECK(0, "direct-after: the context is found"); goto done; }
+    ctx->streamWidth = ctx->streamHeight = 64u;
+    ctx->pixelMode = 3;
+    ctx->h264 = sr_h264_create();
+    ctx->h264Init = 1;
+    memset(SR_HOST(DS_AU), 0, 24u);
+#define DS_UNIT() (ctx->h264Units++, sr_h264_submit_au(ctx->h264, au, sizeof(au)) == 0)
+#define DS_DIRECT(nid, picture) (memset(SR_HOST(DS_FRAME), 0x5a, DS_BYTES), MEM_W32(DS_PTR, DS_FRAME), \
+        MEM_W32(DS_INIT, 0xdeadbeefu), \
+        ((nid) == stop ? guest_mpeg_import(stop, DS_DESC, 64u, DS_PTR, DS_INIT, 0u) \
+                       : guest_mpeg_import(decode, DS_DESC, DS_AU, 64u, DS_PTR, DS_INIT)) == 0u && \
+        MEM_R32(DS_INIT) == (uint32_t)((picture) != 0) && \
+        guest_bytes_are(DS_FRAME, DS_BYTES, (picture) ? (uint8_t)(0x11 * (picture)) : 0x5au))
+    if (flush) {
+        CHECK(DS_UNIT() && DS_DIRECT(decode, 0) && DS_UNIT() && DS_DIRECT(decode, 1),
+              "direct-after flush: two decodes give the first picture");
+        for (int i = 2; i < 4; i++)
+            CHECK(guest_mpeg_import(decode_flush, DS_DESC, 0u, 0u, 0u, 0u) == 0u && DS_UNIT() && DS_DIRECT(decode, i),
+                  "direct-after flush: the next decode gives the picture that is owed, however many flushes there were");
+    } else {
+        CHECK(guest_mpeg_import(NID_INIT_YCBCR, DS_DESC, 1u, 64u, 64u, DS_YC) == 0u, "direct-after stop: a YCbCr buffer");
+        for (int i = 0; i < 2; i++) {
+            MEM_W32(DS_PTR, DS_YC);
+            CHECK(DS_UNIT() && guest_mpeg_import(NID_DECODE_YCBCR, DS_DESC, DS_AU, DS_PTR, DS_INIT, 0u) == 0u &&
+                      MEM_R32(DS_INIT) == (uint32_t)i, "direct-after stop: two YCbCr decodes give the first picture");
+        }
+        CHECK(guest_mpeg_import(NID_STOP_YCBCR, DS_DESC, DS_PTR, DS_INIT, 0u, 0u) == 0u && MEM_R32(DS_INIT) == 0u &&
+                  ctx->ycbcrStale == 1, "direct-after stop: the picture that the decoder holds is dropped");
+        MEM_W32(DS_PTR, 0u);
+        CHECK(guest_mpeg_import(stop, DS_DESC, 64u, DS_PTR, DS_INIT, 0u) == 0u && MEM_R32(DS_INIT) == 0u,
+              "direct-after stop: DecodeStop has nothing to give, so it asks for no buffer");
+        ctx->streamEnded = 1;
+        CHECK(!mpeg_more_pictures(ctx) && !mpeg_feed_reopen_loses(ctx),
+              "direct-after stop: a movie that ends there owes no picture");
+        ctx->streamEnded = 0;
+        CHECK(sr_h264_submit_au(ctx->h264, au, sizeof(au)) == 0 && DS_DIRECT(stop, 0),
+              "direct-after stop: DecodeStop doesn't give the dropped picture once the decoder has it ready");
+        ctx->h264Units++;
+        CHECK(DS_DIRECT(decode, 0) && DS_UNIT() && DS_DIRECT(decode, 3) && ctx->picStale == 1u,
+              "direct-after stop: the first direct decode waits, the second gives the first picture after the stop");
+    }
+    ctx->streamEnded = 1;
+    CHECK(DS_DIRECT(stop, 4) && DS_DIRECT(stop, 0), "direct-after: DecodeStop gives the last picture once");
+    CHECK(ctx->h264Frames == 4 && ctx->h264Units == 4 && ctx->picDelivered == (flush ? 4u : 3u) &&
+              mpeg_pictures_add_up(ctx), "direct-after: every picture is counted once");
+    mpeg_finish();
+
+    /* The movie stops and its feed opens again: the dropped picture goes with the decoder's reset, whether the
+     * drained decoder has it or not, and the first picture of the opened feed is not taken for it. */
+    for (int gone = 0; gone < 2; gone++) {
+        MEM_W32(DS_DESC, 0u);
+        CHECK(mpeg_create(DS_DESC, DS_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "direct-after: a second context");
+        ctx = mpeg_find(DS_DESC);
+        if (!ctx) { CHECK(0, "direct-after: the second context is found"); goto done; }
+        ctx->h264 = sr_h264_create();
+        ctx->h264Init = 1;
+        CHECK(DS_UNIT() && DS_UNIT(), "direct-after: two units");
+        ctx->h264Frames = s_hb.out = 1;
+        ctx->picDelivered = 1u;
+        ctx->ycbcrWant = 2;
+        ycbcr_drop_held(ctx);
+        if (gone) s_hb.out = 2;
+        CHECK(ycbcr_carry_held(ctx) == 1 && !ctx->ycbcrStale && !ctx->ycbcrCarry && ctx->h264Frames == ctx->h264Units &&
+                  ctx->picStale == (gone ? 0u : 1u) && ctx->unitsNoPicture == gone && mpeg_pictures_add_up(ctx),
+              "direct-after: nothing is owed or stale when the feed opens again");
+        mpeg_finish();
+    }
+#undef DS_DIRECT
+#undef DS_UNIT
+done:
+    mpeg_finish();
+    (void)sr_h264_select_backend_object(NULL);
+#if defined(SR_H264_FFMPEG)
+    CHECK(select_platform_backend(), "direct-after: the FFmpeg backend is selected again");
+#endif
+}
+
 /* ---- scePsmfPlayer: A/V presentation timing at the guest boundaries (issue #279) -------- */
 
 /* Latch SR_MPEGLOG before the player's first produce call: hle.c caches the flag the first
@@ -11481,6 +11574,8 @@ int main(int argc, char **argv) {
     test_mpeg_csc_swizzled_vram_mirrors();
     test_mpeg_avc_decode_clear_in_vram_mirrors();
     test_mpeg_avc_decode_picture_held_back();
+    test_mpeg_direct_after_stop_and_flush(0);
+    test_mpeg_direct_after_stop_and_flush(1);
     test_player_lifecycle_releases_what_it_acquired();
     test_player_get_psmf_info();
     test_player_handle_word();
