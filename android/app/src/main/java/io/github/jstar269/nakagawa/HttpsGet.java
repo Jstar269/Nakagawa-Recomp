@@ -155,14 +155,19 @@ final class HttpsGet {
 
     /**
      * Ends the request without waiting for the network. A call still in progress there is told to
-     * stop with disconnect(). Should it stay until its timeout all the same, only the request's own
-     * thread waits, and nobody uses what it brings.
+     * stop with disconnect(), on a thread of its own: closing a TLS connection can wait for the
+     * network too. Should the call stay until its timeout all the same, only these two threads
+     * wait, and nobody uses what it brings.
      */
     void close() {
         mClosed = true;
         HttpURLConnection connection = mConnection;
         boolean busy = !mAnswer.isDone() || (mRead != null && !mRead.isDone());
-        if (busy && connection != null) disconnect(connection);
+        if (busy && connection != null) {
+            Thread stop = new Thread(() -> disconnect(connection), "nakagawa-https-stop");
+            stop.setDaemon(true);
+            stop.start();
+        }
         mNetwork.execute(this::release);
         mNetwork.shutdown();   // the release above still runs
     }

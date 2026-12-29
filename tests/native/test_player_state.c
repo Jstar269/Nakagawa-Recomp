@@ -14974,6 +14974,37 @@ static void test_rebuild_packages_keeps_its_image(PlayerApp *app, const char *us
     static const char needs_disc[] = "Built by an older Nakagawa, and its disc image is missing. "
                                      "Add the disc again to rebuild it.";
     write_player_package_preflight_iso(isos[1], disc, "Rebuild fixture", false);
+
+    /* Review 2026-12-29: the package's own disc is added while the answer about the other two
+       waits, so the queue looks again. Failing before: the entry left the queue for want of it. */
+    memset(queue, 0, sizeof(*queue));
+    assert(player_app_rebuild_packages(app, NULL, NULL) && queue->count == 1);
+    (player_app_rebuild_queue_step)(app);
+    PlayerBuildDiscRequest request;
+    PlayerBuildDiscAnswer answer;
+    assert(player_app_build_disc_check_take(app, &request) && request.choose);
+    player_build_disc_read(&request, NULL, NULL, &answer);
+    player_build_disc_request_free(&request);
+    assert(answer.result == PLAYER_BUILD_DISC_DIFFERS);
+    char third[NATIVE_TEST_PATH_MAX + 128];
+    const GameRecord saved_third = app->games[2];
+    int length = snprintf(third, sizeof(third), "%s%cshared-id-all-2.iso", user_root, sep);
+    assert(length > 0 && (size_t)length < sizeof(app->games[2].iso_path));
+    write_player_package_preflight_iso(third, disc, "Rebuild fixture", true);
+    app->games[2] = app->games[second];
+    memcpy(app->games[2].iso_path, third, (size_t)length + 1u);
+    app->game_count = 3;
+    player_app_runtime_package_cache_invalidate(app);
+    assert(player_app_build_disc_check_finish(app, &answer));
+    printf("[PLAYER_STATE_TEST] the disc added during the queue's check: state=%d, expected %d\n",
+           (int)queue->entries[0].state, (int)PLAYER_REBUILD_PENDING);
+    assert(queue->active && queue->entries[0].state == PLAYER_REBUILD_PENDING &&
+           !app->build_session.is_building);
+    assert(queued_disc_choice(app, &result) == 2 && result == PLAYER_BUILD_DISC_MATCHES);
+    app->games[2] = saved_third;
+    app->game_count = second + 1;
+    player_app_runtime_package_cache_invalidate(app);
+    assert(nk_remove_utf8(third) == 0);
     for (int all = 0; all < 2; all++) {
         memset(queue, 0, sizeof(*queue));
         assert(all ? player_app_rebuild_all(app) : player_app_rebuild_packages(app, NULL, NULL));
@@ -15159,6 +15190,8 @@ static PlayerBuildDiscAnswer read_blocked_disc(PlayerApp *app, void (*meanwhile)
     s_blocked_disc.meanwhile = meanwhile;
     PlayerBuildDiscRequest second;
     assert(player_app_build_disc_check_take(app, &request));
+    /* One image needs no memory of its own: with no window, no next frame asks again. */
+    assert(request.choose || !request.images);
     assert(!player_app_build_disc_check_take(app, &second));    /* one worker for one check */
     nk_title_manifest_test_media_read = blocked_disc_read;
     player_build_disc_read(&request, blocked_disc_cancelled, NULL, &answer);
@@ -15312,10 +15345,25 @@ static void test_disc_check_before_a_rebuild(PlayerApp *app, const char *user_ro
     assert(!player_app_build_disc_check_finish(app, &answer) && !app->build_session.is_building);
     printf("[PLAYER_STATE_TEST] one build starts, once its disc was checked PASS\n");
 
+    /* Review 2026-12-29: a removal or a launch holds an answer back. The file is replaced
+       meanwhile, so the one that is there now was never compared. Failing before: a build. */
+    package_builder_init_session(&app->build_session, "", "");
+    app->active_view = VIEW_LIBRARY;
+    assert((player_app_start_package_build)(app, 0));
+    answer = read_blocked_disc(app, frames_while_disc_is_read);
+    assert(answer.result == PLAYER_BUILD_DISC_MATCHES && nk_platform_file_clock_past(answer.changed));
+    write_player_package_preflight_iso(iso, disc, "Rebuild fixture", false);
+    assert(player_app_build_disc_check_finish(app, &answer));
+    printf("[PLAYER_STATE_TEST] a disc replaced after its check: building=%d, expected 0\n",
+           app->build_session.is_building);
+    assert(!app->build_session.is_building && !app->build_session.process.is_active &&
+           app->active_view == VIEW_ERROR &&
+           strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
+    app->last_error.error_code[0] = '\0';
+
     /* The disc holds another program: no build, and the card says so. */
     package_builder_init_session(&app->build_session, "", "");
     app->active_view = VIEW_LIBRARY;
-    write_player_package_preflight_iso(iso, disc, "Rebuild fixture", false);
     assert((player_app_start_package_build)(app, 0) && app->build_session.checking_disc);
     answer = read_blocked_disc(app, frames_while_disc_is_read);
     assert(answer.result == PLAYER_BUILD_DISC_DIFFERS);
@@ -16817,6 +16865,19 @@ static void test_queue_case_built_when_added(const char *root) {
     }
     player_app_rebuild_queue_step(app);                            /* the check still runs */
     assert(!queue->active);
+    /* Review 2026-12-29: the check could not run, so it is made again, and the game still waits
+       for it. Failing before: it was forgotten, and its build never started. */
+    {
+        static bool requested[MAX_LIBRARY_GAMES];
+        static bool forced[MAX_LIBRARY_GAMES];
+        const int game = queue_case_game(app, 0);
+        player_app_runtime_package_cache_mark_failed(app, game, 1u);
+        player_app_rebuild_queue_step(app);
+        assert(!queue->active && player_app_added_game_waits(app, game));
+        player_app_package_status_requests_rebuild(app, true, 0, 60000u, requested, forced);
+        assert(player_app_package_status_pick(app, true, NULL, 0, requested, forced) == game);
+        player_app_runtime_package_worker_start_failed_clear(app, &app->games[game]);
+    }
     queue_case_checked(app, 0, NK_RUNTIME_PACKAGE_MISSING);
     player_app_rebuild_queue_step(app);
     assert(queue->active && queue->count == 1 && queue->entries[0].kind == PLAYER_QUEUE_BUILD);
@@ -17056,8 +17117,29 @@ static void test_queue_case_tools_question_in_setup(const char *root) {
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_PREREQ_CONSENT);
     player_app_prereq_cancel(app);
+    /* Review 2026-12-29: the queue's file can't be written (a folder has its temporary name), and
+       the refusal is kept all the same. Failing before: the next start asked again. */
+    char blocker[MAX_PATH_LEN], blocked[MAX_PATH_LEN + 8];
+    assert(player_app_rebuild_queue_path(app, blocker, sizeof(blocker)));
+    snprintf(blocked, sizeof(blocked), "%s.tmp", blocker);
+    assert(nk_platform_mkdir_p(blocked));
     player_app_rebuild_queue_step(app);
     assert(app->active_view == VIEW_LIBRARY && queue->paused);
+    assert(!player_app_rebuild_queue_save(app));
+    assert(nk_platform_remove_empty_dir(blocked));
+#if !defined(_WIN32)
+    /* Nor does a full drive take the refusal that is there. */
+    struct rlimit room, none;
+    void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+    assert(getrlimit(RLIMIT_FSIZE, &room) == 0);
+    none = room;
+    none.rlim_cur = 0;
+    assert(setrlimit(RLIMIT_FSIZE, &none) == 0);
+    const bool saved_without_room = player_app_rebuild_queue_save(app);
+    assert(setrlimit(RLIMIT_FSIZE, &room) == 0);
+    (void)signal(SIGXFSZ, handler);
+    assert(!saved_without_room);
+#endif
     /* Refused once, it is not asked again at the next start. */
     assert(player_app_rebuild_queue_load(app) && queue->paused && !queue->held);
     player_app_rebuild_queue_step(app);
@@ -47807,6 +47889,42 @@ static void test_pending_play_follows_its_image(void) {
     free(app);
 }
 
+/* #5102: Android ends the whole app to install an update, a running game with it. There a game
+   doesn't start while an install waits, and Install waits while a game starts or runs. Elsewhere
+   an install only unpacks a folder, and neither waits. */
+static void test_an_update_and_a_game_never_run_at_once_on_android(void) {
+    const NkHostKind here = nk_platform_host_kind();
+    static const NkHostKind hosts[] = {NK_HOST_ANDROID, NK_HOST_WINDOWS, NK_HOST_LINUX};
+    for (size_t h = 0; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
+        const bool android = hosts[h] == NK_HOST_ANDROID;
+        PlayerApp *app = steam_test_app();
+        nk_platform_test_set_host_kind(hosts[h]);
+        app->update.phase = PLAYER_UPDATE_INSTALLING;
+        app->active_view = VIEW_LIBRARY;
+        player_app_request_launch(app, 1);
+        assert(player_app_take_launch_request(app, false) == (android ? -1 : 1));
+        assert(!app->request_launch);
+        /* The page that says what the install waits for. */
+        assert((app->active_view == VIEW_UPDATES) == android);
+        /* It ended without an install: the game starts. */
+        app->update.phase = PLAYER_UPDATE_DOWNLOADED;
+        player_app_request_launch(app, 1);
+        assert(player_app_take_launch_request(app, false) == 1);
+
+        assert(player_update_install_blocker(app) == NULL);
+        app->launch_pending = true;
+        assert((player_update_install_blocker(app) != NULL) == android);
+        app->launch_pending = false;
+        app->is_game_running = true;
+        assert((player_update_install_blocker(app) != NULL) == android);
+        app->is_game_running = false;
+        assert(player_update_install_blocker(app) == NULL);
+        nk_platform_test_set_host_kind(here);
+        free(app);
+    }
+    printf("[PLAYER_STATE_TEST] an update and a game never run at once on Android PASS\n");
+}
+
 /* #5913: a sync of the library kept nothing of why a game's last start stopped, so its page looked
    ready again as soon as a disc check ended. The reason stays with its own image: a translation
    that shares the disc ID never takes it, and another image in the same file's place starts clean. */
@@ -57793,6 +57911,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_automatic_launch_save_backups(self_executable);
     test_automatic_launch_save_backups_shared_stick(self_executable);
     test_pending_play_follows_its_image();
+    test_an_update_and_a_game_never_run_at_once_on_android();
     test_last_stop_survives_a_library_sync();
     test_problem_report_page_belongs_to_its_game();
     test_launch_title_names_one_game();
@@ -58669,6 +58788,14 @@ static int run_player_state_test(int argc, char **argv) {
         assert(old != NULL && fputs("{", old) >= 0 && fclose(old) == 0);
         assert(input_settings_load(&first->input_settings, controls) != NK_OK);
         assert(first->input_settings.profile.touch_pad_off == tv);
+        /* So does its game, which could not read that file either. */
+        assert(player_app_apply_input_profile_to_session(first, &game) == NK_OK);
+        assert((strcmp(profile, controls) == 0) == !tv);
+        if (tv) {
+            assert(nk_input_profile_load(&handed, profile, diag, sizeof(diag)) == NK_OK);
+            assert(handed.touch_pad_off);
+            remove(profile);
+        }
         remove(settings);
         remove(controls);
         free(first);

@@ -2583,6 +2583,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.update_zip_bytes = newest->zip_size;
         }
         model.update_download_only = !nk_update_install_supported();
+        model.update_install_wait = player_update_install_blocker(app);
         model.update_received_bytes = update->received_bytes;
         /* The folder the last step left something in: the new version, or the
            downloaded ZIP's folder. */
@@ -3638,8 +3639,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                                                                         : PLAYER_UI_ID_UPDATE_CHECK;
                         break;
                 }
-                if (nk_offline() && (focus == PLAYER_UI_ID_UPDATE_CHECK ||
-                                                 focus == PLAYER_UI_ID_UPDATE_DOWNLOAD)) {
+                if ((nk_offline() && (focus == PLAYER_UI_ID_UPDATE_CHECK ||
+                                      focus == PLAYER_UI_ID_UPDATE_DOWNLOAD)) ||
+                    (focus == PLAYER_UI_ID_UPDATE_INSTALL && player_update_install_blocker(app))) {
                     focus = PLAYER_UI_ID_SETTINGS_BACK;
                 }
                 break;

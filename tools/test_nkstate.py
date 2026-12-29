@@ -454,7 +454,7 @@ class WalkedVariableTests(unittest.TestCase):
             "s_xfer_owner_uid s_xfer_queue s_xfer_queued s_xfer_reserved"),
         "what refuses a state by name: the Vulkan renderer, Ace Mode, widescreen, a motion listener, a movie, "
         "MP3, the keyboard, the web browser, online play, a folder or a program change, another sample rate": (
-            "g_ge_ram_hi g_ge_ram_lo sr_sched_pause_keep_alive s_host_work_id s_host_work_thread "
+            "g_ge_ram_hi g_ge_ram_lo g_ge_whole_depth sr_sched_pause_keep_alive s_host_work_id s_host_work_thread "
             "s_wide_run s_video_spans s_scanout_cpu_watch s_html_viewer s_ctrl_live_remapped "
             "s_ctrl_newest_remapped s_pad_update_epoch "
             "s_audio_src_resampler s_dirfds s_enh_boundary_seen s_enh_hud_last s_enh_hud_total "
@@ -600,7 +600,9 @@ class WalkedVariableTests(unittest.TestCase):
         """), {"s_real"})
 
     def test_every_variable_is_walked_or_has_its_reason(self) -> None:
-        declared, local, walked = {}, set(), {}
+        declared: dict[str, set[str]] = {}
+        local: set[tuple[str, str]] = set()
+        walked: dict[str, set[str]] = {}
         for path in sorted((ROOT / "src" / "rt").glob("*.c")):
             source = path.read_text(encoding="utf-8")
             if "SrStateIo" not in source or path.name == "state_direct.c":

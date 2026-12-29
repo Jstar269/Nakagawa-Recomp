@@ -516,19 +516,26 @@ def write_sd_folder(content: SdContent, destination: Path,
     """
     parent = destination.parent
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def name_kept(folder: Path) -> None:
+        try:
+            kept = _size_text(_folder_size(folder))
+        except OSError:
+            kept = "size not read"
+        log("N3DS_EARLIER_EXPORT_KEPT: " + EARLIER_EXPORT_KEPT.format(folder=folder, size=kept))
+
     _restore_stopped_swap(destination, move)
     for leftover in parent.glob(f".{destination.name}.p*-*"):
         if ".previous-" in leftover.name and not _replaced_mark(leftover).exists():
             # The user made the folder again after a stopped swap, or a build was stopped after its
             # swap and before its mark.
-            try:
-                kept = _size_text(_folder_size(leftover))
-            except OSError:
-                kept = "size not read"
-            log("N3DS_EARLIER_EXPORT_KEPT: " + EARLIER_EXPORT_KEPT.format(folder=leftover, size=kept))
+            name_kept(leftover)
             continue
         # One that a program still has open waits for the next build.
         with contextlib.suppress(OSError):
+            if _is_link(leftover):  # the export folder the user made a link: only the link goes
+                leftover.unlink()
+                continue
             _make_deletable(leftover)
             shutil.rmtree(leftover)
     for mark in parent.glob(f".{destination.name}.replaced-*"):
@@ -560,19 +567,27 @@ def write_sd_folder(content: SdContent, destination: Path,
             raise
         if previous.exists():
             # The user's files and the swap reach the drive before the mark lets the old export go.
-            # A flush that fails leaves no mark, so the old one is kept and named.
-            with contextlib.suppress(OSError):  # without its mark it is kept
-                for folder in sorted({(destination / relative).parent for relative in taken}
+            # Each folder on the way to a file holds the name of the next one.
+            try:
+                for folder in sorted({destination / above for relative in taken for above in relative.parents}
                                      | {destination, parent}):
                     _flush_folder(folder)
                 mark.touch()
                 _flush_folder(parent)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    mark.unlink()
+                name_kept(previous)
+                return size
     finally:
         shutil.rmtree(partial, ignore_errors=True)
     if not mark.exists():
         return size
     with contextlib.suppress(OSError):
-        _make_deletable(previous)
+        if _is_link(previous):
+            previous.unlink()
+        else:
+            _make_deletable(previous)
     shutil.rmtree(previous, ignore_errors=True)
     if not previous.exists():
         with contextlib.suppress(OSError):

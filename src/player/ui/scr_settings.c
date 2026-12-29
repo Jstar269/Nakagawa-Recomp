@@ -1003,6 +1003,12 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
         (void)snprintf(lead, sizeof(lead), "%s", NK_UI_STR(SHARED_OFFLINE_REASON));
         lead_rgba = theme->warning;
     }
+    if (model->update_install_wait && (step == PLAYER_UI_UPDATE_DOWNLOADED || install_again)) {
+        (void)snprintf(lead, sizeof(lead), "%s", model->update_install_wait);
+        lead_rgba = theme->warning;
+    }
+    const uint32_t installs = NK_UI_BUTTON_PRIMARY |
+                              (model->update_install_wait ? NK_UI_BUTTON_DISABLED : 0u);
     nk_ui_text_role(ui, FLOW_ID_LEAD, lead, NK_UI_TYPE_BODY_S, lead_rgba);
     if (scr_wizard_box_begin(ui, 0u)) {
         NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
@@ -1229,7 +1235,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                     /* Where Install is not offered, the checked file's folder is the next step. */
                     if (!model->update_download_only &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_INSTALL, NK_UI_STR(SETTINGS_INSTALL),
-                                     NK_UI_BUTTON_PRIMARY)) {
+                                     installs)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_INSTALL_UPDATE);
                     }
                     if (!device &&
@@ -1252,7 +1258,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                        unpack by hand. */
                     if (install_again &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_INSTALL, NK_UI_STR(SETTINGS_INSTALL),
-                                     NK_UI_BUTTON_PRIMARY)) {
+                                     installs)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_INSTALL_UPDATE);
                     }
                     if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CHECK,

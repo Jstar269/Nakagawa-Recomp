@@ -1790,7 +1790,6 @@ bool nk_update_unpack_argv(const char *tar_path, const char *archive, const char
     return written >= 0 && written < (int)archive_arg_size;
 }
 
-#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
 /* Why the downloaded file was not unpacked. */
 typedef enum {
     ARCHIVE_UNREADABLE,   /* it could not be read, or there is nothing to compare it with */
@@ -1798,6 +1797,7 @@ typedef enum {
     ARCHIVE_CHANGED       /* not the file the download was verified as */
 } ArchiveProblem;
 
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
 static void refuse_archive(const char *path, ArchiveProblem problem, NkUpdateError *error) {
     if (problem == ARCHIVE_CHANGED) {
         set_error(error, "UPDATE_HASH_MISMATCH", NK_UI_STR(UPDATE_HASH_MISMATCH_TITLE),
@@ -1815,9 +1815,10 @@ static void refuse_archive(const char *path, ArchiveProblem problem, NkUpdateErr
 }
 #endif
 
-#if defined(UPDATE_INSTALL_WINDOWS)
-/* The downloaded ZIP, opened so that no other program can change or replace it while it is
-   open, when it is still the file the download was verified as; else NULL and why. */
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_ANDROID)
+/* The downloaded file when it is still the one the download was verified as; else NULL and why.
+   On Windows no other program can change or replace it while it is open. Android's is in the
+   app's own folder, and its installer compares the copy it installs again (AppUpdate.java). */
 static FILE *open_verified_archive(const char *path, const NkUpdateArchiveIdentity *identity,
                                    ArchiveProblem *problem) {
     NkSha256 hash;
@@ -2019,7 +2020,7 @@ bool nk_update_android_install_outcome(int outcome, NkUpdateError *error) {
 }
 
 bool nk_update_download_unchanged(const char *zip_path, const NkUpdateArchiveIdentity *identity) {
-#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX)
+#if defined(UPDATE_INSTALL_WINDOWS) || defined(UPDATE_INSTALL_LINUX) || defined(UPDATE_INSTALL_ANDROID)
     ArchiveProblem problem;
     FILE *verified = open_verified_archive(zip_path, identity, &problem);
     if (!verified) return false;

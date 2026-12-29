@@ -5490,6 +5490,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-MODULE-SELF-001",
                 # The 2026-12-28 (UTC) hle-async-pools run of 5b7d53ad7214 (#5868, #2397, boot 453, XMB context).
                 "PSP-HLE-ASYNC-POOLS-001",
+                # The 2026-12-28 (UTC) ge-signal-handlers run of d094600e990b (#2397, boot 461, XMB context) and
+                # at3-refusals run of 509c237a3873 (#5930, #5634, #5685, boot 462, XMB context).
+                "PSP-GE-SIGNAL-002", "PSP-AT3-006",
                 # The 2026-12-28 (UTC) ge-exact-prims run of 06475bfa4f91 (#5776, #6088, #6057, #3249, boot 452, XMB context).
                 "PSP-GE-EXACT-008",
                 # The 2026-12-26 (UTC) ge-tex-cache (#5676, boot 392, game context) run of acad7c488.
@@ -26088,8 +26091,8 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-rest", "PSP-SAS-008", "MEASURED"),
             ("at3-calls", "PSP-AT3-004", "MEASURED"),
             ("at3-starts", "PSP-AT3-005", "CAPTURED"),
-            ("at3-refusals", "PSP-AT3-006", "NOT_RUN"),
-            ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "NOT_RUN"),
+            ("at3-refusals", "PSP-AT3-006", "MEASURED"),
+            ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "MEASURED"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "MEASURED"),
             ("sas-rev", "PSP-SAS-009", "MEASURED"),
             ("sas-rev-set", "PSP-SAS-010", "MEASURED"),

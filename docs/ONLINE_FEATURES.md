@@ -175,8 +175,9 @@ already are.
   `PackageInstaller` session (`AppUpdate.java`), after checking it is signed with this app's certificate;
   Android shows its own prompt and the player confirms there. The first time, Android asks the player to allow
   Nakagawa to install apps; refusing leaves the app as it is. A file that fails a check is refused and removed.
-  Android 11 closes an app that gets this permission, so the card says what to do then. The new version removes
-  the APK it was installed from when it starts.
+  Android 11 closes an app that gets this permission, so the card says what to do then. Android ends the whole app to
+  install, a running game with it: INSTALL waits while a game runs, and no game starts while Android installs. The
+  new version removes the APK it was installed from when it starts.
 - **The keys.** The player embeds the two public keys from `assets/update_signing_key.pub` and
   `assets/update_signing_key_pq.pub` when those files are present at build time (`mk/pipeline.mk`). A build
   without them can't verify, and so can't install, an update. Committing them is an owner step, tracked in

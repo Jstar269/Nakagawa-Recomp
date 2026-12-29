@@ -6995,16 +6995,17 @@ _HTTPS_CANCEL_JAVA = r"""package io.github.jstar269.nakagawa;
 import java.io.*;
 import java.net.*;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.TimeUnit;
 
 /** The player's native request over HttpsGet, with a server that stops answering. */
 public final class HttpsCancelProbe {
     static final CountDownLatch blocked = new CountDownLatch(1);
     static final CountDownLatch never = new CountDownLatch(1);
-    static final AtomicInteger disconnects = new AtomicInteger();
+    static final CountDownLatch disconnected = new CountDownLatch(1);
 
-    /** Holds its caller as a stalled network does. disconnect() does not end it: the player must
-        get away whatever the system's client makes of that call. */
+    /** Holds its caller as a stalled network does. disconnect() does not end it, and waits for
+        the network itself: the player must get away whatever the system's client makes of that
+        call. */
     static int stall() {
         blocked.countDown();
         boolean interrupted = false;
@@ -7017,7 +7018,7 @@ public final class HttpsCancelProbe {
         final String where;
         Stalled(URL url, String where) { super(url); this.where = where; }
         @Override public void connect() {}
-        @Override public void disconnect() { disconnects.incrementAndGet(); }
+        @Override public void disconnect() { disconnected.countDown(); stall(); }
         @Override public boolean usingProxy() { return false; }
         @Override public int getResponseCode() { return where.equals("answer") ? stall() : 200; }
         @Override public String getHeaderField(String name) { return null; }
@@ -7050,7 +7051,10 @@ public final class HttpsCancelProbe {
             blocked.await();
             stop(args[2].equals("offline"));
         }
-        System.out.println(end() + " disconnected=" + (disconnects.get() > 0));
+        String said = end();
+        // The request has ended by now; its connection is told so from a thread of its own.
+        boolean told = !args[1].equals("nowhere") && disconnected.await(10, TimeUnit.SECONDS);
+        System.out.println(said + " disconnected=" + told);
         System.out.flush();
     }
 }
@@ -7124,7 +7128,7 @@ JNIEXPORT jstring JNICALL Java_io_github_jstar269_nakagawa_HttpsCancelProbe_end(
 class AndroidHttpsCancelTests(unittest.TestCase):
     """Cancel, and Go offline, while the network holds a request (#5211): the player's native
     transport, its JNI side and HttpsGet as shipped, in one host JVM. Only the connection is a
-    stand-in, and it never comes back from the call it stalls in."""
+    stand-in: it never comes back from the call it stalls in, nor from disconnect()."""
 
     work: Path
     command: list[str]
@@ -7200,6 +7204,69 @@ class AndroidHttpsCancelTests(unittest.TestCase):
                 self.assertEqual(said["disconnected"], "true")
 
 
+_UPDATE_FILE_C = r"""
+#include "update_check.h"
+#include "nk_platform.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static void put(const char *path, const char *text) {
+    FILE *file = fopen(path, "wb");
+    assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+
+int main(void) {
+    static const char apk[] = "nakagawa-recomp-1.2.0-android-arm64.apk";
+    static const char newer[] = "nakagawa-recomp-1.3.0-android-arm64.apk";
+    NkUpdateArchiveIdentity identity = {
+        /* SHA-256 of "abc" */
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 3};
+    put(apk, "abc");
+    put(newer, "abc");
+    /* The page opened again finds the file it checked, and no other one. */
+    assert(nk_update_download_unchanged(apk, &identity));
+    put(apk, "abd");
+    assert(!nk_update_download_unchanged(apk, &identity));
+    put(apk, "abcd");
+    assert(!nk_update_download_unchanged(apk, &identity));
+    assert(!nk_update_download_unchanged("gone.apk", &identity));
+    assert(!nk_update_download_unchanged(apk, NULL));
+    /* The new version removes the APK it came from, and keeps one that is still to be installed. */
+    assert(nk_update_remove_installed_apks(".", "1.2.0") == 1);
+    assert(!nk_platform_file_exists(apk) && nk_platform_file_exists(newer));
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+class AndroidUpdateFileTests(unittest.TestCase):
+    def test_a_download_survives_a_new_check_and_goes_after_its_install(self) -> None:
+        """#5102: the updater as Android compiles it knows its own download again, so opening
+        Settings > Updates a second time keeps Install, and the version that was installed from
+        an APK removes it."""
+        with tempfile.TemporaryDirectory(prefix="nk-update-file-") as tmp:
+            work = Path(tmp)
+            (work / "probe.c").write_text(_UPDATE_FILE_C, encoding="utf-8")
+            core = ROOT / "src" / "core"
+            flags = ["-std=gnu11", "-D_GNU_SOURCE", "-ffunction-sections", "-fdata-sections",
+                     *(f"-I{ROOT / 'src' / part}" for part in ("core", "player", "ui", "rt")),
+                     f"-I{core / 'generated'}"]
+            subprocess.run(["cc", *flags, "-D__ANDROID__", "-Wall", "-Wextra", "-Werror", "-c",
+                            str(ROOT / "src" / "player" / "update_check.c"), "-o", str(work / "update.o")],
+                           check=True, timeout=120)
+            subprocess.run(["cc", *flags, "-w", str(work / "probe.c"), str(work / "update.o"),
+                            str(core / "nk_platform_posix.c"), str(core / "nk_shared_helpers.c"),
+                            "-Wl,--gc-sections", "-pthread", "-ldl", "-lm", "-o", str(work / "probe")],
+                           check=True, timeout=120)
+            files = work / "files"
+            files.mkdir()
+            ran = subprocess.run([str(work / "probe")], cwd=files, check=False, capture_output=True,
+                                 text=True, timeout=30)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+
+
 _RUN_LOG_C = r"""
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -7211,10 +7278,27 @@ static int g_refuse;
 #include "nk_platform_posix.c"
 #undef syscall
 
-/* probe <refuse 0|1> <lines> <every n-th line is an event>: a title's output through the pump. */
+/* Whether the run's folder is on a file system that gives blocks back at all, asked with a file
+   of its own: a run log that stopped for any other reason is a failure. */
+static int gives_blocks_back(void) {
+    char path[4096], block[8192] = {1};
+    snprintf(path, sizeof(path), "%s/punch", getenv("NK_ANDROID_APP_DIR"));
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    int given = fd >= 0 && write(fd, block, sizeof(block)) == (ssize_t)sizeof(block) &&
+                syscall(SYS_fallocate, fd, NK_FALLOC_FL_PUNCH_HOLE | NK_FALLOC_FL_KEEP_SIZE, (off_t)0,
+                        (off_t)4096) == 0;
+    int why = errno;
+    if (fd >= 0) close(fd);
+    unlink(path);
+    return given || why != EOPNOTSUPP;
+}
+
+/* probe <refuse 0|1> <lines> <every n-th line is an event>: a title's output through the pump.
+   77: this file system gives no blocks back. */
 int main(int argc, char **argv) {
     (void)argc;
     g_refuse = atoi(argv[1]);
+    if (!g_refuse && !gives_blocks_back()) return 77;
     const long lines = atol(argv[2]), every = atol(argv[3]);
     if (!nk_platform_host_startup("nakagawa-title")) return 2;
     for (long i = 0; i < lines; ++i) {
@@ -7273,10 +7357,10 @@ class AndroidRunLogBoundTests(unittest.TestCase):
                            "PROBE_SYSTEM_LOG": str(system)}
             ran = subprocess.run([str(self.probe), *map(str, arguments)], env=environment, check=False,
                                  capture_output=True, timeout=120)
+            if ran.returncode == 77:
+                self.skipTest("this file system gives no blocks back")
             self.assertEqual(ran.returncode, 0, ran.stderr)
             said = system.read_text(encoding="utf-8") if system.exists() else ""
-            if not arguments[0] and "NK_RUN_LOG_STOPPED" in said:
-                self.skipTest("this file system gives no blocks back")
             return log.read_bytes(), log.stat().st_blocks * 512, said
 
     @staticmethod
@@ -7673,7 +7757,10 @@ _APP_UPDATE_STUBS = {
             }
             public PackageManager getPackageManager() { return new PackageManager(); }
             public String getPackageName() { return "nakagawa"; }
-            public void runOnUiThread(Runnable r) { r.run(); }
+            /** A busy UI thread takes what it is given later: the probe runs it then. */
+            public static boolean busy;
+            public static Runnable waiting;
+            public void runOnUiThread(Runnable r) { if (busy) waiting = r; else r.run(); }
         }""",
     "io/github/jstar269/nakagawa/NakagawaHost": """
         class NakagawaHost { static final String TAG = "Nakagawa"; }""",
@@ -7703,12 +7790,15 @@ _APP_UPDATE_STUBS = {
                 Context.refusedPages = mode.equals("permission-one-page") ? 1
                     : mode.equals("permission-no-page") ? 2 : 0;
                 AppUpdate.answerTimeoutMillis = 200;
+                AppUpdate.pageTimeoutMillis = 200;
+                LauncherActivity.busy = mode.equals("permission-busy");
                 Method install = AppUpdate.class.getDeclaredMethods()[0];
                 for (Method method : AppUpdate.class.getDeclaredMethods()) {
                     if (method.getName().equals("install")) install = method;
                 }
                 Object result = install.getParameterCount() == 1 ? install.invoke(null, args[1])
                     : install.invoke(null, args[1], args[2]);
+                if (LauncherActivity.waiting != null) LauncherActivity.waiting.run();
                 String line = String.format("result=%d commits=%d explicit=%s abandoned=%s", result,
                     PackageInstaller.commits, PackageInstaller.explicit, PackageInstaller.abandoned);
                 if (mode.startsWith("permission") || mode.startsWith("answer-")) line += " pages=" + Context.openedPages;
@@ -7801,6 +7891,12 @@ class AndroidAppUpdateTests(unittest.TestCase):
         self.assertEqual(self._install(29, "permission-one-page"),
                          "result=1 commits=0 explicit=false abandoned=false pages=1")
         self.assertEqual(self._install(29, "permission-no-page"),
+                         "result=4 commits=0 explicit=false abandoned=false pages=0")
+
+    def test_a_permission_page_never_opens_late(self) -> None:
+        """Install gave up on a UI thread that was too busy to open the page: when the thread gets
+        to it after all, the page stays closed. The player is doing something else by then."""
+        self.assertEqual(self._install(29, "permission-busy"),
                          "result=4 commits=0 explicit=false abandoned=false pages=0")
 
     def test_a_file_that_is_not_this_app_never_reaches_android(self) -> None:
