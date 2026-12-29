@@ -2466,6 +2466,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_NpDrmClearLicenseeKey": {
         "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_npdrm_licensee_key",
+            "tests/native/hle_thread_selftest.c:test_npdrm_edata_setup",
+        ],
         "limitation": "forgets the recorded key and returns 0; not hardware measured",
     },
     # sceMpegAvcDecodeDetail, and the ATRAC3+ access units a guest PSMF player decodes through
@@ -5460,6 +5464,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # overlap behaviour is unmeasured, and bad spans are refused through the runtime's out-of-range path.
     "h_Memcpy": {
         "status": "partial",
+        "evidence": ["tests/native/hle_thread_selftest.c:test_bulk_guest_span_atomicity"],
         "limitation": "copies with memmove semantics for overlapping spans, which the PSP's memcpy does not promise and whose overlap behaviour is unmeasured; bad guest spans are refused through the runtime's out-of-range path, not a PSP error code",
     },
     # ---- #341 Route-A batch 11: measured getters, GE sync, UMD state, thread waits ----
@@ -6874,14 +6879,10 @@ HANDLER_LIMITATIONS = {
 }
 
 #: Partial or compatibility handlers whose status predates the rule that every such
-#: status cites evidence (#341). The list may only shrink: `validate_meta` rejects a
-#: partial/compatibility handler with no `evidence` that is not named here, and rejects
-#: an entry here that has since gained evidence or left those statuses. Graduating one
-#: means adding its evidence and deleting its line.
-PARTIAL_WITHOUT_EVIDENCE = frozenset({
-    "h_Memcpy",
-    "h_NpDrmClearLicenseeKey",
-})
+#: status cites evidence (#341). None is left: every one names its sources (#2807).
+#: `validate_meta` refuses a partial or compatibility handler with no `evidence` that is
+#: not named here, and an entry here that has evidence or left those statuses.
+PARTIAL_WITHOUT_EVIDENCE: frozenset[str] = frozenset()
 
 # Alias-consistency rules: every static registration whose *registered name*
 # starts with `name_prefix` must route to `required_handler`. This is how the

@@ -1781,6 +1781,7 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_free_sizes_follow_live_blocks
 - **`h_Memcpy`** (`sceKernel`): `sceKernelMemcpy` (0x1839852a)
   - Limitation: copies with memmove semantics for overlapping spans, which the PSP's memcpy does not promise and whose overlap behaviour is unmeasured; bad guest spans are refused through the runtime's out-of-range path, not a PSP error code
+  - Evidence: tests/native/hle_thread_selftest.c:test_bulk_guest_span_atomicity
 - **`h_NotifyCallback`** (`sceKernel`): `sceKernelNotifyCallback` (0xc11ba8c4)
   - Limitation: the cited cell covers notification coalescing in one callback case; callback creation state, invalid UID behavior, dispatch context, and ordering with multiple callbacks are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics: two callback notifications coalesce into one handler call with count 2)
@@ -2934,6 +2935,8 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NpDrmClearLicenseeKey`** (`sceNp`): `sceNpDrmClearLicenseeKey` (0x9b745542)
   - Limitation: forgets the recorded key and returns 0; not hardware measured
+  - Evidence: tests/native/hle_thread_selftest.c:test_npdrm_licensee_key
+  - Evidence: tests/native/hle_thread_selftest.c:test_npdrm_edata_setup
 - **`h_NpDrmEdataGetDataSize`** (`sceNp`): `sceNpDrmEdataGetDataSize` (0x219ef5cc)
   - Limitation: PPSSPP-derived, not PSP-measured (#5124): sceIoIoctl 0x04100010, the decrypted size after sceNpDrmEdataSetupKey and the stored size of a plain file
   - Evidence: tests/native/hle_thread_selftest.c:test_npdrm_edata_setup
