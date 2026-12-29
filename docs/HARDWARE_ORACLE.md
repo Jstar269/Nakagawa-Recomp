@@ -107,12 +107,14 @@ and PSP-GE-RASTER-004 (their entries below). Outside this project's PSP runs:
 These are the `.expected` files in
 [pspautotests tests/gpu at c7536502](https://github.com/hrydgard/pspautotests/tree/c7536502bdaacb085d696e89ecfc079a9d508050/tests/gpu):
 results that others recorded on a PSP, apart from our own hardware runs (#2808). The tests write their own GE
-lists and draw them at 1x with both renderers.
+lists and draw them at 1x with both renderers. That project names no licence yet (its `LICENSE.txt` is a
+placeholder), so this repository holds only the results a PSP gave, as numbers and checksums.
 
-The jobs under `exact/` have random vertices or texels, which are not in this repository. Set `PSPAUTOTESTS_GPU`
-to that revision's local `tests/gpu` folder to run them. The tests check its job tables first, read numbers from
-them and never run a list of theirs. Without the folder these jobs report SKIP. Each compares one CRC32 of the
-480 visible pixels per row, colour or depth, so a difference does not say where the PSP rounds.
+The jobs under `exact/` have random vertices or texels, and `lighting/specular` and `lighting/shademap` have 64
+chosen normals. Neither is in this repository. Set `PSPAUTOTESTS_GPU` to that revision's local `tests/gpu` folder to
+run them. The tests check its tables first, read numbers from them and never run a list of theirs. Without the
+folder they report SKIP. An `exact/` job compares one CRC32 of the 480 visible pixels per row, colour or depth, so a
+difference does not say where the PSP rounds.
 
 A result that differs from the PSP has its own expected value, and any change to it fails the test. On Vulkan
 these values are lavapipe's (Mesa 25.0.7). A real card rounds its own way, so there the `exact/` jobs only report

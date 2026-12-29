@@ -4,6 +4,8 @@
  * What a PSP drew, from the .expected files of hrydgard/pspautotests, tests/gpu, at
  * c7536502bdaacb085d696e89ecfc079a9d508050 (#2808). The lists are written here. The software
  * test and the Vulkan one both draw them at 1x; each says how it submits a list and reads it back.
+ * That project names no licence yet (its LICENSE.txt is a placeholder), so only the results a PSP
+ * gave are here, as numbers and checksums: none of its code, lists or random inputs.
  *
  * The exact/ jobs have random vertices or texels. PSPAUTOTESTS_GPU names a local copy of
  * tests/gpu; without it they report SKIP. Only numbers are read from its job tables, after their

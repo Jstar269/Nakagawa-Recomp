@@ -715,6 +715,40 @@ static void test_ge_sprite_scissor_clamp(void) {
     }
 }
 
+/* A transform-mode sprite with w 1 at 100.5 to 112.5 covers 12 pixels. With 12 texels it keeps the pixels' edges, so
+ * the first pixel reads the first texel, also when float maths made the 12 a hair too large (13/256 and 25/256 times
+ * 256). With more texels than pixels it keeps the distance from its corner to the first pixel's centre (#2808). */
+static void test_ge_sprite_one_to_one(void) {
+    static const struct { float a, b, ca, cb; int low, step; const char *name; } cases[] = {
+        { 100.5f, 112.5f, 13.0f, 25.0f, 13, 1, "12 texels" },
+        { 100.5f, 112.5f, 12.999999f, 25.0f, 13, 1, "a hair over 12 texels" },
+        { 112.5f, 100.5f, 25.0f, 12.999999f, 13, 1, "the corners the other way round" },
+        { 100.5f, 112.5f, 25.0f, 12.999999f, 24, -1, "mirrored" },
+    };
+    char detail[160];
+    for (int columns = 0; columns < 2; columns++) {
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            int first = 0, end = 0, wrong = 0;
+            float from = 0.0f, to = 0.0f;
+            ge_sprite_span(cases[i].a, 1.0f, cases[i].b, 1.0f, 1, columns, cases[i].ca, cases[i].cb, &first, &end, &from, &to);
+            for (int k = 0; k < 12; k++) {
+                const float at = from + (to - from) * ((float)k + 0.5f) / 12.0f;
+                wrong += (int)floorf(at) != cases[i].low + k * cases[i].step;
+            }
+            snprintf(detail, sizeof detail, "%s: pixels %d to %d, coordinate %.7f to %.7f, %d wrong texels",
+                     cases[i].name, first, end, (double)from, (double)to, wrong);
+            expect(first == 100 && end == 112 && !wrong, "sprite_one_to_one", detail);
+        }
+        /* An eighth of a texel more than 12 is a shrinking texture: half a pixel's step before the corner's texel. */
+        int first = 0, end = 0;
+        float from = 0.0f, to = 0.0f;
+        ge_sprite_span(100.5f, 1.0f, 112.5f, 1.0f, 1, columns, 12.875f, 25.0f, &first, &end, &from, &to);
+        snprintf(detail, sizeof detail, "12.125 texels: coordinate %.7f to %.7f", (double)from, (double)to);
+        expect(fabsf(from - (12.875f - 12.125f / 24.0f)) < 1e-4f && fabsf(to - (25.0f - 12.125f / 24.0f)) < 1e-4f,
+               "sprite_one_to_one", detail);
+    }
+}
+
 /* The mip-use count is the evidence that a title enables mipmapping (#1373), so a route that
  * textures without reaching it would let a title mip unseen. Each route counts once with a mip
  * filter and a highest level above 0, and not at all with either off; the "GE mip:" line has
@@ -9379,6 +9413,7 @@ int main(int argc, char **argv) {
     test_ge_texture_declared_size();
     test_ge_texture_mip_levels();
     test_ge_mip_use_trace_routes();
+    test_ge_sprite_one_to_one();
     test_ge_sprite_scissor_clamp();
     test_ge_matrix_cursors();
     test_ge_sprite_scissor_clamp();

@@ -623,7 +623,8 @@ static inline int ge_sprite_on_grid(const GeVtx *p0, const GeVtx *p1) { return p
  * When shrinking a texture, keep the offset from the corner to the first pixel centre.
  * In pspautotests gpu/textures/size the sprite starts at y = 1/16 and the first
  * of 256 rows reads texel 7 of 4096. Keep the pixel edges for 1:1 and magnified
- * transform draws with w 1. */
+ * transform draws with w 1. A glyph's coordinates come from float maths, so 1:1 takes up to 1/64 of a
+ * texel more than there are pixels: more than such an error is below coordinate 2^17. */
 static inline void ge_sprite_span(float a, float rwa, float b, float rwb, int persp, int columns, float ca, float cb,
                                   int *first, int *end, float *c_first, float *c_end) {
     if (!persp) rwa = rwb = 1.0f;
@@ -632,7 +633,7 @@ static inline void ge_sprite_span(float a, float rwa, float b, float rwb, int pe
     b = ge_corner_snap(b, rwb);
     if (columns && grid) ge_sprite_columns(a, b, ca, cb, first, end, c_first, c_end);
     else ge_sprite_axis(a, b, ca, cb, first, end, c_first, c_end);
-    if (persp && grid && fabsf(cb - ca) <= (float)(*end - *first)) {
+    if (persp && grid && fabsf(cb - ca) <= (float)(*end - *first) + 1.0f / 64.0f) {
         *c_first = a <= b ? ca : cb;
         *c_end = a <= b ? cb : ca;
     }

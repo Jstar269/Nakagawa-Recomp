@@ -2,7 +2,10 @@
 # Copyright (C) 2026 the Nakagawa Recomp authors
 """PSP readbacks from hrydgard/pspautotests c7536502bdaacb085d696e89ecfc079a9d508050, tests/gpu.
 
-Set PSPAUTOTESTS_GPU to that directory for the exact jobs' numeric inputs.
+That project names no licence yet (its LICENSE.txt is a placeholder). Only the results a PSP gave are
+here, as numbers. The scenes are drawn by this file's own lists.
+Set PSPAUTOTESTS_GPU to that directory for the numeric inputs of the exact jobs and of the two
+box pictures; without it their tests are skipped.
 Set GE_VULKAN_TEST to gpu_coherence_selftest.exe to check the same lists on Vulkan. The Vulkan
 values below are lavapipe's (Mesa 25.0.7); a real card may round another way.
 """
@@ -301,37 +304,33 @@ def pixel(frame, x, y):
     return struct.unpack_from("<I", frame, 4 * (y * 512 + x))[0] & 0xFFFFFF
 
 
-# lighting/{specular,shademap}.expected. Normal X and Z, then the low end of
-# the recorded red range or the sampled texel (T in the high byte).
+# lighting/{specular,shademap}.expected: the low end of the recorded red range, and the sampled texel
+# (T in the high byte). The normal of each box is read from the local copy (case_normals).
 SPECULAR = [
-    (0.31936815, 0.9476307, 240), (0.49396285, 0.86948299, 220), (0.64987391, 0.76004201, 192),
-    (0.31118634, 0.95034891, 228), (0.48907378, 0.87224239, 188), (0.64666802, 0.76277161, 132),
-    (0.29552022, 0.95533651, 208), (0.47960147, 0.87748641, 128), (0.64666802, 0.76277161, 68),
-    (0.29858342, 0.95438355, 160), (0.47960147, 0.87748641, 64), (0.64987391, 0.76004201, 16),
-    (0.29858342, 0.95438355, 96), (0.49396285, 0.86948299, 12), (0.64421767, 0.76484221, 0),
-    (0.29628628, 0.95509917, 196), (0.47942555, 0.87758255, 112), (0.65215683, 0.75808406, 48),
-    (0.3703618, 0.92888761, 248), (0.48188704, 0.87623334, 244), (0.64421767, 0.76484221, 236),
-    (-0.29552022, 0.95533651, 72), (0.10322432, 0.99465811, 212), (0.47942555, 0.87758255, 248),
-    (0.84492022, 0.53489232, 96), (-0.80000001, 0.60000002, 0), (-0.56464249, 0.82533562, 196),
-    (0.0094234198, 0.99995559, 216), (0.3050825, 0.95232594, 108), (0.2080922, 0.97810924, 108),
-    (0.47942555, 0.87758255, 212), (0.89120734, 0.45359612, 204),
+    240, 220, 192, 228, 188, 132, 208, 128, 68, 160, 64, 16, 96, 12, 0, 196,
+    112, 48, 248, 244, 236, 72, 212, 248, 96, 0, 196, 216, 108, 108, 212, 204,
 ]
 SHADE = [
-    (-0.57388484, 0.55736536, 0xc77e), (-0.22385438, 0.76804245, 0xe2b1), (0.15893546, 0.78405327, 0xe4d5),
-    (0.53834993, 0.59175956, 0xcbe6), (-0.57122761, 0.5600884, 0xc7a6), (-0.22539194, 0.76759267, 0xe2cf),
-    (0.15893546, 0.78405327, 0xe4e4), (0.51537412, 0.61187375, 0xcee1), (-0.57388484, 0.55736536, 0xc77e),
-    (-0.22385438, 0.76804245, 0xe2b1), (0.15893546, 0.78405327, 0xe4d5), (0.53834993, 0.59175956, 0xcbe6),
-    (-0.57122761, 0.5600884, 0xc7a6), (-0.22539194, 0.76759267, 0xe2cf), (0.15893546, 0.78405327, 0xe4e4),
-    (0.51537412, 0.61187375, 0xcee1), (-0.57122761, 0.5600884, 0xc7a6), (-0.22539194, 0.76759267, 0xe2cf),
-    (0.15893546, 0.78405327, 0xe4e4), (0.51537412, 0.61187375, 0xcee1), (-0.57388484, 0.55736536, 0xc7c7),
-    (-0.22539194, 0.76759267, 0xe2e2), (0.15893546, 0.78405327, 0xe4e4), (0.51537412, 0.61187375, 0xcece),
-    (-0.57122761, 0.5600884, 0xc7a6), (-0.22539194, 0.76759267, 0xe2cf), (0.15893546, 0.78405327, 0xe4e4),
-    (0.51537412, 0.61187375, 0xcee1), (-0.57038575, 0.56094569, 0xd8bd), (-0.23258708, 0.76544315, 0xe6dd),
-    (0.19302012, 0.7763654, 0xd9e5), (0.51537412, 0.61187375, 0xbad6),
+    0xc77e, 0xe2b1, 0xe4d5, 0xcbe6, 0xc7a6, 0xe2cf, 0xe4e4, 0xcee1, 0xc77e, 0xe2b1, 0xe4d5, 0xcbe6,
+    0xc7a6, 0xe2cf, 0xe4e4, 0xcee1, 0xc7a6, 0xe2cf, 0xe4e4, 0xcee1, 0xc7c7, 0xe2e2, 0xe4e4, 0xcece,
+    0xc7a6, 0xe2cf, 0xe4e4, 0xcee1, 0xd8bd, 0xe6dd, 0xd9e5, 0xbad6,
 ]
 
 
-def boxes(shade):
+def case_normals(root, shade):
+    """X and Z of the normal that each box was drawn with: the last three numbers of a row."""
+    name = "shademap" if shade else "specular"
+    data = (root / "lighting" / (name + "_cases.h")).read_bytes()
+    digest = {"specular": "b53cc7014c7e1333ccfad083b55dd4bf3f971c065113052420db0d39783d455d",
+              "shademap": "e4ce03ab93563cb85b606556a378b9e2fe6d678b9572274800b8dd04c1fffd46"}
+    if hashlib.sha256(data).hexdigest() != digest[name]:
+        raise ValueError(f"Expected pspautotests c7536502 lighting/{name}_cases.h")
+    number = rb"(-?[0-9.]+)f?"
+    rows = re.findall(rb"\{ " + number + rb", " + number + rb", " + number + rb" \} \},", data)
+    return [(float(x), float(z)) for x, _, z in rows]
+
+
+def boxes(shade, normals):
     s = Scene()
     if shade:
         tex = s.store(words(*(0xFF000000 + i for i in range(65536))))
@@ -339,7 +338,7 @@ def boxes(shade):
                       0xC1000001, 0xC3000003, 0xC7000101, 0xC9000103))
     else:
         s.cmd.extend((0x17000001, 0x18000001, 0x56FFFFFF, 0x57FFFFFF, 0x91FFFFFF))
-    for i, (nx, nz, _) in enumerate(SHADE if shade else SPECULAR):
+    for i, (nx, nz) in enumerate(normals):
         group = i // 4
         if shade:
             size = {5: 0, 6: 3}.get(group, 1)
@@ -489,14 +488,24 @@ class LightCurves(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         cls.cpu = [compile_ge_harness(Path(tmp.name), HARNESS, "light_curves")]
 
-    def check_scene(self, command, vulkan):
+    def recordings(self):
+        if "PSPAUTOTESTS_GPU" not in os.environ:
+            self.skipTest("Set PSPAUTOTESTS_GPU to tests/gpu at c7536502")
+        return Path(os.environ["PSPAUTOTESTS_GPU"])
+
+    def check_boxes(self, command):
+        root = self.recordings()
         for shade in (False, True):
-            self.assertEqual(len(SHADE if shade else SPECULAR), 32)
-            b = render(command, boxes(shade))
-            for i, (_, _, n) in enumerate(SHADE if shade else SPECULAR):
+            recorded = SHADE if shade else SPECULAR
+            normals = case_normals(root, shade)
+            self.assertEqual((len(recorded), len(normals)), (32, 32))
+            b = render(command, boxes(shade, normals))
+            for i, n in enumerate(recorded):
                 with self.subTest(recording="shademap" if shade else "specular", cell=i):
                     value = pixel(b, 4 + i * 12, 4)
                     self.assertEqual(value & (65535 if shade else 252), n)
+
+    def check_scene(self, command, vulkan):
         b = render(command, lights())
         self.assertEqual(len(LIGHT.split()), 201)
         for i, text in enumerate(LIGHT.split()):
@@ -517,10 +526,9 @@ class LightCurves(unittest.TestCase):
                     self.assertEqual(f"{zlib.crc32(tile):08x}", diff.get(i, psp), f"PSP {psp}")
 
     def check_exact(self, command):
-        if "PSPAUTOTESTS_GPU" not in os.environ:
-            self.skipTest("Set PSPAUTOTESTS_GPU to tests/gpu at c7536502")
+        root = self.recordings()
         for name, build in (("lighting", exact_light), ("curves", exact_curve)):
-            jobs = list(exact_inputs(Path(os.environ["PSPAUTOTESTS_GPU"]), name))
+            jobs = list(exact_inputs(root, name))
             self.assertEqual(len(jobs), len(EXACT[name]))
             for i, (job, refs, depth) in enumerate(jobs):
                 psp, difference = EXACT[name][i]
@@ -538,6 +546,12 @@ class LightCurves(unittest.TestCase):
 
     def test_vulkan(self):
         self.check_scene(self.vulkan(), True)
+
+    def test_boxes_software(self):
+        self.check_boxes(self.cpu)
+
+    def test_boxes_vulkan(self):
+        self.check_boxes(self.vulkan())
 
     def test_exact_software(self):
         self.check_exact(self.cpu)
