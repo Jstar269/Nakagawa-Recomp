@@ -9265,6 +9265,12 @@ def _translate(argv):
     if main_non_code:
         _non_code_summary("executable", main_non_code, main_non_code_words, owned_exec_ranges)
     catalog = build_entry_catalog(analyzed, ranges, profile=profile, elf=elf)
+    # The catalog leaves out an entry outside the ranges. The analysis owns the code of every
+    # entry it returns, so that is a translator bug (#6294): name it.
+    spans = span_index(ranges)
+    for a in sorted(a for a in analyzed if not in_ranges(a, spans)):
+        sys.stderr.write(f"codegen: ENTRY_WITHOUT_BODY: executable@0x{a:08x}: "
+                         "it lies in no executable range; a call to it stops the game by name\n")
     omitted = omit_aot.apply(catalog, elf.entry)
     dispatch_boundaries = set(omit_aot.addrs) | set(main_non_code)
     if omitted:

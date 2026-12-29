@@ -17,8 +17,9 @@ import io
 import json
 import os
 import random
+import re
 import shutil
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import struct
 import subprocess
@@ -2932,7 +2933,11 @@ class CalledPointerArrays(unittest.TestCase):
     at a prologue is still no function.
     """
 
-    def build(self, walker, *, wrapper=False, table_extra=(), slot_base=None):
+    #: A frame that runs into a reserved opcode: the gap fill takes it for a function, and the
+    #: analysis takes that back and runs a second pass.
+    WRONG_GUESS = (0x27BDFFE0, 0x68000000)
+
+    def build(self, walker, *, wrapper=False, table_extra=(), slot_base=None, guess=()):
         base = 0x08804000
         start_at = base
         start_len = 10 * 4
@@ -2943,7 +2948,8 @@ class CalledPointerArrays(unittest.TestCase):
         else:
             wrapper_len = 0
         walker_at = wrapper_at + wrapper_len
-        text_len = start_len + wrapper_len + 4 * len(walker)
+        guess_at = walker_at + 4 * len(walker)
+        text_len = start_len + wrapper_len + 4 * (len(walker) + len(guess))
         data_at = base + text_len
         ctor_at, helper_at, decoy_at = data_at, data_at + 0x20, data_at + 0x28
         table_at = data_at + 0x38
@@ -2967,7 +2973,7 @@ class CalledPointerArrays(unittest.TestCase):
                 0x27BDFFB0, 0xAFBF000C, 0xAFA40010, 0xAFA50020, 0x8FA40010, 0x8FA50020,
                 _jal(walker_at), 0x00000000, 0x8FBF000C, 0x27BD0050, 0x03E00008, 0x00000000,
             )
-        text = _words(*start, *wrapper_words, *walker)
+        text = _words(*start, *wrapper_words, *walker, *guess)
         data = _words(
             0x27BDFFF0, 0xAFBF000C, _jal(helper_at), 0x00000000,    # the constructor
             0x8FBF000C, 0x03E00008, 0x27BD0010, 0x00000000,
@@ -2978,7 +2984,7 @@ class CalledPointerArrays(unittest.TestCase):
         )
         blob, _ = _sectioned_exec([(".text", 0x6, text), (".data", 0x3, data)], base=base)
         layout = {"ctor": ctor_at, "helper": helper_at, "decoy": decoy_at,
-                  "data": data_at, "table": table_at}
+                  "data": data_at, "table": table_at, "guess": guess_at}
         return analyze.Elf(blob, base=base), layout
 
     def analyze(self, elf):
@@ -3001,6 +3007,45 @@ class CalledPointerArrays(unittest.TestCase):
         elf, layout = self.build(OPTIMISED_WALKER)
         self.assertEqual(analyze.file_backed_exec_ranges(elf), [(0x08804000, layout["data"])])
         self.assert_constructor_owned(elf, layout)
+
+    def test_constructors_in_data_keep_their_code_when_a_guess_is_taken_back(self):
+        # Failing before (#6294): the second pass knew the constructors but not that their code
+        # lies in .data, so they had no body and the start-up code's first call stopped the game.
+        elf, layout = self.build(OPTIMISED_WALKER, guess=self.WRONG_GUESS)
+        report = {}
+        analyze.analyze(elf, report=report)
+        self.assertIn(layout["guess"], report["non_code"], "no guess was taken back")
+        self.assert_constructor_owned(elf, layout)
+
+    def translate(self, elf, analysis=codegen.analyze):
+        """({address of each function a build of this executable writes a body for}, its log)."""
+        with tempfile.TemporaryDirectory(prefix="called_arrays_") as folder:
+            image, out = Path(folder) / "main.elf", Path(folder) / "out" / "g_recomp.c"
+            image.write_bytes(elf.data)
+            out.parent.mkdir()
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), redirect_stdout(io.StringIO()), \
+                    mock.patch.object(codegen, "analyze", analysis):
+                status = codegen.main(["codegen.py", str(image), str(out), f"--base=0x{elf.entry:08x}"])
+            self.assertEqual(status, 0, stderr.getvalue())
+            bodies = {int(name, 16) for path in out.parent.glob("*.c") for name in re.findall(
+                r"(?m)^void f_([0-9a-f]{8})\(CpuState \*s\) \{", path.read_text(encoding="ascii"))}
+        return bodies, stderr.getvalue()
+
+    def test_the_build_translates_the_constructors_and_names_a_function_without_code(self):
+        elf, layout = self.build(OPTIMISED_WALKER, guess=self.WRONG_GUESS)
+        constructors = {layout["ctor"], layout["helper"]}
+        bodies, log = self.translate(elf)
+        self.assertLessEqual(constructors, bodies)
+        self.assertNotIn("ENTRY_WITHOUT_BODY", log)
+
+        def without_data_code(*args, **kwargs):
+            return analyze.analyze(*args, **kwargs)[0], [(elf.entry, layout["data"])]
+
+        fewer, log = self.translate(elf, without_data_code)
+        self.assertEqual(bodies - fewer, constructors)
+        named = re.findall(r"codegen: ENTRY_WITHOUT_BODY: executable@0x([0-9a-f]{8}): ", log)
+        self.assertEqual([int(address, 16) for address in named], sorted(constructors))
 
     def test_jal_slot_does_not_seed_an_array_from_the_old_ra(self):
         # $ra now holds the link rather than the LUI result. The real slot's
