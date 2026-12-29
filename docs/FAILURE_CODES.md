@@ -35,6 +35,11 @@ The stages, in pipeline order:
 
 ## Where codes appear
 
+`tools/test_production_smoke.py` forces one failure at each of the seven bring-up stages
+and checks both the report code and the explanation printed by `nk_cli.py bringup`.
+It tests a disc that fails decryption separately. `tools/test_player_package_route.py`
+checks the player's `--prepare` output for each build stage.
+
 The **Where** column of each table names the places a code can appear:
 
 | Name | Where |

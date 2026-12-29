@@ -3951,8 +3951,9 @@ class TestSanitizedBringup(unittest.TestCase):
                 broken_iso.parent.mkdir(parents=True, exist_ok=True)
                 broken_iso.write_bytes(b"invalid synthetic image")
                 args.iso = str(broken_iso)
-            with mock.patch("builtins.print"):
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
                 status = nk_cli.cmd_bringup(args)
+            self.last_stdout = stdout.getvalue()
         self.last_launch_command = launch_commands[-1] if launch_commands else None
         self.last_launch_env = launch_envs[-1] if launch_envs else None
         return status, json.loads(report_path.read_text(encoding="utf-8"))
@@ -5079,6 +5080,7 @@ class TestSanitizedBringup(unittest.TestCase):
         refusals = [line for line in printed if line.startswith("The disc check did not decrypt")]
         self.assertEqual(len(refusals), 1, printed)
         self.assertIn("EBOOT.elf [FIRMWARE_OUT_OF_SCOPE]", refusals[0])
+        self.assertIn("the disc's program file is not usable yet", "\n".join(printed))
         self.assertIn("The disc check decrypted 1 of 2 encrypted file(s) on this disc.", printed)
         decrypted = work_root / "work" / "user-data" / "titles" / "ULUS99998" / "decrypted"
         self.assertEqual(sorted(path.name for path in decrypted.iterdir()),
@@ -5601,15 +5603,16 @@ class TestSanitizedBringup(unittest.TestCase):
 
     def test_each_stage_failure_is_named_in_the_report(self):
         expected = {
-            "inspect": "INVALID_ISO",
-            "prepare_import": "EXPERIMENTAL_IMPORT_FAILED",
-            "analyze": "ANALYZER_INTERNAL_ERROR",
-            "codegen": "CODEGEN_FAILED",
-            "compile": "COMPILE_FAILED",
-            "build_package": "BUILD_PACKAGE_FAILED",
-            "launch": "UNSUPPORTED_INSTRUCTION",
+            "inspect": ("INVALID_ISO", "Nakagawa could not read this PSP disc image."),
+            "prepare_import": ("EXPERIMENTAL_IMPORT_FAILED", "Nakagawa could not import this game."),
+            "analyze": ("ANALYZER_INTERNAL_ERROR", "The analyzer stopped on an internal error."),
+            "codegen": ("CODEGEN_FAILED", "Nakagawa could not translate the game into C."),
+            "compile": ("COMPILE_FAILED", "The game code did not compile."),
+            "build_package": ("BUILD_PACKAGE_FAILED", "Nakagawa could not put the game package together."),
+            "launch": ("UNSUPPORTED_INSTRUCTION", "The game used an instruction Nakagawa cannot run."),
         }
-        for stage, failure_class in expected.items():
+        self.assertEqual(tuple(expected), nk_cli.BRINGUP_STAGES)
+        for stage, (failure_class, sentence) in expected.items():
             with self.subTest(stage=stage):
                 output, report = self._run_case(
                     stage,
@@ -5620,6 +5623,8 @@ class TestSanitizedBringup(unittest.TestCase):
                 self.assertEqual(report["reached_stage"], stage)
                 self.assertEqual(report["failure_class"], failure_class)
                 self.assertEqual(report["stages"][stage]["status"], "FAIL")
+                self.assertIn(f"Bring-up stopped at {stage}: {failure_class}", self.last_stdout)
+                self.assertIn(sentence, self.last_stdout)
                 if stage == "analyze":
                     summary = nk_cli._bringup_human_summary(report)
                     self.assertIn("ANALYZER_INTERNAL_ERROR", summary)

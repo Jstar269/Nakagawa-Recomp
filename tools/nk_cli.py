@@ -6321,6 +6321,15 @@ _STAGE_FAILURE_CLASS = {
     "launch": "LAUNCH_FAILED",
 }
 
+_BRINGUP_FAILURE_MESSAGES = {
+    "INVALID_ISO": "Nakagawa could not read this PSP disc image.",
+    "EXPERIMENTAL_IMPORT_FAILED": "Nakagawa could not import this game.",
+    "CODEGEN_FAILED": "Nakagawa could not translate the game into C.",
+    "COMPILE_FAILED": "The game code did not compile.",
+    "BUILD_PACKAGE_FAILED": "Nakagawa could not put the game package together.",
+    "UNSUPPORTED_INSTRUCTION": "The game used an instruction Nakagawa cannot run.",
+}
+
 _ANALYZER_BOUNDARY_MESSAGES = {
     # An exception that carries no boundary code is a defect in the analyzer itself, not a
     # property of the game (docs/FAILURE_CODES.md).
@@ -6703,10 +6712,12 @@ def _bringup_stage_summary(report: dict, no_decrypt: bool) -> str:
             " (the runtime's list of built-in system functions could not be read; "
             "the installation may be incomplete)"
         )
-    return (
+    summary = (
         f"{cfw_prefix}Bring-up stopped at {report['reached_stage']}: "
         f"{report['failure_class']}{detail}{suffix}."
     )
+    message = _BRINGUP_FAILURE_MESSAGES.get(report["failure_class"])
+    return f"{summary} {message}" if message else summary
 
 
 LIBRARY_LOCK_TIMEOUT_SECONDS = 300.0

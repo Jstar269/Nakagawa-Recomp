@@ -61792,6 +61792,34 @@ static void test_ge_guest_sentinel(void) {
            "resumed list rendered purple rectangle to completion");
 }
 
+/* #6165: the sentinel's pixel (0,264) is at 0x04084000 with stride 512.
+ * recomp.h's sr_r32_slow supplies GE status there only for CPU loads.
+ * The first list draws the dark background, the second clears it to white. */
+static void test_ge_snapshots_read_vram(void) {
+    extern void ge_set_frame(uint32_t frame);
+    static const char *const paths[] = {"fb_content.ppm", "snap_f00060.ppm"};
+    static const uint8_t rgb[][3] = {{20, 30, 40}, {255, 255, 255}};
+    static const char header[] = "P6\n480 272\n255\n";
+    hle_test_setenv("SR_GEDUMP", "1");
+    hle_test_setenv("SR_GESTAT", "1");
+    hle_test_setenv("SR_FBSNAP", "1");
+    remove(paths[0]);
+    remove(paths[1]);
+    test_ge_guest_sentinel();
+    ge_set_frame(60);
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(paths[i], "rb");
+        uint8_t pixel[3];
+        char got[sizeof(header) - 1];
+        expect(f && fread(got, 1, sizeof got, f) == sizeof got &&
+               memcmp(got, header, sizeof got) == 0 && fseek(f, 264 * 480 * 3, SEEK_CUR) == 0 &&
+               fread(pixel, 1, sizeof pixel, f) == sizeof pixel && memcmp(pixel, rgb[i], 3) == 0,
+               i ? "ge_snapshot_plain keeps the VRAM pixel" : "ge_snapshot keeps the VRAM pixel");
+        if (f) fclose(f);
+        remove(paths[i]);
+    }
+}
+
 /* #1374: a blocking sceGeListSync / sceGeDrawSync on a stalled list waits until a
  * producer thread advances the stall address (or a sceGeBreak(1) reset removes the
  * list); the producer first sleeps longer than any one scheduler yield, so a sync
@@ -112964,6 +112992,12 @@ static int hle_selftest_main(int argc, char **argv) {
         return s_failures ? 1 : 0;
     }
 
+    if (argc > 1 && strcmp(argv[1], "--ge-snapshots") == 0) {
+        test_ge_snapshots_read_vram();
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+
     if (argc > 1 && strcmp(argv[1], "--ge-thread") == 0) {
         test_ge_thread_runs_beside_the_guest();
         test_ge_thread_scenario_matches_the_synchronous_path();
@@ -113647,6 +113681,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_nested_frame_under_psp_callback_dispatch();
     test_nested_frame_handle_hygiene();
     test_ge_guest_sentinel();
+    /* The GE reads its capture switches once per process. */
+    expect(aot_spawn_self(argv[0], "--ge-snapshots") == 0, "both GE snapshots keep the VRAM pixel");
     test_ge_get_matrix();
     test_ge_sprite_subpixel_corners();
     test_ge_unset_callback_refuses_out_of_range_ids();

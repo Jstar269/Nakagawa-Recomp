@@ -2763,17 +2763,20 @@ class TestPlayerPackageRoute(unittest.TestCase):
         """A build --prepare starts and that fails stops with code 4, naming the stage it
         stopped at and its log, with no package and no PASS line (#3183 review, #3299)."""
         self.skip_if_toolchain_unavailable()
-        failure_message = "Synthetic build failure for --prepare exit-4 test."
+        disc = self.showcase_disc("showcase-build.iso")
+        for stage in ("preflight", "extract", "compile", "package"):
+            with self.subTest(stage=stage):
+                self.check_prepare_failure(disc, stage)
+
+    def check_prepare_failure(self, disc: Path, stage: str) -> None:
+        failure_message = f"The test build failed during {stage}."
         failing_root = write_failing_prepare_cli(
-            self.root / "failing-prepare-install",
-            stage="compile",
+            self.root / f"failing-prepare-{stage}",
+            stage=stage,
             exit_code=7,
             message=failure_message,
         )
-        completed = self.run_prepare_build(
-            self.showcase_disc("showcase-build.iso"),
-            install_root=failing_root,
-        )
+        completed = self.run_prepare_build(disc, install_root=failing_root)
         output = completed.stdout + completed.stderr
         self.assertEqual(completed.returncode, 4, output)
         self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
@@ -2782,10 +2785,9 @@ class TestPlayerPackageRoute(unittest.TestCase):
                            r"stage=(\S+) exit=(-?\d+)$", completed.stdout, re.M)
         self.assertIsNotNone(failed, output)
         assert failed is not None
-        self.assertEqual(failed.group(1), "compile", output)
+        self.assertEqual(failed.group(1), stage, output)
         self.assertEqual(failed.group(2), "7", output)
-        self.assertIn("[PLAYER] The build stopped", completed.stderr)
-        self.assertIn(failure_message, completed.stderr)
+        self.assertIn(f"[PLAYER] The build stopped: {failure_message}", completed.stderr)
         self.assertIn("Its log: ", completed.stderr)
         self.assertNotIn("PREPARE_RESULT status=PASS", completed.stdout)
         self.assert_prepare_progress(completed.stdout)
