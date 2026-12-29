@@ -5043,8 +5043,8 @@ void gui_pause_enter(void) {
     ge_thread_gate(GE_THREAD_WAIT_PRESENT);
 #endif
     s_pause_open = 1;
-    s_pause_profile.row_count = 0;
     sdl3vk_set_play_paused(1);   /* the display may sleep while paused (#3750) */
+    s_pause_profile.row_count = 0;
     gui_render_notice_dismiss();   /* any pause hides the render notice (#2151) */
     gui_pause_show_reset();
     s_pause_resume = 0;
