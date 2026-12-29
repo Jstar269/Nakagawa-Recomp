@@ -1892,7 +1892,8 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertEqual(report.get("optimization"),
                          {"recomp_opt": package_cache.PACKAGE_RECOMP_OPT, "fallback_units": []})
         self.assertIn("fonts: import your own PSP fonts; the public PGF reader is available for supported inputs (#474)", report.get("limits", []))
-        self.assertIn("PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)", report.get("limits", []))
+        # #5096: the runtime reads PGD-protected files of the disc by itself, so nothing about them is a limit.
+        self.assertNotIn("PGD", " ".join(report.get("limits", [])))
 
     def test_bad_executable_is_rejected_with_a_named_reason(self):
         bad_elf = self.root / "bad.elf"
@@ -7191,9 +7192,9 @@ class TestProductStatusCopy(unittest.TestCase):
     The player builds runtime packages from the library (#465/#469) and the
     clean-room public PGF reader landed in #474, closing #349, so wizard,
     checklist and completion-manifest text that still described those as
-    missing was a false product claim. Boundaries that really are unavailable
-    stay named with their tracking issue: PGD-protected data, and encrypted
-    executables the built-in tables cannot decrypt (#308).
+    missing was a false product claim. A boundary that really is unavailable
+    stays named with its tracking issue: encrypted executables the built-in
+    tables cannot decrypt (#308).
     """
 
     def _source(self, relative: str) -> str:
@@ -7273,20 +7274,14 @@ class TestProductStatusCopy(unittest.TestCase):
             "available for supported inputs.",
             cli_source,
         )
-        self.assertIn(
-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works.",
-            cli_source,
-        )
+        self.assertNotIn("PGD-protected data: unavailable", cli_source)
         report_source = self._source("tools/title_codegen_plan.py")
         self.assertIn(
             "fonts: import your own PSP fonts; the public PGF reader is "
             "available for supported inputs (#474)",
             report_source,
         )
-        self.assertIn(
-            "PGD-protected data: unavailable; broader ISO-to-Play support is in the works (#308)",
-            report_source,
-        )
+        self.assertNotIn("PGD-protected data: unavailable", report_source)
         self.assertNotIn("public font reader in the works (#349)", report_source)
 
 
