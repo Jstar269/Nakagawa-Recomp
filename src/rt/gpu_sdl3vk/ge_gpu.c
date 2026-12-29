@@ -9225,13 +9225,15 @@ static void tex_xs_collect(void) {
         s_xs_upload_bytes = 0;
     }
     NkTexScaleResult r;
-    for (int n = 0; n < 4; n++) {
-        if (s_xs_upload_bytes >= XS_UPLOAD_BYTES_PER_PRESENT) {
-            if (s_xs_upload_bytes != UINT64_MAX) s_cnt_xs_upload_capped++;
-            s_xs_upload_bytes = UINT64_MAX;   /* counted once per present */
-            break;
+    for (int n = 0; n < 4 && s_xs_upload_bytes != UINT64_MAX; n++) {
+        const uint64_t room = !s_xs_upload_bytes ? UINT64_MAX   /* a present's first copy, whatever its size */
+            : s_xs_upload_bytes < XS_UPLOAD_BYTES_PER_PRESENT ? XS_UPLOAD_BYTES_PER_PRESENT - s_xs_upload_bytes : 0u;
+        const int took = nk_tex_scale_take_fit(&r, room);
+        if (took < 0) {   /* the next one waits: counted once per present */
+            s_cnt_xs_upload_capped++;
+            s_xs_upload_bytes = UINT64_MAX;
         }
-        if (!nk_tex_scale_take(&r)) break;
+        if (took <= 0) break;
         TexEnt *e = NULL;
         for (int i = 0; i < s_tex_n && !e; i++)
             if (s_tex[i].xs.state == XS_QUEUED && s_tex[i].xs.serial == r.serial) e = &s_tex[i];

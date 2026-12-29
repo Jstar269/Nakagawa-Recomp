@@ -3320,6 +3320,14 @@ static int coherence_run_mip_scale(void) {
         const int plain = coherence_mip_hook_level(&c, 1, 0.5f, 16, span, 0);
         const uint64_t hash = fnv64(0, SR_HOST(0x04000000u), 0x200000u);
         ok = plain == want && s_cnt_xs_bound == bound;
+        if (i == 0) {   /* a present with room for level 0 alone stores none of the copy */
+            const uint64_t uploads = s_cnt_xs_uploads;
+            s_xs_upload_present = xs_now();
+            s_xs_upload_bytes = XS_UPLOAD_BYTES_PER_PRESENT - 64u * 16u;
+            tex_xs_collect();
+            ok = ok && s_cnt_xs_uploads == uploads;
+            s_xs_upload_present = UINT64_MAX;
+        }
         const int scaled = coherence_mip_hook_level(&c, 1, 0.5f, 16, span, 0);
         ok = ok && scaled == want && s_cnt_xs_bound > bound && s_tex_bound_scale == 2 &&
              s_tex_cur && s_tex_cur->xs.bytes == (64 + 16 + 4 + 1) * 16u &&

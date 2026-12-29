@@ -183,6 +183,9 @@ typedef struct NkTexScaleResult {
 /* Take one finished scale job, oldest first. Returns 1 and fills `out` (release it with
  * nk_tex_scale_release), or 0 when none is finished. Never waits, and never returns a work job. */
 int nk_tex_scale_take(NkTexScaleResult *out);
+/* The same, but the oldest one stays and -1 comes back when its pixels, all levels, are more than
+ * `limit` bytes. */
+int nk_tex_scale_take_fit(NkTexScaleResult *out, uint64_t limit);
 void nk_tex_scale_release(NkTexScaleResult *res);
 
 /* ---- work jobs: other host work on the same workers ---------------------------------------

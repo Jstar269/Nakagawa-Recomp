@@ -293,6 +293,8 @@ static void test_wrap_clamp(void) {
 
 /* ---- jobs ---------------------------------------------------------------------------------- */
 
+static int mip_side(int side, int level) { return side >> level ? side >> level : 1; }
+
 static void test_jobs(void) {
     enum { W = 20, H = 12, F = 2 };
     uint32_t tex[W * H], want[W * H * F * F];
@@ -354,16 +356,25 @@ static void test_jobs(void) {
     /* Every edge of each level must match scaling it alone, including a 1x1 tail. */
     CHECK(!nk_tex_scale_can_submit_chain(512, 512, 5, 8), "mip side above 2048");
     CHECK(!nk_tex_scale_can_submit_chain(8, 8, 2, 5), "mip past 1x1");
-    for (int wrap = 0; wrap < 4; wrap++) {
-        CHECK(nk_tex_scale_submit_chain(8, 3, tex, 8, 8, F, wrap & 1, wrap >> 1, 4), "mip submit");
+    static const int size[][2] = { { 8, 8 }, { 8, 2 }, { 2, 8 }, { 8, 1 }, { 1, 8 } };
+    for (int k = 0; k < 4 * (int)(sizeof size / sizeof size[0]); k++) {
+        const int w = size[k / 4][0], h = size[k / 4][1], wrap = k % 4;
+        uint64_t bytes = 0;
+        for (int l = 0; l < 4; l++) bytes += sizeof(*want) * mip_side(w * F, l) * mip_side(h * F, l);
+        CHECK(nk_tex_scale_submit_chain(8, 3, tex, w, h, F, wrap & 1, wrap >> 1, 4), "mip submit");
         nk_tex_scale_wait_idle();
-        CHECK(nk_tex_scale_take(&r), "mip result");
-        int off = 0;
-        for (int d = 8; d && r.rgba; d >>= 1) {
-            CHECK(nk_tex_scale_image(tex + off, d, d, F, wrap & 1, wrap >> 1, want) &&
-                  !memcmp(want, r.rgba + off * F * F, d * d * F * F * sizeof(*want)),
-                  "mip border: %dx%d, wrap %d", d, d, wrap);
-            off += d * d;
+        /* All four levels count, and a result that does not fit stays. */
+        CHECK(nk_tex_scale_take_fit(&r, bytes - 1u) == -1 && !r.rgba, "a mip result larger than the limit was taken");
+        CHECK(nk_tex_scale_take_fit(&r, bytes) == 1, "mip result");
+        for (int l = 0, from = 0, to = 0; l < 4 && r.rgba; l++) {
+            const int lw = mip_side(w, l), lh = mip_side(h, l);
+            const int ow = mip_side(w * F, l), oh = mip_side(h * F, l);   /* the image halves its own sides */
+            int same = nk_tex_scale_image(tex + from, lw, lh, F, wrap & 1, wrap >> 1, want);
+            for (int y = 0; y < oh && same; y++)
+                same = !memcmp(want + y * lw * F, r.rgba + to + y * ow, (size_t)ow * sizeof(*want));
+            CHECK(same, "mip border: %dx%d of %dx%d, wrap %d", lw, lh, w, h, wrap);
+            from += lw * lh;
+            to += ow * oh;
         }
         nk_tex_scale_release(&r);
     }

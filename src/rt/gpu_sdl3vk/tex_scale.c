@@ -693,13 +693,18 @@ int nk_tex_scale_on_worker(void) {
     return 0;
 }
 
-int nk_tex_scale_take(NkTexScaleResult *out) {
+int nk_tex_scale_take(NkTexScaleResult *out) { return nk_tex_scale_take_fit(out, UINT64_MAX); }
+
+int nk_tex_scale_take_fit(NkTexScaleResult *out, uint64_t limit) {
     memset(out, 0, sizeof(*out));
     if (!s_started) return 0;
+    int larger = 0;
     SDL_LockMutex(s_mx);
     for (;;) {
         Job *j = oldest_of(JOB_DONE, 1);
         if (!j) break;
+        larger = !j->failed && j->dst && nk_tex_scale_image_bytes(j->image_w, j->image_h, j->levels) > limit;
+        if (larger) break;
         j->state = JOB_FREE;
         const uint64_t host = j->host;
         s_host_bytes = host > s_host_bytes ? 0 : s_host_bytes - host;
@@ -719,7 +724,7 @@ int nk_tex_scale_take(NkTexScaleResult *out) {
         return 1;
     }
     SDL_UnlockMutex(s_mx);
-    return 0;
+    return -larger;
 }
 
 void nk_tex_scale_release(NkTexScaleResult *res) {
