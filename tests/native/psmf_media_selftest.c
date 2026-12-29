@@ -10622,6 +10622,8 @@ static uint32_t atrac_fuzz_rand(void) {
     return (uint32_t)((z ^ (z >> 31)) >> 32);
 }
 
+/* One draw to a statement: C leaves open which of two draws in one expression comes first, and a seed must give the
+ * same track with every compiler. */
 static uint32_t atrac_fuzz_pick(uint32_t low, uint32_t high) {
     return low + atrac_fuzz_rand() % (high - low + 1u);
 }
@@ -10771,7 +10773,8 @@ static void mutate_atrac_track(uint8_t *t, AtracFuzzTrack *track) {
     default: { /* bytes anywhere in the header region */
         uint32_t header = track->data_at + 8u;
         for (unsigned n = atrac_fuzz_pick(1u, 4u); n > 0u; n--) {
-            t[atrac_fuzz_rand() % header] = (uint8_t)atrac_fuzz_rand();
+            uint32_t at = atrac_fuzz_rand() % header;
+            t[at] = (uint8_t)atrac_fuzz_rand();
         }
         break;
     }
@@ -10886,8 +10889,9 @@ static int atrac_fuzz_drive(uint32_t id, uint32_t track_size, uint32_t buffer_si
                 uint32_t second = second_max > second_min ? atrac_fuzz_pick(second_min, second_max) : second_min;
                 (void)atrac_fuzz_call(NID_ATRAC_RESET_PLAY_POSITION, id, sample, first, second, 0u);
             } else {
-                (void)atrac_fuzz_call(NID_ATRAC_RESET_PLAY_POSITION, id, sample,
-                                      atrac_fuzz_rand() % 0x20000u, atrac_fuzz_rand() % 0x20000u, 0u);
+                uint32_t first = atrac_fuzz_rand() % 0x20000u;
+                uint32_t second = atrac_fuzz_rand() % 0x20000u;
+                (void)atrac_fuzz_call(NID_ATRAC_RESET_PLAY_POSITION, id, sample, first, second, 0u);
             }
             break;
         }
@@ -10896,8 +10900,9 @@ static int atrac_fuzz_drive(uint32_t id, uint32_t track_size, uint32_t buffer_si
             break;
         case 9: {
             uint32_t second = ATRAC_FUZZ_TRACK + atrac_fuzz_pick(0u, track_size);
-            (void)atrac_fuzz_call(NID_ATRAC_SET_SECOND_BUFFER, id, atrac_fuzz_rand() & 1u ? second : 0u,
-                                  atrac_fuzz_pick(0u, buffer_size), 0u, 0u);
+            if (atrac_fuzz_rand() & 1u) second = 0u;
+            uint32_t bytes = atrac_fuzz_pick(0u, buffer_size);
+            (void)atrac_fuzz_call(NID_ATRAC_SET_SECOND_BUFFER, id, second, bytes, 0u, 0u);
             break;
         }
         case 10:
@@ -10905,10 +10910,12 @@ static int atrac_fuzz_drive(uint32_t id, uint32_t track_size, uint32_t buffer_si
             (void)atrac_fuzz_call(NID_ATRAC_GET_BITRATE, id, w + 4u, 0u, 0u, 0u);
             (void)atrac_fuzz_call(NID_ATRAC_GET_MAX_SAMPLE, id, w + 8u, 0u, 0u, 0u);
             break;
-        default:
+        default: {
             /* Refill the fed track from the guest's side: the ring is guest memory. */
-            ((uint8_t *)SR_HOST(ATRAC_FUZZ_TRACK))[atrac_fuzz_rand() % buffer_size] = (uint8_t)atrac_fuzz_rand();
+            uint32_t at = atrac_fuzz_rand() % buffer_size;
+            ((uint8_t *)SR_HOST(ATRAC_FUZZ_TRACK))[at] = (uint8_t)atrac_fuzz_rand();
             break;
+        }
         }
         int32_t changed_at = 0;
         int words_intact = atrac_guard_intact(w, 32u, &changed_at);
