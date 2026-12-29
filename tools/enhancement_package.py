@@ -6403,6 +6403,17 @@ def rate_spread(blocks: Mapping[int, Sequence[int]]) -> float:
     return max(1.0, sum((n - rate * u) ** 2 / (rate * u) for n, u in used) / (len(used) - 1))
 
 
+def spread_exceeds(stock: Mapping[int, Sequence[int]], enhanced: Mapping[int, Sequence[int]], allowed: float) -> bool:
+    """Whether the enhanced run's spread is above ``allowed`` by more than chance gives with this many blocks (99 %)."""
+    variance = 0.0
+    for blocks, spread in ((stock, rate_spread(stock)), (enhanced, allowed)):
+        used = [n for n, updates in blocks.values() if updates]
+        if len(used) < 2 or not sum(used):
+            return False
+        variance += 2 / (len(used) - 1) + spread / sum(used)
+    return rate_spread(enhanced) > allowed * math.exp(RATE_Z * math.sqrt(variance))
+
+
 def compare_event_rate(n_stock: int, t_stock: float, n_enh: int, t_enh: float, ratio: float,
                        spread_stock: float = 1.0) -> dict[str, Any]:
     """Compare two event counts over game time against an expected rate ratio.
@@ -6418,8 +6429,8 @@ def compare_event_rate(n_stock: int, t_stock: float, n_enh: int, t_enh: float, r
     that and no more: where it is less even, the package may be the cause (#1732). The interval and
     the minimum take the two counts as that many times fewer events. When only this wider interval
     holds the expected ratio, it must stay clear of half and twice that ratio. One that reaches them
-    could not have found a rate that wrong, so the event is NOT_JUDGED. When the plain interval holds
-    the ratio, the event is a PASS either way, and ``clear`` says whether the run could have found it.
+    could not have found a rate that wrong, so the event is NOT_JUDGED. With enough events, a ratio in the
+    plain interval is a PASS either way, and ``clear`` says whether the run could have found it.
     """
     total: float = n_stock + n_enh
     spread_enh = 1 + ratio * (spread_stock - 1)
@@ -6516,6 +6527,7 @@ def compare_rates(stock: Mapping[str, Any], enhanced: Mapping[str, Any],
             # Reported, never judged: the right number of events at the wrong times.
             cmp["enhanced_spread"] = rate_spread(e["blocks"][spec]) if e else 1.0
             cmp["allowed_spread"] = 1 + ev["ratio"] * (spread_stock - 1)
+            cmp["uneven"] = spread_exceeds(s["blocks"][spec] if s else {}, e["blocks"][spec] if e else {}, cmp["allowed_spread"])
             cmp["unresolved"] = (s["unresolved"][spec] if s else 0) + (e["unresolved"][spec] if e else 0)
             entry["events"].append(cmp)
             if cmp["verdict"] == "FAIL":
@@ -6543,7 +6555,7 @@ def _rate_notes(c: Mapping[str, Any]) -> str:
         notes += f", spread {c['spread']:.1f}"
         if c["plain_low"] is not None:
             notes += f" (99 % {_fmt(c['plain_low'])}..{_fmt(c['plain_high'])} without it)"
-    if round(c["enhanced_spread"], 1) > round(c["allowed_spread"], 1):
+    if c["uneven"]:
         notes += f", the enhanced run's own spread is {c['enhanced_spread']:.1f} where {c['allowed_spread']:.1f} is expected"
     if c["verdict"] == "PASS" and not c["clear"]:
         notes += ", too few events to rule out half or twice the rate"

@@ -5162,6 +5162,23 @@ class TestEnhancementRateComparison(unittest.TestCase):
         self.assertGreater(ev["enhanced_spread"], 100)
         self.assertRegex(text, r"the enhanced run's own spread is 1\d\d\.\d where 1\.0 is expected")
 
+    def test_a_right_package_with_random_events_gets_no_note(self) -> None:
+        """#1732: both runs' events come at one rate, at random times. A spread is an estimate from 24 blocks, so
+        the enhanced run's is often a little above the stock run's. That says nothing about the package."""
+        def hits(hz: int, seed: int) -> dict[str, Any]:
+            rnd, counts = random.Random(seed), [0]
+            for _ in range(245 * hz):
+                counts.append(counts[-1] + (rnd.random() < 1 / hz))
+            return {"hits": lambda n, v: str(counts[n])}
+
+        above = 0
+        for seed in range(8):
+            _, text, data = self._run(hits(30, seed), hits(60, 100 + seed), "--event", "count:hits", seconds=240)
+            ev = data["report"]["phases"][0]["events"][0]
+            above += ev["enhanced_spread"] > ev["allowed_spread"] + 0.1
+            self.assertNotIn("own spread", text)
+        self.assertGreater(above, 0, "none of these runs tests the limit")
+
     def test_the_spread_weighs_both_runs_over_blocks_of_game_time(self) -> None:
         # The stock run's own 3, and 1 + 2 * (3 - 1) = 5 for the enhanced run: (3 * 400 + 5 * 100) / 500.
         self.assertAlmostEqual(enhancement_package.compare_event_rate(100, 240, 400, 240, 2.0, 3.0)["spread"], 3.4)
@@ -5185,6 +5202,9 @@ class TestEnhancementRateComparison(unittest.TestCase):
         ev = data["report"]["phases"][0]["events"][0]
         self.assertEqual((rc, ev["verdict"]), (0, "PASS"), text)
         self.assertGreater(ev["spread"], 2.0)
+        self.assertIn(f"PASS, spread {ev['spread']:.1f} (99 % {ev['plain_low']:.2f}..{ev['plain_high']:.2f} without it)", text)
+        own = enhancement_package.rate_spread(data["stock"]["phases"]["all"]["blocks"][self.ROLLS])
+        self.assertAlmostEqual(ev["allowed_spread"], 1 + 2 * (own - 1))
         plain = enhancement_package.compare_event_rate(ev["stock"], 240.0, ev["enhanced"], 240.0, 2.0)
         self.assertEqual(plain["verdict"], "FAIL")
         # A generator that really rolls once too often in every update is still found.
@@ -5205,6 +5225,9 @@ class TestEnhancementRateComparison(unittest.TestCase):
         burst = {"hits": lambda n, v: str(min(max(n - 900, 0), 40))}
         rc, text, data = self._run(burst, burst, "--event", "count:hits")
         self.assertEqual((rc, data["report"]["phases"][0]["events"][0]["verdict"]), (2, "NOT_JUDGED"), text)
+        # So the minimum comes before the plain interval, which holds the expected ratio here.
+        verdicts = [enhancement_package.compare_event_rate(400, 240, 400, 240, 1.0, spread)["verdict"] for spread in (1.0, 50.0)]
+        self.assertEqual(verdicts, ["PASS", "NOT_JUDGED"])
 
     def test_new_seeds_are_judged_as_an_event_when_named(self) -> None:
         a, c = 214013, 2531011
