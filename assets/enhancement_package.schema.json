@@ -923,7 +923,7 @@
       },
       "allOf": [
         {
-          "if": { "required": ["site_map"], "properties": { "site_map": { "maxProperties": 0 } } },
+          "if": { "required": ["site_map"], "properties": { "site_map": { "additionalProperties": false } } },
           "then": {
             "required": ["ace_parts", "sites"],
             "properties": {
