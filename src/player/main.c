@@ -5124,6 +5124,12 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             /* Off: the card. On: off at once (#4085). */
             player_app_set_local_play(app, !app->settings.local_play);
             break;
+        case PLAYER_UI_SETTINGS_ROOM_DETAILS: player_app_set_local_play(app, true); break;
+        case PLAYER_UI_SETTINGS_DISCOVER: player_app_discovery_request(app); break;
+        case PLAYER_UI_SETTINGS_PICK_ROOM:
+            if ((unsigned)choice_index < app->discovery.count)
+                (void)player_app_local_play_card_join(app, app->discovery.rooms[choice_index].address);
+            break;
         case PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE: (void)player_app_local_play_card_host(app); break;
         case PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW: player_app_online_play_not_now(app); break;
         case PLAYER_UI_SETTINGS_NEW_CONSOLE_ID: player_online_play_new_console_id(app); break;
@@ -13141,6 +13147,12 @@ static void player_local_network_tick(PlayerRun *run) {
         player_host_ask_local_network();
         run->local_network_checked_ms = 0;
     }
+    if (app->discovery_requested) {
+        if (player_run_window_seen(run))
+            player_app_discovery_tick(app, SDL_GetTicks(), player_host_local_network_allowed());
+        else if (app->discovery.open)
+            player_app_discovery_stop(app);
+    }
     if (nk_offline() || !player_app_uses_local_network(&app->settings)) {
         app->local_network_refused = false;
         app->local_play_address_gone = false;
@@ -13859,6 +13871,7 @@ static void player_frame_render(PlayerRun *run) {
 /* Stops the jobs and the game, saves, and tears the window down; the exit code. */
 static int player_shutdown(PlayerRun *run) {
     PlayerApp *app = &run->app;
+    player_app_discovery_stop(app);
     player_app_discard_launch_request(app);
     SDL_RemoveEventWatch(player_window_expose_watch, run);
     /* A binding made in the same moment as the quit is written before closing; a

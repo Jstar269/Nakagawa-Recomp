@@ -47858,6 +47858,37 @@ static void test_online_start_update_check(void) {
     printf("[PLAYER_STATE_TEST] an online game's version check, its card and its question PASS\n");
 }
 
+static void test_discovery_card(void) {
+    PlayerApp *app = calloc(1u, sizeof(*app));
+    assert(app);
+    player_app_init(app);
+    app->settings_path[0] = '\0';
+    player_app_discovery_request(app);
+    assert(!app->discovery_requested);
+    assert(player_app_local_play_card_join(app, "192.168.1.20"));
+    assert(!app->discovery_requested && !app->discovery.open);
+    player_app_discovery_request(app);
+    assert(player_app_take_local_network_ask(app));
+    player_app_discovery_tick(app, 0, false);
+    assert(!app->discovery.open && strstr(app->discovery_status, "Nearby devices"));
+
+    /* Put a loopback socket on the card. Never search a real interface. */
+    const NkLanHostAddress net = {0x7f000001u, 8u, "127.0.0.1/8"};
+    assert(nk_lan_discovery_start(&app->discovery, net, false, 0));
+    NkLanDiscovery host = {0};
+    assert(nk_lan_discovery_start(&host, net, true, 0));
+    assert(nk_lan_discovery_tick(&app->discovery, 0, NULL, NULL));
+    assert(nk_lan_discovery_tick(&host, 0, "Tennis", "S\xe2\x80\xae" "am"));
+    player_app_discovery_tick(app, 1, true);
+    assert(app->discovery.count == 1 && !strcmp(app->discovery.rooms[0].label, "S?am / Tennis"));
+    nk_lan_discovery_close(&host);
+    player_app_online_play_not_now(app);
+    assert(!app->discovery_requested && !app->discovery.open);
+    assert(nk_lan_discovery_start(&app->discovery, net, false, 0));
+    nk_lan_discovery_close(&app->discovery);
+    free(app);
+}
+
 static void test_local_joiner_turn_off_notice(void) {
     PlayerApp *app = calloc(1u, sizeof(*app));
     char off_path[MAX_PATH_LEN + 32u];
@@ -61190,6 +61221,7 @@ static int run_player_state_test(int argc, char **argv) {
         native_test_create_root("online-review");
         native_test_isolate_user_data_roots();
         test_online_start_update_check();
+        test_discovery_card();
         test_local_joiner_turn_off_notice();
         test_status_host_card_stays_pending();
         return 0;
@@ -61936,6 +61968,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_play_mode_upscale_settings();
     test_play_mode_movie_settings();
     test_online_start_update_check();
+    test_discovery_card();
     test_local_joiner_turn_off_notice();
     test_status_host_card_stays_pending();
     test_play_mode_latency_settings();

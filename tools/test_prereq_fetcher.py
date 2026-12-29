@@ -2299,7 +2299,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # active only when the user enables Online play or Local play in Settings (both off by default).
 # nk_adhoc_lan_host.c (#4085) is Local play's LAN host: it listens, on the one home-network
 # address the user chose, only while Local play hosts a game (off by default), and never
-# connects out (NETWORK_LISTEN_ALLOWLIST below).
+# connects out. The Local play card alone may ask the subnet for rooms or answer
+# a local request (UDP 27314/27315, NETWORK_LISTEN_ALLOWLIST below).
 NETWORK_EGRESS_ALLOWLIST = frozenset({
     "src/core/nk_adhoc_lan_host.c",
     "src/core/nk_adhoc_relay_client.c",
@@ -2544,7 +2545,7 @@ NETWORK_LISTEN_PATTERN = re.compile(
     r"|\bWSAAccept\b|\bAcceptEx\b|\bINADDR_ANY\b|\bin6addr_any\b|\bSO_BROADCAST\b|\bSOCK_DGRAM\b"
 )
 # What the LAN host must never do: connect out, look a name up, bind every interface, or send
-# datagrams (no broadcast discovery; maintainer decision 4 of 2026-12-09).
+# datagrams outside the card's discovery functions (decision of 2026-12-28).
 LAN_HOST_FORBIDDEN = re.compile(
     r"\bconnect\s*\(|\bgetaddrinfo\b|\bgethostbyname\w*|\bINADDR_ANY\b|\bin6addr_any\b"
     r"|\bSO_BROADCAST\b|\bSOCK_DGRAM\b|\bsendto\s*\(|\bIP_ADD_MEMBERSHIP\b|\bfopen\b|\bnk_fopen\w*"
@@ -2584,6 +2585,18 @@ class TestNetworkListenAllowlist(unittest.TestCase):
 
     def test_lan_host_never_connects_out_or_binds_every_interface(self) -> None:
         text = (REPO_ROOT / "src" / "core" / "nk_adhoc_lan_host.c").read_text(encoding="utf-8")
+        functions = {m[1]: m[0] for m in C_FUNCTION.finditer(text)}
+        for name, calls in (
+            ("nk_lan_discovery_start", ("SOCK_DGRAM", "SO_BROADCAST")),
+            ("discovery_send", ("sendto(",)),
+        ):
+            body = functions[name]
+            for call in calls:
+                self.assertEqual(body.count(call), 1)
+                text = text.replace(body, body.replace(call, ""))
+                body = body.replace(call, "")
+        self.assertIn("SO_DONTROUTE", functions["nk_lan_discovery_start"])
+        self.assertIn("IP_TTL", functions["nk_lan_discovery_start"])
         match = LAN_HOST_FORBIDDEN.search(text)
         self.assertIsNone(match, match.group(0) if match else "")
         for sample in ("connect(fd, addr, len)", "getaddrinfo(host", "htonl(INADDR_ANY)",

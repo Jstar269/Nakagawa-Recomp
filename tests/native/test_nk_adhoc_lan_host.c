@@ -3824,6 +3824,56 @@ static void test_stop_waits_for_the_network(void) {
     CHECK(told, "stop, late blocks: one try sent them in time");
 }
 
+/* Project protocol (#4085), no PSP counterpart. Only the destination of the
+ * broadcast changes in this test: both sockets use 127.0.0.1. */
+static void test_discovery(void) {
+    NkLanDiscovery host = {0}, find = {0};
+    const NkLanHostAddress net = {LOOPBACK_IP, 8u, "127.0.0.1/8"};
+    nk_offline_force_for_test(true);
+    CHECK(!nk_lan_discovery_start(&find, net, false, 0), "offline never searches");
+    nk_offline_force_for_test(false);
+    CHECK(nk_lan_discovery_start(&host, net, true, 0) &&
+          nk_lan_discovery_start(&find, net, false, 0), "open two discovery sockets");
+    if (!host.open || !find.open) return;
+    CHECK(nk_lan_discovery_tick(&find, 0, NULL, NULL), "ask once");
+    CHECK(nk_lan_discovery_tick(&host, 0, "Tennis", "Sam"), "answer");
+    CHECK(nk_lan_discovery_tick(&find, 999, NULL, NULL) && find.count == 1 &&
+          !strcmp(find.rooms[0].address, "127.0.0.1") && strstr(find.rooms[0].label, "Sam") &&
+          strstr(find.rooms[0].label, "Tennis"), "show the sender, player and game");
+    nk_lan_discovery_tick(&host, 999, "Tennis", "Sam");
+    CHECK(host.reads == 1, "no second request before one second");
+    nk_lan_discovery_tick(&find, 1000, NULL, NULL);
+    nk_lan_discovery_tick(&host, 1000, "Tennis", "Sam");
+    nk_lan_discovery_tick(&find, 1001, NULL, NULL);
+    CHECK(find.count == 1 && find.reads == 1, "repeat the question without duplicating a room");
+
+    struct sockaddr_in to = {0};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(LOOPBACK_IP);
+    to.sin_port = htons(27315);
+    unsigned char reply[77] = {'N','K','R','1',127,0,0,2,0x6a,0xb0,'S', [43] = 'T'};
+    find.count = 0;
+    for (int i = 0; i < 48; i++) {
+        int len = i == 1 ? 77 : i == 2 ? 75 : 76;
+        reply[7] = i == 0 ? 2 : 1;
+        reply[10] = i == 3 ? '\n' : 'S';
+        reply[43] = i == 4 ? 0xff : 'T';
+        reply[9] = i == 5 ? 0 : 0xb0;
+        reply[0] = i >= 6 ? '?' : 'N';
+        CHECK(sendto((TSock)host.fd, (const char *)reply, len, 0, (struct sockaddr *)&to, sizeof to) == len,
+              "inject a reply");
+    }
+    nk_lan_discovery_tick(&find, 1002, NULL, NULL);
+    CHECK(!find.count && find.reads == 16, "reject a borrowed address, bad size, text, port and flood");
+    nk_lan_discovery_tick(&find, 10000, NULL, NULL);
+    CHECK(!find.open, "a search ends after ten seconds");
+    CHECK(!nk_lan_discovery_tick(&host, 10000, NULL, NULL) && !host.open, "no host, no answers");
+    CHECK(nk_lan_discovery_start(&host, net, true, 11000), "open again");
+    nk_lan_discovery_close(&host);
+    CHECK(!host.open && nk_lan_discovery_start(&find, net, true, 11000), "leaving frees the port");
+    nk_lan_discovery_close(&find);
+}
+
 int main(void) {
 #ifdef _WIN32
     WSADATA wsa;
@@ -3832,6 +3882,7 @@ int main(void) {
         return 1;
     }
 #endif
+    test_discovery();
     test_address_rules();
     test_refused_start_opens_nothing();
     test_refused_listen_names_the_reason();

@@ -1655,7 +1655,7 @@ checks the list below, where each one is asked for, and what a refusal leaves wo
 | `ACCESS_NETWORK_STATE` | **Settings > Updates**: whether the connection may charge for data (`AppUpdate.connectionMayCharge`), so **Download** asks first there | Never: granted at install | Not applicable; when Android can't say, **Download** asks |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `WAKE_LOCK` | `BuildService`, while a package build runs on the device | Never: granted at install | Not applicable |
 | `POST_NOTIFICATIONS` | `BuildService`'s notification: the game's title and the build's percent | Android 13 and later, when a build on the device starts (not on its later progress) | The build runs as before; Android lists the service in its task manager instead of showing the notification |
-| `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title`, and Online play's when its server is on the home network | Android 17 and later, at Local play's **TURN ON**, or Online play's for such a server | Local play or Online play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed; so do the Online play page and the page of a running game that hosts a room |
+| `ACCESS_LOCAL_NETWORK` | Local play's sockets, in the launcher and in `:title`, and Online play's when its server is on the home network | Android 17 and later, at **Find rooms**, **Show room** or Local play's **TURN ON**, or Online play's for such a server | The card says Nearby devices is needed. Local play or Online play stays on, and its row in Settings > Online and developer says it can't connect until Nearby devices is allowed; so do the Online play page and the page of a running game that hosts a room |
 
 The sentence and Android's prompt come together: **Continue** shows the prompt, **Not now** shows nothing. One
 sentence shows at a time, and **Not now** (or closing the sentence) holds until the app is started again
@@ -1684,8 +1684,9 @@ build on Android (`title_page_can_build_here`), so nothing starts the service un
 [#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900) offers one.
 
 **Local play.** Local play opens plain TCP sockets by IPv4 address on the home network: the host binds the
-address its card names (`src/core/nk_adhoc_lan_host.c`) and the others connect to it by that address. It uses no
-Wi-Fi API, scan, broadcast or multicast. So it needs no `NEARBY_WIFI_DEVICES`, which Android requires only for
+address its card names (`src/core/nk_adhoc_lan_host.c`) and the others connect to it by that address.
+[Finding rooms](ONLINE_FEATURES.md#local-play) uses IPv4 UDP broadcast and unicast replies, without a
+Wi-Fi API, scan or multicast. So it needs no `NEARBY_WIFI_DEVICES`, which Android requires only for
 Wi-Fi APIs such as a local hotspot, Wi-Fi Direct, Wi-Fi Aware and scans, no `CHANGE_WIFI_MULTICAST_STATE`, and no
 location. On Android 11 to 16, `INTERNET` covers it. Android 17 adds
 [local network protection](https://developer.android.com/privacy-and-security/local-network-permission): for an
