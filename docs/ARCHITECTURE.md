@@ -930,7 +930,15 @@ rules to its own call before it fetches the next instruction. It compares the ta
 PC the call site named, never with the live `$ra`. When it reached that same call site and made the
 call inline, a `jr $ra` on another `$sp` ends the inner call first (#3730). A linked call the interpreter makes from a
 TAIL step, or from a run a checked generated site began, is a checked call too, so such a return
-can unwind through it. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
+can unwind through it. A `jr $ra` into the middle of a live frame (a longjmp, or a C++ throw that
+lands in a landing pad) runs the rest of that frame as the continuation of the call the frame is
+in, `sr_aot_return_boundary_run_live_frame`. That call's record stays on the boundary stack
+meanwhile, so a landing pad that runs a destructor and calls `_Unwind_Resume` can return into a
+frame further out (#4301). When the continuation ends, the call's end check looks at the record
+again; a second landing in the same frame is another turn of that loop, so a guest that throws
+and catches in a loop uses no more host stack. The exception is an `_Unwind_Resume` that runs in the
+interpreter: the catching frame's rest then runs inside the call it left, about 2.5 KB of host stack
+for each throw, and a loop of many thousands ends as `host-fiber-stack-exhausted`. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
 of `$sp`, in generated code and in the interpreter alike. A link write replaces any loaded word
 in its destination register before the delay slot can read it. Where only some ways to such a move
 loaded the word, generated code keeps a mark of the loaded registers while the body runs, as the

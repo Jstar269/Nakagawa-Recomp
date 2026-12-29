@@ -3645,15 +3645,12 @@ static void test_host_entries_return_through_the_host_return_address(const char 
           "boundary=target-not-executable issue=308" },
         { HOSTRET_FRAME_BAD, HOSTRET_FRAME_BAD, "boundary=unsupported-interpreter-form issue=308" },
         { HOSTRET_FRAME_NULL, HOSTRET_FRAME_NULL, "boundary=null-code-pointer issue=" },
-        { HOSTRET_PAST_INTERP, HOSTRET_OUTER_RESUME,
-          "boundary=aot-return-target-mismatch issue=1034" },
     };
     for (size_t i = 0; i < sizeof frame_stops / sizeof frame_stops[0]; i++) {
         hostret_frame_target = frame_stops[i].target;
         set_boot_event_file(event_path);
         s = hostret_state();
-        /* A live call around it all, where HOSTRET_PAST_INTERP returns to: past its own call. */
-        s.r[11] = HOSTRET_OUTER_RESUME;
+        /* A live call around it all, which must not go on after the stop. */
         CHECK(!sr_aot_return_boundary_begin(&s, HOSTRET_OUTER_RESUME, HOSTRET_OUTER_CALL_PC, 1u),
               "the enclosing call did not begin");
         result = dispatch_try(&s, HOSTRET_FRAME_CALL_PC);
@@ -3672,6 +3669,27 @@ static void test_host_entries_return_through_the_host_return_address(const char 
         sr_cpu_clear_flow(&s);
         remove(event_path);
     }
+    /* #4301: a continuation that returns past its own call, to where the live call around it all
+     * resumes, is no stop: a cleanup pad returns so through _Unwind_Resume. The frames in between
+     * end and that call goes on. Before, the record of the call whose frame ran was gone meanwhile,
+     * and this return was an aot-return-target-mismatch. */
+    hostret_frame_target = HOSTRET_PAST_INTERP;
+    set_boot_event_file(event_path);
+    s = hostret_state();
+    s.r[11] = HOSTRET_OUTER_RESUME;
+    const uint32_t enclosing_sp = s.r[29];
+    CHECK(!sr_aot_return_boundary_begin(&s, HOSTRET_OUTER_RESUME, HOSTRET_OUTER_CALL_PC, 1u),
+          "the enclosing call did not begin");
+    result = dispatch_try(&s, HOSTRET_FRAME_CALL_PC);
+    const int goes_on = !sr_aot_return_boundary_end(&s);
+    set_boot_event_file("");
+    CHECK(result == SR_GUEST_INTERP_CALL_RETURN && goes_on && s.flow_kind == SR_FLOW_NONE &&
+              s.r[3] == 0u && s.r[29] == enclosing_sp && sr_aot_return_boundary_top == NULL,
+          "a return out of a live frame did not reach the enclosing call (result=%d goes_on=%d "
+          "flow=%u sp=0x%08x)", result, goes_on, s.flow_kind, s.r[29]);
+    CHECK(boot_event_file_stops(event_path) == 0, "a good return recorded %d stops",
+          boot_event_file_stops(event_path));
+    remove(event_path);
     /* A later flow with another target is recorded once, under its own name and not the last. */
     set_boot_event_file(event_path);
     s = hostret_state();
