@@ -514,7 +514,7 @@ static void test_ge_vram_depth_bit13_absolute_xor(void) {
 }
 
 /* ---- Texture mip levels (#1373) ----
- * A through-mode sprite samples an 8x8 8888 texture whose levels 0-3 are one colour each,
+ * A through-mode sprite or triangle strip samples an 8x8 8888 texture whose levels 0-3 are one colour each,
  * so the colour drawn names the level the sampler chose. Level 1 stores its 4 texels per
  * row in a buffer 8 wide with magenta beyond them, which only a sampler ignoring that
  * level's own buffer width reaches. Levels 2 and 3 use buffer width 4: a linear texture's
@@ -545,15 +545,12 @@ static void mip_fill_texture(void) {
     }
 }
 
-/* Draw the texture (UV 0-8) onto a size x size sprite; return the one RGB colour the sprite
- * holds (framebuffer alpha is the stencil, which these draws leave alone), or 0 when it is
- * not uniform or the list did not end. */
-/* The route that submits the textured draw (#1373): PRIM, a BEZIER patch or immediate vertices.
- * Each reaches the sampler through its own entry in ge.c, and each must reach the mip-use count. */
-enum { MIP_ROUTE_PRIM, MIP_ROUTE_PATCH, MIP_ROUTE_IMMEDIATE };
+/* Each route into the sampler must reach the mip-use count (#1373). */
+enum { MIP_ROUTE_PRIM, MIP_ROUTE_STRIP, MIP_ROUTE_LARGE, MIP_ROUTE_PATCH, MIP_ROUTE_IMMEDIATE };
 
+/* Return the RGB colour of the size x size window, or 0 if it is not uniform. */
 static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_word,
-                               uint32_t min_filter, unsigned size) {
+                               uint32_t filter, unsigned size) {
     const float verts[10] = { 0.0f, 0.0f, (float)MIP_X, (float)MIP_Y, 0.0f,
                               8.0f, 8.0f, (float)(MIP_X + size), (float)(MIP_Y + size), 0.0f };
     memcpy(SR_HOST(MIP_VERTS), verts, sizeof verts);
@@ -577,7 +574,7 @@ static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_wor
     }
     W(0xC2, max_level << 16);               /* TEXMODE: highest level, unswizzled */
     W(0xC3, 3u);                            /* TEXFORMAT 8888 */
-    W(0xC6, min_filter);                    /* TEXFILTER, magnification nearest */
+    W(0xC6, filter);                        /* TEXFILTER */
     W(0xC7, 0u);                            /* TEXWRAP repeat */
     W(0xC8, level_word);                    /* TEXLEVEL */
     W(0xC9, 3u | 0x100u);                   /* TEXFUNC replace, RGBA */
@@ -606,21 +603,25 @@ static uint32_t mip_draw_route(int route, uint32_t max_level, uint32_t level_wor
         W(0xF7, (7u << 8) | 0xFFu | flags);                  /* second corner flushes the sprite */
     } else {
         W(0x12, 3u | (3u << 7) | (1u << 23));   /* float UV and position, through mode */
-        prim(6u, 2u, MIP_VERTS);
+        if (route == MIP_ROUTE_STRIP || route == MIP_ROUTE_LARGE) {
+            const float side = route == MIP_ROUTE_LARGE ? 6144.0f : (float)size;
+            const float x = MIP_X, y = MIP_Y;
+            const float strip[20] = { 0, 0, x, y, 0,         8, 0, x + side, y, 0,
+                                      0, 8, x, y + side, 0,  8, 8, x + side, y + side, 0 };
+            memcpy(SR_HOST(MIP_VERTS), strip, sizeof strip);
+            prim(4u, 4u, MIP_VERTS);
+        } else {
+            prim(6u, 2u, MIP_VERTS);
+        }
     }
     W(0x0C, 0u);
-    if (ge_run_list(MIP_LIST, 0) != 0) return 0u;
+    expect(ge_run_list(MIP_LIST, 0) == 0, "mip_draw", "list did not reach END");
     uint32_t first = MEM_R32(MIP_FB + (MIP_Y * 512u + MIP_X) * 4u) & 0x00FFFFFFu;
     for (unsigned y = 0; y < size; y++)
         for (unsigned x = 0; x < size; x++)
             if ((MEM_R32(MIP_FB + ((MIP_Y + y) * 512u + MIP_X + x) * 4u) & 0x00FFFFFFu) != first)
                 return 0u;
     return first;
-}
-
-static uint32_t mip_draw(uint32_t max_level, uint32_t level_word, uint32_t min_filter,
-                         unsigned size) {
-    return mip_draw_route(MIP_ROUTE_PRIM, max_level, level_word, min_filter, size);
 }
 
 /* ---- Sprites clamped to the scissor (#3407, path 5) ----
@@ -989,7 +990,7 @@ static void test_ge_texture_declared_size(void) {
     printf("TEXTURE_DECLARED_SIZE cases=%u\n", (unsigned)(sizeof cases / sizeof cases[0]));
 }
 
-static void test_ge_texture_mip_levels(void) {
+static void test_ge_texture_mip_levels(int route, const char *shape) {
     enum { RED = 0, GREEN = 1, BLUE = 2 };
     static const struct {
         const char *name;
@@ -1020,11 +1021,11 @@ static void test_ge_texture_mip_levels(void) {
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         uint32_t want = (cases[i].level >= 0 ? k_mip_color[cases[i].level] : 0x007F7Fu) & 0x00FFFFFFu;
         unsigned long mip_before = g_ge_mip_draws;
-        uint32_t got = mip_draw(cases[i].max_level, cases[i].level_word, cases[i].min_filter,
-                                cases[i].size);
+        uint32_t got = mip_draw_route(route, cases[i].max_level, cases[i].level_word,
+                                      cases[i].min_filter, cases[i].size);
         char detail[128];
-        snprintf(detail, sizeof detail, "sprite colour 0x%08" PRIx32 ", expected 0x%08" PRIx32,
-                 got, want);
+        snprintf(detail, sizeof detail, "%s colour 0x%08" PRIx32 ", expected 0x%08" PRIx32,
+                 shape, got, want);
         expect(got == want, cases[i].name, detail);
         /* The run's mip-use trace counts exactly the draws that sample levels: a mip filter and a
          * highest level above 0. It is the evidence that a title enables mipmapping (#1373). */
@@ -1033,7 +1034,33 @@ static void test_ge_texture_mip_levels(void) {
                  g_ge_mip_draws - mip_before, mip_expected);
         expect(g_ge_mip_draws - mip_before == mip_expected, "mip_use_trace", detail);
     }
-    printf("MIP cases=%u (software rasterizer)\n", (unsigned)(sizeof cases / sizeof cases[0]));
+    printf("MIP cases=%u (%s)\n", (unsigned)(sizeof cases / sizeof cases[0]), shape);
+}
+
+/* PSP-GE-MIP-001 uses solid colours. These checks preserve the software GE's filter
+ * choice and wide edges, neither of which that PSP recording measures. */
+static void test_ge_triangle_filters(void) {
+    static const uint32_t filters[] = { 0u, 0x101u, 1u, 0x100u };
+    static const unsigned sizes[] = { 5u, 16u };
+    uint32_t tile[4][16 * 16];
+    for (unsigned i = 0; i < 64u; i++)
+        MEM_W32(MIP_TEX + i * 4u, 0xFF000001u + i * 0x030201u);
+    for (unsigned s = 0; s < 2u; s++) {
+        const unsigned size = sizes[s], minified = size < 8u;
+        for (unsigned f = 0; f < 4u; f++) {
+            mip_draw_route(MIP_ROUTE_STRIP, 0u, 0u, filters[f], size);
+            for (unsigned i = 0; i < size * size; i++)
+                tile[f][i] = MEM_R32(MIP_FB + ((MIP_Y + i / size) * 512u + MIP_X + i % size) * 4u);
+        }
+        const size_t bytes = size * size * sizeof tile[0][0];
+        expect(memcmp(tile[0], tile[1], bytes) != 0, "triangle_filter", "nearest and linear look alike");
+        expect(memcmp(tile[2], tile[minified], bytes) == 0, "triangle_filter", "wrong minification filter");
+        expect(memcmp(tile[3], tile[!minified], bytes) == 0, "triangle_filter", "wrong magnification filter");
+    }
+    /* At the first corner the edge is nearly (6144 * 16)^2. The whole window
+     * samples texel (0, 0) unless the weight lost its high bits. */
+    expect(mip_draw_route(MIP_ROUTE_LARGE, 0u, 0u, 0u, 16u) == 1u,
+           "triangle_large", "wide edge changed the texel");
 }
 
 /* The span of a depth surface depends only on (base, stride) (#1296, #4664). Six surfaces asked for
@@ -9350,7 +9377,9 @@ int main(int argc, char **argv) {
     test_ge_zbuf_span_bounds_cache();
     test_ge_projected_texture();
     test_ge_texture_declared_size();
-    test_ge_texture_mip_levels();
+    test_ge_texture_mip_levels(MIP_ROUTE_PRIM, "sprite");
+    test_ge_texture_mip_levels(MIP_ROUTE_STRIP, "triangles");
+    test_ge_triangle_filters();
     test_ge_mip_use_trace_routes();
     test_ge_sprite_scissor_clamp();
     test_ge_matrix_cursors();

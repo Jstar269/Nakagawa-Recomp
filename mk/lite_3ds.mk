@@ -119,6 +119,7 @@ LITE_SMDH := $(LITE_OUT)/$(LITE_APP).smdh
 LITE_3DSX := $(LITE_OUT)/$(LITE_APP).3dsx
 
 LITE_DRIVER_CFLAGS := -Dmain=nk_lite_driver_main
+LITE_GE_CFLAGS := -O2
 LITE_GENERATED_CFLAGS := -fno-var-tracking -ftrack-macro-expansion=0
 # A change to the compiler, its flags or LITE_INPUT_DIGEST recompiles the objects. Build for 3DS
 # passes a digest of the sources and libraries there, because a release dates its files at the
@@ -126,7 +127,7 @@ LITE_GENERATED_CFLAGS := -fno-var-tracking -ftrack-macro-expansion=0
 LITE_INPUT_DIGEST ?=
 LITE_COMPILE_HASH := $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash --compiler "$(LITE_ARM)-gcc" \
 	--entry "flags=$(LITE_CFLAGS)" --entry "driver=$(LITE_DRIVER_CFLAGS)" --entry "generated=$(LITE_GENERATED_CFLAGS)" \
-	--entry "inputs=$(LITE_INPUT_DIGEST)")
+	--entry "ge=$(LITE_GE_CFLAGS)" --entry "inputs=$(LITE_INPUT_DIGEST)")
 ifeq ($(strip $(LITE_COMPILE_HASH)),)
 $(error Could not calculate the Lite ARM compile profile)
 endif
@@ -137,6 +138,7 @@ $(LITE_COMPILE_STAMP): $(BUILD_PROFILE_TOOL) $(if $(wildcard $(LITE_COMPILE_STAM
 	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob ".lite-compile-*" --value "$(LITE_COMPILE_HASH)"
 
 $(LITE_OUT)/arm/src/rt/driver.o: private LITE_CFLAGS += $(LITE_DRIVER_CFLAGS)
+$(LITE_OUT)/arm/src/rt/ge.o: private LITE_CFLAGS += $(LITE_GE_CFLAGS)
 $(LITE_OUT)/arm/%.o: %.c $(LITE_COMPILE_STAMP) $(TITLE_CONFIG_HEADER) $(LITE_LAYOUT)
 	@mkdir -p "$(@D)"
 	$(LITE_ARM)-gcc $(LITE_CFLAGS) -MMD -MP -c "$<" -o "$@"
