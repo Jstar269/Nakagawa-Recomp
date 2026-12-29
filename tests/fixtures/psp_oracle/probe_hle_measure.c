@@ -128,6 +128,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_LIBC_POINTERS 236
 #define HLE_CASE_ASYNC_POOLS 291
 #define HLE_CASE_FONT_CALLS 250
+#define HLE_CASE_GAMEDATA_DISC 308
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -248,6 +249,11 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-utility-attended-gamedata"
 #define HLE_TEST_ID "PSP-HLE-UTILITY-DIALOG-005"
 #define HLE_LOG "host0:/hle_utility_attended_gamedata_log.txt"
+#define NK_PROBE_DIALOG_FRAME   /* a person answers its dialogs */
+#elif PSP_ORACLE_CASE == HLE_CASE_GAMEDATA_DISC
+#define HLE_CAMPAIGN_ID "hle-gamedata-disc"
+#define HLE_TEST_ID "PSP-HLE-UTILITY-DIALOG-006"
+#define HLE_LOG "host0:/hle_gamedata_disc_log.txt"
 #define NK_PROBE_DIALOG_FRAME   /* a person answers its dialogs */
 #elif PSP_ORACLE_CASE == HLE_CASE_ADHOCCTL_SWITCH
 #define HLE_CAMPAIGN_ID "hle-adhocctl-switch"
@@ -13980,6 +13986,516 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_ASYNC_POOLS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_GAMEDATA_DISC
+/* hle-gamedata-disc (308, PSP-HLE-UTILITY-DIALOG-006), #3387: the gamedata install dialog with a game disc in the drive,
+   from its first question to its end. The run of 2026-12-01 (boot 284) showed what the dialog puts on the Memory Stick,
+   but not how it ends or what it leaves in its block.
+
+   Game context, a person at the console, a game disc with PSP_GAME/INSDIR in the drive. Four runs, each over a picture
+   of one colour that tells the person what to press:
+
+   - ask, red, mode 1: Circle, so nothing is installed. If the dialog copies without a question, it is aborted ten
+     seconds later.
+   - yes, green, mode 1: Cross. Everything is copied.
+   - quiet, blue, mode 0, over what the run before installed: nothing to press.
+   - cut, grey, mode 0, with the folder removed first: nothing to press, Abort after ten seconds of copying.
+
+   Memory Stick: the dialog gets names of this project's own, so that it writes into GI_DIR. No run begins when that folder
+   is there already, when the disc has more than 460 MiB to install or when less than 600 MiB are free. The program itself
+   removes only the regular files directly in GI_DIR, and then GI_DIR. No byte of the disc's files is recorded: yes-same
+   only counts equal pieces.
+
+   A dialog that is up when its time is over gets one Abort while it is RUNNING, and never a ShutdownStart before FINISHED
+   (on boot 276 that call never returned). If it stays up for 20 seconds more, the later rows are SKIP, the folder is left
+   alone and the program refuses to be unloaded. The PSP then needs a power cycle, once the Memory Stick's light is off.
+
+   Every change of status is a step marker at once, except to SHUTDOWN, which a marker would hide; so is every tenth second
+   of a dialog. Rows (24 words where nothing is said; a SKIP's result is a GI_WHY_*):
+
+   - precheck (10): sceUmdCheckMedium, the drive's state, sceUmdActivate (1: it was ready), INSDIR's sceIoDopen, its files,
+     their KiB, free MiB on the Memory Stick, GI_DIR's sceIoGetstat, other entries of INSDIR, GI_WHY_* (0: go on).
+   - disc-files: INSDIR as <run>-folder shows GI_DIR.
+   - <run>-changes-0 and -1: three changes of status, 8 words each: ms since InitStart, status, the result word (+0x1c),
+     progress (+0x55c), +0x560, +0x564, polls before, buttons held.
+   - <run>-progress-0 to -4: when (ms) each progress from 0 to 119 was first there.
+   - <run>-end: InitStart, how it ended (GI_END_*), ms, last status, polls, Update calls, the first Update's answer, the
+     last one's, how many were not 0, ShutdownStart's answer and ms, Abort's answer and ms, all buttons pressed, ms of
+     the first, result word, progress, +0x560, +0x564, the ms progress last changed, how often it was past 119, changes of
+     status, GetStatus once more, free MiB.
+   - <run>-block: how many words of its block the dialog changed, then offset and value of the first eleven.
+   - <run>-folder: GI_DIR's sceIoDopen, regular files, other entries, sceIoDclose, and size and name (12 bytes) of five.
+   - yes-same: four files of the disc: size there, size of the copy, pieces of 32 KiB read from both, how many were equal,
+     the first that was not, how many could not be read.
+   - yes-sfo (4) and sfo-0 to sfo-51: the PARAM.SFO the dialog wrote; quiet-sfo (4): the same file after the next run. The
+     four words: bytes read, equal to yes's, the first byte that is not, bytes of yes's.
+   - removed-0 and removed-1 (8): sceIoDopen, files, other entries, removed, the last refusal, sceIoRmdir, sceIoGetstat
+     after it, free MiB. */
+#include <pspctrl.h>
+#include <psppower.h>
+#include <pspumd.h>
+
+#define GI_GAME_NAME "NKORACLE0"
+#define GI_DATA_NAME "GDI1"
+#define GI_DIR "ms0:/PSP/SAVEDATA/" GI_GAME_NAME GI_DATA_NAME
+#define GI_DISC_DIR "disc0:/PSP_GAME/INSDIR"
+#define GI_ABSENT 0x80010002u        /* sceIoGetstat: no such file or directory */
+#define GI_NEED_MIB 600u
+#define GI_MOST_KIB (460u * 1024u)
+#define GI_DISC_WAIT_US 10000000u
+#define GI_GRACE_US 20000000u        /* after a run's time, and after an Abort */
+#define GI_IDLE_US 5000000u          /* a dialog that never starts */
+#define GI_COLOUR_VBLANKS 120u
+#define GI_FILES 16u
+#define GI_NAME_BYTES 64u
+#define GI_DIR_READS 64u
+#define GI_PIECE 32768u
+#define GI_PIECES 16u
+#define GI_WORDS 24u
+#define GI_CHANGES 6u
+#define GI_CHANGE_WORDS 8u
+#define GI_STEPS 120u                /* values of progress */
+#define GI_BUTTONS 0x1FFFFu          /* the ones a finger presses */
+#define GI_SFO_ROWS 52u
+#define GI_SFO_BYTES (GI_SFO_ROWS * GI_WORDS * 4u)
+
+/* The dialog's block, 0x598 bytes, as case 161 fills it. */
+#define GI_BLOCK_WORDS 0x166u
+#define GI_W_RESULT (0x1cu / 4u)
+#define GI_W_MODE (0x30u / 4u)
+#define GI_W_PROGRESS (0x55cu / 4u)
+
+enum { GI_NONE, GI_INIT, GI_RUNNING, GI_FINISHED, GI_SHUTDOWN };
+enum { GI_GO, GI_WHY_NO_DISC, GI_WHY_NO_INSDIR, GI_WHY_TOO_LARGE, GI_WHY_NO_SPACE, GI_WHY_FOLDER_THERE, GI_WHY_STUCK };
+enum { GI_END_GONE, GI_END_STUCK, GI_END_REFUSED, GI_END_NEVER_BEGAN, GI_END_NO_STATUS };
+
+_Static_assert(GI_WORDS <= HLE_MAX_WORDS && GI_CHANGES * GI_CHANGE_WORDS == 2u * GI_WORDS && GI_STEPS == 5u * GI_WORDS,
+               "the arrays are whole records");
+
+int nkUtilGamedataInstallInitStart(void *param);
+int nkUtilGamedataInstallGetStatus(void);
+int nkUtilGamedataInstallUpdate(int speed);
+int nkUtilGamedataInstallShutdownStart(void);
+int nkUtilGamedataInstallAbort(void);
+
+typedef struct {
+    const char *tag;
+    uint32_t mode;
+    uint32_t colour;
+    uint32_t time_us;        /* then Abort */
+    uint32_t copying_us;     /* Abort this long after copying was seen; 0: no */
+} GiRun;
+
+typedef struct {
+    uint32_t size;
+    char name[GI_NAME_BYTES];
+} GiFile;
+
+typedef struct {
+    int opened;
+    int closed;
+    uint32_t files;
+    uint32_t others;
+    uint32_t kib;
+    GiFile file[GI_FILES];
+} GiList;
+
+static uint32_t s_gi_block[GI_BLOCK_WORDS] __attribute__((aligned(64)));
+static uint32_t s_gi_given[GI_BLOCK_WORDS];
+static uint32_t s_gi_changes[GI_CHANGES * GI_CHANGE_WORDS];
+static uint32_t s_gi_steps[GI_STEPS];
+static uint32_t s_gi_end[GI_WORDS];
+static uint32_t s_gi_sfo[2][GI_SFO_BYTES / 4u];
+static uint8_t s_gi_piece[2][GI_PIECE] __attribute__((aligned(64)));
+static GiList s_gi_disc, s_gi_list;
+static SceIoDirent s_gi_entry;
+static uint32_t s_gi_why;
+static int s_gi_activated;               /* this program started the drive */
+
+/* A row, or a SKIP that says why when there is nothing to record. */
+static void gi_row(const char *tag, const char *what, uint32_t result, const uint32_t *w, uint32_t count)
+{
+    static const uint32_t none[GI_WORDS];
+    static char name[32];
+    snprintf(name, sizeof(name), "%s-%s", tag, what);
+    if (w != NULL) hle_record(name, "PASS", result, w, count);
+    else hle_record(name, "SKIP", s_gi_why, none, count);
+}
+
+static const char *gi_path(const char *dir, const char *name)
+{
+    static char path[sizeof(GI_DIR) + GI_NAME_BYTES];
+    _Static_assert(sizeof(GI_DISC_DIR) <= sizeof(GI_DIR), "both folders fit");
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    return path;
+}
+
+/* The regular files directly in a folder. A name as long as GI_NAME_BYTES counts as another entry. */
+static void gi_list(const char *dir, GiList *list)
+{
+    memset(list, 0, sizeof(*list));
+    hle_step("folder-open");
+    list->opened = sceIoDopen(dir);
+    if (list->opened < 0) return;
+    for (uint32_t i = 0; i < GI_DIR_READS; i++) {
+        memset(&s_gi_entry, 0, sizeof(s_gi_entry));
+        hle_step("folder-read");
+        if (sceIoDread(list->opened, &s_gi_entry) <= 0) break;
+        const char *name = s_gi_entry.d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        uint32_t length = 0;
+        for (; length < GI_NAME_BYTES && name[length] != '\0'; length++) {}
+        if (!FIO_S_ISREG(s_gi_entry.d_stat.st_mode) || length == 0u || length == GI_NAME_BYTES ||
+            list->files == GI_FILES) {
+            list->others++;
+            continue;
+        }
+        GiFile *file = &list->file[list->files++];
+        memcpy(file->name, name, length + 1u);
+        file->size = (uint32_t)s_gi_entry.d_stat.st_size;
+        list->kib += file->size / 1024u + 1u;
+    }
+    hle_step("folder-close");
+    list->closed = sceIoDclose(list->opened);
+}
+
+static void gi_list_row(const char *tag, const char *what, const GiList *list)
+{
+    uint32_t w[GI_WORDS] = {(uint32_t)list->opened, list->files, list->others, (uint32_t)list->closed};
+    for (uint32_t i = 0; i < 5u && i < list->files; i++) {
+        w[4u + 4u * i] = list->file[i].size;
+        memcpy(&w[5u + 4u * i], list->file[i].name, 12u);
+    }
+    gi_row(tag, what, w[0], w, GI_WORDS);
+}
+
+static uint32_t gi_free_mib(void)
+{
+    uint32_t info[5] = {0, 0, 0, 0, 0};
+    uint32_t *to = info;
+    if (sceIoDevctl("ms0:", 0x02425818, &to, sizeof(to), NULL, 0) < 0) return 0u;
+    return (uint32_t)(((uint64_t)info[1] * info[3] * info[4]) >> 20);
+}
+
+static void gi_precheck(void)
+{
+    static SceIoStat stat;
+    uint32_t w[10];
+    hle_step("precheck-drive");
+    w[0] = (uint32_t)sceUmdCheckMedium();
+    w[1] = (uint32_t)sceUmdGetDriveStat();
+    w[2] = 1u;
+    if ((int)w[0] > 0 && (w[1] & PSP_UMD_READY) == 0u) {
+        w[2] = (uint32_t)sceUmdActivate(1, "disc0:");
+        s_gi_activated = (int)w[2] >= 0;
+        if (s_gi_activated) (void)sceUmdWaitDriveStatWithTimer(PSP_UMD_READY, GI_DISC_WAIT_US);
+    }
+    s_gi_disc.opened = -1;
+    if ((int)w[0] > 0 && ((uint32_t)sceUmdGetDriveStat() & PSP_UMD_READY) != 0u) {
+        hle_step("precheck-disc");
+        gi_list(GI_DISC_DIR, &s_gi_disc);
+        s_gi_why = s_gi_disc.opened < 0 || s_gi_disc.files == 0u || s_gi_disc.others != 0u ? GI_WHY_NO_INSDIR : GI_GO;
+    } else {
+        s_gi_why = GI_WHY_NO_DISC;
+    }
+    w[3] = (uint32_t)s_gi_disc.opened;
+    w[4] = s_gi_disc.files;
+    w[5] = s_gi_disc.kib;
+    hle_step("precheck-memory-stick");
+    w[6] = gi_free_mib();
+    w[7] = (uint32_t)sceIoGetstat(GI_DIR, &stat);
+    w[8] = s_gi_disc.others;
+    if (w[7] != GI_ABSENT) s_gi_why = GI_WHY_FOLDER_THERE;
+    else if (s_gi_why == GI_GO && s_gi_disc.kib > GI_MOST_KIB) s_gi_why = GI_WHY_TOO_LARGE;
+    else if (s_gi_why == GI_GO && w[6] < GI_NEED_MIB) s_gi_why = GI_WHY_NO_SPACE;
+    w[9] = s_gi_why;
+    hle_record("precheck", "PASS", s_gi_why, w, 10u);
+}
+
+static void gi_fill(uint32_t mode)
+{
+    static const struct { uint32_t offset; const char *text; } texts[] = {
+        {0x34u, GI_GAME_NAME}, {0x44u, GI_DATA_NAME}, {0x58u, "Nakagawa oracle probe"},
+        {0xd8u, "Probe data"}, {0x158u, "The probe removes this again"},
+    };
+    memset(s_gi_block, 0, sizeof(s_gi_block));
+    s_gi_block[0] = sizeof(s_gi_block);
+    s_gi_block[1] = 1u;                  /* English */
+    s_gi_block[2] = 1u;                  /* Cross accepts */
+    s_gi_block[3] = 17u;                 /* the priorities of its threads */
+    s_gi_block[4] = 19u;
+    s_gi_block[5] = 18u;
+    s_gi_block[6] = 16u;
+    s_gi_block[GI_W_RESULT] = HLE_SENTINEL;
+    s_gi_block[GI_W_MODE] = mode;
+    for (uint32_t i = 0; i < sizeof(texts) / sizeof(texts[0]); i++) {
+        memcpy((char *)s_gi_block + texts[i].offset, texts[i].text, strlen(texts[i].text) + 1u);
+    }
+    s_gi_block[0x558u / 4u] = 1u;        /* parental level */
+    for (uint32_t i = 0; i < 3u; i++) s_gi_block[GI_W_PROGRESS + i] = HLE_SENTINEL;
+    memcpy(s_gi_given, s_gi_block, sizeof(s_gi_given));
+}
+
+/* What the dialog shows right now, on the log at once. */
+static void gi_mark(const char *tag, const char *what, uint32_t now)
+{
+    static char step[96];
+    snprintf(step, sizeof(step), "%s-%s-at-%u-ms-result-%x-progress-%x", tag, what, (unsigned int)(now / 1000u),
+             (unsigned int)s_gi_block[GI_W_RESULT], (unsigned int)s_gi_block[GI_W_PROGRESS]);
+    hle_step(step);
+}
+
+/* One dialog, from InitStart until it is gone. Returns GI_END_*. */
+static uint32_t gi_drive(const GiRun *run)
+{
+    static const char *const names[5] = {"none", "init", "running", "finished", "shutdown"};
+    uint32_t *const end = s_gi_end;
+    uint32_t last = HLE_SENTINEL, progress = HLE_SENTINEL, limit = run->time_us, beat = 0, tick = 0, active = 0;
+    static SceCtrlData pad;
+    for (uint32_t i = 0; i < GI_WORDS; i++) end[i] = HLE_SENTINEL;
+    memset(s_gi_changes, 0, sizeof(s_gi_changes));
+    for (uint32_t i = 0; i < GI_STEPS; i++) s_gi_steps[i] = HLE_SENTINEL;
+    end[4] = end[5] = end[8] = end[13] = end[20] = end[21] = 0u;
+    gi_fill(run->mode);
+    gi_mark(run->tag, "start", 0u);
+    const uint32_t from = sceKernelGetSystemTimeLow();
+    end[0] = (uint32_t)nkUtilGamedataInstallInitStart(s_gi_block);
+    if ((int)end[0] < 0) {
+        end[2] = 0u;
+        return GI_END_REFUSED;
+    }
+    for (;;) {
+        hle_frame_begin(run->colour);
+        const uint32_t now = sceKernelGetSystemTimeLow() - from;
+        const uint32_t status = (uint32_t)nkUtilGamedataInstallGetStatus();
+        const uint32_t shown = s_gi_block[GI_W_PROGRESS];
+        end[2] = now / 1000u;
+        end[3] = status;
+        const uint32_t held = sceCtrlPeekBufferPositive(&pad, 1) > 0 ? pad.Buttons & GI_BUTTONS : 0u;
+        if (held != 0u && end[13] == 0u) end[14] = now / 1000u;
+        end[13] |= held;
+        if (shown != progress) {
+            progress = shown;
+            end[19] = now / 1000u;
+            if (shown >= GI_STEPS) end[20]++;
+            else if (s_gi_steps[shown] == HLE_SENTINEL) s_gi_steps[shown] = now / 1000u;
+            if (run->copying_us != 0u && end[11] == HLE_SENTINEL && shown - 1u < 100u && now + run->copying_us < limit) {
+                limit = now + run->copying_us;
+            }
+        }
+        if (status != last) {
+            if (end[21] < GI_CHANGES) {
+                const uint32_t w[GI_CHANGE_WORDS] = {now / 1000u, status, s_gi_block[GI_W_RESULT], shown,
+                                                    s_gi_block[GI_W_PROGRESS + 1u], s_gi_block[GI_W_PROGRESS + 2u], end[4], held};
+                memcpy(&s_gi_changes[end[21] * GI_CHANGE_WORDS], w, sizeof(w));
+            }
+            end[21]++;
+            last = status;
+            if (status != GI_SHUTDOWN) gi_mark(run->tag, status < 5u ? names[status] : "no-status", now);
+        } else if (now - beat >= 10000000u) {
+            beat = now;
+            gi_mark(run->tag, "alive", now);
+        }
+        if (now - tick >= 1000000u) {
+            tick = now;
+            (void)scePowerTick(PSP_POWER_TICK_ALL);   /* no sleep while the dialog copies */
+        }
+        end[4]++;
+        if (status > GI_SHUTDOWN) return GI_END_NO_STATUS;
+        if (status == GI_NONE) {
+            if (active) return GI_END_GONE;
+            if (now >= GI_IDLE_US) return GI_END_NEVER_BEGAN;
+        } else {
+            active = 1u;
+        }
+        if (status == GI_RUNNING) {
+            if (now >= limit && end[11] == HLE_SENTINEL) {
+                gi_mark(run->tag, "abort", now);
+                end[12] = now / 1000u;
+                end[11] = (uint32_t)nkUtilGamedataInstallAbort();
+                limit = now;
+            }
+            const uint32_t rc = (uint32_t)nkUtilGamedataInstallUpdate(1);
+            if (end[5] == 0u) end[6] = rc;
+            end[5]++;
+            end[7] = rc;
+            if (rc != 0u) end[8]++;
+        } else if (status == GI_FINISHED && end[10] == HLE_SENTINEL) {
+            gi_mark(run->tag, "shutdown", now);
+            end[10] = now / 1000u;
+            end[9] = (uint32_t)nkUtilGamedataInstallShutdownStart();
+        }
+        if (now >= limit + GI_GRACE_US) return GI_END_STUCK;
+        (void)sceDisplayWaitVblankStart();
+        hle_frame_end();
+    }
+}
+
+static void gi_run(const GiRun *run)
+{
+    static const char *const changes[2] = {"changes-0", "changes-1"};
+    static const char *const steps[5] = {"progress-0", "progress-1", "progress-2", "progress-3", "progress-4"};
+    uint32_t block[GI_WORDS] = {0};
+    const int go = s_gi_why == GI_GO;
+    if (go) {
+        for (uint32_t i = 0; i < GI_COLOUR_VBLANKS; i++) {      /* time to see the colour */
+            hle_frame_begin(run->colour);
+            (void)sceDisplayWaitVblankStart();
+            hle_frame_end();
+        }
+        s_gi_end[1] = gi_drive(run);
+        s_gi_end[15] = s_gi_block[GI_W_RESULT];
+        for (uint32_t i = 0; i < 3u; i++) s_gi_end[16u + i] = s_gi_block[GI_W_PROGRESS + i];
+        s_gi_end[22] = (uint32_t)nkUtilGamedataInstallGetStatus();
+        if (s_gi_end[1] == GI_END_STUCK || s_gi_end[1] == GI_END_NO_STATUS) s_gi_why = GI_WHY_STUCK;
+        else s_gi_end[23] = gi_free_mib();
+        for (uint32_t i = 0; i < GI_BLOCK_WORDS; i++) {
+            if (s_gi_block[i] == s_gi_given[i]) continue;
+            if (block[0] < 11u) {
+                block[1u + 2u * block[0]] = i * 4u;
+                block[2u + 2u * block[0]] = s_gi_block[i];
+            }
+            block[0]++;
+        }
+    }
+    for (uint32_t i = 0; i < 2u; i++) {
+        gi_row(run->tag, changes[i], s_gi_end[21], go ? &s_gi_changes[i * GI_WORDS] : NULL, GI_WORDS);
+    }
+    for (uint32_t i = 0; i < 5u; i++) {
+        gi_row(run->tag, steps[i], s_gi_end[16], go ? &s_gi_steps[i * GI_WORDS] : NULL, GI_WORDS);
+    }
+    gi_row(run->tag, "end", s_gi_end[1], go ? s_gi_end : NULL, GI_WORDS);
+    gi_row(run->tag, "block", block[0], go ? block : NULL, GI_WORDS);
+    if (s_gi_why == GI_GO) {
+        gi_list(GI_DIR, &s_gi_list);
+        gi_list_row(run->tag, "folder", &s_gi_list);
+    } else {
+        gi_row(run->tag, "folder", 0u, NULL, GI_WORDS);
+    }
+}
+
+/* Whether the files on the Memory Stick are the disc's, from up to 16 pieces of each. */
+static void gi_same(void)
+{
+    uint32_t w[GI_WORDS] = {0};
+    const int go = s_gi_why == GI_GO;
+    for (uint32_t i = 0; go && i < 4u && i < s_gi_disc.files; i++) {
+        const GiFile *file = &s_gi_disc.file[i];
+        uint32_t *out = &w[6u * i];
+        const uint32_t pieces = (file->size + GI_PIECE - 1u) / GI_PIECE;
+        hle_step("yes-same");
+        const SceUID disc = sceIoOpen(gi_path(GI_DISC_DIR, file->name), PSP_O_RDONLY, 0);
+        const SceUID copy = sceIoOpen(gi_path(GI_DIR, file->name), PSP_O_RDONLY, 0);
+        out[0] = file->size;
+        out[1] = copy < 0 ? (uint32_t)copy : (uint32_t)sceIoLseek32(copy, 0, PSP_SEEK_END);
+        out[4] = HLE_SENTINEL;
+        for (uint32_t n = 0; disc >= 0 && copy >= 0 && n < GI_PIECES && n < pieces; n++) {
+            const uint32_t piece = pieces <= GI_PIECES ? n : (pieces - 1u) * n / (GI_PIECES - 1u);
+            const uint32_t place = piece * GI_PIECE, left = file->size - place, size = left < GI_PIECE ? left : GI_PIECE;
+            const int read = sceIoLseek32(disc, (int)place, PSP_SEEK_SET) == (int)place &&
+                             sceIoLseek32(copy, (int)place, PSP_SEEK_SET) == (int)place &&
+                             sceIoRead(disc, s_gi_piece[0], size) == (int)size &&
+                             sceIoRead(copy, s_gi_piece[1], size) == (int)size;
+            if (!read) {
+                out[5]++;
+                continue;
+            }
+            out[2]++;
+            if (memcmp(s_gi_piece[0], s_gi_piece[1], size) == 0) out[3]++;
+            else if (out[4] == HLE_SENTINEL) out[4] = piece;
+        }
+        if (disc >= 0) (void)sceIoClose(disc);
+        if (copy >= 0) (void)sceIoClose(copy);
+    }
+    gi_row("yes", "same", w[3], go ? w : NULL, GI_WORDS);
+}
+
+/* PARAM.SFO after yes (0) and after quiet (1). */
+static void gi_sfo(const char *tag, uint32_t which)
+{
+    static uint32_t first;
+    uint32_t w[4] = {0u, 0u, 0u, 0u};
+    const int go = s_gi_why == GI_GO;
+    if (go) {
+        hle_step("read-param-sfo");
+        const SceUID fd = sceIoOpen(gi_path(GI_DIR, "PARAM.SFO"), PSP_O_RDONLY, 0);
+        w[0] = fd < 0 ? (uint32_t)fd : (uint32_t)sceIoRead(fd, s_gi_sfo[which], GI_SFO_BYTES);
+        if (fd >= 0) (void)sceIoClose(fd);
+        const uint8_t *a = (const uint8_t *)s_gi_sfo[0], *b = (const uint8_t *)s_gi_sfo[which];
+        for (; w[2] < GI_SFO_BYTES && a[w[2]] == b[w[2]]; w[2]++) {}
+        w[1] = w[2] == GI_SFO_BYTES;
+        if (which == 0u) first = w[0];
+        w[3] = first;
+    }
+    gi_row(tag, "sfo", w[0], go ? w : NULL, 4u);
+}
+
+/* Remove what the dialog left in GI_DIR, and the folder. Returns whether it is gone. */
+static int gi_remove(const char *which)
+{
+    static SceIoStat stat;
+    uint32_t w[8] = {0u, 0u, 0u, 0u, 0u, HLE_SENTINEL, 0u, 0u};
+    if (s_gi_why == GI_GO) {
+        hle_step("remove-list");
+        gi_list(GI_DIR, &s_gi_list);
+        w[0] = (uint32_t)s_gi_list.opened;
+        w[1] = s_gi_list.files;
+        w[2] = s_gi_list.others;
+        for (uint32_t i = 0; i < s_gi_list.files; i++) {
+            hle_step("remove-file");
+            const int rc = sceIoRemove(gi_path(GI_DIR, s_gi_list.file[i].name));
+            if (rc >= 0) w[3]++;
+            else w[4] = (uint32_t)rc;
+        }
+        if (s_gi_list.opened >= 0) {
+            hle_step("remove-folder");
+            w[5] = (uint32_t)sceIoRmdir(GI_DIR);
+        }
+        w[6] = (uint32_t)sceIoGetstat(GI_DIR, &stat);
+        w[7] = gi_free_mib();
+    }
+    gi_row("removed", which, w[6], s_gi_why == GI_GO ? w : NULL, 8u);
+    return w[6] == GI_ABSENT;
+}
+
+static int gi_cells(void)
+{
+    static const GiRun ask = {"ask", 1u, 0xFF101070u, 90000000u, 10000000u};
+    static const GiRun yes = {"yes", 1u, 0xFF105010u, 300000000u, 0u};
+    static const GiRun quiet = {"quiet", 0u, 0xFF702010u, 300000000u, 0u};
+    static const GiRun cut = {"cut", 0u, 0xFF404040u, 15000000u, 10000000u};
+    gi_precheck();
+    gi_list_row("disc", "files", &s_gi_disc);
+    gi_run(&ask);
+    gi_run(&yes);
+    gi_same();
+    gi_sfo("yes", 0u);
+    for (uint32_t i = 0; i < GI_SFO_ROWS; i++) {
+        static char row[8];
+        snprintf(row, sizeof(row), "%u", (unsigned int)i);
+        gi_row("sfo", row, 0u, s_gi_why == GI_GO ? &s_gi_sfo[0][i * GI_WORDS] : NULL, GI_WORDS);
+    }
+    gi_run(&quiet);
+    gi_sfo("quiet", 1u);
+    (void)gi_remove("0");
+    gi_run(&cut);
+    const int gone = gi_remove("1");
+    if (s_gi_why == GI_WHY_STUCK) {
+        hle_step("dialog-still-up-do-not-unload-power-cycle-needed");
+        s_hle_main_thread = -1;              /* module_stop refuses */
+    } else if (s_gi_activated) {
+        (void)sceUmdDeactivate(1, "disc0:");
+    }
+    return gone;
+}
+
+static int hle_run(void)
+{
+    return hle_over_frame(gi_cells);
+}
+
+#endif /* HLE_CASE_GAMEDATA_DISC */
 
 /* ------------------------------------------------------------------------- */
 

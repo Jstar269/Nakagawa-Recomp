@@ -347,6 +347,9 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     # hle-adhoc-pdp ends itself: its watchdogs allow the measuring worker 90 s and the teardown
     # worker 30 s; stopping it earlier would leave its sockets open and the net modules loaded.
     "hle-adhoc-pdp": 240,
+    # hle-gamedata-disc gives its four dialogs 110, 320, 320 and 35 s at most. Stopped earlier, one could still be
+    # writing to the Memory Stick.
+    "hle-gamedata-disc": 840,
     # The movie cases bound each library call at 5 s and stop at the first that does not return.
     # Stopping them earlier would leave the media modules loaded.
     "hle-mpeg-lifecycle": 90,

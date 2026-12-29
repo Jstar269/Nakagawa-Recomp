@@ -2407,6 +2407,21 @@ for _kind, _test_id in (("netconf", "PSP-HLE-UTILITY-DIALOG-003"),
         tuple(row for row, _ in HLE_UTILITY_ATTENDED_ROWS[_kind]),
         dict(HLE_UTILITY_ATTENDED_ROWS[_kind]),
     )
+# hle-gamedata-disc (308, probe_hle_measure.c): #3387, the install of the disc in the drive. Four dialogs, 10 rows each,
+# and what they left on the Memory Stick; a row is SKIP when its dialog was not begun or never went away.
+GAMEDATA_DISC_RUNS = ("ask", "yes", "quiet", "cut")
+GAMEDATA_DISC_ROWS: dict[str, tuple[tuple[str, int], ...]] = {
+    run: tuple((f"{run}-{row}", 24) for row in (
+        "changes-0", "changes-1", *(f"progress-{part}" for part in range(5)), "end", "block", "folder"))
+    for run in GAMEDATA_DISC_RUNS
+}
+_register_campaign_probe(
+    "hle-gamedata-disc", "PSP-HLE-UTILITY-DIALOG-006",
+    dict((("precheck", 10), ("disc-files", 24), *GAMEDATA_DISC_ROWS["ask"], *GAMEDATA_DISC_ROWS["yes"],
+          ("yes-same", 24), ("yes-sfo", 4), *((f"sfo-{part}", 24) for part in range(52)),
+          *GAMEDATA_DISC_ROWS["quiet"], ("quiet-sfo", 4), ("removed-0", 8),
+          *GAMEDATA_DISC_ROWS["cut"], ("removed-1", 8))),
+)
 # hle-io-seek (162, probe_hle_measure.c): #1380's seeks on a flash0: file (64- and 32-bit), the
 # sceIoIoctl file commands on a probe-owned ms0: file, two writes on descriptors opened without
 # PSP_O_WRONLY, then the same ioctl seek on disc0:/UMD_DATA.BIN (last: the only calls that could
@@ -5251,6 +5266,8 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-mpeg-rest",
     # disc-times (probe_hle_issues.c): SKIP where the disc is too small for a row.
     "disc-times",
+    # hle-gamedata-disc: SKIP where the disc, the space or the dialog before does not allow a dialog.
+    "hle-gamedata-disc",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
     # a pool or the second thread was not obtained.
     "safe-scalar",

@@ -4085,7 +4085,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299, 303}
-                         | {260, 261, 262, 301, 304, 305}
+                         | {260, 261, 262, 301, 304, 305, 306, 307, 308}
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
@@ -7168,13 +7168,14 @@ class GuTeardownContractTests(unittest.TestCase):
         self.assertEqual([macro for macro, body in zip(blocks[1::2], blocks[2::2], strict=True)
                           if "#define NK_PROBE_DIALOG_FRAME " in body],
                          ["HLE_CASE_SAVEDATA_NODATA", "HLE_CASE_UTILITY_ATTENDED_NETCONF",
-                          "HLE_CASE_UTILITY_ATTENDED_SHARING", "HLE_CASE_UTILITY_ATTENDED_GAMEDATA"])
-        for cells in ("hle_nd_cells", "hle_ud_attend_cells"):
+                          "HLE_CASE_UTILITY_ATTENDED_SHARING", "HLE_CASE_UTILITY_ATTENDED_GAMEDATA",
+                          "HLE_CASE_GAMEDATA_DISC"])
+        for cells in ("hle_nd_cells", "hle_ud_attend_cells", "gi_cells"):
             self.assertEqual(text.count("static int hle_run(void)\n{\n    return hle_over_frame("
                                         f"{cells});\n}}\n"), 1)
         # Every poll loop with a dialog to answer draws the picture first and shows it after the
         # vblank.
-        for loop in ("static int hle_nd_run(", "static void hle_ud_attend_drive("):
+        for loop in ("static int hle_nd_run(", "static void hle_ud_attend_drive(", "static uint32_t gi_drive("):
             body = text[text.index(loop):]
             body = body[:body.index("\n}\n")]
             order = [body.index("hle_frame_begin("), body.index("(void)sceDisplayWaitVblankStart();"),
@@ -8261,6 +8262,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #5868 and #2397: the same helper and the same checks.
         ("hle-async-pools", 291, "hle_async_pools", None,
          "HLE_CASE_ASYNC_POOLS", "PSP-HLE-ASYNC-POOLS-001"),
+        # #3387: a row's name is put together from its run and its part; GamedataDiscProbeTests checks them.
+        ("hle-gamedata-disc", 308, "hle_gamedata_disc", "hle_utility_imports.S",
+         "HLE_CASE_GAMEDATA_DISC", "PSP-HLE-UTILITY-DIALOG-006"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -8286,6 +8290,7 @@ class HleMeasureProbeTests(unittest.TestCase):
         ("hle-utility-attended-gamedata", 191, "hle_utility_attended_gamedata",
          "hle_utility_imports.S", "HLE_CASE_UTILITY_ATTENDED_GAMEDATA",
          "PSP-HLE-UTILITY-DIALOG-005"),
+
         ("hle-io-seek", 162, "hle_io_seek", None,
          "HLE_CASE_IO_SEEK", "PSP-HLE-IO-SEEK-001"),
         # #1380's cells hle-io-seek left open: flash0: SEEK_CUR and past-2^32 seeks, ms0: flags.
@@ -8442,6 +8447,13 @@ class HleMeasureProbeTests(unittest.TestCase):
             "nkUtilGamedataInstallUpdate": 0x4AECD179,
             "nkUtilGamedataInstallShutdownStart": 0x32E32DCB,
         },
+        ("hle_utility_imports.S", 308): {
+            "nkUtilGamedataInstallInitStart": 0x24AC31EB,
+            "nkUtilGamedataInstallGetStatus": 0xB57E95D9,
+            "nkUtilGamedataInstallUpdate": 0x4AECD179,
+            "nkUtilGamedataInstallShutdownStart": 0x32E32DCB,
+            "nkUtilGamedataInstallAbort": 0x180F7B62,
+        },
         # hle-adhocctl-switch: the net module pair and no dialog call.
         ("hle_utility_imports.S", 204): {
             "sceUtilityLoadNetModule": 0x1579A159,
@@ -8541,6 +8553,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # hle-utility-dialogs: the vblank counter, the UMD presence check, the directory calls
         # of its gamedata precheck and cleanup, and the net libraries' Init/Term pairs.
         "sceDisplayGetVcount", "sceUmdCheckMedium",
+        # hle-gamedata-disc: the drive, the buttons held and the Memory Stick's free space.
+        "sceUmdActivate", "sceUmdDeactivate", "sceUmdGetDriveStat", "sceUmdWaitDriveStatWithTimer",
+        "sceCtrlPeekBufferPositive", "sceIoDevctl",
         "sceIoDopen", "sceIoDread", "sceIoDclose", "sceIoRmdir",
         # hle-io-seek: the seeks, the ioctl and the probe-owned ms0: directory.
         "sceIoLseek", "sceIoLseek32", "sceIoIoctl", "sceIoMkdir",
@@ -8822,7 +8837,7 @@ class HleMeasureProbeTests(unittest.TestCase):
         block = "hle_utility_imports.S"
         self.assertEqual(re.findall(r"^#if PSP_ORACLE_CASE == (\d+)$", self._block_text(block),
                                     re.MULTILINE), ["104", "180", "140", "161", "166", "189", "190", "191", "204", "207",
-                                                    "230", "232", "234", "233"])
+                                                    "230", "232", "234", "308", "233"])
         self.assertIn("#define HLE_CASE_SAVEDATA_GETSIZE 104\n", self.probe)
         self.assertIn("else ifeq ($(CASE),hle-savedata-getsize)\nCASE_ID = 104\n", self.makefile)
         users = [(case, case_id) for case, case_id, _stem, linked, _macro, _test
@@ -8832,6 +8847,7 @@ class HleMeasureProbeTests(unittest.TestCase):
                                  ("hle-adhoc-pdp", 207), ("hle-net-args", 230),
                                  ("hle-user-misc", 231), ("hle-utility-args", 232),
                                  ("hle-impose-language", 233), ("hle-utility-busy", 234),
+                                 ("hle-gamedata-disc", 308),
                                  ("hle-savedata-nodata", 180),
                                  ("hle-utility-dialogs", 161),
                                  ("hle-utility-netconf-sharing", 166),
@@ -9185,7 +9201,9 @@ class HleMeasureProbeTests(unittest.TestCase):
                           "PP_MOVIE_PATH",
                           # hle-user-misc: the two files it made in its own ms0:/NKRENAME1, one of them under
                           # the name the last rename left it.
-                          "HLE_MISC_A", "HLE_MISC_D", "HLE_MISC_C", "HLE_MISC_B"])
+                          "HLE_MISC_A", "HLE_MISC_D", "HLE_MISC_C", "HLE_MISC_B",
+                          # hle-gamedata-disc: each regular file of the folder that the dialog made.
+                          "gi_path(GI_DIR, s_gi_list.file[i].name"])
         # In the other probe file: io-times' own file on ms0:.
         issues = probe_source(self.fixture / "probe_hle_issues.c")
         self.assertEqual(re.findall(r"\bsceIoRemove\s*\(([^)]*)\)", issues), ["IO_FILE"])
@@ -9267,7 +9285,7 @@ class HleMeasureProbeTests(unittest.TestCase):
                 self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
                 self.assertEqual(set(counts), set(spec.ordered_cases))
                 self.assertEqual(counts[spec.terminal_case], 1)
-                for semantic in spec.semantic_cases:
+                for semantic in spec.semantic_cases if case != "hle-gamedata-disc" else ():
                     self.assertIn(f'"{semantic}"', self.probe, semantic)
 
     def test_out_word_counts_match_the_parser_registry_for_every_family(self) -> None:
@@ -22366,6 +22384,161 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
                 self.assertIn("**MEASURED** on 2026-12-01 UTC" if ran else "**NOT_RUN**", text)
 
 
+class GamedataDiscProbeTests(unittest.TestCase):
+    """CASE=hle-gamedata-disc (308, PSP-HLE-UTILITY-DIALOG-006) in probe_hle_measure.c (#3387)."""
+
+    makefile: ClassVar[str]
+    imports: ClassVar[str]
+    section: ClassVar[str]
+    stop: ClassVar[str]
+    bodies: ClassVar[dict[str, str]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.imports = (fixture / "hle_utility_imports.S").read_text(encoding="utf-8")
+        probe = probe_source(fixture / "probe_hle_measure.c")
+        cls.stop = " ".join(_c_function_bodies(_c_code(probe))["module_stop"].split())
+        assert "#define HLE_CASE_GAMEDATA_DISC 308\n" in probe
+        assert ('#define HLE_CAMPAIGN_ID "hle-gamedata-disc"\n#define HLE_TEST_ID "PSP-HLE-UTILITY-DIALOG-006"\n'
+                '#define HLE_LOG "host0:/hle_gamedata_disc_log.txt"\n#define NK_PROBE_DIALOG_FRAME ') in probe
+        start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_GAMEDATA_DISC\n")
+        cls.section = _c_code(probe[start:probe.index("#endif /* HLE_CASE_GAMEDATA_DISC */", start)])
+        cls.bodies = _c_function_bodies(cls.section)
+
+    def test_the_rows_are_the_programs(self) -> None:
+        run = self.bodies["gi_run"]
+        rows = [*re.findall(r'"(changes-\d|progress-\d)"', run), *re.findall(r'gi_row\(run->tag, "([a-z]+)"', run)]
+        self.assertEqual(rows, ["changes-0", "changes-1", *(f"progress-{n}" for n in range(5)), "end", "block", "folder"])
+        self.assertIn('gi_list_row(run->tag, "folder", &s_gi_list);', run)
+        cells = self.bodies["gi_cells"]
+        tags = re.findall(r'static const GiRun (\w+) = \{"(\w+)"', cells)
+        self.assertEqual([name for name, tag in tags if name == tag], list(parse_golden.GAMEDATA_DISC_RUNS))
+        calls = re.findall(r"(?:gi_precheck|gi_list_row|gi_run|gi_same|gi_sfo|gi_row|gi_remove)\([^;]*\);", cells)
+        self.assertEqual(calls, [
+            "gi_precheck();", 'gi_list_row("disc", "files", &s_gi_disc);', "gi_run(&ask);", "gi_run(&yes);", "gi_same();",
+            'gi_sfo("yes", 0u);', 'gi_row("sfo", row, 0u, s_gi_why == GI_GO ? &s_gi_sfo[0][i * GI_WORDS] : NULL, GI_WORDS);',
+            "gi_run(&quiet);", 'gi_sfo("quiet", 1u);', 'gi_remove("0");', "gi_run(&cut);", 'gi_remove("1");'])
+        self.assertIn("for (uint32_t i = 0; i < GI_SFO_ROWS; i++)", cells)
+        self.assertIn("#define GI_SFO_ROWS 52u\n", self.section)
+        self.assertEqual(len(CAMPAIGN_PROBE_CASES["hle-gamedata-disc"][0].semantic_cases), 99)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "hle-gamedata-disc").name, "hle_gamedata_disc_log.txt")
+
+    def test_a_refused_dialog_is_skipped_and_never_failed(self) -> None:
+        stream = _campaign_stream("hle-gamedata-disc")
+        self.assertTrue(parse_campaign_probe_output(stream, "hle-gamedata-disc").complete)
+        row = "case_id=quiet-end status="
+        self.assertEqual(stream.count(row + "PASS"), 1)
+        self.assertTrue(parse_campaign_probe_output(stream.replace(row + "PASS", row + "SKIP"), "hle-gamedata-disc").complete)
+        with self.assertRaisesRegex(ProtocolError, "machinery-only"):
+            parse_campaign_probe_output(stream.replace(row + "PASS", row + "FAIL"), "hle-gamedata-disc")
+
+    def test_it_removes_only_the_files_of_its_own_folder(self) -> None:
+        self.assertIn('#define GI_DIR "ms0:/PSP/SAVEDATA/" GI_GAME_NAME GI_DATA_NAME\n', self.section)
+        self.assertIn('#define GI_GAME_NAME "NKORACLE0"\n#define GI_DATA_NAME "GDI1"\n', self.section)
+        self.assertEqual(set(re.findall(r'"([a-z]+\d?:[^"]*)"', self.section)),
+                         {"ms0:/PSP/SAVEDATA/", "disc0:/PSP_GAME/INSDIR", "disc0:", "ms0:"})
+        # Nothing is opened to write, made or renamed; the dialog is the only one that writes.
+        self.assertNotRegex(self.section, r"sceIo(?:Write|Rename|Mkdir|Ioctl|Chstat|Assign|Unassign)\w*\(")
+        self.assertEqual(set(re.findall(r"sceIoOpen\(gi_path\((\w+), [^)]+\), (\w+), 0\)", self.section)),
+                         {("GI_DISC_DIR", "PSP_O_RDONLY"), ("GI_DIR", "PSP_O_RDONLY")})
+        self.assertEqual(self.section.count("sceIoOpen("), 3)
+        self.assertEqual(re.findall(r"sceIoDevctl\([^;]*;", self.section),
+                         ['sceIoDevctl("ms0:", 0x02425818, &to, sizeof(to), NULL, 0) < 0) return 0u;'])
+        remove = self.bodies["gi_remove"]
+        self.assertEqual(self.section.count("sceIoRemove("), 1)
+        self.assertEqual(self.section.count("sceIoRmdir("), 1)
+        self.assertIn("sceIoRemove(gi_path(GI_DIR, s_gi_list.file[i].name))", remove)
+        self.assertIn("sceIoRmdir(GI_DIR)", remove)
+        # The list is of the folder as it is now, holds only regular files, and is read only when no dialog is up.
+        self.assertLess(remove.index("if (s_gi_why == GI_GO) {"), remove.index("gi_list(GI_DIR, &s_gi_list);"))
+        self.assertLess(remove.index("gi_list(GI_DIR, &s_gi_list);"), remove.index("sceIoRemove("))
+        entries = " ".join(self.bodies["gi_list"].split())
+        self.assertIn("if (!FIO_S_ISREG(s_gi_entry.d_stat.st_mode) || length == 0u || length == GI_NAME_BYTES || "
+                      "list->files == GI_FILES) { list->others++; continue; }", entries)
+        self.assertLess(entries.index("memset(&s_gi_entry"), entries.index("sceIoDread("))
+
+    def test_no_dialog_begins_without_disc_and_space_or_beside_a_folder_of_that_name(self) -> None:
+        check = self.bodies["gi_precheck"]
+        for line in ("if (w[7] != GI_ABSENT) s_gi_why = GI_WHY_FOLDER_THERE;", "s_gi_why = GI_WHY_NO_DISC;",
+                     "else if (s_gi_why == GI_GO && s_gi_disc.kib > GI_MOST_KIB) s_gi_why = GI_WHY_TOO_LARGE;",
+                     "else if (s_gi_why == GI_GO && w[6] < GI_NEED_MIB) s_gi_why = GI_WHY_NO_SPACE;"):
+            self.assertIn(line, check)
+        self.assertIn("s_gi_disc.opened < 0 || s_gi_disc.files == 0u || s_gi_disc.others != 0u ? GI_WHY_NO_INSDIR : GI_GO", check)
+        self.assertIn("#define GI_ABSENT 0x80010002u", self.section)
+        self.assertIn("#define GI_NEED_MIB 600u\n#define GI_MOST_KIB (460u * 1024u)\n", self.section)
+        run = self.bodies["gi_run"]
+        self.assertIn("const int go = s_gi_why == GI_GO;", run)
+        self.assertLess(run.index("if (go) {"), run.index("gi_drive(run)"))
+        for name in ("gi_same", "gi_sfo"):
+            self.assertIn("const int go = s_gi_why == GI_GO;", self.bodies[name])
+
+    def test_every_dialog_ends_and_gets_each_call_in_its_status_only(self) -> None:
+        drive = " ".join(self.bodies["gi_drive"].split())
+        self.assertIn("} else if (status == GI_FINISHED && end[10] == HLE_SENTINEL) {", drive)
+        self.assertEqual(self.section.count("nkUtilGamedataInstallShutdownStart("), 2)          # its declaration and one call
+        self.assertGreater(drive.index("nkUtilGamedataInstallShutdownStart()"), drive.index("status == GI_FINISHED"))
+        running = drive[drive.index("if (status == GI_RUNNING) {"):drive.index("} else if (status == GI_FINISHED")]
+        self.assertIn("if (now >= limit && end[11] == HLE_SENTINEL) {", running)
+        self.assertEqual(self.section.count("nkUtilGamedataInstallAbort("), 2)
+        self.assertIn("nkUtilGamedataInstallAbort()", running)
+        self.assertEqual(self.section.count("nkUtilGamedataInstallUpdate("), 2)
+        self.assertIn("nkUtilGamedataInstallUpdate(1)", running)
+        # The loop has an end in every status, and its picture and vblank in every round.
+        self.assertIn("if (now >= limit + GI_GRACE_US) return GI_END_STUCK; (void)sceDisplayWaitVblankStart(); "
+                      "hle_frame_end(); }", drive)
+        order = [drive.index(part) for part in ("hle_frame_begin(run->colour);", "nkUtilGamedataInstallGetStatus()",
+                                                "nkUtilGamedataInstallUpdate(1)", "sceDisplayWaitVblankStart()")]
+        self.assertEqual(order, sorted(order))
+        times = [int(us) // 1000000 for us in re.findall(r"0xFF[0-9A-F]{6}u, (\d+)u, \d+u\}", self.bodies["gi_cells"])]
+        self.assertEqual(times, [90, 300, 300, 15])
+        self.assertIn("#define GI_GRACE_US 20000000u", self.section)
+        self.assertLess(sum(times) + 20 * len(times), CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["hle-gamedata-disc"])
+        self.assertNotRegex(self.section, r"\bwhile\b")
+        self.assertEqual(self.section.count("for (;;)"), 1)
+
+    def test_a_dialog_that_stays_up_keeps_the_program_loaded_and_the_folder_alone(self) -> None:
+        run = " ".join(self.bodies["gi_run"].split())
+        self.assertIn("if (s_gi_end[1] == GI_END_STUCK || s_gi_end[1] == GI_END_NO_STATUS) s_gi_why = GI_WHY_STUCK;", run)
+        self.assertIn("if (s_gi_why == GI_GO) { gi_list(GI_DIR, &s_gi_list);", run)
+        cells = " ".join(self.bodies["gi_cells"].split())
+        self.assertIn("if (s_gi_why == GI_WHY_STUCK) {", cells)
+        self.assertIn("s_hle_main_thread = -1; } else if (s_gi_activated) { (void)sceUmdDeactivate(1, \"disc0:\"); } "
+                      "return gone;", cells)
+        self.assertIn("if (main_thread < 0) { return 1; }", self.stop)
+        self.assertEqual(" ".join(self.bodies["hle_run"].split()), "{ return hle_over_frame(gi_cells); }")
+
+    def test_no_byte_of_the_discs_files_is_recorded(self) -> None:
+        same = self.bodies["gi_same"]
+        # The two buffers are used in this function only, apart from the line that declares them.
+        self.assertEqual(self.section.count("s_gi_piece"), same.count("s_gi_piece") + 1)
+        self.assertNotRegex(same, r"(?:out|w)\[[^]]*\] = [^;]*s_gi_piece")
+        self.assertIn("size = left < GI_PIECE ? left : GI_PIECE;", same)
+        self.assertIn("static uint8_t s_gi_piece[2][GI_PIECE]", self.section)
+        self.assertIn("sceIoRead(fd, s_gi_sfo[which], GI_SFO_BYTES)", self.bodies["gi_sfo"])
+        self.assertIn("static uint32_t s_gi_sfo[2][GI_SFO_BYTES / 4u];", self.section)
+
+    def test_registered_with_the_abort_and_nothing_of_the_system(self) -> None:
+        self.assertIn("else ifeq ($(CASE),hle-gamedata-disc)\nCASE_ID = 308\n", self.makefile)
+        gate = self.makefile.split("ifeq ($(CASE),hle-gamedata-disc)\nLIBS", 1)[1].split("\nendif\n", 1)[0]
+        utility = re.findall(r"--exact-library sceUtility=(\S+)", gate)
+        block = self.imports.split("#if PSP_ORACLE_CASE == 308\n", 1)[1].split("#endif", 1)[0]
+        own = [nid.upper() for nid in re.findall(r'"sceUtility", 0x([0-9A-F]{8}), nkUtilGamedataInstall\w+\n', block)]
+        self.assertEqual(len(own), 5)
+        self.assertEqual(utility, ["0xA5DA2406,0x34B78343," + ",".join("0x" + nid for nid in own)])
+        self.assertEqual([lib.split("=")[0] for lib in re.findall(r"--exact-library (\S+)", gate)],
+                         ["sceUtility", "sceUmdUser", "sceCtrl", "scePower", "IoFileMgrForUser"])
+        # Of the calls that change files only remove and rmdir, and the write of the PC's log: no rename, mkdir, chstat,
+        # assign, ioctl or asynchronous write.
+        files = re.findall(r"--exact-library IoFileMgrForUser=(\S+)", gate)[0].split(",")
+        self.assertLess({"0xF27A9C51", "0x1117C65F", "0x42EC03AC"}, set(files))
+        self.assertFalse(set(files) & {"0x779103A0", "0x06A70004", "0xB8A740F4", "0xB2A628C1", "0x63632449", "0x0FACAB19"})
+        self.assertEqual(sorted(re.findall(r"--forbid-library (\w+)", gate)),
+                         ["InterruptManager", "KUBridge", "SystemCtrlForUser", "sceHttp", "sceNet", "sceReg"])
+        self.assertNotRegex(self.section, r"kuKernelCall|CpuSuspendIntr|\bmfc0\b|\bmtc0\b|\bcache\b")
+
+
 class HleUtilityDialogsProbeTests(unittest.TestCase):
     """CASE=hle-utility-dialogs (161, PSP-HLE-UTILITY-DIALOG-001) in probe_hle_measure.c: #1386's
     dialog status timing and wrong-state answers in game context. These pin the safety design:
@@ -26493,6 +26666,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-utility-attended-netconf", "PSP-HLE-UTILITY-DIALOG-003", "MEASURED"),
             ("hle-utility-attended-sharing", "PSP-HLE-UTILITY-DIALOG-004", "MEASURED"),
             ("hle-utility-attended-gamedata", "PSP-HLE-UTILITY-DIALOG-005", "NOT_RUN"),
+            ("hle-gamedata-disc", "PSP-HLE-UTILITY-DIALOG-006", "NOT_RUN"),
             ("hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", "MEASURED"),
             ("hle-net-args", "PSP-HLE-NET-ARGS-001", "MEASURED"),
             ("hle-user-misc", "PSP-HLE-USER-MISC-001", "MEASURED"),

@@ -11392,6 +11392,22 @@
       "reset": "game context: standalone PSPLink entered from the XMB by one owner-present soft reset; no UMD in the drive; a person at the console for the whole launch; one hle-utility-attended-gamedata launch per boot; after a run that ended with a stuck dialog or a silent PSPLink, the owner power-cycles the console before any further launch"
     },
     {
+      "id": "PSP-HLE-UTILITY-DIALOG-006",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 308, ATTENDED: the gamedata install dialog with a game disc in the drive, to its end, in modes 1 and 0, declined, done and aborted. No hardware run is cited. The run of 2026-12-01 (boot 284, a private variant of case 191, #3387) showed the files that mode 0 writes, not how the dialog ends.",
+      "group": "system",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+      "prx": "hle_gamedata_disc.prx",
+      "apis": ["sceUtilityGamedataInstallInitStart", "sceUtilityGamedataInstallGetStatus", "sceUtilityGamedataInstallUpdate", "sceUtilityGamedataInstallShutdownStart", "sceUtilityGamedataInstallAbort"],
+      "diagnostic_case_ids": ["hle-gamedata-disc"],
+      "case_ids": ["precheck", "disc-files", "ask-*", "yes-*", "sfo-*", "quiet-*", "removed-0", "cut-*", "removed-1", "hle-gamedata-disc-done"],
+      "invariant": "#3387: each of four installs of the disc's PSP_GAME/INSDIR from InitStart until the status is NONE, polled every vblank, with every change of status, when each value of progress was first there, every word of the block that the dialog changed, and the folder it left; the PARAM.SFO of the finished install word for word, and whether pieces of the copied files equal the disc's. ShutdownStart is called at FINISHED only, Abort once at most and only while RUNNING. No byte of the disc's files is recorded (NOT_RUN until measured).",
+      "issues": [3387],
+      "risk": "ATTENDED, WRITES THE MEMORY STICK: the dialog copies the disc's INSDIR (at most 460 MiB, with 600 MiB free) into ms0:/PSP/SAVEDATA/NKORACLE0GDI1, three times at most; the case does not begin when that folder is there and removes only regular files directly in it, then the folder. POWER RISK: a dialog that stays up 20 seconds after its Abort leaves the folder and a program that refuses to be unloaded, and that boot then needs a power cycle, not before the Memory Stick's light is off. No radio use",
+      "reset": "game context: standalone PSPLink entered from the XMB by one owner-present soft reset; a game disc with PSP_GAME/INSDIR in the drive; a person at the console for the whole launch; one hle-gamedata-disc launch per boot; after a run that ended with a stuck dialog or a silent PSPLink, the owner power-cycles the console before any further launch"
+    },
+    {
       "id": "PSP-HLE-ADHOCCTL-SWITCH-001",
       "status": "implemented",
       "hardware_evidence": "MEASURED",
