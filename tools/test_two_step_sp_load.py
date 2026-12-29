@@ -1421,6 +1421,16 @@ def _chain_shapes() -> dict[str, Shape]:
                 [*away, load, *go("X"), *body, *go("Z"), "Z", free, *leaf()],
                 tuple(label for label in ("X", "Y", "Z") if label in (*body, "Z")),
                 ((0x5A, offset - 0x20),))
+        # MIPS32 Volume II (ADDIU, SUBU, JR). The return leaves the new frame allocated.
+        for name, jump in (("a jump", go("Y")), ("a register jump", _to("Y"))):
+            for op, adjust in (("addiu", [push]), ("subu", [boundary._addiu(_T0, 0, 0x10),
+                                                            boundary._subu(_SP, _SP, _T0)])):
+                shapes[f"{where}, {op} after {name}"] = Shape(
+                    [*away, load, *go("X"), "X", move, *jump, "Y", *adjust, *call, *go("Z"), "Z", *leaf()],
+                    ("X", "Y", "Z"), ((0x5A, offset - 0x30),))
+        shapes[f"{where}, a push between register jumps"] = Shape(
+            [*away, load, *go("X"), "X", move, *_to("Y"), "Y", push, *_to("Z"), "Z", *call, *leaf()],
+            ("X", "Y", "Z"), ((0x5A, offset - 0x30),))
         # The bodies there make a frame on the other stack, and the last one leaves it behind.
         shapes[f"{where}, back past a frame there"] = Shape(
             [*away, load, *go("X"), "X", move, *go("Y"), "Y", boundary._addiu(_SP, _SP, -0x20), *call,
@@ -1526,8 +1536,19 @@ class ChainTests(_ShapeRuns):
             ("no entry is told that the chain is away", "", "codegen.py",
              "and (reg != 29 or entry in judged)", "and reg != 29", one_way, 1, _BELOW - 0x20),
             ("an entry that frees stack is not told that the chain is away", "", "codegen.py",
-             "(_sets_sp(way.word) or _makes_stack(way.word) < 0)", "_sets_sp(way.word)",
+             "_makes_stack(w) < 0", "False",
              "below, a frame there that the body that went makes and the next one frees", 0, _BELOW - 0x30),
+            ("a piece that makes a frame is not told", "", "codegen.py",
+             "_makes_stack(w) > 0", "False",
+             "below, addiu after a jump", 0, _BELOW - 0x20),
+            ("a piece that subtracts a register is not told", "", "codegen.py",
+             " or adjusts_by_register(w))", ")", "above, subu after a jump", 0, _ABOVE - 0x20),
+            ("a register jump misses a piece that leaves a frame", "", "codegen.py",
+             "way.returns or way.anywhere and not owns", "way.anywhere and not owns",
+             "above, addiu after a register jump", 0, _ABOVE - 0x20),
+            ("a push between register jumps loses its stack", "", "codegen.py",
+             "way.returns or way.anywhere and not owns", "way.returns",
+             "below, a push between register jumps", 0, _BELOW - 0x20),
             ("only the body that comes back is told", "", "codegen.py",
              "pending += [at for at in leading_to(addr) if marks.get(at, 0) & _AWAY",
              "pending += [at for at in leading_to(addr) if addr not in entries and marks.get(at, 0) & _AWAY",
@@ -1735,7 +1756,7 @@ class ChainTests(_ShapeRuns):
             ("no piece is told", "comes back by jalr and returns", _ABOVE, _ABOVE - 0x20,
              "pieces() if way.anywhere and arrive & _STILL_AWAY else ())", "())"),
             ("a piece that frees stack is not told", "hands on a frame there", _BELOW, _BELOW - 0x30,
-             " or frees_more(entry))]", ")]"),
+             " or unbalanced(entry))]", ")]"),
             ("a chain that leaves through a register is not away", "comes back", _BELOW, -0x20,
              "marks |= 1 << target | (0 if not earlier else _STILL_AWAY if target == 29 else",
              "marks |= 1 << target | (0 if not earlier else 0 if target == 29 else"),
@@ -1750,6 +1771,18 @@ class ChainTests(_ShapeRuns):
         for (name, shape_name, _offset, wrong, _old, _new), result in zip(mutants, broken, strict=True):
             with self.subTest(name, shape=shape_name):
                 self.assertEqual(result, (0x5A, wrong))
+
+    def test_a_jump_before_shared_code_hands_on(self) -> None:
+        # F and W branch to the same return. Only F hands on from its first run.
+        shape = Shape(
+            [*_FRAME, boundary._addiu(_T8, _SP, _BELOW), boundary._sw(_T8, 0x10, _S1),
+             _if_a0("R"), _NOP, boundary._lw(_A1, 0x10, _S1), _j("X"), _NOP,
+             "W", _branch(0x04, 0, 0, "R"), _NOP, "X", boundary._addu(_SP, _A1, 0),
+             boundary._lw(_RA, 0x1C, _S1), boundary._addiu(_V0, 0, 0x5A), boundary._jr(_RA), _NOP,
+             "R", *_epilogue(0x20, 0x5B)], ("W", "X"), ((0x5A, _BELOW - 0x20),))
+        self.assertEqual(self._ends(shape), shape.ends[0])
+        self.assertEqual(self._ends(shape, mutate={"codegen.py": (
+            "region.leaves_for.union(leaves_for(insns.head))", "region.leaves_for")}), (0x5A, 0))
 
     def test_a_body_in_a_chain_walks_a_frame_of_its_own(self) -> None:
         # W and X lead to the same code at R, which is no entry, and entries that share code share
@@ -1951,7 +1984,7 @@ class HandedSpStateTests(unittest.TestCase):
             "a call hands nothing on": [*other, load, _jal("X"), _NOP, *leaf, *x],
             "a register jump names no target": [*other, load, *_to("X"), *x],
             "the slot of a return does not run on into X": [*other, boundary._jr(_RA), load, *x],
-            # The free of an alloca looks the same, and the pieces after it are right as they are.
+            # The free of an alloca looks the same, and the pieces after it are judged as before.
             "F goes to another stack by `lw sp`, and X moves another register":
                 [*elsewhere, *go, "X", boundary._addu(_SP, _S1, 0), *leaf],
             "F is on another stack, and X keeps its own $sp for Y":
@@ -1977,7 +2010,9 @@ class HandedSpStateTests(unittest.TestCase):
         rest: list[Item] = ["MOVES", boundary._addu(_SP, _S0, 0), *ret, "FREES", *_epilogue(0x20, 0),
                             "ON", _j("FREES"), _NOP, "OWN", *_FRAME, boundary._addu(_FP, _SP, 0),
                             boundary._addu(_SP, _FP, 0), *_epilogue(0x20, 0)]
-        entries, away = ("X", "MOVES", "FREES", "ON", "OWN"), {_SP}
+        # OTHER saved $ra in its frame. The register jump may lead to its epilogue.
+        rest += ["OTHER", *_FRAME, *_to("FREES")]
+        entries, away = ("X", "MOVES", "FREES", "ON", "OWN", "OTHER"), {_SP}
         for name, code, expected in (
             ("still away", [*_FRAME, load, _j("X"), _NOP, "X", move, *_to("MOVES")],
              {"X": {_A1, _SP}, "MOVES": away, "FREES": away, "ON": away}),

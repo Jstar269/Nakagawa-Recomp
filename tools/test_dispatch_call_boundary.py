@@ -3083,7 +3083,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
         other = [_lui(_T8, 0x09E0), _addiu(_T9, 0, 0x40), _addu(_SP, _T8, _T9)]
         operands = "if (rs == 29u || (fn <= 0x21u && rt == 29u)) return SR_SP_WRITE_ADJUST;"
         verdict = "if (adjusts) return frame_sp == NULL || (after >= *frame_sp && (adds || after > before));"
-        every = "|| after < *frame_sp ? SR_TAIL_RELEASES_ALL"
+        every = "|| after < own_sp ? SR_TAIL_RELEASES_ALL"
         kept = -0x60                                                # the alloca's $sp, handed out
         rows = (
             ("alloca subu", (), [_addiu(_T8, 0, 0x40), _subu(_SP, _SP, _T8)], 0, (
@@ -3099,7 +3099,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
             ("two other registers", (), other, 0x09E00020 - _PROBE_SP, (
                 ("W4", ("return SR_SP_WRITE_REPLACE;", "return SR_SP_WRITE_NONE;"), 0),)),
             ("two other registers, owing head", owing, other, 0x09E00020 - _PROBE_SP, (
-                ("B4", (every, every.replace("after < *", "loads && after < *")), 0),)),
+                ("B4", (every, every.replace("after <", "loads && after <")), 0),)),
             ("trapping add up", (), [_addiu(_T8, 0, 0x40), sub(_addu(_SP, _SP, _T8))], 0x20, (
                 ("W7", ("fn < 0x20u || fn > 0x23u", "fn < 0x21u || fn > 0x23u"), 0),)),
             ("free to the entry", (),
@@ -3110,7 +3110,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
             ("up, then down in a live outer frame", live,
              [_addiu(_T8, 0, 0x80), _addu(_SP, _SP, _T8),
               _addiu(_T8, 0, -0x40), _addu(_SP, _SP, _T8)], 0, (
-                ("B6", (every, every.replace("*frame_sp", "before")), -0xE0),)),
+                ("B6", (every, every.replace("own_sp", "before")), -0xE0),)),
         )
         for shape, lead, writes, moved, mutants in rows:
             words = _a_body_that_writes_sp_and_hands_on(*writes, lead=lead)
@@ -4137,7 +4137,7 @@ class GeneratedCallDepthTests(unittest.TestCase):
                 "_sp_named = SR_TAIL_RELEASES_ALL;")}),
             # B3: the interpreter's release leaves every frame.
             ("B3-an-interpreted-load-releases-every-frame", (p,), {"guest_interp.c": (
-                "const uint32_t bound = frame_sp == NULL || after < *frame_sp ? SR_TAIL_RELEASES_ALL : after;",
+                "const uint32_t bound = frame_sp == NULL || after < own_sp ? SR_TAIL_RELEASES_ALL : after;",
                 "const uint32_t bound = SR_TAIL_RELEASES_ALL;")}),
             # B4: an interpreted caller's continuation ignores the release's bound.
             ("B4-the-continuation-ignores-the-release-bound", (f,), {"guest_interp.c": (

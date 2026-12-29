@@ -946,21 +946,22 @@ that an interpreted caller goes on in, run a chain of their own, so they are tol
 it (`sr_tail_drain_within`).
 
 The interpreter hands on and takes at every transfer. Generated code does so only in the bodies that
-the build finds to need it (`handed_sp_state` in `tools/codegen.py`): an entry that a loaded word
-may reach which is moved into `$sp` later, an entry that a chain may reach after such a move while a
-word that sets `$sp` or frees stack is still ahead, and the bodies that hand on to either. What
-`$sp` becomes is decided as such a body runs, and each of its exits leaves `$sp` to the guest. It
+the build finds to need it (`handed_sp_state` in `tools/codegen.py`). An entry needs a loaded word
+if later code may move it into `$sp`. After that move, an entry needs to know the chain is away if
+later code may set `$sp`, free stack or leave a frame on the new stack at return. The bodies that
+hand on to either need the same information. Each such body leaves `$sp` to the guest on exit. It
 walks its frame alone, although entries that run into the same code share one walk otherwise, it
 gets no resume point, and the LLVM backend leaves it in C. Every other body is generated as if there
 were no such analysis. The build follows, within one image, the transfers whose target the code
 names (`j`, branches, running on) and a call that returns, for the registers that a callee
 preserves. A jump through a register names no target. When a chain takes one while it is still away,
 after a move of a word that an earlier body loaded, the build tells every piece of a function in the
-image: an entry that moves a register into `$sp` which it did not set, or that frees stack which it
-did not make. What it does not follow is a loaded word past a jump through a register, a chain past
-one when the body that left had loaded the word itself, and a body that goes to the other stack by
-`lw sp`, because the free of an alloca looks the same. The body after one of those knows only what
-it does to `$sp` itself.
+image. Such a piece may move a register it did not set into `$sp`, free an earlier frame, leave a
+new one or adjust the stack by a register. A push before another register jump counts too, unless
+the code saved `$ra` in that frame and may still run its epilogue. The build does not follow a loaded
+word past a jump through a register. It also stops there if the switching body loaded the word itself.
+It does not follow a switch by `lw sp` because freeing an alloca looks the same. After these
+transfers a body knows only what it does to `$sp` itself.
 
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still

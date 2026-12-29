@@ -2352,6 +2352,7 @@ class _Way:
     link: int = 0          # the register a transfer links in before that, as a mask
     calls: bool = False    # a callee runs after it
     anywhere: bool = False   # a register jump that is no return: to any piece (handed_sp_state)
+    returns: bool = False    # jr $ra
 
     def after(self, marks):
         """The marks at the target, from those before the word: _frame_step's reading of them."""
@@ -2399,7 +2400,8 @@ def _static_ways(elf, addr, ranges):
     except Unsupported:   # a relocation that refuses every body with this word
         return ()
     if op == 0 and (fn == 0x08 or rd(w) == 0) or op == 2 and unrelocated:
-        return (_Way(None, slot, anywhere=op == 0 and rs(w) != 31),)
+        returns = op == 0 and fn == 0x08 and rs(w) == 31
+        return (_Way(None, slot, anywhere=op == 0 and not returns, returns=returns),)
     if op == 2:
         return (_Way(jump_target(addr, w), slot),)
     if op in (0, 3) or is_linked_call(elf, addr, w, ranges):
@@ -2428,21 +2430,21 @@ def handed_sp_state(elf, ranges, entries):
     """{entry: registers}: what a chain has to hand the code at an entry, so that it judges $sp as
     the bodies before it would. The registers are those that may hold a loaded word which is moved
     into $sp later, and 29 when the chain may be away from its frame and a later word sets $sp, which
-    may bring it back, or frees stack: on another stack what a body leaves there is the guest's, not
-    the $sp it was entered at. Empty for an image without either shape.
+    may bring it back, or adjusts the stack. A frame left on the other stack belongs to the guest.
+    Empty for an image without either shape.
 
     ``entries`` are the addresses where a body ends (function_flow's boundaries). The marks follow the
     ways the code names (_static_ways). Backwards from each move into $sp they give the registers
     that decide one (``wanted``); forwards, from the loads of such a register, what may arrive where.
     A copy of $sp that a body takes on another stack counts as a loaded word too. A chain leaves its
     frame by such a move. A `lw sp` is not followed to the next body: the free of an alloca looks
-    the same, and the pieces after one are right as they are. A branch into an entry counts: a body
+    the same, and the pieces after one are judged as before. A branch into an entry counts: a body
     that is not split there holds that code itself, but the interpreter hands over to the entry's
     body.
 
     A register jump names no way, so a loaded word is not followed past one (docs/ARCHITECTURE.md).
     Where a chain takes one while it is still away, every piece of a function has to know so: an
-    entry that moves a register into $sp which it did not set, or frees stack that it did not make.
+    entry that moves a register it did not set into $sp, frees stack it did not make or leaves a frame.
     """
     moves = [addr for addr, w in _iter_code_words(elf, ranges) if _moves_into_sp(w)]
     if not moves:
@@ -2492,26 +2494,42 @@ def handed_sp_state(elf, ranges, entries):
             pending.extend(leading_to(addr))
             seen.update(leading_to(addr))
 
-    def frees_more(entry):
-        # Whether some way from the entry frees more stack than it made, before a word sets $sp.
-        made, pending = {}, [(entry, 0)]
+    def adjusts_by_register(w):
+        return _subtracts_from_sp(w) or _adjusts_sp_by_register(w)
+
+    def unbalanced(entry):
+        # Before a word sets $sp, a piece can free an earlier frame or leave a new one.
+        # Two depths at the same word cannot both balance against the same epilogue.
+        made, pending = {}, [(entry, 0, False)]
         while pending:
-            addr, depth = pending.pop()
-            if addr not in spans or made.get(addr, depth + 1) <= depth:
+            addr, depth, saved = pending.pop()
+            if addr not in spans:
                 continue
-            made[addr] = depth
-            for way in ways(addr):
-                after = depth + (_makes_stack(way.word) if way.word is not None else 0)
-                if after < 0:
+            key = addr, saved
+            if key in made:
+                if made[key] != depth:
                     return True
-                if way.target is not None and not (way.word is not None and _sets_sp(way.word)):
-                    pending.append((way.target, after))
+                continue
+            made[key] = depth
+            for way in ways(addr):
+                w = way.word
+                if adjusts_by_register(w):
+                    return True
+                after = depth + (_makes_stack(w) if w is not None else 0)
+                # A register jump can lead to another piece. Keep a function that saved $ra
+                # in its own frame out of that set unless we see it return with the frame.
+                saves = w is not None and w >> 26 == 0x2B and rs(w) == 29 and rt(w) == 31 and 0 <= s16(w) < depth
+                owns = after > 0 and (saved or saves)
+                if after < 0 or after > 0 and (way.returns or way.anywhere and not owns):
+                    return True
+                if way.target is not None and not (w is not None and _sets_sp(w)):
+                    pending.append((way.target, after, owns))
         return False
 
     @functools.cache
     def pieces():
         return [entry for entry in entries if entry in spans
-                and (wanted.get(entry, 0) & ~_ELSEWHERE or frees_more(entry))]
+                and (wanted.get(entry, 0) & ~_ELSEWHERE or unbalanced(entry))]
 
     def arriving(loads):
         # The marks before each word that a chain may run after one of the loads.
@@ -2530,20 +2548,33 @@ def handed_sp_state(elf, ranges, entries):
                         pending.append(target)
         return marks
 
-    def needed(marks):
-        # What of it matters at each entry. A chain that is away has to know so as long as a word that
-        # may bring it back, or that frees stack, is still ahead.
-        jumps = frozenset(addr for addr, held in marks.items() for way in ways(addr)
-                          if way.anywhere and way.after(held) & _STILL_AWAY and pieces())
-        judged, pending = set(), [*jumps, *(addr for addr, held in marks.items() if held & _AWAY and any(
-            way.word is not None and (_sets_sp(way.word) or _makes_stack(way.word) < 0)
-            for way in ways(addr)))]
+    def leading_away(marks, pending):
+        # The words that can reach a given word while the chain is away.
+        judged = set()
         while pending:
             addr = pending.pop()
             if addr not in judged:
                 judged.add(addr)
                 pending += [at for at in leading_to(addr) if marks.get(at, 0) & _AWAY
                             and any(way.target == addr for way in ways(at))]
+        return judged
+
+    def needed(marks):
+        jumps = frozenset(addr for addr, held in marks.items() for way in ways(addr)
+                          if way.anywhere and way.after(held) & _STILL_AWAY and pieces())
+        # A push can leave a frame on the other stack all the way to a return. At a register
+        # jump we cannot follow, keep the restore that covers the unseen epilogue.
+        away = [addr for addr, held in marks.items() if held & _AWAY]
+        returns = leading_away(marks, [addr for addr in away if any(way.returns for way in ways(addr))])
+        pending = list(jumps)
+        for addr in away:
+            for way in ways(addr):
+                w = way.word
+                if w is not None and (_sets_sp(w) or _makes_stack(w) < 0
+                                      or addr in returns and (_makes_stack(w) > 0 or adjusts_by_register(w))):
+                    pending.append(addr)
+                    break
+        judged = leading_away(marks, pending)
         masks = {entry: frozenset(reg for reg in range(32) if marks[entry] >> reg & 1
                                   and (reg != 29 or entry in judged)) for entry in entries if entry in marks}
         handed = HandedSpState({entry: registers for entry, registers in masks.items() if registers})
